@@ -1,18 +1,13 @@
-//! Hosting of HTTP-filter modules built against the v2 ABI (see `loader`). The
-//! `envoy_dynamic_module_v2_callback_*` functions below are the callbacks those modules import. A
-//! module that imports a callback not defined here fails to load.
+//! The callbacks that v2 modules import: `envoy_dynamic_module_v2_callback_*`, with the semantics
+//! of `source/extensions/filters/http/dynamic_modules/abi_impl.cc` in Envoy. A module that imports
+//! a callback not defined here fails to load.
 //!
-//! The process must make these symbols visible to the modules HCM v2 loads: either HCM v2 is
+//! The process must make these symbols visible to the modules this filter loads: either HCM v2 is
 //! linked into Envoy, or it is loaded with `load_globally: true` (see `check_callbacks_visible`).
-//!
-//! The semantics follow `source/extensions/filters/http/dynamic_modules/abi_impl.cc` in Envoy.
 
-pub mod hosted_filter;
-pub mod loader;
-
-use crate::stream::{Direction, HeaderKind, LocalReplyRequest, StreamState};
+use super::FilterSlot;
+use crate::filter::{FilterCallbacks, HeaderKind, LocalReply};
 use envoy_proxy_dynamic_modules_rust_sdk::abi;
-use hosted_filter::FilterSlot;
 use std::ffi::c_void;
 use std::os::raw::c_char;
 
@@ -24,24 +19,18 @@ const NULL_BUFFER: EnvoyBuffer = EnvoyBuffer {
   length: 0,
 };
 
-/// Runs `f` on the stream state behind a filter's Envoy pointer, or returns `default` if the state
-/// is already borrowed (a callback re-entering another).
-fn with_state<R>(
+/// Runs `f` with the callbacks of the hook that is running for the filter behind
+/// `filter_envoy_ptr`, or returns `default` if none is.
+fn with_callbacks<R>(
   filter_envoy_ptr: *mut c_void,
   default: R,
-  f: impl FnOnce(&mut StreamState, usize) -> R,
+  f: impl FnOnce(&mut dyn FilterCallbacks) -> R,
 ) -> R {
-  // SAFETY: the pointer is the `FilterSlot` that HCM v2 gave the filter. It and the state it points
-  // at outlive the hosted filter.
-  let Some(slot) = (unsafe { (filter_envoy_ptr as *const FilterSlot).as_ref() }) else {
-    return default;
-  };
-  let Some(cell) = (unsafe { slot.state.as_ref() }) else {
-    return default;
-  };
-  match cell.try_borrow_mut() {
-    Ok(mut state) => f(&mut state, slot.index),
-    Err(_) => default,
+  // SAFETY: the pointer is the `FilterSlot` that the filter gave the module; it outlives the
+  // module's filter.
+  match unsafe { (filter_envoy_ptr as *const FilterSlot).as_ref() } {
+    Some(slot) => slot.with_callbacks(default, f),
+    None => default,
   }
 }
 
@@ -73,7 +62,7 @@ fn envoy_buffer(v: &[u8]) -> EnvoyBuffer {
 }
 
 /// # Safety
-/// Called by a hosted filter with a valid `filter_envoy_ptr` and output pointers.
+/// Called by a module with a valid `filter_envoy_ptr` and output pointers.
 #[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_header(
   filter_envoy_ptr: *mut c_void,
@@ -84,7 +73,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_header(
   optional_size: *mut usize,
 ) -> bool {
   let key = bytes(key);
-  let (found, count) = with_state(filter_envoy_ptr, (NULL_BUFFER, 0), |s, _| {
+  let (found, count) = with_callbacks(filter_envoy_ptr, (NULL_BUFFER, 0), |s| {
     let Some(map) = header_kind(header_type).and_then(|k| s.headers(k)) else {
       return (NULL_BUFFER, 0);
     };
@@ -104,7 +93,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_header(
 }
 
 /// # Safety
-/// Called by a hosted filter; `result_buffer` has room for every value of `key`.
+/// Called by a module; `result_buffer` has room for every value of `key`.
 #[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_header_values(
   filter_envoy_ptr: *mut c_void,
@@ -113,7 +102,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_header_values
   result_buffer: *mut EnvoyBuffer,
 ) -> bool {
   let key = bytes(key);
-  with_state(filter_envoy_ptr, false, |s, _| {
+  with_callbacks(filter_envoy_ptr, false, |s| {
     let Some(map) = header_kind(header_type).and_then(|k| s.headers(k)) else {
       return false;
     };
@@ -127,13 +116,13 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_header_values
 }
 
 /// # Safety
-/// Called by a hosted filter with a valid `filter_envoy_ptr`.
+/// Called by a module with a valid `filter_envoy_ptr`.
 #[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_headers_size(
   filter_envoy_ptr: *mut c_void,
   header_type: u32,
 ) -> usize {
-  with_state(filter_envoy_ptr, 0, |s, _| {
+  with_callbacks(filter_envoy_ptr, 0, |s| {
     header_kind(header_type)
       .and_then(|k| s.headers(k))
       .map_or(0, |m| m.len())
@@ -141,14 +130,14 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_headers_size(
 }
 
 /// # Safety
-/// Called by a hosted filter; `result_headers` has room for every header.
+/// Called by a module; `result_headers` has room for every header.
 #[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_headers(
   filter_envoy_ptr: *mut c_void,
   header_type: u32,
   result_headers: *mut abi::envoy_dynamic_module_type_envoy_http_header,
 ) -> bool {
-  with_state(filter_envoy_ptr, false, |s, _| {
+  with_callbacks(filter_envoy_ptr, false, |s| {
     let Some(map) = header_kind(header_type).and_then(|k| s.headers(k)) else {
       return false;
     };
@@ -167,7 +156,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_headers(
 }
 
 /// # Safety
-/// Called by a hosted filter with valid buffers.
+/// Called by a module with valid buffers.
 #[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_add_header(
   filter_envoy_ptr: *mut c_void,
@@ -176,7 +165,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_add_header(
   value: ModuleBuffer,
 ) -> bool {
   let (key, value) = (bytes(key), bytes(value));
-  with_state(filter_envoy_ptr, false, |s, _| {
+  with_callbacks(filter_envoy_ptr, false, |s| {
     let Some(map) = header_kind(header_type).and_then(|k| s.headers_mut(k)) else {
       return false;
     };
@@ -189,7 +178,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_add_header(
 }
 
 /// # Safety
-/// Called by a hosted filter with valid buffers.
+/// Called by a module with valid buffers.
 #[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_header(
   filter_envoy_ptr: *mut c_void,
@@ -198,7 +187,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_header(
   value: ModuleBuffer,
 ) -> bool {
   let (key, value) = (bytes(key), bytes(value));
-  with_state(filter_envoy_ptr, false, |s, _| {
+  with_callbacks(filter_envoy_ptr, false, |s| {
     let Some(map) = header_kind(header_type).and_then(|k| s.headers_mut(k)) else {
       return false;
     };
@@ -212,7 +201,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_header(
 }
 
 /// # Safety
-/// Called by a hosted filter with valid buffers; `headers_vector` has `headers_vector_size`
+/// Called by a module with valid buffers; `headers_vector` has `headers_vector_size`
 /// entries.
 #[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response(
@@ -243,9 +232,8 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response(
     d if d.is_empty() => "dynamic_module".to_string(),
     d => d.into_owned(),
   };
-  with_state(filter_envoy_ptr, (), |s, index| {
-    s.request_local_reply(LocalReplyRequest {
-      filter_index: index,
+  with_callbacks(filter_envoy_ptr, (), |cb| {
+    cb.send_local_reply(LocalReply {
       status: status_code,
       headers,
       body,
@@ -255,25 +243,21 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response(
 }
 
 /// # Safety
-/// Called by a hosted filter with a valid `filter_envoy_ptr`.
+/// Called by a module with a valid `filter_envoy_ptr`.
 #[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_continue_decoding(
   filter_envoy_ptr: *mut c_void,
 ) {
-  with_state(filter_envoy_ptr, (), |s, index| {
-    s.request_continue(Direction::Decode, index)
-  });
+  with_callbacks(filter_envoy_ptr, (), |cb| cb.continue_decoding());
 }
 
 /// # Safety
-/// Called by a hosted filter with a valid `filter_envoy_ptr`.
+/// Called by a module with a valid `filter_envoy_ptr`.
 #[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_continue_encoding(
   filter_envoy_ptr: *mut c_void,
 ) {
-  with_state(filter_envoy_ptr, (), |s, index| {
-    s.request_continue(Direction::Encode, index)
-  });
+  with_callbacks(filter_envoy_ptr, (), |cb| cb.continue_encoding());
 }
 
 /// Checks that the modules HCM v2 loads will bind to the callbacks of this copy of HCM v2.
@@ -338,33 +322,66 @@ pub extern "C" fn envoy_dynamic_module_v2_callback_log_enabled(level: u32) -> bo
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::headers::HeaderMap;
-  use hosted_filter::FilterSlot;
-  use std::cell::RefCell;
-  use std::rc::Rc;
+  use crate::filter::HeaderMap;
+
+  #[derive(Default)]
+  struct TestCallbacks {
+    request_headers: HeaderMap,
+    replies: Vec<LocalReply>,
+    continues: Vec<&'static str>,
+  }
+
+  impl FilterCallbacks for TestCallbacks {
+    fn headers(&self, kind: HeaderKind) -> Option<&HeaderMap> {
+      (kind == HeaderKind::RequestHeaders).then_some(&self.request_headers)
+    }
+
+    fn headers_mut(&mut self, kind: HeaderKind) -> Option<&mut HeaderMap> {
+      (kind == HeaderKind::RequestHeaders).then_some(&mut self.request_headers)
+    }
+
+    fn body_mut(&mut self) -> Option<&mut Vec<u8>> {
+      None
+    }
+
+    fn send_local_reply(&mut self, reply: LocalReply) {
+      self.replies.push(reply);
+    }
+
+    fn continue_decoding(&mut self) {
+      self.continues.push("decode");
+    }
+
+    fn continue_encoding(&mut self) {
+      self.continues.push("encode");
+    }
+  }
 
   struct Fixture {
-    state: Rc<RefCell<StreamState>>,
     slot: Box<FilterSlot>,
+    cb: TestCallbacks,
   }
 
   impl Fixture {
     fn new() -> Self {
-      let state = Rc::new(RefCell::new(StreamState::default()));
-      let mut h = HeaderMap::new();
-      h.add(b":path", b"/");
-      h.add(b"x-a", b"1");
-      h.add(b"x-a", b"2");
-      state.borrow_mut().request_headers = Some(h);
-      let slot = Box::new(FilterSlot {
-        state: Rc::as_ptr(&state),
-        index: 3,
-      });
-      Self { state, slot }
+      let mut cb = TestCallbacks::default();
+      cb.request_headers.add(b":path", b"/");
+      cb.request_headers.add(b"x-a", b"1");
+      cb.request_headers.add(b"x-a", b"2");
+      Self {
+        slot: Box::default(),
+        cb,
+      }
     }
 
     fn obj(&self) -> *mut c_void {
       &*self.slot as *const FilterSlot as *mut c_void
+    }
+
+    /// Runs `f` as if inside one of the filter's hooks.
+    fn hook<R>(&mut self, f: impl FnOnce(*mut c_void) -> R) -> R {
+      let obj = self.obj();
+      self.slot.bind(&mut self.cb, || f(obj))
     }
   }
 
@@ -381,12 +398,12 @@ mod tests {
 
   #[test]
   fn get_header_by_index() {
-    let f = Fixture::new();
-    unsafe {
+    let mut f = Fixture::new();
+    f.hook(|obj| unsafe {
       let mut out = NULL_BUFFER;
       let mut size = 0;
       assert!(envoy_dynamic_module_v2_callback_http_get_header(
-        f.obj(),
+        obj,
         0,
         buf(b"X-A"),
         &mut out,
@@ -396,7 +413,7 @@ mod tests {
       assert_eq!(to_vec(out), b"2");
       assert_eq!(size, 2);
       assert!(!envoy_dynamic_module_v2_callback_http_get_header(
-        f.obj(),
+        obj,
         0,
         buf(b"x-a"),
         &mut out,
@@ -406,7 +423,7 @@ mod tests {
       assert!(out.ptr.is_null());
       // Response headers don't exist yet.
       assert!(!envoy_dynamic_module_v2_callback_http_get_header(
-        f.obj(),
+        obj,
         2,
         buf(b"x-a"),
         &mut out,
@@ -416,14 +433,14 @@ mod tests {
       assert_eq!(size, 0);
       // Unknown header type.
       assert!(!envoy_dynamic_module_v2_callback_http_get_header(
-        f.obj(),
+        obj,
         9,
         buf(b"x-a"),
         &mut out,
         0,
         &mut size
       ));
-    }
+    });
   }
 
   #[test]
@@ -447,9 +464,8 @@ mod tests {
   }
 
   #[test]
-  fn reentrant_borrow_returns_failure_values() {
-    let f = Fixture::new();
-    let _held = f.state.borrow_mut();
+  fn calls_outside_of_a_hook_return_failure_values() {
+    let mut f = Fixture::new();
     unsafe {
       assert_eq!(
         envoy_dynamic_module_v2_callback_http_get_headers_size(f.obj(), 0),
@@ -461,19 +477,27 @@ mod tests {
         buf(b"a"),
         buf(b"b")
       ));
+      envoy_dynamic_module_v2_callback_http_filter_continue_decoding(f.obj());
     }
+    assert!(f.cb.continues.is_empty());
+    assert!(!f.cb.request_headers.contains(b"a"));
+    // The same calls work inside a hook.
+    assert_eq!(
+      f.hook(|obj| unsafe { envoy_dynamic_module_v2_callback_http_get_headers_size(obj, 0) }),
+      3
+    );
   }
 
   #[test]
   fn get_headers_and_values() {
-    let f = Fixture::new();
-    unsafe {
+    let mut f = Fixture::new();
+    f.hook(|obj| unsafe {
       assert_eq!(
-        envoy_dynamic_module_v2_callback_http_get_headers_size(f.obj(), 0),
+        envoy_dynamic_module_v2_callback_http_get_headers_size(obj, 0),
         3
       );
       assert_eq!(
-        envoy_dynamic_module_v2_callback_http_get_headers_size(f.obj(), 1),
+        envoy_dynamic_module_v2_callback_http_get_headers_size(obj, 1),
         0
       );
       let mut all = vec![
@@ -486,21 +510,21 @@ mod tests {
         3
       ];
       assert!(envoy_dynamic_module_v2_callback_http_get_headers(
-        f.obj(),
+        obj,
         0,
         all.as_mut_ptr()
       ));
       let key = std::slice::from_raw_parts(all[1].key_ptr as *const u8, all[1].key_length);
       assert_eq!(key, b"x-a");
       assert!(!envoy_dynamic_module_v2_callback_http_get_headers(
-        f.obj(),
+        obj,
         3,
         all.as_mut_ptr()
       ));
 
       let mut values = vec![NULL_BUFFER; 2];
       assert!(envoy_dynamic_module_v2_callback_http_get_header_values(
-        f.obj(),
+        obj,
         0,
         buf(b"x-a"),
         values.as_mut_ptr()
@@ -508,74 +532,61 @@ mod tests {
       assert_eq!(to_vec(values[0]), b"1");
       assert_eq!(to_vec(values[1]), b"2");
       assert!(!envoy_dynamic_module_v2_callback_http_get_header_values(
-        f.obj(),
+        obj,
         2,
         buf(b"x-a"),
         values.as_mut_ptr()
       ));
-    }
+    });
   }
 
   #[test]
   fn add_set_and_remove() {
-    let f = Fixture::new();
-    unsafe {
+    let mut f = Fixture::new();
+    f.hook(|obj| unsafe {
       assert!(envoy_dynamic_module_v2_callback_http_add_header(
-        f.obj(),
+        obj,
         0,
         buf(b"New"),
         buf(b"v")
       ));
       assert!(!envoy_dynamic_module_v2_callback_http_add_header(
-        f.obj(),
+        obj,
         0,
         buf(b"new"),
         buf(b"")
       ));
       assert!(!envoy_dynamic_module_v2_callback_http_add_header(
-        f.obj(),
+        obj,
         2,
         buf(b"new"),
         buf(b"v")
       ));
       assert!(envoy_dynamic_module_v2_callback_http_set_header(
-        f.obj(),
+        obj,
         0,
         buf(b"x-a"),
         buf(b"3")
       ));
       assert!(!envoy_dynamic_module_v2_callback_http_set_header(
-        f.obj(),
+        obj,
         2,
         buf(b"x"),
         buf(b"3")
       ));
-      {
-        let s = f.state.borrow();
-        let h = s.request_headers.as_ref().unwrap();
-        assert_eq!(h.get(b"new"), Some(&b"v"[..]));
-        assert_eq!(h.get_all(b"x-a"), vec![&b"3"[..]]);
-      }
-      // An empty value removes the header.
-      assert!(envoy_dynamic_module_v2_callback_http_set_header(
-        f.obj(),
-        0,
-        buf(b"x-a"),
-        buf(b"")
-      ));
-      assert!(!f
-        .state
-        .borrow()
-        .request_headers
-        .as_ref()
-        .unwrap()
-        .contains(b"x-a"));
-    }
+    });
+    assert_eq!(f.cb.request_headers.get(b"new"), Some(&b"v"[..]));
+    assert_eq!(f.cb.request_headers.get_all(b"x-a"), vec![&b"3"[..]]);
+    // An empty value removes the header.
+    assert!(f.hook(|obj| unsafe {
+      envoy_dynamic_module_v2_callback_http_set_header(obj, 0, buf(b"x-a"), buf(b""))
+    }));
+    assert!(!f.cb.request_headers.contains(b"x-a"));
   }
 
   #[test]
-  fn send_response_records_a_local_reply() {
-    let f = Fixture::new();
+  fn send_response_sends_a_local_reply() {
+    let mut f = Fixture::new();
     let (k, v) = (b"X-Reason".to_vec(), b"no".to_vec());
     let mut headers = [abi::envoy_dynamic_module_type_module_http_header {
       key_ptr: k.as_ptr() as *const c_char,
@@ -583,40 +594,41 @@ mod tests {
       value_ptr: v.as_ptr() as *const c_char,
       value_length: v.len(),
     }];
-    unsafe {
+    f.hook(|obj| unsafe {
       envoy_dynamic_module_v2_callback_http_send_response(
-        f.obj(),
+        obj,
         403,
         headers.as_mut_ptr(),
         1,
         buf(b"denied"),
         buf(b""),
       );
-    }
-    let s = f.state.borrow();
-    let reply = s.local_reply.as_ref().unwrap();
-    assert_eq!(reply.filter_index, 3);
-    assert_eq!(reply.status, 403);
-    assert_eq!(reply.headers, vec![(b"x-reason".to_vec(), b"no".to_vec())]);
-    assert_eq!(reply.body, b"denied");
-    assert_eq!(reply.details, "dynamic_module");
+    });
+    assert_eq!(
+      f.cb.replies,
+      vec![LocalReply {
+        status: 403,
+        headers: vec![(b"x-reason".to_vec(), b"no".to_vec())],
+        body: b"denied".to_vec(),
+        details: "dynamic_module".to_string(),
+      }]
+    );
   }
 
   #[test]
   fn send_response_without_headers_keeps_details() {
-    let f = Fixture::new();
-    unsafe {
+    let mut f = Fixture::new();
+    f.hook(|obj| unsafe {
       envoy_dynamic_module_v2_callback_http_send_response(
-        f.obj(),
+        obj,
         500,
         std::ptr::null_mut(),
         0,
         buf(b""),
         buf(b"custom"),
       );
-    }
-    let s = f.state.borrow();
-    assert_eq!(s.local_reply.as_ref().unwrap().details, "custom");
+    });
+    assert_eq!(f.cb.replies[0].details, "custom");
   }
 
   #[test]
@@ -655,15 +667,12 @@ mod tests {
 
   #[test]
   fn continue_requests() {
-    let f = Fixture::new();
-    unsafe {
-      envoy_dynamic_module_v2_callback_http_filter_continue_decoding(f.obj());
-      envoy_dynamic_module_v2_callback_http_filter_continue_encoding(f.obj());
-    }
-    assert_eq!(
-      f.state.borrow().continue_requests,
-      vec![(Direction::Decode, 3), (Direction::Encode, 3)]
-    );
+    let mut f = Fixture::new();
+    f.hook(|obj| unsafe {
+      envoy_dynamic_module_v2_callback_http_filter_continue_decoding(obj);
+      envoy_dynamic_module_v2_callback_http_filter_continue_encoding(obj);
+    });
+    assert_eq!(f.cb.continues, vec!["decode", "encode"]);
   }
 }
 

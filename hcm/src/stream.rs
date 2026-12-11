@@ -1,6 +1,5 @@
-//! Per-stream state shared between the filter chain and the callbacks that filters make while one
-//! of their hooks runs. Callbacks reach it through a raw pointer, so it lives in an `Rc<RefCell>`
-//! and the chain never holds a borrow across a filter hook.
+//! Per-stream state, owned by the filter chain. Filters reach it through
+//! [`crate::filter::FilterCallbacks`] while one of their hooks runs.
 
 use crate::headers::HeaderMap;
 

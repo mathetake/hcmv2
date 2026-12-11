@@ -9,4 +9,3 @@ publish.workspace = true
 
 [dependencies]
 httparse = { workspace = true }
-serde_json = { workspace = true }

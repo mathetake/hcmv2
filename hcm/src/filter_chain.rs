@@ -3,52 +3,17 @@
 //! frames that reach it until it continues; a local reply aborts decoding and runs the encoder
 //! chain from the start, skipping the filter that sent it.
 
+use crate::filter::{
+  DataStatus,
+  FilterCallbacks,
+  HeadersStatus,
+  HttpFilter,
+  LocalReply,
+  LocalReplyStatus,
+  TrailersStatus,
+};
 use crate::headers::HeaderMap;
-use crate::stream::{Direction, LocalReplyRequest, StreamState};
-use std::cell::RefCell;
-use std::rc::Rc;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HeadersStatus {
-  Continue,
-  StopIteration,
-  ContinueAndDontEndStream,
-  StopAllIterationAndBuffer,
-  StopAllIterationAndWatermark,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataStatus {
-  Continue,
-  StopIterationAndBuffer,
-  StopIterationAndWatermark,
-  StopIterationNoBuffer,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrailersStatus {
-  Continue,
-  StopIteration,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalReplyStatus {
-  Continue,
-  ContinueAndResetStream,
-}
-
-/// The hooks of one filter instance for one stream. These are the HTTP filter hooks of the
-/// dynamic-modules ABI, so hosted modules and native filters plug in the same way.
-pub trait StreamFilter {
-  fn on_request_headers(&mut self, end_stream: bool) -> HeadersStatus;
-  fn on_request_body(&mut self, end_stream: bool) -> DataStatus;
-  fn on_request_trailers(&mut self) -> TrailersStatus;
-  fn on_response_headers(&mut self, end_stream: bool) -> HeadersStatus;
-  fn on_response_body(&mut self, end_stream: bool) -> DataStatus;
-  fn on_response_trailers(&mut self) -> TrailersStatus;
-  fn on_local_reply(&mut self, code: u32, details: &str, reset_imminent: bool) -> LocalReplyStatus;
-  fn on_stream_complete(&mut self);
-}
+use crate::stream::{Direction, HeaderKind, LocalReplyRequest, StreamState};
 
 /// What reached the end of the chain, for the connection to send on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,8 +96,8 @@ impl DirState {
 }
 
 pub struct FilterChain {
-  state: Rc<RefCell<StreamState>>,
-  filters: Vec<Box<dyn StreamFilter>>,
+  state: StreamState,
+  filters: Vec<Box<dyn HttpFilter>>,
   decode: DirState,
   encode: DirState,
   local_reply_sender: Option<usize>,
@@ -141,7 +106,7 @@ pub struct FilterChain {
 }
 
 impl FilterChain {
-  pub fn new(state: Rc<RefCell<StreamState>>, filters: Vec<Box<dyn StreamFilter>>) -> Self {
+  pub fn new(state: StreamState, filters: Vec<Box<dyn HttpFilter>>) -> Self {
     let n = filters.len();
     Self {
       state,
@@ -154,8 +119,12 @@ impl FilterChain {
     }
   }
 
-  pub fn state(&self) -> &Rc<RefCell<StreamState>> {
+  pub fn state(&self) -> &StreamState {
     &self.state
+  }
+
+  pub fn state_mut(&mut self) -> &mut StreamState {
+    &mut self.state
   }
 
   pub fn set_head_request(&mut self, is_head: bool) {
@@ -217,12 +186,15 @@ impl FilterChain {
 
   /// Calls every filter's stream-complete hook once.
   pub fn complete(&mut self) {
-    if self.state.borrow().completed {
+    if self.state.completed {
       return;
     }
-    self.state.borrow_mut().completed = true;
-    for f in &mut self.filters {
-      f.on_stream_complete();
+    self.state.completed = true;
+    for (index, f) in self.filters.iter_mut().enumerate() {
+      f.on_stream_complete(&mut StreamCallbacks {
+        state: &mut self.state,
+        index,
+      });
     }
   }
 
@@ -241,11 +213,11 @@ impl FilterChain {
       if self.reset {
         return;
       }
-      if flow == Flow::Abort || self.state.borrow().local_reply.is_some() {
+      if flow == Flow::Abort || self.state.local_reply.is_some() {
         flow = self.handle_local_reply(out);
         continue;
       }
-      if !self.state.borrow().continue_requests.is_empty() {
+      if !self.state.continue_requests.is_empty() {
         flow = self.process_continues(out);
         continue;
       }
@@ -276,13 +248,17 @@ impl FilterChain {
   }
 
   fn local_reply_pending(&self) -> bool {
-    self.state.borrow().local_reply.is_some()
+    self.state.local_reply.is_some()
   }
 
   fn call_headers(&mut self, dir: Direction, idx: usize, end_stream: bool) -> HeadersStatus {
+    let cb = &mut StreamCallbacks {
+      state: &mut self.state,
+      index: idx,
+    };
     match dir {
-      Direction::Decode => self.filters[idx].on_request_headers(end_stream),
-      Direction::Encode => self.filters[idx].on_response_headers(end_stream),
+      Direction::Decode => self.filters[idx].on_request_headers(cb, end_stream),
+      Direction::Encode => self.filters[idx].on_response_headers(cb, end_stream),
     }
   }
 
@@ -293,24 +269,27 @@ impl FilterChain {
     data: Vec<u8>,
     end_stream: bool,
   ) -> (DataStatus, Vec<u8>) {
-    self.state.borrow_mut().current_body = Some(data);
-    let status = match dir {
-      Direction::Decode => self.filters[idx].on_request_body(end_stream),
-      Direction::Encode => self.filters[idx].on_response_body(end_stream),
+    self.state.current_body = Some(data);
+    let cb = &mut StreamCallbacks {
+      state: &mut self.state,
+      index: idx,
     };
-    let data = self
-      .state
-      .borrow_mut()
-      .current_body
-      .take()
-      .unwrap_or_default();
+    let status = match dir {
+      Direction::Decode => self.filters[idx].on_request_body(cb, end_stream),
+      Direction::Encode => self.filters[idx].on_response_body(cb, end_stream),
+    };
+    let data = self.state.current_body.take().unwrap_or_default();
     (status, data)
   }
 
   fn call_trailers(&mut self, dir: Direction, idx: usize) -> TrailersStatus {
+    let cb = &mut StreamCallbacks {
+      state: &mut self.state,
+      index: idx,
+    };
     match dir {
-      Direction::Decode => self.filters[idx].on_request_trailers(),
-      Direction::Encode => self.filters[idx].on_response_trailers(),
+      Direction::Decode => self.filters[idx].on_request_trailers(cb),
+      Direction::Encode => self.filters[idx].on_response_trailers(cb),
     }
   }
 
@@ -439,7 +418,7 @@ impl FilterChain {
   }
 
   fn process_continues(&mut self, out: &mut Vec<ChainOutput>) -> Flow {
-    let requests = std::mem::take(&mut self.state.borrow_mut().continue_requests);
+    let requests = std::mem::take(&mut self.state.continue_requests);
     for (dir, idx) in requests {
       if self.dir(dir).aborted || idx >= self.filters.len() {
         continue;
@@ -495,7 +474,7 @@ impl FilterChain {
   }
 
   fn handle_local_reply(&mut self, out: &mut Vec<ChainOutput>) -> Flow {
-    let Some(reply) = self.state.borrow_mut().local_reply.take() else {
+    let Some(reply) = self.state.local_reply.take() else {
       return Flow::Continue;
     };
     self.decode.aborted = true;
@@ -505,13 +484,17 @@ impl FilterChain {
       return Flow::Continue;
     }
 
-    self.state.borrow_mut().in_local_reply_hook = true;
+    self.state.in_local_reply_hook = true;
     let mut reset = false;
-    for f in &mut self.filters {
-      reset |= f.on_local_reply(reply.status, &reply.details, false)
+    for (index, f) in self.filters.iter_mut().enumerate() {
+      let cb = &mut StreamCallbacks {
+        state: &mut self.state,
+        index,
+      };
+      reset |= f.on_local_reply(cb, reply.status, &reply.details, false)
         == LocalReplyStatus::ContinueAndResetStream;
     }
-    self.state.borrow_mut().in_local_reply_hook = false;
+    self.state.in_local_reply_hook = false;
     if reset {
       self.reset = true;
       out.push(ChainOutput::Reset);
@@ -519,14 +502,12 @@ impl FilterChain {
     }
 
     let headers_only = reply.body.is_empty() || self.is_head_request;
-    {
-      let mut state = self.state.borrow_mut();
-      state.response_headers = Some(local_reply_headers(&reply));
-      state.response_trailers = None;
-      state
-        .continue_requests
-        .retain(|(d, _)| *d != Direction::Encode);
-    }
+    self.state.response_headers = Some(local_reply_headers(&reply));
+    self.state.response_trailers = None;
+    self
+      .state
+      .continue_requests
+      .retain(|(d, _)| *d != Direction::Encode);
     let direct = self.encode.started;
     self.encode = DirState::new(self.filters.len());
     self.encode.started = true;
@@ -553,6 +534,44 @@ impl FilterChain {
   }
 }
 
+/// The callbacks of the filter at `index`, valid while one of its hooks runs.
+struct StreamCallbacks<'a> {
+  state: &'a mut StreamState,
+  index: usize,
+}
+
+impl FilterCallbacks for StreamCallbacks<'_> {
+  fn headers(&self, kind: HeaderKind) -> Option<&HeaderMap> {
+    self.state.headers(kind)
+  }
+
+  fn headers_mut(&mut self, kind: HeaderKind) -> Option<&mut HeaderMap> {
+    self.state.headers_mut(kind)
+  }
+
+  fn body_mut(&mut self) -> Option<&mut Vec<u8>> {
+    self.state.current_body.as_mut()
+  }
+
+  fn send_local_reply(&mut self, reply: LocalReply) {
+    self.state.request_local_reply(LocalReplyRequest {
+      filter_index: self.index,
+      status: reply.status,
+      headers: reply.headers,
+      body: reply.body,
+      details: reply.details,
+    });
+  }
+
+  fn continue_decoding(&mut self) {
+    self.state.request_continue(Direction::Decode, self.index);
+  }
+
+  fn continue_encoding(&mut self) {
+    self.state.request_continue(Direction::Encode, self.index);
+  }
+}
+
 /// The response headers of a local reply, as `Http::Utility::prepareLocalReply` builds them.
 pub fn local_reply_headers(reply: &LocalReplyRequest) -> HeaderMap {
   let mut h = HeaderMap::new();
@@ -575,6 +594,8 @@ pub fn local_reply_headers(reply: &LocalReplyRequest) -> HeaderMap {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::cell::RefCell;
+  use std::rc::Rc;
 
   type Log = Rc<RefCell<Vec<String>>>;
 
@@ -596,9 +617,7 @@ mod tests {
 
   struct TestFilter {
     name: &'static str,
-    index: usize,
     log: Log,
-    state: Rc<RefCell<StreamState>>,
     script: Script,
   }
 
@@ -618,96 +637,98 @@ mod tests {
         .push(format!("{}:{}", self.name, what));
     }
 
-    fn reply(&self, status: u32, body: &str) {
-      self
-        .state
-        .borrow_mut()
-        .request_local_reply(LocalReplyRequest {
-          filter_index: self.index,
-          status,
-          headers: vec![(b"x-reply".to_vec(), self.name.as_bytes().to_vec())],
-          body: body.as_bytes().to_vec(),
-          details: "test".to_string(),
-        });
+    fn reply(&self, cb: &mut dyn FilterCallbacks, status: u32, body: &str) {
+      cb.send_local_reply(LocalReply {
+        status,
+        headers: vec![(b"x-reply".to_vec(), self.name.as_bytes().to_vec())],
+        body: body.as_bytes().to_vec(),
+        details: "test".to_string(),
+      });
     }
   }
 
-  impl StreamFilter for TestFilter {
-    fn on_request_headers(&mut self, end_stream: bool) -> HeadersStatus {
+  fn body_of(cb: &mut dyn FilterCallbacks) -> String {
+    String::from_utf8_lossy(cb.body_mut().map(|b| &b[..]).unwrap_or_default()).into_owned()
+  }
+
+  impl HttpFilter for TestFilter {
+    fn on_request_headers(
+      &mut self,
+      cb: &mut dyn FilterCallbacks,
+      end_stream: bool,
+    ) -> HeadersStatus {
       self.record(format!("req_headers({end_stream})"));
       if let Some((s, b)) = self.script.reply_on_request_headers {
-        self.reply(s, b);
+        self.reply(cb, s, b);
       }
       if self.script.continue_on_request_headers {
-        self
-          .state
-          .borrow_mut()
-          .request_continue(Direction::Decode, self.index);
+        cb.continue_decoding();
       }
       pop(&mut self.script.request_headers, HeadersStatus::Continue)
     }
 
-    fn on_request_body(&mut self, end_stream: bool) -> DataStatus {
-      let body = self.state.borrow().current_body.clone().unwrap_or_default();
-      self.record(format!(
-        "req_body({},{end_stream})",
-        String::from_utf8_lossy(&body)
-      ));
+    fn on_request_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
+      self.record(format!("req_body({},{end_stream})", body_of(cb)));
       if self.script.continue_on_request_body {
-        self
-          .state
-          .borrow_mut()
-          .request_continue(Direction::Decode, self.index);
+        cb.continue_decoding();
       }
       pop(&mut self.script.request_body, DataStatus::Continue)
     }
 
-    fn on_request_trailers(&mut self) -> TrailersStatus {
+    fn on_request_trailers(&mut self, _cb: &mut dyn FilterCallbacks) -> TrailersStatus {
       self.record("req_trailers".to_string());
       pop(&mut self.script.request_trailers, TrailersStatus::Continue)
     }
 
-    fn on_response_headers(&mut self, end_stream: bool) -> HeadersStatus {
+    fn on_response_headers(
+      &mut self,
+      cb: &mut dyn FilterCallbacks,
+      end_stream: bool,
+    ) -> HeadersStatus {
       self.record(format!("resp_headers({end_stream})"));
       if let Some((s, b)) = self.script.reply_on_response_headers {
-        self.reply(s, b);
+        self.reply(cb, s, b);
       }
       pop(&mut self.script.response_headers, HeadersStatus::Continue)
     }
 
-    fn on_response_body(&mut self, end_stream: bool) -> DataStatus {
-      let body = self.state.borrow().current_body.clone().unwrap_or_default();
-      self.record(format!(
-        "resp_body({},{end_stream})",
-        String::from_utf8_lossy(&body)
-      ));
+    fn on_response_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
+      self.record(format!("resp_body({},{end_stream})", body_of(cb)));
       pop(&mut self.script.response_body, DataStatus::Continue)
     }
 
-    fn on_response_trailers(&mut self) -> TrailersStatus {
+    fn on_response_trailers(&mut self, _cb: &mut dyn FilterCallbacks) -> TrailersStatus {
       self.record("resp_trailers".to_string());
       TrailersStatus::Continue
     }
 
-    fn on_local_reply(&mut self, code: u32, details: &str, reset: bool) -> LocalReplyStatus {
+    fn on_local_reply(
+      &mut self,
+      cb: &mut dyn FilterCallbacks,
+      code: u32,
+      details: &str,
+      reset: bool,
+    ) -> LocalReplyStatus {
       self.record(format!("local_reply({code},{details},{reset})"));
       // Blocked while the local reply hooks run.
-      self.reply(500, "nested");
+      self.reply(cb, 500, "nested");
       self
         .script
         .local_reply
         .unwrap_or(LocalReplyStatus::Continue)
     }
 
-    fn on_stream_complete(&mut self) {
+    fn on_stream_complete(&mut self, _cb: &mut dyn FilterCallbacks) {
       self.record("complete".to_string());
     }
   }
 
   fn chain(scripts: Vec<Script>) -> (FilterChain, Log) {
     let log: Log = Rc::default();
-    let state = Rc::new(RefCell::new(StreamState::default()));
-    state.borrow_mut().request_headers = Some(HeaderMap::new());
+    let state = StreamState {
+      request_headers: Some(HeaderMap::new()),
+      ..Default::default()
+    };
     let names = ["a", "b", "c", "d"];
     let filters = scripts
       .into_iter()
@@ -715,11 +736,9 @@ mod tests {
       .map(|(i, script)| {
         Box::new(TestFilter {
           name: names[i],
-          index: i,
           log: log.clone(),
-          state: state.clone(),
           script,
-        }) as Box<dyn StreamFilter>
+        }) as Box<dyn HttpFilter>
       })
       .collect();
     (FilterChain::new(state, filters), log)
@@ -860,20 +879,14 @@ mod tests {
       ..Default::default()
     }]);
     assert_eq!(c.decode_headers(true), vec![]);
-    c.state()
-      .borrow_mut()
-      .request_continue(Direction::Decode, 0);
+    c.state_mut().request_continue(Direction::Decode, 0);
     assert_eq!(
       c.poll(),
       vec![ChainOutput::RequestHeaders { end_stream: true }]
     );
     // Continuing when nothing is held, or for an unknown filter, does nothing.
-    c.state()
-      .borrow_mut()
-      .request_continue(Direction::Decode, 0);
-    c.state()
-      .borrow_mut()
-      .request_continue(Direction::Decode, 9);
+    c.state_mut().request_continue(Direction::Decode, 0);
+    c.state_mut().request_continue(Direction::Decode, 9);
     assert_eq!(c.poll(), vec![]);
   }
 
@@ -889,12 +902,10 @@ mod tests {
     assert_eq!(c.decode_headers(false), vec![]);
     assert_eq!(c.decode_data(b"ab".to_vec(), false), vec![]);
     assert_eq!(c.decode_data(b"c".to_vec(), true), vec![]);
-    c.state.borrow_mut().request_trailers = Some(HeaderMap::new());
+    c.state_mut().request_trailers = Some(HeaderMap::new());
     assert_eq!(c.decode_trailers(), vec![]);
     assert_eq!(take(&log), vec!["a:req_headers(false)"]);
-    c.state()
-      .borrow_mut()
-      .request_continue(Direction::Decode, 0);
+    c.state_mut().request_continue(Direction::Decode, 0);
     assert_eq!(
       c.poll(),
       vec![
@@ -925,11 +936,9 @@ mod tests {
       Script::default(),
     ]);
     c.decode_headers(false);
-    c.state.borrow_mut().request_trailers = Some(HeaderMap::new());
+    c.state_mut().request_trailers = Some(HeaderMap::new());
     assert_eq!(c.decode_trailers(), vec![]);
-    c.state()
-      .borrow_mut()
-      .request_continue(Direction::Decode, 0);
+    c.state_mut().request_continue(Direction::Decode, 0);
     assert_eq!(c.poll(), vec![ChainOutput::RequestTrailers]);
     assert_eq!(take(&log).last().unwrap(), "b:req_trailers");
   }
@@ -960,9 +969,7 @@ mod tests {
     c.decode_headers(false);
     assert_eq!(c.decode_data(b"x".to_vec(), false), vec![]);
     assert_eq!(c.decode_data(b"y".to_vec(), true), vec![]);
-    c.state()
-      .borrow_mut()
-      .request_continue(Direction::Decode, 0);
+    c.state_mut().request_continue(Direction::Decode, 0);
     assert_eq!(c.poll(), vec![data("", true)]);
   }
 
@@ -1037,13 +1044,12 @@ mod tests {
         "a:resp_body(denied,true)",
       ]
     );
-    let state = c.state().borrow();
+    let state = c.state();
     let h = state.response_headers.as_ref().unwrap();
     assert_eq!(h.get(b":status"), Some(&b"403"[..]));
     assert_eq!(h.get(b"x-reply"), Some(&b"b"[..]));
     assert_eq!(h.get(b"content-length"), Some(&b"6"[..]));
     assert_eq!(h.get(b"content-type"), Some(&b"text/plain"[..]));
-    drop(state);
     assert!(c.request_ended());
     assert!(c.response_ended());
     // Decoding is over.
@@ -1113,15 +1119,13 @@ mod tests {
     let (mut c, _) = chain(vec![Script::default()]);
     c.decode_headers(true);
     c.encode_headers(false);
-    c.state()
-      .borrow_mut()
-      .request_local_reply(LocalReplyRequest {
-        filter_index: 0,
-        status: 500,
-        headers: vec![],
-        body: vec![],
-        details: String::new(),
-      });
+    c.state_mut().request_local_reply(LocalReplyRequest {
+      filter_index: 0,
+      status: 500,
+      headers: vec![],
+      body: vec![],
+      details: String::new(),
+    });
     assert_eq!(c.poll(), vec![ChainOutput::Reset]);
   }
 

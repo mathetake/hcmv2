@@ -288,6 +288,40 @@ impl Envoy {
   }
 }
 
+/// The same `HttpConnectionManager` for both listeners, as the YAML of a `typed_config` indented
+/// by `indent` spaces. Only the stat prefix and the recorder module and trace file differ.
+fn hcm_yaml(indent: usize, stat_prefix: &str, recorder: &str, trace: &str) -> String {
+  let yaml = format!(
+    r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+stat_prefix: {stat_prefix}
+route_config:
+  virtual_hosts:
+  - name: all
+    domains: ["*"]
+    routes:
+    - match: {{prefix: "/"}}
+      route: {{cluster: backend}}
+http_filters:
+- name: recorder
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+    dynamic_module_config: {{name: {recorder}}}
+    filter_name: recorder
+    filter_config:
+      "@type": type.googleapis.com/google.protobuf.StringValue
+      value: {trace:?}
+- name: envoy.filters.http.router
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"#
+  );
+  let pad = " ".repeat(indent);
+  yaml
+    .lines()
+    .map(|l| format!("{pad}{l}"))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
 fn config_yaml(
   dir: &Path,
   v1: u16,
@@ -296,18 +330,18 @@ fn config_yaml(
   backend: u16,
   load_globally: bool,
 ) -> String {
-  let v1_trace = dir.join("v1.trace").display().to_string();
-  let v2_trace = dir.join("v2.trace").display().to_string();
-  let hcm_v2_config = serde_json::json!({
-    "stat_prefix": "v2",
-    "cluster": "backend",
-    "http_filters": [{
-      "dynamic_module_config": {"name": "hcm_v2_recorder_v2"},
-      "filter_name": "recorder",
-      "filter_config": v2_trace,
-    }],
-  })
-  .to_string();
+  let v1_hcm = hcm_yaml(
+    10,
+    "v1",
+    "hcm_v2_recorder_v1",
+    &dir.join("v1.trace").display().to_string(),
+  );
+  let v2_hcm = hcm_yaml(
+    12,
+    "v2",
+    "hcm_v2_recorder_v2",
+    &dir.join("v2.trace").display().to_string(),
+  );
   format!(
     r#"
 admin:
@@ -320,27 +354,7 @@ static_resources:
     - filters:
       - name: envoy.filters.network.http_connection_manager
         typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-          stat_prefix: v1
-          route_config:
-            virtual_hosts:
-            - name: all
-              domains: ["*"]
-              routes:
-              - match: {{prefix: "/"}}
-                route: {{cluster: backend}}
-          http_filters:
-          - name: recorder
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
-              dynamic_module_config: {{name: hcm_v2_recorder_v1}}
-              filter_name: recorder
-              filter_config:
-                "@type": type.googleapis.com/google.protobuf.StringValue
-                value: {v1_trace:?}
-          - name: envoy.filters.http.router
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+{v1_hcm}
   - name: v2
     address: {{socket_address: {{address: 127.0.0.1, port_value: {v2}}}}}
     filter_chains:
@@ -351,8 +365,7 @@ static_resources:
           dynamic_module_config: {{name: hcm_v2, load_globally: {load_globally}}}
           filter_name: hcm_v2
           filter_config:
-            "@type": type.googleapis.com/google.protobuf.StringValue
-            value: {hcm_v2_config:?}
+{v2_hcm}
       - name: envoy.filters.network.tcp_proxy
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy

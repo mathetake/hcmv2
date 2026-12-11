@@ -1,0 +1,120 @@
+//! The HTTP filter API. Every HTTP filter implements [`HttpFilter`], and an [`HttpFilterFactory`]
+//! creates one instance per stream. Filters are configured by name (see [`crate::filters`]); HTTP
+//! filters built as dynamic modules run through the `envoy.filters.http.dynamic_modules` filter.
+//!
+//! The hooks and statuses are those of Envoy's HTTP filters, and the chain iterates with the
+//! semantics of Envoy's `FilterManager` (see [`crate::filter_chain`]). Request hooks run in
+//! configuration order, response hooks in reverse.
+
+pub use crate::headers::HeaderMap;
+pub use crate::stream::HeaderKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadersStatus {
+  Continue,
+  StopIteration,
+  ContinueAndDontEndStream,
+  StopAllIterationAndBuffer,
+  StopAllIterationAndWatermark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataStatus {
+  Continue,
+  StopIterationAndBuffer,
+  StopIterationAndWatermark,
+  StopIterationNoBuffer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrailersStatus {
+  Continue,
+  StopIteration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalReplyStatus {
+  Continue,
+  ContinueAndResetStream,
+}
+
+/// A response that a filter sends instead of the upstream's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalReply {
+  pub status: u32,
+  /// Added to the response headers, as `Http::Utility::sendLocalReply` does.
+  pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+  pub body: Vec<u8>,
+  /// The response code details.
+  pub details: String,
+}
+
+/// What a filter can see and do while one of its hooks runs.
+pub trait FilterCallbacks {
+  /// The header map of `kind`, if the stream has it yet.
+  fn headers(&self, kind: HeaderKind) -> Option<&HeaderMap>;
+  fn headers_mut(&mut self, kind: HeaderKind) -> Option<&mut HeaderMap>;
+  /// The chunk passed to the running body hook. Changes to it are passed on.
+  fn body_mut(&mut self) -> Option<&mut Vec<u8>>;
+  /// Ends the stream with a local reply once the hook returns. Only the first reply counts, and
+  /// none is sent from `on_local_reply` or after the stream completed.
+  fn send_local_reply(&mut self, reply: LocalReply);
+  /// Resumes request iteration that this filter stopped, once the hook returns.
+  fn continue_decoding(&mut self);
+  /// Resumes response iteration that this filter stopped, once the hook returns.
+  fn continue_encoding(&mut self);
+}
+
+/// One filter instance for one stream. Every hook has a default that continues.
+pub trait HttpFilter {
+  fn on_request_headers(
+    &mut self,
+    _cb: &mut dyn FilterCallbacks,
+    _end_stream: bool,
+  ) -> HeadersStatus {
+    HeadersStatus::Continue
+  }
+
+  fn on_request_body(&mut self, _cb: &mut dyn FilterCallbacks, _end_stream: bool) -> DataStatus {
+    DataStatus::Continue
+  }
+
+  fn on_request_trailers(&mut self, _cb: &mut dyn FilterCallbacks) -> TrailersStatus {
+    TrailersStatus::Continue
+  }
+
+  fn on_response_headers(
+    &mut self,
+    _cb: &mut dyn FilterCallbacks,
+    _end_stream: bool,
+  ) -> HeadersStatus {
+    HeadersStatus::Continue
+  }
+
+  fn on_response_body(&mut self, _cb: &mut dyn FilterCallbacks, _end_stream: bool) -> DataStatus {
+    DataStatus::Continue
+  }
+
+  fn on_response_trailers(&mut self, _cb: &mut dyn FilterCallbacks) -> TrailersStatus {
+    TrailersStatus::Continue
+  }
+
+  /// Called on every filter before a local reply is sent.
+  fn on_local_reply(
+    &mut self,
+    _cb: &mut dyn FilterCallbacks,
+    _code: u32,
+    _details: &str,
+    _reset_imminent: bool,
+  ) -> LocalReplyStatus {
+    LocalReplyStatus::Continue
+  }
+
+  /// Called once when the stream ends, however it ends.
+  fn on_stream_complete(&mut self, _cb: &mut dyn FilterCallbacks) {}
+}
+
+/// Creates a configured filter for each stream. Shared by all worker threads.
+pub trait HttpFilterFactory: Send + Sync {
+  fn create(&self) -> Box<dyn HttpFilter>;
+}

@@ -18,8 +18,9 @@ publish = false
 [workspace.dependencies]
 envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/mathetake/envoy", rev = "4d23f8e7342ee78cd701df006d1597345de59e4c" }
 httparse = "1.10"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 libloading = "0.8"
+envoy-types = "0.8"
+prost = "0.14"

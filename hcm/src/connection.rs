@@ -4,17 +4,11 @@
 
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server};
 use crate::codec::{reason_phrase, CodecError, ServerCodec, ServerEvent, StreamId};
-use crate::filter_chain::{ChainOutput, FilterChain, StreamFilter};
+use crate::filter::HttpFilterFactory;
+use crate::filter_chain::{ChainOutput, FilterChain};
 use crate::headers::HeaderMap;
 use crate::stream::{LocalReplyRequest, StreamState};
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
-
-/// Creates one filter for each stream.
-pub trait FilterFactory: Send + Sync {
-  fn create(&self, state: &Rc<RefCell<StreamState>>, index: usize) -> Box<dyn StreamFilter>;
-}
 
 /// Time and identifiers, injectable for tests.
 pub trait Environment: Send + Sync {
@@ -61,7 +55,7 @@ impl Default for Settings {
 
 pub struct Shared {
   pub settings: Settings,
-  pub filters: Vec<Box<dyn FilterFactory>>,
+  pub filters: Vec<Box<dyn HttpFilterFactory>>,
   pub env: Box<dyn Environment>,
 }
 
@@ -157,7 +151,7 @@ impl Connection {
             b"x-envoy-upstream-service-time",
             elapsed.to_string().as_bytes(),
           );
-          stream.chain.state().borrow_mut().response_headers = Some(headers);
+          stream.chain.state_mut().response_headers = Some(headers);
           stream.chain.encode_headers(end_stream)
         },
         ClientEvent::Data { data, end_stream } => {
@@ -166,7 +160,7 @@ impl Connection {
         },
         ClientEvent::Trailers(trailers) => {
           stream.upstream_response_done = true;
-          stream.chain.state().borrow_mut().response_trailers = Some(trailers);
+          stream.chain.state_mut().response_trailers = Some(trailers);
           stream.chain.encode_trailers()
         },
         ClientEvent::Error(e) => {
@@ -182,8 +176,7 @@ impl Connection {
           };
           stream
             .chain
-            .state()
-            .borrow_mut()
+            .state_mut()
             .request_local_reply(router_reply(503, reason));
           stream.chain.poll()
         },
@@ -273,7 +266,7 @@ impl Connection {
         },
         ServerEvent::Trailers { trailers, .. } => {
           if let Some(s) = self.stream.as_mut() {
-            s.chain.state().borrow_mut().request_trailers = Some(trailers);
+            s.chain.state_mut().request_trailers = Some(trailers);
             let out = s.chain.decode_trailers();
             self.apply(out);
           }
@@ -292,17 +285,11 @@ impl Connection {
     let is_head = request_headers
       .as_ref()
       .is_some_and(|h| h.get(b":method") == Some(b"HEAD"));
-    let state = Rc::new(RefCell::new(StreamState {
+    let state = StreamState {
       request_headers,
       ..Default::default()
-    }));
-    let filters = self
-      .shared
-      .filters
-      .iter()
-      .enumerate()
-      .map(|(i, f)| f.create(&state, i))
-      .collect();
+    };
+    let filters = self.shared.filters.iter().map(|f| f.create()).collect();
     let mut chain = FilterChain::new(state, filters);
     chain.set_head_request(is_head);
     ActiveStream {
@@ -383,13 +370,15 @@ impl Connection {
       let Some(stream) = self.stream.as_mut() else {
         return;
       };
-      let state = stream.chain.state().clone();
       let id = stream.id;
       let mut buf = Vec::new();
       let upstream = match output {
         ChainOutput::RequestHeaders { end_stream } => {
-          let mut state = state.borrow_mut();
-          let h = state.request_headers.get_or_insert_with(HeaderMap::new);
+          let h = stream
+            .chain
+            .state_mut()
+            .request_headers
+            .get_or_insert_with(HeaderMap::new);
           if !h.contains(b"x-envoy-expected-rq-timeout-ms") {
             h.add(b"x-envoy-expected-rq-timeout-ms", DEFAULT_ROUTE_TIMEOUT_MS);
           }
@@ -403,12 +392,22 @@ impl Connection {
           true
         },
         ChainOutput::RequestTrailers => {
-          let trailers = state.borrow().request_trailers.clone().unwrap_or_default();
+          let trailers = stream
+            .chain
+            .state()
+            .request_trailers
+            .clone()
+            .unwrap_or_default();
           self.client.encode_request_trailers(&trailers, &mut buf);
           true
         },
         ChainOutput::ResponseHeaders { end_stream } => {
-          let mut h = state.borrow().response_headers.clone().unwrap_or_default();
+          let mut h = stream
+            .chain
+            .state()
+            .response_headers
+            .clone()
+            .unwrap_or_default();
           self.finalize_response_headers(&mut h);
           self.codec.encode_headers(id, &h, end_stream, &mut buf);
           false
@@ -418,7 +417,12 @@ impl Connection {
           false
         },
         ChainOutput::ResponseTrailers => {
-          let trailers = state.borrow().response_trailers.clone().unwrap_or_default();
+          let trailers = stream
+            .chain
+            .state()
+            .response_trailers
+            .clone()
+            .unwrap_or_default();
           self.codec.encode_trailers(id, &trailers, &mut buf);
           false
         },
@@ -478,8 +482,7 @@ impl Connection {
     }
     stream
       .chain
-      .state()
-      .borrow_mut()
+      .state_mut()
       .request_local_reply(LocalReplyRequest {
         filter_index: usize::MAX,
         status,
@@ -543,7 +546,15 @@ pub fn http_date(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::filter_chain::{DataStatus, HeadersStatus, LocalReplyStatus, TrailersStatus};
+  use crate::filter::{
+    DataStatus,
+    FilterCallbacks,
+    HeaderKind,
+    HeadersStatus,
+    HttpFilter,
+    LocalReply,
+    LocalReplyStatus,
+  };
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::Mutex;
 
@@ -577,8 +588,6 @@ mod tests {
 
   struct TestFilter {
     behavior: Behavior,
-    index: usize,
-    state: Rc<RefCell<StreamState>>,
     log: Arc<Mutex<Vec<String>>>,
   }
 
@@ -588,15 +597,18 @@ mod tests {
     }
   }
 
-  impl StreamFilter for TestFilter {
-    fn on_request_headers(&mut self, end_stream: bool) -> HeadersStatus {
+  impl HttpFilter for TestFilter {
+    fn on_request_headers(
+      &mut self,
+      cb: &mut dyn FilterCallbacks,
+      end_stream: bool,
+    ) -> HeadersStatus {
       self.log(&format!("req_headers({end_stream})"));
-      let mut s = self.state.borrow_mut();
+      let headers = cb.headers_mut(HeaderKind::RequestHeaders).unwrap();
       match self.behavior {
-        Behavior::Annotate => s.request_headers.as_mut().unwrap().add(b"x-filter", b"1"),
-        Behavior::Deny if s.request_headers.as_ref().unwrap().contains(b"x-deny") => {
-          s.request_local_reply(LocalReplyRequest {
-            filter_index: self.index,
+        Behavior::Annotate => headers.add(b"x-filter", b"1"),
+        Behavior::Deny if headers.contains(b"x-deny") => {
+          cb.send_local_reply(LocalReply {
             status: 403,
             headers: vec![(b"x-denied".to_vec(), b"yes".to_vec())],
             body: b"denied".to_vec(),
@@ -609,42 +621,42 @@ mod tests {
       HeadersStatus::Continue
     }
 
-    fn on_request_body(&mut self, end_stream: bool) -> DataStatus {
+    fn on_request_body(&mut self, _cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
       self.log(&format!("req_body({end_stream})"));
       DataStatus::Continue
     }
 
-    fn on_request_trailers(&mut self) -> TrailersStatus {
-      TrailersStatus::Continue
-    }
-
-    fn on_response_headers(&mut self, end_stream: bool) -> HeadersStatus {
+    fn on_response_headers(
+      &mut self,
+      cb: &mut dyn FilterCallbacks,
+      end_stream: bool,
+    ) -> HeadersStatus {
       self.log(&format!("resp_headers({end_stream})"));
       if let Behavior::Annotate = self.behavior {
-        let mut s = self.state.borrow_mut();
-        s.response_headers
-          .as_mut()
+        cb.headers_mut(HeaderKind::ResponseHeaders)
           .unwrap()
           .add(b"x-filter-resp", b"1");
       }
       HeadersStatus::Continue
     }
 
-    fn on_response_body(&mut self, end_stream: bool) -> DataStatus {
+    fn on_response_body(&mut self, _cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
       self.log(&format!("resp_body({end_stream})"));
       DataStatus::Continue
     }
 
-    fn on_response_trailers(&mut self) -> TrailersStatus {
-      TrailersStatus::Continue
-    }
-
-    fn on_local_reply(&mut self, code: u32, _: &str, _: bool) -> LocalReplyStatus {
+    fn on_local_reply(
+      &mut self,
+      _cb: &mut dyn FilterCallbacks,
+      code: u32,
+      _: &str,
+      _: bool,
+    ) -> LocalReplyStatus {
       self.log(&format!("local_reply({code})"));
       LocalReplyStatus::Continue
     }
 
-    fn on_stream_complete(&mut self) {
+    fn on_stream_complete(&mut self, _cb: &mut dyn FilterCallbacks) {
       self.log("complete");
     }
   }
@@ -654,12 +666,10 @@ mod tests {
     log: Arc<Mutex<Vec<String>>>,
   }
 
-  impl FilterFactory for TestFactory {
-    fn create(&self, state: &Rc<RefCell<StreamState>>, index: usize) -> Box<dyn StreamFilter> {
+  impl HttpFilterFactory for TestFactory {
+    fn create(&self) -> Box<dyn HttpFilter> {
       Box::new(TestFilter {
         behavior: self.behavior,
-        index,
-        state: state.clone(),
         log: self.log.clone(),
       })
     }

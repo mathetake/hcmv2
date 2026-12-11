@@ -1,0 +1,510 @@
+//! The dynamic modules HTTP filter: runs an HTTP filter built as a dynamic module against the v2
+//! ABI (see `loader`). It is configured with Envoy's `DynamicModuleFilter`.
+//!
+//! The module calls back through the `envoy_dynamic_module_v2_callback_*` functions in
+//! `callbacks`, with the Envoy pointer this filter handed it. That pointer is a [`FilterSlot`],
+//! which holds the running hook's [`FilterCallbacks`].
+
+pub mod callbacks;
+pub mod loader;
+
+use crate::filter::{
+  DataStatus,
+  FilterCallbacks,
+  HeadersStatus,
+  HttpFilter,
+  HttpFilterFactory,
+  LocalReply,
+  LocalReplyStatus,
+  TrailersStatus,
+};
+use envoy_proxy_dynamic_modules_rust_sdk::{abi, envoy_log_warn};
+use envoy_types::pb::envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter;
+use loader::{envoy_buffer, sdk_abi_version, HttpFilterHooks, LoadedModule};
+use prost::Message;
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+pub const TYPE_URL: &str =
+  "type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter";
+
+type ModulePtr = abi::envoy_dynamic_module_type_http_filter_module_ptr;
+
+/// The parts of `DynamicModuleFilter` this filter acts on.
+#[derive(Debug, PartialEq)]
+struct Config {
+  module_name: String,
+  do_not_close: bool,
+  load_globally: bool,
+  filter_name: String,
+  /// `filter_config`, as Envoy passes it to the module.
+  filter_config: Vec<u8>,
+}
+
+impl Config {
+  fn parse(bytes: &[u8]) -> Result<Self, String> {
+    let proto = DynamicModuleFilter::decode(bytes)
+      .map_err(|e| format!("invalid DynamicModuleFilter: {e}"))?;
+    let module = proto
+      .dynamic_module_config
+      .ok_or("dynamic_module_config is required")?;
+    if module.module.is_some() {
+      return Err("dynamic_module_config.module is not supported yet: use name".to_string());
+    }
+    if proto.terminal_filter {
+      return Err("terminal_filter is not supported".to_string());
+    }
+    let filter_config = match &proto.filter_config {
+      Some(any) => crate::any::known_any_to_bytes(any)?,
+      None => Vec::new(),
+    };
+    Ok(Self {
+      module_name: module.name,
+      do_not_close: module.do_not_close,
+      load_globally: module.load_globally,
+      filter_name: proto.filter_name,
+      filter_config,
+    })
+  }
+}
+
+/// Must be called on the main thread.
+pub fn new_factory(config: &[u8]) -> Result<Box<dyn HttpFilterFactory>, String> {
+  let config = Config::parse(config)?;
+  callbacks::check_callbacks_visible()?;
+  let factory = Factory::new(&config)?;
+  let module = &factory.0.module;
+  if module.abi_version() != sdk_abi_version() {
+    envoy_log_warn!(
+      "HTTP filter module '{}' is built against ABI {} but HCM v2 against {}",
+      module.name(),
+      module.abi_version(),
+      sdk_abi_version()
+    );
+  }
+  Ok(Box::new(factory))
+}
+
+/// What a filter's Envoy pointer points at: the callbacks of the hook that is running, if any.
+#[derive(Default)]
+pub struct FilterSlot {
+  callbacks: Cell<Option<NonNull<dyn FilterCallbacks>>>,
+}
+
+impl FilterSlot {
+  /// Runs `f` with the running hook's callbacks, or returns `default` outside of a hook or when a
+  /// callback re-enters another.
+  pub fn with_callbacks<R>(&self, default: R, f: impl FnOnce(&mut dyn FilterCallbacks) -> R) -> R {
+    let Some(mut cb) = self.callbacks.take() else {
+      return default;
+    };
+    // SAFETY: `bind` keeps the callbacks alive and unaliased while they are set, and taking them
+    // out makes a nested call see none.
+    let result = f(unsafe { cb.as_mut() });
+    self.callbacks.set(Some(cb));
+    result
+  }
+
+  /// Makes `cb` available to the module's callbacks while `f` runs.
+  fn bind<R>(&self, cb: &mut dyn FilterCallbacks, f: impl FnOnce() -> R) -> R {
+    let ptr = NonNull::from(cb);
+    // SAFETY: only the lifetime is erased; the pointer is unset before `cb`'s borrow ends.
+    let ptr: NonNull<dyn FilterCallbacks> = unsafe { std::mem::transmute(ptr) };
+    let previous = self.callbacks.replace(Some(ptr));
+    let result = f();
+    self.callbacks.set(previous);
+    result
+  }
+}
+
+/// What a filter config's Envoy pointer points at. No config-level callbacks are defined yet.
+struct ConfigSlot;
+
+/// One configured module filter, shared by all workers.
+struct ModuleConfig {
+  hooks: HttpFilterHooks,
+  config_slot: NonNull<ConfigSlot>,
+  in_module_config: abi::envoy_dynamic_module_type_http_filter_config_module_ptr,
+  // Dropped last, after the module's config is destroyed.
+  module: LoadedModule,
+}
+
+// The in-module config is shared across workers, as in Envoy's HTTP filter; the slot is immutable.
+unsafe impl Send for ModuleConfig {}
+unsafe impl Sync for ModuleConfig {}
+
+impl Drop for ModuleConfig {
+  fn drop(&mut self) {
+    unsafe {
+      (self.hooks.config_destroy)(self.in_module_config);
+      drop(Box::from_raw(self.config_slot.as_ptr()));
+    }
+  }
+}
+
+struct Factory(Arc<ModuleConfig>);
+
+impl Factory {
+  fn new(config: &Config) -> Result<Self, String> {
+    let module_name = &config.module_name;
+    let module = LoadedModule::load(module_name, config.do_not_close, config.load_globally)?;
+    let hooks = HttpFilterHooks::resolve(&module)
+      .map_err(|e| format!("HTTP filter module '{module_name}': {e}"))?;
+    let config_slot = Box::into_raw(Box::new(ConfigSlot));
+    let in_module_config = unsafe {
+      (hooks.config_new)(
+        config_slot as *mut c_void,
+        envoy_buffer(config.filter_name.as_bytes()),
+        envoy_buffer(&config.filter_config),
+      )
+    };
+    if in_module_config.is_null() {
+      drop(unsafe { Box::from_raw(config_slot) });
+      return Err(format!(
+        "HTTP filter module '{module_name}' failed to create the configuration of filter '{}'",
+        config.filter_name
+      ));
+    }
+    Ok(Self(Arc::new(ModuleConfig {
+      hooks,
+      config_slot: NonNull::new(config_slot).unwrap(),
+      in_module_config,
+      module,
+    })))
+  }
+}
+
+impl HttpFilterFactory for Factory {
+  fn create(&self) -> Box<dyn HttpFilter> {
+    let slot = Box::<FilterSlot>::default();
+    let module_filter = unsafe {
+      (self.0.hooks.filter_new)(
+        self.0.in_module_config,
+        &*slot as *const FilterSlot as *mut c_void,
+      )
+    };
+    Box::new(ModuleFilter {
+      config: self.0.clone(),
+      slot,
+      module_filter,
+    })
+  }
+}
+
+struct ModuleFilter {
+  config: Arc<ModuleConfig>,
+  slot: Box<FilterSlot>,
+  module_filter: abi::envoy_dynamic_module_type_http_filter_module_ptr,
+}
+
+impl ModuleFilter {
+  fn handle(&self) -> *mut c_void {
+    &*self.slot as *const FilterSlot as *mut c_void
+  }
+
+  fn hooks(&self) -> &HttpFilterHooks {
+    &self.config.hooks
+  }
+
+  fn init_failed(&self) -> bool {
+    self.module_filter.is_null()
+  }
+
+  /// Calls a module hook with `cb` bound for the callbacks it makes.
+  fn call<R>(
+    &self,
+    cb: &mut dyn FilterCallbacks,
+    hook: impl FnOnce(&HttpFilterHooks, *mut c_void, ModulePtr) -> R,
+  ) -> R {
+    let (hooks, handle) = (self.hooks(), self.handle());
+    let module_filter = self.module_filter;
+    self.slot.bind(cb, || hook(hooks, handle, module_filter))
+  }
+}
+
+pub fn headers_status(v: u32) -> HeadersStatus {
+  match v {
+    1 => HeadersStatus::StopIteration,
+    2 => HeadersStatus::ContinueAndDontEndStream,
+    3 => HeadersStatus::StopAllIterationAndBuffer,
+    4 => HeadersStatus::StopAllIterationAndWatermark,
+    _ => HeadersStatus::Continue,
+  }
+}
+
+pub fn data_status(v: u32) -> DataStatus {
+  match v {
+    1 => DataStatus::StopIterationAndBuffer,
+    2 => DataStatus::StopIterationAndWatermark,
+    3 => DataStatus::StopIterationNoBuffer,
+    _ => DataStatus::Continue,
+  }
+}
+
+pub fn trailers_status(v: u32) -> TrailersStatus {
+  match v {
+    1 => TrailersStatus::StopIteration,
+    _ => TrailersStatus::Continue,
+  }
+}
+
+pub fn local_reply_status(v: u32) -> LocalReplyStatus {
+  match v {
+    1 => LocalReplyStatus::ContinueAndResetStream,
+    _ => LocalReplyStatus::Continue,
+  }
+}
+
+impl HttpFilter for ModuleFilter {
+  fn on_request_headers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    end_stream: bool,
+  ) -> HeadersStatus {
+    if self.init_failed() {
+      // As Envoy's HTTP filter does when the module fails to create the filter.
+      cb.send_local_reply(LocalReply {
+        status: 500,
+        details: "dynamic_module_filter_init_failed".to_string(),
+        ..Default::default()
+      });
+      return HeadersStatus::StopIteration;
+    }
+    headers_status(self.call(cb, |h, e, m| unsafe {
+      (h.request_headers)(e, m, end_stream)
+    }))
+  }
+
+  fn on_request_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
+    if self.init_failed() {
+      return DataStatus::StopIterationNoBuffer;
+    }
+    data_status(self.call(cb, |h, e, m| unsafe { (h.request_body)(e, m, end_stream) }))
+  }
+
+  fn on_request_trailers(&mut self, cb: &mut dyn FilterCallbacks) -> TrailersStatus {
+    if self.init_failed() {
+      return TrailersStatus::StopIteration;
+    }
+    trailers_status(self.call(cb, |h, e, m| unsafe { (h.request_trailers)(e, m) }))
+  }
+
+  fn on_response_headers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    end_stream: bool,
+  ) -> HeadersStatus {
+    if self.init_failed() {
+      return HeadersStatus::Continue;
+    }
+    headers_status(self.call(cb, |h, e, m| unsafe {
+      (h.response_headers)(e, m, end_stream)
+    }))
+  }
+
+  fn on_response_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
+    if self.init_failed() {
+      return DataStatus::Continue;
+    }
+    data_status(self.call(cb, |h, e, m| unsafe { (h.response_body)(e, m, end_stream) }))
+  }
+
+  fn on_response_trailers(&mut self, cb: &mut dyn FilterCallbacks) -> TrailersStatus {
+    if self.init_failed() {
+      return TrailersStatus::Continue;
+    }
+    trailers_status(self.call(cb, |h, e, m| unsafe { (h.response_trailers)(e, m) }))
+  }
+
+  fn on_local_reply(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    code: u32,
+    details: &str,
+    reset_imminent: bool,
+  ) -> LocalReplyStatus {
+    let Some(hook) = self.hooks().local_reply else {
+      return LocalReplyStatus::Continue;
+    };
+    if self.init_failed() {
+      return LocalReplyStatus::Continue;
+    }
+    local_reply_status(self.call(cb, |_, e, m| unsafe {
+      hook(e, m, code, envoy_buffer(details.as_bytes()), reset_imminent)
+    }))
+  }
+
+  fn on_stream_complete(&mut self, cb: &mut dyn FilterCallbacks) {
+    if !self.init_failed() {
+      self.call(cb, |h, e, m| unsafe { (h.stream_complete)(e, m) });
+    }
+  }
+}
+
+impl Drop for ModuleFilter {
+  fn drop(&mut self) {
+    if !self.init_failed() {
+      unsafe { (self.hooks().filter_destroy)(self.module_filter) };
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::filter::{HeaderKind, HeaderMap};
+  use crate::with;
+  use envoy_types::pb::envoy::extensions::dynamic_modules::v3::DynamicModuleConfig;
+  use envoy_types::pb::google::protobuf::{Any, StringValue};
+
+  #[test]
+  fn status_mapping_matches_the_abi() {
+    assert_eq!(headers_status(0), HeadersStatus::Continue);
+    assert_eq!(headers_status(1), HeadersStatus::StopIteration);
+    assert_eq!(headers_status(2), HeadersStatus::ContinueAndDontEndStream);
+    assert_eq!(headers_status(3), HeadersStatus::StopAllIterationAndBuffer);
+    assert_eq!(
+      headers_status(4),
+      HeadersStatus::StopAllIterationAndWatermark
+    );
+    assert_eq!(headers_status(99), HeadersStatus::Continue);
+    assert_eq!(data_status(0), DataStatus::Continue);
+    assert_eq!(data_status(1), DataStatus::StopIterationAndBuffer);
+    assert_eq!(data_status(2), DataStatus::StopIterationAndWatermark);
+    assert_eq!(data_status(3), DataStatus::StopIterationNoBuffer);
+    assert_eq!(data_status(99), DataStatus::Continue);
+    assert_eq!(trailers_status(1), TrailersStatus::StopIteration);
+    assert_eq!(trailers_status(7), TrailersStatus::Continue);
+    assert_eq!(
+      local_reply_status(1),
+      LocalReplyStatus::ContinueAndResetStream
+    );
+    assert_eq!(local_reply_status(0), LocalReplyStatus::Continue);
+  }
+
+  fn proto(f: impl FnOnce(&mut DynamicModuleFilter)) -> Vec<u8> {
+    with(f).encode_to_vec()
+  }
+
+  fn module_config(name: &str) -> Option<DynamicModuleConfig> {
+    Some(with(|m: &mut DynamicModuleConfig| {
+      m.name = name.to_string()
+    }))
+  }
+
+  fn string_any(value: Vec<u8>) -> Option<Any> {
+    Some(with(|a: &mut Any| {
+      a.type_url = "type.googleapis.com/google.protobuf.StringValue".to_string();
+      a.value = value;
+    }))
+  }
+
+  #[test]
+  fn config_fields_and_filter_config_encoding() {
+    let c = Config::parse(&proto(|f| {
+      f.dynamic_module_config = Some(with(|m: &mut DynamicModuleConfig| {
+        m.name = "m".to_string();
+        m.do_not_close = true;
+        m.load_globally = true;
+      }));
+      f.filter_name = "f".to_string();
+      f.filter_config =
+        string_any(with(|s: &mut StringValue| s.value = "raw".to_string()).encode_to_vec());
+    }))
+    .unwrap();
+    assert_eq!(
+      c,
+      Config {
+        module_name: "m".to_string(),
+        do_not_close: true,
+        load_globally: true,
+        filter_name: "f".to_string(),
+        filter_config: b"raw".to_vec(),
+      }
+    );
+    let c = Config::parse(&proto(|f| f.dynamic_module_config = module_config("o"))).unwrap();
+    assert_eq!(c.filter_config, b"");
+    assert!(!c.do_not_close);
+  }
+
+  #[test]
+  fn invalid_config_is_rejected() {
+    let err = |bytes: &[u8]| new_factory(bytes).err().unwrap();
+    assert!(err(b"\xff").starts_with("invalid DynamicModuleFilter"));
+    assert_eq!(err(&proto(|_| {})), "dynamic_module_config is required");
+    assert!(err(&proto(|f| {
+      f.dynamic_module_config = module_config("m");
+      f.terminal_filter = true;
+    }))
+    .contains("terminal_filter"));
+    assert!(err(&proto(|f| {
+      f.dynamic_module_config = Some(with(|m: &mut DynamicModuleConfig| {
+        m.module = Some(Default::default());
+      }));
+    }))
+    .contains("module is not supported yet"));
+    assert!(err(&proto(|f| {
+      f.dynamic_module_config = module_config("m");
+      f.filter_config = string_any(vec![0xff]);
+    }))
+    .starts_with("invalid type.googleapis.com/google.protobuf.StringValue"));
+  }
+
+  #[test]
+  fn modules_need_visible_callbacks() {
+    // A unit test binary does not export the callbacks, as an HCM v2 loaded without
+    // load_globally would not.
+    let e = new_factory(&proto(|f| f.dynamic_module_config = module_config("x")))
+      .err()
+      .unwrap();
+    assert!(e.contains("load_globally: true"), "{e}");
+  }
+
+  struct Recorder {
+    headers: HeaderMap,
+    continued: usize,
+  }
+
+  impl FilterCallbacks for Recorder {
+    fn headers(&self, _: HeaderKind) -> Option<&HeaderMap> {
+      Some(&self.headers)
+    }
+
+    fn headers_mut(&mut self, _: HeaderKind) -> Option<&mut HeaderMap> {
+      Some(&mut self.headers)
+    }
+
+    fn body_mut(&mut self) -> Option<&mut Vec<u8>> {
+      None
+    }
+
+    fn send_local_reply(&mut self, _: LocalReply) {}
+
+    fn continue_decoding(&mut self) {
+      self.continued += 1;
+    }
+
+    fn continue_encoding(&mut self) {}
+  }
+
+  #[test]
+  fn slot_exposes_callbacks_only_while_bound() {
+    let slot = FilterSlot::default();
+    assert_eq!(slot.with_callbacks(0, |_| 1), 0);
+    let mut rec = Recorder {
+      headers: HeaderMap::new(),
+      continued: 0,
+    };
+    let nested_saw_none = slot.bind(&mut rec, || {
+      slot.with_callbacks(false, |cb| {
+        cb.continue_decoding();
+        slot.with_callbacks(true, |_| false)
+      })
+    });
+    assert!(nested_saw_none);
+    assert_eq!(rec.continued, 1);
+    assert_eq!(slot.with_callbacks(0, |_| 1), 0);
+  }
+}

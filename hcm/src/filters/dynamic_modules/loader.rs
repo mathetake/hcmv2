@@ -1,7 +1,7 @@
 //! Loads HTTP-filter modules built against the v2 ABI: the dynamic-modules HTTP filter ABI with
 //! every symbol renamed from `envoy_dynamic_module_*` to `envoy_dynamic_module_v2_*`. A module
 //! exports `envoy_dynamic_module_v2_on_*` hooks and imports `envoy_dynamic_module_v2_callback_*`
-//! callbacks, which HCM v2 defines (see `super`). Modules are found the way Envoy finds dynamic
+//! callbacks, which `super::callbacks` defines. Modules are found the way Envoy finds dynamic
 //! modules.
 
 use envoy_proxy_dynamic_modules_rust_sdk::abi;
@@ -111,8 +111,8 @@ impl LoadedModule {
   }
 }
 
-/// The ABI version HCM v2 is built against.
-pub fn host_abi_version() -> &'static str {
+/// The ABI version of the SDK this filter is built with, which v2 modules should match.
+pub fn sdk_abi_version() -> &'static str {
   CStr::from_bytes_with_nul(abi::envoy_dynamic_modules_abi_version)
     .ok()
     .and_then(|v| v.to_str().ok())
@@ -228,12 +228,8 @@ mod tests {
   }
 
   #[test]
-  fn host_abi_version_is_the_sdk_version() {
-    assert!(
-      host_abi_version().starts_with('v'),
-      "{}",
-      host_abi_version()
-    );
+  fn sdk_abi_version_is_a_version() {
+    assert!(sdk_abi_version().starts_with('v'), "{}", sdk_abi_version());
   }
 
   #[test]

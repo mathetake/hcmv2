@@ -204,7 +204,7 @@ fn hcm_v2_with_filters_needs_load_globally() {
   };
   let backend = Backend::start();
   let Err(log) = Envoy::try_start(&envoy_bin, &module_dir(), backend.port, false) else {
-    panic!("envoy started with HCM v2 hosting filters without load_globally");
+    panic!("envoy started HCM v2 with a dynamic module filter without load_globally");
   };
   assert!(
     log.contains("load the HCM v2 module with load_globally: true"),

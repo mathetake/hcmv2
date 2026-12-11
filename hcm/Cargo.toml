@@ -1,6 +1,6 @@
 [package]
 name = "hcm_v2"
-description = "An HTTP connection manager that runs as an Envoy network-filter dynamic module."
+description = "A replacement for Envoy's HTTP connection manager, as a network-filter dynamic module."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,8 +13,9 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 envoy-proxy-dynamic-modules-rust-sdk = { workspace = true }
 httparse = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 libc = { workspace = true }
 libloading = { workspace = true }
+envoy-types = { workspace = true }
+prost = { workspace = true }

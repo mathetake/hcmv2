@@ -1,25 +1,24 @@
 # HCM v2
 
-An HTTP/1.1 connection manager for [Envoy](https://github.com/envoyproxy/envoy), written in Rust as
-a network-filter dynamic module. It does not use Envoy's HTTP connection manager, codecs or router:
-it parses HTTP itself (with `httparse`), runs HTTP-filter modules, and sends requests upstream
-through the `tcp_proxy` filter that follows it in the filter chain.
+A replacement for Envoy's HTTP connection manager, written in Rust as a terminal network-filter
+dynamic module. It does not use Envoy's HTTP connection manager, codecs, router or HTTP connection
+pools: it parses and encodes HTTP itself, runs HTTP-filter modules and manages its own upstream
+connections. It isn't tied to one HTTP version.
 
+## Status
+
+Early. It speaks HTTP/1.1 only, parsed with `httparse`, and still sends requests upstream through
+the `tcp_proxy` filter that follows it in the filter chain. Making it terminal, opening upstream
+connections itself, needs a new Envoy ABI and comes next.
 [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) lists where it behaves differently from Envoy's HTTP
 connection manager.
 
-## HTTP filters
+## Configuration
 
-HCM v2 runs HTTP-filter modules built against the v2 ABI: Envoy's dynamic-module HTTP filter ABI
-(`abi.h`) with every `envoy_dynamic_module_` symbol renamed to `envoy_dynamic_module_v2_`. A filter
-module exports the `envoy_dynamic_module_v2_on_*` hooks and imports the
-`envoy_dynamic_module_v2_callback_*` callbacks, which HCM v2 defines (`hcm/src/host`).
-
-Filter modules are found the way Envoy finds dynamic modules: `lib<name>.so` in
-`ENVOY_DYNAMIC_MODULES_SEARCH_PATH`, then the dynamic linker's search path.
-
-The callbacks must be visible to the filter modules, so HCM v2 must either be linked into Envoy as a
-static module, or be loaded with `load_globally: true`:
+The configuration is Envoy's `HttpConnectionManager`, unchanged: move the HTTP connection manager's
+`typed_config` into the dynamic module network filter's `filter_config`. Envoy passes it to HCM v2
+serialized, and HCM v2 aims to treat every field as Envoy's HTTP connection manager does. Fields it
+does not act on yet are named in a warning when the configuration loads.
 
 ```yaml
 - name: hcm_v2
@@ -28,10 +27,25 @@ static module, or be loaded with `load_globally: true`:
     dynamic_module_config: {name: hcm_v2, load_globally: true}
     filter_name: hcm_v2
     filter_config:
-      "@type": type.googleapis.com/google.protobuf.StringValue
-      value: |
-        {"cluster": "backend",
-         "http_filters": [{"dynamic_module_config": {"name": "my_filter"}, "filter_name": "f"}]}
+      "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+      stat_prefix: ingress
+      route_config:
+        virtual_hosts:
+        - name: all
+          domains: ["*"]
+          routes:
+          - match: {prefix: "/"}
+            route: {cluster: backend}
+      http_filters:
+      - name: my_filter
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+          dynamic_module_config: {name: my_filter}
+          filter_name: f
+      - name: envoy.filters.http.router
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+# Until HCM v2 is terminal.
 - name: envoy.filters.network.tcp_proxy
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
@@ -39,6 +53,26 @@ static module, or be loaded with `load_globally: true`:
     cluster: backend
     max_early_data_bytes: 65536
 ```
+
+## HTTP filters
+
+HTTP filters implement HCM v2's filter API (`hcm/src/filter.rs`): the hooks of Envoy's HTTP filters,
+called with the callbacks a filter uses on its stream. `hcm/src/filters` maps the type URL of a
+filter's `typed_config` to its implementation. The router is HCM v2 itself.
+
+### Dynamic modules
+
+The dynamic modules filter (`hcm/src/filters/dynamic_modules`), configured with Envoy's
+`DynamicModuleFilter`, runs HTTP filters built as dynamic modules against the v2 ABI: Envoy's
+dynamic-module HTTP filter ABI (`abi.h`) with every `envoy_dynamic_module_` symbol renamed to
+`envoy_dynamic_module_v2_`. A module exports the `envoy_dynamic_module_v2_on_*` hooks and imports the
+`envoy_dynamic_module_v2_callback_*` callbacks, which the filter defines on top of the filter API.
+
+Modules are found the way Envoy finds dynamic modules: `lib<name>.so` in
+`ENVOY_DYNAMIC_MODULES_SEARCH_PATH`, then the dynamic linker's search path.
+
+The callbacks must be visible to the modules, so HCM v2 must either be linked into Envoy as a static
+module, or be loaded with `load_globally: true`.
 
 ## Building and testing
 
