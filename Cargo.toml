@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["hcm", "testing/compat", "testing/filters/recorder"]
+members = [
+  "hcm",
+  "testing/compat",
+  "testing/filters/recorder",
+  "testing/filters/recorder_v1",
+  "testing/filters/recorder_v2",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,8 +16,10 @@ repository = "https://github.com/mathetake/hcmv2"
 publish = false
 
 [workspace.dependencies]
-envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/mathetake/envoy", rev = "e93f0390fe496d001fa3ceda8e5719f477932fcc" }
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/mathetake/envoy", rev = "4d23f8e7342ee78cd701df006d1597345de59e4c" }
 httparse = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+libloading = "0.8"

@@ -1,16 +1,16 @@
-//! Loads hosted HTTP-filter modules through Envoy's module loader, so search paths, static modules
-//! and `on_program_init` tracking are the same as for the existing HTTP filter.
+//! Loads HTTP-filter modules built against the v2 ABI: the dynamic-modules HTTP filter ABI with
+//! every symbol renamed from `envoy_dynamic_module_*` to `envoy_dynamic_module_v2_*`. A module
+//! exports `envoy_dynamic_module_v2_on_*` hooks and imports `envoy_dynamic_module_v2_callback_*`
+//! callbacks, which HCM v2 defines (see `super`). Modules are found the way Envoy finds dynamic
+//! modules.
 
 use envoy_proxy_dynamic_modules_rust_sdk::abi;
-use std::ffi::c_void;
+use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LOCAL, RTLD_NOW};
+use std::ffi::{c_void, CStr};
 use std::os::raw::c_char;
+use std::path::Path;
 
-pub fn module_buffer(s: &[u8]) -> abi::envoy_dynamic_module_type_module_buffer {
-  abi::envoy_dynamic_module_type_module_buffer {
-    ptr: s.as_ptr() as *const c_char,
-    length: s.len(),
-  }
-}
+const SEARCH_PATH_ENV: &str = "ENVOY_DYNAMIC_MODULES_SEARCH_PATH";
 
 pub fn envoy_buffer(s: &[u8]) -> abi::envoy_dynamic_module_type_envoy_buffer {
   abi::envoy_dynamic_module_type_envoy_buffer {
@@ -20,53 +20,103 @@ pub fn envoy_buffer(s: &[u8]) -> abi::envoy_dynamic_module_type_envoy_buffer {
 }
 
 pub struct LoadedModule {
-  raw: abi::envoy_dynamic_module_type_dynamic_module_envoy_ptr,
+  library: Library,
   name: String,
+  abi_version: String,
 }
 
-// The handle is only used to look up symbols and is released on drop; Envoy's module object is
-// immutable after loading.
-unsafe impl Send for LoadedModule {}
-unsafe impl Sync for LoadedModule {}
-
 impl LoadedModule {
-  /// Must be called on the main thread.
+  /// Loads `lib<name>.so` from `ENVOY_DYNAMIC_MODULES_SEARCH_PATH` (default: the current
+  /// directory), falling back to the dynamic linker's search, and runs its program init hook.
   pub fn load(name: &str, do_not_close: bool, load_globally: bool) -> Result<Self, String> {
-    let raw = unsafe {
-      abi::envoy_dynamic_module_callback_dynamic_module_load(
-        module_buffer(name.as_bytes()),
-        do_not_close,
-        load_globally,
-      )
-    };
-    if raw.is_null() {
-      return Err(format!("failed to load dynamic module '{name}'"));
+    let dir = std::env::var_os(SEARCH_PATH_ENV).unwrap_or_else(|| ".".into());
+    Self::load_from(Path::new(&dir), name, do_not_close, load_globally)
+  }
+
+  pub fn load_from(
+    dir: &Path,
+    name: &str,
+    do_not_close: bool,
+    load_globally: bool,
+  ) -> Result<Self, String> {
+    let file = format!("lib{name}.so");
+    // Unlike Envoy, resolve every symbol now, so that a module that needs a callback HCM v2 does
+    // not define fails here rather than when it calls it.
+    let mut flags = RTLD_NOW
+      | if load_globally {
+        RTLD_GLOBAL
+      } else {
+        RTLD_LOCAL
+      };
+    if do_not_close {
+      flags |= libc::RTLD_NODELETE;
     }
-    Ok(Self {
-      raw,
+    let path = std::path::absolute(dir.join(&file)).map_err(|e| e.to_string())?;
+    let opened = if path.exists() {
+      unsafe { Library::open(Some(&path), flags) }
+    } else {
+      unsafe { Library::open(Some(&file), flags) }
+    };
+    let library = opened.map_err(|e| format!("failed to load HTTP filter module '{name}': {e}"))?;
+    let mut module = Self {
+      library,
       name: name.to_string(),
-    })
+      abi_version: String::new(),
+    };
+    module.abi_version = module.program_init()?;
+    Ok(module)
+  }
+
+  fn program_init(&self) -> Result<String, String> {
+    let init = self
+      .symbol("envoy_dynamic_module_v2_on_program_init")
+      .ok_or_else(|| {
+        format!(
+          "HTTP filter module '{}' is not a v2 module: missing \
+           envoy_dynamic_module_v2_on_program_init",
+          self.name
+        )
+      })?;
+    // SAFETY: the symbol has this signature by the ABI.
+    let init = unsafe { std::mem::transmute::<*mut c_void, ProgramInitFn>(init) };
+    let version = unsafe { init() };
+    if version.is_null() {
+      return Err(format!(
+        "HTTP filter module '{}' failed to initialize",
+        self.name
+      ));
+    }
+    Ok(
+      unsafe { CStr::from_ptr(version) }
+        .to_string_lossy()
+        .into_owned(),
+    )
   }
 
   pub fn name(&self) -> &str {
     &self.name
   }
 
+  /// The ABI version the module was built against, from its program init hook.
+  pub fn abi_version(&self) -> &str {
+    &self.abi_version
+  }
+
   pub fn symbol(&self, symbol: &str) -> Option<*mut c_void> {
-    let p = unsafe {
-      abi::envoy_dynamic_module_callback_dynamic_module_get_symbol(
-        self.raw,
-        module_buffer(symbol.as_bytes()),
-      )
-    };
-    (!p.is_null()).then_some(p)
+    let mut name = symbol.as_bytes().to_vec();
+    name.push(0);
+    unsafe { self.library.get::<*mut c_void>(&name) }
+      .ok()
+      .map(|s| *s)
   }
 }
 
-impl Drop for LoadedModule {
-  fn drop(&mut self) {
-    unsafe { abi::envoy_dynamic_module_callback_dynamic_module_release(self.raw) };
-  }
+/// The ABI version HCM v2 is built against.
+pub fn host_abi_version() -> &'static str {
+  CStr::from_bytes_with_nul(abi::envoy_dynamic_modules_abi_version)
+    .ok()
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or_default()
 }
 
 type ConfigEnvoyPtr = abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr;
@@ -75,6 +125,7 @@ type FilterEnvoyPtr = abi::envoy_dynamic_module_type_http_filter_envoy_ptr;
 type FilterModulePtr = abi::envoy_dynamic_module_type_http_filter_module_ptr;
 type EnvoyBuffer = abi::envoy_dynamic_module_type_envoy_buffer;
 
+type ProgramInitFn = unsafe extern "C" fn() -> *const c_char;
 // Statuses come back as plain integers so that an out-of-range value from a module is not UB.
 pub type ConfigNewFn =
   unsafe extern "C" fn(ConfigEnvoyPtr, EnvoyBuffer, EnvoyBuffer) -> ConfigModulePtr;
@@ -112,8 +163,8 @@ impl HttpFilterHooks {
   pub fn resolve_with(lookup: impl Fn(&str) -> Option<*mut c_void>) -> Result<Self, String> {
     macro_rules! required {
       ($name:literal, $ty:ty) => {{
-        let p = lookup(concat!("envoy_dynamic_module_on_", $name))
-          .ok_or_else(|| concat!("missing envoy_dynamic_module_on_", $name).to_string())?;
+        let p = lookup(concat!("envoy_dynamic_module_v2_on_", $name))
+          .ok_or_else(|| concat!("missing envoy_dynamic_module_v2_on_", $name).to_string())?;
         // SAFETY: the symbol has this signature by the ABI.
         unsafe { std::mem::transmute::<*mut c_void, $ty>(p) }
       }};
@@ -130,7 +181,7 @@ impl HttpFilterHooks {
       response_trailers: required!("http_filter_response_trailers", TrailersHookFn),
       stream_complete: required!("http_filter_stream_complete", StreamCompleteFn),
       filter_destroy: required!("http_filter_destroy", FilterDestroyFn),
-      local_reply: lookup("envoy_dynamic_module_on_http_filter_local_reply")
+      local_reply: lookup("envoy_dynamic_module_v2_on_http_filter_local_reply")
         .map(|p| unsafe { std::mem::transmute::<*mut c_void, LocalReplyFn>(p) }),
     })
   }
@@ -149,7 +200,7 @@ mod tests {
     assert!(all.local_reply.is_some());
 
     let without_local_reply = HttpFilterHooks::resolve_with(|name| {
-      (name != "envoy_dynamic_module_on_http_filter_local_reply").then_some(p)
+      (name != "envoy_dynamic_module_v2_on_http_filter_local_reply").then_some(p)
     })
     .unwrap();
     assert!(without_local_reply.local_reply.is_none());
@@ -159,81 +210,73 @@ mod tests {
   fn missing_required_hook_is_an_error() {
     let p = dummy as *mut c_void;
     let err = HttpFilterHooks::resolve_with(|name| {
-      (name != "envoy_dynamic_module_on_http_filter_stream_complete").then_some(p)
+      (name != "envoy_dynamic_module_v2_on_http_filter_stream_complete").then_some(p)
     })
     .err()
     .unwrap();
     assert_eq!(
       err,
-      "missing envoy_dynamic_module_on_http_filter_stream_complete"
+      "missing envoy_dynamic_module_v2_on_http_filter_stream_complete"
     );
   }
 
   #[test]
   fn buffers_point_at_the_bytes() {
     let s = b"abc";
-    let m = module_buffer(s);
-    assert_eq!((m.ptr as *const u8, m.length), (s.as_ptr(), 3));
     let e = envoy_buffer(s);
     assert_eq!((e.ptr as *const u8, e.length), (s.as_ptr(), 3));
   }
-}
 
-/// Stand-ins for Envoy's module loader in unit tests: only `present` loads, and it has no symbols.
-#[cfg(test)]
-mod loader_stubs {
-  use super::abi;
-  use std::ffi::c_void;
-  use std::sync::atomic::{AtomicUsize, Ordering};
-
-  pub static RELEASED: AtomicUsize = AtomicUsize::new(0);
-  const PRESENT: usize = 0x10;
-
-  #[no_mangle]
-  extern "C" fn envoy_dynamic_module_callback_dynamic_module_load(
-    name: abi::envoy_dynamic_module_type_module_buffer,
-    _do_not_close: bool,
-    _load_globally: bool,
-  ) -> abi::envoy_dynamic_module_type_dynamic_module_envoy_ptr {
-    let name = unsafe { std::slice::from_raw_parts(name.ptr as *const u8, name.length) };
-    if name == b"present" {
-      PRESENT as *mut c_void
-    } else {
-      std::ptr::null_mut()
-    }
-  }
-
-  #[no_mangle]
-  extern "C" fn envoy_dynamic_module_callback_dynamic_module_get_symbol(
-    _module: abi::envoy_dynamic_module_type_dynamic_module_envoy_ptr,
-    _symbol: abi::envoy_dynamic_module_type_module_buffer,
-  ) -> *mut c_void {
-    std::ptr::null_mut()
-  }
-
-  #[no_mangle]
-  extern "C" fn envoy_dynamic_module_callback_dynamic_module_release(
-    module: abi::envoy_dynamic_module_type_dynamic_module_envoy_ptr,
-  ) {
-    assert_eq!(module as usize, PRESENT);
-    RELEASED.fetch_add(1, Ordering::SeqCst);
+  #[test]
+  fn host_abi_version_is_the_sdk_version() {
+    assert!(
+      host_abi_version().starts_with('v'),
+      "{}",
+      host_abi_version()
+    );
   }
 
   #[test]
-  fn load_lookup_and_release() {
-    use super::{HttpFilterHooks, LoadedModule};
-    let err = LoadedModule::load("absent", false, false).err().unwrap();
-    assert_eq!(err, "failed to load dynamic module 'absent'");
+  fn missing_module_is_an_error() {
+    let dir = std::env::temp_dir();
+    let err = LoadedModule::load_from(&dir, "hcm_v2_no_such_module", false, false)
+      .err()
+      .unwrap();
+    assert!(
+      err.starts_with("failed to load HTTP filter module 'hcm_v2_no_such_module': "),
+      "{err}"
+    );
+  }
 
-    let before = RELEASED.load(Ordering::SeqCst);
-    let m = LoadedModule::load("present", false, false).unwrap();
-    assert_eq!(m.name(), "present");
-    assert!(m
-      .symbol("envoy_dynamic_module_on_http_filter_new")
+  #[test]
+  fn file_that_is_not_a_shared_object_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("hcm_v2_loader_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("libbroken.so"), b"not an ELF file").unwrap();
+    let err = LoadedModule::load_from(&dir, "broken", true, true)
+      .err()
+      .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(err.contains("libbroken.so"), "{err}");
+  }
+
+  #[test]
+  fn module_without_the_v2_init_hook_is_rejected() {
+    // The test binary itself has no v2 hooks.
+    let module = LoadedModule {
+      library: Library::this(),
+      name: "self".to_string(),
+      abi_version: String::new(),
+    };
+    let err = module.program_init().err().unwrap();
+    assert_eq!(
+      err,
+      "HTTP filter module 'self' is not a v2 module: missing \
+       envoy_dynamic_module_v2_on_program_init"
+    );
+    assert!(module.symbol("malloc").is_some());
+    assert!(module
+      .symbol("envoy_dynamic_module_v2_on_http_filter_new")
       .is_none());
-    let err = HttpFilterHooks::resolve(&m).err().unwrap();
-    assert!(err.starts_with("missing envoy_dynamic_module_on_"), "{err}");
-    drop(m);
-    assert_eq!(RELEASED.load(Ordering::SeqCst), before + 1);
   }
 }

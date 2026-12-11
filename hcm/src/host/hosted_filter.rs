@@ -1,6 +1,6 @@
-//! A hosted HTTP-filter module: an unmodified `.so` written against the dynamic-modules HTTP
-//! filter ABI. It is handed tagged handles in place of Envoy pointers, so the callbacks it makes
-//! are forwarded by Envoy to this module's `envoy_dynamic_module_on_hosted_*` hooks.
+//! A hosted HTTP-filter module: a `.so` built against the v2 ABI (see `super::loader`). The Envoy
+//! pointers it is handed point at HCM v2 objects, which the `envoy_dynamic_module_v2_callback_*`
+//! functions in `super` read.
 
 use super::loader::{envoy_buffer, HttpFilterHooks, LoadedModule};
 use crate::filter_chain::{
@@ -18,47 +18,15 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// The token Envoy returned from `register_http_filter_host` for this module.
-#[derive(Clone, Copy, Debug)]
-pub struct HostToken(pub abi::envoy_dynamic_module_type_http_filter_host_envoy_ptr);
-
-// The token is an immutable, process-lifetime Envoy object.
-unsafe impl Send for HostToken {}
-unsafe impl Sync for HostToken {}
-
-fn tagged(handle: &abi::envoy_dynamic_module_type_hosted_http_handle) -> *mut c_void {
-  let addr = handle as *const _ as usize;
-  debug_assert_eq!(addr & 1, 0);
-  (addr | 1) as *mut c_void
-}
-
-/// What a filter-level callback reaches through `host_obj`.
-#[repr(C)]
+/// What a filter's Envoy pointer points at.
 pub struct FilterSlot {
-  handle: abi::envoy_dynamic_module_type_hosted_http_handle,
   pub state: *const RefCell<StreamState>,
   pub index: usize,
 }
 
-#[cfg(test)]
-impl FilterSlot {
-  pub fn for_test(state: *const RefCell<StreamState>, index: usize) -> Self {
-    Self {
-      handle: abi::envoy_dynamic_module_type_hosted_http_handle {
-        host: std::ptr::null(),
-        host_obj: std::ptr::null_mut(),
-      },
-      state,
-      index,
-    }
-  }
-}
-
-/// What a config-level callback reaches through `host_obj`. No config-level callbacks are
-/// implemented yet, so Envoy returns their failure values.
-#[repr(C)]
+/// What a filter config's Envoy pointer points at. No config-level callbacks are defined yet.
 struct ConfigSlot {
-  handle: abi::envoy_dynamic_module_type_hosted_http_handle,
+  _filter_name: String,
 }
 
 pub struct FilterSettings<'a> {
@@ -71,7 +39,6 @@ pub struct FilterSettings<'a> {
 
 /// One configured hosted filter, shared by all workers.
 pub struct HostedFilterFactory {
-  host: HostToken,
   hooks: HttpFilterHooks,
   config_slot: NonNull<ConfigSlot>,
   in_module_config: abi::envoy_dynamic_module_type_http_filter_config_module_ptr,
@@ -86,24 +53,20 @@ unsafe impl Sync for HostedFilterFactory {}
 
 impl HostedFilterFactory {
   /// Must be called on the main thread.
-  pub fn new(host: HostToken, settings: &FilterSettings) -> Result<Self, String> {
+  pub fn new(settings: &FilterSettings) -> Result<Self, String> {
     let module = LoadedModule::load(
       settings.module_name,
       settings.do_not_close,
       settings.load_globally,
     )?;
     let hooks = HttpFilterHooks::resolve(&module)
-      .map_err(|e| format!("dynamic module '{}': {e}", settings.module_name))?;
+      .map_err(|e| format!("HTTP filter module '{}': {e}", settings.module_name))?;
     let config_slot = Box::into_raw(Box::new(ConfigSlot {
-      handle: abi::envoy_dynamic_module_type_hosted_http_handle {
-        host: host.0,
-        host_obj: std::ptr::null_mut(),
-      },
+      _filter_name: settings.filter_name.to_string(),
     }));
     let in_module_config = unsafe {
-      (*config_slot).handle.host_obj = config_slot as *mut c_void;
       (hooks.config_new)(
-        tagged(&(*config_slot).handle),
+        config_slot as *mut c_void,
         envoy_buffer(settings.filter_name.as_bytes()),
         envoy_buffer(settings.filter_config),
       )
@@ -111,12 +74,11 @@ impl HostedFilterFactory {
     if in_module_config.is_null() {
       drop(unsafe { Box::from_raw(config_slot) });
       return Err(format!(
-        "dynamic module '{}' failed to create the configuration of filter '{}'",
+        "HTTP filter module '{}' failed to create the configuration of filter '{}'",
         settings.module_name, settings.filter_name
       ));
     }
     Ok(Self {
-      host,
       hooks,
       config_slot: NonNull::new(config_slot).unwrap(),
       in_module_config,
@@ -129,8 +91,8 @@ impl HostedFilterFactory {
     &self.filter_name
   }
 
-  pub fn module_name(&self) -> &str {
-    self.module.name()
+  pub fn module(&self) -> &LoadedModule {
+    &self.module
   }
 
   /// Creates the module's filter for one stream. `index` is the filter's position in the chain.
@@ -140,17 +102,11 @@ impl HostedFilterFactory {
     index: usize,
   ) -> HostedFilter {
     let slot = Box::into_raw(Box::new(FilterSlot {
-      handle: abi::envoy_dynamic_module_type_hosted_http_handle {
-        host: self.host.0,
-        host_obj: std::ptr::null_mut(),
-      },
       state: Rc::as_ptr(state),
       index,
     }));
-    let module_filter = unsafe {
-      (*slot).handle.host_obj = slot as *mut c_void;
-      (self.hooks.filter_new)(self.in_module_config, tagged(&(*slot).handle))
-    };
+    let module_filter =
+      unsafe { (self.hooks.filter_new)(self.in_module_config, slot as *mut c_void) };
     HostedFilter {
       factory: self.clone(),
       slot: NonNull::new(slot).unwrap(),
@@ -179,7 +135,7 @@ pub struct HostedFilter {
 
 impl HostedFilter {
   fn handle(&self) -> *mut c_void {
-    tagged(unsafe { &self.slot.as_ref().handle })
+    self.slot.as_ptr() as *mut c_void
   }
 
   fn hooks(&self) -> &HttpFilterHooks {
@@ -326,17 +282,6 @@ impl Drop for HostedFilter {
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn tagged_sets_the_low_bit() {
-    let h = abi::envoy_dynamic_module_type_hosted_http_handle {
-      host: std::ptr::null(),
-      host_obj: std::ptr::null_mut(),
-    };
-    let t = tagged(&h) as usize;
-    assert_eq!(t & 1, 1);
-    assert_eq!(t & !1, &h as *const _ as usize);
-  }
 
   #[test]
   fn status_mapping_matches_the_abi() {

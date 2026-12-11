@@ -154,7 +154,11 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     return;
   };
   let modules = module_dir();
-  for lib in ["libhcm_v2.so", "libhcm_v2_recorder.so"] {
+  for lib in [
+    "libhcm_v2.so",
+    "libhcm_v2_recorder_v1.so",
+    "libhcm_v2_recorder_v2.so",
+  ] {
     assert!(
       modules.join(lib).exists(),
       "{} is missing; run `cargo build --workspace` first",
@@ -189,5 +193,21 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
       .filter(|l| l.contains("[error]") || l.contains("[critical]") || l.contains("[warning]"))
       .collect::<Vec<_>>()
       .join("\n")
+  );
+}
+
+#[test]
+fn hcm_v2_with_filters_needs_load_globally() {
+  let Some(envoy_bin) = std::env::var_os("ENVOY_BIN").map(PathBuf::from) else {
+    eprintln!("skipped: set ENVOY_BIN to an Envoy binary to run the compatibility tests");
+    return;
+  };
+  let backend = Backend::start();
+  let Err(log) = Envoy::try_start(&envoy_bin, &module_dir(), backend.port, false) else {
+    panic!("envoy started with HCM v2 hosting filters without load_globally");
+  };
+  assert!(
+    log.contains("load the HCM v2 module with load_globally: true"),
+    "{log}"
   );
 }

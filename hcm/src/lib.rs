@@ -1,6 +1,6 @@
 //! HCM v2: an HTTP connection manager that runs as a network-filter dynamic module and hosts
-//! unmodified HTTP-filter dynamic modules. Requests go upstream through the `tcp_proxy` filter that
-//! follows it in the filter chain.
+//! HTTP-filter modules built against the v2 ABI (see `host`). Requests go upstream through the
+//! `tcp_proxy` filter that follows it in the filter chain.
 
 pub mod codec;
 pub mod config;
@@ -14,7 +14,8 @@ use config::Config;
 use connection::{Action, Connection, FilterFactory, Settings, Shared, SystemEnvironment};
 use envoy_proxy_dynamic_modules_rust_sdk::*;
 use filter_chain::StreamFilter;
-use host::hosted_filter::{FilterSettings, HostToken, HostedFilterFactory};
+use host::hosted_filter::{FilterSettings, HostedFilterFactory};
+use host::loader::host_abi_version;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,11 +32,11 @@ fn init() -> bool {
 }
 
 fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilter>(
-  envoy_config: &mut EC,
+  _envoy_config: &mut EC,
   _name: &str,
   config: &[u8],
 ) -> Option<Box<dyn NetworkFilterConfig<ENF>>> {
-  match HcmConfig::new(config, || envoy_config.register_http_filter_host()) {
+  match HcmConfig::new(config) {
     Ok(c) => Some(Box::new(c)),
     Err(e) => {
       envoy_log_error!("{}", e);
@@ -59,17 +60,11 @@ struct HcmConfig {
 }
 
 impl HcmConfig {
-  fn new(
-    bytes: &[u8],
-    register_host: impl FnOnce() -> abi::envoy_dynamic_module_type_http_filter_host_envoy_ptr,
-  ) -> Result<Self, String> {
+  fn new(bytes: &[u8]) -> Result<Self, String> {
     let config = Config::parse(bytes)?;
     let mut filters: Vec<Box<dyn FilterFactory>> = Vec::new();
     if !config.http_filters.is_empty() {
-      let host = register_host();
-      if host.is_null() {
-        return Err("this Envoy cannot host HTTP filter modules".to_string());
-      }
+      host::check_callbacks_visible()?;
       for f in &config.http_filters {
         let filter_config = f.filter_config_bytes();
         let settings = FilterSettings {
@@ -79,7 +74,16 @@ impl HcmConfig {
           filter_name: &f.filter_name,
           filter_config: &filter_config,
         };
-        let factory = HostedFilterFactory::new(HostToken(host), &settings)?;
+        let factory = HostedFilterFactory::new(&settings)?;
+        let module = factory.module();
+        if module.abi_version() != host_abi_version() {
+          envoy_log_warn!(
+            "HTTP filter module '{}' is built against ABI {} but HCM v2 against {}",
+            module.name(),
+            module.abi_version(),
+            host_abi_version()
+          );
+        }
         filters.push(Box::new(HostedFactory(Arc::new(factory))));
       }
     }
@@ -194,8 +198,8 @@ mod tests {
   use super::*;
 
   #[test]
-  fn config_without_filters_does_not_register_a_host() {
-    let c = HcmConfig::new(br#"{"cluster": "backend"}"#, || panic!("must not register")).unwrap();
+  fn config_without_filters() {
+    let c = HcmConfig::new(br#"{"cluster": "backend"}"#).unwrap();
     assert_eq!(c.cluster.as_deref(), Some("backend"));
     assert!(c.shared.filters.is_empty());
     assert_eq!(c.shared.settings.max_request_headers_bytes, 60 * 1024);
@@ -204,10 +208,12 @@ mod tests {
 
   #[test]
   fn config_errors() {
-    assert!(HcmConfig::new(b"{", std::ptr::null).is_err());
+    assert!(HcmConfig::new(b"{").is_err());
+    // A unit test binary does not export HCM v2's callbacks, as an HCM v2 loaded without
+    // load_globally would not.
     let with_filter = br#"{"http_filters": [{"dynamic_module_config": {"name": "x"},
       "filter_name": "f"}]}"#;
-    let e = HcmConfig::new(with_filter, std::ptr::null).err().unwrap();
-    assert_eq!(e, "this Envoy cannot host HTTP filter modules");
+    let e = HcmConfig::new(with_filter).err().unwrap();
+    assert!(e.contains("load_globally: true"), "{e}");
   }
 }

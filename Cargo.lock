@@ -17,7 +17,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "envoy-proxy-dynamic-modules-rust-sdk"
 version = "0.1.0"
-source = "git+https://github.com/mathetake/envoy?rev=e93f0390fe496d001fa3ceda8e5719f477932fcc#e93f0390fe496d001fa3ceda8e5719f477932fcc"
+source = "git+https://github.com/mathetake/envoy?rev=4d23f8e7342ee78cd701df006d1597345de59e4c#4d23f8e7342ee78cd701df006d1597345de59e4c"
 dependencies = [
  "smallvec",
  "strum",
@@ -65,6 +65,8 @@ version = "0.1.0"
 dependencies = [
  "envoy-proxy-dynamic-modules-rust-sdk",
  "httparse",
+ "libc",
+ "libloading",
  "serde",
  "serde_json",
  "uuid",
@@ -82,8 +84,21 @@ dependencies = [
 name = "hcm_v2_recorder"
 version = "0.1.0"
 dependencies = [
- "envoy-proxy-dynamic-modules-rust-sdk",
  "serde_json",
+]
+
+[[package]]
+name = "hcm_v2_recorder_v1"
+version = "0.1.0"
+dependencies = [
+ "hcm_v2_recorder",
+]
+
+[[package]]
+name = "hcm_v2_recorder_v2"
+version = "0.1.0"
+dependencies = [
+ "hcm_v2_recorder",
 ]
 
 [[package]]
@@ -120,6 +135,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
 
 [[package]]
 name = "memchr"
@@ -319,6 +344,12 @@ checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "zmij"

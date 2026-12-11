@@ -1,0 +1,14 @@
+[package]
+name = "hcm_v2_recorder_v1"
+description = "The recorder test filter with Envoy's dynamic-module symbol names."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hcm_v2_recorder = { path = "../recorder" }

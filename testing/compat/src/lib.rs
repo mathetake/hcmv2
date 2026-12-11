@@ -6,6 +6,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -188,11 +189,34 @@ fn free_port() -> u16 {
 impl Envoy {
   /// Starts `envoy_bin` with modules from `module_dir` and waits until it is ready.
   pub fn start(envoy_bin: &Path, module_dir: &Path, backend_port: u16) -> Self {
-    let dir = std::env::temp_dir().join(format!("hcm_v2_compat_{}", std::process::id()));
+    Self::try_start(envoy_bin, module_dir, backend_port, true).unwrap_or_else(|e| panic!("{e}"))
+  }
+
+  /// Like `start`, but returns Envoy's log if it exits, and loads HCM v2 with `load_globally` as
+  /// given.
+  pub fn try_start(
+    envoy_bin: &Path,
+    module_dir: &Path,
+    backend_port: u16,
+    load_globally: bool,
+  ) -> Result<Self, String> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+      "hcm_v2_compat_{}_{}",
+      std::process::id(),
+      NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (v1_port, v2_port, admin_port) = (free_port(), free_port(), free_port());
-    let config = config_yaml(&dir, v1_port, v2_port, admin_port, backend_port);
+    let config = config_yaml(
+      &dir,
+      v1_port,
+      v2_port,
+      admin_port,
+      backend_port,
+      load_globally,
+    );
     let config_path = dir.join("envoy.yaml");
     std::fs::write(&config_path, config).unwrap();
     let log_path = dir.join("envoy.log");
@@ -216,17 +240,17 @@ impl Envoy {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
       if let Ok(Some(status)) = envoy.child.try_wait() {
-        panic!("envoy exited with {status}:\n{}", envoy.log());
+        return Err(format!("envoy exited with {status}:\n{}", envoy.log()));
       }
       if Instant::now() > deadline {
-        panic!("envoy did not become ready:\n{}", envoy.log());
+        return Err(format!("envoy did not become ready:\n{}", envoy.log()));
       }
       if let Ok(mut c) = TcpStream::connect(("127.0.0.1", admin_port)) {
         let _ = c.write_all(b"GET /ready HTTP/1.1\r\nhost: admin\r\nconnection: close\r\n\r\n");
         let mut out = String::new();
         let _ = c.read_to_string(&mut out);
         if out.starts_with("HTTP/1.1 200") {
-          return envoy;
+          return Ok(envoy);
         }
       }
       std::thread::sleep(Duration::from_millis(100));
@@ -264,14 +288,21 @@ impl Envoy {
   }
 }
 
-fn config_yaml(dir: &Path, v1: u16, v2: u16, admin: u16, backend: u16) -> String {
+fn config_yaml(
+  dir: &Path,
+  v1: u16,
+  v2: u16,
+  admin: u16,
+  backend: u16,
+  load_globally: bool,
+) -> String {
   let v1_trace = dir.join("v1.trace").display().to_string();
   let v2_trace = dir.join("v2.trace").display().to_string();
   let hcm_v2_config = serde_json::json!({
     "stat_prefix": "v2",
     "cluster": "backend",
     "http_filters": [{
-      "dynamic_module_config": {"name": "hcm_v2_recorder"},
+      "dynamic_module_config": {"name": "hcm_v2_recorder_v2"},
       "filter_name": "recorder",
       "filter_config": v2_trace,
     }],
@@ -302,7 +333,7 @@ static_resources:
           - name: recorder
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
-              dynamic_module_config: {{name: hcm_v2_recorder}}
+              dynamic_module_config: {{name: hcm_v2_recorder_v1}}
               filter_name: recorder
               filter_config:
                 "@type": type.googleapis.com/google.protobuf.StringValue
@@ -317,7 +348,7 @@ static_resources:
       - name: hcm_v2
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter
-          dynamic_module_config: {{name: hcm_v2}}
+          dynamic_module_config: {{name: hcm_v2, load_globally: {load_globally}}}
           filter_name: hcm_v2
           filter_config:
             "@type": type.googleapis.com/google.protobuf.StringValue

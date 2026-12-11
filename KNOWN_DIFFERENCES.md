@@ -37,4 +37,5 @@ that are known. "Phase" refers to the HCM v2 plan; "accepted" means no change is
 
 | Difference | Reason | Plan |
 |---|---|---|
-| A hosted filter can read and change headers, send a local reply, and continue a stream it stopped from one of its later hooks. Other callbacks fail and log once per module. | Phase 1 hosts only these callbacks. | Body access in Phase 3; the rest, including the scheduler for continuing from another thread, in Phase 4 |
+| Filters must be built against the v2 ABI (`envoy_dynamic_module_v2_*` symbols); a module built for Envoy's HTTP filter does not load. | HCM v2 defines the callbacks itself, without HTTP filter support in Envoy. | How SDKs build v2 modules is undecided |
+| A hosted filter can read and change headers, send a local reply, continue a stream it stopped from one of its later hooks, and log. A module that imports any other callback fails to load. | Phase 1 defines only these callbacks. | Body access in Phase 3; the rest, including the scheduler for continuing from another thread, in Phase 4 |
