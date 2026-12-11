@@ -1,0 +1,380 @@
+//! HTTP/1 message body framing shared by the request and response decoders.
+
+use super::CodecError;
+use crate::headers::HeaderMap;
+
+const MAX_TRAILERS: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+  /// The message has no body.
+  None,
+  Length(u64),
+  Chunked,
+  /// The body ends when the peer closes the connection (responses only).
+  UntilClose,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BodyEvent {
+  /// Body bytes decoded by one `decode` call, mirroring Envoy's one `decodeData` per dispatch.
+  /// Like Envoy's HTTP/1 codec, the end of a body without trailers is its own empty event with
+  /// `end_stream` set.
+  Data {
+    data: Vec<u8>,
+    end_stream: bool,
+  },
+  Trailers(HeaderMap),
+}
+
+#[derive(Debug)]
+enum ChunkState {
+  Size,
+  Data(u64),
+  DataEnd,
+  Trailers,
+}
+
+#[derive(Debug)]
+enum State {
+  Length(u64),
+  Chunked(ChunkState),
+  UntilClose,
+  Done,
+}
+
+#[derive(Debug)]
+pub struct BodyDecoder {
+  state: State,
+  keep_trailers: bool,
+}
+
+impl BodyDecoder {
+  /// Returns `None` for `Framing::None`, since there is nothing to decode. Trailers are parsed but
+  /// dropped unless `keep_trailers`, as Envoy does without `enable_trailers`.
+  pub fn new(framing: Framing, keep_trailers: bool) -> Option<Self> {
+    let state = match framing {
+      Framing::None | Framing::Length(0) => return None,
+      Framing::Length(n) => State::Length(n),
+      Framing::Chunked => State::Chunked(ChunkState::Size),
+      Framing::UntilClose => State::UntilClose,
+    };
+    Some(Self {
+      state,
+      keep_trailers,
+    })
+  }
+
+  pub fn is_done(&self) -> bool {
+    matches!(self.state, State::Done)
+  }
+
+  /// Decodes as much of `buf` as possible, removing consumed bytes. `eof` reports that the peer
+  /// closed its side, which ends an `UntilClose` body and truncates any other.
+  pub fn decode(&mut self, buf: &mut Vec<u8>, eof: bool) -> Result<Vec<BodyEvent>, CodecError> {
+    let mut data = Vec::new();
+    let mut consumed = 0;
+    let mut trailers = None;
+    loop {
+      let rest = &buf[consumed ..];
+      match &mut self.state {
+        State::Done => break,
+        State::Length(remaining) => {
+          let n = (*remaining).min(rest.len() as u64) as usize;
+          data.extend_from_slice(&rest[.. n]);
+          consumed += n;
+          *remaining -= n as u64;
+          if *remaining == 0 {
+            self.state = State::Done;
+          }
+          break;
+        },
+        State::UntilClose => {
+          data.extend_from_slice(rest);
+          consumed += rest.len();
+          if eof {
+            self.state = State::Done;
+          }
+          break;
+        },
+        State::Chunked(chunk) => match chunk {
+          ChunkState::Size => match httparse::parse_chunk_size(rest) {
+            Ok(httparse::Status::Complete((n, 0))) => {
+              consumed += n;
+              *chunk = ChunkState::Trailers;
+            },
+            Ok(httparse::Status::Complete((n, size))) => {
+              consumed += n;
+              *chunk = ChunkState::Data(size);
+            },
+            Ok(httparse::Status::Partial) => break,
+            Err(_) => return Err(CodecError::BadRequest("http1.invalid_chunk_size")),
+          },
+          ChunkState::Data(remaining) => {
+            if rest.is_empty() {
+              break;
+            }
+            let n = (*remaining).min(rest.len() as u64) as usize;
+            data.extend_from_slice(&rest[.. n]);
+            consumed += n;
+            *remaining -= n as u64;
+            if *remaining == 0 {
+              *chunk = ChunkState::DataEnd;
+            }
+          },
+          ChunkState::DataEnd => {
+            if rest.len() < 2 {
+              break;
+            }
+            if &rest[.. 2] != b"\r\n" {
+              return Err(CodecError::BadRequest("http1.invalid_chunk_terminator"));
+            }
+            consumed += 2;
+            *chunk = ChunkState::Size;
+          },
+          ChunkState::Trailers => {
+            let mut raw = [httparse::EMPTY_HEADER; MAX_TRAILERS];
+            match httparse::parse_headers(rest, &mut raw) {
+              Ok(httparse::Status::Complete((n, parsed))) => {
+                consumed += n;
+                if self.keep_trailers && !parsed.is_empty() {
+                  let mut map = HeaderMap::new();
+                  for h in parsed {
+                    map.add(h.name.as_bytes(), h.value);
+                  }
+                  trailers = Some(map);
+                }
+                self.state = State::Done;
+              },
+              Ok(httparse::Status::Partial) => break,
+              Err(_) => return Err(CodecError::BadRequest("http1.invalid_trailers")),
+            }
+          },
+        },
+      }
+    }
+    buf.drain(.. consumed);
+
+    if eof && !self.is_done() {
+      return Err(CodecError::PrematureClose);
+    }
+
+    let mut events = Vec::new();
+    let done = self.is_done();
+    match trailers {
+      Some(t) => {
+        if !data.is_empty() {
+          events.push(BodyEvent::Data {
+            data,
+            end_stream: false,
+          });
+        }
+        events.push(BodyEvent::Trailers(t));
+      },
+      None => {
+        if !data.is_empty() {
+          events.push(BodyEvent::Data {
+            data,
+            end_stream: false,
+          });
+        }
+        if done {
+          events.push(BodyEvent::Data {
+            data: Vec::new(),
+            end_stream: true,
+          });
+        }
+      },
+    }
+    Ok(events)
+  }
+}
+
+/// Encodes body bytes for the peer according to `framing`.
+pub fn encode_data(framing: Framing, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
+  match framing {
+    Framing::Chunked => {
+      if !data.is_empty() {
+        out.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\r\n");
+      }
+      if end_stream {
+        out.extend_from_slice(b"0\r\n\r\n");
+      }
+    },
+    Framing::Length(_) | Framing::UntilClose => out.extend_from_slice(data),
+    Framing::None => {},
+  }
+}
+
+/// Encodes trailers, which end the message. They are only representable with chunked framing.
+/// Unless `enabled`, they end the body without being sent, as Envoy does without
+/// `enable_trailers`.
+pub fn encode_trailers(framing: Framing, trailers: &HeaderMap, enabled: bool, out: &mut Vec<u8>) {
+  if !enabled {
+    return encode_data(framing, &[], true, out);
+  }
+  if framing != Framing::Chunked {
+    return;
+  }
+  out.extend_from_slice(b"0\r\n");
+  for (k, v) in trailers.iter() {
+    out.extend_from_slice(k);
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(v);
+    out.extend_from_slice(b"\r\n");
+  }
+  out.extend_from_slice(b"\r\n");
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn data(d: &[u8], end_stream: bool) -> BodyEvent {
+    BodyEvent::Data {
+      data: d.to_vec(),
+      end_stream,
+    }
+  }
+
+  #[test]
+  fn none_and_zero_length_have_no_decoder() {
+    assert!(BodyDecoder::new(Framing::None, false).is_none());
+    assert!(BodyDecoder::new(Framing::Length(0), false).is_none());
+  }
+
+  #[test]
+  fn content_length_across_reads() {
+    let mut d = BodyDecoder::new(Framing::Length(5), false).unwrap();
+    let mut buf = b"he".to_vec();
+    assert_eq!(d.decode(&mut buf, false).unwrap(), vec![data(b"he", false)]);
+    buf.extend_from_slice(b"lloEXTRA");
+    assert_eq!(
+      d.decode(&mut buf, false).unwrap(),
+      vec![data(b"llo", false), data(b"", true)]
+    );
+    assert_eq!(buf, b"EXTRA");
+    assert!(d.is_done());
+  }
+
+  #[test]
+  fn content_length_with_no_new_bytes_emits_nothing() {
+    let mut d = BodyDecoder::new(Framing::Length(5), false).unwrap();
+    let mut buf = Vec::new();
+    assert!(d.decode(&mut buf, false).unwrap().is_empty());
+  }
+
+  #[test]
+  fn premature_close_is_an_error() {
+    let mut d = BodyDecoder::new(Framing::Length(5), false).unwrap();
+    let mut buf = b"he".to_vec();
+    assert_eq!(d.decode(&mut buf, true), Err(CodecError::PrematureClose));
+  }
+
+  #[test]
+  fn until_close_ends_on_eof() {
+    let mut d = BodyDecoder::new(Framing::UntilClose, false).unwrap();
+    let mut buf = b"abc".to_vec();
+    assert_eq!(
+      d.decode(&mut buf, false).unwrap(),
+      vec![data(b"abc", false)]
+    );
+    assert_eq!(d.decode(&mut buf, true).unwrap(), vec![data(b"", true)]);
+  }
+
+  #[test]
+  fn chunked_in_one_read() {
+    let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    let mut buf = b"3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\n\r\nNEXT".to_vec();
+    assert_eq!(
+      d.decode(&mut buf, false).unwrap(),
+      vec![data(b"abcde", false), data(b"", true)]
+    );
+    assert_eq!(buf, b"NEXT");
+  }
+
+  #[test]
+  fn chunked_byte_by_byte() {
+    let input = b"a\r\n0123456789\r\n0\r\n\r\n";
+    let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    let mut buf = Vec::new();
+    let mut got = Vec::new();
+    let mut ended = false;
+    for b in input {
+      buf.push(*b);
+      for e in d.decode(&mut buf, false).unwrap() {
+        if let BodyEvent::Data { data, end_stream } = e {
+          got.extend_from_slice(&data);
+          ended |= end_stream;
+        }
+      }
+    }
+    assert_eq!(got, b"0123456789");
+    assert!(ended);
+    assert!(buf.is_empty());
+  }
+
+  #[test]
+  fn chunked_with_trailers() {
+    let input = b"1\r\nx\r\n0\r\nX-T: v\r\n\r\n";
+    let mut d = BodyDecoder::new(Framing::Chunked, true).unwrap();
+    let events = d.decode(&mut input.to_vec(), false).unwrap();
+    let mut t = HeaderMap::new();
+    t.add(b"x-t", b"v");
+    assert_eq!(events, vec![data(b"x", false), BodyEvent::Trailers(t)]);
+
+    let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    let events = d.decode(&mut input.to_vec(), false).unwrap();
+    assert_eq!(events, vec![data(b"x", false), data(b"", true)]);
+  }
+
+  #[test]
+  fn kept_but_empty_trailers_end_with_data() {
+    let mut d = BodyDecoder::new(Framing::Chunked, true).unwrap();
+    let events = d.decode(&mut b"0\r\n\r\n".to_vec(), false).unwrap();
+    assert_eq!(events, vec![data(b"", true)]);
+  }
+
+  #[test]
+  fn chunked_errors() {
+    let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    let mut buf = b"zz\r\n".to_vec();
+    assert!(d.decode(&mut buf, false).is_err());
+
+    let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    let mut buf = b"1\r\nxYY".to_vec();
+    assert!(d.decode(&mut buf, false).is_err());
+
+    let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    let mut buf = b"0\r\nbad header\r\n\r\n".to_vec();
+    assert!(d.decode(&mut buf, false).is_err());
+  }
+
+  #[test]
+  fn encodes_chunks_and_trailers() {
+    let mut out = Vec::new();
+    encode_data(Framing::Chunked, b"hello", false, &mut out);
+    encode_data(Framing::Chunked, b"", true, &mut out);
+    assert_eq!(out, b"5\r\nhello\r\n0\r\n\r\n");
+
+    let mut out = Vec::new();
+    let mut t = HeaderMap::new();
+    t.add(b"a", b"b");
+    encode_trailers(Framing::Chunked, &t, true, &mut out);
+    assert_eq!(out, b"0\r\na: b\r\n\r\n");
+
+    let mut out = Vec::new();
+    encode_trailers(Framing::Chunked, &t, false, &mut out);
+    assert_eq!(out, b"0\r\n\r\n");
+
+    let mut out = Vec::new();
+    encode_trailers(Framing::Length(1), &t, true, &mut out);
+    encode_trailers(Framing::Length(1), &t, false, &mut out);
+    encode_data(Framing::None, b"x", true, &mut out);
+    assert!(out.is_empty());
+    encode_data(Framing::Length(1), b"x", true, &mut out);
+    assert_eq!(out, b"x");
+  }
+}

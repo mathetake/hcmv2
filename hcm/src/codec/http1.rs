@@ -1,0 +1,1129 @@
+//! HTTP/1.1 codecs built on `httparse`. Framing follows Envoy's `Http1::ConnectionImpl`:
+//! requests with both `transfer-encoding` and `content-length` are rejected, a headers-only message
+//! gets `content-length: 0`, and otherwise chunked encoding is used when no length is known.
+
+use super::body::{self, BodyDecoder, BodyEvent, Framing};
+use super::{reason_phrase, CodecError, ServerCodec, ServerEvent, StreamId};
+use crate::headers::HeaderMap;
+use std::collections::VecDeque;
+
+pub const DEFAULT_MAX_HEADERS: usize = 100;
+pub const DEFAULT_MAX_HEADER_BYTES: usize = 60 * 1024;
+
+/// Returns the message framing from the `transfer-encoding` and `content-length` headers.
+fn request_or_response_framing(headers: &HeaderMap) -> Result<Option<Framing>, CodecError> {
+  let te = headers.get_all(b"transfer-encoding");
+  let cl = headers.get_all(b"content-length");
+  if !te.is_empty() {
+    if !cl.is_empty() {
+      return Err(CodecError::BadRequest(
+        "http1.content_length_and_chunked_not_allowed",
+      ));
+    }
+    if te.len() != 1 || !te[0].trim_ascii().eq_ignore_ascii_case(b"chunked") {
+      return Err(CodecError::NotImplemented(
+        "http1.invalid_transfer_encoding",
+      ));
+    }
+    return Ok(Some(Framing::Chunked));
+  }
+  if !cl.is_empty() {
+    let mut length = None;
+    for v in cl {
+      let parsed =
+        parse_content_length(v).ok_or(CodecError::BadRequest("http1.invalid_content_length"))?;
+      if length.is_some_and(|l| l != parsed) {
+        return Err(CodecError::BadRequest("http1.invalid_content_length"));
+      }
+      length = Some(parsed);
+    }
+    return Ok(length.map(Framing::Length));
+  }
+  Ok(None)
+}
+
+/// `Http::Utility::sanitizeConnectionHeader`: removes the headers that `connection` nominates,
+/// keeping `te` only as `trailers`. Returns false for a request to reject.
+fn sanitize_connection_header(headers: &mut HeaderMap) -> bool {
+  const MAX_NOMINATED_HEADERS: usize = 10;
+  const MAX_TE_VALUE_SIZE: usize = 256;
+  let value = headers.get_all(b"connection").join(&b","[..]);
+  let tokens: Vec<&[u8]> = value
+    .split(|b| *b == b',')
+    .filter(|t| !t.is_empty())
+    .collect();
+  if tokens.len() >= MAX_NOMINATED_HEADERS {
+    return false;
+  }
+  let mut removed: Vec<Vec<u8>> = Vec::new();
+  for token in &tokens {
+    let token = token.trim_ascii();
+    let name = token.to_ascii_lowercase();
+    match name.as_slice() {
+      b"close" | b"http2-settings" | b"keep-alive" | b"upgrade" => continue,
+      b"connection" => {
+        removed.push(name);
+        continue;
+      },
+      b"x-forwarded-for" | b"x-forwarded-host" | b"x-forwarded-proto" => return false,
+      _ if token.starts_with(b":") => return false,
+      _ => {},
+    }
+    if name == b"te" {
+      if let Some(te) = headers.get(b"te") {
+        if te.len() >= MAX_TE_VALUE_SIZE {
+          return false;
+        }
+        if te
+          .split(|b| *b == b',')
+          .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"trailers"))
+        {
+          headers.set_in_place(b"te", b"trailers");
+          continue;
+        }
+      }
+    }
+    headers.remove(&name);
+    removed.push(name);
+  }
+  if !removed.is_empty() {
+    let kept: Vec<&[u8]> = value
+      .split(|b| *b == b',')
+      .map(<[u8]>::trim_ascii)
+      .filter(|t| !t.is_empty() && !removed.contains(&t.to_ascii_lowercase()))
+      .collect();
+    if kept.is_empty() {
+      headers.remove(b"connection");
+    } else {
+      headers.set_in_place(b"connection", &kept.join(&b","[..]));
+    }
+  }
+  true
+}
+
+fn parse_content_length(v: &[u8]) -> Option<u64> {
+  let v = v.trim_ascii();
+  if v.is_empty() || !v.iter().all(u8::is_ascii_digit) {
+    return None;
+  }
+  std::str::from_utf8(v).ok()?.parse().ok()
+}
+
+fn write_header(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
+  out.extend_from_slice(key);
+  out.extend_from_slice(b": ");
+  out.extend_from_slice(value);
+  out.extend_from_slice(b"\r\n");
+}
+
+fn status_of(headers: &HeaderMap) -> u32 {
+  headers
+    .get(b":status")
+    .and_then(|s| std::str::from_utf8(s).ok())
+    .and_then(|s| s.parse().ok())
+    .unwrap_or(200)
+}
+
+#[derive(Debug)]
+enum ServerState {
+  Head,
+  Body(StreamId, BodyDecoder),
+  WaitResponse(StreamId),
+  Closed,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveRequest {
+  id: StreamId,
+  is_head: bool,
+  keep_alive: bool,
+}
+
+pub struct Http1Server {
+  buf: Vec<u8>,
+  eof: bool,
+  state: ServerState,
+  pending: VecDeque<ServerEvent>,
+  next_id: StreamId,
+  max_headers: usize,
+  max_header_bytes: usize,
+  active: Option<ActiveRequest>,
+  response_framing: Framing,
+  enable_trailers: bool,
+}
+
+impl Default for Http1Server {
+  fn default() -> Self {
+    Self::new(DEFAULT_MAX_HEADERS, DEFAULT_MAX_HEADER_BYTES)
+  }
+}
+
+impl Http1Server {
+  pub fn new(max_headers: usize, max_header_bytes: usize) -> Self {
+    Self {
+      buf: Vec::new(),
+      eof: false,
+      state: ServerState::Head,
+      pending: VecDeque::new(),
+      next_id: 1,
+      max_headers,
+      max_header_bytes,
+      active: None,
+      response_framing: Framing::None,
+      enable_trailers: false,
+    }
+  }
+
+  /// Decode and encode trailers instead of dropping them, like `enable_trailers` in Envoy.
+  pub fn set_enable_trailers(&mut self, enabled: bool) {
+    self.enable_trailers = enabled;
+  }
+
+  /// Whether the connection can serve another request after the current one.
+  pub fn keep_alive(&self) -> bool {
+    !matches!(self.state, ServerState::Closed) && self.active.is_none_or(|a| a.keep_alive)
+  }
+
+  /// Whether the request of the active stream has been fully decoded.
+  pub fn request_complete(&self) -> bool {
+    !matches!(self.state, ServerState::Body(..))
+  }
+
+  /// Whether the codec is between requests with no buffered bytes.
+  pub fn is_idle(&self) -> bool {
+    matches!(self.state, ServerState::Head) && self.buf.is_empty() && self.pending.is_empty()
+  }
+
+  pub fn saw_end_stream(&self) -> bool {
+    self.eof
+  }
+
+  pub fn is_closed(&self) -> bool {
+    matches!(self.state, ServerState::Closed)
+  }
+
+  fn parse_head(&mut self) -> Result<bool, CodecError> {
+    let mut raw = vec![httparse::EMPTY_HEADER; self.max_headers];
+    let mut req = httparse::Request::new(&mut raw);
+    let consumed = match req.parse(&self.buf) {
+      Ok(httparse::Status::Complete(n)) => n,
+      Ok(httparse::Status::Partial) => {
+        if self.buf.len() > self.max_header_bytes {
+          return Err(CodecError::HeadersTooLarge("http1.headers_too_large"));
+        }
+        return Ok(false);
+      },
+      Err(httparse::Error::TooManyHeaders) => {
+        return Err(CodecError::HeadersTooLarge("http1.too_many_headers"));
+      },
+      Err(_) => return Err(CodecError::BadRequest("http1.codec_error")),
+    };
+    if consumed > self.max_header_bytes {
+      return Err(CodecError::HeadersTooLarge("http1.headers_too_large"));
+    }
+    if req.version != Some(1) {
+      return Err(CodecError::UpgradeRequired("low_version"));
+    }
+    let method = req.method.unwrap_or_default().as_bytes().to_vec();
+    let path = req.path.unwrap_or_default().as_bytes().to_vec();
+
+    let mut wire = HeaderMap::new();
+    for h in req.headers.iter() {
+      wire.add(h.name.as_bytes(), h.value);
+    }
+    let framing = request_or_response_framing(&wire)?.unwrap_or(Framing::None);
+    let keep_alive = !wire.has_token(b"connection", b"close");
+
+    let mut headers = HeaderMap::new();
+    for (k, v) in wire.iter() {
+      if k == b"host" {
+        headers.add(b":authority", v);
+      } else {
+        headers.add(k, v);
+      }
+    }
+    headers.add(b":path", &path);
+    headers.add(b":method", &method);
+    let upgrade = method == b"CONNECT"
+      || (headers.has_token(b"connection", b"upgrade") && headers.contains(b"upgrade"));
+    if !upgrade && headers.contains(b"connection") && !sanitize_connection_header(&mut headers) {
+      return Err(CodecError::BadRequest("http1.connection_header_rejected"));
+    }
+
+    self.buf.drain(.. consumed);
+    let id = self.next_id;
+    self.next_id += 1;
+    self.active = Some(ActiveRequest {
+      id,
+      is_head: method == b"HEAD",
+      keep_alive,
+    });
+    self.state = match BodyDecoder::new(framing, self.enable_trailers) {
+      Some(d) => ServerState::Body(id, d),
+      None => ServerState::WaitResponse(id),
+    };
+    self.pending.push_back(ServerEvent::Headers {
+      stream: id,
+      headers,
+      end_stream: framing == Framing::None || framing == Framing::Length(0),
+    });
+    Ok(true)
+  }
+
+  fn fail(&mut self, e: CodecError) -> Option<ServerEvent> {
+    self.state = ServerState::Closed;
+    self.buf.clear();
+    Some(ServerEvent::Error(e))
+  }
+}
+
+impl ServerCodec for Http1Server {
+  fn dispatch(&mut self, data: &[u8], end_stream: bool) {
+    if !matches!(self.state, ServerState::Closed) {
+      self.buf.extend_from_slice(data);
+    }
+    self.eof |= end_stream;
+  }
+
+  fn poll(&mut self) -> Option<ServerEvent> {
+    loop {
+      if let Some(e) = self.pending.pop_front() {
+        return Some(e);
+      }
+      match &mut self.state {
+        ServerState::Head => {
+          if self.buf.is_empty() {
+            return None;
+          }
+          match self.parse_head() {
+            Ok(true) => continue,
+            Ok(false) => return None,
+            Err(e) => return self.fail(e),
+          }
+        },
+        ServerState::Body(id, decoder) => {
+          let id = *id;
+          match decoder.decode(&mut self.buf, self.eof) {
+            Ok(events) => {
+              if decoder.is_done() {
+                self.state = ServerState::WaitResponse(id);
+              }
+              if events.is_empty() {
+                return None;
+              }
+              for e in events {
+                self.pending.push_back(match e {
+                  BodyEvent::Data { data, end_stream } => ServerEvent::Data {
+                    stream: id,
+                    data,
+                    end_stream,
+                  },
+                  BodyEvent::Trailers(trailers) => ServerEvent::Trailers {
+                    stream: id,
+                    trailers,
+                  },
+                });
+              }
+            },
+            Err(e) => return self.fail(e),
+          }
+        },
+        ServerState::WaitResponse(_) | ServerState::Closed => return None,
+      }
+    }
+  }
+
+  fn encode_headers(
+    &mut self,
+    _stream: StreamId,
+    headers: &HeaderMap,
+    end_stream: bool,
+    out: &mut Vec<u8>,
+  ) {
+    let is_head = self.active.is_some_and(|a| a.is_head);
+    let status = status_of(headers);
+    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", status, reason_phrase(status)).as_bytes());
+    for (k, v) in headers.iter() {
+      if !k.starts_with(b":") {
+        write_header(out, k, v);
+      }
+    }
+    self.response_framing = if let Some(cl) = headers.get(b"content-length") {
+      if is_head {
+        Framing::None
+      } else {
+        Framing::Length(parse_content_length(cl).unwrap_or(0))
+      }
+    } else if status < 200 || status == 204 || status == 304 {
+      Framing::None
+    } else if end_stream && !is_head {
+      write_header(out, b"content-length", b"0");
+      Framing::None
+    } else {
+      write_header(out, b"transfer-encoding", b"chunked");
+      if is_head {
+        Framing::None
+      } else {
+        Framing::Chunked
+      }
+    };
+    out.extend_from_slice(b"\r\n");
+  }
+
+  fn encode_data(&mut self, _stream: StreamId, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
+    body::encode_data(self.response_framing, data, end_stream, out);
+  }
+
+  fn encode_trailers(&mut self, _stream: StreamId, trailers: &HeaderMap, out: &mut Vec<u8>) {
+    body::encode_trailers(self.response_framing, trailers, self.enable_trailers, out);
+  }
+
+  fn on_stream_complete(&mut self, stream: StreamId) {
+    let keep_alive = self.active.is_some_and(|a| a.id == stream && a.keep_alive);
+    self.state = match self.state {
+      ServerState::WaitResponse(id) if id == stream && keep_alive => ServerState::Head,
+      _ => ServerState::Closed,
+    };
+    self.active = None;
+    self.response_framing = Framing::None;
+  }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClientEvent {
+  Headers {
+    headers: HeaderMap,
+    end_stream: bool,
+  },
+  Data {
+    data: Vec<u8>,
+    end_stream: bool,
+  },
+  Trailers(HeaderMap),
+  Error(CodecError),
+}
+
+#[derive(Debug)]
+enum ClientState {
+  Head,
+  Body(BodyDecoder),
+  Closed,
+}
+
+/// The upstream side: encodes requests and decodes their responses in order.
+pub struct Http1Client {
+  buf: Vec<u8>,
+  eof: bool,
+  state: ClientState,
+  pending: VecDeque<ClientEvent>,
+  awaiting_head_response: VecDeque<bool>,
+  request_framing: Framing,
+  max_headers: usize,
+  enable_trailers: bool,
+}
+
+impl Default for Http1Client {
+  fn default() -> Self {
+    Self {
+      buf: Vec::new(),
+      eof: false,
+      state: ClientState::Head,
+      pending: VecDeque::new(),
+      awaiting_head_response: VecDeque::new(),
+      request_framing: Framing::None,
+      max_headers: DEFAULT_MAX_HEADERS,
+      enable_trailers: false,
+    }
+  }
+}
+
+impl Http1Client {
+  /// Decode and encode trailers instead of dropping them, like `enable_trailers` in Envoy.
+  pub fn set_enable_trailers(&mut self, enabled: bool) {
+    self.enable_trailers = enabled;
+  }
+
+  pub fn encode_request_headers(
+    &mut self,
+    headers: &HeaderMap,
+    end_stream: bool,
+    out: &mut Vec<u8>,
+  ) {
+    let method = headers.get(b":method").unwrap_or(b"GET");
+    let path = headers.get(b":path").unwrap_or(b"/");
+    out.extend_from_slice(method);
+    out.push(b' ');
+    out.extend_from_slice(path);
+    out.extend_from_slice(b" HTTP/1.1\r\n");
+    for (k, v) in headers.iter() {
+      if k == b":authority" {
+        write_header(out, b"host", v);
+      } else if !k.starts_with(b":") {
+        write_header(out, k, v);
+      }
+    }
+    let bodiless = matches!(method, b"GET" | b"HEAD" | b"DELETE" | b"TRACE" | b"CONNECT");
+    self.request_framing = if let Some(cl) = headers.get(b"content-length") {
+      Framing::Length(parse_content_length(cl).unwrap_or(0))
+    } else if end_stream {
+      if !bodiless {
+        write_header(out, b"content-length", b"0");
+      }
+      Framing::None
+    } else {
+      write_header(out, b"transfer-encoding", b"chunked");
+      Framing::Chunked
+    };
+    out.extend_from_slice(b"\r\n");
+    self.awaiting_head_response.push_back(method == b"HEAD");
+  }
+
+  pub fn encode_request_data(&mut self, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
+    body::encode_data(self.request_framing, data, end_stream, out);
+  }
+
+  pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {
+    body::encode_trailers(self.request_framing, trailers, self.enable_trailers, out);
+  }
+
+  pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
+    if !matches!(self.state, ClientState::Closed) {
+      self.buf.extend_from_slice(data);
+    }
+    self.eof |= end_stream;
+  }
+
+  /// Whether a response is in progress or bytes are buffered.
+  pub fn is_idle(&self) -> bool {
+    matches!(self.state, ClientState::Head) && self.buf.is_empty() && self.pending.is_empty()
+  }
+
+  fn fail(&mut self, e: CodecError) -> Option<ClientEvent> {
+    self.state = ClientState::Closed;
+    self.buf.clear();
+    Some(ClientEvent::Error(e))
+  }
+
+  pub fn poll(&mut self) -> Option<ClientEvent> {
+    loop {
+      if let Some(e) = self.pending.pop_front() {
+        return Some(e);
+      }
+      match &mut self.state {
+        ClientState::Head => {
+          if self.buf.is_empty() {
+            if self.eof && !self.awaiting_head_response.is_empty() {
+              return self.fail(CodecError::PrematureClose);
+            }
+            return None;
+          }
+          let mut raw = vec![httparse::EMPTY_HEADER; self.max_headers];
+          let mut resp = httparse::Response::new(&mut raw);
+          let consumed = match resp.parse(&self.buf) {
+            Ok(httparse::Status::Complete(n)) => n,
+            Ok(httparse::Status::Partial) => {
+              if self.eof {
+                return self.fail(CodecError::PrematureClose);
+              }
+              return None;
+            },
+            Err(_) => return self.fail(CodecError::BadRequest("upstream.codec_error")),
+          };
+          let status = u32::from(resp.code.unwrap_or(0));
+          let mut headers = HeaderMap::new();
+          headers.add(b":status", status.to_string().as_bytes());
+          for h in resp.headers.iter() {
+            headers.add(h.name.as_bytes(), h.value);
+          }
+          self.buf.drain(.. consumed);
+          if (100 .. 200).contains(&status) && status != 101 {
+            // Informational responses are not proxied (Envoy's default without
+            // proxy_100_continue).
+            continue;
+          }
+          let is_head = self.awaiting_head_response.pop_front().unwrap_or(false);
+          let framing = if is_head || status == 204 || status == 304 {
+            Framing::None
+          } else {
+            match request_or_response_framing(&headers) {
+              Ok(Some(f)) => f,
+              Ok(None) => Framing::UntilClose,
+              Err(e) => return self.fail(e),
+            }
+          };
+          let decoder = BodyDecoder::new(framing, self.enable_trailers);
+          self.pending.push_back(ClientEvent::Headers {
+            headers,
+            end_stream: decoder.is_none(),
+          });
+          if let Some(d) = decoder {
+            self.state = ClientState::Body(d);
+          }
+        },
+        ClientState::Body(decoder) => match decoder.decode(&mut self.buf, self.eof) {
+          Ok(events) => {
+            if decoder.is_done() {
+              self.state = ClientState::Head;
+            }
+            if events.is_empty() {
+              return None;
+            }
+            for e in events {
+              self.pending.push_back(match e {
+                BodyEvent::Data { data, end_stream } => ClientEvent::Data { data, end_stream },
+                BodyEvent::Trailers(t) => ClientEvent::Trailers(t),
+              });
+            }
+          },
+          Err(e) => return self.fail(e),
+        },
+        ClientState::Closed => return None,
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn drain(s: &mut Http1Server) -> Vec<ServerEvent> {
+    std::iter::from_fn(|| s.poll()).collect()
+  }
+
+  fn keys(h: &HeaderMap) -> Vec<String> {
+    h.iter()
+      .map(|(k, v)| {
+        format!(
+          "{}={}",
+          String::from_utf8_lossy(k),
+          String::from_utf8_lossy(v)
+        )
+      })
+      .collect()
+  }
+
+  #[test]
+  fn get_request_headers_only() {
+    let mut s = Http1Server::default();
+    s.dispatch(
+      b"GET /a?b HTTP/1.1\r\nHost: example.com\r\nX-Foo: bar\r\n\r\n",
+      false,
+    );
+    let events = drain(&mut s);
+    assert_eq!(events.len(), 1);
+    let ServerEvent::Headers {
+      stream,
+      headers,
+      end_stream,
+    } = &events[0]
+    else {
+      panic!("{events:?}")
+    };
+    assert_eq!(*stream, 1);
+    assert!(*end_stream);
+    assert_eq!(
+      keys(headers),
+      vec![
+        ":authority=example.com",
+        ":path=/a?b",
+        ":method=GET",
+        "x-foo=bar"
+      ]
+    );
+    assert!(s.request_complete());
+  }
+
+  #[test]
+  fn post_with_content_length_in_two_reads() {
+    let mut s = Http1Server::default();
+    s.dispatch(
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\nhe",
+      false,
+    );
+    let events = drain(&mut s);
+    assert!(matches!(
+      events[0],
+      ServerEvent::Headers {
+        end_stream: false,
+        ..
+      }
+    ));
+    assert_eq!(
+      events[1],
+      ServerEvent::Data {
+        stream: 1,
+        data: b"he".to_vec(),
+        end_stream: false
+      }
+    );
+    assert!(!s.request_complete());
+    s.dispatch(b"llo", false);
+    assert_eq!(
+      drain(&mut s),
+      vec![
+        ServerEvent::Data {
+          stream: 1,
+          data: b"llo".to_vec(),
+          end_stream: false
+        },
+        ServerEvent::Data {
+          stream: 1,
+          data: vec![],
+          end_stream: true
+        }
+      ]
+    );
+    assert!(s.request_complete());
+  }
+
+  #[test]
+  fn zero_content_length_ends_on_headers() {
+    let mut s = Http1Server::default();
+    s.dispatch(
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 0\r\n\r\n",
+      false,
+    );
+    assert!(matches!(
+      drain(&mut s)[0],
+      ServerEvent::Headers {
+        end_stream: true,
+        ..
+      }
+    ));
+  }
+
+  #[test]
+  fn chunked_request_with_trailers() {
+    let input =
+      b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nx-t: \
+                  1\r\n\r\n";
+    let mut s = Http1Server::default();
+    s.dispatch(input, false);
+    let events = drain(&mut s);
+    assert!(
+      matches!(&events[2], ServerEvent::Data { data, end_stream: true, .. } if data.is_empty()),
+      "trailers are dropped by default: {events:?}"
+    );
+
+    let mut s = Http1Server::default();
+    s.set_enable_trailers(true);
+    s.dispatch(input, false);
+    let events = drain(&mut s);
+    assert_eq!(events.len(), 3);
+    let ServerEvent::Headers { headers, .. } = &events[0] else {
+      panic!()
+    };
+    assert_eq!(headers.get(b"transfer-encoding"), Some(&b"chunked"[..]));
+    assert!(
+      matches!(&events[1], ServerEvent::Data { data, end_stream: false, .. } if data == b"abc")
+    );
+    assert!(matches!(&events[2], ServerEvent::Trailers { .. }));
+  }
+
+  #[test]
+  fn pipelined_requests_wait_for_completion() {
+    let mut s = Http1Server::default();
+    s.dispatch(
+      b"GET /1 HTTP/1.1\r\nhost: h\r\n\r\nGET /2 HTTP/1.1\r\nhost: h\r\n\r\n",
+      false,
+    );
+    assert_eq!(drain(&mut s).len(), 1);
+    assert!(s.poll().is_none());
+    s.on_stream_complete(1);
+    let events = drain(&mut s);
+    assert!(matches!(events[0], ServerEvent::Headers { stream: 2, .. }));
+    s.on_stream_complete(2);
+    assert!(s.is_idle());
+    assert!(s.keep_alive());
+  }
+
+  #[test]
+  fn connection_close_disables_keep_alive() {
+    let mut s = Http1Server::default();
+    s.dispatch(
+      b"GET / HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n",
+      false,
+    );
+    drain(&mut s);
+    assert!(!s.keep_alive());
+    s.on_stream_complete(1);
+    assert!(s.is_closed());
+  }
+
+  #[test]
+  fn completing_before_request_body_closes() {
+    let mut s = Http1Server::default();
+    s.dispatch(
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 10\r\n\r\nab",
+      false,
+    );
+    drain(&mut s);
+    s.on_stream_complete(1);
+    assert!(s.is_closed());
+    s.dispatch(b"more", false);
+    assert!(s.poll().is_none());
+  }
+
+  #[test]
+  fn protocol_errors() {
+    let cases: Vec<(&[u8], u32)> = vec![
+      (b"GARBAGE\r\n\r\n", 400),
+      (b"GET / HTTP/1.0\r\n\r\n", 426),
+      (
+        b"POST / HTTP/1.1\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n",
+        400,
+      ),
+      (b"POST / HTTP/1.1\r\ntransfer-encoding: gzip\r\n\r\n", 501),
+      (b"POST / HTTP/1.1\r\ncontent-length: abc\r\n\r\n", 400),
+      (
+        b"POST / HTTP/1.1\r\ncontent-length: 1\r\ncontent-length: 2\r\n\r\n",
+        400,
+      ),
+      (
+        b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
+        400,
+      ),
+    ];
+    for (input, status) in cases {
+      let mut s = Http1Server::default();
+      s.dispatch(input, false);
+      let events = drain(&mut s);
+      let Some(ServerEvent::Error(e)) = events.last() else {
+        panic!("{:?}: {events:?}", String::from_utf8_lossy(input))
+      };
+      assert_eq!(e.status(), status, "{:?}", String::from_utf8_lossy(input));
+      assert!(s.is_closed());
+    }
+  }
+
+  fn request_headers(input: &[u8]) -> HeaderMap {
+    let mut s = Http1Server::default();
+    s.dispatch(input, false);
+    match drain(&mut s).into_iter().next() {
+      Some(ServerEvent::Headers { headers, .. }) => headers,
+      other => panic!("{other:?}"),
+    }
+  }
+
+  #[test]
+  fn connection_nominated_headers_are_removed() {
+    let h = request_headers(
+      b"GET / HTTP/1.1\r\nhost: h\r\nconnection: keep-alive, X-Custom, connection\r\nx-custom: \
+        1\r\nx-other: 2\r\n\r\n",
+    );
+    assert!(!h.contains(b"x-custom"));
+    assert_eq!(h.get(b"x-other"), Some(&b"2"[..]));
+    assert_eq!(h.get(b"connection"), Some(&b"keep-alive"[..]));
+
+    let h = request_headers(
+      b"GET / HTTP/1.1\r\nhost: h\r\nconnection: te, x-a\r\nte: deflate, Trailers\r\n\r\n",
+    );
+    assert_eq!(h.get(b"te"), Some(&b"trailers"[..]));
+    assert_eq!(h.get(b"connection"), Some(&b"te"[..]));
+
+    let h = request_headers(b"GET / HTTP/1.1\r\nhost: h\r\nconnection: te\r\nte: deflate\r\n\r\n");
+    assert!(!h.contains(b"te"));
+    assert!(!h.contains(b"connection"));
+
+    let h = request_headers(
+      b"GET / HTTP/1.1\r\nhost: h\r\nconnection: upgrade, x-a\r\nupgrade: ws\r\nx-a: 1\r\n\r\n",
+    );
+    assert_eq!(h.get(b"x-a"), Some(&b"1"[..]), "upgrades are not sanitized");
+  }
+
+  #[test]
+  fn invalid_connection_nominations_are_rejected() {
+    let te = format!("te: {}\r\n", "a".repeat(256));
+    let too_large_te = format!("GET / HTTP/1.1\r\nconnection: te\r\n{te}\r\n");
+    let cases: Vec<&[u8]> = vec![
+      b"GET / HTTP/1.1\r\nconnection: x-forwarded-for\r\n\r\n",
+      b"GET / HTTP/1.1\r\nconnection: X-Forwarded-Proto\r\n\r\n",
+      b"GET / HTTP/1.1\r\nconnection: x-forwarded-host\r\n\r\n",
+      b"GET / HTTP/1.1\r\nconnection: :path\r\n\r\n",
+      b"GET / HTTP/1.1\r\nconnection: a,b,c,d,e,f,g,h,i,j\r\n\r\n",
+      too_large_te.as_bytes(),
+    ];
+    for input in cases {
+      let mut s = Http1Server::default();
+      s.dispatch(input, false);
+      let events = drain(&mut s);
+      assert_eq!(
+        events,
+        vec![ServerEvent::Error(CodecError::BadRequest(
+          "http1.connection_header_rejected"
+        ))],
+        "{:?}",
+        String::from_utf8_lossy(input)
+      );
+    }
+  }
+
+  #[test]
+  fn too_many_headers_and_too_large() {
+    let mut s = Http1Server::new(2, 1024);
+    s.dispatch(b"GET / HTTP/1.1\r\na: 1\r\nb: 2\r\nc: 3\r\n\r\n", false);
+    assert!(matches!(
+      drain(&mut s)[0],
+      ServerEvent::Error(CodecError::HeadersTooLarge(_))
+    ));
+
+    let mut s = Http1Server::new(100, 16);
+    s.dispatch(b"GET / HTTP/1.1\r\nx-long: aaaaaaaaaaaaaaaa", false);
+    assert!(matches!(
+      drain(&mut s)[0],
+      ServerEvent::Error(CodecError::HeadersTooLarge(_))
+    ));
+  }
+
+  #[test]
+  fn partial_head_waits() {
+    let mut s = Http1Server::default();
+    s.dispatch(b"GET / HTTP/1.1\r\nhost", false);
+    assert!(s.poll().is_none());
+    assert!(!s.is_idle());
+  }
+
+  fn response(s: &mut Http1Server, headers: &[(&str, &str)], end_stream: bool) -> String {
+    let mut h = HeaderMap::new();
+    for (k, v) in headers {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    let mut out = Vec::new();
+    s.encode_headers(1, &h, end_stream, &mut out);
+    String::from_utf8(out).unwrap()
+  }
+
+  #[test]
+  fn response_framing() {
+    let mut s = Http1Server::default();
+    s.dispatch(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n", false);
+    drain(&mut s);
+    assert_eq!(
+      response(&mut s, &[(":status", "200"), ("a", "b")], true),
+      "HTTP/1.1 200 OK\r\na: b\r\ncontent-length: 0\r\n\r\n"
+    );
+    assert_eq!(
+      response(&mut s, &[(":status", "404")], false),
+      "HTTP/1.1 404 Not Found\r\ntransfer-encoding: chunked\r\n\r\n"
+    );
+    let mut out = Vec::new();
+    s.encode_data(1, b"abc", true, &mut out);
+    assert_eq!(out, b"3\r\nabc\r\n0\r\n\r\n");
+    assert_eq!(
+      response(&mut s, &[(":status", "204")], true),
+      "HTTP/1.1 204 No Content\r\n\r\n"
+    );
+    assert_eq!(
+      response(
+        &mut s,
+        &[(":status", "200"), ("content-length", "3")],
+        false
+      ),
+      "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n"
+    );
+    let mut out = Vec::new();
+    s.encode_data(1, b"abc", true, &mut out);
+    let mut t = HeaderMap::new();
+    t.add(b"x", b"y");
+    s.encode_trailers(1, &t, &mut out);
+    assert_eq!(out, b"abc");
+  }
+
+  #[test]
+  fn head_response_framing() {
+    let mut s = Http1Server::default();
+    s.dispatch(b"HEAD / HTTP/1.1\r\nhost: h\r\n\r\n", false);
+    drain(&mut s);
+    assert_eq!(
+      response(&mut s, &[(":status", "200")], true),
+      "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+    );
+    let mut out = Vec::new();
+    s.encode_data(1, b"ignored", true, &mut out);
+    assert!(out.is_empty());
+  }
+
+  fn request(c: &mut Http1Client, headers: &[(&str, &str)], end_stream: bool) -> String {
+    let mut h = HeaderMap::new();
+    for (k, v) in headers {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    let mut out = Vec::new();
+    c.encode_request_headers(&h, end_stream, &mut out);
+    String::from_utf8(out).unwrap()
+  }
+
+  #[test]
+  fn request_encoding() {
+    let mut c = Http1Client::default();
+    assert_eq!(
+      request(
+        &mut c,
+        &[
+          (":authority", "h"),
+          (":path", "/x"),
+          (":method", "GET"),
+          ("a", "b")
+        ],
+        true
+      ),
+      "GET /x HTTP/1.1\r\nhost: h\r\na: b\r\n\r\n"
+    );
+    assert_eq!(
+      request(&mut c, &[(":path", "/"), (":method", "POST")], true),
+      "POST / HTTP/1.1\r\ncontent-length: 0\r\n\r\n"
+    );
+    assert_eq!(
+      request(&mut c, &[(":path", "/"), (":method", "PUT")], false),
+      "PUT / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n"
+    );
+    let mut out = Vec::new();
+    c.encode_request_data(b"hi", false, &mut out);
+    let mut t = HeaderMap::new();
+    t.add(b"x", b"y");
+    c.encode_request_trailers(&t, &mut out);
+    assert_eq!(
+      out, b"2\r\nhi\r\n0\r\n\r\n",
+      "trailers are dropped by default"
+    );
+
+    c.set_enable_trailers(true);
+    request(&mut c, &[(":path", "/"), (":method", "PUT")], false);
+    let mut out = Vec::new();
+    c.encode_request_trailers(&t, &mut out);
+    assert_eq!(out, b"0\r\nx: y\r\n\r\n");
+  }
+
+  fn drain_client(c: &mut Http1Client) -> Vec<ClientEvent> {
+    std::iter::from_fn(|| c.poll()).collect()
+  }
+
+  #[test]
+  fn response_decoding() {
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    c.dispatch(
+      b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nX: y\r\n\r\nok",
+      false,
+    );
+    let events = drain_client(&mut c);
+    let ClientEvent::Headers {
+      headers,
+      end_stream: false,
+    } = &events[0]
+    else {
+      panic!("{events:?}")
+    };
+    assert_eq!(
+      keys(headers),
+      vec![":status=200", "content-length=2", "x=y"]
+    );
+    assert_eq!(
+      events[1 ..],
+      [
+        ClientEvent::Data {
+          data: b"ok".to_vec(),
+          end_stream: false
+        },
+        ClientEvent::Data {
+          data: vec![],
+          end_stream: true
+        }
+      ]
+    );
+    assert!(c.is_idle());
+  }
+
+  #[test]
+  fn chunked_and_close_delimited_responses() {
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    c.dispatch(
+      b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\nHTTP/1.1 200 \
+        OK\r\n\r\nrest",
+      false,
+    );
+    let events = drain_client(&mut c);
+    let ClientEvent::Headers { headers, .. } = &events[0] else {
+      panic!()
+    };
+    assert_eq!(headers.get(b"transfer-encoding"), Some(&b"chunked"[..]));
+    assert!(matches!(&events[1], ClientEvent::Data { data, end_stream: false } if data == b"ab"));
+    assert!(matches!(&events[2], ClientEvent::Data { data, end_stream: true } if data.is_empty()));
+    assert!(matches!(
+      &events[3],
+      ClientEvent::Headers {
+        end_stream: false,
+        ..
+      }
+    ));
+    assert!(matches!(&events[4], ClientEvent::Data { data, end_stream: false } if data == b"rest"));
+    c.dispatch(b"", true);
+    assert_eq!(
+      drain_client(&mut c),
+      vec![ClientEvent::Data {
+        data: vec![],
+        end_stream: true
+      }]
+    );
+  }
+
+  #[test]
+  fn head_and_no_content_responses_have_no_body() {
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", "HEAD")], true);
+    c.dispatch(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n", false);
+    assert!(matches!(
+      drain_client(&mut c)[0],
+      ClientEvent::Headers {
+        end_stream: true,
+        ..
+      }
+    ));
+
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    c.dispatch(b"HTTP/1.1 204 No Content\r\n\r\n", false);
+    assert!(matches!(
+      drain_client(&mut c)[0],
+      ClientEvent::Headers {
+        end_stream: true,
+        ..
+      }
+    ));
+  }
+
+  #[test]
+  fn response_errors() {
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    c.dispatch(b"NOT HTTP\r\n\r\n", false);
+    assert!(matches!(drain_client(&mut c)[0], ClientEvent::Error(_)));
+
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    c.dispatch(b"HTTP/1.1 200 OK\r\n", true);
+    assert_eq!(
+      drain_client(&mut c),
+      vec![ClientEvent::Error(CodecError::PrematureClose)]
+    );
+
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    c.dispatch(b"", true);
+    assert_eq!(
+      drain_client(&mut c),
+      vec![ClientEvent::Error(CodecError::PrematureClose)]
+    );
+
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    c.dispatch(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", true);
+    let events = drain_client(&mut c);
+    assert_eq!(
+      events.last(),
+      Some(&ClientEvent::Error(CodecError::PrematureClose))
+    );
+  }
+}

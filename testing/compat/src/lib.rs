@@ -1,0 +1,562 @@
+//! A harness that runs one Envoy with two listeners, Envoy's HTTP connection manager (v1) and HCM
+//! v2, both in front of the same backend and both running the recorder filter, so a test can send
+//! the same bytes to each and compare what the client, the backend and the filter saw.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A minimal HTTP/1.1 origin, independent of the code under test. It records each request as
+/// received and answers based on the path:
+/// - `/echo`: 200 with the request body.
+/// - `/chunked`: 200 with a chunked body.
+/// - `/until-close`: 200 with a body delimited by closing the connection.
+/// - `/no-content`: 204.
+/// - anything else: 200 with `x-backend: 1` and body `ok`.
+pub struct Backend {
+  pub port: u16,
+  requests: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Backend {
+  pub fn start() -> Self {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    std::thread::spawn(move || {
+      for conn in listener.incoming().flatten() {
+        let log = log.clone();
+        std::thread::spawn(move || serve(conn, &log));
+      }
+    });
+    Self { port, requests }
+  }
+
+  pub fn take_requests(&self) -> Vec<Vec<u8>> {
+    std::mem::take(&mut *self.requests.lock().unwrap())
+  }
+}
+
+fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
+  let mut buf = Vec::new();
+  loop {
+    let Some((raw, path, body, close)) = read_request(&mut conn, &mut buf) else {
+      return;
+    };
+    let head = raw.starts_with(b"HEAD ");
+    log.lock().unwrap().push(raw);
+    let response: Vec<u8> = match path.as_str() {
+      "/echo" => {
+        let mut r =
+          format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).into_bytes();
+        r.extend_from_slice(&body);
+        r
+      },
+      "/chunked" => {
+        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+          .to_vec()
+      },
+      "/until-close" => {
+        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\n\r\nuntil close");
+        return;
+      },
+      "/no-content" => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+      _ => b"HTTP/1.1 200 OK\r\nx-backend: 1\r\ncontent-length: 2\r\n\r\nok".to_vec(),
+    };
+    let response = if head {
+      let end = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(response.len(), |p| p + 4);
+      response[.. end].to_vec()
+    } else {
+      response
+    };
+    if conn.write_all(&response).is_err() || close {
+      return;
+    }
+  }
+}
+
+/// Reads one request; returns its raw bytes, path, decoded body and whether it asked to close.
+fn read_request(
+  conn: &mut TcpStream,
+  buf: &mut Vec<u8>,
+) -> Option<(Vec<u8>, String, Vec<u8>, bool)> {
+  let (head_len, path, length, chunked, close) = loop {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    if let Ok(httparse::Status::Complete(n)) = req.parse(buf) {
+      let header = |name: &str| {
+        req
+          .headers
+          .iter()
+          .find(|h| h.name.eq_ignore_ascii_case(name))
+          .map(|h| String::from_utf8_lossy(h.value).to_ascii_lowercase())
+      };
+      let length = header("content-length").and_then(|v| v.parse::<usize>().ok());
+      let chunked = header("transfer-encoding").is_some_and(|v| v.contains("chunked"));
+      let close = header("connection").is_some_and(|v| v.contains("close"));
+      break (
+        n,
+        req.path.unwrap_or("").to_string(),
+        length,
+        chunked,
+        close,
+      );
+    }
+    fill(conn, buf)?;
+  };
+  let mut end = head_len;
+  let mut body = Vec::new();
+  if chunked {
+    loop {
+      let size = loop {
+        if let Ok(httparse::Status::Complete((n, size))) = httparse::parse_chunk_size(&buf[end ..])
+        {
+          end += n;
+          break size as usize;
+        }
+        fill(conn, buf)?;
+      };
+      while buf.len() < end + size + 2 {
+        fill(conn, buf)?;
+      }
+      body.extend_from_slice(&buf[end .. end + size]);
+      end += size + 2;
+      if size == 0 {
+        break;
+      }
+    }
+  } else if let Some(length) = length {
+    while buf.len() < end + length {
+      fill(conn, buf)?;
+    }
+    body.extend_from_slice(&buf[end .. end + length]);
+    end += length;
+  }
+  let raw = buf.drain(.. end).collect();
+  Some((raw, path, body, close))
+}
+
+fn fill(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Option<()> {
+  let mut chunk = [0u8; 4096];
+  match conn.read(&mut chunk) {
+    Ok(0) | Err(_) => None,
+    Ok(n) => {
+      buf.extend_from_slice(&chunk[.. n]);
+      Some(())
+    },
+  }
+}
+
+/// Which HTTP connection manager a listener runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hcm {
+  V1,
+  V2,
+}
+
+pub struct Envoy {
+  child: Child,
+  dir: PathBuf,
+  pub v1_port: u16,
+  pub v2_port: u16,
+}
+
+impl Drop for Envoy {
+  fn drop(&mut self) {
+    let _ = self.child.kill();
+    let _ = self.child.wait();
+  }
+}
+
+fn free_port() -> u16 {
+  TcpListener::bind("127.0.0.1:0")
+    .unwrap()
+    .local_addr()
+    .unwrap()
+    .port()
+}
+
+impl Envoy {
+  /// Starts `envoy_bin` with modules from `module_dir` and waits until it is ready.
+  pub fn start(envoy_bin: &Path, module_dir: &Path, backend_port: u16) -> Self {
+    let dir = std::env::temp_dir().join(format!("hcm_v2_compat_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (v1_port, v2_port, admin_port) = (free_port(), free_port(), free_port());
+    let config = config_yaml(&dir, v1_port, v2_port, admin_port, backend_port);
+    let config_path = dir.join("envoy.yaml");
+    std::fs::write(&config_path, config).unwrap();
+    let log_path = dir.join("envoy.log");
+    let child = Command::new(envoy_bin)
+      .arg("-c")
+      .arg(&config_path)
+      .args(["--concurrency", "1", "--use-dynamic-base-id", "-l", "info"])
+      .arg("--log-path")
+      .arg(&log_path)
+      .env("ENVOY_DYNAMIC_MODULES_SEARCH_PATH", module_dir)
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .spawn()
+      .unwrap_or_else(|e| panic!("cannot run {}: {e}", envoy_bin.display()));
+    let mut envoy = Self {
+      child,
+      dir,
+      v1_port,
+      v2_port,
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+      if let Ok(Some(status)) = envoy.child.try_wait() {
+        panic!("envoy exited with {status}:\n{}", envoy.log());
+      }
+      if Instant::now() > deadline {
+        panic!("envoy did not become ready:\n{}", envoy.log());
+      }
+      if let Ok(mut c) = TcpStream::connect(("127.0.0.1", admin_port)) {
+        let _ = c.write_all(b"GET /ready HTTP/1.1\r\nhost: admin\r\nconnection: close\r\n\r\n");
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        if out.starts_with("HTTP/1.1 200") {
+          return envoy;
+        }
+      }
+      std::thread::sleep(Duration::from_millis(100));
+    }
+  }
+
+  pub fn log(&self) -> String {
+    std::fs::read_to_string(self.dir.join("envoy.log")).unwrap_or_default()
+  }
+
+  pub fn port(&self, hcm: Hcm) -> u16 {
+    match hcm {
+      Hcm::V1 => self.v1_port,
+      Hcm::V2 => self.v2_port,
+    }
+  }
+
+  /// The recorder lines written since the last call for `hcm`.
+  pub fn take_traces(&self, hcm: Hcm) -> Vec<String> {
+    let path = self.trace_path(hcm);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::write(&path, "");
+    text.lines().map(str::to_string).collect()
+  }
+
+  pub fn trace_lines(&self, hcm: Hcm) -> usize {
+    std::fs::read_to_string(self.trace_path(hcm)).map_or(0, |t| t.lines().count())
+  }
+
+  fn trace_path(&self, hcm: Hcm) -> PathBuf {
+    self.dir.join(match hcm {
+      Hcm::V1 => "v1.trace",
+      Hcm::V2 => "v2.trace",
+    })
+  }
+}
+
+fn config_yaml(dir: &Path, v1: u16, v2: u16, admin: u16, backend: u16) -> String {
+  let v1_trace = dir.join("v1.trace").display().to_string();
+  let v2_trace = dir.join("v2.trace").display().to_string();
+  let hcm_v2_config = serde_json::json!({
+    "stat_prefix": "v2",
+    "cluster": "backend",
+    "http_filters": [{
+      "dynamic_module_config": {"name": "hcm_v2_recorder"},
+      "filter_name": "recorder",
+      "filter_config": v2_trace,
+    }],
+  })
+  .to_string();
+  format!(
+    r#"
+admin:
+  address: {{socket_address: {{address: 127.0.0.1, port_value: {admin}}}}}
+static_resources:
+  listeners:
+  - name: v1
+    address: {{socket_address: {{address: 127.0.0.1, port_value: {v1}}}}}
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: v1
+          route_config:
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              - match: {{prefix: "/"}}
+                route: {{cluster: backend}}
+          http_filters:
+          - name: recorder
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+              dynamic_module_config: {{name: hcm_v2_recorder}}
+              filter_name: recorder
+              filter_config:
+                "@type": type.googleapis.com/google.protobuf.StringValue
+                value: {v1_trace:?}
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  - name: v2
+    address: {{socket_address: {{address: 127.0.0.1, port_value: {v2}}}}}
+    filter_chains:
+    - filters:
+      - name: hcm_v2
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter
+          dynamic_module_config: {{name: hcm_v2}}
+          filter_name: hcm_v2
+          filter_config:
+            "@type": type.googleapis.com/google.protobuf.StringValue
+            value: {hcm_v2_config:?}
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: v2
+          cluster: backend
+          max_early_data_bytes: 1048576
+  clusters:
+  - name: backend
+    type: STATIC
+    load_assignment:
+      cluster_name: backend
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+"#
+  )
+}
+
+/// One write to the connection and the number of responses to read after it.
+pub struct Step {
+  pub send: Vec<u8>,
+  pub responses: usize,
+  pub head: bool,
+}
+
+impl Step {
+  pub fn new(send: &[u8]) -> Self {
+    Self {
+      send: send.to_vec(),
+      responses: 1,
+      head: send.starts_with(b"HEAD "),
+    }
+  }
+
+  pub fn responses(mut self, n: usize) -> Self {
+    self.responses = n;
+    self
+  }
+}
+
+/// What the client saw on one connection.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ClientView {
+  pub responses: Vec<String>,
+  /// Bytes after the last expected response, or how the connection ended.
+  pub end: String,
+}
+
+/// Runs the steps on a new connection to `port`.
+pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
+  let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+  conn.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+  let mut buf = Vec::new();
+  let mut responses = Vec::new();
+  'steps: for step in steps {
+    if conn.write_all(&step.send).is_err() {
+      responses.push("<write failed>".to_string());
+      break;
+    }
+    for _ in 0 .. step.responses {
+      match read_response(&mut conn, &mut buf, step.head) {
+        Ok(r) => responses.push(r),
+        Err(e) => {
+          responses.push(e);
+          break 'steps;
+        },
+      }
+    }
+  }
+  conn
+    .set_read_timeout(Some(Duration::from_millis(300)))
+    .unwrap();
+  let end = loop {
+    let mut chunk = [0u8; 4096];
+    match conn.read(&mut chunk) {
+      Ok(0) => break "closed".to_string(),
+      Ok(n) => buf.extend_from_slice(&chunk[.. n]),
+      Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+        break "open".to_string()
+      },
+      Err(e) if e.kind() == ErrorKind::ConnectionReset => break "reset".to_string(),
+      Err(e) => break format!("error: {e}"),
+    }
+  };
+  let _ = conn.shutdown(Shutdown::Both);
+  let end = if buf.is_empty() {
+    end
+  } else {
+    format!(
+      "{end} after extra bytes {:?}",
+      String::from_utf8_lossy(&buf)
+    )
+  };
+  ClientView { responses, end }
+}
+
+fn more(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Result<bool, String> {
+  let mut chunk = [0u8; 4096];
+  match conn.read(&mut chunk) {
+    Ok(0) => Ok(false),
+    Ok(n) => {
+      buf.extend_from_slice(&chunk[.. n]);
+      Ok(true)
+    },
+    Err(e) if e.kind() == ErrorKind::ConnectionReset => Ok(false),
+    Err(e) => Err(format!("<read error: {e}>")),
+  }
+}
+
+/// Reads one response and renders it with run-specific values replaced.
+fn read_response(conn: &mut TcpStream, buf: &mut Vec<u8>, head: bool) -> Result<String, String> {
+  loop {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut resp = httparse::Response::new(&mut headers);
+    match resp.parse(buf) {
+      Ok(httparse::Status::Complete(n)) => {
+        let code = resp.code.unwrap_or(0);
+        let mut rendered = format!(
+          "HTTP/1.{} {} {}\r\n",
+          resp.version.unwrap_or(1),
+          code,
+          resp.reason.unwrap_or("")
+        );
+        let mut length = None;
+        let mut chunked = false;
+        for h in resp.headers.iter() {
+          let name = h.name.to_ascii_lowercase();
+          let value = String::from_utf8_lossy(h.value).to_string();
+          match name.as_str() {
+            "content-length" => length = value.parse::<usize>().ok(),
+            "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+            _ => {},
+          }
+          let shown = match name.as_str() {
+            "date" | "x-envoy-upstream-service-time" | "x-request-id" => "*".to_string(),
+            _ => value,
+          };
+          rendered.push_str(&format!("{}: {shown}\r\n", h.name));
+        }
+        rendered.push_str("\r\n");
+        buf.drain(.. n);
+        let bodiless = head || code == 204 || code == 304 || (100 .. 200).contains(&code);
+        let body = if bodiless {
+          Vec::new()
+        } else if chunked {
+          read_chunked(conn, buf)?
+        } else if let Some(length) = length {
+          while buf.len() < length {
+            if !more(conn, buf)? {
+              return Err(format!("{rendered}<closed after {} body bytes>", buf.len()));
+            }
+          }
+          buf.drain(.. length).collect()
+        } else {
+          while more(conn, buf)? {}
+          std::mem::take(buf)
+        };
+        rendered.push_str(&String::from_utf8_lossy(&body));
+        return Ok(rendered);
+      },
+      Ok(httparse::Status::Partial) => {
+        if !more(conn, buf)? {
+          return Err(
+            if buf.is_empty() {
+              "<closed>".to_string()
+            } else {
+              format!("<closed in headers: {:?}>", String::from_utf8_lossy(buf))
+            },
+          );
+        }
+      },
+      Err(e) => {
+        return Err(format!(
+          "<bad response {e}: {:?}>",
+          String::from_utf8_lossy(buf)
+        ))
+      },
+    }
+  }
+}
+
+fn read_chunked(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Vec<u8>, String> {
+  let mut body = Vec::new();
+  loop {
+    let size = loop {
+      if let Ok(httparse::Status::Complete((n, size))) = httparse::parse_chunk_size(buf) {
+        buf.drain(.. n);
+        break size as usize;
+      }
+      if !more(conn, buf)? {
+        return Err("<closed in chunk size>".to_string());
+      }
+    };
+    if size == 0 {
+      // No trailers are expected; the last chunk ends with an empty line.
+      while buf.len() < 2 {
+        if !more(conn, buf)? {
+          return Err("<closed in last chunk>".to_string());
+        }
+      }
+      buf.drain(.. 2);
+      return Ok(body);
+    }
+    while buf.len() < size + 2 {
+      if !more(conn, buf)? {
+        return Err("<closed in chunk>".to_string());
+      }
+    }
+    body.extend_from_slice(&buf[.. size]);
+    buf.drain(.. size + 2);
+  }
+}
+
+/// Renders a request the backend received with run-specific values replaced.
+pub fn normalize_request(raw: &[u8]) -> String {
+  String::from_utf8_lossy(raw)
+    .split("\r\n")
+    .map(|line| {
+      let lower = line.to_ascii_lowercase();
+      if lower.starts_with("x-request-id:") {
+        format!("{}: *", &line[.. "x-request-id".len()])
+      } else {
+        line.to_string()
+      }
+    })
+    .collect::<Vec<_>>()
+    .join("\r\n")
+}
+
+/// Where the hcm_v2 and recorder modules are built.
+pub fn module_dir() -> PathBuf {
+  let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+    || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+    PathBuf::from,
+  );
+  target.join("debug")
+}

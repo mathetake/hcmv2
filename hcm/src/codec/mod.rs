@@ -1,0 +1,172 @@
+//! Sans-IO codecs. A server codec turns downstream bytes into per-stream events and encodes
+//! per-stream responses; HTTP/1 has one active stream at a time, and an HTTP/2 codec can implement
+//! the same trait with many.
+
+pub mod body;
+pub mod http1;
+
+use crate::headers::HeaderMap;
+
+pub type StreamId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecError {
+  BadRequest(&'static str),
+  HeadersTooLarge(&'static str),
+  NotImplemented(&'static str),
+  UpgradeRequired(&'static str),
+  /// The peer closed the connection in the middle of a message.
+  PrematureClose,
+}
+
+impl CodecError {
+  pub fn status(&self) -> u32 {
+    match self {
+      CodecError::BadRequest(_) | CodecError::PrematureClose => 400,
+      CodecError::HeadersTooLarge(_) => 431,
+      CodecError::NotImplemented(_) => 501,
+      CodecError::UpgradeRequired(_) => 426,
+    }
+  }
+
+  pub fn details(&self) -> &'static str {
+    match self {
+      CodecError::BadRequest(d)
+      | CodecError::HeadersTooLarge(d)
+      | CodecError::NotImplemented(d)
+      | CodecError::UpgradeRequired(d) => d,
+      CodecError::PrematureClose => "http1.premature_close",
+    }
+  }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServerEvent {
+  Headers {
+    stream: StreamId,
+    headers: HeaderMap,
+    end_stream: bool,
+  },
+  Data {
+    stream: StreamId,
+    data: Vec<u8>,
+    end_stream: bool,
+  },
+  Trailers {
+    stream: StreamId,
+    trailers: HeaderMap,
+  },
+  /// A protocol error. The connection can't be reused after it.
+  Error(CodecError),
+}
+
+pub trait ServerCodec {
+  /// Feeds downstream bytes. `end_stream` reports that the downstream half-closed.
+  fn dispatch(&mut self, data: &[u8], end_stream: bool);
+  /// Returns the next decoded event, or `None` until more bytes arrive or a stream completes.
+  fn poll(&mut self) -> Option<ServerEvent>;
+  fn encode_headers(
+    &mut self,
+    stream: StreamId,
+    headers: &HeaderMap,
+    end_stream: bool,
+    out: &mut Vec<u8>,
+  );
+  fn encode_data(&mut self, stream: StreamId, data: &[u8], end_stream: bool, out: &mut Vec<u8>);
+  fn encode_trailers(&mut self, stream: StreamId, trailers: &HeaderMap, out: &mut Vec<u8>);
+  /// Reports that both directions of `stream` are complete, so the codec can decode the next one.
+  fn on_stream_complete(&mut self, stream: StreamId);
+}
+
+/// The reason phrase Envoy writes for `code` (`CodeUtility::toString`).
+pub fn reason_phrase(code: u32) -> &'static str {
+  match code {
+    100 => "Continue",
+    101 => "Switching Protocols",
+    102 => "Processing",
+    103 => "Early Hints",
+    200 => "OK",
+    201 => "Created",
+    202 => "Accepted",
+    203 => "Non-Authoritative Information",
+    204 => "No Content",
+    205 => "Reset Content",
+    206 => "Partial Content",
+    207 => "Multi-Status",
+    208 => "Already Reported",
+    226 => "IM Used",
+    300 => "Multiple Choices",
+    301 => "Moved Permanently",
+    302 => "Found",
+    303 => "See Other",
+    304 => "Not Modified",
+    305 => "Use Proxy",
+    307 => "Temporary Redirect",
+    308 => "Permanent Redirect",
+    400 => "Bad Request",
+    401 => "Unauthorized",
+    402 => "Payment Required",
+    403 => "Forbidden",
+    404 => "Not Found",
+    405 => "Method Not Allowed",
+    406 => "Not Acceptable",
+    407 => "Proxy Authentication Required",
+    408 => "Request Timeout",
+    409 => "Conflict",
+    410 => "Gone",
+    411 => "Length Required",
+    412 => "Precondition Failed",
+    413 => "Payload Too Large",
+    414 => "URI Too Long",
+    415 => "Unsupported Media Type",
+    416 => "Range Not Satisfiable",
+    417 => "Expectation Failed",
+    421 => "Misdirected Request",
+    422 => "Unprocessable Entity",
+    423 => "Locked",
+    424 => "Failed Dependency",
+    425 => "Too Early",
+    426 => "Upgrade Required",
+    428 => "Precondition Required",
+    429 => "Too Many Requests",
+    431 => "Request Header Fields Too Large",
+    500 => "Internal Server Error",
+    501 => "Not Implemented",
+    502 => "Bad Gateway",
+    503 => "Service Unavailable",
+    504 => "Gateway Timeout",
+    505 => "HTTP Version Not Supported",
+    506 => "Variant Also Negotiates",
+    507 => "Insufficient Storage",
+    508 => "Loop Detected",
+    510 => "Not Extended",
+    511 => "Network Authentication Required",
+    _ => "Unknown",
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn codec_error_statuses() {
+    assert_eq!(CodecError::BadRequest("x").status(), 400);
+    assert_eq!(CodecError::PrematureClose.status(), 400);
+    assert_eq!(CodecError::HeadersTooLarge("x").status(), 431);
+    assert_eq!(CodecError::NotImplemented("x").status(), 501);
+    assert_eq!(CodecError::UpgradeRequired("x").status(), 426);
+    assert_eq!(CodecError::BadRequest("d").details(), "d");
+    assert_eq!(
+      CodecError::PrematureClose.details(),
+      "http1.premature_close"
+    );
+  }
+
+  #[test]
+  fn reason_phrases() {
+    assert_eq!(reason_phrase(200), "OK");
+    assert_eq!(reason_phrase(403), "Forbidden");
+    assert_eq!(reason_phrase(599), "Unknown");
+  }
+}

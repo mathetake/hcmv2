@@ -1,0 +1,40 @@
+# HCM v2: known differences from the HTTP connection manager
+
+HCM v2 aims to behave like Envoy's HTTP connection manager (HCM) with the router filter, and
+`testing/compat` checks that it does by sending the same bytes to both. These are the differences
+that are known. "Phase" refers to the HCM v2 plan; "accepted" means no change is planned.
+
+## Upstream
+
+| Difference | Reason | Plan |
+|---|---|---|
+| One upstream connection per downstream connection, to the one configured cluster: no pool, routing or retries. | Requests go upstream through the `tcp_proxy` filter that follows HCM v2. | Phase 2 |
+| The upstream closing closes the downstream connection; the HCM keeps it open and uses another upstream connection. | `tcp_proxy` closes the downstream connection with the upstream one. | Phase 2 |
+| An upstream that cannot be reached gets no response; the router replies 503 `upstream connect error or disconnect/reset before headers`. An upstream that resets or sends a malformed response before its headers does get the router's 503. | `tcp_proxy` closes the downstream connection on connect failure. | Phase 2 |
+| An upstream protocol error after a response, such as extra bytes, closes the downstream connection; the HCM closes only the upstream connection. | The upstream connection cannot be replaced. | Phase 2 |
+| The route timeout is not enforced, though `x-envoy-expected-rq-timeout-ms: 15000` is sent as the router does by default. | Network filters have no timer ABI. | Phase 3 |
+| `1xx` responses other than `101` are not forwarded. Upgrades and `CONNECT` are not supported. | Not implemented. | Phase 3 for `1xx`; upgrades are not planned yet |
+
+## Headers and protocol
+
+| Difference | Reason | Plan |
+|---|---|---|
+| Repeated values of headers the HCM keeps inline, such as `cache-control`, are not joined when added, so a filter sees one entry per value. | HCM v2 has its own header map. | Accepted |
+| HTTP/1.0 always gets `426` and trailers are always dropped, as with the HCM's defaults; `accept_http_10` and `enable_trailers` cannot be turned on. | Not configurable yet. | Phase 3 |
+
+## Configuration
+
+| Difference | Reason | Plan |
+|---|---|---|
+| The configuration is JSON in the network filter's `filter_config`, with field names from the HCM and the dynamic modules HTTP filter. | Dynamic modules receive their configuration as bytes. | Accepted |
+| A JSON object given as a filter's `filter_config` reaches the module re-serialized with its keys sorted, so formatting and key order can differ from the HCM's serialization of a `google.protobuf.Struct`. | HCM v2 re-serializes the nested JSON. | Accepted |
+| No route configuration. | See the upstream differences. | Phase 2 |
+| No request, idle or stream timeouts. | Network filters have no timer ABI. | Phase 3 |
+| No per-route filter configuration. | Not implemented. | Phase 4 |
+| No access logs, stats, tracing, overload or drain handling. | Not implemented. | Not planned yet |
+
+## Hosted HTTP filters
+
+| Difference | Reason | Plan |
+|---|---|---|
+| A hosted filter can read and change headers, send a local reply, and continue a stream it stopped from one of its later hooks. Other callbacks fail and log once per module. | Phase 1 hosts only these callbacks. | Body access in Phase 3; the rest, including the scheduler for continuing from another thread, in Phase 4 |

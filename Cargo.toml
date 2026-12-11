@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["hcm", "testing/compat", "testing/filters/recorder"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/mathetake/hcmv2"
+publish = false
+
+[workspace.dependencies]
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/mathetake/envoy", rev = "e93f0390fe496d001fa3ceda8e5719f477932fcc" }
+httparse = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }

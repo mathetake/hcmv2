@@ -1,0 +1,12 @@
+[package]
+name = "hcm_v2_compat"
+description = "Runs the same traffic through Envoy's HTTP connection manager and HCM v2 and compares what each does."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+httparse = { workspace = true }
+serde_json = { workspace = true }
