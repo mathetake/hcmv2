@@ -2,6 +2,7 @@
 
 use super::matcher::{cookies, query_params};
 use super::substitution;
+use crate::filter_state::FilterState;
 use crate::headers::HeaderMap;
 use envoy_types::pb::envoy::config::route::v3::route_action::hash_policy::PolicySpecifier;
 use envoy_types::pb::envoy::config::route::v3::route_action::HashPolicy as HashPolicyProto;
@@ -25,17 +26,18 @@ enum Method {
   },
   SourceIp,
   QueryParameter(String),
-  /// A `Hashable` filter state object, which HCM v2 never has.
-  FilterState,
+  /// The hash of the `Hashable` filter state object under the key.
+  FilterState(String),
 }
 
 /// What a hash policy reads besides the request headers.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct HashInput {
+pub struct HashInput<'a> {
   /// The stream's downstream remote address, which may come from `x-forwarded-for`.
   pub remote: Option<SocketAddr>,
   /// The downstream connection's remote and local addresses, which a generated cookie hashes.
   pub connection: Option<(SocketAddr, SocketAddr)>,
+  pub filter_state: Option<&'a FilterState>,
 }
 
 /// The hash key, and the `set-cookie` values for the cookies the policy generated.
@@ -67,7 +69,7 @@ impl HashPolicy {
         PolicySpecifier::ConnectionProperties(c) if c.source_ip => Method::SourceIp,
         PolicySpecifier::ConnectionProperties(_) => continue,
         PolicySpecifier::QueryParameter(q) => Method::QueryParameter(q.name.clone()),
-        PolicySpecifier::FilterState(_) => Method::FilterState,
+        PolicySpecifier::FilterState(f) => Method::FilterState(f.key.clone()),
         _ => return Err("unknown hash policy".to_string()),
       };
       methods.push((method, p.terminal));
@@ -149,7 +151,7 @@ impl Method {
           .find(|(k, _)| k == name)
           .map(|(_, v)| xxh64(v.as_bytes(), 0))
       },
-      Method::FilterState => None,
+      Method::FilterState(key) => input.filter_state?.hash(key),
     }
   }
 }
@@ -262,7 +264,7 @@ mod tests {
     ConnectionProperties,
     Cookie,
     CookieAttribute,
-    FilterState,
+    FilterState as FilterStatePolicy,
     Header,
     QueryParameter,
   };
@@ -419,6 +421,7 @@ mod tests {
   fn a_missing_cookie_is_generated_with_a_ttl() {
     let input = HashInput {
       remote: None,
+      filter_state: None,
       connection: Some((
         "10.0.0.1:1234".parse().unwrap(),
         "10.0.0.2:80".parse().unwrap(),
@@ -478,7 +481,7 @@ mod tests {
     )];
     let input = HashInput {
       remote: Some("[::1]:1234".parse().unwrap()),
-      connection: None,
+      ..HashInput::default()
     };
     assert_eq!(
       generate(&p, &headers(&[]), &input).key,
@@ -511,12 +514,32 @@ mod tests {
   }
 
   #[test]
-  fn filter_state_never_hashes() {
+  fn hashable_filter_state_objects_hash() {
+    use crate::filter_state::{LifeSpan, Object};
     let p = [policy(
-      PolicySpecifier::FilterState(crate::with(|f: &mut FilterState| f.key = "k".to_string())),
+      PolicySpecifier::FilterState(crate::with(|f: &mut FilterStatePolicy| {
+        f.key = "k".to_string()
+      })),
       false,
     )];
-    assert_eq!(generate(&p, &headers(&[]), &HashInput::default()).key, None);
+    let hash = |state: Option<&FilterState>| {
+      let input = HashInput {
+        filter_state: state,
+        ..HashInput::default()
+      };
+      generate(&p, &headers(&[]), &input).key
+    };
+    assert_eq!(hash(None), None);
+    let mut state = FilterState::default();
+    assert_eq!(hash(Some(&state)), None);
+    state.set("k", Object::Bytes(b"v".to_vec()), LifeSpan::FilterChain);
+    assert_eq!(hash(Some(&state)), None, "strings are not hashable");
+    state.set(
+      "k",
+      Object::HashableBytes(b"v".to_vec()),
+      LifeSpan::FilterChain,
+    );
+    assert_eq!(hash(Some(&state)), Some(xxh64(b"v", 0)));
   }
 
   #[test]

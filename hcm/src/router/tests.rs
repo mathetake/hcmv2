@@ -873,7 +873,7 @@ fn weighted_clusters_may_be_picked_with_the_hash_policy() {
     ))
   };
   let cluster = |t: &RouteTable, h: &HeaderMap, random, connection| {
-    t.route_on(h, random, connection, crate::metadata::empty())
+    t.route_on(h, random, connection, StreamMatch::none())
       .unwrap()
       .cluster
       .unwrap()
@@ -944,7 +944,7 @@ fn retries_pick_the_clusters_they_have_not_tried() {
   let mut tried = Vec::new();
   let mut picks = vec![s.cluster().unwrap().to_string()];
   for _ in 0 .. 4 {
-    t.refresh_cluster(&mut s, &h, 0, Default::default(), &mut tried);
+    t.refresh_cluster(&mut s, &h, 0, Default::default(), None, &mut tried);
     picks.push(s.cluster().unwrap().to_string());
   }
   assert_eq!(picks, ["a", "b", "c", "a", "b"]);
@@ -959,12 +959,12 @@ fn retries_pick_the_clusters_they_have_not_tried() {
   h.add(b"x-cluster", b"first");
   let mut s = t.route(&h, 0).unwrap();
   h.set(b"x-cluster", b"second");
-  t.refresh_cluster(&mut s, &h, 0, Default::default(), &mut Vec::new());
+  t.refresh_cluster(&mut s, &h, 0, Default::default(), None, &mut Vec::new());
   assert_eq!(s.cluster(), Some("second"));
 
   let t = one_route(route(prefix("/"), to("fixed")));
   let mut s = t.route(&h, 0).unwrap();
-  t.refresh_cluster(&mut s, &h, 0, Default::default(), &mut Vec::new());
+  t.refresh_cluster(&mut s, &h, 0, Default::default(), None, &mut Vec::new());
   assert_eq!(s.cluster(), Some("fixed"));
 }
 
@@ -1955,7 +1955,7 @@ fn tls_context_matches() {
     ..Default::default()
   };
   assert_eq!(
-    t.route_on(&h, 0, mtls, crate::metadata::empty())
+    t.route_on(&h, 0, mtls, StreamMatch::none())
       .unwrap()
       .cluster
       .as_deref(),
@@ -1968,7 +1968,7 @@ fn tls_context_matches() {
   )]);
   assert_eq!(t.route(&h, 0).unwrap().cluster.as_deref(), Some("plain"));
   assert_eq!(
-    t.route_on(&h, 0, mtls, crate::metadata::empty())
+    t.route_on(&h, 0, mtls, StreamMatch::none())
       .unwrap()
       .cluster
       .as_deref(),
@@ -1997,8 +1997,9 @@ fn tls_context_matches() {
   .ends_with("tls_context.validated is not supported yet"));
   assert!(err(|m| m.dynamic_metadata = vec![Default::default()])
     .ends_with("metadata matcher has no filter"));
-  assert!(err(|m| m.filter_state = vec![Default::default()])
-    .ends_with("filter_state matches are not supported yet"));
+  assert!(
+    err(|m| m.filter_state = vec![Default::default()]).ends_with("filter_state matcher has no key")
+  );
 }
 
 mod metadata_matches {
@@ -2196,7 +2197,11 @@ mod metadata_matches {
     )]);
     let h = req("a.com", "/");
     let pick = |m: &Metadata| {
-      t.route_on(&h, 0, ConnectionMatch::default(), m)
+      let stream = StreamMatch {
+        dynamic_metadata: m,
+        filter_state: None,
+      };
+      t.route_on(&h, 0, ConnectionMatch::default(), stream)
         .unwrap()
         .cluster
         .unwrap()
@@ -2206,6 +2211,111 @@ mod metadata_matches {
     let mut partial = Metadata::default();
     metadata::set(&mut partial, "ns", "s", Kind::StringValue("v".into()));
     assert_eq!(pick(&partial), "plain", "every matcher must match");
+    assert_eq!(t.route(&h, 0).unwrap().cluster.unwrap(), "plain");
+  }
+}
+
+mod filter_state_matches {
+  use super::*;
+  use crate::filter_state::tests::FakeConnection;
+  use crate::filter_state::{scoped, FilterState, LifeSpan, ModuleObject, Object};
+  use envoy_types::pb::envoy::r#type::matcher::v3::{
+    filter_state_matcher,
+    AddressMatcher,
+    FilterStateMatcher as FilterStateMatcherProto,
+  };
+  use envoy_types::pb::xds::core::v3::CidrRange;
+  use matcher::FilterStateMatcher;
+
+  fn exact(key: &str, value: &str) -> FilterStateMatcherProto {
+    with(|m: &mut FilterStateMatcherProto| {
+      m.key = key.into();
+      m.matcher = Some(filter_state_matcher::Matcher::StringMatch(with(
+        |s: &mut StringMatcherProto| s.match_pattern = Some(MatchPattern::Exact(value.into())),
+      )));
+    })
+  }
+
+  #[test]
+  fn objects_match_by_their_serialization() {
+    let m = FilterStateMatcher::new(&exact("k", "v")).unwrap();
+    let mut s = FilterState::default();
+    assert!(!m.matches(None));
+    assert!(!m.matches(Some(&s)));
+    assert!(s.set("k", Object::Bytes(b"v".to_vec()), LifeSpan::FilterChain));
+    assert!(m.matches(Some(&s)));
+    assert!(s.set("k", Object::Bytes(b"w".to_vec()), LifeSpan::FilterChain));
+    assert!(!m.matches(Some(&s)));
+    let typed = FilterStateMatcher::new(&exact("t", "v")).unwrap();
+    assert!(s.set("t", Object::Typed(b"v".to_vec()), LifeSpan::Request));
+    assert!(typed.matches(Some(&s)));
+    // A module's object cannot be serialized, so it never matches.
+    let module = FilterStateMatcher::new(&exact("m", "")).unwrap();
+    let object = Object::Module(std::sync::Arc::new(ModuleObject {
+      ptr: std::ptr::null_mut(),
+      destructor: None,
+    }));
+    assert!(s.set("m", object, LifeSpan::FilterChain));
+    assert!(!module.matches(Some(&s)));
+    // The connection's objects match too.
+    let conn = FilterStateMatcher::new(&exact("conn", "c")).unwrap();
+    let mut connection = FakeConnection::default();
+    connection.typed.insert("conn".into(), b"c".to_vec());
+    assert!(!conn.matches(Some(&s)));
+    scoped(&mut connection, || assert!(conn.matches(Some(&s))));
+  }
+
+  #[test]
+  fn malformed_matchers_are_refused() {
+    let error = |m: FilterStateMatcherProto| FilterStateMatcher::new(&m).unwrap_err();
+    assert_eq!(error(exact("", "v")), "filter_state matcher has no key");
+    let mut none = exact("k", "v");
+    none.matcher = None;
+    assert_eq!(error(none), "filter_state matcher has no matcher");
+    let mut address = exact("k", "v");
+    address.matcher = Some(filter_state_matcher::Matcher::AddressMatch(with(
+      |a: &mut AddressMatcher| a.ranges = vec![CidrRange::default()],
+    )));
+    assert_eq!(
+      error(address),
+      "filter_state address_match is not supported yet"
+    );
+    let mut bad = exact("k", "v");
+    bad.matcher = Some(filter_state_matcher::Matcher::StringMatch(
+      StringMatcherProto::default(),
+    ));
+    assert_eq!(error(bad), "string matcher has no pattern");
+  }
+
+  #[test]
+  fn routes_match_the_filter_state() {
+    let t = table(vec![vhost(
+      "vh",
+      &["*"],
+      vec![
+        route_with(prefix("/"), to("tagged"), |m| {
+          m.filter_state = vec![exact("a", "1"), exact("b", "2")]
+        }),
+        route(prefix("/"), to("plain")),
+      ],
+    )]);
+    let h = req("a.com", "/");
+    let pick = |s: &FilterState| {
+      let stream = StreamMatch {
+        dynamic_metadata: crate::metadata::empty(),
+        filter_state: Some(s),
+      };
+      t.route_on(&h, 0, ConnectionMatch::default(), stream)
+        .unwrap()
+        .cluster
+        .unwrap()
+    };
+    let mut s = FilterState::default();
+    assert_eq!(pick(&s), "plain");
+    s.set("a", Object::Bytes(b"1".to_vec()), LifeSpan::FilterChain);
+    assert_eq!(pick(&s), "plain", "every matcher must match");
+    s.set("b", Object::Bytes(b"2".to_vec()), LifeSpan::FilterChain);
+    assert_eq!(pick(&s), "tagged");
     assert_eq!(t.route(&h, 0).unwrap().cluster.unwrap(), "plain");
   }
 }

@@ -13,6 +13,7 @@ pub mod per_filter;
 mod retry;
 mod uri_template;
 
+use crate::filter_state::FilterState;
 use crate::format::{Context, Format, Formatter, StreamInfo};
 use crate::headers::HeaderMap;
 use envoy_types::pb::envoy::config::core::v3::{Metadata, RoutingPriority};
@@ -50,6 +51,7 @@ use matcher::{
   headers_match,
   query_params,
   CookieMatcher,
+  FilterStateMatcher,
   HeaderMatcher,
   MetadataMatcher,
   QueryParameterMatcher,
@@ -129,6 +131,24 @@ struct Route {
   name: String,
   metadata: Metadata,
   dynamic_metadata: Vec<MetadataMatcher>,
+  filter_state: Vec<FilterStateMatcher>,
+}
+
+/// What routes match of the stream besides its request headers.
+#[derive(Clone, Copy)]
+pub struct StreamMatch<'a> {
+  pub dynamic_metadata: &'a Metadata,
+  pub filter_state: Option<&'a FilterState>,
+}
+
+impl StreamMatch<'_> {
+  /// A stream without dynamic metadata or filter state.
+  pub fn none() -> StreamMatch<'static> {
+    StreamMatch {
+      dynamic_metadata: crate::metadata::empty(),
+      filter_state: None,
+    }
+  }
 }
 
 /// What route matches see of the downstream connection.
@@ -382,7 +402,13 @@ impl Forward {
   /// The value weighted clusters are picked with: the header's, if it has a single value that is
   /// a number, else the hash policy's, if the clusters use it and it gives one without generating
   /// a cookie, else `random`.
-  fn weighted_value(&self, headers: &HeaderMap, random: u64, connection: ConnectionMatch) -> u64 {
+  fn weighted_value(
+    &self,
+    headers: &HeaderMap,
+    random: u64,
+    connection: ConnectionMatch,
+    filter_state: Option<&FilterState>,
+  ) -> u64 {
     let Clusters::Weighted {
       header,
       use_hash_policy,
@@ -401,6 +427,7 @@ impl Forward {
       let input = hash::HashInput {
         remote: connection.remote,
         connection: None,
+        filter_state,
       };
       policy.generate(headers, &input).key
     };
@@ -651,18 +678,18 @@ impl RouteTable {
       headers,
       random,
       ConnectionMatch::default(),
-      crate::metadata::empty(),
+      StreamMatch::none(),
     )
   }
 
-  /// `route`, for a request on a connection with these properties and with this dynamic
-  /// metadata.
+  /// `route`, for a request on a connection with these properties, and of a stream with this
+  /// dynamic metadata and filter state.
   pub fn route_on(
     &self,
     headers: &HeaderMap,
     random: u64,
     connection: ConnectionMatch,
-    dynamic_metadata: &Metadata,
+    stream: StreamMatch,
   ) -> Option<Selected> {
     let vhost = self.virtual_host(headers)?;
     let vh = &self.vhosts[vhost];
@@ -686,7 +713,7 @@ impl RouteTable {
         random,
         self.ignore_path_parameters,
         connection,
-        dynamic_metadata,
+        stream,
       )
     };
     let route = match &vh.matcher {
@@ -701,7 +728,7 @@ impl RouteTable {
           Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned()),
         ),
         Clusters::Weighted { clusters, .. } => {
-          let value = f.weighted_value(headers, random, connection);
+          let value = f.weighted_value(headers, random, connection, stream.filter_state);
           let i = pick_weighted(clusters, 0 .. clusters.len(), value)?;
           (Some(i), Some(clusters[i].cluster_name(headers)))
         },
@@ -725,6 +752,7 @@ impl RouteTable {
     headers: &HeaderMap,
     random: u64,
     connection: ConnectionMatch,
+    filter_state: Option<&FilterState>,
     tried: &mut Vec<usize>,
   ) {
     let Some((_, f)) = self.forward(s) else {
@@ -745,7 +773,7 @@ impl RouteTable {
         if tried.len() == clusters.len() {
           tried.clear();
         }
-        let value = f.weighted_value(headers, random, connection);
+        let value = f.weighted_value(headers, random, connection, filter_state);
         let candidates = (0 .. clusters.len()).filter(|i| !tried.contains(i));
         if let Some(i) = pick_weighted(clusters, candidates, value) {
           s.weighted = Some(i);
@@ -1734,9 +1762,6 @@ impl Route {
     {
       return Err("tls_context.validated is not supported yet".to_string());
     }
-    if !m.filter_state.is_empty() {
-      return Err("filter_state matches are not supported yet".to_string());
-    }
     let runtime_fraction = m
       .runtime_fraction
       .as_ref()
@@ -1834,6 +1859,11 @@ impl Route {
         .iter()
         .map(MetadataMatcher::new)
         .collect::<Result<_, _>>()?,
+      filter_state: m
+        .filter_state
+        .iter()
+        .map(FilterStateMatcher::new)
+        .collect::<Result<_, _>>()?,
     })
   }
 
@@ -1843,7 +1873,7 @@ impl Route {
     random: u64,
     ignore_path_parameters: bool,
     connection: ConnectionMatch,
-    dynamic_metadata: &Metadata,
+    stream: StreamMatch,
   ) -> bool {
     if self
       .peer_certificate_presented
@@ -1902,7 +1932,11 @@ impl Route {
     self
       .dynamic_metadata
       .iter()
-      .all(|m| m.matches(dynamic_metadata))
+      .all(|m| m.matches(stream.dynamic_metadata))
+      && self
+        .filter_state
+        .iter()
+        .all(|m| m.matches(stream.filter_state))
   }
 
   /// The part of `path` that `prefix_rewrite` replaces: the configured prefix or path, or for a

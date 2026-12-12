@@ -541,6 +541,72 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       ],
     ),
     (
+      "filter_state",
+      vec![
+        req("/", &format!("{metadata}x-filter-state-read: 1\r\n")),
+        req("/", &format!("{metadata}x-filter-state: one\r\n")),
+        req("/", &format!("{metadata}x-filter-state-read: 1\r\n")),
+        req(
+          "/",
+          &format!("{metadata}x-filter-state: Yes\r\nx-metadata: logged\r\n"),
+        ),
+        req("/", &format!("{metadata}x-filter-state: a<\"b\"\r\n")),
+      ],
+    ),
+    (
+      "filter_state_reroutes",
+      vec![
+        req(
+          "/",
+          &format!("{metadata}x-filter-state: steer\r\nx-reroute: 1\r\n"),
+        ),
+        req("/", &format!("{metadata}x-filter-state: steer\r\n")),
+        req(
+          "/",
+          &format!("{metadata}x-filter-state: other\r\nx-reroute: 1\r\n"),
+        ),
+      ],
+    ),
+    (
+      "hash_filter_state",
+      (1 ..= 6)
+        .map(|i| {
+          req(
+            "/h/filter-state",
+            &format!("{hashing}x-filter-state: u{i}\r\n"),
+          )
+        })
+        .collect(),
+    ),
+    (
+      "refresh_route_cluster",
+      vec![
+        req(
+          "/cluster-header",
+          &format!("{host}x-cluster: dead\r\nx-refresh-cluster: backend\r\n"),
+        ),
+        req(
+          "/cluster-header",
+          &format!("{host}x-cluster: backend\r\nx-refresh-cluster: missing\r\n"),
+        ),
+        req(
+          "/cluster-header",
+          &format!("{host}x-cluster: backend\r\nx-refresh-cluster: backend\r\n"),
+        ),
+      ],
+    ),
+    (
+      "refresh_route_cluster_of_weighted_clusters",
+      (1 ..= 4)
+        .map(|u| {
+          req(
+            "/h/weighted",
+            &format!("{hashing}x-user: user{u}\r\nx-refresh-cluster: -\r\n"),
+          )
+        })
+        .collect(),
+    ),
+    (
       "upstream_override_host",
       vec![
         req("/o/", &format!("{metadata}x-user: u1\r\n")),

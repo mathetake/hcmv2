@@ -2,7 +2,6 @@
 
 use envoy_types::pb::envoy::config::route::v3::retry_policy::retry_host_predicate::ConfigType;
 use envoy_types::pb::envoy::config::route::v3::route::Action;
-use envoy_types::pb::envoy::config::route::v3::route_action::hash_policy::PolicySpecifier;
 use envoy_types::pb::envoy::config::route::v3::route_action::{
   ClusterSpecifier,
   RequestMirrorPolicy,
@@ -103,12 +102,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
             ),
             ("rate_limits", set(&a.rate_limits)),
             ("include_vh_rate_limits", set(&a.include_vh_rate_limits)),
-            (
-              "hash_policy (filter_state)",
-              a.hash_policy
-                .iter()
-                .any(|p| matches!(p.policy_specifier, Some(PolicySpecifier::FilterState(_)))),
-            ),
             ("cors", set(&a.cors)),
             (
               "upgrade_configs (CONNECT)",

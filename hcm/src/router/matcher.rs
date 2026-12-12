@@ -1,6 +1,7 @@
 //! Envoy's string, header and query parameter matchers (`source/common/common/matchers.cc`,
 //! `source/common/http/header_utility.cc`, `source/common/router/config_utility.cc`).
 
+use crate::filter_state::FilterState;
 use crate::headers::HeaderMap;
 use crate::metadata::{self, Metadata, Step};
 use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecifier;
@@ -14,8 +15,10 @@ use envoy_types::pb::envoy::r#type::matcher::v3::metadata_matcher::path_segment;
 use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
 use envoy_types::pb::envoy::r#type::matcher::v3::{
   double_matcher,
+  filter_state_matcher,
   list_matcher,
   value_matcher,
+  FilterStateMatcher as FilterStateMatcherProto,
   MetadataMatcher as MetadataMatcherProto,
   RegexMatcher,
   StringMatcher as StringMatcherProto,
@@ -401,5 +404,36 @@ impl MetadataMatcher {
   /// Whether the value matcher matches `value`, whatever `invert`.
   pub fn value_matches(&self, value: Option<&Value>) -> bool {
     self.value.matches(value)
+  }
+}
+
+/// `Matchers::FilterStateMatcher` of a string: the serialization of the object under the key.
+#[derive(Debug, Clone)]
+pub struct FilterStateMatcher {
+  key: String,
+  matcher: StringMatcher,
+}
+
+impl FilterStateMatcher {
+  pub fn new(m: &FilterStateMatcherProto) -> Result<Self, String> {
+    if m.key.is_empty() {
+      return Err("filter_state matcher has no key".to_string());
+    }
+    match &m.matcher {
+      Some(filter_state_matcher::Matcher::StringMatch(s)) => Ok(Self {
+        key: m.key.clone(),
+        matcher: StringMatcher::new(s)?,
+      }),
+      Some(filter_state_matcher::Matcher::AddressMatch(_)) => {
+        Err("filter_state address_match is not supported yet".to_string())
+      },
+      _ => Err("filter_state matcher has no matcher".to_string()),
+    }
+  }
+
+  pub fn matches(&self, filter_state: Option<&FilterState>) -> bool {
+    filter_state
+      .and_then(|s| s.serialized(&self.key))
+      .is_some_and(|v| self.matcher.matches(&v))
   }
 }

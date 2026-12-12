@@ -275,8 +275,6 @@ struct ActiveStream {
   forwarded: Option<(Selected, String)>,
   /// The connect whose try has a host, [`Connection::begin_try`].
   upstream_try: Option<UpstreamId>,
-  /// The weighted clusters retries have tried, with `refresh_cluster_on_retry`.
-  tried_clusters: Vec<usize>,
   /// The last retry picked a cluster of another name.
   cluster_changed: bool,
   /// The `set-cookie` values of the cookies the hash policy generated, `downstream_set_cookies_`.
@@ -1027,6 +1025,7 @@ impl Connection {
           &HashInput {
             remote: state.info.remote,
             connection: self.downstream.remote.zip(self.downstream.local),
+            filter_state: Some(&state.info.filter_state),
           },
         );
         let request_metadata_match = state
@@ -1279,7 +1278,6 @@ impl Connection {
       upstream_response_done: false,
       forwarded: None,
       upstream_try: None,
-      tried_clusters: Vec::new(),
       cluster_changed: false,
       set_cookies: Vec::new(),
       timeouts: Timeouts::default(),
@@ -2422,7 +2420,8 @@ impl Connection {
           h,
           random,
           connection,
-          &mut stream.tried_clusters,
+          Some(&state.info.filter_state),
+          &mut state.route.tried,
         );
       }
       let refreshed = selected.cluster().unwrap_or_default().to_string();

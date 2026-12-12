@@ -3,12 +3,13 @@
 
 use crate::access_log::AccessLog;
 use crate::codec::StreamId;
+use crate::filter_state::FilterState;
 use crate::format::{Context, StreamInfo, Timing, UpstreamHost};
 use crate::headers::HeaderMap;
 use crate::local_reply::LocalReplyConfig;
 use crate::metadata::Metadata;
 use crate::response_flags::{ResponseFlag, ResponseFlags};
-use crate::router::{ConnectionMatch, RouteConfig, RouteTable, Selected};
+use crate::router::{ConnectionMatch, RouteConfig, RouteTable, Selected, StreamMatch};
 use crate::scheduler::FilterEvents;
 use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
 use std::net::SocketAddr;
@@ -51,6 +52,17 @@ pub struct Info {
   pub upstream_local: Option<SocketAddr>,
   /// The stream's dynamic metadata, which filters set.
   pub dynamic_metadata: Metadata,
+  pub filter_state: FilterState,
+}
+
+impl Info {
+  /// What routes match of the stream besides its request headers.
+  pub fn stream_match(&self) -> StreamMatch<'_> {
+    StreamMatch {
+      dynamic_metadata: &self.dynamic_metadata,
+      filter_state: Some(&self.filter_state),
+    }
+  }
 }
 
 impl std::fmt::Debug for Info {
@@ -88,6 +100,7 @@ impl Info {
       upstream_ready: self.upstream_ready,
       upstream_local: self.upstream_local,
       dynamic_metadata: Some(&self.dynamic_metadata),
+      filter_state: Some(&self.filter_state),
       ..StreamInfo::default()
     }
   }
@@ -172,6 +185,9 @@ pub struct RouteCache {
   pub connection: ConnectionMatch,
   pub selected: Option<Selected>,
   pub cleared: bool,
+  /// The weighted clusters of the route that refreshing its cluster has picked, which the next
+  /// refresh skips. Picking the route again forgets them.
+  pub tried: Vec<usize>,
 }
 
 impl std::fmt::Debug for RouteCache {
@@ -312,11 +328,12 @@ impl StreamState {
       selected: self
         .request_headers
         .as_ref()
-        .and_then(|h| table.route_on(h, random, connection, &self.info.dynamic_metadata)),
+        .and_then(|h| table.route_on(h, random, connection, self.info.stream_match())),
       table: Some(table),
       random,
       connection,
       cleared: false,
+      tried: Vec::new(),
     };
     self.refresh_buffer_limit();
   }
@@ -352,12 +369,13 @@ impl StreamState {
   pub fn route(&mut self) -> Option<&Selected> {
     if self.route.cleared {
       self.route.cleared = false;
+      self.route.tried.clear();
       self.route.selected = match (&self.route.table, &self.request_headers) {
         (Some(t), Some(h)) => t.route_on(
           h,
           self.route.random,
           self.route.connection,
-          &self.info.dynamic_metadata,
+          self.info.stream_match(),
         ),
         _ => None,
       };
@@ -370,12 +388,13 @@ impl StreamState {
   pub fn reroute(&mut self, headers: &HeaderMap) -> Option<Selected> {
     let route = &mut self.route;
     route.cleared = false;
+    route.tried.clear();
     route.selected = route.table.as_ref().and_then(|t| {
       t.route_on(
         headers,
         route.random,
         route.connection,
-        &self.info.dynamic_metadata,
+        self.info.stream_match(),
       )
     });
     self.refresh_buffer_limit();
@@ -465,6 +484,33 @@ impl StreamState {
     if self.route.table.is_some() {
       self.route.cleared = true;
     }
+  }
+
+  /// `refreshRouteCluster`: picks the cluster of the picked route again, unless the route cache
+  /// is cleared.
+  pub fn refresh_route_cluster(&mut self) {
+    let RouteCache {
+      table: Some(table),
+      random,
+      connection,
+      selected: Some(selected),
+      cleared: false,
+      tried,
+    } = &mut self.route
+    else {
+      return;
+    };
+    let Some(h) = &self.request_headers else {
+      return;
+    };
+    table.refresh_cluster(
+      selected,
+      h,
+      *random,
+      *connection,
+      Some(&self.info.filter_state),
+      tried,
+    );
   }
 
   /// `setUpstreamOverrideHost`, for an IP address with an optional port, as
@@ -657,5 +703,98 @@ mod tests {
     assert_eq!(s.buffer_limit, 1024);
     s.route();
     assert_eq!(s.buffer_limit, 5000);
+  }
+
+  #[test]
+  fn refreshing_the_cluster_skips_those_picked_until_the_route_is_picked_again() {
+    use envoy_types::pb::envoy::config::route::v3::route::Action;
+    use envoy_types::pb::envoy::config::route::v3::route_action::ClusterSpecifier;
+    use envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier;
+    use envoy_types::pb::envoy::config::route::v3::weighted_cluster::ClusterWeight;
+    use envoy_types::pb::envoy::config::route::v3::{
+      Route,
+      RouteAction,
+      RouteConfiguration,
+      RouteMatch,
+      VirtualHost,
+      WeightedCluster,
+    };
+    use envoy_types::pb::google::protobuf::UInt32Value;
+    let route = |path: &str, clusters: ClusterSpecifier| {
+      crate::with(|r: &mut Route| {
+        r.r#match = Some(crate::with(|m: &mut RouteMatch| {
+          m.path_specifier = Some(PathSpecifier::Prefix(path.to_string()))
+        }));
+        r.action = Some(Action::Route(crate::with(|a: &mut RouteAction| {
+          a.cluster_specifier = Some(clusters)
+        })));
+      })
+    };
+    let weighted = ClusterSpecifier::WeightedClusters(crate::with(|w: &mut WeightedCluster| {
+      w.clusters = ["a", "b", "c"]
+        .iter()
+        .map(|n| {
+          crate::with(|c: &mut ClusterWeight| {
+            c.name = n.to_string();
+            c.weight = Some(crate::with(|v: &mut UInt32Value| v.value = 1));
+          })
+        })
+        .collect();
+    }));
+    let rc = crate::with(|rc: &mut RouteConfiguration| {
+      rc.virtual_hosts = vec![crate::with(|vh: &mut VirtualHost| {
+        vh.name = "vh".to_string();
+        vh.domains = vec!["*".to_string()];
+        vh.routes = vec![
+          route(
+            "/header",
+            ClusterSpecifier::ClusterHeader("x-cluster".to_string()),
+          ),
+          route("/", weighted),
+        ];
+      })];
+    });
+    let table = Arc::new(RouteTable::new(&rc).unwrap());
+    let stream = |path: &[u8]| {
+      let mut h = HeaderMap::new();
+      h.add(b":authority", b"a");
+      h.add(b":path", path);
+      h.add(b"x-forwarded-proto", b"http");
+      h.add(b"x-cluster", b"first");
+      let mut s = StreamState {
+        request_headers: Some(h),
+        ..Default::default()
+      };
+      s.set_route_table(table.clone(), 0, ConnectionMatch::default());
+      s
+    };
+    let cluster = |s: &mut StreamState| s.route().and_then(|r| r.cluster()).map(str::to_string);
+
+    let mut s = stream(b"/");
+    let mut picks = vec![cluster(&mut s)];
+    for _ in 0 .. 3 {
+      s.refresh_route_cluster();
+      picks.push(cluster(&mut s));
+    }
+    assert_eq!(picks, ["a", "b", "c", "a"].map(|c| Some(c.to_string())));
+    s.refresh_route_cluster();
+    s.clear_route_cache();
+    s.refresh_route_cluster();
+    assert_eq!(cluster(&mut s).as_deref(), Some("a"));
+    s.refresh_route_cluster();
+    assert_eq!(cluster(&mut s).as_deref(), Some("b"));
+
+    let mut s = stream(b"/header");
+    s.request_headers
+      .as_mut()
+      .unwrap()
+      .set(b"x-cluster", b"second");
+    assert_eq!(cluster(&mut s).as_deref(), Some("first"));
+    s.refresh_route_cluster();
+    assert_eq!(cluster(&mut s).as_deref(), Some("second"));
+
+    let mut s = StreamState::default();
+    s.refresh_route_cluster();
+    assert!(s.route().is_none());
   }
 }

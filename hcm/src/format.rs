@@ -1,6 +1,7 @@
 //! Envoy's substitution formatter: the `%COMMAND(argument):length%` commands of header values,
 //! local replies and access logs.
 
+use crate::filter_state::{FilterState, Object};
 use crate::headers::HeaderMap;
 use crate::metadata::{self, Metadata, Step};
 use crate::response_flags::ResponseFlags;
@@ -52,6 +53,7 @@ pub struct StreamInfo<'a> {
   pub upstream_ready: bool,
   pub upstream_local: Option<SocketAddr>,
   pub dynamic_metadata: Option<&'a Metadata>,
+  pub filter_state: Option<&'a FilterState>,
 }
 
 /// An upstream host, as Envoy's `HostDescription` describes it.
@@ -228,8 +230,25 @@ enum Piece {
     path: Vec<String>,
     max_length: Option<usize>,
   },
+  /// The object under a key of the filter state.
+  FilterState {
+    key: String,
+    serialization: FilterStateSerialization,
+    max_length: Option<usize>,
+  },
   /// A command HCM v2 knows no value for.
   Nothing,
+}
+
+/// How `%FILTER_STATE%` gives an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterStateSerialization {
+  /// `serializeAsString`.
+  Plain,
+  /// `serializeAsProto`: strings are `google.protobuf.StringValue`s.
+  Typed,
+  /// `getField`, which no object HCM v2 knows has.
+  Field,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,7 +488,6 @@ const UNSUPPORTED: &[&str] = &[
   "VIRTUAL_CLUSTER_NAME",
   "CLUSTER_METADATA",
   "UPSTREAM_METADATA",
-  "FILTER_STATE",
   "UPSTREAM_FILTER_STATE",
   "DOWNSTREAM_PEER_CERT_V_START",
   "DOWNSTREAM_PEER_CERT_V_END",
@@ -527,6 +545,37 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
       Ok(Piece::DynamicMetadata {
         namespace: parts.next().unwrap_or_default().to_string(),
         path: parts.map(str::to_string).collect(),
+        max_length: len,
+      })
+    },
+    "FILTER_STATE" => {
+      verify(ParamsOptionalLength, command, arg, len)?;
+      let mut parts = arg.split(':');
+      let key = parts.next().unwrap_or_default();
+      let serialization = parts.next().unwrap_or_default();
+      let field = parts.next().unwrap_or_default();
+      if key.is_empty() {
+        return Err("Invalid filter state configuration, key cannot be empty.".to_string());
+      }
+      let serialization = match serialization {
+        "PLAIN" => FilterStateSerialization::Plain,
+        "TYPED" | "" => FilterStateSerialization::Typed,
+        "FIELD" => FilterStateSerialization::Field,
+        _ => {
+          return Err(
+            "Invalid filter state serialize type, only support PLAIN/TYPED/FIELD.".to_string(),
+          )
+        },
+      };
+      if (serialization == FilterStateSerialization::Field) == field.is_empty() {
+        return Err(
+          "Invalid filter state serialize type, FIELD should be used with the field name."
+            .to_string(),
+        );
+      }
+      Ok(Piece::FilterState {
+        key: key.to_string(),
+        serialization,
         max_length: len,
       })
     },
@@ -742,6 +791,70 @@ fn headers<'a>(ctx: &Context<'a>, source: Source) -> Option<&'a HeaderMap> {
   }
 }
 
+/// A string as protobuf's JSON printer writes it: quoted, with what it must escape escaped and
+/// bytes that are not UTF-8 as spaces.
+pub fn proto_json_string(bytes: &[u8]) -> String {
+  use std::fmt::Write;
+  let mut out = String::from("\"");
+  for chunk in bytes.utf8_chunks() {
+    for c in chunk.valid().chars() {
+      let escaped = match c {
+        '\n' => "\\n",
+        '\r' => "\\r",
+        '\t' => "\\t",
+        '"' => "\\\"",
+        '\u{c}' => "\\f",
+        '\u{8}' => "\\b",
+        '\\' => "\\\\",
+        _ => "",
+      };
+      if !escaped.is_empty() {
+        out.push_str(escaped);
+        continue;
+      }
+      let u = u32::from(c);
+      let unicode_escaped = matches!(
+        u,
+        0x3c
+          | 0x3e
+          | 0xfeff
+          | 0xfff9
+          | 0xfffa
+          | 0xfffb
+          | 0xad
+          | 0x6dd
+          | 0x70f
+          | 0x17b4
+          | 0x17b5
+          | 0xe0001
+      ) || [
+        (0x0, 0x1f),
+        (0x7f, 0x9f),
+        (0x600, 0x603),
+        (0x200b, 0x200f),
+        (0x2028, 0x202e),
+        (0x2060, 0x2064),
+        (0x206a, 0x206f),
+        (0x1d173, 0x1d17a),
+        (0xe0020, 0xe007f),
+      ]
+      .iter()
+      .any(|(lo, hi)| (*lo ..= *hi).contains(&u));
+      if !unicode_escaped {
+        out.push(c);
+        continue;
+      }
+      let mut units = [0u16; 2];
+      for unit in c.encode_utf16(&mut units) {
+        let _ = write!(out, "\\u{unit:04x}");
+      }
+    }
+    out.extend(std::iter::repeat_n(' ', chunk.invalid().len().min(1)));
+  }
+  out.push('"');
+  out
+}
+
 /// `MetadataFormatter::formatMetadataValue`: the namespace as a struct, or the value at the path;
 /// none for a null. With a maximum length, only strings are truncated.
 fn metadata_value<'a>(
@@ -771,9 +884,60 @@ fn metadata_value<'a>(
   }
 }
 
+/// The serialization of the object under `key`, or none for an object that has none.
+fn filter_state_value(
+  ctx: &Context,
+  key: &str,
+  serialization: &FilterStateSerialization,
+) -> Option<Vec<u8>> {
+  match serialization {
+    FilterStateSerialization::Field => None,
+    _ => ctx.info.filter_state?.serialized(key),
+  }
+}
+
+/// Whether the stream's object under `key` serializes to a `BoolValue`.
+fn is_bool_filter_state(ctx: &Context, key: &str) -> bool {
+  ctx
+    .info
+    .filter_state
+    .and_then(|s| s.get(key))
+    .is_some_and(|o| matches!(o, Object::Bool(_)))
+}
+
+/// `%FILTER_STATE%` in a typed format: a string, which only `PLAIN` truncates, or the boolean of
+/// a `TYPED` boolean object.
+fn typed_filter_state(
+  ctx: &Context,
+  key: &str,
+  serialization: &FilterStateSerialization,
+  max_length: Option<usize>,
+) -> Option<Vec<u8>> {
+  let mut v = filter_state_value(ctx, key, serialization)?;
+  match serialization {
+    FilterStateSerialization::Plain => v.truncate(max_length.unwrap_or(usize::MAX)),
+    _ if is_bool_filter_state(ctx, key) => return Some(v),
+    _ => {},
+  }
+  let mut out = Vec::new();
+  json::value_json(
+    &metadata::value(Kind::StringValue(String::from_utf8_lossy(&v).into_owned())),
+    &mut out,
+  );
+  Some(out)
+}
+
 /// The JSON a typed format gives a piece whose value has a type of its own, or `None` for other
 /// pieces.
 fn typed_value(p: &Piece, ctx: &Context) -> Option<Option<Vec<u8>>> {
+  if let Piece::FilterState {
+    key,
+    serialization,
+    max_length,
+  } = p
+  {
+    return Some(typed_filter_state(ctx, key, serialization, *max_length));
+  }
   let Piece::DynamicMetadata {
     namespace,
     path,
@@ -808,6 +972,21 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
         Some(Kind::StringValue(s)) => out.extend_from_slice(s.as_bytes()),
         _ => json::value_json(&v, &mut out),
       }
+      out.truncate(max_length.unwrap_or(usize::MAX));
+      Some(Cow::Owned(out))
+    },
+    Piece::FilterState {
+      key,
+      serialization,
+      max_length,
+    } => {
+      let v = filter_state_value(ctx, key, serialization)?;
+      let mut out = match serialization {
+        FilterStateSerialization::Typed if !is_bool_filter_state(ctx, key) => {
+          proto_json_string(&v).into_bytes()
+        },
+        _ => v,
+      };
       out.truncate(max_length.unwrap_or(usize::MAX));
       Some(Cow::Owned(out))
     },
@@ -1390,6 +1569,91 @@ pub(crate) mod tests {
     );
     assert_eq!(run("%DYNAMIC_METADATA(ns:s)%", None), "-");
     assert!(err("%DYNAMIC_METADATA%").contains("DYNAMIC_METADATA"));
+  }
+
+  pub(crate) fn sample_filter_state() -> FilterState {
+    use crate::filter_state::{LifeSpan, ModuleObject, Object};
+    let mut s = FilterState::default();
+    s.set(
+      "s",
+      Object::Bytes(b"a<\"b\"\n\x7f".to_vec()),
+      LifeSpan::FilterChain,
+    );
+    s.set("t", Object::Typed(b"10.0.0.1".to_vec()), LifeSpan::Request);
+    s.set("b", Object::Bool(true), LifeSpan::FilterChain);
+    let object = ModuleObject {
+      ptr: std::ptr::null_mut(),
+      destructor: None,
+    };
+    s.set(
+      "m",
+      Object::Module(std::sync::Arc::new(object)),
+      LifeSpan::FilterChain,
+    );
+    s
+  }
+
+  #[test]
+  fn filter_state_is_formatted_as_text() {
+    let state = sample_filter_state();
+    let run = |format: &str, state: Option<&FilterState>| {
+      let ctx = Context {
+        info: StreamInfo {
+          filter_state: state,
+          ..info()
+        },
+        ..Default::default()
+      };
+      String::from_utf8(Format::parse(format, false).unwrap().format(&ctx)).unwrap()
+    };
+    let text = |format: &str| run(format, Some(&state));
+    assert_eq!(text("%FILTER_STATE(s:PLAIN)%"), "a<\"b\"\n\x7f");
+    assert_eq!(text("%FILTER_STATE(s:PLAIN):2%"), "a<");
+    assert_eq!(text("%FILTER_STATE(s)%"), r#""a\u003c\"b\"\n\u007f""#);
+    assert_eq!(text("%FILTER_STATE(s:TYPED):3%"), r#""a\"#);
+    assert_eq!(text("%FILTER_STATE(t)%"), r#""10.0.0.1""#);
+    assert_eq!(text("%FILTER_STATE(t:PLAIN)%"), "10.0.0.1");
+    assert_eq!(
+      text("%FILTER_STATE(b)% %FILTER_STATE(b:PLAIN)% %FILTER_STATE(b):2%"),
+      "true true tr"
+    );
+    assert_eq!(text("%FILTER_STATE(s:FIELD:f)%"), "-");
+    assert_eq!(text("%FILTER_STATE(m:PLAIN)% %FILTER_STATE(m)%"), "- -");
+    assert_eq!(text("%FILTER_STATE(missing)%"), "-");
+    assert_eq!(run("%FILTER_STATE(s:PLAIN)%", None), "-");
+    assert_eq!(
+      err("%FILTER_STATE()%"),
+      "Invalid filter state configuration, key cannot be empty."
+    );
+    assert_eq!(
+      err("%FILTER_STATE(s:JSON)%"),
+      "Invalid filter state serialize type, only support PLAIN/TYPED/FIELD."
+    );
+    for bad in [
+      "%FILTER_STATE(s:FIELD)%",
+      "%FILTER_STATE(s:PLAIN:f)%",
+      "%FILTER_STATE(s:PLAIN:extra:more)%",
+    ] {
+      assert_eq!(
+        err(bad),
+        "Invalid filter state serialize type, FIELD should be used with the field name."
+      );
+    }
+  }
+
+  #[test]
+  fn strings_are_escaped_as_protobuf_does() {
+    assert_eq!(proto_json_string(b""), r#""""#);
+    assert_eq!(proto_json_string(b"/\\\t\r\x08\x0c&"), r#""/\\\t\r\b\f&""#);
+    assert_eq!(
+      proto_json_string("é\u{2028}>".as_bytes()),
+      r#""é\u2028\u003e""#
+    );
+    assert_eq!(
+      proto_json_string("\u{e0041}".as_bytes()),
+      r#""\udb40\udc41""#
+    );
+    assert_eq!(proto_json_string(b"a\xffb"), r#""a b""#);
   }
 
   fn err(format: &str) -> String {

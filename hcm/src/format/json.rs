@@ -358,6 +358,38 @@ mod tests {
   }
 
   #[test]
+  fn filter_state_is_a_string() {
+    let state = crate::format::tests::sample_filter_state();
+    let f = obj(&[
+      ("plain", s("%FILTER_STATE(t:PLAIN)%")),
+      ("short", s("%FILTER_STATE(t:PLAIN):2%")),
+      ("typed", s("%FILTER_STATE(t):2%")),
+      ("escaped", s("%FILTER_STATE(s:PLAIN)%")),
+      ("field", s("%FILTER_STATE(t:FIELD:x)%")),
+      ("module", s("%FILTER_STATE(m)%")),
+      ("flag", s("%FILTER_STATE(b):2%")),
+      ("flag_plain", s("%FILTER_STATE(b:PLAIN)%")),
+    ]);
+    let ctx = Context {
+      info: StreamInfo {
+        filter_state: Some(&state),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    assert_eq!(
+      String::from_utf8(JsonFormat::new(&f, false).unwrap().format(&ctx)).unwrap(),
+      concat!(
+        "{\"escaped\":\"a<\\\"b\\\"\\n\u{7f}\",\"field\":null,",
+        r#""flag":true,"flag_plain":"true","module":null,"#,
+        r#""plain":"10.0.0.1","#,
+        r#""short":"10","typed":"10.0.0.1"}"#,
+        "\n"
+      )
+    );
+  }
+
+  #[test]
   fn typed_values_sorted_keys_and_constants() {
     let f = obj(&[
       ("status", s("%RESPONSE_CODE%")),

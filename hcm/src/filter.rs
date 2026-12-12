@@ -6,6 +6,7 @@
 //! semantics of Envoy's `FilterManager` (see [`crate::filter_chain`]). Request hooks run in
 //! configuration order, response hooks in reverse.
 
+pub use crate::filter_state::FilterState;
 pub use crate::headers::HeaderMap;
 pub use crate::metadata::Metadata;
 pub use crate::router::RouteConfig;
@@ -77,6 +78,9 @@ pub trait FilterCallbacks {
   /// Makes the router pick the route again from the request headers as they are then. The route
   /// is first picked when the request headers arrive, before any filter runs.
   fn clear_route_cache(&mut self) {}
+  /// Makes the router pick the cluster of the route again, as `refreshRouteCluster` does: a
+  /// cluster header is read again, and another weighted cluster than those picked is picked.
+  fn refresh_route_cluster(&mut self) {}
   /// The cluster the request is routed to, if its route forwards it.
   fn cluster_name(&mut self) -> Option<&str> {
     None
@@ -114,6 +118,13 @@ pub trait FilterCallbacks {
   /// The `metadata` of the stream's route, as last picked: a cleared route cache is not picked
   /// again for it, as Envoy's `StreamInfo::route` is not.
   fn route_metadata(&self) -> Option<&Metadata> {
+    None
+  }
+  /// The stream's filter state.
+  fn filter_state(&self) -> Option<&FilterState> {
+    None
+  }
+  fn filter_state_mut(&mut self) -> Option<&mut FilterState> {
     None
   }
 }

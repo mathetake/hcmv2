@@ -7,6 +7,7 @@ use crate::filter::{
   DataStatus,
   FilterCallbacks,
   FilterScheduler,
+  FilterState,
   HeadersStatus,
   HttpFilter,
   LocalReply,
@@ -786,6 +787,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     self.state.clear_route_cache();
   }
 
+  fn refresh_route_cluster(&mut self) {
+    self.state.refresh_route_cluster();
+  }
+
   fn cluster_name(&mut self) -> Option<&str> {
     self.state.route().and_then(|s| s.cluster())
   }
@@ -818,6 +823,14 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn dynamic_metadata_mut(&mut self) -> Option<&mut Metadata> {
     Some(&mut self.state.info.dynamic_metadata)
+  }
+
+  fn filter_state(&self) -> Option<&FilterState> {
+    Some(&self.state.info.filter_state)
+  }
+
+  fn filter_state_mut(&mut self) -> Option<&mut FilterState> {
+    Some(&mut self.state.info.filter_state)
   }
 
   fn route_metadata(&self) -> Option<&Metadata> {

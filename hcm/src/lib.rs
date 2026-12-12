@@ -10,6 +10,7 @@ pub mod connection;
 pub mod data_source;
 pub mod filter;
 pub mod filter_chain;
+pub mod filter_state;
 pub mod filters;
 pub mod format;
 pub mod headers;
@@ -253,26 +254,26 @@ impl HcmFilter {
             self.upstreams.push((id, e));
             self.report_upstream_host(envoy, id, e);
             self.report_upstream_local_address(envoy, id, e);
-            self.connection.on_upstream_ready(id)
+            scoped(envoy, || self.connection.on_upstream_ready(id))
           },
           UpstreamConnectResult::Pending(e) => {
             self.upstreams.push((id, e));
             self.report_upstream_host(envoy, id, e);
-            self.connection.on_upstream_pending(id)
+            scoped(envoy, || self.connection.on_upstream_pending(id))
           },
-          UpstreamConnectResult::ClusterNotFound => {
+          UpstreamConnectResult::ClusterNotFound => scoped(envoy, || {
             self
               .connection
               .on_upstream_failure(id, UpstreamFailure::ClusterNotFound, "")
-          },
-          UpstreamConnectResult::NoHealthyUpstream => {
+          }),
+          UpstreamConnectResult::NoHealthyUpstream => scoped(envoy, || {
             self
               .connection
               .on_upstream_failure(id, UpstreamFailure::NoHealthyUpstream, "")
-          },
-          UpstreamConnectResult::Failed(reason) => {
+          }),
+          UpstreamConnectResult::Failed(reason) => scoped(envoy, || {
             self.connection.on_upstream_failure(id, failure(reason), "")
-          },
+          }),
         },
         Action::Upstream { id, bytes } => {
           if let Some(&(_, e)) = self.upstreams.iter().find(|(l, _)| *l == id) {
@@ -364,7 +365,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       id: envoy.get_connection_id(),
       requested_server_name,
     });
-    let actions = self.connection.start();
+    let actions = scoped(envoy, || self.connection.start());
     self.run(envoy, actions);
     DataStatus::StopIteration
   }
@@ -372,7 +373,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   fn on_read(&mut self, envoy: &mut ENF, _: usize, end_stream: bool) -> DataStatus {
     let data = flatten(envoy.get_read_buffer_chunks().0);
     envoy.drain_read_buffer(data.len());
-    let actions = self.connection.on_downstream_data(&data, end_stream);
+    let actions = scoped(envoy, || {
+      self.connection.on_downstream_data(&data, end_stream)
+    });
     self.run(envoy, actions);
     DataStatus::StopIteration
   }
@@ -388,7 +391,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   ) {
     use abi::envoy_dynamic_module_type_network_connection_event::*;
     if matches!(event, RemoteClose | LocalClose) {
-      let actions = self.connection.on_close();
+      let actions = scoped(envoy, || self.connection.on_close());
       self.run(envoy, actions);
     }
   }
@@ -396,7 +399,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   fn on_upstream_ready(&mut self, envoy: &mut ENF, connection_id: u64) {
     if let Some(id) = self.local_id(connection_id) {
       self.report_upstream_local_address(envoy, id, connection_id);
-      let actions = self.connection.on_upstream_ready(id);
+      let actions = scoped(envoy, || self.connection.on_upstream_ready(id));
       self.run(envoy, actions);
     }
   }
@@ -427,7 +430,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   ) {
     if let Some(id) = self.local_id(connection_id) {
       let data = flatten(data);
-      let actions = self.connection.on_upstream_data(id, &data, end_stream);
+      let actions = scoped(envoy, || {
+        self.connection.on_upstream_data(id, &data, end_stream)
+      });
       self.run(envoy, actions);
     }
   }
@@ -440,20 +445,20 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   ) {
     if let Some(id) = self.local_id(connection_id) {
       self.forget(id);
-      let actions = self.connection.on_upstream_close(id);
+      let actions = scoped(envoy, || self.connection.on_upstream_close(id));
       self.run(envoy, actions);
     }
   }
 
   fn on_scheduled(&mut self, envoy: &mut ENF, event_id: u64) {
     if event_id == FILTER_EVENTS {
-      let actions = self.connection.on_filter_events();
+      let actions = scoped(envoy, || self.connection.on_filter_events());
       self.run(envoy, actions);
       return;
     }
     if let Some(i) = self.timers.iter().position(|(t, _)| *t == event_id) {
       self.timers.swap_remove(i);
-      let actions = self.connection.on_timer(event_id);
+      let actions = scoped(envoy, || self.connection.on_timer(event_id));
       self.run(envoy, actions);
     }
   }
@@ -464,6 +469,34 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       TimerService::global().cancel(handle);
     }
   }
+}
+
+/// The connection's filter state, through the network filter.
+struct ConnectionState<'a, ENF>(&'a mut ENF);
+
+impl<ENF: EnvoyNetworkFilter> filter_state::ConnectionFilterState for ConnectionState<'_, ENF> {
+  fn bytes(&self, key: &str) -> Option<Vec<u8>> {
+    let value = self.0.get_filter_state_bytes(key.as_bytes())?;
+    Some(value.as_slice().to_vec())
+  }
+
+  fn serialized(&self, key: &str) -> Option<Vec<u8>> {
+    let value = self.0.get_filter_state_typed(key.as_bytes())?;
+    Some(value.as_slice().to_vec())
+  }
+
+  fn set_bytes(&mut self, key: &str, value: &[u8]) -> bool {
+    self.0.set_filter_state_bytes(key.as_bytes(), value)
+  }
+
+  fn set_typed(&mut self, key: &str, value: &[u8]) -> bool {
+    self.0.set_filter_state_typed(key.as_bytes(), value)
+  }
+}
+
+/// Runs `f`, which drives the connection, where filters can reach the connection's filter state.
+fn scoped<ENF: EnvoyNetworkFilter, R>(envoy: &mut ENF, f: impl FnOnce() -> R) -> R {
+  filter_state::scoped(&mut ConnectionState(envoy), f)
 }
 
 fn flatten(chunks: Vec<EnvoyBuffer>) -> Vec<u8> {

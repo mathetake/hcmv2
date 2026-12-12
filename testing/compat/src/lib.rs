@@ -812,6 +812,12 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route:
         cluster: hashed
         hash_policy: [{query_parameter: {name: user}}]
+    - match: {prefix: "/h/filter-state"}
+      route:
+        cluster: hashed
+        hash_policy:
+        - {filter_state: {key: recorder.fs}, terminal: true}
+        - filter_state: {key: envoy.hashable_string}
     - match: {prefix: "/h/mixed"}
       route:
         cluster: hashed
@@ -870,6 +876,11 @@ const ROUTE_CONFIG: &str = r#"route_config:
     domains: ["metadata.example.com"]
     include_request_attempt_count: true
     routes:
+    - name: filter-state-steered
+      match:
+        prefix: "/"
+        filter_state: [{key: recorder.fs, string_match: {exact: steer}}]
+      route: {cluster: backend}
     - name: steered
       match:
         prefix: "/"
@@ -1397,7 +1408,9 @@ const ACCESS_LOG_FORMAT: &str =
    %UPSTREAM_HOST_NAME_WITHOUT_PORT% %UPSTREAM_HOSTS_ATTEMPTED% %UPSTREAM_REMOTE_ADDRESS% \
    %UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT% m=%DYNAMIC_METADATA(recorder:tag)% \
    %DYNAMIC_METADATA(recorder:l:2)% %DYNAMIC_METADATA(recorder:l):4% %DYNAMIC_METADATA(recorder)% \
-   %DYNAMIC_METADATA(envoy.lb)%\n";
+   %DYNAMIC_METADATA(envoy.lb)% fs=%FILTER_STATE(recorder.fs:PLAIN)% \
+   %FILTER_STATE(recorder.fs):4% %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% \
+   %FILTER_STATE(recorder.obj)%\n";
 
 fn hcm_yaml(
   indent: usize,
@@ -1456,6 +1469,9 @@ access_log:
         host: "%REQ(:AUTHORITY)%"
         meta: "%DYNAMIC_METADATA(recorder)%"
         n: "%DYNAMIC_METADATA(recorder:n)%"
+        fs: "%FILTER_STATE(recorder.fs:PLAIN):2%"
+        fs_typed: "%FILTER_STATE(recorder.fs):2%"
+        flag: "%FILTER_STATE(envoy.bool)%"
 {route_config}
 http_filters:
 - name: recorder

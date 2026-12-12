@@ -97,6 +97,7 @@ pub struct Callbacks {
   pub continue_decoding: unsafe extern "C" fn(*mut c_void),
   pub get_most_specific_route_config: unsafe extern "C" fn(*mut c_void) -> *const c_void,
   pub clear_route_cache: unsafe extern "C" fn(*mut c_void),
+  pub clear_route_cluster_cache: unsafe extern "C" fn(*mut c_void),
   pub set_upstream_override_host: unsafe extern "C" fn(*mut c_void, Buffer, bool) -> bool,
   pub set_dynamic_metadata_string: unsafe extern "C" fn(*mut c_void, Buffer, Buffer, Buffer),
   pub set_dynamic_metadata_number: unsafe extern "C" fn(*mut c_void, Buffer, Buffer, f64),
@@ -113,10 +114,63 @@ pub struct Callbacks {
   pub get_metadata_keys_count: unsafe extern "C" fn(*mut c_void, u32, Buffer) -> usize,
   pub get_metadata_keys: unsafe extern "C" fn(*mut c_void, u32, Buffer, *mut Buffer) -> bool,
   pub get_metadata_namespaces_count: unsafe extern "C" fn(*mut c_void, u32) -> usize,
+  pub set_filter_state_bytes: unsafe extern "C" fn(*mut c_void, Buffer, Buffer) -> bool,
+  pub get_filter_state_bytes: unsafe extern "C" fn(*mut c_void, Buffer, *mut Buffer) -> bool,
+  pub set_filter_state_typed: unsafe extern "C" fn(*mut c_void, Buffer, Buffer) -> bool,
+  pub get_filter_state_typed: unsafe extern "C" fn(*mut c_void, Buffer, *mut Buffer) -> bool,
+  pub has_filter_state: unsafe extern "C" fn(*mut c_void, Buffer) -> bool,
+  pub set_filter_state_value: unsafe extern "C" fn(*mut c_void, Buffer, Buffer, u32, u32) -> bool,
+  pub set_filter_state_object: unsafe extern "C" fn(
+    *mut c_void,
+    Buffer,
+    *mut c_void,
+    Option<unsafe extern "C" fn(*mut c_void)>,
+    u32,
+  ) -> bool,
+  pub get_filter_state_object: unsafe extern "C" fn(*mut c_void, Buffer) -> *mut c_void,
 }
 
 const METADATA_DYNAMIC: u32 = 0;
 const METADATA_ROUTE: u32 = 1;
+
+const LIFE_SPAN_FILTER_CHAIN: u32 = 0;
+const LIFE_SPAN_REQUEST: u32 = 1;
+const LIFE_SPAN_CONNECTION: u32 = 2;
+
+/// The keys the recorder stores filter state under.
+const FILTER_STATE_KEYS: [&[u8]; 8] = [
+  b"recorder.fs",
+  b"envoy.string",
+  b"envoy.hashable_string",
+  b"envoy.bool",
+  b"recorder.req",
+  b"recorder.conn",
+  b"recorder.obj",
+  b"recorder.missing",
+];
+
+/// What the filter state getter, typed when `typed`, gives for `key`, or `-`.
+///
+/// # Safety
+/// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+unsafe fn filter_state(cb: &Callbacks, envoy: *mut c_void, key: &[u8], typed: bool) -> String {
+  let get = if typed {
+    cb.get_filter_state_typed
+  } else {
+    cb.get_filter_state_bytes
+  };
+  let mut value = Buffer::NULL;
+  if get(envoy, Buffer::of(key), &mut value) {
+    String::from_utf8_lossy(value.bytes()).into_owned()
+  } else {
+    "-".to_string()
+  }
+}
+
+/// Frees an object the recorder stored in the filter state.
+unsafe extern "C" fn drop_filter_state_object(object: *mut c_void) {
+  drop(Box::from_raw(object.cast::<Vec<u8>>()));
+}
 
 /// The value of request header `name`, if the request has it.
 ///
@@ -357,6 +411,7 @@ impl Recorder {
         Buffer::of(b"1"),
       )
     };
+    self.filter_state(cb, envoy);
     self.metadata(cb, envoy);
     let mut limit = Buffer::NULL;
     if (cb.get_header)(
@@ -427,10 +482,65 @@ impl Recorder {
     CONTINUE
   }
 
+  /// With `x-filter-state`, stores its value under keys of each life span and records what the
+  /// setters return. With it or `x-filter-state-read`, records what the getters give, which shows
+  /// what requests before this one on the connection stored.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  unsafe fn filter_state(&mut self, cb: &Callbacks, envoy: *mut c_void) {
+    let key = Buffer::of;
+    let value = request_header(cb, envoy, b"x-filter-state");
+    if let Some(value) = &value {
+      let v = Buffer::of(value);
+      let set = [
+        (cb.set_filter_state_bytes)(envoy, key(b"recorder.fs"), v),
+        (cb.set_filter_state_typed)(envoy, key(b"envoy.string"), v),
+        (cb.set_filter_state_typed)(envoy, key(b"envoy.hashable_string"), v),
+        (cb.set_filter_state_typed)(envoy, key(b"envoy.bool"), v),
+        (cb.set_filter_state_value)(envoy, key(b"recorder.req"), v, LIFE_SPAN_REQUEST, 0),
+        (cb.set_filter_state_value)(envoy, key(b"recorder.conn"), v, LIFE_SPAN_CONNECTION, 0),
+        (cb.set_filter_state_value)(envoy, key(b"recorder.fs"), v, LIFE_SPAN_REQUEST, 0),
+        (cb.set_filter_state_bytes)(envoy, key(b"recorder.conn"), v),
+        (cb.set_filter_state_value)(envoy, key(b"recorder.fs"), v, LIFE_SPAN_CONNECTION, 0),
+      ];
+      let object = Box::into_raw(Box::new(value.clone())).cast::<c_void>();
+      let stored = (cb.set_filter_state_object)(
+        envoy,
+        key(b"recorder.obj"),
+        object,
+        Some(drop_filter_state_object),
+        LIFE_SPAN_FILTER_CHAIN,
+      );
+      let borrowed = (cb.get_filter_state_object)(envoy, key(b"recorder.obj")) == object;
+      let missing = (cb.get_filter_state_object)(envoy, key(b"recorder.fs")).is_null();
+      self.events.push(format!(
+        "filter_state set={set:?} object={stored}:{borrowed}:{missing}"
+      ));
+    }
+    if value.is_none() && request_header(cb, envoy, b"x-filter-state-read").is_none() {
+      return;
+    }
+    let read: Vec<_> = FILTER_STATE_KEYS
+      .iter()
+      .map(|k| {
+        format!(
+          "{}={}/{}/{}",
+          String::from_utf8_lossy(k),
+          filter_state(cb, envoy, k, false),
+          filter_state(cb, envoy, k, true),
+          (cb.has_filter_state)(envoy, key(k)),
+        )
+      })
+      .collect();
+    self.events.push(format!("filter_state {}", read.join(" ")));
+  }
+
   /// With `x-metadata`, sets dynamic metadata under `recorder` and records what the metadata
   /// callbacks give back, and the route's metadata under `route`. With `x-lb-version`, sets the
   /// `version` that the subset load balancer matches; with `x-reroute`, then clears the route
-  /// cache. With `x-override-host`, sends the request to that host, strictly with
+  /// cache. With `x-refresh-cluster`, sets `x-cluster` to its value and refreshes the route's
+  /// cluster. With `x-override-host`, sends the request to that host, strictly with
   /// `x-override-strict`.
   ///
   /// # Safety
@@ -477,6 +587,15 @@ impl Recorder {
         "rerouted route={}",
         metadata_string(cb, envoy, METADATA_ROUTE, b"route", b"k")
       ));
+    }
+    if let Some(cluster) = request_header(cb, envoy, b"x-refresh-cluster") {
+      (cb.set_header)(
+        envoy,
+        REQUEST_HEADERS,
+        Buffer::of(b"x-cluster"),
+        Buffer::of(&cluster),
+      );
+      (cb.clear_route_cluster_cache)(envoy);
     }
     if let Some(host) = request_header(cb, envoy, b"x-override-host") {
       let strict = request_header(cb, envoy, b"x-override-strict").is_some();
@@ -694,6 +813,8 @@ macro_rules! export_recorder {
         fn set_buffer_limit(envoy: *mut c_void, limit: u64);
         #[link_name = concat!($prefix, "callback_http_clear_route_cache")]
         fn clear_route_cache(envoy: *mut c_void);
+        #[link_name = concat!($prefix, "callback_http_clear_route_cluster_cache")]
+        fn clear_route_cluster_cache(envoy: *mut c_void);
         #[link_name = concat!($prefix, "callback_http_set_upstream_override_host")]
         fn set_upstream_override_host(envoy: *mut c_void, host: Buffer, strict: bool) -> bool;
         #[link_name = concat!($prefix, "callback_http_set_dynamic_metadata_string")]
@@ -751,6 +872,34 @@ macro_rules! export_recorder {
         ) -> bool;
         #[link_name = concat!($prefix, "callback_http_get_metadata_namespaces_count")]
         fn get_metadata_namespaces_count(envoy: *mut c_void, source: u32) -> usize;
+        #[link_name = concat!($prefix, "callback_http_set_filter_state_bytes")]
+        fn set_filter_state_bytes(envoy: *mut c_void, key: Buffer, value: Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_filter_state_bytes")]
+        fn get_filter_state_bytes(envoy: *mut c_void, key: Buffer, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_set_filter_state_typed")]
+        fn set_filter_state_typed(envoy: *mut c_void, key: Buffer, value: Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_filter_state_typed")]
+        fn get_filter_state_typed(envoy: *mut c_void, key: Buffer, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_has_filter_state")]
+        fn has_filter_state(envoy: *mut c_void, key: Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_set_filter_state_value")]
+        fn set_filter_state_value(
+          envoy: *mut c_void,
+          key: Buffer,
+          value: Buffer,
+          life_span: u32,
+          stream_sharing: u32,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_set_filter_state_object")]
+        fn set_filter_state_object(
+          envoy: *mut c_void,
+          key: Buffer,
+          object: *mut c_void,
+          destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+          life_span: u32,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_filter_state_object")]
+        fn get_filter_state_object(envoy: *mut c_void, key: Buffer) -> *mut c_void;
         #[link_name = concat!($prefix, "callback_http_send_response")]
         fn send_response(
           envoy: *mut c_void,
@@ -783,6 +932,7 @@ macro_rules! export_recorder {
         continue_decoding,
         get_most_specific_route_config,
         clear_route_cache,
+        clear_route_cluster_cache,
         set_upstream_override_host,
         set_dynamic_metadata_string,
         set_dynamic_metadata_number,
@@ -795,6 +945,14 @@ macro_rules! export_recorder {
         get_metadata_keys_count,
         get_metadata_keys,
         get_metadata_namespaces_count,
+        set_filter_state_bytes,
+        get_filter_state_bytes,
+        set_filter_state_typed,
+        get_filter_state_typed,
+        has_filter_state,
+        set_filter_state_value,
+        set_filter_state_object,
+        get_filter_state_object,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -969,10 +1127,13 @@ mod tests {
   const BAD_LIMIT: [(&[u8], &[u8]); 1] = [(b"x-buffer-limit", b"-1")];
   const HOLD: [(&[u8], &[u8]); 1] = [(b"x-body", b"hold")];
   const ASYNC: [(&[u8], &[u8]); 1] = [(b"x-async", b"continue")];
-  const METADATA: [(&[u8], &[u8]); 5] = [
+  const FILTER_STATE_SET: [(&[u8], &[u8]); 1] = [(b"x-filter-state", b"v")];
+  const FILTER_STATE_READ: [(&[u8], &[u8]); 1] = [(b"x-filter-state-read", b"1")];
+  const METADATA: [(&[u8], &[u8]); 6] = [
     (b"x-metadata", b"t"),
     (b"x-lb-version", b"v2"),
     (b"x-reroute", b"1"),
+    (b"x-refresh-cluster", b"other"),
     (b"x-override-host", b"10.0.0.1:80"),
     (b"x-override-strict", b"1"),
   ];
@@ -991,6 +1152,8 @@ mod tests {
       6 => &HOLD,
       7 => &ASYNC,
       8 => &METADATA,
+      11 => &FILTER_STATE_SET,
+      12 => &FILTER_STATE_READ,
       _ => &DENY,
     }
   }
@@ -1176,6 +1339,7 @@ mod tests {
     continue_decoding,
     get_most_specific_route_config,
     clear_route_cache,
+    clear_route_cluster_cache,
     set_upstream_override_host,
     set_dynamic_metadata_string,
     set_dynamic_metadata_number,
@@ -1188,7 +1352,98 @@ mod tests {
     get_metadata_keys_count,
     get_metadata_keys,
     get_metadata_namespaces_count,
+    set_filter_state_bytes,
+    get_filter_state_bytes,
+    set_filter_state_typed,
+    get_filter_state_typed,
+    has_filter_state,
+    set_filter_state_value,
+    set_filter_state_object,
+    get_filter_state_object,
   };
+
+  /// Each key's value and life span.
+  type Entries = std::collections::HashMap<Vec<u8>, (Vec<u8>, u32)>;
+
+  thread_local! {
+    /// The filter state of the fake host, and its module object.
+    static FILTER_STATE: RefCell<Entries> = RefCell::new(Entries::new());
+    static OBJECT: RefCell<Option<(*mut c_void, unsafe extern "C" fn(*mut c_void))>> =
+      const { RefCell::new(None) };
+  }
+
+  /// Stores like Envoy, which refuses a key held at another life span, and only makes typed
+  /// objects of strings.
+  fn store(key: Buffer, value: Buffer, life_span: u32) -> bool {
+    let (key, value) = unsafe { (key.bytes().to_vec(), value.bytes().to_vec()) };
+    FILTER_STATE.with(|s| {
+      let mut s = s.borrow_mut();
+      if s.get(&key).is_some_and(|(_, held)| *held != life_span) {
+        return false;
+      }
+      s.insert(key, (value, life_span));
+      true
+    })
+  }
+
+  unsafe extern "C" fn set_filter_state_bytes(_: *mut c_void, k: Buffer, v: Buffer) -> bool {
+    store(k, v, LIFE_SPAN_FILTER_CHAIN)
+  }
+
+  unsafe extern "C" fn get_filter_state_bytes(_: *mut c_void, k: Buffer, out: *mut Buffer) -> bool {
+    FILTER_STATE.with(|s| match s.borrow().get(k.bytes()) {
+      Some((v, _)) => {
+        // The thread-local outlives the call; the recorder copies the bytes at once.
+        *out = Buffer {
+          ptr: v.as_ptr(),
+          length: v.len(),
+        };
+        true
+      },
+      None => false,
+    })
+  }
+
+  unsafe extern "C" fn set_filter_state_typed(_: *mut c_void, k: Buffer, v: Buffer) -> bool {
+    k.bytes() != b"envoy.bool" && store(k, v, LIFE_SPAN_FILTER_CHAIN)
+  }
+
+  unsafe extern "C" fn get_filter_state_typed(_: *mut c_void, k: Buffer, out: *mut Buffer) -> bool {
+    get_filter_state_bytes(std::ptr::null_mut(), k, out)
+  }
+
+  unsafe extern "C" fn has_filter_state(_: *mut c_void, k: Buffer) -> bool {
+    FILTER_STATE.with(|s| s.borrow().contains_key(k.bytes()))
+      || (k.bytes() == b"recorder.obj" && OBJECT.with(|o| o.borrow().is_some()))
+  }
+
+  unsafe extern "C" fn set_filter_state_value(
+    _: *mut c_void,
+    k: Buffer,
+    v: Buffer,
+    life_span: u32,
+    _: u32,
+  ) -> bool {
+    store(k, v, life_span)
+  }
+
+  unsafe extern "C" fn set_filter_state_object(
+    _: *mut c_void,
+    _: Buffer,
+    object: *mut c_void,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+    _: u32,
+  ) -> bool {
+    OBJECT.with(|o| *o.borrow_mut() = Some((object, destructor.unwrap())));
+    true
+  }
+
+  unsafe extern "C" fn get_filter_state_object(_: *mut c_void, k: Buffer) -> *mut c_void {
+    match OBJECT.with(|o| *o.borrow()) {
+      Some((object, _)) if k.bytes() == b"recorder.obj" => object,
+      _ => std::ptr::null_mut(),
+    }
+  }
 
   thread_local! {
     /// The metadata callbacks the recorder made, in order.
@@ -1205,6 +1460,10 @@ mod tests {
 
   unsafe extern "C" fn clear_route_cache(_: *mut c_void) {
     call("clear_route_cache".to_string());
+  }
+
+  unsafe extern "C" fn clear_route_cluster_cache(_: *mut c_void) {
+    call("clear_route_cluster_cache".to_string());
   }
 
   unsafe extern "C" fn set_upstream_override_host(_: *mut c_void, h: Buffer, strict: bool) -> bool {
@@ -1343,9 +1602,44 @@ mod tests {
         "add recorder:tag+=1",
         "set envoy.lb:version=v2",
         "clear_route_cache",
+        "clear_route_cluster_cache",
         "override 10.0.0.1:80 true",
       ]
     );
+  }
+
+  #[test]
+  fn records_the_filter_state_it_stores_and_reads() {
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(12), true), CONTINUE);
+      assert_eq!(r.request_headers(&CB, host(11), true), CONTINUE);
+    }
+    let none = "recorder.fs=-/-/false envoy.string=-/-/false envoy.hashable_string=-/-/false \
+                envoy.bool=-/-/false recorder.req=-/-/false recorder.conn=-/-/false \
+                recorder.obj=-/-/false recorder.missing=-/-/false";
+    let recorded: Vec<_> = r
+      .events
+      .iter()
+      .filter(|e| e.starts_with("filter_state"))
+      .cloned()
+      .collect();
+    assert_eq!(
+      recorded,
+      [
+        format!("filter_state {none}"),
+        "filter_state set=[true, true, true, false, true, true, false, false, false] \
+         object=true:true:true"
+          .to_string(),
+        "filter_state recorder.fs=v/v/true envoy.string=v/v/true envoy.hashable_string=v/v/true \
+         envoy.bool=-/-/false recorder.req=v/v/true recorder.conn=v/v/true recorder.obj=-/-/true \
+         recorder.missing=-/-/false"
+          .to_string(),
+      ]
+    );
+    let (object, destructor) = OBJECT.with(|o| o.borrow_mut().take()).unwrap();
+    assert_eq!(unsafe { &*object.cast::<Vec<u8>>() }, b"v");
+    unsafe { destructor(object) };
   }
 
   thread_local! {

@@ -26,7 +26,7 @@ use envoy_types::pb::envoy::extensions::filters::http::dynamic_modules::v3::{
 };
 use loader::{envoy_buffer, sdk_abi_version, HttpFilterHooks, LoadedModule, RouteConfigHooks};
 use prost::Message;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -193,6 +193,8 @@ impl Drop for ModuleRouteConfig {
 #[derive(Default)]
 pub struct FilterSlot {
   callbacks: Cell<Option<NonNull<dyn FilterCallbacks>>>,
+  /// Bytes that callbacks hand the module, kept until the hook returns.
+  scratch: RefCell<Vec<Vec<u8>>>,
 }
 
 impl FilterSlot {
@@ -217,7 +219,18 @@ impl FilterSlot {
     let previous = self.callbacks.replace(Some(ptr));
     let result = f();
     self.callbacks.set(previous);
+    if previous.is_none() {
+      self.scratch.borrow_mut().clear();
+    }
     result
+  }
+
+  /// Keeps `bytes` until the running hook returns, and gives where they are.
+  pub fn keep(&self, bytes: Vec<u8>) -> (*const u8, usize) {
+    let mut scratch = self.scratch.borrow_mut();
+    scratch.push(bytes);
+    let kept = scratch.last().expect("just pushed");
+    (kept.as_ptr(), kept.len())
   }
 }
 

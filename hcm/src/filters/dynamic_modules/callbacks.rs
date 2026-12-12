@@ -14,6 +14,7 @@ use crate::filter::{
   HeaderKind,
   LocalReply,
 };
+use crate::filter_state::{FilterState, LifeSpan, ModuleObject, Object};
 use crate::metadata::{self, Metadata, Step};
 use envoy_proxy_dynamic_modules_rust_sdk::{abi, envoy_log_error};
 use envoy_types::pb::google::protobuf::value::Kind;
@@ -22,6 +23,7 @@ use prost::Message;
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::os::raw::c_char;
+use std::sync::Arc;
 
 type ModuleBuffer = abi::envoy_dynamic_module_type_module_buffer;
 type EnvoyBuffer = abi::envoy_dynamic_module_type_envoy_buffer;
@@ -478,6 +480,15 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_clear_route_cache
   filter_envoy_ptr: *mut c_void,
 ) {
   with_callbacks(filter_envoy_ptr, (), |cb| cb.clear_route_cache());
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_clear_route_cluster_cache(
+  filter_envoy_ptr: *mut c_void,
+) {
+  with_callbacks(filter_envoy_ptr, (), |cb| cb.refresh_route_cluster());
 }
 
 /// The cluster name stays valid until the route changes, as in Envoy.
@@ -1106,6 +1117,197 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_name
   })
 }
 
+/// `absl::SimpleAtob`.
+fn parse_bool(value: &[u8]) -> Option<bool> {
+  let v = value.to_ascii_lowercase();
+  match &v[..] {
+    b"true" | b"t" | b"yes" | b"y" | b"1" => Some(true),
+    b"false" | b"f" | b"no" | b"n" | b"0" => Some(false),
+    _ => None,
+  }
+}
+
+fn life_span(life_span: u32) -> LifeSpan {
+  match life_span {
+    1 => LifeSpan::Request,
+    2 => LifeSpan::Connection,
+    _ => LifeSpan::FilterChain,
+  }
+}
+
+/// Runs `f` on the stream's filter state, if a hook of the filter is running.
+fn with_filter_state<R>(
+  filter_envoy_ptr: *mut c_void,
+  default: R,
+  f: impl FnOnce(&mut FilterState) -> R,
+) -> R {
+  with_callbacks(filter_envoy_ptr, None, |cb| cb.filter_state_mut().map(f)).unwrap_or(default)
+}
+
+/// Gives the module `value`, kept until the hook returns.
+///
+/// # Safety
+/// `result` is null or valid for writes.
+unsafe fn give(
+  filter_envoy_ptr: *mut c_void,
+  value: Option<Vec<u8>>,
+  result: *mut EnvoyBuffer,
+) -> bool {
+  // SAFETY: the pointer is the `FilterSlot` that the filter gave the module.
+  let Some(slot) = (filter_envoy_ptr as *const FilterSlot).as_ref() else {
+    return false;
+  };
+  put(
+    result,
+    value.map(|v| {
+      let (ptr, length) = slot.keep(v);
+      EnvoyBuffer {
+        ptr: ptr as *const c_char,
+        length,
+      }
+    }),
+  )
+}
+
+/// # Safety
+/// Called by a module with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_filter_state_bytes(
+  filter_envoy_ptr: *mut c_void,
+  key: ModuleBuffer,
+  value: ModuleBuffer,
+) -> bool {
+  let (key, value) = (text(key), bytes(value).to_vec());
+  with_filter_state(filter_envoy_ptr, false, |s| {
+    s.set(&key, Object::Bytes(value), LifeSpan::FilterChain)
+  })
+}
+
+/// # Safety
+/// Called by a module with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_filter_state_value(
+  filter_envoy_ptr: *mut c_void,
+  key: ModuleBuffer,
+  value: ModuleBuffer,
+  life_span_value: u32,
+  _stream_sharing: u32,
+) -> bool {
+  let (key, value) = (text(key), bytes(value).to_vec());
+  with_filter_state(filter_envoy_ptr, false, |s| {
+    s.set(&key, Object::Bytes(value), life_span(life_span_value))
+  })
+}
+
+/// # Safety
+/// Called by a module with valid buffers and output pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_filter_state_bytes(
+  filter_envoy_ptr: *mut c_void,
+  key: ModuleBuffer,
+  result: *mut EnvoyBuffer,
+) -> bool {
+  let key = text(key);
+  let value = with_filter_state(filter_envoy_ptr, None, |s| s.bytes(&key));
+  give(filter_envoy_ptr, value, result)
+}
+
+/// Stores the bytes as the object the `ObjectFactory` named by the key would make. The factories
+/// of `envoy.string` and `envoy.hashable_string` make strings; Envoy's registry cannot be reached
+/// for others, so any other key is accepted, with an object that serializes back to the bytes.
+///
+/// # Safety
+/// Called by a module with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_filter_state_typed(
+  filter_envoy_ptr: *mut c_void,
+  key: ModuleBuffer,
+  value: ModuleBuffer,
+) -> bool {
+  let (key, value) = (text(key), bytes(value).to_vec());
+  let object = match key.as_ref() {
+    "envoy.string" => Object::Bytes(value),
+    "envoy.hashable_string" => Object::HashableBytes(value),
+    "envoy.bool" => match parse_bool(&value) {
+      Some(b) => Object::Bool(b),
+      None => return false,
+    },
+    _ => Object::Typed(value),
+  };
+  with_filter_state(filter_envoy_ptr, false, |s| {
+    s.set(&key, object, LifeSpan::FilterChain)
+  })
+}
+
+/// # Safety
+/// Called by a module with valid buffers and output pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_filter_state_typed(
+  filter_envoy_ptr: *mut c_void,
+  key: ModuleBuffer,
+  result: *mut EnvoyBuffer,
+) -> bool {
+  let key = text(key);
+  let value = with_filter_state(filter_envoy_ptr, None, |s| s.serialized(&key));
+  give(filter_envoy_ptr, value, result)
+}
+
+/// # Safety
+/// Called by a module with a valid buffer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_has_filter_state(
+  filter_envoy_ptr: *mut c_void,
+  key: ModuleBuffer,
+) -> bool {
+  let key = text(key);
+  with_filter_state(filter_envoy_ptr, false, |s| s.has(&key))
+}
+
+/// Takes `module_object`, and destroys it before returning false.
+///
+/// # Safety
+/// Called by a module with a valid buffer, and a destructor for the object.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_filter_state_object(
+  filter_envoy_ptr: *mut c_void,
+  key: ModuleBuffer,
+  module_object: *mut c_void,
+  destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+  life_span_value: u32,
+) -> bool {
+  let key = text(key);
+  let object = Object::Module(Arc::new(ModuleObject {
+    ptr: module_object,
+    destructor,
+  }));
+  let mut object = Some(object);
+  let stored = with_filter_state(filter_envoy_ptr, false, |s| {
+    s.set(
+      &key,
+      object.take().expect("set once"),
+      life_span(life_span_value),
+    )
+  });
+  drop(object);
+  stored
+}
+
+/// # Safety
+/// Called by a module with a valid buffer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_filter_state_object(
+  filter_envoy_ptr: *mut c_void,
+  key: ModuleBuffer,
+) -> *mut c_void {
+  let key = text(key);
+  with_filter_state(filter_envoy_ptr, std::ptr::null_mut(), |s| {
+    match s.get(&key) {
+      Some(Object::Module(o)) => o.ptr,
+      _ => std::ptr::null_mut(),
+    }
+  })
+}
+
 /// Checks that the modules HCM v2 loads will bind to the callbacks of this copy of HCM v2.
 pub fn check_callbacks_visible() -> Result<(), String> {
   const SYMBOL: &[u8] = b"envoy_dynamic_module_v2_callback_http_get_header\0";
@@ -1231,6 +1433,14 @@ mod tests {
 
     fn route_metadata(&self) -> Option<&Metadata> {
       self.route_metadata.as_ref()
+    }
+
+    fn filter_state(&self) -> Option<&FilterState> {
+      Some(&self.state.info.filter_state)
+    }
+
+    fn filter_state_mut(&mut self) -> Option<&mut FilterState> {
+      Some(&mut self.state.info.filter_state)
     }
 
     fn set_upstream_override_host(&mut self, host: &str, strict: bool) -> bool {
@@ -1828,6 +2038,280 @@ mod tests {
       f.cb.state.upstream_override_host,
       Some(("[::1]:80".to_string(), false))
     );
+  }
+
+  mod filter_state_callbacks {
+    use super::*;
+    use crate::filter_state::tests::FakeConnection;
+    use crate::filter_state::{scoped, ConnectionFilterState};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe fn get(obj: *mut c_void, key: &[u8], typed: bool) -> Option<Vec<u8>> {
+      let mut out = NULL_BUFFER;
+      let ok = if typed {
+        envoy_dynamic_module_v2_callback_http_get_filter_state_typed(obj, buf(key), &mut out)
+      } else {
+        envoy_dynamic_module_v2_callback_http_get_filter_state_bytes(obj, buf(key), &mut out)
+      };
+      ok.then(|| to_vec(out))
+    }
+
+    #[test]
+    fn values_are_set_and_read_back() {
+      let mut f = Fixture::new();
+      f.hook(|obj| unsafe {
+        assert_eq!(get(obj, b"k", false), None);
+        assert!(!envoy_dynamic_module_v2_callback_http_has_filter_state(
+          obj,
+          buf(b"k")
+        ));
+        assert!(
+          envoy_dynamic_module_v2_callback_http_set_filter_state_bytes(obj, buf(b"k"), buf(b"v"))
+        );
+        let mut first = NULL_BUFFER;
+        assert!(
+          envoy_dynamic_module_v2_callback_http_get_filter_state_bytes(obj, buf(b"k"), &mut first)
+        );
+        assert!(
+          envoy_dynamic_module_v2_callback_http_set_filter_state_bytes(obj, buf(b"k"), buf(b"w"))
+        );
+        assert_eq!(get(obj, b"k", false).unwrap(), b"w");
+        // What a getter gave stays valid until the hook returns.
+        assert_eq!(to_vec(first), b"v");
+        assert_eq!(get(obj, b"k", true).unwrap(), b"w");
+        assert!(envoy_dynamic_module_v2_callback_http_has_filter_state(
+          obj,
+          buf(b"k")
+        ));
+        assert!(
+          envoy_dynamic_module_v2_callback_http_set_filter_state_typed(
+            obj,
+            buf(b"t"),
+            buf(b"10.0.0.1")
+          )
+        );
+        assert_eq!(get(obj, b"t", false), None);
+        assert_eq!(get(obj, b"t", true).unwrap(), b"10.0.0.1");
+        for key in [&b"envoy.string"[..], b"envoy.hashable_string"] {
+          assert!(
+            envoy_dynamic_module_v2_callback_http_set_filter_state_typed(obj, buf(key), buf(b"s"))
+          );
+          assert_eq!(get(obj, key, false).unwrap(), b"s");
+        }
+        let flag = buf(b"envoy.bool");
+        for (v, want) in [
+          (&b"YES"[..], &b"true"[..]),
+          (b"t", b"true"),
+          (b"0", b"false"),
+        ] {
+          assert!(envoy_dynamic_module_v2_callback_http_set_filter_state_typed(obj, flag, buf(v)));
+          assert_eq!(get(obj, b"envoy.bool", true).unwrap(), want);
+        }
+        for v in [&b""[..], b" true", b"2", b"truth"] {
+          assert!(!envoy_dynamic_module_v2_callback_http_set_filter_state_typed(obj, flag, buf(v)));
+        }
+        assert_eq!(get(obj, b"envoy.bool", true).unwrap(), b"false");
+        assert_eq!(get(obj, b"envoy.bool", false), None);
+        // A key keeps its life span.
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_set_filter_state_value(
+            obj,
+            buf(b"k"),
+            buf(b"x"),
+            1,
+            0
+          )
+        );
+        assert!(
+          envoy_dynamic_module_v2_callback_http_set_filter_state_value(
+            obj,
+            buf(b"r"),
+            buf(b"x"),
+            1,
+            1
+          )
+        );
+        assert!(
+          envoy_dynamic_module_v2_callback_http_set_filter_state_value(
+            obj,
+            buf(b"r"),
+            buf(b"y"),
+            1,
+            0
+          )
+        );
+        assert_eq!(get(obj, b"r", false).unwrap(), b"y");
+        // Unknown life spans are the filter chain's.
+        assert!(
+          envoy_dynamic_module_v2_callback_http_set_filter_state_value(
+            obj,
+            buf(b"k"),
+            buf(b"z"),
+            9,
+            0
+          )
+        );
+        // Without a connection, connection entries cannot be stored.
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_set_filter_state_value(
+            obj,
+            buf(b"c"),
+            buf(b"x"),
+            2,
+            0
+          )
+        );
+      });
+      assert_eq!(
+        f.cb.state.info.filter_state.bytes("k").unwrap(),
+        b"z".to_vec()
+      );
+      let state = &f.cb.state.info.filter_state;
+      assert_eq!(state.hash("envoy.string"), None);
+      assert_eq!(
+        state.hash("envoy.hashable_string"),
+        Some(crate::router::hash::xxh64(b"s", 0))
+      );
+      // Outside of a hook there is no filter state.
+      let obj = f.obj();
+      unsafe {
+        assert_eq!(get(obj, b"k", false), None);
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_set_filter_state_bytes(obj, buf(b"k"), buf(b"v"))
+        );
+        assert!(!envoy_dynamic_module_v2_callback_http_has_filter_state(
+          obj,
+          buf(b"k")
+        ));
+      }
+    }
+
+    #[test]
+    fn connection_entries_go_to_the_connection() {
+      let mut f = Fixture::new();
+      let mut connection = FakeConnection::default();
+      connection.set_typed("conn", b"t");
+      scoped(&mut connection, || {
+        f.hook(|obj| unsafe {
+          assert_eq!(get(obj, b"conn", true).unwrap(), b"t");
+          assert_eq!(get(obj, b"conn", false), None);
+          assert!(envoy_dynamic_module_v2_callback_http_has_filter_state(
+            obj,
+            buf(b"conn")
+          ));
+          assert!(
+            !envoy_dynamic_module_v2_callback_http_set_filter_state_bytes(
+              obj,
+              buf(b"conn"),
+              buf(b"x")
+            )
+          );
+          assert!(
+            envoy_dynamic_module_v2_callback_http_set_filter_state_value(
+              obj,
+              buf(b"c"),
+              buf(b"x"),
+              2,
+              0
+            )
+          );
+          assert_eq!(get(obj, b"c", false).unwrap(), b"x");
+        })
+      });
+      assert_eq!(connection.bytes("c").unwrap(), b"x");
+    }
+
+    static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn destroy(object: *mut c_void) {
+      drop(Box::from_raw(object as *mut u32));
+      DESTROYED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn module_objects_are_borrowed_and_destroyed_once() {
+      let mut f = Fixture::new();
+      let object = || Box::into_raw(Box::new(7u32)) as *mut c_void;
+      f.hook(|obj| unsafe {
+        assert!(
+          envoy_dynamic_module_v2_callback_http_get_filter_state_object(obj, buf(b"o")).is_null()
+        );
+        let first = object();
+        assert!(
+          envoy_dynamic_module_v2_callback_http_set_filter_state_object(
+            obj,
+            buf(b"o"),
+            first,
+            Some(destroy),
+            0
+          )
+        );
+        assert_eq!(
+          envoy_dynamic_module_v2_callback_http_get_filter_state_object(obj, buf(b"o")),
+          first
+        );
+        assert_eq!(*(first as *const u32), 7);
+        assert_eq!(get(obj, b"o", true), None);
+        assert!(envoy_dynamic_module_v2_callback_http_has_filter_state(
+          obj,
+          buf(b"o")
+        ));
+        // Refused, so destroyed at once.
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_set_filter_state_object(
+            obj,
+            buf(b"o"),
+            object(),
+            Some(destroy),
+            1
+          )
+        );
+        assert_eq!(DESTROYED.load(Ordering::SeqCst), 1);
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_set_filter_state_object(
+            obj,
+            buf(b"c"),
+            object(),
+            Some(destroy),
+            2
+          )
+        );
+        assert_eq!(DESTROYED.load(Ordering::SeqCst), 2);
+        // Replaced, so the first is destroyed.
+        assert!(
+          envoy_dynamic_module_v2_callback_http_set_filter_state_object(
+            obj,
+            buf(b"o"),
+            object(),
+            Some(destroy),
+            0
+          )
+        );
+        assert_eq!(DESTROYED.load(Ordering::SeqCst), 3);
+        assert!(
+          envoy_dynamic_module_v2_callback_http_set_filter_state_bytes(obj, buf(b"s"), buf(b"v"))
+        );
+        assert!(
+          envoy_dynamic_module_v2_callback_http_get_filter_state_object(obj, buf(b"s")).is_null()
+        );
+      });
+      // Outside of a hook the object is destroyed at once.
+      let obj = f.obj();
+      unsafe {
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_set_filter_state_object(
+            obj,
+            buf(b"o"),
+            object(),
+            Some(destroy),
+            0
+          )
+        );
+      }
+      assert_eq!(DESTROYED.load(Ordering::SeqCst), 4);
+      drop(f);
+      assert_eq!(DESTROYED.load(Ordering::SeqCst), 5);
+    }
   }
 
   mod metadata_callbacks {
