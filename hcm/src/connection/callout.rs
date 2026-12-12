@@ -10,6 +10,7 @@ use super::{
   Action,
   ConnectOptions,
   Connection,
+  OutlierResult,
   Timer,
   UpstreamFailure,
   UpstreamId,
@@ -247,6 +248,10 @@ impl Connection {
     let Some(mut bytes) = c.pending.take() else {
       return;
     };
+    self.outlier(id, OutlierResult::ConnectSuccess, 0);
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return;
+    };
     let body = std::mem::take(&mut c.held_body);
     let trailers = c.held_trailers.take();
     let data_ends = c.held_end && trailers.is_none();
@@ -272,6 +277,7 @@ impl Connection {
       return;
     };
     c.gone = true;
+    self.outlier_failure(id, failure);
     let mut reply = failure_reply(failure, transport_failure_reason, 503, false);
     if matches!(failure, UpstreamFailure::Overflow) {
       reply
@@ -301,6 +307,13 @@ impl Connection {
 
   /// The router's route timeout: a 504 before the response starts, a reset after.
   pub(super) fn on_callout_timeout(&mut self, id: UpstreamId) {
+    if self
+      .callouts
+      .iter()
+      .any(|c| c.id == id && c.pending.is_none() && !c.started)
+    {
+      self.outlier(id, OutlierResult::Timeout, 504);
+    }
     if self.callouts.iter().any(|c| c.id == id && c.started) {
       self.reset_started_callout(id);
     } else {
@@ -327,7 +340,12 @@ impl Connection {
             elapsed.to_string().as_bytes(),
           );
         }
+        let grpc = c.is_grpc;
+        self.outlier_response(id, headers, grpc);
       }
+      let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+        return;
+      };
       if c.streaming {
         self.read_http_stream(id, event);
         continue;
@@ -451,6 +469,9 @@ impl Connection {
   /// The upstream reset the callout, which the router turns into a reply until the response
   /// starts.
   fn callout_reset(&mut self, id: UpstreamId, e: CodecError) {
+    if self.is_callout(id) {
+      self.outlier(id, OutlierResult::ConnectFailed, 0);
+    }
     if self.callouts.iter().any(|c| c.id == id && c.started) {
       self.reset_started_callout(id);
       return;

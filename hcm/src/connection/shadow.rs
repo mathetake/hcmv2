@@ -2,7 +2,15 @@
 //! connection, as `ShadowWriterImpl` sends it through the cluster's async client, and its response
 //! is read and dropped.
 
-use super::{Action, ConnectOptions, Connection, Timer, UpstreamId};
+use super::{
+  Action,
+  ConnectOptions,
+  Connection,
+  OutlierResult,
+  Timer,
+  UpstreamFailure,
+  UpstreamId,
+};
 use crate::codec::http1::{ClientEvent, Http1Client};
 use crate::headers::HeaderMap;
 
@@ -15,6 +23,9 @@ pub(super) struct Shadow {
   request_done: bool,
   /// The route timeout, which the async client's router starts when the request is complete.
   timeout_ms: u64,
+  grpc: bool,
+  /// The response headers came.
+  started: bool,
 }
 
 impl Connection {
@@ -61,6 +72,8 @@ impl Connection {
         pending: Some(bytes),
         request_done: false,
         timeout_ms,
+        grpc: crate::router::is_grpc_request(&headers),
+        started: false,
       });
       if end_stream {
         self.shadow_request_done(id);
@@ -143,10 +156,18 @@ impl Connection {
   pub(super) fn on_shadow_ready(&mut self, id: UpstreamId) {
     if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
       let bytes = s.pending.take().unwrap_or_default();
+      self.outlier(id, OutlierResult::ConnectSuccess, 0);
       if !bytes.is_empty() {
         self.actions.push(Action::Upstream { id, bytes });
       }
     }
+  }
+
+  pub(super) fn on_shadow_failure(&mut self, id: UpstreamId, failure: UpstreamFailure) {
+    if self.is_shadow(id) {
+      self.outlier_failure(id, failure);
+    }
+    self.on_shadow_gone(id, false);
   }
 
   /// The shadow's connection could not be had, or closed: it is over, with nothing to let go of.
@@ -168,6 +189,13 @@ impl Connection {
   }
 
   pub(super) fn on_shadow_timeout(&mut self, id: UpstreamId) {
+    if self
+      .shadows
+      .iter()
+      .any(|s| s.id == id && s.pending.is_none() && !s.started)
+    {
+      self.outlier(id, OutlierResult::Timeout, 504);
+    }
     self.end_shadow(id, Some(false));
   }
 
@@ -175,6 +203,16 @@ impl Connection {
   fn read_shadow(&mut self, id: UpstreamId) {
     while let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
       let Some(event) = s.client.poll() else {
+        return;
+      };
+      let grpc = s.grpc;
+      s.started |= matches!(event, ClientEvent::Headers { .. });
+      match &event {
+        ClientEvent::Headers { headers, .. } => self.outlier_response(id, headers, grpc),
+        ClientEvent::Error(_) => self.outlier(id, OutlierResult::ConnectFailed, 0),
+        _ => {},
+      }
+      let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) else {
         return;
       };
       let end = match event {

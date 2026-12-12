@@ -53,6 +53,7 @@ use connection::{
   Action,
   ConfiguredFilter,
   Connection,
+  OutlierResult,
   Settings,
   Shared,
   SystemEnvironment,
@@ -276,6 +277,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       delayed_close_timeout: self.delayed_close_timeout,
       add_proxy_protocol_connection_state: self.add_proxy_protocol_connection_state,
       upstreams: Vec::new(),
+      ended: None,
       waker: None,
       timers: Vec::new(),
       handshake_read: false,
@@ -304,6 +306,9 @@ struct HcmFilter {
   add_proxy_protocol_connection_state: bool,
   /// The connection's upstream IDs and the Envoy IDs of their connections.
   upstreams: Vec<(UpstreamId, u64)>,
+  /// The upstream connection whose failure or close hook runs, which outlier results can still go
+  /// to.
+  ended: Option<(UpstreamId, u64)>,
   /// The filter's scheduler, which timers fire through.
   waker: Option<Arc<dyn Wake>>,
   /// The connection's timer tokens and their handles in the timer service.
@@ -347,6 +352,15 @@ impl HcmFilter {
       .iter()
       .find(|(_, e)| *e == envoy_id)
       .map(|(l, _)| *l)
+  }
+
+  fn envoy_id(&self, id: UpstreamId) -> Option<u64> {
+    self
+      .upstreams
+      .iter()
+      .chain(self.ended.iter())
+      .find(|(l, _)| *l == id)
+      .map(|&(_, e)| e)
   }
 
   fn forget(&mut self, id: UpstreamId) -> Option<u64> {
@@ -492,11 +506,37 @@ impl HcmFilter {
           }
           vec![]
         },
+        Action::Outlier { id, result, status } => {
+          if let Some(e) = self.envoy_id(id) {
+            envoy.upstream_put_outlier_result(e, outlier_result(result), status);
+          }
+          vec![]
+        },
+        Action::HostUnhealthy(id) => {
+          if let Some(e) = self.envoy_id(id) {
+            envoy.upstream_set_host_unhealthy(e);
+          }
+          vec![]
+        },
       };
       for a in follow_up.into_iter().rev() {
         queue.push_front(a);
       }
     }
+  }
+}
+
+fn outlier_result(
+  result: OutlierResult,
+) -> abi::envoy_dynamic_module_type_network_filter_upstream_outlier_result {
+  use abi::envoy_dynamic_module_type_network_filter_upstream_outlier_result::*;
+  match result {
+    OutlierResult::Timeout => LocalOriginTimeout,
+    OutlierResult::ConnectFailed => LocalOriginConnectFailed,
+    OutlierResult::ConnectSuccess => LocalOriginConnectSuccess,
+    OutlierResult::RequestFailed => ExtOriginRequestFailed,
+    OutlierResult::RequestSuccess => ExtOriginRequestSuccess,
+    OutlierResult::RequestDegraded => ExtOriginRequestDegraded,
   }
 }
 
@@ -622,6 +662,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   ) {
     if let Some(id) = self.local_id(connection_id) {
       self.forget(id);
+      self.ended = Some((id, connection_id));
       let transport = String::from_utf8_lossy(transport_failure_reason.as_slice()).into_owned();
       let actions = scoped(envoy, || {
         self
@@ -629,6 +670,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
           .on_upstream_failure(id, failure(reason), &transport)
       });
       self.run(envoy, actions);
+      self.ended = None;
     }
   }
 
@@ -656,8 +698,10 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   ) {
     if let Some(id) = self.local_id(connection_id) {
       self.forget(id);
+      self.ended = Some((id, connection_id));
       let actions = scoped(envoy, || self.connection.on_upstream_close(id));
       self.run(envoy, actions);
+      self.ended = None;
     }
   }
 

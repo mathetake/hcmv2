@@ -224,6 +224,33 @@ pub enum Action {
   SetTimer { token: u64, ms: u64 },
   /// The timer `token` no longer matters; it need not fire.
   CancelTimer(u64),
+  /// Report a result to the outlier detection of the upstream connection's host, as the router
+  /// reports each try's. `status` is the HTTP status of the result, or 0 for none.
+  Outlier {
+    id: UpstreamId,
+    result: OutlierResult,
+    status: u32,
+  },
+  /// Fail the active health check of the upstream connection's host at once, as the router does
+  /// for a response with `x-envoy-immediate-health-check-fail`.
+  HostUnhealthy(UpstreamId),
+}
+
+/// The results the router reports to outlier detection, `Upstream::Outlier::Result`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutlierResult {
+  /// `LocalOriginTimeout`.
+  Timeout,
+  /// `LocalOriginConnectFailed`: the connection failed, or broke before the response ended.
+  ConnectFailed,
+  /// `LocalOriginConnectSuccess`.
+  ConnectSuccess,
+  /// `ExtOriginRequestFailed`: a 5xx response.
+  RequestFailed,
+  /// `ExtOriginRequestSuccess`.
+  RequestSuccess,
+  /// `ExtOriginRequestDegraded`: a response with `x-envoy-degraded`.
+  RequestDegraded,
 }
 
 /// The timers a connection runs, as Envoy's router and HCM do with dispatcher timers.
@@ -369,6 +396,8 @@ struct ActiveStream {
   tunnel_half_closed: bool,
   /// An informational response came, which starts the response for the router.
   informational: bool,
+  /// The tries whose timeouts outlier detection has, `outlierDetectionTimeoutRecorded`.
+  outlier_timeouts: Vec<UpstreamId>,
 }
 
 pub struct Connection {
@@ -679,6 +708,7 @@ impl Connection {
       self.on_callout_ready(id);
     } else if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       self.begin_try(id);
+      self.outlier(id, OutlierResult::ConnectSuccess, 0);
       if let Upstream::Connecting {
         mut buffered,
         asked,
@@ -757,7 +787,7 @@ impl Connection {
     transport_failure_reason: &str,
   ) -> Vec<Action> {
     if self.is_shadow(id) {
-      self.on_shadow_gone(id, false);
+      self.on_shadow_failure(id, failure);
     } else if self.is_callout(id) {
       self.on_callout_failure(id, failure, transport_failure_reason);
     } else {
@@ -782,6 +812,7 @@ impl Connection {
     );
     if has_host {
       self.begin_try(id);
+      self.outlier_failure(id, failure);
     }
     self.upstream = Upstream::None;
     self.client = Http1Client::default();
@@ -955,6 +986,19 @@ impl Connection {
           *end_stream = true;
           handshake_failed = true;
         }
+      }
+      let try_id = self.stream.as_ref().and_then(|s| s.upstream_try);
+      match (&event, try_id) {
+        (ClientEvent::Headers { headers, .. }, Some(id)) => {
+          let grpc = self
+            .stream
+            .as_ref()
+            .and_then(|s| s.chain.state().request_headers.as_ref())
+            .is_some_and(router::is_grpc_request);
+          self.outlier_response(id, headers, grpc);
+        },
+        (ClientEvent::Error(_), Some(id)) => self.outlier(id, OutlierResult::ConnectFailed, 0),
+        _ => {},
       }
       match &event {
         ClientEvent::Headers {
@@ -1585,6 +1629,7 @@ impl Connection {
       tunnel: false,
       tunnel_half_closed: false,
       informational: false,
+      outlier_timeouts: Vec::new(),
     }
   }
 
@@ -2323,11 +2368,17 @@ impl Connection {
       let (timer, _) = self.timers.swap_remove(i);
       if !self.closed {
         match timer {
-          Timer::Route => self.on_upstream_timeout("response_timeout"),
+          Timer::Route => {
+            self.outlier_timeout_of_awaiting_tries();
+            self.on_upstream_timeout("response_timeout");
+          },
           Timer::PerTry(id) if self.upstream.id() == Some(id) => {
-            // The per-try idle timer goes too, so that reads do not restart it.
+            // The per-try idle timer goes too, so that reads do not restart it. Once the response
+            // started, it runs on up to the route timeout.
             self.disarm(Timer::PerTryIdle(id));
-            self.on_per_try_timeout("upstream_per_try_timeout");
+            if !self.response_started() {
+              self.on_per_try_timeout("upstream_per_try_timeout");
+            }
           },
           Timer::PerTryIdle(id) if self.upstream.id() == Some(id) => {
             self.disarm(Timer::PerTry(id));
@@ -2691,6 +2742,9 @@ impl Connection {
   /// `onPerTryTimeoutCommon`: unless the router would hedge, the try ends and is retried, or the
   /// request fails as on a route timeout.
   fn on_per_try_timeout(&mut self, details: &str) {
+    if let Upstream::Ready { id } = self.upstream {
+      self.outlier_timeout(id);
+    }
     if self
       .stream
       .as_ref()
@@ -2702,6 +2756,84 @@ impl Connection {
     self.finish_upstream(false);
     if !self.retry_on_reset(ResetReason::LocalReset, true) {
       self.on_upstream_timeout(details);
+    }
+  }
+
+  fn outlier(&mut self, id: UpstreamId, result: OutlierResult, status: u32) {
+    self.actions.push(Action::Outlier { id, result, status });
+  }
+
+  /// A connection that could not be had, which `onUpstreamReset` reports unless the failure says
+  /// nothing of the host.
+  fn outlier_failure(&mut self, id: UpstreamId, failure: UpstreamFailure) {
+    if matches!(
+      failure,
+      UpstreamFailure::LocalConnectionFailure
+        | UpstreamFailure::RemoteConnectionFailure
+        | UpstreamFailure::Timeout
+    ) {
+      self.outlier(id, OutlierResult::ConnectFailed, 0);
+    }
+  }
+
+  /// The router's result for the response on `id`: its status, or that of its `grpc-status` for a
+  /// gRPC request, says whether it failed.
+  fn outlier_response(&mut self, id: UpstreamId, headers: &HeaderMap, grpc: bool) {
+    let mut status = status_code(headers).unwrap_or_default();
+    if grpc {
+      if let Some(grpc_status) = headers.get(b"grpc-status").filter(|v| !v.is_empty()) {
+        status = grpc_to_http_status(grpc_status);
+      }
+    }
+    let result = if status >= 500 {
+      OutlierResult::RequestFailed
+    } else if headers.contains(b"x-envoy-degraded") {
+      OutlierResult::RequestDegraded
+    } else {
+      OutlierResult::RequestSuccess
+    };
+    self.outlier(id, result, status);
+    if headers.contains(b"x-envoy-immediate-health-check-fail") {
+      self.actions.push(Action::HostUnhealthy(id));
+    }
+  }
+
+  /// A timeout of the try on `id`, which outlier detection gets once.
+  fn outlier_timeout(&mut self, id: UpstreamId) {
+    let Some(stream) = self.stream.as_mut() else {
+      return;
+    };
+    if stream.outlier_timeouts.contains(&id) {
+      return;
+    }
+    stream.outlier_timeouts.push(id);
+    let status = if stream.timeouts.alt_response {
+      204
+    } else {
+      504
+    };
+    self.outlier(id, OutlierResult::Timeout, status);
+  }
+
+  /// `onResponseTimeout`: each try with a host that awaits its response headers timed out.
+  fn outlier_timeout_of_awaiting_tries(&mut self) {
+    let awaiting = self
+      .stream
+      .as_ref()
+      .is_some_and(|s| s.chain.state().info.timing.first_upstream_rx.is_none());
+    if let (Upstream::Ready { id }, true) = (&self.upstream, awaiting) {
+      self.outlier_timeout(*id);
+    }
+    let kept: Vec<UpstreamId> = self
+      .hedges
+      .iter()
+      .filter_map(|h| match h.upstream {
+        Upstream::Ready { id } => Some(id),
+        _ => None,
+      })
+      .collect();
+    for id in kept {
+      self.outlier_timeout(id);
     }
   }
 
@@ -3537,6 +3669,28 @@ const GRPC_DEADLINE_EXCEEDED: u32 = 4;
 const DEFAULT_BUFFER_LIMIT: u32 = 1024 * 1024;
 
 /// A local reply from the router, which no filter sent, so every encoder filter sees it.
+/// `Grpc::Utility::grpcToHttpStatus` of `Grpc::Common::getGrpcStatus`.
+fn grpc_to_http_status(value: &[u8]) -> u32 {
+  let code = std::str::from_utf8(value)
+    .ok()
+    .map(str::trim)
+    .and_then(|v| v.strip_prefix('+').unwrap_or(v).parse::<u64>().ok());
+  match code {
+    Some(0) => 200,
+    Some(1) => 499,
+    Some(3 | 9 | 11) => 400,
+    Some(4) => 504,
+    Some(5) => 404,
+    Some(6 | 10) => 409,
+    Some(7) => 403,
+    Some(8) => 429,
+    Some(12) => 501,
+    Some(14) => 503,
+    Some(16) => 401,
+    _ => 500,
+  }
+}
+
 fn status_code(h: &HeaderMap) -> Option<u32> {
   std::str::from_utf8(h.get(b":status")?).ok()?.parse().ok()
 }
@@ -4334,9 +4488,24 @@ mod tests {
         Action::Downstream(b) => format!("DOWN:{}", String::from_utf8_lossy(b)),
         Action::Close { delayed: false } => "CLOSE".to_string(),
         Action::Close { delayed: true } => "CLOSE_DELAYED".to_string(),
-        Action::SetTimer { .. } | Action::CancelTimer(_) => String::new(),
+        Action::SetTimer { .. }
+        | Action::CancelTimer(_)
+        | Action::Outlier { .. }
+        | Action::HostUnhealthy(_) => String::new(),
       })
       .filter(|s| !s.is_empty())
+      .collect()
+  }
+
+  /// What the actions report to outlier detection.
+  fn outliers(actions: &[Action]) -> Vec<String> {
+    actions
+      .iter()
+      .filter_map(|a| match a {
+        Action::Outlier { id, result, status } => Some(format!("{id}:{result:?}:{status}")),
+        Action::HostUnhealthy(id) => Some(format!("{id}:Unhealthy")),
+        _ => None,
+      })
       .collect()
   }
 
@@ -6189,7 +6358,14 @@ mod tests {
     let a = c.on_timer(2);
     assert_eq!(
       a,
-      [Action::CancelTimer(3)],
+      [
+        Action::CancelTimer(3),
+        Action::Outlier {
+          id: 1,
+          result: OutlierResult::Timeout,
+          status: 504
+        }
+      ],
       "the hedged try has no idle timer"
     );
     let a = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n", false);
@@ -6788,6 +6964,205 @@ mod tests {
     assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE"]);
   }
 
+  /// What outlier detection gets of a request whose upstream connection becomes ready and answers
+  /// with `response`.
+  fn outliers_of_response(request: &[u8], response: &[u8]) -> Vec<String> {
+    let (mut c, _) = connection(Behavior::Pass);
+    let mut got = outliers(&c.on_downstream_data(request, false));
+    got.extend(outliers(&c.on_upstream_ready(1)));
+    got.extend(outliers(&c.on_upstream_data(1, response, false)));
+    got
+  }
+
+  #[test]
+  fn outliers_get_the_connection_and_the_response_status() {
+    let response = |status: &str, headers: &str| {
+      outliers_of_response(
+        GET,
+        format!("HTTP/1.1 {status}\r\n{headers}content-length: 0\r\n\r\n").as_bytes(),
+      )
+    };
+    assert_eq!(
+      response("200 OK", ""),
+      ["1:ConnectSuccess:0", "1:RequestSuccess:200"]
+    );
+    assert_eq!(
+      response("503 Service Unavailable", ""),
+      ["1:ConnectSuccess:0", "1:RequestFailed:503"]
+    );
+    assert_eq!(
+      response("404 Not Found", "x-envoy-degraded: 1\r\n"),
+      ["1:ConnectSuccess:0", "1:RequestDegraded:404"]
+    );
+    assert_eq!(
+      response("500 Internal Server Error", "x-envoy-degraded: 1\r\n"),
+      ["1:ConnectSuccess:0", "1:RequestFailed:500"],
+      "a failure is not degraded"
+    );
+    assert_eq!(
+      response("200 OK", "x-envoy-immediate-health-check-fail: true\r\n"),
+      ["1:ConnectSuccess:0", "1:RequestSuccess:200", "1:Unhealthy"]
+    );
+    let early_hints = outliers_of_response(
+      GET,
+      b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+    );
+    assert_eq!(
+      early_hints,
+      ["1:ConnectSuccess:0", "1:RequestSuccess:200"],
+      "an informational response is not a result"
+    );
+  }
+
+  #[test]
+  fn outliers_get_the_grpc_status_of_a_grpc_request() {
+    let grpc = b"POST /s/m HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\n\
+                 content-length: 0\r\n\r\n";
+    let response = |request: &[u8], grpc_status: &str| {
+      outliers_of_response(
+        request,
+        format!("HTTP/1.1 200 OK\r\n{grpc_status}content-length: 0\r\n\r\n").as_bytes(),
+      )
+      .pop()
+      .unwrap()
+    };
+    assert_eq!(response(grpc, "grpc-status: 14\r\n"), "1:RequestFailed:503");
+    assert_eq!(response(grpc, "grpc-status: 0\r\n"), "1:RequestSuccess:200");
+    assert_eq!(response(grpc, "grpc-status: 4\r\n"), "1:RequestFailed:504");
+    assert_eq!(response(grpc, "grpc-status: 1\r\n"), "1:RequestSuccess:499");
+    assert_eq!(
+      response(grpc, "grpc-status: 16\r\n"),
+      "1:RequestSuccess:401"
+    );
+    assert_eq!(
+      response(grpc, "grpc-status: 17\r\n"),
+      "1:RequestFailed:500",
+      "an unknown status"
+    );
+    assert_eq!(response(grpc, "grpc-status: x\r\n"), "1:RequestFailed:500");
+    assert_eq!(response(grpc, "grpc-status:\r\n"), "1:RequestSuccess:200");
+    assert_eq!(response(grpc, ""), "1:RequestSuccess:200");
+    assert_eq!(
+      response(GET, "grpc-status: 14\r\n"),
+      "1:RequestSuccess:200",
+      "not a gRPC request"
+    );
+  }
+
+  #[test]
+  fn outliers_get_connect_failures_but_not_overflows() {
+    for (failure, expected) in [
+      (
+        UpstreamFailure::RemoteConnectionFailure,
+        vec!["1:ConnectFailed:0"],
+      ),
+      (
+        UpstreamFailure::LocalConnectionFailure,
+        vec!["1:ConnectFailed:0"],
+      ),
+      (UpstreamFailure::Timeout, vec!["1:ConnectFailed:0"]),
+      (UpstreamFailure::Overflow, vec![]),
+      (UpstreamFailure::NoHealthyUpstream, vec![]),
+      (UpstreamFailure::ClusterNotFound, vec![]),
+    ] {
+      let (mut c, _) = connection(Behavior::Pass);
+      c.on_downstream_data(GET, false);
+      assert_eq!(
+        outliers(&c.on_upstream_failure(1, failure, "")),
+        expected,
+        "{failure:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn outliers_get_resets_before_the_response_ends() {
+    let (mut c, _) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    assert_eq!(outliers(&c.on_upstream_close(1)), ["1:ConnectFailed:0"]);
+
+    let (mut c, _) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    let a = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab", false);
+    assert_eq!(outliers(&a), ["1:RequestSuccess:200"]);
+    assert_eq!(outliers(&c.on_upstream_close(1)), ["1:ConnectFailed:0"]);
+
+    let (mut c, _) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    let a = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: x\r\n\r\n", false);
+    assert_eq!(outliers(&a), ["1:ConnectFailed:0"], "a protocol error");
+
+    let (mut c, _) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    c.on_upstream_data(
+      1,
+      b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+      false,
+    );
+    assert_eq!(outliers(&c.on_upstream_close(1)), Vec::<String>::new());
+  }
+
+  #[test]
+  fn outliers_get_timeouts_of_tries_that_await_their_response() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, per_try(100));
+    send(&mut c, GET, 1);
+    assert_eq!(outliers(&c.on_timer(2)), ["1:Timeout:504"]);
+
+    let (mut c, _) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    assert_eq!(outliers(&c.on_timer(1)), ["1:Timeout:504"]);
+
+    let (mut c, _) = connection(Behavior::Pass);
+    c.on_downstream_data(GET, false);
+    assert_eq!(
+      outliers(&c.on_timer(1)),
+      Vec::<String>::new(),
+      "a try without a connection has no host"
+    );
+
+    let (mut c, _) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab", false);
+    assert_eq!(
+      outliers(&c.on_timer(1)),
+      Vec::<String>::new(),
+      "the try has its response"
+    );
+
+    let mut settings = test_settings();
+    settings.headers.internal_addresses = Some(Default::default());
+    let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+    c.on_downstream_data(
+      b"GET / HTTP/1.1\r\nhost: h\r\nx-forwarded-for: 10.0.0.1\r\n\
+        x-envoy-upstream-rq-timeout-alt-response: 1\r\n\r\n",
+      false,
+    );
+    c.on_upstream_ready(1);
+    assert_eq!(outliers(&c.on_timer(1)), ["1:Timeout:204"]);
+  }
+
+  #[test]
+  fn outliers_get_the_timeout_of_a_hedged_try_once() {
+    let mut c = hedging(|p| {
+      p.num_retries = Some(crate::with(
+        |n: &mut envoy_types::pb::google::protobuf::UInt32Value| n.value = 2,
+      ))
+    });
+    assert_eq!(outliers(&c.on_timer(1)), ["2:Timeout:504"]);
+  }
+
+  #[test]
+  fn per_try_timeouts_after_the_response_started_are_ignored() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, per_try(100));
+    send(&mut c, GET, 1);
+    let a = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab", false);
+    assert!(text(&a)[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{a:?}");
+    assert_eq!(c.on_timer(2), []);
+    let a = text(&c.on_upstream_data(1, b"cd", false));
+    assert_eq!(a[0], "DOWN:cd", "{a:?}");
+    assert!(!a.contains(&"CLOSE".to_string()), "{a:?}");
+  }
+
   #[test]
   fn per_try_timeouts_are_retried() {
     let mut rc = retry_routes("5xx", |p| p.per_try_timeout = duration(100));
@@ -6958,7 +7333,7 @@ mod tests {
   #[test]
   fn a_retry_that_times_out_without_retries_left_is_kept_too() {
     let mut c = hedging(|_| {});
-    assert_eq!(c.on_timer(4), []);
+    assert_eq!(outliers(&c.on_timer(4)), ["2:Timeout:504"]);
     let mut c = hedging(|p| {
       p.num_retries = Some(crate::with(
         |n: &mut envoy_types::pb::google::protobuf::UInt32Value| n.value = 2,
@@ -7004,7 +7379,7 @@ mod tests {
     }
     let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
     send(&mut c, GET, 1);
-    assert_eq!(c.on_timer(2), []);
+    assert_eq!(outliers(&c.on_timer(2)), ["1:Timeout:504"]);
     assert!(forwarded(&c.on_upstream_data(1, OK, false)));
   }
 
@@ -9451,6 +9826,62 @@ mod tests {
       assert_eq!(logged(&log, "callout_done"), vec!["callout_done(1, Reset)"]);
     }
 
+    #[test]
+    fn outliers_get_the_results_of_a_callout() {
+      let (mut c, ..) = calling_out("");
+      assert_eq!(outliers(&c.on_upstream_ready(1)), ["1:ConnectSuccess:0"]);
+      let a = c.on_upstream_data(1, UNAVAILABLE, false);
+      assert_eq!(outliers(&a), ["1:RequestFailed:503"]);
+
+      let (mut c, ..) = calling_out("");
+      c.on_upstream_ready(1);
+      assert_eq!(outliers(&c.on_upstream_close(1)), ["1:ConnectFailed:0"]);
+
+      let (mut c, ..) = calling_out("");
+      c.on_upstream_ready(1);
+      let a = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab", false);
+      assert_eq!(outliers(&a), ["1:RequestSuccess:200"]);
+      assert_eq!(outliers(&c.on_upstream_close(1)), ["1:ConnectFailed:0"]);
+
+      for (failure, expected) in [
+        (UpstreamFailure::Timeout, vec!["1:ConnectFailed:0"]),
+        (UpstreamFailure::Overflow, vec![]),
+        (UpstreamFailure::NoHealthyUpstream, vec![]),
+      ] {
+        let (mut c, ..) = calling_out("");
+        assert_eq!(
+          outliers(&c.on_upstream_failure(1, failure, "")),
+          expected,
+          "{failure:?}"
+        );
+      }
+    }
+
+    #[test]
+    fn outliers_get_the_timeout_of_a_callout_that_awaits_its_response() {
+      let timed_out = |ready: bool, response: &[u8]| {
+        let (mut c, _, actions) = calling_out_actions("x-callout-timeout: 50\r\n");
+        let token = actions
+          .iter()
+          .find_map(|a| match a {
+            Action::SetTimer { token, ms: 50 } => Some(*token),
+            _ => None,
+          })
+          .unwrap();
+        if ready {
+          c.on_upstream_ready(1);
+          c.on_upstream_data(1, response, false);
+        }
+        outliers(&c.on_timer(token))
+      };
+      assert_eq!(timed_out(true, b""), ["1:Timeout:504"]);
+      assert_eq!(timed_out(false, b""), Vec::<String>::new());
+      assert_eq!(
+        timed_out(true, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab"),
+        Vec::<String>::new()
+      );
+    }
+
     fn calling_out_actions(extra: &str) -> (Connection, Arc<Mutex<Vec<String>>>, Vec<Action>) {
       let (mut c, log) = connection(Behavior::Callout);
       let request = format!("GET / HTTP/1.1\r\nhost: h\r\nx-callout: /check\r\n{extra}\r\n");
@@ -9912,6 +10343,64 @@ mod tests {
       assert_eq!(text(&c.on_timer(token)), vec!["UPCLOSE2"]);
       assert_eq!(
         text(&c.on_upstream_data(2, OK, false)),
+        Vec::<String>::new()
+      );
+    }
+
+    #[test]
+    fn outliers_get_the_results_of_a_mirror() {
+      let (mut c, _) = mirrored(|_| {});
+      c.on_downstream_data(GET, false);
+      assert_eq!(outliers(&c.on_upstream_ready(2)), ["2:ConnectSuccess:0"]);
+      assert_eq!(
+        outliers(&c.on_upstream_data(2, UNAVAILABLE, false)),
+        ["2:RequestFailed:503"]
+      );
+
+      let (mut c, _) = mirrored(|_| {});
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(2);
+      assert_eq!(outliers(&c.on_upstream_close(2)), ["2:ConnectFailed:0"]);
+
+      for (failure, expected) in [
+        (
+          UpstreamFailure::RemoteConnectionFailure,
+          vec!["2:ConnectFailed:0"],
+        ),
+        (UpstreamFailure::Overflow, vec![]),
+      ] {
+        let (mut c, _) = mirrored(|_| {});
+        c.on_downstream_data(GET, false);
+        assert_eq!(
+          outliers(&c.on_upstream_failure(2, failure, "")),
+          expected,
+          "{failure:?}"
+        );
+      }
+    }
+
+    #[test]
+    fn outliers_get_the_timeout_of_a_mirror_that_awaits_its_response() {
+      let timed_out = |ready: bool, response: &[u8]| {
+        let (mut c, _) = mirrored(|a| a.timeout = duration(300));
+        let actions = c.on_downstream_data(GET, false);
+        let token = actions
+          .iter()
+          .find_map(|a| match a {
+            Action::SetTimer { token, ms: 300 } => Some(*token),
+            _ => None,
+          })
+          .unwrap();
+        if ready {
+          c.on_upstream_ready(2);
+          c.on_upstream_data(2, response, false);
+        }
+        outliers(&c.on_timer(token))
+      };
+      assert_eq!(timed_out(true, b""), ["2:Timeout:504"]);
+      assert_eq!(timed_out(false, b""), Vec::<String>::new());
+      assert_eq!(
+        timed_out(true, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab"),
         Vec::<String>::new()
       );
     }

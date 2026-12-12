@@ -647,12 +647,21 @@ impl Drop for Envoy {
   }
 }
 
+/// A free port that no other caller in this process got, as Envoy's listeners are given ports
+/// before any of them binds.
 fn free_port() -> u16 {
-  TcpListener::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
+  static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+  loop {
+    let port = TcpListener::bind("127.0.0.1:0")
+      .unwrap()
+      .local_addr()
+      .unwrap()
+      .port();
+    if GIVEN.lock().unwrap().insert(port) {
+      return port;
+    }
+  }
 }
 
 impl Envoy {
@@ -822,7 +831,13 @@ impl Envoy {
       let path = self.access_log_path(hcm, ext);
       let text = std::fs::read_to_string(&path).unwrap_or_default();
       let _ = std::fs::write(&path, "");
-      lines.extend(text.lines().map(mask_durations));
+      // Each listener has its own outlier detection cluster.
+      lines.extend(text.lines().map(|l| {
+        mask_durations(
+          &l.replace("outlier_v1", "outlier_v*")
+            .replace("outlier_v2", "outlier_v*"),
+        )
+      }));
     }
     lines
   }
@@ -1761,6 +1776,8 @@ const ROUTE_CONFIG: &str = r#"route_config:
       direct_response: {status: 204}
     - match: {prefix: "/odd-direct"}
       direct_response: {status: 503, body: {inline_string: "50% off ~ \u00e9\tnow\n"}}
+    - match: {prefix: "/outlier/"}
+      route: {cluster: OUTLIER_CLUSTER, prefix_rewrite: "/r/"}
     - match: {prefix: "/slow-idle"}
       route: {cluster: backend, timeout: 0s, idle_timeout: 0.3s}
     - match: {prefix: "/slow-body-idle"}
@@ -1781,6 +1798,10 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route:
         cluster: backend
         retry_policy: {per_try_idle_timeout: 0.2s}
+    - match: {prefix: "/slow-body-per-try"}
+      route:
+        cluster: backend
+        retry_policy: {per_try_timeout: 0.2s}
     - match: {prefix: "/slow-hedge"}
       route:
         cluster: backend
@@ -1923,7 +1944,11 @@ fn hcm_yaml(
   access_log: &str,
   additions: Additions,
 ) -> String {
-  let mut route_config = ROUTE_CONFIG.replace("RECORDER_MODULE", recorder);
+  // Each listener has its own cluster with outlier detection, whose ejections the other's requests
+  // do not see.
+  let mut route_config = ROUTE_CONFIG
+    .replace("RECORDER_MODULE", recorder)
+    .replace("OUTLIER_CLUSTER", &format!("outlier_{stat_prefix}"));
   let Additions {
     common,
     hcm,
@@ -2103,6 +2128,25 @@ fn config_yaml(
   }
   let tls_clients = tls_clients.trim_end();
   let tls_client_clusters = tls_client_clusters.trim_end();
+  let outlier_clusters: String = ["v1", "v2"]
+    .iter()
+    .map(|name| {
+      format!(
+        r#"  - name: outlier_{name}
+    type: STATIC
+    common_lb_config: {{healthy_panic_threshold: {{value: 0}}}}
+    outlier_detection: {{consecutive_5xx: 2, interval: 60s, base_ejection_time: 60s, max_ejection_percent: 100}}
+    load_assignment:
+      cluster_name: outlier_{name}
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+"#
+      )
+    })
+    .collect();
+  let outlier_clusters = outlier_clusters.trim_end();
   let v1_hcm = hcm_yaml(
     10,
     "v1",
@@ -2157,6 +2201,7 @@ static_resources:
 {tls_clients}
   clusters:
 {tls_client_clusters}
+{outlier_clusters}
   - name: backend
     type: STATIC
     load_assignment:

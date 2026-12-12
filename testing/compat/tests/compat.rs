@@ -356,6 +356,18 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       "per_try_idle_timeout_after_the_response_started",
       vec![req("/slow-body-per-idle", host)],
     ),
+    (
+      "per_try_timeout_after_the_response_started",
+      vec![req("/slow-body-per-try", host)],
+    ),
+    (
+      "outlier_detection_ejects_after_consecutive_5xx",
+      vec![
+        req("/outlier/always-503", host),
+        req("/outlier/always-503", host).wait(std::time::Duration::from_millis(300)),
+        req("/outlier/after", host),
+      ],
+    ),
     ("no_route_timeout", vec![req("/slow-no-timeout", host)]),
     (
       "timeout_after_response_started",
