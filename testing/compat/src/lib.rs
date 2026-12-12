@@ -35,9 +35,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `/r/...`: for retries, depending on what the path contains, when the request says it is the
 ///   first attempt (`x-envoy-attempt-count: 1`): `fail-first` gets 503, `reset-first` a closed
 ///   connection, `slow-first` its response after a second, `conflict-first` 409, `header-first` 200
-///   with `x-upstream-retry`, `grpc-first` 200 with `grpc-status: 14`, and `1xx-first` 100 then
-///   503. `always-503` always gets 503 with a body. Other attempts get the default response, or
-///   switch protocols if the request asks to upgrade.
+///   with `x-upstream-retry`, `grpc-first` 200 with `grpc-status: 14`, `1xx-first` 100 then 503,
+///   `wait1-first` and `wait0-first` 503 with `retry-after: 1` and `0`, and `waitat-first` 503 with
+///   `x-reset-at` two seconds from now. `always-503` always gets 503 with a body. Other attempts
+///   get the default response, or switch protocols if the request asks to upgrade.
 /// - `/ir/...`: a redirect with `x-copy: copied` and a body, depending on what the path contains:
 ///   `relative` 302 to `/target`, `see-other` 303 and `permanent` 301 to the target, `https` 302 to
 ///   the target over https, `loop` 302 to itself, `noroute` 302 to a host without a route for it,
@@ -132,6 +133,7 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
     }
     if let Some(retry_path) = path.strip_prefix("/r/") {
       let has = |s: &str| retry_path.contains(s);
+      let reset_at;
       let response: &[u8] = if has("always-503") {
         b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 11\r\n\r\nunavailable"
       } else if let Some(upgrade) = upgrade.as_deref().filter(|_| !first_attempt) {
@@ -153,6 +155,20 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         b"HTTP/1.1 200 OK\r\ngrpc-status: 14\r\ncontent-length: 0\r\n\r\n"
       } else if has("1xx-first") {
         b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n"
+      } else if has("wait1-first") {
+        b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-length: 0\r\n\r\n"
+      } else if has("wait0-first") {
+        b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 0\r\ncontent-length: 0\r\n\r\n"
+      } else if has("waitat-first") {
+        let now = std::time::SystemTime::now()
+          .duration_since(std::time::UNIX_EPOCH)
+          .unwrap()
+          .as_secs();
+        reset_at = format!(
+          "HTTP/1.1 503 Service Unavailable\r\nx-reset-at: {}\r\ncontent-length: 0\r\n\r\n",
+          now + 2
+        );
+        reset_at.as_bytes()
       } else {
         b"HTTP/1.1 200 OK\r\nx-backend: 1\r\ncontent-length: 2\r\n\r\nok"
       };
@@ -686,6 +702,79 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route:
         cluster: dead
         retry_policy: {retry_on: connect-failure, num_retries: 1}
+    - match: {prefix: "/r/other-hosts/"}
+      route:
+        cluster: hashed
+        hash_policy: [{header: {header_name: x-user}}]
+        retry_policy:
+          retry_on: 5xx
+          num_retries: 2
+          host_selection_retry_max_attempts: 5
+          retry_host_predicate:
+          - name: envoy.retry_host_predicates.previous_hosts
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
+    - match: {prefix: "/r/same-host/"}
+      route:
+        cluster: hashed
+        hash_policy: [{header: {header_name: x-user}}]
+        retry_policy: {retry_on: 5xx, num_retries: 2}
+    - match: {prefix: "/r/no-canary/"}
+      route:
+        cluster: canaries
+        hash_policy: [{header: {header_name: x-user}}]
+        retry_policy:
+          retry_on: 5xx
+          host_selection_retry_max_attempts: 3
+          retry_host_predicate:
+          - name: envoy.retry_host_predicates.omit_canary_hosts
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.retry.host.omit_canary_hosts.v3.OmitCanaryHostsPredicate
+    - match: {prefix: "/r/rate-limited/"}
+      route:
+        cluster: backend
+        timeout: 0.5s
+        retry_policy:
+          retry_on: 5xx
+          rate_limited_retry_back_off:
+            reset_headers:
+            - {name: X-Reset-At, format: UNIX_TIMESTAMP}
+            - {name: retry-after}
+    - match: {prefix: "/r/rate-limited-max/"}
+      route:
+        cluster: backend
+        timeout: 0.5s
+        retry_policy:
+          retry_on: 5xx
+          rate_limited_retry_back_off:
+            reset_headers: [{name: retry-after}]
+            max_interval: 0.5s
+    - match: {prefix: "/r/refresh/"}
+      route:
+        weighted_clusters:
+          header_name: x-pick
+          clusters: [{name: dead, weight: 1}, {name: backend, weight: 1}]
+        retry_policy: {retry_on: connect-failure, refresh_cluster_on_retry: true}
+    - match: {prefix: "/r/no-refresh/"}
+      route:
+        weighted_clusters:
+          header_name: x-pick
+          clusters: [{name: dead, weight: 1}, {name: backend, weight: 1}]
+        retry_policy: {retry_on: connect-failure}
+    - match: {prefix: "/r/refresh-header/"}
+      route:
+        cluster_header: x-cluster
+        retry_policy: {retry_on: connect-failure, refresh_cluster_on_retry: true}
+      request_headers_to_add:
+      - header: {key: x-cluster, value: backend}
+        append_action: OVERWRITE_IF_EXISTS_OR_ADD
+    - match: {prefix: "/r/refresh-gone/"}
+      route:
+        cluster_header: x-cluster
+        retry_policy: {retry_on: connect-failure, refresh_cluster_on_retry: true}
+      request_headers_to_add:
+      - header: {key: x-cluster, value: gone}
+        append_action: OVERWRITE_IF_EXISTS_OR_ADD
     - match: {prefix: "/r/"}
       route: {cluster: backend}
   - name: hashing
@@ -713,6 +802,12 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route:
         cluster: hashed
         hash_policy: [{connection_properties: {source_ip: true}}]
+    - match: {prefix: "/h/weighted"}
+      route:
+        weighted_clusters:
+          use_hash_policy: true
+          clusters: [{name: backend, weight: 1}, {name: hashed, weight: 1}, {name: hashed_one, weight: 1}]
+        hash_policy: [{header: {header_name: x-user}}]
     - match: {prefix: "/h/query"}
       route:
         cluster: hashed
@@ -738,6 +833,37 @@ const ROUTE_CONFIG: &str = r#"route_config:
         auto_host_rewrite: true
         append_x_forwarded_host: true
         hash_policy: [{header: {header_name: x-user}}]
+  - name: subsets
+    domains: ["subsets.example.com"]
+    routes:
+    - match: {prefix: "/s/v1"}
+      route:
+        cluster: subsets
+        metadata_match: {filter_metadata: {envoy.lb: {version: v1}}}
+    - match: {prefix: "/s/v2"}
+      route:
+        cluster: subsets
+        metadata_match: {filter_metadata: {envoy.lb: {version: v2}}}
+    - match: {prefix: "/s/v3"}
+      route:
+        cluster: subsets
+        metadata_match: {filter_metadata: {envoy.lb: {version: v3}}}
+    - match: {prefix: "/s/other-filter"}
+      route:
+        cluster: subsets
+        metadata_match: {filter_metadata: {other: {version: v1}}}
+    - match: {prefix: "/s/weighted"}
+      route:
+        metadata_match: {filter_metadata: {envoy.lb: {version: v1}}}
+        weighted_clusters:
+          clusters:
+          - name: subsets
+            weight: 1
+            metadata_match: {filter_metadata: {envoy.lb: {version: v2}}}
+    - match: {prefix: "/s/high"}
+      route: {cluster: guarded, priority: HIGH}
+    - match: {prefix: "/s/default"}
+      route: {cluster: guarded}
   - name: mirrors
     domains: ["mirrors.example.com", "mirrors.example.com:8080"]
     request_mirror_policies: [{cluster: backend}]
@@ -1391,6 +1517,48 @@ static_resources:
         - endpoint:
             hostname: gamma
             address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: subsets
+    type: STATIC
+    lb_subset_config:
+      fallback_policy: NO_FALLBACK
+      subset_selectors: [{{keys: [version]}}]
+    load_assignment:
+      cluster_name: subsets
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            hostname: one
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+          metadata: {{filter_metadata: {{envoy.lb: {{version: v1}}}}}}
+        - endpoint:
+            hostname: two
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+          metadata: {{filter_metadata: {{envoy.lb: {{version: v2}}}}}}
+  - name: guarded
+    type: STATIC
+    circuit_breakers:
+      thresholds: [{{priority: HIGH, max_pending_requests: 0}}]
+    load_assignment:
+      cluster_name: guarded
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: canaries
+    type: STATIC
+    lb_policy: RING_HASH
+    common_lb_config: {{consistent_hashing_lb_config: {{use_hostname_for_hashing: true}}}}
+    load_assignment:
+      cluster_name: canaries
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            hostname: stable
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+        - endpoint:
+            hostname: canary
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+          metadata: {{filter_metadata: {{envoy.lb: {{canary: true}}}}}}
   - name: hashed_one
     type: STATIC
     lb_policy: RING_HASH

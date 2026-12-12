@@ -201,10 +201,11 @@ impl HcmFilter {
     id: UpstreamId,
     connection_id: u64,
   ) {
-    if let Some((address, hostname)) = envoy.upstream_host(connection_id) {
+    if let Some(host) = envoy.upstream_host(connection_id) {
       let host = UpstreamHost {
-        address: String::from_utf8_lossy(address.as_slice()).into_owned(),
-        hostname: String::from_utf8_lossy(hostname.as_slice()).into_owned(),
+        address: String::from_utf8_lossy(host.address.as_slice()).into_owned(),
+        hostname: String::from_utf8_lossy(host.hostname.as_slice()).into_owned(),
+        id: host.id,
       };
       self.connection.on_upstream_host(id, host);
     }
@@ -232,8 +233,18 @@ impl HcmFilter {
         Action::UpstreamConnect {
           id,
           cluster,
-          hash_key,
-        } => match envoy.upstream_connect(&cluster, hash_key) {
+          options,
+        } => match envoy.upstream_connect(
+          &cluster,
+          &UpstreamConnectOptions {
+            hash_key: options.hash_key,
+            skipped_host_ids: options.retry.skipped_hosts,
+            skip_canary_hosts: options.retry.skip_canary_hosts,
+            host_selection_retry_count: options.retry.retry_count,
+            metadata_match: options.metadata_match,
+            high_priority: options.high_priority,
+          },
+        ) {
           UpstreamConnectResult::Ready(e) => {
             self.upstreams.push((id, e));
             self.report_upstream_host(envoy, id, e);

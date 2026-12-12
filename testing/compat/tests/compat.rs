@@ -61,6 +61,7 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
   let templates = "Host: templates.example.com\r\n";
   let mirrors = "Host: mirrors.example.com\r\n";
   let hashing = "Host: hashing.example.com\r\n";
+  let subsets = "Host: subsets.example.com\r\n";
   vec![
     ("vhost_exact", vec![req("/", "Host: other.example.com\r\n")]),
     (
@@ -304,6 +305,12 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     ("upstream_103_swallowed", vec![get("/early-hints")]),
     ("upstream_reset_after_1xx", vec![get("/1xx-reset")]),
     (
+      "weighted_clusters_by_hash",
+      (1 ..= 6)
+        .map(|u| req("/h/weighted", &format!("{hashing}x-user: user{u}\r\n")))
+        .collect(),
+    ),
+    (
       "hash_header",
       vec![
         req("/h/header", &format!("{hashing}x-user: user1-7\r\n")),
@@ -478,6 +485,179 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       ],
     ),
     ("retry_connect_failure", vec![req("/r/dead/", retries)]),
+    (
+      "metadata_match",
+      vec![
+        req("/s/v1", subsets),
+        req("/s/v2", subsets),
+        req("/s/v1", subsets),
+      ],
+    ),
+    ("metadata_match_without_hosts", vec![req("/s/v3", subsets)]),
+    (
+      "metadata_match_of_another_filter",
+      vec![req("/s/other-filter", subsets)],
+    ),
+    (
+      "metadata_match_of_a_weighted_cluster",
+      vec![req("/s/weighted", subsets)],
+    ),
+    ("route_priority_high", vec![req("/s/high", subsets)]),
+    ("route_priority_default", vec![req("/s/default", subsets)]),
+    (
+      "retry_other_hosts",
+      vec![
+        req(
+          "/r/other-hosts/always-503",
+          &format!("{retries}x-user: u1\r\n"),
+        ),
+        req(
+          "/r/other-hosts/always-503",
+          &format!("{retries}x-user: u2\r\n"),
+        ),
+        req(
+          "/r/other-hosts/always-503",
+          &format!("{retries}x-user: u3\r\n"),
+        ),
+        req(
+          "/r/other-hosts/always-503",
+          &format!("{retries}x-user: u4\r\n"),
+        ),
+        req(
+          "/r/other-hosts/always-503",
+          &format!("{retries}x-user: u5\r\n"),
+        ),
+        req(
+          "/r/other-hosts/always-503",
+          &format!("{retries}x-user: u6\r\n"),
+        ),
+      ],
+    ),
+    (
+      "retry_other_hosts_once",
+      vec![
+        req(
+          "/r/other-hosts/fail-first",
+          &format!("{retries}x-user: u1\r\n"),
+        ),
+        req(
+          "/r/other-hosts/fail-first",
+          &format!("{retries}x-user: u2\r\n"),
+        ),
+        req(
+          "/r/other-hosts/fail-first",
+          &format!("{retries}x-user: u3\r\n"),
+        ),
+        req(
+          "/r/other-hosts/fail-first",
+          &format!("{retries}x-user: u4\r\n"),
+        ),
+        req(
+          "/r/other-hosts/fail-first",
+          &format!("{retries}x-user: u5\r\n"),
+        ),
+        req(
+          "/r/other-hosts/fail-first",
+          &format!("{retries}x-user: u6\r\n"),
+        ),
+      ],
+    ),
+    (
+      "retry_same_host",
+      vec![
+        req(
+          "/r/same-host/always-503",
+          &format!("{retries}x-user: u1\r\n"),
+        ),
+        req(
+          "/r/same-host/always-503",
+          &format!("{retries}x-user: u2\r\n"),
+        ),
+        req(
+          "/r/same-host/always-503",
+          &format!("{retries}x-user: u3\r\n"),
+        ),
+        req(
+          "/r/same-host/always-503",
+          &format!("{retries}x-user: u4\r\n"),
+        ),
+        req(
+          "/r/same-host/always-503",
+          &format!("{retries}x-user: u5\r\n"),
+        ),
+        req(
+          "/r/same-host/always-503",
+          &format!("{retries}x-user: u6\r\n"),
+        ),
+      ],
+    ),
+    (
+      "retry_no_canary",
+      vec![
+        req(
+          "/r/no-canary/fail-first",
+          &format!("{retries}x-user: u1\r\n"),
+        ),
+        req(
+          "/r/no-canary/fail-first",
+          &format!("{retries}x-user: u2\r\n"),
+        ),
+        req(
+          "/r/no-canary/fail-first",
+          &format!("{retries}x-user: u3\r\n"),
+        ),
+        req(
+          "/r/no-canary/fail-first",
+          &format!("{retries}x-user: u4\r\n"),
+        ),
+        req(
+          "/r/no-canary/fail-first",
+          &format!("{retries}x-user: u5\r\n"),
+        ),
+        req(
+          "/r/no-canary/fail-first",
+          &format!("{retries}x-user: u6\r\n"),
+        ),
+      ],
+    ),
+    (
+      "retry_rate_limited",
+      vec![req("/r/rate-limited/wait1-first", retries)],
+    ),
+    (
+      "retry_rate_limited_until",
+      vec![req("/r/rate-limited/waitat-first", retries)],
+    ),
+    (
+      "retry_rate_limited_no_wait",
+      vec![req("/r/rate-limited/wait0-first", retries)],
+    ),
+    (
+      "retry_rate_limited_over_max",
+      vec![req("/r/rate-limited-max/wait1-first", retries)],
+    ),
+    (
+      "retry_refresh_cluster",
+      vec![req("/r/refresh/x", &format!("{retries}x-pick: 0\r\n"))],
+    ),
+    (
+      "retry_no_refresh_cluster",
+      vec![req("/r/no-refresh/x", &format!("{retries}x-pick: 0\r\n"))],
+    ),
+    (
+      "retry_refresh_cluster_header",
+      vec![req(
+        "/r/refresh-header/x",
+        &format!("{retries}x-cluster: dead\r\n"),
+      )],
+    ),
+    (
+      "retry_refresh_to_a_missing_cluster",
+      vec![req(
+        "/r/refresh-gone/x",
+        &format!("{retries}x-cluster: dead\r\n"),
+      )],
+    ),
     ("mirror", vec![req("/m/", mirrors)]),
     (
       "mirror_with_body",

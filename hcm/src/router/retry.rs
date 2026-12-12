@@ -3,6 +3,8 @@
 use super::matcher::HeaderMatcher;
 use super::millis;
 use crate::headers::HeaderMap;
+use envoy_types::pb::envoy::config::route::v3::retry_policy::retry_host_predicate::ConfigType;
+use envoy_types::pb::envoy::config::route::v3::retry_policy::ResetHeaderFormat;
 use envoy_types::pb::envoy::config::route::v3::{
   HeaderMatcher as HeaderMatcherProto,
   RetryPolicy as RetryPolicyProto,
@@ -106,7 +108,19 @@ pub struct RetryPolicy {
   retriable_request_headers: Vec<HeaderMatcher>,
   base_interval_ms: Option<u64>,
   max_interval_ms: Option<u64>,
+  skip_previous_hosts: bool,
+  skip_canary_hosts: bool,
+  host_selection_max_attempts: u32,
+  reset_headers: Vec<ResetHeader>,
+  reset_max_interval_ms: u64,
+  refresh_cluster: bool,
 }
+
+/// A `rate_limited_retry_back_off` reset header: its lower-cased name, and whether it is a Unix
+/// timestamp rather than seconds.
+type ResetHeader = (Vec<u8>, bool);
+
+const RESET_MAX_INTERVAL_MS: u64 = 300_000;
 
 impl Default for RetryPolicy {
   /// `RetryPolicyImpl::DefaultRetryPolicy`, for requests that ask for retries with headers only.
@@ -119,6 +133,12 @@ impl Default for RetryPolicy {
       retriable_request_headers: Vec::new(),
       base_interval_ms: None,
       max_interval_ms: None,
+      skip_previous_hosts: false,
+      skip_canary_hosts: false,
+      host_selection_max_attempts: 1,
+      reset_headers: Vec::new(),
+      reset_max_interval_ms: RESET_MAX_INTERVAL_MS,
+      refresh_cluster: false,
     }
   }
 }
@@ -144,6 +164,44 @@ impl RetryPolicy {
         max_interval_ms = Some(max);
       }
     }
+    let (mut skip_previous_hosts, mut skip_canary_hosts) = (false, false);
+    for predicate in &p.retry_host_predicate {
+      let type_name = match &predicate.config_type {
+        Some(ConfigType::TypedConfig(any)) => crate::any::extension_type(any),
+        _ => String::new(),
+      };
+      match type_name.as_str() {
+        "envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate" => {
+          skip_previous_hosts = true
+        },
+        "envoy.extensions.retry.host.omit_canary_hosts.v3.OmitCanaryHostsPredicate" => {
+          skip_canary_hosts = true
+        },
+        "envoy.extensions.retry.host.omit_host_metadata.v3.OmitHostMetadataConfig" => {},
+        _ => {
+          return Err(format!(
+            "Didn't find a registered implementation for '{}' with type URL: '{type_name}'",
+            predicate.name
+          ))
+        },
+      }
+    }
+    let (mut reset_headers, mut reset_max_interval_ms) = (Vec::new(), RESET_MAX_INTERVAL_MS);
+    if let Some(r) = &p.rate_limited_retry_back_off {
+      reset_headers = r
+        .reset_headers
+        .iter()
+        .map(|h| {
+          (
+            h.name.to_ascii_lowercase().into_bytes(),
+            h.format == ResetHeaderFormat::UnixTimestamp as i32,
+          )
+        })
+        .collect();
+      if let Some(max) = &r.max_interval {
+        reset_max_interval_ms = millis(max).max(1);
+      }
+    }
     let retry_on = p.retry_on.as_bytes();
     Ok(Self {
       retry_on: parse_retry_on(retry_on).0 | parse_retry_grpc_on(retry_on).0,
@@ -153,6 +211,15 @@ impl RetryPolicy {
       retriable_request_headers: matchers(&p.retriable_request_headers)?,
       base_interval_ms,
       max_interval_ms,
+      skip_previous_hosts,
+      skip_canary_hosts,
+      host_selection_max_attempts: match p.host_selection_retry_max_attempts {
+        0 => 1,
+        n => n as u32,
+      },
+      reset_headers,
+      reset_max_interval_ms,
+      refresh_cluster: p.refresh_cluster_on_retry,
     })
   }
 }
@@ -190,6 +257,34 @@ pub struct RetryState {
   retriable_headers: Vec<HeaderMatcher>,
   max_interval_ms: u64,
   next_interval_ms: u64,
+  skip_previous_hosts: bool,
+  skip_canary_hosts: bool,
+  host_selection_max_attempts: u32,
+  attempted_hosts: Vec<u64>,
+  reset_headers: Vec<ResetHeader>,
+  reset_max_interval_ms: u64,
+  refresh_cluster: bool,
+}
+
+/// How a retry's load balancer picks the host, as the router's load balancer context does on
+/// retries. The default is the first try's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryHostSelection {
+  /// The hosts to pick another host instead of.
+  pub skipped_hosts: Vec<u64>,
+  pub skip_canary_hosts: bool,
+  /// How many more times the load balancer may pick a host after picking one to skip.
+  pub retry_count: u32,
+}
+
+impl Default for RetryHostSelection {
+  fn default() -> Self {
+    Self {
+      skipped_hosts: Vec::new(),
+      skip_canary_hosts: false,
+      retry_count: 1,
+    }
+  }
 }
 
 impl RetryState {
@@ -250,7 +345,35 @@ impl RetryState {
       retriable_headers,
       max_interval_ms: policy.max_interval_ms.unwrap_or(base * 10),
       next_interval_ms: base,
+      skip_previous_hosts: policy.skip_previous_hosts,
+      skip_canary_hosts: policy.skip_canary_hosts,
+      host_selection_max_attempts: policy.host_selection_max_attempts,
+      attempted_hosts: Vec::new(),
+      reset_headers: policy.reset_headers.clone(),
+      reset_max_interval_ms: policy.reset_max_interval_ms,
+      refresh_cluster: policy.refresh_cluster,
     })
+  }
+
+  /// A try went to `host`, `onHostAttempted`.
+  pub fn on_host_attempted(&mut self, host: u64) {
+    if self.skip_previous_hosts {
+      self.attempted_hosts.push(host);
+    }
+  }
+
+  /// How a retry picks its host: `shouldSelectAnotherHost` and `hostSelectionMaxAttempts`.
+  pub fn host_selection(&self) -> RetryHostSelection {
+    RetryHostSelection {
+      skipped_hosts: self.attempted_hosts.clone(),
+      skip_canary_hosts: self.skip_canary_hosts,
+      retry_count: self.host_selection_max_attempts,
+    }
+  }
+
+  /// Whether a retry picks the route's cluster again, `refreshClusterOnRetry`.
+  pub fn refresh_cluster(&self) -> bool {
+    self.refresh_cluster
   }
 
   /// Whether the request may be retried at all, `RetryState::enabled`.
@@ -316,6 +439,45 @@ impl RetryState {
 
   /// `shouldRetry`: spends a retry if the request would be retried. `random` jitters the backoff.
   pub fn should_retry(&mut self, would_retry: bool, random: u64) -> RetryStatus {
+    self.spend_retry(would_retry, None, random)
+  }
+
+  /// `shouldRetryHeaders`: like `should_retry`, but a reset header of the response, if any, sets
+  /// the backoff. `now_secs` gives the system time.
+  pub fn should_retry_headers(
+    &mut self,
+    response: &HeaderMap,
+    now_secs: impl FnOnce() -> u64,
+    random: u64,
+  ) -> RetryStatus {
+    let would_retry = self.would_retry_headers(response);
+    let reset_ms = if would_retry && !self.reset_headers.is_empty() {
+      self
+        .reset_interval_ms(response, now_secs())
+        .filter(|ms| *ms > 1)
+    } else {
+      None
+    };
+    self.spend_retry(would_retry, reset_ms, random)
+  }
+
+  /// `parseResetInterval`: the first reset header's interval that is at most the maximum.
+  fn reset_interval_ms(&self, response: &HeaderMap, now_secs: u64) -> Option<u64> {
+    self
+      .reset_headers
+      .iter()
+      .find_map(|(name, unix_timestamp)| {
+        let secs = simple_atoi::<u64>(response.get(name)?)?;
+        let secs = if *unix_timestamp {
+          secs.checked_sub(now_secs)?
+        } else {
+          secs
+        };
+        Some(secs.saturating_mul(1000)).filter(|ms| *ms <= self.reset_max_interval_ms)
+      })
+  }
+
+  fn spend_retry(&mut self, would_retry: bool, reset_ms: Option<u64>, random: u64) -> RetryStatus {
     if !would_retry {
       return RetryStatus::No;
     }
@@ -323,9 +485,12 @@ impl RetryState {
       return RetryStatus::LimitExceeded;
     }
     self.retries_remaining -= 1;
-    RetryStatus::Yes {
-      backoff_ms: self.next_backoff_ms(random),
-    }
+    let backoff_ms = match reset_ms {
+      // `JitteredLowerBoundBackOffStrategy`: from the interval up to 1.5 times it.
+      Some(min) => random % (min >> 1) + min,
+      None => self.next_backoff_ms(random),
+    };
+    RetryStatus::Yes { backoff_ms }
   }
 
   /// `JitteredExponentialBackOffStrategy::nextBackOffMs`.
@@ -345,8 +510,13 @@ mod tests {
   use super::*;
   use crate::with;
   use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecifier;
-  use envoy_types::pb::envoy::config::route::v3::retry_policy::RetryBackOff;
-  use envoy_types::pb::google::protobuf::{Duration, UInt32Value};
+  use envoy_types::pb::envoy::config::route::v3::retry_policy::{
+    RateLimitedRetryBackOff,
+    ResetHeader as ResetHeaderProto,
+    RetryBackOff,
+    RetryHostPredicate,
+  };
+  use envoy_types::pb::google::protobuf::{Any, Duration, UInt32Value};
 
   fn ms(millis: i32) -> Option<Duration> {
     Some(with(|d: &mut Duration| d.nanos = millis * 1_000_000))
@@ -589,6 +759,100 @@ mod tests {
     assert_eq!(s.should_retry(false, 0), RetryStatus::No);
   }
 
+  fn rate_limited(max_interval: Option<Duration>) -> RetryState {
+    let p = RetryPolicy::new(&with(|p: &mut RetryPolicyProto| {
+      p.retry_on = "5xx".to_string();
+      p.num_retries = Some(with(|n: &mut UInt32Value| n.value = 10));
+      p.rate_limited_retry_back_off = Some(with(|r: &mut RateLimitedRetryBackOff| {
+        r.reset_headers = vec![
+          with(|h: &mut ResetHeaderProto| {
+            h.name = "X-Reset-At".to_string();
+            h.format = ResetHeaderFormat::UnixTimestamp as i32;
+          }),
+          with(|h: &mut ResetHeaderProto| h.name = "retry-after".to_string()),
+        ];
+        r.max_interval = max_interval;
+      }));
+    }))
+    .unwrap();
+    RetryState::new(&p, &HeaderMap::new()).unwrap()
+  }
+
+  fn retry_with(s: &mut RetryState, code: &str, h: &[(&str, &str)], random: u64) -> RetryStatus {
+    let mut response = headers(h);
+    response.add(b":status", code.as_bytes());
+    s.should_retry_headers(&response, || 1000, random)
+  }
+
+  #[test]
+  fn reset_headers_set_the_backoff() {
+    let mut s = rate_limited(None);
+    let yes = |backoff_ms| RetryStatus::Yes { backoff_ms };
+    // From the interval up to 1.5 times it.
+    assert_eq!(
+      retry_with(&mut s, "503", &[("retry-after", "2")], 0),
+      yes(2000)
+    );
+    assert_eq!(
+      retry_with(&mut s, "503", &[("retry-after", "2")], 1999),
+      yes(2999)
+    );
+    assert_eq!(
+      retry_with(&mut s, "503", &[("retry-after", "2")], 1000),
+      yes(2000)
+    );
+    // The first header that gives an interval.
+    let at = |t| [("x-reset-at", t), ("retry-after", "2")];
+    assert_eq!(retry_with(&mut s, "503", &at("1003"), 0), yes(3000));
+    assert_eq!(retry_with(&mut s, "503", &at("999"), 0), yes(2000));
+    assert_eq!(retry_with(&mut s, "503", &at("soon"), 0), yes(2000));
+    // Without one, or over the maximum, or of at most 1ms, the exponential backoff, which the
+    // reset headers did not advance.
+    assert_eq!(retry_with(&mut s, "503", &[], 30), yes(5));
+    assert_eq!(
+      retry_with(&mut s, "503", &[("retry-after", "301")], 30),
+      yes(30)
+    );
+    assert_eq!(
+      retry_with(&mut s, "503", &[("retry-after", "0")], 130),
+      yes(30)
+    );
+    assert_eq!(retry_with(&mut s, "503", &at("1000")[.. 1], 230), yes(30));
+    assert_eq!(
+      retry_with(&mut s, "503", &[("retry-after", "2")], 0),
+      RetryStatus::LimitExceeded
+    );
+  }
+
+  #[test]
+  fn reset_headers_need_a_retry() {
+    let mut s = rate_limited(None);
+    let response = headers(&[(":status", "200"), ("retry-after", "2")]);
+    assert_eq!(
+      s.should_retry_headers(&response, || unreachable!(), 0),
+      RetryStatus::No
+    );
+    let mut s = state("5xx", &[]);
+    let response = headers(&[(":status", "503"), ("retry-after", "2")]);
+    assert_eq!(
+      s.should_retry_headers(&response, || unreachable!(), 30),
+      RetryStatus::Yes { backoff_ms: 5 }
+    );
+  }
+
+  #[test]
+  fn reset_intervals_have_a_maximum() {
+    let mut s = rate_limited(Some(with(|d: &mut Duration| d.seconds = 1)));
+    assert_eq!(
+      retry_with(&mut s, "503", &[("retry-after", "1")], 700),
+      RetryStatus::Yes { backoff_ms: 1200 }
+    );
+    assert_eq!(
+      retry_with(&mut s, "503", &[("retry-after", "2")], 30),
+      RetryStatus::Yes { backoff_ms: 5 }
+    );
+  }
+
   #[test]
   fn backoff_is_capped() {
     let p = RetryPolicy::new(&with(|p: &mut RetryPolicyProto| {
@@ -639,6 +903,103 @@ mod tests {
     assert_eq!(p.max_interval_ms, Some(10));
     let s = RetryState::new(&policy("5xx"), &headers(&[])).unwrap();
     assert_eq!((s.next_interval_ms, s.max_interval_ms), (25, 250));
+  }
+
+  fn any(type_url: &str, value: Vec<u8>) -> Any {
+    with(|a: &mut Any| {
+      a.type_url = type_url.to_string();
+      a.value = value;
+    })
+  }
+
+  fn predicate(type_url: &str) -> RetryHostPredicate {
+    with(|c: &mut RetryHostPredicate| {
+      c.name = "p".to_string();
+      c.config_type = Some(ConfigType::TypedConfig(any(type_url, Vec::new())));
+    })
+  }
+
+  fn with_predicates(predicates: &[&str], max_attempts: i64) -> Result<RetryPolicy, String> {
+    RetryPolicy::new(&with(|p: &mut RetryPolicyProto| {
+      p.retry_on = "5xx".to_string();
+      p.retry_host_predicate = predicates.iter().map(|t| predicate(t)).collect();
+      p.host_selection_retry_max_attempts = max_attempts;
+    }))
+  }
+
+  const PREVIOUS_HOSTS: &str =
+    "type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate";
+  const OMIT_CANARY_HOSTS: &str =
+    "type.googleapis.com/envoy.extensions.retry.host.omit_canary_hosts.v3.OmitCanaryHostsPredicate";
+  const OMIT_HOST_METADATA: &str =
+    "type.googleapis.com/envoy.extensions.retry.host.omit_host_metadata.v3.OmitHostMetadataConfig";
+
+  #[test]
+  fn retries_skip_the_hosts_the_predicates_name() {
+    let mut s = RetryState::new(
+      &with_predicates(&[PREVIOUS_HOSTS], 3).unwrap(),
+      &headers(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+      s.host_selection(),
+      RetryHostSelection {
+        retry_count: 3,
+        ..Default::default()
+      }
+    );
+    s.on_host_attempted(7);
+    s.on_host_attempted(9);
+    assert_eq!(s.host_selection().skipped_hosts, [7, 9]);
+
+    let p = with_predicates(&[OMIT_CANARY_HOSTS, OMIT_HOST_METADATA], 0).unwrap();
+    let mut s = RetryState::new(&p, &headers(&[])).unwrap();
+    s.on_host_attempted(7);
+    assert_eq!(
+      s.host_selection(),
+      RetryHostSelection {
+        skipped_hosts: vec![],
+        skip_canary_hosts: true,
+        retry_count: 1,
+      }
+    );
+  }
+
+  #[test]
+  fn predicates_in_typed_structs_count() {
+    let typed_struct = any(
+      "type.googleapis.com/xds.type.v3.TypedStruct",
+      [
+        &[10, PREVIOUS_HOSTS.len() as u8][..],
+        PREVIOUS_HOSTS.as_bytes(),
+      ]
+      .concat(),
+    );
+    let p = RetryPolicy::new(&with(|p: &mut RetryPolicyProto| {
+      p.retry_host_predicate = vec![with(|c: &mut RetryHostPredicate| {
+        c.config_type = Some(ConfigType::TypedConfig(typed_struct.clone()))
+      })];
+    }))
+    .unwrap();
+    assert!(p.skip_previous_hosts);
+  }
+
+  #[test]
+  fn unknown_predicates_are_errors() {
+    assert_eq!(
+      with_predicates(&["type.googleapis.com/google.protobuf.Empty"], 0).unwrap_err(),
+      "Didn't find a registered implementation for 'p' with type URL: 'google.protobuf.Empty'"
+    );
+    let p = with(|p: &mut RetryPolicyProto| {
+      p.retry_host_predicate = vec![with(|c: &mut RetryHostPredicate| {
+        c.name = "envoy.retry_host_predicates.previous_hosts".to_string()
+      })];
+    });
+    assert_eq!(
+      RetryPolicy::new(&p).unwrap_err(),
+      "Didn't find a registered implementation for 'envoy.retry_host_predicates.previous_hosts' \
+       with type URL: ''"
+    );
   }
 
   #[test]

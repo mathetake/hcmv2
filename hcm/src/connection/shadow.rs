@@ -2,7 +2,7 @@
 //! connection, as `ShadowWriterImpl` sends it through the cluster's async client, and its response
 //! is read and dropped.
 
-use super::{Action, Connection, Timer, UpstreamId};
+use super::{Action, ConnectOptions, Connection, Timer, UpstreamId};
 use crate::codec::http1::{ClientEvent, Http1Client};
 use crate::headers::HeaderMap;
 
@@ -52,7 +52,7 @@ impl Connection {
       self.actions.push(Action::UpstreamConnect {
         id,
         cluster,
-        hash_key: None,
+        options: ConnectOptions::default(),
       });
       self.shadows.push(Shadow {
         id,

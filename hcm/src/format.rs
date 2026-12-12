@@ -56,6 +56,8 @@ pub struct UpstreamHost {
   /// The address as Envoy formats it, such as `10.0.0.1:80`.
   pub address: String,
   pub hostname: String,
+  /// Identifies the host among the hosts that exist.
+  pub id: u64,
 }
 
 impl UpstreamHost {
@@ -1333,6 +1335,7 @@ mod tests {
     let host = UpstreamHost {
       address: "10.0.0.1:80".to_string(),
       hostname: "backend:8080".to_string(),
+      id: 0,
     };
     let picked = StreamInfo {
       upstream_host: Some(&host),
@@ -1356,6 +1359,7 @@ mod tests {
     let pipe = UpstreamHost {
       address: "/tmp/sock".to_string(),
       hostname: String::new(),
+      id: 0,
     };
     let piped = StreamInfo {
       upstream_host: Some(&pipe),

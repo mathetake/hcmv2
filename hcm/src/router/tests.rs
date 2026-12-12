@@ -815,6 +815,14 @@ fn weighted_and_header_clusters() {
     "a",
     "an unparsable value falls back to the random value"
   );
+  h.set(b"x-pick", b" +35 ");
+  assert_eq!(cluster(&t, &h, 5), "c", "absl::SimpleAtoi");
+  h.add(b"x-pick", b"35");
+  assert_eq!(
+    cluster(&t, &h, 5),
+    "a",
+    "a header of more than one value falls back to the random value"
+  );
 
   let t = one_route(route(
     prefix("/"),
@@ -826,6 +834,135 @@ fn weighted_and_header_clusters() {
   h.add(b"x-cluster", b"picked");
   assert_eq!(cluster(&t, &h, 0), "picked");
   assert_eq!(cluster(&t, &req("a", "/"), 0), "");
+}
+
+#[test]
+fn weighted_clusters_may_be_picked_with_the_hash_policy() {
+  use envoy_types::pb::envoy::config::route::v3::route_action::hash_policy::{
+    ConnectionProperties,
+    Cookie,
+    Header,
+    PolicySpecifier,
+  };
+  use envoy_types::pb::envoy::config::route::v3::route_action::HashPolicy;
+  let t = |policy: Option<PolicySpecifier>, use_hash_policy: bool| {
+    one_route(route(
+      prefix("/"),
+      Action::Route(with(|a: &mut RouteAction| {
+        a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(with(
+          |w: &mut WeightedClusterProto| {
+            w.clusters = ["a", "b", "c"]
+              .iter()
+              .map(|n| {
+                with(|c: &mut ClusterWeight| {
+                  c.name = n.to_string();
+                  c.weight = Some(with(|v: &mut UInt32Value| v.value = 1));
+                })
+              })
+              .collect();
+            w.random_value_specifier = Some(RandomValueSpecifier::UseHashPolicy(with(
+              |v: &mut BoolValue| v.value = use_hash_policy,
+            )));
+          },
+        )));
+        a.hash_policy = policy
+          .into_iter()
+          .map(|p| with(|h: &mut HashPolicy| h.policy_specifier = Some(p.clone())))
+          .collect();
+      })),
+    ))
+  };
+  let cluster = |t: &RouteTable, h: &HeaderMap, random, connection| {
+    t.route_on(h, random, connection).unwrap().cluster.unwrap()
+  };
+  let by_hash = |key: &[u8]| ["a", "b", "c"][(hash::xxh64(key, 0) % 3) as usize];
+  let user = PolicySpecifier::Header(with(|h: &mut Header| h.header_name = "x-user".into()));
+  let mut h = req("a", "/");
+  h.add(b"x-user", b"u1");
+  let none = ConnectionMatch::default();
+  let hashed = t(Some(user.clone()), true);
+  for random in 0 .. 3 {
+    assert_eq!(cluster(&hashed, &h, random, none), by_hash(b"u1"));
+  }
+  assert_eq!(cluster(&hashed, &req("a", "/"), 1, none), "b");
+  assert_eq!(cluster(&t(Some(user), false), &h, 1, none), "b");
+  assert_eq!(cluster(&t(None, true), &h, 1, none), "b");
+
+  let source_ip =
+    PolicySpecifier::ConnectionProperties(with(|c: &mut ConnectionProperties| c.source_ip = true));
+  let remote = ConnectionMatch {
+    remote: Some("10.0.0.7:1234".parse().unwrap()),
+    ..Default::default()
+  };
+  assert_eq!(
+    cluster(&t(Some(source_ip), true), &h, 1, remote),
+    by_hash(b"10.0.0.7")
+  );
+
+  // Picking a cluster generates no cookie.
+  let cookie = PolicySpecifier::Cookie(with(|c: &mut Cookie| {
+    c.name = "sticky".into();
+    c.ttl = Some(Default::default());
+  }));
+  let remote = ConnectionMatch {
+    remote: Some("10.0.0.7:1234".parse().unwrap()),
+    ..Default::default()
+  };
+  assert_eq!(cluster(&t(Some(cookie.clone()), true), &h, 1, remote), "b");
+  h.add(b"cookie", b"sticky=v");
+  assert_eq!(
+    cluster(&t(Some(cookie), true), &h, 1, remote),
+    by_hash(b"v")
+  );
+}
+
+#[test]
+fn retries_pick_the_clusters_they_have_not_tried() {
+  let t = one_route(route(
+    prefix("/"),
+    Action::Route(with(|a: &mut RouteAction| {
+      a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(with(
+        |w: &mut WeightedClusterProto| {
+          w.clusters = ["a", "b", "c"]
+            .iter()
+            .map(|n| {
+              with(|c: &mut ClusterWeight| {
+                c.name = n.to_string();
+                c.weight = Some(with(|v: &mut UInt32Value| v.value = 1));
+              })
+            })
+            .collect();
+        },
+      )));
+    })),
+  ));
+  let h = req("a", "/");
+  let mut s = t.route(&h, 0).unwrap();
+  let mut tried = Vec::new();
+  let mut picks = vec![s.cluster().unwrap().to_string()];
+  for _ in 0 .. 4 {
+    t.refresh_cluster(&mut s, &h, 0, Default::default(), &mut tried);
+    picks.push(s.cluster().unwrap().to_string());
+  }
+  assert_eq!(picks, ["a", "b", "c", "a", "b"]);
+
+  let t = one_route(route(
+    prefix("/"),
+    Action::Route(with(|a: &mut RouteAction| {
+      a.cluster_specifier = Some(ClusterSpecifier::ClusterHeader("x-cluster".to_string()));
+    })),
+  ));
+  let mut h = req("a", "/");
+  h.add(b"x-cluster", b"first");
+  let mut s = t.route(&h, 0).unwrap();
+  h.set(b"x-cluster", b"second");
+  t.refresh_cluster(&mut s, &h, 0, Default::default(), &mut Vec::new());
+  assert_eq!(s.cluster(), Some("second"));
+
+  let t = one_route(route(prefix("/"), to("fixed")));
+  let mut s = t.route(&h, 0).unwrap();
+  t.refresh_cluster(&mut s, &h, 0, Default::default(), &mut Vec::new());
+  assert_eq!(s.cluster(), Some("fixed"));
 }
 
 #[test]
@@ -1812,6 +1949,7 @@ fn tls_context_matches() {
   assert!(t.route(&h, 0).is_none());
   let mtls = ConnectionMatch {
     peer_certificate_presented: true,
+    ..Default::default()
   };
   assert_eq!(
     t.route_on(&h, 0, mtls).unwrap().cluster.as_deref(),
@@ -2842,4 +2980,103 @@ fn routes_enable_and_disable_upgrades() {
     table(vec![connect]).err().unwrap(),
     "virtual host 'vh': route '': Non-CONNECT upgrade type websocket has ConnectConfig"
   );
+}
+
+fn lb_struct(pairs: &[(&str, &str)]) -> Struct {
+  with(|s: &mut Struct| {
+    for (k, v) in pairs {
+      s.fields.insert(
+        k.to_string(),
+        with(|value: &mut envoy_types::pb::google::protobuf::Value| {
+          value.kind = Some(envoy_types::pb::google::protobuf::value::Kind::StringValue(
+            v.to_string(),
+          ))
+        }),
+      );
+    }
+  })
+}
+
+fn lb_metadata_of(filter: &str, pairs: &[(&str, &str)]) -> Option<Metadata> {
+  Some(with(|m: &mut Metadata| {
+    m.filter_metadata
+      .insert(filter.to_string(), lb_struct(pairs));
+  }))
+}
+
+#[test]
+fn metadata_match_merges_weighted_clusters_over_the_route() {
+  let weighted = |name: &str, metadata: Option<Metadata>| {
+    with(|c: &mut ClusterWeight| {
+      c.name = name.to_string();
+      c.weight = Some(with(|w: &mut UInt32Value| w.value = 1));
+      c.metadata_match = metadata;
+    })
+  };
+  let t = one_route(route(
+    prefix("/"),
+    forward(|a| {
+      a.metadata_match = lb_metadata_of("envoy.lb", &[("version", "v1"), ("stage", "prod")]);
+      a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(with(
+        |w: &mut WeightedClusterProto| {
+          w.clusters = vec![
+            weighted(
+              "a",
+              lb_metadata_of("envoy.lb", &[("version", "v2"), ("zone", "z")]),
+            ),
+            weighted("b", None),
+            weighted("c", lb_metadata_of("other", &[("version", "v3")])),
+          ];
+        },
+      )));
+    }),
+  ));
+  let matched = |random: u64| {
+    let s = t.route(&req("a", "/"), random).unwrap();
+    t.metadata_match(&s).map(|m| {
+      let mut fields: Vec<_> = Struct::decode(m)
+        .unwrap()
+        .fields
+        .into_iter()
+        .map(|(k, v)| match v.kind {
+          Some(envoy_types::pb::google::protobuf::value::Kind::StringValue(v)) => {
+            format!("{k}={v}")
+          },
+          _ => k,
+        })
+        .collect();
+      fields.sort();
+      fields
+    })
+  };
+  assert_eq!(
+    matched(0),
+    Some(vec![
+      "stage=prod".to_string(),
+      "version=v2".to_string(),
+      "zone=z".to_string()
+    ])
+  );
+  let route_only = Some(vec!["stage=prod".to_string(), "version=v1".to_string()]);
+  assert_eq!(matched(1), route_only);
+  assert_eq!(matched(2), route_only, "only envoy.lb counts");
+
+  let t = one_route(route(
+    prefix("/"),
+    forward(|a| a.metadata_match = lb_metadata_of("other", &[("version", "v1")])),
+  ));
+  let s = t.route(&req("a", "/"), 0).unwrap();
+  assert_eq!(t.metadata_match(&s), None);
+  assert!(!t.high_priority(&s));
+
+  let t = one_route(route(
+    prefix("/"),
+    forward(|a| {
+      a.metadata_match = lb_metadata_of("envoy.lb", &[]);
+      a.priority = RoutingPriority::High as i32;
+    }),
+  ));
+  let s = t.route(&req("a", "/"), 0).unwrap();
+  assert_eq!(t.metadata_match(&s), Some(&[][..]), "empty, but there");
+  assert!(t.high_priority(&s));
 }

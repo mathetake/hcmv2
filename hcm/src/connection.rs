@@ -29,6 +29,7 @@ use crate::router::{
   ConnectionMatch,
   Decision,
   ResetReason,
+  RetryHostSelection,
   RetryState,
   RetryStatus,
   RouteTable,
@@ -159,15 +160,29 @@ pub struct ConfiguredFilter {
 /// Identifies an attempt to get an upstream connection, and the connection it gets.
 pub type UpstreamId = u64;
 
+/// How an upstream connection is had: how the load balancer picks the host, as the router's load
+/// balancer context does, and from which connection pool.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectOptions {
+  /// The hash key for load balancers that hash.
+  pub hash_key: Option<u64>,
+  /// The hosts of a retry's earlier tries to skip, and whether to skip canary hosts.
+  pub retry: RetryHostSelection,
+  /// The serialized `envoy.lb` metadata the subset load balancer matches hosts with.
+  pub metadata_match: Option<Vec<u8>>,
+  /// Whether to use the high priority connection pools.
+  pub high_priority: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-  /// Get a connection to a host of the cluster, picked with the hash key by load balancers that
-  /// hash. Report the host with [`Connection::on_upstream_host`], and the outcome with
-  /// [`Connection::on_upstream_ready`] or [`Connection::on_upstream_failure`].
+  /// Get a connection to a host of the cluster. Report the host with
+  /// [`Connection::on_upstream_host`], and the outcome with [`Connection::on_upstream_ready`],
+  /// [`Connection::on_upstream_pending`] or [`Connection::on_upstream_failure`].
   UpstreamConnect {
     id: UpstreamId,
     cluster: String,
-    hash_key: Option<u64>,
+    options: ConnectOptions,
   },
   /// Bytes for the ready upstream connection.
   Upstream { id: UpstreamId, bytes: Vec<u8> },
@@ -253,6 +268,12 @@ struct ActiveStream {
   upstream_response_done: bool,
   /// The route and cluster the router forwarded the request with.
   forwarded: Option<(Selected, String)>,
+  /// The connect whose try has a host, [`Connection::begin_try`].
+  upstream_try: Option<UpstreamId>,
+  /// The weighted clusters retries have tried, with `refresh_cluster_on_retry`.
+  tried_clusters: Vec<usize>,
+  /// The last retry picked a cluster of another name.
+  cluster_changed: bool,
   /// The `set-cookie` values of the cookies the hash policy generated, `downstream_set_cookies_`.
   set_cookies: Vec<Vec<u8>>,
   timeouts: Timeouts,
@@ -467,8 +488,26 @@ impl Connection {
     if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       return;
     }
+    self.begin_try(id);
     if let Some(s) = self.stream.as_mut() {
+      if let Some(retry) = s.retry.as_mut() {
+        retry.on_host_attempted(host.id);
+      }
       s.chain.state_mut().info.upstream_host = Some(Arc::new(host));
+    }
+  }
+
+  /// The connect `id` has a host: the router's upstream request for it replaces the upstream info
+  /// of the try before, which a try without a host keeps.
+  fn begin_try(&mut self, id: UpstreamId) {
+    if let Some(s) = self.stream.as_mut() {
+      if s.upstream_try != Some(id) {
+        s.upstream_try = Some(id);
+        let info = &mut s.chain.state_mut().info;
+        info.new_upstream_try();
+        info.timing.reset_upstream();
+        info.upstream_transport_failure_reason = None;
+      }
     }
   }
 
@@ -518,6 +557,7 @@ impl Connection {
     if self.is_shadow(id) {
       self.on_shadow_ready(id);
     } else if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
+      self.begin_try(id);
       if let Upstream::Connecting { mut buffered, .. } =
         std::mem::replace(&mut self.upstream, Upstream::Ready { id })
       {
@@ -548,6 +588,9 @@ impl Connection {
 
   /// The upstream connection `id` is pending.
   pub fn on_upstream_pending(&mut self, id: UpstreamId) -> Vec<Action> {
+    if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
+      self.begin_try(id);
+    }
     self.connect_began(id);
     self.take_actions()
   }
@@ -589,11 +632,28 @@ impl Connection {
     if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       return;
     }
+    let has_host = !matches!(
+      failure,
+      UpstreamFailure::ClusterNotFound | UpstreamFailure::NoHealthyUpstream
+    );
+    if has_host {
+      self.begin_try(id);
+    }
     self.upstream = Upstream::None;
     self.client = Http1Client::default();
+    let mut failure = failure;
     if let Some(s) = self.stream.as_mut() {
-      s.chain.state_mut().info.upstream_transport_failure_reason =
-        Some(transport_failure_reason.to_string());
+      let (retry, cluster_changed) = (s.is_retry(), s.cluster_changed);
+      let info = &mut s.chain.state_mut().info;
+      if has_host {
+        info.upstream_transport_failure_reason = Some(transport_failure_reason.to_string());
+      }
+      // A retry's cluster may be gone; the stream keeps the info of the cluster it had, unless the
+      // retry picked another.
+      if matches!(failure, UpstreamFailure::ClusterNotFound) && retry {
+        failure = UpstreamFailure::NoHealthyUpstream;
+        info.cluster_not_found |= cluster_changed;
+      }
     }
     let reason = match failure {
       UpstreamFailure::ClusterNotFound | UpstreamFailure::NoHealthyUpstream => None,
@@ -633,6 +693,13 @@ impl Connection {
           cluster_not_found_status,
           stream.is_retry(),
         );
+        if matches!(failure, UpstreamFailure::Overflow)
+          && !self.shared.settings.router.suppress_envoy_headers
+        {
+          reply
+            .headers
+            .push((b"x-envoy-overloaded".to_vec(), b"true".to_vec()));
+        }
         if attempted {
           add_attempt_count(&self.shared.routes, stream, &mut reply);
         }
@@ -903,7 +970,7 @@ impl Connection {
     self.closed = true;
     if remote && self.stream.is_none() && self.stream_begun {
       // Envoy's HTTP/1 codec makes the stream with the request's first byte.
-      self.stream = Some(self.new_stream(0, None, false, false));
+      self.stream = Some(self.new_stream(0, None, false, false, None));
     }
     if let Some(mut stream) = self.stream.take() {
       if remote {
@@ -957,15 +1024,27 @@ impl Connection {
             connection: self.downstream.remote.zip(self.downstream.local),
           },
         );
-        state.info.new_upstream_try();
         let cluster = cluster.clone();
         stream.set_cookies.extend(hash.set_cookies);
+        let retry = match &stream.retry {
+          Some(r) if stream.is_retry() => r.host_selection(),
+          _ => RetryHostSelection::default(),
+        };
         self.next_upstream_id += 1;
         let id = self.next_upstream_id;
         self.actions.push(Action::UpstreamConnect {
           id,
           cluster,
-          hash_key: hash.key,
+          options: ConnectOptions {
+            hash_key: hash.key,
+            retry,
+            metadata_match: self
+              .shared
+              .routes
+              .metadata_match(selected)
+              .map(<[u8]>::to_vec),
+            high_priority: self.shared.routes.high_priority(selected),
+          },
         });
         let dispatching = self.awaiting_connect.map_or(self.dispatching, |(_, d)| d);
         self.awaiting_connect = Some((id, dispatching));
@@ -1091,13 +1170,16 @@ impl Connection {
 
   /// A stream with the filters its route enables, routed from `request_headers` if `route`.
   /// `end_stream` says the request ended with its headers.
+  /// A stream; `remote` is its downstream remote address, if not the connection's.
   fn new_stream(
     &self,
     id: StreamId,
     request_headers: Option<HeaderMap>,
     route: bool,
     end_stream: bool,
+    remote: Option<SocketAddr>,
   ) -> ActiveStream {
+    let remote = remote.or(self.downstream.remote);
     let is_head = request_headers
       .as_ref()
       .is_some_and(|h| h.get(b":method") == Some(b"HEAD"));
@@ -1132,7 +1214,7 @@ impl Connection {
         monotonic: Some(Arc::new(move || monotonic.env.monotonic_nanos())),
         random: Some(Arc::new(move || shared.env.random())),
         start_ms,
-        remote: self.downstream.remote,
+        remote,
         direct_remote: self.downstream.direct_remote.or(self.downstream.remote),
         local: self.downstream.local,
         connection_id: self.downstream.id,
@@ -1155,6 +1237,7 @@ impl Connection {
         self.shared.env.random(),
         ConnectionMatch {
           peer_certificate_presented: self.downstream.peer_certificate_presented,
+          remote,
         },
       );
     }
@@ -1180,6 +1263,9 @@ impl Connection {
       request_sent: false,
       upstream_response_done: false,
       forwarded: None,
+      upstream_try: None,
+      tried_clusters: Vec::new(),
+      cluster_changed: false,
       set_cookies: Vec::new(),
       timeouts: Timeouts::default(),
       retry: None,
@@ -1221,7 +1307,7 @@ impl Connection {
       headers.remove(b"expect");
     }
     if let Some((status, details)) = early_rejection(&headers) {
-      self.stream = Some(self.new_stream(id, Some(headers), false, end_stream));
+      self.stream = Some(self.new_stream(id, Some(headers), false, end_stream, None));
       self.reply_without_decoding(status, Vec::new(), Vec::new(), details);
       return;
     }
@@ -1235,7 +1321,7 @@ impl Connection {
       PathAction::Reject | PathAction::Redirect => Some((400, Vec::new())),
     };
     if let Some((status, reply_headers)) = rejection {
-      self.stream = Some(self.new_stream(id, Some(headers), false, end_stream));
+      self.stream = Some(self.new_stream(id, Some(headers), false, end_stream, None));
       self.reply_without_decoding(
         status,
         Vec::new(),
@@ -1251,10 +1337,7 @@ impl Connection {
       .flatten();
     let upgrade_type =
       upgrade::is_upgrade(&headers).then(|| headers.get(b"upgrade").unwrap_or_default().to_vec());
-    let mut stream = self.new_stream(id, Some(headers), true, end_stream);
-    if remote.is_some() {
-      stream.chain.state_mut().info.remote = remote;
-    }
+    let mut stream = self.new_stream(id, Some(headers), true, end_stream, remote);
     self.refresh_route_timeouts(stream.chain.state_mut());
     if let Some(upgrade_type) = upgrade_type {
       // Without a route, the router replies 404 instead.
@@ -1898,7 +1981,7 @@ impl Connection {
     self.stop_router_timers();
     self.finish_upstream(false);
     if self.stream.is_none() {
-      self.stream = Some(self.new_stream(0, None, false, false));
+      self.stream = Some(self.new_stream(0, None, false, false, None));
     }
     let Some(stream) = self.stream.as_mut() else {
       return;
@@ -2081,6 +2164,7 @@ impl Connection {
   /// `shouldRetryHeaders`: retries instead of forwarding the response if the policy says so.
   fn retry_on_headers(&mut self, headers: &HeaderMap, end_stream: bool) -> bool {
     let random = self.shared.env.random();
+    let env = &self.shared.env;
     let Some(stream) = self.stream.as_mut() else {
       return false;
     };
@@ -2090,8 +2174,8 @@ impl Connection {
     let Some(retry) = stream.retry.as_mut() else {
       return false;
     };
-    let would_retry = retry.would_retry_headers(headers);
-    let backoff_ms = match retry.should_retry(would_retry, random) {
+    let now_secs = || env.now_millis() / 1000;
+    let backoff_ms = match retry.should_retry_headers(headers, now_secs, random) {
       RetryStatus::Yes { backoff_ms } => backoff_ms,
       RetryStatus::LimitExceeded => {
         let info = &mut stream.chain.state_mut().info;
@@ -2309,11 +2393,28 @@ impl Connection {
     stream.attempt += 1;
     let info = &mut stream.chain.state_mut().info;
     info.attempt_count = Some(stream.attempt);
-    info.timing.reset_upstream();
-    info.upstream_transport_failure_reason = None;
-    let Some((selected, _)) = stream.forwarded.clone() else {
+    let Some((mut selected, cluster)) = stream.forwarded.clone() else {
       return;
     };
+    if stream.retry.as_ref().is_some_and(|r| r.refresh_cluster())
+      && !stream.timeouts.hedge_on_per_try_timeout
+    {
+      let state = stream.chain.state_mut();
+      if let Some(h) = state.request_headers.as_ref() {
+        let (random, connection) = (state.route.random, state.route.connection);
+        self.shared.routes.refresh_cluster(
+          &mut selected,
+          h,
+          random,
+          connection,
+          &mut stream.tried_clusters,
+        );
+      }
+      let refreshed = selected.cluster().unwrap_or_default().to_string();
+      stream.cluster_changed = refreshed != cluster;
+      state.route.selected = Some(selected.clone());
+      stream.forwarded = Some((selected.clone(), refreshed));
+    }
     let elapsed = stream
       .request_complete_ms
       .map_or(0, |t| now.saturating_sub(t));
@@ -2431,7 +2532,7 @@ impl Connection {
 
   fn protocol_error(&mut self, e: CodecError) {
     if self.stream.is_none() {
-      self.stream = Some(self.new_stream(0, None, false, false));
+      self.stream = Some(self.new_stream(0, None, false, false, None));
     }
     if let Some(s) = self.stream.as_mut() {
       let info = &mut s.chain.state_mut().info;
@@ -2452,7 +2553,7 @@ impl Connection {
   fn error_reply(&mut self, status: u32, body: Vec<u8>, details: &str) {
     self.closing = true;
     if self.stream.is_none() {
-      self.stream = Some(self.new_stream(0, None, false, false));
+      self.stream = Some(self.new_stream(0, None, false, false, None));
     }
     self.reply_without_decoding(status, body, Vec::new(), details);
   }
@@ -2958,13 +3059,37 @@ mod tests {
         Action::UpstreamConnect {
           id,
           cluster,
-          hash_key: None,
-        } => format!("CONNECT{id}:{cluster}"),
-        Action::UpstreamConnect {
-          id,
-          cluster,
-          hash_key: Some(key),
-        } => format!("CONNECT{id}:{cluster}#{key}"),
+          options,
+        } => {
+          let mut s = format!("CONNECT{id}:{cluster}");
+          if let Some(key) = options.hash_key {
+            s += &format!("#{key}");
+          }
+          if let Some(m) = &options.metadata_match {
+            let m = <envoy_types::pb::google::protobuf::Struct as prost::Message>::decode(&m[..])
+              .unwrap();
+            let mut keys: Vec<_> = m.fields.keys().cloned().collect();
+            keys.sort();
+            s += &format!(" meta{keys:?}");
+          }
+          if options.high_priority {
+            s += " high";
+          }
+          let retry = &options.retry;
+          if !retry.skipped_hosts.is_empty() || retry.skip_canary_hosts || retry.retry_count != 1 {
+            s += &format!(
+              " skip{:?}{} x{}",
+              retry.skipped_hosts,
+              if retry.skip_canary_hosts {
+                "+canary"
+              } else {
+                ""
+              },
+              retry.retry_count
+            );
+          }
+          s
+        },
         Action::Upstream { id, bytes } => format!("UP{id}:{}", String::from_utf8_lossy(bytes)),
         Action::UpstreamRelease(id) => format!("RELEASE{id}"),
         Action::UpstreamClose(id) => format!("UPCLOSE{id}"),
@@ -4206,6 +4331,178 @@ mod tests {
 
   const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n";
 
+  fn host_predicates(
+    predicates: &[&str],
+    max_attempts: i64,
+  ) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+    use envoy_types::pb::envoy::config::route::v3::retry_policy::retry_host_predicate::ConfigType;
+    use envoy_types::pb::envoy::config::route::v3::retry_policy::RetryHostPredicate;
+    use envoy_types::pb::google::protobuf::Any;
+    retry_routes("connect-failure,5xx", |p| {
+      p.retry_host_predicate = predicates
+        .iter()
+        .map(|t| {
+          crate::with(|h: &mut RetryHostPredicate| {
+            h.config_type = Some(ConfigType::TypedConfig(crate::with(|a: &mut Any| {
+              a.type_url = format!("type.googleapis.com/envoy.extensions.retry.host.{t}")
+            })))
+          })
+        })
+        .collect();
+      p.host_selection_retry_max_attempts = max_attempts;
+      p.num_retries = Some(crate::with(
+        |n: &mut envoy_types::pb::google::protobuf::UInt32Value| n.value = 2,
+      ));
+    })
+  }
+
+  fn host_id(id: u64) -> UpstreamHost {
+    UpstreamHost {
+      address: format!("10.0.0.{id}:80"),
+      hostname: String::new(),
+      id,
+    }
+  }
+
+  #[test]
+  fn retries_skip_the_hosts_tried_before() {
+    let routes = host_predicates(&["previous_hosts.v3.PreviousHostsPredicate"], 3);
+    let (mut c, _) = connection_with_routes(Behavior::Pass, routes);
+    assert_eq!(
+      text(&c.on_downstream_data(GET, false)),
+      ["CONNECT1:backend"]
+    );
+    c.on_upstream_host(1, host_id(7));
+    c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+    assert_eq!(text(&c.on_timer(2)), ["CONNECT2:backend skip[7] x3"]);
+    c.on_upstream_host(2, host_id(8));
+    c.on_upstream_ready(2);
+    let a = c.on_upstream_data(2, UNAVAILABLE, false);
+    assert_eq!(timers(&a), [Action::SetTimer { token: 3, ms: 0 }]);
+    assert_eq!(text(&c.on_timer(3)), ["CONNECT3:backend skip[7, 8] x3"]);
+  }
+
+  #[test]
+  fn retries_pick_the_cluster_again_if_the_policy_says_so() {
+    use envoy_types::pb::envoy::config::route::v3::route_action::ClusterSpecifier;
+    use envoy_types::pb::envoy::config::route::v3::weighted_cluster::ClusterWeight;
+    use envoy_types::pb::envoy::config::route::v3::{HedgePolicy, WeightedCluster};
+    use envoy_types::pb::google::protobuf::UInt32Value;
+    let routes = |refresh: bool, hedge: bool| {
+      let mut rc = retry_routes("connect-failure", |p| {
+        p.refresh_cluster_on_retry = refresh;
+        p.num_retries = Some(crate::with(|n: &mut UInt32Value| n.value = 3));
+      });
+      if let Some(envoy_types::pb::envoy::config::route::v3::route::Action::Route(a)) =
+        &mut rc.virtual_hosts[0].routes[0].action
+      {
+        a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(crate::with(
+          |w: &mut WeightedCluster| {
+            w.clusters = ["one", "two"]
+              .iter()
+              .map(|n| {
+                crate::with(|c: &mut ClusterWeight| {
+                  c.name = n.to_string();
+                  c.weight = Some(crate::with(|v: &mut UInt32Value| v.value = 1));
+                })
+              })
+              .collect();
+          },
+        )));
+      }
+      if hedge {
+        rc.virtual_hosts[0].hedge_policy = Some(crate::with(|p: &mut HedgePolicy| {
+          p.hedge_on_per_try_timeout = true
+        }));
+      }
+      rc
+    };
+    let connects = |rc| {
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      let mut connects = text(&c.on_downstream_data(GET, false));
+      for (id, timer) in [(1, 2), (2, 3)] {
+        c.on_upstream_failure(id, UpstreamFailure::RemoteConnectionFailure, "");
+        connects.extend(text(&c.on_timer(timer)));
+      }
+      connects
+    };
+    assert_eq!(
+      connects(routes(true, false)),
+      ["CONNECT1:one", "CONNECT2:two", "CONNECT3:one"]
+    );
+    assert_eq!(
+      connects(routes(false, false)),
+      ["CONNECT1:one", "CONNECT2:one", "CONNECT3:one"]
+    );
+    assert_eq!(
+      connects(routes(true, true)),
+      ["CONNECT1:one", "CONNECT2:one", "CONNECT3:one"]
+    );
+  }
+
+  #[test]
+  fn a_retry_without_its_cluster_has_no_healthy_upstream() {
+    let (mut c, _) =
+      connection_with_routes(Behavior::Pass, retry_routes("connect-failure", |_| {}));
+    c.on_downstream_data(GET, false);
+    c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+    assert_eq!(text(&c.on_timer(2)), ["CONNECT2:backend"]);
+    let t = text(&c.on_upstream_failure(2, UpstreamFailure::ClusterNotFound, ""));
+    assert!(
+      t[0].starts_with("DOWN:HTTP/1.1 503 ") && t[0].ends_with("\r\n\r\nno healthy upstream"),
+      "{t:?}"
+    );
+    assert!(t[0].contains("\r\nx-envoy-attempt-count: 2\r\n"), "{t:?}");
+  }
+
+  #[test]
+  fn reset_headers_of_the_response_set_the_retry_backoff() {
+    use envoy_types::pb::envoy::config::route::v3::retry_policy::{
+      RateLimitedRetryBackOff,
+      ResetHeader,
+    };
+    let routes = retry_routes("5xx", |p| {
+      p.rate_limited_retry_back_off = Some(crate::with(|r: &mut RateLimitedRetryBackOff| {
+        r.reset_headers = vec![crate::with(|h: &mut ResetHeader| {
+          h.name = "retry-after".to_string()
+        })];
+      }));
+    });
+    let (mut c, _) = connection_with_routes(Behavior::Pass, routes);
+    send(&mut c, GET, 1);
+    let a = c.on_upstream_data(
+      1,
+      b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 2\r\ncontent-length: 0\r\n\r\n",
+      false,
+    );
+    assert_eq!(timers(&a), [Action::SetTimer { token: 2, ms: 2000 }]);
+  }
+
+  #[test]
+  fn retries_skip_canary_hosts() {
+    let routes = host_predicates(
+      &[
+        "omit_canary_hosts.v3.OmitCanaryHostsPredicate",
+        "omit_host_metadata.v3.OmitHostMetadataConfig",
+      ],
+      0,
+    );
+    let (mut c, _) = connection_with_routes(Behavior::Pass, routes);
+    c.on_downstream_data(GET, false);
+    c.on_upstream_host(1, host_id(7));
+    c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+    assert_eq!(text(&c.on_timer(2)), ["CONNECT2:backend skip[]+canary x1"]);
+  }
+
+  #[test]
+  fn retries_without_predicates_pick_any_host() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, host_predicates(&[], 5));
+    c.on_downstream_data(GET, false);
+    c.on_upstream_host(1, host_id(7));
+    c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+    assert_eq!(text(&c.on_timer(2)), ["CONNECT2:backend skip[] x5"]);
+  }
+
   #[test]
   fn a_5xx_response_is_retried() {
     let (mut c, log) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
@@ -4332,6 +4629,28 @@ mod tests {
   }
 
   #[test]
+  fn the_metadata_match_and_priority_go_with_the_connect() {
+    use envoy_types::pb::envoy::config::core::v3::{Metadata, RoutingPriority};
+    use envoy_types::pb::google::protobuf::Struct;
+    let rc = routes_with(|a| {
+      a.metadata_match = Some(crate::with(|m: &mut Metadata| {
+        m.filter_metadata.insert(
+          "envoy.lb".to_string(),
+          crate::with(|s: &mut Struct| {
+            s.fields.insert("version".to_string(), Default::default());
+          }),
+        );
+      }));
+      a.priority = RoutingPriority::High as i32;
+    });
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+    assert_eq!(
+      text(&c.on_downstream_data(GET, false)),
+      ["CONNECT1:backend meta[\"version\"] high"]
+    );
+  }
+
+  #[test]
   fn generated_cookies_are_set_on_upstream_responses() {
     use crate::router::hash::xxh64;
     let value = format!("{:016x}", xxh64(b"10.0.0.1:123410.0.0.2:80", 0));
@@ -4413,6 +4732,7 @@ mod tests {
       UpstreamHost {
         address: "10.0.0.1:80".to_string(),
         hostname: "backend.local".to_string(),
+        id: 0,
       },
     );
     let t = text(&c.on_upstream_ready(1));
@@ -4436,6 +4756,7 @@ mod tests {
       UpstreamHost {
         address: "10.0.0.1:80".to_string(),
         hostname: String::new(),
+        id: 0,
       },
     );
     let t = text(&c.on_upstream_ready(1));
@@ -4928,6 +5249,27 @@ mod tests {
         .any(|a| a.starts_with("UP") || a.starts_with("CONNECT")),
       "{t:?}"
     );
+  }
+
+  #[test]
+  fn overflow_replies_say_envoy_is_overloaded() {
+    let (mut c, _) = connection(Behavior::Pass);
+    c.on_downstream_data(GET, false);
+    let t = text(&c.on_upstream_failure(1, UpstreamFailure::Overflow, ""));
+    assert!(t[0].contains("\r\nx-envoy-overloaded: true\r\n"), "{t:?}");
+
+    let (mut c, _) = connection(Behavior::Pass);
+    c.on_downstream_data(GET, false);
+    let t = text(&c.on_upstream_failure(1, UpstreamFailure::Timeout, ""));
+    assert!(!t[0].contains("x-envoy-overloaded"), "{t:?}");
+
+    let mut settings = test_settings();
+    settings.router.suppress_envoy_headers = true;
+    let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+    c.on_downstream_data(GET, false);
+    let t = text(&c.on_upstream_failure(1, UpstreamFailure::Overflow, ""));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 503 "), "{t:?}");
+    assert!(!t[0].contains("x-envoy-overloaded"), "{t:?}");
   }
 
   #[test]
@@ -6867,6 +7209,7 @@ mod tests {
       UpstreamHost {
         address: address.to_string(),
         hostname: hostname.to_string(),
+        id: 0,
       }
     }
 
@@ -6939,6 +7282,44 @@ mod tests {
       assert_eq!(
         lines(&sink),
         ["10.0.0.2:80 10.0.0.2:80 10.0.0.2 10.0.0.2:80 10.0.0.2:80 10.0.0.2:80 80 - -"]
+      );
+    }
+
+    #[test]
+    fn a_try_without_a_host_keeps_the_upstream_info_of_the_try_before() {
+      for failure in [
+        UpstreamFailure::NoHealthyUpstream,
+        UpstreamFailure::ClusterNotFound,
+      ] {
+        let (mut c, _, sink) = logged(retry_routes("connect-failure", |_| {}), None);
+        c.on_downstream_data(GET, false);
+        c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "refused");
+        c.on_timer(2);
+        c.on_upstream_failure(2, failure, "");
+        assert_eq!(
+          lines(&sink),
+          ["503 UH 0 19 no_healthy_upstream backend 0 0 - - - refused /"]
+        );
+      }
+      let (mut c, sink) = logging_hosts(retry_routes("connect-failure", |_| {}));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_host(1, host("10.0.0.1:80", ""));
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+      c.on_timer(2);
+      c.on_upstream_failure(2, UpstreamFailure::NoHealthyUpstream, "");
+      assert_eq!(
+        lines(&sink),
+        ["10.0.0.1:80 10.0.0.1:80 10.0.0.1 - - - - - -"]
+      );
+      // A try with a host but no connection has its own upstream info.
+      let (mut c, _, sink) = logged(retry_routes("connect-failure", |_| {}), None);
+      c.on_downstream_data(GET, false);
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "refused");
+      c.on_timer(2);
+      c.on_upstream_failure(2, UpstreamFailure::Overflow, "");
+      assert_eq!(
+        lines(&sink),
+        ["503 UO 0 104 upstream_reset_before_response_started{overflow} backend 0 0 - - - - /"]
       );
     }
 

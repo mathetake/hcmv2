@@ -1,5 +1,6 @@
 //! The route configuration fields HCM v2 accepts but does not act on yet.
 
+use envoy_types::pb::envoy::config::route::v3::retry_policy::retry_host_predicate::ConfigType;
 use envoy_types::pb::envoy::config::route::v3::route::Action;
 use envoy_types::pb::envoy::config::route::v3::route_action::hash_policy::PolicySpecifier;
 use envoy_types::pb::envoy::config::route::v3::route_action::{
@@ -13,21 +14,19 @@ fn set<T: Default + PartialEq>(v: &T) -> bool {
 }
 
 /// The retry policy fields HCM v2 does not act on.
-fn retry_fields(p: &Option<RetryPolicy>) -> [(&'static str, bool); 6] {
+fn retry_fields(p: &Option<RetryPolicy>) -> [(&'static str, bool); 3] {
   let p = p.clone().unwrap_or_default();
+  let omit_host_metadata = p.retry_host_predicate.iter().any(|h| {
+    matches!(&h.config_type, Some(ConfigType::TypedConfig(c)) if crate::any::extension_type(c)
+        == "envoy.extensions.retry.host.omit_host_metadata.v3.OmitHostMetadataConfig")
+  });
   [
     ("retry_priority", set(&p.retry_priority)),
-    ("retry_host_predicate", set(&p.retry_host_predicate)),
+    (
+      "retry_host_predicate (omit_host_metadata)",
+      omit_host_metadata,
+    ),
     ("retry_options_predicates", set(&p.retry_options_predicates)),
-    (
-      "host_selection_retry_max_attempts",
-      set(&p.host_selection_retry_max_attempts),
-    ),
-    (
-      "rate_limited_retry_back_off",
-      set(&p.rate_limited_retry_back_off),
-    ),
-    ("refresh_cluster_on_retry", p.refresh_cluster_on_retry),
   ]
 }
 
@@ -96,14 +95,12 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
         note(
           "route.route",
           &[
-            ("metadata_match", set(&a.metadata_match)),
             ("flush_timeout", set(&a.flush_timeout)),
             ("early_data_policy", set(&a.early_data_policy)),
             (
               "retry_policy_typed_config",
               set(&a.retry_policy_typed_config),
             ),
-            ("priority", set(&a.priority)),
             ("rate_limits", set(&a.rate_limits)),
             ("include_vh_rate_limits", set(&a.include_vh_rate_limits)),
             (
@@ -132,12 +129,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
             "route.route.weighted_clusters",
             &[("runtime_key_prefix", set(&w.runtime_key_prefix))],
           );
-          for c in &w.clusters {
-            note(
-              "route.route.weighted_clusters.clusters",
-              &[("metadata_match", set(&c.metadata_match))],
-            );
-          }
         }
       }
     }
@@ -149,6 +140,7 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
 mod tests {
   use super::*;
   use crate::with;
+  use envoy_types::pb::envoy::config::route::v3::retry_policy::RetryHostPredicate;
   use envoy_types::pb::envoy::config::route::v3::weighted_cluster::ClusterWeight;
   use envoy_types::pb::envoy::config::route::v3::{
     HedgePolicy,
@@ -157,7 +149,7 @@ mod tests {
     VirtualHost,
     WeightedCluster,
   };
-  use envoy_types::pb::google::protobuf::Duration;
+  use envoy_types::pb::google::protobuf::{Any, Duration};
 
   #[test]
   #[allow(deprecated)]
@@ -165,8 +157,14 @@ mod tests {
     let per_try_only = with(|p: &mut RetryPolicy| p.per_try_timeout = Some(Duration::default()));
     let with_retries = with(|p: &mut RetryPolicy| {
       p.retry_on = "5xx".to_string();
-      p.retry_host_predicate = vec![Default::default()];
-      p.refresh_cluster_on_retry = true;
+      p.retry_host_predicate = vec![with(|c: &mut RetryHostPredicate| {
+        c.config_type = Some(ConfigType::TypedConfig(with(|a: &mut Any| {
+          a.type_url = "type.googleapis.com/envoy.extensions.retry.host.omit_host_metadata.v3.\
+                        OmitHostMetadataConfig"
+            .to_string()
+        })));
+      })];
+      p.host_selection_retry_max_attempts = 3;
     });
     let forward = |retry: &RetryPolicy| {
       with(|r: &mut Route| {
@@ -211,9 +209,7 @@ mod tests {
         "virtual_host.retry_policy.retry_priority",
         "route.stat_prefix",
         "route.route.weighted_clusters.runtime_key_prefix",
-        "route.route.weighted_clusters.clusters.metadata_match",
-        "route.route.retry_policy.retry_host_predicate",
-        "route.route.retry_policy.refresh_cluster_on_retry",
+        "route.route.retry_policy.retry_host_predicate (omit_host_metadata)",
         "virtual_host.hedge_policy",
       ]
     );

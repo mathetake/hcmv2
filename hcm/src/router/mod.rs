@@ -15,6 +15,7 @@ mod uri_template;
 
 use crate::format::{Context, Format, Formatter, StreamInfo};
 use crate::headers::HeaderMap;
+use envoy_types::pb::envoy::config::core::v3::{Metadata, RoutingPriority};
 use envoy_types::pb::envoy::config::route::v3::redirect_action::{
   PathRewriteSpecifier,
   RedirectResponseCode,
@@ -41,6 +42,7 @@ use envoy_types::pb::envoy::config::route::v3::{
 };
 use envoy_types::pb::envoy::r#type::matcher::v3::RegexMatchAndSubstitute;
 use envoy_types::pb::envoy::r#type::v3::fractional_percent::DenominatorType;
+use envoy_types::pb::google::protobuf::Struct;
 pub use ignored::ignored_fields;
 use matcher::{
   cookies,
@@ -54,9 +56,11 @@ use matcher::{
 use mutation::HeaderMutations;
 use per_filter::PerFilterConfigs;
 pub use per_filter::{NewRouteConfig, RouteConfig};
+use prost::Message;
 use regex::Regex;
-pub use retry::{ResetReason, RetryPolicy, RetryState, RetryStatus};
+pub use retry::{ResetReason, RetryHostSelection, RetryPolicy, RetryState, RetryStatus};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 
 /// The route timeout when a route sets none.
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -129,6 +133,9 @@ struct Route {
 pub struct ConnectionMatch {
   /// Whether the connection is TLS and the peer presented a certificate.
   pub peer_certificate_presented: bool,
+  /// The stream's downstream remote address, which may come from `x-forwarded-for`, for weighted
+  /// clusters picked with the hash policy.
+  pub remote: Option<SocketAddr>,
 }
 
 enum PathMatcher {
@@ -180,6 +187,10 @@ struct Forward {
   internal_redirect: Option<internal_redirect::InternalRedirectPolicy>,
   mirrors: Vec<mirror::MirrorPolicy>,
   hash_policy: Option<hash::HashPolicy>,
+  /// The `envoy.lb` metadata of `metadata_match`, serialized.
+  metadata_match: Option<Vec<u8>>,
+  /// `priority: HIGH`.
+  high_priority: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -194,8 +205,8 @@ enum Clusters {
   Header(Vec<u8>),
   Weighted {
     clusters: Vec<WeightedCluster>,
-    total: u64,
     header: Option<Vec<u8>>,
+    use_hash_policy: bool,
   },
 }
 
@@ -208,6 +219,14 @@ struct WeightedCluster {
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
   filter_configs: PerFilterConfigs,
+  /// The route's `envoy.lb` metadata of `metadata_match` with this cluster's merged over it,
+  /// serialized.
+  metadata_match: Option<Vec<u8>>,
+}
+
+/// The `envoy.lb` metadata of a `metadata_match`.
+fn lb_metadata(m: &Option<Metadata>) -> Option<&Struct> {
+  m.as_ref()?.filter_metadata.get("envoy.lb")
 }
 
 enum HostRewrite {
@@ -354,6 +373,63 @@ fn simple_atoi_u64(v: &[u8]) -> Option<u64> {
     return None;
   }
   v.parse::<u64>().ok()
+}
+
+impl Forward {
+  /// The value weighted clusters are picked with: the header's, if it has a single value that is
+  /// a number, else the hash policy's, if the clusters use it and it gives one without generating
+  /// a cookie, else `random`.
+  fn weighted_value(&self, headers: &HeaderMap, random: u64, connection: ConnectionMatch) -> u64 {
+    let Clusters::Weighted {
+      header,
+      use_hash_policy,
+      ..
+    } = &self.clusters
+    else {
+      return random;
+    };
+    let from_header = header
+      .as_ref()
+      .map(|h| headers.get_all(h))
+      .filter(|values| values.len() == 1)
+      .and_then(|values| simple_atoi_u64(values[0]));
+    let from_hash = || {
+      let policy = self.hash_policy.as_ref().filter(|_| *use_hash_policy)?;
+      let input = hash::HashInput {
+        remote: connection.remote,
+        connection: None,
+      };
+      policy.generate(headers, &input).key
+    };
+    from_header.or_else(from_hash).unwrap_or(random)
+  }
+}
+
+/// `pickClusterIndex`: the candidate whose share of their total weight `value` falls in.
+fn pick_weighted(
+  clusters: &[WeightedCluster],
+  candidates: impl Iterator<Item = usize> + Clone,
+  value: u64,
+) -> Option<usize> {
+  let total: u64 = candidates.clone().map(|i| clusters[i].weight).sum();
+  if total == 0 {
+    return None;
+  }
+  let value = value % total;
+  let mut end = 0;
+  candidates.into_iter().find(|i| {
+    end += clusters[*i].weight;
+    value < end
+  })
+}
+
+impl WeightedCluster {
+  fn cluster_name(&self, headers: &HeaderMap) -> String {
+    match &self.header {
+      Some(h) => String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned(),
+      None => self.name.clone(),
+    }
+  }
 }
 
 /// The route a request takes: indices into the table, with the cluster it picked.
@@ -607,27 +683,10 @@ impl RouteTable {
           None,
           Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned()),
         ),
-        Clusters::Weighted {
-          clusters,
-          total,
-          header,
-        } => {
-          let value = header
-            .as_ref()
-            .and_then(|h| headers.get(h))
-            .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u64>().ok())
-            .unwrap_or(random)
-            % total;
-          let mut end = 0;
-          let i = clusters.iter().position(|c| {
-            end += c.weight;
-            value < end
-          })?;
-          let name = match &clusters[i].header {
-            Some(h) => String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned(),
-            None => clusters[i].name.clone(),
-          };
-          (Some(i), Some(name))
+        Clusters::Weighted { clusters, .. } => {
+          let value = f.weighted_value(headers, random, connection);
+          let i = pick_weighted(clusters, 0 .. clusters.len(), value)?;
+          (Some(i), Some(clusters[i].cluster_name(headers)))
         },
       },
       _ => (None, None),
@@ -638,6 +697,45 @@ impl RouteTable {
       weighted,
       cluster,
     })
+  }
+
+  /// `refreshRouteCluster`: picks the cluster of a retry again, from the request's headers. A
+  /// weighted cluster is picked among those that `tried` does not have, which gets the one picked
+  /// before, until it has them all and starts over.
+  pub fn refresh_cluster(
+    &self,
+    s: &mut Selected,
+    headers: &HeaderMap,
+    random: u64,
+    connection: ConnectionMatch,
+    tried: &mut Vec<usize>,
+  ) {
+    let Some((_, f)) = self.forward(s) else {
+      return;
+    };
+    match &f.clusters {
+      Clusters::Name(_) => {},
+      Clusters::Header(h) => {
+        s.cluster = Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned())
+      },
+      Clusters::Weighted { clusters, .. } => {
+        let Some(current) = s.weighted else {
+          return;
+        };
+        if !tried.contains(&current) {
+          tried.push(current);
+        }
+        if tried.len() == clusters.len() {
+          tried.clear();
+        }
+        let value = f.weighted_value(headers, random, connection);
+        let candidates = (0 .. clusters.len()).filter(|i| !tried.contains(i));
+        if let Some(i) = pick_weighted(clusters, candidates, value) {
+          s.weighted = Some(i);
+          s.cluster = Some(clusters[i].cluster_name(headers));
+        }
+      },
+    }
   }
 
   fn forward(&self, s: &Selected) -> Option<(&Route, &Forward)> {
@@ -816,6 +914,21 @@ impl RouteTable {
       .and_then(|(_, f)| f.hash_policy.as_ref())
       .map(|p| p.generate(headers, input))
       .unwrap_or_default()
+  }
+
+  /// The serialized `envoy.lb` metadata the load balancer matches hosts with: the weighted
+  /// cluster's, else the route's.
+  pub fn metadata_match(&self, s: &Selected) -> Option<&[u8]> {
+    let (_, f) = self.forward(s)?;
+    match (&f.clusters, s.weighted) {
+      (Clusters::Weighted { clusters, .. }, Some(i)) => clusters.get(i)?.metadata_match.as_deref(),
+      _ => f.metadata_match.as_deref(),
+    }
+  }
+
+  /// Whether the route uses the high priority connection pools.
+  pub fn high_priority(&self, s: &Selected) -> bool {
+    self.forward(s).is_some_and(|(_, f)| f.high_priority)
   }
 
   /// The request mirror policies of the route, else of its virtual host, else of the table.
@@ -1770,6 +1883,7 @@ impl Route {
 impl Forward {
   #[allow(deprecated)]
   fn new(ra: &RouteAction, path: &PathMatcher, new_config: NewRouteConfig) -> Result<Self, String> {
+    let route_metadata = lb_metadata(&ra.metadata_match);
     let clusters = match &ra.cluster_specifier {
       Some(ClusterSpecifier::Cluster(c)) => Clusters::Name(c.clone()),
       Some(ClusterSpecifier::ClusterHeader(h)) => {
@@ -1805,6 +1919,14 @@ impl Forward {
               &c.response_headers_to_remove,
             )?,
             filter_configs: PerFilterConfigs::new(&c.typed_per_filter_config, new_config)?,
+            metadata_match: match (route_metadata, lb_metadata(&c.metadata_match)) {
+              (Some(route), Some(cluster)) => {
+                let mut merged = route.clone();
+                merged.fields.extend(cluster.fields.clone());
+                Some(merged.encode_to_vec())
+              },
+              (route, cluster) => cluster.or(route).map(Message::encode_to_vec),
+            },
           });
         }
         let total: u64 = clusters.iter().map(|c| c.weight).sum();
@@ -1815,10 +1937,14 @@ impl Forward {
           Some(RandomValueSpecifier::HeaderName(h)) => Some(h.to_ascii_lowercase().into_bytes()),
           _ => None,
         };
+        let use_hash_policy = matches!(
+          &w.random_value_specifier,
+          Some(RandomValueSpecifier::UseHashPolicy(v)) if v.value
+        );
         Clusters::Weighted {
           clusters,
-          total,
           header,
+          use_hash_policy,
         }
       },
       Some(_) => return Err("cluster specifier plugins are not supported yet".to_string()),
@@ -1927,6 +2053,8 @@ impl Forward {
       internal_redirect: internal_redirect::InternalRedirectPolicy::new(ra)?,
       mirrors: mirrors(&ra.request_mirror_policies)?,
       hash_policy: hash::HashPolicy::new(&ra.hash_policy)?,
+      metadata_match: route_metadata.map(Message::encode_to_vec),
+      high_priority: ra.priority == RoutingPriority::High as i32,
     })
   }
 }

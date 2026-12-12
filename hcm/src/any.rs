@@ -40,6 +40,19 @@ pub fn known_any_to_bytes(any: &Any) -> Result<Vec<u8>, String> {
   })
 }
 
+/// The type of the extension configuration `any`, or of a `TypedStruct`'s value, as
+/// `Config::Utility::getFactoryType` finds it.
+pub fn extension_type(any: &Any) -> String {
+  let type_name = |url: &str| url.rsplit('/').next().unwrap_or_default().to_string();
+  let outer = type_name(&any.type_url);
+  match outer.as_str() {
+    "xds.type.v3.TypedStruct" | "udpa.type.v1.TypedStruct" => {
+      TypedStruct::decode(&any.value[..]).map_or(outer, |t| type_name(&t.type_url))
+    },
+    _ => outer,
+  }
+}
+
 fn struct_json(s: &Struct) -> Vec<u8> {
   serde_json::to_vec(&struct_value(s)).unwrap_or_default()
 }
