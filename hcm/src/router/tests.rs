@@ -969,6 +969,85 @@ fn retries_pick_the_clusters_they_have_not_tried() {
 }
 
 #[test]
+fn cluster_specifier_plugins_name_the_cluster() {
+  use cluster_specifier::tests::{action, env, matcher, plugin};
+  let named = |name: &str| {
+    Action::Route(with(|a: &mut RouteAction| {
+      a.cluster_specifier = Some(ClusterSpecifier::ClusterSpecifierPlugin(name.to_string()));
+    }))
+  };
+  let mut rc = config(vec![vhost(
+    "vh",
+    &["*"],
+    vec![
+      route(prefix("/optional"), named("unknown")),
+      route(prefix("/optional"), to("fallback")),
+      route(prefix("/named"), named("p")),
+      route(
+        prefix("/inline"),
+        Action::Route(with(|a: &mut RouteAction| {
+          a.cluster_specifier = Some(ClusterSpecifier::InlineClusterSpecifierPlugin(matcher(
+            env(vec![("dev", action("inline-dev"))]),
+          )));
+        })),
+      ),
+    ],
+  )]);
+  let mut unknown = plugin("type.googleapis.com/x.Y".to_string(), Vec::new(), true);
+  unknown.extension.as_mut().unwrap().name = "unknown".to_string();
+  rc.cluster_specifier_plugins = vec![
+    matcher(env(vec![("prod", action("prod")), ("dev", action("dev"))])),
+    matcher(env(vec![("prod", action("shadowed"))])),
+    unknown,
+  ];
+  let t = RouteTable::new(&rc).unwrap();
+  let cluster = |path: &str, env: Option<&str>| {
+    let mut h = req("a", path);
+    if let Some(v) = env {
+      h.add(b"x-env", v.as_bytes());
+    }
+    t.route(&h, 0).map(|s| s.cluster)
+  };
+  assert_eq!(
+    cluster("/named", Some("prod")),
+    Some(Some("prod".to_string()))
+  );
+  assert_eq!(
+    cluster("/named", Some("dev")),
+    Some(Some("dev".to_string()))
+  );
+  assert_eq!(cluster("/named", None), Some(Some(String::new())));
+  assert_eq!(
+    cluster("/inline", Some("dev")),
+    Some(Some("inline-dev".to_string()))
+  );
+  assert_eq!(
+    cluster("/optional", Some("prod")),
+    Some(Some("fallback".to_string()))
+  );
+
+  let mut h = req("a", "/named");
+  h.add(b"x-env", b"prod");
+  let mut s = t.route(&h, 0).unwrap();
+  h.set(b"x-env", b"dev");
+  t.refresh_cluster(&mut s, &h, 0, Default::default(), None, &mut Vec::new());
+  assert_eq!(s.cluster(), Some("dev"));
+
+  let mut missing = rc.clone();
+  missing.cluster_specifier_plugins.clear();
+  assert!(RouteTable::new(&missing)
+    .err()
+    .unwrap()
+    .ends_with("Unknown cluster specifier plugin name: unknown is used in the route"));
+  let mut required = rc;
+  required.cluster_specifier_plugins[2].is_optional = false;
+  assert_eq!(
+    RouteTable::new(&required).err().unwrap(),
+    "Didn't find a registered implementation for 'unknown' with type URL: 'x.Y'"
+  );
+}
+
+#[test]
 fn tls_redirect() {
   let mut all = vhost("vh", &["*"], vec![route(prefix("/"), to("c"))]);
   all.require_tls = TlsRequirementType::All as i32;

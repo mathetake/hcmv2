@@ -2,6 +2,7 @@
 //! host by the request's authority, then the first of its routes that matches the request. The
 //! route's action forwards the request to a cluster, redirects it, or answers it directly.
 
+mod cluster_specifier;
 pub mod hash;
 mod ignored;
 pub mod internal_redirect;
@@ -16,6 +17,7 @@ mod uri_template;
 use crate::filter_state::FilterState;
 use crate::format::{Context, Format, Formatter, StreamInfo};
 use crate::headers::HeaderMap;
+use cluster_specifier::ClusterPlugin;
 use envoy_types::pb::envoy::config::core::v3::{Metadata, RoutingPriority};
 use envoy_types::pb::envoy::config::route::v3::redirect_action::{
   PathRewriteSpecifier,
@@ -224,9 +226,14 @@ struct MaxStreamDuration {
   header_offset_ms: Option<u64>,
 }
 
+/// The route configuration's cluster specifier plugins, by name.
+type Plugins = HashMap<String, ClusterPlugin>;
+
 enum Clusters {
   Name(String),
   Header(Vec<u8>),
+  /// A cluster specifier plugin, which may name no cluster.
+  Plugin(ClusterPlugin),
   Weighted {
     clusters: Vec<WeightedCluster>,
     header: Option<Vec<u8>>,
@@ -560,8 +567,11 @@ impl RouteTable {
     if rc.vhds.is_some() {
       return Err("vhds is not supported".to_string());
     }
-    if !rc.cluster_specifier_plugins.is_empty() {
-      return Err("cluster_specifier_plugins is not supported yet".to_string());
+    let mut plugins = Plugins::new();
+    for p in &rc.cluster_specifier_plugins {
+      let name = p.extension.as_ref().map_or("", |e| e.name.as_str());
+      let plugin = ClusterPlugin::new(p)?;
+      plugins.entry(name.to_string()).or_insert(plugin);
     }
     let mut table = Self {
       vhosts: Vec::new(),
@@ -596,7 +606,7 @@ impl RouteTable {
     for vh in &rc.virtual_hosts {
       let index = table.vhosts.len();
       table.vhosts.push(
-        VirtualHost::new(vh, new_config, max_body)
+        VirtualHost::new(vh, new_config, max_body, &plugins)
           .map_err(|e| format!("virtual host '{}': {e}", vh.name))?,
       );
       for domain in &vh.domains {
@@ -745,8 +755,15 @@ impl RouteTable {
         stream,
       )
     };
+    let matches = |i: &usize| {
+      matches(i)
+        && !matches!(
+          &vh.routes[*i].action,
+          RouteActionKind::Forward(f) if matches!(f.clusters, Clusters::Plugin(ClusterPlugin::Null))
+        )
+    };
     let route = match &vh.matcher {
-      Some(m) => m.routes(headers)?.iter().copied().find(matches)?,
+      Some(m) => m.actions(headers)?.iter().copied().find(matches)?,
       None => (0 .. vh.routes.len()).find(matches)?,
     };
     let (weighted, cluster) = match &vh.routes[route].action {
@@ -756,6 +773,7 @@ impl RouteTable {
           None,
           Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned()),
         ),
+        Clusters::Plugin(p) => (None, plugin_cluster(p, headers)),
         Clusters::Weighted { clusters, .. } => {
           let value = f.weighted_value(headers, random, connection, stream.filter_state);
           let i = pick_weighted(clusters, 0 .. clusters.len(), value)?;
@@ -792,6 +810,7 @@ impl RouteTable {
       Clusters::Header(h) => {
         s.cluster = Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned())
       },
+      Clusters::Plugin(p) => s.cluster = plugin_cluster(p, headers),
       Clusters::Weighted { clusters, .. } => {
         let Some(current) = s.weighted else {
           return;
@@ -1695,12 +1714,17 @@ fn rewrite_path(
 
 impl VirtualHost {
   #[allow(deprecated)]
-  fn new(vh: &VirtualHostProto, new_config: NewRouteConfig, max_body: u64) -> Result<Self, String> {
+  fn new(
+    vh: &VirtualHostProto,
+    new_config: NewRouteConfig,
+    max_body: u64,
+    plugins: &Plugins,
+  ) -> Result<Self, String> {
     if vh.matcher.is_some() && !vh.routes.is_empty() {
       return Err("cannot set both matcher and routes on virtual host".to_string());
     }
     let new_route = |r: &RouteProto| {
-      Route::new(r, new_config, max_body).map_err(|e| format!("route '{}': {e}", r.name))
+      Route::new(r, new_config, max_body, plugins).map_err(|e| format!("route '{}': {e}", r.name))
     };
     let mut routes = Vec::new();
     let matcher = match &vh.matcher {
@@ -1771,7 +1795,12 @@ pub(crate) fn millis(d: &envoy_types::pb::google::protobuf::Duration) -> u64 {
 
 impl Route {
   #[allow(deprecated)]
-  fn new(r: &RouteProto, new_config: NewRouteConfig, max_body: u64) -> Result<Self, String> {
+  fn new(
+    r: &RouteProto,
+    new_config: NewRouteConfig,
+    max_body: u64,
+    plugins: &Plugins,
+  ) -> Result<Self, String> {
     let m = r.r#match.as_ref().ok_or("match is required")?;
     let case_sensitive = m.case_sensitive.as_ref().is_none_or(|v| v.value);
     let fold = |s: &str| {
@@ -1814,7 +1843,7 @@ impl Route {
       .map(fractional_percent);
     let action = match &r.action {
       Some(Action::Route(ra)) => {
-        RouteActionKind::Forward(Box::new(Forward::new(ra, &path, new_config)?))
+        RouteActionKind::Forward(Box::new(Forward::new(ra, &path, new_config, plugins)?))
       },
       Some(Action::Redirect(ra)) => RouteActionKind::Redirect(Box::new(Redirect::new(ra, &path)?)),
       Some(Action::DirectResponse(d)) => {
@@ -1995,9 +2024,22 @@ impl Route {
   }
 }
 
+/// The cluster a plugin names for the request.
+fn plugin_cluster(p: &ClusterPlugin, headers: &HeaderMap) -> Option<String> {
+  match p {
+    ClusterPlugin::Null => None,
+    ClusterPlugin::Matcher(m) => Some(m.cluster(headers)),
+  }
+}
+
 impl Forward {
   #[allow(deprecated)]
-  fn new(ra: &RouteAction, path: &PathMatcher, new_config: NewRouteConfig) -> Result<Self, String> {
+  fn new(
+    ra: &RouteAction,
+    path: &PathMatcher,
+    new_config: NewRouteConfig,
+    plugins: &Plugins,
+  ) -> Result<Self, String> {
     let route_metadata = lb_metadata(&ra.metadata_match);
     let clusters = match &ra.cluster_specifier {
       Some(ClusterSpecifier::Cluster(c)) => Clusters::Name(c.clone()),
@@ -2062,7 +2104,15 @@ impl Forward {
           use_hash_policy,
         }
       },
-      Some(_) => return Err("cluster specifier plugins are not supported yet".to_string()),
+      Some(ClusterSpecifier::ClusterSpecifierPlugin(name)) => {
+        Clusters::Plugin(plugins.get(name).cloned().ok_or_else(|| {
+          format!("Unknown cluster specifier plugin name: {name} is used in the route")
+        })?)
+      },
+      Some(ClusterSpecifier::InlineClusterSpecifierPlugin(p)) => {
+        Clusters::Plugin(ClusterPlugin::new(p)?)
+      },
+      Some(_) => return Err("this cluster specifier is not supported yet".to_string()),
       None => return Err("route action has no cluster specifier".to_string()),
     };
     let path_rewrite = ra

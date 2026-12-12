@@ -1,5 +1,6 @@
-//! A virtual host's `matcher`: an xDS match tree on request headers whose actions are routes, as
-//! `source/common/matcher` evaluates it with `RouteMatchAction` and `RouteListMatchAction`.
+//! An xDS match tree on request headers, as `source/common/matcher` evaluates it: a virtual host's
+//! `matcher`, whose actions are routes (`RouteMatchAction` and `RouteListMatchAction`), or the
+//! matcher cluster specifier plugin's, whose actions name clusters.
 
 use super::matcher::StringMatcher;
 use crate::headers::HeaderMap;
@@ -31,6 +32,18 @@ use std::collections::HashMap;
 /// Adds a route of an action to the virtual host and returns its index.
 pub type AddRoute<'a> = dyn FnMut(&RouteProto) -> Result<usize, String> + 'a;
 
+/// Keeps what an action gives and returns its indexes.
+pub type AddAction<'a> = dyn FnMut(&TypedExtensionConfig) -> Result<Vec<usize>, String> + 'a;
+
+/// What a tree's inputs may be.
+#[derive(Clone, Copy)]
+pub enum Inputs {
+  /// A route table's, which `RouteActionValidationVisitor` limits to request headers.
+  RouteTable,
+  /// Any HTTP input, of which HCM v2 takes request headers.
+  Http,
+}
+
 pub struct MatchTree {
   kind: Kind,
   on_no_match: Option<OnMatch>,
@@ -52,7 +65,7 @@ struct OnMatch {
 
 enum Then {
   Tree(Box<MatchTree>),
-  Routes(Vec<usize>),
+  Actions(Vec<usize>),
 }
 
 enum Predicate {
@@ -63,7 +76,12 @@ enum Predicate {
 }
 
 impl MatchTree {
+  /// A virtual host's tree, whose actions are routes.
   pub fn new(m: &Matcher, add: &mut AddRoute) -> Result<Self, String> {
+    Self::with_actions(m, Inputs::RouteTable, &mut |a| route_action(a, add))
+  }
+
+  pub fn with_actions(m: &Matcher, inputs: Inputs, add: &mut AddAction) -> Result<Self, String> {
     let kind = match &m.matcher_type {
       None => Kind::Any,
       Some(MatcherType::MatcherList(list)) => {
@@ -77,24 +95,36 @@ impl MatchTree {
             .as_ref()
             .ok_or("field matcher has no predicate")?;
           let on_match = f.on_match.as_ref().ok_or("field matcher has no on_match")?;
-          matchers.push((Predicate::new(predicate)?, OnMatch::new(on_match, add)?));
+          matchers.push((
+            Predicate::new(predicate, inputs)?,
+            OnMatch::new(on_match, inputs, add)?,
+          ));
         }
         Kind::List(matchers)
       },
       Some(MatcherType::MatcherTree(tree)) => {
-        let input = header_input(tree.input.as_ref().ok_or("matcher_tree has no input")?)?;
+        let input = header_input(
+          tree.input.as_ref().ok_or("matcher_tree has no input")?,
+          inputs,
+        )?;
         match &tree.tree_type {
           Some(TreeType::ExactMatchMap(map)) => {
             let mut children = HashMap::new();
             for (key, on_match) in sorted(map)? {
-              children.insert(key.as_bytes().to_vec(), OnMatch::new(on_match, add)?);
+              children.insert(
+                key.as_bytes().to_vec(),
+                OnMatch::new(on_match, inputs, add)?,
+              );
             }
             Kind::Exact(input, children)
           },
           Some(TreeType::PrefixMatchMap(map)) => {
             let mut children = Vec::new();
             for (key, on_match) in sorted(map)? {
-              children.push((key.as_bytes().to_vec(), OnMatch::new(on_match, add)?));
+              children.push((
+                key.as_bytes().to_vec(),
+                OnMatch::new(on_match, inputs, add)?,
+              ));
             }
             children.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
             Kind::Prefix(input, children)
@@ -113,13 +143,13 @@ impl MatchTree {
     let on_no_match = m
       .on_no_match
       .as_ref()
-      .map(|o| OnMatch::new(o, add))
+      .map(|o| OnMatch::new(o, inputs, add))
       .transpose()?;
     Ok(Self { kind, on_no_match })
   }
 
-  /// The routes of the action the request headers match, if any.
-  pub fn routes(&self, headers: &HeaderMap) -> Option<&[usize]> {
+  /// The indexes of the action the request headers match, if any.
+  pub fn actions(&self, headers: &HeaderMap) -> Option<&[usize]> {
     let on_no_match = || resolve(self.on_no_match.as_ref(), headers);
     match &self.kind {
       Kind::Any => on_no_match(),
@@ -152,8 +182,8 @@ impl MatchTree {
 fn resolve<'a>(on_match: Option<&'a OnMatch>, headers: &HeaderMap) -> Option<&'a [usize]> {
   let on_match = on_match?;
   let routes = match &on_match.then {
-    Then::Tree(tree) => tree.routes(headers)?,
-    Then::Routes(routes) => routes,
+    Then::Tree(tree) => tree.actions(headers)?,
+    Then::Actions(actions) => actions,
   };
   (!on_match.keep_matching).then_some(routes)
 }
@@ -168,10 +198,12 @@ fn sorted(map: &MatchMap) -> Result<Vec<(&String, &OnMatchProto)>, String> {
 }
 
 impl OnMatch {
-  fn new(o: &OnMatchProto, add: &mut AddRoute) -> Result<Self, String> {
+  fn new(o: &OnMatchProto, inputs: Inputs, add: &mut AddAction) -> Result<Self, String> {
     let then = match &o.on_match {
-      Some(on_match::OnMatch::Matcher(m)) => Then::Tree(Box::new(MatchTree::new(m, add)?)),
-      Some(on_match::OnMatch::Action(a)) => Then::Routes(action(a, add)?),
+      Some(on_match::OnMatch::Matcher(m)) => {
+        Then::Tree(Box::new(MatchTree::with_actions(m, inputs, add)?))
+      },
+      Some(on_match::OnMatch::Action(a)) => Then::Actions(add(a)?),
       Some(_) | None => return Err("on_match has neither a matcher nor an action".to_string()),
     };
     Ok(Self {
@@ -181,10 +213,8 @@ impl OnMatch {
   }
 }
 
-fn action(a: &TypedExtensionConfig, add: &mut AddRoute) -> Result<Vec<usize>, String> {
-  let any = a.typed_config.as_ref();
-  let type_url = any.map_or("", |a| a.type_url.as_str());
-  let value = any.map_or(&[][..], |a| &a.value[..]);
+fn route_action(a: &TypedExtensionConfig, add: &mut AddRoute) -> Result<Vec<usize>, String> {
+  let (type_url, value) = typed_value(a);
   let decode_error = |e: prost::DecodeError| format!("action '{}': {e}", a.name);
   if type_url == RouteProto::type_url() {
     let route = RouteProto::decode(value).map_err(decode_error)?;
@@ -194,13 +224,28 @@ fn action(a: &TypedExtensionConfig, add: &mut AddRoute) -> Result<Vec<usize>, St
     let list = RouteList::decode(value).map_err(decode_error)?;
     return list.routes.iter().map(add).collect();
   }
-  Err(format!(
+  Err(unknown_extension(a))
+}
+
+/// The type URL and value of an extension's typed config.
+pub fn typed_value(a: &TypedExtensionConfig) -> (&str, &[u8]) {
+  let any = a.typed_config.as_ref();
+  (
+    any.map_or("", |a| a.type_url.as_str()),
+    any.map_or(&[][..], |a| &a.value[..]),
+  )
+}
+
+/// Envoy's error for an extension of a type it has no factory for.
+pub fn unknown_extension(a: &TypedExtensionConfig) -> String {
+  let (type_url, _) = typed_value(a);
+  format!(
     "Didn't find a registered implementation for '{}' with type URL: '{}'",
     a.name,
     type_url
       .strip_prefix("type.googleapis.com/")
       .unwrap_or(type_url)
-  ))
+  )
 }
 
 const FILTER_STATE_INPUT: &str =
@@ -212,8 +257,8 @@ const DYNAMIC_MODULE_INPUTS: [&str; 2] = [
 ];
 
 /// The lowercased header name of an `HttpRequestHeaderMatchInput`, the only input HCM v2 takes
-/// of those `RouteActionValidationVisitor` allows.
-fn header_input(input: &TypedExtensionConfig) -> Result<Vec<u8>, String> {
+/// of those `RouteActionValidationVisitor` allows, or of any HTTP input.
+fn header_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Vec<u8>, String> {
   let any = input.typed_config.as_ref();
   let type_url = any.map_or("", |a| a.type_url.as_str());
   if type_url == HttpRequestHeaderMatchInput::type_url() {
@@ -231,6 +276,9 @@ fn header_input(input: &TypedExtensionConfig) -> Result<Vec<u8>, String> {
       ));
     }
     return Ok(h.header_name.to_ascii_lowercase().into_bytes());
+  }
+  if matches!(inputs, Inputs::Http) {
+    return Err(format!("match tree input {type_url} is not supported yet"));
   }
   if type_url == FILTER_STATE_INPUT || DYNAMIC_MODULE_INPUTS.contains(&type_url) {
     return Err(format!(
@@ -253,9 +301,9 @@ fn input_value(headers: &HeaderMap, name: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl Predicate {
-  fn new(p: &PredicateProto) -> Result<Self, String> {
+  fn new(p: &PredicateProto, inputs: Inputs) -> Result<Self, String> {
     Ok(match &p.match_type {
-      Some(MatchType::SinglePredicate(s)) => single(s)?,
+      Some(MatchType::SinglePredicate(s)) => single(s, inputs)?,
       Some(MatchType::OrMatcher(l)) | Some(MatchType::AndMatcher(l)) => {
         if l.predicate.len() < 2 {
           return Err("or_matcher and and_matcher need at least 2 predicates".to_string());
@@ -263,7 +311,7 @@ impl Predicate {
         let list = l
           .predicate
           .iter()
-          .map(Predicate::new)
+          .map(|p| Predicate::new(p, inputs))
           .collect::<Result<_, _>>()?;
         if matches!(p.match_type, Some(MatchType::OrMatcher(_))) {
           Self::Or(list)
@@ -271,7 +319,7 @@ impl Predicate {
           Self::And(list)
         }
       },
-      Some(MatchType::NotMatcher(p)) => Self::Not(Box::new(Predicate::new(p)?)),
+      Some(MatchType::NotMatcher(p)) => Self::Not(Box::new(Predicate::new(p, inputs)?)),
       Some(_) | None => return Err("predicate has no match_type".to_string()),
     })
   }
@@ -286,8 +334,11 @@ impl Predicate {
   }
 }
 
-fn single(s: &SinglePredicate) -> Result<Predicate, String> {
-  let name = header_input(s.input.as_ref().ok_or("single_predicate has no input")?)?;
+fn single(s: &SinglePredicate, inputs: Inputs) -> Result<Predicate, String> {
+  let name = header_input(
+    s.input.as_ref().ok_or("single_predicate has no input")?,
+    inputs,
+  )?;
   match &s.matcher {
     Some(single_predicate::Matcher::ValueMatch(m)) => {
       Ok(Predicate::Header(name, string_matcher(m)?))
@@ -478,7 +529,7 @@ pub(crate) mod tests {
       h.add(k.as_bytes(), v.as_bytes());
     }
     tree
-      .routes(&h)
+      .actions(&h)
       .map(|r| r.iter().map(|i| names[*i].clone()).collect())
   }
 

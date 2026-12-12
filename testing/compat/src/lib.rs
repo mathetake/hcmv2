@@ -615,6 +615,36 @@ pub struct Additions<'a> {
 
 const ROUTE_CONFIG: &str = r#"route_config:
   validate_clusters: false
+  cluster_specifier_plugins:
+  - extension:
+      name: by-header
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.router.cluster_specifiers.matcher.v3.MatcherClusterSpecifier
+        cluster_matcher:
+          matcher_tree:
+            input:
+              name: cluster
+              typed_config:
+                "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                header_name: x-cluster
+            exact_match_map:
+              map:
+                prod:
+                  action:
+                    name: cluster
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.router.cluster_specifiers.matcher.v3.ClusterAction
+                      cluster: backend
+                missing:
+                  action:
+                    name: cluster
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.router.cluster_specifiers.matcher.v3.ClusterAction
+                      cluster: nonexistent
+  - extension:
+      name: unknown
+      typed_config: {"@type": type.googleapis.com/envoy.config.core.v3.Locality}
+    is_optional: true
   ignore_path_parameters_in_path_matching: true
   request_headers_to_add:
   - header: {key: x-rc, value: rc}
@@ -1160,6 +1190,42 @@ const ROUTE_CONFIG: &str = r#"route_config:
             match: {prefix: "/public"}
             name: public
             direct_response: {status: 200, body: {inline_string: public}}
+  - name: plugins
+    domains: ["plugins.example.com"]
+    routes:
+    - match: {prefix: "/optional"}
+      route: {cluster_specifier_plugin: unknown}
+    - match: {prefix: "/optional"}
+      name: after-optional
+      route: {cluster: backend}
+    - match: {prefix: "/named"}
+      name: named
+      route: {cluster_specifier_plugin: by-header}
+    - match: {prefix: "/inline"}
+      name: inline
+      route:
+        inline_cluster_specifier_plugin:
+          extension:
+            name: inline
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.router.cluster_specifiers.matcher.v3.MatcherClusterSpecifier
+              cluster_matcher:
+                matcher_list:
+                  matchers:
+                  - predicate:
+                      single_predicate:
+                        input:
+                          name: env
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                            header_name: x-env
+                        value_match: {prefix: "pro"}
+                    on_match:
+                      action:
+                        name: cluster
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.router.cluster_specifiers.matcher.v3.ClusterAction
+                          cluster: backend
   - name: perfilter
     domains: ["perfilter.example.com"]
     typed_per_filter_config:

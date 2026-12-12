@@ -644,6 +644,40 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     (
+      "cluster_specifier_plugins",
+      vec![
+        req(
+          "/named",
+          "Host: plugins.example.com\r\nx-cluster: prod\r\nx-attributes: 1\r\n",
+        ),
+        req(
+          "/named",
+          "Host: plugins.example.com\r\nx-cluster: missing\r\n",
+        ),
+        req(
+          "/named",
+          "Host: plugins.example.com\r\nx-cluster: qa\r\nx-attributes: 1\r\n",
+        ),
+        req("/named", "Host: plugins.example.com\r\n"),
+        req(
+          "/inline",
+          "Host: plugins.example.com\r\nx-env: production\r\n",
+        ),
+        req("/inline", "Host: plugins.example.com\r\nx-env: dev\r\n"),
+        req(
+          "/optional",
+          "Host: plugins.example.com\r\nx-attributes: 1\r\n",
+        ),
+      ],
+    ),
+    (
+      "cluster_specifier_plugins_on_a_refresh",
+      vec![req(
+        "/named",
+        "Host: plugins.example.com\r\nx-cluster: missing\r\nx-refresh-cluster: prod\r\n",
+      )],
+    ),
+    (
       "reset_in_the_request",
       vec![req("/", &format!("{host}x-control: request:reset\r\n"))],
     ),
