@@ -28,6 +28,11 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `/repeated`: 200 with repeated headers, some of which Envoy keeps inline.
 /// - `/slow...`: 200 after a second.
 /// - `/slow-body...`: the head and part of a chunked body, the rest after a second.
+/// - `/r/...`: for retries, depending on what the path contains, when the request says it is the
+///   first attempt (`x-envoy-attempt-count: 1`): `fail-first` gets 503, `reset-first` a closed
+///   connection, `slow-first` its response after a second, `conflict-first` 409, `header-first` 200
+///   with `x-upstream-retry`, and `grpc-first` 200 with `grpc-status: 14`. `always-503` always gets
+///   503 with a body. Other attempts get the default response.
 /// - anything else: 200 with `x-backend: 1` and body `ok`.
 pub struct Backend {
   pub port: u16,
@@ -61,7 +66,35 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       return;
     };
     let head = raw.starts_with(b"HEAD ");
+    let first_attempt = header_value(&raw, "x-envoy-attempt-count").as_deref() == Some("1");
     log.lock().unwrap().push(raw);
+    if let Some(retry_path) = path.strip_prefix("/r/") {
+      let has = |s: &str| retry_path.contains(s);
+      let response: &[u8] = if has("always-503") {
+        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 11\r\n\r\nunavailable"
+      } else if !first_attempt {
+        b"HTTP/1.1 200 OK\r\nx-backend: 1\r\ncontent-length: 2\r\n\r\nok"
+      } else if has("fail-first") {
+        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n"
+      } else if has("reset-first") {
+        return;
+      } else if has("slow-first") {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nslow"
+      } else if has("conflict-first") {
+        b"HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\n\r\n"
+      } else if has("header-first") {
+        b"HTTP/1.1 200 OK\r\nx-upstream-retry: 1\r\ncontent-length: 2\r\n\r\nno"
+      } else if has("grpc-first") {
+        b"HTTP/1.1 200 OK\r\ngrpc-status: 14\r\ncontent-length: 0\r\n\r\n"
+      } else {
+        b"HTTP/1.1 200 OK\r\nx-backend: 1\r\ncontent-length: 2\r\n\r\nok"
+      };
+      if conn.write_all(response).is_err() || close {
+        return;
+      }
+      continue;
+    }
     if path.starts_with("/slow-body") {
       let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n");
       std::thread::sleep(std::time::Duration::from_secs(1));
@@ -129,6 +162,18 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       return;
     }
   }
+}
+
+/// The value of the first header `name` in a raw request head.
+fn header_value(raw: &[u8], name: &str) -> Option<String> {
+  let head = &raw[.. raw.windows(4).position(|w| w == b"\r\n\r\n")?];
+  String::from_utf8_lossy(head)
+    .lines()
+    .skip(1)
+    .find_map(|line| {
+      let (k, v) = line.split_once(':')?;
+      k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+    })
 }
 
 /// Reads one request; returns its raw bytes, path, decoded body and whether it asked to close.
@@ -372,6 +417,57 @@ const ROUTE_CONFIG: &str = r#"route_config:
     - match: {prefix: "/"}
       route: {cluster: backend}
       request_headers_to_add: [{header: {key: x-attempt, value: "%REQ(x-envoy-attempt-count)%"}}]
+  - name: retries
+    domains: ["retries.example.com"]
+    include_request_attempt_count: true
+    include_attempt_count_in_response: true
+    include_is_timeout_retry_header: true
+    retry_policy: {retry_on: reset}
+    routes:
+    - match: {prefix: "/r/policy/"}
+      route:
+        cluster: backend
+        retry_policy: {retry_on: 5xx, num_retries: 2}
+    - match: {prefix: "/r/limited/"}
+      route:
+        cluster: backend
+        retry_policy: {retry_on: 5xx}
+      per_request_buffer_limit_bytes: 4
+    - match: {prefix: "/r/per-try/"}
+      route:
+        cluster: backend
+        timeout: 3s
+        retry_policy: {retry_on: 5xx, per_try_timeout: 0.2s}
+    - match: {prefix: "/r/4xx/"}
+      route:
+        cluster: backend
+        retry_policy: {retry_on: retriable-4xx, retry_back_off: {base_interval: 0.001s}}
+    - match: {prefix: "/r/codes/"}
+      route:
+        cluster: backend
+        retry_policy: {retry_on: retriable-status-codes, retriable_status_codes: [503]}
+    - match: {prefix: "/r/headers/"}
+      route:
+        cluster: backend
+        retry_policy:
+          retry_on: retriable-headers
+          retriable_headers: [{name: x-upstream-retry}]
+    - match: {prefix: "/r/grpc/"}
+      route:
+        cluster: backend
+        retry_policy: {retry_on: "unavailable,cancelled"}
+    - match: {prefix: "/r/request-headers/"}
+      route:
+        cluster: backend
+        retry_policy:
+          retry_on: 5xx
+          retriable_request_headers: [{name: x-retry-me}]
+    - match: {prefix: "/r/dead/"}
+      route:
+        cluster: dead
+        retry_policy: {retry_on: connect-failure, num_retries: 1}
+    - match: {prefix: "/r/"}
+      route: {cluster: backend}
   - name: all
     domains: ["*"]
     request_headers_to_add:
@@ -449,6 +545,8 @@ const ROUTE_CONFIG: &str = r#"route_config:
       direct_response: {status: 200, body: {inline_string: "no invert match"}}
     - match: {prefix: "/missing-cluster"}
       route: {cluster: missing}
+    - match: {prefix: "/dead"}
+      route: {cluster: dead}
     - match: {prefix: "/cluster-header"}
       route: {cluster_header: x-cluster}
     - match: {prefix: "/timeout"}
@@ -579,6 +677,14 @@ static_resources:
       - lb_endpoints:
         - endpoint:
             address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: dead
+    type: STATIC
+    load_assignment:
+      cluster_name: dead
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: 1}}}}
 "#
   )
 }
@@ -786,12 +892,22 @@ fn read_chunked(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Vec<u8>, Stri
 
 /// Renders a request the backend received with run-specific values replaced.
 pub fn normalize_request(raw: &[u8]) -> String {
-  String::from_utf8_lossy(raw)
+  let text = String::from_utf8_lossy(raw);
+  // A retry's timeout is what is left of the route timeout, which depends on timing.
+  let retry = text.split("\r\n").any(|line| {
+    line
+      .to_ascii_lowercase()
+      .strip_prefix("x-envoy-attempt-count:")
+      .is_some_and(|v| v.trim() != "1")
+  });
+  text
     .split("\r\n")
     .map(|line| {
       let lower = line.to_ascii_lowercase();
       if lower.starts_with("x-request-id:") {
         format!("{}: *", &line[.. "x-request-id".len()])
+      } else if retry && lower.starts_with("x-envoy-expected-rq-timeout-ms:") {
+        format!("{}: *", &line[.. "x-envoy-expected-rq-timeout-ms".len()])
       } else {
         line.to_string()
       }

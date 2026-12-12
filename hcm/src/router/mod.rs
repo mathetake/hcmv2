@@ -5,6 +5,7 @@
 mod ignored;
 pub mod matcher;
 pub mod mutation;
+mod retry;
 
 use crate::headers::HeaderMap;
 use envoy_types::pb::envoy::config::core::v3::data_source::Specifier as DataSpecifier;
@@ -38,6 +39,7 @@ pub use ignored::ignored_fields;
 use matcher::{full_regex, headers_match, query_params, HeaderMatcher, QueryParameterMatcher};
 use mutation::HeaderMutations;
 use regex::Regex;
+pub use retry::{ResetReason, RetryPolicy, RetryState, RetryStatus};
 use std::collections::HashMap;
 
 /// The route timeout when a route sets none.
@@ -65,9 +67,13 @@ struct VirtualHost {
   require_tls: TlsRequirementType,
   /// The virtual host's retry policy's `per_try_timeout`, for routes without a retry policy.
   per_try_timeout_ms: Option<u64>,
+  retry_policy: Option<RetryPolicy>,
   hedge_on_per_try_timeout: Option<bool>,
   attempt_count_in_request: bool,
   attempt_count_in_response: bool,
+  timeout_retry_header: bool,
+  request_body_buffer_limit: Option<u64>,
+  per_request_buffer_limit: Option<u64>,
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
 }
@@ -83,6 +89,8 @@ struct Route {
   action: RouteActionKind,
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
+  request_body_buffer_limit: Option<u64>,
+  per_request_buffer_limit: Option<u64>,
 }
 
 enum PathMatcher {
@@ -107,6 +115,7 @@ struct Forward {
   timeout_ms: u64,
   /// The route's retry policy's `per_try_timeout`, if the route has a retry policy.
   per_try_timeout_ms: Option<u64>,
+  retry_policy: Option<RetryPolicy>,
   hedge_on_per_try_timeout: Option<bool>,
   max_grpc_timeout_ms: Option<u64>,
   grpc_timeout_offset_ms: Option<u64>,
@@ -302,13 +311,33 @@ pub struct Timeouts {
   pub hedge_on_per_try_timeout: bool,
   /// A timeout replies 204 instead of 504, for `x-envoy-upstream-rq-timeout-alt-response`.
   pub alt_response: bool,
+  /// The upstream learns the timeout from `grpc-timeout` too, for `max_grpc_timeout`.
+  pub grpc_timeout: bool,
+}
+
+/// A retry of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attempt {
+  /// The attempt count, 2 for the first retry.
+  pub count: u32,
+  /// The retry follows a per-try timeout.
+  pub timeout_retry: bool,
+  /// The time since the request was complete.
+  pub elapsed_ms: u64,
 }
 
 /// What the router does with a request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Decision {
   /// Send the request, as the route changed it, to the cluster.
-  Forward { cluster: String, timeouts: Timeouts },
+  Forward {
+    cluster: String,
+    timeouts: Timeouts,
+    /// The request's retries, if it may be retried.
+    retry: Option<RetryState>,
+    /// How much of the request body the router keeps for retries, `calculateEffectiveBufferLimit`.
+    buffer_limit: u64,
+  },
   /// Reply locally, as the router's `sendLocalReply` does.
   Reply {
     status: u32,
@@ -543,8 +572,19 @@ impl RouteTable {
           return reply;
         }
         let cluster = s.cluster.clone().unwrap_or_default();
-        let timeouts = self.finalize_request_headers(s, vh, route, f, headers, settings);
-        return Decision::Forward { cluster, timeouts };
+        let (timeouts, retry) = self.finalize_request_headers(s, vh, route, f, headers, settings);
+        let buffer_limit = route
+          .request_body_buffer_limit
+          .or(vh.request_body_buffer_limit)
+          .or(route.per_request_buffer_limit)
+          .or(vh.per_request_buffer_limit)
+          .unwrap_or(DEFAULT_BUFFER_LIMIT);
+        return Decision::Forward {
+          cluster,
+          timeouts,
+          retry,
+          buffer_limit,
+        };
       },
       RouteActionKind::DirectResponse { status, body } => (*status, body.clone(), None),
       RouteActionKind::Redirect(r) => (r.status, Vec::new(), Some(r.as_ref())),
@@ -585,7 +625,7 @@ impl RouteTable {
     f: &Forward,
     h: &mut HeaderMap,
     settings: &RouterSettings,
-  ) -> Timeouts {
+  ) -> (Timeouts, Option<RetryState>) {
     let per_try_timeout_ms = f.per_try_timeout_ms.or(vh.per_try_timeout_ms).unwrap_or(0);
     let mut hedge_on_per_try_timeout = f
       .hedge_on_per_try_timeout
@@ -660,16 +700,51 @@ impl RouteTable {
     }
 
     let alt_response = h.contains(b"x-envoy-upstream-rq-timeout-alt-response");
+    let default_policy = RetryPolicy::default();
+    let policy = f
+      .retry_policy
+      .as_ref()
+      .or(vh.retry_policy.as_ref())
+      .unwrap_or(&default_policy);
+    let retry = RetryState::new(policy, h);
     // The router consumes these after choosing a host, so they never reach the upstream.
     for consumed in CONSUMED_HEADERS {
       h.remove(consumed);
     }
-    Timeouts {
+    let timeouts = Timeouts {
       global_ms,
       per_try_ms,
       hedge_on_per_try_timeout,
       alt_response,
+      grpc_timeout: is_grpc_request(h) && f.max_grpc_timeout_ms.is_some(),
+    };
+    (timeouts, retry)
+  }
+
+  /// The router's `continueDoRetry`: readies the request headers for another try.
+  pub fn prepare_retry(
+    &self,
+    s: &Selected,
+    h: &mut HeaderMap,
+    attempt: &Attempt,
+    timeouts: &Timeouts,
+    settings: &RouterSettings,
+  ) {
+    let vh = &self.vhosts[s.vhost];
+    if vh.attempt_count_in_request {
+      h.set_in_place(ATTEMPT_COUNT, attempt.count.to_string().as_bytes());
     }
+    if vh.timeout_retry_header {
+      h.set_in_place(
+        b"x-envoy-is-timeout-retry",
+        if attempt.timeout_retry {
+          b"true"
+        } else {
+          b"false"
+        },
+      );
+    }
+    set_timeout_headers(timeouts, attempt.elapsed_ms, h, settings);
   }
 
   /// Changes response headers as the route says, as `finalizeResponseHeaders` does. The TLS
@@ -712,8 +787,43 @@ const CONSUMED_HEADERS: &[&[u8]] = &[
   b"x-envoy-upstream-rq-per-try-timeout-ms",
 ];
 
-/// The router sends no retries, so every request and response is the first attempt.
 pub const ATTEMPT_COUNT: &[u8] = b"x-envoy-attempt-count";
+
+/// The stream buffer limit, which is the listener's default `per_connection_buffer_limit_bytes`.
+const DEFAULT_BUFFER_LIMIT: u64 = 1024 * 1024;
+
+/// `FilterUtility::setTimeoutHeaders`: tells the upstream how long it has.
+fn set_timeout_headers(
+  t: &Timeouts,
+  elapsed_ms: u64,
+  h: &mut HeaderMap,
+  settings: &RouterSettings,
+) {
+  let mut expected = if t.per_try_ms == 0 || t.hedge_on_per_try_timeout {
+    t.global_ms
+  } else {
+    t.per_try_ms
+  };
+  if expected == 0 {
+    return;
+  }
+  if t.global_ms > 0 {
+    expected = if elapsed_ms >= t.global_ms {
+      1
+    } else {
+      expected.min(t.global_ms - elapsed_ms)
+    };
+  }
+  if !settings.suppress_envoy_headers {
+    h.set_in_place(
+      b"x-envoy-expected-rq-timeout-ms",
+      expected.to_string().as_bytes(),
+    );
+  }
+  if t.grpc_timeout {
+    h.set_in_place(b"grpc-timeout", grpc_timeout_value(expected).as_bytes());
+  }
+}
 
 /// The router's `FilterUtility::finalTimeout` and `setTimeoutHeaders` for a first try: the
 /// route's timeout, overridden by the request's timeout headers, which are then removed. The
@@ -764,22 +874,14 @@ fn final_timeout(
   if per_try >= global && global != 0 {
     per_try = 0;
   }
-  let mut expected = if per_try == 0 || hedge_on_per_try_timeout {
-    global
-  } else {
-    per_try
+  let timeouts = Timeouts {
+    global_ms: global,
+    per_try_ms: per_try,
+    hedge_on_per_try_timeout,
+    grpc_timeout: grpc && f.max_grpc_timeout_ms.is_some(),
+    ..Default::default()
   };
-  if expected > 0 {
-    if global > 0 {
-      expected = expected.min(global);
-    }
-    if !settings.suppress_envoy_headers {
-      h.set_in_place(EXPECTED, expected.to_string().as_bytes());
-    }
-    if grpc && f.max_grpc_timeout_ms.is_some() {
-      h.set_in_place(b"grpc-timeout", grpc_timeout_value(expected).as_bytes());
-    }
-  }
+  set_timeout_headers(&timeouts, 0, h, settings);
   (global, per_try)
 }
 
@@ -951,6 +1053,7 @@ fn rewrite_path(
 }
 
 impl VirtualHost {
+  #[allow(deprecated)]
   fn new(vh: &VirtualHostProto) -> Result<Self, String> {
     if vh.matcher.is_some() {
       return Err("matcher is not supported yet".to_string());
@@ -967,9 +1070,16 @@ impl VirtualHost {
         .retry_policy
         .as_ref()
         .map(|p| p.per_try_timeout.as_ref().map_or(0, millis)),
+      retry_policy: vh.retry_policy.as_ref().map(RetryPolicy::new).transpose()?,
       hedge_on_per_try_timeout: vh.hedge_policy.as_ref().map(|p| p.hedge_on_per_try_timeout),
       attempt_count_in_request: vh.include_request_attempt_count,
       attempt_count_in_response: vh.include_attempt_count_in_response,
+      timeout_retry_header: vh.include_is_timeout_retry_header,
+      request_body_buffer_limit: vh.request_body_buffer_limit.as_ref().map(|v| v.value),
+      per_request_buffer_limit: vh
+        .per_request_buffer_limit_bytes
+        .as_ref()
+        .map(|v| u64::from(v.value)),
       request_mutations: HeaderMutations::new(
         &vh.request_headers_to_add,
         &vh.request_headers_to_remove,
@@ -995,13 +1105,14 @@ impl VirtualHost {
   }
 }
 
-fn millis(d: &envoy_types::pb::google::protobuf::Duration) -> u64 {
+pub(crate) fn millis(d: &envoy_types::pb::google::protobuf::Duration) -> u64 {
   (d.seconds.max(0) as u64)
     .saturating_mul(1000)
     .saturating_add((d.nanos.max(0) as u64) / 1_000_000)
 }
 
 impl Route {
+  #[allow(deprecated)]
   fn new(r: &RouteProto) -> Result<Self, String> {
     let m = r.r#match.as_ref().ok_or("match is required")?;
     let case_sensitive = m.case_sensitive.as_ref().is_none_or(|v| v.value);
@@ -1095,6 +1206,11 @@ impl Route {
         &r.response_headers_to_add,
         &r.response_headers_to_remove,
       )?,
+      request_body_buffer_limit: r.request_body_buffer_limit.as_ref().map(|v| v.value),
+      per_request_buffer_limit: r
+        .per_request_buffer_limit_bytes
+        .as_ref()
+        .map(|v| u64::from(v.value)),
     })
   }
 
@@ -1233,6 +1349,7 @@ impl Forward {
         .retry_policy
         .as_ref()
         .map(|p| p.per_try_timeout.as_ref().map_or(0, millis)),
+      retry_policy: ra.retry_policy.as_ref().map(RetryPolicy::new).transpose()?,
       hedge_on_per_try_timeout: ra.hedge_policy.as_ref().map(|p| p.hedge_on_per_try_timeout),
       max_grpc_timeout_ms: ra.max_grpc_timeout.as_ref().map(millis),
       grpc_timeout_offset_ms: ra.grpc_timeout_offset.as_ref().map(millis),

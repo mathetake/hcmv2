@@ -8,13 +8,24 @@ fn set<T: Default + PartialEq>(v: &T) -> bool {
   *v != T::default()
 }
 
-/// A retry policy only matters to HCM v2 for its `per_try_timeout`.
-fn retries(p: &Option<RetryPolicy>) -> bool {
-  p.as_ref().is_some_and(|p| {
-    let mut p = p.clone();
-    p.per_try_timeout = None;
-    set(&p)
-  })
+/// The retry policy fields HCM v2 does not act on.
+fn retry_fields(p: &Option<RetryPolicy>) -> [(&'static str, bool); 7] {
+  let p = p.clone().unwrap_or_default();
+  [
+    ("per_try_idle_timeout", set(&p.per_try_idle_timeout)),
+    ("retry_priority", set(&p.retry_priority)),
+    ("retry_host_predicate", set(&p.retry_host_predicate)),
+    ("retry_options_predicates", set(&p.retry_options_predicates)),
+    (
+      "host_selection_retry_max_attempts",
+      set(&p.host_selection_retry_max_attempts),
+    ),
+    (
+      "rate_limited_retry_back_off",
+      set(&p.rate_limited_retry_back_off),
+    ),
+    ("refresh_cluster_on_retry", p.refresh_cluster_on_retry),
+  ]
 }
 
 /// The ignored fields, as `level.field`, each named once.
@@ -45,28 +56,16 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
         ("rate_limits", set(&vh.rate_limits)),
         ("cors", set(&vh.cors)),
         ("typed_per_filter_config", set(&vh.typed_per_filter_config)),
-        ("retry_policy", retries(&vh.retry_policy)),
         (
           "retry_policy_typed_config",
           set(&vh.retry_policy_typed_config),
         ),
         ("hedge_policy", set(&vh.hedge_policy)),
-        (
-          "include_is_timeout_retry_header",
-          vh.include_is_timeout_retry_header,
-        ),
-        (
-          "per_request_buffer_limit_bytes",
-          set(&vh.per_request_buffer_limit_bytes),
-        ),
-        (
-          "request_body_buffer_limit",
-          set(&vh.request_body_buffer_limit),
-        ),
         ("request_mirror_policies", set(&vh.request_mirror_policies)),
         ("route_specifiers", set(&vh.route_specifiers)),
       ],
     );
+    note("virtual_host.retry_policy", &retry_fields(&vh.retry_policy));
     for r in &vh.routes {
       note(
         "route",
@@ -74,15 +73,7 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
           ("decorator", set(&r.decorator)),
           ("typed_per_filter_config", set(&r.typed_per_filter_config)),
           ("tracing", set(&r.tracing)),
-          (
-            "per_request_buffer_limit_bytes",
-            set(&r.per_request_buffer_limit_bytes),
-          ),
           ("stat_prefix", set(&r.stat_prefix)),
-          (
-            "request_body_buffer_limit",
-            set(&r.request_body_buffer_limit),
-          ),
           ("route_specifiers", set(&r.route_specifiers)),
         ],
       );
@@ -95,7 +86,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
               ("idle_timeout", set(&a.idle_timeout)),
               ("flush_timeout", set(&a.flush_timeout)),
               ("early_data_policy", set(&a.early_data_policy)),
-              ("retry_policy", retries(&a.retry_policy)),
               (
                 "retry_policy_typed_config",
                 set(&a.retry_policy_typed_config),
@@ -114,6 +104,7 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
               ("max_stream_duration", set(&a.max_stream_duration)),
             ],
           );
+          note("route.route.retry_policy", &retry_fields(&a.retry_policy));
           if let Some(ClusterSpecifier::WeightedClusters(w)) = &a.cluster_specifier {
             note(
               "route.route.weighted_clusters",
@@ -159,9 +150,14 @@ mod tests {
   use envoy_types::pb::google::protobuf::Duration;
 
   #[test]
+  #[allow(deprecated)]
   fn names_each_ignored_field_once() {
     let per_try_only = with(|p: &mut RetryPolicy| p.per_try_timeout = Some(Duration::default()));
-    let with_retries = with(|p: &mut RetryPolicy| p.retry_on = "5xx".to_string());
+    let with_retries = with(|p: &mut RetryPolicy| {
+      p.retry_on = "5xx".to_string();
+      p.retry_host_predicate = vec![Default::default()];
+      p.refresh_cluster_on_retry = true;
+    });
     let forward = |retry: &RetryPolicy| {
       with(|r: &mut Route| {
         r.stat_prefix = "s".to_string();
@@ -182,8 +178,11 @@ mod tests {
     let rc = with(|rc: &mut RouteConfiguration| {
       rc.virtual_hosts = vec![
         with(|vh: &mut VirtualHost| {
-          vh.retry_policy = Some(per_try_only.clone());
+          vh.retry_policy = Some(with(|p: &mut RetryPolicy| {
+            p.per_try_idle_timeout = Some(Duration::default());
+          }));
           vh.include_is_timeout_retry_header = true;
+          vh.per_request_buffer_limit_bytes = Some(Default::default());
           vh.routes = vec![forward(&per_try_only), forward(&with_retries)];
         }),
         with(|vh: &mut VirtualHost| {
@@ -204,11 +203,12 @@ mod tests {
       ignored_fields(&rc),
       vec![
         "route_config.typed_per_filter_config",
-        "virtual_host.include_is_timeout_retry_header",
+        "virtual_host.retry_policy.per_try_idle_timeout",
         "route.stat_prefix",
         "route.route.weighted_clusters.runtime_key_prefix",
         "route.route.weighted_clusters.clusters.typed_per_filter_config",
-        "route.route.retry_policy",
+        "route.route.retry_policy.retry_host_predicate",
+        "route.route.retry_policy.refresh_cluster_on_retry",
         "virtual_host.hedge_policy",
         "route.direct_response.body_format",
       ]

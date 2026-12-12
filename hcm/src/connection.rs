@@ -10,7 +10,17 @@ use crate::filter_chain::{ChainOutput, FilterChain};
 use crate::headers::HeaderMap;
 use crate::path::{self, PathAction, PathSettings};
 use crate::request_headers::{self, DownstreamConnection, HeaderSettings};
-use crate::router::{self, Decision, RouteTable, RouterSettings, Selected, Timeouts};
+use crate::router::{
+  self,
+  Decision,
+  ResetReason,
+  RetryState,
+  RetryStatus,
+  RouteTable,
+  RouterSettings,
+  Selected,
+  Timeouts,
+};
 use crate::stream::{LocalReplyRequest, StreamState};
 use std::sync::Arc;
 
@@ -109,6 +119,8 @@ enum Timer {
   Route,
   /// The router's per-try timeout.
   PerTry,
+  /// The backoff before a retry.
+  Retry,
 }
 
 /// Why an upstream connection could not be had.
@@ -144,6 +156,23 @@ struct ActiveStream {
   /// The route and cluster the router forwarded the request with.
   forwarded: Option<(Selected, String)>,
   timeouts: Timeouts,
+  /// The request's retries, until the router gives up on retrying, `retry_state_`.
+  retry: Option<RetryState>,
+  /// The request body kept for retries, while the router may retry, and whether the request had
+  /// a body frame at all, as the router's decoding buffer does.
+  kept_body: Option<Vec<u8>>,
+  kept_frames: bool,
+  buffer_limit: u64,
+  /// The router's `attempt_count_`.
+  attempt: u32,
+  /// A retry waits for its backoff; the request has no upstream meanwhile.
+  retry_pending: bool,
+  /// The pending retry follows a per-try timeout.
+  timeout_retry: bool,
+  /// Some of the request went upstream, on any try, `upstream_request_started_`.
+  upstream_request_started: bool,
+  /// When the request was complete, `downstream_request_complete_time_`.
+  request_complete_ms: Option<u64>,
 }
 
 pub struct Connection {
@@ -161,6 +190,13 @@ pub struct Connection {
   /// The armed timers and their tokens.
   timers: Vec<(Timer, u64)>,
   next_timer_token: u64,
+}
+
+impl ActiveStream {
+  /// The router's `is_retry_`.
+  fn is_retry(&self) -> bool {
+    self.attempt > 1
+  }
 }
 
 impl Connection {
@@ -208,6 +244,9 @@ impl Connection {
       if let Upstream::Connecting { buffered, .. } =
         std::mem::replace(&mut self.upstream, Upstream::Ready { id })
       {
+        if let Some(s) = self.stream.as_mut() {
+          s.upstream_request_started |= !buffered.is_empty();
+        }
         self.send_upstream(buffered);
       }
       if self.stream.as_ref().is_some_and(|s| s.request_sent) {
@@ -229,6 +268,16 @@ impl Connection {
     }
     self.upstream = Upstream::None;
     self.client = Http1Client::default();
+    let reason = match failure {
+      UpstreamFailure::ClusterNotFound | UpstreamFailure::NoHealthyUpstream => None,
+      UpstreamFailure::Overflow => Some(ResetReason::Overflow),
+      UpstreamFailure::LocalConnectionFailure => Some(ResetReason::LocalConnectionFailure),
+      UpstreamFailure::RemoteConnectionFailure => Some(ResetReason::RemoteConnectionFailure),
+      UpstreamFailure::Timeout => Some(ResetReason::ConnectionTimeout),
+    };
+    if reason.is_some_and(|r| self.retry_on_reset(r, false)) {
+      return self.take_actions();
+    }
     self.stop_router_timers();
     if let Some(stream) = self.stream.as_mut() {
       stream.upstream_response_done = true;
@@ -238,7 +287,12 @@ impl Connection {
           .as_ref()
           .map_or(503, |(s, _)| self.shared.routes.cluster_not_found_status(s));
         let attempted = !matches!(failure, UpstreamFailure::ClusterNotFound);
-        let mut reply = failure_reply(failure, transport_failure_reason, cluster_not_found_status);
+        let mut reply = failure_reply(
+          failure,
+          transport_failure_reason,
+          cluster_not_found_status,
+          stream.is_retry(),
+        );
         if attempted {
           add_attempt_count(&self.shared.routes, stream, &mut reply);
         }
@@ -281,9 +335,29 @@ impl Connection {
       let Some(event) = self.client.poll() else {
         break;
       };
-      let Some(stream) = self.stream.as_mut() else {
+      if self.stream.is_none() {
         // A response with no request in flight; the upstream connection is out of sync.
         self.finish_upstream(false);
+        break;
+      }
+      match &event {
+        ClientEvent::Headers {
+          headers,
+          end_stream,
+        } if self.retry_on_headers(headers, *end_stream) => break,
+        ClientEvent::Error(e) if !self.response_started() => {
+          let reason = if *e == CodecError::PrematureClose {
+            ResetReason::ConnectionTermination
+          } else {
+            ResetReason::ProtocolError
+          };
+          if self.retry_on_reset(reason, false) {
+            break;
+          }
+        },
+        _ => {},
+      }
+      let Some(stream) = self.stream.as_mut() else {
         break;
       };
       let out = match event {
@@ -292,6 +366,9 @@ impl Connection {
           end_stream,
         } => {
           stream.upstream_response_done |= end_stream;
+          // Once the response starts, the router retries no more.
+          stream.retry = None;
+          stream.kept_body = None;
           let elapsed = self
             .shared
             .env
@@ -311,7 +388,7 @@ impl Connection {
               .routes
               .finalize_response_headers(selected, &mut headers, &request);
             if self.shared.routes.attempt_count_in_response(selected) {
-              headers.set_in_place(router::ATTEMPT_COUNT, b"1");
+              headers.set_in_place(router::ATTEMPT_COUNT, stream.attempt.to_string().as_bytes());
             }
           }
           stream.chain.state_mut().response_headers = Some(headers);
@@ -336,9 +413,9 @@ impl Connection {
               "upstream_reset_after_response_started{protocol_error}".to_string(),
             )
           } else if e == CodecError::PrematureClose {
-            upstream_reset_reply(503, "connection termination", "")
+            upstream_reset_reply(503, "connection termination", "", stream.is_retry())
           } else {
-            upstream_reset_reply(502, "protocol error", "")
+            upstream_reset_reply(502, "protocol error", "", stream.is_retry())
           };
           add_attempt_count(&self.shared.routes, stream, &mut reply);
           stream.chain.state_mut().request_local_reply(reply);
@@ -519,6 +596,15 @@ impl Connection {
       upstream_started_ms: 0,
       forwarded: None,
       timeouts: Timeouts::default(),
+      retry: None,
+      kept_body: None,
+      kept_frames: false,
+      buffer_limit: 0,
+      attempt: 1,
+      retry_pending: false,
+      timeout_retry: false,
+      upstream_request_started: false,
+      request_complete_ms: None,
     }
   }
 
@@ -602,6 +688,7 @@ impl Connection {
       };
       let id = stream.id;
       let request_was_complete = stream.request_sent;
+      let retry_pending = stream.retry_pending;
       let mut buf = Vec::new();
       let upstream = match output {
         ChainOutput::RequestHeaders { end_stream } => {
@@ -628,9 +715,17 @@ impl Connection {
               self.apply(out);
               continue;
             },
-            Decision::Forward { cluster, timeouts } => {
+            Decision::Forward {
+              cluster,
+              timeouts,
+              retry,
+              buffer_limit,
+            } => {
               stream.forwarded = selected.map(|s| (s, cluster));
               stream.timeouts = timeouts;
+              stream.kept_body = retry.as_ref().filter(|r| r.enabled()).map(|_| Vec::new());
+              stream.retry = retry;
+              stream.buffer_limit = buffer_limit;
             },
           }
           let h = stream
@@ -645,8 +740,24 @@ impl Connection {
           true
         },
         ChainOutput::RequestData { data, end_stream } => {
-          self.client.encode_request_data(&data, end_stream, &mut buf);
           stream.request_sent |= end_stream;
+          if let Some(kept) = stream.kept_body.as_mut() {
+            if (kept.len() + data.len()) as u64 > stream.buffer_limit {
+              // The router gives up on retries rather than buffer more.
+              stream.kept_body = None;
+              stream.retry = None;
+              if retry_pending {
+                self.retry_buffer_overflow();
+                continue;
+              }
+            } else {
+              kept.extend_from_slice(&data);
+              stream.kept_frames = true;
+            }
+          }
+          if !retry_pending {
+            self.client.encode_request_data(&data, end_stream, &mut buf);
+          }
           true
         },
         ChainOutput::RequestTrailers => {
@@ -656,7 +767,9 @@ impl Connection {
             .request_trailers
             .clone()
             .unwrap_or_default();
-          self.client.encode_request_trailers(&trailers, &mut buf);
+          if !retry_pending {
+            self.client.encode_request_trailers(&trailers, &mut buf);
+          }
           stream.request_sent = true;
           true
         },
@@ -716,14 +829,21 @@ impl Connection {
   /// The router's `onRequestComplete`: the route timeout starts when the request is complete, and
   /// the per-try timeout once the request also has its upstream connection.
   fn on_request_complete(&mut self) {
+    if self.stream.as_ref().is_some_and(|s| s.retry.is_some()) {
+      let now = self.shared.env.now_millis();
+      if let Some(s) = self.stream.as_mut() {
+        s.request_complete_ms = Some(now);
+      }
+    }
     let Some(s) = self.stream.as_ref() else {
       return;
     };
     if s.forwarded.is_none() || s.upstream_response_done {
       return;
     }
-    if s.timeouts.global_ms > 0 {
-      self.arm(Timer::Route, s.timeouts.global_ms);
+    let global_ms = s.timeouts.global_ms;
+    if global_ms > 0 {
+      self.arm(Timer::Route, global_ms);
     }
     if matches!(self.upstream, Upstream::Ready { .. }) {
       self.start_per_try_timer();
@@ -746,6 +866,7 @@ impl Connection {
   fn stop_router_timers(&mut self) {
     self.disarm(Timer::Route);
     self.disarm(Timer::PerTry);
+    self.disarm(Timer::Retry);
   }
 
   fn is_armed(&self, timer: Timer) -> bool {
@@ -780,9 +901,13 @@ impl Connection {
               .as_ref()
               .is_some_and(|s| s.timeouts.hedge_on_per_try_timeout)
             {
-              self.on_upstream_timeout("upstream_per_try_timeout");
+              self.finish_upstream(false);
+              if !self.retry_on_reset(ResetReason::LocalReset, true) {
+                self.on_upstream_timeout("upstream_per_try_timeout");
+              }
             }
           },
+          Timer::Retry => self.do_retry(),
         }
       }
     }
@@ -805,6 +930,7 @@ impl Connection {
       return;
     };
     stream.upstream_response_done = true;
+    stream.retry_pending = false;
     let (status, body) = if stream.timeouts.alt_response {
       (204, String::new())
     } else {
@@ -819,6 +945,138 @@ impl Connection {
     if self.stream.is_none() {
       self.pump();
     }
+  }
+
+  fn response_started(&self) -> bool {
+    self
+      .stream
+      .as_ref()
+      .is_some_and(|s| s.chain.response_started())
+  }
+
+  /// `shouldRetryHeaders`: retries instead of forwarding the response if the policy says so.
+  fn retry_on_headers(&mut self, headers: &HeaderMap, end_stream: bool) -> bool {
+    let random = self.shared.env.random();
+    let Some(stream) = self.stream.as_mut() else {
+      return false;
+    };
+    if stream.chain.response_started() {
+      return false;
+    }
+    let Some(retry) = stream.retry.as_mut() else {
+      return false;
+    };
+    let would_retry = retry.would_retry_headers(headers);
+    let RetryStatus::Yes { backoff_ms } = retry.should_retry(would_retry, random) else {
+      return false;
+    };
+    let reusable = end_stream && stream.request_sent && self.client.reusable();
+    self.finish_upstream(reusable);
+    self.schedule_retry(backoff_ms, false);
+    true
+  }
+
+  /// `maybeRetryReset`: retries after the upstream request failed without a response, if the
+  /// policy says so.
+  fn retry_on_reset(&mut self, reason: ResetReason, timeout_retry: bool) -> bool {
+    let random = self.shared.env.random();
+    let Some(stream) = self.stream.as_mut() else {
+      return false;
+    };
+    if stream.chain.response_started() || stream.upstream_response_done {
+      return false;
+    }
+    let started = stream.upstream_request_started;
+    let Some(retry) = stream.retry.as_mut() else {
+      return false;
+    };
+    let would_retry = retry.would_retry_reset(reason, started);
+    let RetryStatus::Yes { backoff_ms } = retry.should_retry(would_retry, random) else {
+      return false;
+    };
+    self.finish_upstream(false);
+    self.schedule_retry(backoff_ms, timeout_retry);
+    true
+  }
+
+  fn schedule_retry(&mut self, backoff_ms: u64, timeout_retry: bool) {
+    if let Some(s) = self.stream.as_mut() {
+      s.retry_pending = true;
+      s.timeout_retry = timeout_retry;
+    }
+    self.disarm(Timer::PerTry);
+    self.arm(Timer::Retry, backoff_ms);
+  }
+
+  /// `doRetry`: sends the request again, with what the router kept of it, on a new connection.
+  fn do_retry(&mut self) {
+    let now = self.shared.env.now_millis();
+    let Some(stream) = self.stream.as_mut() else {
+      return;
+    };
+    if !std::mem::take(&mut stream.retry_pending) {
+      return;
+    }
+    stream.attempt += 1;
+    let Some((selected, _)) = stream.forwarded.clone() else {
+      return;
+    };
+    let elapsed = stream
+      .request_complete_ms
+      .map_or(0, |t| now.saturating_sub(t));
+    let complete = stream.request_sent;
+    let attempt = stream.attempt;
+    let timeout_retry = stream.timeout_retry;
+    let timeouts = stream.timeouts;
+    let body = stream.kept_body.clone().unwrap_or_default();
+    let kept_frames = stream.kept_frames;
+    stream.upstream_started_ms = now;
+    let state = stream.chain.state_mut();
+    let trailers = state.request_trailers.clone().filter(|_| complete);
+    let h = state.request_headers.get_or_insert_with(HeaderMap::new);
+    let attempt = router::Attempt {
+      count: attempt,
+      timeout_retry,
+      elapsed_ms: elapsed,
+    };
+    self.shared.routes.prepare_retry(
+      &selected,
+      h,
+      &attempt,
+      &timeouts,
+      &self.shared.settings.router,
+    );
+    self.client = Http1Client::default();
+    let mut buf = Vec::new();
+    let body_end = complete && trailers.is_none();
+    let headers_end = body_end && !kept_frames;
+    self.client.encode_request_headers(h, headers_end, &mut buf);
+    if kept_frames {
+      self.client.encode_request_data(&body, body_end, &mut buf);
+    }
+    if let Some(t) = trailers {
+      self.client.encode_request_trailers(&t, &mut buf);
+    }
+    self.send_upstream(buf);
+  }
+
+  /// The request body outgrew the retry buffer while a retry waited: the router replies 507.
+  fn retry_buffer_overflow(&mut self) {
+    self.disarm(Timer::Retry);
+    let Some(stream) = self.stream.as_mut() else {
+      return;
+    };
+    stream.retry_pending = false;
+    stream.upstream_response_done = true;
+    let mut reply = router_reply(
+      507,
+      "exceeded request buffer limit while retrying upstream".to_string(),
+      "request_payload_exceeded_retry_buffer_limit".to_string(),
+    );
+    add_attempt_count(&self.shared.routes, stream, &mut reply);
+    stream.chain.state_mut().request_local_reply(reply);
+    let out = stream.chain.poll();
+    self.apply(out);
   }
 
   fn maybe_finish(&mut self) {
@@ -944,31 +1202,35 @@ fn add_attempt_count(routes: &RouteTable, stream: &ActiveStream, reply: &mut Loc
     .as_ref()
     .is_some_and(|(s, _)| routes.attempt_count_in_response(s))
   {
-    reply
-      .headers
-      .push((router::ATTEMPT_COUNT.to_vec(), b"1".to_vec()));
+    reply.headers.push((
+      router::ATTEMPT_COUNT.to_vec(),
+      stream.attempt.to_string().into_bytes(),
+    ));
   }
 }
 
-/// The router's reply to an upstream reset before the response started.
+/// The router's reply to an upstream reset before the response started. The transport failure
+/// reason is only in the details, as `hide_transport_failure_reason_in_response_body` defaults.
 fn upstream_reset_reply(
   status: u32,
   reason: &str,
   transport_failure_reason: &str,
+  retried: bool,
 ) -> LocalReplyRequest {
-  let (transport_body, transport_details) = if transport_failure_reason.is_empty() {
-    (String::new(), String::new())
+  let transport_details = if transport_failure_reason.is_empty() {
+    String::new()
   } else {
-    (
-      format!(", transport failure reason: {transport_failure_reason}"),
-      format!("|{transport_failure_reason}"),
-    )
+    format!("|{transport_failure_reason}")
   };
   router_reply(
     status,
     format!(
-      "upstream connect error or disconnect/reset before headers. reset reason: \
-       {reason}{transport_body}"
+      "upstream connect error or disconnect/reset before headers. {}reset reason: {reason}",
+      if retried {
+        "retried and the latest "
+      } else {
+        ""
+      }
     ),
     format!("upstream_reset_before_response_started{{{reason}{transport_details}}}")
       .replace(char::is_whitespace, "_"),
@@ -980,6 +1242,7 @@ fn failure_reply(
   failure: UpstreamFailure,
   transport_failure_reason: &str,
   cluster_not_found_status: u32,
+  retried: bool,
 ) -> LocalReplyRequest {
   let reason = match failure {
     UpstreamFailure::ClusterNotFound => {
@@ -1001,7 +1264,7 @@ fn failure_reply(
     UpstreamFailure::RemoteConnectionFailure => "remote connection failure",
     UpstreamFailure::Timeout => "connection timeout",
   };
-  upstream_reset_reply(503, reason, transport_failure_reason)
+  upstream_reset_reply(503, reason, transport_failure_reason, retried)
 }
 
 /// Formats seconds since the epoch as an IMF-fixdate (RFC 9110).
@@ -1864,9 +2127,9 @@ mod tests {
       (
         UpstreamFailure::RemoteConnectionFailure,
         "delayed connect error: Connection refused",
-        "",
-        "reset reason: remote connection failure, transport failure reason: delayed connect \
-         error: Connection refused",
+        "content-length: 98\r\n",
+        "upstream connect error or disconnect/reset before headers. reset reason: remote \
+         connection failure",
       ),
       (
         UpstreamFailure::Timeout,
@@ -2140,22 +2403,402 @@ mod tests {
     assert_eq!(text(&c.on_upstream_data(1, OK, false)).len(), 2);
   }
 
+  type RetryPolicyProto = envoy_types::pb::envoy::config::route::v3::RetryPolicy;
+
+  fn retry_routes(
+    retry_on: &str,
+    f: impl FnOnce(&mut RetryPolicyProto),
+  ) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+    let mut rc = routes_with(|a| {
+      a.retry_policy = Some(crate::with(|p: &mut RetryPolicyProto| {
+        p.retry_on = retry_on.to_string();
+        f(p);
+      }))
+    });
+    rc.virtual_hosts[0].include_request_attempt_count = true;
+    rc.virtual_hosts[0].include_attempt_count_in_response = true;
+    rc
+  }
+
+  const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n";
+
+  #[test]
+  fn a_5xx_response_is_retried() {
+    let (mut c, log) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+    let up = send(&mut c, GET, 1);
+    assert!(up[0].contains("\r\nx-envoy-attempt-count: 1\r\n"), "{up:?}");
+    let a = c.on_upstream_data(1, UNAVAILABLE, false);
+    assert_eq!(text(&a), vec!["RELEASE1"], "the response is not forwarded");
+    assert_eq!(timers(&a), [Action::SetTimer { token: 2, ms: 0 }]);
+    assert_eq!(text(&c.on_timer(2)), vec!["CONNECT2:backend"]);
+    let up = text(&c.on_upstream_ready(2));
+    assert!(up[0].starts_with("UP2:GET / HTTP/1.1\r\n"), "{up:?}");
+    assert!(up[0].contains("\r\nx-envoy-attempt-count: 2\r\n"), "{up:?}");
+    let t = text(&c.on_upstream_data(2, OK, false));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
+    assert!(t[0].contains("\r\nx-envoy-attempt-count: 2\r\n"), "{t:?}");
+    assert_eq!(t[1], "RELEASE2");
+    assert_eq!(
+      log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("resp_headers"))
+        .count(),
+      1,
+      "the filters see only the response they get"
+    );
+  }
+
+  #[test]
+  fn retries_run_out() {
+    let (mut c, _) = connection_with_routes(
+      Behavior::Pass,
+      retry_routes("5xx", |p| {
+        p.num_retries = Some(crate::with(
+          |n: &mut envoy_types::pb::google::protobuf::UInt32Value| n.value = 2,
+        ))
+      }),
+    );
+    send(&mut c, GET, 1);
+    c.on_upstream_data(1, UNAVAILABLE, false);
+    c.on_timer(2);
+    c.on_upstream_ready(2);
+    let a = c.on_upstream_data(2, UNAVAILABLE, false);
+    assert_eq!(timers(&a), [Action::SetTimer { token: 3, ms: 0 }]);
+    c.on_timer(3);
+    let up = text(&c.on_upstream_ready(3));
+    assert!(up[0].contains("\r\nx-envoy-attempt-count: 3\r\n"), "{up:?}");
+    let t = text(&c.on_upstream_data(3, UNAVAILABLE, false));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 503 "), "{t:?}");
+    assert!(t[0].contains("\r\nx-envoy-attempt-count: 3\r\n"), "{t:?}");
+  }
+
+  #[test]
+  fn responses_the_policy_does_not_name_are_forwarded() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("gateway-error", |_| {}));
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_data(
+      1,
+      b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n",
+      false,
+    ));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 500 "), "{t:?}");
+    assert!(t[0].contains("\r\nx-envoy-attempt-count: 1\r\n"), "{t:?}");
+  }
+
+  #[test]
+  fn a_retried_response_with_a_body_closes_its_connection() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_data(
+      1,
+      b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\n\r\nab",
+      false,
+    ));
+    assert_eq!(t, vec!["UPCLOSE1"]);
+    assert_eq!(c.on_upstream_data(1, b"cd", false), []);
+  }
+
+  #[test]
+  fn connect_failures_are_retried() {
+    let (mut c, _) =
+      connection_with_routes(Behavior::Pass, retry_routes("connect-failure", |_| {}));
+    c.on_downstream_data(GET, false);
+    let a = c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "refused");
+    assert_eq!(text(&a), Vec::<String>::new());
+    assert_eq!(timers(&a), [Action::SetTimer { token: 2, ms: 0 }]);
+    assert_eq!(text(&c.on_timer(2)), vec!["CONNECT2:backend"]);
+    let t = text(&c.on_upstream_failure(2, UpstreamFailure::Timeout, ""));
+    assert_eq!(
+      t,
+      vec![
+        "DOWN:HTTP/1.1 503 Service Unavailable\r\nx-envoy-attempt-count: 2\r\ncontent-length: \
+         114\r\ncontent-type: text/plain\r\ndate: DATE\r\nserver: envoy\r\n\r\nupstream connect \
+         error or disconnect/reset before headers. retried and the latest reset reason: \
+         connection timeout"
+      ]
+    );
+  }
+
+  #[test]
+  fn some_failures_are_never_retried() {
+    for failure in [
+      UpstreamFailure::Overflow,
+      UpstreamFailure::NoHealthyUpstream,
+      UpstreamFailure::ClusterNotFound,
+    ] {
+      let (mut c, _) = connection_with_routes(
+        Behavior::Pass,
+        retry_routes("connect-failure,reset,5xx", |_| {}),
+      );
+      c.on_downstream_data(GET, false);
+      let t = text(&c.on_upstream_failure(1, failure, ""));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 50"), "{failure:?}: {t:?}");
+    }
+  }
+
+  #[test]
+  fn resets_before_the_request_went_upstream() {
+    let routes = retry_routes("reset-before-request", |_| {});
+    let (mut c, _) = connection_with_routes(Behavior::Pass, routes.clone());
+    c.on_downstream_data(GET, false);
+    c.on_upstream_failure(1, UpstreamFailure::LocalConnectionFailure, "");
+    c.on_timer(2);
+    send_ready(&mut c, 2);
+    let t = text(&c.on_upstream_close(2));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 503 "), "{t:?}");
+    assert!(
+      t[0].ends_with("retried and the latest reset reason: connection termination"),
+      "{t:?}"
+    );
+  }
+
+  #[test]
+  fn upstream_resets_are_retried() {
+    for retry_on in ["reset", "5xx", "gateway-error"] {
+      let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes(retry_on, |_| {}));
+      send(&mut c, GET, 1);
+      let a = c.on_upstream_close(1);
+      assert_eq!(text(&a), Vec::<String>::new(), "{retry_on}");
+      assert_eq!(timers(&a), [Action::SetTimer { token: 2, ms: 0 }]);
+      c.on_timer(2);
+      send_ready(&mut c, 2);
+      let t = text(&c.on_upstream_data(2, b"HTTP/1.1 200 OK\r\nbad header\r\n\r\n", false));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 502 "), "{t:?}");
+      assert!(
+        t[0].ends_with("retried and the latest reset reason: protocol error"),
+        "{t:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn no_retry_once_the_response_started() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("reset", |_| {}));
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab", false));
+    assert_eq!(t.len(), 1);
+    assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE"]);
+  }
+
+  #[test]
+  fn per_try_timeouts_are_retried() {
+    let mut rc = retry_routes("5xx", |p| p.per_try_timeout = duration(100));
+    rc.virtual_hosts[0].include_is_timeout_retry_header = true;
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+    let up = send(&mut c, GET, 1);
+    assert!(
+      up[0].contains("\r\nx-envoy-expected-rq-timeout-ms: 100\r\n"),
+      "{up:?}"
+    );
+    assert!(!up[0].contains("x-envoy-is-timeout-retry"), "{up:?}");
+    let a = c.on_timer(2);
+    assert_eq!(text(&a), vec!["UPCLOSE1"]);
+    assert_eq!(timers(&a), [Action::SetTimer { token: 3, ms: 0 }]);
+    c.on_timer(3);
+    let a = c.on_upstream_ready(2);
+    let up = text(&a);
+    assert!(
+      up[0].contains("\r\nx-envoy-is-timeout-retry: true\r\n"),
+      "{up:?}"
+    );
+    assert!(up[0].contains("\r\nx-envoy-attempt-count: 2\r\n"), "{up:?}");
+    assert_eq!(timers(&a), [Action::SetTimer { token: 4, ms: 100 }]);
+    let t = text(&c.on_timer(4));
+    assert!(
+      t[1].starts_with("DOWN:HTTP/1.1 504 Gateway Timeout\r\n"),
+      "{t:?}"
+    );
+  }
+
+  #[test]
+  fn the_route_timeout_ends_a_waiting_retry() {
+    let (mut c, log) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+    send(&mut c, GET, 1);
+    c.on_upstream_data(1, UNAVAILABLE, false);
+    let a = c.on_timer(1);
+    assert!(text(&a)[0].starts_with("DOWN:HTTP/1.1 504 "), "{a:?}");
+    assert!(a.contains(&Action::CancelTimer(2)), "{a:?}");
+    assert_eq!(c.on_timer(2), []);
+    assert!(log
+      .lock()
+      .unwrap()
+      .contains(&"local_reply(504)".to_string()));
+  }
+
+  #[test]
+  fn closing_cancels_a_waiting_retry() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+    send(&mut c, GET, 1);
+    c.on_upstream_data(1, UNAVAILABLE, false);
+    let a = c.on_close();
+    assert!(a.contains(&Action::CancelTimer(2)), "{a:?}");
+    assert_eq!(c.on_timer(2), []);
+  }
+
+  #[test]
+  fn retry_headers_ask_for_retries() {
+    let mut settings = Settings::default();
+    settings.headers.internal_addresses = Some(Default::default());
+    let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+    let up = send(
+      &mut c,
+      b"GET / HTTP/1.1\r\nhost: h\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-retry-on: \
+        5xx\r\nx-envoy-max-retries: 1\r\n\r\n",
+      1,
+    );
+    assert!(!up[0].contains("x-envoy-retry-on"), "{up:?}");
+    assert!(!up[0].contains("x-envoy-max-retries"), "{up:?}");
+    assert_eq!(
+      text(&c.on_upstream_data(1, UNAVAILABLE, false)),
+      vec!["RELEASE1"]
+    );
+    c.on_timer(2);
+    let up = text(&c.on_upstream_ready(2));
+    assert!(!up[0].contains("x-envoy-attempt-count"), "{up:?}");
+  }
+
+  const POST: &[u8] = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\n";
+
+  #[test]
+  fn the_request_body_is_kept_for_retries() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+    assert_eq!(
+      text(&c.on_downstream_data(POST, false)),
+      vec!["CONNECT1:backend"]
+    );
+    c.on_downstream_data(b"ab", false);
+    c.on_upstream_ready(1);
+    // The upstream answers before the request body is complete.
+    assert_eq!(
+      text(&c.on_upstream_data(1, UNAVAILABLE, false)),
+      vec!["UPCLOSE1"]
+    );
+    assert_eq!(c.on_downstream_data(b"c", false), []);
+    assert_eq!(text(&c.on_timer(1)), vec!["CONNECT2:backend"]);
+    let up = text(&c.on_upstream_ready(2));
+    assert!(up[0].contains("\r\ncontent-length: 4\r\n"), "{up:?}");
+    assert!(up[0].ends_with("\r\n\r\nabc"), "{up:?}");
+    let a = c.on_downstream_data(b"d", false);
+    assert_eq!(text(&a), vec!["UP2:d"]);
+    assert_eq!(
+      timers(&a),
+      [Action::SetTimer {
+        token: 2,
+        ms: 15000
+      }]
+    );
+    let t = text(&c.on_upstream_data(2, OK, false));
+    assert_eq!(t[1], "RELEASE2", "{t:?}");
+  }
+
+  #[test]
+  fn a_chunked_request_is_sent_again_whole() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+    let request =
+      b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n";
+    send(&mut c, request, 1);
+    c.on_upstream_data(1, UNAVAILABLE, false);
+    c.on_timer(2);
+    let up = text(&c.on_upstream_ready(2));
+    assert!(
+      up[0].ends_with("transfer-encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"),
+      "{up:?}"
+    );
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+    let request = b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n";
+    send(&mut c, request, 1);
+    c.on_upstream_data(1, UNAVAILABLE, false);
+    c.on_timer(2);
+    let up = text(&c.on_upstream_ready(2));
+    assert!(
+      up[0].ends_with("transfer-encoding: chunked\r\n\r\n0\r\n\r\n"),
+      "{up:?}"
+    );
+  }
+
+  fn buffer_limited(limit: u32) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+    let mut rc = retry_routes("5xx", |_| {});
+    #[allow(deprecated)]
+    {
+      rc.virtual_hosts[0].routes[0].per_request_buffer_limit_bytes = Some(crate::with(
+        |v: &mut envoy_types::pb::google::protobuf::UInt32Value| v.value = limit,
+      ));
+    }
+    rc
+  }
+
+  #[test]
+  fn a_body_over_the_buffer_limit_ends_retries() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, buffer_limited(3));
+    c.on_downstream_data(POST, false);
+    c.on_downstream_data(b"abcd", false);
+    c.on_upstream_ready(1);
+    let t = text(&c.on_upstream_data(1, UNAVAILABLE, false));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 503 "), "{t:?}");
+    let (mut c, _) = connection_with_routes(Behavior::Pass, buffer_limited(4));
+    c.on_downstream_data(POST, false);
+    c.on_downstream_data(b"abcd", false);
+    c.on_upstream_ready(1);
+    assert_eq!(
+      text(&c.on_upstream_data(1, UNAVAILABLE, false)),
+      vec!["RELEASE1"]
+    );
+  }
+
+  #[test]
+  fn a_body_over_the_buffer_limit_while_a_retry_waits_is_a_507() {
+    let (mut c, log) = connection_with_routes(Behavior::Pass, buffer_limited(3));
+    c.on_downstream_data(POST, false);
+    c.on_downstream_data(b"ab", false);
+    c.on_upstream_ready(1);
+    c.on_upstream_data(1, UNAVAILABLE, false);
+    let a = c.on_downstream_data(b"cd", false);
+    assert!(a.contains(&Action::CancelTimer(1)), "{a:?}");
+    assert!(
+      !a.iter()
+        .any(|a| matches!(a, Action::UpstreamConnect { .. })),
+      "{a:?}"
+    );
+    assert_eq!(
+      text(&a),
+      vec![
+        "DOWN:HTTP/1.1 507 Insufficient Storage\r\nx-envoy-attempt-count: 1\r\ncontent-length: \
+         53\r\ncontent-type: text/plain\r\ndate: DATE\r\nserver: envoy\r\n\r\nexceeded request \
+         buffer limit while retrying upstream"
+      ]
+    );
+    assert!(log
+      .lock()
+      .unwrap()
+      .contains(&"local_reply(507)".to_string()));
+    assert_eq!(c.on_timer(1), []);
+    assert_eq!(send(&mut c, GET, 2).len(), 1, "the connection stays open");
+  }
+
   #[test]
   fn details_of_router_replies() {
     assert_eq!(
-      failure_reply(UpstreamFailure::ClusterNotFound, "", 503).details,
+      failure_reply(UpstreamFailure::ClusterNotFound, "", 503, false).details,
       "cluster_not_found"
     );
     assert_eq!(
-      failure_reply(UpstreamFailure::NoHealthyUpstream, "", 503).details,
+      failure_reply(UpstreamFailure::NoHealthyUpstream, "", 503, false).details,
       "no_healthy_upstream"
     );
     assert_eq!(
-      failure_reply(UpstreamFailure::Timeout, "", 503).details,
+      failure_reply(UpstreamFailure::Timeout, "", 503, false).details,
       "upstream_reset_before_response_started{connection_timeout}"
     );
     assert_eq!(
-      failure_reply(UpstreamFailure::RemoteConnectionFailure, "a b\tc", 503).details,
+      failure_reply(
+        UpstreamFailure::RemoteConnectionFailure,
+        "a b\tc",
+        503,
+        false
+      )
+      .details,
       "upstream_reset_before_response_started{remote_connection_failure|a_b_c}"
     );
   }

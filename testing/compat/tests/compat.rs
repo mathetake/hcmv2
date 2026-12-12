@@ -49,6 +49,7 @@ fn req(path: &str, headers: &str) -> Step {
 
 fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
   let host = "Host: example.com\r\n";
+  let retries = "Host: retries.example.com\r\n";
   vec![
     ("vhost_exact", vec![req("/", "Host: other.example.com\r\n")]),
     (
@@ -253,6 +254,91 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
         req("/direct", "Host: attempts.example.com\r\n"),
         req("/reset", "Host: attempts.example.com\r\n"),
       ],
+    ),
+    ("retry_5xx", vec![req("/r/policy/fail-first", retries)]),
+    (
+      "retries_exhausted",
+      vec![
+        req("/r/policy/always-503", retries),
+        req("/r/policy/", retries),
+      ],
+    ),
+    (
+      "retry_reset_from_the_vhost",
+      vec![req("/r/reset-first", retries)],
+    ),
+    (
+      "no_retry_without_its_policy",
+      vec![req("/r/fail-first", retries)],
+    ),
+    (
+      "retry_on_header",
+      vec![req(
+        "/r/fail-first",
+        "Host: retries.example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-retry-on: 5xx\r\n",
+      )],
+    ),
+    (
+      "max_retries_header",
+      vec![req(
+        "/r/policy/always-503",
+        "Host: retries.example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-max-retries: 0\r\n",
+      )],
+    ),
+    (
+      "retriable_status_codes_header",
+      vec![req(
+        "/r/conflict-first",
+        "Host: retries.example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-retry-on: \
+         retriable-status-codes\r\nx-envoy-retriable-status-codes: 409\r\n",
+      )],
+    ),
+    (
+      "retry_per_try_timeout",
+      vec![req("/r/per-try/slow-first", retries)],
+    ),
+    ("retry_4xx", vec![req("/r/4xx/conflict-first", retries)]),
+    (
+      "retry_status_codes",
+      vec![req("/r/codes/fail-first", retries)],
+    ),
+    (
+      "retry_headers",
+      vec![req("/r/headers/header-first", retries)],
+    ),
+    ("retry_grpc", vec![req("/r/grpc/grpc-first", retries)]),
+    (
+      "retry_request_headers",
+      vec![
+        req("/r/request-headers/fail-first", retries),
+        req(
+          "/r/request-headers/fail-first",
+          "Host: retries.example.com\r\nx-retry-me: 1\r\n",
+        ),
+      ],
+    ),
+    ("retry_connect_failure", vec![req("/r/dead/", retries)]),
+    ("connect_failure", vec![req("/dead", host)]),
+    (
+      "retry_post_body",
+      vec![Step::new(
+        b"POST /r/policy/fail-first HTTP/1.1\r\nHost: retries.example.com\r\ncontent-length: \
+          4\r\n\r\nabcd",
+      )],
+    ),
+    (
+      "retry_chunked_body",
+      vec![Step::new(
+        b"POST /r/policy/fail-first HTTP/1.1\r\nHost: retries.example.com\r\ntransfer-encoding: \
+          chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n",
+      )],
+    ),
+    (
+      "retry_buffer_limit",
+      vec![Step::new(
+        b"POST /r/limited/fail-first HTTP/1.1\r\nHost: retries.example.com\r\ncontent-length: \
+          5\r\n\r\nabcde",
+      )],
     ),
     (
       "missing_cluster",

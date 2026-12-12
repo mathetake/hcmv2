@@ -11,6 +11,7 @@ use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecif
 use envoy_types::pb::envoy::config::route::v3::weighted_cluster::ClusterWeight;
 use envoy_types::pb::envoy::config::route::v3::{
   query_parameter_matcher,
+  retry_policy,
   DirectResponseAction,
   HeaderMatcher as HeaderMatcherProto,
   HedgePolicy,
@@ -25,7 +26,7 @@ use envoy_types::pb::envoy::r#type::matcher::v3::{
   StringMatcher as StringMatcherProto,
 };
 use envoy_types::pb::envoy::r#type::v3::{FractionalPercent, Int64Range};
-use envoy_types::pb::google::protobuf::{BoolValue, Duration, UInt32Value};
+use envoy_types::pb::google::protobuf::{BoolValue, Duration, UInt32Value, UInt64Value};
 use matcher::StringMatcher;
 
 fn prefix(p: &str) -> PathSpecifier {
@@ -112,6 +113,12 @@ fn ms(millis: i64) -> Option<Duration> {
 
 fn vhost_of(t: &RouteTable, authority: &str) -> Option<usize> {
   t.route(&req(authority, "/"), 0).map(|s| s.vhost)
+}
+
+impl PartialEq for Decision {
+  fn eq(&self, other: &Self) -> bool {
+    format!("{self:?}") == format!("{other:?}")
+  }
 }
 
 fn decide(t: &RouteTable, h: &mut HeaderMap) -> Decision {
@@ -1588,4 +1595,170 @@ fn the_router_consumes_its_request_headers() {
     assert!(!h.contains(name), "{}", String::from_utf8_lossy(name));
   }
   assert!(h.contains(b"x-envoy-other"));
+}
+
+fn forwarded(d: Decision) -> (Option<RetryState>, u64) {
+  match d {
+    Decision::Forward {
+      retry,
+      buffer_limit,
+      ..
+    } => (retry, buffer_limit),
+    Decision::Reply { .. } => panic!("replied: {d:?}"),
+  }
+}
+
+#[test]
+fn the_route_retry_policy_wins() {
+  let policy = |retry_on: &str| {
+    Some(with(|p: &mut RetryPolicy| {
+      p.retry_on = retry_on.to_string()
+    }))
+  };
+  let mut vh = vhost(
+    "vh",
+    &["*"],
+    vec![
+      route(prefix("/own"), forward(|a| a.retry_policy = policy("5xx"))),
+      route(prefix("/none"), forward(|a| a.retry_policy = policy(""))),
+      route(prefix("/"), to("c")),
+    ],
+  );
+  vh.retry_policy = policy("reset");
+  let t = table(vec![vh]);
+  let status = |code: &str| {
+    let mut h = HeaderMap::new();
+    h.add(b":status", code.as_bytes());
+    h
+  };
+  let (retry, _) = forwarded(decide(&t, &mut req("a", "/own")));
+  assert!(retry.unwrap().would_retry_headers(&status("500")));
+  assert!(forwarded(decide(&t, &mut req("a", "/none"))).0.is_none());
+  let (retry, _) = forwarded(decide(&t, &mut req("a", "/")));
+  let retry = retry.unwrap();
+  assert!(!retry.would_retry_headers(&status("500")));
+  assert!(retry.would_retry_reset(ResetReason::LocalReset, true));
+}
+
+#[test]
+fn retry_headers_are_read_then_removed() {
+  let t = one_route(route(prefix("/"), to("c")));
+  let mut h = req("a", "/");
+  h.add(b"x-envoy-retry-on", b"5xx");
+  h.add(b"x-envoy-retriable-status-codes", b"418");
+  let (retry, _) = forwarded(decide(&t, &mut h));
+  assert!(retry.is_some());
+  assert!(!h.contains(b"x-envoy-retry-on"));
+  assert!(!h.contains(b"x-envoy-retriable-status-codes"));
+  assert!(forwarded(decide(&t, &mut req("a", "/"))).0.is_none());
+}
+
+#[test]
+#[allow(deprecated)]
+fn request_body_buffer_limits() {
+  let limits =
+    |vh_new: Option<u64>, vh_old: Option<u32>, r_new: Option<u64>, r_old: Option<u32>| {
+      let mut r = route(prefix("/"), to("c"));
+      r.request_body_buffer_limit = r_new.map(|v| with(|w: &mut UInt64Value| w.value = v));
+      r.per_request_buffer_limit_bytes = r_old.map(|v| with(|w: &mut UInt32Value| w.value = v));
+      let mut vh = vhost("vh", &["*"], vec![r]);
+      vh.request_body_buffer_limit = vh_new.map(|v| with(|w: &mut UInt64Value| w.value = v));
+      vh.per_request_buffer_limit_bytes = vh_old.map(|v| with(|w: &mut UInt32Value| w.value = v));
+      forwarded(decide(&table(vec![vh]), &mut req("a", "/"))).1
+    };
+  assert_eq!(limits(None, None, None, None), 1024 * 1024);
+  assert_eq!(limits(None, Some(4), None, None), 4);
+  assert_eq!(limits(None, Some(4), None, Some(3)), 3);
+  assert_eq!(limits(Some(2), Some(4), None, Some(3)), 2);
+  assert_eq!(limits(Some(2), Some(4), Some(1), Some(3)), 1);
+}
+
+#[test]
+fn invalid_retry_policies_are_errors() {
+  let bad = Some(with(|p: &mut RetryPolicy| {
+    p.retry_back_off = Some(with(|b: &mut retry_policy::RetryBackOff| {
+      b.base_interval = ms(10);
+      b.max_interval = ms(5);
+    }));
+  }));
+  let r = route(prefix("/"), forward(|a| a.retry_policy = bad.clone()));
+  let e = RouteTable::new(&config(vec![vhost("vh", &["*"], vec![r])]))
+    .err()
+    .unwrap();
+  assert!(e.contains("max_interval must greater than or equal"), "{e}");
+  let mut vh = vhost("vh", &["*"], vec![]);
+  vh.retry_policy = bad;
+  assert!(RouteTable::new(&config(vec![vh])).is_err());
+}
+
+fn attempt(count: u32, timeout_retry: bool, elapsed_ms: u64) -> Attempt {
+  Attempt {
+    count,
+    timeout_retry,
+    elapsed_ms,
+  }
+}
+
+#[test]
+fn retries_tell_the_upstream_what_changed() {
+  let mut vh = vhost("vh", &["*"], vec![route(prefix("/"), to("c"))]);
+  vh.include_request_attempt_count = true;
+  vh.include_is_timeout_retry_header = true;
+  let t = table(vec![vh]);
+  let mut h = req("a", "/");
+  let s = t.route(&h, 0).unwrap();
+  let timeouts = Timeouts {
+    global_ms: 1000,
+    per_try_ms: 300,
+    ..Default::default()
+  };
+  let settings = RouterSettings::default();
+  t.prepare_retry(&s, &mut h, &attempt(2, true, 0), &timeouts, &settings);
+  assert_eq!(get(&h, "x-envoy-attempt-count").as_deref(), Some("2"));
+  assert_eq!(get(&h, "x-envoy-is-timeout-retry").as_deref(), Some("true"));
+  assert_eq!(
+    get(&h, "x-envoy-expected-rq-timeout-ms").as_deref(),
+    Some("300")
+  );
+  t.prepare_retry(&s, &mut h, &attempt(3, false, 800), &timeouts, &settings);
+  assert_eq!(
+    get(&h, "x-envoy-is-timeout-retry").as_deref(),
+    Some("false")
+  );
+  assert_eq!(
+    get(&h, "x-envoy-expected-rq-timeout-ms").as_deref(),
+    Some("200")
+  );
+  t.prepare_retry(&s, &mut h, &attempt(4, false, 1000), &timeouts, &settings);
+  assert_eq!(
+    get(&h, "x-envoy-expected-rq-timeout-ms").as_deref(),
+    Some("1"),
+    "out of time"
+  );
+  let hedged = Timeouts {
+    hedge_on_per_try_timeout: true,
+    ..timeouts
+  };
+  t.prepare_retry(&s, &mut h, &attempt(5, false, 100), &hedged, &settings);
+  assert_eq!(
+    get(&h, "x-envoy-expected-rq-timeout-ms").as_deref(),
+    Some("900")
+  );
+  let none = Timeouts::default();
+  let mut h = req("a", "/");
+  let suppress = RouterSettings {
+    suppress_envoy_headers: true,
+    ..Default::default()
+  };
+  t.prepare_retry(&s, &mut h, &attempt(2, false, 0), &timeouts, &suppress);
+  assert!(!h.contains(b"x-envoy-expected-rq-timeout-ms"));
+  t.prepare_retry(&s, &mut h, &attempt(2, false, 0), &none, &settings);
+  assert!(!h.contains(b"x-envoy-expected-rq-timeout-ms"));
+
+  let t = one_route(route(prefix("/"), to("c")));
+  let mut h = req("a", "/");
+  let s = t.route(&h, 0).unwrap();
+  t.prepare_retry(&s, &mut h, &attempt(2, true, 0), &none, &settings);
+  assert!(!h.contains(b"x-envoy-attempt-count"));
+  assert!(!h.contains(b"x-envoy-is-timeout-retry"));
 }

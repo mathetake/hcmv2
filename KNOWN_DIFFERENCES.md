@@ -8,7 +8,10 @@ that are known. "Phase" refers to the HCM v2 plan; "accepted" means no change is
 
 | Difference | Reason | Plan |
 |---|---|---|
-| No retries, hedging, shadowing (`request_mirror_policies`) or internal redirects. A retry policy only contributes its `per_try_timeout` to `x-envoy-expected-rq-timeout-ms`. | Not implemented. | Phase 2 |
+| Retries follow the retry policy and the retry headers, but hedged retries are not sent: with `hedge_on_per_try_timeout`, a per-try timeout leaves the try running and starts no other. A retry policy's `retry_host_predicate`, `retry_priority`, `retry_options_predicates`, `host_selection_retry_max_attempts`, `rate_limited_retry_back_off` and `refresh_cluster_on_retry` are ignored and named in a warning. | Not implemented. | Phase 2 |
+| The cluster's `max_retries` circuit breaker and retry budget do not limit retries, and the `upstream.use_retry` and `upstream.base_retry_backoff_ms` runtime keys are not read: every retry the policy allows is sent, after the default 25 ms base backoff unless `retry_back_off` sets one. | Network filters cannot read a cluster's resource manager or runtime. | Accepted until the ABI exposes them |
+| No shadowing (`request_mirror_policies`) or internal redirects. | Not implemented. | Phase 2 |
+| The retry buffer limit is the route's or virtual host's `request_body_buffer_limit` or `per_request_buffer_limit_bytes`, or else 1 MiB, the default `per_connection_buffer_limit_bytes`; the listener's own setting is not read. | A module cannot learn the listener's buffer limit. | Accepted |
 | Upstream connections come from the cluster's TCP connection pool, not its HTTP/1 connection pool, so the HTTP pool's settings and stats, such as `max_requests_per_connection`, do not apply, and the circuit breakers are those of TCP connections. Load balancing ignores `hash_policy` and `metadata_match`. | HCM v2 does not use Envoy's HTTP pools. | Accepted for the pools; hashing in Phase 2 |
 | `per_try_idle_timeout`, `max_stream_duration` and `x-envoy-upstream-stream-duration-ms` are not enforced. Route and per-try timeouts are. | Not implemented. | Phase 2 |
 | `1xx` responses other than `101` are not forwarded. Upgrades and `CONNECT` are not supported. | Not implemented. | Phase 3 for `1xx`; upgrades are not planned yet |
