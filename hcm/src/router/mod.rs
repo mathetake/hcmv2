@@ -174,6 +174,8 @@ enum PathMatcher {
   Regex(Regex),
   SeparatedPrefix(String),
   Template(Box<uri_template::PathTemplate>),
+  /// `connect_matcher`: `CONNECT` requests, and `CONNECT-UDP` upgrades.
+  Connect,
 }
 
 enum RouteActionKind {
@@ -1872,9 +1874,7 @@ impl Route {
         }
         PathMatcher::SeparatedPrefix(fold(p))
       },
-      Some(PathSpecifier::ConnectMatcher(_)) => {
-        return Err("connect_matcher is not supported yet".to_string())
-      },
+      Some(PathSpecifier::ConnectMatcher(_)) => PathMatcher::Connect,
       Some(PathSpecifier::PathMatchPolicy(p)) => {
         PathMatcher::Template(Box::new(uri_template::PathTemplate::new(p)?))
       },
@@ -2007,10 +2007,12 @@ impl Route {
     {
       return false;
     }
-    let Some(full_path) = headers.get(b":path") else {
-      return false;
+    // `supportsPathlessHeaders`: only a `connect_matcher` matches a request without a path.
+    let full_path = match headers.get(b":path") {
+      Some(p) => String::from_utf8_lossy(p),
+      None if matches!(self.path, PathMatcher::Connect) => Default::default(),
+      None => return false,
     };
-    let full_path = String::from_utf8_lossy(full_path);
     let mut path = strip_query(full_path.as_bytes());
     if ignore_path_parameters {
       path = remove_path_parameters(&path);
@@ -2028,6 +2030,12 @@ impl Route {
         folded == *p || folded.starts_with(p.as_str()) && folded.as_bytes()[p.len()] == b'/'
       },
       PathMatcher::Template(t) => t.matches(&strip_query(full_path.as_bytes())),
+      PathMatcher::Connect => {
+        crate::upgrade::is_connect(headers)
+          || headers
+            .get(b"upgrade")
+            .is_some_and(|u| u.eq_ignore_ascii_case(b"connect-udp"))
+      },
     };
     if !path_matches {
       return false;
@@ -2070,7 +2078,9 @@ impl Route {
   fn matched_path<'a>(&'a self, path: &'a str) -> &'a str {
     match &self.path {
       PathMatcher::Prefix(p) | PathMatcher::Path(p) | PathMatcher::SeparatedPrefix(p) => p,
-      PathMatcher::Regex(_) => &path[.. path.find(['?', '#']).unwrap_or(path.len())],
+      PathMatcher::Regex(_) | PathMatcher::Connect => {
+        &path[.. path.find(['?', '#']).unwrap_or(path.len())]
+      },
       PathMatcher::Template(t) => t.template(),
     }
   }

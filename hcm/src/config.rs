@@ -71,7 +71,7 @@ pub struct Config {
   /// How long the connection waits for the client to close first after an error reply.
   pub delayed_close_timeout: Duration,
   pub timeouts: TimeoutSettings,
-  /// `upgrade_configs`, except for `CONNECT`.
+  /// `upgrade_configs`.
   pub upgrades: Vec<UpgradeConfig>,
   /// Checked by [`crate::local_reply::LocalReplyConfig::new`].
   pub local_reply_config: Option<LocalReplyConfig>,
@@ -316,7 +316,6 @@ fn upgrades(hcm: &HttpConnectionManager) -> Result<Vec<UpgradeConfig>, String> {
       enabled: u.enabled.as_ref().is_none_or(|v| v.value),
     });
   }
-  upgrades.retain(|u| !u.upgrade_type.eq_ignore_ascii_case("CONNECT"));
   Ok(upgrades)
 }
 
@@ -833,9 +832,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   {
     hcm.scheme_header_transformation = None;
   }
-  hcm
-    .upgrade_configs
-    .retain(|u| u.upgrade_type.eq_ignore_ascii_case("CONNECT"));
+  hcm.upgrade_configs.clear();
   hcm.append_x_forwarded_port = false;
   hcm.local_reply_config = None;
   hcm.access_log.clear();
@@ -1409,7 +1406,9 @@ mod tests {
     );
 
     hcm.upgrade_configs = vec![upgrade("websocket", None), upgrade("CONNECT", None)];
-    assert_eq!(parse(&hcm).unwrap().unsupported, vec!["upgrade_configs"]);
+    let c = parse(&hcm).unwrap();
+    assert_eq!(c.upgrades[1].upgrade_type, "CONNECT");
+    assert!(c.unsupported.is_empty());
   }
 
   #[test]

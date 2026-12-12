@@ -175,6 +175,29 @@ pub fn parse_absolute_url(url: &[u8]) -> Option<AbsoluteUrl<'_>> {
     None => 0,
   };
   let host_and_port = &authority[host_start ..];
+  port_of(host_and_port)?;
+  let path_and_query = &rest[authority_len ..];
+  Some(AbsoluteUrl {
+    scheme,
+    host_and_port,
+    path_and_query: if path_and_query.is_empty() {
+      b"/"
+    } else {
+      path_and_query
+    },
+  })
+}
+
+/// `Utility::Url::initialize` for `CONNECT`: http-parser takes only `host:port`.
+pub fn connect_target_is_valid(url: &[u8]) -> bool {
+  url
+    .iter()
+    .all(|c| *c != b'@' && (is_userinfo_char(*c) || matches!(c, b'[' | b']')))
+    && matches!(port_of(url), Some(Some(_)))
+}
+
+/// The port of a valid `host[:port]`, if any; `None` if it is not valid.
+fn port_of(host_and_port: &[u8]) -> Option<Option<&[u8]>> {
   let port = if host_and_port.first() == Some(&b'[') {
     let end = host_and_port.iter().position(|c| *c == b']')?;
     let address = std::str::from_utf8(&host_and_port[1 .. end]).ok()?;
@@ -209,16 +232,7 @@ pub fn parse_absolute_url(url: &[u8]) -> Option<AbsoluteUrl<'_>> {
       return None;
     }
   }
-  let path_and_query = &rest[authority_len ..];
-  Some(AbsoluteUrl {
-    scheme,
-    host_and_port,
-    path_and_query: if path_and_query.is_empty() {
-      b"/"
-    } else {
-      path_and_query
-    },
-  })
+  Some(port)
 }
 
 /// `HeaderUtility::authorityIsValid`.
@@ -266,6 +280,38 @@ mod tests {
     crate::runtime::tests::with_values(&no_query, || {
       assert!(!method_is_valid(b"QUERY") && method_is_valid(b"GET"));
     });
+  }
+
+  #[test]
+  fn connect_targets() {
+    for url in [&b"h:80"[..], b"a.b-c_d:443", b"[::1]:8443", b"1.2.3.4:0"] {
+      assert!(
+        connect_target_is_valid(url),
+        "{}",
+        String::from_utf8_lossy(url)
+      );
+    }
+    for url in [
+      &b"h"[..],
+      b"h:",
+      b":80",
+      b"h:65536",
+      b"h:8a",
+      b"u@h:80",
+      b"http://h:80",
+      b"/h:80",
+      b"h:80/",
+      b"h:80?q",
+      b"[::1]",
+      b"[zz]:80",
+      b"",
+    ] {
+      assert!(
+        !connect_target_is_valid(url),
+        "{}",
+        String::from_utf8_lossy(url)
+      );
+    }
   }
 
   #[test]

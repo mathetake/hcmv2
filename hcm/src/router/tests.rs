@@ -324,6 +324,61 @@ fn path_matchers() {
 }
 
 #[test]
+fn only_connect_matchers_match_requests_without_a_path() {
+  let connect = |m: &str| {
+    let mut h = HeaderMap::new();
+    h.add(b":authority", b"a:443");
+    h.add(b":method", m.as_bytes());
+    h.add(b"x-forwarded-proto", b"http");
+    h
+  };
+  let cluster =
+    |t: &RouteTable, h: &HeaderMap| t.route(h, 0).and_then(|s| s.cluster().map(str::to_string));
+  let t = table(vec![vhost(
+    "vh",
+    &["*"],
+    vec![
+      route(
+        PathSpecifier::ConnectMatcher(Default::default()),
+        to("connect"),
+      ),
+      route(prefix("/"), to("slash")),
+    ],
+  )]);
+  assert_eq!(cluster(&t, &connect("CONNECT")).as_deref(), Some("connect"));
+  assert_eq!(cluster(&t, &req("a", "/")).as_deref(), Some("slash"));
+  let mut udp = req("a", "/");
+  udp.add(b"upgrade", b"CONNECT-UDP");
+  assert_eq!(cluster(&t, &udp).as_deref(), Some("connect"));
+  assert_eq!(cluster(&t, &connect("GET")), None);
+
+  let t = table(vec![vhost(
+    "vh",
+    &["*"],
+    vec![route(prefix("/"), to("slash"))],
+  )]);
+  assert_eq!(cluster(&t, &connect("CONNECT")), None);
+  let t = table(vec![vhost(
+    "vh",
+    &["*"],
+    vec![route(prefix(""), to("any"))],
+  )]);
+  assert_eq!(cluster(&t, &connect("CONNECT")), None);
+  let t = table(vec![vhost(
+    "vh",
+    &["*"],
+    vec![route(
+      PathSpecifier::SafeRegex(with(|r: &mut RegexMatcher| r.regex = ".*".to_string())),
+      to("regex"),
+    )],
+  )]);
+  assert_eq!(cluster(&t, &connect("CONNECT")), None);
+  let mut with_path = connect("CONNECT");
+  with_path.add(b":path", b"/x");
+  assert_eq!(cluster(&t, &with_path).as_deref(), Some("regex"));
+}
+
+#[test]
 fn path_parameters_can_be_ignored() {
   let mut rc = config(vec![vhost(
     "vh",

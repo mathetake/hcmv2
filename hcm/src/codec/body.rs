@@ -57,6 +57,8 @@ pub struct BodyDecoder {
   strict_chunks: bool,
   /// A premature close found after body bytes that were handed over first.
   error: Option<CodecError>,
+  /// A raw body passes on the empty read Envoy's codec gets when the peer closes.
+  dispatch_on_close: bool,
 }
 
 impl BodyDecoder {
@@ -75,6 +77,7 @@ impl BodyDecoder {
       strict_chunks: framing == Framing::Chunked
         && crate::runtime::feature("envoy.reloadable_features.strict_chunk_parsing"),
       error: None,
+      dispatch_on_close: false,
     })
   }
 
@@ -85,6 +88,16 @@ impl BodyDecoder {
       keep_trailers: false,
       strict_chunks: false,
       error: None,
+      dispatch_on_close: true,
+    }
+  }
+
+  /// A raw body on a connection that Envoy half-closes, as it does a `CONNECT`'s upstream: the
+  /// peer's close reaches the codec as no read at all.
+  pub fn raw_half_closed() -> Self {
+    Self {
+      dispatch_on_close: false,
+      ..Self::raw()
     }
   }
 
@@ -209,7 +222,7 @@ impl BodyDecoder {
           end_stream: false,
         });
       }
-      if matches!(self.state, State::Raw) {
+      if matches!(self.state, State::Raw) && self.dispatch_on_close {
         // Envoy's codec client dispatches nothing when the peer closes, which a raw body passes
         // on.
         events.push(BodyEvent::Data {

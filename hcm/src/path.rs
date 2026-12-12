@@ -374,31 +374,37 @@ fn canonicalize(s: &[u8]) -> Option<Vec<u8>> {
   success.then_some(out)
 }
 
-/// `maybeNormalizeHost`. `listener_port` is the downstream connection's local port.
-pub fn normalize_host(h: &mut HeaderMap, s: &PathSettings, listener_port: Option<u16>) {
+/// `maybeNormalizeHost`, which returns the port it strips. `listener_port` is the downstream
+/// connection's local port.
+pub fn normalize_host(
+  h: &mut HeaderMap,
+  s: &PathSettings,
+  listener_port: Option<u16>,
+) -> Option<u64> {
   if s.strip_trailing_host_dot {
     strip_trailing_host_dot(h);
   }
   let only = match s.strip_port {
-    StripPort::None => return,
+    StripPort::None => return None,
     StripPort::Any => None,
-    StripPort::Matching => match listener_port {
-      Some(p) => Some(u64::from(p)),
-      None => return,
-    },
+    StripPort::Matching => Some(u64::from(listener_port?)),
   };
   let host = String::from_utf8_lossy(h.get(b":authority").unwrap_or_default()).into_owned();
-  let Some(start) = port_start(&host) else {
-    return;
-  };
-  let Some(port) = parse_ms(&host.as_bytes()[start + 1 ..]).filter(|p| *p <= u64::from(u32::MAX))
-  else {
-    return;
-  };
+  let start = port_start(&host)?;
+  let port = parse_ms(&host.as_bytes()[start + 1 ..]).filter(|p| *p <= u64::from(u32::MAX))?;
   if only.is_some_and(|p| p != port) {
-    return;
+    return None;
   }
   h.set_in_place(b":authority", &host.as_bytes()[.. start]);
+  Some(port)
+}
+
+/// `OriginalConnectPort`: the router puts the port it stripped back on a `CONNECT` authority.
+pub fn restore_connect_port(h: &mut HeaderMap, port: u64) {
+  let host = String::from_utf8_lossy(h.get(b":authority").unwrap_or_default()).into_owned();
+  if port_start(&host).is_none() {
+    h.set_in_place(b":authority", format!("{host}:{port}").as_bytes());
+  }
 }
 
 /// `HeaderUtility::stripTrailingHostDot`.
@@ -583,5 +589,33 @@ mod tests {
     assert_eq!(host_after("a:80", &matching, Some(80)), "a");
     assert_eq!(host_after("a:81", &matching, Some(80)), "a:81");
     assert_eq!(host_after("a:80", &matching, None), "a:80");
+  }
+
+  #[test]
+  fn stripped_ports_are_returned_and_restored() {
+    let any = PathSettings {
+      strip_port: StripPort::Any,
+      ..Default::default()
+    };
+    let mut h = HeaderMap::new();
+    h.add(b":authority", b"a.com:443");
+    assert_eq!(normalize_host(&mut h, &any, None), Some(443));
+    assert_eq!(normalize_host(&mut h, &any, None), None);
+    restore_connect_port(&mut h, 443);
+    assert_eq!(h.get(b":authority"), Some(&b"a.com:443"[..]));
+    restore_connect_port(&mut h, 80);
+    assert_eq!(
+      h.get(b":authority"),
+      Some(&b"a.com:443"[..]),
+      "a port is kept"
+    );
+    let mut h = HeaderMap::new();
+    h.add(b":authority", b"[::1]:80");
+    assert_eq!(normalize_host(&mut h, &any, None), Some(80));
+    restore_connect_port(&mut h, 80);
+    assert_eq!(h.get(b":authority"), Some(&b"[::1]:80"[..]));
+    let mut h = HeaderMap::new();
+    h.add(b":authority", b"a.com:80");
+    assert_eq!(normalize_host(&mut h, &PathSettings::default(), None), None);
   }
 }

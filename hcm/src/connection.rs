@@ -348,6 +348,8 @@ struct ActiveStream {
   held: Option<Vec<u8>>,
   /// The forwarded request is a WebSocket upgrade.
   websocket: bool,
+  /// The port stripped from a `CONNECT` authority, which goes back on it upstream.
+  original_connect_port: Option<u64>,
   /// An informational response came, which starts the response for the router.
   informational: bool,
 }
@@ -1403,6 +1405,7 @@ impl Connection {
       request_complete_ms: None,
       held: None,
       websocket: false,
+      original_connect_port: None,
       informational: false,
     }
   }
@@ -1455,7 +1458,8 @@ impl Connection {
       return;
     }
     let listener_port = self.downstream.local.map(|a| a.port());
-    path::normalize_host(&mut headers, settings, listener_port);
+    let stripped_port = path::normalize_host(&mut headers, settings, listener_port)
+      .filter(|_| upgrade::is_connect(&headers));
     let remote = if internal {
       None
     } else {
@@ -1473,9 +1477,14 @@ impl Connection {
         },
       }
     };
-    let upgrade_type =
-      upgrade::is_upgrade(&headers).then(|| headers.get(b"upgrade").unwrap_or_default().to_vec());
+    // `CONNECT` is an upgrade of its own.
+    let upgrade_type = if upgrade::is_upgrade(&headers) {
+      Some(headers.get(b"upgrade").unwrap_or_default().to_vec())
+    } else {
+      upgrade::is_connect(&headers).then(|| b"CONNECT".to_vec())
+    };
     let mut stream = self.new_stream(id, Some(headers), true, end_stream, remote);
+    stream.original_connect_port = stripped_port;
     self.refresh_route_timeouts(stream.chain.state_mut());
     if self.shared.settings.access_log_flush.on_new_request {
       log_state(
@@ -1601,7 +1610,7 @@ impl Connection {
       );
     }
     // A tunnel's connection closes with it, and is no longer HTTP to say so.
-    let tunneling = upgrade::is_upgrade(h);
+    let tunneling = upgrade::is_tunnel(h, request);
     // An HTTP/1.0 response without a length ends with the connection.
     let http10 = self.codec.http10();
     let close = self.closing
@@ -1727,6 +1736,12 @@ impl Connection {
               retry,
               buffer_limit,
             } => {
+              if let (Some(port), Some(h)) = (
+                stream.original_connect_port,
+                stream.chain.state_mut().request_headers.as_mut(),
+              ) {
+                path::restore_connect_port(h, port);
+              }
               let redirects = selected
                 .as_ref()
                 .is_some_and(|s| self.shared.routes.internal_redirect_policy(s).is_some());
@@ -1756,6 +1771,7 @@ impl Connection {
           // upgrade.
           stream.websocket = upgrade::is_websocket(h);
           if stream.websocket
+            || upgrade::is_connect(h)
             || (!end_stream
               && upgrade::is_upgrade(h)
               && crate::runtime::feature(
@@ -1846,7 +1862,7 @@ impl Connection {
           };
           let state = stream.chain.state_mut();
           state.info.response_code = status_code(&h);
-          let tunnel = upgrade::is_upgrade(&h);
+          let tunnel = upgrade::is_tunnel(&h, state.request_headers.as_ref());
           state.response_headers = Some(h);
           if tunnel && self.shared.settings.access_log_flush.on_tunnel_established {
             log_state(
@@ -2586,6 +2602,20 @@ impl Connection {
       .get(b":status")
       .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u32>().ok())
       .unwrap_or(0);
+    let connect = stream
+      .chain
+      .state()
+      .request_headers
+      .as_ref()
+      .is_some_and(upgrade::is_connect);
+    if connect {
+      // `paused_for_connect_`: the request's bytes go only into a tunnel.
+      if (200 .. 300).contains(&status) {
+        let held = stream.held.take().unwrap_or_default();
+        self.send_upstream(held);
+      }
+      return false;
+    }
     if status == 101 {
       let held = stream.held.take().unwrap_or_default();
       let websocket = stream.websocket;
@@ -7806,6 +7836,141 @@ mod tests {
       send(&mut c, WS, 1);
       c.on_upstream_data(1, SWITCH, false);
       assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE_DELAYED"]);
+    }
+
+    const CONNECT: &[u8] = b"CONNECT a.com:443 HTTP/1.1\r\nhost: b.com\r\n\r\n";
+
+    fn connect_enabled() -> Settings {
+      Settings {
+        upgrades: vec![UpgradeConfig {
+          upgrade_type: "CONNECT".to_string(),
+          enabled: true,
+        }],
+        ..test_settings()
+      }
+    }
+
+    fn connect_routes() -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+      use envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier;
+      let mut rc = route_to("backend");
+      rc.virtual_hosts[0].routes[0]
+        .r#match
+        .as_mut()
+        .unwrap()
+        .path_specifier = Some(PathSpecifier::ConnectMatcher(Default::default()));
+      rc
+    }
+
+    #[test]
+    fn connect_tunnels_after_a_200_and_holds_the_early_bytes_until_then() {
+      let (mut c, _) =
+        connection_with_settings(Behavior::Pass, connect_routes(), connect_enabled());
+      let mut request = CONNECT.to_vec();
+      request.extend_from_slice(b"early");
+      assert_eq!(
+        send(&mut c, &request, 1),
+        vec![
+          "UP1:CONNECT a.com:443 HTTP/1.1\r\nhost: a.com:443\r\nx-forwarded-proto: \
+           http\r\nx-request-id: RID\r\nx-envoy-expected-rq-timeout-ms: 15000\r\n\r\n"
+        ]
+      );
+      assert_eq!(
+        text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\n\r\nhi", false)),
+        vec![
+          "UP1:early",
+          "DOWN:HTTP/1.1 200 OK\r\ndate: DATE\r\nserver: envoy\r\n\r\nhi"
+        ]
+      );
+      assert_eq!(
+        text(&c.on_downstream_data(b"ping", false)),
+        vec!["UP1:ping"]
+      );
+      assert_eq!(
+        text(&c.on_upstream_data(1, b"bye", true)),
+        vec!["DOWN:bye", "CLOSE_DELAYED", "UPCLOSE1"]
+      );
+    }
+
+    #[test]
+    fn connect_has_no_route_timeout() {
+      let (mut c, _) =
+        connection_with_settings(Behavior::Pass, connect_routes(), connect_enabled());
+      let a = c.on_downstream_data(CONNECT, false);
+      assert_eq!(timers(&a), []);
+    }
+
+    #[test]
+    fn a_connect_answered_with_another_2xx_tunnels_but_closes_the_connection() {
+      let (mut c, _) =
+        connection_with_settings(Behavior::Pass, connect_routes(), connect_enabled());
+      send(&mut c, CONNECT, 1);
+      assert_eq!(
+        text(&c.on_upstream_data(1, b"HTTP/1.1 202 Accepted\r\n\r\nhi", false)),
+        vec![
+          "DOWN:HTTP/1.1 202 Accepted\r\ndate: DATE\r\nserver: envoy\r\nconnection: \
+           close\r\n\r\nhi"
+        ]
+      );
+      assert_eq!(text(&c.on_downstream_data(b"x", false)), vec!["UP1:x"]);
+    }
+
+    #[test]
+    fn a_refused_connect_keeps_the_early_bytes_from_the_upstream() {
+      let (mut c, _) =
+        connection_with_settings(Behavior::Pass, connect_routes(), connect_enabled());
+      let mut request = CONNECT.to_vec();
+      request.extend_from_slice(b"early");
+      send(&mut c, &request, 1);
+      assert_eq!(
+        text(&c.on_upstream_data(
+          1,
+          b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno",
+          false
+        )),
+        vec![
+          "DOWN:HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ndate: DATE\r\nserver: \
+           envoy\r\nconnection: close\r\n\r\nno",
+          "UPCLOSE1",
+          "CLOSE_DELAYED"
+        ]
+      );
+    }
+
+    #[test]
+    fn connect_needs_a_config_that_enables_it() {
+      let (mut c, log) = connection_with_routes(Behavior::Pass, connect_routes());
+      assert_eq!(
+        text(&c.on_downstream_data(CONNECT, false)),
+        vec![
+          "DOWN:HTTP/1.1 403 Forbidden\r\ndate: DATE\r\nserver: envoy\r\nconnection: \
+           close\r\ncontent-length: 0\r\n\r\n",
+          "CLOSE_DELAYED"
+        ]
+      );
+      assert_eq!(
+        *log.lock().unwrap(),
+        vec!["local_reply(403)", "resp_headers(true)", "complete"]
+      );
+      let (mut c, _) =
+        connection_with_settings(Behavior::Pass, route_to("backend"), connect_enabled());
+      assert!(
+        text(&c.on_downstream_data(CONNECT, false))[0].starts_with("DOWN:HTTP/1.1 404 Not Found"),
+        "a prefix route does not match a CONNECT"
+      );
+    }
+
+    #[test]
+    fn a_stripped_connect_port_goes_back_upstream() {
+      let settings = Settings {
+        path: crate::path::PathSettings {
+          strip_port: crate::path::StripPort::Any,
+          ..Default::default()
+        },
+        ..connect_enabled()
+      };
+      let (mut c, _) = connection_with_settings(Behavior::Pass, connect_routes(), settings);
+      assert!(send(&mut c, CONNECT, 1)[0]
+        .starts_with("UP1:CONNECT a.com:443 HTTP/1.1\r\nhost: a.com:443\r\n"));
     }
 
     #[test]

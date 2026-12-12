@@ -63,9 +63,18 @@ fn handle_path(
   url: Vec<u8>,
   allow_absolute_url: bool,
 ) -> Result<(), CodecError> {
-  let is_connect = method == b"CONNECT";
-  if is_connect || url[0] == b'/' || (method == b"OPTIONS" && url[0] == b'*') || !allow_absolute_url
-  {
+  if method == b"CONNECT" {
+    if !request_line::connect_target_is_valid(&url) {
+      return Err(CodecError::BadRequest("http1.invalid_url"));
+    }
+    if headers.contains(b":authority") {
+      headers.set_in_place(b":authority", &url);
+    } else {
+      headers.add(b":authority", &url);
+    }
+    return Ok(());
+  }
+  if url[0] == b'/' || (method == b"OPTIONS" && url[0] == b'*') || !allow_absolute_url {
     headers.add(b":path", &url);
     return Ok(());
   }
@@ -218,9 +227,16 @@ fn write_request_head(
   framing_header: Option<(&[u8], &[u8])>,
   out: &mut Vec<u8>,
 ) {
-  out.extend_from_slice(headers.get(b":method").unwrap_or(b"GET"));
+  let method = headers.get(b":method").unwrap_or(b"GET");
+  out.extend_from_slice(method);
   out.push(b' ');
-  out.extend_from_slice(headers.get(b":path").unwrap_or(b"/"));
+  out.extend_from_slice(
+    if method == b"CONNECT" {
+      headers.get(b":authority").unwrap_or_default()
+    } else {
+      headers.get(b":path").unwrap_or(b"/")
+    },
+  );
   out.extend_from_slice(b" HTTP/1.1\r\n");
   for (k, v) in headers.iter() {
     if k == b":authority" {
@@ -263,6 +279,8 @@ struct ActiveRequest {
   http10: bool,
   /// The request upgrades the connection: everything after its head is raw bytes.
   upgrade: bool,
+  /// A `CONNECT` request, whose successful response opens a tunnel.
+  connect: bool,
 }
 
 pub struct Http1Server {
@@ -418,8 +436,22 @@ impl Http1Server {
       }
       wire.add(h.name.as_bytes(), h.value);
     }
+    if is_connect {
+      // A body of a `CONNECT` request has no meaning.
+      let lengths = wire.get_all(b"content-length");
+      if lengths == [b"0"] {
+        wire.remove(b"content-length");
+      } else if !lengths.is_empty() && lengths.iter().all(|v| parse_content_length(v).is_some()) {
+        return Err(CodecError::BadRequest("http1.body_disallowed"));
+      }
+    }
     let framing = request_or_response_framing(&wire, self.settings.allow_chunked_length)?
       .unwrap_or(Framing::None);
+    if is_connect && framing == Framing::Chunked {
+      return Err(CodecError::NotImplemented(
+        "http1.invalid_transfer_encoding",
+      ));
+    }
     if framing == Framing::Chunked {
       wire.remove(b"content-length");
     }
@@ -436,12 +468,8 @@ impl Http1Server {
       headers.add_request_header(if k == b"host" { b":authority" } else { k }, v);
     }
     upgrade::strip_h2c(&mut headers);
-    let upgrade = upgrade::is_upgrade(&headers);
-    if !is_connect
-      && !upgrade
-      && headers.contains(b"connection")
-      && !sanitize_connection_header(&mut headers)
-    {
+    let upgrade = upgrade::is_upgrade(&headers) || is_connect;
+    if !upgrade && headers.contains(b"connection") && !sanitize_connection_header(&mut headers) {
       return Err(CodecError::BadRequest("http1.connection_header_rejected"));
     }
     handle_path(
@@ -476,6 +504,7 @@ impl Http1Server {
       keep_alive: keep_alive && !upgrade,
       http10,
       upgrade,
+      connect: is_connect,
     });
     let decoder = if upgrade {
       Some(BodyDecoder::raw())
@@ -591,6 +620,7 @@ impl ServerCodec for Http1Server {
     out: &mut Vec<u8>,
   ) {
     let is_head = self.active.is_some_and(|a| a.is_head);
+    let connect = self.active.is_some_and(|a| a.connect);
     let http10 = self.http10();
     let proper_case = self.settings.proper_case_header_keys;
     let write_header = |out: &mut Vec<u8>, k: &[u8], v: &[u8]| {
@@ -633,6 +663,9 @@ impl ServerCodec for Http1Server {
       } else {
         Framing::UntilClose
       }
+    } else if connect && status < 300 {
+      // The tunnel's bytes are passed through as they are.
+      Framing::UntilClose
     } else {
       write_header(out, b"transfer-encoding", b"chunked");
       if is_head {
@@ -700,6 +733,7 @@ enum ClientState {
 struct SentRequest {
   head: bool,
   upgrade: bool,
+  connect: bool,
   /// The `sec-websocket-key` the codec added, which the response must answer.
   websocket_key: Option<String>,
   /// The framing header the codec added.
@@ -759,6 +793,7 @@ impl Http1Client {
     out: &mut Vec<u8>,
   ) {
     let method = headers.get(b":method").unwrap_or(b"GET");
+    let connect = method == b"CONNECT";
     let upgrade = upgrade::is_upgrade(headers);
     let nonce = self.websocket_nonce.take();
     let websocket_key = (upgrade::is_websocket(headers)
@@ -774,7 +809,7 @@ impl Http1Client {
           Framing::None,
           (!bodiless).then_some((b"content-length", b"0")),
         )
-      } else if upgrade {
+      } else if upgrade || connect {
         // The body of an upgrade request is passed through as is.
         (Framing::UntilClose, None)
       } else {
@@ -785,6 +820,7 @@ impl Http1Client {
     self.sent.push_back(SentRequest {
       head: method == b"HEAD",
       upgrade,
+      connect,
       websocket_key,
       framing_header,
     });
@@ -913,7 +949,10 @@ impl Http1Client {
           }
           let sent = self.sent.pop_front();
           let is_head = sent.as_ref().is_some_and(|r| r.head);
-          if sent.is_some_and(|r| r.upgrade) && upgrade::is_upgrade(&headers) {
+          let connect = sent
+            .as_ref()
+            .is_some_and(|r| r.connect && (200 .. 300).contains(&status));
+          if connect || sent.is_some_and(|r| r.upgrade && upgrade::is_upgrade(&headers)) {
             // The upstream switched protocols: the rest is raw bytes, and the connection is
             // never reused.
             self.keep_alive = false;
@@ -928,7 +967,13 @@ impl Http1Client {
                 end_stream: false,
               });
             }
-            self.state = ClientState::Body(BodyDecoder::raw());
+            self.state = ClientState::Body(
+              if connect {
+                BodyDecoder::raw_half_closed()
+              } else {
+                BodyDecoder::raw()
+              },
+            );
             continue;
           }
           let framing = if is_head || status == 204 || status == 304 {
@@ -2288,6 +2333,206 @@ mod tests {
         }
       ));
       assert!(s.keep_alive());
+    }
+
+    #[test]
+    fn connect_requests_name_only_their_authority_and_switch_to_raw_bytes() {
+      let mut s = Http1Server::default();
+      s.dispatch(
+        b"CONNECT a.com:443 HTTP/1.1\r\nHost: b.com:443\r\nContent-Length: 0\r\n\
+          Connection: keep-alive\r\n\r\nraw",
+        false,
+      );
+      let events = drain(&mut s);
+      let ServerEvent::Headers {
+        headers,
+        end_stream: false,
+        ..
+      } = &events[0]
+      else {
+        panic!("{events:?}")
+      };
+      assert_eq!(
+        keys(headers),
+        vec![
+          ":authority=a.com:443",
+          ":method=CONNECT",
+          "connection=keep-alive"
+        ]
+      );
+      assert_eq!(
+        events[1 ..],
+        [ServerEvent::Data {
+          stream: 1,
+          data: b"raw".to_vec(),
+          end_stream: false
+        }]
+      );
+      assert!(!s.keep_alive());
+      s.dispatch(b"", true);
+      assert_eq!(drain(&mut s), []);
+      assert_eq!(
+        decode(b"CONNECT a.com:443 HTTP/1.1\r\n\r\n"),
+        Ok(vec![
+          ":authority=a.com:443".to_string(),
+          ":method=CONNECT".to_string()
+        ])
+      );
+    }
+
+    #[test]
+    fn connect_requests_without_host_and_port_or_with_a_body_are_rejected() {
+      for (request, error) in [
+        (
+          &b"CONNECT a.com HTTP/1.1\r\nHost: a.com\r\n\r\n"[..],
+          CodecError::BadRequest("http1.invalid_url"),
+        ),
+        (
+          b"CONNECT /a HTTP/1.1\r\nHost: a.com\r\n\r\n",
+          CodecError::BadRequest("http1.invalid_url"),
+        ),
+        (
+          b"CONNECT http://a.com:80 HTTP/1.1\r\nHost: a.com\r\n\r\n",
+          CodecError::BadRequest("http1.invalid_url"),
+        ),
+        (
+          b"CONNECT a.com:80 HTTP/1.1\r\nContent-Length: 1\r\n\r\nx",
+          CodecError::BadRequest("http1.body_disallowed"),
+        ),
+        (
+          b"CONNECT a.com:80 HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: \
+            chunked\r\n\r\n",
+          CodecError::BadRequest("http1.body_disallowed"),
+        ),
+        (
+          b"CONNECT a.com:80 HTTP/1.1\r\nContent-Length: x\r\n\r\n",
+          CodecError::BadRequest("http1.invalid_content_length"),
+        ),
+        (
+          b"CONNECT a.com:80 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+          CodecError::NotImplemented("http1.invalid_transfer_encoding"),
+        ),
+        (
+          b"CONNECT a.com:80 HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: \
+            chunked\r\n\r\n",
+          CodecError::NotImplemented("http1.invalid_transfer_encoding"),
+        ),
+      ] {
+        assert_eq!(
+          decode(request),
+          Err(error),
+          "{}",
+          String::from_utf8_lossy(request)
+        );
+      }
+    }
+
+    fn connected_server() -> Http1Server {
+      let mut s = Http1Server::default();
+      s.dispatch(b"CONNECT a.com:443 HTTP/1.1\r\n\r\n", false);
+      drain(&mut s);
+      s
+    }
+
+    #[test]
+    fn a_successful_connect_response_is_never_chunked() {
+      let mut s = connected_server();
+      assert_eq!(
+        response(&mut s, &[(":status", "200")], false),
+        "HTTP/1.1 200 OK\r\n\r\n"
+      );
+      let mut out = Vec::new();
+      s.encode_data(1, b"raw", false, &mut out);
+      s.encode_data(1, b"", true, &mut out);
+      assert_eq!(out, b"raw");
+      let mut s = connected_server();
+      assert_eq!(
+        response(&mut s, &[(":status", "200")], true),
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
+      );
+      let mut s = connected_server();
+      assert_eq!(
+        response(&mut s, &[(":status", "403")], false),
+        "HTTP/1.1 403 Forbidden\r\ntransfer-encoding: chunked\r\n\r\n"
+      );
+      let mut out = Vec::new();
+      s.encode_data(1, b"no", true, &mut out);
+      assert_eq!(out, b"2\r\nno\r\n0\r\n\r\n");
+    }
+
+    #[test]
+    fn connect_requests_name_their_authority_and_tunnel_after_any_2xx() {
+      let connect = [(":authority", "a.com:443"), (":method", "CONNECT")];
+      let mut c = Http1Client::default();
+      assert_eq!(
+        request(&mut c, &connect, false),
+        "CONNECT a.com:443 HTTP/1.1\r\nhost: a.com:443\r\n\r\n"
+      );
+      let mut out = Vec::new();
+      c.encode_request_data(b"raw", false, &mut out);
+      assert_eq!(out, b"raw");
+      c.dispatch(
+        b"HTTP/1.1 202 Accepted\r\ntransfer-encoding: chunked\r\n\r\nb\r\n",
+        false,
+      );
+      let events = drain_client(&mut c);
+      assert!(
+        matches!(
+          &events[0],
+          ClientEvent::Headers {
+            end_stream: false,
+            ..
+          }
+        ),
+        "{events:?}"
+      );
+      assert_eq!(
+        events[1 ..],
+        [ClientEvent::Data {
+          data: b"b\r\n".to_vec(),
+          end_stream: false
+        }]
+      );
+      assert!(c.upgraded() && !c.reusable());
+
+      let mut c = Http1Client::default();
+      request(&mut c, &connect, false);
+      c.dispatch(
+        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno",
+        false,
+      );
+      let events = drain_client(&mut c);
+      assert_eq!(
+        events[1 ..],
+        [
+          ClientEvent::Data {
+            data: b"no".to_vec(),
+            end_stream: false
+          },
+          ClientEvent::Data {
+            data: Vec::new(),
+            end_stream: true
+          }
+        ]
+      );
+      assert!(!c.upgraded());
+    }
+
+    #[test]
+    fn a_connect_tunnel_s_close_is_no_read() {
+      let mut c = Http1Client::default();
+      request(
+        &mut c,
+        &[(":authority", "a:1"), (":method", "CONNECT")],
+        false,
+      );
+      c.dispatch(b"HTTP/1.1 200 OK\r\n\r\nbye", false);
+      assert_eq!(drain_client(&mut c).len(), 2);
+      c.dispatch(b"", true);
+      assert_eq!(
+        drain_client(&mut c),
+        [ClientEvent::Error(CodecError::PrematureClose)]
+      );
     }
 
     fn upgraded_server() -> Http1Server {

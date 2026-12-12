@@ -52,6 +52,9 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 ///   `bad-accept` 101 with a wrong `sec-websocket-accept`, `never` nothing for two seconds, and
 ///   `slow` or `timeout` 101 after a second. Otherwise 101, then every read is logged and echoed
 ///   back after `echo:`.
+/// - a `CONNECT`, depending on the first label of its target: `reject` gets 403, `accepted` 202,
+///   `chunked` 200 with `transfer-encoding: chunked`, `close` 200 then `bye` and a close, and
+///   otherwise 200. A tunnel then echoes like an upgrade.
 /// - anything else: 200 with `x-backend: 1` and body `ok`.
 pub struct Backend {
   pub port: u16,
@@ -124,7 +127,11 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
     let first_attempt = header_value(&raw, "x-envoy-attempt-count").as_deref() == Some("1");
     let upgrade = header_value(&raw, "upgrade");
     let key = header_value(&raw, "sec-websocket-key");
+    let connect = raw.starts_with(b"CONNECT ");
     log.lock().unwrap().push(raw);
+    if connect {
+      return serve_connect(conn, buf, &path, log);
+    }
     if let Some(upgrade) = upgrade.as_deref().filter(|_| path.starts_with("/ws")) {
       return serve_upgrade(conn, buf, &path, upgrade, key.as_deref(), log);
     }
@@ -314,7 +321,7 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
 /// Answers a request to upgrade to `upgrade` as the path says (see [`Backend`]).
 fn serve_upgrade(
   mut conn: TcpStream,
-  mut buf: Vec<u8>,
+  buf: Vec<u8>,
   path: &str,
   upgrade: &str,
   key: Option<&str>,
@@ -365,6 +372,29 @@ fn serve_upgrade(
     let _ = conn.write_all(b"bye");
     return;
   }
+  echo(conn, buf, log);
+}
+
+/// Answers a `CONNECT` to `target` as its first label says (see [`Backend`]).
+fn serve_connect(mut conn: TcpStream, buf: Vec<u8>, target: &str, log: &Mutex<Vec<Vec<u8>>>) {
+  let response: &[u8] = match target.split('.').next().unwrap_or_default() {
+    "reject" => b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno",
+    "accepted" => b"HTTP/1.1 202 Accepted\r\n\r\n",
+    "chunked" => b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n",
+    "close" => b"HTTP/1.1 200 OK\r\n\r\nbye",
+    _ => b"HTTP/1.1 200 OK\r\n\r\n",
+  };
+  if conn.write_all(response).is_err() || target.starts_with("reject.") {
+    return;
+  }
+  if target.starts_with("close.") {
+    return;
+  }
+  echo(conn, buf, log);
+}
+
+/// Logs and echoes back every read of a tunnel, after `echo:`.
+fn echo(mut conn: TcpStream, mut buf: Vec<u8>, log: &Mutex<Vec<Vec<u8>>>) {
   loop {
     if !buf.is_empty() {
       let mut entry = b"upgraded: ".to_vec();
@@ -696,6 +726,8 @@ pub struct Additions<'a> {
   pub hcm: &'a str,
   /// The values of a static runtime layer, as a YAML flow mapping.
   pub runtime: &'a str,
+  /// More `upgrade_configs` entries, each a YAML block sequence item.
+  pub upgrades: &'a str,
 }
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
@@ -1482,6 +1514,25 @@ const ROUTE_CONFIG: &str = r#"route_config:
       direct_response: {status: 200, body: {inline_string: "direct"}}
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: connect
+    domains: ["*.connect.example.com:443"]
+    routes:
+    - match: {connect_matcher: {}}
+      route: {cluster: backend}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
+  - name: connect-dead
+    domains: ["down.connect-dead.example.com:443"]
+    routes:
+    - match: {connect_matcher: {}}
+      route: {cluster: dead}
+  - name: connect-any
+    domains: ["*.connect-any.example.com:443"]
+    routes:
+    - match: {connect_matcher: {}, headers: [{name: x-route, present_match: true}]}
+      route: {cluster: backend, upgrade_configs: [{upgrade_type: CONNECT}]}
+    - match: {prefix: ""}
+      route: {cluster: backend, upgrade_configs: [{upgrade_type: CONNECT}]}
   - name: runtime
     domains: ["runtime.example.com"]
     routes:
@@ -1685,7 +1736,12 @@ fn hcm_yaml(
   additions: Additions,
 ) -> String {
   let route_config = ROUTE_CONFIG.replace("RECORDER_MODULE", recorder);
-  let Additions { common, hcm, .. } = additions;
+  let Additions {
+    common,
+    hcm,
+    upgrades,
+    ..
+  } = additions;
   let access_log_format = ACCESS_LOG_FORMAT;
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
@@ -1702,6 +1758,7 @@ upgrade_configs:
 - upgrade_type: foo
 - upgrade_type: off-proto
   enabled: false
+{upgrades}
 internal_address_config:
   cidr_ranges: [{{address_prefix: 10.0.0.0, prefix_len: 8}}]
 access_log:
@@ -1951,6 +2008,8 @@ pub struct Step {
   pub send: Vec<u8>,
   pub responses: usize,
   pub head: bool,
+  /// A `CONNECT`, whose 2xx response opens a tunnel instead of having a body.
+  pub connect: bool,
   /// How long the client waits after reading the responses.
   pub wait: Duration,
 }
@@ -1961,6 +2020,7 @@ impl Step {
       send: send.to_vec(),
       responses: 1,
       head: send.starts_with(b"HEAD "),
+      connect: send.starts_with(b"CONNECT "),
       wait: Duration::ZERO,
     }
   }
@@ -1996,7 +2056,7 @@ pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
       break;
     }
     for _ in 0 .. step.responses {
-      match read_response(&mut conn, &mut buf, step.head) {
+      match read_response(&mut conn, &mut buf, step.head, step.connect) {
         Ok(r) => responses.push(r),
         Err(e) => {
           responses.push(e);
@@ -2048,7 +2108,12 @@ fn more(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Result<bool, String> {
 
 /// Reads one response, after any interim `1xx` responses, and renders them with run-specific
 /// values replaced.
-fn read_response(conn: &mut TcpStream, buf: &mut Vec<u8>, head: bool) -> Result<String, String> {
+fn read_response(
+  conn: &mut TcpStream,
+  buf: &mut Vec<u8>,
+  head: bool,
+  connect: bool,
+) -> Result<String, String> {
   let mut interim = String::new();
   loop {
     let mut headers = [httparse::EMPTY_HEADER; 64];
@@ -2086,7 +2151,11 @@ fn read_response(conn: &mut TcpStream, buf: &mut Vec<u8>, head: bool) -> Result<
           interim.push_str(&rendered);
           continue;
         }
-        let bodiless = head || code == 204 || code == 304 || (100 .. 200).contains(&code);
+        let bodiless = head
+          || code == 204
+          || code == 304
+          || (100 .. 200).contains(&code)
+          || (connect && (200 .. 300).contains(&code));
         let body = if bodiless {
           Vec::new()
         } else if chunked {

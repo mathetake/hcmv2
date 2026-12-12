@@ -2052,8 +2052,85 @@ fn raw(bytes: &str) -> Step {
     .wait(Duration::from_millis(100))
 }
 
+/// A `CONNECT` to port 443 of `host`, then `then` in the same write.
+fn connect(host: &str, then: &str) -> Step {
+  Step::new(format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n{then}").as_bytes())
+    .wait(Duration::from_millis(100))
+}
+
+/// `CONNECT` cases for a connection manager with `upgrade_configs` for it.
+fn connect_cases() -> Vec<Case> {
+  vec![
+    (
+      "connect_echo",
+      vec![connect("tunnel.connect.example.com", "early"), raw("ping")],
+    ),
+    (
+      "connect_rejected",
+      vec![connect("reject.connect.example.com", "early")],
+    ),
+    (
+      "connect_accepted_with_202",
+      vec![connect("accepted.connect.example.com", ""), raw("x")],
+    ),
+    (
+      "connect_chunked_response",
+      vec![connect("chunked.connect.example.com", ""), raw("x")],
+    ),
+    (
+      "connect_upstream_closes",
+      vec![connect("close.connect.example.com", "")],
+    ),
+    (
+      "connect_without_a_connect_route",
+      vec![connect("elsewhere.example.com", "")],
+    ),
+    (
+      "connect_upstream_down",
+      vec![Step::new(
+        b"CONNECT down.connect-dead.example.com:443 HTTP/1.1\r\n\r\n",
+      )],
+    ),
+  ]
+}
+
 fn upgrade_cases() -> Vec<Case> {
   vec![
+    (
+      "connect_without_an_upgrade_config",
+      vec![connect("tunnel.connect.example.com", "early")],
+    ),
+    (
+      "connect_enabled_by_its_route",
+      vec![
+        Step::new(b"CONNECT echo.connect-any.example.com:443 HTTP/1.1\r\nX-Route: 1\r\n\r\nearly")
+          .wait(Duration::from_millis(100)),
+        raw("ping"),
+      ],
+    ),
+    (
+      "connect_matches_no_prefix_route",
+      vec![connect("echo.connect-any.example.com", "early")],
+    ),
+    (
+      "connect_without_a_port",
+      vec![Step::new(
+        b"CONNECT tunnel.connect.example.com HTTP/1.1\r\nHost: tunnel.connect.example.com\r\n\r\n",
+      )],
+    ),
+    (
+      "connect_with_a_body",
+      vec![Step::new(
+        b"CONNECT echo.connect-any.example.com:443 HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi",
+      )],
+    ),
+    (
+      "connect_with_chunked_encoding",
+      vec![Step::new(
+        b"CONNECT echo.connect-any.example.com:443 HTTP/1.1\r\nTransfer-Encoding: \
+          chunked\r\n\r\n0\r\n\r\n",
+      )],
+    ),
     (
       "websocket_echo",
       vec![websocket("/ws", ""), raw("ping"), raw("pong")],
@@ -2720,6 +2797,13 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     ..Additions::default()
   };
   vec![
+    (
+      Additions {
+        upgrades: "- upgrade_type: CONNECT",
+        ..Additions::default()
+      },
+      connect_cases(),
+    ),
     (
       common(", max_requests_per_connection: 2, headers_with_underscores_action: DROP_HEADER"),
       vec![

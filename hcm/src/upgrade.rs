@@ -16,6 +16,17 @@ pub fn is_upgrade(h: &HeaderMap) -> bool {
   h.contains(b"upgrade") && h.has_token(b"connection", b"upgrade")
 }
 
+/// `HeaderUtility::isConnect`.
+pub fn is_connect(h: &HeaderMap) -> bool {
+  h.get(b":method") == Some(b"CONNECT")
+}
+
+/// `is_tunneling_`: the response switches protocols or accepts a `CONNECT` with a 200.
+pub fn is_tunnel(response: &HeaderMap, request: Option<&HeaderMap>) -> bool {
+  is_upgrade(response)
+    || (request.is_some_and(is_connect) && response.get(b":status") == Some(b"200"))
+}
+
 /// `Utility::isWebSocketUpgradeRequest`.
 pub fn is_websocket(h: &HeaderMap) -> bool {
   is_upgrade(h)

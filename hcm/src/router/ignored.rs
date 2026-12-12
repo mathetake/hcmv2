@@ -99,10 +99,8 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
             ("include_vh_rate_limits", set(&a.include_vh_rate_limits)),
             ("cors", set(&a.cors)),
             (
-              "upgrade_configs (CONNECT)",
-              a.upgrade_configs
-                .iter()
-                .any(|u| u.upgrade_type == "CONNECT"),
+              "upgrade_configs.connect_config",
+              a.upgrade_configs.iter().any(|u| u.connect_config.is_some()),
             ),
           ],
         );
@@ -196,5 +194,29 @@ mod tests {
       ]
     );
     assert!(ignored_fields(&RouteConfiguration::default()).is_empty());
+  }
+
+  #[test]
+  fn names_only_a_connect_config_of_connect_upgrades() {
+    use envoy_types::pb::envoy::config::route::v3::route_action::UpgradeConfig;
+    let rc = |connect_config| {
+      with(|rc: &mut RouteConfiguration| {
+        rc.virtual_hosts = vec![with(|vh: &mut VirtualHost| {
+          vh.routes = vec![with(|r: &mut Route| {
+            r.action = Some(Action::Route(with(|a: &mut RouteAction| {
+              a.upgrade_configs = vec![with(|u: &mut UpgradeConfig| {
+                u.upgrade_type = "CONNECT".to_string();
+                u.connect_config = connect_config;
+              })];
+            })));
+          })];
+        })];
+      })
+    };
+    assert!(ignored_fields(&rc(None)).is_empty());
+    assert_eq!(
+      ignored_fields(&rc(Some(Default::default()))),
+      vec!["route.route.upgrade_configs.connect_config"]
+    );
   }
 }
