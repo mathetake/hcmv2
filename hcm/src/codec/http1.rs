@@ -3,12 +3,54 @@
 //! gets `content-length: 0`, and otherwise chunked encoding is used when no length is known.
 
 use super::body::{self, BodyDecoder, BodyEvent, Framing};
-use super::{reason_phrase, CodecError, ServerCodec, ServerEvent, StreamId};
+use super::{reason_phrase, request_line, CodecError, ServerCodec, ServerEvent, StreamId};
 use crate::headers::HeaderMap;
 use std::collections::VecDeque;
 
 pub const DEFAULT_MAX_HEADERS: usize = 100;
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 60 * 1024;
+
+/// `ServerConnectionImpl::handlePath`: an origin-form target is the path; an absolute-form one,
+/// which the HCM allows by default, replaces the authority and sets the scheme and path.
+fn handle_path(headers: &mut HeaderMap, method: &[u8], url: Vec<u8>) -> Result<(), CodecError> {
+  let is_connect = method == b"CONNECT";
+  if is_connect || url[0] == b'/' || (method == b"OPTIONS" && url[0] == b'*') {
+    headers.add(b":path", &url);
+    return Ok(());
+  }
+  let absolute =
+    request_line::parse_absolute_url(&url).ok_or(CodecError::BadRequest("http1.invalid_url"))?;
+  let scheme = absolute.scheme.to_ascii_lowercase();
+  if scheme != b"http" && scheme != b"https" {
+    return Err(CodecError::BadRequest("http1.invalid_scheme"));
+  }
+  if headers.contains(b":authority") {
+    headers.set_in_place(b":authority", absolute.host_and_port);
+  } else {
+    headers.add(b":authority", absolute.host_and_port);
+  }
+  headers.add(b":scheme", &scheme);
+  headers.add(b":path", absolute.path_and_query);
+  Ok(())
+}
+
+/// The error for a request line `httparse` rejects for its version: Envoy's codec accepts any
+/// `HTTP/d.d` and asks for an upgrade from versions other than 1.1.
+fn unsupported_version(buf: &[u8]) -> CodecError {
+  let line = buf.split(|c| *c == b'\n').next().unwrap_or_default();
+  let line = line.strip_suffix(b"\r").unwrap_or(line);
+  let parts: Vec<&[u8]> = line.split(|c| *c == b' ').collect();
+  match parts[..] {
+    [method, url, version]
+      if request_line::method_is_valid(method)
+        && request_line::url_is_valid(url, method == b"CONNECT")
+        && request_line::version_is_valid(version) =>
+    {
+      CodecError::UpgradeRequired("low_version")
+    },
+    _ => CodecError::BadRequest("http1.codec_error"),
+  }
+}
 
 /// Returns the message framing from the `transfer-encoding` and `content-length` headers.
 fn request_or_response_framing(headers: &HeaderMap) -> Result<Option<Framing>, CodecError> {
@@ -216,16 +258,18 @@ impl Http1Server {
       Err(httparse::Error::TooManyHeaders) => {
         return Err(CodecError::HeadersTooLarge("http1.too_many_headers"));
       },
+      Err(httparse::Error::Version) => return Err(unsupported_version(&self.buf)),
       Err(_) => return Err(CodecError::BadRequest("http1.codec_error")),
     };
     if consumed > self.max_header_bytes {
       return Err(CodecError::HeadersTooLarge("http1.headers_too_large"));
     }
-    if req.version != Some(1) {
-      return Err(CodecError::UpgradeRequired("low_version"));
-    }
     let method = req.method.unwrap_or_default().as_bytes().to_vec();
     let path = req.path.unwrap_or_default().as_bytes().to_vec();
+    let is_connect = method == b"CONNECT";
+    if !request_line::method_is_valid(&method) || !request_line::url_is_valid(&path, is_connect) {
+      return Err(CodecError::BadRequest("http1.codec_error"));
+    }
 
     let mut wire = HeaderMap::new();
     for h in req.headers.iter() {
@@ -242,12 +286,21 @@ impl Http1Server {
         headers.add(k, v);
       }
     }
-    headers.add(b":path", &path);
-    headers.add(b":method", &method);
-    let upgrade = method == b"CONNECT"
-      || (headers.has_token(b"connection", b"upgrade") && headers.contains(b"upgrade"));
+    let upgrade =
+      is_connect || (headers.has_token(b"connection", b"upgrade") && headers.contains(b"upgrade"));
     if !upgrade && headers.contains(b"connection") && !sanitize_connection_header(&mut headers) {
       return Err(CodecError::BadRequest("http1.connection_header_rejected"));
+    }
+    handle_path(&mut headers, &method, path)?;
+    headers.add(b":method", &method);
+    if req.version != Some(1) {
+      return Err(CodecError::UpgradeRequired("low_version"));
+    }
+    if !headers
+      .get(b":authority")
+      .is_none_or(request_line::authority_is_valid)
+    {
+      return Err(CodecError::BadRequest("http.invalid_authority"));
     }
 
     self.buf.drain(.. consumed);
@@ -649,6 +702,105 @@ mod tests {
       ]
     );
     assert!(s.request_complete());
+  }
+
+  fn decode(request: &[u8]) -> Result<Vec<String>, CodecError> {
+    let mut s = Http1Server::default();
+    s.dispatch(request, false);
+    match drain(&mut s).into_iter().next() {
+      Some(ServerEvent::Headers { headers, .. }) => Ok(keys(&headers)),
+      Some(ServerEvent::Error(e)) => Err(e),
+      other => panic!("{other:?}"),
+    }
+  }
+
+  #[test]
+  fn absolute_urls_replace_the_authority() {
+    assert_eq!(
+      decode(b"GET http://u@Other.com:8080/a?b HTTP/1.1\r\nHost: x\r\nx-a: 1\r\n\r\n"),
+      Ok(vec![
+        ":authority=Other.com:8080".to_string(),
+        ":scheme=http".to_string(),
+        ":path=/a?b".to_string(),
+        ":method=GET".to_string(),
+        "x-a=1".to_string(),
+      ])
+    );
+    assert_eq!(
+      decode(b"GET HTTPS://b.com HTTP/1.1\r\n\r\n"),
+      Ok(vec![
+        ":authority=b.com".to_string(),
+        ":scheme=https".to_string(),
+        ":path=/".to_string(),
+        ":method=GET".to_string(),
+      ])
+    );
+    assert_eq!(
+      decode(b"OPTIONS * HTTP/1.1\r\nhost: h\r\n\r\n").unwrap()[1],
+      ":path=*"
+    );
+  }
+
+  #[test]
+  fn request_line_errors() {
+    use CodecError::*;
+    for (request, expected) in [
+      (
+        &b"FOO / HTTP/1.1\r\nhost: h\r\n\r\n"[..],
+        BadRequest("http1.codec_error"),
+      ),
+      (
+        b"get / HTTP/1.1\r\nhost: h\r\n\r\n",
+        BadRequest("http1.codec_error"),
+      ),
+      (
+        b"GET abc HTTP/1.1\r\nhost: h\r\n\r\n",
+        BadRequest("http1.codec_error"),
+      ),
+      (
+        b"GET /\xc3\xa9 HTTP/1.1\r\nhost: h\r\n\r\n",
+        BadRequest("http1.codec_error"),
+      ),
+      (
+        b"GET ftp://a/ HTTP/1.1\r\nhost: h\r\n\r\n",
+        BadRequest("http1.invalid_scheme"),
+      ),
+      (
+        b"GET ftp://a/ HTTP/1.0\r\nhost: h\r\n\r\n",
+        BadRequest("http1.invalid_scheme"),
+      ),
+      (
+        b"GET http:///a HTTP/1.1\r\nhost: h\r\n\r\n",
+        BadRequest("http1.invalid_url"),
+      ),
+      (
+        b"GET * HTTP/1.1\r\nhost: h\r\n\r\n",
+        BadRequest("http1.invalid_url"),
+      ),
+      (
+        b"GET / HTTP/1.0\r\nhost: h\r\n\r\n",
+        UpgradeRequired("low_version"),
+      ),
+      (
+        b"GET / HTTP/1.2\r\nhost: h\r\n\r\n",
+        UpgradeRequired("low_version"),
+      ),
+      (b"GET / HTTP/2.0\r\n\r\n", UpgradeRequired("low_version")),
+      (b"FOO / HTTP/1.2\r\n\r\n", BadRequest("http1.codec_error")),
+      (b"GET / HTTP/1.10\r\n\r\n", BadRequest("http1.codec_error")),
+      (b"GET / HTTPS/1.1\r\n\r\n", BadRequest("http1.codec_error")),
+      (
+        b"GET / HTTP/1.1\r\nhost: a/b\r\n\r\n",
+        BadRequest("http.invalid_authority"),
+      ),
+    ] {
+      assert_eq!(
+        decode(request),
+        Err(expected),
+        "{}",
+        String::from_utf8_lossy(request)
+      );
+    }
   }
 
   #[test]

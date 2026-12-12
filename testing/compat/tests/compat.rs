@@ -230,8 +230,91 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
   ]
 }
 
+fn request_check_cases() -> Vec<(&'static str, Vec<Step>)> {
+  let host = "Host: example.com\r\n";
+  vec![
+    (
+      "absolute_url",
+      vec![req("http://Other.example.com:8080/a?b", host)],
+    ),
+    (
+      "absolute_url_without_path",
+      vec![req("http://example.com", host)],
+    ),
+    (
+      "absolute_url_https",
+      vec![req("https://example.com/", host)],
+    ),
+    (
+      "absolute_url_bad_scheme",
+      vec![req("ftp://example.com/", host)],
+    ),
+    ("absolute_url_without_host", vec![req("http:///a", host)]),
+    ("path_without_slash", vec![req("abc", host)]),
+    (
+      "options_asterisk",
+      vec![Step::new(
+        b"OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n",
+      )],
+    ),
+    (
+      "expect_100_continue",
+      vec![Step::new(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nExpect: 100-Continue\r\ncontent-length: \
+          2\r\n\r\nhi",
+      )],
+    ),
+    (
+      "query_method_needs_content_type",
+      vec![Step::new(b"QUERY / HTTP/1.1\r\nHost: example.com\r\n\r\n")],
+    ),
+    ("empty_host", vec![req("/", "Host:\r\n")]),
+    ("invalid_authority", vec![req("/", "Host: a/b\r\n")]),
+    (
+      "authority_with_user_info",
+      vec![req("/", "Host: user@a.com\r\n")],
+    ),
+    (
+      "custom_method",
+      vec![Step::new(b"FOO / HTTP/1.1\r\nHost: example.com\r\n\r\n")],
+    ),
+    (
+      "lowercase_method",
+      vec![Step::new(b"get / HTTP/1.1\r\nHost: example.com\r\n\r\n")],
+    ),
+    (
+      "query_method_with_content_type",
+      vec![Step::new(
+        b"QUERY / HTTP/1.1\r\nHost: example.com\r\ncontent-type: text/plain\r\n\r\n",
+      )],
+    ),
+    (
+      "non_ascii_path",
+      vec![Step::new(
+        b"GET /\xc3\xa9 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+      )],
+    ),
+    (
+      "http_1_2",
+      vec![Step::new(b"GET / HTTP/1.2\r\nHost: example.com\r\n\r\n")],
+    ),
+    ("url_host_with_double_at", vec![req("http://a@@b/", host)]),
+    ("url_with_user_info", vec![req("http://u@b.com/x", host)]),
+    ("url_with_query_only", vec![req("http://b.com?x=1", host)]),
+    ("asterisk_get", vec![req("*", host)]),
+    (
+      "scheme_header_with_comma",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-forwarded-proto: http,https\r\n",
+      )],
+    ),
+  ]
+}
+
 fn cases() -> Vec<(&'static str, Vec<Step>)> {
   let mut cases = routing_cases();
+  cases.extend(request_check_cases());
   cases.extend(vec![
     (
       "get",

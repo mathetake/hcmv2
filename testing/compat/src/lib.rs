@@ -627,8 +627,10 @@ fn more(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Result<bool, String> {
   }
 }
 
-/// Reads one response and renders it with run-specific values replaced.
+/// Reads one response, after any interim `1xx` responses, and renders them with run-specific
+/// values replaced.
 fn read_response(conn: &mut TcpStream, buf: &mut Vec<u8>, head: bool) -> Result<String, String> {
+  let mut interim = String::new();
   loop {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut headers);
@@ -659,6 +661,10 @@ fn read_response(conn: &mut TcpStream, buf: &mut Vec<u8>, head: bool) -> Result<
         }
         rendered.push_str("\r\n");
         buf.drain(.. n);
+        if (100 .. 200).contains(&code) && code != 101 {
+          interim.push_str(&rendered);
+          continue;
+        }
         let bodiless = head || code == 204 || code == 304 || (100 .. 200).contains(&code);
         let body = if bodiless {
           Vec::new()
@@ -676,7 +682,7 @@ fn read_response(conn: &mut TcpStream, buf: &mut Vec<u8>, head: bool) -> Result<
           std::mem::take(buf)
         };
         rendered.push_str(&String::from_utf8_lossy(&body));
-        return Ok(rendered);
+        return Ok(interim + &rendered);
       },
       Ok(httparse::Status::Partial) => {
         if !more(conn, buf)? {

@@ -101,6 +101,7 @@ pub struct FilterChain {
   decode: DirState,
   encode: DirState,
   local_reply_sender: Option<usize>,
+  local_reply_status: Option<u32>,
   is_head_request: bool,
   reset: bool,
 }
@@ -114,6 +115,7 @@ impl FilterChain {
       decode: DirState::new(n),
       encode: DirState::new(n),
       local_reply_sender: None,
+      local_reply_status: None,
       is_head_request: false,
       reset: false,
     }
@@ -145,6 +147,11 @@ impl FilterChain {
 
   pub fn is_reset(&self) -> bool {
     self.reset
+  }
+
+  /// The status of the last local reply sent on the stream.
+  pub fn local_reply_status(&self) -> Option<u32> {
+    self.local_reply_status
   }
 
   /// Runs the request headers, already in the stream state, through the chain.
@@ -478,6 +485,7 @@ impl FilterChain {
       return Flow::Continue;
     };
     self.decode.aborted = true;
+    self.local_reply_status = Some(reply.status);
     self.state.in_local_reply_hook = true;
     let mut reset = false;
     for (index, f) in self.filters.iter_mut().enumerate() {

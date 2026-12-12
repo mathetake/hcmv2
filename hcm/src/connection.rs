@@ -482,9 +482,16 @@ impl Connection {
   }
 
   fn start_stream(&mut self, id: StreamId, mut headers: HeaderMap, end_stream: bool) {
-    if !headers.contains(b":authority") {
+    if headers
+      .get(b"expect")
+      .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
+    {
+      self.send_downstream(b"HTTP/1.1 100 Continue\r\n\r\n".to_vec());
+      headers.remove(b"expect");
+    }
+    if let Some((status, details)) = early_rejection(&headers) {
       self.stream = Some(self.new_stream(id, Some(headers)));
-      self.error_reply(400, Vec::new(), "missing_host_header");
+      self.reply_without_decoding(status, Vec::new(), details);
       return;
     }
     self.mutate_request_headers(&mut headers);
@@ -590,6 +597,10 @@ impl Connection {
           true
         },
         ChainOutput::ResponseHeaders { end_stream } => {
+          // `ActiveStream::onLocalReply`: a 400 means a messaging error, so HTTP/1 drains.
+          if stream.chain.local_reply_status() == Some(400) {
+            self.closing = true;
+          }
           let mut h = stream
             .chain
             .state()
@@ -674,6 +685,11 @@ impl Connection {
     if self.stream.is_none() {
       self.stream = Some(self.new_stream(0, None));
     }
+    self.reply_without_decoding(status, body, details);
+  }
+
+  /// A local reply on the current stream before its filters decoded anything.
+  fn reply_without_decoding(&mut self, status: u32, body: Vec<u8>, details: &str) {
     let Some(stream) = self.stream.as_mut() else {
       return;
     };
@@ -695,6 +711,28 @@ impl Connection {
     self.apply(out);
     self.maybe_finish();
   }
+}
+
+/// The HCM's checks of request headers before any filter sees them, in the order of
+/// `ActiveStream::decodeHeaders`.
+fn early_rejection(h: &HeaderMap) -> Option<(u32, &'static str)> {
+  if !h.contains(b":authority") {
+    return Some((400, "missing_host_header"));
+  }
+  let method = h.get(b":method").unwrap_or_default();
+  let path = h.get(b":path").unwrap_or_default();
+  if method != b"CONNECT" {
+    if path.is_empty() {
+      return Some((404, "missing_path_rejected"));
+    }
+    if path[0] != b'/' {
+      return Some((404, "absolute_path_rejected"));
+    }
+  }
+  if method == b"QUERY" && h.get(b"content-type").is_none_or(<[u8]>::is_empty) {
+    return Some((400, "query_missing_content_type"));
+  }
+  None
 }
 
 /// A local reply from the router, which no filter sent, so every encoder filter sees it.
@@ -938,10 +976,17 @@ mod tests {
   }
 
   fn connection(behavior: Behavior) -> (Connection, Arc<Mutex<Vec<String>>>) {
+    connection_with_routes(behavior, route_to("backend"))
+  }
+
+  fn connection_with_routes(
+    behavior: Behavior,
+    routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+  ) -> (Connection, Arc<Mutex<Vec<String>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::new(Shared {
       settings: Settings::default(),
-      routes: Arc::new(RouteTable::new(&route_to("backend")).unwrap()),
+      routes: Arc::new(RouteTable::new(&routes).unwrap()),
       filters: vec![Box::new(TestFactory {
         behavior,
         log: log.clone(),
@@ -1249,6 +1294,112 @@ mod tests {
     assert!(c
       .on_downstream_data(b"GET / HTTP/1.1\r\n\r\n", false)
       .is_empty());
+  }
+
+  #[test]
+  fn expect_100_continue_is_answered_and_removed() {
+    let (mut c, _) = connection(Behavior::Pass);
+    let t = text(&c.on_downstream_data(
+      b"POST / HTTP/1.1\r\nhost: h\r\nexpect: 100-CONTINUE\r\ncontent-length: 1\r\n\r\nx",
+      false,
+    ));
+    assert_eq!(
+      t,
+      vec!["DOWN:HTTP/1.1 100 Continue\r\n\r\n", "CONNECT1:backend"]
+    );
+    let t = text(&c.on_upstream_ready(1));
+    assert!(!t[0].contains("\r\nexpect:"), "{t:?}");
+    let (mut c, _) = connection(Behavior::Pass);
+    let t = text(&c.on_downstream_data(
+      b"POST / HTTP/1.1\r\nhost: h\r\nexpect: 100-continue-ish\r\ncontent-length: 0\r\n\r\n",
+      false,
+    ));
+    assert_eq!(t, vec!["CONNECT1:backend"]);
+  }
+
+  #[test]
+  fn early_rejections_skip_the_filters_decoding() {
+    let (mut c, log) = connection(Behavior::Pass);
+    let t = text(&c.on_downstream_data(b"OPTIONS * HTTP/1.1\r\nhost: h\r\n\r\n", false));
+    assert_eq!(
+      t,
+      vec![
+        "DOWN:HTTP/1.1 404 Not Found\r\ndate: DATE\r\nserver: envoy\r\ncontent-length: 0\r\n\r\n"
+      ],
+      "a 404 keeps the connection"
+    );
+    assert_eq!(
+      *log.lock().unwrap(),
+      vec!["local_reply(404)", "resp_headers(true)", "complete"]
+    );
+    assert_eq!(send(&mut c, GET, 1).len(), 1, "the next request is served");
+
+    let (mut c, _) = connection(Behavior::Pass);
+    let t = text(&c.on_downstream_data(b"QUERY / HTTP/1.1\r\nhost: h\r\n\r\n", false));
+    assert!(
+      t[0].starts_with("DOWN:HTTP/1.1 400 Bad Request\r\n"),
+      "{t:?}"
+    );
+    assert!(t[0].contains("connection: close"), "{t:?}");
+    assert_eq!(t[1], "CLOSE_DELAYED");
+    let (mut c, _) = connection(Behavior::Pass);
+    let t = text(&c.on_downstream_data(
+      b"QUERY / HTTP/1.1\r\nhost: h\r\ncontent-type: a\r\n\r\n",
+      false,
+    ));
+    assert_eq!(t, vec!["CONNECT1:backend"]);
+  }
+
+  #[test]
+  fn early_rejection_order() {
+    let mut h = HeaderMap::new();
+    h.add(b":method", b"QUERY");
+    h.add(b":path", b"x");
+    assert_eq!(early_rejection(&h), Some((400, "missing_host_header")));
+    h.add(b":authority", b"a");
+    assert_eq!(early_rejection(&h), Some((404, "absolute_path_rejected")));
+    h.set(b":path", b"");
+    assert_eq!(early_rejection(&h), Some((404, "missing_path_rejected")));
+    h.set(b":path", b"/");
+    assert_eq!(
+      early_rejection(&h),
+      Some((400, "query_missing_content_type"))
+    );
+    h.add(b"content-type", b"");
+    assert_eq!(
+      early_rejection(&h),
+      Some((400, "query_missing_content_type"))
+    );
+    h.set(b":method", b"CONNECT");
+    h.set(b":path", b"a:443");
+    assert_eq!(early_rejection(&h), None);
+  }
+
+  #[test]
+  fn a_400_local_reply_closes_the_connection() {
+    use envoy_types::pb::envoy::config::route::v3::*;
+    let mut rc = route_to("backend");
+    rc.virtual_hosts[0].routes.insert(
+      0,
+      crate::with(|r: &mut Route| {
+        r.r#match = Some(crate::with(|m: &mut RouteMatch| {
+          m.path_specifier = Some(route_match::PathSpecifier::Prefix("/bad".to_string()));
+        }));
+        r.action = Some(route::Action::DirectResponse(crate::with(
+          |d: &mut DirectResponseAction| d.status = 400,
+        )));
+      }),
+    );
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+    let t = text(&c.on_downstream_data(b"GET /bad HTTP/1.1\r\nhost: h\r\n\r\n", false));
+    assert_eq!(
+      t,
+      vec![
+        "DOWN:HTTP/1.1 400 Bad Request\r\ndate: DATE\r\nserver: envoy\r\nconnection: \
+         close\r\ncontent-length: 0\r\n\r\n",
+        "CLOSE_DELAYED"
+      ]
+    );
   }
 
   #[test]

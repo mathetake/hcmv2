@@ -19,7 +19,7 @@ that are known. "Phase" refers to the HCM v2 plan; "accepted" means no change is
 |---|---|---|
 | Repeated values of headers the HCM keeps inline, such as `cache-control`, are not joined when added, so a filter sees one entry per value. | HCM v2 has its own header map. | Accepted |
 | With `use_remote_address`, a request from a loopback address gets the listener's local address appended to `x-forwarded-for`, where the HCM appends the node's address. | A module cannot learn the node's address. | Accepted until the ABI exposes it |
-| HTTP/1.0 always gets `426` and trailers are always dropped, as with the HCM's defaults; `accept_http_10` and `enable_trailers` cannot be turned on. | Not configurable yet. | Phase 3 |
+| HTTP/1.0 always gets `426`, trailers are always dropped, `Expect: 100-continue` is always answered by HCM v2, custom methods are rejected and absolute URLs are accepted, as with the HCM's defaults; `accept_http_10`, `enable_trailers`, `proxy_100_continue`, `allow_custom_methods` and `allow_absolute_url` cannot be changed. | Not configurable yet. | Phase 3 |
 | No path normalization (`normalize_path`, `merge_slashes`, `path_with_escaped_slashes_action`) and no host port stripping (`strip_matching_host_port`, `strip_any_host_port`, `strip_trailing_host_dot`). | Not implemented. | Phase 2 |
 
 ## Configuration
