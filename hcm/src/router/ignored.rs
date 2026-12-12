@@ -45,14 +45,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
         ("rate_limits", set(&vh.rate_limits)),
         ("cors", set(&vh.cors)),
         ("typed_per_filter_config", set(&vh.typed_per_filter_config)),
-        (
-          "include_request_attempt_count",
-          vh.include_request_attempt_count,
-        ),
-        (
-          "include_attempt_count_in_response",
-          vh.include_attempt_count_in_response,
-        ),
         ("retry_policy", retries(&vh.retry_policy)),
         (
           "retry_policy_typed_config",
@@ -191,7 +183,7 @@ mod tests {
       rc.virtual_hosts = vec![
         with(|vh: &mut VirtualHost| {
           vh.retry_policy = Some(per_try_only.clone());
-          vh.include_request_attempt_count = true;
+          vh.include_is_timeout_retry_header = true;
           vh.routes = vec![forward(&per_try_only), forward(&with_retries)];
         }),
         with(|vh: &mut VirtualHost| {
@@ -212,7 +204,7 @@ mod tests {
       ignored_fields(&rc),
       vec![
         "route_config.typed_per_filter_config",
-        "virtual_host.include_request_attempt_count",
+        "virtual_host.include_is_timeout_retry_header",
         "route.stat_prefix",
         "route.route.weighted_clusters.runtime_key_prefix",
         "route.route.weighted_clusters.clusters.typed_per_filter_config",

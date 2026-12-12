@@ -65,6 +65,9 @@ struct VirtualHost {
   require_tls: TlsRequirementType,
   /// The virtual host's retry policy's `per_try_timeout`, for routes without a retry policy.
   per_try_timeout_ms: Option<u64>,
+  hedge_on_per_try_timeout: Option<bool>,
+  attempt_count_in_request: bool,
+  attempt_count_in_response: bool,
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
 }
@@ -104,6 +107,7 @@ struct Forward {
   timeout_ms: u64,
   /// The route's retry policy's `per_try_timeout`, if the route has a retry policy.
   per_try_timeout_ms: Option<u64>,
+  hedge_on_per_try_timeout: Option<bool>,
   max_grpc_timeout_ms: Option<u64>,
   grpc_timeout_offset_ms: Option<u64>,
   cluster_not_found_status: u32,
@@ -154,6 +158,118 @@ struct Redirect {
 pub struct RouterSettings {
   pub suppress_envoy_headers: bool,
   pub respect_expected_rq_timeout: bool,
+  /// `strict_check_headers`, in the order the router checks them.
+  pub strict_check_headers: Vec<StrictHeader>,
+}
+
+/// The headers `strict_check_headers` can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StrictHeader {
+  UpstreamRqTimeoutMs,
+  UpstreamRqPerTryTimeoutMs,
+  MaxRetries,
+  RetryOn,
+  RetryGrpcOn,
+}
+
+impl StrictHeader {
+  pub fn parse(name: &str) -> Option<Self> {
+    Some(match name {
+      "x-envoy-upstream-rq-timeout-ms" => Self::UpstreamRqTimeoutMs,
+      "x-envoy-upstream-rq-per-try-timeout-ms" => Self::UpstreamRqPerTryTimeoutMs,
+      "x-envoy-max-retries" => Self::MaxRetries,
+      "x-envoy-retry-on" => Self::RetryOn,
+      "x-envoy-retry-grpc-on" => Self::RetryGrpcOn,
+      _ => return None,
+    })
+  }
+
+  fn name(self) -> &'static [u8] {
+    match self {
+      Self::UpstreamRqTimeoutMs => b"x-envoy-upstream-rq-timeout-ms",
+      Self::UpstreamRqPerTryTimeoutMs => b"x-envoy-upstream-rq-per-try-timeout-ms",
+      Self::MaxRetries => b"x-envoy-max-retries",
+      Self::RetryOn => b"x-envoy-retry-on",
+      Self::RetryGrpcOn => b"x-envoy-retry-grpc-on",
+    }
+  }
+
+  fn is_valid(self, v: &[u8]) -> bool {
+    const RETRY_ON: &[&[u8]] = &[
+      b"5xx",
+      b"gateway-error",
+      b"connect-failure",
+      b"envoy-ratelimited",
+      b"retriable-4xx",
+      b"refused-stream",
+      b"retriable-status-codes",
+      b"retriable-headers",
+      b"reset",
+      b"reset-before-request",
+      b"http3-post-connect-failure",
+    ];
+    const RETRY_GRPC_ON: &[&[u8]] = &[
+      b"cancelled",
+      b"deadline-exceeded",
+      b"resource-exhausted",
+      b"unavailable",
+      b"internal",
+    ];
+    let tokens_in = |allowed: &[&[u8]]| {
+      v.split(|b| *b == b',')
+        .map(<[u8]>::trim_ascii)
+        .filter(|t| !t.is_empty())
+        .all(|t| allowed.contains(&t))
+    };
+    match self {
+      Self::UpstreamRqTimeoutMs | Self::UpstreamRqPerTryTimeoutMs | Self::MaxRetries => {
+        simple_atoi_u64(v).is_some()
+      },
+      Self::RetryOn => tokens_in(RETRY_ON),
+      Self::RetryGrpcOn => tokens_in(RETRY_GRPC_ON),
+    }
+  }
+}
+
+/// The router's `checkStrictHeaders`: a 400 naming the first configured header with an invalid
+/// value.
+fn check_strict_headers(h: &HeaderMap, settings: &RouterSettings) -> Option<Decision> {
+  settings.strict_check_headers.iter().find_map(|header| {
+    let name = header.name();
+    let value = h.get(name)?;
+    if header.is_valid(value) {
+      return None;
+    }
+    let name = String::from_utf8_lossy(name);
+    Some(Decision::Reply {
+      status: 400,
+      body: format!(
+        "invalid header '{name}' with value '{}'",
+        String::from_utf8_lossy(value)
+      )
+      .into_bytes(),
+      headers: Vec::new(),
+      details: STRICT_CHECK_DETAILS[*header as usize],
+    })
+  })
+}
+
+const STRICT_CHECK_DETAILS: [&str; 5] = [
+  "request_headers_failed_strict_check{x-envoy-upstream-rq-timeout-ms}",
+  "request_headers_failed_strict_check{x-envoy-upstream-rq-per-try-timeout-ms}",
+  "request_headers_failed_strict_check{x-envoy-max-retries}",
+  "request_headers_failed_strict_check{x-envoy-retry-on}",
+  "request_headers_failed_strict_check{x-envoy-retry-grpc-on}",
+];
+
+/// `absl::SimpleAtoi` into a `uint64_t`: surrounding whitespace and a `+` are allowed.
+fn simple_atoi_u64(v: &[u8]) -> Option<u64> {
+  let v = std::str::from_utf8(v).ok()?.trim_ascii();
+  let v = v.strip_prefix('+').unwrap_or(v);
+  if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+    return None;
+  }
+  v.parse::<u64>().ok()
 }
 
 /// The route a request takes: indices into the table, with the cluster it picked.
@@ -365,6 +481,11 @@ impl RouteTable {
     self.forward(s).is_some()
   }
 
+  /// Whether the router's responses, from upstream or its own, carry `x-envoy-attempt-count`.
+  pub fn attempt_count_in_response(&self, s: &Selected) -> bool {
+    self.is_route_entry(s) && self.vhosts[s.vhost].attempt_count_in_response
+  }
+
   /// The reply status when the route's cluster does not exist.
   pub fn cluster_not_found_status(&self, s: &Selected) -> u32 {
     self
@@ -403,6 +524,9 @@ impl RouteTable {
     let route = &vh.routes[route_index];
     let (status, body, redirect) = match &route.action {
       RouteActionKind::Forward(f) => {
+        if let Some(reply) = check_strict_headers(headers, settings) {
+          return reply;
+        }
         let cluster = s.cluster.clone().unwrap_or_default();
         self.finalize_request_headers(s, vh, route, f, headers, settings);
         return Decision::Forward { cluster };
@@ -448,7 +572,21 @@ impl RouteTable {
     settings: &RouterSettings,
   ) {
     let per_try_timeout_ms = f.per_try_timeout_ms.or(vh.per_try_timeout_ms).unwrap_or(0);
-    final_timeout(f, per_try_timeout_ms, h, settings);
+    let mut hedge_on_per_try_timeout = f
+      .hedge_on_per_try_timeout
+      .or(vh.hedge_on_per_try_timeout)
+      .unwrap_or(false);
+    const HEDGE: &[u8] = b"x-envoy-hedge-on-per-try-timeout";
+    match h.get(HEDGE) {
+      Some(b"true") => hedge_on_per_try_timeout = true,
+      Some(b"false") => hedge_on_per_try_timeout = false,
+      _ => {},
+    }
+    h.remove(HEDGE);
+    final_timeout(f, per_try_timeout_ms, hedge_on_per_try_timeout, h, settings);
+    if vh.attempt_count_in_request {
+      h.set_in_place(ATTEMPT_COUNT, b"1");
+    }
 
     if let Some(Clusters::Weighted { clusters, .. }) = s.weighted.map(|_| &f.clusters) {
       if let Some(w) = s.weighted.and_then(|i| clusters.get(i)) {
@@ -504,6 +642,11 @@ impl RouteTable {
       }
       h.set_in_place(b":path", new_path.as_bytes());
     }
+
+    // The router consumes these after choosing a host, so they never reach the upstream.
+    for consumed in CONSUMED_HEADERS {
+      h.remove(consumed);
+    }
   }
 
   /// Changes response headers as the route says, as `finalizeResponseHeaders` does. The TLS
@@ -533,12 +676,29 @@ impl RouteTable {
   }
 }
 
+/// `continueDecodeHeaders` and `RetryStateImpl::create` remove these.
+const CONSUMED_HEADERS: &[&[u8]] = &[
+  b"x-envoy-upstream-stream-duration-ms",
+  b"x-envoy-upstream-rq-timeout-alt-response",
+  b"x-envoy-retry-on",
+  b"x-envoy-retry-grpc-on",
+  b"x-envoy-max-retries",
+  b"x-envoy-hedge-on-per-try-timeout",
+  b"x-envoy-retriable-header-names",
+  b"x-envoy-retriable-status-codes",
+  b"x-envoy-upstream-rq-per-try-timeout-ms",
+];
+
+/// The router sends no retries, so every request and response is the first attempt.
+pub const ATTEMPT_COUNT: &[u8] = b"x-envoy-attempt-count";
+
 /// The router's `FilterUtility::finalTimeout` and `setTimeoutHeaders` for a first try: the
 /// route's timeout, overridden by the request's timeout headers, which are then removed. The
 /// upstream learns the timeout from `x-envoy-expected-rq-timeout-ms`.
 fn final_timeout(
   f: &Forward,
   per_try_timeout_ms: u64,
+  hedge_on_per_try_timeout: bool,
   h: &mut HeaderMap,
   settings: &RouterSettings,
 ) {
@@ -581,7 +741,11 @@ fn final_timeout(
   if per_try >= global && global != 0 {
     per_try = 0;
   }
-  let mut expected = if per_try == 0 { global } else { per_try };
+  let mut expected = if per_try == 0 || hedge_on_per_try_timeout {
+    global
+  } else {
+    per_try
+  };
   if expected > 0 {
     if global > 0 {
       expected = expected.min(global);
@@ -779,6 +943,9 @@ impl VirtualHost {
         .retry_policy
         .as_ref()
         .map(|p| p.per_try_timeout.as_ref().map_or(0, millis)),
+      hedge_on_per_try_timeout: vh.hedge_policy.as_ref().map(|p| p.hedge_on_per_try_timeout),
+      attempt_count_in_request: vh.include_request_attempt_count,
+      attempt_count_in_response: vh.include_attempt_count_in_response,
       request_mutations: HeaderMutations::new(
         &vh.request_headers_to_add,
         &vh.request_headers_to_remove,
@@ -1042,6 +1209,7 @@ impl Forward {
         .retry_policy
         .as_ref()
         .map(|p| p.per_try_timeout.as_ref().map_or(0, millis)),
+      hedge_on_per_try_timeout: ra.hedge_policy.as_ref().map(|p| p.hedge_on_per_try_timeout),
       max_grpc_timeout_ms: ra.max_grpc_timeout.as_ref().map(millis),
       grpc_timeout_offset_ms: ra.grpc_timeout_offset.as_ref().map(millis),
       cluster_not_found_status: match ClusterNotFoundResponseCode::try_from(

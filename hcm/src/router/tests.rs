@@ -13,6 +13,7 @@ use envoy_types::pb::envoy::config::route::v3::{
   query_parameter_matcher,
   DirectResponseAction,
   HeaderMatcher as HeaderMatcherProto,
+  HedgePolicy,
   QueryParameterMatcher as QueryParameterMatcherProto,
   RetryPolicy,
   RouteMatch,
@@ -1389,4 +1390,202 @@ fn path_rewrite_policies_are_rejected() {
   };
   assert!(err(|a| a.path_rewrite = "/x".to_string()).contains("path_rewrite"));
   assert!(err(|a| a.path_rewrite_policy = Some(Default::default())).contains("path_rewrite"));
+}
+
+#[test]
+fn attempt_count_headers() {
+  let mut vh = vhost(
+    "vh",
+    &["*"],
+    vec![
+      route(
+        prefix("/direct"),
+        Action::DirectResponse(with(|d: &mut DirectResponseAction| d.status = 200)),
+      ),
+      with(|r: &mut RouteProto| {
+        *r = route(prefix("/"), to("c"));
+        r.request_headers_to_add = vec![add("x-seen", "%REQ(x-envoy-attempt-count)%")];
+      }),
+    ],
+  );
+  vh.include_request_attempt_count = true;
+  vh.include_attempt_count_in_response = true;
+  let t = table(vec![vh.clone()]);
+  let settings = RouterSettings {
+    suppress_envoy_headers: true,
+    ..Default::default()
+  };
+  let mut h = req("a", "/");
+  h.add(b"x-envoy-attempt-count", b"7");
+  decide_with(&t, &mut h, &settings);
+  assert_eq!(get(&h, "x-envoy-attempt-count").as_deref(), Some("1"));
+  assert_eq!(get(&h, "x-seen").as_deref(), Some("1"));
+  let s = t.route(&h, 0).unwrap();
+  assert!(t.attempt_count_in_response(&s));
+
+  let mut h = req("a", "/direct");
+  decide(&t, &mut h);
+  assert_eq!(get(&h, "x-envoy-attempt-count"), None);
+  let s = t.route(&h, 0).unwrap();
+  assert!(!t.attempt_count_in_response(&s));
+
+  vh.include_request_attempt_count = false;
+  vh.include_attempt_count_in_response = false;
+  let t = table(vec![vh]);
+  let mut h = req("a", "/");
+  h.add(b"x-envoy-attempt-count", b"7");
+  decide(&t, &mut h);
+  assert_eq!(get(&h, "x-envoy-attempt-count").as_deref(), Some("7"));
+  assert!(!t.attempt_count_in_response(&t.route(&h, 0).unwrap()));
+}
+
+#[test]
+fn strict_header_checks() {
+  let t = table(vec![vhost(
+    "vh",
+    &["*"],
+    vec![
+      route(
+        prefix("/direct"),
+        Action::DirectResponse(with(|d: &mut DirectResponseAction| d.status = 200)),
+      ),
+      route(prefix("/"), to("c")),
+    ],
+  )]);
+  let all = RouterSettings {
+    strict_check_headers: vec![
+      StrictHeader::UpstreamRqTimeoutMs,
+      StrictHeader::UpstreamRqPerTryTimeoutMs,
+      StrictHeader::MaxRetries,
+      StrictHeader::RetryOn,
+      StrictHeader::RetryGrpcOn,
+    ],
+    ..Default::default()
+  };
+  let check = |path: &str, headers: &[(&str, &str)], settings: &RouterSettings| {
+    let mut h = req("a", path);
+    for (k, v) in headers {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    match decide_with(&t, &mut h, settings) {
+      Decision::Forward { .. } => None,
+      Decision::Reply {
+        status,
+        body,
+        details,
+        ..
+      } => Some((status, String::from_utf8(body).unwrap(), details)),
+    }
+  };
+  for valid in [
+    ("x-envoy-upstream-rq-timeout-ms", " +18446744073709551615 "),
+    ("x-envoy-upstream-rq-per-try-timeout-ms", "0"),
+    ("x-envoy-max-retries", "3"),
+    (
+      "x-envoy-retry-on",
+      "5xx, gateway-error,,reset-before-request",
+    ),
+    ("x-envoy-retry-on", ""),
+    (
+      "x-envoy-retry-grpc-on",
+      "cancelled,deadline-exceeded,resource-exhausted",
+    ),
+    ("x-envoy-retry-grpc-on", " unavailable , internal"),
+  ] {
+    assert_eq!(check("/", &[valid], &all), None, "{valid:?}");
+  }
+  for (name, value) in [
+    ("x-envoy-upstream-rq-timeout-ms", "18446744073709551616"),
+    ("x-envoy-upstream-rq-timeout-ms", "-1"),
+    ("x-envoy-upstream-rq-per-try-timeout-ms", "1.5"),
+    ("x-envoy-max-retries", ""),
+    ("x-envoy-retry-on", "5xx,cancelled"),
+    ("x-envoy-retry-on", "5XX"),
+    ("x-envoy-retry-grpc-on", "5xx"),
+  ] {
+    assert_eq!(
+      check("/", &[(name, value)], &all),
+      Some((
+        400,
+        format!("invalid header '{name}' with value '{value}'"),
+        STRICT_CHECK_DETAILS[StrictHeader::parse(name).unwrap() as usize]
+      )),
+      "{name}: {value}"
+    );
+    assert_eq!(
+      check("/", &[(name, value)], &RouterSettings::default()),
+      None
+    );
+    assert_eq!(
+      check("/direct", &[(name, value)], &all).unwrap().2,
+      "direct_response"
+    );
+  }
+  let bad = [("x-envoy-retry-grpc-on", "x"), ("x-envoy-max-retries", "x")];
+  assert_eq!(
+    check("/", &bad, &all).unwrap().2,
+    "request_headers_failed_strict_check{x-envoy-max-retries}",
+    "checked in the router's order"
+  );
+  let only_retry_on = RouterSettings {
+    strict_check_headers: vec![StrictHeader::RetryOn],
+    ..Default::default()
+  };
+  assert_eq!(check("/", &bad, &only_retry_on), None);
+}
+
+#[test]
+fn hedging_on_per_try_timeouts_expects_the_global_timeout() {
+  let policy = |hedge: bool| {
+    Some(with(|p: &mut HedgePolicy| {
+      p.hedge_on_per_try_timeout = hedge
+    }))
+  };
+  let route_with_hedge = |hedge: Option<bool>| {
+    route(
+      prefix("/"),
+      forward(|a| {
+        a.timeout = ms(3000);
+        a.retry_policy = Some(with(|p: &mut RetryPolicy| p.per_try_timeout = ms(1000)));
+        a.hedge_policy = hedge.and_then(policy);
+      }),
+    )
+  };
+  let expected = |vh_hedge: Option<bool>, route_hedge: Option<bool>, header: Option<&str>| {
+    let mut vh = vhost("vh", &["*"], vec![route_with_hedge(route_hedge)]);
+    vh.hedge_policy = vh_hedge.and_then(policy);
+    let t = table(vec![vh]);
+    let mut h = req("a", "/");
+    if let Some(v) = header {
+      h.add(b"x-envoy-hedge-on-per-try-timeout", v.as_bytes());
+    }
+    decide(&t, &mut h);
+    assert!(!h.contains(b"x-envoy-hedge-on-per-try-timeout"));
+    get(&h, "x-envoy-expected-rq-timeout-ms").unwrap()
+  };
+  assert_eq!(expected(None, None, None), "1000");
+  assert_eq!(expected(Some(true), None, None), "3000");
+  assert_eq!(expected(Some(true), Some(false), None), "1000");
+  assert_eq!(expected(None, Some(true), None), "3000");
+  assert_eq!(expected(None, None, Some("true")), "3000");
+  assert_eq!(expected(None, Some(true), Some("false")), "1000");
+  assert_eq!(expected(None, Some(true), Some("TRUE")), "3000");
+}
+
+#[test]
+fn the_router_consumes_its_request_headers() {
+  let t = one_route(route(
+    prefix("/"),
+    forward(|a| a.cluster_specifier = Some(ClusterSpecifier::Cluster("c".to_string()))),
+  ));
+  let mut h = req("a", "/");
+  for name in CONSUMED_HEADERS {
+    h.add(name, b"1");
+  }
+  h.add(b"x-envoy-other", b"1");
+  decide(&t, &mut h);
+  for name in CONSUMED_HEADERS {
+    assert!(!h.contains(name), "{}", String::from_utf8_lossy(name));
+  }
+  assert!(h.contains(b"x-envoy-other"));
 }

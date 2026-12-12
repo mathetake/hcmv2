@@ -157,7 +157,11 @@ impl HeaderMutations {
       headers.set(k, &v);
     }
     for (k, v) in append {
-      headers.add(k, &v);
+      if request.is_none() {
+        headers.add_request_header(k, &v);
+      } else {
+        headers.add_response_header(k, &v);
+      }
     }
   }
 }

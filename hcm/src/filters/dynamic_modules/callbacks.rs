@@ -166,13 +166,21 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_add_header(
 ) -> bool {
   let (key, value) = (bytes(key), bytes(value));
   with_callbacks(filter_envoy_ptr, false, |s| {
-    let Some(map) = header_kind(header_type).and_then(|k| s.headers_mut(k)) else {
+    let Some(kind) = header_kind(header_type) else {
+      return false;
+    };
+    let Some(map) = s.headers_mut(kind) else {
       return false;
     };
     if value.is_empty() {
       return false;
     }
-    map.add(key, value);
+    match kind {
+      HeaderKind::RequestHeaders => map.add_request_header(key, value),
+      HeaderKind::ResponseHeaders => map.add_response_header(key, value),
+      HeaderKind::ResponseTrailers => map.add_response_trailer(key, value),
+      HeaderKind::RequestTrailers => map.add(key, value),
+    }
     true
   })
 }

@@ -25,6 +25,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `/bad-chunk`: a response with a malformed chunk, then closes.
 /// - `/close`: 200 with `connection: close`, then closes.
 /// - `/extra`: 200 followed by bytes that are not a response.
+/// - `/repeated`: 200 with repeated headers, some of which Envoy keeps inline.
 /// - anything else: 200 with `x-backend: 1` and body `ok`.
 pub struct Backend {
   pub port: u16,
@@ -98,6 +99,10 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         return;
       },
       "/extra" => b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokjunk".to_vec(),
+      "/repeated" => b"HTTP/1.1 200 OK\r\ncache-control: a\r\nset-cookie: s=1\r\nvary: x\r\n\
+        Cache-Control: b\r\nset-cookie: t=2\r\nvary: y\r\netag: e1\r\netag: e2\r\nx-r: 1\r\n\
+        x-r: 2\r\ncontent-length: 2\r\n\r\nok"
+        .to_vec(),
       _ => b"HTTP/1.1 200 OK\r\nx-backend: 1\r\ncontent-length: 2\r\n\r\nok".to_vec(),
     };
     let response = if head {
@@ -344,6 +349,18 @@ const ROUTE_CONFIG: &str = r#"route_config:
     routes:
     - match: {path: "/only"}
       route: {cluster: backend}
+  - name: attempts
+    domains: ["attempts.example.com"]
+    include_request_attempt_count: true
+    include_attempt_count_in_response: true
+    routes:
+    - match: {prefix: "/missing"}
+      route: {cluster: missing}
+    - match: {prefix: "/direct"}
+      direct_response: {status: 200}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-attempt, value: "%REQ(x-envoy-attempt-count)%"}}]
   - name: all
     domains: ["*"]
     request_headers_to_add:
@@ -458,6 +475,8 @@ fn hcm_yaml(indent: usize, stat_prefix: &str, recorder: &str, trace: &str) -> St
 stat_prefix: {stat_prefix}
 normalize_path: true
 merge_slashes: true
+internal_address_config:
+  cidr_ranges: [{{address_prefix: 10.0.0.0, prefix_len: 8}}]
 {ROUTE_CONFIG}
 http_filters:
 - name: recorder
@@ -470,7 +489,8 @@ http_filters:
       value: {trace:?}
 - name: envoy.filters.http.router
   typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"#
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+    strict_check_headers: [x-envoy-retry-on, x-envoy-max-retries]"#
   );
   let pad = " ".repeat(indent);
   yaml

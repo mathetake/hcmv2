@@ -182,6 +182,56 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     ("query_mismatch", vec![req("/query?q=2&p=1", host)]),
     ("query_missing_param", vec![req("/query?q=1", host)]),
     (
+      "strict_check_max_retries",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-max-retries: x\r\n",
+      )],
+    ),
+    (
+      "strict_check_valid",
+      vec![
+        req(
+          "/",
+          "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-retry-on: 5xx, \
+           reset\r\nx-envoy-max-retries: 2\r\nx-envoy-retry-grpc-on: bogus\r\n",
+        ),
+        req(
+          "/",
+          "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-upstream-stream-duration-ms: \
+           60000\r\nx-envoy-upstream-rq-timeout-alt-response: \
+           1\r\nx-envoy-hedge-on-per-try-timeout: true\r\nx-envoy-retriable-header-names: \
+           a\r\nx-envoy-retriable-status-codes: 500\r\nx-envoy-upstream-rq-per-try-timeout-ms: \
+           60000\r\nx-envoy-ip-tags: t\r\n",
+        ),
+        req(
+          "/direct",
+          "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-retry-on: no\r\n",
+        ),
+        req("/", "Host: example.com\r\nx-envoy-retry-on: bogus\r\n"),
+      ],
+    ),
+    (
+      "strict_check_retry_on",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-retry-on: \
+         5xx\r\nx-envoy-retry-on: bogus\r\n",
+      )],
+    ),
+    (
+      "attempt_count",
+      vec![
+        req(
+          "/",
+          "Host: attempts.example.com\r\nx-envoy-attempt-count: 5\r\n",
+        ),
+        req("/missing", "Host: attempts.example.com\r\n"),
+        req("/direct", "Host: attempts.example.com\r\n"),
+        req("/reset", "Host: attempts.example.com\r\n"),
+      ],
+    ),
+    (
       "missing_cluster",
       vec![req("/missing-cluster", host), req("/", host)],
     ),
@@ -270,6 +320,22 @@ fn request_check_cases() -> Vec<(&'static str, Vec<Step>)> {
     ),
     ("empty_host", vec![req("/", "Host:\r\n")]),
     ("path_with_fragment", vec![req("/a#b", host)]),
+    (
+      "repeated_host",
+      vec![req("/", "Host: example.com\r\nHost: other.example.com\r\n")],
+    ),
+    ("repeated_response_headers", vec![req("/repeated", host)]),
+    (
+      "repeated_headers",
+      vec![req(
+        "/",
+        "Host: example.com\r\ncache-control: a\r\nx-custom: 1\r\nCache-Control: b\r\nx-custom: \
+         2\r\naccept: x\r\naccept: y\r\nauthorization: p\r\nauthorization: \
+         q\r\nx-envoy-max-retries: 1\r\nx-envoy-max-retries: 2\r\nreferer: r1\r\nreferer: \
+         r2\r\ncookie: c=1\r\ncookie: d=2\r\nuser-agent: u1\r\nuser-agent: \
+         u2\r\nx-forwarded-proto: http\r\nx-forwarded-proto: https\r\n",
+      )],
+    ),
     (
       "path_normalization",
       vec![

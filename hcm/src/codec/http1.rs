@@ -280,11 +280,7 @@ impl Http1Server {
 
     let mut headers = HeaderMap::new();
     for (k, v) in wire.iter() {
-      if k == b"host" {
-        headers.add(b":authority", v);
-      } else {
-        headers.add(k, v);
-      }
+      headers.add_request_header(if k == b"host" { b":authority" } else { k }, v);
     }
     let upgrade =
       is_connect || (headers.has_token(b"connection", b"upgrade") && headers.contains(b"upgrade"));
@@ -597,7 +593,7 @@ impl Http1Client {
           let mut headers = HeaderMap::new();
           headers.add(b":status", status.to_string().as_bytes());
           for h in resp.headers.iter() {
-            headers.add(h.name.as_bytes(), h.value);
+            headers.add_response_header(h.name.as_bytes(), h.value);
           }
           self.buf.drain(.. consumed);
           if (100 .. 200).contains(&status) && status != 101 {
@@ -712,6 +708,21 @@ mod tests {
       Some(ServerEvent::Error(e)) => Err(e),
       other => panic!("{other:?}"),
     }
+  }
+
+  #[test]
+  fn repeated_inline_headers_are_joined() {
+    assert_eq!(
+      decode(b"GET / HTTP/1.1\r\nHost: a\r\nx-a: 1\r\nhost: b\r\nUser-Agent: u\r\nx-a: 2\r\nuser-agent: v\r\n\r\n"),
+      Ok(vec![
+        ":authority=a,b".to_string(),
+        ":path=/".to_string(),
+        ":method=GET".to_string(),
+        "x-a=1".to_string(),
+        "user-agent=u,v".to_string(),
+        "x-a=2".to_string(),
+      ])
+    );
   }
 
   #[test]
@@ -1173,7 +1184,8 @@ mod tests {
     let mut c = Http1Client::default();
     request(&mut c, &[(":path", "/"), (":method", "GET")], true);
     c.dispatch(
-      b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nX: y\r\n\r\nok",
+      b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nX: y\r\nVary: \
+        a\r\nX: z\r\nvary: b\r\n\r\nok",
       false,
     );
     let events = drain_client(&mut c);
@@ -1186,7 +1198,7 @@ mod tests {
     };
     assert_eq!(
       keys(headers),
-      vec![":status=200", "content-length=2", "x=y"]
+      vec![":status=200", "content-length=2", "x=y", "vary=a,b", "x=z"]
     );
     assert_eq!(
       events[1 ..],

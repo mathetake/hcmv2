@@ -6,7 +6,7 @@
 
 use crate::request_headers::{CidrRange, ForwardClientCert, HeaderSettings, InternalAddresses};
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
-use crate::router::{self, RouterSettings};
+use crate::router::{self, RouterSettings, StrictHeader};
 use envoy_types::pb::envoy::config::core::v3::scheme_header_transformation::Transformation;
 use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
 use envoy_types::pb::envoy::extensions::filters::http::router::v3::Router;
@@ -107,6 +107,7 @@ impl Config {
       router: RouterSettings {
         suppress_envoy_headers: router.suppress_envoy_headers,
         respect_expected_rq_timeout: router.respect_expected_rq_timeout,
+        strict_check_headers: strict_check_headers(&router)?,
       },
       headers,
       server_header: match ServerHeaderTransformation::try_from(hcm.server_header_transformation) {
@@ -280,11 +281,21 @@ fn http_filters(hcm: &HttpConnectionManager) -> Result<(Vec<HttpFilter>, Router)
   Ok((filters, router))
 }
 
+fn strict_check_headers(router: &Router) -> Result<Vec<StrictHeader>, String> {
+  let mut headers = router
+    .strict_check_headers
+    .iter()
+    .map(|h| {
+      StrictHeader::parse(h).ok_or_else(|| format!("router: invalid strict_check_headers '{h}'"))
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+  headers.sort_unstable();
+  headers.dedup();
+  Ok(headers)
+}
+
 fn unsupported_router_fields(router: Router) -> Vec<&'static str> {
   let mut fields = Vec::new();
-  if !router.strict_check_headers.is_empty() {
-    fields.push("router.strict_check_headers");
-  }
   if !router.upstream_log.is_empty() {
     fields.push("router.upstream_log");
   }
@@ -521,7 +532,11 @@ mod tests {
     h.http_filters = vec![router_with(with(|r: &mut Router| {
       r.suppress_envoy_headers = true;
       r.respect_expected_rq_timeout = true;
-      r.strict_check_headers = vec!["x-envoy-max-retries".to_string()];
+      r.strict_check_headers = vec![
+        "x-envoy-retry-on".to_string(),
+        "x-envoy-max-retries".to_string(),
+        "x-envoy-retry-on".to_string(),
+      ];
       r.upstream_http_filters = vec![router()];
     }))];
     let c = parse(&h).unwrap();
@@ -530,14 +545,16 @@ mod tests {
       RouterSettings {
         suppress_envoy_headers: true,
         respect_expected_rq_timeout: true,
+        strict_check_headers: vec![StrictHeader::MaxRetries, StrictHeader::RetryOn],
       }
     );
+    assert_eq!(c.unsupported, vec!["router.upstream_http_filters"]);
+    h.http_filters = vec![router_with(with(|r: &mut Router| {
+      r.strict_check_headers = vec!["X-Envoy-Max-Retries".to_string()];
+    }))];
     assert_eq!(
-      c.unsupported,
-      vec![
-        "router.strict_check_headers",
-        "router.upstream_http_filters"
-      ]
+      parse(&h).unwrap_err(),
+      "router: invalid strict_check_headers 'X-Envoy-Max-Retries'"
     );
     assert_eq!(parse(&base()).unwrap().router, RouterSettings::default());
     h.http_filters = vec![filter("r", ROUTER_TYPE_URL)];

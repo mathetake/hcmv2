@@ -214,11 +214,12 @@ impl Connection {
           .forwarded
           .as_ref()
           .map_or(503, |(s, _)| self.shared.routes.cluster_not_found_status(s));
-        stream.chain.state_mut().request_local_reply(failure_reply(
-          failure,
-          transport_failure_reason,
-          cluster_not_found_status,
-        ));
+        let attempted = !matches!(failure, UpstreamFailure::ClusterNotFound);
+        let mut reply = failure_reply(failure, transport_failure_reason, cluster_not_found_status);
+        if attempted {
+          add_attempt_count(&self.shared.routes, stream, &mut reply);
+        }
+        stream.chain.state_mut().request_local_reply(reply);
         let out = stream.chain.poll();
         self.apply(out);
         self.maybe_finish();
@@ -286,6 +287,9 @@ impl Connection {
               .shared
               .routes
               .finalize_response_headers(selected, &mut headers, &request);
+            if self.shared.routes.attempt_count_in_response(selected) {
+              headers.set_in_place(router::ATTEMPT_COUNT, b"1");
+            }
           }
           stream.chain.state_mut().response_headers = Some(headers);
           stream.chain.encode_headers(end_stream)
@@ -301,7 +305,7 @@ impl Connection {
         },
         ClientEvent::Error(e) => {
           stream.upstream_response_done = true;
-          let reply = if stream.chain.response_started() {
+          let mut reply = if stream.chain.response_started() {
             // Envoy's HTTP/1 codec reports any failure in a response body as a protocol error.
             router_reply(
               502,
@@ -313,6 +317,7 @@ impl Connection {
           } else {
             upstream_reset_reply(502, "protocol error", "")
           };
+          add_attempt_count(&self.shared.routes, stream, &mut reply);
           stream.chain.state_mut().request_local_reply(reply);
           stream.chain.poll()
         },
@@ -782,6 +787,19 @@ fn router_reply_with(
     headers,
     body,
     details: details.to_string(),
+  }
+}
+
+/// The router's `modify_headers_`: its replies after it tried an upstream carry the attempt count.
+fn add_attempt_count(routes: &RouteTable, stream: &ActiveStream, reply: &mut LocalReplyRequest) {
+  if stream
+    .forwarded
+    .as_ref()
+    .is_some_and(|(s, _)| routes.attempt_count_in_response(s))
+  {
+    reply
+      .headers
+      .push((router::ATTEMPT_COUNT.to_vec(), b"1".to_vec()));
   }
 }
 
@@ -1735,6 +1753,42 @@ mod tests {
         .concat()
       );
     }
+  }
+
+  #[test]
+  fn attempt_count_in_responses() {
+    let mut rc = route_to("backend");
+    rc.virtual_hosts[0].include_attempt_count_in_response = true;
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc.clone());
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_data(1, OK, false));
+    assert!(t[0].contains("\r\nx-envoy-attempt-count: 1\r\n"), "{t:?}");
+
+    for (failure, expected) in [
+      (UpstreamFailure::NoHealthyUpstream, true),
+      (UpstreamFailure::Timeout, true),
+      (UpstreamFailure::ClusterNotFound, false),
+    ] {
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc.clone());
+      c.on_downstream_data(GET, false);
+      let t = text(&c.on_upstream_failure(1, failure, ""));
+      assert_eq!(
+        t[0].contains("\r\nx-envoy-attempt-count: 1\r\n"),
+        expected,
+        "{failure:?}: {t:?}"
+      );
+    }
+
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_close(1));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 503 "), "{t:?}");
+    assert!(t[0].contains("\r\nx-envoy-attempt-count: 1\r\n"), "{t:?}");
+
+    let (mut c, _) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_data(1, OK, false));
+    assert!(!t[0].contains("x-envoy-attempt-count"), "{t:?}");
   }
 
   #[test]
