@@ -2,10 +2,14 @@
 //! local replies and access logs.
 
 use crate::headers::HeaderMap;
+use envoy_types::pb::envoy::config::core::v3::substitution_format_string::Format as FormatCase;
+use envoy_types::pb::envoy::config::core::v3::SubstitutionFormatString;
 use regex::Regex;
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
+
+pub mod json;
 
 /// What the stream knows when a format is evaluated, as Envoy's `StreamInfo`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -139,6 +143,44 @@ impl Format {
       }
     }
     out
+  }
+}
+
+/// A `SubstitutionFormatString`, as `SubstitutionFormatStringUtils::fromProtoConfig` builds it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Formatter {
+  Text(Format),
+  Json(json::JsonFormat),
+}
+
+impl Formatter {
+  pub fn new(config: &SubstitutionFormatString) -> Result<Self, String> {
+    if !config.formatters.is_empty() {
+      return Err("formatter extensions are not supported yet".to_string());
+    }
+    let omit = config.omit_empty_values;
+    #[allow(deprecated)]
+    match &config.format {
+      Some(FormatCase::TextFormat(f)) => Ok(Self::Text(Format::parse(f, omit)?)),
+      Some(FormatCase::JsonFormat(f)) => Ok(Self::Json(json::JsonFormat::new(f, omit)?)),
+      Some(FormatCase::TextFormatSource(source)) => {
+        let f = String::from_utf8(crate::data_source::read(source, true, 0)?)
+          .map_err(|_| "text_format_source is not UTF-8".to_string())?;
+        Ok(Self::Text(Format::parse(&f, omit)?))
+      },
+      _ => Err("SubstitutionFormatString has no format".to_string()),
+    }
+  }
+
+  pub fn is_json(&self) -> bool {
+    matches!(self, Self::Json(_))
+  }
+
+  pub fn format(&self, ctx: &Context) -> Vec<u8> {
+    match self {
+      Self::Text(f) => f.format(ctx),
+      Self::Json(f) => f.format(ctx),
+    }
   }
 }
 
@@ -527,6 +569,18 @@ fn hostname() -> Option<String> {
   Some(String::from_utf8_lossy(&buf[.. end]).into_owned())
 }
 
+/// The commands whose `formatValueTo` gives a number.
+fn is_number(p: &Piece) -> bool {
+  matches!(
+    p,
+    Piece::HeadersBytes(_)
+      | Piece::ResponseCode
+      | Piece::AttemptCount
+      | Piece::ConnectionId
+      | Piece::Address(_, AddressPart::Port)
+  )
+}
+
 fn truncate(v: &[u8], max_length: Option<usize>) -> &[u8] {
   &v[.. max_length.map_or(v.len(), |l| l.min(v.len()))]
 }
@@ -645,8 +699,19 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       })
     },
     Piece::ConnectionId => owned(info.connection_id.to_string()),
-    Piece::RequestedServerName => (!info.requested_server_name.is_empty())
-      .then_some(Cow::Borrowed(info.requested_server_name.as_bytes())),
+    Piece::RequestedServerName => {
+      let sni = info.requested_server_name;
+      if sni.is_empty() {
+        return None;
+      }
+      let valid = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
+      if sni.bytes().all(valid) {
+        return Some(Cow::Borrowed(sni.as_bytes()));
+      }
+      let mut v = b"invalid:".to_vec();
+      v.extend(sni.bytes().map(|c| if valid(c) { c } else { b'_' }));
+      Some(Cow::Owned(v))
+    },
     Piece::Hostname(h) => h.as_ref().map(|h| Cow::Borrowed(h.as_bytes())),
     Piece::UniqueId => owned(uuid::Uuid::new_v4().to_string()),
     Piece::StreamId => {

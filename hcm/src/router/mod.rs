@@ -10,9 +10,8 @@ pub mod mutation;
 pub mod per_filter;
 mod retry;
 
-use crate::format::StreamInfo;
+use crate::format::{Context, Format, Formatter, StreamInfo};
 use crate::headers::HeaderMap;
-use envoy_types::pb::envoy::config::core::v3::data_source::Specifier as DataSpecifier;
 use envoy_types::pb::envoy::config::route::v3::redirect_action::{
   PathRewriteSpecifier,
   RedirectResponseCode,
@@ -128,13 +127,22 @@ enum PathMatcher {
 enum RouteActionKind {
   Forward(Box<Forward>),
   Redirect(Box<Redirect>),
-  DirectResponse { status: u32, body: Vec<u8> },
+  DirectResponse(Box<DirectResponse>),
+}
+
+struct DirectResponse {
+  status: u32,
+  body: Vec<u8>,
+  /// `body_format`, with its content type, if any.
+  format: Option<(Formatter, Option<Vec<u8>>)>,
 }
 
 struct Forward {
   clusters: Clusters,
   prefix_rewrite: Option<String>,
   regex_rewrite: Option<(Regex, String)>,
+  /// `path_rewrite`: the new path, without the query.
+  path_format: Option<Format>,
   host_rewrite: HostRewrite,
   append_x_forwarded_host: bool,
   timeout_ms: u64,
@@ -190,10 +198,11 @@ enum HostRewrite {
   Literal(String),
   Header(Vec<u8>),
   PathRegex(Regex, String),
+  Format(Format),
 }
 
 /// `Http::Utility::RedirectConfig`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Redirect {
   scheme: Option<String>,
   host: Option<String>,
@@ -203,6 +212,8 @@ struct Redirect {
   path_has_query: bool,
   prefix_rewrite: Option<String>,
   regex_rewrite: Option<(Regex, String)>,
+  /// `path_rewrite`, which formats the redirect's path.
+  path_format: Option<Format>,
   strip_query: bool,
   status: u32,
 }
@@ -452,10 +463,15 @@ impl RouteTable {
       filter_configs: PerFilterConfigs::new(&rc.typed_per_filter_config, new_config)?,
       mirrors: mirrors(&rc.request_mirror_policies)?,
     };
+    let max_body = rc
+      .max_direct_response_body_size_bytes
+      .as_ref()
+      .map_or(4096, |v| u64::from(v.value));
     for vh in &rc.virtual_hosts {
       let index = table.vhosts.len();
       table.vhosts.push(
-        VirtualHost::new(vh, new_config).map_err(|e| format!("virtual host '{}': {e}", vh.name))?,
+        VirtualHost::new(vh, new_config, max_body)
+          .map_err(|e| format!("virtual host '{}': {e}", vh.name))?,
       );
       for domain in &vh.domains {
         table.add_domain(&domain.to_ascii_lowercase(), index, &vh.name)?;
@@ -825,7 +841,19 @@ impl RouteTable {
           buffer_limit,
         };
       },
-      RouteActionKind::DirectResponse { status, body } => (*status, body.clone(), None),
+      RouteActionKind::DirectResponse(d) => {
+        let body = match &d.format {
+          Some((f, _)) => f.format(&Context {
+            request_headers: Some(headers),
+            response_headers: Some(&HeaderMap::new()),
+            local_reply_body: &d.body,
+            info: self.route_info(s, info),
+            ..Context::default()
+          }),
+          None => d.body.clone(),
+        };
+        (d.status, body, None)
+      },
       RouteActionKind::Redirect(r) => (r.status, Vec::new(), Some(r.as_ref())),
     };
     if let Some(r) = redirect {
@@ -842,15 +870,41 @@ impl RouteTable {
         headers.set_in_place(b":path", new_path.as_bytes());
       }
     }
-    let mut response = HeaderMap::new();
-    if (status == 201 || (300 .. 400).contains(&status)) && headers.contains(b":path") {
-      response.add(b"location", &new_uri(redirect, headers));
-    }
     let info = StreamInfo {
       response_code_details: Some("direct_response"),
       ..self.route_info(s, info)
     };
+    let mut response = HeaderMap::new();
+    if (status == 201 || (300 .. 400).contains(&status)) && headers.contains(b":path") {
+      // `Http::Utility::newUriWithFormatter`: a formatted path takes the place of the
+      // redirect's.
+      let formatted = redirect.and_then(|r| {
+        let ctx = Context {
+          request_headers: Some(headers),
+          info,
+          ..Context::default()
+        };
+        let path = r.path_format.as_ref()?.format(&ctx);
+        (!path.is_empty()).then(|| {
+          let path = String::from_utf8_lossy(&path).into_owned();
+          Redirect {
+            path_has_query: path.contains('?'),
+            path: Some(path),
+            ..r.clone()
+          }
+        })
+      });
+      response.add(
+        b"location",
+        &new_uri(formatted.as_ref().or(redirect), headers),
+      );
+    }
     self.finalize_response_headers(s, &mut response, headers, &info);
+    if let RouteActionKind::DirectResponse(d) = &route.action {
+      if let Some((_, Some(content_type))) = &d.format {
+        response.set_in_place(b"content-type", content_type);
+      }
+    }
     Decision::Reply {
       status,
       body,
@@ -921,6 +975,11 @@ impl RouteTable {
             .into_bytes(),
         )
       },
+      HostRewrite::Format(f) => Some(f.format(&Context {
+        request_headers: Some(h),
+        info: *info,
+        ..Context::default()
+      })),
     };
     if let Some(hostname) = hostname.filter(|v| !v.is_empty()) {
       update_authority(
@@ -932,12 +991,26 @@ impl RouteTable {
     }
 
     let path = String::from_utf8_lossy(h.get(b":path").unwrap_or_default()).into_owned();
-    if let Some(new_path) = rewrite_path(
-      &path,
-      route.matched_path(&path),
-      f.prefix_rewrite.as_deref(),
-      f.regex_rewrite.as_ref(),
-    ) {
+    let new_path = match &f.path_format {
+      Some(format) => {
+        let new = format.format(&Context {
+          request_headers: Some(h),
+          info: *info,
+          ..Context::default()
+        });
+        (!new.is_empty()).then(|| {
+          let rest = path.find(['?', '#']).map_or("", |i| &path[i ..]);
+          format!("{}{rest}", String::from_utf8_lossy(&new))
+        })
+      },
+      None => rewrite_path(
+        &path,
+        route.matched_path(&path),
+        f.prefix_rewrite.as_deref(),
+        f.regex_rewrite.as_ref(),
+      ),
+    };
+    if let Some(new_path) = new_path {
       if !settings.suppress_envoy_headers {
         h.set_in_place(b"x-envoy-original-path", path.as_bytes());
       }
@@ -1318,14 +1391,14 @@ fn rewrite_path(
 
 impl VirtualHost {
   #[allow(deprecated)]
-  fn new(vh: &VirtualHostProto, new_config: NewRouteConfig) -> Result<Self, String> {
+  fn new(vh: &VirtualHostProto, new_config: NewRouteConfig, max_body: u64) -> Result<Self, String> {
     if vh.matcher.is_some() {
       return Err("matcher is not supported yet".to_string());
     }
     let routes = vh
       .routes
       .iter()
-      .map(|r| Route::new(r, new_config).map_err(|e| format!("route '{}': {e}", r.name)))
+      .map(|r| Route::new(r, new_config, max_body).map_err(|e| format!("route '{}': {e}", r.name)))
       .collect::<Result<_, _>>()?;
     Ok(Self {
       routes,
@@ -1383,7 +1456,7 @@ pub(crate) fn millis(d: &envoy_types::pb::google::protobuf::Duration) -> u64 {
 
 impl Route {
   #[allow(deprecated)]
-  fn new(r: &RouteProto, new_config: NewRouteConfig) -> Result<Self, String> {
+  fn new(r: &RouteProto, new_config: NewRouteConfig, max_body: u64) -> Result<Self, String> {
     let m = r.r#match.as_ref().ok_or("match is required")?;
     let case_sensitive = m.case_sensitive.as_ref().is_none_or(|v| v.value);
     let fold = |s: &str| {
@@ -1428,16 +1501,38 @@ impl Route {
         if !(200 ..= 599).contains(&d.status) {
           return Err(format!("direct_response status {} is invalid", d.status));
         }
-        let body = match d.body.as_ref().and_then(|b| b.specifier.as_ref()) {
+        let body = match &d.body {
+          Some(b) => {
+            let body = crate::data_source::read(b, true, max_body)?;
+            if max_body > 0 && body.len() as u64 > max_body {
+              return Err(format!(
+                "response body size is {} bytes; maximum is {max_body}",
+                body.len()
+              ));
+            }
+            body
+          },
           None => Vec::new(),
-          Some(DataSpecifier::InlineString(s)) => s.clone().into_bytes(),
-          Some(DataSpecifier::InlineBytes(b)) => b.clone(),
-          Some(_) => return Err("direct_response body must be inline".to_string()),
         };
-        RouteActionKind::DirectResponse {
+        let format = match &d.body_format {
+          Some(f) => {
+            let formatter = Formatter::new(f)?;
+            let content_type = if !f.content_type.is_empty() {
+              Some(f.content_type.clone().into_bytes())
+            } else if formatter.is_json() {
+              Some(b"application/json".to_vec())
+            } else {
+              None
+            };
+            Some((formatter, content_type))
+          },
+          None => None,
+        };
+        RouteActionKind::DirectResponse(Box::new(DirectResponse {
           status: d.status,
           body,
-        }
+          format,
+        }))
       },
       Some(_) => return Err("this route action is not supported yet".to_string()),
       None => return Err("route has no action".to_string()),
@@ -1599,12 +1694,23 @@ impl Forward {
       Some(_) => return Err("cluster specifier plugins are not supported yet".to_string()),
       None => return Err("route action has no cluster specifier".to_string()),
     };
-    if ra.path_rewrite_policy.is_some() || !ra.path_rewrite.is_empty() {
-      return Err("path_rewrite_policy and path_rewrite are not supported yet".to_string());
+    if ra.path_rewrite_policy.is_some() {
+      return Err("path_rewrite_policy is not supported yet".to_string());
     }
-    if !ra.prefix_rewrite.is_empty() && ra.regex_rewrite.is_some() {
-      return Err("cannot specify both prefix_rewrite and regex_rewrite".to_string());
+    let rewrites = [
+      !ra.prefix_rewrite.is_empty(),
+      ra.regex_rewrite.is_some(),
+      !ra.path_rewrite.is_empty(),
+    ];
+    if rewrites.into_iter().filter(|r| *r).count() > 1 {
+      return Err(
+        "Specify only one of prefix_rewrite, regex_rewrite or path_rewrite_policy".to_string(),
+      );
     }
+    let path_format = (!ra.path_rewrite.is_empty())
+      .then(|| Format::parse(&ra.path_rewrite, true))
+      .transpose()
+      .map_err(|e| format!("Failed to create path rewrite formatter: {e}"))?;
     if !ra.prefix_rewrite.is_empty() && matches!(path, PathMatcher::Regex(_)) {
       return Err("prefix_rewrite is not supported with safe_regex".to_string());
     }
@@ -1618,8 +1724,16 @@ impl Forward {
         let (re, sub) = substitution(r)?;
         HostRewrite::PathRegex(re, sub)
       },
+      Some(HostRewriteSpecifier::HostRewrite(f)) if f.is_empty() => HostRewrite::None,
+      Some(HostRewriteSpecifier::HostRewrite(f)) => HostRewrite::Format(
+        Format::parse(f, false)
+          .map_err(|e| format!("Failed to create host rewrite formatter: {e}"))?,
+      ),
       Some(HostRewriteSpecifier::AutoHostRewrite(v)) if !v.value => HostRewrite::None,
-      Some(_) => return Err("auto_host_rewrite is not supported yet".to_string()),
+      Some(HostRewriteSpecifier::AutoHostRewrite(_)) => {
+        return Err("auto_host_rewrite is not supported yet".to_string())
+      },
+      Some(_) => return Err("this host rewrite is not supported yet".to_string()),
     };
     let mut upgrades: Vec<(String, bool)> = Vec::new();
     for u in &ra.upgrade_configs {
@@ -1639,6 +1753,7 @@ impl Forward {
       clusters,
       prefix_rewrite: (!ra.prefix_rewrite.is_empty()).then(|| ra.prefix_rewrite.clone()),
       regex_rewrite: ra.regex_rewrite.as_ref().map(substitution).transpose()?,
+      path_format,
       host_rewrite,
       append_x_forwarded_host: ra.append_x_forwarded_host,
       timeout_ms: ra.timeout.as_ref().map_or(DEFAULT_TIMEOUT_MS, millis),
@@ -1718,6 +1833,12 @@ impl Redirect {
       Some(PathRewriteSpecifier::RegexRewrite(r)) => {
         redirect.regex_rewrite = Some(substitution(r)?);
       },
+      Some(PathRewriteSpecifier::PathRewrite(f)) => {
+        redirect.path_format = (!f.is_empty())
+          .then(|| Format::parse(f, true))
+          .transpose()
+          .map_err(|e| format!("Failed to create path_rewrite formatter: {e}"))?;
+      },
       Some(_) => return Err("this redirect path rewrite is not supported yet".to_string()),
     }
     Ok(redirect)
@@ -1753,7 +1874,9 @@ fn mirrors(
 }
 
 /// A fractional percent as `numerator / denominator`.
-fn fractional_percent(p: &envoy_types::pb::envoy::r#type::v3::FractionalPercent) -> (u64, u64) {
+pub(crate) fn fractional_percent(
+  p: &envoy_types::pb::envoy::r#type::v3::FractionalPercent,
+) -> (u64, u64) {
   let denominator = match DenominatorType::try_from(p.denominator) {
     Ok(DenominatorType::TenThousand) => 10_000,
     Ok(DenominatorType::Million) => 1_000_000,

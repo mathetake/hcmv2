@@ -24,6 +24,7 @@ use envoy_types::pb::envoy::extensions::filters::network::http_connection_manage
   },
   http_filter::ConfigType,
   HttpConnectionManager,
+  LocalReplyConfig,
 };
 use prost::Message;
 use std::time::Duration;
@@ -53,6 +54,8 @@ pub struct Config {
   pub timeouts: TimeoutSettings,
   /// `upgrade_configs`, except for `CONNECT`.
   pub upgrades: Vec<UpgradeConfig>,
+  /// Checked by [`crate::local_reply::LocalReplyConfig::new`].
+  pub local_reply_config: Option<LocalReplyConfig>,
   /// The names of the fields that are set but that HCM v2 does not act on yet.
   pub unsupported: Vec<&'static str>,
   /// The route configuration fields that are set but not acted on.
@@ -171,6 +174,10 @@ impl Config {
     let upgrades = upgrades(&hcm)?;
     let common = hcm.common_http_protocol_options.unwrap_or_default();
     let headers = header_settings(&hcm, &route_config)?;
+    if let Some(c) = &hcm.local_reply_config {
+      crate::local_reply::LocalReplyConfig::new(c)
+        .map_err(|e| format!("local_reply_config: {e}"))?;
+    }
     Ok(Self {
       stat_prefix: hcm.stat_prefix.clone(),
       server_name: if hcm.server_name.is_empty() {
@@ -217,6 +224,7 @@ impl Config {
       ),
       timeouts: TimeoutSettings::new(&hcm),
       upgrades,
+      local_reply_config: hcm.local_reply_config.clone(),
       unsupported: unsupported_fields(hcm)
         .into_iter()
         .chain(unsupported_router_fields(router))
@@ -517,6 +525,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     .upgrade_configs
     .retain(|u| u.upgrade_type.eq_ignore_ascii_case("CONNECT"));
   hcm.append_x_forwarded_port = false;
+  hcm.local_reply_config = None;
   hcm.preserve_external_request_id = false;
   hcm.always_set_request_id_in_response = false;
   if !matches!(

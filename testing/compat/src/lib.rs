@@ -418,13 +418,17 @@ fn free_port() -> u16 {
 impl Envoy {
   /// Starts `envoy_bin` with modules from `module_dir` and waits until it is ready.
   pub fn start(envoy_bin: &Path, module_dir: &Path, backend_port: u16) -> Self {
-    Self::start_with(envoy_bin, module_dir, backend_port, "")
+    Self::start_with(envoy_bin, module_dir, backend_port, Additions::default())
   }
 
-  /// Like `start`, with `common` added to both HCMs' `common_http_protocol_options`, as
-  /// `key: value` entries each starting with a comma.
-  pub fn start_with(envoy_bin: &Path, module_dir: &Path, backend_port: u16, common: &str) -> Self {
-    Self::try_start_with(envoy_bin, module_dir, backend_port, true, common)
+  /// Like `start`, with `additions` to both HCMs' configuration.
+  pub fn start_with(
+    envoy_bin: &Path,
+    module_dir: &Path,
+    backend_port: u16,
+    additions: Additions,
+  ) -> Self {
+    Self::try_start_with(envoy_bin, module_dir, backend_port, true, additions)
       .unwrap_or_else(|e| panic!("{e}"))
   }
 
@@ -436,7 +440,13 @@ impl Envoy {
     backend_port: u16,
     load_globally: bool,
   ) -> Result<Self, String> {
-    Self::try_start_with(envoy_bin, module_dir, backend_port, load_globally, "")
+    Self::try_start_with(
+      envoy_bin,
+      module_dir,
+      backend_port,
+      load_globally,
+      Additions::default(),
+    )
   }
 
   fn try_start_with(
@@ -444,7 +454,7 @@ impl Envoy {
     module_dir: &Path,
     backend_port: u16,
     load_globally: bool,
-    common: &str,
+    additions: Additions,
   ) -> Result<Self, String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -462,7 +472,7 @@ impl Envoy {
       admin_port,
       backend_port,
       load_globally,
-      common,
+      additions,
     );
     let config_path = dir.join("envoy.yaml");
     std::fs::write(&config_path, config).unwrap();
@@ -537,6 +547,15 @@ impl Envoy {
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
 /// a request took.
+/// What a group of cases adds to both HCMs' configuration.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Additions<'a> {
+  /// `common_http_protocol_options` entries, each starting with a comma.
+  pub common: &'a str,
+  /// Top-level `HttpConnectionManager` fields, as YAML.
+  pub hcm: &'a str,
+}
+
 const ROUTE_CONFIG: &str = r#"route_config:
   validate_clusters: false
   ignore_path_parameters_in_path_matching: true
@@ -671,6 +690,38 @@ const ROUTE_CONFIG: &str = r#"route_config:
         value: "%RESPONSE_CODE%|%RESPONSE_CODE_DETAILS%|%ROUTE_NAME%|%UPSTREAM_CLUSTER%|\
           %UPSTREAM_REQUEST_ATTEMPT_COUNT%|%REQ(x-in)%|%RESP(x-backend)%"
     routes:
+    - match: {prefix: "/f/body-text"}
+      name: body-text
+      direct_response:
+        status: 201
+        body: {inline_string: "text"}
+        body_format:
+          text_format: "%LOCAL_REPLY_BODY%|%REQ(x-in)%|%RESPONSE_CODE%|%RESPONSE_CODE_DETAILS%|%ROUTE_NAME%"
+          content_type: text/x-body
+    - match: {prefix: "/f/body-json"}
+      name: body-json
+      direct_response:
+        status: 503
+        body: {inline_string: "json"}
+        body_format:
+          json_format: {body: "%LOCAL_REPLY_BODY%", in: "%REQ(x-in)%", code: "%RESPONSE_CODE%", route: "%ROUTE_NAME%"}
+    - match: {prefix: "/f/body-empty"}
+      name: body-empty
+      direct_response:
+        status: 200
+        body_format: {text_format: "[%LOCAL_REPLY_BODY%]"}
+    - match: {prefix: "/f/rewrite"}
+      name: rewrite
+      route:
+        cluster: backend
+        path_rewrite: "/rewritten/%REQ(x-in)%/%ROUTE_NAME%"
+        host_rewrite: "%REQ(x-in)%.example.com"
+    - match: {prefix: "/f/host-missing"}
+      name: host-missing
+      route: {cluster: backend, host_rewrite: "h-%REQ(x-missing)%", path_rewrite: "%REQ(x-missing)%"}
+    - match: {prefix: "/f/redirect"}
+      name: redirect
+      redirect: {host_redirect: to.example.com, path_rewrite: "/to/%REQ(x-in)%?%REQ(x-missing)%"}
     - match: {prefix: "/f/direct"}
       name: direct
       direct_response: {status: 200, body: {inline_string: "direct"}}
@@ -967,8 +1018,15 @@ const ROUTE_CONFIG: &str = r#"route_config:
 /// The same `HttpConnectionManager` for both listeners, as the YAML of a `typed_config` indented
 /// by `indent` spaces. Only the stat prefix and the recorder module and trace file differ. The
 /// recorder named `second` is disabled unless a route enables it.
-fn hcm_yaml(indent: usize, stat_prefix: &str, recorder: &str, trace: &str, common: &str) -> String {
+fn hcm_yaml(
+  indent: usize,
+  stat_prefix: &str,
+  recorder: &str,
+  trace: &str,
+  additions: Additions,
+) -> String {
   let route_config = ROUTE_CONFIG.replace("RECORDER_MODULE", recorder);
+  let Additions { common, hcm } = additions;
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
 stat_prefix: {stat_prefix}
@@ -978,6 +1036,7 @@ drain_timeout: 0.5s
 common_http_protocol_options: {{idle_timeout: 1s{common}}}
 normalize_path: true
 merge_slashes: true
+{hcm}
 upgrade_configs:
 - upgrade_type: websocket
 - upgrade_type: foo
@@ -1024,21 +1083,21 @@ fn config_yaml(
   admin: u16,
   backend: u16,
   load_globally: bool,
-  common: &str,
+  additions: Additions,
 ) -> String {
   let v1_hcm = hcm_yaml(
     10,
     "v1",
     "hcm_v2_recorder_v1",
     &dir.join("v1.trace").display().to_string(),
-    common,
+    additions,
   );
   let v2_hcm = hcm_yaml(
     12,
     "v2",
     "hcm_v2_recorder_v2",
     &dir.join("v2.trace").display().to_string(),
-    common,
+    additions,
   );
   format!(
     r#"

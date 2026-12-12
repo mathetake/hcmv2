@@ -6,11 +6,13 @@ pub mod any;
 pub mod codec;
 pub mod config;
 pub mod connection;
+pub mod data_source;
 pub mod filter;
 pub mod filter_chain;
 pub mod filters;
 pub mod format;
 pub mod headers;
+pub mod local_reply;
 pub mod path;
 pub mod request_headers;
 pub mod router;
@@ -107,6 +109,12 @@ impl HcmConfig {
           router: config.router.clone(),
           timeouts: config.timeouts,
           upgrades: config.upgrades.clone(),
+          local_reply: config
+            .local_reply_config
+            .as_ref()
+            .map(local_reply::LocalReplyConfig::new)
+            .transpose()?
+            .map(Arc::new),
         },
         routes: Arc::new(
           router::RouteTable::new(&config.route_config)

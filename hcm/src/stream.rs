@@ -4,18 +4,21 @@
 use crate::codec::StreamId;
 use crate::format::StreamInfo;
 use crate::headers::HeaderMap;
+use crate::local_reply::LocalReplyConfig;
 use crate::router::{RouteConfig, RouteTable, Selected};
 use crate::scheduler::FilterEvents;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 
 /// The wall clock, in milliseconds since the epoch.
-pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+/// Gives a number each call: the time, or a random number.
+pub type Numbers = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// What the stream's `StreamInfo` holds for formats to read.
 #[derive(Clone, Default)]
 pub struct Info {
-  pub clock: Option<Clock>,
+  pub clock: Option<Numbers>,
+  pub random: Option<Numbers>,
   pub start_ms: u64,
   pub remote: Option<SocketAddr>,
   pub direct_remote: Option<SocketAddr>,
@@ -156,6 +159,7 @@ pub struct StreamState {
   /// The configured names of the stream's filters, by chain position.
   pub filter_names: Vec<Arc<str>>,
   pub info: Info,
+  pub local_reply_config: Option<Arc<LocalReplyConfig>>,
 }
 
 impl StreamState {
@@ -285,16 +289,47 @@ impl StreamState {
     };
     if table.is_route_entry(&selected) {
       let request = self.request_headers.clone().unwrap_or_default();
-      let view = self.info.view();
-      let mut info = StreamInfo {
-        response_code_details: Some(details),
-        ..table.route_info(&selected, &view)
-      };
-      if self.info.cluster_not_found {
-        info.cluster = None;
-      }
-      table.finalize_response_headers(&selected, h, &request, &info);
+      self.with_reply_info(details, |info| {
+        table.finalize_response_headers(&selected, h, &request, info)
+      });
     }
+  }
+
+  /// `DownstreamFilterManager::rewriteLocalReply`, giving the reply's content type.
+  pub fn rewrite_local_reply(
+    &mut self,
+    h: &mut HeaderMap,
+    code: &mut u32,
+    body: &mut Vec<u8>,
+    details: &str,
+  ) -> Vec<u8> {
+    let Some(config) = self.local_reply_config.clone() else {
+      return b"text/plain".to_vec();
+    };
+    let request = self.request_headers.clone().unwrap_or_default();
+    let random = self.info.random.clone();
+    let mut random = move || random.as_ref().map_or(0, |r| r());
+    self.with_reply_info(details, |info| {
+      config
+        .rewrite(&request, h, info, code, body, &mut random)
+        .content_type
+    })
+  }
+
+  /// What formats see while a local reply with `details` is prepared.
+  fn with_reply_info<R>(&mut self, details: &str, f: impl FnOnce(&StreamInfo) -> R) -> R {
+    let selected = self.route().cloned();
+    let table = self.route.table.clone();
+    let view = self.info.view();
+    let mut info = match (&table, &selected) {
+      (Some(t), Some(s)) => t.route_info(s, &view),
+      _ => view,
+    };
+    info.response_code_details = Some(details);
+    if self.info.cluster_not_found {
+      info.cluster = None;
+    }
+    f(&info)
   }
 
   pub fn clear_route_cache(&mut self) {

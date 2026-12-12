@@ -1,0 +1,394 @@
+//! Envoy's `JsonFormatterImpl` and `OmitEmptyJsonFormatterImpl`: a `json_format` struct whose
+//! string values may be format strings.
+
+use super::{is_number, parse, value, Context, Piece};
+use envoy_types::pb::google::protobuf::value::Kind;
+use envoy_types::pb::google::protobuf::{Struct, Value};
+
+#[derive(Debug, Clone, PartialEq)]
+enum Node {
+  Null,
+  /// Serialized when the format is parsed.
+  Constant(Vec<u8>),
+  Template(Vec<Piece>),
+  /// Keys serialized as `"key":`, sorted.
+  Object(Vec<(Vec<u8>, Node)>),
+  List(Vec<Node>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonFormat {
+  root: Vec<(Vec<u8>, Node)>,
+  omit_empty_values: bool,
+}
+
+impl JsonFormat {
+  pub fn new(format: &Struct, omit_empty_values: bool) -> Result<Self, String> {
+    Ok(Self {
+      root: object(format)?,
+      omit_empty_values,
+    })
+  }
+
+  pub fn format(&self, ctx: &Context) -> Vec<u8> {
+    let mut out = Vec::new();
+    if !emit_object(&self.root, ctx, self.omit_empty_values, &mut out) {
+      out.extend_from_slice(b"{}");
+    }
+    out.push(b'\n');
+    out
+  }
+}
+
+fn object(s: &Struct) -> Result<Vec<(Vec<u8>, Node)>, String> {
+  let mut fields: Vec<_> = s.fields.iter().collect();
+  fields.sort_by(|a, b| a.0.cmp(b.0));
+  fields
+    .into_iter()
+    .map(|(k, v)| {
+      let mut key = Vec::new();
+      quote(k.as_bytes(), &mut key);
+      key.push(b':');
+      Ok((key, node(v)?))
+    })
+    .collect()
+}
+
+fn node(v: &Value) -> Result<Node, String> {
+  Ok(match &v.kind {
+    None | Some(Kind::NullValue(_)) => Node::Null,
+    Some(Kind::NumberValue(n)) => Node::Constant(serialize_double(*n).into_bytes()),
+    Some(Kind::StringValue(s)) if s.contains('%') => Node::Template(parse(s)?),
+    Some(Kind::StringValue(s)) => {
+      let mut out = Vec::new();
+      quote(s.as_bytes(), &mut out);
+      Node::Constant(out)
+    },
+    Some(Kind::BoolValue(b)) => Node::Constant(b.to_string().into_bytes()),
+    Some(Kind::StructValue(s)) => Node::Object(object(s)?),
+    Some(Kind::ListValue(l)) => Node::List(l.values.iter().map(node).collect::<Result<_, _>>()?),
+    Some(_) => Node::Null,
+  })
+}
+
+/// Writes the node; false, writing nothing, for a value the omit-empty formatter drops.
+fn emit(node: &Node, ctx: &Context, omit: bool, out: &mut Vec<u8>) -> bool {
+  match node {
+    Node::Null if omit => return false,
+    Node::Null => out.extend_from_slice(b"null"),
+    Node::Constant(c) => out.extend_from_slice(c),
+    Node::Template(pieces) if pieces.len() == 1 => match value(&pieces[0], ctx) {
+      None if omit => return false,
+      None => out.extend_from_slice(b"null"),
+      Some(v) if is_number(&pieces[0]) => out.extend_from_slice(&v),
+      Some(v) => quote(&v, out),
+    },
+    Node::Template(pieces) => {
+      out.push(b'"');
+      for p in pieces {
+        match value(p, ctx) {
+          Some(v) => sanitize(&v, out),
+          None if !omit => out.push(b'-'),
+          None => {},
+        }
+      }
+      out.push(b'"');
+    },
+    Node::Object(fields) => return emit_object(fields, ctx, omit, out),
+    Node::List(items) => {
+      out.push(b'[');
+      let mut any = false;
+      for item in items {
+        let mark = out.len();
+        if any {
+          out.push(b',');
+        }
+        if emit(item, ctx, omit, out) {
+          any = true;
+        } else {
+          out.truncate(mark);
+        }
+      }
+      out.push(b']');
+    },
+  }
+  true
+}
+
+fn emit_object(fields: &[(Vec<u8>, Node)], ctx: &Context, omit: bool, out: &mut Vec<u8>) -> bool {
+  let start = out.len();
+  out.push(b'{');
+  let mut any = false;
+  for (key, v) in fields {
+    let mark = out.len();
+    if any {
+      out.push(b',');
+    }
+    out.extend_from_slice(key);
+    if emit(v, ctx, omit, out) {
+      any = true;
+    } else {
+      out.truncate(mark);
+    }
+  }
+  if omit && !any {
+    out.truncate(start);
+    return false;
+  }
+  out.push(b'}');
+  true
+}
+
+fn quote(s: &[u8], out: &mut Vec<u8>) {
+  out.push(b'"');
+  sanitize(s, out);
+  out.push(b'"');
+}
+
+/// `Json::sanitize`: valid UTF-8 escapes control characters, `"` and `\` as JSON does;
+/// otherwise every control, `"`, `\`, DEL and non-ASCII byte becomes `\u00xx`.
+fn sanitize(s: &[u8], out: &mut Vec<u8>) {
+  let flagged = |c: u8| c < 0x20 || c == b'"' || c == b'\\' || c >= 0x7f;
+  if !s.iter().any(|&c| flagged(c)) {
+    out.extend_from_slice(s);
+    return;
+  }
+  let valid = std::str::from_utf8(s).is_ok();
+  for &c in s {
+    let short: &[u8] = match c {
+      _ if !valid && flagged(c) => &[],
+      0x08 => b"\\b",
+      b'\t' => b"\\t",
+      b'\n' => b"\\n",
+      0x0c => b"\\f",
+      b'\r' => b"\\r",
+      b'"' => b"\\\"",
+      b'\\' => b"\\\\",
+      0x00 ..= 0x1f => &[],
+      _ => {
+        out.push(c);
+        continue;
+      },
+    };
+    if short.is_empty() {
+      out.extend_from_slice(format!("\\u{c:04x}").as_bytes());
+    } else {
+      out.extend_from_slice(short);
+    }
+  }
+}
+
+/// `Buffer::Util::serializeDouble` with libc++'s `std::to_chars`: the shortest digits that
+/// round-trip, in fixed or scientific notation, whichever is shorter.
+fn serialize_double(d: f64) -> String {
+  if d.is_nan() {
+    return "null".to_string();
+  }
+  if d.is_infinite() {
+    return if d > 0.0 { "inf" } else { "-inf" }.to_string();
+  }
+  let sci = format!("{d:e}");
+  let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+  let exp: i32 = exp.parse().unwrap_or(0);
+  let sci = format!(
+    "{mantissa}e{}{:02}",
+    if exp < 0 { '-' } else { '+' },
+    exp.unsigned_abs()
+  );
+  let fixed = if d.fract() == 0.0 && d.abs() < 1e38 {
+    // The exact integer, where `Display` would pad the shortest digits with zeros.
+    let v = d as i128;
+    if v == 0 && d.is_sign_negative() {
+      "-0".to_string()
+    } else {
+      v.to_string()
+    }
+  } else {
+    d.to_string()
+  };
+  if fixed.len() <= sci.len() {
+    fixed
+  } else {
+    sci
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::super::StreamInfo;
+  use super::*;
+  use crate::headers::HeaderMap;
+  use envoy_types::pb::google::protobuf::ListValue;
+
+  fn kind(k: Option<Kind>) -> Value {
+    let mut v = Value::default();
+    v.kind = k;
+    v
+  }
+
+  fn s(v: &str) -> Value {
+    kind(Some(Kind::StringValue(v.to_string())))
+  }
+
+  fn n(v: f64) -> Value {
+    kind(Some(Kind::NumberValue(v)))
+  }
+
+  fn obj(fields: &[(&str, Value)]) -> Struct {
+    let mut s = Struct::default();
+    s.fields = fields
+      .iter()
+      .map(|(k, v)| (k.to_string(), v.clone()))
+      .collect();
+    s
+  }
+
+  fn sv(fields: &[(&str, Value)]) -> Value {
+    kind(Some(Kind::StructValue(obj(fields))))
+  }
+
+  fn list(values: Vec<Value>) -> Value {
+    let mut l = ListValue::default();
+    l.values = values;
+    kind(Some(Kind::ListValue(l)))
+  }
+
+  fn run(format: &Struct, omit: bool) -> String {
+    let mut req = HeaderMap::new();
+    req.add(b":path", b"/p?q=1");
+    req.add(b"x-empty", b"");
+    req.add(b"x-ctl", b"a\"b\\c\n\x01\x7f");
+    req.add(b"x-bad", b"\xff\"");
+    let info = StreamInfo {
+      response_code: Some(503),
+      response_code_details: Some("no healthy"),
+      route_name: "r",
+      ..Default::default()
+    };
+    let ctx = Context {
+      request_headers: Some(&req),
+      local_reply_body: b"upstream failed",
+      info,
+      ..Default::default()
+    };
+    String::from_utf8(JsonFormat::new(format, omit).unwrap().format(&ctx)).unwrap()
+  }
+
+  #[test]
+  fn typed_values_sorted_keys_and_constants() {
+    let f = obj(&[
+      ("status", s("%RESPONSE_CODE%")),
+      ("body", s("%LOCAL_REPLY_BODY%")),
+      ("details", s("%RESPONSE_CODE_DETAILS%")),
+      ("missing", s("%REQ(x-missing)%")),
+      ("empty", s("%REQ(x-empty)%")),
+      ("mixed", s("code=%RESPONSE_CODE% %REQ(x-missing)%")),
+      ("percent", s("100%%")),
+      ("constant", n(400.0)),
+      ("flag", kind(Some(Kind::BoolValue(true)))),
+      ("none", kind(Some(Kind::NullValue(0)))),
+      (
+        "nested",
+        sv(&[
+          ("b", s("%ROUTE_NAME%")),
+          ("a", list(vec![s("%REQ(x-missing)%"), n(0.5)])),
+        ]),
+      ),
+      ("B", s("upper")),
+    ]);
+    assert_eq!(
+      run(&f, false),
+      concat!(
+        r#"{"B":"upper","body":"upstream failed","constant":400,"details":"no_healthy","#,
+        r#""empty":"","flag":true,"missing":null,"mixed":"code=503 -","#,
+        r#""nested":{"a":[null,0.5],"b":"r"},"none":null,"percent":"100%","status":503}"#,
+        "\n"
+      )
+    );
+  }
+
+  #[test]
+  fn omit_empty_values_drops_what_has_no_value() {
+    let f = obj(&[
+      ("status", s("%RESPONSE_CODE%")),
+      ("missing", s("%REQ(x-missing)%")),
+      ("empty", s("%REQ(x-empty)%")),
+      ("mixed", s("%REQ(x-missing)%-%REQ(x-missing)%")),
+      ("none", kind(None)),
+      ("gone", sv(&[("a", s("%REQ(x-missing)%"))])),
+      ("literal_empty", sv(&[])),
+      ("items", list(vec![s("%REQ(x-missing)%"), sv(&[]), n(1.0)])),
+      ("no_items", list(vec![s("%REQ(x-missing)%")])),
+    ]);
+    assert_eq!(
+      run(&f, true),
+      "{\"empty\":\"\",\"items\":[1],\"mixed\":\"-\",\"no_items\":[],\"status\":503}\n"
+    );
+    assert_eq!(run(&obj(&[("a", s("%REQ(x-missing)%"))]), true), "{}\n");
+    assert_eq!(run(&obj(&[]), false), "{}\n");
+    assert_eq!(
+      run(&obj(&[("e", sv(&[])), ("n", kind(None))]), false),
+      "{\"e\":{},\"n\":null}\n"
+    );
+  }
+
+  #[test]
+  fn strings_are_sanitized() {
+    let f = obj(&[
+      ("ctl", s("%REQ(x-ctl)%")),
+      ("bad", s("%REQ(x-bad)%")),
+      ("split", s("%REQ(x-bad)%%REQ(x-ctl)%")),
+      ("k\"ey", s("v\u{3bb}\t")),
+    ]);
+    assert_eq!(
+      run(&f, false),
+      concat!(
+        r#"{"bad":"\u00ff\u0022","ctl":"a\"b\\c\n\u0001"#,
+        "\x7f",
+        r#"","k\"ey":"v"#,
+        "\u{3bb}",
+        r#"\t","split":"\u00ff\u0022a\"b\\c\n\u0001"#,
+        "\x7f",
+        "\"}\n"
+      )
+    );
+  }
+
+  #[test]
+  fn numbers_follow_to_chars() {
+    for (v, want) in [
+      (0.0, "0"),
+      (-0.0, "-0"),
+      (2.0, "2"),
+      (0.5, "0.5"),
+      (-2.5, "-2.5"),
+      (10000.0, "10000"),
+      (100000.0, "1e+05"),
+      (1200000.0, "1200000"),
+      (12000000.0, "1.2e+07"),
+      (1e15, "1e+15"),
+      (0.001, "0.001"),
+      (0.0001, "1e-04"),
+      (1e-300, "1e-300"),
+      (1.234567891, "1.234567891"),
+      (-989282.1087, "-989282.1087"),
+      (1.23456789012345e+67, "1.23456789012345e+67"),
+      (1152921504606846976.0, "1152921504606846976"),
+      (f64::NAN, "null"),
+      (f64::INFINITY, "inf"),
+    ] {
+      assert_eq!(serialize_double(v), want, "{v}");
+    }
+  }
+
+  #[test]
+  fn bad_templates_fail() {
+    let err = JsonFormat::new(&obj(&[("a", s("50%"))]), false).unwrap_err();
+    assert!(
+      err.contains("Couldn't find valid command at position 2"),
+      "{err}"
+    );
+    let err = JsonFormat::new(&obj(&[("a", s("%NOPE%"))]), false).unwrap_err();
+    assert_eq!(err, "Not supported field in StreamInfo: NOPE");
+  }
+}

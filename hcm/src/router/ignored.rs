@@ -91,57 +91,48 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
           ("route_specifiers", set(&r.route_specifiers)),
         ],
       );
-      match &r.action {
-        Some(Action::Route(a)) => {
+      if let Some(Action::Route(a)) = &r.action {
+        note(
+          "route.route",
+          &[
+            ("metadata_match", set(&a.metadata_match)),
+            ("flush_timeout", set(&a.flush_timeout)),
+            ("early_data_policy", set(&a.early_data_policy)),
+            (
+              "retry_policy_typed_config",
+              set(&a.retry_policy_typed_config),
+            ),
+            ("priority", set(&a.priority)),
+            ("rate_limits", set(&a.rate_limits)),
+            ("include_vh_rate_limits", set(&a.include_vh_rate_limits)),
+            ("hash_policy", set(&a.hash_policy)),
+            ("cors", set(&a.cors)),
+            (
+              "upgrade_configs (CONNECT)",
+              a.upgrade_configs
+                .iter()
+                .any(|u| u.upgrade_type == "CONNECT"),
+            ),
+            ("hedge_policy", set(&a.hedge_policy)),
+          ],
+        );
+        note("route.route.retry_policy", &retry_fields(&a.retry_policy));
+        note(
+          "route.route.request_mirror_policies",
+          &mirror_fields(&a.request_mirror_policies),
+        );
+        if let Some(ClusterSpecifier::WeightedClusters(w)) = &a.cluster_specifier {
           note(
-            "route.route",
-            &[
-              ("metadata_match", set(&a.metadata_match)),
-              ("flush_timeout", set(&a.flush_timeout)),
-              ("early_data_policy", set(&a.early_data_policy)),
-              (
-                "retry_policy_typed_config",
-                set(&a.retry_policy_typed_config),
-              ),
-              ("priority", set(&a.priority)),
-              ("rate_limits", set(&a.rate_limits)),
-              ("include_vh_rate_limits", set(&a.include_vh_rate_limits)),
-              ("hash_policy", set(&a.hash_policy)),
-              ("cors", set(&a.cors)),
-              (
-                "upgrade_configs (CONNECT)",
-                a.upgrade_configs
-                  .iter()
-                  .any(|u| u.upgrade_type == "CONNECT"),
-              ),
-              ("hedge_policy", set(&a.hedge_policy)),
-            ],
+            "route.route.weighted_clusters",
+            &[("runtime_key_prefix", set(&w.runtime_key_prefix))],
           );
-          note("route.route.retry_policy", &retry_fields(&a.retry_policy));
-          note(
-            "route.route.request_mirror_policies",
-            &mirror_fields(&a.request_mirror_policies),
-          );
-          if let Some(ClusterSpecifier::WeightedClusters(w)) = &a.cluster_specifier {
+          for c in &w.clusters {
             note(
-              "route.route.weighted_clusters",
-              &[("runtime_key_prefix", set(&w.runtime_key_prefix))],
+              "route.route.weighted_clusters.clusters",
+              &[("metadata_match", set(&c.metadata_match))],
             );
-            for c in &w.clusters {
-              note(
-                "route.route.weighted_clusters.clusters",
-                &[("metadata_match", set(&c.metadata_match))],
-              );
-            }
           }
-        },
-        Some(Action::DirectResponse(d)) => {
-          note(
-            "route.direct_response",
-            &[("body_format", set(&d.body_format))],
-          );
-        },
-        _ => {},
+        }
       }
     }
   }
@@ -154,7 +145,6 @@ mod tests {
   use crate::with;
   use envoy_types::pb::envoy::config::route::v3::weighted_cluster::ClusterWeight;
   use envoy_types::pb::envoy::config::route::v3::{
-    DirectResponseAction,
     HedgePolicy,
     Route,
     RouteAction,
@@ -200,13 +190,6 @@ mod tests {
         }),
         with(|vh: &mut VirtualHost| {
           vh.hedge_policy = Some(HedgePolicy::default());
-          vh.routes = vec![with(|r: &mut Route| {
-            r.action = Some(Action::DirectResponse(with(
-              |d: &mut DirectResponseAction| {
-                d.body_format = Some(Default::default());
-              },
-            )));
-          })];
         }),
       ];
       rc.route_specifiers = vec![Default::default()];
@@ -226,7 +209,6 @@ mod tests {
         "route.route.retry_policy.retry_host_predicate",
         "route.route.retry_policy.refresh_cluster_on_retry",
         "virtual_host.hedge_policy",
-        "route.direct_response.body_format",
       ]
     );
     assert!(ignored_fields(&RouteConfiguration::default()).is_empty());

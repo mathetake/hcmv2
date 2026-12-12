@@ -1,11 +1,14 @@
 use super::*;
 use crate::with;
+use envoy_types::pb::envoy::config::core::v3::data_source::Specifier as DataSpecifier;
 use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
+use envoy_types::pb::envoy::config::core::v3::substitution_format_string::Format as FormatCase;
 use envoy_types::pb::envoy::config::core::v3::{
   DataSource,
   HeaderValue,
   HeaderValueOption,
   RuntimeFractionalPercent,
+  SubstitutionFormatString,
 };
 use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecifier;
 use envoy_types::pb::envoy::config::route::v3::weighted_cluster::ClusterWeight;
@@ -356,7 +359,7 @@ fn route_config_errors() {
       }));
     })
   ))
-  .contains("both prefix_rewrite and regex_rewrite"));
+  .contains("Specify only one of prefix_rewrite, regex_rewrite"));
   let weighted = |name: &str, header: &str| {
     forward(|a| {
       a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(with(
@@ -898,6 +901,150 @@ fn direct_responses() {
   );
   assert!(!t.is_route_entry(&s));
   assert_eq!(t.cluster_not_found_status(&s), 503);
+}
+
+fn direct_with(
+  f: impl FnOnce(&mut DirectResponseAction),
+  max_body: Option<u32>,
+) -> Result<RouteTable, String> {
+  let mut r = route(
+    prefix("/"),
+    Action::DirectResponse(with(|d: &mut DirectResponseAction| {
+      d.status = 200;
+      f(d);
+    })),
+  );
+  r.name = "r".to_string();
+  let mut rc = config(vec![vhost("vh", &["*"], vec![r])]);
+  rc.max_direct_response_body_size_bytes =
+    max_body.map(|v| with(|u: &mut UInt32Value| u.value = v));
+  RouteTable::new(&rc)
+}
+
+fn source(s: DataSpecifier) -> Option<DataSource> {
+  Some(with(|d: &mut DataSource| d.specifier = Some(s)))
+}
+
+#[test]
+fn direct_response_body_formats() {
+  #[allow(deprecated)]
+  let text = |f: &str, content_type: &str| {
+    Some(with(|s: &mut SubstitutionFormatString| {
+      s.format = Some(FormatCase::TextFormat(f.to_string()));
+      s.content_type = content_type.to_string();
+    }))
+  };
+  let inline = |s: &str| source(DataSpecifier::InlineString(s.to_string()));
+  let t = direct_with(
+    |d| {
+      d.body = inline("tea");
+      d.body_format = text(
+        "%LOCAL_REPLY_BODY%|%REQ(x-a)%|%RESPONSE_CODE%|%RESPONSE_CODE_DETAILS%|%ROUTE_NAME%",
+        "",
+      );
+    },
+    None,
+  )
+  .unwrap();
+  let mut h = req("a", "/");
+  h.add(b"x-a", b"1");
+  let Decision::Reply { body, headers, .. } = decide(&t, &mut h) else {
+    panic!("not a reply");
+  };
+  // The status and details are not set yet; the content type stays the local reply's.
+  assert_eq!(String::from_utf8(body).unwrap(), "tea|1|0|-|r");
+  assert!(headers.is_empty());
+
+  let t = direct_with(
+    |d| d.body_format = text("%LOCAL_REPLY_BODY%.", "text/x"),
+    None,
+  )
+  .unwrap();
+  let Decision::Reply { body, headers, .. } = decide(&t, &mut req("a", "/")) else {
+    panic!("not a reply");
+  };
+  assert_eq!(body, b".");
+  assert_eq!(
+    headers,
+    vec![(b"content-type".to_vec(), b"text/x".to_vec())]
+  );
+
+  let json = with(|s: &mut SubstitutionFormatString| {
+    let mut fields = envoy_types::pb::google::protobuf::Struct::default();
+    let mut v = envoy_types::pb::google::protobuf::Value::default();
+    v.kind = Some(envoy_types::pb::google::protobuf::value::Kind::StringValue(
+      "%LOCAL_REPLY_BODY%".to_string(),
+    ));
+    fields.fields.insert("b".to_string(), v);
+    s.format = Some(FormatCase::JsonFormat(fields));
+  });
+  let t = direct_with(
+    |d| {
+      d.body = inline("x");
+      d.body_format = Some(json);
+    },
+    None,
+  )
+  .unwrap();
+  let Decision::Reply { body, headers, .. } = decide(&t, &mut req("a", "/")) else {
+    panic!("not a reply");
+  };
+  assert_eq!(body, b"{\"b\":\"x\"}\n");
+  assert_eq!(
+    headers,
+    vec![(b"content-type".to_vec(), b"application/json".to_vec())]
+  );
+
+  let err = direct_with(|d| d.body_format = text("%NOPE%", ""), None)
+    .err()
+    .unwrap();
+  assert!(
+    err.ends_with("Not supported field in StreamInfo: NOPE"),
+    "{err}"
+  );
+}
+
+#[test]
+fn direct_response_body_sources_and_size() {
+  let body = |b: Option<DataSource>, max| direct_with(|d| d.body = b, max);
+  let reply_body = |t: &RouteTable| match decide(t, &mut req("a", "/")) {
+    Decision::Reply { body, .. } => body,
+    d => panic!("{d:?}"),
+  };
+  let big = "x".repeat(4097);
+  let err = body(source(DataSpecifier::InlineString(big.clone())), None)
+    .err()
+    .unwrap();
+  assert!(
+    err.ends_with("response body size is 4097 bytes; maximum is 4096"),
+    "{err}"
+  );
+  assert!(body(source(DataSpecifier::InlineString(big.clone())), Some(5000)).is_ok());
+  assert!(body(source(DataSpecifier::InlineString(big)), Some(0)).is_ok());
+  let t = body(source(DataSpecifier::InlineBytes(b"\x00b".to_vec())), None).unwrap();
+  assert_eq!(reply_body(&t), b"\x00b");
+  let t = body(
+    source(DataSpecifier::EnvironmentVariable("PATH".to_string())),
+    None,
+  )
+  .unwrap();
+  assert!(!reply_body(&t).is_empty());
+
+  let dir = std::env::temp_dir().join(format!("hcm_v2_direct_{}", std::process::id()));
+  std::fs::create_dir_all(&dir).unwrap();
+  let file = dir.join("body");
+  std::fs::write(&file, b"from a file").unwrap();
+  let name = file.to_str().unwrap().to_string();
+  let t = body(source(DataSpecifier::Filename(name.clone())), None).unwrap();
+  assert_eq!(reply_body(&t), b"from a file");
+  let err = body(source(DataSpecifier::Filename(name.clone())), Some(4))
+    .err()
+    .unwrap();
+  assert!(
+    err.ends_with(&format!("file {name} size is 11 bytes; maximum is 4")),
+    "{err}"
+  );
+  std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn redirect_route(f: impl FnOnce(&mut RedirectAction)) -> RouteTable {
@@ -1514,8 +1661,139 @@ fn path_rewrite_policies_are_rejected() {
     .err()
     .unwrap()
   };
-  assert!(err(|a| a.path_rewrite = "/x".to_string()).contains("path_rewrite"));
-  assert!(err(|a| a.path_rewrite_policy = Some(Default::default())).contains("path_rewrite"));
+  assert!(err(|a| a.path_rewrite_policy = Some(Default::default())).contains("path_rewrite_policy"));
+  let only_one = "Specify only one of prefix_rewrite, regex_rewrite or path_rewrite_policy";
+  assert!(err(|a| {
+    a.path_rewrite = "/x".to_string();
+    a.prefix_rewrite = "/y".to_string();
+  })
+  .ends_with(only_one));
+  assert!(err(|a| {
+    a.prefix_rewrite = "/y".to_string();
+    a.regex_rewrite = Some(Default::default());
+  })
+  .ends_with(only_one));
+  assert!(err(|a| a.path_rewrite = "/%NOPE%".to_string())
+    .ends_with("Failed to create path rewrite formatter: Not supported field in StreamInfo: NOPE"));
+  assert!(err(|a| {
+    a.host_rewrite_specifier = Some(HostRewriteSpecifier::HostRewrite("%NOPE%".to_string()))
+  })
+  .ends_with("Failed to create host rewrite formatter: Not supported field in StreamInfo: NOPE"));
+}
+
+#[test]
+fn formatted_path_and_host_rewrites() {
+  let run = |f: fn(&mut RouteAction), path: &str| {
+    let mut proto = route(prefix("/api"), forward(f));
+    proto.name = "r1".to_string();
+    proto.request_headers_to_add = vec![add("x-added", "added")];
+    let t = one_route(proto);
+    let mut h = req("orig.com", path);
+    h.add(b"x-v", b"v2");
+    assert!(matches!(decide(&t, &mut h), Decision::Forward { .. }));
+    h
+  };
+  // The new path keeps the query and fragment, and sees headers the route added.
+  let h = run(
+    |a| a.path_rewrite = "/new/%REQ(x-v)%/%REQ(x-added)%/%ROUTE_NAME%".to_string(),
+    "/api/x?q=1#f",
+  );
+  assert_eq!(get(&h, ":path").as_deref(), Some("/new/v2/added/r1?q=1#f"));
+  assert_eq!(
+    get(&h, "x-envoy-original-path").as_deref(),
+    Some("/api/x?q=1#f")
+  );
+  let h = run(
+    |a| a.path_rewrite = "/p%REQ(x-missing)%".to_string(),
+    "/api/x#f?q",
+  );
+  assert_eq!(get(&h, ":path").as_deref(), Some("/p#f?q"));
+  // An empty result keeps the path.
+  let h = run(
+    |a| a.path_rewrite = "%REQ(x-missing)%".to_string(),
+    "/api/x",
+  );
+  assert_eq!(get(&h, ":path").as_deref(), Some("/api/x"));
+  assert_eq!(get(&h, "x-envoy-original-path"), None);
+
+  let h = run(
+    |a| {
+      a.host_rewrite_specifier = Some(HostRewriteSpecifier::HostRewrite(
+        "%REQ(x-v)%.example.com".to_string(),
+      ))
+    },
+    "/api",
+  );
+  assert_eq!(get(&h, ":authority").as_deref(), Some("v2.example.com"));
+  assert_eq!(
+    get(&h, "x-envoy-original-host").as_deref(),
+    Some("orig.com")
+  );
+  // Without omitting empty values, a missing header is `-`.
+  let h = run(
+    |a| {
+      a.host_rewrite_specifier = Some(HostRewriteSpecifier::HostRewrite(
+        "h-%REQ(x-missing)%".to_string(),
+      ))
+    },
+    "/api",
+  );
+  assert_eq!(get(&h, ":authority").as_deref(), Some("h--"));
+  let h = run(
+    |a| a.host_rewrite_specifier = Some(HostRewriteSpecifier::HostRewrite(String::new())),
+    "/api",
+  );
+  assert_eq!(get(&h, ":authority").as_deref(), Some("orig.com"));
+}
+
+#[test]
+fn formatted_redirect_paths() {
+  let t = redirect_route(|r| {
+    r.host_redirect = "new.com".to_string();
+    r.path_rewrite_specifier = Some(PathRewriteSpecifier::PathRewrite(
+      "/v/%REQ(x-v)%".to_string(),
+    ));
+  });
+  let mut h = req("a.com", "/old/x?q");
+  h.add(b"x-v", b"2");
+  assert_eq!(location(&t, &mut h), "http://new.com/v/2?q");
+  let t = redirect_route(|r| {
+    r.strip_query = true;
+    r.path_rewrite_specifier = Some(PathRewriteSpecifier::PathRewrite(
+      "/v?%REQ(x-v)%".to_string(),
+    ));
+  });
+  let mut h = req("a.com", "/old/x?q");
+  h.add(b"x-v", b"2");
+  assert_eq!(location(&t, &mut h), "http://a.com/v?2");
+  // An empty path keeps the request's.
+  let t = redirect_route(|r| {
+    r.path_rewrite_specifier = Some(PathRewriteSpecifier::PathRewrite(
+      "%REQ(x-missing)%".to_string(),
+    ));
+  });
+  assert_eq!(
+    location(&t, &mut req("a.com", "/old/x?q")),
+    "http://a.com/old/x?q"
+  );
+  let err = RouteTable::new(&config(vec![vhost(
+    "vh",
+    &["*"],
+    vec![route(
+      prefix("/"),
+      Action::Redirect(with(|r: &mut RedirectAction| {
+        r.path_rewrite_specifier = Some(PathRewriteSpecifier::PathRewrite("%NOPE%".to_string()))
+      })),
+    )],
+  )]))
+  .err()
+  .unwrap();
+  assert!(
+    err.ends_with(
+      "Failed to create path_rewrite formatter: Not supported field in StreamInfo: NOPE"
+    ),
+    "{err}"
+  );
 }
 
 #[test]

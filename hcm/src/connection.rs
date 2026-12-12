@@ -17,6 +17,7 @@ use crate::filter::HttpFilterFactory;
 use crate::filter_chain::{ChainOutput, FilterChain};
 use crate::format::StreamInfo;
 use crate::headers::HeaderMap;
+use crate::local_reply::LocalReplyConfig;
 use crate::path::{self, PathAction, PathSettings};
 use crate::request_headers::{self, DownstreamConnection, HeaderSettings};
 use crate::router::internal_redirect::RedirectState;
@@ -96,6 +97,7 @@ pub struct Settings {
   pub timeouts: TimeoutSettings,
   /// `upgrade_configs`.
   pub upgrades: Vec<UpgradeConfig>,
+  pub local_reply: Option<Arc<LocalReplyConfig>>,
 }
 
 impl Default for Settings {
@@ -112,6 +114,7 @@ impl Default for Settings {
       router: RouterSettings::default(),
       timeouts: TimeoutSettings::default(),
       upgrades: Vec::new(),
+      local_reply: None,
     }
   }
 }
@@ -840,7 +843,11 @@ impl Connection {
       events: Arc::downgrade(&self.events),
       stream_id: id,
       info: Info {
-        clock: Some(Arc::new(move || shared.env.now_millis())),
+        clock: Some(Arc::new({
+          let shared = shared.clone();
+          move || shared.env.now_millis()
+        })),
+        random: Some(Arc::new(move || shared.env.random())),
         start_ms: self.shared.env.now_millis(),
         remote: self.downstream.remote,
         direct_remote: self.downstream.direct_remote.or(self.downstream.remote),
@@ -850,6 +857,7 @@ impl Connection {
         attempt_count: None,
         cluster_not_found: false,
       },
+      local_reply_config: self.shared.settings.local_reply.clone(),
       ..Default::default()
     };
     if route {

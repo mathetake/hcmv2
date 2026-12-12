@@ -694,12 +694,15 @@ impl FilterChain {
       return Flow::Continue;
     }
 
-    let headers_only = self.is_grpc_request || reply.body.is_empty() || self.is_head_request;
     let grpc = self.is_grpc_request.then_some(self.is_head_request);
-    let state = &mut self.state;
-    let headers = local_reply_headers(&reply, grpc, |h| {
-      state.apply_route_response_headers(h, &reply.details)
-    });
+    let (headers, body) = local_reply_headers(
+      &reply,
+      grpc,
+      &mut self.state,
+      |state, h| state.apply_route_response_headers(h, &reply.details),
+      |state, h, code, body| state.rewrite_local_reply(h, code, body, &reply.details),
+    );
+    let headers_only = self.is_grpc_request || body.is_empty() || self.is_head_request;
     self.state.response_headers = Some(headers);
     self.state.response_trailers = None;
     self
@@ -712,7 +715,6 @@ impl FilterChain {
     if self.local_reply_sender.is_none() {
       self.local_reply_sender = Some(reply.filter_index);
     }
-    let body = reply.body;
     if direct {
       // Envoy's sendDirectLocalReply: the response was already being encoded, so the reply
       // bypasses the encoder filters.
@@ -805,50 +807,62 @@ impl FilterCallbacks for StreamCallbacks<'_> {
   }
 }
 
-/// The response headers of a local reply, as `Http::Utility::prepareLocalReply` builds them.
-/// `route` changes them as the stream's route says, before the sender's headers are added.
-/// `grpc` is set for a gRPC request, to whether it is a HEAD request: the reply is then a
-/// trailers-only gRPC response carrying the body as its message.
-pub fn local_reply_headers(
+/// The response headers and body of a local reply, as `Http::Utility::prepareLocalReply` builds
+/// them. `route` changes the headers as the stream's route says, before the sender's headers are
+/// added; `rewrite` then applies `local_reply_config`, giving the body's content type. `grpc` is
+/// set for a gRPC request, to whether it is a HEAD request: the reply is then a trailers-only gRPC
+/// response carrying the body as its message.
+pub fn local_reply_headers<S>(
   reply: &LocalReplyRequest,
   grpc: Option<bool>,
-  route: impl FnOnce(&mut HeaderMap),
-) -> HeaderMap {
+  state: &mut S,
+  route: impl FnOnce(&mut S, &mut HeaderMap),
+  rewrite: impl FnOnce(&mut S, &mut HeaderMap, &mut u32, &mut Vec<u8>) -> Vec<u8>,
+) -> (HeaderMap, Vec<u8>) {
   let mut h = HeaderMap::new();
   h.add(b":status", reply.status.to_string().as_bytes());
-  route(&mut h);
+  route(state, &mut h);
   for (k, v) in &reply.headers {
     h.add(k, v);
   }
+  let mut code = reply.status;
+  let mut body = reply.body.clone();
+  let content_type_before = h.get(b"content-type").map(<[u8]>::to_vec);
+  let content_type = rewrite(state, &mut h, &mut code, &mut body);
+  let custom_content_type = h.get(b"content-type") != content_type_before.as_deref();
   if let Some(is_head) = grpc {
     h.set_in_place(b":status", b"200");
     h.set_in_place(b"content-type", b"application/grpc");
     if h.get(b"grpc-status").is_none_or(<[u8]>::is_empty) {
       let status = reply
         .grpc_status
-        .unwrap_or_else(|| http_to_grpc_status(reply.status));
+        .unwrap_or_else(|| http_to_grpc_status(code));
       h.set_in_place(b"grpc-status", status.to_string().as_bytes());
     }
-    if !reply.body.is_empty() && !is_head {
-      h.set_in_place(b"grpc-message", &percent_encode(&reply.body));
+    if !body.is_empty() && !is_head {
+      let mut message = &body[..];
+      if content_type == b"application/json" && message.ends_with(b"\n") {
+        message = &message[.. message.len() - 1];
+      }
+      h.set_in_place(b"grpc-message", &percent_encode(message));
     }
     h.remove(b"content-length");
-    return h;
+    return (h, body);
   }
-  if reply.body.is_empty() {
+  if body.is_empty() {
     h.remove(b"content-length");
     h.remove(b"content-type");
   } else {
-    h.set_in_place(b"content-length", reply.body.len().to_string().as_bytes());
-    if !h.contains(b"content-type") {
-      h.add(b"content-type", b"text/plain");
+    h.set_in_place(b"content-length", body.len().to_string().as_bytes());
+    if !h.contains(b"content-type") || (body != reply.body && !custom_content_type) {
+      h.set_in_place(b"content-type", &content_type);
     }
   }
-  h
+  (h, body)
 }
 
 /// `Grpc::Utility::httpToGrpcStatus`.
-fn http_to_grpc_status(status: u32) -> u32 {
+pub(crate) fn http_to_grpc_status(status: u32) -> u32 {
   match status {
     400 => 13,
     401 => 16,
@@ -2054,6 +2068,17 @@ mod tests {
     assert!(c.is_reset());
   }
 
+  /// `local_reply_headers` without `local_reply_config`.
+  fn prepare(
+    reply: &LocalReplyRequest,
+    grpc: Option<bool>,
+    route: impl FnOnce(&mut HeaderMap),
+  ) -> HeaderMap {
+    let rewrite =
+      |_: &mut (), _: &mut HeaderMap, _: &mut u32, _: &mut Vec<u8>| b"text/plain".to_vec();
+    local_reply_headers(reply, grpc, &mut (), |_, h| route(h), rewrite).0
+  }
+
   #[test]
   fn local_reply_headers_follow_prepare_local_reply() {
     let mut reply = LocalReplyRequest {
@@ -2067,11 +2092,11 @@ mod tests {
       details: String::new(),
       grpc_status: None,
     };
-    let h = local_reply_headers(&reply, None, |_| {});
+    let h = prepare(&reply, None, |_| {});
     assert_eq!(h.get(b"content-length"), Some(&b"2"[..]));
     assert_eq!(h.get(b"content-type"), Some(&b"application/json"[..]));
     reply.body.clear();
-    let h = local_reply_headers(&reply, None, |_| {});
+    let h = prepare(&reply, None, |_| {});
     assert!(!h.contains(b"content-length"));
     assert!(!h.contains(b"content-type"));
   }
@@ -2102,7 +2127,7 @@ mod tests {
   fn grpc_local_reply_headers_follow_prepare_local_reply() {
     let mut reply = grpc_reply(503, b"no healthy upstream");
     reply.headers = vec![(b"content-type".to_vec(), b"text/html".to_vec())];
-    let h = local_reply_headers(&reply, Some(false), |h| {
+    let h = prepare(&reply, Some(false), |h| {
       h.add(b"x-route", b"1");
       h.add(b"content-length", b"7");
     });
@@ -2120,27 +2145,88 @@ mod tests {
   }
 
   #[test]
+  fn local_reply_headers_after_a_rewrite() {
+    let run = |reply: &LocalReplyRequest,
+               grpc,
+               new_code,
+               new_body: &[u8],
+               header: Option<&[u8]>,
+               content_type: &[u8]| {
+      let rewrite = |_: &mut (), h: &mut HeaderMap, code: &mut u32, body: &mut Vec<u8>| {
+        *code = new_code;
+        h.set_in_place(b":status", new_code.to_string().as_bytes());
+        *body = new_body.to_vec();
+        if let Some(v) = header {
+          h.set_in_place(b"content-type", v);
+        }
+        content_type.to_vec()
+      };
+      local_reply_headers(reply, grpc, &mut (), |_, _| {}, rewrite)
+    };
+    let mut reply = grpc_reply(404, b"");
+    reply.headers = vec![(b"content-type".to_vec(), b"text/html".to_vec())];
+    // A changed body takes the format's content type.
+    let (h, body) = run(&reply, None, 410, b"{}\n", None, b"application/json");
+    assert_eq!(body, b"{}\n");
+    assert_eq!(h.get(b":status"), Some(&b"410"[..]));
+    assert_eq!(h.get(b"content-length"), Some(&b"3"[..]));
+    assert_eq!(h.get(b"content-type"), Some(&b"application/json"[..]));
+    // Unless the mapper set one.
+    let (h, _) = run(&reply, None, 404, b"x", Some(b"text/custom"), b"text/plain");
+    assert_eq!(h.get(b"content-type"), Some(&b"text/custom"[..]));
+    // An unchanged body keeps the sender's.
+    let mut same = grpc_reply(404, b"x");
+    same.headers = reply.headers.clone();
+    let (h, _) = run(&same, None, 404, b"x", None, b"application/json");
+    assert_eq!(h.get(b"content-type"), Some(&b"text/html"[..]));
+    // An emptied body has neither.
+    let (h, body) = run(&same, None, 404, b"", None, b"text/plain");
+    assert!(body.is_empty());
+    assert!(!h.contains(b"content-type") && !h.contains(b"content-length"));
+    // gRPC: the status follows the new code, and JSON loses its trailing newline.
+    let (h, _) = run(
+      &grpc_reply(404, b""),
+      Some(false),
+      503,
+      b"{\"a\":1}\n",
+      None,
+      b"application/json",
+    );
+    assert_eq!(h.get(b"grpc-status"), Some(&b"14"[..]));
+    assert_eq!(h.get(b"grpc-message"), Some(&b"{\"a\":1}"[..]));
+    let (h, _) = run(
+      &grpc_reply(404, b""),
+      Some(false),
+      404,
+      b"text\n",
+      None,
+      b"text/plain",
+    );
+    assert_eq!(h.get(b"grpc-message"), Some(&b"text%0A"[..]));
+  }
+
+  #[test]
   fn grpc_local_reply_status_sources() {
     let mut reply = grpc_reply(504, b"");
     reply.grpc_status = Some(4);
-    let h = local_reply_headers(&reply, Some(false), |_| {});
+    let h = prepare(&reply, Some(false), |_| {});
     assert_eq!(h.get(b"grpc-status"), Some(&b"4"[..]));
     assert!(!h.contains(b"grpc-message"));
     // A grpc-status the sender or the route set is kept; an empty one is not.
     reply.headers = vec![(b"grpc-status".to_vec(), b"9".to_vec())];
-    let h = local_reply_headers(&reply, Some(false), |_| {});
+    let h = prepare(&reply, Some(false), |_| {});
     assert_eq!(h.get(b"grpc-status"), Some(&b"9"[..]));
     reply.headers = vec![(b"grpc-status".to_vec(), b"".to_vec())];
-    let h = local_reply_headers(&reply, Some(false), |_| {});
+    let h = prepare(&reply, Some(false), |_| {});
     assert_eq!(h.get(b"grpc-status"), Some(&b"4"[..]));
     reply.headers.clear();
-    let h = local_reply_headers(&reply, Some(false), |h| h.add(b"grpc-status", b"3"));
+    let h = prepare(&reply, Some(false), |h| h.add(b"grpc-status", b"3"));
     assert_eq!(h.get(b"grpc-status"), Some(&b"3"[..]));
   }
 
   #[test]
   fn grpc_local_reply_to_a_head_request_has_no_message() {
-    let h = local_reply_headers(&grpc_reply(404, b"gone"), Some(true), |_| {});
+    let h = prepare(&grpc_reply(404, b"gone"), Some(true), |_| {});
     assert_eq!(h.get(b"grpc-status"), Some(&b"12"[..]));
     assert!(!h.contains(b"grpc-message"));
   }

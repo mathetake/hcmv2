@@ -404,6 +404,49 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     (
+      "formatted_path_and_host_rewrites",
+      vec![req(
+        "/f/rewrite/x?q=1",
+        "Host: formats.example.com\r\nx-in: input\r\n",
+      )],
+    ),
+    (
+      "formatted_rewrites_of_missing_values",
+      vec![req("/f/host-missing?q", "Host: formats.example.com\r\n")],
+    ),
+    (
+      "formatted_redirect_path",
+      vec![req(
+        "/f/redirect?q=1",
+        "Host: formats.example.com\r\nx-in: input\r\n",
+      )],
+    ),
+    (
+      "direct_response_body_text_format",
+      vec![req(
+        "/f/body-text",
+        "Host: formats.example.com\r\nx-in: input\r\n",
+      )],
+    ),
+    (
+      "direct_response_body_json_format",
+      vec![req(
+        "/f/body-json",
+        "Host: formats.example.com\r\nx-in: input\r\n",
+      )],
+    ),
+    (
+      "direct_response_body_format_without_a_body",
+      vec![req("/f/body-empty", "Host: formats.example.com\r\n")],
+    ),
+    (
+      "direct_response_body_format_grpc",
+      vec![Step::new(
+        b"POST /f/body-json HTTP/1.1\r\nHost: formats.example.com\r\nContent-Type: \
+          application/grpc\r\nContent-Length: 0\r\n\r\n",
+      )],
+    ),
+    (
       "formatted_headers_of_a_local_reply",
       vec![req(
         "/f/missing",
@@ -1323,21 +1366,26 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
   let backend = Backend::start();
   let mut failures = Vec::new();
   let mut logs = Vec::new();
-  for (common, cases) in [("", cases())]
+  for (additions, cases) in [(Additions::default(), cases())]
     .into_iter()
     .chain(connection_setting_cases())
+    .chain(local_reply_cases())
   {
+    // `COMPAT_CASE` runs one case, or with a trailing `*`, the cases it prefixes.
     let only = std::env::var("COMPAT_CASE").ok();
-    if only
-      .as_deref()
-      .is_some_and(|o| cases.iter().all(|(name, _)| *name != o))
-    {
+    let selected = |name: &str| {
+      only.as_deref().is_none_or(|o| match o.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == o,
+      })
+    };
+    if !cases.iter().any(|(name, _)| selected(name)) {
       continue;
     }
-    let envoy = Envoy::start_with(&envoy_bin, &modules, backend.port, common);
+    let envoy = Envoy::start_with(&envoy_bin, &modules, backend.port, additions);
     let before = failures.len();
     for (name, steps) in cases {
-      if only.as_deref().is_some_and(|o| o != name) {
+      if !selected(name) {
         continue;
       }
       let mut v1 = observe(&envoy, &backend, Hcm::V1, &steps);
@@ -1394,10 +1442,14 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
 
 /// Cases that need connection-wide settings of their own, each group run with its
 /// `common_http_protocol_options` entries added.
-fn connection_setting_cases() -> Vec<(&'static str, Vec<Case>)> {
+fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let common = |common| Additions {
+    common,
+    ..Additions::default()
+  };
   vec![
     (
-      ", max_requests_per_connection: 2, headers_with_underscores_action: DROP_HEADER",
+      common(", max_requests_per_connection: 2, headers_with_underscores_action: DROP_HEADER"),
       vec![
         (
           "max_requests_per_connection",
@@ -1421,7 +1473,7 @@ fn connection_setting_cases() -> Vec<(&'static str, Vec<Case>)> {
       ],
     ),
     (
-      ", headers_with_underscores_action: REJECT_REQUEST",
+      common(", headers_with_underscores_action: REJECT_REQUEST"),
       vec![(
         "headers_with_underscores_rejected",
         vec![req("/", "Host: example.com\r\nx_under: 1\r\n")],
@@ -1444,4 +1496,181 @@ fn hcm_v2_with_filters_needs_load_globally() {
     log.contains("load the HCM v2 module with load_globally: true"),
     "{log}"
   );
+}
+
+const LOCAL_REPLY_MAPPERS: &str = r#"local_reply_config:
+  body_format:
+    text_format: "%LOCAL_REPLY_BODY% (%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%)\n"
+  mappers:
+  - filter:
+      and_filter:
+        filters:
+        - header_filter: {header: {name: x-lr, string_match: {exact: status}}}
+        - status_code_filter: {comparison: {op: EQ, value: {default_value: 404, runtime_key: lr.status}}}
+    status_code: 410
+    body: {inline_string: gone}
+    headers_to_add:
+    - header: {key: x-lr-mapped, value: "%RESPONSE_CODE%|%RESPONSE_CODE_DETAILS%|%RESP(:status)%|%REQ(x-lr)%"}
+  - filter: {header_filter: {header: {name: x-lr, string_match: {exact: json}}}}
+    body_format_override:
+      json_format:
+        code: "%RESPONSE_CODE%"
+        body: "%LOCAL_REPLY_BODY%"
+        details: "%RESPONSE_CODE_DETAILS%"
+        route: "%ROUTE_NAME%"
+        path: "%REQ(:path)%"
+        missing: "%REQ(x-missing)%"
+        one: 1
+        half: 0.5
+        mixed: "x=%RESPONSE_CODE%%REQ(x-missing)%"
+        nested: {list: ["%PROTOCOL%", null, true, "%REQ(x-missing)%"], status: "%RESP(:status)%"}
+  - filter: {header_filter: {header: {name: x-lr, string_match: {exact: json-omit}}}}
+    body_format_override:
+      json_format:
+        code: "%RESPONSE_CODE%"
+        missing: "%REQ(x-missing)%"
+        gone: {a: "%REQ(x-missing)%"}
+        list: ["%REQ(x-missing)%", "%REQ(x-lr)%"]
+      omit_empty_values: true
+      content_type: application/problem+json
+  - filter: {header_filter: {header: {name: x-lr, string_match: {exact: custom-ct}}}}
+    body: {inline_string: custom}
+    headers_to_add:
+    - header: {key: content-type, value: text/custom}
+  - filter: {header_filter: {header: {name: x-lr, string_match: {exact: text-source}}}}
+    body_format_override:
+      text_format_source: {inline_string: "src %RESPONSE_CODE% %REQ(x-missing)%"}
+      omit_empty_values: true
+  - filter:
+      and_filter:
+        filters:
+        - header_filter: {header: {name: x-lr, string_match: {exact: filters}}}
+        - not_health_check_filter: {}
+        - duration_filter: {comparison: {op: GE, value: {default_value: 0}}}
+        - runtime_filter: {runtime_key: lr.sampled, percent_sampled: {numerator: 100}}
+        - grpc_status_filter: {statuses: [UNAVAILABLE, UNIMPLEMENTED]}
+        - log_type_filter: {types: [NotSet]}
+        - status_code_filter: {comparison: {op: NE, value: {default_value: 200}}}
+    body: {inline_string: all filters matched}
+  - filter:
+      and_filter:
+        filters:
+        - header_filter: {header: {name: x-lr, string_match: {exact: excluded}}}
+        - grpc_status_filter: {statuses: [UNAVAILABLE], exclude: true}
+        - log_type_filter: {types: [NotSet], exclude: true}
+    body: {inline_string: never}
+  - filter:
+      or_filter:
+        filters:
+        - traceable_filter: {}
+        - runtime_filter: {runtime_key: lr.never, percent_sampled: {numerator: 0}}
+        - and_filter:
+            filters:
+            - header_filter: {header: {name: x-lr, string_match: {prefix: or}}}
+            - status_code_filter: {comparison: {op: LE, value: {default_value: 499}}}
+    body: {inline_string: or matched}
+    status_code: 200"#;
+
+const LOCAL_REPLY_JSON: &str = r#"local_reply_config:
+  body_format:
+    json_format:
+      status: "%RESPONSE_CODE%"
+      message: "%LOCAL_REPLY_BODY%"
+      details: "%RESPONSE_CODE_DETAILS%"
+      request: {path: "%REQ(:path)%", id: "%REQ(x-missing)%"}"#;
+
+/// Cases of `local_reply_config`, which changes every local reply of the HCMs it is in.
+fn local_reply_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let lr =
+    |path: &str, host: &str, x_lr: &str| req(path, &format!("Host: {host}\r\nx-lr: {x_lr}\r\n"));
+  let noroute = "noroute.example.com";
+  let grpc_noroute = |x_lr: &str| {
+    Step::new(
+      format!(
+        "POST /x HTTP/1.1\r\nHost: noroute.example.com\r\nx-lr: {x_lr}\r\nContent-Type: \
+         application/grpc\r\nContent-Length: 0\r\n\r\n"
+      )
+      .as_bytes(),
+    )
+  };
+  let head = |x_lr: &str| {
+    Step::new(
+      format!("HEAD /x HTTP/1.1\r\nHost: noroute.example.com\r\nx-lr: {x_lr}\r\n\r\n").as_bytes(),
+    )
+  };
+  let bad_request = || Step::new(b"GET / HTTP/1.1\r\nHost: example.com\r\nbad header\r\n\r\n");
+  vec![
+    (
+      Additions {
+        hcm: LOCAL_REPLY_MAPPERS,
+        ..Additions::default()
+      },
+      vec![
+        (
+          "local_reply_default_format",
+          vec![lr("/x", noroute, "none")],
+        ),
+        (
+          "local_reply_status_mapped",
+          vec![lr("/x", noroute, "status")],
+        ),
+        (
+          "local_reply_status_not_mapped",
+          vec![lr("/", "other.example.com", "status")],
+        ),
+        ("local_reply_json", vec![lr("/x?a=1", noroute, "json")]),
+        (
+          "local_reply_json_of_a_direct_response",
+          vec![lr("/", "other.example.com", "json")],
+        ),
+        (
+          "local_reply_json_omit_empty",
+          vec![lr("/x", noroute, "json-omit")],
+        ),
+        (
+          "local_reply_custom_content_type",
+          vec![lr("/x", noroute, "custom-ct")],
+        ),
+        (
+          "local_reply_text_format_source",
+          vec![lr("/x", noroute, "text-source")],
+        ),
+        ("local_reply_filters", vec![lr("/x", noroute, "filters")]),
+        (
+          "local_reply_filters_of_a_missing_cluster",
+          vec![lr("/f/missing", "formats.example.com", "filters")],
+        ),
+        (
+          "local_reply_filters_of_a_direct_response",
+          vec![lr("/", "other.example.com", "filters")],
+        ),
+        ("local_reply_excluded", vec![lr("/x", noroute, "excluded")]),
+        ("local_reply_or", vec![lr("/x", noroute, "or")]),
+        ("local_reply_grpc_json", vec![grpc_noroute("json")]),
+        ("local_reply_grpc_status", vec![grpc_noroute("status")]),
+        ("local_reply_head_json", vec![head("json")]),
+        ("local_reply_bad_request", vec![bad_request()]),
+        (
+          "local_reply_filter_reply",
+          vec![req("/", "Host: example.com\r\nx-deny: 1\r\nx-lr: json\r\n")],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        hcm: LOCAL_REPLY_JSON,
+        ..Additions::default()
+      },
+      vec![
+        ("local_reply_body_json", vec![lr("/x", noroute, "")]),
+        (
+          "local_reply_body_json_of_a_direct_response",
+          vec![lr("/", "other.example.com", "")],
+        ),
+        ("local_reply_body_json_grpc", vec![grpc_noroute("")]),
+        ("local_reply_body_json_head", vec![head("")]),
+        ("local_reply_body_json_bad_request", vec![bad_request()]),
+      ],
+    ),
+  ]
 }
