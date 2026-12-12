@@ -147,6 +147,8 @@ enum Clusters {
 
 struct WeightedCluster {
   name: String,
+  /// The request header that names the cluster in place of `name`; only its first value counts.
+  header: Option<Vec<u8>>,
   weight: u64,
   host_rewrite: Option<String>,
   request_mutations: HeaderMutations,
@@ -528,7 +530,11 @@ impl RouteTable {
             end += c.weight;
             value < end
           })?;
-          (Some(i), Some(clusters[i].name.clone()))
+          let name = match &clusters[i].header {
+            Some(h) => String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned(),
+            None => clusters[i].name.clone(),
+          };
+          (Some(i), Some(name))
         },
       },
       _ => (None, None),
@@ -1376,11 +1382,19 @@ impl Forward {
       Some(ClusterSpecifier::WeightedClusters(w)) => {
         let mut clusters = Vec::new();
         for c in &w.clusters {
-          if !c.cluster_header.is_empty() {
-            return Err("weighted cluster_header is not supported yet".to_string());
+          match (c.name.is_empty(), c.cluster_header.is_empty()) {
+            (true, true) => {
+              return Err("At least one of name or cluster_header need to be specified".to_string())
+            },
+            (false, false) => {
+              return Err("Only one of name or cluster_header can be specified".to_string())
+            },
+            _ => {},
           }
           clusters.push(WeightedCluster {
             name: c.name.clone(),
+            header: (!c.cluster_header.is_empty())
+              .then(|| c.cluster_header.to_ascii_lowercase().into_bytes()),
             weight: c.weight.as_ref().map_or(0, |w| u64::from(w.value)),
             host_rewrite: match &c.host_rewrite_specifier {
               Some(cluster_weight::HostRewriteSpecifier::HostRewriteLiteral(h)) => Some(h.clone()),

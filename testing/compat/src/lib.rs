@@ -619,6 +619,11 @@ const ROUTE_CONFIG: &str = r#"route_config:
       response_headers_to_add:
       - header: {key: x-route-resp, value: "%RESP(x-backend)%-%REQ(x-present)%"}
       response_headers_to_remove: [x-backend]
+    - match: {prefix: "/weighted-header"}
+      route:
+        weighted_clusters:
+          clusters:
+          - {cluster_header: x-cluster, weight: 1}
     - match: {prefix: "/weighted"}
       route:
         weighted_clusters:

@@ -388,6 +388,24 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     ("weighted_clusters", vec![req("/weighted", host)]),
+    (
+      "weighted_cluster_header",
+      vec![req(
+        "/weighted-header",
+        "Host: example.com\r\nx-cluster: backend\r\n",
+      )],
+    ),
+    (
+      "weighted_cluster_header_absent",
+      vec![req("/weighted-header", host)],
+    ),
+    (
+      "weighted_cluster_header_unknown",
+      vec![req(
+        "/weighted-header",
+        "Host: example.com\r\nx-cluster: nope\r\n",
+      )],
+    ),
   ]
 }
 

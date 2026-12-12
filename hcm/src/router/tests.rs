@@ -357,6 +357,25 @@ fn route_config_errors() {
     })
   ))
   .contains("both prefix_rewrite and regex_rewrite"));
+  let weighted = |name: &str, header: &str| {
+    forward(|a| {
+      a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(with(
+        |w: &mut WeightedClusterProto| {
+          w.clusters = vec![with(|c: &mut ClusterWeight| {
+            c.name = name.to_string();
+            c.cluster_header = header.to_string();
+            c.weight = Some(with(|v: &mut UInt32Value| v.value = 1));
+          })];
+        },
+      )));
+    })
+  };
+  assert!(
+    err(route(prefix("/"), weighted("", ""))).contains("At least one of name or cluster_header")
+  );
+  assert!(
+    err(route(prefix("/"), weighted("c", "x-c"))).contains("Only one of name or cluster_header")
+  );
   assert!(err(route(
     PathSpecifier::SafeRegex(with(|r: &mut RegexMatcher| r.regex = "/.*".to_string())),
     forward(|a| a.prefix_rewrite = "/x".to_string())
@@ -1222,6 +1241,33 @@ fn host_and_path_rewrites() {
     None,
     "an empty result is no rewrite"
   );
+}
+
+#[test]
+fn a_weighted_cluster_can_name_its_cluster_with_a_header() {
+  let cluster = |name: &str, header: &str, weight: u32| {
+    with(|c: &mut ClusterWeight| {
+      c.name = name.to_string();
+      c.cluster_header = header.to_string();
+      c.weight = Some(with(|v: &mut UInt32Value| v.value = weight));
+    })
+  };
+  let t = one_route(route(
+    prefix("/"),
+    Action::Route(with(|a: &mut RouteAction| {
+      a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(with(
+        |w: &mut WeightedClusterProto| {
+          w.clusters = vec![cluster("", "X-Cluster", 1), cluster("named", "", 1)];
+        },
+      )));
+    })),
+  ));
+  let mut h = req("a", "/");
+  h.add(b"x-cluster", b"first");
+  h.add(b"x-cluster", b"second");
+  assert_eq!(t.route(&h, 0).unwrap().cluster(), Some("first"));
+  assert_eq!(t.route(&h, 1).unwrap().cluster(), Some("named"));
+  assert_eq!(t.route(&req("a", "/"), 0).unwrap().cluster(), Some(""));
 }
 
 #[test]
