@@ -16,8 +16,9 @@
 //! stream (`recreate`), in the `request` or `response` headers
 //! or when the stream `complete`s, and does nothing more once the stream is reset.
 //! With `x-upstream-info` it records the upstream hosts, the downstream peer and the route's
-//! cluster hosts. See [`Recorder::metadata`] for the metadata, rerouting and upstream host
-//! headers.
+//! cluster hosts. With `x-stats: n` it updates the metrics it defines, see
+//! [`Recorder::update_metrics`]. See [`Recorder::metadata`] for the metadata, rerouting and
+//! upstream host headers.
 //!
 //! The compatibility tests run it in both HCMs, so the same logic is exported under both symbol
 //! namespaces by [`export_recorder!`]: `hcm_v2_recorder_v1` uses Envoy's `envoy_dynamic_module_*`
@@ -189,7 +190,23 @@ pub struct Callbacks {
     unsafe extern "C" fn(*mut c_void, u32, *mut usize, *mut usize, *mut usize) -> bool,
   pub get_worker_index: unsafe extern "C" fn(*mut c_void) -> u32,
   pub recreate_stream: unsafe extern "C" fn(*mut c_void, *mut Header, usize) -> bool,
+  pub define_counter: DefineMetricFn,
+  pub define_gauge: DefineMetricFn,
+  pub define_histogram: DefineMetricFn,
+  pub increment_counter: UpdateMetricFn,
+  pub increment_gauge: UpdateMetricFn,
+  pub decrement_gauge: UpdateMetricFn,
+  pub set_gauge: UpdateMetricFn,
+  pub record_histogram_value: UpdateMetricFn,
 }
+
+/// Defines a metric of a filter config: its name and labels, and where its ID goes.
+pub type DefineMetricFn =
+  unsafe extern "C" fn(*mut c_void, Buffer, *mut Buffer, usize, *mut usize) -> u32;
+/// Updates a filter's metric by its ID, with label values.
+pub type UpdateMetricFn = unsafe extern "C" fn(*mut c_void, usize, *mut Buffer, usize, u64) -> u32;
+
+const METRICS_SUCCESS: u32 = 0;
 
 const METADATA_DYNAMIC: u32 = 0;
 const METADATA_ROUTE: u32 = 1;
@@ -383,6 +400,17 @@ fn shown(body: &Option<Vec<u8>>) -> String {
 pub struct Config {
   name: String,
   trace_path: String,
+  metrics: Metrics,
+}
+
+/// The IDs of the recorder's metrics `recorder.<name>.streams`, `recorder.<name>.active` and
+/// `recorder.<name>.sizes`, and of the gauge `recorder_set.<name>`, if defining them succeeded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Metrics {
+  streams: Option<usize>,
+  active: Option<usize>,
+  sizes: Option<usize>,
+  set: Option<usize>,
 }
 
 pub struct Recorder {
@@ -400,12 +428,39 @@ pub struct Recorder {
   respond: Vec<u8>,
   /// The request has `x-upstream-info`.
   upstream_info: bool,
+  metrics: Metrics,
 }
 
-pub fn config_new(name: &[u8], config: &[u8]) -> *mut c_void {
+/// # Safety
+/// `envoy` is the Envoy pointer of the filter config, valid for `cb`.
+pub unsafe fn config_new(
+  cb: &Callbacks,
+  envoy: *mut c_void,
+  name: &[u8],
+  config: &[u8],
+) -> *mut c_void {
+  let name = String::from_utf8_lossy(name).into_owned();
+  let define = |f: DefineMetricFn, metric: String| {
+    let mut id = 0;
+    let result = f(
+      envoy,
+      Buffer::of(metric.as_bytes()),
+      std::ptr::null_mut(),
+      0,
+      &mut id,
+    );
+    (result == METRICS_SUCCESS).then_some(id)
+  };
+  let metrics = Metrics {
+    streams: define(cb.define_counter, format!("recorder.{name}.streams")),
+    active: define(cb.define_gauge, format!("recorder.{name}.active")),
+    sizes: define(cb.define_histogram, format!("recorder.{name}.sizes")),
+    set: define(cb.define_gauge, format!("recorder_set.{name}")),
+  };
   Box::into_raw(Box::new(Config {
-    name: String::from_utf8_lossy(name).into_owned(),
+    name,
     trace_path: String::from_utf8_lossy(config).into_owned(),
+    metrics,
   })) as *mut c_void
 }
 
@@ -444,6 +499,7 @@ pub unsafe fn filter_new(config: *mut c_void) -> *mut c_void {
     timing: false,
     respond: Vec::new(),
     upstream_info: false,
+    metrics: config.metrics,
   })) as *mut c_void
 }
 
@@ -520,6 +576,9 @@ impl Recorder {
     }
     self.upstream_info = request_header(cb, envoy, b"x-upstream-info").is_some();
     self.record_upstream_info(cb, envoy, "request");
+    if let Some(n) = request_header(cb, envoy, b"x-stats") {
+      self.update_metrics(cb, envoy, &n);
+    }
     if self.control(cb, envoy, b"request") {
       return STOP_ITERATION;
     }
@@ -850,6 +909,35 @@ impl Recorder {
       }
     }
     false
+  }
+
+  /// Adds `n` to the counter and the gauge, records `n` in the histogram, sets the other gauge to
+  /// `n` and updates a metric that is not defined, and records the results, or `-` for a metric
+  /// that could not be defined.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  pub unsafe fn update_metrics(&mut self, cb: &Callbacks, envoy: *mut c_void, n: &[u8]) {
+    let n: u64 = std::str::from_utf8(n)
+      .ok()
+      .and_then(|n| n.parse().ok())
+      .unwrap_or(1);
+    let m = self.metrics;
+    let none = std::ptr::null_mut();
+    let update = |f: UpdateMetricFn, id: Option<usize>, value: u64| {
+      id.map_or("-".to_string(), |id| {
+        f(envoy, id, none, 0, value).to_string()
+      })
+    };
+    let results = [
+      update(cb.increment_counter, m.streams, n),
+      update(cb.increment_gauge, m.active, 2 * n),
+      update(cb.decrement_gauge, m.active, n),
+      update(cb.record_histogram_value, m.sizes, n),
+      update(cb.set_gauge, m.set, n),
+      update(cb.increment_counter, Some(99), 1),
+    ];
+    self.events.push(format!("stats [{}]", results.join(", ")));
   }
 
   /// Records the upstream hosts and connections, the downstream peer with its port masked, the
@@ -1305,6 +1393,70 @@ macro_rules! export_recorder {
         fn get_worker_index(envoy: *mut c_void) -> u32;
         #[link_name = concat!($prefix, "callback_http_filter_recreate_stream")]
         fn recreate_stream(envoy: *mut c_void, headers: *mut Header, headers_size: usize) -> bool;
+        #[link_name = concat!($prefix, "callback_http_filter_config_define_counter")]
+        fn define_counter(
+          envoy: *mut c_void,
+          name: Buffer,
+          labels: *mut Buffer,
+          labels_size: usize,
+          id: *mut usize,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_config_define_gauge")]
+        fn define_gauge(
+          envoy: *mut c_void,
+          name: Buffer,
+          labels: *mut Buffer,
+          labels_size: usize,
+          id: *mut usize,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_config_define_histogram")]
+        fn define_histogram(
+          envoy: *mut c_void,
+          name: Buffer,
+          labels: *mut Buffer,
+          labels_size: usize,
+          id: *mut usize,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_increment_counter")]
+        fn increment_counter(
+          envoy: *mut c_void,
+          id: usize,
+          labels: *mut Buffer,
+          labels_size: usize,
+          value: u64,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_increment_gauge")]
+        fn increment_gauge(
+          envoy: *mut c_void,
+          id: usize,
+          labels: *mut Buffer,
+          labels_size: usize,
+          value: u64,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_decrement_gauge")]
+        fn decrement_gauge(
+          envoy: *mut c_void,
+          id: usize,
+          labels: *mut Buffer,
+          labels_size: usize,
+          value: u64,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_set_gauge")]
+        fn set_gauge(
+          envoy: *mut c_void,
+          id: usize,
+          labels: *mut Buffer,
+          labels_size: usize,
+          value: u64,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_record_histogram_value")]
+        fn record_histogram_value(
+          envoy: *mut c_void,
+          id: usize,
+          labels: *mut Buffer,
+          labels_size: usize,
+          value: u64,
+        ) -> u32;
         #[link_name = concat!($prefix, "callback_http_send_response")]
         fn send_response(
           envoy: *mut c_void,
@@ -1378,6 +1530,14 @@ macro_rules! export_recorder {
         get_cluster_host_count,
         get_worker_index,
         recreate_stream,
+        define_counter,
+        define_gauge,
+        define_histogram,
+        increment_counter,
+        increment_gauge,
+        decrement_gauge,
+        set_gauge,
+        record_histogram_value,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -1387,11 +1547,11 @@ macro_rules! export_recorder {
 
       #[export_name = concat!($prefix, "on_http_filter_config_new")]
       pub unsafe extern "C" fn config_new(
-        _envoy: *mut c_void,
+        envoy: *mut c_void,
         name: Buffer,
         config: Buffer,
       ) -> *mut c_void {
-        $crate::config_new(name.bytes(), config.bytes())
+        $crate::config_new(&CALLBACKS, envoy, name.bytes(), config.bytes())
       }
 
       #[export_name = concat!($prefix, "on_http_filter_per_route_config_new")]
@@ -1567,6 +1727,8 @@ mod tests {
     (b"x-upstream-info", b""),
   ];
   const RECREATE: [(&[u8], &[u8]); 1] = [(b"x-control", b"request:recreate,response:recreate")];
+  const STATS: [(&[u8], &[u8]); 1] = [(b"x-stats", b"3")];
+  const STATS_BOGUS: [(&[u8], &[u8]); 1] = [(b"x-stats", b"many")];
   const CONTROL_NOW: [(&[u8], &[u8]); 1] = [(
     b"x-control",
     b"request:go-away-now,request:drain,complete:go-away",
@@ -1605,6 +1767,8 @@ mod tests {
       18 => &CONTROL,
       19 => &CONTROL_NOW,
       20 | 21 => &RECREATE,
+      22 => &STATS,
+      23 => &STATS_BOGUS,
       _ => &DENY,
     }
   }
@@ -1831,6 +1995,14 @@ mod tests {
     get_cluster_host_count,
     get_worker_index,
     recreate_stream,
+    define_counter,
+    define_gauge,
+    define_histogram,
+    increment_counter,
+    increment_gauge,
+    decrement_gauge,
+    set_gauge,
+    record_histogram_value,
   };
 
   /// Each key's value and life span.
@@ -2020,6 +2192,113 @@ mod tests {
 
   unsafe extern "C" fn get_worker_index(_: *mut c_void) -> u32 {
     4
+  }
+
+  /// Defines metrics with IDs counting from 0 per call, except names ending in `fail`.
+  unsafe extern "C" fn define_metric(
+    _: *mut c_void,
+    name: Buffer,
+    _: *mut Buffer,
+    _: usize,
+    id: *mut usize,
+  ) -> u32 {
+    let name = String::from_utf8_lossy(name.bytes()).into_owned();
+    call(format!("define {name}"));
+    if name.ends_with("fail") {
+      return 3;
+    }
+    *id = CALLS.with(|c| c.borrow().len());
+    METRICS_SUCCESS
+  }
+
+  unsafe extern "C" fn define_counter(
+    e: *mut c_void,
+    n: Buffer,
+    l: *mut Buffer,
+    s: usize,
+    id: *mut usize,
+  ) -> u32 {
+    define_metric(e, n, l, s, id)
+  }
+
+  unsafe extern "C" fn define_gauge(
+    e: *mut c_void,
+    n: Buffer,
+    l: *mut Buffer,
+    s: usize,
+    id: *mut usize,
+  ) -> u32 {
+    define_metric(e, n, l, s, id)
+  }
+
+  unsafe extern "C" fn define_histogram(
+    e: *mut c_void,
+    n: Buffer,
+    l: *mut Buffer,
+    s: usize,
+    id: *mut usize,
+  ) -> u32 {
+    define_metric(e, n, l, s, id)
+  }
+
+  /// Finds metrics with IDs below 99.
+  fn update(op: &str, id: usize, value: u64) -> u32 {
+    call(format!("{op} {id} {value}"));
+    if id < 99 {
+      METRICS_SUCCESS
+    } else {
+      1
+    }
+  }
+
+  unsafe extern "C" fn increment_counter(
+    _: *mut c_void,
+    id: usize,
+    _: *mut Buffer,
+    _: usize,
+    v: u64,
+  ) -> u32 {
+    update("increment_counter", id, v)
+  }
+
+  unsafe extern "C" fn increment_gauge(
+    _: *mut c_void,
+    id: usize,
+    _: *mut Buffer,
+    _: usize,
+    v: u64,
+  ) -> u32 {
+    update("increment_gauge", id, v)
+  }
+
+  unsafe extern "C" fn decrement_gauge(
+    _: *mut c_void,
+    id: usize,
+    _: *mut Buffer,
+    _: usize,
+    v: u64,
+  ) -> u32 {
+    update("decrement_gauge", id, v)
+  }
+
+  unsafe extern "C" fn set_gauge(
+    _: *mut c_void,
+    id: usize,
+    _: *mut Buffer,
+    _: usize,
+    v: u64,
+  ) -> u32 {
+    update("set_gauge", id, v)
+  }
+
+  unsafe extern "C" fn record_histogram_value(
+    _: *mut c_void,
+    id: usize,
+    _: *mut Buffer,
+    _: usize,
+    v: u64,
+  ) -> u32 {
+    update("record_histogram_value", id, v)
   }
 
   /// Recreates the stream of `host(20)`, which has the whole request.
@@ -2473,6 +2752,7 @@ mod tests {
       timing: false,
       respond: Vec::new(),
       upstream_info: false,
+      metrics: Metrics::default(),
     }
   }
 
@@ -2644,9 +2924,72 @@ mod tests {
   }
 
   #[test]
+  fn defines_and_updates_its_metrics() {
+    let metric_calls = || {
+      take_calls()
+        .into_iter()
+        .filter(|c| c.contains("gauge") || c.contains("counter") || c.contains("histogram"))
+        .collect::<Vec<_>>()
+    };
+    take_calls();
+    unsafe {
+      let c = config_new(&CB, host(0), b"m", b"");
+      assert_eq!(
+        take_calls(),
+        [
+          "define recorder.m.streams",
+          "define recorder.m.active",
+          "define recorder.m.sizes",
+          "define recorder_set.m",
+        ]
+      );
+      let f = filter_new(c);
+      recorder(f).request_headers(&CB, host(22), true);
+      assert_eq!(
+        metric_calls(),
+        [
+          "increment_counter 1 3",
+          "increment_gauge 2 6",
+          "decrement_gauge 2 3",
+          "record_histogram_value 3 3",
+          "set_gauge 4 3",
+          "increment_counter 99 1",
+        ]
+      );
+      assert!(recorder(f)
+        .events
+        .contains(&"stats [0, 0, 0, 0, 0, 1]".to_string()));
+      recorder(f).request_headers(&CB, host(0), true);
+      assert_eq!(metric_calls(), Vec::<String>::new());
+      filter_destroy(f);
+      config_destroy(c);
+
+      let c = config_new(&CB, host(0), b"fail", b"");
+      take_calls();
+      let f = filter_new(c);
+      recorder(f).request_headers(&CB, host(23), true);
+      assert_eq!(
+        metric_calls(),
+        [
+          "increment_counter 1 1",
+          "increment_gauge 2 2",
+          "decrement_gauge 2 1",
+          "record_histogram_value 3 1",
+          "increment_counter 99 1",
+        ]
+      );
+      assert!(recorder(f)
+        .events
+        .contains(&"stats [0, 0, 0, 0, -, 1]".to_string()));
+      filter_destroy(f);
+      config_destroy(c);
+    }
+  }
+
+  #[test]
   fn config_round_trip() {
     unsafe {
-      let c = config_new(b"other", b"/tmp/x");
+      let c = config_new(&CB, host(0), b"other", b"/tmp/x");
       let f = filter_new(c);
       assert_eq!(recorder(f).trace_path, "/tmp/x");
       assert_eq!(recorder(f).name, "other");

@@ -5,7 +5,7 @@
 //! The process must make these symbols visible to the modules this filter loads: either HCM v2 is
 //! linked into Envoy, or it is loaded with `load_globally: true` (see `check_callbacks_visible`).
 
-use super::{attributes, timing, FilterSlot};
+use super::{attributes, timing, ConfigSlot, FilterSlot};
 use crate::filter::{
   BodyKind,
   Direction,
@@ -18,6 +18,7 @@ use crate::filter::{
 };
 use crate::filter_state::{FilterState, LifeSpan, ModuleObject, Object};
 use crate::metadata::{self, Metadata, Step};
+use crate::metrics;
 use envoy_proxy_dynamic_modules_rust_sdk::{abi, envoy_log_error};
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{Any, Struct};
@@ -1486,6 +1487,190 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_get_worker
   crate::downstream::worker_index()
 }
 
+type MetricsResult = abi::envoy_dynamic_module_type_metrics_result;
+
+/// Defines a metric of the filter configuration behind `config_envoy_ptr`, while Envoy creates it.
+unsafe fn define_metric(
+  config_envoy_ptr: *mut c_void,
+  kind: metrics::Kind,
+  name: ModuleBuffer,
+  label_names_length: usize,
+  id: *mut usize,
+) -> MetricsResult {
+  // SAFETY: the pointer is the `ConfigSlot` that the configuration gave the module.
+  let Some(slot) = (config_envoy_ptr as *const ConfigSlot).as_ref() else {
+    return MetricsResult::MetricNotFound;
+  };
+  match slot.metrics.define(kind, &text(name), label_names_length) {
+    Ok(defined) => {
+      put(id, Some(defined));
+      MetricsResult::Success
+    },
+    Err(e) => e,
+  }
+}
+
+/// Updates the metric `id` of the configuration of the filter behind `filter_envoy_ptr`.
+fn update_metric(
+  filter_envoy_ptr: *mut c_void,
+  id: usize,
+  label_values_length: usize,
+  update: metrics::Update,
+) -> MetricsResult {
+  // SAFETY: the pointer is the `FilterSlot` that the filter gave the module.
+  match unsafe { (filter_envoy_ptr as *const FilterSlot).as_ref() } {
+    Some(slot) => metrics::update(&slot.metrics, id, label_values_length, update),
+    None => MetricsResult::MetricNotFound,
+  }
+}
+
+/// # Safety
+/// Called by a module, while Envoy creates the configuration, with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_define_counter(
+  config_envoy_ptr: *mut c_void,
+  name: ModuleBuffer,
+  _label_names: *mut ModuleBuffer,
+  label_names_length: usize,
+  counter_id: *mut usize,
+) -> MetricsResult {
+  define_metric(
+    config_envoy_ptr,
+    metrics::Kind::Counter,
+    name,
+    label_names_length,
+    counter_id,
+  )
+}
+
+/// # Safety
+/// Called by a module, while Envoy creates the configuration, with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_define_gauge(
+  config_envoy_ptr: *mut c_void,
+  name: ModuleBuffer,
+  _label_names: *mut ModuleBuffer,
+  label_names_length: usize,
+  gauge_id: *mut usize,
+) -> MetricsResult {
+  define_metric(
+    config_envoy_ptr,
+    metrics::Kind::Gauge,
+    name,
+    label_names_length,
+    gauge_id,
+  )
+}
+
+/// # Safety
+/// Called by a module, while Envoy creates the configuration, with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_define_histogram(
+  config_envoy_ptr: *mut c_void,
+  name: ModuleBuffer,
+  _label_names: *mut ModuleBuffer,
+  label_names_length: usize,
+  histogram_id: *mut usize,
+) -> MetricsResult {
+  define_metric(
+    config_envoy_ptr,
+    metrics::Kind::Histogram,
+    name,
+    label_names_length,
+    histogram_id,
+  )
+}
+
+/// # Safety
+/// Called by a module with a filter's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_increment_counter(
+  filter_envoy_ptr: *mut c_void,
+  id: usize,
+  _label_values: *mut ModuleBuffer,
+  label_values_length: usize,
+  value: u64,
+) -> MetricsResult {
+  update_metric(
+    filter_envoy_ptr,
+    id,
+    label_values_length,
+    metrics::Update::Increment(value),
+  )
+}
+
+/// # Safety
+/// Called by a module with a filter's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_increment_gauge(
+  filter_envoy_ptr: *mut c_void,
+  id: usize,
+  _label_values: *mut ModuleBuffer,
+  label_values_length: usize,
+  value: u64,
+) -> MetricsResult {
+  update_metric(
+    filter_envoy_ptr,
+    id,
+    label_values_length,
+    metrics::Update::Increase(value),
+  )
+}
+
+/// # Safety
+/// Called by a module with a filter's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_decrement_gauge(
+  filter_envoy_ptr: *mut c_void,
+  id: usize,
+  _label_values: *mut ModuleBuffer,
+  label_values_length: usize,
+  value: u64,
+) -> MetricsResult {
+  update_metric(
+    filter_envoy_ptr,
+    id,
+    label_values_length,
+    metrics::Update::Decrease(value),
+  )
+}
+
+/// # Safety
+/// Called by a module with a filter's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_set_gauge(
+  filter_envoy_ptr: *mut c_void,
+  id: usize,
+  _label_values: *mut ModuleBuffer,
+  label_values_length: usize,
+  value: u64,
+) -> MetricsResult {
+  update_metric(
+    filter_envoy_ptr,
+    id,
+    label_values_length,
+    metrics::Update::Set(value),
+  )
+}
+
+/// # Safety
+/// Called by a module with a filter's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_record_histogram_value(
+  filter_envoy_ptr: *mut c_void,
+  id: usize,
+  _label_values: *mut ModuleBuffer,
+  label_values_length: usize,
+  value: u64,
+) -> MetricsResult {
+  update_metric(
+    filter_envoy_ptr,
+    id,
+    label_values_length,
+    metrics::Update::Record(value),
+  )
+}
+
 /// # Safety
 /// Called by a module with valid buffers.
 #[no_mangle]
@@ -2532,6 +2717,164 @@ mod tests {
       }));
       assert_eq!(f.cb.state.recreate.take(), Some(None));
     }
+  }
+
+  #[test]
+  fn metrics_are_defined_and_updated_through_the_abi() {
+    use crate::metrics::tests::FakeDefiner;
+    use crate::metrics::{Kind, Update};
+    let config = ConfigSlot {
+      metrics: metrics::Definitions::new(),
+    };
+    let config_ptr = &config as *const ConfigSlot as *mut c_void;
+    let mut id = usize::MAX;
+    let mut labels = [buf(b"l")];
+    let mut definer = FakeDefiner::default();
+    crate::metrics::scoped(&mut definer, || unsafe {
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_filter_config_define_counter(
+          config_ptr,
+          buf(b"c"),
+          std::ptr::null_mut(),
+          0,
+          &mut id,
+        ),
+        MetricsResult::Success
+      );
+      assert_eq!(id, 0);
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_filter_config_define_gauge(
+          config_ptr,
+          buf(b"g"),
+          std::ptr::null_mut(),
+          0,
+          &mut id,
+        ),
+        MetricsResult::Success
+      );
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_filter_config_define_histogram(
+          config_ptr,
+          buf(b"h"),
+          std::ptr::null_mut(),
+          0,
+          &mut id,
+        ),
+        MetricsResult::Success
+      );
+      id = usize::MAX;
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_filter_config_define_counter(
+          config_ptr,
+          buf(b"labeled"),
+          labels.as_mut_ptr(),
+          1,
+          &mut id,
+        ),
+        MetricsResult::InvalidLabels
+      );
+      assert_eq!(id, usize::MAX);
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_filter_config_define_counter(
+          std::ptr::null_mut(),
+          buf(b"c"),
+          std::ptr::null_mut(),
+          0,
+          &mut id,
+        ),
+        MetricsResult::MetricNotFound
+      );
+    });
+    assert_eq!(
+      definer.defined,
+      [
+        (Kind::Counter, "c".to_string()),
+        (Kind::Gauge, "g".to_string()),
+        (Kind::Histogram, "h".to_string()),
+      ]
+    );
+    let f = Fixture {
+      slot: Box::new(FilterSlot {
+        metrics: Arc::new(config.metrics.freeze()),
+        ..Default::default()
+      }),
+      cb: TestCallbacks::default(),
+    };
+    let obj = f.obj();
+    let mut connection = crate::downstream::tests::FakeConnection::default();
+    crate::downstream::scoped(&mut connection, || unsafe {
+      let none = std::ptr::null_mut();
+      for (result, expected) in [
+        (
+          envoy_dynamic_module_v2_callback_http_filter_increment_counter(obj, 0, none, 0, 2),
+          MetricsResult::Success,
+        ),
+        (
+          envoy_dynamic_module_v2_callback_http_filter_increment_gauge(obj, 0, none, 0, 3),
+          MetricsResult::Success,
+        ),
+        (
+          envoy_dynamic_module_v2_callback_http_filter_decrement_gauge(obj, 0, none, 0, 1),
+          MetricsResult::Success,
+        ),
+        (
+          envoy_dynamic_module_v2_callback_http_filter_set_gauge(obj, 0, none, 0, 7),
+          MetricsResult::Success,
+        ),
+        (
+          envoy_dynamic_module_v2_callback_http_filter_record_histogram_value(obj, 0, none, 0, 9),
+          MetricsResult::Success,
+        ),
+        (
+          envoy_dynamic_module_v2_callback_http_filter_increment_counter(obj, 1, none, 0, 1),
+          MetricsResult::MetricNotFound,
+        ),
+        (
+          envoy_dynamic_module_v2_callback_http_filter_increment_counter(
+            obj,
+            0,
+            labels.as_mut_ptr(),
+            1,
+            1,
+          ),
+          MetricsResult::MetricNotFound,
+        ),
+        (
+          envoy_dynamic_module_v2_callback_http_filter_increment_counter(
+            std::ptr::null_mut(),
+            0,
+            none,
+            0,
+            1,
+          ),
+          MetricsResult::MetricNotFound,
+        ),
+      ] {
+        assert_eq!(result, expected);
+      }
+    });
+    assert_eq!(
+      connection.metrics,
+      [
+        (10, Update::Increment(2)),
+        (10, Update::Increase(3)),
+        (10, Update::Decrease(1)),
+        (10, Update::Set(7)),
+        (10, Update::Record(9)),
+      ]
+    );
+    crate::metrics::scoped(&mut FakeDefiner::default(), || unsafe {
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_filter_config_define_counter(
+          config_ptr,
+          buf(b"late"),
+          std::ptr::null_mut(),
+          0,
+          &mut id,
+        ),
+        MetricsResult::Frozen
+      );
+    });
   }
 
   #[test]

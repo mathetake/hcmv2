@@ -17,6 +17,7 @@ pub mod format;
 pub mod headers;
 pub mod local_reply;
 pub mod metadata;
+pub mod metrics;
 pub mod path;
 pub mod request_headers;
 pub mod response_flags;
@@ -53,11 +54,11 @@ fn init() -> bool {
 }
 
 fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilter>(
-  _envoy_config: &mut EC,
+  envoy_config: &mut EC,
   _name: &str,
   config: &[u8],
 ) -> Option<Box<dyn NetworkFilterConfig<ENF>>> {
-  match HcmConfig::new(config) {
+  match metrics::scoped(&mut NetworkMetrics(envoy_config), || HcmConfig::new(config)) {
     Ok(c) => Some(Box::new(c)),
     Err(e) => {
       envoy_log_error!("{}", e);
@@ -519,6 +520,41 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
 
   fn worker_index(&self) -> u32 {
     self.0.get_worker_index()
+  }
+
+  fn update_metric(
+    &mut self,
+    id: usize,
+    update: metrics::Update,
+  ) -> abi::envoy_dynamic_module_type_metrics_result {
+    use metrics::Update;
+    let result = match update {
+      Update::Increment(v) => self.0.increment_counter(EnvoyCounterId(id), v),
+      Update::Increase(v) => self.0.increase_gauge(EnvoyGaugeId(id), v),
+      Update::Decrease(v) => self.0.decrease_gauge(EnvoyGaugeId(id), v),
+      Update::Set(v) => self.0.set_gauge(EnvoyGaugeId(id), v),
+      Update::Record(v) => self.0.record_histogram_value(EnvoyHistogramId(id), v),
+    };
+    result
+      .err()
+      .unwrap_or(abi::envoy_dynamic_module_type_metrics_result::Success)
+  }
+}
+
+/// Defines filters' metrics as the network filter's.
+struct NetworkMetrics<'a, EC>(&'a mut EC);
+
+impl<EC: EnvoyNetworkFilterConfig> metrics::Definer for NetworkMetrics<'_, EC> {
+  fn define(
+    &mut self,
+    kind: metrics::Kind,
+    name: &str,
+  ) -> Result<usize, abi::envoy_dynamic_module_type_metrics_result> {
+    Ok(match kind {
+      metrics::Kind::Counter => self.0.define_counter(name)?.0,
+      metrics::Kind::Gauge => self.0.define_gauge(name)?.0,
+      metrics::Kind::Histogram => self.0.define_histogram(name)?.0,
+    })
   }
 }
 

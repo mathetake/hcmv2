@@ -430,6 +430,7 @@ pub struct Envoy {
   dir: PathBuf,
   pub v1_port: u16,
   pub v2_port: u16,
+  admin_port: u16,
 }
 
 impl Drop for Envoy {
@@ -526,6 +527,7 @@ impl Envoy {
       dir,
       v1_port,
       v2_port,
+      admin_port,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -545,6 +547,41 @@ impl Envoy {
       }
       std::thread::sleep(Duration::from_millis(100));
     }
+  }
+
+  /// The counters and gauges whose names start with `prefix`.
+  pub fn stats(&self, prefix: &str) -> std::collections::BTreeMap<String, i64> {
+    let mut c = TcpStream::connect(("127.0.0.1", self.admin_port)).unwrap();
+    let request =
+      format!("GET /stats?filter={prefix} HTTP/1.1\r\nhost: admin\r\nconnection: close\r\n\r\n");
+    c.write_all(request.as_bytes()).unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    let (head, mut rest) = out.split_once("\r\n\r\n").unwrap_or_default();
+    let mut body = String::new();
+    if head
+      .to_ascii_lowercase()
+      .contains("transfer-encoding: chunked")
+    {
+      while let Some((size, after)) = rest.split_once("\r\n") {
+        let size = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+        if size == 0 || after.len() < size {
+          break;
+        }
+        body.push_str(&after[.. size]);
+        rest = after[size ..].trim_start_matches("\r\n");
+      }
+    } else {
+      body.push_str(rest);
+    }
+    body
+      .lines()
+      .filter(|l| l.starts_with(prefix))
+      .filter_map(|l| {
+        let (name, value) = l.split_once(": ")?;
+        Some((name.to_string(), value.trim().parse().ok()?))
+      })
+      .collect()
   }
 
   pub fn log(&self) -> String {

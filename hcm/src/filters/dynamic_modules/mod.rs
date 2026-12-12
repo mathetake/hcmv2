@@ -20,6 +20,7 @@ use crate::filter::{
   LocalReplyStatus,
   TrailersStatus,
 };
+use crate::metrics;
 use envoy_proxy_dynamic_modules_rust_sdk::{abi, envoy_log_warn};
 use envoy_types::pb::envoy::extensions::dynamic_modules::v3::DynamicModuleConfig;
 use envoy_types::pb::envoy::extensions::filters::http::dynamic_modules::v3::{
@@ -197,6 +198,8 @@ pub struct FilterSlot {
   callbacks: Cell<Option<NonNull<dyn FilterCallbacks>>>,
   /// Bytes that callbacks hand the module, kept until the hook returns.
   scratch: RefCell<Vec<Vec<u8>>>,
+  /// The metrics of the filter's configuration.
+  pub metrics: Arc<metrics::Ids>,
 }
 
 impl FilterSlot {
@@ -236,13 +239,17 @@ impl FilterSlot {
   }
 }
 
-/// What a filter config's Envoy pointer points at. No config-level callbacks are defined yet.
-struct ConfigSlot;
+/// What a filter config's Envoy pointer points at.
+#[derive(Default)]
+pub struct ConfigSlot {
+  pub metrics: metrics::Definitions,
+}
 
 /// One configured module filter, shared by all workers.
 struct ModuleConfig {
   hooks: HttpFilterHooks,
   config_slot: NonNull<ConfigSlot>,
+  metrics: Arc<metrics::Ids>,
   in_module_config: abi::envoy_dynamic_module_type_http_filter_config_module_ptr,
   // Dropped last, after the module's config is destroyed.
   module: LoadedModule,
@@ -269,7 +276,9 @@ impl Factory {
     let module = LoadedModule::load(module_name, config.do_not_close, config.load_globally)?;
     let hooks = HttpFilterHooks::resolve(&module)
       .map_err(|e| format!("HTTP filter module '{module_name}': {e}"))?;
-    let config_slot = Box::into_raw(Box::new(ConfigSlot));
+    let config_slot = Box::into_raw(Box::new(ConfigSlot {
+      metrics: metrics::Definitions::new(),
+    }));
     let in_module_config = unsafe {
       (hooks.config_new)(
         config_slot as *mut c_void,
@@ -284,9 +293,11 @@ impl Factory {
         config.filter_name
       ));
     }
+    let metrics = Arc::new(unsafe { &*config_slot }.metrics.freeze());
     Ok(Self(Arc::new(ModuleConfig {
       hooks,
       config_slot: NonNull::new(config_slot).unwrap(),
+      metrics,
       in_module_config,
       module,
     })))
@@ -295,7 +306,10 @@ impl Factory {
 
 impl HttpFilterFactory for Factory {
   fn create(&self) -> Box<dyn HttpFilter> {
-    let slot = Box::<FilterSlot>::default();
+    let slot = Box::new(FilterSlot {
+      metrics: self.0.metrics.clone(),
+      ..Default::default()
+    });
     let module_filter = unsafe {
       (self.0.hooks.filter_new)(
         self.0.in_module_config,

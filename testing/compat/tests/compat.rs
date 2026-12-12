@@ -12,12 +12,18 @@ struct Observation {
   upstream: Vec<String>,
   trace: Vec<String>,
   access_log: Vec<String>,
+  /// How the recorder's counters and gauges changed.
+  stats: Vec<String>,
 }
+
+/// The recorder's counters and gauges, in the namespace of modules' metrics.
+const RECORDER_STATS: &str = "dynamicmodulescustom.recorder.";
 
 fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observation {
   backend.take_requests();
   envoy.take_traces(hcm);
   envoy.take_access_logs(hcm);
+  let stats = envoy.stats(RECORDER_STATS);
   let client = run_client(envoy.port(hcm), steps);
   // Streams are traced when they complete, which can be just after the client has the response.
   let expected = client
@@ -41,6 +47,14 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
       .collect(),
     trace: envoy.take_traces(hcm),
     access_log: envoy.take_access_logs(hcm),
+    stats: envoy
+      .stats(RECORDER_STATS)
+      .into_iter()
+      .filter_map(|(name, value)| {
+        let change = value - stats.get(&name).copied().unwrap_or(0);
+        (change != 0).then(|| format!("{name} {change:+}"))
+      })
+      .collect(),
   }
 }
 
@@ -710,6 +724,20 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       vec![Step::new(
         b"POST / HTTP/1.1\r\nHost: example.com\r\nx-body: buffer\r\nx-control: \
           response:recreate\r\ncontent-length: 2\r\n\r\nab",
+      )],
+    ),
+    (
+      "metrics",
+      vec![
+        req("/", "Host: example.com\r\nx-stats: 3\r\n"),
+        req("/", "Host: example.com\r\nx-stats: 2\r\n"),
+      ],
+    ),
+    (
+      "metrics_of_a_local_reply",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-stats: 1\r\nx-deny: 503\r\n",
       )],
     ),
     (

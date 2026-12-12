@@ -1,7 +1,11 @@
 //! The downstream connection, as the network filter that runs HCM v2 sees it, for filters to
 //! reach while the connection is driven.
 
-use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_attribute_id as Id;
+use crate::metrics::Update;
+use envoy_proxy_dynamic_modules_rust_sdk::abi::{
+  envoy_dynamic_module_type_attribute_id as Id,
+  envoy_dynamic_module_type_metrics_result as MetricsResult,
+};
 use std::cell::Cell;
 use std::ptr::NonNull;
 
@@ -22,6 +26,8 @@ pub trait DownstreamConnection {
   fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)>;
   /// The index of the worker thread the connection runs on.
   fn worker_index(&self) -> u32;
+  /// Updates the network filter's metric `id`.
+  fn update_metric(&mut self, id: usize, update: Update) -> MetricsResult;
 }
 
 thread_local! {
@@ -91,6 +97,8 @@ pub(crate) mod tests {
     /// Each cluster's host counts by priority.
     pub host_counts: HashMap<String, Vec<(usize, usize, usize)>>,
     pub worker_index: u32,
+    /// The metrics updated, by the network filter's IDs.
+    pub metrics: Vec<(usize, Update)>,
   }
 
   impl DownstreamConnection for FakeConnection {
@@ -139,6 +147,11 @@ pub(crate) mod tests {
 
     fn worker_index(&self) -> u32 {
       self.worker_index
+    }
+
+    fn update_metric(&mut self, id: usize, update: Update) -> MetricsResult {
+      self.metrics.push((id, update));
+      MetricsResult::Success
     }
   }
 
