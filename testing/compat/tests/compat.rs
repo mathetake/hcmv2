@@ -2422,6 +2422,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .into_iter()
     .chain(connection_setting_cases())
     .chain(local_reply_cases())
+    .chain(ip_detection_cases())
   {
     // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
     // prefixes.
@@ -2445,6 +2446,18 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
       }
       let mut v1 = observe(&envoy, &backend, Hcm::V1, &steps);
       let mut v2 = observe(&envoy, &backend, Hcm::V2, &steps);
+      if name.starts_with("ip_detection_append") {
+        // The HCM appends the node's address for a loopback peer, where HCM v2 appends the
+        // listener's.
+        for v in [&mut v1, &mut v2] {
+          for r in &mut v.upstream {
+            *r = mask_appended_xff(r, "\r\n");
+          }
+          for t in &mut v.trace {
+            *t = mask_appended_xff(t, ", x-");
+          }
+        }
+      }
       if ["mirror", "callout", "stream"]
         .iter()
         .any(|p| name.starts_with(p))
@@ -2502,6 +2515,128 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
 
 /// Cases that need connection-wide settings of their own, each group run with its
 /// `common_http_protocol_options` entries added.
+/// `s` with the last address of each `x-forwarded-for` value, which ends at `end`, masked.
+fn mask_appended_xff(s: &str, end: &str) -> String {
+  const KEY: &str = "x-forwarded-for: ";
+  let mut out = String::new();
+  let mut rest = s;
+  while let Some(i) = rest.find(KEY) {
+    let (before, after) = rest.split_at(i + KEY.len());
+    out.push_str(before);
+    let len = after.find(end).unwrap_or(after.len());
+    match after[.. len].rsplit_once(',') {
+      Some((kept, _)) => out.push_str(&format!("{kept},*")),
+      None => out.push('*'),
+    }
+    rest = &after[len ..];
+  }
+  out.push_str(rest);
+  out
+}
+
+/// `original_ip_detection_extensions`. The client connects from 127.0.0.1, and only 10.0.0.0/8 is
+/// internal.
+fn ip_detection_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let host = "Host: example.com\r\n";
+  vec![
+    (
+      Additions {
+        hcm: "original_ip_detection_extensions:\n- name: real-ip\n  typed_config:\n    \
+              \"@type\": type.googleapis.com/envoy.extensions.http.original_ip_detection.\
+              custom_header.v3.CustomHeaderConfig\n    header_name: X-Real-IP\n    \
+              allow_extension_to_set_address_as_trusted: true\n- name: xff\n  typed_config:\n    \
+              \"@type\": type.googleapis.com/envoy.extensions.http.original_ip_detection.xff.v3.\
+              XffConfig\n    xff_trusted_cidrs:\n      cidrs:\n      - {address_prefix: \
+              127.0.0.0, prefix_len: 8}\n      - {address_prefix: 192.168.0.0, prefix_len: 16}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "ip_detection_internal_from_a_header",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-real-ip: 10.1.1.1\r\nx-forwarded-for: 8.8.8.8\r\n\
+             x-envoy-retry-on: 5xx\r\n",
+          )],
+        ),
+        (
+          "ip_detection_external_from_a_header",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-real-ip: 8.8.8.8\r\nx-envoy-retry-on: 5xx\r\n",
+          )],
+        ),
+        (
+          "ip_detection_bad_header_falls_to_xff",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-real-ip: 10.1.1.1:80\r\nx-forwarded-for: 10.2.2.2, \
+             192.168.1.1\r\nx-envoy-retry-on: 5xx\r\n",
+          )],
+        ),
+        (
+          "ip_detection_xff_single_untrusted",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-forwarded-for: 10.2.2.2\r\nx-envoy-retry-on: 5xx\r\n",
+          )],
+        ),
+        (
+          "ip_detection_xff_all_trusted",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-forwarded-for: 192.168.1.1, 192.168.1.2\r\n",
+          )],
+        ),
+        (
+          "ip_detection_xff_bad_entry",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-forwarded-for: nope, 10.2.2.2\r\nx-envoy-retry-on: 5xx\r\n",
+          )],
+        ),
+        ("ip_detection_nothing_detected", vec![req("/", host)]),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "original_ip_detection_extensions:\n- name: xff\n  typed_config:\n    \"@type\": \
+              type.googleapis.com/envoy.extensions.http.original_ip_detection.xff.v3.XffConfig\n    \
+              xff_trusted_cidrs: {cidrs: [{address_prefix: 10.0.0.0, prefix_len: 8}]}\n    \
+              skip_xff_append: false\n- name: real-ip\n  typed_config:\n    \"@type\": \
+              type.googleapis.com/envoy.extensions.http.original_ip_detection.custom_header.v3.\
+              CustomHeaderConfig\n    header_name: x-real-ip\n    reject_with_status: {code: 401}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "ip_detection_append_then_header",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-real-ip: 10.1.1.1\r\nx-forwarded-for: 1.1.1.1\r\n\
+             x-envoy-retry-on: 5xx\r\n",
+          )],
+        ),
+        ("ip_detection_append_then_reject", vec![req("/", host)]),
+        (
+          "ip_detection_append_reject_then_accept",
+          vec![
+            req("/", "Host: example.com\r\nx-real-ip: bad\r\n"),
+            req("/", "Host: example.com\r\nx-real-ip: 10.1.1.1\r\n"),
+          ],
+        ),
+        (
+          "ip_detection_append_rejected_post",
+          vec![
+            Step::new(b"POST /echo HTTP/1.1\r\nHost: example.com\r\ncontent-length: 4\r\n\r\nab"),
+            Step::new(b"cd"),
+          ],
+        ),
+      ],
+    ),
+  ]
+}
+
 fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let common = |common| Additions {
     common,

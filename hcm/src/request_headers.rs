@@ -103,12 +103,97 @@ pub enum ForwardClientCert {
   AlwaysForwardOnly,
 }
 
+/// An `original_ip_detection_extensions` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpDetection {
+  /// `XffIPDetection`.
+  Xff {
+    num_trusted_hops: u32,
+    trusted_cidrs: Vec<CidrRange>,
+    skip_xff_append: bool,
+  },
+  /// `CustomHeaderIPDetection`.
+  CustomHeader {
+    name: Vec<u8>,
+    allow_trusted_address_checks: bool,
+    reject_status: Option<u32>,
+  },
+}
+
+/// `OriginalIPDetectionResult`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Detection {
+  address: Option<IpAddr>,
+  allow_trusted_address_checks: bool,
+  reject_status: Option<u32>,
+  skip_xff_append: bool,
+}
+
+impl IpDetection {
+  fn detect(&self, h: &HeaderMap, peer: Option<IpAddr>) -> Detection {
+    match self {
+      Self::Xff {
+        trusted_cidrs,
+        skip_xff_append,
+        ..
+      } if !trusted_cidrs.is_empty() => {
+        if !peer.is_some_and(|ip| trusted_cidrs.iter().any(|c| c.contains(ip))) {
+          return Detection::default();
+        }
+        let (address, single) = last_non_trusted_address_from_xff(h, trusted_cidrs);
+        Detection {
+          address,
+          allow_trusted_address_checks: single,
+          reject_status: None,
+          skip_xff_append: *skip_xff_append,
+        }
+      },
+      Self::Xff {
+        num_trusted_hops,
+        skip_xff_append,
+        ..
+      } => {
+        let (address, single) = last_address_from_xff(h, *num_trusted_hops);
+        Detection {
+          address,
+          allow_trusted_address_checks: single,
+          reject_status: None,
+          skip_xff_append: *skip_xff_append,
+        }
+      },
+      Self::CustomHeader {
+        name,
+        allow_trusted_address_checks,
+        reject_status,
+      } => {
+        let address = h
+          .get(name)
+          .and_then(|v| std::str::from_utf8(v).ok())
+          .and_then(|v| v.parse::<IpAddr>().ok());
+        Detection {
+          address,
+          allow_trusted_address_checks: address.is_some() && *allow_trusted_address_checks,
+          reject_status: if address.is_some() {
+            None
+          } else {
+            *reject_status
+          },
+          skip_xff_append: true,
+        }
+      },
+    }
+  }
+}
+
 /// The HCM settings that change request and response headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderSettings {
   pub use_remote_address: bool,
   pub xff_num_trusted_hops: u32,
   pub skip_xff_append: bool,
+  /// `original_ip_detection_extensions`; without any, the XFF extension with
+  /// `xff_num_trusted_hops`, which does not append.
+  pub ip_detection: Vec<IpDetection>,
   pub via: String,
   /// Without `internal_address_config`, no address is internal.
   pub internal_addresses: Option<InternalAddresses>,
@@ -129,6 +214,7 @@ impl Default for HeaderSettings {
       use_remote_address: false,
       xff_num_trusted_hops: 0,
       skip_xff_append: false,
+      ip_detection: Vec::new(),
       via: String::new(),
       internal_addresses: None,
       scheme_to_set: None,
@@ -148,19 +234,21 @@ pub struct RequestOrigin {
   pub internal: bool,
   /// From an external client to this, the front proxy.
   pub edge: bool,
-  /// The client's address: trusted from `x-forwarded-for`, or the connection's peer.
+  /// The client's address: trusted from `x-forwarded-for` or an original IP detection extension,
+  /// or the connection's peer.
   pub remote: Option<IpAddr>,
-  /// The same as the stream's downstream remote address: port 0 when from `x-forwarded-for`.
+  /// The same as the stream's downstream remote address: port 0 when detected from a header.
   pub remote_address: Option<SocketAddr>,
 }
 
-/// `ConnectionManagerUtility::mutateRequestHeaders`.
+/// `ConnectionManagerUtility::mutateRequestHeaders`. An original IP detection extension that
+/// rejects the request gives the status of the reply, with the headers changed only up to it.
 pub fn mutate_request_headers(
   h: &mut HeaderMap,
   conn: &DownstreamConnection,
   settings: &HeaderSettings,
   request_id: impl FnOnce() -> String,
-) -> RequestOrigin {
+) -> Result<RequestOrigin, u32> {
   let upgrade = upgrade::is_upgrade(h);
   if !upgrade {
     h.remove(b"connection");
@@ -179,7 +267,7 @@ pub fn mutate_request_headers(
   let connection_scheme: &[u8] = if conn.ssl { b"https" } else { b"http" };
   let mut remote = None;
   let from_xff;
-  let allow_trusted_address_checks;
+  let mut allow_trusted_address_checks = false;
   if settings.use_remote_address {
     allow_trusted_address_checks = !h.contains(b"x-forwarded-for");
     if settings.xff_num_trusted_hops > 0 {
@@ -201,11 +289,31 @@ pub fn mutate_request_headers(
       set_forwarded_port(h, conn);
     }
   } else {
-    // The default original IP detection: the XFF extension, which does not append.
-    let (address, single) = last_address_from_xff(h, settings.xff_num_trusted_hops);
-    remote = address;
-    from_xff = address.is_some();
-    allow_trusted_address_checks = address.is_some() && single;
+    let default = [IpDetection::Xff {
+      num_trusted_hops: settings.xff_num_trusted_hops,
+      trusted_cidrs: Vec::new(),
+      skip_xff_append: true,
+    }];
+    let detections = if settings.ip_detection.is_empty() {
+      &default[..]
+    } else {
+      &settings.ip_detection[..]
+    };
+    for detection in detections {
+      let found = detection.detect(h, peer);
+      if let Some(status) = found.reject_status {
+        return Err(status);
+      }
+      if !found.skip_xff_append {
+        append_xff(h, conn);
+      }
+      if found.address.is_some() {
+        remote = found.address;
+        allow_trusted_address_checks = found.allow_trusted_address_checks;
+        break;
+      }
+    }
+    from_xff = remote.is_some();
   }
 
   if !h.contains(b"x-forwarded-proto") {
@@ -272,12 +380,12 @@ pub fn mutate_request_headers(
       h.remove(b"x-forwarded-client-cert");
     },
   }
-  RequestOrigin {
+  Ok(RequestOrigin {
     internal,
     edge,
     remote,
     remote_address,
-  }
+  })
 }
 
 /// `ConnectionManagerUtility::mutateResponseHeaders` for an HTTP/1 response.
@@ -413,6 +521,34 @@ fn last_address_from_xff(h: &HeaderMap, num_to_skip: u32) -> (Option<IpAddr>, bo
   }
 }
 
+/// `Utility::getLastNonTrustedAddressFromXFF`: the last address of `x-forwarded-for` outside
+/// `trusted`, or its first if all are in it, and whether it is the header's only address.
+fn last_non_trusted_address_from_xff(
+  h: &HeaderMap,
+  trusted: &[CidrRange],
+) -> (Option<IpAddr>, bool) {
+  let xff = h.get(b"x-forwarded-for").unwrap_or_default();
+  let entries: Vec<&[u8]> = xff.split(|b| *b == b',').collect();
+  if entries.len() > 20 {
+    return (None, false);
+  }
+  let single = entries.len() == 1;
+  let mut last = None;
+  for entry in entries.iter().rev() {
+    let Some(ip) = std::str::from_utf8(entry.trim_ascii())
+      .ok()
+      .and_then(|s| s.parse::<IpAddr>().ok())
+    else {
+      return (None, false);
+    };
+    last = Some(ip);
+    if !trusted.iter().any(|c| c.contains(ip)) {
+      return (last, single);
+    }
+  }
+  (last, single)
+}
+
 /// `Utility::isValidRefererValue`: an absolute URL without userinfo or fragment, or a relative
 /// reference without a fragment.
 fn is_valid_referer(v: &[u8]) -> bool {
@@ -478,7 +614,7 @@ mod tests {
     conn: &DownstreamConnection,
     settings: &HeaderSettings,
   ) -> RequestOrigin {
-    mutate_request_headers(h, conn, settings, || "generated".to_string())
+    mutate_request_headers(h, conn, settings, || "generated".to_string()).unwrap()
   }
 
   fn internal() -> Option<InternalAddresses> {
@@ -581,6 +717,168 @@ mod tests {
     // Without internal_address_config no address is internal.
     let mut h = headers(&[("x-forwarded-for", "10.0.0.2")]);
     assert!(!run(&mut h, &conn("1.2.3.4:5"), &HeaderSettings::default()).internal);
+  }
+
+  fn detecting(ip_detection: Vec<IpDetection>) -> HeaderSettings {
+    HeaderSettings {
+      internal_addresses: internal(),
+      ip_detection,
+      ..Default::default()
+    }
+  }
+
+  fn trusted_cidrs(skip_xff_append: bool) -> IpDetection {
+    IpDetection::Xff {
+      num_trusted_hops: 0,
+      trusted_cidrs: vec![CidrRange::new("10.0.0.0", 8).unwrap()],
+      skip_xff_append,
+    }
+  }
+
+  fn custom_header(allow: bool, reject_status: Option<u32>) -> IpDetection {
+    IpDetection::CustomHeader {
+      name: b"x-real-ip".to_vec(),
+      allow_trusted_address_checks: allow,
+      reject_status,
+    }
+  }
+
+  #[test]
+  fn xff_trusted_cidrs_apply_to_a_trusted_peer_only() {
+    let settings = detecting(vec![trusted_cidrs(false)]);
+    let trusted = conn("10.1.1.1:5");
+    let mut h = headers(&[("x-forwarded-for", "1.2.3.4, 10.0.0.2")]);
+    let origin = run(&mut h, &trusted, &settings);
+    assert_eq!(origin.remote, Some("1.2.3.4".parse().unwrap()));
+    assert_eq!(origin.remote_address, Some("1.2.3.4:0".parse().unwrap()));
+    assert!(!origin.internal);
+    assert_eq!(
+      h.get(b"x-forwarded-for"),
+      Some(&b"1.2.3.4, 10.0.0.2,10.1.1.1"[..])
+    );
+
+    // A single address, all trusted: it is the client's, and checked as internal before the
+    // append.
+    let mut h = headers(&[("x-forwarded-for", "10.0.0.5")]);
+    let origin = run(&mut h, &trusted, &settings);
+    assert_eq!(origin.remote, Some("10.0.0.5".parse().unwrap()));
+    assert!(origin.internal);
+    assert_eq!(h.get(b"x-forwarded-for"), Some(&b"10.0.0.5,10.1.1.1"[..]));
+    let mut h = headers(&[("x-forwarded-for", "10.0.0.5, 10.0.0.6")]);
+    let origin = run(&mut h, &trusted, &settings);
+    assert_eq!(origin.remote, Some("10.0.0.5".parse().unwrap()));
+    assert!(!origin.internal);
+
+    // An untrusted peer appends whatever skip_xff_append says, and is the client.
+    for skip in [false, true] {
+      let mut h = headers(&[("x-forwarded-for", "1.2.3.4")]);
+      let origin = run(
+        &mut h,
+        &conn("8.8.8.8:5"),
+        &detecting(vec![trusted_cidrs(skip)]),
+      );
+      assert_eq!(origin.remote, Some("8.8.8.8".parse().unwrap()));
+      assert_eq!(origin.remote_address, Some("8.8.8.8:5".parse().unwrap()));
+      assert_eq!(h.get(b"x-forwarded-for"), Some(&b"1.2.3.4,8.8.8.8"[..]));
+    }
+    let mut h = headers(&[("x-forwarded-for", "1.2.3.4")]);
+    run(&mut h, &trusted, &detecting(vec![trusted_cidrs(true)]));
+    assert_eq!(h.get(b"x-forwarded-for"), Some(&b"1.2.3.4"[..]));
+
+    let many = vec!["1.1.1.1"; 21].join(",");
+    let twenty = vec!["1.1.1.1"; 20].join(",");
+    for (xff, remote) in [
+      ("garbage, 10.0.0.2", "10.1.1.1"),
+      ("1.2.3.4,", "10.1.1.1"),
+      ("", "10.1.1.1"),
+      (many.as_str(), "10.1.1.1"),
+      (twenty.as_str(), "1.1.1.1"),
+    ] {
+      let mut h = headers(&[("x-forwarded-for", xff)]);
+      let origin = run(&mut h, &trusted, &detecting(vec![trusted_cidrs(true)]));
+      assert_eq!(origin.remote, Some(remote.parse().unwrap()), "{xff}");
+    }
+    let mut h = HeaderMap::new();
+    let origin = run(&mut h, &trusted, &detecting(vec![trusted_cidrs(true)]));
+    assert_eq!(origin.remote_address, Some("10.1.1.1:5".parse().unwrap()));
+    let unix = DownstreamConnection::default();
+    let mut h = headers(&[("x-forwarded-for", "1.2.3.4")]);
+    assert_eq!(
+      run(&mut h, &unix, &detecting(vec![trusted_cidrs(true)])).remote,
+      None
+    );
+  }
+
+  #[test]
+  fn a_custom_header_gives_the_address_or_rejects_the_request() {
+    let settings = detecting(vec![custom_header(true, Some(401))]);
+    let mut h = headers(&[("x-real-ip", "10.2.2.2"), ("x-forwarded-for", "1.1.1.1")]);
+    let origin = run(&mut h, &conn("1.2.3.4:5"), &settings);
+    assert_eq!(origin.remote, Some("10.2.2.2".parse().unwrap()));
+    assert_eq!(origin.remote_address, Some("10.2.2.2:0".parse().unwrap()));
+    assert!(origin.internal);
+    assert_eq!(h.get(b"x-forwarded-for"), Some(&b"1.1.1.1"[..]));
+    let mut h = headers(&[("x-real-ip", "::1")]);
+    assert_eq!(
+      run(&mut h, &conn("1.2.3.4:5"), &settings).remote,
+      Some("::1".parse().unwrap())
+    );
+
+    let mut h = headers(&[("x-real-ip", "10.2.2.2")]);
+    let origin = run(
+      &mut h,
+      &conn("1.2.3.4:5"),
+      &detecting(vec![custom_header(false, None)]),
+    );
+    assert_eq!(origin.remote, Some("10.2.2.2".parse().unwrap()));
+    assert!(!origin.internal);
+
+    for value in [None, Some("nope"), Some("10.2.2.2:80"), Some("[::1]")] {
+      let mut h = headers(&[("connection", "close"), ("x-request-id", "")]);
+      if let Some(v) = value {
+        h.add(b"x-real-ip", v.as_bytes());
+      }
+      let r = mutate_request_headers(&mut h, &conn("1.2.3.4:5"), &settings, || {
+        "generated".to_string()
+      });
+      assert_eq!(r, Err(401), "{value:?}");
+      assert!(!h.contains(b"connection"));
+      assert!(!h.contains(b"x-forwarded-proto"));
+      assert_eq!(h.get(b"x-request-id"), Some(&b""[..]));
+    }
+  }
+
+  #[test]
+  fn detection_extensions_run_in_order_until_one_finds_the_address() {
+    let settings = detecting(vec![
+      custom_header(true, None),
+      trusted_cidrs(false),
+      IpDetection::Xff {
+        num_trusted_hops: 1,
+        trusted_cidrs: Vec::new(),
+        skip_xff_append: true,
+      },
+    ]);
+    // The untrusted peer's address, appended by the second, is the first one the third skips.
+    let mut h = headers(&[("x-forwarded-for", "1.1.1.1, 2.2.2.2")]);
+    let origin = run(&mut h, &conn("8.8.8.8:5"), &settings);
+    assert_eq!(origin.remote, Some("2.2.2.2".parse().unwrap()));
+    assert_eq!(
+      h.get(b"x-forwarded-for"),
+      Some(&b"1.1.1.1, 2.2.2.2,8.8.8.8"[..])
+    );
+    let mut h = headers(&[("x-forwarded-for", "1.1.1.1"), ("x-real-ip", "3.3.3.3")]);
+    assert_eq!(
+      run(&mut h, &conn("8.8.8.8:5"), &settings).remote,
+      Some("3.3.3.3".parse().unwrap())
+    );
+    assert_eq!(h.get(b"x-forwarded-for"), Some(&b"1.1.1.1"[..]));
+
+    let rejecting = detecting(vec![trusted_cidrs(false), custom_header(false, Some(403))]);
+    let mut h = headers(&[("x-forwarded-for", "1.1.1.1")]);
+    let r = mutate_request_headers(&mut h, &conn("8.8.8.8:5"), &rejecting, String::new);
+    assert_eq!(r, Err(403));
+    assert_eq!(h.get(b"x-forwarded-for"), Some(&b"1.1.1.1,8.8.8.8"[..]));
   }
 
   #[test]

@@ -1439,9 +1439,23 @@ impl Connection {
     }
     let listener_port = self.downstream.local.map(|a| a.port());
     path::normalize_host(&mut headers, settings, listener_port);
-    let remote = (!internal)
-      .then(|| self.mutate_request_headers(&mut headers).remote_address)
-      .flatten();
+    let remote = if internal {
+      None
+    } else {
+      match self.mutate_request_headers(&mut headers) {
+        Ok(origin) => origin.remote_address,
+        Err(status) => {
+          self.stream = Some(self.new_stream(id, Some(headers), true, end_stream, None));
+          self.reply_without_decoding(
+            status,
+            Vec::new(),
+            Vec::new(),
+            "rejecting_because_detection_failed",
+          );
+          return;
+        },
+      }
+    };
     let upgrade_type =
       upgrade::is_upgrade(&headers).then(|| headers.get(b"upgrade").unwrap_or_default().to_vec());
     let mut stream = self.new_stream(id, Some(headers), true, end_stream, remote);
@@ -1466,7 +1480,10 @@ impl Connection {
   }
 
   /// `ConnectionManagerUtility::mutateRequestHeaders`.
-  fn mutate_request_headers(&self, h: &mut HeaderMap) -> request_headers::RequestOrigin {
+  fn mutate_request_headers(
+    &self,
+    h: &mut HeaderMap,
+  ) -> Result<request_headers::RequestOrigin, u32> {
     let env = &self.shared.env;
     request_headers::mutate_request_headers(
       h,
@@ -4499,6 +4516,37 @@ mod tests {
   }
 
   #[test]
+  fn a_failed_original_ip_detection_rejects_the_request() {
+    let mut settings = test_settings();
+    settings.headers.ip_detection = vec![request_headers::IpDetection::CustomHeader {
+      name: b"x-real-ip".to_vec(),
+      allow_trusted_address_checks: false,
+      reject_status: Some(401),
+    }];
+    let (mut c, log) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+    let t = text(&c.on_downstream_data(
+      b"GET / HTTP/1.1\r\nhost: h\r\nx-real-ip: 1.2.3.4\r\n\r\n",
+      false,
+    ));
+    assert_eq!(t, vec!["CONNECT1:backend"]);
+    let t = text(&c.on_upstream_ready(1));
+    assert!(t[0].contains("x-real-ip: 1.2.3.4\r\n"), "{t:?}");
+    c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false);
+    log.lock().unwrap().clear();
+
+    let t = text(&c.on_downstream_data(GET, false));
+    assert!(
+      t[0].starts_with("DOWN:HTTP/1.1 401 Unauthorized\r\n"),
+      "{t:?}"
+    );
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert_eq!(
+      *log.lock().unwrap(),
+      vec!["local_reply(401)", "resp_headers(true)", "complete"]
+    );
+  }
+
+  #[test]
   fn hosts_are_normalized_before_routing() {
     let local: std::net::SocketAddr = "10.0.0.1:8080".parse().unwrap();
     let downstream = DownstreamConnection {
@@ -6341,7 +6389,7 @@ mod tests {
     h.add(b"keep-alive", b"timeout=5");
     h.add(b"x-forwarded-proto", b"https");
     h.add(b"x-request-id", b"given");
-    c.mutate_request_headers(&mut h);
+    c.mutate_request_headers(&mut h).unwrap();
     assert!(!h.contains(b"connection"));
     assert!(!h.contains(b"keep-alive"));
     assert_eq!(h.get(b"te"), Some(&b"trailers"[..]));
@@ -6352,7 +6400,7 @@ mod tests {
     h.add(b"te", b"gzip");
     h.add(b"connection", b"Upgrade");
     h.add(b"upgrade", b"websocket");
-    c.mutate_request_headers(&mut h);
+    c.mutate_request_headers(&mut h).unwrap();
     assert!(h.contains(b"connection"));
     assert_eq!(h.get(b"te"), Some(&b"gzip"[..]));
     assert_eq!(h.get(b":scheme"), Some(&b"http"[..]));

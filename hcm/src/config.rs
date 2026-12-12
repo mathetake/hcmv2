@@ -6,7 +6,13 @@
 
 use crate::codec::http1::Http1Settings;
 use crate::codec::UnderscoreAction;
-use crate::request_headers::{CidrRange, ForwardClientCert, HeaderSettings, InternalAddresses};
+use crate::request_headers::{
+  CidrRange,
+  ForwardClientCert,
+  HeaderSettings,
+  InternalAddresses,
+  IpDetection,
+};
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
 use crate::router::{self, millis, RouterSettings, StrictHeader};
 use crate::upgrade::UpgradeConfig;
@@ -15,6 +21,10 @@ use envoy_types::pb::envoy::config::core::v3::http1_protocol_options as http1;
 use envoy_types::pb::envoy::config::core::v3::http_protocol_options::HeadersWithUnderscoresAction;
 use envoy_types::pb::envoy::config::core::v3::scheme_header_transformation::Transformation;
 use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
+use envoy_types::pb::envoy::extensions::http::original_ip_detection::{
+  custom_header::v3::CustomHeaderConfig,
+  xff::v3::XffConfig,
+};
 use envoy_types::pb::envoy::extensions::filters::http::router::v3::Router;
 use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::{
   http_connection_manager::{
@@ -340,10 +350,12 @@ fn header_settings(
     },
     _ => None,
   };
+  let use_remote_address = hcm.use_remote_address.as_ref().is_some_and(|v| v.value);
   Ok(HeaderSettings {
-    use_remote_address: hcm.use_remote_address.as_ref().is_some_and(|v| v.value),
+    use_remote_address,
     xff_num_trusted_hops: hcm.xff_num_trusted_hops,
     skip_xff_append: hcm.skip_xff_append,
+    ip_detection: ip_detection(hcm, use_remote_address)?,
     via: hcm.via.clone(),
     internal_addresses,
     scheme_to_set,
@@ -362,6 +374,91 @@ fn header_settings(
       .map(|h| h.to_ascii_lowercase().into_bytes())
       .collect(),
   })
+}
+
+const XFF_IP_DETECTION: &str =
+  "type.googleapis.com/envoy.extensions.http.original_ip_detection.xff.v3.XffConfig";
+const CUSTOM_HEADER_IP_DETECTION: &str = "type.googleapis.com/envoy.extensions.http.\
+                                          original_ip_detection.custom_header.v3.\
+                                          CustomHeaderConfig";
+
+/// `original_ip_detection_extensions`, which cannot be mixed with `use_remote_address` or
+/// `xff_num_trusted_hops`.
+fn ip_detection(
+  hcm: &HttpConnectionManager,
+  use_remote_address: bool,
+) -> Result<Vec<IpDetection>, String> {
+  let extensions = &hcm.original_ip_detection_extensions;
+  if extensions.is_empty() {
+    return Ok(Vec::new());
+  }
+  if use_remote_address {
+    return Err(
+      "Original IP detection extensions and use_remote_address may not be mixed".to_string(),
+    );
+  }
+  if hcm.xff_num_trusted_hops > 0 {
+    return Err(
+      "Original IP detection extensions and xff_num_trusted_hops may not be mixed".to_string(),
+    );
+  }
+  extensions
+    .iter()
+    .map(|e| {
+      let any = e.typed_config.as_ref();
+      let value = any.map_or(&[][..], |a| &a.value[..]);
+      let invalid =
+        |err: prost::DecodeError| format!("original IP detection extension '{}': {err}", e.name);
+      match any.map_or("", |a| a.type_url.as_str()) {
+        XFF_IP_DETECTION => {
+          let c = XffConfig::decode(value).map_err(invalid)?;
+          if c.xff_trusted_cidrs.is_some() && c.xff_num_trusted_hops > 0 {
+            return Err("Cannot set both xff_num_trusted_hops and xff_trusted_cidrs".to_string());
+          }
+          Ok(IpDetection::Xff {
+            num_trusted_hops: c.xff_num_trusted_hops,
+            // As in Envoy, a malformed range is skipped.
+            trusted_cidrs: c
+              .xff_trusted_cidrs
+              .iter()
+              .flat_map(|t| &t.cidrs)
+              .filter_map(|r| {
+                CidrRange::new(
+                  &r.address_prefix,
+                  r.prefix_len.as_ref().map_or(0, |v| v.value),
+                )
+                .ok()
+              })
+              .collect(),
+            skip_xff_append: c.skip_xff_append.as_ref().is_none_or(|v| v.value),
+          })
+        },
+        CUSTOM_HEADER_IP_DETECTION => {
+          let c = CustomHeaderConfig::decode(value).map_err(invalid)?;
+          if c.header_name.is_empty() {
+            return Err(format!(
+              "original IP detection extension '{}': header_name is required",
+              e.name
+            ));
+          }
+          Ok(IpDetection::CustomHeader {
+            name: c.header_name.to_ascii_lowercase().into_bytes(),
+            allow_trusted_address_checks: c.allow_extension_to_set_address_as_trusted,
+            reject_status: c.reject_with_status.map(|s| {
+              u32::try_from(s.code)
+                .ok()
+                .filter(|c| (400 ..= 511).contains(c))
+                .unwrap_or(403)
+            }),
+          })
+        },
+        _ => Err(format!(
+          "Original IP detection extension not found: '{}'",
+          e.name
+        )),
+      }
+    })
+    .collect()
 }
 
 /// The filters before the router, and the router's own configuration. As in Envoy, an empty list
@@ -594,6 +691,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.append_x_forwarded_port = false;
   hcm.local_reply_config = None;
   hcm.access_log.clear();
+  hcm.original_ip_detection_extensions.clear();
   hcm.preserve_external_request_id = false;
   hcm.always_set_request_id_in_response = false;
   if !matches!(
@@ -1126,6 +1224,152 @@ mod tests {
   }
 
   #[test]
+  fn original_ip_detection_extensions() {
+    use envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig;
+    use envoy_types::pb::envoy::extensions::http::original_ip_detection::xff::v3::XffTrustedCidrs;
+    use envoy_types::pb::envoy::r#type::v3::HttpStatus;
+    let extension = |name: &str, type_url: &str, m: &dyn Fn() -> Vec<u8>| {
+      with(|e: &mut TypedExtensionConfig| {
+        e.name = name.to_string();
+        e.typed_config = Some(with(|a: &mut Any| {
+          a.type_url = type_url.to_string();
+          a.value = m();
+        }));
+      })
+    };
+    let cidr = |prefix: &str, len: u32| {
+      with(|r: &mut ProtoCidrRange| {
+        r.address_prefix = prefix.to_string();
+        r.prefix_len = u32_value(len);
+      })
+    };
+    let xff = |c: XffConfig| extension("xff", XFF_IP_DETECTION, &move || c.encode_to_vec());
+    let custom = |c: CustomHeaderConfig| {
+      extension("custom", CUSTOM_HEADER_IP_DETECTION, &move || {
+        c.encode_to_vec()
+      })
+    };
+    let status = |code: i32| Some(with(|s: &mut HttpStatus| s.code = code));
+    let mut hcm = base();
+    hcm.original_ip_detection_extensions = vec![
+      custom(with(|c: &mut CustomHeaderConfig| {
+        c.header_name = "X-Real-IP".to_string();
+        c.allow_extension_to_set_address_as_trusted = true;
+        c.reject_with_status = status(429);
+      })),
+      custom(with(|c: &mut CustomHeaderConfig| {
+        c.header_name = "x-other".to_string();
+        c.reject_with_status = status(200);
+      })),
+      custom(with(|c: &mut CustomHeaderConfig| {
+        c.header_name = "x-third".to_string()
+      })),
+      xff(with(|c: &mut XffConfig| {
+        c.xff_trusted_cidrs = Some(with(|t: &mut XffTrustedCidrs| {
+          t.cidrs = vec![cidr("10.0.0.0", 8), cidr("bad", 8), cidr("::1", 128)];
+        }));
+        c.skip_xff_append = Some(with(|v: &mut BoolValue| v.value = false));
+      })),
+      xff(with(|c: &mut XffConfig| c.xff_num_trusted_hops = 2)),
+    ];
+    let c = parse(&hcm).unwrap();
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    assert_eq!(
+      c.headers.ip_detection,
+      vec![
+        IpDetection::CustomHeader {
+          name: b"x-real-ip".to_vec(),
+          allow_trusted_address_checks: true,
+          reject_status: Some(429),
+        },
+        IpDetection::CustomHeader {
+          name: b"x-other".to_vec(),
+          allow_trusted_address_checks: false,
+          reject_status: Some(403),
+        },
+        IpDetection::CustomHeader {
+          name: b"x-third".to_vec(),
+          allow_trusted_address_checks: false,
+          reject_status: None,
+        },
+        IpDetection::Xff {
+          num_trusted_hops: 0,
+          trusted_cidrs: vec![
+            CidrRange::new("10.0.0.0", 8).unwrap(),
+            CidrRange::new("::1", 128).unwrap(),
+          ],
+          skip_xff_append: false,
+        },
+        IpDetection::Xff {
+          num_trusted_hops: 2,
+          trusted_cidrs: Vec::new(),
+          skip_xff_append: true,
+        },
+      ]
+    );
+    for code in [0, 399, 512, -1] {
+      hcm.original_ip_detection_extensions = vec![custom(with(|c: &mut CustomHeaderConfig| {
+        c.header_name = "x".to_string();
+        c.reject_with_status = status(code);
+      }))];
+      assert!(matches!(
+        parse(&hcm).unwrap().headers.ip_detection[..],
+        [IpDetection::CustomHeader {
+          reject_status: Some(403),
+          ..
+        }]
+      ));
+    }
+
+    let err = |hcm: &HttpConnectionManager| parse(hcm).unwrap_err();
+    let mut remote = hcm.clone();
+    remote.use_remote_address = Some(with(|v: &mut BoolValue| v.value = true));
+    assert_eq!(
+      err(&remote),
+      "Original IP detection extensions and use_remote_address may not be mixed"
+    );
+    let mut hops = hcm.clone();
+    hops.xff_num_trusted_hops = 1;
+    assert_eq!(
+      err(&hops),
+      "Original IP detection extensions and xff_num_trusted_hops may not be mixed"
+    );
+    let mut both = hcm.clone();
+    both.original_ip_detection_extensions = vec![xff(with(|c: &mut XffConfig| {
+      c.xff_num_trusted_hops = 1;
+      c.xff_trusted_cidrs = Some(XffTrustedCidrs::default());
+    }))];
+    assert_eq!(
+      err(&both),
+      "Cannot set both xff_num_trusted_hops and xff_trusted_cidrs"
+    );
+    let mut unnamed = hcm.clone();
+    unnamed.original_ip_detection_extensions = vec![custom(CustomHeaderConfig::default())];
+    assert_eq!(
+      err(&unnamed),
+      "original IP detection extension 'custom': header_name is required"
+    );
+    let mut unknown = hcm.clone();
+    unknown.original_ip_detection_extensions = vec![
+      extension("other", "type.googleapis.com/a.A", &Vec::new),
+      with(|e: &mut TypedExtensionConfig| e.name = "untyped".to_string()),
+    ];
+    assert_eq!(
+      err(&unknown),
+      "Original IP detection extension not found: 'other'"
+    );
+    unknown.original_ip_detection_extensions.remove(0);
+    assert_eq!(
+      err(&unknown),
+      "Original IP detection extension not found: 'untyped'"
+    );
+    let mut malformed = hcm;
+    malformed.original_ip_detection_extensions =
+      vec![extension("xff", XFF_IP_DETECTION, &|| vec![0xff])];
+    assert!(err(&malformed).starts_with("original IP detection extension 'xff': "));
+  }
+
+  #[test]
   fn header_settings() {
     let mut hcm = base();
     hcm.use_remote_address = Some(with(|v: &mut BoolValue| v.value = true));
@@ -1158,6 +1402,7 @@ mod tests {
         use_remote_address: true,
         xff_num_trusted_hops: 2,
         skip_xff_append: true,
+        ip_detection: Vec::new(),
         via: "proxy".to_string(),
         internal_addresses: Some(InternalAddresses {
           cidr_ranges: vec![CidrRange::new("10.0.0.0", 8).unwrap()],
