@@ -190,6 +190,8 @@ pub struct Callbacks {
     unsafe extern "C" fn(*mut c_void, u32, *mut usize, *mut usize, *mut usize) -> bool,
   pub get_worker_index: unsafe extern "C" fn(*mut c_void) -> u32,
   pub recreate_stream: unsafe extern "C" fn(*mut c_void, *mut Header, usize) -> bool,
+  pub http_callout:
+    unsafe extern "C" fn(*mut c_void, *mut u64, Buffer, *mut Header, usize, Buffer, u64) -> u32,
   pub define_counter: DefineMetricFn,
   pub define_gauge: DefineMetricFn,
   pub define_histogram: DefineMetricFn,
@@ -429,6 +431,12 @@ pub struct Recorder {
   /// The request has `x-upstream-info`.
   upstream_info: bool,
   metrics: Metrics,
+  /// The request's `x-callout` header.
+  callout: Vec<u8>,
+  /// The request's `x-callout-body` header.
+  callout_body: Vec<u8>,
+  /// How many more callouts to send.
+  callouts_left: u32,
 }
 
 /// # Safety
@@ -500,6 +508,9 @@ pub unsafe fn filter_new(config: *mut c_void) -> *mut c_void {
     respond: Vec::new(),
     upstream_info: false,
     metrics: config.metrics,
+    callout: Vec::new(),
+    callout_body: Vec::new(),
+    callouts_left: 0,
   })) as *mut c_void
 }
 
@@ -649,6 +660,44 @@ impl Recorder {
           .events
           .push(format!("buffer_limit={}", (cb.get_buffer_limit)(envoy)));
         (cb.set_buffer_limit)(envoy, limit);
+      }
+    }
+    let mut callout = Buffer::NULL;
+    if (cb.get_header)(
+      envoy,
+      REQUEST_HEADERS,
+      Buffer::of(b"x-callout"),
+      &mut callout,
+      0,
+      std::ptr::null_mut(),
+    ) {
+      self.callout = callout.bytes().to_vec();
+      let mut again = Buffer::NULL;
+      self.callouts_left = if (cb.get_header)(
+        envoy,
+        REQUEST_HEADERS,
+        Buffer::of(b"x-callout-again"),
+        &mut again,
+        0,
+        std::ptr::null_mut(),
+      ) {
+        2
+      } else {
+        1
+      };
+      let mut body = Buffer::NULL;
+      if (cb.get_header)(
+        envoy,
+        REQUEST_HEADERS,
+        Buffer::of(b"x-callout-body"),
+        &mut body,
+        0,
+        std::ptr::null_mut(),
+      ) {
+        self.callout_body = body.bytes().to_vec();
+      }
+      if self.send_callout(cb, envoy) {
+        return STOP_ITERATION;
       }
     }
     let mut async_mode = Buffer::NULL;
@@ -1151,6 +1200,125 @@ impl Recorder {
     CONTINUE
   }
 
+  /// Sends the callout `x-callout` describes: `<cluster> <path> [<timeout ms>]`, without a `:path`
+  /// for the path `-`, and as a POST of `x-callout-body` if the request has it. Returns whether
+  /// it went.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  unsafe fn send_callout(&mut self, cb: &Callbacks, envoy: *mut c_void) -> bool {
+    self.callouts_left = self.callouts_left.saturating_sub(1);
+    let spec = String::from_utf8_lossy(&self.callout).into_owned();
+    let mut parts = spec.split_whitespace();
+    let cluster = parts.next().unwrap_or_default();
+    let path = parts.next().unwrap_or("/");
+    let timeout = parts.next().and_then(|t| t.parse().ok()).unwrap_or(0);
+    let method: &[u8] = if self.callout_body.is_empty() {
+      b"GET"
+    } else {
+      b"POST"
+    };
+    let mut pairs: Vec<(&[u8], &[u8])> = vec![
+      (b":method", method),
+      (b"Host", b"callout.example.com"),
+      (b"x-callout-from", b"recorder"),
+    ];
+    if path != "-" {
+      pairs.push((b":path", path.as_bytes()));
+    }
+    let mut headers = header_vector(&pairs);
+    let mut id = 0;
+    let result = (cb.http_callout)(
+      envoy,
+      &mut id,
+      Buffer::of(cluster.as_bytes()),
+      headers.as_mut_ptr(),
+      headers.len(),
+      Buffer::of(&self.callout_body),
+      timeout,
+    );
+    if result == 0 {
+      self.events.push(format!("callout({spec})=0 id={id}"));
+    } else {
+      self.events.push(format!("callout({spec})={result}"));
+    }
+    result == 0
+  }
+
+  /// Records the callout's result; a 200 sends the next callout or continues the request, and
+  /// anything else replies with a 403.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`; `headers` and `body` are null or
+  /// point at as many headers and buffers as their sizes say.
+  #[allow(clippy::too_many_arguments)]
+  pub unsafe fn callout_done(
+    &mut self,
+    cb: &Callbacks,
+    envoy: *mut c_void,
+    id: u64,
+    result: u32,
+    headers: *const Header,
+    headers_size: usize,
+    body: *const Buffer,
+    body_size: usize,
+  ) {
+    let mut shown = Vec::new();
+    let mut ok = false;
+    if !headers.is_null() {
+      for i in 0 .. headers_size {
+        let h = &*headers.add(i);
+        let k = Buffer {
+          ptr: h.key_ptr,
+          length: h.key_length,
+        }
+        .bytes();
+        let v = Buffer {
+          ptr: h.value_ptr,
+          length: h.value_length,
+        }
+        .bytes();
+        ok |= k == b":status" && v == b"200";
+        let v = if k == b"x-envoy-upstream-service-time" {
+          "*".into()
+        } else {
+          String::from_utf8_lossy(v)
+        };
+        shown.push(format!("{}: {v}", String::from_utf8_lossy(k)));
+      }
+    }
+    let mut received = Vec::new();
+    if !body.is_null() {
+      for i in 0 .. body_size {
+        received.extend_from_slice((*body.add(i)).bytes());
+      }
+    }
+    self.events.push(format!(
+      "callout_done({id})={result} [{}] body={}",
+      shown.join(", "),
+      String::from_utf8_lossy(&received)
+    ));
+    ok &= result == 0;
+    if ok && self.callouts_left > 0 {
+      ok = self.send_callout(cb, envoy);
+      if ok {
+        return;
+      }
+    }
+    if ok {
+      (cb.continue_decoding)(envoy);
+    } else {
+      (cb.send_response)(
+        envoy,
+        403,
+        std::ptr::null_mut(),
+        0,
+        Buffer::of(b"callout"),
+        Buffer::of(b"recorder_callout"),
+      );
+    }
+  }
+
   /// # Safety
   /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
   pub unsafe fn scheduled(&mut self, cb: &Callbacks, envoy: *mut c_void, event_id: u64) {
@@ -1393,6 +1561,16 @@ macro_rules! export_recorder {
         fn get_worker_index(envoy: *mut c_void) -> u32;
         #[link_name = concat!($prefix, "callback_http_filter_recreate_stream")]
         fn recreate_stream(envoy: *mut c_void, headers: *mut Header, headers_size: usize) -> bool;
+        #[link_name = concat!($prefix, "callback_http_filter_http_callout")]
+        fn http_callout(
+          envoy: *mut c_void,
+          callout_id: *mut u64,
+          cluster: Buffer,
+          headers: *mut Header,
+          headers_size: usize,
+          body: Buffer,
+          timeout_ms: u64,
+        ) -> u32;
         #[link_name = concat!($prefix, "callback_http_filter_config_define_counter")]
         fn define_counter(
           envoy: *mut c_void,
@@ -1530,6 +1708,7 @@ macro_rules! export_recorder {
         get_cluster_host_count,
         get_worker_index,
         recreate_stream,
+        http_callout,
         define_counter,
         define_gauge,
         define_histogram,
@@ -1641,9 +1820,30 @@ macro_rules! export_recorder {
         recorder(filter).stream_complete(&CALLBACKS, envoy)
       }
 
-      // Envoy's HTTP filter requires these hooks. The recorder never starts what they report on.
       #[export_name = concat!($prefix, "on_http_filter_http_callout_done")]
-      pub extern "C" fn http_callout_done() {}
+      #[allow(clippy::too_many_arguments)]
+      pub unsafe extern "C" fn http_callout_done(
+        envoy: *mut c_void,
+        filter: *mut c_void,
+        callout_id: u64,
+        result: u32,
+        headers: *const Header,
+        headers_size: usize,
+        body: *const Buffer,
+        body_size: usize,
+      ) {
+        recorder(filter).callout_done(
+          &CALLBACKS,
+          envoy,
+          callout_id,
+          result,
+          headers,
+          headers_size,
+          body,
+          body_size,
+        )
+      }
+      // Envoy's HTTP filter requires these hooks. The recorder never starts what they report on.
       #[export_name = concat!($prefix, "on_http_filter_http_stream_headers")]
       pub extern "C" fn http_stream_headers() {}
       #[export_name = concat!($prefix, "on_http_filter_http_stream_data")]
@@ -1995,6 +2195,7 @@ mod tests {
     get_cluster_host_count,
     get_worker_index,
     recreate_stream,
+    http_callout,
     define_counter,
     define_gauge,
     define_histogram,
@@ -2299,6 +2500,23 @@ mod tests {
     v: u64,
   ) -> u32 {
     update("record_histogram_value", id, v)
+  }
+
+  /// Sends no callout.
+  unsafe extern "C" fn http_callout(
+    _: *mut c_void,
+    _: *mut u64,
+    cluster: Buffer,
+    _: *mut Header,
+    _: usize,
+    _: Buffer,
+    _: u64,
+  ) -> u32 {
+    call(format!(
+      "callout {}",
+      String::from_utf8_lossy(cluster.bytes())
+    ));
+    4
   }
 
   /// Recreates the stream of `host(20)`, which has the whole request.
@@ -2753,6 +2971,9 @@ mod tests {
       respond: Vec::new(),
       upstream_info: false,
       metrics: Metrics::default(),
+      callout: Vec::new(),
+      callout_body: Vec::new(),
+      callouts_left: 0,
     }
   }
 
@@ -2897,6 +3118,46 @@ mod tests {
         (RESPONSE_HEADERS, b"x-recorder-resp".to_vec())
       ]
     );
+  }
+
+  #[test]
+  fn callout_results_continue_the_request_or_reply() {
+    let headers = header_vector(&[
+      (b":status", b"200"),
+      (b"x-envoy-upstream-service-time", b"3"),
+    ]);
+    let body = [Buffer::of(b"o"), Buffer::of(b"k")];
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    CONTINUED.with(|c| *c.borrow_mut() = false);
+    unsafe {
+      r.callout_done(&CB, host(0), 1, 0, headers.as_ptr(), 2, body.as_ptr(), 2);
+    }
+    assert!(CONTINUED.with(|c| *c.borrow()));
+    assert_eq!(
+      r.events,
+      ["callout_done(1)=0 [:status: 200, x-envoy-upstream-service-time: *] body=ok"]
+    );
+
+    // A second callout that cannot go, a failure and another status all reply.
+    take_calls();
+    r.callout = b"c /p 5".to_vec();
+    r.callouts_left = 1;
+    for (result, headers, size) in [
+      (0, headers.as_ptr(), 2),
+      (1, std::ptr::null(), 0),
+      (0, header_vector(&[(b":status", b"503")]).as_ptr(), 1),
+    ] {
+      SENT.with(|s| *s.borrow_mut() = None);
+      CONTINUED.with(|c| *c.borrow_mut() = false);
+      unsafe {
+        r.callout_done(&CB, host(0), 2, result, headers, size, std::ptr::null(), 0);
+      }
+      assert_eq!(SENT.with(|s| *s.borrow()), Some(403));
+      assert!(!CONTINUED.with(|c| *c.borrow()));
+    }
+    assert_eq!(take_calls(), ["callout c"]);
+    assert_eq!(r.events[2], "callout(c /p 5)=4");
+    assert_eq!(r.events[3], "callout_done(2)=1 [] body=");
   }
 
   #[test]

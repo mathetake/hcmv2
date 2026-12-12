@@ -9,6 +9,9 @@ use crate::filter::{
   FilterScheduler,
   FilterState,
   HeadersStatus,
+  HttpCallout,
+  HttpCalloutError,
+  HttpCalloutResult,
   HttpFilter,
   LocalReply,
   LocalReplyStatus,
@@ -241,6 +244,30 @@ impl FilterChain {
         index: filter,
       },
       event_id,
+    );
+    self.settle(Flow::Continue, &mut out);
+    out
+  }
+
+  /// Runs the `on_http_callout_done` hook of the filter at `filter` with the result of one of its
+  /// callouts, and whatever it asks for.
+  pub fn on_http_callout_done(
+    &mut self,
+    filter: usize,
+    callout_id: u64,
+    result: HttpCalloutResult,
+  ) -> Vec<ChainOutput> {
+    let mut out = Vec::new();
+    if self.reset || self.state.completed || filter >= self.filters.len() {
+      return out;
+    }
+    self.filters[filter].on_http_callout_done(
+      &mut StreamCallbacks {
+        state: &mut self.state,
+        index: filter,
+      },
+      callout_id,
+      result,
     );
     self.settle(Flow::Continue, &mut out);
     out
@@ -921,6 +948,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn dynamic_metadata_mut(&mut self) -> Option<&mut Metadata> {
     Some(&mut self.state.info.dynamic_metadata)
+  }
+
+  fn http_callout(&mut self, callout: HttpCallout) -> Result<u64, HttpCalloutError> {
+    self.state.http_callout(self.index, callout)
   }
 
   fn filter_state(&self) -> Option<&FilterState> {

@@ -3,6 +3,7 @@
 
 use crate::access_log::AccessLog;
 use crate::codec::StreamId;
+use crate::filter::{HttpCallout, HttpCalloutError};
 use crate::filter_state::FilterState;
 use crate::format::{Context, StreamInfo, Timing, UpstreamHost};
 use crate::headers::HeaderMap;
@@ -262,6 +263,17 @@ impl std::fmt::Debug for RouteCache {
   }
 }
 
+/// A callout a filter sent, with its request headers as Envoy builds them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalloutRequest {
+  pub filter: usize,
+  pub callout_id: u64,
+  pub cluster: String,
+  pub headers: HeaderMap,
+  pub body: Vec<u8>,
+  pub timeout_ms: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct StreamState {
   pub request_headers: Option<HeaderMap>,
@@ -308,6 +320,22 @@ pub struct StreamState {
   pub local_reply_config: Option<Arc<LocalReplyConfig>>,
   /// The host a filter asked the first try to go to, and whether only that host will do.
   pub upstream_override_host: Option<(String, bool)>,
+  /// The callouts filters sent; the connection sends them once the hook returns.
+  pub callouts: Vec<CalloutRequest>,
+  /// The last callout ID of each filter, by filter index.
+  pub callout_ids: Vec<u64>,
+}
+
+/// Whether the cluster has a host at some priority. Without a connection to ask, it is taken to.
+fn has_hosts(cluster: &str) -> bool {
+  let mut priority = 0;
+  while let Some((total, ..)) = crate::downstream::cluster_host_count(cluster, priority) {
+    if total > 0 {
+      return true;
+    }
+    priority += 1;
+  }
+  priority == 0
 }
 
 /// Whether `host` is an IP address with an optional port, as `Http::Utility::parseAuthority`
@@ -389,6 +417,49 @@ impl StreamState {
     if self.stream_control_allowed() && self.local_reply.is_none() {
       self.local_reply = Some(reply);
     }
+  }
+
+  /// `http_callout` and `sendHttpCallout`: the request needs `:method`, `:path` and `host`, and its
+  /// cluster a host for the load balancer to pick, as the router replies at once without one.
+  pub fn http_callout(
+    &mut self,
+    filter: usize,
+    callout: HttpCallout,
+  ) -> Result<u64, HttpCalloutError> {
+    let mut headers = HeaderMap::new();
+    for (k, v) in &callout.headers {
+      let k = k.to_ascii_lowercase();
+      headers.add_request_header(if k == b"host" { b":authority" } else { &k }, v);
+    }
+    if ![&b":method"[..], b":path", b":authority"]
+      .iter()
+      .all(|k| headers.contains(k))
+    {
+      return Err(HttpCalloutError::MissingRequiredHeaders);
+    }
+    if !callout.body.is_empty() {
+      headers.set_in_place(b"content-length", callout.body.len().to_string().as_bytes());
+    }
+    if !crate::downstream::cluster_exists(&callout.cluster) {
+      return Err(HttpCalloutError::ClusterNotFound);
+    }
+    if !has_hosts(&callout.cluster) {
+      return Err(HttpCalloutError::CannotCreateRequest);
+    }
+    if self.callout_ids.len() <= filter {
+      self.callout_ids.resize(filter + 1, 0);
+    }
+    self.callout_ids[filter] += 1;
+    let callout_id = self.callout_ids[filter];
+    self.callouts.push(CalloutRequest {
+      filter,
+      callout_id,
+      cluster: callout.cluster,
+      headers,
+      body: callout.body,
+      timeout_ms: callout.timeout_ms,
+    });
+    Ok(callout_id)
   }
 
   /// `recreateStream`, which needs the whole request, and here also a response not yet started.
@@ -653,6 +724,105 @@ impl StreamState {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn callout(cluster: &str, headers: &[(&str, &str)], body: &str) -> HttpCallout {
+    HttpCallout {
+      cluster: cluster.to_string(),
+      headers: headers
+        .iter()
+        .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+        .collect(),
+      body: body.as_bytes().to_vec(),
+      timeout_ms: 7,
+    }
+  }
+
+  const REQUIRED: [(&str, &str); 3] = [(":method", "POST"), (":path", "/x"), ("Host", "a")];
+
+  #[test]
+  fn callouts_need_a_method_a_path_and_a_host() {
+    let mut s = StreamState::default();
+    for missing in 0 .. REQUIRED.len() {
+      let mut headers = REQUIRED.to_vec();
+      headers.remove(missing);
+      assert_eq!(
+        s.http_callout(0, callout("c", &headers, "")),
+        Err(HttpCalloutError::MissingRequiredHeaders)
+      );
+    }
+    let authority = [(":method", "GET"), (":path", "/"), (":authority", "b")];
+    assert_eq!(s.http_callout(0, callout("c", &authority, "")), Ok(1));
+    assert!(s.callouts[0].headers.get(b"content-length").is_none());
+  }
+
+  #[test]
+  fn callout_requests_are_built_as_envoy_builds_them() {
+    let mut s = StreamState::default();
+    let mut headers = REQUIRED.to_vec();
+    headers.extend([("X-A", "1"), ("host", "b"), ("x-a", "2")]);
+    assert_eq!(s.http_callout(2, callout("c", &headers, "body")), Ok(1));
+    let request = &s.callouts[0];
+    assert_eq!((request.filter, request.callout_id), (2, 1));
+    assert_eq!((request.cluster.as_str(), request.timeout_ms), ("c", 7));
+    assert_eq!(request.body, b"body");
+    let entries: Vec<_> = request
+      .headers
+      .iter()
+      .map(|(k, v)| {
+        format!(
+          "{}={}",
+          String::from_utf8_lossy(k),
+          String::from_utf8_lossy(v)
+        )
+      })
+      .collect();
+    assert_eq!(
+      entries,
+      vec![
+        ":method=POST",
+        ":path=/x",
+        ":authority=a,b",
+        "x-a=1",
+        "x-a=2",
+        "content-length=4"
+      ]
+    );
+  }
+
+  #[test]
+  fn callout_ids_count_up_per_filter() {
+    let mut s = StreamState::default();
+    let ids: Vec<_> = [0, 1, 0, 0, 1]
+      .into_iter()
+      .map(|filter| s.http_callout(filter, callout("c", &REQUIRED, "")).unwrap())
+      .collect();
+    assert_eq!(ids, vec![1, 1, 2, 3, 2]);
+  }
+
+  #[test]
+  fn callouts_need_a_cluster_with_hosts() {
+    use crate::downstream::tests::FakeConnection;
+    let mut connection = FakeConnection {
+      missing_clusters: vec!["gone".to_string()],
+      host_counts: [
+        ("empty".to_string(), vec![(0, 0, 0), (0, 0, 0)]),
+        ("backup".to_string(), vec![(0, 0, 0), (2, 0, 0)]),
+        ("unhealthy".to_string(), vec![(1, 0, 0)]),
+      ]
+      .into(),
+      ..Default::default()
+    };
+    crate::downstream::scoped(&mut connection, || {
+      let mut s = StreamState::default();
+      let mut send = |cluster| s.http_callout(0, callout(cluster, &REQUIRED, ""));
+      assert_eq!(send("gone"), Err(HttpCalloutError::ClusterNotFound));
+      assert_eq!(send("empty"), Err(HttpCalloutError::CannotCreateRequest));
+      assert_eq!(send("backup"), Ok(1));
+      assert_eq!(send("unhealthy"), Ok(2));
+      // A cluster without priorities to count is left to the connection.
+      assert_eq!(send("unknown"), Ok(3));
+    });
+  }
 
   #[test]
   fn override_hosts_are_ip_addresses_with_optional_ports() {

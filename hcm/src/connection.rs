@@ -45,6 +45,7 @@ use crate::upgrade::{self, UpgradeConfig};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+mod callout;
 mod shadow;
 
 /// Time and identifiers, injectable for tests.
@@ -235,6 +236,8 @@ enum Timer {
   Drain,
   /// The route timeout of a mirror request.
   Shadow(UpstreamId),
+  /// The route timeout of a filter's callout.
+  Callout(UpstreamId),
   /// The `max_stream_duration_timer_` of the try on the upstream connection, from its connection
   /// on.
   UpstreamDuration(UpstreamId),
@@ -403,6 +406,8 @@ pub struct Connection {
   redirects: RedirectState,
   /// The mirror requests in flight, which can outlive the stream they mirror.
   shadows: Vec<shadow::Shadow>,
+  /// The callouts in flight of the stream's filters.
+  callouts: Vec<callout::Callout>,
   /// The tries kept after their per-try timeouts, which await their responses.
   hedges: Vec<Hedge>,
   /// The kept try whose event is being handled in the current try's place.
@@ -467,6 +472,7 @@ impl Connection {
       go_away_sent: false,
       redirects: RedirectState::default(),
       shadows: Vec::new(),
+      callouts: Vec::new(),
       hedges: Vec::new(),
       focused: None,
     }
@@ -605,6 +611,8 @@ impl Connection {
   pub fn on_upstream_ready(&mut self, id: UpstreamId) -> Vec<Action> {
     if self.is_shadow(id) {
       self.on_shadow_ready(id);
+    } else if self.is_callout(id) {
+      self.on_callout_ready(id);
     } else if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       self.begin_try(id);
       if let Upstream::Connecting {
@@ -673,6 +681,8 @@ impl Connection {
   ) -> Vec<Action> {
     if self.is_shadow(id) {
       self.on_shadow_gone(id, false);
+    } else if self.is_callout(id) {
+      self.on_callout_failure(id, failure, transport_failure_reason);
     } else {
       self.upstream_failure(id, failure, transport_failure_reason);
       self.connect_began(id);
@@ -777,6 +787,8 @@ impl Connection {
   pub fn on_upstream_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) -> Vec<Action> {
     if self.is_shadow(id) {
       self.on_shadow_data(id, data, end_stream);
+    } else if self.is_callout(id) {
+      self.on_callout_data(id, data, end_stream);
     } else if !self.closed {
       let focused = self.focus(id);
       if matches!(self.upstream, Upstream::Ready { id: current } if current == id) {
@@ -794,6 +806,8 @@ impl Connection {
   pub fn on_upstream_close(&mut self, id: UpstreamId) -> Vec<Action> {
     if self.is_shadow(id) {
       self.on_shadow_gone(id, true);
+    } else if self.is_callout(id) {
+      self.on_callout_close(id);
     } else if !self.closed {
       let focused = self.focus(id);
       if matches!(self.upstream, Upstream::Ready { id: current } if current == id) {
@@ -1064,6 +1078,7 @@ impl Connection {
   }
 
   fn take_actions(&mut self) -> Vec<Action> {
+    self.start_callouts();
     std::mem::take(&mut self.actions)
   }
 
@@ -1958,6 +1973,7 @@ impl Connection {
           Timer::ConnectionDuration => self.on_connection_duration(),
           Timer::Drain => self.on_drain_timeout(),
           Timer::Shadow(id) => self.on_shadow_timeout(id),
+          Timer::Callout(id) => self.on_callout_timeout(id),
           Timer::UpstreamDuration(id) => {
             let focused = self.focus(id);
             if self.upstream.id() == Some(id) {
@@ -2853,10 +2869,11 @@ impl Connection {
   }
 
   /// `completeRequest`, then the filters' `onStreamComplete`.
-  fn complete(&self, stream: &mut ActiveStream) {
+  fn complete(&mut self, stream: &mut ActiveStream) {
     let now = self.shared.env.monotonic_nanos();
     stream.chain.state_mut().info.timing.end.get_or_insert(now);
     stream.chain.complete();
+    self.cancel_callouts(stream.id);
   }
 
   /// `ActiveStream::log(DownstreamEnd)`, when the stream is done.
@@ -3192,6 +3209,10 @@ mod tests {
     /// with `x-go-away: graceful` or `x-go-away: now` sends a go away; with `x-go-away: complete`
     /// a graceful one and one at once when the stream completes.
     Control,
+    /// Stops the request headers for a callout to `auth` for the path in `x-callout`, without
+    /// `:path` for `missing`, with the timeout in `x-callout-timeout`; a 200 continues the
+    /// request, any other result replies with a 403.
+    Callout,
   }
 
   thread_local! {
@@ -3247,6 +3268,30 @@ mod tests {
         Behavior::Async => {
           SCHEDULERS.with(|s| s.borrow_mut().push(cb.new_scheduler().unwrap()));
           return HeadersStatus::StopIteration;
+        },
+        Behavior::Callout if headers.contains(b"x-callout") => {
+          let path = headers.get(b"x-callout").unwrap_or_default().to_vec();
+          let timeout_ms = headers
+            .get(b"x-callout-timeout")
+            .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
+            .unwrap_or(0);
+          let mut callout_headers = vec![
+            (b":method".to_vec(), b"GET".to_vec()),
+            (b"Host".to_vec(), b"auth".to_vec()),
+          ];
+          if path != b"missing" {
+            callout_headers.push((b":path".to_vec(), path));
+          }
+          let sent = cb.http_callout(crate::filter::HttpCallout {
+            cluster: "auth".to_string(),
+            headers: callout_headers,
+            body: Vec::new(),
+            timeout_ms,
+          });
+          self.log(&format!("callout({sent:?})"));
+          if sent.is_ok() {
+            return HeadersStatus::StopIteration;
+          }
         },
         Behavior::Control => {
           let (drain, reset) = (headers.contains(b"x-drain"), headers.contains(b"x-reset"));
@@ -3306,6 +3351,42 @@ mod tests {
           ..Default::default()
         }),
         _ => {},
+      }
+    }
+
+    fn on_http_callout_done(
+      &mut self,
+      cb: &mut dyn FilterCallbacks,
+      callout_id: u64,
+      result: crate::filter::HttpCalloutResult,
+    ) {
+      let ok = match &result {
+        crate::filter::HttpCalloutResult::Success { headers, body } => {
+          let names: Vec<_> = headers
+            .iter()
+            .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+            .collect();
+          self.log(&format!("callout_headers({names:?})"));
+          self.log(&format!(
+            "callout_done({callout_id}, {} {})",
+            String::from_utf8_lossy(headers.get(b":status").unwrap_or_default()),
+            String::from_utf8_lossy(body)
+          ));
+          headers.get(b":status") == Some(b"200")
+        },
+        other => {
+          self.log(&format!("callout_done({callout_id}, {other:?})"));
+          false
+        },
+      };
+      if ok {
+        cb.continue_decoding();
+      } else {
+        cb.send_local_reply(LocalReply {
+          status: 403,
+          details: "callout".to_string(),
+          ..Default::default()
+        });
       }
     }
 
@@ -7496,6 +7577,210 @@ mod tests {
       let ready = c.on_upstream_ready(1);
       assert!(!text(&ready)[0].contains("stream-duration"), "{ready:?}");
       assert!(timers(&ready).is_empty(), "{ready:?}");
+    }
+  }
+
+  mod callouts {
+    use super::*;
+
+    fn calling_out(extra: &str) -> (Connection, Arc<Mutex<Vec<String>>>, Vec<String>) {
+      let (mut c, log) = connection(Behavior::Callout);
+      let request = format!("GET / HTTP/1.1\r\nhost: h\r\nx-callout: /check\r\n{extra}\r\n");
+      let t = text(&c.on_downstream_data(request.as_bytes(), false));
+      (c, log, t)
+    }
+
+    fn logged(log: &Arc<Mutex<Vec<String>>>, prefix: &str) -> Vec<String> {
+      log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with(prefix))
+        .cloned()
+        .collect()
+    }
+
+    #[test]
+    fn a_callout_goes_on_its_own_connection_and_its_response_goes_to_the_filter() {
+      let (mut c, log, t) = calling_out("");
+      assert_eq!(t, vec!["CONNECT1:auth"]);
+      assert_eq!(logged(&log, "callout("), vec!["callout(Ok(1))"]);
+      assert_eq!(
+        text(&c.on_upstream_ready(1)),
+        vec!["UP1:GET /check HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: true\r\n\r\n"]
+      );
+      let t =
+        text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false));
+      assert_eq!(t, vec!["RELEASE1", "CONNECT2:backend"]);
+      assert_eq!(
+        logged(&log, "callout_done"),
+        vec!["callout_done(1, 200 ok)"]
+      );
+      c.on_upstream_ready(2);
+      let t = text(&c.on_upstream_data(2, OK, false));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK"), "{t:?}");
+    }
+
+    #[test]
+    fn a_callout_response_carries_the_upstream_service_time() {
+      let (mut c, log, _) = calling_out("");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 200 OK\r\nx-a: 1\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      assert_eq!(
+        logged(&log, "callout_headers"),
+        vec![
+          "callout_headers([\":status\", \"x-a\", \"content-length\", \
+           \"x-envoy-upstream-service-time\"])"
+        ]
+      );
+    }
+
+    #[test]
+    fn a_callout_whose_connection_fails_gets_the_router_reply() {
+      let (mut c, log, _) = calling_out("");
+      let t = text(&c.on_upstream_failure(
+        1,
+        UpstreamFailure::RemoteConnectionFailure,
+        "delayed connect error: 111",
+      ));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 403 Forbidden"), "{t:?}");
+      assert!(!t.iter().any(|a| a.contains("UPCLOSE1")), "{t:?}");
+      assert_eq!(
+        logged(&log, "callout_done"),
+        vec![
+          "callout_done(1, 503 upstream connect error or disconnect/reset before headers. reset \
+           reason: remote connection failure)"
+        ]
+      );
+    }
+
+    #[test]
+    fn an_overflowing_callout_is_marked_overloaded() {
+      let (mut c, log, _) = calling_out("");
+      c.on_upstream_failure(1, UpstreamFailure::Overflow, "");
+      assert_eq!(
+        logged(&log, "callout_done"),
+        vec![
+          "callout_done(1, 503 upstream connect error or disconnect/reset before headers. reset \
+           reason: overflow)"
+        ]
+      );
+    }
+
+    #[test]
+    fn a_callout_times_out_with_a_504_before_its_response_and_a_reset_after() {
+      let (mut c, log, actions) = calling_out_actions("x-callout-timeout: 50\r\n");
+      let token = actions
+        .iter()
+        .find_map(|a| match a {
+          Action::SetTimer { token, ms: 50 } => Some(*token),
+          _ => None,
+        })
+        .unwrap();
+      let t = text(&c.on_timer(token));
+      assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+      assert_eq!(
+        logged(&log, "callout_done"),
+        vec!["callout_done(1, 504 upstream request timeout)"]
+      );
+
+      let (mut c, log, actions) = calling_out_actions("x-callout-timeout: 50\r\n");
+      let token = actions
+        .iter()
+        .find_map(|a| match a {
+          Action::SetTimer { token, ms: 50 } => Some(*token),
+          _ => None,
+        })
+        .unwrap();
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      let t = text(&c.on_timer(token));
+      assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+      assert_eq!(logged(&log, "callout_done"), vec!["callout_done(1, Reset)"]);
+    }
+
+    fn calling_out_actions(extra: &str) -> (Connection, Arc<Mutex<Vec<String>>>, Vec<Action>) {
+      let (mut c, log) = connection(Behavior::Callout);
+      let request = format!("GET / HTTP/1.1\r\nhost: h\r\nx-callout: /check\r\n{extra}\r\n");
+      let actions = c.on_downstream_data(request.as_bytes(), false);
+      (c, log, actions)
+    }
+
+    #[test]
+    fn a_callout_closed_before_or_during_its_response() {
+      let (mut c, log, _) = calling_out("");
+      c.on_upstream_ready(1);
+      let t = text(&c.on_upstream_close(1));
+      assert!(!t.iter().any(|a| a.contains("UPCLOSE1")), "{t:?}");
+      assert_eq!(
+        logged(&log, "callout_done"),
+        vec![
+          "callout_done(1, 503 upstream connect error or disconnect/reset before headers. reset \
+           reason: connection termination)"
+        ]
+      );
+
+      let (mut c, log, _) = calling_out("");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      c.on_upstream_close(1);
+      assert_eq!(logged(&log, "callout_done"), vec!["callout_done(1, Reset)"]);
+
+      let (mut c, log, _) = calling_out("");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\n\r\nuntil close", false);
+      let t = text(&c.on_upstream_close(1));
+      assert_eq!(t, vec!["CONNECT2:backend"]);
+      assert_eq!(
+        logged(&log, "callout_done"),
+        vec!["callout_done(1, 200 until close)"]
+      );
+    }
+
+    #[test]
+    fn a_callout_with_a_bad_response_gets_a_502() {
+      let (mut c, log, _) = calling_out("");
+      c.on_upstream_ready(1);
+      let t = text(&c.on_upstream_data(1, b"garbage\r\n\r\n", false));
+      assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+      assert_eq!(
+        logged(&log, "callout_done"),
+        vec![
+          "callout_done(1, 502 upstream connect error or disconnect/reset before headers. reset \
+           reason: protocol error)"
+        ]
+      );
+    }
+
+    #[test]
+    fn a_callout_without_required_headers_is_not_sent() {
+      let (mut c, log) = connection(Behavior::Callout);
+      let t = text(&c.on_downstream_data(
+        b"GET / HTTP/1.1\r\nhost: h\r\nx-callout: missing\r\n\r\n",
+        false,
+      ));
+      assert_eq!(t, vec!["CONNECT1:backend"]);
+      assert_eq!(
+        logged(&log, "callout("),
+        vec!["callout(Err(MissingRequiredHeaders))"]
+      );
+    }
+
+    #[test]
+    fn callouts_end_with_their_stream_without_results() {
+      let (mut c, log, _) = calling_out("");
+      c.on_upstream_ready(1);
+      let t = text(&c.on_close());
+      assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+      assert!(
+        text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false))
+          .is_empty()
+      );
+      assert!(logged(&log, "callout_done").is_empty());
     }
   }
 

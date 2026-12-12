@@ -14,6 +14,7 @@ use crate::filter::{
   DataStatus,
   FilterCallbacks,
   HeadersStatus,
+  HttpCalloutResult,
   HttpFilter,
   HttpFilterFactory,
   LocalReply,
@@ -473,6 +474,63 @@ impl HttpFilter for ModuleFilter {
     }
   }
 
+  fn on_http_callout_done(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    callout_id: u64,
+    result: HttpCalloutResult,
+  ) {
+    let Some(hook) = self.hooks().http_callout_done else {
+      return;
+    };
+    if self.init_failed() {
+      return;
+    }
+    let (code, response) = match &result {
+      HttpCalloutResult::Success { headers, body } => (0, Some((headers, body))),
+      HttpCalloutResult::Reset => (1, None),
+      HttpCalloutResult::ExceedResponseBufferLimit => (2, None),
+    };
+    let mut headers: Vec<abi::envoy_dynamic_module_type_envoy_http_header> = response
+      .map(|(h, _)| {
+        h.iter()
+          .map(|(k, v)| abi::envoy_dynamic_module_type_envoy_http_header {
+            key_ptr: k.as_ptr() as *mut _,
+            key_length: k.len(),
+            value_ptr: v.as_ptr() as *mut _,
+            value_length: v.len(),
+          })
+          .collect()
+      })
+      .unwrap_or_default();
+    let mut body: Vec<abi::envoy_dynamic_module_type_envoy_buffer> = response
+      .filter(|(_, b)| !b.is_empty())
+      .map(|(_, b)| vec![envoy_buffer(b)])
+      .unwrap_or_default();
+    let (headers_ptr, headers_len) = if headers.is_empty() {
+      (std::ptr::null_mut(), 0)
+    } else {
+      (headers.as_mut_ptr(), headers.len())
+    };
+    let (body_ptr, body_len) = if body.is_empty() {
+      (std::ptr::null_mut(), 0)
+    } else {
+      (body.as_mut_ptr(), body.len())
+    };
+    self.call(cb, |_, e, m| unsafe {
+      hook(
+        e,
+        m,
+        callout_id,
+        code,
+        headers_ptr,
+        headers_len,
+        body_ptr,
+        body_len,
+      )
+    });
+  }
+
   fn on_stream_complete(&mut self, cb: &mut dyn FilterCallbacks) {
     if !self.init_failed() {
       self.call(cb, |h, e, m| unsafe { (h.stream_complete)(e, m) });
@@ -682,6 +740,124 @@ mod tests {
     }
 
     fn continue_encoding(&mut self) {}
+  }
+
+  thread_local! {
+    static CALLOUTS_DONE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+  }
+
+  unsafe extern "C" fn no_op(_: *mut c_void) {}
+
+  unsafe extern "C" fn record_callout_done(
+    envoy: *mut c_void,
+    _: *mut c_void,
+    callout_id: u64,
+    result: u32,
+    headers: *mut abi::envoy_dynamic_module_type_envoy_http_header,
+    headers_size: usize,
+    body: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+    body_size: usize,
+  ) {
+    let text = |p: *const std::os::raw::c_char, n: usize| {
+      String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, n)).into_owned()
+    };
+    let mut seen = format!("{callout_id} {result}");
+    if headers.is_null() {
+      seen += " no headers";
+    }
+    for i in 0 .. headers_size {
+      let h = &*headers.add(i);
+      seen += &format!(
+        " {}={}",
+        text(h.key_ptr, h.key_length),
+        text(h.value_ptr, h.value_length)
+      );
+    }
+    if body.is_null() {
+      seen += " no body";
+    }
+    for i in 0 .. body_size {
+      let b = &*body.add(i);
+      seen += &format!(" [{}]", text(b.ptr, b.length));
+    }
+    // The callbacks are bound while the hook runs.
+    let continued = (*(envoy as *const FilterSlot)).with_callbacks(false, |cb| {
+      cb.continue_decoding();
+      true
+    });
+    seen += &format!(" bound={continued}");
+    CALLOUTS_DONE.with(|c| c.borrow_mut().push(seen));
+  }
+
+  fn module_filter(with_hook: bool) -> ModuleFilter {
+    let dummy = no_op as *mut c_void;
+    let hooks = HttpFilterHooks::resolve_with(|name| match name {
+      "envoy_dynamic_module_v2_on_http_filter_http_callout_done" => {
+        with_hook.then_some(record_callout_done as *mut c_void)
+      },
+      _ => Some(dummy),
+    })
+    .unwrap();
+    let config = Arc::new(ModuleConfig {
+      hooks,
+      config_slot: NonNull::new(Box::into_raw(Box::new(ConfigSlot {
+        metrics: metrics::Definitions::new(),
+      })))
+      .unwrap(),
+      metrics: Default::default(),
+      in_module_config: std::ptr::null(),
+      module: LoadedModule::this_process(),
+    });
+    ModuleFilter {
+      config,
+      slot: Box::default(),
+      // Not null, so that the filter's hooks run; the module never sees it but as an argument.
+      module_filter: std::ptr::NonNull::<u8>::dangling().as_ptr() as *const c_void,
+    }
+  }
+
+  #[test]
+  fn callout_results_reach_the_module_hook() {
+    let mut rec = Recorder {
+      headers: HeaderMap::new(),
+      continued: 0,
+    };
+    let mut response = HeaderMap::new();
+    response.add(b":status", b"200");
+    response.add(b"x-a", b"1");
+    let mut filter = module_filter(true);
+    filter.on_http_callout_done(
+      &mut rec,
+      3,
+      HttpCalloutResult::Success {
+        headers: response.clone(),
+        body: b"ok".to_vec(),
+      },
+    );
+    filter.on_http_callout_done(
+      &mut rec,
+      4,
+      HttpCalloutResult::Success {
+        headers: response,
+        body: Vec::new(),
+      },
+    );
+    filter.on_http_callout_done(&mut rec, 5, HttpCalloutResult::Reset);
+    filter.on_http_callout_done(&mut rec, 6, HttpCalloutResult::ExceedResponseBufferLimit);
+    assert_eq!(
+      CALLOUTS_DONE.with(|c| c.take()),
+      vec![
+        "3 0 :status=200 x-a=1 [ok] bound=true",
+        "4 0 :status=200 x-a=1 no body bound=true",
+        "5 1 no headers no body bound=true",
+        "6 2 no headers no body bound=true",
+      ]
+    );
+    assert_eq!(rec.continued, 4);
+
+    let mut filter = module_filter(false);
+    filter.on_http_callout_done(&mut rec, 1, HttpCalloutResult::Reset);
+    assert!(CALLOUTS_DONE.with(|c| c.take()).is_empty());
   }
 
   #[test]

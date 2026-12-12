@@ -56,6 +56,36 @@ pub struct LocalReply {
   pub grpc_status: Option<u32>,
 }
 
+/// A request a filter sends to a cluster on its own, as Envoy's `AsyncClient::send` does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HttpCallout {
+  pub cluster: String,
+  /// Must include `:method`, `:path` and `host`, which is `:authority`.
+  pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+  pub body: Vec<u8>,
+  /// The route timeout of the request; 0 for none.
+  pub timeout_ms: u64,
+}
+
+/// Why a callout could not be sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpCalloutError {
+  MissingRequiredHeaders,
+  ClusterNotFound,
+  CannotCreateRequest,
+}
+
+/// How a callout ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpCalloutResult {
+  /// The response, the upstream's or the router's local reply.
+  Success { headers: HeaderMap, body: Vec<u8> },
+  /// The stream was reset once the response started.
+  Reset,
+  /// The response body went over the async client's buffer limit.
+  ExceedResponseBufferLimit,
+}
+
 /// What a filter can see and do while one of its hooks runs.
 pub trait FilterCallbacks {
   /// The header map of `kind`, if the stream has it yet.
@@ -142,6 +172,11 @@ pub trait FilterCallbacks {
   fn stream_info(&self) -> Option<StreamInfo<'_>> {
     None
   }
+  /// Sends `callout`, whose result goes to this filter's `on_http_callout_done` with the ID
+  /// returned, unless the stream ends first.
+  fn http_callout(&mut self, _callout: HttpCallout) -> Result<u64, HttpCalloutError> {
+    Err(HttpCalloutError::CannotCreateRequest)
+  }
   /// The stream's filter state.
   fn filter_state(&self) -> Option<&FilterState> {
     None
@@ -199,6 +234,15 @@ pub trait HttpFilter {
   /// Called on the stream's worker thread for each event committed to a scheduler of this
   /// filter, until the stream completes.
   fn on_scheduled(&mut self, _cb: &mut dyn FilterCallbacks, _event_id: u64) {}
+
+  /// Called with the result of a callout this filter sent, until the stream completes.
+  fn on_http_callout_done(
+    &mut self,
+    _cb: &mut dyn FilterCallbacks,
+    _callout_id: u64,
+    _result: HttpCalloutResult,
+  ) {
+  }
 
   /// Called once when the stream ends, however it ends.
   fn on_stream_complete(&mut self, _cb: &mut dyn FilterCallbacks) {}

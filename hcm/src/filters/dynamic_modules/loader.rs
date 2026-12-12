@@ -147,6 +147,16 @@ pub type ScheduledFn = unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, u64
 pub type FilterDestroyFn = unsafe extern "C" fn(FilterModulePtr);
 pub type LocalReplyFn =
   unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, u32, EnvoyBuffer, bool) -> u32;
+pub type HttpCalloutDoneFn = unsafe extern "C" fn(
+  FilterEnvoyPtr,
+  FilterModulePtr,
+  u64,
+  u32,
+  *mut abi::envoy_dynamic_module_type_envoy_http_header,
+  usize,
+  *mut EnvoyBuffer,
+  usize,
+);
 type RouteConfigModulePtr = abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr;
 pub type RouteConfigNewFn = unsafe extern "C" fn(EnvoyBuffer, EnvoyBuffer) -> RouteConfigModulePtr;
 pub type RouteConfigDestroyFn = unsafe extern "C" fn(RouteConfigModulePtr);
@@ -194,6 +204,7 @@ pub struct HttpFilterHooks {
   pub scheduled: ScheduledFn,
   pub filter_destroy: FilterDestroyFn,
   pub local_reply: Option<LocalReplyFn>,
+  pub http_callout_done: Option<HttpCalloutDoneFn>,
 }
 
 impl HttpFilterHooks {
@@ -225,6 +236,8 @@ impl HttpFilterHooks {
       filter_destroy: required!("http_filter_destroy", FilterDestroyFn),
       local_reply: lookup("envoy_dynamic_module_v2_on_http_filter_local_reply")
         .map(|p| unsafe { std::mem::transmute::<*mut c_void, LocalReplyFn>(p) }),
+      http_callout_done: lookup("envoy_dynamic_module_v2_on_http_filter_http_callout_done")
+        .map(|p| unsafe { std::mem::transmute::<*mut c_void, HttpCalloutDoneFn>(p) }),
     })
   }
 }
@@ -240,12 +253,16 @@ mod tests {
     let p = dummy as *mut c_void;
     let all = HttpFilterHooks::resolve_with(|_| Some(p)).unwrap();
     assert!(all.local_reply.is_some());
+    assert!(all.http_callout_done.is_some());
 
-    let without_local_reply = HttpFilterHooks::resolve_with(|name| {
-      (name != "envoy_dynamic_module_v2_on_http_filter_local_reply").then_some(p)
+    let without_optional = HttpFilterHooks::resolve_with(|name| {
+      (name != "envoy_dynamic_module_v2_on_http_filter_local_reply"
+        && name != "envoy_dynamic_module_v2_on_http_filter_http_callout_done")
+        .then_some(p)
     })
     .unwrap();
-    assert!(without_local_reply.local_reply.is_none());
+    assert!(without_optional.local_reply.is_none());
+    assert!(without_optional.http_callout_done.is_none());
   }
 
   #[test]

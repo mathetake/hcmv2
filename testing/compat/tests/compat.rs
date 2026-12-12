@@ -1838,6 +1838,60 @@ fn async_cases() -> Vec<Case> {
   ]
 }
 
+fn callout_cases() -> Vec<Case> {
+  let callout = |spec: &str| req("/", &format!("Host: example.com\r\nx-callout: {spec}\r\n"));
+  vec![
+    (
+      "callout_continues_the_request",
+      vec![callout("backend /"), get("/")],
+    ),
+    (
+      "callout_responses",
+      vec![
+        callout("backend /no-content"),
+        callout("backend /repeated"),
+        callout("backend /chunked"),
+        callout("backend /until-close"),
+        callout("backend /continue"),
+        callout("backend /close"),
+      ],
+    ),
+    (
+      "callout_posts_a_body",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-callout: backend /echo 5000\r\nx-callout-body: hello\r\n",
+      )],
+    ),
+    (
+      "callout_failures",
+      vec![
+        callout("backend /reset"),
+        callout("backend /garbage"),
+        callout("backend /truncated"),
+        callout("dead /"),
+        callout("backend /slow 300"),
+        callout("backend /slow-body 300"),
+      ],
+    ),
+    (
+      "callouts_that_cannot_be_sent",
+      vec![
+        callout("missing /"),
+        callout("empty /"),
+        callout("backend -"),
+      ],
+    ),
+    (
+      "callout_from_the_callout_hook",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-callout: backend /\r\nx-callout-again: 1\r\n",
+      )],
+    ),
+  ]
+}
+
 fn cookie_cases() -> Vec<Case> {
   let with = |cookies: &str| vec![req("/cookie", &format!("Host: example.com\r\n{cookies}"))];
   vec![
@@ -2142,6 +2196,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(per_route_cases());
   cases.extend(cookie_cases());
   cases.extend(async_cases());
+  cases.extend(callout_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());
   cases.extend(grpc_cases());
@@ -2332,12 +2387,14 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
       }
       let mut v1 = observe(&envoy, &backend, Hcm::V1, &steps);
       let mut v2 = observe(&envoy, &backend, Hcm::V2, &steps);
-      if name.starts_with("mirror") {
+      if name.starts_with("mirror") || name.starts_with("callout") {
         for v in [&mut v1, &mut v2] {
-          // A mirror request and the request it mirrors race to the backend, and the HCM appends
-          // the node's address to a mirror's `x-forwarded-for`, where HCM v2 appends the
-          // listener's.
-          v.upstream.sort();
+          // A mirror request and the request it mirrors race to the backend. The HCM appends the
+          // node's address to the `x-forwarded-for` of mirrors and callouts, where HCM v2 appends
+          // the listener's.
+          if name.starts_with("mirror") {
+            v.upstream.sort();
+          }
           for r in v
             .upstream
             .iter_mut()

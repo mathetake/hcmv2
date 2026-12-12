@@ -13,6 +13,8 @@ use crate::filter::{
   FilterScheduler,
   HeaderKind,
   HeaderMap,
+  HttpCallout,
+  HttpCalloutError,
   LocalReply,
   ResponseFrame,
 };
@@ -1356,6 +1358,43 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_recreate_s
   with_callbacks(filter_envoy_ptr, false, |cb| cb.recreate_stream(response))
 }
 
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`, `callout_id_out` null or writable, and
+/// `headers` with `headers_size` headers or null.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_http_callout(
+  filter_envoy_ptr: *mut c_void,
+  callout_id_out: *mut u64,
+  cluster_name: ModuleBuffer,
+  headers: *mut abi::envoy_dynamic_module_type_module_http_header,
+  headers_size: usize,
+  body: ModuleBuffer,
+  timeout_milliseconds: u64,
+) -> u32 {
+  let callout = HttpCallout {
+    cluster: String::from_utf8_lossy(bytes(cluster_name)).into_owned(),
+    headers: module_headers(headers, headers_size),
+    body: bytes(body).to_vec(),
+    timeout_ms: timeout_milliseconds,
+  };
+  let result = with_callbacks(
+    filter_envoy_ptr,
+    Err(HttpCalloutError::CannotCreateRequest),
+    |cb| cb.http_callout(callout),
+  );
+  match result {
+    Ok(id) => {
+      if !callout_id_out.is_null() {
+        *callout_id_out = id;
+      }
+      0
+    },
+    Err(HttpCalloutError::MissingRequiredHeaders) => 1,
+    Err(HttpCalloutError::ClusterNotFound) => 2,
+    Err(HttpCalloutError::CannotCreateRequest) => 4,
+  }
+}
+
 /// The address of the try's host once its upstream connection is ready, which is the
 /// connection's peer: the router's `upstreamHostsAttempted()` and `upstreamRemoteAddress()`.
 fn attempted_host(cb: &dyn FilterCallbacks) -> Option<Vec<u8>> {
@@ -1980,6 +2019,13 @@ mod tests {
 
     fn recreate_stream(&mut self, response: Option<HeaderMap>) -> bool {
       self.state.recreate_stream(response)
+    }
+
+    fn http_callout(
+      &mut self,
+      callout: crate::filter::HttpCallout,
+    ) -> Result<u64, HttpCalloutError> {
+      self.state.http_callout(0, callout)
     }
 
     fn cluster_name(&mut self) -> Option<&str> {
@@ -2717,6 +2763,113 @@ mod tests {
       }));
       assert_eq!(f.cb.state.recreate.take(), Some(None));
     }
+  }
+
+  #[test]
+  fn callouts_are_sent_through_the_abi() {
+    let mut f = Fixture::new();
+    let pairs: [(&[u8], &[u8]); 3] = [(b":method", b"GET"), (b":path", b"/a"), (b"host", b"h")];
+    let mut headers: Vec<_> = pairs
+      .iter()
+      .map(|(k, v)| abi::envoy_dynamic_module_type_module_http_header {
+        key_ptr: k.as_ptr() as *const c_char,
+        key_length: k.len(),
+        value_ptr: v.as_ptr() as *const c_char,
+        value_length: v.len(),
+      })
+      .collect();
+    let obj = f.obj();
+    let mut id = 0;
+    let (h, n) = (headers.as_mut_ptr(), headers.len());
+    // Outside of a hook there is no stream to send it for.
+    assert_eq!(
+      unsafe {
+        envoy_dynamic_module_v2_callback_http_filter_http_callout(
+          obj,
+          &mut id,
+          buf(b"c"),
+          h,
+          n,
+          buf(b""),
+          5,
+        )
+      },
+      4
+    );
+    let sent = f.hook(|obj| unsafe {
+      [
+        envoy_dynamic_module_v2_callback_http_filter_http_callout(
+          obj,
+          &mut id,
+          buf(b"c"),
+          h,
+          n,
+          buf(b"xy"),
+          5,
+        ),
+        envoy_dynamic_module_v2_callback_http_filter_http_callout(
+          obj,
+          std::ptr::null_mut(),
+          buf(b"c"),
+          h,
+          n,
+          buf(b""),
+          0,
+        ),
+        envoy_dynamic_module_v2_callback_http_filter_http_callout(
+          obj,
+          &mut id,
+          buf(b"c"),
+          h,
+          2,
+          buf(b""),
+          0,
+        ),
+        envoy_dynamic_module_v2_callback_http_filter_http_callout(
+          obj,
+          &mut id,
+          buf(b"c"),
+          std::ptr::null_mut(),
+          0,
+          buf(b""),
+          0,
+        ),
+      ]
+    });
+    assert_eq!(sent, [0, 0, 1, 1]);
+    assert_eq!(id, 1);
+    let callouts = &f.cb.state.callouts;
+    assert_eq!(callouts.len(), 2);
+    assert_eq!(
+      (
+        callouts[0].cluster.as_str(),
+        &callouts[0].body[..],
+        callouts[0].timeout_ms
+      ),
+      ("c", &b"xy"[..], 5)
+    );
+    assert_eq!(callouts[0].headers.get(b":authority"), Some(&b"h"[..]));
+    assert_eq!(callouts[1].callout_id, 2);
+
+    use crate::downstream::tests::FakeConnection;
+    let mut connection = FakeConnection {
+      missing_clusters: vec!["c".to_string()],
+      ..Default::default()
+    };
+    let missing = crate::downstream::scoped(&mut connection, || {
+      f.hook(|obj| unsafe {
+        envoy_dynamic_module_v2_callback_http_filter_http_callout(
+          obj,
+          &mut id,
+          buf(b"c"),
+          h,
+          n,
+          buf(b""),
+          0,
+        )
+      })
+    });
+    assert_eq!(missing, 2);
   }
 
   #[test]

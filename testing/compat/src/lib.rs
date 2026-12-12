@@ -1893,6 +1893,9 @@ static_resources:
         - endpoint:
             hostname: live
             address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: empty
+    type: STATIC
+    load_assignment: {{cluster_name: empty}}
 "#
   )
 }
