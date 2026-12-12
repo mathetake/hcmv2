@@ -81,6 +81,8 @@ struct VirtualHost {
   require_tls: TlsRequirementType,
   /// The virtual host's retry policy's `per_try_timeout`, for routes without a retry policy.
   per_try_timeout_ms: Option<u64>,
+  /// The virtual host's retry policy's `per_try_idle_timeout`, likewise.
+  per_try_idle_timeout_ms: Option<u64>,
   retry_policy: Option<RetryPolicy>,
   hedge_on_per_try_timeout: Option<bool>,
   attempt_count_in_request: bool,
@@ -132,6 +134,8 @@ struct Forward {
   timeout_ms: u64,
   /// The route's retry policy's `per_try_timeout`, if the route has a retry policy.
   per_try_timeout_ms: Option<u64>,
+  /// The route's retry policy's `per_try_idle_timeout`, likewise.
+  per_try_idle_timeout_ms: Option<u64>,
   retry_policy: Option<RetryPolicy>,
   hedge_on_per_try_timeout: Option<bool>,
   max_grpc_timeout_ms: Option<u64>,
@@ -340,6 +344,9 @@ pub struct Timeouts {
   /// The per-try timeout in milliseconds, from when the request is complete and has an upstream
   /// connection; 0 for none.
   pub per_try_ms: u64,
+  /// The per-try idle timeout in milliseconds, which each read from the upstream restarts; 0 for
+  /// none.
+  pub per_try_idle_ms: u64,
   /// A per-try timeout does not end the try, since the router would hedge.
   pub hedge_on_per_try_timeout: bool,
   /// A timeout replies 204 instead of 504, for `x-envoy-upstream-rq-timeout-alt-response`.
@@ -894,6 +901,10 @@ impl RouteTable {
     let timeouts = Timeouts {
       global_ms,
       per_try_ms,
+      per_try_idle_ms: f
+        .per_try_idle_timeout_ms
+        .or(vh.per_try_idle_timeout_ms)
+        .unwrap_or(0),
       hedge_on_per_try_timeout,
       alt_response,
       grpc_timeout: is_grpc_request(h)
@@ -1252,6 +1263,10 @@ impl VirtualHost {
         .retry_policy
         .as_ref()
         .map(|p| p.per_try_timeout.as_ref().map_or(0, millis)),
+      per_try_idle_timeout_ms: vh
+        .retry_policy
+        .as_ref()
+        .map(|p| p.per_try_idle_timeout.as_ref().map_or(0, millis)),
       retry_policy: vh.retry_policy.as_ref().map(RetryPolicy::new).transpose()?,
       hedge_on_per_try_timeout: vh.hedge_policy.as_ref().map(|p| p.hedge_on_per_try_timeout),
       attempt_count_in_request: vh.include_request_attempt_count,
@@ -1565,6 +1580,10 @@ impl Forward {
         .retry_policy
         .as_ref()
         .map(|p| p.per_try_timeout.as_ref().map_or(0, millis)),
+      per_try_idle_timeout_ms: ra
+        .retry_policy
+        .as_ref()
+        .map(|p| p.per_try_idle_timeout.as_ref().map_or(0, millis)),
       retry_policy: ra.retry_policy.as_ref().map(RetryPolicy::new).transpose()?,
       hedge_on_per_try_timeout: ra.hedge_policy.as_ref().map(|p| p.hedge_on_per_try_timeout),
       max_grpc_timeout_ms: ra.max_grpc_timeout.as_ref().map(millis),

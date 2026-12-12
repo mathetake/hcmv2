@@ -9,10 +9,9 @@ fn set<T: Default + PartialEq>(v: &T) -> bool {
 }
 
 /// The retry policy fields HCM v2 does not act on.
-fn retry_fields(p: &Option<RetryPolicy>) -> [(&'static str, bool); 7] {
+fn retry_fields(p: &Option<RetryPolicy>) -> [(&'static str, bool); 6] {
   let p = p.clone().unwrap_or_default();
   [
-    ("per_try_idle_timeout", set(&p.per_try_idle_timeout)),
     ("retry_priority", set(&p.retry_priority)),
     ("retry_host_predicate", set(&p.retry_host_predicate)),
     ("retry_options_predicates", set(&p.retry_options_predicates)),
@@ -175,7 +174,7 @@ mod tests {
       rc.virtual_hosts = vec![
         with(|vh: &mut VirtualHost| {
           vh.retry_policy = Some(with(|p: &mut RetryPolicy| {
-            p.per_try_idle_timeout = Some(Duration::default());
+            p.retry_priority = Some(Default::default());
           }));
           vh.include_is_timeout_retry_header = true;
           vh.per_request_buffer_limit_bytes = Some(Default::default());
@@ -198,7 +197,7 @@ mod tests {
       ignored_fields(&rc),
       vec![
         "route_config.request_mirror_policies",
-        "virtual_host.retry_policy.per_try_idle_timeout",
+        "virtual_host.retry_policy.retry_priority",
         "route.stat_prefix",
         "route.route.weighted_clusters.runtime_key_prefix",
         "route.route.weighted_clusters.clusters.metadata_match",

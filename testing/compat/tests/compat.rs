@@ -240,6 +240,11 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     ),
     ("per_try_timeout", vec![req("/slow-per-try", host)]),
     ("hedge_on_per_try_timeout", vec![req("/slow-hedge", host)]),
+    ("per_try_idle_timeout", vec![req("/slow-per-idle", host)]),
+    (
+      "per_try_idle_timeout_after_the_response_started",
+      vec![req("/slow-body-per-idle", host)],
+    ),
     ("no_route_timeout", vec![req("/slow-no-timeout", host)]),
     (
       "timeout_after_response_started",
@@ -298,6 +303,10 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     (
       "retry_per_try_timeout",
       vec![req("/r/per-try/slow-first", retries)],
+    ),
+    (
+      "retry_per_try_idle_timeout",
+      vec![req("/r/per-try-idle/slow-first", retries)],
     ),
     ("retry_4xx", vec![req("/r/4xx/conflict-first", retries)]),
     (

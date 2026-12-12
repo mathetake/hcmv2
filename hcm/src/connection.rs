@@ -160,6 +160,8 @@ enum Timer {
   Route,
   /// The router's per-try timeout.
   PerTry,
+  /// The router's per-try idle timeout, which each read from the upstream restarts.
+  PerTryIdle,
   /// The backoff before a retry.
   Retry,
   /// The HCM's stream idle timeout, `stream_idle_timer_`.
@@ -485,6 +487,18 @@ impl Connection {
         // A response with no request in flight; the upstream connection is out of sync.
         self.finish_upstream(false);
         break;
+      }
+      if matches!(
+        event,
+        ClientEvent::Headers {
+          end_stream: false,
+          ..
+        } | ClientEvent::Data {
+          end_stream: false,
+          ..
+        }
+      ) {
+        self.restart_per_try_idle_timer();
       }
       let mut handshake_failed = false;
       if let ClientEvent::Headers {
@@ -1116,18 +1130,35 @@ impl Connection {
     let Some(s) = self.stream.as_ref() else {
       return;
     };
-    if s.forwarded.is_some()
-      && !s.upstream_response_done
-      && s.timeouts.per_try_ms > 0
-      && !self.is_armed(Timer::PerTry)
-    {
-      self.arm(Timer::PerTry, s.timeouts.per_try_ms);
+    if s.forwarded.is_none() || s.upstream_response_done {
+      return;
     }
+    let (per_try_ms, idle_ms) = (s.timeouts.per_try_ms, s.timeouts.per_try_idle_ms);
+    if per_try_ms > 0 && !self.is_armed(Timer::PerTry) {
+      self.arm(Timer::PerTry, per_try_ms);
+    }
+    if idle_ms > 0 && !self.is_armed(Timer::PerTryIdle) {
+      self.arm(Timer::PerTryIdle, idle_ms);
+    }
+  }
+
+  /// `resetPerTryIdleTimer`, for a read from the upstream that does not end the response.
+  fn restart_per_try_idle_timer(&mut self) {
+    if let Some(s) = self.stream.as_ref() {
+      if self.is_armed(Timer::PerTryIdle) {
+        self.arm(Timer::PerTryIdle, s.timeouts.per_try_idle_ms);
+      }
+    }
+  }
+
+  fn disarm_per_try_timers(&mut self) {
+    self.disarm(Timer::PerTry);
+    self.disarm(Timer::PerTryIdle);
   }
 
   fn stop_router_timers(&mut self) {
     self.disarm(Timer::Route);
-    self.disarm(Timer::PerTry);
+    self.disarm_per_try_timers();
     self.disarm(Timer::Retry);
   }
 
@@ -1158,16 +1189,13 @@ impl Connection {
         match timer {
           Timer::Route => self.on_upstream_timeout("response_timeout"),
           Timer::PerTry => {
-            if !self
-              .stream
-              .as_ref()
-              .is_some_and(|s| s.timeouts.hedge_on_per_try_timeout)
-            {
-              self.finish_upstream(false);
-              if !self.retry_on_reset(ResetReason::LocalReset, true) {
-                self.on_upstream_timeout("upstream_per_try_timeout");
-              }
-            }
+            // The per-try idle timer goes too, so that reads do not restart it.
+            self.disarm(Timer::PerTryIdle);
+            self.on_per_try_timeout("upstream_per_try_timeout");
+          },
+          Timer::PerTryIdle => {
+            self.disarm(Timer::PerTry);
+            self.on_per_try_timeout("upstream_per_try_idle_timeout");
           },
           Timer::Retry => self.do_retry(),
           Timer::StreamIdle => {
@@ -1421,6 +1449,22 @@ impl Connection {
 
   /// The router's `onResponseTimeout` and `onPerTryTimeout` without retries: resets the upstream
   /// request and replies 504, or resets the stream if the response started.
+  /// `onPerTryTimeoutCommon`: unless the router would hedge, the try ends and is retried, or the
+  /// request fails as on a route timeout.
+  fn on_per_try_timeout(&mut self, details: &str) {
+    if self
+      .stream
+      .as_ref()
+      .is_some_and(|s| s.timeouts.hedge_on_per_try_timeout)
+    {
+      return;
+    }
+    self.finish_upstream(false);
+    if !self.retry_on_reset(ResetReason::LocalReset, true) {
+      self.on_upstream_timeout(details);
+    }
+  }
+
   fn on_upstream_timeout(&mut self, details: &str) {
     if !self
       .stream
@@ -1473,7 +1517,7 @@ impl Connection {
       self.send_upstream(held);
       if websocket {
         self.disarm(Timer::Route);
-        self.disarm(Timer::PerTry);
+        self.disarm_per_try_timers();
       }
       return false;
     }
@@ -1543,7 +1587,7 @@ impl Connection {
       s.retry_pending = true;
       s.timeout_retry = timeout_retry;
     }
-    self.disarm(Timer::PerTry);
+    self.disarm_per_try_timers();
     self.arm(Timer::Retry, backoff_ms);
   }
 
@@ -3074,6 +3118,127 @@ mod tests {
     );
     let a = c.on_upstream_data(1, OK, false);
     assert_eq!(timers(&a), [Action::CancelTimer(1), Action::CancelTimer(2)]);
+  }
+
+  fn per_try_idle(
+    f: impl FnOnce(&mut RetryPolicyProto),
+  ) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+    routes_with(|a| {
+      a.retry_policy = Some(crate::with(|p: &mut RetryPolicyProto| {
+        p.per_try_idle_timeout = duration(500);
+        f(p);
+      }))
+    })
+  }
+
+  fn last_timer(actions: &[Action]) -> u64 {
+    actions
+      .iter()
+      .rev()
+      .find_map(|a| match a {
+        Action::SetTimer { token, ms: 500 } => Some(*token),
+        _ => None,
+      })
+      .unwrap_or_else(|| panic!("no per-try idle timer in {actions:?}"))
+  }
+
+  #[test]
+  fn the_per_try_idle_timeout_restarts_with_each_upstream_read() {
+    let (mut c, log) = connection_with_routes(Behavior::Pass, per_try_idle(|_| {}));
+    assert_eq!(
+      timers(&c.on_downstream_data(GET, false)),
+      [Action::SetTimer {
+        token: 1,
+        ms: 15000
+      }]
+    );
+    let a = c.on_upstream_ready(1);
+    assert_eq!(timers(&a), [Action::SetTimer { token: 2, ms: 500 }]);
+    let a = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab", false);
+    assert!(a.contains(&Action::CancelTimer(2)), "{a:?}");
+    assert_eq!(c.on_timer(2), [], "the read restarted it");
+    let a = c.on_upstream_data(1, b"c", false);
+    let idle = last_timer(&a);
+    let t = text(&c.on_timer(idle));
+    assert_eq!(t, vec!["UPCLOSE1", "CLOSE"], "a started response is reset");
+    assert!(log
+      .lock()
+      .unwrap()
+      .contains(&"local_reply(504)".to_string()));
+  }
+
+  #[test]
+  fn the_per_try_idle_timeout_before_a_response_is_a_504_or_a_retry() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, per_try_idle(|_| {}));
+    c.on_downstream_data(GET, false);
+    c.on_upstream_ready(1);
+    let t = text(&c.on_timer(2));
+    assert_eq!(t[0], "UPCLOSE1");
+    assert!(
+      t[1].starts_with("DOWN:HTTP/1.1 504 Gateway Timeout\r\n")
+        && t[1].ends_with("upstream request timeout"),
+      "{t:?}"
+    );
+    assert_eq!(c.on_timer(1), [], "the route timeout stopped too");
+
+    let mut rc = per_try_idle(|p| p.retry_on = "5xx".to_string());
+    rc.virtual_hosts[0].include_is_timeout_retry_header = true;
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+    send(&mut c, GET, 1);
+    let a = c.on_timer(2);
+    assert_eq!(text(&a), vec!["UPCLOSE1"]);
+    assert_eq!(timers(&a), [Action::SetTimer { token: 3, ms: 0 }]);
+    c.on_timer(3);
+    let a = c.on_upstream_ready(2);
+    assert!(
+      text(&a)[0].contains("\r\nx-envoy-is-timeout-retry: true\r\n"),
+      "{a:?}"
+    );
+    assert_eq!(timers(&a), [Action::SetTimer { token: 4, ms: 500 }]);
+  }
+
+  #[test]
+  fn the_per_try_idle_timeout_stops_with_the_response_or_the_per_try_timeout() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, per_try_idle(|_| {}));
+    send(&mut c, GET, 1);
+    let a = c.on_upstream_data(1, OK, false);
+    assert!(a.contains(&Action::CancelTimer(2)), "{a:?}");
+    assert!(
+      !timers(&a)
+        .iter()
+        .any(|t| matches!(t, Action::SetTimer { .. })),
+      "{a:?}"
+    );
+
+    let mut rc = per_try_idle(|p| p.per_try_timeout = duration(1000));
+    rc.virtual_hosts[0].hedge_policy = Some(crate::with(
+      |p: &mut envoy_types::pb::envoy::config::route::v3::HedgePolicy| {
+        p.hedge_on_per_try_timeout = true
+      },
+    ));
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+    c.on_downstream_data(GET, false);
+    let a = c.on_upstream_ready(1);
+    assert_eq!(
+      timers(&a),
+      [
+        Action::SetTimer { token: 2, ms: 1000 },
+        Action::SetTimer { token: 3, ms: 500 }
+      ]
+    );
+    let a = c.on_timer(2);
+    assert_eq!(
+      a,
+      [Action::CancelTimer(3)],
+      "the hedged try has no idle timer"
+    );
+    let a = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n", false);
+    assert!(
+      !timers(&a)
+        .iter()
+        .any(|t| matches!(t, Action::SetTimer { .. })),
+      "{a:?}"
+    );
   }
 
   #[test]

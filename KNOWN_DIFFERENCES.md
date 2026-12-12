@@ -13,7 +13,7 @@ that are known. "Phase" refers to the HCM v2 plan; "accepted" means no change is
 | No shadowing (`request_mirror_policies`) or internal redirects. | Not implemented. | Phase 2 |
 | The retry buffer limit is the route's or virtual host's `request_body_buffer_limit` or `per_request_buffer_limit_bytes`, or else 1 MiB, the default `per_connection_buffer_limit_bytes`; the listener's own setting is not read. | A module cannot learn the listener's buffer limit. | Accepted |
 | Upstream connections come from the cluster's TCP connection pool, not its HTTP/1 connection pool, so the HTTP pool's settings and stats, such as `max_requests_per_connection`, do not apply, and the circuit breakers are those of TCP connections. Load balancing ignores `hash_policy` and `metadata_match`. | HCM v2 does not use Envoy's HTTP pools. | Accepted for the pools; hashing in Phase 2 |
-| `per_try_idle_timeout`, the upstream stream duration of `x-envoy-upstream-stream-duration-ms` and the cluster's `max_stream_duration` are not enforced. Route, per-try and route `max_stream_duration` timeouts are. | Not implemented. | Phase 2 |
+| The upstream stream duration of `x-envoy-upstream-stream-duration-ms` and the cluster's `max_stream_duration` are not enforced. Route, per-try, per-try idle and route `max_stream_duration` timeouts are. | Not implemented. | Phase 2 |
 | `1xx` responses other than `101` are not forwarded. `CONNECT` is not supported: `upgrade_configs` entries and route `upgrade_configs` for it are ignored and named in a warning, and an upgrade config's own `filters` are rejected. | Not implemented. | Phase 3 for `1xx`; `CONNECT` is not planned yet |
 
 ## Headers and protocol

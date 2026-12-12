@@ -547,6 +547,10 @@ const ROUTE_CONFIG: &str = r#"route_config:
         cluster: backend
         timeout: 3s
         retry_policy: {retry_on: 5xx, per_try_timeout: 0.2s}
+    - match: {prefix: "/r/per-try-idle/"}
+      route:
+        cluster: backend
+        retry_policy: {retry_on: 5xx, per_try_idle_timeout: 0.2s}
     - match: {prefix: "/r/4xx/"}
       route:
         cluster: backend
@@ -688,6 +692,14 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route:
         cluster: backend
         retry_policy: {per_try_timeout: 0.2s}
+    - match: {prefix: "/slow-per-idle"}
+      route:
+        cluster: backend
+        retry_policy: {per_try_idle_timeout: 0.2s}
+    - match: {prefix: "/slow-body-per-idle"}
+      route:
+        cluster: backend
+        retry_policy: {per_try_idle_timeout: 0.2s}
     - match: {prefix: "/slow-hedge"}
       route:
         cluster: backend
