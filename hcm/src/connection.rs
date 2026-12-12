@@ -5,6 +5,7 @@
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server};
 use crate::codec::{
   reason_phrase,
+  request_line,
   CodecError,
   ServerCodec,
   ServerEvent,
@@ -17,6 +18,7 @@ use crate::filter_chain::{ChainOutput, FilterChain};
 use crate::headers::HeaderMap;
 use crate::path::{self, PathAction, PathSettings};
 use crate::request_headers::{self, DownstreamConnection, HeaderSettings};
+use crate::router::internal_redirect::RedirectState;
 use crate::router::{
   self,
   Decision,
@@ -283,6 +285,8 @@ pub struct Connection {
   requests: u32,
   /// The stream is the connection's last, and the connection closes without delay after it.
   last_stream: bool,
+  /// The internal redirects of the request, kept across the streams that follow them.
+  redirects: RedirectState,
 }
 
 impl ActiveStream {
@@ -326,6 +330,7 @@ impl Connection {
       soft_drain: false,
       requests: 0,
       last_stream: false,
+      redirects: RedirectState::default(),
     }
   }
 
@@ -516,6 +521,10 @@ impl Connection {
           headers,
           end_stream,
         } if self.retry_on_headers(headers, *end_stream) => break,
+        ClientEvent::Headers {
+          headers,
+          end_stream,
+        } if !handshake_failed && self.internal_redirect(headers, *end_stream) => break,
         ClientEvent::Error(e) if !self.response_started() => {
           let reason = if *e == CodecError::PrematureClose {
             ResetReason::ConnectionTermination
@@ -825,7 +834,20 @@ impl Connection {
     }
   }
 
-  fn start_stream(&mut self, id: StreamId, mut headers: HeaderMap, end_stream: bool) {
+  fn start_stream(&mut self, id: StreamId, headers: HeaderMap, end_stream: bool) {
+    self.redirects = RedirectState::default();
+    self.start_stream_with(id, headers, end_stream, false);
+  }
+
+  /// `decodeHeaders`; an internally created stream, which follows a redirect, has its headers
+  /// mutated already.
+  fn start_stream_with(
+    &mut self,
+    id: StreamId,
+    mut headers: HeaderMap,
+    end_stream: bool,
+    internal: bool,
+  ) {
     self.disarm(Timer::RequestHeaders);
     if headers
       .get(b"expect")
@@ -860,7 +882,9 @@ impl Connection {
     }
     let listener_port = self.downstream.local.map(|a| a.port());
     path::normalize_host(&mut headers, settings, listener_port);
-    self.mutate_request_headers(&mut headers);
+    if !internal {
+      self.mutate_request_headers(&mut headers);
+    }
     let upgrade_type =
       upgrade::is_upgrade(&headers).then(|| headers.get(b"upgrade").unwrap_or_default().to_vec());
     let mut stream = self.new_stream(id, Some(headers), true);
@@ -983,9 +1007,13 @@ impl Connection {
               retry,
               buffer_limit,
             } => {
+              let redirects = selected
+                .as_ref()
+                .is_some_and(|s| self.shared.routes.internal_redirect_policy(s).is_some());
               stream.forwarded = selected.map(|s| (s, cluster));
               stream.timeouts = timeouts;
-              stream.kept_body = retry.as_ref().filter(|r| r.enabled()).map(|_| Vec::new());
+              stream.kept_body =
+                (redirects || retry.as_ref().is_some_and(|r| r.enabled())).then(Vec::new);
               stream.retry = retry;
               stream.buffer_limit =
                 buffer_limit.unwrap_or(match stream.chain.state().buffer_limit {
@@ -1285,21 +1313,28 @@ impl Connection {
     {
       return;
     }
+    self.begin_stream(false);
+  }
+
+  /// The timers and counts of a new stream. A recreated stream has its request already, and keeps
+  /// the start time of the stream it replaces.
+  fn begin_stream(&mut self, recreated: bool) {
     self.stream_begun = true;
     self.idle_since_drain_start = false;
     self.clear_deadline(Timer::ConnectionIdle);
     let t = self.shared.settings.timeouts;
-    if t.max_stream_duration_ms > 0 || self.shared.routes.has_max_stream_durations() {
+    if !recreated && (t.max_stream_duration_ms > 0 || self.shared.routes.has_max_stream_durations())
+    {
       self.stream_began_ms = self.shared.env.monotonic_millis();
     }
     self.stream_idle_ms = t.stream_idle_ms;
     if t.stream_idle_ms > 0 {
       self.set_deadline(Timer::StreamIdle, t.stream_idle_ms);
     }
-    if t.request_ms > 0 {
+    if t.request_ms > 0 && !recreated {
       self.arm(Timer::Request, t.request_ms);
     }
-    if t.request_headers_ms > 0 {
+    if t.request_headers_ms > 0 && !recreated {
       self.arm(Timer::RequestHeaders, t.request_headers_ms);
     }
     if t.max_stream_duration_ms > 0 {
@@ -1557,6 +1592,136 @@ impl Connection {
     self.finish_upstream(reusable);
     self.schedule_retry(backoff_ms, false);
     true
+  }
+
+  /// `setupRedirect` and `convertRequestHeadersForInternalRedirect`: follows the upstream's
+  /// redirect with a new stream, if the route's policy allows it.
+  fn internal_redirect(&mut self, response: &HeaderMap, end_stream: bool) -> bool {
+    let Some(stream) = self.stream.as_ref() else {
+      return false;
+    };
+    let Some((selected, _)) = stream.forwarded.as_ref() else {
+      return false;
+    };
+    let routes = self.shared.routes.clone();
+    let Some(policy) = routes.internal_redirect_policy(selected) else {
+      return false;
+    };
+    let status = response
+      .get(b":status")
+      .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u32>().ok())
+      .unwrap_or(0);
+    // The request must be whole and kept, as redirects are not supported for streaming requests.
+    if !policy.redirects(status)
+      || stream.chain.response_started()
+      || !stream.request_sent
+      || stream.kept_body.is_none()
+    {
+      return false;
+    }
+    let Some(location) = response
+      .get(b"location")
+      .filter(|l| request_line::url_is_valid(l, false))
+    else {
+      return false;
+    };
+    let Some(url) = request_line::parse_absolute_url(location) else {
+      return false;
+    };
+    let Some(request) = stream
+      .chain
+      .state()
+      .request_headers
+      .as_ref()
+      .filter(|h| h.contains(b":path"))
+    else {
+      return false;
+    };
+    let scheme_is_http = request
+      .get(b":scheme")
+      .is_some_and(|s| s.eq_ignore_ascii_case(b"http"))
+      || !self.downstream.ssl;
+    let target_is_http = url.scheme.eq_ignore_ascii_case(b"http");
+    if (!policy.allow_cross_scheme_redirect && scheme_is_http != target_is_http)
+      || self.redirects.count >= policy.max_internal_redirects
+    {
+      return false;
+    }
+    let mut headers = request.clone();
+    for name in &policy.response_headers_to_copy {
+      headers.remove(name);
+      for value in response.get_all(name) {
+        headers.add_request_header(name, value);
+      }
+    }
+    headers.set_in_place(b":scheme", url.scheme);
+    headers.set_in_place(b":authority", url.host_and_port);
+    let path = url.path_and_query;
+    let path = path
+      .iter()
+      .position(|c| *c == b'#')
+      .map_or(path, |i| &path[.. i]);
+    headers.set_in_place(b":path", path);
+    let Some(target) = routes.route(&headers, self.shared.env.random()) else {
+      return false;
+    };
+    if !policy.accepts(
+      &mut self.redirects,
+      routes.route_name(selected),
+      routes.route_name(&target),
+      !scheme_is_http,
+      !target_is_http,
+    ) {
+      return false;
+    }
+    let mut body = stream.kept_body.clone().unwrap_or_default();
+    if status == 303 && !matches!(headers.get(b":method"), Some(b"GET" | b"HEAD")) {
+      headers.set_in_place(b":method", b"GET");
+      headers.remove(b"content-length");
+      body.clear();
+    }
+    self.redirects.count += 1;
+    let original_url = [
+      if scheme_is_http {
+        &b"http"[..]
+      } else {
+        b"https"
+      },
+      b"://",
+      request.get(b":authority").unwrap_or_default(),
+      request.get(b":path").unwrap_or_default(),
+    ]
+    .concat();
+    headers.set_in_place(b"x-envoy-original-url", &original_url);
+    let reusable = end_stream && self.client.reusable();
+    self.finish_upstream(reusable);
+    self.recreate_stream(headers, body);
+    true
+  }
+
+  /// `recreateStream`: the stream ends, and a new one takes over its codec stream with the
+  /// redirected request and the request body.
+  fn recreate_stream(&mut self, headers: HeaderMap, body: Vec<u8>) {
+    let Some(mut old) = self.stream.take() else {
+      return;
+    };
+    old.chain.complete();
+    self.stop_router_timers();
+    self.clear_deadline(Timer::StreamIdle);
+    self.disarm(Timer::StreamDuration);
+    self.duration_timer = false;
+    self.begin_stream(true);
+    self.start_stream_with(old.id, headers, body.is_empty(), true);
+    if !body.is_empty() {
+      if let Some(s) = self.stream.as_mut() {
+        let out = s.chain.decode_data(body, true);
+        self.apply(out);
+      }
+    }
+    self.maybe_finish();
+    if self.stream.is_none() {
+      self.pump();
+    }
   }
 
   /// `maybeRetryReset`: retries after the upstream request failed without a response, if the
@@ -5183,6 +5348,223 @@ mod tests {
       );
       let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
       assert!(text(&c.on_downstream_data(WS, false))[0].starts_with("DOWN:HTTP/1.1 403 "));
+    }
+  }
+
+  mod internal_redirect {
+    use super::*;
+    use envoy_types::pb::envoy::config::route::v3::InternalRedirectPolicy as PolicyProto;
+
+    fn redirecting(f: impl FnOnce(&mut PolicyProto)) -> (Connection, Arc<Mutex<Vec<String>>>) {
+      let rc = routes_with(|a| a.internal_redirect_policy = Some(crate::with(f)));
+      connection_with_routes(Behavior::Pass, rc)
+    }
+
+    const FOUND: &[u8] =
+      b"HTTP/1.1 302 Found\r\nlocation: http://other.example.com/next?q=1#frag\r\ncontent-length: \
+      3\r\n\r\nabc";
+
+    #[test]
+    fn a_302_is_followed_as_a_new_stream() {
+      let (mut c, log) = redirecting(|_| {});
+      send(
+        &mut c,
+        b"POST /first HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nbody",
+        1,
+      );
+      let t = text(&c.on_upstream_data(1, FOUND, false));
+      assert_eq!(t, vec!["UPCLOSE1", "CONNECT2:backend"], "{t:?}");
+      let up = text(&c.on_upstream_ready(2));
+      assert!(
+        up[0].starts_with("UP2:POST /next?q=1 HTTP/1.1\r\nhost: other.example.com\r\n"),
+        "{up:?}"
+      );
+      assert!(
+        up[0].contains("\r\nx-envoy-original-url: http://h/first\r\n"),
+        "{up:?}"
+      );
+      assert!(
+        up[0].ends_with("\r\n\r\nbody"),
+        "the body goes again: {up:?}"
+      );
+      let t = text(&c.on_upstream_data(2, OK, false));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
+      assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+          "req_headers(false)",
+          "req_body(false)",
+          "req_body(true)",
+          "complete",
+          "req_headers(false)",
+          "req_body(true)",
+          "resp_headers(true)",
+          "complete"
+        ]
+      );
+    }
+
+    #[test]
+    fn a_303_turns_the_request_into_a_get() {
+      let (mut c, _) = redirecting(|p| p.redirect_response_codes = vec![303]);
+      send(
+        &mut c,
+        b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nbody",
+        1,
+      );
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 303 See Other\r\nlocation: http://h/get\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      let up = text(&c.on_upstream_ready(2));
+      assert!(up[0].starts_with("UP2:GET /get HTTP/1.1\r\n"), "{up:?}");
+      assert!(!up[0].contains("content-length"), "{up:?}");
+      assert!(up[0].ends_with("\r\n\r\n"), "{up:?}");
+    }
+
+    #[test]
+    fn redirects_that_cannot_be_followed_reach_the_client() {
+      let passes = |c: &mut Connection, response: &[u8]| {
+        let t = text(&c.on_upstream_data(1, response, false));
+        assert!(t[0].starts_with("DOWN:HTTP/1.1 30"), "{t:?}");
+      };
+      // Not a redirect code of the policy, no location, a relative or bad location, or another
+      // scheme.
+      for response in [
+        &b"HTTP/1.1 301 Moved Permanently\r\nlocation: http://h/x\r\ncontent-length: 0\r\n\r\n"[..],
+        b"HTTP/1.1 302 Found\r\ncontent-length: 0\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nlocation: /relative\r\ncontent-length: 0\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nlocation: http://a b/\r\ncontent-length: 0\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nlocation: https://h/x\r\ncontent-length: 0\r\n\r\n",
+      ] {
+        let (mut c, _) = redirecting(|_| {});
+        send(&mut c, GET, 1);
+        passes(&mut c, response);
+      }
+      // The request is not complete.
+      let (mut c, _) = redirecting(|_| {});
+      send(
+        &mut c,
+        b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nbo",
+        1,
+      );
+      passes(&mut c, FOUND);
+      // The body is over the buffer limit.
+      let mut rc = routes_with(|a| a.internal_redirect_policy = Some(Default::default()));
+      rc.virtual_hosts[0].request_body_buffer_limit = Some(crate::with(
+        |v: &mut envoy_types::pb::google::protobuf::UInt64Value| v.value = 2,
+      ));
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      send(
+        &mut c,
+        b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nbody",
+        1,
+      );
+      passes(&mut c, FOUND);
+    }
+
+    #[test]
+    fn redirects_stop_at_the_limit() {
+      let (mut c, _) = redirecting(|p| {
+        p.max_internal_redirects = Some(crate::with(
+          |v: &mut envoy_types::pb::google::protobuf::UInt32Value| v.value = 1,
+        ))
+      });
+      send(&mut c, GET, 1);
+      let again = b"HTTP/1.1 302 Found\r\nlocation: http://h/again\r\ncontent-length: 0\r\n\r\n";
+      c.on_upstream_data(1, again, false);
+      c.on_upstream_ready(2);
+      let t = text(&c.on_upstream_data(2, again, false));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 302 Found\r\n"), "{t:?}");
+
+      // The next request on the connection has its own count.
+      let up = send(&mut c, GET, 3);
+      assert!(up[0].starts_with("UP3:GET / HTTP/1.1\r\n"), "{up:?}");
+      assert_eq!(
+        text(&c.on_upstream_data(3, again, false)),
+        vec!["RELEASE3", "CONNECT4:backend"]
+      );
+    }
+
+    #[test]
+    fn a_redirect_needs_a_route_and_the_predicates() {
+      use envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig;
+      use envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier;
+      // No route for the target.
+      let mut rc = routes_with(|a| a.internal_redirect_policy = Some(Default::default()));
+      rc.virtual_hosts[0].routes[0]
+        .r#match
+        .as_mut()
+        .unwrap()
+        .path_specifier = Some(PathSpecifier::Prefix("/first".to_string()));
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      send(&mut c, b"GET /first HTTP/1.1\r\nhost: h\r\n\r\n", 1);
+      let elsewhere = b"HTTP/1.1 302 Found\r\nlocation: http://h/x\r\ncontent-length: 0\r\n\r\n";
+      let t = text(&c.on_upstream_data(1, elsewhere, false));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 302 Found\r\n"), "{t:?}");
+
+      // A route redirecting to itself is followed once with `previous_routes`.
+      let (mut c, _) = redirecting(|p| {
+        p.max_internal_redirects = Some(crate::with(
+          |v: &mut envoy_types::pb::google::protobuf::UInt32Value| v.value = 5,
+        ));
+        p.predicates = vec![crate::with(|t: &mut TypedExtensionConfig| {
+          t.name = "previous".to_string();
+          t.typed_config = Some(crate::with(
+            |a: &mut envoy_types::pb::google::protobuf::Any| {
+              a.type_url = "type.googleapis.com/envoy.extensions.internal_redirect.previous_routes.\
+                            v3.PreviousRoutesConfig"
+                .to_string()
+            },
+          ));
+        })];
+      });
+      send(&mut c, GET, 1);
+      let again = b"HTTP/1.1 302 Found\r\nlocation: http://h/again\r\ncontent-length: 0\r\n\r\n";
+      c.on_upstream_data(1, again, false);
+      c.on_upstream_ready(2);
+      let t = text(&c.on_upstream_data(2, again, false));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 302 Found\r\n"), "{t:?}");
+    }
+
+    #[test]
+    fn cross_scheme_redirects_can_be_allowed() {
+      let (mut c, _) = redirecting(|p| p.allow_cross_scheme_redirect = true);
+      send(&mut c, b"GET /a HTTP/1.1\r\nhost: h\r\n\r\n", 1);
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 302 Found\r\nlocation: https://s.example:8443\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      let up = text(&c.on_upstream_ready(2));
+      assert!(
+        up[0].starts_with("UP2:GET / HTTP/1.1\r\nhost: s.example:8443\r\n"),
+        "{up:?}"
+      );
+      assert!(
+        up[0].contains("x-envoy-original-url: http://h/a\r\n"),
+        "{up:?}"
+      );
+    }
+
+    #[test]
+    fn copied_response_headers_replace_the_request_headers() {
+      let (mut c, _) =
+        redirecting(|p| p.response_headers_to_copy = vec!["x-a".to_string(), "x-b".to_string()]);
+      send(
+        &mut c,
+        b"GET / HTTP/1.1\r\nhost: h\r\nx-a: old\r\nx-b: old\r\n\r\n",
+        1,
+      );
+      c.on_upstream_data(
+      1,
+      b"HTTP/1.1 302 Found\r\nlocation: http://h/x\r\nx-a: 1\r\nx-a: 2\r\ncontent-length: 0\r\n\r\n",
+      false,
+    );
+      let up = text(&c.on_upstream_ready(2));
+      assert!(up[0].contains("\r\nx-a: 1\r\nx-a: 2\r\n"), "{up:?}");
+      assert!(!up[0].contains("x-b"), "{up:?}");
     }
   }
 }

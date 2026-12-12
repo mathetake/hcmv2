@@ -3,6 +3,7 @@
 //! route's action forwards the request to a cluster, redirects it, or answers it directly.
 
 mod ignored;
+pub mod internal_redirect;
 pub mod matcher;
 pub mod mutation;
 pub mod per_filter;
@@ -110,6 +111,7 @@ struct Route {
   request_body_buffer_limit: Option<u64>,
   per_request_buffer_limit: Option<u64>,
   filter_configs: PerFilterConfigs,
+  name: String,
 }
 
 enum PathMatcher {
@@ -147,6 +149,7 @@ struct Forward {
   cluster_not_found_status: u32,
   /// `upgrade_configs`: lowercased upgrade types and whether they are enabled.
   upgrades: Vec<(String, bool)>,
+  internal_redirect: Option<internal_redirect::InternalRedirectPolicy>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -716,6 +719,20 @@ impl RouteTable {
       .iter()
       .find(|(name, _)| name.as_bytes().eq_ignore_ascii_case(upgrade_type))
       .map(|(_, enabled)| *enabled)
+  }
+
+  /// The route's internal redirect policy, if it handles redirects.
+  pub fn internal_redirect_policy(
+    &self,
+    s: &Selected,
+  ) -> Option<&internal_redirect::InternalRedirectPolicy> {
+    self.forward(s)?.1.internal_redirect.as_ref()
+  }
+
+  /// The route's `name`; empty for the virtual host's TLS redirect.
+  pub fn route_name(&self, s: &Selected) -> &str {
+    s.route
+      .map_or("", |r| self.vhosts[s.vhost].routes[r].name.as_str())
   }
 
   /// The reply status when the route's cluster does not exist.
@@ -1412,6 +1429,7 @@ impl Route {
         .as_ref()
         .map(|v| u64::from(v.value)),
       filter_configs: PerFilterConfigs::new(&r.typed_per_filter_config, new_config)?,
+      name: r.name.clone(),
     })
   }
 
@@ -1602,6 +1620,7 @@ impl Forward {
         _ => 503,
       },
       upgrades,
+      internal_redirect: internal_redirect::InternalRedirectPolicy::new(ra)?,
     })
   }
 }

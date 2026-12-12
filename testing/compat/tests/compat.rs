@@ -52,6 +52,7 @@ fn req(path: &str, headers: &str) -> Step {
 fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
   let host = "Host: example.com\r\n";
   let retries = "Host: retries.example.com\r\n";
+  let redirects = "Host: redirects.example.com\r\n";
   vec![
     ("vhost_exact", vec![req("/", "Host: other.example.com\r\n")]),
     (
@@ -329,6 +330,56 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       ],
     ),
     ("retry_connect_failure", vec![req("/r/dead/", retries)]),
+    ("internal_redirect", vec![req("/ir/found", redirects)]),
+    (
+      "internal_redirect_per_request",
+      vec![req("/ir/found", redirects), req("/ir/found", redirects)],
+    ),
+    (
+      "internal_redirect_with_body",
+      vec![Step::new(
+        b"POST /ir/found HTTP/1.1\r\nHost: redirects.example.com\r\ncontent-length: 4\r\n\r\nbody",
+      )],
+    ),
+    (
+      "internal_redirect_see_other",
+      vec![Step::new(
+        b"POST /ir/see-other HTTP/1.1\r\nHost: redirects.example.com\r\ncontent-length: \
+          4\r\n\r\nbody",
+      )],
+    ),
+    (
+      "internal_redirect_body_over_the_limit",
+      vec![Step::new(
+        b"POST /ir/limited/found HTTP/1.1\r\nHost: redirects.example.com\r\ncontent-length: \
+          5\r\n\r\nbody!",
+      )],
+    ),
+    (
+      "internal_redirect_not_followed",
+      vec![
+        req("/ir/relative", redirects),
+        req("/ir/permanent", redirects),
+        req("/ir/https", redirects),
+        req("/ir/noroute", redirects),
+      ],
+    ),
+    (
+      "internal_redirect_cross_scheme",
+      vec![req("/ir/cross/https", redirects)],
+    ),
+    (
+      "internal_redirect_limit",
+      vec![req("/ir/max/loop", redirects)],
+    ),
+    (
+      "internal_redirect_previous_routes",
+      vec![req("/ir/previous/loop", redirects)],
+    ),
+    (
+      "internal_redirect_to_a_direct_response",
+      vec![req("/ir/direct", redirects)],
+    ),
     ("connect_failure", vec![req("/dead", host)]),
     (
       "retry_post_body",

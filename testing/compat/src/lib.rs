@@ -35,6 +35,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 ///   with `x-upstream-retry`, and `grpc-first` 200 with `grpc-status: 14`. `always-503` always gets
 ///   503 with a body. Other attempts get the default response, or switch protocols if the request
 ///   asks to upgrade.
+/// - `/ir/...`: a redirect with `x-copy: copied` and a body, depending on what the path contains:
+///   `relative` 302 to `/target`, `see-other` 303 and `permanent` 301 to the target, `https` 302 to
+///   the target over https, `loop` 302 to itself, `noroute` 302 to a host without a route for it,
+///   `direct` 302 to a direct response, and otherwise 302 to the target with a query and fragment.
 /// - `/ws...`, for a request that asks to upgrade, depending on the path: `reject` gets 403, `426`
 ///   426 with upgrade headers, `ok` 200 with a body, `close` 101 then `bye` and a close,
 ///   `bad-accept` 101 with a wrong `sec-websocket-accept`, `never` nothing for two seconds, and
@@ -79,6 +83,49 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
     log.lock().unwrap().push(raw);
     if let Some(upgrade) = upgrade.as_deref().filter(|_| path.starts_with("/ws")) {
       return serve_upgrade(conn, buf, &path, upgrade, key.as_deref(), log);
+    }
+    if let Some(redirect_path) = path.strip_prefix("/ir/") {
+      let has = |s: &str| redirect_path.contains(s);
+      let (status, location) = if has("relative") {
+        ("302 Found", "/target".to_string())
+      } else if has("see-other") {
+        (
+          "303 See Other",
+          "http://redirects.example.com/target".to_string(),
+        )
+      } else if has("permanent") {
+        (
+          "301 Moved Permanently",
+          "http://redirects.example.com/target".to_string(),
+        )
+      } else if has("https") {
+        (
+          "302 Found",
+          "https://redirects.example.com/target".to_string(),
+        )
+      } else if has("loop") {
+        ("302 Found", format!("http://redirects.example.com{path}"))
+      } else if has("noroute") {
+        (
+          "302 Found",
+          "http://noroute.example.com/elsewhere".to_string(),
+        )
+      } else if has("direct") {
+        ("302 Found", "http://other.example.com/".to_string())
+      } else {
+        (
+          "302 Found",
+          "http://redirects.example.com/target?q=1#frag".to_string(),
+        )
+      };
+      let response = format!(
+        "HTTP/1.1 {status}\r\nlocation: {location}\r\nx-copy: copied\r\ncontent-length: \
+         5\r\n\r\nmoved"
+      );
+      if conn.write_all(response.as_bytes()).is_err() || close {
+        return;
+      }
+      continue;
     }
     if let Some(retry_path) = path.strip_prefix("/r/") {
       let has = |s: &str| retry_path.contains(s);
@@ -581,6 +628,40 @@ const ROUTE_CONFIG: &str = r#"route_config:
         retry_policy: {retry_on: connect-failure, num_retries: 1}
     - match: {prefix: "/r/"}
       route: {cluster: backend}
+  - name: redirects
+    domains: ["redirects.example.com"]
+    routes:
+    - match: {prefix: "/ir/limited/"}
+      name: limited
+      route: {cluster: backend, internal_redirect_policy: {}}
+      per_request_buffer_limit_bytes: 4
+    - match: {prefix: "/ir/max/"}
+      name: max
+      route: {cluster: backend, internal_redirect_policy: {}}
+    - match: {prefix: "/ir/previous/"}
+      name: previous
+      route:
+        cluster: backend
+        internal_redirect_policy:
+          max_internal_redirects: 5
+          predicates:
+          - name: previous
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.internal_redirect.previous_routes.v3.PreviousRoutesConfig
+    - match: {prefix: "/ir/cross/"}
+      name: cross
+      route: {cluster: backend, internal_redirect_policy: {allow_cross_scheme_redirect: true}}
+    - match: {prefix: "/ir/"}
+      name: follow
+      route:
+        cluster: backend
+        internal_redirect_policy:
+          redirect_response_codes: [302, 303]
+          response_headers_to_copy: [x-copy]
+    - match: {prefix: "/"}
+      name: target
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: target}}]
   - name: perfilter
     domains: ["perfilter.example.com"]
     typed_per_filter_config:

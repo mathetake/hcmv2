@@ -97,9 +97,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
                   .iter()
                   .any(|u| u.upgrade_type == "CONNECT"),
               ),
-              ("internal_redirect_policy", set(&a.internal_redirect_policy)),
-              ("internal_redirect_action", set(&a.internal_redirect_action)),
-              ("max_internal_redirects", set(&a.max_internal_redirects)),
               ("hedge_policy", set(&a.hedge_policy)),
             ],
           );
