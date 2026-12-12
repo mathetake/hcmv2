@@ -3,7 +3,14 @@
 //! [`Action`]s.
 
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server};
-use crate::codec::{reason_phrase, CodecError, ServerCodec, ServerEvent, StreamId};
+use crate::codec::{
+  reason_phrase,
+  CodecError,
+  ServerCodec,
+  ServerEvent,
+  StreamId,
+  UnderscoreAction,
+};
 use crate::config::{ServerHeader, TimeoutSettings};
 use crate::filter::HttpFilterFactory;
 use crate::filter_chain::{ChainOutput, FilterChain};
@@ -73,6 +80,9 @@ pub struct Settings {
   pub path: PathSettings,
   pub max_request_headers_count: usize,
   pub max_request_headers_bytes: usize,
+  pub headers_with_underscores: UnderscoreAction,
+  /// 0 for no limit.
+  pub max_requests_per_connection: u32,
   pub router: RouterSettings,
   pub timeouts: TimeoutSettings,
 }
@@ -86,6 +96,8 @@ impl Default for Settings {
       path: PathSettings::default(),
       max_request_headers_count: 100,
       max_request_headers_bytes: 60 * 1024,
+      headers_with_underscores: UnderscoreAction::Allow,
+      max_requests_per_connection: 0,
       router: RouterSettings::default(),
       timeouts: TimeoutSettings::default(),
     }
@@ -244,6 +256,7 @@ pub struct Connection {
   /// The max connection duration passed with `http1_safe_max_connection_duration`: the next
   /// stream is the last.
   soft_drain: bool,
+  requests: u32,
   /// The stream is the connection's last, and the connection closes without delay after it.
   last_stream: bool,
 }
@@ -257,10 +270,11 @@ impl ActiveStream {
 
 impl Connection {
   pub fn new(shared: Arc<Shared>) -> Self {
-    let codec = Http1Server::new(
+    let mut codec = Http1Server::new(
       shared.settings.max_request_headers_count,
       shared.settings.max_request_headers_bytes,
     );
+    codec.set_underscore_action(shared.settings.headers_with_underscores);
     Self {
       shared,
       codec,
@@ -284,6 +298,7 @@ impl Connection {
       draining: false,
       idle_since_drain_start: false,
       soft_drain: false,
+      requests: 0,
       last_stream: false,
     }
   }
@@ -1140,7 +1155,9 @@ impl Connection {
       self.duration_timer = true;
       self.duration_ms = t.max_stream_duration_ms;
     }
-    self.last_stream |= self.soft_drain;
+    self.requests += 1;
+    let max = self.shared.settings.max_requests_per_connection;
+    self.last_stream |= self.soft_drain || (max > 0 && self.requests >= max);
   }
 
   /// The stream is over: its timers stop, and the connection idle timer starts.
@@ -3532,6 +3549,72 @@ mod tests {
     let a = c.on_upstream_data(2, OK, false);
     assert!(text(&a)[0].contains("connection: close"), "{a:?}");
     assert_eq!(text(&a)[1 ..], ["RELEASE2", "CLOSE"]);
+  }
+
+  fn limited(max_requests_per_connection: u32) -> Connection {
+    let settings = Settings {
+      max_requests_per_connection,
+      ..test_settings()
+    };
+    connection_with_settings(Behavior::Pass, route_to("backend"), settings).0
+  }
+
+  #[test]
+  fn the_last_request_a_connection_may_carry_closes_it() {
+    let mut c = limited(2);
+    send(&mut c, GET, 1);
+    let a = text(&c.on_upstream_data(1, OK, false));
+    assert!(!a[0].contains("connection: close"), "{a:?}");
+    assert_eq!(a[1 ..], ["RELEASE1"]);
+    send(&mut c, GET, 2);
+    let a = text(&c.on_upstream_data(2, OK, false));
+    assert!(a[0].contains("connection: close"), "{a:?}");
+    assert_eq!(
+      a[1 ..],
+      ["RELEASE2", "CLOSE"],
+      "without a delay: the request was complete"
+    );
+  }
+
+  #[test]
+  fn a_pipelined_request_past_the_limit_is_not_served() {
+    let mut c = limited(1);
+    let a = text(&c.on_downstream_data(&[GET, GET].concat(), false));
+    assert_eq!(a, ["CONNECT1:backend"]);
+    c.on_upstream_ready(1);
+    let a = text(&c.on_upstream_data(1, OK, false));
+    assert!(a[0].contains("connection: close"), "{a:?}");
+    assert_eq!(a[1 ..], ["RELEASE1", "CLOSE"]);
+  }
+
+  #[test]
+  fn no_request_limit_by_default() {
+    let mut c = limited(0);
+    for id in 1 .. 4 {
+      send(&mut c, GET, id);
+      let a = text(&c.on_upstream_data(id, OK, false));
+      assert!(!a[0].contains("connection: close"), "{a:?}");
+    }
+  }
+
+  #[test]
+  fn a_header_with_an_underscore_can_be_rejected() {
+    let settings = Settings {
+      headers_with_underscores: UnderscoreAction::Reject,
+      ..test_settings()
+    };
+    let (mut c, log) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+    let a = text(&c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\nx_a: 1\r\n\r\n", false));
+    assert!(
+      a[0].starts_with("DOWN:HTTP/1.1 400 Bad Request\r\n"),
+      "{a:?}"
+    );
+    assert!(a[0].contains("connection: close"), "{a:?}");
+    assert_eq!(a[1], "CLOSE_DELAYED");
+    assert!(log
+      .lock()
+      .unwrap()
+      .contains(&"local_reply(400)".to_string()));
   }
 
   #[test]

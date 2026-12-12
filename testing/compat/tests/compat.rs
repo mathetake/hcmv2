@@ -39,6 +39,8 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
   }
 }
 
+type Case = (&'static str, Vec<Step>);
+
 fn get(path: &str) -> Step {
   Step::new(format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes())
 }
@@ -787,20 +789,41 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     );
   }
   let backend = Backend::start();
-  let envoy = Envoy::start(&envoy_bin, &modules, backend.port);
-
-  let only = std::env::var("COMPAT_CASE").ok();
   let mut failures = Vec::new();
-  for (name, steps) in cases() {
-    if only.as_deref().is_some_and(|o| o != name) {
+  let mut logs = Vec::new();
+  for (common, cases) in [("", cases())]
+    .into_iter()
+    .chain(connection_setting_cases())
+  {
+    let only = std::env::var("COMPAT_CASE").ok();
+    if only
+      .as_deref()
+      .is_some_and(|o| cases.iter().all(|(name, _)| *name != o))
+    {
       continue;
     }
-    let v1 = observe(&envoy, &backend, Hcm::V1, &steps);
-    let v2 = observe(&envoy, &backend, Hcm::V2, &steps);
-    if v1 != v2 {
-      failures.push(format!("=== {name}\n--- v1\n{v1:#?}\n--- v2\n{v2:#?}"));
-    } else if std::env::var_os("COMPAT_VERBOSE").is_some() {
-      eprintln!("=== {name} (same)\n{v1:#?}");
+    let envoy = Envoy::start_with(&envoy_bin, &modules, backend.port, common);
+    let before = failures.len();
+    for (name, steps) in cases {
+      if only.as_deref().is_some_and(|o| o != name) {
+        continue;
+      }
+      let v1 = observe(&envoy, &backend, Hcm::V1, &steps);
+      let v2 = observe(&envoy, &backend, Hcm::V2, &steps);
+      if v1 != v2 {
+        failures.push(format!("=== {name}\n--- v1\n{v1:#?}\n--- v2\n{v2:#?}"));
+      } else if std::env::var_os("COMPAT_VERBOSE").is_some() {
+        eprintln!("=== {name} (same)\n{v1:#?}");
+      }
+    }
+    if failures.len() > before {
+      logs.extend(
+        envoy
+          .log()
+          .lines()
+          .filter(|l| l.contains("[error]") || l.contains("[critical]") || l.contains("[warning]"))
+          .map(str::to_string),
+      );
     }
   }
   assert!(
@@ -808,13 +831,46 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     "{} case(s) differ:\n{}\n\nenvoy log:\n{}",
     failures.len(),
     failures.join("\n"),
-    envoy
-      .log()
-      .lines()
-      .filter(|l| l.contains("[error]") || l.contains("[critical]") || l.contains("[warning]"))
-      .collect::<Vec<_>>()
-      .join("\n")
+    logs.join("\n")
   );
+}
+
+/// Cases that need connection-wide settings of their own, each group run with its
+/// `common_http_protocol_options` entries added.
+fn connection_setting_cases() -> Vec<(&'static str, Vec<Case>)> {
+  vec![
+    (
+      ", max_requests_per_connection: 2, headers_with_underscores_action: DROP_HEADER",
+      vec![
+        (
+          "max_requests_per_connection",
+          vec![get("/"), get("/"), get("/")],
+        ),
+        (
+          "max_requests_per_connection_pipelined",
+          vec![Step::new(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\nGET /a HTTP/1.1\r\nHost: \
+              example.com\r\n\r\nGET /b HTTP/1.1\r\nHost: example.com\r\n\r\n",
+          )
+          .responses(2)],
+        ),
+        (
+          "headers_with_underscores_dropped",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx_under: 1\r\nx-keep: a_b\r\n",
+          )],
+        ),
+      ],
+    ),
+    (
+      ", headers_with_underscores_action: REJECT_REQUEST",
+      vec![(
+        "headers_with_underscores_rejected",
+        vec![req("/", "Host: example.com\r\nx_under: 1\r\n")],
+      )],
+    ),
+  ]
 }
 
 #[test]

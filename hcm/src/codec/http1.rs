@@ -3,7 +3,15 @@
 //! gets `content-length: 0`, and otherwise chunked encoding is used when no length is known.
 
 use super::body::{self, BodyDecoder, BodyEvent, Framing};
-use super::{reason_phrase, request_line, CodecError, ServerCodec, ServerEvent, StreamId};
+use super::{
+  reason_phrase,
+  request_line,
+  CodecError,
+  ServerCodec,
+  ServerEvent,
+  StreamId,
+  UnderscoreAction,
+};
 use crate::headers::HeaderMap;
 use std::collections::VecDeque;
 
@@ -192,6 +200,7 @@ pub struct Http1Server {
   active: Option<ActiveRequest>,
   response_framing: Framing,
   enable_trailers: bool,
+  underscores: UnderscoreAction,
 }
 
 impl Default for Http1Server {
@@ -213,7 +222,12 @@ impl Http1Server {
       active: None,
       response_framing: Framing::None,
       enable_trailers: false,
+      underscores: UnderscoreAction::Allow,
     }
+  }
+
+  pub fn set_underscore_action(&mut self, action: UnderscoreAction) {
+    self.underscores = action;
   }
 
   /// Decode and encode trailers instead of dropping them, like `enable_trailers` in Envoy.
@@ -246,8 +260,18 @@ impl Http1Server {
 
   fn parse_head(&mut self) -> Result<bool, CodecError> {
     let mut raw = vec![httparse::EMPTY_HEADER; self.max_headers];
+    let mut all;
     let mut req = httparse::Request::new(&mut raw);
-    let consumed = match req.parse(&self.buf) {
+    let mut parsed = req.parse(&self.buf);
+    if parsed == Err(httparse::Error::TooManyHeaders) && self.underscores != UnderscoreAction::Allow
+    {
+      // Envoy's codec checks each header for underscores before it counts the headers, and
+      // does not count those it drops, so the limit is checked below instead.
+      all = vec![httparse::EMPTY_HEADER; self.max_header_bytes / 3 + 1];
+      req = httparse::Request::new(&mut all);
+      parsed = req.parse(&self.buf);
+    }
+    let consumed = match parsed {
       Ok(httparse::Status::Complete(n)) => n,
       Ok(httparse::Status::Partial) => {
         if self.buf.len() > self.max_header_bytes {
@@ -273,6 +297,15 @@ impl Http1Server {
 
     let mut wire = HeaderMap::new();
     for h in req.headers.iter() {
+      if self.underscores != UnderscoreAction::Allow && h.name.contains('_') {
+        if self.underscores == UnderscoreAction::Reject {
+          return Err(CodecError::BadRequest("http1.unexpected_underscore"));
+        }
+        continue;
+      }
+      if wire.len() == self.max_headers {
+        return Err(CodecError::HeadersTooLarge("http1.too_many_headers"));
+      }
       wire.add(h.name.as_bytes(), h.value);
     }
     let framing = request_or_response_framing(&wire)?.unwrap_or(Framing::None);
@@ -1037,6 +1070,69 @@ mod tests {
         String::from_utf8_lossy(input)
       );
     }
+  }
+
+  fn decode_with(
+    action: UnderscoreAction,
+    max_headers: usize,
+    request: &[u8],
+  ) -> Result<Vec<String>, CodecError> {
+    let mut s = Http1Server::new(max_headers, 1024);
+    s.set_underscore_action(action);
+    s.dispatch(request, false);
+    match drain(&mut s).into_iter().next() {
+      Some(ServerEvent::Headers { headers, .. }) => Ok(
+        keys(&headers)
+          .into_iter()
+          .filter(|k| !k.starts_with(':'))
+          .collect(),
+      ),
+      Some(ServerEvent::Error(e)) => Err(e),
+      other => panic!("{other:?}"),
+    }
+  }
+
+  #[test]
+  fn headers_with_underscores() {
+    use UnderscoreAction::*;
+    let req = b"GET / HTTP/1.1\r\nhost: h\r\nx_a: 1\r\nx-b: c_d\r\n\r\n";
+    assert_eq!(decode_with(Allow, 100, req).unwrap(), ["x_a=1", "x-b=c_d"]);
+    assert_eq!(decode_with(Drop, 100, req).unwrap(), ["x-b=c_d"]);
+    assert_eq!(
+      decode_with(Reject, 100, req),
+      Err(CodecError::BadRequest("http1.unexpected_underscore"))
+    );
+  }
+
+  #[test]
+  fn dropped_headers_do_not_count_toward_the_limit() {
+    use UnderscoreAction::*;
+    let req = b"GET / HTTP/1.1\r\na: 1\r\nx_1: 1\r\nx_2: 1\r\nx_3: 1\r\nb: 2\r\n\r\n";
+    assert_eq!(decode_with(Drop, 2, req).unwrap(), ["a=1", "b=2"]);
+    assert_eq!(
+      decode_with(Allow, 2, req),
+      Err(CodecError::HeadersTooLarge("http1.too_many_headers"))
+    );
+    let req = b"GET / HTTP/1.1\r\na: 1\r\nx_1: 1\r\nb: 2\r\nc: 3\r\n\r\n";
+    assert_eq!(
+      decode_with(Drop, 2, req),
+      Err(CodecError::HeadersTooLarge("http1.too_many_headers"))
+    );
+  }
+
+  #[test]
+  fn the_first_of_too_many_headers_and_an_underscore_wins() {
+    use UnderscoreAction::*;
+    let req = b"GET / HTTP/1.1\r\na: 1\r\nb: 2\r\nc: 3\r\nx_d: 4\r\n\r\n";
+    assert_eq!(
+      decode_with(Reject, 2, req),
+      Err(CodecError::HeadersTooLarge("http1.too_many_headers"))
+    );
+    let req = b"GET / HTTP/1.1\r\nx_a: 1\r\nb: 2\r\nc: 3\r\nd: 4\r\n\r\n";
+    assert_eq!(
+      decode_with(Reject, 2, req),
+      Err(CodecError::BadRequest("http1.unexpected_underscore"))
+    );
   }
 
   #[test]

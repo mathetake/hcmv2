@@ -93,6 +93,8 @@ impl HcmConfig {
           path: config.path.clone(),
           max_request_headers_count: config.max_request_headers_count as usize,
           max_request_headers_bytes: config.max_request_headers_kb as usize * 1024,
+          headers_with_underscores: config.headers_with_underscores,
+          max_requests_per_connection: config.max_requests_per_connection,
           router: config.router.clone(),
           timeouts: config.timeouts,
         },

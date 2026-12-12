@@ -10,6 +10,16 @@ use crate::headers::HeaderMap;
 
 pub type StreamId = u64;
 
+/// What the server codec does with a request header whose name has an underscore, as
+/// `headers_with_underscores_action` says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UnderscoreAction {
+  #[default]
+  Allow,
+  Reject,
+  Drop,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecError {
   BadRequest(&'static str),

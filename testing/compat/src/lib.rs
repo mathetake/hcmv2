@@ -280,7 +280,14 @@ fn free_port() -> u16 {
 impl Envoy {
   /// Starts `envoy_bin` with modules from `module_dir` and waits until it is ready.
   pub fn start(envoy_bin: &Path, module_dir: &Path, backend_port: u16) -> Self {
-    Self::try_start(envoy_bin, module_dir, backend_port, true).unwrap_or_else(|e| panic!("{e}"))
+    Self::start_with(envoy_bin, module_dir, backend_port, "")
+  }
+
+  /// Like `start`, with `common` added to both HCMs' `common_http_protocol_options`, as
+  /// `key: value` entries each starting with a comma.
+  pub fn start_with(envoy_bin: &Path, module_dir: &Path, backend_port: u16, common: &str) -> Self {
+    Self::try_start_with(envoy_bin, module_dir, backend_port, true, common)
+      .unwrap_or_else(|e| panic!("{e}"))
   }
 
   /// Like `start`, but returns Envoy's log if it exits, and loads HCM v2 with `load_globally` as
@@ -290,6 +297,16 @@ impl Envoy {
     module_dir: &Path,
     backend_port: u16,
     load_globally: bool,
+  ) -> Result<Self, String> {
+    Self::try_start_with(envoy_bin, module_dir, backend_port, load_globally, "")
+  }
+
+  fn try_start_with(
+    envoy_bin: &Path,
+    module_dir: &Path,
+    backend_port: u16,
+    load_globally: bool,
+    common: &str,
   ) -> Result<Self, String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -307,6 +324,7 @@ impl Envoy {
       admin_port,
       backend_port,
       load_globally,
+      common,
     );
     let config_path = dir.join("envoy.yaml");
     std::fs::write(&config_path, config).unwrap();
@@ -602,14 +620,14 @@ const ROUTE_CONFIG: &str = r#"route_config:
 
 /// The same `HttpConnectionManager` for both listeners, as the YAML of a `typed_config` indented
 /// by `indent` spaces. Only the stat prefix and the recorder module and trace file differ.
-fn hcm_yaml(indent: usize, stat_prefix: &str, recorder: &str, trace: &str) -> String {
+fn hcm_yaml(indent: usize, stat_prefix: &str, recorder: &str, trace: &str, common: &str) -> String {
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
 stat_prefix: {stat_prefix}
 request_headers_timeout: 0.5s
 request_timeout: 1s
 drain_timeout: 0.5s
-common_http_protocol_options: {{idle_timeout: 1s}}
+common_http_protocol_options: {{idle_timeout: 1s{common}}}
 normalize_path: true
 merge_slashes: true
 internal_address_config:
@@ -644,18 +662,21 @@ fn config_yaml(
   admin: u16,
   backend: u16,
   load_globally: bool,
+  common: &str,
 ) -> String {
   let v1_hcm = hcm_yaml(
     10,
     "v1",
     "hcm_v2_recorder_v1",
     &dir.join("v1.trace").display().to_string(),
+    common,
   );
   let v2_hcm = hcm_yaml(
     12,
     "v2",
     "hcm_v2_recorder_v2",
     &dir.join("v2.trace").display().to_string(),
+    common,
   );
   format!(
     r#"

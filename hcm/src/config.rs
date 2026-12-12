@@ -4,9 +4,11 @@
 //! Fields that HCM v2 does not act on yet are reported by [`Config::unsupported`] rather than
 //! rejected, so that existing configurations load.
 
+use crate::codec::UnderscoreAction;
 use crate::request_headers::{CidrRange, ForwardClientCert, HeaderSettings, InternalAddresses};
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
 use crate::router::{self, millis, RouterSettings, StrictHeader};
+use envoy_types::pb::envoy::config::core::v3::http_protocol_options::HeadersWithUnderscoresAction;
 use envoy_types::pb::envoy::config::core::v3::scheme_header_transformation::Transformation;
 use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
 use envoy_types::pb::envoy::extensions::filters::http::router::v3::Router;
@@ -42,6 +44,9 @@ pub struct Config {
   pub path: PathSettings,
   pub max_request_headers_kb: u32,
   pub max_request_headers_count: u32,
+  pub headers_with_underscores: UnderscoreAction,
+  /// `common_http_protocol_options.max_requests_per_connection`, 0 for no limit.
+  pub max_requests_per_connection: u32,
   /// How long the connection waits for the client to close first after an error reply.
   pub delayed_close_timeout: Duration,
   pub timeouts: TimeoutSettings,
@@ -184,6 +189,17 @@ impl Config {
       path: path_settings(&hcm)?,
       max_request_headers_kb: hcm.max_request_headers_kb.as_ref().map_or(60, |v| v.value),
       max_request_headers_count: common.max_headers_count.as_ref().map_or(100, |v| v.value),
+      headers_with_underscores: match HeadersWithUnderscoresAction::try_from(
+        common.headers_with_underscores_action,
+      ) {
+        Ok(HeadersWithUnderscoresAction::RejectRequest) => UnderscoreAction::Reject,
+        Ok(HeadersWithUnderscoresAction::DropHeader) => UnderscoreAction::Drop,
+        _ => UnderscoreAction::Allow,
+      },
+      max_requests_per_connection: common
+        .max_requests_per_connection
+        .as_ref()
+        .map_or(0, |v| v.value),
       delayed_close_timeout: hcm.delayed_close_timeout.as_ref().map_or(
         Duration::from_secs(1),
         |d| {
@@ -487,6 +503,8 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.http1_safe_max_connection_duration = false;
   if let Some(common) = &mut hcm.common_http_protocol_options {
     common.max_headers_count = None;
+    common.headers_with_underscores_action = 0;
+    common.max_requests_per_connection = None;
     common.idle_timeout = None;
     common.max_connection_duration = None;
     common.max_stream_duration = None;
@@ -666,7 +684,43 @@ mod tests {
     assert_eq!(c.max_request_headers_count, 100);
     assert_eq!(c.delayed_close_timeout, Duration::from_secs(1));
     assert_eq!(c.timeouts, TimeoutSettings::default());
+    assert_eq!(c.headers_with_underscores, UnderscoreAction::Allow);
+    assert_eq!(c.max_requests_per_connection, 0);
     assert!(c.unsupported.is_empty());
+  }
+
+  #[test]
+  fn connection_limits() {
+    for (action, want) in [
+      (
+        HeadersWithUnderscoresAction::RejectRequest,
+        UnderscoreAction::Reject,
+      ),
+      (
+        HeadersWithUnderscoresAction::DropHeader,
+        UnderscoreAction::Drop,
+      ),
+      (HeadersWithUnderscoresAction::Allow, UnderscoreAction::Allow),
+    ] {
+      let mut hcm = base();
+      hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
+        o.headers_with_underscores_action = action as i32;
+        o.max_requests_per_connection = u32_value(3);
+      }));
+      let c = parse(&hcm).unwrap();
+      assert_eq!(c.headers_with_underscores, want);
+      assert_eq!(c.max_requests_per_connection, 3);
+      assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    }
+    let mut hcm = base();
+    hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
+      o.headers_with_underscores_action = 99;
+    }));
+    assert_eq!(
+      parse(&hcm).unwrap().headers_with_underscores,
+      UnderscoreAction::Allow,
+      "an unknown action allows, as the HCM's default"
+    );
   }
 
   #[test]
@@ -708,7 +762,7 @@ mod tests {
 
     hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
       o.max_connection_duration = pb(2500);
-      o.max_requests_per_connection = u32_value(3);
+      o.max_response_headers_kb = u32_value(3);
     }));
     let c = parse(&hcm).unwrap();
     assert_eq!(c.timeouts.idle_ms, 3_600_000);
@@ -776,7 +830,7 @@ mod tests {
     hcm.tracing = Some(Tracing::default());
     hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
       o.max_headers_count = u32_value(7);
-      o.max_requests_per_connection = u32_value(1);
+      o.max_response_headers_kb = u32_value(1);
     }));
     hcm.internal_address_config = Some(with(|c: &mut InternalAddressConfig| c.unix_sockets = true));
     hcm.scheme_header_transformation = Some(with(|t: &mut SchemeHeaderTransformation| {
