@@ -174,6 +174,13 @@ impl PartialEq for ForwardClientCertMatcher {
 
 impl Eq for ForwardClientCertMatcher {}
 
+/// `add_user_agent`: the server's node, which requests name as their downstream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserAgent {
+  pub cluster: String,
+  pub node: String,
+}
+
 /// An `original_ip_detection_extensions` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpDetection {
@@ -277,6 +284,7 @@ pub struct HeaderSettings {
   pub forward_client_cert: ForwardClientCert,
   pub client_cert_details: ClientCertDetails,
   pub forward_client_cert_matcher: Option<ForwardClientCertMatcher>,
+  pub user_agent: Option<UserAgent>,
   /// `forward_proto_config`: the restored local ports that name the scheme.
   pub https_destination_ports: Vec<u32>,
   pub http_destination_ports: Vec<u32>,
@@ -299,6 +307,7 @@ impl Default for HeaderSettings {
       forward_client_cert: ForwardClientCert::Sanitize,
       client_cert_details: ClientCertDetails::default(),
       forward_client_cert_matcher: None,
+      user_agent: None,
       https_destination_ports: Vec::new(),
       http_destination_ports: Vec::new(),
     }
@@ -435,6 +444,22 @@ pub fn mutate_request_headers(
     h.set_in_place(b"x-envoy-internal", b"true");
   } else {
     clean_internal_headers(h, edge, internal_only_headers);
+  }
+
+  if let Some(user_agent) = &settings.user_agent {
+    h.set_in_place(
+      b"x-envoy-downstream-service-cluster",
+      user_agent.cluster.as_bytes(),
+    );
+    if h.get(b"user-agent").is_none_or(|v| v.is_empty()) {
+      h.set_in_place(b"user-agent", user_agent.cluster.as_bytes());
+    }
+    if !user_agent.node.is_empty() {
+      h.set_in_place(
+        b"x-envoy-downstream-service-node",
+        user_agent.node.as_bytes(),
+      );
+    }
   }
 
   if !settings.via.is_empty() {

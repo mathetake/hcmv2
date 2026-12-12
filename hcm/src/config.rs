@@ -14,6 +14,7 @@ use crate::request_headers::{
   HeaderSettings,
   InternalAddresses,
   IpDetection,
+  UserAgent,
 };
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
 use crate::proxy_status::ProxyStatus;
@@ -41,7 +42,6 @@ use envoy_types::pb::envoy::extensions::filters::network::http_connection_manage
     ForwardClientCertDetails,
     ForwardClientCertFormat,
     PathWithEscapedSlashesAction,
-    proxy_status_config::ProxyName,
     RouteSpecifier,
     ServerHeaderTransformation,
     SetCurrentClientCertDetails,
@@ -60,6 +60,13 @@ pub const ROUTER_TYPE_URL: &str =
   "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router";
 
 /// `rds`: the route configuration that a config source serves.
+/// The server's node, which `add_user_agent` and `proxy_status_config.use_node_id` name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalNode {
+  pub id: String,
+  pub cluster: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rds {
   /// The serialized `config_source`.
@@ -220,7 +227,7 @@ pub struct HttpFilter {
 }
 
 impl Config {
-  pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+  pub fn parse(bytes: &[u8], node: &LocalNode) -> Result<Self, String> {
     let hcm = HttpConnectionManager::decode(bytes).map_err(|e| {
       format!("invalid hcm_v2 configuration: not a serialized HttpConnectionManager: {e}")
     })?;
@@ -266,7 +273,13 @@ impl Config {
       .map(|(t, filters, _)| (t, filters))
       .collect();
     let common = hcm.common_http_protocol_options.unwrap_or_default();
-    let headers = header_settings(&hcm)?;
+    let mut headers = header_settings(&hcm)?;
+    if hcm.add_user_agent.as_ref().is_some_and(|v| v.value) {
+      headers.user_agent = Some(UserAgent {
+        cluster: node.cluster.clone(),
+        node: node.id.clone(),
+      });
+    }
     if let Some(c) = &hcm.local_reply_config {
       crate::local_reply::LocalReplyConfig::new(c)
         .map_err(|e| format!("local_reply_config: {e}"))?;
@@ -286,7 +299,7 @@ impl Config {
       proxy_status: hcm
         .proxy_status_config
         .as_ref()
-        .map(|c| ProxyStatus::new(c, &server_name)),
+        .map(|c| ProxyStatus::new(c, &server_name, &node.id)),
       server_name,
       ignored_route_fields: router::ignored_fields(&route_config),
       route_config,
@@ -483,6 +496,7 @@ fn header_settings(hcm: &HttpConnectionManager) -> Result<HeaderSettings, String
       .map(forward_client_cert_matcher)
       .transpose()
       .map_err(|e| format!("forward_client_cert_matcher: {e}"))?,
+    user_agent: None,
     https_destination_ports: hcm
       .forward_proto_config
       .as_ref()
@@ -992,11 +1006,8 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   }) {
     hcm.request_id_extension = None;
   }
-  if let Some(c) = &mut hcm.proxy_status_config {
-    if !matches!(c.proxy_name, Some(ProxyName::UseNodeId(_))) {
-      hcm.proxy_status_config = None;
-    }
-  }
+  hcm.proxy_status_config = None;
+  hcm.add_user_agent = None;
   hcm.stream_error_on_invalid_http_message = None;
   hcm.append_local_overload = false;
   hcm.record_route_resolution_stats = false;
@@ -1073,6 +1084,7 @@ mod tests {
     http_connection_manager::{
       HcmAccessLogOptions,
       InternalAddressConfig,
+      proxy_status_config,
       ProxyStatusConfig,
       SetCurrentClientCertDetails,
       Tracing,
@@ -1174,7 +1186,7 @@ mod tests {
   }
 
   fn parse(hcm: &HttpConnectionManager) -> Result<Config, String> {
-    Config::parse(&hcm.encode_to_vec())
+    Config::parse(&hcm.encode_to_vec(), &LocalNode::default())
   }
 
   #[test]
@@ -1784,17 +1796,94 @@ mod tests {
     );
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
     hcm.proxy_status_config = Some(with(|c: &mut ProxyStatusConfig| {
-      c.proxy_name = Some(ProxyName::LiteralProxyName("p".to_string()));
+      c.proxy_name = Some(proxy_status_config::ProxyName::LiteralProxyName(
+        "p".to_string(),
+      ));
     }));
     let c = parse(&hcm).unwrap();
     assert_eq!(c.proxy_status.unwrap().proxy_name, "p");
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
     hcm.proxy_status_config = Some(with(|c: &mut ProxyStatusConfig| {
-      c.proxy_name = Some(ProxyName::UseNodeId(true));
+      c.proxy_name = Some(proxy_status_config::ProxyName::UseNodeId(true));
     }));
     let c = parse(&hcm).unwrap();
-    assert_eq!(c.proxy_status.unwrap().proxy_name, "s");
-    assert_eq!(c.unsupported, ["proxy_status_config"]);
+    assert_eq!(c.proxy_status.unwrap().proxy_name, "");
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    let node = LocalNode {
+      id: "node-1".to_string(),
+      cluster: "cluster-1".to_string(),
+    };
+    let c = Config::parse(&hcm.encode_to_vec(), &node).unwrap();
+    assert_eq!(c.proxy_status.unwrap().proxy_name, "node-1");
+  }
+
+  #[test]
+  fn add_user_agent_names_the_node() {
+    use crate::headers::HeaderMap;
+    use crate::request_headers::{mutate_request_headers, DownstreamConnection};
+    let node = LocalNode {
+      id: "node-1".to_string(),
+      cluster: "cluster-1".to_string(),
+    };
+    let mut hcm = base();
+    assert_eq!(
+      Config::parse(&hcm.encode_to_vec(), &node)
+        .unwrap()
+        .headers
+        .user_agent,
+      None
+    );
+    hcm.add_user_agent = Some(with(|v: &mut BoolValue| v.value = true));
+    let c = Config::parse(&hcm.encode_to_vec(), &node).unwrap();
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    let run = |settings: &HeaderSettings, given: &[(&str, &str)]| {
+      let mut h = HeaderMap::new();
+      h.add(b":path", b"/");
+      for (k, v) in given {
+        h.add(k.as_bytes(), v.as_bytes());
+      }
+      let conn = DownstreamConnection {
+        remote: Some("8.8.8.8:5".parse().unwrap()),
+        ..Default::default()
+      };
+      mutate_request_headers(&mut h, &conn, settings, &[], String::new).unwrap();
+      let get = |k: &str| {
+        h.get(k.as_bytes())
+          .map(|v| String::from_utf8_lossy(v).into_owned())
+      };
+      (
+        get("user-agent"),
+        get("x-envoy-downstream-service-cluster"),
+        get("x-envoy-downstream-service-node"),
+      )
+    };
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(
+      run(&c.headers, &[]),
+      (some("cluster-1"), some("cluster-1"), some("node-1"))
+    );
+    assert_eq!(
+      run(
+        &c.headers,
+        &[
+          ("user-agent", "curl"),
+          ("x-envoy-downstream-service-cluster", "spoofed")
+        ]
+      ),
+      (some("curl"), some("cluster-1"), some("node-1"))
+    );
+    assert_eq!(
+      run(&c.headers, &[("user-agent", "")]),
+      (some("cluster-1"), some("cluster-1"), some("node-1"))
+    );
+    let nameless = Config::parse(&hcm.encode_to_vec(), &LocalNode::default()).unwrap();
+    assert_eq!(
+      run(
+        &nameless.headers,
+        &[("x-envoy-downstream-service-node", "spoofed")]
+      ),
+      (some(""), some(""), some("spoofed"))
+    );
   }
 
   #[test]
@@ -2089,6 +2178,7 @@ mod tests {
         forward_client_cert: ForwardClientCert::AlwaysForwardOnly,
         client_cert_details: ClientCertDetails::default(),
         forward_client_cert_matcher: None,
+        user_agent: None,
         https_destination_ports: vec![443, 8443],
         http_destination_ports: vec![80],
       }
@@ -2179,7 +2269,7 @@ mod tests {
       f(&mut hcm);
       parse(&hcm).err().unwrap()
     };
-    assert!(Config::parse(b"\xff\xff")
+    assert!(Config::parse(b"\xff\xff", &LocalNode::default())
       .err()
       .unwrap()
       .contains("not a serialized"));

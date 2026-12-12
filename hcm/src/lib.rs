@@ -86,7 +86,11 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
       events_scheduler.commit(FILTER_CONFIG_EVENT)
     })),
   };
-  match config_env::scoped(&mut env, || HcmConfig::new(config)) {
+  // SAFETY: Envoy creates network filter configurations on the main thread.
+  let node = unsafe { get_local_node() }
+    .map(|(id, cluster)| config::LocalNode { id, cluster })
+    .unwrap_or_default();
+  match config_env::scoped(&mut env, || HcmConfig::new(config, &node)) {
     Ok(mut c) => {
       if let Some((rds, stat_prefix)) = c.rds.take() {
         if !env.config.subscribe_route_configuration(
@@ -130,14 +134,14 @@ struct HcmConfig {
 }
 
 impl HcmConfig {
-  fn new(bytes: &[u8]) -> Result<Self, String> {
+  fn new(bytes: &[u8], node: &config::LocalNode) -> Result<Self, String> {
     for (key, _) in runtime::FEATURES {
       runtime::declare_boolean(key);
     }
     for key in runtime::INTEGERS {
       runtime::declare_integer(key);
     }
-    let config = Config::parse(bytes)?;
+    let config = Config::parse(bytes, node)?;
     if !config.unsupported.is_empty() {
       envoy_log_warn!(
         "hcm_v2 ignores these HttpConnectionManager fields, which it does not support yet: {}",
@@ -873,7 +877,7 @@ mod tests {
 
   #[test]
   fn config_without_filters() {
-    let c = HcmConfig::new(&hcm(vec![])).unwrap();
+    let c = HcmConfig::new(&hcm(vec![]), &Default::default()).unwrap();
     assert!(c.shared.filters.is_empty());
     assert_eq!(c.shared.settings.max_request_headers_bytes, 60 * 1024);
     assert_eq!(c.delayed_close_timeout, Duration::from_secs(1));
@@ -884,16 +888,19 @@ mod tests {
   fn config_without_proxy_protocol_connection_state() {
     let mut h = HttpConnectionManager::decode(&hcm(vec![])[..]).unwrap();
     h.add_proxy_protocol_connection_state = Some(Default::default());
-    let c = HcmConfig::new(&h.encode_to_vec()).unwrap();
+    let c = HcmConfig::new(&h.encode_to_vec(), &Default::default()).unwrap();
     assert!(!c.add_proxy_protocol_connection_state);
   }
 
   #[test]
   fn optional_filters_of_unknown_types_are_skipped() {
-    let c = HcmConfig::new(&hcm(vec![
-      filter("type.googleapis.com/x.Y", true),
-      filter(config::ROUTER_TYPE_URL, false),
-    ]))
+    let c = HcmConfig::new(
+      &hcm(vec![
+        filter("type.googleapis.com/x.Y", true),
+        filter(config::ROUTER_TYPE_URL, false),
+      ]),
+      &Default::default(),
+    )
     .unwrap();
     assert!(c.shared.filters.is_empty());
   }
@@ -908,7 +915,7 @@ mod tests {
       r.config_source = Some(ConfigSource::default());
       r.route_config_name = "routes".to_string();
     })));
-    let c = HcmConfig::new(&config.encode_to_vec()).unwrap();
+    let c = HcmConfig::new(&config.encode_to_vec(), &Default::default()).unwrap();
     let (rds, stat_prefix) = c.rds.clone().unwrap();
     assert_eq!(rds.route_config_name, "routes");
     assert_eq!(stat_prefix, "http.ingress.");
@@ -937,11 +944,14 @@ mod tests {
 
   #[test]
   fn config_errors() {
-    assert!(HcmConfig::new(b"\xff").is_err());
-    let e = HcmConfig::new(&hcm(vec![
-      filter("type.googleapis.com/x.Y", false),
-      filter(config::ROUTER_TYPE_URL, false),
-    ]))
+    assert!(HcmConfig::new(b"\xff", &Default::default()).is_err());
+    let e = HcmConfig::new(
+      &hcm(vec![
+        filter("type.googleapis.com/x.Y", false),
+        filter(config::ROUTER_TYPE_URL, false),
+      ]),
+      &Default::default(),
+    )
     .err()
     .unwrap();
     assert!(e.contains("no implementation for type URL"), "{e}");

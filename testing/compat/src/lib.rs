@@ -2125,12 +2125,9 @@ fn config_yaml(
   } else {
     ""
   };
-  // A subscription needs the node's ID and cluster.
-  let node = if additions.rds {
-    "node: {id: compat, cluster: compat}"
-  } else {
-    ""
-  };
+  // A subscription needs the node's ID and cluster, which `add_user_agent` and
+  // `proxy_status_config.use_node_id` name.
+  let node = "node: {id: compat-node, cluster: compat-cluster}";
   format!(
     r#"
 {node}

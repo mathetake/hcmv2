@@ -5162,6 +5162,7 @@ mod tests {
           c.set_recommended_response_code = set_recommended_response_code;
         }),
         "envoy",
+        "node",
       )),
       ..test_settings()
     };

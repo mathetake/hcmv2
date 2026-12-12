@@ -17,11 +17,11 @@ pub struct ProxyStatus {
 }
 
 impl ProxyStatus {
-  /// `use_node_id` names the proxy after the server name, as the node is unknown to modules.
-  pub fn new(c: &ProxyStatusConfig, server_name: &str) -> Self {
+  pub fn new(c: &ProxyStatusConfig, server_name: &str, node_id: &str) -> Self {
     Self {
       proxy_name: match &c.proxy_name {
         Some(ProxyName::LiteralProxyName(name)) => name.clone(),
+        Some(ProxyName::UseNodeId(_)) => node_id.to_string(),
         _ => server_name.to_string(),
       },
       remove_details: c.remove_details,
@@ -139,7 +139,7 @@ mod tests {
   use crate::with;
 
   fn status(f: impl FnOnce(&mut ProxyStatusConfig)) -> ProxyStatus {
-    ProxyStatus::new(&with(f), "envoy")
+    ProxyStatus::new(&with(f), "envoy", "node")
   }
 
   fn flags(list: &[F]) -> ResponseFlags {
@@ -233,7 +233,7 @@ mod tests {
   }
 
   #[test]
-  fn the_proxy_is_named_by_literal_or_server_name() {
+  fn the_proxy_is_named_by_literal_node_id_or_server_name() {
     let s = status(|c| c.proxy_name = Some(ProxyName::LiteralProxyName("p".to_string())));
     assert_eq!(s.proxy_name, "p");
     let s = ProxyStatus::new(
@@ -241,8 +241,10 @@ mod tests {
         c.proxy_name = Some(ProxyName::UseNodeId(true));
       }),
       "server",
+      "node",
     );
-    assert_eq!(s.proxy_name, "server");
+    assert_eq!(s.proxy_name, "node");
+    assert_eq!(status(|_| {}).proxy_name, "envoy");
   }
 
   #[test]

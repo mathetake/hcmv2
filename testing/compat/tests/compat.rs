@@ -2604,7 +2604,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
       let mut v1 = observe(&envoy, &backend, Hcm::V1, &steps);
       let mut v2 = observe(&envoy, &backend, Hcm::V2, &steps);
       let kind = name.strip_prefix("rds_").unwrap_or(name);
-      if kind.starts_with("ip_detection_append") {
+      if kind.starts_with("ip_detection_append") || kind == "add_user_agent_edge" {
         // The HCM appends the node's address for a loopback peer, where HCM v2 appends the
         // listener's.
         for v in [&mut v1, &mut v2] {
@@ -3244,6 +3244,47 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ..Additions::default()
       },
       proxy_status_cases("proxy_status_recommended"),
+    ),
+    (
+      Additions {
+        hcm: "proxy_status_config: {use_node_id: true}",
+        ..Additions::default()
+      },
+      proxy_status_cases("proxy_status_node_id"),
+    ),
+    (
+      Additions {
+        hcm: "add_user_agent: true",
+        ..Additions::default()
+      },
+      vec![
+        ("add_user_agent", vec![get("/")]),
+        (
+          "add_user_agent_kept",
+          vec![req(
+            "/",
+            "Host: example.com\r\nUser-Agent: curl\r\nx-envoy-downstream-service-cluster: \
+             spoofed\r\nx-envoy-downstream-service-node: spoofed\r\n",
+          )],
+        ),
+        (
+          "add_user_agent_empty",
+          vec![req("/", "Host: example.com\r\nUser-Agent:\r\n")],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "add_user_agent: true\nuse_remote_address: true",
+        ..Additions::default()
+      },
+      vec![(
+        "add_user_agent_edge",
+        vec![req(
+          "/",
+          "Host: example.com\r\nx-envoy-downstream-service-node: spoofed\r\n",
+        )],
+      )],
     ),
     (
       Additions {
