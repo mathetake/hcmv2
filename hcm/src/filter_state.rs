@@ -1,11 +1,10 @@
 //! A stream's filter state (`StreamInfo::FilterState`). Entries that live as long as the
 //! downstream connection are kept in the connection's filter state, which the network filter
-//! reaches through [`ConnectionFilterState`].
+//! reaches through [`crate::downstream::DownstreamConnection`].
 
-use std::cell::Cell;
+use crate::downstream::with_connection;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
 /// `FilterState::LifeSpan`.
@@ -83,10 +82,9 @@ impl FilterState {
         return false;
       }
       return with_connection(|c| match object {
-        Object::Bytes(b) => c.set_bytes(key, &b),
-        Object::HashableBytes(b) => c.set_typed(key, &b),
-        Object::Typed(b) => c.set_typed(key, &b),
-        Object::Bool(b) => c.set_typed(key, if b { b"true" } else { b"false" }),
+        Object::Bytes(b) => c.set_filter_state_bytes(key, &b),
+        Object::HashableBytes(b) | Object::Typed(b) => c.set_filter_state_typed(key, &b),
+        Object::Bool(b) => c.set_filter_state_typed(key, if b { b"true" } else { b"false" }),
         Object::Module(_) => false,
       })
       .unwrap_or(false);
@@ -111,7 +109,7 @@ impl FilterState {
     match self.get(key) {
       Some(Object::Bytes(b) | Object::HashableBytes(b)) => Some(b.clone()),
       Some(_) => None,
-      None => with_connection(|c| c.bytes(key)).flatten(),
+      None => with_connection(|c| c.filter_state_bytes(key)).flatten(),
     }
   }
 
@@ -120,7 +118,7 @@ impl FilterState {
   pub fn serialized(&self, key: &str) -> Option<Vec<u8>> {
     match self.get(key) {
       Some(o) => o.serialized().map(<[u8]>::to_vec),
-      None => with_connection(|c| c.serialized(key)).flatten(),
+      None => with_connection(|c| c.filter_state_serialized(key)).flatten(),
     }
   }
 
@@ -139,91 +137,20 @@ impl FilterState {
   }
 }
 
-/// The downstream connection's filter state, as the network filter sees it.
-pub trait ConnectionFilterState {
-  fn bytes(&self, key: &str) -> Option<Vec<u8>>;
-  fn serialized(&self, key: &str) -> Option<Vec<u8>>;
-  fn set_bytes(&mut self, key: &str, value: &[u8]) -> bool;
-  fn set_typed(&mut self, key: &str, value: &[u8]) -> bool;
-}
-
 /// Whether the connection holds `key`. Objects that are neither strings nor serializable cannot
 /// be seen.
 fn connection_has(key: &str) -> bool {
-  with_connection(|c| c.serialized(key).is_some() || c.bytes(key).is_some()).unwrap_or(false)
-}
-
-thread_local! {
-  static CONNECTION: Cell<Option<NonNull<dyn ConnectionFilterState>>> = const { Cell::new(None) };
-}
-
-/// Runs `f` with `connection` as the connection's filter state.
-pub fn scoped<R>(connection: &mut dyn ConnectionFilterState, f: impl FnOnce() -> R) -> R {
-  struct Restore(Option<NonNull<dyn ConnectionFilterState>>);
-  impl Drop for Restore {
-    fn drop(&mut self) {
-      CONNECTION.with(|c| c.set(self.0));
-    }
-  }
-  // SAFETY: the pointer is only used while `connection` is borrowed, until `Restore` drops.
-  let ptr: NonNull<dyn ConnectionFilterState> =
-    unsafe { std::mem::transmute(NonNull::from(connection)) };
-  let _restore = Restore(CONNECTION.with(|c| c.replace(Some(ptr))));
-  f()
-}
-
-/// Runs `f` with the connection's filter state, if a [`scoped`] call set one.
-pub fn with_connection<R>(f: impl FnOnce(&mut dyn ConnectionFilterState) -> R) -> Option<R> {
-  let ptr = CONNECTION.with(|c| c.take())?;
-  struct Restore(NonNull<dyn ConnectionFilterState>);
-  impl Drop for Restore {
-    fn drop(&mut self) {
-      CONNECTION.with(|c| c.set(Some(self.0)));
-    }
-  }
-  let restore = Restore(ptr);
-  // SAFETY: `scoped` set the pointer while the connection is borrowed for it, and taking it out
-  // keeps a nested call from borrowing it again.
-  Some(f(unsafe { &mut *restore.0.as_ptr() }))
+  with_connection(|c| {
+    c.filter_state_serialized(key).is_some() || c.filter_state_bytes(key).is_some()
+  })
+  .unwrap_or(false)
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
   use super::*;
-
-  /// A connection's filter state of strings, and of typed objects as their serialization.
-  #[derive(Default)]
-  pub(crate) struct FakeConnection {
-    pub bytes: HashMap<String, Vec<u8>>,
-    pub typed: HashMap<String, Vec<u8>>,
-    /// Keys whose typed objects the factory refuses.
-    pub refused: Vec<String>,
-  }
-
-  impl ConnectionFilterState for FakeConnection {
-    fn bytes(&self, key: &str) -> Option<Vec<u8>> {
-      self.bytes.get(key).cloned()
-    }
-
-    fn serialized(&self, key: &str) -> Option<Vec<u8>> {
-      self.bytes.get(key).or(self.typed.get(key)).cloned()
-    }
-
-    fn set_bytes(&mut self, key: &str, value: &[u8]) -> bool {
-      self.typed.remove(key);
-      self.bytes.insert(key.to_string(), value.to_vec());
-      true
-    }
-
-    fn set_typed(&mut self, key: &str, value: &[u8]) -> bool {
-      if self.refused.iter().any(|k| k == key) {
-        return false;
-      }
-      self.bytes.remove(key);
-      self.typed.insert(key.to_string(), value.to_vec());
-      true
-    }
-  }
+  use crate::downstream::tests::FakeConnection;
+  use crate::downstream::{scoped, with_connection};
 
   #[test]
   fn entries_keep_their_life_span() {

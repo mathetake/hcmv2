@@ -8,6 +8,7 @@ pub mod codec;
 pub mod config;
 pub mod connection;
 pub mod data_source;
+pub mod downstream;
 pub mod filter;
 pub mod filter_chain;
 pub mod filter_state;
@@ -414,9 +415,11 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     if let Some(id) = self.local_id(connection_id) {
       self.forget(id);
       let transport = String::from_utf8_lossy(transport_failure_reason.as_slice()).into_owned();
-      let actions = self
-        .connection
-        .on_upstream_failure(id, failure(reason), &transport);
+      let actions = scoped(envoy, || {
+        self
+          .connection
+          .on_upstream_failure(id, failure(reason), &transport)
+      });
       self.run(envoy, actions);
     }
   }
@@ -471,32 +474,48 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   }
 }
 
-/// The connection's filter state, through the network filter.
-struct ConnectionState<'a, ENF>(&'a mut ENF);
+/// The downstream connection, through the network filter.
+struct Downstream<'a, ENF>(&'a mut ENF);
 
-impl<ENF: EnvoyNetworkFilter> filter_state::ConnectionFilterState for ConnectionState<'_, ENF> {
-  fn bytes(&self, key: &str) -> Option<Vec<u8>> {
+impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_, ENF> {
+  fn filter_state_bytes(&self, key: &str) -> Option<Vec<u8>> {
     let value = self.0.get_filter_state_bytes(key.as_bytes())?;
     Some(value.as_slice().to_vec())
   }
 
-  fn serialized(&self, key: &str) -> Option<Vec<u8>> {
+  fn filter_state_serialized(&self, key: &str) -> Option<Vec<u8>> {
     let value = self.0.get_filter_state_typed(key.as_bytes())?;
     Some(value.as_slice().to_vec())
   }
 
-  fn set_bytes(&mut self, key: &str, value: &[u8]) -> bool {
+  fn set_filter_state_bytes(&mut self, key: &str, value: &[u8]) -> bool {
     self.0.set_filter_state_bytes(key.as_bytes(), value)
   }
 
-  fn set_typed(&mut self, key: &str, value: &[u8]) -> bool {
+  fn set_filter_state_typed(&mut self, key: &str, value: &[u8]) -> bool {
     self.0.set_filter_state_typed(key.as_bytes(), value)
+  }
+
+  fn attribute_string(&self, id: abi::envoy_dynamic_module_type_attribute_id) -> Option<Vec<u8>> {
+    Some(self.0.get_attribute_string(id)?.as_slice().to_vec())
+  }
+
+  fn attribute_int(&self, id: abi::envoy_dynamic_module_type_attribute_id) -> Option<u64> {
+    self.0.get_attribute_int(id).map(|v| v as u64)
+  }
+
+  fn attribute_bool(&self, id: abi::envoy_dynamic_module_type_attribute_id) -> Option<bool> {
+    self.0.get_attribute_bool(id)
+  }
+
+  fn cluster_exists(&self, name: &str) -> bool {
+    self.0.get_cluster_host_count(name, 0).is_some()
   }
 }
 
-/// Runs `f`, which drives the connection, where filters can reach the connection's filter state.
+/// Runs `f`, which drives the connection, where filters can reach the downstream connection.
 fn scoped<ENF: EnvoyNetworkFilter, R>(envoy: &mut ENF, f: impl FnOnce() -> R) -> R {
-  filter_state::scoped(&mut ConnectionState(envoy), f)
+  downstream::scoped(&mut Downstream(envoy), f)
 }
 
 fn flatten(chunks: Vec<EnvoyBuffer>) -> Vec<u8> {

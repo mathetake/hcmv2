@@ -5,6 +5,7 @@
 //! `callbacks`, with the Envoy pointer this filter handed it. That pointer is a [`FilterSlot`],
 //! which holds the running hook's [`FilterCallbacks`].
 
+mod attributes;
 pub mod callbacks;
 pub mod loader;
 

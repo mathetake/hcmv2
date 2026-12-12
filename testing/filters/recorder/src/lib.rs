@@ -128,6 +128,9 @@ pub struct Callbacks {
     u32,
   ) -> bool,
   pub get_filter_state_object: unsafe extern "C" fn(*mut c_void, Buffer) -> *mut c_void,
+  pub get_attribute_string: unsafe extern "C" fn(*mut c_void, u32, *mut Buffer) -> bool,
+  pub get_attribute_int: unsafe extern "C" fn(*mut c_void, u32, *mut u64) -> bool,
+  pub get_attribute_bool: unsafe extern "C" fn(*mut c_void, u32, *mut bool) -> bool,
 }
 
 const METADATA_DYNAMIC: u32 = 0;
@@ -148,6 +151,67 @@ const FILTER_STATE_KEYS: [&[u8]; 8] = [
   b"recorder.obj",
   b"recorder.missing",
 ];
+
+/// The last attribute ID, `UpstreamProtocol`.
+const LAST_ATTRIBUTE: u32 = 70;
+/// `request.id`, which is random.
+const REQUEST_ID: u32 = 9;
+/// The addresses whose ports differ between listeners or connections.
+const ADDRESSES_WITH_VOLATILE_PORTS: [u32; 3] = [24, 26, 51];
+/// `source.port`, `destination.port` and `connection.id`.
+const VOLATILE_INTS: [u32; 3] = [25, 27, 28];
+/// `response.total_size`, which counts the digits of the upstream service time.
+const RESPONSE_TOTAL_SIZE: u32 = 22;
+
+/// What `get_attribute_*` give for every attribute ID, with values that differ between listeners
+/// or connections masked, and the response's total size without the upstream service time.
+///
+/// # Safety
+/// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+unsafe fn attributes(cb: &Callbacks, envoy: *mut c_void) -> String {
+  let mut shown = Vec::new();
+  for id in 0 ..= LAST_ATTRIBUTE {
+    let mut s = Buffer::NULL;
+    if (cb.get_attribute_string)(envoy, id, &mut s) {
+      let mut v = String::from_utf8_lossy(s.bytes()).into_owned();
+      if id == REQUEST_ID {
+        v = "*".to_string();
+      } else if ADDRESSES_WITH_VOLATILE_PORTS.contains(&id) {
+        if let Some(i) = v.rfind(':') {
+          v.replace_range(i + 1 .., "*");
+        }
+      }
+      shown.push(format!("{id}={v}"));
+    }
+    let mut n = 0;
+    if (cb.get_attribute_int)(envoy, id, &mut n) {
+      if id == RESPONSE_TOTAL_SIZE {
+        let mut time = Buffer::NULL;
+        if (cb.get_header)(
+          envoy,
+          RESPONSE_HEADERS,
+          Buffer::of(b"x-envoy-upstream-service-time"),
+          &mut time,
+          0,
+          std::ptr::null_mut(),
+        ) {
+          n = n.saturating_sub(time.length as u64);
+        }
+      }
+      let v = if VOLATILE_INTS.contains(&id) {
+        "*".to_string()
+      } else {
+        n.to_string()
+      };
+      shown.push(format!("{id}#{v}"));
+    }
+    let mut b = false;
+    if (cb.get_attribute_bool)(envoy, id, &mut b) {
+      shown.push(format!("{id}?{b}"));
+    }
+  }
+  shown.join(" ")
+}
 
 /// What the filter state getter, typed when `typed`, gives for `key`, or `-`.
 ///
@@ -366,6 +430,7 @@ impl Recorder {
       "request_headers(eos={eos}) {}",
       render(cb, envoy, REQUEST_HEADERS)
     ));
+    self.attributes(cb, envoy, "request");
     let route_config = unsafe { (cb.get_most_specific_route_config)(envoy) };
     if !route_config.is_null() {
       let text = unsafe { &*(route_config as *const String) };
@@ -480,6 +545,18 @@ impl Recorder {
       _ => {},
     }
     CONTINUE
+  }
+
+  /// With `x-attributes`, records the attributes as of the `phase` headers.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  unsafe fn attributes(&mut self, cb: &Callbacks, envoy: *mut c_void, phase: &str) {
+    if request_header(cb, envoy, b"x-attributes").is_some() {
+      self
+        .events
+        .push(format!("attributes({phase}) {}", attributes(cb, envoy)));
+    }
   }
 
   /// With `x-filter-state`, stores its value under keys of each life span and records what the
@@ -649,6 +726,7 @@ impl Recorder {
       "response_headers(eos={eos}) {}",
       render(cb, envoy, RESPONSE_HEADERS)
     ));
+    self.attributes(cb, envoy, "response");
     unsafe {
       (cb.add_header)(
         envoy,
@@ -900,6 +978,12 @@ macro_rules! export_recorder {
         ) -> bool;
         #[link_name = concat!($prefix, "callback_http_get_filter_state_object")]
         fn get_filter_state_object(envoy: *mut c_void, key: Buffer) -> *mut c_void;
+        #[link_name = concat!($prefix, "callback_http_filter_get_attribute_string")]
+        fn get_attribute_string(envoy: *mut c_void, id: u32, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_filter_get_attribute_int")]
+        fn get_attribute_int(envoy: *mut c_void, id: u32, result: *mut u64) -> bool;
+        #[link_name = concat!($prefix, "callback_http_filter_get_attribute_bool")]
+        fn get_attribute_bool(envoy: *mut c_void, id: u32, result: *mut bool) -> bool;
         #[link_name = concat!($prefix, "callback_http_send_response")]
         fn send_response(
           envoy: *mut c_void,
@@ -953,6 +1037,9 @@ macro_rules! export_recorder {
         set_filter_state_value,
         set_filter_state_object,
         get_filter_state_object,
+        get_attribute_string,
+        get_attribute_int,
+        get_attribute_bool,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -1129,6 +1216,7 @@ mod tests {
   const ASYNC: [(&[u8], &[u8]); 1] = [(b"x-async", b"continue")];
   const FILTER_STATE_SET: [(&[u8], &[u8]); 1] = [(b"x-filter-state", b"v")];
   const FILTER_STATE_READ: [(&[u8], &[u8]); 1] = [(b"x-filter-state-read", b"1")];
+  const ATTRIBUTES: [(&[u8], &[u8]); 1] = [(b"x-attributes", b"1")];
   const METADATA: [(&[u8], &[u8]); 6] = [
     (b"x-metadata", b"t"),
     (b"x-lb-version", b"v2"),
@@ -1154,6 +1242,7 @@ mod tests {
       8 => &METADATA,
       11 => &FILTER_STATE_SET,
       12 => &FILTER_STATE_READ,
+      13 => &ATTRIBUTES,
       _ => &DENY,
     }
   }
@@ -1360,6 +1449,9 @@ mod tests {
     set_filter_state_value,
     set_filter_state_object,
     get_filter_state_object,
+    get_attribute_string,
+    get_attribute_int,
+    get_attribute_bool,
   };
 
   /// Each key's value and life span.
@@ -1443,6 +1535,33 @@ mod tests {
       Some((object, _)) if k.bytes() == b"recorder.obj" => object,
       _ => std::ptr::null_mut(),
     }
+  }
+
+  /// Gives `request.path`, `source.address`, `source.port`, `request.id` and `connection.id`.
+  unsafe extern "C" fn get_attribute_string(_: *mut c_void, id: u32, out: *mut Buffer) -> bool {
+    let value: &'static [u8] = match id {
+      0 => b"/p",
+      9 => b"random",
+      24 => b"1.2.3.4:5678",
+      _ => return false,
+    };
+    *out = Buffer::of(value);
+    true
+  }
+
+  unsafe extern "C" fn get_attribute_int(_: *mut c_void, id: u32, out: *mut u64) -> bool {
+    let value = match id {
+      15 => 200,
+      25 => 5678,
+      _ => return false,
+    };
+    *out = value;
+    true
+  }
+
+  unsafe extern "C" fn get_attribute_bool(_: *mut c_void, id: u32, out: *mut bool) -> bool {
+    *out = false;
+    id == 67
   }
 
   thread_local! {
@@ -1640,6 +1759,30 @@ mod tests {
     let (object, destructor) = OBJECT.with(|o| o.borrow_mut().take()).unwrap();
     assert_eq!(unsafe { &*object.cast::<Vec<u8>>() }, b"v");
     unsafe { destructor(object) };
+  }
+
+  #[test]
+  fn records_the_attributes_with_volatile_ones_masked() {
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(13), true), CONTINUE);
+      assert_eq!(r.response_headers(&CB, host(13), true), CONTINUE);
+      assert_eq!(r.request_headers(&CB, host(0), true), CONTINUE);
+    }
+    let recorded: Vec<_> = r
+      .events
+      .iter()
+      .filter(|e| e.starts_with("attributes"))
+      .cloned()
+      .collect();
+    let all = "0=/p 9=* 15#200 24=1.2.3.4:* 25#* 67?false";
+    assert_eq!(
+      recorded,
+      [
+        format!("attributes(request) {all}"),
+        format!("attributes(response) {all}"),
+      ]
+    );
   }
 
   thread_local! {

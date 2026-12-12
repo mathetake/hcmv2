@@ -14,6 +14,7 @@ use crate::filter::{
   LocalReplyStatus,
   Metadata,
   RouteConfig,
+  StreamInfo,
   TrailersStatus,
 };
 use crate::headers::HeaderMap;
@@ -831,6 +832,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn filter_state_mut(&mut self) -> Option<&mut FilterState> {
     Some(&mut self.state.info.filter_state)
+  }
+
+  fn stream_info(&self) -> Option<StreamInfo<'_>> {
+    Some(self.state.route_info())
   }
 
   fn route_metadata(&self) -> Option<&Metadata> {

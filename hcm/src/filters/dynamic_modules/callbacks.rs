@@ -5,7 +5,7 @@
 //! The process must make these symbols visible to the modules this filter loads: either HCM v2 is
 //! linked into Envoy, or it is loaded with `load_globally: true` (see `check_callbacks_visible`).
 
-use super::FilterSlot;
+use super::{attributes, FilterSlot};
 use crate::filter::{
   BodyKind,
   Direction,
@@ -489,6 +489,45 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_clear_route_clust
   filter_envoy_ptr: *mut c_void,
 ) {
   with_callbacks(filter_envoy_ptr, (), |cb| cb.refresh_route_cluster());
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr` and `result`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_get_attribute_string(
+  filter_envoy_ptr: *mut c_void,
+  attribute_id: u32,
+  result: *mut EnvoyBuffer,
+) -> bool {
+  let value = attributes::id(attribute_id)
+    .and_then(|id| with_callbacks(filter_envoy_ptr, None, |cb| attributes::string(cb, id)));
+  give(filter_envoy_ptr, value, result)
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr` and `result`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_get_attribute_int(
+  filter_envoy_ptr: *mut c_void,
+  attribute_id: u32,
+  result: *mut u64,
+) -> bool {
+  let value = attributes::id(attribute_id)
+    .and_then(|id| with_callbacks(filter_envoy_ptr, None, |cb| attributes::int(cb, id)));
+  put(result, value)
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr` and `result`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_get_attribute_bool(
+  filter_envoy_ptr: *mut c_void,
+  attribute_id: u32,
+  result: *mut bool,
+) -> bool {
+  let value = attributes::id(attribute_id)
+    .and_then(|id| with_callbacks(filter_envoy_ptr, None, |cb| attributes::boolean(cb, id)));
+  put(result, value)
 }
 
 /// The cluster name stays valid until the route changes, as in Envoy.
@@ -1435,6 +1474,10 @@ mod tests {
       self.route_metadata.as_ref()
     }
 
+    fn stream_info(&self) -> Option<crate::filter::StreamInfo<'_>> {
+      Some(self.state.route_info())
+    }
+
     fn filter_state(&self) -> Option<&FilterState> {
       Some(&self.state.info.filter_state)
     }
@@ -2040,10 +2083,55 @@ mod tests {
     );
   }
 
+  #[test]
+  fn attributes_are_read_through_the_abi() {
+    let mut f = Fixture::new();
+    f.cb.request_headers.add(b"x-request-id", b"rid");
+    f.cb.state.info.response_code = Some(404);
+    let (mut text, mut n, mut b) = (NULL_BUFFER, 0u64, true);
+    f.hook(|obj| unsafe {
+      assert!(envoy_dynamic_module_v2_callback_http_filter_get_attribute_string(obj, 9, &mut text));
+      assert_eq!(to_vec(text), b"rid");
+      assert!(envoy_dynamic_module_v2_callback_http_filter_get_attribute_string(obj, 1, &mut text));
+      assert_eq!(to_vec(text), b"/");
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_filter_get_attribute_string(obj, 61, &mut text)
+      );
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_filter_get_attribute_string(obj, 71, &mut text)
+      );
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_filter_get_attribute_string(
+          obj,
+          9,
+          std::ptr::null_mut()
+        )
+      );
+      assert!(envoy_dynamic_module_v2_callback_http_filter_get_attribute_int(obj, 15, &mut n));
+      assert_eq!(n, 404);
+      assert!(envoy_dynamic_module_v2_callback_http_filter_get_attribute_int(obj, 18, &mut n));
+      assert_eq!(n, 12);
+      assert!(!envoy_dynamic_module_v2_callback_http_filter_get_attribute_int(obj, 0, &mut n));
+      assert!(!envoy_dynamic_module_v2_callback_http_filter_get_attribute_int(obj, 99, &mut n));
+      assert!(envoy_dynamic_module_v2_callback_http_filter_get_attribute_bool(obj, 67, &mut b));
+      assert!(!b);
+      assert!(!envoy_dynamic_module_v2_callback_http_filter_get_attribute_bool(obj, 29, &mut b));
+      assert!(!envoy_dynamic_module_v2_callback_http_filter_get_attribute_bool(obj, 0, &mut b));
+    });
+    let obj = f.obj();
+    unsafe {
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_filter_get_attribute_string(obj, 9, &mut text)
+      );
+      assert!(!envoy_dynamic_module_v2_callback_http_filter_get_attribute_int(obj, 15, &mut n));
+      assert!(!envoy_dynamic_module_v2_callback_http_filter_get_attribute_bool(obj, 67, &mut b));
+    }
+  }
+
   mod filter_state_callbacks {
     use super::*;
-    use crate::filter_state::tests::FakeConnection;
-    use crate::filter_state::{scoped, ConnectionFilterState};
+    use crate::downstream::tests::FakeConnection;
+    use crate::downstream::{scoped, DownstreamConnection};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     unsafe fn get(obj: *mut c_void, key: &[u8], typed: bool) -> Option<Vec<u8>> {
@@ -2190,7 +2278,7 @@ mod tests {
     fn connection_entries_go_to_the_connection() {
       let mut f = Fixture::new();
       let mut connection = FakeConnection::default();
-      connection.set_typed("conn", b"t");
+      connection.set_filter_state_typed("conn", b"t");
       scoped(&mut connection, || {
         f.hook(|obj| unsafe {
           assert_eq!(get(obj, b"conn", true).unwrap(), b"t");
@@ -2218,7 +2306,7 @@ mod tests {
           assert_eq!(get(obj, b"c", false).unwrap(), b"x");
         })
       });
-      assert_eq!(connection.bytes("c").unwrap(), b"x");
+      assert_eq!(connection.filter_state_bytes("c").unwrap(), b"x");
     }
 
     static DESTROYED: AtomicUsize = AtomicUsize::new(0);

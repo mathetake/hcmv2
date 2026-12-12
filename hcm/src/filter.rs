@@ -7,6 +7,7 @@
 //! configuration order, response hooks in reverse.
 
 pub use crate::filter_state::FilterState;
+pub use crate::format::StreamInfo;
 pub use crate::headers::HeaderMap;
 pub use crate::metadata::Metadata;
 pub use crate::router::RouteConfig;
@@ -118,6 +119,10 @@ pub trait FilterCallbacks {
   /// The `metadata` of the stream's route, as last picked: a cleared route cache is not picked
   /// again for it, as Envoy's `StreamInfo::route` is not.
   fn route_metadata(&self) -> Option<&Metadata> {
+    None
+  }
+  /// What the stream's info says as of now, with its route as last picked.
+  fn stream_info(&self) -> Option<StreamInfo<'_>> {
     None
   }
   /// The stream's filter state.

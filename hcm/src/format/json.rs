@@ -303,7 +303,7 @@ mod tests {
     let info = StreamInfo {
       response_code: Some(503),
       response_code_details: Some("no healthy"),
-      route_name: "r",
+      route_name: Some("r"),
       ..Default::default()
     };
     let ctx = Context {

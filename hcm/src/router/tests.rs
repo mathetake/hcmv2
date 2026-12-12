@@ -1790,6 +1790,80 @@ fn header_mutation_levels() {
 }
 
 #[test]
+fn a_missing_cluster_is_replied_to_before_the_route_changes_the_request() {
+  use crate::downstream::scoped;
+  use crate::downstream::tests::FakeConnection;
+  let mut r = route(
+    prefix("/"),
+    forward(|a| a.cluster_not_found_response_code = ClusterNotFoundResponseCode::NotFound as i32),
+  );
+  r.request_headers_to_add = vec![add("x-added", "1")];
+  let t = one_route(r);
+  let mut h = req("a", "/");
+  h.add(b"x-envoy-retry-on", b"bogus");
+  let before = h.clone();
+  let strict = RouterSettings {
+    strict_check_headers: vec![StrictHeader::RetryOn],
+    ..RouterSettings::default()
+  };
+  let mut connection = FakeConnection {
+    missing_clusters: vec!["c".to_string()],
+    ..FakeConnection::default()
+  };
+  scoped(&mut connection, || {
+    assert_eq!(
+      decide_with(&t, &mut h, &strict),
+      Decision::Reply {
+        status: 404,
+        body: Vec::new(),
+        headers: Vec::new(),
+        details: "cluster_not_found",
+      }
+    );
+  });
+  assert_eq!(h, before);
+  let mut connection = FakeConnection::default();
+  scoped(&mut connection, || {
+    assert!(matches!(decide(&t, &mut h), Decision::Forward { .. }));
+  });
+  assert_eq!(h.get(b"x-added"), Some(&b"1"[..]));
+}
+
+#[test]
+fn the_virtual_host_is_picked_even_when_none_of_its_routes_match() {
+  let t = table(vec![
+    vhost("first", &["a"], vec![route(prefix("/x"), to("c"))]),
+    vhost("second", &["*"], vec![route(prefix("/"), to("c"))]),
+  ]);
+  let (picked, selected) = t.pick(
+    &req("a", "/y"),
+    0,
+    ConnectionMatch::default(),
+    StreamMatch::none(),
+  );
+  assert_eq!(picked.map(|v| t.virtual_host_name(v)), Some("first"));
+  assert!(selected.is_none());
+  let mut no_proto = req("a", "/x");
+  no_proto.remove(b"x-forwarded-proto");
+  let (picked, selected) = t.pick(
+    &no_proto,
+    0,
+    ConnectionMatch::default(),
+    StreamMatch::none(),
+  );
+  assert_eq!(picked.map(|v| t.virtual_host_name(v)), Some("first"));
+  assert!(selected.is_none());
+  let only = table(vec![vhost("only", &["a"], vec![])]);
+  let (picked, selected) = only.pick(
+    &req("b", "/"),
+    0,
+    ConnectionMatch::default(),
+    StreamMatch::none(),
+  );
+  assert!(picked.is_none() && selected.is_none());
+}
+
+#[test]
 fn cluster_not_found_status() {
   let status = |code: ClusterNotFoundResponseCode| {
     let t = one_route(route(
@@ -2217,8 +2291,9 @@ mod metadata_matches {
 
 mod filter_state_matches {
   use super::*;
-  use crate::filter_state::tests::FakeConnection;
-  use crate::filter_state::{scoped, FilterState, LifeSpan, ModuleObject, Object};
+  use crate::downstream::scoped;
+  use crate::downstream::tests::FakeConnection;
+  use crate::filter_state::{FilterState, LifeSpan, ModuleObject, Object};
   use envoy_types::pb::envoy::r#type::matcher::v3::{
     filter_state_matcher,
     AddressMatcher,

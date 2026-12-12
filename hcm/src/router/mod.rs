@@ -90,6 +90,7 @@ pub struct RouteTable {
 }
 
 struct VirtualHost {
+  name: String,
   routes: Vec<Route>,
   /// `matcher`, whose actions are indexes into `routes`.
   matcher: Option<match_tree::MatchTree>,
@@ -691,7 +692,35 @@ impl RouteTable {
     connection: ConnectionMatch,
     stream: StreamMatch,
   ) -> Option<Selected> {
-    let vhost = self.virtual_host(headers)?;
+    self.pick(headers, random, connection, stream).1
+  }
+
+  /// `route_on`, with the virtual host the request is for, which Envoy keeps even when none of
+  /// its routes match.
+  pub fn pick(
+    &self,
+    headers: &HeaderMap,
+    random: u64,
+    connection: ConnectionMatch,
+    stream: StreamMatch,
+  ) -> (Option<usize>, Option<Selected>) {
+    let Some(vhost) = self.virtual_host(headers) else {
+      return (None, None);
+    };
+    (
+      Some(vhost),
+      self.route_in(vhost, headers, random, connection, stream),
+    )
+  }
+
+  fn route_in(
+    &self,
+    vhost: usize,
+    headers: &HeaderMap,
+    random: u64,
+    connection: ConnectionMatch,
+    stream: StreamMatch,
+  ) -> Option<Selected> {
     let vh = &self.vhosts[vhost];
     if headers
       .get(b"x-forwarded-proto")
@@ -987,11 +1016,17 @@ impl RouteTable {
       .map_or(&[], |m| m.as_slice())
   }
 
-  /// The route's `name`; empty for the virtual host's TLS redirect.
-  /// `info` with the route's name and cluster, as the HCM sets them when it picks the route.
+  /// The name of the virtual host `pick` gives.
+  pub fn virtual_host_name(&self, vhost: usize) -> &str {
+    &self.vhosts[vhost].name
+  }
+
+  /// `info` with the route's virtual host, name and cluster, as the HCM sets them when it picks
+  /// the route.
   pub fn route_info<'a>(&'a self, s: &'a Selected, info: &StreamInfo<'a>) -> StreamInfo<'a> {
     StreamInfo {
-      route_name: self.route_name(s),
+      virtual_host_name: Some(&self.vhosts[s.vhost].name),
+      route_name: Some(self.route_name(s)),
       cluster: s.cluster.as_deref(),
       ..*info
     }
@@ -1006,6 +1041,7 @@ impl RouteTable {
     }
   }
 
+  /// The route's `name`; empty for the virtual host's TLS redirect.
   pub fn route_name(&self, s: &Selected) -> &str {
     s.route
       .map_or("", |r| self.vhosts[s.vhost].routes[r].name.as_str())
@@ -1050,10 +1086,18 @@ impl RouteTable {
     let route = &vh.routes[route_index];
     let (status, body, redirect) = match &route.action {
       RouteActionKind::Forward(f) => {
+        let cluster = s.cluster.clone().unwrap_or_default();
+        if !crate::downstream::cluster_exists(&cluster) {
+          return Decision::Reply {
+            status: f.cluster_not_found_status,
+            body: Vec::new(),
+            headers: Vec::new(),
+            details: "cluster_not_found",
+          };
+        }
         if let Some(reply) = check_strict_headers(headers, settings) {
           return reply;
         }
-        let cluster = s.cluster.clone().unwrap_or_default();
         let info = StreamInfo {
           attempt_count: Some(1),
           ..*info
@@ -1670,6 +1714,7 @@ impl VirtualHost {
       },
     };
     Ok(Self {
+      name: vh.name.clone(),
       routes,
       matcher,
       require_tls: TlsRequirementType::try_from(vh.require_tls).unwrap_or(TlsRequirementType::None),

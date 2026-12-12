@@ -32,7 +32,10 @@ pub struct StreamInfo<'a> {
   pub local: Option<SocketAddr>,
   pub connection_id: u64,
   pub requested_server_name: &'a str,
-  pub route_name: &'a str,
+  /// The name of the picked route's virtual host, if a route is picked.
+  pub virtual_host_name: Option<&'a str>,
+  /// The picked route's name, if a route is picked.
+  pub route_name: Option<&'a str>,
   pub cluster: Option<&'a str>,
   pub attempt_count: Option<u32>,
   pub response_code: Option<u32>,
@@ -1076,9 +1079,10 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
           .collect(),
       ))
     },
-    Piece::RouteName => {
-      (!info.route_name.is_empty()).then_some(Cow::Borrowed(info.route_name.as_bytes()))
-    },
+    Piece::RouteName => info
+      .route_name
+      .filter(|n| !n.is_empty())
+      .map(|n| Cow::Borrowed(n.as_bytes())),
     Piece::UpstreamCluster => info
       .cluster
       .filter(|c| !c.is_empty())
@@ -1410,7 +1414,7 @@ pub(crate) mod tests {
       local: Some("[::1]:10000".parse().unwrap()),
       connection_id: 7,
       requested_server_name: "sni.example.com",
-      route_name: "r1",
+      route_name: Some("r1"),
       cluster: Some("backend"),
       attempt_count: Some(2),
       response_code: Some(503),

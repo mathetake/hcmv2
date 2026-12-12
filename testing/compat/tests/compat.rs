@@ -203,6 +203,13 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     (
+      "strict_check_of_a_missing_cluster",
+      vec![req(
+        "/missing-cluster",
+        "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-max-retries: x\r\n",
+      )],
+    ),
+    (
       "strict_check_valid",
       vec![
         req(
@@ -551,6 +558,63 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
           &format!("{metadata}x-filter-state: Yes\r\nx-metadata: logged\r\n"),
         ),
         req("/", &format!("{metadata}x-filter-state: a<\"b\"\r\n")),
+      ],
+    ),
+    (
+      "attributes",
+      vec![
+        req(
+          "/a/b?x=1&y=2",
+          &format!("{host}x-attributes: 1\r\nReferer: r\r\nUser-Agent: ua\r\n"),
+        ),
+        req(
+          "/",
+          &format!("{host}x-attributes: 1\r\nx-request-id: mine\r\n"),
+        ),
+        req("/untagged", &format!("{metadata}x-attributes: 1\r\n")),
+        req(
+          "/h/weighted",
+          &format!("{hashing}x-attributes: 1\r\nx-user: u1\r\n"),
+        ),
+        Step::new(b"GET /?q HTTP/1.0\r\nHost: example.com\r\nx-attributes: 1\r\n\r\n"),
+      ],
+    ),
+    (
+      "attributes_of_rejected_requests",
+      vec![req("/a#f", &format!("{host}x-attributes: 1\r\n"))],
+    ),
+    (
+      "attributes_of_rejected_requests_with_a_route",
+      vec![req(
+        "/a#f",
+        &format!("{host}x-attributes: 1\r\nx-forwarded-proto: http\r\n"),
+      )],
+    ),
+    (
+      "attributes_of_local_replies",
+      vec![
+        req("/", &format!("{host}x-attributes: 1\r\nx-deny: 1\r\n")),
+        req("/", "Host: noroute.example.com\r\nx-attributes: 1\r\n"),
+        req("/direct", &format!("{host}x-attributes: 1\r\n")),
+        req("/missing-cluster", &format!("{host}x-attributes: 1\r\n")),
+        req("/dead", &format!("{host}x-attributes: 1\r\n")),
+      ],
+    ),
+    (
+      "attributes_of_retries",
+      vec![
+        req(
+          "/r/policy/fail-first",
+          &format!("{retries}x-attributes: 1\r\n"),
+        ),
+        req(
+          "/r/policy/always-503",
+          &format!("{retries}x-attributes: 1\r\n"),
+        ),
+        req(
+          "/r/grpc/grpc-first",
+          &format!("{retries}x-attributes: 1\r\n"),
+        ),
       ],
     ),
     (

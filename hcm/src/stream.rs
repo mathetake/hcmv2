@@ -184,6 +184,8 @@ pub struct RouteCache {
   pub random: u64,
   pub connection: ConnectionMatch,
   pub selected: Option<Selected>,
+  /// The virtual host of the last pick, even if none of its routes matched.
+  pub vhost: Option<usize>,
   pub cleared: bool,
   /// The weighted clusters of the route that refreshing its cluster has picked, which the next
   /// refresh skips. Picking the route again forgets them.
@@ -194,6 +196,7 @@ impl std::fmt::Debug for RouteCache {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("RouteCache")
       .field("selected", &self.selected)
+      .field("vhost", &self.vhost)
       .field("cleared", &self.cleared)
       .finish()
   }
@@ -324,11 +327,12 @@ impl StreamState {
     random: u64,
     connection: ConnectionMatch,
   ) {
+    let (vhost, selected) = self.request_headers.as_ref().map_or((None, None), |h| {
+      table.pick(h, random, connection, self.info.stream_match())
+    });
     self.route = RouteCache {
-      selected: self
-        .request_headers
-        .as_ref()
-        .and_then(|h| table.route_on(h, random, connection, self.info.stream_match())),
+      selected,
+      vhost,
       table: Some(table),
       random,
       connection,
@@ -370,14 +374,14 @@ impl StreamState {
     if self.route.cleared {
       self.route.cleared = false;
       self.route.tried.clear();
-      self.route.selected = match (&self.route.table, &self.request_headers) {
-        (Some(t), Some(h)) => t.route_on(
+      (self.route.vhost, self.route.selected) = match (&self.route.table, &self.request_headers) {
+        (Some(t), Some(h)) => t.pick(
           h,
           self.route.random,
           self.route.connection,
           self.info.stream_match(),
         ),
-        _ => None,
+        _ => (None, None),
       };
       self.refresh_buffer_limit();
     }
@@ -389,8 +393,8 @@ impl StreamState {
     let route = &mut self.route;
     route.cleared = false;
     route.tried.clear();
-    route.selected = route.table.as_ref().and_then(|t| {
-      t.route_on(
+    (route.vhost, route.selected) = route.table.as_ref().map_or((None, None), |t| {
+      t.pick(
         headers,
         route.random,
         route.connection,
@@ -426,47 +430,53 @@ impl StreamState {
     body: &mut Vec<u8>,
     details: &str,
   ) -> Vec<u8> {
+    // `LocalReply::rewrite` sets the stream's response code, which the encoder filters see.
+    self.info.response_code = Some(*code);
     let Some(config) = self.local_reply_config.clone() else {
       return b"text/plain".to_vec();
     };
     let request = self.request_headers.clone().unwrap_or_default();
     let random = self.info.random.clone();
     let mut random = move || random.as_ref().map_or(0, |r| r());
-    self.with_reply_info(details, |info| {
+    let content_type = self.with_reply_info(details, |info| {
       config
         .rewrite(&request, h, info, code, body, &mut random)
         .content_type
-    })
+    });
+    self.info.response_code = Some(*code);
+    content_type
+  }
+
+  /// What the stream's info says as of now, with its route as last picked: a cleared route cache
+  /// is not picked again for it, as Envoy's `StreamInfo::route` is not.
+  pub fn route_info(&self) -> StreamInfo<'_> {
+    let view = self.info.view();
+    let mut info = match (&self.route.table, &self.route.selected) {
+      (Some(t), Some(s)) => t.route_info(s, &view),
+      (Some(t), None) => StreamInfo {
+        virtual_host_name: self.route.vhost.map(|v| t.virtual_host_name(v)),
+        ..view
+      },
+      _ => view,
+    };
+    if self.info.cluster_not_found {
+      info.cluster = None;
+    }
+    info
   }
 
   /// What formats see while a local reply with `details` is prepared.
   fn with_reply_info<R>(&mut self, details: &str, f: impl FnOnce(&StreamInfo) -> R) -> R {
-    let selected = self.route().cloned();
-    let table = self.route.table.clone();
-    let view = self.info.view();
-    let mut info = match (&table, &selected) {
-      (Some(t), Some(s)) => t.route_info(s, &view),
-      _ => view,
-    };
+    self.route();
+    let mut info = self.route_info();
     info.response_code_details = Some(details);
-    if self.info.cluster_not_found {
-      info.cluster = None;
-    }
     f(&info)
   }
 
   /// Writes the stream's access logs, as of its end.
   pub fn log(&mut self, logs: &[Arc<AccessLog>], random: &mut dyn FnMut() -> u64) {
-    let selected = self.route().cloned();
-    let table = self.route.table.clone();
-    let view = self.info.view();
-    let mut info = match (&table, &selected) {
-      (Some(t), Some(s)) => t.route_info(s, &view),
-      _ => view,
-    };
-    if self.info.cluster_not_found {
-      info.cluster = None;
-    }
+    self.route();
+    let mut info = self.route_info();
     info.log_type = AccessLogType::DownstreamEnd;
     let ctx = Context {
       request_headers: self.request_headers.as_ref(),
@@ -496,6 +506,7 @@ impl StreamState {
       selected: Some(selected),
       cleared: false,
       tried,
+      ..
     } = &mut self.route
     else {
       return;
@@ -796,5 +807,93 @@ mod tests {
     let mut s = StreamState::default();
     s.refresh_route_cluster();
     assert!(s.route().is_none());
+  }
+
+  #[test]
+  fn a_local_reply_sets_the_response_code_its_rewrite_ends_with() {
+    use envoy_types::pb::envoy::config::accesslog::v3::access_log_filter::FilterSpecifier;
+    use envoy_types::pb::envoy::config::accesslog::v3::{AccessLogFilter, NotHealthCheckFilter};
+    use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::{
+      LocalReplyConfig as LocalReplyConfigProto,
+      ResponseMapper,
+    };
+    use envoy_types::pb::google::protobuf::UInt32Value;
+    let mut s = StreamState::default();
+    let (mut code, mut body) = (503, Vec::new());
+    s.rewrite_local_reply(&mut HeaderMap::new(), &mut code, &mut body, "d");
+    assert_eq!(s.info.response_code, Some(503));
+
+    let config = crate::with(|c: &mut LocalReplyConfigProto| {
+      c.mappers = vec![crate::with(|m: &mut ResponseMapper| {
+        m.filter = Some(crate::with(|f: &mut AccessLogFilter| {
+          f.filter_specifier = Some(FilterSpecifier::NotHealthCheckFilter(
+            NotHealthCheckFilter::default(),
+          ))
+        }));
+        m.status_code = Some(crate::with(|v: &mut UInt32Value| v.value = 410));
+      })]
+    });
+    s.local_reply_config = Some(Arc::new(LocalReplyConfig::new(&config).unwrap()));
+    s.rewrite_local_reply(&mut HeaderMap::new(), &mut code, &mut body, "d");
+    assert_eq!((code, s.info.response_code), (410, Some(410)));
+  }
+
+  #[test]
+  fn the_virtual_host_stays_known_when_none_of_its_routes_match() {
+    use envoy_types::pb::envoy::config::route::v3::route::Action;
+    use envoy_types::pb::envoy::config::route::v3::route_action::ClusterSpecifier;
+    use envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier;
+    use envoy_types::pb::envoy::config::route::v3::{
+      Route,
+      RouteAction,
+      RouteConfiguration,
+      RouteMatch,
+      VirtualHost,
+    };
+    let rc = crate::with(|rc: &mut RouteConfiguration| {
+      rc.virtual_hosts = vec![crate::with(|vh: &mut VirtualHost| {
+        vh.name = "vh".to_string();
+        vh.domains = vec!["a".to_string()];
+        vh.routes = vec![crate::with(|r: &mut Route| {
+          r.name = "r".to_string();
+          r.r#match = Some(crate::with(|m: &mut RouteMatch| {
+            m.path_specifier = Some(PathSpecifier::Prefix("/x".to_string()))
+          }));
+          r.action = Some(Action::Route(crate::with(|a: &mut RouteAction| {
+            a.cluster_specifier = Some(ClusterSpecifier::Cluster("c".to_string()))
+          })));
+        })];
+      })];
+    });
+    let table = Arc::new(RouteTable::new(&rc).unwrap());
+    let stream = |authority: &[u8], path: &[u8]| {
+      let mut h = HeaderMap::new();
+      h.add(b":authority", authority);
+      h.add(b":path", path);
+      h.add(b"x-forwarded-proto", b"http");
+      let mut s = StreamState {
+        request_headers: Some(h),
+        ..Default::default()
+      };
+      s.set_route_table(table.clone(), 0, ConnectionMatch::default());
+      s
+    };
+    let names = |s: &StreamState| {
+      let info = s.route_info();
+      (
+        info.virtual_host_name.map(str::to_string),
+        info.route_name.map(str::to_string),
+      )
+    };
+    let mut s = stream(b"a", b"/x");
+    assert_eq!(names(&s), (Some("vh".to_string()), Some("r".to_string())));
+    s.request_headers.as_mut().unwrap().set(b":path", b"/y");
+    s.clear_route_cache();
+    assert!(s.route().is_none());
+    assert_eq!(names(&s), (Some("vh".to_string()), None));
+    s.request_headers.as_mut().unwrap().set(b":authority", b"b");
+    s.reroute(&s.request_headers.clone().unwrap());
+    assert_eq!(names(&s), (None, None));
+    assert_eq!(names(&StreamState::default()), (None, None));
   }
 }

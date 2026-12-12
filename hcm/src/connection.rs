@@ -1320,7 +1320,7 @@ impl Connection {
       headers.remove(b"expect");
     }
     if let Some((status, details)) = early_rejection(&headers) {
-      self.stream = Some(self.new_stream(id, Some(headers), false, end_stream, None));
+      self.stream = Some(self.new_stream(id, Some(headers), true, end_stream, None));
       self.reply_without_decoding(status, Vec::new(), Vec::new(), details);
       return;
     }
@@ -1334,7 +1334,7 @@ impl Connection {
       PathAction::Reject | PathAction::Redirect => Some((400, Vec::new())),
     };
     if let Some((status, reply_headers)) = rejection {
-      self.stream = Some(self.new_stream(id, Some(headers), false, end_stream, None));
+      self.stream = Some(self.new_stream(id, Some(headers), true, end_stream, None));
       self.reply_without_decoding(
         status,
         Vec::new(),
@@ -1500,6 +1500,9 @@ impl Connection {
               let state = stream.chain.state_mut();
               if details == "route_not_found" {
                 state.info.set_flag(ResponseFlag::NoRouteFound);
+              } else if details == "cluster_not_found" {
+                state.info.set_flag(ResponseFlag::NoClusterFound);
+                state.info.cluster_not_found = true;
               } else if details.starts_with("request_headers_failed_strict_check") {
                 state
                   .info

@@ -1,0 +1,140 @@
+//! The downstream connection, as the network filter that runs HCM v2 sees it, for filters to
+//! reach while the connection is driven.
+
+use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_attribute_id as Id;
+use std::cell::Cell;
+use std::ptr::NonNull;
+
+pub trait DownstreamConnection {
+  /// `get_filter_state_bytes` of the connection's filter state.
+  fn filter_state_bytes(&self, key: &str) -> Option<Vec<u8>>;
+  /// `get_filter_state_typed` of the connection's filter state.
+  fn filter_state_serialized(&self, key: &str) -> Option<Vec<u8>>;
+  fn set_filter_state_bytes(&mut self, key: &str, value: &[u8]) -> bool;
+  fn set_filter_state_typed(&mut self, key: &str, value: &[u8]) -> bool;
+  /// The connection's attribute, as `get_attribute_string` gives it.
+  fn attribute_string(&self, id: Id) -> Option<Vec<u8>>;
+  fn attribute_int(&self, id: Id) -> Option<u64>;
+  fn attribute_bool(&self, id: Id) -> Option<bool>;
+  /// The cluster manager has the cluster.
+  fn cluster_exists(&self, name: &str) -> bool;
+}
+
+thread_local! {
+  static CONNECTION: Cell<Option<NonNull<dyn DownstreamConnection>>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with `connection` as the downstream connection.
+pub fn scoped<R>(connection: &mut dyn DownstreamConnection, f: impl FnOnce() -> R) -> R {
+  struct Restore(Option<NonNull<dyn DownstreamConnection>>);
+  impl Drop for Restore {
+    fn drop(&mut self) {
+      CONNECTION.with(|c| c.set(self.0));
+    }
+  }
+  // SAFETY: the pointer is only used while `connection` is borrowed, until `Restore` drops.
+  let ptr: NonNull<dyn DownstreamConnection> =
+    unsafe { std::mem::transmute(NonNull::from(connection)) };
+  let _restore = Restore(CONNECTION.with(|c| c.replace(Some(ptr))));
+  f()
+}
+
+/// Runs `f` with the downstream connection, if a [`scoped`] call set one.
+pub fn with_connection<R>(f: impl FnOnce(&mut dyn DownstreamConnection) -> R) -> Option<R> {
+  let ptr = CONNECTION.with(|c| c.take())?;
+  struct Restore(NonNull<dyn DownstreamConnection>);
+  impl Drop for Restore {
+    fn drop(&mut self) {
+      CONNECTION.with(|c| c.set(Some(self.0)));
+    }
+  }
+  let restore = Restore(ptr);
+  // SAFETY: `scoped` set the pointer while the connection is borrowed for it, and taking it out
+  // keeps a nested call from borrowing it again.
+  Some(f(unsafe { &mut *restore.0.as_ptr() }))
+}
+
+/// The cluster manager has the cluster. Without a connection, it is taken to: connecting to it
+/// finds out.
+pub fn cluster_exists(name: &str) -> bool {
+  with_connection(|c| c.cluster_exists(name)).unwrap_or(true)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+  use super::*;
+  use std::collections::HashMap;
+
+  /// A connection's filter state of strings, and of typed objects as their serialization.
+  #[derive(Default)]
+  pub(crate) struct FakeConnection {
+    pub bytes: HashMap<String, Vec<u8>>,
+    pub typed: HashMap<String, Vec<u8>>,
+    /// Keys whose typed objects the factory refuses.
+    pub refused: Vec<String>,
+    pub strings: HashMap<Id, Vec<u8>>,
+    pub ints: HashMap<Id, u64>,
+    pub bools: HashMap<Id, bool>,
+    pub missing_clusters: Vec<String>,
+  }
+
+  impl DownstreamConnection for FakeConnection {
+    fn filter_state_bytes(&self, key: &str) -> Option<Vec<u8>> {
+      self.bytes.get(key).cloned()
+    }
+
+    fn filter_state_serialized(&self, key: &str) -> Option<Vec<u8>> {
+      self.bytes.get(key).or(self.typed.get(key)).cloned()
+    }
+
+    fn set_filter_state_bytes(&mut self, key: &str, value: &[u8]) -> bool {
+      self.typed.remove(key);
+      self.bytes.insert(key.to_string(), value.to_vec());
+      true
+    }
+
+    fn set_filter_state_typed(&mut self, key: &str, value: &[u8]) -> bool {
+      if self.refused.iter().any(|k| k == key) {
+        return false;
+      }
+      self.bytes.remove(key);
+      self.typed.insert(key.to_string(), value.to_vec());
+      true
+    }
+
+    fn attribute_string(&self, id: Id) -> Option<Vec<u8>> {
+      self.strings.get(&id).cloned()
+    }
+
+    fn attribute_int(&self, id: Id) -> Option<u64> {
+      self.ints.get(&id).copied()
+    }
+
+    fn attribute_bool(&self, id: Id) -> Option<bool> {
+      self.bools.get(&id).copied()
+    }
+
+    fn cluster_exists(&self, name: &str) -> bool {
+      !self.missing_clusters.iter().any(|c| c == name)
+    }
+  }
+
+  #[test]
+  fn the_connection_is_reached_only_while_scoped() {
+    let mut connection = FakeConnection::default();
+    connection.ints.insert(Id::XdsListenerDirection, 1);
+    assert!(with_connection(|_| ()).is_none());
+    scoped(&mut connection, || {
+      assert_eq!(
+        with_connection(|c| c.attribute_int(Id::XdsListenerDirection)),
+        Some(Some(1))
+      );
+      // Nested use finds no connection rather than borrowing it twice.
+      assert_eq!(
+        with_connection(|_| with_connection(|_| ()).is_none()),
+        Some(true)
+      );
+    });
+    assert!(with_connection(|_| ()).is_none());
+  }
+}
