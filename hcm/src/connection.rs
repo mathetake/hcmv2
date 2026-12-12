@@ -4,7 +4,7 @@
 
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server};
 use crate::codec::{reason_phrase, CodecError, ServerCodec, ServerEvent, StreamId};
-use crate::config::ServerHeader;
+use crate::config::{ServerHeader, TimeoutSettings};
 use crate::filter::HttpFilterFactory;
 use crate::filter_chain::{ChainOutput, FilterChain};
 use crate::headers::HeaderMap;
@@ -19,6 +19,7 @@ use crate::router::{
   RouteTable,
   RouterSettings,
   Selected,
+  StreamDuration,
   Timeouts,
 };
 use crate::stream::{LocalReplyRequest, StreamState};
@@ -27,6 +28,8 @@ use std::sync::Arc;
 /// Time and identifiers, injectable for tests.
 pub trait Environment: Send + Sync {
   fn now_millis(&self) -> u64;
+  /// A monotonic clock in milliseconds, for timers.
+  fn monotonic_millis(&self) -> u64;
   fn http_date(&self) -> String;
   fn request_id(&self) -> String;
   /// A random value for each stream, as Envoy's stream ID.
@@ -40,6 +43,14 @@ impl Environment for SystemEnvironment {
     std::time::SystemTime::now()
       .duration_since(std::time::UNIX_EPOCH)
       .map_or(0, |d| d.as_millis() as u64)
+  }
+
+  fn monotonic_millis(&self) -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+      .get_or_init(std::time::Instant::now)
+      .elapsed()
+      .as_millis() as u64
   }
 
   fn http_date(&self) -> String {
@@ -63,6 +74,7 @@ pub struct Settings {
   pub max_request_headers_count: usize,
   pub max_request_headers_bytes: usize,
   pub router: RouterSettings,
+  pub timeouts: TimeoutSettings,
 }
 
 impl Default for Settings {
@@ -75,6 +87,7 @@ impl Default for Settings {
       max_request_headers_count: 100,
       max_request_headers_bytes: 60 * 1024,
       router: RouterSettings::default(),
+      timeouts: TimeoutSettings::default(),
     }
   }
 }
@@ -121,7 +134,25 @@ enum Timer {
   PerTry,
   /// The backoff before a retry.
   Retry,
+  /// The HCM's stream idle timeout, `stream_idle_timer_`.
+  StreamIdle,
+  /// `request_timer_`, until the request is complete.
+  Request,
+  /// `request_header_timer_`, until the request headers are complete.
+  RequestHeaders,
+  /// `max_stream_duration_timer_`.
+  StreamDuration,
+  /// `connection_idle_timer_`, while the connection has no stream.
+  ConnectionIdle,
+  /// `connection_duration_timer_`.
+  ConnectionDuration,
+  /// `drain_timer_`: how long a draining connection stays open.
+  Drain,
 }
+
+/// Timers whose deadline moves with activity. Moving the deadline later leaves the armed timer
+/// alone; when it fires early it is armed again for the rest.
+const MOVING: [Timer; 2] = [Timer::StreamIdle, Timer::ConnectionIdle];
 
 /// Why an upstream connection could not be had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +221,31 @@ pub struct Connection {
   /// The armed timers and their tokens.
   timers: Vec<(Timer, u64)>,
   next_timer_token: u64,
+  /// The deadlines of the moving timers on the monotonic clock, and when their armed timers fire.
+  deadlines: Vec<(Timer, Option<u64>, u64)>,
+  /// The current stream started with its first byte, before its headers, as Envoy's HTTP/1 codec
+  /// makes the stream on message begin; its timers run from then.
+  stream_begun: bool,
+  /// When the stream began on the monotonic clock, when a max stream duration may need it.
+  stream_began_ms: u64,
+  /// The stream idle timeout, which the route may change.
+  stream_idle_ms: u64,
+  /// The stream has a max duration timer, armed or not.
+  duration_timer: bool,
+  /// The max stream duration the armed timer stands for.
+  duration_ms: u64,
+  /// Bytes arrived, so Envoy would have made the codec.
+  saw_data: bool,
+  /// The drain sequence started: responses say `connection: close`, and the connection closes
+  /// when the drain timeout fires.
+  draining: bool,
+  /// The connection had no stream when draining started.
+  idle_since_drain_start: bool,
+  /// The max connection duration passed with `http1_safe_max_connection_duration`: the next
+  /// stream is the last.
+  soft_drain: bool,
+  /// The stream is the connection's last, and the connection closes without delay after it.
+  last_stream: bool,
 }
 
 impl ActiveStream {
@@ -218,7 +274,30 @@ impl Connection {
       downstream: DownstreamConnection::default(),
       timers: Vec::new(),
       next_timer_token: 0,
+      deadlines: Vec::new(),
+      stream_begun: false,
+      stream_began_ms: 0,
+      stream_idle_ms: 0,
+      duration_timer: false,
+      duration_ms: 0,
+      saw_data: false,
+      draining: false,
+      idle_since_drain_start: false,
+      soft_drain: false,
+      last_stream: false,
     }
+  }
+
+  /// The connection is open: its idle and duration timers start.
+  pub fn start(&mut self) -> Vec<Action> {
+    let t = self.shared.settings.timeouts;
+    if t.idle_ms > 0 {
+      self.set_deadline(Timer::ConnectionIdle, t.idle_ms);
+    }
+    if t.max_connection_duration_ms > 0 {
+      self.arm(Timer::ConnectionDuration, t.max_connection_duration_ms);
+    }
+    self.take_actions()
   }
 
   /// The downstream connection's addresses and TLS state, which request headers depend on.
@@ -232,6 +311,7 @@ impl Connection {
 
   pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
     if !self.closed {
+      self.saw_data |= !data.is_empty();
       self.codec.dispatch(data, end_stream);
       self.pump();
     }
@@ -456,7 +536,7 @@ impl Connection {
     if let Some(mut stream) = self.stream.take() {
       stream.chain.complete();
     }
-    self.stop_router_timers();
+    self.stop_all_timers();
     self.finish_upstream(false);
     self.take_actions()
   }
@@ -527,21 +607,24 @@ impl Connection {
   }
 
   fn close(&mut self) {
+    self.close_with(self.closing);
+  }
+
+  fn close_with(&mut self, delayed: bool) {
     if !self.closed {
       self.closed = true;
-      self.actions.push(Action::Close {
-        delayed: self.closing,
-      });
+      self.actions.push(Action::Close { delayed });
     }
     if let Some(mut stream) = self.stream.take() {
       stream.chain.complete();
     }
-    self.stop_router_timers();
+    self.stop_all_timers();
     self.finish_upstream(false);
   }
 
   fn pump(&mut self) {
     while !self.closed {
+      self.maybe_begin_stream();
       let Some(event) = self.codec.poll() else {
         break;
       };
@@ -554,12 +637,14 @@ impl Connection {
         ServerEvent::Data {
           data, end_stream, ..
         } => {
+          self.touch_stream();
           if let Some(s) = self.stream.as_mut() {
             let out = s.chain.decode_data(data, end_stream);
             self.apply(out);
           }
         },
         ServerEvent::Trailers { trailers, .. } => {
+          self.touch_stream();
           if let Some(s) = self.stream.as_mut() {
             s.chain.state_mut().request_trailers = Some(trailers);
             let out = s.chain.decode_trailers();
@@ -567,6 +652,9 @@ impl Connection {
           }
         },
         ServerEvent::Error(e) => self.protocol_error(e),
+      }
+      if self.last_byte_received() {
+        self.disarm(Timer::Request);
       }
       self.maybe_finish();
     }
@@ -609,6 +697,7 @@ impl Connection {
   }
 
   fn start_stream(&mut self, id: StreamId, mut headers: HeaderMap, end_stream: bool) {
+    self.disarm(Timer::RequestHeaders);
     if headers
       .get(b"expect")
       .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
@@ -648,9 +737,11 @@ impl Connection {
       .chain
       .state_mut()
       .set_route_table(self.shared.routes.clone(), self.shared.env.random());
+    self.refresh_route_timeouts(stream.chain.state_mut());
     let out = stream.chain.decode_headers(end_stream);
     self.stream = Some(stream);
     self.apply(out);
+    self.touch_stream();
   }
 
   /// `ConnectionManagerUtility::mutateRequestHeaders`.
@@ -676,13 +767,40 @@ impl Connection {
       ServerHeader::AppendIfAbsent | ServerHeader::PassThrough => {},
     }
     request_headers::mutate_response_headers(h, request, &self.shared.settings.headers);
-    if self.closing || !self.codec.keep_alive() {
+    if self.closing || self.draining || self.last_stream || !self.codec.keep_alive() {
       h.add(b"connection", b"close");
     }
   }
 
   fn apply(&mut self, outputs: Vec<ChainOutput>) {
     for output in outputs {
+      if matches!(output, ChainOutput::RequestHeaders { .. })
+        && self
+          .stream
+          .as_ref()
+          .is_some_and(|s| s.chain.state().route.cleared)
+      {
+        if let Some(mut s) = self.stream.take() {
+          self.refresh_route_timeouts(s.chain.state_mut());
+          self.stream = Some(s);
+        }
+      }
+      if !matches!(
+        output,
+        ChainOutput::RequestHeaders { .. }
+          | ChainOutput::RequestData { .. }
+          | ChainOutput::RequestTrailers
+      ) {
+        self.touch_stream();
+      }
+      if matches!(output, ChainOutput::ResponseHeaders { .. }) {
+        self.disarm(Timer::Request);
+        // A response before the whole request ends the HTTP/1 connection: the rest of the request
+        // cannot be skipped to get to the next one.
+        if !self.last_byte_received() {
+          self.closing = true;
+        }
+      }
       let Some(stream) = self.stream.as_mut() else {
         return;
       };
@@ -908,10 +1026,251 @@ impl Connection {
             }
           },
           Timer::Retry => self.do_retry(),
+          Timer::StreamIdle => {
+            if self.deadline_passed(timer) {
+              self.stream_timeout("stream timeout", "stream_idle_timeout");
+            }
+          },
+          Timer::Request => self.stream_timeout("request timeout", "request_overall_timeout"),
+          Timer::RequestHeaders => {
+            self.stream_timeout("request header timeout", "request_header_timeout")
+          },
+          Timer::StreamDuration => {
+            self.stream_timeout("downstream duration timeout", "max_duration_timeout")
+          },
+          Timer::ConnectionIdle => {
+            if self.deadline_passed(timer) {
+              self.on_connection_idle();
+            }
+          },
+          Timer::ConnectionDuration => self.on_connection_duration(),
+          Timer::Drain => self.on_drain_timeout(),
         }
       }
     }
     self.take_actions()
+  }
+
+  fn stop_all_timers(&mut self) {
+    for (_, token) in std::mem::take(&mut self.timers) {
+      self.actions.push(Action::CancelTimer(token));
+    }
+    self.deadlines.clear();
+    self.stream_begun = false;
+  }
+
+  /// Moves a moving timer's deadline to `ms` from now, arming the timer only if it would fire
+  /// after the deadline.
+  fn set_deadline(&mut self, timer: Timer, ms: u64) {
+    debug_assert!(MOVING.contains(&timer));
+    let at = self.shared.env.monotonic_millis().saturating_add(ms);
+    let i = self.deadlines.iter().position(|(t, ..)| *t == timer);
+    let fires = match i.map(|i| self.deadlines[i].2) {
+      Some(fires) if fires <= at && self.is_armed(timer) => fires,
+      _ => {
+        self.arm(timer, ms);
+        at
+      },
+    };
+    match i {
+      Some(i) => self.deadlines[i] = (timer, Some(at), fires),
+      None => self.deadlines.push((timer, Some(at), fires)),
+    }
+  }
+
+  /// Takes away a moving timer's deadline; its armed timer does nothing when it fires.
+  fn clear_deadline(&mut self, timer: Timer) {
+    if let Some(d) = self.deadlines.iter_mut().find(|(t, ..)| *t == timer) {
+      d.1 = None;
+    }
+  }
+
+  /// A moving timer fired: whether its deadline passed. A timer that fired before its deadline is
+  /// armed again for the rest.
+  fn deadline_passed(&mut self, timer: Timer) -> bool {
+    let Some(i) = self.deadlines.iter().position(|(t, ..)| *t == timer) else {
+      return false;
+    };
+    let Some(at) = self.deadlines[i].1 else {
+      return false;
+    };
+    let now = self.shared.env.monotonic_millis();
+    if now < at {
+      self.arm(timer, at - now);
+      self.deadlines[i].2 = at;
+      return false;
+    }
+    self.deadlines[i].1 = None;
+    true
+  }
+
+  /// `newStream`: the stream's timers start with its first byte, and the connection is no
+  /// longer idle.
+  fn maybe_begin_stream(&mut self) {
+    if self.stream.is_some() || self.stream_begun || self.codec.is_idle() || self.codec.is_closed()
+    {
+      return;
+    }
+    self.stream_begun = true;
+    self.idle_since_drain_start = false;
+    self.clear_deadline(Timer::ConnectionIdle);
+    let t = self.shared.settings.timeouts;
+    if t.max_stream_duration_ms > 0 || self.shared.routes.has_max_stream_durations() {
+      self.stream_began_ms = self.shared.env.monotonic_millis();
+    }
+    self.stream_idle_ms = t.stream_idle_ms;
+    if t.stream_idle_ms > 0 {
+      self.set_deadline(Timer::StreamIdle, t.stream_idle_ms);
+    }
+    if t.request_ms > 0 {
+      self.arm(Timer::Request, t.request_ms);
+    }
+    if t.request_headers_ms > 0 {
+      self.arm(Timer::RequestHeaders, t.request_headers_ms);
+    }
+    if t.max_stream_duration_ms > 0 {
+      self.arm(Timer::StreamDuration, t.max_stream_duration_ms);
+      self.duration_timer = true;
+      self.duration_ms = t.max_stream_duration_ms;
+    }
+    self.last_stream |= self.soft_drain;
+  }
+
+  /// The stream is over: its timers stop, and the connection idle timer starts.
+  fn end_stream_timers(&mut self) {
+    self.stream_begun = false;
+    self.duration_timer = false;
+    self.clear_deadline(Timer::StreamIdle);
+    self.disarm(Timer::Request);
+    self.disarm(Timer::RequestHeaders);
+    self.disarm(Timer::StreamDuration);
+    let idle_ms = self.shared.settings.timeouts.idle_ms;
+    if !self.closed && idle_ms > 0 {
+      self.set_deadline(Timer::ConnectionIdle, idle_ms);
+    }
+  }
+
+  /// `resetIdleTimer`: activity on the stream moves its idle deadline.
+  fn touch_stream(&mut self) {
+    if self.stream_begun && self.stream_idle_ms > 0 {
+      self.set_deadline(Timer::StreamIdle, self.stream_idle_ms);
+    }
+  }
+
+  /// `refreshDurationTimeout` and `refreshIdleAndFlushTimeouts`, once the stream has a route.
+  fn refresh_route_timeouts(&mut self, state: &mut StreamState) {
+    let Some(selected) = state.route().cloned() else {
+      return;
+    };
+    let routes = self.shared.routes.clone();
+    if let Some(ms) = routes.stream_idle_timeout(&selected) {
+      self.stream_idle_ms = ms;
+      if ms == 0 {
+        self.clear_deadline(Timer::StreamIdle);
+      }
+    }
+    let hcm_max_ms = self.shared.settings.timeouts.max_stream_duration_ms;
+    let h = state.request_headers.get_or_insert_with(HeaderMap::new);
+    match routes.stream_duration(&selected, h, hcm_max_ms, self.duration_timer) {
+      StreamDuration::Keep => {},
+      StreamDuration::Disable => self.disarm(Timer::StreamDuration),
+      StreamDuration::Arm(ms) if ms == self.duration_ms && self.is_armed(Timer::StreamDuration) => {
+      },
+      StreamDuration::Arm(ms) => {
+        self.duration_ms = ms;
+        let used = self
+          .shared
+          .env
+          .monotonic_millis()
+          .saturating_sub(self.stream_began_ms);
+        self.arm(Timer::StreamDuration, ms.saturating_sub(used));
+        self.duration_timer = true;
+      },
+    }
+  }
+
+  /// `hasLastDownstreamByteReceived`.
+  fn last_byte_received(&self) -> bool {
+    self
+      .stream
+      .as_ref()
+      .is_some_and(|s| s.chain.state().request_headers.is_some())
+      && self.codec.request_complete()
+  }
+
+  /// The HCM's local reply when a stream timer fires: 504 once the request is complete and 408
+  /// before, as `maybeRequestTimeoutCode` says; a reset if the response started.
+  fn stream_timeout(&mut self, body: &str, details: &str) {
+    if !self.stream_begun {
+      return;
+    }
+    let status = if self.last_byte_received() { 504 } else { 408 };
+    self.stop_router_timers();
+    self.finish_upstream(false);
+    if self.stream.is_none() {
+      self.stream = Some(self.new_stream(0, None));
+    }
+    let Some(stream) = self.stream.as_mut() else {
+      return;
+    };
+    stream.upstream_response_done = true;
+    stream.retry_pending = false;
+    // Unlike a codec error, the filters hear of the reply even if the response started, and the
+    // stream is reset then.
+    stream.chain.state_mut().request_local_reply(router_reply(
+      status,
+      body.to_string(),
+      details.to_string(),
+    ));
+    let out = stream.chain.poll();
+    self.apply(out);
+    self.maybe_finish();
+    if self.stream.is_none() {
+      self.pump();
+    }
+  }
+
+  /// `onIdleTimeout`: an idle connection drains, or closes if it never had a byte.
+  fn on_connection_idle(&mut self) {
+    if !self.saw_data {
+      self.close_with(false);
+    } else if !self.draining && !self.closing {
+      self.start_drain();
+    }
+  }
+
+  /// `onConnectionDurationTimeout`.
+  fn on_connection_duration(&mut self) {
+    if !self.saw_data {
+      self.close_with(false);
+    } else if !self.draining && !self.closing {
+      if self
+        .shared
+        .settings
+        .timeouts
+        .http1_safe_max_connection_duration
+      {
+        self.soft_drain = true;
+      } else {
+        self.start_drain();
+      }
+    }
+  }
+
+  /// `startDrainSequence`.
+  fn start_drain(&mut self) {
+    self.draining = true;
+    self.idle_since_drain_start = !self.stream_begun;
+    self.arm(Timer::Drain, self.shared.settings.timeouts.drain_ms);
+  }
+
+  /// `onDrainTimeout`: the connection closes once it has no stream, right away if it had none
+  /// all along the drain.
+  fn on_drain_timeout(&mut self) {
+    self.closing = true;
+    if !self.stream_begun {
+      self.close_with(!self.idle_since_drain_start);
+    }
   }
 
   /// The router's `onResponseTimeout` and `onPerTryTimeout` without retries: resets the upstream
@@ -1095,9 +1454,10 @@ impl Connection {
     let id = stream.id;
     self.stream = None;
     self.stop_router_timers();
+    self.end_stream_timers();
     self.codec.on_stream_complete(id);
     self.finish_upstream(reusable);
-    if self.closing || self.codec.is_closed() {
+    if self.closing || self.last_stream || self.codec.is_closed() {
       self.close();
     }
   }
@@ -1314,11 +1674,17 @@ mod tests {
 
   struct FixedEnvironment {
     millis: AtomicU64,
+    /// The monotonic clock, which only the test moves.
+    mono: Arc<AtomicU64>,
   }
 
   impl Environment for FixedEnvironment {
     fn now_millis(&self) -> u64 {
       self.millis.fetch_add(5, Ordering::Relaxed)
+    }
+
+    fn monotonic_millis(&self) -> u64 {
+      self.mono.load(Ordering::Relaxed)
     }
 
     fn http_date(&self) -> String {
@@ -1433,6 +1799,14 @@ mod tests {
     }
   }
 
+  /// The default settings without the HCM's timeouts, which most tests do not look at.
+  fn test_settings() -> Settings {
+    Settings {
+      timeouts: TimeoutSettings::none(),
+      ..Default::default()
+    }
+  }
+
   fn connection(behavior: Behavior) -> (Connection, Arc<Mutex<Vec<String>>>) {
     connection_with_routes(behavior, route_to("backend"))
   }
@@ -1441,7 +1815,7 @@ mod tests {
     behavior: Behavior,
     routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
   ) -> (Connection, Arc<Mutex<Vec<String>>>) {
-    connection_with_settings(behavior, routes, Settings::default())
+    connection_with_settings(behavior, routes, test_settings())
   }
 
   fn connection_with_settings(
@@ -1449,6 +1823,17 @@ mod tests {
     routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
     settings: Settings,
   ) -> (Connection, Arc<Mutex<Vec<String>>>) {
+    let (c, log, _) = connection_with_clock(behavior, routes, settings);
+    (c, log)
+  }
+
+  /// A connection and its monotonic clock.
+  fn connection_with_clock(
+    behavior: Behavior,
+    routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+    settings: Settings,
+  ) -> (Connection, Arc<Mutex<Vec<String>>>, Arc<AtomicU64>) {
+    let mono = Arc::new(AtomicU64::new(0));
     let log = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::new(Shared {
       settings,
@@ -1459,9 +1844,10 @@ mod tests {
       })],
       env: Box::new(FixedEnvironment {
         millis: AtomicU64::new(100),
+        mono: mono.clone(),
       }),
     });
-    (Connection::new(shared), log)
+    (Connection::new(shared), log, mono)
   }
 
   fn route_to(cluster: &str) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
@@ -1846,7 +2232,7 @@ mod tests {
   fn path_connection(path: PathSettings) -> Connection {
     let settings = Settings {
       path,
-      ..Default::default()
+      ..test_settings()
     };
     connection_with_settings(Behavior::Pass, route_to("backend"), settings).0
   }
@@ -1920,7 +2306,7 @@ mod tests {
         route_to("backend"),
         Settings {
           path: settings,
-          ..Default::default()
+          ..test_settings()
         },
       );
       let t = text(&c.on_downstream_data(request, false));
@@ -2328,7 +2714,7 @@ mod tests {
 
   #[test]
   fn the_alt_response_header_makes_a_timeout_204() {
-    let mut settings = Settings::default();
+    let mut settings = test_settings();
     settings.headers.internal_addresses = Some(Default::default());
     let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
     c.on_downstream_data(
@@ -2639,7 +3025,7 @@ mod tests {
 
   #[test]
   fn retry_headers_ask_for_retries() {
-    let mut settings = Settings::default();
+    let mut settings = test_settings();
     settings.headers.internal_addresses = Some(Default::default());
     let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
     let up = send(
@@ -2955,5 +3341,478 @@ mod tests {
     assert!(env.now_millis() > 0);
     assert!(env.http_date().ends_with(" GMT"));
     assert_eq!(env.request_id().len(), 36);
+  }
+
+
+  fn timed(
+    t: TimeoutSettings,
+    routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+  ) -> (Connection, Arc<AtomicU64>) {
+    let settings = Settings {
+      timeouts: t,
+      ..test_settings()
+    };
+    let (c, _, clock) = connection_with_clock(Behavior::Pass, routes, settings);
+    (c, clock)
+  }
+
+  /// Moves the monotonic clock to `ms` and fires the timer `token`.
+  fn fire(c: &mut Connection, clock: &AtomicU64, ms: u64, token: u64) -> Vec<Action> {
+    clock.store(ms, Ordering::Relaxed);
+    c.on_timer(token)
+  }
+
+  fn set(token: u64, ms: u64) -> Action {
+    Action::SetTimer { token, ms }
+  }
+
+  fn reply(status: &str, body: &str, close: bool) -> String {
+    format!(
+      "DOWN:HTTP/1.1 {status}\r\ncontent-length: {}\r\ncontent-type: text/plain\r\ndate: \
+       DATE\r\nserver: envoy\r\n{}\r\n{body}",
+      body.len(),
+      if close { "connection: close\r\n" } else { "" }
+    )
+  }
+
+  const PARTIAL_POST: &[u8] = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nab";
+  const OK_RESPONSE: &str = "DOWN:HTTP/1.1 200 OK\r\ncontent-length: \
+                             0\r\nx-envoy-upstream-service-time: 5\r\ndate: DATE\r\nserver: \
+                             envoy\r\n\r\n";
+
+  #[test]
+  fn timeout_settings_default_as_the_hcm_does() {
+    let t = TimeoutSettings::default();
+    assert_eq!(t.idle_ms, 3_600_000);
+    assert_eq!(t.stream_idle_ms, 300_000);
+    assert_eq!(t.drain_ms, 5000);
+    assert_eq!(
+      (t.request_ms, t.request_headers_ms, t.max_stream_duration_ms),
+      (0, 0, 0)
+    );
+    assert_eq!(t.max_connection_duration_ms, 0);
+    let (mut c, _) = timed(t, route_to("backend"));
+    assert_eq!(timers(&c.start()), [set(1, 3_600_000)]);
+    let a = c.on_downstream_data(GET, false);
+    assert_eq!(timers(&a), [set(2, 300_000), set(3, 15000)]);
+  }
+
+  #[test]
+  fn a_connection_without_a_byte_closes_when_idle() {
+    let t = TimeoutSettings {
+      idle_ms: 1000,
+      max_connection_duration_ms: 5000,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    assert_eq!(timers(&c.start()), [set(1, 1000), set(2, 5000)]);
+    let a = fire(&mut c, &clock, 1000, 1);
+    assert_eq!(text(&a), ["CLOSE"]);
+    assert_eq!(timers(&a), [Action::CancelTimer(2)]);
+
+    let (mut c, clock) = timed(t, route_to("backend"));
+    c.start();
+    assert_eq!(text(&fire(&mut c, &clock, 5000, 2)), ["CLOSE"]);
+  }
+
+  #[test]
+  fn an_idle_connection_drains_then_closes() {
+    let t = TimeoutSettings {
+      idle_ms: 1000,
+      drain_ms: 500,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    c.start();
+    send(&mut c, GET, 1);
+    clock.store(300, Ordering::Relaxed);
+    let a = c.on_upstream_data(1, OK, false);
+    assert_eq!(text(&a), [OK_RESPONSE, "RELEASE1"]);
+    assert_eq!(
+      timers(&a),
+      [Action::CancelTimer(2)],
+      "the armed idle timer fires before the new deadline"
+    );
+    let a = fire(&mut c, &clock, 1000, 1);
+    assert_eq!((text(&a), timers(&a)), (vec![], vec![set(3, 300)]));
+    let a = fire(&mut c, &clock, 1300, 3);
+    assert_eq!((text(&a), timers(&a)), (vec![], vec![set(4, 500)]));
+    assert_eq!(text(&fire(&mut c, &clock, 1800, 4)), ["CLOSE"]);
+  }
+
+  #[test]
+  fn a_draining_connection_says_it_closes() {
+    let t = TimeoutSettings {
+      idle_ms: 1000,
+      drain_ms: 500,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    c.start();
+    c.on_downstream_data(GET, false);
+    c.on_upstream_ready(1);
+    c.on_upstream_data(1, OK, false);
+    assert_eq!(timers(&fire(&mut c, &clock, 1000, 1)), [set(3, 500)]);
+    send(&mut c, GET, 2);
+    let a = c.on_upstream_data(2, OK, false);
+    assert_eq!(
+      text(&a),
+      [
+        "DOWN:HTTP/1.1 200 OK\r\ncontent-length: 0\r\nx-envoy-upstream-service-time: 5\r\ndate: \
+         DATE\r\nserver: envoy\r\nconnection: close\r\n\r\n",
+        "RELEASE2"
+      ],
+      "the connection stays open until the drain timeout"
+    );
+    assert_eq!(text(&fire(&mut c, &clock, 1500, 3)), ["CLOSE_DELAYED"]);
+  }
+
+  #[test]
+  fn a_stream_keeps_the_connection_from_idling() {
+    let t = TimeoutSettings {
+      idle_ms: 1000,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    c.start();
+    send(&mut c, GET, 1);
+    assert_eq!(fire(&mut c, &clock, 5000, 1), []);
+    let a = c.on_upstream_data(1, OK, false);
+    assert_eq!(timers(&a), [Action::CancelTimer(2), set(3, 1000)]);
+  }
+
+  #[test]
+  fn the_drain_timeout_waits_for_the_stream() {
+    let t = TimeoutSettings {
+      max_connection_duration_ms: 1000,
+      drain_ms: 500,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    assert_eq!(timers(&c.start()), [set(1, 1000)]);
+    send(&mut c, GET, 1);
+    assert_eq!(timers(&fire(&mut c, &clock, 1000, 1)), [set(3, 500)]);
+    assert_eq!(fire(&mut c, &clock, 1500, 3), []);
+    let a = c.on_upstream_data(1, OK, false);
+    assert!(text(&a)[0].contains("connection: close"), "{a:?}");
+    assert_eq!(text(&a)[1 ..], ["RELEASE1", "CLOSE_DELAYED"]);
+  }
+
+  #[test]
+  fn an_http1_safe_max_connection_duration_ends_the_next_stream() {
+    let t = TimeoutSettings {
+      max_connection_duration_ms: 1000,
+      http1_safe_max_connection_duration: true,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    c.start();
+    send(&mut c, GET, 1);
+    assert_eq!(fire(&mut c, &clock, 1000, 1), []);
+    let a = c.on_upstream_data(1, OK, false);
+    assert_eq!(
+      text(&a),
+      [OK_RESPONSE, "RELEASE1"],
+      "the stream was not the last"
+    );
+    send(&mut c, GET, 2);
+    let a = c.on_upstream_data(2, OK, false);
+    assert!(text(&a)[0].contains("connection: close"), "{a:?}");
+    assert_eq!(text(&a)[1 ..], ["RELEASE2", "CLOSE"]);
+  }
+
+  #[test]
+  fn the_stream_idle_timeout_before_the_request_is_complete_is_a_408() {
+    let t = TimeoutSettings {
+      stream_idle_ms: 1000,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    let a = c.on_downstream_data(PARTIAL_POST, false);
+    assert_eq!(timers(&a), [set(1, 1000)]);
+    assert_eq!(
+      text(&fire(&mut c, &clock, 1000, 1)),
+      [
+        "UPCLOSE1".to_string(),
+        reply("408 Request Timeout", "stream timeout", true),
+        "CLOSE_DELAYED".to_string()
+      ]
+    );
+  }
+
+  #[test]
+  fn the_stream_idle_timeout_after_the_request_is_a_504() {
+    let t = TimeoutSettings {
+      stream_idle_ms: 1000,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    send(&mut c, GET, 1);
+    let a = fire(&mut c, &clock, 1000, 1);
+    assert_eq!(
+      text(&a),
+      [
+        "UPCLOSE1".to_string(),
+        reply("504 Gateway Timeout", "stream timeout", false)
+      ]
+    );
+    assert!(
+      timers(&a).contains(&Action::CancelTimer(2)),
+      "the route timer stops"
+    );
+    assert_eq!(c.on_upstream_data(1, OK, false), []);
+    assert_eq!(send(&mut c, GET, 2).len(), 1, "the connection stays open");
+  }
+
+  #[test]
+  fn activity_moves_the_stream_idle_deadline() {
+    let t = TimeoutSettings {
+      stream_idle_ms: 1000,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    c.on_downstream_data(PARTIAL_POST, false);
+    clock.store(600, Ordering::Relaxed);
+    assert_eq!(timers(&c.on_downstream_data(b"c", false)), []);
+    let a = fire(&mut c, &clock, 1000, 1);
+    assert_eq!((text(&a), timers(&a)), (vec![], vec![set(2, 600)]));
+    let a = fire(&mut c, &clock, 1600, 2);
+    assert!(text(&a)[1].contains("408"), "{a:?}");
+
+    let settings = Settings {
+      timeouts: t,
+      ..test_settings()
+    };
+    let (mut c, log, clock) = connection_with_clock(Behavior::Pass, route_to("backend"), settings);
+    send(&mut c, GET, 1);
+    clock.store(600, Ordering::Relaxed);
+    c.on_upstream_data(
+      1,
+      b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n",
+      false,
+    );
+    assert_eq!(timers(&fire(&mut c, &clock, 1000, 1)), [set(3, 600)]);
+    let a = fire(&mut c, &clock, 1600, 3);
+    assert_eq!(
+      text(&a),
+      ["UPCLOSE1", "CLOSE"],
+      "a started response is reset"
+    );
+    assert!(log
+      .lock()
+      .unwrap()
+      .contains(&"local_reply(504)".to_string()));
+  }
+
+  fn idle_route(ms: i64) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+    routes_with(|a| a.idle_timeout = duration(ms))
+  }
+
+  #[test]
+  fn the_route_idle_timeout_takes_the_place_of_the_stream_idle_timeout() {
+    let t = TimeoutSettings {
+      stream_idle_ms: 1000,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, idle_route(300));
+    let a = c.on_downstream_data(GET, false);
+    assert_eq!(
+      timers(&a),
+      [
+        set(1, 1000),
+        set(2, 15000),
+        Action::CancelTimer(1),
+        set(3, 300)
+      ]
+    );
+    let a = fire(&mut c, &clock, 300, 3);
+    assert!(text(&a)[1].contains("504"), "{a:?}");
+
+    let (mut c, clock) = timed(t, idle_route(0));
+    c.on_downstream_data(GET, false);
+    assert_eq!(
+      fire(&mut c, &clock, 1000, 1),
+      [],
+      "a route idle timeout of 0 turns it off"
+    );
+
+    let (mut c, _) = timed(TimeoutSettings::none(), idle_route(300));
+    let a = c.on_downstream_data(GET, false);
+    assert_eq!(timers(&a), [set(1, 15000), set(2, 300)]);
+  }
+
+  #[test]
+  fn the_request_headers_timeout() {
+    let t = TimeoutSettings {
+      request_headers_ms: 500,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    assert_eq!(c.start(), []);
+    let a = c.on_downstream_data(b"GET / HTTP/1.1\r\nhost", false);
+    assert_eq!(a, [set(1, 500)]);
+    assert_eq!(
+      text(&fire(&mut c, &clock, 500, 1)),
+      [
+        reply("408 Request Timeout", "request header timeout", true),
+        "CLOSE_DELAYED".to_string()
+      ]
+    );
+
+    let (mut c, _) = timed(t, route_to("backend"));
+    c.on_downstream_data(b"GET / HTTP/1.1\r\nhost", false);
+    let a = c.on_downstream_data(b": h\r\n\r\n", false);
+    assert_eq!(timers(&a)[0], Action::CancelTimer(1));
+  }
+
+  #[test]
+  fn the_request_timeout() {
+    let t = TimeoutSettings {
+      request_ms: 500,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    let a = c.on_downstream_data(PARTIAL_POST, false);
+    assert_eq!(timers(&a), [set(1, 500)]);
+    assert_eq!(
+      text(&fire(&mut c, &clock, 500, 1)),
+      [
+        "UPCLOSE1".to_string(),
+        reply("408 Request Timeout", "request timeout", true),
+        "CLOSE_DELAYED".to_string()
+      ]
+    );
+
+    let (mut c, _) = timed(t, route_to("backend"));
+    c.on_downstream_data(PARTIAL_POST, false);
+    let a = c.on_downstream_data(b"cd", false);
+    assert_eq!(timers(&a), [Action::CancelTimer(1), set(2, 15000)]);
+    let (mut c, _) = timed(t, route_to("backend"));
+    let a = c.on_downstream_data(GET, false);
+    assert_eq!(
+      timers(&a),
+      [set(1, 500), set(2, 15000), Action::CancelTimer(1)]
+    );
+  }
+
+  fn max_duration_route(
+    f: impl FnOnce(&mut envoy_types::pb::envoy::config::route::v3::route_action::MaxStreamDuration),
+  ) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+    routes_with(|a| a.max_stream_duration = Some(crate::with(f)))
+  }
+
+  #[test]
+  fn the_max_stream_duration() {
+    let t = TimeoutSettings {
+      max_stream_duration_ms: 2000,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    let a = c.on_downstream_data(GET, false);
+    assert_eq!(timers(&a), [set(1, 2000), set(2, 15000)]);
+    c.on_upstream_ready(1);
+    let a = fire(&mut c, &clock, 2000, 1);
+    assert_eq!(
+      text(&a),
+      [
+        "UPCLOSE1".to_string(),
+        reply("504 Gateway Timeout", "downstream duration timeout", false)
+      ]
+    );
+  }
+
+  #[test]
+  fn the_route_max_stream_duration_counts_from_the_start_of_the_stream() {
+    let (mut c, clock) = timed(
+      TimeoutSettings::none(),
+      max_duration_route(|d| d.max_stream_duration = duration(300)),
+    );
+    c.on_downstream_data(b"GET / HTTP/1.1\r\n", false);
+    clock.store(100, Ordering::Relaxed);
+    let a = c.on_downstream_data(b"host: h\r\n\r\n", false);
+    assert_eq!(timers(&a), [set(1, 200)], "and the route timeout is off");
+    let a = fire(&mut c, &clock, 300, 1);
+    assert!(text(&a)[1].contains("downstream duration timeout"), "{a:?}");
+
+    let t = TimeoutSettings {
+      max_stream_duration_ms: 2000,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, _) = timed(
+      t,
+      max_duration_route(|d| d.max_stream_duration = duration(0)),
+    );
+    let a = c.on_downstream_data(GET, false);
+    assert_eq!(timers(&a), [set(1, 2000), Action::CancelTimer(1)]);
+
+    let (mut c, _) = timed(t, max_duration_route(|_| {}));
+    let a = c.on_downstream_data(GET, false);
+    assert_eq!(timers(&a), [set(1, 2000)], "the HCM's applies");
+  }
+
+  #[test]
+  fn the_grpc_timeout_header_sets_the_max_stream_duration() {
+    let (mut c, _) = timed(
+      TimeoutSettings::none(),
+      max_duration_route(|d| d.grpc_timeout_header_max = duration(1000)),
+    );
+    let a = c.on_downstream_data(
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\ngrpc-timeout: \
+        5S\r\ncontent-length: 0\r\n\r\n",
+      false,
+    );
+    assert_eq!(timers(&a), [set(1, 1000)]);
+    let up = text(&c.on_upstream_ready(1));
+    assert!(up[0].contains("grpc-timeout: 1000m\r\n"), "{up:?}");
+  }
+
+  #[test]
+  fn a_response_before_the_request_is_complete_closes_the_connection() {
+    let (mut c, _) = connection(Behavior::Deny);
+    let t = text(&c.on_downstream_data(
+      b"POST / HTTP/1.1\r\nhost: h\r\nx-deny: 1\r\ncontent-length: 4\r\n\r\nab",
+      false,
+    ));
+    assert_eq!(
+      t,
+      [
+        "DOWN:HTTP/1.1 403 Forbidden\r\nx-denied: yes\r\ncontent-length: 6\r\ncontent-type: \
+         text/plain\r\ndate: DATE\r\nserver: envoy\r\nconnection: close\r\n\r\ndenied",
+        "CLOSE_DELAYED"
+      ]
+    );
+  }
+
+  #[test]
+  fn a_pipelined_request_starts_its_timers_after_the_first() {
+    let t = TimeoutSettings {
+      request_headers_ms: 500,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, _) = timed(t, route_to("backend"));
+    let a = c.on_downstream_data(&[GET, b"GET / HTTP/1.1\r\n".as_slice()].concat(), false);
+    assert_eq!(
+      timers(&a),
+      [set(1, 500), Action::CancelTimer(1), set(2, 15000)]
+    );
+    c.on_upstream_ready(1);
+    let a = c.on_upstream_data(1, OK, false);
+    assert_eq!(timers(&a), [Action::CancelTimer(2), set(3, 500)]);
+  }
+
+  #[test]
+  fn closing_stops_every_timer() {
+    let (mut c, _) = timed(TimeoutSettings::default(), route_to("backend"));
+    c.start();
+    c.on_downstream_data(GET, false);
+    let mut cancelled: Vec<_> = timers(&c.on_close())
+      .into_iter()
+      .map(|a| match a {
+        Action::CancelTimer(t) => t,
+        a => panic!("{a:?}"),
+      })
+      .collect();
+    cancelled.sort_unstable();
+    assert_eq!(cancelled, [1, 2, 3]);
   }
 }

@@ -60,6 +60,8 @@ pub struct RouteTable {
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
   most_specific_wins: bool,
+  /// Some route has a `max_stream_duration`.
+  max_stream_durations: bool,
 }
 
 struct VirtualHost {
@@ -119,7 +121,18 @@ struct Forward {
   hedge_on_per_try_timeout: Option<bool>,
   max_grpc_timeout_ms: Option<u64>,
   grpc_timeout_offset_ms: Option<u64>,
+  /// `idle_timeout`, which takes the place of the stream idle timeout; 0 turns it off.
+  idle_timeout_ms: Option<u64>,
+  /// `max_stream_duration`, which also turns off the route timeout.
+  max_stream_duration: Option<MaxStreamDuration>,
   cluster_not_found_status: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MaxStreamDuration {
+  max_ms: Option<u64>,
+  header_max_ms: Option<u64>,
+  header_offset_ms: Option<u64>,
 }
 
 enum Clusters {
@@ -326,6 +339,17 @@ pub struct Attempt {
   pub elapsed_ms: u64,
 }
 
+/// What the HCM's `refreshDurationTimeout` does with the stream's max duration timer once the
+/// stream has a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDuration {
+  /// The route does not forward; the timer stays as it is.
+  Keep,
+  Disable,
+  /// Arm the timer for this long from the start of the stream.
+  Arm(u64),
+}
+
 /// What the router does with a request.
 #[derive(Debug, Clone)]
 pub enum Decision {
@@ -377,6 +401,7 @@ impl RouteTable {
         &rc.response_headers_to_remove,
       )?,
       most_specific_wins: rc.most_specific_header_mutations_wins,
+      max_stream_durations: false,
     };
     for vh in &rc.virtual_hosts {
       let index = table.vhosts.len();
@@ -387,6 +412,10 @@ impl RouteTable {
         table.add_domain(&domain.to_ascii_lowercase(), index, &vh.name)?;
       }
     }
+    table.max_stream_durations =
+      table.vhosts.iter().flat_map(|v| &v.routes).any(
+        |r| matches!(&r.action, RouteActionKind::Forward(f) if f.max_stream_duration.is_some()),
+      );
     table
       .suffixes
       .sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
@@ -517,6 +546,60 @@ impl RouteTable {
       RouteActionKind::Forward(f) => Some((route, f)),
       _ => None,
     }
+  }
+
+  /// The route's `idle_timeout`, which takes the place of the stream idle timeout.
+  pub fn stream_idle_timeout(&self, s: &Selected) -> Option<u64> {
+    self.forward(s).and_then(|(_, f)| f.idle_timeout_ms)
+  }
+
+  /// Whether any route has a `max_stream_duration`.
+  pub fn has_max_stream_durations(&self) -> bool {
+    self.max_stream_durations
+  }
+
+  /// The HCM's `refreshDurationTimeout`: the stream's max duration under the route, from the
+  /// route's `max_stream_duration` and `grpc-timeout`, or else `hcm_max_ms`. The route may also
+  /// set or remove the request's `grpc-timeout`; `timer_exists` says whether the stream has a max
+  /// duration timer yet.
+  pub fn stream_duration(
+    &self,
+    s: &Selected,
+    h: &mut HeaderMap,
+    hcm_max_ms: u64,
+    timer_exists: bool,
+  ) -> StreamDuration {
+    let Some((_, f)) = self.forward(s) else {
+      return StreamDuration::Keep;
+    };
+    let msd = f.max_stream_duration.unwrap_or_default();
+    let new_timeouts = f.max_stream_duration.is_some();
+    let timeout = match (grpc_timeout_ms(h), msd.header_max_ms) {
+      (Some(mut timeout), Some(max)) => {
+        if timeout > max && max != 0 {
+          timeout = max;
+        }
+        if let Some(offset) = msd.header_offset_ms.filter(|_| timeout != 0) {
+          timeout = timeout.saturating_sub(offset);
+        }
+        Some(timeout)
+      },
+      _ => match msd.max_ms {
+        Some(0) => None,
+        Some(ms) => Some(ms),
+        None => (hcm_max_ms != 0).then_some(hcm_max_ms),
+      },
+    };
+    let Some(timeout) = timeout else {
+      if timer_exists && new_timeouts && is_grpc_request(h) {
+        h.remove(b"grpc-timeout");
+      }
+      return StreamDuration::Disable;
+    };
+    if new_timeouts && is_grpc_request(h) {
+      h.set_in_place(b"grpc-timeout", grpc_timeout_value(timeout).as_bytes());
+    }
+    StreamDuration::Arm(timeout)
   }
 
   /// Whether the route forwards requests, Envoy's `Route::routeEntry`. Only such a route changes
@@ -716,7 +799,9 @@ impl RouteTable {
       per_try_ms,
       hedge_on_per_try_timeout,
       alt_response,
-      grpc_timeout: is_grpc_request(h) && f.max_grpc_timeout_ms.is_some(),
+      grpc_timeout: is_grpc_request(h)
+        && f.max_stream_duration.is_none()
+        && f.max_grpc_timeout_ms.is_some(),
     };
     (timeouts, retry)
   }
@@ -836,7 +921,10 @@ fn final_timeout(
   settings: &RouterSettings,
 ) -> (u64, u64) {
   let grpc = is_grpc_request(h);
+  // A route with `max_stream_duration` uses it instead of the route and gRPC timeouts.
+  let new_timeouts = f.max_stream_duration.is_some();
   let mut global = match f.max_grpc_timeout_ms {
+    _ if new_timeouts => 0,
     Some(max) if grpc => {
       let mut timeout = grpc_timeout_ms(h).unwrap_or(0);
       if let Some(offset) = f.grpc_timeout_offset_ms {
@@ -878,7 +966,7 @@ fn final_timeout(
     global_ms: global,
     per_try_ms: per_try,
     hedge_on_per_try_timeout,
-    grpc_timeout: grpc && f.max_grpc_timeout_ms.is_some(),
+    grpc_timeout: grpc && !new_timeouts && f.max_grpc_timeout_ms.is_some(),
     ..Default::default()
   };
   set_timeout_headers(&timeouts, 0, h, settings);
@@ -1353,6 +1441,12 @@ impl Forward {
       hedge_on_per_try_timeout: ra.hedge_policy.as_ref().map(|p| p.hedge_on_per_try_timeout),
       max_grpc_timeout_ms: ra.max_grpc_timeout.as_ref().map(millis),
       grpc_timeout_offset_ms: ra.grpc_timeout_offset.as_ref().map(millis),
+      idle_timeout_ms: ra.idle_timeout.as_ref().map(millis),
+      max_stream_duration: ra.max_stream_duration.as_ref().map(|d| MaxStreamDuration {
+        max_ms: d.max_stream_duration.as_ref().map(millis),
+        header_max_ms: d.grpc_timeout_header_max.as_ref().map(millis),
+        header_offset_ms: d.grpc_timeout_header_offset.as_ref().map(millis),
+      }),
       cluster_not_found_status: match ClusterNotFoundResponseCode::try_from(
         ra.cluster_not_found_response_code,
       ) {

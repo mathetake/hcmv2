@@ -83,7 +83,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
             "route.route",
             &[
               ("metadata_match", set(&a.metadata_match)),
-              ("idle_timeout", set(&a.idle_timeout)),
               ("flush_timeout", set(&a.flush_timeout)),
               ("early_data_policy", set(&a.early_data_policy)),
               (
@@ -101,7 +100,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
               ("internal_redirect_action", set(&a.internal_redirect_action)),
               ("max_internal_redirects", set(&a.max_internal_redirects)),
               ("hedge_policy", set(&a.hedge_policy)),
-              ("max_stream_duration", set(&a.max_stream_duration)),
             ],
           );
           note("route.route.retry_policy", &retry_fields(&a.retry_policy));

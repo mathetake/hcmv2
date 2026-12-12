@@ -6,7 +6,7 @@
 
 use crate::request_headers::{CidrRange, ForwardClientCert, HeaderSettings, InternalAddresses};
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
-use crate::router::{self, RouterSettings, StrictHeader};
+use crate::router::{self, millis, RouterSettings, StrictHeader};
 use envoy_types::pb::envoy::config::core::v3::scheme_header_transformation::Transformation;
 use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
 use envoy_types::pb::envoy::extensions::filters::http::router::v3::Router;
@@ -44,10 +44,76 @@ pub struct Config {
   pub max_request_headers_count: u32,
   /// How long the connection waits for the client to close first after an error reply.
   pub delayed_close_timeout: Duration,
+  pub timeouts: TimeoutSettings,
   /// The names of the fields that are set but that HCM v2 does not act on yet.
   pub unsupported: Vec<&'static str>,
   /// The route configuration fields that are set but not acted on.
   pub ignored_route_fields: Vec<String>,
+}
+
+/// The connection and stream timeouts in milliseconds, 0 for none, as the HCM defaults them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeoutSettings {
+  /// `common_http_protocol_options.idle_timeout`: an idle connection drains, then closes.
+  pub idle_ms: u64,
+  /// `common_http_protocol_options.max_connection_duration`.
+  pub max_connection_duration_ms: u64,
+  /// `http1_safe_max_connection_duration`: the connection closes after its next request instead
+  /// of draining.
+  pub http1_safe_max_connection_duration: bool,
+  /// `drain_timeout`: how long a draining connection stays open.
+  pub drain_ms: u64,
+  /// `stream_idle_timeout`.
+  pub stream_idle_ms: u64,
+  /// `request_timeout`: until the request is complete.
+  pub request_ms: u64,
+  /// `request_headers_timeout`: until the request headers are complete.
+  pub request_headers_ms: u64,
+  /// `common_http_protocol_options.max_stream_duration`.
+  pub max_stream_duration_ms: u64,
+}
+
+impl Default for TimeoutSettings {
+  fn default() -> Self {
+    Self {
+      idle_ms: 3_600_000,
+      max_connection_duration_ms: 0,
+      http1_safe_max_connection_duration: false,
+      drain_ms: 5000,
+      stream_idle_ms: 300_000,
+      request_ms: 0,
+      request_headers_ms: 0,
+      max_stream_duration_ms: 0,
+    }
+  }
+}
+
+impl TimeoutSettings {
+  /// No timeouts at all.
+  pub fn none() -> Self {
+    Self {
+      idle_ms: 0,
+      stream_idle_ms: 0,
+      ..Default::default()
+    }
+  }
+
+  fn new(hcm: &HttpConnectionManager) -> Self {
+    type Pb = envoy_types::pb::google::protobuf::Duration;
+    let ms = |d: &Option<Pb>, default: u64| d.as_ref().map_or(default, millis);
+    let common = hcm.common_http_protocol_options.unwrap_or_default();
+    let d = Self::default();
+    Self {
+      idle_ms: ms(&common.idle_timeout, d.idle_ms),
+      max_connection_duration_ms: ms(&common.max_connection_duration, 0),
+      http1_safe_max_connection_duration: hcm.http1_safe_max_connection_duration,
+      drain_ms: ms(&hcm.drain_timeout, d.drain_ms),
+      stream_idle_ms: ms(&hcm.stream_idle_timeout, d.stream_idle_ms),
+      request_ms: ms(&hcm.request_timeout, 0),
+      request_headers_ms: ms(&hcm.request_headers_timeout, 0),
+      max_stream_duration_ms: ms(&common.max_stream_duration, 0),
+    }
+  }
 }
 
 /// `server_header_transformation`.
@@ -127,6 +193,7 @@ impl Config {
           )
         },
       ),
+      timeouts: TimeoutSettings::new(&hcm),
       unsupported: unsupported_fields(hcm)
         .into_iter()
         .chain(unsupported_router_fields(router))
@@ -413,8 +480,16 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.strip_port_mode = None;
   hcm.max_request_headers_kb = None;
   hcm.delayed_close_timeout = None;
+  hcm.drain_timeout = None;
+  hcm.stream_idle_timeout = None;
+  hcm.request_timeout = None;
+  hcm.request_headers_timeout = None;
+  hcm.http1_safe_max_connection_duration = false;
   if let Some(common) = &mut hcm.common_http_protocol_options {
     common.max_headers_count = None;
+    common.idle_timeout = None;
+    common.max_connection_duration = None;
+    common.max_stream_duration = None;
     if *common == Default::default() {
       hcm.common_http_protocol_options = None;
     }
@@ -590,7 +665,54 @@ mod tests {
     assert_eq!(c.max_request_headers_kb, 60);
     assert_eq!(c.max_request_headers_count, 100);
     assert_eq!(c.delayed_close_timeout, Duration::from_secs(1));
+    assert_eq!(c.timeouts, TimeoutSettings::default());
     assert!(c.unsupported.is_empty());
+  }
+
+  #[test]
+  fn timeouts() {
+    let pb = |ms: i64| {
+      Some(with(
+        |d: &mut envoy_types::pb::google::protobuf::Duration| {
+          d.seconds = ms / 1000;
+          d.nanos = (ms % 1000 * 1_000_000) as i32;
+        },
+      ))
+    };
+    let mut hcm = base();
+    hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
+      o.idle_timeout = pb(0);
+      o.max_connection_duration = pb(2500);
+      o.max_stream_duration = pb(1500);
+    }));
+    hcm.http1_safe_max_connection_duration = true;
+    hcm.drain_timeout = pb(100);
+    hcm.stream_idle_timeout = pb(0);
+    hcm.request_timeout = pb(7000);
+    hcm.request_headers_timeout = pb(250);
+    let c = parse(&hcm).unwrap();
+    assert_eq!(
+      c.timeouts,
+      TimeoutSettings {
+        idle_ms: 0,
+        max_connection_duration_ms: 2500,
+        http1_safe_max_connection_duration: true,
+        drain_ms: 100,
+        stream_idle_ms: 0,
+        request_ms: 7000,
+        request_headers_ms: 250,
+        max_stream_duration_ms: 1500,
+      }
+    );
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+
+    hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
+      o.max_connection_duration = pb(2500);
+      o.max_requests_per_connection = u32_value(3);
+    }));
+    let c = parse(&hcm).unwrap();
+    assert_eq!(c.timeouts.idle_ms, 3_600_000);
+    assert_eq!(c.unsupported, ["common_http_protocol_options"]);
   }
 
   #[test]

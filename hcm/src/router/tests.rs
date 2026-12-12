@@ -1762,3 +1762,198 @@ fn retries_tell_the_upstream_what_changed() {
   assert!(!h.contains(b"x-envoy-attempt-count"));
   assert!(!h.contains(b"x-envoy-is-timeout-retry"));
 }
+
+fn max_duration(
+  f: impl FnOnce(&mut envoy_types::pb::envoy::config::route::v3::route_action::MaxStreamDuration),
+) -> RouteTable {
+  one_route(route(
+    prefix("/"),
+    forward(|a| a.max_stream_duration = Some(with(f))),
+  ))
+}
+
+fn grpc_req(timeout: Option<&str>) -> HeaderMap {
+  let mut h = req("a", "/");
+  h.add(b"content-type", b"application/grpc");
+  if let Some(t) = timeout {
+    h.add(b"grpc-timeout", t.as_bytes());
+  }
+  h
+}
+
+fn stream_duration(
+  t: &RouteTable,
+  h: &mut HeaderMap,
+  hcm_max: u64,
+  exists: bool,
+) -> StreamDuration {
+  let s = t.route(h, 0).unwrap();
+  t.stream_duration(&s, h, hcm_max, exists)
+}
+
+#[test]
+fn stream_durations() {
+  let plain = one_route(route(prefix("/"), to("c")));
+  assert!(!plain.has_max_stream_durations());
+  let mut h = req("a", "/");
+  assert_eq!(
+    stream_duration(&plain, &mut h, 0, false),
+    StreamDuration::Disable
+  );
+  assert_eq!(
+    stream_duration(&plain, &mut h, 700, true),
+    StreamDuration::Arm(700)
+  );
+  let mut h = grpc_req(Some("5S"));
+  assert_eq!(
+    stream_duration(&plain, &mut h, 700, true),
+    StreamDuration::Arm(700),
+    "grpc-timeout needs grpc_timeout_header_max"
+  );
+  assert_eq!(get(&h, "grpc-timeout").as_deref(), Some("5S"));
+
+  let direct = one_route(route(
+    prefix("/"),
+    Action::DirectResponse(with(|d: &mut DirectResponseAction| d.status = 200)),
+  ));
+  assert_eq!(
+    stream_duration(&direct, &mut req("a", "/"), 700, true),
+    StreamDuration::Keep
+  );
+
+  let t = max_duration(|d| d.max_stream_duration = ms(300));
+  assert!(t.has_max_stream_durations());
+  assert_eq!(
+    stream_duration(&t, &mut req("a", "/"), 700, true),
+    StreamDuration::Arm(300)
+  );
+  let mut h = grpc_req(None);
+  assert_eq!(
+    stream_duration(&t, &mut h, 0, false),
+    StreamDuration::Arm(300)
+  );
+  assert_eq!(
+    get(&h, "grpc-timeout").as_deref(),
+    Some("300m"),
+    "the upstream learns it"
+  );
+
+  let t = max_duration(|d| d.max_stream_duration = ms(0));
+  assert_eq!(
+    stream_duration(&t, &mut req("a", "/"), 700, true),
+    StreamDuration::Disable
+  );
+  let mut h = grpc_req(Some("1S"));
+  assert_eq!(
+    stream_duration(&t, &mut h, 700, false),
+    StreamDuration::Disable
+  );
+  assert_eq!(
+    get(&h, "grpc-timeout").as_deref(),
+    Some("1S"),
+    "no timer, so no change"
+  );
+  assert_eq!(
+    stream_duration(&t, &mut h, 700, true),
+    StreamDuration::Disable
+  );
+  assert_eq!(get(&h, "grpc-timeout"), None);
+
+  let t = max_duration(|_| {});
+  assert_eq!(
+    stream_duration(&t, &mut req("a", "/"), 700, true),
+    StreamDuration::Arm(700)
+  );
+  assert_eq!(
+    stream_duration(&t, &mut req("a", "/"), 0, false),
+    StreamDuration::Disable
+  );
+}
+
+#[test]
+fn grpc_timeout_headers_set_the_stream_duration() {
+  let t = max_duration(|d| {
+    d.max_stream_duration = ms(9000);
+    d.grpc_timeout_header_max = ms(1000);
+  });
+  let mut h = grpc_req(Some("5S"));
+  assert_eq!(
+    stream_duration(&t, &mut h, 0, false),
+    StreamDuration::Arm(1000)
+  );
+  assert_eq!(get(&h, "grpc-timeout").as_deref(), Some("1000m"));
+  let mut h = grpc_req(Some("200m"));
+  assert_eq!(
+    stream_duration(&t, &mut h, 0, false),
+    StreamDuration::Arm(200)
+  );
+  let mut h = grpc_req(Some("bad"));
+  assert_eq!(
+    stream_duration(&t, &mut h, 0, false),
+    StreamDuration::Arm(9000),
+    "an invalid grpc-timeout is no timeout"
+  );
+
+  let t = max_duration(|d| {
+    d.grpc_timeout_header_max = ms(0);
+    d.grpc_timeout_header_offset = ms(100);
+  });
+  let mut h = grpc_req(Some("5S"));
+  assert_eq!(
+    stream_duration(&t, &mut h, 0, false),
+    StreamDuration::Arm(4900),
+    "0 is no cap"
+  );
+  let mut h = grpc_req(Some("50m"));
+  assert_eq!(
+    stream_duration(&t, &mut h, 0, false),
+    StreamDuration::Arm(0)
+  );
+  assert_eq!(get(&h, "grpc-timeout").as_deref(), Some("0m"));
+  let mut h = grpc_req(Some("0m"));
+  assert_eq!(
+    stream_duration(&t, &mut h, 0, false),
+    StreamDuration::Arm(0)
+  );
+
+  let mut h = req("a", "/");
+  h.add(b"grpc-timeout", b"5S");
+  assert_eq!(
+    stream_duration(&t, &mut h, 0, false),
+    StreamDuration::Arm(4900)
+  );
+  assert_eq!(
+    get(&h, "grpc-timeout").as_deref(),
+    Some("5S"),
+    "not a gRPC request"
+  );
+}
+
+#[test]
+#[allow(deprecated)]
+fn a_max_stream_duration_turns_off_the_route_timeouts() {
+  let t = one_route(route(
+    prefix("/"),
+    forward(|a| {
+      a.timeout = ms(3000);
+      a.max_grpc_timeout = ms(1000);
+      a.max_stream_duration = Some(Default::default());
+    }),
+  ));
+  let mut h = grpc_req(Some("5S"));
+  let Decision::Forward { timeouts, .. } = decide(&t, &mut h) else {
+    panic!()
+  };
+  assert_eq!((timeouts.global_ms, timeouts.grpc_timeout), (0, false));
+  assert_eq!(get(&h, "x-envoy-expected-rq-timeout-ms"), None);
+  assert_eq!(get(&h, "grpc-timeout").as_deref(), Some("5S"));
+}
+
+#[test]
+fn route_idle_timeouts() {
+  let t = one_route(route(prefix("/"), forward(|a| a.idle_timeout = ms(300))));
+  let h = req("a", "/");
+  assert_eq!(t.stream_idle_timeout(&t.route(&h, 0).unwrap()), Some(300));
+  let t = one_route(route(prefix("/"), to("c")));
+  assert_eq!(t.stream_idle_timeout(&t.route(&h, 0).unwrap()), None);
+}

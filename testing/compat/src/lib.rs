@@ -484,6 +484,14 @@ const ROUTE_CONFIG: &str = r#"route_config:
       response_headers_to_add: [{header: {key: x-direct, value: "1"}}]
     - match: {prefix: "/empty-direct"}
       direct_response: {status: 204}
+    - match: {prefix: "/slow-idle"}
+      route: {cluster: backend, timeout: 0s, idle_timeout: 0.3s}
+    - match: {prefix: "/slow-body-idle"}
+      route: {cluster: backend, timeout: 0s, idle_timeout: 0.3s}
+    - match: {prefix: "/slow-duration-off"}
+      route: {cluster: backend, timeout: 0.3s, max_stream_duration: {}}
+    - match: {prefix: "/slow-duration"}
+      route: {cluster: backend, max_stream_duration: {max_stream_duration: 0.3s}}
     - match: {prefix: "/slow-per-try"}
       route:
         cluster: backend
@@ -596,6 +604,10 @@ fn hcm_yaml(indent: usize, stat_prefix: &str, recorder: &str, trace: &str) -> St
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
 stat_prefix: {stat_prefix}
+request_headers_timeout: 0.5s
+request_timeout: 1s
+drain_timeout: 0.5s
+common_http_protocol_options: {{idle_timeout: 1s}}
 normalize_path: true
 merge_slashes: true
 internal_address_config:
@@ -694,6 +706,8 @@ pub struct Step {
   pub send: Vec<u8>,
   pub responses: usize,
   pub head: bool,
+  /// How long the client waits after reading the responses.
+  pub wait: Duration,
 }
 
 impl Step {
@@ -702,7 +716,13 @@ impl Step {
       send: send.to_vec(),
       responses: 1,
       head: send.starts_with(b"HEAD "),
+      wait: Duration::ZERO,
     }
+  }
+
+  pub fn wait(mut self, wait: Duration) -> Self {
+    self.wait = wait;
+    self
   }
 
   pub fn responses(mut self, n: usize) -> Self {
@@ -739,6 +759,7 @@ pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
         },
       }
     }
+    std::thread::sleep(step.wait);
   }
   conn
     .set_read_timeout(Some(Duration::from_millis(300)))

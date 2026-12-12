@@ -503,9 +503,60 @@ fn request_check_cases() -> Vec<(&'static str, Vec<Step>)> {
   ]
 }
 
+/// The listeners' HCM has `request_headers_timeout` 0.5s, `request_timeout` 1s, `idle_timeout`
+/// 1s and `drain_timeout` 0.5s; some routes have short idle timeouts and max stream durations.
+fn timeout_cases() -> Vec<(&'static str, Vec<Step>)> {
+  let host = "Host: example.com\r\n";
+  let ms = Duration::from_millis;
+  vec![
+    (
+      "stream_idle_timeout",
+      vec![req("/slow-idle", host), req("/", host)],
+    ),
+    (
+      "stream_idle_timeout_after_the_response_started",
+      vec![req("/slow-body-idle", host)],
+    ),
+    (
+      "route_max_stream_duration",
+      vec![req("/slow-duration", host)],
+    ),
+    (
+      "max_stream_duration_turns_off_the_route_timeout",
+      vec![req("/slow-duration-off", host)],
+    ),
+    (
+      "request_headers_timeout",
+      vec![Step::new(b"GET / HTTP/1.1\r\nHost: example.com\r\n")],
+    ),
+    (
+      "request_timeout",
+      vec![Step::new(
+        b"POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 10\r\n\r\nhello",
+      )],
+    ),
+    (
+      "response_before_the_request_is_complete",
+      vec![Step::new(
+        b"POST /direct HTTP/1.1\r\nHost: example.com\r\nContent-Length: 10\r\n\r\nhello",
+      )],
+    ),
+    (
+      "idle_connection_without_a_byte",
+      vec![Step::new(b"").responses(0).wait(ms(1500))],
+    ),
+    ("idle_connection_drains", vec![get("/").wait(ms(2000))]),
+    (
+      "draining_connection_says_it_closes",
+      vec![get("/").wait(ms(1100)), get("/")],
+    ),
+  ]
+}
+
 fn cases() -> Vec<(&'static str, Vec<Step>)> {
   let mut cases = routing_cases();
   cases.extend(request_check_cases());
+  cases.extend(timeout_cases());
   cases.extend(vec![
     (
       "get",

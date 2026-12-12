@@ -13,7 +13,7 @@ that are known. "Phase" refers to the HCM v2 plan; "accepted" means no change is
 | No shadowing (`request_mirror_policies`) or internal redirects. | Not implemented. | Phase 2 |
 | The retry buffer limit is the route's or virtual host's `request_body_buffer_limit` or `per_request_buffer_limit_bytes`, or else 1 MiB, the default `per_connection_buffer_limit_bytes`; the listener's own setting is not read. | A module cannot learn the listener's buffer limit. | Accepted |
 | Upstream connections come from the cluster's TCP connection pool, not its HTTP/1 connection pool, so the HTTP pool's settings and stats, such as `max_requests_per_connection`, do not apply, and the circuit breakers are those of TCP connections. Load balancing ignores `hash_policy` and `metadata_match`. | HCM v2 does not use Envoy's HTTP pools. | Accepted for the pools; hashing in Phase 2 |
-| `per_try_idle_timeout`, `max_stream_duration` and `x-envoy-upstream-stream-duration-ms` are not enforced. Route and per-try timeouts are. | Not implemented. | Phase 2 |
+| `per_try_idle_timeout`, the upstream stream duration of `x-envoy-upstream-stream-duration-ms` and the cluster's `max_stream_duration` are not enforced. Route, per-try and route `max_stream_duration` timeouts are. | Not implemented. | Phase 2 |
 | `1xx` responses other than `101` are not forwarded. Upgrades and `CONNECT` are not supported. | Not implemented. | Phase 3 for `1xx`; upgrades are not planned yet |
 
 ## Headers and protocol
@@ -36,7 +36,7 @@ that are known. "Phase" refers to the HCM v2 plan; "accepted" means no change is
 | The only HTTP filters are the dynamic modules filter and the router, which must come last. An optional filter of another type is skipped, as the HCM skips unknown optional filters; any other is rejected. | Other filters are not ported to the filter API yet. | Ported one by one |
 | A `google.protobuf.Struct` given as a dynamic module filter's `filter_config` reaches the module as JSON that HCM v2 serializes, so formatting and key order can differ from the HCM's. | HCM v2 serializes the JSON itself. | Accepted |
 | Header value formats support `%REQ(...)%`, `%RESP(...)%` and `%PROTOCOL%` only; other commands are rejected. | Not implemented. | Widened as needed |
-| No request, idle or stream timeouts of the connection manager. | Not implemented. | Phase 2 |
+| The connection manager's timeouts are enforced, but `stream_flush_timeout` and a route's `flush_timeout` are not, as HCM v2 has no write buffer limits, and `max_connection_duration_jitter` and `drain_timeout_jitter` are ignored. A route that a filter picks again after clearing the route cache changes the stream timeouts only when the router reads it. Timers are not scaled under overload. | Not implemented. | Phase 2 |
 | No per-route filter configuration. | Not implemented. | Phase 4 |
 | No access logs, stats, tracing, overload or drain handling. | Not implemented. | Not planned yet |
 

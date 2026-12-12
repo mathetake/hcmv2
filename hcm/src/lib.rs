@@ -94,6 +94,7 @@ impl HcmConfig {
           max_request_headers_count: config.max_request_headers_count as usize,
           max_request_headers_bytes: config.max_request_headers_kb as usize * 1024,
           router: config.router.clone(),
+          timeouts: config.timeouts,
         },
         routes: Arc::new(
           router::RouteTable::new(&config.route_config)
@@ -260,6 +261,8 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       local: address(envoy.get_local_address()),
       ssl: envoy.is_ssl(),
     });
+    let actions = self.connection.start();
+    self.run(envoy, actions);
     DataStatus::StopIteration
   }
 
