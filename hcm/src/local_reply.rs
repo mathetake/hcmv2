@@ -244,7 +244,7 @@ mod tests {
   fn comparison(op: Op, value: u32) -> ComparisonFilter {
     let mut v = RuntimeUInt32::default();
     v.default_value = value;
-    v.runtime_key = "ignored".to_string();
+    v.runtime_key = "compared".to_string();
     let mut c = ComparisonFilter::default();
     c.op = op as i32;
     c.value = Some(v);
@@ -514,6 +514,18 @@ mod tests {
       98
     ));
     assert!(!matches(runtime(0, true), &[], 404, &[], 0));
+    use crate::runtime::tests::{with_values, Value};
+    with_values(&[("sampled", Value::Int(100))], || {
+      assert!(matches(runtime(0, true), &[], 404, &[], 99));
+    });
+    with_values(&[("sampled", Value::Int(0))], || {
+      assert!(!matches(runtime(100, true), &[], 404, &[], 0));
+    });
+    assert!(matches(status(Op::Eq, 404), &[], 404, &[], 0));
+    with_values(&[("compared", Value::Int(503))], || {
+      assert!(!matches(status(Op::Eq, 404), &[], 404, &[], 0));
+      assert!(matches(status(Op::Eq, 404), &[], 503, &[], 0));
+    });
 
     // A gRPC status from the response headers, else from the response code; else Unknown.
     assert!(matches(grpc(&[14], false), &[], 503, &[], 0));

@@ -336,8 +336,9 @@ impl RetryState {
         }
       }
     }
-    const BASE_RETRY_BACKOFF_MS: u64 = 25;
-    let base = policy.base_interval_ms.unwrap_or(BASE_RETRY_BACKOFF_MS);
+    let base = policy
+      .base_interval_ms
+      .unwrap_or_else(|| crate::runtime::integer("upstream.base_retry_backoff_ms", 25).max(1));
     Some(Self {
       retry_on,
       retries_remaining,
@@ -485,6 +486,9 @@ impl RetryState {
       return RetryStatus::LimitExceeded;
     }
     self.retries_remaining -= 1;
+    if !crate::runtime::percent_enabled("upstream.use_retry", 100, || random) {
+      return RetryStatus::No;
+    }
     let backoff_ms = match reset_ms {
       // `JitteredLowerBoundBackOffStrategy`: from the interval up to 1.5 times it.
       Some(min) => random % (min >> 1) + min,
@@ -757,6 +761,39 @@ mod tests {
     );
     assert_eq!(s.should_retry(true, 0), RetryStatus::LimitExceeded);
     assert_eq!(s.should_retry(false, 0), RetryStatus::No);
+  }
+
+  #[test]
+  fn runtime_disables_retries_and_sets_the_base_backoff() {
+    use crate::runtime::tests::{with_values, Value};
+    with_values(
+      &[("upstream.base_retry_backoff_ms", Value::Int(100))],
+      || {
+        let mut s = state("5xx", &[("x-envoy-max-retries", "2")]);
+        assert_eq!(
+          s.should_retry(true, 130),
+          RetryStatus::Yes { backoff_ms: 30 }
+        );
+        assert_eq!(
+          s.should_retry(true, 130),
+          RetryStatus::Yes { backoff_ms: 130 }
+        );
+      },
+    );
+    with_values(&[("upstream.base_retry_backoff_ms", Value::Int(0))], || {
+      let mut s = state("5xx", &[]);
+      assert_eq!(s.should_retry(true, 7), RetryStatus::Yes { backoff_ms: 0 });
+    });
+    with_values(&[("upstream.use_retry", Value::Int(0))], || {
+      let mut s = state("5xx", &[("x-envoy-max-retries", "1")]);
+      assert_eq!(s.should_retry(true, 0), RetryStatus::No);
+      assert_eq!(s.should_retry(true, 0), RetryStatus::LimitExceeded);
+    });
+    with_values(&[("upstream.use_retry", Value::Int(50))], || {
+      let mut s = state("5xx", &[("x-envoy-max-retries", "2")]);
+      assert_eq!(s.should_retry(true, 50), RetryStatus::No);
+      assert!(matches!(s.should_retry(true, 49), RetryStatus::Yes { .. }));
+    });
   }
 
   fn rate_limited(max_interval: Option<Duration>) -> RetryState {

@@ -16,6 +16,7 @@ pub enum Filter {
   /// HCM v2 has no health checks and no tracing, so these are constant.
   Constant(bool),
   Runtime {
+    key: String,
     numerator: u64,
     denominator: u64,
     independent: bool,
@@ -53,6 +54,8 @@ pub enum CompareOp {
 pub struct Comparison {
   op: CompareOp,
   value: u64,
+  /// The runtime key that overrides `value`.
+  runtime_key: String,
 }
 
 impl Comparison {
@@ -69,18 +72,25 @@ impl Comparison {
       .value
       .as_ref()
       .ok_or("access log comparison has no value")?;
+    crate::runtime::declare_integer(&value.runtime_key);
     Ok(Self {
       op,
       value: u64::from(value.default_value),
+      runtime_key: value.runtime_key.clone(),
     })
   }
 
   fn compare(&self, lhs: u64) -> bool {
+    let value = if self.runtime_key.is_empty() {
+      self.value
+    } else {
+      crate::runtime::integer(&self.runtime_key, self.value)
+    };
     match self.op {
-      CompareOp::Eq => lhs == self.value,
-      CompareOp::Ge => lhs >= self.value,
-      CompareOp::Le => lhs <= self.value,
-      CompareOp::Ne => lhs != self.value,
+      CompareOp::Eq => lhs == value,
+      CompareOp::Ge => lhs >= value,
+      CompareOp::Le => lhs <= value,
+      CompareOp::Ne => lhs != value,
     }
   }
 }
@@ -110,7 +120,9 @@ impl Filter {
           .percent_sampled
           .as_ref()
           .map_or((0, 100), crate::router::fractional_percent);
+        crate::runtime::declare_integer(&f.runtime_key);
         Self::Runtime {
+          key: f.runtime_key.clone(),
           numerator,
           denominator,
           independent: f.use_independent_randomness,
@@ -161,6 +173,7 @@ impl Filter {
       Self::Duration(c) => c.compare(info.duration_ms()),
       Self::Constant(v) => *v,
       Self::Runtime {
+        key,
         numerator,
         denominator,
         independent,
@@ -171,7 +184,7 @@ impl Filter {
           .filter(|_| !independent)
           .and_then(request_id_integer);
         let value = id.map_or_else(&mut *random, |v| v % denominator);
-        value % denominator < (*numerator).min(*denominator)
+        value % denominator < crate::runtime::integer(key, *numerator).min(*denominator)
       },
       Self::And(filters) => filters.iter().all(|f| f.evaluate(ctx, random)),
       Self::Or(filters) => filters.iter().any(|f| f.evaluate(ctx, random)),

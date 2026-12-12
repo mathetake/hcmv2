@@ -2,6 +2,22 @@
 //! dynamic module. HTTP filters implement the [`filter`] API; [`filters`] lists the ones it can
 //! run. Requests go upstream over connections from the cluster's TCP connection pool.
 
+/// Envoy's own callback `envoy_dynamic_module_callback_$name`, which serves every module of the
+/// process, if this Envoy has it.
+#[macro_export]
+macro_rules! envoy_callback {
+  ($name:literal, $ty:ty) => {{
+    static FOUND: std::sync::OnceLock<Option<$ty>> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+      let name = concat!("envoy_dynamic_module_callback_", $name, "\0");
+      // SAFETY: Envoy's symbol has this signature by the ABI.
+      unsafe { libloading::os::unix::Library::this().get::<$ty>(name.as_bytes()) }
+        .ok()
+        .map(|f| *f)
+    })
+  }};
+}
+
 pub mod access_log;
 pub mod any;
 pub mod codec;
@@ -23,6 +39,7 @@ pub mod path;
 pub mod request_headers;
 pub mod response_flags;
 pub mod router;
+pub mod runtime;
 pub mod scheduler;
 pub mod stream;
 pub mod timers;
@@ -59,13 +76,21 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
   _name: &str,
   config: &[u8],
 ) -> Option<Box<dyn NetworkFilterConfig<ENF>>> {
-  let scheduler = envoy_config.new_config_scheduler();
+  let scheduler = Arc::new(envoy_config.new_config_scheduler());
+  let events_scheduler = scheduler.clone();
   let mut env = NetworkConfig {
     config: envoy_config,
-    events: Arc::new(config_env::ConfigEvents::new(move || scheduler.commit(0))),
+    events: Arc::new(config_env::ConfigEvents::new(move || {
+      events_scheduler.commit(FILTER_CONFIG_EVENT)
+    })),
   };
   match config_env::scoped(&mut env, || HcmConfig::new(config)) {
-    Ok(c) => Some(Box::new(c)),
+    Ok(mut c) => {
+      let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || scheduler.commit(RUNTIME_EVENT));
+      runtime::on_stale(&wake);
+      c.runtime_wake = Some(wake);
+      Some(Box::new(c))
+    },
     Err(e) => {
       envoy_log_error!("{}", e);
       None
@@ -73,15 +98,27 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
   }
 }
 
+/// The configuration's scheduler events: filters' configuration events, and runtime refreshes.
+const FILTER_CONFIG_EVENT: u64 = 0;
+const RUNTIME_EVENT: u64 = 1;
+
 struct HcmConfig {
   shared: Arc<Shared>,
   delayed_close_timeout: Duration,
   /// The events that filters' configurations schedule on the main thread.
   events: Option<Arc<config_env::ConfigEvents>>,
+  /// Asks for the runtime refresh that worker threads need while the configuration lives.
+  runtime_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl HcmConfig {
   fn new(bytes: &[u8]) -> Result<Self, String> {
+    for (key, _) in runtime::FEATURES {
+      runtime::declare_boolean(key);
+    }
+    for key in runtime::INTEGERS {
+      runtime::declare_integer(key);
+    }
     let config = Config::parse(bytes)?;
     if !config.unsupported.is_empty() {
       envoy_log_warn!(
@@ -148,6 +185,7 @@ impl HcmConfig {
       }),
       delayed_close_timeout: config.delayed_close_timeout,
       events: config_env::events(),
+      runtime_wake: None,
     })
   }
 }
@@ -163,9 +201,14 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
     })
   }
 
-  fn on_config_scheduled(&self, _event_id: u64) {
-    if let Some(events) = &self.events {
-      events.run();
+  fn on_config_scheduled(&self, event_id: u64) {
+    match event_id {
+      RUNTIME_EVENT => runtime::refresh(),
+      _ => {
+        if let Some(events) = &self.events {
+          events.run();
+        }
+      },
     }
   }
 }

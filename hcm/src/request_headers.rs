@@ -388,6 +388,12 @@ pub fn mutate_request_headers(
   })
 }
 
+/// Whether a `keep-alive` response header set after the router stays, as the router removes the
+/// upstream's instead of the connection manager removing every one.
+pub fn preserve_downstream_keep_alive() -> bool {
+  crate::runtime::feature("envoy.reloadable_features.preserve_downstream_keepalive")
+}
+
 /// `ConnectionManagerUtility::mutateResponseHeaders` for an HTTP/1 response.
 pub fn mutate_response_headers(
   h: &mut HeaderMap,
@@ -404,6 +410,9 @@ pub fn mutate_response_headers(
     h.remove(b"upgrade");
   }
   h.remove(b"transfer-encoding");
+  if !preserve_downstream_keep_alive() {
+    h.remove(b"keep-alive");
+  }
   h.remove(b"proxy-connection");
   if let Some(request) = request {
     if settings.always_set_request_id_in_response || request.contains(b"x-envoy-force-trace") {
@@ -461,9 +470,11 @@ fn clean_internal_headers(h: &mut HeaderMap, edge: bool, internal_only: &[Vec<u8
     b"x-envoy-ip-tags",
     b"x-envoy-original-url",
     b"x-envoy-hedge-on-per-try-timeout",
-    b"x-envoy-upstream-stream-duration-ms",
   ] {
     h.remove(name);
+  }
+  if crate::runtime::feature("envoy.reloadable_features.sanitize_upstream_stream_duration_header") {
+    h.remove(b"x-envoy-upstream-stream-duration-ms");
   }
   for name in internal_only {
     h.remove(name);
@@ -688,6 +699,26 @@ mod tests {
     assert!(!h.contains(b"x-forwarded-for"));
     assert_eq!(h.get(b"x-forwarded-proto"), Some(&b"http"[..]));
     assert_eq!(h.get(b":scheme"), Some(&b"http"[..]));
+  }
+
+  #[test]
+  fn the_upstream_stream_duration_is_sanitized_unless_runtime_disables_it() {
+    let duration = || headers(&[("x-envoy-upstream-stream-duration-ms", "5")]);
+    let mut h = duration();
+    run(&mut h, &conn("10.1.1.1:5"), &HeaderSettings::default());
+    assert!(!h.contains(b"x-envoy-upstream-stream-duration-ms"));
+    let keep = [(
+      "envoy.reloadable_features.sanitize_upstream_stream_duration_header",
+      crate::runtime::tests::Value::Bool(false),
+    )];
+    crate::runtime::tests::with_values(&keep, || {
+      let mut h = duration();
+      run(&mut h, &conn("10.1.1.1:5"), &HeaderSettings::default());
+      assert_eq!(
+        h.get(b"x-envoy-upstream-stream-duration-ms"),
+        Some(&b"5"[..])
+      );
+    });
   }
 
   #[test]

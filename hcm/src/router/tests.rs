@@ -336,6 +336,16 @@ fn path_parameters_can_be_ignored() {
   let t = RouteTable::new(&rc).unwrap();
   assert!(t.route(&req("h", "/a;x=1/b;y?q;z"), 0).is_some());
   assert_eq!(remove_path_parameters("/a;b/c;d;e/"), "/a/c/");
+  let legacy = [(
+    "envoy.reloadable_features.strip_path_parameters_per_segment",
+    crate::runtime::tests::Value::Bool(false),
+  )];
+  crate::runtime::tests::with_values(&legacy, || {
+    assert_eq!(remove_path_parameters("/a;b/c;d;e/"), "/a");
+    assert_eq!(remove_path_parameters("/a/c"), "/a/c");
+    assert!(t.route(&req("h", "/a/b;y"), 0).is_some());
+    assert!(t.route(&req("h", "/a;x=1/b"), 0).is_none());
+  });
 }
 
 #[test]
@@ -437,6 +447,7 @@ fn runtime_fraction_and_grpc() {
       route_with(prefix("/"), to("tenth"), |m| {
         m.runtime_fraction = Some(with(|f: &mut RuntimeFractionalPercent| {
           f.default_value = Some(with(|p: &mut FractionalPercent| p.numerator = 10));
+          f.runtime_key = "routing.tenth".to_string();
         }));
       }),
       route(prefix("/"), to("rest")),
@@ -457,6 +468,14 @@ fn runtime_fraction_and_grpc() {
   let mut web = req("a", "/");
   web.add(b"content-type", b"application/grpc-web");
   assert_eq!(cluster(&web, 50), "rest");
+  use crate::runtime::tests::{with_values, Value};
+  with_values(&[("routing.tenth", Value::Int(50))], || {
+    assert_eq!(cluster(&plain, 49), "tenth");
+    assert_eq!(cluster(&plain, 50), "rest");
+  });
+  with_values(&[("routing.tenth", Value::Int(0))], || {
+    assert_eq!(cluster(&plain, 0), "rest");
+  });
 }
 
 #[test]
@@ -663,6 +682,18 @@ fn header_and_query_matches() {
     "only the first value counts"
   );
   assert_eq!(cluster("/?gone=1&k=v", &[("x-a", "b")]), "rest");
+  let legacy = [(
+    "envoy.reloadable_features.enable_new_query_param_present_match_behavior",
+    crate::runtime::tests::Value::Bool(false),
+  )];
+  crate::runtime::tests::with_values(&legacy, || {
+    assert_eq!(
+      cluster("/?k=val", &[("x-a", "b")]),
+      "rest",
+      "any present_match needs the parameter"
+    );
+    assert_eq!(cluster("/?k=val&gone", &[("x-a", "b")]), "query");
+  });
 }
 
 #[test]
@@ -851,6 +882,54 @@ fn weighted_and_header_clusters() {
   h.add(b"x-cluster", b"picked");
   assert_eq!(cluster(&t, &h, 0), "picked");
   assert_eq!(cluster(&t, &req("a", "/"), 0), "");
+}
+
+#[test]
+fn runtime_overrides_weighted_cluster_weights() {
+  use crate::runtime::tests::{with_values, Value};
+  let t = one_route(route(
+    prefix("/"),
+    Action::Route(with(|a: &mut RouteAction| {
+      a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(with(
+        |w: &mut WeightedClusterProto| {
+          w.runtime_key_prefix = "rt".to_string();
+          w.clusters = [("a", 30), ("b", 70)]
+            .iter()
+            .map(|(n, weight)| {
+              with(|c: &mut ClusterWeight| {
+                c.name = n.to_string();
+                c.weight = Some(with(|v: &mut UInt32Value| v.value = *weight));
+              })
+            })
+            .collect();
+        },
+      )));
+    })),
+  ));
+  let cluster = |random| t.route(&req("a", "/"), random).and_then(|s| s.cluster);
+  assert_eq!(cluster(29).as_deref(), Some("a"));
+  assert_eq!(cluster(30).as_deref(), Some("b"));
+  with_values(&[("rt.a", Value::Int(1)), ("rt.b", Value::Int(1))], || {
+    assert_eq!(cluster(0).as_deref(), Some("a"));
+    assert_eq!(cluster(1).as_deref(), Some("b"));
+    assert_eq!(cluster(2).as_deref(), Some("a"));
+  });
+  with_values(&[("rt.a", Value::Int(0)), ("rt.b", Value::Int(0))], || {
+    assert_eq!(cluster(0), None, "a total of 0 picks no cluster");
+  });
+  let big = u64::from(u32::MAX);
+  with_values(
+    &[("rt.a", Value::Int(big)), ("rt.b", Value::Int(1))],
+    || {
+      assert_eq!(cluster(0), None, "a total over u32::MAX picks no cluster");
+    },
+  );
+  with_values(
+    &[("rt.a", Value::Int(u64::MAX)), ("rt.b", Value::Int(1))],
+    || {
+      assert_eq!(cluster(0), None);
+    },
+  );
 }
 
 #[test]

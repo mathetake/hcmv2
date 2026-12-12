@@ -31,7 +31,8 @@ pub enum BodyEvent {
 enum ChunkState {
   Size,
   Data(u64),
-  DataEnd,
+  /// After a chunk's data, with whether its `\r` came, which only strict parsing checks.
+  DataEnd(bool),
   Trailers,
 }
 
@@ -52,6 +53,8 @@ const CODEC_ERROR: &str = "http1.codec_error";
 pub struct BodyDecoder {
   state: State,
   keep_trailers: bool,
+  /// `envoy.reloadable_features.strict_chunk_parsing`: a chunk's data ends with exactly `\r\n`.
+  strict_chunks: bool,
   /// A premature close found after body bytes that were handed over first.
   error: Option<CodecError>,
 }
@@ -69,6 +72,8 @@ impl BodyDecoder {
     Some(Self {
       state,
       keep_trailers,
+      strict_chunks: framing == Framing::Chunked
+        && crate::runtime::feature("envoy.reloadable_features.strict_chunk_parsing"),
       error: None,
     })
   }
@@ -78,6 +83,7 @@ impl BodyDecoder {
     Self {
       state: State::Raw,
       keep_trailers: false,
+      strict_chunks: false,
       error: None,
     }
   }
@@ -146,12 +152,23 @@ impl BodyDecoder {
             consumed += n;
             *remaining -= n as u64;
             if *remaining == 0 {
-              *chunk = ChunkState::DataEnd;
+              *chunk = ChunkState::DataEnd(false);
             }
           },
-          // Envoy skips anything before the line feed that ends a chunk, without
-          // `envoy.reloadable_features.strict_chunk_parsing`.
-          ChunkState::DataEnd => match rest.iter().position(|&b| b == b'\n') {
+          ChunkState::DataEnd(saw_cr) if self.strict_chunks => match rest.first() {
+            None => break,
+            Some(b'\r') if !*saw_cr => {
+              consumed += 1;
+              *saw_cr = true;
+            },
+            Some(b'\n') if *saw_cr => {
+              consumed += 1;
+              *chunk = ChunkState::Size;
+            },
+            Some(_) => return Err(CodecError::BadRequest(CODEC_ERROR)),
+          },
+          // Otherwise Envoy skips anything before the line feed that ends a chunk.
+          ChunkState::DataEnd(_) => match rest.iter().position(|&b| b == b'\n') {
             Some(i) => {
               consumed += i + 1;
               *chunk = ChunkState::Size;
@@ -430,6 +447,37 @@ mod tests {
     let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
     let mut buf = b"0\r\nbad header\r\n\r\n".to_vec();
     assert_eq!(d.decode(&mut buf, false), error);
+  }
+
+  #[test]
+  fn strict_chunks_end_with_exactly_a_crlf() {
+    let strict = [(
+      "envoy.reloadable_features.strict_chunk_parsing",
+      crate::runtime::tests::Value::Bool(true),
+    )];
+    crate::runtime::tests::with_values(&strict, || {
+      let error = Err(CodecError::BadRequest("http1.codec_error"));
+      for stray in [
+        &b"1\r\nxY\r\n"[..],
+        b"1\r\nx\n",
+        b"1\r\nx\r\r\n",
+        b"1\r\nx\rY",
+      ] {
+        let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+        assert_eq!(d.decode(&mut stray.to_vec(), false), error, "{stray:?}");
+      }
+      let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+      let mut events = Vec::new();
+      for part in [&b"1\r\nx\r"[..], b"\n0\r\n\r\n"] {
+        let mut buf = part.to_vec();
+        events.extend(d.decode(&mut buf, false).unwrap());
+        assert!(buf.is_empty());
+      }
+      assert_eq!(events, vec![data(b"x", false), data(b"", true)]);
+      assert!(BodyDecoder::raw()
+        .decode(&mut b"xY".to_vec(), false)
+        .is_ok());
+    });
   }
 
   #[test]

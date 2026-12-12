@@ -123,8 +123,9 @@ struct Route {
   headers: Vec<HeaderMatcher>,
   query_parameters: Vec<QueryParameterMatcher>,
   cookies: Vec<CookieMatcher>,
-  /// A fraction of requests, as `numerator / denominator`.
-  runtime_fraction: Option<(u64, u64)>,
+  /// A fraction of requests: the runtime key that overrides it, and its default as
+  /// `numerator / denominator`.
+  runtime_fraction: Option<(String, (u64, u64))>,
   grpc: bool,
   /// `tls_context.presented`.
   peer_certificate_presented: Option<bool>,
@@ -249,6 +250,8 @@ struct WeightedCluster {
   /// The request header that names the cluster in place of `name`; only its first value counts.
   header: Option<Vec<u8>>,
   weight: u64,
+  /// The runtime key that overrides `weight`: `runtime_key_prefix.<name>`.
+  runtime_key: Option<String>,
   host_rewrite: Option<String>,
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
@@ -446,25 +449,34 @@ impl Forward {
   }
 }
 
-/// `pickClusterIndex`: the candidate whose share of their total weight `value` falls in.
+/// `pickClusterIndex`: the candidate whose share of their total weight `value` falls in. A total
+/// of 0 or over `u32::MAX`, which only runtime weights give, picks none.
 fn pick_weighted(
   clusters: &[WeightedCluster],
-  candidates: impl Iterator<Item = usize> + Clone,
+  candidates: impl Iterator<Item = usize>,
   value: u64,
 ) -> Option<usize> {
-  let total: u64 = candidates.clone().map(|i| clusters[i].weight).sum();
-  if total == 0 {
-    return None;
-  }
+  let weights: Vec<(usize, u64)> = candidates.map(|i| (i, clusters[i].weight())).collect();
+  let total = weights
+    .iter()
+    .try_fold(0u64, |t, (_, w)| t.checked_add(*w))
+    .filter(|t| (1 ..= u64::from(u32::MAX)).contains(t))?;
   let value = value % total;
   let mut end = 0;
-  candidates.into_iter().find(|i| {
-    end += clusters[*i].weight;
-    value < end
+  weights.into_iter().find_map(|(i, w)| {
+    end += w;
+    (value < end).then_some(i)
   })
 }
 
 impl WeightedCluster {
+  fn weight(&self) -> u64 {
+    match &self.runtime_key {
+      Some(key) => crate::runtime::integer(key, self.weight),
+      None => self.weight,
+    }
+  }
+
   fn cluster_name(&self, headers: &HeaderMap) -> String {
     match &self.header {
       Some(h) => String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned(),
@@ -1876,11 +1888,11 @@ impl Route {
     {
       return Err("tls_context.validated is not supported yet".to_string());
     }
-    let runtime_fraction = m
-      .runtime_fraction
-      .as_ref()
-      .and_then(|f| f.default_value.as_ref())
-      .map(fractional_percent);
+    let runtime_fraction = m.runtime_fraction.as_ref().and_then(|f| {
+      let default = fractional_percent(f.default_value.as_ref()?);
+      crate::runtime::declare_integer(&f.runtime_key);
+      Some((f.runtime_key.clone(), default))
+    });
     let action = match &r.action {
       Some(Action::Route(ra)) => {
         RouteActionKind::Forward(Box::new(Forward::new(ra, &path, new_config, plugins)?))
@@ -2020,8 +2032,8 @@ impl Route {
     if !path_matches {
       return false;
     }
-    if let Some((numerator, denominator)) = self.runtime_fraction {
-      if random % denominator >= numerator {
+    if let Some((key, default)) = &self.runtime_fraction {
+      if !crate::runtime::fraction_enabled(key, *default, random) {
         return false;
       }
     }
@@ -2110,6 +2122,11 @@ impl Forward {
             header: (!c.cluster_header.is_empty())
               .then(|| c.cluster_header.to_ascii_lowercase().into_bytes()),
             weight: c.weight.as_ref().map_or(0, |w| u64::from(w.value)),
+            runtime_key: (!w.runtime_key_prefix.is_empty()).then(|| {
+              let key = format!("{}.{}", w.runtime_key_prefix, c.name);
+              crate::runtime::declare_integer(&key);
+              key
+            }),
             host_rewrite: match &c.host_rewrite_specifier {
               Some(cluster_weight::HostRewriteSpecifier::HostRewriteLiteral(h)) => Some(h.clone()),
               _ => None,
@@ -2133,7 +2150,7 @@ impl Forward {
             },
           });
         }
-        let total: u64 = clusters.iter().map(|c| c.weight).sum();
+        let total: u64 = clusters.iter().map(WeightedCluster::weight).sum();
         if total == 0 {
           return Err("sum of weights in weighted_clusters must be greater than 0".to_string());
         }
@@ -2378,8 +2395,12 @@ pub(crate) fn port_start(host: &str) -> Option<usize> {
   (!host[i ..].contains(']')).then_some(i)
 }
 
-/// `PathUtil::removePathParameters`: drops each segment's `;parameters`.
+/// `PathUtil::removePathParameters`: drops each segment's `;parameters`, or everything from the
+/// first `;` without `strip_path_parameters_per_segment`.
 fn remove_path_parameters(path: &str) -> String {
+  if !crate::runtime::feature("envoy.reloadable_features.strip_path_parameters_per_segment") {
+    return path.split(';').next().unwrap_or("").to_string();
+  }
   let mut out = String::with_capacity(path.len());
   for (i, segment) in path.split('/').enumerate() {
     if i > 0 {

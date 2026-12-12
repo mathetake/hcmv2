@@ -2096,24 +2096,10 @@ pub extern "C" fn envoy_dynamic_module_v2_callback_log_enabled(level: u32) -> bo
   log_level(level).is_some_and(|l| unsafe { abi::envoy_dynamic_module_callback_log_enabled(l) })
 }
 
-/// Envoy's own callback `$name`, which serves every module of the process, if this Envoy has it.
-macro_rules! envoy_callback {
-  ($name:literal, $ty:ty) => {{
-    static FOUND: std::sync::OnceLock<Option<$ty>> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(|| {
-      let name = concat!("envoy_dynamic_module_callback_", $name, "\0");
-      // SAFETY: Envoy's symbol has this signature by the ABI.
-      unsafe { libloading::os::unix::Library::this().get::<$ty>(name.as_bytes()) }
-        .ok()
-        .map(|f| *f)
-    })
-  }};
-}
-
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_v2_callback_get_log_level(
 ) -> abi::envoy_dynamic_module_type_log_level {
-  match envoy_callback!(
+  match crate::envoy_callback!(
     "get_log_level",
     unsafe extern "C" fn() -> abi::envoy_dynamic_module_type_log_level
   ) {
@@ -2124,7 +2110,7 @@ pub extern "C" fn envoy_dynamic_module_v2_callback_get_log_level(
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_v2_callback_get_concurrency() -> u32 {
-  match envoy_callback!("get_concurrency", unsafe extern "C" fn() -> u32) {
+  match crate::envoy_callback!("get_concurrency", unsafe extern "C" fn() -> u32) {
     Some(f) => unsafe { f() },
     None => 1,
   }
@@ -2132,7 +2118,7 @@ pub extern "C" fn envoy_dynamic_module_v2_callback_get_concurrency() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_v2_callback_is_validation_mode() -> bool {
-  match envoy_callback!("is_validation_mode", unsafe extern "C" fn() -> bool) {
+  match crate::envoy_callback!("is_validation_mode", unsafe extern "C" fn() -> bool) {
     Some(f) => unsafe { f() },
     None => false,
   }
@@ -2145,7 +2131,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_runtime_bool(
   key: ModuleBuffer,
   default_value: bool,
 ) -> bool {
-  match envoy_callback!(
+  match crate::envoy_callback!(
     "get_runtime_bool",
     unsafe extern "C" fn(ModuleBuffer, bool) -> bool
   ) {
@@ -2161,7 +2147,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_runtime_int(
   key: ModuleBuffer,
   default_value: u64,
 ) -> u64 {
-  match envoy_callback!(
+  match crate::envoy_callback!(
     "get_runtime_int",
     unsafe extern "C" fn(ModuleBuffer, u64) -> u64
   ) {
@@ -2177,7 +2163,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_runtime_number(
   key: ModuleBuffer,
   default_value: f64,
 ) -> f64 {
-  match envoy_callback!(
+  match crate::envoy_callback!(
     "get_runtime_number",
     unsafe extern "C" fn(ModuleBuffer, f64) -> f64
   ) {
@@ -2194,7 +2180,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_runtime_string(
   result: *mut EnvoyBuffer,
 ) -> bool {
   type F = unsafe extern "C" fn(ModuleBuffer, *mut EnvoyBuffer) -> bool;
-  envoy_callback!("get_runtime_string", F).is_some_and(|f| f(key, result))
+  crate::envoy_callback!("get_runtime_string", F).is_some_and(|f| f(key, result))
 }
 
 /// # Safety
@@ -2205,7 +2191,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_register_function(
   function_ptr: *mut c_void,
 ) -> bool {
   type F = unsafe extern "C" fn(ModuleBuffer, *mut c_void) -> bool;
-  envoy_callback!("register_function", F).is_some_and(|f| f(key, function_ptr))
+  crate::envoy_callback!("register_function", F).is_some_and(|f| f(key, function_ptr))
 }
 
 /// # Safety
@@ -2216,7 +2202,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_function(
   function_ptr_out: *mut *mut c_void,
 ) -> bool {
   type F = unsafe extern "C" fn(ModuleBuffer, *mut *mut c_void) -> bool;
-  envoy_callback!("get_function", F).is_some_and(|f| f(key, function_ptr_out))
+  crate::envoy_callback!("get_function", F).is_some_and(|f| f(key, function_ptr_out))
 }
 
 /// # Safety
@@ -2227,7 +2213,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_register_shared_data(
   data_ptr: *mut c_void,
 ) -> bool {
   type F = unsafe extern "C" fn(ModuleBuffer, *mut c_void) -> bool;
-  envoy_callback!("register_shared_data", F).is_some_and(|f| f(key, data_ptr))
+  crate::envoy_callback!("register_shared_data", F).is_some_and(|f| f(key, data_ptr))
 }
 
 /// # Safety
@@ -2238,7 +2224,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_shared_data(
   data_ptr_out: *mut *mut c_void,
 ) -> bool {
   type F = unsafe extern "C" fn(ModuleBuffer, *mut *mut c_void) -> bool;
-  envoy_callback!("get_shared_data", F).is_some_and(|f| f(key, data_ptr_out))
+  crate::envoy_callback!("get_shared_data", F).is_some_and(|f| f(key, data_ptr_out))
 }
 
 // HCM v2 does not trace, so a stream has no active span, as in Envoy when tracing is off, and the

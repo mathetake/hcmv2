@@ -210,7 +210,13 @@ impl QueryParameterMatcher {
   pub fn matches(&self, params: &[(String, String)]) -> bool {
     let value = params.iter().find(|(k, _)| *k == self.name).map(|(_, v)| v);
     match (&self.kind, value) {
-      (QueryMatch::Present(present), v) => v.is_some() == *present,
+      (QueryMatch::Present(present), v) => {
+        v.is_some()
+          == (*present
+            || !crate::runtime::feature(
+              "envoy.reloadable_features.enable_new_query_param_present_match_behavior",
+            ))
+      },
       (QueryMatch::Value(_), None) => false,
       (QueryMatch::Value(m), Some(v)) => m.as_ref().is_none_or(|m| m.matches(v.as_bytes())),
     }

@@ -284,6 +284,12 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         return;
       },
       "/extra" => b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokjunk".to_vec(),
+      "/keep-alive" => {
+        b"HTTP/1.1 200 OK\r\nkeep-alive: timeout=5\r\ncontent-length: 2\r\n\r\nok".to_vec()
+      },
+      "/stray-chunk" => {
+        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nokXX\r\n0\r\n\r\n".to_vec()
+      },
       "/repeated" => b"HTTP/1.1 200 OK\r\ncache-control: a\r\nset-cookie: s=1\r\nvary: x\r\n\
         Cache-Control: b\r\nset-cookie: t=2\r\nvary: y\r\netag: e1\r\netag: e2\r\nx-r: 1\r\n\
         x-r: 2\r\ncontent-length: 2\r\n\r\nok"
@@ -681,8 +687,6 @@ impl Envoy {
   }
 }
 
-/// The route configuration of both listeners. `x-route` on the upstream request names the route
-/// a request took.
 /// What a group of cases adds to both HCMs' configuration.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Additions<'a> {
@@ -690,8 +694,12 @@ pub struct Additions<'a> {
   pub common: &'a str,
   /// Top-level `HttpConnectionManager` fields, as YAML.
   pub hcm: &'a str,
+  /// The values of a static runtime layer, as a YAML flow mapping.
+  pub runtime: &'a str,
 }
 
+/// The route configuration of both listeners. `x-route` on the upstream request names the route
+/// a request took.
 const ROUTE_CONFIG: &str = r#"route_config:
   validate_clusters: false
   cluster_specifier_plugins:
@@ -1474,6 +1482,22 @@ const ROUTE_CONFIG: &str = r#"route_config:
       direct_response: {status: 200, body: {inline_string: "direct"}}
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: runtime
+    domains: ["runtime.example.com"]
+    routes:
+    - match:
+        prefix: "/fraction"
+        runtime_fraction: {default_value: {numerator: 0}, runtime_key: compat.route}
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: runtime}}]
+    - match: {prefix: "/weights"}
+      route:
+        weighted_clusters:
+          runtime_key_prefix: compat.weights
+          clusters: [{name: dead, weight: 1}, {name: backend, weight: 0}]
+    - match: {prefix: "/"}
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: default}}]
   - name: all
     domains: ["*"]
     request_headers_to_add:
@@ -1661,7 +1685,7 @@ fn hcm_yaml(
   additions: Additions,
 ) -> String {
   let route_config = ROUTE_CONFIG.replace("RECORDER_MODULE", recorder);
-  let Additions { common, hcm } = additions;
+  let Additions { common, hcm, .. } = additions;
   let access_log_format = ACCESS_LOG_FORMAT;
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
@@ -1910,7 +1934,15 @@ static_resources:
       - lb_endpoints:
         - endpoint:
             address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
-"#
+{runtime}"#,
+    runtime = if additions.runtime.is_empty() {
+      String::new()
+    } else {
+      format!(
+        "layered_runtime:\n  layers:\n  - name: static\n    static_layer: {}\n",
+        additions.runtime
+      )
+    }
   )
 }
 

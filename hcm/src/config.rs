@@ -15,6 +15,7 @@ use crate::request_headers::{
 };
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
 use crate::router::{self, millis, RouterSettings, StrictHeader};
+use crate::runtime;
 use crate::upgrade::UpgradeConfig;
 use envoy_types::pb::envoy::config::accesslog::v3::AccessLog;
 use envoy_types::pb::envoy::config::core::v3::http1_protocol_options as http1;
@@ -293,12 +294,32 @@ fn path_settings(hcm: &HttpConnectionManager) -> Result<PathSettings, String> {
       "only one of strip_matching_host_port or strip_any_host_port can be set".to_string(),
     );
   }
+  let random = || uuid::Uuid::new_v4().as_u64_pair().0;
+  let escaped_slashes_enabled = runtime::fraction_enabled(
+    "http_connection_manager.path_with_escaped_slashes_action_enabled",
+    (100, 100),
+    random(),
+  );
+  let action = PathWithEscapedSlashesAction::try_from(hcm.path_with_escaped_slashes_action);
   Ok(PathSettings {
-    normalize_path: hcm.normalize_path.as_ref().is_some_and(|v| v.value),
+    normalize_path: match &hcm.normalize_path {
+      Some(v) => v.value,
+      None => runtime::percent_enabled("http_connection_manager.normalize_path", 0, random),
+    },
     merge_slashes: hcm.merge_slashes,
-    escaped_slashes: match PathWithEscapedSlashesAction::try_from(
-      hcm.path_with_escaped_slashes_action,
-    ) {
+    escaped_slashes: match action {
+      _ if !escaped_slashes_enabled => EscapedSlashes::KeepUnchanged,
+      Ok(PathWithEscapedSlashesAction::ImplementationSpecificDefault) => {
+        match runtime::integer(
+          "http_connection_manager.path_with_escaped_slashes_action",
+          0,
+        ) {
+          2 => EscapedSlashes::Reject,
+          3 => EscapedSlashes::UnescapeAndRedirect,
+          4 => EscapedSlashes::UnescapeAndForward,
+          _ => EscapedSlashes::KeepUnchanged,
+        }
+      },
       Ok(PathWithEscapedSlashesAction::RejectRequest) => EscapedSlashes::Reject,
       Ok(PathWithEscapedSlashesAction::UnescapeAndRedirect) => EscapedSlashes::UnescapeAndRedirect,
       Ok(PathWithEscapedSlashesAction::UnescapeAndForward) => EscapedSlashes::UnescapeAndForward,
@@ -1554,5 +1575,52 @@ mod tests {
     );
     hcm.strip_matching_host_port = false;
     assert_eq!(parse(&hcm).unwrap().path.strip_port, StripPort::Any);
+  }
+
+  #[test]
+  fn runtime_sets_path_defaults() {
+    use crate::runtime::tests::{with_values, Value};
+    let parsed = |hcm: &HttpConnectionManager| parse(hcm).unwrap().path;
+    let mut hcm = base();
+    with_values(
+      &[
+        ("http_connection_manager.normalize_path", Value::Int(100)),
+        (
+          "http_connection_manager.path_with_escaped_slashes_action",
+          Value::Int(3),
+        ),
+      ],
+      || {
+        let p = parsed(&hcm);
+        assert!(p.normalize_path);
+        assert_eq!(p.escaped_slashes, EscapedSlashes::UnescapeAndRedirect);
+        hcm.normalize_path = Some(with(|v: &mut BoolValue| v.value = false));
+        hcm.path_with_escaped_slashes_action = PathWithEscapedSlashesAction::RejectRequest as i32;
+        let p = parsed(&hcm);
+        assert!(!p.normalize_path, "the configuration wins");
+        assert_eq!(p.escaped_slashes, EscapedSlashes::Reject);
+      },
+    );
+    for (value, expected) in [
+      (2, EscapedSlashes::Reject),
+      (4, EscapedSlashes::UnescapeAndForward),
+      (1, EscapedSlashes::KeepUnchanged),
+      (9, EscapedSlashes::KeepUnchanged),
+    ] {
+      let values = [(
+        "http_connection_manager.path_with_escaped_slashes_action",
+        Value::Int(value),
+      )];
+      with_values(&values, || {
+        assert_eq!(parsed(&base()).escaped_slashes, expected, "{value}");
+      });
+    }
+    with_values(
+      &[(
+        "http_connection_manager.path_with_escaped_slashes_action_enabled",
+        Value::Int(0),
+      )],
+      || assert_eq!(parsed(&hcm).escaped_slashes, EscapedSlashes::KeepUnchanged),
+    );
   }
 }

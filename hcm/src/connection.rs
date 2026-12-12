@@ -940,6 +940,9 @@ impl Connection {
               "via_upstream"
             },
           );
+          if request_headers::preserve_downstream_keep_alive() {
+            headers.remove(b"keep-alive");
+          }
           if let Some((selected, _)) = &stream.forwarded {
             let state = stream.chain.state();
             let request = state.request_headers.as_ref().cloned().unwrap_or_default();
@@ -1510,7 +1513,9 @@ impl Connection {
     if !self.shared.settings.proxy_100_continue {
       return;
     }
-    if let Some((selected, _)) = &stream.forwarded {
+    if let Some((selected, _)) = stream.forwarded.as_ref().filter(|_| {
+      crate::runtime::feature("envoy.reloadable_features.response_headers_to_remove_on_1xx")
+    }) {
       self
         .shared
         .routes
@@ -1693,7 +1698,13 @@ impl Connection {
           // `acceptHeadersFromRouter`: the request body waits for the upstream to accept an
           // upgrade.
           stream.websocket = upgrade::is_websocket(h);
-          if stream.websocket || (!end_stream && upgrade::is_upgrade(h)) {
+          if stream.websocket
+            || (!end_stream
+              && upgrade::is_upgrade(h)
+              && crate::runtime::feature(
+                "envoy.reloadable_features.http_pause_generic_upgrade_request_body",
+              ))
+          {
             stream.held = Some(Vec::new());
           }
           encode_upstream_headers(&mut self.client, &*self.shared.env, h, end_stream, &mut buf);
@@ -2247,7 +2258,12 @@ impl Connection {
   fn on_drain_timeout(&mut self) {
     self.closing = true;
     if !self.stream_begun {
-      self.close_with(!self.idle_since_drain_start);
+      self.close_with(
+        !self.idle_since_drain_start
+          || !crate::runtime::feature(
+            "envoy.reloadable_features.http1_skip_delayed_close_on_idle_drain",
+          ),
+      );
     }
   }
 
@@ -2400,6 +2416,7 @@ impl Connection {
       "upstream max stream duration reached",
       "upstream_max_stream_duration_reached",
       ResponseFlag::UpstreamMaxStreamDurationReached,
+      None,
     );
   }
 
@@ -2413,10 +2430,32 @@ impl Connection {
     } else {
       (504, "upstream request timeout")
     };
-    self.upstream_timeout_reply(status, body, details, ResponseFlag::UpstreamRequestTimeout);
+    let grpc = self
+      .stream
+      .as_ref()
+      .and_then(|s| s.chain.state().request_headers.as_ref())
+      .is_some_and(router::is_grpc_request);
+    let deadline_exceeded = grpc
+      && crate::runtime::feature(
+        "envoy.reloadable_features.grpc_timeout_returns_deadline_exceeded",
+      );
+    self.upstream_timeout_reply(
+      status,
+      body,
+      details,
+      ResponseFlag::UpstreamRequestTimeout,
+      deadline_exceeded.then_some(4),
+    );
   }
 
-  fn upstream_timeout_reply(&mut self, status: u32, body: &str, details: &str, flag: ResponseFlag) {
+  fn upstream_timeout_reply(
+    &mut self,
+    status: u32,
+    body: &str,
+    details: &str,
+    flag: ResponseFlag,
+    grpc_status: Option<u32>,
+  ) {
     if !self
       .stream
       .as_ref()
@@ -2434,6 +2473,7 @@ impl Connection {
     stream.retry_pending = false;
     stream.chain.state_mut().info.set_flag(flag);
     let mut reply = router_reply(status, body.to_string(), details.to_string());
+    reply.grpc_status = grpc_status;
     add_attempt_count(&self.shared.routes, stream, &mut reply);
     stream.chain.state_mut().request_local_reply(reply);
     let out = stream.chain.poll();
@@ -2468,6 +2508,15 @@ impl Connection {
         self.disarm_per_try_timers();
       }
       return false;
+    }
+    if stream.websocket
+      && status >= 400
+      && crate::runtime::feature(
+        "envoy.reloadable_features.strip_upgrade_header_on_failed_websocket_upgrades",
+      )
+    {
+      headers.remove(b"upgrade");
+      upgrade::remove_connection_tokens(headers, &[b"upgrade"]);
     }
     if !stream.websocket || status >= 400 {
       return false;
@@ -2597,10 +2646,10 @@ impl Connection {
     headers.set_in_place(b":scheme", url.scheme);
     headers.set_in_place(b":authority", url.host_and_port);
     let path = url.path_and_query;
-    let path = path
-      .iter()
-      .position(|c| *c == b'#')
-      .map_or(path, |i| &path[.. i]);
+    let path = match path.iter().position(|c| *c == b'#') {
+      Some(i) if crate::path::reject_fragments() => &path[.. i],
+      _ => path,
+    };
     headers.set_in_place(b":path", path);
     // `clearRouteCache`: the stream keeps the target's route even if the redirect then fails.
     let Some(target) = self
@@ -3002,8 +3051,6 @@ fn router_reply(status: u32, body: String, details: String) -> LocalReplyRequest
   router_reply_with(status, body.into_bytes(), vec![], &details)
 }
 
-/// Encodes the request headers for the upstream, with the random bytes of a WebSocket key for the
-/// codec to add if the request has none.
 /// The shadows of the request the router forwards, with its random value for sampling, as the
 /// router's `decodeHeaders` starts them. Upgrades and `CONNECT` are not mirrored.
 fn shadow_requests(routes: &RouteTable, stream: &ActiveStream) -> Vec<(String, HeaderMap)> {
@@ -3069,8 +3116,7 @@ fn add_attempt_count(routes: &RouteTable, stream: &ActiveStream, reply: &mut Loc
   }
 }
 
-/// The router's reply to an upstream reset before the response started. The transport failure
-/// reason is only in the details, as `hide_transport_failure_reason_in_response_body` defaults.
+/// The router's reply to an upstream reset before the response started.
 fn upstream_reset_reply(
   status: u32,
   reason: &str,
@@ -3083,14 +3129,23 @@ fn upstream_reset_reply(
   } else {
     format!("|{transport_failure_reason}")
   };
+  let show_transport_failure = !transport_failure_reason.is_empty()
+    && !crate::runtime::feature(
+      "envoy.reloadable_features.hide_transport_failure_reason_in_response_body",
+    );
   router_reply(
     status,
     format!(
-      "upstream connect error or disconnect/reset before headers. {}reset reason: {reason}",
+      "upstream connect error or disconnect/reset before headers. {}reset reason: {reason}{}",
       if retried {
         "retried and the latest "
       } else {
         ""
+      },
+      if show_transport_failure {
+        format!(", transport failure reason: {transport_failure_reason}")
+      } else {
+        String::new()
       }
     ),
     format!(
@@ -4028,6 +4083,56 @@ mod tests {
   }
 
   #[test]
+  fn upstream_keep_alive_headers_stop_at_the_router() {
+    let (mut c, _) = connection_with_routes(
+      Behavior::Pass,
+      routes_with(|a| a.max_stream_duration = None),
+    );
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_data(
+      1,
+      b"HTTP/1.1 200 OK\r\nkeep-alive: timeout=5\r\ncontent-length: 0\r\n\r\n",
+      false,
+    ));
+    assert!(!t[0].contains("keep-alive"), "{t:?}");
+
+    let added = |c: &mut Connection| {
+      send(c, GET, 1);
+      text(&c.on_upstream_data(
+        1,
+        b"HTTP/1.1 200 OK\r\nkeep-alive: timeout=5\r\ncontent-length: 0\r\n\r\n",
+        false,
+      ))
+    };
+    let mut rc = route_to("backend");
+    rc.response_headers_to_add = vec![crate::with(
+      |o: &mut envoy_types::pb::envoy::config::core::v3::HeaderValueOption| {
+        o.header = Some(crate::with(
+          |h: &mut envoy_types::pb::envoy::config::core::v3::HeaderValue| {
+            h.key = "keep-alive".to_string();
+            h.value = "timeout=9".to_string();
+          },
+        ));
+      },
+    )];
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc.clone());
+    let t = added(&mut c);
+    assert!(
+      t[0].contains("\r\nkeep-alive: timeout=9\r\n") && !t[0].contains("timeout=5"),
+      "the route's stays: {t:?}"
+    );
+    let legacy = [(
+      "envoy.reloadable_features.preserve_downstream_keepalive",
+      crate::runtime::tests::Value::Bool(false),
+    )];
+    crate::runtime::tests::with_values(&legacy, || {
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      let t = added(&mut c);
+      assert!(!t[0].contains("keep-alive"), "{t:?}");
+    });
+  }
+
+  #[test]
   fn keep_alive_and_pipelining() {
     let (mut c, _) = connection(Behavior::Pass);
     let up = send(
@@ -4314,6 +4419,31 @@ mod tests {
     let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
     assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
     assert!(c.codec.keep_alive());
+
+    let legacy = [
+      (
+        "envoy.reloadable_features.response_headers_to_remove_on_1xx",
+        crate::runtime::tests::Value::Bool(false),
+      ),
+      (
+        "envoy.reloadable_features.preserve_downstream_keepalive",
+        crate::runtime::tests::Value::Bool(false),
+      ),
+    ];
+    crate::runtime::tests::with_values(&legacy, || {
+      let mut rc = route_to("backend");
+      rc.response_headers_to_remove = vec!["x-internal".to_string()];
+      let mut c = proxying_100_continue(rc);
+      send(&mut c, GET, 1);
+      assert_eq!(
+        text(&c.on_upstream_data(
+          1,
+          b"HTTP/1.1 100 Continue\r\nx-internal: 1\r\nkeep-alive: timeout=1\r\n\r\n",
+          false,
+        )),
+        vec!["DOWN:HTTP/1.1 100 Continue\r\nx-internal: 1\r\n\r\n"]
+      );
+    });
   }
 
   #[test]
@@ -4470,6 +4600,45 @@ mod tests {
       ],
       "a gRPC request gets a 400 as a gRPC reply instead of a redirect"
     );
+  }
+
+  #[test]
+  fn upstream_failures_show_their_transport_failure_reason_only_if_runtime_allows() {
+    let body = || {
+      String::from_utf8(
+        failure_reply(
+          UpstreamFailure::RemoteConnectionFailure,
+          "refused",
+          404,
+          true,
+        )
+        .body,
+      )
+      .unwrap()
+    };
+    assert_eq!(
+      body(),
+      "upstream connect error or disconnect/reset before headers. retried and the latest reset \
+       reason: remote connection failure"
+    );
+    let show = [(
+      "envoy.reloadable_features.hide_transport_failure_reason_in_response_body",
+      crate::runtime::tests::Value::Bool(false),
+    )];
+    crate::runtime::tests::with_values(&show, || {
+      assert_eq!(
+        body(),
+        "upstream connect error or disconnect/reset before headers. retried and the latest reset \
+         reason: remote connection failure, transport failure reason: refused"
+      );
+      let empty = failure_reply(UpstreamFailure::Timeout, "", 404, false);
+      assert!(
+        String::from_utf8(empty.body)
+          .unwrap()
+          .ends_with("reason: connection timeout"),
+        "an empty reason shows nothing"
+      );
+    });
   }
 
   #[test]
@@ -4880,6 +5049,35 @@ mod tests {
     assert_eq!(c.on_upstream_data(1, OK, false), []);
     assert_eq!(c.on_timer(1), [], "a timer fires once");
     assert_eq!(send(&mut c, GET, 2).len(), 1, "the connection stays open");
+  }
+
+  #[test]
+  fn a_grpc_route_timeout_is_deadline_exceeded_only_if_runtime_says_so() {
+    let grpc_timeout = || {
+      let (mut c, _) = connection(Behavior::Pass);
+      c.on_downstream_data(
+        b"POST /svc/M HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\ncontent-length: \
+          0\r\n\r\n",
+        false,
+      );
+      c.on_upstream_ready(1);
+      text(&c.on_timer(1))
+    };
+    let t = grpc_timeout();
+    assert!(t[1].contains("\r\ngrpc-status: 14\r\n"), "{t:?}");
+    let deadline = [(
+      "envoy.reloadable_features.grpc_timeout_returns_deadline_exceeded",
+      crate::runtime::tests::Value::Bool(true),
+    )];
+    crate::runtime::tests::with_values(&deadline, || {
+      let t = grpc_timeout();
+      assert!(t[1].contains("\r\ngrpc-status: 4\r\n"), "{t:?}");
+      let (mut c, _) = connection(Behavior::Pass);
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(1);
+      let t = text(&c.on_timer(1));
+      assert!(t[1].starts_with("DOWN:HTTP/1.1 504"), "not gRPC: {t:?}");
+    });
   }
 
   #[test]
@@ -6516,6 +6714,19 @@ mod tests {
     let a = fire(&mut c, &clock, 1300, 3);
     assert_eq!((text(&a), timers(&a)), (vec![], vec![set(4, 500)]));
     assert_eq!(text(&fire(&mut c, &clock, 1800, 4)), ["CLOSE"]);
+
+    let delay = [(
+      "envoy.reloadable_features.http1_skip_delayed_close_on_idle_drain",
+      crate::runtime::tests::Value::Bool(false),
+    )];
+    crate::runtime::tests::with_values(&delay, || {
+      let (mut c, clock) = timed(t, route_to("backend"));
+      c.start();
+      send(&mut c, GET, 1);
+      c.on_upstream_data(1, OK, false);
+      fire(&mut c, &clock, 1000, 1);
+      assert_eq!(text(&fire(&mut c, &clock, 1500, 3)), ["CLOSE_DELAYED"]);
+    });
   }
 
   #[test]
@@ -7468,6 +7679,33 @@ mod tests {
     }
 
     #[test]
+    fn a_websocket_error_response_keeps_its_upgrade_unless_runtime_strips_it() {
+      let respond = || {
+        let (mut c, _) = upgrading(route_to("backend"));
+        send(&mut c, WS, 1);
+        text(&c.on_upstream_data(
+          1,
+          b"HTTP/1.1 403 Forbidden\r\nconnection: keep-alive, Upgrade\r\nupgrade: \
+            websocket\r\ncontent-length: 0\r\n\r\n",
+          false,
+        ))
+      };
+      let t = respond();
+      assert!(
+        t[0].contains("\r\nconnection: keep-alive, Upgrade\r\nupgrade: websocket\r\n"),
+        "{t:?}"
+      );
+      let strip = [(
+        "envoy.reloadable_features.strip_upgrade_header_on_failed_websocket_upgrades",
+        crate::runtime::tests::Value::Bool(true),
+      )];
+      crate::runtime::tests::with_values(&strip, || {
+        let t = respond();
+        assert!(!t[0].contains("pgrade"), "{t:?}");
+      });
+    }
+
+    #[test]
     fn a_websocket_error_response_is_forwarded() {
       let (mut c, _) = upgrading(route_to("backend"));
       let mut request = WS.to_vec();
@@ -7557,6 +7795,41 @@ mod tests {
            DATE\r\nserver: envoy\r\n\r\nhi"
         ]
       );
+    }
+
+    #[test]
+    fn a_generic_upgrade_sends_its_body_right_away_if_runtime_does_not_pause_it() {
+      let settings = Settings {
+        upgrades: vec![UpgradeConfig {
+          upgrade_type: "foo".to_string(),
+          enabled: true,
+        }],
+        ..test_settings()
+      };
+      let no_pause = [(
+        "envoy.reloadable_features.http_pause_generic_upgrade_request_body",
+        crate::runtime::tests::Value::Bool(false),
+      )];
+      crate::runtime::tests::with_values(&no_pause, || {
+        let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+        c.on_downstream_data(
+          b"GET / HTTP/1.1\r\nhost: h\r\nconnection: upgrade\r\nupgrade: foo\r\n\r\nearly",
+          false,
+        );
+        let up = text(&c.on_upstream_ready(1));
+        assert!(up.concat().ends_with("\r\n\r\nearly"), "{up:?}");
+        assert_eq!(
+          text(&c.on_upstream_data(
+            1,
+            b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: foo\r\n\r\nhi",
+            false
+          )),
+          vec![
+            "DOWN:HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: \
+             foo\r\ndate: DATE\r\nserver: envoy\r\n\r\nhi"
+          ]
+        );
+      });
     }
 
     #[test]
@@ -8409,6 +8682,31 @@ mod tests {
           "complete"
         ]
       );
+    }
+
+    #[test]
+    fn a_redirect_loses_its_fragment_to_normalization_if_paths_can_have_fragments() {
+      let keep_fragments = [(
+        "envoy.reloadable_features.http_reject_path_with_fragment",
+        crate::runtime::tests::Value::Bool(false),
+      )];
+      crate::runtime::tests::with_values(&keep_fragments, || {
+        let (mut c, _) = redirecting(|_| {});
+        send(&mut c, b"GET /first#x HTTP/1.1\r\nhost: h\r\n\r\n", 1);
+        assert_eq!(
+          text(&c.on_upstream_data(1, FOUND, false)),
+          vec!["UPCLOSE1", "CONNECT2:backend"]
+        );
+        let up = text(&c.on_upstream_ready(2));
+        assert!(
+          up[0].starts_with("UP2:GET /next?q=1 HTTP/1.1\r\n"),
+          "{up:?}"
+        );
+        assert!(
+          up[0].contains("\r\nx-envoy-original-url: http://h/first\r\n"),
+          "the fragment of the first request is stripped: {up:?}"
+        );
+      });
     }
 
     #[test]

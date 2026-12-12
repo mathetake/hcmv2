@@ -39,7 +39,7 @@ pub fn strip_h2c(h: &mut HeaderMap) {
 }
 
 /// `Utility::removeConnectionUpgrade`.
-fn remove_connection_tokens(h: &mut HeaderMap, tokens: &[&[u8]]) {
+pub fn remove_connection_tokens(h: &mut HeaderMap, tokens: &[&[u8]]) {
   let Some(value) = h.get(b"connection") else {
     return;
   };

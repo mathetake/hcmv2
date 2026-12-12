@@ -2,10 +2,7 @@
 
 use envoy_types::pb::envoy::config::route::v3::retry_policy::retry_host_predicate::ConfigType;
 use envoy_types::pb::envoy::config::route::v3::route::Action;
-use envoy_types::pb::envoy::config::route::v3::route_action::{
-  ClusterSpecifier,
-  RequestMirrorPolicy,
-};
+use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
 use envoy_types::pb::envoy::config::route::v3::{RetryPolicy, RouteConfiguration};
 
 fn set<T: Default + PartialEq>(v: &T) -> bool {
@@ -114,12 +111,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
           "route.route.request_mirror_policies",
           &mirror_fields(&a.request_mirror_policies),
         );
-        if let Some(ClusterSpecifier::WeightedClusters(w)) = &a.cluster_specifier {
-          note(
-            "route.route.weighted_clusters",
-            &[("runtime_key_prefix", set(&w.runtime_key_prefix))],
-          );
-        }
       }
     }
   }
@@ -131,6 +122,7 @@ mod tests {
   use super::*;
   use crate::with;
   use envoy_types::pb::envoy::config::route::v3::retry_policy::RetryHostPredicate;
+  use envoy_types::pb::envoy::config::route::v3::route_action::ClusterSpecifier;
   use envoy_types::pb::envoy::config::route::v3::weighted_cluster::ClusterWeight;
   use envoy_types::pb::envoy::config::route::v3::{
     HedgePolicy,
@@ -199,7 +191,6 @@ mod tests {
         "route_config.request_mirror_policies.stat_prefix",
         "virtual_host.retry_policy.retry_priority",
         "route.stat_prefix",
-        "route.route.weighted_clusters.runtime_key_prefix",
         "route.route.retry_policy.retry_host_predicate (omit_host_metadata)",
         "virtual_host.cors",
       ]

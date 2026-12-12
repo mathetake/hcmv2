@@ -23,8 +23,10 @@ enum Mutation {
 #[derive(Debug, Clone)]
 pub struct MirrorPolicy {
   target: Target,
-  /// The fraction of requests mirrored, as `numerator / denominator`.
+  /// The fraction of requests mirrored, as `numerator / denominator`, and the runtime key that
+  /// overrides it.
   fraction: (u64, u64),
+  runtime_key: String,
   host_suffix: bool,
   host_rewrite: Option<Vec<u8>>,
   mutations: Vec<Mutation>,
@@ -68,9 +70,16 @@ impl MirrorPolicy {
         None => return Err("request_headers_mutations entry without an action".to_string()),
       });
     }
+    let runtime_key = p
+      .runtime_fraction
+      .as_ref()
+      .map(|f| f.runtime_key.clone())
+      .unwrap_or_default();
+    crate::runtime::declare_integer(&runtime_key);
     Ok(Self {
       target,
       fraction,
+      runtime_key,
       // A rewritten host gets no suffix.
       host_suffix: !p.disable_shadow_host_suffix_append && p.host_rewrite_literal.is_empty(),
       host_rewrite: (!p.host_rewrite_literal.is_empty())
@@ -81,7 +90,7 @@ impl MirrorPolicy {
 
   /// `FilterUtility::shouldShadow`, with the stream's random value.
   pub fn sampled(&self, random: u64) -> bool {
-    random % self.fraction.1 < self.fraction.0
+    crate::runtime::fraction_enabled(&self.runtime_key, self.fraction, random)
   }
 
   /// The cluster and headers of the shadow of a request with `headers`, as the router finalized
@@ -190,6 +199,17 @@ mod tests {
     assert!(p.sampled(129) && !p.sampled(130));
     let p = policy(|p| p.runtime_fraction = Some(Default::default())).unwrap();
     assert!(!p.sampled(0));
+    let p = policy(|p| {
+      p.runtime_fraction = Some(with(|f: &mut RuntimeFractionalPercent| {
+        f.runtime_key = "mirror.k".to_string();
+      }))
+    })
+    .unwrap();
+    use crate::runtime::tests::{with_values, Value};
+    assert!(!p.sampled(0));
+    with_values(&[("mirror.k", Value::Int(40))], || {
+      assert!(p.sampled(139) && !p.sampled(140));
+    });
   }
 
   #[test]

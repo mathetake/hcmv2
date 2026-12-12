@@ -44,15 +44,22 @@ fn split_query(path: &[u8]) -> (&[u8], &[u8]) {
   path.split_at(path.iter().position(|c| *c == b'?').unwrap_or(path.len()))
 }
 
+pub fn reject_fragments() -> bool {
+  crate::runtime::feature("envoy.reloadable_features.http_reject_path_with_fragment")
+}
+
 pub fn normalize_path(h: &mut HeaderMap, s: &PathSettings) -> PathAction {
   let Some(original) = h.get(b":path").map(<[u8]>::to_vec) else {
     return PathAction::Continue;
   };
-  // `http_reject_path_with_fragment`, on by default.
-  if original.contains(&b'#') {
-    return PathAction::Reject;
-  }
   let mut path = original;
+  if let Some(i) = path.iter().position(|c| *c == b'#') {
+    if reject_fragments() {
+      return PathAction::Reject;
+    }
+    path.truncate(i);
+    h.set_in_place(b":path", &path);
+  }
   let mut action = PathAction::Continue;
   if s.escaped_slashes != EscapedSlashes::KeepUnchanged {
     if let Some(unescaped) = unescape_slashes(&path) {
@@ -471,6 +478,23 @@ mod tests {
       (PathAction::Continue, "/a/../b//c".into())
     );
     assert_eq!(path_after("/a#b", &default).0, PathAction::Reject);
+    let keep_fragments = [(
+      "envoy.reloadable_features.http_reject_path_with_fragment",
+      crate::runtime::tests::Value::Bool(false),
+    )];
+    crate::runtime::tests::with_values(&keep_fragments, || {
+      assert_eq!(
+        path_after(
+          "/a/../b#c?d",
+          &PathSettings {
+            normalize_path: true,
+            ..Default::default()
+          }
+        ),
+        (PathAction::Continue, "/b".into())
+      );
+      assert_eq!(path_after("#", &default), (PathAction::Continue, "".into()));
+    });
     let mut h = HeaderMap::new();
     assert_eq!(normalize_path(&mut h, &default), PathAction::Continue);
 

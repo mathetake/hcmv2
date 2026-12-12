@@ -2272,6 +2272,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());
   cases.extend(grpc_cases());
+  cases.extend(runtime_cases("runtime_default"));
   cases.extend(vec![
     (
       "get",
@@ -2437,6 +2438,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(connection_setting_cases())
     .chain(local_reply_cases())
     .chain(ip_detection_cases())
+    .chain(runtime_setting_cases())
   {
     // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
     // prefixes.
@@ -2550,6 +2552,46 @@ fn mask_appended_xff(s: &str, end: &str) -> String {
 
 /// `original_ip_detection_extensions`. The client connects from 127.0.0.1, and only 10.0.0.0/8 is
 /// internal.
+/// Cases whose behavior Envoy's runtime changes, run with and without runtime values.
+fn runtime_cases(prefix: &'static str) -> Vec<Case> {
+  let runtime = "Host: runtime.example.com\r\n";
+  let name = |n: &str| -> &'static str { format!("{prefix}_{n}").leak() };
+  vec![
+    (name("route_fraction"), vec![req("/fraction", runtime)]),
+    (name("weighted_clusters"), vec![req("/weights", runtime)]),
+    (name("fragment"), vec![get("/a#frag")]),
+    (name("transport_failure_reason"), vec![get("/dead")]),
+    (
+      name("query_method"),
+      vec![Step::new(
+        b"QUERY /q HTTP/1.1\r\nHost: example.com\r\ncontent-type: text/plain\r\ncontent-length: \
+          0\r\n\r\n",
+      )],
+    ),
+    (name("stray_chunk_data"), vec![get("/stray-chunk")]),
+    (name("upstream_keep_alive"), vec![get("/keep-alive")]),
+    (name("unnormalized_path"), vec![get("/x/../y")]),
+    (name("escaped_slashes"), vec![get("/a%2Fb")]),
+  ]
+}
+
+fn runtime_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  vec![(
+    Additions {
+      runtime: "{compat.route: 100, compat.weights.dead: 0, compat.weights.backend: 1, \
+                envoy.reloadable_features.http_reject_path_with_fragment: false, \
+                envoy.reloadable_features.hide_transport_failure_reason_in_response_body: false, \
+                envoy.reloadable_features.http1_allow_query_method: false, \
+                envoy.reloadable_features.strict_chunk_parsing: true, \
+                envoy.reloadable_features.preserve_downstream_keepalive: false, \
+                http_connection_manager.normalize_path: 100, \
+                http_connection_manager.path_with_escaped_slashes_action: 2}",
+      ..Additions::default()
+    },
+    runtime_cases("runtime_set"),
+  )]
+}
+
 fn ip_detection_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let host = "Host: example.com\r\n";
   vec![
