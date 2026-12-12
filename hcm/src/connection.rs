@@ -186,6 +186,8 @@ pub struct ConnectOptions {
   pub request_metadata_match: Option<Vec<u8>>,
   /// The host a filter asked the first try to go to, and whether only that host will do.
   pub override_host: Option<(String, bool)>,
+  /// Whether the upstream's end of stream half-closes the connection, as a TCP tunnel's does.
+  pub half_close: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +206,8 @@ pub enum Action {
   UpstreamRelease(UpstreamId),
   /// Close the upstream connection, or stop getting it.
   UpstreamClose(UpstreamId),
+  /// Close the writing side of the ready upstream connection after the bytes before.
+  UpstreamHalfClose(UpstreamId),
   /// Bytes for the downstream connection.
   Downstream(Vec<u8>),
   /// Close the downstream connection after flushing. A `delayed` close, used after an error reply,
@@ -350,6 +354,11 @@ struct ActiveStream {
   websocket: bool,
   /// The port stripped from a `CONNECT` authority, which goes back on it upstream.
   original_connect_port: Option<u64>,
+  /// The try is a TCP tunnel that needs its upstream connection, even with nothing to write yet.
+  tunnel_connect: bool,
+  /// The try is a TCP tunnel, which ends the request by half-closing the connection.
+  tunnel: bool,
+  tunnel_half_closed: bool,
   /// An informational response came, which starts the response for the router.
   informational: bool,
 }
@@ -650,6 +659,11 @@ impl Connection {
           s.upstream_request_started |= !buffered.is_empty();
         }
         self.send_upstream(buffered);
+        // `UpstreamCodecFilter::decodeHeaders` times a tunnel's head, which can be no bytes.
+        if self.stream.as_ref().is_some_and(|s| s.tunnel) {
+          self.upstream_written();
+        }
+        self.half_close_tunnel();
       }
       let duration_ms = self
         .stream
@@ -661,6 +675,14 @@ impl Connection {
       }
       if self.stream.as_ref().is_some_and(|s| s.request_sent) {
         self.start_per_try_timer();
+      }
+      if !self.client.is_idle() {
+        // A TCP tunnel's 200.
+        let focused = self.focus(id);
+        self.read_upstream();
+        if focused {
+          self.unfocus();
+        }
       }
     }
     self.connect_began(id);
@@ -1113,7 +1135,12 @@ impl Connection {
 
   /// Sends request bytes upstream, getting a connection first if there is none.
   fn send_upstream(&mut self, bytes: Vec<u8>) {
-    if bytes.is_empty() {
+    let tunnel_connect = matches!(self.upstream, Upstream::None)
+      && self
+        .stream
+        .as_mut()
+        .is_some_and(|s| std::mem::take(&mut s.tunnel_connect));
+    if bytes.is_empty() && !tunnel_connect {
       return;
     }
     match &mut self.upstream {
@@ -1165,6 +1192,7 @@ impl Connection {
             high_priority: self.shared.routes.high_priority(selected),
             request_metadata_match,
             override_host,
+            half_close: stream.tunnel,
           },
         });
         let dispatching = self.awaiting_connect.map_or(self.dispatching, |(_, d)| d);
@@ -1186,6 +1214,22 @@ impl Connection {
         }
         self.upstream_written();
       },
+    }
+  }
+
+  /// `TcpUpstream::encodeData`: the end of a tunneled request half-closes the ready connection.
+  fn half_close_tunnel(&mut self) {
+    let Upstream::Ready { id } = self.upstream else {
+      return;
+    };
+    if let Some(s) = self
+      .stream
+      .as_mut()
+      .filter(|s| s.tunnel && s.request_sent && !s.tunnel_half_closed && s.held.is_none())
+    {
+      s.tunnel_half_closed = true;
+      self.actions.push(Action::UpstreamHalfClose(id));
+      self.upstream_written();
     }
   }
 
@@ -1406,6 +1450,9 @@ impl Connection {
       held: None,
       websocket: false,
       original_connect_port: None,
+      tunnel_connect: false,
+      tunnel: false,
+      tunnel_half_closed: false,
       informational: false,
     }
   }
@@ -1780,7 +1827,23 @@ impl Connection {
           {
             stream.held = Some(Vec::new());
           }
-          encode_upstream_headers(&mut self.client, &*self.shared.env, h, end_stream, &mut buf);
+          let tunnel = tunnel_head(
+            &self.shared.routes,
+            stream.forwarded.as_ref().map(|(s, _)| s),
+            h,
+            self.downstream.remote.zip(self.downstream.local),
+          );
+          stream.tunnel_connect = tunnel.is_some();
+          stream.tunnel = tunnel.is_some();
+          stream.tunnel_half_closed = false;
+          encode_upstream_headers(
+            &mut self.client,
+            &*self.shared.env,
+            h,
+            end_stream,
+            tunnel.as_deref(),
+            &mut buf,
+          );
           stream.sent_upstream = true;
           stream.request_sent = end_stream;
           true
@@ -1914,6 +1977,7 @@ impl Connection {
             Some(held) => held.extend_from_slice(&buf),
             None => self.send_upstream(buf),
           }
+          self.half_close_tunnel();
         }
         if let Some((requests, end_stream, timeout_ms)) = shadows {
           self.start_shadows(requests, end_stream, timeout_ms);
@@ -2970,11 +3034,21 @@ impl Connection {
     let mut buf = Vec::new();
     let body_end = complete && trailers.is_none();
     let headers_end = body_end && !kept_frames;
+    let tunnel = tunnel_head(
+      &self.shared.routes,
+      Some(&selected),
+      h,
+      self.downstream.remote.zip(self.downstream.local),
+    );
+    stream.tunnel_connect = tunnel.is_some();
+    stream.tunnel = tunnel.is_some();
+    stream.tunnel_half_closed = false;
     encode_upstream_headers(
       &mut self.client,
       &*self.shared.env,
       h,
       headers_end,
+      tunnel.as_deref(),
       &mut buf,
     );
     let mut body_buf = Vec::new();
@@ -3214,13 +3288,44 @@ fn shadow_requests(routes: &RouteTable, stream: &ActiveStream) -> Vec<(String, H
     .collect()
 }
 
+/// The PROXY protocol header, possibly empty, that starts a TCP tunnel if the route ends the
+/// request at the proxy: a `CONNECT`, or a `POST` it allows, on a route with `connect_config`.
+fn tunnel_head(
+  routes: &RouteTable,
+  selected: Option<&Selected>,
+  h: &HeaderMap,
+  downstream: Option<(SocketAddr, SocketAddr)>,
+) -> Option<Vec<u8>> {
+  let c = routes.connect_config(selected?)?;
+  // Without UDP upstreams, a CONNECT-UDP goes to the upstream as an upgrade.
+  if h
+    .get(b"upgrade")
+    .is_some_and(|u| u.eq_ignore_ascii_case(b"connect-udp"))
+  {
+    return None;
+  }
+  let method = h.get(b":method");
+  if method != Some(b"CONNECT") && !(c.allow_post && method == Some(b"POST")) {
+    return None;
+  }
+  Some(match (c.proxy_protocol, downstream) {
+    (Some(version), Some((remote, local))) => crate::proxy_protocol::header(version, remote, local),
+    _ => Vec::new(),
+  })
+}
+
 fn encode_upstream_headers(
   client: &mut Http1Client,
   env: &dyn Environment,
   h: &HeaderMap,
   end_stream: bool,
+  tunnel: Option<&[u8]>,
   out: &mut Vec<u8>,
 ) {
+  if let Some(head) = tunnel {
+    client.encode_tunnel(head, out);
+    return;
+  }
   if upgrade::is_websocket(h) && !h.contains(b"sec-websocket-key") {
     client.set_websocket_nonce([env.random(), env.random()]);
   }
@@ -3945,6 +4050,7 @@ mod tests {
         Action::Upstream { id, bytes } => format!("UP{id}:{}", String::from_utf8_lossy(bytes)),
         Action::UpstreamRelease(id) => format!("RELEASE{id}"),
         Action::UpstreamClose(id) => format!("UPCLOSE{id}"),
+        Action::UpstreamHalfClose(id) => format!("UPEOF{id}"),
         Action::Downstream(b) => format!("DOWN:{}", String::from_utf8_lossy(b)),
         Action::Close { delayed: false } => "CLOSE".to_string(),
         Action::Close { delayed: true } => "CLOSE_DELAYED".to_string(),
@@ -7971,6 +8077,218 @@ mod tests {
       let (mut c, _) = connection_with_settings(Behavior::Pass, connect_routes(), settings);
       assert!(send(&mut c, CONNECT, 1)[0]
         .starts_with("UP1:CONNECT a.com:443 HTTP/1.1\r\nhost: a.com:443\r\n"));
+    }
+
+    /// Routes with a `connect_config`, from CONNECT requests and from any path.
+    fn tunneling(
+      upgrade_type: &str,
+      allow_post: bool,
+      proxy_protocol: Option<
+        envoy_types::pb::envoy::config::core::v3::proxy_protocol_config::Version,
+      >,
+    ) -> Connection {
+      use envoy_types::pb::envoy::config::core::v3::ProxyProtocolConfig;
+      use envoy_types::pb::envoy::config::route::v3::route_action::upgrade_config::ConnectConfig;
+      use envoy_types::pb::envoy::config::route::v3::route_action::UpgradeConfig;
+      let mut rc = connect_routes();
+      let mut any = rc.virtual_hosts[0].routes[0].clone();
+      any.r#match = route_to("backend").virtual_hosts[0].routes[0]
+        .r#match
+        .clone();
+      rc.virtual_hosts[0].routes.push(any);
+      for r in &mut rc.virtual_hosts[0].routes {
+        let Some(envoy_types::pb::envoy::config::route::v3::route::Action::Route(a)) =
+          r.action.as_mut()
+        else {
+          unreachable!()
+        };
+        a.upgrade_configs = vec![crate::with(|u: &mut UpgradeConfig| {
+          u.upgrade_type = upgrade_type.into();
+          u.connect_config = Some(crate::with(|c: &mut ConnectConfig| {
+            c.allow_post = allow_post;
+            c.proxy_protocol_config = proxy_protocol
+              .map(|v| crate::with(|p: &mut ProxyProtocolConfig| p.version = v as i32));
+          }));
+        })];
+      }
+      let (mut c, _) = connection_with_settings(Behavior::Pass, rc, connect_enabled());
+      c.set_downstream(DownstreamConnection {
+        remote: Some("10.0.0.1:1234".parse().unwrap()),
+        local: Some("10.0.0.2:80".parse().unwrap()),
+        ..DownstreamConnection::default()
+      });
+      c
+    }
+
+    #[test]
+    fn a_connect_config_ends_connect_at_the_proxy_and_tunnels_over_tcp() {
+      let mut c = tunneling("CONNECT", false, None);
+      let mut request = CONNECT.to_vec();
+      request.extend_from_slice(b"early");
+      let a = c.on_downstream_data(&request, false);
+      assert_eq!(text(&a), vec!["CONNECT1:backend"]);
+      assert_eq!(timers(&a), [], "no route timeout");
+      assert!(
+        matches!(&a[..], [Action::UpstreamConnect { options, .. }] if options.half_close),
+        "{a:?}"
+      );
+      assert_eq!(text(&c.on_upstream_pending(1)), Vec::<String>::new());
+      assert_eq!(
+        text(&c.on_upstream_ready(1)),
+        vec![
+          "UP1:early",
+          "DOWN:HTTP/1.1 200 OK\r\ndate: DATE\r\nserver: envoy\r\n\r\n"
+        ]
+      );
+      assert_eq!(
+        text(&c.on_downstream_data(b"ping", false)),
+        vec!["UP1:ping"]
+      );
+      assert_eq!(
+        text(&c.on_upstream_data(1, b"pong", false)),
+        vec!["DOWN:pong"]
+      );
+      assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE_DELAYED"]);
+
+      let mut c = tunneling("CONNECT", false, None);
+      send(&mut c, CONNECT, 1);
+      assert_eq!(
+        text(&c.on_upstream_data(1, b"bye", true)),
+        vec!["DOWN:bye", "UPCLOSE1", "CLOSE_DELAYED"]
+      );
+    }
+
+    #[test]
+    fn a_tcp_tunnel_starts_with_the_proxy_protocol_header() {
+      use envoy_types::pb::envoy::config::core::v3::proxy_protocol_config::Version;
+      let mut c = tunneling("CONNECT", false, Some(Version::V1));
+      assert_eq!(
+        send(&mut c, CONNECT, 1),
+        vec![
+          "UP1:PROXY TCP4 10.0.0.1 10.0.0.2 1234 80\r\n",
+          "DOWN:HTTP/1.1 200 OK\r\ndate: DATE\r\nserver: envoy\r\n\r\n"
+        ]
+      );
+      let mut c = tunneling("CONNECT", false, Some(Version::V2));
+      let a = send(&mut c, CONNECT, 1);
+      assert!(
+        a[0].starts_with("UP1:\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c"),
+        "{a:?}"
+      );
+    }
+
+    #[test]
+    fn posts_are_tunneled_only_when_allowed_and_end_by_half_closing() {
+      const CHUNKED_200: &str = "DOWN:HTTP/1.1 200 OK\r\ndate: DATE\r\nserver: \
+                                 envoy\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n";
+      let mut c = tunneling("CONNECT", true, None);
+      assert_eq!(
+        text(&c.on_downstream_data(
+          b"POST /p HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\nhel",
+          false
+        )),
+        vec!["CONNECT1:backend"]
+      );
+      c.on_upstream_pending(1);
+      assert_eq!(
+        text(&c.on_upstream_ready(1)),
+        vec!["UP1:hel", CHUNKED_200],
+        "a response before the whole request closes the connection"
+      );
+      assert_eq!(
+        text(&c.on_downstream_data(b"lo", false)),
+        vec!["UP1:lo", "UPEOF1"]
+      );
+      assert_eq!(
+        text(&c.on_upstream_data(1, b"olleh", true)),
+        vec!["DOWN:5\r\nolleh\r\n0\r\n\r\n", "UPCLOSE1", "CLOSE_DELAYED"]
+      );
+
+      let mut c = tunneling("CONNECT", true, None);
+      c.on_downstream_data(
+        b"POST /p HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nhi",
+        false,
+      );
+      c.on_upstream_pending(1);
+      assert_eq!(
+        text(&c.on_upstream_ready(1)),
+        vec![
+          "UP1:hi",
+          "UPEOF1",
+          "DOWN:HTTP/1.1 200 OK\r\nx-envoy-upstream-service-time: 5\r\ndate: DATE\r\nserver: \
+           envoy\r\ntransfer-encoding: chunked\r\n\r\n"
+        ]
+      );
+      assert_eq!(
+        text(&c.on_upstream_data(1, b"ih", true)),
+        vec!["DOWN:2\r\nih\r\n0\r\n\r\n", "UPCLOSE1"],
+        "the downstream connection stays"
+      );
+      assert_eq!(
+        text(&c.on_downstream_data(GET, false)),
+        vec!["CONNECT2:backend"]
+      );
+
+      let mut c = tunneling("CONNECT", true, None);
+      c.on_downstream_data(
+        b"POST /p HTTP/1.1\r\nhost: h\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      c.on_upstream_pending(1);
+      assert_eq!(text(&c.on_upstream_ready(1))[0], "UPEOF1");
+      let timing = &c.stream.as_ref().unwrap().chain.state().info.timing;
+      assert!(
+        timing.first_upstream_tx.is_some() && timing.last_upstream_tx.is_some(),
+        "a request without bytes is sent too"
+      );
+
+      let mut c = tunneling("CONNECT", false, None);
+      let a = c.on_downstream_data(
+        b"POST /p HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nhi",
+        false,
+      );
+      assert!(
+        matches!(&a[..], [Action::UpstreamConnect { options, .. }] if !options.half_close),
+        "{a:?}"
+      );
+      assert_eq!(
+        text(&c.on_upstream_ready(1)),
+        vec![
+          "UP1:POST /p HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\nx-forwarded-proto: \
+           http\r\nx-request-id: RID\r\nx-envoy-expected-rq-timeout-ms: 15000\r\n\r\nhi"
+        ]
+      );
+    }
+
+    #[test]
+    fn a_tcp_tunnel_that_cannot_connect_is_a_503() {
+      let mut c = tunneling("CONNECT", false, None);
+      c.on_downstream_data(CONNECT, false);
+      assert_eq!(
+        text(&c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "")),
+        vec![
+          "DOWN:HTTP/1.1 503 Service Unavailable\r\ncontent-length: 98\r\ncontent-type: \
+           text/plain\r\ndate: DATE\r\nserver: envoy\r\nconnection: close\r\n\r\nupstream connect \
+           error or disconnect/reset before headers. reset reason: remote connection failure",
+          "CLOSE_DELAYED"
+        ]
+      );
+    }
+
+    #[test]
+    fn a_connect_udp_config_tunnels_connect_but_not_connect_udp() {
+      let mut c = tunneling("CONNECT-UDP", false, None);
+      assert_eq!(
+        send(&mut c, CONNECT, 1),
+        vec!["DOWN:HTTP/1.1 200 OK\r\ndate: DATE\r\nserver: envoy\r\n\r\n"]
+      );
+      let mut c = tunneling("CONNECT-UDP", false, None);
+      let a = send(
+        &mut c,
+        b"GET /p HTTP/1.1\r\nhost: h\r\nconnection: upgrade\r\nupgrade: connect-udp\r\n\r\n",
+        1,
+      );
+      assert!(a[0].starts_with("UP1:GET /p HTTP/1.1\r\n"), "{a:?}");
     }
 
     #[test]

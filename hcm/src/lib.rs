@@ -36,6 +36,7 @@ pub mod local_reply;
 pub mod metadata;
 pub mod metrics;
 pub mod path;
+pub mod proxy_protocol;
 pub mod proxy_status;
 pub mod request_headers;
 pub mod response_flags;
@@ -314,6 +315,7 @@ impl HcmFilter {
             request_metadata_match: options.request_metadata_match,
             override_host_strict: options.override_host.as_ref().is_some_and(|(_, s)| *s),
             override_host: options.override_host.map(|(h, _)| h),
+            half_close: options.half_close,
           },
         ) {
           UpstreamConnectResult::Ready(e) => {
@@ -344,6 +346,12 @@ impl HcmFilter {
         Action::Upstream { id, bytes } => {
           if let Some(&(_, e)) = self.upstreams.iter().find(|(l, _)| *l == id) {
             envoy.upstream_write(e, &bytes, false);
+          }
+          vec![]
+        },
+        Action::UpstreamHalfClose(id) => {
+          if let Some(&(_, e)) = self.upstreams.iter().find(|(l, _)| *l == id) {
+            envoy.upstream_write(e, &[], true);
           }
           vec![]
         },

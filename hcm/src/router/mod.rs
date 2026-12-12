@@ -191,6 +191,15 @@ struct DirectResponse {
   format: Option<(Formatter, Option<Vec<u8>>)>,
 }
 
+/// A route's `connect_config`: a `CONNECT`, or a `POST` if allowed, ends at the proxy, which
+/// tunnels the rest to the upstream over TCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectConfig {
+  /// `proxy_protocol_config`: the PROXY protocol header the tunnel starts with.
+  pub proxy_protocol: Option<crate::proxy_protocol::Version>,
+  pub allow_post: bool,
+}
+
 struct Forward {
   clusters: Clusters,
   prefix_rewrite: Option<String>,
@@ -216,6 +225,7 @@ struct Forward {
   cluster_not_found_status: u32,
   /// `upgrade_configs`: lowercased upgrade types and whether they are enabled.
   upgrades: Vec<(String, bool)>,
+  connect: Option<ConnectConfig>,
   internal_redirect: Option<internal_redirect::InternalRedirectPolicy>,
   mirrors: Vec<mirror::MirrorPolicy>,
   hash_policy: Option<hash::HashPolicy>,
@@ -990,6 +1000,11 @@ impl RouteTable {
       .iter()
       .find(|(name, _)| name.as_bytes().eq_ignore_ascii_case(upgrade_type))
       .map(|(_, enabled)| *enabled)
+  }
+
+  /// The route's `connect_config`, if any.
+  pub fn connect_config(&self, s: &Selected) -> Option<ConnectConfig> {
+    self.forward(s)?.1.connect
   }
 
   /// The route's internal redirect policy, if it handles redirects.
@@ -2241,16 +2256,32 @@ impl Forward {
       Some(_) => return Err("this host rewrite is not supported yet".to_string()),
     };
     let mut upgrades: Vec<(String, bool)> = Vec::new();
+    let mut connect = None;
     for u in &ra.upgrade_configs {
       let name = u.upgrade_type.to_ascii_lowercase();
       if upgrades.iter().any(|(n, _)| *n == name) {
         return Err(format!("Duplicate upgrade {}", u.upgrade_type));
       }
-      if u.connect_config.is_some() && u.upgrade_type != "CONNECT" {
-        return Err(format!(
-          "Non-CONNECT upgrade type {} has ConnectConfig",
-          u.upgrade_type
-        ));
+      if let Some(c) = &u.connect_config {
+        // Either type's config serves both, as `connect_config_` does.
+        if name == "connect" || name == "connect-udp" {
+          use envoy_types::pb::envoy::config::core::v3::proxy_protocol_config::Version;
+          connect = Some(ConnectConfig {
+            proxy_protocol: c.proxy_protocol_config.as_ref().map(|p| {
+              if p.version == Version::V2 as i32 {
+                crate::proxy_protocol::Version::V2
+              } else {
+                crate::proxy_protocol::Version::V1
+              }
+            }),
+            allow_post: c.allow_post,
+          });
+        } else {
+          return Err(format!(
+            "Non-CONNECT upgrade type {} has ConnectConfig",
+            u.upgrade_type
+          ));
+        }
       }
       upgrades.push((name, u.enabled.as_ref().is_none_or(|v| v.value)));
     }
@@ -2289,6 +2320,7 @@ impl Forward {
         _ => 503,
       },
       upgrades,
+      connect,
       internal_redirect: internal_redirect::InternalRedirectPolicy::new(ra)?,
       mirrors: mirrors(&ra.request_mirror_policies)?,
       hash_policy: hash::HashPolicy::new(&ra.hash_policy)?,

@@ -103,6 +103,7 @@ impl Connection {
       &*self.shared.env,
       &headers,
       headers_only,
+      None,
       &mut bytes,
     );
     self.next_upstream_id += 1;

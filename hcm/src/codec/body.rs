@@ -59,6 +59,8 @@ pub struct BodyDecoder {
   error: Option<CodecError>,
   /// A raw body passes on the empty read Envoy's codec gets when the peer closes.
   dispatch_on_close: bool,
+  /// The last bytes carry the end of the body, as a TCP upstream's do.
+  end_with_data: bool,
 }
 
 impl BodyDecoder {
@@ -78,7 +80,17 @@ impl BodyDecoder {
         && crate::runtime::feature("envoy.reloadable_features.strict_chunk_parsing"),
       error: None,
       dispatch_on_close: false,
+      end_with_data: false,
     })
+  }
+
+  /// A TCP upstream's bytes, which end with the connection, as `TcpUpstream::onUpstreamData` hands
+  /// them over: the last ones with the end of stream.
+  pub fn tcp() -> Self {
+    Self {
+      end_with_data: true,
+      ..Self::new(Framing::UntilClose, false).unwrap()
+    }
   }
 
   /// The rest of an upgraded connection: every byte is body, and a close is premature.
@@ -89,6 +101,7 @@ impl BodyDecoder {
       strict_chunks: false,
       error: None,
       dispatch_on_close: true,
+      end_with_data: false,
     }
   }
 
@@ -249,6 +262,12 @@ impl BodyDecoder {
         }
         events.push(BodyEvent::Trailers(t));
       },
+      None if done && self.end_with_data && !data.is_empty() => {
+        events.push(BodyEvent::Data {
+          data,
+          end_stream: true,
+        });
+      },
       None => {
         if !data.is_empty() {
           events.push(BodyEvent::Data {
@@ -390,6 +409,26 @@ mod tests {
       vec![data(b"abc", false)]
     );
     assert_eq!(d.decode(&mut buf, true).unwrap(), vec![data(b"", true)]);
+  }
+
+  #[test]
+  fn tcp_bytes_end_with_the_last_of_them() {
+    let mut d = BodyDecoder::tcp();
+    let mut buf = b"abc".to_vec();
+    assert_eq!(
+      d.decode(&mut buf, false).unwrap(),
+      vec![data(b"abc", false)]
+    );
+    buf.extend_from_slice(b"de");
+    assert_eq!(d.decode(&mut buf, true).unwrap(), vec![data(b"de", true)]);
+    assert!(d.is_done());
+
+    let mut d = BodyDecoder::tcp();
+    assert_eq!(
+      d.decode(&mut Vec::new(), true).unwrap(),
+      vec![data(b"", true)],
+      "an end alone"
+    );
   }
 
   #[test]

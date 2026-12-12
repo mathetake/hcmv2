@@ -3618,6 +3618,66 @@ fn routes_enable_and_disable_upgrades() {
   );
 }
 
+#[test]
+fn connect_configs_of_either_connect_type_end_tunnels_at_the_proxy() {
+  use crate::proxy_protocol::Version;
+  use envoy_types::pb::envoy::config::core::v3::{proxy_protocol_config, ProxyProtocolConfig};
+  use envoy_types::pb::envoy::config::route::v3::route_action::upgrade_config::ConnectConfig as Pb;
+  use envoy_types::pb::envoy::config::route::v3::route_action::UpgradeConfig;
+  let table = |upgrade_type: &str, connect: Option<Pb>| {
+    RouteTable::new(&config(vec![vhost(
+      "vh",
+      &["*"],
+      vec![route(
+        prefix("/"),
+        forward(|a| {
+          a.upgrade_configs = vec![with(|u: &mut UpgradeConfig| {
+            u.upgrade_type = upgrade_type.into();
+            u.enabled = Some(with(|v: &mut BoolValue| v.value = false));
+            u.connect_config = connect;
+          })]
+        }),
+      )],
+    )]))
+    .unwrap()
+  };
+  let connect_config = |t: &RouteTable| t.connect_config(&t.route(&req("h", "/"), 0).unwrap());
+  let pb = |version: Option<proxy_protocol_config::Version>, allow_post: bool| {
+    Some(with(|c: &mut Pb| {
+      c.proxy_protocol_config =
+        version.map(|v| with(|p: &mut ProxyProtocolConfig| p.version = v as i32));
+      c.allow_post = allow_post;
+    }))
+  };
+  assert_eq!(connect_config(&table("CONNECT", None)), None);
+  assert_eq!(
+    connect_config(&table("connect", pb(None, false))),
+    Some(ConnectConfig {
+      proxy_protocol: None,
+      allow_post: false
+    }),
+    "even when the upgrade is disabled"
+  );
+  assert_eq!(
+    connect_config(&table(
+      "CONNECT-UDP",
+      pb(Some(proxy_protocol_config::Version::V1), true)
+    )),
+    Some(ConnectConfig {
+      proxy_protocol: Some(Version::V1),
+      allow_post: true
+    })
+  );
+  assert_eq!(
+    connect_config(&table(
+      "CONNECT",
+      pb(Some(proxy_protocol_config::Version::V2), false)
+    ))
+    .and_then(|c| c.proxy_protocol),
+    Some(Version::V2)
+  );
+}
+
 fn lb_struct(pairs: &[(&str, &str)]) -> Struct {
   with(|s: &mut Struct| {
     for (k, v) in pairs {

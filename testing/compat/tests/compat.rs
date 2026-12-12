@@ -2132,6 +2132,52 @@ fn upgrade_cases() -> Vec<Case> {
       )],
     ),
     (
+      "tunnel_echo",
+      vec![connect("echo.tunnel.example.com", "early"), raw("ping")],
+    ),
+    (
+      "tunnel_upstream_closes",
+      vec![connect("echo.tunnel.example.com", ""), raw("close")],
+    ),
+    (
+      "tunnel_proxy_protocol_v1",
+      vec![connect("echo.tunnel-v1.example.com", ""), raw("ping")],
+    ),
+    (
+      "tunnel_proxy_protocol_v2",
+      vec![connect("echo.tunnel-v2.example.com", "early"), raw("ping")],
+    ),
+    (
+      "tunnel_upstream_down",
+      vec![connect("down.tunnel-dead.example.com", "")],
+    ),
+    (
+      "tunnel_post_ends_by_half_closing",
+      vec![
+        Step::new(
+          b"POST / HTTP/1.1\r\nHost: tunnel-post.example.com\r\nContent-Length: 5\r\n\r\nhello",
+        ),
+        Step::new(b"GET /after HTTP/1.1\r\nHost: h\r\n\r\n"),
+      ],
+    ),
+    (
+      "tunnel_post_answered_before_its_body",
+      vec![
+        Step::new(
+          b"POST / HTTP/1.1\r\nHost: tunnel-post.example.com\r\nContent-Length: 10\r\n\r\nhello",
+        )
+        .responses(0)
+        .wait(Duration::from_millis(100)),
+        Step::new(b"world"),
+      ],
+    ),
+    (
+      "tunnel_post_without_a_body",
+      vec![Step::new(
+        b"POST / HTTP/1.1\r\nHost: tunnel-post.example.com\r\nContent-Length: 0\r\n\r\n",
+      )],
+    ),
+    (
       "websocket_echo",
       vec![websocket("/ws", ""), raw("ping"), raw("pong")],
     ),
@@ -2531,7 +2577,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     if !cases.iter().any(|(name, _)| selected(name)) {
       continue;
     }
-    let envoy = Envoy::start_with(&envoy_bin, &modules, backend.port, additions);
+    let envoy = Envoy::start_with(&envoy_bin, &modules, &backend, additions);
     let before = failures.len();
     for (name, steps) in cases {
       if !selected(name) {
@@ -3065,7 +3111,7 @@ fn hcm_v2_with_filters_needs_load_globally() {
     return;
   };
   let backend = Backend::start();
-  let Err(log) = Envoy::try_start(&envoy_bin, &module_dir(), backend.port, false) else {
+  let Err(log) = Envoy::try_start(&envoy_bin, &module_dir(), &backend, false) else {
     panic!("envoy started HCM v2 with a dynamic module filter without load_globally");
   };
   assert!(

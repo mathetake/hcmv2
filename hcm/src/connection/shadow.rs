@@ -45,6 +45,7 @@ impl Connection {
         &*self.shared.env,
         &headers,
         end_stream,
+        None,
         &mut bytes,
       );
       self.next_upstream_id += 1;

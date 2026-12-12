@@ -826,6 +826,22 @@ impl Http1Client {
     });
   }
 
+  /// Starts a TCP tunnel instead of a request, as Envoy's TCP upstream does: `head` (a PROXY
+  /// protocol header, if any) goes first, a 200 answers at once, and the rest is raw bytes both
+  /// ways until a side closes.
+  pub fn encode_tunnel(&mut self, head: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(head);
+    self.request_framing = Framing::UntilClose;
+    self.keep_alive = false;
+    let mut headers = HeaderMap::new();
+    headers.add(b":status", b"200");
+    self.pending.push_back(ClientEvent::Headers {
+      headers,
+      end_stream: false,
+    });
+    self.state = ClientState::Body(BodyDecoder::tcp());
+  }
+
   /// Encodes the head of the last request again, with changed headers but the same framing.
   pub fn reencode_request_head(&self, headers: &HeaderMap, out: &mut Vec<u8>) {
     let sent = self.sent.back();

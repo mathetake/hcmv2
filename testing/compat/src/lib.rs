@@ -56,8 +56,13 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 ///   `chunked` 200 with `transfer-encoding: chunked`, `close` 200 then `bye` and a close, and
 ///   otherwise 200. A tunnel then echoes like an upgrade.
 /// - anything else: 200 with `x-backend: 1` and body `ok`.
+///
+/// Its `tcp_port` is a raw TCP upstream: it logs a PROXY protocol header with the ports masked,
+/// then logs every read and echoes it back after `echo:`. It closes after a read of `close`, and
+/// 50ms after the end of the peer's stream, so that Envoy reads the close apart from any echo.
 pub struct Backend {
   pub port: u16,
+  pub tcp_port: u16,
   requests: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -73,7 +78,20 @@ impl Backend {
         std::thread::spawn(move || serve(conn, &log));
       }
     });
-    Self { port, requests }
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = tcp.local_addr().unwrap().port();
+    let log = requests.clone();
+    std::thread::spawn(move || {
+      for conn in tcp.incoming().flatten() {
+        let log = log.clone();
+        std::thread::spawn(move || serve_tcp(conn, &log));
+      }
+    });
+    Self {
+      port,
+      tcp_port,
+      requests,
+    }
   }
 
   pub fn take_requests(&self) -> Vec<Vec<u8>> {
@@ -412,6 +430,95 @@ fn echo(mut conn: TcpStream, mut buf: Vec<u8>, log: &Mutex<Vec<Vec<u8>>>) {
   }
 }
 
+/// The raw TCP upstream of [`Backend`].
+fn serve_tcp(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
+  let mut buf = Vec::new();
+  let mut first = true;
+  loop {
+    if fill(&mut conn, &mut buf).is_none() {
+      std::thread::sleep(Duration::from_millis(50));
+      return;
+    }
+    if first {
+      let Some((entry, len)) = proxy_header(&buf) else {
+        continue;
+      };
+      first = false;
+      if let Some(entry) = entry {
+        log.lock().unwrap().push(entry.into_bytes());
+      }
+      buf.drain(.. len);
+      if buf.is_empty() {
+        continue;
+      }
+    }
+    let mut entry = b"tcp: ".to_vec();
+    entry.extend_from_slice(&buf);
+    log.lock().unwrap().push(entry);
+    if buf == b"close" {
+      return;
+    }
+    let mut echo = b"echo:".to_vec();
+    echo.append(&mut buf);
+    if conn.write_all(&echo).is_err() {
+      return;
+    }
+  }
+}
+
+/// A PROXY protocol header at the start of `buf`, rendered with its ports masked, and its length;
+/// `None` until there are enough bytes to tell.
+fn proxy_header(buf: &[u8]) -> Option<(Option<String>, usize)> {
+  const V2: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
+  if buf.starts_with(b"PROXY ") {
+    let end = buf.windows(2).position(|w| w == b"\r\n")?;
+    let line = String::from_utf8_lossy(&buf[.. end]);
+    let mut fields: Vec<&str> = line.split(' ').collect();
+    for port in fields.iter_mut().skip(4) {
+      *port = "*";
+    }
+    return Some((Some(format!("proxy: {}", fields.join(" "))), end + 2));
+  }
+  if buf.starts_with(V2) {
+    if buf.len() < 16 {
+      return None;
+    }
+    let len = 16 + u16::from_be_bytes([buf[14], buf[15]]) as usize;
+    if buf.len() < len {
+      return None;
+    }
+    let body = &buf[16 .. len];
+    let addresses = match buf[13] {
+      0x11 if body.len() >= 12 => format!(
+        "{} {}",
+        std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&body[.. 4]).unwrap()),
+        std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&body[4 .. 8]).unwrap())
+      ),
+      0x21 if body.len() >= 36 => format!(
+        "{} {}",
+        std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&body[.. 16]).unwrap()),
+        std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&body[16 .. 32]).unwrap())
+      ),
+      _ => String::new(),
+    };
+    return Some((
+      Some(format!(
+        "proxy v2: command {:#04x} family {:#04x} length {} {addresses} * *",
+        buf[12],
+        buf[13],
+        len - 16
+      )),
+      len,
+    ));
+  }
+  if V2.starts_with(&buf[.. buf.len().min(V2.len())])
+    || b"PROXY ".starts_with(&buf[.. buf.len().min(6)])
+  {
+    return None;
+  }
+  Some((None, 0))
+}
+
 /// The value of the first header `name` in a raw request head.
 fn header_value(raw: &[u8], name: &str) -> Option<String> {
   let head = &raw[.. raw.windows(4).position(|w| w == b"\r\n\r\n")?];
@@ -528,18 +635,18 @@ fn free_port() -> u16 {
 
 impl Envoy {
   /// Starts `envoy_bin` with modules from `module_dir` and waits until it is ready.
-  pub fn start(envoy_bin: &Path, module_dir: &Path, backend_port: u16) -> Self {
-    Self::start_with(envoy_bin, module_dir, backend_port, Additions::default())
+  pub fn start(envoy_bin: &Path, module_dir: &Path, backend: &Backend) -> Self {
+    Self::start_with(envoy_bin, module_dir, backend, Additions::default())
   }
 
   /// Like `start`, with `additions` to both HCMs' configuration.
   pub fn start_with(
     envoy_bin: &Path,
     module_dir: &Path,
-    backend_port: u16,
+    backend: &Backend,
     additions: Additions,
   ) -> Self {
-    Self::try_start_with(envoy_bin, module_dir, backend_port, true, additions)
+    Self::try_start_with(envoy_bin, module_dir, backend, true, additions)
       .unwrap_or_else(|e| panic!("{e}"))
   }
 
@@ -548,13 +655,13 @@ impl Envoy {
   pub fn try_start(
     envoy_bin: &Path,
     module_dir: &Path,
-    backend_port: u16,
+    backend: &Backend,
     load_globally: bool,
   ) -> Result<Self, String> {
     Self::try_start_with(
       envoy_bin,
       module_dir,
-      backend_port,
+      backend,
       load_globally,
       Additions::default(),
     )
@@ -563,7 +670,7 @@ impl Envoy {
   fn try_start_with(
     envoy_bin: &Path,
     module_dir: &Path,
-    backend_port: u16,
+    backend: &Backend,
     load_globally: bool,
     additions: Additions,
   ) -> Result<Self, String> {
@@ -581,7 +688,7 @@ impl Envoy {
       v1_port,
       v2_port,
       admin_port,
-      backend_port,
+      backend,
       load_globally,
       additions,
     );
@@ -1533,6 +1640,39 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route: {cluster: backend, upgrade_configs: [{upgrade_type: CONNECT}]}
     - match: {prefix: ""}
       route: {cluster: backend, upgrade_configs: [{upgrade_type: CONNECT}]}
+  - name: tunnel
+    domains: ["*.tunnel.example.com:443"]
+    routes:
+    - match: {connect_matcher: {}}
+      route: {cluster: tcp_echo, upgrade_configs: [{upgrade_type: CONNECT, connect_config: {}}]}
+  - name: tunnel-proxy-v1
+    domains: ["*.tunnel-v1.example.com:443"]
+    routes:
+    - match: {connect_matcher: {}}
+      route:
+        cluster: tcp_echo
+        upgrade_configs:
+        - {upgrade_type: CONNECT, connect_config: {proxy_protocol_config: {version: V1}}}
+  - name: tunnel-proxy-v2
+    domains: ["*.tunnel-v2.example.com:443"]
+    routes:
+    - match: {connect_matcher: {}}
+      route:
+        cluster: tcp_echo
+        upgrade_configs:
+        - {upgrade_type: CONNECT, connect_config: {proxy_protocol_config: {version: V2}}}
+  - name: tunnel-dead
+    domains: ["*.tunnel-dead.example.com:443"]
+    routes:
+    - match: {connect_matcher: {}}
+      route: {cluster: dead, upgrade_configs: [{upgrade_type: CONNECT, connect_config: {}}]}
+  - name: tunnel-post
+    domains: ["tunnel-post.example.com"]
+    routes:
+    - match: {prefix: "/"}
+      route:
+        cluster: tcp_echo
+        upgrade_configs: [{upgrade_type: CONNECT, connect_config: {allow_post: true}}]
   - name: runtime
     domains: ["runtime.example.com"]
     routes:
@@ -1830,10 +1970,11 @@ fn config_yaml(
   v1: u16,
   v2: u16,
   admin: u16,
-  backend: u16,
+  backend: &Backend,
   load_globally: bool,
   additions: Additions,
 ) -> String {
+  let (backend, tcp) = (backend.port, backend.tcp_port);
   let v1_hcm = hcm_yaml(
     10,
     "v1",
@@ -1978,6 +2119,14 @@ static_resources:
   - name: empty
     type: STATIC
     load_assignment: {{cluster_name: empty}}
+  - name: tcp_echo
+    type: STATIC
+    load_assignment:
+      cluster_name: tcp_echo
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {tcp}}}}}
   - name: fresh
     type: STATIC
     typed_extension_protocol_options:
