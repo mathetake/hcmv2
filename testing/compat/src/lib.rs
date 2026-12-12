@@ -848,12 +848,15 @@ pub struct Additions<'a> {
   /// More `upgrade_configs` entries, each a YAML block sequence item. `RECORDER_MODULE` and
   /// `TRACE_PATH` in them are the listener's recorder module and trace file.
   pub upgrades: &'a str,
+  /// Whether both HCMs take the route configuration over RDS, from a file, instead of inline.
+  pub rds: bool,
 }
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
 /// a request took.
 const ROUTE_CONFIG: &str = r#"route_config:
   validate_clusters: false
+  internal_only_headers: [X-Internal-Only]
   cluster_specifier_plugins:
   - extension:
       name: by-header
@@ -1888,13 +1891,30 @@ fn hcm_yaml(
   access_log: &str,
   additions: Additions,
 ) -> String {
-  let route_config = ROUTE_CONFIG.replace("RECORDER_MODULE", recorder);
+  let mut route_config = ROUTE_CONFIG.replace("RECORDER_MODULE", recorder);
   let Additions {
     common,
     hcm,
     upgrades,
+    rds,
     ..
   } = additions;
+  if rds {
+    let path = format!("{access_log}.rds.yaml");
+    let body = route_config.strip_prefix("route_config:\n").unwrap();
+    std::fs::write(
+      &path,
+      format!(
+        "version_info: \"1\"\nresources:\n- \"@type\": \
+         type.googleapis.com/envoy.config.route.v3.RouteConfiguration\n  name: routes\n{body}\n"
+      ),
+    )
+    .unwrap();
+    route_config = format!(
+      "rds:\n  route_config_name: routes\n  config_source: {{path_config_source: {{path: \
+       {path:?}}}, resource_api_version: V3}}"
+    );
+  }
   let upgrades = upgrades
     .replace("RECORDER_MODULE", recorder)
     .replace("TRACE_PATH", &format!("{trace:?}"));
@@ -2067,8 +2087,15 @@ fn config_yaml(
     &dir.join("v2.access").display().to_string(),
     additions,
   );
+  // A subscription needs the node's ID and cluster.
+  let node = if additions.rds {
+    "node: {id: compat, cluster: compat}"
+  } else {
+    ""
+  };
   format!(
     r#"
+{node}
 admin:
   address: {{socket_address: {{address: 127.0.0.1, port_value: {admin}}}}}
 static_resources:

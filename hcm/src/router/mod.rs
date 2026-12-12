@@ -67,6 +67,7 @@ use regex::Regex;
 pub use retry::{ResetReason, RetryHostSelection, RetryPolicy, RetryState, RetryStatus};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
 
 /// The route timeout when a route sets none.
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -90,6 +91,25 @@ pub struct RouteTable {
   max_stream_durations: bool,
   filter_configs: PerFilterConfigs,
   mirrors: Vec<mirror::MirrorPolicy>,
+  /// `internal_only_headers`, lowercased.
+  internal_only_headers: Vec<Vec<u8>>,
+}
+
+/// The route table, which RDS updates replace; a stream keeps the table it started with.
+pub struct Routes(RwLock<Arc<RouteTable>>);
+
+impl Routes {
+  pub fn new(table: RouteTable) -> Self {
+    Self(RwLock::new(Arc::new(table)))
+  }
+
+  pub fn snapshot(&self) -> Arc<RouteTable> {
+    self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+  }
+
+  pub fn replace(&self, table: RouteTable) {
+    *self.0.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(table);
+  }
 }
 
 struct VirtualHost {
@@ -625,6 +645,11 @@ impl RouteTable {
       max_stream_durations: false,
       filter_configs: PerFilterConfigs::new(&rc.typed_per_filter_config, new_config)?,
       mirrors: mirrors(&rc.request_mirror_policies)?,
+      internal_only_headers: rc
+        .internal_only_headers
+        .iter()
+        .map(|h| h.to_ascii_lowercase().into_bytes())
+        .collect(),
     };
     let max_body = rc
       .max_direct_response_body_size_bytes
@@ -929,6 +954,11 @@ impl RouteTable {
   /// The route's `idle_timeout`, which takes the place of the stream idle timeout.
   pub fn stream_idle_timeout(&self, s: &Selected) -> Option<u64> {
     self.forward(s).and_then(|(_, f)| f.idle_timeout_ms)
+  }
+
+  /// The headers that only internal requests may carry.
+  pub fn internal_only_headers(&self) -> &[Vec<u8>] {
+    &self.internal_only_headers
   }
 
   /// Whether any route has a `max_stream_duration`.

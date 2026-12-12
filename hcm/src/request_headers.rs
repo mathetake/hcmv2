@@ -238,8 +238,6 @@ pub struct HeaderSettings {
   pub always_set_request_id_in_response: bool,
   pub forward_client_cert: ForwardClientCert,
   pub client_cert_details: ClientCertDetails,
-  /// The route configuration's `internal_only_headers`, lowercased.
-  pub internal_only_headers: Vec<Vec<u8>>,
 }
 
 impl Default for HeaderSettings {
@@ -258,7 +256,6 @@ impl Default for HeaderSettings {
       always_set_request_id_in_response: false,
       forward_client_cert: ForwardClientCert::Sanitize,
       client_cert_details: ClientCertDetails::default(),
-      internal_only_headers: Vec::new(),
     }
   }
 }
@@ -282,6 +279,7 @@ pub fn mutate_request_headers(
   h: &mut HeaderMap,
   conn: &DownstreamConnection,
   settings: &HeaderSettings,
+  internal_only_headers: &[Vec<u8>],
   request_id: impl FnOnce() -> String,
 ) -> Result<RequestOrigin, u32> {
   let upgrade = upgrade::is_upgrade(h);
@@ -391,7 +389,7 @@ pub fn mutate_request_headers(
   if internal {
     h.set_in_place(b"x-envoy-internal", b"true");
   } else {
-    clean_internal_headers(h, edge, &settings.internal_only_headers);
+    clean_internal_headers(h, edge, internal_only_headers);
   }
 
   if !settings.via.is_empty() {
@@ -805,7 +803,7 @@ mod tests {
     conn: &DownstreamConnection,
     settings: &HeaderSettings,
   ) -> RequestOrigin {
-    mutate_request_headers(h, conn, settings, || "generated".to_string()).unwrap()
+    mutate_request_headers(h, conn, settings, &[], || "generated".to_string()).unwrap()
   }
 
   fn internal() -> Option<InternalAddresses> {
@@ -857,11 +855,14 @@ mod tests {
       ("x-secret", "s"),
       ("x-request-id", "given"),
     ]);
-    let settings = HeaderSettings {
-      internal_only_headers: vec![b"x-secret".to_vec()],
-      ..Default::default()
-    };
-    let origin = run(&mut h, &conn("10.1.1.1:5"), &settings);
+    let origin = mutate_request_headers(
+      &mut h,
+      &conn("10.1.1.1:5"),
+      &HeaderSettings::default(),
+      &[b"x-secret".to_vec()],
+      || "generated".to_string(),
+    )
+    .unwrap();
     assert_eq!(
       origin,
       RequestOrigin {
@@ -1049,7 +1050,7 @@ mod tests {
       if let Some(v) = value {
         h.add(b"x-real-ip", v.as_bytes());
       }
-      let r = mutate_request_headers(&mut h, &conn("1.2.3.4:5"), &settings, || {
+      let r = mutate_request_headers(&mut h, &conn("1.2.3.4:5"), &settings, &[], || {
         "generated".to_string()
       });
       assert_eq!(r, Err(401), "{value:?}");
@@ -1087,7 +1088,7 @@ mod tests {
 
     let rejecting = detecting(vec![trusted_cidrs(false), custom_header(false, Some(403))]);
     let mut h = headers(&[("x-forwarded-for", "1.1.1.1")]);
-    let r = mutate_request_headers(&mut h, &conn("8.8.8.8:5"), &rejecting, String::new);
+    let r = mutate_request_headers(&mut h, &conn("8.8.8.8:5"), &rejecting, &[], String::new);
     assert_eq!(r, Err(403));
     assert_eq!(h.get(b"x-forwarded-for"), Some(&b"1.1.1.1,8.8.8.8"[..]));
   }

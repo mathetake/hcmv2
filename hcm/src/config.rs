@@ -54,12 +54,22 @@ use std::time::Duration;
 pub const ROUTER_TYPE_URL: &str =
   "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router";
 
+/// `rds`: the route configuration that a config source serves.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rds {
+  /// The serialized `config_source`.
+  pub config_source: Vec<u8>,
+  pub route_config_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
   pub stat_prefix: String,
   /// The `server` response header.
   pub server_name: String,
+  /// The static `route_config`, or empty under `rds`.
   pub route_config: RouteConfiguration,
+  pub rds: Option<Rds>,
   /// The HTTP filters before the router, which HCM v2 itself stands for.
   pub http_filters: Vec<HttpFilter>,
   pub router: RouterSettings,
@@ -216,9 +226,18 @@ impl Config {
         ))
       },
     }
-    let route_config = match &hcm.route_specifier {
-      Some(RouteSpecifier::RouteConfig(rc)) => rc.clone(),
-      Some(RouteSpecifier::Rds(_)) => return Err("rds is not supported yet".to_string()),
+    let (route_config, rds) = match &hcm.route_specifier {
+      Some(RouteSpecifier::RouteConfig(rc)) => (rc.clone(), None),
+      Some(RouteSpecifier::Rds(rds)) => {
+        let Some(source) = &rds.config_source else {
+          return Err("rds: config_source is required".to_string());
+        };
+        let rds = Rds {
+          config_source: source.encode_to_vec(),
+          route_config_name: rds.route_config_name.clone(),
+        };
+        (RouteConfiguration::default(), Some(rds))
+      },
       Some(RouteSpecifier::ScopedRoutes(_)) => {
         return Err("scoped_routes is not supported yet".to_string())
       },
@@ -233,7 +252,7 @@ impl Config {
       .map(|(t, filters, _)| (t, filters))
       .collect();
     let common = hcm.common_http_protocol_options.unwrap_or_default();
-    let headers = header_settings(&hcm, &route_config)?;
+    let headers = header_settings(&hcm)?;
     if let Some(c) = &hcm.local_reply_config {
       crate::local_reply::LocalReplyConfig::new(c)
         .map_err(|e| format!("local_reply_config: {e}"))?;
@@ -257,6 +276,7 @@ impl Config {
       server_name,
       ignored_route_fields: router::ignored_fields(&route_config),
       route_config,
+      rds,
       http_filters,
       router: RouterSettings {
         suppress_envoy_headers: router.suppress_envoy_headers,
@@ -392,10 +412,7 @@ fn path_settings(hcm: &HttpConnectionManager) -> Result<PathSettings, String> {
   })
 }
 
-fn header_settings(
-  hcm: &HttpConnectionManager,
-  route_config: &RouteConfiguration,
-) -> Result<HeaderSettings, String> {
+fn header_settings(hcm: &HttpConnectionManager) -> Result<HeaderSettings, String> {
   let internal_addresses = match &hcm.internal_address_config {
     None => None,
     Some(c) => Some(InternalAddresses {
@@ -448,11 +465,6 @@ fn header_settings(
       _ => ForwardClientCert::Sanitize,
     },
     client_cert_details: client_cert_details(hcm),
-    internal_only_headers: route_config
-      .internal_only_headers
-      .iter()
-      .map(|h| h.to_ascii_lowercase().into_bytes())
-      .collect(),
   })
 }
 
@@ -1094,6 +1106,33 @@ mod tests {
 
   fn parse(hcm: &HttpConnectionManager) -> Result<Config, String> {
     Config::parse(&hcm.encode_to_vec())
+  }
+
+  #[test]
+  fn rds() {
+    use envoy_types::pb::envoy::config::core::v3::config_source::ConfigSourceSpecifier;
+    use envoy_types::pb::envoy::config::core::v3::ConfigSource;
+    use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::Rds;
+    let source = with(|s: &mut ConfigSource| {
+      s.config_source_specifier = Some(ConfigSourceSpecifier::Ads(Default::default()));
+    });
+    let mut hcm = base();
+    hcm.route_specifier = Some(RouteSpecifier::Rds(with(|r: &mut Rds| {
+      r.config_source = Some(source.clone());
+      r.route_config_name = "routes".to_string();
+    })));
+    let c = parse(&hcm).unwrap();
+    assert_eq!(
+      c.rds,
+      Some(super::Rds {
+        config_source: source.encode_to_vec(),
+        route_config_name: "routes".to_string(),
+      })
+    );
+    assert_eq!(c.route_config, RouteConfiguration::default());
+    assert!(c.ignored_route_fields.is_empty());
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    assert_eq!(parse(&base()).unwrap().rds, None);
   }
 
   fn u32_value(value: u32) -> Option<UInt32Value> {
@@ -1854,9 +1893,6 @@ mod tests {
     hcm.always_set_request_id_in_response = true;
     hcm.forward_client_cert_details = ForwardClientCertDetails::AlwaysForwardOnly as i32;
     hcm.server_header_transformation = ServerHeaderTransformation::PassThrough as i32;
-    if let Some(RouteSpecifier::RouteConfig(rc)) = &mut hcm.route_specifier {
-      rc.internal_only_headers = vec!["X-Secret".to_string()];
-    }
     let c = parse(&hcm).unwrap();
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
     assert_eq!(c.server_header, ServerHeader::PassThrough);
@@ -1878,7 +1914,6 @@ mod tests {
         always_set_request_id_in_response: true,
         forward_client_cert: ForwardClientCert::AlwaysForwardOnly,
         client_cert_details: ClientCertDetails::default(),
-        internal_only_headers: vec![b"x-secret".to_vec()],
       }
     );
     assert_eq!(parse(&base()).unwrap().headers, HeaderSettings::default());
@@ -1977,9 +2012,9 @@ mod tests {
     );
     assert!(err(&|h| h.codec_type = CodecType::Http2 as i32)
       .contains("codec_type HTTP2 is not supported yet"));
-    assert!(
-      err(&|h| h.route_specifier = Some(RouteSpecifier::Rds(Default::default())))
-        .contains("rds is not supported yet")
+    assert_eq!(
+      err(&|h| h.route_specifier = Some(RouteSpecifier::Rds(Default::default()))),
+      "rds: config_source is required"
     );
     assert!(
       err(&|h| h.http_filters = vec![filter("a", "type.googleapis.com/a.A")])

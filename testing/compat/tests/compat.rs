@@ -86,6 +86,13 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     ),
     ("vhost_case", vec![req("/", "Host: OTHER.Example.com\r\n")]),
     (
+      "internal_only_headers",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-internal-only: s\r\nx-kept: k\r\n",
+      )],
+    ),
+    (
       "vhost_suffix_wildcard",
       vec![req("/", "Host: a.b.wild.example.com\r\n")],
     ),
@@ -2563,6 +2570,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(ip_detection_cases())
     .chain(runtime_setting_cases())
     .chain(mtls_cases())
+    .chain(rds_cases())
   {
     // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
     // prefixes.
@@ -2586,7 +2594,8 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
       }
       let mut v1 = observe(&envoy, &backend, Hcm::V1, &steps);
       let mut v2 = observe(&envoy, &backend, Hcm::V2, &steps);
-      if name.starts_with("ip_detection_append") {
+      let kind = name.strip_prefix("rds_").unwrap_or(name);
+      if kind.starts_with("ip_detection_append") {
         // The HCM appends the node's address for a loopback peer, where HCM v2 appends the
         // listener's.
         for v in [&mut v1, &mut v2] {
@@ -2600,13 +2609,13 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
       }
       if ["mirror", "callout", "stream"]
         .iter()
-        .any(|p| name.starts_with(p))
+        .any(|p| kind.starts_with(p))
       {
         for v in [&mut v1, &mut v2] {
           // A mirror request and the request it mirrors race to the backend. The HCM appends the
           // node's address to the `x-forwarded-for` of mirrors, callouts and streams, where HCM v2
           // appends the listener's.
-          if name.starts_with("mirror") {
+          if kind.starts_with("mirror") {
             v.upstream.sort();
           }
           for r in v
@@ -2855,6 +2864,35 @@ const UPGRADE_FILTERS: &str = r#"- upgrade_type: chained
       strict_check_headers: [x-envoy-retry-on, x-envoy-max-retries]"#;
 
 /// Requests over mutual TLS, which `x-forwarded-client-cert` can describe.
+/// Cases of `cases` under the same route configuration from RDS.
+fn rds_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const NAMES: &[&str] = &[
+    "vhost_exact",
+    "vhost_case",
+    "internal_only_headers",
+    "direct_response",
+    "redirect_host_and_path",
+    "prefix_rewrite",
+    "query_match",
+    "retry_5xx",
+    "weighted_clusters",
+    "mirror",
+    "internal_redirect",
+    "per_route_config_from_the_route",
+  ];
+  let cases: Vec<Case> = cases()
+    .into_iter()
+    .filter(|(name, _)| NAMES.contains(name))
+    .map(|(name, steps)| (&*format!("rds_{name}").leak(), steps))
+    .collect();
+  assert_eq!(cases.len(), NAMES.len());
+  let rds = Additions {
+    rds: true,
+    ..Additions::default()
+  };
+  vec![(rds, cases)]
+}
+
 fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let mtls = |hcm| Additions {
     mtls: true,

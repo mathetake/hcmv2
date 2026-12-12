@@ -3893,3 +3893,31 @@ fn virtual_cluster_errors() {
   })));
   assert!(!err(virtual_cluster("vc", &[(":path", bad_regex)])).is_empty());
 }
+
+#[test]
+fn internal_only_headers_are_lowercased() {
+  let rc = with(|rc: &mut RouteConfiguration| {
+    rc.internal_only_headers = vec!["X-Secret".to_string(), "x-other".to_string()];
+  });
+  let t = RouteTable::new(&rc).unwrap();
+  assert_eq!(
+    t.internal_only_headers(),
+    &[b"x-secret".to_vec(), b"x-other".to_vec()]
+  );
+  assert!(table(Vec::new()).internal_only_headers().is_empty());
+}
+
+#[test]
+fn snapshots_outlive_replaced_tables() {
+  let routes = Routes::new(one_route(route(prefix("/"), to("old"))));
+  let before = routes.snapshot();
+  routes.replace(one_route(route(prefix("/"), to("new"))));
+  let after = routes.snapshot();
+  let cluster = |t: &RouteTable| match decide(t, &mut req("h", "/")) {
+    Decision::Forward { cluster, .. } => cluster,
+    _ => panic!("not forwarded"),
+  };
+  assert_eq!(cluster(&before), "old");
+  assert_eq!(cluster(&after), "new");
+  assert!(!Arc::ptr_eq(&before, &after));
+}

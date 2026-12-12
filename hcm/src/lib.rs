@@ -88,6 +88,19 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
   };
   match config_env::scoped(&mut env, || HcmConfig::new(config)) {
     Ok(mut c) => {
+      if let Some((rds, stat_prefix)) = c.rds.take() {
+        if !env.config.subscribe_route_configuration(
+          &rds.config_source,
+          &rds.route_config_name,
+          &stat_prefix,
+        ) {
+          envoy_log_error!(
+            "hcm_v2 cannot subscribe to the route configuration '{}'",
+            rds.route_config_name
+          );
+          return None;
+        }
+      }
       let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || scheduler.commit(RUNTIME_EVENT));
       runtime::on_stale(&wake);
       c.runtime_wake = Some(wake);
@@ -111,6 +124,8 @@ struct HcmConfig {
   events: Option<Arc<config_env::ConfigEvents>>,
   /// Asks for the runtime refresh that worker threads need while the configuration lives.
   runtime_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+  /// The RDS subscription to make, and the stat prefix of its stats.
+  rds: Option<(config::Rds, String)>,
 }
 
 impl HcmConfig {
@@ -174,7 +189,7 @@ impl HcmConfig {
             &config.early_header_mutations,
           )?,
         },
-        routes: Arc::new(
+        routes: router::Routes::new(
           router::RouteTable::new(&config.route_config)
             .map_err(|e| format!("route_config: {e}"))?,
         ),
@@ -185,8 +200,45 @@ impl HcmConfig {
       delayed_close_timeout: config.delayed_close_timeout,
       events: config_env::events(),
       runtime_wake: None,
+      rds: config
+        .rds
+        .map(|rds| (rds, format!("http.{}.", config.stat_prefix))),
     })
   }
+}
+
+impl HcmConfig {
+  /// `RdsRouteConfigSubscription::onConfigUpdate`: streams that start afterwards route with the
+  /// new configuration.
+  fn update_routes(&self, name: &str, route_configuration: &[u8], version: &str) -> bool {
+    match route_table(route_configuration) {
+      Ok(table) => {
+        envoy_log_debug!("hcm_v2 loads route configuration '{name}' version '{version}'");
+        self.shared.routes.replace(table);
+        true
+      },
+      Err(e) => {
+        envoy_log_warn!("hcm_v2 rejects route configuration '{name}' version '{version}': {e}");
+        false
+      },
+    }
+  }
+}
+
+/// The route table of a serialized `RouteConfiguration` from RDS.
+fn route_table(bytes: &[u8]) -> Result<router::RouteTable, String> {
+  use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
+  use prost::Message;
+  let rc = RouteConfiguration::decode(bytes).map_err(|e| e.to_string())?;
+  let table = router::RouteTable::new(&rc)?;
+  let ignored = router::ignored_fields(&rc);
+  if !ignored.is_empty() {
+    envoy_log_warn!(
+      "hcm_v2 ignores these route configuration fields, which it does not support yet: {}",
+      ignored.join(", ")
+    );
+  }
+  Ok(table)
 }
 
 /// The factories of `list`, without the optional filters of unknown types.
@@ -224,6 +276,10 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
           | request_headers::ForwardClientCert::SanitizeSet
       ),
     })
+  }
+
+  fn on_route_configuration(&self, name: &str, route_configuration: &[u8], version: &str) -> bool {
+    self.update_routes(name, route_configuration, version)
   }
 
   fn on_config_scheduled(&self, event_id: u64) {
@@ -822,6 +878,43 @@ mod tests {
     ]))
     .unwrap();
     assert!(c.shared.filters.is_empty());
+  }
+
+  #[test]
+  fn route_configuration_updates() {
+    use envoy_types::pb::envoy::config::core::v3::ConfigSource;
+    use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::Rds;
+    let mut config = HttpConnectionManager::decode(&hcm(vec![])[..]).unwrap();
+    config.stat_prefix = "ingress".to_string();
+    config.route_specifier = Some(RouteSpecifier::Rds(with(|r: &mut Rds| {
+      r.config_source = Some(ConfigSource::default());
+      r.route_config_name = "routes".to_string();
+    })));
+    let c = HcmConfig::new(&config.encode_to_vec()).unwrap();
+    let (rds, stat_prefix) = c.rds.clone().unwrap();
+    assert_eq!(rds.route_config_name, "routes");
+    assert_eq!(stat_prefix, "http.ingress.");
+    let empty = c.shared.routes.snapshot();
+    assert!(empty.internal_only_headers().is_empty());
+
+    assert!(!c.update_routes("routes", b"\xff", "1"));
+    let duplicate = with(|vh: &mut VirtualHost| vh.domains = vec!["d".to_string()]);
+    let invalid = with(|rc: &mut RouteConfiguration| {
+      rc.virtual_hosts = vec![duplicate.clone(), duplicate];
+    });
+    assert!(!c.update_routes("routes", &invalid.encode_to_vec(), "2"));
+    assert!(Arc::ptr_eq(&empty, &c.shared.routes.snapshot()));
+
+    let valid = with(|rc: &mut RouteConfiguration| {
+      rc.internal_only_headers = vec!["X-New".to_string()];
+      rc.route_specifiers = vec![Default::default()];
+    });
+    assert!(c.update_routes("routes", &valid.encode_to_vec(), "3"));
+    assert_eq!(
+      c.shared.routes.snapshot().internal_only_headers(),
+      &[b"x-new".to_vec()]
+    );
+    assert!(empty.internal_only_headers().is_empty());
   }
 
   #[test]

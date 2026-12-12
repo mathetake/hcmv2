@@ -34,6 +34,7 @@ use crate::router::{
   RetryStatus,
   RouteTable,
   RouterSettings,
+  Routes,
   Selected,
   StreamDuration,
   Timeouts,
@@ -152,7 +153,7 @@ impl Default for Settings {
 
 pub struct Shared {
   pub settings: Settings,
-  pub routes: Arc<RouteTable>,
+  pub routes: Routes,
   pub filters: Vec<ConfiguredFilter>,
   /// The filters that upgrade configs have for their types instead of `filters`.
   pub upgrade_filters: Vec<(String, Vec<ConfiguredFilter>)>,
@@ -319,6 +320,8 @@ struct Hedge {
 
 struct ActiveStream {
   id: StreamId,
+  /// The route table the stream started with, `snapped_route_config_`.
+  routes: Arc<RouteTable>,
   chain: FilterChain,
   sent_upstream: bool,
   request_sent: bool,
@@ -624,8 +627,7 @@ impl Connection {
       .map(|h| h.hostname.clone())
       .unwrap_or_default();
     let h = state.request_headers.get_or_insert_with(HeaderMap::new);
-    if !self
-      .shared
+    if !stream
       .routes
       .auto_host_rewrite(selected, h, &hostname, &self.shared.settings.router)
     {
@@ -785,7 +787,7 @@ impl Connection {
         let cluster_not_found_status = stream
           .forwarded
           .as_ref()
-          .map_or(503, |(s, _)| self.shared.routes.cluster_not_found_status(s));
+          .map_or(503, |(s, _)| stream.routes.cluster_not_found_status(s));
         let attempted = !matches!(failure, UpstreamFailure::ClusterNotFound);
         let info = &mut stream.chain.state_mut().info;
         if !attempted {
@@ -814,7 +816,7 @@ impl Connection {
             .push((b"x-envoy-overloaded".to_vec(), b"true".to_vec()));
         }
         if attempted {
-          add_attempt_count(&self.shared.routes, stream, &mut reply);
+          add_attempt_count(&stream.routes, stream, &mut reply);
         }
         stream.chain.state_mut().request_local_reply(reply);
         let out = stream.chain.poll();
@@ -994,13 +996,12 @@ impl Connection {
             let info = StreamInfo {
               response_code: status_code(&headers),
               response_code_details: Some("via_upstream"),
-              ..self.shared.routes.route_info(selected, &view)
+              ..stream.routes.route_info(selected, &view)
             };
-            self
-              .shared
+            stream
               .routes
               .finalize_response_headers(selected, &mut headers, &request, &info);
-            if self.shared.routes.attempt_count_in_response(selected) {
+            if stream.routes.attempt_count_in_response(selected) {
               headers.set_in_place(router::ATTEMPT_COUNT, stream.attempt.to_string().as_bytes());
             }
           }
@@ -1061,7 +1062,7 @@ impl Connection {
               stream.informational,
             )
           };
-          add_attempt_count(&self.shared.routes, stream, &mut reply);
+          add_attempt_count(&stream.routes, stream, &mut reply);
           stream.chain.state_mut().request_local_reply(reply);
           stream.chain.poll()
         },
@@ -1106,7 +1107,8 @@ impl Connection {
     self.closed = true;
     if remote && self.stream.is_none() && self.stream_begun {
       // Envoy's HTTP/1 codec makes the stream with the request's first byte.
-      self.stream = Some(self.new_stream(0, None, false, false, None));
+      self.stream =
+        Some(self.new_stream(0, None, false, false, None, self.shared.routes.snapshot()));
     }
     if let Some(mut stream) = self.stream.take() {
       if remote {
@@ -1159,7 +1161,7 @@ impl Connection {
         };
         let state = stream.chain.state_mut();
         let empty = HeaderMap::new();
-        let hash = self.shared.routes.hash(
+        let hash = stream.routes.hash(
           selected,
           state.request_headers.as_ref().unwrap_or(&empty),
           &HashInput {
@@ -1190,12 +1192,8 @@ impl Connection {
           options: ConnectOptions {
             hash_key: hash.key,
             retry,
-            metadata_match: self
-              .shared
-              .routes
-              .metadata_match(selected)
-              .map(<[u8]>::to_vec),
-            high_priority: self.shared.routes.high_priority(selected),
+            metadata_match: stream.routes.metadata_match(selected).map(<[u8]>::to_vec),
+            high_priority: stream.routes.high_priority(selected),
             request_metadata_match,
             override_host,
             half_close: stream.tunnel,
@@ -1353,6 +1351,7 @@ impl Connection {
     route: bool,
     end_stream: bool,
     remote: Option<SocketAddr>,
+    routes: Arc<RouteTable>,
   ) -> ActiveStream {
     let remote = remote.or(self.downstream.remote);
     let is_head = request_headers
@@ -1410,7 +1409,7 @@ impl Connection {
     }
     if route {
       state.set_route_table(
-        self.shared.routes.clone(),
+        routes.clone(),
         self.shared.env.random(),
         ConnectionMatch {
           peer_certificate_presented: self.downstream.peer_certificate_presented,
@@ -1434,6 +1433,7 @@ impl Connection {
     chain.set_grpc_request(is_grpc);
     ActiveStream {
       id,
+      routes,
       chain,
       sent_upstream: false,
       request_sent: false,
@@ -1476,9 +1476,10 @@ impl Connection {
     else {
       return &self.shared.filters;
     };
+    let table = state.route.table.clone();
     let route = state
       .route()
-      .and_then(|s| self.shared.routes.upgrade_enabled(s, &upgrade_type));
+      .and_then(|s| table.as_ref()?.upgrade_enabled(s, &upgrade_type));
     if !upgrade::accepted(&upgrade_type, route, &self.shared.settings.upgrades) {
       return &self.shared.filters;
     }
@@ -1504,6 +1505,7 @@ impl Connection {
     end_stream: bool,
     internal: bool,
   ) {
+    let routes = self.shared.routes.snapshot();
     self.disarm(Timer::RequestHeaders);
     if !self.shared.settings.proxy_100_continue
       && headers
@@ -1514,7 +1516,8 @@ impl Connection {
       headers.remove(b"expect");
     }
     if let Some((status, details)) = early_rejection(&headers) {
-      self.stream = Some(self.new_stream(id, Some(headers), true, end_stream, None));
+      self.stream =
+        Some(self.new_stream(id, Some(headers), true, end_stream, None, routes.clone()));
       self.reply_without_decoding(status, Vec::new(), Vec::new(), details);
       return;
     }
@@ -1528,7 +1531,8 @@ impl Connection {
       PathAction::Reject | PathAction::Redirect => Some((400, Vec::new())),
     };
     if let Some((status, reply_headers)) = rejection {
-      self.stream = Some(self.new_stream(id, Some(headers), true, end_stream, None));
+      self.stream =
+        Some(self.new_stream(id, Some(headers), true, end_stream, None, routes.clone()));
       self.reply_without_decoding(
         status,
         Vec::new(),
@@ -1543,10 +1547,11 @@ impl Connection {
     let remote = if internal {
       None
     } else {
-      match self.mutate_request_headers(&mut headers) {
+      match self.mutate_request_headers(&mut headers, routes.internal_only_headers()) {
         Ok(origin) => origin.remote_address,
         Err(status) => {
-          self.stream = Some(self.new_stream(id, Some(headers), true, end_stream, None));
+          self.stream =
+            Some(self.new_stream(id, Some(headers), true, end_stream, None, routes.clone()));
           self.reply_without_decoding(
             status,
             Vec::new(),
@@ -1563,7 +1568,7 @@ impl Connection {
     } else {
       upgrade::is_connect(&headers).then(|| b"CONNECT".to_vec())
     };
-    let mut stream = self.new_stream(id, Some(headers), true, end_stream, remote);
+    let mut stream = self.new_stream(id, Some(headers), true, end_stream, remote, routes.clone());
     stream.original_connect_port = stripped_port;
     self.refresh_route_timeouts(stream.chain.state_mut());
     if self.shared.settings.access_log_flush.on_new_request {
@@ -1576,7 +1581,7 @@ impl Connection {
     if let Some(upgrade_type) = upgrade_type {
       // Without a route, the router replies 404 instead.
       if let Some(selected) = stream.chain.state_mut().route().cloned() {
-        let route = self.shared.routes.upgrade_enabled(&selected, &upgrade_type);
+        let route = stream.routes.upgrade_enabled(&selected, &upgrade_type);
         if !upgrade::accepted(&upgrade_type, route, &self.shared.settings.upgrades) {
           // The rest of the connection could be anything; it is not read as requests.
           self.closing = true;
@@ -1596,6 +1601,7 @@ impl Connection {
   fn mutate_request_headers(
     &self,
     h: &mut HeaderMap,
+    internal_only_headers: &[Vec<u8>],
   ) -> Result<request_headers::RequestOrigin, u32> {
     let env = &self.shared.env;
     let early = &self.shared.settings.early_header_mutations;
@@ -1622,6 +1628,7 @@ impl Connection {
       h,
       &self.downstream,
       &self.shared.settings.headers,
+      internal_only_headers,
       || env.request_id(),
     )
   }
@@ -1646,8 +1653,7 @@ impl Connection {
     if let Some((selected, _)) = stream.forwarded.as_ref().filter(|_| {
       crate::runtime::feature("envoy.reloadable_features.response_headers_to_remove_on_1xx")
     }) {
-      self
-        .shared
+      stream
         .routes
         .remove_response_headers(selected, &mut headers);
     }
@@ -1778,7 +1784,7 @@ impl Connection {
           let info = state.info.clone();
           let h = state.request_headers.get_or_insert_with(HeaderMap::new);
           let mut virtual_cluster = None;
-          let decision = self.shared.routes.decide(
+          let decision = stream.routes.decide(
             selected.as_ref(),
             h,
             &self.shared.settings.router,
@@ -1824,7 +1830,7 @@ impl Connection {
               }
               let redirects = selected
                 .as_ref()
-                .is_some_and(|s| self.shared.routes.internal_redirect_policy(s).is_some());
+                .is_some_and(|s| stream.routes.internal_redirect_policy(s).is_some());
               stream.forwarded = selected.map(|s| (s, cluster));
               stream.chain.state_mut().info.attempt_count = Some(stream.attempt);
               stream.timeouts = timeouts;
@@ -1838,7 +1844,7 @@ impl Connection {
                 });
             },
           }
-          let requests = shadow_requests(&self.shared.routes, stream);
+          let requests = shadow_requests(&stream.routes, stream);
           if !requests.is_empty() {
             shadows = Some((requests, end_stream, stream.timeouts.global_ms));
           }
@@ -1861,7 +1867,7 @@ impl Connection {
             stream.held = Some(Vec::new());
           }
           let tunnel = tunnel_head(
-            &self.shared.routes,
+            &stream.routes,
             stream.forwarded.as_ref().map(|(s, _)| s),
             h,
             self.downstream.remote.zip(self.downstream.local),
@@ -1889,7 +1895,7 @@ impl Connection {
           let redirects = stream
             .forwarded
             .as_ref()
-            .is_some_and(|(s, _)| self.shared.routes.internal_redirect_policy(s).is_some());
+            .is_some_and(|(s, _)| stream.routes.internal_redirect_policy(s).is_some());
           if !redirects && !stream.retry.as_ref().is_some_and(|r| r.enabled()) {
             stream.kept_body = None;
           }
@@ -2278,7 +2284,8 @@ impl Connection {
       );
     }
     let t = self.shared.settings.timeouts;
-    if !recreated && (t.max_stream_duration_ms > 0 || self.shared.routes.has_max_stream_durations())
+    if !recreated
+      && (t.max_stream_duration_ms > 0 || self.shared.routes.snapshot().has_max_stream_durations())
     {
       self.stream_began_ms = self.shared.env.monotonic_millis();
     }
@@ -2333,7 +2340,9 @@ impl Connection {
     let Some(selected) = state.route().cloned() else {
       return;
     };
-    let routes = self.shared.routes.clone();
+    let Some(routes) = state.route.table.clone() else {
+      return;
+    };
     if let Some(ms) = routes.stream_idle_timeout(&selected) {
       self.stream_idle_ms = ms;
       if ms == 0 {
@@ -2386,7 +2395,8 @@ impl Connection {
     self.finish_upstream(false);
     self.close_hedges();
     if self.stream.is_none() {
-      self.stream = Some(self.new_stream(0, None, false, false, None));
+      self.stream =
+        Some(self.new_stream(0, None, false, false, None, self.shared.routes.snapshot()));
     }
     let Some(stream) = self.stream.as_mut() else {
       return;
@@ -2674,7 +2684,7 @@ impl Connection {
     stream.chain.state_mut().info.set_flag(flag);
     let mut reply = router_reply(status, body.to_string(), details.to_string());
     reply.grpc_status = grpc_status;
-    add_attempt_count(&self.shared.routes, stream, &mut reply);
+    add_attempt_count(&stream.routes, stream, &mut reply);
     stream.chain.state_mut().request_local_reply(reply);
     let out = stream.chain.poll();
     self.apply(out);
@@ -2794,7 +2804,7 @@ impl Connection {
     let Some((selected, _)) = stream.forwarded.clone() else {
       return false;
     };
-    let routes = self.shared.routes.clone();
+    let routes = stream.routes.clone();
     let Some(policy) = routes.internal_redirect_policy(&selected) else {
       return false;
     };
@@ -3025,7 +3035,7 @@ impl Connection {
       let state = stream.chain.state_mut();
       if let Some(h) = state.request_headers.as_ref() {
         let (random, connection) = (state.route.random, state.route.connection);
-        self.shared.routes.refresh_cluster(
+        stream.routes.refresh_cluster(
           &mut selected,
           h,
           random,
@@ -3056,7 +3066,7 @@ impl Connection {
       timeout_retry,
       elapsed_ms: elapsed,
     };
-    self.shared.routes.prepare_retry(
+    stream.routes.prepare_retry(
       &selected,
       h,
       &attempt,
@@ -3068,7 +3078,7 @@ impl Connection {
     let body_end = complete && trailers.is_none();
     let headers_end = body_end && !kept_frames;
     let tunnel = tunnel_head(
-      &self.shared.routes,
+      &stream.routes,
       Some(&selected),
       h,
       self.downstream.remote.zip(self.downstream.local),
@@ -3117,7 +3127,7 @@ impl Connection {
       "exceeded request buffer limit while retrying upstream".to_string(),
       "request_payload_exceeded_retry_buffer_limit".to_string(),
     );
-    add_attempt_count(&self.shared.routes, stream, &mut reply);
+    add_attempt_count(&stream.routes, stream, &mut reply);
     stream.chain.state_mut().request_local_reply(reply);
     let out = stream.chain.poll();
     self.apply(out);
@@ -3197,7 +3207,8 @@ impl Connection {
 
   fn protocol_error(&mut self, e: CodecError) {
     if self.stream.is_none() {
-      self.stream = Some(self.new_stream(0, None, false, false, None));
+      self.stream =
+        Some(self.new_stream(0, None, false, false, None, self.shared.routes.snapshot()));
     }
     if let Some(s) = self.stream.as_mut() {
       let info = &mut s.chain.state_mut().info;
@@ -3218,7 +3229,8 @@ impl Connection {
   fn error_reply(&mut self, status: u32, body: Vec<u8>, details: &str) {
     self.closing = true;
     if self.stream.is_none() {
-      self.stream = Some(self.new_stream(0, None, false, false, None));
+      self.stream =
+        Some(self.new_stream(0, None, false, false, None, self.shared.routes.snapshot()));
     }
     self.reply_without_decoding(status, body, Vec::new(), details);
   }
@@ -3994,7 +4006,7 @@ mod tests {
     let log = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::new(Shared {
       settings,
-      routes: Arc::new(RouteTable::new(&routes).unwrap()),
+      routes: Routes::new(RouteTable::new(&routes).unwrap()),
       filters: behaviors
         .into_iter()
         .map(|behavior| ConfiguredFilter {
@@ -4105,6 +4117,43 @@ mod tests {
 
   const GET: &[u8] = b"GET / HTTP/1.1\r\nhost: h\r\n\r\n";
   const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+
+  #[test]
+  fn streams_keep_the_route_table_they_started_with() {
+    use envoy_types::pb::envoy::config::core::v3::{HeaderValue, HeaderValueOption};
+    let tagged = |cluster: &str, tag: &str| {
+      let mut rc = route_to(cluster);
+      rc.response_headers_to_add = vec![crate::with(|o: &mut HeaderValueOption| {
+        o.header = Some(crate::with(|h: &mut HeaderValue| {
+          h.key = "x-table".to_string();
+          h.value = tag.to_string();
+        }));
+      })];
+      rc
+    };
+    let (mut c, _) = connection_with_routes(Behavior::Pass, tagged("backend", "old"));
+    let request = b"GET / HTTP/1.1\r\nhost: h\r\nx-secret: s\r\n\r\n";
+    assert_eq!(
+      text(&c.on_downstream_data(request, false)),
+      vec!["CONNECT1:backend"]
+    );
+    let mut updated = tagged("other", "new");
+    updated.internal_only_headers = vec!["X-Secret".to_string()];
+    c.shared.routes.replace(RouteTable::new(&updated).unwrap());
+    let up = text(&c.on_upstream_ready(1));
+    assert!(up[0].contains("x-secret: s\r\n"), "{up:?}");
+    let down = text(&c.on_upstream_data(1, OK, false));
+    assert!(down[0].contains("x-table: old\r\n"), "{down:?}");
+
+    assert_eq!(
+      text(&c.on_downstream_data(request, false)),
+      vec!["CONNECT2:other"]
+    );
+    let up = text(&c.on_upstream_ready(2));
+    assert!(!up[0].contains("x-secret"), "{up:?}");
+    let down = text(&c.on_upstream_data(2, OK, false));
+    assert!(down[0].contains("x-table: new\r\n"), "{down:?}");
+  }
 
   #[test]
   fn get_round_trip() {
@@ -6964,7 +7013,7 @@ mod tests {
     h.add(b"keep-alive", b"timeout=5");
     h.add(b"x-forwarded-proto", b"https");
     h.add(b"x-request-id", b"given");
-    c.mutate_request_headers(&mut h).unwrap();
+    c.mutate_request_headers(&mut h, &[]).unwrap();
     assert!(!h.contains(b"connection"));
     assert!(!h.contains(b"keep-alive"));
     assert_eq!(h.get(b"te"), Some(&b"trailers"[..]));
@@ -6975,7 +7024,7 @@ mod tests {
     h.add(b"te", b"gzip");
     h.add(b"connection", b"Upgrade");
     h.add(b"upgrade", b"websocket");
-    c.mutate_request_headers(&mut h).unwrap();
+    c.mutate_request_headers(&mut h, &[]).unwrap();
     assert!(h.contains(b"connection"));
     assert_eq!(h.get(b"te"), Some(&b"gzip"[..]));
     assert_eq!(h.get(b":scheme"), Some(&b"http"[..]));
@@ -7802,7 +7851,7 @@ mod tests {
       };
       let shared = Arc::new(Shared {
         settings: test_settings(),
-        routes: Arc::new(RouteTable::with_filter_configs(&rc, &new_config).unwrap()),
+        routes: Routes::new(RouteTable::with_filter_configs(&rc, &new_config).unwrap()),
         filters: vec![filter("a", false), filter("b", true)],
         upgrade_filters: Vec::new(),
         env: Box::new(FixedEnvironment {
@@ -7908,7 +7957,7 @@ mod tests {
       };
       Connection::new(Arc::new(Shared {
         settings,
-        routes: Arc::new(RouteTable::new(&routes).unwrap()),
+        routes: Routes::new(RouteTable::new(&routes).unwrap()),
         filters: vec![filter("main", Behavior::Pass)],
         upgrade_filters: vec![("WebSocket".into(), vec![filter("ws", Behavior::Annotate)])],
         env: Box::new(FixedEnvironment {
