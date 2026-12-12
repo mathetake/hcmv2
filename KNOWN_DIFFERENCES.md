@@ -45,4 +45,7 @@ that are known. "Phase" refers to the HCM v2 plan; "accepted" means no change is
 | Difference | Reason | Plan |
 |---|---|---|
 | Modules must be built against the v2 ABI (`envoy_dynamic_module_v2_*` symbols); a module built for Envoy's HTTP filter does not load. | HCM v2 defines the callbacks itself, without HTTP filter support in Envoy. | How SDKs build v2 modules is undecided |
-| A module can read and change headers, send a local reply, continue a stream it stopped from one of its later hooks, and log. A module that imports any other callback fails to load. | Phase 1 defines only these callbacks. | Body access in Phase 3; the rest, including the scheduler for continuing from another thread, in Phase 4 |
+| A module can read and change headers and bodies, send a local reply, continue a stream it stopped from one of its later hooks, and log. A module that imports any other callback, such as `get_buffer_limit`, metadata, filter state, attributes or the scheduler, fails to load. | Not implemented. | Phase 4 |
+| A buffered body is within reach only from the hooks of its own direction, where Envoy's `decodingBuffer()` and `encodingBuffer()` can be read from any hook. A body is always one chunk. | HCM v2 hands a filter its buffer for the hook that runs. | Accepted |
+| A module cannot start a buffered body from a headers hook when a body follows: `append_body` returns false, where Envoy buffers the data without ever sending it on. A buffered body a module starts from a body hook it then continues from is sent on before the chunk. | Envoy's behavior there loses the data. | Accepted |
+| Bodies a filter buffers are not limited by the stream's buffer limit, so there is no `413` or `500` for a body over it. | Not implemented. | Phase 3 |

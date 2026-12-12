@@ -11,6 +11,30 @@ pub enum Direction {
   Encode,
 }
 
+/// A body a filter can read and change, as `envoy_dynamic_module_type_http_body_type` names them.
+/// The received body is the chunk handed to the running body hook; the buffered body is what the
+/// running filter holds back in the hook's direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyKind {
+  ReceivedRequest,
+  BufferedRequest,
+  ReceivedResponse,
+  BufferedResponse,
+}
+
+impl BodyKind {
+  fn direction(self) -> Direction {
+    match self {
+      BodyKind::ReceivedRequest | BodyKind::BufferedRequest => Direction::Decode,
+      BodyKind::ReceivedResponse | BodyKind::BufferedResponse => Direction::Encode,
+    }
+  }
+
+  fn buffered(self) -> bool {
+    matches!(self, BodyKind::BufferedRequest | BodyKind::BufferedResponse)
+  }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderKind {
   RequestHeaders,
@@ -58,6 +82,14 @@ pub struct StreamState {
   pub response_trailers: Option<HeaderMap>,
   /// The body chunk handed to the running body hook.
   pub current_body: Option<Vec<u8>>,
+  /// The direction of the running hook.
+  pub hook_direction: Option<Direction>,
+  /// What the running filter buffers in the hook's direction.
+  pub buffered_body: Option<Vec<u8>>,
+  /// The running body hook was handed a buffered body, so its chunk is the buffered body.
+  pub received_buffered: bool,
+  /// The running hook may start a buffered body.
+  pub can_buffer: bool,
   /// Set by a filter's `send_response`; the chain acts on it once the hook returns.
   pub local_reply: Option<LocalReplyRequest>,
   /// `continue_decoding`/`continue_encoding` requests, by filter index.
@@ -89,6 +121,38 @@ impl StreamState {
   /// Whether a filter may still change the stream's course (send a reply, continue iteration).
   pub fn stream_control_allowed(&self) -> bool {
     !self.in_local_reply_hook && !self.completed
+  }
+
+  pub fn body_mut(&mut self, kind: BodyKind) -> Option<&mut Vec<u8>> {
+    if self.hook_direction != Some(kind.direction()) {
+      return None;
+    }
+    if kind.buffered() && !self.received_buffered {
+      self.buffered_body.as_mut()
+    } else {
+      self.current_body.as_mut()
+    }
+  }
+
+  /// Appends to the body of `kind`. A buffered body is started if there is none, except from
+  /// `on_local_reply` or after the stream completed, as Envoy's `addDecodedData` does.
+  pub fn append_body(&mut self, kind: BodyKind, data: &[u8]) -> bool {
+    if kind.buffered() && !self.stream_control_allowed() {
+      return false;
+    }
+    if let Some(body) = self.body_mut(kind) {
+      body.extend_from_slice(data);
+      return true;
+    }
+    if !kind.buffered() || self.hook_direction != Some(kind.direction()) || !self.can_buffer {
+      return false;
+    }
+    self.buffered_body = Some(data.to_vec());
+    true
+  }
+
+  pub fn received_buffered_body(&self, direction: Direction) -> bool {
+    self.hook_direction == Some(direction) && self.current_body.is_some() && self.received_buffered
   }
 
   pub fn request_local_reply(&mut self, reply: LocalReplyRequest) {

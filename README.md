@@ -69,6 +69,7 @@ The dynamic modules filter (`hcm/src/filters/dynamic_modules`), configured with 
 dynamic-module HTTP filter ABI (`abi.h`) with every `envoy_dynamic_module_` symbol renamed to
 `envoy_dynamic_module_v2_`. A module exports the `envoy_dynamic_module_v2_on_*` hooks and imports the
 `envoy_dynamic_module_v2_callback_*` callbacks, which the filter defines on top of the filter API.
+So far they cover headers, bodies, local replies, continuing a stopped stream and logging.
 
 Modules are found the way Envoy finds dynamic modules: `lib<name>.so` in
 `ENVOY_DYNAMIC_MODULES_SEARCH_PATH`, then the dynamic linker's search path.

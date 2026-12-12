@@ -7,7 +7,7 @@
 //! configuration order, response hooks in reverse.
 
 pub use crate::headers::HeaderMap;
-pub use crate::stream::HeaderKind;
+pub use crate::stream::{BodyKind, Direction, HeaderKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadersStatus {
@@ -56,8 +56,14 @@ pub trait FilterCallbacks {
   /// The header map of `kind`, if the stream has it yet.
   fn headers(&self, kind: HeaderKind) -> Option<&HeaderMap>;
   fn headers_mut(&mut self, kind: HeaderKind) -> Option<&mut HeaderMap>;
-  /// The chunk passed to the running body hook. Changes to it are passed on.
-  fn body_mut(&mut self) -> Option<&mut Vec<u8>>;
+  /// The body of `kind`, if the running hook has it: the received body in a body hook, the
+  /// buffered body in any hook of its direction once the filter buffers. Changes are passed on.
+  fn body_mut(&mut self, kind: BodyKind) -> Option<&mut Vec<u8>>;
+  /// Appends to the body of `kind`, starting a buffered body if the hook may. Returns whether
+  /// the body was there to append to.
+  fn append_body(&mut self, kind: BodyKind, data: &[u8]) -> bool;
+  /// Whether the running body hook was handed the body buffered so far rather than a new chunk.
+  fn received_buffered_body(&self, direction: Direction) -> bool;
   /// Ends the stream with a local reply once the hook returns. Only the first reply counts, and
   /// none is sent from `on_local_reply` or after the stream completed.
   fn send_local_reply(&mut self, reply: LocalReply);

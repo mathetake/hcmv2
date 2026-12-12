@@ -626,8 +626,47 @@ fn grpc_cases() -> Vec<(&'static str, Vec<Step>)> {
   ]
 }
 
+/// The recorder module reads and changes bodies when the request has `x-body`.
+fn body_cases() -> Vec<Case> {
+  let ms = Duration::from_millis;
+  vec![
+    (
+      "module_buffers_a_chunked_request_body",
+      vec![
+        Step::new(
+          b"POST /echo HTTP/1.1\r\nHost: example.com\r\nx-body: buffer\r\nTransfer-Encoding: \
+            chunked\r\n\r\n5\r\nhello\r\n",
+        )
+        .responses(0)
+        .wait(ms(200)),
+        Step::new(b"6\r\n world\r\n0\r\n\r\n"),
+      ],
+    ),
+    (
+      "module_buffers_a_request_body_with_a_length",
+      vec![Step::new(
+        b"POST /echo HTTP/1.1\r\nHost: example.com\r\nx-body: buffer\r\nContent-Length: \
+          5\r\n\r\nhello",
+      )],
+    ),
+    (
+      "module_adds_a_body_to_a_headers_only_request",
+      vec![req("/echo", "Host: example.com\r\nx-body: add\r\n")],
+    ),
+    (
+      "module_appends_to_the_response_body",
+      vec![req("/", "Host: example.com\r\nx-body: resp\r\n")],
+    ),
+    (
+      "module_buffers_a_response_body_that_comes_in_chunks",
+      vec![req("/slow-body", "Host: example.com\r\nx-body: resp\r\n")],
+    ),
+  ]
+}
+
 fn cases() -> Vec<(&'static str, Vec<Step>)> {
   let mut cases = routing_cases();
+  cases.extend(body_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());
   cases.extend(grpc_cases());

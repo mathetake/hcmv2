@@ -13,7 +13,7 @@ use crate::filter::{
   TrailersStatus,
 };
 use crate::headers::HeaderMap;
-use crate::stream::{Direction, HeaderKind, LocalReplyRequest, StreamState};
+use crate::stream::{BodyKind, Direction, HeaderKind, LocalReplyRequest, StreamState};
 
 /// What reached the end of the chain, for the connection to send on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +105,8 @@ pub struct FilterChain {
   is_head_request: bool,
   is_grpc_request: bool,
   reset: bool,
+  /// Data being delivered is a filter's buffered body, which Envoy hands on as the buffer itself.
+  releasing: bool,
 }
 
 impl FilterChain {
@@ -120,6 +122,7 @@ impl FilterChain {
       is_head_request: false,
       is_grpc_request: false,
       reset: false,
+      releasing: false,
     }
   }
 
@@ -265,6 +268,51 @@ impl FilterChain {
     self.state.local_reply.is_some()
   }
 
+  /// Hands the filter at `pos` the body it buffers in `dir`, for the hook about to run.
+  fn enter_hook(&mut self, dir: Direction, pos: usize, can_buffer: bool) {
+    let held = match dir {
+      Direction::Decode => &mut self.decode.held[pos],
+      Direction::Encode => &mut self.encode.held[pos],
+    };
+    self.state.buffered_body = held.data.as_mut().map(|(b, _)| std::mem::take(b));
+    self.state.hook_direction = Some(dir);
+    self.state.can_buffer = can_buffer;
+  }
+
+  /// Takes back the body the filter at `pos` buffers, and returns one the hook started.
+  fn leave_hook(&mut self, dir: Direction, pos: usize) -> Option<Vec<u8>> {
+    self.state.hook_direction = None;
+    self.state.can_buffer = false;
+    self.state.received_buffered = false;
+    let body = self.state.buffered_body.take();
+    let held = match dir {
+      Direction::Decode => &mut self.decode.held[pos],
+      Direction::Encode => &mut self.encode.held[pos],
+    };
+    match (&mut held.data, body) {
+      (Some((b, _)), Some(body)) => {
+        *b = body;
+        None
+      },
+      (_, body) => body,
+    }
+  }
+
+  /// Delivers a buffered body from `start` on.
+  fn deliver_buffered(
+    &mut self,
+    dir: Direction,
+    start: usize,
+    data: Vec<u8>,
+    end_stream: bool,
+    out: &mut Vec<ChainOutput>,
+  ) -> Flow {
+    let releasing = std::mem::replace(&mut self.releasing, true);
+    let flow = self.deliver(dir, start, Frame::Data(data, end_stream), out);
+    self.releasing = releasing;
+    flow
+  }
+
   fn call_headers(&mut self, dir: Direction, idx: usize, end_stream: bool) -> HeadersStatus {
     let cb = &mut StreamCallbacks {
       state: &mut self.state,
@@ -284,6 +332,7 @@ impl FilterChain {
     end_stream: bool,
   ) -> (DataStatus, Vec<u8>) {
     self.state.current_body = Some(data);
+    self.state.received_buffered = self.releasing;
     let cb = &mut StreamCallbacks {
       state: &mut self.state,
       index: idx,
@@ -325,9 +374,35 @@ impl FilterChain {
       }
       frame = match frame {
         Frame::Headers(eos) => {
+          self.enter_hook(dir, pos, eos);
           let status = self.call_headers(dir, idx, eos);
+          let added = self.leave_hook(dir, pos);
           if self.local_reply_pending() {
             return Flow::Abort;
+          }
+          if let Some(body) = added {
+            // Envoy's `continue_data_entry`: a body a filter adds to a headers-only message
+            // follows the headers, which no longer end the stream.
+            let held = &mut self.dir_mut(dir).held[pos];
+            match status {
+              HeadersStatus::Continue | HeadersStatus::ContinueAndDontEndStream => {
+                if self.deliver(dir, pos + 1, Frame::Headers(false), out) == Flow::Abort {
+                  return Flow::Abort;
+                }
+                return self.deliver_buffered(dir, pos + 1, body, true, out);
+              },
+              HeadersStatus::StopIteration => {
+                held.headers = Some(false);
+                held.data = Some((body, true));
+              },
+              HeadersStatus::StopAllIterationAndBuffer
+              | HeadersStatus::StopAllIterationAndWatermark => {
+                held.headers = Some(false);
+                held.data = Some((body, true));
+                held.stop_all = true;
+              },
+            }
+            return Flow::Continue;
           }
           match status {
             HeadersStatus::Continue => Frame::Headers(eos),
@@ -358,9 +433,15 @@ impl FilterChain {
             return Flow::Continue;
           }
           let had_held = !held.is_empty();
+          self.enter_hook(dir, pos, true);
           let (status, data) = self.call_body(dir, idx, data, eos);
+          let started = self.leave_hook(dir, pos);
           if self.local_reply_pending() {
             return Flow::Abort;
+          }
+          let had_held = had_held || started.is_some();
+          if let Some(body) = started {
+            self.dir_mut(dir).held[pos].data = Some((body, false));
           }
           match status {
             DataStatus::Continue if had_held => {
@@ -387,9 +468,20 @@ impl FilterChain {
             return Flow::Continue;
           }
           let had_held = !held.is_empty();
+          self.enter_hook(dir, pos, true);
           let status = self.call_trailers(dir, idx);
+          let started = self.leave_hook(dir, pos);
           if self.local_reply_pending() {
             return Flow::Abort;
+          }
+          // Envoy's `addDecodedData` from the trailers hook of a filter that has not stopped hands
+          // the data to the filters after it, before the trailers; a stopped filter buffers it.
+          if let Some(body) = started {
+            if had_held {
+              self.dir_mut(dir).held[pos].data = Some((body, false));
+            } else if self.deliver(dir, pos + 1, Frame::Data(body, false), out) == Flow::Abort {
+              return Flow::Abort;
+            }
           }
           match status {
             TrailersStatus::Continue if had_held => {
@@ -421,7 +513,7 @@ impl FilterChain {
       }
     }
     if let Some((data, eos)) = held.data {
-      if self.deliver(dir, body_start, Frame::Data(data, eos), out) == Flow::Abort {
+      if self.deliver_buffered(dir, body_start, data, eos, out) == Flow::Abort {
         return Flow::Abort;
       }
     }
@@ -562,8 +654,16 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     self.state.headers_mut(kind)
   }
 
-  fn body_mut(&mut self) -> Option<&mut Vec<u8>> {
-    self.state.current_body.as_mut()
+  fn body_mut(&mut self, kind: BodyKind) -> Option<&mut Vec<u8>> {
+    self.state.body_mut(kind)
+  }
+
+  fn append_body(&mut self, kind: BodyKind, data: &[u8]) -> bool {
+    self.state.append_body(kind, data)
+  }
+
+  fn received_buffered_body(&self, direction: Direction) -> bool {
+    self.state.received_buffered_body(direction)
   }
 
   fn send_local_reply(&mut self, reply: LocalReply) {
@@ -683,7 +783,12 @@ mod tests {
     /// Calls continue_decoding from the request-body hook.
     continue_on_request_body: bool,
     continue_on_request_headers: bool,
+    /// Runs in the request hooks and the response body hook, with the hook's name and
+    /// `end_stream`.
+    hook: Option<Hook>,
   }
+
+  type Hook = Rc<dyn Fn(&mut dyn FilterCallbacks, &str, bool)>;
 
   struct TestFilter {
     name: &'static str,
@@ -718,8 +823,8 @@ mod tests {
     }
   }
 
-  fn body_of(cb: &mut dyn FilterCallbacks) -> String {
-    String::from_utf8_lossy(cb.body_mut().map(|b| &b[..]).unwrap_or_default()).into_owned()
+  fn body_of(cb: &mut dyn FilterCallbacks, kind: BodyKind) -> String {
+    String::from_utf8_lossy(cb.body_mut(kind).map(|b| &b[..]).unwrap_or_default()).into_owned()
   }
 
   impl HttpFilter for TestFilter {
@@ -729,6 +834,9 @@ mod tests {
       end_stream: bool,
     ) -> HeadersStatus {
       self.record(format!("req_headers({end_stream})"));
+      if let Some(hook) = &self.script.hook {
+        hook(cb, "req_headers", end_stream);
+      }
       if let Some((s, b)) = self.script.reply_on_request_headers {
         self.reply(cb, s, b);
       }
@@ -739,15 +847,22 @@ mod tests {
     }
 
     fn on_request_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
-      self.record(format!("req_body({},{end_stream})", body_of(cb)));
+      let body = body_of(cb, BodyKind::ReceivedRequest);
+      self.record(format!("req_body({body},{end_stream})"));
+      if let Some(hook) = &self.script.hook {
+        hook(cb, "req_body", end_stream);
+      }
       if self.script.continue_on_request_body {
         cb.continue_decoding();
       }
       pop(&mut self.script.request_body, DataStatus::Continue)
     }
 
-    fn on_request_trailers(&mut self, _cb: &mut dyn FilterCallbacks) -> TrailersStatus {
+    fn on_request_trailers(&mut self, cb: &mut dyn FilterCallbacks) -> TrailersStatus {
       self.record("req_trailers".to_string());
+      if let Some(hook) = &self.script.hook {
+        hook(cb, "req_trailers", true);
+      }
       pop(&mut self.script.request_trailers, TrailersStatus::Continue)
     }
 
@@ -764,7 +879,11 @@ mod tests {
     }
 
     fn on_response_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
-      self.record(format!("resp_body({},{end_stream})", body_of(cb)));
+      let body = body_of(cb, BodyKind::ReceivedResponse);
+      self.record(format!("resp_body({body},{end_stream})"));
+      if let Some(hook) = &self.script.hook {
+        hook(cb, "resp_body", end_stream);
+      }
       pop(&mut self.script.response_body, DataStatus::Continue)
     }
 
@@ -824,6 +943,254 @@ mod tests {
       data: d.as_bytes().to_vec(),
       end_stream,
     }
+  }
+
+  fn seen(cb: &mut dyn FilterCallbacks, kind: BodyKind) -> String {
+    match cb.body_mut(kind) {
+      Some(b) => String::from_utf8_lossy(b).into_owned(),
+      None => "-".to_string(),
+    }
+  }
+
+  fn hook(f: impl Fn(&mut dyn FilterCallbacks, &str, bool) + 'static) -> Option<Hook> {
+    Some(Rc::new(f))
+  }
+
+  #[test]
+  fn a_filter_reads_and_rewrites_the_body_it_buffers() {
+    let notes: Log = Rc::default();
+    let n = notes.clone();
+    let (mut c, _) = chain(vec![
+      Script {
+        request_body: vec![DataStatus::StopIterationAndBuffer, DataStatus::Continue],
+        hook: hook(move |cb, name, eos| {
+          if name != "req_body" {
+            return;
+          }
+          n.borrow_mut().push(format!(
+            "buffered={} received={} response={} from_buffer={}",
+            seen(cb, BodyKind::BufferedRequest),
+            seen(cb, BodyKind::ReceivedRequest),
+            seen(cb, BodyKind::ReceivedResponse),
+            cb.received_buffered_body(Direction::Decode),
+          ));
+          if eos {
+            let buffered = cb.body_mut(BodyKind::BufferedRequest).unwrap();
+            buffered.drain(..);
+            *cb.body_mut(BodyKind::ReceivedRequest).unwrap() = b"XYZ".to_vec();
+          }
+        }),
+        ..Default::default()
+      },
+      Script::default(),
+    ]);
+    c.decode_headers(false);
+    assert_eq!(c.decode_data(b"ab".to_vec(), false), vec![]);
+    assert_eq!(c.decode_data(b"c".to_vec(), true), vec![data("XYZ", true)]);
+    assert_eq!(
+      take(&notes),
+      [
+        "buffered=- received=ab response=- from_buffer=false",
+        "buffered=ab received=c response=- from_buffer=false",
+      ]
+    );
+  }
+
+  #[test]
+  fn a_released_buffer_reaches_the_next_filter_as_the_buffered_body() {
+    let notes: Log = Rc::default();
+    let n = notes.clone();
+    let (mut c, log) = chain(vec![
+      Script {
+        request_body: vec![DataStatus::StopIterationAndBuffer, DataStatus::Continue],
+        ..Default::default()
+      },
+      Script {
+        hook: hook(move |cb, name, _| {
+          if name == "req_body" {
+            n.borrow_mut().push(format!(
+              "buffered={} from_buffer={}",
+              seen(cb, BodyKind::BufferedRequest),
+              cb.received_buffered_body(Direction::Decode),
+            ));
+            cb.append_body(BodyKind::BufferedRequest, b"!");
+          }
+        }),
+        ..Default::default()
+      },
+    ]);
+    c.decode_headers(false);
+    c.decode_data(b"ab".to_vec(), false);
+    assert_eq!(c.decode_data(b"c".to_vec(), true), vec![data("abc!", true)]);
+    assert_eq!(take(&notes), ["buffered=abc from_buffer=true"]);
+    assert!(take(&log).contains(&"b:req_body(abc,true)".to_string()));
+  }
+
+  #[test]
+  fn a_body_added_to_a_headers_only_request_follows_the_headers() {
+    let notes: Log = Rc::default();
+    let n = notes.clone();
+    let (mut c, log) = chain(vec![
+      Script {
+        hook: hook(|cb, name, _| {
+          if name == "req_headers" {
+            assert!(cb.append_body(BodyKind::BufferedRequest, b"made"));
+            assert!(cb.append_body(BodyKind::BufferedRequest, b"-up"));
+            assert!(!cb.append_body(BodyKind::ReceivedRequest, b"x"));
+            assert!(!cb.append_body(BodyKind::BufferedResponse, b"x"));
+          }
+        }),
+        ..Default::default()
+      },
+      Script {
+        hook: hook(move |cb, name, _| {
+          if name == "req_body" {
+            n.borrow_mut()
+              .push(cb.received_buffered_body(Direction::Decode).to_string());
+          }
+        }),
+        ..Default::default()
+      },
+    ]);
+    assert_eq!(
+      c.decode_headers(true),
+      vec![
+        ChainOutput::RequestHeaders { end_stream: false },
+        data("made-up", true)
+      ]
+    );
+    assert_eq!(
+      take(&log),
+      [
+        "a:req_headers(true)",
+        "b:req_headers(false)",
+        "b:req_body(made-up,true)"
+      ]
+    );
+    assert_eq!(take(&notes), ["true"]);
+  }
+
+  #[test]
+  fn a_stopped_filter_holds_the_body_it_adds_to_a_headers_only_request() {
+    for (status, from_self) in [
+      (HeadersStatus::StopIteration, false),
+      (HeadersStatus::StopAllIterationAndBuffer, true),
+    ] {
+      let (mut c, log) = chain(vec![
+        Script {
+          request_headers: vec![status],
+          hook: hook(|cb, name, _| {
+            if name == "req_headers" {
+              cb.append_body(BodyKind::BufferedRequest, b"made");
+            }
+          }),
+          ..Default::default()
+        },
+        Script::default(),
+      ]);
+      assert_eq!(c.decode_headers(true), vec![]);
+      take(&log);
+      c.state_mut().request_continue(Direction::Decode, 0);
+      assert_eq!(
+        c.poll(),
+        vec![
+          ChainOutput::RequestHeaders { end_stream: false },
+          data("made", true)
+        ]
+      );
+      assert_eq!(
+        take(&log).contains(&"a:req_body(made,true)".to_string()),
+        from_self,
+        "{status:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn no_body_can_be_added_to_headers_that_a_body_follows() {
+    let (mut c, _) = chain(vec![Script {
+      hook: hook(|cb, name, _| {
+        if name == "req_headers" {
+          assert!(!cb.append_body(BodyKind::BufferedRequest, b"x"));
+        }
+      }),
+      ..Default::default()
+    }]);
+    assert_eq!(
+      c.decode_headers(false),
+      vec![ChainOutput::RequestHeaders { end_stream: false }]
+    );
+  }
+
+  #[test]
+  fn data_added_in_the_trailers_hook() {
+    let add = |cb: &mut dyn FilterCallbacks, name: &str, _: bool| {
+      if name == "req_trailers" {
+        assert!(cb.append_body(BodyKind::BufferedRequest, b"t"));
+      }
+    };
+    // A filter that has not stopped hands the data on before the trailers.
+    let (mut c, _) = chain(vec![
+      Script {
+        hook: hook(add),
+        ..Default::default()
+      },
+      Script::default(),
+    ]);
+    c.decode_headers(false);
+    c.decode_data(b"a".to_vec(), false);
+    assert_eq!(
+      c.decode_trailers(),
+      vec![data("t", false), ChainOutput::RequestTrailers]
+    );
+    // A filter that buffers adds it to its buffer.
+    let (mut c, _) = chain(vec![Script {
+      request_body: vec![DataStatus::StopIterationAndBuffer],
+      hook: hook(add),
+      ..Default::default()
+    }]);
+    c.decode_headers(false);
+    c.decode_data(b"a".to_vec(), false);
+    assert_eq!(
+      c.decode_trailers(),
+      vec![data("at", false), ChainOutput::RequestTrailers]
+    );
+  }
+
+  #[test]
+  fn bodies_are_out_of_reach_outside_their_hooks() {
+    let notes: Log = Rc::default();
+    let n = notes.clone();
+    let (mut c, _) = chain(vec![Script {
+      hook: hook(move |cb, name, _| {
+        n.borrow_mut().push(format!(
+          "{name}: {} {} {}",
+          seen(cb, BodyKind::ReceivedRequest),
+          seen(cb, BodyKind::BufferedRequest),
+          seen(cb, BodyKind::ReceivedResponse),
+        ));
+        if name == "resp_body" {
+          assert!(!cb.received_buffered_body(Direction::Decode));
+          assert!(cb.append_body(BodyKind::ReceivedResponse, b"+"));
+          cb.body_mut(BodyKind::ReceivedResponse).unwrap().drain(.. 1);
+        }
+      }),
+      ..Default::default()
+    }]);
+    c.decode_headers(false);
+    c.decode_data(b"q".to_vec(), true);
+    c.encode_headers(false);
+    assert_eq!(
+      c.encode_data(b"rs".to_vec(), true),
+      vec![ChainOutput::ResponseData {
+        data: b"s+".to_vec(),
+        end_stream: true
+      }]
+    );
+    assert_eq!(
+      take(&notes),
+      ["req_headers: - - -", "req_body: q - -", "resp_body: - - rs",]
+    );
   }
 
   #[test]

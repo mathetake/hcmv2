@@ -354,7 +354,7 @@ impl Drop for ModuleFilter {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::filter::{HeaderKind, HeaderMap};
+  use crate::filter::{BodyKind, Direction, HeaderKind, HeaderMap};
   use crate::with;
   use envoy_types::pb::envoy::extensions::dynamic_modules::v3::DynamicModuleConfig;
   use envoy_types::pb::google::protobuf::{Any, StringValue};
@@ -476,8 +476,16 @@ mod tests {
       Some(&mut self.headers)
     }
 
-    fn body_mut(&mut self) -> Option<&mut Vec<u8>> {
+    fn body_mut(&mut self, _: BodyKind) -> Option<&mut Vec<u8>> {
       None
+    }
+
+    fn append_body(&mut self, _: BodyKind, _: &[u8]) -> bool {
+      false
+    }
+
+    fn received_buffered_body(&self, _: Direction) -> bool {
+      false
     }
 
     fn send_local_reply(&mut self, _: LocalReply) {}

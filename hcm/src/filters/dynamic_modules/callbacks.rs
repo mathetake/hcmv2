@@ -6,7 +6,7 @@
 //! linked into Envoy, or it is loaded with `load_globally: true` (see `check_callbacks_visible`).
 
 use super::FilterSlot;
-use crate::filter::{FilterCallbacks, HeaderKind, LocalReply};
+use crate::filter::{BodyKind, Direction, FilterCallbacks, HeaderKind, LocalReply};
 use envoy_proxy_dynamic_modules_rust_sdk::abi;
 use std::ffi::c_void;
 use std::os::raw::c_char;
@@ -42,6 +42,29 @@ fn header_kind(header_type: u32) -> Option<HeaderKind> {
     3 => Some(HeaderKind::ResponseTrailers),
     _ => None,
   }
+}
+
+fn body_kind(body_type: u32) -> Option<BodyKind> {
+  match body_type {
+    0 => Some(BodyKind::ReceivedRequest),
+    1 => Some(BodyKind::BufferedRequest),
+    2 => Some(BodyKind::ReceivedResponse),
+    3 => Some(BodyKind::BufferedResponse),
+    _ => None,
+  }
+}
+
+/// Runs `f` on the body of `body_type`, or returns `default` if the running hook has none.
+fn with_body<R>(
+  filter_envoy_ptr: *mut c_void,
+  body_type: u32,
+  default: R,
+  f: impl FnOnce(&mut Vec<u8>) -> R,
+) -> R {
+  let Some(kind) = body_kind(body_type) else {
+    return default;
+  };
+  with_callbacks(filter_envoy_ptr, None, |cb| cb.body_mut(kind).map(f)).unwrap_or(default)
 }
 
 /// # Safety
@@ -255,6 +278,97 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response(
 /// # Safety
 /// Called by a module with a valid `filter_envoy_ptr`.
 #[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_body_size(
+  filter_envoy_ptr: *mut c_void,
+  body_type: u32,
+) -> usize {
+  with_body(filter_envoy_ptr, body_type, 0, |b| b.len())
+}
+
+/// The body is one chunk, or none if it is empty, as an empty Envoy buffer has no slices.
+///
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_body_chunks_size(
+  filter_envoy_ptr: *mut c_void,
+  body_type: u32,
+) -> usize {
+  with_body(filter_envoy_ptr, body_type, 0, |b| {
+    usize::from(!b.is_empty())
+  })
+}
+
+/// # Safety
+/// Called by a module; `result_buffer_vector` has room for every chunk.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_body_chunks(
+  filter_envoy_ptr: *mut c_void,
+  body_type: u32,
+  result_buffer_vector: *mut EnvoyBuffer,
+) -> bool {
+  with_body(filter_envoy_ptr, body_type, false, |b| {
+    if !b.is_empty() && !result_buffer_vector.is_null() {
+      *result_buffer_vector = envoy_buffer(b);
+    }
+    true
+  })
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr` and `data`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_append_body(
+  filter_envoy_ptr: *mut c_void,
+  body_type: u32,
+  data: ModuleBuffer,
+) -> bool {
+  let Some(kind) = body_kind(body_type) else {
+    return false;
+  };
+  let data = bytes(data);
+  with_callbacks(filter_envoy_ptr, false, |cb| cb.append_body(kind, data))
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_drain_body(
+  filter_envoy_ptr: *mut c_void,
+  body_type: u32,
+  number_of_bytes: usize,
+) -> bool {
+  with_body(filter_envoy_ptr, body_type, false, |b| {
+    b.drain(.. number_of_bytes.min(b.len()));
+    true
+  })
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_received_buffered_request_body(
+  filter_envoy_ptr: *mut c_void,
+) -> bool {
+  with_callbacks(filter_envoy_ptr, false, |cb| {
+    cb.received_buffered_body(Direction::Decode)
+  })
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_received_buffered_response_body(
+  filter_envoy_ptr: *mut c_void,
+) -> bool {
+  with_callbacks(filter_envoy_ptr, false, |cb| {
+    cb.received_buffered_body(Direction::Encode)
+  })
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_continue_decoding(
   filter_envoy_ptr: *mut c_void,
 ) {
@@ -373,6 +487,7 @@ mod tests {
     request_headers: HeaderMap,
     replies: Vec<LocalReply>,
     continues: Vec<&'static str>,
+    state: crate::stream::StreamState,
   }
 
   impl FilterCallbacks for TestCallbacks {
@@ -384,8 +499,16 @@ mod tests {
       (kind == HeaderKind::RequestHeaders).then_some(&mut self.request_headers)
     }
 
-    fn body_mut(&mut self) -> Option<&mut Vec<u8>> {
-      None
+    fn body_mut(&mut self, kind: BodyKind) -> Option<&mut Vec<u8>> {
+      self.state.body_mut(kind)
+    }
+
+    fn append_body(&mut self, kind: BodyKind, data: &[u8]) -> bool {
+      self.state.append_body(kind, data)
+    }
+
+    fn received_buffered_body(&self, direction: Direction) -> bool {
+      self.state.received_buffered_body(direction)
     }
 
     fn send_local_reply(&mut self, reply: LocalReply) {
@@ -438,6 +561,139 @@ mod tests {
 
   unsafe fn to_vec(b: EnvoyBuffer) -> Vec<u8> {
     std::slice::from_raw_parts(b.ptr as *const u8, b.length).to_vec()
+  }
+
+  fn body_of(obj: *mut c_void, body_type: u32) -> Option<Vec<u8>> {
+    unsafe {
+      let n = envoy_dynamic_module_v2_callback_http_get_body_chunks_size(obj, body_type);
+      let mut chunks = vec![NULL_BUFFER; n];
+      if !envoy_dynamic_module_v2_callback_http_get_body_chunks(obj, body_type, chunks.as_mut_ptr())
+      {
+        return None;
+      }
+      let body: Vec<u8> = chunks.into_iter().flat_map(|c| to_vec(c)).collect();
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_get_body_size(obj, body_type),
+        body.len()
+      );
+      Some(body)
+    }
+  }
+
+  #[test]
+  fn body_callbacks_reach_the_received_and_buffered_bodies() {
+    let mut f = Fixture::new();
+    f.cb.state.hook_direction = Some(Direction::Decode);
+    f.cb.state.current_body = Some(b"chunk".to_vec());
+    f.cb.state.buffered_body = Some(b"held".to_vec());
+    f.hook(|obj| unsafe {
+      assert_eq!(body_of(obj, 0).as_deref(), Some(&b"chunk"[..]));
+      assert_eq!(body_of(obj, 1).as_deref(), Some(&b"held"[..]));
+      assert_eq!(body_of(obj, 2), None, "not in a response hook");
+      assert_eq!(body_of(obj, 3), None);
+      assert_eq!(body_of(obj, 4), None, "no such body type");
+      assert!(envoy_dynamic_module_v2_callback_http_append_body(
+        obj,
+        0,
+        buf(b"+")
+      ));
+      assert!(envoy_dynamic_module_v2_callback_http_drain_body(obj, 0, 2));
+      assert!(envoy_dynamic_module_v2_callback_http_drain_body(
+        obj, 1, 100
+      ));
+      assert!(!envoy_dynamic_module_v2_callback_http_drain_body(obj, 2, 1));
+      assert!(!envoy_dynamic_module_v2_callback_http_append_body(
+        obj,
+        2,
+        buf(b"x")
+      ));
+      assert!(!envoy_dynamic_module_v2_callback_http_append_body(
+        obj,
+        9,
+        buf(b"x")
+      ));
+      assert_eq!(
+        body_of(obj, 1).as_deref(),
+        Some(&b""[..]),
+        "an empty body has no chunks"
+      );
+      assert!(!envoy_dynamic_module_v2_callback_http_received_buffered_request_body(obj));
+      assert!(!envoy_dynamic_module_v2_callback_http_received_buffered_response_body(obj));
+    });
+    assert_eq!(f.cb.state.current_body.as_deref(), Some(&b"unk+"[..]));
+    assert_eq!(f.cb.state.buffered_body.as_deref(), Some(&b""[..]));
+  }
+
+  #[test]
+  fn a_buffered_body_is_started_only_where_the_hook_may() {
+    let mut f = Fixture::new();
+    f.cb.state.hook_direction = Some(Direction::Encode);
+    f.hook(|obj| unsafe {
+      assert!(!envoy_dynamic_module_v2_callback_http_append_body(
+        obj,
+        3,
+        buf(b"x")
+      ));
+    });
+    f.cb.state.can_buffer = true;
+    f.cb.state.in_local_reply_hook = true;
+    f.hook(|obj| unsafe {
+      assert!(!envoy_dynamic_module_v2_callback_http_append_body(
+        obj,
+        3,
+        buf(b"x")
+      ));
+    });
+    f.cb.state.in_local_reply_hook = false;
+    f.hook(|obj| unsafe {
+      assert!(envoy_dynamic_module_v2_callback_http_append_body(
+        obj,
+        3,
+        buf(b"x")
+      ));
+      assert!(!envoy_dynamic_module_v2_callback_http_append_body(
+        obj,
+        1,
+        buf(b"x")
+      ));
+      assert_eq!(body_of(obj, 3).as_deref(), Some(&b"x"[..]));
+    });
+  }
+
+  #[test]
+  fn a_released_buffer_is_both_bodies() {
+    let mut f = Fixture::new();
+    f.cb.state.hook_direction = Some(Direction::Encode);
+    f.cb.state.current_body = Some(b"all".to_vec());
+    f.cb.state.received_buffered = true;
+    f.hook(|obj| unsafe {
+      assert!(envoy_dynamic_module_v2_callback_http_received_buffered_response_body(obj));
+      assert!(!envoy_dynamic_module_v2_callback_http_received_buffered_request_body(obj));
+      assert_eq!(body_of(obj, 3).as_deref(), Some(&b"all"[..]));
+    });
+  }
+
+  #[test]
+  fn body_callbacks_outside_a_hook_do_nothing() {
+    let f = Fixture::new();
+    let obj = f.obj();
+    unsafe {
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_get_body_size(obj, 0),
+        0
+      );
+      assert!(!envoy_dynamic_module_v2_callback_http_append_body(
+        obj,
+        1,
+        buf(b"x")
+      ));
+      assert!(!envoy_dynamic_module_v2_callback_http_received_buffered_request_body(obj));
+      assert!(!envoy_dynamic_module_v2_callback_http_get_body_chunks(
+        std::ptr::null_mut(),
+        0,
+        std::ptr::null_mut()
+      ));
+    }
   }
 
   #[test]

@@ -1,7 +1,9 @@
 //! A test HTTP filter that records the hooks it sees and the headers in each, and appends one JSON
 //! line per stream to the file named by its filter config. It adds `x-recorder: 1` to requests and
 //! `x-recorder-resp: 1` to responses, and replies to requests with an `x-deny` header: with the
-//! status it names, or 403.
+//! status it names, or 403. With `x-body: buffer` it buffers the request body and sends it on
+//! bracketed, with `x-body: add` it adds a body to a headers-only request, and with `x-body: resp`
+//! it buffers the response body and appends `!`, recording the bodies it sees.
 //!
 //! The compatibility tests run it in both HCMs, so the same logic is exported under both symbol
 //! namespaces by [`export_recorder!`]: `hcm_v2_recorder_v1` uses Envoy's `envoy_dynamic_module_*`
@@ -61,6 +63,11 @@ const RESPONSE_HEADERS: u32 = 2;
 const RESPONSE_TRAILERS: u32 = 3;
 const CONTINUE: u32 = 0;
 const STOP_ITERATION: u32 = 1;
+const STOP_ITERATION_AND_BUFFER: u32 = 1;
+const RECEIVED_REQUEST_BODY: u32 = 0;
+const BUFFERED_REQUEST_BODY: u32 = 1;
+const RECEIVED_RESPONSE_BODY: u32 = 2;
+const BUFFERED_RESPONSE_BODY: u32 = 3;
 
 /// The callbacks the recorder uses, bound by [`export_recorder!`] to one symbol namespace.
 pub struct Callbacks {
@@ -69,7 +76,33 @@ pub struct Callbacks {
   pub get_headers_size: unsafe extern "C" fn(*mut c_void, u32) -> usize,
   pub get_headers: unsafe extern "C" fn(*mut c_void, u32, *mut Header) -> bool,
   pub add_header: unsafe extern "C" fn(*mut c_void, u32, Buffer, Buffer) -> bool,
+  pub set_header: unsafe extern "C" fn(*mut c_void, u32, Buffer, Buffer) -> bool,
   pub send_response: unsafe extern "C" fn(*mut c_void, u32, *mut Header, usize, Buffer, Buffer),
+  pub get_body_chunks_size: unsafe extern "C" fn(*mut c_void, u32) -> usize,
+  pub get_body_chunks: unsafe extern "C" fn(*mut c_void, u32, *mut Buffer) -> bool,
+  pub append_body: unsafe extern "C" fn(*mut c_void, u32, Buffer) -> bool,
+  pub drain_body: unsafe extern "C" fn(*mut c_void, u32, usize) -> bool,
+  pub received_buffered_request_body: unsafe extern "C" fn(*mut c_void) -> bool,
+  pub received_buffered_response_body: unsafe extern "C" fn(*mut c_void) -> bool,
+}
+
+/// The body of `body_type`, if the running hook has it.
+///
+/// # Safety
+/// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+unsafe fn body(cb: &Callbacks, envoy: *mut c_void, body_type: u32) -> Option<Vec<u8>> {
+  let n = (cb.get_body_chunks_size)(envoy, body_type);
+  let mut chunks = vec![Buffer::NULL; n];
+  if !(cb.get_body_chunks)(envoy, body_type, chunks.as_mut_ptr()) {
+    return None;
+  }
+  Some(chunks.iter().flat_map(|c| c.bytes().to_vec()).collect())
+}
+
+fn shown(body: &Option<Vec<u8>>) -> String {
+  body
+    .as_ref()
+    .map_or("-".to_string(), |b| String::from_utf8_lossy(b).into_owned())
 }
 
 pub struct Config {
@@ -79,6 +112,8 @@ pub struct Config {
 pub struct Recorder {
   trace_path: String,
   events: Vec<String>,
+  /// The request's `x-body` header.
+  body_mode: Vec<u8>,
 }
 
 pub fn config_new(config: &[u8]) -> *mut c_void {
@@ -100,6 +135,7 @@ pub unsafe fn filter_new(config: *mut c_void) -> *mut c_void {
   Box::into_raw(Box::new(Recorder {
     trace_path: config.trace_path.clone(),
     events: Vec::new(),
+    body_mode: Vec::new(),
   })) as *mut c_void
 }
 
@@ -206,11 +242,60 @@ impl Recorder {
         Buffer::of(b"1"),
       )
     };
+    let mut mode = Buffer::NULL;
+    if (cb.get_header)(
+      envoy,
+      REQUEST_HEADERS,
+      Buffer::of(b"x-body"),
+      &mut mode,
+      0,
+      std::ptr::null_mut(),
+    ) {
+      self.body_mode = mode.bytes().to_vec();
+    }
+    match &self.body_mode[..] {
+      b"buffer" => {
+        (cb.set_header)(
+          envoy,
+          REQUEST_HEADERS,
+          Buffer::of(b"content-length"),
+          Buffer::NULL,
+        );
+      },
+      b"add" => {
+        let added = (cb.append_body)(envoy, BUFFERED_REQUEST_BODY, Buffer::of(b"added"));
+        self.events.push(format!("append_body(added)={added}"));
+      },
+      _ => {},
+    }
     CONTINUE
   }
 
-  pub fn request_body(&mut self, eos: bool) -> u32 {
-    self.events.push(format!("request_body(eos={eos})"));
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  pub unsafe fn request_body(&mut self, cb: &Callbacks, envoy: *mut c_void, eos: bool) -> u32 {
+    if self.body_mode != b"buffer" {
+      self.events.push(format!("request_body(eos={eos})"));
+      return CONTINUE;
+    }
+    let received = body(cb, envoy, RECEIVED_REQUEST_BODY);
+    let buffered = body(cb, envoy, BUFFERED_REQUEST_BODY);
+    self.events.push(format!(
+      "request_body(eos={eos}) received={} buffered={} response={} from_buffer={}",
+      shown(&received),
+      shown(&buffered),
+      shown(&body(cb, envoy, RECEIVED_RESPONSE_BODY)),
+      (cb.received_buffered_request_body)(envoy),
+    ));
+    if !eos {
+      return STOP_ITERATION_AND_BUFFER;
+    }
+    let mut all = buffered.unwrap_or_default();
+    all.extend(received.unwrap_or_default());
+    (cb.drain_body)(envoy, BUFFERED_REQUEST_BODY, usize::MAX);
+    (cb.drain_body)(envoy, RECEIVED_REQUEST_BODY, usize::MAX);
+    let bracketed = [&b"["[..], &all, b"]"].concat();
+    (cb.append_body)(envoy, RECEIVED_REQUEST_BODY, Buffer::of(&bracketed));
     CONTINUE
   }
 
@@ -239,11 +324,35 @@ impl Recorder {
         Buffer::of(b"1"),
       )
     };
+    if self.body_mode == b"resp" {
+      (cb.set_header)(
+        envoy,
+        RESPONSE_HEADERS,
+        Buffer::of(b"content-length"),
+        Buffer::NULL,
+      );
+    }
     CONTINUE
   }
 
-  pub fn response_body(&mut self, eos: bool) -> u32 {
-    self.events.push(format!("response_body(eos={eos})"));
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  pub unsafe fn response_body(&mut self, cb: &Callbacks, envoy: *mut c_void, eos: bool) -> u32 {
+    if self.body_mode != b"resp" {
+      self.events.push(format!("response_body(eos={eos})"));
+      return CONTINUE;
+    }
+    self.events.push(format!(
+      "response_body(eos={eos}) received={} buffered={} request={} from_buffer={}",
+      shown(&body(cb, envoy, RECEIVED_RESPONSE_BODY)),
+      shown(&body(cb, envoy, BUFFERED_RESPONSE_BODY)),
+      shown(&body(cb, envoy, BUFFERED_REQUEST_BODY)),
+      (cb.received_buffered_response_body)(envoy),
+    ));
+    if !eos {
+      return STOP_ITERATION_AND_BUFFER;
+    }
+    (cb.append_body)(envoy, RECEIVED_RESPONSE_BODY, Buffer::of(b"!"));
     CONTINUE
   }
 
@@ -310,6 +419,20 @@ macro_rules! export_recorder {
         fn get_headers(envoy: *mut c_void, header_type: u32, result: *mut Header) -> bool;
         #[link_name = concat!($prefix, "callback_http_add_header")]
         fn add_header(envoy: *mut c_void, header_type: u32, key: Buffer, value: Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_set_header")]
+        fn set_header(envoy: *mut c_void, header_type: u32, key: Buffer, value: Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_body_chunks_size")]
+        fn get_body_chunks_size(envoy: *mut c_void, body_type: u32) -> usize;
+        #[link_name = concat!($prefix, "callback_http_get_body_chunks")]
+        fn get_body_chunks(envoy: *mut c_void, body_type: u32, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_append_body")]
+        fn append_body(envoy: *mut c_void, body_type: u32, data: Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_drain_body")]
+        fn drain_body(envoy: *mut c_void, body_type: u32, size: usize) -> bool;
+        #[link_name = concat!($prefix, "callback_http_received_buffered_request_body")]
+        fn received_buffered_request_body(envoy: *mut c_void) -> bool;
+        #[link_name = concat!($prefix, "callback_http_received_buffered_response_body")]
+        fn received_buffered_response_body(envoy: *mut c_void) -> bool;
         #[link_name = concat!($prefix, "callback_http_send_response")]
         fn send_response(
           envoy: *mut c_void,
@@ -326,7 +449,14 @@ macro_rules! export_recorder {
         get_headers_size,
         get_headers,
         add_header,
+        set_header,
         send_response,
+        get_body_chunks_size,
+        get_body_chunks,
+        append_body,
+        drain_body,
+        received_buffered_request_body,
+        received_buffered_response_body,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -369,11 +499,11 @@ macro_rules! export_recorder {
 
       #[export_name = concat!($prefix, "on_http_filter_request_body")]
       pub unsafe extern "C" fn request_body(
-        _envoy: *mut c_void,
+        envoy: *mut c_void,
         filter: *mut c_void,
         eos: bool,
       ) -> u32 {
-        recorder(filter).request_body(eos)
+        recorder(filter).request_body(&CALLBACKS, envoy, eos)
       }
 
       #[export_name = concat!($prefix, "on_http_filter_request_trailers")]
@@ -392,11 +522,11 @@ macro_rules! export_recorder {
 
       #[export_name = concat!($prefix, "on_http_filter_response_body")]
       pub unsafe extern "C" fn response_body(
-        _envoy: *mut c_void,
+        envoy: *mut c_void,
         filter: *mut c_void,
         eos: bool,
       ) -> u32 {
-        recorder(filter).response_body(eos)
+        recorder(filter).response_body(&CALLBACKS, envoy, eos)
       }
 
       #[export_name = concat!($prefix, "on_http_filter_response_trailers")]
@@ -470,6 +600,8 @@ mod tests {
   thread_local! {
     static ADDED: RefCell<Vec<(u32, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
     static SENT: RefCell<Option<u32>> = const { RefCell::new(None) };
+    static SET: RefCell<Vec<(u32, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+    static BODIES: RefCell<[Option<Vec<u8>>; 4]> = const { RefCell::new([None, None, None, None]) };
   }
 
   // A fake host whose request headers are `DENY` when `envoy` is non-null and empty otherwise.
@@ -479,12 +611,94 @@ mod tests {
     (b"x-request-id", b"abc"),
   ];
 
+  const BUFFER: [(&[u8], &[u8]); 2] = [(b":path", b"/"), (b"x-body", b"buffer")];
+  const ADD: [(&[u8], &[u8]); 1] = [(b"x-body", b"add")];
+  const RESP: [(&[u8], &[u8]); 1] = [(b"x-body", b"resp")];
+
   fn headers_of(envoy: *mut c_void, header_type: u32) -> &'static [(&'static [u8], &'static [u8])] {
-    if envoy.is_null() || header_type != REQUEST_HEADERS {
-      &[]
-    } else {
-      &DENY
+    if header_type != REQUEST_HEADERS {
+      return &[];
     }
+    match envoy as usize {
+      0 => &[],
+      1 => &BUFFER,
+      2 => &ADD,
+      3 => &RESP,
+      _ => &DENY,
+    }
+  }
+
+  fn host(n: usize) -> *mut c_void {
+    n as *mut c_void
+  }
+
+  fn set_bodies(bodies: [Option<&[u8]>; 4]) {
+    BODIES.with(|b| *b.borrow_mut() = bodies.map(|b| b.map(<[u8]>::to_vec)));
+  }
+
+  fn bodies() -> [Option<Vec<u8>>; 4] {
+    BODIES.with(|b| b.borrow().clone())
+  }
+
+  unsafe extern "C" fn set_header(
+    _: *mut c_void,
+    header_type: u32,
+    key: Buffer,
+    _: Buffer,
+  ) -> bool {
+    SET.with(|s| s.borrow_mut().push((header_type, key.bytes().to_vec())));
+    true
+  }
+
+  unsafe extern "C" fn get_body_chunks_size(_: *mut c_void, body_type: u32) -> usize {
+    BODIES.with(|b| {
+      b.borrow()[body_type as usize]
+        .as_ref()
+        .map_or(0, |b| usize::from(!b.is_empty()))
+    })
+  }
+
+  unsafe extern "C" fn get_body_chunks(_: *mut c_void, body_type: u32, out: *mut Buffer) -> bool {
+    BODIES.with(|b| match &b.borrow()[body_type as usize] {
+      Some(body) => {
+        if !body.is_empty() {
+          // The thread-local outlives the call; the recorder copies the bytes at once.
+          *out = Buffer {
+            ptr: body.as_ptr(),
+            length: body.len(),
+          };
+        }
+        true
+      },
+      None => false,
+    })
+  }
+
+  unsafe extern "C" fn append_body(_: *mut c_void, body_type: u32, data: Buffer) -> bool {
+    BODIES.with(|b| {
+      let mut b = b.borrow_mut();
+      let slot = &mut b[body_type as usize];
+      match slot {
+        Some(body) => body.extend_from_slice(data.bytes()),
+        None if body_type == BUFFERED_REQUEST_BODY => *slot = Some(data.bytes().to_vec()),
+        None => return false,
+      }
+      true
+    })
+  }
+
+  unsafe extern "C" fn drain_body(_: *mut c_void, body_type: u32, size: usize) -> bool {
+    BODIES.with(|b| match &mut b.borrow_mut()[body_type as usize] {
+      Some(body) => {
+        body.drain(.. size.min(body.len()));
+        true
+      },
+      None => false,
+    })
+  }
+
+  unsafe extern "C" fn received_buffered(_: *mut c_void) -> bool {
+    false
   }
 
   unsafe extern "C" fn get_header(
@@ -546,14 +760,76 @@ mod tests {
     get_headers_size,
     get_headers,
     add_header,
+    set_header,
     send_response,
+    get_body_chunks_size,
+    get_body_chunks,
+    append_body,
+    drain_body,
+    received_buffered_request_body: received_buffered,
+    received_buffered_response_body: received_buffered,
   };
 
   fn recorder_writing_to(path: &std::path::Path) -> Recorder {
     Recorder {
       trace_path: path.to_string_lossy().into_owned(),
       events: Vec::new(),
+      body_mode: Vec::new(),
     }
+  }
+
+  #[test]
+  fn buffers_the_request_body_and_sends_it_on_bracketed() {
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(1), false), CONTINUE);
+      assert_eq!(
+        SET.with(|s| s.borrow().clone()),
+        [(REQUEST_HEADERS, b"content-length".to_vec())]
+      );
+      set_bodies([Some(b"ab"), None, None, None]);
+      assert_eq!(
+        r.request_body(&CB, host(1), false),
+        STOP_ITERATION_AND_BUFFER
+      );
+      set_bodies([Some(b"c"), Some(b"ab"), None, None]);
+      assert_eq!(r.request_body(&CB, host(1), true), CONTINUE);
+    }
+    assert_eq!(bodies()[0].as_deref(), Some(&b"[abc]"[..]));
+    assert_eq!(bodies()[1].as_deref(), Some(&b""[..]));
+    assert_eq!(
+      r.events[1 ..],
+      [
+        "request_body(eos=false) received=ab buffered=- response=- from_buffer=false",
+        "request_body(eos=true) received=c buffered=ab response=- from_buffer=false",
+      ]
+    );
+  }
+
+  #[test]
+  fn adds_a_body_and_appends_to_the_response() {
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    set_bodies([None; 4]);
+    unsafe { r.request_headers(&CB, host(2), true) };
+    assert_eq!(r.events[1], "append_body(added)=true");
+    assert_eq!(bodies()[1].as_deref(), Some(&b"added"[..]));
+
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      r.request_headers(&CB, host(3), true);
+      set_bodies([None, None, Some(b"o"), None]);
+      assert_eq!(
+        r.response_body(&CB, host(3), false),
+        STOP_ITERATION_AND_BUFFER
+      );
+      set_bodies([None, None, Some(b"k"), Some(b"o")]);
+      assert_eq!(r.response_body(&CB, host(3), true), CONTINUE);
+    }
+    assert_eq!(bodies()[2].as_deref(), Some(&b"k!"[..]));
+    assert_eq!(
+      r.events[2],
+      "response_body(eos=true) received=k buffered=o request=- from_buffer=false"
+    );
   }
 
   #[test]
@@ -563,7 +839,7 @@ mod tests {
     let mut r = recorder_writing_to(&path);
     let envoy = std::ptr::null_mut();
     assert_eq!(unsafe { r.request_headers(&CB, envoy, false) }, CONTINUE);
-    assert_eq!(r.request_body(true), CONTINUE);
+    assert_eq!(unsafe { r.request_body(&CB, envoy, true) }, CONTINUE);
     assert_eq!(unsafe { r.response_headers(&CB, envoy, true) }, CONTINUE);
     assert_eq!(r.local_reply(503, b"d", false), CONTINUE);
     r.stream_complete();
@@ -593,7 +869,7 @@ mod tests {
   #[test]
   fn denies_requests_with_x_deny_and_masks_request_ids() {
     let mut r = recorder_writing_to(std::path::Path::new(""));
-    let envoy = std::ptr::dangling_mut::<c_void>();
+    let envoy = host(9);
     assert_eq!(
       unsafe { r.request_headers(&CB, envoy, true) },
       STOP_ITERATION
