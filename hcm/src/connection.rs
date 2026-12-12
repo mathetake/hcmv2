@@ -118,6 +118,7 @@ pub struct Settings {
   /// `http_protocol_options`.
   pub http1: Http1Settings,
   pub proxy_100_continue: bool,
+  pub proxy_status: Option<crate::proxy_status::ProxyStatus>,
 }
 
 impl Default for Settings {
@@ -138,6 +139,7 @@ impl Default for Settings {
       access_logs: Vec::new(),
       http1: Http1Settings::default(),
       proxy_100_continue: false,
+      proxy_status: None,
     }
   }
 }
@@ -486,7 +488,11 @@ impl Connection {
       self.set_deadline(Timer::ConnectionIdle, t.idle_ms);
     }
     if t.max_connection_duration_ms > 0 {
-      self.arm(Timer::ConnectionDuration, t.max_connection_duration_ms);
+      let ms = self.jittered(
+        t.max_connection_duration_ms,
+        t.max_connection_duration_jitter_ms,
+      );
+      self.arm(Timer::ConnectionDuration, ms);
     }
     self.take_actions()
   }
@@ -1526,6 +1532,14 @@ impl Connection {
       stream.chain.state().request_headers.as_ref(),
       &self.shared.settings.headers,
     );
+    if let Some(p) = &self.shared.settings.proxy_status {
+      let info = &stream.chain.state().info;
+      p.apply(
+        &mut headers,
+        &info.response_flags,
+        info.response_code_details.as_deref(),
+      );
+    }
     let mut out = Vec::new();
     self.codec.encode_informational(&headers, &mut out);
     self.send_downstream(out);
@@ -1543,6 +1557,14 @@ impl Connection {
       ServerHeader::AppendIfAbsent | ServerHeader::PassThrough => {},
     }
     request_headers::mutate_response_headers(h, request, &self.shared.settings.headers);
+    if let (Some(p), Some(s)) = (&self.shared.settings.proxy_status, &self.stream) {
+      let info = &s.chain.state().info;
+      p.apply(
+        h,
+        &info.response_flags,
+        info.response_code_details.as_deref(),
+      );
+    }
     // A tunnel's connection closes with it, and is no longer HTTP to say so.
     let tunneling = upgrade::is_upgrade(h);
     // An HTTP/1.0 response without a length ends with the connection.
@@ -1761,7 +1783,13 @@ impl Connection {
         },
         ChainOutput::ResponseHeaders { end_stream } => {
           // `ActiveStream::onLocalReply`: a 400 means a messaging error, so HTTP/1 drains.
-          if stream.chain.local_reply_status() == Some(400) {
+          if stream.chain.local_reply_status() == Some(400)
+            && !self
+              .shared
+              .settings
+              .http1
+              .stream_error_on_invalid_http_message
+          {
             self.closing = true;
           }
           let mut h = stream
@@ -2250,7 +2278,17 @@ impl Connection {
   fn start_drain(&mut self) {
     self.draining = true;
     self.idle_since_drain_start = !self.stream_begun;
-    self.arm(Timer::Drain, self.shared.settings.timeouts.drain_ms);
+    let t = self.shared.settings.timeouts;
+    let ms = self.jittered(t.drain_ms, t.drain_jitter_ms);
+    self.arm(Timer::Drain, ms);
+  }
+
+  /// `ms` plus a random part of `max_jitter`, picked anew each time as v1 does.
+  fn jittered(&self, ms: u64, max_jitter: u64) -> u64 {
+    match max_jitter {
+      0 => ms,
+      max => ms + self.shared.env.random() % max,
+    }
   }
 
   /// `onDrainTimeout`: the connection closes once it has no stream, right away if it had none
@@ -3255,8 +3293,12 @@ mod tests {
     }
 
     fn random(&self) -> u64 {
-      0
+      RANDOM.get()
     }
+  }
+
+  thread_local! {
+    static RANDOM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
   }
 
   #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -4778,6 +4820,66 @@ mod tests {
       *log.lock().unwrap(),
       vec!["local_reply(400)", "resp_headers(true)", "complete"]
     );
+  }
+
+  #[test]
+  fn proxy_status_names_a_local_reply_error_and_can_change_its_status() {
+    use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3 as hcm;
+    use hcm::http_connection_manager::ProxyStatusConfig;
+    let mut no_routes = route_to("backend");
+    no_routes.virtual_hosts[0].domains = vec!["elsewhere".to_string()];
+    let with_status = |set_recommended_response_code| Settings {
+      proxy_status: Some(crate::proxy_status::ProxyStatus::new(
+        &crate::with(|c: &mut ProxyStatusConfig| {
+          c.set_recommended_response_code = set_recommended_response_code;
+        }),
+        "envoy",
+      )),
+      ..test_settings()
+    };
+    let (mut c, _) =
+      connection_with_settings(Behavior::Pass, no_routes.clone(), with_status(false));
+    assert_eq!(
+      text(&c.on_downstream_data(GET, false)),
+      [
+        "DOWN:HTTP/1.1 404 Not Found\r\ndate: DATE\r\nserver: envoy\r\nproxy-status: envoy; \
+         error=destination_not_found; details=\"route_not_found; NR\"\r\ncontent-length: 0\r\n\r\n"
+      ]
+    );
+    let (mut c, _) = connection_with_settings(Behavior::Pass, no_routes, with_status(true));
+    assert!(text(&c.on_downstream_data(GET, false))[0].starts_with("DOWN:HTTP/1.1 500 Internal"),);
+    let (mut c, _) =
+      connection_with_settings(Behavior::Pass, route_to("backend"), with_status(true));
+    send(&mut c, GET, 1);
+    assert_eq!(
+      text(&c.on_upstream_data(1, OK, false)),
+      [OK_RESPONSE, "RELEASE1"]
+    );
+  }
+
+  #[test]
+  fn a_400_keeps_the_connection_if_invalid_messages_are_stream_errors() {
+    let settings = Settings {
+      http1: Http1Settings {
+        stream_error_on_invalid_http_message: true,
+        ..Default::default()
+      },
+      ..test_settings()
+    };
+    let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+    let t = text(&c.on_downstream_data(b"GET / HTTP/1.1\r\n\r\n", false));
+    assert_eq!(
+      t,
+      ["DOWN:HTTP/1.1 400 Bad Request\r\ndate: DATE\r\nserver: envoy\r\ncontent-length: 0\r\n\r\n"]
+    );
+    send(&mut c, GET, 1);
+    assert_eq!(
+      text(&c.on_upstream_data(1, OK, false)),
+      [OK_RESPONSE, "RELEASE1"]
+    );
+
+    let t = text(&c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: a/b\r\n\r\n", false));
+    assert_eq!(t[1 ..], ["CLOSE_DELAYED"], "a codec error still closes");
   }
 
   #[test]
@@ -6727,6 +6829,34 @@ mod tests {
       fire(&mut c, &clock, 1000, 1);
       assert_eq!(text(&fire(&mut c, &clock, 1500, 3)), ["CLOSE_DELAYED"]);
     });
+  }
+
+  #[test]
+  fn a_drain_is_extended_by_its_random_jitter() {
+    let t = TimeoutSettings {
+      max_connection_duration_ms: 1000,
+      drain_ms: 500,
+      drain_jitter_ms: 13,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    RANDOM.set(20);
+    let started = c.start();
+    send(&mut c, GET, 1);
+    let a = fire(&mut c, &clock, 1000, 1);
+    RANDOM.set(0);
+    assert_eq!(timers(&started), [set(1, 1000)], "no jitter is configured");
+    assert_eq!(timers(&a), [set(3, 507)], "20 % 13 more milliseconds");
+
+    let t = TimeoutSettings {
+      max_connection_duration_jitter_ms: 7,
+      ..t
+    };
+    let (mut c, _) = timed(t, route_to("backend"));
+    RANDOM.set(20);
+    let started = c.start();
+    RANDOM.set(0);
+    assert_eq!(timers(&started), [set(1, 1006)]);
   }
 
   #[test]

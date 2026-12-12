@@ -14,6 +14,7 @@ use crate::request_headers::{
   IpDetection,
 };
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
+use crate::proxy_status::ProxyStatus;
 use crate::router::{self, millis, RouterSettings, StrictHeader};
 use crate::runtime;
 use crate::upgrade::UpgradeConfig;
@@ -22,6 +23,7 @@ use envoy_types::pb::envoy::config::core::v3::http1_protocol_options as http1;
 use envoy_types::pb::envoy::config::core::v3::http_protocol_options::HeadersWithUnderscoresAction;
 use envoy_types::pb::envoy::config::core::v3::scheme_header_transformation::Transformation;
 use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
+use envoy_types::pb::envoy::r#type::v3::Percent;
 use envoy_types::pb::envoy::extensions::http::original_ip_detection::{
   custom_header::v3::CustomHeaderConfig,
   xff::v3::XffConfig,
@@ -32,6 +34,7 @@ use envoy_types::pb::envoy::extensions::filters::network::http_connection_manage
     CodecType,
     ForwardClientCertDetails,
     PathWithEscapedSlashesAction,
+    proxy_status_config::ProxyName,
     RouteSpecifier,
     ServerHeaderTransformation,
     StripPortMode,
@@ -76,6 +79,8 @@ pub struct Config {
   pub http1: Http1Settings,
   /// Upstream informational responses reach the client, which HCM v2 otherwise answers itself.
   pub proxy_100_continue: bool,
+  /// `proxy_status_config`.
+  pub proxy_status: Option<ProxyStatus>,
   /// The names of the fields that are set but that HCM v2 does not act on yet.
   pub unsupported: Vec<&'static str>,
   /// The route configuration fields that are set but not acted on.
@@ -89,11 +94,16 @@ pub struct TimeoutSettings {
   pub idle_ms: u64,
   /// `common_http_protocol_options.max_connection_duration`.
   pub max_connection_duration_ms: u64,
+  /// `common_http_protocol_options.max_connection_duration_jitter`: the most the duration is
+  /// extended by, at random.
+  pub max_connection_duration_jitter_ms: u64,
   /// `http1_safe_max_connection_duration`: the connection closes after its next request instead
   /// of draining.
   pub http1_safe_max_connection_duration: bool,
   /// `drain_timeout`: how long a draining connection stays open.
   pub drain_ms: u64,
+  /// `drain_timeout_jitter`: the most a connection's drain is extended by, at random.
+  pub drain_jitter_ms: u64,
   /// `stream_idle_timeout`.
   pub stream_idle_ms: u64,
   /// `request_timeout`: until the request is complete.
@@ -109,8 +119,10 @@ impl Default for TimeoutSettings {
     Self {
       idle_ms: 3_600_000,
       max_connection_duration_ms: 0,
+      max_connection_duration_jitter_ms: 0,
       http1_safe_max_connection_duration: false,
       drain_ms: 5000,
+      drain_jitter_ms: 0,
       stream_idle_ms: 300_000,
       request_ms: 0,
       request_headers_ms: 0,
@@ -134,11 +146,22 @@ impl TimeoutSettings {
     let ms = |d: &Option<Pb>, default: u64| d.as_ref().map_or(default, millis);
     let common = hcm.common_http_protocol_options.unwrap_or_default();
     let d = Self::default();
+    let jitter = |ms: u64, percent: &Option<Percent>| match percent {
+      Some(p) if p.value > 0.0 => (ms as f64 * p.value / 100.0).ceil() as u64,
+      _ => 0,
+    };
+    let drain_ms = ms(&hcm.drain_timeout, d.drain_ms);
+    let duration_ms = ms(&common.max_connection_duration, 0);
     Self {
       idle_ms: ms(&common.idle_timeout, d.idle_ms),
-      max_connection_duration_ms: ms(&common.max_connection_duration, 0),
+      max_connection_duration_ms: duration_ms,
+      max_connection_duration_jitter_ms: jitter(
+        duration_ms,
+        &common.max_connection_duration_jitter,
+      ),
       http1_safe_max_connection_duration: hcm.http1_safe_max_connection_duration,
-      drain_ms: ms(&hcm.drain_timeout, d.drain_ms),
+      drain_ms,
+      drain_jitter_ms: jitter(drain_ms, &hcm.drain_timeout_jitter),
       stream_idle_ms: ms(&hcm.stream_idle_timeout, d.stream_idle_ms),
       request_ms: ms(&hcm.request_timeout, 0),
       request_headers_ms: ms(&hcm.request_headers_timeout, 0),
@@ -201,13 +224,18 @@ impl Config {
     for c in &hcm.access_log {
       crate::access_log::parse(c).map_err(|e| format!("access_log: {e}"))?;
     }
+    let server_name = if hcm.server_name.is_empty() {
+      "envoy".to_string()
+    } else {
+      hcm.server_name.clone()
+    };
     Ok(Self {
       stat_prefix: hcm.stat_prefix.clone(),
-      server_name: if hcm.server_name.is_empty() {
-        "envoy".to_string()
-      } else {
-        hcm.server_name.clone()
-      },
+      proxy_status: hcm
+        .proxy_status_config
+        .as_ref()
+        .map(|c| ProxyStatus::new(c, &server_name)),
+      server_name,
       ignored_route_fields: router::ignored_fields(&route_config),
       route_config,
       http_filters,
@@ -556,10 +584,21 @@ fn strict_check_headers(router: &Router) -> Result<Vec<StrictHeader>, String> {
 
 /// `Http1::parseHttp1Settings` for the downstream codec.
 fn http1_settings(hcm: &HttpConnectionManager) -> Http1Settings {
+  let stream_error = hcm
+    .stream_error_on_invalid_http_message
+    .as_ref()
+    .is_some_and(|v| v.value);
   let Some(o) = &hcm.http_protocol_options else {
-    return Http1Settings::default();
+    return Http1Settings {
+      stream_error_on_invalid_http_message: stream_error,
+      ..Http1Settings::default()
+    };
   };
   Http1Settings {
+    stream_error_on_invalid_http_message: o
+      .override_stream_error_on_invalid_http_message
+      .as_ref()
+      .map_or(stream_error, |v| v.value),
     accept_http_10: o.accept_http_10,
     default_host_for_http_10: o.default_host_for_http_10.as_bytes().to_vec(),
     enable_trailers: o.enable_trailers,
@@ -589,9 +628,6 @@ fn unsupported_http1_fields(hcm: &HttpConnectionManager) -> Vec<&'static str> {
     Some(http1::header_key_format::HeaderFormat::StatefulFormatter(_))
   ) {
     fields.push("http_protocol_options.header_key_format.stateful_formatter");
-  }
-  if o.override_stream_error_on_invalid_http_message.is_some() {
-    fields.push("http_protocol_options.override_stream_error_on_invalid_http_message");
   }
   #[allow(deprecated)]
   if o.use_balsa_parser.as_ref().is_some_and(|v| !v.value) {
@@ -731,16 +767,26 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.max_request_headers_kb = None;
   hcm.delayed_close_timeout = None;
   hcm.drain_timeout = None;
+  hcm.drain_timeout_jitter = None;
+  hcm.stream_flush_timeout = None;
+  hcm.represent_ipv4_remote_address_as_ipv4_mapped_ipv6 = false;
   hcm.stream_idle_timeout = None;
   hcm.request_timeout = None;
   hcm.request_headers_timeout = None;
   hcm.http1_safe_max_connection_duration = false;
+  if let Some(c) = &mut hcm.proxy_status_config {
+    if !matches!(c.proxy_name, Some(ProxyName::UseNodeId(_))) {
+      hcm.proxy_status_config = None;
+    }
+  }
+  hcm.stream_error_on_invalid_http_message = None;
   if let Some(common) = &mut hcm.common_http_protocol_options {
     common.max_headers_count = None;
     common.headers_with_underscores_action = 0;
     common.max_requests_per_connection = None;
     common.idle_timeout = None;
     common.max_connection_duration = None;
+    common.max_connection_duration_jitter = None;
     common.max_stream_duration = None;
     if *common == Default::default() {
       hcm.common_http_protocol_options = None;
@@ -805,6 +851,7 @@ mod tests {
   use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::{
     http_connection_manager::{
       InternalAddressConfig,
+      ProxyStatusConfig,
       Tracing,
       UpgradeConfig as UpgradeConfigProto,
     },
@@ -960,9 +1007,43 @@ mod tests {
         allow_chunked_length: true,
         allow_custom_methods: true,
         proper_case_header_keys: true,
+        stream_error_on_invalid_http_message: false,
       }
     );
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+
+    let on = || Some(with(|v: &mut BoolValue| v.value = true));
+    hcm.stream_error_on_invalid_http_message = on();
+    assert!(
+      parse(&hcm)
+        .unwrap()
+        .http1
+        .stream_error_on_invalid_http_message
+    );
+    hcm.http_protocol_options = None;
+    let c = parse(&hcm).unwrap();
+    assert!(c.http1.stream_error_on_invalid_http_message);
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    hcm.http_protocol_options = Some(with(|o: &mut Http1ProtocolOptions| {
+      o.override_stream_error_on_invalid_http_message = Some(BoolValue::default());
+    }));
+    assert!(
+      !parse(&hcm)
+        .unwrap()
+        .http1
+        .stream_error_on_invalid_http_message,
+      "the codec's override wins"
+    );
+    hcm.stream_error_on_invalid_http_message = None;
+    hcm.http_protocol_options = Some(with(|o: &mut Http1ProtocolOptions| {
+      o.override_stream_error_on_invalid_http_message = on();
+    }));
+    assert!(
+      parse(&hcm)
+        .unwrap()
+        .http1
+        .stream_error_on_invalid_http_message
+    );
 
     hcm.http_protocol_options = Some(with(|o: &mut Http1ProtocolOptions| {
       o.header_key_format = format(http1::header_key_format::HeaderFormat::StatefulFormatter(
@@ -981,7 +1062,6 @@ mod tests {
       c.unsupported,
       [
         "http_protocol_options.header_key_format.stateful_formatter",
-        "http_protocol_options.override_stream_error_on_invalid_http_message",
         "http_protocol_options.use_balsa_parser",
         "http_protocol_options.ignore_http_11_upgrade"
       ]
@@ -1064,10 +1144,14 @@ mod tests {
     hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
       o.idle_timeout = pb(0);
       o.max_connection_duration = pb(2500);
+      o.max_connection_duration_jitter = Some(with(|p: &mut Percent| p.value = 10.0));
       o.max_stream_duration = pb(1500);
     }));
     hcm.http1_safe_max_connection_duration = true;
     hcm.drain_timeout = pb(100);
+    hcm.drain_timeout_jitter = Some(with(|p: &mut Percent| p.value = 2.5));
+    hcm.stream_flush_timeout = pb(10);
+    hcm.represent_ipv4_remote_address_as_ipv4_mapped_ipv6 = true;
     hcm.stream_idle_timeout = pb(0);
     hcm.request_timeout = pb(7000);
     hcm.request_headers_timeout = pb(250);
@@ -1077,8 +1161,10 @@ mod tests {
       TimeoutSettings {
         idle_ms: 0,
         max_connection_duration_ms: 2500,
+        max_connection_duration_jitter_ms: 250,
         http1_safe_max_connection_duration: true,
         drain_ms: 100,
+        drain_jitter_ms: 3,
         stream_idle_ms: 0,
         request_ms: 7000,
         request_headers_ms: 250,
@@ -1093,6 +1179,11 @@ mod tests {
     }));
     let c = parse(&hcm).unwrap();
     assert_eq!(c.timeouts.idle_ms, 3_600_000);
+    hcm.drain_timeout_jitter = Some(with(|p: &mut Percent| p.value = 0.0));
+    assert_eq!(parse(&hcm).unwrap().timeouts.drain_jitter_ms, 0);
+    hcm.drain_timeout = pb(0);
+    hcm.drain_timeout_jitter = Some(with(|p: &mut Percent| p.value = 50.0));
+    assert_eq!(parse(&hcm).unwrap().timeouts.drain_jitter_ms, 0);
     assert_eq!(c.unsupported, ["common_http_protocol_options"]);
   }
 
@@ -1242,6 +1333,42 @@ mod tests {
         "scheme_header_transformation"
       ]
     );
+  }
+
+  #[test]
+  fn proxy_status_config() {
+    let mut hcm = base();
+    assert_eq!(parse(&hcm).unwrap().proxy_status, None);
+    hcm.server_name = "s".to_string();
+    hcm.proxy_status_config = Some(with(|c: &mut ProxyStatusConfig| {
+      c.remove_details = true;
+      c.remove_connection_termination_details = true;
+      c.remove_response_flags = true;
+      c.set_recommended_response_code = true;
+    }));
+    let c = parse(&hcm).unwrap();
+    assert_eq!(
+      c.proxy_status,
+      Some(ProxyStatus {
+        proxy_name: "s".to_string(),
+        remove_details: true,
+        remove_response_flags: true,
+        set_recommended_response_code: true,
+      })
+    );
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    hcm.proxy_status_config = Some(with(|c: &mut ProxyStatusConfig| {
+      c.proxy_name = Some(ProxyName::LiteralProxyName("p".to_string()));
+    }));
+    let c = parse(&hcm).unwrap();
+    assert_eq!(c.proxy_status.unwrap().proxy_name, "p");
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    hcm.proxy_status_config = Some(with(|c: &mut ProxyStatusConfig| {
+      c.proxy_name = Some(ProxyName::UseNodeId(true));
+    }));
+    let c = parse(&hcm).unwrap();
+    assert_eq!(c.proxy_status.unwrap().proxy_name, "s");
+    assert_eq!(c.unsupported, ["proxy_status_config"]);
   }
 
   #[test]

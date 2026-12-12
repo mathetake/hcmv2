@@ -2553,6 +2553,27 @@ fn mask_appended_xff(s: &str, end: &str) -> String {
 /// `original_ip_detection_extensions`. The client connects from 127.0.0.1, and only 10.0.0.0/8 is
 /// internal.
 /// Cases whose behavior Envoy's runtime changes, run with and without runtime values.
+fn proxy_status_cases(prefix: &'static str) -> Vec<Case> {
+  let name = |n: &str| -> &'static str { format!("{prefix}_{n}").leak() };
+  vec![
+    (name("ok"), vec![get("/")]),
+    (
+      name("no_route"),
+      vec![req("/", "Host: noroute.example.com\r\n")],
+    ),
+    (name("upstream_down"), vec![get("/dead")]),
+    (name("route_timeout"), vec![get("/slow")]),
+    (
+      name("retried_reset"),
+      vec![req("/r/reset-first", "Host: retries.example.com\r\n")],
+    ),
+    (
+      name("missing_host"),
+      vec![Step::new(b"GET / HTTP/1.1\r\n\r\n")],
+    ),
+  ]
+}
+
 fn runtime_cases(prefix: &'static str) -> Vec<Case> {
   let runtime = "Host: runtime.example.com\r\n";
   let name = |n: &str| -> &'static str { format!("{prefix}_{n}").leak() };
@@ -2785,6 +2806,38 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           vec![Step::new(b"GET / HTTP/1.2\r\nHost: example.com\r\n\r\n")],
         ),
       ],
+    ),
+    (
+      Additions {
+        hcm: "stream_error_on_invalid_http_message: true\ndrain_timeout_jitter: {value: \
+              10}\nstream_flush_timeout: 1s",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "stream_error_missing_host_keeps_the_connection",
+          vec![Step::new(b"GET / HTTP/1.1\r\n\r\n"), get("/")],
+        ),
+        (
+          "stream_error_codec_error_closes",
+          vec![Step::new(b"GET / HTTP/1.1\r\nHost: a/b\r\n\r\n"), get("/")],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "proxy_status_config: {}",
+        ..Additions::default()
+      },
+      proxy_status_cases("proxy_status"),
+    ),
+    (
+      Additions {
+        hcm: "proxy_status_config: {literal_proxy_name: compat, remove_response_flags: true, \
+              set_recommended_response_code: true}",
+        ..Additions::default()
+      },
+      proxy_status_cases("proxy_status_recommended"),
     ),
   ]
 }

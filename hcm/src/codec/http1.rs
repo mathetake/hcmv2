@@ -36,6 +36,8 @@ pub struct Http1Settings {
   pub allow_custom_methods: bool,
   /// Write header keys in proper case (`header_key_format.proper_case_words`).
   pub proper_case_header_keys: bool,
+  /// `stream_error_on_invalid_http_message`: a `400` local reply leaves the connection open.
+  pub stream_error_on_invalid_http_message: bool,
 }
 
 impl Default for Http1Settings {
@@ -48,6 +50,7 @@ impl Default for Http1Settings {
       allow_chunked_length: false,
       allow_custom_methods: false,
       proper_case_header_keys: false,
+      stream_error_on_invalid_http_message: false,
     }
   }
 }

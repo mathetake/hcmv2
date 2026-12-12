@@ -36,6 +36,7 @@ pub mod local_reply;
 pub mod metadata;
 pub mod metrics;
 pub mod path;
+pub mod proxy_status;
 pub mod request_headers;
 pub mod response_flags;
 pub mod router;
@@ -175,6 +176,7 @@ impl HcmConfig {
             .map_err(|e| format!("access_log: {e}"))?,
           http1: config.http1.clone(),
           proxy_100_continue: config.proxy_100_continue,
+          proxy_status: config.proxy_status.clone(),
         },
         routes: Arc::new(
           router::RouteTable::new(&config.route_config)
