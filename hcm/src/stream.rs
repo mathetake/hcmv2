@@ -26,6 +26,8 @@ pub struct LocalReplyRequest {
   pub headers: Vec<(Vec<u8>, Vec<u8>)>,
   pub body: Vec<u8>,
   pub details: String,
+  /// The `grpc-status` of the reply to a gRPC request; mapped from `status` when unset.
+  pub grpc_status: Option<u32>,
 }
 
 /// The stream's route, picked when the request headers arrive and again after a filter clears
@@ -159,6 +161,7 @@ mod tests {
       headers: vec![],
       body: vec![],
       details: String::new(),
+      grpc_status: None,
     }
   }
 

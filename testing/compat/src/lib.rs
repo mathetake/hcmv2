@@ -484,6 +484,8 @@ const ROUTE_CONFIG: &str = r#"route_config:
       response_headers_to_add: [{header: {key: x-direct, value: "1"}}]
     - match: {prefix: "/empty-direct"}
       direct_response: {status: 204}
+    - match: {prefix: "/odd-direct"}
+      direct_response: {status: 503, body: {inline_string: "50% off ~ \u00e9\tnow\n"}}
     - match: {prefix: "/slow-idle"}
       route: {cluster: backend, timeout: 0s, idle_timeout: 0.3s}
     - match: {prefix: "/slow-body-idle"}

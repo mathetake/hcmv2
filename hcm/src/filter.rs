@@ -47,6 +47,8 @@ pub struct LocalReply {
   pub body: Vec<u8>,
   /// The response code details.
   pub details: String,
+  /// The `grpc-status` of the reply to a gRPC request; mapped from `status` when unset.
+  pub grpc_status: Option<u32>,
 }
 
 /// What a filter can see and do while one of its hooks runs.

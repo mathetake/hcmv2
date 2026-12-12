@@ -1,6 +1,7 @@
 //! A test HTTP filter that records the hooks it sees and the headers in each, and appends one JSON
 //! line per stream to the file named by its filter config. It adds `x-recorder: 1` to requests and
-//! `x-recorder-resp: 1` to responses, and replies 403 to requests with an `x-deny` header.
+//! `x-recorder-resp: 1` to responses, and replies to requests with an `x-deny` header: with the
+//! status it names, or 403.
 //!
 //! The compatibility tests run it in both HCMs, so the same logic is exported under both symbol
 //! namespaces by [`export_recorder!`]: `hcm_v2_recorder_v1` uses Envoy's `envoy_dynamic_module_*`
@@ -177,6 +178,7 @@ impl Recorder {
       )
     };
     if denied {
+      let status = deny_status(unsafe { deny.bytes() });
       let (k, v) = (b"x-denied", b"yes");
       let mut headers = [Header {
         key_ptr: k.as_ptr(),
@@ -187,7 +189,7 @@ impl Recorder {
       unsafe {
         (cb.send_response)(
           envoy,
-          403,
+          status,
           headers.as_mut_ptr(),
           headers.len(),
           Buffer::of(b"denied"),
@@ -441,10 +443,29 @@ macro_rules! export_recorder {
   };
 }
 
+/// The status of the reply to an `x-deny` request: the header's value if it is a final status,
+/// or 403.
+fn deny_status(value: &[u8]) -> u32 {
+  std::str::from_utf8(value)
+    .ok()
+    .and_then(|v| v.parse().ok())
+    .filter(|s| (200 .. 600).contains(s))
+    .unwrap_or(403)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
   use std::cell::RefCell;
+
+  #[test]
+  fn x_deny_names_the_reply_status() {
+    assert_eq!(deny_status(b"200"), 200);
+    assert_eq!(deny_status(b"599"), 599);
+    for v in [&b"1"[..], b"", b"abc", b"199", b"600", b"-200", b"\xff"] {
+      assert_eq!(deny_status(v), 403, "{v:?}");
+    }
+  }
 
   thread_local! {
     static ADDED: RefCell<Vec<(u32, Vec<u8>)>> = const { RefCell::new(Vec::new()) };

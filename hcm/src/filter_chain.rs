@@ -103,6 +103,7 @@ pub struct FilterChain {
   local_reply_sender: Option<usize>,
   local_reply_status: Option<u32>,
   is_head_request: bool,
+  is_grpc_request: bool,
   reset: bool,
 }
 
@@ -117,6 +118,7 @@ impl FilterChain {
       local_reply_sender: None,
       local_reply_status: None,
       is_head_request: false,
+      is_grpc_request: false,
       reset: false,
     }
   }
@@ -131,6 +133,11 @@ impl FilterChain {
 
   pub fn set_head_request(&mut self, is_head: bool) {
     self.is_head_request = is_head;
+  }
+
+  /// Local replies to a gRPC request are trailers-only gRPC responses.
+  pub fn set_grpc_request(&mut self, is_grpc: bool) {
+    self.is_grpc_request = is_grpc;
   }
 
   pub fn request_ended(&self) -> bool {
@@ -504,9 +511,10 @@ impl FilterChain {
       return Flow::Continue;
     }
 
-    let headers_only = reply.body.is_empty() || self.is_head_request;
+    let headers_only = self.is_grpc_request || reply.body.is_empty() || self.is_head_request;
+    let grpc = self.is_grpc_request.then_some(self.is_head_request);
     let state = &mut self.state;
-    let headers = local_reply_headers(&reply, |h| state.apply_route_response_headers(h));
+    let headers = local_reply_headers(&reply, grpc, |h| state.apply_route_response_headers(h));
     self.state.response_headers = Some(headers);
     self.state.response_trailers = None;
     self
@@ -565,6 +573,7 @@ impl FilterCallbacks for StreamCallbacks<'_> {
       headers: reply.headers,
       body: reply.body,
       details: reply.details,
+      grpc_status: reply.grpc_status,
     });
   }
 
@@ -587,8 +596,11 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
 /// The response headers of a local reply, as `Http::Utility::prepareLocalReply` builds them.
 /// `route` changes them as the stream's route says, before the sender's headers are added.
+/// `grpc` is set for a gRPC request, to whether it is a HEAD request: the reply is then a
+/// trailers-only gRPC response carrying the body as its message.
 pub fn local_reply_headers(
   reply: &LocalReplyRequest,
+  grpc: Option<bool>,
   route: impl FnOnce(&mut HeaderMap),
 ) -> HeaderMap {
   let mut h = HeaderMap::new();
@@ -596,6 +608,21 @@ pub fn local_reply_headers(
   route(&mut h);
   for (k, v) in &reply.headers {
     h.add(k, v);
+  }
+  if let Some(is_head) = grpc {
+    h.set_in_place(b":status", b"200");
+    h.set_in_place(b"content-type", b"application/grpc");
+    if h.get(b"grpc-status").is_none_or(<[u8]>::is_empty) {
+      let status = reply
+        .grpc_status
+        .unwrap_or_else(|| http_to_grpc_status(reply.status));
+      h.set_in_place(b"grpc-status", status.to_string().as_bytes());
+    }
+    if !reply.body.is_empty() && !is_head {
+      h.set_in_place(b"grpc-message", &percent_encode(&reply.body));
+    }
+    h.remove(b"content-length");
+    return h;
   }
   if reply.body.is_empty() {
     h.remove(b"content-length");
@@ -607,6 +634,31 @@ pub fn local_reply_headers(
     }
   }
   h
+}
+
+/// `Grpc::Utility::httpToGrpcStatus`.
+fn http_to_grpc_status(status: u32) -> u32 {
+  match status {
+    400 => 13,
+    401 => 16,
+    403 => 7,
+    404 => 12,
+    429 | 502 | 503 | 504 => 14,
+    _ => 2,
+  }
+}
+
+/// `Http::Utility::PercentEncoding::encode`, which escapes what a `grpc-message` cannot carry.
+fn percent_encode(value: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(value.len());
+  for &b in value {
+    if !(b' ' .. b'~').contains(&b) || b == b'%' {
+      out.extend_from_slice(format!("%{b:02X}").as_bytes());
+    } else {
+      out.push(b);
+    }
+  }
+  out
 }
 
 #[cfg(test)]
@@ -661,6 +713,7 @@ mod tests {
         headers: vec![(b"x-reply".to_vec(), self.name.as_bytes().to_vec())],
         body: body.as_bytes().to_vec(),
         details: "test".to_string(),
+        ..Default::default()
       });
     }
   }
@@ -1088,6 +1141,24 @@ mod tests {
   }
 
   #[test]
+  fn local_reply_to_a_grpc_request_is_trailers_only() {
+    let (mut c, _) = chain(vec![Script {
+      reply_on_request_headers: Some((403, "denied")),
+      ..Default::default()
+    }]);
+    c.set_grpc_request(true);
+    assert_eq!(
+      c.decode_headers(true),
+      vec![ChainOutput::ResponseHeaders { end_stream: true }]
+    );
+    let h = c.state().response_headers.clone().unwrap();
+    assert_eq!(h.get(b":status"), Some(&b"200"[..]));
+    assert_eq!(h.get(b"grpc-status"), Some(&b"7"[..]));
+    assert_eq!(h.get(b"grpc-message"), Some(&b"denied"[..]));
+    assert_eq!(c.local_reply_status(), Some(403));
+  }
+
+  #[test]
   fn local_reply_reset_by_a_filter() {
     let (mut c, _) = chain(vec![
       Script {
@@ -1144,6 +1215,7 @@ mod tests {
       headers: vec![],
       body: b"ignored".to_vec(),
       details: "late".to_string(),
+      grpc_status: None,
     });
     assert_eq!(c.poll(), vec![ChainOutput::Reset]);
     assert_eq!(
@@ -1167,13 +1239,111 @@ mod tests {
       ],
       body: b"{}".to_vec(),
       details: String::new(),
+      grpc_status: None,
     };
-    let h = local_reply_headers(&reply, |_| {});
+    let h = local_reply_headers(&reply, None, |_| {});
     assert_eq!(h.get(b"content-length"), Some(&b"2"[..]));
     assert_eq!(h.get(b"content-type"), Some(&b"application/json"[..]));
     reply.body.clear();
-    let h = local_reply_headers(&reply, |_| {});
+    let h = local_reply_headers(&reply, None, |_| {});
     assert!(!h.contains(b"content-length"));
     assert!(!h.contains(b"content-type"));
+  }
+
+  fn grpc_reply(status: u32, body: &[u8]) -> LocalReplyRequest {
+    LocalReplyRequest {
+      filter_index: 0,
+      status,
+      headers: vec![],
+      body: body.to_vec(),
+      details: String::new(),
+      grpc_status: None,
+    }
+  }
+
+  fn entries(h: &HeaderMap) -> Vec<(String, String)> {
+    h.iter()
+      .map(|(k, v)| {
+        (
+          String::from_utf8_lossy(k).into_owned(),
+          String::from_utf8_lossy(v).into_owned(),
+        )
+      })
+      .collect()
+  }
+
+  #[test]
+  fn grpc_local_reply_headers_follow_prepare_local_reply() {
+    let mut reply = grpc_reply(503, b"no healthy upstream");
+    reply.headers = vec![(b"content-type".to_vec(), b"text/html".to_vec())];
+    let h = local_reply_headers(&reply, Some(false), |h| {
+      h.add(b"x-route", b"1");
+      h.add(b"content-length", b"7");
+    });
+    assert_eq!(
+      entries(&h),
+      [
+        (":status", "200"),
+        ("x-route", "1"),
+        ("content-type", "application/grpc"),
+        ("grpc-status", "14"),
+        ("grpc-message", "no healthy upstream"),
+      ]
+      .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+  }
+
+  #[test]
+  fn grpc_local_reply_status_sources() {
+    let mut reply = grpc_reply(504, b"");
+    reply.grpc_status = Some(4);
+    let h = local_reply_headers(&reply, Some(false), |_| {});
+    assert_eq!(h.get(b"grpc-status"), Some(&b"4"[..]));
+    assert!(!h.contains(b"grpc-message"));
+    // A grpc-status the sender or the route set is kept; an empty one is not.
+    reply.headers = vec![(b"grpc-status".to_vec(), b"9".to_vec())];
+    let h = local_reply_headers(&reply, Some(false), |_| {});
+    assert_eq!(h.get(b"grpc-status"), Some(&b"9"[..]));
+    reply.headers = vec![(b"grpc-status".to_vec(), b"".to_vec())];
+    let h = local_reply_headers(&reply, Some(false), |_| {});
+    assert_eq!(h.get(b"grpc-status"), Some(&b"4"[..]));
+    reply.headers.clear();
+    let h = local_reply_headers(&reply, Some(false), |h| h.add(b"grpc-status", b"3"));
+    assert_eq!(h.get(b"grpc-status"), Some(&b"3"[..]));
+  }
+
+  #[test]
+  fn grpc_local_reply_to_a_head_request_has_no_message() {
+    let h = local_reply_headers(&grpc_reply(404, b"gone"), Some(true), |_| {});
+    assert_eq!(h.get(b"grpc-status"), Some(&b"12"[..]));
+    assert!(!h.contains(b"grpc-message"));
+  }
+
+  #[test]
+  fn http_statuses_map_to_grpc_statuses() {
+    for (http, grpc) in [
+      (400, 13),
+      (401, 16),
+      (403, 7),
+      (404, 12),
+      (429, 14),
+      (502, 14),
+      (503, 14),
+      (504, 14),
+      (200, 2),
+      (408, 2),
+      (500, 2),
+    ] {
+      assert_eq!(http_to_grpc_status(http), grpc, "{http}");
+    }
+  }
+
+  #[test]
+  fn percent_encoding_escapes_what_a_grpc_message_cannot_carry() {
+    assert_eq!(percent_encode(b""), b"");
+    assert_eq!(percent_encode(b"plain text }|"), b"plain text }|");
+    assert_eq!(percent_encode(b"100%"), b"100%25");
+    assert_eq!(percent_encode(b"a\nb\t~"), b"a%0Ab%09%7E");
+    assert_eq!(percent_encode(&[0x7f, 0xc3, 0xa9, 0x00]), b"%7F%C3%A9%00");
   }
 }

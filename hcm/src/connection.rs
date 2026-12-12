@@ -672,9 +672,14 @@ impl Connection {
       request_headers,
       ..Default::default()
     };
+    let is_grpc = state
+      .request_headers
+      .as_ref()
+      .is_some_and(router::is_grpc_request);
     let filters = self.shared.filters.iter().map(|f| f.create()).collect();
     let mut chain = FilterChain::new(state, filters);
     chain.set_head_request(is_head);
+    chain.set_grpc_request(is_grpc);
     ActiveStream {
       id,
       chain,
@@ -1028,16 +1033,18 @@ impl Connection {
           Timer::Retry => self.do_retry(),
           Timer::StreamIdle => {
             if self.deadline_passed(timer) {
-              self.stream_timeout("stream timeout", "stream_idle_timeout");
+              self.stream_timeout("stream timeout", "stream_idle_timeout", None);
             }
           },
-          Timer::Request => self.stream_timeout("request timeout", "request_overall_timeout"),
+          Timer::Request => self.stream_timeout("request timeout", "request_overall_timeout", None),
           Timer::RequestHeaders => {
-            self.stream_timeout("request header timeout", "request_header_timeout")
+            self.stream_timeout("request header timeout", "request_header_timeout", None)
           },
-          Timer::StreamDuration => {
-            self.stream_timeout("downstream duration timeout", "max_duration_timeout")
-          },
+          Timer::StreamDuration => self.stream_timeout(
+            "downstream duration timeout",
+            "max_duration_timeout",
+            Some(GRPC_DEADLINE_EXCEEDED),
+          ),
           Timer::ConnectionIdle => {
             if self.deadline_passed(timer) {
               self.on_connection_idle();
@@ -1200,7 +1207,7 @@ impl Connection {
 
   /// The HCM's local reply when a stream timer fires: 504 once the request is complete and 408
   /// before, as `maybeRequestTimeoutCode` says; a reset if the response started.
-  fn stream_timeout(&mut self, body: &str, details: &str) {
+  fn stream_timeout(&mut self, body: &str, details: &str, grpc_status: Option<u32>) {
     if !self.stream_begun {
       return;
     }
@@ -1217,11 +1224,9 @@ impl Connection {
     stream.retry_pending = false;
     // Unlike a codec error, the filters hear of the reply even if the response started, and the
     // stream is reset then.
-    stream.chain.state_mut().request_local_reply(router_reply(
-      status,
-      body.to_string(),
-      details.to_string(),
-    ));
+    let mut reply = router_reply(status, body.to_string(), details.to_string());
+    reply.grpc_status = grpc_status;
+    stream.chain.state_mut().request_local_reply(reply);
     let out = stream.chain.poll();
     self.apply(out);
     self.maybe_finish();
@@ -1506,6 +1511,7 @@ impl Connection {
         headers,
         body,
         details: details.to_string(),
+        grpc_status: None,
       });
     let out = stream.chain.poll();
     self.apply(out);
@@ -1535,6 +1541,8 @@ fn early_rejection(h: &HeaderMap) -> Option<(u32, &'static str)> {
   None
 }
 
+const GRPC_DEADLINE_EXCEEDED: u32 = 4;
+
 /// A local reply from the router, which no filter sent, so every encoder filter sees it.
 fn router_reply(status: u32, body: String, details: String) -> LocalReplyRequest {
   router_reply_with(status, body.into_bytes(), vec![], &details)
@@ -1552,6 +1560,7 @@ fn router_reply_with(
     headers,
     body,
     details: details.to_string(),
+    grpc_status: None,
   }
 }
 
@@ -1737,6 +1746,7 @@ mod tests {
             headers: vec![(b"x-denied".to_vec(), b"yes".to_vec())],
             body: b"denied".to_vec(),
             details: "test".to_string(),
+            grpc_status: None,
           });
           return HeadersStatus::StopIteration;
         },
@@ -2271,12 +2281,15 @@ mod tests {
       b"POST /a%2fb HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\n\r\n",
       false,
     ));
-    assert!(
-      t[0].starts_with("DOWN:HTTP/1.1 400 Bad Request\r\n"),
-      "{t:?}"
+    assert_eq!(
+      t,
+      [
+        "DOWN:HTTP/1.1 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: 13\r\ndate: \
+         DATE\r\nserver: envoy\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+        "CLOSE_DELAYED"
+      ],
+      "a gRPC request gets a 400 as a gRPC reply instead of a redirect"
     );
-    assert!(!t[0].contains("location"), "{t:?}");
-    assert_eq!(t[1], "CLOSE_DELAYED");
   }
 
   #[test]
@@ -3764,6 +3777,96 @@ mod tests {
     assert_eq!(timers(&a), [set(1, 1000)]);
     let up = text(&c.on_upstream_ready(1));
     assert!(up[0].contains("grpc-timeout: 1000m\r\n"), "{up:?}");
+  }
+
+  const GRPC_DENY: &[u8] =
+    b"POST /svc/M HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\nx-deny: \
+    1\r\ncontent-length: 0\r\n\r\n";
+
+  #[test]
+  fn a_local_reply_to_a_grpc_request_is_trailers_only() {
+    let (mut c, log) = connection(Behavior::Deny);
+    let t = text(&c.on_downstream_data(GRPC_DENY, false));
+    assert_eq!(
+      t,
+      [
+        "DOWN:HTTP/1.1 200 OK\r\nx-denied: yes\r\ncontent-type: application/grpc\r\ngrpc-status: \
+         7\r\ngrpc-message: denied\r\ndate: DATE\r\nserver: envoy\r\ncontent-length: 0\r\n\r\n"
+      ]
+    );
+    assert!(
+      log
+        .lock()
+        .unwrap()
+        .contains(&"local_reply(403)".to_string()),
+      "the filters hear the HTTP status"
+    );
+    assert_eq!(send(&mut c, GET, 1).len(), 1, "the connection is kept");
+  }
+
+  #[test]
+  fn a_grpc_request_with_another_content_type_gets_an_http_reply() {
+    let (mut c, _) = connection(Behavior::Deny);
+    let req =
+      String::from_utf8_lossy(GRPC_DENY).replace("application/grpc", "application/grpc-web");
+    let t = text(&c.on_downstream_data(req.as_bytes(), false));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 403 Forbidden\r\n"), "{t:?}");
+    assert!(t[0].ends_with("\r\n\r\ndenied"), "{t:?}");
+  }
+
+  #[test]
+  fn an_early_rejection_of_a_grpc_request_is_trailers_only_and_closes() {
+    let (mut c, _) = connection(Behavior::Pass);
+    let t = text(&c.on_downstream_data(
+      b"POST /svc/M HTTP/1.1\r\ncontent-type: application/grpc+proto\r\ncontent-length: 0\r\n\r\n",
+      false,
+    ));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
+    assert!(t[0].contains("\r\ngrpc-status: 13\r\n"), "{t:?}");
+    assert!(!t[0].contains("grpc-message"), "{t:?}");
+    assert!(
+      t[0].contains("connection: close"),
+      "a 400 still drains: {t:?}"
+    );
+    assert_eq!(t[1], "CLOSE_DELAYED");
+  }
+
+  #[test]
+  fn the_max_stream_duration_of_a_grpc_request_is_deadline_exceeded() {
+    let t = TimeoutSettings {
+      max_stream_duration_ms: 2000,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    c.on_downstream_data(
+      b"POST /svc/M HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\ncontent-length: \
+        0\r\n\r\n",
+      false,
+    );
+    c.on_upstream_ready(1);
+    let a = text(&fire(&mut c, &clock, 2000, 1));
+    assert!(a[1].contains("\r\ngrpc-status: 4\r\n"), "{a:?}");
+    assert!(
+      a[1].contains("\r\ngrpc-message: downstream duration timeout\r\n"),
+      "{a:?}"
+    );
+  }
+
+  #[test]
+  fn a_grpc_stream_idle_timeout_maps_the_http_status() {
+    let t = TimeoutSettings {
+      stream_idle_ms: 1000,
+      ..TimeoutSettings::none()
+    };
+    let (mut c, clock) = timed(t, route_to("backend"));
+    c.on_downstream_data(
+      b"POST /svc/M HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\ncontent-length: \
+        0\r\n\r\n",
+      false,
+    );
+    c.on_upstream_ready(1);
+    let a = text(&fire(&mut c, &clock, 1000, 1));
+    assert!(a[1].contains("\r\ngrpc-status: 14\r\n"), "a 504: {a:?}");
   }
 
   #[test]

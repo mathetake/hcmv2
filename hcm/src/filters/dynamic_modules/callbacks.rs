@@ -246,6 +246,8 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response(
       headers,
       body,
       details,
+      // As Envoy's HTTP filter does: a 200 to a gRPC request is OK, other codes are mapped.
+      grpc_status: (status_code == 200).then_some(0),
     });
   });
 }
@@ -653,6 +655,7 @@ mod tests {
         headers: vec![(b"x-reason".to_vec(), b"no".to_vec())],
         body: b"denied".to_vec(),
         details: "dynamic_module".to_string(),
+        grpc_status: None,
       }]
     );
   }
@@ -671,6 +674,23 @@ mod tests {
       );
     });
     assert_eq!(f.cb.replies[0].details, "custom");
+    assert_eq!(f.cb.replies[0].grpc_status, None);
+  }
+
+  #[test]
+  fn send_response_with_200_is_grpc_ok() {
+    let mut f = Fixture::new();
+    f.hook(|obj| unsafe {
+      envoy_dynamic_module_v2_callback_http_send_response(
+        obj,
+        200,
+        std::ptr::null_mut(),
+        0,
+        buf(b"fine"),
+        buf(b""),
+      );
+    });
+    assert_eq!(f.cb.replies[0].grpc_status, Some(0));
   }
 
   #[test]

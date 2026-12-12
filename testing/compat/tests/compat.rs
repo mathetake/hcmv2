@@ -553,10 +553,82 @@ fn timeout_cases() -> Vec<(&'static str, Vec<Step>)> {
   ]
 }
 
+fn grpc(path: &str, headers: &str) -> Step {
+  Step::new(
+    format!(
+      "POST {path} HTTP/1.1\r\nHost: example.com\r\nContent-Type: \
+       application/grpc\r\n{headers}Content-Length: 0\r\n\r\n"
+    )
+    .as_bytes(),
+  )
+}
+
+fn grpc_cases() -> Vec<(&'static str, Vec<Step>)> {
+  vec![
+    ("grpc_filter_reply", vec![grpc("/", "x-deny: 1\r\n")]),
+    ("grpc_filter_reply_ok", vec![grpc("/", "x-deny: 200\r\n")]),
+    (
+      "grpc_filter_reply_keeps_the_connection",
+      vec![grpc("/", "x-deny: 503\r\n"), get("/")],
+    ),
+    ("grpc_direct_response", vec![grpc("/direct", "")]),
+    (
+      "grpc_message_is_percent_encoded",
+      vec![grpc("/odd-direct", "")],
+    ),
+    ("grpc_missing_cluster", vec![grpc("/missing-cluster", "")]),
+    ("grpc_dead_cluster", vec![grpc("/dead", "")]),
+    ("grpc_route_timeout", vec![grpc("/slow", "")]),
+    ("grpc_max_stream_duration", vec![grpc("/slow-duration", "")]),
+    ("grpc_stream_idle_timeout", vec![grpc("/slow-idle", "")]),
+    (
+      "grpc_route_not_found",
+      vec![Step::new(
+        b"POST /x HTTP/1.1\r\nHost: noroute.example.com\r\nContent-Type: \
+          application/grpc\r\nContent-Length: 0\r\n\r\n",
+      )],
+    ),
+    (
+      "grpc_missing_host",
+      vec![Step::new(
+        b"POST / HTTP/1.1\r\nContent-Type: application/grpc\r\nContent-Length: 0\r\n\r\n",
+      )],
+    ),
+    (
+      "grpc_head_request",
+      vec![Step::new(
+        b"HEAD /direct HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/grpc\r\n\r\n",
+      )],
+    ),
+    (
+      "grpc_proto_content_type",
+      vec![Step::new(
+        b"POST /direct HTTP/1.1\r\nHost: example.com\r\nContent-Type: \
+          application/grpc+proto\r\nContent-Length: 0\r\n\r\n",
+      )],
+    ),
+    (
+      "grpc_web_is_not_grpc",
+      vec![Step::new(
+        b"POST /direct HTTP/1.1\r\nHost: example.com\r\nContent-Type: \
+          application/grpc-web\r\nContent-Length: 0\r\n\r\n",
+      )],
+    ),
+    (
+      "grpc_reply_before_the_request_is_complete",
+      vec![Step::new(
+        b"POST /direct HTTP/1.1\r\nHost: example.com\r\nContent-Type: \
+          application/grpc\r\nContent-Length: 10\r\n\r\nhello",
+      )],
+    ),
+  ]
+}
+
 fn cases() -> Vec<(&'static str, Vec<Step>)> {
   let mut cases = routing_cases();
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());
+  cases.extend(grpc_cases());
   cases.extend(vec![
     (
       "get",
