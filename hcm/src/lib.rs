@@ -120,6 +120,7 @@ const RUNTIME_EVENT: u64 = 1;
 struct HcmConfig {
   shared: Arc<Shared>,
   delayed_close_timeout: Duration,
+  add_proxy_protocol_connection_state: bool,
   /// The events that filters' configurations schedule on the main thread.
   events: Option<Arc<config_env::ConfigEvents>>,
   /// Asks for the runtime refresh that worker threads need while the configuration lives.
@@ -198,6 +199,7 @@ impl HcmConfig {
         env: Box::new(SystemEnvironment),
       }),
       delayed_close_timeout: config.delayed_close_timeout,
+      add_proxy_protocol_connection_state: config.add_proxy_protocol_connection_state,
       events: config_env::events(),
       runtime_wake: None,
       rds: config
@@ -266,6 +268,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
     Box::new(HcmFilter {
       connection: Connection::new(self.shared.clone()),
       delayed_close_timeout: self.delayed_close_timeout,
+      add_proxy_protocol_connection_state: self.add_proxy_protocol_connection_state,
       upstreams: Vec::new(),
       waker: None,
       timers: Vec::new(),
@@ -292,6 +295,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
 struct HcmFilter {
   connection: Connection,
   delayed_close_timeout: Duration,
+  add_proxy_protocol_connection_state: bool,
   /// The connection's upstream IDs and the Envoy IDs of their connections.
   upstreams: Vec<(UpstreamId, u64)>,
   /// The filter's scheduler, which timers fire through.
@@ -533,6 +537,9 @@ fn certificates<ENF: EnvoyNetworkFilter>(envoy: &ENF) -> request_headers::Certif
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   fn on_new_connection(&mut self, envoy: &mut ENF) -> DataStatus {
     envoy.set_delayed_close_timeout(self.delayed_close_timeout);
+    if self.add_proxy_protocol_connection_state {
+      envoy.add_proxy_protocol_connection_state();
+    }
     self.connection.set_buffer_limit(envoy.get_buffer_limit());
     let waker = self.waker(envoy);
     self.connection.set_waker(waker);
@@ -870,6 +877,15 @@ mod tests {
     assert!(c.shared.filters.is_empty());
     assert_eq!(c.shared.settings.max_request_headers_bytes, 60 * 1024);
     assert_eq!(c.delayed_close_timeout, Duration::from_secs(1));
+    assert!(c.add_proxy_protocol_connection_state);
+  }
+
+  #[test]
+  fn config_without_proxy_protocol_connection_state() {
+    let mut h = HttpConnectionManager::decode(&hcm(vec![])[..]).unwrap();
+    h.add_proxy_protocol_connection_state = Some(Default::default());
+    let c = HcmConfig::new(&h.encode_to_vec()).unwrap();
+    assert!(!c.add_proxy_protocol_connection_state);
   }
 
   #[test]

@@ -88,6 +88,8 @@ pub struct Config {
   pub max_requests_per_connection: u32,
   /// How long the connection waits for the client to close first after an error reply.
   pub delayed_close_timeout: Duration,
+  /// Upstream PROXY protocol transport sockets send the downstream connection's addresses.
+  pub add_proxy_protocol_connection_state: bool,
   pub timeouts: TimeoutSettings,
   /// `upgrade_configs`.
   pub upgrades: Vec<UpgradeConfig>,
@@ -231,6 +233,13 @@ impl Config {
         ))
       },
     }
+    // Envoy builds without the universal header validator.
+    if let Some(v) = &hcm.typed_header_validation_config {
+      return Err(format!(
+        "This Envoy binary does not support header validator extensions.: '{}'",
+        v.name
+      ));
+    }
     let (route_config, rds) = match &hcm.route_specifier {
       Some(RouteSpecifier::RouteConfig(rc)) => (rc.clone(), None),
       Some(RouteSpecifier::Rds(rds)) => {
@@ -317,6 +326,10 @@ impl Config {
           )
         },
       ),
+      add_proxy_protocol_connection_state: hcm
+        .add_proxy_protocol_connection_state
+        .as_ref()
+        .is_none_or(|v| v.value),
       timeouts: TimeoutSettings::new(&hcm),
       upgrades,
       upgrade_filters,
@@ -941,6 +954,10 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.forward_client_cert_details = 0;
   hcm.set_current_client_cert_details = None;
   hcm.forward_client_cert_matcher = None;
+  // Envoy does not implement `path_normalization_options`, and reads `http3_protocol_options` only
+  // for the HTTP/3 codec, which HCM v2 rejects.
+  hcm.path_normalization_options = None;
+  hcm.http3_protocol_options = None;
   hcm.server_header_transformation = 0;
   hcm.normalize_path = None;
   hcm.merge_slashes = false;
@@ -951,6 +968,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.forward_proto_config = None;
   hcm.max_request_headers_kb = None;
   hcm.delayed_close_timeout = None;
+  hcm.add_proxy_protocol_connection_state = None;
   hcm.drain_timeout = None;
   hcm.drain_timeout_jitter = None;
   hcm.stream_flush_timeout = None;
@@ -1586,6 +1604,8 @@ mod tests {
     }));
     hcm.append_local_overload = true;
     hcm.record_route_resolution_stats = true;
+    hcm.path_normalization_options = Some(Default::default());
+    hcm.http3_protocol_options = Some(Default::default());
     assert_eq!(
       parse(&hcm).unwrap().unsupported,
       vec![
@@ -2169,6 +2189,16 @@ mod tests {
     );
     assert!(err(&|h| h.codec_type = CodecType::Http2 as i32)
       .contains("codec_type HTTP2 is not supported yet"));
+    assert_eq!(
+      err(&|h| {
+        h.typed_header_validation_config = Some(with(
+          |t: &mut envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig| {
+            t.name = "uhv".to_string()
+          },
+        ))
+      }),
+      "This Envoy binary does not support header validator extensions.: 'uhv'"
+    );
     assert_eq!(
       err(&|h| h.route_specifier = Some(RouteSpecifier::Rds(Default::default()))),
       "rds: config_source is required"

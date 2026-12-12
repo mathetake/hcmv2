@@ -147,6 +147,19 @@ fn hedge_response(behavior: &str, first_attempt: bool) -> &'static [u8] {
 fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
   let mut buf = Vec::new();
   loop {
+    let Some((entry, len)) = proxy_header(&buf) else {
+      if fill(&mut conn, &mut buf).is_none() {
+        return;
+      }
+      continue;
+    };
+    if let Some(entry) = entry {
+      log.lock().unwrap().push(entry.into_bytes());
+    }
+    buf.drain(.. len);
+    break;
+  }
+  loop {
     let Some((raw, path, body, close)) = read_request(&mut conn, &mut buf) else {
       return;
     };
@@ -1389,6 +1402,8 @@ const ROUTE_CONFIG: &str = r#"route_config:
       - header: {key: x-peer-fingerprint, value: "%DOWNSTREAM_PEER_FINGERPRINT_256%"}
       - header: {key: x-peer-cert, value: "%DOWNSTREAM_PEER_CERT%"}
       - header: {key: x-peer-cert-chain, value: "%DOWNSTREAM_PEER_CERT_CHAIN%"}
+    - match: {prefix: "/proxied"}
+      route: {cluster: proxied}
     - match: {prefix: "/", tls_context: {presented: true}}
       direct_response: {status: 200, body: {inline_string: presented}}
     - match: {prefix: "/", tls_context: {presented: false}}
@@ -2149,6 +2164,24 @@ static_resources:
     type: STATIC
     load_assignment:
       cluster_name: backend
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: proxied
+    type: STATIC
+    upstream_bind_config: {{source_address: {{address: 127.0.0.3, port_value: 0}}}}
+    transport_socket:
+      name: envoy.transport_sockets.upstream_proxy_protocol
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport
+        config: {{version: V1}}
+        transport_socket:
+          name: envoy.transport_sockets.raw_buffer
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer
+    load_assignment:
+      cluster_name: proxied
       endpoints:
       - lb_endpoints:
         - endpoint:

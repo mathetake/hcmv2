@@ -90,6 +90,10 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       vec![req("/info", "Host: tls.example.com\r\n")],
     ),
     (
+      "proxy_protocol_state",
+      vec![req("/proxied", "Host: tls.example.com\r\n")],
+    ),
+    (
       "internal_only_headers",
       vec![req(
         "/",
@@ -2880,6 +2884,12 @@ fn proxy_protocol_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       .as_bytes(),
     )
   };
+  let upstream = || {
+    Step::new(
+      b"PROXY TCP4 10.1.2.3 192.0.2.1 5555 443\r\nGET /proxied HTTP/1.1\r\nHost: \
+        tls.example.com\r\n\r\n",
+    )
+  };
   let proxied = |hcm| Additions {
     proxy_protocol: true,
     hcm,
@@ -2906,7 +2916,20 @@ fn proxy_protocol_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     ),
     (
       proxied(""),
-      vec![("proxy_protocol_without_ports", vec![behind(443)])],
+      vec![
+        ("proxy_protocol_without_ports", vec![behind(443)]),
+        ("proxy_protocol_upstream", vec![upstream()]),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "add_proxy_protocol_connection_state: false",
+        ..Additions::default()
+      },
+      vec![(
+        "proxy_protocol_upstream_without_state",
+        vec![req("/proxied", "Host: tls.example.com\r\n")],
+      )],
     ),
   ]
 }
