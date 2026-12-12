@@ -886,6 +886,8 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     }
   }
   hcm.stream_error_on_invalid_http_message = None;
+  hcm.append_local_overload = false;
+  hcm.record_route_resolution_stats = false;
   if let Some(common) = &mut hcm.common_http_protocol_options {
     common.max_headers_count = None;
     common.headers_with_underscores_action = 0;
@@ -1430,6 +1432,8 @@ mod tests {
       t.match_upstream = true
     }));
     hcm.forward_client_cert_details = ForwardClientCertDetails::SanitizeSet as i32;
+    hcm.append_local_overload = true;
+    hcm.record_route_resolution_stats = true;
     assert_eq!(
       parse(&hcm).unwrap().unsupported,
       vec![
