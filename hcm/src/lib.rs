@@ -123,6 +123,7 @@ impl HcmConfig {
             .map(|c| access_log::AccessLog::new(c).map(Arc::new))
             .collect::<Result<_, _>>()
             .map_err(|e| format!("access_log: {e}"))?,
+          http1: config.http1.clone(),
         },
         routes: Arc::new(
           router::RouteTable::new(&config.route_config)

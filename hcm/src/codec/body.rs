@@ -259,7 +259,13 @@ pub fn encode_data(framing: Framing, data: &[u8], end_stream: bool, out: &mut Ve
 /// Encodes trailers, which end the message. They are only representable with chunked framing.
 /// Unless `enabled`, they end the body without being sent, as Envoy does without
 /// `enable_trailers`.
-pub fn encode_trailers(framing: Framing, trailers: &HeaderMap, enabled: bool, out: &mut Vec<u8>) {
+pub fn encode_trailers(
+  framing: Framing,
+  trailers: &HeaderMap,
+  enabled: bool,
+  proper_case: bool,
+  out: &mut Vec<u8>,
+) {
   if !enabled {
     return encode_data(framing, &[], true, out);
   }
@@ -268,11 +274,32 @@ pub fn encode_trailers(framing: Framing, trailers: &HeaderMap, enabled: bool, ou
   }
   out.extend_from_slice(b"0\r\n");
   for (k, v) in trailers.iter() {
-    out.extend_from_slice(k);
-    out.extend_from_slice(b": ");
-    out.extend_from_slice(v);
-    out.extend_from_slice(b"\r\n");
+    write_header(out, k, v, proper_case);
   }
+  out.extend_from_slice(b"\r\n");
+}
+
+/// Writes a header line, with its key in proper case (`ProperCaseHeaderKeyFormatter`) if asked:
+/// the first letter and every letter after a character that is neither a letter nor a digit is
+/// upper case.
+pub fn write_header(out: &mut Vec<u8>, key: &[u8], value: &[u8], proper_case: bool) {
+  if proper_case {
+    let mut capitalize = true;
+    for &c in key {
+      out.push(
+        if capitalize {
+          c.to_ascii_uppercase()
+        } else {
+          c
+        },
+      );
+      capitalize = !c.is_ascii_alphanumeric();
+    }
+  } else {
+    out.extend_from_slice(key);
+  }
+  out.extend_from_slice(b": ");
+  out.extend_from_slice(value);
   out.extend_from_slice(b"\r\n");
 }
 
@@ -428,16 +455,16 @@ mod tests {
     let mut out = Vec::new();
     let mut t = HeaderMap::new();
     t.add(b"a", b"b");
-    encode_trailers(Framing::Chunked, &t, true, &mut out);
+    encode_trailers(Framing::Chunked, &t, true, false, &mut out);
     assert_eq!(out, b"0\r\na: b\r\n\r\n");
 
     let mut out = Vec::new();
-    encode_trailers(Framing::Chunked, &t, false, &mut out);
+    encode_trailers(Framing::Chunked, &t, false, false, &mut out);
     assert_eq!(out, b"0\r\n\r\n");
 
     let mut out = Vec::new();
-    encode_trailers(Framing::Length(1), &t, true, &mut out);
-    encode_trailers(Framing::Length(1), &t, false, &mut out);
+    encode_trailers(Framing::Length(1), &t, true, false, &mut out);
+    encode_trailers(Framing::Length(1), &t, false, false, &mut out);
     encode_data(Framing::None, b"x", true, &mut out);
     assert!(out.is_empty());
     encode_data(Framing::Length(1), b"x", true, &mut out);

@@ -18,6 +18,8 @@ pub mod json;
 pub struct StreamInfo<'a> {
   /// When the stream started, in milliseconds since the epoch.
   pub start_ms: u64,
+  /// `%PROTOCOL%` is `HTTP/1.0` rather than `HTTP/1.1`.
+  pub http10: bool,
   /// When the format is evaluated, in milliseconds since the epoch.
   pub now_ms: u64,
   /// The client's address: trusted from `x-forwarded-for`, or the connection's peer.
@@ -735,7 +737,13 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       }
       Some(Cow::Borrowed(truncate(v, *max_length)))
     },
-    Piece::Protocol => Some(Cow::Borrowed(b"HTTP/1.1")),
+    Piece::Protocol => Some(Cow::Borrowed(
+      if info.http10 {
+        b"HTTP/1.0"
+      } else {
+        b"HTTP/1.1"
+      },
+    )),
     Piece::ResponseCode => owned(info.response_code.unwrap_or(0).to_string()),
     Piece::ResponseCodeDetails { allow_whitespaces } => {
       let d = info.response_code_details?;
@@ -1186,6 +1194,20 @@ mod tests {
     assert_eq!(
       fmt("%PROTOCOL% %RESPONSE_CODE% %ROUTE_NAME% %UPSTREAM_CLUSTER% %UPSTREAM_CLUSTER_RAW%"),
       "HTTP/1.1 503 r1 backend backend"
+    );
+    let ctx = Context {
+      request_headers: None,
+      response_headers: None,
+      response_trailers: None,
+      local_reply_body: b"",
+      info: StreamInfo {
+        http10: true,
+        ..info()
+      },
+    };
+    assert_eq!(
+      Format::parse("%PROTOCOL%", false).unwrap().format(&ctx),
+      b"HTTP/1.0"
     );
     assert_eq!(
       fmt("%RESPONSE_CODE_DETAILS%|%RESPONSE_CODE_DETAILS(ALLOW_WHITESPACES)%"),

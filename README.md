@@ -7,7 +7,8 @@ connections. It isn't tied to one HTTP version.
 
 ## Status
 
-Early. It speaks HTTP/1.1 only, parsed with `httparse`. It is the last filter of its filter chain
+Early. It speaks HTTP/1.1, and HTTP/1.0 with `accept_http_10`, parsed with `httparse` and following
+`http_protocol_options`. It is the last filter of its filter chain
 and sends requests upstream over connections it takes from, and returns to, the cluster's TCP
 connection pool, through the network filter upstream ABI. It routes with an inline `route_config` as
 Envoy's router does: virtual hosts and their match trees, route matches including URI templates, redirects, direct responses, weighted clusters,

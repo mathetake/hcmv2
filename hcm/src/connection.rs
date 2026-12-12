@@ -3,7 +3,7 @@
 //! [`Action`]s.
 
 use crate::access_log::AccessLog;
-use crate::codec::http1::{ClientEvent, Http1Client, Http1Server};
+use crate::codec::http1::{ClientEvent, Http1Client, Http1Server, Http1Settings};
 use crate::codec::{
   reason_phrase,
   request_line,
@@ -111,6 +111,8 @@ pub struct Settings {
   pub upgrades: Vec<UpgradeConfig>,
   pub local_reply: Option<Arc<LocalReplyConfig>>,
   pub access_logs: Vec<Arc<AccessLog>>,
+  /// `http_protocol_options`.
+  pub http1: Http1Settings,
 }
 
 impl Default for Settings {
@@ -129,6 +131,7 @@ impl Default for Settings {
       upgrades: Vec::new(),
       local_reply: None,
       access_logs: Vec::new(),
+      http1: Http1Settings::default(),
     }
   }
 }
@@ -306,6 +309,10 @@ pub struct Connection {
   /// The drain sequence started: responses say `connection: close`, and the connection closes
   /// when the drain timeout fires.
   draining: bool,
+  /// Downstream bytes are being processed. A connection that closes after a stream meanwhile
+  /// waits for the client, as Envoy's `onData` closes it again with a delay before its first close
+  /// flushes.
+  dispatching: bool,
   /// The connection had no stream when draining started.
   idle_since_drain_start: bool,
   /// The max connection duration passed with `http1_safe_max_connection_duration`: the next
@@ -342,6 +349,7 @@ impl Connection {
       shared.settings.max_request_headers_bytes,
     );
     codec.set_underscore_action(shared.settings.headers_with_underscores);
+    codec.set_settings(shared.settings.http1.clone());
     Self {
       shared,
       codec,
@@ -367,6 +375,7 @@ impl Connection {
       duration_ms: 0,
       saw_data: false,
       draining: false,
+      dispatching: false,
       idle_since_drain_start: false,
       soft_drain: false,
       requests: 0,
@@ -428,7 +437,9 @@ impl Connection {
     if !self.closed {
       self.saw_data |= !data.is_empty();
       self.codec.dispatch(data, end_stream);
+      self.dispatching = true;
       self.pump();
+      self.dispatching = false;
     }
     self.take_actions()
   }
@@ -987,6 +998,7 @@ impl Connection {
         connection_id: self.downstream.id,
         requested_server_name: self.downstream.requested_server_name.as_str().into(),
         timing,
+        http10: self.codec.http10(),
         ..Default::default()
       },
       local_reply_config: self.shared.settings.local_reply.clone(),
@@ -1145,9 +1157,17 @@ impl Connection {
     request_headers::mutate_response_headers(h, request, &self.shared.settings.headers);
     // A tunnel's connection closes with it, and is no longer HTTP to say so.
     let tunneling = upgrade::is_upgrade(h);
-    if !tunneling && (self.closing || self.draining || self.last_stream || !self.codec.keep_alive())
-    {
+    // An HTTP/1.0 response without a length ends with the connection.
+    let http10 = self.codec.http10();
+    let close = self.closing
+      || self.draining
+      || self.last_stream
+      || !self.codec.keep_alive()
+      || (http10 && !h.contains(b"content-length"));
+    if close && !tunneling {
       h.add(b"connection", b"close");
+    } else if http10 && !close {
+      h.add(b"connection", b"keep-alive");
     }
   }
 
@@ -2220,7 +2240,7 @@ impl Connection {
     self.codec.on_stream_complete(id);
     self.finish_upstream(reusable);
     if self.closing || self.last_stream || self.codec.is_closed() {
-      self.close();
+      self.close_with(self.closing || self.dispatching);
     }
   }
 
@@ -3021,6 +3041,96 @@ mod tests {
     let t = text(&c.on_upstream_data(1, OK, false));
     assert!(t[0].contains("connection: close\r\n"));
     assert_eq!(t[1 ..], ["RELEASE1", "CLOSE"]);
+  }
+
+  fn http10_connection() -> Connection {
+    let settings = Settings {
+      http1: Http1Settings {
+        accept_http_10: true,
+        ..Default::default()
+      },
+      ..test_settings()
+    };
+    connection_with_settings(Behavior::Pass, route_to("backend"), settings).0
+  }
+
+  #[test]
+  fn http10_requests_are_answered_in_http10() {
+    let mut c = http10_connection();
+    let up = send(&mut c, b"GET / HTTP/1.0\r\nhost: h\r\n\r\n", 1);
+    assert!(
+      up[0].starts_with("UP1:GET / HTTP/1.1\r\nhost: h\r\n"),
+      "{up:?}"
+    );
+    let t = text(&c.on_upstream_data(1, OK, false));
+    assert_eq!(
+      t,
+      [
+        "DOWN:HTTP/1.0 200 OK\r\ncontent-length: 0\r\nx-envoy-upstream-service-time: 5\r\ndate: \
+         DATE\r\nserver: envoy\r\nconnection: close\r\n\r\n",
+        "RELEASE1",
+        "CLOSE"
+      ]
+    );
+  }
+
+  #[test]
+  fn http10_requests_can_keep_the_connection_alive() {
+    let mut c = http10_connection();
+    let keep_alive = b"GET / HTTP/1.0\r\nhost: h\r\nconnection: keep-alive\r\n\r\n";
+    send(&mut c, keep_alive, 1);
+    let t = text(&c.on_upstream_data(1, OK, false));
+    assert!(
+      t[0].ends_with("server: envoy\r\nconnection: keep-alive\r\n\r\n"),
+      "{t:?}"
+    );
+    assert_eq!(t[1 ..], ["RELEASE1"]);
+    assert!(!c.is_closed());
+
+    send(&mut c, keep_alive, 2);
+    let t = text(&c.on_upstream_data(
+      2,
+      b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n",
+      false,
+    ));
+    assert_eq!(
+      t,
+      [
+        "DOWN:HTTP/1.0 200 OK\r\nx-envoy-upstream-service-time: 5\r\ndate: DATE\r\nserver: \
+         envoy\r\nconnection: close\r\n\r\nab",
+        "RELEASE2",
+        "CLOSE"
+      ],
+      "a response without a length ends with the connection"
+    );
+  }
+
+  #[test]
+  fn http10_needs_accept_http_10() {
+    let (mut c, _) = connection(Behavior::Pass);
+    let t = text(&c.on_downstream_data(b"GET / HTTP/1.0\r\nhost: h\r\n\r\n", false));
+    assert!(
+      t[0].starts_with("DOWN:HTTP/1.1 426 Upgrade Required\r\n"),
+      "{t:?}"
+    );
+  }
+
+  #[test]
+  fn a_local_reply_to_a_connection_close_request_waits_for_the_client() {
+    let mut rc = route_to("backend");
+    rc.virtual_hosts[0].domains = vec!["elsewhere".to_string()];
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+    let t = text(&c.on_downstream_data(
+      b"GET / HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n",
+      false,
+    ));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 404 Not Found\r\n"), "{t:?}");
+    assert!(t[0].contains("connection: close\r\n"), "{t:?}");
+    assert_eq!(
+      t[1 ..],
+      ["CLOSE_DELAYED"],
+      "Envoy closes again with a delay before the reply is flushed"
+    );
   }
 
   #[test]

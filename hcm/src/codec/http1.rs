@@ -19,11 +19,50 @@ use std::collections::VecDeque;
 pub const DEFAULT_MAX_HEADERS: usize = 100;
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 60 * 1024;
 
+/// `Http1Settings`: the HCM's `http_protocol_options`, as the downstream codec applies them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Http1Settings {
+  /// Serve HTTP/1.0 requests instead of answering them with `426`.
+  pub accept_http_10: bool,
+  /// The authority of an HTTP/1.0 request without a `host` header.
+  pub default_host_for_http_10: Vec<u8>,
+  /// Decode and encode trailers instead of dropping them.
+  pub enable_trailers: bool,
+  /// Read an absolute-form request target as a URL rather than as the path.
+  pub allow_absolute_url: bool,
+  /// Serve a chunked request that also has a `content-length` header, dropping the header.
+  pub allow_chunked_length: bool,
+  /// Accept any method that is a token.
+  pub allow_custom_methods: bool,
+  /// Write header keys in proper case (`header_key_format.proper_case_words`).
+  pub proper_case_header_keys: bool,
+}
+
+impl Default for Http1Settings {
+  fn default() -> Self {
+    Self {
+      accept_http_10: false,
+      default_host_for_http_10: Vec::new(),
+      enable_trailers: false,
+      allow_absolute_url: true,
+      allow_chunked_length: false,
+      allow_custom_methods: false,
+      proper_case_header_keys: false,
+    }
+  }
+}
+
 /// `ServerConnectionImpl::handlePath`: an origin-form target is the path; an absolute-form one,
 /// which the HCM allows by default, replaces the authority and sets the scheme and path.
-fn handle_path(headers: &mut HeaderMap, method: &[u8], url: Vec<u8>) -> Result<(), CodecError> {
+fn handle_path(
+  headers: &mut HeaderMap,
+  method: &[u8],
+  url: Vec<u8>,
+  allow_absolute_url: bool,
+) -> Result<(), CodecError> {
   let is_connect = method == b"CONNECT";
-  if is_connect || url[0] == b'/' || (method == b"OPTIONS" && url[0] == b'*') {
+  if is_connect || url[0] == b'/' || (method == b"OPTIONS" && url[0] == b'*') || !allow_absolute_url
+  {
     headers.add(b":path", &url);
     return Ok(());
   }
@@ -45,13 +84,13 @@ fn handle_path(headers: &mut HeaderMap, method: &[u8], url: Vec<u8>) -> Result<(
 
 /// The error for a request line `httparse` rejects for its version: Envoy's codec accepts any
 /// `HTTP/d.d` and asks for an upgrade from versions other than 1.1.
-fn unsupported_version(buf: &[u8]) -> CodecError {
+fn unsupported_version(buf: &[u8], allow_custom_methods: bool) -> CodecError {
   let line = buf.split(|c| *c == b'\n').next().unwrap_or_default();
   let line = line.strip_suffix(b"\r").unwrap_or(line);
   let parts: Vec<&[u8]> = line.split(|c| *c == b' ').collect();
   match parts[..] {
     [method, url, version]
-      if request_line::method_is_valid(method)
+      if (allow_custom_methods || request_line::method_is_valid(method))
         && request_line::url_is_valid(url, method == b"CONNECT")
         && request_line::version_is_valid(version) =>
     {
@@ -61,17 +100,23 @@ fn unsupported_version(buf: &[u8]) -> CodecError {
   }
 }
 
-/// Returns the message framing from the `transfer-encoding` and `content-length` headers.
-fn request_or_response_framing(headers: &HeaderMap) -> Result<Option<Framing>, CodecError> {
+/// Returns the message framing from the `transfer-encoding` and `content-length` headers. With
+/// `allow_chunked_length`, a chunked message may also have a `content-length`, which the caller
+/// drops.
+fn request_or_response_framing(
+  headers: &HeaderMap,
+  allow_chunked_length: bool,
+) -> Result<Option<Framing>, CodecError> {
   let te = headers.get_all(b"transfer-encoding");
   let cl = headers.get_all(b"content-length");
   if !te.is_empty() {
-    if !cl.is_empty() {
+    let chunked = te.len() == 1 && te[0].trim_ascii().eq_ignore_ascii_case(b"chunked");
+    if !cl.is_empty() && !(allow_chunked_length && chunked) {
       return Err(CodecError::BadRequest(
         "http1.content_length_and_chunked_not_allowed",
       ));
     }
-    if te.len() != 1 || !te[0].trim_ascii().eq_ignore_ascii_case(b"chunked") {
+    if !chunked {
       return Err(CodecError::NotImplemented(
         "http1.invalid_transfer_encoding",
       ));
@@ -161,10 +206,7 @@ fn parse_content_length(v: &[u8]) -> Option<u64> {
 }
 
 fn write_header(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
-  out.extend_from_slice(key);
-  out.extend_from_slice(b": ");
-  out.extend_from_slice(value);
-  out.extend_from_slice(b"\r\n");
+  body::write_header(out, key, value, false);
 }
 
 fn status_of(headers: &HeaderMap) -> u32 {
@@ -188,6 +230,8 @@ struct ActiveRequest {
   id: StreamId,
   is_head: bool,
   keep_alive: bool,
+  /// An HTTP/1.0 request, answered in HTTP/1.0.
+  http10: bool,
   /// The request upgrades the connection: everything after its head is raw bytes.
   upgrade: bool,
 }
@@ -202,7 +246,7 @@ pub struct Http1Server {
   max_header_bytes: usize,
   active: Option<ActiveRequest>,
   response_framing: Framing,
-  enable_trailers: bool,
+  settings: Http1Settings,
   underscores: UnderscoreAction,
 }
 
@@ -224,7 +268,7 @@ impl Http1Server {
       max_header_bytes,
       active: None,
       response_framing: Framing::None,
-      enable_trailers: false,
+      settings: Http1Settings::default(),
       underscores: UnderscoreAction::Allow,
     }
   }
@@ -233,9 +277,18 @@ impl Http1Server {
     self.underscores = action;
   }
 
+  pub fn set_settings(&mut self, settings: Http1Settings) {
+    self.settings = settings;
+  }
+
   /// Decode and encode trailers instead of dropping them, like `enable_trailers` in Envoy.
   pub fn set_enable_trailers(&mut self, enabled: bool) {
-    self.enable_trailers = enabled;
+    self.settings.enable_trailers = enabled;
+  }
+
+  /// Whether the active request is HTTP/1.0.
+  pub fn http10(&self) -> bool {
+    self.active.is_some_and(|a| a.http10)
   }
 
   /// Whether the connection can serve another request after the current one.
@@ -285,7 +338,15 @@ impl Http1Server {
       Err(httparse::Error::TooManyHeaders) => {
         return Err(CodecError::HeadersTooLarge("http1.too_many_headers"));
       },
-      Err(httparse::Error::Version) => return Err(unsupported_version(&self.buf)),
+      Err(httparse::Error::Version) => {
+        let e = unsupported_version(&self.buf, self.settings.allow_custom_methods);
+        if self.settings.accept_http_10 && matches!(e, CodecError::UpgradeRequired(_)) {
+          // Envoy's codec serves any version but HTTP/1.1 as HTTP/1.0.
+          self.rewrite_version_as_http10();
+          return self.parse_head();
+        }
+        return Err(e);
+      },
       Err(_) => return Err(CodecError::BadRequest("http1.codec_error")),
     };
     if consumed > self.max_header_bytes {
@@ -294,7 +355,9 @@ impl Http1Server {
     let method = req.method.unwrap_or_default().as_bytes().to_vec();
     let path = req.path.unwrap_or_default().as_bytes().to_vec();
     let is_connect = method == b"CONNECT";
-    if !request_line::method_is_valid(&method) || !request_line::url_is_valid(&path, is_connect) {
+    if !(self.settings.allow_custom_methods || request_line::method_is_valid(&method))
+      || !request_line::url_is_valid(&path, is_connect)
+    {
       return Err(CodecError::BadRequest("http1.codec_error"));
     }
 
@@ -311,8 +374,18 @@ impl Http1Server {
       }
       wire.add(h.name.as_bytes(), h.value);
     }
-    let framing = request_or_response_framing(&wire)?.unwrap_or(Framing::None);
-    let keep_alive = !wire.has_token(b"connection", b"close");
+    let framing = request_or_response_framing(&wire, self.settings.allow_chunked_length)?
+      .unwrap_or(Framing::None);
+    if framing == Framing::Chunked {
+      wire.remove(b"content-length");
+    }
+    // `HeaderUtility::shouldCloseConnection`.
+    let http10 = req.version == Some(0);
+    let keep_alive = if http10 {
+      wire.has_token(b"connection", b"keep-alive")
+    } else {
+      !wire.has_token(b"connection", b"close")
+    } && !wire.has_token(b"proxy-connection", b"close");
 
     let mut headers = HeaderMap::new();
     for (k, v) in wire.iter() {
@@ -327,10 +400,21 @@ impl Http1Server {
     {
       return Err(CodecError::BadRequest("http1.connection_header_rejected"));
     }
-    handle_path(&mut headers, &method, path)?;
+    handle_path(
+      &mut headers,
+      &method,
+      path,
+      self.settings.allow_absolute_url,
+    )?;
     headers.add(b":method", &method);
-    if req.version != Some(1) {
+    if req.version != Some(1) && !(http10 && self.settings.accept_http_10) {
       return Err(CodecError::UpgradeRequired("low_version"));
+    }
+    if http10
+      && !headers.contains(b":authority")
+      && !self.settings.default_host_for_http_10.is_empty()
+    {
+      headers.add(b":authority", &self.settings.default_host_for_http_10);
     }
     if !headers
       .get(b":authority")
@@ -346,12 +430,13 @@ impl Http1Server {
       id,
       is_head: method == b"HEAD",
       keep_alive: keep_alive && !upgrade,
+      http10,
       upgrade,
     });
     let decoder = if upgrade {
       Some(BodyDecoder::raw())
     } else {
-      BodyDecoder::new(framing, self.enable_trailers)
+      BodyDecoder::new(framing, self.settings.enable_trailers)
     };
     self.pending.push_back(ServerEvent::Headers {
       stream: id,
@@ -372,6 +457,21 @@ impl Http1Server {
       None => ServerState::WaitResponse(id),
     };
     Ok(true)
+  }
+
+  /// Replaces the `HTTP/d.d` that ends the request line, which [`unsupported_version`] checked.
+  fn rewrite_version_as_http10(&mut self) {
+    let end = self
+      .buf
+      .iter()
+      .position(|c| *c == b'\n')
+      .unwrap_or(self.buf.len());
+    let end = if self.buf[.. end].ends_with(b"\r") {
+      end - 1
+    } else {
+      end
+    };
+    self.buf[end - 8 .. end].copy_from_slice(b"HTTP/1.0");
   }
 
   fn fail(&mut self, e: CodecError) -> Option<ServerEvent> {
@@ -447,8 +547,23 @@ impl ServerCodec for Http1Server {
     out: &mut Vec<u8>,
   ) {
     let is_head = self.active.is_some_and(|a| a.is_head);
+    let http10 = self.http10();
+    let proper_case = self.settings.proper_case_header_keys;
+    let write_header = |out: &mut Vec<u8>, k: &[u8], v: &[u8]| {
+      body::write_header(out, k, v, proper_case);
+    };
     let status = status_of(headers);
-    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", status, reason_phrase(status)).as_bytes());
+    let version = if http10 { "1.0" } else { "1.1" };
+    if http10 && !headers.contains(b"content-length") {
+      // `setShouldDrainConnectionUponCompletion`: without a length, an HTTP/1.0 response may end
+      // with the connection.
+      if let Some(a) = self.active.as_mut() {
+        a.keep_alive = false;
+      }
+    }
+    out.extend_from_slice(
+      format!("HTTP/{version} {} {}\r\n", status, reason_phrase(status)).as_bytes(),
+    );
     for (k, v) in headers.iter() {
       if !k.starts_with(b":") {
         write_header(out, k, v);
@@ -467,6 +582,13 @@ impl ServerCodec for Http1Server {
     } else if end_stream && !is_head {
       write_header(out, b"content-length", b"0");
       Framing::None
+    } else if http10 {
+      // HTTP/1.0 has no chunked encoding, so the body ends with the connection.
+      if is_head {
+        Framing::None
+      } else {
+        Framing::UntilClose
+      }
     } else {
       write_header(out, b"transfer-encoding", b"chunked");
       if is_head {
@@ -486,7 +608,13 @@ impl ServerCodec for Http1Server {
   }
 
   fn encode_trailers(&mut self, _stream: StreamId, trailers: &HeaderMap, out: &mut Vec<u8>) {
-    body::encode_trailers(self.response_framing, trailers, self.enable_trailers, out);
+    body::encode_trailers(
+      self.response_framing,
+      trailers,
+      self.settings.enable_trailers,
+      self.settings.proper_case_header_keys,
+      out,
+    );
   }
 
   fn on_stream_complete(&mut self, stream: StreamId) {
@@ -630,7 +758,13 @@ impl Http1Client {
   }
 
   pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {
-    body::encode_trailers(self.request_framing, trailers, self.enable_trailers, out);
+    body::encode_trailers(
+      self.request_framing,
+      trailers,
+      self.enable_trailers,
+      false,
+      out,
+    );
   }
 
   pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
@@ -750,7 +884,7 @@ impl Http1Client {
           let framing = if is_head || status == 204 || status == 304 {
             Framing::None
           } else {
-            match request_or_response_framing(&headers) {
+            match request_or_response_framing(&headers, false) {
               Ok(Some(f)) => f,
               Ok(None) => Framing::UntilClose,
               Err(e) => return self.fail(e),
@@ -853,6 +987,282 @@ mod tests {
       Some(ServerEvent::Error(e)) => Err(e),
       other => panic!("{other:?}"),
     }
+  }
+
+  fn with(settings: &Http1Settings, request: &[u8]) -> (Http1Server, Vec<ServerEvent>) {
+    let mut s = Http1Server::default();
+    s.set_settings(settings.clone());
+    s.dispatch(request, false);
+    let events = drain(&mut s);
+    (s, events)
+  }
+
+  fn head_keys(events: &[ServerEvent]) -> Result<Vec<String>, u32> {
+    match events.first() {
+      Some(ServerEvent::Headers { headers, .. }) => Ok(keys(headers)),
+      Some(ServerEvent::Error(e)) => Err(e.status()),
+      other => panic!("{other:?}"),
+    }
+  }
+
+  fn encode(s: &mut Http1Server, response: &[(&str, &str)], end_stream: bool) -> String {
+    let mut h = HeaderMap::new();
+    for (k, v) in response {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    let mut out = Vec::new();
+    s.encode_headers(1, &h, end_stream, &mut out);
+    String::from_utf8(out).unwrap()
+  }
+
+  #[test]
+  fn http10_requests_need_accept_http_10() {
+    let accept = Http1Settings {
+      accept_http_10: true,
+      ..Default::default()
+    };
+    let request = b"GET / HTTP/1.0\r\nhost: h\r\n\r\n";
+    let (s, events) = with(&Http1Settings::default(), request);
+    assert_eq!(head_keys(&events), Err(426));
+    assert!(s.is_closed());
+
+    let (s, events) = with(&accept, request);
+    assert_eq!(
+      head_keys(&events),
+      Ok(vec![
+        ":authority=h".to_string(),
+        ":path=/".to_string(),
+        ":method=GET".to_string()
+      ])
+    );
+    assert!(s.http10());
+    assert!(
+      !s.keep_alive(),
+      "HTTP/1.0 closes unless asked to keep alive"
+    );
+
+    let (s, _) = with(
+      &accept,
+      b"GET / HTTP/1.0\r\nhost: h\r\nconnection: Keep-Alive\r\n\r\n",
+    );
+    assert!(s.keep_alive());
+
+    let (_, events) = with(&accept, b"GET / HTTP/1.0\r\n\r\n");
+    assert_eq!(
+      head_keys(&events),
+      Ok(vec![":path=/".to_string(), ":method=GET".to_string()]),
+      "without a default host, the HCM rejects the request for its missing host"
+    );
+    let default_host = Http1Settings {
+      default_host_for_http_10: b"d".to_vec(),
+      ..accept.clone()
+    };
+    let (_, events) = with(&default_host, b"GET / HTTP/1.0\r\n\r\n");
+    assert_eq!(
+      head_keys(&events),
+      Ok(vec![
+        ":path=/".to_string(),
+        ":method=GET".to_string(),
+        ":authority=d".to_string()
+      ])
+    );
+    let (_, events) = with(&default_host, b"GET http://a/ HTTP/1.0\r\n\r\n");
+    assert!(head_keys(&events)
+      .unwrap()
+      .contains(&":authority=a".to_string()));
+    let (s, _) = with(&default_host, b"GET / HTTP/1.1\r\nhost: h\r\n\r\n");
+    assert!(!s.http10());
+
+    for version in ["HTTP/0.9", "HTTP/1.2", "HTTP/2.0"] {
+      let request = format!("GET / {version}\r\nhost: h\r\n\r\n");
+      let (s, events) = with(&accept, request.as_bytes());
+      assert!(head_keys(&events).is_ok(), "{version}: {events:?}");
+      assert!(s.http10(), "{version} is served as HTTP/1.0");
+      let (_, events) = with(&Http1Settings::default(), request.as_bytes());
+      assert_eq!(head_keys(&events), Err(426), "{version}");
+    }
+    assert_eq!(
+      head_keys(&with(&accept, b"GET / HTTP/1.x\r\nhost: h\r\n\r\n").1),
+      Err(400)
+    );
+  }
+
+  #[test]
+  fn http10_responses_end_with_the_connection_without_a_length() {
+    let accept = Http1Settings {
+      accept_http_10: true,
+      ..Default::default()
+    };
+    let keep_alive = b"GET / HTTP/1.0\r\nhost: h\r\nconnection: keep-alive\r\n\r\n";
+    let (mut s, _) = with(&accept, keep_alive);
+    assert_eq!(
+      encode(
+        &mut s,
+        &[(":status", "200"), ("content-length", "2")],
+        false
+      ),
+      "HTTP/1.0 200 OK\r\ncontent-length: 2\r\n\r\n"
+    );
+    assert!(s.keep_alive());
+
+    let (mut s, _) = with(&accept, keep_alive);
+    assert_eq!(
+      encode(&mut s, &[(":status", "200")], false),
+      "HTTP/1.0 200 OK\r\n\r\n",
+      "no chunked encoding"
+    );
+    assert!(!s.keep_alive());
+    let mut out = Vec::new();
+    s.encode_data(1, b"ab", false, &mut out);
+    s.encode_data(1, b"", true, &mut out);
+    assert_eq!(out, b"ab");
+    s.on_stream_complete(1);
+    assert!(s.is_closed());
+
+    for (response, end_stream, wire) in [
+      (
+        &[(":status", "204")][..],
+        true,
+        "HTTP/1.0 204 No Content\r\n\r\n",
+      ),
+      (
+        &[(":status", "200")][..],
+        true,
+        "HTTP/1.0 200 OK\r\ncontent-length: 0\r\n\r\n",
+      ),
+    ] {
+      let (mut s, _) = with(&accept, keep_alive);
+      assert_eq!(encode(&mut s, response, end_stream), wire);
+      assert!(!s.keep_alive(), "{wire:?}");
+    }
+
+    let (mut s, _) = with(
+      &accept,
+      b"HEAD / HTTP/1.0\r\nhost: h\r\nconnection: keep-alive\r\n\r\n",
+    );
+    assert_eq!(
+      encode(&mut s, &[(":status", "200")], false),
+      "HTTP/1.0 200 OK\r\n\r\n"
+    );
+    let mut out = Vec::new();
+    s.encode_data(1, b"ab", true, &mut out);
+    assert!(out.is_empty());
+  }
+
+  #[test]
+  fn custom_methods() {
+    let allow = Http1Settings {
+      allow_custom_methods: true,
+      ..Default::default()
+    };
+    let request = b"FOO-BAR / HTTP/1.1\r\nhost: h\r\n\r\n";
+    assert_eq!(
+      head_keys(&with(&Http1Settings::default(), request).1),
+      Err(400)
+    );
+    assert!(head_keys(&with(&allow, request).1)
+      .unwrap()
+      .contains(&":method=FOO-BAR".to_string()));
+    let bad_version = b"FOO / HTTP/1.2\r\nhost: h\r\n\r\n";
+    assert_eq!(
+      head_keys(&with(&Http1Settings::default(), bad_version).1),
+      Err(400)
+    );
+    assert_eq!(head_keys(&with(&allow, bad_version).1), Err(426));
+    assert_eq!(
+      head_keys(&with(&allow, b"F(O / HTTP/1.1\r\nhost: h\r\n\r\n").1),
+      Err(400),
+      "a method must be a token"
+    );
+  }
+
+  #[test]
+  fn absolute_urls_can_be_paths() {
+    let deny = Http1Settings {
+      allow_absolute_url: false,
+      ..Default::default()
+    };
+    assert_eq!(
+      head_keys(&with(&deny, b"GET http://a/b HTTP/1.1\r\nhost: h\r\n\r\n").1),
+      Ok(vec![
+        ":authority=h".to_string(),
+        ":path=http://a/b".to_string(),
+        ":method=GET".to_string()
+      ])
+    );
+    assert_eq!(
+      head_keys(&with(&deny, b"GET ftp://a/b HTTP/1.1\r\nhost: h\r\n\r\n").1).map(|k| k[1].clone()),
+      Ok(":path=ftp://a/b".to_string()),
+      "the scheme is not checked either"
+    );
+  }
+
+  #[test]
+  fn chunked_requests_with_a_length() {
+    let allow = Http1Settings {
+      allow_chunked_length: true,
+      ..Default::default()
+    };
+    let request = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\ntransfer-encoding: \
+      chunked\r\n\r\n1\r\na\r\n0\r\n\r\n";
+    assert_eq!(
+      head_keys(&with(&Http1Settings::default(), request).1),
+      Err(400)
+    );
+    let (_, events) = with(&allow, request);
+    assert_eq!(
+      head_keys(&events),
+      Ok(vec![
+        ":authority=h".to_string(),
+        ":path=/".to_string(),
+        ":method=POST".to_string(),
+        "transfer-encoding=chunked".to_string()
+      ])
+    );
+    assert!(matches!(&events[1], ServerEvent::Data { data, .. } if data == b"a"));
+    assert_eq!(
+      head_keys(
+        &with(
+          &allow,
+          b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\ntransfer-encoding: gzip\r\n\r\n"
+        )
+        .1
+      ),
+      Err(400),
+      "only a chunked request may have a length"
+    );
+  }
+
+  #[test]
+  fn proper_case_header_keys() {
+    let proper = Http1Settings {
+      proper_case_header_keys: true,
+      enable_trailers: true,
+      ..Default::default()
+    };
+    let (mut s, _) = with(&proper, b"GET / HTTP/1.1\r\nhost: h\r\n\r\n");
+    assert_eq!(
+      encode(
+        &mut s,
+        &[(":status", "200"), ("x-foo_bar", "1"), ("a1b-2c", "2")],
+        false
+      ),
+      "HTTP/1.1 200 OK\r\nX-Foo_Bar: 1\r\nA1b-2c: 2\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    let mut t = HeaderMap::new();
+    t.add(b"x-t", b"1");
+    let mut out = Vec::new();
+    s.encode_trailers(1, &t, &mut out);
+    assert_eq!(out, b"0\r\nX-T: 1\r\n\r\n");
+  }
+
+  #[test]
+  fn proxy_connection_close_closes_the_connection() {
+    let (s, _) = with(
+      &Http1Settings::default(),
+      b"GET / HTTP/1.1\r\nhost: h\r\nproxy-connection: Close\r\n\r\n",
+    );
+    assert!(!s.keep_alive());
   }
 
   #[test]

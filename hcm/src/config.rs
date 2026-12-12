@@ -4,12 +4,14 @@
 //! Fields that HCM v2 does not act on yet are reported by [`Config::unsupported`] rather than
 //! rejected, so that existing configurations load.
 
+use crate::codec::http1::Http1Settings;
 use crate::codec::UnderscoreAction;
 use crate::request_headers::{CidrRange, ForwardClientCert, HeaderSettings, InternalAddresses};
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
 use crate::router::{self, millis, RouterSettings, StrictHeader};
 use crate::upgrade::UpgradeConfig;
 use envoy_types::pb::envoy::config::accesslog::v3::AccessLog;
+use envoy_types::pb::envoy::config::core::v3::http1_protocol_options as http1;
 use envoy_types::pb::envoy::config::core::v3::http_protocol_options::HeadersWithUnderscoresAction;
 use envoy_types::pb::envoy::config::core::v3::scheme_header_transformation::Transformation;
 use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
@@ -59,6 +61,8 @@ pub struct Config {
   pub local_reply_config: Option<LocalReplyConfig>,
   /// Checked by [`crate::access_log::parse`].
   pub access_log: Vec<AccessLog>,
+  /// `http_protocol_options`.
+  pub http1: Http1Settings,
   /// The names of the fields that are set but that HCM v2 does not act on yet.
   pub unsupported: Vec<&'static str>,
   /// The route configuration fields that are set but not acted on.
@@ -232,8 +236,10 @@ impl Config {
       upgrades,
       local_reply_config: hcm.local_reply_config.clone(),
       access_log: hcm.access_log.clone(),
-      unsupported: unsupported_fields(hcm)
+      http1: http1_settings(&hcm),
+      unsupported: unsupported_http1_fields(&hcm)
         .into_iter()
+        .chain(unsupported_fields(hcm))
         .chain(unsupported_router_fields(router))
         .collect(),
     })
@@ -427,6 +433,55 @@ fn strict_check_headers(router: &Router) -> Result<Vec<StrictHeader>, String> {
   Ok(headers)
 }
 
+/// `Http1::parseHttp1Settings` for the downstream codec.
+fn http1_settings(hcm: &HttpConnectionManager) -> Http1Settings {
+  let Some(o) = &hcm.http_protocol_options else {
+    return Http1Settings::default();
+  };
+  Http1Settings {
+    accept_http_10: o.accept_http_10,
+    default_host_for_http_10: o.default_host_for_http_10.as_bytes().to_vec(),
+    enable_trailers: o.enable_trailers,
+    allow_absolute_url: o.allow_absolute_url.as_ref().is_none_or(|v| v.value),
+    allow_chunked_length: o.allow_chunked_length,
+    allow_custom_methods: o.allow_custom_methods,
+    proper_case_header_keys: matches!(
+      o.header_key_format
+        .as_ref()
+        .and_then(|f| f.header_format.as_ref()),
+      Some(http1::header_key_format::HeaderFormat::ProperCaseWords(_))
+    ),
+  }
+}
+
+/// The `http_protocol_options` that the downstream codec does not act on.
+/// `send_fully_qualified_url` is for upstream codecs only.
+fn unsupported_http1_fields(hcm: &HttpConnectionManager) -> Vec<&'static str> {
+  let Some(o) = &hcm.http_protocol_options else {
+    return Vec::new();
+  };
+  let mut fields = Vec::new();
+  if matches!(
+    o.header_key_format
+      .as_ref()
+      .and_then(|f| f.header_format.as_ref()),
+    Some(http1::header_key_format::HeaderFormat::StatefulFormatter(_))
+  ) {
+    fields.push("http_protocol_options.header_key_format.stateful_formatter");
+  }
+  if o.override_stream_error_on_invalid_http_message.is_some() {
+    fields.push("http_protocol_options.override_stream_error_on_invalid_http_message");
+  }
+  #[allow(deprecated)]
+  if o.use_balsa_parser.as_ref().is_some_and(|v| !v.value) {
+    fields.push("http_protocol_options.use_balsa_parser");
+  }
+  if !o.ignore_http_11_upgrade.is_empty() {
+    fields.push("http_protocol_options.ignore_http_11_upgrade");
+  }
+  fields
+}
+
 fn unsupported_router_fields(router: Router) -> Vec<&'static str> {
   let mut fields = Vec::new();
   if !router.upstream_log.is_empty() {
@@ -505,6 +560,7 @@ const FIELDS: &[(u32, &str)] = &[
 
 fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.codec_type = 0;
+  hcm.http_protocol_options = None;
   hcm.stat_prefix.clear();
   hcm.route_specifier = None;
   hcm.http_filters.clear();
@@ -746,6 +802,67 @@ mod tests {
     assert_eq!(c.headers_with_underscores, UnderscoreAction::Allow);
     assert_eq!(c.max_requests_per_connection, 0);
     assert!(c.unsupported.is_empty());
+  }
+
+  #[test]
+  fn http_protocol_options() {
+    use envoy_types::pb::envoy::config::core::v3::{Http1ProtocolOptions, TypedExtensionConfig};
+    use envoy_types::pb::google::protobuf::BoolValue;
+    use http1::header_key_format::ProperCaseWords;
+    use http1::HeaderKeyFormat;
+    let mut hcm = base();
+    assert_eq!(parse(&hcm).unwrap().http1, Http1Settings::default());
+    assert!(Http1Settings::default().allow_absolute_url);
+    let format = |f| Some(with(|k: &mut HeaderKeyFormat| k.header_format = Some(f)));
+    hcm.http_protocol_options = Some(with(|o: &mut Http1ProtocolOptions| {
+      o.accept_http_10 = true;
+      o.default_host_for_http_10 = "d".to_string();
+      o.enable_trailers = true;
+      o.allow_absolute_url = Some(with(|v: &mut BoolValue| v.value = false));
+      o.allow_chunked_length = true;
+      o.allow_custom_methods = true;
+      o.send_fully_qualified_url = true;
+      o.header_key_format = format(http1::header_key_format::HeaderFormat::ProperCaseWords(
+        ProperCaseWords::default(),
+      ));
+    }));
+    let c = parse(&hcm).unwrap();
+    assert_eq!(
+      c.http1,
+      Http1Settings {
+        accept_http_10: true,
+        default_host_for_http_10: b"d".to_vec(),
+        enable_trailers: true,
+        allow_absolute_url: false,
+        allow_chunked_length: true,
+        allow_custom_methods: true,
+        proper_case_header_keys: true,
+      }
+    );
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+
+    hcm.http_protocol_options = Some(with(|o: &mut Http1ProtocolOptions| {
+      o.header_key_format = format(http1::header_key_format::HeaderFormat::StatefulFormatter(
+        TypedExtensionConfig::default(),
+      ));
+      o.override_stream_error_on_invalid_http_message = Some(BoolValue::default());
+      o.ignore_http_11_upgrade = vec![Default::default()];
+      #[allow(deprecated)]
+      {
+        o.use_balsa_parser = Some(BoolValue::default());
+      }
+    }));
+    let c = parse(&hcm).unwrap();
+    assert!(!c.http1.proper_case_header_keys);
+    assert_eq!(
+      c.unsupported,
+      [
+        "http_protocol_options.header_key_format.stateful_formatter",
+        "http_protocol_options.override_stream_error_on_invalid_http_message",
+        "http_protocol_options.use_balsa_parser",
+        "http_protocol_options.ignore_http_11_upgrade"
+      ]
+    );
   }
 
   #[test]

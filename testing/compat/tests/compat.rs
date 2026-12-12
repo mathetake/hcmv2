@@ -686,6 +686,24 @@ fn request_check_cases() -> Vec<(&'static str, Vec<Step>)> {
       vec![req("http://Other.example.com:8080/a?b", host)],
     ),
     (
+      "local_reply_to_connection_close",
+      vec![req(
+        "/",
+        "Host: noroute.example.com\r\nConnection: close\r\n",
+      )],
+    ),
+    (
+      "direct_response_to_connection_close",
+      vec![req("/", "Host: other.example.com\r\nConnection: close\r\n")],
+    ),
+    (
+      "proxy_connection_close",
+      vec![
+        req("/", "Host: example.com\r\nProxy-Connection: close\r\n"),
+        get("/"),
+      ],
+    ),
+    (
       "absolute_url_without_path",
       vec![req("http://example.com", host)],
     ),
@@ -1558,6 +1576,108 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         vec![req("/", "Host: example.com\r\nx_under: 1\r\n")],
       )],
     ),
+    (
+      Additions {
+        hcm: "http_protocol_options:\n  accept_http_10: true\n  default_host_for_http_10: \
+              other.example.com\n  enable_trailers: true\n  allow_chunked_length: true\n  \
+              allow_custom_methods: true\n  header_key_format: {proper_case_words: {}}",
+        ..Additions::default()
+      },
+      http1_option_cases(),
+    ),
+    (
+      Additions {
+        hcm: "http_protocol_options: {allow_absolute_url: false}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "absolute_url_not_allowed",
+          vec![req("http://example.com/a", "Host: example.com\r\n")],
+        ),
+        (
+          "http10_not_accepted",
+          vec![Step::new(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")],
+        ),
+        (
+          "http12_not_accepted",
+          vec![Step::new(b"GET / HTTP/1.2\r\nHost: example.com\r\n\r\n")],
+        ),
+      ],
+    ),
+  ]
+}
+
+fn http1_option_cases() -> Vec<Case> {
+  let http10 = |path: &str, headers: &str| {
+    Step::new(format!("GET {path} HTTP/1.0\r\n{headers}\r\n").as_bytes())
+  };
+  let host = "Host: example.com\r\n";
+  let keep_alive = "Host: example.com\r\nConnection: keep-alive\r\n";
+  vec![
+    ("http10", vec![http10("/", host)]),
+    (
+      "http10_for_other_versions",
+      vec![
+        Step::new(b"GET / HTTP/1.2\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"),
+        Step::new(b"GET / HTTP/0.9\r\nHost: example.com\r\n\r\n"),
+      ],
+    ),
+    (
+      "http10_keep_alive",
+      vec![http10("/", keep_alive), http10("/repeated", keep_alive)],
+    ),
+    (
+      "http10_keep_alive_without_length",
+      vec![http10("/chunked", keep_alive), http10("/", keep_alive)],
+    ),
+    ("http10_until_close", vec![http10("/until-close", host)]),
+    ("http10_no_content", vec![http10("/no-content", keep_alive)]),
+    (
+      "http10_head",
+      vec![Step::new(
+        b"HEAD /chunked HTTP/1.0\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n",
+      )],
+    ),
+    ("http10_default_host", vec![http10("/", "")]),
+    (
+      "http10_post",
+      vec![Step::new(
+        b"POST /echo HTTP/1.0\r\nHost: example.com\r\nContent-Length: 2\r\n\r\nhi",
+      )],
+    ),
+    (
+      "http10_absolute_url",
+      vec![http10("http://other.example.com/", "")],
+    ),
+    (
+      "http10_local_reply",
+      vec![http10(
+        "/",
+        "Host: noroute.example.com\r\nConnection: keep-alive\r\n",
+      )],
+    ),
+    (
+      "custom_method",
+      vec![Step::new(
+        b"FOO-BAR / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+      )],
+    ),
+    (
+      "chunked_with_length",
+      vec![Step::new(
+        b"POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\nTransfer-Encoding: \
+          chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+      )],
+    ),
+    (
+      "request_trailers",
+      vec![Step::new(
+        b"POST /echo HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n\
+          2\r\nhi\r\n0\r\nx-trailer: 1\r\n\r\n",
+      )],
+    ),
+    ("proper_case", vec![get("/repeated"), get("/chunked")]),
   ]
 }
 

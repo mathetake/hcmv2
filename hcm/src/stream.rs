@@ -32,6 +32,8 @@ pub struct Info {
   pub requested_server_name: Arc<str>,
   /// Set once the router sends the request upstream.
   pub attempt_count: Option<u32>,
+  /// The request is HTTP/1.0.
+  pub http10: bool,
   /// The route's cluster does not exist, so the stream has none.
   pub cluster_not_found: bool,
   pub response_code: Option<u32>,
@@ -73,6 +75,7 @@ impl Info {
       timing: self.timing,
       now_ns: self.now_ns(),
       upstream_transport_failure_reason: self.upstream_transport_failure_reason.as_deref(),
+      http10: self.http10,
       ..StreamInfo::default()
     }
   }
