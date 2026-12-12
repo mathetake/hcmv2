@@ -35,6 +35,7 @@ pub mod headers;
 pub mod local_reply;
 pub mod metadata;
 pub mod metrics;
+pub mod multiplex;
 pub mod path;
 pub mod proxy_protocol;
 pub mod proxy_status;
@@ -53,7 +54,6 @@ use connection::{
   Action,
   ClusterStat,
   ConfiguredFilter,
-  Connection,
   HostStat,
   OutlierResult,
   RouteStat,
@@ -193,6 +193,8 @@ impl HcmConfig {
             .collect::<Result<_, _>>()
             .map_err(|e| format!("access_log: {e}"))?,
           http1: config.http1.clone(),
+          http2: config.http2.clone(),
+          codec_type: config.codec_type,
           proxy_100_continue: config.proxy_100_continue,
           proxy_status: config.proxy_status.clone(),
           access_log_flush: config.access_log_flush,
@@ -277,7 +279,7 @@ fn configured_filters(list: &[config::HttpFilter]) -> Result<Vec<ConfiguredFilte
 impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
   fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
     Box::new(HcmFilter {
-      connection: Connection::new(self.shared.clone()),
+      connection: multiplex::ConnectionManager::new(self.shared.clone()),
       delayed_close_timeout: self.delayed_close_timeout,
       add_proxy_protocol_connection_state: self.add_proxy_protocol_connection_state,
       upstreams: Vec::new(),
@@ -305,7 +307,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
 }
 
 struct HcmFilter {
-  connection: Connection,
+  connection: multiplex::ConnectionManager,
   delayed_close_timeout: Duration,
   add_proxy_protocol_connection_state: bool,
   /// The connection's upstream IDs and the Envoy IDs of their connections.

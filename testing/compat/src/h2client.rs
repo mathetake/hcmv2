@@ -1,0 +1,356 @@
+//! An HTTP/2 client with prior knowledge, which `h2` drives over a blocking socket.
+
+use bytes::Bytes;
+use h2::client::{Connection, ResponseFuture, SendRequest};
+use h2::{RecvStream, SendStream};
+use std::future::Future;
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+/// A request the client sends on its own stream.
+#[derive(Debug, Clone, Default)]
+pub struct H2Request {
+  pub method: String,
+  pub path: String,
+  pub authority: String,
+  pub headers: Vec<(String, String)>,
+  pub body: Vec<u8>,
+  pub trailers: Vec<(String, String)>,
+  /// Resets the stream once the request is sent.
+  pub reset: bool,
+}
+
+impl H2Request {
+  pub fn get(path: &str) -> Self {
+    Self {
+      method: "GET".to_string(),
+      path: path.to_string(),
+      authority: "example.com".to_string(),
+      ..Default::default()
+    }
+  }
+
+  pub fn header(mut self, name: &str, value: &str) -> Self {
+    self.headers.push((name.to_string(), value.to_string()));
+    self
+  }
+}
+
+#[derive(Default)]
+struct Pipe {
+  input: Vec<u8>,
+  output: Vec<u8>,
+  eof: bool,
+}
+
+#[derive(Clone, Default)]
+struct MemIo(Arc<Mutex<Pipe>>);
+
+impl MemIo {
+  fn pipe(&self) -> std::sync::MutexGuard<'_, Pipe> {
+    self.0.lock().unwrap_or_else(|e| e.into_inner())
+  }
+}
+
+impl AsyncRead for MemIo {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    _: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    let mut p = self.pipe();
+    if p.input.is_empty() {
+      return if p.eof {
+        Poll::Ready(Ok(()))
+      } else {
+        Poll::Pending
+      };
+    }
+    let n = buf.remaining().min(p.input.len());
+    buf.put_slice(&p.input[.. n]);
+    p.input.drain(.. n);
+    Poll::Ready(Ok(()))
+  }
+}
+
+impl AsyncWrite for MemIo {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    _: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    self.pipe().output.extend_from_slice(buf);
+    Poll::Ready(Ok(buf.len()))
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+enum Exchange {
+  Waiting(ResponseFuture),
+  Body {
+    rendered: String,
+    body: RecvStream,
+    data: Vec<u8>,
+  },
+  Done(String),
+}
+
+pub struct H2Client {
+  conn: TcpStream,
+  io: MemIo,
+  send: Option<SendRequest<Bytes>>,
+  connection: Option<Connection<MemIo, Bytes>>,
+  /// How the connection ended, once it did.
+  ended: Option<String>,
+  /// Request streams kept open so that dropping them doesn't reset the stream.
+  open: Vec<SendStream<Bytes>>,
+}
+
+fn cx() -> Context<'static> {
+  Context::from_waker(Waker::noop())
+}
+
+impl H2Client {
+  pub fn new(conn: TcpStream) -> Self {
+    let io = MemIo::default();
+    let mut handshake = Box::pin(h2::client::handshake(io.clone()));
+    let Poll::Ready(Ok((send, connection))) = handshake.as_mut().poll(&mut cx()) else {
+      panic!("the client handshake needs no peer");
+    };
+    let mut c = Self {
+      conn,
+      io,
+      send: Some(send),
+      connection: Some(connection),
+      ended: None,
+      open: Vec::new(),
+    };
+    c.drive();
+    c
+  }
+
+  /// Polls the connection and writes what it has for the server.
+  fn drive(&mut self) {
+    if let Some(c) = self.connection.as_mut() {
+      match Pin::new(c).poll(&mut cx()) {
+        Poll::Ready(Ok(())) => {
+          self.ended = Some("closed".to_string());
+          self.connection = None;
+        },
+        Poll::Ready(Err(e)) => {
+          self.ended = Some(render_error(&e));
+          self.connection = None;
+        },
+        Poll::Pending => {},
+      }
+    }
+    let out = std::mem::take(&mut self.io.pipe().output);
+    if !out.is_empty() && self.conn.write_all(&out).is_err() {
+      self.ended.get_or_insert("<write failed>".to_string());
+    }
+  }
+
+  /// Reads what the server sent within `wait`; false once the socket is closed.
+  fn read(&mut self, wait: Duration) -> bool {
+    let _ = self.conn.set_read_timeout(Some(wait));
+    let mut chunk = [0u8; 16384];
+    match self.conn.read(&mut chunk) {
+      Ok(0) => {
+        self.io.pipe().eof = true;
+        false
+      },
+      Ok(n) => {
+        self.io.pipe().input.extend_from_slice(&chunk[.. n]);
+        true
+      },
+      Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => true,
+      Err(_) => {
+        self.io.pipe().eof = true;
+        false
+      },
+    }
+  }
+
+  fn start(&mut self, r: &H2Request) -> Exchange {
+    let Some(send) = self.send.as_mut() else {
+      return Exchange::Done("<no connection>".to_string());
+    };
+    let mut builder = http::Request::builder()
+      .method(r.method.as_str())
+      .uri(format!("http://{}{}", r.authority, r.path));
+    for (k, v) in &r.headers {
+      builder = builder.header(k, v);
+    }
+    let end = r.body.is_empty() && r.trailers.is_empty() && !r.reset;
+    let request = builder.body(()).unwrap();
+    let (response, mut stream) = match send.send_request(request, end) {
+      Ok(s) => s,
+      Err(e) => return Exchange::Done(render_error(&e)),
+    };
+    if !r.body.is_empty() {
+      let _ = stream.send_data(
+        Bytes::from(r.body.clone()),
+        r.trailers.is_empty() && !r.reset,
+      );
+    }
+    if !r.trailers.is_empty() {
+      let mut t = http::HeaderMap::new();
+      for (k, v) in &r.trailers {
+        t.append(
+          http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+          http::HeaderValue::from_str(v).unwrap(),
+        );
+      }
+      let _ = stream.send_trailers(t);
+    }
+    if r.reset {
+      stream.send_reset(h2::Reason::CANCEL);
+      self.drive();
+      return Exchange::Done("<reset by the client>".to_string());
+    }
+    self.open.push(stream);
+    Exchange::Waiting(response)
+  }
+
+  /// Sends `requests`, each on its own stream at once, and renders their responses.
+  pub fn exchange(&mut self, requests: &[H2Request], timeout: Duration) -> Vec<String> {
+    let mut exchanges: Vec<Exchange> = requests.iter().map(|r| self.start(r)).collect();
+    self.drive();
+    let deadline = Instant::now() + timeout;
+    loop {
+      for e in exchanges.iter_mut() {
+        advance(e);
+      }
+      if exchanges.iter().all(|e| matches!(e, Exchange::Done(_))) {
+        break;
+      }
+      if Instant::now() > deadline {
+        break;
+      }
+      let open = self.read(Duration::from_millis(20));
+      self.drive();
+      if !open && self.connection.is_none() {
+        for e in exchanges.iter_mut() {
+          advance(e);
+        }
+        break;
+      }
+    }
+    exchanges
+      .into_iter()
+      .map(|e| match e {
+        Exchange::Done(s) => s,
+        Exchange::Waiting(_) => "<no response>".to_string(),
+        Exchange::Body { rendered, data, .. } => {
+          format!("{rendered}{}<incomplete>", String::from_utf8_lossy(&data))
+        },
+      })
+      .collect()
+  }
+
+  /// How the connection is after `wait`: open, closed, or gone away.
+  pub fn end(mut self, wait: Duration) -> String {
+    let deadline = Instant::now() + wait;
+    while self.ended.is_none() && Instant::now() < deadline {
+      if !self.read(Duration::from_millis(20)) {
+        self.drive();
+        break;
+      }
+      self.drive();
+    }
+    self.drive();
+    let _ = self.conn.shutdown(std::net::Shutdown::Both);
+    self.ended.unwrap_or_else(|| "open".to_string())
+  }
+}
+
+fn advance(e: &mut Exchange) {
+  loop {
+    match e {
+      Exchange::Waiting(f) => match Pin::new(&mut *f).poll(&mut cx()) {
+        Poll::Ready(Ok(r)) => {
+          let mut rendered = format!("HTTP/2 {}\r\n", r.status().as_u16());
+          for (k, v) in r.headers() {
+            rendered.push_str(&format!("{k}: {}\r\n", shown(k.as_str(), v)));
+          }
+          rendered.push_str("\r\n");
+          *e = Exchange::Body {
+            rendered,
+            body: r.into_body(),
+            data: Vec::new(),
+          };
+        },
+        Poll::Ready(Err(err)) => *e = Exchange::Done(render_error(&err)),
+        Poll::Pending => return,
+      },
+      Exchange::Body {
+        rendered,
+        body,
+        data,
+      } => match body.poll_data(&mut cx()) {
+        Poll::Ready(Some(Ok(d))) => {
+          let _ = body.flow_control().release_capacity(d.len());
+          data.extend_from_slice(&d);
+        },
+        Poll::Ready(Some(Err(err))) => {
+          *e = Exchange::Done(format!(
+            "{rendered}{}{}",
+            String::from_utf8_lossy(data),
+            render_error(&err)
+          ));
+        },
+        Poll::Ready(None) => match body.poll_trailers(&mut cx()) {
+          Poll::Ready(Ok(t)) => {
+            let mut done = format!("{rendered}{}", String::from_utf8_lossy(data));
+            for (k, v) in t.iter().flatten() {
+              done.push_str(&format!("\r\ntrailer {k}: {}", shown(k.as_str(), v)));
+            }
+            *e = Exchange::Done(done);
+          },
+          Poll::Ready(Err(err)) => {
+            *e = Exchange::Done(format!(
+              "{rendered}{}{}",
+              String::from_utf8_lossy(data),
+              render_error(&err)
+            ));
+          },
+          Poll::Pending => return,
+        },
+        Poll::Pending => return,
+      },
+      Exchange::Done(_) => return,
+    }
+  }
+}
+
+fn shown(name: &str, v: &http::HeaderValue) -> String {
+  match name {
+    "date" | "x-envoy-upstream-service-time" | "x-request-id" => "*".to_string(),
+    _ => String::from_utf8_lossy(v.as_bytes()).into_owned(),
+  }
+}
+
+fn render_error(e: &h2::Error) -> String {
+  if let Some(r) = e.reason() {
+    if e.is_go_away() {
+      return format!("<goaway {r:?}>");
+    }
+    return format!("<reset {r:?}>");
+  }
+  if e.is_io() {
+    return "<closed>".to_string();
+  }
+  format!("<error {e}>")
+}

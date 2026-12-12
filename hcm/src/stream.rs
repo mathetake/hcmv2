@@ -40,6 +40,8 @@ pub struct Info {
   pub attempt_count: Option<u32>,
   /// The request is HTTP/1.0.
   pub http10: bool,
+  /// The request is HTTP/2.
+  pub http2: bool,
   /// The route's cluster does not exist, so the stream has none.
   pub cluster_not_found: bool,
   /// The virtual cluster the router picked, unless it is the catch-all.
@@ -144,6 +146,7 @@ impl Info {
       now_ns: self.now_ns(),
       upstream_transport_failure_reason: self.upstream_transport_failure_reason.as_deref(),
       http10: self.http10,
+      http2: self.http2,
       upstream_host: self.upstream_host.as_deref(),
       upstream_ready: self.upstream_ready,
       upstream_local: self.upstream_local,

@@ -66,7 +66,7 @@ pub fn string(cb: &dyn FilterCallbacks, id: Id) -> Option<Vec<u8>> {
     _ => {
       let info = cb.stream_info()?;
       match id {
-        Id::RequestProtocol => text(if info.http10 { "HTTP/1.0" } else { "HTTP/1.1" }),
+        Id::RequestProtocol => text(info.protocol()),
         Id::UpstreamProtocol => info.upstream_ready.then(|| b"HTTP/1.1".to_vec()),
         Id::ResponseCodeDetails => info.response_code_details.and_then(text),
         Id::XdsRouteName => info.route_name.and_then(text),

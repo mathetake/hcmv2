@@ -1,0 +1,702 @@
+//! HTTP/2 downstream connections. The codec multiplexes streams, and a [`Connection`] serves each
+//! stream as it serves an HTTP/1 connection, with what is about the connection done here.
+
+use crate::codec::http2::{Http2Event, Http2Server};
+use crate::codec::stream::StreamOutput;
+use crate::codec::{ServerEvent, StreamId};
+use crate::connection::{
+  Action,
+  Connection,
+  ConnectionRequest,
+  HandOver,
+  Shared,
+  UpstreamFailure,
+  UpstreamId,
+};
+use crate::format::UpstreamHost;
+use crate::request_headers::DownstreamConnection;
+use crate::stats::Stat;
+use crate::timers::Wake;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// The upstream ids and timer tokens of a stream start at its index shifted by this.
+const INDEX_SHIFT: u32 = 32;
+
+/// The prefix that starts an HTTP/2 connection, which `codec_type: AUTO` looks for.
+pub const CLIENT_MAGIC_PREFIX: &[u8] = b"PRI * HTTP/2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Timer {
+  Idle,
+  Duration,
+  Drain,
+}
+
+struct Stream {
+  connection: Connection,
+  id: StreamId,
+}
+
+pub struct Http2Connection {
+  shared: Arc<Shared>,
+  codec: Http2Server,
+  /// The streams' connections by index.
+  streams: BTreeMap<u64, Stream>,
+  next_index: u64,
+  actions: Vec<Action>,
+  downstream: DownstreamConnection,
+  buffer_limit: u32,
+  waker: Option<Arc<dyn Wake>>,
+  began: Option<u64>,
+  timers: Vec<(Timer, u64)>,
+  next_token: u64,
+  requests: u32,
+  draining: bool,
+  closing: bool,
+  closed: bool,
+  destroyed: bool,
+}
+
+impl Http2Connection {
+  /// The connection `handed_over` turns into, which the stats already count.
+  pub fn new(shared: Arc<Shared>, handed_over: HandOver, waker: Option<Arc<dyn Wake>>) -> Self {
+    let stats = &shared.settings.stats;
+    stats.inc(Stat::DownstreamCxHttp2Total);
+    stats.inc(Stat::DownstreamCxHttp2Active);
+    let mut c = Self {
+      codec: Http2Server::new(&shared.settings.http2),
+      shared,
+      streams: BTreeMap::new(),
+      next_index: 1,
+      actions: handed_over.actions,
+      downstream: handed_over.downstream,
+      buffer_limit: handed_over.buffer_limit,
+      waker,
+      began: handed_over.began,
+      timers: Vec::new(),
+      next_token: handed_over.next_token,
+      requests: 0,
+      draining: false,
+      closing: false,
+      closed: false,
+      destroyed: false,
+    };
+    if let Some(token) = handed_over.duration {
+      c.timers.push((Timer::Duration, token));
+    }
+    c.arm_idle();
+    c
+  }
+
+  pub fn set_waker(&mut self, waker: Arc<dyn Wake>) {
+    for s in self.streams.values_mut() {
+      s.connection.set_waker(waker.clone());
+    }
+    self.waker = Some(waker);
+  }
+
+  pub fn set_buffer_limit(&mut self, limit: u32) {
+    self.buffer_limit = limit;
+  }
+
+  pub fn set_downstream(&mut self, downstream: DownstreamConnection) {
+    for s in self.streams.values_mut() {
+      s.connection.set_downstream(downstream.clone());
+    }
+    self.downstream = downstream;
+  }
+
+  pub fn downstream(&self) -> &DownstreamConnection {
+    &self.downstream
+  }
+
+  pub fn is_closed(&self) -> bool {
+    self.closed
+  }
+
+  pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
+    self
+      .shared
+      .settings
+      .stats
+      .add(Stat::DownstreamCxRxBytesTotal, data.len() as u64);
+    if !self.closed {
+      self.codec.dispatch(data, end_stream);
+      self.pump();
+    }
+    self.take_actions()
+  }
+
+  pub fn on_upstream_host(&mut self, id: UpstreamId, host: UpstreamHost) {
+    if let Some(s) = self.streams.get_mut(&index_of(id)) {
+      s.connection.on_upstream_host(id, host);
+    }
+  }
+
+  pub fn on_upstream_local_address(&mut self, id: UpstreamId, address: std::net::SocketAddr) {
+    if let Some(s) = self.streams.get_mut(&index_of(id)) {
+      s.connection.on_upstream_local_address(id, address);
+    }
+  }
+
+  pub fn on_upstream_ready(&mut self, id: UpstreamId) -> Vec<Action> {
+    self.on_stream(index_of(id), |c| c.on_upstream_ready(id))
+  }
+
+  pub fn on_upstream_pending(&mut self, id: UpstreamId) -> Vec<Action> {
+    self.on_stream(index_of(id), |c| c.on_upstream_pending(id))
+  }
+
+  pub fn on_upstream_failure(
+    &mut self,
+    id: UpstreamId,
+    failure: UpstreamFailure,
+    transport: &str,
+  ) -> Vec<Action> {
+    self.on_stream(index_of(id), |c| {
+      c.on_upstream_failure(id, failure, transport)
+    })
+  }
+
+  pub fn on_upstream_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) -> Vec<Action> {
+    self.on_stream(index_of(id), |c| c.on_upstream_data(id, data, end_stream))
+  }
+
+  pub fn on_upstream_close(&mut self, id: UpstreamId) -> Vec<Action> {
+    self.on_stream(index_of(id), |c| c.on_upstream_close(id))
+  }
+
+  pub fn on_filter_events(&mut self) -> Vec<Action> {
+    let indexes: Vec<u64> = self.streams.keys().copied().collect();
+    for i in indexes {
+      if let Some(s) = self.streams.get_mut(&i) {
+        let actions = s.connection.on_filter_events();
+        self.settle(i, actions);
+      }
+    }
+    self.pump();
+    self.take_actions()
+  }
+
+  pub fn poll(&mut self) -> Vec<Action> {
+    let indexes: Vec<u64> = self.streams.keys().copied().collect();
+    for i in indexes {
+      if let Some(s) = self.streams.get_mut(&i) {
+        let actions = s.connection.poll();
+        self.settle(i, actions);
+      }
+    }
+    self.pump();
+    self.take_actions()
+  }
+
+  pub fn on_timer(&mut self, token: u64) -> Vec<Action> {
+    let index = index_of(token);
+    if index != 0 {
+      return self.on_stream(index, |c| c.on_timer(token));
+    }
+    if let Some(i) = self.timers.iter().position(|(_, t)| *t == token) {
+      let (timer, _) = self.timers.swap_remove(i);
+      if !self.closed {
+        match timer {
+          Timer::Idle => {
+            self
+              .shared
+              .settings
+              .stats
+              .inc(Stat::DownstreamCxIdleTimeout);
+            self.start_drain();
+          },
+          Timer::Duration => {
+            self
+              .shared
+              .settings
+              .stats
+              .inc(Stat::DownstreamCxMaxDurationReached);
+            self.start_drain();
+          },
+          Timer::Drain => {
+            self.closing = true;
+            self.codec.go_away_now();
+          },
+        }
+        self.pump();
+      }
+    }
+    self.take_actions()
+  }
+
+  /// Envoy closed the downstream connection, `local`ly or not: the stats count how, then
+  /// [`Http2Connection::on_close`].
+  pub fn on_close_event(&mut self, local: bool) -> Vec<Action> {
+    if !self.destroyed {
+      let stats = &self.shared.settings.stats;
+      stats.inc(
+        if local {
+          Stat::DownstreamCxDestroyLocal
+        } else {
+          Stat::DownstreamCxDestroyRemote
+        },
+      );
+      if self.active_streams() > 0 {
+        stats.inc(Stat::DownstreamCxDestroyRemoteActiveRq);
+        stats.inc(Stat::DownstreamCxDestroyActiveRq);
+      }
+    }
+    self.on_close()
+  }
+
+  /// The downstream connection is gone; its streams end.
+  pub fn on_close(&mut self) -> Vec<Action> {
+    self.closed = true;
+    for (_, mut s) in std::mem::take(&mut self.streams) {
+      let actions = s.connection.on_close();
+      self.keep(actions);
+    }
+    for (_, token) in std::mem::take(&mut self.timers) {
+      self.actions.push(Action::CancelTimer(token));
+    }
+    self.destroy();
+    self.take_actions()
+  }
+
+  fn destroy(&mut self) {
+    if std::mem::replace(&mut self.destroyed, true) {
+      return;
+    }
+    let stats = &self.shared.settings.stats;
+    stats.inc(Stat::DownstreamCxDestroy);
+    stats.dec(Stat::DownstreamCxActive);
+    stats.dec(Stat::DownstreamCxHttp2Active);
+    if self.downstream.ssl {
+      stats.dec(Stat::DownstreamCxSslActive);
+    }
+    if let Some(began) = self.began {
+      let nanos = self.shared.env.monotonic_nanos().saturating_sub(began);
+      stats.record(Stat::DownstreamCxLengthMs, nanos / 1_000_000);
+    }
+  }
+
+  fn on_stream(
+    &mut self,
+    index: u64,
+    f: impl FnOnce(&mut Connection) -> Vec<Action>,
+  ) -> Vec<Action> {
+    if let Some(s) = self.streams.get_mut(&index) {
+      let actions = f(&mut s.connection);
+      self.settle(index, actions);
+      self.pump();
+    }
+    self.take_actions()
+  }
+
+  /// Handles the codec's events until it has none, or a stream waits for its upstream connection
+  /// to begin, which Envoy's codec would have made before it decoded more.
+  fn pump(&mut self) {
+    while !self
+      .streams
+      .values()
+      .any(|s| s.connection.is_awaiting_connect())
+    {
+      let Some(event) = self.codec.poll() else {
+        break;
+      };
+      match event {
+        Http2Event::Headers {
+          stream,
+          headers,
+          end_stream,
+        } => self.start_stream(stream, headers, end_stream),
+        Http2Event::Data {
+          stream,
+          data,
+          end_stream,
+        } => self.stream_event(
+          stream,
+          ServerEvent::Data {
+            stream,
+            data,
+            end_stream,
+          },
+        ),
+        Http2Event::Trailers { stream, trailers } => {
+          self.stream_event(stream, ServerEvent::Trailers { stream, trailers })
+        },
+        Http2Event::Reset { stream, .. } => {
+          if let Some(i) = self.index_of_stream(stream) {
+            if let Some(s) = self.streams.get_mut(&i) {
+              let actions = s.connection.on_stream_reset();
+              self.settle(i, actions);
+            }
+          }
+        },
+        Http2Event::Error { protocol } => {
+          if protocol {
+            self
+              .shared
+              .settings
+              .stats
+              .inc(Stat::DownstreamCxProtocolError);
+          }
+          self.close(false);
+        },
+      }
+    }
+    if !self.closed && self.codec.is_closed() {
+      self.close(true);
+    }
+    if !self.closed && self.closing && self.active_streams() == 0 {
+      self.close(true);
+    }
+    self.flush();
+  }
+
+  fn start_stream(&mut self, id: StreamId, headers: crate::headers::HeaderMap, end_stream: bool) {
+    let index = self.next_index;
+    self.next_index += 1;
+    let mut connection =
+      Connection::multiplexed(self.shared.clone(), index << INDEX_SHIFT, self.began);
+    connection.set_downstream(self.downstream.clone());
+    connection.set_buffer_limit(self.buffer_limit);
+    if let Some(w) = &self.waker {
+      connection.set_waker(w.clone());
+    }
+    self.streams.insert(index, Stream { connection, id });
+    self.disarm(Timer::Idle);
+    self.requests += 1;
+    let max = self.shared.settings.max_requests_per_connection;
+    if max > 0 && self.requests >= max {
+      self
+        .shared
+        .settings
+        .stats
+        .inc(Stat::DownstreamCxMaxRequestsReached);
+      self.start_drain();
+    }
+    self.stream_event(
+      id,
+      ServerEvent::Headers {
+        stream: id,
+        headers,
+        end_stream,
+      },
+    );
+  }
+
+  fn stream_event(&mut self, id: StreamId, event: ServerEvent) {
+    let Some(index) = self.index_of_stream(id) else {
+      return;
+    };
+    if let Some(s) = self.streams.get_mut(&index) {
+      let actions = s.connection.on_stream_event(event);
+      self.settle(index, actions);
+    }
+  }
+
+  fn index_of_stream(&self, id: StreamId) -> Option<u64> {
+    self
+      .streams
+      .iter()
+      .find(|(_, s)| s.id == id && !s.connection.is_closed())
+      .map(|(i, _)| *i)
+  }
+
+  /// Takes what the stream at `index` did: its response goes to the codec, and a stream that
+  /// closed is reset.
+  fn settle(&mut self, index: u64, actions: Vec<Action>) {
+    let closed = self.keep(actions);
+    let Some(s) = self.streams.get_mut(&index) else {
+      return;
+    };
+    let id = s.id;
+    for output in s.connection.take_stream_output() {
+      match output {
+        StreamOutput::Informational(h) => self.codec.encode_informational(id, &h),
+        StreamOutput::Headers {
+          headers,
+          end_stream,
+        } => self.codec.encode_headers(id, &headers, end_stream),
+        StreamOutput::Data { data, end_stream } => self.codec.encode_data(id, &data, end_stream),
+        StreamOutput::Trailers(t) => self.codec.encode_trailers(id, &t),
+      }
+    }
+    let Some(s) = self.streams.get_mut(&index) else {
+      return;
+    };
+    let request = s.connection.take_connection_request();
+    if closed {
+      self.codec.reset(id);
+      if let Some(s) = self.streams.get_mut(&index) {
+        let actions = s.connection.on_close();
+        self.keep(actions);
+      }
+    }
+    if self
+      .streams
+      .get(&index)
+      .is_some_and(|s| s.connection.is_done())
+    {
+      self.streams.remove(&index);
+    }
+    match request {
+      Some(ConnectionRequest::Drain) => self.start_drain(),
+      Some(ConnectionRequest::Close) => self.close(true),
+      None => {},
+    }
+    if !self.closed && self.active_streams() == 0 {
+      self.arm_idle();
+    }
+  }
+
+  /// Keeps what a stream's connection did, except what is the codec's to do. Returns whether the
+  /// stream's connection closed.
+  fn keep(&mut self, actions: Vec<Action>) -> bool {
+    let mut closed = false;
+    for a in actions {
+      match a {
+        Action::Downstream(_) => {},
+        Action::Close { .. } => closed = true,
+        a => self.actions.push(a),
+      }
+    }
+    closed
+  }
+
+  fn active_streams(&self) -> usize {
+    self
+      .streams
+      .values()
+      .filter(|s| s.connection.has_stream())
+      .count()
+  }
+
+  /// `startDrainSequence`: a graceful `GOAWAY`, and the connection closes once its streams are
+  /// over after the drain timeout.
+  fn start_drain(&mut self) {
+    if std::mem::replace(&mut self.draining, true) || self.closed {
+      return;
+    }
+    self.codec.shutdown_notice();
+    let t = self.shared.settings.timeouts;
+    let ms = match t.drain_jitter_ms {
+      0 => t.drain_ms,
+      max => t.drain_ms + self.shared.env.random() % max,
+    };
+    self.arm(Timer::Drain, ms);
+  }
+
+  /// Closes the downstream connection, ending its streams.
+  fn close(&mut self, delayed: bool) {
+    if std::mem::replace(&mut self.closed, true) {
+      return;
+    }
+    self.flush();
+    self.actions.push(Action::Close { delayed });
+    for (_, mut s) in std::mem::take(&mut self.streams) {
+      let actions = s.connection.on_connection_close();
+      self.keep(actions);
+    }
+    for (_, token) in std::mem::take(&mut self.timers) {
+      self.actions.push(Action::CancelTimer(token));
+    }
+  }
+
+  fn flush(&mut self) {
+    let out = self.codec.take_output();
+    if out.is_empty() {
+      return;
+    }
+    self
+      .shared
+      .settings
+      .stats
+      .add(Stat::DownstreamCxTxBytesTotal, out.len() as u64);
+    match self.actions.last_mut() {
+      Some(Action::Downstream(b)) => b.extend_from_slice(&out),
+      _ => self.actions.push(Action::Downstream(out)),
+    }
+  }
+
+  fn arm_idle(&mut self) {
+    let ms = self.shared.settings.timeouts.idle_ms;
+    if ms > 0 && !self.timers.iter().any(|(t, _)| *t == Timer::Idle) {
+      self.arm(Timer::Idle, ms);
+    }
+  }
+
+  fn arm(&mut self, timer: Timer, ms: u64) {
+    self.disarm(timer);
+    self.next_token += 1;
+    let token = self.next_token;
+    self.timers.push((timer, token));
+    self.actions.push(Action::SetTimer { token, ms });
+  }
+
+  fn disarm(&mut self, timer: Timer) {
+    if let Some(i) = self.timers.iter().position(|(t, _)| *t == timer) {
+      let (_, token) = self.timers.swap_remove(i);
+      self.actions.push(Action::CancelTimer(token));
+    }
+  }
+
+  fn take_actions(&mut self) -> Vec<Action> {
+    std::mem::take(&mut self.actions)
+  }
+}
+
+fn index_of(id: u64) -> u64 {
+  id >> INDEX_SHIFT
+}
+
+/// `codec_type`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CodecType {
+  /// HTTP/2 if the connection starts with its prefix, and HTTP/1 otherwise.
+  #[default]
+  Auto,
+  Http1,
+  Http2,
+}
+
+enum Protocol {
+  Http1(Box<Connection>),
+  Http2(Box<Http2Connection>),
+}
+
+/// A downstream connection, which speaks the protocol `codec_type` picks with its first bytes.
+pub struct ConnectionManager {
+  protocol: Protocol,
+  shared: Arc<Shared>,
+  waker: Option<Arc<dyn Wake>>,
+  picked: bool,
+}
+
+macro_rules! each {
+  ($self:ident, $c:ident => $e:expr) => {
+    match &mut $self.protocol {
+      Protocol::Http1($c) => $e,
+      Protocol::Http2($c) => $e,
+    }
+  };
+}
+
+impl ConnectionManager {
+  pub fn new(shared: Arc<Shared>) -> Self {
+    Self {
+      protocol: Protocol::Http1(Box::new(Connection::new(shared.clone()))),
+      shared,
+      waker: None,
+      picked: false,
+    }
+  }
+
+  pub fn start(&mut self) -> Vec<Action> {
+    match &mut self.protocol {
+      Protocol::Http1(c) => c.start(),
+      Protocol::Http2(_) => Vec::new(),
+    }
+  }
+
+  pub fn set_waker(&mut self, waker: Arc<dyn Wake>) {
+    self.waker = Some(waker.clone());
+    each!(self, c => c.set_waker(waker))
+  }
+
+  pub fn set_buffer_limit(&mut self, limit: u32) {
+    each!(self, c => c.set_buffer_limit(limit))
+  }
+
+  pub fn set_downstream(&mut self, downstream: DownstreamConnection) {
+    each!(self, c => c.set_downstream(downstream))
+  }
+
+  pub fn downstream(&self) -> &DownstreamConnection {
+    match &self.protocol {
+      Protocol::Http1(c) => c.downstream(),
+      Protocol::Http2(c) => c.downstream(),
+    }
+  }
+
+  pub fn is_closed(&self) -> bool {
+    match &self.protocol {
+      Protocol::Http1(c) => c.is_closed(),
+      Protocol::Http2(c) => c.is_closed(),
+    }
+  }
+
+  pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
+    if !self.picked && !data.is_empty() {
+      self.picked = true;
+      let http2 = match self.shared.settings.codec_type {
+        CodecType::Http2 => true,
+        CodecType::Http1 => false,
+        CodecType::Auto => data.starts_with(CLIENT_MAGIC_PREFIX),
+      };
+      if let (true, Protocol::Http1(c)) = (http2, &mut self.protocol) {
+        if !c.is_closed() {
+          let handed_over = c.hand_over();
+          self.protocol = Protocol::Http2(Box::new(Http2Connection::new(
+            self.shared.clone(),
+            handed_over,
+            self.waker.clone(),
+          )));
+        }
+      }
+    }
+    each!(self, c => c.on_downstream_data(data, end_stream))
+  }
+
+  pub fn on_upstream_host(&mut self, id: UpstreamId, host: UpstreamHost) {
+    each!(self, c => c.on_upstream_host(id, host))
+  }
+
+  pub fn on_upstream_local_address(&mut self, id: UpstreamId, address: std::net::SocketAddr) {
+    each!(self, c => c.on_upstream_local_address(id, address))
+  }
+
+  pub fn on_upstream_ready(&mut self, id: UpstreamId) -> Vec<Action> {
+    each!(self, c => c.on_upstream_ready(id))
+  }
+
+  pub fn on_upstream_pending(&mut self, id: UpstreamId) -> Vec<Action> {
+    each!(self, c => c.on_upstream_pending(id))
+  }
+
+  pub fn on_upstream_failure(
+    &mut self,
+    id: UpstreamId,
+    failure: UpstreamFailure,
+    transport: &str,
+  ) -> Vec<Action> {
+    each!(self, c => c.on_upstream_failure(id, failure, transport))
+  }
+
+  pub fn on_upstream_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) -> Vec<Action> {
+    each!(self, c => c.on_upstream_data(id, data, end_stream))
+  }
+
+  pub fn on_upstream_close(&mut self, id: UpstreamId) -> Vec<Action> {
+    each!(self, c => c.on_upstream_close(id))
+  }
+
+  pub fn on_filter_events(&mut self) -> Vec<Action> {
+    each!(self, c => c.on_filter_events())
+  }
+
+  pub fn poll(&mut self) -> Vec<Action> {
+    each!(self, c => c.poll())
+  }
+
+  pub fn on_timer(&mut self, token: u64) -> Vec<Action> {
+    each!(self, c => c.on_timer(token))
+  }
+
+  pub fn on_close_event(&mut self, local: bool) -> Vec<Action> {
+    each!(self, c => c.on_close_event(local))
+  }
+
+  pub fn on_close(&mut self) -> Vec<Action> {
+    each!(self, c => c.on_close())
+  }
+}

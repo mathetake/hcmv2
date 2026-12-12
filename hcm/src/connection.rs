@@ -4,11 +4,11 @@
 
 use crate::access_log::AccessLog;
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server, Http1Settings};
+use crate::codec::stream::{DownstreamCodec, StreamCodec, StreamOutput};
 use crate::codec::{
   reason_phrase,
   request_line,
   CodecError,
-  ServerCodec,
   ServerEvent,
   StreamId,
   UnderscoreAction,
@@ -124,6 +124,9 @@ pub struct Settings {
   pub access_logs: Vec<Arc<AccessLog>>,
   /// `http_protocol_options`.
   pub http1: Http1Settings,
+  /// `http2_protocol_options`.
+  pub http2: crate::codec::http2::Http2Settings,
+  pub codec_type: crate::multiplex::CodecType,
   pub proxy_100_continue: bool,
   pub proxy_status: Option<crate::proxy_status::ProxyStatus>,
   /// `early_header_mutation_extensions`.
@@ -149,6 +152,8 @@ impl Default for Settings {
       local_reply: None,
       access_logs: Vec::new(),
       http1: Http1Settings::default(),
+      http2: Default::default(),
+      codec_type: Default::default(),
       proxy_100_continue: false,
       proxy_status: None,
       early_header_mutations: Default::default(),
@@ -416,9 +421,33 @@ struct ActiveStream {
   grpc_deferred: bool,
 }
 
+/// What [`Connection::hand_over`] hands over.
+pub struct HandOver {
+  pub began: Option<u64>,
+  pub downstream: DownstreamConnection,
+  pub buffer_limit: u32,
+  /// The armed max connection duration timer's token.
+  pub duration: Option<u64>,
+  /// The first timer token not used yet.
+  pub next_token: u64,
+  /// What stops the timers.
+  pub actions: Vec<Action>,
+}
+
+/// What a stream of a multiplexed connection asks of the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionRequest {
+  /// Drain the connection: a filter's graceful go away, or `shouldDrainConnectionUponCompletion`.
+  Drain,
+  /// Close the connection at once: a filter's go away that is not graceful.
+  Close,
+}
+
 pub struct Connection {
   shared: Arc<Shared>,
-  codec: Http1Server,
+  codec: DownstreamCodec,
+  /// What this connection, a stream of a multiplexed one, asks of it.
+  connection_request: Option<ConnectionRequest>,
   client: Http1Client,
   upstream: Upstream,
   next_upstream_id: UpstreamId,
@@ -521,9 +550,25 @@ impl Connection {
     );
     codec.set_underscore_action(shared.settings.headers_with_underscores);
     codec.set_settings(shared.settings.http1.clone());
+    Self::with_codec(shared, DownstreamCodec::Http1(codec))
+  }
+
+  /// One stream of a multiplexed connection, which opened at `began` (monotonic nanoseconds). Its
+  /// upstream ids and timer tokens start after `id_base`.
+  pub fn multiplexed(shared: Arc<Shared>, id_base: u64, began: Option<u64>) -> Self {
+    let mut c = Self::with_codec(shared, DownstreamCodec::Stream(StreamCodec::default()));
+    c.next_upstream_id = id_base;
+    c.next_timer_token = id_base;
+    c.began = began;
+    c.codec_made = true;
+    c
+  }
+
+  fn with_codec(shared: Arc<Shared>, codec: DownstreamCodec) -> Self {
     Self {
       shared,
       codec,
+      connection_request: None,
       client: Http1Client::default(),
       upstream: Upstream::None,
       next_upstream_id: 0,
@@ -629,6 +674,90 @@ impl Connection {
 
   pub fn is_closed(&self) -> bool {
     self.closed
+  }
+
+  fn is_multiplexed(&self) -> bool {
+    matches!(self.codec, DownstreamCodec::Stream(_))
+  }
+
+  /// An event of the stream this multiplexed connection serves.
+  pub fn on_stream_event(&mut self, event: ServerEvent) -> Vec<Action> {
+    if let (DownstreamCodec::Stream(s), false) = (&mut self.codec, self.closed) {
+      s.push(event);
+      self.dispatching = true;
+      self.pump();
+      self.dispatching = false;
+    }
+    self.take_actions()
+  }
+
+  /// What the stream this multiplexed connection serves sends downstream.
+  pub fn take_stream_output(&mut self) -> Vec<StreamOutput> {
+    match &mut self.codec {
+      DownstreamCodec::Stream(s) => s.take_output(),
+      DownstreamCodec::Http1(_) => Vec::new(),
+    }
+  }
+
+  pub fn take_connection_request(&mut self) -> Option<ConnectionRequest> {
+    self.connection_request.take()
+  }
+
+  /// Whether the stream is over, with nothing of it left going: no upstream, mirror or callout.
+  pub fn is_done(&self) -> bool {
+    (self.closed || (self.requests > 0 && self.stream.is_none() && !self.stream_begun))
+      && matches!(self.upstream, Upstream::None)
+      && self.shadows.is_empty()
+      && self.callouts.is_empty()
+      && self.hedges.is_empty()
+  }
+
+  /// Whether the stream waits for its upstream connection to begin before it takes more.
+  pub fn is_awaiting_connect(&self) -> bool {
+    !self.closed && self.awaiting_connect.is_some()
+  }
+
+  /// Whether a stream is going: begun, and not yet over.
+  pub fn has_stream(&self) -> bool {
+    self.stream.is_some() || self.stream_begun
+  }
+
+  /// The multiplexed connection this one is a stream of closed on its own: the stream is over.
+  pub fn on_connection_close(&mut self) -> Vec<Action> {
+    self.close_with(false);
+    self.on_close()
+  }
+
+  /// The connection is to speak another protocol before it serves anything: its timers stop,
+  /// except its max duration's, whose token is handed over. The stats count it as it was.
+  pub fn hand_over(&mut self) -> HandOver {
+    let duration = self
+      .timers
+      .iter()
+      .position(|(t, _)| *t == Timer::ConnectionDuration)
+      .map(|i| self.timers.swap_remove(i).1);
+    self.stop_all_timers();
+    self.closed = true;
+    self.destroyed = true;
+    HandOver {
+      began: self.began,
+      downstream: self.downstream.clone(),
+      buffer_limit: self.buffer_limit,
+      duration,
+      next_token: self.next_timer_token,
+      actions: self.take_actions(),
+    }
+  }
+
+  /// The peer reset the stream this multiplexed connection serves; `onResetStream`.
+  pub fn on_stream_reset(&mut self) -> Vec<Action> {
+    if let Some(s) = self.stream.as_mut() {
+      let info = &mut s.chain.state_mut().info;
+      info.set_flag(ResponseFlag::DownstreamRemoteReset);
+      info.set_details("http2.remote_reset");
+    }
+    self.closed = true;
+    self.on_close()
   }
 
   pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
@@ -1304,6 +1433,9 @@ impl Connection {
       return;
     }
     self.uncount_stream();
+    if self.is_multiplexed() {
+      return;
+    }
     let stats = &self.shared.settings.stats;
     stats.inc(Stat::DownstreamCxDestroy);
     stats.dec(Stat::DownstreamCxActive);
@@ -1331,7 +1463,13 @@ impl Connection {
     let stats = &self.shared.settings.stats;
     stats.inc(Stat::DownstreamRqTotal);
     stats.inc(Stat::DownstreamRqActive);
-    stats.inc(Stat::DownstreamRqHttp1Total);
+    stats.inc(
+      if self.is_multiplexed() {
+        Stat::DownstreamRqHttp2Total
+      } else {
+        Stat::DownstreamRqHttp1Total
+      },
+    );
   }
 
   /// `completeRequest` and the `ActiveStream` destructor: the counted stream is over.
@@ -1640,6 +1778,7 @@ impl Connection {
         certificates: self.downstream.certificates.clone(),
         timing,
         http10: self.codec.http10(),
+        http2: self.is_multiplexed(),
         ..Default::default()
       },
       local_reply_config: self.shared.settings.local_reply.clone(),
@@ -1761,7 +1900,13 @@ impl Connection {
         .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
     {
       self.charge_response(Some(100));
-      self.send_downstream(b"HTTP/1.1 100 Continue\r\n\r\n".to_vec());
+      if self.is_multiplexed() {
+        let mut h = HeaderMap::new();
+        h.add(b":status", b"100");
+        self.codec.encode_informational(&h, &mut Vec::new());
+      } else {
+        self.send_downstream(b"HTTP/1.1 100 Continue\r\n\r\n".to_vec());
+      }
       headers.remove(b"expect");
     }
     if let Some((status, details)) = early_rejection(&headers) {
@@ -1883,6 +2028,7 @@ impl Connection {
         },
         now_ms: now,
         http10: self.codec.http10(),
+        http2: self.is_multiplexed(),
         remote: self.downstream.remote,
         direct_remote: self.downstream.direct_remote.or(self.downstream.remote),
         direct_local: self.downstream.direct_local.or(self.downstream.local),
@@ -1966,6 +2112,9 @@ impl Connection {
         info.response_code_details.as_deref(),
       );
     }
+    if self.is_multiplexed() {
+      return;
+    }
     // A tunnel's connection closes with it, and is no longer HTTP to say so.
     let tunneling = upgrade::is_tunnel(h, request);
     // An HTTP/1.0 response without a length ends with the connection.
@@ -2001,6 +2150,11 @@ impl Connection {
     }
     if let Some(s) = self.stream.as_mut() {
       s.chain.state_mut().info.set_details("forced_goaway");
+    }
+    if self.is_multiplexed() {
+      self.connection_request = Some(ConnectionRequest::Close);
+      self.close_with(true);
+      return true;
     }
     // `sendGoAwayAndClose` closes the connection with the stream still in it.
     if self.stream.is_some() || self.stream_begun {
@@ -2040,10 +2194,11 @@ impl Connection {
         self.disarm(Timer::Request);
         // A response before the whole request ends the HTTP/1 connection: the rest of the request
         // cannot be skipped to get to the next one.
-        if !self.last_byte_received() {
+        if !self.last_byte_received() && !self.is_multiplexed() {
           self.closing = true;
         }
       }
+      let multiplexed = self.is_multiplexed();
       let Some(stream) = self.stream.as_mut() else {
         return;
       };
@@ -2228,6 +2383,7 @@ impl Connection {
         ChainOutput::ResponseHeaders { end_stream } => {
           // `ActiveStream::onLocalReply`: a 400 means a messaging error, so HTTP/1 drains.
           if stream.chain.local_reply_status() == Some(400)
+            && !multiplexed
             && !self
               .shared
               .settings
@@ -2252,7 +2408,13 @@ impl Connection {
             .is_some();
           // `shouldDrainConnectionUponCompletion` closes an HTTP/1 connection after the stream.
           if stream.chain.state().info.should_drain {
-            self.last_stream = true;
+            if multiplexed {
+              self
+                .connection_request
+                .get_or_insert(ConnectionRequest::Drain);
+            } else {
+              self.last_stream = true;
+            }
           }
           self.finalize_response_headers(&mut h, request.as_ref());
           self.charge_response(status_code(&h));
@@ -2634,6 +2796,9 @@ impl Connection {
       self.arm(Timer::AccessLogFlush, interval_ms);
     }
     self.requests += 1;
+    if self.is_multiplexed() {
+      return;
+    }
     let max = self.shared.settings.max_requests_per_connection;
     if max > 0 && self.requests >= max {
       self
@@ -2655,7 +2820,7 @@ impl Connection {
     self.disarm(Timer::StreamDuration);
     self.disarm(Timer::AccessLogFlush);
     let idle_ms = self.shared.settings.timeouts.idle_ms;
-    if !self.closed && idle_ms > 0 {
+    if !self.closed && idle_ms > 0 && !self.is_multiplexed() {
       self.set_deadline(Timer::ConnectionIdle, idle_ms);
     }
   }
@@ -2797,6 +2962,12 @@ impl Connection {
 
   /// `startDrainSequence`.
   fn start_drain(&mut self) {
+    if self.is_multiplexed() {
+      self
+        .connection_request
+        .get_or_insert(ConnectionRequest::Drain);
+      return;
+    }
     self.draining = true;
     self.idle_since_drain_start = !self.stream_begun;
     let t = self.shared.settings.timeouts;
@@ -4535,6 +4706,15 @@ mod tests {
     routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
     settings: Settings,
   ) -> (Connection, Arc<Mutex<Vec<String>>>, Arc<AtomicU64>) {
+    let (shared, log, mono) = shared_with_chain(behaviors, routes, settings);
+    (Connection::new(shared), log, mono)
+  }
+
+  fn shared_with_chain(
+    behaviors: Vec<Behavior>,
+    routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+    settings: Settings,
+  ) -> (Arc<Shared>, Arc<Mutex<Vec<String>>>, Arc<AtomicU64>) {
     let mono = Arc::new(AtomicU64::new(0));
     let log = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::new(Shared {
@@ -4557,7 +4737,7 @@ mod tests {
         mono: mono.clone(),
       }),
     });
-    (Connection::new(shared), log, mono)
+    (shared, log, mono)
   }
 
   fn route_to(cluster: &str) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
@@ -12314,6 +12494,490 @@ mod tests {
       };
       let a = crate::downstream::scoped(&mut d, || calling_out("").1);
       assert_eq!(charged(&a), ["auth:503"]);
+    }
+  }
+
+  mod http2 {
+    use super::*;
+    use crate::codec::http2::TestClient;
+    use crate::multiplex::{CodecType, ConnectionManager};
+    use bytes::Bytes;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    const S1: UpstreamId = (1 << 32) + 1;
+    const S2: UpstreamId = (2 << 32) + 1;
+
+    fn manager_with(
+      behaviors: Vec<Behavior>,
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+      settings: Settings,
+    ) -> (ConnectionManager, Arc<Mutex<Vec<String>>>) {
+      let (shared, log, _) = shared_with_chain(behaviors, routes, settings);
+      (ConnectionManager::new(shared), log)
+    }
+
+    fn manager() -> ConnectionManager {
+      manager_with(vec![Behavior::Pass], route_to("backend"), http2_settings()).0
+    }
+
+    fn http2_settings() -> Settings {
+      Settings {
+        codec_type: CodecType::Http2,
+        ..test_settings()
+      }
+    }
+
+    fn get(path: &str) -> http::Request<()> {
+      http::Request::builder()
+        .uri(format!("http://h{path}"))
+        .body(())
+        .unwrap()
+    }
+
+    /// Sends what the client wrote to `c`; what `c` wrote back goes to the client, and the rest
+    /// of what `c` did is returned.
+    fn exchange(c: &mut ConnectionManager, client: &mut TestClient) -> Vec<Action> {
+      let out = client.output();
+      let actions = c.on_downstream_data(&out, false);
+      deliver(actions, client)
+    }
+
+    /// What `c` does as Envoy tells it that the upstream connections `actions` asked for are
+    /// pending, as it does before the codec decodes more.
+    fn pending(c: &mut ConnectionManager, actions: Vec<Action>) -> Vec<Action> {
+      let mut out = Vec::new();
+      for a in actions {
+        let id = match &a {
+          Action::UpstreamConnect { id, .. } => Some(*id),
+          _ => None,
+        };
+        out.push(a);
+        if let Some(id) = id {
+          let more = c.on_upstream_pending(id);
+          out.extend(pending(c, more));
+        }
+      }
+      out
+    }
+
+    fn deliver(actions: Vec<Action>, client: &mut TestClient) -> Vec<Action> {
+      let mut rest = Vec::new();
+      for a in actions {
+        match a {
+          Action::Downstream(b) => client.input(&b),
+          a => rest.push(a),
+        }
+      }
+      rest
+    }
+
+    fn poll<F: Future + Unpin>(f: &mut F) -> Poll<F::Output> {
+      Pin::new(f).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    fn response(f: &mut h2::client::ResponseFuture) -> (u16, Vec<(String, String)>, Vec<u8>, bool) {
+      let Poll::Ready(Ok(r)) = poll(f) else {
+        panic!("no response");
+      };
+      let status = r.status().as_u16();
+      let headers = r
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+        .collect();
+      let mut recv = r.into_body();
+      let mut data = Vec::new();
+      let mut cx = Context::from_waker(Waker::noop());
+      while let Poll::Ready(Some(Ok(d))) = recv.poll_data(&mut cx) {
+        data.extend_from_slice(&d);
+      }
+      (status, headers, data, recv.is_end_stream())
+    }
+
+    #[test]
+    fn a_request_round_trips_over_http2() {
+      let mut c = manager();
+      c.start();
+      let mut client = TestClient::new();
+      let (mut f, _) = client.request(get("/a?b=1"), true);
+      assert_eq!(
+        text(&exchange(&mut c, &mut client)),
+        [format!("CONNECT{S1}:backend")]
+      );
+      assert_eq!(
+        text(&c.on_upstream_ready(S1)),
+        [format!(
+          "UP{S1}:GET /a?b=1 HTTP/1.1\r\nhost: h\r\nx-forwarded-proto: http\r\nx-request-id: \
+           RID\r\nx-envoy-expected-rq-timeout-ms: 15000\r\n\r\n"
+        )]
+      );
+      let a = c.on_upstream_data(
+        S1,
+        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: keep-alive\r\n\r\nok",
+        false,
+      );
+      assert_eq!(text(&deliver(a, &mut client)), [format!("RELEASE{S1}")]);
+      let (status, headers, data, ended) = response(&mut f);
+      assert_eq!(status, 200);
+      assert_eq!(data, b"ok");
+      assert!(ended);
+      let names: Vec<_> = headers.iter().map(|(k, _)| k.as_str()).collect();
+      assert_eq!(
+        names,
+        [
+          "content-length",
+          "x-envoy-upstream-service-time",
+          "date",
+          "server"
+        ]
+      );
+    }
+
+    #[test]
+    fn streams_are_served_at_once() {
+      let mut c = manager();
+      c.start();
+      let mut client = TestClient::new();
+      let (mut first, _) = client.request(get("/1"), true);
+      let (mut second, _) = client.request(get("/2"), true);
+      let a = exchange(&mut c, &mut client);
+      assert_eq!(text(&a), [format!("CONNECT{S1}:backend")]);
+      assert_eq!(
+        text(&pending(&mut c, a)),
+        [
+          format!("CONNECT{S1}:backend"),
+          format!("CONNECT{S2}:backend")
+        ]
+      );
+      c.on_upstream_ready(S2);
+      c.on_upstream_ready(S1);
+      let a = c.on_upstream_data(
+        S2,
+        b"HTTP/1.1 201 Created\r\ncontent-length: 1\r\n\r\n2",
+        false,
+      );
+      deliver(a, &mut client);
+      assert_eq!(response(&mut second).0, 201);
+      assert!(poll(&mut first).is_pending());
+      let a = c.on_upstream_data(S1, b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n1", false);
+      deliver(a, &mut client);
+      assert_eq!(response(&mut first).2, b"1");
+    }
+
+    #[test]
+    fn request_bodies_and_trailers_go_upstream_chunked() {
+      let mut c = manager();
+      c.start();
+      let mut client = TestClient::new();
+      let request = http::Request::builder()
+        .method("POST")
+        .uri("http://h/")
+        .body(())
+        .unwrap();
+      let (_, mut body) = client.request(request, false);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      body.send_data(Bytes::from_static(b"abc"), false).unwrap();
+      let a = exchange(&mut c, &mut client);
+      assert_eq!(text(&a), [format!("UP{S1}:3\r\nabc\r\n")]);
+      let mut trailers = http::HeaderMap::new();
+      trailers.insert("x-t", "1".parse().unwrap());
+      body.send_trailers(trailers).unwrap();
+      let a = exchange(&mut c, &mut client);
+      assert_eq!(text(&a), [format!("UP{S1}:0\r\n\r\n")]);
+    }
+
+    #[test]
+    fn local_replies_go_out_on_the_stream() {
+      let (mut c, _) = manager_with(vec![Behavior::Deny], route_to("backend"), http2_settings());
+      c.start();
+      let mut client = TestClient::new();
+      let request = http::Request::builder()
+        .uri("http://h/")
+        .header("x-deny", "1")
+        .body(())
+        .unwrap();
+      let (mut f, _) = client.request(request, true);
+      assert!(text(&exchange(&mut c, &mut client)).is_empty());
+      let (status, headers, data, ended) = response(&mut f);
+      assert_eq!(status, 403);
+      assert!(ended);
+      assert!(!data.is_empty());
+      assert!(!headers.iter().any(|(k, _)| k == "connection"));
+      assert!(!c.is_closed());
+    }
+
+    #[test]
+    fn the_client_resetting_a_stream_ends_it() {
+      let mut c = manager();
+      c.start();
+      let mut client = TestClient::new();
+      let (_, mut body) = client.request(get("/"), false);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      body.send_reset(h2::Reason::CANCEL);
+      assert_eq!(
+        text(&exchange(&mut c, &mut client)),
+        [format!("UPCLOSE{S1}")]
+      );
+      assert!(text(&c.on_upstream_data(S1, OK, false)).is_empty());
+      assert!(!c.is_closed());
+    }
+
+    #[test]
+    fn an_upstream_reset_after_the_response_started_resets_the_stream() {
+      let mut c = manager();
+      c.start();
+      let mut client = TestClient::new();
+      let (mut f, _) = client.request(get("/"), true);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      let a = c.on_upstream_data(S1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      deliver(a, &mut client);
+      let a = c.on_upstream_close(S1);
+      assert!(!a.iter().any(|a| matches!(a, Action::Close { .. })));
+      deliver(a, &mut client);
+      let Poll::Ready(Ok(r)) = poll(&mut f) else {
+        panic!("no response");
+      };
+      let mut recv = r.into_body();
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(matches!(recv.poll_data(&mut cx), Poll::Ready(Some(Ok(_)))));
+      let Poll::Ready(Some(Err(e))) = recv.poll_data(&mut cx) else {
+        panic!("not reset");
+      };
+      assert_eq!(e.reason(), Some(h2::Reason::INTERNAL_ERROR));
+      assert!(!c.is_closed());
+    }
+
+    #[test]
+    fn auto_picks_the_protocol_from_the_first_bytes() {
+      let (mut c, _) = manager_with(vec![Behavior::Pass], route_to("backend"), test_settings());
+      c.start();
+      let mut client = TestClient::new();
+      let _kept = client.request(get("/"), true);
+      assert_eq!(
+        text(&exchange(&mut c, &mut client)),
+        [format!("CONNECT{S1}:backend")]
+      );
+      let (mut c, _) = manager_with(vec![Behavior::Pass], route_to("backend"), test_settings());
+      c.start();
+      assert_eq!(
+        text(&c.on_downstream_data(GET, false)),
+        ["CONNECT1:backend"]
+      );
+    }
+
+    #[test]
+    fn http1_bytes_on_an_http2_connection_are_a_protocol_error() {
+      let (mut c, _) = manager_with(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        Settings {
+          stats: Stats::indexed(),
+          ..http2_settings()
+        },
+      );
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let a = crate::downstream::scoped(&mut d, || {
+        c.start();
+        c.on_downstream_data(GET, false)
+      });
+      assert_eq!(text(&a).last().map(String::as_str), Some("CLOSE"));
+      assert!(c.is_closed());
+      let names: Vec<_> = d
+        .metrics
+        .iter()
+        .map(|(id, _)| Stat::ALL[*id].name())
+        .collect();
+      assert!(names.contains(&"downstream_cx_protocol_error"), "{names:?}");
+    }
+
+    #[test]
+    fn stats_count_http2_connections_and_streams() {
+      let (mut c, _) = manager_with(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        Settings {
+          stats: Stats::indexed(),
+          ..http2_settings()
+        },
+      );
+      let mut client = TestClient::new();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        let _kept = client.request(get("/"), true);
+        exchange(&mut c, &mut client);
+        c.on_upstream_ready(S1);
+        let a = c.on_upstream_data(S1, OK, false);
+        deliver(a, &mut client);
+        c.on_close_event(false);
+        c.on_close();
+      });
+      let mut stats = std::collections::BTreeMap::new();
+      for (id, update) in d.metrics {
+        use crate::metrics::Update;
+        let change = match update {
+          Update::Increment(v) | Update::Increase(v) => v as i64,
+          Update::Decrease(v) => -(v as i64),
+          Update::Set(_) => unreachable!(),
+          Update::Record(_) => 1,
+        };
+        *stats.entry(Stat::ALL[id].name()).or_insert(0) += change;
+      }
+      stats.retain(|_, v| *v != 0);
+      for name in [
+        "downstream_cx_rx_bytes_total",
+        "downstream_cx_tx_bytes_total",
+      ] {
+        assert!(stats.remove(name).is_some_and(|v| v > 0), "{name}");
+      }
+      assert_eq!(
+        stats,
+        [
+          ("downstream_cx_destroy", 1),
+          ("downstream_cx_destroy_remote", 1),
+          ("downstream_cx_http2_total", 1),
+          ("downstream_cx_length_ms", 1),
+          ("downstream_cx_total", 1),
+          ("downstream_rq_2xx", 1),
+          ("downstream_rq_completed", 1),
+          ("downstream_rq_http2_total", 1),
+          ("downstream_rq_time", 1),
+          ("downstream_rq_total", 1),
+          ("rq_total", 1),
+        ]
+        .into_iter()
+        .collect()
+      );
+    }
+
+    #[test]
+    fn a_filter_going_away_at_once_closes_the_connection() {
+      let (mut c, _) = manager_with(
+        vec![Behavior::Control],
+        route_to("backend"),
+        http2_settings(),
+      );
+      c.start();
+      let mut client = TestClient::new();
+      let request = http::Request::builder()
+        .uri("http://h/")
+        .header("x-go-away", "now")
+        .body(())
+        .unwrap();
+      let _kept = client.request(request, true);
+      let a = exchange(&mut c, &mut client);
+      assert!(
+        text(&a).contains(&"CLOSE_DELAYED".to_string()),
+        "{:?}",
+        text(&a)
+      );
+      assert!(c.is_closed());
+    }
+
+    #[test]
+    fn max_requests_drain_the_connection() {
+      let (mut c, _) = manager_with(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        Settings {
+          max_requests_per_connection: 1,
+          timeouts: TimeoutSettings {
+            drain_ms: 10,
+            ..TimeoutSettings::none()
+          },
+          ..http2_settings()
+        },
+      );
+      c.start();
+      let mut client = TestClient::new();
+      let (mut f, _) = client.request(get("/"), true);
+      let a = exchange(&mut c, &mut client);
+      let drain = a
+        .iter()
+        .find_map(|a| match a {
+          Action::SetTimer { token, ms: 10 } => Some(*token),
+          _ => None,
+        })
+        .expect("a drain timer");
+      c.on_upstream_ready(S1);
+      deliver(c.on_upstream_data(S1, OK, false), &mut client);
+      assert_eq!(response(&mut f).0, 200);
+      assert!(!c.is_closed());
+      let a = c.on_timer(drain);
+      assert!(
+        text(&a).contains(&"CLOSE_DELAYED".to_string()),
+        "{:?}",
+        text(&a)
+      );
+    }
+
+    #[test]
+    fn the_idle_timeout_starts_a_drain() {
+      let (mut c, _) = manager_with(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        Settings {
+          timeouts: TimeoutSettings {
+            idle_ms: 7,
+            drain_ms: 9,
+            ..TimeoutSettings::none()
+          },
+          ..http2_settings()
+        },
+      );
+      c.start();
+      let mut client = TestClient::new();
+      let a = exchange(&mut c, &mut client);
+      let idle = a
+        .iter()
+        .find_map(|a| match a {
+          Action::SetTimer { token, ms: 7 } => Some(*token),
+          _ => None,
+        })
+        .expect("an idle timer");
+      let a = c.on_timer(idle);
+      assert!(a
+        .iter()
+        .any(|a| matches!(a, Action::SetTimer { ms: 9, .. })));
+      assert!(!c.is_closed());
+    }
+
+    #[test]
+    fn stream_timers_fire_on_their_stream() {
+      let (mut c, _) = manager_with(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        Settings {
+          timeouts: TimeoutSettings {
+            request_ms: 3,
+            ..TimeoutSettings::none()
+          },
+          ..http2_settings()
+        },
+      );
+      c.start();
+      let mut client = TestClient::new();
+      let _kept = client.request(get("/1"), false);
+      let (mut second, _) = client.request(get("/2"), false);
+      let a = exchange(&mut c, &mut client);
+      let a = pending(&mut c, a);
+      let tokens: Vec<u64> = a
+        .iter()
+        .filter_map(|a| match a {
+          Action::SetTimer { token, ms: 3 } => Some(*token),
+          _ => None,
+        })
+        .collect();
+      assert_eq!(tokens.len(), 2);
+      assert_eq!(tokens[1] >> 32, 2);
+      let a = c.on_timer(tokens[1]);
+      deliver(a, &mut client);
+      assert_eq!(response(&mut second).0, 408);
     }
   }
 }

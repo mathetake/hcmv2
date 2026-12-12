@@ -25,6 +25,8 @@ pub struct StreamInfo<'a> {
   pub start_ms: u64,
   /// `%PROTOCOL%` is `HTTP/1.0` rather than `HTTP/1.1`.
   pub http10: bool,
+  /// `%PROTOCOL%` is `HTTP/2`.
+  pub http2: bool,
   /// When the format is evaluated, in milliseconds since the epoch.
   pub now_ms: u64,
   /// The client's address: trusted from `x-forwarded-for`, or the connection's peer.
@@ -93,6 +95,17 @@ impl UpstreamHost {
 }
 
 impl StreamInfo<'_> {
+  /// `%PROTOCOL%`: the downstream protocol.
+  pub fn protocol(&self) -> &'static str {
+    if self.http2 {
+      "HTTP/2"
+    } else if self.http10 {
+      "HTTP/1.0"
+    } else {
+      "HTTP/1.1"
+    }
+  }
+
   /// `currentDuration`: until the stream ended, or until now.
   pub fn duration_ms(&self) -> u64 {
     let end = self.timing.end.unwrap_or(self.now_ns);
@@ -1113,13 +1126,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       }
       Some(Cow::Borrowed(truncate(v, *max_length)))
     },
-    Piece::Protocol => Some(Cow::Borrowed(
-      if info.http10 {
-        b"HTTP/1.0"
-      } else {
-        b"HTTP/1.1"
-      },
-    )),
+    Piece::Protocol => Some(Cow::Borrowed(info.protocol().as_bytes())),
     Piece::ResponseCode => owned(info.response_code.unwrap_or(0).to_string()),
     Piece::ResponseCodeDetails { allow_whitespaces } => {
       let d = info.response_code_details?;

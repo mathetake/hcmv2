@@ -4,7 +4,9 @@
 
 pub mod body;
 pub mod http1;
+pub mod http2;
 pub(crate) mod request_line;
+pub mod stream;
 
 use crate::headers::HeaderMap;
 

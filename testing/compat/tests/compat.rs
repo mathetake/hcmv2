@@ -2490,6 +2490,99 @@ fn buffer_limit_cases() -> Vec<Case> {
   ]
 }
 
+/// HTTP/2 with prior knowledge, which both HCMs pick with `codec_type: AUTO`.
+fn http2_cases() -> Vec<Case> {
+  let get = H2Request::get;
+  let post = |path: &str, body: &str| H2Request {
+    method: "POST".to_string(),
+    body: body.as_bytes().to_vec(),
+    ..H2Request::get(path)
+  };
+  let h2 = |requests: Vec<H2Request>| vec![Step::h2(requests)];
+  vec![
+    (
+      "h2_get",
+      h2(vec![get("/path?q=1")
+        .header("user-agent", "compat")
+        .header("accept", "*/*")]),
+    ),
+    (
+      "h2_concurrent_streams",
+      h2(vec![get("/a"), get("/b"), post("/echo", "hi")]),
+    ),
+    (
+      "h2_streams_one_after_another",
+      vec![Step::h2(vec![get("/1")]), Step::h2(vec![get("/2")])],
+    ),
+    ("h2_post_echo", h2(vec![post("/echo", "hello")])),
+    (
+      "h2_post_with_trailers",
+      h2(vec![H2Request {
+        trailers: vec![("x-t".to_string(), "1".to_string())],
+        ..post("/echo", "hello")
+      }]),
+    ),
+    (
+      "h2_cookies_are_joined",
+      h2(vec![get("/")
+        .header("cookie", "a=1")
+        .header("cookie", "b=2")]),
+    ),
+    ("h2_local_reply", h2(vec![get("/").header("x-deny", "1")])),
+    (
+      "h2_no_route",
+      h2(vec![H2Request {
+        authority: "nowhere.example.org".to_string(),
+        ..get("/")
+      }]),
+    ),
+    (
+      "h2_head",
+      h2(vec![H2Request {
+        method: "HEAD".to_string(),
+        ..get("/")
+      }]),
+    ),
+    ("h2_no_content", h2(vec![get("/no-content")])),
+    ("h2_chunked_response", h2(vec![get("/chunked")])),
+    ("h2_two_chunks", h2(vec![get("/two-chunks")])),
+    ("h2_upstream_reset", h2(vec![get("/reset")])),
+    ("h2_upstream_truncated", h2(vec![get("/truncated")])),
+    ("h2_upstream_closes", h2(vec![get("/close")])),
+    ("h2_until_close", h2(vec![get("/until-close")])),
+    ("h2_early_hints", h2(vec![get("/early-hints")])),
+    (
+      "h2_client_reset",
+      vec![Step::h2(vec![H2Request {
+        reset: true,
+        ..get("/slow")
+      }])
+      .wait(Duration::from_millis(1200))],
+    ),
+    (
+      "h2_reset_and_another_stream",
+      h2(vec![
+        H2Request {
+          reset: true,
+          ..get("/slow")
+        },
+        get("/fast"),
+      ]),
+    ),
+    (
+      "h2_hop_by_hop_te",
+      h2(vec![get("/").header("te", "trailers")]),
+    ),
+    (
+      "h2_expect_continue",
+      h2(vec![H2Request {
+        headers: vec![("expect".to_string(), "100-continue".to_string())],
+        ..post("/echo", "hi")
+      }]),
+    ),
+  ]
+}
+
 fn cases() -> Vec<(&'static str, Vec<Step>)> {
   let mut cases = routing_cases();
   cases.extend(body_cases());
@@ -2503,6 +2596,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());
   cases.extend(grpc_cases());
+  cases.extend(http2_cases());
   cases.extend(runtime_cases("runtime_default"));
   cases.extend(vec![
     (

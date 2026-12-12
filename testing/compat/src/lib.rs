@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+mod h2client;
+pub use h2client::{H2Client, H2Request};
+
 /// A test CA, and the certificates it issued to the proxy and its client.
 const CERTS: &[(&str, &str)] = &[
   ("ca.pem", include_str!("../certs/ca.pem")),
@@ -2364,6 +2367,8 @@ pub struct Step {
   pub connect: bool,
   /// How long the client waits after reading the responses.
   pub wait: Duration,
+  /// Requests that go at once on streams of an HTTP/2 connection, instead of `send`.
+  pub h2: Vec<H2Request>,
 }
 
 impl Step {
@@ -2374,6 +2379,16 @@ impl Step {
       head: send.starts_with(b"HEAD "),
       connect: send.starts_with(b"CONNECT "),
       wait: Duration::ZERO,
+      h2: Vec::new(),
+    }
+  }
+
+  /// HTTP/2 requests with prior knowledge, each on its own stream at once.
+  pub fn h2(requests: Vec<H2Request>) -> Self {
+    Self {
+      responses: requests.len(),
+      h2: requests,
+      ..Self::new(b"")
     }
   }
 
@@ -2399,6 +2414,16 @@ pub struct ClientView {
 /// Runs the steps on a new connection to `port`.
 pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
   let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+  if steps.first().is_some_and(|s| !s.h2.is_empty()) {
+    let mut client = H2Client::new(conn);
+    let mut responses = Vec::new();
+    for step in steps {
+      responses.extend(client.exchange(&step.h2, IO_TIMEOUT));
+      std::thread::sleep(step.wait);
+    }
+    let end = client.end(Duration::from_millis(300));
+    return ClientView { responses, end };
+  }
   conn.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
   let mut buf = Vec::new();
   let mut responses = Vec::new();

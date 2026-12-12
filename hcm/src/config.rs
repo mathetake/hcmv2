@@ -109,6 +109,8 @@ pub struct Config {
   pub access_log: Vec<AccessLog>,
   /// `http_protocol_options`.
   pub http1: Http1Settings,
+  pub http2: crate::codec::http2::Http2Settings,
+  pub codec_type: crate::multiplex::CodecType,
   /// Upstream informational responses reach the client, which HCM v2 otherwise answers itself.
   pub proxy_100_continue: bool,
   /// `proxy_status_config`.
@@ -231,15 +233,17 @@ impl Config {
     let hcm = HttpConnectionManager::decode(bytes).map_err(|e| {
       format!("invalid hcm_v2 configuration: not a serialized HttpConnectionManager: {e}")
     })?;
-    match CodecType::try_from(hcm.codec_type) {
-      Ok(CodecType::Auto | CodecType::Http1) => {},
+    let codec_type = match CodecType::try_from(hcm.codec_type) {
+      Ok(CodecType::Auto) => crate::multiplex::CodecType::Auto,
+      Ok(CodecType::Http1) => crate::multiplex::CodecType::Http1,
+      Ok(CodecType::Http2) => crate::multiplex::CodecType::Http2,
       _ => {
         return Err(format!(
-          "codec_type {} is not supported yet: HCM v2 speaks HTTP/1.1 only",
+          "codec_type {} is not supported yet: HCM v2 speaks HTTP/1.1 and HTTP/2",
           CodecType::try_from(hcm.codec_type).map_or("unknown", |c| c.as_str_name())
         ))
       },
-    }
+    };
     // Envoy builds without the universal header validator.
     if let Some(v) = &hcm.typed_header_validation_config {
       return Err(format!(
@@ -351,6 +355,8 @@ impl Config {
       local_reply_config: hcm.local_reply_config.clone(),
       access_log: hcm.access_log.clone(),
       http1: http1_settings(&hcm),
+      http2: http2_settings(&hcm),
+      codec_type,
       proxy_100_continue: hcm.proxy_100_continue,
       unsupported: unsupported_http1_fields(&hcm)
         .into_iter()
@@ -751,6 +757,34 @@ fn strict_check_headers(router: &Router) -> Result<Vec<StrictHeader>, String> {
 }
 
 /// `Http1::parseHttp1Settings` for the downstream codec.
+/// `Http2::Utility::initializeAndValidateOptions`, for what the codec applies.
+fn http2_settings(hcm: &HttpConnectionManager) -> crate::codec::http2::Http2Settings {
+  let mut s = crate::codec::http2::Http2Settings {
+    max_header_list_size: hcm
+      .max_request_headers_kb
+      .as_ref()
+      .map_or(60 * 1024, |v| v.value.saturating_mul(1024)),
+    ..Default::default()
+  };
+  let Some(o) = &hcm.http2_protocol_options else {
+    return s;
+  };
+  if let Some(v) = &o.hpack_table_size {
+    s.hpack_table_size = v.value;
+  }
+  if let Some(v) = &o.max_concurrent_streams {
+    s.max_concurrent_streams = v.value;
+  }
+  if let Some(v) = &o.initial_stream_window_size {
+    s.initial_stream_window_size = v.value;
+  }
+  if let Some(v) = &o.initial_connection_window_size {
+    s.initial_connection_window_size = v.value;
+  }
+  s.allow_connect = o.allow_connect;
+  s
+}
+
 fn http1_settings(hcm: &HttpConnectionManager) -> Http1Settings {
   let stream_error = hcm
     .stream_error_on_invalid_http_message
@@ -983,6 +1017,16 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.strip_port_mode = None;
   hcm.forward_proto_config = None;
   hcm.max_request_headers_kb = None;
+  if let Some(o) = &mut hcm.http2_protocol_options {
+    o.hpack_table_size = None;
+    o.max_concurrent_streams = None;
+    o.initial_stream_window_size = None;
+    o.initial_connection_window_size = None;
+    o.allow_connect = false;
+    if *o == Default::default() {
+      hcm.http2_protocol_options = None;
+    }
+  }
   hcm.delayed_close_timeout = None;
   hcm.add_proxy_protocol_connection_state = None;
   hcm.drain_timeout = None;
@@ -2287,8 +2331,8 @@ mod tests {
       err(&|h| h.route_specifier = None),
       "route_config is required"
     );
-    assert!(err(&|h| h.codec_type = CodecType::Http2 as i32)
-      .contains("codec_type HTTP2 is not supported yet"));
+    assert!(err(&|h| h.codec_type = CodecType::Http3 as i32)
+      .contains("codec_type HTTP3 is not supported yet"));
     assert_eq!(
       err(&|h| {
         h.typed_header_validation_config = Some(with(
