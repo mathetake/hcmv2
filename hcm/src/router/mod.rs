@@ -2,6 +2,7 @@
 //! host by the request's authority, then the first of its routes that matches the request. The
 //! route's action forwards the request to a cluster, redirects it, or answers it directly.
 
+pub mod hash;
 mod ignored;
 pub mod internal_redirect;
 mod match_tree;
@@ -178,6 +179,7 @@ struct Forward {
   upgrades: Vec<(String, bool)>,
   internal_redirect: Option<internal_redirect::InternalRedirectPolicy>,
   mirrors: Vec<mirror::MirrorPolicy>,
+  hash_policy: Option<hash::HashPolicy>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -210,6 +212,8 @@ struct WeightedCluster {
 
 enum HostRewrite {
   None,
+  /// `auto_host_rewrite`: the hostname of the upstream host, once the connection is ready.
+  Auto,
   Literal(String),
   Header(Vec<u8>),
   PathRegex(Regex, String),
@@ -781,6 +785,39 @@ impl RouteTable {
     self.forward(s)?.1.internal_redirect.as_ref()
   }
 
+  /// `auto_host_rewrite`, when the upstream connection to a host with `hostname` is ready: the
+  /// request goes to the hostname instead. Returns whether the headers changed.
+  pub fn auto_host_rewrite(
+    &self,
+    s: &Selected,
+    h: &mut HeaderMap,
+    hostname: &str,
+    settings: &RouterSettings,
+  ) -> bool {
+    let Some((_, f)) = self.forward(s) else {
+      return false;
+    };
+    if !matches!(f.host_rewrite, HostRewrite::Auto) || hostname.is_empty() {
+      return false;
+    }
+    update_authority(
+      h,
+      hostname.as_bytes(),
+      f.append_x_forwarded_host,
+      !settings.suppress_envoy_headers,
+    );
+    true
+  }
+
+  /// The hash key of the request for the load balancer, the router's `computeHashKey`.
+  pub fn hash(&self, s: &Selected, headers: &HeaderMap, input: &hash::HashInput) -> hash::Hash {
+    self
+      .forward(s)
+      .and_then(|(_, f)| f.hash_policy.as_ref())
+      .map(|p| p.generate(headers, input))
+      .unwrap_or_default()
+  }
+
   /// The request mirror policies of the route, else of its virtual host, else of the table.
   pub fn mirror_policies(&self, s: &Selected) -> &[mirror::MirrorPolicy] {
     let Some((_, f)) = self.forward(s) else {
@@ -991,7 +1028,7 @@ impl RouteTable {
     }
 
     let hostname = match &f.host_rewrite {
-      HostRewrite::None => None,
+      HostRewrite::None | HostRewrite::Auto => None,
       HostRewrite::Literal(host) => Some(host.as_bytes().to_vec()),
       HostRewrite::Header(name) => h.get(name).map(<[u8]>::to_vec),
       HostRewrite::PathRegex(re, sub) => {
@@ -1835,9 +1872,7 @@ impl Forward {
           .map_err(|e| format!("Failed to create host rewrite formatter: {e}"))?,
       ),
       Some(HostRewriteSpecifier::AutoHostRewrite(v)) if !v.value => HostRewrite::None,
-      Some(HostRewriteSpecifier::AutoHostRewrite(_)) => {
-        return Err("auto_host_rewrite is not supported yet".to_string())
-      },
+      Some(HostRewriteSpecifier::AutoHostRewrite(_)) => HostRewrite::Auto,
       Some(_) => return Err("this host rewrite is not supported yet".to_string()),
     };
     let mut upgrades: Vec<(String, bool)> = Vec::new();
@@ -1891,6 +1926,7 @@ impl Forward {
       upgrades,
       internal_redirect: internal_redirect::InternalRedirectPolicy::new(ra)?,
       mirrors: mirrors(&ra.request_mirror_policies)?,
+      hash_policy: hash::HashPolicy::new(&ra.hash_policy)?,
     })
   }
 }

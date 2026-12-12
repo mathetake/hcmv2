@@ -443,26 +443,78 @@ fn runtime_fraction_and_grpc() {
 }
 
 #[test]
-fn auto_host_rewrite_is_rejected_unless_false() {
-  let with_auto = |value: bool| {
-    RouteTable::new(&config(vec![vhost(
-      "vh",
-      &["*"],
-      vec![route(
-        prefix("/"),
-        forward(|a| {
-          a.host_rewrite_specifier = Some(HostRewriteSpecifier::AutoHostRewrite(with(
-            |b: &mut BoolValue| b.value = value,
-          )));
-        }),
-      )],
-    )]))
+fn auto_host_rewrite_waits_for_the_upstream_host() {
+  let with_auto = |value: bool, append_xfh: bool| {
+    one_route(route(
+      prefix("/"),
+      forward(|a| {
+        a.host_rewrite_specifier = Some(HostRewriteSpecifier::AutoHostRewrite(with(
+          |b: &mut BoolValue| b.value = value,
+        )));
+        a.append_x_forwarded_host = append_xfh;
+      }),
+    ))
   };
-  assert!(with_auto(false).is_ok());
+  let get = |h: &HeaderMap, k: &str| {
+    h.get(k.as_bytes())
+      .map(|v| String::from_utf8_lossy(v).into_owned())
+  };
+  let t = with_auto(true, true);
+  let mut h = req("orig.com", "/");
+  let selected = t.route(&h, 0).unwrap();
+  decide(&t, &mut h);
   assert_eq!(
-    with_auto(true).err().unwrap(),
-    "virtual host 'vh': route '': auto_host_rewrite is not supported yet"
+    get(&h, ":authority").as_deref(),
+    Some("orig.com"),
+    "not until it is ready"
   );
+  assert!(!t.auto_host_rewrite(&selected, &mut h, "", &RouterSettings::default()));
+  assert_eq!(
+    get(&h, ":authority").as_deref(),
+    Some("orig.com"),
+    "a host without a hostname"
+  );
+  assert!(t.auto_host_rewrite(
+    &selected,
+    &mut h,
+    "backend.local",
+    &RouterSettings::default()
+  ));
+  assert_eq!(get(&h, ":authority").as_deref(), Some("backend.local"));
+  assert_eq!(get(&h, "x-forwarded-host").as_deref(), Some("orig.com"));
+  assert_eq!(
+    get(&h, "x-envoy-original-host").as_deref(),
+    Some("orig.com")
+  );
+  // Another try rewrites again, from the host the last one rewrote to.
+  assert!(t.auto_host_rewrite(&selected, &mut h, "other.local", &RouterSettings::default()));
+  assert_eq!(
+    get(&h, "x-forwarded-host").as_deref(),
+    Some("orig.com,backend.local")
+  );
+
+  let suppressed = RouterSettings {
+    suppress_envoy_headers: true,
+    ..RouterSettings::default()
+  };
+  let t = with_auto(true, false);
+  let mut h = req("orig.com", "/");
+  let selected = t.route(&h, 0).unwrap();
+  assert!(t.auto_host_rewrite(&selected, &mut h, "backend.local", &suppressed));
+  assert_eq!(get(&h, ":authority").as_deref(), Some("backend.local"));
+  assert_eq!(get(&h, "x-forwarded-host"), None);
+  assert_eq!(get(&h, "x-envoy-original-host"), None);
+
+  let t = with_auto(false, true);
+  let mut h = req("orig.com", "/");
+  let selected = t.route(&h, 0).unwrap();
+  assert!(!t.auto_host_rewrite(
+    &selected,
+    &mut h,
+    "backend.local",
+    &RouterSettings::default()
+  ));
+  assert_eq!(get(&h, ":authority").as_deref(), Some("orig.com"));
 }
 
 #[test]

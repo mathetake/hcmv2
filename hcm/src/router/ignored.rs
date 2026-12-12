@@ -1,6 +1,7 @@
 //! The route configuration fields HCM v2 accepts but does not act on yet.
 
 use envoy_types::pb::envoy::config::route::v3::route::Action;
+use envoy_types::pb::envoy::config::route::v3::route_action::hash_policy::PolicySpecifier;
 use envoy_types::pb::envoy::config::route::v3::route_action::{
   ClusterSpecifier,
   RequestMirrorPolicy,
@@ -105,7 +106,12 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
             ("priority", set(&a.priority)),
             ("rate_limits", set(&a.rate_limits)),
             ("include_vh_rate_limits", set(&a.include_vh_rate_limits)),
-            ("hash_policy", set(&a.hash_policy)),
+            (
+              "hash_policy (filter_state)",
+              a.hash_policy
+                .iter()
+                .any(|p| matches!(p.policy_specifier, Some(PolicySpecifier::FilterState(_)))),
+            ),
             ("cors", set(&a.cors)),
             (
               "upgrade_configs (CONNECT)",

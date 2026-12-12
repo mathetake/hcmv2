@@ -49,7 +49,11 @@ impl Connection {
       );
       self.next_upstream_id += 1;
       let id = self.next_upstream_id;
-      self.actions.push(Action::UpstreamConnect { id, cluster });
+      self.actions.push(Action::UpstreamConnect {
+        id,
+        cluster,
+        hash_key: None,
+      });
       self.shadows.push(Shadow {
         id,
         client,

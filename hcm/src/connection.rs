@@ -16,12 +16,13 @@ use crate::codec::{
 use crate::config::{ServerHeader, TimeoutSettings};
 use crate::filter::HttpFilterFactory;
 use crate::filter_chain::{ChainOutput, FilterChain};
-use crate::format::StreamInfo;
+use crate::format::{StreamInfo, UpstreamHost};
 use crate::headers::HeaderMap;
 use crate::local_reply::LocalReplyConfig;
 use crate::path::{self, PathAction, PathSettings};
 use crate::request_headers::{self, DownstreamConnection, HeaderSettings};
 use crate::response_flags::ResponseFlag;
+use crate::router::hash::HashInput;
 use crate::router::internal_redirect::RedirectState;
 use crate::router::{
   self,
@@ -40,6 +41,7 @@ use crate::scheduler::FilterEvents;
 use crate::stream::{Info, LocalReplyRequest, StreamState};
 use crate::timers::Wake;
 use crate::upgrade::{self, UpgradeConfig};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 mod shadow;
@@ -159,9 +161,14 @@ pub type UpstreamId = u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-  /// Get a connection to a host of the cluster. Report the outcome with
+  /// Get a connection to a host of the cluster, picked with the hash key by load balancers that
+  /// hash. Report the host with [`Connection::on_upstream_host`], and the outcome with
   /// [`Connection::on_upstream_ready`] or [`Connection::on_upstream_failure`].
-  UpstreamConnect { id: UpstreamId, cluster: String },
+  UpstreamConnect {
+    id: UpstreamId,
+    cluster: String,
+    hash_key: Option<u64>,
+  },
   /// Bytes for the ready upstream connection.
   Upstream { id: UpstreamId, bytes: Vec<u8> },
   /// Return the idle upstream connection to the pool for reuse.
@@ -246,6 +253,8 @@ struct ActiveStream {
   upstream_response_done: bool,
   /// The route and cluster the router forwarded the request with.
   forwarded: Option<(Selected, String)>,
+  /// The `set-cookie` values of the cookies the hash policy generated, `downstream_set_cookies_`.
+  set_cookies: Vec<Vec<u8>>,
   timeouts: Timeouts,
   /// The request's retries, until the router gives up on retrying, `retry_state_`.
   retry: Option<RetryState>,
@@ -317,6 +326,10 @@ pub struct Connection {
   /// waits for the client, as Envoy's `onData` closes it again with a delay before its first close
   /// flushes.
   dispatching: bool,
+  /// The upstream connection a stream asked for has not begun, and whether downstream bytes were
+  /// being processed. Processing waits for it, as Envoy's router picks the host before the codec
+  /// reads on.
+  awaiting_connect: Option<(UpstreamId, bool)>,
   /// The connection had no stream when draining started.
   idle_since_drain_start: bool,
   /// The max connection duration passed with `http1_safe_max_connection_duration`: the next
@@ -380,6 +393,7 @@ impl Connection {
       saw_data: false,
       draining: false,
       dispatching: false,
+      awaiting_connect: None,
       idle_since_drain_start: false,
       soft_drain: false,
       requests: 0,
@@ -448,14 +462,69 @@ impl Connection {
     self.take_actions()
   }
 
+  /// The load balancer picked `host` for the upstream connection `id`.
+  pub fn on_upstream_host(&mut self, id: UpstreamId, host: UpstreamHost) {
+    if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
+      return;
+    }
+    if let Some(s) = self.stream.as_mut() {
+      s.chain.state_mut().info.upstream_host = Some(Arc::new(host));
+    }
+  }
+
+  /// The local address of the ready upstream connection `id`.
+  pub fn on_upstream_local_address(&mut self, id: UpstreamId, address: SocketAddr) {
+    if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
+      return;
+    }
+    if let Some(s) = self.stream.as_mut() {
+      s.chain.state_mut().info.upstream_local = Some(address);
+    }
+  }
+
+  /// `auto_host_rewrite` once the connection is ready, as `UpstreamRequest::onPoolReady` does:
+  /// the request head waiting for the connection is encoded again.
+  fn auto_host_rewrite(&mut self, buffered: &mut Vec<u8>) {
+    let Some(stream) = self.stream.as_mut() else {
+      return;
+    };
+    let Some((selected, _)) = stream.forwarded.as_ref() else {
+      return;
+    };
+    let state = stream.chain.state_mut();
+    let hostname = state
+      .info
+      .upstream_host
+      .as_ref()
+      .map(|h| h.hostname.clone())
+      .unwrap_or_default();
+    let h = state.request_headers.get_or_insert_with(HeaderMap::new);
+    if !self
+      .shared
+      .routes
+      .auto_host_rewrite(selected, h, &hostname, &self.shared.settings.router)
+    {
+      return;
+    }
+    if let Some(end) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+      let mut head = Vec::new();
+      self.client.reencode_request_head(h, &mut head);
+      buffered.splice(.. end + 4, head);
+    }
+  }
+
   /// The upstream connection `id` is ready.
   pub fn on_upstream_ready(&mut self, id: UpstreamId) -> Vec<Action> {
     if self.is_shadow(id) {
       self.on_shadow_ready(id);
     } else if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
-      if let Upstream::Connecting { buffered, .. } =
+      if let Upstream::Connecting { mut buffered, .. } =
         std::mem::replace(&mut self.upstream, Upstream::Ready { id })
       {
+        if let Some(s) = self.stream.as_mut() {
+          s.chain.state_mut().info.upstream_ready = true;
+        }
+        self.auto_host_rewrite(&mut buffered);
         if let Some(s) = self.stream.as_mut() {
           s.upstream_request_started |= !buffered.is_empty();
         }
@@ -473,7 +542,26 @@ impl Connection {
         self.start_per_try_timer();
       }
     }
+    self.connect_began(id);
     self.take_actions()
+  }
+
+  /// The upstream connection `id` is pending.
+  pub fn on_upstream_pending(&mut self, id: UpstreamId) -> Vec<Action> {
+    self.connect_began(id);
+    self.take_actions()
+  }
+
+  /// Downstream bytes waiting for the upstream connection `id` to begin are processed.
+  fn connect_began(&mut self, id: UpstreamId) {
+    if let Some((awaited, dispatching)) = self.awaiting_connect {
+      if awaited == id {
+        self.awaiting_connect = None;
+        self.dispatching = dispatching;
+        self.pump();
+        self.dispatching = false;
+      }
+    }
   }
 
   /// The upstream connection `id` could not be had. Replies like Envoy's router.
@@ -485,10 +573,21 @@ impl Connection {
   ) -> Vec<Action> {
     if self.is_shadow(id) {
       self.on_shadow_gone(id, false);
-      return self.take_actions();
+    } else {
+      self.upstream_failure(id, failure, transport_failure_reason);
+      self.connect_began(id);
     }
+    self.take_actions()
+  }
+
+  fn upstream_failure(
+    &mut self,
+    id: UpstreamId,
+    failure: UpstreamFailure,
+    transport_failure_reason: &str,
+  ) {
     if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
-      return self.take_actions();
+      return;
     }
     self.upstream = Upstream::None;
     self.client = Http1Client::default();
@@ -504,7 +603,7 @@ impl Connection {
       UpstreamFailure::Timeout => Some(ResetReason::ConnectionTimeout),
     };
     if reason.is_some_and(|r| self.retry_on_reset(r, false)) {
-      return self.take_actions();
+      return;
     }
     self.stop_router_timers();
     if let Some(stream) = self.stream.as_mut() {
@@ -546,7 +645,6 @@ impl Connection {
         }
       }
     }
-    self.take_actions()
   }
 
   /// Bytes read from the upstream connection `id`.
@@ -673,6 +771,9 @@ impl Connection {
               b"x-envoy-upstream-service-time",
               elapsed.to_string().as_bytes(),
             );
+          }
+          for cookie in &stream.set_cookies {
+            headers.add(b"set-cookie", cookie);
           }
           let info = &mut stream.chain.state_mut().info;
           info.response_code = status_code(&headers);
@@ -840,15 +941,34 @@ impl Connection {
     }
     match &mut self.upstream {
       Upstream::None => {
-        let Some((_, cluster)) = self.stream.as_ref().and_then(|s| s.forwarded.as_ref()) else {
+        let Some(stream) = self.stream.as_mut() else {
           return;
         };
+        let Some((selected, cluster)) = stream.forwarded.as_ref() else {
+          return;
+        };
+        let state = stream.chain.state_mut();
+        let empty = HeaderMap::new();
+        let hash = self.shared.routes.hash(
+          selected,
+          state.request_headers.as_ref().unwrap_or(&empty),
+          &HashInput {
+            remote: state.info.remote,
+            connection: self.downstream.remote.zip(self.downstream.local),
+          },
+        );
+        state.info.new_upstream_try();
+        let cluster = cluster.clone();
+        stream.set_cookies.extend(hash.set_cookies);
         self.next_upstream_id += 1;
         let id = self.next_upstream_id;
         self.actions.push(Action::UpstreamConnect {
           id,
-          cluster: cluster.clone(),
+          cluster,
+          hash_key: hash.key,
         });
+        let dispatching = self.awaiting_connect.map_or(self.dispatching, |(_, d)| d);
+        self.awaiting_connect = Some((id, dispatching));
         self.upstream = Upstream::Connecting {
           id,
           buffered: bytes,
@@ -919,7 +1039,7 @@ impl Connection {
   }
 
   fn pump(&mut self) {
-    while !self.closed {
+    while !self.closed && self.awaiting_connect.is_none() {
       self.maybe_begin_stream();
       let Some(event) = self.codec.poll() else {
         break;
@@ -1060,6 +1180,7 @@ impl Connection {
       request_sent: false,
       upstream_response_done: false,
       forwarded: None,
+      set_cookies: Vec::new(),
       timeouts: Timeouts::default(),
       retry: None,
       kept_body: None,
@@ -2834,7 +2955,16 @@ mod tests {
     actions
       .iter()
       .map(|a| match a {
-        Action::UpstreamConnect { id, cluster } => format!("CONNECT{id}:{cluster}"),
+        Action::UpstreamConnect {
+          id,
+          cluster,
+          hash_key: None,
+        } => format!("CONNECT{id}:{cluster}"),
+        Action::UpstreamConnect {
+          id,
+          cluster,
+          hash_key: Some(key),
+        } => format!("CONNECT{id}:{cluster}#{key}"),
         Action::Upstream { id, bytes } => format!("UP{id}:{}", String::from_utf8_lossy(bytes)),
         Action::UpstreamRelease(id) => format!("RELEASE{id}"),
         Action::UpstreamClose(id) => format!("UPCLOSE{id}"),
@@ -3567,9 +3697,10 @@ mod tests {
       b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
       false,
     ));
-    assert_eq!(t[0], "CONNECT1:backend");
-    assert!(t[1].starts_with("DOWN:HTTP/1.1 400 "), "{t:?}");
-    assert_eq!(t[2 ..], ["UPCLOSE1", "CLOSE_DELAYED"]);
+    assert_eq!(t, ["CONNECT1:backend"], "the body waits for the host");
+    let t = text(&c.on_upstream_pending(1));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 400 "), "{t:?}");
+    assert_eq!(t[1 ..], ["UPCLOSE1", "CLOSE_DELAYED"]);
     assert!(c.on_upstream_ready(1).is_empty());
   }
 
@@ -4151,6 +4282,168 @@ mod tests {
     ));
     assert_eq!(t, vec!["UPCLOSE1"]);
     assert_eq!(c.on_upstream_data(1, b"cd", false), []);
+  }
+
+  fn hashing(
+    policies: Vec<envoy_types::pb::envoy::config::route::v3::route_action::HashPolicy>,
+  ) -> Connection {
+    let (mut c, _) =
+      connection_with_routes(Behavior::Pass, routes_with(|a| a.hash_policy = policies));
+    c.set_downstream(DownstreamConnection {
+      remote: Some("10.0.0.1:1234".parse().unwrap()),
+      local: Some("10.0.0.2:80".parse().unwrap()),
+      ..DownstreamConnection::default()
+    });
+    c
+  }
+
+  fn cookie_policy(
+    ttl_s: Option<i64>,
+  ) -> envoy_types::pb::envoy::config::route::v3::route_action::HashPolicy {
+    use envoy_types::pb::envoy::config::route::v3::route_action::hash_policy::{
+      Cookie,
+      PolicySpecifier,
+    };
+    use envoy_types::pb::envoy::config::route::v3::route_action::HashPolicy;
+    crate::with(|p: &mut HashPolicy| {
+      p.policy_specifier = Some(PolicySpecifier::Cookie(crate::with(|c: &mut Cookie| {
+        c.name = "session".to_string();
+        c.ttl = duration(ttl_s.unwrap_or(0) * 1000).filter(|_| ttl_s.is_some());
+        c.path = "/".to_string();
+      })));
+    })
+  }
+
+  #[test]
+  fn the_hash_key_goes_with_the_connect() {
+    use crate::router::hash::xxh64;
+    let mut c = hashing(vec![cookie_policy(None)]);
+    let t = text(&c.on_downstream_data(
+      b"GET / HTTP/1.1\r\nhost: h\r\ncookie: session=abc\r\n\r\n",
+      false,
+    ));
+    assert_eq!(t, [format!("CONNECT1:backend#{}", xxh64(b"abc", 0))]);
+    // Without a cookie or a TTL, there is no key.
+    let mut c = hashing(vec![cookie_policy(None)]);
+    assert_eq!(
+      text(&c.on_downstream_data(GET, false)),
+      ["CONNECT1:backend"]
+    );
+  }
+
+  #[test]
+  fn generated_cookies_are_set_on_upstream_responses() {
+    use crate::router::hash::xxh64;
+    let value = format!("{:016x}", xxh64(b"10.0.0.1:123410.0.0.2:80", 0));
+    let mut rc = retry_routes("5xx", |_| {});
+    if let Some(envoy_types::pb::envoy::config::route::v3::route::Action::Route(a)) =
+      &mut rc.virtual_hosts[0].routes[0].action
+    {
+      a.hash_policy = vec![cookie_policy(Some(60))];
+    }
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+    c.set_downstream(DownstreamConnection {
+      remote: Some("10.0.0.1:1234".parse().unwrap()),
+      local: Some("10.0.0.2:80".parse().unwrap()),
+      ..DownstreamConnection::default()
+    });
+    let t = text(&c.on_downstream_data(GET, false));
+    assert_eq!(
+      t,
+      [format!("CONNECT1:backend#{}", xxh64(value.as_bytes(), 0))]
+    );
+    c.on_upstream_ready(1);
+    let a = c.on_upstream_data(
+      1,
+      b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
+      false,
+    );
+    assert_eq!(timers(&a).len(), 1);
+    // Each try generates the cookie again, as the router does.
+    c.on_timer(2);
+    c.on_upstream_ready(2);
+    let t = text(&c.on_upstream_data(
+      2,
+      b"HTTP/1.1 200 OK\r\nset-cookie: a=b\r\ncontent-length: 0\r\n\r\n",
+      false,
+    ));
+    let cookie = format!("set-cookie: session=\"{value}\"; Max-Age=60; Path=/; HttpOnly\r\n");
+    assert!(t[0].contains("set-cookie: a=b\r\n"), "{t:?}");
+    assert!(
+      t[0].contains(&format!(
+        "x-envoy-upstream-service-time: 10\r\n{cookie}{cookie}"
+      )),
+      "{t:?}"
+    );
+  }
+
+  #[test]
+  fn generated_cookies_are_not_set_on_local_replies() {
+    let mut c = hashing(vec![cookie_policy(Some(60))]);
+    c.on_downstream_data(GET, false);
+    let t = text(&c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, ""));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 503"), "{t:?}");
+    assert!(!t[0].contains("set-cookie"), "{t:?}");
+  }
+
+  fn auto_host_rewrite(append_xfh: bool) -> Connection {
+    use envoy_types::pb::envoy::config::route::v3::route_action::HostRewriteSpecifier;
+    let (c, _) = connection_with_routes(
+      Behavior::Pass,
+      routes_with(|a| {
+        a.host_rewrite_specifier = Some(HostRewriteSpecifier::AutoHostRewrite(crate::with(
+          |b: &mut envoy_types::pb::google::protobuf::BoolValue| b.value = true,
+        )));
+        a.append_x_forwarded_host = append_xfh;
+      }),
+    );
+    c
+  }
+
+  #[test]
+  fn auto_host_rewrite_changes_the_waiting_request() {
+    let mut c = auto_host_rewrite(true);
+    let t = text(&c.on_downstream_data(
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nhi",
+      false,
+    ));
+    assert_eq!(t, ["CONNECT1:backend"]);
+    c.on_upstream_host(
+      1,
+      UpstreamHost {
+        address: "10.0.0.1:80".to_string(),
+        hostname: "backend.local".to_string(),
+      },
+    );
+    let t = text(&c.on_upstream_ready(1));
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert!(
+      t[0].starts_with("UP1:POST / HTTP/1.1\r\nhost: backend.local\r\n"),
+      "{t:?}"
+    );
+    assert!(t[0].contains("\r\nx-forwarded-host: h\r\n"), "{t:?}");
+    assert!(t[0].contains("\r\nx-envoy-original-host: h\r\n"), "{t:?}");
+    assert!(t[0].contains("\r\ncontent-length: 2\r\n"), "{t:?}");
+    assert!(t[0].ends_with("\r\n\r\nhi"), "{t:?}");
+  }
+
+  #[test]
+  fn auto_host_rewrite_needs_a_hostname() {
+    let mut c = auto_host_rewrite(false);
+    c.on_downstream_data(GET, false);
+    c.on_upstream_host(
+      1,
+      UpstreamHost {
+        address: "10.0.0.1:80".to_string(),
+        hostname: String::new(),
+      },
+    );
+    let t = text(&c.on_upstream_ready(1));
+    assert!(
+      t[0].starts_with("UP1:GET / HTTP/1.1\r\nhost: h\r\n"),
+      "{t:?}"
+    );
+    assert!(!t[0].contains("x-envoy-original-host"), "{t:?}");
   }
 
   #[test]
@@ -5048,6 +5341,7 @@ mod tests {
     };
     let (mut c, clock) = timed(t, route_to("backend"));
     c.on_downstream_data(PARTIAL_POST, false);
+    c.on_upstream_pending(1);
     clock.store(600, Ordering::Relaxed);
     assert_eq!(timers(&c.on_downstream_data(b"c", false)), []);
     let a = fire(&mut c, &clock, 1000, 1);
@@ -5161,6 +5455,7 @@ mod tests {
 
     let (mut c, _) = timed(t, route_to("backend"));
     c.on_downstream_data(PARTIAL_POST, false);
+    c.on_upstream_pending(1);
     let a = c.on_downstream_data(b"cd", false);
     assert_eq!(timers(&a), [Action::CancelTimer(1), set(2, 15000)]);
     let (mut c, _) = timed(t, route_to("backend"));
@@ -6140,6 +6435,7 @@ mod tests {
         b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n",
         false,
       );
+      c.on_upstream_pending(1);
       let up = text(&c.on_upstream_ready(2));
       assert!(
         up[0].ends_with("transfer-encoding: chunked\r\n\r\n"),
@@ -6448,11 +6744,15 @@ mod tests {
        %RESPONSE_TX_DURATION% %UPSTREAM_TRANSPORT_FAILURE_REASON% %REQ(:PATH)%\n";
 
     fn config(filter: Option<AccessLogFilter>) -> AccessLogConfig {
+      config_with(filter, FORMAT)
+    }
+
+    fn config_with(filter: Option<AccessLogFilter>, format: &str) -> AccessLogConfig {
       let file = crate::with(|f: &mut FileAccessLog| {
         f.path = "unused".to_string();
         #[allow(deprecated)]
         {
-          f.access_log_format = Some(AccessLogFormat::Format(FORMAT.to_string()));
+          f.access_log_format = Some(AccessLogFormat::Format(format.to_string()));
         }
       });
       crate::with(|c: &mut AccessLogConfig| {
@@ -6543,6 +6843,103 @@ mod tests {
       let (mut c, _, sink) = logged(no_routes(), None);
       c.on_downstream_data(GET, false);
       assert_eq!(lines(&sink), ["404 NR 0 0 route_not_found - 0 0 - - - - /"]);
+    }
+
+    const HOSTS: &str = "%UPSTREAM_HOST% %UPSTREAM_HOST_NAME% %UPSTREAM_HOST_NAME_WITHOUT_PORT% \
+                         %UPSTREAM_HOSTS_ATTEMPTED% %UPSTREAM_HOST_NAMES_ATTEMPTED% \
+                         %UPSTREAM_REMOTE_ADDRESS% %UPSTREAM_REMOTE_PORT% \
+                         %UPSTREAM_LOCAL_ADDRESS% %UPSTREAM_LOCAL_PORT%\n";
+
+    fn logging_hosts(
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+    ) -> (Connection, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let log = AccessLog::with_sink(&config_with(None, HOSTS), sink.clone()).unwrap();
+      let settings = Settings {
+        access_logs: vec![Arc::new(log)],
+        ..test_settings()
+      };
+      let (c, ..) = connection_with_clock(Behavior::Pass, routes, settings);
+      (c, sink)
+    }
+
+    fn host(address: &str, hostname: &str) -> UpstreamHost {
+      UpstreamHost {
+        address: address.to_string(),
+        hostname: hostname.to_string(),
+      }
+    }
+
+    #[test]
+    fn upstream_hosts() {
+      let (mut c, sink) = logging_hosts(route_to("backend"));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_host(1, host("10.0.0.1:80", "backend.local:8080"));
+      c.on_upstream_local_address(1, "10.0.0.2:5000".parse().unwrap());
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, OK, false);
+      assert_eq!(
+        lines(&sink),
+        [
+          "10.0.0.1:80 backend.local:8080 backend.local 10.0.0.1:80 backend.local:8080 \
+           10.0.0.1:80 80 10.0.0.2:5000 5000"
+        ]
+      );
+      // A host without a hostname goes by its address.
+      c.on_downstream_data(GET, false);
+      c.on_upstream_host(2, host("[::1]:80", ""));
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, OK, false);
+      assert_eq!(
+        lines(&sink),
+        ["[::1]:80 [::1]:80 [::1] [::1]:80 [::1]:80 [::1]:80 80 - -"]
+      );
+    }
+
+    #[test]
+    fn the_host_of_a_failed_connection() {
+      let (mut c, sink) = logging_hosts(route_to("backend"));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_host(1, host("10.0.0.1:80", ""));
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+      assert_eq!(
+        lines(&sink),
+        ["10.0.0.1:80 10.0.0.1:80 10.0.0.1 - - - - - -"]
+      );
+    }
+
+    #[test]
+    fn the_host_of_a_stream_whose_body_is_bad() {
+      let (mut c, sink) = logging_hosts(route_to("backend"));
+      c.on_downstream_data(
+        b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
+        false,
+      );
+      c.on_upstream_host(1, host("10.0.0.1:80", ""));
+      c.on_upstream_pending(1);
+      assert_eq!(
+        lines(&sink),
+        ["10.0.0.1:80 10.0.0.1:80 10.0.0.1 - - - - - -"]
+      );
+    }
+
+    #[test]
+    fn each_try_has_its_own_host() {
+      let (mut c, sink) = logging_hosts(retry_routes("connect-failure", |_| {}));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_host(1, host("10.0.0.1:80", ""));
+      c.on_upstream_local_address(1, "10.0.0.9:1".parse().unwrap());
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+      assert_eq!(text(&c.on_timer(2)), ["CONNECT2:backend"]);
+      // A host for a connection that is not the try's is not its host.
+      c.on_upstream_host(1, host("10.0.0.3:80", ""));
+      c.on_upstream_host(2, host("10.0.0.2:80", ""));
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, OK, false);
+      assert_eq!(
+        lines(&sink),
+        ["10.0.0.2:80 10.0.0.2:80 10.0.0.2 10.0.0.2:80 10.0.0.2:80 10.0.0.2:80 80 - -"]
+      );
     }
 
     #[test]

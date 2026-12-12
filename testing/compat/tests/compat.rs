@@ -60,6 +60,7 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
   let redirects = "Host: redirects.example.com\r\n";
   let templates = "Host: templates.example.com\r\n";
   let mirrors = "Host: mirrors.example.com\r\n";
+  let hashing = "Host: hashing.example.com\r\n";
   vec![
     ("vhost_exact", vec![req("/", "Host: other.example.com\r\n")]),
     (
@@ -302,6 +303,115 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     ("upstream_100_swallowed", vec![get("/continue")]),
     ("upstream_103_swallowed", vec![get("/early-hints")]),
     ("upstream_reset_after_1xx", vec![get("/1xx-reset")]),
+    (
+      "hash_header",
+      vec![
+        req("/h/header", &format!("{hashing}x-user: user1-7\r\n")),
+        req("/h/header", &format!("{hashing}x-user: user2-14\r\n")),
+        req("/h/header", &format!("{hashing}x-user: user3-21\r\n")),
+        req("/h/header", &format!("{hashing}x-user: user4-28\r\n")),
+        req("/h/header", &format!("{hashing}x-user: user5-35\r\n")),
+        req("/h/header", &format!("{hashing}x-user: user6-42\r\n")),
+      ],
+    ),
+    (
+      "hash_header_values",
+      vec![
+        req(
+          "/h/header",
+          &format!("{hashing}x-user: b-1\r\nx-user: a-2\r\n"),
+        ),
+        req(
+          "/h/header",
+          &format!("{hashing}x-user: a-2\r\nx-user: b-1\r\n"),
+        ),
+      ],
+    ),
+    (
+      "hash_cookie",
+      vec![
+        req(
+          "/h/cookie",
+          &format!("{hashing}cookie: a=b; session=s1\r\n"),
+        ),
+        req(
+          "/h/cookie",
+          &format!("{hashing}cookie: a=b; session=s2\r\n"),
+        ),
+        req(
+          "/h/cookie",
+          &format!("{hashing}cookie: a=b; session=s3\r\n"),
+        ),
+        req(
+          "/h/cookie",
+          &format!("{hashing}cookie: a=b; session=s4\r\n"),
+        ),
+        req(
+          "/h/cookie",
+          &format!("{hashing}cookie: a=b; session=s5\r\n"),
+        ),
+        req(
+          "/h/cookie",
+          &format!("{hashing}cookie: a=b; session=s6\r\n"),
+        ),
+      ],
+    ),
+    (
+      "hash_cookie_generated",
+      vec![
+        req("/h/generated", hashing),
+        req(
+          "/h/generated",
+          &format!("{hashing}cookie: session=\"given\"\r\n"),
+        ),
+      ],
+    ),
+    ("hash_source_ip", vec![req("/h/ip", hashing)]),
+    (
+      "hash_query",
+      vec![
+        req("/h/query?a=1&user=u1&user=x", hashing),
+        req("/h/query?a=1&user=u2&user=x", hashing),
+        req("/h/query?a=1&user=u3&user=x", hashing),
+        req("/h/query?a=1&user=u4&user=x", hashing),
+        req("/h/query?a=1&user=u5&user=x", hashing),
+        req("/h/query?a=1&user=u6&user=x", hashing),
+      ],
+    ),
+    (
+      "hash_terminal",
+      vec![
+        req("/h/mixed", &format!("{hashing}x-a: 1\r\nx-b: 2\r\n")),
+        req("/h/mixed", &format!("{hashing}x-a: 1\r\nx-b: 3\r\n")),
+        req("/h/mixed", &format!("{hashing}x-b: 4\r\n")),
+      ],
+    ),
+    (
+      "hash_chained",
+      vec![
+        req("/h/chained?user=u1", &format!("{hashing}x-a: 1\r\n")),
+        req("/h/chained?user=u2", &format!("{hashing}x-a: 1\r\n")),
+        req("/h/chained?user=u3", &format!("{hashing}x-a: 1\r\n")),
+        req("/h/chained?user=u4", &format!("{hashing}x-a: 1\r\n")),
+      ],
+    ),
+    (
+      "auto_host_rewrite",
+      vec![
+        req(
+          "/h/auto",
+          &format!("{hashing}x-user: alice\r\nx-forwarded-host: first\r\n"),
+        ),
+        req("/h/auto", &format!("{hashing}x-user: user1\r\n")),
+        req("/h/auto", &format!("{hashing}x-user: user2\r\n")),
+        req("/h/auto", &format!("{hashing}x-user: user3\r\n")),
+        req("/h/auto", &format!("{hashing}x-user: user4\r\n")),
+      ],
+    ),
+    (
+      "auto_host_rewrite_without_hostname",
+      vec![req("/h/auto-static", hashing)],
+    ),
     (
       "retries_exhausted",
       vec![

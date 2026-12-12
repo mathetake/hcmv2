@@ -35,6 +35,7 @@ use connection::{
   UpstreamId,
 };
 use envoy_proxy_dynamic_modules_rust_sdk::*;
+use format::UpstreamHost;
 use request_headers::DownstreamConnection;
 use scheduler::FILTER_EVENTS;
 use std::collections::VecDeque;
@@ -194,19 +195,55 @@ impl HcmFilter {
       .clone()
   }
 
+  fn report_upstream_host<ENF: EnvoyNetworkFilter>(
+    &mut self,
+    envoy: &ENF,
+    id: UpstreamId,
+    connection_id: u64,
+  ) {
+    if let Some((address, hostname)) = envoy.upstream_host(connection_id) {
+      let host = UpstreamHost {
+        address: String::from_utf8_lossy(address.as_slice()).into_owned(),
+        hostname: String::from_utf8_lossy(hostname.as_slice()).into_owned(),
+      };
+      self.connection.on_upstream_host(id, host);
+    }
+  }
+
+  fn report_upstream_local_address<ENF: EnvoyNetworkFilter>(
+    &mut self,
+    envoy: &ENF,
+    id: UpstreamId,
+    connection_id: u64,
+  ) {
+    let address = envoy
+      .upstream_local_address(connection_id)
+      .and_then(|a| std::str::from_utf8(a.as_slice()).ok()?.parse().ok());
+    if let Some(address) = address {
+      self.connection.on_upstream_local_address(id, address);
+    }
+  }
+
   /// Carries out the actions, and the actions that carrying them out leads to, in order.
   fn run<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, actions: Vec<Action>) {
     let mut queue = VecDeque::from(actions);
     while let Some(action) = queue.pop_front() {
       let follow_up = match action {
-        Action::UpstreamConnect { id, cluster } => match envoy.upstream_connect(&cluster) {
+        Action::UpstreamConnect {
+          id,
+          cluster,
+          hash_key,
+        } => match envoy.upstream_connect(&cluster, hash_key) {
           UpstreamConnectResult::Ready(e) => {
             self.upstreams.push((id, e));
+            self.report_upstream_host(envoy, id, e);
+            self.report_upstream_local_address(envoy, id, e);
             self.connection.on_upstream_ready(id)
           },
           UpstreamConnectResult::Pending(e) => {
             self.upstreams.push((id, e));
-            vec![]
+            self.report_upstream_host(envoy, id, e);
+            self.connection.on_upstream_pending(id)
           },
           UpstreamConnectResult::ClusterNotFound => {
             self
@@ -343,6 +380,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
 
   fn on_upstream_ready(&mut self, envoy: &mut ENF, connection_id: u64) {
     if let Some(id) = self.local_id(connection_id) {
+      self.report_upstream_local_address(envoy, id, connection_id);
       let actions = self.connection.on_upstream_ready(id);
       self.run(envoy, actions);
     }

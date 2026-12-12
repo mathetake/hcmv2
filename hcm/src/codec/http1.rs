@@ -209,6 +209,32 @@ fn write_header(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
   body::write_header(out, key, value, false);
 }
 
+fn write_request_head(
+  headers: &HeaderMap,
+  websocket_key: Option<&str>,
+  framing_header: Option<(&[u8], &[u8])>,
+  out: &mut Vec<u8>,
+) {
+  out.extend_from_slice(headers.get(b":method").unwrap_or(b"GET"));
+  out.push(b' ');
+  out.extend_from_slice(headers.get(b":path").unwrap_or(b"/"));
+  out.extend_from_slice(b" HTTP/1.1\r\n");
+  for (k, v) in headers.iter() {
+    if k == b":authority" {
+      write_header(out, b"host", v);
+    } else if !k.starts_with(b":") {
+      write_header(out, k, v);
+    }
+  }
+  if let Some(key) = websocket_key {
+    write_header(out, b"sec-websocket-key", key.as_bytes());
+  }
+  if let Some((k, v)) = framing_header {
+    write_header(out, k, v);
+  }
+  out.extend_from_slice(b"\r\n");
+}
+
 fn status_of(headers: &HeaderMap) -> u32 {
   headers
     .get(b":status")
@@ -673,6 +699,8 @@ struct SentRequest {
   upgrade: bool,
   /// The `sec-websocket-key` the codec added, which the response must answer.
   websocket_key: Option<String>,
+  /// The framing header the codec added.
+  framing_header: Option<(&'static [u8], &'static [u8])>,
 }
 
 /// The upstream side: encodes requests and decodes their responses in order.
@@ -728,46 +756,44 @@ impl Http1Client {
     out: &mut Vec<u8>,
   ) {
     let method = headers.get(b":method").unwrap_or(b"GET");
-    let path = headers.get(b":path").unwrap_or(b"/");
-    out.extend_from_slice(method);
-    out.push(b' ');
-    out.extend_from_slice(path);
-    out.extend_from_slice(b" HTTP/1.1\r\n");
-    for (k, v) in headers.iter() {
-      if k == b":authority" {
-        write_header(out, b"host", v);
-      } else if !k.starts_with(b":") {
-        write_header(out, k, v);
-      }
-    }
     let upgrade = upgrade::is_upgrade(headers);
     let nonce = self.websocket_nonce.take();
     let websocket_key = (upgrade::is_websocket(headers) && !headers.contains(b"sec-websocket-key"))
       .then(|| upgrade::generate_key(nonce.unwrap_or_default()));
-    if let Some(key) = &websocket_key {
-      write_header(out, b"sec-websocket-key", key.as_bytes());
-    }
     let bodiless = matches!(method, b"GET" | b"HEAD" | b"DELETE" | b"TRACE" | b"CONNECT");
-    self.request_framing = if let Some(cl) = headers.get(b"content-length") {
-      Framing::Length(parse_content_length(cl).unwrap_or(0))
-    } else if end_stream {
-      if !bodiless {
-        write_header(out, b"content-length", b"0");
-      }
-      Framing::None
-    } else if upgrade {
-      // The body of an upgrade request is passed through as is.
-      Framing::UntilClose
-    } else {
-      write_header(out, b"transfer-encoding", b"chunked");
-      Framing::Chunked
-    };
-    out.extend_from_slice(b"\r\n");
+    let (framing, framing_header): (_, Option<(&'static [u8], &'static [u8])>) =
+      if let Some(cl) = headers.get(b"content-length") {
+        (Framing::Length(parse_content_length(cl).unwrap_or(0)), None)
+      } else if end_stream {
+        (
+          Framing::None,
+          (!bodiless).then_some((b"content-length", b"0")),
+        )
+      } else if upgrade {
+        // The body of an upgrade request is passed through as is.
+        (Framing::UntilClose, None)
+      } else {
+        (Framing::Chunked, Some((b"transfer-encoding", b"chunked")))
+      };
+    self.request_framing = framing;
+    write_request_head(headers, websocket_key.as_deref(), framing_header, out);
     self.sent.push_back(SentRequest {
       head: method == b"HEAD",
       upgrade,
       websocket_key,
+      framing_header,
     });
+  }
+
+  /// Encodes the head of the last request again, with changed headers but the same framing.
+  pub fn reencode_request_head(&self, headers: &HeaderMap, out: &mut Vec<u8>) {
+    let sent = self.sent.back();
+    write_request_head(
+      headers,
+      sent.and_then(|r| r.websocket_key.as_deref()),
+      sent.and_then(|r| r.framing_header),
+      out,
+    );
   }
 
   pub fn encode_request_data(&mut self, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
@@ -1769,6 +1795,42 @@ mod tests {
     let mut out = Vec::new();
     c.encode_request_headers(&h, end_stream, &mut out);
     String::from_utf8(out).unwrap()
+  }
+
+  #[test]
+  fn request_heads_are_reencoded_with_the_same_framing() {
+    let headers = |host: &str| {
+      let mut h = HeaderMap::new();
+      for (k, v) in [(":method", "PUT"), (":path", "/"), (":authority", host)] {
+        h.add(k.as_bytes(), v.as_bytes());
+      }
+      h
+    };
+    let mut c = Http1Client::default();
+    let mut out = Vec::new();
+    c.reencode_request_head(&headers("a"), &mut out);
+    assert_eq!(
+      out, b"PUT / HTTP/1.1\r\nhost: a\r\n\r\n",
+      "nothing was sent"
+    );
+    for (end_stream, framing) in [
+      (false, "transfer-encoding: chunked\r\n"),
+      (true, "content-length: 0\r\n"),
+    ] {
+      let mut out = Vec::new();
+      c.encode_request_headers(&headers("a"), end_stream, &mut out);
+      let mut again = Vec::new();
+      let mut changed = headers("b");
+      changed.add(b"x", b"y");
+      c.reencode_request_head(&changed, &mut again);
+      assert_eq!(
+        String::from_utf8(again).unwrap(),
+        format!("PUT / HTTP/1.1\r\nhost: b\r\nx: y\r\n{framing}\r\n")
+      );
+    }
+    let mut out = Vec::new();
+    c.encode_request_data(b"hi", true, &mut out);
+    assert!(out.is_empty(), "the framing is the last request's");
   }
 
   #[test]

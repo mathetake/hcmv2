@@ -43,6 +43,34 @@ pub struct StreamInfo<'a> {
   pub now_ns: u64,
   pub upstream_transport_failure_reason: Option<&'a str>,
   pub log_type: AccessLogType,
+  /// The host the load balancer picked for the try's upstream connection.
+  pub upstream_host: Option<&'a UpstreamHost>,
+  /// The try's upstream connection is ready.
+  pub upstream_ready: bool,
+  pub upstream_local: Option<SocketAddr>,
+}
+
+/// An upstream host, as Envoy's `HostDescription` describes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpstreamHost {
+  /// The address as Envoy formats it, such as `10.0.0.1:80`.
+  pub address: String,
+  pub hostname: String,
+}
+
+impl UpstreamHost {
+  fn socket_address(&self) -> Option<SocketAddr> {
+    self.address.parse().ok()
+  }
+
+  /// `hostname()`, else the address.
+  fn name(&self) -> &str {
+    if self.hostname.is_empty() {
+      &self.address
+    } else {
+      &self.hostname
+    }
+  }
 }
 
 impl StreamInfo<'_> {
@@ -113,6 +141,19 @@ enum Address {
   Remote,
   DirectRemote,
   Local,
+  UpstreamHost,
+  UpstreamRemote,
+  UpstreamLocal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostPart {
+  Name,
+  NameWithoutPort,
+  Attempted,
+  AttemptedWithoutPort,
+  NamesAttempted,
+  NamesAttemptedWithoutPort,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +193,7 @@ enum Piece {
   UpstreamCluster,
   AttemptCount,
   Address(Address, AddressPart),
+  UpstreamHost(HostPart),
   ConnectionId,
   RequestedServerName,
   Hostname(Option<String>),
@@ -360,20 +402,8 @@ const UNSUPPORTED: &[&str] = &[
   "ROUTE_RESOLUTION_COUNT",
   "COMMON_DURATION",
   "CUSTOM_FLAGS",
-  "UPSTREAM_HOST_NAME",
-  "UPSTREAM_HOST_NAME_WITHOUT_PORT",
-  "UPSTREAM_HOSTS_ATTEMPTED",
-  "UPSTREAM_HOSTS_ATTEMPTED_WITHOUT_PORT",
-  "UPSTREAM_HOST_NAMES_ATTEMPTED",
-  "UPSTREAM_HOST_NAMES_ATTEMPTED_WITHOUT_PORT",
   "UPSTREAM_CONNECTION_ID",
   "UPSTREAM_CONNECTION_IDS_ATTEMPTED",
-  "UPSTREAM_LOCAL_ADDRESS",
-  "UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT",
-  "UPSTREAM_LOCAL_PORT",
-  "UPSTREAM_REMOTE_ADDRESS",
-  "UPSTREAM_REMOTE_ADDRESS_WITHOUT_PORT",
-  "UPSTREAM_REMOTE_PORT",
   "UPSTREAM_REMOTE_ADDRESS_ENDPOINT_ID",
   "UPSTREAM_TLS_CIPHER",
   "UPSTREAM_TLS_GROUP",
@@ -543,6 +573,27 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
       address(Address::Local, AddressPart::WithoutPort(None))
     },
     "DOWNSTREAM_LOCAL_PORT" => address(Address::Local, AddressPart::Port),
+    "UPSTREAM_HOST" => address(Address::UpstreamHost, AddressPart::WithPort),
+    "UPSTREAM_REMOTE_ADDRESS" => address(Address::UpstreamRemote, AddressPart::WithPort),
+    "UPSTREAM_REMOTE_ADDRESS_WITHOUT_PORT" => {
+      address(Address::UpstreamRemote, AddressPart::WithoutPort(None))
+    },
+    "UPSTREAM_REMOTE_PORT" => address(Address::UpstreamRemote, AddressPart::Port),
+    "UPSTREAM_LOCAL_ADDRESS" => address(Address::UpstreamLocal, AddressPart::WithPort),
+    "UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT" => {
+      address(Address::UpstreamLocal, AddressPart::WithoutPort(None))
+    },
+    "UPSTREAM_LOCAL_PORT" => address(Address::UpstreamLocal, AddressPart::Port),
+    "UPSTREAM_HOST_NAME" => only(Piece::UpstreamHost(HostPart::Name)),
+    "UPSTREAM_HOST_NAME_WITHOUT_PORT" => only(Piece::UpstreamHost(HostPart::NameWithoutPort)),
+    "UPSTREAM_HOSTS_ATTEMPTED" => only(Piece::UpstreamHost(HostPart::Attempted)),
+    "UPSTREAM_HOSTS_ATTEMPTED_WITHOUT_PORT" => {
+      only(Piece::UpstreamHost(HostPart::AttemptedWithoutPort))
+    },
+    "UPSTREAM_HOST_NAMES_ATTEMPTED" => only(Piece::UpstreamHost(HostPart::NamesAttempted)),
+    "UPSTREAM_HOST_NAMES_ATTEMPTED_WITHOUT_PORT" => {
+      only(Piece::UpstreamHost(HostPart::NamesAttemptedWithoutPort))
+    },
     "CONNECTION_ID" => only(Piece::ConnectionId),
     "REQUESTED_SERVER_NAME" => {
       verify(ParamsOptional, command, arg, len)?;
@@ -579,9 +630,8 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
     "RESPONSE_FLAGS_LONG" => only(Piece::ResponseFlags { long: true }),
     "UPSTREAM_TRANSPORT_FAILURE_REASON" => only(Piece::UpstreamTransportFailureReason),
     "ACCESS_LOG_TYPE" => only(Piece::AccessLogType),
-    // The HCM never sets the stream's connection termination details, and HCM v2 does not know
-    // which host its upstream connection went to.
-    "CONNECTION_TERMINATION_DETAILS" | "UPSTREAM_HOST" => only(Piece::Nothing),
+    // The HCM never sets the stream's connection termination details.
+    "CONNECTION_TERMINATION_DETAILS" => only(Piece::Nothing),
     "ENVIRONMENT" => {
       verify(ParamsRequiredLength, command, arg, len)?;
       let value = std::env::var_os(arg).map_or(b"-".to_vec(), |v| {
@@ -775,6 +825,23 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
         Address::Remote => info.remote,
         Address::DirectRemote => info.direct_remote,
         Address::Local => info.local,
+        Address::UpstreamHost => {
+          let host = info.upstream_host?;
+          match host.socket_address() {
+            Some(a) => Some(a),
+            // An address that is not an IP one, such as a pipe, has no port.
+            None if *part == AddressPart::WithPort => {
+              return Some(Cow::Borrowed(host.address.as_bytes()))
+            },
+            None => None,
+          }
+        },
+        // The connection's peer, which is the host's address.
+        Address::UpstreamRemote => info
+          .upstream_host
+          .filter(|_| info.upstream_ready)
+          .and_then(UpstreamHost::socket_address),
+        Address::UpstreamLocal => info.upstream_local,
       }?;
       owned(match part {
         AddressPart::WithPort => a.to_string(),
@@ -782,6 +849,24 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
         AddressPart::WithoutPort(Some(len)) => masked(a.ip(), *len),
         AddressPart::Port => a.port().to_string(),
       })
+    },
+    Piece::UpstreamHost(part) => {
+      let host = info.upstream_host?;
+      // The router records a host as attempted once the try has a connection to it.
+      let attempted = info.upstream_ready;
+      let name = match part {
+        HostPart::Name => host.name().to_string(),
+        HostPart::NameWithoutPort => strip_port(host.name()).to_string(),
+        HostPart::Attempted if attempted => host.address.clone(),
+        HostPart::AttemptedWithoutPort if attempted => match host.socket_address() {
+          Some(a) => a.ip().to_string(),
+          None => host.address.clone(),
+        },
+        HostPart::NamesAttempted if attempted => host.name().to_string(),
+        HostPart::NamesAttemptedWithoutPort if attempted => strip_port(host.name()).to_string(),
+        _ => return None,
+      };
+      (!name.is_empty()).then(|| Cow::Owned(name.into_bytes()))
     },
     Piece::ConnectionId => owned(info.connection_id.to_string()),
     Piece::RequestedServerName => {
@@ -865,6 +950,14 @@ fn percent_decode(s: &[u8]) -> Vec<u8> {
 }
 
 /// `CidrRange::asString` of the address masked to `len` bits.
+/// `HeaderUtility::stripPortFromHost`.
+fn strip_port(host: &str) -> &str {
+  match host.rfind(':') {
+    Some(i) if host.rfind(']').is_none_or(|v6_end| v6_end < i) => &host[.. i],
+    _ => host,
+  }
+}
+
 fn masked(ip: IpAddr, len: i32) -> String {
   match ip {
     IpAddr::V4(v4) => {
@@ -1219,6 +1312,64 @@ mod tests {
     );
     assert_eq!(fmt("%UNIQUE_ID%").len(), 36);
     assert!(!fmt("%HOSTNAME%").is_empty());
+  }
+
+  #[test]
+  fn upstream_hosts() {
+    let run = |format: &str, info: StreamInfo| {
+      String::from_utf8(Format::parse(format, false).unwrap().format(&Context {
+        info,
+        ..Context::default()
+      }))
+      .unwrap()
+    };
+    let all = "%UPSTREAM_HOST% %UPSTREAM_HOST_NAME% %UPSTREAM_HOST_NAME_WITHOUT_PORT% \
+               %UPSTREAM_HOSTS_ATTEMPTED% %UPSTREAM_HOSTS_ATTEMPTED_WITHOUT_PORT% \
+               %UPSTREAM_HOST_NAMES_ATTEMPTED% %UPSTREAM_HOST_NAMES_ATTEMPTED_WITHOUT_PORT% \
+               %UPSTREAM_REMOTE_ADDRESS% %UPSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(24)% \
+               %UPSTREAM_REMOTE_PORT% %UPSTREAM_LOCAL_ADDRESS% \
+               %UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT% %UPSTREAM_LOCAL_PORT%";
+    assert_eq!(run(all, StreamInfo::default()), "- - - - - - - - - - - - -");
+    let host = UpstreamHost {
+      address: "10.0.0.1:80".to_string(),
+      hostname: "backend:8080".to_string(),
+    };
+    let picked = StreamInfo {
+      upstream_host: Some(&host),
+      ..StreamInfo::default()
+    };
+    assert_eq!(
+      run(all, picked),
+      "10.0.0.1:80 backend:8080 backend - - - - - - - - - -"
+    );
+    let ready = StreamInfo {
+      upstream_ready: true,
+      upstream_local: Some("10.0.0.2:5000".parse().unwrap()),
+      ..picked
+    };
+    assert_eq!(
+      run(all, ready),
+      "10.0.0.1:80 backend:8080 backend 10.0.0.1:80 10.0.0.1 backend:8080 backend 10.0.0.1:80 \
+       10.0.0.0/24 80 10.0.0.2:5000 10.0.0.2 5000"
+    );
+    // A pipe has no port, and no IP to strip one from.
+    let pipe = UpstreamHost {
+      address: "/tmp/sock".to_string(),
+      hostname: String::new(),
+    };
+    let piped = StreamInfo {
+      upstream_host: Some(&pipe),
+      upstream_ready: true,
+      ..StreamInfo::default()
+    };
+    assert_eq!(
+      run(all, piped),
+      "/tmp/sock /tmp/sock /tmp/sock /tmp/sock /tmp/sock /tmp/sock /tmp/sock - - - - - -"
+    );
+    assert_eq!(strip_port("[::1]:80"), "[::1]");
+    assert_eq!(strip_port("[::1]"), "[::1]");
+    assert_eq!(strip_port("::1"), ":");
+    assert_eq!(strip_port("h"), "h");
   }
 
   #[test]

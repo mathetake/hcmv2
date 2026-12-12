@@ -3,7 +3,7 @@
 
 use crate::access_log::AccessLog;
 use crate::codec::StreamId;
-use crate::format::{Context, StreamInfo, Timing};
+use crate::format::{Context, StreamInfo, Timing, UpstreamHost};
 use crate::headers::HeaderMap;
 use crate::local_reply::LocalReplyConfig;
 use crate::response_flags::{ResponseFlag, ResponseFlags};
@@ -43,6 +43,11 @@ pub struct Info {
   pub bytes_sent: u64,
   pub timing: Timing,
   pub upstream_transport_failure_reason: Option<String>,
+  /// The host the load balancer picked for the try's upstream connection.
+  pub upstream_host: Option<Arc<UpstreamHost>>,
+  /// The try's upstream connection is ready.
+  pub upstream_ready: bool,
+  pub upstream_local: Option<SocketAddr>,
 }
 
 impl std::fmt::Debug for Info {
@@ -76,8 +81,18 @@ impl Info {
       now_ns: self.now_ns(),
       upstream_transport_failure_reason: self.upstream_transport_failure_reason.as_deref(),
       http10: self.http10,
+      upstream_host: self.upstream_host.as_deref(),
+      upstream_ready: self.upstream_ready,
+      upstream_local: self.upstream_local,
       ..StreamInfo::default()
     }
+  }
+
+  /// A try's upstream connection is asked for: what the last one had is gone.
+  pub fn new_upstream_try(&mut self) {
+    self.upstream_host = None;
+    self.upstream_ready = false;
+    self.upstream_local = None;
   }
 
   /// The monotonic clock, in nanoseconds.

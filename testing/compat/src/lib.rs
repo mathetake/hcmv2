@@ -547,7 +547,7 @@ impl Envoy {
     let path = self.trace_path(hcm);
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let _ = std::fs::write(&path, "");
-    text.lines().map(str::to_string).collect()
+    text.lines().map(mask_traced_cookies).collect()
   }
 
   pub fn trace_lines(&self, hcm: Hcm) -> usize {
@@ -688,6 +688,56 @@ const ROUTE_CONFIG: &str = r#"route_config:
         retry_policy: {retry_on: connect-failure, num_retries: 1}
     - match: {prefix: "/r/"}
       route: {cluster: backend}
+  - name: hashing
+    domains: ["hashing.example.com"]
+    routes:
+    - match: {prefix: "/h/header"}
+      route:
+        cluster: hashed
+        hash_policy:
+        - header: {header_name: x-user, regex_rewrite: {pattern: {regex: "^(\\w+)-.*"}, substitution: "\\1"}}
+    - match: {prefix: "/h/cookie"}
+      route:
+        cluster: hashed
+        hash_policy: [{cookie: {name: session, ttl: 60s, path: /}}]
+    - match: {prefix: "/h/generated"}
+      route:
+        cluster: hashed_one
+        hash_policy:
+        - cookie:
+            name: session
+            ttl: 60s
+            path: /h
+            attributes: [{name: SameSite, value: Strict}, {name: Secure}]
+    - match: {prefix: "/h/ip"}
+      route:
+        cluster: hashed
+        hash_policy: [{connection_properties: {source_ip: true}}]
+    - match: {prefix: "/h/query"}
+      route:
+        cluster: hashed
+        hash_policy: [{query_parameter: {name: user}}]
+    - match: {prefix: "/h/mixed"}
+      route:
+        cluster: hashed
+        hash_policy:
+        - {header: {header_name: x-missing}, terminal: true}
+        - {header: {header_name: x-a}, terminal: true}
+        - header: {header_name: x-b}
+    - match: {prefix: "/h/chained"}
+      route:
+        cluster: hashed
+        hash_policy:
+        - header: {header_name: x-a}
+        - query_parameter: {name: user}
+    - match: {prefix: "/h/auto-static"}
+      route: {cluster: backend, auto_host_rewrite: true}
+    - match: {prefix: "/h/auto"}
+      route:
+        cluster: hashed
+        auto_host_rewrite: true
+        append_x_forwarded_host: true
+        hash_policy: [{header: {header_name: x-user}}]
   - name: mirrors
     domains: ["mirrors.example.com", "mirrors.example.com:8080"]
     request_mirror_policies: [{cluster: backend}]
@@ -1180,7 +1230,9 @@ const ACCESS_LOG_FORMAT: &str =
    %UPSTREAM_CLUSTER% %UPSTREAM_REQUEST_ATTEMPT_COUNT% %ACCESS_LOG_TYPE% d=%DURATION% \
    rq=%REQUEST_DURATION% rqtx=%REQUEST_TX_DURATION% rs=%RESPONSE_DURATION% \
    rstx=%RESPONSE_TX_DURATION% \"%RESP(content-type)%\" \"%RESP(content-length)%\" \
-   \"%TRAILER(grpc-status)%\"\n";
+   \"%TRAILER(grpc-status)%\" %UPSTREAM_HOST% %UPSTREAM_HOST_NAME% \
+   %UPSTREAM_HOST_NAME_WITHOUT_PORT% %UPSTREAM_HOSTS_ATTEMPTED% %UPSTREAM_REMOTE_ADDRESS% \
+   %UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT%\n";
 
 fn hcm_yaml(
   indent: usize,
@@ -1322,6 +1374,33 @@ static_resources:
       - lb_endpoints:
         - endpoint:
             address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: hashed
+    type: STATIC
+    lb_policy: RING_HASH
+    common_lb_config: {{consistent_hashing_lb_config: {{use_hostname_for_hashing: true}}}}
+    load_assignment:
+      cluster_name: hashed
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            hostname: alpha
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+        - endpoint:
+            hostname: beta
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+        - endpoint:
+            hostname: gamma
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: hashed_one
+    type: STATIC
+    lb_policy: RING_HASH
+    load_assignment:
+      cluster_name: hashed_one
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            hostname: solo
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
   - name: dead
     type: STATIC
     load_assignment:
@@ -1462,6 +1541,8 @@ fn read_response(conn: &mut TcpStream, buf: &mut Vec<u8>, head: bool) -> Result<
           }
           let shown = match name.as_str() {
             "date" | "x-envoy-upstream-service-time" | "x-request-id" => "*".to_string(),
+            // A cookie a hash policy generates hashes the connection's addresses.
+            "set-cookie" => generated_cookie(&value),
             _ => value,
           };
           rendered.push_str(&format!("{}: {shown}\r\n", h.name));
@@ -1567,6 +1648,35 @@ fn mask_durations(line: &str) -> String {
   }
   out.push_str(rest);
   out
+}
+
+/// [`generated_cookie`] for the `set-cookie` headers in a recorder line, where quotes are escaped.
+fn mask_traced_cookies(line: &str) -> String {
+  let mut out = String::new();
+  let mut rest = line;
+  while let Some(i) = rest.find("set-cookie: ") {
+    let (head, tail) = rest.split_at(i);
+    out.push_str(head);
+    let end = tail.find(", ").unwrap_or(tail.len());
+    let unescaped = tail[.. end].replace("\\\"", "\"");
+    out.push_str(&generated_cookie(&unescaped).replace('"', "\\\""));
+    rest = &tail[end ..];
+  }
+  out.push_str(rest);
+  out
+}
+
+fn generated_cookie(value: &str) -> String {
+  match value.split_once("=\"") {
+    Some((name, rest))
+      if rest.len() > 17
+        && rest.as_bytes()[16] == b'"'
+        && rest[.. 16].bytes().all(|c| c.is_ascii_hexdigit()) =>
+    {
+      format!("{name}=\"*\"{}", &rest[17 ..])
+    },
+    _ => value.to_string(),
+  }
 }
 
 pub fn normalize_request(raw: &[u8]) -> String {
