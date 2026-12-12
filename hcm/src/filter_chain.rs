@@ -478,12 +478,6 @@ impl FilterChain {
       return Flow::Continue;
     };
     self.decode.aborted = true;
-    if self.encode.headers_emitted {
-      self.reset = true;
-      out.push(ChainOutput::Reset);
-      return Flow::Continue;
-    }
-
     self.state.in_local_reply_hook = true;
     let mut reset = false;
     for (index, f) in self.filters.iter_mut().enumerate() {
@@ -495,7 +489,8 @@ impl FilterChain {
         == LocalReplyStatus::ContinueAndResetStream;
     }
     self.state.in_local_reply_hook = false;
-    if reset {
+    // Once response headers are out, a reply cannot be sent, only the stream reset.
+    if reset || self.encode.headers_emitted {
       self.reset = true;
       out.push(ChainOutput::Reset);
       return Flow::Continue;
@@ -1116,17 +1111,26 @@ mod tests {
 
   #[test]
   fn local_reply_after_response_started_resets() {
-    let (mut c, _) = chain(vec![Script::default()]);
+    let (mut c, log) = chain(vec![Script::default(), Script::default()]);
     c.decode_headers(true);
     c.encode_headers(false);
+    take(&log);
     c.state_mut().request_local_reply(LocalReplyRequest {
-      filter_index: 0,
-      status: 500,
+      filter_index: usize::MAX,
+      status: 502,
       headers: vec![],
-      body: vec![],
-      details: String::new(),
+      body: b"ignored".to_vec(),
+      details: "late".to_string(),
     });
     assert_eq!(c.poll(), vec![ChainOutput::Reset]);
+    assert_eq!(
+      take(&log),
+      vec![
+        "a:local_reply(502,late,false)",
+        "b:local_reply(502,late,false)"
+      ]
+    );
+    assert!(c.is_reset());
   }
 
   #[test]

@@ -55,20 +55,55 @@ impl Default for Settings {
 
 pub struct Shared {
   pub settings: Settings,
+  /// The cluster every request goes to.
+  pub cluster: String,
   pub filters: Vec<Box<dyn HttpFilterFactory>>,
   pub env: Box<dyn Environment>,
 }
 
+/// Identifies an attempt to get an upstream connection, and the connection it gets.
+pub type UpstreamId = u64;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-  /// Bytes for the upstream connection.
-  Upstream(Vec<u8>),
+  /// Get a connection to a host of the cluster. Report the outcome with
+  /// [`Connection::on_upstream_ready`] or [`Connection::on_upstream_failure`].
+  UpstreamConnect { id: UpstreamId, cluster: String },
+  /// Bytes for the ready upstream connection.
+  Upstream { id: UpstreamId, bytes: Vec<u8> },
+  /// Return the idle upstream connection to the pool for reuse.
+  UpstreamRelease(UpstreamId),
+  /// Close the upstream connection, or stop getting it.
+  UpstreamClose(UpstreamId),
   /// Bytes for the downstream connection.
   Downstream(Vec<u8>),
   /// Close the downstream connection after flushing. A `delayed` close, used after an error reply,
   /// also waits for the peer to close first, up to the delayed close timeout, so that it reads
   /// the reply instead of a reset.
   Close { delayed: bool },
+}
+
+/// Why an upstream connection could not be had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamFailure {
+  ClusterNotFound,
+  NoHealthyUpstream,
+  Overflow,
+  LocalConnectionFailure,
+  RemoteConnectionFailure,
+  Timeout,
+}
+
+enum Upstream {
+  None,
+  /// The request bytes wait for the connection.
+  Connecting {
+    id: UpstreamId,
+    buffered: Vec<u8>,
+  },
+  Ready {
+    id: UpstreamId,
+  },
 }
 
 /// The route timeout that Envoy's router advertises when none is configured.
@@ -78,6 +113,7 @@ struct ActiveStream {
   id: StreamId,
   chain: FilterChain,
   sent_upstream: bool,
+  request_sent: bool,
   upstream_response_done: bool,
   upstream_started_ms: u64,
 }
@@ -86,6 +122,8 @@ pub struct Connection {
   shared: Arc<Shared>,
   codec: Http1Server,
   client: Http1Client,
+  upstream: Upstream,
+  next_upstream_id: UpstreamId,
   stream: Option<ActiveStream>,
   actions: Vec<Action>,
   closed: bool,
@@ -103,6 +141,8 @@ impl Connection {
       shared,
       codec,
       client: Http1Client::default(),
+      upstream: Upstream::None,
+      next_upstream_id: 0,
       stream: None,
       actions: Vec::new(),
       closed: false,
@@ -122,18 +162,78 @@ impl Connection {
     self.take_actions()
   }
 
-  pub fn on_upstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
-    if self.closed {
+  /// The upstream connection `id` is ready.
+  pub fn on_upstream_ready(&mut self, id: UpstreamId) -> Vec<Action> {
+    if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
+      if let Upstream::Connecting { buffered, .. } =
+        std::mem::replace(&mut self.upstream, Upstream::Ready { id })
+      {
+        self.send_upstream(buffered);
+      }
+    }
+    self.take_actions()
+  }
+
+  /// The upstream connection `id` could not be had. Replies like Envoy's router.
+  pub fn on_upstream_failure(
+    &mut self,
+    id: UpstreamId,
+    failure: UpstreamFailure,
+    transport_failure_reason: &str,
+  ) -> Vec<Action> {
+    if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       return self.take_actions();
     }
-    self.client.dispatch(data, end_stream);
+    self.upstream = Upstream::None;
+    self.client = Http1Client::default();
+    if let Some(stream) = self.stream.as_mut() {
+      stream.upstream_response_done = true;
+      if !stream.chain.response_started() {
+        stream
+          .chain
+          .state_mut()
+          .request_local_reply(failure_reply(failure, transport_failure_reason));
+        let out = stream.chain.poll();
+        self.apply(out);
+        self.maybe_finish();
+        if self.stream.is_none() {
+          self.pump();
+        }
+      }
+    }
+    self.take_actions()
+  }
+
+  /// Bytes read from the upstream connection `id`.
+  pub fn on_upstream_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) -> Vec<Action> {
+    if !self.closed && matches!(self.upstream, Upstream::Ready { id: current } if current == id) {
+      self.client.dispatch(data, end_stream);
+      self.read_upstream();
+    }
+    self.take_actions()
+  }
+
+  /// The upstream connection `id` closed.
+  pub fn on_upstream_close(&mut self, id: UpstreamId) -> Vec<Action> {
+    if !self.closed && matches!(self.upstream, Upstream::Ready { id: current } if current == id) {
+      self.upstream = Upstream::None;
+      self.client.dispatch(&[], true);
+      self.read_upstream();
+      if matches!(self.upstream, Upstream::None) {
+        self.client = Http1Client::default();
+      }
+    }
+    self.take_actions()
+  }
+
+  fn read_upstream(&mut self) {
     while !self.closed {
       let Some(event) = self.client.poll() else {
         break;
       };
       let Some(stream) = self.stream.as_mut() else {
         // A response with no request in flight; the upstream connection is out of sync.
-        self.close();
+        self.finish_upstream(false);
         break;
       };
       let out = match event {
@@ -165,19 +265,19 @@ impl Connection {
         },
         ClientEvent::Error(e) => {
           stream.upstream_response_done = true;
-          if stream.chain.response_started() {
-            self.close();
-            break;
-          }
-          let reason = if e == CodecError::PrematureClose {
-            "connection termination"
+          let reply = if stream.chain.response_started() {
+            // Envoy's HTTP/1 codec reports any failure in a response body as a protocol error.
+            router_reply(
+              502,
+              String::new(),
+              "upstream_reset_after_response_started{protocol_error}".to_string(),
+            )
+          } else if e == CodecError::PrematureClose {
+            upstream_reset_reply(503, "connection termination", "")
           } else {
-            "protocol error"
+            upstream_reset_reply(502, "protocol error", "")
           };
-          stream
-            .chain
-            .state_mut()
-            .request_local_reply(router_reply(503, reason));
+          stream.chain.state_mut().request_local_reply(reply);
           stream.chain.poll()
         },
       };
@@ -187,7 +287,6 @@ impl Connection {
         self.pump();
       }
     }
-    self.take_actions()
   }
 
   /// Runs filter work that happened outside of a data event (asynchronous continues).
@@ -204,33 +303,75 @@ impl Connection {
   }
 
   /// The downstream connection is gone; finish the stream.
-  pub fn on_close(&mut self) {
+  pub fn on_close(&mut self) -> Vec<Action> {
     self.closed = true;
     if let Some(mut stream) = self.stream.take() {
       stream.chain.complete();
     }
+    self.finish_upstream(false);
+    self.take_actions()
   }
 
   fn take_actions(&mut self) -> Vec<Action> {
     std::mem::take(&mut self.actions)
   }
 
-  fn push_bytes(&mut self, upstream: bool, bytes: Vec<u8>) {
+  fn send_downstream(&mut self, bytes: Vec<u8>) {
     if bytes.is_empty() {
       return;
     }
-    match (self.actions.last_mut(), upstream) {
-      (Some(Action::Upstream(b)), true) | (Some(Action::Downstream(b)), false) => {
-        b.extend_from_slice(&bytes)
+    match self.actions.last_mut() {
+      Some(Action::Downstream(b)) => b.extend_from_slice(&bytes),
+      _ => self.actions.push(Action::Downstream(bytes)),
+    }
+  }
+
+  /// Sends request bytes upstream, getting a connection first if there is none.
+  fn send_upstream(&mut self, bytes: Vec<u8>) {
+    if bytes.is_empty() {
+      return;
+    }
+    match &mut self.upstream {
+      Upstream::None => {
+        self.next_upstream_id += 1;
+        let id = self.next_upstream_id;
+        self.actions.push(Action::UpstreamConnect {
+          id,
+          cluster: self.shared.cluster.clone(),
+        });
+        self.upstream = Upstream::Connecting {
+          id,
+          buffered: bytes,
+        };
       },
-      _ => self.actions.push(
-        if upstream {
-          Action::Upstream(bytes)
+      Upstream::Connecting { buffered, .. } => buffered.extend_from_slice(&bytes),
+      Upstream::Ready { id } => {
+        let id = *id;
+        match self.actions.last_mut() {
+          Some(Action::Upstream { id: last, bytes: b }) if *last == id => {
+            b.extend_from_slice(&bytes)
+          },
+          _ => self.actions.push(Action::Upstream { id, bytes }),
+        }
+      },
+    }
+  }
+
+  /// Lets go of the upstream connection after a stream: returns it to the pool if it can carry
+  /// another request, closes it otherwise.
+  fn finish_upstream(&mut self, reusable: bool) {
+    match std::mem::replace(&mut self.upstream, Upstream::None) {
+      Upstream::None => {},
+      Upstream::Connecting { id, .. } => self.actions.push(Action::UpstreamClose(id)),
+      Upstream::Ready { id } => self.actions.push(
+        if reusable {
+          Action::UpstreamRelease(id)
         } else {
-          Action::Downstream(bytes)
+          Action::UpstreamClose(id)
         },
       ),
     }
+    self.client = Http1Client::default();
   }
 
   fn close(&mut self) {
@@ -243,6 +384,7 @@ impl Connection {
     if let Some(mut stream) = self.stream.take() {
       stream.chain.complete();
     }
+    self.finish_upstream(false);
   }
 
   fn pump(&mut self) {
@@ -296,6 +438,7 @@ impl Connection {
       id,
       chain,
       sent_upstream: false,
+      request_sent: false,
       upstream_response_done: false,
       upstream_started_ms: 0,
     }
@@ -384,11 +527,13 @@ impl Connection {
           }
           self.client.encode_request_headers(h, end_stream, &mut buf);
           stream.sent_upstream = true;
+          stream.request_sent = end_stream;
           stream.upstream_started_ms = self.shared.env.now_millis();
           true
         },
         ChainOutput::RequestData { data, end_stream } => {
           self.client.encode_request_data(&data, end_stream, &mut buf);
+          stream.request_sent |= end_stream;
           true
         },
         ChainOutput::RequestTrailers => {
@@ -399,6 +544,7 @@ impl Connection {
             .clone()
             .unwrap_or_default();
           self.client.encode_request_trailers(&trailers, &mut buf);
+          stream.request_sent = true;
           true
         },
         ChainOutput::ResponseHeaders { end_stream } => {
@@ -431,7 +577,18 @@ impl Connection {
           return;
         },
       };
-      self.push_bytes(upstream, buf);
+      if upstream {
+        // Nothing more goes upstream once the upstream response is over or failed.
+        if !self
+          .stream
+          .as_ref()
+          .is_some_and(|s| s.upstream_response_done)
+        {
+          self.send_upstream(buf);
+        }
+      } else {
+        self.send_downstream(buf);
+      }
     }
   }
 
@@ -447,11 +604,12 @@ impl Connection {
       return;
     }
     stream.chain.complete();
-    let upstream_out_of_sync = stream.sent_upstream && !stream.upstream_response_done;
+    let reusable = stream.request_sent && stream.upstream_response_done && self.client.reusable();
     let id = stream.id;
     self.stream = None;
     self.codec.on_stream_complete(id);
-    if upstream_out_of_sync || self.closing || self.codec.is_closed() {
+    self.finish_upstream(reusable);
+    if self.closing || self.codec.is_closed() {
       self.close();
     }
   }
@@ -497,20 +655,60 @@ impl Connection {
 }
 
 /// A local reply from the router, which no filter sent, so every encoder filter sees it.
-fn router_reply(status: u32, reason: &str) -> LocalReplyRequest {
+fn router_reply(status: u32, body: String, details: String) -> LocalReplyRequest {
   LocalReplyRequest {
     filter_index: usize::MAX,
     status,
     headers: vec![],
-    body: format!(
-      "upstream connect error or disconnect/reset before headers. reset reason: {reason}"
-    )
-    .into_bytes(),
-    details: format!(
-      "upstream_reset_before_response_started{{{}}}",
-      reason.replace(' ', "_")
-    ),
+    body: body.into_bytes(),
+    details,
   }
+}
+
+/// The router's reply to an upstream reset before the response started.
+fn upstream_reset_reply(
+  status: u32,
+  reason: &str,
+  transport_failure_reason: &str,
+) -> LocalReplyRequest {
+  let (transport_body, transport_details) = if transport_failure_reason.is_empty() {
+    (String::new(), String::new())
+  } else {
+    (
+      format!(", transport failure reason: {transport_failure_reason}"),
+      format!("|{transport_failure_reason}"),
+    )
+  };
+  router_reply(
+    status,
+    format!(
+      "upstream connect error or disconnect/reset before headers. reset reason: \
+       {reason}{transport_body}"
+    ),
+    format!("upstream_reset_before_response_started{{{reason}{transport_details}}}")
+      .replace(char::is_whitespace, "_"),
+  )
+}
+
+/// The router's reply when it cannot get an upstream connection.
+fn failure_reply(failure: UpstreamFailure, transport_failure_reason: &str) -> LocalReplyRequest {
+  let reason = match failure {
+    UpstreamFailure::ClusterNotFound => {
+      return router_reply(503, String::new(), "cluster_not_found".to_string())
+    },
+    UpstreamFailure::NoHealthyUpstream => {
+      return router_reply(
+        503,
+        "no healthy upstream".to_string(),
+        "no_healthy_upstream".to_string(),
+      )
+    },
+    UpstreamFailure::Overflow => "overflow",
+    UpstreamFailure::LocalConnectionFailure => "local connection failure",
+    UpstreamFailure::RemoteConnectionFailure => "remote connection failure",
+    UpstreamFailure::Timeout => "connection timeout",
+  };
+  upstream_reset_reply(503, reason, transport_failure_reason)
 }
 
 /// Formats seconds since the epoch as an IMF-fixdate (RFC 9110).
@@ -679,6 +877,7 @@ mod tests {
     let log = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::new(Shared {
       settings: Settings::default(),
+      cluster: "backend".to_string(),
       filters: vec![Box::new(TestFactory {
         behavior,
         log: log.clone(),
@@ -694,7 +893,10 @@ mod tests {
     actions
       .iter()
       .map(|a| match a {
-        Action::Upstream(b) => format!("UP:{}", String::from_utf8_lossy(b)),
+        Action::UpstreamConnect { id, cluster } => format!("CONNECT{id}:{cluster}"),
+        Action::Upstream { id, bytes } => format!("UP{id}:{}", String::from_utf8_lossy(bytes)),
+        Action::UpstreamRelease(id) => format!("RELEASE{id}"),
+        Action::UpstreamClose(id) => format!("UPCLOSE{id}"),
         Action::Downstream(b) => format!("DOWN:{}", String::from_utf8_lossy(b)),
         Action::Close { delayed: false } => "CLOSE".to_string(),
         Action::Close { delayed: true } => "CLOSE_DELAYED".to_string(),
@@ -702,26 +904,39 @@ mod tests {
       .collect()
   }
 
+  /// Sends a request and makes its upstream connection ready; returns what went upstream.
+  fn send(c: &mut Connection, request: &[u8], id: UpstreamId) -> Vec<String> {
+    assert_eq!(
+      text(&c.on_downstream_data(request, false)),
+      vec![format!("CONNECT{id}:backend")]
+    );
+    text(&c.on_upstream_ready(id))
+  }
+
+  const GET: &[u8] = b"GET / HTTP/1.1\r\nhost: h\r\n\r\n";
+  const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+
   #[test]
   fn get_round_trip() {
     let (mut c, log) = connection(Behavior::Annotate);
-    let actions = c.on_downstream_data(
-      b"GET /p HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\n\r\n",
-      false,
-    );
     assert_eq!(
-      text(&actions),
+      send(
+        &mut c,
+        b"GET /p HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\n\r\n",
+        1
+      ),
       vec![
-        "UP:GET /p HTTP/1.1\r\nhost: h\r\nx-forwarded-proto: http\r\nx-request-id: \
+        "UP1:GET /p HTTP/1.1\r\nhost: h\r\nx-forwarded-proto: http\r\nx-request-id: \
          RID\r\nx-filter: 1\r\nx-envoy-expected-rq-timeout-ms: 15000\r\n\r\n"
       ]
     );
-    let actions = c.on_upstream_data(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false);
+    let actions = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false);
     assert_eq!(
       text(&actions),
       vec![
         "DOWN:HTTP/1.1 200 OK\r\ncontent-length: 2\r\nx-envoy-upstream-service-time: \
-         5\r\nx-filter-resp: 1\r\ndate: DATE\r\nserver: envoy\r\n\r\nok"
+         5\r\nx-filter-resp: 1\r\ndate: DATE\r\nserver: envoy\r\n\r\nok",
+        "RELEASE1"
       ]
     );
     assert_eq!(
@@ -738,13 +953,40 @@ mod tests {
   }
 
   #[test]
+  fn request_bytes_wait_for_the_connection() {
+    let (mut c, _) = connection(Behavior::Pass);
+    assert_eq!(
+      text(&c.on_downstream_data(
+        b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n",
+        false
+      )),
+      vec!["CONNECT1:backend"]
+    );
+    assert!(c.on_downstream_data(b"2\r\nab\r\n", false).is_empty());
+    assert!(c.on_upstream_ready(7).is_empty(), "another connection");
+    let up = send_ready(&mut c, 1);
+    assert_eq!(up.len(), 1);
+    assert!(up[0].starts_with("UP1:POST / "), "{up:?}");
+    assert!(up[0].ends_with("\r\n\r\n2\r\nab\r\n"), "{up:?}");
+    assert_eq!(
+      text(&c.on_downstream_data(b"0\r\n\r\n", false)),
+      vec!["UP1:0\r\n\r\n"]
+    );
+    assert!(c.on_upstream_ready(1).is_empty(), "ready twice");
+  }
+
+  fn send_ready(c: &mut Connection, id: UpstreamId) -> Vec<String> {
+    text(&c.on_upstream_ready(id))
+  }
+
+  #[test]
   fn post_body_is_forwarded() {
     let (mut c, _) = connection(Behavior::Pass);
-    let actions = c.on_downstream_data(
+    let up = send(
+      &mut c,
       b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\nhello",
-      false,
+      1,
     );
-    let up = text(&actions);
     assert_eq!(up.len(), 1);
     assert!(up[0].ends_with(
       "content-length: 5\r\nx-forwarded-proto: http\r\nx-request-id: \
@@ -773,42 +1015,132 @@ mod tests {
   #[test]
   fn keep_alive_and_pipelining() {
     let (mut c, _) = connection(Behavior::Pass);
-    let actions = c.on_downstream_data(
+    let up = send(
+      &mut c,
       b"GET /1 HTTP/1.1\r\nhost: h\r\n\r\nGET /2 HTTP/1.1\r\nhost: h\r\n\r\n",
-      false,
+      1,
     );
-    assert_eq!(actions.len(), 1);
-    assert!(text(&actions)[0].starts_with("UP:GET /1 "));
-    let actions = c.on_upstream_data(b"HTTP/1.1 204 No Content\r\n\r\n", false);
-    let t = text(&actions);
-    assert_eq!(t.len(), 2);
+    assert_eq!(up.len(), 1);
+    assert!(up[0].starts_with("UP1:GET /1 "));
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 204 No Content\r\n\r\n", false));
+    assert_eq!(t.len(), 3, "{t:?}");
     assert!(t[0].starts_with("DOWN:HTTP/1.1 204 No Content\r\n"));
-    assert!(t[1].starts_with("UP:GET /2 "));
+    assert_eq!(t[1], "RELEASE1");
+    assert_eq!(t[2], "CONNECT2:backend");
+    let up = send_ready(&mut c, 2);
+    assert!(up[0].starts_with("UP2:GET /2 "), "{up:?}");
+    let t = text(&c.on_upstream_data(2, OK, false));
+    assert_eq!(t[1], "RELEASE2");
+  }
+
+  #[test]
+  fn events_for_a_released_connection_are_ignored() {
+    let (mut c, _) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    c.on_upstream_data(1, OK, false);
+    assert!(c.on_upstream_data(1, OK, false).is_empty());
+    assert!(c.on_upstream_close(1).is_empty());
+    assert!(c
+      .on_upstream_failure(1, UpstreamFailure::Timeout, "")
+      .is_empty());
+    assert!(!c.is_closed());
+    send(&mut c, GET, 2);
+  }
+
+  /// Sends a GET, answers it with `response`, and returns the action that ends the upstream.
+  fn upstream_end(request: &[u8], response: &[u8]) -> String {
+    let (mut c, _) = connection(Behavior::Pass);
+    send(&mut c, request, 1);
+    let t = text(&c.on_upstream_data(1, response, false));
+    assert!(t[0].starts_with("DOWN:"), "{t:?}");
+    t[1].clone()
+  }
+
+  #[test]
+  fn connections_that_cannot_carry_another_request_are_closed() {
+    assert_eq!(upstream_end(GET, OK), "RELEASE1");
+    assert_eq!(
+      upstream_end(
+        GET,
+        b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+      ),
+      "UPCLOSE1"
+    );
+    assert_eq!(
+      upstream_end(GET, b"HTTP/1.0 200 OK\r\ncontent-length: 0\r\n\r\n"),
+      "UPCLOSE1"
+    );
+    assert_eq!(
+      upstream_end(
+        GET,
+        b"HTTP/1.0 200 OK\r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n"
+      ),
+      "RELEASE1"
+    );
+    assert_eq!(
+      upstream_end(GET, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\nextra"),
+      "UPCLOSE1"
+    );
+  }
+
+  #[test]
+  fn response_before_the_request_is_sent_closes_the_upstream() {
+    let (mut c, _) = connection(Behavior::Pass);
+    send(
+      &mut c,
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\nab",
+      1,
+    );
+    let t = text(&c.on_upstream_data(
+      1,
+      b"HTTP/1.1 413 Payload Too Large\r\ncontent-length: 0\r\n\r\n",
+      false,
+    ));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 413 "), "{t:?}");
+    assert_eq!(t[1], "UPCLOSE1");
+    // The rest of the request body is not sent anywhere.
+    assert!(!text(&c.on_downstream_data(b"cde", false))
+      .iter()
+      .any(|a| a.starts_with("UP") || a.starts_with("CONNECT")));
+  }
+
+  #[test]
+  fn until_close_response_ends_with_the_upstream_connection() {
+    let (mut c, log) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\n\r\nab", false));
+    assert_eq!(t.len(), 1, "{t:?}");
+    let t = text(&c.on_upstream_close(1));
+    assert_eq!(t, vec!["DOWN:0\r\n\r\n"]);
+    assert_eq!(log.lock().unwrap().last().unwrap(), "complete");
+    assert!(!c.is_closed());
+    send(&mut c, GET, 2);
   }
 
   #[test]
   fn connection_close_request() {
     let (mut c, _) = connection(Behavior::Pass);
-    c.on_downstream_data(
+    send(
+      &mut c,
       b"GET / HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n",
-      false,
+      1,
     );
-    let t = text(&c.on_upstream_data(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
+    let t = text(&c.on_upstream_data(1, OK, false));
     assert!(t[0].contains("connection: close\r\n"));
-    assert_eq!(t[1], "CLOSE");
+    assert_eq!(t[1 ..], ["RELEASE1", "CLOSE"]);
   }
 
   #[test]
   fn head_response_keeps_the_connection_open() {
     let (mut c, _) = connection(Behavior::Pass);
-    c.on_downstream_data(b"HEAD / HTTP/1.1\r\nhost: h\r\n\r\n", false);
-    let t = text(&c.on_upstream_data(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n", false));
-    assert_eq!(t.len(), 1, "{t:?}");
+    send(&mut c, b"HEAD / HTTP/1.1\r\nhost: h\r\n\r\n", 1);
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n", false));
+    assert_eq!(t.len(), 2, "{t:?}");
     assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\ncontent-length: 2\r\n"));
     assert!(t[0].ends_with("\r\n\r\n"));
+    assert_eq!(t[1], "RELEASE1");
     assert!(!c.is_closed());
-    let t = text(&c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n", false));
-    assert!(t[0].starts_with("UP:GET / "), "{t:?}");
+    assert!(send(&mut c, GET, 2)[0].starts_with("UP2:GET / "));
   }
 
   #[test]
@@ -856,17 +1188,18 @@ mod tests {
   #[test]
   fn protocol_error_in_request_body_replies_on_the_stream() {
     let (mut c, log) = connection(Behavior::Pass);
-    let t = text(&c.on_downstream_data(
-      b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n1\r\nxzz",
-      false,
-    ));
-    assert!(t[0].starts_with("UP:POST / "), "{t:?}");
+    send(
+      &mut c,
+      b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n",
+      1,
+    );
+    let t = text(&c.on_downstream_data(b"1\r\nx\r\nzz\r\n", false));
     assert!(
-      t[1].starts_with("DOWN:HTTP/1.1 400 Bad Request\r\n"),
+      t[0].starts_with("DOWN:HTTP/1.1 400 Bad Request\r\n"),
       "{t:?}"
     );
-    assert!(t[1].contains("connection: close\r\n"));
-    assert_eq!(t[2], "CLOSE_DELAYED");
+    assert!(t[0].contains("connection: close\r\n"));
+    assert_eq!(t[1 ..], ["UPCLOSE1", "CLOSE_DELAYED"]);
     assert_eq!(
       *log.lock().unwrap(),
       vec![
@@ -880,17 +1213,31 @@ mod tests {
   }
 
   #[test]
+  fn protocol_error_while_connecting_cancels_the_connect() {
+    let (mut c, _) = connection(Behavior::Pass);
+    let t = text(&c.on_downstream_data(
+      b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
+      false,
+    ));
+    assert_eq!(t[0], "CONNECT1:backend");
+    assert!(t[1].starts_with("DOWN:HTTP/1.1 400 "), "{t:?}");
+    assert_eq!(t[2 ..], ["UPCLOSE1", "CLOSE_DELAYED"]);
+    assert!(c.on_upstream_ready(1).is_empty());
+  }
+
+  #[test]
   fn protocol_error_after_the_response_started_closes() {
     let (mut c, log) = connection(Behavior::Pass);
-    c.on_downstream_data(
+    send(
+      &mut c,
       b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n",
-      false,
+      1,
     );
-    let t = text(&c.on_upstream_data(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n", false));
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n", false));
     assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
     assert_eq!(
       text(&c.on_downstream_data(b"zz\r\n", false)),
-      vec!["CLOSE_DELAYED"]
+      vec!["CLOSE_DELAYED", "UPCLOSE1"]
     );
     assert!(!log
       .lock()
@@ -899,33 +1246,216 @@ mod tests {
     assert_eq!(log.lock().unwrap().last().unwrap(), "complete");
   }
 
-  #[test]
-  fn upstream_protocol_error_before_response_is_a_503() {
+  /// Sends a GET whose upstream fails, and returns the reply and what the filter saw.
+  fn reply_to(fail: impl FnOnce(&mut Connection) -> Vec<Action>) -> (Vec<String>, Vec<String>) {
     let (mut c, log) = connection(Behavior::Pass);
-    c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n", false);
-    let t = text(&c.on_upstream_data(b"garbage\r\n\r\n", false));
-    assert!(t[0].starts_with("DOWN:HTTP/1.1 503 Service Unavailable\r\n"));
+    let t = fail(&mut c);
+    let log = log.lock().unwrap().clone();
+    assert!(!c.is_closed());
+    (text(&t), log)
+  }
+
+  #[test]
+  fn upstream_protocol_error_before_response_is_a_502() {
+    let (t, log) = reply_to(|c| {
+      send(c, GET, 1);
+      c.on_upstream_data(1, b"garbage\r\n\r\n", false)
+    });
+    assert!(
+      t[0].starts_with("DOWN:HTTP/1.1 502 Bad Gateway\r\n"),
+      "{t:?}"
+    );
     assert!(t[0].ends_with("reset reason: protocol error"));
-    assert!(log
-      .lock()
-      .unwrap()
-      .contains(&"local_reply(503)".to_string()));
+    assert_eq!(t[1], "UPCLOSE1");
+    assert!(log.contains(&"local_reply(502)".to_string()));
+  }
+
+  #[test]
+  fn upstream_close_before_response_is_a_503() {
+    let (t, _) = reply_to(|c| {
+      send(c, GET, 1);
+      c.on_upstream_close(1)
+    });
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 503 Service Unavailable\r\n"));
+    assert!(t[0].ends_with("reset reason: connection termination"));
+  }
+
+  #[test]
+  fn connect_failures_reply_like_the_router() {
+    let cases = [
+      (
+        UpstreamFailure::ClusterNotFound,
+        "",
+        "content-length: 0\r\n",
+        "",
+      ),
+      (
+        UpstreamFailure::NoHealthyUpstream,
+        "",
+        "content-length: 19\r\n",
+        "no healthy upstream",
+      ),
+      (
+        UpstreamFailure::Overflow,
+        "",
+        "",
+        "upstream connect error or disconnect/reset before headers. reset reason: overflow",
+      ),
+      (
+        UpstreamFailure::LocalConnectionFailure,
+        "",
+        "",
+        "reset reason: local connection failure",
+      ),
+      (
+        UpstreamFailure::RemoteConnectionFailure,
+        "delayed connect error: Connection refused",
+        "",
+        "reset reason: remote connection failure, transport failure reason: delayed connect \
+         error: Connection refused",
+      ),
+      (
+        UpstreamFailure::Timeout,
+        "",
+        "",
+        "reset reason: connection timeout",
+      ),
+    ];
+    for (failure, transport, header, body) in cases {
+      let (t, log) = reply_to(|c| {
+        c.on_downstream_data(GET, false);
+        c.on_upstream_failure(1, failure, transport)
+      });
+      assert_eq!(t.len(), 1, "{failure:?}: {t:?}");
+      assert!(
+        t[0].starts_with("DOWN:HTTP/1.1 503 Service Unavailable\r\n"),
+        "{t:?}"
+      );
+      assert!(t[0].contains(header), "{failure:?}: {t:?}");
+      assert!(t[0].ends_with(body), "{failure:?}: {t:?}");
+      let encode: &[&str] = if body.is_empty() {
+        &["resp_headers(true)"]
+      } else {
+        &["resp_headers(false)", "resp_body(true)"]
+      };
+      assert_eq!(
+        log,
+        [
+          &["req_headers(true)", "local_reply(503)"],
+          encode,
+          &["complete"]
+        ]
+        .concat()
+      );
+    }
+  }
+
+  #[test]
+  fn details_of_router_replies() {
+    assert_eq!(
+      failure_reply(UpstreamFailure::ClusterNotFound, "").details,
+      "cluster_not_found"
+    );
+    assert_eq!(
+      failure_reply(UpstreamFailure::NoHealthyUpstream, "").details,
+      "no_healthy_upstream"
+    );
+    assert_eq!(
+      failure_reply(UpstreamFailure::Timeout, "").details,
+      "upstream_reset_before_response_started{connection_timeout}"
+    );
+    assert_eq!(
+      failure_reply(UpstreamFailure::RemoteConnectionFailure, "a b\tc").details,
+      "upstream_reset_before_response_started{remote_connection_failure|a_b_c}"
+    );
+  }
+
+  #[test]
+  fn failure_of_another_connection_is_ignored() {
+    let (mut c, _) = connection(Behavior::Pass);
+    c.on_downstream_data(GET, false);
+    assert!(c
+      .on_upstream_failure(2, UpstreamFailure::Timeout, "")
+      .is_empty());
+    assert!(send_ready(&mut c, 1)[0].starts_with("UP1:GET "));
+    assert!(c
+      .on_upstream_failure(1, UpstreamFailure::Timeout, "")
+      .is_empty());
+  }
+
+  #[test]
+  fn next_request_after_a_failure_gets_a_new_connection() {
+    let (mut c, _) = connection(Behavior::Pass);
+    c.on_downstream_data(GET, false);
+    c.on_upstream_failure(1, UpstreamFailure::Overflow, "");
+    assert!(send(&mut c, GET, 2)[0].starts_with("UP2:GET "));
+  }
+
+  #[test]
+  fn failure_while_the_request_body_streams_drops_the_rest() {
+    let (mut c, _) = connection(Behavior::Pass);
+    c.on_downstream_data(
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nab",
+      false,
+    );
+    let t = text(&c.on_upstream_failure(1, UpstreamFailure::Overflow, ""));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 503 "), "{t:?}");
+    let t = text(&c.on_downstream_data(b"cd", false));
+    assert!(
+      !t.iter()
+        .any(|a| a.starts_with("UP") || a.starts_with("CONNECT")),
+      "{t:?}"
+    );
   }
 
   #[test]
   fn upstream_close_mid_response_closes() {
-    let (mut c, _) = connection(Behavior::Pass);
-    c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n", false);
-    c.on_upstream_data(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
-    let t = text(&c.on_upstream_data(b"", true));
-    assert_eq!(t, vec!["CLOSE"]);
+    let (mut c, log) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+    assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE"]);
+    assert_eq!(
+      log.lock().unwrap()[2 ..],
+      ["resp_body(false)", "local_reply(502)", "complete"]
+    );
   }
 
   #[test]
-  fn unexpected_upstream_bytes_close() {
+  fn upstream_half_close_mid_response_closes_both() {
     let (mut c, _) = connection(Behavior::Pass);
-    let t = text(&c.on_upstream_data(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
-    assert_eq!(t, vec!["CLOSE"]);
+    send(&mut c, GET, 1);
+    c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+    assert_eq!(
+      text(&c.on_upstream_data(1, b"", true)),
+      vec!["CLOSE", "UPCLOSE1"]
+    );
+  }
+
+  #[test]
+  fn local_reply_after_the_request_went_upstream_closes_only_the_upstream() {
+    let (mut c, _) = connection(Behavior::Pass);
+    send(
+      &mut c,
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\n",
+      1,
+    );
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
+    assert_eq!(t[1], "UPCLOSE1", "{t:?}");
+  }
+
+  #[test]
+  fn unexpected_upstream_bytes_close_the_upstream() {
+    let (mut c, _) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_data(
+      1,
+      b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+      false,
+    ));
+    assert_eq!(t[1], "UPCLOSE1", "{t:?}");
+    assert_eq!(t.len(), 2);
+    assert!(!c.is_closed());
   }
 
   #[test]
@@ -935,13 +1465,22 @@ mod tests {
   }
 
   #[test]
-  fn close_completes_the_stream() {
+  fn close_completes_the_stream_and_closes_the_upstream() {
     let (mut c, log) = connection(Behavior::Pass);
-    c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n", false);
-    c.on_close();
+    send(&mut c, GET, 1);
+    assert_eq!(text(&c.on_close()), vec!["UPCLOSE1"]);
     assert_eq!(log.lock().unwrap().last().unwrap(), "complete");
-    assert!(c.on_upstream_data(b"x", false).is_empty());
+    assert!(c.on_upstream_data(1, b"x", false).is_empty());
+    assert!(c.on_upstream_close(1).is_empty());
     assert!(c.poll().is_empty());
+  }
+
+  #[test]
+  fn close_while_connecting_cancels_the_connect() {
+    let (mut c, _) = connection(Behavior::Pass);
+    c.on_downstream_data(GET, false);
+    assert_eq!(text(&c.on_close()), vec!["UPCLOSE1"]);
+    assert!(c.on_upstream_ready(1).is_empty());
   }
 
   #[test]

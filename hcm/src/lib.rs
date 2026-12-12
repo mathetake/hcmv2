@@ -1,6 +1,6 @@
-//! HCM v2: a replacement for Envoy's HTTP connection manager, written as a network-filter dynamic
-//! module. HTTP filters implement the [`filter`] API; [`filters`] lists the ones it can run. For
-//! now, requests go upstream through the `tcp_proxy` filter that follows it in the filter chain.
+//! HCM v2: a replacement for Envoy's HTTP connection manager, written as a terminal network-filter
+//! dynamic module. HTTP filters implement the [`filter`] API; [`filters`] lists the ones it can
+//! run. Requests go upstream over connections from the cluster's TCP connection pool.
 
 pub mod any;
 pub mod codec;
@@ -13,13 +13,19 @@ pub mod headers;
 pub mod stream;
 
 use config::Config;
-use connection::{Action, Connection, Settings, Shared, SystemEnvironment};
+use connection::{
+  Action,
+  Connection,
+  Settings,
+  Shared,
+  SystemEnvironment,
+  UpstreamFailure,
+  UpstreamId,
+};
 use envoy_proxy_dynamic_modules_rust_sdk::*;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// The filter state key the `tcp_proxy` filter reads its cluster from.
-const TCP_PROXY_CLUSTER_KEY: &[u8] = b"envoy.tcp_proxy.cluster";
 
 declare_network_filter_init_functions!(init, new_network_filter_config);
 
@@ -43,7 +49,6 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
 
 struct HcmConfig {
   shared: Arc<Shared>,
-  cluster: String,
   delayed_close_timeout: Duration,
 }
 
@@ -75,10 +80,10 @@ impl HcmConfig {
           max_request_headers_count: config.max_request_headers_count as usize,
           max_request_headers_bytes: config.max_request_headers_kb as usize * 1024,
         },
+        cluster: config.cluster,
         filters,
         env: Box::new(SystemEnvironment),
       }),
-      cluster: config.cluster,
       delayed_close_timeout: config.delayed_close_timeout,
     })
   }
@@ -88,30 +93,117 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
   fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
     Box::new(HcmFilter {
       connection: Connection::new(self.shared.clone()),
-      cluster: self.cluster.clone(),
       delayed_close_timeout: self.delayed_close_timeout,
+      upstreams: Vec::new(),
     })
   }
 }
 
 struct HcmFilter {
   connection: Connection,
-  cluster: String,
   delayed_close_timeout: Duration,
+  /// The connection's upstream IDs and the Envoy IDs of their connections.
+  upstreams: Vec<(UpstreamId, u64)>,
 }
 
 type DataStatus = abi::envoy_dynamic_module_type_on_network_filter_data_status;
+type FailureReason = abi::envoy_dynamic_module_type_network_filter_upstream_failure_reason;
+
+impl HcmFilter {
+  fn local_id(&self, envoy_id: u64) -> Option<UpstreamId> {
+    self
+      .upstreams
+      .iter()
+      .find(|(_, e)| *e == envoy_id)
+      .map(|(l, _)| *l)
+  }
+
+  fn forget(&mut self, id: UpstreamId) -> Option<u64> {
+    let i = self.upstreams.iter().position(|(l, _)| *l == id)?;
+    Some(self.upstreams.swap_remove(i).1)
+  }
+
+  /// Carries out the actions, and the actions that carrying them out leads to, in order.
+  fn run<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, actions: Vec<Action>) {
+    let mut queue = VecDeque::from(actions);
+    while let Some(action) = queue.pop_front() {
+      let follow_up = match action {
+        Action::UpstreamConnect { id, cluster } => match envoy.upstream_connect(&cluster) {
+          UpstreamConnectResult::Ready(e) => {
+            self.upstreams.push((id, e));
+            self.connection.on_upstream_ready(id)
+          },
+          UpstreamConnectResult::Pending(e) => {
+            self.upstreams.push((id, e));
+            vec![]
+          },
+          UpstreamConnectResult::ClusterNotFound => {
+            self
+              .connection
+              .on_upstream_failure(id, UpstreamFailure::ClusterNotFound, "")
+          },
+          UpstreamConnectResult::NoHealthyUpstream => {
+            self
+              .connection
+              .on_upstream_failure(id, UpstreamFailure::NoHealthyUpstream, "")
+          },
+          UpstreamConnectResult::Failed(reason) => {
+            self.connection.on_upstream_failure(id, failure(reason), "")
+          },
+        },
+        Action::Upstream { id, bytes } => {
+          if let Some(&(_, e)) = self.upstreams.iter().find(|(l, _)| *l == id) {
+            envoy.upstream_write(e, &bytes, false);
+          }
+          vec![]
+        },
+        Action::UpstreamRelease(id) => {
+          if let Some(e) = self.forget(id) {
+            envoy.upstream_release(e);
+          }
+          vec![]
+        },
+        Action::UpstreamClose(id) => {
+          if let Some(e) = self.forget(id) {
+            envoy.upstream_close(e);
+          }
+          vec![]
+        },
+        Action::Downstream(bytes) => {
+          envoy.inject_write_data(&bytes, false);
+          vec![]
+        },
+        Action::Close { delayed } => {
+          use abi::envoy_dynamic_module_type_network_connection_close_type::*;
+          envoy.close(
+            if delayed {
+              FlushWriteAndDelay
+            } else {
+              FlushWrite
+            },
+          );
+          vec![]
+        },
+      };
+      for a in follow_up.into_iter().rev() {
+        queue.push_front(a);
+      }
+    }
+  }
+}
+
+fn failure(reason: FailureReason) -> UpstreamFailure {
+  match reason {
+    FailureReason::Overflow => UpstreamFailure::Overflow,
+    FailureReason::LocalConnectionFailure => UpstreamFailure::LocalConnectionFailure,
+    FailureReason::RemoteConnectionFailure => UpstreamFailure::RemoteConnectionFailure,
+    FailureReason::Timeout => UpstreamFailure::Timeout,
+  }
+}
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   fn on_new_connection(&mut self, envoy: &mut ENF) -> DataStatus {
     envoy.set_delayed_close_timeout(self.delayed_close_timeout);
-    if !envoy.set_filter_state_typed(TCP_PROXY_CLUSTER_KEY, self.cluster.as_bytes()) {
-      envoy_log_error!(
-        "hcm_v2: failed to set the upstream cluster '{}'",
-        self.cluster
-      );
-    }
-    // The filters that follow see the connection when the first request is sent upstream.
     DataStatus::StopIteration
   }
 
@@ -119,26 +211,74 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     let data = flatten(envoy.get_read_buffer_chunks().0);
     envoy.drain_read_buffer(data.len());
     let actions = self.connection.on_downstream_data(&data, end_stream);
-    apply(envoy, actions);
+    self.run(envoy, actions);
     DataStatus::StopIteration
   }
 
-  fn on_write(&mut self, envoy: &mut ENF, _: usize, end_stream: bool) -> DataStatus {
-    let data = flatten(envoy.get_write_buffer_chunks().0);
-    envoy.drain_write_buffer(data.len());
-    let actions = self.connection.on_upstream_data(&data, end_stream);
-    apply(envoy, actions);
-    DataStatus::StopIteration
+  fn on_write(&mut self, _: &mut ENF, _: usize, _: bool) -> DataStatus {
+    DataStatus::Continue
   }
 
   fn on_event(
     &mut self,
-    _: &mut ENF,
+    envoy: &mut ENF,
     event: abi::envoy_dynamic_module_type_network_connection_event,
   ) {
     use abi::envoy_dynamic_module_type_network_connection_event::*;
     if matches!(event, RemoteClose | LocalClose) {
-      self.connection.on_close();
+      let actions = self.connection.on_close();
+      self.run(envoy, actions);
+    }
+  }
+
+  fn on_upstream_ready(&mut self, envoy: &mut ENF, connection_id: u64) {
+    if let Some(id) = self.local_id(connection_id) {
+      let actions = self.connection.on_upstream_ready(id);
+      self.run(envoy, actions);
+    }
+  }
+
+  fn on_upstream_failure(
+    &mut self,
+    envoy: &mut ENF,
+    connection_id: u64,
+    reason: FailureReason,
+    transport_failure_reason: EnvoyBuffer,
+  ) {
+    if let Some(id) = self.local_id(connection_id) {
+      self.forget(id);
+      let transport = String::from_utf8_lossy(transport_failure_reason.as_slice()).into_owned();
+      let actions = self
+        .connection
+        .on_upstream_failure(id, failure(reason), &transport);
+      self.run(envoy, actions);
+    }
+  }
+
+  fn on_upstream_data(
+    &mut self,
+    envoy: &mut ENF,
+    connection_id: u64,
+    data: Vec<EnvoyBuffer>,
+    end_stream: bool,
+  ) {
+    if let Some(id) = self.local_id(connection_id) {
+      let data = flatten(data);
+      let actions = self.connection.on_upstream_data(id, &data, end_stream);
+      self.run(envoy, actions);
+    }
+  }
+
+  fn on_upstream_close(
+    &mut self,
+    envoy: &mut ENF,
+    connection_id: u64,
+    _event: abi::envoy_dynamic_module_type_network_connection_event,
+  ) {
+    if let Some(id) = self.local_id(connection_id) {
+      self.forget(id);
+      let actions = self.connection.on_upstream_close(id);
+      self.run(envoy, actions);
     }
   }
 
@@ -153,25 +293,6 @@ fn flatten(chunks: Vec<EnvoyBuffer>) -> Vec<u8> {
     data.extend_from_slice(c.as_slice());
   }
   data
-}
-
-fn apply<ENF: EnvoyNetworkFilter>(envoy: &mut ENF, actions: Vec<Action>) {
-  for action in actions {
-    match action {
-      Action::Upstream(bytes) => envoy.inject_read_data(&bytes, false),
-      Action::Downstream(bytes) => envoy.inject_write_data(&bytes, false),
-      Action::Close { delayed } => {
-        use abi::envoy_dynamic_module_type_network_connection_close_type::*;
-        envoy.close(
-          if delayed {
-            FlushWriteAndDelay
-          } else {
-            FlushWrite
-          },
-        )
-      },
-    }
-  }
 }
 
 /// Builds a default `T` changed by `f`, for the generated protos, which are non-exhaustive.
@@ -232,7 +353,7 @@ mod tests {
   #[test]
   fn config_without_filters() {
     let c = HcmConfig::new(&hcm(vec![])).unwrap();
-    assert_eq!(c.cluster, "backend");
+    assert_eq!(c.shared.cluster, "backend");
     assert!(c.shared.filters.is_empty());
     assert_eq!(c.shared.settings.max_request_headers_bytes, 60 * 1024);
     assert_eq!(c.delayed_close_timeout, Duration::from_secs(1));

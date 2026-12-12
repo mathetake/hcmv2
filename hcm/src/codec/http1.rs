@@ -420,6 +420,8 @@ pub struct Http1Client {
   request_framing: Framing,
   max_headers: usize,
   enable_trailers: bool,
+  /// Whether the last response let the connection carry another request.
+  keep_alive: bool,
 }
 
 impl Default for Http1Client {
@@ -433,6 +435,7 @@ impl Default for Http1Client {
       request_framing: Framing::None,
       max_headers: DEFAULT_MAX_HEADERS,
       enable_trailers: false,
+      keep_alive: false,
     }
   }
 }
@@ -498,6 +501,12 @@ impl Http1Client {
     matches!(self.state, ClientState::Head) && self.buf.is_empty() && self.pending.is_empty()
   }
 
+  /// Whether the connection can carry another request: the last response allowed it and ended by
+  /// its own framing, and nothing else was read.
+  pub fn reusable(&self) -> bool {
+    self.keep_alive && self.is_idle() && !self.eof && self.awaiting_head_response.is_empty()
+  }
+
   fn fail(&mut self, e: CodecError) -> Option<ClientEvent> {
     self.state = ClientState::Closed;
     self.buf.clear();
@@ -523,13 +532,15 @@ impl Http1Client {
             Ok(httparse::Status::Complete(n)) => n,
             Ok(httparse::Status::Partial) => {
               if self.eof {
-                return self.fail(CodecError::PrematureClose);
+                // Envoy's codec reports a close in a response head as a protocol error.
+                return self.fail(CodecError::BadRequest("upstream.codec_error"));
               }
               return None;
             },
             Err(_) => return self.fail(CodecError::BadRequest("upstream.codec_error")),
           };
           let status = u32::from(resp.code.unwrap_or(0));
+          let http11 = resp.version == Some(1);
           let mut headers = HeaderMap::new();
           headers.add(b":status", status.to_string().as_bytes());
           for h in resp.headers.iter() {
@@ -551,6 +562,12 @@ impl Http1Client {
               Err(e) => return self.fail(e),
             }
           };
+          self.keep_alive = framing != Framing::UntilClose
+            && if http11 {
+              !headers.has_token(b"connection", b"close")
+            } else {
+              headers.has_token(b"connection", b"keep-alive")
+            };
           let decoder = BodyDecoder::new(framing, self.enable_trailers);
           self.pending.push_back(ClientEvent::Headers {
             headers,
@@ -1106,7 +1123,9 @@ mod tests {
     c.dispatch(b"HTTP/1.1 200 OK\r\n", true);
     assert_eq!(
       drain_client(&mut c),
-      vec![ClientEvent::Error(CodecError::PrematureClose)]
+      vec![ClientEvent::Error(CodecError::BadRequest(
+        "upstream.codec_error"
+      ))]
     );
 
     let mut c = Http1Client::default();
@@ -1125,5 +1144,77 @@ mod tests {
       events.last(),
       Some(&ClientEvent::Error(CodecError::PrematureClose))
     );
+  }
+
+  fn reusable_after(method: &str, response: &[u8], end_stream: bool) -> bool {
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", method)], true);
+    c.dispatch(response, end_stream);
+    drain_client(&mut c);
+    c.reusable()
+  }
+
+  #[test]
+  fn reusable() {
+    assert!(!Http1Client::default().reusable());
+    let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+    assert!(reusable_after("GET", ok, false));
+    assert!(!reusable_after("GET", ok, true));
+    assert!(!reusable_after("GET", &ok[.. ok.len() - 1], false));
+    assert!(!reusable_after(
+      "GET",
+      b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokX",
+      false
+    ));
+    assert!(!reusable_after(
+      "GET",
+      b"HTTP/1.1 200 OK\r\nConnection: Close\r\ncontent-length: 0\r\n\r\n",
+      false
+    ));
+    assert!(!reusable_after(
+      "GET",
+      b"HTTP/1.1 200 OK\r\n\r\nbody",
+      false
+    ));
+    assert!(reusable_after(
+      "GET",
+      b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+      false
+    ));
+    assert!(reusable_after(
+      "GET",
+      b"HTTP/1.1 204 No Content\r\n\r\n",
+      false
+    ));
+    assert!(reusable_after(
+      "HEAD",
+      b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n",
+      false
+    ));
+    assert!(!reusable_after(
+      "GET",
+      b"HTTP/1.0 200 OK\r\ncontent-length: 0\r\n\r\n",
+      false
+    ));
+    assert!(reusable_after(
+      "GET",
+      b"HTTP/1.0 200 OK\r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n",
+      false
+    ));
+    assert!(!reusable_after(
+      "GET",
+      b"HTTP/1.0 200 OK\r\nconnection: keep-alive\r\n\r\n",
+      false
+    ));
+    assert!(reusable_after(
+      "GET",
+      b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+      false
+    ));
+    assert!(!reusable_after(
+      "GET",
+      b"HTTP/1.1 100 Continue\r\n\r\n",
+      false
+    ));
   }
 }

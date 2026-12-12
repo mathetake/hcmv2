@@ -43,10 +43,15 @@ enum State {
   Done,
 }
 
+/// The details Envoy's HTTP/1 codec gives most malformed messages.
+const CODEC_ERROR: &str = "http1.codec_error";
+
 #[derive(Debug)]
 pub struct BodyDecoder {
   state: State,
   keep_trailers: bool,
+  /// A premature close found after body bytes that were handed over first.
+  error: Option<CodecError>,
 }
 
 impl BodyDecoder {
@@ -62,6 +67,7 @@ impl BodyDecoder {
     Some(Self {
       state,
       keep_trailers,
+      error: None,
     })
   }
 
@@ -70,8 +76,13 @@ impl BodyDecoder {
   }
 
   /// Decodes as much of `buf` as possible, removing consumed bytes. `eof` reports that the peer
-  /// closed its side, which ends an `UntilClose` body and truncates any other.
+  /// closed its side, which ends an `UntilClose` body and truncates any other. As in Envoy's codec,
+  /// a malformed body drops the bytes decoded with it, and a premature close returns them first and
+  /// the error from the next call.
   pub fn decode(&mut self, buf: &mut Vec<u8>, eof: bool) -> Result<Vec<BodyEvent>, CodecError> {
+    if let Some(e) = self.error.take() {
+      return Err(e);
+    }
     let mut data = Vec::new();
     let mut consumed = 0;
     let mut trailers = None;
@@ -108,7 +119,7 @@ impl BodyDecoder {
               *chunk = ChunkState::Data(size);
             },
             Ok(httparse::Status::Partial) => break,
-            Err(_) => return Err(CodecError::BadRequest("http1.invalid_chunk_size")),
+            Err(_) => return Err(CodecError::BadRequest(CODEC_ERROR)),
           },
           ChunkState::Data(remaining) => {
             if rest.is_empty() {
@@ -122,15 +133,17 @@ impl BodyDecoder {
               *chunk = ChunkState::DataEnd;
             }
           },
-          ChunkState::DataEnd => {
-            if rest.len() < 2 {
+          // Envoy skips anything before the line feed that ends a chunk, without
+          // `envoy.reloadable_features.strict_chunk_parsing`.
+          ChunkState::DataEnd => match rest.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+              consumed += i + 1;
+              *chunk = ChunkState::Size;
+            },
+            None => {
+              consumed += rest.len();
               break;
-            }
-            if &rest[.. 2] != b"\r\n" {
-              return Err(CodecError::BadRequest("http1.invalid_chunk_terminator"));
-            }
-            consumed += 2;
-            *chunk = ChunkState::Size;
+            },
           },
           ChunkState::Trailers => {
             let mut raw = [httparse::EMPTY_HEADER; MAX_TRAILERS];
@@ -147,7 +160,7 @@ impl BodyDecoder {
                 self.state = State::Done;
               },
               Ok(httparse::Status::Partial) => break,
-              Err(_) => return Err(CodecError::BadRequest("http1.invalid_trailers")),
+              Err(_) => return Err(CodecError::BadRequest(CODEC_ERROR)),
             }
           },
         },
@@ -156,7 +169,14 @@ impl BodyDecoder {
     buf.drain(.. consumed);
 
     if eof && !self.is_done() {
-      return Err(CodecError::PrematureClose);
+      if data.is_empty() {
+        return Err(CodecError::PrematureClose);
+      }
+      self.error = Some(CodecError::PrematureClose);
+      return Ok(vec![BodyEvent::Data {
+        data,
+        end_stream: false,
+      }]);
     }
 
     let mut events = Vec::new();
@@ -270,7 +290,10 @@ mod tests {
   fn premature_close_is_an_error() {
     let mut d = BodyDecoder::new(Framing::Length(5), false).unwrap();
     let mut buf = b"he".to_vec();
+    assert_eq!(d.decode(&mut buf, true), Ok(vec![data(b"he", false)]));
     assert_eq!(d.decode(&mut buf, true), Err(CodecError::PrematureClose));
+    let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    assert_eq!(d.decode(&mut vec![], true), Err(CodecError::PrematureClose));
   }
 
   #[test]
@@ -339,17 +362,32 @@ mod tests {
 
   #[test]
   fn chunked_errors() {
+    let error = Err(CodecError::BadRequest("http1.codec_error"));
     let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
     let mut buf = b"zz\r\n".to_vec();
-    assert!(d.decode(&mut buf, false).is_err());
+    assert_eq!(d.decode(&mut buf, false), error);
 
+    // The chunk decoded with the error is dropped.
     let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
-    let mut buf = b"1\r\nxYY".to_vec();
-    assert!(d.decode(&mut buf, false).is_err());
+    let mut buf = b"1\r\nx\r\nzz\r\n".to_vec();
+    assert_eq!(d.decode(&mut buf, false), error);
 
     let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
     let mut buf = b"0\r\nbad header\r\n\r\n".to_vec();
-    assert!(d.decode(&mut buf, false).is_err());
+    assert_eq!(d.decode(&mut buf, false), error);
+  }
+
+  #[test]
+  fn bytes_before_the_line_feed_after_a_chunk_are_skipped() {
+    let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    let mut buf = b"1\r\nxYY".to_vec();
+    assert_eq!(d.decode(&mut buf, false), Ok(vec![data(b"x", false)]));
+    assert!(buf.is_empty());
+    let mut buf = b"Z\n1\r\nyAB\r\r\n0\r\n\r\n".to_vec();
+    assert_eq!(
+      d.decode(&mut buf, false),
+      Ok(vec![data(b"y", false), data(b"", true)])
+    );
   }
 
   #[test]

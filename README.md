@@ -7,9 +7,9 @@ connections. It isn't tied to one HTTP version.
 
 ## Status
 
-Early. It speaks HTTP/1.1 only, parsed with `httparse`, and still sends requests upstream through
-the `tcp_proxy` filter that follows it in the filter chain. Making it terminal, opening upstream
-connections itself, needs a new Envoy ABI and comes next.
+Early. It speaks HTTP/1.1 only, parsed with `httparse`. It is the last filter of its filter chain
+and sends requests upstream over connections it takes from, and returns to, the cluster's TCP
+connection pool, through the network filter upstream ABI.
 [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) lists where it behaves differently from Envoy's HTTP
 connection manager.
 
@@ -26,6 +26,7 @@ does not act on yet are named in a warning when the configuration loads.
     "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter
     dynamic_module_config: {name: hcm_v2, load_globally: true}
     filter_name: hcm_v2
+    terminal_filter: true
     filter_config:
       "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
       stat_prefix: ingress
@@ -45,13 +46,6 @@ does not act on yet are named in a warning when the configuration loads.
       - name: envoy.filters.http.router
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
-# Until HCM v2 is terminal.
-- name: envoy.filters.network.tcp_proxy
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-    stat_prefix: hcm_v2
-    cluster: backend
-    max_early_data_bytes: 65536
 ```
 
 ## HTTP filters
@@ -77,8 +71,8 @@ module, or be loaded with `load_globally: true`.
 ## Building and testing
 
 The workspace needs a nightly toolchain for `rustfmt`. HCM v2 depends on the Rust SDK of an Envoy
-commit that has the `network_filter_set_delayed_close_timeout` callback; `-Zgit=shallow-deps`
-avoids cloning Envoy's history.
+commit that has the `network_filter_set_delayed_close_timeout` callback and the network filter
+upstream ABI; `-Zgit=shallow-deps` avoids cloning Envoy's history.
 
 ```sh
 cargo -Zgit=shallow-deps build --workspace
@@ -89,7 +83,7 @@ cargo fmt --all --check
 
 `testing/compat` runs Envoy with one listener on its HTTP connection manager and one on HCM v2,
 sends the same bytes to both and compares what the client, the backend and the
-`testing/filters/recorder` filter saw. It needs an Envoy binary with the same callback:
+`testing/filters/recorder` filter saw. It needs an Envoy binary with the same ABI:
 
 ```sh
 cargo build --workspace

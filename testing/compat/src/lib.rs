@@ -18,6 +18,13 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `/chunked`: 200 with a chunked body.
 /// - `/until-close`: 200 with a body delimited by closing the connection.
 /// - `/no-content`: 204.
+/// - `/reset`: closes the connection without a response.
+/// - `/garbage`: a malformed response, then closes.
+/// - `/truncated`: half of a response body, then closes.
+/// - `/partial-head`: part of a response head, then closes.
+/// - `/bad-chunk`: a response with a malformed chunk, then closes.
+/// - `/close`: 200 with `connection: close`, then closes.
+/// - `/extra`: 200 followed by bytes that are not a response.
 /// - anything else: 200 with `x-backend: 1` and body `ok`.
 pub struct Backend {
   pub port: u16,
@@ -68,6 +75,29 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         return;
       },
       "/no-content" => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+      "/reset" => return,
+      "/garbage" => {
+        let _ = conn.write_all(b"garbage\r\n\r\n");
+        return;
+      },
+      "/truncated" => {
+        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab");
+        return;
+      },
+      "/partial-head" => {
+        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n");
+        return;
+      },
+      "/bad-chunk" => {
+        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nokzz");
+        return;
+      },
+      "/close" => {
+        let _ =
+          conn.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok");
+        return;
+      },
+      "/extra" => b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokjunk".to_vec(),
       _ => b"HTTP/1.1 200 OK\r\nx-backend: 1\r\ncontent-length: 2\r\n\r\nok".to_vec(),
     };
     let response = if head {
@@ -364,14 +394,9 @@ static_resources:
           "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter
           dynamic_module_config: {{name: hcm_v2, load_globally: {load_globally}}}
           filter_name: hcm_v2
+          terminal_filter: true
           filter_config:
 {v2_hcm}
-      - name: envoy.filters.network.tcp_proxy
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-          stat_prefix: v2
-          cluster: backend
-          max_early_data_bytes: 1048576
   clusters:
   - name: backend
     type: STATIC

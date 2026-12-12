@@ -39,6 +39,10 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
   }
 }
 
+fn get(path: &str) -> Step {
+  Step::new(format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes())
+}
+
 fn cases() -> Vec<(&'static str, Vec<Step>)> {
   vec![
     (
@@ -138,6 +142,37 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
           chunked\r\n\r\n0\r\n\r\n",
       )],
     ),
+    (
+      "request_stray_bytes_after_chunk",
+      vec![Step::new(
+        b"POST /echo HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nxzz",
+      )
+      .responses(0)],
+    ),
+    (
+      "request_bad_chunk_after_body",
+      vec![
+        Step::new(
+          b"POST /echo HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n",
+        )
+        .responses(0),
+        Step::new(b"zz\r\n"),
+      ],
+    ),
+    ("upstream_reset", vec![get("/reset"), get("/")]),
+    (
+      "upstream_malformed_response",
+      vec![get("/garbage"), get("/")],
+    ),
+    ("upstream_truncated_response", vec![get("/truncated")]),
+    (
+      "upstream_partial_head",
+      vec![get("/partial-head"), get("/")],
+    ),
+    ("upstream_bad_chunk", vec![get("/bad-chunk")]),
+    ("upstream_connection_close", vec![get("/close"), get("/")]),
+    ("upstream_until_close", vec![get("/until-close"), get("/")]),
+    ("upstream_extra_bytes", vec![get("/extra"), get("/")]),
     (
       "unsupported_transfer_encoding",
       vec![Step::new(
