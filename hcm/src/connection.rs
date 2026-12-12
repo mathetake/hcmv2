@@ -36,6 +36,7 @@ use crate::router::{
   RouterSettings,
   Routes,
   Selected,
+  StatNames,
   StreamDuration,
   Timeouts,
 };
@@ -49,7 +50,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 mod callout;
+mod router_stats;
 mod shadow;
+
+pub use router_stats::{ClusterStat, HostStat, RouteStat, RouterStat};
 
 /// Time and identifiers, injectable for tests.
 pub trait Environment: Send + Sync {
@@ -234,6 +238,8 @@ pub enum Action {
   /// Fail the active health check of the upstream connection's host at once, as the router does
   /// for a response with `x-envoy-immediate-health-check-fail`.
   HostUnhealthy(UpstreamId),
+  /// Charge the router's stats that Envoy keeps.
+  RouterStat(RouterStat),
 }
 
 /// The results the router reports to outlier detection, `Upstream::Outlier::Result`.
@@ -362,6 +368,9 @@ struct ActiveStream {
   upstream_try: Option<UpstreamId>,
   /// The last retry picked a cluster of another name.
   cluster_changed: bool,
+  /// The cluster that the last retry's refresh left, which the router keeps if the new one is
+  /// missing.
+  refreshed_from: Option<String>,
   /// The `set-cookie` values of the cookies the hash policy generated, `downstream_set_cookies_`.
   set_cookies: Vec<Vec<u8>>,
   timeouts: Timeouts,
@@ -398,6 +407,13 @@ struct ActiveStream {
   informational: bool,
   /// The tries whose timeouts outlier detection has, `outlierDetectionTimeoutRecorded`.
   outlier_timeouts: Vec<UpstreamId>,
+  /// The names of the router's stats of the forwarded request.
+  stat_names: Arc<StatNames>,
+  /// The forwarded response says its host is a canary, `upstreamCanary`.
+  canary: bool,
+  /// The host's success waits for the `grpc-status` of the response trailers,
+  /// `grpcRqSuccessDeferred`.
+  grpc_deferred: bool,
 }
 
 pub struct Connection {
@@ -709,6 +725,7 @@ impl Connection {
     } else if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       self.begin_try(id);
       self.outlier(id, OutlierResult::ConnectSuccess, 0);
+      self.charge_route(RouteStat::Total);
       if let Upstream::Connecting {
         mut buffered,
         asked,
@@ -816,6 +833,7 @@ impl Connection {
     }
     self.upstream = Upstream::None;
     self.client = Http1Client::default();
+    let missing = failure == UpstreamFailure::ClusterNotFound;
     let mut failure = failure;
     if let Some(s) = self.stream.as_mut() {
       let (retry, cluster_changed) = (s.is_retry(), s.cluster_changed);
@@ -825,7 +843,7 @@ impl Connection {
       }
       // A retry's cluster may be gone; the stream keeps the info of the cluster it had, unless the
       // retry picked another.
-      if matches!(failure, UpstreamFailure::ClusterNotFound) && retry {
+      if missing && retry {
         failure = UpstreamFailure::NoHealthyUpstream;
         info.cluster_not_found |= cluster_changed;
       }
@@ -838,9 +856,21 @@ impl Connection {
       UpstreamFailure::Timeout => Some(ResetReason::ConnectionTimeout),
     };
     if let Some(reason) = reason {
-      if self.retry_on_reset(reason, false) || self.others_pending() {
+      if self.retry_on_reset(reason, false) {
         return;
       }
+      self.charge_abort(has_host.then_some(id), 503);
+      if self.others_pending() {
+        return;
+      }
+    } else if failure == UpstreamFailure::NoHealthyUpstream {
+      // `doRetry` keeps the cluster it had when the refreshed one is missing.
+      let kept = self
+        .stream
+        .as_mut()
+        .and_then(|s| s.refreshed_from.take())
+        .filter(|_| missing);
+      self.charge_code_in(kept, None, 503, false);
     }
     self.stop_router_timers();
     if let Some(stream) = self.stream.as_mut() {
@@ -989,6 +1019,8 @@ impl Connection {
       }
       let try_id = self.stream.as_ref().and_then(|s| s.upstream_try);
       match (&event, try_id) {
+        // The upstream codec's local reply for a failed handshake says nothing of the host.
+        (ClientEvent::Headers { .. }, _) if handshake_failed => {},
         (ClientEvent::Headers { headers, .. }, Some(id)) => {
           let grpc = self
             .stream
@@ -1008,24 +1040,62 @@ impl Connection {
           let retry = self.retry_on_headers(headers, *end_stream);
           if retry == HeadersRetry::Retried
             || (!handshake_failed && self.internal_redirect(headers, *end_stream))
-            || (retry == HeadersRetry::CouldNot && self.drop_try_for_others())
           {
             break;
           }
+          if retry == HeadersRetry::CouldNot && self.others_pending() {
+            if let Some(id) = try_id {
+              self.charge_host(id, HostStat::Error);
+            }
+            self.drop_try_for_others();
+            break;
+          }
           self.reset_other_tries();
+          if !handshake_failed {
+            self.charge_response_headers(try_id, headers, *end_stream);
+          }
         },
-        ClientEvent::Error(e) if !self.response_started() => {
+        ClientEvent::Error(e) => {
           let reason = if *e == CodecError::PrematureClose {
             ResetReason::ConnectionTermination
           } else {
             ResetReason::ProtocolError
           };
-          if self.retry_on_reset(reason, false) || self.drop_try_for_others() {
+          let started = self.response_started();
+          if !started && self.retry_on_reset(reason, false) {
+            break;
+          }
+          let status = if reason == ResetReason::ProtocolError {
+            502
+          } else {
+            503
+          };
+          self.charge_abort(try_id, status);
+          if !started && self.drop_try_for_others() {
             break;
           }
         },
+        // `CodecBridge::decode1xxHeaders` gives the router only the first.
+        ClientEvent::Informational(headers)
+          if !self.stream.as_ref().is_some_and(|s| s.informational) =>
+        {
+          let canary = headers.get(b"x-envoy-upstream-canary") == Some(&b"true"[..]);
+          self.charge_code(try_id, status_code(headers).unwrap_or_default(), canary);
+        },
+        ClientEvent::Trailers(trailers) => self.charge_trailers(try_id, trailers),
         _ => {},
       }
+      let response_ends = matches!(
+        event,
+        ClientEvent::Headers {
+          end_stream: true,
+          ..
+        } | ClientEvent::Data {
+          end_stream: true,
+          ..
+        } | ClientEvent::Trailers(_)
+      );
+
       let Some(stream) = self.stream.as_mut() else {
         break;
       };
@@ -1142,6 +1212,9 @@ impl Connection {
           stream.chain.poll()
         },
       };
+      if response_ends && !handshake_failed {
+        self.charge_response_time(try_id);
+      }
       if self
         .stream
         .as_ref()
@@ -1611,6 +1684,7 @@ impl Connection {
       forwarded: None,
       upstream_try: None,
       cluster_changed: false,
+      refreshed_from: None,
       set_cookies: Vec::new(),
       timeouts: Timeouts::default(),
       retry: None,
@@ -1630,6 +1704,9 @@ impl Connection {
       tunnel_half_closed: false,
       informational: false,
       outlier_timeouts: Vec::new(),
+      stat_names: Arc::default(),
+      canary: false,
+      grpc_deferred: false,
     }
   }
 
@@ -2027,6 +2104,7 @@ impl Connection {
               timeouts,
               retry,
               buffer_limit,
+              stat_names,
             } => {
               if let (Some(port), Some(h)) = (
                 stream.original_connect_port,
@@ -2038,6 +2116,7 @@ impl Connection {
                 .as_ref()
                 .is_some_and(|s| stream.routes.internal_redirect_policy(s).is_some());
               stream.forwarded = selected.map(|s| (s, cluster));
+              stream.stat_names = stat_names;
               stream.chain.state_mut().info.attempt_count = Some(stream.attempt);
               stream.timeouts = timeouts;
               stream.kept_body =
@@ -2110,6 +2189,12 @@ impl Connection {
               // The router gives up on retries rather than buffer more.
               stream.kept_body = None;
               stream.retry = None;
+              if let Some((_, cluster)) = &stream.forwarded {
+                self.actions.push(Action::RouterStat(RouterStat::Cluster {
+                  cluster: cluster.clone(),
+                  stat: ClusterStat::RetryOrShadowAbandoned,
+                }));
+              }
               if retry_pending {
                 self.retry_buffer_overflow();
                 continue;
@@ -2370,6 +2455,7 @@ impl Connection {
         match timer {
           Timer::Route => {
             self.outlier_timeout_of_awaiting_tries();
+            self.charge_route_timeout(self.timeout_status());
             self.on_upstream_timeout("response_timeout");
           },
           Timer::PerTry(id) if self.upstream.id() == Some(id) => {
@@ -2377,12 +2463,15 @@ impl Connection {
             // started, it runs on up to the route timeout.
             self.disarm(Timer::PerTryIdle(id));
             if !self.response_started() {
-              self.on_per_try_timeout("upstream_per_try_timeout");
+              self.on_per_try_timeout("upstream_per_try_timeout", ClusterStat::PerTryTimeout);
             }
           },
           Timer::PerTryIdle(id) if self.upstream.id() == Some(id) => {
             self.disarm(Timer::PerTry(id));
-            self.on_per_try_timeout("upstream_per_try_idle_timeout");
+            self.on_per_try_timeout(
+              "upstream_per_try_idle_timeout",
+              ClusterStat::PerTryIdleTimeout,
+            );
           },
           Timer::PerTry(_) | Timer::PerTryIdle(_) => {},
           Timer::Retry => self.do_retry(),
@@ -2741,8 +2830,13 @@ impl Connection {
   /// request and replies 504, or resets the stream if the response started.
   /// `onPerTryTimeoutCommon`: unless the router would hedge, the try ends and is retried, or the
   /// request fails as on a route timeout.
-  fn on_per_try_timeout(&mut self, details: &str) {
-    if let Upstream::Ready { id } = self.upstream {
+  /// `onPerTryTimeoutCommon`: `stat` counts the timeout unless the try is kept for hedging.
+  fn on_per_try_timeout(&mut self, details: &str, stat: ClusterStat) {
+    let id = match self.upstream {
+      Upstream::Ready { id } => Some(id),
+      _ => None,
+    };
+    if let Some(id) = id {
       self.outlier_timeout(id);
     }
     if self
@@ -2753,9 +2847,27 @@ impl Connection {
       self.hedge();
       return;
     }
+    self.charge_cluster(stat);
+    if let Some(id) = id {
+      self.charge_host(id, HostStat::Timeout);
+    }
     self.finish_upstream(false);
     if !self.retry_on_reset(ResetReason::LocalReset, true) {
+      self.charge_abort(id, self.timeout_status());
       self.on_upstream_timeout(details);
+    }
+  }
+
+  /// The router's `timeout_response_code_`.
+  fn timeout_status(&self) -> u32 {
+    if self
+      .stream
+      .as_ref()
+      .is_some_and(|s| s.timeouts.alt_response)
+    {
+      204
+    } else {
+      504
     }
   }
 
@@ -2850,7 +2962,12 @@ impl Connection {
     let Some(retry) = stream.retry.as_mut() else {
       return;
     };
-    match retry.should_retry(true, random) {
+    let status = retry.should_retry(true, random);
+    self.charge_no_retry(&status);
+    let Some(stream) = self.stream.as_mut() else {
+      return;
+    };
+    match status {
       RetryStatus::Yes { backoff_ms } => {
         let hedge = Hedge {
           upstream: std::mem::replace(&mut self.upstream, Upstream::None),
@@ -2866,7 +2983,7 @@ impl Connection {
         let info = &mut stream.chain.state_mut().info;
         info.set_flag(ResponseFlag::UpstreamRetryLimitExceeded);
       },
-      RetryStatus::No => {},
+      RetryStatus::No | RetryStatus::NoRuntime => {},
     }
   }
 
@@ -2957,6 +3074,7 @@ impl Connection {
 
   /// `onStreamMaxDurationReached`: the try ends, and the router retries or replies.
   fn on_upstream_max_duration(&mut self) {
+    self.charge_cluster(ClusterStat::MaxDurationReached);
     self.finish_upstream(false);
     if self.retry_on_reset(ResetReason::LocalReset, false) {
       return;
@@ -3121,16 +3239,23 @@ impl Connection {
       };
     }
     let now_secs = || env.now_millis() / 1000;
-    let backoff_ms = match retry.should_retry_headers(headers, now_secs, random) {
+    let status = retry.should_retry_headers(headers, now_secs, random);
+    self.charge_no_retry(&status);
+    let Some(stream) = self.stream.as_mut() else {
+      return HeadersRetry::No;
+    };
+    let backoff_ms = match status {
       RetryStatus::Yes { backoff_ms } => backoff_ms,
       RetryStatus::LimitExceeded => {
         let info = &mut stream.chain.state_mut().info;
         info.set_flag(ResponseFlag::UpstreamRetryLimitExceeded);
         return HeadersRetry::CouldNot;
       },
-      RetryStatus::No => return HeadersRetry::No,
+      RetryStatus::No | RetryStatus::NoRuntime => return HeadersRetry::No,
     };
+    let try_id = stream.upstream_try;
     let reusable = end_stream && stream.request_sent && self.client.reusable();
+    self.charge_retried(try_id, status_code(headers).unwrap_or_default());
     self.finish_upstream(reusable);
     self.schedule_retry(backoff_ms, false);
     HeadersRetry::Retried
@@ -3153,22 +3278,21 @@ impl Connection {
       .get(b":status")
       .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u32>().ok())
       .unwrap_or(0);
-    // The request must be whole and kept, as redirects are not supported for streaming requests.
-    if !policy.redirects(status)
-      || stream.chain.response_started()
-      || !stream.request_sent
-      || stream.kept_body.is_none()
-    {
+    if !policy.redirects(status) {
       return false;
+    }
+    // The request must be whole and kept, as redirects are not supported for streaming requests.
+    if stream.chain.response_started() || !stream.request_sent || stream.kept_body.is_none() {
+      return self.redirect_failed();
     }
     let Some(location) = response
       .get(b"location")
       .filter(|l| request_line::url_is_valid(l, false))
     else {
-      return false;
+      return self.redirect_failed();
     };
     let Some(url) = request_line::parse_absolute_url(location) else {
-      return false;
+      return self.redirect_failed();
     };
     let Some(request) = stream
       .chain
@@ -3177,7 +3301,7 @@ impl Connection {
       .as_ref()
       .filter(|h| h.contains(b":path"))
     else {
-      return false;
+      return self.redirect_failed();
     };
     let scheme_is_http = request
       .get(b":scheme")
@@ -3187,7 +3311,7 @@ impl Connection {
     if (!policy.allow_cross_scheme_redirect && scheme_is_http != target_is_http)
       || self.redirects.count >= policy.max_internal_redirects
     {
-      return false;
+      return self.redirect_failed();
     }
     let original_url = [
       if scheme_is_http {
@@ -3222,7 +3346,7 @@ impl Connection {
       .as_mut()
       .and_then(|s| s.chain.state_mut().reroute(&headers))
     else {
-      return false;
+      return self.redirect_failed();
     };
     if !policy.accepts(
       &mut self.redirects,
@@ -3231,7 +3355,7 @@ impl Connection {
       !scheme_is_http,
       !target_is_http,
     ) {
-      return false;
+      return self.redirect_failed();
     }
     if status == 303 && !matches!(headers.get(b":method"), Some(b"GET" | b"HEAD")) {
       headers.set_in_place(b":method", b"GET");
@@ -3241,9 +3365,16 @@ impl Connection {
     self.redirects.count += 1;
     headers.set_in_place(b"x-envoy-original-url", &original_url);
     let reusable = end_stream && self.client.reusable();
+    self.charge_cluster(ClusterStat::InternalRedirectSucceeded);
     self.finish_upstream(reusable);
     self.recreate_stream(headers, body, Some(response.clone()));
     true
+  }
+
+  /// `setupRedirect` could not follow the redirect, which the router then forwards.
+  fn redirect_failed(&mut self) -> bool {
+    self.charge_cluster(ClusterStat::InternalRedirectFailed);
+    false
   }
 
   /// A filter's `recreateStream`: the stream starts over with the request's headers and the
@@ -3334,14 +3465,19 @@ impl Connection {
       return false;
     };
     let would_retry = retry.would_retry_reset(reason, started);
-    let backoff_ms = match retry.should_retry(would_retry, random) {
+    let status = retry.should_retry(would_retry, random);
+    self.charge_no_retry(&status);
+    let Some(stream) = self.stream.as_mut() else {
+      return false;
+    };
+    let backoff_ms = match status {
       RetryStatus::Yes { backoff_ms } => backoff_ms,
       RetryStatus::LimitExceeded => {
         let info = &mut stream.chain.state_mut().info;
         info.set_flag(ResponseFlag::UpstreamRetryLimitExceeded);
         return false;
       },
-      RetryStatus::No => return false,
+      RetryStatus::No | RetryStatus::NoRuntime => return false,
     };
     self.finish_upstream(false);
     self.schedule_retry(backoff_ms, timeout_retry);
@@ -3389,9 +3525,18 @@ impl Connection {
       }
       let refreshed = selected.cluster().unwrap_or_default().to_string();
       stream.cluster_changed = refreshed != cluster;
+      stream.refreshed_from = Some(cluster.clone());
       state.route.selected = Some(selected.clone());
       stream.forwarded = Some((selected.clone(), refreshed));
     }
+    let ratelimited = stream
+      .retry
+      .as_ref()
+      .is_some_and(|r| r.backoff_ratelimited());
+    self.charge_do_retry(ratelimited);
+    let Some(stream) = self.stream.as_mut() else {
+      return;
+    };
     let elapsed = stream
       .request_complete_ms
       .map_or(0, |t| now.saturating_sub(t));
@@ -4491,7 +4636,8 @@ mod tests {
         Action::SetTimer { .. }
         | Action::CancelTimer(_)
         | Action::Outlier { .. }
-        | Action::HostUnhealthy(_) => String::new(),
+        | Action::HostUnhealthy(_)
+        | Action::RouterStat(_) => String::new(),
       })
       .filter(|s| !s.is_empty())
       .collect()
@@ -11322,6 +11468,852 @@ mod tests {
         c.on_upstream_data(1, OK, false);
         assert_eq!(!lines(&sink).is_empty(), logged_ok, "{flags:?}");
       }
+    }
+  }
+
+  mod router_stats {
+    use super::*;
+
+    /// What the actions charge of the router's stats that Envoy keeps.
+    fn charged(actions: &[Action]) -> Vec<String> {
+      actions
+        .iter()
+        .filter_map(|a| match a {
+          Action::RouterStat(s) => Some(s),
+          _ => None,
+        })
+        .map(|s| match s {
+          RouterStat::Code {
+            cluster,
+            id,
+            status,
+            canary,
+            ..
+          } => format!(
+            "{cluster}:{status}{}{}",
+            id.map_or(String::new(), |id| format!("@{id}")),
+            if *canary { "+canary" } else { "" }
+          ),
+          RouterStat::RetriedCode {
+            cluster,
+            status,
+            exclude,
+          } => format!(
+            "{cluster}:retry.{status}{}",
+            if *exclude { "!" } else { "" }
+          ),
+          RouterStat::Time { cluster, id, .. } => format!(
+            "{cluster}:time{}",
+            id.map_or(String::new(), |id| format!("@{id}"))
+          ),
+          RouterStat::Cluster { cluster, stat } => format!("{cluster}:{stat:?}"),
+          RouterStat::Route { names, stat } => format!(
+            "{}|{}|{}:{stat:?}",
+            names.virtual_host, names.virtual_cluster, names.route
+          ),
+          RouterStat::Host { id, stat } => format!("host{id}:{stat:?}"),
+        })
+        .collect()
+    }
+
+    fn with_stat_prefix(
+      mut rc: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+    ) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+      rc.virtual_hosts[0].name = "vh".to_string();
+      rc.virtual_hosts[0].routes[0].stat_prefix = "rt".to_string();
+      rc
+    }
+
+    #[test]
+    fn a_forwarded_response_charges_its_code_host_and_time() {
+      let (mut c, _) =
+        connection_with_routes(Behavior::Pass, with_stat_prefix(route_to("backend")));
+      let mut got = charged(&c.on_downstream_data(GET, false));
+      got.extend(charged(&c.on_upstream_ready(1)));
+      got.extend(charged(&c.on_upstream_data(1, OK, false)));
+      assert_eq!(
+        got,
+        [
+          "vh||rt:Total",
+          "backend:200@1",
+          "host1:Success",
+          "backend:time@1"
+        ]
+      );
+
+      let (mut c, _) = connection(Behavior::Pass);
+      send(&mut c, GET, 1);
+      let got = charged(&c.on_upstream_data(
+        1,
+        b"HTTP/1.1 503 Service Unavailable\r\nx-envoy-upstream-canary: true\r\n\
+          content-length: 0\r\n\r\n",
+        false,
+      ));
+      assert_eq!(
+        got,
+        ["backend:503@1+canary", "host1:Error", "backend:time@1"],
+        "no route stats without a virtual cluster or a stat prefix"
+      );
+    }
+
+    #[test]
+    fn the_time_needs_the_whole_request_and_response() {
+      let (mut c, _) = connection(Behavior::Pass);
+      send(
+        &mut c,
+        b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nab",
+        1,
+      );
+      let got =
+        charged(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nx", false));
+      assert_eq!(got, ["backend:200@1", "host1:Success"]);
+      assert!(charged(&c.on_upstream_data(1, b"y", false)).is_empty());
+      let (mut c, _) = connection(Behavior::Pass);
+      send(&mut c, GET, 1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nx", false);
+      let a = c.on_upstream_data(1, b"y", false);
+      let time = a.iter().find_map(|a| match a {
+        Action::RouterStat(RouterStat::Time { ms, .. }) => Some(*ms),
+        _ => None,
+      });
+      assert!(time.is_some_and(|ms| ms > 0), "{a:?}");
+    }
+
+    #[test]
+    fn retries_charge_the_retried_code_and_the_retry_stats() {
+      let (mut c, _) = connection_with_routes(
+        Behavior::Pass,
+        with_stat_prefix(retry_routes("5xx", |_| {})),
+      );
+      send(&mut c, GET, 1);
+      assert_eq!(
+        charged(&c.on_upstream_data(1, UNAVAILABLE, false)),
+        ["host1:Error", "backend:retry.503"]
+      );
+      assert_eq!(
+        charged(&c.on_timer(2)),
+        [
+          "backend:Retry",
+          "vh||rt:Retry",
+          "backend:RetryBackoffExponential"
+        ]
+      );
+      assert_eq!(charged(&c.on_upstream_ready(2)), ["vh||rt:Total"]);
+      assert_eq!(
+        charged(&c.on_upstream_data(2, OK, false)),
+        [
+          "backend:RetrySuccess",
+          "vh||rt:RetrySuccess",
+          "backend:200@2",
+          "host2:Success",
+          "backend:time@2"
+        ]
+      );
+    }
+
+    #[test]
+    fn a_retry_after_a_reset_header_backs_off_as_ratelimited() {
+      use envoy_types::pb::envoy::config::route::v3::retry_policy::{
+        RateLimitedRetryBackOff,
+        ResetHeader,
+      };
+      let (mut c, _) = connection_with_routes(
+        Behavior::Pass,
+        retry_routes("5xx", |p| {
+          p.rate_limited_retry_back_off = Some(crate::with(|r: &mut RateLimitedRetryBackOff| {
+            r.reset_headers = vec![crate::with(|h: &mut ResetHeader| {
+              h.name = "retry-after".to_string()
+            })];
+          }));
+        }),
+      );
+      send(&mut c, GET, 1);
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 2\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      assert_eq!(
+        charged(&c.on_timer(2)),
+        ["backend:Retry", "backend:RetryBackoffRatelimited"]
+      );
+    }
+
+    #[test]
+    fn retries_that_run_out_charge_the_limit() {
+      let (mut c, _) = connection_with_routes(
+        Behavior::Pass,
+        retry_routes("5xx", |p| {
+          p.num_retries = Some(crate::with(
+            |n: &mut envoy_types::pb::google::protobuf::UInt32Value| n.value = 1,
+          ));
+        }),
+      );
+      send(&mut c, GET, 1);
+      c.on_upstream_data(1, UNAVAILABLE, false);
+      c.on_timer(2);
+      c.on_upstream_ready(2);
+      assert_eq!(
+        charged(&c.on_upstream_data(2, UNAVAILABLE, false)),
+        [
+          "backend:RetryLimitExceeded",
+          "backend:503@2",
+          "host2:Error",
+          "backend:time@2"
+        ]
+      );
+    }
+
+    #[test]
+    fn upstream_failures_charge_the_router_s_reply() {
+      for (failure, expected) in [
+        (
+          UpstreamFailure::RemoteConnectionFailure,
+          &["backend:503@1", "host1:Error"][..],
+        ),
+        (UpstreamFailure::Overflow, &["backend:503@1", "host1:Error"]),
+        (UpstreamFailure::NoHealthyUpstream, &["backend:503"]),
+        (UpstreamFailure::ClusterNotFound, &[]),
+      ] {
+        let (mut c, _) = connection(Behavior::Pass);
+        c.on_downstream_data(GET, false);
+        let got = charged(&c.on_upstream_failure(1, failure, ""));
+        assert_eq!(got, expected, "{failure:?}");
+      }
+      let (mut c, _) = connection(Behavior::Pass);
+      send(&mut c, GET, 1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      assert!(
+        charged(&c.on_upstream_close(1)).is_empty(),
+        "the response started"
+      );
+      let (mut c, _) = connection(Behavior::Pass);
+      send(&mut c, GET, 1);
+      assert_eq!(
+        charged(&c.on_upstream_data(1, b"bogus\r\n\r\n", false)),
+        ["backend:502@1", "host1:Error"]
+      );
+      let (mut c, _) = connection(Behavior::Pass);
+      send(&mut c, GET, 1);
+      assert_eq!(
+        charged(&c.on_upstream_close(1)),
+        ["backend:503@1", "host1:Error"]
+      );
+    }
+
+    #[test]
+    fn timeouts_charge_the_cluster_host_and_reply() {
+      let (mut c, _) =
+        connection_with_routes(Behavior::Pass, with_stat_prefix(route_to("backend")));
+      send(&mut c, GET, 1);
+      assert_eq!(
+        charged(&c.on_timer(1)),
+        [
+          "backend:Timeout",
+          "vh||rt:Timeout",
+          "host1:Timeout",
+          "backend:504@1",
+          "host1:Error"
+        ]
+      );
+
+      let (mut c, _) = connection(Behavior::Pass);
+      c.on_downstream_data(GET, false);
+      assert_eq!(
+        charged(&c.on_timer(1)),
+        ["backend:Timeout", "backend:504"],
+        "a try without a connection has no host"
+      );
+
+      let (mut c, _) = connection(Behavior::Pass);
+      send(&mut c, GET, 1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab", false);
+      assert_eq!(
+        charged(&c.on_timer(1)),
+        ["backend:Timeout", "host1:Timeout"],
+        "the response started"
+      );
+
+      let mut settings = test_settings();
+      settings.headers.internal_addresses = Some(Default::default());
+      let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+      c.on_downstream_data(
+        b"GET / HTTP/1.1\r\nhost: h\r\nx-forwarded-for: 10.0.0.1\r\n\
+          x-envoy-upstream-rq-timeout-alt-response: 1\r\n\r\n",
+        false,
+      );
+      c.on_upstream_ready(1);
+      assert_eq!(
+        charged(&c.on_timer(1)),
+        [
+          "backend:Timeout",
+          "host1:Timeout",
+          "backend:204@1",
+          "host1:Error"
+        ]
+      );
+
+      let (mut c, _) = connection_with_routes(Behavior::Pass, per_try(100));
+      send(&mut c, GET, 1);
+      assert_eq!(
+        charged(&c.on_timer(2)),
+        [
+          "backend:PerTryTimeout",
+          "host1:Timeout",
+          "backend:504@1",
+          "host1:Error"
+        ]
+      );
+    }
+
+    #[test]
+    fn a_hedged_per_try_timeout_charges_no_timeout() {
+      let (mut c, _) = connection_with_routes(Behavior::Pass, hedged(|_| {}));
+      send(&mut c, GET, 1);
+      assert!(charged(&c.on_timer(2)).is_empty());
+      assert_eq!(
+        charged(&c.on_timer(3)),
+        ["backend:Retry", "backend:RetryBackoffExponential"]
+      );
+    }
+
+    #[test]
+    fn grpc_responses_charge_the_host_by_their_grpc_status() {
+      const GRPC: &[u8] =
+        b"POST / HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\ncontent-length: 0\r\n\r\n";
+      let host = |actions: &[Action]| {
+        charged(actions)
+          .into_iter()
+          .filter(|s| s.starts_with("host"))
+          .collect::<Vec<_>>()
+      };
+      for (response, expected) in [
+        (
+          &b"HTTP/1.1 200 OK\r\ngrpc-status: 0\r\ncontent-length: 0\r\n\r\n"[..],
+          "host1:Success",
+        ),
+        (
+          b"HTTP/1.1 200 OK\r\ngrpc-status: 14\r\ncontent-length: 0\r\n\r\n",
+          "host1:Error",
+        ),
+        (
+          b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+          "host1:Error",
+        ),
+      ] {
+        let (mut c, _) = connection(Behavior::Pass);
+        send(&mut c, GRPC, 1);
+        assert_eq!(host(&c.on_upstream_data(1, response, false)), [expected]);
+      }
+      const STREAMED: &[u8] = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+      for (trailers, expected) in [
+        (&b"0\r\ngrpc-status: 0\r\n\r\n"[..], "host1:Success"),
+        (b"0\r\ngrpc-status: 2\r\n\r\n", "host1:Error"),
+      ] {
+        let (mut c, _) = connection(Behavior::Pass);
+        send(&mut c, GRPC, 1);
+        c.client.set_enable_trailers(true);
+        assert!(host(&c.on_upstream_data(1, STREAMED, false)).is_empty());
+        assert_eq!(host(&c.on_upstream_data(1, trailers, false)), [expected]);
+      }
+      let (mut c, _) = connection(Behavior::Pass);
+      send(&mut c, GRPC, 1);
+      c.on_upstream_data(1, STREAMED, false);
+      assert!(
+        host(&c.on_upstream_data(1, b"0\r\ngrpc-status: 0\r\n\r\n", false)).is_empty(),
+        "dropped trailers decide nothing"
+      );
+      let (mut c, _) =
+        connection_with_settings(Behavior::Pass, route_to("backend"), stats_settings());
+      send(&mut c, GRPC, 1);
+      c.on_upstream_data(1, STREAMED, false);
+      let mut got = Vec::new();
+      let stats = stats_of(&mut c, |c| got = host(&c.on_upstream_close(1)));
+      assert_eq!(got, ["host1:Error"]);
+      assert_eq!(
+        stats.get("rq_reset_after_downstream_response_started"),
+        Some(&1)
+      );
+      let (mut c, _) =
+        connection_with_settings(Behavior::Pass, route_to("backend"), stats_settings());
+      send(&mut c, GET, 1);
+      c.on_upstream_data(1, STREAMED, false);
+      let stats = stats_of(&mut c, |c| {
+        c.on_upstream_close(1);
+      });
+      assert_eq!(
+        stats.get("rq_reset_after_downstream_response_started"),
+        None
+      );
+    }
+
+    #[test]
+    fn without_dynamic_stats_no_codes_or_times_are_charged() {
+      let mut settings = test_settings();
+      settings.router.dynamic_stats_disabled = true;
+      let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+      send(&mut c, GET, 1);
+      assert_eq!(
+        charged(&c.on_upstream_data(1, OK, false)),
+        ["host1:Success"]
+      );
+      let mut settings = test_settings();
+      settings.router.dynamic_stats_disabled = true;
+      let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+      send(&mut c, GET, 1);
+      assert_eq!(
+        charged(&c.on_timer(1)),
+        ["backend:Timeout", "host1:Timeout"]
+      );
+    }
+
+    #[test]
+    fn informational_responses_charge_their_code() {
+      let mut c = proxying_100_continue(route_to("backend"));
+      send(&mut c, GET, 1);
+      assert_eq!(
+        charged(&c.on_upstream_data(
+          1,
+          b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 102 Processing\r\n\r\n",
+          false
+        )),
+        ["backend:103@1"],
+        "the upstream codec gives the router only the first"
+      );
+      let (mut c, _) = connection(Behavior::Pass);
+      send(&mut c, GET, 1);
+      c.on_upstream_data(1, b"HTTP/1.1 100 Continue\r\n\r\n", false);
+      assert_eq!(
+        charged(&c.on_upstream_close(1)),
+        Vec::<String>::new(),
+        "an informational response starts the response for the router"
+      );
+    }
+
+    #[test]
+    fn max_stream_durations_and_abandoned_buffers_charge_the_cluster() {
+      let mut settings = test_settings();
+      settings.headers.internal_addresses = Some(Default::default());
+      let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+      let a = c.on_downstream_data(
+        b"GET / HTTP/1.1\r\nhost: h\r\nx-forwarded-for: 10.0.0.1\r\n\
+          x-envoy-upstream-stream-duration-ms: 100\r\n\r\n",
+        false,
+      );
+      let a = [a, c.on_upstream_ready(1)].concat();
+      let token = a
+        .iter()
+        .find_map(|a| match a {
+          Action::SetTimer { token, ms: 100 } => Some(*token),
+          _ => None,
+        })
+        .unwrap();
+      assert_eq!(charged(&c.on_timer(token)), ["backend:MaxDurationReached"]);
+
+      let (mut c, _) = connection_with_routes(Behavior::Pass, buffer_limited(3));
+      c.on_downstream_data(POST, false);
+      let a = [c.on_downstream_data(b"abcd", false), c.on_upstream_ready(1)].concat();
+      assert_eq!(charged(&a), ["backend:RetryOrShadowAbandoned"]);
+    }
+
+    #[test]
+    fn internal_redirects_charge_whether_they_are_followed() {
+      use envoy_types::pb::envoy::config::route::v3::InternalRedirectPolicy;
+      let redirecting = || {
+        let rc =
+          routes_with(|a| a.internal_redirect_policy = Some(InternalRedirectPolicy::default()));
+        connection_with_routes(Behavior::Pass, rc).0
+      };
+      let mut c = redirecting();
+      send(&mut c, GET, 1);
+      assert_eq!(
+        charged(&c.on_upstream_data(
+          1,
+          b"HTTP/1.1 302 Found\r\nlocation: http://h/next\r\ncontent-length: 0\r\n\r\n",
+          false
+        )),
+        ["backend:InternalRedirectSucceeded"]
+      );
+      let mut c = redirecting();
+      send(&mut c, GET, 1);
+      let got =
+        charged(&c.on_upstream_data(1, b"HTTP/1.1 302 Found\r\ncontent-length: 0\r\n\r\n", false));
+      assert_eq!(got[0], "backend:InternalRedirectFailed");
+      assert_eq!(got[1], "backend:302@1");
+      let mut c = redirecting();
+      send(&mut c, GET, 1);
+      let got = charged(&c.on_upstream_data(
+        1,
+        b"HTTP/1.1 301 Moved Permanently\r\nlocation: http://h/x\r\ncontent-length: 0\r\n\r\n",
+        false,
+      ));
+      assert_eq!(got[0], "backend:301@1", "not a redirect code of the policy");
+    }
+
+    fn mirrored(settings: Settings) -> Connection {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+      });
+      connection_with_settings(Behavior::Pass, rc, settings).0
+    }
+
+    #[test]
+    fn mirrors_charge_the_async_client_s_stats() {
+      let mut settings = test_settings();
+      settings.router.dynamic_stats_disabled = true;
+      let mut c = mirrored(settings);
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(2);
+      let a = c.on_upstream_data(2, OK, false);
+      assert_eq!(
+        charged(&a),
+        ["mirror:200@2", "host2:Success", "mirror:time@2"],
+        "the async client's router charges dynamic stats"
+      );
+      let names = a.iter().find_map(|a| match a {
+        Action::RouterStat(RouterStat::Code { names, .. }) => Some(names.clone()),
+        _ => None,
+      });
+      assert_eq!(
+        names.as_deref(),
+        Some(&StatNames {
+          internal: true,
+          ..StatNames::default()
+        }),
+        "the async client's requests are internal, with no virtual host"
+      );
+      assert_eq!(charged(&c.on_upstream_ready(1)), Vec::<String>::new());
+      assert_eq!(
+        charged(&c.on_upstream_data(1, OK, false)),
+        ["host1:Success"],
+        "the stream's own stats are not dynamic"
+      );
+
+      for (response, expected) in [
+        (
+          &b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n"[..],
+          &["mirror:503@2", "host2:Error", "mirror:time@2"][..],
+        ),
+        (
+          b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\n\r\n",
+          &["mirror:100@2"],
+        ),
+        (
+          b"HTTP/1.1 200 OK\r\nx-envoy-upstream-canary: true\r\ncontent-length: 0\r\n\r\n",
+          &["mirror:200@2+canary", "host2:Success", "mirror:time@2"],
+        ),
+        (b"bogus\r\n\r\n", &["mirror:502@2", "host2:Error"]),
+      ] {
+        let mut c = mirrored(test_settings());
+        c.on_downstream_data(GET, false);
+        c.on_upstream_ready(2);
+        assert_eq!(charged(&c.on_upstream_data(2, response, false)), expected);
+      }
+    }
+
+    #[test]
+    fn mirrors_that_end_without_a_response_charge_the_router_s() {
+      for (failure, expected) in [
+        (
+          UpstreamFailure::RemoteConnectionFailure,
+          &["mirror:503@2", "host2:Error"][..],
+        ),
+        (UpstreamFailure::Overflow, &["mirror:503@2", "host2:Error"]),
+        (UpstreamFailure::NoHealthyUpstream, &["mirror:503"]),
+        (UpstreamFailure::ClusterNotFound, &[]),
+      ] {
+        let mut c = mirrored(test_settings());
+        c.on_downstream_data(GET, false);
+        assert_eq!(
+          charged(&c.on_upstream_failure(2, failure, "")),
+          expected,
+          "{failure:?}"
+        );
+      }
+
+      let mut c = mirrored(test_settings());
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(2);
+      assert_eq!(
+        charged(&c.on_upstream_close(2)),
+        ["mirror:503@2", "host2:Error"]
+      );
+      let mut c = mirrored(test_settings());
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, b"HTTP/1.1 100 Continue\r\n\r\n", false);
+      assert_eq!(
+        charged(&c.on_upstream_close(2)),
+        Vec::<String>::new(),
+        "an informational response starts the response for the router"
+      );
+
+      let mut c = mirrored(test_settings());
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      assert!(
+        charged(&c.on_upstream_close(2)).is_empty(),
+        "the response started"
+      );
+    }
+
+    #[test]
+    fn mirror_timeouts_charge_the_cluster_and_the_host() {
+      let shadow_timer = |c: &mut Connection| {
+        c.on_downstream_data(GET, false)
+          .iter()
+          .filter_map(|a| match a {
+            Action::SetTimer { token, .. } => Some(*token),
+            _ => None,
+          })
+          .next()
+          .unwrap()
+      };
+      let mut c = mirrored(test_settings());
+      let token = shadow_timer(&mut c);
+      assert_eq!(
+        charged(&c.on_timer(token)),
+        ["mirror:Timeout", "mirror:504"],
+        "no host yet"
+      );
+
+      let mut c = mirrored(test_settings());
+      let token = shadow_timer(&mut c);
+      c.on_upstream_ready(2);
+      assert_eq!(
+        charged(&c.on_timer(token)),
+        [
+          "mirror:Timeout",
+          "host2:Timeout",
+          "mirror:504@2",
+          "host2:Error"
+        ]
+      );
+
+      let mut c = mirrored(test_settings());
+      let token = shadow_timer(&mut c);
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      assert_eq!(
+        charged(&c.on_timer(token)),
+        ["mirror:Timeout", "host2:Timeout"],
+        "the response started"
+      );
+    }
+
+    #[test]
+    fn grpc_mirrors_charge_the_host_by_their_grpc_status() {
+      const GRPC: &[u8] =
+        b"POST /s/m HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\ncontent-length: 0\r\n\r\n";
+      for (response, expected) in [
+        (
+          &b"HTTP/1.1 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: 14\r\ncontent-length: 0\r\n\r\n"[..],
+          &["mirror:200@2", "host2:Error", "mirror:time@2"][..],
+        ),
+        (
+          b"HTTP/1.1 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: 0\r\ncontent-length: 0\r\n\r\n",
+          &["mirror:200@2", "host2:Success", "mirror:time@2"],
+        ),
+      ] {
+        let mut c = mirrored(test_settings());
+        c.on_downstream_data(GRPC, false);
+        c.on_upstream_ready(2);
+        assert_eq!(charged(&c.on_upstream_data(2, response, false)), expected);
+      }
+      let mut c = mirrored(test_settings());
+      c.on_downstream_data(GRPC, false);
+      c.on_upstream_ready(2);
+      assert_eq!(
+        charged(&c.on_upstream_data(
+          2,
+          b"HTTP/1.1 200 OK\r\ncontent-type: application/grpc\r\ntransfer-encoding: chunked\r\n\r\n",
+          false
+        )),
+        ["mirror:200@2"],
+        "the trailers decide"
+      );
+      assert_eq!(
+        charged(&c.on_upstream_close(2)),
+        ["host2:Error"],
+        "a reset after the headers fails the host"
+      );
+    }
+
+    fn calling_out(extra: &str) -> (Connection, Vec<Action>) {
+      let (mut c, _) = connection(Behavior::Callout);
+      let request = format!("GET / HTTP/1.1\r\nhost: h\r\nx-callout: /check\r\n{extra}\r\n");
+      let a = c.on_downstream_data(request.as_bytes(), false);
+      (c, a)
+    }
+
+    #[test]
+    fn callouts_charge_the_async_client_s_stats() {
+      for (response, expected) in [
+        (
+          &b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"[..],
+          &["auth:200@1", "host1:Success", "auth:time@1"][..],
+        ),
+        (
+          b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\n\r\n\
+            HTTP/1.1 204 No Content\r\n\r\n",
+          &["auth:100@1", "auth:204@1", "host1:Success", "auth:time@1"],
+        ),
+        (
+          b"HTTP/1.1 504 Gateway Timeout\r\ncontent-length: 0\r\n\r\n",
+          &["auth:504@1", "host1:Error", "auth:time@1"],
+        ),
+        (b"bogus\r\n\r\n", &["auth:502@1", "host1:Error"]),
+      ] {
+        let (mut c, _) = calling_out("");
+        c.on_upstream_ready(1);
+        assert_eq!(charged(&c.on_upstream_data(1, response, false)), expected);
+      }
+
+      let (mut c, _) = calling_out("");
+      c.on_upstream_ready(1);
+      assert_eq!(
+        charged(&c.on_upstream_close(1)),
+        ["auth:503@1", "host1:Error"]
+      );
+      let (mut c, _) = calling_out("");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 100 Continue\r\n\r\n", false);
+      assert_eq!(
+        charged(&c.on_upstream_close(1)),
+        Vec::<String>::new(),
+        "an informational response starts the response for the router"
+      );
+      let (mut c, _) = calling_out("");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      assert!(
+        charged(&c.on_upstream_close(1)).is_empty(),
+        "the response started"
+      );
+
+      for (failure, expected) in [
+        (
+          UpstreamFailure::LocalConnectionFailure,
+          &["auth:503@1", "host1:Error"][..],
+        ),
+        (UpstreamFailure::NoHealthyUpstream, &["auth:503"]),
+        (UpstreamFailure::ClusterNotFound, &[]),
+      ] {
+        let (mut c, _) = calling_out("");
+        assert_eq!(
+          charged(&c.on_upstream_failure(1, failure, "")),
+          expected,
+          "{failure:?}"
+        );
+      }
+    }
+
+    #[test]
+    fn callout_timeouts_charge_the_cluster_and_the_host() {
+      let token = |a: &[Action]| {
+        a.iter()
+          .find_map(|a| match a {
+            Action::SetTimer { token, ms: 100 } => Some(*token),
+            _ => None,
+          })
+          .unwrap()
+      };
+      let (mut c, a) = calling_out("x-callout-timeout: 100\r\n");
+      assert_eq!(
+        charged(&c.on_timer(token(&a))),
+        ["auth:Timeout", "auth:504"],
+        "no host yet"
+      );
+      let (mut c, a) = calling_out("x-callout-timeout: 100\r\n");
+      c.on_upstream_ready(1);
+      assert_eq!(
+        charged(&c.on_timer(token(&a))),
+        ["auth:Timeout", "host1:Timeout", "auth:504@1", "host1:Error"]
+      );
+      let (mut c, a) = calling_out("x-callout-timeout: 100\r\n");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      assert_eq!(
+        charged(&c.on_timer(token(&a))),
+        ["auth:Timeout", "host1:Timeout"],
+        "the response started"
+      );
+    }
+
+    #[test]
+    fn a_retry_to_a_missing_cluster_charges_the_cluster_it_had() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::ClusterSpecifier;
+      use envoy_types::pb::envoy::config::route::v3::weighted_cluster::ClusterWeight;
+      use envoy_types::pb::envoy::config::route::v3::WeightedCluster;
+      use envoy_types::pb::google::protobuf::UInt32Value;
+      let mut rc = retry_routes("connect-failure", |p| p.refresh_cluster_on_retry = true);
+      if let Some(envoy_types::pb::envoy::config::route::v3::route::Action::Route(a)) =
+        &mut rc.virtual_hosts[0].routes[0].action
+      {
+        a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(crate::with(
+          |w: &mut WeightedCluster| {
+            w.clusters = ["one", "two"]
+              .iter()
+              .map(|n| {
+                crate::with(|c: &mut ClusterWeight| {
+                  c.name = n.to_string();
+                  c.weight = Some(crate::with(|v: &mut UInt32Value| v.value = 1));
+                })
+              })
+              .collect();
+          },
+        )));
+      }
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      assert_eq!(text(&c.on_downstream_data(GET, false)), ["CONNECT1:one"]);
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+      assert_eq!(text(&c.on_timer(2)), ["CONNECT2:two"]);
+      assert_eq!(
+        charged(&c.on_upstream_failure(2, UpstreamFailure::ClusterNotFound, "")),
+        ["one:503"]
+      );
+    }
+
+    #[test]
+    fn a_failed_websocket_handshake_charges_nothing_of_the_upstream() {
+      let settings = Settings {
+        upgrades: vec![crate::upgrade::UpgradeConfig {
+          upgrade_type: "websocket".to_string(),
+          enabled: true,
+        }],
+        ..test_settings()
+      };
+      let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+      send(
+        &mut c,
+        b"GET /ws HTTP/1.1\r\nhost: h\r\nconnection: Upgrade\r\nupgrade: \
+          websocket\r\nsec-websocket-key: k\r\n\r\n",
+        1,
+      );
+      let a = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false);
+      assert_eq!(
+        charged(&a),
+        Vec::<String>::new(),
+        "the upstream codec's local reply"
+      );
+      assert!(
+        !a.iter().any(|a| matches!(a, Action::Outlier { .. })),
+        "{a:?}"
+      );
+    }
+
+    #[test]
+    fn callouts_to_a_cluster_without_hosts_charge_the_router_s_reply() {
+      let mut d = crate::downstream::tests::FakeConnection {
+        host_counts: [("auth".to_string(), vec![(0, 0, 0)])].into(),
+        ..Default::default()
+      };
+      let a = crate::downstream::scoped(&mut d, || calling_out("").1);
+      assert_eq!(charged(&a), ["auth:503"]);
     }
   }
 }

@@ -246,6 +246,8 @@ pub enum RetryStatus {
   No,
   /// The request would be retried, but has no retries left.
   LimitExceeded,
+  /// The request would be retried, but the `upstream.use_retry` runtime value says not to.
+  NoRuntime,
 }
 
 /// The retries of one request, `RetryStateImpl`.
@@ -264,6 +266,8 @@ pub struct RetryState {
   reset_headers: Vec<ResetHeader>,
   reset_max_interval_ms: u64,
   refresh_cluster: bool,
+  /// The last retry backs off as a reset header of the response says, `DoRetryType::Ratelimited`.
+  ratelimited: bool,
 }
 
 /// How a retry's load balancer picks the host, as the router's load balancer context does on
@@ -353,6 +357,7 @@ impl RetryState {
       reset_headers: policy.reset_headers.clone(),
       reset_max_interval_ms: policy.reset_max_interval_ms,
       refresh_cluster: policy.refresh_cluster,
+      ratelimited: false,
     })
   }
 
@@ -370,6 +375,12 @@ impl RetryState {
       skip_canary_hosts: self.skip_canary_hosts,
       retry_count: self.host_selection_max_attempts,
     }
+  }
+
+  /// Whether the last retry backs off as a reset header of the response says, rather than
+  /// exponentially.
+  pub fn backoff_ratelimited(&self) -> bool {
+    self.ratelimited
   }
 
   /// Whether a retry picks the route's cluster again, `refreshClusterOnRetry`.
@@ -487,8 +498,9 @@ impl RetryState {
     }
     self.retries_remaining -= 1;
     if !crate::runtime::percent_enabled("upstream.use_retry", 100, || random) {
-      return RetryStatus::No;
+      return RetryStatus::NoRuntime;
     }
+    self.ratelimited = reset_ms.is_some();
     let backoff_ms = match reset_ms {
       // `JitteredLowerBoundBackOffStrategy`: from the interval up to 1.5 times it.
       Some(min) => random % (min >> 1) + min,
@@ -786,12 +798,12 @@ mod tests {
     });
     with_values(&[("upstream.use_retry", Value::Int(0))], || {
       let mut s = state("5xx", &[("x-envoy-max-retries", "1")]);
-      assert_eq!(s.should_retry(true, 0), RetryStatus::No);
+      assert_eq!(s.should_retry(true, 0), RetryStatus::NoRuntime);
       assert_eq!(s.should_retry(true, 0), RetryStatus::LimitExceeded);
     });
     with_values(&[("upstream.use_retry", Value::Int(50))], || {
       let mut s = state("5xx", &[("x-envoy-max-retries", "2")]);
-      assert_eq!(s.should_retry(true, 50), RetryStatus::No);
+      assert_eq!(s.should_retry(true, 50), RetryStatus::NoRuntime);
       assert!(matches!(s.should_retry(true, 49), RetryStatus::Yes { .. }));
     });
   }
@@ -859,6 +871,22 @@ mod tests {
       retry_with(&mut s, "503", &[("retry-after", "2")], 0),
       RetryStatus::LimitExceeded
     );
+  }
+
+  #[test]
+  fn retries_say_which_backoff_they_wait_for() {
+    let mut s = rate_limited(None);
+    assert!(!s.backoff_ratelimited());
+    assert!(matches!(
+      retry_with(&mut s, "503", &[("retry-after", "2")], 0),
+      RetryStatus::Yes { .. }
+    ));
+    assert!(s.backoff_ratelimited());
+    assert!(matches!(
+      retry_with(&mut s, "503", &[], 0),
+      RetryStatus::Yes { .. }
+    ));
+    assert!(!s.backoff_ratelimited());
   }
 
   #[test]

@@ -350,6 +350,9 @@ pub struct StreamState {
   pub upstream_override_host: Option<(String, bool)>,
   /// The callouts filters sent; the connection sends them once the hook returns.
   pub callouts: Vec<CalloutRequest>,
+  /// The clusters of callouts and HTTP streams that the async client's router answered at once
+  /// for want of hosts, whose stats the connection charges.
+  pub refused_callouts: Vec<String>,
   /// The last callout ID of each filter, by filter index.
   pub callout_ids: Vec<u64>,
   /// What filters asked of their HTTP streams; the connection acts on it once the hook returns.
@@ -561,6 +564,7 @@ impl StreamState {
       return Err(HttpCalloutError::ClusterNotFound);
     }
     if !has_hosts(&callout.cluster) {
+      self.refused_callouts.push(callout.cluster);
       return Err(HttpCalloutError::CannotCreateRequest);
     }
     if self.callout_ids.len() <= filter {
@@ -1032,6 +1036,11 @@ mod tests {
       assert_eq!(start("empty"), Err(HttpCalloutError::CannotCreateRequest));
       assert_eq!(start("backup"), Ok(4));
       assert_eq!(s.http_streams, vec![(0, 4)]);
+      assert_eq!(
+        s.refused_callouts,
+        ["empty", "empty"],
+        "the async client's router answers them, charging the cluster"
+      );
     });
   }
 

@@ -3877,6 +3877,87 @@ fn the_first_virtual_cluster_whose_headers_all_match_is_picked() {
 }
 
 #[test]
+fn forwarded_requests_name_their_stats() {
+  let mut named = route(prefix("/named"), to("c"));
+  named.stat_prefix = "rt".to_string();
+  let mut vh = vhost("vh", &["a"], vec![named, route(prefix("/"), to("c"))]);
+  vh.virtual_clusters = vec![virtual_cluster(
+    "posts",
+    &[(":method", exact_header("POST"))],
+  )];
+  let t = table(vec![
+    vh,
+    vhost("plain", &["plain"], vec![route(prefix("/"), to("c"))]),
+  ]);
+  let suppress = RouterSettings {
+    suppress_grpc_request_failure_code_stats: true,
+    ..RouterSettings::default()
+  };
+  let names = |authority: &str, method: &str, path: &str, extra: &[(&str, &str)], settings| {
+    let mut h = req(authority, path);
+    h.set(b":method", method.as_bytes());
+    for (k, v) in extra {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    match decide_with(&t, &mut h, settings) {
+      Decision::Forward { stat_names, .. } => (std::sync::Arc::unwrap_or_clone(stat_names), h),
+      d => panic!("not forwarded: {d:?}"),
+    }
+  };
+  let defaults = RouterSettings::default();
+  let (n, _) = names("a", "POST", "/named", &[], &defaults);
+  assert_eq!(
+    n,
+    StatNames {
+      virtual_host: "vh".to_string(),
+      virtual_cluster: "posts".to_string(),
+      route: "rt".to_string(),
+      ..StatNames::default()
+    }
+  );
+  let (n, _) = names("a", "GET", "/", &[], &defaults);
+  assert_eq!(
+    (n.virtual_cluster.as_str(), n.route.as_str()),
+    ("other", "")
+  );
+  let (n, _) = names("plain", "GET", "/", &[], &defaults);
+  assert_eq!(
+    (n.virtual_host.as_str(), n.virtual_cluster.as_str()),
+    ("plain", "")
+  );
+
+  let internal = [
+    ("x-envoy-internal", "true"),
+    ("x-envoy-upstream-alt-stat-name", "alt"),
+  ];
+  let (n, h) = names("plain", "GET", "/", &internal, &defaults);
+  assert_eq!((n.alt.as_deref(), n.internal), (Some("alt"), true));
+  assert!(
+    !h.contains(b"x-envoy-upstream-alt-stat-name"),
+    "the router takes the alt stat name off the request"
+  );
+  let (n, _) = names("plain", "GET", "/", &[("x-envoy-internal", "1")], &defaults);
+  assert_eq!((n.alt, n.internal), (None, false));
+
+  let grpc = [("content-type", "application/grpc")];
+  assert!(
+    !names("plain", "POST", "/", &grpc, &defaults)
+      .0
+      .exclude_code_stats
+  );
+  assert!(
+    names("plain", "POST", "/", &grpc, &suppress)
+      .0
+      .exclude_code_stats
+  );
+  assert!(
+    !names("plain", "POST", "/", &[], &suppress)
+      .0
+      .exclude_code_stats
+  );
+}
+
+#[test]
 fn virtual_cluster_errors() {
   let err = |c: VirtualCluster| {
     let mut vh = vhost("vh", &["*"], vec![]);

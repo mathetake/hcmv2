@@ -2,6 +2,7 @@
 //! connection, as `ShadowWriterImpl` sends it through the cluster's async client, and its response
 //! is read and dropped.
 
+use super::router_stats::AsyncStats;
 use super::{
   Action,
   ConnectOptions,
@@ -12,6 +13,7 @@ use super::{
   UpstreamId,
 };
 use crate::codec::http1::{ClientEvent, Http1Client};
+use crate::codec::CodecError;
 use crate::headers::HeaderMap;
 
 pub(super) struct Shadow {
@@ -23,9 +25,11 @@ pub(super) struct Shadow {
   request_done: bool,
   /// The route timeout, which the async client's router starts when the request is complete.
   timeout_ms: u64,
-  grpc: bool,
   /// The response headers came.
   started: bool,
+  /// When the whole request went.
+  request_done_ms: Option<u64>,
+  stats: AsyncStats,
 }
 
 impl Connection {
@@ -63,17 +67,19 @@ impl Connection {
       let id = self.next_upstream_id;
       self.actions.push(Action::UpstreamConnect {
         id,
-        cluster,
+        cluster: cluster.clone(),
         options: ConnectOptions::default(),
       });
+      let grpc = crate::router::is_grpc_request(&headers);
       self.shadows.push(Shadow {
         id,
         client,
         pending: Some(bytes),
         request_done: false,
         timeout_ms,
-        grpc: crate::router::is_grpc_request(&headers),
         started: false,
+        request_done_ms: None,
+        stats: AsyncStats::new(cluster, grpc),
       });
       if end_stream {
         self.shadow_request_done(id);
@@ -117,10 +123,12 @@ impl Connection {
   }
 
   fn shadow_request_done(&mut self, id: UpstreamId) {
+    let now = self.shared.env.now_millis();
     let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) else {
       return;
     };
     s.request_done = true;
+    s.request_done_ms = Some(now);
     let ms = s.timeout_ms;
     if ms > 0 {
       self.arm(Timer::Shadow(id), ms);
@@ -167,6 +175,9 @@ impl Connection {
     if self.is_shadow(id) {
       self.outlier_failure(id, failure);
     }
+    if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
+      s.stats.failure(&mut self.actions, id, failure);
+    }
     self.on_shadow_gone(id, false);
   }
 
@@ -189,12 +200,13 @@ impl Connection {
   }
 
   pub(super) fn on_shadow_timeout(&mut self, id: UpstreamId) {
-    if self
-      .shadows
-      .iter()
-      .any(|s| s.id == id && s.pending.is_none() && !s.started)
-    {
-      self.outlier(id, OutlierResult::Timeout, 504);
+    if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
+      let host = s.pending.is_none().then_some(id);
+      let started = s.started;
+      s.stats.timeout(&mut self.actions, host, started);
+      if host.is_some() && !started {
+        self.outlier(id, OutlierResult::Timeout, 504);
+      }
     }
     self.end_shadow(id, Some(false));
   }
@@ -205,8 +217,28 @@ impl Connection {
       let Some(event) = s.client.poll() else {
         return;
       };
-      let grpc = s.grpc;
+      let grpc = s.stats.grpc;
+      let started = s.started;
       s.started |= matches!(event, ClientEvent::Headers { .. });
+      let stats = &mut s.stats;
+      let out = &mut self.actions;
+      match &event {
+        ClientEvent::Headers {
+          headers,
+          end_stream,
+        } => stats.headers(out, id, headers, *end_stream),
+        ClientEvent::Informational(h) => stats.headers(out, id, h, false),
+        ClientEvent::Trailers(t) => stats.trailers(out, id, t),
+        ClientEvent::Error(e) => {
+          let status = if *e == CodecError::PrematureClose {
+            503
+          } else {
+            502
+          };
+          stats.abort(out, Some(id), status, started);
+        },
+        ClientEvent::Data { .. } => {},
+      }
       match &event {
         ClientEvent::Headers { headers, .. } => self.outlier_response(id, headers, grpc),
         ClientEvent::Error(_) => self.outlier(id, OutlierResult::ConnectFailed, 0),
@@ -228,6 +260,10 @@ impl Connection {
       };
       if end {
         let reusable = s.request_done && s.client.reusable();
+        if let Some(done) = s.request_done_ms {
+          let ms = self.shared.env.now_millis().saturating_sub(done);
+          s.stats.complete(&mut self.actions, id, ms);
+        }
         self.end_shadow(id, Some(reusable));
         return;
       }

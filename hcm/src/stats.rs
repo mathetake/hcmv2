@@ -69,6 +69,7 @@ stats! {
   Counter NoRoute "no_route",
   Counter NoCluster "no_cluster",
   Counter RqDirectResponse "rq_direct_response",
+  Counter RqResetAfterDownstreamResponseStarted "rq_reset_after_downstream_response_started",
   Gauge DownstreamCxActive "downstream_cx_active",
   Gauge DownstreamCxSslActive "downstream_cx_ssl_active",
   Gauge DownstreamCxHttp1Active "downstream_cx_http1_active",

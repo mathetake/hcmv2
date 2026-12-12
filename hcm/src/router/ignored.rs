@@ -81,7 +81,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
         &[
           ("decorator", set(&r.decorator)),
           ("tracing", set(&r.tracing)),
-          ("stat_prefix", set(&r.stat_prefix)),
           ("route_specifiers", set(&r.route_specifiers)),
         ],
       );
@@ -190,7 +189,6 @@ mod tests {
         "route_config.route_specifiers",
         "route_config.request_mirror_policies.stat_prefix",
         "virtual_host.retry_policy.retry_priority",
-        "route.stat_prefix",
         "route.route.retry_policy.retry_host_predicate (omit_host_metadata)",
         "virtual_host.cors",
       ]

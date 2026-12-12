@@ -16,6 +16,8 @@ struct Observation {
   stats: Vec<String>,
   /// How the HCM's counters and gauges changed, of those HCM v2 keeps.
   hcm_stats: Vec<String>,
+  /// How the router's counters of clusters and virtual hosts changed.
+  router_stats: Vec<String>,
 }
 
 /// The recorder's counters and gauges, in the namespace of modules' metrics.
@@ -34,6 +36,51 @@ fn hcm_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i64>
     .collect()
 }
 
+/// The router's counters of clusters and virtual hosts, which both HCMs charge. The connection
+/// pools' counters of clusters are left out, as HCM v2 uses TCP pools instead of HTTP ones.
+fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i64> {
+  const POOL: &[&str] = &[
+    "upstream_rq_total",
+    "upstream_rq_active",
+    "upstream_rq_cancelled",
+    "upstream_rq_rx_reset",
+    "upstream_rq_tx_reset",
+  ];
+  let mut stats = envoy.stats("cluster.");
+  stats.retain(|name, _| {
+    let leaf = name.rsplit('.').next().unwrap_or(name);
+    (leaf.starts_with("upstream_rq_")
+      && !leaf.starts_with("upstream_rq_pending_")
+      && !POOL.contains(&leaf))
+      || leaf.starts_with("upstream_internal_redirect_")
+      || leaf == "retry_or_shadow_abandoned"
+  });
+  stats.extend(envoy.stats("vhost."));
+  // Each HCM has its own cluster for outlier detection.
+  let (own, other) = match hcm {
+    Hcm::V1 => ("outlier_v1", "outlier_v2"),
+    Hcm::V2 => ("outlier_v2", "outlier_v1"),
+  };
+  stats
+    .into_iter()
+    .filter(|(name, _)| !name.contains(other))
+    .map(|(name, value)| (name.replace(own, "outlier_v*"), value))
+    .collect()
+}
+
+fn changes(
+  before: &std::collections::BTreeMap<String, i64>,
+  after: &std::collections::BTreeMap<String, i64>,
+) -> Vec<String> {
+  after
+    .iter()
+    .filter_map(|(name, value)| {
+      let change = value - before.get(name).copied().unwrap_or(0);
+      (change != 0).then(|| format!("{name} {change:+}"))
+    })
+    .collect()
+}
+
 fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observation {
   backend.take_requests();
   envoy.take_traces(hcm);
@@ -41,6 +88,7 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
   let stats = envoy.stats(RECORDER_STATS);
   let kept: Vec<String> = hcm_stats(envoy, Hcm::V2).into_keys().collect();
   let hcm_before = hcm_stats(envoy, hcm);
+  let router_before = router_stats(envoy, hcm);
   let client = run_client(envoy.port(hcm), steps);
   // Streams are traced when they complete, which can be just after the client has the response.
   let expected = client
@@ -74,14 +122,8 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
       .collect(),
     trace: envoy.take_traces(hcm),
     access_log: envoy.take_access_logs(hcm),
-    stats: envoy
-      .stats(RECORDER_STATS)
-      .into_iter()
-      .filter_map(|(name, value)| {
-        let change = value - stats.get(&name).copied().unwrap_or(0);
-        (change != 0).then(|| format!("{name} {change:+}"))
-      })
-      .collect(),
+    stats: changes(&stats, &envoy.stats(RECORDER_STATS)),
+    router_stats: changes(&router_before, &router_stats(envoy, hcm)),
     hcm_stats: kept
       .iter()
       .filter_map(|name| {

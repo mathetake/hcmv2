@@ -308,6 +308,8 @@ impl Config {
       router: RouterSettings {
         suppress_envoy_headers: router.suppress_envoy_headers,
         respect_expected_rq_timeout: router.respect_expected_rq_timeout,
+        dynamic_stats_disabled: router.dynamic_stats.as_ref().is_some_and(|v| !v.value),
+        suppress_grpc_request_failure_code_stats: router.suppress_grpc_request_failure_code_stats,
         strict_check_headers: strict_check_headers(&router)?,
       },
       headers,
@@ -1146,6 +1148,8 @@ mod tests {
     h.http_filters = vec![router_with(with(|r: &mut Router| {
       r.suppress_envoy_headers = true;
       r.respect_expected_rq_timeout = true;
+      r.dynamic_stats = Some(with(|v: &mut BoolValue| v.value = false));
+      r.suppress_grpc_request_failure_code_stats = true;
       r.strict_check_headers = vec![
         "x-envoy-retry-on".to_string(),
         "x-envoy-max-retries".to_string(),
@@ -1159,6 +1163,8 @@ mod tests {
       RouterSettings {
         suppress_envoy_headers: true,
         respect_expected_rq_timeout: true,
+        dynamic_stats_disabled: true,
+        suppress_grpc_request_failure_code_stats: true,
         strict_check_headers: vec![StrictHeader::MaxRetries, StrictHeader::RetryOn],
       }
     );
@@ -1171,6 +1177,10 @@ mod tests {
       "router: invalid strict_check_headers 'X-Envoy-Max-Retries'"
     );
     assert_eq!(parse(&base()).unwrap().router, RouterSettings::default());
+    h.http_filters = vec![router_with(with(|r: &mut Router| {
+      r.dynamic_stats = Some(with(|v: &mut BoolValue| v.value = true));
+    }))];
+    assert_eq!(parse(&h).unwrap().router, RouterSettings::default());
     h.http_filters = vec![filter("r", ROUTER_TYPE_URL)];
     assert!(parse(&h)
       .unwrap_err()

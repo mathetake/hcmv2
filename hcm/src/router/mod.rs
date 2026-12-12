@@ -156,6 +156,8 @@ struct Route {
   per_request_buffer_limit: Option<u64>,
   filter_configs: PerFilterConfigs,
   name: String,
+  /// `stat_prefix`, which names the route's stats; empty for none.
+  stat_prefix: String,
   metadata: Metadata,
   dynamic_metadata: Vec<MetadataMatcher>,
   filter_state: Vec<FilterStateMatcher>,
@@ -330,6 +332,9 @@ struct Redirect {
 pub struct RouterSettings {
   pub suppress_envoy_headers: bool,
   pub respect_expected_rq_timeout: bool,
+  /// `dynamic_stats` is false: the router charges no response codes or times.
+  pub dynamic_stats_disabled: bool,
+  pub suppress_grpc_request_failure_code_stats: bool,
   /// `strict_check_headers`, in the order the router checks them.
   pub strict_check_headers: Vec<StrictHeader>,
 }
@@ -591,6 +596,7 @@ pub enum Decision {
     /// The route's request body buffer limit, which `calculateEffectiveBufferLimit` prefers to
     /// the stream's for the body the router keeps for retries.
     buffer_limit: Option<u64>,
+    stat_names: Arc<StatNames>,
   },
   /// Reply locally, as the router's `sendLocalReply` does.
   Reply {
@@ -599,6 +605,24 @@ pub enum Decision {
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     details: &'static str,
   },
+}
+
+/// The names that the router's stats of a forwarded request go under.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatNames {
+  pub virtual_host: String,
+  /// The virtual cluster's name, `other` for a request that matches none of the virtual host's
+  /// virtual clusters, or empty if it has none.
+  pub virtual_cluster: String,
+  /// The route's `stat_prefix`, or empty.
+  pub route: String,
+  /// `x-envoy-upstream-alt-stat-name`, which the router also charges the cluster's stats under.
+  pub alt: Option<String>,
+  /// The request is internal, `x-envoy-internal: true`.
+  pub internal: bool,
+  /// `exclude_http_code_stats_`: the request is gRPC and
+  /// `suppress_grpc_request_failure_code_stats` is set.
+  pub exclude_code_stats: bool,
 }
 
 impl RouteTable {
@@ -1186,9 +1210,26 @@ impl RouteTable {
           };
         }
         *virtual_cluster = vh.virtual_cluster(headers).map(str::to_string);
+        let mut stat_names = StatNames {
+          virtual_host: vh.name.clone(),
+          virtual_cluster: match virtual_cluster {
+            Some(name) => name.clone(),
+            None if !vh.virtual_clusters.is_empty() => "other".to_string(),
+            None => String::new(),
+          },
+          route: route.stat_prefix.clone(),
+          ..StatNames::default()
+        };
         if let Some(reply) = check_strict_headers(headers, settings) {
           return reply;
         }
+        stat_names.alt = headers
+          .get(b"x-envoy-upstream-alt-stat-name")
+          .map(|v| String::from_utf8_lossy(v).into_owned());
+        headers.remove(b"x-envoy-upstream-alt-stat-name");
+        stat_names.internal = headers.get(b"x-envoy-internal") == Some(&b"true"[..]);
+        stat_names.exclude_code_stats =
+          settings.suppress_grpc_request_failure_code_stats && is_grpc_request(headers);
         let info = StreamInfo {
           attempt_count: Some(1),
           ..*info
@@ -1205,6 +1246,7 @@ impl RouteTable {
           timeouts,
           retry,
           buffer_limit,
+          stat_names: Arc::new(stat_names),
         };
       },
       RouteActionKind::DirectResponse(d) => {
@@ -2024,6 +2066,7 @@ impl Route {
         .map(|v| u64::from(v.value)),
       filter_configs: PerFilterConfigs::new(&r.typed_per_filter_config, new_config)?,
       name: r.name.clone(),
+      stat_prefix: r.stat_prefix.clone(),
       metadata: r.metadata.clone().unwrap_or_default(),
       dynamic_metadata: m
         .dynamic_metadata

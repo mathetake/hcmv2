@@ -3,6 +3,7 @@
 //! reply, goes back to the filter that sent it unless its stream ended first, a callout's whole and
 //! a stream's as it comes.
 
+use super::router_stats::AsyncStats;
 use super::{
   encode_upstream_headers,
   failure_reply,
@@ -52,6 +53,7 @@ pub(super) struct Callout {
   body: Vec<u8>,
   /// The connection could not be had, or closed.
   gone: bool,
+  stats: AsyncStats,
 }
 
 impl Connection {
@@ -65,6 +67,10 @@ impl Connection {
       let state = s.chain.state_mut();
       let requests = std::mem::take(&mut state.callouts);
       let ops = std::mem::take(&mut state.http_stream_ops);
+      // `sendNoHealthyUpstreamResponse` of the async client's router.
+      for cluster in std::mem::take(&mut state.refused_callouts) {
+        AsyncStats::new(cluster, false).code(&mut self.actions, None, 503, false);
+      }
       if requests.is_empty() && ops.is_empty() {
         return;
       }
@@ -109,9 +115,10 @@ impl Connection {
     );
     self.next_upstream_id += 1;
     let id = self.next_upstream_id;
+    let is_grpc = crate::router::is_grpc_request(&headers);
     self.actions.push(Action::UpstreamConnect {
       id,
-      cluster: request.cluster,
+      cluster: request.cluster.clone(),
       options: ConnectOptions::default(),
     });
     self.callouts.push(Callout {
@@ -127,12 +134,13 @@ impl Connection {
       sent_ms: None,
       timeout_ms: request.timeout_ms,
       is_head: headers.get(b":method") == Some(b"HEAD"),
-      is_grpc: crate::router::is_grpc_request(&headers),
+      is_grpc,
       streaming: request.stream.is_some(),
       started: false,
       response: None,
       body: Vec::new(),
       gone: false,
+      stats: AsyncStats::new(request.cluster, is_grpc),
     });
     if end_stream {
       self.callout_request_done(id);
@@ -277,6 +285,7 @@ impl Connection {
       return;
     };
     c.gone = true;
+    c.stats.failure(&mut self.actions, id, failure);
     self.outlier_failure(id, failure);
     let mut reply = failure_reply(failure, transport_failure_reason, 503, false);
     if matches!(failure, UpstreamFailure::Overflow) {
@@ -307,6 +316,10 @@ impl Connection {
 
   /// The router's route timeout: a 504 before the response starts, a reset after.
   pub(super) fn on_callout_timeout(&mut self, id: UpstreamId) {
+    if let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
+      let host = c.pending.is_none().then_some(id);
+      c.stats.timeout(&mut self.actions, host, c.started);
+    }
     if self
       .callouts
       .iter()
@@ -346,6 +359,15 @@ impl Connection {
       let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
         return;
       };
+      match &event {
+        ClientEvent::Headers {
+          headers,
+          end_stream,
+        } => c.stats.headers(&mut self.actions, id, headers, *end_stream),
+        ClientEvent::Informational(h) => c.stats.headers(&mut self.actions, id, h, false),
+        ClientEvent::Trailers(t) => c.stats.trailers(&mut self.actions, id, t),
+        ClientEvent::Data { .. } | ClientEvent::Error(_) => {},
+      }
       if c.streaming {
         self.read_http_stream(id, event);
         continue;
@@ -431,6 +453,7 @@ impl Connection {
       return;
     };
     let reusable = c.sent_ms.is_some() && c.client.reusable();
+    self.charge_callout_time(id);
     let Some(c) = self.end_callout(id, reusable) else {
       return;
     };
@@ -463,24 +486,38 @@ impl Connection {
     let reusable = c.client.reusable();
     let headers = c.response.take().unwrap_or_default();
     let body = std::mem::take(&mut c.body);
+    self.charge_callout_time(id);
     self.finish_callout(id, reusable, HttpCalloutResult::Success { headers, body });
+  }
+
+  /// `onUpstreamComplete`: the response ended, after the request if that ended.
+  fn charge_callout_time(&mut self, id: UpstreamId) {
+    let now = self.shared.env.now_millis();
+    if let Some(c) = self.callouts.iter().find(|c| c.id == id) {
+      if let Some(sent) = c.sent_ms {
+        c.stats
+          .complete(&mut self.actions, id, now.saturating_sub(sent));
+      }
+    }
   }
 
   /// The upstream reset the callout, which the router turns into a reply until the response
   /// starts.
   fn callout_reset(&mut self, id: UpstreamId, e: CodecError) {
-    if self.is_callout(id) {
+    let (status, reason) = if e == CodecError::PrematureClose {
+      (503, "connection termination")
+    } else {
+      (502, "protocol error")
+    };
+    if let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
+      c.stats
+        .abort(&mut self.actions, Some(id), status, c.started);
       self.outlier(id, OutlierResult::ConnectFailed, 0);
     }
     if self.callouts.iter().any(|c| c.id == id && c.started) {
       self.reset_started_callout(id);
       return;
     }
-    let (status, reason) = if e == CodecError::PrematureClose {
-      (503, "connection termination")
-    } else {
-      (502, "protocol error")
-    };
     let reply = upstream_reset_reply(status, reason, "", false, false);
     self.callout_reply(id, reply);
   }

@@ -51,9 +51,13 @@ pub mod upgrade;
 use config::Config;
 use connection::{
   Action,
+  ClusterStat,
   ConfiguredFilter,
   Connection,
+  HostStat,
   OutlierResult,
+  RouteStat,
+  RouterStat,
   Settings,
   Shared,
   SystemEnvironment,
@@ -354,6 +358,96 @@ impl HcmFilter {
       .map(|(l, _)| *l)
   }
 
+  /// Charges the router's stats with Envoy's, the stats of the cluster under the alt stat name
+  /// too, as `chargeUpstreamCode` and `onUpstreamComplete` do.
+  fn charge(&self, envoy: &mut impl EnvoyNetworkFilter, stat: RouterStat) {
+    match stat {
+      RouterStat::Code {
+        cluster,
+        names,
+        id,
+        status,
+        canary,
+      } => {
+        let e = id.and_then(|id| self.envoy_id(id)).unwrap_or(0);
+        let n = &*names;
+        envoy.cluster_charge_response_code(
+          &cluster,
+          e,
+          "",
+          status,
+          canary,
+          n.internal,
+          &n.virtual_host,
+          &n.virtual_cluster,
+          &n.route,
+          n.exclude_code_stats,
+        );
+        if let Some(alt) = &n.alt {
+          envoy.cluster_charge_response_code(
+            &cluster,
+            e,
+            alt,
+            status,
+            canary,
+            n.internal,
+            "",
+            "",
+            "",
+            n.exclude_code_stats,
+          );
+        }
+      },
+      RouterStat::RetriedCode {
+        cluster,
+        status,
+        exclude,
+      } => {
+        envoy.cluster_charge_retried_response_code(&cluster, status, exclude);
+      },
+      RouterStat::Time {
+        cluster,
+        names,
+        id,
+        ms,
+        canary,
+      } => {
+        let e = id.and_then(|id| self.envoy_id(id)).unwrap_or(0);
+        let n = &*names;
+        envoy.cluster_charge_response_time(
+          &cluster,
+          e,
+          "",
+          ms,
+          canary,
+          n.internal,
+          &n.virtual_host,
+          &n.virtual_cluster,
+          &n.route,
+        );
+        if let Some(alt) = &n.alt {
+          envoy.cluster_charge_response_time(&cluster, e, alt, ms, canary, n.internal, "", "", "");
+        }
+      },
+      RouterStat::Cluster { cluster, stat } => {
+        envoy.cluster_increment_stat(&cluster, cluster_stat(stat));
+      },
+      RouterStat::Route { names, stat } => {
+        envoy.increment_route_stat(
+          &names.virtual_host,
+          &names.virtual_cluster,
+          &names.route,
+          route_stat(stat),
+        );
+      },
+      RouterStat::Host { id, stat } => {
+        if let Some(e) = self.envoy_id(id) {
+          envoy.upstream_increment_host_stat(e, host_stat(stat));
+        }
+      },
+    }
+  }
+
   fn envoy_id(&self, id: UpstreamId) -> Option<u64> {
     self
       .upstreams
@@ -518,11 +612,53 @@ impl HcmFilter {
           }
           vec![]
         },
+        Action::RouterStat(stat) => {
+          self.charge(envoy, stat);
+          vec![]
+        },
       };
       for a in follow_up.into_iter().rev() {
         queue.push_front(a);
       }
     }
+  }
+}
+
+fn cluster_stat(stat: ClusterStat) -> abi::envoy_dynamic_module_type_network_filter_cluster_stat {
+  use abi::envoy_dynamic_module_type_network_filter_cluster_stat::*;
+  match stat {
+    ClusterStat::Timeout => UpstreamRqTimeout,
+    ClusterStat::PerTryTimeout => UpstreamRqPerTryTimeout,
+    ClusterStat::PerTryIdleTimeout => UpstreamRqPerTryIdleTimeout,
+    ClusterStat::Retry => UpstreamRqRetry,
+    ClusterStat::RetrySuccess => UpstreamRqRetrySuccess,
+    ClusterStat::RetryLimitExceeded => UpstreamRqRetryLimitExceeded,
+    ClusterStat::RetryBackoffExponential => UpstreamRqRetryBackoffExponential,
+    ClusterStat::RetryBackoffRatelimited => UpstreamRqRetryBackoffRatelimited,
+    ClusterStat::MaxDurationReached => UpstreamRqMaxDurationReached,
+    ClusterStat::InternalRedirectSucceeded => UpstreamInternalRedirectSucceededTotal,
+    ClusterStat::InternalRedirectFailed => UpstreamInternalRedirectFailedTotal,
+    ClusterStat::RetryOrShadowAbandoned => RetryOrShadowAbandoned,
+  }
+}
+
+fn route_stat(stat: RouteStat) -> abi::envoy_dynamic_module_type_network_filter_route_stat {
+  use abi::envoy_dynamic_module_type_network_filter_route_stat::*;
+  match stat {
+    RouteStat::Total => UpstreamRqTotal,
+    RouteStat::Timeout => UpstreamRqTimeout,
+    RouteStat::Retry => UpstreamRqRetry,
+    RouteStat::RetrySuccess => UpstreamRqRetrySuccess,
+    RouteStat::RetryLimitExceeded => UpstreamRqRetryLimitExceeded,
+  }
+}
+
+fn host_stat(stat: HostStat) -> abi::envoy_dynamic_module_type_network_filter_upstream_host_stat {
+  use abi::envoy_dynamic_module_type_network_filter_upstream_host_stat::*;
+  match stat {
+    HostStat::Success => RqSuccess,
+    HostStat::Error => RqError,
+    HostStat::Timeout => RqTimeout,
   }
 }
 
