@@ -697,7 +697,9 @@ impl FilterChain {
     let headers_only = self.is_grpc_request || reply.body.is_empty() || self.is_head_request;
     let grpc = self.is_grpc_request.then_some(self.is_head_request);
     let state = &mut self.state;
-    let headers = local_reply_headers(&reply, grpc, |h| state.apply_route_response_headers(h));
+    let headers = local_reply_headers(&reply, grpc, |h| {
+      state.apply_route_response_headers(h, &reply.details)
+    });
     self.state.response_headers = Some(headers);
     self.state.response_trailers = None;
     self

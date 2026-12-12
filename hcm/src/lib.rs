@@ -9,6 +9,7 @@ pub mod connection;
 pub mod filter;
 pub mod filter_chain;
 pub mod filters;
+pub mod format;
 pub mod headers;
 pub mod path;
 pub mod request_headers;
@@ -275,10 +276,20 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       let ip = ip.parse::<std::net::IpAddr>().ok()?;
       Some(std::net::SocketAddr::new(ip, u16::try_from(port).ok()?))
     };
+    let direct_remote = envoy
+      .get_direct_remote_address()
+      .and_then(|(ip, port)| address((String::from_utf8_lossy(ip.as_slice()).into_owned(), port)));
+    let requested_server_name = envoy
+      .get_requested_server_name()
+      .map(|s| String::from_utf8_lossy(s.as_slice()).into_owned())
+      .unwrap_or_default();
     self.connection.set_downstream(DownstreamConnection {
       remote: address(envoy.get_remote_address()),
+      direct_remote,
       local: address(envoy.get_local_address()),
       ssl: envoy.is_ssl(),
+      id: envoy.get_connection_id(),
+      requested_server_name,
     });
     let actions = self.connection.start();
     self.run(envoy, actions);

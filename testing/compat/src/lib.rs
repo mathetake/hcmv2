@@ -658,6 +658,45 @@ const ROUTE_CONFIG: &str = r#"route_config:
     - match: {prefix: "/"}
       route: {cluster: backend}
       request_headers_to_add: [{header: {key: x-route, value: mirrored}}]
+  - name: formats
+    domains: ["formats.example.com"]
+    include_request_attempt_count: true
+    request_headers_to_add:
+    - header:
+        key: x-f-vh
+        value: "%ROUTE_NAME%|%UPSTREAM_CLUSTER%|%UPSTREAM_REQUEST_ATTEMPT_COUNT%|%RESPONSE_CODE%"
+    response_headers_to_add:
+    - header:
+        key: x-f-resp
+        value: "%RESPONSE_CODE%|%RESPONSE_CODE_DETAILS%|%ROUTE_NAME%|%UPSTREAM_CLUSTER%|\
+          %UPSTREAM_REQUEST_ATTEMPT_COUNT%|%REQ(x-in)%|%RESP(x-backend)%"
+    routes:
+    - match: {prefix: "/f/direct"}
+      name: direct
+      direct_response: {status: 200, body: {inline_string: "direct"}}
+    - match: {prefix: "/f/missing"}
+      name: missing
+      route: {cluster: no-such-cluster}
+    - match: {prefix: "/r/"}
+      name: retried
+      route: {cluster: backend, retry_policy: {retry_on: 5xx}}
+    - match: {prefix: "/f/"}
+      name: formatted
+      route: {cluster: backend}
+      request_headers_to_add:
+      - header:
+          key: x-f-addr
+          value: "%DOWNSTREAM_REMOTE_ADDRESS%|%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%|\
+            %DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(8)%|%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%|\
+            %DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT%"
+      - header:
+          key: x-f-req
+          value: "%PROTOCOL%|%QUERY_PARAM(q)%|%QUERY_PARAM(missing)%|%PATH(NQ)%|%REQ(x-in):3%|\
+            %REQ(x-none?x-in)%|%REQ_MULTI(x-multi)%|%START_TIME(%Y)%|%HOSTNAME%|%ENVIRONMENT(HOME)%|\
+            %REQUESTED_SERVER_NAME%|100%%"
+      - header: {key: x-f-empty, value: "%REQ(x-none)%"}
+      - header: {key: x-f-kept, value: "%REQ(x-none)%"}
+        keep_empty_value: true
   - name: redirects
     domains: ["redirects.example.com"]
     routes:

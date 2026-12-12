@@ -2,6 +2,7 @@
 //! of the shadow request (`Filter::applyShadowPolicyHeaders` and `shadow_writer_impl.cc`).
 
 use super::mutation::HeaderMutations;
+use crate::format::StreamInfo;
 use crate::headers::HeaderMap;
 use envoy_types::pb::envoy::config::common::mutation_rules::v3::header_mutation::Action as Mutate;
 use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
@@ -85,7 +86,7 @@ impl MirrorPolicy {
 
   /// The cluster and headers of the shadow of a request with `headers`, as the router finalized
   /// them; none if the cluster header names no cluster.
-  pub fn request(&self, headers: &HeaderMap) -> Option<(String, HeaderMap)> {
+  pub fn request(&self, headers: &HeaderMap, info: &StreamInfo) -> Option<(String, HeaderMap)> {
     let cluster = match &self.target {
       Target::Cluster(c) => c.clone(),
       Target::Header(h) => {
@@ -98,7 +99,7 @@ impl MirrorPolicy {
         Mutation::Remove(name) => {
           h.remove(name);
         },
-        Mutation::Append(add) => add.apply_to_request(&mut h),
+        Mutation::Append(add) => add.apply_to_request(&mut h, info),
       }
     }
     if let Some(host) = &self.host_rewrite {
@@ -160,12 +161,20 @@ mod tests {
     })
     .unwrap();
     let (cluster, _) = p
-      .request(&headers(&[(":authority", "h"), ("x-c", "c1")]))
+      .request(
+        &headers(&[(":authority", "h"), ("x-c", "c1")]),
+        &StreamInfo::default(),
+      )
       .unwrap();
     assert_eq!(cluster, "c1");
-    assert!(p.request(&headers(&[(":authority", "h")])).is_none());
     assert!(p
-      .request(&headers(&[(":authority", "h"), ("x-c", "")]))
+      .request(&headers(&[(":authority", "h")]), &StreamInfo::default())
+      .is_none());
+    assert!(p
+      .request(
+        &headers(&[(":authority", "h"), ("x-c", "")]),
+        &StreamInfo::default()
+      )
       .is_none());
   }
 
@@ -192,14 +201,20 @@ mod tests {
       ("[::1]:80", "[::1]-shadow:80"),
       ("[::1]", "[::1]-shadow"),
     ] {
-      let (_, h) = p.request(&headers(&[(":authority", host)])).unwrap();
+      let (_, h) = p
+        .request(&headers(&[(":authority", host)]), &StreamInfo::default())
+        .unwrap();
       assert_eq!(h.get(b":authority"), Some(shadow.as_bytes()), "{host}");
     }
     let p = policy(|p| p.disable_shadow_host_suffix_append = true).unwrap();
-    let (_, h) = p.request(&headers(&[(":authority", "h")])).unwrap();
+    let (_, h) = p
+      .request(&headers(&[(":authority", "h")]), &StreamInfo::default())
+      .unwrap();
     assert_eq!(h.get(b":authority"), Some(&b"h"[..]));
     let p = policy(|p| p.host_rewrite_literal = "other".to_string()).unwrap();
-    let (_, h) = p.request(&headers(&[(":authority", "h")])).unwrap();
+    let (_, h) = p
+      .request(&headers(&[(":authority", "h")]), &StreamInfo::default())
+      .unwrap();
     assert_eq!(h.get(b":authority"), Some(&b"other"[..]));
   }
 
@@ -226,7 +241,10 @@ mod tests {
     })
     .unwrap();
     let (_, h) = p
-      .request(&headers(&[(":authority", "h"), ("x-a", "0"), ("x-c", "c")]))
+      .request(
+        &headers(&[(":authority", "h"), ("x-a", "0"), ("x-c", "c")]),
+        &StreamInfo::default(),
+      )
       .unwrap();
     assert_eq!(h.get(b"x-a"), None);
     assert_eq!(h.get(b"x-b"), Some(&b"c"[..]));

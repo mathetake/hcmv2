@@ -388,6 +388,35 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     ("mirror_direct_response", vec![req("/m/direct", mirrors)]),
+    (
+      "formatted_headers",
+      vec![req(
+        "/f/a/b?q=a%20b&x=1",
+        "Host: formats.example.com\r\nx-forwarded-for: 10.1.2.3\r\nx-in: input\r\nx-multi: \
+         1\r\nx-multi: 2\r\n",
+      )],
+    ),
+    (
+      "formatted_headers_of_a_direct_response",
+      vec![req(
+        "/f/direct",
+        "Host: formats.example.com\r\nx-in: input\r\n",
+      )],
+    ),
+    (
+      "formatted_headers_of_a_local_reply",
+      vec![req(
+        "/f/missing",
+        "Host: formats.example.com\r\nx-in: input\r\n",
+      )],
+    ),
+    (
+      "formatted_headers_of_a_retried_response",
+      vec![req(
+        "/r/fail-first",
+        "Host: formats.example.com\r\nx-in: input\r\n",
+      )],
+    ),
     ("internal_redirect", vec![req("/ir/found", redirects)]),
     (
       "internal_redirect_per_request",

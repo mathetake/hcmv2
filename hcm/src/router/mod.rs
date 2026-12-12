@@ -10,6 +10,7 @@ pub mod mutation;
 pub mod per_filter;
 mod retry;
 
+use crate::format::StreamInfo;
 use crate::headers::HeaderMap;
 use envoy_types::pb::envoy::config::core::v3::data_source::Specifier as DataSpecifier;
 use envoy_types::pb::envoy::config::route::v3::redirect_action::{
@@ -749,6 +750,15 @@ impl RouteTable {
   }
 
   /// The route's `name`; empty for the virtual host's TLS redirect.
+  /// `info` with the route's name and cluster, as the HCM sets them when it picks the route.
+  pub fn route_info<'a>(&'a self, s: &'a Selected, info: &StreamInfo<'a>) -> StreamInfo<'a> {
+    StreamInfo {
+      route_name: self.route_name(s),
+      cluster: s.cluster.as_deref(),
+      ..*info
+    }
+  }
+
   pub fn route_name(&self, s: &Selected) -> &str {
     s.route
       .map_or("", |r| self.vhosts[s.vhost].routes[r].name.as_str())
@@ -768,6 +778,7 @@ impl RouteTable {
     selected: Option<&Selected>,
     headers: &mut HeaderMap,
     settings: &RouterSettings,
+    info: &StreamInfo,
   ) -> Decision {
     let Some(s) = selected else {
       return Decision::Reply {
@@ -796,7 +807,12 @@ impl RouteTable {
           return reply;
         }
         let cluster = s.cluster.clone().unwrap_or_default();
-        let (timeouts, retry) = self.finalize_request_headers(s, vh, route, f, headers, settings);
+        let info = StreamInfo {
+          attempt_count: Some(1),
+          ..*info
+        };
+        let (timeouts, retry) =
+          self.finalize_request_headers(s, route, f, headers, settings, &info);
         let buffer_limit = route
           .request_body_buffer_limit
           .or(vh.request_body_buffer_limit)
@@ -830,7 +846,11 @@ impl RouteTable {
     if (status == 201 || (300 .. 400).contains(&status)) && headers.contains(b":path") {
       response.add(b"location", &new_uri(redirect, headers));
     }
-    self.finalize_response_headers(s, &mut response, headers);
+    let info = StreamInfo {
+      response_code_details: Some("direct_response"),
+      ..self.route_info(s, info)
+    };
+    self.finalize_response_headers(s, &mut response, headers, &info);
     Decision::Reply {
       status,
       body,
@@ -843,12 +863,14 @@ impl RouteTable {
   fn finalize_request_headers(
     &self,
     s: &Selected,
-    vh: &VirtualHost,
     route: &Route,
     f: &Forward,
     h: &mut HeaderMap,
     settings: &RouterSettings,
+    info: &StreamInfo,
   ) -> (Timeouts, Option<RetryState>) {
+    let vh = &self.vhosts[s.vhost];
+    let info = &self.route_info(s, info);
     let per_try_timeout_ms = f.per_try_timeout_ms.or(vh.per_try_timeout_ms).unwrap_or(0);
     let mut hedge_on_per_try_timeout = f
       .hedge_on_per_try_timeout
@@ -869,7 +891,7 @@ impl RouteTable {
 
     if let Some(Clusters::Weighted { clusters, .. }) = s.weighted.map(|_| &f.clusters) {
       if let Some(w) = s.weighted.and_then(|i| clusters.get(i)) {
-        w.request_mutations.apply_to_request(h);
+        w.request_mutations.apply_to_request(h, info);
         if let Some(host) = &w.host_rewrite {
           h.set_in_place(b":authority", host.as_bytes());
         }
@@ -884,7 +906,7 @@ impl RouteTable {
       levels.reverse();
     }
     for m in levels {
-      m.apply_to_request(h);
+      m.apply_to_request(h, info);
     }
 
     let hostname = match &f.host_rewrite {
@@ -981,9 +1003,15 @@ impl RouteTable {
     set_timeout_headers(timeouts, attempt.elapsed_ms, h, settings);
   }
 
-  /// Changes response headers as the route says, as `finalizeResponseHeaders` does. The TLS
-  /// redirect changes none.
-  pub fn finalize_response_headers(&self, s: &Selected, h: &mut HeaderMap, request: &HeaderMap) {
+  /// Changes response headers as the route says, as `finalizeResponseHeaders` does, with `info`
+  /// of the route. The TLS redirect changes none.
+  pub fn finalize_response_headers(
+    &self,
+    s: &Selected,
+    h: &mut HeaderMap,
+    request: &HeaderMap,
+    info: &StreamInfo,
+  ) {
     let vh = &self.vhosts[s.vhost];
     let Some(route_index) = s.route else {
       return;
@@ -991,7 +1019,9 @@ impl RouteTable {
     let route = &vh.routes[route_index];
     if let (Some(i), RouteActionKind::Forward(f)) = (s.weighted, &route.action) {
       if let Clusters::Weighted { clusters, .. } = &f.clusters {
-        clusters[i].response_mutations.apply_to_response(h, request);
+        clusters[i]
+          .response_mutations
+          .apply_to_response(h, request, info);
       }
     }
     let mut levels = [
@@ -1003,7 +1033,7 @@ impl RouteTable {
       levels.reverse();
     }
     for m in levels {
-      m.apply_to_response(h, request);
+      m.apply_to_response(h, request, info);
     }
   }
 }

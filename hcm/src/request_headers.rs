@@ -12,8 +12,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownstreamConnection {
   pub remote: Option<SocketAddr>,
+  /// The peer before the proxy protocol changed it.
+  pub direct_remote: Option<SocketAddr>,
   pub local: Option<SocketAddr>,
   pub ssl: bool,
+  pub id: u64,
+  /// The SNI of a TLS connection.
+  pub requested_server_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +148,8 @@ pub struct RequestOrigin {
   pub edge: bool,
   /// The client's address: trusted from `x-forwarded-for`, or the connection's peer.
   pub remote: Option<IpAddr>,
+  /// The same as the stream's downstream remote address: port 0 when from `x-forwarded-for`.
+  pub remote_address: Option<SocketAddr>,
 }
 
 /// `ConnectionManagerUtility::mutateRequestHeaders`.
@@ -169,12 +176,14 @@ pub fn mutate_request_headers(
   let peer = conn.remote.map(|a| a.ip());
   let connection_scheme: &[u8] = if conn.ssl { b"https" } else { b"http" };
   let mut remote = None;
+  let from_xff;
   let allow_trusted_address_checks;
   if settings.use_remote_address {
     allow_trusted_address_checks = !h.contains(b"x-forwarded-for");
     if settings.xff_num_trusted_hops > 0 {
       remote = last_address_from_xff(h, settings.xff_num_trusted_hops - 1).0;
     }
+    from_xff = remote.is_some();
     if remote.is_none() {
       remote = peer;
     }
@@ -193,6 +202,7 @@ pub fn mutate_request_headers(
     // The default original IP detection: the XFF extension, which does not append.
     let (address, single) = last_address_from_xff(h, settings.xff_num_trusted_hops);
     remote = address;
+    from_xff = address.is_some();
     allow_trusted_address_checks = address.is_some() && single;
   }
 
@@ -225,6 +235,10 @@ pub fn mutate_request_headers(
         .as_ref()
         .is_some_and(|c| c.is_internal(ip))
     });
+  let remote_address = match remote {
+    Some(ip) if from_xff => Some(SocketAddr::new(ip, 0)),
+    _ => conn.remote,
+  };
   if remote.is_none() {
     remote = peer;
   }
@@ -260,6 +274,7 @@ pub fn mutate_request_headers(
     internal,
     edge,
     remote,
+    remote_address,
   }
 }
 
@@ -452,7 +467,7 @@ mod tests {
     DownstreamConnection {
       remote: Some(remote.parse().unwrap()),
       local: Some("10.0.0.1:8080".parse().unwrap()),
-      ssl: false,
+      ..Default::default()
     }
   }
 
@@ -524,6 +539,7 @@ mod tests {
         internal: false,
         edge: false,
         remote: Some("10.1.1.1".parse().unwrap()),
+        remote_address: Some("10.1.1.1:5".parse().unwrap()),
       }
     );
     assert!(!h.contains(b"x-envoy-upstream-rq-timeout-ms"));
@@ -633,10 +649,31 @@ mod tests {
       ..settings
     };
     let mut h = headers(&[("x-forwarded-for", "2.2.2.2")]);
-    assert_eq!(
-      run(&mut h, &conn("8.8.8.8:5"), &settings).remote,
-      Some("8.8.8.8".parse().unwrap())
-    );
+    let origin = run(&mut h, &conn("8.8.8.8:5"), &settings);
+    assert_eq!(origin.remote, Some("8.8.8.8".parse().unwrap()));
+    assert_eq!(origin.remote_address, Some("8.8.8.8:5".parse().unwrap()));
+  }
+
+  #[test]
+  fn the_remote_address_from_xff_has_port_0() {
+    for use_remote_address in [false, true] {
+      let settings = HeaderSettings {
+        use_remote_address,
+        xff_num_trusted_hops: 1,
+        ..Default::default()
+      };
+      let mut h = headers(&[("x-forwarded-for", "7.7.7.7,8.8.8.8")]);
+      let origin = run(&mut h, &conn("8.8.8.8:5"), &settings);
+      let expected = if use_remote_address {
+        "8.8.8.8:0"
+      } else {
+        "7.7.7.7:0"
+      };
+      assert_eq!(origin.remote_address, Some(expected.parse().unwrap()));
+    }
+    let mut none = headers(&[]);
+    let origin = run(&mut none, &conn("1.1.1.1:5"), &HeaderSettings::default());
+    assert_eq!(origin.remote_address, Some("1.1.1.1:5".parse().unwrap()));
   }
 
   #[test]

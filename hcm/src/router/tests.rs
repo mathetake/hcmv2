@@ -127,7 +127,7 @@ fn decide(t: &RouteTable, h: &mut HeaderMap) -> Decision {
 
 fn decide_with(t: &RouteTable, h: &mut HeaderMap, settings: &RouterSettings) -> Decision {
   let selected = t.route(h, 0);
-  t.decide(selected.as_ref(), h, settings)
+  t.decide(selected.as_ref(), h, settings, &StreamInfo::default())
 }
 
 fn reply_headers(d: &Decision) -> Vec<(String, String)> {
@@ -388,7 +388,7 @@ fn route_config_errors() {
   .contains("status 99 is invalid"));
   let mut bad_header = route(prefix("/"), to("c"));
   bad_header.request_headers_to_add = vec![add(":path", "/x")];
-  assert!(err(bad_header).contains(":path"));
+  assert!(err(bad_header).contains(":-prefixed or host headers may not be modified"));
   assert!(err(route(
     prefix("/"),
     Action::Route(with(|a: &mut RouteAction| {
@@ -794,7 +794,7 @@ fn tls_redirect() {
   assert!(!t.is_route_entry(&s));
   assert_eq!(s.cluster(), None);
   let mut response = HeaderMap::new();
-  t.finalize_response_headers(&s, &mut response, &h);
+  t.finalize_response_headers(&s, &mut response, &h, &StreamInfo::default());
   assert!(
     response.is_empty(),
     "the TLS redirect adds no route headers"
@@ -888,7 +888,12 @@ fn direct_responses() {
     cluster: None,
   };
   assert_eq!(
-    reply_headers(&t.decide(Some(&s), &mut no_path, &RouterSettings::default())),
+    reply_headers(&t.decide(
+      Some(&s),
+      &mut no_path,
+      &RouterSettings::default(),
+      &StreamInfo::default(),
+    )),
     vec![("x-route".to_string(), "1".to_string())]
   );
   assert!(!t.is_route_entry(&s));
@@ -1379,7 +1384,7 @@ fn weighted_cluster_host_rewrite_comes_first() {
   let s = t.route(&h, 0).unwrap();
   assert!(t.is_route_entry(&s));
   let mut response = HeaderMap::new();
-  t.finalize_response_headers(&s, &mut response, &h);
+  t.finalize_response_headers(&s, &mut response, &h, &StreamInfo::default());
   assert_eq!(response.entries()[0].0, b"x-w-resp");
   assert_eq!(response.entries()[1].0, b"x-r-resp");
 
@@ -1434,7 +1439,7 @@ fn header_mutation_levels() {
     let h = req("a", "/");
     let s = t.route(&h, 0).unwrap();
     let mut r = HeaderMap::new();
-    t.finalize_response_headers(&s, &mut r, &h);
+    t.finalize_response_headers(&s, &mut r, &h, &StreamInfo::default());
     get(&r, "x-level")
   };
   assert_eq!(

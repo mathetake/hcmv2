@@ -1,0 +1,1067 @@
+//! Envoy's substitution formatter: the `%COMMAND(argument):length%` commands of header values,
+//! local replies and access logs.
+
+use crate::headers::HeaderMap;
+use regex::Regex;
+use std::borrow::Cow;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::OnceLock;
+
+/// What the stream knows when a format is evaluated, as Envoy's `StreamInfo`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamInfo<'a> {
+  /// When the stream started, in milliseconds since the epoch.
+  pub start_ms: u64,
+  /// When the format is evaluated, in milliseconds since the epoch.
+  pub now_ms: u64,
+  /// The client's address: trusted from `x-forwarded-for`, or the connection's peer.
+  pub remote: Option<SocketAddr>,
+  pub direct_remote: Option<SocketAddr>,
+  pub local: Option<SocketAddr>,
+  pub connection_id: u64,
+  pub requested_server_name: &'a str,
+  pub route_name: &'a str,
+  pub cluster: Option<&'a str>,
+  pub attempt_count: Option<u32>,
+  pub response_code: Option<u32>,
+  pub response_code_details: Option<&'a str>,
+}
+
+/// The HTTP parts a format can refer to, as Envoy's `Formatter::Context`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Context<'a> {
+  pub request_headers: Option<&'a HeaderMap>,
+  pub response_headers: Option<&'a HeaderMap>,
+  pub response_trailers: Option<&'a HeaderMap>,
+  pub local_reply_body: &'a [u8],
+  pub info: StreamInfo<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+  Request,
+  Response,
+  Trailers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathOption {
+  OriginalOrPath,
+  Path,
+  Original,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Address {
+  Remote,
+  DirectRemote,
+  Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddressPart {
+  WithPort,
+  WithoutPort(Option<i32>),
+  Port,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Piece {
+  Literal(Vec<u8>),
+  Header {
+    source: Source,
+    main: Vec<u8>,
+    alternative: Vec<u8>,
+    max_length: Option<usize>,
+    multi: bool,
+  },
+  HeadersBytes(Source),
+  LocalReplyBody,
+  QueryParam {
+    key: String,
+    max_length: Option<usize>,
+  },
+  Path {
+    with_query: bool,
+    option: PathOption,
+    max_length: Option<usize>,
+  },
+  Protocol,
+  ResponseCode,
+  ResponseCodeDetails {
+    allow_whitespaces: bool,
+  },
+  RouteName,
+  UpstreamCluster,
+  AttemptCount,
+  Address(Address, AddressPart),
+  ConnectionId,
+  RequestedServerName,
+  Hostname(Option<String>),
+  UniqueId,
+  StreamId,
+  Time {
+    format: TimeFormat,
+    local: bool,
+    emit: bool,
+  },
+  Constant(Vec<u8>),
+}
+
+/// A parsed format string, as Envoy's `FormatterImpl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Format {
+  pieces: Vec<Piece>,
+  omit_empty_values: bool,
+}
+
+impl Format {
+  /// `FormatterImpl::create`. Without `omit_empty_values`, a command with no value gives `-`.
+  pub fn parse(format: &str, omit_empty_values: bool) -> Result<Self, String> {
+    Ok(Self {
+      pieces: parse(format)?,
+      omit_empty_values,
+    })
+  }
+
+  /// The format has no commands.
+  pub fn is_literal(&self) -> bool {
+    self.pieces.iter().all(|p| matches!(p, Piece::Literal(_)))
+  }
+
+  pub fn format(&self, ctx: &Context) -> Vec<u8> {
+    let mut out = Vec::new();
+    for p in &self.pieces {
+      match value(p, ctx) {
+        Some(v) => out.extend_from_slice(&v),
+        None if !self.omit_empty_values => out.push(b'-'),
+        None => {},
+      }
+    }
+    out
+  }
+}
+
+fn command_regex() -> &'static Regex {
+  static RE: OnceLock<Regex> = OnceLock::new();
+  RE.get_or_init(|| Regex::new(r"^%([A-Z0-9_]+)(?:\((.*?)\))?(?::([0-9]+))?%").unwrap())
+}
+
+/// `SubstitutionFormatParser::parse`.
+fn parse(format: &str) -> Result<Vec<Piece>, String> {
+  let mut pieces = Vec::new();
+  let mut literal = Vec::new();
+  let bytes = format.as_bytes();
+  let mut pos = 0;
+  while pos < bytes.len() {
+    if bytes[pos] != b'%' {
+      literal.push(bytes[pos]);
+      pos += 1;
+      continue;
+    }
+    if bytes.get(pos + 1) == Some(&b'%') {
+      literal.push(b'%');
+      pos += 2;
+      continue;
+    }
+    if !literal.is_empty() {
+      pieces.push(Piece::Literal(std::mem::take(&mut literal)));
+    }
+    let invalid = || {
+      format!("Incorrect configuration: {format}. Couldn't find valid command at position {pos}")
+    };
+    let caps = command_regex()
+      .captures(&format[pos ..])
+      .ok_or_else(invalid)?;
+    let max_length = match caps.get(3) {
+      Some(m) => Some(m.as_str().parse::<usize>().map_err(|_| invalid())?),
+      None => None,
+    };
+    let command = &caps[1];
+    let argument = caps.get(2).map_or("", |m| m.as_str());
+    pieces.push(parse_command(command, argument, max_length)?);
+    pos += caps[0].len();
+  }
+  if !literal.is_empty() || format.is_empty() {
+    pieces.push(Piece::Literal(literal));
+  }
+  Ok(pieces)
+}
+
+/// `CommandSyntaxChecker` flags.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Syntax {
+  CommandOnly,
+  ParamsOptional,
+  ParamsOptionalLength,
+  ParamsRequiredLength,
+}
+
+fn verify(syntax: Syntax, command: &str, arg: &str, len: Option<usize>) -> Result<(), String> {
+  if syntax == Syntax::CommandOnly && (!arg.is_empty() || len.is_some()) {
+    return Err(format!("{command} does not take any parameters or length"));
+  }
+  if syntax == Syntax::ParamsRequiredLength && arg.is_empty() {
+    return Err(format!("{command} requires parameters"));
+  }
+  if !matches!(
+    syntax,
+    Syntax::ParamsOptionalLength | Syntax::ParamsRequiredLength
+  ) && len.is_some()
+  {
+    return Err(format!("{command} does not allow length to be specified."));
+  }
+  Ok(())
+}
+
+/// The commands Envoy knows that HCM v2 cannot give a value for.
+const UNSUPPORTED: &[&str] = &[
+  "ACCESS_LOG_TYPE",
+  "PER_REQUEST_STATE",
+  "GRPC_STATUS",
+  "GRPC_STATUS_NUMBER",
+  "TRACE_ID",
+  "SPAN_ID",
+  "QUERY_PARAMS",
+  "COALESCE",
+  "REQUEST_DURATION",
+  "REQUEST_TX_DURATION",
+  "RESPONSE_DURATION",
+  "RESPONSE_TX_DURATION",
+  "DOWNSTREAM_HANDSHAKE_DURATION",
+  "ROUNDTRIP_DURATION",
+  "DOWNSTREAM_CX_RTT",
+  "BYTES_RECEIVED",
+  "BYTES_RETRANSMITTED",
+  "PACKETS_RETRANSMITTED",
+  "UPSTREAM_WIRE_BYTES_RECEIVED",
+  "UPSTREAM_HEADER_BYTES_RECEIVED",
+  "UPSTREAM_DECOMPRESSED_HEADER_BYTES_RECEIVED",
+  "DOWNSTREAM_WIRE_BYTES_RECEIVED",
+  "DOWNSTREAM_HEADER_BYTES_RECEIVED",
+  "DOWNSTREAM_DECOMPRESSED_HEADER_BYTES_RECEIVED",
+  "UPSTREAM_PROTOCOL",
+  "CONNECTION_TERMINATION_DETAILS",
+  "BYTES_SENT",
+  "UPSTREAM_WIRE_BYTES_SENT",
+  "UPSTREAM_HEADER_BYTES_SENT",
+  "UPSTREAM_DECOMPRESSED_HEADER_BYTES_SENT",
+  "DOWNSTREAM_WIRE_BYTES_SENT",
+  "DOWNSTREAM_HEADER_BYTES_SENT",
+  "DOWNSTREAM_DECOMPRESSED_HEADER_BYTES_SENT",
+  "DURATION",
+  "ROUTE_RESOLUTION_TIME_US",
+  "ROUTE_RESOLUTION_COUNT",
+  "COMMON_DURATION",
+  "CUSTOM_FLAGS",
+  "RESPONSE_FLAGS",
+  "RESPONSE_FLAGS_LONG",
+  "UPSTREAM_HOST_NAME",
+  "UPSTREAM_HOST_NAME_WITHOUT_PORT",
+  "UPSTREAM_HOST",
+  "UPSTREAM_HOSTS_ATTEMPTED",
+  "UPSTREAM_HOSTS_ATTEMPTED_WITHOUT_PORT",
+  "UPSTREAM_HOST_NAMES_ATTEMPTED",
+  "UPSTREAM_HOST_NAMES_ATTEMPTED_WITHOUT_PORT",
+  "UPSTREAM_CONNECTION_ID",
+  "UPSTREAM_CONNECTION_IDS_ATTEMPTED",
+  "UPSTREAM_LOCAL_ADDRESS",
+  "UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT",
+  "UPSTREAM_LOCAL_PORT",
+  "UPSTREAM_REMOTE_ADDRESS",
+  "UPSTREAM_REMOTE_ADDRESS_WITHOUT_PORT",
+  "UPSTREAM_REMOTE_PORT",
+  "UPSTREAM_REMOTE_ADDRESS_ENDPOINT_ID",
+  "UPSTREAM_TLS_CIPHER",
+  "UPSTREAM_TLS_GROUP",
+  "UPSTREAM_TLS_VERSION",
+  "UPSTREAM_TLS_SESSION_ID",
+  "UPSTREAM_SERVER_NAME",
+  "UPSTREAM_PEER_ISSUER",
+  "UPSTREAM_PEER_CERT",
+  "UPSTREAM_PEER_SUBJECT",
+  "DOWNSTREAM_DETECTED_CLOSE_TYPE",
+  "DOWNSTREAM_DIRECT_LOCAL_ADDRESS",
+  "DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT",
+  "DOWNSTREAM_DIRECT_LOCAL_PORT",
+  "DOWNSTREAM_LOCAL_ADDRESS_ENDPOINT_ID",
+  "DOWNSTREAM_DIRECT_LOCAL_ADDRESS_ENDPOINT_ID",
+  "UPSTREAM_PEER_URI_SAN",
+  "UPSTREAM_PEER_DNS_SAN",
+  "UPSTREAM_PEER_IP_SAN",
+  "UPSTREAM_LOCAL_URI_SAN",
+  "UPSTREAM_LOCAL_DNS_SAN",
+  "UPSTREAM_LOCAL_IP_SAN",
+  "DOWNSTREAM_PEER_URI_SAN",
+  "DOWNSTREAM_PEER_DNS_SAN",
+  "DOWNSTREAM_PEER_IP_SAN",
+  "DOWNSTREAM_PEER_EMAIL_SAN",
+  "DOWNSTREAM_PEER_OTHERNAME_SAN",
+  "DOWNSTREAM_LOCAL_URI_SAN",
+  "DOWNSTREAM_LOCAL_DNS_SAN",
+  "DOWNSTREAM_LOCAL_IP_SAN",
+  "DOWNSTREAM_LOCAL_EMAIL_SAN",
+  "DOWNSTREAM_LOCAL_OTHERNAME_SAN",
+  "DOWNSTREAM_PEER_SUBJECT",
+  "DOWNSTREAM_LOCAL_SUBJECT",
+  "DOWNSTREAM_TLS_SESSION_ID",
+  "DOWNSTREAM_TLS_CIPHER",
+  "DOWNSTREAM_TLS_GROUP",
+  "DOWNSTREAM_TLS_VERSION",
+  "DOWNSTREAM_PEER_SERIAL",
+  "DOWNSTREAM_PEER_CHAIN_SERIALS",
+  "DOWNSTREAM_PEER_ISSUER",
+  "DOWNSTREAM_PEER_ISSUER_SERIAL",
+  "DOWNSTREAM_PEER_CERT",
+  "DOWNSTREAM_PEER_CERT_CHAIN",
+  "DOWNSTREAM_TRANSPORT_FAILURE_REASON",
+  "DOWNSTREAM_LOCAL_CLOSE_REASON",
+  "UPSTREAM_TRANSPORT_FAILURE_REASON",
+  "UPSTREAM_DETECTED_CLOSE_TYPE",
+  "UPSTREAM_LOCAL_CLOSE_REASON",
+  "ENVOY_VERSION",
+  "FILTER_CHAIN_NAME",
+  "LISTENER_NAME",
+  "VIRTUAL_CLUSTER_NAME",
+  "DYNAMIC_METADATA",
+  "CLUSTER_METADATA",
+  "UPSTREAM_METADATA",
+  "FILTER_STATE",
+  "UPSTREAM_FILTER_STATE",
+  "DOWNSTREAM_PEER_CERT_V_START",
+  "DOWNSTREAM_PEER_CERT_V_END",
+  "UPSTREAM_PEER_CERT_V_START",
+  "UPSTREAM_PEER_CERT_V_END",
+  "UPSTREAM_CONNECTION_POOL_READY_DURATION",
+];
+
+fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, String> {
+  use Syntax::*;
+  let header = |source, multi| -> Result<Piece, String> {
+    verify(ParamsRequiredLength, command, arg, len)?;
+    let (main, alternative) = header_pair(arg)?;
+    Ok(Piece::Header {
+      source,
+      main,
+      alternative,
+      max_length: len,
+      multi,
+    })
+  };
+  let address = |which, part| -> Result<Piece, String> {
+    match part {
+      AddressPart::WithoutPort(_) => {
+        verify(ParamsOptional, command, arg, len)?;
+        Ok(Piece::Address(
+          which,
+          AddressPart::WithoutPort(arg.parse::<i32>().ok()),
+        ))
+      },
+      _ => {
+        verify(CommandOnly, command, arg, len)?;
+        Ok(Piece::Address(which, part))
+      },
+    }
+  };
+  let only = |piece: Piece| -> Result<Piece, String> {
+    verify(CommandOnly, command, arg, len)?;
+    Ok(piece)
+  };
+  match command {
+    "REQ" | "REQUEST_HEADER" | "STREAM_INFO_REQ" => header(Source::Request, false),
+    "REQ_MULTI" | "REQUEST_HEADER_MULTI" => header(Source::Request, true),
+    "RESP" | "RESPONSE_HEADER" => header(Source::Response, false),
+    "RESP_MULTI" | "RESPONSE_HEADER_MULTI" => header(Source::Response, true),
+    "TRAILER" | "RESPONSE_TRAILER" => header(Source::Trailers, false),
+    "TRAILER_MULTI" | "RESPONSE_TRAILER_MULTI" => header(Source::Trailers, true),
+    "LOCAL_REPLY_BODY" => only(Piece::LocalReplyBody),
+    "REQUEST_HEADERS_BYTES" => only(Piece::HeadersBytes(Source::Request)),
+    "RESPONSE_HEADERS_BYTES" => only(Piece::HeadersBytes(Source::Response)),
+    "RESPONSE_TRAILERS_BYTES" => only(Piece::HeadersBytes(Source::Trailers)),
+    "QUERY_PARAM" => {
+      verify(ParamsRequiredLength, command, arg, len)?;
+      Ok(Piece::QueryParam {
+        key: arg.to_string(),
+        max_length: len,
+      })
+    },
+    "PATH" => {
+      verify(ParamsOptionalLength, command, arg, len)?;
+      let mut parts = arg.split(':');
+      let query = parts.next().unwrap_or("");
+      let option = parts.next().unwrap_or("");
+      let with_query = match query {
+        "WQ" | "" => true,
+        "NQ" => false,
+        _ => {
+          return Err(format!(
+            "Invalid PATH option: '{query}', only 'WQ'/'NQ' are allowed"
+          ))
+        },
+      };
+      let option = match option {
+        "ORIG" => PathOption::Original,
+        "PATH" => PathOption::Path,
+        "ORIG_OR_PATH" | "" => PathOption::OriginalOrPath,
+        _ => {
+          return Err(format!(
+            "Invalid PATH option: '{option}', only 'ORIG'/'PATH'/'ORIG_OR_PATH' are allowed"
+          ))
+        },
+      };
+      Ok(Piece::Path {
+        with_query,
+        option,
+        max_length: len,
+      })
+    },
+    "PROTOCOL" => only(Piece::Protocol),
+    "RESPONSE_CODE" => only(Piece::ResponseCode),
+    "RESPONSE_CODE_DETAILS" => {
+      verify(ParamsOptional, command, arg, len)?;
+      Ok(Piece::ResponseCodeDetails {
+        allow_whitespaces: arg == "ALLOW_WHITESPACES",
+      })
+    },
+    "ROUTE_NAME" => only(Piece::RouteName),
+    "UPSTREAM_CLUSTER" | "UPSTREAM_CLUSTER_RAW" => only(Piece::UpstreamCluster),
+    "UPSTREAM_REQUEST_ATTEMPT_COUNT" => only(Piece::AttemptCount),
+    "DOWNSTREAM_REMOTE_ADDRESS" => address(Address::Remote, AddressPart::WithPort),
+    "DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT" => {
+      address(Address::Remote, AddressPart::WithoutPort(None))
+    },
+    "DOWNSTREAM_REMOTE_PORT" => address(Address::Remote, AddressPart::Port),
+    "DOWNSTREAM_DIRECT_REMOTE_ADDRESS" => address(Address::DirectRemote, AddressPart::WithPort),
+    "DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT" => {
+      address(Address::DirectRemote, AddressPart::WithoutPort(None))
+    },
+    "DOWNSTREAM_DIRECT_REMOTE_PORT" => address(Address::DirectRemote, AddressPart::Port),
+    "DOWNSTREAM_LOCAL_ADDRESS" => address(Address::Local, AddressPart::WithPort),
+    "DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT" => {
+      address(Address::Local, AddressPart::WithoutPort(None))
+    },
+    "DOWNSTREAM_LOCAL_PORT" => address(Address::Local, AddressPart::Port),
+    "CONNECTION_ID" => only(Piece::ConnectionId),
+    "REQUESTED_SERVER_NAME" => {
+      verify(ParamsOptional, command, arg, len)?;
+      if !arg.is_empty() {
+        return Err(format!(
+          "command %{command}({arg})% is not supported yet: only %{command}% is"
+        ));
+      }
+      Ok(Piece::RequestedServerName)
+    },
+    "HOSTNAME" => only(Piece::Hostname(hostname())),
+    "UNIQUE_ID" => only(Piece::UniqueId),
+    "STREAM_ID" => only(Piece::StreamId),
+    "START_TIME" | "START_TIME_LOCAL" | "EMIT_TIME" | "EMIT_TIME_LOCAL" => {
+      verify(ParamsOptional, command, arg, len)?;
+      if has_newline_specifier(arg) {
+        return Err("Invalid header configuration. Format string contains newline.".to_string());
+      }
+      let local = command.ends_with("_LOCAL");
+      Ok(Piece::Time {
+        format: TimeFormat::new(arg, local),
+        local,
+        emit: command.starts_with("EMIT"),
+      })
+    },
+    "ENVIRONMENT" => {
+      verify(ParamsRequiredLength, command, arg, len)?;
+      let value = std::env::var_os(arg).map_or(b"-".to_vec(), |v| {
+        let mut v = v.into_encoded_bytes();
+        v.truncate(len.unwrap_or(usize::MAX));
+        v
+      });
+      Ok(Piece::Constant(value))
+    },
+    _ if UNSUPPORTED.contains(&command) => Err(format!("command %{command}% is not supported yet")),
+    _ => Err(format!("Not supported field in StreamInfo: {command}")),
+  }
+}
+
+/// `SubstitutionFormatUtils::parseSubcommandHeaders`.
+fn header_pair(arg: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+  let mut parts = arg.split('?');
+  let main = parts.next().unwrap_or("").to_ascii_lowercase();
+  let alternative = parts.next().unwrap_or("").to_ascii_lowercase();
+  if parts.next().is_some() {
+    return Err(format!(
+      "More than 1 alternative header specified in token: {arg}"
+    ));
+  }
+  if !header_name_is_valid(&main) || !header_name_is_valid(&alternative) {
+    return Err(
+      "Invalid header configuration. Format string contains invalid characters.".to_string(),
+    );
+  }
+  Ok((main.into_bytes(), alternative.into_bytes()))
+}
+
+/// `HeaderUtility::headerNameIsValid`.
+fn header_name_is_valid(name: &str) -> bool {
+  let name = match name.strip_prefix(':') {
+    Some("") => return false,
+    Some(rest) => rest,
+    None => name,
+  };
+  name
+    .bytes()
+    .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c))
+}
+
+fn has_newline_specifier(format: &str) -> bool {
+  static RE: OnceLock<Regex> = OnceLock::new();
+  RE.get_or_init(|| Regex::new(r"%[-_0^#]*[1-9]*(E|O)?n").unwrap())
+    .is_match(format)
+}
+
+fn hostname() -> Option<String> {
+  let mut buf = [0u8; 256];
+  // SAFETY: the buffer is valid for its length, and gethostname writes at most that many bytes.
+  let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+  if rc != 0 {
+    return None;
+  }
+  let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+  Some(String::from_utf8_lossy(&buf[.. end]).into_owned())
+}
+
+fn truncate(v: &[u8], max_length: Option<usize>) -> &[u8] {
+  &v[.. max_length.map_or(v.len(), |l| l.min(v.len()))]
+}
+
+fn headers<'a>(ctx: &Context<'a>, source: Source) -> Option<&'a HeaderMap> {
+  match source {
+    Source::Request => ctx.request_headers,
+    Source::Response => ctx.response_headers,
+    Source::Trailers => ctx.response_trailers,
+  }
+}
+
+fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
+  let info = &ctx.info;
+  let owned = |s: String| Some(Cow::Owned(s.into_bytes()));
+  match p {
+    Piece::Literal(s) | Piece::Constant(s) => Some(Cow::Borrowed(s)),
+    Piece::Header {
+      source,
+      main,
+      alternative,
+      max_length,
+      multi,
+    } => {
+      let map = headers(ctx, *source)?;
+      let name = if map.contains(main) {
+        main
+      } else if !alternative.is_empty() && map.contains(alternative) {
+        alternative
+      } else {
+        return None;
+      };
+      if *multi {
+        let joined = map.get_all(name).join(&b","[..]);
+        Some(Cow::Owned(truncate(&joined, *max_length).to_vec()))
+      } else {
+        Some(Cow::Borrowed(truncate(map.get(name)?, *max_length)))
+      }
+    },
+    Piece::HeadersBytes(source) => {
+      let size: usize =
+        headers(ctx, *source).map_or(0, |m| m.iter().map(|(k, v)| k.len() + v.len()).sum());
+      owned(size.to_string())
+    },
+    Piece::LocalReplyBody => Some(Cow::Borrowed(ctx.local_reply_body)),
+    Piece::QueryParam { key, max_length } => {
+      let path = ctx.request_headers?.get(b":path")?;
+      let (_, v) = crate::router::matcher::query_params(path)
+        .into_iter()
+        .find(|(k, _)| percent_decode(k.as_bytes()) == key.as_bytes())?;
+      Some(Cow::Owned(
+        truncate(&percent_decode(v.as_bytes()), *max_length).to_vec(),
+      ))
+    },
+    Piece::Path {
+      with_query,
+      option,
+      max_length,
+    } => {
+      let h = ctx.request_headers?;
+      let original = h.get(b"x-envoy-original-path").unwrap_or_default();
+      let path = h.get(b":path").unwrap_or_default();
+      let mut v = match option {
+        PathOption::OriginalOrPath if original.is_empty() => path,
+        PathOption::OriginalOrPath | PathOption::Original => original,
+        PathOption::Path => path,
+      };
+      if v.is_empty() {
+        return None;
+      }
+      if !with_query {
+        if let Some(i) = v.iter().position(|&c| c == b'?') {
+          v = &v[.. i];
+        }
+      }
+      Some(Cow::Borrowed(truncate(v, *max_length)))
+    },
+    Piece::Protocol => Some(Cow::Borrowed(b"HTTP/1.1")),
+    Piece::ResponseCode => owned(info.response_code.unwrap_or(0).to_string()),
+    Piece::ResponseCodeDetails { allow_whitespaces } => {
+      let d = info.response_code_details?;
+      if *allow_whitespaces {
+        return Some(Cow::Borrowed(d.as_bytes()));
+      }
+      Some(Cow::Owned(
+        d.bytes()
+          .map(|c| {
+            if c.is_ascii_whitespace() || c == 0x0b {
+              b'_'
+            } else {
+              c
+            }
+          })
+          .collect(),
+      ))
+    },
+    Piece::RouteName => {
+      (!info.route_name.is_empty()).then_some(Cow::Borrowed(info.route_name.as_bytes()))
+    },
+    Piece::UpstreamCluster => info
+      .cluster
+      .filter(|c| !c.is_empty())
+      .map(|c| Cow::Borrowed(c.as_bytes())),
+    Piece::AttemptCount => owned(info.attempt_count.unwrap_or(0).to_string()),
+    Piece::Address(which, part) => {
+      let a = match which {
+        Address::Remote => info.remote,
+        Address::DirectRemote => info.direct_remote,
+        Address::Local => info.local,
+      }?;
+      owned(match part {
+        AddressPart::WithPort => a.to_string(),
+        AddressPart::WithoutPort(None) => a.ip().to_string(),
+        AddressPart::WithoutPort(Some(len)) => masked(a.ip(), *len),
+        AddressPart::Port => a.port().to_string(),
+      })
+    },
+    Piece::ConnectionId => owned(info.connection_id.to_string()),
+    Piece::RequestedServerName => (!info.requested_server_name.is_empty())
+      .then_some(Cow::Borrowed(info.requested_server_name.as_bytes())),
+    Piece::Hostname(h) => h.as_ref().map(|h| Cow::Borrowed(h.as_bytes())),
+    Piece::UniqueId => owned(uuid::Uuid::new_v4().to_string()),
+    Piece::StreamId => {
+      let id = ctx.request_headers?.get(b"x-request-id")?;
+      (!id.is_empty()).then_some(Cow::Borrowed(id))
+    },
+    Piece::Time {
+      format,
+      local,
+      emit,
+    } => {
+      let ms = if *emit { info.now_ms } else { info.start_ms };
+      owned(format.format(ms, *local))
+    },
+  }
+}
+
+/// `Http::Utility::PercentEncoding::decode`.
+fn percent_decode(s: &[u8]) -> Vec<u8> {
+  let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+  let mut out = Vec::with_capacity(s.len());
+  let mut i = 0;
+  while i < s.len() {
+    if s[i] == b'%' && i + 2 < s.len() {
+      if let (Some(hi), Some(lo)) = (hex(s[i + 1]), hex(s[i + 2])) {
+        out.push(hi * 16 + lo);
+        i += 3;
+        continue;
+      }
+    }
+    out.push(s[i]);
+    i += 1;
+  }
+  out
+}
+
+/// `CidrRange::asString` of the address masked to `len` bits.
+fn masked(ip: IpAddr, len: i32) -> String {
+  match ip {
+    IpAddr::V4(v4) => {
+      let Ok(len @ 0 ..= 32) = u32::try_from(len) else {
+        return String::new();
+      };
+      let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
+      format!("{}/{len}", std::net::Ipv4Addr::from(u32::from(v4) & mask))
+    },
+    IpAddr::V6(v6) => {
+      let Ok(len @ 0 ..= 128) = u32::try_from(len) else {
+        return String::new();
+      };
+      let mask = u128::MAX.checked_shl(128 - len).unwrap_or(0);
+      format!("{}/{len}", std::net::Ipv6Addr::from(u128::from(v6) & mask))
+    },
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subsecond {
+  /// `%f`, `%3f` and `%*f`.
+  Envoy,
+  /// `%E3S` and `%E*S`: the dot and digits after the seconds.
+  AbslS,
+  /// `%E3f` and `%E*f`.
+  AbslF,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TimeSpec {
+  Strftime(String),
+  Seconds,
+  /// Digits of the subseconds; a width of 0 keeps the significant ones.
+  Subseconds(Subsecond, u8),
+}
+
+/// Envoy's `DateFormatter`: `strftime` with Envoy's `%s` and subsecond specifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeFormat(Vec<TimeSpec>);
+
+impl TimeFormat {
+  fn new(format: &str, local: bool) -> Self {
+    if format.is_empty() {
+      return Self::parse(
+        if local {
+          "%Y-%m-%dT%H:%M:%E3S%z"
+        } else {
+          "%Y-%m-%dT%H:%M:%E3SZ"
+        },
+      );
+    }
+    Self::parse(format)
+  }
+
+  fn parse(format: &str) -> Self {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"%[1-9*]?f|%s|%E[1-9*][Sf]").unwrap());
+    let mut specs = Vec::new();
+    let mut rest = format;
+    while let Some(m) = re.find(rest) {
+      let mut prefix = rest[.. m.start()].to_string();
+      let s = m.as_str().as_bytes();
+      let width = |c: u8| if c == b'*' { 0 } else { c - b'0' };
+      let spec = match s.len() {
+        2 if s[1] == b's' => TimeSpec::Seconds,
+        2 => TimeSpec::Subseconds(Subsecond::Envoy, 9),
+        3 => TimeSpec::Subseconds(Subsecond::Envoy, width(s[1])),
+        _ if s[3] == b'S' => {
+          prefix.push_str("%S");
+          TimeSpec::Subseconds(Subsecond::AbslS, width(s[2]))
+        },
+        _ => TimeSpec::Subseconds(Subsecond::AbslF, width(s[2])),
+      };
+      if !prefix.is_empty() {
+        specs.push(TimeSpec::Strftime(prefix));
+      }
+      specs.push(spec);
+      rest = &rest[m.end() ..];
+    }
+    if !rest.is_empty() {
+      specs.push(TimeSpec::Strftime(rest.to_string()));
+    }
+    Self(specs)
+  }
+
+  fn format(&self, ms: u64, local: bool) -> String {
+    let secs = ms / 1000;
+    let nanos = format!("{:09}", (ms % 1000) * 1_000_000);
+    let mut out = String::new();
+    for spec in &self.0 {
+      match spec {
+        TimeSpec::Strftime(f) => out.push_str(&strftime(f, secs, local)),
+        TimeSpec::Seconds => out.push_str(&secs.to_string()),
+        TimeSpec::Subseconds(kind, width) => {
+          let width = match *width {
+            0 => nanos.trim_end_matches('0').len(),
+            w => usize::from(w),
+          };
+          if *kind == Subsecond::AbslS {
+            if width > 0 {
+              out.push('.');
+              out.push_str(&nanos[.. width]);
+            }
+          } else {
+            out.push_str(&nanos[.. width.max(1)]);
+          }
+        },
+      }
+    }
+    out
+  }
+}
+
+/// `absl::FormatTime` of a format without subsecond specifiers.
+fn strftime(format: &str, secs: u64, local: bool) -> String {
+  if !format.contains('%') {
+    return format.to_string();
+  }
+  let Ok(t) = libc::time_t::try_from(secs) else {
+    return String::new();
+  };
+  // SAFETY: tm is plain data that gmtime_r and localtime_r fill in.
+  let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+  // SAFETY: both pointers are valid for the call.
+  unsafe {
+    if local {
+      libc::localtime_r(&t, &mut tm);
+    } else {
+      libc::gmtime_r(&t, &mut tm);
+    }
+  }
+  let offset = if local { tm.tm_gmtoff } else { 0 };
+  let sign = if offset < 0 { '-' } else { '+' };
+  let format = format
+    .replace(
+      "%Ez",
+      &format!(
+        "{sign}{:02}:{:02}",
+        offset.abs() / 3600,
+        offset.abs() / 60 % 60
+      ),
+    )
+    .replace("%E4Y", &format!("{:04}", i64::from(tm.tm_year) + 1900));
+  let format = if local {
+    format
+  } else {
+    format.replace("%Z", "UTC")
+  };
+  let Ok(c) = std::ffi::CString::new(format) else {
+    return String::new();
+  };
+  let mut buf = vec![0u8; 256];
+  loop {
+    // SAFETY: the buffer is valid for its length and tm was filled in above.
+    let n = unsafe { libc::strftime(buf.as_mut_ptr().cast(), buf.len(), c.as_ptr(), &tm) };
+    if n > 0 || buf.len() >= 64 * 1024 {
+      buf.truncate(n);
+      return String::from_utf8_lossy(&buf).into_owned();
+    }
+    let len = buf.len();
+    buf.resize(len * 4, 0);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for (k, v) in pairs {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    h
+  }
+
+  fn info() -> StreamInfo<'static> {
+    StreamInfo {
+      // 2024-03-05T06:07:08.009Z
+      start_ms: 1_709_618_828_009,
+      now_ms: 1_709_618_829_120,
+      remote: Some("10.1.2.3:0".parse().unwrap()),
+      direct_remote: Some("127.0.0.1:5555".parse().unwrap()),
+      local: Some("[::1]:10000".parse().unwrap()),
+      connection_id: 7,
+      requested_server_name: "sni.example.com",
+      route_name: "r1",
+      cluster: Some("backend"),
+      attempt_count: Some(2),
+      response_code: Some(503),
+      response_code_details: Some("upstream reset before response"),
+    }
+  }
+
+  fn fmt(format: &str) -> String {
+    let req = headers(&[
+      (":path", "/a/b?x=1&y=%20z"),
+      ("x-request-id", "rid"),
+      ("x-multi", "1"),
+      ("x-multi", "2"),
+    ]);
+    let resp = headers(&[(":status", "503"), ("x-resp", "rv")]);
+    let ctx = Context {
+      request_headers: Some(&req),
+      response_headers: Some(&resp),
+      response_trailers: None,
+      local_reply_body: b"body",
+      info: info(),
+    };
+    String::from_utf8(Format::parse(format, false).unwrap().format(&ctx)).unwrap()
+  }
+
+  fn err(format: &str) -> String {
+    Format::parse(format, false).unwrap_err()
+  }
+
+  #[test]
+  fn headers_and_alternatives() {
+    assert_eq!(fmt("%REQ(:PATH)%"), "/a/b?x=1&y=%20z");
+    assert_eq!(fmt("%REQ(:path):4%"), "/a/b");
+    assert_eq!(fmt("%REQ(x-none?x-request-id)%"), "rid");
+    assert_eq!(fmt("%REQ(x-none)%|%REQ(x-none):3%"), "-|-");
+    assert_eq!(fmt("%REQ(x-multi)% %REQ_MULTI(x-multi)%"), "1 1,2");
+    assert_eq!(fmt("%RESP(x-resp)% %RESPONSE_HEADER(x-resp):1%"), "rv r");
+    assert_eq!(fmt("%TRAILER(x)%"), "-");
+    assert_eq!(fmt("%LOCAL_REPLY_BODY%"), "body");
+    assert_eq!(
+      fmt("%REQUEST_HEADERS_BYTES% %RESPONSE_TRAILERS_BYTES%"),
+      "51 0"
+    );
+  }
+
+  #[test]
+  fn query_and_path() {
+    assert_eq!(
+      fmt("%QUERY_PARAM(x)% %QUERY_PARAM(y)% %QUERY_PARAM(z)%"),
+      "1  z -"
+    );
+    assert_eq!(
+      fmt("%PATH% %PATH(NQ)% %PATH(WQ:ORIG)%"),
+      "/a/b?x=1&y=%20z /a/b -"
+    );
+    assert_eq!(fmt("%PATH(NQ:PATH):2%"), "/a");
+    assert_eq!(
+      err("%PATH(XQ)%"),
+      "Invalid PATH option: 'XQ', only 'WQ'/'NQ' are allowed"
+    );
+    assert_eq!(
+      err("%PATH(WQ:NOPE)%"),
+      "Invalid PATH option: 'NOPE', only 'ORIG'/'PATH'/'ORIG_OR_PATH' are allowed"
+    );
+  }
+
+  #[test]
+  fn stream_info_values() {
+    assert_eq!(
+      fmt("%PROTOCOL% %RESPONSE_CODE% %ROUTE_NAME% %UPSTREAM_CLUSTER% %UPSTREAM_CLUSTER_RAW%"),
+      "HTTP/1.1 503 r1 backend backend"
+    );
+    assert_eq!(
+      fmt("%RESPONSE_CODE_DETAILS%|%RESPONSE_CODE_DETAILS(ALLOW_WHITESPACES)%"),
+      "upstream_reset_before_response|upstream reset before response"
+    );
+    assert_eq!(
+      fmt("%UPSTREAM_REQUEST_ATTEMPT_COUNT% %CONNECTION_ID% %REQUESTED_SERVER_NAME% %STREAM_ID%"),
+      "2 7 sni.example.com rid"
+    );
+    assert_eq!(fmt("%UNIQUE_ID%").len(), 36);
+    assert!(!fmt("%HOSTNAME%").is_empty());
+  }
+
+  #[test]
+  fn addresses() {
+    assert_eq!(
+      fmt(
+        "%DOWNSTREAM_REMOTE_ADDRESS% %DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% \
+         %DOWNSTREAM_REMOTE_PORT%"
+      ),
+      "10.1.2.3:0 10.1.2.3 0"
+    );
+    assert_eq!(
+      fmt("%DOWNSTREAM_DIRECT_REMOTE_ADDRESS% %DOWNSTREAM_DIRECT_REMOTE_PORT%"),
+      "127.0.0.1:5555 5555"
+    );
+    assert_eq!(
+      fmt(
+        "%DOWNSTREAM_LOCAL_ADDRESS% %DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT% \
+         %DOWNSTREAM_LOCAL_PORT%"
+      ),
+      "[::1]:10000 ::1 10000"
+    );
+    assert_eq!(
+      fmt(
+        "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(16)%|%DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT(8)%"
+      ),
+      "10.1.0.0/16|::/8"
+    );
+    assert_eq!(fmt("%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(33)%"), "");
+    assert_eq!(
+      fmt("%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(x)%"),
+      "10.1.2.3"
+    );
+  }
+
+  #[test]
+  fn times() {
+    assert_eq!(fmt("%START_TIME%"), "2024-03-05T06:07:08.009Z");
+    assert_eq!(fmt("%EMIT_TIME(%s)%"), "1709618829");
+    assert_eq!(fmt("%START_TIME(%s.%3f)%"), "1709618828.009");
+    assert_eq!(
+      fmt("%START_TIME(%f|%*f|%E*S|%E6S|%E2f)%"),
+      "009000000|009|08.009|08.009000|00"
+    );
+    assert_eq!(
+      fmt("%START_TIME(%Y/%m/%d %H:%M:%S %Z %z %Ez)%"),
+      "2024/03/05 06:07:08 UTC +0000 +00:00"
+    );
+    assert_eq!(
+      err("%START_TIME(%Y%n)%"),
+      "Invalid header configuration. Format string contains newline."
+    );
+  }
+
+  #[test]
+  fn literals_escapes_and_empty_values() {
+    assert_eq!(fmt(""), "");
+    assert_eq!(fmt("100%% %%REQ(x)%%"), "100% %REQ(x)%");
+    let ctx = Context::default();
+    let f = Format::parse("a%ROUTE_NAME%b%RESPONSE_CODE%", true).unwrap();
+    assert_eq!(f.format(&ctx), b"ab0");
+    assert!(Format::parse("plain", true).unwrap().is_literal());
+    assert!(!Format::parse("%PROTOCOL%", true).unwrap().is_literal());
+  }
+
+  #[test]
+  fn environment() {
+    assert_eq!(fmt("%ENVIRONMENT(HCM_V2_FORMAT_TEST_UNSET)%"), "-");
+    let path = std::env::var("PATH").unwrap_or_default();
+    assert_eq!(fmt("%ENVIRONMENT(PATH):3%"), &path[.. 3.min(path.len())]);
+  }
+
+  #[test]
+  fn syntax_errors() {
+    assert_eq!(
+      err("a %REQ(x"),
+      "Incorrect configuration: a %REQ(x. Couldn't find valid command at position 2"
+    );
+    assert_eq!(err("%NOPE%"), "Not supported field in StreamInfo: NOPE");
+    assert_eq!(
+      err("%BYTES_SENT%"),
+      "command %BYTES_SENT% is not supported yet"
+    );
+    assert_eq!(
+      err("%PROTOCOL(x)%"),
+      "PROTOCOL does not take any parameters or length"
+    );
+    assert_eq!(
+      err("%PROTOCOL:3%"),
+      "PROTOCOL does not take any parameters or length"
+    );
+    assert_eq!(err("%REQ%"), "REQ requires parameters");
+    assert_eq!(
+      err("%START_TIME:3%"),
+      "START_TIME does not allow length to be specified."
+    );
+    assert_eq!(
+      err("%REQ(a?b?c)%"),
+      "More than 1 alternative header specified in token: a?b?c"
+    );
+    assert_eq!(
+      err("%REQ(a b)%"),
+      "Invalid header configuration. Format string contains invalid characters."
+    );
+    assert_eq!(
+      err("%REQ(:)%"),
+      "Invalid header configuration. Format string contains invalid characters."
+    );
+    assert!(err("%REQUESTED_SERVER_NAME(x)%").contains("not supported yet"));
+  }
+}

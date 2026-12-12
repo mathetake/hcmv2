@@ -1,5 +1,6 @@
 //! `request_headers_to_add` and friends: Envoy's `Router::HeaderParser`.
 
+use crate::format::{Context, Format, StreamInfo};
 use crate::headers::HeaderMap;
 use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
 use envoy_types::pb::envoy::config::core::v3::HeaderValueOption;
@@ -12,30 +13,12 @@ enum AppendAction {
   OverwriteIfExists,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Piece {
-  Literal(String),
-  /// `%REQ(name?alternative):max_length%` and `%RESP(...)%`.
-  Header {
-    response: bool,
-    names: Vec<Vec<u8>>,
-    max_length: Option<usize>,
-  },
-  Protocol,
-}
-
 #[derive(Debug, Clone)]
 struct HeaderToAdd {
   key: Vec<u8>,
-  value: Vec<Piece>,
+  value: Format,
   action: AppendAction,
   keep_empty_value: bool,
-}
-
-/// The values a header value format can refer to.
-struct FormatContext<'a> {
-  request_headers: Option<&'a HeaderMap>,
-  response_headers: Option<&'a HeaderMap>,
 }
 
 /// One level's headers to add and remove.
@@ -45,34 +28,23 @@ pub struct HeaderMutations {
   remove: Vec<Vec<u8>>,
 }
 
+/// `HeaderUtility::isModifiableHeader`.
+fn modifiable(name: &str) -> bool {
+  !name.starts_with(':') && !name.eq_ignore_ascii_case("host")
+}
+
 impl HeaderMutations {
   pub fn new(add: &[HeaderValueOption], remove: &[String]) -> Result<Self, String> {
     let mut out = Self::default();
-    for name in remove {
-      let name = name.to_ascii_lowercase();
-      if name.starts_with(':') || name == "host" {
-        return Err(format!("cannot remove header '{name}'"));
-      }
-      out.remove.push(name.into_bytes());
-    }
     for option in add {
       let Some(header) = &option.header else {
         return Err("header value option without a header".to_string());
-      };
-      let key = header.key.to_ascii_lowercase();
-      if key.starts_with(':') || key == "host" {
-        return Err(format!("cannot add header '{key}'"));
-      }
-      let raw = if header.raw_value.is_empty() {
-        header.value.clone()
-      } else {
-        String::from_utf8_lossy(&header.raw_value).into_owned()
       };
       #[allow(deprecated)]
       let action = match &option.append {
         Some(append) => {
           if option.append_action != HeaderAppendAction::AppendIfExistsOrAdd as i32 {
-            return Err("both append and append_action are set".to_string());
+            return Err("Both append and append_action are set and it's not allowed".to_string());
           }
           if append.value {
             AppendAction::AppendIfExistsOrAdd
@@ -88,12 +60,21 @@ impl HeaderMutations {
           _ => return Err(format!("unknown append_action {}", option.append_action)),
         },
       };
+      if !modifiable(&header.key) {
+        return Err(":-prefixed or host headers may not be modified".to_string());
+      }
       out.add.push(HeaderToAdd {
-        key: key.into_bytes(),
-        value: parse_format(&raw)?,
+        key: header.key.to_ascii_lowercase().into_bytes(),
+        value: Format::parse(&header.value, true)?,
         action,
         keep_empty_value: option.keep_empty_value,
       });
+    }
+    for name in remove {
+      if !modifiable(name) {
+        return Err(":-prefixed or host headers may not be removed".to_string());
+      }
+      out.remove.push(name.to_ascii_lowercase().into_bytes());
     }
     Ok(out)
   }
@@ -104,16 +85,16 @@ impl HeaderMutations {
 
   /// `HeaderParser::evaluateHeaders` on request headers: removes, then overwrites, then appends.
   /// Values are formatted against the headers as they are after the removals.
-  pub fn apply_to_request(&self, headers: &mut HeaderMap) {
-    self.apply(headers, None);
+  pub fn apply_to_request(&self, headers: &mut HeaderMap, info: &StreamInfo) {
+    self.apply(headers, None, info);
   }
 
   /// The same on response headers, of a response to `request`.
-  pub fn apply_to_response(&self, headers: &mut HeaderMap, request: &HeaderMap) {
-    self.apply(headers, Some(request));
+  pub fn apply_to_response(&self, headers: &mut HeaderMap, request: &HeaderMap, info: &StreamInfo) {
+    self.apply(headers, Some(request), info);
   }
 
-  fn apply(&self, headers: &mut HeaderMap, request: Option<&HeaderMap>) {
+  fn apply(&self, headers: &mut HeaderMap, request: Option<&HeaderMap>, info: &StreamInfo) {
     if self.is_empty() {
       return;
     }
@@ -121,20 +102,16 @@ impl HeaderMutations {
       headers.remove(name);
     }
     let current = headers.clone();
-    let ctx = match request {
-      None => FormatContext {
-        request_headers: Some(&current),
-        response_headers: None,
-      },
-      Some(request) => FormatContext {
-        request_headers: Some(request),
-        response_headers: Some(&current),
-      },
+    let ctx = Context {
+      request_headers: Some(request.unwrap_or(&current)),
+      response_headers: request.map(|_| &current),
+      info: *info,
+      ..Context::default()
     };
     let mut overwrite = Vec::new();
     let mut append = Vec::new();
     for h in &self.add {
-      let value = format(&h.value, &ctx);
+      let value = h.value.format(&ctx);
       if value.is_empty() && !h.keep_empty_value {
         continue;
       }
@@ -164,94 +141,6 @@ impl HeaderMutations {
       }
     }
   }
-}
-
-fn format(pieces: &[Piece], ctx: &FormatContext) -> Vec<u8> {
-  let mut out = Vec::new();
-  for p in pieces {
-    match p {
-      Piece::Literal(s) => out.extend_from_slice(s.as_bytes()),
-      Piece::Protocol => out.extend_from_slice(b"HTTP/1.1"),
-      Piece::Header {
-        response,
-        names,
-        max_length,
-      } => {
-        let map = if *response {
-          ctx.response_headers
-        } else {
-          ctx.request_headers
-        };
-        let value = map.and_then(|m| names.iter().find_map(|n| m.get(n)));
-        if let Some(v) = value {
-          let v = &v[.. max_length.map_or(v.len(), |l| l.min(v.len()))];
-          out.extend_from_slice(v);
-        }
-      },
-    }
-  }
-  out
-}
-
-/// Parses a header value format: literal text, `%%` for `%`, and the commands HCM v2 supports.
-fn parse_format(s: &str) -> Result<Vec<Piece>, String> {
-  let mut pieces = Vec::new();
-  let mut literal = String::new();
-  let mut rest = s;
-  while let Some(i) = rest.find('%') {
-    literal.push_str(&rest[.. i]);
-    rest = &rest[i + 1 ..];
-    if let Some(r) = rest.strip_prefix('%') {
-      literal.push('%');
-      rest = r;
-      continue;
-    }
-    let Some(end) = rest.find('%') else {
-      return Err(format!(
-        "invalid header value format '{s}': unterminated command"
-      ));
-    };
-    let command = &rest[.. end];
-    rest = &rest[end + 1 ..];
-    if !literal.is_empty() {
-      pieces.push(Piece::Literal(std::mem::take(&mut literal)));
-    }
-    pieces.push(parse_command(command).ok_or_else(|| {
-      format!("header value format '{s}': command %{command}% is not supported yet")
-    })?);
-  }
-  literal.push_str(rest);
-  if !literal.is_empty() {
-    pieces.push(Piece::Literal(literal));
-  }
-  Ok(pieces)
-}
-
-fn parse_command(command: &str) -> Option<Piece> {
-  if command == "PROTOCOL" {
-    return Some(Piece::Protocol);
-  }
-  let (response, rest) = match command.strip_prefix("REQ(") {
-    Some(r) => (false, r),
-    None => (true, command.strip_prefix("RESP(")?),
-  };
-  let (args, tail) = rest.split_once(')')?;
-  let max_length = match tail {
-    "" => None,
-    t => Some(t.strip_prefix(':')?.parse().ok()?),
-  };
-  let names: Vec<Vec<u8>> = args
-    .split('?')
-    .map(|n| n.trim().to_ascii_lowercase().into_bytes())
-    .collect();
-  if names.is_empty() || names.len() > 2 || names.iter().any(|n| n.is_empty()) {
-    return None;
-  }
-  Some(Piece::Header {
-    response,
-    names,
-    max_length,
-  })
 }
 
 #[cfg(test)]
@@ -324,7 +213,7 @@ mod tests {
       ("x-over", "old2"),
       ("last", "l"),
     ]);
-    m.apply_to_request(&mut h);
+    m.apply_to_request(&mut h, &StreamInfo::default());
     assert_eq!(
       entries(&h),
       pairs(&[
@@ -359,7 +248,7 @@ mod tests {
     )
     .unwrap();
     let mut h = map(&[("x-src", "value"), ("x-drop", "d")]);
-    m.apply_to_request(&mut h);
+    m.apply_to_request(&mut h, &StreamInfo::default());
     assert_eq!(
       entries(&h),
       pairs(&[
@@ -387,13 +276,13 @@ mod tests {
     .unwrap();
     let request = map(&[("x-req", "q"), ("x-resp", "wrong")]);
     let mut response = map(&[("x-resp", "s")]);
-    m.apply_to_response(&mut response, &request);
+    m.apply_to_response(&mut response, &request, &StreamInfo::default());
     assert_eq!(
       entries(&response),
       pairs(&[("x-resp", "s"), ("x-both", "q/s")])
     );
     let mut request_only = map(&[("x-req", "q")]);
-    m.apply_to_request(&mut request_only);
+    m.apply_to_request(&mut request_only, &StreamInfo::default());
     assert_eq!(entries(&request_only).last().unwrap().1, "q/");
   }
 
@@ -407,10 +296,11 @@ mod tests {
     replace.header.as_mut().unwrap().raw_value = b"raw".to_vec();
     let m = HeaderMutations::new(&[append, replace], &[]).unwrap();
     let mut h = map(&[("x-a", "1"), ("x-b", "old")]);
-    m.apply_to_request(&mut h);
+    m.apply_to_request(&mut h, &StreamInfo::default());
     assert_eq!(
       entries(&h),
-      pairs(&[("x-a", "1"), ("x-b", "raw"), ("x-a", "2")])
+      pairs(&[("x-a", "1"), ("x-b", "ignored"), ("x-a", "2")]),
+      "the router reads value only"
     );
     assert!(HeaderMutations::new(&[], &[]).unwrap().is_empty());
   }
@@ -419,38 +309,35 @@ mod tests {
   #[allow(deprecated)]
   fn config_errors() {
     use HeaderAppendAction::AppendIfExistsOrAdd as Add;
-    assert!(err(&[option("x", "%REQ(a)", Add)], &[]).contains("unterminated command"));
-    assert!(err(&[option("x", "50%", Add)], &[]).contains("unterminated command"));
-    for command in [
-      "%START_TIME%",
-      "%REQ()%",
-      "%REQ(a?b?c)%",
-      "%REQ(a):x%",
-      "%REQ(a)x%",
-      "%REQ(a%",
-    ] {
-      assert!(
-        err(&[option("x", command, Add)], &[]).contains("is not supported yet"),
-        "{command}"
+    assert_eq!(
+      err(&[option("x", "%REQ(a)", Add)], &[]),
+      "Incorrect configuration: %REQ(a). Couldn't find valid command at position 0"
+    );
+    assert!(err(&[option("x", "50%", Add)], &[]).contains("Couldn't find valid command"));
+    assert_eq!(
+      err(&[option("x", "%BYTES_SENT%", Add)], &[]),
+      "command %BYTES_SENT% is not supported yet"
+    );
+    assert_eq!(
+      err(&[option("x", "%REQ()%", Add)], &[]),
+      "REQ requires parameters"
+    );
+    for key in [":path", "Host"] {
+      assert_eq!(
+        err(&[option(key, "v", Add)], &[]),
+        ":-prefixed or host headers may not be modified"
       );
     }
-    assert_eq!(
-      err(&[option(":path", "/", Add)], &[]),
-      "cannot add header ':path'"
-    );
-    assert_eq!(
-      err(&[option("Host", "h", Add)], &[]),
-      "cannot add header 'host'"
-    );
-    assert_eq!(
-      err(&[], &[":authority"]),
-      "cannot remove header ':authority'"
-    );
-    assert_eq!(err(&[], &["HOST"]), "cannot remove header 'host'");
+    for name in [":authority", "HOST"] {
+      assert_eq!(
+        err(&[], &[name]),
+        ":-prefixed or host headers may not be removed"
+      );
+    }
     assert!(err(&[HeaderValueOption::default()], &[]).contains("without a header"));
     let mut both = option("x", "v", HeaderAppendAction::AddIfAbsent);
     both.append = Some(BoolValue::default());
-    assert!(err(&[both], &[]).contains("both append and append_action"));
+    assert!(err(&[both], &[]).contains("Both append and append_action are set"));
     let mut unknown = option("x", "v", Add);
     unknown.append_action = 42;
     assert!(err(&[unknown], &[]).contains("unknown append_action 42"));

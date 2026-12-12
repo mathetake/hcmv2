@@ -2,10 +2,58 @@
 //! [`crate::filter::FilterCallbacks`] while one of their hooks runs.
 
 use crate::codec::StreamId;
+use crate::format::StreamInfo;
 use crate::headers::HeaderMap;
 use crate::router::{RouteConfig, RouteTable, Selected};
 use crate::scheduler::FilterEvents;
+use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
+
+/// The wall clock, in milliseconds since the epoch.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// What the stream's `StreamInfo` holds for formats to read.
+#[derive(Clone, Default)]
+pub struct Info {
+  pub clock: Option<Clock>,
+  pub start_ms: u64,
+  pub remote: Option<SocketAddr>,
+  pub direct_remote: Option<SocketAddr>,
+  pub local: Option<SocketAddr>,
+  pub connection_id: u64,
+  pub requested_server_name: Arc<str>,
+  /// Set once the router sends the request upstream.
+  pub attempt_count: Option<u32>,
+  /// The route's cluster does not exist, so the stream has none.
+  pub cluster_not_found: bool,
+}
+
+impl std::fmt::Debug for Info {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Info")
+      .field("start_ms", &self.start_ms)
+      .field("remote", &self.remote)
+      .field("attempt_count", &self.attempt_count)
+      .finish_non_exhaustive()
+  }
+}
+
+impl Info {
+  /// The values formats read, as of now.
+  pub fn view(&self) -> StreamInfo<'_> {
+    StreamInfo {
+      start_ms: self.start_ms,
+      now_ms: self.clock.as_ref().map_or(self.start_ms, |c| c()),
+      remote: self.remote,
+      direct_remote: self.direct_remote,
+      local: self.local,
+      connection_id: self.connection_id,
+      requested_server_name: &self.requested_server_name,
+      attempt_count: self.attempt_count,
+      ..StreamInfo::default()
+    }
+  }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -107,6 +155,7 @@ pub struct StreamState {
   pub stream_id: StreamId,
   /// The configured names of the stream's filters, by chain position.
   pub filter_names: Vec<Arc<str>>,
+  pub info: Info,
 }
 
 impl StreamState {
@@ -227,7 +276,7 @@ impl StreamState {
 
   /// `finalizeLocalReplyHeaders`: a local reply gets the response header changes of a route
   /// that forwards. A redirect or direct response adds its own.
-  pub fn apply_route_response_headers(&mut self, h: &mut HeaderMap) {
+  pub fn apply_route_response_headers(&mut self, h: &mut HeaderMap, details: &str) {
     let Some(table) = self.route.table.clone() else {
       return;
     };
@@ -236,7 +285,15 @@ impl StreamState {
     };
     if table.is_route_entry(&selected) {
       let request = self.request_headers.clone().unwrap_or_default();
-      table.finalize_response_headers(&selected, h, &request);
+      let view = self.info.view();
+      let mut info = StreamInfo {
+        response_code_details: Some(details),
+        ..table.route_info(&selected, &view)
+      };
+      if self.info.cluster_not_found {
+        info.cluster = None;
+      }
+      table.finalize_response_headers(&selected, h, &request, &info);
     }
   }
 
