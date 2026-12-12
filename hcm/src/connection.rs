@@ -1533,12 +1533,16 @@ impl Connection {
           let selected = state.route().cloned();
           let info = state.info.clone();
           let h = state.request_headers.get_or_insert_with(HeaderMap::new);
-          match self.shared.routes.decide(
+          let mut virtual_cluster = None;
+          let decision = self.shared.routes.decide(
             selected.as_ref(),
             h,
             &self.shared.settings.router,
             &info.view(),
-          ) {
+            &mut virtual_cluster,
+          );
+          state.info.virtual_cluster = virtual_cluster;
+          match decision {
             Decision::Reply {
               status,
               body,

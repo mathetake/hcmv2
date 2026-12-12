@@ -11,7 +11,7 @@ Early. It speaks HTTP/1.1, and HTTP/1.0 with `accept_http_10`, parsed with `http
 `http_protocol_options`. It is the last filter of its filter chain
 and sends requests upstream over connections it takes from, and returns to, the cluster's TCP
 connection pool, through the network filter upstream ABI. It routes with an inline `route_config` as
-Envoy's router does: virtual hosts and their match trees, route matches including URI templates, redirects, direct responses, weighted clusters,
+Envoy's router does: virtual hosts with their match trees and virtual clusters, route matches including URI templates, redirects, direct responses, weighted clusters,
 header changes with Envoy's substitution formats, host and path rewrites, the route and per-try timeouts with their headers, and
 retries with their backoff, request body buffer and headers, internal redirects, request
 mirroring, and HTTP/1.1 upgrades such as WebSocket where `upgrade_configs` allow them. It also normalizes paths, adjusts

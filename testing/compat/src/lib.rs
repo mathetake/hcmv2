@@ -1333,6 +1333,24 @@ const ROUTE_CONFIG: &str = r#"route_config:
             match: {prefix: "/"}
             name: fs-none
             route: {cluster: backend}
+  - name: vclusters
+    domains: ["vclusters.example.com"]
+    virtual_clusters:
+    - name: get-api
+      headers:
+      - {name: ":path", string_match: {prefix: "/api"}}
+      - {name: ":method", string_match: {exact: GET}}
+    - name: posts
+      headers: [{name: ":method", string_match: {exact: POST}}]
+    - name: api
+      headers: [{name: ":path", string_match: {prefix: "/api"}}]
+    routes:
+    - match: {prefix: "/missing"}
+      route: {cluster: missing}
+    - match: {prefix: "/direct"}
+      direct_response: {status: 200, body: {inline_string: direct}}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: perfilter
     domains: ["perfilter.example.com"]
     typed_per_filter_config:
@@ -1583,7 +1601,7 @@ const ACCESS_LOG_FORMAT: &str =
    %DYNAMIC_METADATA(recorder:l:2)% %DYNAMIC_METADATA(recorder:l):4% %DYNAMIC_METADATA(recorder)% \
    %DYNAMIC_METADATA(envoy.lb)% fs=%FILTER_STATE(recorder.fs:PLAIN)% \
    %FILTER_STATE(recorder.fs):4% %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% \
-   %FILTER_STATE(recorder.obj)% cf=%CUSTOM_FLAGS%\n";
+   %FILTER_STATE(recorder.obj)% cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME%\n";
 
 fn hcm_yaml(
   indent: usize,

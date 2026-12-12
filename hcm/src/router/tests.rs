@@ -21,6 +21,7 @@ use envoy_types::pb::envoy::config::route::v3::{
   QueryParameterMatcher as QueryParameterMatcherProto,
   RetryPolicy,
   RouteMatch,
+  VirtualCluster,
   WeightedCluster as WeightedClusterProto,
 };
 use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
@@ -129,8 +130,24 @@ fn decide(t: &RouteTable, h: &mut HeaderMap) -> Decision {
 }
 
 fn decide_with(t: &RouteTable, h: &mut HeaderMap, settings: &RouterSettings) -> Decision {
+  decide_in_virtual_cluster(t, h, settings).0
+}
+
+fn decide_in_virtual_cluster(
+  t: &RouteTable,
+  h: &mut HeaderMap,
+  settings: &RouterSettings,
+) -> (Decision, Option<String>) {
   let selected = t.route(h, 0);
-  t.decide(selected.as_ref(), h, settings, &StreamInfo::default())
+  let mut virtual_cluster = None;
+  let decision = t.decide(
+    selected.as_ref(),
+    h,
+    settings,
+    &StreamInfo::default(),
+    &mut virtual_cluster,
+  );
+  (decision, virtual_cluster)
 }
 
 fn reply_headers(d: &Decision) -> Vec<(String, String)> {
@@ -1167,6 +1184,7 @@ fn direct_responses() {
       &mut no_path,
       &RouterSettings::default(),
       &StreamInfo::default(),
+      &mut None,
     )),
     vec![("x-route".to_string(), "1".to_string())]
   );
@@ -3563,4 +3581,121 @@ fn metadata_match_merges_weighted_clusters_over_the_route() {
   let s = t.route(&req("a", "/"), 0).unwrap();
   assert_eq!(t.metadata_match(&s), Some(&[][..]), "empty, but there");
   assert!(t.high_priority(&s));
+}
+
+fn virtual_cluster(name: &str, headers: &[(&str, HeaderMatchSpecifier)]) -> VirtualCluster {
+  with(|c: &mut VirtualCluster| {
+    c.name = name.to_string();
+    c.headers = headers
+      .iter()
+      .map(|(header, spec)| {
+        with(|m: &mut HeaderMatcherProto| {
+          m.name = header.to_string();
+          m.header_match_specifier = Some(spec.clone());
+        })
+      })
+      .collect();
+  })
+}
+
+fn string_header(pattern: MatchPattern) -> HeaderMatchSpecifier {
+  HeaderMatchSpecifier::StringMatch(with(|m: &mut StringMatcherProto| {
+    m.match_pattern = Some(pattern)
+  }))
+}
+
+fn exact_header(value: &str) -> HeaderMatchSpecifier {
+  string_header(MatchPattern::Exact(value.to_string()))
+}
+
+fn prefix_header(value: &str) -> HeaderMatchSpecifier {
+  string_header(MatchPattern::Prefix(value.to_string()))
+}
+
+#[test]
+fn the_first_virtual_cluster_whose_headers_all_match_is_picked() {
+  use crate::downstream::scoped;
+  use crate::downstream::tests::FakeConnection;
+  let mut vh = vhost(
+    "vh",
+    &["a"],
+    vec![
+      route(
+        prefix("/direct"),
+        Action::DirectResponse(with(|d: &mut DirectResponseAction| d.status = 200)),
+      ),
+      route(prefix("/missing"), to("missing")),
+      route(prefix("/"), to("c")),
+    ],
+  );
+  vh.virtual_clusters = vec![
+    virtual_cluster(
+      "get-api",
+      &[
+        (":path", prefix_header("/api")),
+        (":method", exact_header("GET")),
+      ],
+    ),
+    virtual_cluster("posts", &[(":method", exact_header("POST"))]),
+    virtual_cluster("api", &[(":path", prefix_header("/api"))]),
+  ];
+  let t = table(vec![
+    vh,
+    vhost("plain", &["plain"], vec![route(prefix("/"), to("c"))]),
+  ]);
+  let strict = RouterSettings {
+    strict_check_headers: vec![StrictHeader::RetryOn],
+    ..RouterSettings::default()
+  };
+  let pick = |authority: &str, method: &str, path: &str, extra: &[(&str, &str)]| {
+    let mut h = req(authority, path);
+    h.set(b":method", method.as_bytes());
+    for (k, v) in extra {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    let mut connection = FakeConnection {
+      missing_clusters: vec!["missing".to_string()],
+      ..FakeConnection::default()
+    };
+    scoped(&mut connection, || {
+      let (decision, name) = decide_in_virtual_cluster(&t, &mut h, &strict);
+      (matches!(decision, Decision::Forward { .. }), name)
+    })
+  };
+  let named = |name: &str| Some(name.to_string());
+  assert_eq!(pick("a", "GET", "/api/x", &[]), (true, named("get-api")));
+  assert_eq!(pick("a", "POST", "/api/x", &[]), (true, named("posts")));
+  assert_eq!(pick("a", "PUT", "/api/x", &[]), (true, named("api")));
+  assert_eq!(
+    pick("a", "GET", "/other", &[]),
+    (true, None),
+    "the catch-all has no name"
+  );
+  assert_eq!(
+    pick("a", "POST", "/api", &[("x-envoy-retry-on", "bogus")]),
+    (false, named("posts")),
+    "picked before the strict header check"
+  );
+  assert_eq!(pick("a", "POST", "/missing", &[]), (false, None));
+  assert_eq!(pick("a", "POST", "/direct", &[]), (false, None));
+  assert_eq!(pick("plain", "POST", "/api", &[]), (true, None));
+  assert_eq!(pick("nowhere", "POST", "/api", &[]), (false, None));
+}
+
+#[test]
+fn virtual_cluster_errors() {
+  let err = |c: VirtualCluster| {
+    let mut vh = vhost("vh", &["*"], vec![]);
+    vh.virtual_clusters = vec![c];
+    RouteTable::new(&config(vec![vh])).err().unwrap()
+  };
+  assert!(err(virtual_cluster("vc", &[])).contains("virtual clusters must define 'headers'"));
+  assert!(
+    err(virtual_cluster("", &[(":method", exact_header("GET"))]))
+      .contains("virtual cluster has no name")
+  );
+  let bad_regex = string_header(MatchPattern::SafeRegex(with(|r: &mut RegexMatcher| {
+    r.regex = "(".to_string();
+  })));
+  assert!(!err(virtual_cluster("vc", &[(":path", bad_regex)])).is_empty());
 }

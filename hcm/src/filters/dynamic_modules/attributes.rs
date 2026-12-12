@@ -71,6 +71,7 @@ pub fn string(cb: &dyn FilterCallbacks, id: Id) -> Option<Vec<u8>> {
         Id::ResponseCodeDetails => info.response_code_details.and_then(text),
         Id::XdsRouteName => info.route_name.and_then(text),
         Id::XdsVirtualHostName => info.virtual_host_name.and_then(text),
+        Id::XdsVirtualClusterName => info.virtual_cluster_name.and_then(text),
         Id::XdsClusterName => info
           .cluster
           .filter(|c| crate::downstream::cluster_exists(c))
@@ -306,6 +307,7 @@ mod tests {
       requested_server_name: "sni",
       virtual_host_name: Some("vh"),
       route_name: Some(""),
+      virtual_cluster_name: Some("vc"),
       cluster: Some("c"),
       attempt_count: Some(2),
       response_code: Some(503),
@@ -324,6 +326,7 @@ mod tests {
     assert_eq!(s(&cb, Id::ResponseCodeDetails).as_deref(), Some("d"));
     assert_eq!(s(&cb, Id::XdsRouteName).as_deref(), Some(""));
     assert_eq!(s(&cb, Id::XdsVirtualHostName).as_deref(), Some("vh"));
+    assert_eq!(s(&cb, Id::XdsVirtualClusterName).as_deref(), Some("vc"));
     assert_eq!(s(&cb, Id::XdsClusterName).as_deref(), Some("c"));
     assert_eq!(s(&cb, Id::SourceAddress).as_deref(), Some("1.2.3.4:5"));
     assert_eq!(s(&cb, Id::DestinationAddress).as_deref(), Some("[::1]:80"));
@@ -359,6 +362,7 @@ mod tests {
     let cb = with_request(&[]);
     assert_eq!(s(&cb, Id::XdsRouteName), None);
     assert_eq!(s(&cb, Id::XdsVirtualHostName), None);
+    assert_eq!(s(&cb, Id::XdsVirtualClusterName), None);
     assert_eq!(s(&cb, Id::XdsClusterName), None);
     assert_eq!(s(&cb, Id::UpstreamProtocol), None);
     assert_eq!(s(&cb, Id::UpstreamAddress), None);

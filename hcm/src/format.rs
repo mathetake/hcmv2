@@ -59,6 +59,7 @@ pub struct StreamInfo<'a> {
   pub upstream_local: Option<SocketAddr>,
   pub dynamic_metadata: Option<&'a Metadata>,
   pub filter_state: Option<&'a FilterState>,
+  pub virtual_cluster_name: Option<&'a str>,
 }
 
 /// An upstream host, as Envoy's `HostDescription` describes it.
@@ -211,6 +212,7 @@ enum Piece {
     allow_whitespaces: bool,
   },
   RouteName,
+  VirtualClusterName,
   UpstreamCluster,
   AttemptCount,
   Address(Address, AddressPart),
@@ -498,7 +500,6 @@ const UNSUPPORTED: &[&str] = &[
   "ENVOY_VERSION",
   "FILTER_CHAIN_NAME",
   "LISTENER_NAME",
-  "VIRTUAL_CLUSTER_NAME",
   "CLUSTER_METADATA",
   "UPSTREAM_METADATA",
   "UPSTREAM_FILTER_STATE",
@@ -638,6 +639,7 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
       })
     },
     "ROUTE_NAME" => only(Piece::RouteName),
+    "VIRTUAL_CLUSTER_NAME" => only(Piece::VirtualClusterName),
     "CUSTOM_FLAGS" => only(Piece::CustomFlags),
     "UPSTREAM_CLUSTER" | "UPSTREAM_CLUSTER_RAW" => only(Piece::UpstreamCluster),
     "UPSTREAM_REQUEST_ATTEMPT_COUNT" => only(Piece::AttemptCount),
@@ -1094,6 +1096,9 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
     Piece::RouteName => info
       .route_name
       .filter(|n| !n.is_empty())
+      .map(|n| Cow::Borrowed(n.as_bytes())),
+    Piece::VirtualClusterName => info
+      .virtual_cluster_name
       .map(|n| Cow::Borrowed(n.as_bytes())),
     Piece::UpstreamCluster => info
       .cluster
@@ -1719,6 +1724,20 @@ pub(crate) mod tests {
       fmt("%PROTOCOL% %RESPONSE_CODE% %ROUTE_NAME% %UPSTREAM_CLUSTER% %UPSTREAM_CLUSTER_RAW%"),
       "HTTP/1.1 503 r1 backend backend"
     );
+    let virtual_cluster = |name| {
+      Format::parse("%VIRTUAL_CLUSTER_NAME%", false)
+        .unwrap()
+        .format(&Context {
+          info: StreamInfo {
+            virtual_cluster_name: name,
+            ..info()
+          },
+          ..Context::default()
+        })
+    };
+    assert_eq!(virtual_cluster(None), b"-");
+    assert_eq!(virtual_cluster(Some("vc")), b"vc");
+    assert!(Format::parse("%VIRTUAL_CLUSTER_NAME(x)%", false).is_err());
     let ctx = Context {
       request_headers: None,
       response_headers: None,

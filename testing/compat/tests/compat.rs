@@ -77,6 +77,7 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
   let hashing = "Host: hashing.example.com\r\n";
   let subsets = "Host: subsets.example.com\r\n";
   let metadata = "Host: metadata.example.com\r\n";
+  let vclusters = "Host: vclusters.example.com\r\n";
   vec![
     ("vhost_exact", vec![req("/", "Host: other.example.com\r\n")]),
     (
@@ -757,6 +758,25 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
           "Host: plugins.example.com\r\nx-filter-state: prod\r\nx-reroute: 1\r\n",
         ),
         req("/state", "Host: plugins.example.com\r\n"),
+      ],
+    ),
+    (
+      "virtual_clusters",
+      vec![
+        req("/api/x", &format!("{vclusters}x-attributes: 1\r\n")),
+        Step::new(
+          format!(
+            "POST /api/x HTTP/1.1\r\n{vclusters}x-attributes: 1\r\ncontent-length: 0\r\n\r\n"
+          )
+          .as_bytes(),
+        ),
+        Step::new(
+          format!("PUT /api/x HTTP/1.1\r\n{vclusters}content-length: 0\r\n\r\n").as_bytes(),
+        ),
+        req("/other", &format!("{vclusters}x-attributes: 1\r\n")),
+        req("/api/x", &format!("{vclusters}x-envoy-retry-on: bogus\r\n")),
+        req("/missing", vclusters),
+        req("/direct", vclusters),
       ],
     ),
     (

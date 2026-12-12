@@ -38,6 +38,8 @@ pub struct Info {
   pub http10: bool,
   /// The route's cluster does not exist, so the stream has none.
   pub cluster_not_found: bool,
+  /// The virtual cluster the router picked, unless it is the catch-all.
+  pub virtual_cluster: Option<String>,
   pub response_code: Option<u32>,
   pub response_code_details: Option<String>,
   /// Filters' custom flags, comma-separated.
@@ -106,6 +108,7 @@ impl Info {
       upstream_local: self.upstream_local,
       dynamic_metadata: Some(&self.dynamic_metadata),
       filter_state: Some(&self.filter_state),
+      virtual_cluster_name: self.virtual_cluster.as_deref(),
       ..StreamInfo::default()
     }
   }

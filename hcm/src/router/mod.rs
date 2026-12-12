@@ -113,6 +113,8 @@ struct VirtualHost {
   response_mutations: HeaderMutations,
   filter_configs: PerFilterConfigs,
   mirrors: Vec<mirror::MirrorPolicy>,
+  /// `virtual_clusters`: names and the headers that pick them.
+  virtual_clusters: Vec<(String, Vec<HeaderMatcher>)>,
 }
 
 struct Route {
@@ -1082,13 +1084,15 @@ impl RouteTable {
   }
 
   /// What the router does with the request, as the router filter's `decodeHeaders` does. For a
-  /// forwarded request, also changes its headers as the route says.
+  /// forwarded request, also changes its headers as the route says. Sets `virtual_cluster` once
+  /// the route's cluster exists, as `decodeHeaders` sets the stream's virtual cluster name.
   pub fn decide(
     &self,
     selected: Option<&Selected>,
     headers: &mut HeaderMap,
     settings: &RouterSettings,
     info: &StreamInfo,
+    virtual_cluster: &mut Option<String>,
   ) -> Decision {
     let Some(s) = selected else {
       return Decision::Reply {
@@ -1122,6 +1126,7 @@ impl RouteTable {
             details: "cluster_not_found",
           };
         }
+        *virtual_cluster = vh.virtual_cluster(headers).map(str::to_string);
         if let Some(reply) = check_strict_headers(headers, settings) {
           return reply;
         }
@@ -1778,7 +1783,34 @@ impl VirtualHost {
       )?,
       filter_configs: PerFilterConfigs::new(&vh.typed_per_filter_config, new_config)?,
       mirrors: mirrors(&vh.request_mirror_policies)?,
+      virtual_clusters: vh
+        .virtual_clusters
+        .iter()
+        .map(|c| {
+          if c.name.is_empty() {
+            return Err("virtual cluster has no name".to_string());
+          }
+          if c.headers.is_empty() {
+            return Err("virtual clusters must define 'headers'".to_string());
+          }
+          let headers = c
+            .headers
+            .iter()
+            .map(HeaderMatcher::new)
+            .collect::<Result<_, _>>()?;
+          Ok((c.name.clone(), headers))
+        })
+        .collect::<Result<_, String>>()?,
     })
+  }
+
+  /// `virtualCluster`: the first virtual cluster whose headers all match; none for the catch-all.
+  fn virtual_cluster(&self, headers: &HeaderMap) -> Option<&str> {
+    self
+      .virtual_clusters
+      .iter()
+      .find(|(_, matchers)| matchers.iter().all(|m| m.matches(headers)))
+      .map(|(name, _)| name.as_str())
   }
 
   /// `require_tls` redirects a request whose `x-forwarded-proto` is not https; `EXTERNAL_ONLY`

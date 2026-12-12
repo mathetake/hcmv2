@@ -64,7 +64,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
     note(
       "virtual_host",
       &[
-        ("virtual_clusters", set(&vh.virtual_clusters)),
         ("rate_limits", set(&vh.rate_limits)),
         ("cors", set(&vh.cors)),
         (
