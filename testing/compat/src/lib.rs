@@ -850,6 +850,8 @@ pub struct Additions<'a> {
   pub upgrades: &'a str,
   /// Whether both HCMs take the route configuration over RDS, from a file, instead of inline.
   pub rds: bool,
+  /// Whether both listeners read a PROXY protocol header first.
+  pub proxy_protocol: bool,
 }
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
@@ -1375,6 +1377,8 @@ const ROUTE_CONFIG: &str = r#"route_config:
     - match: {prefix: "/info"}
       route: {cluster: backend}
       request_headers_to_add:
+      - header: {key: x-local, value: "%DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT%"}
+      - header: {key: x-direct-local, value: "%DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT%"}
       - header: {key: x-tls-version, value: "%DOWNSTREAM_TLS_VERSION%"}
       - header: {key: x-peer-uri-san, value: "%DOWNSTREAM_PEER_URI_SAN%"}
       - header: {key: x-peer-dns-san, value: "%DOWNSTREAM_PEER_DNS_SAN%"}
@@ -2100,6 +2104,12 @@ fn config_yaml(
     &dir.join("v2.access").display().to_string(),
     additions,
   );
+  let listener_filters = if additions.proxy_protocol {
+    "listener_filters: [{name: envoy.filters.listener.proxy_protocol, typed_config: {\"@type\": \
+     type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol}}]\n    "
+  } else {
+    ""
+  };
   // A subscription needs the node's ID and cluster.
   let node = if additions.rds {
     "node: {id: compat, cluster: compat}"
@@ -2115,14 +2125,14 @@ static_resources:
   listeners:
   - name: v1
     address: {{socket_address: {{address: 127.0.0.1, port_value: {v1_listen}}}}}
-    filter_chains:
+    {listener_filters}filter_chains:
     - {server_tls}filters:
       - name: envoy.filters.network.http_connection_manager
         typed_config:
 {v1_hcm}
   - name: v2
     address: {{socket_address: {{address: 127.0.0.1, port_value: {v2_listen}}}}}
-    filter_chains:
+    {listener_filters}filter_chains:
     - {server_tls}filters:
       - name: hcm_v2
         typed_config:

@@ -543,10 +543,15 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     let direct_remote = envoy
       .get_direct_remote_address()
       .and_then(|(ip, port)| address((String::from_utf8_lossy(ip.as_slice()).into_owned(), port)));
+    let direct_local = envoy
+      .get_direct_local_address()
+      .and_then(|(ip, port)| address((String::from_utf8_lossy(ip.as_slice()).into_owned(), port)));
     self.connection.set_downstream(DownstreamConnection {
       remote: address(envoy.get_remote_address()),
       direct_remote,
       local: address(envoy.get_local_address()),
+      direct_local,
+      local_address_restored: envoy.is_local_address_restored(),
       ssl: envoy.is_ssl(),
       id: envoy.get_connection_id(),
       ..Default::default()

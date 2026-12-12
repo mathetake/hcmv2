@@ -2575,6 +2575,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(runtime_setting_cases())
     .chain(mtls_cases())
     .chain(rds_cases())
+    .chain(proxy_protocol_cases())
   {
     // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
     // prefixes.
@@ -2868,6 +2869,48 @@ const UPGRADE_FILTERS: &str = r#"- upgrade_type: chained
       strict_check_headers: [x-envoy-retry-on, x-envoy-max-retries]"#;
 
 /// Requests over mutual TLS, which `x-forwarded-client-cert` can describe.
+/// Requests behind a PROXY protocol header, whose destination port names the scheme.
+fn proxy_protocol_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let behind = |port: u16| {
+    Step::new(
+      format!(
+        "PROXY TCP4 10.1.2.3 192.0.2.1 5555 {port}\r\nGET /info HTTP/1.1\r\nHost: \
+         tls.example.com\r\n\r\n"
+      )
+      .as_bytes(),
+    )
+  };
+  let proxied = |hcm| Additions {
+    proxy_protocol: true,
+    hcm,
+    ..Additions::default()
+  };
+  vec![
+    (
+      proxied(
+        "forward_proto_config: {https_destination_ports: [443, 8443], http_destination_ports: \
+         [80]}",
+      ),
+      vec![
+        ("proxy_protocol_https_port", vec![behind(443)]),
+        ("proxy_protocol_http_port", vec![behind(80)]),
+        ("proxy_protocol_other_port", vec![behind(9000)]),
+        (
+          "proxy_protocol_trusted_proto",
+          vec![Step::new(
+            b"PROXY TCP4 10.1.2.3 192.0.2.1 5555 443\r\nGET /info HTTP/1.1\r\nHost: \
+              tls.example.com\r\nx-forwarded-proto: http\r\n\r\n",
+          )],
+        ),
+      ],
+    ),
+    (
+      proxied(""),
+      vec![("proxy_protocol_without_ports", vec![behind(443)])],
+    ),
+  ]
+}
+
 /// Cases of `cases` under the same route configuration from RDS.
 fn rds_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   const NAMES: &[&str] = &[

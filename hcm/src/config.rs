@@ -465,6 +465,14 @@ fn header_settings(hcm: &HttpConnectionManager) -> Result<HeaderSettings, String
       _ => ForwardClientCert::Sanitize,
     },
     client_cert_details: client_cert_details(hcm),
+    https_destination_ports: hcm
+      .forward_proto_config
+      .as_ref()
+      .map_or_else(Vec::new, |c| c.https_destination_ports.clone()),
+    http_destination_ports: hcm
+      .forward_proto_config
+      .as_ref()
+      .map_or_else(Vec::new, |c| c.http_destination_ports.clone()),
   })
 }
 
@@ -899,6 +907,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.strip_trailing_host_dot = false;
   hcm.strip_matching_host_port = false;
   hcm.strip_port_mode = None;
+  hcm.forward_proto_config = None;
   hcm.max_request_headers_kb = None;
   hcm.delayed_close_timeout = None;
   hcm.drain_timeout = None;
@@ -1001,6 +1010,7 @@ mod tests {
     VirtualHost,
   };
   use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::{
+    ForwardProtoConfig,
     http_connection_manager::{
       HcmAccessLogOptions,
       InternalAddressConfig,
@@ -1875,6 +1885,10 @@ mod tests {
   #[test]
   fn header_settings() {
     let mut hcm = base();
+    hcm.forward_proto_config = Some(with(|c: &mut ForwardProtoConfig| {
+      c.https_destination_ports = vec![443, 8443];
+      c.http_destination_ports = vec![80];
+    }));
     hcm.use_remote_address = Some(with(|v: &mut BoolValue| v.value = true));
     hcm.xff_num_trusted_hops = 2;
     hcm.skip_xff_append = true;
@@ -1914,6 +1928,8 @@ mod tests {
         always_set_request_id_in_response: true,
         forward_client_cert: ForwardClientCert::AlwaysForwardOnly,
         client_cert_details: ClientCertDetails::default(),
+        https_destination_ports: vec![443, 8443],
+        http_destination_ports: vec![80],
       }
     );
     assert_eq!(parse(&base()).unwrap().headers, HeaderSettings::default());

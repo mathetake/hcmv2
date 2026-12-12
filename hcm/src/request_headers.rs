@@ -16,6 +16,10 @@ pub struct DownstreamConnection {
   /// The peer before the proxy protocol changed it.
   pub direct_remote: Option<SocketAddr>,
   pub local: Option<SocketAddr>,
+  /// The local address before a listener filter restored another.
+  pub direct_local: Option<SocketAddr>,
+  /// A listener filter, such as the PROXY protocol filter, restored the local address.
+  pub local_address_restored: bool,
   pub ssl: bool,
   /// Whether the peer presented a certificate on the TLS connection.
   pub peer_certificate_presented: bool,
@@ -240,6 +244,9 @@ pub struct HeaderSettings {
   pub always_set_request_id_in_response: bool,
   pub forward_client_cert: ForwardClientCert,
   pub client_cert_details: ClientCertDetails,
+  /// `forward_proto_config`: the restored local ports that name the scheme.
+  pub https_destination_ports: Vec<u32>,
+  pub http_destination_ports: Vec<u32>,
 }
 
 impl Default for HeaderSettings {
@@ -258,6 +265,8 @@ impl Default for HeaderSettings {
       always_set_request_id_in_response: false,
       forward_client_cert: ForwardClientCert::Sanitize,
       client_cert_details: ClientCertDetails::default(),
+      https_destination_ports: Vec::new(),
+      http_destination_ports: Vec::new(),
     }
   }
 }
@@ -316,7 +325,7 @@ pub fn mutate_request_headers(
       append_xff(h, conn);
     }
     if settings.xff_num_trusted_hops == 0 || !h.contains(b"x-forwarded-proto") {
-      h.set_in_place(b"x-forwarded-proto", connection_scheme);
+      h.set_in_place(b"x-forwarded-proto", forwarded_scheme(conn, settings));
     }
     if settings.append_x_forwarded_port
       && (settings.xff_num_trusted_hops == 0 || !h.contains(b"x-forwarded-port"))
@@ -352,7 +361,7 @@ pub fn mutate_request_headers(
   }
 
   if !h.contains(b"x-forwarded-proto") {
-    h.set_in_place(b"x-forwarded-proto", connection_scheme);
+    h.set_in_place(b"x-forwarded-proto", forwarded_scheme(conn, settings));
   }
   if settings.append_x_forwarded_port && !h.contains(b"x-forwarded-port") {
     set_forwarded_port(h, conn);
@@ -415,6 +424,28 @@ pub fn mutate_request_headers(
     remote,
     remote_address,
   })
+}
+
+/// `getSchemeFromProxyProtocolOrConnection`: a restored local port of `forward_proto_config` names
+/// the scheme, else the connection's TLS does.
+fn forwarded_scheme(conn: &DownstreamConnection, settings: &HeaderSettings) -> &'static [u8] {
+  if let Some(port) = conn
+    .local
+    .filter(|_| conn.local_address_restored)
+    .map(|a| u32::from(a.port()))
+  {
+    if settings.https_destination_ports.contains(&port) {
+      return b"https";
+    }
+    if settings.http_destination_ports.contains(&port) {
+      return b"http";
+    }
+  }
+  if conn.ssl {
+    b"https"
+  } else {
+    b"http"
+  }
 }
 
 /// `applyForwardClientCertConfig`.
@@ -798,6 +829,74 @@ mod tests {
       local: Some("10.0.0.1:8080".parse().unwrap()),
       ..Default::default()
     }
+  }
+
+  #[test]
+  fn restored_local_ports_name_the_forwarded_proto() {
+    let settings = HeaderSettings {
+      https_destination_ports: vec![443],
+      http_destination_ports: vec![80],
+      ..Default::default()
+    };
+    let proto =
+      |local: &str, restored: bool, ssl: bool, given: Option<&str>, s: &HeaderSettings| {
+        let mut h = headers(&[]);
+        if let Some(v) = given {
+          h.add(b"x-forwarded-proto", v.as_bytes());
+        }
+        let c = DownstreamConnection {
+          local: Some(local.parse().unwrap()),
+          local_address_restored: restored,
+          ssl,
+          ..conn("1.2.3.4:5")
+        };
+        run(&mut h, &c, s);
+        (
+          String::from_utf8_lossy(h.get(b"x-forwarded-proto").unwrap()).into_owned(),
+          String::from_utf8_lossy(h.get(b":scheme").unwrap()).into_owned(),
+        )
+      };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(
+      proto("192.0.2.1:443", true, false, None, &settings),
+      pair("https", "https")
+    );
+    assert_eq!(
+      proto("192.0.2.1:80", true, true, None, &settings),
+      pair("http", "http")
+    );
+    assert_eq!(
+      proto("192.0.2.1:9000", true, true, None, &settings),
+      pair("https", "https")
+    );
+    assert_eq!(
+      proto("192.0.2.1:443", false, false, None, &settings),
+      pair("http", "http")
+    );
+    assert_eq!(
+      proto(
+        "192.0.2.1:443",
+        true,
+        false,
+        None,
+        &HeaderSettings::default()
+      ),
+      pair("http", "http")
+    );
+    assert_eq!(
+      proto("192.0.2.1:443", true, false, Some("http"), &settings),
+      pair("http", "http")
+    );
+    let edge = HeaderSettings {
+      use_remote_address: true,
+      ..settings.clone()
+    };
+    assert_eq!(
+      proto("192.0.2.1:443", true, false, Some("http"), &edge),
+      pair("https", "https")
+    );
+    let ipv6 = proto("[2001:db8::1]:443", true, false, None, &edge);
+    assert_eq!(ipv6, pair("https", "https"));
   }
 
   fn run(

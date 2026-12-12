@@ -31,6 +31,8 @@ pub struct StreamInfo<'a> {
   pub remote: Option<SocketAddr>,
   pub direct_remote: Option<SocketAddr>,
   pub local: Option<SocketAddr>,
+  /// The local address before a listener filter restored another.
+  pub direct_local: Option<SocketAddr>,
   pub connection_id: u64,
   pub requested_server_name: &'a str,
   /// What the handshake of a TLS connection settled.
@@ -187,6 +189,7 @@ enum Address {
   Remote,
   DirectRemote,
   Local,
+  DirectLocal,
   UpstreamHost,
   UpstreamRemote,
   UpstreamLocal,
@@ -500,9 +503,6 @@ const UNSUPPORTED: &[&str] = &[
   "UPSTREAM_PEER_CERT",
   "UPSTREAM_PEER_SUBJECT",
   "DOWNSTREAM_DETECTED_CLOSE_TYPE",
-  "DOWNSTREAM_DIRECT_LOCAL_ADDRESS",
-  "DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT",
-  "DOWNSTREAM_DIRECT_LOCAL_PORT",
   "DOWNSTREAM_LOCAL_ADDRESS_ENDPOINT_ID",
   "DOWNSTREAM_DIRECT_LOCAL_ADDRESS_ENDPOINT_ID",
   "UPSTREAM_PEER_URI_SAN",
@@ -684,6 +684,11 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
       address(Address::DirectRemote, AddressPart::WithoutPort(None))
     },
     "DOWNSTREAM_DIRECT_REMOTE_PORT" => address(Address::DirectRemote, AddressPart::Port),
+    "DOWNSTREAM_DIRECT_LOCAL_ADDRESS" => address(Address::DirectLocal, AddressPart::WithPort),
+    "DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT" => {
+      address(Address::DirectLocal, AddressPart::WithoutPort(None))
+    },
+    "DOWNSTREAM_DIRECT_LOCAL_PORT" => address(Address::DirectLocal, AddressPart::Port),
     "DOWNSTREAM_LOCAL_ADDRESS" => address(Address::Local, AddressPart::WithPort),
     "DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT" => {
       address(Address::Local, AddressPart::WithoutPort(None))
@@ -1150,6 +1155,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       let a = match which {
         Address::Remote => info.remote,
         Address::DirectRemote => info.direct_remote,
+        Address::DirectLocal => info.direct_local,
         Address::Local => info.local,
         Address::UpstreamHost => {
           let host = info.upstream_host?;
@@ -1486,6 +1492,7 @@ pub(crate) mod tests {
       remote: Some("10.1.2.3:0".parse().unwrap()),
       direct_remote: Some("127.0.0.1:5555".parse().unwrap()),
       local: Some("[::1]:10000".parse().unwrap()),
+      direct_local: Some("127.0.0.1:10001".parse().unwrap()),
       connection_id: 7,
       requested_server_name: "sni.example.com",
       route_name: Some("r1"),
@@ -1978,6 +1985,13 @@ pub(crate) mod tests {
         "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(16)%|%DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT(8)%"
       ),
       "10.1.0.0/16|::/8"
+    );
+    assert_eq!(
+      fmt(
+        "%DOWNSTREAM_DIRECT_LOCAL_ADDRESS% %DOWNSTREAM_DIRECT_LOCAL_ADDRESS_WITHOUT_PORT% \
+         %DOWNSTREAM_DIRECT_LOCAL_PORT%"
+      ),
+      "127.0.0.1:10001 127.0.0.1 10001"
     );
     assert_eq!(fmt("%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT(33)%"), "");
     assert_eq!(
