@@ -119,6 +119,8 @@ pub struct Settings {
   pub http1: Http1Settings,
   pub proxy_100_continue: bool,
   pub proxy_status: Option<crate::proxy_status::ProxyStatus>,
+  /// `early_header_mutation_extensions`.
+  pub early_header_mutations: router::mutation::HeaderMutationRules,
 }
 
 impl Default for Settings {
@@ -140,6 +142,7 @@ impl Default for Settings {
       http1: Http1Settings::default(),
       proxy_100_continue: false,
       proxy_status: None,
+      early_header_mutations: Default::default(),
     }
   }
 }
@@ -1494,6 +1497,26 @@ impl Connection {
     h: &mut HeaderMap,
   ) -> Result<request_headers::RequestOrigin, u32> {
     let env = &self.shared.env;
+    let early = &self.shared.settings.early_header_mutations;
+    if !early.is_empty() {
+      let now = env.now_millis();
+      let info = StreamInfo {
+        start_ms: if self.stream_begun {
+          self.stream_start.0
+        } else {
+          now
+        },
+        now_ms: now,
+        http10: self.codec.http10(),
+        remote: self.downstream.remote,
+        direct_remote: self.downstream.direct_remote.or(self.downstream.remote),
+        local: self.downstream.local,
+        connection_id: self.downstream.id,
+        requested_server_name: &self.downstream.requested_server_name,
+        ..StreamInfo::default()
+      };
+      early.apply(h, &info);
+    }
     request_headers::mutate_request_headers(
       h,
       &self.downstream,
@@ -4819,6 +4842,38 @@ mod tests {
     assert_eq!(
       *log.lock().unwrap(),
       vec!["local_reply(400)", "resp_headers(true)", "complete"]
+    );
+  }
+
+  #[test]
+  fn early_header_mutations_run_before_the_connection_headers_go() {
+    use envoy_types::pb::envoy::config::common::mutation_rules::v3::header_mutation::Action;
+    use envoy_types::pb::envoy::config::common::mutation_rules::v3::HeaderMutation;
+    use envoy_types::pb::envoy::config::core::v3::{HeaderValue, HeaderValueOption};
+    let rule = |action| crate::with(|m: &mut HeaderMutation| m.action = Some(action));
+    let settings = Settings {
+      early_header_mutations: router::mutation::HeaderMutationRules::new(&[
+        rule(Action::Append(crate::with(|o: &mut HeaderValueOption| {
+          o.header = Some(crate::with(|h: &mut HeaderValue| {
+            h.key = "x-early".to_string();
+            h.value = "%REQ(connection)%".to_string();
+          }));
+        }))),
+        rule(Action::Remove("x-drop".to_string())),
+      ])
+      .unwrap(),
+      ..test_settings()
+    };
+    let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+    let up = send(
+      &mut c,
+      b"GET / HTTP/1.1\r\nhost: h\r\nconnection: keep-alive\r\nx-drop: 1\r\n\r\n",
+      1,
+    );
+    assert!(up[0].contains("x-early: keep-alive\r\n"), "{up:?}");
+    assert!(
+      !up[0].contains("x-drop") && !up[0].contains("connection:"),
+      "{up:?}"
     );
   }
 

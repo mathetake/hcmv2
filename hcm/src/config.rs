@@ -15,7 +15,9 @@ use crate::request_headers::{
 };
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
 use crate::proxy_status::ProxyStatus;
+use crate::router::mutation::HeaderMutationRules;
 use crate::router::{self, millis, RouterSettings, StrictHeader};
+use envoy_types::pb::envoy::config::common::mutation_rules::v3::HeaderMutation;
 use crate::runtime;
 use crate::upgrade::UpgradeConfig;
 use envoy_types::pb::envoy::config::accesslog::v3::AccessLog;
@@ -81,6 +83,9 @@ pub struct Config {
   pub proxy_100_continue: bool,
   /// `proxy_status_config`.
   pub proxy_status: Option<ProxyStatus>,
+  /// The mutations of `early_header_mutation_extensions`, checked by
+  /// [`HeaderMutationRules::new`].
+  pub early_header_mutations: Vec<HeaderMutation>,
   /// The names of the fields that are set but that HCM v2 does not act on yet.
   pub unsupported: Vec<&'static str>,
   /// The route configuration fields that are set but not acted on.
@@ -231,6 +236,7 @@ impl Config {
     };
     Ok(Self {
       stat_prefix: hcm.stat_prefix.clone(),
+      early_header_mutations: early_header_mutations(&hcm)?,
       proxy_status: hcm
         .proxy_status_config
         .as_ref()
@@ -423,6 +429,40 @@ fn header_settings(
       .map(|h| h.to_ascii_lowercase().into_bytes())
       .collect(),
   })
+}
+
+const EARLY_HEADER_MUTATION: &str = "type.googleapis.com/envoy.extensions.http.\
+                                     early_header_mutation.header_mutation.v3.HeaderMutation";
+const UUID_REQUEST_ID: &str =
+  "type.googleapis.com/envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig";
+
+/// `early_header_mutation_extensions`, as one list: the header mutation extension never stops the
+/// ones after it.
+fn early_header_mutations(hcm: &HttpConnectionManager) -> Result<Vec<HeaderMutation>, String> {
+  use early::header_mutation::v3::HeaderMutation as Extension;
+  use envoy_types::pb::envoy::extensions::http::early_header_mutation as early;
+  let mut mutations = Vec::new();
+  for e in &hcm.early_header_mutation_extensions {
+    let any = e.typed_config.clone().unwrap_or_default();
+    if any.type_url != EARLY_HEADER_MUTATION {
+      return Err(format!(
+        "early header mutation extension '{}' of type '{}' is not supported",
+        e.name,
+        crate::any::extension_type(&any)
+      ));
+    }
+    let invalid = |err: String| format!("early header mutation extension '{}': {err}", e.name);
+    let c = Extension::decode(&any.value[..]).map_err(|err| invalid(err.to_string()))?;
+    if c.mutations.is_empty() {
+      return Err(invalid("mutations must not be empty".to_string()));
+    }
+    if !c.formatters.is_empty() {
+      return Err(invalid("formatters are not supported".to_string()));
+    }
+    HeaderMutationRules::new(&c.mutations).map_err(invalid)?;
+    mutations.extend(c.mutations);
+  }
+  Ok(mutations)
 }
 
 const XFF_IP_DETECTION: &str =
@@ -774,6 +814,15 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.request_timeout = None;
   hcm.request_headers_timeout = None;
   hcm.http1_safe_max_connection_duration = false;
+  hcm.early_header_mutation_extensions.clear();
+  // Without tracing, the UUID extension only generates request IDs, as HCM v2 does.
+  if hcm.request_id_extension.as_ref().is_none_or(|r| {
+    r.typed_config
+      .as_ref()
+      .is_none_or(|a| a.type_url == UUID_REQUEST_ID)
+  }) {
+    hcm.request_id_extension = None;
+  }
   if let Some(c) = &mut hcm.proxy_status_config {
     if !matches!(c.proxy_name, Some(ProxyName::UseNodeId(_))) {
       hcm.proxy_status_config = None;
@@ -856,6 +905,7 @@ mod tests {
       UpgradeConfig as UpgradeConfigProto,
     },
     HttpFilter as ProtoHttpFilter,
+    RequestIdExtension,
   };
   use envoy_types::pb::google::protobuf::{Any, BoolValue, UInt32Value};
 
@@ -1333,6 +1383,87 @@ mod tests {
         "scheme_header_transformation"
       ]
     );
+  }
+
+  #[test]
+  fn early_header_mutation_extensions() {
+    use early::header_mutation::v3::HeaderMutation as Extension;
+    use envoy_types::pb::envoy::config::common::mutation_rules::v3::header_mutation::Action;
+    use envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig;
+    use envoy_types::pb::envoy::extensions::http::early_header_mutation as early;
+    let remove =
+      |name: &str| with(|m: &mut HeaderMutation| m.action = Some(Action::Remove(name.to_string())));
+    let extension = |type_url: &str, value: Vec<u8>| {
+      with(|e: &mut TypedExtensionConfig| {
+        e.name = "e".to_string();
+        e.typed_config = Some(with(|a: &mut Any| {
+          a.type_url = type_url.to_string();
+          a.value = value;
+        }));
+      })
+    };
+    let mutations = |m: Vec<HeaderMutation>| {
+      extension(
+        EARLY_HEADER_MUTATION,
+        with(|e: &mut Extension| e.mutations = m).encode_to_vec(),
+      )
+    };
+    let mut hcm = base();
+    hcm.early_header_mutation_extensions = vec![
+      mutations(vec![remove("a"), remove("b")]),
+      mutations(vec![remove("c")]),
+    ];
+    let c = parse(&hcm).unwrap();
+    assert_eq!(
+      c.early_header_mutations,
+      [remove("a"), remove("b"), remove("c")]
+    );
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+
+    let err = |e: TypedExtensionConfig| {
+      let mut hcm = base();
+      hcm.early_header_mutation_extensions = vec![e];
+      parse(&hcm).unwrap_err()
+    };
+    assert_eq!(
+      err(extension("type.googleapis.com/x.Y", Vec::new())),
+      "early header mutation extension 'e' of type 'x.Y' is not supported"
+    );
+    assert!(err(TypedExtensionConfig::default()).contains("is not supported"));
+    assert_eq!(
+      err(mutations(Vec::new())),
+      "early header mutation extension 'e': mutations must not be empty"
+    );
+    assert_eq!(
+      err(mutations(vec![HeaderMutation::default()])),
+      "early header mutation extension 'e': header mutation without an action"
+    );
+    assert!(err(extension(EARLY_HEADER_MUTATION, vec![0xff]))
+      .starts_with("early header mutation extension 'e': failed to decode"));
+    let formatters = with(|e: &mut Extension| {
+      e.mutations = vec![remove("a")];
+      e.formatters = vec![TypedExtensionConfig::default()];
+    });
+    assert_eq!(
+      err(extension(EARLY_HEADER_MUTATION, formatters.encode_to_vec())),
+      "early header mutation extension 'e': formatters are not supported"
+    );
+  }
+
+  #[test]
+  fn request_id_extension() {
+    let mut hcm = base();
+    let id = |type_url: Option<&str>| {
+      Some(with(|r: &mut RequestIdExtension| {
+        r.typed_config = type_url.map(|t| with(|a: &mut Any| a.type_url = t.to_string()));
+      }))
+    };
+    for accepted in [None, Some(UUID_REQUEST_ID)] {
+      hcm.request_id_extension = id(accepted);
+      assert!(parse(&hcm).unwrap().unsupported.is_empty(), "{accepted:?}");
+    }
+    hcm.request_id_extension = id(Some("type.googleapis.com/x.Y"));
+    assert_eq!(parse(&hcm).unwrap().unsupported, ["request_id_extension"]);
   }
 
   #[test]

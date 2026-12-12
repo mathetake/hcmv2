@@ -1,10 +1,9 @@
 //! Request mirroring: `ShadowPolicyImpl` (`source/common/router/config_impl.cc`) and the headers
 //! of the shadow request (`Filter::applyShadowPolicyHeaders` and `shadow_writer_impl.cc`).
 
-use super::mutation::HeaderMutations;
+use super::mutation::HeaderMutationRules;
 use crate::format::StreamInfo;
 use crate::headers::HeaderMap;
-use envoy_types::pb::envoy::config::common::mutation_rules::v3::header_mutation::Action as Mutate;
 use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
 
 #[derive(Debug, Clone)]
@@ -12,12 +11,6 @@ enum Target {
   Cluster(String),
   /// The request header that names the cluster.
   Header(Vec<u8>),
-}
-
-#[derive(Debug, Clone)]
-enum Mutation {
-  Remove(Vec<u8>),
-  Append(HeaderMutations),
 }
 
 #[derive(Debug, Clone)]
@@ -29,7 +22,7 @@ pub struct MirrorPolicy {
   runtime_key: String,
   host_suffix: bool,
   host_rewrite: Option<Vec<u8>>,
-  mutations: Vec<Mutation>,
+  mutations: HeaderMutationRules,
 }
 
 impl MirrorPolicy {
@@ -57,19 +50,8 @@ impl MirrorPolicy {
         .as_ref()
         .map_or((0, 100), super::fractional_percent)
     });
-    let mut mutations = Vec::new();
-    for m in &p.request_headers_mutations {
-      mutations.push(match &m.action {
-        Some(Mutate::Remove(name)) => Mutation::Remove(name.to_ascii_lowercase().into_bytes()),
-        Some(Mutate::Append(option)) => {
-          Mutation::Append(HeaderMutations::new(std::slice::from_ref(option), &[])?)
-        },
-        Some(_) => {
-          return Err("request_headers_mutations remove_on_match is not supported yet".to_string())
-        },
-        None => return Err("request_headers_mutations entry without an action".to_string()),
-      });
-    }
+    let mutations = HeaderMutationRules::new(&p.request_headers_mutations)
+      .map_err(|e| format!("request_headers_mutations: {e}"))?;
     let runtime_key = p
       .runtime_fraction
       .as_ref()
@@ -103,14 +85,7 @@ impl MirrorPolicy {
       },
     };
     let mut h = headers.clone();
-    for m in &self.mutations {
-      match m {
-        Mutation::Remove(name) => {
-          h.remove(name);
-        },
-        Mutation::Append(add) => add.apply_to_request(&mut h, info),
-      }
-    }
+    self.mutations.apply(&mut h, info);
     if let Some(host) = &self.host_rewrite {
       h.set_in_place(b":authority", host);
     }
@@ -130,6 +105,7 @@ impl MirrorPolicy {
 mod tests {
   use super::*;
   use crate::with;
+  use envoy_types::pb::envoy::config::common::mutation_rules::v3::header_mutation::Action as Mutate;
   use envoy_types::pb::envoy::config::common::mutation_rules::v3::HeaderMutation;
   use envoy_types::pb::envoy::config::core::v3::{
     HeaderValue,
@@ -270,7 +246,7 @@ mod tests {
     assert_eq!(h.get(b"x-b"), Some(&b"c"[..]));
     assert_eq!(
       policy(|p| p.request_headers_mutations = vec![Default::default()]).unwrap_err(),
-      "request_headers_mutations entry without an action"
+      "request_headers_mutations: header mutation without an action"
     );
   }
 }

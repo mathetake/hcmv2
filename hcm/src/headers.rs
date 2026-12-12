@@ -137,6 +137,11 @@ impl HeaderMap {
     before != self.entries.len()
   }
 
+  /// Removes the headers whose names `f` picks.
+  pub fn remove_if(&mut self, mut f: impl FnMut(&[u8]) -> bool) {
+    self.entries.retain(|(k, _)| !f(k));
+  }
+
   fn position(&self, key: &[u8]) -> Option<usize> {
     self
       .entries

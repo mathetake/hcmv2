@@ -2839,6 +2839,38 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       },
       proxy_status_cases("proxy_status_recommended"),
     ),
+    (
+      Additions {
+        hcm: r#"early_header_mutation_extensions:
+- name: early
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation
+    mutations:
+    - append: {header: {key: x-early, value: "%REQ(connection)%"}}
+    - remove: x-drop
+    - remove_on_match: {key_matcher: {prefix: x-strip-}}
+    - append: {header: {key: x-cluster, value: prod}, append_action: OVERWRITE_IF_EXISTS_OR_ADD}
+request_id_extension:
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig
+    pack_trace_reason: false"#,
+        ..Additions::default()
+      },
+      vec![
+        (
+          "early_header_mutation",
+          vec![req(
+            "/",
+            "Host: example.com\r\nConnection: keep-alive\r\nx-drop: 1\r\nx-strip-a: \
+             1\r\nx-strip-b: 2\r\nx-keep: 3\r\nx-cluster: missing\r\n",
+          )],
+        ),
+        (
+          "early_header_mutation_upgrade",
+          vec![websocket("/ws", ""), raw("ping")],
+        ),
+      ],
+    ),
   ]
 }
 

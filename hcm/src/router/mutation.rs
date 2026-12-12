@@ -1,7 +1,10 @@
 //! `request_headers_to_add` and friends: Envoy's `Router::HeaderParser`.
 
+use super::matcher::StringMatcher;
 use crate::format::{Context, Format, StreamInfo};
 use crate::headers::HeaderMap;
+use envoy_types::pb::envoy::config::common::mutation_rules::v3::header_mutation::Action;
+use envoy_types::pb::envoy::config::common::mutation_rules::v3::HeaderMutation;
 use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
 use envoy_types::pb::envoy::config::core::v3::HeaderValueOption;
 
@@ -35,6 +38,10 @@ fn modifiable(name: &str) -> bool {
 
 impl HeaderMutations {
   pub fn new(add: &[HeaderValueOption], remove: &[String]) -> Result<Self, String> {
+    Self::build(add, remove, true)
+  }
+
+  fn build(add: &[HeaderValueOption], remove: &[String], check: bool) -> Result<Self, String> {
     let mut out = Self::default();
     for option in add {
       let Some(header) = &option.header else {
@@ -60,7 +67,7 @@ impl HeaderMutations {
           _ => return Err(format!("unknown append_action {}", option.append_action)),
         },
       };
-      if !modifiable(&header.key) {
+      if check && !modifiable(&header.key) {
         return Err(":-prefixed or host headers may not be modified".to_string());
       }
       out.add.push(HeaderToAdd {
@@ -71,7 +78,7 @@ impl HeaderMutations {
       });
     }
     for name in remove {
-      if !modifiable(name) {
+      if check && !modifiable(name) {
         return Err(":-prefixed or host headers may not be removed".to_string());
       }
       out.remove.push(name.to_ascii_lowercase().into_bytes());
@@ -82,7 +89,63 @@ impl HeaderMutations {
   pub fn is_empty(&self) -> bool {
     self.add.is_empty() && self.remove.is_empty()
   }
+}
 
+#[derive(Debug, Clone)]
+enum Rule {
+  Remove(Vec<u8>),
+  Append(HeaderMutations),
+  RemoveOnMatch(StringMatcher),
+}
+
+/// `Http::HeaderMutations`: `mutation_rules.v3.HeaderMutation` entries, applied in order to
+/// request headers. Unlike `HeaderParser`, they may change pseudo-headers and `host`.
+#[derive(Debug, Clone, Default)]
+pub struct HeaderMutationRules(Vec<Rule>);
+
+impl HeaderMutationRules {
+  pub fn new(rules: &[HeaderMutation]) -> Result<Self, String> {
+    rules
+      .iter()
+      .map(|m| {
+        Ok(match &m.action {
+          Some(Action::Remove(name)) => Rule::Remove(name.to_ascii_lowercase().into_bytes()),
+          Some(Action::Append(option)) => Rule::Append(HeaderMutations::build(
+            std::slice::from_ref(option),
+            &[],
+            false,
+          )?),
+          Some(Action::RemoveOnMatch(r)) => Rule::RemoveOnMatch(StringMatcher::new(
+            r.key_matcher
+              .as_ref()
+              .ok_or("remove_on_match without a key_matcher")?,
+          )?),
+          Some(_) => return Err("unknown header mutation action".to_string()),
+          None => return Err("header mutation without an action".to_string()),
+        })
+      })
+      .collect::<Result<_, String>>()
+      .map(Self)
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.0.is_empty()
+  }
+
+  pub fn apply(&self, headers: &mut HeaderMap, info: &StreamInfo) {
+    for rule in &self.0 {
+      match rule {
+        Rule::Remove(name) => {
+          headers.remove(name);
+        },
+        Rule::Append(add) => add.apply_to_request(headers, info),
+        Rule::RemoveOnMatch(m) => headers.remove_if(|k| m.matches(k)),
+      }
+    }
+  }
+}
+
+impl HeaderMutations {
   /// `HeaderParser::evaluateHeaders` on request headers: removes, then overwrites, then appends.
   /// Values are formatted against the headers as they are after the removals.
   pub fn apply_to_request(&self, headers: &mut HeaderMap, info: &StreamInfo) {
@@ -348,5 +411,74 @@ mod tests {
     let mut unknown = option("x", "v", Add);
     unknown.append_action = 42;
     assert!(err(&[unknown], &[]).contains("unknown append_action 42"));
+  }
+
+  #[test]
+  fn mutation_rules_apply_in_order_and_may_change_any_header() {
+    use envoy_types::pb::envoy::config::common::mutation_rules::v3::header_mutation::RemoveOnMatch;
+    use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+    use envoy_types::pb::envoy::r#type::matcher::v3::StringMatcher as StringMatcherProto;
+    let rule = |action| with(|m: &mut HeaderMutation| m.action = Some(action));
+    let append = |key: &str, value: &str, a| rule(Action::Append(option(key, value, a)));
+    let prefix = |p: &str| {
+      rule(Action::RemoveOnMatch(with(|r: &mut RemoveOnMatch| {
+        r.key_matcher = Some(with(|m: &mut StringMatcherProto| {
+          m.match_pattern = Some(MatchPattern::Prefix(p.to_string()));
+        }));
+      })))
+    };
+    let rules = HeaderMutationRules::new(&[
+      append(
+        "x-copy",
+        "%REQ(x-in)%",
+        HeaderAppendAction::AppendIfExistsOrAdd,
+      ),
+      prefix("x-in"),
+      rule(Action::Remove("X-Gone".to_string())),
+      append(":path", "/new", HeaderAppendAction::OverwriteIfExistsOrAdd),
+      append("host", "h", HeaderAppendAction::AddIfAbsent),
+    ])
+    .unwrap();
+    assert!(!rules.is_empty());
+    let mut h = HeaderMap::new();
+    for (k, v) in [
+      (":path", "/"),
+      ("x-in", "1"),
+      ("x-in-2", "2"),
+      ("x-gone", "g"),
+    ] {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    rules.apply(&mut h, &StreamInfo::default());
+    assert_eq!(
+      entries(&h),
+      [(":path", "/new"), ("x-copy", "1"), ("host", "h")]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+  }
+
+  #[test]
+  fn mutation_rules_need_an_action_and_a_matcher() {
+    use envoy_types::pb::envoy::config::common::mutation_rules::v3::header_mutation::RemoveOnMatch;
+    assert!(HeaderMutationRules::new(&[]).unwrap().is_empty());
+    assert_eq!(
+      HeaderMutationRules::new(&[HeaderMutation::default()]).unwrap_err(),
+      "header mutation without an action"
+    );
+    let no_matcher = with(|m: &mut HeaderMutation| {
+      m.action = Some(Action::RemoveOnMatch(RemoveOnMatch::default()))
+    });
+    assert_eq!(
+      HeaderMutationRules::new(&[no_matcher]).unwrap_err(),
+      "remove_on_match without a key_matcher"
+    );
+    let bad_format = with(|m: &mut HeaderMutation| {
+      m.action = Some(Action::Append(option(
+        "x",
+        "%NOT_A_COMMAND%",
+        HeaderAppendAction::AppendIfExistsOrAdd,
+      )))
+    });
+    assert!(HeaderMutationRules::new(&[bad_format]).is_err());
   }
 }
