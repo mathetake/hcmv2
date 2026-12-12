@@ -137,6 +137,8 @@ pub struct HttpFilter {
   /// The serialized `typed_config`.
   pub config: Vec<u8>,
   pub is_optional: bool,
+  /// Disabled unless a route enables it.
+  pub disabled: bool,
 }
 
 impl Config {
@@ -315,15 +317,18 @@ fn http_filters(hcm: &HttpConnectionManager) -> Result<(Vec<HttpFilter>, Router)
   let mut filters = Vec::new();
   let mut router = Router::default();
   let mut saw_router = hcm.http_filters.is_empty();
-  for f in &hcm.http_filters {
+  for (i, f) in hcm.http_filters.iter().enumerate() {
     if saw_router {
       return Err(format!(
         "HTTP filter '{}' follows the router, which must be the last filter",
         f.name
       ));
     }
-    if f.disabled {
-      continue;
+    if f.disabled && i + 1 == hcm.http_filters.len() {
+      return Err(format!(
+        "Error: the last (terminal) filter ({}) in the chain cannot be disabled by default.",
+        f.name
+      ));
     }
     let any = match &f.config_type {
       Some(ConfigType::TypedConfig(any)) => any,
@@ -356,6 +361,7 @@ fn http_filters(hcm: &HttpConnectionManager) -> Result<(Vec<HttpFilter>, Router)
       type_url: any.type_url.clone(),
       config: any.value.clone(),
       is_optional: f.is_optional,
+      disabled: f.disabled,
     });
   }
   if !saw_router {
@@ -804,16 +810,38 @@ mod tests {
           type_url: "type.googleapis.com/a.A".to_string(),
           config: b"cfg".to_vec(),
           is_optional: false,
+          disabled: false,
+        },
+        HttpFilter {
+          name: "off".to_string(),
+          type_url: "type.googleapis.com/b.B".to_string(),
+          config: b"cfg".to_vec(),
+          is_optional: false,
+          disabled: true,
         },
         HttpFilter {
           name: "b".to_string(),
           type_url: "type.googleapis.com/b.B".to_string(),
           config: b"cfg".to_vec(),
           is_optional: true,
+          disabled: false,
         },
       ]
     );
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+  }
+
+  #[test]
+  fn the_router_cannot_be_disabled_by_default() {
+    let mut hcm = base();
+    let mut r = router();
+    r.disabled = true;
+    hcm.http_filters = vec![filter("a", "type.googleapis.com/a.A"), r];
+    assert_eq!(
+      parse(&hcm).err().unwrap(),
+      "Error: the last (terminal) filter (envoy.filters.http.router) in the chain cannot be \
+       disabled by default."
+    );
   }
 
   #[test]

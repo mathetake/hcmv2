@@ -44,7 +44,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
     "route_config",
     &[
       ("request_mirror_policies", set(&rc.request_mirror_policies)),
-      ("typed_per_filter_config", set(&rc.typed_per_filter_config)),
       ("route_specifiers", set(&rc.route_specifiers)),
     ],
   );
@@ -55,7 +54,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
         ("virtual_clusters", set(&vh.virtual_clusters)),
         ("rate_limits", set(&vh.rate_limits)),
         ("cors", set(&vh.cors)),
-        ("typed_per_filter_config", set(&vh.typed_per_filter_config)),
         (
           "retry_policy_typed_config",
           set(&vh.retry_policy_typed_config),
@@ -71,7 +69,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
         "route",
         &[
           ("decorator", set(&r.decorator)),
-          ("typed_per_filter_config", set(&r.typed_per_filter_config)),
           ("tracing", set(&r.tracing)),
           ("stat_prefix", set(&r.stat_prefix)),
           ("route_specifiers", set(&r.route_specifiers)),
@@ -111,10 +108,7 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
             for c in &w.clusters {
               note(
                 "route.route.weighted_clusters.clusters",
-                &[
-                  ("metadata_match", set(&c.metadata_match)),
-                  ("typed_per_filter_config", set(&c.typed_per_filter_config)),
-                ],
+                &[("metadata_match", set(&c.metadata_match))],
               );
             }
           }
@@ -165,8 +159,7 @@ mod tests {
             |w: &mut WeightedCluster| {
               w.runtime_key_prefix = "rt".to_string();
               w.clusters = vec![with(|c: &mut ClusterWeight| {
-                c.typed_per_filter_config
-                  .insert("f".to_string(), Default::default());
+                c.metadata_match = Some(Default::default());
               })];
             },
           )));
@@ -194,17 +187,16 @@ mod tests {
           })];
         }),
       ];
-      rc.typed_per_filter_config
-        .insert("f".to_string(), Default::default());
+      rc.request_mirror_policies = vec![Default::default()];
     });
     assert_eq!(
       ignored_fields(&rc),
       vec![
-        "route_config.typed_per_filter_config",
+        "route_config.request_mirror_policies",
         "virtual_host.retry_policy.per_try_idle_timeout",
         "route.stat_prefix",
         "route.route.weighted_clusters.runtime_key_prefix",
-        "route.route.weighted_clusters.clusters.typed_per_filter_config",
+        "route.route.weighted_clusters.clusters.metadata_match",
         "route.route.retry_policy.retry_host_predicate",
         "route.route.retry_policy.refresh_cluster_on_retry",
         "virtual_host.hedge_policy",

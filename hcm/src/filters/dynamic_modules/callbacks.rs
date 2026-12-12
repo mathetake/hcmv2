@@ -392,6 +392,25 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_buffer_limit(
   with_callbacks(filter_envoy_ptr, (), |cb| cb.set_buffer_limit(limit));
 }
 
+/// The module's configuration for the stream's route, from the most specific level that sets one
+/// for this filter's name, or null if none does or it is not a dynamic module configuration.
+///
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_most_specific_route_config(
+  filter_envoy_ptr: *mut c_void,
+) -> abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr {
+  with_callbacks(filter_envoy_ptr, std::ptr::null(), |cb| {
+    cb.route_config()
+      .and_then(|c| {
+        c.downcast_ref::<super::ModuleRouteConfig>()
+          .map(super::ModuleRouteConfig::module_ptr)
+      })
+      .unwrap_or(std::ptr::null())
+  })
+}
+
 /// # Safety
 /// Called by a module with a valid `filter_envoy_ptr`.
 #[no_mangle]
@@ -551,6 +570,7 @@ mod tests {
     replies: Vec<LocalReply>,
     continues: Vec<&'static str>,
     state: crate::stream::StreamState,
+    route_config: Option<crate::router::RouteConfig>,
   }
 
   impl FilterCallbacks for TestCallbacks {
@@ -588,6 +608,10 @@ mod tests {
         self.state.stream_id,
         0,
       ))
+    }
+
+    fn route_config(&mut self) -> Option<crate::router::RouteConfig> {
+      self.route_config.clone()
     }
 
     fn send_local_reply(&mut self, reply: LocalReply) {
@@ -799,6 +823,35 @@ mod tests {
       envoy_dynamic_module_v2_callback_http_filter_scheduler_commit(std::ptr::null_mut(), 1);
       envoy_dynamic_module_v2_callback_http_filter_scheduler_delete(std::ptr::null_mut());
     }
+  }
+
+  static DESTROYED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+  unsafe extern "C" fn record_destroy(ptr: *const c_void) {
+    DESTROYED.lock().unwrap().push(ptr as usize);
+  }
+
+  #[test]
+  fn the_route_config_is_the_module_s_own_pointer() {
+    let get = |f: &mut Fixture| {
+      f.hook(|obj| unsafe { envoy_dynamic_module_v2_callback_get_most_specific_route_config(obj) })
+        as usize
+    };
+    let mut f = Fixture::new();
+    assert_eq!(get(&mut f), 0);
+    f.cb.route_config = Some(std::sync::Arc::new("not a module config".to_string()));
+    assert_eq!(get(&mut f), 0);
+    f.cb.route_config = Some(std::sync::Arc::new(
+      super::super::ModuleRouteConfig::for_tests(0x1234 as *const c_void, record_destroy),
+    ));
+    assert_eq!(get(&mut f), 0x1234);
+    let obj = f.obj();
+    assert!(
+      unsafe { envoy_dynamic_module_v2_callback_get_most_specific_route_config(obj) }.is_null()
+    );
+    assert!(!DESTROYED.lock().unwrap().contains(&0x1234));
+    f.cb.route_config = None;
+    assert!(DESTROYED.lock().unwrap().contains(&0x1234));
   }
 
   #[test]

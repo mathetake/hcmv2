@@ -3,7 +3,7 @@
 
 use crate::codec::StreamId;
 use crate::headers::HeaderMap;
-use crate::router::{RouteTable, Selected};
+use crate::router::{RouteConfig, RouteTable, Selected};
 use crate::scheduler::FilterEvents;
 use std::sync::{Arc, Weak};
 
@@ -105,6 +105,8 @@ pub struct StreamState {
   /// Where the stream's filter schedulers send their events.
   pub events: Weak<FilterEvents>,
   pub stream_id: StreamId,
+  /// The configured names of the stream's filters, by chain position.
+  pub filter_names: Vec<Arc<str>>,
 }
 
 impl StreamState {
@@ -193,6 +195,21 @@ impl StreamState {
         self.buffer_limit = limit;
       }
     }
+  }
+
+  /// `filterDisabled` of the route picked when the request headers arrived.
+  pub fn filter_disabled(&self, name: &str) -> Option<bool> {
+    let (Some(table), Some(selected)) = (&self.route.table, &self.route.selected) else {
+      return None;
+    };
+    table.filter_disabled(selected, name)
+  }
+
+  /// The route configuration of the filter at `filter_index`, from the current route.
+  pub fn route_config(&mut self, filter_index: usize) -> Option<RouteConfig> {
+    let name = self.filter_names.get(filter_index)?.clone();
+    let table = self.route.table.clone()?;
+    table.filter_config(self.route()?, &name).cloned()
   }
 
   /// The stream's route, picked again if the cache was cleared.

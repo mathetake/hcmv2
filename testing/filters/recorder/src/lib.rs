@@ -94,6 +94,7 @@ pub struct Callbacks {
   pub scheduler_commit: unsafe extern "C" fn(*mut c_void, u64),
   pub scheduler_delete: unsafe extern "C" fn(*mut c_void),
   pub continue_decoding: unsafe extern "C" fn(*mut c_void),
+  pub get_most_specific_route_config: unsafe extern "C" fn(*mut c_void) -> *const c_void,
 }
 
 /// The body of `body_type`, if the running hook has it.
@@ -116,10 +117,13 @@ fn shown(body: &Option<Vec<u8>>) -> String {
 }
 
 pub struct Config {
+  name: String,
   trace_path: String,
 }
 
 pub struct Recorder {
+  /// The filter name; traces of filters not named `recorder` start with it.
+  name: String,
   trace_path: String,
   events: Vec<String>,
   /// The request's `x-body` header.
@@ -128,10 +132,27 @@ pub struct Recorder {
   async_mode: Vec<u8>,
 }
 
-pub fn config_new(config: &[u8]) -> *mut c_void {
+pub fn config_new(name: &[u8], config: &[u8]) -> *mut c_void {
   Box::into_raw(Box::new(Config {
+    name: String::from_utf8_lossy(name).into_owned(),
     trace_path: String::from_utf8_lossy(config).into_owned(),
   })) as *mut c_void
+}
+
+/// A route's configuration: `name:config`, which the recorder records.
+pub fn per_route_config_new(name: &[u8], config: &[u8]) -> *const c_void {
+  let text = format!(
+    "{}:{}",
+    String::from_utf8_lossy(name),
+    String::from_utf8_lossy(config)
+  );
+  Box::into_raw(Box::new(text)) as *const c_void
+}
+
+/// # Safety
+/// `config` came from [`per_route_config_new`].
+pub unsafe fn per_route_config_destroy(config: *const c_void) {
+  drop(Box::from_raw(config as *mut String));
 }
 
 /// # Safety
@@ -145,6 +166,7 @@ pub unsafe fn config_destroy(config: *mut c_void) {
 pub unsafe fn filter_new(config: *mut c_void) -> *mut c_void {
   let config = &*(config as *const Config);
   Box::into_raw(Box::new(Recorder {
+    name: config.name.clone(),
     trace_path: config.trace_path.clone(),
     events: Vec::new(),
     body_mode: Vec::new(),
@@ -215,6 +237,11 @@ impl Recorder {
       "request_headers(eos={eos}) {}",
       render(cb, envoy, REQUEST_HEADERS)
     ));
+    let route_config = unsafe { (cb.get_most_specific_route_config)(envoy) };
+    if !route_config.is_null() {
+      let text = unsafe { &*(route_config as *const String) };
+      self.events.push(format!("route_config={text}"));
+    }
     let mut deny = Buffer::NULL;
     let denied = unsafe {
       (cb.get_header)(
@@ -457,6 +484,9 @@ impl Recorder {
 
   pub fn stream_complete(&mut self) {
     self.events.push("stream_complete".to_string());
+    if self.name != "recorder" {
+      self.events.insert(0, format!("filter={}", self.name));
+    }
     if self.trace_path.is_empty() {
       return;
     }
@@ -522,6 +552,8 @@ macro_rules! export_recorder {
         fn scheduler_delete(scheduler: *mut c_void);
         #[link_name = concat!($prefix, "callback_http_filter_continue_decoding")]
         fn continue_decoding(envoy: *mut c_void);
+        #[link_name = concat!($prefix, "callback_get_most_specific_route_config")]
+        fn get_most_specific_route_config(envoy: *mut c_void) -> *const c_void;
         #[link_name = concat!($prefix, "callback_http_get_buffer_limit")]
         fn get_buffer_limit(envoy: *mut c_void) -> u64;
         #[link_name = concat!($prefix, "callback_http_set_buffer_limit")]
@@ -556,6 +588,7 @@ macro_rules! export_recorder {
         scheduler_commit,
         scheduler_delete,
         continue_decoding,
+        get_most_specific_route_config,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -566,10 +599,20 @@ macro_rules! export_recorder {
       #[export_name = concat!($prefix, "on_http_filter_config_new")]
       pub unsafe extern "C" fn config_new(
         _envoy: *mut c_void,
-        _name: Buffer,
+        name: Buffer,
         config: Buffer,
       ) -> *mut c_void {
-        $crate::config_new(config.bytes())
+        $crate::config_new(name.bytes(), config.bytes())
+      }
+
+      #[export_name = concat!($prefix, "on_http_filter_per_route_config_new")]
+      pub unsafe extern "C" fn per_route_config_new(name: Buffer, config: Buffer) -> *const c_void {
+        $crate::per_route_config_new(name.bytes(), config.bytes())
+      }
+
+      #[export_name = concat!($prefix, "on_http_filter_per_route_config_destroy")]
+      pub unsafe extern "C" fn per_route_config_destroy(config: *const c_void) {
+        $crate::per_route_config_destroy(config)
       }
 
       #[export_name = concat!($prefix, "on_http_filter_config_destroy")]
@@ -917,10 +960,20 @@ mod tests {
     scheduler_commit,
     scheduler_delete,
     continue_decoding,
+    get_most_specific_route_config,
   };
+
+  thread_local! {
+    static ROUTE_CONFIG: RefCell<*const c_void> = const { RefCell::new(std::ptr::null()) };
+  }
+
+  unsafe extern "C" fn get_most_specific_route_config(_: *mut c_void) -> *const c_void {
+    ROUTE_CONFIG.with(|c| *c.borrow())
+  }
 
   fn recorder_writing_to(path: &std::path::Path) -> Recorder {
     Recorder {
+      name: "recorder".to_string(),
       trace_path: path.to_string_lossy().into_owned(),
       events: Vec::new(),
       body_mode: Vec::new(),
@@ -1098,12 +1151,38 @@ mod tests {
   #[test]
   fn config_round_trip() {
     unsafe {
-      let c = config_new(b"/tmp/x");
+      let c = config_new(b"other", b"/tmp/x");
       let f = filter_new(c);
       assert_eq!(recorder(f).trace_path, "/tmp/x");
+      assert_eq!(recorder(f).name, "other");
       filter_destroy(f);
       config_destroy(c);
     }
+  }
+
+  #[test]
+  fn records_the_route_config_and_names_other_filters() {
+    let config = per_route_config_new(b"route", b"cfg");
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    r.name = "second".to_string();
+    unsafe {
+      ROUTE_CONFIG.with(|c| *c.borrow_mut() = config);
+      r.request_headers(&CB, host(0), true);
+      ROUTE_CONFIG.with(|c| *c.borrow_mut() = std::ptr::null());
+      r.request_headers(&CB, host(0), true);
+      r.stream_complete();
+      per_route_config_destroy(config);
+    }
+    assert_eq!(
+      r.events,
+      [
+        "filter=second",
+        "request_headers(eos=true) []",
+        "route_config=route:cfg",
+        "request_headers(eos=true) []",
+        "stream_complete",
+      ]
+    );
   }
 
   #[test]

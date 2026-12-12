@@ -709,6 +709,42 @@ fn async_cases() -> Vec<Case> {
   ]
 }
 
+/// Routes of `perfilter.example.com` configure the recorder, disable it, or enable the
+/// recorder named `second`, which is disabled by default.
+fn per_route_cases() -> Vec<Case> {
+  let at = |path: &str| vec![req(path, "Host: perfilter.example.com\r\n")];
+  vec![
+    ("per_route_config_from_the_virtual_host", at("/")),
+    ("per_route_config_from_the_route", at("/route")),
+    (
+      "per_route_config_from_the_weighted_cluster",
+      at("/weighted"),
+    ),
+    ("per_route_config_of_a_direct_response", at("/direct")),
+    (
+      "optional_per_route_config_of_unknown_type_is_skipped",
+      at("/optional"),
+    ),
+    ("filter_disabled_on_a_route", at("/disabled")),
+    (
+      "filter_disabled_by_default_enabled_on_a_route",
+      at("/second"),
+    ),
+    (
+      "filter_disabled_by_default_enabled_by_its_config",
+      at("/second-config"),
+    ),
+    (
+      "keep_alive_across_routes_with_different_filters",
+      vec![
+        req("/second", "Host: perfilter.example.com\r\n"),
+        req("/disabled", "Host: perfilter.example.com\r\n"),
+        req("/", "Host: perfilter.example.com\r\n"),
+      ],
+    ),
+  ]
+}
+
 fn buffer_limit_cases() -> Vec<Case> {
   let ms = Duration::from_millis;
   let buffered = |limit: u32| {
@@ -803,6 +839,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   let mut cases = routing_cases();
   cases.extend(body_cases());
   cases.extend(buffer_limit_cases());
+  cases.extend(per_route_cases());
   cases.extend(async_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());

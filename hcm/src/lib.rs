@@ -20,6 +20,7 @@ pub mod timers;
 use config::Config;
 use connection::{
   Action,
+  ConfiguredFilter,
   Connection,
   Settings,
   Shared,
@@ -78,7 +79,11 @@ impl HcmConfig {
     let mut filters = Vec::new();
     for f in &config.http_filters {
       match filters::new_factory(f)? {
-        Some(factory) => filters.push(factory),
+        Some(factory) => filters.push(ConfiguredFilter {
+          name: f.name.as_str().into(),
+          disabled: f.disabled,
+          factory,
+        }),
         None => envoy_log_warn!(
           "hcm_v2 skips optional HTTP filter '{}' of unknown type '{}'",
           f.name,

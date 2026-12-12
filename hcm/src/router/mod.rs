@@ -5,6 +5,7 @@
 mod ignored;
 pub mod matcher;
 pub mod mutation;
+pub mod per_filter;
 mod retry;
 
 use crate::headers::HeaderMap;
@@ -38,6 +39,8 @@ use envoy_types::pb::envoy::r#type::v3::fractional_percent::DenominatorType;
 pub use ignored::ignored_fields;
 use matcher::{full_regex, headers_match, query_params, HeaderMatcher, QueryParameterMatcher};
 use mutation::HeaderMutations;
+use per_filter::PerFilterConfigs;
+pub use per_filter::{NewRouteConfig, RouteConfig};
 use regex::Regex;
 pub use retry::{ResetReason, RetryPolicy, RetryState, RetryStatus};
 use std::collections::HashMap;
@@ -62,6 +65,7 @@ pub struct RouteTable {
   most_specific_wins: bool,
   /// Some route has a `max_stream_duration`.
   max_stream_durations: bool,
+  filter_configs: PerFilterConfigs,
 }
 
 struct VirtualHost {
@@ -78,6 +82,7 @@ struct VirtualHost {
   per_request_buffer_limit: Option<u64>,
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
+  filter_configs: PerFilterConfigs,
 }
 
 struct Route {
@@ -93,6 +98,7 @@ struct Route {
   response_mutations: HeaderMutations,
   request_body_buffer_limit: Option<u64>,
   per_request_buffer_limit: Option<u64>,
+  filter_configs: PerFilterConfigs,
 }
 
 enum PathMatcher {
@@ -153,6 +159,7 @@ struct WeightedCluster {
   host_rewrite: Option<String>,
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
+  filter_configs: PerFilterConfigs,
 }
 
 enum HostRewrite {
@@ -375,7 +382,15 @@ pub enum Decision {
 }
 
 impl RouteTable {
+  /// A table whose `typed_per_filter_config` values are created by the filters HCM v2 runs.
   pub fn new(rc: &RouteConfiguration) -> Result<Self, String> {
+    Self::with_filter_configs(rc, &crate::filters::new_route_config)
+  }
+
+  pub fn with_filter_configs(
+    rc: &RouteConfiguration,
+    new_config: NewRouteConfig,
+  ) -> Result<Self, String> {
     if rc.vhds.is_some() {
       return Err("vhds is not supported".to_string());
     }
@@ -405,12 +420,13 @@ impl RouteTable {
       )?,
       most_specific_wins: rc.most_specific_header_mutations_wins,
       max_stream_durations: false,
+      filter_configs: PerFilterConfigs::new(&rc.typed_per_filter_config, new_config)?,
     };
     for vh in &rc.virtual_hosts {
       let index = table.vhosts.len();
-      table
-        .vhosts
-        .push(VirtualHost::new(vh).map_err(|e| format!("virtual host '{}': {e}", vh.name))?);
+      table.vhosts.push(
+        VirtualHost::new(vh, new_config).map_err(|e| format!("virtual host '{}': {e}", vh.name))?,
+      );
       for domain in &vh.domains {
         table.add_domain(&domain.to_ascii_lowercase(), index, &vh.name)?;
       }
@@ -553,6 +569,48 @@ impl RouteTable {
       RouteActionKind::Forward(f) => Some((route, f)),
       _ => None,
     }
+  }
+
+  /// The `typed_per_filter_config` of a route's levels, most specific first: its weighted
+  /// cluster, the route, its virtual host and the route configuration. The TLS redirect has none.
+  fn filter_config_levels(&self, s: &Selected) -> [Option<&PerFilterConfigs>; 4] {
+    let Some(r) = s.route else {
+      return [None; 4];
+    };
+    let vh = &self.vhosts[s.vhost];
+    let route = &vh.routes[r];
+    let weighted = match (&route.action, s.weighted) {
+      (RouteActionKind::Forward(f), Some(i)) => match &f.clusters {
+        Clusters::Weighted { clusters, .. } => clusters.get(i).map(|c| &c.filter_configs),
+        _ => None,
+      },
+      _ => None,
+    };
+    [
+      weighted,
+      Some(&route.filter_configs),
+      Some(&vh.filter_configs),
+      Some(&self.filter_configs),
+    ]
+  }
+
+  /// `mostSpecificPerFilterConfig`: the filter's configuration from the most specific level that
+  /// has one.
+  pub fn filter_config(&self, s: &Selected, name: &str) -> Option<&RouteConfig> {
+    self
+      .filter_config_levels(s)
+      .into_iter()
+      .flatten()
+      .find_map(|c| c.get(name))
+  }
+
+  /// `filterDisabled`: whether the most specific level that names the filter disables it.
+  pub fn filter_disabled(&self, s: &Selected, name: &str) -> Option<bool> {
+    self
+      .filter_config_levels(s)
+      .into_iter()
+      .flatten()
+      .find_map(|c| c.disabled(name))
   }
 
   /// `requestBodyBufferLimit`: the request body buffer limit the route that forwards sets, if any.
@@ -1156,14 +1214,14 @@ fn rewrite_path(
 
 impl VirtualHost {
   #[allow(deprecated)]
-  fn new(vh: &VirtualHostProto) -> Result<Self, String> {
+  fn new(vh: &VirtualHostProto, new_config: NewRouteConfig) -> Result<Self, String> {
     if vh.matcher.is_some() {
       return Err("matcher is not supported yet".to_string());
     }
     let routes = vh
       .routes
       .iter()
-      .map(|r| Route::new(r).map_err(|e| format!("route '{}': {e}", r.name)))
+      .map(|r| Route::new(r, new_config).map_err(|e| format!("route '{}': {e}", r.name)))
       .collect::<Result<_, _>>()?;
     Ok(Self {
       routes,
@@ -1190,6 +1248,7 @@ impl VirtualHost {
         &vh.response_headers_to_add,
         &vh.response_headers_to_remove,
       )?,
+      filter_configs: PerFilterConfigs::new(&vh.typed_per_filter_config, new_config)?,
     })
   }
 
@@ -1215,7 +1274,7 @@ pub(crate) fn millis(d: &envoy_types::pb::google::protobuf::Duration) -> u64 {
 
 impl Route {
   #[allow(deprecated)]
-  fn new(r: &RouteProto) -> Result<Self, String> {
+  fn new(r: &RouteProto, new_config: NewRouteConfig) -> Result<Self, String> {
     let m = r.r#match.as_ref().ok_or("match is required")?;
     let case_sensitive = m.case_sensitive.as_ref().is_none_or(|v| v.value);
     let fold = |s: &str| {
@@ -1264,7 +1323,9 @@ impl Route {
         (u64::from(p.numerator), denominator)
       });
     let action = match &r.action {
-      Some(Action::Route(ra)) => RouteActionKind::Forward(Box::new(Forward::new(ra, &path)?)),
+      Some(Action::Route(ra)) => {
+        RouteActionKind::Forward(Box::new(Forward::new(ra, &path, new_config)?))
+      },
       Some(Action::Redirect(ra)) => RouteActionKind::Redirect(Box::new(Redirect::new(ra, &path)?)),
       Some(Action::DirectResponse(d)) => {
         if !(200 ..= 599).contains(&d.status) {
@@ -1313,6 +1374,7 @@ impl Route {
         .per_request_buffer_limit_bytes
         .as_ref()
         .map(|v| u64::from(v.value)),
+      filter_configs: PerFilterConfigs::new(&r.typed_per_filter_config, new_config)?,
     })
   }
 
@@ -1373,7 +1435,7 @@ impl Route {
 
 impl Forward {
   #[allow(deprecated)]
-  fn new(ra: &RouteAction, path: &PathMatcher) -> Result<Self, String> {
+  fn new(ra: &RouteAction, path: &PathMatcher, new_config: NewRouteConfig) -> Result<Self, String> {
     let clusters = match &ra.cluster_specifier {
       Some(ClusterSpecifier::Cluster(c)) => Clusters::Name(c.clone()),
       Some(ClusterSpecifier::ClusterHeader(h)) => {
@@ -1408,6 +1470,7 @@ impl Forward {
               &c.response_headers_to_add,
               &c.response_headers_to_remove,
             )?,
+            filter_configs: PerFilterConfigs::new(&c.typed_per_filter_config, new_config)?,
           });
         }
         let total: u64 = clusters.iter().map(|c| c.weight).sum();

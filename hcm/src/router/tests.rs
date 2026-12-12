@@ -2023,3 +2023,165 @@ fn route_idle_timeouts() {
   let t = one_route(route(prefix("/"), to("c")));
   assert_eq!(t.stream_idle_timeout(&t.route(&h, 0).unwrap()), None);
 }
+
+mod per_filter_configs {
+  use super::*;
+  use envoy_types::pb::envoy::config::route::v3::FilterConfig;
+  use envoy_types::pb::google::protobuf::Any;
+  use prost::Message;
+  use std::sync::Arc;
+
+  fn known(value: &str) -> Any {
+    with(|a: &mut Any| {
+      a.type_url = "type.googleapis.com/test.Known".to_string();
+      a.value = value.as_bytes().to_vec();
+    })
+  }
+
+  fn filter_config(disabled: bool, config: Option<Any>, is_optional: bool) -> Any {
+    with(|a: &mut Any| {
+      a.type_url = "type.googleapis.com/envoy.config.route.v3.FilterConfig".to_string();
+      a.value = with(|f: &mut FilterConfig| {
+        f.disabled = disabled;
+        f.config = config;
+        f.is_optional = is_optional;
+      })
+      .encode_to_vec();
+    })
+  }
+
+  fn new_config(type_name: &str, value: &[u8]) -> Option<Result<RouteConfig, String>> {
+    (type_name == "test.Known")
+      .then(|| Ok(Arc::new(String::from_utf8_lossy(value).into_owned()) as RouteConfig))
+  }
+
+  fn configs(entries: &[(&str, Any)]) -> std::collections::HashMap<String, Any> {
+    entries
+      .iter()
+      .map(|(k, v)| (k.to_string(), v.clone()))
+      .collect()
+  }
+
+  fn value(t: &RouteTable, s: &Selected, name: &str) -> Option<String> {
+    t.filter_config(s, name)
+      .map(|c| c.downcast_ref::<String>().unwrap().clone())
+  }
+
+  /// Every level configures `f`; `g` is set on the virtual host and the route configuration
+  /// only; `h` only on the route configuration, where it is disabled.
+  fn levels() -> RouteTable {
+    let weighted = forward(|a| {
+      a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(with(
+        |w: &mut WeightedClusterProto| {
+          w.clusters = vec![
+            with(|c: &mut ClusterWeight| {
+              c.name = "a".to_string();
+              c.weight = Some(with(|v: &mut UInt32Value| v.value = 1));
+              c.typed_per_filter_config = configs(&[("f", known("cluster"))]);
+            }),
+            with(|c: &mut ClusterWeight| {
+              c.name = "b".to_string();
+              c.weight = Some(with(|v: &mut UInt32Value| v.value = 1));
+            }),
+          ];
+        },
+      )));
+    });
+    let mut weighted = route(prefix("/weighted"), weighted);
+    weighted.typed_per_filter_config = configs(&[("f", known("weighted-route"))]);
+    let mut plain = route(prefix("/route"), to("c"));
+    plain.typed_per_filter_config = configs(&[
+      ("f", known("route")),
+      ("g", filter_config(false, Some(Any::default()), false)),
+      ("h", filter_config(false, None, false)),
+    ]);
+    plain.typed_per_filter_config.remove("h");
+    let mut direct = route(
+      prefix("/direct"),
+      Action::DirectResponse(with(|d: &mut DirectResponseAction| d.status = 200)),
+    );
+    direct.typed_per_filter_config = configs(&[(
+      "f",
+      filter_config(
+        false,
+        Some(with(|a: &mut Any| {
+          a.type_url = "type.googleapis.com/test.Unknown".to_string()
+        })),
+        true,
+      ),
+    )]);
+    let mut vh = vhost(
+      "vh",
+      &["*"],
+      vec![weighted, plain, direct, route(prefix("/"), to("c"))],
+    );
+    vh.typed_per_filter_config = configs(&[
+      ("f", known("vhost")),
+      ("g", filter_config(true, None, false)),
+    ]);
+    let mut secure = vhost("secure", &["secure.example.com"], vec![]);
+    secure.require_tls = TlsRequirementType::All as i32;
+    let mut rc = config(vec![vh, secure]);
+    rc.typed_per_filter_config = configs(&[
+      ("f", known("rc")),
+      ("g", known("rc-g")),
+      ("h", filter_config(true, None, false)),
+    ]);
+    RouteTable::with_filter_configs(&rc, &new_config).unwrap()
+  }
+
+  #[test]
+  fn the_most_specific_level_with_a_config_wins() {
+    let t = levels();
+    let at = |path: &str, random: u64| t.route(&req("x", path), random).unwrap();
+    assert_eq!(
+      value(&t, &at("/weighted", 0), "f").as_deref(),
+      Some("cluster")
+    );
+    assert_eq!(
+      value(&t, &at("/weighted", 1), "f").as_deref(),
+      Some("weighted-route")
+    );
+    assert_eq!(value(&t, &at("/route", 0), "f").as_deref(), Some("route"));
+    assert_eq!(value(&t, &at("/other", 0), "f").as_deref(), Some("vhost"));
+    // An optional filter of unknown type, or one only enabled, has no config at its level.
+    assert_eq!(value(&t, &at("/direct", 0), "f").as_deref(), Some("vhost"));
+    assert_eq!(value(&t, &at("/route", 0), "g").as_deref(), Some("rc-g"));
+    assert_eq!(value(&t, &at("/other", 0), "g").as_deref(), Some("rc-g"));
+    assert_eq!(value(&t, &at("/other", 0), "unset"), None);
+  }
+
+  #[test]
+  fn the_most_specific_level_naming_a_filter_enables_or_disables_it() {
+    let t = levels();
+    let at = |path: &str| t.route(&req("x", path), 0).unwrap();
+    assert_eq!(t.filter_disabled(&at("/route"), "g"), Some(false));
+    assert_eq!(t.filter_disabled(&at("/other"), "g"), Some(true));
+    assert_eq!(t.filter_disabled(&at("/route"), "h"), Some(true));
+    assert_eq!(t.filter_disabled(&at("/direct"), "f"), Some(false));
+    assert_eq!(t.filter_disabled(&at("/other"), "unset"), None);
+  }
+
+  #[test]
+  fn the_tls_redirect_has_no_filter_configs() {
+    let t = levels();
+    let s = t.route(&req("secure.example.com", "/"), 0).unwrap();
+    assert_eq!(value(&t, &s, "f"), None);
+    assert_eq!(t.filter_disabled(&s, "h"), None);
+  }
+
+  #[test]
+  fn errors_name_the_level() {
+    let mut r = route(prefix("/"), to("c"));
+    r.typed_per_filter_config = configs(&[("f", filter_config(false, None, false))]);
+    r.name = "r".to_string();
+    let rc = config(vec![vhost("vh", &["*"], vec![r])]);
+    assert_eq!(
+      RouteTable::with_filter_configs(&rc, &new_config)
+        .err()
+        .unwrap(),
+      "virtual host 'vh': route 'r': Empty route/virtual host per filter configuration for f \
+       filter"
+    );
+  }
+}

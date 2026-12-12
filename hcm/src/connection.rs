@@ -109,8 +109,17 @@ impl Default for Settings {
 pub struct Shared {
   pub settings: Settings,
   pub routes: Arc<RouteTable>,
-  pub filters: Vec<Box<dyn HttpFilterFactory>>,
+  pub filters: Vec<ConfiguredFilter>,
   pub env: Box<dyn Environment>,
+}
+
+/// An entry of `http_filters`.
+pub struct ConfiguredFilter {
+  /// The filter's configured name, which routes refer to it by.
+  pub name: Arc<str>,
+  /// Created only for the routes that enable it.
+  pub disabled: bool,
+  pub factory: Box<dyn HttpFilterFactory>,
 }
 
 /// Identifies an attempt to get an upstream connection, and the connection it gets.
@@ -712,22 +721,38 @@ impl Connection {
     }
   }
 
-  fn new_stream(&self, id: StreamId, request_headers: Option<HeaderMap>) -> ActiveStream {
+  /// A stream with the filters its route enables, routed from `request_headers` if `route`.
+  fn new_stream(
+    &self,
+    id: StreamId,
+    request_headers: Option<HeaderMap>,
+    route: bool,
+  ) -> ActiveStream {
     let is_head = request_headers
       .as_ref()
       .is_some_and(|h| h.get(b":method") == Some(b"HEAD"));
-    let state = StreamState {
+    let mut state = StreamState {
       request_headers,
       buffer_limit: u64::from(self.buffer_limit),
       events: Arc::downgrade(&self.events),
       stream_id: id,
       ..Default::default()
     };
+    if route {
+      state.set_route_table(self.shared.routes.clone(), self.shared.env.random());
+    }
     let is_grpc = state
       .request_headers
       .as_ref()
       .is_some_and(router::is_grpc_request);
-    let filters = self.shared.filters.iter().map(|f| f.create()).collect();
+    let (names, filters) = self
+      .shared
+      .filters
+      .iter()
+      .filter(|f| !state.filter_disabled(&f.name).unwrap_or(f.disabled))
+      .map(|f| (f.name.clone(), f.factory.create()))
+      .unzip();
+    state.filter_names = names;
     let mut chain = FilterChain::new(state, filters);
     chain.set_head_request(is_head);
     chain.set_grpc_request(is_grpc);
@@ -762,7 +787,7 @@ impl Connection {
       headers.remove(b"expect");
     }
     if let Some((status, details)) = early_rejection(&headers) {
-      self.stream = Some(self.new_stream(id, Some(headers)));
+      self.stream = Some(self.new_stream(id, Some(headers), false));
       self.reply_without_decoding(status, Vec::new(), Vec::new(), details);
       return;
     }
@@ -776,7 +801,7 @@ impl Connection {
       PathAction::Reject | PathAction::Redirect => Some((400, Vec::new())),
     };
     if let Some((status, reply_headers)) = rejection {
-      self.stream = Some(self.new_stream(id, Some(headers)));
+      self.stream = Some(self.new_stream(id, Some(headers), false));
       self.reply_without_decoding(
         status,
         Vec::new(),
@@ -788,11 +813,7 @@ impl Connection {
     let listener_port = self.downstream.local.map(|a| a.port());
     path::normalize_host(&mut headers, settings, listener_port);
     self.mutate_request_headers(&mut headers);
-    let mut stream = self.new_stream(id, Some(headers));
-    stream
-      .chain
-      .state_mut()
-      .set_route_table(self.shared.routes.clone(), self.shared.env.random());
+    let mut stream = self.new_stream(id, Some(headers), true);
     self.refresh_route_timeouts(stream.chain.state_mut());
     let out = stream.chain.decode_headers(end_stream);
     self.stream = Some(stream);
@@ -1272,7 +1293,7 @@ impl Connection {
     self.stop_router_timers();
     self.finish_upstream(false);
     if self.stream.is_none() {
-      self.stream = Some(self.new_stream(0, None));
+      self.stream = Some(self.new_stream(0, None, false));
     }
     let Some(stream) = self.stream.as_mut() else {
       return;
@@ -1539,7 +1560,7 @@ impl Connection {
   fn error_reply(&mut self, status: u32, body: Vec<u8>, details: &str) {
     self.closing = true;
     if self.stream.is_none() {
-      self.stream = Some(self.new_stream(0, None));
+      self.stream = Some(self.new_stream(0, None, false));
     }
     self.reply_without_decoding(status, body, Vec::new(), details);
   }
@@ -1959,10 +1980,14 @@ mod tests {
     let shared = Arc::new(Shared {
       settings,
       routes: Arc::new(RouteTable::new(&routes).unwrap()),
-      filters: vec![Box::new(TestFactory {
-        behavior,
-        log: log.clone(),
-      })],
+      filters: vec![ConfiguredFilter {
+        name: "test".into(),
+        disabled: false,
+        factory: Box::new(TestFactory {
+          behavior,
+          log: log.clone(),
+        }),
+      }],
       env: Box::new(FixedEnvironment {
         millis: AtomicU64::new(100),
         mono: mono.clone(),
@@ -4237,5 +4262,199 @@ mod tests {
       .collect();
     cancelled.sort_unstable();
     assert_eq!(cancelled, [1, 2, 3]);
+  }
+
+  mod per_route_filters {
+    use super::*;
+    use crate::router::RouteConfig;
+    use envoy_types::pb::envoy::config::route::v3::*;
+    use envoy_types::pb::google::protobuf::Any;
+    use prost::Message;
+
+    /// Logs its hooks with its name and the route configuration it sees. `x-reroute` makes it
+    /// change the path to the header's value and clear the route cache.
+    struct Named {
+      name: &'static str,
+      log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HttpFilterFactory for Named {
+      fn create(&self) -> Box<dyn HttpFilter> {
+        Box::new(Named {
+          name: self.name,
+          log: self.log.clone(),
+        })
+      }
+    }
+
+    impl HttpFilter for Named {
+      fn on_request_headers(&mut self, cb: &mut dyn FilterCallbacks, _: bool) -> HeadersStatus {
+        let headers = cb.headers_mut(HeaderKind::RequestHeaders).unwrap();
+        if let Some(path) = headers.get(b"x-reroute").map(<[u8]>::to_vec) {
+          headers.set_in_place(b":path", &path);
+          headers.remove(b"x-reroute");
+          cb.clear_route_cache();
+        }
+        let config = cb.route_config().map_or("-".to_string(), |c| {
+          c.downcast_ref::<String>().unwrap().clone()
+        });
+        self
+          .log
+          .lock()
+          .unwrap()
+          .push(format!("{}:req_headers config={config}", self.name));
+        HeadersStatus::Continue
+      }
+
+      fn on_local_reply(
+        &mut self,
+        _: &mut dyn FilterCallbacks,
+        code: u32,
+        _: &str,
+        _: bool,
+      ) -> LocalReplyStatus {
+        self
+          .log
+          .lock()
+          .unwrap()
+          .push(format!("{}:local_reply({code})", self.name));
+        LocalReplyStatus::Continue
+      }
+    }
+
+    fn any(type_url: &str, value: Vec<u8>) -> Any {
+      crate::with(|a: &mut Any| {
+        a.type_url = type_url.to_string();
+        a.value = value;
+      })
+    }
+
+    fn known(value: &str) -> Any {
+      any("test.Known", value.as_bytes().to_vec())
+    }
+
+    fn filter_config(disabled: bool, config: Option<Any>) -> Any {
+      any(
+        "type.googleapis.com/envoy.config.route.v3.FilterConfig",
+        crate::with(|f: &mut FilterConfig| {
+          f.disabled = disabled;
+          f.config = config;
+        })
+        .encode_to_vec(),
+      )
+    }
+
+    fn route(prefix: &str, configs: Vec<(&str, Any)>) -> Route {
+      crate::with(|r: &mut Route| {
+        r.r#match = Some(crate::with(|m: &mut RouteMatch| {
+          m.path_specifier = Some(route_match::PathSpecifier::Prefix(prefix.to_string()));
+        }));
+        r.action = Some(route::Action::Route(crate::with(|a: &mut RouteAction| {
+          a.cluster_specifier = Some(route_action::ClusterSpecifier::Cluster("c".to_string()));
+        })));
+        r.typed_per_filter_config = configs
+          .into_iter()
+          .map(|(k, v)| (k.to_string(), v))
+          .collect();
+      })
+    }
+
+    /// Filter `a` is enabled and `b` disabled by default, but the virtual host configures `b`,
+    /// which enables it. `/swap` disables `a` and enables `b` again; `/config` configures `a` and
+    /// disables `b`.
+    fn connection() -> (Connection, Arc<Mutex<Vec<String>>>) {
+      let rc = crate::with(|rc: &mut RouteConfiguration| {
+        rc.virtual_hosts = vec![crate::with(|vh: &mut VirtualHost| {
+          vh.domains = vec!["*".to_string()];
+          vh.routes = vec![
+            route(
+              "/swap",
+              vec![
+                ("a", filter_config(true, None)),
+                ("b", filter_config(false, Some(Any::default()))),
+              ],
+            ),
+            route(
+              "/config",
+              vec![("a", known("route")), ("b", filter_config(true, None))],
+            ),
+            route("/", vec![]),
+          ];
+          vh.typed_per_filter_config = [("b".to_string(), known("vhost"))].into();
+        })];
+      });
+      let new_config = |t: &str, v: &[u8]| {
+        (t == "test.Known")
+          .then(|| Ok(Arc::new(String::from_utf8_lossy(v).into_owned()) as RouteConfig))
+      };
+      let log = Arc::new(Mutex::new(Vec::new()));
+      let filter = |name: &'static str, disabled: bool| ConfiguredFilter {
+        name: name.into(),
+        disabled,
+        factory: Box::new(Named {
+          name,
+          log: log.clone(),
+        }),
+      };
+      let shared = Arc::new(Shared {
+        settings: test_settings(),
+        routes: Arc::new(RouteTable::with_filter_configs(&rc, &new_config).unwrap()),
+        filters: vec![filter("a", false), filter("b", true)],
+        env: Box::new(FixedEnvironment {
+          millis: AtomicU64::new(100),
+          mono: Arc::new(AtomicU64::new(0)),
+        }),
+      });
+      (Connection::new(shared), log)
+    }
+
+    fn take(log: &Mutex<Vec<String>>) -> Vec<String> {
+      std::mem::take(&mut *log.lock().unwrap())
+    }
+
+    #[test]
+    fn routes_enable_and_disable_filters_and_configure_them() {
+      let (mut c, log) = connection();
+      c.on_downstream_data(GET, false);
+      assert_eq!(
+        take(&log),
+        ["a:req_headers config=-", "b:req_headers config=vhost"]
+      );
+      let (mut c, log) = connection();
+      c.on_downstream_data(b"GET /swap HTTP/1.1\r\nhost: h\r\n\r\n", false);
+      assert_eq!(take(&log), ["b:req_headers config=vhost"]);
+      let (mut c, log) = connection();
+      c.on_downstream_data(b"GET /config HTTP/1.1\r\nhost: h\r\n\r\n", false);
+      assert_eq!(take(&log), ["a:req_headers config=route"]);
+    }
+
+    #[test]
+    fn the_filters_are_those_of_the_first_route_but_configs_follow_the_route() {
+      let (mut c, log) = connection();
+      c.on_downstream_data(
+        b"GET / HTTP/1.1\r\nhost: h\r\nx-reroute: /config\r\n\r\n",
+        false,
+      );
+      assert_eq!(
+        take(&log),
+        ["a:req_headers config=route", "b:req_headers config=vhost"]
+      );
+      let (mut c, log) = connection();
+      c.on_downstream_data(
+        b"GET /config HTTP/1.1\r\nhost: h\r\nx-reroute: /swap\r\n\r\n",
+        false,
+      );
+      assert_eq!(take(&log), ["a:req_headers config=-"]);
+    }
+
+    #[test]
+    fn a_stream_without_a_route_has_the_filters_enabled_by_default() {
+      let (mut c, log) = connection();
+      c.on_downstream_data(b"GET /swap HTTP/1.1\r\n\r\n", false);
+      assert_eq!(take(&log), ["a:local_reply(400)"]);
+      let (mut c, log) = connection();
+      c.on_downstream_data(b"OPTIONS * HTTP/1.1\r\nhost: h\r\n\r\n", false);
+      assert_eq!(take(&log), ["a:local_reply(404)"]);
+    }
   }
 }

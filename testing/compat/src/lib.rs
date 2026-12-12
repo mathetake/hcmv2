@@ -493,6 +493,68 @@ const ROUTE_CONFIG: &str = r#"route_config:
         retry_policy: {retry_on: connect-failure, num_retries: 1}
     - match: {prefix: "/r/"}
       route: {cluster: backend}
+  - name: perfilter
+    domains: ["perfilter.example.com"]
+    typed_per_filter_config:
+      recorder:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilterPerRoute
+        dynamic_module_config: {name: RECORDER_MODULE}
+        filter_name: vhost
+        filter_config: {"@type": type.googleapis.com/google.protobuf.StringValue, value: v}
+    routes:
+    - match: {prefix: "/route"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        recorder:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilterPerRoute
+          dynamic_module_config: {name: RECORDER_MODULE}
+          per_route_config_name: route
+          filter_config: {"@type": type.googleapis.com/google.protobuf.StringValue, value: r}
+    - match: {prefix: "/weighted"}
+      route:
+        weighted_clusters:
+          clusters:
+          - name: backend
+            weight: 1
+            typed_per_filter_config:
+              recorder:
+                "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+                config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilterPerRoute
+                  dynamic_module_config: {name: RECORDER_MODULE}
+                  filter_name: cluster
+    - match: {prefix: "/disabled"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        recorder: {"@type": type.googleapis.com/envoy.config.route.v3.FilterConfig, disabled: true}
+    - match: {prefix: "/second-config"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        second:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilterPerRoute
+          dynamic_module_config: {name: RECORDER_MODULE}
+          filter_name: second-route
+          filter_config: {"@type": type.googleapis.com/google.protobuf.StringValue, value: s}
+    - match: {prefix: "/second"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        second: {"@type": type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {}}
+    - match: {prefix: "/optional"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        recorder:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          is_optional: true
+          config: {"@type": type.googleapis.com/envoy.config.core.v3.Locality, region: x}
+    - match: {prefix: "/direct"}
+      direct_response: {status: 200, body: {inline_string: "direct"}}
+      typed_per_filter_config:
+        recorder:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilterPerRoute
+          dynamic_module_config: {name: RECORDER_MODULE}
+          filter_name: direct
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: all
     domains: ["*"]
     request_headers_to_add:
@@ -637,8 +699,10 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route: {cluster: backend}"#;
 
 /// The same `HttpConnectionManager` for both listeners, as the YAML of a `typed_config` indented
-/// by `indent` spaces. Only the stat prefix and the recorder module and trace file differ.
+/// by `indent` spaces. Only the stat prefix and the recorder module and trace file differ. The
+/// recorder named `second` is disabled unless a route enables it.
 fn hcm_yaml(indent: usize, stat_prefix: &str, recorder: &str, trace: &str, common: &str) -> String {
+  let route_config = ROUTE_CONFIG.replace("RECORDER_MODULE", recorder);
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
 stat_prefix: {stat_prefix}
@@ -650,13 +714,22 @@ normalize_path: true
 merge_slashes: true
 internal_address_config:
   cidr_ranges: [{{address_prefix: 10.0.0.0, prefix_len: 8}}]
-{ROUTE_CONFIG}
+{route_config}
 http_filters:
 - name: recorder
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
     dynamic_module_config: {{name: {recorder}}}
     filter_name: recorder
+    filter_config:
+      "@type": type.googleapis.com/google.protobuf.StringValue
+      value: {trace:?}
+- name: second
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+    dynamic_module_config: {{name: {recorder}}}
+    filter_name: second
     filter_config:
       "@type": type.googleapis.com/google.protobuf.StringValue
       value: {trace:?}

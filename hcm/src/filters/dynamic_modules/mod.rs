@@ -19,8 +19,12 @@ use crate::filter::{
   TrailersStatus,
 };
 use envoy_proxy_dynamic_modules_rust_sdk::{abi, envoy_log_warn};
-use envoy_types::pb::envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter;
-use loader::{envoy_buffer, sdk_abi_version, HttpFilterHooks, LoadedModule};
+use envoy_types::pb::envoy::extensions::dynamic_modules::v3::DynamicModuleConfig;
+use envoy_types::pb::envoy::extensions::filters::http::dynamic_modules::v3::{
+  DynamicModuleFilter,
+  DynamicModuleFilterPerRoute,
+};
+use loader::{envoy_buffer, sdk_abi_version, HttpFilterHooks, LoadedModule, RouteConfigHooks};
 use prost::Message;
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -29,6 +33,8 @@ use std::sync::Arc;
 
 pub const TYPE_URL: &str =
   "type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter";
+pub const ROUTE_TYPE_URL: &str = "type.googleapis.com/envoy.extensions.filters.http.\
+                                  dynamic_modules.v3.DynamicModuleFilterPerRoute";
 
 type ModulePtr = abi::envoy_dynamic_module_type_http_filter_module_ptr;
 
@@ -47,25 +53,51 @@ impl Config {
   fn parse(bytes: &[u8]) -> Result<Self, String> {
     let proto = DynamicModuleFilter::decode(bytes)
       .map_err(|e| format!("invalid DynamicModuleFilter: {e}"))?;
-    let module = proto
-      .dynamic_module_config
-      .ok_or("dynamic_module_config is required")?;
-    if module.module.is_some() {
-      return Err("dynamic_module_config.module is not supported yet: use name".to_string());
-    }
     if proto.terminal_filter {
       return Err("terminal_filter is not supported".to_string());
     }
-    let filter_config = match &proto.filter_config {
-      Some(any) => crate::any::known_any_to_bytes(any)?,
-      None => Vec::new(),
+    Self::new(
+      proto.dynamic_module_config,
+      proto.filter_name,
+      proto.filter_config.as_ref(),
+    )
+  }
+
+  /// `DynamicModuleFilterPerRoute`, whose `filter_name` falls back to `per_route_config_name`.
+  #[allow(deprecated)]
+  fn parse_per_route(bytes: &[u8]) -> Result<Self, String> {
+    let proto = DynamicModuleFilterPerRoute::decode(bytes)
+      .map_err(|e| format!("invalid DynamicModuleFilterPerRoute: {e}"))?;
+    let filter_name = if proto.filter_name.is_empty() {
+      proto.per_route_config_name
+    } else {
+      proto.filter_name
     };
+    Self::new(
+      proto.dynamic_module_config,
+      filter_name,
+      proto.filter_config.as_ref(),
+    )
+  }
+
+  fn new(
+    module: Option<DynamicModuleConfig>,
+    filter_name: String,
+    filter_config: Option<&envoy_types::pb::google::protobuf::Any>,
+  ) -> Result<Self, String> {
+    let module = module.ok_or("dynamic_module_config is required")?;
+    if module.module.is_some() {
+      return Err("dynamic_module_config.module is not supported yet: use name".to_string());
+    }
     Ok(Self {
       module_name: module.name,
       do_not_close: module.do_not_close,
       load_globally: module.load_globally,
-      filter_name: proto.filter_name,
-      filter_config,
+      filter_name,
+      filter_config: filter_config
+        .map(crate::any::known_any_to_bytes)
+        .transpose()?
+        .unwrap_or_default(),
     })
   }
 }
@@ -85,6 +117,76 @@ pub fn new_factory(config: &[u8]) -> Result<Box<dyn HttpFilterFactory>, String> 
     );
   }
   Ok(Box::new(factory))
+}
+
+/// Creates a module's configuration for the routes that set it, which its filters get with
+/// `envoy_dynamic_module_v2_callback_get_most_specific_route_config`. Must be called on the main
+/// thread.
+pub fn new_route_config(config: &[u8]) -> Result<crate::router::RouteConfig, String> {
+  let config = Config::parse_per_route(config)?;
+  callbacks::check_callbacks_visible()?;
+  let module = LoadedModule::load(
+    &config.module_name,
+    config.do_not_close,
+    config.load_globally,
+  )?;
+  let hooks = RouteConfigHooks::resolve(&module)
+    .map_err(|e| format!("Failed to create pre-route filter config: {e}"))?;
+  let ptr = unsafe {
+    (hooks.new)(
+      envoy_buffer(config.filter_name.as_bytes()),
+      envoy_buffer(&config.filter_config),
+    )
+  };
+  if ptr.is_null() {
+    return Err(
+      "Failed to create pre-route filter config: Failed to initialize per-route dynamic module"
+        .to_string(),
+    );
+  }
+  Ok(Arc::new(ModuleRouteConfig {
+    ptr,
+    destroy: hooks.destroy,
+    _module: module,
+  }))
+}
+
+/// A module's per-route configuration, which it owns until it is destroyed.
+pub struct ModuleRouteConfig {
+  ptr: abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr,
+  destroy: loader::RouteConfigDestroyFn,
+  // Dropped last, after the module's config is destroyed.
+  _module: LoadedModule,
+}
+
+impl ModuleRouteConfig {
+  pub fn module_ptr(
+    &self,
+  ) -> abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr {
+    self.ptr
+  }
+
+  #[cfg(test)]
+  pub fn for_tests(
+    ptr: abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr,
+    destroy: loader::RouteConfigDestroyFn,
+  ) -> Self {
+    Self {
+      ptr,
+      destroy,
+      _module: LoadedModule::this_process(),
+    }
+  }
+}
+
+// The in-module config is shared across workers, as in Envoy.
+unsafe impl Send for ModuleRouteConfig {}
+unsafe impl Sync for ModuleRouteConfig {}
+
+impl Drop for ModuleRouteConfig {
+  fn drop(&mut self) {
+    unsafe { (self.destroy)(self.ptr) }
+  }
 }
 
 /// What a filter's Envoy pointer points at: the callbacks of the hook that is running, if any.
@@ -456,6 +558,56 @@ mod tests {
       f.filter_config = string_any(vec![0xff]);
     }))
     .starts_with("invalid type.googleapis.com/google.protobuf.StringValue"));
+  }
+
+  #[test]
+  #[allow(deprecated)]
+  fn per_route_config_fields() {
+    let per_route = |f: &dyn Fn(&mut DynamicModuleFilterPerRoute)| {
+      Config::parse_per_route(&with(f).encode_to_vec())
+    };
+    let c = per_route(&|f| {
+      f.dynamic_module_config = module_config("m");
+      f.per_route_config_name = "old".to_string();
+      f.filter_name = "new".to_string();
+      f.filter_config =
+        string_any(with(|s: &mut StringValue| s.value = "cfg".to_string()).encode_to_vec());
+    })
+    .unwrap();
+    assert_eq!(
+      (
+        c.module_name.as_str(),
+        c.filter_name.as_str(),
+        &c.filter_config[..]
+      ),
+      ("m", "new", &b"cfg"[..])
+    );
+    let c = per_route(&|f| {
+      f.dynamic_module_config = module_config("m");
+      f.per_route_config_name = "old".to_string();
+    })
+    .unwrap();
+    assert_eq!(
+      (c.filter_name.as_str(), &c.filter_config[..]),
+      ("old", &b""[..])
+    );
+    assert_eq!(
+      per_route(&|_| {}).err().unwrap(),
+      "dynamic_module_config is required"
+    );
+  }
+
+  #[test]
+  fn invalid_per_route_config_is_rejected() {
+    let err = |bytes: &[u8]| new_route_config(bytes).err().unwrap();
+    assert!(err(b"\xff").starts_with("invalid DynamicModuleFilterPerRoute"));
+    let e = err(
+      &with(|f: &mut DynamicModuleFilterPerRoute| {
+        f.dynamic_module_config = module_config("x");
+      })
+      .encode_to_vec(),
+    );
+    assert!(e.contains("load_globally: true"), "{e}");
   }
 
   #[test]

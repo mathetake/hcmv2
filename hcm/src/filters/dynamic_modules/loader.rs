@@ -97,6 +97,15 @@ impl LoadedModule {
     &self.name
   }
 
+  #[cfg(test)]
+  pub fn this_process() -> Self {
+    Self {
+      library: Library::this(),
+      name: "self".to_string(),
+      abi_version: String::new(),
+    }
+  }
+
   /// The ABI version the module was built against, from its program init hook.
   pub fn abi_version(&self) -> &str {
     &self.abi_version
@@ -138,6 +147,36 @@ pub type ScheduledFn = unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, u64
 pub type FilterDestroyFn = unsafe extern "C" fn(FilterModulePtr);
 pub type LocalReplyFn =
   unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, u32, EnvoyBuffer, bool) -> u32;
+type RouteConfigModulePtr = abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr;
+pub type RouteConfigNewFn = unsafe extern "C" fn(EnvoyBuffer, EnvoyBuffer) -> RouteConfigModulePtr;
+pub type RouteConfigDestroyFn = unsafe extern "C" fn(RouteConfigModulePtr);
+
+/// The hooks of a module's per-route configurations, which Envoy needs only once a route
+/// configures the module.
+#[derive(Clone, Copy)]
+pub struct RouteConfigHooks {
+  pub new: RouteConfigNewFn,
+  pub destroy: RouteConfigDestroyFn,
+}
+
+impl RouteConfigHooks {
+  pub fn resolve(module: &LoadedModule) -> Result<Self, String> {
+    Self::resolve_with(|name| module.symbol(name))
+  }
+
+  pub fn resolve_with(lookup: impl Fn(&str) -> Option<*mut c_void>) -> Result<Self, String> {
+    let find = |name: &str| lookup(name).ok_or_else(|| format!("Failed to resolve symbol {name}"));
+    let new = find("envoy_dynamic_module_v2_on_http_filter_per_route_config_new")?;
+    let destroy = find("envoy_dynamic_module_v2_on_http_filter_per_route_config_destroy")?;
+    // SAFETY: the symbols have these signatures by the ABI.
+    unsafe {
+      Ok(Self {
+        new: std::mem::transmute::<*mut c_void, RouteConfigNewFn>(new),
+        destroy: std::mem::transmute::<*mut c_void, RouteConfigDestroyFn>(destroy),
+      })
+    }
+  }
+}
 
 /// The HTTP filter event hooks of a module, with the same required set as Envoy's HTTP filter.
 #[derive(Clone, Copy)]
@@ -230,6 +269,21 @@ mod tests {
       err,
       "missing envoy_dynamic_module_v2_on_http_filter_scheduled"
     );
+  }
+
+  #[test]
+  fn route_config_hooks_are_both_required() {
+    let p = dummy as *mut c_void;
+    assert!(RouteConfigHooks::resolve_with(|_| Some(p)).is_ok());
+    for missing in [
+      "envoy_dynamic_module_v2_on_http_filter_per_route_config_new",
+      "envoy_dynamic_module_v2_on_http_filter_per_route_config_destroy",
+    ] {
+      let err = RouteConfigHooks::resolve_with(|name| (name != missing).then_some(p))
+        .err()
+        .unwrap();
+      assert_eq!(err, format!("Failed to resolve symbol {missing}"));
+    }
   }
 
   #[test]

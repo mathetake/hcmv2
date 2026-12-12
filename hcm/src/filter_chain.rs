@@ -11,6 +11,7 @@ use crate::filter::{
   HttpFilter,
   LocalReply,
   LocalReplyStatus,
+  RouteConfig,
   TrailersStatus,
 };
 use crate::headers::HeaderMap;
@@ -795,6 +796,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     let events = self.state.events.clone();
     (events.strong_count() > 0)
       .then(|| FilterScheduler::new(events, self.state.stream_id, self.index))
+  }
+
+  fn route_config(&mut self) -> Option<RouteConfig> {
+    self.state.route_config(self.index)
   }
 }
 

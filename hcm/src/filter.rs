@@ -7,6 +7,7 @@
 //! configuration order, response hooks in reverse.
 
 pub use crate::headers::HeaderMap;
+pub use crate::router::RouteConfig;
 pub use crate::scheduler::FilterScheduler;
 pub use crate::stream::{BodyKind, Direction, HeaderKind};
 
@@ -89,6 +90,11 @@ pub trait FilterCallbacks {
   /// A scheduler that runs this filter's `on_scheduled` hook on the stream's worker thread, which
   /// any thread can commit events to.
   fn new_scheduler(&mut self) -> Option<FilterScheduler> {
+    None
+  }
+  /// This filter's configuration for the stream's route, from the most specific of its weighted
+  /// cluster, route, virtual host and route configuration that sets one by the filter's name.
+  fn route_config(&mut self) -> Option<RouteConfig> {
     None
   }
 }
