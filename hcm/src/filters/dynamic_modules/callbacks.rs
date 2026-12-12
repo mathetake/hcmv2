@@ -1341,6 +1341,20 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_drain_connection_
   });
 }
 
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`, and `headers` with `headers_size` headers
+/// or null.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_recreate_stream(
+  filter_envoy_ptr: *mut c_void,
+  headers: *mut abi::envoy_dynamic_module_type_module_http_header,
+  headers_size: usize,
+) -> bool {
+  let response =
+    (!headers.is_null() && headers_size > 0).then(|| header_map(headers, headers_size));
+  with_callbacks(filter_envoy_ptr, false, |cb| cb.recreate_stream(response))
+}
+
 /// The address of the try's host once its upstream connection is ready, which is the
 /// connection's peer: the router's `upstreamHostsAttempted()` and `upstreamRemoteAddress()`.
 fn attempted_host(cb: &dyn FilterCallbacks) -> Option<Vec<u8>> {
@@ -1777,6 +1791,10 @@ mod tests {
 
     fn drain_connection_upon_completion(&mut self) {
       self.state.info.should_drain = true;
+    }
+
+    fn recreate_stream(&mut self, response: Option<HeaderMap>) -> bool {
+      self.state.recreate_stream(response)
     }
 
     fn cluster_name(&mut self) -> Option<&str> {
@@ -2486,6 +2504,34 @@ mod tests {
     assert!(f.cb.state.info.should_drain);
     assert_eq!(f.cb.state.go_away, Some(true));
     assert!(f.cb.state.reset_requested);
+  }
+
+  #[test]
+  fn the_stream_is_recreated_through_the_abi() {
+    let mut f = Fixture::new();
+    let mut header = abi::envoy_dynamic_module_type_module_http_header {
+      key_ptr: b"Location".as_ptr() as *const c_char,
+      key_length: 8,
+      value_ptr: b"/x".as_ptr() as *const c_char,
+      value_length: 2,
+    };
+    let obj = f.obj();
+    f.cb.state.info.timing.last_downstream_rx = Some(1);
+    assert!(!unsafe {
+      envoy_dynamic_module_v2_callback_http_filter_recreate_stream(obj, &mut header, 1)
+    });
+    assert!(f.hook(|obj| unsafe {
+      envoy_dynamic_module_v2_callback_http_filter_recreate_stream(obj, &mut header, 1)
+    }));
+    let mut logged = HeaderMap::new();
+    logged.add(b"location", b"/x");
+    assert_eq!(f.cb.state.recreate.take(), Some(Some(logged)));
+    for (headers, size) in [(std::ptr::null_mut(), 1), (&mut header as *mut _, 0)] {
+      assert!(f.hook(|obj| unsafe {
+        envoy_dynamic_module_v2_callback_http_filter_recreate_stream(obj, headers, size)
+      }));
+      assert_eq!(f.cb.state.recreate.take(), Some(None));
+    }
   }
 
   #[test]

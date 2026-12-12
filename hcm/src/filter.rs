@@ -81,6 +81,12 @@ pub trait FilterCallbacks {
   fn send_go_away_and_close(&mut self, _graceful: bool) {}
   /// Closes the connection once the stream completes, if the response headers are not out yet.
   fn drain_connection_upon_completion(&mut self) {}
+  /// Ends the stream once the hook returns and starts a new one with the request's headers and
+  /// buffered body, with `response`, if any, logged as the old stream's response headers. Only
+  /// once the whole request is in.
+  fn recreate_stream(&mut self, _response: Option<crate::headers::HeaderMap>) -> bool {
+    false
+  }
   /// Resumes request iteration that this filter stopped, once the hook returns.
   fn continue_decoding(&mut self);
   /// Resumes response iteration that this filter stopped, once the hook returns.

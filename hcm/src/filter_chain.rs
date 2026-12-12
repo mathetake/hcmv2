@@ -42,6 +42,12 @@ pub enum ChainOutput {
   ResponseTrailers,
   /// The stream must be reset; for HTTP/1 the connection is closed.
   Reset,
+  /// A filter recreated the stream, with the response headers to log and the request body
+  /// filters buffered.
+  Recreate {
+    response: Option<HeaderMap>,
+    body: Vec<u8>,
+  },
 }
 
 #[derive(Debug)]
@@ -277,6 +283,19 @@ impl FilterChain {
         out.push(ChainOutput::Reset);
         return;
       }
+      if let Some(response) = self.state.recreate.take() {
+        self.decode.aborted = true;
+        self.encode.aborted = true;
+        let body = self
+          .decode
+          .held
+          .iter_mut()
+          .filter_map(|h| h.data.take())
+          .flat_map(|(data, _)| data)
+          .collect();
+        out.push(ChainOutput::Recreate { response, body });
+        return;
+      }
       if flow == Flow::Abort || self.state.local_reply.is_some() {
         flow = self.handle_local_reply(out);
         continue;
@@ -317,7 +336,7 @@ impl FilterChain {
 
   /// A filter asked for a local reply or a reset, which ends the hooks' iteration.
   fn local_reply_pending(&self) -> bool {
-    self.state.local_reply.is_some() || self.state.reset_requested
+    self.state.local_reply.is_some() || self.state.reset_requested || self.state.recreate.is_some()
   }
 
   /// The watermark callback of Envoy's buffer for the filter at `pos`: a buffer over the limit
@@ -837,6 +856,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn drain_connection_upon_completion(&mut self) {
     self.state.info.should_drain = true;
+  }
+
+  fn recreate_stream(&mut self, response: Option<HeaderMap>) -> bool {
+    self.state.recreate_stream(response)
   }
 
   fn send_local_reply(&mut self, reply: LocalReply) {

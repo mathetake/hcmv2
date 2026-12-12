@@ -247,6 +247,8 @@ pub struct StreamState {
   pub sent_response: Vec<(usize, ResponseFrame)>,
   /// A filter reset the stream.
   pub reset_requested: bool,
+  /// Set by a filter's `recreate_stream`, with the response headers to log.
+  pub recreate: Option<Option<HeaderMap>>,
   /// A filter asked the connection to go away: gracefully, or at once.
   pub go_away: Option<bool>,
   /// The connection's `go_away_sent_`: a filter asked it to go away before.
@@ -349,6 +351,19 @@ impl StreamState {
     if self.stream_control_allowed() && self.local_reply.is_none() {
       self.local_reply = Some(reply);
     }
+  }
+
+  /// `recreateStream`, which needs the whole request, and here also a response not yet started.
+  pub fn recreate_stream(&mut self, response: Option<HeaderMap>) -> bool {
+    if !self.stream_control_allowed()
+      || self.recreate.is_some()
+      || self.info.timing.last_downstream_rx.is_none()
+      || self.info.timing.first_downstream_tx.is_some()
+    {
+      return false;
+    }
+    self.recreate = Some(response);
+    true
   }
 
   /// `resetStream`, which a filter cannot call once the stream is complete or from
@@ -717,6 +732,36 @@ mod tests {
       s.send_go_away(true);
       assert_eq!(s.go_away, Some(true));
       assert!(!s.reset_requested);
+    }
+  }
+
+  #[test]
+  fn a_stream_is_recreated_only_once_the_request_is_in_and_before_the_response() {
+    let mut s = StreamState::default();
+    assert!(!s.recreate_stream(None));
+    s.info.timing.last_downstream_rx = Some(1);
+    let mut response = HeaderMap::new();
+    response.add(b":status", b"302");
+    assert!(s.recreate_stream(Some(response.clone())));
+    assert!(!s.recreate_stream(None));
+    assert_eq!(s.recreate, Some(Some(response)));
+    for mut blocked in [
+      StreamState {
+        completed: true,
+        ..Default::default()
+      },
+      StreamState {
+        in_local_reply_hook: true,
+        ..Default::default()
+      },
+      StreamState::default(),
+    ] {
+      blocked.info.timing.last_downstream_rx = Some(1);
+      if !blocked.completed && !blocked.in_local_reply_hook {
+        blocked.info.timing.first_downstream_tx = Some(2);
+      }
+      assert!(!blocked.recreate_stream(None));
+      assert!(blocked.recreate.is_none());
     }
   }
 

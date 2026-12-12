@@ -11,8 +11,9 @@
 //! `x-respond: [filter:]mode` the filter named, or `recorder`, answers the request itself:
 //! `headers` with a 204, `full` with headers, a body and trailers, and `echo` with a 200 and the
 //! request's body and trailers sent back as they come. With `x-control: phase:action,...` it
-//! resets the stream (`reset`), goes away gracefully (`go-away`) or at once (`go-away-now`), or
-//! drains the connection when the stream ends (`drain`), in the `request` or `response` headers
+//! resets the stream (`reset`), goes away gracefully (`go-away`) or at once (`go-away-now`),
+//! drains the connection when the stream ends (`drain`), or removes `x-control` and recreates the
+//! stream (`recreate`), in the `request` or `response` headers
 //! or when the stream `complete`s, and does nothing more once the stream is reset.
 //! With `x-upstream-info` it records the upstream hosts, the downstream peer and the route's
 //! cluster hosts. See [`Recorder::metadata`] for the metadata, rerouting and upstream host
@@ -187,6 +188,7 @@ pub struct Callbacks {
   pub get_cluster_host_count:
     unsafe extern "C" fn(*mut c_void, u32, *mut usize, *mut usize, *mut usize) -> bool,
   pub get_worker_index: unsafe extern "C" fn(*mut c_void) -> u32,
+  pub recreate_stream: unsafe extern "C" fn(*mut c_void, *mut Header, usize) -> bool,
 }
 
 const METADATA_DYNAMIC: u32 = 0;
@@ -825,6 +827,25 @@ impl Recorder {
           return true;
         },
         b"drain" => (cb.drain_connection_upon_completion)(envoy),
+        b"recreate" => {
+          (cb.set_header)(
+            envoy,
+            REQUEST_HEADERS,
+            Buffer::of(b"x-control"),
+            Buffer::NULL,
+          );
+          let mut logged = header_vector(&[(b":status", b"302"), (b"x-recreated", phase)]);
+          let recreated = if phase == b"response" {
+            (cb.recreate_stream)(envoy, logged.as_mut_ptr(), logged.len())
+          } else {
+            (cb.recreate_stream)(envoy, std::ptr::null_mut(), 0)
+          };
+          // Envoy completes the stream within a successful call, as with a reset.
+          if recreated {
+            return true;
+          }
+          self.events.push("recreated=false".to_string());
+        },
         _ => {},
       }
     }
@@ -1282,6 +1303,8 @@ macro_rules! export_recorder {
         ) -> bool;
         #[link_name = concat!($prefix, "callback_http_filter_get_worker_index")]
         fn get_worker_index(envoy: *mut c_void) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_recreate_stream")]
+        fn recreate_stream(envoy: *mut c_void, headers: *mut Header, headers_size: usize) -> bool;
         #[link_name = concat!($prefix, "callback_http_send_response")]
         fn send_response(
           envoy: *mut c_void,
@@ -1354,6 +1377,7 @@ macro_rules! export_recorder {
         get_downstream_direct_remote_address,
         get_cluster_host_count,
         get_worker_index,
+        recreate_stream,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -1542,6 +1566,7 @@ mod tests {
     ),
     (b"x-upstream-info", b""),
   ];
+  const RECREATE: [(&[u8], &[u8]); 1] = [(b"x-control", b"request:recreate,response:recreate")];
   const CONTROL_NOW: [(&[u8], &[u8]); 1] = [(
     b"x-control",
     b"request:go-away-now,request:drain,complete:go-away",
@@ -1579,6 +1604,7 @@ mod tests {
       17 => &RESPOND_ECHO,
       18 => &CONTROL,
       19 => &CONTROL_NOW,
+      20 | 21 => &RECREATE,
       _ => &DENY,
     }
   }
@@ -1804,6 +1830,7 @@ mod tests {
     get_downstream_direct_remote_address,
     get_cluster_host_count,
     get_worker_index,
+    recreate_stream,
   };
 
   /// Each key's value and life span.
@@ -1993,6 +2020,16 @@ mod tests {
 
   unsafe extern "C" fn get_worker_index(_: *mut c_void) -> u32 {
     4
+  }
+
+  /// Recreates the stream of `host(20)`, which has the whole request.
+  unsafe extern "C" fn recreate_stream(
+    envoy: *mut c_void,
+    headers: *mut Header,
+    size: usize,
+  ) -> bool {
+    call(format!("recreate [{}]", pairs(headers, size)));
+    envoy as usize == 20
   }
 
   unsafe fn pairs(headers: *mut Header, size: usize) -> String {
@@ -2368,6 +2405,28 @@ mod tests {
     assert_eq!(take_calls(), ["go_away false"]);
     unsafe { r.stream_complete(&CB, host(19)) };
     assert_eq!(take_calls(), ["go_away true"]);
+
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(21), true), CONTINUE);
+      assert_eq!(r.response_headers(&CB, host(21), true), CONTINUE);
+      assert_eq!(r.request_headers(&CB, host(20), true), STOP_ITERATION);
+    }
+    assert_eq!(
+      take_calls(),
+      [
+        "recreate []",
+        "recreate [:status: 302, x-recreated: response]",
+        "recreate []",
+      ]
+    );
+    assert_eq!(
+      r.events
+        .iter()
+        .filter(|e| e.starts_with("recreated"))
+        .collect::<Vec<_>>(),
+      ["recreated=false", "recreated=false"]
+    );
     assert!(!r.events.iter().any(|e| e.starts_with("upstream_info")));
     CONNECTED.with(|c| *c.borrow_mut() = false);
   }

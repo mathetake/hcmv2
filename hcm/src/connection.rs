@@ -849,7 +849,6 @@ impl Connection {
           stream.upstream_response_done |= end_stream;
           // Once the response starts, the router retries no more.
           stream.retry = None;
-          stream.kept_body = None;
           // The router measures from the end of the request, so a response that comes before it
           // has no service time.
           if let Some(complete_ms) = stream
@@ -1610,6 +1609,13 @@ impl Connection {
           if !self.shadows.is_empty() {
             shadow_write = Some((data.clone(), end_stream, None));
           }
+          let redirects = stream
+            .forwarded
+            .as_ref()
+            .is_some_and(|(s, _)| self.shared.routes.internal_redirect_policy(s).is_some());
+          if !redirects && !stream.retry.as_ref().is_some_and(|r| r.enabled()) {
+            stream.kept_body = None;
+          }
           if let Some(kept) = stream.kept_body.as_mut() {
             if (kept.len() + data.len()) as u64 > stream.buffer_limit {
               // The router gives up on retries rather than buffer more.
@@ -1699,6 +1705,10 @@ impl Connection {
         },
         ChainOutput::Reset => {
           self.close();
+          return;
+        },
+        ChainOutput::Recreate { response, body } => {
+          self.recreate_from_filter(response, body);
           return;
         },
       };
@@ -2366,22 +2376,46 @@ impl Connection {
     headers.set_in_place(b"x-envoy-original-url", &original_url);
     let reusable = end_stream && self.client.reusable();
     self.finish_upstream(reusable);
-    self.recreate_stream(headers, body, response.clone());
+    self.recreate_stream(headers, body, Some(response.clone()));
     true
+  }
+
+  /// A filter's `recreateStream`: the stream starts over with the request's headers and the
+  /// request body that filters, or else the router, buffered.
+  fn recreate_from_filter(&mut self, response: Option<HeaderMap>, body: Vec<u8>) {
+    let Some(stream) = self.stream.as_mut() else {
+      return;
+    };
+    let headers = stream
+      .chain
+      .state()
+      .request_headers
+      .clone()
+      .unwrap_or_default();
+    let body = if body.is_empty() {
+      stream.kept_body.clone().unwrap_or_default()
+    } else {
+      body
+    };
+    let reusable = stream.request_sent && stream.upstream_response_done && self.client.reusable();
+    self.finish_upstream(reusable);
+    self.recreate_stream(headers, body, response);
   }
 
   /// `recreateStream`: the stream ends, and a new one takes over its codec stream with the
   /// redirected request and the request body.
-  fn recreate_stream(&mut self, headers: HeaderMap, body: Vec<u8>, response: HeaderMap) {
+  fn recreate_stream(&mut self, headers: HeaderMap, body: Vec<u8>, response: Option<HeaderMap>) {
     let Some(mut old) = self.stream.take() else {
       return;
     };
     self.complete(&mut old);
     let state = old.chain.state_mut();
     state.info.set_details("internal_redirect");
-    state.info.response_code = status_code(&response);
     state.request_headers = Some(headers.clone());
-    state.response_headers = Some(response);
+    if let Some(response) = response {
+      state.info.response_code = status_code(&response);
+      state.response_headers = Some(response);
+    }
     self.log_stream(&mut old);
     let info = &old.chain.state().info;
     let mut timing = info.timing;
@@ -2928,7 +2962,9 @@ mod tests {
     /// Sends the request to the host of `x-override`, strictly with `x-strict`, and sets the
     /// `zone` key of the request's `envoy.lb` metadata.
     Steer,
-    /// With `x-drain` drains the connection upon completion, with `x-reset` resets the stream, and
+    /// With `x-recreate: request` or `x-recreate: response` removes the header and recreates the
+    /// stream in that hook, logging the response headers as `x-recreated` ones; with `x-drain`
+    /// drains the connection upon completion, with `x-reset` resets the stream, and
     /// with `x-go-away: graceful` or `x-go-away: now` sends a go away; with `x-go-away: complete`
     /// a graceful one and one at once when the stream completes.
     Control,
@@ -2994,8 +3030,17 @@ mod tests {
             .get(b"x-go-away")
             .filter(|v| *v != b"complete")
             .map(|v| v == b"graceful");
+          let recreate = headers.get(b"x-recreate") == Some(&b"request"[..]);
+          if recreate {
+            headers.remove(b"x-recreate");
+          }
           if drain {
             cb.drain_connection_upon_completion();
+          }
+          if recreate {
+            let recreated = cb.recreate_stream(None);
+            self.log(&format!("recreate({recreated})"));
+            return HeadersStatus::Continue;
           }
           if reset {
             cb.reset_stream();
@@ -3060,6 +3105,17 @@ mod tests {
           .unwrap()
           .add(b"x-filter-resp", b"1"),
         Behavior::Buffer if !end_stream => return HeadersStatus::StopIteration,
+        Behavior::Control => {
+          let request = cb.headers_mut(HeaderKind::RequestHeaders).unwrap();
+          if request.get(b"x-recreate") == Some(&b"response"[..]) {
+            request.remove(b"x-recreate");
+            let mut logged = HeaderMap::new();
+            logged.add(b":status", b"302");
+            logged.add(b"x-recreated", b"1");
+            let recreated = cb.recreate_stream(Some(logged));
+            self.log(&format!("recreate({recreated})"));
+          }
+        },
         _ => {},
       }
       HeadersStatus::Continue
@@ -3404,6 +3460,79 @@ mod tests {
     let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
     assert!(t[0].contains("\r\nconnection: close\r\n"), "{t:?}");
     assert_eq!(t[1 ..], ["RELEASE1", "CLOSE"]);
+  }
+
+  #[test]
+  fn a_filter_recreates_the_stream_from_the_request() {
+    let (mut c, log) = connection_with_filters(vec![Behavior::Control, Behavior::Annotate]);
+    let up = send(
+      &mut c,
+      b"GET / HTTP/1.1\r\nhost: h\r\nx-recreate: request\r\n\r\n",
+      1,
+    );
+    assert!(!up[0].contains("x-recreate"), "{up:?}");
+    assert_eq!(
+      *log.lock().unwrap(),
+      [
+        "req_headers(true)",
+        "recreate(true)",
+        "complete",
+        "complete",
+        "req_headers(true)",
+        "req_headers(true)",
+      ]
+    );
+  }
+
+  #[test]
+  fn a_filter_recreates_the_stream_from_the_response() {
+    let (mut c, log) = connection(Behavior::Control);
+    send(
+      &mut c,
+      b"POST / HTTP/1.1\r\nhost: h\r\nx-recreate: response\r\ncontent-length: 2\r\n\r\nab",
+      1,
+    );
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 302 Found\r\ncontent-length: 0\r\n\r\n", false));
+    assert_eq!(t, ["RELEASE1", "CONNECT2:backend"], "{t:?}");
+    let up = send_ready(&mut c, 2);
+    assert!(up[0].starts_with("UP2:POST / "), "{up:?}");
+    assert!(!up[0].contains("x-recreate"), "{up:?}");
+    let t = text(&c.on_upstream_data(2, OK, false));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
+    let log = log.lock().unwrap();
+    assert!(log.contains(&"recreate(true)".to_string()), "{log:?}");
+  }
+
+  #[test]
+  fn a_filter_recreates_the_stream_with_the_body_the_router_kept() {
+    let (mut c, _) = connection_with_routes(Behavior::Control, retry_routes("5xx", |_| {}));
+    send(
+      &mut c,
+      b"POST / HTTP/1.1\r\nhost: h\r\nx-recreate: response\r\ncontent-length: 2\r\n\r\nab",
+      1,
+    );
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
+    assert_eq!(t, ["RELEASE1", "CONNECT2:backend"], "{t:?}");
+    let up = send_ready(&mut c, 2);
+    assert!(up[0].starts_with("UP2:POST / "), "{up:?}");
+    assert!(up.concat().ends_with("\r\n\r\nab"), "{up:?}");
+  }
+
+  #[test]
+  fn the_router_drops_the_kept_body_on_the_first_frame_after_the_response_started() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+    send(
+      &mut c,
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nab",
+      1,
+    );
+    let kept = |c: &Connection| c.stream.as_ref().unwrap().kept_body.clone();
+    assert_eq!(kept(&c).as_deref(), Some(&b"ab"[..]));
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n", false));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
+    assert_eq!(kept(&c).as_deref(), Some(&b"ab"[..]));
+    text(&c.on_downstream_data(b"cd", false));
+    assert_eq!(kept(&c), None);
   }
 
   #[test]

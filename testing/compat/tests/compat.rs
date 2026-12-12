@@ -678,6 +678,41 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     (
+      "recreate_in_the_request",
+      vec![
+        req("/", &format!("{host}x-control: request:recreate\r\n")),
+        req("/", host),
+      ],
+    ),
+    (
+      "recreate_in_the_response",
+      vec![
+        req("/", &format!("{host}x-control: response:recreate\r\n")),
+        req("/", host),
+      ],
+    ),
+    (
+      "recreate_before_the_request_ends",
+      vec![Step::new(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nx-control: request:recreate\r\ncontent-length: \
+          2\r\n\r\nab",
+      )],
+    ),
+    (
+      "recreate_replays_the_body_the_router_kept",
+      vec![Step::new(
+        b"POST /r/policy/ HTTP/1.1\r\nHost: retries.example.com\r\nx-control: \
+          response:recreate\r\ncontent-length: 2\r\n\r\nab",
+      )],
+    ),
+    (
+      "recreate_replays_the_body_a_filter_buffered",
+      vec![Step::new(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nx-body: buffer\r\nx-control: \
+          response:recreate\r\ncontent-length: 2\r\n\r\nab",
+      )],
+    ),
+    (
       "reset_in_the_request",
       vec![req("/", &format!("{host}x-control: request:reset\r\n"))],
     ),
