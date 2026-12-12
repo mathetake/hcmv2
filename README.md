@@ -15,8 +15,9 @@ header changes, host and path rewrites, the route and per-try timeouts with thei
 retries with their backoff, request body buffer and headers. It also normalizes paths, adjusts
 request and response headers (`x-forwarded-for`, `x-request-id`, `via`, internal headers and so on),
 enforces the stream, request and connection timeouts, draining idle connections, and answers gRPC
-requests with trailers-only gRPC local replies, as the HTTP connection manager does. Network filters have no timer ABI, so timers run on a thread of the module
-that wakes the filter through its scheduler, on the filter's worker thread.
+requests with trailers-only gRPC local replies, as the HTTP connection manager does. Network
+filters have no timer ABI, so timers run on a thread of the module that wakes the filter through
+its scheduler, on the filter's worker thread.
 [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) lists where it behaves differently from Envoy's HTTP
 connection manager.
 
