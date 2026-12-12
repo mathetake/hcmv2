@@ -4,7 +4,9 @@
 //! `x-forwarded-proto`, whether a request is internal or comes from the edge, and stripping the
 //! `x-envoy-*` headers that an external client must not set.
 
+use crate::filter_state::FilterState;
 use crate::headers::HeaderMap;
+use crate::router::match_tree::{Data, MatchTree};
 use crate::upgrade;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -142,6 +144,36 @@ pub struct ClientCertDetails {
   pub json: bool,
 }
 
+/// `forward_client_cert_matcher`: the `ForwardClientCertConfig` of the action a request matches
+/// replaces `forward_client_cert_details` and `set_current_client_cert_details`.
+#[derive(Clone)]
+pub struct ForwardClientCertMatcher(Arc<(MatchTree, Vec<(ForwardClientCert, ClientCertDetails)>)>);
+
+impl ForwardClientCertMatcher {
+  pub fn new(tree: MatchTree, actions: Vec<(ForwardClientCert, ClientCertDetails)>) -> Self {
+    Self(Arc::new((tree, actions)))
+  }
+
+  fn config(&self, data: Data) -> Option<(ForwardClientCert, ClientCertDetails)> {
+    let (tree, actions) = &*self.0;
+    tree.actions(data)?.first().map(|&i| actions[i])
+  }
+}
+
+impl std::fmt::Debug for ForwardClientCertMatcher {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_list().entries(&self.0 .1).finish()
+  }
+}
+
+impl PartialEq for ForwardClientCertMatcher {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.0, &other.0)
+  }
+}
+
+impl Eq for ForwardClientCertMatcher {}
+
 /// An `original_ip_detection_extensions` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpDetection {
@@ -244,6 +276,7 @@ pub struct HeaderSettings {
   pub always_set_request_id_in_response: bool,
   pub forward_client_cert: ForwardClientCert,
   pub client_cert_details: ClientCertDetails,
+  pub forward_client_cert_matcher: Option<ForwardClientCertMatcher>,
   /// `forward_proto_config`: the restored local ports that name the scheme.
   pub https_destination_ports: Vec<u32>,
   pub http_destination_ports: Vec<u32>,
@@ -265,6 +298,7 @@ impl Default for HeaderSettings {
       always_set_request_id_in_response: false,
       forward_client_cert: ForwardClientCert::Sanitize,
       client_cert_details: ClientCertDetails::default(),
+      forward_client_cert_matcher: None,
       https_destination_ports: Vec::new(),
       http_destination_ports: Vec::new(),
     }
@@ -417,7 +451,17 @@ pub fn mutate_request_headers(
       h.set_in_place(b"x-request-id", request_id().as_bytes());
     }
   }
-  forward_client_cert(h, conn, settings);
+  let (mode, details) = settings
+    .forward_client_cert_matcher
+    .as_ref()
+    .and_then(|m| {
+      m.config(Data {
+        headers: h,
+        filter_state: Some(&FilterState::default()),
+      })
+    })
+    .unwrap_or((settings.forward_client_cert, settings.client_cert_details));
+  forward_client_cert(h, conn, mode, details);
   Ok(RequestOrigin {
     internal,
     edge,
@@ -449,9 +493,13 @@ fn forwarded_scheme(conn: &DownstreamConnection, settings: &HeaderSettings) -> &
 }
 
 /// `applyForwardClientCertConfig`.
-fn forward_client_cert(h: &mut HeaderMap, conn: &DownstreamConnection, settings: &HeaderSettings) {
+fn forward_client_cert(
+  h: &mut HeaderMap,
+  conn: &DownstreamConnection,
+  mode: ForwardClientCert,
+  details: ClientCertDetails,
+) {
   const XFCC: &[u8] = b"x-forwarded-client-cert";
-  let mode = settings.forward_client_cert;
   if mode == ForwardClientCert::AlwaysForwardOnly {
     return;
   }
@@ -464,7 +512,6 @@ fn forward_client_cert(h: &mut HeaderMap, conn: &DownstreamConnection, settings:
   }
   let none = Certificates::default();
   let certificates = conn.certificates.as_deref().unwrap_or(&none);
-  let details = settings.client_cert_details;
   let existing = match mode {
     ForwardClientCert::AppendForward => h.get(XFCC).unwrap_or_default().to_vec(),
     _ => Vec::new(),

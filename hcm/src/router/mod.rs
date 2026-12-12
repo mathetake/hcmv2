@@ -6,7 +6,7 @@ mod cluster_specifier;
 pub mod hash;
 mod ignored;
 pub mod internal_redirect;
-mod match_tree;
+pub(crate) mod match_tree;
 use match_tree::Data;
 pub mod matcher;
 pub mod mirror;

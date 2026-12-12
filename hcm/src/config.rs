@@ -10,6 +10,7 @@ use crate::request_headers::{
   CidrRange,
   ClientCertDetails,
   ForwardClientCert,
+  ForwardClientCertMatcher,
   HeaderSettings,
   InternalAddresses,
   IpDetection,
@@ -17,6 +18,7 @@ use crate::request_headers::{
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
 use crate::proxy_status::ProxyStatus;
 use crate::router::mutation::HeaderMutationRules;
+use crate::router::match_tree::{typed_value, unknown_extension, Inputs, MatchTree};
 use crate::router::{self, millis, RouterSettings, StrictHeader};
 use envoy_types::pb::envoy::config::common::mutation_rules::v3::HeaderMutation;
 use crate::runtime;
@@ -35,12 +37,14 @@ use envoy_types::pb::envoy::extensions::filters::http::router::v3::Router;
 use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::{
   http_connection_manager::{
     CodecType,
+    ForwardClientCertConfig,
     ForwardClientCertDetails,
     ForwardClientCertFormat,
     PathWithEscapedSlashesAction,
     proxy_status_config::ProxyName,
     RouteSpecifier,
     ServerHeaderTransformation,
+    SetCurrentClientCertDetails,
     StripPortMode,
   },
   http_filter::ConfigType,
@@ -48,7 +52,8 @@ use envoy_types::pb::envoy::extensions::filters::network::http_connection_manage
   HttpFilter as HttpFilterProto,
   LocalReplyConfig,
 };
-use prost::Message;
+use envoy_types::pb::xds::r#type::matcher::v3::Matcher as XdsMatcher;
+use prost::{Message, Name};
 use std::time::Duration;
 
 pub const ROUTER_TYPE_URL: &str =
@@ -457,14 +462,14 @@ fn header_settings(hcm: &HttpConnectionManager) -> Result<HeaderSettings, String
     generate_request_id: hcm.generate_request_id.as_ref().is_none_or(|v| v.value),
     preserve_external_request_id: hcm.preserve_external_request_id,
     always_set_request_id_in_response: hcm.always_set_request_id_in_response,
-    forward_client_cert: match ForwardClientCertDetails::try_from(hcm.forward_client_cert_details) {
-      Ok(ForwardClientCertDetails::ForwardOnly) => ForwardClientCert::ForwardOnly,
-      Ok(ForwardClientCertDetails::AppendForward) => ForwardClientCert::AppendForward,
-      Ok(ForwardClientCertDetails::SanitizeSet) => ForwardClientCert::SanitizeSet,
-      Ok(ForwardClientCertDetails::AlwaysForwardOnly) => ForwardClientCert::AlwaysForwardOnly,
-      _ => ForwardClientCert::Sanitize,
-    },
-    client_cert_details: client_cert_details(hcm),
+    forward_client_cert: forward_client_cert(hcm.forward_client_cert_details),
+    client_cert_details: client_cert_details(hcm.set_current_client_cert_details.as_ref()),
+    forward_client_cert_matcher: hcm
+      .forward_client_cert_matcher
+      .as_ref()
+      .map(forward_client_cert_matcher)
+      .transpose()
+      .map_err(|e| format!("forward_client_cert_matcher: {e}"))?,
     https_destination_ports: hcm
       .forward_proto_config
       .as_ref()
@@ -748,8 +753,43 @@ fn http1_settings(hcm: &HttpConnectionManager) -> Http1Settings {
   }
 }
 
-fn client_cert_details(hcm: &HttpConnectionManager) -> ClientCertDetails {
-  let Some(d) = &hcm.set_current_client_cert_details else {
+fn forward_client_cert(details: i32) -> ForwardClientCert {
+  match ForwardClientCertDetails::try_from(details) {
+    Ok(ForwardClientCertDetails::ForwardOnly) => ForwardClientCert::ForwardOnly,
+    Ok(ForwardClientCertDetails::AppendForward) => ForwardClientCert::AppendForward,
+    Ok(ForwardClientCertDetails::SanitizeSet) => ForwardClientCert::SanitizeSet,
+    Ok(ForwardClientCertDetails::AlwaysForwardOnly) => ForwardClientCert::AlwaysForwardOnly,
+    _ => ForwardClientCert::Sanitize,
+  }
+}
+
+/// `createForwardClientCertMatcher`, whose actions are `ForwardClientCertConfig`s.
+fn forward_client_cert_matcher(m: &XdsMatcher) -> Result<ForwardClientCertMatcher, String> {
+  let mut actions = Vec::new();
+  let tree = MatchTree::with_actions(m, Inputs::Http, &mut |a| {
+    let (type_url, value) = typed_value(a);
+    if type_url != ForwardClientCertConfig::type_url() {
+      return Err(unknown_extension(a));
+    }
+    let config =
+      ForwardClientCertConfig::decode(value).map_err(|e| format!("action '{}': {e}", a.name))?;
+    if ForwardClientCertDetails::try_from(config.forward_client_cert_details).is_err() {
+      return Err(format!(
+        "action '{}': unknown forward_client_cert_details {}",
+        a.name, config.forward_client_cert_details
+      ));
+    }
+    actions.push((
+      forward_client_cert(config.forward_client_cert_details),
+      client_cert_details(config.set_current_client_cert_details.as_ref()),
+    ));
+    Ok(vec![actions.len() - 1])
+  })?;
+  Ok(ForwardClientCertMatcher::new(tree, actions))
+}
+
+fn client_cert_details(d: Option<&SetCurrentClientCertDetails>) -> ClientCertDetails {
+  let Some(d) = d else {
     return ClientCertDetails::default();
   };
   ClientCertDetails {
@@ -900,6 +940,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.always_set_request_id_in_response = false;
   hcm.forward_client_cert_details = 0;
   hcm.set_current_client_cert_details = None;
+  hcm.forward_client_cert_matcher = None;
   hcm.server_header_transformation = 0;
   hcm.normalize_path = None;
   hcm.merge_slashes = false;
@@ -1883,6 +1924,105 @@ mod tests {
   }
 
   #[test]
+  fn forward_client_cert_matcher() {
+    use crate::headers::HeaderMap;
+    use crate::request_headers::{mutate_request_headers, Certificates, DownstreamConnection};
+    use crate::router::match_tree::tests::{exact, list, typed};
+    use envoy_types::pb::xds::r#type::matcher::v3::matcher::{on_match, OnMatch};
+    use std::sync::Arc;
+    use ForwardClientCertDetails::{AlwaysForwardOnly, AppendForward, ForwardOnly};
+
+    let action = |details: ForwardClientCertDetails, uri: bool| {
+      let config = with(|c: &mut ForwardClientCertConfig| {
+        c.forward_client_cert_details = details as i32;
+        c.set_current_client_cert_details =
+          uri.then(|| with(|d: &mut SetCurrentClientCertDetails| d.uri = true));
+      });
+      with(|o: &mut OnMatch| {
+        o.on_match = Some(on_match::OnMatch::Action(typed(
+          "xfcc",
+          ForwardClientCertConfig::type_url(),
+          config.encode_to_vec(),
+        )))
+      })
+    };
+    let mut hcm = base();
+    hcm.forward_client_cert_details = ForwardOnly as i32;
+    hcm.forward_client_cert_matcher = Some(list(
+      vec![
+        (exact("x-xfcc", "append"), action(AppendForward, true)),
+        (exact("x-xfcc", "keep"), action(AlwaysForwardOnly, false)),
+      ],
+      None,
+    ));
+    let parsed = parse(&hcm).unwrap();
+    assert!(parsed.unsupported.is_empty(), "{:?}", parsed.unsupported);
+    let settings = parsed.headers;
+    let conn = DownstreamConnection {
+      ssl: true,
+      peer_certificate_presented: true,
+      certificates: Some(Arc::new(Certificates {
+        local_uri_sans: vec!["spiffe://e/proxy".into()],
+        peer_digest: "abcd".into(),
+        peer_uri_sans: vec!["spiffe://e/a".into()],
+        ..Default::default()
+      })),
+      ..Default::default()
+    };
+    let xfcc = |mode: &str, conn: &DownstreamConnection| {
+      let mut h = HeaderMap::new();
+      h.add(b":path", b"/");
+      h.add(b"x-xfcc", mode.as_bytes());
+      h.add(b"x-forwarded-client-cert", b"old");
+      mutate_request_headers(&mut h, conn, &settings, &[], String::new).unwrap();
+      h.get(b"x-forwarded-client-cert")
+        .map(|v| String::from_utf8(v.to_vec()).unwrap())
+    };
+    assert_eq!(
+      xfcc("append", &conn).as_deref(),
+      Some("old,By=spiffe://e/proxy;Hash=abcd;URI=spiffe://e/a")
+    );
+    assert_eq!(xfcc("other", &conn).as_deref(), Some("old"));
+    let plaintext = DownstreamConnection::default();
+    assert_eq!(xfcc("keep", &plaintext).as_deref(), Some("old"));
+    assert_eq!(xfcc("other", &plaintext), None);
+
+    let mut unknown = base();
+    unknown.forward_client_cert_matcher = Some(list(
+      vec![(
+        exact("x-xfcc", "a"),
+        with(|o: &mut OnMatch| {
+          o.on_match = Some(on_match::OnMatch::Action(typed(
+            "other",
+            "type.googleapis.com/x.Y".to_string(),
+            Vec::new(),
+          )))
+        }),
+      )],
+      None,
+    ));
+    assert_eq!(
+      parse(&unknown).unwrap_err(),
+      "forward_client_cert_matcher: Didn't find a registered implementation for 'other' with type \
+       URL: 'x.Y'"
+    );
+
+    let mut undefined = base();
+    let mut bad = action(AppendForward, false);
+    if let Some(on_match::OnMatch::Action(a)) = &mut bad.on_match {
+      a.typed_config.as_mut().unwrap().value = with(|c: &mut ForwardClientCertConfig| {
+        c.forward_client_cert_details = 9;
+      })
+      .encode_to_vec();
+    }
+    undefined.forward_client_cert_matcher = Some(list(vec![(exact("x-xfcc", "a"), bad)], None));
+    assert_eq!(
+      parse(&undefined).unwrap_err(),
+      "forward_client_cert_matcher: action 'xfcc': unknown forward_client_cert_details 9"
+    );
+  }
+
+  #[test]
   fn header_settings() {
     let mut hcm = base();
     hcm.forward_proto_config = Some(with(|c: &mut ForwardProtoConfig| {
@@ -1928,6 +2068,7 @@ mod tests {
         always_set_request_id_in_response: true,
         forward_client_cert: ForwardClientCert::AlwaysForwardOnly,
         client_cert_details: ClientCertDetails::default(),
+        forward_client_cert_matcher: None,
         https_destination_ports: vec![443, 8443],
         http_destination_ports: vec![80],
       }

@@ -2952,6 +2952,12 @@ fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       &format!("Host: example.com\r\nx-forwarded-client-cert: {xfcc}\r\n"),
     )
   };
+  let with_mode = |mode: &str| {
+    req(
+      "/",
+      &format!("Host: example.com\r\nx-xfcc: {mode}\r\nx-forwarded-client-cert: By=spoofed\r\n"),
+    )
+  };
   vec![
     (
       mtls(
@@ -2988,8 +2994,81 @@ fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       mtls("forward_client_cert_details: FORWARD_ONLY"),
       vec![("mtls_forward_only", vec![with_xfcc("By=spoofed")])],
     ),
+    (
+      mtls(XFCC_MATCHER_LIST),
+      vec![
+        ("mtls_xfcc_matcher_append", vec![with_mode("append")]),
+        ("mtls_xfcc_matcher_forward", vec![with_mode("forward")]),
+        ("mtls_xfcc_matcher_json", vec![with_mode("json")]),
+        ("mtls_xfcc_matcher_no_match", vec![with_mode("other")]),
+      ],
+    ),
+    (
+      mtls(XFCC_MATCHER_TREE),
+      vec![
+        ("mtls_xfcc_tree_sanitize", vec![with_mode("sanitize")]),
+        ("mtls_xfcc_tree_on_no_match", vec![with_xfcc("By=spoofed")]),
+      ],
+    ),
   ]
 }
+
+const XFCC_MATCHER_LIST: &str = r#"forward_client_cert_details: SANITIZE_SET
+set_current_client_cert_details: {subject: true}
+forward_client_cert_matcher:
+  matcher_list:
+    matchers:
+    - predicate:
+        single_predicate:
+          input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: x-xfcc}}
+          value_match: {exact: append}
+      on_match:
+        action:
+          name: xfcc
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig
+            forward_client_cert_details: APPEND_FORWARD
+            set_current_client_cert_details: {uri: true}
+    - predicate:
+        single_predicate:
+          input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: x-xfcc}}
+          value_match: {exact: forward}
+      on_match:
+        action:
+          name: xfcc
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig
+            forward_client_cert_details: FORWARD_ONLY
+    - predicate:
+        single_predicate:
+          input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: x-xfcc}}
+          value_match: {exact: json}
+      on_match:
+        action:
+          name: xfcc
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig
+            forward_client_cert_details: SANITIZE_SET
+            set_current_client_cert_details: {dns: true, format: JSON}"#;
+
+const XFCC_MATCHER_TREE: &str = r#"forward_client_cert_details: FORWARD_ONLY
+forward_client_cert_matcher:
+  matcher_tree:
+    input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: x-xfcc}}
+    exact_match_map:
+      map:
+        sanitize:
+          action:
+            name: xfcc
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig
+              forward_client_cert_details: SANITIZE
+  on_no_match:
+    action:
+      name: xfcc
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig
+        forward_client_cert_details: ALWAYS_FORWARD_ONLY"#;
 
 fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let common = |common| Additions {
