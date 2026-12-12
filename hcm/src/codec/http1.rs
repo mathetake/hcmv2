@@ -13,6 +13,7 @@ use super::{
   UnderscoreAction,
 };
 use crate::headers::HeaderMap;
+use crate::upgrade;
 use std::collections::VecDeque;
 
 pub const DEFAULT_MAX_HEADERS: usize = 100;
@@ -187,6 +188,8 @@ struct ActiveRequest {
   id: StreamId,
   is_head: bool,
   keep_alive: bool,
+  /// The request upgrades the connection: everything after its head is raw bytes.
+  upgrade: bool,
 }
 
 pub struct Http1Server {
@@ -315,9 +318,13 @@ impl Http1Server {
     for (k, v) in wire.iter() {
       headers.add_request_header(if k == b"host" { b":authority" } else { k }, v);
     }
-    let upgrade =
-      is_connect || (headers.has_token(b"connection", b"upgrade") && headers.contains(b"upgrade"));
-    if !upgrade && headers.contains(b"connection") && !sanitize_connection_header(&mut headers) {
+    upgrade::strip_h2c(&mut headers);
+    let upgrade = upgrade::is_upgrade(&headers);
+    if !is_connect
+      && !upgrade
+      && headers.contains(b"connection")
+      && !sanitize_connection_header(&mut headers)
+    {
       return Err(CodecError::BadRequest("http1.connection_header_rejected"));
     }
     handle_path(&mut headers, &method, path)?;
@@ -338,17 +345,32 @@ impl Http1Server {
     self.active = Some(ActiveRequest {
       id,
       is_head: method == b"HEAD",
-      keep_alive,
+      keep_alive: keep_alive && !upgrade,
+      upgrade,
     });
-    self.state = match BodyDecoder::new(framing, self.enable_trailers) {
-      Some(d) => ServerState::Body(id, d),
-      None => ServerState::WaitResponse(id),
+    let decoder = if upgrade {
+      Some(BodyDecoder::raw())
+    } else {
+      BodyDecoder::new(framing, self.enable_trailers)
     };
     self.pending.push_back(ServerEvent::Headers {
       stream: id,
       headers,
-      end_stream: framing == Framing::None || framing == Framing::Length(0),
+      end_stream: decoder.is_none(),
     });
+    if upgrade && self.buf.is_empty() {
+      // Envoy's codec passes what follows an upgrade head on at the end of each read, even if
+      // nothing does.
+      self.pending.push_back(ServerEvent::Data {
+        stream: id,
+        data: Vec::new(),
+        end_stream: false,
+      });
+    }
+    self.state = match decoder {
+      Some(d) => ServerState::Body(id, d),
+      None => ServerState::WaitResponse(id),
+    };
     Ok(true)
   }
 
@@ -385,7 +407,9 @@ impl ServerCodec for Http1Server {
         },
         ServerState::Body(id, decoder) => {
           let id = *id;
-          match decoder.decode(&mut self.buf, self.eof) {
+          // A close ends an upgraded connection rather than its request.
+          let eof = self.eof && !self.active.is_some_and(|a| a.upgrade);
+          match decoder.decode(&mut self.buf, eof) {
             Ok(events) => {
               if decoder.is_done() {
                 self.state = ServerState::WaitResponse(id);
@@ -436,6 +460,8 @@ impl ServerCodec for Http1Server {
       } else {
         Framing::Length(parse_content_length(cl).unwrap_or(0))
       }
+    } else if status == 101 && !is_head {
+      Framing::UntilClose
     } else if status < 200 || status == 204 || status == 304 {
       Framing::None
     } else if end_stream && !is_head {
@@ -445,6 +471,9 @@ impl ServerCodec for Http1Server {
       write_header(out, b"transfer-encoding", b"chunked");
       if is_head {
         Framing::None
+      } else if upgrade::is_upgrade(headers) {
+        // The body of an upgrade is passed through as is.
+        Framing::UntilClose
       } else {
         Framing::Chunked
       }
@@ -492,18 +521,30 @@ enum ClientState {
   Closed,
 }
 
+/// A request whose response has not started.
+#[derive(Debug)]
+struct SentRequest {
+  head: bool,
+  upgrade: bool,
+  /// The `sec-websocket-key` the codec added, which the response must answer.
+  websocket_key: Option<String>,
+}
+
 /// The upstream side: encodes requests and decodes their responses in order.
 pub struct Http1Client {
   buf: Vec<u8>,
   eof: bool,
   state: ClientState,
   pending: VecDeque<ClientEvent>,
-  awaiting_head_response: VecDeque<bool>,
+  sent: VecDeque<SentRequest>,
+  websocket_nonce: Option<[u64; 2]>,
   request_framing: Framing,
   max_headers: usize,
   enable_trailers: bool,
   /// Whether the last response let the connection carry another request.
   keep_alive: bool,
+  /// The upstream switched protocols; the rest of the connection is raw bytes.
+  upgraded: bool,
 }
 
 impl Default for Http1Client {
@@ -513,11 +554,13 @@ impl Default for Http1Client {
       eof: false,
       state: ClientState::Head,
       pending: VecDeque::new(),
-      awaiting_head_response: VecDeque::new(),
+      sent: VecDeque::new(),
+      websocket_nonce: None,
       request_framing: Framing::None,
       max_headers: DEFAULT_MAX_HEADERS,
       enable_trailers: false,
       keep_alive: false,
+      upgraded: false,
     }
   }
 }
@@ -526,6 +569,11 @@ impl Http1Client {
   /// Decode and encode trailers instead of dropping them, like `enable_trailers` in Envoy.
   pub fn set_enable_trailers(&mut self, enabled: bool) {
     self.enable_trailers = enabled;
+  }
+
+  /// The random bytes of the `sec-websocket-key` for the next WebSocket request without one.
+  pub fn set_websocket_nonce(&mut self, nonce: [u64; 2]) {
+    self.websocket_nonce = Some(nonce);
   }
 
   pub fn encode_request_headers(
@@ -547,6 +595,13 @@ impl Http1Client {
         write_header(out, k, v);
       }
     }
+    let upgrade = upgrade::is_upgrade(headers);
+    let nonce = self.websocket_nonce.take();
+    let websocket_key = (upgrade::is_websocket(headers) && !headers.contains(b"sec-websocket-key"))
+      .then(|| upgrade::generate_key(nonce.unwrap_or_default()));
+    if let Some(key) = &websocket_key {
+      write_header(out, b"sec-websocket-key", key.as_bytes());
+    }
     let bodiless = matches!(method, b"GET" | b"HEAD" | b"DELETE" | b"TRACE" | b"CONNECT");
     self.request_framing = if let Some(cl) = headers.get(b"content-length") {
       Framing::Length(parse_content_length(cl).unwrap_or(0))
@@ -555,12 +610,19 @@ impl Http1Client {
         write_header(out, b"content-length", b"0");
       }
       Framing::None
+    } else if upgrade {
+      // The body of an upgrade request is passed through as is.
+      Framing::UntilClose
     } else {
       write_header(out, b"transfer-encoding", b"chunked");
       Framing::Chunked
     };
     out.extend_from_slice(b"\r\n");
-    self.awaiting_head_response.push_back(method == b"HEAD");
+    self.sent.push_back(SentRequest {
+      head: method == b"HEAD",
+      upgrade,
+      websocket_key,
+    });
   }
 
   pub fn encode_request_data(&mut self, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
@@ -578,6 +640,11 @@ impl Http1Client {
     self.eof |= end_stream;
   }
 
+  /// Whether the upstream switched protocols.
+  pub fn upgraded(&self) -> bool {
+    self.upgraded
+  }
+
   /// Whether a response is in progress or bytes are buffered.
   pub fn is_idle(&self) -> bool {
     matches!(self.state, ClientState::Head) && self.buf.is_empty() && self.pending.is_empty()
@@ -586,7 +653,7 @@ impl Http1Client {
   /// Whether the connection can carry another request: the last response allowed it and ended by
   /// its own framing, and nothing else was read.
   pub fn reusable(&self) -> bool {
-    self.keep_alive && self.is_idle() && !self.eof && self.awaiting_head_response.is_empty()
+    self.keep_alive && self.is_idle() && !self.eof && self.sent.is_empty()
   }
 
   fn fail(&mut self, e: CodecError) -> Option<ClientEvent> {
@@ -603,7 +670,7 @@ impl Http1Client {
       match &mut self.state {
         ClientState::Head => {
           if self.buf.is_empty() {
-            if self.eof && !self.awaiting_head_response.is_empty() {
+            if self.eof && !self.sent.is_empty() {
               return self.fail(CodecError::PrematureClose);
             }
             return None;
@@ -629,12 +696,57 @@ impl Http1Client {
             headers.add_response_header(h.name.as_bytes(), h.value);
           }
           self.buf.drain(.. consumed);
+          if status == 101 {
+            if let Some(key) = self.sent.front().and_then(|r| r.websocket_key.as_ref()) {
+              let accept = headers.get_all(b"sec-websocket-accept");
+              if !upgrade::is_websocket(&headers)
+                || accept.len() != 1
+                || accept[0] != upgrade::compute_accept(key.as_bytes()).as_bytes()
+              {
+                return self.fail(CodecError::BadRequest("http1.invalid_websocket_handshake"));
+              }
+              // The accept answers a key the downstream never sent.
+              headers.remove(b"sec-websocket-accept");
+            }
+          }
+          if status < 200 || status == 204 {
+            if headers.contains(b"transfer-encoding") {
+              return self.fail(CodecError::BadRequest(
+                "http1.transfer_encoding_not_allowed",
+              ));
+            }
+            if let Some(cl) = headers.get(b"content-length") {
+              if cl != b"0" {
+                return self.fail(CodecError::BadRequest("http1.content_length_not_allowed"));
+              }
+              headers.remove(b"content-length");
+            }
+          }
           if (100 .. 200).contains(&status) && status != 101 {
             // Informational responses are not proxied (Envoy's default without
             // proxy_100_continue).
             continue;
           }
-          let is_head = self.awaiting_head_response.pop_front().unwrap_or(false);
+          let sent = self.sent.pop_front();
+          let is_head = sent.as_ref().is_some_and(|r| r.head);
+          if sent.is_some_and(|r| r.upgrade) && upgrade::is_upgrade(&headers) {
+            // The upstream switched protocols: the rest is raw bytes, and the connection is
+            // never reused.
+            self.keep_alive = false;
+            self.upgraded = true;
+            self.pending.push_back(ClientEvent::Headers {
+              headers,
+              end_stream: false,
+            });
+            if self.buf.is_empty() {
+              self.pending.push_back(ClientEvent::Data {
+                data: Vec::new(),
+                end_stream: false,
+              });
+            }
+            self.state = ClientState::Body(BodyDecoder::raw());
+            continue;
+          }
           let framing = if is_head || status == 204 || status == 304 {
             Framing::None
           } else {
@@ -1476,5 +1588,480 @@ mod tests {
       b"HTTP/1.1 100 Continue\r\n\r\n",
       false
     ));
+  }
+
+  mod upgrades {
+    use super::*;
+
+    const WS: &[u8] =
+      b"GET /ws HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: \
+      websocket\r\nTransfer-Encoding: chunked\r\nX-A: 1\r\n\r\n";
+
+    #[test]
+    fn upgrade_requests_switch_to_raw_bytes() {
+      let mut s = Http1Server::default();
+      let mut request = WS.to_vec();
+      request.extend_from_slice(b"0\r\n\r\nraw");
+      s.dispatch(&request, false);
+      let events = drain(&mut s);
+      let ServerEvent::Headers {
+        headers,
+        end_stream: false,
+        ..
+      } = &events[0]
+      else {
+        panic!("{events:?}")
+      };
+      assert_eq!(
+        keys(headers),
+        vec![
+          ":authority=h",
+          ":path=/ws",
+          ":method=GET",
+          "connection=keep-alive, Upgrade",
+          "upgrade=websocket",
+          "transfer-encoding=chunked",
+          "x-a=1"
+        ]
+      );
+      assert_eq!(
+        events[1 ..],
+        [ServerEvent::Data {
+          stream: 1,
+          data: b"0\r\n\r\nraw".to_vec(),
+          end_stream: false
+        }]
+      );
+      s.dispatch(b"GET / HTTP/1.1\r\n\r\n", true);
+      assert_eq!(
+        drain(&mut s),
+        [ServerEvent::Data {
+          stream: 1,
+          data: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+          end_stream: false
+        }]
+      );
+      assert!(!s.request_complete());
+      assert!(!s.keep_alive());
+    }
+
+    #[test]
+    fn an_upgrade_head_alone_is_followed_by_empty_data() {
+      let mut s = Http1Server::default();
+      s.dispatch(WS, false);
+      let events = drain(&mut s);
+      assert!(
+        matches!(events[0], ServerEvent::Headers { .. }),
+        "{events:?}"
+      );
+      assert_eq!(
+        events[1 ..],
+        [ServerEvent::Data {
+          stream: 1,
+          data: Vec::new(),
+          end_stream: false
+        }]
+      );
+      s.dispatch(b"x", false);
+      assert_eq!(
+        drain(&mut s),
+        [ServerEvent::Data {
+          stream: 1,
+          data: b"x".to_vec(),
+          end_stream: false
+        }]
+      );
+    }
+
+    #[test]
+    fn upgrade_requests_keep_their_framing_checks() {
+      let mut s = Http1Server::default();
+      s.dispatch(
+        b"GET / HTTP/1.1\r\nHost: h\r\nConnection: upgrade\r\nUpgrade: foo\r\nContent-Length: \
+          1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        false,
+      );
+      assert_eq!(
+        drain(&mut s),
+        [ServerEvent::Error(CodecError::BadRequest(
+          "http1.content_length_and_chunked_not_allowed"
+        ))]
+      );
+      let mut s = Http1Server::default();
+      s.dispatch(
+        b"GET / HTTP/1.1\r\nHost: h\r\nConnection: upgrade\r\nUpgrade: foo\r\nContent-Length: \
+          3\r\n\r\nabcdef",
+        false,
+      );
+      let events = drain(&mut s);
+      assert!(matches!(
+        events[0],
+        ServerEvent::Headers {
+          end_stream: false,
+          ..
+        }
+      ));
+      assert!(
+        matches!(&events[1], ServerEvent::Data { data, end_stream: false, .. } if data == b"abcdef")
+      );
+    }
+
+    #[test]
+    fn h2c_upgrades_are_ordinary_requests() {
+      assert_eq!(
+        decode(
+          b"GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade, HTTP2-Settings, x-drop\r\nUpgrade: \
+            h2c\r\nHTTP2-Settings: AAMA\r\nx-drop: 1\r\n\r\n"
+        ),
+        Ok(vec![
+          ":authority=h".to_string(),
+          ":path=/".to_string(),
+          ":method=GET".to_string()
+        ])
+      );
+      let mut s = Http1Server::default();
+      s.dispatch(
+        b"GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\nGET",
+        false,
+      );
+      assert!(matches!(
+        drain(&mut s)[0],
+        ServerEvent::Headers {
+          end_stream: true,
+          ..
+        }
+      ));
+      assert!(s.keep_alive());
+    }
+
+    fn upgraded_server() -> Http1Server {
+      let mut s = Http1Server::default();
+      s.dispatch(WS, false);
+      drain(&mut s);
+      s
+    }
+
+    #[test]
+    fn switching_protocols_passes_bytes_through() {
+      let mut s = upgraded_server();
+      assert_eq!(
+        response(
+          &mut s,
+          &[
+            (":status", "101"),
+            ("connection", "upgrade"),
+            ("upgrade", "websocket")
+          ],
+          false
+        ),
+        "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n"
+      );
+      let mut out = Vec::new();
+      s.encode_data(1, b"raw", false, &mut out);
+      s.encode_data(1, b"", true, &mut out);
+      assert_eq!(out, b"raw");
+    }
+
+    #[test]
+    fn upgrade_responses_are_never_chunked() {
+      let mut s = upgraded_server();
+      assert_eq!(
+        response(
+          &mut s,
+          &[
+            (":status", "200"),
+            ("connection", "upgrade"),
+            ("upgrade", "websocket")
+          ],
+          false
+        ),
+        "HTTP/1.1 200 OK\r\nconnection: upgrade\r\nupgrade: websocket\r\ntransfer-encoding: \
+         chunked\r\n\r\n"
+      );
+      let mut out = Vec::new();
+      s.encode_data(1, b"raw", false, &mut out);
+      assert_eq!(out, b"raw");
+      let mut s = upgraded_server();
+      response(&mut s, &[(":status", "403")], false);
+      let mut out = Vec::new();
+      s.encode_data(1, b"no", true, &mut out);
+      assert_eq!(out, b"2\r\nno\r\n0\r\n\r\n");
+    }
+
+    fn ws_request(c: &mut Http1Client, extra: &[(&str, &str)]) -> String {
+      let mut h = vec![
+        (":authority", "h"),
+        (":path", "/ws"),
+        (":method", "GET"),
+        ("connection", "Upgrade"),
+        ("upgrade", "websocket"),
+      ];
+      h.extend_from_slice(extra);
+      request(c, &h, false)
+    }
+
+    #[test]
+    fn upgrade_requests_are_not_chunked() {
+      let mut c = Http1Client::default();
+      assert_eq!(
+        ws_request(&mut c, &[("sec-websocket-key", "k")]),
+        "GET /ws HTTP/1.1\r\nhost: h\r\nconnection: Upgrade\r\nupgrade: \
+         websocket\r\nsec-websocket-key: k\r\n\r\n"
+      );
+      let mut out = Vec::new();
+      c.encode_request_data(b"raw", false, &mut out);
+      assert_eq!(out, b"raw");
+      let mut c = Http1Client::default();
+      assert_eq!(
+        request(
+          &mut c,
+          &[
+            (":path", "/"),
+            (":method", "POST"),
+            ("connection", "upgrade"),
+            ("upgrade", "foo"),
+            ("content-length", "2")
+          ],
+          false
+        ),
+        "POST / HTTP/1.1\r\nconnection: upgrade\r\nupgrade: foo\r\ncontent-length: 2\r\n\r\n"
+      );
+    }
+
+    #[test]
+    fn websocket_requests_without_a_key_get_one() {
+      let mut c = Http1Client::default();
+      c.set_websocket_nonce([0, 0]);
+      assert_eq!(
+        ws_request(&mut c, &[]),
+        "GET /ws HTTP/1.1\r\nhost: h\r\nconnection: Upgrade\r\nupgrade: \
+         websocket\r\nsec-websocket-key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n"
+      );
+      let accept = crate::upgrade::compute_accept(b"AAAAAAAAAAAAAAAAAAAAAA==");
+      c.dispatch(
+        format!(
+          "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: \
+           websocket\r\nSec-WebSocket-Accept: {accept}\r\nX: y\r\n\r\nraw"
+        )
+        .as_bytes(),
+        false,
+      );
+      let events = drain_client(&mut c);
+      let ClientEvent::Headers {
+        headers,
+        end_stream: false,
+      } = &events[0]
+      else {
+        panic!("{events:?}")
+      };
+      assert_eq!(
+        keys(headers),
+        vec![
+          ":status=101",
+          "connection=Upgrade",
+          "upgrade=websocket",
+          "x=y"
+        ]
+      );
+      assert_eq!(
+        events[1 ..],
+        [ClientEvent::Data {
+          data: b"raw".to_vec(),
+          end_stream: false
+        }]
+      );
+    }
+
+    #[test]
+    fn a_generated_key_needs_a_matching_accept() {
+      let accept = crate::upgrade::compute_accept(b"AAAAAAAAAAAAAAAAAAAAAA==");
+      for response in [
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+          .to_string(),
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: \
+         websocket\r\nSec-WebSocket-Accept: nope\r\n\r\n"
+          .to_string(),
+        format!(
+          "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: \
+           websocket\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        ),
+        format!(
+          "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: \
+           foo\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        ),
+      ] {
+        let mut c = Http1Client::default();
+        c.set_websocket_nonce([0, 0]);
+        ws_request(&mut c, &[]);
+        c.dispatch(response.as_bytes(), false);
+        assert_eq!(
+          drain_client(&mut c),
+          [ClientEvent::Error(CodecError::BadRequest(
+            "http1.invalid_websocket_handshake"
+          ))],
+          "{response}"
+        );
+      }
+      let mut c = Http1Client::default();
+      ws_request(&mut c, &[("sec-websocket-key", "k")]);
+      c.dispatch(
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: \
+          websocket\r\nSec-WebSocket-Accept: nope\r\n\r\n",
+        false,
+      );
+      let ClientEvent::Headers { headers, .. } = &drain_client(&mut c)[0] else {
+        panic!()
+      };
+      assert_eq!(headers.get(b"sec-websocket-accept"), Some(&b"nope"[..]));
+      let mut c = Http1Client::default();
+      c.set_websocket_nonce([0, 0]);
+      ws_request(&mut c, &[]);
+      c.dispatch(
+        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      assert!(matches!(
+        drain_client(&mut c)[0],
+        ClientEvent::Headers {
+          end_stream: true,
+          ..
+        }
+      ));
+    }
+
+    #[test]
+    fn upgrade_responses_are_raw_until_the_upstream_closes() {
+      let mut c = Http1Client::default();
+      ws_request(&mut c, &[("sec-websocket-key", "k")]);
+      c.dispatch(
+        b"HTTP/1.1 200 OK\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: \
+          1\r\n\r\nabc",
+        false,
+      );
+      let events = drain_client(&mut c);
+      assert!(matches!(
+        events[0],
+        ClientEvent::Headers {
+          end_stream: false,
+          ..
+        }
+      ));
+      assert!(
+        matches!(&events[1], ClientEvent::Data { data, end_stream: false } if data == b"abc")
+      );
+      assert!(!c.reusable());
+      c.dispatch(b"de", true);
+      assert_eq!(
+        drain_client(&mut c),
+        [
+          ClientEvent::Data {
+            data: b"de".to_vec(),
+            end_stream: false
+          },
+          ClientEvent::Data {
+            data: Vec::new(),
+            end_stream: false
+          },
+          ClientEvent::Error(CodecError::PrematureClose)
+        ]
+      );
+    }
+
+    #[test]
+    fn a_switch_alone_is_followed_by_empty_data() {
+      let mut c = Http1Client::default();
+      ws_request(&mut c, &[("sec-websocket-key", "k")]);
+      c.dispatch(
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+        true,
+      );
+      let events = drain_client(&mut c);
+      assert!(
+        matches!(events[0], ClientEvent::Headers { .. }),
+        "{events:?}"
+      );
+      assert_eq!(
+        events[1 ..],
+        [
+          ClientEvent::Data {
+            data: Vec::new(),
+            end_stream: false
+          },
+          ClientEvent::Data {
+            data: Vec::new(),
+            end_stream: false
+          },
+          ClientEvent::Error(CodecError::PrematureClose)
+        ],
+        "Envoy's codec client dispatches nothing when the upstream closes"
+      );
+    }
+
+    #[test]
+    fn responses_without_upgrade_headers_keep_their_framing() {
+      let mut c = Http1Client::default();
+      ws_request(&mut c, &[("sec-websocket-key", "k")]);
+      c.dispatch(
+        b"HTTP/1.1 426 Upgrade Required\r\ncontent-length: 2\r\n\r\nno",
+        false,
+      );
+      let events = drain_client(&mut c);
+      assert!(matches!(&events[1], ClientEvent::Data { data, end_stream: false } if data == b"no"));
+      assert!(matches!(
+        &events[2],
+        ClientEvent::Data {
+          end_stream: true,
+          ..
+        }
+      ));
+      let mut c = Http1Client::default();
+      request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+      c.dispatch(
+        b"HTTP/1.1 200 OK\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: \
+          1\r\n\r\nabc",
+        false,
+      );
+      assert!(matches!(&drain_client(&mut c)[1], ClientEvent::Data { data, .. } if data == b"a"));
+    }
+
+    #[test]
+    fn informational_and_no_content_responses_have_no_framing_headers() {
+      for (response, error) in [
+        (
+          &b"HTTP/1.1 204 No Content\r\ncontent-length: 1\r\n\r\n"[..],
+          Some("http1.content_length_not_allowed"),
+        ),
+        (
+          b"HTTP/1.1 204 No Content\r\ntransfer-encoding: chunked\r\n\r\n",
+          Some("http1.transfer_encoding_not_allowed"),
+        ),
+        (
+          b"HTTP/1.1 100 Continue\r\ncontent-length: 1\r\n\r\n",
+          Some("http1.content_length_not_allowed"),
+        ),
+        (
+          b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n",
+          None,
+        ),
+      ] {
+        let mut c = Http1Client::default();
+        request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+        c.dispatch(response, false);
+        let events = drain_client(&mut c);
+        match error {
+          Some(e) => assert_eq!(events, [ClientEvent::Error(CodecError::BadRequest(e))]),
+          None => {
+            let ClientEvent::Headers {
+              headers,
+              end_stream: true,
+            } = &events[0]
+            else {
+              panic!("{events:?}")
+            };
+            assert!(!headers.contains(b"content-length"));
+          },
+        }
+      }
+    }
   }
 }

@@ -33,7 +33,13 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 ///   first attempt (`x-envoy-attempt-count: 1`): `fail-first` gets 503, `reset-first` a closed
 ///   connection, `slow-first` its response after a second, `conflict-first` 409, `header-first` 200
 ///   with `x-upstream-retry`, and `grpc-first` 200 with `grpc-status: 14`. `always-503` always gets
-///   503 with a body. Other attempts get the default response.
+///   503 with a body. Other attempts get the default response, or switch protocols if the request
+///   asks to upgrade.
+/// - `/ws...`, for a request that asks to upgrade, depending on the path: `reject` gets 403, `426`
+///   426 with upgrade headers, `ok` 200 with a body, `close` 101 then `bye` and a close,
+///   `bad-accept` 101 with a wrong `sec-websocket-accept`, `never` nothing for two seconds, and
+///   `slow` or `timeout` 101 after a second. Otherwise 101, then every read is logged and echoed
+///   back after `echo:`.
 /// - anything else: 200 with `x-backend: 1` and body `ok`.
 pub struct Backend {
   pub port: u16,
@@ -68,11 +74,18 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
     };
     let head = raw.starts_with(b"HEAD ");
     let first_attempt = header_value(&raw, "x-envoy-attempt-count").as_deref() == Some("1");
+    let upgrade = header_value(&raw, "upgrade");
+    let key = header_value(&raw, "sec-websocket-key");
     log.lock().unwrap().push(raw);
+    if let Some(upgrade) = upgrade.as_deref().filter(|_| path.starts_with("/ws")) {
+      return serve_upgrade(conn, buf, &path, upgrade, key.as_deref(), log);
+    }
     if let Some(retry_path) = path.strip_prefix("/r/") {
       let has = |s: &str| retry_path.contains(s);
       let response: &[u8] = if has("always-503") {
         b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 11\r\n\r\nunavailable"
+      } else if let Some(upgrade) = upgrade.as_deref().filter(|_| !first_attempt) {
+        return serve_upgrade(conn, buf, "/ws", upgrade, key.as_deref(), log);
       } else if !first_attempt {
         b"HTTP/1.1 200 OK\r\nx-backend: 1\r\ncontent-length: 2\r\n\r\nok"
       } else if has("fail-first") {
@@ -166,6 +179,79 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       response
     };
     if conn.write_all(&response).is_err() || close {
+      return;
+    }
+  }
+}
+
+/// Answers a request to upgrade to `upgrade` as the path says (see [`Backend`]).
+fn serve_upgrade(
+  mut conn: TcpStream,
+  mut buf: Vec<u8>,
+  path: &str,
+  upgrade: &str,
+  key: Option<&str>,
+  log: &Mutex<Vec<Vec<u8>>>,
+) {
+  let has = |s: &str| path.contains(s);
+  let accept = |key: &str| {
+    use base64::Engine;
+    use sha1::{Digest, Sha1};
+    let digest = Sha1::new()
+      .chain_update(key.as_bytes())
+      .chain_update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+      .finalize();
+    base64::engine::general_purpose::STANDARD.encode(digest)
+  };
+  let switch = |accept: Option<String>| {
+    let mut r =
+      format!("HTTP/1.1 101 Switching Protocols\r\nupgrade: {upgrade}\r\nconnection: Upgrade\r\n");
+    if let Some(a) = accept {
+      r.push_str(&format!("sec-websocket-accept: {a}\r\n"));
+    }
+    r.push_str("\r\n");
+    r.into_bytes()
+  };
+  let response = if has("reject") {
+    b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno".to_vec()
+  } else if has("426") {
+    format!(
+      "HTTP/1.1 426 Upgrade Required\r\nupgrade: {upgrade}\r\nconnection: \
+       upgrade\r\ncontent-length: 2\r\n\r\nno"
+    )
+    .into_bytes()
+  } else if has("ok") {
+    b"HTTP/1.1 200 OK\r\nx-a: 1\r\ncontent-type: text/html\r\ncontent-length: 2\r\n\r\nok".to_vec()
+  } else if has("bad-accept") {
+    switch(Some("nope".to_string()))
+  } else if has("never") {
+    std::thread::sleep(Duration::from_secs(2));
+    return;
+  } else {
+    if has("slow") || has("timeout") {
+      std::thread::sleep(Duration::from_secs(1));
+    }
+    switch(key.map(accept))
+  };
+  if conn.write_all(&response).is_err() || !response.starts_with(b"HTTP/1.1 101") {
+    return;
+  }
+  if has("close") {
+    let _ = conn.write_all(b"bye");
+    return;
+  }
+  loop {
+    if !buf.is_empty() {
+      let mut entry = b"upgraded: ".to_vec();
+      entry.extend_from_slice(&buf);
+      log.lock().unwrap().push(entry);
+      let mut echo = b"echo:".to_vec();
+      echo.append(&mut buf);
+      if conn.write_all(&echo).is_err() {
+        return;
+      }
+    }
+    if fill(&mut conn, &mut buf).is_none() {
       return;
     }
   }
@@ -555,6 +641,19 @@ const ROUTE_CONFIG: &str = r#"route_config:
           filter_name: direct
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: upgrades
+    domains: ["upgrade.example.com"]
+    routes:
+    - match: {prefix: "/ws/disabled"}
+      route: {cluster: backend, upgrade_configs: [{upgrade_type: WebSocket, enabled: false}]}
+    - match: {prefix: "/ws/custom"}
+      route: {cluster: backend, upgrade_configs: [{upgrade_type: custom}]}
+    - match: {prefix: "/ws/timeout"}
+      route: {cluster: backend, timeout: 0.3s}
+    - match: {prefix: "/ws/direct"}
+      direct_response: {status: 200, body: {inline_string: "direct"}}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: all
     domains: ["*"]
     request_headers_to_add:
@@ -719,6 +818,11 @@ drain_timeout: 0.5s
 common_http_protocol_options: {{idle_timeout: 1s{common}}}
 normalize_path: true
 merge_slashes: true
+upgrade_configs:
+- upgrade_type: websocket
+- upgrade_type: foo
+- upgrade_type: off-proto
+  enabled: false
 internal_address_config:
   cidr_ranges: [{{address_prefix: 10.0.0.0, prefix_len: 8}}]
 {route_config}
@@ -1032,6 +1136,9 @@ fn read_chunked(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Vec<u8>, Stri
   }
 }
 
+/// The `sec-websocket-key` the compatibility tests send.
+pub const CLIENT_WEBSOCKET_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
 /// Renders a request the backend received with run-specific values replaced.
 pub fn normalize_request(raw: &[u8]) -> String {
   let text = String::from_utf8_lossy(raw);
@@ -1048,6 +1155,9 @@ pub fn normalize_request(raw: &[u8]) -> String {
       let lower = line.to_ascii_lowercase();
       if lower.starts_with("x-request-id:") {
         format!("{}: *", &line[.. "x-request-id".len()])
+      } else if lower.starts_with("sec-websocket-key:") && !line.ends_with(CLIENT_WEBSOCKET_KEY) {
+        // A key Envoy generated.
+        format!("{}: *", &line[.. "sec-websocket-key".len()])
       } else if retry && lower.starts_with("x-envoy-expected-rq-timeout-ms:") {
         format!("{}: *", &line[.. "x-envoy-expected-rq-timeout-ms".len()])
       } else {

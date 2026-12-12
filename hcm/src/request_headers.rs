@@ -5,6 +5,7 @@
 //! `x-envoy-*` headers that an external client must not set.
 
 use crate::headers::HeaderMap;
+use crate::upgrade;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// The downstream connection, as the HCM sees it.
@@ -151,7 +152,7 @@ pub fn mutate_request_headers(
   settings: &HeaderSettings,
   request_id: impl FnOnce() -> String,
 ) -> RequestOrigin {
-  let upgrade = h.has_token(b"connection", b"upgrade") && h.contains(b"upgrade");
+  let upgrade = upgrade::is_upgrade(h);
   if !upgrade {
     h.remove(b"connection");
     h.remove(b"upgrade");
@@ -262,14 +263,21 @@ pub fn mutate_request_headers(
   }
 }
 
-/// `ConnectionManagerUtility::mutateResponseHeaders` for a non-upgrade HTTP/1 response.
+/// `ConnectionManagerUtility::mutateResponseHeaders` for an HTTP/1 response.
 pub fn mutate_response_headers(
   h: &mut HeaderMap,
   request: Option<&HeaderMap>,
   settings: &HeaderSettings,
 ) {
-  h.remove(b"connection");
-  h.remove(b"upgrade");
+  if request.is_some_and(upgrade::is_upgrade) && upgrade::is_upgrade(h) {
+    let informational = h.get(b":status").is_some_and(|s| s.starts_with(b"1"));
+    if !informational && !h.contains(b"transfer-encoding") && !h.contains(b"content-length") {
+      h.set_in_place(b"content-length", b"0");
+    }
+  } else {
+    h.remove(b"connection");
+    h.remove(b"upgrade");
+  }
   h.remove(b"transfer-encoding");
   h.remove(b"proxy-connection");
   if let Some(request) = request {

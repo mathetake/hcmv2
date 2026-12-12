@@ -40,6 +40,8 @@ enum State {
   Length(u64),
   Chunked(ChunkState),
   UntilClose,
+  /// The bytes after an upgrade, which have no framing and no end.
+  Raw,
   Done,
 }
 
@@ -69,6 +71,15 @@ impl BodyDecoder {
       keep_trailers,
       error: None,
     })
+  }
+
+  /// The rest of an upgraded connection: every byte is body, and a close is premature.
+  pub fn raw() -> Self {
+    Self {
+      state: State::Raw,
+      keep_trailers: false,
+      error: None,
+    }
   }
 
   pub fn is_done(&self) -> bool {
@@ -106,6 +117,11 @@ impl BodyDecoder {
           if eof {
             self.state = State::Done;
           }
+          break;
+        },
+        State::Raw => {
+          data.extend_from_slice(rest);
+          consumed += rest.len();
           break;
         },
         State::Chunked(chunk) => match chunk {
@@ -169,14 +185,26 @@ impl BodyDecoder {
     buf.drain(.. consumed);
 
     if eof && !self.is_done() {
-      if data.is_empty() {
+      let mut events = Vec::new();
+      if !data.is_empty() {
+        events.push(BodyEvent::Data {
+          data,
+          end_stream: false,
+        });
+      }
+      if matches!(self.state, State::Raw) {
+        // Envoy's codec client dispatches nothing when the peer closes, which a raw body passes
+        // on.
+        events.push(BodyEvent::Data {
+          data: Vec::new(),
+          end_stream: false,
+        });
+      }
+      if events.is_empty() {
         return Err(CodecError::PrematureClose);
       }
       self.error = Some(CodecError::PrematureClose);
-      return Ok(vec![BodyEvent::Data {
-        data,
-        end_stream: false,
-      }]);
+      return Ok(events);
     }
 
     let mut events = Vec::new();

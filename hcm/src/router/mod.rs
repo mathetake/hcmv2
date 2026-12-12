@@ -141,6 +141,8 @@ struct Forward {
   /// `max_stream_duration`, which also turns off the route timeout.
   max_stream_duration: Option<MaxStreamDuration>,
   cluster_not_found_status: u32,
+  /// `upgrade_configs`: lowercased upgrade types and whether they are enabled.
+  upgrades: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -696,6 +698,17 @@ impl RouteTable {
   /// Whether the router's responses, from upstream or its own, carry `x-envoy-attempt-count`.
   pub fn attempt_count_in_response(&self, s: &Selected) -> bool {
     self.is_route_entry(s) && self.vhosts[s.vhost].attempt_count_in_response
+  }
+
+  /// Whether the route enables or disables the upgrade `upgrade_type`, if it says.
+  pub fn upgrade_enabled(&self, s: &Selected, upgrade_type: &[u8]) -> Option<bool> {
+    self
+      .forward(s)?
+      .1
+      .upgrades
+      .iter()
+      .find(|(name, _)| name.as_bytes().eq_ignore_ascii_case(upgrade_type))
+      .map(|(_, enabled)| *enabled)
   }
 
   /// The reply status when the route's cluster does not exist.
@@ -1527,6 +1540,20 @@ impl Forward {
       Some(HostRewriteSpecifier::AutoHostRewrite(v)) if !v.value => HostRewrite::None,
       Some(_) => return Err("auto_host_rewrite is not supported yet".to_string()),
     };
+    let mut upgrades: Vec<(String, bool)> = Vec::new();
+    for u in &ra.upgrade_configs {
+      let name = u.upgrade_type.to_ascii_lowercase();
+      if upgrades.iter().any(|(n, _)| *n == name) {
+        return Err(format!("Duplicate upgrade {}", u.upgrade_type));
+      }
+      if u.connect_config.is_some() && u.upgrade_type != "CONNECT" {
+        return Err(format!(
+          "Non-CONNECT upgrade type {} has ConnectConfig",
+          u.upgrade_type
+        ));
+      }
+      upgrades.push((name, u.enabled.as_ref().is_none_or(|v| v.value)));
+    }
     Ok(Self {
       clusters,
       prefix_rewrite: (!ra.prefix_rewrite.is_empty()).then(|| ra.prefix_rewrite.clone()),
@@ -1555,6 +1582,7 @@ impl Forward {
         Ok(ClusterNotFoundResponseCode::InternalServerError) => 500,
         _ => 503,
       },
+      upgrades,
     })
   }
 }

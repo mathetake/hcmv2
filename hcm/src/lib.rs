@@ -16,6 +16,7 @@ pub mod router;
 pub mod scheduler;
 pub mod stream;
 pub mod timers;
+pub mod upgrade;
 
 use config::Config;
 use connection::{
@@ -104,6 +105,7 @@ impl HcmConfig {
           max_requests_per_connection: config.max_requests_per_connection,
           router: config.router.clone(),
           timeouts: config.timeouts,
+          upgrades: config.upgrades.clone(),
         },
         routes: Arc::new(
           router::RouteTable::new(&config.route_config)

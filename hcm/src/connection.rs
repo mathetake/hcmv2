@@ -32,6 +32,7 @@ use crate::router::{
 use crate::scheduler::FilterEvents;
 use crate::stream::{LocalReplyRequest, StreamState};
 use crate::timers::Wake;
+use crate::upgrade::{self, UpgradeConfig};
 use std::sync::Arc;
 
 /// Time and identifiers, injectable for tests.
@@ -75,6 +76,7 @@ impl Environment for SystemEnvironment {
   }
 }
 
+#[derive(Clone)]
 pub struct Settings {
   pub server_name: String,
   pub server_header: ServerHeader,
@@ -87,6 +89,8 @@ pub struct Settings {
   pub max_requests_per_connection: u32,
   pub router: RouterSettings,
   pub timeouts: TimeoutSettings,
+  /// `upgrade_configs`.
+  pub upgrades: Vec<UpgradeConfig>,
 }
 
 impl Default for Settings {
@@ -102,6 +106,7 @@ impl Default for Settings {
       max_requests_per_connection: 0,
       router: RouterSettings::default(),
       timeouts: TimeoutSettings::default(),
+      upgrades: Vec::new(),
     }
   }
 }
@@ -206,7 +211,6 @@ struct ActiveStream {
   sent_upstream: bool,
   request_sent: bool,
   upstream_response_done: bool,
-  upstream_started_ms: u64,
   /// The route and cluster the router forwarded the request with.
   forwarded: Option<(Selected, String)>,
   timeouts: Timeouts,
@@ -227,6 +231,11 @@ struct ActiveStream {
   upstream_request_started: bool,
   /// When the request was complete, `downstream_request_complete_time_`.
   request_complete_ms: Option<u64>,
+  /// The request bytes held until the upstream accepts the upgrade, while the router's upstream
+  /// request is `paused_for_websocket_` or `paused_for_generic_upgrade_`.
+  held: Option<Vec<u8>>,
+  /// The forwarded request is a WebSocket upgrade.
+  websocket: bool,
 }
 
 pub struct Connection {
@@ -469,13 +478,24 @@ impl Connection {
 
   fn read_upstream(&mut self) {
     while !self.closed {
-      let Some(event) = self.client.poll() else {
+      let Some(mut event) = self.client.poll() else {
         break;
       };
       if self.stream.is_none() {
         // A response with no request in flight; the upstream connection is out of sync.
         self.finish_upstream(false);
         break;
+      }
+      let mut handshake_failed = false;
+      if let ClientEvent::Headers {
+        headers,
+        end_stream,
+      } = &mut event
+      {
+        if self.upgrade_response(headers) {
+          *end_stream = true;
+          handshake_failed = true;
+        }
       }
       match &event {
         ClientEvent::Headers {
@@ -506,12 +526,13 @@ impl Connection {
           // Once the response starts, the router retries no more.
           stream.retry = None;
           stream.kept_body = None;
-          let elapsed = self
-            .shared
-            .env
-            .now_millis()
-            .saturating_sub(stream.upstream_started_ms);
-          if !self.shared.settings.router.suppress_envoy_headers {
+          // The router measures from the end of the request, so a response that comes before it
+          // has no service time.
+          if let Some(complete_ms) = stream
+            .request_complete_ms
+            .filter(|_| !self.shared.settings.router.suppress_envoy_headers)
+          {
+            let elapsed = self.shared.env.now_millis().saturating_sub(complete_ms);
             headers.set_in_place(
               b"x-envoy-upstream-service-time",
               elapsed.to_string().as_bytes(),
@@ -543,11 +564,17 @@ impl Connection {
         ClientEvent::Error(e) => {
           stream.upstream_response_done = true;
           let mut reply = if stream.chain.response_started() {
-            // Envoy's HTTP/1 codec reports any failure in a response body as a protocol error.
+            // Envoy's HTTP/1 codec reports any failure in a response body as a protocol error,
+            // but a closed tunnel as the connection's termination.
+            let (status, reason) = if self.client.upgraded() {
+              (503, "connection_termination")
+            } else {
+              (502, "protocol_error")
+            };
             router_reply(
-              502,
+              status,
               String::new(),
-              "upstream_reset_after_response_started{protocol_error}".to_string(),
+              format!("upstream_reset_after_response_started{{{reason}}}"),
             )
           } else if e == CodecError::PrematureClose {
             upstream_reset_reply(503, "connection termination", "", stream.is_retry())
@@ -568,8 +595,14 @@ impl Connection {
       }
       self.apply(out);
       self.maybe_finish();
+      if handshake_failed {
+        self.finish_upstream(false);
+      }
       if self.stream.is_none() {
         self.pump();
+      }
+      if handshake_failed {
+        break;
       }
     }
   }
@@ -762,7 +795,6 @@ impl Connection {
       sent_upstream: false,
       request_sent: false,
       upstream_response_done: false,
-      upstream_started_ms: 0,
       forwarded: None,
       timeouts: Timeouts::default(),
       retry: None,
@@ -774,6 +806,8 @@ impl Connection {
       timeout_retry: false,
       upstream_request_started: false,
       request_complete_ms: None,
+      held: None,
+      websocket: false,
     }
   }
 
@@ -813,8 +847,23 @@ impl Connection {
     let listener_port = self.downstream.local.map(|a| a.port());
     path::normalize_host(&mut headers, settings, listener_port);
     self.mutate_request_headers(&mut headers);
+    let upgrade_type =
+      upgrade::is_upgrade(&headers).then(|| headers.get(b"upgrade").unwrap_or_default().to_vec());
     let mut stream = self.new_stream(id, Some(headers), true);
     self.refresh_route_timeouts(stream.chain.state_mut());
+    if let Some(upgrade_type) = upgrade_type {
+      // Without a route, the router replies 404 instead.
+      if let Some(selected) = stream.chain.state_mut().route().cloned() {
+        let route = self.shared.routes.upgrade_enabled(&selected, &upgrade_type);
+        if !upgrade::accepted(&upgrade_type, route, &self.shared.settings.upgrades) {
+          // The rest of the connection could be anything; it is not read as requests.
+          self.closing = true;
+          self.stream = Some(stream);
+          self.reply_without_decoding(403, Vec::new(), Vec::new(), "upgrade_failed");
+          return;
+        }
+      }
+    }
     let out = stream.chain.decode_headers(end_stream);
     self.stream = Some(stream);
     self.apply(out);
@@ -844,7 +893,10 @@ impl Connection {
       ServerHeader::AppendIfAbsent | ServerHeader::PassThrough => {},
     }
     request_headers::mutate_response_headers(h, request, &self.shared.settings.headers);
-    if self.closing || self.draining || self.last_stream || !self.codec.keep_alive() {
+    // A tunnel's connection closes with it, and is no longer HTTP to say so.
+    let tunneling = upgrade::is_upgrade(h);
+    if !tunneling && (self.closing || self.draining || self.last_stream || !self.codec.keep_alive())
+    {
       h.add(b"connection", b"close");
     }
   }
@@ -884,6 +936,7 @@ impl Connection {
       let id = stream.id;
       let request_was_complete = stream.request_sent;
       let retry_pending = stream.retry_pending;
+      let is_headers = matches!(output, ChainOutput::RequestHeaders { .. });
       let mut buf = Vec::new();
       let upstream = match output {
         ChainOutput::RequestHeaders { end_stream } => {
@@ -932,10 +985,15 @@ impl Connection {
             .state_mut()
             .request_headers
             .get_or_insert_with(HeaderMap::new);
-          self.client.encode_request_headers(h, end_stream, &mut buf);
+          // `acceptHeadersFromRouter`: the request body waits for the upstream to accept an
+          // upgrade.
+          stream.websocket = upgrade::is_websocket(h);
+          if stream.websocket || (!end_stream && upgrade::is_upgrade(h)) {
+            stream.held = Some(Vec::new());
+          }
+          encode_upstream_headers(&mut self.client, &*self.shared.env, h, end_stream, &mut buf);
           stream.sent_upstream = true;
           stream.request_sent = end_stream;
-          stream.upstream_started_ms = self.shared.env.now_millis();
           true
         },
         ChainOutput::RequestData { data, end_stream } => {
@@ -1009,12 +1067,19 @@ impl Connection {
       };
       if upstream {
         // Nothing more goes upstream once the upstream response is over or failed.
-        if !self
-          .stream
-          .as_ref()
-          .is_some_and(|s| s.upstream_response_done)
-        {
-          self.send_upstream(buf);
+        if let Some(s) = self.stream.as_mut().filter(|s| !s.upstream_response_done) {
+          match s.held.as_mut().filter(|_| !is_headers) {
+            Some(held) => held.extend_from_slice(&buf),
+            None => self.send_upstream(buf),
+          }
+        }
+        if is_headers && self.stream.as_ref().is_some_and(|s| s.websocket) {
+          // A WebSocket handshake is timed from its headers, as its request never ends.
+          self.start_per_try_timer();
+          let global_ms = self.stream.as_ref().map_or(0, |s| s.timeouts.global_ms);
+          if global_ms > 0 {
+            self.arm(Timer::Route, global_ms);
+          }
         }
         if !request_was_complete && self.stream.as_ref().is_some_and(|s| s.request_sent) {
           self.on_request_complete();
@@ -1028,11 +1093,9 @@ impl Connection {
   /// The router's `onRequestComplete`: the route timeout starts when the request is complete, and
   /// the per-try timeout once the request also has its upstream connection.
   fn on_request_complete(&mut self) {
-    if self.stream.as_ref().is_some_and(|s| s.retry.is_some()) {
-      let now = self.shared.env.now_millis();
-      if let Some(s) = self.stream.as_mut() {
-        s.request_complete_ms = Some(now);
-      }
+    let now = self.shared.env.now_millis();
+    if let Some(s) = self.stream.as_mut() {
+      s.request_complete_ms = Some(now);
     }
     let Some(s) = self.stream.as_ref() else {
       return;
@@ -1389,6 +1452,40 @@ impl Connection {
     }
   }
 
+  /// `UpstreamCodecFilter::CodecBridge::decodeHeaders` for a request waiting for the upstream to
+  /// accept its upgrade. A 101 sends what was held. A WebSocket handshake answered with anything
+  /// but an error fails: the router's upstream filters reply with the response's status and
+  /// headers and no body, so `headers` become that reply and this returns true.
+  fn upgrade_response(&mut self, headers: &mut HeaderMap) -> bool {
+    let Some(stream) = self.stream.as_mut() else {
+      return false;
+    };
+    if stream.held.is_none() || stream.chain.response_started() {
+      return false;
+    }
+    let status = headers
+      .get(b":status")
+      .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u32>().ok())
+      .unwrap_or(0);
+    if status == 101 {
+      let held = stream.held.take().unwrap_or_default();
+      let websocket = stream.websocket;
+      self.send_upstream(held);
+      if websocket {
+        self.disarm(Timer::Route);
+        self.disarm(Timer::PerTry);
+      }
+      return false;
+    }
+    if !stream.websocket || status >= 400 {
+      return false;
+    }
+    stream.held = None;
+    headers.remove(b"content-length");
+    headers.remove(b"content-type");
+    true
+  }
+
   fn response_started(&self) -> bool {
     self
       .stream
@@ -1472,7 +1569,6 @@ impl Connection {
     let timeouts = stream.timeouts;
     let body = stream.kept_body.clone().unwrap_or_default();
     let kept_frames = stream.kept_frames;
-    stream.upstream_started_ms = now;
     let state = stream.chain.state_mut();
     let trailers = state.request_trailers.clone().filter(|_| complete);
     let h = state.request_headers.get_or_insert_with(HeaderMap::new);
@@ -1492,14 +1588,31 @@ impl Connection {
     let mut buf = Vec::new();
     let body_end = complete && trailers.is_none();
     let headers_end = body_end && !kept_frames;
-    self.client.encode_request_headers(h, headers_end, &mut buf);
+    encode_upstream_headers(
+      &mut self.client,
+      &*self.shared.env,
+      h,
+      headers_end,
+      &mut buf,
+    );
+    let mut body_buf = Vec::new();
     if kept_frames {
-      self.client.encode_request_data(&body, body_end, &mut buf);
+      self
+        .client
+        .encode_request_data(&body, body_end, &mut body_buf);
     }
     if let Some(t) = trailers {
-      self.client.encode_request_trailers(&t, &mut buf);
+      self.client.encode_request_trailers(&t, &mut body_buf);
+    }
+    let websocket = stream.websocket;
+    match stream.held.as_mut() {
+      Some(held) => *held = body_buf,
+      None => buf.extend_from_slice(&body_buf),
     }
     self.send_upstream(buf);
+    if websocket {
+      self.start_per_try_timer();
+    }
   }
 
   /// The request body outgrew the retry buffer while a retry waited: the router replies 507.
@@ -1627,6 +1740,21 @@ const DEFAULT_BUFFER_LIMIT: u32 = 1024 * 1024;
 /// A local reply from the router, which no filter sent, so every encoder filter sees it.
 fn router_reply(status: u32, body: String, details: String) -> LocalReplyRequest {
   router_reply_with(status, body.into_bytes(), vec![], &details)
+}
+
+/// Encodes the request headers for the upstream, with the random bytes of a WebSocket key for the
+/// codec to add if the request has none.
+fn encode_upstream_headers(
+  client: &mut Http1Client,
+  env: &dyn Environment,
+  h: &HeaderMap,
+  end_stream: bool,
+  out: &mut Vec<u8>,
+) {
+  if upgrade::is_websocket(h) && !h.contains(b"sec-websocket-key") {
+    client.set_websocket_nonce([env.random(), env.random()]);
+  }
+  client.encode_request_headers(h, end_stream, out);
 }
 
 fn router_reply_with(
@@ -2077,6 +2205,31 @@ mod tests {
       ]
     );
     assert!(!c.is_closed());
+  }
+
+  #[test]
+  fn the_upstream_service_time_needs_the_whole_request() {
+    let (mut c, _) = connection(Behavior::Pass);
+    send(
+      &mut c,
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\nab",
+      1,
+    );
+    let t = text(&c.on_upstream_data(1, OK, false));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
+    assert!(!t[0].contains("x-envoy-upstream-service-time"), "{t:?}");
+
+    let (mut c, _) = connection(Behavior::Pass);
+    send(
+      &mut c,
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nab",
+      1,
+    );
+    let t = text(&c.on_upstream_data(1, OK, false));
+    assert!(
+      t[0].contains("\r\nx-envoy-upstream-service-time: "),
+      "{t:?}"
+    );
   }
 
   #[test]
@@ -4455,6 +4608,416 @@ mod tests {
       let (mut c, log) = connection();
       c.on_downstream_data(b"OPTIONS * HTTP/1.1\r\nhost: h\r\n\r\n", false);
       assert_eq!(take(&log), ["a:local_reply(404)"]);
+    }
+  }
+
+  mod upgrades {
+    use super::*;
+    use crate::upgrade::UpgradeConfig;
+
+    const WS: &[u8] = b"GET /ws HTTP/1.1\r\nhost: h\r\nconnection: Upgrade\r\nupgrade: \
+      websocket\r\nsec-websocket-key: k\r\n\r\n";
+    const SWITCH: &[u8] =
+      b"HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n";
+    const FORWARDED_WS: &str = "UP1:GET /ws HTTP/1.1\r\nhost: h\r\nconnection: \
+                                Upgrade\r\nupgrade: websocket\r\nsec-websocket-key: \
+                                k\r\nx-forwarded-proto: http\r\nx-request-id: \
+                                RID\r\nx-envoy-expected-rq-timeout-ms: 15000\r\n\r\n";
+
+    fn websocket_enabled() -> Settings {
+      Settings {
+        upgrades: vec![UpgradeConfig {
+          upgrade_type: "websocket".to_string(),
+          enabled: true,
+        }],
+        ..test_settings()
+      }
+    }
+
+    fn upgrading(
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+    ) -> (Connection, Arc<Mutex<Vec<String>>>) {
+      connection_with_settings(Behavior::Pass, routes, websocket_enabled())
+    }
+
+    fn route_upgrades(
+      upgrades: &[(&str, bool)],
+    ) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+      use envoy_types::pb::envoy::config::route::v3::route_action::UpgradeConfig;
+      routes_with(|a| {
+        a.upgrade_configs = upgrades
+          .iter()
+          .map(|(name, enabled)| {
+            crate::with(|u: &mut UpgradeConfig| {
+              u.upgrade_type = name.to_string();
+              u.enabled = Some(crate::with(
+                |v: &mut envoy_types::pb::google::protobuf::BoolValue| v.value = *enabled,
+              ));
+            })
+          })
+          .collect();
+      })
+    }
+
+    #[test]
+    fn websocket_round_trip() {
+      let (mut c, log) = upgrading(route_to("backend"));
+      let mut request = WS.to_vec();
+      request.extend_from_slice(b"early");
+      assert_eq!(send(&mut c, &request, 1), vec![FORWARDED_WS]);
+      assert_eq!(
+        text(&c.on_downstream_data(b"more", false)),
+        Vec::<String>::new(),
+        "the request waits for the handshake"
+      );
+      assert_eq!(
+        text(&c.on_upstream_data(1, SWITCH, false)),
+        vec![
+          "UP1:earlymore",
+          "DOWN:HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: \
+           websocket\r\ndate: DATE\r\nserver: envoy\r\n\r\n"
+        ]
+      );
+      assert_eq!(
+        text(&c.on_downstream_data(b"ping", false)),
+        vec!["UP1:ping"]
+      );
+      assert_eq!(
+        text(&c.on_upstream_data(1, b"pong", false)),
+        vec!["DOWN:pong"]
+      );
+      assert_eq!(text(&c.on_close()), vec!["UPCLOSE1"]);
+      assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+          "req_headers(false)",
+          "req_body(false)",
+          "req_body(false)",
+          "resp_headers(false)",
+          "resp_body(false)",
+          "req_body(false)",
+          "resp_body(false)",
+          "complete"
+        ]
+      );
+    }
+
+    #[test]
+    fn an_upstream_close_after_the_switch_resets_the_stream() {
+      let (mut c, log) = upgrading(route_to("backend"));
+      send(&mut c, WS, 1);
+      c.on_upstream_data(1, SWITCH, false);
+      assert_eq!(
+        text(&c.on_upstream_data(1, b"bye", true)),
+        vec!["DOWN:bye", "CLOSE_DELAYED", "UPCLOSE1"]
+      );
+      assert!(c.is_closed());
+      assert!(
+        log
+          .lock()
+          .unwrap()
+          .contains(&"local_reply(503)".to_string()),
+        "a terminated connection is a 503 like in the router: {:?}",
+        log.lock().unwrap()
+      );
+
+      let (mut c, _) = upgrading(route_to("backend"));
+      send(&mut c, WS, 1);
+      c.on_upstream_data(1, SWITCH, false);
+      assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE_DELAYED"]);
+    }
+
+    #[test]
+    fn upgrades_need_a_config_that_enables_them() {
+      let forbidden = vec![
+        "DOWN:HTTP/1.1 403 Forbidden\r\ndate: DATE\r\nserver: envoy\r\nconnection: \
+         close\r\ncontent-length: 0\r\n\r\n"
+          .to_string(),
+        "CLOSE_DELAYED".to_string(),
+      ];
+      let (mut c, log) = connection(Behavior::Pass);
+      assert_eq!(text(&c.on_downstream_data(WS, false)), forbidden);
+      assert_eq!(
+        *log.lock().unwrap(),
+        vec!["local_reply(403)", "resp_headers(true)", "complete"],
+        "no decoding"
+      );
+
+      let (mut c, _) = upgrading(route_upgrades(&[("WebSocket", false)]));
+      assert_eq!(text(&c.on_downstream_data(WS, false)), forbidden);
+
+      let (mut c, _) =
+        connection_with_routes(Behavior::Pass, route_upgrades(&[("websocket", true)]));
+      assert_eq!(
+        text(&c.on_downstream_data(WS, false)),
+        vec!["CONNECT1:backend"]
+      );
+
+      let (mut c, _) = upgrading(route_upgrades(&[("other", false)]));
+      assert_eq!(
+        text(&c.on_downstream_data(WS, false)),
+        vec!["CONNECT1:backend"]
+      );
+
+      let (mut c, _) = upgrading(route_to("backend"));
+      assert_eq!(
+        text(&c.on_downstream_data(
+          b"GET / HTTP/1.1\r\nhost: h\r\nconnection: upgrade\r\nupgrade: other\r\n\r\n",
+          false
+        )),
+        forbidden
+      );
+    }
+
+    #[test]
+    fn an_upgrade_without_a_route_gets_the_router_s_404() {
+      let mut rc = route_to("backend");
+      rc.virtual_hosts[0].domains = vec!["elsewhere".to_string()];
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      assert_eq!(
+        text(&c.on_downstream_data(WS, false)),
+        vec![
+          "DOWN:HTTP/1.1 404 Not Found\r\ndate: DATE\r\nserver: envoy\r\nconnection: \
+           close\r\ncontent-length: 0\r\n\r\n",
+          "CLOSE_DELAYED"
+        ]
+      );
+    }
+
+    #[test]
+    fn h2c_upgrades_are_ordinary_requests() {
+      let (mut c, _) = connection(Behavior::Pass);
+      assert_eq!(
+        send(
+          &mut c,
+          b"GET / HTTP/1.1\r\nhost: h\r\nconnection: upgrade, http2-settings\r\nupgrade: \
+            h2c\r\nhttp2-settings: x\r\n\r\n",
+          1
+        ),
+        vec![
+          "UP1:GET / HTTP/1.1\r\nhost: h\r\nx-forwarded-proto: http\r\nx-request-id: \
+           RID\r\nx-envoy-expected-rq-timeout-ms: 15000\r\n\r\n"
+        ]
+      );
+    }
+
+    #[test]
+    fn a_failed_websocket_handshake_is_answered_without_its_body() {
+      let (mut c, log) = upgrading(route_to("backend"));
+      let mut request = WS.to_vec();
+      request.extend_from_slice(b"early");
+      send(&mut c, &request, 1);
+      assert_eq!(
+        text(&c.on_upstream_data(
+          1,
+          b"HTTP/1.1 200 OK\r\nx-a: 1\r\ncontent-type: text/html\r\ncontent-length: 2\r\n\r\nok",
+          false
+        )),
+        vec![
+          "DOWN:HTTP/1.1 200 OK\r\nx-a: 1\r\ndate: DATE\r\nserver: envoy\r\nconnection: \
+           close\r\ncontent-length: 0\r\n\r\n",
+          "UPCLOSE1",
+          "CLOSE_DELAYED"
+        ]
+      );
+      assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+          "req_headers(false)",
+          "req_body(false)",
+          "resp_headers(true)",
+          "complete"
+        ],
+        "the router's upstream filters reply, so this stream's filters see a response"
+      );
+    }
+
+    #[test]
+    fn a_websocket_error_response_is_forwarded() {
+      let (mut c, _) = upgrading(route_to("backend"));
+      let mut request = WS.to_vec();
+      request.extend_from_slice(b"early");
+      send(&mut c, &request, 1);
+      assert_eq!(
+        text(&c.on_upstream_data(
+          1,
+          b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno",
+          false
+        )),
+        vec![
+          "DOWN:HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ndate: DATE\r\nserver: \
+           envoy\r\nconnection: close\r\n\r\nno",
+          "UPCLOSE1",
+          "CLOSE_DELAYED"
+        ]
+      );
+
+      // With upgrade headers, the codec passes the rest through, and the held bytes stay held.
+      let (mut c, _) = upgrading(route_to("backend"));
+      send(&mut c, &request, 1);
+      assert_eq!(
+        text(&c.on_upstream_data(
+          1,
+          b"HTTP/1.1 426 Upgrade Required\r\nconnection: upgrade\r\nupgrade: \
+            websocket\r\ncontent-length: 2\r\n\r\nno",
+          false
+        )),
+        vec![
+          "DOWN:HTTP/1.1 426 Upgrade Required\r\nconnection: upgrade\r\nupgrade: \
+           websocket\r\ncontent-length: 2\r\ndate: DATE\r\nserver: envoy\r\n\r\nno"
+        ]
+      );
+      assert_eq!(
+        text(&c.on_downstream_data(b"more", false)),
+        Vec::<String>::new()
+      );
+      assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE_DELAYED"]);
+    }
+
+    #[test]
+    fn a_generic_upgrade_waits_for_101_and_forwards_other_responses() {
+      let settings = Settings {
+        upgrades: vec![UpgradeConfig {
+          upgrade_type: "foo".to_string(),
+          enabled: true,
+        }],
+        ..test_settings()
+      };
+      let request =
+        b"GET / HTTP/1.1\r\nhost: h\r\nconnection: upgrade\r\nupgrade: foo\r\n\r\nearly";
+      let (mut c, _) =
+        connection_with_settings(Behavior::Pass, route_to("backend"), settings.clone());
+      let a = c.on_downstream_data(request, false);
+      assert_eq!(timers(&a), [], "no route timeout for a generic upgrade");
+      let up = text(&c.on_upstream_ready(1));
+      assert!(
+        up[0].ends_with(
+          "upgrade: foo\r\nx-forwarded-proto: http\r\nx-request-id: \
+           RID\r\nx-envoy-expected-rq-timeout-ms: 15000\r\n\r\n"
+        ),
+        "{up:?}"
+      );
+      assert_eq!(
+        text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false)),
+        vec![
+          "DOWN:HTTP/1.1 200 OK\r\ncontent-length: 2\r\ndate: DATE\r\nserver: \
+           envoy\r\nconnection: close\r\n\r\nok",
+          "UPCLOSE1",
+          "CLOSE_DELAYED"
+        ]
+      );
+
+      let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+      c.on_downstream_data(request, false);
+      c.on_upstream_ready(1);
+      assert_eq!(
+        text(&c.on_upstream_data(
+          1,
+          b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: foo\r\n\r\nhi",
+          false
+        )),
+        vec![
+          "UP1:early",
+          "DOWN:HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: foo\r\ndate: \
+           DATE\r\nserver: envoy\r\n\r\nhi"
+        ]
+      );
+    }
+
+    #[test]
+    fn websocket_timeouts_run_until_the_switch() {
+      let (mut c, _) = upgrading(per_try(1000));
+      let a = c.on_downstream_data(WS, false);
+      assert_eq!(
+        timers(&a),
+        [
+          Action::SetTimer { token: 1, ms: 1000 },
+          Action::SetTimer {
+            token: 2,
+            ms: 15000
+          }
+        ]
+      );
+      c.on_upstream_ready(1);
+      let a = c.on_upstream_data(1, SWITCH, false);
+      assert_eq!(timers(&a), [Action::CancelTimer(2), Action::CancelTimer(1)]);
+
+      let (mut c, _) = upgrading(route_to("backend"));
+      c.on_downstream_data(WS, false);
+      let t = text(&c.on_timer(1));
+      assert_eq!(t[0], "UPCLOSE1");
+      assert!(
+        t[1].starts_with("DOWN:HTTP/1.1 504 Gateway Timeout\r\n"),
+        "{t:?}"
+      );
+    }
+
+    #[test]
+    fn a_websocket_handshake_is_retried_with_what_it_held() {
+      let rc = retry_routes("5xx", |_| {});
+      let (mut c, _) = connection_with_settings(Behavior::Pass, rc, websocket_enabled());
+      let mut request = WS.to_vec();
+      request.extend_from_slice(b"early");
+      let up = send(&mut c, &request, 1);
+      assert!(!up[0].ends_with("early"), "{up:?}");
+      let a = c.on_upstream_data(
+        1,
+        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      assert_eq!(text(&a), vec!["UPCLOSE1"]);
+      let token = timers(&a)
+        .iter()
+        .find_map(|t| match t {
+          Action::SetTimer { token, .. } => Some(*token),
+          _ => None,
+        })
+        .unwrap();
+      assert_eq!(text(&c.on_timer(token)), vec!["CONNECT2:backend"]);
+      let up = text(&c.on_upstream_ready(2));
+      assert!(up[0].starts_with("UP2:GET /ws HTTP/1.1\r\n"), "{up:?}");
+      assert!(!up[0].ends_with("early"), "{up:?}");
+      assert_eq!(text(&c.on_upstream_data(2, SWITCH, false))[0], "UP2:early");
+    }
+
+    #[test]
+    fn a_generated_websocket_key_must_be_answered() {
+      let (mut c, _) = upgrading(route_to("backend"));
+      let up = send(
+        &mut c,
+        b"GET /ws HTTP/1.1\r\nhost: h\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n",
+        1,
+      );
+      assert!(
+        up[0].ends_with("\r\nsec-websocket-key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n"),
+        "{up:?}"
+      );
+      let t = text(&c.on_upstream_data(1, SWITCH, false));
+      assert!(
+        t[0].starts_with("DOWN:HTTP/1.1 502 Bad Gateway\r\n"),
+        "{t:?}"
+      );
+    }
+
+    #[test]
+    fn a_direct_response_to_an_accepted_upgrade_closes_the_connection() {
+      let mut rc = route_to("backend");
+      rc.virtual_hosts[0].routes[0].action = Some(
+        envoy_types::pb::envoy::config::route::v3::route::Action::DirectResponse(crate::with(
+          |d: &mut envoy_types::pb::envoy::config::route::v3::DirectResponseAction| d.status = 200,
+        )),
+      );
+      let (mut c, _) = upgrading(rc.clone());
+      assert_eq!(
+        text(&c.on_downstream_data(WS, false)),
+        vec![
+          "DOWN:HTTP/1.1 200 OK\r\ndate: DATE\r\nserver: envoy\r\nconnection: \
+           close\r\ncontent-length: 0\r\n\r\n",
+          "CLOSE_DELAYED"
+        ]
+      );
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      assert!(text(&c.on_downstream_data(WS, false))[0].starts_with("DOWN:HTTP/1.1 403 "));
     }
   }
 }

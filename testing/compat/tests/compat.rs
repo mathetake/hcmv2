@@ -770,6 +770,151 @@ fn per_route_cases() -> Vec<Case> {
   ]
 }
 
+/// A request to upgrade `path` to `upgrade`, with `extra` headers, then `then` in the same write.
+fn upgrade(path: &str, upgrade: &str, extra: &str, then: &str) -> Step {
+  Step::new(
+    format!(
+      "GET {path} HTTP/1.1\r\nHost: upgrade.example.com\r\nConnection: keep-alive, \
+       Upgrade\r\nUpgrade: {upgrade}\r\n{extra}\r\n{then}"
+    )
+    .as_bytes(),
+  )
+  .wait(Duration::from_millis(100))
+}
+
+fn websocket(path: &str, then: &str) -> Step {
+  upgrade(
+    path,
+    "websocket",
+    &format!("Sec-WebSocket-Key: {CLIENT_WEBSOCKET_KEY}\r\n"),
+    then,
+  )
+}
+
+/// Bytes on an upgraded connection, read back as the extra bytes at the end.
+fn raw(bytes: &str) -> Step {
+  Step::new(bytes.as_bytes())
+    .responses(0)
+    .wait(Duration::from_millis(100))
+}
+
+fn upgrade_cases() -> Vec<Case> {
+  vec![
+    (
+      "websocket_echo",
+      vec![websocket("/ws", ""), raw("ping"), raw("pong")],
+    ),
+    (
+      "websocket_bytes_with_the_request_wait_for_the_switch",
+      vec![
+        websocket("/ws", "early GET / HTTP/1.1\r\n\r\n"),
+        raw("ping"),
+      ],
+    ),
+    (
+      "websocket_without_a_key_gets_one",
+      vec![upgrade("/ws", "websocket", "", ""), raw("ping")],
+    ),
+    (
+      "websocket_generated_key_with_a_wrong_accept",
+      vec![upgrade("/ws/bad-accept", "websocket", "", "")],
+    ),
+    (
+      "websocket_client_key_with_a_wrong_accept",
+      vec![websocket("/ws/bad-accept", "")],
+    ),
+    (
+      "websocket_refused_by_the_upstream",
+      vec![websocket("/ws/reject", "early")],
+    ),
+    (
+      "websocket_426_with_upgrade_headers",
+      vec![websocket("/ws/426", "early"), raw("more")],
+    ),
+    (
+      "websocket_answered_with_200",
+      vec![websocket("/ws/ok", "early")],
+    ),
+    (
+      "websocket_upstream_closes_after_the_switch",
+      vec![websocket("/ws/close", "")],
+    ),
+    (
+      "websocket_disabled_on_the_route",
+      vec![websocket("/ws/disabled", "early")],
+    ),
+    (
+      "upgrade_without_a_config",
+      vec![upgrade("/ws", "unknown", "", "early")],
+    ),
+    (
+      "upgrade_disabled_by_the_connection_manager",
+      vec![upgrade("/ws", "Off-Proto", "", "")],
+    ),
+    (
+      "upgrade_enabled_by_the_route",
+      vec![upgrade("/ws/custom", "custom", "", ""), raw("ping")],
+    ),
+    (
+      "generic_upgrade_echo",
+      vec![upgrade("/ws", "foo", "", "early"), raw("ping")],
+    ),
+    (
+      "generic_upgrade_answered_with_200",
+      vec![upgrade("/ws/ok", "foo", "", "early"), raw("more")],
+    ),
+    (
+      "generic_upgrade_with_a_content_length",
+      vec![upgrade("/ws", "foo", "Content-Length: 3\r\n", "abcdef")],
+    ),
+    (
+      "upgrade_without_a_route",
+      vec![Step::new(
+        b"GET /ws HTTP/1.1\r\nHost: noroute.example.com\r\nConnection: Upgrade\r\nUpgrade: \
+          websocket\r\n\r\n",
+      )],
+    ),
+    (
+      "upgrade_to_a_direct_response",
+      vec![websocket("/ws/direct", "early")],
+    ),
+    (
+      "websocket_route_timeout",
+      vec![websocket("/ws/timeout", "")],
+    ),
+    (
+      "generic_upgrade_never_answered",
+      vec![upgrade("/ws/never", "foo", "", "")],
+    ),
+    (
+      "websocket_retried_after_503",
+      vec![
+        Step::new(
+          format!(
+            "GET /r/policy/fail-first HTTP/1.1\r\nHost: retries.example.com\r\nConnection: \
+             Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: \
+             {CLIENT_WEBSOCKET_KEY}\r\n\r\nearly"
+          )
+          .as_bytes(),
+        )
+        .wait(Duration::from_millis(100)),
+        raw("ping"),
+      ],
+    ),
+    (
+      "h2c_upgrade_is_ignored",
+      vec![
+        req(
+          "/echo",
+          "Host: upgrade.example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: \
+           h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n",
+        ),
+        get("/"),
+      ],
+    ),
+  ]
+}
+
 fn buffer_limit_cases() -> Vec<Case> {
   let ms = Duration::from_millis;
   let buffered = |limit: u32| {
@@ -864,6 +1009,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   let mut cases = routing_cases();
   cases.extend(body_cases());
   cases.extend(buffer_limit_cases());
+  cases.extend(upgrade_cases());
   cases.extend(per_route_cases());
   cases.extend(cookie_cases());
   cases.extend(async_cases());

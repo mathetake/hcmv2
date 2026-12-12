@@ -2253,3 +2253,51 @@ mod per_filter_configs {
     );
   }
 }
+
+#[test]
+fn routes_enable_and_disable_upgrades() {
+  use envoy_types::pb::envoy::config::route::v3::route_action::UpgradeConfig;
+  let upgrade = |name: &str, enabled: Option<bool>| {
+    with(|u: &mut UpgradeConfig| {
+      u.upgrade_type = name.to_string();
+      u.enabled = enabled.map(|value| with(|v: &mut BoolValue| v.value = value));
+    })
+  };
+  let table = |upgrades: Vec<UpgradeConfig>| {
+    RouteTable::new(&config(vec![vhost(
+      "vh",
+      &["*"],
+      vec![
+        route(prefix("/ws"), forward(|a| a.upgrade_configs = upgrades)),
+        route(
+          prefix("/"),
+          Action::DirectResponse(with(|d: &mut DirectResponseAction| d.status = 200)),
+        ),
+      ],
+    )]))
+  };
+  let t = table(vec![
+    upgrade("WebSocket", Some(false)),
+    upgrade("foo", None),
+  ])
+  .unwrap();
+  let ws = t.route(&req("h", "/ws"), 0).unwrap();
+  assert_eq!(t.upgrade_enabled(&ws, b"websocket"), Some(false));
+  assert_eq!(t.upgrade_enabled(&ws, b"FOO"), Some(true));
+  assert_eq!(t.upgrade_enabled(&ws, b"bar"), None);
+  let direct = t.route(&req("h", "/"), 0).unwrap();
+  assert_eq!(t.upgrade_enabled(&direct, b"websocket"), None);
+
+  assert_eq!(
+    table(vec![upgrade("foo", None), upgrade("FOO", Some(false))])
+      .err()
+      .unwrap(),
+    "virtual host 'vh': route '': Duplicate upgrade FOO"
+  );
+  let mut connect = upgrade("websocket", None);
+  connect.connect_config = Some(Default::default());
+  assert_eq!(
+    table(vec![connect]).err().unwrap(),
+    "virtual host 'vh': route '': Non-CONNECT upgrade type websocket has ConnectConfig"
+  );
+}

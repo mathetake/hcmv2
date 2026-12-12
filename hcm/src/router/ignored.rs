@@ -92,7 +92,12 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
               ("include_vh_rate_limits", set(&a.include_vh_rate_limits)),
               ("hash_policy", set(&a.hash_policy)),
               ("cors", set(&a.cors)),
-              ("upgrade_configs", set(&a.upgrade_configs)),
+              (
+                "upgrade_configs (CONNECT)",
+                a.upgrade_configs
+                  .iter()
+                  .any(|u| u.upgrade_type == "CONNECT"),
+              ),
               ("internal_redirect_policy", set(&a.internal_redirect_policy)),
               ("internal_redirect_action", set(&a.internal_redirect_action)),
               ("max_internal_redirects", set(&a.max_internal_redirects)),

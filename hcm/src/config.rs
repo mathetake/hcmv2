@@ -8,6 +8,7 @@ use crate::codec::UnderscoreAction;
 use crate::request_headers::{CidrRange, ForwardClientCert, HeaderSettings, InternalAddresses};
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
 use crate::router::{self, millis, RouterSettings, StrictHeader};
+use crate::upgrade::UpgradeConfig;
 use envoy_types::pb::envoy::config::core::v3::http_protocol_options::HeadersWithUnderscoresAction;
 use envoy_types::pb::envoy::config::core::v3::scheme_header_transformation::Transformation;
 use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
@@ -50,6 +51,8 @@ pub struct Config {
   /// How long the connection waits for the client to close first after an error reply.
   pub delayed_close_timeout: Duration,
   pub timeouts: TimeoutSettings,
+  /// `upgrade_configs`, except for `CONNECT`.
+  pub upgrades: Vec<UpgradeConfig>,
   /// The names of the fields that are set but that HCM v2 does not act on yet.
   pub unsupported: Vec<&'static str>,
   /// The route configuration fields that are set but not acted on.
@@ -165,6 +168,7 @@ impl Config {
       Some(_) => return Err("this route specifier is not supported yet".to_string()),
     };
     let (http_filters, router) = http_filters(&hcm)?;
+    let upgrades = upgrades(&hcm)?;
     let common = hcm.common_http_protocol_options.unwrap_or_default();
     let headers = header_settings(&hcm, &route_config)?;
     Ok(Self {
@@ -212,12 +216,37 @@ impl Config {
         },
       ),
       timeouts: TimeoutSettings::new(&hcm),
+      upgrades,
       unsupported: unsupported_fields(hcm)
         .into_iter()
         .chain(unsupported_router_fields(router))
         .collect(),
     })
   }
+}
+
+fn upgrades(hcm: &HttpConnectionManager) -> Result<Vec<UpgradeConfig>, String> {
+  let mut upgrades: Vec<UpgradeConfig> = Vec::new();
+  for u in &hcm.upgrade_configs {
+    let name = &u.upgrade_type;
+    if upgrades
+      .iter()
+      .any(|c| c.upgrade_type.eq_ignore_ascii_case(name))
+    {
+      return Err(format!(
+        "Error: multiple upgrade configs with the same name: '{name}'"
+      ));
+    }
+    if !u.filters.is_empty() {
+      return Err("upgrade_configs filters are not supported yet".to_string());
+    }
+    upgrades.push(UpgradeConfig {
+      upgrade_type: name.clone(),
+      enabled: u.enabled.as_ref().is_none_or(|v| v.value),
+    });
+  }
+  upgrades.retain(|u| !u.upgrade_type.eq_ignore_ascii_case("CONNECT"));
+  Ok(upgrades)
 }
 
 fn path_settings(hcm: &HttpConnectionManager) -> Result<PathSettings, String> {
@@ -484,6 +513,9 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   {
     hcm.scheme_header_transformation = None;
   }
+  hcm
+    .upgrade_configs
+    .retain(|u| u.upgrade_type.eq_ignore_ascii_case("CONNECT"));
   hcm.append_x_forwarded_port = false;
   hcm.preserve_external_request_id = false;
   hcm.always_set_request_id_in_response = false;
@@ -575,7 +607,11 @@ mod tests {
     VirtualHost,
   };
   use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::{
-    http_connection_manager::{InternalAddressConfig, Tracing},
+    http_connection_manager::{
+      InternalAddressConfig,
+      Tracing,
+      UpgradeConfig as UpgradeConfigProto,
+    },
     HttpFilter as ProtoHttpFilter,
   };
   use envoy_types::pb::google::protobuf::{Any, BoolValue, UInt32Value};
@@ -842,6 +878,53 @@ mod tests {
       "Error: the last (terminal) filter (envoy.filters.http.router) in the chain cannot be \
        disabled by default."
     );
+  }
+
+  fn upgrade(name: &str, enabled: Option<bool>) -> UpgradeConfigProto {
+    with(|u: &mut UpgradeConfigProto| {
+      u.upgrade_type = name.to_string();
+      u.enabled = enabled.map(|value| with(|v: &mut BoolValue| v.value = value));
+    })
+  }
+
+  #[test]
+  fn upgrade_configs() {
+    let mut hcm = base();
+    assert!(parse(&hcm).unwrap().upgrades.is_empty());
+    hcm.upgrade_configs = vec![upgrade("WebSocket", None), upgrade("foo", Some(false))];
+    let c = parse(&hcm).unwrap();
+    assert_eq!(
+      c.upgrades,
+      vec![
+        UpgradeConfig {
+          upgrade_type: "WebSocket".to_string(),
+          enabled: true
+        },
+        UpgradeConfig {
+          upgrade_type: "foo".to_string(),
+          enabled: false
+        },
+      ]
+    );
+    assert!(c.unsupported.is_empty());
+
+    hcm.upgrade_configs.push(upgrade("websocket", None));
+    assert_eq!(
+      parse(&hcm).unwrap_err(),
+      "Error: multiple upgrade configs with the same name: 'websocket'"
+    );
+
+    hcm.upgrade_configs = vec![with(|u: &mut UpgradeConfigProto| {
+      u.upgrade_type = "websocket".to_string();
+      u.filters = vec![router()];
+    })];
+    assert_eq!(
+      parse(&hcm).unwrap_err(),
+      "upgrade_configs filters are not supported yet"
+    );
+
+    hcm.upgrade_configs = vec![upgrade("websocket", None), upgrade("CONNECT", None)];
+    assert_eq!(parse(&hcm).unwrap().unsupported, vec!["upgrade_configs"]);
   }
 
   #[test]

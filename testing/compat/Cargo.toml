@@ -9,3 +9,5 @@ publish.workspace = true
 
 [dependencies]
 httparse = { workspace = true }
+base64 = { workspace = true }
+sha1 = { workspace = true }
