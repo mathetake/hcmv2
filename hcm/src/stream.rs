@@ -1,9 +1,11 @@
 //! Per-stream state, owned by the filter chain. Filters reach it through
 //! [`crate::filter::FilterCallbacks`] while one of their hooks runs.
 
+use crate::codec::StreamId;
 use crate::headers::HeaderMap;
 use crate::router::{RouteTable, Selected};
-use std::sync::Arc;
+use crate::scheduler::FilterEvents;
+use std::sync::{Arc, Weak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -100,6 +102,9 @@ pub struct StreamState {
   /// How much a filter may buffer in either direction, the filter manager's `buffer_limit_`; 0
   /// for no limit.
   pub buffer_limit: u64,
+  /// Where the stream's filter schedulers send their events.
+  pub events: Weak<FilterEvents>,
+  pub stream_id: StreamId,
 }
 
 impl StreamState {

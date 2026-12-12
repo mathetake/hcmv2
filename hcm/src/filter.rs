@@ -7,6 +7,7 @@
 //! configuration order, response hooks in reverse.
 
 pub use crate::headers::HeaderMap;
+pub use crate::scheduler::FilterScheduler;
 pub use crate::stream::{BodyKind, Direction, HeaderKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +86,11 @@ pub trait FilterCallbacks {
   }
   /// Sets the stream's buffer limit for both directions.
   fn set_buffer_limit(&mut self, _limit: u64) {}
+  /// A scheduler that runs this filter's `on_scheduled` hook on the stream's worker thread, which
+  /// any thread can commit events to.
+  fn new_scheduler(&mut self) -> Option<FilterScheduler> {
+    None
+  }
 }
 
 /// One filter instance for one stream. Every hook has a default that continues.
@@ -131,6 +137,10 @@ pub trait HttpFilter {
   ) -> LocalReplyStatus {
     LocalReplyStatus::Continue
   }
+
+  /// Called on the stream's worker thread for each event committed to a scheduler of this
+  /// filter, until the stream completes.
+  fn on_scheduled(&mut self, _cb: &mut dyn FilterCallbacks, _event_id: u64) {}
 
   /// Called once when the stream ends, however it ends.
   fn on_stream_complete(&mut self, _cb: &mut dyn FilterCallbacks) {}

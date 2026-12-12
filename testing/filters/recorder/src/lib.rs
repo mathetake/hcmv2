@@ -5,7 +5,9 @@
 //! bracketed, with `x-body: add` it adds a body to a headers-only request, and with `x-body: resp`
 //! it buffers the response body and appends `!`, recording the bodies it sees; `x-body: hold`
 //! does the same but also stops the response headers until the body is in. With
-//! `x-buffer-limit` it records the stream's buffer limit and sets it to the header's value.
+//! `x-buffer-limit` it records the stream's buffer limit and sets it to the header's value. With
+//! `x-async: continue` or `x-async: reply` it stops the request headers and, from another thread,
+//! schedules two events; the second continues the request or replies with a 202.
 //!
 //! The compatibility tests run it in both HCMs, so the same logic is exported under both symbol
 //! namespaces by [`export_recorder!`]: `hcm_v2_recorder_v1` uses Envoy's `envoy_dynamic_module_*`
@@ -88,6 +90,10 @@ pub struct Callbacks {
   pub received_buffered_response_body: unsafe extern "C" fn(*mut c_void) -> bool,
   pub get_buffer_limit: unsafe extern "C" fn(*mut c_void) -> u64,
   pub set_buffer_limit: unsafe extern "C" fn(*mut c_void, u64),
+  pub scheduler_new: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+  pub scheduler_commit: unsafe extern "C" fn(*mut c_void, u64),
+  pub scheduler_delete: unsafe extern "C" fn(*mut c_void),
+  pub continue_decoding: unsafe extern "C" fn(*mut c_void),
 }
 
 /// The body of `body_type`, if the running hook has it.
@@ -118,6 +124,8 @@ pub struct Recorder {
   events: Vec<String>,
   /// The request's `x-body` header.
   body_mode: Vec<u8>,
+  /// The request's `x-async` header.
+  async_mode: Vec<u8>,
 }
 
 pub fn config_new(config: &[u8]) -> *mut c_void {
@@ -140,6 +148,7 @@ pub unsafe fn filter_new(config: *mut c_void) -> *mut c_void {
     trace_path: config.trace_path.clone(),
     events: Vec::new(),
     body_mode: Vec::new(),
+    async_mode: Vec::new(),
   })) as *mut c_void
 }
 
@@ -264,6 +273,27 @@ impl Recorder {
           .push(format!("buffer_limit={}", (cb.get_buffer_limit)(envoy)));
         (cb.set_buffer_limit)(envoy, limit);
       }
+    }
+    let mut async_mode = Buffer::NULL;
+    if (cb.get_header)(
+      envoy,
+      REQUEST_HEADERS,
+      Buffer::of(b"x-async"),
+      &mut async_mode,
+      0,
+      std::ptr::null_mut(),
+    ) {
+      self.async_mode = async_mode.bytes().to_vec();
+      let scheduler = (cb.scheduler_new)(envoy) as usize;
+      let (commit, delete) = (cb.scheduler_commit, cb.scheduler_delete);
+      std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let scheduler = scheduler as *mut c_void;
+        commit(scheduler, 1);
+        commit(scheduler, 2);
+        delete(scheduler);
+      });
+      return STOP_ITERATION;
     }
     let mut mode = Buffer::NULL;
     if (cb.get_header)(
@@ -404,6 +434,27 @@ impl Recorder {
     CONTINUE
   }
 
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  pub unsafe fn scheduled(&mut self, cb: &Callbacks, envoy: *mut c_void, event_id: u64) {
+    self.events.push(format!("scheduled({event_id})"));
+    if event_id != 2 {
+      return;
+    }
+    match &self.async_mode[..] {
+      b"continue" => (cb.continue_decoding)(envoy),
+      b"reply" => (cb.send_response)(
+        envoy,
+        202,
+        std::ptr::null_mut(),
+        0,
+        Buffer::of(b"async"),
+        Buffer::of(b"recorder_async"),
+      ),
+      _ => {},
+    }
+  }
+
   pub fn stream_complete(&mut self) {
     self.events.push("stream_complete".to_string());
     if self.trace_path.is_empty() {
@@ -463,6 +514,14 @@ macro_rules! export_recorder {
         fn received_buffered_request_body(envoy: *mut c_void) -> bool;
         #[link_name = concat!($prefix, "callback_http_received_buffered_response_body")]
         fn received_buffered_response_body(envoy: *mut c_void) -> bool;
+        #[link_name = concat!($prefix, "callback_http_filter_scheduler_new")]
+        fn scheduler_new(envoy: *mut c_void) -> *mut c_void;
+        #[link_name = concat!($prefix, "callback_http_filter_scheduler_commit")]
+        fn scheduler_commit(scheduler: *mut c_void, event_id: u64);
+        #[link_name = concat!($prefix, "callback_http_filter_scheduler_delete")]
+        fn scheduler_delete(scheduler: *mut c_void);
+        #[link_name = concat!($prefix, "callback_http_filter_continue_decoding")]
+        fn continue_decoding(envoy: *mut c_void);
         #[link_name = concat!($prefix, "callback_http_get_buffer_limit")]
         fn get_buffer_limit(envoy: *mut c_void) -> u64;
         #[link_name = concat!($prefix, "callback_http_set_buffer_limit")]
@@ -493,6 +552,10 @@ macro_rules! export_recorder {
         received_buffered_response_body,
         get_buffer_limit,
         set_buffer_limit,
+        scheduler_new,
+        scheduler_commit,
+        scheduler_delete,
+        continue_decoding,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -600,7 +663,9 @@ macro_rules! export_recorder {
       #[export_name = concat!($prefix, "on_http_filter_http_stream_reset")]
       pub extern "C" fn http_stream_reset() {}
       #[export_name = concat!($prefix, "on_http_filter_scheduled")]
-      pub extern "C" fn scheduled() {}
+      pub unsafe extern "C" fn scheduled(envoy: *mut c_void, filter: *mut c_void, event_id: u64) {
+        recorder(filter).scheduled(&CALLBACKS, envoy, event_id)
+      }
       #[export_name = concat!($prefix, "on_http_filter_downstream_above_write_buffer_high_watermark")]
       pub extern "C" fn above_high_watermark() {}
       #[export_name = concat!($prefix, "on_http_filter_downstream_below_write_buffer_low_watermark")]
@@ -654,6 +719,7 @@ mod tests {
   const LIMITED: [(&[u8], &[u8]); 1] = [(b"x-buffer-limit", b"5")];
   const BAD_LIMIT: [(&[u8], &[u8]); 1] = [(b"x-buffer-limit", b"-1")];
   const HOLD: [(&[u8], &[u8]); 1] = [(b"x-body", b"hold")];
+  const ASYNC: [(&[u8], &[u8]); 1] = [(b"x-async", b"continue")];
 
   fn headers_of(envoy: *mut c_void, header_type: u32) -> &'static [(&'static [u8], &'static [u8])] {
     if header_type != REQUEST_HEADERS {
@@ -667,6 +733,7 @@ mod tests {
       4 => &LIMITED,
       5 => &BAD_LIMIT,
       6 => &HOLD,
+      7 => &ASYNC,
       _ => &DENY,
     }
   }
@@ -806,6 +873,31 @@ mod tests {
     LIMIT.with(|l| *l.borrow_mut() = limit);
   }
 
+  // The recorder commits from a thread of its own.
+  static COMMITS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+  thread_local! {
+    static CONTINUED: RefCell<bool> = const { RefCell::new(false) };
+  }
+
+  unsafe extern "C" fn scheduler_new(_: *mut c_void) -> *mut c_void {
+    host(42)
+  }
+
+  unsafe extern "C" fn scheduler_commit(scheduler: *mut c_void, event_id: u64) {
+    assert_eq!(scheduler, host(42));
+    COMMITS.lock().unwrap().push(event_id);
+  }
+
+  unsafe extern "C" fn scheduler_delete(scheduler: *mut c_void) {
+    assert_eq!(scheduler, host(42));
+    COMMITS.lock().unwrap().push(0);
+  }
+
+  unsafe extern "C" fn continue_decoding(_: *mut c_void) {
+    CONTINUED.with(|c| *c.borrow_mut() = true);
+  }
+
   const CB: Callbacks = Callbacks {
     get_header,
     get_headers_size,
@@ -821,6 +913,10 @@ mod tests {
     received_buffered_response_body: received_buffered,
     get_buffer_limit,
     set_buffer_limit,
+    scheduler_new,
+    scheduler_commit,
+    scheduler_delete,
+    continue_decoding,
   };
 
   fn recorder_writing_to(path: &std::path::Path) -> Recorder {
@@ -828,6 +924,7 @@ mod tests {
       trace_path: path.to_string_lossy().into_owned(),
       events: Vec::new(),
       body_mode: Vec::new(),
+      async_mode: Vec::new(),
     }
   }
 
@@ -844,6 +941,28 @@ mod tests {
         STOP_ITERATION_AND_BUFFER
       );
     }
+  }
+
+  #[test]
+  fn schedules_two_events_from_another_thread_and_continues_on_the_second() {
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(7), false), STOP_ITERATION);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while COMMITS.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
+      std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(*COMMITS.lock().unwrap(), [1, 2, 0]);
+    unsafe {
+      r.scheduled(&CB, host(7), 1);
+      assert!(!CONTINUED.with(|c| *c.borrow()));
+      r.scheduled(&CB, host(7), 2);
+    }
+    assert!(CONTINUED.with(|c| *c.borrow()));
+    assert!(r
+      .events
+      .ends_with(&["scheduled(1)".to_string(), "scheduled(2)".to_string()]));
   }
 
   #[test]

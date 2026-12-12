@@ -13,6 +13,7 @@ pub mod headers;
 pub mod path;
 pub mod request_headers;
 pub mod router;
+pub mod scheduler;
 pub mod stream;
 pub mod timers;
 
@@ -28,6 +29,7 @@ use connection::{
 };
 use envoy_proxy_dynamic_modules_rust_sdk::*;
 use request_headers::DownstreamConnection;
+use scheduler::FILTER_EVENTS;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -158,6 +160,14 @@ impl HcmFilter {
     Some(self.upstreams.swap_remove(i).1)
   }
 
+  /// The filter's scheduler, which timers and filter schedulers wake the filter through.
+  fn waker<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF) -> Arc<dyn Wake> {
+    self
+      .waker
+      .get_or_insert_with(|| Arc::new(SchedulerWaker(envoy.new_scheduler())))
+      .clone()
+  }
+
   /// Carries out the actions, and the actions that carrying them out leads to, in order.
   fn run<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, actions: Vec<Action>) {
     let mut queue = VecDeque::from(actions);
@@ -220,10 +230,7 @@ impl HcmFilter {
           vec![]
         },
         Action::SetTimer { token, ms } => {
-          let waker = self
-            .waker
-            .get_or_insert_with(|| Arc::new(SchedulerWaker(envoy.new_scheduler())))
-            .clone();
+          let waker = self.waker(envoy);
           let handle = TimerService::global().schedule(Duration::from_millis(ms), waker, token);
           self.timers.push((token, handle));
           vec![]
@@ -255,6 +262,8 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   fn on_new_connection(&mut self, envoy: &mut ENF) -> DataStatus {
     envoy.set_delayed_close_timeout(self.delayed_close_timeout);
     self.connection.set_buffer_limit(envoy.get_buffer_limit());
+    let waker = self.waker(envoy);
+    self.connection.set_waker(waker);
     let address = |(ip, port): (String, u32)| {
       let ip = ip.parse::<std::net::IpAddr>().ok()?;
       Some(std::net::SocketAddr::new(ip, u16::try_from(port).ok()?))
@@ -345,6 +354,11 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   }
 
   fn on_scheduled(&mut self, envoy: &mut ENF, event_id: u64) {
+    if event_id == FILTER_EVENTS {
+      let actions = self.connection.on_filter_events();
+      self.run(envoy, actions);
+      return;
+    }
     if let Some(i) = self.timers.iter().position(|(t, _)| *t == event_id) {
       self.timers.swap_remove(i);
       let actions = self.connection.on_timer(event_id);

@@ -6,6 +6,7 @@
 use crate::filter::{
   DataStatus,
   FilterCallbacks,
+  FilterScheduler,
   HeadersStatus,
   HttpFilter,
   LocalReply,
@@ -210,6 +211,24 @@ impl FilterChain {
     if !self.reset {
       self.settle(Flow::Continue, &mut out);
     }
+    out
+  }
+
+  /// Runs the `on_scheduled` hook of the filter at `filter` for an event committed to one of its
+  /// schedulers, and whatever it asks for.
+  pub fn on_scheduled(&mut self, filter: usize, event_id: u64) -> Vec<ChainOutput> {
+    let mut out = Vec::new();
+    if self.reset || self.state.completed || filter >= self.filters.len() {
+      return out;
+    }
+    self.filters[filter].on_scheduled(
+      &mut StreamCallbacks {
+        state: &mut self.state,
+        index: filter,
+      },
+      event_id,
+    );
+    self.settle(Flow::Continue, &mut out);
     out
   }
 
@@ -771,6 +790,12 @@ impl FilterCallbacks for StreamCallbacks<'_> {
   fn set_buffer_limit(&mut self, limit: u64) {
     self.state.buffer_limit = limit;
   }
+
+  fn new_scheduler(&mut self) -> Option<FilterScheduler> {
+    let events = self.state.events.clone();
+    (events.strong_count() > 0)
+      .then(|| FilterScheduler::new(events, self.state.stream_id, self.index))
+  }
 }
 
 /// The response headers of a local reply, as `Http::Utility::prepareLocalReply` builds them.
@@ -987,6 +1012,13 @@ mod tests {
         .unwrap_or(LocalReplyStatus::Continue)
     }
 
+    fn on_scheduled(&mut self, cb: &mut dyn FilterCallbacks, event_id: u64) {
+      self.record(format!("scheduled({event_id})"));
+      if let Some(hook) = &self.script.hook {
+        hook(cb, "scheduled", false);
+      }
+    }
+
     fn on_stream_complete(&mut self, _cb: &mut dyn FilterCallbacks) {
       self.record("complete".to_string());
     }
@@ -1061,6 +1093,55 @@ mod tests {
       request_body: statuses,
       ..Default::default()
     }
+  }
+
+  #[test]
+  fn a_scheduled_filter_continues_or_replies_until_the_stream_completes() {
+    let (mut c, log) = chain(vec![
+      Script {
+        request_headers: vec![HeadersStatus::StopIteration],
+        hook: hook(|cb, name, _| {
+          if name == "scheduled" {
+            assert!(cb.new_scheduler().is_none());
+            cb.continue_decoding();
+          }
+        }),
+        ..Default::default()
+      },
+      Script::default(),
+    ]);
+    assert_eq!(c.decode_headers(true), vec![]);
+    take(&log);
+    assert_eq!(
+      c.on_scheduled(0, 4),
+      vec![ChainOutput::RequestHeaders { end_stream: true }]
+    );
+    assert_eq!(take(&log), ["a:scheduled(4)", "b:req_headers(true)"]);
+    assert_eq!(c.on_scheduled(9, 1), vec![]);
+    c.complete();
+    take(&log);
+    assert_eq!(c.on_scheduled(0, 5), vec![]);
+    assert_eq!(take(&log), Vec::<String>::new());
+
+    let (mut c, log) = chain(vec![Script {
+      request_headers: vec![HeadersStatus::StopIteration],
+      reply_on_request_headers: None,
+      hook: hook(|cb, name, _| {
+        if name == "scheduled" {
+          cb.send_local_reply(LocalReply {
+            status: 503,
+            ..Default::default()
+          });
+        }
+      }),
+      ..Default::default()
+    }]);
+    c.decode_headers(true);
+    assert_eq!(
+      c.on_scheduled(0, 1),
+      vec![ChainOutput::ResponseHeaders { end_stream: true }]
+    );
+    assert!(take(&log).contains(&"a:local_reply(503,,false)".to_string()));
   }
 
   #[test]

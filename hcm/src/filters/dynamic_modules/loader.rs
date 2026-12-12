@@ -134,6 +134,7 @@ pub type FilterNewFn = unsafe extern "C" fn(ConfigModulePtr, FilterEnvoyPtr) -> 
 pub type StreamHookFn = unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, bool) -> u32;
 pub type TrailersHookFn = unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr) -> u32;
 pub type StreamCompleteFn = unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr);
+pub type ScheduledFn = unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, u64);
 pub type FilterDestroyFn = unsafe extern "C" fn(FilterModulePtr);
 pub type LocalReplyFn =
   unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, u32, EnvoyBuffer, bool) -> u32;
@@ -151,6 +152,7 @@ pub struct HttpFilterHooks {
   pub response_body: StreamHookFn,
   pub response_trailers: TrailersHookFn,
   pub stream_complete: StreamCompleteFn,
+  pub scheduled: ScheduledFn,
   pub filter_destroy: FilterDestroyFn,
   pub local_reply: Option<LocalReplyFn>,
 }
@@ -180,6 +182,7 @@ impl HttpFilterHooks {
       response_body: required!("http_filter_response_body", StreamHookFn),
       response_trailers: required!("http_filter_response_trailers", TrailersHookFn),
       stream_complete: required!("http_filter_stream_complete", StreamCompleteFn),
+      scheduled: required!("http_filter_scheduled", ScheduledFn),
       filter_destroy: required!("http_filter_destroy", FilterDestroyFn),
       local_reply: lookup("envoy_dynamic_module_v2_on_http_filter_local_reply")
         .map(|p| unsafe { std::mem::transmute::<*mut c_void, LocalReplyFn>(p) }),
@@ -217,6 +220,15 @@ mod tests {
     assert_eq!(
       err,
       "missing envoy_dynamic_module_v2_on_http_filter_stream_complete"
+    );
+    let err = HttpFilterHooks::resolve_with(|name| {
+      (name != "envoy_dynamic_module_v2_on_http_filter_scheduled").then_some(p)
+    })
+    .err()
+    .unwrap();
+    assert_eq!(
+      err,
+      "missing envoy_dynamic_module_v2_on_http_filter_scheduled"
     );
   }
 

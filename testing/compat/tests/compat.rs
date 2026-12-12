@@ -682,6 +682,33 @@ fn body_cases() -> Vec<Case> {
   ]
 }
 
+fn async_cases() -> Vec<Case> {
+  vec![
+    (
+      "module_continues_from_another_thread",
+      vec![req("/", "Host: example.com\r\nx-async: continue\r\n")],
+    ),
+    (
+      "module_replies_from_another_thread",
+      vec![req("/", "Host: example.com\r\nx-async: reply\r\n")],
+    ),
+    (
+      "module_continues_a_request_with_a_body_from_another_thread",
+      vec![Step::new(
+        b"POST /echo HTTP/1.1\r\nHost: example.com\r\nx-async: continue\r\nContent-Length: \
+          5\r\n\r\nhello",
+      )],
+    ),
+    (
+      "keep_alive_after_an_async_reply",
+      vec![
+        req("/", "Host: example.com\r\nx-async: reply\r\n"),
+        req("/", "Host: example.com\r\n"),
+      ],
+    ),
+  ]
+}
+
 fn buffer_limit_cases() -> Vec<Case> {
   let ms = Duration::from_millis;
   let buffered = |limit: u32| {
@@ -776,6 +803,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   let mut cases = routing_cases();
   cases.extend(body_cases());
   cases.extend(buffer_limit_cases());
+  cases.extend(async_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());
   cases.extend(grpc_cases());

@@ -6,7 +6,14 @@
 //! linked into Envoy, or it is loaded with `load_globally: true` (see `check_callbacks_visible`).
 
 use super::FilterSlot;
-use crate::filter::{BodyKind, Direction, FilterCallbacks, HeaderKind, LocalReply};
+use crate::filter::{
+  BodyKind,
+  Direction,
+  FilterCallbacks,
+  FilterScheduler,
+  HeaderKind,
+  LocalReply,
+};
 use envoy_proxy_dynamic_modules_rust_sdk::abi;
 use std::ffi::c_void;
 use std::os::raw::c_char;
@@ -388,6 +395,43 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_buffer_limit(
 /// # Safety
 /// Called by a module with a valid `filter_envoy_ptr`.
 #[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_scheduler_new(
+  filter_envoy_ptr: *mut c_void,
+) -> *mut c_void {
+  with_callbacks(filter_envoy_ptr, None, |cb| cb.new_scheduler())
+    .map_or(std::ptr::null_mut(), |s| {
+      Box::into_raw(Box::new(s)) as *mut c_void
+    })
+}
+
+/// # Safety
+/// Called by a module, from any thread, with a scheduler from
+/// [`envoy_dynamic_module_v2_callback_http_filter_scheduler_new`] that it has not deleted.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_scheduler_commit(
+  scheduler: *mut c_void,
+  event_id: u64,
+) {
+  if let Some(s) = (scheduler as *const FilterScheduler).as_ref() {
+    s.commit(event_id);
+  }
+}
+
+/// # Safety
+/// Called by a module once with a scheduler from
+/// [`envoy_dynamic_module_v2_callback_http_filter_scheduler_new`].
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_scheduler_delete(
+  scheduler: *mut c_void,
+) {
+  if !scheduler.is_null() {
+    drop(Box::from_raw(scheduler as *mut FilterScheduler));
+  }
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_continue_decoding(
   filter_envoy_ptr: *mut c_void,
 ) {
@@ -536,6 +580,14 @@ mod tests {
 
     fn set_buffer_limit(&mut self, limit: u64) {
       self.state.buffer_limit = limit;
+    }
+
+    fn new_scheduler(&mut self) -> Option<FilterScheduler> {
+      Some(FilterScheduler::new(
+        self.state.events.clone(),
+        self.state.stream_id,
+        0,
+      ))
     }
 
     fn send_local_reply(&mut self, reply: LocalReply) {
@@ -720,6 +772,32 @@ mod tests {
         0,
         std::ptr::null_mut()
       ));
+    }
+  }
+
+  #[test]
+  fn a_scheduler_commits_events_for_its_filter() {
+    let events = std::sync::Arc::new(crate::scheduler::FilterEvents::default());
+    let mut f = Fixture::new();
+    f.cb.state.events = std::sync::Arc::downgrade(&events);
+    f.cb.state.stream_id = 5;
+    let scheduler = f.hook(|obj| unsafe {
+      envoy_dynamic_module_v2_callback_http_filter_scheduler_new(obj) as usize
+    });
+    assert_ne!(scheduler, 0);
+    std::thread::spawn(move || unsafe {
+      let s = scheduler as *mut c_void;
+      envoy_dynamic_module_v2_callback_http_filter_scheduler_commit(s, 9);
+      envoy_dynamic_module_v2_callback_http_filter_scheduler_delete(s);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(events.take(), [(5, 0, 9)]);
+    let obj = f.obj();
+    unsafe {
+      assert!(envoy_dynamic_module_v2_callback_http_filter_scheduler_new(obj).is_null());
+      envoy_dynamic_module_v2_callback_http_filter_scheduler_commit(std::ptr::null_mut(), 1);
+      envoy_dynamic_module_v2_callback_http_filter_scheduler_delete(std::ptr::null_mut());
     }
   }
 

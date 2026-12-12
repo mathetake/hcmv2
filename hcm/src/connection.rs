@@ -29,7 +29,9 @@ use crate::router::{
   StreamDuration,
   Timeouts,
 };
+use crate::scheduler::FilterEvents;
 use crate::stream::{LocalReplyRequest, StreamState};
+use crate::timers::Wake;
 use std::sync::Arc;
 
 /// Time and identifiers, injectable for tests.
@@ -231,6 +233,7 @@ pub struct Connection {
   closing: bool,
   downstream: DownstreamConnection,
   buffer_limit: u32,
+  events: Arc<FilterEvents>,
   /// The armed timers and their tokens.
   timers: Vec<(Timer, u64)>,
   next_timer_token: u64,
@@ -288,6 +291,7 @@ impl Connection {
       closing: false,
       downstream: DownstreamConnection::default(),
       buffer_limit: DEFAULT_BUFFER_LIMIT,
+      events: Arc::default(),
       timers: Vec::new(),
       next_timer_token: 0,
       deadlines: Vec::new(),
@@ -318,6 +322,28 @@ impl Connection {
   }
 
   /// The downstream connection's addresses and TLS state, which request headers depend on.
+  /// What wakes the worker thread when a filter scheduler commits an event: `wake(FILTER_EVENTS)`,
+  /// upon which [`Connection::on_filter_events`] runs them.
+  pub fn set_waker(&mut self, waker: Arc<dyn Wake>) {
+    self.events.set_waker(waker);
+  }
+
+  /// Runs the filter events committed since the last call.
+  pub fn on_filter_events(&mut self) -> Vec<Action> {
+    for (stream, filter, event_id) in self.events.take() {
+      if self.closed {
+        break;
+      }
+      if let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) {
+        let out = s.chain.on_scheduled(filter, event_id);
+        self.apply(out);
+        self.maybe_finish();
+      }
+    }
+    self.pump();
+    self.take_actions()
+  }
+
   /// The connection's buffer limit, which each stream's filters start with; 0 for none.
   pub fn set_buffer_limit(&mut self, limit: u32) {
     self.buffer_limit = limit;
@@ -693,6 +719,8 @@ impl Connection {
     let state = StreamState {
       request_headers,
       buffer_limit: u64::from(self.buffer_limit),
+      events: Arc::downgrade(&self.events),
+      stream_id: id,
       ..Default::default()
     };
     let is_grpc = state
@@ -1751,6 +1779,27 @@ mod tests {
     Deny,
     /// Buffers whole bodies, as Envoy's buffer filter does.
     Buffer,
+    /// Stops the request headers and keeps a scheduler in `SCHEDULERS`; event 1 continues the
+    /// request and event 2 replies with a 429.
+    Async,
+  }
+
+  thread_local! {
+    static SCHEDULERS: std::cell::RefCell<Vec<crate::filter::FilterScheduler>> =
+      const { std::cell::RefCell::new(Vec::new()) };
+  }
+
+  fn take_scheduler() -> crate::filter::FilterScheduler {
+    SCHEDULERS.with(|s| s.borrow_mut().remove(0))
+  }
+
+  #[derive(Default)]
+  struct Wakes(Mutex<Vec<u64>>);
+
+  impl Wake for Wakes {
+    fn wake(&self, event_id: u64) {
+      self.0.lock().unwrap().push(event_id);
+    }
   }
 
   struct TestFilter {
@@ -1785,9 +1834,27 @@ mod tests {
           return HeadersStatus::StopIteration;
         },
         Behavior::Buffer if !end_stream => return HeadersStatus::StopIteration,
+        Behavior::Async => {
+          SCHEDULERS.with(|s| s.borrow_mut().push(cb.new_scheduler().unwrap()));
+          return HeadersStatus::StopIteration;
+        },
         _ => {},
       }
       HeadersStatus::Continue
+    }
+
+    fn on_scheduled(&mut self, cb: &mut dyn FilterCallbacks, event_id: u64) {
+      self.log(&format!("scheduled({event_id})"));
+      match event_id {
+        1 => cb.continue_decoding(),
+        2 => cb.send_local_reply(LocalReply {
+          status: 429,
+          body: b"later".to_vec(),
+          details: "test".to_string(),
+          ..Default::default()
+        }),
+        _ => {},
+      }
     }
 
     fn on_request_body(&mut self, _cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
@@ -3188,6 +3255,64 @@ mod tests {
       text(&c.on_upstream_data(1, UNAVAILABLE, false)),
       vec!["RELEASE1"]
     );
+  }
+
+  #[test]
+  fn a_filter_continues_a_request_from_another_thread() {
+    let (mut c, log) = connection(Behavior::Async);
+    let wakes = Arc::new(Wakes::default());
+    c.set_waker(wakes.clone());
+    let a = c.on_downstream_data(GET, false);
+    assert!(
+      !a.iter()
+        .any(|a| matches!(a, Action::UpstreamConnect { .. })),
+      "{a:?}"
+    );
+    let scheduler = take_scheduler();
+    std::thread::spawn(move || scheduler.commit(1))
+      .join()
+      .unwrap();
+    assert_eq!(*wakes.0.lock().unwrap(), [crate::scheduler::FILTER_EVENTS]);
+    let a = c.on_filter_events();
+    assert!(
+      a.iter()
+        .any(|a| matches!(a, Action::UpstreamConnect { .. })),
+      "{a:?}"
+    );
+    assert!(log.lock().unwrap().contains(&"scheduled(1)".to_string()));
+    assert_eq!(c.on_filter_events(), vec![]);
+  }
+
+  #[test]
+  fn a_filter_replies_from_another_thread_and_later_events_are_dropped() {
+    let (mut c, log) = connection(Behavior::Async);
+    c.on_downstream_data(GET, false);
+    let first = take_scheduler();
+    first.commit(2);
+    let t = text(&c.on_filter_events());
+    assert!(
+      t[0].starts_with("DOWN:HTTP/1.1 429 Too Many Requests\r\n"),
+      "{t:?}"
+    );
+    c.on_downstream_data(GET, false);
+    let second = take_scheduler();
+    first.commit(1);
+    assert_eq!(c.on_filter_events(), vec![]);
+    second.commit(1);
+    let a = c.on_filter_events();
+    assert!(
+      a.iter()
+        .any(|a| matches!(a, Action::UpstreamConnect { .. })),
+      "{a:?}"
+    );
+    let scheduled: Vec<_> = log
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|l| l.starts_with("scheduled"))
+      .cloned()
+      .collect();
+    assert_eq!(scheduled, ["scheduled(2)", "scheduled(1)"]);
   }
 
   #[test]

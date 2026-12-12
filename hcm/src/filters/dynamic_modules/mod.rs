@@ -336,6 +336,12 @@ impl HttpFilter for ModuleFilter {
     }))
   }
 
+  fn on_scheduled(&mut self, cb: &mut dyn FilterCallbacks, event_id: u64) {
+    if !self.init_failed() {
+      self.call(cb, |h, e, m| unsafe { (h.scheduled)(e, m, event_id) });
+    }
+  }
+
   fn on_stream_complete(&mut self, cb: &mut dyn FilterCallbacks) {
     if !self.init_failed() {
       self.call(cb, |h, e, m| unsafe { (h.stream_complete)(e, m) });
