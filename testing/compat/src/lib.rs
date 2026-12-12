@@ -38,7 +38,11 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 ///   with `x-upstream-retry`, `grpc-first` 200 with `grpc-status: 14`, `1xx-first` 100 then 503,
 ///   `wait1-first` and `wait0-first` 503 with `retry-after: 1` and `0`, and `waitat-first` 503 with
 ///   `x-reset-at` two seconds from now. `always-503` always gets 503 with a body. Other attempts
-///   get the default response, or switch protocols if the request asks to upgrade.
+///   get the default response, or switch protocols if the request asks to upgrade. Under
+///   `/r/hedge/`, the first attempt and the later ones answer at different times: `first-wins` with
+///   the first after 400ms and the later after a second, `first-fails` likewise but with 503 first,
+///   `all-fail` 503 after 400ms and 600ms, `retry-fails` the first after 600ms and the later with
+///   503 at once, and otherwise the first after a second and the later at once.
 /// - `/ir/...`: a redirect with `x-copy: copied` and a body, depending on what the path contains:
 ///   `relative` 302 to `/target`, `see-other` 303 and `permanent` 301 to the target, `https` 302 to
 ///   the target over https, `loop` 302 to itself, `noroute` 302 to a host without a route for it,
@@ -71,6 +75,42 @@ impl Backend {
 
   pub fn take_requests(&self) -> Vec<Vec<u8>> {
     std::mem::take(&mut *self.requests.lock().unwrap())
+  }
+}
+
+/// The responses of `/r/hedge/...`, for requests whose first try times out after 200ms.
+fn hedge_response(behavior: &str, first_attempt: bool) -> &'static [u8] {
+  let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+  const FIRST: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nfirst";
+  const LATER: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nlater";
+  const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n";
+  match (behavior, first_attempt) {
+    ("first-wins", true) => {
+      wait(400);
+      FIRST
+    },
+    ("first-wins" | "first-fails", false) => {
+      wait(1000);
+      LATER
+    },
+    ("first-fails" | "all-fail", true) => {
+      wait(400);
+      UNAVAILABLE
+    },
+    ("all-fail", false) => {
+      wait(600);
+      UNAVAILABLE
+    },
+    ("retry-fails", true) => {
+      wait(600);
+      FIRST
+    },
+    ("retry-fails", false) => UNAVAILABLE,
+    (_, true) => {
+      wait(1000);
+      FIRST
+    },
+    (_, false) => LATER,
   }
 }
 
@@ -136,6 +176,8 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       let reset_at;
       let response: &[u8] = if has("always-503") {
         b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 11\r\n\r\nunavailable"
+      } else if let Some(behavior) = retry_path.strip_prefix("hedge/") {
+        hedge_response(behavior, first_attempt)
       } else if let Some(upgrade) = upgrade.as_deref().filter(|_| !first_attempt) {
         return serve_upgrade(conn, buf, "/ws", upgrade, key.as_deref(), log);
       } else if !first_attempt {
@@ -723,6 +765,12 @@ const ROUTE_CONFIG: &str = r#"route_config:
     include_is_timeout_retry_header: true
     retry_policy: {retry_on: reset}
     routes:
+    - match: {prefix: "/r/hedge/"}
+      route:
+        cluster: backend
+        timeout: 3s
+        retry_policy: {retry_on: 5xx, per_try_timeout: 0.2s}
+        hedge_policy: {hedge_on_per_try_timeout: true}
     - match: {prefix: "/r/policy/"}
       route:
         cluster: backend

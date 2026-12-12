@@ -487,6 +487,16 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       "retry_per_try_idle_timeout",
       vec![req("/r/per-try-idle/slow-first", retries)],
     ),
+    (
+      "hedged_retries",
+      vec![
+        req("/r/hedge/retry-wins", retries),
+        req("/r/hedge/first-wins", retries),
+        req("/r/hedge/first-fails", retries),
+        req("/r/hedge/retry-fails", retries),
+        req("/r/hedge/all-fail", retries),
+      ],
+    ),
     ("retry_4xx", vec![req("/r/4xx/conflict-first", retries)]),
     (
       "retry_status_codes",

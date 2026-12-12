@@ -13,7 +13,7 @@ and sends requests upstream over connections it takes from, and returns to, the 
 connection pool, through the network filter upstream ABI. It routes with an inline `route_config` as
 Envoy's router does: virtual hosts with their match trees and virtual clusters, route matches including URI templates, redirects, direct responses, weighted clusters,
 header changes with Envoy's substitution formats, host and path rewrites, the route and per-try timeouts with their headers, and
-retries with their backoff, request body buffer and headers, internal redirects, request
+retries with their backoff, request body buffer and headers, hedged retries, internal redirects, request
 mirroring, and HTTP/1.1 upgrades such as WebSocket where `upgrade_configs` allow them. It also normalizes paths, adjusts
 request and response headers (`x-forwarded-for`, `x-request-id`, `via`, internal headers and so on),
 enforces the stream, request and connection timeouts, draining idle connections, and answers gRPC

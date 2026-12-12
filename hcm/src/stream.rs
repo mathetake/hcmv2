@@ -61,7 +61,42 @@ pub struct Info {
   pub filter_state: FilterState,
 }
 
+/// What the stream's info says of a try's upstream, kept aside while another try is the router's
+/// current one.
+#[derive(Clone, Default)]
+pub struct UpstreamTry {
+  host: Option<Arc<UpstreamHost>>,
+  ready: bool,
+  local: Option<SocketAddr>,
+  timing: Timing,
+  transport_failure_reason: Option<String>,
+}
+
 impl Info {
+  /// What the info says of the current try's upstream.
+  pub fn upstream_try(&self) -> UpstreamTry {
+    UpstreamTry {
+      host: self.upstream_host.clone(),
+      ready: self.upstream_ready,
+      local: self.upstream_local,
+      timing: self.timing,
+      transport_failure_reason: self.upstream_transport_failure_reason.clone(),
+    }
+  }
+
+  /// Trades what the info says of the current try's upstream with `other`.
+  pub fn swap_upstream_try(&mut self, other: &mut UpstreamTry) {
+    use std::mem::swap;
+    swap(&mut self.upstream_host, &mut other.host);
+    swap(&mut self.upstream_ready, &mut other.ready);
+    swap(&mut self.upstream_local, &mut other.local);
+    self.timing.swap_upstream(&mut other.timing);
+    swap(
+      &mut self.upstream_transport_failure_reason,
+      &mut other.transport_failure_reason,
+    );
+  }
+
   /// What routes match of the stream besides its request headers.
   pub fn stream_match(&self) -> StreamMatch<'_> {
     StreamMatch {

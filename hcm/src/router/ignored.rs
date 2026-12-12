@@ -70,7 +70,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
           "retry_policy_typed_config",
           set(&vh.retry_policy_typed_config),
         ),
-        ("hedge_policy", set(&vh.hedge_policy)),
         ("route_specifiers", set(&vh.route_specifiers)),
       ],
     );
@@ -108,7 +107,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
                 .iter()
                 .any(|u| u.upgrade_type == "CONNECT"),
             ),
-            ("hedge_policy", set(&a.hedge_policy)),
           ],
         );
         note("route.route.retry_policy", &retry_fields(&a.retry_policy));
@@ -186,6 +184,7 @@ mod tests {
         }),
         with(|vh: &mut VirtualHost| {
           vh.hedge_policy = Some(HedgePolicy::default());
+          vh.cors = Some(Default::default());
         }),
       ];
       rc.route_specifiers = vec![Default::default()];
@@ -202,7 +201,7 @@ mod tests {
         "route.stat_prefix",
         "route.route.weighted_clusters.runtime_key_prefix",
         "route.route.retry_policy.retry_host_predicate (omit_host_metadata)",
-        "virtual_host.hedge_policy",
+        "virtual_host.cors",
       ]
     );
     assert!(ignored_fields(&RouteConfiguration::default()).is_empty());

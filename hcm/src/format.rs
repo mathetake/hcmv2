@@ -118,6 +118,27 @@ pub struct Timing {
 }
 
 impl Timing {
+  /// Trades the upstream timings with `other`'s.
+  pub fn swap_upstream(&mut self, other: &mut Timing) {
+    use std::mem::swap;
+    swap(
+      &mut self.upstream_connect_start,
+      &mut other.upstream_connect_start,
+    );
+    swap(
+      &mut self.upstream_connect_complete,
+      &mut other.upstream_connect_complete,
+    );
+    swap(&mut self.first_upstream_tx, &mut other.first_upstream_tx);
+    swap(&mut self.last_upstream_tx, &mut other.last_upstream_tx);
+    swap(&mut self.first_upstream_rx, &mut other.first_upstream_rx);
+    swap(
+      &mut self.first_upstream_rx_body,
+      &mut other.first_upstream_rx_body,
+    );
+    swap(&mut self.last_upstream_rx, &mut other.last_upstream_rx);
+  }
+
   /// A new try has upstream timings of its own.
   pub fn reset_upstream(&mut self) {
     self.upstream_connect_start = None;

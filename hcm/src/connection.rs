@@ -39,7 +39,7 @@ use crate::router::{
   Timeouts,
 };
 use crate::scheduler::FilterEvents;
-use crate::stream::{Info, LocalReplyRequest, StreamState};
+use crate::stream::{Info, LocalReplyRequest, StreamState, UpstreamTry};
 use crate::timers::Wake;
 use crate::upgrade::{self, UpgradeConfig};
 use std::net::SocketAddr;
@@ -212,10 +212,11 @@ pub enum Action {
 enum Timer {
   /// The router's route timeout, `response_timeout_`.
   Route,
-  /// The router's per-try timeout.
-  PerTry,
-  /// The router's per-try idle timeout, which each read from the upstream restarts.
-  PerTryIdle,
+  /// The per-try timeout of the try on the upstream connection.
+  PerTry(UpstreamId),
+  /// The per-try idle timeout of the try on the upstream connection, which each read from it
+  /// restarts.
+  PerTryIdle(UpstreamId),
   /// The backoff before a retry.
   Retry,
   /// The HCM's stream idle timeout, `stream_idle_timer_`.
@@ -234,13 +235,23 @@ enum Timer {
   Drain,
   /// The route timeout of a mirror request.
   Shadow(UpstreamId),
-  /// The upstream request's `max_stream_duration_timer_`, from its connection on.
-  UpstreamDuration,
+  /// The `max_stream_duration_timer_` of the try on the upstream connection, from its connection
+  /// on.
+  UpstreamDuration(UpstreamId),
 }
 
 /// Timers whose deadline moves with activity. Moving the deadline later leaves the armed timer
 /// alone; when it fires early it is armed again for the rest.
 const MOVING: [Timer; 2] = [Timer::StreamIdle, Timer::ConnectionIdle];
+
+/// What the router does with a try's response headers, as `shouldRetryHeaders` decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadersRetry {
+  No,
+  Retried,
+  /// The response would be retried, but the try was retried already or no retries are left.
+  CouldNot,
+}
 
 /// Why an upstream connection could not be had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +276,26 @@ enum Upstream {
   Ready {
     id: UpstreamId,
   },
+}
+
+impl Upstream {
+  fn id(&self) -> Option<UpstreamId> {
+    match self {
+      Upstream::None => None,
+      Upstream::Connecting { id, .. } | Upstream::Ready { id } => Some(*id),
+    }
+  }
+}
+
+/// A try the router keeps after its per-try timeout while it retries, as it does when it hedges:
+/// the first good response of any try is the one forwarded. While a kept try's event is handled,
+/// the try takes the current try's place, which is `parked` here meanwhile.
+struct Hedge {
+  upstream: Upstream,
+  client: Http1Client,
+  info: UpstreamTry,
+  upstream_try: Option<UpstreamId>,
+  parked: bool,
 }
 
 struct ActiveStream {
@@ -372,6 +403,10 @@ pub struct Connection {
   redirects: RedirectState,
   /// The mirror requests in flight, which can outlive the stream they mirror.
   shadows: Vec<shadow::Shadow>,
+  /// The tries kept after their per-try timeouts, which await their responses.
+  hedges: Vec<Hedge>,
+  /// The kept try whose event is being handled in the current try's place.
+  focused: Option<UpstreamId>,
 }
 
 /// `setFromForRecreateStream`: the start, the downstream timings and the bytes received.
@@ -432,6 +467,8 @@ impl Connection {
       go_away_sent: false,
       redirects: RedirectState::default(),
       shadows: Vec::new(),
+      hedges: Vec::new(),
+      focused: None,
     }
   }
 
@@ -596,7 +633,7 @@ impl Connection {
         .filter(|s| !s.upstream_response_done)
         .map_or(0, |s| s.timeouts.upstream_stream_duration_ms);
       if duration_ms > 0 {
-        self.arm(Timer::UpstreamDuration, duration_ms);
+        self.arm(Timer::UpstreamDuration(id), duration_ms);
       }
       if self.stream.as_ref().is_some_and(|s| s.request_sent) {
         self.start_per_try_timer();
@@ -682,8 +719,10 @@ impl Connection {
       UpstreamFailure::RemoteConnectionFailure => Some(ResetReason::RemoteConnectionFailure),
       UpstreamFailure::Timeout => Some(ResetReason::ConnectionTimeout),
     };
-    if reason.is_some_and(|r| self.retry_on_reset(r, false)) {
-      return;
+    if let Some(reason) = reason {
+      if self.retry_on_reset(reason, false) || self.others_pending() {
+        return;
+      }
     }
     self.stop_router_timers();
     if let Some(stream) = self.stream.as_mut() {
@@ -738,11 +777,15 @@ impl Connection {
   pub fn on_upstream_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) -> Vec<Action> {
     if self.is_shadow(id) {
       self.on_shadow_data(id, data, end_stream);
-    } else if !self.closed
-      && matches!(self.upstream, Upstream::Ready { id: current } if current == id)
-    {
-      self.client.dispatch(data, end_stream);
-      self.read_upstream();
+    } else if !self.closed {
+      let focused = self.focus(id);
+      if matches!(self.upstream, Upstream::Ready { id: current } if current == id) {
+        self.client.dispatch(data, end_stream);
+        self.read_upstream();
+      }
+      if focused {
+        self.unfocus();
+      }
     }
     self.take_actions()
   }
@@ -751,14 +794,19 @@ impl Connection {
   pub fn on_upstream_close(&mut self, id: UpstreamId) -> Vec<Action> {
     if self.is_shadow(id) {
       self.on_shadow_gone(id, true);
-    } else if !self.closed
-      && matches!(self.upstream, Upstream::Ready { id: current } if current == id)
-    {
-      self.upstream = Upstream::None;
-      self.client.dispatch(&[], true);
-      self.read_upstream();
-      if matches!(self.upstream, Upstream::None) {
-        self.client = Http1Client::default();
+    } else if !self.closed {
+      let focused = self.focus(id);
+      if matches!(self.upstream, Upstream::Ready { id: current } if current == id) {
+        self.upstream = Upstream::None;
+        self.disarm(Timer::UpstreamDuration(id));
+        self.client.dispatch(&[], true);
+        self.read_upstream();
+        if matches!(self.upstream, Upstream::None) {
+          self.client = Http1Client::default();
+        }
+      }
+      if focused {
+        self.unfocus();
       }
     }
     self.take_actions()
@@ -821,18 +869,23 @@ impl Connection {
         ClientEvent::Headers {
           headers,
           end_stream,
-        } if self.retry_on_headers(headers, *end_stream) => break,
-        ClientEvent::Headers {
-          headers,
-          end_stream,
-        } if !handshake_failed && self.internal_redirect(headers, *end_stream) => break,
+        } => {
+          let retry = self.retry_on_headers(headers, *end_stream);
+          if retry == HeadersRetry::Retried
+            || (!handshake_failed && self.internal_redirect(headers, *end_stream))
+            || (retry == HeadersRetry::CouldNot && self.drop_try_for_others())
+          {
+            break;
+          }
+          self.reset_other_tries();
+        },
         ClientEvent::Error(e) if !self.response_started() => {
           let reason = if *e == CodecError::PrematureClose {
             ResetReason::ConnectionTermination
           } else {
             ResetReason::ProtocolError
           };
-          if self.retry_on_reset(reason, false) {
+          if self.retry_on_reset(reason, false) || self.drop_try_for_others() {
             break;
           }
         },
@@ -1005,6 +1058,7 @@ impl Connection {
     }
     self.stop_all_timers();
     self.finish_upstream(false);
+    self.close_hedges();
     self.close_shadows();
     self.take_actions()
   }
@@ -1118,7 +1172,9 @@ impl Connection {
   /// Lets go of the upstream connection after a stream: returns it to the pool if it can carry
   /// another request, closes it otherwise.
   fn finish_upstream(&mut self, reusable: bool) {
-    self.disarm(Timer::UpstreamDuration);
+    if let Some(id) = self.upstream.id() {
+      self.disarm(Timer::UpstreamDuration(id));
+    }
     match std::mem::replace(&mut self.upstream, Upstream::None) {
       Upstream::None => {},
       Upstream::Connecting { id, .. } => self.actions.push(Action::UpstreamClose(id)),
@@ -1148,6 +1204,7 @@ impl Connection {
     }
     self.stop_all_timers();
     self.finish_upstream(false);
+    self.close_hedges();
     self.cancel_streaming_shadows();
   }
 
@@ -1414,6 +1471,10 @@ impl Connection {
       return;
     }
     stream.retry = None;
+    self.reset_other_tries();
+    let Some(stream) = self.stream.as_mut() else {
+      return;
+    };
     if !self.shared.settings.proxy_100_continue {
       return;
     }
@@ -1783,26 +1844,42 @@ impl Connection {
       return;
     }
     let (per_try_ms, idle_ms) = (s.timeouts.per_try_ms, s.timeouts.per_try_idle_ms);
-    if per_try_ms > 0 && !self.is_armed(Timer::PerTry) {
-      self.arm(Timer::PerTry, per_try_ms);
+    let Some(id) = self.upstream.id() else {
+      return;
+    };
+    if per_try_ms > 0 && !self.is_armed(Timer::PerTry(id)) {
+      self.arm(Timer::PerTry(id), per_try_ms);
     }
-    if idle_ms > 0 && !self.is_armed(Timer::PerTryIdle) {
-      self.arm(Timer::PerTryIdle, idle_ms);
+    if idle_ms > 0 && !self.is_armed(Timer::PerTryIdle(id)) {
+      self.arm(Timer::PerTryIdle(id), idle_ms);
     }
   }
 
   /// `resetPerTryIdleTimer`, for a read from the upstream that does not end the response.
   fn restart_per_try_idle_timer(&mut self) {
-    if let Some(s) = self.stream.as_ref() {
-      if self.is_armed(Timer::PerTryIdle) {
-        self.arm(Timer::PerTryIdle, s.timeouts.per_try_idle_ms);
-      }
+    let (Some(s), Some(id)) = (self.stream.as_ref(), self.upstream.id()) else {
+      return;
+    };
+    if self.is_armed(Timer::PerTryIdle(id)) {
+      self.arm(Timer::PerTryIdle(id), s.timeouts.per_try_idle_ms);
     }
   }
 
+  /// Only the current try has per-try timers: a kept try's ended with its per-try timeout.
   fn disarm_per_try_timers(&mut self) {
-    self.disarm(Timer::PerTry);
-    self.disarm(Timer::PerTryIdle);
+    let (timers, others) = std::mem::take(&mut self.timers)
+      .into_iter()
+      .partition(|(t, _)| matches!(t, Timer::PerTry(_) | Timer::PerTryIdle(_)));
+    self.timers = others;
+    for (_, token) in timers {
+      self.actions.push(Action::CancelTimer(token));
+    }
+  }
+
+  fn disarm_try_timers(&mut self, id: UpstreamId) {
+    self.disarm(Timer::PerTry(id));
+    self.disarm(Timer::PerTryIdle(id));
+    self.disarm(Timer::UpstreamDuration(id));
   }
 
   fn stop_router_timers(&mut self) {
@@ -1837,15 +1914,16 @@ impl Connection {
       if !self.closed {
         match timer {
           Timer::Route => self.on_upstream_timeout("response_timeout"),
-          Timer::PerTry => {
+          Timer::PerTry(id) if self.upstream.id() == Some(id) => {
             // The per-try idle timer goes too, so that reads do not restart it.
-            self.disarm(Timer::PerTryIdle);
+            self.disarm(Timer::PerTryIdle(id));
             self.on_per_try_timeout("upstream_per_try_timeout");
           },
-          Timer::PerTryIdle => {
-            self.disarm(Timer::PerTry);
+          Timer::PerTryIdle(id) if self.upstream.id() == Some(id) => {
+            self.disarm(Timer::PerTry(id));
             self.on_per_try_timeout("upstream_per_try_idle_timeout");
           },
+          Timer::PerTry(_) | Timer::PerTryIdle(_) => {},
           Timer::Retry => self.do_retry(),
           Timer::StreamIdle => {
             if self.deadline_passed(timer) {
@@ -1880,7 +1958,15 @@ impl Connection {
           Timer::ConnectionDuration => self.on_connection_duration(),
           Timer::Drain => self.on_drain_timeout(),
           Timer::Shadow(id) => self.on_shadow_timeout(id),
-          Timer::UpstreamDuration => self.on_upstream_max_duration(),
+          Timer::UpstreamDuration(id) => {
+            let focused = self.focus(id);
+            if self.upstream.id() == Some(id) {
+              self.on_upstream_max_duration();
+            }
+            if focused {
+              self.unfocus();
+            }
+          },
         }
       }
     }
@@ -2064,6 +2150,7 @@ impl Connection {
     let status = if self.last_byte_received() { 504 } else { 408 };
     self.stop_router_timers();
     self.finish_upstream(false);
+    self.close_hedges();
     if self.stream.is_none() {
       self.stream = Some(self.new_stream(0, None, false, false, None));
     }
@@ -2141,11 +2228,130 @@ impl Connection {
       .as_ref()
       .is_some_and(|s| s.timeouts.hedge_on_per_try_timeout)
     {
+      self.hedge();
       return;
     }
     self.finish_upstream(false);
     if !self.retry_on_reset(ResetReason::LocalReset, true) {
       self.on_upstream_timeout(details);
+    }
+  }
+
+  /// `onSoftPerTryTimeout`: the try is kept, and a retry goes out too if the request has retries
+  /// left, whatever the policy retries on.
+  fn hedge(&mut self) {
+    let random = self.shared.env.random();
+    let Some(stream) = self.stream.as_mut() else {
+      return;
+    };
+    if stream.chain.response_started() || !matches!(self.upstream, Upstream::Ready { .. }) {
+      return;
+    }
+    let Some(retry) = stream.retry.as_mut() else {
+      return;
+    };
+    match retry.should_retry(true, random) {
+      RetryStatus::Yes { backoff_ms } => {
+        let hedge = Hedge {
+          upstream: std::mem::replace(&mut self.upstream, Upstream::None),
+          client: std::mem::take(&mut self.client),
+          info: stream.chain.state().info.upstream_try(),
+          upstream_try: stream.upstream_try,
+          parked: false,
+        };
+        self.hedges.push(hedge);
+        self.schedule_retry(backoff_ms, true);
+      },
+      RetryStatus::LimitExceeded => {
+        let info = &mut stream.chain.state_mut().info;
+        info.set_flag(ResponseFlag::UpstreamRetryLimitExceeded);
+      },
+      RetryStatus::No => {},
+    }
+  }
+
+  /// Puts the kept try on the upstream connection `id` in the current try's place, for an event of
+  /// it; [`Self::unfocus`] puts them back.
+  fn focus(&mut self, id: UpstreamId) -> bool {
+    let Some(i) = self
+      .hedges
+      .iter()
+      .position(|h| !h.parked && h.upstream.id() == Some(id))
+    else {
+      return false;
+    };
+    self.trade_with(i);
+    self.hedges[i].parked = true;
+    self.focused = Some(id);
+    true
+  }
+
+  /// After the event of the focused try: the parked try is the current one again, unless the
+  /// focused one won and the others were reset. A focused try that ended is let go of.
+  fn unfocus(&mut self) {
+    let Some(id) = self.focused.take() else {
+      return;
+    };
+    let Some(i) = self.hedges.iter().position(|h| h.parked) else {
+      return;
+    };
+    let alive = self.upstream.id() == Some(id);
+    self.trade_with(i);
+    if alive {
+      self.hedges[i].parked = false;
+    } else {
+      self.hedges.remove(i);
+    }
+  }
+
+  fn trade_with(&mut self, i: usize) {
+    let h = &mut self.hedges[i];
+    std::mem::swap(&mut self.upstream, &mut h.upstream);
+    std::mem::swap(&mut self.client, &mut h.client);
+    if let Some(s) = self.stream.as_mut() {
+      std::mem::swap(&mut s.upstream_try, &mut h.upstream_try);
+      s.chain.state_mut().info.swap_upstream_try(&mut h.info);
+    }
+  }
+
+  /// Other tries may still answer: kept ones, the current one while a kept one's event is handled,
+  /// or a retry that waits for its backoff.
+  fn others_pending(&self) -> bool {
+    self.stream.as_ref().is_some_and(|s| s.retry_pending)
+      || self
+        .hedges
+        .iter()
+        .any(|h| !matches!(h.upstream, Upstream::None))
+  }
+
+  /// Ends a try that failed while other tries may still answer, as the router does without
+  /// replying.
+  fn drop_try_for_others(&mut self) -> bool {
+    if !self.others_pending() {
+      return false;
+    }
+    self.finish_upstream(false);
+    true
+  }
+
+  /// `resetOtherUpstreams` and `completeRetry`, once a try's response starts.
+  fn reset_other_tries(&mut self) {
+    self.close_hedges();
+    let pending = self
+      .stream
+      .as_mut()
+      .is_some_and(|s| std::mem::take(&mut s.retry_pending));
+    if pending {
+      self.disarm(Timer::Retry);
+    }
+  }
+
+  fn close_hedges(&mut self) {
+    for h in std::mem::take(&mut self.hedges) {
+      if let Some(id) = h.upstream.id() {
+        self.disarm_try_timers(id);
+        self.actions.push(Action::UpstreamClose(id));
+      }
     }
   }
 
@@ -2187,6 +2393,7 @@ impl Connection {
     }
     self.stop_router_timers();
     self.finish_upstream(false);
+    self.close_hedges();
     let Some(stream) = self.stream.as_mut() else {
       return;
     };
@@ -2245,33 +2452,41 @@ impl Connection {
       .is_some_and(|s| s.chain.response_started())
   }
 
-  /// `shouldRetryHeaders`: retries instead of forwarding the response if the policy says so.
-  fn retry_on_headers(&mut self, headers: &HeaderMap, end_stream: bool) -> bool {
+  /// `shouldRetryHeaders`: retries instead of forwarding the response if the policy says so. A kept
+  /// try is not retried again, but says whether it would have been.
+  fn retry_on_headers(&mut self, headers: &HeaderMap, end_stream: bool) -> HeadersRetry {
     let random = self.shared.env.random();
     let env = &self.shared.env;
     let Some(stream) = self.stream.as_mut() else {
-      return false;
+      return HeadersRetry::No;
     };
     if stream.chain.response_started() {
-      return false;
+      return HeadersRetry::No;
     }
     let Some(retry) = stream.retry.as_mut() else {
-      return false;
+      return HeadersRetry::No;
     };
+    if self.focused.is_some() {
+      return if retry.would_retry_headers(headers) {
+        HeadersRetry::CouldNot
+      } else {
+        HeadersRetry::No
+      };
+    }
     let now_secs = || env.now_millis() / 1000;
     let backoff_ms = match retry.should_retry_headers(headers, now_secs, random) {
       RetryStatus::Yes { backoff_ms } => backoff_ms,
       RetryStatus::LimitExceeded => {
         let info = &mut stream.chain.state_mut().info;
         info.set_flag(ResponseFlag::UpstreamRetryLimitExceeded);
-        return false;
+        return HeadersRetry::CouldNot;
       },
-      RetryStatus::No => return false,
+      RetryStatus::No => return HeadersRetry::No,
     };
     let reusable = end_stream && stream.request_sent && self.client.reusable();
     self.finish_upstream(reusable);
     self.schedule_retry(backoff_ms, false);
-    true
+    HeadersRetry::Retried
   }
 
   /// `setupRedirect` and `convertRequestHeadersForInternalRedirect`: follows the upstream's
@@ -2412,6 +2627,7 @@ impl Connection {
     let Some(mut old) = self.stream.take() else {
       return;
     };
+    self.close_hedges();
     self.complete(&mut old);
     let state = old.chain.state_mut();
     state.info.set_details("internal_redirect");
@@ -2458,6 +2674,9 @@ impl Connection {
     let Some(stream) = self.stream.as_mut() else {
       return false;
     };
+    if self.focused.is_some() {
+      return false;
+    }
     if stream.chain.response_started() || stream.upstream_response_done {
       return false;
     }
@@ -2627,6 +2846,7 @@ impl Connection {
     self.end_stream_timers();
     self.codec.on_stream_complete(id);
     self.finish_upstream(reusable);
+    self.close_hedges();
     if self.closing || self.last_stream || self.codec.is_closed() {
       self.close_with(self.closing || self.dispatching);
     }
@@ -5287,6 +5507,181 @@ mod tests {
       .contains(&"local_reply(504)".to_string()));
   }
 
+  fn hedged(
+    f: impl FnOnce(&mut RetryPolicyProto),
+  ) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+    let mut rc = retry_routes("5xx", |p| {
+      p.per_try_timeout = duration(100);
+      f(p);
+    });
+    rc.virtual_hosts[0].hedge_policy = Some(crate::with(
+      |p: &mut envoy_types::pb::envoy::config::route::v3::HedgePolicy| {
+        p.hedge_on_per_try_timeout = true
+      },
+    ));
+    rc
+  }
+
+  /// A request whose first try timed out, and whose hedged retry went out on connection 2.
+  fn hedging(f: impl FnOnce(&mut RetryPolicyProto)) -> Connection {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, hedged(f));
+    send(&mut c, GET, 1);
+    let a = c.on_timer(2);
+    assert_eq!(text(&a), Vec::<String>::new(), "the try is kept");
+    assert_eq!(timers(&a), [Action::SetTimer { token: 3, ms: 0 }]);
+    assert_eq!(text(&c.on_timer(3)), ["CONNECT2:backend"]);
+    let up = text(&c.on_upstream_ready(2));
+    assert!(up[0].contains("\r\nx-envoy-attempt-count: 2\r\n"), "{up:?}");
+    c
+  }
+
+  fn forwarded(actions: &[Action]) -> bool {
+    text(actions)
+      .iter()
+      .any(|t| t.starts_with("DOWN:HTTP/1.1 200 OK\r\n"))
+  }
+
+  #[test]
+  fn a_hedged_retry_that_answers_first_resets_the_kept_try() {
+    let mut c = hedging(|_| {});
+    let a = c.on_upstream_data(2, OK, false);
+    assert!(forwarded(&a), "{a:?}");
+    assert!(text(&a).contains(&"UPCLOSE1".to_string()), "{a:?}");
+    assert!(text(&a).contains(&"RELEASE2".to_string()), "{a:?}");
+    assert_eq!(c.on_upstream_data(1, OK, false), []);
+  }
+
+  #[test]
+  fn a_kept_try_that_answers_first_resets_the_retry() {
+    let mut c = hedging(|_| {});
+    let a = c.on_upstream_data(1, OK, false);
+    assert!(forwarded(&a), "{a:?}");
+    let t = text(&a);
+    assert!(t.contains(&"UPCLOSE2".to_string()), "{a:?}");
+    assert!(t.contains(&"RELEASE1".to_string()), "{a:?}");
+    assert!(
+      a.contains(&Action::CancelTimer(4)),
+      "the retry's per-try timer: {a:?}"
+    );
+    assert_eq!(c.on_upstream_data(2, OK, false), []);
+    assert_eq!(c.on_timer(4), []);
+  }
+
+  #[test]
+  fn a_kept_try_that_answers_during_the_backoff_cancels_the_retry() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, hedged(|_| {}));
+    send(&mut c, GET, 1);
+    c.on_timer(2);
+    let a = c.on_upstream_data(1, OK, false);
+    assert!(forwarded(&a), "{a:?}");
+    assert!(a.contains(&Action::CancelTimer(3)), "{a:?}");
+    assert_eq!(c.on_timer(3), []);
+  }
+
+  #[test]
+  fn a_kept_try_that_fails_while_the_retry_runs_is_dropped() {
+    let mut c = hedging(|_| {});
+    assert_eq!(
+      text(&c.on_upstream_data(1, UNAVAILABLE, false)),
+      ["UPCLOSE1"]
+    );
+    let a = c.on_upstream_data(2, OK, false);
+    assert!(forwarded(&a), "{a:?}");
+    let mut c = hedging(|_| {});
+    assert_eq!(text(&c.on_upstream_close(1)), Vec::<String>::new());
+    assert!(forwarded(&c.on_upstream_data(2, OK, false)));
+  }
+
+  #[test]
+  fn a_retry_without_retries_left_that_fails_waits_for_the_kept_try() {
+    let mut c = hedging(|_| {});
+    assert_eq!(
+      text(&c.on_upstream_data(2, UNAVAILABLE, false)),
+      ["UPCLOSE2"]
+    );
+    let a = c.on_upstream_data(1, OK, false);
+    assert!(forwarded(&a), "{a:?}");
+    assert!(
+      text(&a)[0].contains("\r\nx-envoy-attempt-count: 2\r\n"),
+      "{a:?}"
+    );
+    let mut c = hedging(|_| {});
+    assert_eq!(text(&c.on_upstream_close(2)), Vec::<String>::new());
+    assert!(forwarded(&c.on_upstream_data(1, OK, false)));
+  }
+
+  #[test]
+  fn the_last_try_to_fail_is_answered() {
+    let mut c = hedging(|_| {});
+    c.on_upstream_data(1, UNAVAILABLE, false);
+    let t = text(&c.on_upstream_data(2, UNAVAILABLE, false));
+    assert!(
+      t[0].starts_with("DOWN:HTTP/1.1 503 Service Unavailable\r\n"),
+      "{t:?}"
+    );
+    let mut c = hedging(|_| {});
+    c.on_upstream_data(2, UNAVAILABLE, false);
+    let t = text(&c.on_upstream_close(1));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 503 "), "{t:?}");
+    assert!(
+      t[0].ends_with("reset reason: connection termination"),
+      "{t:?}"
+    );
+  }
+
+  #[test]
+  fn a_retry_that_times_out_without_retries_left_is_kept_too() {
+    let mut c = hedging(|_| {});
+    assert_eq!(c.on_timer(4), []);
+    let mut c = hedging(|p| {
+      p.num_retries = Some(crate::with(
+        |n: &mut envoy_types::pb::google::protobuf::UInt32Value| n.value = 2,
+      ))
+    });
+    assert_eq!(
+      timers(&c.on_timer(4)),
+      [Action::SetTimer { token: 5, ms: 0 }]
+    );
+    assert_eq!(text(&c.on_timer(5)), ["CONNECT3:backend"]);
+    c.on_upstream_ready(3);
+    let a = c.on_upstream_data(2, OK, false);
+    assert!(forwarded(&a), "{a:?}");
+    let t = text(&a);
+    assert!(t.contains(&"UPCLOSE1".to_string()) && t.contains(&"UPCLOSE3".to_string()));
+  }
+
+  #[test]
+  fn the_route_timeout_or_a_close_resets_every_try() {
+    let mut c = hedging(|_| {});
+    let a = c.on_timer(1);
+    let t = text(&a);
+    assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+    assert!(t.contains(&"UPCLOSE2".to_string()), "{t:?}");
+    assert!(
+      t.iter().any(|t| t.starts_with("DOWN:HTTP/1.1 504 ")),
+      "{t:?}"
+    );
+    assert_eq!(c.on_upstream_data(1, OK, false), []);
+    let mut c = hedging(|_| {});
+    let t = text(&c.on_close());
+    assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+    assert!(t.contains(&"UPCLOSE2".to_string()), "{t:?}");
+  }
+
+  #[test]
+  fn without_retries_a_timed_out_try_is_only_kept() {
+    let mut rc = hedged(|_| {});
+    if let Some(envoy_types::pb::envoy::config::route::v3::route::Action::Route(a)) =
+      &mut rc.virtual_hosts[0].routes[0].action
+    {
+      a.retry_policy.as_mut().unwrap().retry_on = String::new();
+    }
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+    send(&mut c, GET, 1);
+    assert_eq!(c.on_timer(2), []);
+    assert!(forwarded(&c.on_upstream_data(1, OK, false)));
+  }
+
   #[test]
   fn closing_cancels_a_waiting_retry() {
     let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
@@ -7539,6 +7934,44 @@ mod tests {
     }
 
     #[test]
+    fn a_hedged_stream_logs_the_try_whose_response_it_forwarded() {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = config_with(None, "%UPSTREAM_HOST% %RESPONSE_FLAGS% %RESPONSE_CODE%\n");
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        access_logs: vec![Arc::new(log)],
+        ..test_settings()
+      };
+      let logged = |winner: UpstreamId| {
+        let (mut c, ..) =
+          connection_with_clock(Behavior::Pass, super::hedged(|_| {}), settings.clone());
+        c.on_downstream_data(GET, false);
+        c.on_upstream_host(1, host_id(1));
+        c.on_upstream_ready(1);
+        c.on_timer(2);
+        c.on_timer(3);
+        c.on_upstream_host(2, host_id(2));
+        c.on_upstream_ready(2);
+        c.on_upstream_data(winner, OK, false);
+        lines(&sink)
+      };
+      assert_eq!(logged(1), ["10.0.0.1:80 - 200"]);
+      assert_eq!(logged(2), ["10.0.0.2:80 - 200"]);
+      let (mut c, ..) =
+        connection_with_clock(Behavior::Pass, super::hedged(|_| {}), settings.clone());
+      c.on_downstream_data(GET, false);
+      c.on_upstream_host(1, host_id(1));
+      c.on_upstream_ready(1);
+      c.on_timer(2);
+      c.on_timer(3);
+      c.on_upstream_host(2, host_id(2));
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, UNAVAILABLE, false);
+      c.on_upstream_data(1, UNAVAILABLE, false);
+      assert_eq!(lines(&sink), ["10.0.0.1:80 URX 503"]);
+    }
+
+    #[test]
     fn a_forwarded_stream_with_its_timings() {
       let (mut c, mono, sink) = logged(route_to("backend"), None);
       c.on_downstream_data(
@@ -7829,7 +8262,7 @@ mod tests {
       let timer = c
         .timers
         .iter()
-        .find(|(t, _)| *t == Timer::PerTry)
+        .find(|(t, _)| matches!(t, Timer::PerTry(_)))
         .map(|(_, token)| *token)
         .unwrap();
       c.on_timer(timer);
