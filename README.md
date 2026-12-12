@@ -75,8 +75,9 @@ dynamic-module HTTP filter ABI (`abi.h`) with every `envoy_dynamic_module_` symb
 `envoy_dynamic_module_v2_callback_*` callbacks, which the filter defines on top of the filter API.
 So far they cover headers, bodies, per-route configurations, buffer limits, dynamic and route
 metadata, filter state, attributes, the stream's timing, custom flags, clearing the route cache, refreshing the route's cluster, the
-upstream override host, local replies, responses a filter streams itself, continuing a stopped stream, the scheduler that runs a filter
-again from another thread, and logging. Routes configure, enable and disable filters by name with `typed_per_filter_config`.
+upstream override host, the upstream hosts tried, the downstream peer, the route's cluster hosts, the worker index, local replies,
+responses a filter streams itself, stream resets, go aways, draining the connection, continuing a stopped stream, the scheduler that
+runs a filter again from another thread, and logging. Routes configure, enable and disable filters by name with `typed_per_filter_config`.
 
 Modules are found the way Envoy finds dynamic modules: `lib<name>.so` in
 `ENVOY_DYNAMIC_MODULES_SEARCH_PATH`, then the dynamic linker's search path.

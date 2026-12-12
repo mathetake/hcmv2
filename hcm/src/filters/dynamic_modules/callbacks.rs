@@ -1308,6 +1308,171 @@ unsafe fn give(
 }
 
 /// # Safety
+/// `filter_envoy_ptr` must be null or a pointer this filter gave the module.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_reset_stream(
+  filter_envoy_ptr: *mut c_void,
+  _reason: u32,
+  _details: ModuleBuffer,
+) {
+  with_callbacks(filter_envoy_ptr, (), |cb| cb.reset_stream());
+}
+
+/// # Safety
+/// `filter_envoy_ptr` must be null or a pointer this filter gave the module.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_send_go_away_and_close(
+  filter_envoy_ptr: *mut c_void,
+  graceful: bool,
+) {
+  with_callbacks(filter_envoy_ptr, (), |cb| {
+    cb.send_go_away_and_close(graceful)
+  });
+}
+
+/// # Safety
+/// `filter_envoy_ptr` must be null or a pointer this filter gave the module.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_drain_connection_upon_completion(
+  filter_envoy_ptr: *mut c_void,
+) {
+  with_callbacks(filter_envoy_ptr, (), |cb| {
+    cb.drain_connection_upon_completion()
+  });
+}
+
+/// The address of the try's host once its upstream connection is ready, which is the
+/// connection's peer: the router's `upstreamHostsAttempted()` and `upstreamRemoteAddress()`.
+fn attempted_host(cb: &dyn FilterCallbacks) -> Option<Vec<u8>> {
+  let info = cb.stream_info()?;
+  let host = info.upstream_host.filter(|_| info.upstream_ready)?;
+  Some(host.address.clone().into_bytes())
+}
+
+/// The router has made an upstream request, which gives the stream its upstream info.
+fn has_upstream_info(cb: &dyn FilterCallbacks) -> bool {
+  cb.stream_info()
+    .is_some_and(|info| info.attempt_count.is_some())
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr` and `result`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_upstream_remote_address(
+  filter_envoy_ptr: *mut c_void,
+  result: *mut EnvoyBuffer,
+) -> bool {
+  let value = with_callbacks(filter_envoy_ptr, None, |cb| attempted_host(cb));
+  give(filter_envoy_ptr, value, result)
+}
+
+/// # Safety
+/// `filter_envoy_ptr` must be null or a pointer this filter gave the module.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_upstream_hosts_attempted_size(
+  filter_envoy_ptr: *mut c_void,
+) -> usize {
+  with_callbacks(filter_envoy_ptr, 0, |cb| {
+    usize::from(attempted_host(cb).is_some())
+  })
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`, and `hosts_out` with room for the size
+/// `get_upstream_hosts_attempted_size` gave.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_upstream_hosts_attempted(
+  filter_envoy_ptr: *mut c_void,
+  hosts_out: *mut EnvoyBuffer,
+) -> bool {
+  let Some((exists, host)) = with_callbacks(filter_envoy_ptr, None, |cb| {
+    Some((has_upstream_info(cb), attempted_host(cb)))
+  }) else {
+    return false;
+  };
+  if let Some(host) = host {
+    give(filter_envoy_ptr, Some(host), hosts_out);
+  }
+  exists
+}
+
+/// HCM v2 cannot learn the IDs of upstream connections, so there are none.
+///
+/// # Safety
+/// `filter_envoy_ptr` must be null or a pointer this filter gave the module.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_upstream_connection_id(
+  _filter_envoy_ptr: *mut c_void,
+) -> u64 {
+  0
+}
+
+/// # Safety
+/// `filter_envoy_ptr` must be null or a pointer this filter gave the module.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_upstream_connection_ids_attempted_size(
+  _filter_envoy_ptr: *mut c_void,
+) -> usize {
+  0
+}
+
+/// # Safety
+/// `filter_envoy_ptr` must be null or a pointer this filter gave the module.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_upstream_connection_ids_attempted(
+  filter_envoy_ptr: *mut c_void,
+  _connection_ids_out: *mut u64,
+) -> bool {
+  with_callbacks(filter_envoy_ptr, false, |cb| has_upstream_info(cb))
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr` and `result`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_downstream_direct_remote_address(
+  filter_envoy_ptr: *mut c_void,
+  result: *mut EnvoyBuffer,
+) -> bool {
+  let value = with_callbacks(filter_envoy_ptr, None, |cb| {
+    Some(cb.stream_info()?.direct_remote?.to_string().into_bytes())
+  });
+  give(filter_envoy_ptr, value, result)
+}
+
+/// The hosts of the route's cluster at `priority`.
+///
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr` and counts.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_cluster_host_count(
+  filter_envoy_ptr: *mut c_void,
+  priority: u32,
+  total_count: *mut usize,
+  healthy_count: *mut usize,
+  degraded_count: *mut usize,
+) -> bool {
+  let counts = with_callbacks(filter_envoy_ptr, None, |cb| {
+    let cluster = cb.cluster_name()?.to_string();
+    crate::downstream::cluster_host_count(&cluster, priority)
+  });
+  let Some((total, healthy, degraded)) = counts else {
+    return false;
+  };
+  put(total_count, Some(total))
+    && put(healthy_count, Some(healthy))
+    && put(degraded_count, Some(degraded))
+}
+
+/// # Safety
+/// `filter_envoy_ptr` must be null or a pointer this filter gave the module.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_get_worker_index(
+  _filter_envoy_ptr: *mut c_void,
+) -> u32 {
+  crate::downstream::worker_index()
+}
+
+/// # Safety
 /// Called by a module with valid buffers.
 #[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_filter_state_bytes(
@@ -1518,6 +1683,7 @@ mod tests {
     state: crate::stream::StreamState,
     route_config: Option<crate::router::RouteConfig>,
     route_metadata: Option<Metadata>,
+    cluster: Option<String>,
   }
 
   impl FilterCallbacks for TestCallbacks {
@@ -1599,6 +1765,22 @@ mod tests {
 
     fn send_response(&mut self, frame: ResponseFrame) {
       self.state.send_response(0, frame);
+    }
+
+    fn reset_stream(&mut self) {
+      self.state.reset_stream();
+    }
+
+    fn send_go_away_and_close(&mut self, graceful: bool) {
+      self.state.send_go_away(graceful);
+    }
+
+    fn drain_connection_upon_completion(&mut self) {
+      self.state.info.should_drain = true;
+    }
+
+    fn cluster_name(&mut self) -> Option<&str> {
+      self.cluster.as_deref()
     }
 
     fn continue_decoding(&mut self) {
@@ -2282,6 +2464,168 @@ mod tests {
     let obj = f.obj();
     unsafe { envoy_dynamic_module_v2_callback_http_get_timing_info(obj, &mut t) };
     assert!(!t.has_start_time && !t.has_first_downstream_tx_byte_sent);
+  }
+
+  #[test]
+  fn stream_controls_go_through_the_abi() {
+    let mut f = Fixture::new();
+    let obj = f.obj();
+    unsafe {
+      envoy_dynamic_module_v2_callback_http_filter_reset_stream(obj, 0, buf(b""));
+      envoy_dynamic_module_v2_callback_http_filter_send_go_away_and_close(obj, true);
+      envoy_dynamic_module_v2_callback_http_drain_connection_upon_completion(obj);
+    }
+    assert!(!f.cb.state.reset_requested && f.cb.state.go_away.is_none());
+    assert!(!f.cb.state.info.should_drain);
+    f.hook(|obj| unsafe {
+      envoy_dynamic_module_v2_callback_http_drain_connection_upon_completion(obj);
+      envoy_dynamic_module_v2_callback_http_filter_send_go_away_and_close(obj, true);
+      envoy_dynamic_module_v2_callback_http_filter_send_go_away_and_close(obj, false);
+      envoy_dynamic_module_v2_callback_http_filter_reset_stream(obj, 3, buf(b"why"));
+    });
+    assert!(f.cb.state.info.should_drain);
+    assert_eq!(f.cb.state.go_away, Some(true));
+    assert!(f.cb.state.reset_requested);
+  }
+
+  #[test]
+  fn upstream_hosts_are_read_through_the_abi() {
+    let mut f = Fixture::new();
+    let (mut text, mut hosts) = (NULL_BUFFER, [NULL_BUFFER; 1]);
+    let read = |f: &mut Fixture, text: &mut EnvoyBuffer, hosts: &mut [EnvoyBuffer; 1]| {
+      f.hook(|obj| unsafe {
+        (
+          envoy_dynamic_module_v2_callback_http_get_upstream_remote_address(obj, text)
+            .then(|| to_vec(*text)),
+          envoy_dynamic_module_v2_callback_http_get_upstream_hosts_attempted_size(obj),
+          envoy_dynamic_module_v2_callback_http_get_upstream_hosts_attempted(
+            obj,
+            hosts.as_mut_ptr(),
+          ),
+          (hosts[0].length > 0).then(|| to_vec(hosts[0])),
+          envoy_dynamic_module_v2_callback_http_get_upstream_connection_id(obj),
+          envoy_dynamic_module_v2_callback_http_get_upstream_connection_ids_attempted_size(obj),
+          envoy_dynamic_module_v2_callback_http_get_upstream_connection_ids_attempted(
+            obj,
+            std::ptr::null_mut(),
+          ),
+        )
+      })
+    };
+    assert_eq!(
+      read(&mut f, &mut text, &mut hosts),
+      (None, 0, false, None, 0, 0, false)
+    );
+    f.cb.state.info.attempt_count = Some(1);
+    f.cb.state.info.upstream_host = Some(std::sync::Arc::new(crate::format::UpstreamHost {
+      address: "10.0.0.1:80".into(),
+      hostname: String::new(),
+      id: 1,
+    }));
+    assert_eq!(
+      read(&mut f, &mut text, &mut hosts),
+      (None, 0, true, None, 0, 0, true)
+    );
+    f.cb.state.info.upstream_ready = true;
+    assert_eq!(
+      read(&mut f, &mut text, &mut hosts),
+      (
+        Some(b"10.0.0.1:80".to_vec()),
+        1,
+        true,
+        Some(b"10.0.0.1:80".to_vec()),
+        0,
+        0,
+        true
+      )
+    );
+    let obj = f.obj();
+    unsafe {
+      assert!(!envoy_dynamic_module_v2_callback_http_get_upstream_remote_address(obj, &mut text));
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_get_upstream_hosts_attempted_size(obj),
+        0
+      );
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_get_upstream_hosts_attempted(
+          obj,
+          hosts.as_mut_ptr()
+        )
+      );
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_get_upstream_connection_ids_attempted(
+          obj,
+          std::ptr::null_mut()
+        )
+      );
+    }
+  }
+
+  #[test]
+  fn connection_facts_are_read_through_the_abi() {
+    let mut f = Fixture::new();
+    let mut text = NULL_BUFFER;
+    let mut counts = (0usize, 0usize, 0usize);
+    let mut connection = crate::downstream::tests::FakeConnection {
+      worker_index: 3,
+      host_counts: [("c".to_string(), vec![(3, 2, 1), (1, 0, 0)])].into(),
+      ..Default::default()
+    };
+    let count = |obj, priority, counts: &mut (usize, usize, usize)| unsafe {
+      envoy_dynamic_module_v2_callback_http_get_cluster_host_count(
+        obj,
+        priority,
+        &mut counts.0,
+        &mut counts.1,
+        &mut counts.2,
+      )
+    };
+    crate::downstream::scoped(&mut connection, || {
+      f.hook(|obj| unsafe {
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_get_downstream_direct_remote_address(
+            obj, &mut text
+          )
+        );
+        assert!(!count(obj, 0, &mut counts));
+        assert_eq!(
+          envoy_dynamic_module_v2_callback_http_filter_get_worker_index(obj),
+          3
+        );
+      });
+      f.cb.state.info.direct_remote = Some("127.0.0.1:9".parse().unwrap());
+      f.cb.cluster = Some("c".into());
+      f.hook(|obj| unsafe {
+        assert!(
+          envoy_dynamic_module_v2_callback_http_get_downstream_direct_remote_address(
+            obj, &mut text
+          )
+        );
+        assert_eq!(to_vec(text), b"127.0.0.1:9");
+        assert!(count(obj, 0, &mut counts));
+        assert_eq!(counts, (3, 2, 1));
+        assert!(count(obj, 1, &mut counts));
+        assert_eq!(counts, (1, 0, 0));
+        assert!(!count(obj, 2, &mut counts));
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_get_cluster_host_count(
+            obj,
+            0,
+            std::ptr::null_mut(),
+            &mut counts.1,
+            &mut counts.2
+          )
+        );
+      });
+      f.cb.cluster = Some("missing".into());
+      f.hook(|obj| assert!(!count(obj, 0, &mut counts)));
+    });
+    let obj = f.obj();
+    assert!(!count(obj, 0, &mut counts));
+    assert_eq!(
+      unsafe { envoy_dynamic_module_v2_callback_http_filter_get_worker_index(obj) },
+      0
+    );
   }
 
   #[test]

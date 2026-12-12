@@ -10,8 +10,13 @@
 //! schedules two events; the second continues the request or replies with a 202. With
 //! `x-respond: [filter:]mode` the filter named, or `recorder`, answers the request itself:
 //! `headers` with a 204, `full` with headers, a body and trailers, and `echo` with a 200 and the
-//! request's body and trailers sent back as they come. See
-//! [`Recorder::metadata`] for the metadata, rerouting and upstream host headers.
+//! request's body and trailers sent back as they come. With `x-control: phase:action,...` it
+//! resets the stream (`reset`), goes away gracefully (`go-away`) or at once (`go-away-now`), or
+//! drains the connection when the stream ends (`drain`), in the `request` or `response` headers
+//! or when the stream `complete`s, and does nothing more once the stream is reset.
+//! With `x-upstream-info` it records the upstream hosts, the downstream peer and the route's
+//! cluster hosts. See [`Recorder::metadata`] for the metadata, rerouting and upstream host
+//! headers.
 //!
 //! The compatibility tests run it in both HCMs, so the same logic is exported under both symbol
 //! namespaces by [`export_recorder!`]: `hcm_v2_recorder_v1` uses Envoy's `envoy_dynamic_module_*`
@@ -170,6 +175,18 @@ pub struct Callbacks {
   pub send_response_headers: unsafe extern "C" fn(*mut c_void, *mut Header, usize, bool),
   pub send_response_data: unsafe extern "C" fn(*mut c_void, Buffer, bool),
   pub send_response_trailers: unsafe extern "C" fn(*mut c_void, *mut Header, usize),
+  pub reset_stream: unsafe extern "C" fn(*mut c_void, u32, Buffer),
+  pub send_go_away_and_close: unsafe extern "C" fn(*mut c_void, bool),
+  pub drain_connection_upon_completion: unsafe extern "C" fn(*mut c_void),
+  pub get_upstream_remote_address: unsafe extern "C" fn(*mut c_void, *mut Buffer) -> bool,
+  pub get_upstream_hosts_attempted_size: unsafe extern "C" fn(*mut c_void) -> usize,
+  pub get_upstream_hosts_attempted: unsafe extern "C" fn(*mut c_void, *mut Buffer) -> bool,
+  pub get_upstream_connection_ids_attempted_size: unsafe extern "C" fn(*mut c_void) -> usize,
+  pub get_upstream_connection_ids_attempted: unsafe extern "C" fn(*mut c_void, *mut u64) -> bool,
+  pub get_downstream_direct_remote_address: unsafe extern "C" fn(*mut c_void, *mut Buffer) -> bool,
+  pub get_cluster_host_count:
+    unsafe extern "C" fn(*mut c_void, u32, *mut usize, *mut usize, *mut usize) -> bool,
+  pub get_worker_index: unsafe extern "C" fn(*mut c_void) -> u32,
 }
 
 const METADATA_DYNAMIC: u32 = 0;
@@ -379,6 +396,8 @@ pub struct Recorder {
   timing: bool,
   /// How this filter answers the request itself, from `x-respond`.
   respond: Vec<u8>,
+  /// The request has `x-upstream-info`.
+  upstream_info: bool,
 }
 
 pub fn config_new(name: &[u8], config: &[u8]) -> *mut c_void {
@@ -422,6 +441,7 @@ pub unsafe fn filter_new(config: *mut c_void) -> *mut c_void {
     async_mode: Vec::new(),
     timing: false,
     respond: Vec::new(),
+    upstream_info: false,
   })) as *mut c_void
 }
 
@@ -495,6 +515,11 @@ impl Recorder {
       for flag in flags.split(|&b| b == b',') {
         (cb.add_custom_flag)(envoy, Buffer::of(flag));
       }
+    }
+    self.upstream_info = request_header(cb, envoy, b"x-upstream-info").is_some();
+    self.record_upstream_info(cb, envoy, "request");
+    if self.control(cb, envoy, b"request") {
+      return STOP_ITERATION;
     }
     let route_config = unsafe { (cb.get_most_specific_route_config)(envoy) };
     if !route_config.is_null() {
@@ -773,6 +798,83 @@ impl Recorder {
     }
   }
 
+  /// Runs the stream controls `x-control` asks for in `phase`, and says whether one reset the
+  /// stream.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  unsafe fn control(&mut self, cb: &Callbacks, envoy: *mut c_void, phase: &[u8]) -> bool {
+    let Some(value) = request_header(cb, envoy, b"x-control") else {
+      return false;
+    };
+    for item in value.split(|&b| b == b',').map(<[u8]>::trim_ascii) {
+      let Some(action) = item.strip_prefix(phase).and_then(|a| a.strip_prefix(b":")) else {
+        continue;
+      };
+      self
+        .events
+        .push(format!("control({})", String::from_utf8_lossy(item)));
+      match action {
+        b"reset" => {
+          (cb.reset_stream)(envoy, 0, Buffer::of(b"recorder_reset"));
+          return true;
+        },
+        b"go-away" => (cb.send_go_away_and_close)(envoy, true),
+        b"go-away-now" => {
+          (cb.send_go_away_and_close)(envoy, false);
+          return true;
+        },
+        b"drain" => (cb.drain_connection_upon_completion)(envoy),
+        _ => {},
+      }
+    }
+    false
+  }
+
+  /// Records the upstream hosts and connections, the downstream peer with its port masked, the
+  /// hosts of the route's cluster and the worker if the request has `x-upstream-info`. The
+  /// upstream connection IDs, which differ between runs, are left out.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  unsafe fn record_upstream_info(&mut self, cb: &Callbacks, envoy: *mut c_void, phase: &str) {
+    if !self.upstream_info {
+      return;
+    }
+    let text = |b: Buffer| String::from_utf8_lossy(b.bytes()).into_owned();
+    let mut remote = Buffer::NULL;
+    let remote = (cb.get_upstream_remote_address)(envoy, &mut remote).then(|| text(remote));
+    let mut hosts = vec![Buffer::NULL; (cb.get_upstream_hosts_attempted_size)(envoy)];
+    let attempted = (cb.get_upstream_hosts_attempted)(envoy, hosts.as_mut_ptr());
+    let hosts: Vec<String> = hosts.into_iter().map(text).collect();
+    let mut ids = vec![0u64; (cb.get_upstream_connection_ids_attempted_size)(envoy)];
+    let has_ids = (cb.get_upstream_connection_ids_attempted)(envoy, ids.as_mut_ptr());
+    let mut direct = Buffer::NULL;
+    let direct = (cb.get_downstream_direct_remote_address)(envoy, &mut direct).then(|| {
+      let mut v = text(direct);
+      if let Some(i) = v.rfind(':') {
+        v.replace_range(i + 1 .., "*");
+      }
+      v
+    });
+    let (mut total, mut healthy, mut degraded) = (0, 0, 0);
+    let counts = (cb.get_cluster_host_count)(envoy, 0, &mut total, &mut healthy, &mut degraded)
+      .then_some((total, healthy, degraded));
+    let other_priority = (cb.get_cluster_host_count)(
+      envoy,
+      1,
+      std::ptr::null_mut(),
+      std::ptr::null_mut(),
+      std::ptr::null_mut(),
+    );
+    self.events.push(format!(
+      "upstream_info({phase}) remote={remote:?} hosts={attempted}:{hosts:?} \
+       connection_ids={has_ids} direct={direct:?} cluster_hosts={counts:?} \
+       priority_1={other_priority} worker={}",
+      (cb.get_worker_index)(envoy)
+    ));
+  }
+
   /// Answers the request itself if `x-respond` names this filter.
   ///
   /// # Safety
@@ -871,6 +973,10 @@ impl Recorder {
     ));
     self.attributes(cb, envoy, "response");
     self.record_timing(cb, envoy, "response");
+    self.record_upstream_info(cb, envoy, "response");
+    if self.control(cb, envoy, b"response") {
+      return STOP_ITERATION;
+    }
     unsafe {
       (cb.add_header)(
         envoy,
@@ -961,6 +1067,8 @@ impl Recorder {
   /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
   pub unsafe fn stream_complete(&mut self, cb: &Callbacks, envoy: *mut c_void) {
     self.record_timing(cb, envoy, "complete");
+    self.record_upstream_info(cb, envoy, "complete");
+    self.control(cb, envoy, b"complete");
     self.events.push("stream_complete".to_string());
     if self.name != "recorder" {
       self.events.insert(0, format!("filter={}", self.name));
@@ -1146,6 +1254,34 @@ macro_rules! export_recorder {
         fn send_response_data(envoy: *mut c_void, data: Buffer, end_stream: bool);
         #[link_name = concat!($prefix, "callback_http_send_response_trailers")]
         fn send_response_trailers(envoy: *mut c_void, trailers: *mut Header, trailers_size: usize);
+        #[link_name = concat!($prefix, "callback_http_filter_reset_stream")]
+        fn reset_stream(envoy: *mut c_void, reason: u32, details: Buffer);
+        #[link_name = concat!($prefix, "callback_http_filter_send_go_away_and_close")]
+        fn send_go_away_and_close(envoy: *mut c_void, graceful: bool);
+        #[link_name = concat!($prefix, "callback_http_drain_connection_upon_completion")]
+        fn drain_connection_upon_completion(envoy: *mut c_void);
+        #[link_name = concat!($prefix, "callback_http_get_upstream_remote_address")]
+        fn get_upstream_remote_address(envoy: *mut c_void, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_upstream_hosts_attempted_size")]
+        fn get_upstream_hosts_attempted_size(envoy: *mut c_void) -> usize;
+        #[link_name = concat!($prefix, "callback_http_get_upstream_hosts_attempted")]
+        fn get_upstream_hosts_attempted(envoy: *mut c_void, hosts: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_upstream_connection_ids_attempted_size")]
+        fn get_upstream_connection_ids_attempted_size(envoy: *mut c_void) -> usize;
+        #[link_name = concat!($prefix, "callback_http_get_upstream_connection_ids_attempted")]
+        fn get_upstream_connection_ids_attempted(envoy: *mut c_void, ids: *mut u64) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_downstream_direct_remote_address")]
+        fn get_downstream_direct_remote_address(envoy: *mut c_void, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_cluster_host_count")]
+        fn get_cluster_host_count(
+          envoy: *mut c_void,
+          priority: u32,
+          total: *mut usize,
+          healthy: *mut usize,
+          degraded: *mut usize,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_filter_get_worker_index")]
+        fn get_worker_index(envoy: *mut c_void) -> u32;
         #[link_name = concat!($prefix, "callback_http_send_response")]
         fn send_response(
           envoy: *mut c_void,
@@ -1207,6 +1343,17 @@ macro_rules! export_recorder {
         send_response_headers,
         send_response_data,
         send_response_trailers,
+        reset_stream,
+        send_go_away_and_close,
+        drain_connection_upon_completion,
+        get_upstream_remote_address,
+        get_upstream_hosts_attempted_size,
+        get_upstream_hosts_attempted,
+        get_upstream_connection_ids_attempted_size,
+        get_upstream_connection_ids_attempted,
+        get_downstream_direct_remote_address,
+        get_cluster_host_count,
+        get_worker_index,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -1388,6 +1535,17 @@ mod tests {
   const RESPOND_FULL: [(&[u8], &[u8]); 1] = [(b"x-respond", b"full")];
   const RESPOND_SECOND: [(&[u8], &[u8]); 1] = [(b"x-respond", b"second:echo")];
   const RESPOND_ECHO: [(&[u8], &[u8]); 1] = [(b"x-respond", b"echo")];
+  const CONTROL: [(&[u8], &[u8]); 2] = [
+    (
+      b"x-control",
+      b"request:drain, request:go-away,response:reset,bogus",
+    ),
+    (b"x-upstream-info", b""),
+  ];
+  const CONTROL_NOW: [(&[u8], &[u8]); 1] = [(
+    b"x-control",
+    b"request:go-away-now,request:drain,complete:go-away",
+  )];
   const METADATA: [(&[u8], &[u8]); 7] = [
     (b"x-custom-flag", b"A,B"),
     (b"x-metadata", b"t"),
@@ -1419,6 +1577,8 @@ mod tests {
       15 => &RESPOND_FULL,
       16 => &RESPOND_SECOND,
       17 => &RESPOND_ECHO,
+      18 => &CONTROL,
+      19 => &CONTROL_NOW,
       _ => &DENY,
     }
   }
@@ -1633,6 +1793,17 @@ mod tests {
     send_response_headers,
     send_response_data,
     send_response_trailers,
+    reset_stream,
+    send_go_away_and_close,
+    drain_connection_upon_completion,
+    get_upstream_remote_address,
+    get_upstream_hosts_attempted_size,
+    get_upstream_hosts_attempted,
+    get_upstream_connection_ids_attempted_size,
+    get_upstream_connection_ids_attempted,
+    get_downstream_direct_remote_address,
+    get_cluster_host_count,
+    get_worker_index,
   };
 
   /// Each key's value and life span.
@@ -1742,6 +1913,86 @@ mod tests {
 
   unsafe extern "C" fn add_custom_flag(_: *mut c_void, flag: Buffer) {
     call(format!("custom_flag {}", text(flag)));
+  }
+
+  unsafe extern "C" fn reset_stream(_: *mut c_void, reason: u32, details: Buffer) {
+    call(format!("reset {reason} {}", text(details)));
+  }
+
+  unsafe extern "C" fn send_go_away_and_close(_: *mut c_void, graceful: bool) {
+    call(format!("go_away {graceful}"));
+  }
+
+  unsafe extern "C" fn drain_connection_upon_completion(_: *mut c_void) {
+    call("drain".to_string());
+  }
+
+  static UPSTREAM: &[u8] = b"10.0.0.1:80";
+  static PEER: &[u8] = b"127.0.0.1:5678";
+
+  thread_local! {
+    static CONNECTED: RefCell<bool> = const { RefCell::new(false) };
+  }
+
+  unsafe extern "C" fn get_upstream_remote_address(_: *mut c_void, out: *mut Buffer) -> bool {
+    *out = Buffer::of(UPSTREAM);
+    CONNECTED.with(|c| *c.borrow())
+  }
+
+  unsafe extern "C" fn get_upstream_hosts_attempted_size(_: *mut c_void) -> usize {
+    CONNECTED.with(|c| usize::from(*c.borrow()))
+  }
+
+  unsafe extern "C" fn get_upstream_hosts_attempted(_: *mut c_void, out: *mut Buffer) -> bool {
+    let connected = CONNECTED.with(|c| *c.borrow());
+    if connected {
+      *out = Buffer::of(UPSTREAM);
+    }
+    connected
+  }
+
+  unsafe extern "C" fn get_upstream_connection_ids_attempted_size(_: *mut c_void) -> usize {
+    CONNECTED.with(|c| 2 * usize::from(*c.borrow()))
+  }
+
+  unsafe extern "C" fn get_upstream_connection_ids_attempted(
+    _: *mut c_void,
+    out: *mut u64,
+  ) -> bool {
+    let connected = CONNECTED.with(|c| *c.borrow());
+    if connected {
+      *out = 7;
+      *out.add(1) = 8;
+    }
+    connected
+  }
+
+  unsafe extern "C" fn get_downstream_direct_remote_address(
+    _: *mut c_void,
+    out: *mut Buffer,
+  ) -> bool {
+    *out = Buffer::of(PEER);
+    true
+  }
+
+  unsafe extern "C" fn get_cluster_host_count(
+    _: *mut c_void,
+    priority: u32,
+    total: *mut usize,
+    healthy: *mut usize,
+    degraded: *mut usize,
+  ) -> bool {
+    if priority != 0 {
+      return false;
+    }
+    *total = 3;
+    *healthy = 2;
+    *degraded = 1;
+    true
+  }
+
+  unsafe extern "C" fn get_worker_index(_: *mut c_void) -> u32 {
+    4
   }
 
   unsafe fn pairs(headers: *mut Header, size: usize) -> String {
@@ -2074,6 +2325,54 @@ mod tests {
   }
 
   #[test]
+  fn controls_the_stream_and_records_upstream_info_when_asked() {
+    take_calls();
+    CONNECTED.with(|c| *c.borrow_mut() = false);
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(18), true), CONTINUE);
+      assert_eq!(take_calls(), ["drain", "go_away true"]);
+      CONNECTED.with(|c| *c.borrow_mut() = true);
+      assert_eq!(r.response_headers(&CB, host(18), true), STOP_ITERATION);
+      assert_eq!(take_calls(), ["reset 0 recorder_reset"]);
+      r.stream_complete(&CB, host(18));
+    }
+    let recorded: Vec<_> = r
+      .events
+      .iter()
+      .filter(|e| e.starts_with("control") || e.starts_with("upstream_info"))
+      .cloned()
+      .collect();
+    let common =
+      "direct=Some(\"127.0.0.1:*\") cluster_hosts=Some((3, 2, 1)) priority_1=false worker=4";
+    let connected = format!(
+      "remote=Some(\"10.0.0.1:80\") hosts=true:[\"10.0.0.1:80\"] connection_ids=true {common}"
+    );
+    assert_eq!(
+      recorded,
+      [
+        format!("upstream_info(request) remote=None hosts=false:[] connection_ids=false {common}"),
+        "control(request:drain)".to_string(),
+        "control(request:go-away)".to_string(),
+        format!("upstream_info(response) {connected}"),
+        "control(response:reset)".to_string(),
+        format!("upstream_info(complete) {connected}"),
+      ]
+    );
+
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(19), true), STOP_ITERATION);
+      assert_eq!(r.response_headers(&CB, host(0), true), CONTINUE);
+    }
+    assert_eq!(take_calls(), ["go_away false"]);
+    unsafe { r.stream_complete(&CB, host(19)) };
+    assert_eq!(take_calls(), ["go_away true"]);
+    assert!(!r.events.iter().any(|e| e.starts_with("upstream_info")));
+    CONNECTED.with(|c| *c.borrow_mut() = false);
+  }
+
+  #[test]
   fn records_the_attributes_with_volatile_ones_masked() {
     let mut r = recorder_writing_to(std::path::Path::new(""));
     unsafe {
@@ -2114,6 +2413,7 @@ mod tests {
       async_mode: Vec::new(),
       timing: false,
       respond: Vec::new(),
+      upstream_info: false,
     }
   }
 

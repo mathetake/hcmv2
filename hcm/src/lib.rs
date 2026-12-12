@@ -511,6 +511,15 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
   fn cluster_exists(&self, name: &str) -> bool {
     self.0.get_cluster_host_count(name, 0).is_some()
   }
+
+  fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)> {
+    let c = self.0.get_cluster_host_count(name, priority)?;
+    Some((c.total, c.healthy, c.degraded))
+  }
+
+  fn worker_index(&self) -> u32 {
+    self.0.get_worker_index()
+  }
 }
 
 /// Runs `f`, which drives the connection, where filters can reach the downstream connection.

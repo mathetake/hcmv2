@@ -366,6 +366,8 @@ pub struct Connection {
   requests: u32,
   /// The stream is the connection's last, and the connection closes without delay after it.
   last_stream: bool,
+  /// A filter asked the connection to go away.
+  go_away_sent: bool,
   /// The internal redirects of the request, kept across the streams that follow them.
   redirects: RedirectState,
   /// The mirror requests in flight, which can outlive the stream they mirror.
@@ -427,6 +429,7 @@ impl Connection {
       soft_drain: false,
       requests: 0,
       last_stream: false,
+      go_away_sent: false,
       redirects: RedirectState::default(),
       shadows: Vec::new(),
     }
@@ -1236,6 +1239,7 @@ impl Connection {
     let monotonic = shared.clone();
     let mut state = StreamState {
       request_headers,
+      go_away_sent: self.go_away_sent,
       buffer_limit: u64::from(self.buffer_limit),
       events: Arc::downgrade(&self.events),
       stream_id: id,
@@ -1458,7 +1462,34 @@ impl Connection {
     }
   }
 
+  /// `sendGoAwayAndClose` from a filter: a graceful go away starts a drain, and otherwise the
+  /// connection closes at once, resetting the stream with `forced_goaway`.
+  fn go_away(&mut self) -> bool {
+    let Some(graceful) = self
+      .stream
+      .as_mut()
+      .and_then(|s| s.chain.state_mut().go_away.take())
+    else {
+      return false;
+    };
+    self.go_away_sent = true;
+    if graceful {
+      if !self.draining && !self.closing {
+        self.start_drain();
+      }
+      return false;
+    }
+    if let Some(s) = self.stream.as_mut() {
+      s.chain.state_mut().info.set_details("forced_goaway");
+    }
+    self.close_with(true);
+    true
+  }
+
   fn apply(&mut self, outputs: Vec<ChainOutput>) {
+    if self.go_away() {
+      return;
+    }
     for output in outputs {
       if matches!(output, ChainOutput::RequestHeaders { .. })
         && self
@@ -1626,6 +1657,10 @@ impl Connection {
             .clone()
             .unwrap_or_default();
           let request = stream.chain.state().request_headers.clone();
+          // `shouldDrainConnectionUponCompletion` closes an HTTP/1 connection after the stream.
+          if stream.chain.state().info.should_drain {
+            self.last_stream = true;
+          }
           self.finalize_response_headers(&mut h, request.as_ref());
           self.codec.encode_headers(id, &h, end_stream, &mut buf);
           let now = self.shared.env.monotonic_nanos();
@@ -2540,6 +2575,12 @@ impl Connection {
       return;
     };
     self.complete(&mut stream);
+    if stream.chain.state_mut().go_away.take() == Some(true) {
+      self.go_away_sent = true;
+      if !self.draining && !self.closing {
+        self.start_drain();
+      }
+    }
     self.log_stream(&mut stream);
     let reusable = stream.request_sent && stream.upstream_response_done && self.client.reusable();
     let id = stream.id;
@@ -2887,6 +2928,10 @@ mod tests {
     /// Sends the request to the host of `x-override`, strictly with `x-strict`, and sets the
     /// `zone` key of the request's `envoy.lb` metadata.
     Steer,
+    /// With `x-drain` drains the connection upon completion, with `x-reset` resets the stream, and
+    /// with `x-go-away: graceful` or `x-go-away: now` sends a go away; with `x-go-away: complete`
+    /// a graceful one and one at once when the stream completes.
+    Control,
   }
 
   thread_local! {
@@ -2942,6 +2987,23 @@ mod tests {
         Behavior::Async => {
           SCHEDULERS.with(|s| s.borrow_mut().push(cb.new_scheduler().unwrap()));
           return HeadersStatus::StopIteration;
+        },
+        Behavior::Control => {
+          let (drain, reset) = (headers.contains(b"x-drain"), headers.contains(b"x-reset"));
+          let go_away = headers
+            .get(b"x-go-away")
+            .filter(|v| *v != b"complete")
+            .map(|v| v == b"graceful");
+          if drain {
+            cb.drain_connection_upon_completion();
+          }
+          if reset {
+            cb.reset_stream();
+          }
+          if let Some(graceful) = go_away {
+            cb.send_go_away_and_close(graceful);
+            cb.send_go_away_and_close(!graceful);
+          }
         },
         Behavior::Steer => {
           let strict = headers.contains(b"x-strict");
@@ -3022,8 +3084,15 @@ mod tests {
       LocalReplyStatus::Continue
     }
 
-    fn on_stream_complete(&mut self, _cb: &mut dyn FilterCallbacks) {
+    fn on_stream_complete(&mut self, cb: &mut dyn FilterCallbacks) {
       self.log("complete");
+      let headers = cb.headers(HeaderKind::RequestHeaders);
+      if self.behavior == Behavior::Control
+        && headers.is_some_and(|h| h.get(b"x-go-away") == Some(&b"complete"[..]))
+      {
+        cb.send_go_away_and_close(false);
+        cb.send_go_away_and_close(true);
+      }
     }
   }
 
@@ -3075,19 +3144,36 @@ mod tests {
     routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
     settings: Settings,
   ) -> (Connection, Arc<Mutex<Vec<String>>>, Arc<AtomicU64>) {
+    connection_with_chain(vec![behavior], routes, settings)
+  }
+
+  /// A connection whose filters, which share a log, behave as `behaviors` say.
+  fn connection_with_filters(behaviors: Vec<Behavior>) -> (Connection, Arc<Mutex<Vec<String>>>) {
+    let (c, log, _) = connection_with_chain(behaviors, route_to("backend"), test_settings());
+    (c, log)
+  }
+
+  fn connection_with_chain(
+    behaviors: Vec<Behavior>,
+    routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+    settings: Settings,
+  ) -> (Connection, Arc<Mutex<Vec<String>>>, Arc<AtomicU64>) {
     let mono = Arc::new(AtomicU64::new(0));
     let log = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::new(Shared {
       settings,
       routes: Arc::new(RouteTable::new(&routes).unwrap()),
-      filters: vec![ConfiguredFilter {
-        name: "test".into(),
-        disabled: false,
-        factory: Box::new(TestFactory {
-          behavior,
-          log: log.clone(),
-        }),
-      }],
+      filters: behaviors
+        .into_iter()
+        .map(|behavior| ConfiguredFilter {
+          name: "test".into(),
+          disabled: false,
+          factory: Box::new(TestFactory {
+            behavior,
+            log: log.clone(),
+          }),
+        })
+        .collect(),
       env: Box::new(FixedEnvironment {
         millis: AtomicU64::new(100),
         mono: mono.clone(),
@@ -3305,6 +3391,73 @@ mod tests {
       vec!["req_headers(true)", "local_reply(403)", "complete"]
     );
     assert!(!c.is_closed());
+  }
+
+  #[test]
+  fn a_filter_drains_the_connection_upon_completion() {
+    let (mut c, _) = connection(Behavior::Control);
+    send(
+      &mut c,
+      b"GET / HTTP/1.1\r\nhost: h\r\nx-drain: 1\r\n\r\n",
+      1,
+    );
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
+    assert!(t[0].contains("\r\nconnection: close\r\n"), "{t:?}");
+    assert_eq!(t[1 ..], ["RELEASE1", "CLOSE"]);
+  }
+
+  #[test]
+  fn a_filter_resets_the_stream_before_the_filters_after_it() {
+    let (mut c, log) = connection_with_filters(vec![Behavior::Control, Behavior::Annotate]);
+    let t = text(&c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\nx-reset: 1\r\n\r\n", false));
+    assert_eq!(t, ["CLOSE"]);
+    assert_eq!(
+      *log.lock().unwrap(),
+      ["req_headers(true)", "complete", "complete"]
+    );
+  }
+
+  #[test]
+  fn a_graceful_go_away_drains_the_connection_until_the_drain_timeout() {
+    let (mut c, _) = connection(Behavior::Control);
+    send(
+      &mut c,
+      b"GET / HTTP/1.1\r\nhost: h\r\nx-go-away: graceful\r\n\r\n",
+      1,
+    );
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
+    assert!(t[0].contains("\r\nconnection: close\r\n"), "{t:?}");
+    assert!(!c.is_closed(), "{t:?}");
+  }
+
+  #[test]
+  fn a_graceful_go_away_when_the_stream_completes_drains_the_connection() {
+    let (mut c, _) = connection(Behavior::Control);
+    send(
+      &mut c,
+      b"GET / HTTP/1.1\r\nhost: h\r\nx-go-away: complete\r\n\r\n",
+      1,
+    );
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
+    assert!(!t[0].contains("connection: close"), "{t:?}");
+    assert!(!c.is_closed(), "{t:?}");
+    let t = text(&c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n", false));
+    assert!(t.iter().any(|a| a.starts_with("CONNECT")), "{t:?}");
+    let t = send_ready(&mut c, 2);
+    assert!(t[0].starts_with("UP2:GET / "), "{t:?}");
+    let t = text(&c.on_upstream_data(2, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
+    assert!(t[0].contains("\r\nconnection: close\r\n"), "{t:?}");
+  }
+
+  #[test]
+  fn going_away_at_once_closes_the_connection_and_the_go_away_after_is_ignored() {
+    let (mut c, log) = connection(Behavior::Control);
+    let t = text(&c.on_downstream_data(
+      b"GET / HTTP/1.1\r\nhost: h\r\nx-go-away: now\r\n\r\n",
+      false,
+    ));
+    assert_eq!(t, ["CLOSE_DELAYED"]);
+    assert_eq!(*log.lock().unwrap(), ["req_headers(true)", "complete"]);
   }
 
   #[test]

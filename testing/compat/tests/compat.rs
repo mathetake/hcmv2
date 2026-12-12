@@ -644,6 +644,96 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     (
+      "reset_in_the_request",
+      vec![req("/", &format!("{host}x-control: request:reset\r\n"))],
+    ),
+    (
+      "reset_in_the_response",
+      vec![req("/", &format!("{host}x-control: response:reset\r\n"))],
+    ),
+    (
+      "reset_of_a_local_reply",
+      vec![req(
+        "/",
+        &format!("{host}x-control: response:reset\r\nx-deny: 1\r\n"),
+      )],
+    ),
+    (
+      "graceful_go_away_when_the_stream_completes",
+      vec![
+        req("/", &format!("{host}x-control: complete:go-away\r\n")),
+        req("/", host),
+      ],
+    ),
+    (
+      "stream_controls_after_the_stream_completes",
+      vec![
+        req(
+          "/",
+          &format!("{host}x-control: complete:drain, complete:go-away-now\r\n"),
+        ),
+        req("/", &format!("{host}x-control: complete:reset\r\n")),
+        req("/", host),
+      ],
+    ),
+    (
+      "go_away_at_once",
+      vec![req(
+        "/",
+        &format!("{host}x-control: request:go-away-now, request:go-away\r\n"),
+      )],
+    ),
+    (
+      "go_away_at_once_in_the_response",
+      vec![req(
+        "/",
+        &format!("{host}x-control: response:go-away-now\r\n"),
+      )],
+    ),
+    (
+      "drain_upon_completion",
+      vec![req("/", &format!("{host}x-control: request:drain\r\n"))],
+    ),
+    (
+      "drain_upon_completion_in_the_response",
+      vec![req("/", &format!("{host}x-control: response:drain\r\n"))],
+    ),
+    (
+      "drain_upon_completion_of_a_local_reply",
+      vec![req(
+        "/",
+        &format!("{host}x-control: request:drain\r\nx-deny: 1\r\n"),
+      )],
+    ),
+    (
+      "upstream_info",
+      vec![
+        req("/", &format!("{host}x-upstream-info: 1\r\n")),
+        req("/", &format!("{host}x-upstream-info: 1\r\nx-deny: 1\r\n")),
+        req("/direct", &format!("{host}x-upstream-info: 1\r\n")),
+        req("/missing-cluster", &format!("{host}x-upstream-info: 1\r\n")),
+        req("/dead", &format!("{host}x-upstream-info: 1\r\n")),
+        req("/", "Host: noroute.example.com\r\nx-upstream-info: 1\r\n"),
+      ],
+    ),
+    (
+      "upstream_info_of_retries",
+      vec![
+        req(
+          "/r/policy/fail-first",
+          &format!("{retries}x-upstream-info: 1\r\n"),
+        ),
+        req(
+          "/r/reset-first",
+          &format!("{retries}x-upstream-info: 1\r\n"),
+        ),
+        req(
+          "/r/policy/always-503",
+          &format!("{retries}x-upstream-info: 1\r\n"),
+        ),
+      ],
+    ),
+    (
       "custom_flags",
       vec![
         req("/", &format!("{host}x-custom-flag: A,B\r\n")),

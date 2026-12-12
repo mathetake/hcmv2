@@ -75,6 +75,12 @@ pub trait FilterCallbacks {
   /// Sends a part of the filter's own response. The encoder filters run on it, but not this
   /// filter's response hooks, and the upstream's response, if any, is dropped.
   fn send_response(&mut self, _frame: ResponseFrame) {}
+  /// Resets the stream; for HTTP/1 the connection closes.
+  fn reset_stream(&mut self) {}
+  /// Starts draining the connection, or closes it at once.
+  fn send_go_away_and_close(&mut self, _graceful: bool) {}
+  /// Closes the connection once the stream completes, if the response headers are not out yet.
+  fn drain_connection_upon_completion(&mut self) {}
   /// Resumes request iteration that this filter stopped, once the hook returns.
   fn continue_decoding(&mut self);
   /// Resumes response iteration that this filter stopped, once the hook returns.

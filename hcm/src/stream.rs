@@ -42,6 +42,8 @@ pub struct Info {
   pub response_code_details: Option<String>,
   /// Filters' custom flags, comma-separated.
   pub custom_flags: String,
+  /// `shouldDrainConnectionUponCompletion`, which a filter set.
+  pub should_drain: bool,
   pub response_flags: ResponseFlags,
   pub bytes_received: u64,
   pub bytes_sent: u64,
@@ -243,6 +245,12 @@ pub struct StreamState {
   /// The response frames filters sent, by filter index; the chain sends them once the hook
   /// returns.
   pub sent_response: Vec<(usize, ResponseFrame)>,
+  /// A filter reset the stream.
+  pub reset_requested: bool,
+  /// A filter asked the connection to go away: gracefully, or at once.
+  pub go_away: Option<bool>,
+  /// The connection's `go_away_sent_`: a filter asked it to go away before.
+  pub go_away_sent: bool,
   /// `continue_decoding`/`continue_encoding` requests, by filter index.
   pub continue_requests: Vec<(Direction, usize)>,
   pub in_local_reply_hook: bool,
@@ -341,6 +349,25 @@ impl StreamState {
     if self.stream_control_allowed() && self.local_reply.is_none() {
       self.local_reply = Some(reply);
     }
+  }
+
+  /// `resetStream`, which a filter cannot call once the stream is complete or from
+  /// `on_local_reply`.
+  pub fn reset_stream(&mut self) {
+    if self.stream_control_allowed() {
+      self.reset_requested = true;
+    }
+  }
+
+  /// `sendGoAwayAndClose`. Closing at once resets the stream, which a filter cannot do once it is
+  /// complete or from `on_local_reply`; a graceful go away only starts a drain.
+  pub fn send_go_away(&mut self, graceful: bool) {
+    if self.go_away_sent || !(graceful || self.stream_control_allowed()) {
+      return;
+    }
+    self.go_away_sent = true;
+    self.go_away = Some(graceful);
+    self.reset_requested |= !graceful;
   }
 
   pub fn send_response(&mut self, filter_index: usize, frame: ResponseFrame) {
@@ -668,6 +695,44 @@ mod tests {
     let mut s = StreamState::default();
     s.request_continue(Direction::Encode, 1);
     assert_eq!(s.continue_requests, vec![(Direction::Encode, 1)]);
+  }
+
+  #[test]
+  fn only_a_graceful_go_away_is_allowed_once_the_stream_cannot_be_reset() {
+    for blocked in [
+      StreamState {
+        in_local_reply_hook: true,
+        ..Default::default()
+      },
+      StreamState {
+        completed: true,
+        ..Default::default()
+      },
+    ] {
+      let mut s = blocked;
+      s.reset_stream();
+      s.send_go_away(false);
+      s.send_response(0, ResponseFrame::Data(Vec::new(), true));
+      assert!(!s.reset_requested && s.go_away.is_none() && s.sent_response.is_empty());
+      s.send_go_away(true);
+      assert_eq!(s.go_away, Some(true));
+      assert!(!s.reset_requested);
+    }
+  }
+
+  #[test]
+  fn the_first_go_away_wins_and_one_at_once_resets_the_stream() {
+    let mut s = StreamState::default();
+    s.send_go_away(false);
+    s.send_go_away(true);
+    assert_eq!((s.go_away, s.reset_requested), (Some(false), true));
+
+    let mut s = StreamState {
+      go_away_sent: true,
+      ..Default::default()
+    };
+    s.send_go_away(false);
+    assert_eq!((s.go_away, s.reset_requested), (None, false));
   }
 
   #[test]

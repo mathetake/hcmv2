@@ -272,6 +272,11 @@ impl FilterChain {
       if self.reset {
         return;
       }
+      if std::mem::take(&mut self.state.reset_requested) {
+        self.reset = true;
+        out.push(ChainOutput::Reset);
+        return;
+      }
       if flow == Flow::Abort || self.state.local_reply.is_some() {
         flow = self.handle_local_reply(out);
         continue;
@@ -310,8 +315,9 @@ impl FilterChain {
     }
   }
 
+  /// A filter asked for a local reply or a reset, which ends the hooks' iteration.
   fn local_reply_pending(&self) -> bool {
-    self.state.local_reply.is_some()
+    self.state.local_reply.is_some() || self.state.reset_requested
   }
 
   /// The watermark callback of Envoy's buffer for the filter at `pos`: a buffer over the limit
@@ -819,6 +825,18 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn send_response(&mut self, frame: ResponseFrame) {
     self.state.send_response(self.index, frame);
+  }
+
+  fn reset_stream(&mut self) {
+    self.state.reset_stream();
+  }
+
+  fn send_go_away_and_close(&mut self, graceful: bool) {
+    self.state.send_go_away(graceful);
+  }
+
+  fn drain_connection_upon_completion(&mut self) {
+    self.state.info.should_drain = true;
   }
 
   fn send_local_reply(&mut self, reply: LocalReply) {

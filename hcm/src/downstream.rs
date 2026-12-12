@@ -18,6 +18,10 @@ pub trait DownstreamConnection {
   fn attribute_bool(&self, id: Id) -> Option<bool>;
   /// The cluster manager has the cluster.
   fn cluster_exists(&self, name: &str) -> bool;
+  /// The cluster's total, healthy and degraded hosts at `priority`, if it has the priority.
+  fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)>;
+  /// The index of the worker thread the connection runs on.
+  fn worker_index(&self) -> u32;
 }
 
 thread_local! {
@@ -60,6 +64,14 @@ pub fn cluster_exists(name: &str) -> bool {
   with_connection(|c| c.cluster_exists(name)).unwrap_or(true)
 }
 
+pub fn cluster_host_count(name: &str, priority: u32) -> Option<(usize, usize, usize)> {
+  with_connection(|c| c.cluster_host_count(name, priority)).flatten()
+}
+
+pub fn worker_index() -> u32 {
+  with_connection(|c| c.worker_index()).unwrap_or(0)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
   use super::*;
@@ -76,6 +88,9 @@ pub(crate) mod tests {
     pub ints: HashMap<Id, u64>,
     pub bools: HashMap<Id, bool>,
     pub missing_clusters: Vec<String>,
+    /// Each cluster's host counts by priority.
+    pub host_counts: HashMap<String, Vec<(usize, usize, usize)>>,
+    pub worker_index: u32,
   }
 
   impl DownstreamConnection for FakeConnection {
@@ -116,6 +131,14 @@ pub(crate) mod tests {
 
     fn cluster_exists(&self, name: &str) -> bool {
       !self.missing_clusters.iter().any(|c| c == name)
+    }
+
+    fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)> {
+      self.host_counts.get(name)?.get(priority as usize).copied()
+    }
+
+    fn worker_index(&self) -> u32 {
+      self.worker_index
     }
   }
 
