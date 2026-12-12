@@ -5,6 +5,7 @@
 //! rejected, so that existing configurations load.
 
 use crate::request_headers::{CidrRange, ForwardClientCert, HeaderSettings, InternalAddresses};
+use crate::path::{EscapedSlashes, PathSettings, StripPort};
 use crate::router::{self, RouterSettings};
 use envoy_types::pb::envoy::config::core::v3::scheme_header_transformation::Transformation;
 use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
@@ -13,8 +14,10 @@ use envoy_types::pb::envoy::extensions::filters::network::http_connection_manage
   http_connection_manager::{
     CodecType,
     ForwardClientCertDetails,
+    PathWithEscapedSlashesAction,
     RouteSpecifier,
     ServerHeaderTransformation,
+    StripPortMode,
   },
   http_filter::ConfigType,
   HttpConnectionManager,
@@ -36,6 +39,7 @@ pub struct Config {
   pub router: RouterSettings,
   pub headers: HeaderSettings,
   pub server_header: ServerHeader,
+  pub path: PathSettings,
   pub max_request_headers_kb: u32,
   pub max_request_headers_count: u32,
   /// How long the connection waits for the client to close first after an error reply.
@@ -110,6 +114,7 @@ impl Config {
         Ok(ServerHeaderTransformation::PassThrough) => ServerHeader::PassThrough,
         _ => ServerHeader::Overwrite,
       },
+      path: path_settings(&hcm)?,
       max_request_headers_kb: hcm.max_request_headers_kb.as_ref().map_or(60, |v| v.value),
       max_request_headers_count: common.max_headers_count.as_ref().map_or(100, |v| v.value),
       delayed_close_timeout: hcm.delayed_close_timeout.as_ref().map_or(
@@ -127,6 +132,38 @@ impl Config {
         .collect(),
     })
   }
+}
+
+fn path_settings(hcm: &HttpConnectionManager) -> Result<PathSettings, String> {
+  let strip_any = matches!(
+    hcm.strip_port_mode,
+    Some(StripPortMode::StripAnyHostPort(true))
+  );
+  if strip_any && hcm.strip_matching_host_port {
+    return Err(
+      "only one of strip_matching_host_port or strip_any_host_port can be set".to_string(),
+    );
+  }
+  Ok(PathSettings {
+    normalize_path: hcm.normalize_path.as_ref().is_some_and(|v| v.value),
+    merge_slashes: hcm.merge_slashes,
+    escaped_slashes: match PathWithEscapedSlashesAction::try_from(
+      hcm.path_with_escaped_slashes_action,
+    ) {
+      Ok(PathWithEscapedSlashesAction::RejectRequest) => EscapedSlashes::Reject,
+      Ok(PathWithEscapedSlashesAction::UnescapeAndRedirect) => EscapedSlashes::UnescapeAndRedirect,
+      Ok(PathWithEscapedSlashesAction::UnescapeAndForward) => EscapedSlashes::UnescapeAndForward,
+      _ => EscapedSlashes::KeepUnchanged,
+    },
+    strip_trailing_host_dot: hcm.strip_trailing_host_dot,
+    strip_port: if strip_any {
+      StripPort::Any
+    } else if hcm.strip_matching_host_port {
+      StripPort::Matching
+    } else {
+      StripPort::None
+    },
+  })
 }
 
 fn header_settings(
@@ -357,6 +394,12 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     hcm.forward_client_cert_details = 0;
   }
   hcm.server_header_transformation = 0;
+  hcm.normalize_path = None;
+  hcm.merge_slashes = false;
+  hcm.path_with_escaped_slashes_action = 0;
+  hcm.strip_trailing_host_dot = false;
+  hcm.strip_matching_host_port = false;
+  hcm.strip_port_mode = None;
   hcm.max_request_headers_kb = None;
   hcm.delayed_close_timeout = None;
   if let Some(common) = &mut hcm.common_http_protocol_options {
@@ -740,5 +783,63 @@ mod tests {
     assert_eq!(field_numbers(b""), Vec::<u32>::new());
     // A truncated message stops the scan.
     assert_eq!(field_numbers(b"\x12\x05ab"), Vec::<u32>::new());
+  }
+
+  #[test]
+  fn path_settings() {
+    assert_eq!(parse(&base()).unwrap().path, PathSettings::default());
+    let mut hcm = base();
+    hcm.normalize_path = Some(with(|v: &mut BoolValue| v.value = true));
+    hcm.merge_slashes = true;
+    hcm.path_with_escaped_slashes_action = PathWithEscapedSlashesAction::UnescapeAndRedirect as i32;
+    hcm.strip_trailing_host_dot = true;
+    hcm.strip_matching_host_port = true;
+    let c = parse(&hcm).unwrap();
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    assert_eq!(
+      c.path,
+      PathSettings {
+        normalize_path: true,
+        merge_slashes: true,
+        escaped_slashes: EscapedSlashes::UnescapeAndRedirect,
+        strip_trailing_host_dot: true,
+        strip_port: StripPort::Matching,
+      }
+    );
+    for (action, expected) in [
+      (
+        PathWithEscapedSlashesAction::ImplementationSpecificDefault,
+        EscapedSlashes::KeepUnchanged,
+      ),
+      (
+        PathWithEscapedSlashesAction::KeepUnchanged,
+        EscapedSlashes::KeepUnchanged,
+      ),
+      (
+        PathWithEscapedSlashesAction::RejectRequest,
+        EscapedSlashes::Reject,
+      ),
+      (
+        PathWithEscapedSlashesAction::UnescapeAndForward,
+        EscapedSlashes::UnescapeAndForward,
+      ),
+    ] {
+      hcm.path_with_escaped_slashes_action = action as i32;
+      assert_eq!(parse(&hcm).unwrap().path.escaped_slashes, expected);
+    }
+    hcm.path_with_escaped_slashes_action = 99;
+    assert_eq!(
+      parse(&hcm).unwrap().path.escaped_slashes,
+      EscapedSlashes::KeepUnchanged
+    );
+    hcm.strip_port_mode = Some(StripPortMode::StripAnyHostPort(false));
+    assert_eq!(parse(&hcm).unwrap().path.strip_port, StripPort::Matching);
+    hcm.strip_port_mode = Some(StripPortMode::StripAnyHostPort(true));
+    assert_eq!(
+      parse(&hcm).unwrap_err(),
+      "only one of strip_matching_host_port or strip_any_host_port can be set"
+    );
+    hcm.strip_matching_host_port = false;
+    assert_eq!(parse(&hcm).unwrap().path.strip_port, StripPort::Any);
   }
 }

@@ -10,6 +10,7 @@ pub mod filter;
 pub mod filter_chain;
 pub mod filters;
 pub mod headers;
+pub mod path;
 pub mod request_headers;
 pub mod router;
 pub mod stream;
@@ -87,6 +88,7 @@ impl HcmConfig {
           server_name: config.server_name,
           headers: config.headers.clone(),
           server_header: config.server_header,
+          path: config.path.clone(),
           max_request_headers_count: config.max_request_headers_count as usize,
           max_request_headers_bytes: config.max_request_headers_kb as usize * 1024,
           router: config.router.clone(),

@@ -269,6 +269,22 @@ fn request_check_cases() -> Vec<(&'static str, Vec<Step>)> {
       vec![Step::new(b"QUERY / HTTP/1.1\r\nHost: example.com\r\n\r\n")],
     ),
     ("empty_host", vec![req("/", "Host:\r\n")]),
+    ("path_with_fragment", vec![req("/a#b", host)]),
+    (
+      "path_normalization",
+      vec![
+        req("/a/../exact", host),
+        req("/./b/%2e%2E/exact?x/../y", host),
+        req("/a\\..\\exact", host),
+        req("//sep//x//", host),
+        req("/%41%7a%2f%3F%7e/x;y/..;z/w", host),
+        req("/%%30%30", host),
+        req("/%%300/a", host),
+        req("/a/..;b/exact", host),
+        req("/a/.%2e/../exact%", host),
+      ],
+    ),
+    ("path_normalization_rejects_nul", vec![req("/a%00", host)]),
     ("invalid_authority", vec![req("/", "Host: a/b\r\n")]),
     (
       "authority_with_user_info",

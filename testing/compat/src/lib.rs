@@ -456,6 +456,8 @@ fn hcm_yaml(indent: usize, stat_prefix: &str, recorder: &str, trace: &str) -> St
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
 stat_prefix: {stat_prefix}
+normalize_path: true
+merge_slashes: true
 {ROUTE_CONFIG}
 http_filters:
 - name: recorder

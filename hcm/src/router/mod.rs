@@ -596,7 +596,7 @@ fn final_timeout(
 }
 
 /// `absl::SimpleAtoi` of a millisecond count.
-fn parse_ms(v: &[u8]) -> Option<u64> {
+pub(crate) fn parse_ms(v: &[u8]) -> Option<u64> {
   let v = std::str::from_utf8(v).ok()?.trim_ascii();
   let v = v.strip_prefix('+').unwrap_or(v);
   if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
@@ -608,7 +608,7 @@ fn parse_ms(v: &[u8]) -> Option<u64> {
 const MAX_GRPC_TIMEOUT_VALUE: u64 = 99_999_999;
 
 /// `Grpc::Common::isGrpcRequestHeaders`.
-fn is_grpc_request(h: &HeaderMap) -> bool {
+pub(crate) fn is_grpc_request(h: &HeaderMap) -> bool {
   if !h.contains(b":path") {
     return false;
   }
@@ -1128,7 +1128,7 @@ fn substitution(r: &RegexMatchAndSubstitute) -> Result<(Regex, String), String> 
 }
 
 /// `HeaderUtility::getPortStart`: the last `:`, unless a `]` follows it. The port is not checked.
-fn port_start(host: &str) -> Option<usize> {
+pub(crate) fn port_start(host: &str) -> Option<usize> {
   let i = host.rfind(':')?;
   (!host[i ..].contains(']')).then_some(i)
 }

@@ -8,8 +8,9 @@ use crate::config::ServerHeader;
 use crate::filter::HttpFilterFactory;
 use crate::filter_chain::{ChainOutput, FilterChain};
 use crate::headers::HeaderMap;
+use crate::path::{self, PathAction, PathSettings};
 use crate::request_headers::{self, DownstreamConnection, HeaderSettings};
-use crate::router::{Decision, RouteTable, RouterSettings, Selected};
+use crate::router::{self, Decision, RouteTable, RouterSettings, Selected};
 use crate::stream::{LocalReplyRequest, StreamState};
 use std::sync::Arc;
 
@@ -48,6 +49,7 @@ pub struct Settings {
   pub server_name: String,
   pub server_header: ServerHeader,
   pub headers: HeaderSettings,
+  pub path: PathSettings,
   pub max_request_headers_count: usize,
   pub max_request_headers_bytes: usize,
   pub router: RouterSettings,
@@ -59,6 +61,7 @@ impl Default for Settings {
       server_name: "envoy".to_string(),
       server_header: ServerHeader::default(),
       headers: HeaderSettings::default(),
+      path: PathSettings::default(),
       max_request_headers_count: 100,
       max_request_headers_bytes: 60 * 1024,
       router: RouterSettings::default(),
@@ -491,9 +494,30 @@ impl Connection {
     }
     if let Some((status, details)) = early_rejection(&headers) {
       self.stream = Some(self.new_stream(id, Some(headers)));
-      self.reply_without_decoding(status, Vec::new(), details);
+      self.reply_without_decoding(status, Vec::new(), Vec::new(), details);
       return;
     }
+    let settings = &self.shared.settings.path;
+    let rejection = match path::normalize_path(&mut headers, settings) {
+      PathAction::Continue => None,
+      PathAction::Redirect if !router::is_grpc_request(&headers) => {
+        let location = headers.get(b":path").unwrap_or_default().to_vec();
+        Some((307, vec![(b"location".to_vec(), location)]))
+      },
+      PathAction::Reject | PathAction::Redirect => Some((400, Vec::new())),
+    };
+    if let Some((status, reply_headers)) = rejection {
+      self.stream = Some(self.new_stream(id, Some(headers)));
+      self.reply_without_decoding(
+        status,
+        Vec::new(),
+        reply_headers,
+        "path_normalization_failed",
+      );
+      return;
+    }
+    let listener_port = self.downstream.local.map(|a| a.port());
+    path::normalize_host(&mut headers, settings, listener_port);
     self.mutate_request_headers(&mut headers);
     let mut stream = self.new_stream(id, Some(headers));
     stream
@@ -685,11 +709,17 @@ impl Connection {
     if self.stream.is_none() {
       self.stream = Some(self.new_stream(0, None));
     }
-    self.reply_without_decoding(status, body, details);
+    self.reply_without_decoding(status, body, Vec::new(), details);
   }
 
   /// A local reply on the current stream before its filters decoded anything.
-  fn reply_without_decoding(&mut self, status: u32, body: Vec<u8>, details: &str) {
+  fn reply_without_decoding(
+    &mut self,
+    status: u32,
+    body: Vec<u8>,
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    details: &str,
+  ) {
     let Some(stream) = self.stream.as_mut() else {
       return;
     };
@@ -703,7 +733,7 @@ impl Connection {
       .request_local_reply(LocalReplyRequest {
         filter_index: usize::MAX,
         status,
-        headers: vec![],
+        headers,
         body,
         details: details.to_string(),
       });
@@ -983,9 +1013,17 @@ mod tests {
     behavior: Behavior,
     routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
   ) -> (Connection, Arc<Mutex<Vec<String>>>) {
+    connection_with_settings(behavior, routes, Settings::default())
+  }
+
+  fn connection_with_settings(
+    behavior: Behavior,
+    routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+    settings: Settings,
+  ) -> (Connection, Arc<Mutex<Vec<String>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::new(Shared {
-      settings: Settings::default(),
+      settings,
       routes: Arc::new(RouteTable::new(&routes).unwrap()),
       filters: vec![Box::new(TestFactory {
         behavior,
@@ -1373,6 +1411,121 @@ mod tests {
     h.set(b":method", b"CONNECT");
     h.set(b":path", b"a:443");
     assert_eq!(early_rejection(&h), None);
+  }
+
+  fn path_connection(path: PathSettings) -> Connection {
+    let settings = Settings {
+      path,
+      ..Default::default()
+    };
+    connection_with_settings(Behavior::Pass, route_to("backend"), settings).0
+  }
+
+  #[test]
+  fn normalized_paths_are_forwarded() {
+    let mut c = path_connection(PathSettings {
+      normalize_path: true,
+      merge_slashes: true,
+      ..Default::default()
+    });
+    let t = send(&mut c, b"GET /a/..//b/%2e/c HTTP/1.1\r\nhost: h\r\n\r\n", 1);
+    assert!(t[0].starts_with("UP1:GET /b/c HTTP/1.1\r\n"), "{t:?}");
+  }
+
+  #[test]
+  fn path_normalization_redirects() {
+    let redirect = PathSettings {
+      escaped_slashes: path::EscapedSlashes::UnescapeAndRedirect,
+      ..Default::default()
+    };
+    let mut c = path_connection(redirect.clone());
+    let t = text(&c.on_downstream_data(b"GET /a%2Fb?q HTTP/1.1\r\nhost: h\r\n\r\n", false));
+    assert_eq!(
+      t,
+      vec![
+        "DOWN:HTTP/1.1 307 Temporary Redirect\r\nlocation: /a/b?q\r\ndate: DATE\r\nserver: \
+         envoy\r\ncontent-length: 0\r\n\r\n"
+      ],
+      "a redirect keeps the connection"
+    );
+    assert_eq!(send(&mut c, GET, 1).len(), 1);
+
+    let mut c = path_connection(redirect);
+    let t = text(&c.on_downstream_data(
+      b"POST /a%2fb HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\n\r\n",
+      false,
+    ));
+    assert!(
+      t[0].starts_with("DOWN:HTTP/1.1 400 Bad Request\r\n"),
+      "{t:?}"
+    );
+    assert!(!t[0].contains("location"), "{t:?}");
+    assert_eq!(t[1], "CLOSE_DELAYED");
+  }
+
+  #[test]
+  fn path_normalization_rejects() {
+    for (settings, request) in [
+      (
+        PathSettings::default(),
+        &b"GET /a#f HTTP/1.1\r\nhost: h\r\n\r\n"[..],
+      ),
+      (
+        PathSettings {
+          escaped_slashes: path::EscapedSlashes::Reject,
+          ..Default::default()
+        },
+        b"GET /a%5cb HTTP/1.1\r\nhost: h\r\n\r\n",
+      ),
+      (
+        PathSettings {
+          normalize_path: true,
+          ..Default::default()
+        },
+        b"GET /a%00 HTTP/1.1\r\nhost: h\r\n\r\n",
+      ),
+    ] {
+      let (mut c, log) = connection_with_settings(
+        Behavior::Pass,
+        route_to("backend"),
+        Settings {
+          path: settings,
+          ..Default::default()
+        },
+      );
+      let t = text(&c.on_downstream_data(request, false));
+      assert!(
+        t[0].starts_with("DOWN:HTTP/1.1 400 Bad Request\r\n"),
+        "{t:?}"
+      );
+      assert_eq!(t[1], "CLOSE_DELAYED");
+      assert_eq!(
+        *log.lock().unwrap(),
+        vec!["local_reply(400)", "resp_headers(true)", "complete"]
+      );
+    }
+  }
+
+  #[test]
+  fn hosts_are_normalized_before_routing() {
+    let local: std::net::SocketAddr = "10.0.0.1:8080".parse().unwrap();
+    let downstream = DownstreamConnection {
+      local: Some(local),
+      ..Default::default()
+    };
+    let mut c = path_connection(PathSettings {
+      strip_trailing_host_dot: true,
+      strip_port: path::StripPort::Matching,
+      ..Default::default()
+    });
+    c.set_downstream(downstream.clone());
+    let t = send(&mut c, b"GET / HTTP/1.1\r\nhost: h.:8080\r\n\r\n", 1);
+    assert!(t[0].contains("\r\nhost: h\r\n"), "{t:?}");
+    c.on_upstream_data(1, OK, false);
+    let t = text(&c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h:81\r\n\r\n", false));
+    assert_eq!(t, vec!["CONNECT2:backend"]);
+    let t = text(&c.on_upstream_ready(2));
+    assert!(t[0].contains("\r\nhost: h:81\r\n"), "{t:?}");
   }
 
   #[test]
