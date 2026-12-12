@@ -196,12 +196,10 @@ fn serve_upgrade(
   let has = |s: &str| path.contains(s);
   let accept = |key: &str| {
     use base64::Engine;
-    use sha1::{Digest, Sha1};
-    let digest = Sha1::new()
-      .chain_update(key.as_bytes())
-      .chain_update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-      .finalize();
-    base64::engine::general_purpose::STANDARD.encode(digest)
+    let mut sha = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    sha.update(key.as_bytes());
+    sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64::engine::general_purpose::STANDARD.encode(sha.finish())
   };
   let switch = |accept: Option<String>| {
     let mut r =

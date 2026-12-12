@@ -3,7 +3,6 @@
 
 use crate::headers::HeaderMap;
 use base64::Engine;
-use sha1::{Digest, Sha1};
 
 /// An entry of `upgrade_configs` in the `HttpConnectionManager`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,10 +78,10 @@ pub fn generate_key(random: [u64; 2]) -> String {
 
 /// `WebSocket::computeAccept`: the `sec-websocket-accept` that answers `key` (RFC 6455).
 pub fn compute_accept(key: &[u8]) -> String {
-  let mut sha = Sha1::new();
+  let mut sha = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
   sha.update(key);
   sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-  base64::engine::general_purpose::STANDARD.encode(sha.finalize())
+  base64::engine::general_purpose::STANDARD.encode(sha.finish())
 }
 
 #[cfg(test)]
