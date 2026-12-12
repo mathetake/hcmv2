@@ -13,7 +13,7 @@ use crate::codec::{
   StreamId,
   UnderscoreAction,
 };
-use crate::config::{ServerHeader, TimeoutSettings};
+use crate::config::{AccessLogFlush, ServerHeader, TimeoutSettings};
 use crate::filter::HttpFilterFactory;
 use crate::filter_chain::{ChainOutput, FilterChain};
 use crate::format::{StreamInfo, UpstreamHost};
@@ -42,6 +42,7 @@ use crate::scheduler::FilterEvents;
 use crate::stream::{Info, LocalReplyRequest, StreamState, UpstreamTry};
 use crate::timers::Wake;
 use crate::upgrade::{self, UpgradeConfig};
+use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -121,6 +122,7 @@ pub struct Settings {
   pub proxy_status: Option<crate::proxy_status::ProxyStatus>,
   /// `early_header_mutation_extensions`.
   pub early_header_mutations: router::mutation::HeaderMutationRules,
+  pub access_log_flush: AccessLogFlush,
 }
 
 impl Default for Settings {
@@ -143,6 +145,7 @@ impl Default for Settings {
       proxy_100_continue: false,
       proxy_status: None,
       early_header_mutations: Default::default(),
+      access_log_flush: AccessLogFlush::default(),
     }
   }
 }
@@ -246,6 +249,8 @@ enum Timer {
   /// The `max_stream_duration_timer_` of the try on the upstream connection, from its connection
   /// on.
   UpstreamDuration(UpstreamId),
+  /// `access_log_flush_timer_`: the stream is logged each time it fires.
+  AccessLogFlush,
 }
 
 /// Timers whose deadline moves with activity. Moving the deadline later leaves the armed timer
@@ -1472,6 +1477,13 @@ impl Connection {
       upgrade::is_upgrade(&headers).then(|| headers.get(b"upgrade").unwrap_or_default().to_vec());
     let mut stream = self.new_stream(id, Some(headers), true, end_stream, remote);
     self.refresh_route_timeouts(stream.chain.state_mut());
+    if self.shared.settings.access_log_flush.on_new_request {
+      log_state(
+        &self.shared,
+        stream.chain.state_mut(),
+        AccessLogType::DownstreamStart,
+      );
+    }
     if let Some(upgrade_type) = upgrade_type {
       // Without a route, the router replies 404 instead.
       if let Some(selected) = stream.chain.state_mut().route().cloned() {
@@ -1834,11 +1846,19 @@ impl Connection {
           };
           let state = stream.chain.state_mut();
           state.info.response_code = status_code(&h);
+          let tunnel = upgrade::is_upgrade(&h);
+          state.response_headers = Some(h);
+          if tunnel && self.shared.settings.access_log_flush.on_tunnel_established {
+            log_state(
+              &self.shared,
+              state,
+              AccessLogType::DownstreamTunnelSuccessfullyEstablished,
+            );
+          }
           state.info.timing.first_downstream_tx = Some(now);
           if end_stream {
             state.info.timing.last_downstream_tx = Some(now);
           }
-          state.response_headers = Some(h);
           false
         },
         ChainOutput::ResponseData { data, end_stream } => {
@@ -2051,6 +2071,7 @@ impl Connection {
           },
           Timer::ConnectionDuration => self.on_connection_duration(),
           Timer::Drain => self.on_drain_timeout(),
+          Timer::AccessLogFlush => self.on_access_log_flush(),
           Timer::Shadow(id) => self.on_shadow_timeout(id),
           Timer::Callout(id) => self.on_callout_timeout(id),
           Timer::UpstreamDuration(id) => {
@@ -2163,6 +2184,10 @@ impl Connection {
       self.duration_timer = true;
       self.duration_ms = t.max_stream_duration_ms;
     }
+    let interval_ms = self.shared.settings.access_log_flush.interval_ms;
+    if interval_ms > 0 {
+      self.arm(Timer::AccessLogFlush, interval_ms);
+    }
     self.requests += 1;
     let max = self.shared.settings.max_requests_per_connection;
     self.last_stream |= self.soft_drain || (max > 0 && self.requests >= max);
@@ -2176,6 +2201,7 @@ impl Connection {
     self.disarm(Timer::Request);
     self.disarm(Timer::RequestHeaders);
     self.disarm(Timer::StreamDuration);
+    self.disarm(Timer::AccessLogFlush);
     let idle_ms = self.shared.settings.timeouts.idle_ms;
     if !self.closed && idle_ms > 0 {
       self.set_deadline(Timer::ConnectionIdle, idle_ms);
@@ -3005,15 +3031,31 @@ impl Connection {
 
   /// `ActiveStream::log(DownstreamEnd)`, when the stream is done.
   fn log_stream(&self, stream: &mut ActiveStream) {
-    let logs = &self.shared.settings.access_logs;
-    if logs.is_empty() {
+    if self.shared.settings.access_logs.is_empty() {
       return;
     }
     let state = stream.chain.state_mut();
-    let now = self.shared.env.monotonic_nanos();
-    state.info.timing.end.get_or_insert(now);
-    let env = &self.shared.env;
-    state.log(logs, &mut || env.random());
+    state
+      .info
+      .timing
+      .end
+      .get_or_insert(self.shared.env.monotonic_nanos());
+    log_state(&self.shared, state, AccessLogType::DownstreamEnd);
+  }
+
+  /// `access_log_flush_timer_` fired: the stream is logged, unless its headers are not in yet.
+  fn on_access_log_flush(&mut self) {
+    if let Some(s) = self.stream.as_mut() {
+      log_state(
+        &self.shared,
+        s.chain.state_mut(),
+        AccessLogType::DownstreamPeriodic,
+      );
+    }
+    self.arm(
+      Timer::AccessLogFlush,
+      self.shared.settings.access_log_flush.interval_ms,
+    );
   }
 
   fn protocol_error(&mut self, e: CodecError) {
@@ -3073,6 +3115,14 @@ impl Connection {
     let out = stream.chain.poll();
     self.apply(out);
     self.maybe_finish();
+  }
+}
+
+/// `ActiveStream::log`.
+fn log_state(shared: &Shared, state: &mut StreamState, log_type: AccessLogType) {
+  let logs = &shared.settings.access_logs;
+  if !logs.is_empty() {
+    state.log(logs, log_type, &mut || shared.env.random());
   }
 }
 
@@ -9135,6 +9185,104 @@ mod tests {
         .lines()
         .map(str::to_string)
         .collect()
+    }
+
+    fn flushing(flush: AccessLogFlush, upgrades: bool) -> (Connection, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = config_with(None, "%ACCESS_LOG_TYPE% %RESPONSE_CODE% %REQ(:PATH)%\n");
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        access_logs: vec![Arc::new(log)],
+        access_log_flush: flush,
+        upgrades: if upgrades {
+          vec![crate::upgrade::UpgradeConfig {
+            upgrade_type: "websocket".to_string(),
+            enabled: true,
+          }]
+        } else {
+          Vec::new()
+        },
+        ..test_settings()
+      };
+      let (c, ..) = connection_with_clock(Behavior::Pass, route_to("backend"), settings);
+      (c, sink)
+    }
+
+    fn flush_timer(a: &[Action]) -> Option<u64> {
+      a.iter().find_map(|a| match a {
+        Action::SetTimer { token, ms: 100 } => Some(*token),
+        _ => None,
+      })
+    }
+
+    #[test]
+    fn streams_are_logged_at_their_start_and_periodically_if_asked() {
+      let (mut c, sink) = flushing(
+        AccessLogFlush {
+          on_new_request: true,
+          interval_ms: 100,
+          ..Default::default()
+        },
+        false,
+      );
+      let a = c.on_downstream_data(b"GET /p HTTP/1.1\r\n", false);
+      let first = flush_timer(&a).expect("the stream arms the flush timer");
+      assert_eq!(
+        c.on_timer(first),
+        [Action::SetTimer {
+          token: first + 1,
+          ms: 100
+        }],
+        "no stream to log before its headers"
+      );
+      assert_eq!(lines(&sink), Vec::<String>::new());
+      c.on_downstream_data(b"host: h\r\n\r\n", false);
+      assert_eq!(lines(&sink), ["DownstreamStart 0 /p"]);
+      let next = flush_timer(&c.on_timer(first + 1)).unwrap();
+      assert_eq!(lines(&sink), ["DownstreamPeriodic 0 /p"]);
+      c.on_upstream_ready(1);
+      let a = c.on_upstream_data(1, OK, false);
+      assert!(a.contains(&Action::CancelTimer(next)), "{a:?}");
+      assert_eq!(lines(&sink), ["DownstreamEnd 200 /p"]);
+
+      let (mut c, sink) = flushing(AccessLogFlush::default(), false);
+      let a = c.on_downstream_data(GET, false);
+      assert_eq!(flush_timer(&a), None);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, OK, false);
+      assert_eq!(lines(&sink), ["DownstreamEnd 200 /"]);
+    }
+
+    #[test]
+    fn a_stream_is_logged_when_its_tunnel_opens_if_asked() {
+      const WS: &[u8] = b"GET /ws HTTP/1.1\r\nhost: h\r\nconnection: Upgrade\r\nupgrade: \
+        websocket\r\nsec-websocket-key: k\r\n\r\n";
+      const SWITCH: &[u8] =
+        b"HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n";
+      let tunnel = AccessLogFlush {
+        on_tunnel_established: true,
+        ..Default::default()
+      };
+      let (mut c, sink) = flushing(tunnel, true);
+      c.on_downstream_data(WS, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, SWITCH, false);
+      assert_eq!(
+        lines(&sink),
+        ["DownstreamTunnelSuccessfullyEstablished 101 /ws"]
+      );
+
+      let (mut c, sink) = flushing(tunnel, false);
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, OK, false);
+      assert_eq!(lines(&sink), ["DownstreamEnd 200 /"], "no tunnel");
+
+      let (mut c, sink) = flushing(AccessLogFlush::default(), true);
+      c.on_downstream_data(WS, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, SWITCH, false);
+      assert_eq!(lines(&sink), Vec::<String>::new());
     }
 
     #[test]

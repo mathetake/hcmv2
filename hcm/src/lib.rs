@@ -177,6 +177,7 @@ impl HcmConfig {
           http1: config.http1.clone(),
           proxy_100_continue: config.proxy_100_continue,
           proxy_status: config.proxy_status.clone(),
+          access_log_flush: config.access_log_flush,
           early_header_mutations: router::mutation::HeaderMutationRules::new(
             &config.early_header_mutations,
           )?,

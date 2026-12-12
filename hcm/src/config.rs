@@ -83,6 +83,7 @@ pub struct Config {
   pub proxy_100_continue: bool,
   /// `proxy_status_config`.
   pub proxy_status: Option<ProxyStatus>,
+  pub access_log_flush: AccessLogFlush,
   /// The mutations of `early_header_mutation_extensions`, checked by
   /// [`HeaderMutationRules::new`].
   pub early_header_mutations: Vec<HeaderMutation>,
@@ -237,6 +238,7 @@ impl Config {
     Ok(Self {
       stat_prefix: hcm.stat_prefix.clone(),
       early_header_mutations: early_header_mutations(&hcm)?,
+      access_log_flush: access_log_flush(&hcm)?,
       proxy_status: hcm
         .proxy_status_config
         .as_ref()
@@ -428,6 +430,55 @@ fn header_settings(
       .iter()
       .map(|h| h.to_ascii_lowercase().into_bytes())
       .collect(),
+  })
+}
+
+/// When streams are logged besides at their end: `access_log_options`, or the deprecated fields it
+/// replaces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccessLogFlush {
+  pub on_new_request: bool,
+  pub on_tunnel_established: bool,
+  /// 0 for no periodic logs.
+  pub interval_ms: u64,
+}
+
+#[allow(deprecated)]
+fn access_log_flush(hcm: &HttpConnectionManager) -> Result<AccessLogFlush, String> {
+  let (on_new_request, on_tunnel_established, interval) = match &hcm.access_log_options {
+    Some(o) => {
+      if hcm.flush_access_log_on_new_request {
+        return Err(
+          "Only one of flush_access_log_on_new_request or access_log_options can be specified."
+            .to_string(),
+        );
+      }
+      if hcm.access_log_flush_interval.is_some() {
+        return Err(
+          "Only one of access_log_flush_interval or access_log_options can be specified."
+            .to_string(),
+        );
+      }
+      (
+        o.flush_access_log_on_new_request,
+        o.flush_log_on_tunnel_successfully_established,
+        o.access_log_flush_interval.as_ref(),
+      )
+    },
+    None => (
+      hcm.flush_access_log_on_new_request,
+      false,
+      hcm.access_log_flush_interval.as_ref(),
+    ),
+  };
+  let interval_ms = interval.map_or(0, millis);
+  if interval.is_some() && interval_ms == 0 {
+    return Err("access_log_flush_interval must be at least 1ms".to_string());
+  }
+  Ok(AccessLogFlush {
+    on_new_request,
+    on_tunnel_established,
+    interval_ms,
   })
 }
 
@@ -815,6 +866,12 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.request_headers_timeout = None;
   hcm.http1_safe_max_connection_duration = false;
   hcm.early_header_mutation_extensions.clear();
+  hcm.access_log_options = None;
+  #[allow(deprecated)]
+  {
+    hcm.access_log_flush_interval = None;
+    hcm.flush_access_log_on_new_request = false;
+  }
   // Without tracing, the UUID extension only generates request IDs, as HCM v2 does.
   if hcm.request_id_extension.as_ref().is_none_or(|r| {
     r.typed_config
@@ -899,6 +956,7 @@ mod tests {
   };
   use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::{
     http_connection_manager::{
+      HcmAccessLogOptions,
       InternalAddressConfig,
       ProxyStatusConfig,
       Tracing,
@@ -1133,10 +1191,9 @@ mod tests {
     };
     let mut hcm = base();
     hcm.access_log = vec![log(StdoutAccessLog::type_url())];
-    hcm.access_log_options = Some(Default::default());
     let c = parse(&hcm).unwrap();
     assert_eq!(c.access_log.len(), 1);
-    assert_eq!(c.unsupported, vec!["access_log_options"]);
+    assert_eq!(c.access_log_flush, AccessLogFlush::default());
     hcm
       .access_log
       .push(log("type.googleapis.com/x.Y".to_string()));
@@ -1383,6 +1440,69 @@ mod tests {
         "scheme_header_transformation"
       ]
     );
+  }
+
+  #[test]
+  #[allow(deprecated)]
+  fn access_log_options() {
+    let duration = |seconds, nanos| {
+      Some(with(
+        |d: &mut envoy_types::pb::google::protobuf::Duration| {
+          d.seconds = seconds;
+          d.nanos = nanos;
+        },
+      ))
+    };
+    let mut hcm = base();
+    hcm.access_log_options = Some(with(|o: &mut HcmAccessLogOptions| {
+      o.flush_access_log_on_new_request = true;
+      o.flush_log_on_tunnel_successfully_established = true;
+      o.access_log_flush_interval = duration(1, 500_000_000);
+    }));
+    let c = parse(&hcm).unwrap();
+    assert_eq!(
+      c.access_log_flush,
+      AccessLogFlush {
+        on_new_request: true,
+        on_tunnel_established: true,
+        interval_ms: 1500,
+      }
+    );
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+
+    hcm.flush_access_log_on_new_request = true;
+    assert_eq!(
+      parse(&hcm).unwrap_err(),
+      "Only one of flush_access_log_on_new_request or access_log_options can be specified."
+    );
+    hcm.flush_access_log_on_new_request = false;
+    hcm.access_log_flush_interval = duration(1, 0);
+    assert_eq!(
+      parse(&hcm).unwrap_err(),
+      "Only one of access_log_flush_interval or access_log_options can be specified."
+    );
+
+    hcm.access_log_options = None;
+    hcm.flush_access_log_on_new_request = true;
+    let c = parse(&hcm).unwrap();
+    assert_eq!(
+      c.access_log_flush,
+      AccessLogFlush {
+        on_new_request: true,
+        on_tunnel_established: false,
+        interval_ms: 1000,
+      }
+    );
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    hcm.access_log_flush_interval = duration(0, 1_000_000);
+    assert_eq!(parse(&hcm).unwrap().access_log_flush.interval_ms, 1);
+    for short in [duration(0, 999_999), duration(-1, 0)] {
+      hcm.access_log_flush_interval = short;
+      assert_eq!(
+        parse(&hcm).unwrap_err(),
+        "access_log_flush_interval must be at least 1ms"
+      );
+    }
   }
 
   #[test]

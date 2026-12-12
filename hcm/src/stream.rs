@@ -767,10 +767,15 @@ impl StreamState {
   }
 
   /// Writes the stream's access logs, as of its end.
-  pub fn log(&mut self, logs: &[Arc<AccessLog>], random: &mut dyn FnMut() -> u64) {
+  pub fn log(
+    &mut self,
+    logs: &[Arc<AccessLog>],
+    log_type: AccessLogType,
+    random: &mut dyn FnMut() -> u64,
+  ) {
     self.route();
     let mut info = self.route_info();
-    info.log_type = AccessLogType::DownstreamEnd;
+    info.log_type = log_type;
     let ctx = Context {
       request_headers: self.request_headers.as_ref(),
       response_headers: self.response_headers.as_ref(),

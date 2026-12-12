@@ -2871,6 +2871,28 @@ request_id_extension:
         ),
       ],
     ),
+    (
+      Additions {
+        hcm: "access_log_options: {flush_access_log_on_new_request: true, \
+              flush_log_on_tunnel_successfully_established: true}",
+        ..Additions::default()
+      },
+      vec![
+        ("access_log_on_new_request", vec![get("/")]),
+        (
+          "access_log_on_new_request_without_a_route",
+          vec![req("/", "Host: noroute.example.com\r\n")],
+        ),
+        (
+          "access_log_on_new_request_redirected",
+          vec![req("/ir/found", "Host: redirects.example.com\r\n")],
+        ),
+        (
+          "access_log_on_tunnel_established",
+          vec![websocket("/ws", ""), raw("ping")],
+        ),
+      ],
+    ),
   ]
 }
 
