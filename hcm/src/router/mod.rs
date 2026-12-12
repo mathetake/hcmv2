@@ -289,11 +289,26 @@ impl Selected {
   }
 }
 
+/// The router's timers for a forwarded request, `TimeoutData` and `timeout_response_code_`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Timeouts {
+  /// The route timeout in milliseconds, from the end of the request to the end of the response;
+  /// 0 for none.
+  pub global_ms: u64,
+  /// The per-try timeout in milliseconds, from when the request is complete and has an upstream
+  /// connection; 0 for none.
+  pub per_try_ms: u64,
+  /// A per-try timeout does not end the try, since the router would hedge.
+  pub hedge_on_per_try_timeout: bool,
+  /// A timeout replies 204 instead of 504, for `x-envoy-upstream-rq-timeout-alt-response`.
+  pub alt_response: bool,
+}
+
 /// What the router does with a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
   /// Send the request, as the route changed it, to the cluster.
-  Forward { cluster: String },
+  Forward { cluster: String, timeouts: Timeouts },
   /// Reply locally, as the router's `sendLocalReply` does.
   Reply {
     status: u32,
@@ -528,8 +543,8 @@ impl RouteTable {
           return reply;
         }
         let cluster = s.cluster.clone().unwrap_or_default();
-        self.finalize_request_headers(s, vh, route, f, headers, settings);
-        return Decision::Forward { cluster };
+        let timeouts = self.finalize_request_headers(s, vh, route, f, headers, settings);
+        return Decision::Forward { cluster, timeouts };
       },
       RouteActionKind::DirectResponse { status, body } => (*status, body.clone(), None),
       RouteActionKind::Redirect(r) => (r.status, Vec::new(), Some(r.as_ref())),
@@ -570,7 +585,7 @@ impl RouteTable {
     f: &Forward,
     h: &mut HeaderMap,
     settings: &RouterSettings,
-  ) {
+  ) -> Timeouts {
     let per_try_timeout_ms = f.per_try_timeout_ms.or(vh.per_try_timeout_ms).unwrap_or(0);
     let mut hedge_on_per_try_timeout = f
       .hedge_on_per_try_timeout
@@ -583,7 +598,8 @@ impl RouteTable {
       _ => {},
     }
     h.remove(HEDGE);
-    final_timeout(f, per_try_timeout_ms, hedge_on_per_try_timeout, h, settings);
+    let (global_ms, per_try_ms) =
+      final_timeout(f, per_try_timeout_ms, hedge_on_per_try_timeout, h, settings);
     if vh.attempt_count_in_request {
       h.set_in_place(ATTEMPT_COUNT, b"1");
     }
@@ -643,9 +659,16 @@ impl RouteTable {
       h.set_in_place(b":path", new_path.as_bytes());
     }
 
+    let alt_response = h.contains(b"x-envoy-upstream-rq-timeout-alt-response");
     // The router consumes these after choosing a host, so they never reach the upstream.
     for consumed in CONSUMED_HEADERS {
       h.remove(consumed);
+    }
+    Timeouts {
+      global_ms,
+      per_try_ms,
+      hedge_on_per_try_timeout,
+      alt_response,
     }
   }
 
@@ -701,7 +724,7 @@ fn final_timeout(
   hedge_on_per_try_timeout: bool,
   h: &mut HeaderMap,
   settings: &RouterSettings,
-) {
+) -> (u64, u64) {
   let grpc = is_grpc_request(h);
   let mut global = match f.max_grpc_timeout_ms {
     Some(max) if grpc => {
@@ -757,6 +780,7 @@ fn final_timeout(
       h.set_in_place(b"grpc-timeout", grpc_timeout_value(expected).as_bytes());
     }
   }
+  (global, per_try)
 }
 
 /// `absl::SimpleAtoi` of a millisecond count.

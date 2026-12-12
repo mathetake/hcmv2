@@ -14,6 +14,7 @@ pub mod path;
 pub mod request_headers;
 pub mod router;
 pub mod stream;
+pub mod timers;
 
 use config::Config;
 use connection::{
@@ -30,6 +31,7 @@ use request_headers::DownstreamConnection;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
+use timers::{TimerService, Wake};
 
 declare_network_filter_init_functions!(init, new_network_filter_config);
 
@@ -111,6 +113,8 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       connection: Connection::new(self.shared.clone()),
       delayed_close_timeout: self.delayed_close_timeout,
       upstreams: Vec::new(),
+      waker: None,
+      timers: Vec::new(),
     })
   }
 }
@@ -120,6 +124,18 @@ struct HcmFilter {
   delayed_close_timeout: Duration,
   /// The connection's upstream IDs and the Envoy IDs of their connections.
   upstreams: Vec<(UpstreamId, u64)>,
+  /// The filter's scheduler, which timers fire through.
+  waker: Option<Arc<dyn Wake>>,
+  /// The connection's timer tokens and their handles in the timer service.
+  timers: Vec<(u64, u64)>,
+}
+
+struct SchedulerWaker<S>(S);
+
+impl<S: EnvoyNetworkFilterScheduler> Wake for SchedulerWaker<S> {
+  fn wake(&self, event_id: u64) {
+    self.0.commit(event_id);
+  }
 }
 
 type DataStatus = abi::envoy_dynamic_module_type_on_network_filter_data_status;
@@ -198,6 +214,21 @@ impl HcmFilter {
               FlushWrite
             },
           );
+          vec![]
+        },
+        Action::SetTimer { token, ms } => {
+          let waker = self
+            .waker
+            .get_or_insert_with(|| Arc::new(SchedulerWaker(envoy.new_scheduler())))
+            .clone();
+          let handle = TimerService::global().schedule(Duration::from_millis(ms), waker, token);
+          self.timers.push((token, handle));
+          vec![]
+        },
+        Action::CancelTimer(token) => {
+          if let Some(i) = self.timers.iter().position(|(t, _)| *t == token) {
+            TimerService::global().cancel(self.timers.swap_remove(i).1);
+          }
           vec![]
         },
       };
@@ -307,8 +338,19 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     }
   }
 
+  fn on_scheduled(&mut self, envoy: &mut ENF, event_id: u64) {
+    if let Some(i) = self.timers.iter().position(|(t, _)| *t == event_id) {
+      self.timers.swap_remove(i);
+      let actions = self.connection.on_timer(event_id);
+      self.run(envoy, actions);
+    }
+  }
+
   fn on_destroy(&mut self, _: &mut ENF) {
     self.connection.on_close();
+    for (_, handle) in self.timers.drain(..) {
+      TimerService::global().cancel(handle);
+    }
   }
 }
 

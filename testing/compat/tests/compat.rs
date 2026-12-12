@@ -219,6 +219,29 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
          5xx\r\nx-envoy-retry-on: bogus\r\n",
       )],
     ),
+    ("route_timeout", vec![req("/slow", host), req("/", host)]),
+    (
+      "route_timeout_alt_response",
+      vec![req(
+        "/slow",
+        "Host: example.com\r\nx-forwarded-for: \
+         10.0.0.1\r\nx-envoy-upstream-rq-timeout-alt-response: 1\r\n",
+      )],
+    ),
+    (
+      "route_timeout_from_header",
+      vec![req(
+        "/slow-no-timeout",
+        "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-upstream-rq-timeout-ms: 200\r\n",
+      )],
+    ),
+    ("per_try_timeout", vec![req("/slow-per-try", host)]),
+    ("hedge_on_per_try_timeout", vec![req("/slow-hedge", host)]),
+    ("no_route_timeout", vec![req("/slow-no-timeout", host)]),
+    (
+      "timeout_after_response_started",
+      vec![req("/slow-body", host)],
+    ),
     (
       "attempt_count",
       vec![

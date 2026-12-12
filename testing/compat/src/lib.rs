@@ -26,6 +26,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `/close`: 200 with `connection: close`, then closes.
 /// - `/extra`: 200 followed by bytes that are not a response.
 /// - `/repeated`: 200 with repeated headers, some of which Envoy keeps inline.
+/// - `/slow...`: 200 after a second.
+/// - `/slow-body...`: the head and part of a chunked body, the rest after a second.
 /// - anything else: 200 with `x-backend: 1` and body `ok`.
 pub struct Backend {
   pub port: u16,
@@ -60,6 +62,15 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
     };
     let head = raw.starts_with(b"HEAD ");
     log.lock().unwrap().push(raw);
+    if path.starts_with("/slow-body") {
+      let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n");
+      std::thread::sleep(std::time::Duration::from_secs(1));
+      let _ = conn.write_all(b"1\r\nb\r\n0\r\n\r\n");
+      continue;
+    }
+    if path.starts_with("/slow") {
+      std::thread::sleep(std::time::Duration::from_secs(1));
+    }
     let response: Vec<u8> = match path.as_str() {
       "/echo" => {
         let mut r =
@@ -377,6 +388,20 @@ const ROUTE_CONFIG: &str = r#"route_config:
       response_headers_to_add: [{header: {key: x-direct, value: "1"}}]
     - match: {prefix: "/empty-direct"}
       direct_response: {status: 204}
+    - match: {prefix: "/slow-per-try"}
+      route:
+        cluster: backend
+        retry_policy: {per_try_timeout: 0.2s}
+    - match: {prefix: "/slow-hedge"}
+      route:
+        cluster: backend
+        timeout: 2s
+        retry_policy: {per_try_timeout: 0.2s}
+        hedge_policy: {hedge_on_per_try_timeout: true}
+    - match: {prefix: "/slow-no-timeout"}
+      route: {cluster: backend, timeout: 0s}
+    - match: {prefix: "/slow"}
+      route: {cluster: backend, timeout: 0.3s}
     - match: {prefix: "/redirect"}
       redirect: {host_redirect: new.example.com, path_redirect: /moved}
     - match: {prefix: "/https"}

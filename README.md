@@ -11,9 +11,11 @@ Early. It speaks HTTP/1.1 only, parsed with `httparse`. It is the last filter of
 and sends requests upstream over connections it takes from, and returns to, the cluster's TCP
 connection pool, through the network filter upstream ABI. It routes with an inline
 `route_config` as Envoy's router does: virtual hosts, route matches, redirects, direct responses,
-weighted clusters, header changes, host and path rewrites and the router's timeout headers. It
-also adjusts request and response headers (`x-forwarded-for`, `x-request-id`, `via`, internal
-headers and so on) as the HTTP connection manager does.
+weighted clusters, header changes, host and path rewrites, and the route and per-try timeouts
+with their headers. It also normalizes paths and adjusts request and response headers
+(`x-forwarded-for`, `x-request-id`, `via`, internal headers and so on) as the HTTP connection
+manager does. Network filters have no timer ABI, so timers run on a thread of the module that
+wakes the filter through its scheduler, on the filter's worker thread.
 [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) lists where it behaves differently from Envoy's HTTP
 connection manager.
 
