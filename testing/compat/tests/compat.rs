@@ -86,6 +86,10 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     ),
     ("vhost_case", vec![req("/", "Host: OTHER.Example.com\r\n")]),
     (
+      "tls_format_without_tls",
+      vec![req("/info", "Host: tls.example.com\r\n")],
+    ),
+    (
       "internal_only_headers",
       vec![req(
         "/",
@@ -2916,6 +2920,10 @@ fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         (
           "mtls_tls_context_match",
           vec![req("/", "Host: tls.example.com\r\n")],
+        ),
+        (
+          "mtls_tls_format",
+          vec![req("/info", "Host: tls.example.com\r\n")],
         ),
       ],
     ),

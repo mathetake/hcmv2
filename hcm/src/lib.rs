@@ -270,11 +270,6 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       waker: None,
       timers: Vec::new(),
       handshake_read: false,
-      describes_client_certs: matches!(
-        self.shared.settings.headers.forward_client_cert,
-        request_headers::ForwardClientCert::AppendForward
-          | request_headers::ForwardClientCert::SanitizeSet
-      ),
     })
   }
 
@@ -303,8 +298,6 @@ struct HcmFilter {
   waker: Option<Arc<dyn Wake>>,
   /// The connection's timer tokens and their handles in the timer service.
   timers: Vec<(u64, u64)>,
-  /// Whether `x-forwarded-client-cert` describes the client certificate.
-  describes_client_certs: bool,
   /// Whether the connection's TLS handshake, done by its first data, was read.
   handshake_read: bool,
 }
@@ -321,9 +314,7 @@ impl HcmFilter {
       && envoy
         .get_attribute_bool(abi::envoy_dynamic_module_type_attribute_id::ConnectionMtls)
         .unwrap_or(false);
-    downstream.certificates = (downstream.peer_certificate_presented
-      && self.describes_client_certs)
-      .then(|| Arc::new(certificates(envoy)));
+    downstream.certificates = downstream.ssl.then(|| Arc::new(certificates(envoy)));
     self.connection.set_downstream(downstream);
   }
 }
@@ -520,6 +511,12 @@ fn certificates<ENF: EnvoyNetworkFilter>(envoy: &ENF) -> request_headers::Certif
       .collect()
   };
   request_headers::Certificates {
+    tls_version: text(
+      envoy.get_attribute_string(abi::envoy_dynamic_module_type_attribute_id::ConnectionTlsVersion),
+    ),
+    local_subject: text(envoy.get_attribute_string(
+      abi::envoy_dynamic_module_type_attribute_id::ConnectionSubjectLocalCertificate,
+    )),
     local_uri_sans: texts(envoy.get_ssl_local_uri_sans()),
     peer_digest: text(envoy.get_attribute_string(
       abi::envoy_dynamic_module_type_attribute_id::ConnectionSha256PeerCertificateDigest,

@@ -22,13 +22,15 @@ pub struct DownstreamConnection {
   pub id: u64,
   /// The SNI of a TLS connection.
   pub requested_server_name: String,
-  /// The certificates of a mutual TLS connection, for `x-forwarded-client-cert`.
+  /// What the handshake of a TLS connection settled.
   pub certificates: Option<Arc<Certificates>>,
 }
 
-/// What `x-forwarded-client-cert` can tell of a mutual TLS connection's certificates.
+/// A TLS connection's version and certificates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Certificates {
+  pub tls_version: String,
+  pub local_subject: String,
   pub local_uri_sans: Vec<String>,
   /// The hex SHA-256 digest of the peer certificate.
   pub peer_digest: String,
@@ -554,7 +556,7 @@ fn xfcc_json(c: &Certificates, details: ClientCertDetails, out: &mut Vec<u8>) {
 }
 
 /// `PercentEncoding::urlEncode`: every byte but alphanumerics and `*-._` is percent-encoded.
-fn url_encode(s: &str) -> String {
+pub(crate) fn url_encode(s: &str) -> String {
   let mut out = String::with_capacity(s.len());
   for &b in s.as_bytes() {
     if b.is_ascii_alphanumeric() || b"*-._".contains(&b) {
@@ -1273,6 +1275,8 @@ mod tests {
 
   fn certificates() -> Certificates {
     Certificates {
+      tls_version: "TLSv1.3".into(),
+      local_subject: "CN=proxy".into(),
       local_uri_sans: vec!["spiffe://e/proxy".into()],
       peer_digest: "abcd".into(),
       peer_subject: "CN=client,O=test".into(),

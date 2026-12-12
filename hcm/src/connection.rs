@@ -1395,6 +1395,7 @@ impl Connection {
         local: self.downstream.local,
         connection_id: self.downstream.id,
         requested_server_name: self.downstream.requested_server_name.as_str().into(),
+        certificates: self.downstream.certificates.clone(),
         timing,
         http10: self.codec.http10(),
         ..Default::default()
@@ -1620,6 +1621,7 @@ impl Connection {
         local: self.downstream.local,
         connection_id: self.downstream.id,
         requested_server_name: &self.downstream.requested_server_name,
+        certificates: self.downstream.certificates.as_deref(),
         ..StreamInfo::default()
       };
       early.apply(h, &info);

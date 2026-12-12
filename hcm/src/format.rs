@@ -4,6 +4,7 @@
 use crate::filter_state::{FilterState, Object};
 use crate::headers::HeaderMap;
 use crate::metadata::{self, Metadata, Step};
+use crate::request_headers::{url_encode, Certificates};
 use crate::response_flags::ResponseFlags;
 use envoy_types::pb::envoy::config::core::v3::substitution_format_string::Format as FormatCase;
 use envoy_types::pb::envoy::config::core::v3::SubstitutionFormatString;
@@ -32,6 +33,8 @@ pub struct StreamInfo<'a> {
   pub local: Option<SocketAddr>,
   pub connection_id: u64,
   pub requested_server_name: &'a str,
+  /// What the handshake of a TLS connection settled.
+  pub certificates: Option<&'a Certificates>,
   /// The name of the picked route's virtual host, if a route is picked.
   pub virtual_host_name: Option<&'a str>,
   /// The picked route's name, if a route is picked.
@@ -240,6 +243,7 @@ enum Piece {
   UpstreamHost(HostPart),
   ConnectionId,
   RequestedServerName,
+  Tls(TlsField),
   Hostname(Option<String>),
   UniqueId,
   StreamId,
@@ -275,6 +279,21 @@ enum Piece {
   },
   /// A command HCM v2 knows no value for.
   Nothing,
+}
+
+/// What a `DOWNSTREAM_*` TLS command reads of the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TlsField {
+  PeerUriSan,
+  PeerDnsSan,
+  LocalUriSan,
+  PeerSubject,
+  LocalSubject,
+  PeerIssuer,
+  Version,
+  PeerFingerprint256,
+  PeerCert,
+  PeerCertChain,
 }
 
 /// How `%FILTER_STATE%` gives an object.
@@ -492,28 +511,19 @@ const UNSUPPORTED: &[&str] = &[
   "UPSTREAM_LOCAL_URI_SAN",
   "UPSTREAM_LOCAL_DNS_SAN",
   "UPSTREAM_LOCAL_IP_SAN",
-  "DOWNSTREAM_PEER_URI_SAN",
-  "DOWNSTREAM_PEER_DNS_SAN",
   "DOWNSTREAM_PEER_IP_SAN",
   "DOWNSTREAM_PEER_EMAIL_SAN",
   "DOWNSTREAM_PEER_OTHERNAME_SAN",
-  "DOWNSTREAM_LOCAL_URI_SAN",
   "DOWNSTREAM_LOCAL_DNS_SAN",
   "DOWNSTREAM_LOCAL_IP_SAN",
   "DOWNSTREAM_LOCAL_EMAIL_SAN",
   "DOWNSTREAM_LOCAL_OTHERNAME_SAN",
-  "DOWNSTREAM_PEER_SUBJECT",
-  "DOWNSTREAM_LOCAL_SUBJECT",
   "DOWNSTREAM_TLS_SESSION_ID",
   "DOWNSTREAM_TLS_CIPHER",
   "DOWNSTREAM_TLS_GROUP",
-  "DOWNSTREAM_TLS_VERSION",
   "DOWNSTREAM_PEER_SERIAL",
   "DOWNSTREAM_PEER_CHAIN_SERIALS",
-  "DOWNSTREAM_PEER_ISSUER",
   "DOWNSTREAM_PEER_ISSUER_SERIAL",
-  "DOWNSTREAM_PEER_CERT",
-  "DOWNSTREAM_PEER_CERT_CHAIN",
   "DOWNSTREAM_TRANSPORT_FAILURE_REASON",
   "DOWNSTREAM_LOCAL_CLOSE_REASON",
   "UPSTREAM_DETECTED_CLOSE_TYPE",
@@ -701,6 +711,16 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
       only(Piece::UpstreamHost(HostPart::NamesAttemptedWithoutPort))
     },
     "CONNECTION_ID" => only(Piece::ConnectionId),
+    "DOWNSTREAM_PEER_URI_SAN" => only(Piece::Tls(TlsField::PeerUriSan)),
+    "DOWNSTREAM_PEER_DNS_SAN" => only(Piece::Tls(TlsField::PeerDnsSan)),
+    "DOWNSTREAM_LOCAL_URI_SAN" => only(Piece::Tls(TlsField::LocalUriSan)),
+    "DOWNSTREAM_PEER_SUBJECT" => only(Piece::Tls(TlsField::PeerSubject)),
+    "DOWNSTREAM_LOCAL_SUBJECT" => only(Piece::Tls(TlsField::LocalSubject)),
+    "DOWNSTREAM_PEER_ISSUER" => only(Piece::Tls(TlsField::PeerIssuer)),
+    "DOWNSTREAM_TLS_VERSION" => only(Piece::Tls(TlsField::Version)),
+    "DOWNSTREAM_PEER_FINGERPRINT_256" => only(Piece::Tls(TlsField::PeerFingerprint256)),
+    "DOWNSTREAM_PEER_CERT" => only(Piece::Tls(TlsField::PeerCert)),
+    "DOWNSTREAM_PEER_CERT_CHAIN" => only(Piece::Tls(TlsField::PeerCertChain)),
     "REQUESTED_SERVER_NAME" => {
       verify(ParamsOptional, command, arg, len)?;
       if !arg.is_empty() {
@@ -1175,6 +1195,22 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       (!name.is_empty()).then(|| Cow::Owned(name.into_bytes()))
     },
     Piece::ConnectionId => owned(info.connection_id.to_string()),
+    Piece::Tls(field) => {
+      let c = info.certificates?;
+      let value = match field {
+        TlsField::PeerUriSan => c.peer_uri_sans.join(","),
+        TlsField::PeerDnsSan => c.peer_dns_sans.join(","),
+        TlsField::LocalUriSan => c.local_uri_sans.join(","),
+        TlsField::PeerSubject => c.peer_subject.clone(),
+        TlsField::LocalSubject => c.local_subject.clone(),
+        TlsField::PeerIssuer => c.peer_issuer.clone(),
+        TlsField::Version => c.tls_version.clone(),
+        TlsField::PeerFingerprint256 => c.peer_digest.clone(),
+        TlsField::PeerCert => url_encode(&c.peer_certificate),
+        TlsField::PeerCertChain => c.peer_chain.iter().map(|p| url_encode(p)).collect(),
+      };
+      (!value.is_empty()).then(|| Cow::Owned(value.into_bytes()))
+    },
     Piece::RequestedServerName => {
       let sni = info.requested_server_name;
       if sni.is_empty() {
@@ -1863,6 +1899,58 @@ pub(crate) mod tests {
     assert_eq!(strip_port("[::1]"), "[::1]");
     assert_eq!(strip_port("::1"), ":");
     assert_eq!(strip_port("h"), "h");
+  }
+
+  #[test]
+  fn tls() {
+    let certificates = Certificates {
+      tls_version: "TLSv1.3".to_string(),
+      local_subject: "CN=proxy".to_string(),
+      local_uri_sans: vec!["spiffe://l".to_string()],
+      peer_digest: "abcd".to_string(),
+      peer_subject: "CN=client".to_string(),
+      peer_issuer: "CN=ca".to_string(),
+      peer_uri_sans: vec!["spiffe://a".to_string(), "spiffe://b".to_string()],
+      peer_dns_sans: vec!["a.example.com".to_string()],
+      peer_certificate: "-----BEGIN CERT-----\nAB+/=\n".to_string(),
+      peer_chain: vec!["c 1\n".to_string(), "c2".to_string()],
+    };
+    let format = |info: StreamInfo| {
+      let ctx = Context {
+        info,
+        ..Context::default()
+      };
+      let f = Format::parse(
+        "%DOWNSTREAM_TLS_VERSION%|%DOWNSTREAM_LOCAL_SUBJECT%|%DOWNSTREAM_LOCAL_URI_SAN%|%\
+         DOWNSTREAM_PEER_FINGERPRINT_256%|%DOWNSTREAM_PEER_SUBJECT%|%DOWNSTREAM_PEER_ISSUER%|%\
+         DOWNSTREAM_PEER_URI_SAN%|%DOWNSTREAM_PEER_DNS_SAN%|%DOWNSTREAM_PEER_CERT%|%\
+         DOWNSTREAM_PEER_CERT_CHAIN%",
+        false,
+      )
+      .unwrap();
+      String::from_utf8(f.format(&ctx)).unwrap()
+    };
+    assert_eq!(
+      format(StreamInfo {
+        certificates: Some(&certificates),
+        ..info()
+      }),
+      "TLSv1.3|CN=proxy|spiffe://l|abcd|CN=client|CN=ca|spiffe://a,spiffe://b|a.example.\
+       com|-----BEGIN%20CERT-----%0AAB%2B%2F%3D%0A|c%201%0Ac2"
+    );
+    let without_peer = Certificates {
+      tls_version: "TLSv1.2".to_string(),
+      ..Certificates::default()
+    };
+    assert_eq!(
+      format(StreamInfo {
+        certificates: Some(&without_peer),
+        ..info()
+      }),
+      "TLSv1.2|-|-|-|-|-|-|-|-|-"
+    );
+    assert_eq!(format(info()), "-|-|-|-|-|-|-|-|-|-");
+    assert!(err("%DOWNSTREAM_PEER_CERT(x)%").contains("DOWNSTREAM_PEER_CERT"));
   }
 
   #[test]

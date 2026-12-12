@@ -9,6 +9,7 @@ use crate::format::{Context, StreamInfo, Timing, UpstreamHost};
 use crate::headers::HeaderMap;
 use crate::local_reply::LocalReplyConfig;
 use crate::metadata::Metadata;
+use crate::request_headers::Certificates;
 use crate::response_flags::{ResponseFlag, ResponseFlags};
 use crate::router::{ConnectionMatch, RouteConfig, RouteTable, Selected, StreamMatch};
 use crate::scheduler::FilterEvents;
@@ -33,6 +34,7 @@ pub struct Info {
   pub local: Option<SocketAddr>,
   pub connection_id: u64,
   pub requested_server_name: Arc<str>,
+  pub certificates: Option<Arc<Certificates>>,
   /// Set once the router sends the request upstream.
   pub attempt_count: Option<u32>,
   /// The request is HTTP/1.0.
@@ -128,6 +130,7 @@ impl Info {
       local: self.local,
       connection_id: self.connection_id,
       requested_server_name: &self.requested_server_name,
+      certificates: self.certificates.as_deref(),
       attempt_count: self.attempt_count,
       response_code: self.response_code,
       response_code_details: self.response_code_details.as_deref(),

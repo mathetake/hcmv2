@@ -1372,6 +1372,19 @@ const ROUTE_CONFIG: &str = r#"route_config:
   - name: tls
     domains: ["tls.example.com"]
     routes:
+    - match: {prefix: "/info"}
+      route: {cluster: backend}
+      request_headers_to_add:
+      - header: {key: x-tls-version, value: "%DOWNSTREAM_TLS_VERSION%"}
+      - header: {key: x-peer-uri-san, value: "%DOWNSTREAM_PEER_URI_SAN%"}
+      - header: {key: x-peer-dns-san, value: "%DOWNSTREAM_PEER_DNS_SAN%"}
+      - header: {key: x-local-uri-san, value: "%DOWNSTREAM_LOCAL_URI_SAN%"}
+      - header: {key: x-peer-subject, value: "%DOWNSTREAM_PEER_SUBJECT%"}
+      - header: {key: x-local-subject, value: "%DOWNSTREAM_LOCAL_SUBJECT%"}
+      - header: {key: x-peer-issuer, value: "%DOWNSTREAM_PEER_ISSUER%"}
+      - header: {key: x-peer-fingerprint, value: "%DOWNSTREAM_PEER_FINGERPRINT_256%"}
+      - header: {key: x-peer-cert, value: "%DOWNSTREAM_PEER_CERT%"}
+      - header: {key: x-peer-cert-chain, value: "%DOWNSTREAM_PEER_CERT_CHAIN%"}
     - match: {prefix: "/", tls_context: {presented: true}}
       direct_response: {status: 200, body: {inline_string: presented}}
     - match: {prefix: "/", tls_context: {presented: false}}
