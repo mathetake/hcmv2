@@ -4,11 +4,13 @@
 
 mod ignored;
 pub mod internal_redirect;
+mod match_tree;
 pub mod matcher;
 pub mod mirror;
 pub mod mutation;
 pub mod per_filter;
 mod retry;
+mod uri_template;
 
 use crate::format::{Context, Format, Formatter, StreamInfo};
 use crate::headers::HeaderMap;
@@ -81,6 +83,8 @@ pub struct RouteTable {
 
 struct VirtualHost {
   routes: Vec<Route>,
+  /// `matcher`, whose actions are indexes into `routes`.
+  matcher: Option<match_tree::MatchTree>,
   require_tls: TlsRequirementType,
   /// The virtual host's retry policy's `per_try_timeout`, for routes without a retry policy.
   per_try_timeout_ms: Option<u64>,
@@ -108,6 +112,8 @@ struct Route {
   /// A fraction of requests, as `numerator / denominator`.
   runtime_fraction: Option<(u64, u64)>,
   grpc: bool,
+  /// `tls_context.presented`.
+  peer_certificate_presented: Option<bool>,
   action: RouteActionKind,
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
@@ -117,11 +123,19 @@ struct Route {
   name: String,
 }
 
+/// What route matches see of the downstream connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectionMatch {
+  /// Whether the connection is TLS and the peer presented a certificate.
+  pub peer_certificate_presented: bool,
+}
+
 enum PathMatcher {
   Prefix(String),
   Path(String),
   Regex(Regex),
   SeparatedPrefix(String),
+  Template(Box<uri_template::PathTemplate>),
 }
 
 enum RouteActionKind {
@@ -143,6 +157,7 @@ struct Forward {
   regex_rewrite: Option<(Regex, String)>,
   /// `path_rewrite`: the new path, without the query.
   path_format: Option<Format>,
+  path_rewrite: Option<uri_template::PathRewrite>,
   host_rewrite: HostRewrite,
   append_x_forwarded_host: bool,
   timeout_ms: u64,
@@ -549,6 +564,16 @@ impl RouteTable {
   /// The route of a request with these headers. `random` picks among weighted clusters and
   /// samples runtime fractions, as Envoy's stream ID does.
   pub fn route(&self, headers: &HeaderMap, random: u64) -> Option<Selected> {
+    self.route_on(headers, random, ConnectionMatch::default())
+  }
+
+  /// `route`, for a request on a connection with these properties.
+  pub fn route_on(
+    &self,
+    headers: &HeaderMap,
+    random: u64,
+    connection: ConnectionMatch,
+  ) -> Option<Selected> {
     let vhost = self.virtual_host(headers)?;
     let vh = &self.vhosts[vhost];
     if headers
@@ -565,10 +590,12 @@ impl RouteTable {
         cluster: None,
       });
     }
-    let route = vh
-      .routes
-      .iter()
-      .position(|r| r.matches(headers, random, self.ignore_path_parameters))?;
+    let matches =
+      |i: &usize| vh.routes[*i].matches(headers, random, self.ignore_path_parameters, connection);
+    let route = match &vh.matcher {
+      Some(m) => m.routes(headers)?.iter().copied().find(matches)?,
+      None => (0 .. vh.routes.len()).find(matches)?,
+    };
     let (weighted, cluster) = match &vh.routes[route].action {
       RouteActionKind::Forward(f) => match &f.clusters {
         Clusters::Name(c) => (None, Some(c.clone())),
@@ -1003,12 +1030,20 @@ impl RouteTable {
           format!("{}{rest}", String::from_utf8_lossy(&new))
         })
       },
-      None => rewrite_path(
-        &path,
-        route.matched_path(&path),
-        f.prefix_rewrite.as_deref(),
-        f.regex_rewrite.as_ref(),
-      ),
+      None => match (&f.path_rewrite, &route.path) {
+        (Some(rewrite), PathMatcher::Template(t)) => {
+          let end = path.find(['?', '#']).unwrap_or(path.len());
+          rewrite
+            .rewrite(t, &path[.. end])
+            .map(|new| format!("{new}{}", &path[end ..]))
+        },
+        _ => rewrite_path(
+          &path,
+          route.matched_path(&path),
+          f.prefix_rewrite.as_deref(),
+          f.regex_rewrite.as_ref(),
+        ),
+      },
     };
     if let Some(new_path) = new_path {
       if !settings.suppress_envoy_headers {
@@ -1392,16 +1427,26 @@ fn rewrite_path(
 impl VirtualHost {
   #[allow(deprecated)]
   fn new(vh: &VirtualHostProto, new_config: NewRouteConfig, max_body: u64) -> Result<Self, String> {
-    if vh.matcher.is_some() {
-      return Err("matcher is not supported yet".to_string());
+    if vh.matcher.is_some() && !vh.routes.is_empty() {
+      return Err("cannot set both matcher and routes on virtual host".to_string());
     }
-    let routes = vh
-      .routes
-      .iter()
-      .map(|r| Route::new(r, new_config, max_body).map_err(|e| format!("route '{}': {e}", r.name)))
-      .collect::<Result<_, _>>()?;
+    let new_route = |r: &RouteProto| {
+      Route::new(r, new_config, max_body).map_err(|e| format!("route '{}': {e}", r.name))
+    };
+    let mut routes = Vec::new();
+    let matcher = match &vh.matcher {
+      Some(m) => Some(match_tree::MatchTree::new(m, &mut |r| {
+        routes.push(new_route(r)?);
+        Ok(routes.len() - 1)
+      })?),
+      None => {
+        routes = vh.routes.iter().map(new_route).collect::<Result<_, _>>()?;
+        None
+      },
+    };
     Ok(Self {
       routes,
+      matcher,
       require_tls: TlsRequirementType::try_from(vh.require_tls).unwrap_or(TlsRequirementType::None),
       per_try_timeout_ms: vh
         .retry_policy
@@ -1479,13 +1524,21 @@ impl Route {
       Some(PathSpecifier::ConnectMatcher(_)) => {
         return Err("connect_matcher is not supported yet".to_string())
       },
-      Some(_) => return Err("path_match_policy is not supported yet".to_string()),
+      Some(PathSpecifier::PathMatchPolicy(p)) => {
+        PathMatcher::Template(Box::new(uri_template::PathTemplate::new(p)?))
+      },
+      Some(_) => return Err("this path specifier is not supported yet".to_string()),
       None => return Err("match has no path specifier".to_string()),
     };
-    if m.tls_context.is_some() || !m.dynamic_metadata.is_empty() || !m.filter_state.is_empty() {
-      return Err(
-        "tls_context, dynamic_metadata and filter_state matches are not supported yet".to_string(),
-      );
+    if m
+      .tls_context
+      .as_ref()
+      .is_some_and(|t| t.validated.is_some())
+    {
+      return Err("tls_context.validated is not supported yet".to_string());
+    }
+    if !m.dynamic_metadata.is_empty() || !m.filter_state.is_empty() {
+      return Err("dynamic_metadata and filter_state matches are not supported yet".to_string());
     }
     let runtime_fraction = m
       .runtime_fraction
@@ -1557,6 +1610,11 @@ impl Route {
         .collect::<Result<_, _>>()?,
       runtime_fraction,
       grpc: m.grpc.is_some(),
+      peer_certificate_presented: m
+        .tls_context
+        .as_ref()
+        .and_then(|t| t.presented.as_ref())
+        .map(|v| v.value),
       action,
       request_mutations: HeaderMutations::new(
         &r.request_headers_to_add,
@@ -1576,7 +1634,19 @@ impl Route {
     })
   }
 
-  fn matches(&self, headers: &HeaderMap, random: u64, ignore_path_parameters: bool) -> bool {
+  fn matches(
+    &self,
+    headers: &HeaderMap,
+    random: u64,
+    ignore_path_parameters: bool,
+    connection: ConnectionMatch,
+  ) -> bool {
+    if self
+      .peer_certificate_presented
+      .is_some_and(|p| p != connection.peer_certificate_presented)
+    {
+      return false;
+    }
     let Some(full_path) = headers.get(b":path") else {
       return false;
     };
@@ -1597,6 +1667,7 @@ impl Route {
       PathMatcher::SeparatedPrefix(p) => {
         folded == *p || folded.starts_with(p.as_str()) && folded.as_bytes()[p.len()] == b'/'
       },
+      PathMatcher::Template(t) => t.matches(&strip_query(full_path.as_bytes())),
     };
     if !path_matches {
       return false;
@@ -1633,6 +1704,7 @@ impl Route {
     match &self.path {
       PathMatcher::Prefix(p) | PathMatcher::Path(p) | PathMatcher::SeparatedPrefix(p) => p,
       PathMatcher::Regex(_) => &path[.. path.find(['?', '#']).unwrap_or(path.len())],
+      PathMatcher::Template(t) => t.template(),
     }
   }
 }
@@ -1694,10 +1766,13 @@ impl Forward {
       Some(_) => return Err("cluster specifier plugins are not supported yet".to_string()),
       None => return Err("route action has no cluster specifier".to_string()),
     };
-    if ra.path_rewrite_policy.is_some() {
-      return Err("path_rewrite_policy is not supported yet".to_string());
-    }
+    let path_rewrite = ra
+      .path_rewrite_policy
+      .as_ref()
+      .map(uri_template::PathRewrite::new)
+      .transpose()?;
     let rewrites = [
+      path_rewrite.is_some(),
       !ra.prefix_rewrite.is_empty(),
       ra.regex_rewrite.is_some(),
       !ra.path_rewrite.is_empty(),
@@ -1711,8 +1786,17 @@ impl Forward {
       .then(|| Format::parse(&ra.path_rewrite, true))
       .transpose()
       .map_err(|e| format!("Failed to create path rewrite formatter: {e}"))?;
+    if !ra.prefix_rewrite.is_empty() && matches!(path, PathMatcher::Template(_)) {
+      return Err("Cannot use prefix_rewrite with matcher extension".to_string());
+    }
     if !ra.prefix_rewrite.is_empty() && matches!(path, PathMatcher::Regex(_)) {
       return Err("prefix_rewrite is not supported with safe_regex".to_string());
+    }
+    if let Some(r) = &path_rewrite {
+      r.check(match path {
+        PathMatcher::Template(t) => Some(t),
+        _ => None,
+      })?;
     }
     let host_rewrite = match &ra.host_rewrite_specifier {
       None => HostRewrite::None,
@@ -1754,6 +1838,7 @@ impl Forward {
       prefix_rewrite: (!ra.prefix_rewrite.is_empty()).then(|| ra.prefix_rewrite.clone()),
       regex_rewrite: ra.regex_rewrite.as_ref().map(substitution).transpose()?,
       path_format,
+      path_rewrite,
       host_rewrite,
       append_x_forwarded_host: ra.append_x_forwarded_host,
       timeout_ms: ra.timeout.as_ref().map_or(DEFAULT_TIMEOUT_MS, millis),
@@ -1823,6 +1908,11 @@ impl Redirect {
           redirect.path_has_query = p.contains('?');
           redirect.path = Some(p.clone());
         }
+      },
+      Some(PathRewriteSpecifier::PrefixRewrite(p))
+        if !p.is_empty() && matches!(path, PathMatcher::Template(_)) =>
+      {
+        return Err("Cannot use redirect.prefix_rewrite with path_match_policy".to_string());
       },
       Some(PathRewriteSpecifier::PrefixRewrite(p)) => {
         if matches!(path, PathMatcher::Regex(_)) {

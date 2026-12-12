@@ -23,6 +23,7 @@ use crate::request_headers::{self, DownstreamConnection, HeaderSettings};
 use crate::router::internal_redirect::RedirectState;
 use crate::router::{
   self,
+  ConnectionMatch,
   Decision,
   ResetReason,
   RetryState,
@@ -861,7 +862,13 @@ impl Connection {
       ..Default::default()
     };
     if route {
-      state.set_route_table(self.shared.routes.clone(), self.shared.env.random());
+      state.set_route_table(
+        self.shared.routes.clone(),
+        self.shared.env.random(),
+        ConnectionMatch {
+          peer_certificate_presented: self.downstream.peer_certificate_presented,
+        },
+      );
     }
     let is_grpc = state
       .request_headers

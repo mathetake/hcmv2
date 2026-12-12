@@ -296,6 +296,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       direct_remote,
       local: address(envoy.get_local_address()),
       ssl: envoy.is_ssl(),
+      peer_certificate_presented: envoy
+        .get_attribute_bool(abi::envoy_dynamic_module_type_attribute_id::ConnectionMtls)
+        .unwrap_or(false),
       id: envoy.get_connection_id(),
       requested_server_name,
     });

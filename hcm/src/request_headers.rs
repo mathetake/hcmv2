@@ -16,6 +16,8 @@ pub struct DownstreamConnection {
   pub direct_remote: Option<SocketAddr>,
   pub local: Option<SocketAddr>,
   pub ssl: bool,
+  /// Whether the peer presented a certificate on the TLS connection.
+  pub peer_certificate_presented: bool,
   pub id: u64,
   /// The SNI of a TLS connection.
   pub requested_server_name: String,

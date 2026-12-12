@@ -782,6 +782,119 @@ const ROUTE_CONFIG: &str = r#"route_config:
       name: target
       route: {cluster: backend}
       request_headers_to_add: [{header: {key: x-route, value: target}}]
+  - name: templates
+    domains: ["templates.example.com"]
+    routes:
+    - match:
+        path_match_policy:
+          name: envoy.path.match.uri_template.uri_template_matcher
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.path.match.uri_template.v3.UriTemplateMatchConfig
+            path_template: "/videos/{id}/{lang=**}.vtt"
+      name: vtt
+      route:
+        cluster: backend
+        path_rewrite_policy:
+          name: envoy.path.rewrite.uri_template.uri_template_rewriter
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.path.rewrite.uri_template.v3.UriTemplateRewriteConfig
+            path_template_rewrite: "/{lang}/{id}.srt"
+    - match:
+        path_match_policy:
+          name: envoy.path.match.uri_template.uri_template_matcher
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.path.match.uri_template.v3.UriTemplateMatchConfig
+            path_template: "/m/p-{n}.m3u8"
+      name: mixed
+      route: {cluster: backend, regex_rewrite: {pattern: {regex: "p-"}, substitution: "q-"}}
+    - match:
+        path_match_policy:
+          name: envoy.path.match.uri_template.uri_template_matcher
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.path.match.uri_template.v3.UriTemplateMatchConfig
+            path_template: "/r/{x}/*"
+      name: redirect
+      redirect: {regex_rewrite: {pattern: {regex: "^/r/"}, substitution: "/to/"}}
+    - match:
+        path_match_policy:
+          name: envoy.path.match.uri_template.uri_template_matcher
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.path.match.uri_template.v3.UriTemplateMatchConfig
+            path_template: "/broken/ab**"
+      name: broken
+      direct_response: {status: 500}
+    - match: {prefix: "/"}
+      name: fallback
+      direct_response: {status: 404, body: {inline_string: fallback}}
+  - name: tls
+    domains: ["tls.example.com"]
+    routes:
+    - match: {prefix: "/", tls_context: {presented: true}}
+      direct_response: {status: 200, body: {inline_string: presented}}
+    - match: {prefix: "/", tls_context: {presented: false}}
+      direct_response: {status: 200, body: {inline_string: not presented}}
+  - name: matcher
+    domains: ["matcher.example.com"]
+    matcher:
+      matcher_tree:
+        input:
+          name: tenant
+          typed_config:
+            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+            header_name: x-tenant
+        exact_match_map:
+          map:
+            a:
+              action:
+                name: routes
+                typed_config:
+                  "@type": type.googleapis.com/envoy.config.route.v3.RouteList
+                  routes:
+                  - match: {prefix: "/api"}
+                    name: tenant-a-api
+                    route: {cluster: backend}
+                    request_headers_to_add: [{header: {key: x-route, value: a-api}}]
+                  - match: {prefix: "/"}
+                    name: tenant-a
+                    direct_response: {status: 200, body: {inline_string: tenant a}}
+            b:
+              matcher:
+                matcher_list:
+                  matchers:
+                  - predicate:
+                      or_matcher:
+                        predicate:
+                        - single_predicate:
+                            input:
+                              name: env
+                              typed_config:
+                                "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                header_name: x-env
+                            value_match: {prefix: "prod"}
+                        - not_matcher:
+                            single_predicate:
+                              input:
+                                name: env
+                                typed_config:
+                                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                  header_name: x-env
+                              value_match: {exact: "dev"}
+                    on_match:
+                      action:
+                        name: route
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.config.route.v3.Route
+                          match: {prefix: "/"}
+                          name: tenant-b
+                          direct_response: {status: 200, body: {inline_string: tenant b}}
+      on_no_match:
+        action:
+          name: route
+          typed_config:
+            "@type": type.googleapis.com/envoy.config.route.v3.Route
+            match: {prefix: "/public"}
+            name: public
+            direct_response: {status: 200, body: {inline_string: public}}
   - name: perfilter
     domains: ["perfilter.example.com"]
     typed_per_filter_config:

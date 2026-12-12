@@ -53,6 +53,7 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
   let host = "Host: example.com\r\n";
   let retries = "Host: retries.example.com\r\n";
   let redirects = "Host: redirects.example.com\r\n";
+  let templates = "Host: templates.example.com\r\n";
   let mirrors = "Host: mirrors.example.com\r\n";
   vec![
     ("vhost_exact", vec![req("/", "Host: other.example.com\r\n")]),
@@ -420,6 +421,79 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
         "/f/redirect?q=1",
         "Host: formats.example.com\r\nx-in: input\r\n",
       )],
+    ),
+    (
+      "matcher_exact_map_route_list",
+      vec![req(
+        "/api/x",
+        "Host: matcher.example.com\r\nx-tenant: a\r\n",
+      )],
+    ),
+    (
+      "matcher_route_list_second_route",
+      vec![req("/x", "Host: matcher.example.com\r\nx-tenant: a\r\n")],
+    ),
+    (
+      "matcher_nested_list",
+      vec![req(
+        "/x",
+        "Host: matcher.example.com\r\nx-tenant: b\r\nx-env: prod-1\r\n",
+      )],
+    ),
+    (
+      "matcher_nested_list_without_a_match",
+      vec![req(
+        "/public",
+        "Host: matcher.example.com\r\nx-tenant: b\r\nx-env: dev\r\n",
+      )],
+    ),
+    (
+      "matcher_on_no_match",
+      vec![req("/public/x", "Host: matcher.example.com\r\n")],
+    ),
+    (
+      "matcher_on_no_match_route_mismatch",
+      vec![req("/x", "Host: matcher.example.com\r\nx-tenant: c\r\n")],
+    ),
+    (
+      "matcher_repeated_header",
+      vec![req(
+        "/x",
+        "Host: matcher.example.com\r\nx-tenant: a\r\nx-tenant: b\r\n",
+      )],
+    ),
+    (
+      "tls_context_match_without_tls",
+      vec![req("/", "Host: tls.example.com\r\n")],
+    ),
+    (
+      "path_template_rewrite",
+      vec![req("/videos/12/en/us.vtt?q=/x", templates)],
+    ),
+    (
+      "path_template_rewrite_of_an_empty_variable",
+      vec![req("/videos/12/.vtt", templates)],
+    ),
+    (
+      "path_template_with_path_parameters",
+      vec![req("/videos/1;p/en.vtt", templates)],
+    ),
+    (
+      "path_template_is_case_sensitive",
+      vec![req("/Videos/12/en.vtt", templates)],
+    ),
+    (
+      "path_template_with_a_mixed_segment",
+      vec![req("/m/p-7.m3u8?x", templates)],
+    ),
+    (
+      "path_template_mismatch",
+      vec![req("/m/p-7/x.m3u8", templates)],
+    ),
+    ("path_template_redirect", vec![req("/r/a/b?q", templates)]),
+    (
+      "path_template_that_re2_rejects",
+      vec![req("/broken/abb", templates)],
     ),
     (
       "direct_response_body_text_format",

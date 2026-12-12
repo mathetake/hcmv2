@@ -5,7 +5,7 @@ use crate::codec::StreamId;
 use crate::format::StreamInfo;
 use crate::headers::HeaderMap;
 use crate::local_reply::LocalReplyConfig;
-use crate::router::{RouteConfig, RouteTable, Selected};
+use crate::router::{ConnectionMatch, RouteConfig, RouteTable, Selected};
 use crate::scheduler::FilterEvents;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
@@ -114,6 +114,7 @@ pub struct RouteCache {
   pub table: Option<Arc<RouteTable>>,
   /// Picks among weighted clusters and samples runtime fractions, as Envoy's stream ID does.
   pub random: u64,
+  pub connection: ConnectionMatch,
   pub selected: Option<Selected>,
   pub cleared: bool,
 }
@@ -225,14 +226,20 @@ impl StreamState {
   }
 
   /// Picks the route from the request headers.
-  pub fn set_route_table(&mut self, table: Arc<RouteTable>, random: u64) {
+  pub fn set_route_table(
+    &mut self,
+    table: Arc<RouteTable>,
+    random: u64,
+    connection: ConnectionMatch,
+  ) {
     self.route = RouteCache {
       selected: self
         .request_headers
         .as_ref()
-        .and_then(|h| table.route(h, random)),
+        .and_then(|h| table.route_on(h, random, connection)),
       table: Some(table),
       random,
+      connection,
       cleared: false,
     };
     self.refresh_buffer_limit();
@@ -270,7 +277,7 @@ impl StreamState {
     if self.route.cleared {
       self.route.cleared = false;
       self.route.selected = match (&self.route.table, &self.request_headers) {
-        (Some(t), Some(h)) => t.route(h, self.route.random),
+        (Some(t), Some(h)) => t.route_on(h, self.route.random, self.route.connection),
         _ => None,
       };
       self.refresh_buffer_limit();
@@ -452,7 +459,7 @@ mod tests {
         buffer_limit: initial,
         ..Default::default()
       };
-      s.set_route_table(table.clone(), 0);
+      s.set_route_table(table.clone(), 0, ConnectionMatch::default());
       s.buffer_limit
     };
     assert_eq!(limit("/big", 1024), 5000);
@@ -471,7 +478,7 @@ mod tests {
       buffer_limit: 1024,
       ..Default::default()
     };
-    s.set_route_table(table, 0);
+    s.set_route_table(table, 0, ConnectionMatch::default());
     s.request_headers.as_mut().unwrap().set(b":path", b"/big");
     s.clear_route_cache();
     assert_eq!(s.buffer_limit, 1024);

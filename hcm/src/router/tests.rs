@@ -1651,7 +1651,7 @@ fn vhost_header_replaces_the_authority() {
 }
 
 #[test]
-fn path_rewrite_policies_are_rejected() {
+fn route_rewrite_errors() {
   let err = |f: fn(&mut RouteAction)| {
     RouteTable::new(&config(vec![vhost(
       "vh",
@@ -1661,7 +1661,8 @@ fn path_rewrite_policies_are_rejected() {
     .err()
     .unwrap()
   };
-  assert!(err(|a| a.path_rewrite_policy = Some(Default::default())).contains("path_rewrite_policy"));
+  assert!(err(|a| a.path_rewrite_policy = Some(Default::default()))
+    .ends_with("Didn't find a registered implementation for '' with type URL: ''"));
   let only_one = "Specify only one of prefix_rewrite, regex_rewrite or path_rewrite_policy";
   assert!(err(|a| {
     a.path_rewrite = "/x".to_string();
@@ -1679,6 +1680,212 @@ fn path_rewrite_policies_are_rejected() {
     a.host_rewrite_specifier = Some(HostRewriteSpecifier::HostRewrite("%NOPE%".to_string()))
   })
   .ends_with("Failed to create host rewrite formatter: Not supported field in StreamInfo: NOPE"));
+}
+
+#[test]
+fn virtual_host_matchers() {
+  use envoy_types::pb::envoy::config::route::v3::RouteList;
+  use envoy_types::pb::xds::r#type::matcher::v3::matcher::{on_match, OnMatch};
+  use match_tree::tests::{exact, list, typed};
+  use prost::Message;
+  let action = |routes: Vec<RouteProto>| {
+    let l = with(|l: &mut RouteList| l.routes = routes);
+    with(|o: &mut OnMatch| {
+      o.on_match = Some(on_match::OnMatch::Action(typed(
+        "routes",
+        "type.googleapis.com/envoy.config.route.v3.RouteList".to_string(),
+        l.encode_to_vec(),
+      )))
+    })
+  };
+  let mut vh = vhost("vh", &["*"], vec![]);
+  vh.matcher = Some(list(
+    vec![(
+      exact("x-tenant", "a"),
+      action(vec![
+        route(prefix("/api"), to("api")),
+        route(prefix("/"), to("a")),
+      ]),
+    )],
+    Some(action(vec![route(prefix("/static"), to("static"))])),
+  ));
+  let t = table(vec![vh.clone()]);
+  let cluster = |path: &str, tenant: Option<&str>| {
+    let mut h = req("a.com", path);
+    if let Some(v) = tenant {
+      h.add(b"x-tenant", v.as_bytes());
+    }
+    t.route(&h, 0).and_then(|s| s.cluster)
+  };
+  assert_eq!(cluster("/api/x", Some("a")).as_deref(), Some("api"));
+  assert_eq!(cluster("/x", Some("a")).as_deref(), Some("a"));
+  assert_eq!(cluster("/static/x", None).as_deref(), Some("static"));
+  // The routes of the action still have their own matches.
+  assert_eq!(cluster("/x", None), None);
+  assert_eq!(cluster("/x", Some("b")), None);
+
+  let err = |vh: VirtualHostProto| RouteTable::new(&config(vec![vh])).err().unwrap();
+  let mut both = vh.clone();
+  both.routes = vec![route(prefix("/"), to("c"))];
+  assert!(err(both).ends_with("cannot set both matcher and routes on virtual host"));
+  let mut bad_route = vh;
+  bad_route.matcher = Some(list(
+    vec![(
+      exact("x-tenant", "a"),
+      action(vec![with(|r: &mut RouteProto| {
+        r.name = "nomatch".to_string()
+      })]),
+    )],
+    None,
+  ));
+  assert!(err(bad_route).ends_with("route 'nomatch': match is required"));
+}
+
+#[test]
+fn tls_context_matches() {
+  use envoy_types::pb::envoy::config::route::v3::route_match::TlsContextMatchOptions;
+  let presented = |v: bool| {
+    route_with(
+      prefix("/"),
+      to(if v { "mtls" } else { "plain" }),
+      move |m| {
+        m.tls_context = Some(with(|t: &mut TlsContextMatchOptions| {
+          t.presented = Some(with(|b: &mut BoolValue| b.value = v));
+        }))
+      },
+    )
+  };
+  let t = one_route(presented(true));
+  let h = req("a.com", "/");
+  assert!(t.route(&h, 0).is_none());
+  let mtls = ConnectionMatch {
+    peer_certificate_presented: true,
+  };
+  assert_eq!(
+    t.route_on(&h, 0, mtls).unwrap().cluster.as_deref(),
+    Some("mtls")
+  );
+  let t = table(vec![vhost(
+    "vh",
+    &["*"],
+    vec![presented(false), presented(true)],
+  )]);
+  assert_eq!(t.route(&h, 0).unwrap().cluster.as_deref(), Some("plain"));
+  assert_eq!(
+    t.route_on(&h, 0, mtls).unwrap().cluster.as_deref(),
+    Some("mtls")
+  );
+  // An empty tls_context matches any connection.
+  let t = one_route(route_with(prefix("/"), to("c"), |m| {
+    m.tls_context = Some(Default::default())
+  }));
+  assert!(t.route(&h, 0).is_some());
+
+  let err = |f: fn(&mut RouteMatch)| {
+    RouteTable::new(&config(vec![vhost(
+      "vh",
+      &["*"],
+      vec![route_with(prefix("/"), to("c"), f)],
+    )]))
+    .err()
+    .unwrap()
+  };
+  assert!(err(|m| {
+    m.tls_context = Some(with(|t: &mut TlsContextMatchOptions| {
+      t.validated = Some(Default::default())
+    }))
+  })
+  .ends_with("tls_context.validated is not supported yet"));
+  assert!(err(|m| m.dynamic_metadata = vec![Default::default()])
+    .ends_with("dynamic_metadata and filter_state matches are not supported yet"));
+}
+
+fn template(t: &str) -> PathSpecifier {
+  PathSpecifier::PathMatchPolicy(uri_template::tests::matcher_config(t))
+}
+
+#[test]
+fn path_template_routes() {
+  let t = one_route(route(template("/videos/{id}/{lang=**}.vtt"), to("c")));
+  let matches = |path: &str| t.route(&req("a.com", path), 0).is_some();
+  assert!(matches("/videos/1/en/us.vtt"));
+  // The query and fragment are not matched, and neither case nor path parameters are folded.
+  assert!(matches("/videos/1/en.vtt?a=/b.txt"));
+  assert!(matches("/videos/1/en.vtt#x"));
+  assert!(matches("/videos/1;p/en.vtt"));
+  assert!(!matches("/Videos/1/en.vtt"));
+  assert!(!matches("/videos/1/en.txt"));
+  assert!(!matches("/videos/en.vtt"));
+
+  let rewrite = |r: &str, path: &str| {
+    let r = r.to_string();
+    let t = one_route(route(
+      template("/videos/{id}/{lang=**}.vtt"),
+      forward(move |a| a.path_rewrite_policy = Some(uri_template::tests::rewrite_config(&r))),
+    ));
+    let mut h = req("a.com", path);
+    assert!(matches!(decide(&t, &mut h), Decision::Forward { .. }));
+    (get(&h, ":path"), get(&h, "x-envoy-original-path"))
+  };
+  assert_eq!(
+    rewrite("/{lang}/{id}.srt", "/videos/1/en/us.vtt?q=1#f"),
+    (
+      Some("/en/us/1.srt?q=1#f".to_string()),
+      Some("/videos/1/en/us.vtt?q=1#f".to_string())
+    )
+  );
+  assert_eq!(
+    rewrite("/{lang}", "/videos/1/.vtt"),
+    (Some("/".to_string()), Some("/videos/1/.vtt".to_string()))
+  );
+}
+
+#[test]
+fn path_template_errors() {
+  let err = |path: PathSpecifier, action: Action| {
+    RouteTable::new(&config(vec![vhost(
+      "vh",
+      &["*"],
+      vec![route(path, action)],
+    )]))
+    .err()
+    .unwrap()
+  };
+  let policy = |p: &str| Some(uri_template::tests::rewrite_config(p));
+  assert!(err(
+    template("/{a}"),
+    forward(|a| a.prefix_rewrite = "/x".to_string())
+  )
+  .ends_with("Cannot use prefix_rewrite with matcher extension"));
+  assert!(err(
+    template("/{a}"),
+    Action::Redirect(with(|r: &mut RedirectAction| {
+      r.path_rewrite_specifier = Some(PathRewriteSpecifier::PrefixRewrite("/x".to_string()))
+    }))
+  )
+  .ends_with("Cannot use redirect.prefix_rewrite with path_match_policy"));
+  assert!(err(
+    prefix("/"),
+    forward(|a| a.path_rewrite_policy = policy("/{a}"))
+  )
+  .ends_with(
+    "unable to use envoy.path.rewrite.uri_template.uri_template_rewriter extension without \
+     envoy.path.match.uri_template.uri_template_matcher extension"
+  ));
+  assert!(err(
+    template("/{a}"),
+    forward(|a| a.path_rewrite_policy = policy("/{b}"))
+  )
+  .ends_with("mismatch between variables in path_match_policy /{a} and path_rewrite_policy /{b}"));
+  assert!(err(
+    template("/{a}"),
+    forward(|a| {
+      a.path_rewrite_policy = policy("/{a}");
+      a.regex_rewrite = Some(Default::default());
+    })
+  )
+  .ends_with("Specify only one of prefix_rewrite, regex_rewrite or path_rewrite_policy"));
+  assert!(err(template("/{a"), to("c")).contains("path_match_policy.path_template /{a is invalid"));
 }
 
 #[test]

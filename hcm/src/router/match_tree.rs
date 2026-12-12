@@ -1,0 +1,682 @@
+//! A virtual host's `matcher`: an xDS match tree on request headers whose actions are routes, as
+//! `source/common/matcher` evaluates it with `RouteMatchAction` and `RouteListMatchAction`.
+
+use super::matcher::StringMatcher;
+use crate::headers::HeaderMap;
+use envoy_types::pb::envoy::config::route::v3::{Route as RouteProto, RouteList};
+use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+use envoy_types::pb::envoy::r#type::matcher::v3::{
+  HttpRequestHeaderMatchInput,
+  RegexMatcher,
+  StringMatcher as StringMatcherProto,
+};
+use envoy_types::pb::xds::core::v3::TypedExtensionConfig;
+use envoy_types::pb::xds::r#type::matcher::v3::matcher::matcher_list::predicate::{
+  single_predicate,
+  MatchType,
+  SinglePredicate,
+};
+use envoy_types::pb::xds::r#type::matcher::v3::matcher::matcher_list::Predicate as PredicateProto;
+use envoy_types::pb::xds::r#type::matcher::v3::matcher::matcher_tree::{MatchMap, TreeType};
+use envoy_types::pb::xds::r#type::matcher::v3::matcher::{
+  on_match,
+  MatcherType,
+  OnMatch as OnMatchProto,
+};
+use envoy_types::pb::xds::r#type::matcher::v3::string_matcher::MatchPattern as XdsPattern;
+use envoy_types::pb::xds::r#type::matcher::v3::{Matcher, StringMatcher as XdsStringMatcher};
+use prost::{Message, Name};
+use std::collections::HashMap;
+
+/// Adds a route of an action to the virtual host and returns its index.
+pub type AddRoute<'a> = dyn FnMut(&RouteProto) -> Result<usize, String> + 'a;
+
+pub struct MatchTree {
+  kind: Kind,
+  on_no_match: Option<OnMatch>,
+}
+
+enum Kind {
+  /// A tree without a matcher, whose result is always `on_no_match`.
+  Any,
+  List(Vec<(Predicate, OnMatch)>),
+  Exact(Vec<u8>, HashMap<Vec<u8>, OnMatch>),
+  /// Prefixes, longest first.
+  Prefix(Vec<u8>, Vec<(Vec<u8>, OnMatch)>),
+}
+
+struct OnMatch {
+  keep_matching: bool,
+  then: Then,
+}
+
+enum Then {
+  Tree(Box<MatchTree>),
+  Routes(Vec<usize>),
+}
+
+enum Predicate {
+  Header(Vec<u8>, StringMatcher),
+  Or(Vec<Predicate>),
+  And(Vec<Predicate>),
+  Not(Box<Predicate>),
+}
+
+impl MatchTree {
+  pub fn new(m: &Matcher, add: &mut AddRoute) -> Result<Self, String> {
+    let kind = match &m.matcher_type {
+      None => Kind::Any,
+      Some(MatcherType::MatcherList(list)) => {
+        if list.matchers.is_empty() {
+          return Err("matcher_list has no matchers".to_string());
+        }
+        let mut matchers = Vec::with_capacity(list.matchers.len());
+        for f in &list.matchers {
+          let predicate = f
+            .predicate
+            .as_ref()
+            .ok_or("field matcher has no predicate")?;
+          let on_match = f.on_match.as_ref().ok_or("field matcher has no on_match")?;
+          matchers.push((Predicate::new(predicate)?, OnMatch::new(on_match, add)?));
+        }
+        Kind::List(matchers)
+      },
+      Some(MatcherType::MatcherTree(tree)) => {
+        let input = header_input(tree.input.as_ref().ok_or("matcher_tree has no input")?)?;
+        match &tree.tree_type {
+          Some(TreeType::ExactMatchMap(map)) => {
+            let mut children = HashMap::new();
+            for (key, on_match) in sorted(map)? {
+              children.insert(key.as_bytes().to_vec(), OnMatch::new(on_match, add)?);
+            }
+            Kind::Exact(input, children)
+          },
+          Some(TreeType::PrefixMatchMap(map)) => {
+            let mut children = Vec::new();
+            for (key, on_match) in sorted(map)? {
+              children.push((key.as_bytes().to_vec(), OnMatch::new(on_match, add)?));
+            }
+            children.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+            Kind::Prefix(input, children)
+          },
+          Some(TreeType::CustomMatch(c)) => {
+            return Err(format!(
+              "matcher_tree custom_match '{}' is not supported yet",
+              c.name
+            ))
+          },
+          Some(_) | None => return Err("matcher_tree has no tree_type".to_string()),
+        }
+      },
+      Some(_) => return Err("this matcher type is not supported yet".to_string()),
+    };
+    let on_no_match = m
+      .on_no_match
+      .as_ref()
+      .map(|o| OnMatch::new(o, add))
+      .transpose()?;
+    Ok(Self { kind, on_no_match })
+  }
+
+  /// The routes of the action the request headers match, if any.
+  pub fn routes(&self, headers: &HeaderMap) -> Option<&[usize]> {
+    let on_no_match = || resolve(self.on_no_match.as_ref(), headers);
+    match &self.kind {
+      Kind::Any => on_no_match(),
+      Kind::List(matchers) => matchers
+        .iter()
+        .filter(|(p, _)| p.matches(headers))
+        .find_map(|(_, o)| resolve(Some(o), headers))
+        .or_else(on_no_match),
+      Kind::Exact(name, children) => {
+        let Some(value) = input_value(headers, name) else {
+          return on_no_match();
+        };
+        resolve(children.get(&value), headers).or_else(on_no_match)
+      },
+      Kind::Prefix(name, children) => {
+        let Some(value) = input_value(headers, name) else {
+          return on_no_match();
+        };
+        children
+          .iter()
+          .filter(|(k, _)| value.starts_with(k))
+          .find_map(|(_, o)| resolve(Some(o), headers))
+          .or_else(on_no_match)
+      },
+    }
+  }
+}
+
+/// `handleRecursionAndSkips`: `keep_matching` skips a match.
+fn resolve<'a>(on_match: Option<&'a OnMatch>, headers: &HeaderMap) -> Option<&'a [usize]> {
+  let on_match = on_match?;
+  let routes = match &on_match.then {
+    Then::Tree(tree) => tree.routes(headers)?,
+    Then::Routes(routes) => routes,
+  };
+  (!on_match.keep_matching).then_some(routes)
+}
+
+fn sorted(map: &MatchMap) -> Result<Vec<(&String, &OnMatchProto)>, String> {
+  if map.map.is_empty() {
+    return Err("match map is empty".to_string());
+  }
+  let mut entries: Vec<_> = map.map.iter().collect();
+  entries.sort_by(|a, b| a.0.cmp(b.0));
+  Ok(entries)
+}
+
+impl OnMatch {
+  fn new(o: &OnMatchProto, add: &mut AddRoute) -> Result<Self, String> {
+    let then = match &o.on_match {
+      Some(on_match::OnMatch::Matcher(m)) => Then::Tree(Box::new(MatchTree::new(m, add)?)),
+      Some(on_match::OnMatch::Action(a)) => Then::Routes(action(a, add)?),
+      Some(_) | None => return Err("on_match has neither a matcher nor an action".to_string()),
+    };
+    Ok(Self {
+      keep_matching: o.keep_matching,
+      then,
+    })
+  }
+}
+
+fn action(a: &TypedExtensionConfig, add: &mut AddRoute) -> Result<Vec<usize>, String> {
+  let any = a.typed_config.as_ref();
+  let type_url = any.map_or("", |a| a.type_url.as_str());
+  let value = any.map_or(&[][..], |a| &a.value[..]);
+  let decode_error = |e: prost::DecodeError| format!("action '{}': {e}", a.name);
+  if type_url == RouteProto::type_url() {
+    let route = RouteProto::decode(value).map_err(decode_error)?;
+    return Ok(vec![add(&route)?]);
+  }
+  if type_url == RouteList::type_url() {
+    let list = RouteList::decode(value).map_err(decode_error)?;
+    return list.routes.iter().map(add).collect();
+  }
+  Err(format!(
+    "Didn't find a registered implementation for '{}' with type URL: '{}'",
+    a.name,
+    type_url
+      .strip_prefix("type.googleapis.com/")
+      .unwrap_or(type_url)
+  ))
+}
+
+const FILTER_STATE_INPUT: &str =
+  "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.FilterStateInput";
+const DYNAMIC_MODULE_INPUTS: [&str; 2] = [
+  "type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.\
+   HttpDynamicModuleMatchInput",
+  "type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.DynamicModuleDataInput",
+];
+
+/// The lowercased header name of an `HttpRequestHeaderMatchInput`, the only input HCM v2 takes
+/// of those `RouteActionValidationVisitor` allows.
+fn header_input(input: &TypedExtensionConfig) -> Result<Vec<u8>, String> {
+  let any = input.typed_config.as_ref();
+  let type_url = any.map_or("", |a| a.type_url.as_str());
+  if type_url == HttpRequestHeaderMatchInput::type_url() {
+    let h = HttpRequestHeaderMatchInput::decode(any.map_or(&[][..], |a| &a.value[..]))
+      .map_err(|e| format!("input '{}': {e}", input.name))?;
+    if h.header_name.is_empty()
+      || h
+        .header_name
+        .bytes()
+        .any(|b| matches!(b, 0 | b'\r' | b'\n'))
+    {
+      return Err(format!(
+        "HttpRequestHeaderMatchInput header_name '{}' is invalid",
+        h.header_name
+      ));
+    }
+    return Ok(h.header_name.to_ascii_lowercase().into_bytes());
+  }
+  if type_url == FILTER_STATE_INPUT || DYNAMIC_MODULE_INPUTS.contains(&type_url) {
+    return Err(format!(
+      "route match tree input {type_url} is not supported yet"
+    ));
+  }
+  Err(format!(
+    "requirement violation while creating route match tree: Route table can only match on request \
+     headers, saw {type_url}"
+  ))
+}
+
+/// `HeaderUtility::getAllOfHeaderAsString`: the values of a repeated header, joined by commas.
+fn input_value(headers: &HeaderMap, name: &[u8]) -> Option<Vec<u8>> {
+  let values = headers.get_all(name);
+  if values.is_empty() {
+    return None;
+  }
+  Some(values.join(&b","[..]))
+}
+
+impl Predicate {
+  fn new(p: &PredicateProto) -> Result<Self, String> {
+    Ok(match &p.match_type {
+      Some(MatchType::SinglePredicate(s)) => single(s)?,
+      Some(MatchType::OrMatcher(l)) | Some(MatchType::AndMatcher(l)) => {
+        if l.predicate.len() < 2 {
+          return Err("or_matcher and and_matcher need at least 2 predicates".to_string());
+        }
+        let list = l
+          .predicate
+          .iter()
+          .map(Predicate::new)
+          .collect::<Result<_, _>>()?;
+        if matches!(p.match_type, Some(MatchType::OrMatcher(_))) {
+          Self::Or(list)
+        } else {
+          Self::And(list)
+        }
+      },
+      Some(MatchType::NotMatcher(p)) => Self::Not(Box::new(Predicate::new(p)?)),
+      Some(_) | None => return Err("predicate has no match_type".to_string()),
+    })
+  }
+
+  fn matches(&self, headers: &HeaderMap) -> bool {
+    match self {
+      Self::Header(name, m) => input_value(headers, name).is_some_and(|v| m.matches(&v)),
+      Self::Or(list) => list.iter().any(|p| p.matches(headers)),
+      Self::And(list) => list.iter().all(|p| p.matches(headers)),
+      Self::Not(p) => !p.matches(headers),
+    }
+  }
+}
+
+fn single(s: &SinglePredicate) -> Result<Predicate, String> {
+  let name = header_input(s.input.as_ref().ok_or("single_predicate has no input")?)?;
+  match &s.matcher {
+    Some(single_predicate::Matcher::ValueMatch(m)) => {
+      Ok(Predicate::Header(name, string_matcher(m)?))
+    },
+    Some(single_predicate::Matcher::CustomMatch(c)) => Err(format!(
+      "single_predicate custom_match '{}' is not supported yet",
+      c.name
+    )),
+    Some(_) | None => Err("single_predicate has no matcher".to_string()),
+  }
+}
+
+/// An `xds.type.matcher.v3.StringMatcher`, which Envoy matches as its own `StringMatcher`.
+fn string_matcher(m: &XdsStringMatcher) -> Result<StringMatcher, String> {
+  let mut p = StringMatcherProto::default();
+  p.ignore_case = m.ignore_case;
+  p.match_pattern = match &m.match_pattern {
+    Some(XdsPattern::Exact(s)) => Some(MatchPattern::Exact(s.clone())),
+    Some(XdsPattern::Prefix(s)) => Some(MatchPattern::Prefix(s.clone())),
+    Some(XdsPattern::Suffix(s)) => Some(MatchPattern::Suffix(s.clone())),
+    Some(XdsPattern::Contains(s)) => Some(MatchPattern::Contains(s.clone())),
+    Some(XdsPattern::SafeRegex(r)) => {
+      let mut regex = RegexMatcher::default();
+      regex.regex = r.regex.clone();
+      Some(MatchPattern::SafeRegex(regex))
+    },
+    Some(_) => return Err("custom string matchers are not supported".to_string()),
+    None => None,
+  };
+  StringMatcher::new(&p)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+  use super::*;
+  use crate::with;
+  use envoy_types::pb::google::protobuf::Any;
+  use envoy_types::pb::xds::r#type::matcher::v3::matcher::matcher_list::predicate::PredicateList;
+  use envoy_types::pb::xds::r#type::matcher::v3::matcher::matcher_list::FieldMatcher;
+  use envoy_types::pb::xds::r#type::matcher::v3::matcher::{MatcherList, MatcherTree};
+
+  pub(crate) fn typed(name: &str, type_url: String, value: Vec<u8>) -> TypedExtensionConfig {
+    with(|t: &mut TypedExtensionConfig| {
+      t.name = name.to_string();
+      t.typed_config = Some(with(|a: &mut Any| {
+        a.type_url = type_url;
+        a.value = value;
+      }));
+    })
+  }
+
+  pub(crate) fn header(name: &str) -> TypedExtensionConfig {
+    let input = with(|h: &mut HttpRequestHeaderMatchInput| h.header_name = name.to_string());
+    typed(
+      "h",
+      HttpRequestHeaderMatchInput::type_url(),
+      input.encode_to_vec(),
+    )
+  }
+
+  pub(crate) fn exact(name: &str, value: &str) -> PredicateProto {
+    with(|p: &mut PredicateProto| {
+      p.match_type = Some(MatchType::SinglePredicate(with(
+        |s: &mut SinglePredicate| {
+          s.input = Some(header(name));
+          s.matcher = Some(single_predicate::Matcher::ValueMatch(with(
+            |m: &mut XdsStringMatcher| m.match_pattern = Some(XdsPattern::Exact(value.to_string())),
+          )));
+        },
+      )))
+    })
+  }
+
+  pub(crate) fn routes(names: &[&str]) -> OnMatchProto {
+    let list = with(|l: &mut RouteList| {
+      l.routes = names
+        .iter()
+        .map(|n| with(|r: &mut RouteProto| r.name = n.to_string()))
+        .collect();
+    });
+    with(|o: &mut OnMatchProto| {
+      o.on_match = Some(on_match::OnMatch::Action(typed(
+        "routes",
+        RouteList::type_url(),
+        list.encode_to_vec(),
+      )))
+    })
+  }
+
+  pub(crate) fn route(name: &str) -> OnMatchProto {
+    let r = with(|r: &mut RouteProto| r.name = name.to_string());
+    with(|o: &mut OnMatchProto| {
+      o.on_match = Some(on_match::OnMatch::Action(typed(
+        "route",
+        RouteProto::type_url(),
+        r.encode_to_vec(),
+      )))
+    })
+  }
+
+  fn nested(m: Matcher) -> OnMatchProto {
+    with(|o: &mut OnMatchProto| o.on_match = Some(on_match::OnMatch::Matcher(Box::new(m))))
+  }
+
+  fn skipped(mut o: OnMatchProto) -> OnMatchProto {
+    o.keep_matching = true;
+    o
+  }
+
+  pub(crate) fn list(
+    matchers: Vec<(PredicateProto, OnMatchProto)>,
+    on_no_match: Option<OnMatchProto>,
+  ) -> Matcher {
+    with(|m: &mut Matcher| {
+      m.matcher_type = Some(MatcherType::MatcherList(with(|l: &mut MatcherList| {
+        l.matchers = matchers
+          .into_iter()
+          .map(|(p, o)| {
+            with(|f: &mut FieldMatcher| {
+              f.predicate = Some(p);
+              f.on_match = Some(o);
+            })
+          })
+          .collect();
+      })));
+      m.on_no_match = on_no_match.map(Box::new);
+    })
+  }
+
+  fn tree(
+    name: &str,
+    prefix: bool,
+    entries: Vec<(&str, OnMatchProto)>,
+    on_no_match: Option<OnMatchProto>,
+  ) -> Matcher {
+    let map = with(|m: &mut MatchMap| {
+      m.map = entries
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+    });
+    with(|m: &mut Matcher| {
+      m.matcher_type = Some(MatcherType::MatcherTree(with(|t: &mut MatcherTree| {
+        t.input = Some(header(name));
+        t.tree_type = Some(
+          if prefix {
+            TreeType::PrefixMatchMap(map)
+          } else {
+            TreeType::ExactMatchMap(map)
+          },
+        );
+      })));
+      m.on_no_match = on_no_match.map(Box::new);
+    })
+  }
+
+  fn combine(or: bool, predicates: Vec<PredicateProto>) -> PredicateProto {
+    let l = with(|l: &mut PredicateList| l.predicate = predicates);
+    with(|p: &mut PredicateProto| {
+      p.match_type = Some(
+        if or {
+          MatchType::OrMatcher(l)
+        } else {
+          MatchType::AndMatcher(l)
+        },
+      )
+    })
+  }
+
+  fn not(p: PredicateProto) -> PredicateProto {
+    with(|n: &mut PredicateProto| n.match_type = Some(MatchType::NotMatcher(Box::new(p))))
+  }
+
+  /// The tree and the names of its routes, by index.
+  fn build(m: &Matcher) -> Result<(MatchTree, Vec<String>), String> {
+    let mut names = Vec::new();
+    let tree = MatchTree::new(m, &mut |r| {
+      names.push(r.name.clone());
+      Ok(names.len() - 1)
+    })?;
+    Ok((tree, names))
+  }
+
+  fn picks(m: &Matcher, headers: &[(&str, &str)]) -> Option<Vec<String>> {
+    let (tree, names) = build(m).unwrap();
+    let mut h = HeaderMap::new();
+    for (k, v) in headers {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    tree
+      .routes(&h)
+      .map(|r| r.iter().map(|i| names[*i].clone()).collect())
+  }
+
+  fn names(n: &[&str]) -> Option<Vec<String>> {
+    Some(n.iter().map(|s| s.to_string()).collect())
+  }
+
+  #[test]
+  fn lists() {
+    let m = list(
+      vec![
+        (exact("x-a", "1"), routes(&["a1", "a2"])),
+        (exact("x-a", "2"), route("b")),
+      ],
+      Some(route("default")),
+    );
+    assert_eq!(picks(&m, &[("x-a", "1")]), names(&["a1", "a2"]));
+    assert_eq!(picks(&m, &[("x-a", "2")]), names(&["b"]));
+    assert_eq!(picks(&m, &[("x-a", "3")]), names(&["default"]));
+    assert_eq!(picks(&m, &[]), names(&["default"]));
+    // Repeated values are joined with commas.
+    assert_eq!(
+      picks(&m, &[("x-a", "1"), ("x-a", "2")]),
+      names(&["default"])
+    );
+    let joined = list(vec![(exact("x-a", "1,2"), route("j"))], None);
+    assert_eq!(picks(&joined, &[("x-a", "1"), ("x-a", "2")]), names(&["j"]));
+    assert_eq!(picks(&joined, &[("x-a", "1")]), None);
+  }
+
+  #[test]
+  fn keep_matching_and_nested_matchers() {
+    let m = list(
+      vec![
+        (exact("x-a", "1"), skipped(route("skipped"))),
+        (
+          exact("x-a", "1"),
+          nested(list(vec![(exact("x-b", "1"), route("nested"))], None)),
+        ),
+        (
+          exact("x-a", "1"),
+          skipped(nested(list(vec![(exact("x-c", "1"), route("c"))], None))),
+        ),
+        (exact("x-a", "1"), route("last")),
+      ],
+      None,
+    );
+    assert_eq!(picks(&m, &[("x-a", "1"), ("x-b", "1")]), names(&["nested"]));
+    assert_eq!(picks(&m, &[("x-a", "1"), ("x-c", "1")]), names(&["last"]));
+    assert_eq!(picks(&m, &[("x-a", "1")]), names(&["last"]));
+    assert_eq!(picks(&m, &[]), None);
+    let all_skipped = list(
+      vec![(exact("x-a", "1"), skipped(route("a")))],
+      Some(skipped(route("b"))),
+    );
+    assert_eq!(picks(&all_skipped, &[("x-a", "1")]), None);
+  }
+
+  #[test]
+  fn maps() {
+    let m = tree(
+      "x-a",
+      false,
+      vec![
+        ("one", route("one")),
+        (
+          "nested",
+          nested(list(vec![(exact("x-b", "1"), route("b"))], None)),
+        ),
+      ],
+      Some(route("default")),
+    );
+    assert_eq!(picks(&m, &[("x-a", "one")]), names(&["one"]));
+    assert_eq!(picks(&m, &[("x-a", "ONE")]), names(&["default"]));
+    assert_eq!(picks(&m, &[]), names(&["default"]));
+    assert_eq!(picks(&m, &[("x-a", "nested"), ("x-b", "1")]), names(&["b"]));
+    assert_eq!(picks(&m, &[("x-a", "nested")]), names(&["default"]));
+
+    let m = tree(
+      "x-a",
+      true,
+      vec![
+        ("", route("any")),
+        ("/a", route("a")),
+        (
+          "/a/b",
+          nested(list(vec![(exact("x-b", "1"), route("ab"))], None)),
+        ),
+      ],
+      Some(route("default")),
+    );
+    assert_eq!(
+      picks(&m, &[("x-a", "/a/b/c"), ("x-b", "1")]),
+      names(&["ab"])
+    );
+    // The longest prefix whose action matches wins.
+    assert_eq!(picks(&m, &[("x-a", "/a/b/c")]), names(&["a"]));
+    assert_eq!(picks(&m, &[("x-a", "/x")]), names(&["any"]));
+    assert_eq!(picks(&m, &[("x-a", "")]), names(&["any"]));
+    assert_eq!(picks(&m, &[]), names(&["default"]));
+  }
+
+  #[test]
+  fn predicates() {
+    let m = list(
+      vec![
+        (
+          combine(false, vec![exact("x-a", "1"), not(exact("x-b", "1"))]),
+          route("and"),
+        ),
+        (
+          combine(true, vec![exact("x-a", "2"), exact("x-b", "2")]),
+          route("or"),
+        ),
+      ],
+      None,
+    );
+    assert_eq!(picks(&m, &[("x-a", "1")]), names(&["and"]));
+    assert_eq!(picks(&m, &[("x-a", "1"), ("x-b", "1")]), None);
+    assert_eq!(picks(&m, &[("x-b", "2")]), names(&["or"]));
+    assert_eq!(picks(&m, &[("x-a", "2")]), names(&["or"]));
+    // A tree without a matcher type always takes on_no_match.
+    let m = with(|m: &mut Matcher| m.on_no_match = Some(Box::new(route("default"))));
+    assert_eq!(picks(&m, &[]), names(&["default"]));
+  }
+
+  #[test]
+  fn errors() {
+    let err = |m: Matcher| build(&m).err().unwrap();
+    assert_eq!(err(list(vec![], None)), "matcher_list has no matchers");
+    assert_eq!(
+      err(list(
+        vec![(combine(true, vec![exact("a", "1")]), route("r"))],
+        None
+      )),
+      "or_matcher and and_matcher need at least 2 predicates"
+    );
+    assert_eq!(
+      err(list(
+        vec![(exact("a", "1"), with(|_: &mut OnMatchProto| {}))],
+        None
+      )),
+      "on_match has neither a matcher nor an action"
+    );
+    assert_eq!(err(tree("a", false, vec![], None)), "match map is empty");
+    let mut query = exact("a", "1");
+    if let Some(MatchType::SinglePredicate(s)) = &mut query.match_type {
+      s.input = Some(typed(
+        "q",
+        "type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput".to_string(),
+        vec![],
+      ));
+    }
+    assert_eq!(
+      err(list(vec![(query, route("r"))], None)),
+      "requirement violation while creating route match tree: Route table can only match on \
+       request headers, saw \
+       type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput"
+    );
+    let mut state = exact("a", "1");
+    if let Some(MatchType::SinglePredicate(s)) = &mut state.match_type {
+      s.input = Some(typed("f", FILTER_STATE_INPUT.to_string(), vec![]));
+    }
+    assert!(err(list(vec![(state, route("r"))], None)).ends_with("is not supported yet"));
+    let mut custom = exact("a", "1");
+    if let Some(MatchType::SinglePredicate(s)) = &mut custom.match_type {
+      s.matcher = Some(single_predicate::Matcher::CustomMatch(typed(
+        "ip",
+        String::new(),
+        vec![],
+      )));
+    }
+    assert_eq!(
+      err(list(vec![(custom, route("r"))], None)),
+      "single_predicate custom_match 'ip' is not supported yet"
+    );
+    assert_eq!(
+      err(list(vec![(exact("", "1"), route("r"))], None)),
+      "HttpRequestHeaderMatchInput header_name '' is invalid"
+    );
+    let unknown = with(|o: &mut OnMatchProto| {
+      o.on_match = Some(on_match::OnMatch::Action(typed(
+        "x",
+        "type.googleapis.com/x.Y".to_string(),
+        vec![],
+      )))
+    });
+    assert_eq!(
+      err(list(vec![(exact("a", "1"), unknown)], None)),
+      "Didn't find a registered implementation for 'x' with type URL: 'x.Y'"
+    );
+    let bad = with(|o: &mut OnMatchProto| {
+      o.on_match = Some(on_match::OnMatch::Action(typed(
+        "r",
+        RouteProto::type_url(),
+        vec![0xff],
+      )))
+    });
+    assert!(err(list(vec![(exact("a", "1"), bad)], None)).starts_with("action 'r': "));
+  }
+}
