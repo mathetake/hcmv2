@@ -646,6 +646,13 @@ const ROUTE_CONFIG: &str = r#"route_config:
       request_headers_to_add: [{header: {key: x-route, value: missing-as-empty}}]
     - match: {prefix: "/invert"}
       direct_response: {status: 200, body: {inline_string: "no invert match"}}
+    - match:
+        prefix: "/cookie"
+        cookies: [{name: session, string_match: {exact: abc}}, {name: opt-out, string_match: {exact: "1"}, invert_match: true}]
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: cookie}}]
+    - match: {prefix: "/cookie"}
+      direct_response: {status: 200, body: {inline_string: "no cookie match"}}
     - match: {prefix: "/missing-cluster"}
       route: {cluster: missing}
     - match: {prefix: "/dead"}

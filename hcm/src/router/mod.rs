@@ -37,7 +37,15 @@ use envoy_types::pb::envoy::config::route::v3::{
 use envoy_types::pb::envoy::r#type::matcher::v3::RegexMatchAndSubstitute;
 use envoy_types::pb::envoy::r#type::v3::fractional_percent::DenominatorType;
 pub use ignored::ignored_fields;
-use matcher::{full_regex, headers_match, query_params, HeaderMatcher, QueryParameterMatcher};
+use matcher::{
+  cookies,
+  full_regex,
+  headers_match,
+  query_params,
+  CookieMatcher,
+  HeaderMatcher,
+  QueryParameterMatcher,
+};
 use mutation::HeaderMutations;
 use per_filter::PerFilterConfigs;
 pub use per_filter::{NewRouteConfig, RouteConfig};
@@ -90,6 +98,7 @@ struct Route {
   case_sensitive: bool,
   headers: Vec<HeaderMatcher>,
   query_parameters: Vec<QueryParameterMatcher>,
+  cookies: Vec<CookieMatcher>,
   /// A fraction of requests, as `numerator / denominator`.
   runtime_fraction: Option<(u64, u64)>,
   grpc: bool,
@@ -1300,14 +1309,9 @@ impl Route {
       Some(_) => return Err("path_match_policy is not supported yet".to_string()),
       None => return Err("match has no path specifier".to_string()),
     };
-    if m.tls_context.is_some()
-      || !m.dynamic_metadata.is_empty()
-      || !m.filter_state.is_empty()
-      || !m.cookies.is_empty()
-    {
+    if m.tls_context.is_some() || !m.dynamic_metadata.is_empty() || !m.filter_state.is_empty() {
       return Err(
-        "tls_context, dynamic_metadata, filter_state and cookies matches are not supported yet"
-          .to_string(),
+        "tls_context, dynamic_metadata and filter_state matches are not supported yet".to_string(),
       );
     }
     let runtime_fraction = m
@@ -1357,6 +1361,11 @@ impl Route {
         .query_parameters
         .iter()
         .map(QueryParameterMatcher::new)
+        .collect::<Result<_, _>>()?,
+      cookies: m
+        .cookies
+        .iter()
+        .map(CookieMatcher::new)
         .collect::<Result<_, _>>()?,
       runtime_fraction,
       grpc: m.grpc.is_some(),
@@ -1417,6 +1426,12 @@ impl Route {
     if !self.query_parameters.is_empty() {
       let params = query_params(full_path.as_bytes());
       if !self.query_parameters.iter().all(|m| m.matches(&params)) {
+        return false;
+      }
+    }
+    if !self.cookies.is_empty() {
+      let cookies = cookies(headers);
+      if !self.cookies.iter().all(|m| m.matches(&cookies)) {
         return false;
       }
     }
@@ -1509,7 +1524,8 @@ impl Forward {
         let (re, sub) = substitution(r)?;
         HostRewrite::PathRegex(re, sub)
       },
-      Some(_) => return Err("this host rewrite is not supported yet".to_string()),
+      Some(HostRewriteSpecifier::AutoHostRewrite(v)) if !v.value => HostRewrite::None,
+      Some(_) => return Err("auto_host_rewrite is not supported yet".to_string()),
     };
     Ok(Self {
       clusters,

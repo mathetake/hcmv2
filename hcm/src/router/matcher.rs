@@ -5,6 +5,7 @@ use crate::headers::HeaderMap;
 use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecifier;
 use envoy_types::pb::envoy::config::route::v3::{
   query_parameter_matcher,
+  CookieMatcher as CookieMatcherProto,
   HeaderMatcher as HeaderMatcherProto,
   QueryParameterMatcher as QueryParameterMatcherProto,
 };
@@ -201,6 +202,57 @@ impl QueryParameterMatcher {
       (QueryMatch::Value(m), Some(v)) => m.as_ref().is_none_or(|m| m.matches(v.as_bytes())),
     }
   }
+}
+
+/// `Router::ConfigUtility::CookieMatcher`.
+#[derive(Debug, Clone)]
+pub struct CookieMatcher {
+  name: String,
+  value: StringMatcher,
+  invert: bool,
+}
+
+impl CookieMatcher {
+  pub fn new(m: &CookieMatcherProto) -> Result<Self, String> {
+    let value = m
+      .string_match
+      .as_ref()
+      .ok_or("cookie matcher needs a string_match")?;
+    Ok(Self {
+      name: m.name.clone(),
+      value: StringMatcher::new(value)?,
+      invert: m.invert_match,
+    })
+  }
+
+  /// An absent cookie does not match, so it matches when inverted.
+  pub fn matches(&self, cookies: &[(&[u8], &[u8])]) -> bool {
+    let value = cookies
+      .iter()
+      .find(|(k, _)| *k == self.name.as_bytes())
+      .map(|(_, v)| *v);
+    value.is_some_and(|v| self.value.matches(v)) != self.invert
+  }
+}
+
+/// The cookies of the `cookie` headers, as `Http::Utility::forEachCookie` reads them: a cookie
+/// without `=` is skipped, and a value in double quotes loses them. Earlier cookies come first.
+pub fn cookies(headers: &HeaderMap) -> Vec<(&[u8], &[u8])> {
+  let mut out = Vec::new();
+  for header in headers.get_all(b"cookie") {
+    for s in header.split(|&c| c == b';').filter(|s| !s.is_empty()) {
+      let Some(eq) = s.iter().position(|&c| c == b'=') else {
+        continue;
+      };
+      let start = s.iter().position(|&c| c != b' ').unwrap_or(0).min(eq);
+      let mut v = &s[eq + 1 ..];
+      if v.len() >= 2 && v[0] == b'"' && v[v.len() - 1] == b'"' {
+        v = &v[1 .. v.len() - 1];
+      }
+      out.push((&s[start .. eq], v));
+    }
+  }
+  out
 }
 
 /// The query parameters of `path`, as `Http::Utility::QueryParamsMulti::parseQueryString` reads

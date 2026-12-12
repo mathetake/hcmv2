@@ -709,6 +709,31 @@ fn async_cases() -> Vec<Case> {
   ]
 }
 
+fn cookie_cases() -> Vec<Case> {
+  let with = |cookies: &str| vec![req("/cookie", &format!("Host: example.com\r\n{cookies}"))];
+  vec![
+    ("cookie_match", with("Cookie: a=1; session=abc\r\n")),
+    ("cookie_match_quoted", with("Cookie: session=\"abc\"\r\n")),
+    (
+      "cookie_match_across_headers",
+      with("Cookie: x=1\r\nCookie: session=abc; opt-out=0\r\n"),
+    ),
+    (
+      "cookie_first_value_wins",
+      with("Cookie: session=no; session=abc\r\n"),
+    ),
+    (
+      "cookie_inverted_match_fails",
+      with("Cookie: session=abc; opt-out=1\r\n"),
+    ),
+    (
+      "cookie_without_equals_is_skipped",
+      with("Cookie: session; junk;session=abc\r\n"),
+    ),
+    ("cookie_missing", with("")),
+  ]
+}
+
 /// Routes of `perfilter.example.com` configure the recorder, disable it, or enable the
 /// recorder named `second`, which is disabled by default.
 fn per_route_cases() -> Vec<Case> {
@@ -840,6 +865,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(body_cases());
   cases.extend(buffer_limit_cases());
   cases.extend(per_route_cases());
+  cases.extend(cookie_cases());
   cases.extend(async_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());

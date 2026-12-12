@@ -440,6 +440,74 @@ fn runtime_fraction_and_grpc() {
 }
 
 #[test]
+fn auto_host_rewrite_is_rejected_unless_false() {
+  let with_auto = |value: bool| {
+    RouteTable::new(&config(vec![vhost(
+      "vh",
+      &["*"],
+      vec![route(
+        prefix("/"),
+        forward(|a| {
+          a.host_rewrite_specifier = Some(HostRewriteSpecifier::AutoHostRewrite(with(
+            |b: &mut BoolValue| b.value = value,
+          )));
+        }),
+      )],
+    )]))
+  };
+  assert!(with_auto(false).is_ok());
+  assert_eq!(
+    with_auto(true).err().unwrap(),
+    "virtual host 'vh': route '': auto_host_rewrite is not supported yet"
+  );
+}
+
+#[test]
+fn cookie_matches() {
+  use envoy_types::pb::envoy::config::route::v3::CookieMatcher as CookieMatcherProto;
+  let cookie = |name: &str, exact: &str, invert: bool| {
+    with(|c: &mut CookieMatcherProto| {
+      c.name = name.to_string();
+      c.string_match = Some(with(|m: &mut StringMatcherProto| {
+        m.match_pattern = Some(MatchPattern::Exact(exact.to_string()));
+      }));
+      c.invert_match = invert;
+    })
+  };
+  let t = table(vec![vhost(
+    "vh",
+    &["*"],
+    vec![
+      route_with(prefix("/"), to("both"), |m| {
+        m.cookies = vec![cookie("a", "1", false), cookie("b", "x y", false)];
+      }),
+      route_with(prefix("/"), to("not-c"), |m| {
+        m.cookies = vec![cookie("c", "1", true)];
+      }),
+      route(prefix("/"), to("other")),
+    ],
+  )]);
+  let cluster = |cookies: &[&str]| {
+    let mut h = req("x", "/");
+    for c in cookies {
+      h.add(b"cookie", c.as_bytes());
+    }
+    t.route(&h, 0).unwrap().cluster().unwrap().to_string()
+  };
+  assert_eq!(cluster(&["a=1; b=\"x y\""]), "both");
+  assert_eq!(cluster(&["a=1", "b=x y"]), "both");
+  assert_eq!(cluster(&["junk;;  a=1;b=x y"]), "both");
+  assert_eq!(cluster(&["a=1; a=2; b=x y"]), "both");
+  assert_eq!(cluster(&["a=2; a=1; b=x y"]), "not-c");
+  assert_eq!(cluster(&["a=1; b=x y "]), "not-c");
+  assert_eq!(cluster(&["a=1; b=\""]), "not-c");
+  assert_eq!(cluster(&[]), "not-c");
+  assert_eq!(cluster(&["c=1"]), "other");
+  assert_eq!(cluster(&["c=2"]), "not-c");
+  assert_eq!(cluster(&[" =1; c=1"]), "other");
+}
+
+#[test]
 fn header_and_query_matches() {
   let hm = |name: &str, spec: Option<HeaderMatchSpecifier>, f: fn(&mut HeaderMatcherProto)| {
     with(|m: &mut HeaderMatcherProto| {
