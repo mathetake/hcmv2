@@ -172,6 +172,11 @@ pub struct ConnectOptions {
   pub metadata_match: Option<Vec<u8>>,
   /// Whether to use the high priority connection pools.
   pub high_priority: bool,
+  /// The serialized `envoy.lb` metadata of the request's dynamic metadata, which merges over the
+  /// downstream connection's.
+  pub request_metadata_match: Option<Vec<u8>>,
+  /// The host a filter asked the first try to go to, and whether only that host will do.
+  pub override_host: Option<(String, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1024,12 +1029,20 @@ impl Connection {
             connection: self.downstream.remote.zip(self.downstream.local),
           },
         );
+        let request_metadata_match = state
+          .info
+          .dynamic_metadata
+          .filter_metadata
+          .get("envoy.lb")
+          .map(prost::Message::encode_to_vec);
+        let override_host = state.upstream_override_host.clone();
         let cluster = cluster.clone();
         stream.set_cookies.extend(hash.set_cookies);
         let retry = match &stream.retry {
           Some(r) if stream.is_retry() => r.host_selection(),
           _ => RetryHostSelection::default(),
         };
+        let override_host = override_host.filter(|_| !stream.is_retry());
         self.next_upstream_id += 1;
         let id = self.next_upstream_id;
         self.actions.push(Action::UpstreamConnect {
@@ -1044,6 +1057,8 @@ impl Connection {
               .metadata_match(selected)
               .map(<[u8]>::to_vec),
             high_priority: self.shared.routes.high_priority(selected),
+            request_metadata_match,
+            override_host,
           },
         });
         let dispatching = self.awaiting_connect.map_or(self.dispatching, |(_, d)| d);
@@ -2841,6 +2856,9 @@ mod tests {
     /// Stops the request headers and keeps a scheduler in `SCHEDULERS`; event 1 continues the
     /// request and event 2 replies with a 429.
     Async,
+    /// Sends the request to the host of `x-override`, strictly with `x-strict`, and sets the
+    /// `zone` key of the request's `envoy.lb` metadata.
+    Steer,
   }
 
   thread_local! {
@@ -2896,6 +2914,22 @@ mod tests {
         Behavior::Async => {
           SCHEDULERS.with(|s| s.borrow_mut().push(cb.new_scheduler().unwrap()));
           return HeadersStatus::StopIteration;
+        },
+        Behavior::Steer => {
+          let strict = headers.contains(b"x-strict");
+          let host = headers
+            .get(b"x-override")
+            .map(|h| String::from_utf8_lossy(h).into_owned());
+          if let Some(host) = host {
+            let accepted = cb.set_upstream_override_host(&host, strict);
+            self.log(&format!("override({accepted})"));
+          }
+          crate::metadata::set(
+            cb.dynamic_metadata_mut().unwrap(),
+            "envoy.lb",
+            "zone",
+            envoy_types::pb::google::protobuf::value::Kind::StringValue("a".into()),
+          );
         },
         _ => {},
       }
@@ -3074,6 +3108,16 @@ mod tests {
           }
           if options.high_priority {
             s += " high";
+          }
+          if let Some(m) = &options.request_metadata_match {
+            let m = <envoy_types::pb::google::protobuf::Struct as prost::Message>::decode(&m[..])
+              .unwrap();
+            let mut keys: Vec<_> = m.fields.keys().cloned().collect();
+            keys.sort();
+            s += &format!(" request_meta{keys:?}");
+          }
+          if let Some((host, strict)) = &options.override_host {
+            s += &format!(" override={host}{}", if *strict { "!" } else { "" });
           }
           let retry = &options.retry;
           if !retry.skipped_hosts.is_empty() || retry.skip_canary_hosts || retry.retry_count != 1 {
@@ -4648,6 +4692,41 @@ mod tests {
       text(&c.on_downstream_data(GET, false)),
       ["CONNECT1:backend meta[\"version\"] high"]
     );
+  }
+
+  #[test]
+  fn filters_steer_the_first_try_and_the_request_metadata_all_tries() {
+    let (mut c, log) = connection_with_routes(Behavior::Steer, retry_routes("5xx", |_| {}));
+    let t = text(&c.on_downstream_data(
+      b"GET / HTTP/1.1\r\nhost: example.com\r\nx-override: 10.0.0.9:80\r\nx-strict: 1\r\n\r\n",
+      false,
+    ));
+    assert_eq!(
+      t,
+      ["CONNECT1:backend request_meta[\"zone\"] override=10.0.0.9:80!"]
+    );
+    assert!(log.lock().unwrap().contains(&"override(true)".to_string()));
+    c.on_upstream_ready(1);
+    let a = c.on_upstream_data(
+      1,
+      b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
+      false,
+    );
+    assert_eq!(timers(&a).len(), 1);
+    // Retries leave the host to the load balancer, as the router's `overrideHostToSelect` does.
+    let t = text(&c.on_timer(2));
+    assert_eq!(t, ["CONNECT2:backend request_meta[\"zone\"]"]);
+  }
+
+  #[test]
+  fn override_hosts_that_are_not_addresses_are_refused() {
+    let (mut c, log) = connection(Behavior::Steer);
+    let t = text(&c.on_downstream_data(
+      b"GET / HTTP/1.1\r\nhost: example.com\r\nx-override: backend:80\r\n\r\n",
+      false,
+    ));
+    assert_eq!(t, ["CONNECT1:backend request_meta[\"zone\"]"]);
+    assert!(log.lock().unwrap().contains(&"override(false)".to_string()));
   }
 
   #[test]

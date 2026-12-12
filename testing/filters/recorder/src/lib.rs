@@ -7,7 +7,8 @@
 //! does the same but also stops the response headers until the body is in. With
 //! `x-buffer-limit` it records the stream's buffer limit and sets it to the header's value. With
 //! `x-async: continue` or `x-async: reply` it stops the request headers and, from another thread,
-//! schedules two events; the second continues the request or replies with a 202.
+//! schedules two events; the second continues the request or replies with a 202. See
+//! [`Recorder::metadata`] for the metadata, rerouting and upstream host headers.
 //!
 //! The compatibility tests run it in both HCMs, so the same logic is exported under both symbol
 //! namespaces by [`export_recorder!`]: `hcm_v2_recorder_v1` uses Envoy's `envoy_dynamic_module_*`
@@ -95,6 +96,80 @@ pub struct Callbacks {
   pub scheduler_delete: unsafe extern "C" fn(*mut c_void),
   pub continue_decoding: unsafe extern "C" fn(*mut c_void),
   pub get_most_specific_route_config: unsafe extern "C" fn(*mut c_void) -> *const c_void,
+  pub clear_route_cache: unsafe extern "C" fn(*mut c_void),
+  pub set_upstream_override_host: unsafe extern "C" fn(*mut c_void, Buffer, bool) -> bool,
+  pub set_dynamic_metadata_string: unsafe extern "C" fn(*mut c_void, Buffer, Buffer, Buffer),
+  pub set_dynamic_metadata_number: unsafe extern "C" fn(*mut c_void, Buffer, Buffer, f64),
+  pub set_dynamic_metadata_bool: unsafe extern "C" fn(*mut c_void, Buffer, Buffer, bool),
+  pub add_dynamic_metadata_list_string:
+    unsafe extern "C" fn(*mut c_void, Buffer, Buffer, Buffer) -> bool,
+  pub add_dynamic_metadata_list_number:
+    unsafe extern "C" fn(*mut c_void, Buffer, Buffer, f64) -> bool,
+  pub get_metadata_string:
+    unsafe extern "C" fn(*mut c_void, u32, Buffer, Buffer, *mut Buffer) -> bool,
+  pub get_metadata_number: unsafe extern "C" fn(*mut c_void, u32, Buffer, Buffer, *mut f64) -> bool,
+  pub get_metadata_list_size:
+    unsafe extern "C" fn(*mut c_void, u32, Buffer, Buffer, *mut usize) -> bool,
+  pub get_metadata_keys_count: unsafe extern "C" fn(*mut c_void, u32, Buffer) -> usize,
+  pub get_metadata_keys: unsafe extern "C" fn(*mut c_void, u32, Buffer, *mut Buffer) -> bool,
+  pub get_metadata_namespaces_count: unsafe extern "C" fn(*mut c_void, u32) -> usize,
+}
+
+const METADATA_DYNAMIC: u32 = 0;
+const METADATA_ROUTE: u32 = 1;
+
+/// The value of request header `name`, if the request has it.
+///
+/// # Safety
+/// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+unsafe fn request_header(cb: &Callbacks, envoy: *mut c_void, name: &[u8]) -> Option<Vec<u8>> {
+  let mut value = Buffer::NULL;
+  (cb.get_header)(
+    envoy,
+    REQUEST_HEADERS,
+    Buffer::of(name),
+    &mut value,
+    0,
+    std::ptr::null_mut(),
+  )
+  .then(|| value.bytes().to_vec())
+}
+
+/// The string at `key` of namespace `ns` in the metadata of `source`, or `-`.
+///
+/// # Safety
+/// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+unsafe fn metadata_string(
+  cb: &Callbacks,
+  envoy: *mut c_void,
+  source: u32,
+  ns: &[u8],
+  key: &[u8],
+) -> String {
+  let mut value = Buffer::NULL;
+  if (cb.get_metadata_string)(envoy, source, Buffer::of(ns), Buffer::of(key), &mut value) {
+    String::from_utf8_lossy(value.bytes()).into_owned()
+  } else {
+    "-".to_string()
+  }
+}
+
+/// The keys of namespace `ns` in the metadata of `source`, sorted, or `-` without the namespace.
+///
+/// # Safety
+/// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+unsafe fn metadata_keys(cb: &Callbacks, envoy: *mut c_void, source: u32, ns: &[u8]) -> String {
+  let n = (cb.get_metadata_keys_count)(envoy, source, Buffer::of(ns));
+  let mut keys = vec![Buffer::NULL; n];
+  if !(cb.get_metadata_keys)(envoy, source, Buffer::of(ns), keys.as_mut_ptr()) {
+    return "-".to_string();
+  }
+  let mut keys: Vec<_> = keys
+    .iter()
+    .map(|k| String::from_utf8_lossy(k.bytes()).into_owned())
+    .collect();
+  keys.sort();
+  keys.join(",")
 }
 
 /// The body of `body_type`, if the running hook has it.
@@ -282,6 +357,7 @@ impl Recorder {
         Buffer::of(b"1"),
       )
     };
+    self.metadata(cb, envoy);
     let mut limit = Buffer::NULL;
     if (cb.get_header)(
       envoy,
@@ -349,6 +425,64 @@ impl Recorder {
       _ => {},
     }
     CONTINUE
+  }
+
+  /// With `x-metadata`, sets dynamic metadata under `recorder` and records what the metadata
+  /// callbacks give back, and the route's metadata under `route`. With `x-lb-version`, sets the
+  /// `version` that the subset load balancer matches; with `x-reroute`, then clears the route
+  /// cache. With `x-override-host`, sends the request to that host, strictly with
+  /// `x-override-strict`.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  unsafe fn metadata(&mut self, cb: &Callbacks, envoy: *mut c_void) {
+    let ns = Buffer::of(b"recorder");
+    if let Some(tag) = request_header(cb, envoy, b"x-metadata") {
+      let route_before = metadata_string(cb, envoy, METADATA_ROUTE, b"route", b"k");
+      (cb.set_dynamic_metadata_string)(envoy, ns, Buffer::of(b"tag"), Buffer::of(&tag));
+      (cb.set_dynamic_metadata_number)(envoy, ns, Buffer::of(b"n"), 1.5);
+      (cb.set_dynamic_metadata_bool)(envoy, ns, Buffer::of(b"b"), true);
+      let listed =
+        (cb.add_dynamic_metadata_list_string)(envoy, ns, Buffer::of(b"l"), Buffer::of(b"x"))
+          && (cb.add_dynamic_metadata_list_number)(envoy, ns, Buffer::of(b"l"), 2.0);
+      let not_a_list = (cb.add_dynamic_metadata_list_number)(envoy, ns, Buffer::of(b"tag"), 1.0);
+      let mut n = 0.0;
+      let got_n = (cb.get_metadata_number)(envoy, METADATA_DYNAMIC, ns, Buffer::of(b"n"), &mut n);
+      let mut size = 0;
+      (cb.get_metadata_list_size)(envoy, METADATA_DYNAMIC, ns, Buffer::of(b"l"), &mut size);
+      let wrong_type =
+        (cb.get_metadata_number)(envoy, METADATA_DYNAMIC, ns, Buffer::of(b"tag"), &mut n);
+      self.events.push(format!(
+        "metadata tag={} n={got_n}:{n} keys={} list={listed}:{size} not_a_list={not_a_list} \
+         wrong_type={wrong_type} route={route_before} route_keys={} route_namespaces={} \
+         cluster_namespaces={}",
+        metadata_string(cb, envoy, METADATA_DYNAMIC, b"recorder", b"tag"),
+        metadata_keys(cb, envoy, METADATA_DYNAMIC, b"recorder"),
+        metadata_keys(cb, envoy, METADATA_ROUTE, b"route"),
+        (cb.get_metadata_namespaces_count)(envoy, METADATA_ROUTE),
+        (cb.get_metadata_namespaces_count)(envoy, 2),
+      ));
+    }
+    if let Some(version) = request_header(cb, envoy, b"x-lb-version") {
+      (cb.set_dynamic_metadata_string)(
+        envoy,
+        Buffer::of(b"envoy.lb"),
+        Buffer::of(b"version"),
+        Buffer::of(&version),
+      );
+    }
+    if request_header(cb, envoy, b"x-reroute").is_some() {
+      (cb.clear_route_cache)(envoy);
+      self.events.push(format!(
+        "rerouted route={}",
+        metadata_string(cb, envoy, METADATA_ROUTE, b"route", b"k")
+      ));
+    }
+    if let Some(host) = request_header(cb, envoy, b"x-override-host") {
+      let strict = request_header(cb, envoy, b"x-override-strict").is_some();
+      let set = (cb.set_upstream_override_host)(envoy, Buffer::of(&host), strict);
+      self.events.push(format!("override_host={set}"));
+    }
   }
 
   /// # Safety
@@ -558,6 +692,65 @@ macro_rules! export_recorder {
         fn get_buffer_limit(envoy: *mut c_void) -> u64;
         #[link_name = concat!($prefix, "callback_http_set_buffer_limit")]
         fn set_buffer_limit(envoy: *mut c_void, limit: u64);
+        #[link_name = concat!($prefix, "callback_http_clear_route_cache")]
+        fn clear_route_cache(envoy: *mut c_void);
+        #[link_name = concat!($prefix, "callback_http_set_upstream_override_host")]
+        fn set_upstream_override_host(envoy: *mut c_void, host: Buffer, strict: bool) -> bool;
+        #[link_name = concat!($prefix, "callback_http_set_dynamic_metadata_string")]
+        fn set_dynamic_metadata_string(envoy: *mut c_void, ns: Buffer, key: Buffer, value: Buffer);
+        #[link_name = concat!($prefix, "callback_http_set_dynamic_metadata_number")]
+        fn set_dynamic_metadata_number(envoy: *mut c_void, ns: Buffer, key: Buffer, value: f64);
+        #[link_name = concat!($prefix, "callback_http_set_dynamic_metadata_bool")]
+        fn set_dynamic_metadata_bool(envoy: *mut c_void, ns: Buffer, key: Buffer, value: bool);
+        #[link_name = concat!($prefix, "callback_http_add_dynamic_metadata_list_string")]
+        fn add_dynamic_metadata_list_string(
+          envoy: *mut c_void,
+          ns: Buffer,
+          key: Buffer,
+          value: Buffer,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_add_dynamic_metadata_list_number")]
+        fn add_dynamic_metadata_list_number(
+          envoy: *mut c_void,
+          ns: Buffer,
+          key: Buffer,
+          value: f64,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_metadata_string")]
+        fn get_metadata_string(
+          envoy: *mut c_void,
+          source: u32,
+          ns: Buffer,
+          key: Buffer,
+          result: *mut Buffer,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_metadata_number")]
+        fn get_metadata_number(
+          envoy: *mut c_void,
+          source: u32,
+          ns: Buffer,
+          key: Buffer,
+          result: *mut f64,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_metadata_list_size")]
+        fn get_metadata_list_size(
+          envoy: *mut c_void,
+          source: u32,
+          ns: Buffer,
+          key: Buffer,
+          result: *mut usize,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_metadata_keys_count")]
+        fn get_metadata_keys_count(envoy: *mut c_void, source: u32, ns: Buffer) -> usize;
+        #[link_name = concat!($prefix, "callback_http_get_metadata_keys")]
+        fn get_metadata_keys(
+          envoy: *mut c_void,
+          source: u32,
+          ns: Buffer,
+          result: *mut Buffer,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_metadata_namespaces_count")]
+        fn get_metadata_namespaces_count(envoy: *mut c_void, source: u32) -> usize;
         #[link_name = concat!($prefix, "callback_http_send_response")]
         fn send_response(
           envoy: *mut c_void,
@@ -589,6 +782,19 @@ macro_rules! export_recorder {
         scheduler_delete,
         continue_decoding,
         get_most_specific_route_config,
+        clear_route_cache,
+        set_upstream_override_host,
+        set_dynamic_metadata_string,
+        set_dynamic_metadata_number,
+        set_dynamic_metadata_bool,
+        add_dynamic_metadata_list_string,
+        add_dynamic_metadata_list_number,
+        get_metadata_string,
+        get_metadata_number,
+        get_metadata_list_size,
+        get_metadata_keys_count,
+        get_metadata_keys,
+        get_metadata_namespaces_count,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -763,6 +969,13 @@ mod tests {
   const BAD_LIMIT: [(&[u8], &[u8]); 1] = [(b"x-buffer-limit", b"-1")];
   const HOLD: [(&[u8], &[u8]); 1] = [(b"x-body", b"hold")];
   const ASYNC: [(&[u8], &[u8]); 1] = [(b"x-async", b"continue")];
+  const METADATA: [(&[u8], &[u8]); 5] = [
+    (b"x-metadata", b"t"),
+    (b"x-lb-version", b"v2"),
+    (b"x-reroute", b"1"),
+    (b"x-override-host", b"10.0.0.1:80"),
+    (b"x-override-strict", b"1"),
+  ];
 
   fn headers_of(envoy: *mut c_void, header_type: u32) -> &'static [(&'static [u8], &'static [u8])] {
     if header_type != REQUEST_HEADERS {
@@ -777,6 +990,7 @@ mod tests {
       5 => &BAD_LIMIT,
       6 => &HOLD,
       7 => &ASYNC,
+      8 => &METADATA,
       _ => &DENY,
     }
   }
@@ -961,7 +1175,178 @@ mod tests {
     scheduler_delete,
     continue_decoding,
     get_most_specific_route_config,
+    clear_route_cache,
+    set_upstream_override_host,
+    set_dynamic_metadata_string,
+    set_dynamic_metadata_number,
+    set_dynamic_metadata_bool,
+    add_dynamic_metadata_list_string,
+    add_dynamic_metadata_list_number,
+    get_metadata_string,
+    get_metadata_number,
+    get_metadata_list_size,
+    get_metadata_keys_count,
+    get_metadata_keys,
+    get_metadata_namespaces_count,
   };
+
+  thread_local! {
+    /// The metadata callbacks the recorder made, in order.
+    static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+  }
+
+  fn call(c: String) {
+    CALLS.with(|calls| calls.borrow_mut().push(c));
+  }
+
+  fn text(b: Buffer) -> String {
+    String::from_utf8_lossy(unsafe { b.bytes() }).into_owned()
+  }
+
+  unsafe extern "C" fn clear_route_cache(_: *mut c_void) {
+    call("clear_route_cache".to_string());
+  }
+
+  unsafe extern "C" fn set_upstream_override_host(_: *mut c_void, h: Buffer, strict: bool) -> bool {
+    call(format!("override {} {strict}", text(h)));
+    true
+  }
+
+  unsafe extern "C" fn set_dynamic_metadata_string(
+    _: *mut c_void,
+    ns: Buffer,
+    k: Buffer,
+    v: Buffer,
+  ) {
+    call(format!("set {}:{}={}", text(ns), text(k), text(v)));
+  }
+
+  unsafe extern "C" fn set_dynamic_metadata_number(_: *mut c_void, ns: Buffer, k: Buffer, v: f64) {
+    call(format!("set {}:{}={v}", text(ns), text(k)));
+  }
+
+  unsafe extern "C" fn set_dynamic_metadata_bool(_: *mut c_void, ns: Buffer, k: Buffer, v: bool) {
+    call(format!("set {}:{}={v}", text(ns), text(k)));
+  }
+
+  unsafe extern "C" fn add_dynamic_metadata_list_string(
+    _: *mut c_void,
+    ns: Buffer,
+    k: Buffer,
+    v: Buffer,
+  ) -> bool {
+    call(format!("add {}:{}+={}", text(ns), text(k), text(v)));
+    true
+  }
+
+  unsafe extern "C" fn add_dynamic_metadata_list_number(
+    _: *mut c_void,
+    ns: Buffer,
+    k: Buffer,
+    v: f64,
+  ) -> bool {
+    call(format!("add {}:{}+={v}", text(ns), text(k)));
+    text(k) == "l"
+  }
+
+  unsafe extern "C" fn get_metadata_string(
+    _: *mut c_void,
+    source: u32,
+    _: Buffer,
+    k: Buffer,
+    out: *mut Buffer,
+  ) -> bool {
+    let value: &'static [u8] = match (source, text(k).as_str()) {
+      (METADATA_DYNAMIC, "tag") => b"t",
+      (METADATA_ROUTE, "k") => b"route-v",
+      _ => return false,
+    };
+    *out = Buffer::of(value);
+    true
+  }
+
+  unsafe extern "C" fn get_metadata_number(
+    _: *mut c_void,
+    _: u32,
+    _: Buffer,
+    k: Buffer,
+    out: *mut f64,
+  ) -> bool {
+    *out = 1.5;
+    text(k) == "n"
+  }
+
+  unsafe extern "C" fn get_metadata_list_size(
+    _: *mut c_void,
+    _: u32,
+    _: Buffer,
+    _: Buffer,
+    out: *mut usize,
+  ) -> bool {
+    *out = 2;
+    true
+  }
+
+  const KEYS: [&[u8]; 2] = [b"tag", b"b"];
+
+  unsafe extern "C" fn get_metadata_keys_count(_: *mut c_void, source: u32, _: Buffer) -> usize {
+    if source == METADATA_DYNAMIC {
+      KEYS.len()
+    } else {
+      0
+    }
+  }
+
+  unsafe extern "C" fn get_metadata_keys(
+    _: *mut c_void,
+    source: u32,
+    _: Buffer,
+    out: *mut Buffer,
+  ) -> bool {
+    if source != METADATA_DYNAMIC {
+      return false;
+    }
+    for (i, k) in KEYS.iter().enumerate() {
+      *out.add(i) = Buffer::of(k);
+    }
+    true
+  }
+
+  unsafe extern "C" fn get_metadata_namespaces_count(_: *mut c_void, source: u32) -> usize {
+    usize::from(source == METADATA_ROUTE)
+  }
+
+  #[test]
+  fn records_metadata_and_steers_the_request() {
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    CALLS.with(|c| c.borrow_mut().clear());
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(8), true), CONTINUE);
+    }
+    assert_eq!(
+      r.events[1 ..],
+      [
+        "metadata tag=t n=true:1.5 keys=b,tag list=true:2 not_a_list=false wrong_type=false \
+         route=route-v route_keys=- route_namespaces=1 cluster_namespaces=0",
+        "rerouted route=route-v",
+        "override_host=true",
+      ]
+    );
+    assert_eq!(
+      CALLS.with(|c| c.borrow().clone()),
+      [
+        "set recorder:tag=t",
+        "set recorder:n=1.5",
+        "set recorder:b=true",
+        "add recorder:l+=x",
+        "add recorder:l+=2",
+        "add recorder:tag+=1",
+        "set envoy.lb:version=v2",
+        "clear_route_cache",
+        "override 10.0.0.1:80 true",
+      ]
+    );
+  }
 
   thread_local! {
     static ROUTE_CONFIG: RefCell<*const c_void> = const { RefCell::new(std::ptr::null()) };

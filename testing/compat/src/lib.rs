@@ -848,6 +848,8 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route:
         cluster: subsets
         metadata_match: {filter_metadata: {envoy.lb: {version: v3}}}
+    - match: {prefix: "/s/request"}
+      route: {cluster: subsets}
     - match: {prefix: "/s/other-filter"}
       route:
         cluster: subsets
@@ -864,6 +866,41 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route: {cluster: guarded, priority: HIGH}
     - match: {prefix: "/s/default"}
       route: {cluster: guarded}
+  - name: metadata
+    domains: ["metadata.example.com"]
+    include_request_attempt_count: true
+    routes:
+    - name: steered
+      match:
+        prefix: "/"
+        dynamic_metadata:
+        - filter: recorder
+          path: [{key: tag}]
+          value: {string_match: {exact: steer}}
+      metadata: {filter_metadata: {route: {k: steered}}}
+      route: {cluster: backend}
+    - name: untagged
+      match:
+        prefix: "/untagged"
+        dynamic_metadata:
+        - {filter: recorder, path: [{key: tag}], value: {present_match: true}, invert: true}
+      route: {cluster: backend}
+    - name: overridden
+      match: {prefix: "/o/"}
+      metadata: {filter_metadata: {route: {k: overridden, n: 1}, other: {}}}
+      route:
+        cluster: pair
+        hash_policy: [{header: {header_name: x-user}}]
+    - name: overridden-retried
+      match: {prefix: "/or/"}
+      route:
+        cluster: pair
+        hash_policy: [{header: {header_name: x-user}}]
+        retry_policy: {retry_on: connect-failure, num_retries: 1}
+    - name: plain
+      match: {prefix: "/"}
+      metadata: {filter_metadata: {route: {k: plain}}}
+      route: {cluster: backend}
   - name: mirrors
     domains: ["mirrors.example.com", "mirrors.example.com:8080"]
     request_mirror_policies: [{cluster: backend}]
@@ -1358,7 +1395,9 @@ const ACCESS_LOG_FORMAT: &str =
    rstx=%RESPONSE_TX_DURATION% \"%RESP(content-type)%\" \"%RESP(content-length)%\" \
    \"%TRAILER(grpc-status)%\" %UPSTREAM_HOST% %UPSTREAM_HOST_NAME% \
    %UPSTREAM_HOST_NAME_WITHOUT_PORT% %UPSTREAM_HOSTS_ATTEMPTED% %UPSTREAM_REMOTE_ADDRESS% \
-   %UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT%\n";
+   %UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT% m=%DYNAMIC_METADATA(recorder:tag)% \
+   %DYNAMIC_METADATA(recorder:l:2)% %DYNAMIC_METADATA(recorder:l):4% %DYNAMIC_METADATA(recorder)% \
+   %DYNAMIC_METADATA(envoy.lb)%\n";
 
 fn hcm_yaml(
   indent: usize,
@@ -1397,7 +1436,13 @@ access_log:
       text_format_source:
         inline_string: {access_log_format:?}
 - name: flagged
-  filter: {{response_flag_filter: {{}}}}
+  filter:
+    or_filter:
+      filters:
+      - response_flag_filter: {{}}
+      - metadata_filter:
+          matcher: {{filter: recorder, path: [{{key: tag}}], value: {{string_match: {{exact: logged}}}}}}
+          match_if_key_not_found: false
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
     path: {access_log}.json
@@ -1409,6 +1454,8 @@ access_log:
         sent: "%BYTES_SENT%"
         rs: "%RESPONSE_DURATION%"
         host: "%REQ(:AUTHORITY)%"
+        meta: "%DYNAMIC_METADATA(recorder)%"
+        n: "%DYNAMIC_METADATA(recorder:n)%"
 {route_config}
 http_filters:
 - name: recorder
@@ -1577,6 +1624,20 @@ static_resources:
       - lb_endpoints:
         - endpoint:
             address: {{socket_address: {{address: 127.0.0.1, port_value: 1}}}}
+  - name: pair
+    type: STATIC
+    lb_policy: RING_HASH
+    common_lb_config: {{consistent_hashing_lb_config: {{use_hostname_for_hashing: true}}}}
+    load_assignment:
+      cluster_name: pair
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            hostname: dead
+            address: {{socket_address: {{address: 127.0.0.1, port_value: 1}}}}
+        - endpoint:
+            hostname: live
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
 "#
   )
 }

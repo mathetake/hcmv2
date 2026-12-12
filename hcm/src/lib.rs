@@ -14,6 +14,7 @@ pub mod filters;
 pub mod format;
 pub mod headers;
 pub mod local_reply;
+pub mod metadata;
 pub mod path;
 pub mod request_headers;
 pub mod response_flags;
@@ -243,6 +244,9 @@ impl HcmFilter {
             host_selection_retry_count: options.retry.retry_count,
             metadata_match: options.metadata_match,
             high_priority: options.high_priority,
+            request_metadata_match: options.request_metadata_match,
+            override_host_strict: options.override_host.as_ref().is_some_and(|(_, s)| *s),
+            override_host: options.override_host.map(|(h, _)| h),
           },
         ) {
           UpstreamConnectResult::Ready(e) => {
@@ -471,7 +475,6 @@ fn flatten(chunks: Vec<EnvoyBuffer>) -> Vec<u8> {
 }
 
 /// Builds a default `T` changed by `f`, for the generated protos, which are non-exhaustive.
-#[cfg(test)]
 pub(crate) fn with<T: Default>(f: impl FnOnce(&mut T)) -> T {
   let mut t = T::default();
   f(&mut t);

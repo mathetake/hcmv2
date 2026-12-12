@@ -299,3 +299,88 @@ fn files_get_whole_lines_and_are_shared_by_path() {
   assert!(matches!(&c.sink, Sink::Writer(_)));
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn metadata_filters() {
+  use envoy_types::pb::envoy::config::accesslog::v3::MetadataFilter;
+  use envoy_types::pb::envoy::r#type::matcher::v3::metadata_matcher::{path_segment, PathSegment};
+  use envoy_types::pb::envoy::r#type::matcher::v3::value_matcher::MatchPattern;
+  use envoy_types::pb::envoy::r#type::matcher::v3::{
+    string_matcher,
+    MetadataMatcher,
+    StringMatcher,
+    ValueMatcher,
+  };
+  use envoy_types::pb::google::protobuf::BoolValue;
+  let h = request();
+  let flags = ResponseFlags::default();
+  let metadata = crate::format::tests::sample_metadata();
+  let mut ctx = context(&h, &flags);
+  ctx.info.dynamic_metadata = Some(&metadata);
+  let matcher = |path: &[&str], exact: &str, invert: bool| {
+    crate::with(|m: &mut MetadataMatcher| {
+      m.filter = "ns".into();
+      m.path = path
+        .iter()
+        .map(|k| {
+          crate::with(|s: &mut PathSegment| {
+            s.segment = Some(path_segment::Segment::Key(k.to_string()))
+          })
+        })
+        .collect();
+      m.value = Some(crate::with(|v: &mut ValueMatcher| {
+        v.match_pattern = Some(MatchPattern::StringMatch(crate::with(
+          |s: &mut StringMatcher| {
+            s.match_pattern = Some(string_matcher::MatchPattern::Exact(exact.into()))
+          },
+        )))
+      }));
+      m.invert = invert;
+    })
+  };
+  let log = |matcher: Option<MetadataMatcher>, if_missing: Option<bool>| {
+    config(
+      file("p", Some(AccessLogFormat::LogFormat(text("x")))),
+      Some(crate::with(|f: &mut AccessLogFilter| {
+        f.filter_specifier = Some(FilterSpecifier::MetadataFilter(crate::with(
+          |m: &mut MetadataFilter| {
+            m.matcher = matcher;
+            m.match_if_key_not_found =
+              if_missing.map(|value| crate::with(|b: &mut BoolValue| b.value = value));
+          },
+        )))
+      })),
+    )
+  };
+  let cases = [
+    (Some(matcher(&["s"], "hello", false)), None, "x"),
+    (Some(matcher(&["s"], "bye", false)), None, ""),
+    // The matcher's invert is ignored.
+    (Some(matcher(&["s"], "hello", true)), None, "x"),
+    (Some(matcher(&["st", "a"], "x\"", false)), Some(false), "x"),
+    // A number is present, so it does not match the string.
+    (Some(matcher(&["n"], "2", false)), Some(true), ""),
+    (Some(matcher(&["missing"], "x", false)), None, "x"),
+    (Some(matcher(&["missing"], "x", false)), Some(false), ""),
+    (Some(matcher(&["s", "deeper"], "x", false)), Some(true), "x"),
+    (None, None, "x"),
+    (None, Some(false), ""),
+  ];
+  for (i, (m, if_missing, want)) in cases.into_iter().enumerate() {
+    assert_eq!(run(&log(m, if_missing), &ctx), want, "case {i}");
+  }
+  ctx.info.dynamic_metadata = None;
+  assert_eq!(
+    run(
+      &log(Some(matcher(&["s"], "hello", false)), Some(false)),
+      &ctx
+    ),
+    ""
+  );
+  let mut no_path = matcher(&["s"], "hello", false);
+  no_path.path.clear();
+  assert_eq!(
+    parse(&log(Some(no_path), None)).unwrap_err(),
+    "metadata matcher has no path"
+  );
+}

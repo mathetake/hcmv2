@@ -7,6 +7,7 @@
 //! configuration order, response hooks in reverse.
 
 pub use crate::headers::HeaderMap;
+pub use crate::metadata::Metadata;
 pub use crate::router::RouteConfig;
 pub use crate::scheduler::FilterScheduler;
 pub use crate::stream::{BodyKind, Direction, HeaderKind};
@@ -95,6 +96,24 @@ pub trait FilterCallbacks {
   /// This filter's configuration for the stream's route, from the most specific of its weighted
   /// cluster, route, virtual host and route configuration that sets one by the filter's name.
   fn route_config(&mut self) -> Option<RouteConfig> {
+    None
+  }
+  /// Makes the request's first try go to `host`, an IP address with an optional port, before the
+  /// load balancer picks one; with `strict`, to no other host. Returns false if `host` is not an
+  /// IP address.
+  fn set_upstream_override_host(&mut self, _host: &str, _strict: bool) -> bool {
+    false
+  }
+  /// The stream's dynamic metadata.
+  fn dynamic_metadata(&self) -> Option<&Metadata> {
+    None
+  }
+  fn dynamic_metadata_mut(&mut self) -> Option<&mut Metadata> {
+    None
+  }
+  /// The `metadata` of the stream's route, as last picked: a cleared route cache is not picked
+  /// again for it, as Envoy's `StreamInfo::route` is not.
+  fn route_metadata(&self) -> Option<&Metadata> {
     None
   }
 }

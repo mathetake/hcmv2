@@ -62,6 +62,7 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
   let mirrors = "Host: mirrors.example.com\r\n";
   let hashing = "Host: hashing.example.com\r\n";
   let subsets = "Host: subsets.example.com\r\n";
+  let metadata = "Host: metadata.example.com\r\n";
   vec![
     ("vhost_exact", vec![req("/", "Host: other.example.com\r\n")]),
     (
@@ -501,6 +502,94 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     (
       "metadata_match_of_a_weighted_cluster",
       vec![req("/s/weighted", subsets)],
+    ),
+    (
+      "request_metadata_match",
+      vec![
+        req("/s/request", &format!("{subsets}x-lb-version: v2\r\n")),
+        req("/s/request", &format!("{subsets}x-lb-version: v3\r\n")),
+        req("/s/request", subsets),
+        req("/s/v1", &format!("{subsets}x-lb-version: v2\r\n")),
+        req("/s/v2", &format!("{subsets}x-lb-version: v3\r\n")),
+      ],
+    ),
+    (
+      "dynamic_metadata",
+      vec![
+        req("/", &format!("{metadata}x-metadata: one\r\n")),
+        req(
+          "/o/",
+          &format!("{metadata}x-metadata: two\r\nx-user: u1\r\n"),
+        ),
+        req("/", metadata),
+      ],
+    ),
+    (
+      "dynamic_metadata_reroutes",
+      vec![
+        req(
+          "/",
+          &format!("{metadata}x-metadata: steer\r\nx-reroute: 1\r\n"),
+        ),
+        req("/", &format!("{metadata}x-metadata: steer\r\n")),
+        req("/untagged", &format!("{metadata}x-reroute: 1\r\n")),
+        req(
+          "/untagged",
+          &format!("{metadata}x-metadata: one\r\nx-reroute: 1\r\n"),
+        ),
+        req("/untagged", &format!("{metadata}x-metadata: one\r\n")),
+      ],
+    ),
+    (
+      "upstream_override_host",
+      vec![
+        req("/o/", &format!("{metadata}x-user: u1\r\n")),
+        req(
+          "/o/",
+          &format!(
+            "{metadata}x-user: u1\r\nx-override-host: 127.0.0.1:1\r\nx-override-strict: \
+             1\r\nx-metadata: dead\r\n"
+          ),
+        ),
+        req(
+          "/o/",
+          &format!(
+            "{metadata}x-user: u1\r\nx-override-host: 127.0.0.9:9\r\nx-override-strict: 1\r\n"
+          ),
+        ),
+        req(
+          "/o/",
+          &format!("{metadata}x-user: u1\r\nx-override-host: 127.0.0.9:9\r\n"),
+        ),
+        req(
+          "/o/",
+          &format!("{metadata}x-user: u1\r\nx-override-host: 127.0.0.1\r\n"),
+        ),
+        req(
+          "/o/",
+          &format!("{metadata}x-user: u1\r\nx-override-host: dead\r\n"),
+        ),
+        req(
+          "/o/",
+          &format!("{metadata}x-user: u1\r\nx-override-host: 127.0.0.1:1\r\n"),
+        ),
+      ],
+    ),
+    (
+      "upstream_override_host_is_not_retried",
+      vec![req(
+        "/or/",
+        &format!(
+          "{metadata}x-user: u1\r\nx-override-host: 127.0.0.1:1\r\nx-override-strict: 1\r\n"
+        ),
+      )],
+    ),
+    (
+      "access_log_metadata_filter",
+      vec![
+        req("/", &format!("{metadata}x-metadata: logged\r\n")),
+        req("/", &format!("{metadata}x-metadata: other\r\n")),
+      ],
     ),
     ("route_priority_high", vec![req("/s/high", subsets)]),
     ("route_priority_default", vec![req("/s/default", subsets)]),
@@ -2034,6 +2123,12 @@ const LOCAL_REPLY_MAPPERS: &str = r#"local_reply_config:
     text_format: "%LOCAL_REPLY_BODY% (%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%)\n"
   mappers:
   - filter:
+      metadata_filter:
+        matcher: {filter: recorder, path: [{key: tag}], value: {string_match: {exact: lr}}}
+        match_if_key_not_found: false
+    status_code: 418
+    body: {inline_string: "tagged %DYNAMIC_METADATA(recorder:tag)%"}
+  - filter:
       and_filter:
         filters:
         - header_filter: {header: {name: x-lr, string_match: {exact: status}}}
@@ -2177,6 +2272,19 @@ fn local_reply_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ),
         ("local_reply_excluded", vec![lr("/x", noroute, "excluded")]),
         ("local_reply_or", vec![lr("/x", noroute, "or")]),
+        (
+          "local_reply_metadata_filter",
+          vec![
+            req(
+              "/x",
+              "Host: noroute.example.com\r\nx-metadata: lr\r\nx-lr: status\r\n",
+            ),
+            req(
+              "/x",
+              "Host: noroute.example.com\r\nx-metadata: other\r\nx-lr: status\r\n",
+            ),
+          ],
+        ),
         ("local_reply_grpc_json", vec![grpc_noroute("json")]),
         ("local_reply_grpc_status", vec![grpc_noroute("status")]),
         ("local_reply_head_json", vec![head("json")]),

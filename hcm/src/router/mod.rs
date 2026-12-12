@@ -51,6 +51,7 @@ use matcher::{
   query_params,
   CookieMatcher,
   HeaderMatcher,
+  MetadataMatcher,
   QueryParameterMatcher,
 };
 use mutation::HeaderMutations;
@@ -126,6 +127,8 @@ struct Route {
   per_request_buffer_limit: Option<u64>,
   filter_configs: PerFilterConfigs,
   name: String,
+  metadata: Metadata,
+  dynamic_metadata: Vec<MetadataMatcher>,
 }
 
 /// What route matches see of the downstream connection.
@@ -366,7 +369,7 @@ const STRICT_CHECK_DETAILS: [&str; 5] = [
 ];
 
 /// `absl::SimpleAtoi` into a `uint64_t`: surrounding whitespace and a `+` are allowed.
-fn simple_atoi_u64(v: &[u8]) -> Option<u64> {
+pub(crate) fn simple_atoi_u64(v: &[u8]) -> Option<u64> {
   let v = std::str::from_utf8(v).ok()?.trim_ascii();
   let v = v.strip_prefix('+').unwrap_or(v);
   if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
@@ -644,15 +647,22 @@ impl RouteTable {
   /// The route of a request with these headers. `random` picks among weighted clusters and
   /// samples runtime fractions, as Envoy's stream ID does.
   pub fn route(&self, headers: &HeaderMap, random: u64) -> Option<Selected> {
-    self.route_on(headers, random, ConnectionMatch::default())
+    self.route_on(
+      headers,
+      random,
+      ConnectionMatch::default(),
+      crate::metadata::empty(),
+    )
   }
 
-  /// `route`, for a request on a connection with these properties.
+  /// `route`, for a request on a connection with these properties and with this dynamic
+  /// metadata.
   pub fn route_on(
     &self,
     headers: &HeaderMap,
     random: u64,
     connection: ConnectionMatch,
+    dynamic_metadata: &Metadata,
   ) -> Option<Selected> {
     let vhost = self.virtual_host(headers)?;
     let vh = &self.vhosts[vhost];
@@ -670,8 +680,15 @@ impl RouteTable {
         cluster: None,
       });
     }
-    let matches =
-      |i: &usize| vh.routes[*i].matches(headers, random, self.ignore_path_parameters, connection);
+    let matches = |i: &usize| {
+      vh.routes[*i].matches(
+        headers,
+        random,
+        self.ignore_path_parameters,
+        connection,
+        dynamic_metadata,
+      )
+    };
     let route = match &vh.matcher {
       Some(m) => m.routes(headers)?.iter().copied().find(matches)?,
       None => (0 .. vh.routes.len()).find(matches)?,
@@ -949,6 +966,15 @@ impl RouteTable {
       route_name: self.route_name(s),
       cluster: s.cluster.as_deref(),
       ..*info
+    }
+  }
+
+  /// The route's `metadata`; none for the virtual host's TLS redirect, as Envoy's
+  /// `SslRedirectRoute` has.
+  pub fn route_metadata(&self, s: &Selected) -> &Metadata {
+    match s.route {
+      Some(r) => &self.vhosts[s.vhost].routes[r].metadata,
+      None => crate::metadata::empty(),
     }
   }
 
@@ -1708,8 +1734,8 @@ impl Route {
     {
       return Err("tls_context.validated is not supported yet".to_string());
     }
-    if !m.dynamic_metadata.is_empty() || !m.filter_state.is_empty() {
-      return Err("dynamic_metadata and filter_state matches are not supported yet".to_string());
+    if !m.filter_state.is_empty() {
+      return Err("filter_state matches are not supported yet".to_string());
     }
     let runtime_fraction = m
       .runtime_fraction
@@ -1802,6 +1828,12 @@ impl Route {
         .map(|v| u64::from(v.value)),
       filter_configs: PerFilterConfigs::new(&r.typed_per_filter_config, new_config)?,
       name: r.name.clone(),
+      metadata: r.metadata.clone().unwrap_or_default(),
+      dynamic_metadata: m
+        .dynamic_metadata
+        .iter()
+        .map(MetadataMatcher::new)
+        .collect::<Result<_, _>>()?,
     })
   }
 
@@ -1811,6 +1843,7 @@ impl Route {
     random: u64,
     ignore_path_parameters: bool,
     connection: ConnectionMatch,
+    dynamic_metadata: &Metadata,
   ) -> bool {
     if self
       .peer_certificate_presented
@@ -1866,7 +1899,10 @@ impl Route {
         return false;
       }
     }
-    true
+    self
+      .dynamic_metadata
+      .iter()
+      .all(|m| m.matches(dynamic_metadata))
   }
 
   /// The part of `path` that `prefix_rewrite` replaces: the configured prefix or path, or for a

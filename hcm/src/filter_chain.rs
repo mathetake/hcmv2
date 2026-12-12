@@ -11,6 +11,7 @@ use crate::filter::{
   HttpFilter,
   LocalReply,
   LocalReplyStatus,
+  Metadata,
   RouteConfig,
   TrailersStatus,
 };
@@ -805,6 +806,28 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn route_config(&mut self) -> Option<RouteConfig> {
     self.state.route_config(self.index)
+  }
+
+  fn set_upstream_override_host(&mut self, host: &str, strict: bool) -> bool {
+    self.state.set_upstream_override_host(host, strict)
+  }
+
+  fn dynamic_metadata(&self) -> Option<&Metadata> {
+    Some(&self.state.info.dynamic_metadata)
+  }
+
+  fn dynamic_metadata_mut(&mut self) -> Option<&mut Metadata> {
+    Some(&mut self.state.info.dynamic_metadata)
+  }
+
+  fn route_metadata(&self) -> Option<&Metadata> {
+    let route = &self.state.route;
+    Some(
+      route
+        .table
+        .as_ref()?
+        .route_metadata(route.selected.as_ref()?),
+    )
   }
 }
 

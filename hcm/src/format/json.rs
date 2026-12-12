@@ -1,7 +1,7 @@
 //! Envoy's `JsonFormatterImpl` and `OmitEmptyJsonFormatterImpl`: a `json_format` struct whose
 //! string values may be format strings.
 
-use super::{is_number, parse, value, Context, Piece};
+use super::{is_number, parse, typed_value, value, Context, Piece};
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{Struct, Value};
 
@@ -77,6 +77,13 @@ fn emit(node: &Node, ctx: &Context, omit: bool, out: &mut Vec<u8>) -> bool {
     Node::Null if omit => return false,
     Node::Null => out.extend_from_slice(b"null"),
     Node::Constant(c) => out.extend_from_slice(c),
+    Node::Template(pieces) if pieces.len() == 1 && typed_value(&pieces[0], ctx).is_some() => {
+      match typed_value(&pieces[0], ctx).flatten() {
+        None if omit => return false,
+        None => out.extend_from_slice(b"null"),
+        Some(v) => out.extend_from_slice(&v),
+      }
+    },
     Node::Template(pieces) if pieces.len() == 1 => match value(&pieces[0], ctx) {
       None if omit => return false,
       None => out.extend_from_slice(b"null"),
@@ -137,6 +144,40 @@ fn emit_object(fields: &[(Vec<u8>, Node)], ctx: &Context, omit: bool, out: &mut 
   }
   out.push(b'}');
   true
+}
+
+/// `Json::Utility::appendValueToString`: struct keys sorted, unset values null.
+pub(super) fn value_json(v: &Value, out: &mut Vec<u8>) {
+  match &v.kind {
+    Some(Kind::NumberValue(n)) => out.extend_from_slice(serialize_double(*n).as_bytes()),
+    Some(Kind::StringValue(s)) => quote(s.as_bytes(), out),
+    Some(Kind::BoolValue(b)) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+    Some(Kind::StructValue(s)) => {
+      let mut fields: Vec<_> = s.fields.iter().collect();
+      fields.sort_by(|a, b| a.0.cmp(b.0));
+      out.push(b'{');
+      for (i, (k, v)) in fields.into_iter().enumerate() {
+        if i > 0 {
+          out.push(b',');
+        }
+        quote(k.as_bytes(), out);
+        out.push(b':');
+        value_json(v, out);
+      }
+      out.push(b'}');
+    },
+    Some(Kind::ListValue(l)) => {
+      out.push(b'[');
+      for (i, v) in l.values.iter().enumerate() {
+        if i > 0 {
+          out.push(b',');
+        }
+        value_json(v, out);
+      }
+      out.push(b']');
+    },
+    _ => out.extend_from_slice(b"null"),
+  }
 }
 
 fn quote(s: &[u8], out: &mut Vec<u8>) {
@@ -272,6 +313,48 @@ mod tests {
       ..Default::default()
     };
     String::from_utf8(JsonFormat::new(format, omit).unwrap().format(&ctx)).unwrap()
+  }
+
+  #[test]
+  fn dynamic_metadata_keeps_its_type() {
+    let m = crate::format::tests::sample_metadata();
+    let f = obj(&[
+      ("st", s("%DYNAMIC_METADATA(ns:st)%")),
+      ("n", s("%DYNAMIC_METADATA(ns:n)%")),
+      ("b", s("%DYNAMIC_METADATA(ns:b)%")),
+      ("l", s("%DYNAMIC_METADATA(ns:l)%")),
+      ("short", s("%DYNAMIC_METADATA(ns:s):2%")),
+      ("short_struct", s("%DYNAMIC_METADATA(ns:st):2%")),
+      ("missing", s("%DYNAMIC_METADATA(ns:x)%")),
+      ("null", s("%DYNAMIC_METADATA(ns:null)%")),
+      ("mixed", s("n=%DYNAMIC_METADATA(ns:n)%")),
+    ]);
+    let run = |omit| {
+      let ctx = Context {
+        info: StreamInfo {
+          dynamic_metadata: Some(&m),
+          ..Default::default()
+        },
+        ..Default::default()
+      };
+      String::from_utf8(JsonFormat::new(&f, omit).unwrap().format(&ctx)).unwrap()
+    };
+    assert_eq!(
+      run(false),
+      concat!(
+        r#"{"b":true,"l":["x",1],"missing":null,"mixed":"n=2","n":2,"null":null,"#,
+        r#""short":"he","short_struct":{"a":"x\"","z":1.5},"st":{"a":"x\"","z":1.5}}"#,
+        "\n"
+      )
+    );
+    assert_eq!(
+      run(true),
+      concat!(
+        r#"{"b":true,"l":["x",1],"mixed":"n=2","n":2,"#,
+        r#""short":"he","short_struct":{"a":"x\"","z":1.5},"st":{"a":"x\"","z":1.5}}"#,
+        "\n"
+      )
+    );
   }
 
   #[test]

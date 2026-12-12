@@ -6,6 +6,7 @@ use crate::codec::StreamId;
 use crate::format::{Context, StreamInfo, Timing, UpstreamHost};
 use crate::headers::HeaderMap;
 use crate::local_reply::LocalReplyConfig;
+use crate::metadata::Metadata;
 use crate::response_flags::{ResponseFlag, ResponseFlags};
 use crate::router::{ConnectionMatch, RouteConfig, RouteTable, Selected};
 use crate::scheduler::FilterEvents;
@@ -48,6 +49,8 @@ pub struct Info {
   /// The try's upstream connection is ready.
   pub upstream_ready: bool,
   pub upstream_local: Option<SocketAddr>,
+  /// The stream's dynamic metadata, which filters set.
+  pub dynamic_metadata: Metadata,
 }
 
 impl std::fmt::Debug for Info {
@@ -84,6 +87,7 @@ impl Info {
       upstream_host: self.upstream_host.as_deref(),
       upstream_ready: self.upstream_ready,
       upstream_local: self.upstream_local,
+      dynamic_metadata: Some(&self.dynamic_metadata),
       ..StreamInfo::default()
     }
   }
@@ -212,6 +216,27 @@ pub struct StreamState {
   pub filter_names: Vec<Arc<str>>,
   pub info: Info,
   pub local_reply_config: Option<Arc<LocalReplyConfig>>,
+  /// The host a filter asked the first try to go to, and whether only that host will do.
+  pub upstream_override_host: Option<(String, bool)>,
+}
+
+/// Whether `host` is an IP address with an optional port, as `Http::Utility::parseAuthority`
+/// says: a port that does not parse is part of the host.
+fn is_ip_authority(host: &str) -> bool {
+  let host = match host.rsplit_once(':') {
+    Some((h, port))
+      if !host.ends_with(']')
+        && crate::router::simple_atoi_u64(port.as_bytes()).is_some_and(|p| p <= 65535) =>
+    {
+      h
+    },
+    _ => host,
+  };
+  let host = host
+    .strip_prefix('[')
+    .and_then(|h| h.strip_suffix(']'))
+    .unwrap_or(host);
+  host.parse::<std::net::IpAddr>().is_ok()
 }
 
 impl StreamState {
@@ -287,7 +312,7 @@ impl StreamState {
       selected: self
         .request_headers
         .as_ref()
-        .and_then(|h| table.route_on(h, random, connection)),
+        .and_then(|h| table.route_on(h, random, connection, &self.info.dynamic_metadata)),
       table: Some(table),
       random,
       connection,
@@ -328,7 +353,12 @@ impl StreamState {
     if self.route.cleared {
       self.route.cleared = false;
       self.route.selected = match (&self.route.table, &self.request_headers) {
-        (Some(t), Some(h)) => t.route_on(h, self.route.random, self.route.connection),
+        (Some(t), Some(h)) => t.route_on(
+          h,
+          self.route.random,
+          self.route.connection,
+          &self.info.dynamic_metadata,
+        ),
         _ => None,
       };
       self.refresh_buffer_limit();
@@ -340,10 +370,14 @@ impl StreamState {
   pub fn reroute(&mut self, headers: &HeaderMap) -> Option<Selected> {
     let route = &mut self.route;
     route.cleared = false;
-    route.selected = route
-      .table
-      .as_ref()
-      .and_then(|t| t.route_on(headers, route.random, route.connection));
+    route.selected = route.table.as_ref().and_then(|t| {
+      t.route_on(
+        headers,
+        route.random,
+        route.connection,
+        &self.info.dynamic_metadata,
+      )
+    });
     self.refresh_buffer_limit();
     self.route.selected.clone()
   }
@@ -433,6 +467,16 @@ impl StreamState {
     }
   }
 
+  /// `setUpstreamOverrideHost`, for an IP address with an optional port, as
+  /// `Http::Utility::parseAuthority` finds one.
+  pub fn set_upstream_override_host(&mut self, host: &str, strict: bool) -> bool {
+    if !is_ip_authority(host) {
+      return false;
+    }
+    self.upstream_override_host = Some((host.to_string(), strict));
+    true
+  }
+
   pub fn request_continue(&mut self, direction: Direction, filter_index: usize) {
     if self.stream_control_allowed() {
       self.continue_requests.push((direction, filter_index));
@@ -443,6 +487,47 @@ impl StreamState {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn override_hosts_are_ip_addresses_with_optional_ports() {
+    for host in [
+      "10.0.0.1",
+      "10.0.0.1:80",
+      "10.0.0.1: 80",
+      "10.0.0.1:+80",
+      "[::1]",
+      "[::1]:443",
+      "::",
+      "2001:db8::ff",
+    ] {
+      assert!(is_ip_authority(host), "{host}");
+    }
+    for host in [
+      "",
+      "example.com",
+      "example.com:80",
+      "10.0.0.1:",
+      "10.0.0.1:65536",
+      "10.0.0.1:x",
+      "010.0.0.1",
+      "10.0.0",
+      "[10.0.0.1]:80:80",
+      "[::1",
+      // The `1` is taken as a port, as Envoy takes it.
+      "::1",
+    ] {
+      assert!(!is_ip_authority(host), "{host}");
+    }
+    let mut state = StreamState::default();
+    assert!(!state.set_upstream_override_host("backend:80", true));
+    assert_eq!(state.upstream_override_host, None);
+    assert!(state.set_upstream_override_host("10.0.0.1:80", true));
+    assert!(state.set_upstream_override_host("10.0.0.2:80", false));
+    assert_eq!(
+      state.upstream_override_host,
+      Some(("10.0.0.2:80".to_string(), false))
+    );
+  }
 
   fn reply(status: u32) -> LocalReplyRequest {
     LocalReplyRequest {

@@ -2,10 +2,13 @@
 //! local replies and access logs.
 
 use crate::headers::HeaderMap;
+use crate::metadata::{self, Metadata, Step};
 use crate::response_flags::ResponseFlags;
 use envoy_types::pb::envoy::config::core::v3::substitution_format_string::Format as FormatCase;
 use envoy_types::pb::envoy::config::core::v3::SubstitutionFormatString;
 use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
+use envoy_types::pb::google::protobuf::value::Kind;
+use envoy_types::pb::google::protobuf::Value;
 use regex::Regex;
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
@@ -48,6 +51,7 @@ pub struct StreamInfo<'a> {
   /// The try's upstream connection is ready.
   pub upstream_ready: bool,
   pub upstream_local: Option<SocketAddr>,
+  pub dynamic_metadata: Option<&'a Metadata>,
 }
 
 /// An upstream host, as Envoy's `HostDescription` describes it.
@@ -218,6 +222,12 @@ enum Piece {
   },
   UpstreamTransportFailureReason,
   AccessLogType,
+  /// The dynamic metadata of a namespace, or the value at a path of keys in it.
+  DynamicMetadata {
+    namespace: String,
+    path: Vec<String>,
+    max_length: Option<usize>,
+  },
   /// A command HCM v2 knows no value for.
   Nothing,
 }
@@ -457,7 +467,6 @@ const UNSUPPORTED: &[&str] = &[
   "FILTER_CHAIN_NAME",
   "LISTENER_NAME",
   "VIRTUAL_CLUSTER_NAME",
-  "DYNAMIC_METADATA",
   "CLUSTER_METADATA",
   "UPSTREAM_METADATA",
   "FILTER_STATE",
@@ -512,6 +521,15 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
     "REQUEST_HEADERS_BYTES" => only(Piece::HeadersBytes(Source::Request)),
     "RESPONSE_HEADERS_BYTES" => only(Piece::HeadersBytes(Source::Response)),
     "RESPONSE_TRAILERS_BYTES" => only(Piece::HeadersBytes(Source::Trailers)),
+    "DYNAMIC_METADATA" => {
+      verify(ParamsRequiredLength, command, arg, len)?;
+      let mut parts = arg.split(':');
+      Ok(Piece::DynamicMetadata {
+        namespace: parts.next().unwrap_or_default().to_string(),
+        path: parts.map(str::to_string).collect(),
+        max_length: len,
+      })
+    },
     "QUERY_PARAM" => {
       verify(ParamsRequiredLength, command, arg, len)?;
       Ok(Piece::QueryParam {
@@ -724,10 +742,75 @@ fn headers<'a>(ctx: &Context<'a>, source: Source) -> Option<&'a HeaderMap> {
   }
 }
 
+/// `MetadataFormatter::formatMetadataValue`: the namespace as a struct, or the value at the path;
+/// none for a null. With a maximum length, only strings are truncated.
+fn metadata_value<'a>(
+  metadata: &'a Metadata,
+  namespace: &str,
+  path: &[String],
+  max_length: Option<usize>,
+) -> Option<Cow<'a, Value>> {
+  let v = if path.is_empty() {
+    Cow::Owned(metadata::value(Kind::StructValue(
+      metadata.filter_metadata.get(namespace)?.clone(),
+    )))
+  } else {
+    let path: Vec<_> = path
+      .iter()
+      .map(|k| Step::Key(Cow::Borrowed(k.as_str())))
+      .collect();
+    Cow::Borrowed(metadata::lookup(metadata, namespace, &path)?)
+  };
+  match &v.kind {
+    None | Some(Kind::NullValue(_)) => None,
+    Some(Kind::StringValue(s)) if max_length.is_some_and(|l| s.len() > l) => {
+      let s = String::from_utf8_lossy(truncate(s.as_bytes(), max_length)).into_owned();
+      Some(Cow::Owned(metadata::value(Kind::StringValue(s))))
+    },
+    _ => Some(v),
+  }
+}
+
+/// The JSON a typed format gives a piece whose value has a type of its own, or `None` for other
+/// pieces.
+fn typed_value(p: &Piece, ctx: &Context) -> Option<Option<Vec<u8>>> {
+  let Piece::DynamicMetadata {
+    namespace,
+    path,
+    max_length,
+  } = p
+  else {
+    return None;
+  };
+  let v = ctx
+    .info
+    .dynamic_metadata
+    .and_then(|m| metadata_value(m, namespace, path, *max_length));
+  Some(v.map(|v| {
+    let mut out = Vec::new();
+    json::value_json(&v, &mut out);
+    out
+  }))
+}
+
 fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
   let info = &ctx.info;
   let owned = |s: String| Some(Cow::Owned(s.into_bytes()));
   match p {
+    Piece::DynamicMetadata {
+      namespace,
+      path,
+      max_length,
+    } => {
+      let v = metadata_value(info.dynamic_metadata?, namespace, path, *max_length)?;
+      let mut out = Vec::new();
+      match &v.kind {
+        Some(Kind::StringValue(s)) => out.extend_from_slice(s.as_bytes()),
+        _ => json::value_json(&v, &mut out),
+      }
+      out.truncate(max_length.unwrap_or(usize::MAX));
+      Some(Cow::Owned(out))
+    },
     Piece::Literal(s) | Piece::Constant(s) => Some(Cow::Borrowed(s)),
     Piece::Header {
       source,
@@ -1126,7 +1209,7 @@ fn strftime(format: &str, secs: u64, local: bool) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
   use crate::response_flags::ResponseFlag;
 
@@ -1241,6 +1324,72 @@ mod tests {
       info: info(),
     };
     String::from_utf8(Format::parse(format, false).unwrap().format(&ctx)).unwrap()
+  }
+
+  pub(crate) fn sample_metadata() -> Metadata {
+    use envoy_types::pb::google::protobuf::{ListValue, Struct};
+    let mut m = Metadata::default();
+    metadata::set(&mut m, "ns", "s", Kind::StringValue("hello".into()));
+    metadata::set(&mut m, "ns", "n", Kind::NumberValue(2.0));
+    metadata::set(&mut m, "ns", "b", Kind::BoolValue(true));
+    metadata::set(&mut m, "ns", "null", Kind::NullValue(0));
+    metadata::set(
+      &mut m,
+      "ns",
+      "st",
+      Kind::StructValue(crate::with(|s: &mut Struct| {
+        s.fields
+          .insert("z".into(), metadata::value(Kind::NumberValue(1.5)));
+        s.fields
+          .insert("a".into(), metadata::value(Kind::StringValue("x\"".into())));
+      })),
+    );
+    metadata::set(
+      &mut m,
+      "ns",
+      "l",
+      Kind::ListValue(crate::with(|l: &mut ListValue| {
+        l.values
+          .push(metadata::value(Kind::StringValue("x".into())));
+        l.values.push(metadata::value(Kind::NumberValue(1.0)));
+      })),
+    );
+    m
+  }
+
+  #[test]
+  fn dynamic_metadata_is_formatted_as_text() {
+    let m = sample_metadata();
+    let run = |format: &str, m: Option<&Metadata>| {
+      let ctx = Context {
+        info: StreamInfo {
+          dynamic_metadata: m,
+          ..info()
+        },
+        ..Default::default()
+      };
+      String::from_utf8(Format::parse(format, false).unwrap().format(&ctx)).unwrap()
+    };
+    let text = |format: &str| run(format, Some(&m));
+    assert_eq!(text("%DYNAMIC_METADATA(ns:s)%"), "hello");
+    assert_eq!(text("%DYNAMIC_METADATA(ns:s):3%"), "hel");
+    assert_eq!(text("%DYNAMIC_METADATA(ns:n)%"), "2");
+    assert_eq!(text("%DYNAMIC_METADATA(ns:b)%"), "true");
+    assert_eq!(text("%DYNAMIC_METADATA(ns:null)%"), "-");
+    assert_eq!(text("%DYNAMIC_METADATA(ns:missing)%"), "-");
+    assert_eq!(text("%DYNAMIC_METADATA(ns:)%"), "-");
+    assert_eq!(text("%DYNAMIC_METADATA(other)%"), "-");
+    assert_eq!(text("%DYNAMIC_METADATA(ns:st)%"), r#"{"a":"x\"","z":1.5}"#);
+    assert_eq!(text("%DYNAMIC_METADATA(ns:st:a)%"), "x\"");
+    assert_eq!(text("%DYNAMIC_METADATA(ns:st:a:deeper)%"), "-");
+    assert_eq!(text("%DYNAMIC_METADATA(ns:st):5%"), r#"{"a":"#);
+    assert_eq!(text("%DYNAMIC_METADATA(ns:l)%"), r#"["x",1]"#);
+    assert_eq!(
+      text("%DYNAMIC_METADATA(ns)%"),
+      r#"{"b":true,"l":["x",1],"n":2,"null":null,"s":"hello","st":{"a":"x\"","z":1.5}}"#
+    );
+    assert_eq!(run("%DYNAMIC_METADATA(ns:s)%", None), "-");
+    assert!(err("%DYNAMIC_METADATA%").contains("DYNAMIC_METADATA"));
   }
 
   fn err(format: &str) -> String {

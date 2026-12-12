@@ -3,7 +3,7 @@
 use crate::format::Context;
 use crate::headers::HeaderMap;
 use crate::response_flags::ResponseFlag;
-use crate::router::matcher::HeaderMatcher;
+use crate::router::matcher::{HeaderMatcher, MetadataMatcher};
 use envoy_types::pb::envoy::config::accesslog::v3::access_log_filter::FilterSpecifier;
 use envoy_types::pb::envoy::config::accesslog::v3::comparison_filter::Op;
 use envoy_types::pb::envoy::config::accesslog::v3::{AccessLogFilter, ComparisonFilter};
@@ -33,6 +33,12 @@ pub enum Filter {
   },
   /// Any of the flags, or any flag at all if there are none.
   ResponseFlag(Vec<ResponseFlag>),
+  /// Whether the matcher's value matches the stream's dynamic metadata, ignoring its `invert`
+  /// as Envoy does, or `if_missing` without the value.
+  Metadata {
+    matcher: Option<MetadataMatcher>,
+    if_missing: bool,
+  },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -137,8 +143,9 @@ impl Filter {
           })
           .collect::<Result<_, _>>()?,
       ),
-      Some(FilterSpecifier::MetadataFilter(_)) => {
-        return Err("metadata_filter is not supported yet".to_string())
+      Some(FilterSpecifier::MetadataFilter(f)) => Self::Metadata {
+        matcher: f.matcher.as_ref().map(MetadataMatcher::new).transpose()?,
+        if_missing: f.match_if_key_not_found.is_none_or(|v| v.value),
       },
       Some(FilterSpecifier::ExtensionFilter(_)) => {
         return Err("extension_filter is not supported yet".to_string())
@@ -182,6 +189,17 @@ impl Filter {
           flags.iter().any(|f| set.has(*f))
         }
       }),
+      Self::Metadata {
+        matcher,
+        if_missing,
+      } => {
+        let value = matcher
+          .as_ref()
+          .zip(info.dynamic_metadata)
+          .and_then(|(m, metadata)| Some((m, m.lookup(metadata)?)))
+          .filter(|(_, v)| v.kind.is_some());
+        value.map_or(*if_missing, |(m, v)| m.value_matches(Some(v)))
+      },
     }
   }
 }

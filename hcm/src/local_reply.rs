@@ -212,6 +212,8 @@ mod tests {
   };
   use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecifier;
   use envoy_types::pb::envoy::config::route::v3::HeaderMatcher as HeaderMatcherProto;
+  use envoy_types::pb::envoy::r#type::matcher::v3::metadata_matcher::{path_segment, PathSegment};
+  use envoy_types::pb::envoy::r#type::matcher::v3::MetadataMatcher;
   use envoy_types::pb::envoy::r#type::v3::FractionalPercent;
   use envoy_types::pb::google::protobuf::UInt32Value;
 
@@ -568,22 +570,23 @@ mod tests {
       error(mapper(AccessLogFilter::default())),
       "access log filter has no filter_specifier"
     );
-    let unsupported = [
-      (
-        FilterSpecifier::MetadataFilter(MetadataFilter::default()),
-        "metadata_filter",
-      ),
-      (
-        FilterSpecifier::ExtensionFilter(ExtensionFilter::default()),
-        "extension_filter",
-      ),
-    ];
-    for (spec, name) in unsupported {
-      assert_eq!(
-        error(mapper(filter(spec))),
-        format!("{name} is not supported yet")
-      );
-    }
+    assert_eq!(
+      error(mapper(filter(FilterSpecifier::ExtensionFilter(
+        ExtensionFilter::default()
+      )))),
+      "extension_filter is not supported yet"
+    );
+    let mut no_value = MetadataMatcher::default();
+    no_value.filter = "ns".into();
+    no_value.path = vec![crate::with(|s: &mut PathSegment| {
+      s.segment = Some(path_segment::Segment::Key("k".into()))
+    })];
+    assert_eq!(
+      error(mapper(filter(FilterSpecifier::MetadataFilter(
+        crate::with(|m: &mut MetadataFilter| m.matcher = Some(no_value))
+      )))),
+      "metadata matcher has no value matcher"
+    );
     let no_comparison = filter(FilterSpecifier::StatusCodeFilter(
       StatusCodeFilter::default(),
     ));

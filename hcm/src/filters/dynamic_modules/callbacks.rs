@@ -14,7 +14,12 @@ use crate::filter::{
   HeaderKind,
   LocalReply,
 };
-use envoy_proxy_dynamic_modules_rust_sdk::abi;
+use crate::metadata::{self, Metadata, Step};
+use envoy_proxy_dynamic_modules_rust_sdk::{abi, envoy_log_error};
+use envoy_types::pb::google::protobuf::value::Kind;
+use envoy_types::pb::google::protobuf::{Any, Struct};
+use prost::Message;
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::os::raw::c_char;
 
@@ -500,6 +505,607 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_cluster_name(
   }
 }
 
+/// # Safety
+/// Called by a module with a valid buffer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_upstream_override_host(
+  filter_envoy_ptr: *mut c_void,
+  host: ModuleBuffer,
+  strict: bool,
+) -> bool {
+  let Ok(host) = std::str::from_utf8(bytes(host)) else {
+    return false;
+  };
+  with_callbacks(filter_envoy_ptr, false, |cb| {
+    cb.set_upstream_override_host(host, strict)
+  })
+}
+
+const METADATA_DYNAMIC: u32 = 0;
+const METADATA_ROUTE: u32 = 1;
+const PATH_KEY: u32 = 0;
+const PATH_INDEX: u32 = 1;
+
+/// `envoy_dynamic_module_type_module_metadata_path_component`, with its kind as a number so that
+/// unknown kinds are rejected rather than undefined.
+#[repr(C)]
+pub struct PathComponent {
+  kind: u32,
+  key: ModuleBuffer,
+  index: usize,
+}
+
+/// # Safety
+/// `b` must be null or point at `b.length` readable bytes.
+unsafe fn text<'a>(b: ModuleBuffer) -> Cow<'a, str> {
+  String::from_utf8_lossy(bytes(b))
+}
+
+/// The metadata of `source` that the filter can see. Cluster and host metadata are not
+/// available to HCM v2's filters.
+fn metadata_of(cb: &dyn FilterCallbacks, source: u32) -> Option<&Metadata> {
+  match source {
+    METADATA_DYNAMIC => cb.dynamic_metadata(),
+    METADATA_ROUTE => cb.route_metadata(),
+    _ => None,
+  }
+}
+
+/// Runs `f` on the kind of the value at `path` in namespace `ns` of the metadata of `source`.
+///
+/// # Safety
+/// `ns` is a valid module buffer.
+unsafe fn with_metadata_value<R>(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  path: &[Step],
+  f: impl FnOnce(&Kind) -> Option<R>,
+) -> Option<R> {
+  let ns = text(ns);
+  with_callbacks(filter_envoy_ptr, None, |cb| {
+    f(metadata::lookup(metadata_of(cb, source)?, &ns, path)?
+      .kind
+      .as_ref()?)
+  })
+}
+
+/// # Safety
+/// `key` is a valid module buffer.
+unsafe fn key_path<'a>(key: ModuleBuffer, index: Option<usize>) -> Vec<Step<'a>> {
+  let mut path = vec![Step::Key(text(key))];
+  path.extend(index.map(Step::Index));
+  path
+}
+
+/// # Safety
+/// `path` points at `path_length` components.
+unsafe fn module_path<'a>(path: *const PathComponent, path_length: usize) -> Option<Vec<Step<'a>>> {
+  if path.is_null() {
+    return None;
+  }
+  std::slice::from_raw_parts(path, path_length)
+    .iter()
+    .map(|c| match c.kind {
+      PATH_KEY => Some(Step::Key(text(c.key))),
+      PATH_INDEX => Some(Step::Index(c.index)),
+      _ => None,
+    })
+    .collect()
+}
+
+/// Writes `value` to `out` if there is one; returns whether it did.
+///
+/// # Safety
+/// `out` is null or valid for writes.
+unsafe fn put<T>(out: *mut T, value: Option<T>) -> bool {
+  match (value, out.as_mut()) {
+    (Some(v), Some(o)) => {
+      *o = v;
+      true
+    },
+    _ => false,
+  }
+}
+
+fn number(k: &Kind) -> Option<f64> {
+  match k {
+    Kind::NumberValue(n) => Some(*n),
+    _ => None,
+  }
+}
+
+fn string(k: &Kind) -> Option<EnvoyBuffer> {
+  match k {
+    Kind::StringValue(s) => Some(envoy_buffer(s.as_bytes())),
+    _ => None,
+  }
+}
+
+fn boolean(k: &Kind) -> Option<bool> {
+  match k {
+    Kind::BoolValue(b) => Some(*b),
+    _ => None,
+  }
+}
+
+fn list_size(k: &Kind) -> Option<usize> {
+  match k {
+    Kind::ListValue(l) => Some(l.values.len()),
+    _ => None,
+  }
+}
+
+/// Runs `f` on the stream's dynamic metadata, if a hook of the filter is running.
+fn with_dynamic_metadata<R>(
+  filter_envoy_ptr: *mut c_void,
+  default: R,
+  f: impl FnOnce(&mut Metadata) -> R,
+) -> R {
+  with_callbacks(filter_envoy_ptr, None, |cb| {
+    cb.dynamic_metadata_mut().map(f)
+  })
+  .unwrap_or(default)
+}
+
+/// # Safety
+/// Called by a module with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_number(
+  filter_envoy_ptr: *mut c_void,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  value: f64,
+) {
+  let (ns, key) = (text(ns), text(key));
+  with_dynamic_metadata(filter_envoy_ptr, (), |m| {
+    metadata::set(m, &ns, &key, Kind::NumberValue(value))
+  });
+}
+
+/// # Safety
+/// Called by a module with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_string(
+  filter_envoy_ptr: *mut c_void,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  value: ModuleBuffer,
+) {
+  let (ns, key, value) = (text(ns), text(key), text(value));
+  with_dynamic_metadata(filter_envoy_ptr, (), |m| {
+    metadata::set(m, &ns, &key, Kind::StringValue(value.into_owned()))
+  });
+}
+
+/// # Safety
+/// Called by a module with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_bool(
+  filter_envoy_ptr: *mut c_void,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  value: bool,
+) {
+  let (ns, key) = (text(ns), text(key));
+  with_dynamic_metadata(filter_envoy_ptr, (), |m| {
+    metadata::set(m, &ns, &key, Kind::BoolValue(value))
+  });
+}
+
+/// # Safety
+/// Called by a module; `entries` points at `entries_size` pairs.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_string_batch(
+  filter_envoy_ptr: *mut c_void,
+  ns: ModuleBuffer,
+  entries: *const abi::envoy_dynamic_module_type_module_key_value_pair,
+  entries_size: usize,
+) {
+  if entries_size == 0 || entries.is_null() {
+    return;
+  }
+  let ns = text(ns);
+  let entries: Vec<_> = std::slice::from_raw_parts(entries, entries_size)
+    .iter()
+    .map(|e| {
+      let buffer = |ptr, length| ModuleBuffer { ptr, length };
+      (
+        text(buffer(e.key_ptr, e.key_length)),
+        text(buffer(e.value_ptr, e.value_length)),
+      )
+    })
+    .collect();
+  with_dynamic_metadata(filter_envoy_ptr, (), |m| {
+    for (k, v) in entries {
+      metadata::set(m, &ns, &k, Kind::StringValue(v.into_owned()));
+    }
+  });
+}
+
+/// # Safety
+/// Called by a module with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_struct(
+  filter_envoy_ptr: *mut c_void,
+  ns: ModuleBuffer,
+  serialized_struct: ModuleBuffer,
+) {
+  let Ok(s) = Struct::decode(bytes(serialized_struct)) else {
+    envoy_log_error!(
+      "set_dynamic_metadata_struct: failed to parse serialized google.protobuf.Struct"
+    );
+    return;
+  };
+  let ns = text(ns);
+  with_dynamic_metadata(filter_envoy_ptr, (), |m| metadata::merge(m, &ns, s));
+}
+
+/// # Safety
+/// Called by a module with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_dynamic_typed_metadata(
+  filter_envoy_ptr: *mut c_void,
+  ns: ModuleBuffer,
+  serialized_any: ModuleBuffer,
+) {
+  let Ok(any) = Any::decode(bytes(serialized_any)) else {
+    envoy_log_error!("set_dynamic_typed_metadata: failed to parse serialized google.protobuf.Any");
+    return;
+  };
+  let ns = text(ns);
+  with_dynamic_metadata(filter_envoy_ptr, (), |m| metadata::merge_typed(m, &ns, any));
+}
+
+/// # Safety
+/// Called by a module with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_add_dynamic_metadata_list_number(
+  filter_envoy_ptr: *mut c_void,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  value: f64,
+) -> bool {
+  let (ns, key) = (text(ns), text(key));
+  with_dynamic_metadata(filter_envoy_ptr, false, |m| {
+    metadata::push(m, &ns, &key, Kind::NumberValue(value))
+  })
+}
+
+/// # Safety
+/// Called by a module with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_add_dynamic_metadata_list_string(
+  filter_envoy_ptr: *mut c_void,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  value: ModuleBuffer,
+) -> bool {
+  let (ns, key, value) = (text(ns), text(key), text(value));
+  with_dynamic_metadata(filter_envoy_ptr, false, |m| {
+    metadata::push(m, &ns, &key, Kind::StringValue(value.into_owned()))
+  })
+}
+
+/// # Safety
+/// Called by a module with valid buffers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_add_dynamic_metadata_list_bool(
+  filter_envoy_ptr: *mut c_void,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  value: bool,
+) -> bool {
+  let (ns, key) = (text(ns), text(key));
+  with_dynamic_metadata(filter_envoy_ptr, false, |m| {
+    metadata::push(m, &ns, &key, Kind::BoolValue(value))
+  })
+}
+
+/// # Safety
+/// Called by a module with valid buffers and output pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_number(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  result: *mut f64,
+) -> bool {
+  let path = key_path(key, None);
+  put(
+    result,
+    with_metadata_value(filter_envoy_ptr, source, ns, &path, number),
+  )
+}
+
+/// # Safety
+/// Called by a module with valid buffers and output pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_string(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  result: *mut EnvoyBuffer,
+) -> bool {
+  let path = key_path(key, None);
+  put(
+    result,
+    with_metadata_value(filter_envoy_ptr, source, ns, &path, string),
+  )
+}
+
+/// # Safety
+/// Called by a module with valid buffers and output pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_bool(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  result: *mut bool,
+) -> bool {
+  let path = key_path(key, None);
+  put(
+    result,
+    with_metadata_value(filter_envoy_ptr, source, ns, &path, boolean),
+  )
+}
+
+/// # Safety
+/// Called by a module with valid buffers and output pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_list_size(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  result: *mut usize,
+) -> bool {
+  let path = key_path(key, None);
+  put(
+    result,
+    with_metadata_value(filter_envoy_ptr, source, ns, &path, list_size),
+  )
+}
+
+/// # Safety
+/// Called by a module with valid buffers and output pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_list_number(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  index: usize,
+  result: *mut f64,
+) -> bool {
+  let path = key_path(key, Some(index));
+  put(
+    result,
+    with_metadata_value(filter_envoy_ptr, source, ns, &path, number),
+  )
+}
+
+/// # Safety
+/// Called by a module with valid buffers and output pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_list_string(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  index: usize,
+  result: *mut EnvoyBuffer,
+) -> bool {
+  let path = key_path(key, Some(index));
+  put(
+    result,
+    with_metadata_value(filter_envoy_ptr, source, ns, &path, string),
+  )
+}
+
+/// # Safety
+/// Called by a module with valid buffers and output pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_list_bool(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  key: ModuleBuffer,
+  index: usize,
+  result: *mut bool,
+) -> bool {
+  let path = key_path(key, Some(index));
+  put(
+    result,
+    with_metadata_value(filter_envoy_ptr, source, ns, &path, boolean),
+  )
+}
+
+/// # Safety
+/// Called by a module; `path` points at `path_length` components.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_nested_string(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  path: *const PathComponent,
+  path_length: usize,
+  result: *mut EnvoyBuffer,
+) -> bool {
+  let Some(path) = module_path(path, path_length) else {
+    return false;
+  };
+  put(
+    result,
+    with_metadata_value(filter_envoy_ptr, source, ns, &path, string),
+  )
+}
+
+/// # Safety
+/// Called by a module; `path` points at `path_length` components.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_nested_number(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  path: *const PathComponent,
+  path_length: usize,
+  result: *mut f64,
+) -> bool {
+  let Some(path) = module_path(path, path_length) else {
+    return false;
+  };
+  put(
+    result,
+    with_metadata_value(filter_envoy_ptr, source, ns, &path, number),
+  )
+}
+
+/// # Safety
+/// Called by a module; `path` points at `path_length` components.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_nested_bool(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  path: *const PathComponent,
+  path_length: usize,
+  result: *mut bool,
+) -> bool {
+  let Some(path) = module_path(path, path_length) else {
+    return false;
+  };
+  put(
+    result,
+    with_metadata_value(filter_envoy_ptr, source, ns, &path, boolean),
+  )
+}
+
+/// # Safety
+/// Called by a module; `path` points at `path_length` components.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_nested_list_size(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  path: *const PathComponent,
+  path_length: usize,
+  result: *mut usize,
+) -> bool {
+  let Some(path) = module_path(path, path_length) else {
+    return false;
+  };
+  put(
+    result,
+    with_metadata_value(filter_envoy_ptr, source, ns, &path, list_size),
+  )
+}
+
+/// # Safety
+/// Called by a module with valid output pointers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_typed_metadata(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  type_url: *mut EnvoyBuffer,
+  value: *mut EnvoyBuffer,
+) -> bool {
+  let ns = text(ns);
+  let found = with_callbacks(filter_envoy_ptr, None, |cb| {
+    let any = metadata_of(cb, source)?
+      .typed_filter_metadata
+      .get(ns.as_ref())?;
+    Some((
+      envoy_buffer(any.type_url.as_bytes()),
+      envoy_buffer(&any.value),
+    ))
+  });
+  match (found, type_url.as_mut(), value.as_mut()) {
+    (Some((t, v)), Some(type_url), Some(value)) => {
+      *type_url = t;
+      *value = v;
+      true
+    },
+    _ => false,
+  }
+}
+
+/// # Safety
+/// Called by a module with a valid buffer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_keys_count(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+) -> usize {
+  let ns = text(ns);
+  with_callbacks(filter_envoy_ptr, 0, |cb| {
+    metadata_of(cb, source)
+      .and_then(|m| m.filter_metadata.get(ns.as_ref()))
+      .map_or(0, |s| s.fields.len())
+  })
+}
+
+/// # Safety
+/// Called by a module; `result_buffer_vector` has room for every key of the namespace.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_keys(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  ns: ModuleBuffer,
+  result_buffer_vector: *mut EnvoyBuffer,
+) -> bool {
+  let ns = text(ns);
+  with_callbacks(filter_envoy_ptr, false, |cb| {
+    let Some(s) = metadata_of(cb, source).and_then(|m| m.filter_metadata.get(ns.as_ref())) else {
+      return false;
+    };
+    if !result_buffer_vector.is_null() {
+      for (i, k) in s.fields.keys().enumerate() {
+        *result_buffer_vector.add(i) = envoy_buffer(k.as_bytes());
+      }
+    }
+    true
+  })
+}
+
+/// # Safety
+/// Called by a module.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_namespaces_count(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+) -> usize {
+  with_callbacks(filter_envoy_ptr, 0, |cb| {
+    metadata_of(cb, source).map_or(0, |m| m.filter_metadata.len())
+  })
+}
+
+/// # Safety
+/// Called by a module; `result_buffer_vector` has room for every namespace.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_metadata_namespaces(
+  filter_envoy_ptr: *mut c_void,
+  source: u32,
+  result_buffer_vector: *mut EnvoyBuffer,
+) -> bool {
+  with_callbacks(filter_envoy_ptr, false, |cb| {
+    let Some(m) = metadata_of(cb, source) else {
+      return false;
+    };
+    if !result_buffer_vector.is_null() {
+      for (i, ns) in m.filter_metadata.keys().enumerate() {
+        *result_buffer_vector.add(i) = envoy_buffer(ns.as_bytes());
+      }
+    }
+    true
+  })
+}
+
 /// Checks that the modules HCM v2 loads will bind to the callbacks of this copy of HCM v2.
 pub fn check_callbacks_visible() -> Result<(), String> {
   const SYMBOL: &[u8] = b"envoy_dynamic_module_v2_callback_http_get_header\0";
@@ -571,6 +1177,7 @@ mod tests {
     continues: Vec<&'static str>,
     state: crate::stream::StreamState,
     route_config: Option<crate::router::RouteConfig>,
+    route_metadata: Option<Metadata>,
   }
 
   impl FilterCallbacks for TestCallbacks {
@@ -612,6 +1219,22 @@ mod tests {
 
     fn route_config(&mut self) -> Option<crate::router::RouteConfig> {
       self.route_config.clone()
+    }
+
+    fn dynamic_metadata(&self) -> Option<&Metadata> {
+      Some(&self.state.info.dynamic_metadata)
+    }
+
+    fn dynamic_metadata_mut(&mut self) -> Option<&mut Metadata> {
+      Some(&mut self.state.info.dynamic_metadata)
+    }
+
+    fn route_metadata(&self) -> Option<&Metadata> {
+      self.route_metadata.as_ref()
+    }
+
+    fn set_upstream_override_host(&mut self, host: &str, strict: bool) -> bool {
+      self.state.set_upstream_override_host(host, strict)
     }
 
     fn send_local_reply(&mut self, reply: LocalReply) {
@@ -1176,6 +1799,695 @@ mod tests {
       envoy_dynamic_module_v2_callback_http_filter_continue_encoding(obj);
     });
     assert_eq!(f.cb.continues, vec!["decode", "encode"]);
+  }
+
+  #[test]
+  fn override_hosts_are_set_for_addresses() {
+    let mut f = Fixture::new();
+    let obj = f.obj();
+    unsafe {
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_set_upstream_override_host(
+          obj,
+          buf(b"10.0.0.1:80"),
+          true
+        )
+      );
+    }
+    f.hook(|obj| unsafe {
+      let set = |host: &[u8], strict| {
+        envoy_dynamic_module_v2_callback_http_set_upstream_override_host(obj, buf(host), strict)
+      };
+      assert!(!set(b"", true));
+      assert!(!set(b"\xff", true));
+      assert!(!set(b"backend", true));
+      assert!(set(b"10.0.0.1:80", true));
+      assert!(set(b"[::1]:80", false));
+    });
+    assert_eq!(
+      f.cb.state.upstream_override_host,
+      Some(("[::1]:80".to_string(), false))
+    );
+  }
+
+  mod metadata_callbacks {
+    use super::*;
+
+    const DYNAMIC: u32 = 0;
+    const ROUTE: u32 = 1;
+
+    unsafe fn number(obj: *mut c_void, source: u32, ns: &[u8], key: &[u8]) -> Option<f64> {
+      let mut out = -1.0;
+      envoy_dynamic_module_v2_callback_http_get_metadata_number(
+        obj,
+        source,
+        buf(ns),
+        buf(key),
+        &mut out,
+      )
+      .then_some(out)
+    }
+
+    unsafe fn string(obj: *mut c_void, source: u32, ns: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+      let mut out = NULL_BUFFER;
+      envoy_dynamic_module_v2_callback_http_get_metadata_string(
+        obj,
+        source,
+        buf(ns),
+        buf(key),
+        &mut out,
+      )
+      .then(|| to_vec(out))
+    }
+
+    unsafe fn boolean(obj: *mut c_void, source: u32, ns: &[u8], key: &[u8]) -> Option<bool> {
+      let mut out = false;
+      envoy_dynamic_module_v2_callback_http_get_metadata_bool(
+        obj,
+        source,
+        buf(ns),
+        buf(key),
+        &mut out,
+      )
+      .then_some(out)
+    }
+
+    unsafe fn sorted(obj: *mut c_void, source: u32, ns: Option<&[u8]>) -> Option<Vec<Vec<u8>>> {
+      let (n, ok, mut out);
+      match ns {
+        Some(ns) => {
+          n = envoy_dynamic_module_v2_callback_http_get_metadata_keys_count(obj, source, buf(ns));
+          out = vec![NULL_BUFFER; n];
+          ok = envoy_dynamic_module_v2_callback_http_get_metadata_keys(
+            obj,
+            source,
+            buf(ns),
+            out.as_mut_ptr(),
+          );
+        },
+        None => {
+          n = envoy_dynamic_module_v2_callback_http_get_metadata_namespaces_count(obj, source);
+          out = vec![NULL_BUFFER; n];
+          ok = envoy_dynamic_module_v2_callback_http_get_metadata_namespaces(
+            obj,
+            source,
+            out.as_mut_ptr(),
+          );
+        },
+      }
+      let mut names: Vec<_> = out.into_iter().map(|b| to_vec(b)).collect();
+      names.sort();
+      ok.then_some(names)
+    }
+
+    fn key(k: &[u8]) -> PathComponent {
+      PathComponent {
+        kind: PATH_KEY,
+        key: buf(k),
+        index: 0,
+      }
+    }
+
+    fn index(i: usize) -> PathComponent {
+      PathComponent {
+        kind: PATH_INDEX,
+        key: buf(b""),
+        index: i,
+      }
+    }
+
+    unsafe fn nested_number(obj: *mut c_void, path: &[PathComponent]) -> Option<f64> {
+      let mut out = -1.0;
+      envoy_dynamic_module_v2_callback_http_get_metadata_nested_number(
+        obj,
+        DYNAMIC,
+        buf(b"ns"),
+        path.as_ptr(),
+        path.len(),
+        &mut out,
+      )
+      .then_some(out)
+    }
+
+    #[test]
+    fn values_set_are_read_back_by_type() {
+      let mut f = Fixture::new();
+      f.hook(|obj| unsafe {
+        assert_eq!(number(obj, DYNAMIC, b"ns", b"n"), None);
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_number(
+          obj,
+          buf(b"ns"),
+          buf(b"n"),
+          1.5,
+        );
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_string(
+          obj,
+          buf(b"ns"),
+          buf(b"s"),
+          buf(b"v"),
+        );
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_bool(
+          obj,
+          buf(b"ns"),
+          buf(b"b"),
+          true,
+        );
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_number(
+          obj,
+          buf(b"ns"),
+          buf(b"n"),
+          2.5,
+        );
+        assert_eq!(number(obj, DYNAMIC, b"ns", b"n"), Some(2.5));
+        assert_eq!(
+          string(obj, DYNAMIC, b"ns", b"s").as_deref(),
+          Some(&b"v"[..])
+        );
+        assert_eq!(boolean(obj, DYNAMIC, b"ns", b"b"), Some(true));
+        assert_eq!(
+          number(obj, DYNAMIC, b"ns", b"s"),
+          None,
+          "a string is not a number"
+        );
+        assert_eq!(string(obj, DYNAMIC, b"ns", b"b"), None);
+        assert_eq!(boolean(obj, DYNAMIC, b"ns", b"n"), None);
+        assert_eq!(number(obj, DYNAMIC, b"other", b"n"), None);
+        let mut untouched = 7.0;
+        assert!(!envoy_dynamic_module_v2_callback_http_get_metadata_number(
+          obj,
+          DYNAMIC,
+          buf(b"ns"),
+          buf(b"s"),
+          &mut untouched
+        ));
+        assert_eq!(untouched, 7.0);
+        assert!(!envoy_dynamic_module_v2_callback_http_get_metadata_number(
+          obj,
+          DYNAMIC,
+          buf(b"ns"),
+          buf(b"n"),
+          std::ptr::null_mut()
+        ));
+        assert_eq!(
+          sorted(obj, DYNAMIC, Some(b"ns")),
+          Some(vec![b"b".to_vec(), b"n".to_vec(), b"s".to_vec()])
+        );
+        assert_eq!(sorted(obj, DYNAMIC, Some(b"none")), None);
+        assert_eq!(sorted(obj, DYNAMIC, None), Some(vec![b"ns".to_vec()]));
+      });
+      assert_eq!(
+        f.cb.state.info.dynamic_metadata.filter_metadata["ns"]
+          .fields
+          .len(),
+        3
+      );
+    }
+
+    #[test]
+    fn string_batches_set_every_entry_and_empty_ones_nothing() {
+      let mut f = Fixture::new();
+      f.hook(|obj| unsafe {
+        let entry = |k: &'static [u8], v: &'static [u8]| {
+          abi::envoy_dynamic_module_type_module_key_value_pair {
+            key_ptr: k.as_ptr() as *const c_char,
+            key_length: k.len(),
+            value_ptr: v.as_ptr() as *const c_char,
+            value_length: v.len(),
+          }
+        };
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_string_batch(
+          obj,
+          buf(b"empty"),
+          std::ptr::null(),
+          0,
+        );
+        let entries = [entry(b"a", b"1"), entry(b"b", b"2"), entry(b"a", b"3")];
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_string_batch(
+          obj,
+          buf(b"ns"),
+          entries.as_ptr(),
+          0,
+        );
+        assert_eq!(sorted(obj, DYNAMIC, None), Some(vec![]));
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_string_batch(
+          obj,
+          buf(b"ns"),
+          entries.as_ptr(),
+          3,
+        );
+        assert_eq!(
+          string(obj, DYNAMIC, b"ns", b"a").as_deref(),
+          Some(&b"3"[..])
+        );
+        assert_eq!(
+          string(obj, DYNAMIC, b"ns", b"b").as_deref(),
+          Some(&b"2"[..])
+        );
+      });
+    }
+
+    #[test]
+    fn structs_merge_into_the_namespace_and_bad_ones_are_dropped() {
+      let mut f = Fixture::new();
+      let s = crate::with(|s: &mut Struct| {
+        s.fields
+          .insert("n".into(), metadata::value(Kind::NumberValue(9.0)));
+        s.fields.insert(
+          "inner".into(),
+          metadata::value(Kind::StructValue(crate::with(|i: &mut Struct| {
+            i.fields
+              .insert("deep".into(), metadata::value(Kind::BoolValue(true)));
+          }))),
+        );
+      })
+      .encode_to_vec();
+      f.hook(|obj| unsafe {
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_string(
+          obj,
+          buf(b"ns"),
+          buf(b"kept"),
+          buf(b"k"),
+        );
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_struct(obj, buf(b"ns"), buf(&s));
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_struct(
+          obj,
+          buf(b"bad"),
+          buf(b"\xff\xff"),
+        );
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_struct(
+          obj,
+          buf(b"empty"),
+          buf(b""),
+        );
+        assert_eq!(number(obj, DYNAMIC, b"ns", b"n"), Some(9.0));
+        assert_eq!(
+          string(obj, DYNAMIC, b"ns", b"kept").as_deref(),
+          Some(&b"k"[..])
+        );
+        let mut deep = false;
+        let path = [key(b"inner"), key(b"deep")];
+        assert!(
+          envoy_dynamic_module_v2_callback_http_get_metadata_nested_bool(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            path.as_ptr(),
+            2,
+            &mut deep
+          )
+        );
+        assert!(deep);
+        assert_eq!(
+          sorted(obj, DYNAMIC, None),
+          Some(vec![b"empty".to_vec(), b"ns".to_vec()])
+        );
+      });
+    }
+
+    #[test]
+    fn typed_metadata_is_set_and_read() {
+      let mut f = Fixture::new();
+      let any = crate::with(|a: &mut Any| {
+        a.type_url = "type.googleapis.com/x.Y".into();
+        a.value = b"\x08\x01".to_vec();
+      })
+      .encode_to_vec();
+      f.hook(|obj| unsafe {
+        let (mut t, mut v) = (NULL_BUFFER, NULL_BUFFER);
+        assert!(!envoy_dynamic_module_v2_callback_http_get_typed_metadata(
+          obj,
+          DYNAMIC,
+          buf(b"ns"),
+          &mut t,
+          &mut v
+        ));
+        envoy_dynamic_module_v2_callback_http_set_dynamic_typed_metadata(
+          obj,
+          buf(b"ns"),
+          buf(&any),
+        );
+        envoy_dynamic_module_v2_callback_http_set_dynamic_typed_metadata(
+          obj,
+          buf(b"bad"),
+          buf(b"\xff"),
+        );
+        assert!(envoy_dynamic_module_v2_callback_http_get_typed_metadata(
+          obj,
+          DYNAMIC,
+          buf(b"ns"),
+          &mut t,
+          &mut v
+        ));
+        assert_eq!(to_vec(t), b"type.googleapis.com/x.Y");
+        assert_eq!(to_vec(v), b"\x08\x01");
+        assert!(!envoy_dynamic_module_v2_callback_http_get_typed_metadata(
+          obj,
+          DYNAMIC,
+          buf(b"bad"),
+          &mut t,
+          &mut v
+        ));
+        assert!(!envoy_dynamic_module_v2_callback_http_get_typed_metadata(
+          obj,
+          DYNAMIC,
+          buf(b"ns"),
+          std::ptr::null_mut(),
+          &mut v
+        ));
+      });
+    }
+
+    #[test]
+    fn lists_grow_and_are_read_by_index() {
+      let mut f = Fixture::new();
+      f.hook(|obj| unsafe {
+        assert!(
+          envoy_dynamic_module_v2_callback_http_add_dynamic_metadata_list_number(
+            obj,
+            buf(b"ns"),
+            buf(b"l"),
+            1.0
+          )
+        );
+        assert!(
+          envoy_dynamic_module_v2_callback_http_add_dynamic_metadata_list_string(
+            obj,
+            buf(b"ns"),
+            buf(b"l"),
+            buf(b"two")
+          )
+        );
+        assert!(
+          envoy_dynamic_module_v2_callback_http_add_dynamic_metadata_list_bool(
+            obj,
+            buf(b"ns"),
+            buf(b"l"),
+            true
+          )
+        );
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_number(
+          obj,
+          buf(b"ns"),
+          buf(b"n"),
+          1.0,
+        );
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_add_dynamic_metadata_list_number(
+            obj,
+            buf(b"ns"),
+            buf(b"n"),
+            2.0
+          )
+        );
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_add_dynamic_metadata_list_bool(
+            obj,
+            buf(b"ns"),
+            buf(b"n"),
+            true
+          )
+        );
+        assert_eq!(number(obj, DYNAMIC, b"ns", b"n"), Some(1.0));
+
+        let mut size = 0;
+        assert!(
+          envoy_dynamic_module_v2_callback_http_get_metadata_list_size(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            buf(b"l"),
+            &mut size
+          )
+        );
+        assert_eq!(size, 3);
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_get_metadata_list_size(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            buf(b"n"),
+            &mut size
+          )
+        );
+        let mut n = 0.0;
+        assert!(
+          envoy_dynamic_module_v2_callback_http_get_metadata_list_number(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            buf(b"l"),
+            0,
+            &mut n
+          )
+        );
+        assert_eq!(n, 1.0);
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_get_metadata_list_number(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            buf(b"l"),
+            1,
+            &mut n
+          )
+        );
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_get_metadata_list_number(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            buf(b"l"),
+            3,
+            &mut n
+          )
+        );
+        let mut s = NULL_BUFFER;
+        assert!(
+          envoy_dynamic_module_v2_callback_http_get_metadata_list_string(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            buf(b"l"),
+            1,
+            &mut s
+          )
+        );
+        assert_eq!(to_vec(s), b"two");
+        let mut b = false;
+        assert!(
+          envoy_dynamic_module_v2_callback_http_get_metadata_list_bool(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            buf(b"l"),
+            2,
+            &mut b
+          )
+        );
+        assert!(b);
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_get_metadata_list_bool(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            buf(b"n"),
+            0,
+            &mut b
+          )
+        );
+      });
+    }
+
+    #[test]
+    fn nested_paths_walk_structs_and_lists() {
+      let mut f = Fixture::new();
+      let list = crate::with(|l: &mut envoy_types::pb::google::protobuf::ListValue| {
+        l.values.push(metadata::value(Kind::NumberValue(5.0)));
+        l.values
+          .push(metadata::value(Kind::StringValue("x".into())));
+      });
+      let s = crate::with(|s: &mut Struct| {
+        s.fields
+          .insert("l".into(), metadata::value(Kind::ListValue(list)));
+        s.fields
+          .insert("a.b".into(), metadata::value(Kind::NumberValue(6.0)));
+        s.fields
+          .insert("".into(), metadata::value(Kind::NumberValue(7.0)));
+      });
+      f.cb.state.info.dynamic_metadata.filter_metadata.insert(
+        "ns".into(),
+        crate::with(|n: &mut Struct| {
+          n.fields
+            .insert("s".into(), metadata::value(Kind::StructValue(s)));
+        }),
+      );
+      f.hook(|obj| unsafe {
+        assert_eq!(
+          nested_number(obj, &[key(b"s"), key(b"l"), index(0)]),
+          Some(5.0)
+        );
+        assert_eq!(
+          nested_number(obj, &[key(b"s"), key(b"a.b")]),
+          Some(6.0),
+          "keys are literal"
+        );
+        assert_eq!(nested_number(obj, &[key(b"s"), key(b"")]), Some(7.0));
+        assert_eq!(
+          nested_number(obj, &[key(b"s"), key(b"l"), index(1)]),
+          None,
+          "not a number"
+        );
+        assert_eq!(nested_number(obj, &[key(b"s"), key(b"l"), index(2)]), None);
+        assert_eq!(
+          nested_number(obj, &[key(b"s"), index(0)]),
+          None,
+          "a struct has no index"
+        );
+        assert_eq!(
+          nested_number(obj, &[key(b"s"), key(b"l"), key(b"0")]),
+          None,
+          "a list has no key"
+        );
+        assert_eq!(
+          nested_number(obj, &[index(0)]),
+          None,
+          "paths start with a key"
+        );
+        assert_eq!(nested_number(obj, &[]), None);
+        let unknown = PathComponent {
+          kind: 9,
+          key: buf(b"s"),
+          index: 0,
+        };
+        assert_eq!(nested_number(obj, &[key(b"s"), unknown]), None);
+        let mut out = 0.0;
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_get_metadata_nested_number(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            std::ptr::null(),
+            1,
+            &mut out
+          )
+        );
+        let mut s = NULL_BUFFER;
+        let path = [key(b"s"), key(b"l"), index(1)];
+        assert!(
+          envoy_dynamic_module_v2_callback_http_get_metadata_nested_string(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            path.as_ptr(),
+            3,
+            &mut s
+          )
+        );
+        assert_eq!(to_vec(s), b"x");
+        let mut size = 0;
+        assert!(
+          envoy_dynamic_module_v2_callback_http_get_metadata_nested_list_size(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            path.as_ptr(),
+            2,
+            &mut size
+          )
+        );
+        assert_eq!(size, 2);
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_get_metadata_nested_list_size(
+            obj,
+            DYNAMIC,
+            buf(b"ns"),
+            path.as_ptr(),
+            1,
+            &mut size
+          )
+        );
+      });
+    }
+
+    #[test]
+    fn route_metadata_is_read_only_and_other_sources_are_unavailable() {
+      let mut f = Fixture::new();
+      f.hook(|obj| unsafe {
+        assert_eq!(sorted(obj, ROUTE, None), None, "no route");
+        assert_eq!(
+          envoy_dynamic_module_v2_callback_http_get_metadata_namespaces_count(obj, ROUTE),
+          0
+        );
+      });
+      let mut route = Metadata::default();
+      metadata::set(&mut route, "r", "k", Kind::StringValue("route".into()));
+      f.cb.route_metadata = Some(route);
+      f.hook(|obj| unsafe {
+        assert_eq!(
+          string(obj, ROUTE, b"r", b"k").as_deref(),
+          Some(&b"route"[..])
+        );
+        assert_eq!(string(obj, DYNAMIC, b"r", b"k"), None);
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_string(
+          obj,
+          buf(b"r"),
+          buf(b"k"),
+          buf(b"dyn"),
+        );
+        assert_eq!(
+          string(obj, ROUTE, b"r", b"k").as_deref(),
+          Some(&b"route"[..])
+        );
+        assert_eq!(
+          string(obj, DYNAMIC, b"r", b"k").as_deref(),
+          Some(&b"dyn"[..])
+        );
+        for source in [2, 3, 4, 99] {
+          assert_eq!(string(obj, source, b"r", b"k"), None);
+          assert_eq!(sorted(obj, source, None), None);
+          assert_eq!(sorted(obj, source, Some(b"r")), None);
+        }
+      });
+    }
+
+    #[test]
+    fn metadata_is_out_of_reach_outside_hooks() {
+      let mut f = Fixture::new();
+      metadata::set(
+        &mut f.cb.state.info.dynamic_metadata,
+        "ns",
+        "n",
+        Kind::NumberValue(1.0),
+      );
+      let obj = f.obj();
+      unsafe {
+        assert_eq!(number(obj, DYNAMIC, b"ns", b"n"), None);
+        assert_eq!(
+          envoy_dynamic_module_v2_callback_http_get_metadata_namespaces_count(obj, DYNAMIC),
+          0
+        );
+        envoy_dynamic_module_v2_callback_http_set_dynamic_metadata_number(
+          obj,
+          buf(b"ns"),
+          buf(b"m"),
+          1.0,
+        );
+        assert!(
+          !envoy_dynamic_module_v2_callback_http_add_dynamic_metadata_list_number(
+            obj,
+            buf(b"ns"),
+            buf(b"l"),
+            1.0
+          )
+        );
+      }
+      assert_eq!(
+        f.cb.state.info.dynamic_metadata.filter_metadata["ns"]
+          .fields
+          .len(),
+        1
+      );
+    }
   }
 }
 

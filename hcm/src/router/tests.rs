@@ -873,7 +873,10 @@ fn weighted_clusters_may_be_picked_with_the_hash_policy() {
     ))
   };
   let cluster = |t: &RouteTable, h: &HeaderMap, random, connection| {
-    t.route_on(h, random, connection).unwrap().cluster.unwrap()
+    t.route_on(h, random, connection, crate::metadata::empty())
+      .unwrap()
+      .cluster
+      .unwrap()
   };
   let by_hash = |key: &[u8]| ["a", "b", "c"][(hash::xxh64(key, 0) % 3) as usize];
   let user = PolicySpecifier::Header(with(|h: &mut Header| h.header_name = "x-user".into()));
@@ -1952,7 +1955,10 @@ fn tls_context_matches() {
     ..Default::default()
   };
   assert_eq!(
-    t.route_on(&h, 0, mtls).unwrap().cluster.as_deref(),
+    t.route_on(&h, 0, mtls, crate::metadata::empty())
+      .unwrap()
+      .cluster
+      .as_deref(),
     Some("mtls")
   );
   let t = table(vec![vhost(
@@ -1962,7 +1968,10 @@ fn tls_context_matches() {
   )]);
   assert_eq!(t.route(&h, 0).unwrap().cluster.as_deref(), Some("plain"));
   assert_eq!(
-    t.route_on(&h, 0, mtls).unwrap().cluster.as_deref(),
+    t.route_on(&h, 0, mtls, crate::metadata::empty())
+      .unwrap()
+      .cluster
+      .as_deref(),
     Some("mtls")
   );
   // An empty tls_context matches any connection.
@@ -1987,7 +1996,218 @@ fn tls_context_matches() {
   })
   .ends_with("tls_context.validated is not supported yet"));
   assert!(err(|m| m.dynamic_metadata = vec![Default::default()])
-    .ends_with("dynamic_metadata and filter_state matches are not supported yet"));
+    .ends_with("metadata matcher has no filter"));
+  assert!(err(|m| m.filter_state = vec![Default::default()])
+    .ends_with("filter_state matches are not supported yet"));
+}
+
+mod metadata_matches {
+  use super::*;
+  use crate::metadata;
+  use envoy_types::pb::envoy::r#type::matcher::v3::metadata_matcher::{path_segment, PathSegment};
+  use envoy_types::pb::envoy::r#type::matcher::v3::value_matcher::{MatchPattern as V, NullMatch};
+  use envoy_types::pb::envoy::r#type::matcher::v3::{
+    double_matcher,
+    list_matcher,
+    DoubleMatcher,
+    ListMatcher,
+    MetadataMatcher as MetadataMatcherProto,
+    OrMatcher,
+    ValueMatcher as ValueMatcherProto,
+  };
+  use envoy_types::pb::envoy::r#type::v3::DoubleRange;
+  use envoy_types::pb::google::protobuf::value::Kind;
+  use envoy_types::pb::google::protobuf::{ListValue, NullValue, Struct};
+  use matcher::{MetadataMatcher, ValueMatcher};
+
+  fn value_matcher(p: V) -> ValueMatcherProto {
+    with(|v: &mut ValueMatcherProto| v.match_pattern = Some(p))
+  }
+
+  fn string(s: &str) -> V {
+    V::StringMatch(with(|m: &mut StringMatcherProto| {
+      m.match_pattern = Some(MatchPattern::Exact(s.into()))
+    }))
+  }
+
+  fn double(p: double_matcher::MatchPattern) -> V {
+    V::DoubleMatch(with(|d: &mut DoubleMatcher| d.match_pattern = Some(p)))
+  }
+
+  fn metadata_matcher(path: &[&str], v: V, invert: bool) -> MetadataMatcherProto {
+    with(|m: &mut MetadataMatcherProto| {
+      m.filter = "ns".into();
+      m.path = path
+        .iter()
+        .map(|k| {
+          with(|s: &mut PathSegment| s.segment = Some(path_segment::Segment::Key(k.to_string())))
+        })
+        .collect();
+      m.value = Some(value_matcher(v));
+      m.invert = invert;
+    })
+  }
+
+  fn sample() -> Metadata {
+    let mut m = Metadata::default();
+    metadata::set(&mut m, "ns", "s", Kind::StringValue("v".into()));
+    metadata::set(&mut m, "ns", "n", Kind::NumberValue(2.0));
+    metadata::set(&mut m, "ns", "b", Kind::BoolValue(true));
+    metadata::set(
+      &mut m,
+      "ns",
+      "null",
+      Kind::NullValue(NullValue::NullValue as i32),
+    );
+    metadata::set(
+      &mut m,
+      "ns",
+      "l",
+      Kind::ListValue(with(|l: &mut ListValue| {
+        l.values
+          .push(metadata::value(Kind::StringValue("x".into())));
+        l.values.push(metadata::value(Kind::NumberValue(5.0)));
+      })),
+    );
+    metadata::set(
+      &mut m,
+      "ns",
+      "st",
+      Kind::StructValue(with(|s: &mut Struct| {
+        s.fields.insert(
+          "inner".into(),
+          metadata::value(Kind::StringValue("deep".into())),
+        );
+      })),
+    );
+    m
+  }
+
+  #[test]
+  fn values_match_by_kind() {
+    let m = sample();
+    let check = |path: &[&str], v: V| {
+      MetadataMatcher::new(&metadata_matcher(path, v, false))
+        .unwrap()
+        .matches(&m)
+    };
+    assert!(check(&["s"], string("v")));
+    assert!(!check(&["s"], string("w")));
+    assert!(!check(&["n"], string("2")));
+    assert!(check(
+      &["n"],
+      double(double_matcher::MatchPattern::Exact(2.0))
+    ));
+    let range = |start, end| {
+      double(double_matcher::MatchPattern::Range(with(
+        |r: &mut DoubleRange| {
+          r.start = start;
+          r.end = end;
+        },
+      )))
+    };
+    assert!(check(&["n"], range(2.0, 3.0)));
+    assert!(!check(&["n"], range(1.0, 2.0)), "the end is excluded");
+    assert!(!check(&["s"], range(0.0, 9.0)));
+    assert!(check(&["b"], V::BoolMatch(true)));
+    assert!(!check(&["b"], V::BoolMatch(false)));
+    assert!(!check(&["s"], V::BoolMatch(true)));
+    assert!(check(&["null"], V::NullMatch(NullMatch::default())));
+    assert!(!check(&["missing"], V::NullMatch(NullMatch::default())));
+    assert!(check(&["s"], V::PresentMatch(true)));
+    assert!(check(&["st"], V::PresentMatch(true)));
+    assert!(!check(&["missing"], V::PresentMatch(true)));
+    assert!(!check(&["s"], V::PresentMatch(false)));
+    assert!(!check(&["missing"], V::PresentMatch(false)));
+    let list = |v: V| {
+      V::ListMatch(Box::new(with(|l: &mut ListMatcher| {
+        l.match_pattern = Some(list_matcher::MatchPattern::OneOf(Box::new(value_matcher(
+          v,
+        ))))
+      })))
+    };
+    assert!(check(&["l"], list(string("x"))));
+    assert!(check(
+      &["l"],
+      list(double(double_matcher::MatchPattern::Exact(5.0)))
+    ));
+    assert!(!check(&["l"], list(string("y"))));
+    assert!(!check(&["s"], list(string("v"))));
+    let or = |a: V, b: V| {
+      V::OrMatch(with(|o: &mut OrMatcher| {
+        o.value_matchers = vec![value_matcher(a), value_matcher(b)]
+      }))
+    };
+    assert!(check(&["s"], or(string("w"), string("v"))));
+    assert!(!check(&["s"], or(string("w"), V::BoolMatch(true))));
+    assert!(check(&["st", "inner"], string("deep")));
+    assert!(!check(&["st", "inner", "more"], V::PresentMatch(true)));
+    assert!(!check(&["s", "inner"], V::PresentMatch(true)));
+    let inverted = MetadataMatcher::new(&metadata_matcher(&["s"], string("w"), true)).unwrap();
+    assert!(inverted.matches(&m));
+    assert!(inverted.matches(&Metadata::default()));
+  }
+
+  #[test]
+  fn malformed_matchers_are_refused() {
+    let err = |m: MetadataMatcherProto| MetadataMatcher::new(&m).unwrap_err();
+    assert_eq!(err(Default::default()), "metadata matcher has no filter");
+    let mut m = metadata_matcher(&[], string("v"), false);
+    assert_eq!(err(m.clone()), "metadata matcher has no path");
+    m.path = vec![PathSegment::default()];
+    assert_eq!(err(m), "metadata matcher path segment has no key");
+    let mut m = metadata_matcher(&["s"], string("v"), false);
+    m.value = None;
+    assert_eq!(err(m), "metadata matcher has no value matcher");
+    let value_err = |p: Option<V>| {
+      ValueMatcher::new(&with(|v: &mut ValueMatcherProto| v.match_pattern = p)).unwrap_err()
+    };
+    assert_eq!(value_err(None), "value matcher has no pattern");
+    assert_eq!(
+      value_err(Some(V::DoubleMatch(DoubleMatcher::default()))),
+      "double matcher has no pattern"
+    );
+    assert_eq!(
+      value_err(Some(V::ListMatch(Box::default()))),
+      "list matcher has no pattern"
+    );
+    assert_eq!(
+      value_err(Some(V::OrMatch(with(|o: &mut OrMatcher| {
+        o.value_matchers = vec![value_matcher(string("v"))]
+      })))),
+      "or_match needs at least 2 value matchers"
+    );
+  }
+
+  #[test]
+  fn routes_match_the_dynamic_metadata() {
+    let t = table(vec![vhost(
+      "vh",
+      &["*"],
+      vec![
+        route_with(prefix("/"), to("tagged"), |m| {
+          m.dynamic_metadata = vec![
+            metadata_matcher(&["s"], string("v"), false),
+            metadata_matcher(&["b"], V::BoolMatch(true), false),
+          ]
+        }),
+        route(prefix("/"), to("plain")),
+      ],
+    )]);
+    let h = req("a.com", "/");
+    let pick = |m: &Metadata| {
+      t.route_on(&h, 0, ConnectionMatch::default(), m)
+        .unwrap()
+        .cluster
+        .unwrap()
+    };
+    assert_eq!(pick(&sample()), "tagged");
+    assert_eq!(pick(&Metadata::default()), "plain");
+    let mut partial = Metadata::default();
+    metadata::set(&mut partial, "ns", "s", Kind::StringValue("v".into()));
+    assert_eq!(pick(&partial), "plain", "every matcher must match");
+    assert_eq!(t.route(&h, 0).unwrap().cluster.unwrap(), "plain");
+  }
 }
 
 fn template(t: &str) -> PathSpecifier {

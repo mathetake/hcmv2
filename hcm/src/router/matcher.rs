@@ -2,6 +2,7 @@
 //! `source/common/http/header_utility.cc`, `source/common/router/config_utility.cc`).
 
 use crate::headers::HeaderMap;
+use crate::metadata::{self, Metadata, Step};
 use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecifier;
 use envoy_types::pb::envoy::config::route::v3::{
   query_parameter_matcher,
@@ -9,12 +10,21 @@ use envoy_types::pb::envoy::config::route::v3::{
   HeaderMatcher as HeaderMatcherProto,
   QueryParameterMatcher as QueryParameterMatcherProto,
 };
+use envoy_types::pb::envoy::r#type::matcher::v3::metadata_matcher::path_segment;
 use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
 use envoy_types::pb::envoy::r#type::matcher::v3::{
+  double_matcher,
+  list_matcher,
+  value_matcher,
+  MetadataMatcher as MetadataMatcherProto,
   RegexMatcher,
   StringMatcher as StringMatcherProto,
+  ValueMatcher as ValueMatcherProto,
 };
+use envoy_types::pb::google::protobuf::value::Kind;
+use envoy_types::pb::google::protobuf::Value;
 use regex::Regex;
+use std::borrow::Cow;
 
 /// A regex that must match the whole input, as RE2's `FullMatch`.
 pub fn full_regex(m: &RegexMatcher) -> Result<Regex, String> {
@@ -274,4 +284,122 @@ pub fn query_params(path: &[u8]) -> Vec<(String, String)> {
       None => (p.to_string(), String::new()),
     })
     .collect()
+}
+
+/// `Matchers::ValueMatcher`, matching a metadata value; `None` is a value that is not set.
+#[derive(Debug, Clone)]
+pub enum ValueMatcher {
+  Null,
+  DoubleRange(f64, f64),
+  DoubleExact(f64),
+  String(StringMatcher),
+  Bool(bool),
+  Present(bool),
+  List(Box<ValueMatcher>),
+  Or(Vec<ValueMatcher>),
+}
+
+impl ValueMatcher {
+  pub fn new(m: &ValueMatcherProto) -> Result<Self, String> {
+    Ok(match &m.match_pattern {
+      Some(value_matcher::MatchPattern::NullMatch(_)) => Self::Null,
+      Some(value_matcher::MatchPattern::DoubleMatch(d)) => match &d.match_pattern {
+        Some(double_matcher::MatchPattern::Range(r)) => Self::DoubleRange(r.start, r.end),
+        Some(double_matcher::MatchPattern::Exact(v)) => Self::DoubleExact(*v),
+        _ => return Err("double matcher has no pattern".to_string()),
+      },
+      Some(value_matcher::MatchPattern::StringMatch(s)) => Self::String(StringMatcher::new(s)?),
+      Some(value_matcher::MatchPattern::BoolMatch(b)) => Self::Bool(*b),
+      Some(value_matcher::MatchPattern::PresentMatch(p)) => Self::Present(*p),
+      Some(value_matcher::MatchPattern::ListMatch(l)) => match &l.match_pattern {
+        Some(list_matcher::MatchPattern::OneOf(v)) => Self::List(Box::new(Self::new(v)?)),
+        _ => return Err("list matcher has no pattern".to_string()),
+      },
+      Some(value_matcher::MatchPattern::OrMatch(o)) => {
+        if o.value_matchers.len() < 2 {
+          return Err("or_match needs at least 2 value matchers".to_string());
+        }
+        Self::Or(
+          o.value_matchers
+            .iter()
+            .map(Self::new)
+            .collect::<Result<_, _>>()?,
+        )
+      },
+      _ => return Err("value matcher has no pattern".to_string()),
+    })
+  }
+
+  pub fn matches(&self, value: Option<&Value>) -> bool {
+    let kind = value.and_then(|v| v.kind.as_ref());
+    match (self, kind) {
+      (Self::Null, Some(Kind::NullValue(_))) => true,
+      (Self::DoubleRange(start, end), Some(Kind::NumberValue(v))) => start <= v && v < end,
+      (Self::DoubleExact(e), Some(Kind::NumberValue(v))) => e == v,
+      (Self::String(m), Some(Kind::StringValue(s))) => m.matches(s.as_bytes()),
+      (Self::Bool(b), Some(Kind::BoolValue(v))) => b == v,
+      (Self::Present(p), k) => *p && k.is_some(),
+      (Self::List(m), Some(Kind::ListValue(l))) => l.values.iter().any(|v| m.matches(Some(v))),
+      (Self::Or(list), _) => list.iter().any(|m| m.matches(value)),
+      _ => false,
+    }
+  }
+}
+
+/// `Matchers::MetadataMatcher`: the value at a path of keys in one namespace.
+#[derive(Debug, Clone)]
+pub struct MetadataMatcher {
+  filter: String,
+  path: Vec<String>,
+  value: ValueMatcher,
+  invert: bool,
+}
+
+impl MetadataMatcher {
+  pub fn new(m: &MetadataMatcherProto) -> Result<Self, String> {
+    if m.filter.is_empty() {
+      return Err("metadata matcher has no filter".to_string());
+    }
+    if m.path.is_empty() {
+      return Err("metadata matcher has no path".to_string());
+    }
+    let path = m
+      .path
+      .iter()
+      .map(|s| match &s.segment {
+        Some(path_segment::Segment::Key(k)) => Ok(k.clone()),
+        _ => Err("metadata matcher path segment has no key".to_string()),
+      })
+      .collect::<Result<_, _>>()?;
+    let value = ValueMatcher::new(
+      m.value
+        .as_ref()
+        .ok_or("metadata matcher has no value matcher")?,
+    )?;
+    Ok(Self {
+      filter: m.filter.clone(),
+      path,
+      value,
+      invert: m.invert,
+    })
+  }
+
+  pub fn matches(&self, metadata: &Metadata) -> bool {
+    self.value_matches(self.lookup(metadata)) ^ self.invert
+  }
+
+  /// The value at the path, or `None` without one.
+  pub fn lookup<'m>(&self, metadata: &'m Metadata) -> Option<&'m Value> {
+    let path: Vec<_> = self
+      .path
+      .iter()
+      .map(|k| Step::Key(Cow::Borrowed(k.as_str())))
+      .collect();
+    metadata::lookup(metadata, &self.filter, &path)
+  }
+
+  /// Whether the value matcher matches `value`, whatever `invert`.
+  pub fn value_matches(&self, value: Option<&Value>) -> bool {
+    self.value.matches(value)
+  }
 }
