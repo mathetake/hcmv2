@@ -12,7 +12,7 @@ pub use crate::headers::HeaderMap;
 pub use crate::metadata::Metadata;
 pub use crate::router::RouteConfig;
 pub use crate::scheduler::FilterScheduler;
-pub use crate::stream::{BodyKind, Direction, HeaderKind};
+pub use crate::stream::{BodyKind, Direction, HeaderKind, ResponseFrame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadersStatus {
@@ -72,6 +72,9 @@ pub trait FilterCallbacks {
   /// Ends the stream with a local reply once the hook returns. Only the first reply counts, and
   /// none is sent from `on_local_reply` or after the stream completed.
   fn send_local_reply(&mut self, reply: LocalReply);
+  /// Sends a part of the filter's own response. The encoder filters run on it, but not this
+  /// filter's response hooks, and the upstream's response, if any, is dropped.
+  fn send_response(&mut self, _frame: ResponseFrame) {}
   /// Resumes request iteration that this filter stopped, once the hook returns.
   fn continue_decoding(&mut self);
   /// Resumes response iteration that this filter stopped, once the hook returns.
@@ -82,6 +85,8 @@ pub trait FilterCallbacks {
   /// Makes the router pick the cluster of the route again, as `refreshRouteCluster` does: a
   /// cluster header is read again, and another weighted cluster than those picked is picked.
   fn refresh_route_cluster(&mut self) {}
+  /// `addCustomFlag`: a flag for `%CUSTOM_FLAGS%`.
+  fn add_custom_flag(&mut self, _flag: &str) {}
   /// The cluster the request is routed to, if its route forwards it.
   fn cluster_name(&mut self) -> Option<&str> {
     None

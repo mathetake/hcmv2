@@ -5,14 +5,16 @@
 //! The process must make these symbols visible to the modules this filter loads: either HCM v2 is
 //! linked into Envoy, or it is loaded with `load_globally: true` (see `check_callbacks_visible`).
 
-use super::{attributes, FilterSlot};
+use super::{attributes, timing, FilterSlot};
 use crate::filter::{
   BodyKind,
   Direction,
   FilterCallbacks,
   FilterScheduler,
   HeaderKind,
+  HeaderMap,
   LocalReply,
+  ResponseFrame,
 };
 use crate::filter_state::{FilterState, LifeSpan, ModuleObject, Object};
 use crate::metadata::{self, Metadata, Step};
@@ -79,6 +81,44 @@ fn with_body<R>(
     return default;
   };
   with_callbacks(filter_envoy_ptr, None, |cb| cb.body_mut(kind).map(f)).unwrap_or(default)
+}
+
+/// The headers of a module's header vector, their names lowercased as `LowerCaseString` does.
+///
+/// # Safety
+/// `headers` must be null or point at `size` headers whose buffers are readable.
+unsafe fn module_headers(
+  headers: *const abi::envoy_dynamic_module_type_module_http_header,
+  size: usize,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+  if headers.is_null() {
+    return Vec::new();
+  }
+  (0 .. size)
+    .map(|i| {
+      let h = &*headers.add(i);
+      let key = bytes(ModuleBuffer {
+        ptr: h.key_ptr,
+        length: h.key_length,
+      });
+      let value = bytes(ModuleBuffer {
+        ptr: h.value_ptr,
+        length: h.value_length,
+      });
+      (key.to_ascii_lowercase(), value.to_vec())
+    })
+    .collect()
+}
+
+unsafe fn header_map(
+  headers: *const abi::envoy_dynamic_module_type_module_http_header,
+  size: usize,
+) -> HeaderMap {
+  let mut map = HeaderMap::new();
+  for (key, value) in module_headers(headers, size) {
+    map.add(&key, &value);
+  }
+  map
 }
 
 /// # Safety
@@ -257,21 +297,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response(
   body: ModuleBuffer,
   details: ModuleBuffer,
 ) {
-  let mut headers = Vec::new();
-  if !headers_vector.is_null() {
-    for i in 0 .. headers_vector_size {
-      let h = &*headers_vector.add(i);
-      let key = bytes(ModuleBuffer {
-        ptr: h.key_ptr,
-        length: h.key_length,
-      });
-      let value = bytes(ModuleBuffer {
-        ptr: h.value_ptr,
-        length: h.value_length,
-      });
-      headers.push((key.to_ascii_lowercase(), value.to_vec()));
-    }
-  }
+  let headers = module_headers(headers_vector, headers_vector_size);
   let body = bytes(body).to_vec();
   let details = match String::from_utf8_lossy(bytes(details)) {
     d if d.is_empty() => "dynamic_module".to_string(),
@@ -286,6 +312,52 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response(
       // As Envoy's HTTP filter does: a 200 to a gRPC request is OK, other codes are mapped.
       grpc_status: (status_code == 200).then_some(0),
     });
+  });
+}
+
+/// # Safety
+/// `filter_envoy_ptr` must be null or a pointer this filter gave the module, and
+/// `headers_vector` null or `headers_vector_size` readable headers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response_headers(
+  filter_envoy_ptr: *mut c_void,
+  headers_vector: *mut abi::envoy_dynamic_module_type_module_http_header,
+  headers_vector_size: usize,
+  end_stream: bool,
+) {
+  let headers = header_map(headers_vector, headers_vector_size);
+  with_callbacks(filter_envoy_ptr, (), |cb| {
+    cb.send_response(ResponseFrame::Headers(headers, end_stream))
+  });
+}
+
+/// # Safety
+/// `filter_envoy_ptr` must be null or a pointer this filter gave the module, and `data` null or
+/// readable.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response_data(
+  filter_envoy_ptr: *mut c_void,
+  data: ModuleBuffer,
+  end_stream: bool,
+) {
+  let data = bytes(data).to_vec();
+  with_callbacks(filter_envoy_ptr, (), |cb| {
+    cb.send_response(ResponseFrame::Data(data, end_stream))
+  });
+}
+
+/// # Safety
+/// `filter_envoy_ptr` must be null or a pointer this filter gave the module, and
+/// `trailers_vector` null or `trailers_vector_size` readable headers.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response_trailers(
+  filter_envoy_ptr: *mut c_void,
+  trailers_vector: *mut abi::envoy_dynamic_module_type_module_http_header,
+  trailers_vector_size: usize,
+) {
+  let trailers = header_map(trailers_vector, trailers_vector_size);
+  with_callbacks(filter_envoy_ptr, (), |cb| {
+    cb.send_response(ResponseFrame::Trailers(trailers))
   });
 }
 
@@ -528,6 +600,33 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_get_attrib
   let value = attributes::id(attribute_id)
     .and_then(|id| with_callbacks(filter_envoy_ptr, None, |cb| attributes::boolean(cb, id)));
   put(result, value)
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr` and `timing_out`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_timing_info(
+  filter_envoy_ptr: *mut c_void,
+  timing_out: *mut abi::envoy_dynamic_module_type_timing_info_v2,
+) {
+  let Some(out) = timing_out.as_mut() else {
+    return;
+  };
+  *out = with_callbacks(filter_envoy_ptr, None, |cb| {
+    cb.stream_info().map(|i| timing::timing_info(&i))
+  })
+  .unwrap_or_else(timing::unavailable);
+}
+
+/// # Safety
+/// Called by a module with a valid buffer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_add_custom_flag(
+  filter_envoy_ptr: *mut c_void,
+  flag: ModuleBuffer,
+) {
+  let flag = text(flag);
+  with_callbacks(filter_envoy_ptr, (), |cb| cb.add_custom_flag(&flag));
 }
 
 /// The cluster name stays valid until the route changes, as in Envoy.
@@ -1490,8 +1589,16 @@ mod tests {
       self.state.set_upstream_override_host(host, strict)
     }
 
+    fn add_custom_flag(&mut self, flag: &str) {
+      self.state.info.add_custom_flag(flag);
+    }
+
     fn send_local_reply(&mut self, reply: LocalReply) {
       self.replies.push(reply);
+    }
+
+    fn send_response(&mut self, frame: ResponseFrame) {
+      self.state.send_response(0, frame);
     }
 
     fn continue_decoding(&mut self) {
@@ -2081,6 +2188,100 @@ mod tests {
       f.cb.state.upstream_override_host,
       Some(("[::1]:80".to_string(), false))
     );
+  }
+
+  #[test]
+  fn custom_flags_are_added_through_the_abi() {
+    let mut f = Fixture::new();
+    f.hook(|obj| unsafe {
+      envoy_dynamic_module_v2_callback_http_add_custom_flag(obj, buf(b"A"));
+      envoy_dynamic_module_v2_callback_http_add_custom_flag(obj, buf(b"B"));
+    });
+    let obj = f.obj();
+    unsafe { envoy_dynamic_module_v2_callback_http_add_custom_flag(obj, buf(b"C")) };
+    assert_eq!(f.cb.state.info.custom_flags, "A,B");
+  }
+
+  #[test]
+  fn response_frames_are_sent_through_the_abi() {
+    let mut f = Fixture::new();
+    f.hook(|obj| unsafe {
+      let mut headers = [
+        abi::envoy_dynamic_module_type_module_http_header {
+          key_ptr: b":Status".as_ptr() as *const c_char,
+          key_length: 7,
+          value_ptr: b"200".as_ptr() as *const c_char,
+          value_length: 3,
+        },
+        abi::envoy_dynamic_module_type_module_http_header {
+          key_ptr: b"X-A".as_ptr() as *const c_char,
+          key_length: 3,
+          value_ptr: b"1".as_ptr() as *const c_char,
+          value_length: 1,
+        },
+      ];
+      envoy_dynamic_module_v2_callback_http_send_response_headers(
+        obj,
+        headers.as_mut_ptr(),
+        2,
+        false,
+      );
+      envoy_dynamic_module_v2_callback_http_send_response_data(obj, buf(b"body"), false);
+      envoy_dynamic_module_v2_callback_http_send_response_data(obj, buf(b""), false);
+      envoy_dynamic_module_v2_callback_http_send_response_trailers(
+        obj,
+        headers[1 ..].as_mut_ptr(),
+        1,
+      );
+      envoy_dynamic_module_v2_callback_http_send_response_trailers(obj, std::ptr::null_mut(), 5);
+    });
+    let obj = f.obj();
+    unsafe { envoy_dynamic_module_v2_callback_http_send_response_data(obj, buf(b"late"), true) };
+    let mut headers = HeaderMap::new();
+    headers.add(b":status", b"200");
+    headers.add(b"x-a", b"1");
+    let mut trailers = HeaderMap::new();
+    trailers.add(b"x-a", b"1");
+    let frames: Vec<_> = f
+      .cb
+      .state
+      .sent_response
+      .iter()
+      .map(|(_, fr)| fr.clone())
+      .collect();
+    assert_eq!(
+      frames,
+      [
+        ResponseFrame::Headers(headers, false),
+        ResponseFrame::Data(b"body".to_vec(), false),
+        ResponseFrame::Data(Vec::new(), false),
+        ResponseFrame::Trailers(trailers),
+        ResponseFrame::Trailers(HeaderMap::new()),
+      ]
+    );
+  }
+
+  #[test]
+  fn timing_is_read_through_the_abi() {
+    let mut f = Fixture::new();
+    f.cb.state.info.timing.start = 10;
+    f.cb.state.info.timing.first_downstream_tx = Some(25);
+    let mut t = timing::unavailable();
+    f.hook(|obj| unsafe {
+      envoy_dynamic_module_v2_callback_http_get_timing_info(obj, &mut t);
+      envoy_dynamic_module_v2_callback_http_get_timing_info(obj, std::ptr::null_mut());
+    });
+    assert!(t.has_start_time);
+    assert_eq!(
+      (
+        t.first_downstream_tx_byte_sent_ns,
+        t.has_first_downstream_tx_byte_sent
+      ),
+      (15, true)
+    );
+    let obj = f.obj();
+    unsafe { envoy_dynamic_module_v2_callback_http_get_timing_info(obj, &mut t) };
+    assert!(!t.has_start_time && !t.has_first_downstream_tx_byte_sent);
   }
 
   #[test]

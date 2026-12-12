@@ -13,6 +13,7 @@ use crate::filter::{
   LocalReply,
   LocalReplyStatus,
   Metadata,
+  ResponseFrame,
   RouteConfig,
   StreamInfo,
   TrailersStatus,
@@ -124,6 +125,8 @@ pub struct FilterChain {
   reset: bool,
   /// Data being delivered is a filter's buffered body, which Envoy hands on as the buffer itself.
   releasing: bool,
+  /// A filter sent its own response headers, and whether its response has ended since.
+  own_response: Option<bool>,
 }
 
 impl FilterChain {
@@ -140,6 +143,7 @@ impl FilterChain {
       is_grpc_request: false,
       reset: false,
       releasing: false,
+      own_response: None,
     }
   }
 
@@ -255,6 +259,9 @@ impl FilterChain {
     if self.reset || self.dir(dir).aborted || self.dir(dir).end_emitted {
       return out;
     }
+    if dir == Direction::Encode && self.own_response.is_some() {
+      return out;
+    }
     let flow = self.deliver(dir, 0, frame, &mut out);
     self.settle(flow, &mut out);
     out
@@ -267,6 +274,10 @@ impl FilterChain {
       }
       if flow == Flow::Abort || self.state.local_reply.is_some() {
         flow = self.handle_local_reply(out);
+        continue;
+      }
+      if !self.state.sent_response.is_empty() {
+        flow = self.process_sent_response(out);
         continue;
       }
       if !self.state.continue_requests.is_empty() {
@@ -634,6 +645,47 @@ impl FilterChain {
     Flow::Continue
   }
 
+  /// Runs the frames of a filter's own response through the encoder filters, as Envoy's
+  /// `encodeHeaders(nullptr, ...)` does. The sender's response hooks are skipped, as the dynamic
+  /// modules filter skips them once it has sent a response. Headers once the response has
+  /// started, and frames after the end of the filter's response or a local reply, are dropped.
+  fn process_sent_response(&mut self, out: &mut Vec<ChainOutput>) -> Flow {
+    let frames = std::mem::take(&mut self.state.sent_response);
+    for (index, frame) in frames {
+      if self.reset {
+        break;
+      }
+      let sending = self.own_response == Some(false) && self.local_reply_status.is_none();
+      let frame = match frame {
+        ResponseFrame::Headers(headers, end_stream) => {
+          if self.encode.started {
+            continue;
+          }
+          self.state.response_headers = Some(headers);
+          self.state.info.set_details("");
+          self.encode.started = true;
+          self.local_reply_sender.get_or_insert(index);
+          self.own_response = Some(end_stream);
+          Frame::Headers(end_stream)
+        },
+        ResponseFrame::Data(data, end_stream) if sending => {
+          self.own_response = Some(end_stream);
+          Frame::Data(data, end_stream)
+        },
+        ResponseFrame::Trailers(trailers) if sending => {
+          self.state.response_trailers = Some(trailers);
+          self.own_response = Some(true);
+          Frame::Trailers
+        },
+        ResponseFrame::Data(..) | ResponseFrame::Trailers(_) => continue,
+      };
+      if self.deliver(Direction::Encode, 0, frame, out) == Flow::Abort {
+        return Flow::Abort;
+      }
+    }
+    Flow::Continue
+  }
+
   fn emit(&mut self, dir: Direction, frame: Frame, out: &mut Vec<ChainOutput>) {
     let d = self.dir_mut(dir);
     let output = match (dir, frame) {
@@ -765,6 +817,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     self.state.received_buffered_body(direction)
   }
 
+  fn send_response(&mut self, frame: ResponseFrame) {
+    self.state.send_response(self.index, frame);
+  }
+
   fn send_local_reply(&mut self, reply: LocalReply) {
     self.state.request_local_reply(LocalReplyRequest {
       filter_index: self.index,
@@ -836,6 +892,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn stream_info(&self) -> Option<StreamInfo<'_>> {
     Some(self.state.route_info())
+  }
+
+  fn add_custom_flag(&mut self, flag: &str) {
+    self.state.info.add_custom_flag(flag);
   }
 
   fn route_metadata(&self) -> Option<&Metadata> {
@@ -1156,6 +1216,218 @@ mod tests {
       request_body: statuses,
       ..Default::default()
     }
+  }
+
+  fn status_headers(status: &str) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.add(b":status", status.as_bytes());
+    h
+  }
+
+  /// A filter that answers the request itself: headers from the request headers hook and each
+  /// request chunk echoed back.
+  fn echo() -> Script {
+    Script {
+      request_headers: vec![HeadersStatus::StopIteration],
+      request_body: vec![DataStatus::StopIterationNoBuffer; 4],
+      hook: hook(|cb, name, end_stream| match name {
+        "req_headers" => cb.send_response(ResponseFrame::Headers(status_headers("200"), false)),
+        "req_body" => {
+          let body = seen(cb, BodyKind::ReceivedRequest).into_bytes();
+          cb.send_response(ResponseFrame::Data(body, end_stream));
+        },
+        _ => {},
+      }),
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn a_filter_streams_its_own_response_through_the_encoder_filters_but_its_own() {
+    let (mut c, log) = chain(vec![Script::default(), echo(), Script::default()]);
+    assert_eq!(
+      c.decode_headers(false),
+      vec![ChainOutput::ResponseHeaders { end_stream: false }]
+    );
+    assert_eq!(status(&c), "200");
+    assert_eq!(
+      take(&log),
+      vec![
+        "a:req_headers(false)",
+        "b:req_headers(false)",
+        "c:resp_headers(false)",
+        "a:resp_headers(false)",
+      ]
+    );
+    assert_eq!(
+      c.decode_data(b"x".to_vec(), false),
+      vec![ChainOutput::ResponseData {
+        data: b"x".to_vec(),
+        end_stream: false
+      }]
+    );
+    assert_eq!(
+      c.decode_data(b"y".to_vec(), true),
+      vec![ChainOutput::ResponseData {
+        data: b"y".to_vec(),
+        end_stream: true
+      }]
+    );
+    assert_eq!(
+      take(&log),
+      vec![
+        "a:req_body(x,false)",
+        "b:req_body(x,false)",
+        "c:resp_body(x,false)",
+        "a:resp_body(x,false)",
+        "a:req_body(y,true)",
+        "b:req_body(y,true)",
+        "c:resp_body(y,true)",
+        "a:resp_body(y,true)",
+      ]
+    );
+    assert!(c.response_ended());
+    assert!(!c.request_ended());
+    assert_eq!(c.state().info.response_code_details.as_deref(), Some(""));
+  }
+
+  #[test]
+  fn an_upstream_response_after_a_filter_answered_is_dropped() {
+    let (mut c, _log) = chain(vec![echo()]);
+    c.decode_headers(false);
+    c.state_mut().response_headers = Some(status_headers("503"));
+    assert!(c.encode_headers(true).is_empty());
+    assert!(c.encode_data(b"upstream".to_vec(), true).is_empty());
+    assert!(!c.response_ended());
+    assert_eq!(
+      c.decode_data(b"x".to_vec(), true),
+      vec![ChainOutput::ResponseData {
+        data: b"x".to_vec(),
+        end_stream: true
+      }]
+    );
+  }
+
+  #[test]
+  fn a_filter_ends_its_response_with_trailers() {
+    let (mut c, _log) = chain(vec![Script {
+      hook: hook(|cb, name, _| {
+        if name == "req_headers" {
+          cb.send_response(ResponseFrame::Headers(status_headers("200"), false));
+          cb.send_response(ResponseFrame::Data(b"a".to_vec(), false));
+          let mut t = HeaderMap::new();
+          t.add(b"grpc-status", b"0");
+          cb.send_response(ResponseFrame::Trailers(t));
+        }
+      }),
+      request_headers: vec![HeadersStatus::StopIteration],
+      ..Default::default()
+    }]);
+    assert_eq!(
+      c.decode_headers(true),
+      vec![
+        ChainOutput::ResponseHeaders { end_stream: false },
+        ChainOutput::ResponseData {
+          data: b"a".to_vec(),
+          end_stream: false
+        },
+        ChainOutput::ResponseTrailers,
+      ]
+    );
+    let trailers = c.state().response_trailers.as_ref().unwrap();
+    assert_eq!(trailers.get(b"grpc-status"), Some(&b"0"[..]));
+    assert!(c.response_ended());
+  }
+
+  #[test]
+  fn frames_out_of_order_or_after_the_end_are_dropped() {
+    let (mut c, _log) = chain(vec![Script {
+      hook: hook(|cb, name, _| {
+        if name == "req_headers" {
+          cb.send_response(ResponseFrame::Data(b"early".to_vec(), false));
+          cb.send_response(ResponseFrame::Trailers(HeaderMap::new()));
+          cb.send_response(ResponseFrame::Headers(status_headers("201"), true));
+          cb.send_response(ResponseFrame::Headers(status_headers("202"), false));
+          cb.send_response(ResponseFrame::Data(b"late".to_vec(), true));
+        }
+      }),
+      request_headers: vec![HeadersStatus::StopIteration],
+      ..Default::default()
+    }]);
+    assert_eq!(
+      c.decode_headers(true),
+      vec![ChainOutput::ResponseHeaders { end_stream: true }]
+    );
+    assert_eq!(status(&c), "201");
+  }
+
+  #[test]
+  fn headers_are_dropped_once_the_upstream_response_started() {
+    let (mut c, _log) = chain(vec![Script {
+      hook: hook(|cb, name, _| {
+        if name == "resp_body" {
+          cb.send_response(ResponseFrame::Headers(status_headers("299"), true));
+        }
+      }),
+      ..Default::default()
+    }]);
+    c.decode_headers(true);
+    c.state_mut().response_headers = Some(status_headers("200"));
+    c.encode_headers(false);
+    assert_eq!(
+      c.encode_data(b"up".to_vec(), true),
+      vec![ChainOutput::ResponseData {
+        data: b"up".to_vec(),
+        end_stream: true
+      }]
+    );
+    assert_eq!(status(&c), "200");
+  }
+
+  #[test]
+  fn a_local_reply_after_a_filter_answered_resets_the_stream() {
+    let (mut c, _log) = chain(vec![Script {
+      hook: hook(|cb, name, _| match name {
+        "req_headers" => cb.send_response(ResponseFrame::Headers(status_headers("200"), false)),
+        "req_body" => cb.send_local_reply(LocalReply {
+          status: 500,
+          ..Default::default()
+        }),
+        _ => {},
+      }),
+      request_headers: vec![HeadersStatus::StopIteration],
+      request_body: vec![DataStatus::StopIterationNoBuffer],
+      ..Default::default()
+    }]);
+    c.decode_headers(false);
+    assert_eq!(c.decode_data(b"x".to_vec(), true), vec![ChainOutput::Reset]);
+  }
+
+  #[test]
+  fn a_filter_answers_from_a_scheduled_event() {
+    let (mut c, log) = chain(vec![
+      Script::default(),
+      Script {
+        request_headers: vec![HeadersStatus::StopIteration],
+        hook: hook(|cb, name, _| {
+          if name == "scheduled" {
+            cb.send_response(ResponseFrame::Headers(status_headers("204"), true));
+          }
+        }),
+        ..Default::default()
+      },
+    ]);
+    c.decode_headers(true);
+    take(&log);
+    assert_eq!(
+      c.on_scheduled(1, 7),
+      vec![ChainOutput::ResponseHeaders { end_stream: true }]
+    );
+    assert_eq!(take(&log), vec!["b:scheduled(7)", "a:resp_headers(true)"]);
+    c.complete();
+    c.state_mut()
+      .send_response(0, ResponseFrame::Data(b"x".to_vec(), true));
+    assert!(c.state().sent_response.is_empty());
   }
 
   #[test]

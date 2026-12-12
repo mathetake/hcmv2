@@ -1410,7 +1410,7 @@ const ACCESS_LOG_FORMAT: &str =
    %DYNAMIC_METADATA(recorder:l:2)% %DYNAMIC_METADATA(recorder:l):4% %DYNAMIC_METADATA(recorder)% \
    %DYNAMIC_METADATA(envoy.lb)% fs=%FILTER_STATE(recorder.fs:PLAIN)% \
    %FILTER_STATE(recorder.fs):4% %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% \
-   %FILTER_STATE(recorder.obj)%\n";
+   %FILTER_STATE(recorder.obj)% cf=%CUSTOM_FLAGS%\n";
 
 fn hcm_yaml(
   indent: usize,

@@ -259,6 +259,8 @@ enum Upstream {
   Connecting {
     id: UpstreamId,
     buffered: Vec<u8>,
+    /// When the connection was asked for.
+    asked: u64,
   },
   Ready {
     id: UpstreamId,
@@ -328,6 +330,8 @@ pub struct Connection {
   /// The current stream started with its first byte, before its headers, as Envoy's HTTP/1 codec
   /// makes the stream on message begin; its timers run from then.
   stream_begun: bool,
+  /// When the downstream connection began, on the monotonic clock.
+  began: Option<u64>,
   /// When the stream began on the monotonic clock, when a max stream duration may need it.
   stream_began_ms: u64,
   /// When the stream began, on the wall clock in milliseconds and on the monotonic clock in
@@ -408,6 +412,7 @@ impl Connection {
       next_timer_token: 0,
       deadlines: Vec::new(),
       stream_begun: false,
+      began: None,
       stream_began_ms: 0,
       stream_start: (0, 0),
       inherited: None,
@@ -429,6 +434,7 @@ impl Connection {
 
   /// The connection is open: its idle and duration timers start.
   pub fn start(&mut self) -> Vec<Action> {
+    self.began = Some(self.shared.env.monotonic_nanos());
     let t = self.shared.settings.timeouts;
     if t.idle_ms > 0 {
       self.set_deadline(Timer::ConnectionIdle, t.idle_ms);
@@ -561,11 +567,19 @@ impl Connection {
       self.on_shadow_ready(id);
     } else if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       self.begin_try(id);
-      if let Upstream::Connecting { mut buffered, .. } =
-        std::mem::replace(&mut self.upstream, Upstream::Ready { id })
+      if let Upstream::Connecting {
+        mut buffered,
+        asked,
+        ..
+      } = std::mem::replace(&mut self.upstream, Upstream::Ready { id })
       {
+        let now = self.shared.env.monotonic_nanos();
         if let Some(s) = self.stream.as_mut() {
-          s.chain.state_mut().info.upstream_ready = true;
+          let info = &mut s.chain.state_mut().info;
+          info.upstream_ready = true;
+          // `onPoolReady` takes both from the connection.
+          info.timing.upstream_connect_start = Some(asked);
+          info.timing.upstream_connect_complete = Some(now);
         }
         self.auto_host_rewrite(&mut buffered);
         if let Some(s) = self.stream.as_mut() {
@@ -767,10 +781,13 @@ impl Connection {
               t.last_upstream_rx = Some(now);
             }
           },
-          ClientEvent::Data {
-            end_stream: true, ..
-          }
-          | ClientEvent::Trailers(_) => t.last_upstream_rx = Some(now),
+          ClientEvent::Data { end_stream, .. } => {
+            t.first_upstream_rx_body.get_or_insert(now);
+            if *end_stream {
+              t.last_upstream_rx = Some(now);
+            }
+          },
+          ClientEvent::Trailers(_) => t.last_upstream_rx = Some(now),
           _ => {},
         }
       }
@@ -981,7 +998,7 @@ impl Connection {
         info.set_flag(ResponseFlag::DownstreamConnectionTermination);
         info.set_details("downstream_remote_disconnect");
       }
-      stream.chain.complete();
+      self.complete(&mut stream);
       self.log_stream(&mut stream);
     }
     self.stop_all_timers();
@@ -1065,6 +1082,7 @@ impl Connection {
         self.upstream = Upstream::Connecting {
           id,
           buffered: bytes,
+          asked: self.shared.env.monotonic_nanos(),
         };
       },
       Upstream::Connecting { buffered, .. } => buffered.extend_from_slice(&bytes),
@@ -1123,7 +1141,7 @@ impl Connection {
       self.actions.push(Action::Close { delayed });
     }
     if let Some(mut stream) = self.stream.take() {
-      stream.chain.complete();
+      self.complete(&mut stream);
       self.log_stream(&mut stream);
     }
     self.stop_all_timers();
@@ -1205,6 +1223,7 @@ impl Connection {
     };
     let mut timing = crate::format::Timing {
       start: start_ns,
+      downstream_connection_begin: self.began,
       ..Default::default()
     };
     if request_headers.is_some() {
@@ -2322,7 +2341,7 @@ impl Connection {
     let Some(mut old) = self.stream.take() else {
       return;
     };
-    old.chain.complete();
+    self.complete(&mut old);
     let state = old.chain.state_mut();
     state.info.set_details("internal_redirect");
     state.info.response_code = status_code(&response);
@@ -2520,7 +2539,7 @@ impl Connection {
     let Some(mut stream) = self.stream.take() else {
       return;
     };
-    stream.chain.complete();
+    self.complete(&mut stream);
     self.log_stream(&mut stream);
     let reusable = stream.request_sent && stream.upstream_response_done && self.client.reusable();
     let id = stream.id;
@@ -2532,6 +2551,13 @@ impl Connection {
     if self.closing || self.last_stream || self.codec.is_closed() {
       self.close_with(self.closing || self.dispatching);
     }
+  }
+
+  /// `completeRequest`, then the filters' `onStreamComplete`.
+  fn complete(&self, stream: &mut ActiveStream) {
+    let now = self.shared.env.monotonic_nanos();
+    stream.chain.state_mut().info.timing.end.get_or_insert(now);
+    stream.chain.complete();
   }
 
   /// `ActiveStream::log(DownstreamEnd)`, when the stream is done.

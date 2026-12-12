@@ -8,6 +8,7 @@
 mod attributes;
 pub mod callbacks;
 pub mod loader;
+mod timing;
 
 use crate::filter::{
   DataStatus,

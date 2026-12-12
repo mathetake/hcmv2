@@ -41,6 +41,8 @@ pub struct StreamInfo<'a> {
   pub response_code: Option<u32>,
   pub response_code_details: Option<&'a str>,
   pub response_flags: Option<&'a ResponseFlags>,
+  /// Filters' custom flags, comma-separated.
+  pub custom_flags: &'a str,
   /// The request body bytes received from the client.
   pub bytes_received: u64,
   /// The response body bytes sent to the client.
@@ -97,11 +99,16 @@ impl StreamInfo<'_> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Timing {
   pub start: u64,
+  pub downstream_connection_begin: Option<u64>,
   pub last_downstream_header_rx: Option<u64>,
   pub last_downstream_rx: Option<u64>,
+  /// When the try's upstream connection was asked for, and when it was ready.
+  pub upstream_connect_start: Option<u64>,
+  pub upstream_connect_complete: Option<u64>,
   pub first_upstream_tx: Option<u64>,
   pub last_upstream_tx: Option<u64>,
   pub first_upstream_rx: Option<u64>,
+  pub first_upstream_rx_body: Option<u64>,
   pub last_upstream_rx: Option<u64>,
   pub first_downstream_tx: Option<u64>,
   pub last_downstream_tx: Option<u64>,
@@ -112,9 +119,12 @@ pub struct Timing {
 impl Timing {
   /// A new try has upstream timings of its own.
   pub fn reset_upstream(&mut self) {
+    self.upstream_connect_start = None;
+    self.upstream_connect_complete = None;
     self.first_upstream_tx = None;
     self.last_upstream_tx = None;
     self.first_upstream_rx = None;
+    self.first_upstream_rx_body = None;
     self.last_upstream_rx = None;
   }
 
@@ -225,6 +235,7 @@ enum Piece {
   ResponseFlags {
     long: bool,
   },
+  CustomFlags,
   UpstreamTransportFailureReason,
   AccessLogType,
   /// The dynamic metadata of a namespace, or the value at a path of keys in it.
@@ -435,7 +446,6 @@ const UNSUPPORTED: &[&str] = &[
   "ROUTE_RESOLUTION_TIME_US",
   "ROUTE_RESOLUTION_COUNT",
   "COMMON_DURATION",
-  "CUSTOM_FLAGS",
   "UPSTREAM_CONNECTION_ID",
   "UPSTREAM_CONNECTION_IDS_ATTEMPTED",
   "UPSTREAM_REMOTE_ADDRESS_ENDPOINT_ID",
@@ -628,6 +638,7 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
       })
     },
     "ROUTE_NAME" => only(Piece::RouteName),
+    "CUSTOM_FLAGS" => only(Piece::CustomFlags),
     "UPSTREAM_CLUSTER" | "UPSTREAM_CLUSTER_RAW" => only(Piece::UpstreamCluster),
     "UPSTREAM_REQUEST_ATTEMPT_COUNT" => only(Piece::AttemptCount),
     "DOWNSTREAM_REMOTE_ADDRESS" => address(Address::Remote, AddressPart::WithPort),
@@ -1079,6 +1090,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
           .collect(),
       ))
     },
+    Piece::CustomFlags => Some(Cow::Borrowed(info.custom_flags.as_bytes())),
     Piece::RouteName => info
       .route_name
       .filter(|n| !n.is_empty())
@@ -1721,6 +1733,26 @@ pub(crate) mod tests {
       Format::parse("%PROTOCOL%", false).unwrap().format(&ctx),
       b"HTTP/1.0"
     );
+    assert_eq!(
+      Format::parse("[%CUSTOM_FLAGS%]", false)
+        .unwrap()
+        .format(&ctx),
+      b"[]"
+    );
+    let flagged = Context {
+      info: StreamInfo {
+        custom_flags: "A,B",
+        ..info()
+      },
+      ..ctx
+    };
+    assert_eq!(
+      Format::parse("%CUSTOM_FLAGS%", false)
+        .unwrap()
+        .format(&flagged),
+      b"A,B"
+    );
+    assert!(Format::parse("%CUSTOM_FLAGS(X)%", false).is_err());
     assert_eq!(
       fmt("%RESPONSE_CODE_DETAILS%|%RESPONSE_CODE_DETAILS(ALLOW_WHITESPACES)%"),
       "upstream_reset_before_response|upstream reset before response"

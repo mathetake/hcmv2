@@ -7,7 +7,10 @@
 //! does the same but also stops the response headers until the body is in. With
 //! `x-buffer-limit` it records the stream's buffer limit and sets it to the header's value. With
 //! `x-async: continue` or `x-async: reply` it stops the request headers and, from another thread,
-//! schedules two events; the second continues the request or replies with a 202. See
+//! schedules two events; the second continues the request or replies with a 202. With
+//! `x-respond: [filter:]mode` the filter named, or `recorder`, answers the request itself:
+//! `headers` with a 204, `full` with headers, a body and trailers, and `echo` with a 200 and the
+//! request's body and trailers sent back as they come. See
 //! [`Recorder::metadata`] for the metadata, rerouting and upstream host headers.
 //!
 //! The compatibility tests run it in both HCMs, so the same logic is exported under both symbol
@@ -21,6 +24,36 @@ use std::io::Write;
 
 /// Returned from the program init hook.
 pub const ABI_VERSION: &[u8] = b"v0.2.0\0";
+
+/// `envoy_dynamic_module_type_timing_info_v2`: the timings, then whether each is available.
+#[repr(C)]
+pub struct Timing {
+  pub values: [i64; 19],
+  pub available: [bool; 19],
+}
+
+/// The names of `Timing`'s values, in order.
+const TIMINGS: [&str; 19] = [
+  "start_time",
+  "downstream_connection_begin",
+  "downstream_handshake_start",
+  "downstream_handshake_complete",
+  "last_downstream_header_rx_byte_received",
+  "last_downstream_rx_byte_received",
+  "upstream_connect_start",
+  "upstream_connect_complete",
+  "upstream_handshake_complete",
+  "first_upstream_tx_byte_sent",
+  "last_upstream_tx_byte_sent",
+  "first_upstream_rx_byte_received",
+  "first_upstream_rx_body_byte_received",
+  "last_upstream_rx_byte_received",
+  "first_downstream_tx_byte_sent",
+  "last_downstream_tx_byte_sent",
+  "last_downstream_ack_received",
+  "request_complete",
+  "downstream_connection_end",
+];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -69,6 +102,7 @@ const RESPONSE_TRAILERS: u32 = 3;
 const CONTINUE: u32 = 0;
 const STOP_ITERATION: u32 = 1;
 const STOP_ITERATION_AND_BUFFER: u32 = 1;
+const STOP_ITERATION_NO_BUFFER: u32 = 3;
 const RECEIVED_REQUEST_BODY: u32 = 0;
 const BUFFERED_REQUEST_BODY: u32 = 1;
 const RECEIVED_RESPONSE_BODY: u32 = 2;
@@ -131,6 +165,11 @@ pub struct Callbacks {
   pub get_attribute_string: unsafe extern "C" fn(*mut c_void, u32, *mut Buffer) -> bool,
   pub get_attribute_int: unsafe extern "C" fn(*mut c_void, u32, *mut u64) -> bool,
   pub get_attribute_bool: unsafe extern "C" fn(*mut c_void, u32, *mut bool) -> bool,
+  pub get_timing_info: unsafe extern "C" fn(*mut c_void, *mut Timing),
+  pub add_custom_flag: unsafe extern "C" fn(*mut c_void, Buffer),
+  pub send_response_headers: unsafe extern "C" fn(*mut c_void, *mut Header, usize, bool),
+  pub send_response_data: unsafe extern "C" fn(*mut c_void, Buffer, bool),
+  pub send_response_trailers: unsafe extern "C" fn(*mut c_void, *mut Header, usize),
 }
 
 const METADATA_DYNAMIC: u32 = 0;
@@ -240,6 +279,19 @@ unsafe extern "C" fn drop_filter_state_object(object: *mut c_void) {
 ///
 /// # Safety
 /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+/// Headers for the ABI, borrowing `pairs`.
+fn header_vector(pairs: &[(&[u8], &[u8])]) -> Vec<Header> {
+  pairs
+    .iter()
+    .map(|(k, v)| Header {
+      key_ptr: k.as_ptr(),
+      key_length: k.len(),
+      value_ptr: v.as_ptr(),
+      value_length: v.len(),
+    })
+    .collect()
+}
+
 unsafe fn request_header(cb: &Callbacks, envoy: *mut c_void, name: &[u8]) -> Option<Vec<u8>> {
   let mut value = Buffer::NULL;
   (cb.get_header)(
@@ -323,6 +375,10 @@ pub struct Recorder {
   body_mode: Vec<u8>,
   /// The request's `x-async` header.
   async_mode: Vec<u8>,
+  /// The request has `x-timing`.
+  timing: bool,
+  /// How this filter answers the request itself, from `x-respond`.
+  respond: Vec<u8>,
 }
 
 pub fn config_new(name: &[u8], config: &[u8]) -> *mut c_void {
@@ -364,6 +420,8 @@ pub unsafe fn filter_new(config: *mut c_void) -> *mut c_void {
     events: Vec::new(),
     body_mode: Vec::new(),
     async_mode: Vec::new(),
+    timing: false,
+    respond: Vec::new(),
   })) as *mut c_void
 }
 
@@ -431,6 +489,13 @@ impl Recorder {
       render(cb, envoy, REQUEST_HEADERS)
     ));
     self.attributes(cb, envoy, "request");
+    self.timing = request_header(cb, envoy, b"x-timing").is_some();
+    self.record_timing(cb, envoy, "request");
+    if let Some(flags) = request_header(cb, envoy, b"x-custom-flag") {
+      for flag in flags.split(|&b| b == b',') {
+        (cb.add_custom_flag)(envoy, Buffer::of(flag));
+      }
+    }
     let route_config = unsafe { (cb.get_most_specific_route_config)(envoy) };
     if !route_config.is_null() {
       let text = unsafe { &*(route_config as *const String) };
@@ -466,6 +531,9 @@ impl Recorder {
           Buffer::of(b"recorder_denied"),
         )
       };
+      return STOP_ITERATION;
+    }
+    if self.respond(cb, envoy, eos) {
       return STOP_ITERATION;
     }
     unsafe {
@@ -545,6 +613,30 @@ impl Recorder {
       _ => {},
     }
     CONTINUE
+  }
+
+  /// With `x-timing`, records which timings are available in `phase`.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  unsafe fn record_timing(&mut self, cb: &Callbacks, envoy: *mut c_void, phase: &str) {
+    if !self.timing {
+      return;
+    }
+    let mut timing = Timing {
+      values: [0; 19],
+      available: [false; 19],
+    };
+    (cb.get_timing_info)(envoy, &mut timing);
+    let available: Vec<_> = TIMINGS
+      .iter()
+      .zip(timing.available)
+      .filter(|(_, a)| *a)
+      .map(|(n, _)| *n)
+      .collect();
+    self
+      .events
+      .push(format!("timing({phase}) {}", available.join(" ")));
   }
 
   /// With `x-attributes`, records the attributes as of the `phase` headers.
@@ -681,9 +773,55 @@ impl Recorder {
     }
   }
 
+  /// Answers the request itself if `x-respond` names this filter.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  unsafe fn respond(&mut self, cb: &Callbacks, envoy: *mut c_void, eos: bool) -> bool {
+    let Some(value) = request_header(cb, envoy, b"x-respond") else {
+      return false;
+    };
+    let (target, mode) = match value.iter().position(|&b| b == b':') {
+      Some(i) => (&value[.. i], &value[i + 1 ..]),
+      None => (&b"recorder"[..], &value[..]),
+    };
+    if target != self.name.as_bytes() {
+      return false;
+    }
+    self.respond = mode.to_vec();
+    self
+      .events
+      .push(format!("respond={}", String::from_utf8_lossy(mode)));
+    let own = |status: &[u8], end_stream: bool| {
+      let mut headers = header_vector(&[(b":status", status), (b"x-own", mode)]);
+      (cb.send_response_headers)(envoy, headers.as_mut_ptr(), headers.len(), end_stream);
+    };
+    match mode {
+      b"headers" => own(b"204", true),
+      b"echo" => own(b"200", eos),
+      b"full" => {
+        own(b"200", false);
+        (cb.send_response_data)(envoy, Buffer::of(b"own body"), false);
+        let mut trailers = header_vector(&[(b"x-own-trailer", b"1")]);
+        (cb.send_response_trailers)(envoy, trailers.as_mut_ptr(), trailers.len());
+      },
+      _ => {},
+    }
+    true
+  }
+
   /// # Safety
   /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
   pub unsafe fn request_body(&mut self, cb: &Callbacks, envoy: *mut c_void, eos: bool) -> u32 {
+    if self.respond == b"echo" {
+      let chunk = body(cb, envoy, RECEIVED_REQUEST_BODY);
+      self
+        .events
+        .push(format!("request_body(eos={eos}) echo={}", shown(&chunk)));
+      let chunk = chunk.unwrap_or_default();
+      (cb.send_response_data)(envoy, Buffer::of(&chunk), eos);
+      return STOP_ITERATION_NO_BUFFER;
+    }
     if self.body_mode != b"buffer" {
       self.events.push(format!("request_body(eos={eos})"));
       return CONTINUE;
@@ -716,6 +854,11 @@ impl Recorder {
       "request_trailers {}",
       render(cb, envoy, REQUEST_TRAILERS)
     ));
+    if self.respond == b"echo" {
+      let mut trailers = header_vector(&[(b"x-own-trailer", b"echo")]);
+      (cb.send_response_trailers)(envoy, trailers.as_mut_ptr(), trailers.len());
+      return STOP_ITERATION;
+    }
     CONTINUE
   }
 
@@ -727,6 +870,7 @@ impl Recorder {
       render(cb, envoy, RESPONSE_HEADERS)
     ));
     self.attributes(cb, envoy, "response");
+    self.record_timing(cb, envoy, "response");
     unsafe {
       (cb.add_header)(
         envoy,
@@ -813,7 +957,10 @@ impl Recorder {
     }
   }
 
-  pub fn stream_complete(&mut self) {
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  pub unsafe fn stream_complete(&mut self, cb: &Callbacks, envoy: *mut c_void) {
+    self.record_timing(cb, envoy, "complete");
     self.events.push("stream_complete".to_string());
     if self.name != "recorder" {
       self.events.insert(0, format!("filter={}", self.name));
@@ -984,6 +1131,21 @@ macro_rules! export_recorder {
         fn get_attribute_int(envoy: *mut c_void, id: u32, result: *mut u64) -> bool;
         #[link_name = concat!($prefix, "callback_http_filter_get_attribute_bool")]
         fn get_attribute_bool(envoy: *mut c_void, id: u32, result: *mut bool) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_timing_info")]
+        fn get_timing_info(envoy: *mut c_void, timing: *mut $crate::Timing);
+        #[link_name = concat!($prefix, "callback_http_add_custom_flag")]
+        fn add_custom_flag(envoy: *mut c_void, flag: Buffer);
+        #[link_name = concat!($prefix, "callback_http_send_response_headers")]
+        fn send_response_headers(
+          envoy: *mut c_void,
+          headers: *mut Header,
+          headers_size: usize,
+          end_stream: bool,
+        );
+        #[link_name = concat!($prefix, "callback_http_send_response_data")]
+        fn send_response_data(envoy: *mut c_void, data: Buffer, end_stream: bool);
+        #[link_name = concat!($prefix, "callback_http_send_response_trailers")]
+        fn send_response_trailers(envoy: *mut c_void, trailers: *mut Header, trailers_size: usize);
         #[link_name = concat!($prefix, "callback_http_send_response")]
         fn send_response(
           envoy: *mut c_void,
@@ -1040,6 +1202,11 @@ macro_rules! export_recorder {
         get_attribute_string,
         get_attribute_int,
         get_attribute_bool,
+        get_timing_info,
+        add_custom_flag,
+        send_response_headers,
+        send_response_data,
+        send_response_trailers,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -1139,8 +1306,8 @@ macro_rules! export_recorder {
       }
 
       #[export_name = concat!($prefix, "on_http_filter_stream_complete")]
-      pub unsafe extern "C" fn stream_complete(_envoy: *mut c_void, filter: *mut c_void) {
-        recorder(filter).stream_complete()
+      pub unsafe extern "C" fn stream_complete(envoy: *mut c_void, filter: *mut c_void) {
+        recorder(filter).stream_complete(&CALLBACKS, envoy)
       }
 
       // Envoy's HTTP filter requires these hooks. The recorder never starts what they report on.
@@ -1217,7 +1384,12 @@ mod tests {
   const FILTER_STATE_SET: [(&[u8], &[u8]); 1] = [(b"x-filter-state", b"v")];
   const FILTER_STATE_READ: [(&[u8], &[u8]); 1] = [(b"x-filter-state-read", b"1")];
   const ATTRIBUTES: [(&[u8], &[u8]); 1] = [(b"x-attributes", b"1")];
-  const METADATA: [(&[u8], &[u8]); 6] = [
+  const TIMING: [(&[u8], &[u8]); 1] = [(b"x-timing", b"1")];
+  const RESPOND_FULL: [(&[u8], &[u8]); 1] = [(b"x-respond", b"full")];
+  const RESPOND_SECOND: [(&[u8], &[u8]); 1] = [(b"x-respond", b"second:echo")];
+  const RESPOND_ECHO: [(&[u8], &[u8]); 1] = [(b"x-respond", b"echo")];
+  const METADATA: [(&[u8], &[u8]); 7] = [
+    (b"x-custom-flag", b"A,B"),
     (b"x-metadata", b"t"),
     (b"x-lb-version", b"v2"),
     (b"x-reroute", b"1"),
@@ -1243,6 +1415,10 @@ mod tests {
       11 => &FILTER_STATE_SET,
       12 => &FILTER_STATE_READ,
       13 => &ATTRIBUTES,
+      14 => &TIMING,
+      15 => &RESPOND_FULL,
+      16 => &RESPOND_SECOND,
+      17 => &RESPOND_ECHO,
       _ => &DENY,
     }
   }
@@ -1452,6 +1628,11 @@ mod tests {
     get_attribute_string,
     get_attribute_int,
     get_attribute_bool,
+    get_timing_info,
+    add_custom_flag,
+    send_response_headers,
+    send_response_data,
+    send_response_trailers,
   };
 
   /// Each key's value and life span.
@@ -1557,6 +1738,53 @@ mod tests {
     };
     *out = value;
     true
+  }
+
+  unsafe extern "C" fn add_custom_flag(_: *mut c_void, flag: Buffer) {
+    call(format!("custom_flag {}", text(flag)));
+  }
+
+  unsafe fn pairs(headers: *mut Header, size: usize) -> String {
+    let pairs: Vec<_> = (0 .. size)
+      .map(|i| {
+        let h = &*headers.add(i);
+        let k = std::slice::from_raw_parts(h.key_ptr, h.key_length);
+        let v = std::slice::from_raw_parts(h.value_ptr, h.value_length);
+        format!(
+          "{}: {}",
+          String::from_utf8_lossy(k),
+          String::from_utf8_lossy(v)
+        )
+      })
+      .collect();
+    pairs.join(", ")
+  }
+
+  unsafe extern "C" fn send_response_headers(
+    _: *mut c_void,
+    headers: *mut Header,
+    size: usize,
+    end_stream: bool,
+  ) {
+    call(format!(
+      "response_headers [{}] {end_stream}",
+      pairs(headers, size)
+    ));
+  }
+
+  unsafe extern "C" fn send_response_data(_: *mut c_void, data: Buffer, end_stream: bool) {
+    call(format!("response_data {} {end_stream}", text(data)));
+  }
+
+  unsafe extern "C" fn send_response_trailers(_: *mut c_void, trailers: *mut Header, size: usize) {
+    call(format!("response_trailers [{}]", pairs(trailers, size)));
+  }
+
+  /// Has the start time and, for the response, the first byte sent downstream.
+  unsafe extern "C" fn get_timing_info(envoy: *mut c_void, out: *mut Timing) {
+    (*out).available = [false; 19];
+    (*out).available[0] = true;
+    (*out).available[14] = envoy as usize == 14;
   }
 
   unsafe extern "C" fn get_attribute_bool(_: *mut c_void, id: u32, out: *mut bool) -> bool {
@@ -1713,6 +1941,8 @@ mod tests {
     assert_eq!(
       CALLS.with(|c| c.borrow().clone()),
       [
+        "custom_flag A",
+        "custom_flag B",
         "set recorder:tag=t",
         "set recorder:n=1.5",
         "set recorder:b=true",
@@ -1762,6 +1992,88 @@ mod tests {
   }
 
   #[test]
+  fn records_the_timings_available_in_each_hook() {
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(14), true), CONTINUE);
+      assert_eq!(r.response_headers(&CB, host(14), true), CONTINUE);
+      r.stream_complete(&CB, host(14));
+    }
+    let recorded: Vec<_> = r
+      .events
+      .iter()
+      .filter(|e| e.starts_with("timing"))
+      .cloned()
+      .collect();
+    let all = "start_time first_downstream_tx_byte_sent";
+    assert_eq!(
+      recorded,
+      [
+        format!("timing(request) {all}"),
+        format!("timing(response) {all}"),
+        format!("timing(complete) {all}"),
+      ]
+    );
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      r.request_headers(&CB, host(0), true);
+      r.stream_complete(&CB, host(0));
+    }
+    assert!(!r.events.iter().any(|e| e.starts_with("timing")));
+  }
+
+  fn take_calls() -> Vec<String> {
+    CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
+  }
+
+  #[test]
+  fn answers_the_request_itself_when_x_respond_names_it() {
+    take_calls();
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(15), true), STOP_ITERATION);
+    }
+    assert_eq!(
+      take_calls(),
+      [
+        "response_headers [:status: 200, x-own: full] false",
+        "response_data own body false",
+        "response_trailers [x-own-trailer: 1]",
+      ]
+    );
+    assert!(r.events.contains(&"respond=full".to_string()));
+
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(16), false), CONTINUE);
+      assert_eq!(r.request_body(&CB, host(16), true), CONTINUE);
+    }
+    assert!(take_calls().is_empty());
+
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    set_bodies([Some(b"chunk"), None, None, None]);
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(17), false), STOP_ITERATION);
+      assert_eq!(
+        r.request_body(&CB, host(17), false),
+        STOP_ITERATION_NO_BUFFER
+      );
+      assert_eq!(r.request_trailers(&CB, host(17)), STOP_ITERATION);
+    }
+    assert_eq!(
+      take_calls(),
+      [
+        "response_headers [:status: 200, x-own: echo] false",
+        "response_data chunk false",
+        "response_trailers [x-own-trailer: echo]",
+      ]
+    );
+    assert!(r
+      .events
+      .contains(&"request_body(eos=false) echo=chunk".to_string()));
+  }
+
+  #[test]
   fn records_the_attributes_with_volatile_ones_masked() {
     let mut r = recorder_writing_to(std::path::Path::new(""));
     unsafe {
@@ -1800,6 +2112,8 @@ mod tests {
       events: Vec::new(),
       body_mode: Vec::new(),
       async_mode: Vec::new(),
+      timing: false,
+      respond: Vec::new(),
     }
   }
 
@@ -1922,7 +2236,7 @@ mod tests {
     assert_eq!(unsafe { r.request_body(&CB, envoy, true) }, CONTINUE);
     assert_eq!(unsafe { r.response_headers(&CB, envoy, true) }, CONTINUE);
     assert_eq!(r.local_reply(503, b"d", false), CONTINUE);
-    r.stream_complete();
+    unsafe { r.stream_complete(&CB, host(0)) };
     let line = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     let events: Vec<String> = serde_json::from_str(line.trim_end()).unwrap();
@@ -1960,13 +2274,13 @@ mod tests {
       ["request_headers(eos=true) [:path: /, x-deny: 1, x-request-id: *]"]
     );
     // No trace path: nothing is written.
-    r.stream_complete();
+    unsafe { r.stream_complete(&CB, host(0)) };
   }
 
   #[test]
   fn unwritable_trace_path_is_not_fatal() {
     let mut r = recorder_writing_to(std::path::Path::new("/nonexistent-dir/trace"));
-    r.stream_complete();
+    unsafe { r.stream_complete(&CB, host(0)) };
     assert_eq!(r.events, ["stream_complete"]);
   }
 
@@ -1992,7 +2306,7 @@ mod tests {
       r.request_headers(&CB, host(0), true);
       ROUTE_CONFIG.with(|c| *c.borrow_mut() = std::ptr::null());
       r.request_headers(&CB, host(0), true);
-      r.stream_complete();
+      r.stream_complete(&CB, host(0));
       per_route_config_destroy(config);
     }
     assert_eq!(

@@ -40,6 +40,8 @@ pub struct Info {
   pub cluster_not_found: bool,
   pub response_code: Option<u32>,
   pub response_code_details: Option<String>,
+  /// Filters' custom flags, comma-separated.
+  pub custom_flags: String,
   pub response_flags: ResponseFlags,
   pub bytes_received: u64,
   pub bytes_sent: u64,
@@ -89,6 +91,7 @@ impl Info {
       attempt_count: self.attempt_count,
       response_code: self.response_code,
       response_code_details: self.response_code_details.as_deref(),
+      custom_flags: &self.custom_flags,
       response_flags: Some(&self.response_flags),
       bytes_received: self.bytes_received,
       bytes_sent: self.bytes_sent,
@@ -123,6 +126,14 @@ impl Info {
 
   pub fn set_details(&mut self, details: &str) {
     self.response_code_details = Some(details.to_string());
+  }
+
+  /// `addCustomFlag`.
+  pub fn add_custom_flag(&mut self, flag: &str) {
+    if !self.custom_flags.is_empty() {
+      self.custom_flags.push(',');
+    }
+    self.custom_flags.push_str(flag);
   }
 }
 
@@ -175,6 +186,15 @@ pub struct LocalReplyRequest {
   pub grpc_status: Option<u32>,
 }
 
+/// A part of a response that a filter sends itself, as `encodeHeaders`, `encodeData` and
+/// `encodeTrailers` of its decoder callbacks do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResponseFrame {
+  Headers(HeaderMap, bool),
+  Data(Vec<u8>, bool),
+  Trailers(HeaderMap),
+}
+
 /// The stream's route, picked when the request headers arrive and again after a filter clears
 /// the route cache.
 #[derive(Default)]
@@ -220,6 +240,9 @@ pub struct StreamState {
   pub can_buffer: bool,
   /// Set by a filter's `send_response`; the chain acts on it once the hook returns.
   pub local_reply: Option<LocalReplyRequest>,
+  /// The response frames filters sent, by filter index; the chain sends them once the hook
+  /// returns.
+  pub sent_response: Vec<(usize, ResponseFrame)>,
   /// `continue_decoding`/`continue_encoding` requests, by filter index.
   pub continue_requests: Vec<(Direction, usize)>,
   pub in_local_reply_hook: bool,
@@ -317,6 +340,12 @@ impl StreamState {
   pub fn request_local_reply(&mut self, reply: LocalReplyRequest) {
     if self.stream_control_allowed() && self.local_reply.is_none() {
       self.local_reply = Some(reply);
+    }
+  }
+
+  pub fn send_response(&mut self, filter_index: usize, frame: ResponseFrame) {
+    if self.stream_control_allowed() {
+      self.sent_response.push((filter_index, frame));
     }
   }
 

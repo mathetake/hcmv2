@@ -580,6 +580,82 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       ],
     ),
     (
+      "timing",
+      vec![
+        req("/", &format!("{host}x-timing: 1\r\n")),
+        Step::new(
+          b"POST /two-chunks HTTP/1.1\r\nHost: example.com\r\nx-timing: 1\r\nContent-Length: \
+            3\r\n\r\nabc",
+        ),
+        req("/r/policy/fail-first", &format!("{retries}x-timing: 1\r\n")),
+      ],
+    ),
+    (
+      "timing_of_local_replies",
+      vec![
+        req("/", &format!("{host}x-timing: 1\r\nx-deny: 1\r\n")),
+        req("/direct", &format!("{host}x-timing: 1\r\n")),
+        req("/missing-cluster", &format!("{host}x-timing: 1\r\n")),
+        req("/dead", &format!("{host}x-timing: 1\r\n")),
+      ],
+    ),
+    (
+      "own_responses",
+      vec![
+        req("/", &format!("{host}x-respond: headers\r\n")),
+        req("/", &format!("{host}x-respond: full\r\n")),
+        req("/", &format!("{host}x-respond: full\r\nTE: trailers\r\n")),
+        req("/", &format!("{host}x-respond: echo\r\n")),
+        req(
+          "/second",
+          "Host: perfilter.example.com\r\nx-respond: second:full\r\n",
+        ),
+        req(
+          "/second",
+          "Host: perfilter.example.com\r\nx-respond: second:headers\r\n",
+        ),
+        Step::new(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nx-respond: headers\r\n\r\n"),
+      ],
+    ),
+    (
+      "own_response_echo",
+      vec![Step::new(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nx-respond: echo\r\ncontent-length: \
+            4\r\n\r\nbody",
+      )],
+    ),
+    (
+      "own_response_echo_of_a_chunked_body_with_trailers",
+      vec![
+        Step::new(
+          b"POST /second HTTP/1.1\r\nHost: perfilter.example.com\r\nx-respond: second:echo\r\n\
+            transfer-encoding: chunked\r\n\r\n3\r\nabc\r\n",
+        )
+        .responses(0)
+        .wait(Duration::from_millis(200)),
+        Step::new(b"2\r\nde\r\n0\r\nx-t: 1\r\n\r\n"),
+      ],
+    ),
+    (
+      "own_response_before_the_request_ends",
+      vec![Step::new(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nx-respond: full\r\ncontent-length: \
+          10\r\n\r\nab",
+      )],
+    ),
+    (
+      "custom_flags",
+      vec![
+        req("/", &format!("{host}x-custom-flag: A,B\r\n")),
+        req("/", &format!("{host}x-custom-flag: C\r\nx-deny: 1\r\n")),
+        req(
+          "/r/policy/fail-first",
+          &format!("{retries}x-custom-flag: D\r\n"),
+        ),
+        req("/", host),
+      ],
+    ),
+    (
       "attributes_of_rejected_requests",
       vec![req("/a#f", &format!("{host}x-attributes: 1\r\n"))],
     ),
