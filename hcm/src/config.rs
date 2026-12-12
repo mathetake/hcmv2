@@ -43,6 +43,7 @@ use envoy_types::pb::envoy::extensions::filters::network::http_connection_manage
   },
   http_filter::ConfigType,
   HttpConnectionManager,
+  HttpFilter as HttpFilterProto,
   LocalReplyConfig,
 };
 use prost::Message;
@@ -73,6 +74,9 @@ pub struct Config {
   pub timeouts: TimeoutSettings,
   /// `upgrade_configs`.
   pub upgrades: Vec<UpgradeConfig>,
+  /// The filters before the router that upgrade configs have for their types instead of
+  /// `http_filters`.
+  pub upgrade_filters: Vec<(String, Vec<HttpFilter>)>,
   /// Checked by [`crate::local_reply::LocalReplyConfig::new`].
   pub local_reply_config: Option<LocalReplyConfig>,
   /// Checked by [`crate::access_log::parse`].
@@ -219,8 +223,13 @@ impl Config {
       None => return Err("route_config is required".to_string()),
       Some(_) => return Err("this route specifier is not supported yet".to_string()),
     };
-    let (http_filters, router) = http_filters(&hcm)?;
-    let upgrades = upgrades(&hcm)?;
+    let (http_filters, router) = http_filters(&hcm.http_filters)?;
+    let (upgrades, upgrade_chains) = upgrades(&hcm)?;
+    let upgrade_routers = upgrade_chains.iter().any(|(_, _, r)| *r != router);
+    let upgrade_filters = upgrade_chains
+      .into_iter()
+      .map(|(t, filters, _)| (t, filters))
+      .collect();
     let common = hcm.common_http_protocol_options.unwrap_or_default();
     let headers = header_settings(&hcm, &route_config)?;
     if let Some(c) = &hcm.local_reply_config {
@@ -283,6 +292,7 @@ impl Config {
       ),
       timeouts: TimeoutSettings::new(&hcm),
       upgrades,
+      upgrade_filters,
       local_reply_config: hcm.local_reply_config.clone(),
       access_log: hcm.access_log.clone(),
       http1: http1_settings(&hcm),
@@ -291,13 +301,20 @@ impl Config {
         .into_iter()
         .chain(unsupported_fields(hcm))
         .chain(unsupported_router_fields(router))
+        .chain(upgrade_routers.then_some("upgrade_configs.filters (router)"))
         .collect(),
     })
   }
 }
 
-fn upgrades(hcm: &HttpConnectionManager) -> Result<Vec<UpgradeConfig>, String> {
+/// An upgrade config's own filters and router.
+type UpgradeChain = (String, Vec<HttpFilter>, Router);
+
+fn upgrades(
+  hcm: &HttpConnectionManager,
+) -> Result<(Vec<UpgradeConfig>, Vec<UpgradeChain>), String> {
   let mut upgrades: Vec<UpgradeConfig> = Vec::new();
+  let mut chains = Vec::new();
   for u in &hcm.upgrade_configs {
     let name = &u.upgrade_type;
     if upgrades
@@ -309,14 +326,16 @@ fn upgrades(hcm: &HttpConnectionManager) -> Result<Vec<UpgradeConfig>, String> {
       ));
     }
     if !u.filters.is_empty() {
-      return Err("upgrade_configs filters are not supported yet".to_string());
+      let (filters, router) =
+        http_filters(&u.filters).map_err(|e| format!("upgrade_configs '{name}': {e}"))?;
+      chains.push((name.clone(), filters, router));
     }
     upgrades.push(UpgradeConfig {
       upgrade_type: name.clone(),
       enabled: u.enabled.as_ref().is_none_or(|v| v.value),
     });
   }
-  Ok(upgrades)
+  Ok((upgrades, chains))
 }
 
 fn path_settings(hcm: &HttpConnectionManager) -> Result<PathSettings, String> {
@@ -602,18 +621,18 @@ fn ip_detection(
 
 /// The filters before the router, and the router's own configuration. As in Envoy, an empty list
 /// means the router alone, and the router must come last.
-fn http_filters(hcm: &HttpConnectionManager) -> Result<(Vec<HttpFilter>, Router), String> {
+fn http_filters(list: &[HttpFilterProto]) -> Result<(Vec<HttpFilter>, Router), String> {
   let mut filters = Vec::new();
   let mut router = Router::default();
-  let mut saw_router = hcm.http_filters.is_empty();
-  for (i, f) in hcm.http_filters.iter().enumerate() {
+  let mut saw_router = list.is_empty();
+  for (i, f) in list.iter().enumerate() {
     if saw_router {
       return Err(format!(
         "HTTP filter '{}' follows the router, which must be the last filter",
         f.name
       ));
     }
-    if f.disabled && i + 1 == hcm.http_filters.len() {
+    if f.disabled && i + 1 == list.len() {
       return Err(format!(
         "Error: the last (terminal) filter ({}) in the chain cannot be disabled by default.",
         f.name
@@ -1396,14 +1415,42 @@ mod tests {
       "Error: multiple upgrade configs with the same name: 'websocket'"
     );
 
-    hcm.upgrade_configs = vec![with(|u: &mut UpgradeConfigProto| {
-      u.upgrade_type = "websocket".to_string();
-      u.filters = vec![router()];
-    })];
+    let chained = |filters| {
+      vec![with(|u: &mut UpgradeConfigProto| {
+        u.upgrade_type = "websocket".to_string();
+        u.filters = filters;
+      })]
+    };
+    hcm.upgrade_configs = chained(vec![filter("ws", "type.googleapis.com/a.A"), router()]);
+    let c = parse(&hcm).unwrap();
+    assert_eq!(c.upgrade_filters.len(), 1);
+    assert_eq!(c.upgrade_filters[0].0, "websocket");
+    assert_eq!(
+      c.upgrade_filters[0]
+        .1
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect::<Vec<_>>(),
+      ["ws"]
+    );
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    hcm.upgrade_configs = chained(vec![router_with(with(|r: &mut Router| {
+      r.suppress_envoy_headers = true
+    }))]);
+    assert_eq!(
+      parse(&hcm).unwrap().unsupported,
+      ["upgrade_configs.filters (router)"],
+      "an upgrade's router is the connection manager's own"
+    );
+    hcm.upgrade_configs = chained(vec![filter("ws", "type.googleapis.com/a.A")]);
     assert_eq!(
       parse(&hcm).unwrap_err(),
-      "upgrade_configs filters are not supported yet"
+      "upgrade_configs 'websocket': the last HTTP filter must be the router"
     );
+    hcm.upgrade_configs = chained(vec![router(), filter("ws", "type.googleapis.com/a.A")]);
+    assert!(parse(&hcm)
+      .unwrap_err()
+      .starts_with("upgrade_configs 'websocket': HTTP filter 'ws' follows the router"));
 
     hcm.upgrade_configs = vec![upgrade("websocket", None), upgrade("CONNECT", None)];
     let c = parse(&hcm).unwrap();

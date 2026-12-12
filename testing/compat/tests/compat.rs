@@ -2837,6 +2837,22 @@ fn ip_detection_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   ]
 }
 
+/// An upgrade type with a filter of its own, which names itself in its traces.
+const UPGRADE_FILTERS: &str = r#"- upgrade_type: chained
+  filters:
+  - name: upgrade
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+      dynamic_module_config: {name: RECORDER_MODULE}
+      filter_name: upgrade
+      filter_config:
+        "@type": type.googleapis.com/google.protobuf.StringValue
+        value: TRACE_PATH
+  - name: envoy.filters.http.router
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+      strict_check_headers: [x-envoy-retry-on, x-envoy-max-retries]"#;
+
 fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let common = |common| Additions {
     common,
@@ -2849,6 +2865,26 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ..Additions::default()
       },
       connect_cases(),
+    ),
+    (
+      Additions {
+        upgrades: UPGRADE_FILTERS,
+        ..Additions::default()
+      },
+      vec![
+        (
+          "upgrade_with_its_own_filters",
+          vec![upgrade("/ws", "chained", "", ""), raw("ping")],
+        ),
+        (
+          "upgrade_without_its_own_filters",
+          vec![websocket("/ws", ""), raw("ping")],
+        ),
+        (
+          "no_upgrade_beside_upgrade_filters",
+          vec![Step::new(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")],
+        ),
+      ],
     ),
     (
       common(", max_requests_per_connection: 2, headers_with_underscores_action: DROP_HEADER"),

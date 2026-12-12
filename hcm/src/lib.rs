@@ -134,21 +134,12 @@ impl HcmConfig {
         config.ignored_route_fields.join(", ")
       );
     }
-    let mut filters = Vec::new();
-    for f in &config.http_filters {
-      match filters::new_factory(f)? {
-        Some(factory) => filters.push(ConfiguredFilter {
-          name: f.name.as_str().into(),
-          disabled: f.disabled,
-          factory,
-        }),
-        None => envoy_log_warn!(
-          "hcm_v2 skips optional HTTP filter '{}' of unknown type '{}'",
-          f.name,
-          f.type_url
-        ),
-      }
-    }
+    let filters = configured_filters(&config.http_filters)?;
+    let upgrade_filters = config
+      .upgrade_filters
+      .iter()
+      .map(|(t, list)| Ok((t.clone(), configured_filters(list)?)))
+      .collect::<Result<_, String>>()?;
     Ok(Self {
       shared: Arc::new(Shared {
         settings: Settings {
@@ -188,6 +179,7 @@ impl HcmConfig {
             .map_err(|e| format!("route_config: {e}"))?,
         ),
         filters,
+        upgrade_filters,
         env: Box::new(SystemEnvironment),
       }),
       delayed_close_timeout: config.delayed_close_timeout,
@@ -195,6 +187,26 @@ impl HcmConfig {
       runtime_wake: None,
     })
   }
+}
+
+/// The factories of `list`, without the optional filters of unknown types.
+fn configured_filters(list: &[config::HttpFilter]) -> Result<Vec<ConfiguredFilter>, String> {
+  let mut filters = Vec::new();
+  for f in list {
+    match filters::new_factory(f)? {
+      Some(factory) => filters.push(ConfiguredFilter {
+        name: f.name.as_str().into(),
+        disabled: f.disabled,
+        factory,
+      }),
+      None => envoy_log_warn!(
+        "hcm_v2 skips optional HTTP filter '{}' of unknown type '{}'",
+        f.name,
+        f.type_url
+      ),
+    }
+  }
+  Ok(filters)
 }
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {

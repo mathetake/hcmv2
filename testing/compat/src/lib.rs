@@ -833,7 +833,8 @@ pub struct Additions<'a> {
   pub hcm: &'a str,
   /// The values of a static runtime layer, as a YAML flow mapping.
   pub runtime: &'a str,
-  /// More `upgrade_configs` entries, each a YAML block sequence item.
+  /// More `upgrade_configs` entries, each a YAML block sequence item. `RECORDER_MODULE` and
+  /// `TRACE_PATH` in them are the listener's recorder module and trace file.
   pub upgrades: &'a str,
 }
 
@@ -1882,6 +1883,9 @@ fn hcm_yaml(
     upgrades,
     ..
   } = additions;
+  let upgrades = upgrades
+    .replace("RECORDER_MODULE", recorder)
+    .replace("TRACE_PATH", &format!("{trace:?}"));
   let access_log_format = ACCESS_LOG_FORMAT;
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager

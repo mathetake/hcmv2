@@ -154,6 +154,8 @@ pub struct Shared {
   pub settings: Settings,
   pub routes: Arc<RouteTable>,
   pub filters: Vec<ConfiguredFilter>,
+  /// The filters that upgrade configs have for their types instead of `filters`.
+  pub upgrade_filters: Vec<(String, Vec<ConfiguredFilter>)>,
   pub env: Box<dyn Environment>,
 }
 
@@ -1417,8 +1419,7 @@ impl Connection {
       .as_ref()
       .is_some_and(router::is_grpc_request);
     let (names, filters) = self
-      .shared
-      .filters
+      .chain_filters(&mut state)
       .iter()
       .filter(|f| !state.filter_disabled(&f.name).unwrap_or(f.disabled))
       .map(|f| (f.name.clone(), f.factory.create()))
@@ -1455,6 +1456,34 @@ impl Connection {
       tunnel_half_closed: false,
       informational: false,
     }
+  }
+
+  /// `createUpgradeFilterChain`: an upgrade that its route or the connection manager allows gets
+  /// the filters of its upgrade config, if it has any.
+  fn chain_filters(&self, state: &mut StreamState) -> &[ConfiguredFilter] {
+    let upgrade_type = state.request_headers.as_ref().and_then(|h| {
+      if upgrade::is_upgrade(h) {
+        h.get(b"upgrade").map(<[u8]>::to_vec)
+      } else {
+        upgrade::is_connect(h).then(|| b"CONNECT".to_vec())
+      }
+    });
+    let Some(upgrade_type) = upgrade_type.filter(|_| !self.shared.upgrade_filters.is_empty())
+    else {
+      return &self.shared.filters;
+    };
+    let route = state
+      .route()
+      .and_then(|s| self.shared.routes.upgrade_enabled(s, &upgrade_type));
+    if !upgrade::accepted(&upgrade_type, route, &self.shared.settings.upgrades) {
+      return &self.shared.filters;
+    }
+    self
+      .shared
+      .upgrade_filters
+      .iter()
+      .find(|(t, _)| t.as_bytes().eq_ignore_ascii_case(&upgrade_type))
+      .map_or(&self.shared.filters, |(_, filters)| filters)
   }
 
   fn start_stream(&mut self, id: StreamId, headers: HeaderMap, end_stream: bool) {
@@ -3973,6 +4002,7 @@ mod tests {
           }),
         })
         .collect(),
+      upgrade_filters: Vec::new(),
       env: Box::new(FixedEnvironment {
         millis: AtomicU64::new(100),
         mono: mono.clone(),
@@ -7770,6 +7800,7 @@ mod tests {
         settings: test_settings(),
         routes: Arc::new(RouteTable::with_filter_configs(&rc, &new_config).unwrap()),
         filters: vec![filter("a", false), filter("b", true)],
+        upgrade_filters: Vec::new(),
         env: Box::new(FixedEnvironment {
           millis: AtomicU64::new(100),
           mono: Arc::new(AtomicU64::new(0)),
@@ -7855,6 +7886,58 @@ mod tests {
       routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
     ) -> (Connection, Arc<Mutex<Vec<String>>>) {
       connection_with_settings(Behavior::Pass, routes, websocket_enabled())
+    }
+
+    /// A connection whose `WebSocket` upgrade config has its own filter, which annotates.
+    fn chained(
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+      settings: Settings,
+    ) -> Connection {
+      let log = Arc::new(Mutex::new(Vec::new()));
+      let filter = |name: &str, behavior| ConfiguredFilter {
+        name: name.into(),
+        disabled: false,
+        factory: Box::new(TestFactory {
+          behavior,
+          log: log.clone(),
+        }),
+      };
+      Connection::new(Arc::new(Shared {
+        settings,
+        routes: Arc::new(RouteTable::new(&routes).unwrap()),
+        filters: vec![filter("main", Behavior::Pass)],
+        upgrade_filters: vec![("WebSocket".into(), vec![filter("ws", Behavior::Annotate)])],
+        env: Box::new(FixedEnvironment {
+          millis: AtomicU64::new(100),
+          mono: Arc::new(AtomicU64::new(0)),
+        }),
+      }))
+    }
+
+    #[test]
+    fn an_upgrade_config_s_filters_serve_the_upgrades_it_allows() {
+      let mut c = chained(route_to("backend"), websocket_enabled());
+      assert!(
+        send(&mut c, WS, 1)[0].contains("x-filter: 1"),
+        "the upgrade's own filter"
+      );
+      let mut c = chained(route_to("backend"), websocket_enabled());
+      assert!(!send(&mut c, GET, 1)[0].contains("x-filter"));
+
+      let mut c = chained(route_upgrades(&[("websocket", true)]), test_settings());
+      assert!(
+        send(&mut c, WS, 1)[0].contains("x-filter: 1"),
+        "allowed by its route"
+      );
+      let mut c = chained(route_upgrades(&[("websocket", false)]), websocket_enabled());
+      let a = text(&c.on_downstream_data(WS, false));
+      assert!(
+        a[0].starts_with("DOWN:HTTP/1.1 403 Forbidden") && !a[0].contains("x-filter"),
+        "a rejected upgrade gets the main filters: {a:?}"
+      );
+      let mut c = chained(route_to("backend"), test_settings());
+      let a = text(&c.on_downstream_data(WS, false));
+      assert!(a[0].starts_with("DOWN:HTTP/1.1 403 Forbidden"), "{a:?}");
     }
 
     fn route_upgrades(
