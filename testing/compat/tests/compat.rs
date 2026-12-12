@@ -2562,6 +2562,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(local_reply_cases())
     .chain(ip_detection_cases())
     .chain(runtime_setting_cases())
+    .chain(mtls_cases())
   {
     // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
     // prefixes.
@@ -2852,6 +2853,54 @@ const UPGRADE_FILTERS: &str = r#"- upgrade_type: chained
     typed_config:
       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
       strict_check_headers: [x-envoy-retry-on, x-envoy-max-retries]"#;
+
+/// Requests over mutual TLS, which `x-forwarded-client-cert` can describe.
+fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let mtls = |hcm| Additions {
+    mtls: true,
+    hcm,
+    ..Additions::default()
+  };
+  let with_xfcc = |xfcc: &str| {
+    req(
+      "/",
+      &format!("Host: example.com\r\nx-forwarded-client-cert: {xfcc}\r\n"),
+    )
+  };
+  vec![
+    (
+      mtls(
+        "forward_client_cert_details: SANITIZE_SET\nset_current_client_cert_details: {subject: \
+         true, cert: true, chain: true, dns: true, uri: true, issuer: true}",
+      ),
+      vec![
+        ("mtls_sanitize_set", vec![with_xfcc("By=spoofed")]),
+        (
+          "mtls_tls_context_match",
+          vec![req("/", "Host: tls.example.com\r\n")],
+        ),
+      ],
+    ),
+    (
+      mtls(
+        "forward_client_cert_details: APPEND_FORWARD\nset_current_client_cert_details: {uri: \
+         true, dns: true, format: JSON}",
+      ),
+      vec![
+        ("mtls_append_forward_json", vec![get("/")]),
+        ("mtls_append_forward_to_text", vec![with_xfcc("By=spoofed")]),
+        (
+          "mtls_append_forward_to_json",
+          vec![with_xfcc(r#"[{"hash":"x"}]"#)],
+        ),
+      ],
+    ),
+    (
+      mtls("forward_client_cert_details: FORWARD_ONLY"),
+      vec![("mtls_forward_only", vec![with_xfcc("By=spoofed")])],
+    ),
+  ]
+}
 
 fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let common = |common| Additions {

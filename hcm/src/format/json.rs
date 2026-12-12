@@ -180,7 +180,7 @@ pub(super) fn value_json(v: &Value, out: &mut Vec<u8>) {
   }
 }
 
-fn quote(s: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn quote(s: &[u8], out: &mut Vec<u8>) {
   out.push(b'"');
   sanitize(s, out);
   out.push(b'"');

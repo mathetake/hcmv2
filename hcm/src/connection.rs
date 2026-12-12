@@ -550,6 +550,10 @@ impl Connection {
     self.downstream = downstream;
   }
 
+  pub fn downstream(&self) -> &DownstreamConnection {
+    &self.downstream
+  }
+
   pub fn is_closed(&self) -> bool {
     self.closed
   }

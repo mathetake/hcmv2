@@ -217,6 +217,12 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       upstreams: Vec::new(),
       waker: None,
       timers: Vec::new(),
+      handshake_read: false,
+      describes_client_certs: matches!(
+        self.shared.settings.headers.forward_client_cert,
+        request_headers::ForwardClientCert::AppendForward
+          | request_headers::ForwardClientCert::SanitizeSet
+      ),
     })
   }
 
@@ -241,6 +247,29 @@ struct HcmFilter {
   waker: Option<Arc<dyn Wake>>,
   /// The connection's timer tokens and their handles in the timer service.
   timers: Vec<(u64, u64)>,
+  /// Whether `x-forwarded-client-cert` describes the client certificate.
+  describes_client_certs: bool,
+  /// Whether the connection's TLS handshake, done by its first data, was read.
+  handshake_read: bool,
+}
+
+impl HcmFilter {
+  /// Reads what the TLS handshake settles, which Envoy has not done on a new connection.
+  fn read_handshake<ENF: EnvoyNetworkFilter>(&mut self, envoy: &ENF) {
+    let mut downstream = self.connection.downstream().clone();
+    downstream.requested_server_name = envoy
+      .get_requested_server_name()
+      .map(|s| String::from_utf8_lossy(s.as_slice()).into_owned())
+      .unwrap_or_default();
+    downstream.peer_certificate_presented = downstream.ssl
+      && envoy
+        .get_attribute_bool(abi::envoy_dynamic_module_type_attribute_id::ConnectionMtls)
+        .unwrap_or(false);
+    downstream.certificates = (downstream.peer_certificate_presented
+      && self.describes_client_certs)
+      .then(|| Arc::new(certificates(envoy)));
+    self.connection.set_downstream(downstream);
+  }
 }
 
 struct SchedulerWaker<S>(S);
@@ -423,6 +452,31 @@ fn failure(reason: FailureReason) -> UpstreamFailure {
   }
 }
 
+fn certificates<ENF: EnvoyNetworkFilter>(envoy: &ENF) -> request_headers::Certificates {
+  let text = |b: Option<EnvoyBuffer>| {
+    b.map(|b| String::from_utf8_lossy(b.as_slice()).into_owned())
+      .unwrap_or_default()
+  };
+  let texts = |list: Vec<EnvoyBuffer>| {
+    list
+      .iter()
+      .map(|b| String::from_utf8_lossy(b.as_slice()).into_owned())
+      .collect()
+  };
+  request_headers::Certificates {
+    local_uri_sans: texts(envoy.get_ssl_local_uri_sans()),
+    peer_digest: text(envoy.get_attribute_string(
+      abi::envoy_dynamic_module_type_attribute_id::ConnectionSha256PeerCertificateDigest,
+    )),
+    peer_subject: text(envoy.get_ssl_subject()),
+    peer_issuer: text(envoy.get_ssl_issuer()),
+    peer_uri_sans: texts(envoy.get_ssl_uri_sans()),
+    peer_dns_sans: texts(envoy.get_ssl_dns_sans()),
+    peer_certificate: text(envoy.get_ssl_peer_certificate()),
+    peer_chain: texts(envoy.get_ssl_peer_certificate_chain()),
+  }
+}
+
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   fn on_new_connection(&mut self, envoy: &mut ENF) -> DataStatus {
     envoy.set_delayed_close_timeout(self.delayed_close_timeout);
@@ -436,20 +490,13 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     let direct_remote = envoy
       .get_direct_remote_address()
       .and_then(|(ip, port)| address((String::from_utf8_lossy(ip.as_slice()).into_owned(), port)));
-    let requested_server_name = envoy
-      .get_requested_server_name()
-      .map(|s| String::from_utf8_lossy(s.as_slice()).into_owned())
-      .unwrap_or_default();
     self.connection.set_downstream(DownstreamConnection {
       remote: address(envoy.get_remote_address()),
       direct_remote,
       local: address(envoy.get_local_address()),
       ssl: envoy.is_ssl(),
-      peer_certificate_presented: envoy
-        .get_attribute_bool(abi::envoy_dynamic_module_type_attribute_id::ConnectionMtls)
-        .unwrap_or(false),
       id: envoy.get_connection_id(),
-      requested_server_name,
+      ..Default::default()
     });
     let actions = scoped(envoy, || self.connection.start());
     self.run(envoy, actions);
@@ -457,6 +504,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   }
 
   fn on_read(&mut self, envoy: &mut ENF, _: usize, end_stream: bool) -> DataStatus {
+    if !std::mem::replace(&mut self.handshake_read, true) {
+      self.read_handshake(envoy);
+    }
     let data = flatten(envoy.get_read_buffer_chunks().0);
     envoy.drain_read_buffer(data.len());
     let actions = scoped(envoy, || {

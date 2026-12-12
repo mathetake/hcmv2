@@ -7,6 +7,7 @@
 use crate::headers::HeaderMap;
 use crate::upgrade;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
 /// The downstream connection, as the HCM sees it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -21,6 +22,24 @@ pub struct DownstreamConnection {
   pub id: u64,
   /// The SNI of a TLS connection.
   pub requested_server_name: String,
+  /// The certificates of a mutual TLS connection, for `x-forwarded-client-cert`.
+  pub certificates: Option<Arc<Certificates>>,
+}
+
+/// What `x-forwarded-client-cert` can tell of a mutual TLS connection's certificates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Certificates {
+  pub local_uri_sans: Vec<String>,
+  /// The hex SHA-256 digest of the peer certificate.
+  pub peer_digest: String,
+  pub peer_subject: String,
+  pub peer_issuer: String,
+  pub peer_uri_sans: Vec<String>,
+  pub peer_dns_sans: Vec<String>,
+  /// PEM encoded.
+  pub peer_certificate: String,
+  /// PEM encoded, the peer certificate first.
+  pub peer_chain: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +119,21 @@ pub enum ForwardClientCert {
   #[default]
   Sanitize,
   ForwardOnly,
+  AppendForward,
+  SanitizeSet,
   AlwaysForwardOnly,
+}
+
+/// `set_current_client_cert_details`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientCertDetails {
+  pub cert: bool,
+  pub chain: bool,
+  pub subject: bool,
+  pub uri: bool,
+  pub dns: bool,
+  pub issuer: bool,
+  pub json: bool,
 }
 
 /// An `original_ip_detection_extensions` entry.
@@ -204,6 +237,7 @@ pub struct HeaderSettings {
   pub preserve_external_request_id: bool,
   pub always_set_request_id_in_response: bool,
   pub forward_client_cert: ForwardClientCert,
+  pub client_cert_details: ClientCertDetails,
   /// The route configuration's `internal_only_headers`, lowercased.
   pub internal_only_headers: Vec<Vec<u8>>,
 }
@@ -223,6 +257,7 @@ impl Default for HeaderSettings {
       preserve_external_request_id: false,
       always_set_request_id_in_response: false,
       forward_client_cert: ForwardClientCert::Sanitize,
+      client_cert_details: ClientCertDetails::default(),
       internal_only_headers: Vec::new(),
     }
   }
@@ -373,19 +408,164 @@ pub fn mutate_request_headers(
       h.set_in_place(b"x-request-id", request_id().as_bytes());
     }
   }
-  match settings.forward_client_cert {
-    ForwardClientCert::AlwaysForwardOnly => {},
-    // Without a client certificate (HCM v2 sees none), every other mode removes the header.
-    ForwardClientCert::Sanitize | ForwardClientCert::ForwardOnly => {
-      h.remove(b"x-forwarded-client-cert");
-    },
-  }
+  forward_client_cert(h, conn, settings);
   Ok(RequestOrigin {
     internal,
     edge,
     remote,
     remote_address,
   })
+}
+
+/// `applyForwardClientCertConfig`.
+fn forward_client_cert(h: &mut HeaderMap, conn: &DownstreamConnection, settings: &HeaderSettings) {
+  const XFCC: &[u8] = b"x-forwarded-client-cert";
+  let mode = settings.forward_client_cert;
+  if mode == ForwardClientCert::AlwaysForwardOnly {
+    return;
+  }
+  if mode == ForwardClientCert::Sanitize || !(conn.ssl && conn.peer_certificate_presented) {
+    h.remove(XFCC);
+    return;
+  }
+  if mode == ForwardClientCert::ForwardOnly {
+    return;
+  }
+  let none = Certificates::default();
+  let certificates = conn.certificates.as_deref().unwrap_or(&none);
+  let details = settings.client_cert_details;
+  let existing = match mode {
+    ForwardClientCert::AppendForward => h.get(XFCC).unwrap_or_default().to_vec(),
+    _ => Vec::new(),
+  };
+  let json = if existing.is_empty() {
+    details.json
+  } else {
+    existing.first() == Some(&b'[') && existing.last() == Some(&b']')
+  };
+  if json {
+    let mut value = if existing.is_empty() {
+      b"[".to_vec()
+    } else {
+      let mut v = existing[.. existing.len() - 1].to_vec();
+      v.push(b',');
+      v
+    };
+    xfcc_json(certificates, details, &mut value);
+    value.push(b']');
+    h.set_in_place(XFCC, &value);
+    return;
+  }
+  let value = xfcc_text(certificates, details);
+  if mode == ForwardClientCert::AppendForward {
+    h.append_value(XFCC, value.as_bytes(), b",");
+  } else {
+    h.set_in_place(XFCC, value.as_bytes());
+  }
+}
+
+fn xfcc_text(c: &Certificates, details: ClientCertDetails) -> String {
+  let mut parts: Vec<String> = c.local_uri_sans.iter().map(|u| format!("By={u}")).collect();
+  if !c.peer_digest.is_empty() {
+    parts.push(format!("Hash={}", c.peer_digest));
+  }
+  if details.cert && !c.peer_certificate.is_empty() {
+    parts.push(format!("Cert=\"{}\"", url_encode(&c.peer_certificate)));
+  }
+  if details.chain && !c.peer_chain.is_empty() {
+    let chain: String = c.peer_chain.iter().map(|p| url_encode(p)).collect();
+    parts.push(format!("Chain=\"{chain}\""));
+  }
+  if details.subject {
+    parts.push(format!("Subject=\"{}\"", c.peer_subject));
+  }
+  if details.uri {
+    if c.peer_uri_sans.is_empty() {
+      parts.push("URI=".to_string());
+    }
+    parts.extend(c.peer_uri_sans.iter().map(|u| format!("URI={u}")));
+  }
+  if details.dns {
+    parts.extend(c.peer_dns_sans.iter().map(|d| format!("DNS={d}")));
+  }
+  if details.issuer {
+    parts.push(format!("Issuer=\"{}\"", c.peer_issuer));
+  }
+  parts.join(";")
+}
+
+/// `appendXfccJsonObject`.
+fn xfcc_json(c: &Certificates, details: ClientCertDetails, out: &mut Vec<u8>) {
+  use crate::format::json::quote;
+  let mut first = true;
+  let mut key = |name: &str, out: &mut Vec<u8>| {
+    if !std::mem::take(&mut first) {
+      out.push(b',');
+    }
+    quote(name.as_bytes(), out);
+    out.push(b':');
+  };
+  let array = |values: &[String], out: &mut Vec<u8>| {
+    out.push(b'[');
+    for (i, v) in values.iter().enumerate() {
+      if i > 0 {
+        out.push(b',');
+      }
+      quote(v.as_bytes(), out);
+    }
+    out.push(b']');
+  };
+  out.push(b'{');
+  if !c.local_uri_sans.is_empty() {
+    key("by", out);
+    array(&c.local_uri_sans, out);
+  }
+  let strings = [
+    (true, "hash", &c.peer_digest),
+    (details.cert, "cert", &c.peer_certificate),
+  ];
+  for (wanted, name, value) in strings {
+    if wanted && !value.is_empty() {
+      key(name, out);
+      quote(value.as_bytes(), out);
+    }
+  }
+  if details.chain && !c.peer_chain.is_empty() {
+    key("chain", out);
+    array(&c.peer_chain, out);
+  }
+  if details.subject && !c.peer_subject.is_empty() {
+    key("subject", out);
+    quote(c.peer_subject.as_bytes(), out);
+  }
+  let arrays = [
+    (details.uri, "uri", &c.peer_uri_sans),
+    (details.dns, "dns", &c.peer_dns_sans),
+  ];
+  for (wanted, name, values) in arrays {
+    if wanted && !values.is_empty() {
+      key(name, out);
+      array(values, out);
+    }
+  }
+  if details.issuer && !c.peer_issuer.is_empty() {
+    key("issuer", out);
+    quote(c.peer_issuer.as_bytes(), out);
+  }
+  out.push(b'}');
+}
+
+/// `PercentEncoding::urlEncode`: every byte but alphanumerics and `*-._` is percent-encoded.
+fn url_encode(s: &str) -> String {
+  let mut out = String::with_capacity(s.len());
+  for &b in s.as_bytes() {
+    if b.is_ascii_alphanumeric() || b"*-._".contains(&b) {
+      out.push(b as char);
+    } else {
+      out.push_str(&format!("%{b:02X}"));
+    }
+  }
+  out
 }
 
 /// Whether a `keep-alive` response header set after the router stays, as the router removes the
@@ -1055,6 +1235,186 @@ mod tests {
     run(&mut h, &conn("1.2.3.4:5"), &settings);
     assert!(!h.contains(b"x-request-id"));
     assert!(h.contains(b"x-forwarded-client-cert"));
+  }
+
+  #[test]
+  fn forward_only_keeps_the_client_cert_of_mutual_tls() {
+    let forward_only = HeaderSettings {
+      forward_client_cert: ForwardClientCert::ForwardOnly,
+      ..Default::default()
+    };
+    let mtls = DownstreamConnection {
+      ssl: true,
+      peer_certificate_presented: true,
+      ..conn("1.2.3.4:5")
+    };
+    let mut h = headers(&[("x-forwarded-client-cert", "c")]);
+    run(&mut h, &mtls, &forward_only);
+    assert_eq!(h.get(b"x-forwarded-client-cert"), Some(&b"c"[..]));
+
+    let tls = DownstreamConnection {
+      peer_certificate_presented: false,
+      ..mtls.clone()
+    };
+    let mut h = headers(&[("x-forwarded-client-cert", "c")]);
+    run(&mut h, &tls, &forward_only);
+    assert!(!h.contains(b"x-forwarded-client-cert"));
+  }
+
+  fn mtls_with(certificates: Certificates) -> DownstreamConnection {
+    DownstreamConnection {
+      ssl: true,
+      peer_certificate_presented: true,
+      certificates: Some(Arc::new(certificates)),
+      ..conn("1.2.3.4:5")
+    }
+  }
+
+  fn certificates() -> Certificates {
+    Certificates {
+      local_uri_sans: vec!["spiffe://e/proxy".into()],
+      peer_digest: "abcd".into(),
+      peer_subject: "CN=client,O=test".into(),
+      peer_issuer: "CN=CA".into(),
+      peer_uri_sans: vec!["spiffe://e/a".into(), "spiffe://e/b".into()],
+      peer_dns_sans: vec!["a.example".into()],
+      peer_certificate: "-----BEGIN C-----\nX+/=\n".into(),
+      peer_chain: vec!["leaf\n".into(), "ca\n".into()],
+    }
+  }
+
+  fn xfcc(
+    existing: Option<&str>,
+    conn: &DownstreamConnection,
+    mode: ForwardClientCert,
+    details: ClientCertDetails,
+  ) -> Option<String> {
+    let mut h = headers(&[]);
+    if let Some(v) = existing {
+      h.add(b"x-forwarded-client-cert", v.as_bytes());
+    }
+    let settings = HeaderSettings {
+      forward_client_cert: mode,
+      client_cert_details: details,
+      ..Default::default()
+    };
+    run(&mut h, conn, &settings);
+    h.get(b"x-forwarded-client-cert")
+      .map(|v| String::from_utf8(v.to_vec()).unwrap())
+  }
+
+  #[test]
+  fn sanitize_set_and_append_forward_describe_the_client_cert() {
+    use ForwardClientCert::{AppendForward, SanitizeSet};
+    let conn = mtls_with(certificates());
+    let none = ClientCertDetails::default();
+    assert_eq!(
+      xfcc(Some("old"), &conn, SanitizeSet, none).as_deref(),
+      Some("By=spiffe://e/proxy;Hash=abcd")
+    );
+    assert_eq!(
+      xfcc(Some("old"), &conn, AppendForward, none).as_deref(),
+      Some("old,By=spiffe://e/proxy;Hash=abcd")
+    );
+    assert_eq!(
+      xfcc(Some(""), &conn, AppendForward, none).as_deref(),
+      Some("By=spiffe://e/proxy;Hash=abcd")
+    );
+    assert_eq!(
+      xfcc(None, &conn, AppendForward, none).as_deref(),
+      Some("By=spiffe://e/proxy;Hash=abcd")
+    );
+    let all = ClientCertDetails {
+      cert: true,
+      chain: true,
+      subject: true,
+      uri: true,
+      dns: true,
+      issuer: true,
+      json: false,
+    };
+    assert_eq!(
+      xfcc(None, &conn, SanitizeSet, all).as_deref(),
+      Some(
+        "By=spiffe://e/proxy;Hash=abcd;Cert=\"-----BEGIN%20C-----%0AX%2B%2F%3D%0A\";Chain=\"leaf%\
+         0Aca%0A\";Subject=\"CN=client,O=test\";URI=spiffe://e/a;URI=spiffe://e/b;DNS=a.example;\
+         Issuer=\"CN=CA\""
+      )
+    );
+    // Subject, URI and Issuer keys stay when empty; the others go.
+    let bare = mtls_with(Certificates::default());
+    assert_eq!(
+      xfcc(None, &bare, SanitizeSet, all).as_deref(),
+      Some("Subject=\"\";URI=;Issuer=\"\"")
+    );
+    // Without mutual TLS, the header goes.
+    let tls = DownstreamConnection {
+      peer_certificate_presented: false,
+      ..conn.clone()
+    };
+    assert_eq!(xfcc(Some("old"), &tls, AppendForward, all), None);
+    assert_eq!(xfcc(Some("old"), &tls, SanitizeSet, all), None);
+  }
+
+  #[test]
+  fn client_cert_json_matches_the_existing_format() {
+    use ForwardClientCert::{AppendForward, SanitizeSet};
+    let conn = mtls_with(certificates());
+    let json = ClientCertDetails {
+      json: true,
+      ..Default::default()
+    };
+    let all = ClientCertDetails {
+      cert: true,
+      chain: true,
+      subject: true,
+      uri: true,
+      dns: true,
+      issuer: true,
+      json: true,
+    };
+    assert_eq!(
+      xfcc(Some("old"), &conn, SanitizeSet, all).as_deref(),
+      Some(
+        r#"[{"by":["spiffe://e/proxy"],"hash":"abcd","cert":"-----BEGIN C-----\nX+/=\n","chain":["leaf\n","ca\n"],"subject":"CN=client,O=test","uri":["spiffe://e/a","spiffe://e/b"],"dns":["a.example"],"issuer":"CN=CA"}]"#
+      )
+    );
+    let bare = mtls_with(Certificates::default());
+    assert_eq!(xfcc(None, &bare, SanitizeSet, all).as_deref(), Some("[{}]"));
+    // An existing JSON value takes the new object; an existing text value takes text.
+    assert_eq!(
+      xfcc(
+        Some(r#"[{"hash":"x"}]"#),
+        &conn,
+        AppendForward,
+        ClientCertDetails::default()
+      )
+      .as_deref(),
+      Some(r#"[{"hash":"x"},{"by":["spiffe://e/proxy"],"hash":"abcd"}]"#)
+    );
+    assert_eq!(
+      xfcc(Some("Hash=x"), &conn, AppendForward, json).as_deref(),
+      Some("Hash=x,By=spiffe://e/proxy;Hash=abcd")
+    );
+    assert_eq!(
+      xfcc(None, &conn, AppendForward, json).as_deref(),
+      Some(r#"[{"by":["spiffe://e/proxy"],"hash":"abcd"}]"#)
+    );
+    // Only a value in brackets is JSON, and the object follows whatever is in them, as in v1.
+    assert_eq!(
+      xfcc(Some("[x"), &conn, AppendForward, json).as_deref(),
+      Some("[x,By=spiffe://e/proxy;Hash=abcd")
+    );
+    assert_eq!(
+      xfcc(
+        Some("[]"),
+        &conn,
+        AppendForward,
+        ClientCertDetails::default()
+      )
+      .as_deref(),
+      Some(r#"[,{"by":["spiffe://e/proxy"],"hash":"abcd"}]"#)
+    );
   }
 
   #[test]

@@ -8,6 +8,7 @@ use crate::codec::http1::Http1Settings;
 use crate::codec::UnderscoreAction;
 use crate::request_headers::{
   CidrRange,
+  ClientCertDetails,
   ForwardClientCert,
   HeaderSettings,
   InternalAddresses,
@@ -35,6 +36,7 @@ use envoy_types::pb::envoy::extensions::filters::network::http_connection_manage
   http_connection_manager::{
     CodecType,
     ForwardClientCertDetails,
+    ForwardClientCertFormat,
     PathWithEscapedSlashesAction,
     proxy_status_config::ProxyName,
     RouteSpecifier,
@@ -440,9 +442,12 @@ fn header_settings(
     always_set_request_id_in_response: hcm.always_set_request_id_in_response,
     forward_client_cert: match ForwardClientCertDetails::try_from(hcm.forward_client_cert_details) {
       Ok(ForwardClientCertDetails::ForwardOnly) => ForwardClientCert::ForwardOnly,
+      Ok(ForwardClientCertDetails::AppendForward) => ForwardClientCert::AppendForward,
+      Ok(ForwardClientCertDetails::SanitizeSet) => ForwardClientCert::SanitizeSet,
       Ok(ForwardClientCertDetails::AlwaysForwardOnly) => ForwardClientCert::AlwaysForwardOnly,
       _ => ForwardClientCert::Sanitize,
     },
+    client_cert_details: client_cert_details(hcm),
     internal_only_headers: route_config
       .internal_only_headers
       .iter()
@@ -723,6 +728,21 @@ fn http1_settings(hcm: &HttpConnectionManager) -> Http1Settings {
   }
 }
 
+fn client_cert_details(hcm: &HttpConnectionManager) -> ClientCertDetails {
+  let Some(d) = &hcm.set_current_client_cert_details else {
+    return ClientCertDetails::default();
+  };
+  ClientCertDetails {
+    cert: d.cert,
+    chain: d.chain,
+    subject: d.subject.as_ref().is_some_and(|v| v.value),
+    uri: d.uri,
+    dns: d.dns,
+    issuer: d.issuer,
+    json: d.format == ForwardClientCertFormat::Json as i32,
+  }
+}
+
 /// The `http_protocol_options` that the downstream codec does not act on.
 /// `send_fully_qualified_url` is for upstream codecs only.
 fn unsupported_http1_fields(hcm: &HttpConnectionManager) -> Vec<&'static str> {
@@ -858,12 +878,8 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.original_ip_detection_extensions.clear();
   hcm.preserve_external_request_id = false;
   hcm.always_set_request_id_in_response = false;
-  if !matches!(
-    ForwardClientCertDetails::try_from(hcm.forward_client_cert_details),
-    Ok(ForwardClientCertDetails::AppendForward | ForwardClientCertDetails::SanitizeSet)
-  ) {
-    hcm.forward_client_cert_details = 0;
-  }
+  hcm.forward_client_cert_details = 0;
+  hcm.set_current_client_cert_details = None;
   hcm.server_header_transformation = 0;
   hcm.normalize_path = None;
   hcm.merge_slashes = false;
@@ -977,6 +993,7 @@ mod tests {
       HcmAccessLogOptions,
       InternalAddressConfig,
       ProxyStatusConfig,
+      SetCurrentClientCertDetails,
       Tracing,
       UpgradeConfig as UpgradeConfigProto,
     },
@@ -1477,14 +1494,12 @@ mod tests {
     hcm.scheme_header_transformation = Some(with(|t: &mut SchemeHeaderTransformation| {
       t.match_upstream = true
     }));
-    hcm.forward_client_cert_details = ForwardClientCertDetails::SanitizeSet as i32;
     hcm.append_local_overload = true;
     hcm.record_route_resolution_stats = true;
     assert_eq!(
       parse(&hcm).unwrap().unsupported,
       vec![
         "tracing",
-        "forward_client_cert_details",
         "internal_address_config",
         "common_http_protocol_options",
         "scheme_header_transformation"
@@ -1862,6 +1877,7 @@ mod tests {
         preserve_external_request_id: true,
         always_set_request_id_in_response: true,
         forward_client_cert: ForwardClientCert::AlwaysForwardOnly,
+        client_cert_details: ClientCertDetails::default(),
         internal_only_headers: vec![b"x-secret".to_vec()],
       }
     );
@@ -1877,6 +1893,53 @@ mod tests {
     assert_eq!(
       c.headers.forward_client_cert,
       ForwardClientCert::ForwardOnly
+    );
+    assert_eq!(c.headers.client_cert_details, ClientCertDetails::default());
+
+    let mut set = hcm.clone();
+    set.forward_client_cert_details = ForwardClientCertDetails::SanitizeSet as i32;
+    set.set_current_client_cert_details = Some(with(|d: &mut SetCurrentClientCertDetails| {
+      d.subject = Some(with(|v: &mut BoolValue| v.value = true));
+      d.chain = true;
+      d.issuer = true;
+      d.format = ForwardClientCertFormat::Json as i32;
+    }));
+    let c = parse(&set).unwrap();
+    assert!(c.unsupported.is_empty());
+    assert_eq!(
+      c.headers.forward_client_cert,
+      ForwardClientCert::SanitizeSet
+    );
+    assert_eq!(
+      c.headers.client_cert_details,
+      ClientCertDetails {
+        chain: true,
+        subject: true,
+        issuer: true,
+        json: true,
+        ..Default::default()
+      }
+    );
+    set.forward_client_cert_details = ForwardClientCertDetails::AppendForward as i32;
+    set.set_current_client_cert_details = Some(with(|d: &mut SetCurrentClientCertDetails| {
+      d.subject = Some(BoolValue::default());
+      d.cert = true;
+      d.uri = true;
+      d.dns = true;
+    }));
+    let c = parse(&set).unwrap();
+    assert_eq!(
+      c.headers.forward_client_cert,
+      ForwardClientCert::AppendForward
+    );
+    assert_eq!(
+      c.headers.client_cert_details,
+      ClientCertDetails {
+        cert: true,
+        uri: true,
+        dns: true,
+        ..Default::default()
+      }
     );
 
     let mut bad = hcm.clone();

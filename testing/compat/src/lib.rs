@@ -12,6 +12,15 @@ use std::time::{Duration, Instant};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A test CA, and the certificates it issued to the proxy and its client.
+const CERTS: &[(&str, &str)] = &[
+  ("ca.pem", include_str!("../certs/ca.pem")),
+  ("server.pem", include_str!("../certs/server.pem")),
+  ("server.key", include_str!("../certs/server.key")),
+  ("client.pem", include_str!("../certs/client.pem")),
+  ("client.key", include_str!("../certs/client.key")),
+];
+
 /// A minimal HTTP/1.1 origin, independent of the code under test. It records each request as
 /// received and answers based on the path:
 /// - `/echo`: 200 with the request body.
@@ -833,6 +842,9 @@ pub struct Additions<'a> {
   pub hcm: &'a str,
   /// The values of a static runtime layer, as a YAML flow mapping.
   pub runtime: &'a str,
+  /// Whether both listeners take mutual TLS, from TCP proxies on their ports that present
+  /// `certs/client.pem` and its URI and DNS SANs.
+  pub mtls: bool,
   /// More `upgrade_configs` entries, each a YAML block sequence item. `RECORDER_MODULE` and
   /// `TRACE_PATH` in them are the listener's recorder module and trace file.
   pub upgrades: &'a str,
@@ -1979,6 +1991,66 @@ fn config_yaml(
   additions: Additions,
 ) -> String {
   let (backend, tcp) = (backend.port, backend.tcp_port);
+  let (mut v1_listen, mut v2_listen) = (v1, v2);
+  let (mut server_tls, mut tls_clients, mut tls_client_clusters) =
+    (String::new(), String::new(), String::new());
+  if additions.mtls {
+    let cert = |name: &str| {
+      let path = dir.join(name);
+      std::fs::write(&path, CERTS.iter().find(|(n, _)| *n == name).unwrap().1).unwrap();
+      path.display().to_string()
+    };
+    let (ca, server, server_key) = (cert("ca.pem"), cert("server.pem"), cert("server.key"));
+    let (client, client_key) = (cert("client.pem"), cert("client.key"));
+    server_tls = format!(
+      "transport_socket: {{name: envoy.transport_sockets.tls, typed_config: {{\"@type\": \
+       type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext, \
+       require_client_certificate: true, common_tls_context: {{tls_certificates: \
+       [{{certificate_chain: {{filename: {server}}}, private_key: {{filename: {server_key}}}}}], \
+       validation_context: {{trusted_ca: {{filename: {ca}}}}}}}}}}}\n      "
+    );
+    for (name, port) in [("v1", v1), ("v2", v2)] {
+      let inner = free_port();
+      if name == "v1" {
+        v1_listen = inner;
+      } else {
+        v2_listen = inner;
+      }
+      tls_clients.push_str(&format!(
+        r#"  - name: {name}_tls_client
+    address: {{socket_address: {{address: 127.0.0.1, port_value: {port}}}}}
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: {name}_tls_client
+          cluster: {name}_mtls
+"#
+      ));
+      tls_client_clusters.push_str(&format!(
+        r#"  - name: {name}_mtls
+    type: STATIC
+    load_assignment:
+      cluster_name: {name}_mtls
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {inner}}}}}
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        common_tls_context:
+          tls_certificates:
+          - certificate_chain: {{filename: {client}}}
+            private_key: {{filename: {client_key}}}
+"#
+      ));
+    }
+  }
+  let tls_clients = tls_clients.trim_end();
+  let tls_client_clusters = tls_client_clusters.trim_end();
   let v1_hcm = hcm_yaml(
     10,
     "v1",
@@ -2002,16 +2074,16 @@ admin:
 static_resources:
   listeners:
   - name: v1
-    address: {{socket_address: {{address: 127.0.0.1, port_value: {v1}}}}}
+    address: {{socket_address: {{address: 127.0.0.1, port_value: {v1_listen}}}}}
     filter_chains:
-    - filters:
+    - {server_tls}filters:
       - name: envoy.filters.network.http_connection_manager
         typed_config:
 {v1_hcm}
   - name: v2
-    address: {{socket_address: {{address: 127.0.0.1, port_value: {v2}}}}}
+    address: {{socket_address: {{address: 127.0.0.1, port_value: {v2_listen}}}}}
     filter_chains:
-    - filters:
+    - {server_tls}filters:
       - name: hcm_v2
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter
@@ -2020,7 +2092,9 @@ static_resources:
           terminal_filter: true
           filter_config:
 {v2_hcm}
+{tls_clients}
   clusters:
+{tls_client_clusters}
   - name: backend
     type: STATIC
     load_assignment:
