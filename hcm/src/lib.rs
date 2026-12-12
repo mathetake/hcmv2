@@ -10,6 +10,8 @@ pub mod filter;
 pub mod filter_chain;
 pub mod filters;
 pub mod headers;
+pub mod request_headers;
+pub mod router;
 pub mod stream;
 
 use config::Config;
@@ -23,6 +25,7 @@ use connection::{
   UpstreamId,
 };
 use envoy_proxy_dynamic_modules_rust_sdk::*;
+use request_headers::DownstreamConnection;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,6 +64,12 @@ impl HcmConfig {
         config.unsupported.join(", ")
       );
     }
+    if !config.ignored_route_fields.is_empty() {
+      envoy_log_warn!(
+        "hcm_v2 ignores these route configuration fields, which it does not support yet: {}",
+        config.ignored_route_fields.join(", ")
+      );
+    }
     let mut filters = Vec::new();
     for f in &config.http_filters {
       match filters::new_factory(f)? {
@@ -76,11 +85,16 @@ impl HcmConfig {
       shared: Arc::new(Shared {
         settings: Settings {
           server_name: config.server_name,
-          generate_request_id: config.generate_request_id,
+          headers: config.headers.clone(),
+          server_header: config.server_header,
           max_request_headers_count: config.max_request_headers_count as usize,
           max_request_headers_bytes: config.max_request_headers_kb as usize * 1024,
+          router: config.router.clone(),
         },
-        cluster: config.cluster,
+        routes: Arc::new(
+          router::RouteTable::new(&config.route_config)
+            .map_err(|e| format!("route_config: {e}"))?,
+        ),
         filters,
         env: Box::new(SystemEnvironment),
       }),
@@ -204,6 +218,15 @@ fn failure(reason: FailureReason) -> UpstreamFailure {
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   fn on_new_connection(&mut self, envoy: &mut ENF) -> DataStatus {
     envoy.set_delayed_close_timeout(self.delayed_close_timeout);
+    let address = |(ip, port): (String, u32)| {
+      let ip = ip.parse::<std::net::IpAddr>().ok()?;
+      Some(std::net::SocketAddr::new(ip, u16::try_from(port).ok()?))
+    };
+    self.connection.set_downstream(DownstreamConnection {
+      remote: address(envoy.get_remote_address()),
+      local: address(envoy.get_local_address()),
+      ssl: envoy.is_ssl(),
+    });
     DataStatus::StopIteration
   }
 
@@ -309,9 +332,11 @@ mod tests {
   use envoy_types::pb::envoy::config::route::v3::{
     route::Action,
     route_action::ClusterSpecifier,
+    route_match::PathSpecifier,
     Route,
     RouteAction,
     RouteConfiguration,
+    RouteMatch,
     VirtualHost,
   };
   use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::{
@@ -325,6 +350,9 @@ mod tests {
 
   fn hcm(filters: Vec<HttpFilter>) -> Vec<u8> {
     let route = with(|r: &mut Route| {
+      r.r#match = Some(with(|m: &mut RouteMatch| {
+        m.path_specifier = Some(PathSpecifier::Prefix("/".to_string()));
+      }));
       r.action = Some(Action::Route(with(|a: &mut RouteAction| {
         a.cluster_specifier = Some(ClusterSpecifier::Cluster("backend".to_string()));
       })));
@@ -353,7 +381,6 @@ mod tests {
   #[test]
   fn config_without_filters() {
     let c = HcmConfig::new(&hcm(vec![])).unwrap();
-    assert_eq!(c.shared.cluster, "backend");
     assert!(c.shared.filters.is_empty());
     assert_eq!(c.shared.settings.max_request_headers_bytes, 60 * 1024);
     assert_eq!(c.delayed_close_timeout, Duration::from_secs(1));

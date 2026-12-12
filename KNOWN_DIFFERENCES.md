@@ -8,9 +8,9 @@ that are known. "Phase" refers to the HCM v2 plan; "accepted" means no change is
 
 | Difference | Reason | Plan |
 |---|---|---|
-| Every request goes to the one cluster the route configuration names: no routing, retries, hedging or shadowing. | Not implemented. | Phase 2 |
-| Upstream connections come from the cluster's TCP connection pool, not its HTTP/1 connection pool, so the HTTP pool's settings and stats, such as `max_requests_per_connection`, do not apply, and the circuit breakers are those of TCP connections. | HCM v2 does not use Envoy's HTTP pools. | Accepted |
-| The route timeout is not enforced, though `x-envoy-expected-rq-timeout-ms: 15000` is sent as the router does by default. | Network filters have no timer ABI. | Phase 3 |
+| No retries, hedging, shadowing (`request_mirror_policies`) or internal redirects. A retry policy only contributes its `per_try_timeout` to `x-envoy-expected-rq-timeout-ms`. | Not implemented. | Phase 2 |
+| Upstream connections come from the cluster's TCP connection pool, not its HTTP/1 connection pool, so the HTTP pool's settings and stats, such as `max_requests_per_connection`, do not apply, and the circuit breakers are those of TCP connections. Load balancing ignores `hash_policy` and `metadata_match`. | HCM v2 does not use Envoy's HTTP pools. | Accepted for the pools; hashing in Phase 2 |
+| Route and per-try timeouts are not enforced, though the router's timeout headers (`x-envoy-expected-rq-timeout-ms`, `grpc-timeout`) are computed and sent as the router does. | Network filters have no timer ABI. | Phase 3 |
 | `1xx` responses other than `101` are not forwarded. Upgrades and `CONNECT` are not supported. | Not implemented. | Phase 3 for `1xx`; upgrades are not planned yet |
 
 ## Headers and protocol
@@ -18,16 +18,21 @@ that are known. "Phase" refers to the HCM v2 plan; "accepted" means no change is
 | Difference | Reason | Plan |
 |---|---|---|
 | Repeated values of headers the HCM keeps inline, such as `cache-control`, are not joined when added, so a filter sees one entry per value. | HCM v2 has its own header map. | Accepted |
+| With `use_remote_address`, a request from a loopback address gets the listener's local address appended to `x-forwarded-for`, where the HCM appends the node's address. | A module cannot learn the node's address. | Accepted until the ABI exposes it |
 | HTTP/1.0 always gets `426` and trailers are always dropped, as with the HCM's defaults; `accept_http_10` and `enable_trailers` cannot be turned on. | Not configurable yet. | Phase 3 |
+| No path normalization (`normalize_path`, `merge_slashes`, `path_with_escaped_slashes_action`) and no host port stripping (`strip_matching_host_port`, `strip_any_host_port`, `strip_trailing_host_dot`). | Not implemented. | Phase 2 |
 
 ## Configuration
 
 | Difference | Reason | Plan |
 |---|---|---|
-| The `HttpConnectionManager` fields HCM v2 does not act on yet are ignored, and named in a warning when the configuration loads. It acts on `codec_type` (`AUTO` and `HTTP1` only), `route_config`, `http_filters`, `server_name`, `generate_request_id`, `max_request_headers_kb`, `common_http_protocol_options.max_headers_count` and `delayed_close_timeout`. | Not implemented. | Widened phase by phase |
-| Of the route configuration only the clusters are used, and every route must name the same one. Virtual hosts and route matches are not evaluated, so no request gets a `404`. `rds` and `scoped_routes` are rejected. | Routing is not implemented. | Phase 2 |
+| The `HttpConnectionManager` and router fields HCM v2 does not act on yet are ignored, and named in a warning when the configuration loads. | Not implemented. | Widened phase by phase |
+| Route configuration fields HCM v2 does not act on, such as `typed_per_filter_config`, `cors`, `rate_limits` and `include_request_attempt_count`, are ignored and named in a warning. Settings it cannot ignore without routing differently are rejected: `rds`, `scoped_routes`, `vhds`, cluster specifier plugins, the virtual host `matcher`, `connect_matcher`, `path_match_policy`, `tls_context`, `dynamic_metadata`, `filter_state` and `cookies` matches, `path_rewrite_policy`, `path_rewrite`, the other host rewrites and a weighted cluster's `cluster_header`. | Not implemented. | Phase 2 |
+| Runtime overrides of `runtime_fraction` and weighted cluster weights are not read; the defaults apply. | Network filters cannot read runtime. | Accepted until the ABI exposes runtime |
+| `validate_clusters` is not checked, so a route to a cluster that does not exist loads and gets the route's `cluster_not_found_response_code` at request time. | The ABI cannot list clusters at configuration time. | Accepted |
 | The only HTTP filters are the dynamic modules filter and the router, which must come last. An optional filter of another type is skipped, as the HCM skips unknown optional filters; any other is rejected. | Other filters are not ported to the filter API yet. | Ported one by one |
 | A `google.protobuf.Struct` given as a dynamic module filter's `filter_config` reaches the module as JSON that HCM v2 serializes, so formatting and key order can differ from the HCM's. | HCM v2 serializes the JSON itself. | Accepted |
+| Header value formats support `%REQ(...)%`, `%RESP(...)%` and `%PROTOCOL%` only; other commands are rejected. | Not implemented. | Widened as needed |
 | No request, idle or stream timeouts. | Network filters have no timer ABI. | Phase 3 |
 | No per-route filter configuration. | Not implemented. | Phase 4 |
 | No access logs, stats, tracing, overload or drain handling. | Not implemented. | Not planned yet |

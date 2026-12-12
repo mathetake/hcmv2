@@ -1,0 +1,1392 @@
+use super::*;
+use crate::with;
+use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
+use envoy_types::pb::envoy::config::core::v3::{
+  DataSource,
+  HeaderValue,
+  HeaderValueOption,
+  RuntimeFractionalPercent,
+};
+use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecifier;
+use envoy_types::pb::envoy::config::route::v3::weighted_cluster::ClusterWeight;
+use envoy_types::pb::envoy::config::route::v3::{
+  query_parameter_matcher,
+  DirectResponseAction,
+  HeaderMatcher as HeaderMatcherProto,
+  QueryParameterMatcher as QueryParameterMatcherProto,
+  RetryPolicy,
+  RouteMatch,
+  WeightedCluster as WeightedClusterProto,
+};
+use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+use envoy_types::pb::envoy::r#type::matcher::v3::{
+  RegexMatcher,
+  StringMatcher as StringMatcherProto,
+};
+use envoy_types::pb::envoy::r#type::v3::{FractionalPercent, Int64Range};
+use envoy_types::pb::google::protobuf::{BoolValue, Duration, UInt32Value};
+use matcher::StringMatcher;
+
+fn prefix(p: &str) -> PathSpecifier {
+  PathSpecifier::Prefix(p.to_string())
+}
+
+fn to(cluster: &str) -> Action {
+  Action::Route(with(|a: &mut RouteAction| {
+    a.cluster_specifier = Some(ClusterSpecifier::Cluster(cluster.to_string()));
+  }))
+}
+
+fn forward(f: impl FnOnce(&mut RouteAction)) -> Action {
+  Action::Route(with(|a: &mut RouteAction| {
+    a.cluster_specifier = Some(ClusterSpecifier::Cluster("c".to_string()));
+    f(a);
+  }))
+}
+
+fn route(path: PathSpecifier, action: Action) -> RouteProto {
+  route_with(path, action, |_| {})
+}
+
+fn route_with(path: PathSpecifier, action: Action, m: impl FnOnce(&mut RouteMatch)) -> RouteProto {
+  with(|r: &mut RouteProto| {
+    r.r#match = Some(with(|rm: &mut RouteMatch| {
+      rm.path_specifier = Some(path);
+      m(rm);
+    }));
+    r.action = Some(action);
+  })
+}
+
+fn vhost(name: &str, domains: &[&str], routes: Vec<RouteProto>) -> VirtualHostProto {
+  with(|v: &mut VirtualHostProto| {
+    v.name = name.to_string();
+    v.domains = domains.iter().map(|d| d.to_string()).collect();
+    v.routes = routes;
+  })
+}
+
+fn config(vhosts: Vec<VirtualHostProto>) -> RouteConfiguration {
+  with(|rc: &mut RouteConfiguration| rc.virtual_hosts = vhosts)
+}
+
+fn table(vhosts: Vec<VirtualHostProto>) -> RouteTable {
+  RouteTable::new(&config(vhosts)).unwrap()
+}
+
+fn one_route(r: RouteProto) -> RouteTable {
+  table(vec![vhost("vh", &["*"], vec![r])])
+}
+
+fn req(authority: &str, path: &str) -> HeaderMap {
+  let mut h = HeaderMap::new();
+  h.add(b":authority", authority.as_bytes());
+  h.add(b":path", path.as_bytes());
+  h.add(b":method", b"GET");
+  h.add(b":scheme", b"http");
+  h.add(b"x-forwarded-proto", b"http");
+  h
+}
+
+fn header(key: &str, value: &str, action: HeaderAppendAction) -> HeaderValueOption {
+  with(|o: &mut HeaderValueOption| {
+    o.header = Some(with(|h: &mut HeaderValue| {
+      h.key = key.to_string();
+      h.value = value.to_string();
+    }));
+    o.append_action = action as i32;
+  })
+}
+
+fn add(key: &str, value: &str) -> HeaderValueOption {
+  header(key, value, HeaderAppendAction::AppendIfExistsOrAdd)
+}
+
+fn ms(millis: i64) -> Option<Duration> {
+  Some(with(|d: &mut Duration| {
+    d.seconds = millis / 1000;
+    d.nanos = (millis % 1000 * 1_000_000) as i32;
+  }))
+}
+
+fn vhost_of(t: &RouteTable, authority: &str) -> Option<usize> {
+  t.route(&req(authority, "/"), 0).map(|s| s.vhost)
+}
+
+fn decide(t: &RouteTable, h: &mut HeaderMap) -> Decision {
+  decide_with(t, h, &RouterSettings::default())
+}
+
+fn decide_with(t: &RouteTable, h: &mut HeaderMap, settings: &RouterSettings) -> Decision {
+  let selected = t.route(h, 0);
+  t.decide(selected.as_ref(), h, settings)
+}
+
+fn reply_headers(d: &Decision) -> Vec<(String, String)> {
+  match d {
+    Decision::Reply { headers, .. } => headers
+      .iter()
+      .map(|(k, v)| {
+        (
+          String::from_utf8_lossy(k).into_owned(),
+          String::from_utf8_lossy(v).into_owned(),
+        )
+      })
+      .collect(),
+    Decision::Forward { .. } => panic!("forwarded: {d:?}"),
+  }
+}
+
+fn location(t: &RouteTable, h: &mut HeaderMap) -> String {
+  reply_headers(&decide(t, h))
+    .into_iter()
+    .find(|(k, _)| k == "location")
+    .map(|(_, v)| v)
+    .unwrap_or_default()
+}
+
+fn get(h: &HeaderMap, name: &str) -> Option<String> {
+  h.get(name.as_bytes())
+    .map(|v| String::from_utf8_lossy(v).into_owned())
+}
+
+#[test]
+fn virtual_host_precedence() {
+  let t = table(vec![
+    vhost(
+      "exact",
+      &["foo.example.com"],
+      vec![route(prefix("/"), to("c"))],
+    ),
+    vhost(
+      "short_suffix",
+      &["*.com"],
+      vec![route(prefix("/"), to("c"))],
+    ),
+    vhost(
+      "long_suffix",
+      &["*.example.com"],
+      vec![route(prefix("/"), to("c"))],
+    ),
+    vhost(
+      "prefix",
+      &["foo.*", "foo.example.*"],
+      vec![route(prefix("/"), to("c"))],
+    ),
+    vhost("default", &["*"], vec![route(prefix("/"), to("c"))]),
+  ]);
+  assert_eq!(vhost_of(&t, "FOO.example.com"), Some(0));
+  assert_eq!(vhost_of(&t, "bar.example.com"), Some(2));
+  assert_eq!(vhost_of(&t, "bar.com"), Some(1));
+  // A matching suffix wins over a longer matching prefix.
+  assert_eq!(vhost_of(&t, "foo.example.org"), Some(3));
+  assert_eq!(vhost_of(&t, "foo.example.com:80"), Some(3));
+  // A wildcard must match at least one character.
+  assert_eq!(vhost_of(&t, "example.com"), Some(1));
+  assert_eq!(vhost_of(&t, ".com"), Some(4));
+  assert_eq!(vhost_of(&t, "foo."), Some(4));
+  assert_eq!(vhost_of(&t, "other.org"), Some(4));
+  assert!(t.route(&req("", "/"), 0).is_some());
+}
+
+#[test]
+fn virtual_host_without_default() {
+  let t = table(vec![vhost(
+    "a",
+    &["a.com"],
+    vec![route(prefix("/"), to("c"))],
+  )]);
+  assert_eq!(vhost_of(&t, "a.com"), Some(0));
+  assert_eq!(vhost_of(&t, "b.com"), None);
+  // Ports are part of the authority unless ignored.
+  assert_eq!(vhost_of(&t, "a.com:8080"), None);
+  let mut rc = config(vec![vhost(
+    "a",
+    &["a.com", "[::1]"],
+    vec![route(prefix("/"), to("c"))],
+  )]);
+  rc.ignore_port_in_host_matching = true;
+  let t = RouteTable::new(&rc).unwrap();
+  assert_eq!(vhost_of(&t, "a.com:8080"), Some(0));
+  assert_eq!(vhost_of(&t, "a.com:"), Some(0));
+  assert_eq!(vhost_of(&t, "[::1]:443"), Some(0));
+  assert_eq!(vhost_of(&t, "[::1]"), Some(0));
+}
+
+#[test]
+fn only_default_vhost_ignores_the_authority() {
+  let t = one_route(route(prefix("/"), to("c")));
+  let mut h = req("x", "/");
+  h.remove(b":authority");
+  assert!(t.route(&h, 0).is_some());
+}
+
+#[test]
+fn domain_errors() {
+  let err = |vhosts| RouteTable::new(&config(vhosts)).err().unwrap();
+  assert!(err(vec![
+    vhost("a", &["x.com"], vec![]),
+    vhost("b", &["X.com"], vec![]),
+  ])
+  .contains("Duplicate entry of domain x.com"));
+  assert!(err(vec![vhost("a", &["*", "*"], vec![])]).contains("single wildcard"));
+  assert!(err(vec![vhost("a", &["*.a", "*.a"], vec![])]).contains("Duplicate"));
+  assert!(err(vec![vhost("a", &["a.*", "a.*"], vec![])]).contains("Duplicate"));
+  let mut rc = config(vec![]);
+  rc.vhds = Some(Default::default());
+  assert!(RouteTable::new(&rc).err().unwrap().contains("vhds"));
+}
+
+#[test]
+fn missing_forwarded_proto_means_no_route() {
+  let t = one_route(route(prefix("/"), to("c")));
+  let mut h = req("a", "/");
+  h.set(b"x-forwarded-proto", b"");
+  assert!(t.route(&h, 0).is_none());
+  h.remove(b"x-forwarded-proto");
+  assert!(t.route(&h, 0).is_none());
+}
+
+#[test]
+fn path_matchers() {
+  let t = table(vec![vhost(
+    "vh",
+    &["*"],
+    vec![
+      route(PathSpecifier::Path("/exact".to_string()), to("exact")),
+      route(
+        PathSpecifier::SafeRegex(with(|r: &mut RegexMatcher| {
+          r.regex = "/re/[0-9]+".to_string()
+        })),
+        to("regex"),
+      ),
+      route(
+        PathSpecifier::PathSeparatedPrefix("/sep".to_string()),
+        to("sep"),
+      ),
+      route_with(prefix("/Case"), to("caseless"), |m| {
+        m.case_sensitive = Some(with(|v: &mut BoolValue| v.value = false));
+      }),
+      route(prefix("/p"), to("prefix")),
+    ],
+  )]);
+  let cluster = |path: &str| {
+    t.route(&req("a", path), 0)
+      .and_then(|s| s.cluster().map(str::to_string))
+  };
+  assert_eq!(cluster("/exact").as_deref(), Some("exact"));
+  assert_eq!(cluster("/exact?x=1").as_deref(), Some("exact"));
+  assert_eq!(cluster("/exact#f").as_deref(), Some("exact"));
+  assert_eq!(cluster("/EXACT"), None);
+  assert_eq!(cluster("/exact/"), None);
+  assert_eq!(cluster("/re/12").as_deref(), Some("regex"));
+  assert_eq!(cluster("/re/12?q").as_deref(), Some("regex"));
+  assert_eq!(
+    cluster("/re/12a"),
+    None,
+    "the regex must match the whole path"
+  );
+  assert_eq!(cluster("/sep").as_deref(), Some("sep"));
+  assert_eq!(cluster("/sep/x").as_deref(), Some("sep"));
+  assert_eq!(cluster("/sepx"), None);
+  assert_eq!(cluster("/case/X").as_deref(), Some("caseless"));
+  assert_eq!(cluster("/pq").as_deref(), Some("prefix"));
+  // A prefix is matched against the path without its query.
+  assert_eq!(cluster("/x?/p"), None);
+}
+
+#[test]
+fn path_parameters_can_be_ignored() {
+  let mut rc = config(vec![vhost(
+    "vh",
+    &["*"],
+    vec![route(PathSpecifier::Path("/a/b".to_string()), to("c"))],
+  )]);
+  let t = RouteTable::new(&rc).unwrap();
+  assert!(t.route(&req("h", "/a;x=1/b;y"), 0).is_none());
+  rc.ignore_path_parameters_in_path_matching = true;
+  let t = RouteTable::new(&rc).unwrap();
+  assert!(t.route(&req("h", "/a;x=1/b;y?q;z"), 0).is_some());
+  assert_eq!(remove_path_parameters("/a;b/c;d;e/"), "/a/c/");
+}
+
+#[test]
+fn route_config_errors() {
+  let err = |r: RouteProto| {
+    RouteTable::new(&config(vec![vhost("vh", &["*"], vec![r])]))
+      .err()
+      .unwrap()
+  };
+  assert!(err(route(
+    PathSpecifier::PathSeparatedPrefix("/a/".to_string()),
+    to("c")
+  ))
+  .contains("path_separated_prefix '/a/' is invalid"));
+  assert!(err(route(
+    PathSpecifier::PathSeparatedPrefix("/a?b".to_string()),
+    to("c")
+  ))
+  .contains("is invalid"));
+  assert!(err(route(
+    PathSpecifier::SafeRegex(with(|r: &mut RegexMatcher| r.regex = "(".to_string())),
+    to("c")
+  ))
+  .contains("invalid regex"));
+  assert!(err(with(|r: &mut RouteProto| r.action = Some(to("c")))).contains("match is required"));
+  assert!(err(with(|r: &mut RouteProto| {
+    r.r#match = Some(with(|m: &mut RouteMatch| {
+      m.path_specifier = Some(prefix("/"))
+    }));
+  }))
+  .contains("route has no action"));
+  assert!(err(route(
+    prefix("/"),
+    forward(|a| {
+      a.prefix_rewrite = "/x".to_string();
+      a.regex_rewrite = Some(with(|r: &mut RegexMatchAndSubstitute| {
+        r.pattern = Some(with(|p: &mut RegexMatcher| p.regex = "a".to_string()));
+      }));
+    })
+  ))
+  .contains("both prefix_rewrite and regex_rewrite"));
+  assert!(err(route(
+    PathSpecifier::SafeRegex(with(|r: &mut RegexMatcher| r.regex = "/.*".to_string())),
+    forward(|a| a.prefix_rewrite = "/x".to_string())
+  ))
+  .contains("prefix_rewrite is not supported with safe_regex"));
+  assert!(err(route(
+    prefix("/"),
+    Action::DirectResponse(with(|d: &mut DirectResponseAction| d.status = 99))
+  ))
+  .contains("status 99 is invalid"));
+  let mut bad_header = route(prefix("/"), to("c"));
+  bad_header.request_headers_to_add = vec![add(":path", "/x")];
+  assert!(err(bad_header).contains(":path"));
+  assert!(err(route(
+    prefix("/"),
+    Action::Route(with(|a: &mut RouteAction| {
+      a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(with(
+        |w: &mut WeightedClusterProto| {
+          w.clusters = vec![with(|c: &mut ClusterWeight| c.name = "a".to_string())];
+        },
+      )));
+    }))
+  ))
+  .contains("sum of weights"));
+  assert!(
+    err(route(prefix("/"), Action::Route(RouteAction::default()))).contains("no cluster specifier")
+  );
+}
+
+#[test]
+fn runtime_fraction_and_grpc() {
+  let t = table(vec![vhost(
+    "vh",
+    &["*"],
+    vec![
+      route_with(prefix("/"), to("grpc"), |m| {
+        m.grpc = Some(Default::default())
+      }),
+      route_with(prefix("/"), to("tenth"), |m| {
+        m.runtime_fraction = Some(with(|f: &mut RuntimeFractionalPercent| {
+          f.default_value = Some(with(|p: &mut FractionalPercent| p.numerator = 10));
+        }));
+      }),
+      route(prefix("/"), to("rest")),
+    ],
+  )]);
+  let cluster = |h: &HeaderMap, random| {
+    t.route(h, random)
+      .and_then(|s| s.cluster().map(str::to_string))
+      .unwrap()
+  };
+  let plain = req("a", "/");
+  assert_eq!(cluster(&plain, 9), "tenth");
+  assert_eq!(cluster(&plain, 109), "tenth");
+  assert_eq!(cluster(&plain, 10), "rest");
+  let mut grpc = req("a", "/");
+  grpc.add(b"content-type", b"application/grpc+proto");
+  assert_eq!(cluster(&grpc, 50), "grpc");
+  let mut web = req("a", "/");
+  web.add(b"content-type", b"application/grpc-web");
+  assert_eq!(cluster(&web, 50), "rest");
+}
+
+#[test]
+fn header_and_query_matches() {
+  let hm = |name: &str, spec: Option<HeaderMatchSpecifier>, f: fn(&mut HeaderMatcherProto)| {
+    with(|m: &mut HeaderMatcherProto| {
+      m.name = name.to_string();
+      m.header_match_specifier = spec;
+      f(m);
+    })
+  };
+  let t = table(vec![vhost(
+    "vh",
+    &["*"],
+    vec![
+      route_with(prefix("/"), to("absent"), |m| {
+        m.headers = vec![hm(
+          "x-a",
+          Some(HeaderMatchSpecifier::PresentMatch(false)),
+          |_| {},
+        )];
+      }),
+      route_with(prefix("/"), to("range"), |m| {
+        m.headers = vec![hm(
+          "x-a",
+          Some(HeaderMatchSpecifier::RangeMatch(with(
+            |r: &mut Int64Range| {
+              r.start = 10;
+              r.end = 20;
+            },
+          ))),
+          |_| {},
+        )];
+      }),
+      route_with(prefix("/"), to("not-b"), |m| {
+        #[allow(deprecated)]
+        let spec = HeaderMatchSpecifier::ExactMatch("b".to_string());
+        m.headers = vec![hm("x-a", Some(spec), |m| m.invert_match = true)];
+      }),
+      route_with(prefix("/"), to("query"), |m| {
+        m.query_parameters = vec![
+          with(|q: &mut QueryParameterMatcherProto| {
+            q.name = "k".to_string();
+            q.query_parameter_match_specifier = Some(
+              query_parameter_matcher::QueryParameterMatchSpecifier::StringMatch(with(
+                |s: &mut StringMatcherProto| {
+                  s.match_pattern = Some(MatchPattern::Prefix("v".to_string()))
+                },
+              )),
+            );
+          }),
+          with(|q: &mut QueryParameterMatcherProto| {
+            q.name = "gone".to_string();
+            q.query_parameter_match_specifier =
+              Some(query_parameter_matcher::QueryParameterMatchSpecifier::PresentMatch(false));
+          }),
+        ];
+      }),
+      route(prefix("/"), to("rest")),
+    ],
+  )]);
+  let cluster = |path: &str, headers: &[(&str, &str)]| {
+    let mut h = req("a", path);
+    for (k, v) in headers {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    t.route(&h, 0)
+      .and_then(|s| s.cluster().map(str::to_string))
+      .unwrap()
+  };
+  assert_eq!(cluster("/", &[]), "absent");
+  assert_eq!(cluster("/", &[("x-a", "15")]), "range");
+  assert_eq!(cluster("/", &[("x-a", "20")]), "not-b");
+  assert_eq!(cluster("/", &[("x-a", "b")]), "rest");
+  // Repeated headers match one by one: one value in the range is enough, and an inverted match
+  // fails if any value matches.
+  assert_eq!(cluster("/", &[("x-a", "1"), ("x-a", "12")]), "range");
+  assert_eq!(cluster("/", &[("x-a", "c"), ("x-a", "b")]), "rest");
+  assert_eq!(cluster("/?k=val", &[("x-a", "b")]), "query");
+  assert_eq!(cluster("/?k=val&gone", &[("x-a", "b")]), "rest");
+  assert_eq!(
+    cluster("/?k=x&k=val", &[("x-a", "b")]),
+    "rest",
+    "only the first value counts"
+  );
+  assert_eq!(cluster("/?gone=1&k=v", &[("x-a", "b")]), "rest");
+}
+
+#[test]
+fn header_matcher_variants() {
+  let matcher = |spec: Option<HeaderMatchSpecifier>, f: fn(&mut HeaderMatcherProto)| {
+    HeaderMatcher::new(&with(|m: &mut HeaderMatcherProto| {
+      m.name = "X-H".to_string();
+      m.header_match_specifier = spec;
+      f(m);
+    }))
+    .unwrap()
+  };
+  let with_value = |v: &str| {
+    let mut h = HeaderMap::new();
+    h.add(b"x-h", v.as_bytes());
+    h
+  };
+  let none = HeaderMap::new();
+  #[allow(deprecated)]
+  {
+    let any = matcher(
+      Some(HeaderMatchSpecifier::ExactMatch(String::new())),
+      |_| {},
+    );
+    assert!(any.matches(&with_value("whatever")));
+    assert!(!any.matches(&none));
+    let prefix = matcher(
+      Some(HeaderMatchSpecifier::PrefixMatch("ab".to_string())),
+      |_| {},
+    );
+    assert!(prefix.matches(&with_value("abc")) && !prefix.matches(&with_value("ABc")));
+    let suffix = matcher(
+      Some(HeaderMatchSpecifier::SuffixMatch("bc".to_string())),
+      |_| {},
+    );
+    assert!(suffix.matches(&with_value("abc")));
+    let contains = matcher(
+      Some(HeaderMatchSpecifier::ContainsMatch("b".to_string())),
+      |_| {},
+    );
+    assert!(contains.matches(&with_value("abc")) && !contains.matches(&with_value("ac")));
+  }
+  let present = matcher(None, |_| {});
+  assert!(present.matches(&with_value("")) && !present.matches(&none));
+  let inverted_present = matcher(Some(HeaderMatchSpecifier::PresentMatch(true)), |m| {
+    m.invert_match = true
+  });
+  assert!(inverted_present.matches(&none));
+  let missing_as_empty = matcher(
+    Some(HeaderMatchSpecifier::StringMatch(with(
+      |s: &mut StringMatcherProto| {
+        s.match_pattern = Some(MatchPattern::Exact(String::new()));
+      },
+    ))),
+    |m| m.treat_missing_header_as_empty = true,
+  );
+  assert!(missing_as_empty.matches(&none));
+  let present_missing_as_empty = matcher(Some(HeaderMatchSpecifier::PresentMatch(true)), |m| {
+    m.treat_missing_header_as_empty = true
+  });
+  assert!(present_missing_as_empty.matches(&none));
+  #[allow(deprecated)]
+  let regex = matcher(
+    Some(HeaderMatchSpecifier::SafeRegexMatch(with(
+      |r: &mut RegexMatcher| r.regex = "[a-c]+".to_string(),
+    ))),
+    |_| {},
+  );
+  assert!(regex.matches(&with_value("abc")) && !regex.matches(&with_value("abcd")));
+  let range = matcher(
+    Some(HeaderMatchSpecifier::RangeMatch(with(
+      |r: &mut Int64Range| {
+        r.start = -5;
+        r.end = 5;
+      },
+    ))),
+    |_| {},
+  );
+  assert!(range.matches(&with_value("-5")) && !range.matches(&with_value("5")));
+  assert!(!range.matches(&with_value("1.5")));
+
+  let string = |p: MatchPattern, ignore_case: bool| {
+    StringMatcher::new(&with(|s: &mut StringMatcherProto| {
+      s.match_pattern = Some(p);
+      s.ignore_case = ignore_case;
+    }))
+  };
+  assert!(string(MatchPattern::Exact("AbC".to_string()), true)
+    .unwrap()
+    .matches(b"abc"));
+  assert!(string(MatchPattern::Suffix("C".to_string()), true)
+    .unwrap()
+    .matches(b"abc"));
+  assert!(string(MatchPattern::Contains("B".to_string()), true)
+    .unwrap()
+    .matches(b"abc"));
+  assert!(!string(MatchPattern::Contains("B".to_string()), false)
+    .unwrap()
+    .matches(b"abc"));
+  assert!(string(
+    MatchPattern::SafeRegex(with(|r: &mut RegexMatcher| r.regex = "a".to_string())),
+    true
+  )
+  .err()
+  .unwrap()
+  .contains("ignore_case has no effect"));
+  assert!(StringMatcher::new(&StringMatcherProto::default())
+    .err()
+    .unwrap()
+    .contains("no pattern"));
+}
+
+#[test]
+fn query_parameter_parsing() {
+  let q = |p: &str| query_params(p.as_bytes());
+  assert!(q("/a").is_empty());
+  assert!(q("/a?").is_empty());
+  assert_eq!(
+    q("/a?x=1&y"),
+    vec![("x".into(), "1".into()), ("y".into(), String::new())]
+  );
+  assert_eq!(
+    q("/a?x&&y&"),
+    vec![
+      ("x".into(), String::new()),
+      (String::new(), String::new()),
+      ("y".into(), String::new())
+    ]
+  );
+  assert_eq!(q("/a?x=%20+#f"), vec![("x".into(), "%20+#f".into())]);
+}
+
+#[test]
+fn weighted_and_header_clusters() {
+  let weighted = |header: Option<&str>| {
+    Action::Route(with(|a: &mut RouteAction| {
+      a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(with(
+        |w: &mut WeightedClusterProto| {
+          w.clusters = [("a", 30), ("b", 0), ("c", 70)]
+            .iter()
+            .map(|(n, weight)| {
+              with(|c: &mut ClusterWeight| {
+                c.name = n.to_string();
+                c.weight = Some(with(|v: &mut UInt32Value| v.value = *weight));
+              })
+            })
+            .collect();
+          w.random_value_specifier =
+            header.map(|h| RandomValueSpecifier::HeaderName(h.to_string()));
+        },
+      )));
+    }))
+  };
+  let t = one_route(route(prefix("/"), weighted(None)));
+  let cluster =
+    |t: &RouteTable, h: &HeaderMap, random| t.route(h, random).unwrap().cluster.unwrap();
+  assert_eq!(cluster(&t, &req("a", "/"), 29), "a");
+  assert_eq!(cluster(&t, &req("a", "/"), 30), "c");
+  assert_eq!(cluster(&t, &req("a", "/"), 129), "a");
+  let t = one_route(route(prefix("/"), weighted(Some("X-Pick"))));
+  let mut h = req("a", "/");
+  h.add(b"x-pick", b"35");
+  assert_eq!(cluster(&t, &h, 0), "c");
+  h.set(b"x-pick", b"nope");
+  assert_eq!(
+    cluster(&t, &h, 5),
+    "a",
+    "an unparsable value falls back to the random value"
+  );
+
+  let t = one_route(route(
+    prefix("/"),
+    Action::Route(with(|a: &mut RouteAction| {
+      a.cluster_specifier = Some(ClusterSpecifier::ClusterHeader("X-Cluster".to_string()));
+    })),
+  ));
+  let mut h = req("a", "/");
+  h.add(b"x-cluster", b"picked");
+  assert_eq!(cluster(&t, &h, 0), "picked");
+  assert_eq!(cluster(&t, &req("a", "/"), 0), "");
+}
+
+#[test]
+fn tls_redirect() {
+  let mut all = vhost("vh", &["*"], vec![route(prefix("/"), to("c"))]);
+  all.require_tls = TlsRequirementType::All as i32;
+  all.response_headers_to_add = vec![add("x-vh", "1")];
+  let t = table(vec![all.clone()]);
+  let mut h = req("a.com:8080", "/p?q");
+  let d = decide(&t, &mut h);
+  assert_eq!(
+    d,
+    Decision::Reply {
+      status: 301,
+      body: Vec::new(),
+      headers: vec![(b"location".to_vec(), b"https://a.com:8080/p?q".to_vec())],
+      details: "direct_response",
+    }
+  );
+  let s = t.route(&h, 0).unwrap();
+  assert!(!t.is_route_entry(&s));
+  assert_eq!(s.cluster(), None);
+  let mut response = HeaderMap::new();
+  t.finalize_response_headers(&s, &mut response, &h);
+  assert!(
+    response.is_empty(),
+    "the TLS redirect adds no route headers"
+  );
+  let mut h = req("a", "/");
+  h.set(b"x-forwarded-proto", b"HTTPS");
+  assert!(matches!(
+    decide(&t, &mut h),
+    Decision::Reply { status: 301, .. }
+  ));
+  h.set(b"x-forwarded-proto", b"https");
+  assert!(matches!(decide(&t, &mut h), Decision::Forward { .. }));
+
+  let mut external = all;
+  external.require_tls = TlsRequirementType::ExternalOnly as i32;
+  let t = table(vec![external]);
+  let mut h = req("a", "/");
+  assert!(matches!(
+    decide(&t, &mut h),
+    Decision::Reply { status: 301, .. }
+  ));
+  h.add(b"x-envoy-internal", b"true");
+  assert!(matches!(decide(&t, &mut h), Decision::Forward { .. }));
+}
+
+#[test]
+fn no_route_is_404() {
+  let t = table(vec![vhost(
+    "a",
+    &["a.com"],
+    vec![route(prefix("/a"), to("c"))],
+  )]);
+  for (authority, path) in [("b.com", "/a"), ("a.com", "/b")] {
+    let d = decide(&t, &mut req(authority, path));
+    assert_eq!(
+      d,
+      Decision::Reply {
+        status: 404,
+        body: Vec::new(),
+        headers: Vec::new(),
+        details: "route_not_found",
+      }
+    );
+  }
+}
+
+#[test]
+fn direct_responses() {
+  let direct = |status: u32, body: &str| {
+    let mut r = route(
+      prefix("/"),
+      Action::DirectResponse(with(|d: &mut DirectResponseAction| {
+        d.status = status;
+        d.body = (!body.is_empty()).then(|| {
+          with(|s: &mut DataSource| {
+            s.specifier = Some(DataSpecifier::InlineString(body.to_string()))
+          })
+        });
+      })),
+    );
+    r.response_headers_to_add = vec![add("x-route", "1")];
+    one_route(r)
+  };
+  let d = decide(&direct(418, "tea"), &mut req("a", "/x"));
+  assert_eq!(
+    d,
+    Decision::Reply {
+      status: 418,
+      body: b"tea".to_vec(),
+      headers: vec![(b"x-route".to_vec(), b"1".to_vec())],
+      details: "direct_response",
+    }
+  );
+  // A 3xx or 201 direct response points at the request's own URL.
+  for status in [201, 302] {
+    assert_eq!(
+      reply_headers(&decide(&direct(status, ""), &mut req("a:80", "/x?y"))),
+      vec![
+        ("location".to_string(), "http://a:80/x?y".to_string()),
+        ("x-route".to_string(), "1".to_string()),
+      ]
+    );
+  }
+  let mut no_path = req("a", "/");
+  no_path.remove(b":path");
+  let t = direct(302, "");
+  let s = Selected {
+    vhost: 0,
+    route: Some(0),
+    weighted: None,
+    cluster: None,
+  };
+  assert_eq!(
+    reply_headers(&t.decide(Some(&s), &mut no_path, &RouterSettings::default())),
+    vec![("x-route".to_string(), "1".to_string())]
+  );
+  assert!(!t.is_route_entry(&s));
+  assert_eq!(t.cluster_not_found_status(&s), 503);
+}
+
+fn redirect_route(f: impl FnOnce(&mut RedirectAction)) -> RouteTable {
+  one_route(route(prefix("/old"), Action::Redirect(with(f))))
+}
+
+#[test]
+fn redirect_locations() {
+  let t = redirect_route(|r| r.host_redirect = "new.com".to_string());
+  assert_eq!(
+    location(&t, &mut req("a.com:8080", "/old/x?q")),
+    "http://new.com/old/x?q"
+  );
+
+  let t = redirect_route(|r| r.port_redirect = 8443);
+  assert_eq!(
+    location(&t, &mut req("a.com:80", "/old")),
+    "http://a.com:8443/old"
+  );
+  assert_eq!(
+    location(&t, &mut req("[::1]:80", "/old")),
+    "http://[::1]:8443/old"
+  );
+  let t = redirect_route(|r| {
+    r.port_redirect = 80;
+    r.host_redirect = "b".to_string();
+  });
+  assert_eq!(
+    location(&t, &mut req("a", "/old")),
+    "http://b:80/old",
+    "a default port is kept"
+  );
+
+  // A scheme change drops only the old scheme's default port.
+  let t = redirect_route(|r| {
+    r.scheme_rewrite_specifier = Some(SchemeRewriteSpecifier::HttpsRedirect(true))
+  });
+  assert_eq!(
+    location(&t, &mut req("a.com:8080", "/old")),
+    "https://a.com:8080/old"
+  );
+  assert_eq!(
+    location(&t, &mut req("a.com:80", "/old")),
+    "https://a.com/old"
+  );
+  let mut tls = req("a.com:443", "/old");
+  tls.set(b"x-forwarded-proto", b"https");
+  tls.set(b":scheme", b"https");
+  assert_eq!(location(&t, &mut tls), "https://a.com:443/old");
+  let t = redirect_route(|r| {
+    r.scheme_rewrite_specifier = Some(SchemeRewriteSpecifier::SchemeRedirect("http".to_string()))
+  });
+  assert_eq!(location(&t, &mut tls), "http://a.com/old");
+
+  let t = redirect_route(|r| {
+    r.path_rewrite_specifier = Some(PathRewriteSpecifier::PathRedirect("/new".to_string()))
+  });
+  assert_eq!(location(&t, &mut req("a", "/old?q=1")), "http://a/new?q=1");
+  let t = redirect_route(|r| {
+    r.path_rewrite_specifier = Some(PathRewriteSpecifier::PathRedirect("new?x".to_string()));
+    r.strip_query = true;
+  });
+  assert_eq!(
+    location(&t, &mut req("a", "/old?q=1")),
+    "http://a/new?x",
+    "the path's own query is kept"
+  );
+  let t = redirect_route(|r| r.strip_query = true);
+  assert_eq!(location(&t, &mut req("a", "/old?q=1")), "http://a/old");
+}
+
+#[test]
+fn redirect_path_rewrites_change_the_request() {
+  let t = redirect_route(|r| {
+    r.path_rewrite_specifier = Some(PathRewriteSpecifier::PrefixRewrite("/new".to_string()))
+  });
+  let mut h = req("a", "/old/x?q");
+  assert_eq!(location(&t, &mut h), "http://a/new/x?q");
+  assert_eq!(get(&h, ":path").as_deref(), Some("/new/x?q"));
+  assert_eq!(
+    get(&h, "x-envoy-original-path").as_deref(),
+    Some("/old/x?q")
+  );
+
+  let t = redirect_route(|r| {
+    r.path_rewrite_specifier = Some(PathRewriteSpecifier::RegexRewrite(with(
+      |s: &mut RegexMatchAndSubstitute| {
+        s.pattern = Some(with(|p: &mut RegexMatcher| {
+          p.regex = "^/old/(.*)$".to_string()
+        }));
+        s.substitution = "/v2/\\1".to_string();
+      },
+    )));
+    r.response_code = RedirectResponseCode::PermanentRedirect as i32;
+  });
+  let mut h = req("a", "/old/x?q");
+  let settings = RouterSettings {
+    suppress_envoy_headers: true,
+    ..Default::default()
+  };
+  let d = decide_with(&t, &mut h, &settings);
+  assert!(matches!(d, Decision::Reply { status: 308, .. }));
+  assert_eq!(
+    reply_headers(&d),
+    vec![("location".to_string(), "http://a/v2/x?q".to_string())]
+  );
+  assert_eq!(get(&h, "x-envoy-original-path"), None);
+
+  assert!(RouteTable::new(&config(vec![vhost(
+    "vh",
+    &["*"],
+    vec![route(
+      prefix("/"),
+      Action::Redirect(with(|r: &mut RedirectAction| r.response_code = 99)),
+    )],
+  )]))
+  .err()
+  .unwrap()
+  .contains("unknown redirect response_code 99"));
+}
+
+#[test]
+fn timeouts() {
+  let t = one_route(route(
+    prefix("/"),
+    forward(|a| {
+      a.timeout = ms(3000);
+      a.retry_policy = Some(with(|p: &mut RetryPolicy| p.per_try_timeout = ms(1000)));
+    }),
+  ));
+  let expected = |t: &RouteTable, headers: &[(&str, &str)], settings: &RouterSettings| {
+    let mut h = req("a", "/");
+    for (k, v) in headers {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    decide_with(t, &mut h, settings);
+    assert!(!h.contains(b"x-envoy-upstream-rq-timeout-ms"));
+    get(&h, "x-envoy-expected-rq-timeout-ms")
+  };
+  let default = RouterSettings::default();
+  assert_eq!(expected(&t, &[], &default).as_deref(), Some("1000"));
+  assert_eq!(
+    expected(
+      &t,
+      &[("x-envoy-upstream-rq-per-try-timeout-ms", "5000")],
+      &default
+    )
+    .as_deref(),
+    Some("3000"),
+    "a per-try timeout at least the global one is ignored"
+  );
+  assert_eq!(
+    expected(
+      &t,
+      &[
+        ("x-envoy-upstream-rq-timeout-ms", "500"),
+        ("x-envoy-upstream-rq-per-try-timeout-ms", "200")
+      ],
+      &default
+    )
+    .as_deref(),
+    Some("200")
+  );
+  assert_eq!(
+    expected(&t, &[("x-envoy-upstream-rq-timeout-ms", "bad")], &default).as_deref(),
+    Some("1000")
+  );
+  let respect = RouterSettings {
+    respect_expected_rq_timeout: true,
+    ..Default::default()
+  };
+  assert_eq!(
+    expected(
+      &t,
+      &[
+        ("x-envoy-expected-rq-timeout-ms", "700"),
+        ("x-envoy-upstream-rq-per-try-timeout-ms", "0")
+      ],
+      &respect
+    )
+    .as_deref(),
+    Some("700")
+  );
+  let suppress = RouterSettings {
+    suppress_envoy_headers: true,
+    ..Default::default()
+  };
+  assert_eq!(expected(&t, &[], &suppress), None);
+
+  let none = one_route(route(prefix("/"), forward(|a| a.timeout = ms(0))));
+  assert_eq!(expected(&none, &[], &default), None);
+  let vh_retry = {
+    let mut v = vhost(
+      "vh",
+      &["*"],
+      vec![route(prefix("/"), forward(|a| a.timeout = ms(0)))],
+    );
+    v.retry_policy = Some(with(|p: &mut RetryPolicy| p.per_try_timeout = ms(250)));
+    table(vec![v])
+  };
+  assert_eq!(expected(&vh_retry, &[], &default).as_deref(), Some("250"));
+  assert_eq!(
+    expected(&one_route(route(prefix("/"), to("c"))), &[], &default).as_deref(),
+    Some("15000")
+  );
+}
+
+#[test]
+fn grpc_timeouts() {
+  #[allow(deprecated)]
+  let t = one_route(route(
+    prefix("/"),
+    forward(|a| {
+      a.max_grpc_timeout = ms(10_000);
+      a.grpc_timeout_offset = ms(100);
+    }),
+  ));
+  let run = |timeout: Option<&str>, content_type: &str| {
+    let mut h = req("a", "/");
+    h.add(b"content-type", content_type.as_bytes());
+    if let Some(t) = timeout {
+      h.add(b"grpc-timeout", t.as_bytes());
+    }
+    decide(&t, &mut h);
+    (
+      get(&h, "x-envoy-expected-rq-timeout-ms"),
+      get(&h, "grpc-timeout"),
+    )
+  };
+  assert_eq!(
+    run(Some("2S"), "application/grpc"),
+    (Some("1900".into()), Some("1900m".into()))
+  );
+  assert_eq!(
+    run(Some("1H"), "application/grpc"),
+    (Some("10000".into()), Some("10000m".into()))
+  );
+  assert_eq!(
+    run(None, "application/grpc"),
+    (Some("10000".into()), Some("10000m".into()))
+  );
+  assert_eq!(
+    run(Some("50m"), "application/grpc"),
+    (Some("50".into()), Some("50m".into()))
+  );
+  assert_eq!(
+    run(Some("2S"), "application/json"),
+    (Some("15000".into()), Some("2S".into()))
+  );
+
+  let mut h = HeaderMap::new();
+  for (value, expected) in [
+    ("1H", Some(3_600_000)),
+    ("2M", Some(120_000)),
+    ("3S", Some(3000)),
+    ("4m", Some(4)),
+    ("1500u", Some(2)),
+    ("1n", Some(1)),
+    ("1x", None),
+    ("", None),
+    ("123456789S", None),
+    ("-1S", None),
+  ] {
+    h.set(b"grpc-timeout", value.as_bytes());
+    assert_eq!(grpc_timeout_ms(&h), expected, "{value}");
+  }
+  assert_eq!(grpc_timeout_value(99_999_999), "99999999m");
+  assert_eq!(grpc_timeout_value(100_000_000), "100000S");
+  assert_eq!(grpc_timeout_value(u64::MAX), "99999999H");
+  assert_eq!(parse_ms(b" +12 "), Some(12));
+  assert_eq!(parse_ms(b"1 2"), None);
+  assert_eq!(parse_ms(b""), None);
+}
+
+#[test]
+fn host_and_path_rewrites() {
+  let run = |action: Action, r: fn(&mut RouteProto), headers: &[(&str, &str)]| {
+    let mut proto = route(prefix("/api"), action);
+    r(&mut proto);
+    let t = one_route(proto);
+    let mut h = req("orig.com", "/api/x?q");
+    for (k, v) in headers {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    assert!(matches!(decide(&t, &mut h), Decision::Forward { .. }));
+    h
+  };
+  let h = run(
+    forward(|a| {
+      a.host_rewrite_specifier = Some(HostRewriteSpecifier::HostRewriteLiteral(
+        "new.com".to_string(),
+      ));
+      a.append_x_forwarded_host = true;
+    }),
+    |_| {},
+    &[("x-forwarded-host", "first,orig.com")],
+  );
+  assert_eq!(get(&h, ":authority").as_deref(), Some("new.com"));
+  assert_eq!(
+    get(&h, "x-envoy-original-host").as_deref(),
+    Some("orig.com")
+  );
+  assert_eq!(
+    get(&h, "x-forwarded-host").as_deref(),
+    Some("first,orig.com"),
+    "already last"
+  );
+  // Like v1, the last value is compared untrimmed.
+  let h = run(
+    forward(|a| {
+      a.host_rewrite_specifier = Some(HostRewriteSpecifier::HostRewriteLiteral(
+        "new.com".to_string(),
+      ));
+      a.append_x_forwarded_host = true;
+    }),
+    |_| {},
+    &[("x-forwarded-host", "first, orig.com, ")],
+  );
+  assert_eq!(
+    get(&h, "x-forwarded-host").as_deref(),
+    Some("first, orig.com, ,orig.com")
+  );
+  let h = run(
+    forward(|a| {
+      a.host_rewrite_specifier = Some(HostRewriteSpecifier::HostRewriteLiteral(
+        "new.com".to_string(),
+      ));
+      a.append_x_forwarded_host = true;
+    }),
+    |_| {},
+    &[],
+  );
+  assert_eq!(get(&h, "x-forwarded-host").as_deref(), Some("orig.com"));
+
+  // The header rewrite reads the request after the route's header changes.
+  let h = run(
+    forward(|a| {
+      a.host_rewrite_specifier = Some(HostRewriteSpecifier::HostRewriteHeader(
+        "X-Host".to_string(),
+      ));
+    }),
+    |r| r.request_headers_to_add = vec![add("x-host", "added.com")],
+    &[],
+  );
+  assert_eq!(get(&h, ":authority").as_deref(), Some("added.com"));
+  let h = run(
+    forward(|a| {
+      a.host_rewrite_specifier = Some(HostRewriteSpecifier::HostRewriteHeader(
+        "x-host".to_string(),
+      ));
+    }),
+    |_| {},
+    &[("x-host", "")],
+  );
+  assert_eq!(
+    get(&h, ":authority").as_deref(),
+    Some("orig.com"),
+    "an empty value is no rewrite"
+  );
+  assert_eq!(get(&h, "x-envoy-original-host"), None);
+
+  let h = run(
+    forward(|a| {
+      a.host_rewrite_specifier = Some(HostRewriteSpecifier::HostRewritePathRegex(with(
+        |s: &mut RegexMatchAndSubstitute| {
+          s.pattern = Some(with(|p: &mut RegexMatcher| {
+            p.regex = "^/api/([a-z]+)$".to_string()
+          }));
+          s.substitution = "\\1.svc".to_string();
+        },
+      )));
+      a.prefix_rewrite = "/v1".to_string();
+    }),
+    |_| {},
+    &[],
+  );
+  assert_eq!(get(&h, ":authority").as_deref(), Some("x.svc"));
+  assert_eq!(get(&h, ":path").as_deref(), Some("/v1/x?q"));
+  assert_eq!(
+    get(&h, "x-envoy-original-path").as_deref(),
+    Some("/api/x?q")
+  );
+
+  let h = run(
+    forward(|a| {
+      a.regex_rewrite = Some(with(|s: &mut RegexMatchAndSubstitute| {
+        s.pattern = Some(with(|p: &mut RegexMatcher| p.regex = "nomatch".to_string()));
+        s.substitution = "y".to_string();
+      }));
+    }),
+    |_| {},
+    &[],
+  );
+  assert_eq!(get(&h, ":path").as_deref(), Some("/api/x?q"));
+  assert_eq!(
+    get(&h, "x-envoy-original-path").as_deref(),
+    Some("/api/x?q"),
+    "a regex rewrite that changes nothing still counts"
+  );
+  assert_eq!(rewrite_path("/a", "/a", None, None), None);
+  assert_eq!(
+    rewrite_path("/A/b", "/a", Some("/x"), None).as_deref(),
+    Some("/x/b")
+  );
+  assert_eq!(rewrite_path("/b", "/a", Some("/x"), None), None);
+  assert_eq!(rewrite_path("/", "/long", Some("/x"), None), None);
+  assert_eq!(
+    rewrite_path(
+      "/a?q",
+      "/a",
+      None,
+      Some(&(Regex::new(".*").unwrap(), String::new()))
+    ),
+    None,
+    "an empty result is no rewrite"
+  );
+}
+
+#[test]
+fn weighted_cluster_host_rewrite_comes_first() {
+  let weighted = |route_host: Option<&str>| {
+    let a = Action::Route(with(|a: &mut RouteAction| {
+      a.cluster_specifier = Some(ClusterSpecifier::WeightedClusters(with(
+        |w: &mut WeightedClusterProto| {
+          w.clusters = vec![with(|c: &mut ClusterWeight| {
+            c.name = "w".to_string();
+            c.weight = Some(with(|v: &mut UInt32Value| v.value = 1));
+            c.host_rewrite_specifier = Some(
+              cluster_weight::HostRewriteSpecifier::HostRewriteLiteral("weighted.com".to_string()),
+            );
+            c.request_headers_to_add = vec![add("x-w", "1")];
+            c.response_headers_to_add = vec![add("x-w-resp", "1")];
+          })];
+        },
+      )));
+      a.host_rewrite_specifier =
+        route_host.map(|h| HostRewriteSpecifier::HostRewriteLiteral(h.to_string()));
+    }));
+    let mut r = route(prefix("/"), a);
+    r.request_headers_to_add = vec![add("x-r", "1")];
+    r.response_headers_to_add = vec![add("x-r-resp", "1")];
+    one_route(r)
+  };
+  let t = weighted(None);
+  let mut h = req("orig.com", "/");
+  decide(&t, &mut h);
+  assert_eq!(get(&h, ":authority").as_deref(), Some("weighted.com"));
+  assert_eq!(get(&h, "x-envoy-original-host"), None);
+  let names: Vec<_> = h
+    .iter()
+    .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+    .collect();
+  assert!(
+    names.ends_with(&["x-w".to_string(), "x-r".to_string()]),
+    "{names:?}"
+  );
+  let s = t.route(&h, 0).unwrap();
+  assert!(t.is_route_entry(&s));
+  let mut response = HeaderMap::new();
+  t.finalize_response_headers(&s, &mut response, &h);
+  assert_eq!(response.entries()[0].0, b"x-w-resp");
+  assert_eq!(response.entries()[1].0, b"x-r-resp");
+
+  let t = weighted(Some("route.com"));
+  let mut h = req("orig.com", "/");
+  decide(&t, &mut h);
+  assert_eq!(get(&h, ":authority").as_deref(), Some("route.com"));
+  assert_eq!(
+    get(&h, "x-envoy-original-host").as_deref(),
+    Some("weighted.com")
+  );
+}
+
+#[test]
+fn header_mutation_levels() {
+  let build = |most_specific_wins: bool| {
+    let mut r = route(prefix("/"), to("c"));
+    r.request_headers_to_add = vec![header(
+      "x-level",
+      "route",
+      HeaderAppendAction::OverwriteIfExistsOrAdd,
+    )];
+    r.response_headers_to_add = vec![header(
+      "x-level",
+      "route",
+      HeaderAppendAction::OverwriteIfExistsOrAdd,
+    )];
+    let mut v = vhost("vh", &["*"], vec![r]);
+    v.request_headers_to_add = vec![header(
+      "x-level",
+      "vhost",
+      HeaderAppendAction::OverwriteIfExistsOrAdd,
+    )];
+    v.response_headers_to_remove = vec!["x-level".to_string()];
+    let mut rc = config(vec![v]);
+    rc.request_headers_to_add = vec![header(
+      "x-level",
+      "global",
+      HeaderAppendAction::OverwriteIfExistsOrAdd,
+    )];
+    rc.most_specific_header_mutations_wins = most_specific_wins;
+    RouteTable::new(&rc).unwrap()
+  };
+  let level = |t: &RouteTable| {
+    let mut h = req("a", "/");
+    decide(t, &mut h);
+    get(&h, "x-level")
+  };
+  assert_eq!(level(&build(false)).as_deref(), Some("global"));
+  assert_eq!(level(&build(true)).as_deref(), Some("route"));
+  let response = |t: &RouteTable| {
+    let h = req("a", "/");
+    let s = t.route(&h, 0).unwrap();
+    let mut r = HeaderMap::new();
+    t.finalize_response_headers(&s, &mut r, &h);
+    get(&r, "x-level")
+  };
+  assert_eq!(
+    response(&build(false)),
+    None,
+    "the vhost removes what the route added"
+  );
+  assert_eq!(response(&build(true)).as_deref(), Some("route"));
+}
+
+#[test]
+fn cluster_not_found_status() {
+  let status = |code: ClusterNotFoundResponseCode| {
+    let t = one_route(route(
+      prefix("/"),
+      forward(|a| a.cluster_not_found_response_code = code as i32),
+    ));
+    let s = t.route(&req("a", "/"), 0).unwrap();
+    t.cluster_not_found_status(&s)
+  };
+  assert_eq!(status(ClusterNotFoundResponseCode::ServiceUnavailable), 503);
+  assert_eq!(status(ClusterNotFoundResponseCode::NotFound), 404);
+  assert_eq!(
+    status(ClusterNotFoundResponseCode::InternalServerError),
+    500
+  );
+}
+
+#[test]
+fn update_authority_without_a_host() {
+  let mut h = HeaderMap::new();
+  update_authority(&mut h, b"new", true, true);
+  assert_eq!(get(&h, ":authority").as_deref(), Some("new"));
+  assert!(!h.contains(b"x-envoy-original-host") && !h.contains(b"x-forwarded-host"));
+  assert_eq!(request_host("", "http", "https", ""), "");
+  assert_eq!(port_start("a:b]"), None);
+  assert_eq!(port_start("::1"), Some(1));
+}
+
+#[test]
+fn vhost_header_replaces_the_authority() {
+  let mut rc = config(vec![
+    vhost("a", &["a.com"], vec![route(prefix("/"), to("a"))]),
+    vhost("default", &["*"], vec![route(prefix("/"), to("d"))]),
+  ]);
+  let t = RouteTable::new(&rc).unwrap();
+  let mut h = req("a.com", "/");
+  assert_eq!(t.route(&h, 0).unwrap().vhost, 0);
+  h.remove(b":authority");
+  assert!(
+    t.route(&h, 0).is_none(),
+    "no authority means no virtual host"
+  );
+  rc.vhost_header = "X-Vhost".to_string();
+  let t = RouteTable::new(&rc).unwrap();
+  let mut h = req("other.com", "/");
+  assert!(t.route(&h, 0).is_none(), "the header must be present");
+  h.add(b"x-vhost", b"A.com");
+  assert_eq!(t.route(&h, 0).unwrap().vhost, 0);
+  h.set(b"x-vhost", b"");
+  assert_eq!(t.route(&h, 0).unwrap().vhost, 1);
+}
+
+#[test]
+fn path_rewrite_policies_are_rejected() {
+  let err = |f: fn(&mut RouteAction)| {
+    RouteTable::new(&config(vec![vhost(
+      "vh",
+      &["*"],
+      vec![route(prefix("/"), forward(f))],
+    )]))
+    .err()
+    .unwrap()
+  };
+  assert!(err(|a| a.path_rewrite = "/x".to_string()).contains("path_rewrite"));
+  assert!(err(|a| a.path_rewrite_policy = Some(Default::default())).contains("path_rewrite"));
+}

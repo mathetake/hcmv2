@@ -4,9 +4,12 @@
 
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server};
 use crate::codec::{reason_phrase, CodecError, ServerCodec, ServerEvent, StreamId};
+use crate::config::ServerHeader;
 use crate::filter::HttpFilterFactory;
 use crate::filter_chain::{ChainOutput, FilterChain};
 use crate::headers::HeaderMap;
+use crate::request_headers::{self, DownstreamConnection, HeaderSettings};
+use crate::router::{Decision, RouteTable, RouterSettings, Selected};
 use crate::stream::{LocalReplyRequest, StreamState};
 use std::sync::Arc;
 
@@ -15,6 +18,8 @@ pub trait Environment: Send + Sync {
   fn now_millis(&self) -> u64;
   fn http_date(&self) -> String;
   fn request_id(&self) -> String;
+  /// A random value for each stream, as Envoy's stream ID.
+  fn random(&self) -> u64;
 }
 
 pub struct SystemEnvironment;
@@ -33,30 +38,37 @@ impl Environment for SystemEnvironment {
   fn request_id(&self) -> String {
     uuid::Uuid::new_v4().to_string()
   }
+
+  fn random(&self) -> u64 {
+    uuid::Uuid::new_v4().as_u64_pair().0
+  }
 }
 
 pub struct Settings {
   pub server_name: String,
-  pub generate_request_id: bool,
+  pub server_header: ServerHeader,
+  pub headers: HeaderSettings,
   pub max_request_headers_count: usize,
   pub max_request_headers_bytes: usize,
+  pub router: RouterSettings,
 }
 
 impl Default for Settings {
   fn default() -> Self {
     Self {
       server_name: "envoy".to_string(),
-      generate_request_id: true,
+      server_header: ServerHeader::default(),
+      headers: HeaderSettings::default(),
       max_request_headers_count: 100,
       max_request_headers_bytes: 60 * 1024,
+      router: RouterSettings::default(),
     }
   }
 }
 
 pub struct Shared {
   pub settings: Settings,
-  /// The cluster every request goes to.
-  pub cluster: String,
+  pub routes: Arc<RouteTable>,
   pub filters: Vec<Box<dyn HttpFilterFactory>>,
   pub env: Box<dyn Environment>,
 }
@@ -106,9 +118,6 @@ enum Upstream {
   },
 }
 
-/// The route timeout that Envoy's router advertises when none is configured.
-const DEFAULT_ROUTE_TIMEOUT_MS: &[u8] = b"15000";
-
 struct ActiveStream {
   id: StreamId,
   chain: FilterChain,
@@ -116,6 +125,8 @@ struct ActiveStream {
   request_sent: bool,
   upstream_response_done: bool,
   upstream_started_ms: u64,
+  /// The route and cluster the router forwarded the request with.
+  forwarded: Option<(Selected, String)>,
 }
 
 pub struct Connection {
@@ -129,6 +140,7 @@ pub struct Connection {
   closed: bool,
   /// Set by an error reply: the response says `connection: close` and the connection closes after.
   closing: bool,
+  downstream: DownstreamConnection,
 }
 
 impl Connection {
@@ -147,7 +159,13 @@ impl Connection {
       actions: Vec::new(),
       closed: false,
       closing: false,
+      downstream: DownstreamConnection::default(),
     }
+  }
+
+  /// The downstream connection's addresses and TLS state, which request headers depend on.
+  pub fn set_downstream(&mut self, downstream: DownstreamConnection) {
+    self.downstream = downstream;
   }
 
   pub fn is_closed(&self) -> bool {
@@ -189,10 +207,15 @@ impl Connection {
     if let Some(stream) = self.stream.as_mut() {
       stream.upstream_response_done = true;
       if !stream.chain.response_started() {
-        stream
-          .chain
-          .state_mut()
-          .request_local_reply(failure_reply(failure, transport_failure_reason));
+        let cluster_not_found_status = stream
+          .forwarded
+          .as_ref()
+          .map_or(503, |(s, _)| self.shared.routes.cluster_not_found_status(s));
+        stream.chain.state_mut().request_local_reply(failure_reply(
+          failure,
+          transport_failure_reason,
+          cluster_not_found_status,
+        ));
         let out = stream.chain.poll();
         self.apply(out);
         self.maybe_finish();
@@ -247,10 +270,20 @@ impl Connection {
             .env
             .now_millis()
             .saturating_sub(stream.upstream_started_ms);
-          headers.set_in_place(
-            b"x-envoy-upstream-service-time",
-            elapsed.to_string().as_bytes(),
-          );
+          if !self.shared.settings.router.suppress_envoy_headers {
+            headers.set_in_place(
+              b"x-envoy-upstream-service-time",
+              elapsed.to_string().as_bytes(),
+            );
+          }
+          if let Some((selected, _)) = &stream.forwarded {
+            let state = stream.chain.state();
+            let request = state.request_headers.as_ref().cloned().unwrap_or_default();
+            self
+              .shared
+              .routes
+              .finalize_response_headers(selected, &mut headers, &request);
+          }
           stream.chain.state_mut().response_headers = Some(headers);
           stream.chain.encode_headers(end_stream)
         },
@@ -333,11 +366,14 @@ impl Connection {
     }
     match &mut self.upstream {
       Upstream::None => {
+        let Some((_, cluster)) = self.stream.as_ref().and_then(|s| s.forwarded.as_ref()) else {
+          return;
+        };
         self.next_upstream_id += 1;
         let id = self.next_upstream_id;
         self.actions.push(Action::UpstreamConnect {
           id,
-          cluster: self.shared.cluster.clone(),
+          cluster: cluster.clone(),
         });
         self.upstream = Upstream::Connecting {
           id,
@@ -441,6 +477,7 @@ impl Connection {
       request_sent: false,
       upstream_response_done: false,
       upstream_started_ms: 0,
+      forwarded: None,
     }
   }
 
@@ -452,57 +489,38 @@ impl Connection {
     }
     self.mutate_request_headers(&mut headers);
     let mut stream = self.new_stream(id, Some(headers));
+    stream
+      .chain
+      .state_mut()
+      .set_route_table(self.shared.routes.clone(), self.shared.env.random());
     let out = stream.chain.decode_headers(end_stream);
     self.stream = Some(stream);
     self.apply(out);
   }
 
-  /// `ConnectionManagerUtility::mutateRequestHeaders` for a non-edge HTTP/1 listener.
+  /// `ConnectionManagerUtility::mutateRequestHeaders`.
   fn mutate_request_headers(&self, h: &mut HeaderMap) {
-    let is_upgrade = h.has_token(b"connection", b"upgrade") && h.contains(b"upgrade");
-    if !is_upgrade {
-      h.remove(b"connection");
-      h.remove(b"upgrade");
-      if h.contains(b"te") {
-        if h.has_token(b"te", b"trailers") {
-          h.set_in_place(b"te", b"trailers");
-        } else {
-          h.remove(b"te");
-        }
-      }
-    }
-    h.remove(b"x-envoy-internal");
-    h.remove(b"keep-alive");
-    h.remove(b"proxy-connection");
-    h.remove(b"transfer-encoding");
-    if !h.contains(b"x-forwarded-proto") {
-      h.add(b"x-forwarded-proto", b"http");
-    }
-    if !h.contains(b":scheme") {
-      let scheme: &[u8] = match h.get(b"x-forwarded-proto") {
-        Some(p) if p.eq_ignore_ascii_case(b"https") => b"https",
-        _ => b"http",
-      };
-      h.add(b":scheme", scheme);
-    }
-    if self.shared.settings.generate_request_id
-      && h.get(b"x-request-id").is_none_or(|v| v.is_empty())
-    {
-      h.set_in_place(b"x-request-id", self.shared.env.request_id().as_bytes());
-    }
+    let env = &self.shared.env;
+    request_headers::mutate_request_headers(
+      h,
+      &self.downstream,
+      &self.shared.settings.headers,
+      || env.request_id(),
+    );
   }
 
   /// `ActiveStream::encodeHeaders` and `mutateResponseHeaders`.
-  fn finalize_response_headers(&self, h: &mut HeaderMap) {
+  fn finalize_response_headers(&self, h: &mut HeaderMap, request: Option<&HeaderMap>) {
     if !h.contains(b"date") {
       h.add(b"date", self.shared.env.http_date().as_bytes());
     }
-    h.set_in_place(b"server", self.shared.settings.server_name.as_bytes());
-    h.remove(b"connection");
-    h.remove(b"upgrade");
-    h.remove(b"transfer-encoding");
-    h.remove(b"keep-alive");
-    h.remove(b"proxy-connection");
+    let server = self.shared.settings.server_name.as_bytes();
+    match self.shared.settings.server_header {
+      ServerHeader::Overwrite => h.set_in_place(b"server", server),
+      ServerHeader::AppendIfAbsent if !h.contains(b"server") => h.add(b"server", server),
+      ServerHeader::AppendIfAbsent | ServerHeader::PassThrough => {},
+    }
+    request_headers::mutate_response_headers(h, request, &self.shared.settings.headers);
     if self.closing || !self.codec.keep_alive() {
       h.add(b"connection", b"close");
     }
@@ -517,14 +535,38 @@ impl Connection {
       let mut buf = Vec::new();
       let upstream = match output {
         ChainOutput::RequestHeaders { end_stream } => {
+          let state = stream.chain.state_mut();
+          let selected = state.route().cloned();
+          let h = state.request_headers.get_or_insert_with(HeaderMap::new);
+          match self
+            .shared
+            .routes
+            .decide(selected.as_ref(), h, &self.shared.settings.router)
+          {
+            Decision::Reply {
+              status,
+              body,
+              headers,
+              details,
+            } => {
+              stream.upstream_response_done = true;
+              stream
+                .chain
+                .state_mut()
+                .request_local_reply(router_reply_with(status, body, headers, details));
+              let out = stream.chain.poll();
+              self.apply(out);
+              continue;
+            },
+            Decision::Forward { cluster } => {
+              stream.forwarded = selected.map(|s| (s, cluster));
+            },
+          }
           let h = stream
             .chain
             .state_mut()
             .request_headers
             .get_or_insert_with(HeaderMap::new);
-          if !h.contains(b"x-envoy-expected-rq-timeout-ms") {
-            h.add(b"x-envoy-expected-rq-timeout-ms", DEFAULT_ROUTE_TIMEOUT_MS);
-          }
           self.client.encode_request_headers(h, end_stream, &mut buf);
           stream.sent_upstream = true;
           stream.request_sent = end_stream;
@@ -554,7 +596,8 @@ impl Connection {
             .response_headers
             .clone()
             .unwrap_or_default();
-          self.finalize_response_headers(&mut h);
+          let request = stream.chain.state().request_headers.clone();
+          self.finalize_response_headers(&mut h, request.as_ref());
           self.codec.encode_headers(id, &h, end_stream, &mut buf);
           false
         },
@@ -656,12 +699,21 @@ impl Connection {
 
 /// A local reply from the router, which no filter sent, so every encoder filter sees it.
 fn router_reply(status: u32, body: String, details: String) -> LocalReplyRequest {
+  router_reply_with(status, body.into_bytes(), vec![], &details)
+}
+
+fn router_reply_with(
+  status: u32,
+  body: Vec<u8>,
+  headers: Vec<(Vec<u8>, Vec<u8>)>,
+  details: &str,
+) -> LocalReplyRequest {
   LocalReplyRequest {
     filter_index: usize::MAX,
     status,
-    headers: vec![],
-    body: body.into_bytes(),
-    details,
+    headers,
+    body,
+    details: details.to_string(),
   }
 }
 
@@ -691,10 +743,18 @@ fn upstream_reset_reply(
 }
 
 /// The router's reply when it cannot get an upstream connection.
-fn failure_reply(failure: UpstreamFailure, transport_failure_reason: &str) -> LocalReplyRequest {
+fn failure_reply(
+  failure: UpstreamFailure,
+  transport_failure_reason: &str,
+  cluster_not_found_status: u32,
+) -> LocalReplyRequest {
   let reason = match failure {
     UpstreamFailure::ClusterNotFound => {
-      return router_reply(503, String::new(), "cluster_not_found".to_string())
+      return router_reply(
+        cluster_not_found_status,
+        String::new(),
+        "cluster_not_found".to_string(),
+      )
     },
     UpstreamFailure::NoHealthyUpstream => {
       return router_reply(
@@ -771,6 +831,10 @@ mod tests {
 
     fn request_id(&self) -> String {
       "RID".to_string()
+    }
+
+    fn random(&self) -> u64 {
+      0
     }
   }
 
@@ -877,7 +941,7 @@ mod tests {
     let log = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::new(Shared {
       settings: Settings::default(),
-      cluster: "backend".to_string(),
+      routes: Arc::new(RouteTable::new(&route_to("backend")).unwrap()),
       filters: vec![Box::new(TestFactory {
         behavior,
         log: log.clone(),
@@ -887,6 +951,24 @@ mod tests {
       }),
     });
     (Connection::new(shared), log)
+  }
+
+  fn route_to(cluster: &str) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+    use envoy_types::pb::envoy::config::route::v3::*;
+    crate::with(|rc: &mut RouteConfiguration| {
+      rc.virtual_hosts = vec![crate::with(|vh: &mut VirtualHost| {
+        vh.domains = vec!["*".to_string()];
+        vh.routes = vec![crate::with(|r: &mut Route| {
+          r.r#match = Some(crate::with(|m: &mut RouteMatch| {
+            m.path_specifier = Some(route_match::PathSpecifier::Prefix("/".to_string()));
+          }));
+          r.action = Some(route::Action::Route(crate::with(|a: &mut RouteAction| {
+            a.cluster_specifier =
+              Some(route_action::ClusterSpecifier::Cluster(cluster.to_string()));
+          })));
+        })];
+      })];
+    })
   }
 
   fn text(actions: &[Action]) -> Vec<String> {
@@ -1354,19 +1436,19 @@ mod tests {
   #[test]
   fn details_of_router_replies() {
     assert_eq!(
-      failure_reply(UpstreamFailure::ClusterNotFound, "").details,
+      failure_reply(UpstreamFailure::ClusterNotFound, "", 503).details,
       "cluster_not_found"
     );
     assert_eq!(
-      failure_reply(UpstreamFailure::NoHealthyUpstream, "").details,
+      failure_reply(UpstreamFailure::NoHealthyUpstream, "", 503).details,
       "no_healthy_upstream"
     );
     assert_eq!(
-      failure_reply(UpstreamFailure::Timeout, "").details,
+      failure_reply(UpstreamFailure::Timeout, "", 503).details,
       "upstream_reset_before_response_started{connection_timeout}"
     );
     assert_eq!(
-      failure_reply(UpstreamFailure::RemoteConnectionFailure, "a b\tc").details,
+      failure_reply(UpstreamFailure::RemoteConnectionFailure, "a b\tc", 503).details,
       "upstream_reset_before_response_started{remote_connection_failure|a_b_c}"
     );
   }

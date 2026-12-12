@@ -2,6 +2,8 @@
 //! [`crate::filter::FilterCallbacks`] while one of their hooks runs.
 
 use crate::headers::HeaderMap;
+use crate::router::{RouteTable, Selected};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -26,6 +28,26 @@ pub struct LocalReplyRequest {
   pub details: String,
 }
 
+/// The stream's route, picked when the request headers arrive and again after a filter clears
+/// the route cache.
+#[derive(Default)]
+pub struct RouteCache {
+  pub table: Option<Arc<RouteTable>>,
+  /// Picks among weighted clusters and samples runtime fractions, as Envoy's stream ID does.
+  pub random: u64,
+  pub selected: Option<Selected>,
+  pub cleared: bool,
+}
+
+impl std::fmt::Debug for RouteCache {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("RouteCache")
+      .field("selected", &self.selected)
+      .field("cleared", &self.cleared)
+      .finish()
+  }
+}
+
 #[derive(Debug, Default)]
 pub struct StreamState {
   pub request_headers: Option<HeaderMap>,
@@ -40,6 +62,7 @@ pub struct StreamState {
   pub continue_requests: Vec<(Direction, usize)>,
   pub in_local_reply_hook: bool,
   pub completed: bool,
+  pub route: RouteCache,
 }
 
 impl StreamState {
@@ -69,6 +92,52 @@ impl StreamState {
   pub fn request_local_reply(&mut self, reply: LocalReplyRequest) {
     if self.stream_control_allowed() && self.local_reply.is_none() {
       self.local_reply = Some(reply);
+    }
+  }
+
+  /// Picks the route from the request headers.
+  pub fn set_route_table(&mut self, table: Arc<RouteTable>, random: u64) {
+    self.route = RouteCache {
+      selected: self
+        .request_headers
+        .as_ref()
+        .and_then(|h| table.route(h, random)),
+      table: Some(table),
+      random,
+      cleared: false,
+    };
+  }
+
+  /// The stream's route, picked again if the cache was cleared.
+  pub fn route(&mut self) -> Option<&Selected> {
+    if self.route.cleared {
+      self.route.cleared = false;
+      self.route.selected = match (&self.route.table, &self.request_headers) {
+        (Some(t), Some(h)) => t.route(h, self.route.random),
+        _ => None,
+      };
+    }
+    self.route.selected.as_ref()
+  }
+
+  /// `finalizeLocalReplyHeaders`: a local reply gets the response header changes of a route
+  /// that forwards. A redirect or direct response adds its own.
+  pub fn apply_route_response_headers(&mut self, h: &mut HeaderMap) {
+    let Some(table) = self.route.table.clone() else {
+      return;
+    };
+    let Some(selected) = self.route().cloned() else {
+      return;
+    };
+    if table.is_route_entry(&selected) {
+      let request = self.request_headers.clone().unwrap_or_default();
+      table.finalize_response_headers(&selected, h, &request);
+    }
+  }
+
+  pub fn clear_route_cache(&mut self) {
+    if self.route.table.is_some() {
+      self.route.cleared = true;
     }
   }
 

@@ -19,3 +19,4 @@ libc = { workspace = true }
 libloading = { workspace = true }
 envoy-types = { workspace = true }
 prost = { workspace = true }
+regex = { workspace = true }

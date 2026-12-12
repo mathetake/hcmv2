@@ -260,6 +260,40 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_continue_e
   with_callbacks(filter_envoy_ptr, (), |cb| cb.continue_encoding());
 }
 
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_clear_route_cache(
+  filter_envoy_ptr: *mut c_void,
+) {
+  with_callbacks(filter_envoy_ptr, (), |cb| cb.clear_route_cache());
+}
+
+/// The cluster name stays valid until the route changes, as in Envoy.
+///
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr` and `result`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_cluster_name(
+  filter_envoy_ptr: *mut c_void,
+  result: *mut EnvoyBuffer,
+) -> bool {
+  let found = with_callbacks(filter_envoy_ptr, None, |cb| {
+    cb.cluster_name().map(|c| envoy_buffer(c.as_bytes()))
+  });
+  match (found, result.as_mut()) {
+    (Some(buffer), Some(out)) => {
+      *out = buffer;
+      true
+    },
+    (_, Some(out)) => {
+      *out = NULL_BUFFER;
+      false
+    },
+    _ => false,
+  }
+}
+
 /// Checks that the modules HCM v2 loads will bind to the callbacks of this copy of HCM v2.
 pub fn check_callbacks_visible() -> Result<(), String> {
   const SYMBOL: &[u8] = b"envoy_dynamic_module_v2_callback_http_get_header\0";

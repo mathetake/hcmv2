@@ -63,6 +63,13 @@ pub trait FilterCallbacks {
   fn continue_decoding(&mut self);
   /// Resumes response iteration that this filter stopped, once the hook returns.
   fn continue_encoding(&mut self);
+  /// Makes the router pick the route again from the request headers as they are then. The route
+  /// is first picked when the request headers arrive, before any filter runs.
+  fn clear_route_cache(&mut self) {}
+  /// The cluster the request is routed to, if its route forwards it.
+  fn cluster_name(&mut self) -> Option<&str> {
+    None
+  }
 }
 
 /// One filter instance for one stream. Every hook has a default that continues.

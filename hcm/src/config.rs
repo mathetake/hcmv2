@@ -4,16 +4,22 @@
 //! Fields that HCM v2 does not act on yet are reported by [`Config::unsupported`] rather than
 //! rejected, so that existing configurations load.
 
-use envoy_types::pb::envoy::config::route::v3::route::Action;
-use envoy_types::pb::envoy::config::route::v3::route_action::ClusterSpecifier;
+use crate::request_headers::{CidrRange, ForwardClientCert, HeaderSettings, InternalAddresses};
+use crate::router::{self, RouterSettings};
+use envoy_types::pb::envoy::config::core::v3::scheme_header_transformation::Transformation;
 use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
+use envoy_types::pb::envoy::extensions::filters::http::router::v3::Router;
 use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::{
-  http_connection_manager::{CodecType, RouteSpecifier},
+  http_connection_manager::{
+    CodecType,
+    ForwardClientCertDetails,
+    RouteSpecifier,
+    ServerHeaderTransformation,
+  },
   http_filter::ConfigType,
   HttpConnectionManager,
 };
 use prost::Message;
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 pub const ROUTER_TYPE_URL: &str =
@@ -24,17 +30,29 @@ pub struct Config {
   pub stat_prefix: String,
   /// The `server` response header.
   pub server_name: String,
-  /// The cluster every request goes to: the one cluster the route configuration names.
-  pub cluster: String,
+  pub route_config: RouteConfiguration,
   /// The HTTP filters before the router, which HCM v2 itself stands for.
   pub http_filters: Vec<HttpFilter>,
-  pub generate_request_id: bool,
+  pub router: RouterSettings,
+  pub headers: HeaderSettings,
+  pub server_header: ServerHeader,
   pub max_request_headers_kb: u32,
   pub max_request_headers_count: u32,
   /// How long the connection waits for the client to close first after an error reply.
   pub delayed_close_timeout: Duration,
   /// The names of the fields that are set but that HCM v2 does not act on yet.
   pub unsupported: Vec<&'static str>,
+  /// The route configuration fields that are set but not acted on.
+  pub ignored_route_fields: Vec<String>,
+}
+
+/// `server_header_transformation`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServerHeader {
+  #[default]
+  Overwrite,
+  AppendIfAbsent,
+  PassThrough,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,8 +78,8 @@ impl Config {
         ))
       },
     }
-    let cluster = match &hcm.route_specifier {
-      Some(RouteSpecifier::RouteConfig(rc)) => single_cluster(rc)?,
+    let route_config = match &hcm.route_specifier {
+      Some(RouteSpecifier::RouteConfig(rc)) => rc.clone(),
       Some(RouteSpecifier::Rds(_)) => return Err("rds is not supported yet".to_string()),
       Some(RouteSpecifier::ScopedRoutes(_)) => {
         return Err("scoped_routes is not supported yet".to_string())
@@ -69,8 +87,9 @@ impl Config {
       None => return Err("route_config is required".to_string()),
       Some(_) => return Err("this route specifier is not supported yet".to_string()),
     };
-    let http_filters = http_filters(&hcm)?;
+    let (http_filters, router) = http_filters(&hcm)?;
     let common = hcm.common_http_protocol_options.unwrap_or_default();
+    let headers = header_settings(&hcm, &route_config)?;
     Ok(Self {
       stat_prefix: hcm.stat_prefix.clone(),
       server_name: if hcm.server_name.is_empty() {
@@ -78,9 +97,19 @@ impl Config {
       } else {
         hcm.server_name.clone()
       },
-      cluster,
+      ignored_route_fields: router::ignored_fields(&route_config),
+      route_config,
       http_filters,
-      generate_request_id: hcm.generate_request_id.as_ref().is_none_or(|v| v.value),
+      router: RouterSettings {
+        suppress_envoy_headers: router.suppress_envoy_headers,
+        respect_expected_rq_timeout: router.respect_expected_rq_timeout,
+      },
+      headers,
+      server_header: match ServerHeaderTransformation::try_from(hcm.server_header_transformation) {
+        Ok(ServerHeaderTransformation::AppendIfAbsent) => ServerHeader::AppendIfAbsent,
+        Ok(ServerHeaderTransformation::PassThrough) => ServerHeader::PassThrough,
+        _ => ServerHeader::Overwrite,
+      },
       max_request_headers_kb: hcm.max_request_headers_kb.as_ref().map_or(60, |v| v.value),
       max_request_headers_count: common.max_headers_count.as_ref().map_or(100, |v| v.value),
       delayed_close_timeout: hcm.delayed_close_timeout.as_ref().map_or(
@@ -92,51 +121,78 @@ impl Config {
           )
         },
       ),
-      unsupported: unsupported_fields(hcm),
+      unsupported: unsupported_fields(hcm)
+        .into_iter()
+        .chain(unsupported_router_fields(router))
+        .collect(),
     })
   }
 }
 
-/// The cluster of every route. Until HCM v2 routes each request itself, they must all be the same.
-fn single_cluster(rc: &RouteConfiguration) -> Result<String, String> {
-  let mut clusters = BTreeSet::new();
-  for vh in &rc.virtual_hosts {
-    for r in &vh.routes {
-      match &r.action {
-        Some(Action::Route(ra)) => match &ra.cluster_specifier {
-          Some(ClusterSpecifier::Cluster(c)) => {
-            clusters.insert(c.clone());
-          },
-          _ => {
-            return Err(format!(
-              "route '{}' in virtual host '{}': only a fixed cluster is supported yet",
-              r.name, vh.name
-            ))
-          },
-        },
-        _ => {
-          return Err(format!(
-            "route '{}' in virtual host '{}': only route actions are supported yet",
-            r.name, vh.name
-          ))
-        },
+fn header_settings(
+  hcm: &HttpConnectionManager,
+  route_config: &RouteConfiguration,
+) -> Result<HeaderSettings, String> {
+  let internal_addresses = match &hcm.internal_address_config {
+    None => None,
+    Some(c) => Some(InternalAddresses {
+      cidr_ranges: c
+        .cidr_ranges
+        .iter()
+        .map(|r| {
+          CidrRange::new(
+            &r.address_prefix,
+            r.prefix_len.as_ref().map_or(0, |v| v.value),
+          )
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("internal_address_config: {e}"))?,
+    }),
+  };
+  let scheme_to_set = match hcm
+    .scheme_header_transformation
+    .as_ref()
+    .and_then(|t| t.transformation.as_ref())
+  {
+    Some(Transformation::SchemeToOverwrite(s)) => {
+      if s != "http" && s != "https" {
+        return Err(format!(
+          "scheme_header_transformation: scheme_to_overwrite must be http or https, not '{s}'"
+        ));
       }
-    }
-  }
-  let mut clusters = clusters.into_iter();
-  match (clusters.next(), clusters.next()) {
-    (Some(c), None) => Ok(c),
-    (None, _) => Err("route_config routes to no cluster".to_string()),
-    (Some(_), Some(_)) => {
-      Err("route_config routes to more than one cluster, which is not supported yet".to_string())
+      Some(s.clone())
     },
-  }
+    _ => None,
+  };
+  Ok(HeaderSettings {
+    use_remote_address: hcm.use_remote_address.as_ref().is_some_and(|v| v.value),
+    xff_num_trusted_hops: hcm.xff_num_trusted_hops,
+    skip_xff_append: hcm.skip_xff_append,
+    via: hcm.via.clone(),
+    internal_addresses,
+    scheme_to_set,
+    append_x_forwarded_port: hcm.append_x_forwarded_port,
+    generate_request_id: hcm.generate_request_id.as_ref().is_none_or(|v| v.value),
+    preserve_external_request_id: hcm.preserve_external_request_id,
+    always_set_request_id_in_response: hcm.always_set_request_id_in_response,
+    forward_client_cert: match ForwardClientCertDetails::try_from(hcm.forward_client_cert_details) {
+      Ok(ForwardClientCertDetails::ForwardOnly) => ForwardClientCert::ForwardOnly,
+      Ok(ForwardClientCertDetails::AlwaysForwardOnly) => ForwardClientCert::AlwaysForwardOnly,
+      _ => ForwardClientCert::Sanitize,
+    },
+    internal_only_headers: route_config
+      .internal_only_headers
+      .iter()
+      .map(|h| h.to_ascii_lowercase().into_bytes())
+      .collect(),
+  })
 }
 
-/// The filters before the router. As in Envoy, an empty list means the router alone, and the
-/// router must come last.
-fn http_filters(hcm: &HttpConnectionManager) -> Result<Vec<HttpFilter>, String> {
+/// The filters before the router, and the router's own configuration. As in Envoy, an empty list
+/// means the router alone, and the router must come last.
+fn http_filters(hcm: &HttpConnectionManager) -> Result<(Vec<HttpFilter>, Router), String> {
   let mut filters = Vec::new();
+  let mut router = Router::default();
   let mut saw_router = hcm.http_filters.is_empty();
   for f in &hcm.http_filters {
     if saw_router {
@@ -165,6 +221,12 @@ fn http_filters(hcm: &HttpConnectionManager) -> Result<Vec<HttpFilter>, String> 
       },
     };
     if any.type_url == ROUTER_TYPE_URL {
+      router = Router::decode(any.value.as_slice()).map_err(|e| {
+        format!(
+          "HTTP filter '{}': invalid router configuration: {e}",
+          f.name
+        )
+      })?;
       saw_router = true;
       continue;
     }
@@ -178,7 +240,21 @@ fn http_filters(hcm: &HttpConnectionManager) -> Result<Vec<HttpFilter>, String> 
   if !saw_router {
     return Err("the last HTTP filter must be the router".to_string());
   }
-  Ok(filters)
+  Ok((filters, router))
+}
+
+fn unsupported_router_fields(router: Router) -> Vec<&'static str> {
+  let mut fields = Vec::new();
+  if !router.strict_check_headers.is_empty() {
+    fields.push("router.strict_check_headers");
+  }
+  if !router.upstream_log.is_empty() {
+    fields.push("router.upstream_log");
+  }
+  if !router.upstream_http_filters.is_empty() {
+    fields.push("router.upstream_http_filters");
+  }
+  fields
 }
 
 /// `HttpConnectionManager` field numbers and names.
@@ -253,6 +329,34 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.http_filters.clear();
   hcm.server_name.clear();
   hcm.generate_request_id = None;
+  hcm.use_remote_address = None;
+  hcm.xff_num_trusted_hops = 0;
+  hcm.skip_xff_append = false;
+  hcm.via.clear();
+  if hcm
+    .internal_address_config
+    .as_ref()
+    .is_some_and(|c| !c.unix_sockets)
+  {
+    hcm.internal_address_config = None;
+  }
+  if hcm
+    .scheme_header_transformation
+    .as_ref()
+    .is_some_and(|t| !t.match_upstream)
+  {
+    hcm.scheme_header_transformation = None;
+  }
+  hcm.append_x_forwarded_port = false;
+  hcm.preserve_external_request_id = false;
+  hcm.always_set_request_id_in_response = false;
+  if !matches!(
+    ForwardClientCertDetails::try_from(hcm.forward_client_cert_details),
+    Ok(ForwardClientCertDetails::AppendForward | ForwardClientCertDetails::SanitizeSet)
+  ) {
+    hcm.forward_client_cert_details = 0;
+  }
+  hcm.server_header_transformation = 0;
   hcm.max_request_headers_kb = None;
   hcm.delayed_close_timeout = None;
   if let Some(common) = &mut hcm.common_http_protocol_options {
@@ -305,10 +409,20 @@ fn field_numbers(mut buf: &[u8]) -> Vec<u32> {
 mod tests {
   use super::*;
   use crate::with;
-  use envoy_types::pb::envoy::config::core::v3::HttpProtocolOptions;
-  use envoy_types::pb::envoy::config::route::v3::{Route, RouteAction, VirtualHost};
+  use envoy_types::pb::envoy::config::core::v3::{
+    CidrRange as ProtoCidrRange,
+    HttpProtocolOptions,
+    SchemeHeaderTransformation,
+  };
+  use envoy_types::pb::envoy::config::route::v3::{
+    route::Action,
+    route_action::ClusterSpecifier,
+    Route,
+    RouteAction,
+    VirtualHost,
+  };
   use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::{
-    http_connection_manager::Tracing,
+    http_connection_manager::{InternalAddressConfig, Tracing},
     HttpFilter as ProtoHttpFilter,
   };
   use envoy_types::pb::google::protobuf::{Any, BoolValue, UInt32Value};
@@ -345,7 +459,48 @@ mod tests {
   }
 
   fn router() -> ProtoHttpFilter {
-    filter("envoy.filters.http.router", ROUTER_TYPE_URL)
+    router_with(Router::default())
+  }
+
+  fn router_with(config: Router) -> ProtoHttpFilter {
+    with(|f: &mut ProtoHttpFilter| {
+      f.name = "envoy.filters.http.router".to_string();
+      f.config_type = Some(ConfigType::TypedConfig(with(|a: &mut Any| {
+        a.type_url = ROUTER_TYPE_URL.to_string();
+        a.value = config.encode_to_vec();
+      })));
+    })
+  }
+
+  #[test]
+  fn router_settings() {
+    let mut h = base();
+    h.http_filters = vec![router_with(with(|r: &mut Router| {
+      r.suppress_envoy_headers = true;
+      r.respect_expected_rq_timeout = true;
+      r.strict_check_headers = vec!["x-envoy-max-retries".to_string()];
+      r.upstream_http_filters = vec![router()];
+    }))];
+    let c = parse(&h).unwrap();
+    assert_eq!(
+      c.router,
+      RouterSettings {
+        suppress_envoy_headers: true,
+        respect_expected_rq_timeout: true,
+      }
+    );
+    assert_eq!(
+      c.unsupported,
+      vec![
+        "router.strict_check_headers",
+        "router.upstream_http_filters"
+      ]
+    );
+    assert_eq!(parse(&base()).unwrap().router, RouterSettings::default());
+    h.http_filters = vec![filter("r", ROUTER_TYPE_URL)];
+    assert!(parse(&h)
+      .unwrap_err()
+      .contains("'r': invalid router configuration"));
   }
 
   fn base() -> HttpConnectionManager {
@@ -369,9 +524,9 @@ mod tests {
     let c = parse(&base()).unwrap();
     assert_eq!(c.stat_prefix, "ingress");
     assert_eq!(c.server_name, "envoy");
-    assert_eq!(c.cluster, "backend");
+    assert_eq!(c.route_config, route_config(&["backend"]));
     assert!(c.http_filters.is_empty());
-    assert!(c.generate_request_id);
+    assert!(c.headers.generate_request_id);
     assert_eq!(c.max_request_headers_kb, 60);
     assert_eq!(c.max_request_headers_count, 100);
     assert_eq!(c.delayed_close_timeout, Duration::from_secs(1));
@@ -401,7 +556,7 @@ mod tests {
     ];
     let c = parse(&hcm).unwrap();
     assert_eq!(c.server_name, "custom");
-    assert!(!c.generate_request_id);
+    assert!(!c.headers.generate_request_id);
     assert_eq!(c.max_request_headers_kb, 8);
     assert_eq!(c.max_request_headers_count, 7);
     assert_eq!(c.delayed_close_timeout, Duration::ZERO);
@@ -435,22 +590,106 @@ mod tests {
   #[test]
   fn unsupported_fields_are_reported() {
     let mut hcm = base();
-    hcm.via = "proxy".to_string();
+    hcm.proxy_100_continue = true;
     hcm.tracing = Some(Tracing::default());
-    hcm.xff_num_trusted_hops = 1;
     hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
       o.max_headers_count = u32_value(7);
       o.max_requests_per_connection = u32_value(1);
     }));
+    hcm.internal_address_config = Some(with(|c: &mut InternalAddressConfig| c.unix_sockets = true));
+    hcm.scheme_header_transformation = Some(with(|t: &mut SchemeHeaderTransformation| {
+      t.match_upstream = true
+    }));
+    hcm.forward_client_cert_details = ForwardClientCertDetails::SanitizeSet as i32;
     assert_eq!(
       parse(&hcm).unwrap().unsupported,
       vec![
         "tracing",
-        "xff_num_trusted_hops",
-        "via",
-        "common_http_protocol_options"
+        "forward_client_cert_details",
+        "proxy_100_continue",
+        "internal_address_config",
+        "common_http_protocol_options",
+        "scheme_header_transformation"
       ]
     );
+  }
+
+  #[test]
+  fn header_settings() {
+    let mut hcm = base();
+    hcm.use_remote_address = Some(with(|v: &mut BoolValue| v.value = true));
+    hcm.xff_num_trusted_hops = 2;
+    hcm.skip_xff_append = true;
+    hcm.via = "proxy".to_string();
+    hcm.internal_address_config = Some(with(|c: &mut InternalAddressConfig| {
+      c.cidr_ranges = vec![with(|r: &mut ProtoCidrRange| {
+        r.address_prefix = "10.0.0.0".to_string();
+        r.prefix_len = u32_value(8);
+      })];
+    }));
+    hcm.scheme_header_transformation = Some(with(|t: &mut SchemeHeaderTransformation| {
+      t.transformation = Some(Transformation::SchemeToOverwrite("https".to_string()));
+    }));
+    hcm.append_x_forwarded_port = true;
+    hcm.preserve_external_request_id = true;
+    hcm.always_set_request_id_in_response = true;
+    hcm.forward_client_cert_details = ForwardClientCertDetails::AlwaysForwardOnly as i32;
+    hcm.server_header_transformation = ServerHeaderTransformation::PassThrough as i32;
+    if let Some(RouteSpecifier::RouteConfig(rc)) = &mut hcm.route_specifier {
+      rc.internal_only_headers = vec!["X-Secret".to_string()];
+    }
+    let c = parse(&hcm).unwrap();
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    assert_eq!(c.server_header, ServerHeader::PassThrough);
+    assert_eq!(
+      c.headers,
+      HeaderSettings {
+        use_remote_address: true,
+        xff_num_trusted_hops: 2,
+        skip_xff_append: true,
+        via: "proxy".to_string(),
+        internal_addresses: Some(InternalAddresses {
+          cidr_ranges: vec![CidrRange::new("10.0.0.0", 8).unwrap()],
+        }),
+        scheme_to_set: Some("https".to_string()),
+        append_x_forwarded_port: true,
+        generate_request_id: true,
+        preserve_external_request_id: true,
+        always_set_request_id_in_response: true,
+        forward_client_cert: ForwardClientCert::AlwaysForwardOnly,
+        internal_only_headers: vec![b"x-secret".to_vec()],
+      }
+    );
+    assert_eq!(parse(&base()).unwrap().headers, HeaderSettings::default());
+    assert_eq!(
+      parse(&base()).unwrap().server_header,
+      ServerHeader::Overwrite
+    );
+    hcm.server_header_transformation = ServerHeaderTransformation::AppendIfAbsent as i32;
+    hcm.forward_client_cert_details = ForwardClientCertDetails::ForwardOnly as i32;
+    let c = parse(&hcm).unwrap();
+    assert_eq!(c.server_header, ServerHeader::AppendIfAbsent);
+    assert_eq!(
+      c.headers.forward_client_cert,
+      ForwardClientCert::ForwardOnly
+    );
+
+    let mut bad = hcm.clone();
+    bad.scheme_header_transformation = Some(with(|t: &mut SchemeHeaderTransformation| {
+      t.transformation = Some(Transformation::SchemeToOverwrite("ftp".to_string()));
+    }));
+    assert!(parse(&bad)
+      .unwrap_err()
+      .contains("must be http or https, not 'ftp'"));
+    let mut bad = hcm;
+    bad.internal_address_config = Some(with(|c: &mut InternalAddressConfig| {
+      c.cidr_ranges = vec![with(|r: &mut ProtoCidrRange| {
+        r.address_prefix = "x".to_string()
+      })];
+    }));
+    assert!(parse(&bad)
+      .unwrap_err()
+      .contains("internal_address_config: malformed IP address: x"));
   }
 
   #[test]
@@ -474,20 +713,6 @@ mod tests {
       err(&|h| h.route_specifier = Some(RouteSpecifier::Rds(Default::default())))
         .contains("rds is not supported yet")
     );
-    assert!(err(&|h| {
-      h.route_specifier = Some(RouteSpecifier::RouteConfig(route_config(&["a", "b"])))
-    })
-    .contains("more than one cluster"));
-    assert!(
-      err(&|h| h.route_specifier = Some(RouteSpecifier::RouteConfig(route_config(&[]))))
-        .contains("no cluster")
-    );
-    assert!(err(&|h| {
-      let mut rc = route_config(&["a"]);
-      rc.virtual_hosts[0].routes[0].action = None;
-      h.route_specifier = Some(RouteSpecifier::RouteConfig(rc));
-    })
-    .contains("only route actions are supported yet"));
     assert!(
       err(&|h| h.http_filters = vec![filter("a", "type.googleapis.com/a.A")])
         .contains("must be the router")

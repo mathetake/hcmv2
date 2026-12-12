@@ -74,6 +74,20 @@ impl HeaderMap {
     }
   }
 
+  /// Appends `value` to the first `key`'s value after `delimiter`, or adds it, as Envoy's
+  /// inline `append*` setters do.
+  pub fn append_value(&mut self, key: &[u8], value: &[u8], delimiter: &[u8]) {
+    match self.position(key) {
+      Some(pos) if !self.entries[pos].1.is_empty() => {
+        let v = &mut self.entries[pos].1;
+        v.extend_from_slice(delimiter);
+        v.extend_from_slice(value);
+      },
+      Some(pos) => self.entries[pos].1 = value.to_vec(),
+      None => self.add(key, value),
+    }
+  }
+
   pub fn remove(&mut self, key: &[u8]) -> bool {
     let before = self.entries.len();
     self.entries.retain(|(k, _)| !k.eq_ignore_ascii_case(key));

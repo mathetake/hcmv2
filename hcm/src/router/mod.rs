@@ -1,0 +1,1155 @@
+//! Envoy's routing (`source/common/router/config_impl.cc`): a `RouteConfiguration` picks a virtual
+//! host by the request's authority, then the first of its routes that matches the request. The
+//! route's action forwards the request to a cluster, redirects it, or answers it directly.
+
+mod ignored;
+pub mod matcher;
+pub mod mutation;
+
+use crate::headers::HeaderMap;
+use envoy_types::pb::envoy::config::core::v3::data_source::Specifier as DataSpecifier;
+use envoy_types::pb::envoy::config::route::v3::redirect_action::{
+  PathRewriteSpecifier,
+  RedirectResponseCode,
+  SchemeRewriteSpecifier,
+};
+use envoy_types::pb::envoy::config::route::v3::route::Action;
+use envoy_types::pb::envoy::config::route::v3::route_action::{
+  ClusterNotFoundResponseCode,
+  ClusterSpecifier,
+  HostRewriteSpecifier,
+};
+use envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier;
+use envoy_types::pb::envoy::config::route::v3::virtual_host::TlsRequirementType;
+use envoy_types::pb::envoy::config::route::v3::weighted_cluster::{
+  cluster_weight,
+  RandomValueSpecifier,
+};
+use envoy_types::pb::envoy::config::route::v3::{
+  RedirectAction,
+  Route as RouteProto,
+  RouteAction,
+  RouteConfiguration,
+  VirtualHost as VirtualHostProto,
+};
+use envoy_types::pb::envoy::r#type::matcher::v3::RegexMatchAndSubstitute;
+use envoy_types::pb::envoy::r#type::v3::fractional_percent::DenominatorType;
+pub use ignored::ignored_fields;
+use matcher::{full_regex, headers_match, query_params, HeaderMatcher, QueryParameterMatcher};
+use mutation::HeaderMutations;
+use regex::Regex;
+use std::collections::HashMap;
+
+/// The route timeout when a route sets none.
+const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+
+pub struct RouteTable {
+  vhosts: Vec<VirtualHost>,
+  exact: HashMap<String, usize>,
+  /// `*suffix` domains, longest first.
+  suffixes: Vec<(String, usize)>,
+  /// `prefix*` domains, longest first.
+  prefixes: Vec<(String, usize)>,
+  default: Option<usize>,
+  ignore_port: bool,
+  ignore_path_parameters: bool,
+  /// `vhost_header`, or `:authority`.
+  host_header: Vec<u8>,
+  request_mutations: HeaderMutations,
+  response_mutations: HeaderMutations,
+  most_specific_wins: bool,
+}
+
+struct VirtualHost {
+  routes: Vec<Route>,
+  require_tls: TlsRequirementType,
+  /// The virtual host's retry policy's `per_try_timeout`, for routes without a retry policy.
+  per_try_timeout_ms: Option<u64>,
+  request_mutations: HeaderMutations,
+  response_mutations: HeaderMutations,
+}
+
+struct Route {
+  path: PathMatcher,
+  case_sensitive: bool,
+  headers: Vec<HeaderMatcher>,
+  query_parameters: Vec<QueryParameterMatcher>,
+  /// A fraction of requests, as `numerator / denominator`.
+  runtime_fraction: Option<(u64, u64)>,
+  grpc: bool,
+  action: RouteActionKind,
+  request_mutations: HeaderMutations,
+  response_mutations: HeaderMutations,
+}
+
+enum PathMatcher {
+  Prefix(String),
+  Path(String),
+  Regex(Regex),
+  SeparatedPrefix(String),
+}
+
+enum RouteActionKind {
+  Forward(Box<Forward>),
+  Redirect(Box<Redirect>),
+  DirectResponse { status: u32, body: Vec<u8> },
+}
+
+struct Forward {
+  clusters: Clusters,
+  prefix_rewrite: Option<String>,
+  regex_rewrite: Option<(Regex, String)>,
+  host_rewrite: HostRewrite,
+  append_x_forwarded_host: bool,
+  timeout_ms: u64,
+  /// The route's retry policy's `per_try_timeout`, if the route has a retry policy.
+  per_try_timeout_ms: Option<u64>,
+  max_grpc_timeout_ms: Option<u64>,
+  grpc_timeout_offset_ms: Option<u64>,
+  cluster_not_found_status: u32,
+}
+
+enum Clusters {
+  Name(String),
+  Header(Vec<u8>),
+  Weighted {
+    clusters: Vec<WeightedCluster>,
+    total: u64,
+    header: Option<Vec<u8>>,
+  },
+}
+
+struct WeightedCluster {
+  name: String,
+  weight: u64,
+  host_rewrite: Option<String>,
+  request_mutations: HeaderMutations,
+  response_mutations: HeaderMutations,
+}
+
+enum HostRewrite {
+  None,
+  Literal(String),
+  Header(Vec<u8>),
+  PathRegex(Regex, String),
+}
+
+/// `Http::Utility::RedirectConfig`.
+#[derive(Default)]
+struct Redirect {
+  scheme: Option<String>,
+  host: Option<String>,
+  /// `:port`.
+  port: Option<String>,
+  path: Option<String>,
+  path_has_query: bool,
+  prefix_rewrite: Option<String>,
+  regex_rewrite: Option<(Regex, String)>,
+  strip_query: bool,
+  status: u32,
+}
+
+/// The router filter's settings, `envoy.extensions.filters.http.router.v3.Router`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouterSettings {
+  pub suppress_envoy_headers: bool,
+  pub respect_expected_rq_timeout: bool,
+}
+
+/// The route a request takes: indices into the table, with the cluster it picked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selected {
+  vhost: usize,
+  /// `None` for the virtual host's TLS redirect, Envoy's `SslRedirectRoute`.
+  route: Option<usize>,
+  weighted: Option<usize>,
+  cluster: Option<String>,
+}
+
+impl Selected {
+  /// The cluster the request is forwarded to, if the route forwards it.
+  pub fn cluster(&self) -> Option<&str> {
+    self.cluster.as_deref()
+  }
+}
+
+/// What the router does with a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+  /// Send the request, as the route changed it, to the cluster.
+  Forward { cluster: String },
+  /// Reply locally, as the router's `sendLocalReply` does.
+  Reply {
+    status: u32,
+    body: Vec<u8>,
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    details: &'static str,
+  },
+}
+
+impl RouteTable {
+  pub fn new(rc: &RouteConfiguration) -> Result<Self, String> {
+    if rc.vhds.is_some() {
+      return Err("vhds is not supported".to_string());
+    }
+    if !rc.cluster_specifier_plugins.is_empty() {
+      return Err("cluster_specifier_plugins is not supported yet".to_string());
+    }
+    let mut table = Self {
+      vhosts: Vec::new(),
+      exact: HashMap::new(),
+      suffixes: Vec::new(),
+      prefixes: Vec::new(),
+      default: None,
+      ignore_port: rc.ignore_port_in_host_matching,
+      host_header: if rc.vhost_header.is_empty() {
+        b":authority".to_vec()
+      } else {
+        rc.vhost_header.to_ascii_lowercase().into_bytes()
+      },
+      ignore_path_parameters: rc.ignore_path_parameters_in_path_matching,
+      request_mutations: HeaderMutations::new(
+        &rc.request_headers_to_add,
+        &rc.request_headers_to_remove,
+      )?,
+      response_mutations: HeaderMutations::new(
+        &rc.response_headers_to_add,
+        &rc.response_headers_to_remove,
+      )?,
+      most_specific_wins: rc.most_specific_header_mutations_wins,
+    };
+    for vh in &rc.virtual_hosts {
+      let index = table.vhosts.len();
+      table
+        .vhosts
+        .push(VirtualHost::new(vh).map_err(|e| format!("virtual host '{}': {e}", vh.name))?);
+      for domain in &vh.domains {
+        table.add_domain(&domain.to_ascii_lowercase(), index, &vh.name)?;
+      }
+    }
+    table
+      .suffixes
+      .sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+    table
+      .prefixes
+      .sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+    Ok(table)
+  }
+
+  fn add_domain(&mut self, domain: &str, index: usize, name: &str) -> Result<(), String> {
+    let duplicate = || {
+      Err(format!(
+        "only unique values for domains are permitted. Duplicate entry of domain {domain} in \
+         route {name}"
+      ))
+    };
+    if domain == "*" {
+      if self.default.is_some() {
+        return Err(format!(
+          "only a single wildcard domain is permitted in route {name}"
+        ));
+      }
+      self.default = Some(index);
+    } else if let Some(suffix) = domain.strip_prefix('*') {
+      if self.suffixes.iter().any(|(s, _)| s == suffix) {
+        return duplicate();
+      }
+      self.suffixes.push((suffix.to_string(), index));
+    } else if let Some(prefix) = domain.strip_suffix('*') {
+      if self.prefixes.iter().any(|(p, _)| p == prefix) {
+        return duplicate();
+      }
+      self.prefixes.push((prefix.to_string(), index));
+    } else if self.exact.insert(domain.to_string(), index).is_some() {
+      return duplicate();
+    }
+    Ok(())
+  }
+
+  fn virtual_host(&self, headers: &HeaderMap) -> Option<usize> {
+    if self.exact.is_empty() && self.suffixes.is_empty() && self.prefixes.is_empty() {
+      return self.default;
+    }
+    let mut host = String::from_utf8_lossy(headers.get(&self.host_header)?).to_ascii_lowercase();
+    if self.ignore_port {
+      if let Some(i) = port_start(&host) {
+        host.truncate(i);
+      }
+    }
+    if let Some(&i) = self.exact.get(&host) {
+      return Some(i);
+    }
+    for (suffix, i) in &self.suffixes {
+      if host.len() > suffix.len() && host.ends_with(suffix.as_str()) {
+        return Some(*i);
+      }
+    }
+    for (prefix, i) in &self.prefixes {
+      if host.len() > prefix.len() && host.starts_with(prefix.as_str()) {
+        return Some(*i);
+      }
+    }
+    self.default
+  }
+
+  /// The route of a request with these headers. `random` picks among weighted clusters and
+  /// samples runtime fractions, as Envoy's stream ID does.
+  pub fn route(&self, headers: &HeaderMap, random: u64) -> Option<Selected> {
+    let vhost = self.virtual_host(headers)?;
+    let vh = &self.vhosts[vhost];
+    if headers
+      .get(b"x-forwarded-proto")
+      .is_none_or(|p| p.is_empty())
+    {
+      return None;
+    }
+    if vh.requires_tls_redirect(headers) {
+      return Some(Selected {
+        vhost,
+        route: None,
+        weighted: None,
+        cluster: None,
+      });
+    }
+    let route = vh
+      .routes
+      .iter()
+      .position(|r| r.matches(headers, random, self.ignore_path_parameters))?;
+    let (weighted, cluster) = match &vh.routes[route].action {
+      RouteActionKind::Forward(f) => match &f.clusters {
+        Clusters::Name(c) => (None, Some(c.clone())),
+        Clusters::Header(h) => (
+          None,
+          Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned()),
+        ),
+        Clusters::Weighted {
+          clusters,
+          total,
+          header,
+        } => {
+          let value = header
+            .as_ref()
+            .and_then(|h| headers.get(h))
+            .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u64>().ok())
+            .unwrap_or(random)
+            % total;
+          let mut end = 0;
+          let i = clusters.iter().position(|c| {
+            end += c.weight;
+            value < end
+          })?;
+          (Some(i), Some(clusters[i].name.clone()))
+        },
+      },
+      _ => (None, None),
+    };
+    Some(Selected {
+      vhost,
+      route: Some(route),
+      weighted,
+      cluster,
+    })
+  }
+
+  fn forward(&self, s: &Selected) -> Option<(&Route, &Forward)> {
+    let route = &self.vhosts[s.vhost].routes[s.route?];
+    match &route.action {
+      RouteActionKind::Forward(f) => Some((route, f)),
+      _ => None,
+    }
+  }
+
+  /// Whether the route forwards requests, Envoy's `Route::routeEntry`. Only such a route changes
+  /// the headers of the stream's other local replies.
+  pub fn is_route_entry(&self, s: &Selected) -> bool {
+    self.forward(s).is_some()
+  }
+
+  /// The reply status when the route's cluster does not exist.
+  pub fn cluster_not_found_status(&self, s: &Selected) -> u32 {
+    self
+      .forward(s)
+      .map_or(503, |(_, f)| f.cluster_not_found_status)
+  }
+
+  /// What the router does with the request, as the router filter's `decodeHeaders` does. For a
+  /// forwarded request, also changes its headers as the route says.
+  pub fn decide(
+    &self,
+    selected: Option<&Selected>,
+    headers: &mut HeaderMap,
+    settings: &RouterSettings,
+  ) -> Decision {
+    let Some(s) = selected else {
+      return Decision::Reply {
+        status: 404,
+        body: Vec::new(),
+        headers: Vec::new(),
+        details: "route_not_found",
+      };
+    };
+    let vh = &self.vhosts[s.vhost];
+    let Some(route_index) = s.route else {
+      let mut location = b"https://".to_vec();
+      location.extend_from_slice(headers.get(b":authority").unwrap_or_default());
+      location.extend_from_slice(headers.get(b":path").unwrap_or_default());
+      return Decision::Reply {
+        status: 301,
+        body: Vec::new(),
+        headers: vec![(b"location".to_vec(), location)],
+        details: "direct_response",
+      };
+    };
+    let route = &vh.routes[route_index];
+    let (status, body, redirect) = match &route.action {
+      RouteActionKind::Forward(f) => {
+        let cluster = s.cluster.clone().unwrap_or_default();
+        self.finalize_request_headers(s, vh, route, f, headers, settings);
+        return Decision::Forward { cluster };
+      },
+      RouteActionKind::DirectResponse { status, body } => (*status, body.clone(), None),
+      RouteActionKind::Redirect(r) => (r.status, Vec::new(), Some(r.as_ref())),
+    };
+    if let Some(r) = redirect {
+      let path = String::from_utf8_lossy(headers.get(b":path").unwrap_or_default()).into_owned();
+      if let Some(new_path) = rewrite_path(
+        &path,
+        route.matched_path(&path),
+        r.prefix_rewrite.as_deref(),
+        r.regex_rewrite.as_ref(),
+      ) {
+        if !settings.suppress_envoy_headers {
+          headers.set_in_place(b"x-envoy-original-path", path.as_bytes());
+        }
+        headers.set_in_place(b":path", new_path.as_bytes());
+      }
+    }
+    let mut response = HeaderMap::new();
+    if (status == 201 || (300 .. 400).contains(&status)) && headers.contains(b":path") {
+      response.add(b"location", &new_uri(redirect, headers));
+    }
+    self.finalize_response_headers(s, &mut response, headers);
+    Decision::Reply {
+      status,
+      body,
+      headers: response.entries().to_vec(),
+      details: "direct_response",
+    }
+  }
+
+  /// `RouteEntryImplBase::finalizeRequestHeaders`, after the router's `finalTimeout`.
+  fn finalize_request_headers(
+    &self,
+    s: &Selected,
+    vh: &VirtualHost,
+    route: &Route,
+    f: &Forward,
+    h: &mut HeaderMap,
+    settings: &RouterSettings,
+  ) {
+    let per_try_timeout_ms = f.per_try_timeout_ms.or(vh.per_try_timeout_ms).unwrap_or(0);
+    final_timeout(f, per_try_timeout_ms, h, settings);
+
+    if let Some(Clusters::Weighted { clusters, .. }) = s.weighted.map(|_| &f.clusters) {
+      if let Some(w) = s.weighted.and_then(|i| clusters.get(i)) {
+        w.request_mutations.apply_to_request(h);
+        if let Some(host) = &w.host_rewrite {
+          h.set_in_place(b":authority", host.as_bytes());
+        }
+      }
+    }
+    let mut levels = [
+      &route.request_mutations,
+      &vh.request_mutations,
+      &self.request_mutations,
+    ];
+    if self.most_specific_wins {
+      levels.reverse();
+    }
+    for m in levels {
+      m.apply_to_request(h);
+    }
+
+    let hostname = match &f.host_rewrite {
+      HostRewrite::None => None,
+      HostRewrite::Literal(host) => Some(host.as_bytes().to_vec()),
+      HostRewrite::Header(name) => h.get(name).map(<[u8]>::to_vec),
+      HostRewrite::PathRegex(re, sub) => {
+        let path = strip_query(h.get(b":path").unwrap_or_default());
+        Some(
+          re.replace_all(&path, sub.as_str())
+            .into_owned()
+            .into_bytes(),
+        )
+      },
+    };
+    if let Some(hostname) = hostname.filter(|v| !v.is_empty()) {
+      update_authority(
+        h,
+        &hostname,
+        f.append_x_forwarded_host,
+        !settings.suppress_envoy_headers,
+      );
+    }
+
+    let path = String::from_utf8_lossy(h.get(b":path").unwrap_or_default()).into_owned();
+    if let Some(new_path) = rewrite_path(
+      &path,
+      route.matched_path(&path),
+      f.prefix_rewrite.as_deref(),
+      f.regex_rewrite.as_ref(),
+    ) {
+      if !settings.suppress_envoy_headers {
+        h.set_in_place(b"x-envoy-original-path", path.as_bytes());
+      }
+      h.set_in_place(b":path", new_path.as_bytes());
+    }
+  }
+
+  /// Changes response headers as the route says, as `finalizeResponseHeaders` does. The TLS
+  /// redirect changes none.
+  pub fn finalize_response_headers(&self, s: &Selected, h: &mut HeaderMap, request: &HeaderMap) {
+    let vh = &self.vhosts[s.vhost];
+    let Some(route_index) = s.route else {
+      return;
+    };
+    let route = &vh.routes[route_index];
+    if let (Some(i), RouteActionKind::Forward(f)) = (s.weighted, &route.action) {
+      if let Clusters::Weighted { clusters, .. } = &f.clusters {
+        clusters[i].response_mutations.apply_to_response(h, request);
+      }
+    }
+    let mut levels = [
+      &route.response_mutations,
+      &vh.response_mutations,
+      &self.response_mutations,
+    ];
+    if self.most_specific_wins {
+      levels.reverse();
+    }
+    for m in levels {
+      m.apply_to_response(h, request);
+    }
+  }
+}
+
+/// The router's `FilterUtility::finalTimeout` and `setTimeoutHeaders` for a first try: the
+/// route's timeout, overridden by the request's timeout headers, which are then removed. The
+/// upstream learns the timeout from `x-envoy-expected-rq-timeout-ms`.
+fn final_timeout(
+  f: &Forward,
+  per_try_timeout_ms: u64,
+  h: &mut HeaderMap,
+  settings: &RouterSettings,
+) {
+  let grpc = is_grpc_request(h);
+  let mut global = match f.max_grpc_timeout_ms {
+    Some(max) if grpc => {
+      let mut timeout = grpc_timeout_ms(h).unwrap_or(0);
+      if let Some(offset) = f.grpc_timeout_offset_ms {
+        if offset < timeout {
+          timeout -= offset;
+        }
+      }
+      if max != 0 && (timeout == 0 || timeout > max) {
+        timeout = max;
+      }
+      timeout
+    },
+    _ => f.timeout_ms,
+  };
+  let mut per_try = per_try_timeout_ms;
+  const UPSTREAM: &[u8] = b"x-envoy-upstream-rq-timeout-ms";
+  const EXPECTED: &[u8] = b"x-envoy-expected-rq-timeout-ms";
+  const PER_TRY: &[u8] = b"x-envoy-upstream-rq-per-try-timeout-ms";
+  if settings.respect_expected_rq_timeout && h.contains(EXPECTED) {
+    if let Some(ms) = h.get(EXPECTED).and_then(parse_ms) {
+      global = ms;
+    }
+  } else if let Some(v) = h.get(UPSTREAM) {
+    if let Some(ms) = parse_ms(v) {
+      global = ms;
+    }
+    h.remove(UPSTREAM);
+  }
+  if let Some(v) = h.get(PER_TRY).filter(|v| !v.is_empty()) {
+    if let Some(ms) = parse_ms(v) {
+      per_try = ms;
+    }
+    h.remove(PER_TRY);
+  }
+  if per_try >= global && global != 0 {
+    per_try = 0;
+  }
+  let mut expected = if per_try == 0 { global } else { per_try };
+  if expected > 0 {
+    if global > 0 {
+      expected = expected.min(global);
+    }
+    if !settings.suppress_envoy_headers {
+      h.set_in_place(EXPECTED, expected.to_string().as_bytes());
+    }
+    if grpc && f.max_grpc_timeout_ms.is_some() {
+      h.set_in_place(b"grpc-timeout", grpc_timeout_value(expected).as_bytes());
+    }
+  }
+}
+
+/// `absl::SimpleAtoi` of a millisecond count.
+fn parse_ms(v: &[u8]) -> Option<u64> {
+  let v = std::str::from_utf8(v).ok()?.trim_ascii();
+  let v = v.strip_prefix('+').unwrap_or(v);
+  if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+    return None;
+  }
+  v.parse::<u64>().ok().filter(|ms| *ms <= i64::MAX as u64)
+}
+
+const MAX_GRPC_TIMEOUT_VALUE: u64 = 99_999_999;
+
+/// `Grpc::Common::isGrpcRequestHeaders`.
+fn is_grpc_request(h: &HeaderMap) -> bool {
+  if !h.contains(b":path") {
+    return false;
+  }
+  let ct = h.get(b"content-type").unwrap_or_default();
+  ct.strip_prefix(b"application/grpc")
+    .is_some_and(|rest| rest.is_empty() || rest[0] == b'+')
+}
+
+/// `Grpc::Common::getGrpcTimeout`, in milliseconds rounded up.
+fn grpc_timeout_ms(h: &HeaderMap) -> Option<u64> {
+  let v = std::str::from_utf8(h.get(b"grpc-timeout")?).ok()?;
+  let (digits, unit) = v.split_at(v.len().checked_sub(1)?);
+  let n = parse_ms(digits.as_bytes()).filter(|n| *n <= MAX_GRPC_TIMEOUT_VALUE)?;
+  Some(match unit {
+    "H" => n * 3_600_000,
+    "M" => n * 60_000,
+    "S" => n * 1000,
+    "m" => n,
+    "u" => n.div_ceil(1000),
+    "n" => n.div_ceil(1_000_000),
+    _ => return None,
+  })
+}
+
+/// `Grpc::Common::toGrpcTimeout`.
+fn grpc_timeout_value(ms: u64) -> String {
+  let units = ['m', 'S', 'M', 'H'];
+  let mut unit = 0;
+  let mut time = ms;
+  if time > MAX_GRPC_TIMEOUT_VALUE {
+    time /= 1000;
+    unit = 1;
+  }
+  while time > MAX_GRPC_TIMEOUT_VALUE {
+    if unit == 3 {
+      time = MAX_GRPC_TIMEOUT_VALUE;
+    } else {
+      time /= 60;
+      unit += 1;
+    }
+  }
+  format!("{time}{}", units[unit])
+}
+
+/// `Http::Utility::updateAuthority`.
+fn update_authority(h: &mut HeaderMap, hostname: &[u8], append_xfh: bool, keep_old: bool) {
+  if let Some(host) = h
+    .get(b":authority")
+    .filter(|v| !v.is_empty())
+    .map(<[u8]>::to_vec)
+  {
+    if keep_old {
+      h.set_in_place(b"x-envoy-original-host", &host);
+    }
+    if append_xfh {
+      let xfh = h.get(b"x-forwarded-host").unwrap_or_default();
+      let last = xfh
+        .split(|b| *b == b',')
+        .rfind(|s| !s.iter().all(u8::is_ascii_whitespace));
+      if last != Some(host.as_slice()) {
+        h.append_value(b"x-forwarded-host", &host, b",");
+      }
+    }
+  }
+  h.set_in_place(b":authority", hostname);
+}
+
+/// `Http::Utility::newUri`: where a redirect, or a direct response that is one, sends the client.
+fn new_uri(redirect: Option<&Redirect>, headers: &HeaderMap) -> Vec<u8> {
+  let text =
+    |name: &[u8]| String::from_utf8_lossy(headers.get(name).unwrap_or_default()).into_owned();
+  let scheme = redirect
+    .and_then(|r| r.scheme.clone())
+    .unwrap_or_else(|| text(b":scheme"));
+  let port = redirect.and_then(|r| r.port.clone()).unwrap_or_default();
+  let host = match redirect.and_then(|r| r.host.clone()) {
+    Some(host) => host,
+    None => request_host(
+      &text(b":authority"),
+      &text(b"x-forwarded-proto"),
+      &scheme,
+      &port,
+    ),
+  };
+  let current = text(b":path");
+  let mut path = match redirect.and_then(|r| r.path.as_ref().map(|p| (p, r.path_has_query))) {
+    Some((p, true)) => p.clone(),
+    Some((p, false)) => match current.find('?') {
+      Some(i) => format!("{p}{}", &current[i ..]),
+      None => p.clone(),
+    },
+    None => current,
+  };
+  if !path.starts_with('/') {
+    path.insert(0, '/');
+  }
+  if redirect.is_some_and(|r| !r.path_has_query && r.strip_query) {
+    if let Some(i) = path.find('?') {
+      path.truncate(i);
+    }
+  }
+  format!("{scheme}://{host}{port}{path}").into_bytes()
+}
+
+/// `processRequestHost`: the request's authority, without its port when the redirect sets one,
+/// or when the scheme changes from one whose default port it is.
+fn request_host(host: &str, forwarded_proto: &str, new_scheme: &str, new_port: &str) -> String {
+  if host.is_empty() {
+    return String::new();
+  }
+  let end = if host.starts_with('[') {
+    host.rfind("]:").map(|i| i + 1)
+  } else {
+    host.rfind(':')
+  };
+  if let Some(end) = end {
+    let port = &host[end ..];
+    let mut remove = !new_port.is_empty();
+    if new_scheme != forwarded_proto {
+      remove |= forwarded_proto == "https" && port == ":443";
+      remove |= forwarded_proto == "http" && port == ":80";
+    }
+    if remove {
+      return host[.. end].to_string();
+    }
+  }
+  host.to_string()
+}
+
+/// `rewritePathByPrefixOrRegex`: `prefix_rewrite` replaces the matched part of the path,
+/// `regex_rewrite` rewrites the path without its query.
+fn rewrite_path(
+  path: &str,
+  matched: &str,
+  prefix_rewrite: Option<&str>,
+  regex_rewrite: Option<&(Regex, String)>,
+) -> Option<String> {
+  if let Some(prefix) = prefix_rewrite {
+    let head = path.get(.. matched.len())?;
+    if !head.eq_ignore_ascii_case(matched) {
+      return None;
+    }
+    return Some(format!("{prefix}{}", &path[matched.len() ..]));
+  }
+  let (re, sub) = regex_rewrite?;
+  let end = path.find(['?', '#']).unwrap_or(path.len());
+  let new_path = re.replace_all(&path[.. end], sub.as_str());
+  if new_path.is_empty() {
+    return None;
+  }
+  Some(format!("{new_path}{}", &path[end ..]))
+}
+
+impl VirtualHost {
+  fn new(vh: &VirtualHostProto) -> Result<Self, String> {
+    if vh.matcher.is_some() {
+      return Err("matcher is not supported yet".to_string());
+    }
+    let routes = vh
+      .routes
+      .iter()
+      .map(|r| Route::new(r).map_err(|e| format!("route '{}': {e}", r.name)))
+      .collect::<Result<_, _>>()?;
+    Ok(Self {
+      routes,
+      require_tls: TlsRequirementType::try_from(vh.require_tls).unwrap_or(TlsRequirementType::None),
+      per_try_timeout_ms: vh
+        .retry_policy
+        .as_ref()
+        .map(|p| p.per_try_timeout.as_ref().map_or(0, millis)),
+      request_mutations: HeaderMutations::new(
+        &vh.request_headers_to_add,
+        &vh.request_headers_to_remove,
+      )?,
+      response_mutations: HeaderMutations::new(
+        &vh.response_headers_to_add,
+        &vh.response_headers_to_remove,
+      )?,
+    })
+  }
+
+  /// `require_tls` redirects a request whose `x-forwarded-proto` is not https; `EXTERNAL_ONLY`
+  /// spares internal requests.
+  fn requires_tls_redirect(&self, headers: &HeaderMap) -> bool {
+    let https = headers.get(b"x-forwarded-proto") == Some(&b"https"[..]);
+    match self.require_tls {
+      TlsRequirementType::All => !https,
+      TlsRequirementType::ExternalOnly => {
+        !https && headers.get(b"x-envoy-internal") != Some(&b"true"[..])
+      },
+      _ => false,
+    }
+  }
+}
+
+fn millis(d: &envoy_types::pb::google::protobuf::Duration) -> u64 {
+  (d.seconds.max(0) as u64)
+    .saturating_mul(1000)
+    .saturating_add((d.nanos.max(0) as u64) / 1_000_000)
+}
+
+impl Route {
+  fn new(r: &RouteProto) -> Result<Self, String> {
+    let m = r.r#match.as_ref().ok_or("match is required")?;
+    let case_sensitive = m.case_sensitive.as_ref().is_none_or(|v| v.value);
+    let fold = |s: &str| {
+      if case_sensitive {
+        s.to_string()
+      } else {
+        s.to_ascii_lowercase()
+      }
+    };
+    let path = match &m.path_specifier {
+      Some(PathSpecifier::Prefix(p)) => PathMatcher::Prefix(fold(p)),
+      Some(PathSpecifier::Path(p)) => PathMatcher::Path(fold(p)),
+      Some(PathSpecifier::SafeRegex(re)) => PathMatcher::Regex(full_regex(re)?),
+      Some(PathSpecifier::PathSeparatedPrefix(p)) => {
+        if p.contains(['?', '#']) || p.ends_with('/') {
+          return Err(format!("path_separated_prefix '{p}' is invalid"));
+        }
+        PathMatcher::SeparatedPrefix(fold(p))
+      },
+      Some(PathSpecifier::ConnectMatcher(_)) => {
+        return Err("connect_matcher is not supported yet".to_string())
+      },
+      Some(_) => return Err("path_match_policy is not supported yet".to_string()),
+      None => return Err("match has no path specifier".to_string()),
+    };
+    if m.tls_context.is_some()
+      || !m.dynamic_metadata.is_empty()
+      || !m.filter_state.is_empty()
+      || !m.cookies.is_empty()
+    {
+      return Err(
+        "tls_context, dynamic_metadata, filter_state and cookies matches are not supported yet"
+          .to_string(),
+      );
+    }
+    let runtime_fraction = m
+      .runtime_fraction
+      .as_ref()
+      .and_then(|f| f.default_value.as_ref())
+      .map(|p| {
+        let denominator = match DenominatorType::try_from(p.denominator) {
+          Ok(DenominatorType::TenThousand) => 10_000,
+          Ok(DenominatorType::Million) => 1_000_000,
+          _ => 100,
+        };
+        (u64::from(p.numerator), denominator)
+      });
+    let action = match &r.action {
+      Some(Action::Route(ra)) => RouteActionKind::Forward(Box::new(Forward::new(ra, &path)?)),
+      Some(Action::Redirect(ra)) => RouteActionKind::Redirect(Box::new(Redirect::new(ra, &path)?)),
+      Some(Action::DirectResponse(d)) => {
+        if !(200 ..= 599).contains(&d.status) {
+          return Err(format!("direct_response status {} is invalid", d.status));
+        }
+        let body = match d.body.as_ref().and_then(|b| b.specifier.as_ref()) {
+          None => Vec::new(),
+          Some(DataSpecifier::InlineString(s)) => s.clone().into_bytes(),
+          Some(DataSpecifier::InlineBytes(b)) => b.clone(),
+          Some(_) => return Err("direct_response body must be inline".to_string()),
+        };
+        RouteActionKind::DirectResponse {
+          status: d.status,
+          body,
+        }
+      },
+      Some(_) => return Err("this route action is not supported yet".to_string()),
+      None => return Err("route has no action".to_string()),
+    };
+    Ok(Self {
+      path,
+      case_sensitive,
+      headers: m
+        .headers
+        .iter()
+        .map(HeaderMatcher::new)
+        .collect::<Result<_, _>>()?,
+      query_parameters: m
+        .query_parameters
+        .iter()
+        .map(QueryParameterMatcher::new)
+        .collect::<Result<_, _>>()?,
+      runtime_fraction,
+      grpc: m.grpc.is_some(),
+      action,
+      request_mutations: HeaderMutations::new(
+        &r.request_headers_to_add,
+        &r.request_headers_to_remove,
+      )?,
+      response_mutations: HeaderMutations::new(
+        &r.response_headers_to_add,
+        &r.response_headers_to_remove,
+      )?,
+    })
+  }
+
+  fn matches(&self, headers: &HeaderMap, random: u64, ignore_path_parameters: bool) -> bool {
+    let Some(full_path) = headers.get(b":path") else {
+      return false;
+    };
+    let full_path = String::from_utf8_lossy(full_path);
+    let mut path = strip_query(full_path.as_bytes());
+    if ignore_path_parameters {
+      path = remove_path_parameters(&path);
+    }
+    let folded = if self.case_sensitive {
+      path.clone()
+    } else {
+      path.to_ascii_lowercase()
+    };
+    let path_matches = match &self.path {
+      PathMatcher::Prefix(p) => folded.starts_with(p.as_str()),
+      PathMatcher::Path(p) => folded == *p,
+      PathMatcher::Regex(re) => re.is_match(&path),
+      PathMatcher::SeparatedPrefix(p) => {
+        folded == *p || folded.starts_with(p.as_str()) && folded.as_bytes()[p.len()] == b'/'
+      },
+    };
+    if !path_matches {
+      return false;
+    }
+    if let Some((numerator, denominator)) = self.runtime_fraction {
+      if random % denominator >= numerator {
+        return false;
+      }
+    }
+    if self.grpc && !is_grpc_request(headers) {
+      return false;
+    }
+    if !headers_match(&self.headers, headers) {
+      return false;
+    }
+    if !self.query_parameters.is_empty() {
+      let params = query_params(full_path.as_bytes());
+      if !self.query_parameters.iter().all(|m| m.matches(&params)) {
+        return false;
+      }
+    }
+    true
+  }
+
+  /// The part of `path` that `prefix_rewrite` replaces: the configured prefix or path, or for a
+  /// regex the whole path without its query.
+  fn matched_path<'a>(&'a self, path: &'a str) -> &'a str {
+    match &self.path {
+      PathMatcher::Prefix(p) | PathMatcher::Path(p) | PathMatcher::SeparatedPrefix(p) => p,
+      PathMatcher::Regex(_) => &path[.. path.find(['?', '#']).unwrap_or(path.len())],
+    }
+  }
+}
+
+impl Forward {
+  #[allow(deprecated)]
+  fn new(ra: &RouteAction, path: &PathMatcher) -> Result<Self, String> {
+    let clusters = match &ra.cluster_specifier {
+      Some(ClusterSpecifier::Cluster(c)) => Clusters::Name(c.clone()),
+      Some(ClusterSpecifier::ClusterHeader(h)) => {
+        Clusters::Header(h.to_ascii_lowercase().into_bytes())
+      },
+      Some(ClusterSpecifier::WeightedClusters(w)) => {
+        let mut clusters = Vec::new();
+        for c in &w.clusters {
+          if !c.cluster_header.is_empty() {
+            return Err("weighted cluster_header is not supported yet".to_string());
+          }
+          clusters.push(WeightedCluster {
+            name: c.name.clone(),
+            weight: c.weight.as_ref().map_or(0, |w| u64::from(w.value)),
+            host_rewrite: match &c.host_rewrite_specifier {
+              Some(cluster_weight::HostRewriteSpecifier::HostRewriteLiteral(h)) => Some(h.clone()),
+              _ => None,
+            },
+            request_mutations: HeaderMutations::new(
+              &c.request_headers_to_add,
+              &c.request_headers_to_remove,
+            )?,
+            response_mutations: HeaderMutations::new(
+              &c.response_headers_to_add,
+              &c.response_headers_to_remove,
+            )?,
+          });
+        }
+        let total: u64 = clusters.iter().map(|c| c.weight).sum();
+        if total == 0 {
+          return Err("sum of weights in weighted_clusters must be greater than 0".to_string());
+        }
+        let header = match &w.random_value_specifier {
+          Some(RandomValueSpecifier::HeaderName(h)) => Some(h.to_ascii_lowercase().into_bytes()),
+          _ => None,
+        };
+        Clusters::Weighted {
+          clusters,
+          total,
+          header,
+        }
+      },
+      Some(_) => return Err("cluster specifier plugins are not supported yet".to_string()),
+      None => return Err("route action has no cluster specifier".to_string()),
+    };
+    if ra.path_rewrite_policy.is_some() || !ra.path_rewrite.is_empty() {
+      return Err("path_rewrite_policy and path_rewrite are not supported yet".to_string());
+    }
+    if !ra.prefix_rewrite.is_empty() && ra.regex_rewrite.is_some() {
+      return Err("cannot specify both prefix_rewrite and regex_rewrite".to_string());
+    }
+    if !ra.prefix_rewrite.is_empty() && matches!(path, PathMatcher::Regex(_)) {
+      return Err("prefix_rewrite is not supported with safe_regex".to_string());
+    }
+    let host_rewrite = match &ra.host_rewrite_specifier {
+      None => HostRewrite::None,
+      Some(HostRewriteSpecifier::HostRewriteLiteral(h)) => HostRewrite::Literal(h.clone()),
+      Some(HostRewriteSpecifier::HostRewriteHeader(h)) => {
+        HostRewrite::Header(h.to_ascii_lowercase().into_bytes())
+      },
+      Some(HostRewriteSpecifier::HostRewritePathRegex(r)) => {
+        let (re, sub) = substitution(r)?;
+        HostRewrite::PathRegex(re, sub)
+      },
+      Some(_) => return Err("this host rewrite is not supported yet".to_string()),
+    };
+    Ok(Self {
+      clusters,
+      prefix_rewrite: (!ra.prefix_rewrite.is_empty()).then(|| ra.prefix_rewrite.clone()),
+      regex_rewrite: ra.regex_rewrite.as_ref().map(substitution).transpose()?,
+      host_rewrite,
+      append_x_forwarded_host: ra.append_x_forwarded_host,
+      timeout_ms: ra.timeout.as_ref().map_or(DEFAULT_TIMEOUT_MS, millis),
+      per_try_timeout_ms: ra
+        .retry_policy
+        .as_ref()
+        .map(|p| p.per_try_timeout.as_ref().map_or(0, millis)),
+      max_grpc_timeout_ms: ra.max_grpc_timeout.as_ref().map(millis),
+      grpc_timeout_offset_ms: ra.grpc_timeout_offset.as_ref().map(millis),
+      cluster_not_found_status: match ClusterNotFoundResponseCode::try_from(
+        ra.cluster_not_found_response_code,
+      ) {
+        Ok(ClusterNotFoundResponseCode::NotFound) => 404,
+        Ok(ClusterNotFoundResponseCode::InternalServerError) => 500,
+        _ => 503,
+      },
+    })
+  }
+}
+
+impl Redirect {
+  fn new(r: &RedirectAction, path: &PathMatcher) -> Result<Self, String> {
+    let status = match RedirectResponseCode::try_from(r.response_code) {
+      Ok(RedirectResponseCode::MovedPermanently) => 301,
+      Ok(RedirectResponseCode::Found) => 302,
+      Ok(RedirectResponseCode::SeeOther) => 303,
+      Ok(RedirectResponseCode::TemporaryRedirect) => 307,
+      Ok(RedirectResponseCode::PermanentRedirect) => 308,
+      _ => {
+        return Err(format!(
+          "unknown redirect response_code {}",
+          r.response_code
+        ))
+      },
+    };
+    let mut redirect = Self {
+      scheme: match &r.scheme_rewrite_specifier {
+        Some(SchemeRewriteSpecifier::SchemeRedirect(s)) if !s.is_empty() => Some(s.clone()),
+        Some(SchemeRewriteSpecifier::HttpsRedirect(true)) => Some("https".to_string()),
+        _ => None,
+      },
+      host: (!r.host_redirect.is_empty()).then(|| r.host_redirect.clone()),
+      port: (r.port_redirect != 0).then(|| format!(":{}", r.port_redirect)),
+      strip_query: r.strip_query,
+      status,
+      ..Default::default()
+    };
+    match &r.path_rewrite_specifier {
+      None => {},
+      Some(PathRewriteSpecifier::PathRedirect(p)) => {
+        if !p.is_empty() {
+          redirect.path_has_query = p.contains('?');
+          redirect.path = Some(p.clone());
+        }
+      },
+      Some(PathRewriteSpecifier::PrefixRewrite(p)) => {
+        if matches!(path, PathMatcher::Regex(_)) {
+          return Err("prefix_rewrite is not supported with safe_regex".to_string());
+        }
+        redirect.prefix_rewrite = (!p.is_empty()).then(|| p.clone());
+      },
+      Some(PathRewriteSpecifier::RegexRewrite(r)) => {
+        redirect.regex_rewrite = Some(substitution(r)?);
+      },
+      Some(_) => return Err("this redirect path rewrite is not supported yet".to_string()),
+    }
+    Ok(redirect)
+  }
+}
+
+/// A `RegexMatchAndSubstitute`, with the substitution's `\N` references in the `regex` crate's
+/// syntax.
+fn substitution(r: &RegexMatchAndSubstitute) -> Result<(Regex, String), String> {
+  let pattern = r.pattern.as_ref().ok_or("regex rewrite has no pattern")?;
+  let re =
+    Regex::new(&pattern.regex).map_err(|e| format!("invalid regex '{}': {e}", pattern.regex))?;
+  let mut sub = String::new();
+  let mut chars = r.substitution.chars().peekable();
+  while let Some(c) = chars.next() {
+    match c {
+      '\\' => match chars.next() {
+        Some(d) if d.is_ascii_digit() => sub.push_str(&format!("${{{d}}}")),
+        Some(other) => sub.push(other),
+        None => sub.push('\\'),
+      },
+      '$' => sub.push_str("$$"),
+      c => sub.push(c),
+    }
+  }
+  Ok((re, sub))
+}
+
+/// `HeaderUtility::getPortStart`: the last `:`, unless a `]` follows it. The port is not checked.
+fn port_start(host: &str) -> Option<usize> {
+  let i = host.rfind(':')?;
+  (!host[i ..].contains(']')).then_some(i)
+}
+
+/// `PathUtil::removePathParameters`: drops each segment's `;parameters`.
+fn remove_path_parameters(path: &str) -> String {
+  let mut out = String::with_capacity(path.len());
+  for (i, segment) in path.split('/').enumerate() {
+    if i > 0 {
+      out.push('/');
+    }
+    out.push_str(segment.split(';').next().unwrap_or(""));
+  }
+  out
+}
+
+fn strip_query(path: &[u8]) -> String {
+  let path = String::from_utf8_lossy(path);
+  let end = path.find(['?', '#']).unwrap_or(path.len());
+  path[.. end].to_string()
+}
+
+#[cfg(test)]
+mod tests;

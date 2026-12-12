@@ -497,7 +497,9 @@ impl FilterChain {
     }
 
     let headers_only = reply.body.is_empty() || self.is_head_request;
-    self.state.response_headers = Some(local_reply_headers(&reply));
+    let state = &mut self.state;
+    let headers = local_reply_headers(&reply, |h| state.apply_route_response_headers(h));
+    self.state.response_headers = Some(headers);
     self.state.response_trailers = None;
     self
       .state
@@ -565,12 +567,25 @@ impl FilterCallbacks for StreamCallbacks<'_> {
   fn continue_encoding(&mut self) {
     self.state.request_continue(Direction::Encode, self.index);
   }
+
+  fn clear_route_cache(&mut self) {
+    self.state.clear_route_cache();
+  }
+
+  fn cluster_name(&mut self) -> Option<&str> {
+    self.state.route().and_then(|s| s.cluster())
+  }
 }
 
 /// The response headers of a local reply, as `Http::Utility::prepareLocalReply` builds them.
-pub fn local_reply_headers(reply: &LocalReplyRequest) -> HeaderMap {
+/// `route` changes them as the stream's route says, before the sender's headers are added.
+pub fn local_reply_headers(
+  reply: &LocalReplyRequest,
+  route: impl FnOnce(&mut HeaderMap),
+) -> HeaderMap {
   let mut h = HeaderMap::new();
   h.add(b":status", reply.status.to_string().as_bytes());
+  route(&mut h);
   for (k, v) in &reply.headers {
     h.add(k, v);
   }
@@ -1145,11 +1160,11 @@ mod tests {
       body: b"{}".to_vec(),
       details: String::new(),
     };
-    let h = local_reply_headers(&reply);
+    let h = local_reply_headers(&reply, |_| {});
     assert_eq!(h.get(b"content-length"), Some(&b"2"[..]));
     assert_eq!(h.get(b"content-type"), Some(&b"application/json"[..]));
     reply.body.clear();
-    let h = local_reply_headers(&reply);
+    let h = local_reply_headers(&reply, |_| {});
     assert!(!h.contains(b"content-length"));
     assert!(!h.contains(b"content-type"));
   }

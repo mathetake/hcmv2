@@ -43,8 +43,196 @@ fn get(path: &str) -> Step {
   Step::new(format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes())
 }
 
-fn cases() -> Vec<(&'static str, Vec<Step>)> {
+fn req(path: &str, headers: &str) -> Step {
+  Step::new(format!("GET {path} HTTP/1.1\r\n{headers}\r\n").as_bytes())
+}
+
+fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
+  let host = "Host: example.com\r\n";
   vec![
+    ("vhost_exact", vec![req("/", "Host: other.example.com\r\n")]),
+    (
+      "vhost_exact_with_port",
+      vec![req("/", "Host: other.example.com:80\r\n")],
+    ),
+    ("vhost_case", vec![req("/", "Host: OTHER.Example.com\r\n")]),
+    (
+      "vhost_suffix_wildcard",
+      vec![req("/", "Host: a.b.wild.example.com\r\n")],
+    ),
+    (
+      "vhost_suffix_wildcard_needs_a_char",
+      vec![req("/", "Host: .wild.example.com\r\n")],
+    ),
+    (
+      "vhost_prefix_wildcard",
+      vec![req("/", "Host: pre.anything:8080\r\n")],
+    ),
+    (
+      "vhost_require_tls",
+      vec![req("/a?b=c", "Host: secure.example.com\r\n")],
+    ),
+    (
+      "vhost_require_tls_forwarded_https",
+      vec![req(
+        "/",
+        "Host: secure.example.com\r\nx-forwarded-proto: https\r\n",
+      )],
+    ),
+    (
+      "no_route",
+      vec![
+        req("/", "Host: noroute.example.com\r\n"),
+        req("/only", "Host: noroute.example.com\r\n"),
+      ],
+    ),
+    ("exact_path_ignores_query", vec![req("/exact?x=1", host)]),
+    ("exact_path_mismatch", vec![req("/exact/more", host)]),
+    ("direct_response", vec![req("/direct", host)]),
+    (
+      "direct_response_head",
+      vec![Step::new(
+        b"HEAD /direct HTTP/1.1\r\nHost: example.com\r\n\r\n",
+      )],
+    ),
+    ("direct_response_empty", vec![req("/empty-direct", host)]),
+    ("redirect_host_and_path", vec![req("/redirect?a=b", host)]),
+    (
+      "redirect_https",
+      vec![req("/https/x", "Host: example.com:8080\r\n")],
+    ),
+    (
+      "redirect_port",
+      vec![req("/port-redirect", "Host: example.com:80\r\n")],
+    ),
+    (
+      "redirect_prefix_strip_query",
+      vec![req("/prefix-redirect/a?b=c", host)],
+    ),
+    ("prefix_rewrite", vec![req("/rewrite/a?b=1", host)]),
+    ("regex_rewrite", vec![req("/regex/42", host)]),
+    ("regex_mismatch", vec![req("/regex/4x", host)]),
+    (
+      "header_match",
+      vec![req("/header", "Host: example.com\r\nx-match: yes\r\n")],
+    ),
+    (
+      "header_range_match",
+      vec![req("/header", "Host: example.com\r\nx-range: 9\r\n")],
+    ),
+    (
+      "header_range_mismatch",
+      vec![req("/header", "Host: example.com\r\nx-range: 10\r\n")],
+    ),
+    (
+      "header_present_false",
+      vec![req(
+        "/header",
+        "Host: example.com\r\nx-range: 5\r\nx-absent: 1\r\n",
+      )],
+    ),
+    (
+      "header_repeated_values",
+      vec![
+        req(
+          "/header",
+          "Host: example.com\r\nx-range: 50\r\nx-range: 5\r\n",
+        ),
+        req(
+          "/header",
+          "Host: example.com\r\nx-match: no\r\nx-match: yes\r\n",
+        ),
+      ],
+    ),
+    (
+      "header_inverted",
+      vec![
+        req("/invert", "Host: example.com\r\nx-inv: yes\r\n"),
+        req(
+          "/invert",
+          "Host: example.com\r\nx-inv: yes\r\nx-inv: no\r\n",
+        ),
+        req("/invert", host),
+        req(
+          "/invert",
+          "Host: example.com\r\nx-inv: no\r\nx-maybe: 1\r\n",
+        ),
+      ],
+    ),
+    ("query_match", vec![req("/query?q=1&p", host)]),
+    (
+      "query_parsing",
+      vec![
+        req("/query?p&q=1", host),
+        req("/query?q=1&q=2&p", host),
+        req("/query?q=2&q=1&p", host),
+        req("/query?&&q=1&p=", host),
+        req("/query?q=1&p&", host),
+      ],
+    ),
+    (
+      "path_parameters_ignored",
+      vec![req("/exact;jsessionid=1?x", host), req("/sep;a/b", host)],
+    ),
+    ("regex_with_query", vec![req("/regex/42?x=1", host)]),
+    (
+      "empty_forwarded_proto",
+      vec![req("/", "Host: example.com\r\nx-forwarded-proto:\r\n")],
+    ),
+    ("query_mismatch", vec![req("/query?q=2&p=1", host)]),
+    ("query_missing_param", vec![req("/query?q=1", host)]),
+    (
+      "missing_cluster",
+      vec![req("/missing-cluster", host), req("/", host)],
+    ),
+    (
+      "cluster_header",
+      vec![req(
+        "/cluster-header",
+        "Host: example.com\r\nx-cluster: backend\r\n",
+      )],
+    ),
+    ("cluster_header_missing", vec![req("/cluster-header", host)]),
+    ("route_timeout", vec![req("/timeout", host)]),
+    (
+      "route_timeout_from_request",
+      vec![req(
+        "/timeout",
+        "Host: example.com\r\nx-envoy-upstream-rq-timeout-ms: 500\r\n",
+      )],
+    ),
+    ("route_no_timeout", vec![req("/no-timeout", host)]),
+    (
+      "client_expected_timeout",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-envoy-expected-rq-timeout-ms: 99\r\n",
+      )],
+    ),
+    ("case_insensitive_prefix", vec![req("/caseless/x", host)]),
+    (
+      "path_separated_prefix",
+      vec![
+        req("/sep", host),
+        req("/sep/x?y", host),
+        req("/separate", host),
+      ],
+    ),
+    (
+      "route_header_mutations",
+      vec![req(
+        "/route-headers",
+        "Host: example.com\r\nUser-Agent: ua\r\nx-echo: original\r\nx-present: p\r\nx-vh: \
+         client\r\n",
+      )],
+    ),
+    ("weighted_clusters", vec![req("/weighted", host)]),
+  ]
+}
+
+fn cases() -> Vec<(&'static str, Vec<Step>)> {
+  let mut cases = routing_cases();
+  cases.extend(vec![
     (
       "get",
       vec![Step::new(
@@ -179,7 +367,8 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
         b"POST /echo HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip\r\n\r\n",
       )],
     ),
-  ]
+  ]);
+  cases
 }
 
 #[test]

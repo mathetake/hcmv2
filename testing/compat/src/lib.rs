@@ -318,19 +318,145 @@ impl Envoy {
   }
 }
 
+/// The route configuration of both listeners. `x-route` on the upstream request names the route
+/// a request took.
+const ROUTE_CONFIG: &str = r#"route_config:
+  validate_clusters: false
+  ignore_path_parameters_in_path_matching: true
+  request_headers_to_add:
+  - header: {key: x-rc, value: rc}
+  response_headers_to_add:
+  - header: {key: x-rc-resp, value: rc}
+  virtual_hosts:
+  - name: other
+    domains: ["other.example.com", "*.wild.example.com", "pre.*"]
+    routes:
+    - match: {prefix: "/"}
+      direct_response: {status: 200, body: {inline_string: "other vhost"}}
+  - name: secure
+    domains: ["secure.example.com"]
+    require_tls: ALL
+    routes:
+    - match: {prefix: "/"}
+      route: {cluster: backend}
+  - name: noroute
+    domains: ["noroute.example.com"]
+    routes:
+    - match: {path: "/only"}
+      route: {cluster: backend}
+  - name: all
+    domains: ["*"]
+    request_headers_to_add:
+    - header: {key: x-vh, value: all}
+      append_action: OVERWRITE_IF_EXISTS_OR_ADD
+    response_headers_to_add:
+    - header: {key: x-vh-resp, value: all}
+    routes:
+    - match: {path: "/exact"}
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: exact}}]
+    - match: {prefix: "/direct"}
+      direct_response: {status: 418, body: {inline_string: "teapot"}}
+      response_headers_to_add: [{header: {key: x-direct, value: "1"}}]
+    - match: {prefix: "/empty-direct"}
+      direct_response: {status: 204}
+    - match: {prefix: "/redirect"}
+      redirect: {host_redirect: new.example.com, path_redirect: /moved}
+    - match: {prefix: "/https"}
+      redirect: {https_redirect: true}
+    - match: {prefix: "/port-redirect"}
+      redirect: {port_redirect: 8443}
+    - match: {prefix: "/prefix-redirect/"}
+      redirect: {prefix_rewrite: /new/, response_code: FOUND, strip_query: true}
+    - match: {prefix: "/rewrite/"}
+      route: {cluster: backend, prefix_rewrite: /rewritten/}
+    - match: {safe_regex: {regex: "/regex/[0-9]+"}}
+      route:
+        cluster: backend
+        regex_rewrite: {pattern: {regex: "^/regex/([0-9]+)$"}, substitution: "/num/\\1"}
+    - match:
+        prefix: "/header"
+        headers: [{name: x-match, string_match: {exact: "yes"}}]
+      route: {cluster: backend, host_rewrite_literal: rewritten.example.com}
+      request_headers_to_add: [{header: {key: x-route, value: header}}]
+    - match:
+        prefix: "/header"
+        headers: [{name: x-absent, present_match: false}, {name: x-range, range_match: {start: 1, end: 10}}]
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: header-range}}]
+    - match: {prefix: "/header"}
+      direct_response: {status: 200, body: {inline_string: "no header match"}}
+    - match:
+        prefix: "/query"
+        query_parameters: [{name: q, string_match: {exact: "1"}}, {name: p, present_match: true}]
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: query}}]
+    - match: {prefix: "/query"}
+      direct_response: {status: 200, body: {inline_string: "no query match"}}
+    - match:
+        prefix: "/invert"
+        headers: [{name: x-inv, string_match: {exact: "no"}, invert_match: true}]
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: invert}}]
+    - match:
+        prefix: "/invert"
+        headers: [{name: x-maybe, string_match: {exact: ""}, treat_missing_header_as_empty: true}]
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: missing-as-empty}}]
+    - match: {prefix: "/invert"}
+      direct_response: {status: 200, body: {inline_string: "no invert match"}}
+    - match: {prefix: "/missing-cluster"}
+      route: {cluster: missing}
+    - match: {prefix: "/cluster-header"}
+      route: {cluster_header: x-cluster}
+    - match: {prefix: "/timeout"}
+      route: {cluster: backend, timeout: 3s}
+    - match: {prefix: "/no-timeout"}
+      route: {cluster: backend, timeout: 0s}
+    - match: {prefix: "/CaseLess", case_sensitive: false}
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: caseless}}]
+    - match: {path_separated_prefix: "/sep"}
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: sep}}]
+    - match: {prefix: "/route-headers"}
+      route: {cluster: backend}
+      request_headers_to_add:
+      - header: {key: x-added, value: one}
+      - header: {key: x-added, value: two}
+      - header: {key: x-echo, value: overwritten}
+        append_action: OVERWRITE_IF_EXISTS
+      - header: {key: x-absent, value: added}
+        append_action: ADD_IF_ABSENT
+      - header: {key: x-present, value: not-added}
+        append_action: ADD_IF_ABSENT
+      - header: {key: x-format, value: "%REQ(x-present)% 100%%"}
+      - header: {key: x-empty, value: "%REQ(x-nothing)%"}
+      - header: {key: x-kept-empty, value: "%REQ(x-nothing)%"}
+        keep_empty_value: true
+      request_headers_to_remove: [user-agent]
+      response_headers_to_add:
+      - header: {key: x-route-resp, value: "%RESP(x-backend)%-%REQ(x-present)%"}
+      response_headers_to_remove: [x-backend]
+    - match: {prefix: "/weighted"}
+      route:
+        weighted_clusters:
+          clusters:
+          - {name: missing, weight: 0}
+          - name: backend
+            weight: 3
+            request_headers_to_add: [{header: {key: x-weighted, value: backend}}]
+            response_headers_to_add: [{header: {key: x-weighted-resp, value: backend}}]
+    - match: {prefix: "/"}
+      route: {cluster: backend}"#;
+
 /// The same `HttpConnectionManager` for both listeners, as the YAML of a `typed_config` indented
 /// by `indent` spaces. Only the stat prefix and the recorder module and trace file differ.
 fn hcm_yaml(indent: usize, stat_prefix: &str, recorder: &str, trace: &str) -> String {
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
 stat_prefix: {stat_prefix}
-route_config:
-  virtual_hosts:
-  - name: all
-    domains: ["*"]
-    routes:
-    - match: {{prefix: "/"}}
-      route: {{cluster: backend}}
+{ROUTE_CONFIG}
 http_filters:
 - name: recorder
   typed_config:

@@ -1,0 +1,769 @@
+//! Envoy's `ConnectionManagerUtility::mutateRequestHeaders` and `mutateResponseHeaders`
+//! (`source/common/http/conn_manager_utility.cc`): the HCM's own changes to request headers before
+//! the route is picked, and to every response. Among them: `x-forwarded-for` and
+//! `x-forwarded-proto`, whether a request is internal or comes from the edge, and stripping the
+//! `x-envoy-*` headers that an external client must not set.
+
+use crate::headers::HeaderMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// The downstream connection, as the HCM sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownstreamConnection {
+  pub remote: Option<SocketAddr>,
+  pub local: Option<SocketAddr>,
+  pub ssl: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CidrRange {
+  addr: IpAddr,
+  prefix_len: u32,
+}
+
+impl CidrRange {
+  /// `Network::Address::CidrRange::create`: the prefix is truncated to the address family.
+  pub fn new(address_prefix: &str, prefix_len: u32) -> Result<Self, String> {
+    let addr: IpAddr = address_prefix
+      .parse()
+      .map_err(|_| format!("malformed IP address: {address_prefix}"))?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    Ok(Self {
+      addr,
+      prefix_len: prefix_len.min(max),
+    })
+  }
+
+  pub fn contains(&self, ip: IpAddr) -> bool {
+    match (self.addr, ip) {
+      (IpAddr::V4(net), IpAddr::V4(ip)) => {
+        let mask = u32::MAX.checked_shl(32 - self.prefix_len).unwrap_or(0);
+        u32::from(net) & mask == u32::from(ip) & mask
+      },
+      (IpAddr::V6(net), IpAddr::V6(ip)) => {
+        let mask = u128::MAX.checked_shl(128 - self.prefix_len).unwrap_or(0);
+        u128::from(net) & mask == u128::from(ip) & mask
+      },
+      _ => false,
+    }
+  }
+}
+
+/// The HCM's `internal_address_config`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InternalAddresses {
+  pub cidr_ranges: Vec<CidrRange>,
+}
+
+impl InternalAddresses {
+  fn is_internal(&self, ip: IpAddr) -> bool {
+    if !self.cidr_ranges.is_empty() {
+      return self.cidr_ranges.iter().any(|r| r.contains(ip));
+    }
+    is_private_address(ip)
+  }
+}
+
+/// `Network::Utility::isInternalAddress`: RFC 1918, 127.0.0.1, fd00::/8 and ::1.
+fn is_private_address(ip: IpAddr) -> bool {
+  match ip {
+    IpAddr::V4(v4) => {
+      let [a, b, ..] = v4.octets();
+      a == 10
+        || (a == 192 && b == 168)
+        || (a == 172 && (16 ..= 31).contains(&b))
+        || v4 == Ipv4Addr::LOCALHOST
+    },
+    IpAddr::V6(v6) => v6.octets()[0] == 0xfd || v6 == Ipv6Addr::LOCALHOST,
+  }
+}
+
+/// `Network::Utility::isLoopbackAddress`: only 127.0.0.1 and ::1.
+fn is_loopback(ip: IpAddr) -> bool {
+  match ip {
+    IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST,
+    IpAddr::V6(v6) => v6 == Ipv6Addr::LOCALHOST,
+  }
+}
+
+/// `forward_client_cert_details`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ForwardClientCert {
+  #[default]
+  Sanitize,
+  ForwardOnly,
+  AlwaysForwardOnly,
+}
+
+/// The HCM settings that change request and response headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderSettings {
+  pub use_remote_address: bool,
+  pub xff_num_trusted_hops: u32,
+  pub skip_xff_append: bool,
+  pub via: String,
+  /// Without `internal_address_config`, no address is internal.
+  pub internal_addresses: Option<InternalAddresses>,
+  /// `scheme_header_transformation.scheme_to_overwrite`.
+  pub scheme_to_set: Option<String>,
+  pub append_x_forwarded_port: bool,
+  pub generate_request_id: bool,
+  pub preserve_external_request_id: bool,
+  pub always_set_request_id_in_response: bool,
+  pub forward_client_cert: ForwardClientCert,
+  /// The route configuration's `internal_only_headers`, lowercased.
+  pub internal_only_headers: Vec<Vec<u8>>,
+}
+
+impl Default for HeaderSettings {
+  fn default() -> Self {
+    Self {
+      use_remote_address: false,
+      xff_num_trusted_hops: 0,
+      skip_xff_append: false,
+      via: String::new(),
+      internal_addresses: None,
+      scheme_to_set: None,
+      append_x_forwarded_port: false,
+      generate_request_id: true,
+      preserve_external_request_id: false,
+      always_set_request_id_in_response: false,
+      forward_client_cert: ForwardClientCert::Sanitize,
+      internal_only_headers: Vec::new(),
+    }
+  }
+}
+
+/// What `mutate_request_headers` learned about the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestOrigin {
+  pub internal: bool,
+  /// From an external client to this, the front proxy.
+  pub edge: bool,
+  /// The client's address: trusted from `x-forwarded-for`, or the connection's peer.
+  pub remote: Option<IpAddr>,
+}
+
+/// `ConnectionManagerUtility::mutateRequestHeaders`.
+pub fn mutate_request_headers(
+  h: &mut HeaderMap,
+  conn: &DownstreamConnection,
+  settings: &HeaderSettings,
+  request_id: impl FnOnce() -> String,
+) -> RequestOrigin {
+  let upgrade = h.has_token(b"connection", b"upgrade") && h.contains(b"upgrade");
+  if !upgrade {
+    h.remove(b"connection");
+    h.remove(b"upgrade");
+    sanitize_te(h);
+  }
+  h.remove(b"x-envoy-internal");
+  h.remove(b"keep-alive");
+  h.remove(b"proxy-connection");
+  h.remove(b"transfer-encoding");
+  if h.count(b"referer") > 1 || h.get(b"referer").is_some_and(|v| !is_valid_referer(v)) {
+    h.remove(b"referer");
+  }
+
+  let peer = conn.remote.map(|a| a.ip());
+  let connection_scheme: &[u8] = if conn.ssl { b"https" } else { b"http" };
+  let mut remote = None;
+  let allow_trusted_address_checks;
+  if settings.use_remote_address {
+    allow_trusted_address_checks = !h.contains(b"x-forwarded-for");
+    if settings.xff_num_trusted_hops > 0 {
+      remote = last_address_from_xff(h, settings.xff_num_trusted_hops - 1).0;
+    }
+    if remote.is_none() {
+      remote = peer;
+    }
+    if !settings.skip_xff_append {
+      append_xff(h, conn);
+    }
+    if settings.xff_num_trusted_hops == 0 || !h.contains(b"x-forwarded-proto") {
+      h.set_in_place(b"x-forwarded-proto", connection_scheme);
+    }
+    if settings.append_x_forwarded_port
+      && (settings.xff_num_trusted_hops == 0 || !h.contains(b"x-forwarded-port"))
+    {
+      set_forwarded_port(h, conn);
+    }
+  } else {
+    // The default original IP detection: the XFF extension, which does not append.
+    let (address, single) = last_address_from_xff(h, settings.xff_num_trusted_hops);
+    remote = address;
+    allow_trusted_address_checks = address.is_some() && single;
+  }
+
+  if !h.contains(b"x-forwarded-proto") {
+    h.set_in_place(b"x-forwarded-proto", connection_scheme);
+  }
+  if settings.append_x_forwarded_port && !h.contains(b"x-forwarded-port") {
+    set_forwarded_port(h, conn);
+  }
+  if let Some(scheme) = &settings.scheme_to_set {
+    h.set_in_place(b":scheme", scheme.as_bytes());
+    h.set_in_place(b"x-forwarded-proto", scheme.as_bytes());
+  }
+  if !h.contains(b":scheme") {
+    let proto = h.get(b"x-forwarded-proto").unwrap_or_default();
+    let scheme = if proto.eq_ignore_ascii_case(b"http") || proto.eq_ignore_ascii_case(b"https") {
+      proto.to_vec()
+    } else {
+      connection_scheme.to_vec()
+    };
+    h.set_in_place(b":scheme", &scheme);
+  }
+  let scheme = h.get(b":scheme").unwrap_or_default().to_ascii_lowercase();
+  h.set_in_place(b":scheme", &scheme);
+
+  let internal = allow_trusted_address_checks
+    && remote.is_some_and(|ip| {
+      settings
+        .internal_addresses
+        .as_ref()
+        .is_some_and(|c| c.is_internal(ip))
+    });
+  if remote.is_none() {
+    remote = peer;
+  }
+  let edge = !internal && settings.use_remote_address;
+  if internal {
+    h.set_in_place(b"x-envoy-internal", b"true");
+  } else {
+    clean_internal_headers(h, edge, &settings.internal_only_headers);
+  }
+
+  if !settings.via.is_empty() {
+    h.append_value(b"via", settings.via.as_bytes(), b", ");
+  }
+  if edge {
+    if let Some(ip) = remote {
+      h.set_in_place(b"x-envoy-external-address", ip.to_string().as_bytes());
+    }
+  }
+  if settings.generate_request_id {
+    let missing = h.get(b"x-request-id").is_none_or(|v| v.is_empty());
+    if missing || (edge && !settings.preserve_external_request_id) {
+      h.set_in_place(b"x-request-id", request_id().as_bytes());
+    }
+  }
+  match settings.forward_client_cert {
+    ForwardClientCert::AlwaysForwardOnly => {},
+    // Without a client certificate (HCM v2 sees none), every other mode removes the header.
+    ForwardClientCert::Sanitize | ForwardClientCert::ForwardOnly => {
+      h.remove(b"x-forwarded-client-cert");
+    },
+  }
+  RequestOrigin {
+    internal,
+    edge,
+    remote,
+  }
+}
+
+/// `ConnectionManagerUtility::mutateResponseHeaders` for a non-upgrade HTTP/1 response.
+pub fn mutate_response_headers(
+  h: &mut HeaderMap,
+  request: Option<&HeaderMap>,
+  settings: &HeaderSettings,
+) {
+  h.remove(b"connection");
+  h.remove(b"upgrade");
+  h.remove(b"transfer-encoding");
+  h.remove(b"proxy-connection");
+  if let Some(request) = request {
+    if settings.always_set_request_id_in_response || request.contains(b"x-envoy-force-trace") {
+      if let Some(id) = request.get(b"x-request-id").filter(|v| !v.is_empty()) {
+        let id = id.to_vec();
+        h.set_in_place(b"x-request-id", &id);
+      }
+    }
+  }
+  if !settings.via.is_empty() {
+    h.append_value(b"via", settings.via.as_bytes(), b", ");
+  }
+}
+
+/// `sanitizeTEHeader`: keeps only `trailers`.
+fn sanitize_te(h: &mut HeaderMap) {
+  let Some(te) = h.get(b"te").filter(|v| !v.is_empty()) else {
+    return;
+  };
+  if te
+    .split(|b| *b == b',')
+    .any(|v| v.trim_ascii() == b"trailers")
+  {
+    h.set_in_place(b"te", b"trailers");
+  } else {
+    h.remove(b"te");
+  }
+}
+
+/// `cleanInternalHeaders`.
+fn clean_internal_headers(h: &mut HeaderMap, edge: bool, internal_only: &[Vec<u8>]) {
+  if edge {
+    for name in [
+      &b"x-envoy-decorator-operation"[..],
+      b"x-envoy-downstream-service-cluster",
+      b"x-envoy-downstream-service-node",
+      b"x-envoy-original-path",
+      b"x-envoy-original-host",
+    ] {
+      h.remove(name);
+    }
+  }
+  for name in [
+    &b"x-envoy-retriable-status-codes"[..],
+    b"x-envoy-retriable-header-names",
+    b"x-envoy-retry-on",
+    b"x-envoy-retry-grpc-on",
+    b"x-envoy-max-retries",
+    b"x-envoy-upstream-alt-stat-name",
+    b"x-envoy-upstream-rq-timeout-ms",
+    b"x-envoy-upstream-rq-per-try-timeout-ms",
+    b"x-envoy-upstream-rq-timeout-alt-response",
+    b"x-envoy-expected-rq-timeout-ms",
+    b"x-envoy-force-trace",
+    b"x-envoy-ip-tags",
+    b"x-envoy-original-url",
+    b"x-envoy-hedge-on-per-try-timeout",
+    b"x-envoy-upstream-stream-duration-ms",
+  ] {
+    h.remove(name);
+  }
+  for name in internal_only {
+    h.remove(name);
+  }
+}
+
+/// `ConnectionManagerUtility::appendXff`: the peer's address, or for a loopback peer the local
+/// address. Envoy appends its node address there, which a module cannot learn.
+fn append_xff(h: &mut HeaderMap, conn: &DownstreamConnection) {
+  let Some(peer) = conn.remote else {
+    return;
+  };
+  let ip = if is_loopback(peer.ip()) {
+    match conn.local {
+      Some(local) => local.ip(),
+      None => return,
+    }
+  } else {
+    peer.ip()
+  };
+  h.append_value(b"x-forwarded-for", ip.to_string().as_bytes(), b",");
+}
+
+fn set_forwarded_port(h: &mut HeaderMap, conn: &DownstreamConnection) {
+  if let Some(local) = conn.local {
+    h.set_in_place(b"x-forwarded-port", local.port().to_string().as_bytes());
+  }
+}
+
+/// `Utility::getLastAddressFromXFF`: the address `num_to_skip` entries from the end of
+/// `x-forwarded-for`, and whether it is the header's only address.
+fn last_address_from_xff(h: &HeaderMap, num_to_skip: u32) -> (Option<IpAddr>, bool) {
+  let Some(xff) = h.get(b"x-forwarded-for") else {
+    return (None, false);
+  };
+  let mut xff = xff;
+  for _ in 0 .. num_to_skip {
+    match xff.iter().rposition(|b| *b == b',') {
+      Some(i) => xff = &xff[.. i],
+      None => return (None, false),
+    }
+  }
+  let last_comma = xff.iter().rposition(|b| *b == b',');
+  if let Some(i) = last_comma {
+    if i + 1 < xff.len() {
+      xff = &xff[i + 1 ..];
+    }
+  }
+  let address = std::str::from_utf8(xff.trim_ascii())
+    .ok()
+    .and_then(|s| s.parse::<IpAddr>().ok());
+  match address {
+    Some(ip) => (Some(ip), last_comma.is_none() && num_to_skip == 0),
+    None => (None, false),
+  }
+}
+
+/// `Utility::isValidRefererValue`: an absolute URL without userinfo or fragment, or a relative
+/// reference without a fragment.
+fn is_valid_referer(v: &[u8]) -> bool {
+  if let Some(valid) = absolute_url_referer(v) {
+    return valid;
+  }
+  let mut seen_slash = false;
+  for &c in v {
+    match c {
+      b':' if !seen_slash => return false,
+      b':' => {},
+      b'/' => seen_slash = true,
+      c if c.is_ascii_alphanumeric() || b"?@-._~%!$&'()*+,;=".contains(&c) => {},
+      _ => return false,
+    }
+  }
+  true
+}
+
+/// For a value that parses as an absolute URL (`scheme://authority...`), whether it is a valid
+/// referer.
+fn absolute_url_referer(v: &[u8]) -> Option<bool> {
+  let scheme_end = v.iter().position(|b| !b.is_ascii_alphabetic())?;
+  if scheme_end == 0 || !v[scheme_end ..].starts_with(b"://") {
+    return None;
+  }
+  if v.iter().any(|b| *b <= b' ' || *b == 0x7f) {
+    return None;
+  }
+  let rest = &v[scheme_end + 3 ..];
+  let authority_end = rest
+    .iter()
+    .position(|b| matches!(b, b'/' | b'?' | b'#'))
+    .unwrap_or(rest.len());
+  if authority_end == 0 {
+    return None;
+  }
+  Some(!rest[.. authority_end].contains(&b'@') && !v.contains(&b'#'))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for (k, v) in pairs {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    h
+  }
+
+  fn conn(remote: &str) -> DownstreamConnection {
+    DownstreamConnection {
+      remote: Some(remote.parse().unwrap()),
+      local: Some("10.0.0.1:8080".parse().unwrap()),
+      ssl: false,
+    }
+  }
+
+  fn run(
+    h: &mut HeaderMap,
+    conn: &DownstreamConnection,
+    settings: &HeaderSettings,
+  ) -> RequestOrigin {
+    mutate_request_headers(h, conn, settings, || "generated".to_string())
+  }
+
+  fn internal() -> Option<InternalAddresses> {
+    Some(InternalAddresses::default())
+  }
+
+  #[test]
+  fn hop_by_hop_headers_are_removed_unless_upgrading() {
+    let mut h = headers(&[
+      (":authority", "a"),
+      ("connection", "keep-alive"),
+      ("keep-alive", "1"),
+      ("proxy-connection", "x"),
+      ("transfer-encoding", "chunked"),
+      ("te", "gzip, trailers"),
+      ("x-envoy-internal", "true"),
+    ]);
+    run(&mut h, &conn("1.2.3.4:5"), &HeaderSettings::default());
+    for name in [
+      "connection",
+      "keep-alive",
+      "proxy-connection",
+      "transfer-encoding",
+      "x-envoy-internal",
+    ] {
+      assert!(!h.contains(name.as_bytes()), "{name}");
+    }
+    assert_eq!(h.get(b"te"), Some(&b"trailers"[..]));
+
+    let mut h = headers(&[
+      ("te", "gzip"),
+      ("connection", "Upgrade"),
+      ("upgrade", "websocket"),
+    ]);
+    run(&mut h, &conn("1.2.3.4:5"), &HeaderSettings::default());
+    assert!(h.contains(b"connection") && h.contains(b"upgrade") && h.contains(b"te"));
+
+    let mut h = headers(&[("te", "gzip")]);
+    run(&mut h, &conn("1.2.3.4:5"), &HeaderSettings::default());
+    assert!(!h.contains(b"te"));
+  }
+
+  #[test]
+  fn without_remote_address_requests_are_external_but_not_edge() {
+    let mut h = headers(&[
+      ("x-envoy-upstream-rq-timeout-ms", "5"),
+      ("x-envoy-expected-rq-timeout-ms", "5"),
+      ("x-envoy-original-path", "/kept"),
+      ("x-secret", "s"),
+      ("x-request-id", "given"),
+    ]);
+    let settings = HeaderSettings {
+      internal_only_headers: vec![b"x-secret".to_vec()],
+      ..Default::default()
+    };
+    let origin = run(&mut h, &conn("10.1.1.1:5"), &settings);
+    assert_eq!(
+      origin,
+      RequestOrigin {
+        internal: false,
+        edge: false,
+        remote: Some("10.1.1.1".parse().unwrap()),
+      }
+    );
+    assert!(!h.contains(b"x-envoy-upstream-rq-timeout-ms"));
+    assert!(!h.contains(b"x-envoy-expected-rq-timeout-ms"));
+    assert!(!h.contains(b"x-secret"));
+    assert_eq!(h.get(b"x-envoy-original-path"), Some(&b"/kept"[..]));
+    assert_eq!(h.get(b"x-request-id"), Some(&b"given"[..]));
+    assert!(!h.contains(b"x-forwarded-for"));
+    assert_eq!(h.get(b"x-forwarded-proto"), Some(&b"http"[..]));
+    assert_eq!(h.get(b":scheme"), Some(&b"http"[..]));
+  }
+
+  #[test]
+  fn a_single_internal_xff_address_makes_the_request_internal() {
+    let settings = HeaderSettings {
+      internal_addresses: internal(),
+      ..Default::default()
+    };
+    let mut h = headers(&[
+      ("x-forwarded-for", " 10.0.0.2 "),
+      ("x-envoy-retry-on", "5xx"),
+    ]);
+    let origin = run(&mut h, &conn("1.2.3.4:5"), &settings);
+    assert!(origin.internal && !origin.edge);
+    assert_eq!(origin.remote, Some("10.0.0.2".parse().unwrap()));
+    assert_eq!(h.get(b"x-envoy-internal"), Some(&b"true"[..]));
+    assert_eq!(h.get(b"x-envoy-retry-on"), Some(&b"5xx"[..]));
+
+    let mut h = headers(&[("x-forwarded-for", "1.1.1.1, 10.0.0.2")]);
+    assert!(!run(&mut h, &conn("1.2.3.4:5"), &settings).internal);
+    let mut h = headers(&[("x-forwarded-for", "8.8.8.8")]);
+    assert!(!run(&mut h, &conn("1.2.3.4:5"), &settings).internal);
+    let mut h = headers(&[("x-forwarded-for", "garbage")]);
+    let origin = run(&mut h, &conn("1.2.3.4:5"), &settings);
+    assert!(!origin.internal);
+    assert_eq!(origin.remote, Some("1.2.3.4".parse().unwrap()));
+    // Without internal_address_config no address is internal.
+    let mut h = headers(&[("x-forwarded-for", "10.0.0.2")]);
+    assert!(!run(&mut h, &conn("1.2.3.4:5"), &HeaderSettings::default()).internal);
+  }
+
+  #[test]
+  fn edge_requests_append_xff_and_are_sanitized() {
+    let settings = HeaderSettings {
+      use_remote_address: true,
+      internal_addresses: internal(),
+      via: "proxy".to_string(),
+      ..Default::default()
+    };
+    let mut h = headers(&[
+      ("x-forwarded-proto", "https"),
+      ("x-envoy-original-path", "/p"),
+      ("x-envoy-decorator-operation", "op"),
+      ("x-request-id", "client"),
+      ("via", "1.1 a"),
+    ]);
+    let origin = run(&mut h, &conn("8.8.8.8:5"), &settings);
+    assert!(origin.edge && !origin.internal);
+    assert_eq!(h.get(b"x-forwarded-for"), Some(&b"8.8.8.8"[..]));
+    assert_eq!(h.get(b"x-forwarded-proto"), Some(&b"http"[..]));
+    assert_eq!(h.get(b"x-envoy-external-address"), Some(&b"8.8.8.8"[..]));
+    assert_eq!(h.get(b"x-request-id"), Some(&b"generated"[..]));
+    assert_eq!(h.get(b"via"), Some(&b"1.1 a, proxy"[..]));
+    assert!(!h.contains(b"x-envoy-original-path"));
+    assert!(!h.contains(b"x-envoy-decorator-operation"));
+
+    let mut h = headers(&[("x-request-id", "client")]);
+    let keep = HeaderSettings {
+      preserve_external_request_id: true,
+      ..settings.clone()
+    };
+    run(&mut h, &conn("8.8.8.8:5"), &keep);
+    assert_eq!(h.get(b"x-request-id"), Some(&b"client"[..]));
+
+    // A loopback peer is replaced by the local address; an internal peer is internal.
+    let mut h = headers(&[("x-forwarded-for", "9.9.9.9")]);
+    let origin = run(&mut h, &conn("127.0.0.1:5"), &settings);
+    assert_eq!(h.get(b"x-forwarded-for"), Some(&b"9.9.9.9,10.0.0.1"[..]));
+    assert!(
+      origin.edge,
+      "a request with XFF is not checked for internal"
+    );
+    let mut h = HeaderMap::new();
+    let origin = run(&mut h, &conn("127.0.0.1:5"), &settings);
+    assert!(origin.internal && !origin.edge);
+  }
+
+  #[test]
+  fn trusted_hops_pick_the_client_from_xff() {
+    let settings = HeaderSettings {
+      use_remote_address: true,
+      xff_num_trusted_hops: 1,
+      skip_xff_append: true,
+      ..Default::default()
+    };
+    let mut h = headers(&[
+      ("x-forwarded-for", "1.1.1.1,2.2.2.2"),
+      ("x-forwarded-proto", "https"),
+    ]);
+    let origin = run(&mut h, &conn("8.8.8.8:5"), &settings);
+    assert_eq!(origin.remote, Some("2.2.2.2".parse().unwrap()));
+    assert_eq!(h.get(b"x-forwarded-for"), Some(&b"1.1.1.1,2.2.2.2"[..]));
+    assert_eq!(h.get(b"x-forwarded-proto"), Some(&b"https"[..]));
+
+    let settings = HeaderSettings {
+      xff_num_trusted_hops: 2,
+      ..settings
+    };
+    let mut h = headers(&[("x-forwarded-for", "2.2.2.2")]);
+    assert_eq!(
+      run(&mut h, &conn("8.8.8.8:5"), &settings).remote,
+      Some("8.8.8.8".parse().unwrap())
+    );
+  }
+
+  #[test]
+  fn scheme_and_port() {
+    let settings = HeaderSettings {
+      append_x_forwarded_port: true,
+      ..Default::default()
+    };
+    let mut h = headers(&[("x-forwarded-proto", "HTTPS")]);
+    let tls = DownstreamConnection {
+      ssl: true,
+      ..conn("1.2.3.4:5")
+    };
+    run(&mut h, &tls, &settings);
+    assert_eq!(h.get(b":scheme"), Some(&b"https"[..]));
+    assert_eq!(h.get(b"x-forwarded-port"), Some(&b"8080"[..]));
+
+    let mut h = headers(&[("x-forwarded-proto", "gopher"), (":scheme", "HTTP")]);
+    run(&mut h, &tls, &HeaderSettings::default());
+    assert_eq!(h.get(b":scheme"), Some(&b"http"[..]));
+    let mut h = headers(&[("x-forwarded-proto", "gopher")]);
+    run(&mut h, &tls, &HeaderSettings::default());
+    assert_eq!(h.get(b":scheme"), Some(&b"https"[..]));
+
+    let mut h = headers(&[(":scheme", "http")]);
+    let set = HeaderSettings {
+      scheme_to_set: Some("https".to_string()),
+      ..Default::default()
+    };
+    run(&mut h, &conn("1.2.3.4:5"), &set);
+    assert_eq!(h.get(b":scheme"), Some(&b"https"[..]));
+    assert_eq!(h.get(b"x-forwarded-proto"), Some(&b"https"[..]));
+  }
+
+  #[test]
+  fn request_id_and_client_cert() {
+    let mut h = headers(&[("x-request-id", ""), ("x-forwarded-client-cert", "c")]);
+    run(&mut h, &conn("1.2.3.4:5"), &HeaderSettings::default());
+    assert_eq!(h.get(b"x-request-id"), Some(&b"generated"[..]));
+    assert!(!h.contains(b"x-forwarded-client-cert"));
+
+    let mut h = headers(&[("x-forwarded-client-cert", "c")]);
+    let settings = HeaderSettings {
+      generate_request_id: false,
+      forward_client_cert: ForwardClientCert::AlwaysForwardOnly,
+      ..Default::default()
+    };
+    run(&mut h, &conn("1.2.3.4:5"), &settings);
+    assert!(!h.contains(b"x-request-id"));
+    assert!(h.contains(b"x-forwarded-client-cert"));
+  }
+
+  #[test]
+  fn referer() {
+    for valid in ["https://a.example/p?q", "/relative/p:x", "rel", ""] {
+      assert!(is_valid_referer(valid.as_bytes()), "{valid}");
+    }
+    for invalid in [
+      "https://user@a.example/",
+      "https://a.example/#frag",
+      "about:blank",
+      "a:b",
+      "/p#f",
+      "/p q",
+    ] {
+      assert!(!is_valid_referer(invalid.as_bytes()), "{invalid}");
+    }
+    let mut h = headers(&[("referer", "/a"), ("referer", "/b")]);
+    run(&mut h, &conn("1.2.3.4:5"), &HeaderSettings::default());
+    assert!(!h.contains(b"referer"));
+    let mut h = headers(&[("referer", "/a")]);
+    run(&mut h, &conn("1.2.3.4:5"), &HeaderSettings::default());
+    assert!(h.contains(b"referer"));
+  }
+
+  #[test]
+  fn cidr_ranges() {
+    let r = CidrRange::new("192.168.0.0", 16).unwrap();
+    assert!(r.contains("192.168.4.5".parse().unwrap()));
+    assert!(!r.contains("192.169.0.1".parse().unwrap()));
+    assert!(!r.contains("::1".parse().unwrap()));
+    assert!(CidrRange::new("0.0.0.0", 0)
+      .unwrap()
+      .contains("8.8.8.8".parse().unwrap()));
+    assert!(CidrRange::new("2001:db8::", 200)
+      .unwrap()
+      .contains("2001:db8::".parse().unwrap()));
+    assert!(CidrRange::new("nope", 8).is_err());
+    let custom = InternalAddresses {
+      cidr_ranges: vec![CidrRange::new("8.8.0.0", 16).unwrap()],
+    };
+    assert!(custom.is_internal("8.8.8.8".parse().unwrap()));
+    assert!(!custom.is_internal("10.0.0.1".parse().unwrap()));
+    let default = InternalAddresses::default();
+    for ip in [
+      "10.1.2.3",
+      "172.16.0.1",
+      "172.31.255.255",
+      "192.168.1.1",
+      "127.0.0.1",
+      "fd00::1",
+      "::1",
+    ] {
+      assert!(default.is_internal(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in ["172.32.0.1", "127.0.0.2", "8.8.8.8", "fc00::1"] {
+      assert!(!default.is_internal(ip.parse().unwrap()), "{ip}");
+    }
+  }
+
+  #[test]
+  fn response_headers() {
+    let settings = HeaderSettings {
+      via: "proxy".to_string(),
+      always_set_request_id_in_response: true,
+      ..Default::default()
+    };
+    let request = headers(&[("x-request-id", "rid")]);
+    let mut h = headers(&[
+      ("connection", "x"),
+      ("keep-alive", "timeout=5"),
+      ("transfer-encoding", "chunked"),
+    ]);
+    mutate_response_headers(&mut h, Some(&request), &settings);
+    assert!(!h.contains(b"connection") && !h.contains(b"transfer-encoding"));
+    assert_eq!(h.get(b"keep-alive"), Some(&b"timeout=5"[..]));
+    assert_eq!(h.get(b"x-request-id"), Some(&b"rid"[..]));
+    assert_eq!(h.get(b"via"), Some(&b"proxy"[..]));
+
+    let mut h = HeaderMap::new();
+    let forced = headers(&[("x-request-id", "rid"), ("x-envoy-force-trace", "1")]);
+    mutate_response_headers(&mut h, Some(&forced), &HeaderSettings::default());
+    assert_eq!(h.get(b"x-request-id"), Some(&b"rid"[..]));
+    let mut h = HeaderMap::new();
+    mutate_response_headers(&mut h, Some(&request), &HeaderSettings::default());
+    assert!(!h.contains(b"x-request-id"));
+  }
+}
