@@ -2,6 +2,7 @@
 //! dynamic module. HTTP filters implement the [`filter`] API; [`filters`] lists the ones it can
 //! run. Requests go upstream over connections from the cluster's TCP connection pool.
 
+pub mod access_log;
 pub mod any;
 pub mod codec;
 pub mod config;
@@ -15,6 +16,7 @@ pub mod headers;
 pub mod local_reply;
 pub mod path;
 pub mod request_headers;
+pub mod response_flags;
 pub mod router;
 pub mod scheduler;
 pub mod stream;
@@ -115,6 +117,12 @@ impl HcmConfig {
             .map(local_reply::LocalReplyConfig::new)
             .transpose()?
             .map(Arc::new),
+          access_logs: config
+            .access_log
+            .iter()
+            .map(|c| access_log::AccessLog::new(c).map(Arc::new))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("access_log: {e}"))?,
         },
         routes: Arc::new(
           router::RouteTable::new(&config.route_config)

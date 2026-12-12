@@ -1,12 +1,15 @@
 //! Per-stream state, owned by the filter chain. Filters reach it through
 //! [`crate::filter::FilterCallbacks`] while one of their hooks runs.
 
+use crate::access_log::AccessLog;
 use crate::codec::StreamId;
-use crate::format::StreamInfo;
+use crate::format::{Context, StreamInfo, Timing};
 use crate::headers::HeaderMap;
 use crate::local_reply::LocalReplyConfig;
+use crate::response_flags::{ResponseFlag, ResponseFlags};
 use crate::router::{ConnectionMatch, RouteConfig, RouteTable, Selected};
 use crate::scheduler::FilterEvents;
+use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 
@@ -18,6 +21,8 @@ pub type Numbers = Arc<dyn Fn() -> u64 + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct Info {
   pub clock: Option<Numbers>,
+  /// The monotonic clock in nanoseconds.
+  pub monotonic: Option<Numbers>,
   pub random: Option<Numbers>,
   pub start_ms: u64,
   pub remote: Option<SocketAddr>,
@@ -29,6 +34,13 @@ pub struct Info {
   pub attempt_count: Option<u32>,
   /// The route's cluster does not exist, so the stream has none.
   pub cluster_not_found: bool,
+  pub response_code: Option<u32>,
+  pub response_code_details: Option<String>,
+  pub response_flags: ResponseFlags,
+  pub bytes_received: u64,
+  pub bytes_sent: u64,
+  pub timing: Timing,
+  pub upstream_transport_failure_reason: Option<String>,
 }
 
 impl std::fmt::Debug for Info {
@@ -53,8 +65,29 @@ impl Info {
       connection_id: self.connection_id,
       requested_server_name: &self.requested_server_name,
       attempt_count: self.attempt_count,
+      response_code: self.response_code,
+      response_code_details: self.response_code_details.as_deref(),
+      response_flags: Some(&self.response_flags),
+      bytes_received: self.bytes_received,
+      bytes_sent: self.bytes_sent,
+      timing: self.timing,
+      now_ns: self.now_ns(),
+      upstream_transport_failure_reason: self.upstream_transport_failure_reason.as_deref(),
       ..StreamInfo::default()
     }
+  }
+
+  /// The monotonic clock, in nanoseconds.
+  pub fn now_ns(&self) -> u64 {
+    self.monotonic.as_ref().map_or(self.timing.start, |c| c())
+  }
+
+  pub fn set_flag(&mut self, flag: ResponseFlag) {
+    self.response_flags.set(flag);
+  }
+
+  pub fn set_details(&mut self, details: &str) {
+    self.response_code_details = Some(details.to_string());
   }
 }
 
@@ -285,6 +318,18 @@ impl StreamState {
     self.route.selected.as_ref()
   }
 
+  /// Picks the route again from `headers`, which the stream keeps.
+  pub fn reroute(&mut self, headers: &HeaderMap) -> Option<Selected> {
+    let route = &mut self.route;
+    route.cleared = false;
+    route.selected = route
+      .table
+      .as_ref()
+      .and_then(|t| t.route_on(headers, route.random, route.connection));
+    self.refresh_buffer_limit();
+    self.route.selected.clone()
+  }
+
   /// `finalizeLocalReplyHeaders`: a local reply gets the response header changes of a route
   /// that forwards. A redirect or direct response adds its own.
   pub fn apply_route_response_headers(&mut self, h: &mut HeaderMap, details: &str) {
@@ -337,6 +382,31 @@ impl StreamState {
       info.cluster = None;
     }
     f(&info)
+  }
+
+  /// Writes the stream's access logs, as of its end.
+  pub fn log(&mut self, logs: &[Arc<AccessLog>], random: &mut dyn FnMut() -> u64) {
+    let selected = self.route().cloned();
+    let table = self.route.table.clone();
+    let view = self.info.view();
+    let mut info = match (&table, &selected) {
+      (Some(t), Some(s)) => t.route_info(s, &view),
+      _ => view,
+    };
+    if self.info.cluster_not_found {
+      info.cluster = None;
+    }
+    info.log_type = AccessLogType::DownstreamEnd;
+    let ctx = Context {
+      request_headers: self.request_headers.as_ref(),
+      response_headers: self.response_headers.as_ref(),
+      response_trailers: self.response_trailers.as_ref(),
+      local_reply_body: &[],
+      info,
+    };
+    for log in logs {
+      log.log(&ctx, random);
+    }
   }
 
   pub fn clear_route_cache(&mut self) {

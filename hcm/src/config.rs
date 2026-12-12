@@ -9,6 +9,7 @@ use crate::request_headers::{CidrRange, ForwardClientCert, HeaderSettings, Inter
 use crate::path::{EscapedSlashes, PathSettings, StripPort};
 use crate::router::{self, millis, RouterSettings, StrictHeader};
 use crate::upgrade::UpgradeConfig;
+use envoy_types::pb::envoy::config::accesslog::v3::AccessLog;
 use envoy_types::pb::envoy::config::core::v3::http_protocol_options::HeadersWithUnderscoresAction;
 use envoy_types::pb::envoy::config::core::v3::scheme_header_transformation::Transformation;
 use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
@@ -56,6 +57,8 @@ pub struct Config {
   pub upgrades: Vec<UpgradeConfig>,
   /// Checked by [`crate::local_reply::LocalReplyConfig::new`].
   pub local_reply_config: Option<LocalReplyConfig>,
+  /// Checked by [`crate::access_log::parse`].
+  pub access_log: Vec<AccessLog>,
   /// The names of the fields that are set but that HCM v2 does not act on yet.
   pub unsupported: Vec<&'static str>,
   /// The route configuration fields that are set but not acted on.
@@ -178,6 +181,9 @@ impl Config {
       crate::local_reply::LocalReplyConfig::new(c)
         .map_err(|e| format!("local_reply_config: {e}"))?;
     }
+    for c in &hcm.access_log {
+      crate::access_log::parse(c).map_err(|e| format!("access_log: {e}"))?;
+    }
     Ok(Self {
       stat_prefix: hcm.stat_prefix.clone(),
       server_name: if hcm.server_name.is_empty() {
@@ -225,6 +231,7 @@ impl Config {
       timeouts: TimeoutSettings::new(&hcm),
       upgrades,
       local_reply_config: hcm.local_reply_config.clone(),
+      access_log: hcm.access_log.clone(),
       unsupported: unsupported_fields(hcm)
         .into_iter()
         .chain(unsupported_router_fields(router))
@@ -526,6 +533,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     .retain(|u| u.upgrade_type.eq_ignore_ascii_case("CONNECT"));
   hcm.append_x_forwarded_port = false;
   hcm.local_reply_config = None;
+  hcm.access_log.clear();
   hcm.preserve_external_request_id = false;
   hcm.always_set_request_id_in_response = false;
   if !matches!(
@@ -738,6 +746,34 @@ mod tests {
     assert_eq!(c.headers_with_underscores, UnderscoreAction::Allow);
     assert_eq!(c.max_requests_per_connection, 0);
     assert!(c.unsupported.is_empty());
+  }
+
+  #[test]
+  fn access_logs_are_checked() {
+    use envoy_types::pb::envoy::config::accesslog::v3::access_log::ConfigType;
+    use envoy_types::pb::envoy::extensions::access_loggers::stream::v3::StdoutAccessLog;
+    use prost::Name;
+    let log = |type_url: String| {
+      with(|l: &mut AccessLog| {
+        l.name = "l".to_string();
+        l.config_type = Some(ConfigType::TypedConfig(with(
+          |a: &mut envoy_types::pb::google::protobuf::Any| a.type_url = type_url,
+        )));
+      })
+    };
+    let mut hcm = base();
+    hcm.access_log = vec![log(StdoutAccessLog::type_url())];
+    hcm.access_log_options = Some(Default::default());
+    let c = parse(&hcm).unwrap();
+    assert_eq!(c.access_log.len(), 1);
+    assert_eq!(c.unsupported, vec!["access_log_options"]);
+    hcm
+      .access_log
+      .push(log("type.googleapis.com/x.Y".to_string()));
+    assert_eq!(
+      parse(&hcm).unwrap_err(),
+      "access_log: access log 'l' of type 'type.googleapis.com/x.Y' is not supported yet"
+    );
   }
 
   #[test]

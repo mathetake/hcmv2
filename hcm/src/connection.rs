@@ -2,6 +2,7 @@
 //! upstream and runs the responses back. It is sans-IO; the network filter applies the returned
 //! [`Action`]s.
 
+use crate::access_log::AccessLog;
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server};
 use crate::codec::{
   reason_phrase,
@@ -20,6 +21,7 @@ use crate::headers::HeaderMap;
 use crate::local_reply::LocalReplyConfig;
 use crate::path::{self, PathAction, PathSettings};
 use crate::request_headers::{self, DownstreamConnection, HeaderSettings};
+use crate::response_flags::ResponseFlag;
 use crate::router::internal_redirect::RedirectState;
 use crate::router::{
   self,
@@ -47,6 +49,10 @@ pub trait Environment: Send + Sync {
   fn now_millis(&self) -> u64;
   /// A monotonic clock in milliseconds, for timers.
   fn monotonic_millis(&self) -> u64;
+  /// The monotonic clock in nanoseconds, for the timings of access logs.
+  fn monotonic_nanos(&self) -> u64 {
+    self.monotonic_millis().saturating_mul(1_000_000)
+  }
   fn http_date(&self) -> String;
   fn request_id(&self) -> String;
   /// A random value for each stream, as Envoy's stream ID.
@@ -63,11 +69,11 @@ impl Environment for SystemEnvironment {
   }
 
   fn monotonic_millis(&self) -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-      .get_or_init(std::time::Instant::now)
-      .elapsed()
-      .as_millis() as u64
+    monotonic().as_millis() as u64
+  }
+
+  fn monotonic_nanos(&self) -> u64 {
+    monotonic().as_nanos() as u64
   }
 
   fn http_date(&self) -> String {
@@ -81,6 +87,11 @@ impl Environment for SystemEnvironment {
   fn random(&self) -> u64 {
     uuid::Uuid::new_v4().as_u64_pair().0
   }
+}
+
+fn monotonic() -> std::time::Duration {
+  static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+  START.get_or_init(std::time::Instant::now).elapsed()
 }
 
 #[derive(Clone)]
@@ -99,6 +110,7 @@ pub struct Settings {
   /// `upgrade_configs`.
   pub upgrades: Vec<UpgradeConfig>,
   pub local_reply: Option<Arc<LocalReplyConfig>>,
+  pub access_logs: Vec<Arc<AccessLog>>,
 }
 
 impl Default for Settings {
@@ -116,6 +128,7 @@ impl Default for Settings {
       timeouts: TimeoutSettings::default(),
       upgrades: Vec::new(),
       local_reply: None,
+      access_logs: Vec::new(),
     }
   }
 }
@@ -277,6 +290,11 @@ pub struct Connection {
   stream_begun: bool,
   /// When the stream began on the monotonic clock, when a max stream duration may need it.
   stream_began_ms: u64,
+  /// When the stream began, on the wall clock in milliseconds and on the monotonic clock in
+  /// nanoseconds, as its `StreamInfo` records it.
+  stream_start: (u64, u64),
+  /// What a stream that follows an internal redirect keeps of the stream it replaces.
+  inherited: Option<Inherited>,
   /// The stream idle timeout, which the route may change.
   stream_idle_ms: u64,
   /// The stream has a max duration timer, armed or not.
@@ -300,6 +318,14 @@ pub struct Connection {
   redirects: RedirectState,
   /// The mirror requests in flight, which can outlive the stream they mirror.
   shadows: Vec<shadow::Shadow>,
+}
+
+/// `setFromForRecreateStream`: the start, the downstream timings and the bytes received.
+#[derive(Debug, Clone, Copy)]
+struct Inherited {
+  start_ms: u64,
+  timing: crate::format::Timing,
+  bytes_received: u64,
 }
 
 impl ActiveStream {
@@ -334,6 +360,8 @@ impl Connection {
       deadlines: Vec::new(),
       stream_begun: false,
       stream_began_ms: 0,
+      stream_start: (0, 0),
+      inherited: None,
       stream_idle_ms: 0,
       duration_timer: false,
       duration_ms: 0,
@@ -449,6 +477,10 @@ impl Connection {
     }
     self.upstream = Upstream::None;
     self.client = Http1Client::default();
+    if let Some(s) = self.stream.as_mut() {
+      s.chain.state_mut().info.upstream_transport_failure_reason =
+        Some(transport_failure_reason.to_string());
+    }
     let reason = match failure {
       UpstreamFailure::ClusterNotFound | UpstreamFailure::NoHealthyUpstream => None,
       UpstreamFailure::Overflow => Some(ResetReason::Overflow),
@@ -468,11 +500,19 @@ impl Connection {
           .as_ref()
           .map_or(503, |(s, _)| self.shared.routes.cluster_not_found_status(s));
         let attempted = !matches!(failure, UpstreamFailure::ClusterNotFound);
+        let info = &mut stream.chain.state_mut().info;
         if !attempted {
-          let info = &mut stream.chain.state_mut().info;
           info.cluster_not_found = true;
           info.attempt_count = None;
         }
+        info.set_flag(match failure {
+          UpstreamFailure::ClusterNotFound => ResponseFlag::NoClusterFound,
+          UpstreamFailure::NoHealthyUpstream => ResponseFlag::NoHealthyUpstream,
+          UpstreamFailure::Overflow => ResponseFlag::UpstreamOverflow,
+          UpstreamFailure::LocalConnectionFailure
+          | UpstreamFailure::RemoteConnectionFailure
+          | UpstreamFailure::Timeout => ResponseFlag::UpstreamConnectionFailure,
+        });
         let mut reply = failure_reply(
           failure,
           transport_failure_reason,
@@ -533,6 +573,23 @@ impl Connection {
         // A response with no request in flight; the upstream connection is out of sync.
         self.finish_upstream(false);
         break;
+      }
+      let now = self.shared.env.monotonic_nanos();
+      if let Some(s) = self.stream.as_mut() {
+        let t = &mut s.chain.state_mut().info.timing;
+        match &event {
+          ClientEvent::Headers { end_stream, .. } => {
+            t.first_upstream_rx.get_or_insert(now);
+            if *end_stream {
+              t.last_upstream_rx = Some(now);
+            }
+          },
+          ClientEvent::Data {
+            end_stream: true, ..
+          }
+          | ClientEvent::Trailers(_) => t.last_upstream_rx = Some(now),
+          _ => {},
+        }
       }
       if matches!(
         event,
@@ -602,6 +659,15 @@ impl Connection {
               elapsed.to_string().as_bytes(),
             );
           }
+          let info = &mut stream.chain.state_mut().info;
+          info.response_code = status_code(&headers);
+          info.set_details(
+            if handshake_failed {
+              "websocket_handshake_unsuccessful"
+            } else {
+              "via_upstream"
+            },
+          );
           if let Some((selected, _)) = &stream.forwarded {
             let state = stream.chain.state();
             let request = state.request_headers.as_ref().cloned().unwrap_or_default();
@@ -636,19 +702,28 @@ impl Connection {
           let mut reply = if stream.chain.response_started() {
             // Envoy's HTTP/1 codec reports any failure in a response body as a protocol error,
             // but a closed tunnel as the connection's termination.
-            let (status, reason) = if self.client.upgraded() {
-              (503, "connection_termination")
+            let (status, reason, flag) = if self.client.upgraded() {
+              (
+                503,
+                "connection_termination",
+                ResponseFlag::UpstreamConnectionTermination,
+              )
             } else {
-              (502, "protocol_error")
+              (502, "protocol_error", ResponseFlag::UpstreamProtocolError)
             };
+            stream.chain.state_mut().info.set_flag(flag);
             router_reply(
               status,
               String::new(),
               format!("upstream_reset_after_response_started{{{reason}}}"),
             )
           } else if e == CodecError::PrematureClose {
+            let info = &mut stream.chain.state_mut().info;
+            info.set_flag(ResponseFlag::UpstreamConnectionTermination);
             upstream_reset_reply(503, "connection termination", "", stream.is_retry())
           } else {
+            let info = &mut stream.chain.state_mut().info;
+            info.set_flag(ResponseFlag::UpstreamProtocolError);
             upstream_reset_reply(502, "protocol error", "", stream.is_retry())
           };
           add_attempt_count(&self.shared.routes, stream, &mut reply);
@@ -692,9 +767,20 @@ impl Connection {
 
   /// The downstream connection is gone; finish the stream.
   pub fn on_close(&mut self) -> Vec<Action> {
+    let remote = !self.closed;
     self.closed = true;
+    if remote && self.stream.is_none() && self.stream_begun {
+      // Envoy's HTTP/1 codec makes the stream with the request's first byte.
+      self.stream = Some(self.new_stream(0, None, false, false));
+    }
     if let Some(mut stream) = self.stream.take() {
+      if remote {
+        let info = &mut stream.chain.state_mut().info;
+        info.set_flag(ResponseFlag::DownstreamConnectionTermination);
+        info.set_details("downstream_remote_disconnect");
+      }
       stream.chain.complete();
+      self.log_stream(&mut stream);
     }
     self.stop_all_timers();
     self.finish_upstream(false);
@@ -746,7 +832,22 @@ impl Connection {
           },
           _ => self.actions.push(Action::Upstream { id, bytes }),
         }
+        self.upstream_written();
       },
+    }
+  }
+
+  /// The upstream codec took request bytes: the try's first, and its last once the request is
+  /// whole.
+  fn upstream_written(&mut self) {
+    let now = self.shared.env.monotonic_nanos();
+    if let Some(s) = self.stream.as_mut() {
+      let request_sent = s.request_sent;
+      let t = &mut s.chain.state_mut().info.timing;
+      t.first_upstream_tx.get_or_insert(now);
+      if request_sent {
+        t.last_upstream_tx.get_or_insert(now);
+      }
     }
   }
 
@@ -779,6 +880,7 @@ impl Connection {
     }
     if let Some(mut stream) = self.stream.take() {
       stream.chain.complete();
+      self.log_stream(&mut stream);
     }
     self.stop_all_timers();
     self.finish_upstream(false);
@@ -801,14 +903,23 @@ impl Connection {
           data, end_stream, ..
         } => {
           self.touch_stream();
+          let now = self.shared.env.monotonic_nanos();
           if let Some(s) = self.stream.as_mut() {
+            let info = &mut s.chain.state_mut().info;
+            info.bytes_received += data.len() as u64;
+            if end_stream {
+              info.timing.last_downstream_rx.get_or_insert(now);
+            }
             let out = s.chain.decode_data(data, end_stream);
             self.apply(out);
           }
         },
         ServerEvent::Trailers { trailers, .. } => {
           self.touch_stream();
+          let now = self.shared.env.monotonic_nanos();
           if let Some(s) = self.stream.as_mut() {
+            let info = &mut s.chain.state_mut().info;
+            info.timing.last_downstream_rx.get_or_insert(now);
             s.chain.state_mut().request_trailers = Some(trailers);
             let out = s.chain.decode_trailers();
             self.apply(out);
@@ -828,16 +939,35 @@ impl Connection {
   }
 
   /// A stream with the filters its route enables, routed from `request_headers` if `route`.
+  /// `end_stream` says the request ended with its headers.
   fn new_stream(
     &self,
     id: StreamId,
     request_headers: Option<HeaderMap>,
     route: bool,
+    end_stream: bool,
   ) -> ActiveStream {
     let is_head = request_headers
       .as_ref()
       .is_some_and(|h| h.get(b":method") == Some(b"HEAD"));
+    let now_ns = self.shared.env.monotonic_nanos();
+    let (start_ms, start_ns) = if self.stream_begun {
+      self.stream_start
+    } else {
+      (self.shared.env.now_millis(), now_ns)
+    };
+    let mut timing = crate::format::Timing {
+      start: start_ns,
+      ..Default::default()
+    };
+    if request_headers.is_some() {
+      timing.last_downstream_header_rx = Some(now_ns);
+    }
+    if end_stream {
+      timing.last_downstream_rx = Some(now_ns);
+    }
     let shared = self.shared.clone();
+    let monotonic = shared.clone();
     let mut state = StreamState {
       request_headers,
       buffer_limit: u64::from(self.buffer_limit),
@@ -848,19 +978,25 @@ impl Connection {
           let shared = shared.clone();
           move || shared.env.now_millis()
         })),
+        monotonic: Some(Arc::new(move || monotonic.env.monotonic_nanos())),
         random: Some(Arc::new(move || shared.env.random())),
-        start_ms: self.shared.env.now_millis(),
+        start_ms,
         remote: self.downstream.remote,
         direct_remote: self.downstream.direct_remote.or(self.downstream.remote),
         local: self.downstream.local,
         connection_id: self.downstream.id,
         requested_server_name: self.downstream.requested_server_name.as_str().into(),
-        attempt_count: None,
-        cluster_not_found: false,
+        timing,
+        ..Default::default()
       },
       local_reply_config: self.shared.settings.local_reply.clone(),
       ..Default::default()
     };
+    if let Some(inherited) = self.inherited {
+      state.info.start_ms = inherited.start_ms;
+      state.info.timing = inherited.timing;
+      state.info.bytes_received = inherited.bytes_received;
+    }
     if route {
       state.set_route_table(
         self.shared.routes.clone(),
@@ -930,7 +1066,7 @@ impl Connection {
       headers.remove(b"expect");
     }
     if let Some((status, details)) = early_rejection(&headers) {
-      self.stream = Some(self.new_stream(id, Some(headers), false));
+      self.stream = Some(self.new_stream(id, Some(headers), false, end_stream));
       self.reply_without_decoding(status, Vec::new(), Vec::new(), details);
       return;
     }
@@ -944,7 +1080,7 @@ impl Connection {
       PathAction::Reject | PathAction::Redirect => Some((400, Vec::new())),
     };
     if let Some((status, reply_headers)) = rejection {
-      self.stream = Some(self.new_stream(id, Some(headers), false));
+      self.stream = Some(self.new_stream(id, Some(headers), false, end_stream));
       self.reply_without_decoding(
         status,
         Vec::new(),
@@ -960,7 +1096,7 @@ impl Connection {
       .flatten();
     let upgrade_type =
       upgrade::is_upgrade(&headers).then(|| headers.get(b"upgrade").unwrap_or_default().to_vec());
-    let mut stream = self.new_stream(id, Some(headers), true);
+    let mut stream = self.new_stream(id, Some(headers), true, end_stream);
     if remote.is_some() {
       stream.chain.state_mut().info.remote = remote;
     }
@@ -1073,10 +1209,15 @@ impl Connection {
               details,
             } => {
               stream.upstream_response_done = true;
-              stream
-                .chain
-                .state_mut()
-                .request_local_reply(router_reply_with(status, body, headers, details));
+              let state = stream.chain.state_mut();
+              if details == "route_not_found" {
+                state.info.set_flag(ResponseFlag::NoRouteFound);
+              } else if details.starts_with("request_headers_failed_strict_check") {
+                state
+                  .info
+                  .set_flag(ResponseFlag::InvalidEnvoyRequestHeaders);
+              }
+              state.request_local_reply(router_reply_with(status, body, headers, details));
               let out = stream.chain.poll();
               self.apply(out);
               continue;
@@ -1177,10 +1318,26 @@ impl Connection {
           let request = stream.chain.state().request_headers.clone();
           self.finalize_response_headers(&mut h, request.as_ref());
           self.codec.encode_headers(id, &h, end_stream, &mut buf);
+          let now = self.shared.env.monotonic_nanos();
+          let Some(stream) = self.stream.as_mut() else {
+            return;
+          };
+          let state = stream.chain.state_mut();
+          state.info.response_code = status_code(&h);
+          state.info.timing.first_downstream_tx = Some(now);
+          if end_stream {
+            state.info.timing.last_downstream_tx = Some(now);
+          }
+          state.response_headers = Some(h);
           false
         },
         ChainOutput::ResponseData { data, end_stream } => {
           self.codec.encode_data(id, &data, end_stream, &mut buf);
+          let info = &mut stream.chain.state_mut().info;
+          info.bytes_sent += data.len() as u64;
+          if end_stream {
+            info.timing.last_downstream_tx = Some(self.shared.env.monotonic_nanos());
+          }
           false
         },
         ChainOutput::ResponseTrailers => {
@@ -1191,6 +1348,8 @@ impl Connection {
             .clone()
             .unwrap_or_default();
           self.codec.encode_trailers(id, &trailers, &mut buf);
+          let info = &mut stream.chain.state_mut().info;
+          info.timing.last_downstream_tx = Some(self.shared.env.monotonic_nanos());
           false
         },
         ChainOutput::Reset => {
@@ -1223,6 +1382,10 @@ impl Connection {
           }
         }
         if !request_was_complete && self.stream.as_ref().is_some_and(|s| s.request_sent) {
+          if matches!(self.upstream, Upstream::Ready { .. }) {
+            // The end of a body with a length has no bytes of its own.
+            self.upstream_written();
+          }
           self.on_request_complete();
         }
       } else {
@@ -1327,17 +1490,28 @@ impl Connection {
           Timer::Retry => self.do_retry(),
           Timer::StreamIdle => {
             if self.deadline_passed(timer) {
-              self.stream_timeout("stream timeout", "stream_idle_timeout", None);
+              self.stream_timeout(
+                "stream timeout",
+                "stream_idle_timeout",
+                None,
+                Some(ResponseFlag::StreamIdleTimeout),
+              );
             }
           },
-          Timer::Request => self.stream_timeout("request timeout", "request_overall_timeout", None),
-          Timer::RequestHeaders => {
-            self.stream_timeout("request header timeout", "request_header_timeout", None)
+          Timer::Request => {
+            self.stream_timeout("request timeout", "request_overall_timeout", None, None)
           },
+          Timer::RequestHeaders => self.stream_timeout(
+            "request header timeout",
+            "request_header_timeout",
+            None,
+            None,
+          ),
           Timer::StreamDuration => self.stream_timeout(
             "downstream duration timeout",
             "max_duration_timeout",
             Some(GRPC_DEADLINE_EXCEEDED),
+            None,
           ),
           Timer::ConnectionIdle => {
             if self.deadline_passed(timer) {
@@ -1423,6 +1597,12 @@ impl Connection {
     self.stream_begun = true;
     self.idle_since_drain_start = false;
     self.clear_deadline(Timer::ConnectionIdle);
+    if !recreated {
+      self.stream_start = (
+        self.shared.env.now_millis(),
+        self.shared.env.monotonic_nanos(),
+      );
+    }
     let t = self.shared.settings.timeouts;
     if !recreated && (t.max_stream_duration_ms > 0 || self.shared.routes.has_max_stream_durations())
     {
@@ -1512,7 +1692,13 @@ impl Connection {
 
   /// The HCM's local reply when a stream timer fires: 504 once the request is complete and 408
   /// before, as `maybeRequestTimeoutCode` says; a reset if the response started.
-  fn stream_timeout(&mut self, body: &str, details: &str, grpc_status: Option<u32>) {
+  fn stream_timeout(
+    &mut self,
+    body: &str,
+    details: &str,
+    grpc_status: Option<u32>,
+    flag: Option<ResponseFlag>,
+  ) {
     if !self.stream_begun {
       return;
     }
@@ -1520,13 +1706,16 @@ impl Connection {
     self.stop_router_timers();
     self.finish_upstream(false);
     if self.stream.is_none() {
-      self.stream = Some(self.new_stream(0, None, false));
+      self.stream = Some(self.new_stream(0, None, false, false));
     }
     let Some(stream) = self.stream.as_mut() else {
       return;
     };
     stream.upstream_response_done = true;
     stream.retry_pending = false;
+    if let Some(flag) = flag {
+      stream.chain.state_mut().info.set_flag(flag);
+    }
     // Unlike a codec error, the filters hear of the reply even if the response started, and the
     // stream is reset then.
     let mut reply = router_reply(status, body.to_string(), details.to_string());
@@ -1612,6 +1801,7 @@ impl Connection {
       status,
       "upstream max stream duration reached",
       "upstream_max_stream_duration_reached",
+      ResponseFlag::UpstreamMaxStreamDurationReached,
     );
   }
 
@@ -1625,10 +1815,10 @@ impl Connection {
     } else {
       (504, "upstream request timeout")
     };
-    self.upstream_timeout_reply(status, body, details);
+    self.upstream_timeout_reply(status, body, details, ResponseFlag::UpstreamRequestTimeout);
   }
 
-  fn upstream_timeout_reply(&mut self, status: u32, body: &str, details: &str) {
+  fn upstream_timeout_reply(&mut self, status: u32, body: &str, details: &str, flag: ResponseFlag) {
     if !self
       .stream
       .as_ref()
@@ -1643,6 +1833,7 @@ impl Connection {
     };
     stream.upstream_response_done = true;
     stream.retry_pending = false;
+    stream.chain.state_mut().info.set_flag(flag);
     let mut reply = router_reply(status, body.to_string(), details.to_string());
     add_attempt_count(&self.shared.routes, stream, &mut reply);
     stream.chain.state_mut().request_local_reply(reply);
@@ -1708,8 +1899,14 @@ impl Connection {
       return false;
     };
     let would_retry = retry.would_retry_headers(headers);
-    let RetryStatus::Yes { backoff_ms } = retry.should_retry(would_retry, random) else {
-      return false;
+    let backoff_ms = match retry.should_retry(would_retry, random) {
+      RetryStatus::Yes { backoff_ms } => backoff_ms,
+      RetryStatus::LimitExceeded => {
+        let info = &mut stream.chain.state_mut().info;
+        info.set_flag(ResponseFlag::UpstreamRetryLimitExceeded);
+        return false;
+      },
+      RetryStatus::No => return false,
     };
     let reusable = end_stream && stream.request_sent && self.client.reusable();
     self.finish_upstream(reusable);
@@ -1723,11 +1920,11 @@ impl Connection {
     let Some(stream) = self.stream.as_ref() else {
       return false;
     };
-    let Some((selected, _)) = stream.forwarded.as_ref() else {
+    let Some((selected, _)) = stream.forwarded.clone() else {
       return false;
     };
     let routes = self.shared.routes.clone();
-    let Some(policy) = routes.internal_redirect_policy(selected) else {
+    let Some(policy) = routes.internal_redirect_policy(&selected) else {
       return false;
     };
     let status = response
@@ -1770,7 +1967,19 @@ impl Connection {
     {
       return false;
     }
+    let original_url = [
+      if scheme_is_http {
+        &b"http"[..]
+      } else {
+        b"https"
+      },
+      b"://",
+      request.get(b":authority").unwrap_or_default(),
+      request.get(b":path").unwrap_or_default(),
+    ]
+    .concat();
     let mut headers = request.clone();
+    let mut body = stream.kept_body.clone().unwrap_or_default();
     for name in &policy.response_headers_to_copy {
       headers.remove(name);
       for value in response.get_all(name) {
@@ -1785,50 +1994,58 @@ impl Connection {
       .position(|c| *c == b'#')
       .map_or(path, |i| &path[.. i]);
     headers.set_in_place(b":path", path);
-    let Some(target) = routes.route(&headers, self.shared.env.random()) else {
+    // `clearRouteCache`: the stream keeps the target's route even if the redirect then fails.
+    let Some(target) = self
+      .stream
+      .as_mut()
+      .and_then(|s| s.chain.state_mut().reroute(&headers))
+    else {
       return false;
     };
     if !policy.accepts(
       &mut self.redirects,
-      routes.route_name(selected),
+      routes.route_name(&selected),
       routes.route_name(&target),
       !scheme_is_http,
       !target_is_http,
     ) {
       return false;
     }
-    let mut body = stream.kept_body.clone().unwrap_or_default();
     if status == 303 && !matches!(headers.get(b":method"), Some(b"GET" | b"HEAD")) {
       headers.set_in_place(b":method", b"GET");
       headers.remove(b"content-length");
       body.clear();
     }
     self.redirects.count += 1;
-    let original_url = [
-      if scheme_is_http {
-        &b"http"[..]
-      } else {
-        b"https"
-      },
-      b"://",
-      request.get(b":authority").unwrap_or_default(),
-      request.get(b":path").unwrap_or_default(),
-    ]
-    .concat();
     headers.set_in_place(b"x-envoy-original-url", &original_url);
     let reusable = end_stream && self.client.reusable();
     self.finish_upstream(reusable);
-    self.recreate_stream(headers, body);
+    self.recreate_stream(headers, body, response.clone());
     true
   }
 
   /// `recreateStream`: the stream ends, and a new one takes over its codec stream with the
   /// redirected request and the request body.
-  fn recreate_stream(&mut self, headers: HeaderMap, body: Vec<u8>) {
+  fn recreate_stream(&mut self, headers: HeaderMap, body: Vec<u8>, response: HeaderMap) {
     let Some(mut old) = self.stream.take() else {
       return;
     };
     old.chain.complete();
+    let state = old.chain.state_mut();
+    state.info.set_details("internal_redirect");
+    state.info.response_code = status_code(&response);
+    state.request_headers = Some(headers.clone());
+    state.response_headers = Some(response);
+    self.log_stream(&mut old);
+    let info = &old.chain.state().info;
+    let mut timing = info.timing;
+    timing.reset_upstream();
+    timing.end = None;
+    self.inherited = Some(Inherited {
+      start_ms: info.start_ms,
+      timing,
+      bytes_received: info.bytes_received,
+    });
     self.cancel_streaming_shadows();
     self.stop_router_timers();
     self.clear_deadline(Timer::StreamIdle);
@@ -1836,8 +2053,10 @@ impl Connection {
     self.duration_timer = false;
     self.begin_stream(true);
     self.start_stream_with(old.id, headers, body.is_empty(), true);
+    self.inherited = None;
     if !body.is_empty() {
       if let Some(s) = self.stream.as_mut() {
+        s.chain.state_mut().info.bytes_received += body.len() as u64;
         let out = s.chain.decode_data(body, true);
         self.apply(out);
       }
@@ -1863,8 +2082,14 @@ impl Connection {
       return false;
     };
     let would_retry = retry.would_retry_reset(reason, started);
-    let RetryStatus::Yes { backoff_ms } = retry.should_retry(would_retry, random) else {
-      return false;
+    let backoff_ms = match retry.should_retry(would_retry, random) {
+      RetryStatus::Yes { backoff_ms } => backoff_ms,
+      RetryStatus::LimitExceeded => {
+        let info = &mut stream.chain.state_mut().info;
+        info.set_flag(ResponseFlag::UpstreamRetryLimitExceeded);
+        return false;
+      },
+      RetryStatus::No => return false,
     };
     self.finish_upstream(false);
     self.schedule_retry(backoff_ms, timeout_retry);
@@ -1890,7 +2115,10 @@ impl Connection {
       return;
     }
     stream.attempt += 1;
-    stream.chain.state_mut().info.attempt_count = Some(stream.attempt);
+    let info = &mut stream.chain.state_mut().info;
+    info.attempt_count = Some(stream.attempt);
+    info.timing.reset_upstream();
+    info.upstream_transport_failure_reason = None;
     let Some((selected, _)) = stream.forwarded.clone() else {
       return;
     };
@@ -1979,10 +2207,13 @@ impl Connection {
     if !stream.chain.response_ended() {
       return;
     }
+    let Some(mut stream) = self.stream.take() else {
+      return;
+    };
     stream.chain.complete();
+    self.log_stream(&mut stream);
     let reusable = stream.request_sent && stream.upstream_response_done && self.client.reusable();
     let id = stream.id;
-    self.stream = None;
     self.cancel_streaming_shadows();
     self.stop_router_timers();
     self.end_stream_timers();
@@ -1993,7 +2224,28 @@ impl Connection {
     }
   }
 
+  /// `ActiveStream::log(DownstreamEnd)`, when the stream is done.
+  fn log_stream(&self, stream: &mut ActiveStream) {
+    let logs = &self.shared.settings.access_logs;
+    if logs.is_empty() {
+      return;
+    }
+    let state = stream.chain.state_mut();
+    let now = self.shared.env.monotonic_nanos();
+    state.info.timing.end.get_or_insert(now);
+    let env = &self.shared.env;
+    state.log(logs, &mut || env.random());
+  }
+
   fn protocol_error(&mut self, e: CodecError) {
+    if self.stream.is_none() {
+      self.stream = Some(self.new_stream(0, None, false, false));
+    }
+    if let Some(s) = self.stream.as_mut() {
+      let info = &mut s.chain.state_mut().info;
+      info.set_flag(ResponseFlag::DownstreamProtocolError);
+      info.set_details(e.details());
+    }
     let status = e.status();
     self.error_reply(
       status,
@@ -2008,7 +2260,7 @@ impl Connection {
   fn error_reply(&mut self, status: u32, body: Vec<u8>, details: &str) {
     self.closing = true;
     if self.stream.is_none() {
-      self.stream = Some(self.new_stream(0, None, false));
+      self.stream = Some(self.new_stream(0, None, false, false));
     }
     self.reply_without_decoding(status, body, Vec::new(), details);
   }
@@ -5942,6 +6194,366 @@ mod tests {
       let up = text(&c.on_upstream_ready(2));
       assert!(up[0].contains("\r\nx-a: 1\r\nx-a: 2\r\n"), "{up:?}");
       assert!(!up[0].contains("x-b"), "{up:?}");
+    }
+  }
+
+  mod access_logs {
+    use super::*;
+    use envoy_types::pb::envoy::config::accesslog::v3::access_log::ConfigType;
+    use envoy_types::pb::envoy::config::accesslog::v3::access_log_filter::FilterSpecifier;
+    use envoy_types::pb::envoy::config::accesslog::v3::{
+      AccessLog as AccessLogConfig,
+      AccessLogFilter,
+      ResponseFlagFilter,
+    };
+    use envoy_types::pb::envoy::extensions::access_loggers::file::v3 as file;
+    use file::file_access_log::AccessLogFormat;
+    use file::FileAccessLog;
+    use prost::Name;
+
+    const FORMAT: &str =
+      "%RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_RECEIVED% %BYTES_SENT% %RESPONSE_CODE_DETAILS% \
+       %UPSTREAM_CLUSTER% %DURATION% %REQUEST_DURATION% %REQUEST_TX_DURATION% %RESPONSE_DURATION% \
+       %RESPONSE_TX_DURATION% %UPSTREAM_TRANSPORT_FAILURE_REASON% %REQ(:PATH)%\n";
+
+    fn config(filter: Option<AccessLogFilter>) -> AccessLogConfig {
+      let file = crate::with(|f: &mut FileAccessLog| {
+        f.path = "unused".to_string();
+        #[allow(deprecated)]
+        {
+          f.access_log_format = Some(AccessLogFormat::Format(FORMAT.to_string()));
+        }
+      });
+      crate::with(|c: &mut AccessLogConfig| {
+        c.name = "log".to_string();
+        c.filter = filter;
+        c.config_type = Some(ConfigType::TypedConfig(crate::with(
+          |a: &mut envoy_types::pb::google::protobuf::Any| {
+            a.type_url = FileAccessLog::type_url();
+            a.value = prost::Message::encode_to_vec(&file);
+          },
+        )));
+      })
+    }
+
+    fn logged(
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+      filter: Option<AccessLogFilter>,
+    ) -> (Connection, Arc<AtomicU64>, Arc<Mutex<Vec<u8>>>) {
+      logged_with(routes, filter, test_settings())
+    }
+
+    fn logged_with(
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+      filter: Option<AccessLogFilter>,
+      settings: Settings,
+    ) -> (Connection, Arc<AtomicU64>, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let log = AccessLog::with_sink(&config(filter), sink.clone()).unwrap();
+      let settings = Settings {
+        access_logs: vec![Arc::new(log)],
+        ..settings
+      };
+      let (c, _, mono) = connection_with_clock(Behavior::Pass, routes, settings);
+      (c, mono, sink)
+    }
+
+    fn no_routes() -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+      let mut rc = route_to("backend");
+      rc.virtual_hosts[0].domains = vec!["elsewhere".to_string()];
+      rc
+    }
+
+    fn lines(sink: &Mutex<Vec<u8>>) -> Vec<String> {
+      String::from_utf8(std::mem::take(&mut *sink.lock().unwrap()))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+
+    #[test]
+    fn a_forwarded_stream_with_its_timings() {
+      let (mut c, mono, sink) = logged(route_to("backend"), None);
+      c.on_downstream_data(
+        b"POST /p HTTP/1.1\r\nhost: h\r\ncontent-length: 3\r\n\r\n",
+        false,
+      );
+      mono.store(10, Ordering::Relaxed);
+      c.on_upstream_ready(1);
+      mono.store(20, Ordering::Relaxed);
+      c.on_downstream_data(b"abc", false);
+      assert!(lines(&sink).is_empty());
+      mono.store(50, Ordering::Relaxed);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false);
+      assert_eq!(
+        lines(&sink),
+        ["200 - 3 2 via_upstream backend 50 20 20 50 0 - /p"]
+      );
+    }
+
+    #[test]
+    fn the_stream_starts_with_its_first_byte() {
+      let (mut c, mono, sink) = logged(route_to("backend"), None);
+      c.on_downstream_data(b"GET /p HTTP/1.1\r\n", false);
+      mono.store(7, Ordering::Relaxed);
+      c.on_downstream_data(b"host: h\r\n\r\n", false);
+      c.on_upstream_ready(1);
+      mono.store(9, Ordering::Relaxed);
+      c.on_upstream_data(1, OK, false);
+      assert_eq!(
+        lines(&sink),
+        ["200 - 0 0 via_upstream backend 9 7 7 9 0 - /p"]
+      );
+    }
+
+    #[test]
+    fn local_replies_have_no_upstream_timings() {
+      let (mut c, _, sink) = logged(no_routes(), None);
+      c.on_downstream_data(GET, false);
+      assert_eq!(lines(&sink), ["404 NR 0 0 route_not_found - 0 0 - - - - /"]);
+    }
+
+    #[test]
+    fn connect_failures() {
+      let (mut c, _, sink) = logged(route_to("backend"), None);
+      c.on_downstream_data(GET, false);
+      c.on_upstream_failure(
+        1,
+        UpstreamFailure::RemoteConnectionFailure,
+        "delayed connect error: 111",
+      );
+      assert_eq!(
+        lines(&sink),
+        ["503 UF 0 98 \
+          upstream_reset_before_response_started{remote_connection_failure|delayed_connect_error:\
+          _111} backend 0 0 - - - delayed_connect_error:_111 /"]
+      );
+      for (failure, flag) in [
+        (UpstreamFailure::ClusterNotFound, "NC"),
+        (UpstreamFailure::NoHealthyUpstream, "UH"),
+        (UpstreamFailure::Overflow, "UO"),
+        (UpstreamFailure::Timeout, "UF"),
+      ] {
+        let (mut c, _, sink) = logged(route_to("backend"), None);
+        c.on_downstream_data(GET, false);
+        c.on_upstream_failure(1, failure, "");
+        let line = lines(&sink).join("\n");
+        assert_eq!(line.split(' ').nth(1), Some(flag), "{line}");
+      }
+    }
+
+    #[test]
+    fn exhausted_retries_come_first() {
+      let routes = retry_routes("connect-failure", |p| {
+        p.num_retries = Some(crate::with(
+          |v: &mut envoy_types::pb::google::protobuf::UInt32Value| v.value = 0,
+        ));
+      });
+      let (mut c, _, sink) = logged(routes, None);
+      c.on_downstream_data(GET, false);
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+      let line = lines(&sink).join("\n");
+      assert!(line.starts_with("503 URX,UF 0 "), "{line}");
+
+      let routes = retry_routes("5xx", |p| {
+        p.num_retries = Some(crate::with(
+          |v: &mut envoy_types::pb::google::protobuf::UInt32Value| v.value = 0,
+        ));
+      });
+      let (mut c, _, sink) = logged(routes, None);
+      send(&mut c, GET, 1);
+      c.on_upstream_data(1, UNAVAILABLE, false);
+      let line = lines(&sink).join("\n");
+      assert!(line.starts_with("503 URX 0 0 via_upstream "), "{line}");
+    }
+
+    #[test]
+    fn a_retry_has_upstream_timings_of_its_own() {
+      let (mut c, mono, sink) = logged(retry_routes("5xx", |_| {}), None);
+      send(&mut c, GET, 1);
+      mono.store(5, Ordering::Relaxed);
+      c.on_upstream_data(1, UNAVAILABLE, false);
+      mono.store(8, Ordering::Relaxed);
+      c.on_timer(2);
+      mono.store(9, Ordering::Relaxed);
+      c.on_upstream_ready(2);
+      mono.store(12, Ordering::Relaxed);
+      c.on_upstream_data(2, OK, false);
+      assert_eq!(
+        lines(&sink),
+        ["200 - 0 0 via_upstream backend 12 0 9 12 0 - /"]
+      );
+    }
+
+    #[test]
+    fn upstream_resets() {
+      for (response, flags) in [
+        (&b""[..], "503 UC"),
+        (b"HTTP/1.1 200 OK\r\nbad header\r\n\r\n", "502 UPE"),
+        (b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", "200 UPE"),
+      ] {
+        let (mut c, _, sink) = logged(route_to("backend"), None);
+        send(&mut c, GET, 1);
+        if !response.is_empty() {
+          c.on_upstream_data(1, response, false);
+        }
+        c.on_upstream_close(1);
+        let line = lines(&sink).join("\n");
+        assert!(line.starts_with(flags), "{line}");
+      }
+    }
+
+    #[test]
+    fn upstream_timeouts() {
+      let (mut c, _, sink) = logged(per_try(10), None);
+      send(&mut c, GET, 1);
+      let timer = c
+        .timers
+        .iter()
+        .find(|(t, _)| *t == Timer::PerTry)
+        .map(|(_, token)| *token)
+        .unwrap();
+      c.on_timer(timer);
+      let line = lines(&sink).join("\n");
+      assert!(
+        line.starts_with("504 UT 0 24 upstream_per_try_timeout "),
+        "{line}"
+      );
+    }
+
+    #[test]
+    fn downstream_disconnects() {
+      let (mut c, _, sink) = logged(route_to("backend"), None);
+      send(&mut c, GET, 1);
+      c.on_close();
+      assert_eq!(
+        lines(&sink),
+        ["0 DC 0 0 downstream_remote_disconnect backend 0 0 0 - - - /"]
+      );
+
+      let (mut c, _, sink) = logged(route_to("backend"), None);
+      c.on_downstream_data(b"GET / HT", false);
+      c.on_close();
+      assert_eq!(
+        lines(&sink),
+        ["0 DC 0 0 downstream_remote_disconnect - 0 - - - - - -"]
+      );
+
+      let (mut c, _, sink) = logged(route_to("backend"), None);
+      c.on_close();
+      assert!(lines(&sink).is_empty(), "a connection without a request");
+    }
+
+    #[test]
+    fn downstream_protocol_errors() {
+      let (mut c, _, sink) = logged(route_to("backend"), None);
+      c.on_downstream_data(b"BAD\r\n\r\n", false);
+      c.on_close();
+      let line = lines(&sink).join("\n");
+      assert!(
+        line.starts_with("400 DPE 0 11 http1.codec_error - "),
+        "{line}"
+      );
+    }
+
+    #[test]
+    fn an_internal_redirect_logs_both_streams() {
+      use envoy_types::pb::envoy::config::route::v3::InternalRedirectPolicy;
+      let routes =
+        routes_with(|a| a.internal_redirect_policy = Some(InternalRedirectPolicy::default()));
+      let (mut c, _, sink) = logged(routes, None);
+      send(
+        &mut c,
+        b"POST /first HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nbody",
+        1,
+      );
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 302 Found\r\nlocation: http://h/next\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, OK, false);
+      assert_eq!(
+        lines(&sink),
+        [
+          "302 - 4 0 internal_redirect backend 0 0 0 0 - - /next",
+          "200 - 8 0 via_upstream backend 0 0 0 0 0 - /next"
+        ],
+        "the first stream is logged with the redirect's status and the request it became"
+      );
+    }
+
+    #[test]
+    fn a_redirect_without_a_route_leaves_the_stream_without_one() {
+      use envoy_types::pb::envoy::config::route::v3::{route_match, InternalRedirectPolicy};
+      let mut routes =
+        routes_with(|a| a.internal_redirect_policy = Some(InternalRedirectPolicy::default()));
+      routes.virtual_hosts[0].routes[0]
+        .r#match
+        .as_mut()
+        .unwrap()
+        .path_specifier = Some(route_match::PathSpecifier::Prefix("/first".to_string()));
+      let (mut c, _, sink) = logged(routes, None);
+      send(&mut c, b"GET /first HTTP/1.1\r\nhost: h\r\n\r\n", 1);
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 302 Found\r\nlocation: http://h/next\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      assert_eq!(
+        lines(&sink),
+        ["302 - 0 0 via_upstream - 0 0 0 0 0 - /first"],
+        "the redirect is not followed, but the route cache was cleared for it"
+      );
+    }
+
+    #[test]
+    fn a_failed_websocket_handshake_has_its_own_details() {
+      let settings = Settings {
+        upgrades: vec![crate::upgrade::UpgradeConfig {
+          upgrade_type: "websocket".to_string(),
+          enabled: true,
+        }],
+        ..test_settings()
+      };
+      let (mut c, _, sink) = logged_with(route_to("backend"), None, settings);
+      send(
+        &mut c,
+        b"GET /ws HTTP/1.1\r\nhost: h\r\nconnection: Upgrade\r\nupgrade: \
+          websocket\r\nsec-websocket-key: k\r\n\r\n",
+        1,
+      );
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false);
+      assert_eq!(
+        lines(&sink),
+        ["200 - 0 0 websocket_handshake_unsuccessful backend 0 - - 0 0 - /ws"]
+      );
+    }
+
+    #[test]
+    fn response_flag_filters() {
+      let filter = |flags: &[&str]| {
+        Some(crate::with(|f: &mut AccessLogFilter| {
+          f.filter_specifier = Some(FilterSpecifier::ResponseFlagFilter(crate::with(
+            |r: &mut ResponseFlagFilter| r.flags = flags.iter().map(|s| s.to_string()).collect(),
+          )))
+        }))
+      };
+      for (flags, logged_ok, logged_nr) in [
+        (&[][..], false, true),
+        (&["NR"][..], false, true),
+        (&["UF", "UH"][..], false, false),
+      ] {
+        let (mut c, _, sink) = logged(no_routes(), filter(flags));
+        c.on_downstream_data(GET, false);
+        assert_eq!(!lines(&sink).is_empty(), logged_nr, "{flags:?}");
+        let (mut c, _, sink) = logged(route_to("backend"), filter(flags));
+        send(&mut c, GET, 1);
+        c.on_upstream_data(1, OK, false);
+        assert_eq!(!lines(&sink).is_empty(), logged_ok, "{flags:?}");
+      }
     }
   }
 }

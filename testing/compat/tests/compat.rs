@@ -11,11 +11,13 @@ struct Observation {
   client: ClientView,
   upstream: Vec<String>,
   trace: Vec<String>,
+  access_log: Vec<String>,
 }
 
 fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observation {
   backend.take_requests();
   envoy.take_traces(hcm);
+  envoy.take_access_logs(hcm);
   let client = run_client(envoy.port(hcm), steps);
   // Streams are traced when they complete, which can be just after the client has the response.
   let expected = client
@@ -24,7 +26,9 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
     .filter(|r| r.starts_with("HTTP/"))
     .count();
   let deadline = Instant::now() + Duration::from_secs(2);
-  while envoy.trace_lines(hcm) < expected && Instant::now() < deadline {
+  while (envoy.trace_lines(hcm) < expected || envoy.access_log_lines(hcm) < expected)
+    && Instant::now() < deadline
+  {
     std::thread::sleep(Duration::from_millis(10));
   }
   std::thread::sleep(Duration::from_millis(50));
@@ -36,6 +40,7 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
       .map(|r| normalize_request(r))
       .collect(),
     trace: envoy.take_traces(hcm),
+    access_log: envoy.take_access_logs(hcm),
   }
 }
 

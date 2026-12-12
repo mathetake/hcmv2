@@ -1,0 +1,212 @@
+//! Access log filters (`source/common/access_log/access_log_impl.cc`).
+
+use crate::format::Context;
+use crate::headers::HeaderMap;
+use crate::response_flags::ResponseFlag;
+use crate::router::matcher::HeaderMatcher;
+use envoy_types::pb::envoy::config::accesslog::v3::access_log_filter::FilterSpecifier;
+use envoy_types::pb::envoy::config::accesslog::v3::comparison_filter::Op;
+use envoy_types::pb::envoy::config::accesslog::v3::{AccessLogFilter, ComparisonFilter};
+
+/// `AccessLog::FilterFactory`: the access log filters HCM v2 can evaluate.
+#[derive(Debug, Clone)]
+pub enum Filter {
+  StatusCode(Comparison),
+  Duration(Comparison),
+  /// HCM v2 has no health checks and no tracing, so these are constant.
+  Constant(bool),
+  Runtime {
+    numerator: u64,
+    denominator: u64,
+    independent: bool,
+  },
+  And(Vec<Filter>),
+  Or(Vec<Filter>),
+  Header(HeaderMatcher),
+  GrpcStatus {
+    statuses: Vec<i32>,
+    exclude: bool,
+  },
+  LogType {
+    types: Vec<i32>,
+    exclude: bool,
+  },
+  /// Any of the flags, or any flag at all if there are none.
+  ResponseFlag(Vec<ResponseFlag>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CompareOp {
+  Eq,
+  Ge,
+  Le,
+  Ne,
+}
+
+#[derive(Debug, Clone)]
+pub struct Comparison {
+  op: CompareOp,
+  value: u64,
+}
+
+impl Comparison {
+  fn new(c: Option<&ComparisonFilter>) -> Result<Self, String> {
+    let c = c.ok_or("access log filter has no comparison")?;
+    let op = match Op::try_from(c.op) {
+      Ok(Op::Eq) => CompareOp::Eq,
+      Ok(Op::Ge) => CompareOp::Ge,
+      Ok(Op::Le) => CompareOp::Le,
+      Ok(Op::Ne) => CompareOp::Ne,
+      _ => return Err(format!("comparison op {} is invalid", c.op)),
+    };
+    let value = c
+      .value
+      .as_ref()
+      .ok_or("access log comparison has no value")?;
+    Ok(Self {
+      op,
+      value: u64::from(value.default_value),
+    })
+  }
+
+  fn compare(&self, lhs: u64) -> bool {
+    match self.op {
+      CompareOp::Eq => lhs == self.value,
+      CompareOp::Ge => lhs >= self.value,
+      CompareOp::Le => lhs <= self.value,
+      CompareOp::Ne => lhs != self.value,
+    }
+  }
+}
+
+impl Filter {
+  pub fn new(config: &AccessLogFilter) -> Result<Self, String> {
+    let operands = |filters: &[AccessLogFilter]| {
+      if filters.len() < 2 {
+        return Err("and_filter and or_filter need at least 2 filters".to_string());
+      }
+      filters.iter().map(Filter::new).collect()
+    };
+    Ok(match &config.filter_specifier {
+      Some(FilterSpecifier::StatusCodeFilter(f)) => {
+        Self::StatusCode(Comparison::new(f.comparison.as_ref())?)
+      },
+      Some(FilterSpecifier::DurationFilter(f)) => {
+        Self::Duration(Comparison::new(f.comparison.as_ref())?)
+      },
+      Some(FilterSpecifier::NotHealthCheckFilter(_)) => Self::Constant(true),
+      Some(FilterSpecifier::TraceableFilter(_)) => Self::Constant(false),
+      Some(FilterSpecifier::RuntimeFilter(f)) => {
+        if f.runtime_key.is_empty() {
+          return Err("runtime_filter has no runtime_key".to_string());
+        }
+        let (numerator, denominator) = f
+          .percent_sampled
+          .as_ref()
+          .map_or((0, 100), crate::router::fractional_percent);
+        Self::Runtime {
+          numerator,
+          denominator,
+          independent: f.use_independent_randomness,
+        }
+      },
+      Some(FilterSpecifier::AndFilter(f)) => Self::And(operands(&f.filters)?),
+      Some(FilterSpecifier::OrFilter(f)) => Self::Or(operands(&f.filters)?),
+      Some(FilterSpecifier::HeaderFilter(f)) => Self::Header(HeaderMatcher::new(
+        f.header.as_ref().ok_or("header_filter has no header")?,
+      )?),
+      Some(FilterSpecifier::GrpcStatusFilter(f)) => {
+        if let Some(s) = f.statuses.iter().find(|s| !(0 ..= 16).contains(*s)) {
+          return Err(format!("grpc_status_filter status {s} is invalid"));
+        }
+        Self::GrpcStatus {
+          statuses: f.statuses.clone(),
+          exclude: f.exclude,
+        }
+      },
+      Some(FilterSpecifier::LogTypeFilter(f)) => Self::LogType {
+        types: f.types.clone(),
+        exclude: f.exclude,
+      },
+      Some(FilterSpecifier::ResponseFlagFilter(f)) => Self::ResponseFlag(
+        f.flags
+          .iter()
+          .map(|name| {
+            ResponseFlag::from_short(name)
+              .ok_or_else(|| format!("response_flag_filter flag '{name}' is invalid"))
+          })
+          .collect::<Result<_, _>>()?,
+      ),
+      Some(FilterSpecifier::MetadataFilter(_)) => {
+        return Err("metadata_filter is not supported yet".to_string())
+      },
+      Some(FilterSpecifier::ExtensionFilter(_)) => {
+        return Err("extension_filter is not supported yet".to_string())
+      },
+      _ => return Err("access log filter has no filter_specifier".to_string()),
+    })
+  }
+
+  pub fn evaluate(&self, ctx: &Context, random: &mut dyn FnMut() -> u64) -> bool {
+    let info = &ctx.info;
+    match self {
+      Self::StatusCode(c) => c.compare(u64::from(info.response_code.unwrap_or(0))),
+      Self::Duration(c) => c.compare(info.duration_ms()),
+      Self::Constant(v) => *v,
+      Self::Runtime {
+        numerator,
+        denominator,
+        independent,
+      } => {
+        let id = ctx
+          .request_headers
+          .and_then(|h| h.get(b"x-request-id"))
+          .filter(|_| !independent)
+          .and_then(request_id_integer);
+        let value = id.map_or_else(&mut *random, |v| v % denominator);
+        value % denominator < (*numerator).min(*denominator)
+      },
+      Self::And(filters) => filters.iter().all(|f| f.evaluate(ctx, random)),
+      Self::Or(filters) => filters.iter().any(|f| f.evaluate(ctx, random)),
+      Self::Header(m) => m.matches(ctx.request_headers.unwrap_or(&HeaderMap::new())),
+      Self::GrpcStatus { statuses, exclude } => {
+        // Unknown when no status can be found.
+        let status = grpc_status(ctx).unwrap_or(2);
+        statuses.contains(&status) != *exclude
+      },
+      Self::LogType { types, exclude } => types.contains(&(info.log_type as i32)) != *exclude,
+      Self::ResponseFlag(flags) => info.response_flags.is_some_and(|set| {
+        if flags.is_empty() {
+          !set.is_empty()
+        } else {
+          flags.iter().any(|f| set.has(*f))
+        }
+      }),
+    }
+  }
+}
+
+/// `UUIDRequestIDExtension::toInteger`: the request id's first 8 characters, as hex.
+fn request_id_integer(id: &[u8]) -> Option<u64> {
+  let head = std::str::from_utf8(id.get(.. 8)?).ok()?;
+  u64::from_str_radix(head, 16).ok()
+}
+
+/// `Grpc::Common::getGrpcStatus` of the trailers, the headers, then the response code.
+fn grpc_status(ctx: &Context) -> Option<i32> {
+  let from = |h: Option<&HeaderMap>| {
+    let v = h?.get(b"grpc-status")?;
+    let status = std::str::from_utf8(v)
+      .ok()
+      .and_then(|v| v.parse::<u64>().ok());
+    Some(status.filter(|s| *s <= 16).map_or(-1, |s| s as i32))
+  };
+  from(ctx.response_trailers)
+    .or_else(|| from(ctx.response_headers))
+    .or_else(|| {
+      ctx
+        .info
+        .response_code
+        .map(|c| crate::filter_chain::http_to_grpc_status(c) as i32)
+    })
+}

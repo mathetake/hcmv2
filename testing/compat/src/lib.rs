@@ -481,6 +481,7 @@ impl Envoy {
       .arg("-c")
       .arg(&config_path)
       .args(["--concurrency", "1", "--use-dynamic-base-id", "-l", "info"])
+      .args(["--file-flush-interval-msec", "10"])
       .arg("--log-path")
       .arg(&log_path)
       .env("ENVOY_DYNAMIC_MODULES_SEARCH_PATH", module_dir)
@@ -535,6 +536,30 @@ impl Envoy {
 
   pub fn trace_lines(&self, hcm: Hcm) -> usize {
     std::fs::read_to_string(self.trace_path(hcm)).map_or(0, |t| t.lines().count())
+  }
+
+  /// The access log lines written since the last call for `hcm`, with their durations masked:
+  /// the text log's, then the JSON log's.
+  pub fn take_access_logs(&self, hcm: Hcm) -> Vec<String> {
+    let mut lines = Vec::new();
+    for ext in ["log", "json"] {
+      let path = self.access_log_path(hcm, ext);
+      let text = std::fs::read_to_string(&path).unwrap_or_default();
+      let _ = std::fs::write(&path, "");
+      lines.extend(text.lines().map(mask_durations));
+    }
+    lines
+  }
+
+  pub fn access_log_lines(&self, hcm: Hcm) -> usize {
+    std::fs::read_to_string(self.access_log_path(hcm, "log")).map_or(0, |t| t.lines().count())
+  }
+
+  fn access_log_path(&self, hcm: Hcm, ext: &str) -> PathBuf {
+    self.dir.join(match hcm {
+      Hcm::V1 => format!("v1.access.{ext}"),
+      Hcm::V2 => format!("v2.access.{ext}"),
+    })
   }
 
   fn trace_path(&self, hcm: Hcm) -> PathBuf {
@@ -1131,15 +1156,27 @@ const ROUTE_CONFIG: &str = r#"route_config:
 /// The same `HttpConnectionManager` for both listeners, as the YAML of a `typed_config` indented
 /// by `indent` spaces. Only the stat prefix and the recorder module and trace file differ. The
 /// recorder named `second` is disabled unless a route enables it.
+/// The access log both HCMs write, with what can be compared of each stream.
+const ACCESS_LOG_FORMAT: &str =
+  "%RESPONSE_CODE% %RESPONSE_FLAGS% %RESPONSE_FLAGS_LONG% %BYTES_RECEIVED% %BYTES_SENT% \
+   \"%REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH)% %PROTOCOL%\" \"%RESPONSE_CODE_DETAILS%\" \
+   \"%UPSTREAM_TRANSPORT_FAILURE_REASON%\" \"%CONNECTION_TERMINATION_DETAILS%\" %ROUTE_NAME% \
+   %UPSTREAM_CLUSTER% %UPSTREAM_REQUEST_ATTEMPT_COUNT% %ACCESS_LOG_TYPE% d=%DURATION% \
+   rq=%REQUEST_DURATION% rqtx=%REQUEST_TX_DURATION% rs=%RESPONSE_DURATION% \
+   rstx=%RESPONSE_TX_DURATION% \"%RESP(content-type)%\" \"%RESP(content-length)%\" \
+   \"%TRAILER(grpc-status)%\"\n";
+
 fn hcm_yaml(
   indent: usize,
   stat_prefix: &str,
   recorder: &str,
   trace: &str,
+  access_log: &str,
   additions: Additions,
 ) -> String {
   let route_config = ROUTE_CONFIG.replace("RECORDER_MODULE", recorder);
   let Additions { common, hcm } = additions;
+  let access_log_format = ACCESS_LOG_FORMAT;
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
 stat_prefix: {stat_prefix}
@@ -1157,6 +1194,27 @@ upgrade_configs:
   enabled: false
 internal_address_config:
   cidr_ranges: [{{address_prefix: 10.0.0.0, prefix_len: 8}}]
+access_log:
+- name: text
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+    path: {access_log}.log
+    log_format:
+      text_format_source:
+        inline_string: {access_log_format:?}
+- name: flagged
+  filter: {{response_flag_filter: {{}}}}
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+    path: {access_log}.json
+    log_format:
+      json_format:
+        code: "%RESPONSE_CODE%"
+        flags: "%RESPONSE_FLAGS%"
+        received: "%BYTES_RECEIVED%"
+        sent: "%BYTES_SENT%"
+        rs: "%RESPONSE_DURATION%"
+        host: "%REQ(:AUTHORITY)%"
 {route_config}
 http_filters:
 - name: recorder
@@ -1203,6 +1261,7 @@ fn config_yaml(
     "v1",
     "hcm_v2_recorder_v1",
     &dir.join("v1.trace").display().to_string(),
+    &dir.join("v1.access").display().to_string(),
     additions,
   );
   let v2_hcm = hcm_yaml(
@@ -1210,6 +1269,7 @@ fn config_yaml(
     "v2",
     "hcm_v2_recorder_v2",
     &dir.join("v2.trace").display().to_string(),
+    &dir.join("v2.access").display().to_string(),
     additions,
   );
   format!(
@@ -1472,6 +1532,27 @@ fn read_chunked(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Vec<u8>, Stri
 pub const CLIENT_WEBSOCKET_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 
 /// Renders a request the backend received with run-specific values replaced.
+/// Durations depend on timing; whether a stream has them does not.
+fn mask_durations(line: &str) -> String {
+  let mut out = String::with_capacity(line.len());
+  let mut rest = line;
+  while let Some(i) = [" d=", " rq=", " rqtx=", " rs=", " rstx=", "\"rs\":"]
+    .iter()
+    .filter_map(|m| rest.find(m).map(|at| at + m.len()))
+    .min()
+  {
+    out.push_str(&rest[.. i]);
+    rest = &rest[i ..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+      out.push('N');
+      rest = &rest[digits ..];
+    }
+  }
+  out.push_str(rest);
+  out
+}
+
 pub fn normalize_request(raw: &[u8]) -> String {
   let text = String::from_utf8_lossy(raw);
   // A retry's timeout is what is left of the route timeout, which depends on timing.

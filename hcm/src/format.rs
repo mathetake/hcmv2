@@ -2,8 +2,10 @@
 //! local replies and access logs.
 
 use crate::headers::HeaderMap;
+use crate::response_flags::ResponseFlags;
 use envoy_types::pb::envoy::config::core::v3::substitution_format_string::Format as FormatCase;
 use envoy_types::pb::envoy::config::core::v3::SubstitutionFormatString;
+use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
 use regex::Regex;
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
@@ -29,6 +31,55 @@ pub struct StreamInfo<'a> {
   pub attempt_count: Option<u32>,
   pub response_code: Option<u32>,
   pub response_code_details: Option<&'a str>,
+  pub response_flags: Option<&'a ResponseFlags>,
+  /// The request body bytes received from the client.
+  pub bytes_received: u64,
+  /// The response body bytes sent to the client.
+  pub bytes_sent: u64,
+  pub timing: Timing,
+  /// When the format is evaluated, on the monotonic clock in nanoseconds.
+  pub now_ns: u64,
+  pub upstream_transport_failure_reason: Option<&'a str>,
+  pub log_type: AccessLogType,
+}
+
+impl StreamInfo<'_> {
+  /// `currentDuration`: until the stream ended, or until now.
+  pub fn duration_ms(&self) -> u64 {
+    let end = self.timing.end.unwrap_or(self.now_ns);
+    end.saturating_sub(self.timing.start) / 1_000_000
+  }
+}
+
+/// When the stream reached its milestones, on the monotonic clock in nanoseconds, as Envoy's
+/// `DownstreamTiming` and `UpstreamTiming` record them. The upstream ones are of the last try.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Timing {
+  pub start: u64,
+  pub last_downstream_header_rx: Option<u64>,
+  pub last_downstream_rx: Option<u64>,
+  pub first_upstream_tx: Option<u64>,
+  pub last_upstream_tx: Option<u64>,
+  pub first_upstream_rx: Option<u64>,
+  pub last_upstream_rx: Option<u64>,
+  pub first_downstream_tx: Option<u64>,
+  pub last_downstream_tx: Option<u64>,
+  /// `final_time_`: when the stream ended.
+  pub end: Option<u64>,
+}
+
+impl Timing {
+  /// A new try has upstream timings of its own.
+  pub fn reset_upstream(&mut self) {
+    self.first_upstream_tx = None;
+    self.last_upstream_tx = None;
+    self.first_upstream_rx = None;
+    self.last_upstream_rx = None;
+  }
+
+  fn since_start(&self, t: Option<u64>) -> Option<u64> {
+    Some(t?.saturating_sub(self.start) / 1_000_000)
+  }
 }
 
 /// The HTTP parts a format can refer to, as Envoy's `Formatter::Context`.
@@ -110,6 +161,26 @@ enum Piece {
     emit: bool,
   },
   Constant(Vec<u8>),
+  BytesReceived,
+  BytesSent,
+  Duration,
+  /// Milliseconds from the start of the stream to a milestone.
+  SinceStart(Milestone),
+  ResponseTxDuration,
+  ResponseFlags {
+    long: bool,
+  },
+  UpstreamTransportFailureReason,
+  AccessLogType,
+  /// A command HCM v2 knows no value for.
+  Nothing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Milestone {
+  LastDownstreamRx,
+  LastUpstreamTx,
+  FirstUpstreamRx,
 }
 
 /// A parsed format string, as Envoy's `FormatterImpl`.
@@ -258,7 +329,6 @@ fn verify(syntax: Syntax, command: &str, arg: &str, len: Option<usize>) -> Resul
 
 /// The commands Envoy knows that HCM v2 cannot give a value for.
 const UNSUPPORTED: &[&str] = &[
-  "ACCESS_LOG_TYPE",
   "PER_REQUEST_STATE",
   "GRPC_STATUS",
   "GRPC_STATUS_NUMBER",
@@ -266,14 +336,9 @@ const UNSUPPORTED: &[&str] = &[
   "SPAN_ID",
   "QUERY_PARAMS",
   "COALESCE",
-  "REQUEST_DURATION",
-  "REQUEST_TX_DURATION",
-  "RESPONSE_DURATION",
-  "RESPONSE_TX_DURATION",
   "DOWNSTREAM_HANDSHAKE_DURATION",
   "ROUNDTRIP_DURATION",
   "DOWNSTREAM_CX_RTT",
-  "BYTES_RECEIVED",
   "BYTES_RETRANSMITTED",
   "PACKETS_RETRANSMITTED",
   "UPSTREAM_WIRE_BYTES_RECEIVED",
@@ -283,24 +348,18 @@ const UNSUPPORTED: &[&str] = &[
   "DOWNSTREAM_HEADER_BYTES_RECEIVED",
   "DOWNSTREAM_DECOMPRESSED_HEADER_BYTES_RECEIVED",
   "UPSTREAM_PROTOCOL",
-  "CONNECTION_TERMINATION_DETAILS",
-  "BYTES_SENT",
   "UPSTREAM_WIRE_BYTES_SENT",
   "UPSTREAM_HEADER_BYTES_SENT",
   "UPSTREAM_DECOMPRESSED_HEADER_BYTES_SENT",
   "DOWNSTREAM_WIRE_BYTES_SENT",
   "DOWNSTREAM_HEADER_BYTES_SENT",
   "DOWNSTREAM_DECOMPRESSED_HEADER_BYTES_SENT",
-  "DURATION",
   "ROUTE_RESOLUTION_TIME_US",
   "ROUTE_RESOLUTION_COUNT",
   "COMMON_DURATION",
   "CUSTOM_FLAGS",
-  "RESPONSE_FLAGS",
-  "RESPONSE_FLAGS_LONG",
   "UPSTREAM_HOST_NAME",
   "UPSTREAM_HOST_NAME_WITHOUT_PORT",
-  "UPSTREAM_HOST",
   "UPSTREAM_HOSTS_ATTEMPTED",
   "UPSTREAM_HOSTS_ATTEMPTED_WITHOUT_PORT",
   "UPSTREAM_HOST_NAMES_ATTEMPTED",
@@ -358,7 +417,6 @@ const UNSUPPORTED: &[&str] = &[
   "DOWNSTREAM_PEER_CERT_CHAIN",
   "DOWNSTREAM_TRANSPORT_FAILURE_REASON",
   "DOWNSTREAM_LOCAL_CLOSE_REASON",
-  "UPSTREAM_TRANSPORT_FAILURE_REASON",
   "UPSTREAM_DETECTED_CLOSE_TYPE",
   "UPSTREAM_LOCAL_CLOSE_REASON",
   "ENVOY_VERSION",
@@ -508,6 +566,20 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
         emit: command.starts_with("EMIT"),
       })
     },
+    "BYTES_RECEIVED" => only(Piece::BytesReceived),
+    "BYTES_SENT" => only(Piece::BytesSent),
+    "DURATION" => only(Piece::Duration),
+    "REQUEST_DURATION" => only(Piece::SinceStart(Milestone::LastDownstreamRx)),
+    "REQUEST_TX_DURATION" => only(Piece::SinceStart(Milestone::LastUpstreamTx)),
+    "RESPONSE_DURATION" => only(Piece::SinceStart(Milestone::FirstUpstreamRx)),
+    "RESPONSE_TX_DURATION" => only(Piece::ResponseTxDuration),
+    "RESPONSE_FLAGS" => only(Piece::ResponseFlags { long: false }),
+    "RESPONSE_FLAGS_LONG" => only(Piece::ResponseFlags { long: true }),
+    "UPSTREAM_TRANSPORT_FAILURE_REASON" => only(Piece::UpstreamTransportFailureReason),
+    "ACCESS_LOG_TYPE" => only(Piece::AccessLogType),
+    // The HCM never sets the stream's connection termination details, and HCM v2 does not know
+    // which host its upstream connection went to.
+    "CONNECTION_TERMINATION_DETAILS" | "UPSTREAM_HOST" => only(Piece::Nothing),
     "ENVIRONMENT" => {
       verify(ParamsRequiredLength, command, arg, len)?;
       let value = std::env::var_os(arg).map_or(b"-".to_vec(), |v| {
@@ -578,6 +650,11 @@ fn is_number(p: &Piece) -> bool {
       | Piece::AttemptCount
       | Piece::ConnectionId
       | Piece::Address(_, AddressPart::Port)
+      | Piece::BytesReceived
+      | Piece::BytesSent
+      | Piece::Duration
+      | Piece::SinceStart(_)
+      | Piece::ResponseTxDuration
   )
 }
 
@@ -726,6 +803,37 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       let ms = if *emit { info.now_ms } else { info.start_ms };
       owned(format.format(ms, *local))
     },
+    Piece::BytesReceived => owned(info.bytes_received.to_string()),
+    Piece::BytesSent => owned(info.bytes_sent.to_string()),
+    Piece::Duration => owned(info.duration_ms().to_string()),
+    Piece::SinceStart(m) => {
+      let t = &info.timing;
+      let at = match m {
+        Milestone::LastDownstreamRx => t.last_downstream_rx,
+        Milestone::LastUpstreamTx => t.last_upstream_tx,
+        Milestone::FirstUpstreamRx => t.first_upstream_rx,
+      };
+      owned(t.since_start(at)?.to_string())
+    },
+    Piece::ResponseTxDuration => {
+      let t = &info.timing;
+      let (Some(from), Some(to)) = (t.first_upstream_rx, t.last_downstream_tx) else {
+        return None;
+      };
+      owned((to.saturating_sub(from) / 1_000_000).to_string())
+    },
+    Piece::ResponseFlags { long } => owned(match info.response_flags {
+      Some(flags) => flags.format(*long),
+      None => "-".to_string(),
+    }),
+    Piece::UpstreamTransportFailureReason => {
+      let reason = info
+        .upstream_transport_failure_reason
+        .filter(|r| !r.is_empty())?;
+      owned(reason.replace(' ', "_"))
+    },
+    Piece::AccessLogType => Some(Cow::Borrowed(info.log_type.as_str_name().as_bytes())),
+    Piece::Nothing => None,
   }
 }
 
@@ -917,6 +1025,7 @@ fn strftime(format: &str, secs: u64, local: bool) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::response_flags::ResponseFlag;
 
   fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut h = HeaderMap::new();
@@ -941,7 +1050,76 @@ mod tests {
       attempt_count: Some(2),
       response_code: Some(503),
       response_code_details: Some("upstream reset before response"),
+      ..StreamInfo::default()
     }
+  }
+
+  #[test]
+  fn access_log_commands() {
+    let mut flags = ResponseFlags::default();
+    let run = |format: &str, info: StreamInfo| {
+      String::from_utf8(Format::parse(format, false).unwrap().format(&Context {
+        info,
+        ..Context::default()
+      }))
+      .unwrap()
+    };
+    let none = StreamInfo::default();
+    assert_eq!(
+      run(
+        "%BYTES_RECEIVED% %BYTES_SENT% %DURATION% %REQUEST_DURATION% %REQUEST_TX_DURATION% \
+         %RESPONSE_DURATION% %RESPONSE_TX_DURATION% %RESPONSE_FLAGS% %RESPONSE_FLAGS_LONG% \
+         %UPSTREAM_TRANSPORT_FAILURE_REASON% %CONNECTION_TERMINATION_DETAILS% %UPSTREAM_HOST% \
+         %ACCESS_LOG_TYPE%",
+        none
+      ),
+      "0 0 0 - - - - - - - - - NotSet"
+    );
+    flags.set(ResponseFlag::UpstreamRetryLimitExceeded);
+    flags.set(ResponseFlag::UpstreamConnectionFailure);
+    let timed = StreamInfo {
+      bytes_received: 10,
+      bytes_sent: 20,
+      timing: Timing {
+        start: 1_000_000_000,
+        last_downstream_rx: Some(1_001_999_999),
+        last_upstream_tx: Some(1_003_000_000),
+        first_upstream_rx: Some(1_010_500_000),
+        last_downstream_tx: Some(1_020_400_000),
+        ..Timing::default()
+      },
+      now_ns: 1_030_000_000,
+      response_flags: Some(&flags),
+      upstream_transport_failure_reason: Some("delayed connect error: 111"),
+      log_type: AccessLogType::DownstreamEnd,
+      ..StreamInfo::default()
+    };
+    assert_eq!(
+      run(
+        "%BYTES_RECEIVED% %BYTES_SENT% %DURATION% %REQUEST_DURATION% %REQUEST_TX_DURATION% \
+         %RESPONSE_DURATION% %RESPONSE_TX_DURATION% %RESPONSE_FLAGS% %RESPONSE_FLAGS_LONG% \
+         %UPSTREAM_TRANSPORT_FAILURE_REASON% %ACCESS_LOG_TYPE%",
+        timed
+      ),
+      "10 20 30 1 3 10 9 URX,UF UpstreamRetryLimitExceeded,UpstreamConnectionFailure \
+       delayed_connect_error:_111 DownstreamEnd"
+    );
+    let ended = StreamInfo {
+      timing: Timing {
+        end: Some(1_025_000_000),
+        ..timed.timing
+      },
+      ..timed
+    };
+    assert_eq!(run("%DURATION%", ended), "25");
+    assert_eq!(
+      Format::parse("%DURATION(x)%", false).unwrap_err(),
+      "DURATION does not take any parameters or length"
+    );
+    assert_eq!(
+      Format::parse("%COMMON_DURATION(DS_RX_BEG:DS_RX_END)%", false).unwrap_err(),
+      "command %COMMON_DURATION% is not supported yet"
+    );
   }
 
   fn fmt(format: &str) -> String {
@@ -1099,8 +1277,8 @@ mod tests {
     );
     assert_eq!(err("%NOPE%"), "Not supported field in StreamInfo: NOPE");
     assert_eq!(
-      err("%BYTES_SENT%"),
-      "command %BYTES_SENT% is not supported yet"
+      err("%BYTES_RETRANSMITTED%"),
+      "command %BYTES_RETRANSMITTED% is not supported yet"
     );
     assert_eq!(
       err("%PROTOCOL(x)%"),

@@ -676,6 +676,7 @@ impl FilterChain {
     };
     self.decode.aborted = true;
     self.local_reply_status = Some(reply.status);
+    self.state.info.set_details(&reply.details);
     self.state.in_local_reply_hook = true;
     let mut reset = false;
     for (index, f) in self.filters.iter_mut().enumerate() {
