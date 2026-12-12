@@ -1,8 +1,7 @@
 //! Cluster specifier plugins, of which HCM v2 runs `envoy.router.cluster_specifier_plugin.matcher`:
 //! a match tree on the request whose actions name the route's cluster.
 
-use super::match_tree::{typed_value, unknown_extension, Inputs, MatchTree};
-use crate::headers::HeaderMap;
+use super::match_tree::{typed_value, unknown_extension, Data, Inputs, MatchTree};
 use envoy_types::pb::envoy::config::route::v3::ClusterSpecifierPlugin as PluginProto;
 use envoy_types::pb::envoy::extensions::router::cluster_specifiers::matcher::v3::{
   ClusterAction,
@@ -88,12 +87,12 @@ impl ClusterMatcher {
     Ok(Self { tree, clusters })
   }
 
-  /// The cluster of the action the request headers match, or none: `MatcherRouteEntry`'s empty
-  /// cluster name.
-  pub fn cluster(&self, headers: &HeaderMap) -> String {
+  /// The cluster of the action the request matches, or none: `MatcherRouteEntry`'s empty cluster
+  /// name.
+  pub fn cluster(&self, data: Data) -> String {
     self
       .tree
-      .actions(headers)
+      .actions(data)
       .and_then(|a| a.first())
       .map_or_else(String::new, |&i| self.clusters[i].clone())
   }
@@ -102,6 +101,7 @@ impl ClusterMatcher {
 #[cfg(test)]
 pub(crate) mod tests {
   use super::*;
+  use crate::headers::HeaderMap;
   use crate::router::match_tree::tests::{exact, list, typed};
   use crate::with;
   use envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig;
@@ -123,6 +123,13 @@ pub(crate) mod tests {
         .collect(),
       None,
     )
+  }
+
+  fn data(headers: &HeaderMap) -> Data<'_> {
+    Data {
+      headers,
+      filter_state: None,
+    }
   }
 
   pub(crate) fn action(cluster: &str) -> XdsExtension {
@@ -168,10 +175,43 @@ pub(crate) mod tests {
     let Ok(ClusterPlugin::Matcher(m)) = ClusterPlugin::new(&matcher(tree)) else {
       panic!("not a matcher");
     };
-    assert_eq!(m.cluster(&headers(&[("x-env", "prod")])), "a");
-    assert_eq!(m.cluster(&headers(&[("x-env", "dev")])), "b");
-    assert_eq!(m.cluster(&headers(&[("x-env", "qa")])), "");
-    assert_eq!(m.cluster(&headers(&[])), "");
+    assert_eq!(m.cluster(data(&headers(&[("x-env", "prod")]))), "a");
+    assert_eq!(m.cluster(data(&headers(&[("x-env", "dev")]))), "b");
+    assert_eq!(m.cluster(data(&headers(&[("x-env", "qa")]))), "");
+    assert_eq!(m.cluster(data(&headers(&[]))), "");
+  }
+
+  #[test]
+  fn the_matcher_reads_filter_state() {
+    use crate::filter_state::{FilterState, LifeSpan, Object};
+    use envoy_types::pb::envoy::extensions::matching::common_inputs::network::v3::FilterStateInput;
+    let mut tree = env(vec![("prod", action("a"))]);
+    if let Some(MatcherType::MatcherList(l)) = &mut tree.matcher_type {
+      if let Some(MatchType::SinglePredicate(s)) =
+        &mut l.matchers[0].predicate.as_mut().unwrap().match_type
+      {
+        s.input = Some(typed(
+          "f",
+          FilterStateInput::type_url(),
+          with(|f: &mut FilterStateInput| f.key = "env".to_string()).encode_to_vec(),
+        ));
+      }
+    }
+    let Ok(ClusterPlugin::Matcher(m)) = ClusterPlugin::new(&matcher(tree)) else {
+      panic!("not a matcher");
+    };
+    let h = headers(&[("x-env", "prod")]);
+    let mut state = FilterState::default();
+    let cluster = |state: Option<&FilterState>| {
+      m.cluster(Data {
+        headers: &h,
+        filter_state: state,
+      })
+    };
+    assert_eq!(cluster(None), "");
+    assert_eq!(cluster(Some(&state)), "");
+    state.set("env", Object::Bytes(b"prod".to_vec()), LifeSpan::Request);
+    assert_eq!(cluster(Some(&state)), "a");
   }
 
   #[test]

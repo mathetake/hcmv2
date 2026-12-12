@@ -1,10 +1,12 @@
-//! An xDS match tree on request headers, as `source/common/matcher` evaluates it: a virtual host's
-//! `matcher`, whose actions are routes (`RouteMatchAction` and `RouteListMatchAction`), or the
-//! matcher cluster specifier plugin's, whose actions name clusters.
+//! An xDS match tree on request headers and filter state, as `source/common/matcher` evaluates
+//! it: a virtual host's `matcher`, whose actions are routes (`RouteMatchAction` and
+//! `RouteListMatchAction`), or the matcher cluster specifier plugin's, whose actions name clusters.
 
 use super::matcher::StringMatcher;
+use crate::filter_state::FilterState;
 use crate::headers::HeaderMap;
 use envoy_types::pb::envoy::config::route::v3::{Route as RouteProto, RouteList};
+use envoy_types::pb::envoy::extensions::matching::common_inputs::network::v3::FilterStateInput;
 use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
 use envoy_types::pb::envoy::r#type::matcher::v3::{
   HttpRequestHeaderMatchInput,
@@ -38,10 +40,35 @@ pub type AddAction<'a> = dyn FnMut(&TypedExtensionConfig) -> Result<Vec<usize>, 
 /// What a tree's inputs may be.
 #[derive(Clone, Copy)]
 pub enum Inputs {
-  /// A route table's, which `RouteActionValidationVisitor` limits to request headers.
+  /// A route table's, which `RouteActionValidationVisitor` limits to request headers, filter
+  /// state and dynamic modules.
   RouteTable,
-  /// Any HTTP input, of which HCM v2 takes request headers.
+  /// Any HTTP input, of which HCM v2 takes request headers and filter state.
   Http,
+}
+
+/// What a tree's inputs read: `HttpMatchingData`.
+#[derive(Clone, Copy)]
+pub struct Data<'a> {
+  pub headers: &'a HeaderMap,
+  pub filter_state: Option<&'a FilterState>,
+}
+
+enum Input {
+  /// `HttpRequestHeaderMatchInput`, by the lowercased header name.
+  Header(Vec<u8>),
+  /// `FilterStateInput`, by key.
+  FilterState(String),
+}
+
+impl Input {
+  /// `DataInput::get`: the header's values joined, or the filter state object's serialization.
+  fn value(&self, data: Data) -> Option<Vec<u8>> {
+    match self {
+      Input::Header(name) => input_value(data.headers, name),
+      Input::FilterState(key) => data.filter_state?.serialized(key),
+    }
+  }
 }
 
 pub struct MatchTree {
@@ -53,9 +80,9 @@ enum Kind {
   /// A tree without a matcher, whose result is always `on_no_match`.
   Any,
   List(Vec<(Predicate, OnMatch)>),
-  Exact(Vec<u8>, HashMap<Vec<u8>, OnMatch>),
+  Exact(Input, HashMap<Vec<u8>, OnMatch>),
   /// Prefixes, longest first.
-  Prefix(Vec<u8>, Vec<(Vec<u8>, OnMatch)>),
+  Prefix(Input, Vec<(Vec<u8>, OnMatch)>),
 }
 
 struct OnMatch {
@@ -69,7 +96,7 @@ enum Then {
 }
 
 enum Predicate {
-  Header(Vec<u8>, StringMatcher),
+  Single(Input, StringMatcher),
   Or(Vec<Predicate>),
   And(Vec<Predicate>),
   Not(Box<Predicate>),
@@ -103,7 +130,7 @@ impl MatchTree {
         Kind::List(matchers)
       },
       Some(MatcherType::MatcherTree(tree)) => {
-        let input = header_input(
+        let input = data_input(
           tree.input.as_ref().ok_or("matcher_tree has no input")?,
           inputs,
         )?;
@@ -148,30 +175,30 @@ impl MatchTree {
     Ok(Self { kind, on_no_match })
   }
 
-  /// The indexes of the action the request headers match, if any.
-  pub fn actions(&self, headers: &HeaderMap) -> Option<&[usize]> {
-    let on_no_match = || resolve(self.on_no_match.as_ref(), headers);
+  /// The indexes of the action the request matches, if any.
+  pub fn actions(&self, data: Data) -> Option<&[usize]> {
+    let on_no_match = || resolve(self.on_no_match.as_ref(), data);
     match &self.kind {
       Kind::Any => on_no_match(),
       Kind::List(matchers) => matchers
         .iter()
-        .filter(|(p, _)| p.matches(headers))
-        .find_map(|(_, o)| resolve(Some(o), headers))
+        .filter(|(p, _)| p.matches(data))
+        .find_map(|(_, o)| resolve(Some(o), data))
         .or_else(on_no_match),
-      Kind::Exact(name, children) => {
-        let Some(value) = input_value(headers, name) else {
+      Kind::Exact(input, children) => {
+        let Some(value) = input.value(data) else {
           return on_no_match();
         };
-        resolve(children.get(&value), headers).or_else(on_no_match)
+        resolve(children.get(&value), data).or_else(on_no_match)
       },
-      Kind::Prefix(name, children) => {
-        let Some(value) = input_value(headers, name) else {
+      Kind::Prefix(input, children) => {
+        let Some(value) = input.value(data) else {
           return on_no_match();
         };
         children
           .iter()
           .filter(|(k, _)| value.starts_with(k))
-          .find_map(|(_, o)| resolve(Some(o), headers))
+          .find_map(|(_, o)| resolve(Some(o), data))
           .or_else(on_no_match)
       },
     }
@@ -179,10 +206,10 @@ impl MatchTree {
 }
 
 /// `handleRecursionAndSkips`: `keep_matching` skips a match.
-fn resolve<'a>(on_match: Option<&'a OnMatch>, headers: &HeaderMap) -> Option<&'a [usize]> {
+fn resolve<'a>(on_match: Option<&'a OnMatch>, data: Data) -> Option<&'a [usize]> {
   let on_match = on_match?;
   let routes = match &on_match.then {
-    Then::Tree(tree) => tree.actions(headers)?,
+    Then::Tree(tree) => tree.actions(data)?,
     Then::Actions(actions) => actions,
   };
   (!on_match.keep_matching).then_some(routes)
@@ -256,11 +283,20 @@ const DYNAMIC_MODULE_INPUTS: [&str; 2] = [
   "type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.DynamicModuleDataInput",
 ];
 
-/// The lowercased header name of an `HttpRequestHeaderMatchInput`, the only input HCM v2 takes
-/// of those `RouteActionValidationVisitor` allows, or of any HTTP input.
-fn header_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Vec<u8>, String> {
+/// An `HttpRequestHeaderMatchInput` or a `FilterStateInput`, the inputs HCM v2 takes of those
+/// `RouteActionValidationVisitor` allows, or of any HTTP input. The `field` of a
+/// `FilterStateInput` is not used, as the objects HCM v2 reads have no fields.
+fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, String> {
   let any = input.typed_config.as_ref();
   let type_url = any.map_or("", |a| a.type_url.as_str());
+  if type_url == FILTER_STATE_INPUT {
+    let f = FilterStateInput::decode(any.map_or(&[][..], |a| &a.value[..]))
+      .map_err(|e| format!("input '{}': {e}", input.name))?;
+    if f.key.is_empty() {
+      return Err("FilterStateInput has no key".to_string());
+    }
+    return Ok(Input::FilterState(f.key));
+  }
   if type_url == HttpRequestHeaderMatchInput::type_url() {
     let h = HttpRequestHeaderMatchInput::decode(any.map_or(&[][..], |a| &a.value[..]))
       .map_err(|e| format!("input '{}': {e}", input.name))?;
@@ -275,12 +311,14 @@ fn header_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Vec<u8>,
         h.header_name
       ));
     }
-    return Ok(h.header_name.to_ascii_lowercase().into_bytes());
+    return Ok(Input::Header(
+      h.header_name.to_ascii_lowercase().into_bytes(),
+    ));
   }
   if matches!(inputs, Inputs::Http) {
     return Err(format!("match tree input {type_url} is not supported yet"));
   }
-  if type_url == FILTER_STATE_INPUT || DYNAMIC_MODULE_INPUTS.contains(&type_url) {
+  if DYNAMIC_MODULE_INPUTS.contains(&type_url) {
     return Err(format!(
       "route match tree input {type_url} is not supported yet"
     ));
@@ -324,24 +362,24 @@ impl Predicate {
     })
   }
 
-  fn matches(&self, headers: &HeaderMap) -> bool {
+  fn matches(&self, data: Data) -> bool {
     match self {
-      Self::Header(name, m) => input_value(headers, name).is_some_and(|v| m.matches(&v)),
-      Self::Or(list) => list.iter().any(|p| p.matches(headers)),
-      Self::And(list) => list.iter().all(|p| p.matches(headers)),
-      Self::Not(p) => !p.matches(headers),
+      Self::Single(input, m) => input.value(data).is_some_and(|v| m.matches(&v)),
+      Self::Or(list) => list.iter().any(|p| p.matches(data)),
+      Self::And(list) => list.iter().all(|p| p.matches(data)),
+      Self::Not(p) => !p.matches(data),
     }
   }
 }
 
 fn single(s: &SinglePredicate, inputs: Inputs) -> Result<Predicate, String> {
-  let name = header_input(
+  let input = data_input(
     s.input.as_ref().ok_or("single_predicate has no input")?,
     inputs,
   )?;
   match &s.matcher {
     Some(single_predicate::Matcher::ValueMatch(m)) => {
-      Ok(Predicate::Header(name, string_matcher(m)?))
+      Ok(Predicate::Single(input, string_matcher(m)?))
     },
     Some(single_predicate::Matcher::CustomMatch(c)) => Err(format!(
       "single_predicate custom_match '{}' is not supported yet",
@@ -529,8 +567,55 @@ pub(crate) mod tests {
       h.add(k.as_bytes(), v.as_bytes());
     }
     tree
-      .actions(&h)
+      .actions(Data {
+        headers: &h,
+        filter_state: None,
+      })
       .map(|r| r.iter().map(|i| names[*i].clone()).collect())
+  }
+
+  fn filter_state(key: &str) -> TypedExtensionConfig {
+    let input = with(|f: &mut FilterStateInput| f.key = key.to_string());
+    typed("f", FILTER_STATE_INPUT.to_string(), input.encode_to_vec())
+  }
+
+  #[test]
+  fn filter_state_inputs() {
+    use crate::filter_state::{LifeSpan, Object};
+    let mut by_state = exact("unused", "prod");
+    if let Some(MatchType::SinglePredicate(s)) = &mut by_state.match_type {
+      s.input = Some(filter_state("env"));
+    }
+    let listed = list(vec![(by_state, route("listed"))], Some(route("default")));
+    let mut mapped = tree("unused", false, vec![("v1", route("mapped"))], None);
+    if let Some(MatcherType::MatcherTree(t)) = &mut mapped.matcher_type {
+      t.input = Some(filter_state("version"));
+    }
+    let h = HeaderMap::new();
+    let mut state = FilterState::default();
+    let pick = |m: &Matcher, state: Option<&FilterState>| {
+      let (tree, names) = build(m).unwrap();
+      tree
+        .actions(Data {
+          headers: &h,
+          filter_state: state,
+        })
+        .map(|r| names[r[0]].clone())
+    };
+    assert_eq!(pick(&listed, None).as_deref(), Some("default"));
+    assert_eq!(pick(&listed, Some(&state)).as_deref(), Some("default"));
+    assert_eq!(pick(&mapped, Some(&state)), None);
+    state.set(
+      "env",
+      Object::Bytes(b"prod".to_vec()),
+      LifeSpan::FilterChain,
+    );
+    state.set("version", Object::Bytes(b"v1".to_vec()), LifeSpan::Request);
+    assert_eq!(pick(&listed, Some(&state)).as_deref(), Some("listed"));
+    assert_eq!(pick(&mapped, Some(&state)).as_deref(), Some("mapped"));
+    let mut state = FilterState::default();
+    state.set("env", Object::Bool(true), LifeSpan::FilterChain);
+    assert_eq!(pick(&listed, Some(&state)).as_deref(), Some("default"));
   }
 
   fn names(n: &[&str]) -> Option<Vec<String>> {
@@ -693,7 +778,20 @@ pub(crate) mod tests {
     if let Some(MatchType::SinglePredicate(s)) = &mut state.match_type {
       s.input = Some(typed("f", FILTER_STATE_INPUT.to_string(), vec![]));
     }
-    assert!(err(list(vec![(state, route("r"))], None)).ends_with("is not supported yet"));
+    assert_eq!(
+      err(list(vec![(state, route("r"))], None)),
+      "FilterStateInput has no key"
+    );
+    let mut state = exact("a", "1");
+    if let Some(MatchType::SinglePredicate(s)) = &mut state.match_type {
+      s.input = Some(typed("f", FILTER_STATE_INPUT.to_string(), vec![0xff]));
+    }
+    assert!(err(list(vec![(state, route("r"))], None)).starts_with("input 'f': "));
+    let mut module = exact("a", "1");
+    if let Some(MatchType::SinglePredicate(s)) = &mut module.match_type {
+      s.input = Some(typed("m", DYNAMIC_MODULE_INPUTS[1].to_string(), vec![]));
+    }
+    assert!(err(list(vec![(module, route("r"))], None)).ends_with("is not supported yet"));
     let mut custom = exact("a", "1");
     if let Some(MatchType::SinglePredicate(s)) = &mut custom.match_type {
       s.matcher = Some(single_predicate::Matcher::CustomMatch(typed(

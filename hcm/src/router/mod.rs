@@ -7,6 +7,7 @@ pub mod hash;
 mod ignored;
 pub mod internal_redirect;
 mod match_tree;
+use match_tree::Data;
 pub mod matcher;
 pub mod mirror;
 pub mod mutation;
@@ -763,7 +764,14 @@ impl RouteTable {
         )
     };
     let route = match &vh.matcher {
-      Some(m) => m.actions(headers)?.iter().copied().find(matches)?,
+      Some(m) => m
+        .actions(Data {
+          headers,
+          filter_state: stream.filter_state,
+        })?
+        .iter()
+        .copied()
+        .find(matches)?,
       None => (0 .. vh.routes.len()).find(matches)?,
     };
     let (weighted, cluster) = match &vh.routes[route].action {
@@ -773,7 +781,7 @@ impl RouteTable {
           None,
           Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned()),
         ),
-        Clusters::Plugin(p) => (None, plugin_cluster(p, headers)),
+        Clusters::Plugin(p) => (None, plugin_cluster(p, headers, stream.filter_state)),
         Clusters::Weighted { clusters, .. } => {
           let value = f.weighted_value(headers, random, connection, stream.filter_state);
           let i = pick_weighted(clusters, 0 .. clusters.len(), value)?;
@@ -810,7 +818,7 @@ impl RouteTable {
       Clusters::Header(h) => {
         s.cluster = Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned())
       },
-      Clusters::Plugin(p) => s.cluster = plugin_cluster(p, headers),
+      Clusters::Plugin(p) => s.cluster = plugin_cluster(p, headers, filter_state),
       Clusters::Weighted { clusters, .. } => {
         let Some(current) = s.weighted else {
           return;
@@ -2025,10 +2033,17 @@ impl Route {
 }
 
 /// The cluster a plugin names for the request.
-fn plugin_cluster(p: &ClusterPlugin, headers: &HeaderMap) -> Option<String> {
+fn plugin_cluster(
+  p: &ClusterPlugin,
+  headers: &HeaderMap,
+  filter_state: Option<&FilterState>,
+) -> Option<String> {
   match p {
     ClusterPlugin::Null => None,
-    ClusterPlugin::Matcher(m) => Some(m.cluster(headers)),
+    ClusterPlugin::Matcher(m) => Some(m.cluster(Data {
+      headers,
+      filter_state,
+    })),
   }
 }
 

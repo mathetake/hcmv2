@@ -1263,6 +1263,76 @@ const ROUTE_CONFIG: &str = r#"route_config:
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.router.cluster_specifiers.matcher.v3.ClusterAction
                           cluster: backend
+    - match: {prefix: "/state"}
+      name: state
+      route:
+        inline_cluster_specifier_plugin:
+          extension:
+            name: state
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.router.cluster_specifiers.matcher.v3.MatcherClusterSpecifier
+              cluster_matcher:
+                matcher_list:
+                  matchers:
+                  - predicate:
+                      single_predicate:
+                        input:
+                          name: req
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.FilterStateInput
+                            key: recorder.req
+                        value_match: {exact: "prod"}
+                    on_match:
+                      action:
+                        name: cluster
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.router.cluster_specifiers.matcher.v3.ClusterAction
+                          cluster: backend
+  - name: fsmatcher
+    domains: ["fsmatcher.example.com"]
+    matcher:
+      matcher_list:
+        matchers:
+        - predicate:
+            single_predicate:
+              input:
+                name: req
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.FilterStateInput
+                  key: recorder.req
+              value_match: {exact: "prod"}
+          on_match:
+            action:
+              name: route
+              typed_config:
+                "@type": type.googleapis.com/envoy.config.route.v3.Route
+                match: {prefix: "/"}
+                name: fs-request
+                direct_response: {status: 200, body: {inline_string: request state}}
+        - predicate:
+            single_predicate:
+              input:
+                name: conn
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.FilterStateInput
+                  key: recorder.conn
+              value_match: {exact: "prod"}
+          on_match:
+            action:
+              name: route
+              typed_config:
+                "@type": type.googleapis.com/envoy.config.route.v3.Route
+                match: {prefix: "/"}
+                name: fs-connection
+                direct_response: {status: 200, body: {inline_string: connection state}}
+      on_no_match:
+        action:
+          name: route
+          typed_config:
+            "@type": type.googleapis.com/envoy.config.route.v3.Route
+            match: {prefix: "/"}
+            name: fs-none
+            route: {cluster: backend}
   - name: perfilter
     domains: ["perfilter.example.com"]
     typed_per_filter_config:

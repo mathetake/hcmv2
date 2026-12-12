@@ -727,6 +727,39 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     (
+      "filter_state_input_in_the_virtual_host_matcher",
+      vec![
+        req(
+          "/",
+          "Host: fsmatcher.example.com\r\nx-filter-state: prod\r\nx-reroute: 1\r\n",
+        ),
+        req("/", "Host: fsmatcher.example.com\r\n"),
+      ],
+    ),
+    (
+      "filter_state_input_without_clearing_the_route",
+      vec![
+        req(
+          "/",
+          "Host: fsmatcher.example.com\r\nx-filter-state: prod\r\n",
+        ),
+        req(
+          "/",
+          "Host: fsmatcher.example.com\r\nx-filter-state: dev\r\nx-reroute: 1\r\n",
+        ),
+      ],
+    ),
+    (
+      "filter_state_input_in_a_cluster_specifier_plugin",
+      vec![
+        req(
+          "/state",
+          "Host: plugins.example.com\r\nx-filter-state: prod\r\nx-reroute: 1\r\n",
+        ),
+        req("/state", "Host: plugins.example.com\r\n"),
+      ],
+    ),
+    (
       "metrics",
       vec![
         req("/", "Host: example.com\r\nx-stats: 3\r\n"),
