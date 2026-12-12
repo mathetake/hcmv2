@@ -5,6 +5,7 @@ use crate::metrics::Update;
 use envoy_proxy_dynamic_modules_rust_sdk::abi::{
   envoy_dynamic_module_type_attribute_id as Id,
   envoy_dynamic_module_type_metrics_result as MetricsResult,
+  envoy_dynamic_module_type_socket_option_state as State,
 };
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -28,6 +29,21 @@ pub trait DownstreamConnection {
   fn worker_index(&self) -> u32;
   /// Updates the network filter's metric `id`.
   fn update_metric(&mut self, id: usize, update: Update) -> MetricsResult;
+  /// Adds a socket option to the connection's upstream connections from now on.
+  fn add_upstream_socket_option(
+    &mut self,
+    level: i64,
+    name: i64,
+    state: State,
+    value: &SocketValue,
+  );
+}
+
+/// The value of a socket option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketValue {
+  Int(i64),
+  Bytes(Vec<u8>),
 }
 
 thread_local! {
@@ -99,6 +115,7 @@ pub(crate) mod tests {
     pub worker_index: u32,
     /// The metrics updated, by the network filter's IDs.
     pub metrics: Vec<(usize, Update)>,
+    pub upstream_socket_options: Vec<(i64, i64, State, SocketValue)>,
   }
 
   impl DownstreamConnection for FakeConnection {
@@ -152,6 +169,18 @@ pub(crate) mod tests {
     fn update_metric(&mut self, id: usize, update: Update) -> MetricsResult {
       self.metrics.push((id, update));
       MetricsResult::Success
+    }
+
+    fn add_upstream_socket_option(
+      &mut self,
+      level: i64,
+      name: i64,
+      state: State,
+      value: &SocketValue,
+    ) {
+      self
+        .upstream_socket_options
+        .push((level, name, state, value.clone()));
     }
   }
 

@@ -29,6 +29,7 @@
 
 use std::ffi::c_void;
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 
 /// Returned from the program init hook.
 pub const ABI_VERSION: &[u8] = b"v0.2.0\0";
@@ -205,6 +206,20 @@ pub struct Callbacks {
   pub decrement_gauge: UpdateMetricFn,
   pub set_gauge: UpdateMetricFn,
   pub record_histogram_value: UpdateMetricFn,
+  pub config_increment_counter: UpdateMetricFn,
+  pub config_increment_gauge: UpdateMetricFn,
+  pub config_decrement_gauge: UpdateMetricFn,
+  pub config_set_gauge: UpdateMetricFn,
+  pub config_record_histogram_value: UpdateMetricFn,
+  pub config_scheduler_new: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+  pub config_scheduler_commit: unsafe extern "C" fn(*mut c_void, u64),
+  pub config_scheduler_delete: unsafe extern "C" fn(*mut c_void),
+  pub config_get_load_shed_point: unsafe extern "C" fn(*mut c_void, Buffer) -> *mut c_void,
+  pub load_shed_point_should_shed_load: unsafe extern "C" fn(*mut c_void) -> bool,
+  pub get_active_span: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+  pub set_socket_option_int: unsafe extern "C" fn(*mut c_void, i64, i64, u32, u32, i64) -> bool,
+  pub get_socket_option_int:
+    unsafe extern "C" fn(*mut c_void, i64, i64, u32, u32, *mut i64) -> bool,
 }
 
 /// Defines a metric of a filter config: its name and labels, and where its ID goes.
@@ -454,6 +469,11 @@ pub struct Config {
   name: String,
   trace_path: String,
   metrics: Metrics,
+  /// The configuration's Envoy pointer, which metrics are updated through with `x-config-stats`.
+  envoy: *mut c_void,
+  scheduler: *mut c_void,
+  /// What happened to the configuration: its load shed point and the events it scheduled.
+  events: Arc<Mutex<Vec<String>>>,
 }
 
 /// The IDs of the recorder's metrics `recorder.<name>.streams`, `recorder.<name>.active` and
@@ -490,6 +510,9 @@ pub struct Recorder {
   callouts_left: u32,
   /// The request's `x-stream` header, and what the stream's response brought.
   stream: Stream,
+  /// The configuration's Envoy pointer and events.
+  config_envoy: *mut c_void,
+  config_events: Arc<Mutex<Vec<String>>>,
 }
 
 /// # Safety
@@ -518,11 +541,36 @@ pub unsafe fn config_new(
     sizes: define(cb.define_histogram, format!("recorder.{name}.sizes")),
     set: define(cb.define_gauge, format!("recorder_set.{name}")),
   };
+  let scheduler = (cb.config_scheduler_new)(envoy);
+  (cb.config_scheduler_commit)(scheduler, 1);
+  let point =
+    (cb.config_get_load_shed_point)(envoy, Buffer::of(b"envoy.load_shed_points.recorder"));
+  let events = vec![format!(
+    "load_shed_point={} shed={}",
+    if point.is_null() { "none" } else { "some" },
+    (cb.load_shed_point_should_shed_load)(point)
+  )];
   Box::into_raw(Box::new(Config {
     name,
     trace_path: String::from_utf8_lossy(config).into_owned(),
     metrics,
+    envoy,
+    scheduler,
+    events: Arc::new(Mutex::new(events)),
   })) as *mut c_void
+}
+
+/// Records the event the configuration scheduled.
+///
+/// # Safety
+/// `config` came from [`config_new`].
+pub unsafe fn config_scheduled(config: *mut c_void, event_id: u64) {
+  let config = &*(config as *const Config);
+  lock(&config.events).push(format!("config_scheduled({event_id})"));
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+  m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A route's configuration: `name:config`, which the recorder records.
@@ -542,9 +590,10 @@ pub unsafe fn per_route_config_destroy(config: *const c_void) {
 }
 
 /// # Safety
-/// `config` came from [`config_new`].
-pub unsafe fn config_destroy(config: *mut c_void) {
-  drop(Box::from_raw(config as *mut Config));
+/// `config` came from [`config_new`] with `cb`.
+pub unsafe fn config_destroy(cb: &Callbacks, config: *mut c_void) {
+  let config = Box::from_raw(config as *mut Config);
+  (cb.config_scheduler_delete)(config.scheduler);
 }
 
 /// # Safety
@@ -565,6 +614,8 @@ pub unsafe fn filter_new(config: *mut c_void) -> *mut c_void {
     callout_body: Vec::new(),
     callouts_left: 0,
     stream: Stream::default(),
+    config_envoy: config.envoy,
+    config_events: config.events.clone(),
   })) as *mut c_void
 }
 
@@ -643,6 +694,23 @@ impl Recorder {
     self.record_upstream_info(cb, envoy, "request");
     if let Some(n) = request_header(cb, envoy, b"x-stats") {
       self.update_metrics(cb, envoy, &n);
+    }
+    if let Some(n) = request_header(cb, envoy, b"x-config-stats") {
+      self.update_config_metrics(cb, &n);
+    }
+    if request_header(cb, envoy, b"x-config-events").is_some() {
+      let events = lock(&self.config_events).join(", ");
+      self.events.push(format!("config_events [{events}]"));
+    }
+    if request_header(cb, envoy, b"x-socket-option").is_some() {
+      self.socket_option(cb, envoy);
+    }
+    if request_header(cb, envoy, b"x-span").is_some() {
+      let span = (cb.get_active_span)(envoy);
+      self.events.push(format!(
+        "span={}",
+        if span.is_null() { "none" } else { "some" }
+      ));
     }
     if self.control(cb, envoy, b"request") {
       return STOP_ITERATION;
@@ -1053,6 +1121,59 @@ impl Recorder {
       update(cb.increment_counter, Some(99), 1),
     ];
     self.events.push(format!("stats [{}]", results.join(", ")));
+  }
+
+  /// Updates the metrics through the configuration, as `update_metrics` does through the filter.
+  ///
+  /// # Safety
+  /// The configuration's Envoy pointer is valid for `cb`.
+  pub unsafe fn update_config_metrics(&mut self, cb: &Callbacks, n: &[u8]) {
+    let n: u64 = std::str::from_utf8(n)
+      .ok()
+      .and_then(|n| n.parse().ok())
+      .unwrap_or(1);
+    let (m, envoy, none) = (self.metrics, self.config_envoy, std::ptr::null_mut());
+    let update = |f: UpdateMetricFn, id: Option<usize>, value: u64| {
+      id.map_or("-".to_string(), |id| {
+        f(envoy, id, none, 0, value).to_string()
+      })
+    };
+    let results = [
+      update(cb.config_increment_counter, m.streams, n),
+      update(cb.config_increment_gauge, m.active, 2 * n),
+      update(cb.config_decrement_gauge, m.active, n),
+      update(cb.config_record_histogram_value, m.sizes, n),
+      update(cb.config_set_gauge, m.set, n),
+      update(cb.config_increment_counter, Some(99), 1),
+    ];
+    self
+      .events
+      .push(format!("config_stats [{}]", results.join(", ")));
+  }
+
+  /// Sets `SO_KEEPALIVE` on the upstream connection, and records what reading it back gives.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  unsafe fn socket_option(&mut self, cb: &Callbacks, envoy: *mut c_void) {
+    const SOL_SOCKET: i64 = 1;
+    const SO_KEEPALIVE: i64 = 9;
+    const PREBIND: u32 = 0;
+    const BOUND: u32 = 1;
+    const UPSTREAM: u32 = 0;
+    let get = |state: u32| {
+      let mut v = 0;
+      (cb.get_socket_option_int)(envoy, SOL_SOCKET, SO_KEEPALIVE, state, UPSTREAM, &mut v)
+        .then_some(v)
+    };
+    let set = (cb.set_socket_option_int)(envoy, SOL_SOCKET, SO_KEEPALIVE, PREBIND, UPSTREAM, 1);
+    let too_big =
+      (cb.set_socket_option_int)(envoy, SOL_SOCKET, SO_KEEPALIVE, PREBIND, UPSTREAM, 1 << 40);
+    self.events.push(format!(
+      "socket_option set={set} get={:?} bound={:?} too_big={too_big}",
+      get(PREBIND),
+      get(BOUND)
+    ));
   }
 
   /// Records the upstream hosts and connections, the downstream peer with its port masked, the
@@ -1787,6 +1908,76 @@ macro_rules! export_recorder {
           trailers: *mut Header,
           trailers_size: usize,
         ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_filter_config_increment_counter")]
+        fn config_increment_counter(
+          envoy: *mut c_void,
+          id: usize,
+          labels: *mut Buffer,
+          labels_size: usize,
+          value: u64,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_config_increment_gauge")]
+        fn config_increment_gauge(
+          envoy: *mut c_void,
+          id: usize,
+          labels: *mut Buffer,
+          labels_size: usize,
+          value: u64,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_config_decrement_gauge")]
+        fn config_decrement_gauge(
+          envoy: *mut c_void,
+          id: usize,
+          labels: *mut Buffer,
+          labels_size: usize,
+          value: u64,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_config_set_gauge")]
+        fn config_set_gauge(
+          envoy: *mut c_void,
+          id: usize,
+          labels: *mut Buffer,
+          labels_size: usize,
+          value: u64,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_config_record_histogram_value")]
+        fn config_record_histogram_value(
+          envoy: *mut c_void,
+          id: usize,
+          labels: *mut Buffer,
+          labels_size: usize,
+          value: u64,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_config_scheduler_new")]
+        fn config_scheduler_new(envoy: *mut c_void) -> *mut c_void;
+        #[link_name = concat!($prefix, "callback_http_filter_config_scheduler_commit")]
+        fn config_scheduler_commit(scheduler: *mut c_void, event_id: u64);
+        #[link_name = concat!($prefix, "callback_http_filter_config_scheduler_delete")]
+        fn config_scheduler_delete(scheduler: *mut c_void);
+        #[link_name = concat!($prefix, "callback_http_filter_config_get_load_shed_point")]
+        fn config_get_load_shed_point(envoy: *mut c_void, name: Buffer) -> *mut c_void;
+        #[link_name = concat!($prefix, "callback_load_shed_point_should_shed_load")]
+        fn load_shed_point_should_shed_load(point: *mut c_void) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_active_span")]
+        fn get_active_span(envoy: *mut c_void) -> *mut c_void;
+        #[link_name = concat!($prefix, "callback_http_set_socket_option_int")]
+        fn set_socket_option_int(
+          envoy: *mut c_void,
+          level: i64,
+          name: i64,
+          state: u32,
+          direction: u32,
+          value: i64,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_socket_option_int")]
+        fn get_socket_option_int(
+          envoy: *mut c_void,
+          level: i64,
+          name: i64,
+          state: u32,
+          direction: u32,
+          value: *mut i64,
+        ) -> bool;
         #[link_name = concat!($prefix, "callback_http_filter_config_define_counter")]
         fn define_counter(
           envoy: *mut c_void,
@@ -1937,6 +2128,19 @@ macro_rules! export_recorder {
         decrement_gauge,
         set_gauge,
         record_histogram_value,
+        config_increment_counter,
+        config_increment_gauge,
+        config_decrement_gauge,
+        config_set_gauge,
+        config_record_histogram_value,
+        config_scheduler_new,
+        config_scheduler_commit,
+        config_scheduler_delete,
+        config_get_load_shed_point,
+        load_shed_point_should_shed_load,
+        get_active_span,
+        set_socket_option_int,
+        get_socket_option_int,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -1965,7 +2169,16 @@ macro_rules! export_recorder {
 
       #[export_name = concat!($prefix, "on_http_filter_config_destroy")]
       pub unsafe extern "C" fn config_destroy(config: *mut c_void) {
-        $crate::config_destroy(config)
+        $crate::config_destroy(&CALLBACKS, config)
+      }
+
+      #[export_name = concat!($prefix, "on_http_filter_config_scheduled")]
+      pub unsafe extern "C" fn config_scheduled(
+        _envoy: *mut c_void,
+        config: *mut c_void,
+        event_id: u64,
+      ) {
+        $crate::config_scheduled(config, event_id)
       }
 
       #[export_name = concat!($prefix, "on_http_filter_new")]
@@ -2194,6 +2407,12 @@ mod tests {
   const RECREATE: [(&[u8], &[u8]); 1] = [(b"x-control", b"request:recreate,response:recreate")];
   const STATS: [(&[u8], &[u8]); 1] = [(b"x-stats", b"3")];
   const STATS_BOGUS: [(&[u8], &[u8]); 1] = [(b"x-stats", b"many")];
+  const CONFIG: [(&[u8], &[u8]); 4] = [
+    (b"x-config-stats", b"2"),
+    (b"x-config-events", b"1"),
+    (b"x-socket-option", b"1"),
+    (b"x-span", b"1"),
+  ];
   const CONTROL_NOW: [(&[u8], &[u8]); 1] = [(
     b"x-control",
     b"request:go-away-now,request:drain,complete:go-away",
@@ -2234,6 +2453,7 @@ mod tests {
       20 | 21 => &RECREATE,
       22 => &STATS,
       23 => &STATS_BOGUS,
+      24 => &CONFIG,
       _ => &DENY,
     }
   }
@@ -2473,6 +2693,19 @@ mod tests {
     decrement_gauge,
     set_gauge,
     record_histogram_value,
+    config_increment_counter,
+    config_increment_gauge,
+    config_decrement_gauge,
+    config_set_gauge,
+    config_record_histogram_value,
+    config_scheduler_new,
+    config_scheduler_commit,
+    config_scheduler_delete,
+    config_get_load_shed_point,
+    load_shed_point_should_shed_load,
+    get_active_span,
+    set_socket_option_int,
+    get_socket_option_int,
   };
 
   /// Each key's value and life span.
@@ -2769,6 +3002,135 @@ mod tests {
     v: u64,
   ) -> u32 {
     update("record_histogram_value", id, v)
+  }
+
+  unsafe extern "C" fn config_increment_counter(
+    envoy: *mut c_void,
+    id: usize,
+    _: *mut Buffer,
+    _: usize,
+    v: u64,
+  ) -> u32 {
+    assert_eq!(envoy, host(0));
+    update("config_increment_counter", id, v)
+  }
+
+  unsafe extern "C" fn config_increment_gauge(
+    envoy: *mut c_void,
+    id: usize,
+    _: *mut Buffer,
+    _: usize,
+    v: u64,
+  ) -> u32 {
+    assert_eq!(envoy, host(0));
+    update("config_increment_gauge", id, v)
+  }
+
+  unsafe extern "C" fn config_decrement_gauge(
+    envoy: *mut c_void,
+    id: usize,
+    _: *mut Buffer,
+    _: usize,
+    v: u64,
+  ) -> u32 {
+    assert_eq!(envoy, host(0));
+    update("config_decrement_gauge", id, v)
+  }
+
+  unsafe extern "C" fn config_set_gauge(
+    envoy: *mut c_void,
+    id: usize,
+    _: *mut Buffer,
+    _: usize,
+    v: u64,
+  ) -> u32 {
+    assert_eq!(envoy, host(0));
+    update("config_set_gauge", id, v)
+  }
+
+  unsafe extern "C" fn config_record_histogram_value(
+    envoy: *mut c_void,
+    id: usize,
+    _: *mut Buffer,
+    _: usize,
+    v: u64,
+  ) -> u32 {
+    assert_eq!(envoy, host(0));
+    update("config_record_histogram_value", id, v)
+  }
+
+  unsafe extern "C" fn config_scheduler_new(envoy: *mut c_void) -> *mut c_void {
+    call(format!("config_scheduler_new {}", envoy as usize));
+    host(43)
+  }
+
+  unsafe extern "C" fn config_scheduler_commit(scheduler: *mut c_void, event_id: u64) {
+    assert_eq!(scheduler, host(43));
+    call(format!("config_scheduler_commit {event_id}"));
+  }
+
+  unsafe extern "C" fn config_scheduler_delete(scheduler: *mut c_void) {
+    assert_eq!(scheduler, host(43));
+    call("config_scheduler_delete".to_string());
+  }
+
+  /// Has load shed points for names ending in `recorder`, which shed load.
+  unsafe extern "C" fn config_get_load_shed_point(_: *mut c_void, name: Buffer) -> *mut c_void {
+    let name = String::from_utf8_lossy(name.bytes()).into_owned();
+    call(format!("get_load_shed_point {name}"));
+    if name.ends_with("recorder") {
+      host(44)
+    } else {
+      std::ptr::null_mut()
+    }
+  }
+
+  unsafe extern "C" fn load_shed_point_should_shed_load(point: *mut c_void) -> bool {
+    point == host(44)
+  }
+
+  unsafe extern "C" fn get_active_span(_: *mut c_void) -> *mut c_void {
+    std::ptr::null_mut()
+  }
+
+  /// A socket option's level, name, state, direction and value.
+  type SocketOption = (i64, i64, u32, u32, i64);
+
+  thread_local! {
+    static SOCKET_OPTIONS: RefCell<Vec<SocketOption>> = const { RefCell::new(Vec::new()) };
+  }
+
+  unsafe extern "C" fn set_socket_option_int(
+    _: *mut c_void,
+    level: i64,
+    name: i64,
+    state: u32,
+    direction: u32,
+    value: i64,
+  ) -> bool {
+    if i32::try_from(value).is_err() {
+      return false;
+    }
+    SOCKET_OPTIONS.with(|o| o.borrow_mut().push((level, name, state, direction, value)));
+    true
+  }
+
+  unsafe extern "C" fn get_socket_option_int(
+    _: *mut c_void,
+    level: i64,
+    name: i64,
+    state: u32,
+    direction: u32,
+    value: *mut i64,
+  ) -> bool {
+    let found = SOCKET_OPTIONS.with(|o| {
+      o.borrow()
+        .iter()
+        .rev()
+        .find(|(l, n, s, d, _)| (*l, *n, *s, *d) == (level, name, state, direction))
+        .map(|o| o.4)
+    });
+    found.map(|v| *value = v).is_some()
   }
 
   /// Sends no callout.
@@ -3299,6 +3661,8 @@ mod tests {
       callout_body: Vec::new(),
       callouts_left: 0,
       stream: Stream::default(),
+      config_envoy: std::ptr::null_mut(),
+      config_events: Arc::default(),
     }
   }
 
@@ -3633,6 +3997,9 @@ mod tests {
           "define recorder.m.active",
           "define recorder.m.sizes",
           "define recorder_set.m",
+          "config_scheduler_new 0",
+          "config_scheduler_commit 1",
+          "get_load_shed_point envoy.load_shed_points.recorder",
         ]
       );
       let f = filter_new(c);
@@ -3654,8 +4021,9 @@ mod tests {
       recorder(f).request_headers(&CB, host(0), true);
       assert_eq!(metric_calls(), Vec::<String>::new());
       filter_destroy(f);
-      config_destroy(c);
+      config_destroy(&CB, c);
 
+      take_calls();
       let c = config_new(&CB, host(0), b"fail", b"");
       take_calls();
       let f = filter_new(c);
@@ -3674,7 +4042,48 @@ mod tests {
         .events
         .contains(&"stats [0, 0, 0, 0, -, 1]".to_string()));
       filter_destroy(f);
-      config_destroy(c);
+      config_destroy(&CB, c);
+    }
+  }
+
+  #[test]
+  fn the_configuration_records_its_events_and_updates_its_metrics() {
+    take_calls();
+    unsafe {
+      let c = config_new(&CB, host(0), b"m", b"");
+      config_scheduled(c, 1);
+      take_calls();
+      let f = filter_new(c);
+      recorder(f).request_headers(&CB, host(24), true);
+      let events = &recorder(f).events;
+      for expected in [
+        "config_stats [0, 0, 0, 0, 0, 1]",
+        "config_events [load_shed_point=some shed=true, config_scheduled(1)]",
+        "socket_option set=true get=Some(1) bound=None too_big=false",
+        "span=none",
+      ] {
+        assert!(
+          events.contains(&expected.to_string()),
+          "{expected} in {events:?}"
+        );
+      }
+      assert_eq!(
+        take_calls()
+          .into_iter()
+          .filter(|c| c.starts_with("config_"))
+          .collect::<Vec<_>>(),
+        [
+          "config_increment_counter 1 2",
+          "config_increment_gauge 2 4",
+          "config_decrement_gauge 2 2",
+          "config_record_histogram_value 3 2",
+          "config_set_gauge 4 2",
+          "config_increment_counter 99 1",
+        ]
+      );
+      filter_destroy(f);
+      config_destroy(&CB, c);
+      assert_eq!(take_calls(), ["config_scheduler_delete"]);
     }
   }
 
@@ -3686,7 +4095,7 @@ mod tests {
       assert_eq!(recorder(f).trace_path, "/tmp/x");
       assert_eq!(recorder(f).name, "other");
       filter_destroy(f);
-      config_destroy(c);
+      config_destroy(&CB, c);
     }
   }
 

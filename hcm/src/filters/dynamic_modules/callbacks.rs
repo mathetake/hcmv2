@@ -5,7 +5,9 @@
 //! The process must make these symbols visible to the modules this filter loads: either HCM v2 is
 //! linked into Envoy, or it is loaded with `load_globally: true` (see `check_callbacks_visible`).
 
-use super::{attributes, timing, ConfigSlot, FilterSlot};
+use super::{attributes, timing, ConfigSlot, FilterSlot, LoadShedPoint, SocketOption};
+use crate::config_env::{self, ConfigEvents};
+use crate::downstream::SocketValue;
 use crate::filter::{
   BodyKind,
   Direction,
@@ -29,6 +31,9 @@ use std::borrow::Cow;
 use std::ffi::c_void;
 use std::os::raw::c_char;
 use std::sync::Arc;
+
+/// `envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest`.
+const CANNOT_CREATE_REQUEST: u32 = 4;
 
 type ModuleBuffer = abi::envoy_dynamic_module_type_module_buffer;
 type EnvoyBuffer = abi::envoy_dynamic_module_type_envoy_buffer;
@@ -1391,7 +1396,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_http_callo
     },
     Err(HttpCalloutError::MissingRequiredHeaders) => 1,
     Err(HttpCalloutError::ClusterNotFound) => 2,
-    Err(HttpCalloutError::CannotCreateRequest) => 4,
+    Err(HttpCalloutError::CannotCreateRequest) => CANNOT_CREATE_REQUEST,
   }
 }
 
@@ -1429,7 +1434,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_start_http
     },
     Err(HttpCalloutError::MissingRequiredHeaders) => 1,
     Err(HttpCalloutError::ClusterNotFound) => 2,
-    Err(HttpCalloutError::CannotCreateRequest) => 4,
+    Err(HttpCalloutError::CannotCreateRequest) => CANNOT_CREATE_REQUEST,
   }
 }
 
@@ -1789,6 +1794,110 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_record_his
   )
 }
 
+/// Updates the metric `id` of the configuration behind `config_envoy_ptr`.
+unsafe fn update_config_metric(
+  config_envoy_ptr: *mut c_void,
+  id: usize,
+  label_values_length: usize,
+  update: metrics::Update,
+) -> MetricsResult {
+  // SAFETY: the pointer is the `ConfigSlot` that the configuration gave the module.
+  match (config_envoy_ptr as *const ConfigSlot).as_ref() {
+    Some(slot) => slot.metrics.update(id, label_values_length, update),
+    None => MetricsResult::MetricNotFound,
+  }
+}
+
+/// # Safety
+/// Called by a module with a configuration's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_increment_counter(
+  config_envoy_ptr: *mut c_void,
+  id: usize,
+  _label_values: *mut ModuleBuffer,
+  label_values_length: usize,
+  value: u64,
+) -> MetricsResult {
+  update_config_metric(
+    config_envoy_ptr,
+    id,
+    label_values_length,
+    metrics::Update::Increment(value),
+  )
+}
+
+/// # Safety
+/// Called by a module with a configuration's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_increment_gauge(
+  config_envoy_ptr: *mut c_void,
+  id: usize,
+  _label_values: *mut ModuleBuffer,
+  label_values_length: usize,
+  value: u64,
+) -> MetricsResult {
+  update_config_metric(
+    config_envoy_ptr,
+    id,
+    label_values_length,
+    metrics::Update::Increase(value),
+  )
+}
+
+/// # Safety
+/// Called by a module with a configuration's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_decrement_gauge(
+  config_envoy_ptr: *mut c_void,
+  id: usize,
+  _label_values: *mut ModuleBuffer,
+  label_values_length: usize,
+  value: u64,
+) -> MetricsResult {
+  update_config_metric(
+    config_envoy_ptr,
+    id,
+    label_values_length,
+    metrics::Update::Decrease(value),
+  )
+}
+
+/// # Safety
+/// Called by a module with a configuration's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_set_gauge(
+  config_envoy_ptr: *mut c_void,
+  id: usize,
+  _label_values: *mut ModuleBuffer,
+  label_values_length: usize,
+  value: u64,
+) -> MetricsResult {
+  update_config_metric(
+    config_envoy_ptr,
+    id,
+    label_values_length,
+    metrics::Update::Set(value),
+  )
+}
+
+/// # Safety
+/// Called by a module with a configuration's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_record_histogram_value(
+  config_envoy_ptr: *mut c_void,
+  id: usize,
+  _label_values: *mut ModuleBuffer,
+  label_values_length: usize,
+  value: u64,
+) -> MetricsResult {
+  update_config_metric(
+    config_envoy_ptr,
+    id,
+    label_values_length,
+    metrics::Update::Record(value),
+  )
+}
+
 /// # Safety
 /// Called by a module with valid buffers.
 #[no_mangle]
@@ -1985,6 +2094,597 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_log_v2(
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_v2_callback_log_enabled(level: u32) -> bool {
   log_level(level).is_some_and(|l| unsafe { abi::envoy_dynamic_module_callback_log_enabled(l) })
+}
+
+/// Envoy's own callback `$name`, which serves every module of the process, if this Envoy has it.
+macro_rules! envoy_callback {
+  ($name:literal, $ty:ty) => {{
+    static FOUND: std::sync::OnceLock<Option<$ty>> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+      let name = concat!("envoy_dynamic_module_callback_", $name, "\0");
+      // SAFETY: Envoy's symbol has this signature by the ABI.
+      unsafe { libloading::os::unix::Library::this().get::<$ty>(name.as_bytes()) }
+        .ok()
+        .map(|f| *f)
+    })
+  }};
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_get_log_level(
+) -> abi::envoy_dynamic_module_type_log_level {
+  match envoy_callback!(
+    "get_log_level",
+    unsafe extern "C" fn() -> abi::envoy_dynamic_module_type_log_level
+  ) {
+    Some(f) => unsafe { f() },
+    None => abi::envoy_dynamic_module_type_log_level::Off,
+  }
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_get_concurrency() -> u32 {
+  match envoy_callback!("get_concurrency", unsafe extern "C" fn() -> u32) {
+    Some(f) => unsafe { f() },
+    None => 1,
+  }
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_is_validation_mode() -> bool {
+  match envoy_callback!("is_validation_mode", unsafe extern "C" fn() -> bool) {
+    Some(f) => unsafe { f() },
+    None => false,
+  }
+}
+
+/// # Safety
+/// `key` points at `key.length` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_runtime_bool(
+  key: ModuleBuffer,
+  default_value: bool,
+) -> bool {
+  match envoy_callback!(
+    "get_runtime_bool",
+    unsafe extern "C" fn(ModuleBuffer, bool) -> bool
+  ) {
+    Some(f) => f(key, default_value),
+    None => default_value,
+  }
+}
+
+/// # Safety
+/// `key` points at `key.length` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_runtime_int(
+  key: ModuleBuffer,
+  default_value: u64,
+) -> u64 {
+  match envoy_callback!(
+    "get_runtime_int",
+    unsafe extern "C" fn(ModuleBuffer, u64) -> u64
+  ) {
+    Some(f) => f(key, default_value),
+    None => default_value,
+  }
+}
+
+/// # Safety
+/// `key` points at `key.length` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_runtime_number(
+  key: ModuleBuffer,
+  default_value: f64,
+) -> f64 {
+  match envoy_callback!(
+    "get_runtime_number",
+    unsafe extern "C" fn(ModuleBuffer, f64) -> f64
+  ) {
+    Some(f) => f(key, default_value),
+    None => default_value,
+  }
+}
+
+/// # Safety
+/// `key` points at `key.length` readable bytes, and `result` is null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_runtime_string(
+  key: ModuleBuffer,
+  result: *mut EnvoyBuffer,
+) -> bool {
+  type F = unsafe extern "C" fn(ModuleBuffer, *mut EnvoyBuffer) -> bool;
+  envoy_callback!("get_runtime_string", F).is_some_and(|f| f(key, result))
+}
+
+/// # Safety
+/// `key` points at `key.length` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_register_function(
+  key: ModuleBuffer,
+  function_ptr: *mut c_void,
+) -> bool {
+  type F = unsafe extern "C" fn(ModuleBuffer, *mut c_void) -> bool;
+  envoy_callback!("register_function", F).is_some_and(|f| f(key, function_ptr))
+}
+
+/// # Safety
+/// `key` points at `key.length` readable bytes, and `function_ptr_out` is null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_function(
+  key: ModuleBuffer,
+  function_ptr_out: *mut *mut c_void,
+) -> bool {
+  type F = unsafe extern "C" fn(ModuleBuffer, *mut *mut c_void) -> bool;
+  envoy_callback!("get_function", F).is_some_and(|f| f(key, function_ptr_out))
+}
+
+/// # Safety
+/// `key` points at `key.length` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_register_shared_data(
+  key: ModuleBuffer,
+  data_ptr: *mut c_void,
+) -> bool {
+  type F = unsafe extern "C" fn(ModuleBuffer, *mut c_void) -> bool;
+  envoy_callback!("register_shared_data", F).is_some_and(|f| f(key, data_ptr))
+}
+
+/// # Safety
+/// `key` points at `key.length` readable bytes, and `data_ptr_out` is null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_shared_data(
+  key: ModuleBuffer,
+  data_ptr_out: *mut *mut c_void,
+) -> bool {
+  type F = unsafe extern "C" fn(ModuleBuffer, *mut *mut c_void) -> bool;
+  envoy_callback!("get_shared_data", F).is_some_and(|f| f(key, data_ptr_out))
+}
+
+// HCM v2 does not trace, so a stream has no active span, as in Envoy when tracing is off, and the
+// span callbacks, which act only on spans it gives, do nothing.
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_get_active_span(
+  _filter_envoy_ptr: *mut c_void,
+) -> *mut c_void {
+  std::ptr::null_mut()
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_tag(
+  _span: *mut c_void,
+  _key: ModuleBuffer,
+  _value: ModuleBuffer,
+) {
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_tag_batch(
+  _span: *mut c_void,
+  _tags: *const abi::envoy_dynamic_module_type_module_key_value_pair,
+  _tags_size: usize,
+) {
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_operation(
+  _span: *mut c_void,
+  _operation: ModuleBuffer,
+) {
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_log(
+  _filter_envoy_ptr: *mut c_void,
+  _span: *mut c_void,
+  _event: ModuleBuffer,
+) {
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_sampled(
+  _span: *mut c_void,
+  _sampled: bool,
+) {
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_disable_local_decision(
+  _span: *mut c_void,
+) {
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_get_baggage(
+  _span: *mut c_void,
+  _key: ModuleBuffer,
+  _result: *mut EnvoyBuffer,
+) -> bool {
+  false
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_baggage(
+  _span: *mut c_void,
+  _key: ModuleBuffer,
+  _value: ModuleBuffer,
+) {
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_get_trace_id(
+  _span: *mut c_void,
+  _result: *mut EnvoyBuffer,
+) -> bool {
+  false
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_get_span_id(
+  _span: *mut c_void,
+  _result: *mut EnvoyBuffer,
+) -> bool {
+  false
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_is_sampled(
+  _span: *mut c_void,
+) -> bool {
+  false
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_spawn_child(
+  _filter_envoy_ptr: *mut c_void,
+  _span: *mut c_void,
+  _operation_name: ModuleBuffer,
+) -> *mut c_void {
+  std::ptr::null_mut()
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_child_span_finish(_span: *mut c_void) {}
+
+// A network filter cannot subscribe to secrets, so subscribing fails as for a secret that does not
+// exist, and no secret can be read.
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_generic_secret_subscribe(
+  _config_envoy_ptr: *mut c_void,
+  _name: ModuleBuffer,
+  _sds_config_source: ModuleBuffer,
+) -> usize {
+  0
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_get_generic_secret(
+  _config_envoy_ptr: *mut c_void,
+  _id: usize,
+  _result: *mut EnvoyBuffer,
+) -> bool {
+  false
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_filter_get_generic_secret(
+  _filter_envoy_ptr: *mut c_void,
+  _id: usize,
+  _result: *mut EnvoyBuffer,
+) -> bool {
+  false
+}
+
+// A configuration has no upstream connections of its own, which belong to downstream connections,
+// so its callouts and HTTP streams cannot start, and it has no streams to drive.
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_http_callout(
+  _config_envoy_ptr: *mut c_void,
+  _callout_id_out: *mut u64,
+  _cluster_name: ModuleBuffer,
+  _headers: *mut abi::envoy_dynamic_module_type_module_http_header,
+  _headers_size: usize,
+  _body: ModuleBuffer,
+  _timeout_milliseconds: u64,
+) -> u32 {
+  CANNOT_CREATE_REQUEST
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_start_http_stream(
+  _config_envoy_ptr: *mut c_void,
+  _stream_id_out: *mut u64,
+  _cluster_name: ModuleBuffer,
+  _headers: *mut abi::envoy_dynamic_module_type_module_http_header,
+  _headers_size: usize,
+  _body: ModuleBuffer,
+  _end_stream: bool,
+  _timeout_milliseconds: u64,
+) -> u32 {
+  CANNOT_CREATE_REQUEST
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_reset_http_stream(
+  _config_envoy_ptr: *mut c_void,
+  _stream_id: u64,
+) {
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_stream_send_data(
+  _config_envoy_ptr: *mut c_void,
+  _stream_id: u64,
+  _data: ModuleBuffer,
+  _end_stream: bool,
+) -> bool {
+  false
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_stream_send_trailers(
+  _config_envoy_ptr: *mut c_void,
+  _stream_id: u64,
+  _trailers: *mut abi::envoy_dynamic_module_type_module_http_header,
+  _trailers_size: usize,
+) -> bool {
+  false
+}
+
+/// A module's handle on its configuration's events.
+struct ConfigScheduler {
+  events: Option<Arc<ConfigEvents>>,
+  target: Arc<config_env::Target>,
+}
+
+/// # Safety
+/// Called by a module with a configuration's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_scheduler_new(
+  config_envoy_ptr: *mut c_void,
+) -> *mut c_void {
+  // SAFETY: the pointer is the `ConfigSlot` that the configuration gave the module.
+  let Some(slot) = (config_envoy_ptr as *const ConfigSlot).as_ref() else {
+    return std::ptr::null_mut();
+  };
+  Box::into_raw(Box::new(ConfigScheduler {
+    events: slot.events.clone(),
+    target: slot.target.clone(),
+  })) as *mut c_void
+}
+
+/// # Safety
+/// Called by a module with a scheduler from `scheduler_new`, which it does not use again.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_scheduler_delete(
+  scheduler: *mut c_void,
+) {
+  if !scheduler.is_null() {
+    drop(Box::from_raw(scheduler as *mut ConfigScheduler));
+  }
+}
+
+/// Runs the configuration's `config_scheduled` hook with `event_id` on the main thread, if the
+/// configuration still exists then.
+///
+/// # Safety
+/// Called by a module, on any thread, with a scheduler from `scheduler_new`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_scheduler_commit(
+  scheduler: *mut c_void,
+  event_id: u64,
+) {
+  if let Some(s) = (scheduler as *const ConfigScheduler).as_ref() {
+    if let Some(events) = &s.events {
+      events.commit(s.target.clone(), event_id);
+    }
+  }
+}
+
+/// The load shed point `name` of the overload manager, which modules can get only while Envoy
+/// creates the configuration.
+///
+/// # Safety
+/// Called by a module with a configuration's Envoy pointer and a valid buffer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_get_load_shed_point(
+  config_envoy_ptr: *mut c_void,
+  name: ModuleBuffer,
+) -> *mut c_void {
+  // SAFETY: the pointer is the `ConfigSlot` that the configuration gave the module.
+  let Some(slot) = (config_envoy_ptr as *const ConfigSlot).as_ref() else {
+    return std::ptr::null_mut();
+  };
+  let Some(point) = config_env::load_shed_point(&text(name)) else {
+    return std::ptr::null_mut();
+  };
+  let point = Box::new(point);
+  let ptr = &*point as *const LoadShedPoint as *mut c_void;
+  slot
+    .load_shed_points
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .push(point);
+  ptr
+}
+
+/// # Safety
+/// Called by a module, on any thread, with null or a load shed point from `get_load_shed_point`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_load_shed_point_should_shed_load(
+  load_shed_point: *mut c_void,
+) -> bool {
+  (load_shed_point as *const LoadShedPoint)
+    .as_ref()
+    .is_some_and(|p| p.should_shed_load())
+}
+
+const SOCKET_UPSTREAM: u32 = 0;
+
+fn socket_state(state: u32) -> Option<abi::envoy_dynamic_module_type_socket_option_state> {
+  use abi::envoy_dynamic_module_type_socket_option_state::*;
+  [Prebind, Bound, Listening].get(state as usize).copied()
+}
+
+/// Sets a socket option, which applies to the connection's upstream connections from now on. HCM
+/// v2 cannot set options of the downstream socket.
+///
+/// # Safety
+/// `filter_envoy_ptr` is a filter's Envoy pointer.
+unsafe fn set_socket_option(
+  filter_envoy_ptr: *mut c_void,
+  level: i64,
+  name: i64,
+  state: u32,
+  direction: u32,
+  value: SocketValue,
+) -> bool {
+  // SAFETY: the pointer is the `FilterSlot` that the filter gave the module.
+  let Some(slot) = (filter_envoy_ptr as *const FilterSlot).as_ref() else {
+    return false;
+  };
+  let int = |v: i64| i32::try_from(v).is_ok();
+  let value_fits = match value {
+    SocketValue::Int(v) => int(v),
+    SocketValue::Bytes(_) => true,
+  };
+  let Some(socket_state) = socket_state(state) else {
+    return false;
+  };
+  if !int(level) || !int(name) || !value_fits || direction != SOCKET_UPSTREAM {
+    return false;
+  }
+  let added = crate::downstream::with_connection(|c| {
+    c.add_upstream_socket_option(level, name, socket_state, &value)
+  });
+  if added.is_none() {
+    return false;
+  }
+  slot.socket_options.borrow_mut().push(SocketOption {
+    level,
+    name,
+    state,
+    direction,
+    value,
+  });
+  true
+}
+
+/// Runs `f` on the newest value set for the socket option.
+///
+/// # Safety
+/// `filter_envoy_ptr` is a filter's Envoy pointer.
+unsafe fn with_socket_option<R>(
+  filter_envoy_ptr: *mut c_void,
+  (level, name, state, direction): (i64, i64, u32, u32),
+  f: impl Fn(&SocketValue) -> Option<R>,
+) -> Option<R> {
+  // SAFETY: the pointer is the `FilterSlot` that the filter gave the module.
+  let slot = (filter_envoy_ptr as *const FilterSlot).as_ref()?;
+  let options = slot.socket_options.borrow();
+  options
+    .iter()
+    .rev()
+    .filter(|o| o.level == level && o.name == name && o.state == state && o.direction == direction)
+    .find_map(|o| f(&o.value))
+}
+
+/// # Safety
+/// Called by a module with a filter's Envoy pointer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_socket_option_int(
+  filter_envoy_ptr: *mut c_void,
+  level: i64,
+  name: i64,
+  state: u32,
+  direction: u32,
+  value: i64,
+) -> bool {
+  set_socket_option(
+    filter_envoy_ptr,
+    level,
+    name,
+    state,
+    direction,
+    SocketValue::Int(value),
+  )
+}
+
+/// # Safety
+/// Called by a module with a filter's Envoy pointer and a valid buffer.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_socket_option_bytes(
+  filter_envoy_ptr: *mut c_void,
+  level: i64,
+  name: i64,
+  state: u32,
+  direction: u32,
+  value: ModuleBuffer,
+) -> bool {
+  if value.ptr.is_null() {
+    return false;
+  }
+  set_socket_option(
+    filter_envoy_ptr,
+    level,
+    name,
+    state,
+    direction,
+    SocketValue::Bytes(bytes(value).to_vec()),
+  )
+}
+
+/// # Safety
+/// Called by a module with a filter's Envoy pointer and a writable `value_out`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_socket_option_int(
+  filter_envoy_ptr: *mut c_void,
+  level: i64,
+  name: i64,
+  state: u32,
+  direction: u32,
+  value_out: *mut i64,
+) -> bool {
+  let found = with_socket_option(
+    filter_envoy_ptr,
+    (level, name, state, direction),
+    |v| match v {
+      SocketValue::Int(v) => Some(*v),
+      SocketValue::Bytes(_) => None,
+    },
+  );
+  put(value_out, found)
+}
+
+/// The value is valid until the filter is destroyed.
+///
+/// # Safety
+/// Called by a module with a filter's Envoy pointer and a writable `value_out`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_socket_option_bytes(
+  filter_envoy_ptr: *mut c_void,
+  level: i64,
+  name: i64,
+  state: u32,
+  direction: u32,
+  value_out: *mut EnvoyBuffer,
+) -> bool {
+  let found = with_socket_option(
+    filter_envoy_ptr,
+    (level, name, state, direction),
+    |v| match v {
+      // The option's bytes stay where they are until the filter is destroyed.
+      SocketValue::Bytes(b) => Some(EnvoyBuffer {
+        ptr: b.as_ptr() as *const c_char,
+        length: b.len(),
+      }),
+      SocketValue::Int(_) => None,
+    },
+  );
+  put(value_out, found)
 }
 
 #[cfg(test)]
@@ -3095,16 +3795,14 @@ mod tests {
 
   #[test]
   fn metrics_are_defined_and_updated_through_the_abi() {
-    use crate::metrics::tests::FakeDefiner;
+    use crate::config_env::tests::FakeConfigEnv;
     use crate::metrics::{Kind, Update};
-    let config = ConfigSlot {
-      metrics: metrics::Definitions::new(),
-    };
+    let config = ConfigSlot::default();
     let config_ptr = &config as *const ConfigSlot as *mut c_void;
     let mut id = usize::MAX;
     let mut labels = [buf(b"l")];
-    let mut definer = FakeDefiner::default();
-    crate::metrics::scoped(&mut definer, || unsafe {
+    let mut definer = FakeConfigEnv::default();
+    crate::config_env::scoped(&mut definer, || unsafe {
       assert_eq!(
         envoy_dynamic_module_v2_callback_http_filter_config_define_counter(
           config_ptr,
@@ -3169,7 +3867,7 @@ mod tests {
     );
     let f = Fixture {
       slot: Box::new(FilterSlot {
-        metrics: Arc::new(config.metrics.freeze()),
+        metrics: config.metrics.freeze(),
         ..Default::default()
       }),
       cb: TestCallbacks::default(),
@@ -3237,7 +3935,7 @@ mod tests {
         (10, Update::Record(9)),
       ]
     );
-    crate::metrics::scoped(&mut FakeDefiner::default(), || unsafe {
+    crate::config_env::scoped(&mut FakeConfigEnv::default(), || unsafe {
       assert_eq!(
         envoy_dynamic_module_v2_callback_http_filter_config_define_counter(
           config_ptr,
@@ -4366,6 +5064,461 @@ mod tests {
           .fields
           .len(),
         1
+      );
+    }
+  }
+  #[test]
+  fn process_wide_callbacks_give_their_defaults_without_envoy() {
+    let mut out = NULL_BUFFER;
+    let mut ptr = std::ptr::null_mut();
+    unsafe {
+      assert!(envoy_dynamic_module_v2_callback_get_runtime_bool(
+        buf(b"k"),
+        true
+      ));
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_get_runtime_int(buf(b"k"), 7),
+        7
+      );
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_get_runtime_number(buf(b"k"), 0.5),
+        0.5
+      );
+      assert!(!envoy_dynamic_module_v2_callback_get_runtime_string(
+        buf(b"k"),
+        &mut out
+      ));
+      assert!(!envoy_dynamic_module_v2_callback_register_function(
+        buf(b"f"),
+        ptr
+      ));
+      assert!(!envoy_dynamic_module_v2_callback_get_function(
+        buf(b"f"),
+        &mut ptr
+      ));
+      assert!(!envoy_dynamic_module_v2_callback_register_shared_data(
+        buf(b"d"),
+        ptr
+      ));
+      assert!(!envoy_dynamic_module_v2_callback_get_shared_data(
+        buf(b"d"),
+        &mut ptr
+      ));
+    }
+    assert_eq!(envoy_dynamic_module_v2_callback_get_concurrency(), 1);
+    assert!(!envoy_dynamic_module_v2_callback_is_validation_mode());
+    assert_eq!(
+      envoy_dynamic_module_v2_callback_get_log_level(),
+      abi::envoy_dynamic_module_type_log_level::Off
+    );
+  }
+
+  #[test]
+  fn spans_secrets_and_requests_from_the_configuration_act_as_unavailable() {
+    let f = Fixture::new();
+    let obj = f.obj();
+    let config = ConfigSlot::default();
+    let config_ptr = &config as *const ConfigSlot as *mut c_void;
+    let mut out = NULL_BUFFER;
+    let mut id = u64::MAX;
+    let null = std::ptr::null_mut();
+    let span = envoy_dynamic_module_v2_callback_http_get_active_span(obj);
+    assert!(span.is_null());
+    envoy_dynamic_module_v2_callback_http_span_set_tag(span, buf(b"k"), buf(b"v"));
+    envoy_dynamic_module_v2_callback_http_span_set_tag_batch(span, std::ptr::null(), 0);
+    envoy_dynamic_module_v2_callback_http_span_set_operation(span, buf(b"op"));
+    envoy_dynamic_module_v2_callback_http_span_log(obj, span, buf(b"e"));
+    envoy_dynamic_module_v2_callback_http_span_set_sampled(span, true);
+    envoy_dynamic_module_v2_callback_http_span_disable_local_decision(span);
+    envoy_dynamic_module_v2_callback_http_span_set_baggage(span, buf(b"k"), buf(b"v"));
+    assert!(!envoy_dynamic_module_v2_callback_http_span_get_baggage(
+      span,
+      buf(b"k"),
+      &mut out
+    ));
+    assert!(!envoy_dynamic_module_v2_callback_http_span_get_trace_id(
+      span, &mut out
+    ));
+    assert!(!envoy_dynamic_module_v2_callback_http_span_get_span_id(
+      span, &mut out
+    ));
+    assert!(!envoy_dynamic_module_v2_callback_http_span_is_sampled(span));
+    let child = envoy_dynamic_module_v2_callback_http_span_spawn_child(obj, span, buf(b"c"));
+    assert!(child.is_null());
+    envoy_dynamic_module_v2_callback_http_child_span_finish(child);
+    assert_eq!(
+      envoy_dynamic_module_v2_callback_http_filter_config_generic_secret_subscribe(
+        config_ptr,
+        buf(b"s"),
+        buf(b"{}"),
+      ),
+      0
+    );
+    assert!(
+      !envoy_dynamic_module_v2_callback_http_filter_config_get_generic_secret(
+        config_ptr, 1, &mut out
+      )
+    );
+    assert!(!envoy_dynamic_module_v2_callback_http_filter_get_generic_secret(obj, 1, &mut out));
+    assert_eq!(
+      envoy_dynamic_module_v2_callback_http_filter_config_http_callout(
+        config_ptr,
+        &mut id,
+        buf(b"c"),
+        null as *mut _,
+        0,
+        buf(b""),
+        1000,
+      ),
+      CANNOT_CREATE_REQUEST
+    );
+    assert_eq!(
+      envoy_dynamic_module_v2_callback_http_filter_config_start_http_stream(
+        config_ptr,
+        &mut id,
+        buf(b"c"),
+        null as *mut _,
+        0,
+        buf(b""),
+        true,
+        1000,
+      ),
+      CANNOT_CREATE_REQUEST
+    );
+    assert_eq!(id, u64::MAX);
+    envoy_dynamic_module_v2_callback_http_filter_config_reset_http_stream(config_ptr, 1);
+    assert!(
+      !envoy_dynamic_module_v2_callback_http_filter_config_stream_send_data(
+        config_ptr,
+        1,
+        buf(b"x"),
+        true
+      )
+    );
+    assert!(
+      !envoy_dynamic_module_v2_callback_http_filter_config_stream_send_trailers(
+        config_ptr,
+        1,
+        null as *mut _,
+        0
+      )
+    );
+  }
+
+  #[test]
+  fn configuration_metrics_are_updated_while_created_and_then_on_the_connection() {
+    use crate::config_env::tests::FakeConfigEnv;
+    use crate::metrics::Update;
+    let config = ConfigSlot::default();
+    let config_ptr = &config as *const ConfigSlot as *mut c_void;
+    let none = std::ptr::null_mut();
+    let (mut counter, mut gauge, mut histogram) = (0, 0, 0);
+    let mut env = FakeConfigEnv::default();
+    crate::config_env::scoped(&mut env, || unsafe {
+      envoy_dynamic_module_v2_callback_http_filter_config_define_counter(
+        config_ptr,
+        buf(b"c"),
+        none,
+        0,
+        &mut counter,
+      );
+      envoy_dynamic_module_v2_callback_http_filter_config_define_gauge(
+        config_ptr,
+        buf(b"g"),
+        none,
+        0,
+        &mut gauge,
+      );
+      envoy_dynamic_module_v2_callback_http_filter_config_define_histogram(
+        config_ptr,
+        buf(b"h"),
+        none,
+        0,
+        &mut histogram,
+      );
+      for (result, expected) in [
+        (
+          envoy_dynamic_module_v2_callback_http_filter_config_increment_counter(
+            config_ptr, counter, none, 0, 1,
+          ),
+          MetricsResult::Success,
+        ),
+        (
+          envoy_dynamic_module_v2_callback_http_filter_config_set_gauge(
+            config_ptr, gauge, none, 0, 5,
+          ),
+          MetricsResult::Success,
+        ),
+        (
+          envoy_dynamic_module_v2_callback_http_filter_config_increment_counter(
+            config_ptr,
+            gauge + 1,
+            none,
+            0,
+            1,
+          ),
+          MetricsResult::MetricNotFound,
+        ),
+        (
+          envoy_dynamic_module_v2_callback_http_filter_config_increment_counter(
+            config_ptr, counter, none, 1, 1,
+          ),
+          MetricsResult::MetricNotFound,
+        ),
+      ] {
+        assert_eq!(result, expected);
+      }
+    });
+    assert_eq!(
+      env.updated,
+      [(10, Update::Increment(1)), (10, Update::Set(5))]
+    );
+    config.metrics.freeze();
+    let update_all = || unsafe {
+      [
+        envoy_dynamic_module_v2_callback_http_filter_config_increment_counter(
+          config_ptr, counter, none, 0, 2,
+        ),
+        envoy_dynamic_module_v2_callback_http_filter_config_increment_gauge(
+          config_ptr, gauge, none, 0, 3,
+        ),
+        envoy_dynamic_module_v2_callback_http_filter_config_decrement_gauge(
+          config_ptr, gauge, none, 0, 1,
+        ),
+        envoy_dynamic_module_v2_callback_http_filter_config_set_gauge(
+          config_ptr, gauge, none, 0, 7,
+        ),
+        envoy_dynamic_module_v2_callback_http_filter_config_record_histogram_value(
+          config_ptr, histogram, none, 0, 9,
+        ),
+      ]
+    };
+    assert_eq!(update_all(), [MetricsResult::MetricNotFound; 5]);
+    let mut connection = crate::downstream::tests::FakeConnection::default();
+    crate::downstream::scoped(&mut connection, || {
+      assert_eq!(update_all(), [MetricsResult::Success; 5]);
+    });
+    assert_eq!(
+      connection.metrics,
+      [
+        (10, Update::Increment(2)),
+        (10, Update::Increase(3)),
+        (10, Update::Decrease(1)),
+        (10, Update::Set(7)),
+        (10, Update::Record(9)),
+      ]
+    );
+    assert_eq!(
+      unsafe {
+        envoy_dynamic_module_v2_callback_http_filter_config_increment_counter(
+          std::ptr::null_mut(),
+          0,
+          none,
+          0,
+          1,
+        )
+      },
+      MetricsResult::MetricNotFound
+    );
+  }
+
+  struct ScheduledEvents(std::sync::Mutex<Vec<u64>>);
+
+  impl config_env::ConfigScheduled for ScheduledEvents {
+    fn scheduled(&self, event_id: u64) {
+      self.0.lock().unwrap().push(event_id);
+    }
+  }
+
+  #[test]
+  fn configuration_schedulers_run_events_on_the_configuration() {
+    let events = Arc::new(ConfigEvents::new(|| {}));
+    let config = ConfigSlot {
+      events: Some(events.clone()),
+      ..Default::default()
+    };
+    let config_ptr = &config as *const ConfigSlot as *mut c_void;
+    unsafe {
+      let scheduler = envoy_dynamic_module_v2_callback_http_filter_config_scheduler_new(config_ptr);
+      assert!(!scheduler.is_null());
+      envoy_dynamic_module_v2_callback_http_filter_config_scheduler_commit(scheduler, 1);
+      let target = Arc::new(ScheduledEvents(Default::default()));
+      let weak: std::sync::Weak<ScheduledEvents> = Arc::downgrade(&target);
+      assert!(config.target.set(weak).is_ok());
+      envoy_dynamic_module_v2_callback_http_filter_config_scheduler_commit(scheduler, 2);
+      envoy_dynamic_module_v2_callback_http_filter_config_scheduler_delete(scheduler);
+      events.run();
+      assert_eq!(*target.0.lock().unwrap(), [1, 2]);
+
+      let without_events = ConfigSlot::default();
+      let scheduler = envoy_dynamic_module_v2_callback_http_filter_config_scheduler_new(
+        &without_events as *const ConfigSlot as *mut c_void,
+      );
+      envoy_dynamic_module_v2_callback_http_filter_config_scheduler_commit(scheduler, 3);
+      envoy_dynamic_module_v2_callback_http_filter_config_scheduler_delete(scheduler);
+      assert!(
+        envoy_dynamic_module_v2_callback_http_filter_config_scheduler_new(std::ptr::null_mut())
+          .is_null()
+      );
+      envoy_dynamic_module_v2_callback_http_filter_config_scheduler_commit(std::ptr::null_mut(), 4);
+      envoy_dynamic_module_v2_callback_http_filter_config_scheduler_delete(std::ptr::null_mut());
+      events.run();
+      assert_eq!(*target.0.lock().unwrap(), [1, 2]);
+    }
+  }
+
+  #[test]
+  fn load_shed_points_are_got_while_the_configuration_is_created() {
+    use crate::config_env::tests::FakeConfigEnv;
+    let config = ConfigSlot::default();
+    let config_ptr = &config as *const ConfigSlot as *mut c_void;
+    let get = |name: &[u8]| unsafe {
+      envoy_dynamic_module_v2_callback_http_filter_config_get_load_shed_point(config_ptr, buf(name))
+    };
+    let mut env = FakeConfigEnv {
+      load_shed_points: vec![("shed".to_string(), true), ("keep".to_string(), false)],
+      ..Default::default()
+    };
+    let (shed, keep, missing) =
+      crate::config_env::scoped(&mut env, || (get(b"shed"), get(b"keep"), get(b"missing")));
+    unsafe {
+      assert!(envoy_dynamic_module_v2_callback_load_shed_point_should_shed_load(shed));
+      assert!(!envoy_dynamic_module_v2_callback_load_shed_point_should_shed_load(keep));
+      assert!(missing.is_null());
+      assert!(!envoy_dynamic_module_v2_callback_load_shed_point_should_shed_load(missing));
+      assert!(get(b"shed").is_null());
+      assert!(
+        envoy_dynamic_module_v2_callback_http_filter_config_get_load_shed_point(
+          std::ptr::null_mut(),
+          buf(b"shed")
+        )
+        .is_null()
+      );
+    }
+  }
+
+  #[test]
+  fn socket_options_apply_upstream_and_are_read_back_newest_first() {
+    use abi::envoy_dynamic_module_type_socket_option_state as State;
+    const BOUND: u32 = 1;
+    const DOWNSTREAM: u32 = 1;
+    let f = Fixture::new();
+    let obj = f.obj();
+    let set_int = |level, name, state, direction, value| unsafe {
+      envoy_dynamic_module_v2_callback_http_set_socket_option_int(
+        obj, level, name, state, direction, value,
+      )
+    };
+    let get_int = |level, name, state, direction| unsafe {
+      let mut v = 0;
+      envoy_dynamic_module_v2_callback_http_get_socket_option_int(
+        obj, level, name, state, direction, &mut v,
+      )
+      .then_some(v)
+    };
+    let get_bytes = |level, name, state, direction| unsafe {
+      let mut v = NULL_BUFFER;
+      envoy_dynamic_module_v2_callback_http_get_socket_option_bytes(
+        obj, level, name, state, direction, &mut v,
+      )
+      .then(|| to_vec(v))
+    };
+    assert!(!set_int(1, 2, BOUND, SOCKET_UPSTREAM, 3));
+    let mut connection = crate::downstream::tests::FakeConnection::default();
+    crate::downstream::scoped(&mut connection, || unsafe {
+      assert!(set_int(1, 2, BOUND, SOCKET_UPSTREAM, 3));
+      assert!(set_int(1, 2, BOUND, SOCKET_UPSTREAM, 4));
+      assert!(
+        envoy_dynamic_module_v2_callback_http_set_socket_option_bytes(
+          obj,
+          1,
+          5,
+          0,
+          SOCKET_UPSTREAM,
+          buf(b"eth0"),
+        )
+      );
+      assert!(!set_int(1, 2, BOUND, DOWNSTREAM, 3));
+      assert!(!set_int(1, 2, 3, SOCKET_UPSTREAM, 3));
+      assert!(!set_int(
+        i64::from(i32::MAX) + 1,
+        2,
+        BOUND,
+        SOCKET_UPSTREAM,
+        3
+      ));
+      assert!(!set_int(
+        1,
+        i64::from(i32::MIN) - 1,
+        BOUND,
+        SOCKET_UPSTREAM,
+        3
+      ));
+      assert!(!set_int(
+        1,
+        2,
+        BOUND,
+        SOCKET_UPSTREAM,
+        i64::from(i32::MAX) + 1
+      ));
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_set_socket_option_bytes(
+          obj,
+          1,
+          5,
+          0,
+          SOCKET_UPSTREAM,
+          ModuleBuffer {
+            ptr: std::ptr::null(),
+            length: 0
+          },
+        )
+      );
+    });
+    assert_eq!(
+      connection.upstream_socket_options,
+      [
+        (1, 2, State::Bound, SocketValue::Int(3)),
+        (1, 2, State::Bound, SocketValue::Int(4)),
+        (1, 5, State::Prebind, SocketValue::Bytes(b"eth0".to_vec())),
+      ]
+    );
+    assert_eq!(get_int(1, 2, BOUND, SOCKET_UPSTREAM), Some(4));
+    assert_eq!(get_int(1, 2, 0, SOCKET_UPSTREAM), None);
+    assert_eq!(get_int(1, 2, BOUND, DOWNSTREAM), None);
+    assert_eq!(get_int(1, 5, 0, SOCKET_UPSTREAM), None);
+    assert_eq!(get_bytes(1, 5, 0, SOCKET_UPSTREAM), Some(b"eth0".to_vec()));
+    assert_eq!(get_bytes(1, 2, BOUND, SOCKET_UPSTREAM), None);
+    unsafe {
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_get_socket_option_int(
+          obj,
+          1,
+          2,
+          BOUND,
+          SOCKET_UPSTREAM,
+          std::ptr::null_mut()
+        )
+      );
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_get_socket_option_bytes(
+          obj,
+          1,
+          5,
+          0,
+          SOCKET_UPSTREAM,
+          std::ptr::null_mut()
+        )
+      );
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_set_socket_option_int(
+          std::ptr::null_mut(),
+          1,
+          2,
+          BOUND,
+          SOCKET_UPSTREAM,
+          3
+        )
       );
     }
   }

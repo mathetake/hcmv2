@@ -78,7 +78,10 @@ So far they cover headers, bodies, per-route configurations, buffer limits, dyna
 metadata, filter state, attributes, the stream's timing, custom flags, clearing the route cache, refreshing the route's cluster, the
 upstream override host, the upstream hosts tried, the downstream peer, the route's cluster hosts, the worker index, local replies,
 responses a filter streams itself, HTTP callouts and HTTP streams, metrics, stream resets, recreating the stream, go aways, draining the connection, continuing a stopped stream, the scheduler that
-runs a filter again from another thread, and logging. Routes configure, enable and disable filters by name with `typed_per_filter_config`.
+runs a filter again from another thread, the configuration's scheduler, load shed points, upstream socket options, and logging. Every
+callback of Envoy's HTTP filter ABI is defined; those for tracing, secrets and requests from the configuration act as they do
+when Envoy has none to give, and the process-wide ones, such as runtime and the function and shared data registries, go to
+Envoy's own. Routes configure, enable and disable filters by name with `typed_per_filter_config`.
 
 Modules are found the way Envoy finds dynamic modules: `lib<name>.so` in
 `ENVOY_DYNAMIC_MODULES_SEARCH_PATH`, then the dynamic linker's search path.

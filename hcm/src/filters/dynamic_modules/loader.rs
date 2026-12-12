@@ -139,6 +139,7 @@ type ProgramInitFn = unsafe extern "C" fn() -> *const c_char;
 pub type ConfigNewFn =
   unsafe extern "C" fn(ConfigEnvoyPtr, EnvoyBuffer, EnvoyBuffer) -> ConfigModulePtr;
 pub type ConfigDestroyFn = unsafe extern "C" fn(ConfigModulePtr);
+pub type ConfigScheduledFn = unsafe extern "C" fn(ConfigEnvoyPtr, ConfigModulePtr, u64);
 pub type FilterNewFn = unsafe extern "C" fn(ConfigModulePtr, FilterEnvoyPtr) -> FilterModulePtr;
 pub type StreamHookFn = unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, bool) -> u32;
 pub type TrailersHookFn = unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr) -> u32;
@@ -202,6 +203,7 @@ impl RouteConfigHooks {
 pub struct HttpFilterHooks {
   pub config_new: ConfigNewFn,
   pub config_destroy: ConfigDestroyFn,
+  pub config_scheduled: Option<ConfigScheduledFn>,
   pub filter_new: FilterNewFn,
   pub request_headers: StreamHookFn,
   pub request_body: StreamHookFn,
@@ -245,6 +247,7 @@ impl HttpFilterHooks {
     Ok(Self {
       config_new: required!("http_filter_config_new", ConfigNewFn),
       config_destroy: required!("http_filter_config_destroy", ConfigDestroyFn),
+      config_scheduled: optional!("http_filter_config_scheduled", ConfigScheduledFn),
       filter_new: required!("http_filter_new", FilterNewFn),
       request_headers: required!("http_filter_request_headers", StreamHookFn),
       request_body: required!("http_filter_request_body", StreamHookFn),
@@ -281,11 +284,13 @@ mod tests {
     assert!(all.http_stream_headers.is_some() && all.http_stream_data.is_some());
     assert!(all.http_stream_trailers.is_some() && all.http_stream_complete.is_some());
     assert!(all.http_stream_reset.is_some());
+    assert!(all.config_scheduled.is_some());
 
     let without_optional = HttpFilterHooks::resolve_with(|name| {
       (!name.contains("local_reply")
         && !name.contains("http_callout")
-        && !name.contains("http_stream"))
+        && !name.contains("http_stream")
+        && !name.contains("config_scheduled"))
       .then_some(p)
     })
     .unwrap();
@@ -296,6 +301,7 @@ mod tests {
     assert!(without_optional.http_stream_trailers.is_none());
     assert!(without_optional.http_stream_complete.is_none());
     assert!(without_optional.http_stream_reset.is_none());
+    assert!(without_optional.config_scheduled.is_none());
   }
 
   #[test]

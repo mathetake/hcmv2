@@ -804,6 +804,20 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     (
+      "metrics_of_the_configuration",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-config-stats: 2\r\nx-config-events: 1\r\nx-span: 1\r\n",
+      )],
+    ),
+    (
+      "upstream_socket_option",
+      vec![
+        req("/", "Host: example.com\r\nx-socket-option: 1\r\n"),
+        req("/", "Host: example.com\r\n"),
+      ],
+    ),
+    (
       "reset_in_the_request",
       vec![req("/", &format!("{host}x-control: request:reset\r\n"))],
     ),

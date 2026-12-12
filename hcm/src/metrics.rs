@@ -1,10 +1,9 @@
 //! Filters' metrics, which are the metrics of the network filter that runs HCM v2: Envoy defines
 //! them while it creates the network filter's configuration, and updates them on the connection.
 
+use crate::config_env;
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_metrics_result as Result;
-use std::cell::Cell;
-use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -32,44 +31,6 @@ impl Update {
   }
 }
 
-/// Defines the network filter's metrics, which Envoy allows only while it creates the network
-/// filter's configuration.
-pub trait Definer {
-  fn define(&mut self, kind: Kind, name: &str) -> std::result::Result<usize, Result>;
-}
-
-thread_local! {
-  static DEFINER: Cell<Option<NonNull<dyn Definer>>> = const { Cell::new(None) };
-}
-
-/// Runs `f`, which creates the configuration, where filters can define metrics with `definer`.
-pub fn scoped<R>(definer: &mut dyn Definer, f: impl FnOnce() -> R) -> R {
-  struct Restore(Option<NonNull<dyn Definer>>);
-  impl Drop for Restore {
-    fn drop(&mut self) {
-      DEFINER.with(|d| d.set(self.0));
-    }
-  }
-  // SAFETY: the pointer is only used while `definer` is borrowed, until `Restore` drops.
-  let ptr: NonNull<dyn Definer> = unsafe { std::mem::transmute(NonNull::from(definer)) };
-  let _restore = Restore(DEFINER.with(|d| d.replace(Some(ptr))));
-  f()
-}
-
-fn define(kind: Kind, name: &str) -> std::result::Result<usize, Result> {
-  let ptr = DEFINER.with(|d| d.take()).ok_or(Result::Frozen)?;
-  struct Restore(NonNull<dyn Definer>);
-  impl Drop for Restore {
-    fn drop(&mut self) {
-      DEFINER.with(|d| d.set(Some(self.0)));
-    }
-  }
-  let restore = Restore(ptr);
-  // SAFETY: `scoped` set the pointer while the definer is borrowed for it, and taking it out keeps
-  // a nested call from borrowing it again.
-  unsafe { &mut *restore.0.as_ptr() }.define(kind, name)
-}
-
 /// The network filter's IDs of one filter configuration's metrics, by the IDs it gave the filter.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Ids {
@@ -93,14 +54,27 @@ impl Ids {
   }
 }
 
-/// A filter configuration's metrics while the configuration is created; defining more fails once
-/// it is created, as in Envoy.
-#[derive(Default)]
-pub struct Definitions(Mutex<Option<Ids>>);
+/// A filter configuration's metrics: defining more fails once it is created, as in Envoy.
+pub struct Definitions(Mutex<State>);
+
+enum State {
+  Created(Ids),
+  Frozen(Arc<Ids>),
+}
+
+impl Default for Definitions {
+  fn default() -> Self {
+    Self(Mutex::new(State::Created(Ids::default())))
+  }
+}
 
 impl Definitions {
   pub fn new() -> Self {
-    Self(Mutex::new(Some(Ids::default())))
+    Self::default()
+  }
+
+  fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+    self.0.lock().unwrap_or_else(|e| e.into_inner())
   }
 
   /// Defines a metric without labels, and gives the filter's ID of it. Metrics with labels are not
@@ -111,12 +85,14 @@ impl Definitions {
     name: &str,
     labels: usize,
   ) -> std::result::Result<usize, Result> {
-    let mut ids = self.0.lock().unwrap_or_else(|e| e.into_inner());
-    let ids = ids.as_mut().ok_or(Result::Frozen)?;
+    let mut state = self.lock();
+    let State::Created(ids) = &mut *state else {
+      return Err(Result::Frozen);
+    };
     if labels > 0 {
       return Err(Result::InvalidLabels);
     }
-    let id = define(kind, name)?;
+    let id = config_env::define_metric(kind, name)?;
     let list = match kind {
       Kind::Counter => &mut ids.counters,
       Kind::Gauge => &mut ids.gauges,
@@ -127,9 +103,30 @@ impl Definitions {
   }
 
   /// The metrics defined, after which defining more fails.
-  pub fn freeze(&self) -> Ids {
-    let mut ids = self.0.lock().unwrap_or_else(|e| e.into_inner());
-    ids.take().unwrap_or_default()
+  pub fn freeze(&self) -> Arc<Ids> {
+    let mut state = self.lock();
+    let ids = match std::mem::replace(&mut *state, State::Frozen(Arc::default())) {
+      State::Created(ids) => Arc::new(ids),
+      State::Frozen(ids) => ids,
+    };
+    *state = State::Frozen(ids.clone());
+    ids
+  }
+
+  /// Updates the filter's metric `id` from the configuration: through the configuration while it is
+  /// created, and on the downstream connection after.
+  pub fn update(&self, id: usize, labels: usize, update: Update) -> Result {
+    let ids = match &*self.lock() {
+      State::Created(ids) => match ids.get(update.kind(), id).filter(|_| labels == 0) {
+        Some(id) => Ok(id),
+        None => return Result::MetricNotFound,
+      },
+      State::Frozen(ids) => Err(ids.clone()),
+    };
+    match ids {
+      Ok(id) => config_env::update_metric(id, update),
+      Err(ids) => self::update(&ids, id, labels, update),
+    }
   }
 }
 
@@ -144,23 +141,11 @@ pub fn update(ids: &Ids, id: usize, labels: usize, update: Update) -> Result {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
   use super::*;
+  use crate::config_env::scoped;
+  use crate::config_env::tests::FakeConfigEnv;
   use crate::downstream::tests::FakeConnection;
-
-  /// Defines metrics with IDs counting from 10 per kind, and records their names.
-  #[derive(Default)]
-  pub(crate) struct FakeDefiner {
-    pub defined: Vec<(Kind, String)>,
-  }
-
-  impl Definer for FakeDefiner {
-    fn define(&mut self, kind: Kind, name: &str) -> std::result::Result<usize, Result> {
-      let n = self.defined.iter().filter(|(k, _)| *k == kind).count();
-      self.defined.push((kind, name.to_string()));
-      Ok(10 + n)
-    }
-  }
 
   #[test]
   fn metrics_are_defined_only_while_the_configuration_is_created() {
@@ -169,7 +154,7 @@ pub(crate) mod tests {
       definitions.define(Kind::Counter, "a", 0),
       Err(Result::Frozen)
     );
-    let mut definer = FakeDefiner::default();
+    let mut definer = FakeConfigEnv::default();
     scoped(&mut definer, || {
       assert_eq!(definitions.define(Kind::Counter, "a", 0), Ok(0));
       assert_eq!(definitions.define(Kind::Gauge, "b", 0), Ok(0));
@@ -204,7 +189,7 @@ pub(crate) mod tests {
   #[test]
   fn metrics_are_updated_on_the_connection() {
     let definitions = Definitions::new();
-    scoped(&mut FakeDefiner::default(), || {
+    scoped(&mut FakeConfigEnv::default(), || {
       definitions.define(Kind::Counter, "a", 0).unwrap();
       definitions.define(Kind::Gauge, "b", 0).unwrap();
     });

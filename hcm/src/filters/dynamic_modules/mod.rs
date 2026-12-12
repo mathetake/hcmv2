@@ -10,6 +10,8 @@ pub mod callbacks;
 pub mod loader;
 mod timing;
 
+use crate::config_env::{self, ConfigEvents, ConfigScheduled};
+use crate::downstream::SocketValue;
 use crate::filter::{
   DataStatus,
   FilterCallbacks,
@@ -34,7 +36,7 @@ use prost::Message;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 pub const TYPE_URL: &str =
   "type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter";
@@ -202,6 +204,17 @@ pub struct FilterSlot {
   scratch: RefCell<Vec<Vec<u8>>>,
   /// The metrics of the filter's configuration.
   pub metrics: Arc<metrics::Ids>,
+  /// The socket options the module set, newest last.
+  pub socket_options: RefCell<Vec<SocketOption>>,
+}
+
+/// A socket option a module set, with the ABI's level, name, state and direction.
+pub struct SocketOption {
+  pub level: i64,
+  pub name: i64,
+  pub state: u32,
+  pub direction: u32,
+  pub value: SocketValue,
 }
 
 impl FilterSlot {
@@ -245,7 +258,15 @@ impl FilterSlot {
 #[derive(Default)]
 pub struct ConfigSlot {
   pub metrics: metrics::Definitions,
+  /// Where the configuration's schedulers send events, if Envoy runs them.
+  pub events: Option<Arc<ConfigEvents>>,
+  /// The configuration, once created, that its events go to.
+  pub target: Arc<config_env::Target>,
+  /// The load shed points the module got, which live as long as the configuration.
+  pub load_shed_points: Mutex<Vec<Box<LoadShedPoint>>>,
 }
+
+pub type LoadShedPoint = Box<dyn envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint>;
 
 /// One configured module filter, shared by all workers.
 struct ModuleConfig {
@@ -260,6 +281,20 @@ struct ModuleConfig {
 // The in-module config is shared across workers, as in Envoy's HTTP filter; the slot is immutable.
 unsafe impl Send for ModuleConfig {}
 unsafe impl Sync for ModuleConfig {}
+
+impl ConfigScheduled for ModuleConfig {
+  fn scheduled(&self, event_id: u64) {
+    if let Some(hook) = self.hooks.config_scheduled {
+      unsafe {
+        hook(
+          self.config_slot.as_ptr() as *mut c_void,
+          self.in_module_config,
+          event_id,
+        )
+      };
+    }
+  }
+}
 
 impl Drop for ModuleConfig {
   fn drop(&mut self) {
@@ -279,7 +314,8 @@ impl Factory {
     let hooks = HttpFilterHooks::resolve(&module)
       .map_err(|e| format!("HTTP filter module '{module_name}': {e}"))?;
     let config_slot = Box::into_raw(Box::new(ConfigSlot {
-      metrics: metrics::Definitions::new(),
+      events: config_env::events(),
+      ..Default::default()
     }));
     let in_module_config = unsafe {
       (hooks.config_new)(
@@ -295,14 +331,17 @@ impl Factory {
         config.filter_name
       ));
     }
-    let metrics = Arc::new(unsafe { &*config_slot }.metrics.freeze());
-    Ok(Self(Arc::new(ModuleConfig {
+    let slot = unsafe { &*config_slot };
+    let config = Arc::new(ModuleConfig {
       hooks,
       config_slot: NonNull::new(config_slot).unwrap(),
-      metrics,
+      metrics: slot.metrics.freeze(),
       in_module_config,
       module,
-    })))
+    });
+    let target: Weak<ModuleConfig> = Arc::downgrade(&config);
+    let _ = slot.target.set(target);
+    Ok(Self(config))
   }
 }
 
@@ -833,6 +872,15 @@ mod tests {
   thread_local! {
     static CALLOUTS_DONE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static STREAM_EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static CONFIG_EVENTS: RefCell<Vec<(*mut c_void, u64)>> = const { RefCell::new(Vec::new()) };
+  }
+
+  unsafe extern "C" fn record_config_scheduled(
+    config_envoy_ptr: *mut c_void,
+    _config: abi::envoy_dynamic_module_type_http_filter_config_module_ptr,
+    event_id: u64,
+  ) {
+    CONFIG_EVENTS.with(|e| e.borrow_mut().push((config_envoy_ptr, event_id)));
   }
 
   unsafe fn seen_headers(
@@ -987,15 +1035,15 @@ mod tests {
       "envoy_dynamic_module_v2_on_http_filter_http_stream_reset" => {
         with_hook.then_some(record_stream_reset as *mut c_void)
       },
+      "envoy_dynamic_module_v2_on_http_filter_config_scheduled" => {
+        with_hook.then_some(record_config_scheduled as *mut c_void)
+      },
       _ => Some(dummy),
     })
     .unwrap();
     let config = Arc::new(ModuleConfig {
       hooks,
-      config_slot: NonNull::new(Box::into_raw(Box::new(ConfigSlot {
-        metrics: metrics::Definitions::new(),
-      })))
-      .unwrap(),
+      config_slot: NonNull::new(Box::into_raw(Box::default())).unwrap(),
       metrics: Default::default(),
       in_module_config: std::ptr::null(),
       module: LoadedModule::this_process(),
@@ -1006,6 +1054,17 @@ mod tests {
       // Not null, so that the filter's hooks run; the module never sees it but as an argument.
       module_filter: std::ptr::NonNull::<u8>::dangling().as_ptr() as *const c_void,
     }
+  }
+
+  #[test]
+  fn scheduled_events_run_the_configuration_hook_if_the_module_has_it() {
+    CONFIG_EVENTS.with(|e| e.borrow_mut().clear());
+    let with = module_filter(true);
+    with.config.scheduled(7);
+    let slot = with.config.config_slot.as_ptr() as *mut c_void;
+    assert_eq!(CONFIG_EVENTS.with(|e| e.borrow().clone()), [(slot, 7)]);
+    module_filter(false).config.scheduled(8);
+    assert_eq!(CONFIG_EVENTS.with(|e| e.borrow().len()), 1);
   }
 
   #[test]

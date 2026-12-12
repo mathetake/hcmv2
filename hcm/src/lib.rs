@@ -6,6 +6,7 @@ pub mod access_log;
 pub mod any;
 pub mod codec;
 pub mod config;
+pub mod config_env;
 pub mod connection;
 pub mod data_source;
 pub mod downstream;
@@ -58,7 +59,12 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
   _name: &str,
   config: &[u8],
 ) -> Option<Box<dyn NetworkFilterConfig<ENF>>> {
-  match metrics::scoped(&mut NetworkMetrics(envoy_config), || HcmConfig::new(config)) {
+  let scheduler = envoy_config.new_config_scheduler();
+  let mut env = NetworkConfig {
+    config: envoy_config,
+    events: Arc::new(config_env::ConfigEvents::new(move || scheduler.commit(0))),
+  };
+  match config_env::scoped(&mut env, || HcmConfig::new(config)) {
     Ok(c) => Some(Box::new(c)),
     Err(e) => {
       envoy_log_error!("{}", e);
@@ -70,6 +76,8 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
 struct HcmConfig {
   shared: Arc<Shared>,
   delayed_close_timeout: Duration,
+  /// The events that filters' configurations schedule on the main thread.
+  events: Option<Arc<config_env::ConfigEvents>>,
 }
 
 impl HcmConfig {
@@ -139,6 +147,7 @@ impl HcmConfig {
         env: Box::new(SystemEnvironment),
       }),
       delayed_close_timeout: config.delayed_close_timeout,
+      events: config_env::events(),
     })
   }
 }
@@ -152,6 +161,12 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       waker: None,
       timers: Vec::new(),
     })
+  }
+
+  fn on_config_scheduled(&self, _event_id: u64) {
+    if let Some(events) = &self.events {
+      events.run();
+    }
   }
 }
 
@@ -522,6 +537,19 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     self.0.get_worker_index()
   }
 
+  fn add_upstream_socket_option(
+    &mut self,
+    level: i64,
+    name: i64,
+    state: abi::envoy_dynamic_module_type_socket_option_state,
+    value: &downstream::SocketValue,
+  ) {
+    match value {
+      downstream::SocketValue::Int(v) => self.0.set_socket_option_int(level, name, state, *v),
+      downstream::SocketValue::Bytes(v) => self.0.set_socket_option_bytes(level, name, state, v),
+    }
+  }
+
   fn update_metric(
     &mut self,
     id: usize,
@@ -541,20 +569,49 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
   }
 }
 
-/// Defines filters' metrics as the network filter's.
-struct NetworkMetrics<'a, EC>(&'a mut EC);
+/// The network filter's configuration while Envoy creates it.
+struct NetworkConfig<'a, EC> {
+  config: &'a mut EC,
+  events: Arc<config_env::ConfigEvents>,
+}
 
-impl<EC: EnvoyNetworkFilterConfig> metrics::Definer for NetworkMetrics<'_, EC> {
-  fn define(
+impl<EC: EnvoyNetworkFilterConfig> config_env::ConfigEnv for NetworkConfig<'_, EC> {
+  fn define_metric(
     &mut self,
     kind: metrics::Kind,
     name: &str,
   ) -> Result<usize, abi::envoy_dynamic_module_type_metrics_result> {
     Ok(match kind {
-      metrics::Kind::Counter => self.0.define_counter(name)?.0,
-      metrics::Kind::Gauge => self.0.define_gauge(name)?.0,
-      metrics::Kind::Histogram => self.0.define_histogram(name)?.0,
+      metrics::Kind::Counter => self.config.define_counter(name)?.0,
+      metrics::Kind::Gauge => self.config.define_gauge(name)?.0,
+      metrics::Kind::Histogram => self.config.define_histogram(name)?.0,
     })
+  }
+
+  fn update_metric(
+    &mut self,
+    id: usize,
+    update: metrics::Update,
+  ) -> abi::envoy_dynamic_module_type_metrics_result {
+    use metrics::Update;
+    let result = match update {
+      Update::Increment(v) => self.config.increment_counter(EnvoyCounterId(id), v),
+      Update::Increase(v) => self.config.increase_gauge(EnvoyGaugeId(id), v),
+      Update::Decrease(v) => self.config.decrease_gauge(EnvoyGaugeId(id), v),
+      Update::Set(v) => self.config.set_gauge(EnvoyGaugeId(id), v),
+      Update::Record(v) => self.config.record_histogram_value(EnvoyHistogramId(id), v),
+    };
+    result
+      .err()
+      .unwrap_or(abi::envoy_dynamic_module_type_metrics_result::Success)
+  }
+
+  fn load_shed_point(&mut self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>> {
+    self.config.get_load_shed_point(name)
+  }
+
+  fn events(&self) -> Option<Arc<config_env::ConfigEvents>> {
+    Some(self.events.clone())
   }
 }
 
