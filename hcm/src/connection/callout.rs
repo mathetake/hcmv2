@@ -1,6 +1,7 @@
-//! Filters' HTTP callouts, as the cluster's async client sends them through its router: each goes
-//! on its own upstream connection, and the response, or the router's local reply, goes back to the
-//! filter that sent it unless its stream ended first.
+//! Filters' HTTP callouts and HTTP streams, as the cluster's async client sends them through its
+//! router: each goes on its own upstream connection, and the response, or the router's local
+//! reply, goes back to the filter that sent it unless its stream ended first, a callout's whole and
+//! a stream's as it comes.
 
 use super::{
   encode_upstream_headers,
@@ -15,10 +16,10 @@ use super::{
 };
 use crate::codec::http1::{ClientEvent, Http1Client};
 use crate::codec::{CodecError, StreamId};
-use crate::filter::HttpCalloutResult;
+use crate::filter::{FilterCallbacks, HttpCalloutResult, HttpFilter};
 use crate::filter_chain::local_reply_headers;
 use crate::headers::HeaderMap;
-use crate::stream::LocalReplyRequest;
+use crate::stream::{CalloutRequest, HttpStreamOp, LocalReplyRequest};
 
 /// `AsyncClientImpl::kBufferLimitForResponse`: a longer response body fails the callout.
 const RESPONSE_BUFFER_LIMIT: usize = 32 * 1024 * 1024;
@@ -29,12 +30,23 @@ pub(super) struct Callout {
   filter: usize,
   callout_id: u64,
   client: Http1Client,
-  /// The request bytes, until the connection is ready.
+  /// The request head, until the connection is ready.
   pending: Option<Vec<u8>>,
-  /// When the request went, from which the router measures the upstream service time.
-  sent_ms: u64,
+  /// The request body, whether the request is over and its trailers, until the connection is
+  /// ready: the router holds them and then sends them at once.
+  held_body: Vec<u8>,
+  held_end: bool,
+  held_trailers: Option<HeaderMap>,
+  /// When the whole request went, from which the router measures the upstream service time.
+  sent_ms: Option<u64>,
+  /// The route timeout, which starts once the whole request went; 0 for none.
+  timeout_ms: u64,
   is_head: bool,
   is_grpc: bool,
+  /// An HTTP stream, whose response goes to its filter as it comes.
+  streaming: bool,
+  started: bool,
+  /// A callout's response headers and body, until the response is complete.
   response: Option<HeaderMap>,
   body: Vec<u8>,
   /// The connection could not be had, or closed.
@@ -42,65 +54,170 @@ pub(super) struct Callout {
 }
 
 impl Connection {
-  /// Sends the callouts the stream's filters sent, as `AsyncClient::send` does: the router's
-  /// timeout starts at once, since the whole request is in.
+  /// Sends the callouts and starts the HTTP streams the stream's filters asked for, then does what
+  /// they asked of their streams, as `AsyncClient::send` and `AsyncClient::start` do.
   pub(super) fn start_callouts(&mut self) {
-    let Some(stream) = self.stream.as_mut() else {
+    loop {
+      let Some(s) = self.stream.as_mut() else {
+        return;
+      };
+      let state = s.chain.state_mut();
+      let requests = std::mem::take(&mut state.callouts);
+      let ops = std::mem::take(&mut state.http_stream_ops);
+      if requests.is_empty() && ops.is_empty() {
+        return;
+      }
+      let stream = s.id;
+      for request in requests {
+        self.start_callout(stream, request);
+      }
+      for op in ops {
+        if !self.stream.as_ref().is_some_and(|s| s.id == stream) {
+          return;
+        }
+        self.http_stream_op(stream, op);
+      }
+    }
+  }
+
+  fn start_callout(&mut self, stream: StreamId, request: CalloutRequest) {
+    let mut headers = request.headers;
+    // `AsyncStreamImpl::sendHeaders`, then the router, which the async client's configuration lets
+    // add its headers.
+    headers.set_in_place(b"x-envoy-internal", b"true");
+    if let Some(local) = self.downstream.local {
+      headers.append_value(b"x-forwarded-for", local.ip().to_string().as_bytes(), b",");
+    }
+    if request.timeout_ms > 0 {
+      headers.set_in_place(
+        b"x-envoy-expected-rq-timeout-ms",
+        request.timeout_ms.to_string().as_bytes(),
+      );
+    }
+    let end_stream = request.stream.unwrap_or(true);
+    let mut client = Http1Client::default();
+    let mut bytes = Vec::new();
+    let headers_only = end_stream && request.body.is_empty();
+    encode_upstream_headers(
+      &mut client,
+      &*self.shared.env,
+      &headers,
+      headers_only,
+      &mut bytes,
+    );
+    self.next_upstream_id += 1;
+    let id = self.next_upstream_id;
+    self.actions.push(Action::UpstreamConnect {
+      id,
+      cluster: request.cluster,
+      options: ConnectOptions::default(),
+    });
+    self.callouts.push(Callout {
+      id,
+      stream,
+      filter: request.filter,
+      callout_id: request.callout_id,
+      client,
+      pending: Some(bytes),
+      held_end: end_stream && !headers_only,
+      held_body: request.body,
+      held_trailers: None,
+      sent_ms: None,
+      timeout_ms: request.timeout_ms,
+      is_head: headers.get(b":method") == Some(b"HEAD"),
+      is_grpc: crate::router::is_grpc_request(&headers),
+      streaming: request.stream.is_some(),
+      started: false,
+      response: None,
+      body: Vec::new(),
+      gone: false,
+    });
+    if end_stream {
+      self.callout_request_done(id);
+    }
+  }
+
+  /// The whole request went, which starts the router's timeout.
+  fn callout_request_done(&mut self, id: UpstreamId) {
+    let now = self.shared.env.now_millis();
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
       return;
     };
-    let requests = std::mem::take(&mut stream.chain.state_mut().callouts);
-    let stream = stream.id;
-    for request in requests {
-      let mut headers = request.headers;
-      // `AsyncStreamImpl::sendHeaders`, then the router, which the async client's configuration
-      // lets add its headers.
-      headers.set_in_place(b"x-envoy-internal", b"true");
-      if let Some(local) = self.downstream.local {
-        headers.append_value(b"x-forwarded-for", local.ip().to_string().as_bytes(), b",");
-      }
-      if request.timeout_ms > 0 {
-        headers.set_in_place(
-          b"x-envoy-expected-rq-timeout-ms",
-          request.timeout_ms.to_string().as_bytes(),
-        );
-      }
-      let mut client = Http1Client::default();
+    c.sent_ms = Some(now);
+    let timeout_ms = c.timeout_ms;
+    if timeout_ms > 0 {
+      self.arm(Timer::Callout(id), timeout_ms);
+    }
+  }
+
+  fn http_stream_op(&mut self, stream: StreamId, op: HttpStreamOp) {
+    match op {
+      HttpStreamOp::Data {
+        filter,
+        stream_id,
+        data,
+        end_stream,
+      } => self.http_stream_write(stream, filter, stream_id, &data, end_stream, None),
+      HttpStreamOp::Trailers {
+        filter,
+        stream_id,
+        trailers,
+      } => self.http_stream_write(stream, filter, stream_id, &[], true, Some(trailers)),
+      HttpStreamOp::Reset { filter, stream_id } => {
+        if let Some(id) = self
+          .callouts
+          .iter()
+          .find(|c| c.stream == stream && c.filter == filter && c.callout_id == stream_id)
+          .map(|c| c.id)
+        {
+          self.end_callout(id, false);
+        }
+        self.filter_event(stream, filter, |f, cb| {
+          f.on_http_stream_reset(cb, stream_id)
+        });
+      },
+    }
+  }
+
+  /// Sends more of an HTTP stream's request, which the async stream drops once the request is
+  /// over.
+  fn http_stream_write(
+    &mut self,
+    stream: StreamId,
+    filter: usize,
+    stream_id: u64,
+    data: &[u8],
+    end_stream: bool,
+    trailers: Option<HeaderMap>,
+  ) {
+    let Some(c) = self
+      .callouts
+      .iter_mut()
+      .find(|c| c.stream == stream && c.filter == filter && c.callout_id == stream_id)
+    else {
+      return;
+    };
+    if c.sent_ms.is_some() {
+      return;
+    }
+    let id = c.id;
+    let end = end_stream || trailers.is_some();
+    if c.pending.is_some() {
+      c.held_body.extend_from_slice(data);
+      c.held_end |= end;
+      c.held_trailers = trailers;
+    } else {
       let mut bytes = Vec::new();
-      let headers_only = request.body.is_empty();
-      encode_upstream_headers(
-        &mut client,
-        &*self.shared.env,
-        &headers,
-        headers_only,
-        &mut bytes,
-      );
-      if !headers_only {
-        client.encode_request_data(&request.body, true, &mut bytes);
+      match trailers {
+        Some(t) => c.client.encode_request_trailers(&t, &mut bytes),
+        None => c.client.encode_request_data(data, end_stream, &mut bytes),
       }
-      self.next_upstream_id += 1;
-      let id = self.next_upstream_id;
-      self.actions.push(Action::UpstreamConnect {
-        id,
-        cluster: request.cluster,
-        options: ConnectOptions::default(),
-      });
-      if request.timeout_ms > 0 {
-        self.arm(Timer::Callout(id), request.timeout_ms);
+      if !bytes.is_empty() && !c.gone {
+        self.actions.push(Action::Upstream { id, bytes });
       }
-      self.callouts.push(Callout {
-        id,
-        stream,
-        filter: request.filter,
-        callout_id: request.callout_id,
-        client,
-        pending: Some(bytes),
-        sent_ms: self.shared.env.now_millis(),
-        is_head: headers.get(b":method") == Some(b"HEAD"),
-        is_grpc: crate::router::is_grpc_request(&headers),
-        response: None,
-        body: Vec::new(),
-        gone: false,
-      });
+    }
+    if end {
+      self.callout_request_done(id);
     }
   }
 
@@ -121,12 +238,25 @@ impl Connection {
     self.callouts.iter().any(|c| c.id == id)
   }
 
+  /// Sends the request head and what the router held, the body in one piece.
   pub(super) fn on_callout_ready(&mut self, id: UpstreamId) {
-    if let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
-      let bytes = c.pending.take().unwrap_or_default();
-      if !bytes.is_empty() {
-        self.actions.push(Action::Upstream { id, bytes });
-      }
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return;
+    };
+    let Some(mut bytes) = c.pending.take() else {
+      return;
+    };
+    let body = std::mem::take(&mut c.held_body);
+    let trailers = c.held_trailers.take();
+    let data_ends = c.held_end && trailers.is_none();
+    if !body.is_empty() || data_ends {
+      c.client.encode_request_data(&body, data_ends, &mut bytes);
+    }
+    if let Some(t) = trailers {
+      c.client.encode_request_trailers(&t, &mut bytes);
+    }
+    if !bytes.is_empty() {
+      self.actions.push(Action::Upstream { id, bytes });
     }
   }
 
@@ -170,12 +300,8 @@ impl Connection {
 
   /// The router's route timeout: a 504 before the response starts, a reset after.
   pub(super) fn on_callout_timeout(&mut self, id: UpstreamId) {
-    if self
-      .callouts
-      .iter()
-      .any(|c| c.id == id && c.response.is_some())
-    {
-      self.finish_callout(id, false, HttpCalloutResult::Reset);
+    if self.callouts.iter().any(|c| c.id == id && c.started) {
+      self.reset_started_callout(id);
     } else {
       let reply = super::router_reply(
         504,
@@ -188,20 +314,29 @@ impl Connection {
 
   fn read_callout(&mut self, id: UpstreamId) {
     while let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
-      let Some(event) = c.client.poll() else {
+      let Some(mut event) = c.client.poll() else {
         return;
       };
-      match event {
-        ClientEvent::Informational(_) => {},
-        ClientEvent::Headers {
-          mut headers,
-          end_stream,
-        } => {
-          let elapsed = self.shared.env.now_millis().saturating_sub(c.sent_ms);
+      if let ClientEvent::Headers { headers, .. } = &mut event {
+        c.started = true;
+        if let Some(sent) = c.sent_ms {
+          let elapsed = self.shared.env.now_millis().saturating_sub(sent);
           headers.set_in_place(
             b"x-envoy-upstream-service-time",
             elapsed.to_string().as_bytes(),
           );
+        }
+      }
+      if c.streaming {
+        self.read_http_stream(id, event);
+        continue;
+      }
+      match event {
+        ClientEvent::Informational(_) => {},
+        ClientEvent::Headers {
+          headers,
+          end_stream,
+        } => {
           c.response = Some(headers);
           if end_stream {
             self.callout_done(id);
@@ -231,6 +366,76 @@ impl Connection {
     }
   }
 
+  /// Gives an HTTP stream's response event to its filter.
+  fn read_http_stream(&mut self, id: UpstreamId, event: ClientEvent) {
+    let Some(c) = self.callouts.iter().find(|c| c.id == id) else {
+      return;
+    };
+    let (stream, filter, stream_id) = (c.stream, c.filter, c.callout_id);
+    match event {
+      ClientEvent::Informational(_) => {},
+      ClientEvent::Headers {
+        headers,
+        end_stream,
+      } => {
+        self.http_stream_event(stream, filter, stream_id, false, |f, cb| {
+          f.on_http_stream_headers(cb, stream_id, &headers, end_stream)
+        });
+        if end_stream {
+          self.http_stream_done(id);
+        }
+      },
+      ClientEvent::Data { data, end_stream } => {
+        if !data.is_empty() || end_stream {
+          self.http_stream_event(stream, filter, stream_id, false, |f, cb| {
+            f.on_http_stream_data(cb, stream_id, &data, end_stream)
+          });
+        }
+        if end_stream {
+          self.http_stream_done(id);
+        }
+      },
+      ClientEvent::Trailers(trailers) => {
+        self.http_stream_event(stream, filter, stream_id, false, |f, cb| {
+          f.on_http_stream_trailers(cb, stream_id, &trailers)
+        });
+        self.http_stream_done(id);
+      },
+      ClientEvent::Error(e) => self.callout_reset(id, e),
+    }
+  }
+
+  /// An HTTP stream's response is complete, which completes the async stream; the router resets
+  /// the upstream request if the request is not.
+  fn http_stream_done(&mut self, id: UpstreamId) {
+    let Some(c) = self.callouts.iter().find(|c| c.id == id) else {
+      return;
+    };
+    let reusable = c.sent_ms.is_some() && c.client.reusable();
+    let Some(c) = self.end_callout(id, reusable) else {
+      return;
+    };
+    let stream_id = c.callout_id;
+    self.http_stream_event(c.stream, c.filter, stream_id, true, |f, cb| {
+      f.on_http_stream_complete(cb, stream_id)
+    });
+  }
+
+  /// The callout or HTTP stream was reset once its response started.
+  fn reset_started_callout(&mut self, id: UpstreamId) {
+    if !self.callouts.iter().any(|c| c.id == id && c.streaming) {
+      self.finish_callout(id, false, HttpCalloutResult::Reset);
+      return;
+    }
+    let Some(c) = self.end_callout(id, false) else {
+      return;
+    };
+    let stream_id = c.callout_id;
+    self.http_stream_event(c.stream, c.filter, stream_id, true, |f, cb| {
+      f.on_http_stream_reset(cb, stream_id)
+    });
+  }
+
   /// The response is complete.
   fn callout_done(&mut self, id: UpstreamId) {
     let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
@@ -245,12 +450,8 @@ impl Connection {
   /// The upstream reset the callout, which the router turns into a reply until the response
   /// starts.
   fn callout_reset(&mut self, id: UpstreamId, e: CodecError) {
-    if self
-      .callouts
-      .iter()
-      .any(|c| c.id == id && c.response.is_some())
-    {
-      self.finish_callout(id, false, HttpCalloutResult::Reset);
+    if self.callouts.iter().any(|c| c.id == id && c.started) {
+      self.reset_started_callout(id);
       return;
     }
     let (status, reason) = if e == CodecError::PrematureClose {
@@ -279,7 +480,27 @@ impl Connection {
     if c.is_head || grpc.is_some() {
       body.clear();
     }
-    self.finish_callout(id, false, HttpCalloutResult::Success { headers, body });
+    if !c.streaming {
+      self.finish_callout(id, false, HttpCalloutResult::Success { headers, body });
+      return;
+    }
+    // `Utility::sendLocalReply`, through the async stream.
+    let Some(c) = self.end_callout(id, false) else {
+      return;
+    };
+    let (stream, filter, stream_id) = (c.stream, c.filter, c.callout_id);
+    let headers_only = body.is_empty();
+    self.http_stream_event(stream, filter, stream_id, false, |f, cb| {
+      f.on_http_stream_headers(cb, stream_id, &headers, headers_only)
+    });
+    if !headers_only {
+      self.http_stream_event(stream, filter, stream_id, false, |f, cb| {
+        f.on_http_stream_data(cb, stream_id, &body, true)
+      });
+    }
+    self.http_stream_event(stream, filter, stream_id, true, |f, cb| {
+      f.on_http_stream_complete(cb, stream_id)
+    });
   }
 
   /// Forgets the callout, letting go of its connection, and gives its result to the filter that
@@ -288,17 +509,57 @@ impl Connection {
     let Some(c) = self.end_callout(id, reusable) else {
       return;
     };
+    let callout_id = c.callout_id;
+    self.filter_event(c.stream, c.filter, |f, cb| {
+      f.on_http_callout_done(cb, callout_id, result)
+    });
+  }
+
+  /// Runs `hook` for an HTTP stream of the filter at `filter` if the filter has yet to hear the
+  /// stream's end, which `end` says this is.
+  fn http_stream_event(
+    &mut self,
+    stream: StreamId,
+    filter: usize,
+    stream_id: u64,
+    end: bool,
+    hook: impl FnOnce(&mut dyn HttpFilter, &mut dyn FilterCallbacks),
+  ) {
+    let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) else {
+      return;
+    };
+    let state = s.chain.state_mut();
+    let live = if end {
+      state.end_http_stream(filter, stream_id)
+    } else {
+      state.http_stream_live(filter, stream_id)
+    };
+    if live {
+      self.filter_event(stream, filter, hook);
+    }
+  }
+
+  /// Runs `hook` on the filter at `filter` for an event of its own, then whatever it asked for,
+  /// including of its callouts.
+  fn filter_event(
+    &mut self,
+    stream: StreamId,
+    filter: usize,
+    hook: impl FnOnce(&mut dyn HttpFilter, &mut dyn FilterCallbacks),
+  ) {
     if self.closed {
       return;
     }
-    if let Some(s) = self.stream.as_mut().filter(|s| s.id == c.stream) {
-      let out = s.chain.on_http_callout_done(c.filter, c.callout_id, result);
-      self.apply(out);
-      self.maybe_finish();
-      if self.stream.is_none() {
-        self.pump();
-      }
+    let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) else {
+      return;
+    };
+    let out = s.chain.on_filter_event(filter, hook);
+    self.apply(out);
+    self.maybe_finish();
+    if self.stream.is_none() {
+      self.pump();
     }
+    self.start_callouts();
   }
 
   /// Forgets the callout; its connection, unless gone, is released if `reusable` and closed

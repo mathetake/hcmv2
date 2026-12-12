@@ -11,7 +11,6 @@ use crate::filter::{
   HeadersStatus,
   HttpCallout,
   HttpCalloutError,
-  HttpCalloutResult,
   HttpFilter,
   LocalReply,
   LocalReplyStatus,
@@ -249,25 +248,23 @@ impl FilterChain {
     out
   }
 
-  /// Runs the `on_http_callout_done` hook of the filter at `filter` with the result of one of its
-  /// callouts, and whatever it asks for.
-  pub fn on_http_callout_done(
+  /// Runs `hook` on the filter at `filter` for an event of its own, such as the result of one of
+  /// its callouts, and whatever it asks for.
+  pub fn on_filter_event(
     &mut self,
     filter: usize,
-    callout_id: u64,
-    result: HttpCalloutResult,
+    hook: impl FnOnce(&mut dyn HttpFilter, &mut dyn FilterCallbacks),
   ) -> Vec<ChainOutput> {
     let mut out = Vec::new();
     if self.reset || self.state.completed || filter >= self.filters.len() {
       return out;
     }
-    self.filters[filter].on_http_callout_done(
+    hook(
+      &mut *self.filters[filter],
       &mut StreamCallbacks {
         state: &mut self.state,
         index: filter,
       },
-      callout_id,
-      result,
     );
     self.settle(Flow::Continue, &mut out);
     out
@@ -952,6 +949,36 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn http_callout(&mut self, callout: HttpCallout) -> Result<u64, HttpCalloutError> {
     self.state.http_callout(self.index, callout)
+  }
+
+  fn start_http_stream(
+    &mut self,
+    request: HttpCallout,
+    end_stream: bool,
+  ) -> Result<u64, HttpCalloutError> {
+    self
+      .state
+      .start_http_stream(self.index, request, end_stream)
+  }
+
+  fn http_stream_send_data(&mut self, stream_id: u64, data: &[u8], end_stream: bool) -> bool {
+    self
+      .state
+      .http_stream_send_data(self.index, stream_id, data, end_stream)
+  }
+
+  fn http_stream_send_trailers(
+    &mut self,
+    stream_id: u64,
+    trailers: Vec<(Vec<u8>, Vec<u8>)>,
+  ) -> bool {
+    self
+      .state
+      .http_stream_send_trailers(self.index, stream_id, trailers)
+  }
+
+  fn reset_http_stream(&mut self, stream_id: u64) {
+    self.state.reset_http_stream(self.index, stream_id);
   }
 
   fn filter_state(&self) -> Option<&FilterState> {

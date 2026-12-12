@@ -13,6 +13,7 @@ mod timing;
 use crate::filter::{
   DataStatus,
   FilterCallbacks,
+  HeaderMap,
   HeadersStatus,
   HttpCalloutResult,
   HttpFilter,
@@ -491,32 +492,13 @@ impl HttpFilter for ModuleFilter {
       HttpCalloutResult::Reset => (1, None),
       HttpCalloutResult::ExceedResponseBufferLimit => (2, None),
     };
-    let mut headers: Vec<abi::envoy_dynamic_module_type_envoy_http_header> = response
-      .map(|(h, _)| {
-        h.iter()
-          .map(|(k, v)| abi::envoy_dynamic_module_type_envoy_http_header {
-            key_ptr: k.as_ptr() as *mut _,
-            key_length: k.len(),
-            value_ptr: v.as_ptr() as *mut _,
-            value_length: v.len(),
-          })
-          .collect()
-      })
-      .unwrap_or_default();
+    let mut headers = response.map(|(h, _)| envoy_headers(h)).unwrap_or_default();
     let mut body: Vec<abi::envoy_dynamic_module_type_envoy_buffer> = response
       .filter(|(_, b)| !b.is_empty())
       .map(|(_, b)| vec![envoy_buffer(b)])
       .unwrap_or_default();
-    let (headers_ptr, headers_len) = if headers.is_empty() {
-      (std::ptr::null_mut(), 0)
-    } else {
-      (headers.as_mut_ptr(), headers.len())
-    };
-    let (body_ptr, body_len) = if body.is_empty() {
-      (std::ptr::null_mut(), 0)
-    } else {
-      (body.as_mut_ptr(), body.len())
-    };
+    let (headers_ptr, headers_len) = array(&mut headers);
+    let (body_ptr, body_len) = array(&mut body);
     self.call(cb, |_, e, m| unsafe {
       hook(
         e,
@@ -531,10 +513,116 @@ impl HttpFilter for ModuleFilter {
     });
   }
 
+  fn on_http_stream_headers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    stream_id: u64,
+    headers: &HeaderMap,
+    end_stream: bool,
+  ) {
+    let Some(hook) = self
+      .hooks()
+      .http_stream_headers
+      .filter(|_| !self.init_failed())
+    else {
+      return;
+    };
+    let mut headers = envoy_headers(headers);
+    let (ptr, len) = array(&mut headers);
+    self.call(cb, |_, e, m| unsafe {
+      hook(e, m, stream_id, ptr, len, end_stream)
+    });
+  }
+
+  fn on_http_stream_data(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    stream_id: u64,
+    data: &[u8],
+    end_stream: bool,
+  ) {
+    let Some(hook) = self
+      .hooks()
+      .http_stream_data
+      .filter(|_| !self.init_failed())
+    else {
+      return;
+    };
+    let mut buffers: Vec<_> = (!data.is_empty())
+      .then(|| envoy_buffer(data))
+      .into_iter()
+      .collect();
+    let (ptr, len) = array(&mut buffers);
+    self.call(cb, |_, e, m| unsafe {
+      hook(e, m, stream_id, ptr, len, end_stream)
+    });
+  }
+
+  fn on_http_stream_trailers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    stream_id: u64,
+    trailers: &HeaderMap,
+  ) {
+    let Some(hook) = self
+      .hooks()
+      .http_stream_trailers
+      .filter(|_| !self.init_failed())
+    else {
+      return;
+    };
+    let mut trailers = envoy_headers(trailers);
+    let (ptr, len) = array(&mut trailers);
+    self.call(cb, |_, e, m| unsafe { hook(e, m, stream_id, ptr, len) });
+  }
+
+  fn on_http_stream_complete(&mut self, cb: &mut dyn FilterCallbacks, stream_id: u64) {
+    if let Some(hook) = self
+      .hooks()
+      .http_stream_complete
+      .filter(|_| !self.init_failed())
+    {
+      self.call(cb, |_, e, m| unsafe { hook(e, m, stream_id) });
+    }
+  }
+
+  fn on_http_stream_reset(&mut self, cb: &mut dyn FilterCallbacks, stream_id: u64) {
+    if let Some(hook) = self
+      .hooks()
+      .http_stream_reset
+      .filter(|_| !self.init_failed())
+    {
+      // `envoy_dynamic_module_type_http_stream_reset_reason_LocalReset`, the only reason Envoy
+      // reports.
+      self.call(cb, |_, e, m| unsafe { hook(e, m, stream_id, 2) });
+    }
+  }
+
   fn on_stream_complete(&mut self, cb: &mut dyn FilterCallbacks) {
     if !self.init_failed() {
       self.call(cb, |h, e, m| unsafe { (h.stream_complete)(e, m) });
     }
+  }
+}
+
+fn envoy_headers(map: &HeaderMap) -> Vec<abi::envoy_dynamic_module_type_envoy_http_header> {
+  map
+    .iter()
+    .map(|(k, v)| abi::envoy_dynamic_module_type_envoy_http_header {
+      key_ptr: k.as_ptr() as *mut _,
+      key_length: k.len(),
+      value_ptr: v.as_ptr() as *mut _,
+      value_length: v.len(),
+    })
+    .collect()
+}
+
+/// A pointer to the items and their count, with a null pointer for none.
+fn array<T>(items: &mut [T]) -> (*mut T, usize) {
+  if items.is_empty() {
+    (std::ptr::null_mut(), 0)
+  } else {
+    (items.as_mut_ptr(), items.len())
   }
 }
 
@@ -744,6 +832,95 @@ mod tests {
 
   thread_local! {
     static CALLOUTS_DONE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static STREAM_EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+  }
+
+  unsafe fn seen_headers(
+    headers: *mut abi::envoy_dynamic_module_type_envoy_http_header,
+    size: usize,
+  ) -> String {
+    if headers.is_null() {
+      return "none".to_string();
+    }
+    let text = |p: *const std::os::raw::c_char, n: usize| {
+      String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, n)).into_owned()
+    };
+    (0 .. size)
+      .map(|i| {
+        let h = &*headers.add(i);
+        format!(
+          "{}={}",
+          text(h.key_ptr, h.key_length),
+          text(h.value_ptr, h.value_length)
+        )
+      })
+      .collect::<Vec<_>>()
+      .join(" ")
+  }
+
+  fn stream_event(envoy: *mut c_void, event: String) {
+    // The callbacks are bound while the hook runs.
+    let bound = unsafe { (*(envoy as *const FilterSlot)).with_callbacks(false, |_| true) };
+    STREAM_EVENTS.with(|c| c.borrow_mut().push(format!("{event} bound={bound}")));
+  }
+
+  unsafe extern "C" fn record_stream_headers(
+    envoy: *mut c_void,
+    _: *mut c_void,
+    stream_id: u64,
+    headers: *mut abi::envoy_dynamic_module_type_envoy_http_header,
+    size: usize,
+    end_stream: bool,
+  ) {
+    let headers = seen_headers(headers, size);
+    stream_event(envoy, format!("headers {stream_id} {headers} {end_stream}"));
+  }
+
+  unsafe extern "C" fn record_stream_data(
+    envoy: *mut c_void,
+    _: *mut c_void,
+    stream_id: u64,
+    data: *const abi::envoy_dynamic_module_type_envoy_buffer,
+    count: usize,
+    end_stream: bool,
+  ) {
+    let data = if data.is_null() {
+      "none".to_string()
+    } else {
+      (0 .. count)
+        .map(|i| {
+          let b = &*data.add(i);
+          String::from_utf8_lossy(std::slice::from_raw_parts(b.ptr as *const u8, b.length))
+            .into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+    };
+    stream_event(envoy, format!("data {stream_id} {data} {end_stream}"));
+  }
+
+  unsafe extern "C" fn record_stream_trailers(
+    envoy: *mut c_void,
+    _: *mut c_void,
+    stream_id: u64,
+    trailers: *mut abi::envoy_dynamic_module_type_envoy_http_header,
+    size: usize,
+  ) {
+    let trailers = seen_headers(trailers, size);
+    stream_event(envoy, format!("trailers {stream_id} {trailers}"));
+  }
+
+  unsafe extern "C" fn record_stream_complete(envoy: *mut c_void, _: *mut c_void, stream_id: u64) {
+    stream_event(envoy, format!("complete {stream_id}"));
+  }
+
+  unsafe extern "C" fn record_stream_reset(
+    envoy: *mut c_void,
+    _: *mut c_void,
+    stream_id: u64,
+    reason: u32,
+  ) {
+    stream_event(envoy, format!("reset {stream_id} {reason}"));
   }
 
   unsafe extern "C" fn no_op(_: *mut c_void) {}
@@ -794,6 +971,21 @@ mod tests {
     let hooks = HttpFilterHooks::resolve_with(|name| match name {
       "envoy_dynamic_module_v2_on_http_filter_http_callout_done" => {
         with_hook.then_some(record_callout_done as *mut c_void)
+      },
+      "envoy_dynamic_module_v2_on_http_filter_http_stream_headers" => {
+        with_hook.then_some(record_stream_headers as *mut c_void)
+      },
+      "envoy_dynamic_module_v2_on_http_filter_http_stream_data" => {
+        with_hook.then_some(record_stream_data as *mut c_void)
+      },
+      "envoy_dynamic_module_v2_on_http_filter_http_stream_trailers" => {
+        with_hook.then_some(record_stream_trailers as *mut c_void)
+      },
+      "envoy_dynamic_module_v2_on_http_filter_http_stream_complete" => {
+        with_hook.then_some(record_stream_complete as *mut c_void)
+      },
+      "envoy_dynamic_module_v2_on_http_filter_http_stream_reset" => {
+        with_hook.then_some(record_stream_reset as *mut c_void)
       },
       _ => Some(dummy),
     })
@@ -858,6 +1050,46 @@ mod tests {
     let mut filter = module_filter(false);
     filter.on_http_callout_done(&mut rec, 1, HttpCalloutResult::Reset);
     assert!(CALLOUTS_DONE.with(|c| c.take()).is_empty());
+  }
+
+  #[test]
+  fn http_stream_events_reach_the_module_hooks() {
+    let mut rec = Recorder {
+      headers: HeaderMap::new(),
+      continued: 0,
+    };
+    let mut response = HeaderMap::new();
+    response.add(b":status", b"200");
+    let mut trailers = HeaderMap::new();
+    trailers.add(b"x-t", b"1");
+    let mut filter = module_filter(true);
+    filter.on_http_stream_headers(&mut rec, 2, &response, false);
+    filter.on_http_stream_data(&mut rec, 2, b"ab", false);
+    filter.on_http_stream_data(&mut rec, 2, b"", true);
+    filter.on_http_stream_headers(&mut rec, 3, &HeaderMap::new(), true);
+    filter.on_http_stream_trailers(&mut rec, 2, &trailers);
+    filter.on_http_stream_complete(&mut rec, 2);
+    filter.on_http_stream_reset(&mut rec, 3);
+    assert_eq!(
+      STREAM_EVENTS.with(|c| c.take()),
+      vec![
+        "headers 2 :status=200 false bound=true",
+        "data 2 ab false bound=true",
+        "data 2 none true bound=true",
+        "headers 3 none true bound=true",
+        "trailers 2 x-t=1 bound=true",
+        "complete 2 bound=true",
+        "reset 3 2 bound=true",
+      ]
+    );
+
+    let mut filter = module_filter(false);
+    filter.on_http_stream_headers(&mut rec, 1, &response, true);
+    filter.on_http_stream_data(&mut rec, 1, b"ab", true);
+    filter.on_http_stream_trailers(&mut rec, 1, &trailers);
+    filter.on_http_stream_complete(&mut rec, 1);
+    filter.on_http_stream_reset(&mut rec, 1);
+    assert!(STREAM_EVENTS.with(|c| c.take()).is_empty());
   }
 
   #[test]

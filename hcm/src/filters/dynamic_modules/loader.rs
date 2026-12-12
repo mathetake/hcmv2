@@ -157,6 +157,15 @@ pub type HttpCalloutDoneFn = unsafe extern "C" fn(
   *mut EnvoyBuffer,
   usize,
 );
+type EnvoyHeader = abi::envoy_dynamic_module_type_envoy_http_header;
+pub type HttpStreamHeadersFn =
+  unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, u64, *mut EnvoyHeader, usize, bool);
+pub type HttpStreamDataFn =
+  unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, u64, *const EnvoyBuffer, usize, bool);
+pub type HttpStreamTrailersFn =
+  unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, u64, *mut EnvoyHeader, usize);
+pub type HttpStreamCompleteFn = unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, u64);
+pub type HttpStreamResetFn = unsafe extern "C" fn(FilterEnvoyPtr, FilterModulePtr, u64, u32);
 type RouteConfigModulePtr = abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr;
 pub type RouteConfigNewFn = unsafe extern "C" fn(EnvoyBuffer, EnvoyBuffer) -> RouteConfigModulePtr;
 pub type RouteConfigDestroyFn = unsafe extern "C" fn(RouteConfigModulePtr);
@@ -205,6 +214,11 @@ pub struct HttpFilterHooks {
   pub filter_destroy: FilterDestroyFn,
   pub local_reply: Option<LocalReplyFn>,
   pub http_callout_done: Option<HttpCalloutDoneFn>,
+  pub http_stream_headers: Option<HttpStreamHeadersFn>,
+  pub http_stream_data: Option<HttpStreamDataFn>,
+  pub http_stream_trailers: Option<HttpStreamTrailersFn>,
+  pub http_stream_complete: Option<HttpStreamCompleteFn>,
+  pub http_stream_reset: Option<HttpStreamResetFn>,
 }
 
 impl HttpFilterHooks {
@@ -221,6 +235,13 @@ impl HttpFilterHooks {
         unsafe { std::mem::transmute::<*mut c_void, $ty>(p) }
       }};
     }
+    macro_rules! optional {
+      ($name:literal, $ty:ty) => {
+        lookup(concat!("envoy_dynamic_module_v2_on_", $name))
+          // SAFETY: the symbol has this signature by the ABI.
+          .map(|p| unsafe { std::mem::transmute::<*mut c_void, $ty>(p) })
+      };
+    }
     Ok(Self {
       config_new: required!("http_filter_config_new", ConfigNewFn),
       config_destroy: required!("http_filter_config_destroy", ConfigDestroyFn),
@@ -234,10 +255,13 @@ impl HttpFilterHooks {
       stream_complete: required!("http_filter_stream_complete", StreamCompleteFn),
       scheduled: required!("http_filter_scheduled", ScheduledFn),
       filter_destroy: required!("http_filter_destroy", FilterDestroyFn),
-      local_reply: lookup("envoy_dynamic_module_v2_on_http_filter_local_reply")
-        .map(|p| unsafe { std::mem::transmute::<*mut c_void, LocalReplyFn>(p) }),
-      http_callout_done: lookup("envoy_dynamic_module_v2_on_http_filter_http_callout_done")
-        .map(|p| unsafe { std::mem::transmute::<*mut c_void, HttpCalloutDoneFn>(p) }),
+      local_reply: optional!("http_filter_local_reply", LocalReplyFn),
+      http_callout_done: optional!("http_filter_http_callout_done", HttpCalloutDoneFn),
+      http_stream_headers: optional!("http_filter_http_stream_headers", HttpStreamHeadersFn),
+      http_stream_data: optional!("http_filter_http_stream_data", HttpStreamDataFn),
+      http_stream_trailers: optional!("http_filter_http_stream_trailers", HttpStreamTrailersFn),
+      http_stream_complete: optional!("http_filter_http_stream_complete", HttpStreamCompleteFn),
+      http_stream_reset: optional!("http_filter_http_stream_reset", HttpStreamResetFn),
     })
   }
 }
@@ -254,15 +278,24 @@ mod tests {
     let all = HttpFilterHooks::resolve_with(|_| Some(p)).unwrap();
     assert!(all.local_reply.is_some());
     assert!(all.http_callout_done.is_some());
+    assert!(all.http_stream_headers.is_some() && all.http_stream_data.is_some());
+    assert!(all.http_stream_trailers.is_some() && all.http_stream_complete.is_some());
+    assert!(all.http_stream_reset.is_some());
 
     let without_optional = HttpFilterHooks::resolve_with(|name| {
-      (name != "envoy_dynamic_module_v2_on_http_filter_local_reply"
-        && name != "envoy_dynamic_module_v2_on_http_filter_http_callout_done")
-        .then_some(p)
+      (!name.contains("local_reply")
+        && !name.contains("http_callout")
+        && !name.contains("http_stream"))
+      .then_some(p)
     })
     .unwrap();
     assert!(without_optional.local_reply.is_none());
     assert!(without_optional.http_callout_done.is_none());
+    assert!(without_optional.http_stream_headers.is_none());
+    assert!(without_optional.http_stream_data.is_none());
+    assert!(without_optional.http_stream_trailers.is_none());
+    assert!(without_optional.http_stream_complete.is_none());
+    assert!(without_optional.http_stream_reset.is_none());
   }
 
   #[test]

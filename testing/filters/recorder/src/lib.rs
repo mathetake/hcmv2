@@ -18,7 +18,8 @@
 //! With `x-upstream-info` it records the upstream hosts, the downstream peer and the route's
 //! cluster hosts. With `x-stats: n` it updates the metrics it defines, see
 //! [`Recorder::update_metrics`]. See [`Recorder::metadata`] for the metadata, rerouting and
-//! upstream host headers.
+//! upstream host headers, [`Recorder::send_callout`] for `x-callout` and
+//! [`Recorder::start_stream`] for `x-stream`.
 //!
 //! The compatibility tests run it in both HCMs, so the same logic is exported under both symbol
 //! namespaces by [`export_recorder!`]: `hcm_v2_recorder_v1` uses Envoy's `envoy_dynamic_module_*`
@@ -192,6 +193,10 @@ pub struct Callbacks {
   pub recreate_stream: unsafe extern "C" fn(*mut c_void, *mut Header, usize) -> bool,
   pub http_callout:
     unsafe extern "C" fn(*mut c_void, *mut u64, Buffer, *mut Header, usize, Buffer, u64) -> u32,
+  pub start_http_stream: StartHttpStreamFn,
+  pub reset_http_stream: unsafe extern "C" fn(*mut c_void, u64),
+  pub http_stream_send_data: unsafe extern "C" fn(*mut c_void, u64, Buffer, bool) -> bool,
+  pub http_stream_send_trailers: unsafe extern "C" fn(*mut c_void, u64, *mut Header, usize) -> bool,
   pub define_counter: DefineMetricFn,
   pub define_gauge: DefineMetricFn,
   pub define_histogram: DefineMetricFn,
@@ -203,6 +208,8 @@ pub struct Callbacks {
 }
 
 /// Defines a metric of a filter config: its name and labels, and where its ID goes.
+pub type StartHttpStreamFn =
+  unsafe extern "C" fn(*mut c_void, *mut u64, Buffer, *mut Header, usize, Buffer, bool, u64) -> u32;
 pub type DefineMetricFn =
   unsafe extern "C" fn(*mut c_void, Buffer, *mut Buffer, usize, *mut usize) -> u32;
 /// Updates a filter's metric by its ID, with label values.
@@ -330,6 +337,50 @@ fn header_vector(pairs: &[(&[u8], &[u8])]) -> Vec<Header> {
     .collect()
 }
 
+/// Headers a hook was handed, as `name: value` with the upstream service time masked, and whether
+/// they have a 200 status.
+unsafe fn shown_headers(headers: *const Header, size: usize) -> (String, bool) {
+  let mut shown = Vec::new();
+  let mut ok = false;
+  if !headers.is_null() {
+    for i in 0 .. size {
+      let h = &*headers.add(i);
+      let k = Buffer {
+        ptr: h.key_ptr,
+        length: h.key_length,
+      }
+      .bytes();
+      let v = Buffer {
+        ptr: h.value_ptr,
+        length: h.value_length,
+      }
+      .bytes();
+      ok |= k == b":status" && v == b"200";
+      let v = if k == b"x-envoy-upstream-service-time" {
+        "*".into()
+      } else {
+        String::from_utf8_lossy(v)
+      };
+      shown.push(format!("{}: {v}", String::from_utf8_lossy(k)));
+    }
+  }
+  (shown.join(", "), ok)
+}
+
+/// An HTTP stream the request asked for with `x-stream`.
+#[derive(Default)]
+struct Stream {
+  spec: Vec<u8>,
+  /// `x-stream-body`, which makes the request a POST.
+  body: Vec<u8>,
+  /// `x-stream-open`: the request goes on after the body with more of it and trailers.
+  open: bool,
+  /// `x-stream-reset`: where the recorder resets the stream, at its `start` or on its `headers`.
+  reset_at: Vec<u8>,
+  ok: bool,
+  received: Vec<u8>,
+}
+
 unsafe fn request_header(cb: &Callbacks, envoy: *mut c_void, name: &[u8]) -> Option<Vec<u8>> {
   let mut value = Buffer::NULL;
   (cb.get_header)(
@@ -437,6 +488,8 @@ pub struct Recorder {
   callout_body: Vec<u8>,
   /// How many more callouts to send.
   callouts_left: u32,
+  /// The request's `x-stream` header, and what the stream's response brought.
+  stream: Stream,
 }
 
 /// # Safety
@@ -511,6 +564,7 @@ pub unsafe fn filter_new(config: *mut c_void) -> *mut c_void {
     callout: Vec::new(),
     callout_body: Vec::new(),
     callouts_left: 0,
+    stream: Stream::default(),
   })) as *mut c_void
 }
 
@@ -697,6 +751,18 @@ impl Recorder {
         self.callout_body = body.bytes().to_vec();
       }
       if self.send_callout(cb, envoy) {
+        return STOP_ITERATION;
+      }
+    }
+    if let Some(spec) = request_header(cb, envoy, b"x-stream") {
+      self.stream = Stream {
+        spec,
+        body: request_header(cb, envoy, b"x-stream-body").unwrap_or_default(),
+        open: request_header(cb, envoy, b"x-stream-open").is_some(),
+        reset_at: request_header(cb, envoy, b"x-stream-reset").unwrap_or_default(),
+        ..Default::default()
+      };
+      if self.start_stream(cb, envoy) {
         return STOP_ITERATION;
       }
     }
@@ -1263,30 +1329,7 @@ impl Recorder {
     body: *const Buffer,
     body_size: usize,
   ) {
-    let mut shown = Vec::new();
-    let mut ok = false;
-    if !headers.is_null() {
-      for i in 0 .. headers_size {
-        let h = &*headers.add(i);
-        let k = Buffer {
-          ptr: h.key_ptr,
-          length: h.key_length,
-        }
-        .bytes();
-        let v = Buffer {
-          ptr: h.value_ptr,
-          length: h.value_length,
-        }
-        .bytes();
-        ok |= k == b":status" && v == b"200";
-        let v = if k == b"x-envoy-upstream-service-time" {
-          "*".into()
-        } else {
-          String::from_utf8_lossy(v)
-        };
-        shown.push(format!("{}: {v}", String::from_utf8_lossy(k)));
-      }
-    }
+    let (shown, mut ok) = shown_headers(headers, headers_size);
     let mut received = Vec::new();
     if !body.is_null() {
       for i in 0 .. body_size {
@@ -1294,8 +1337,7 @@ impl Recorder {
       }
     }
     self.events.push(format!(
-      "callout_done({id})={result} [{}] body={}",
-      shown.join(", "),
+      "callout_done({id})={result} [{shown}] body={}",
       String::from_utf8_lossy(&received)
     ));
     ok &= result == 0;
@@ -1317,6 +1359,153 @@ impl Recorder {
         Buffer::of(b"recorder_callout"),
       );
     }
+  }
+
+  /// Starts the HTTP stream `x-stream` describes as `send_callout` does a callout: a POST of
+  /// `x-stream-body` if the request has it, which with `x-stream-open` goes on with ` more` and
+  /// trailers. `x-stream-reset: start` resets it at once. Returns whether it started.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  unsafe fn start_stream(&mut self, cb: &Callbacks, envoy: *mut c_void) -> bool {
+    let spec = String::from_utf8_lossy(&self.stream.spec).into_owned();
+    let mut parts = spec.split_whitespace();
+    let cluster = parts.next().unwrap_or_default();
+    let path = parts.next().unwrap_or("/");
+    let timeout = parts.next().and_then(|t| t.parse().ok()).unwrap_or(0);
+    let method: &[u8] = if self.stream.body.is_empty() {
+      b"GET"
+    } else {
+      b"POST"
+    };
+    let mut pairs: Vec<(&[u8], &[u8])> = vec![
+      (b":method", method),
+      (b"Host", b"stream.example.com"),
+      (b"x-stream-from", b"recorder"),
+    ];
+    if path != "-" {
+      pairs.push((b":path", path.as_bytes()));
+    }
+    let mut headers = header_vector(&pairs);
+    let mut id = 0;
+    let result = (cb.start_http_stream)(
+      envoy,
+      &mut id,
+      Buffer::of(cluster.as_bytes()),
+      headers.as_mut_ptr(),
+      headers.len(),
+      Buffer::of(&self.stream.body),
+      !self.stream.open,
+      timeout,
+    );
+    if result != 0 {
+      self.events.push(format!("stream({spec})={result}"));
+      return false;
+    }
+    self.events.push(format!("stream({spec})=0 id={id}"));
+    if self.stream.open {
+      let data = (cb.http_stream_send_data)(envoy, id, Buffer::of(b" more"), false);
+      let mut trailers = header_vector(&[(b"x-stream-trailer", b"1")]);
+      let trailers =
+        (cb.http_stream_send_trailers)(envoy, id, trailers.as_mut_ptr(), trailers.len());
+      self.events.push(format!("stream_sent({data}, {trailers})"));
+    }
+    if self.stream.reset_at == b"start" {
+      // Envoy reports the reset before the call returns and HCM v2 once the hook does, so nothing
+      // is recorded after it.
+      self.events.push(format!("stream_reset_call({id})"));
+      (cb.reset_http_stream)(envoy, id);
+    }
+    true
+  }
+
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`; `headers` is null or points at
+  /// `size` headers.
+  pub unsafe fn http_stream_headers(
+    &mut self,
+    cb: &Callbacks,
+    envoy: *mut c_void,
+    id: u64,
+    headers: *const Header,
+    size: usize,
+    end_stream: bool,
+  ) {
+    let (shown, ok) = shown_headers(headers, size);
+    self.stream.ok = ok;
+    self
+      .events
+      .push(format!("stream_headers({id}) [{shown}] end={end_stream}"));
+    if self.stream.reset_at == b"headers" {
+      self.events.push(format!("stream_reset_call({id})"));
+      (cb.reset_http_stream)(envoy, id);
+    }
+  }
+
+  /// The body is recorded with the stream's end, as how it is split depends on timing.
+  ///
+  /// # Safety
+  /// `data` is null or points at `count` buffers.
+  pub unsafe fn http_stream_data(&mut self, data: *const Buffer, count: usize) {
+    if !data.is_null() {
+      for i in 0 .. count {
+        self
+          .stream
+          .received
+          .extend_from_slice((*data.add(i)).bytes());
+      }
+    }
+  }
+
+  /// # Safety
+  /// `trailers` is null or points at `size` headers.
+  pub unsafe fn http_stream_trailers(&mut self, id: u64, trailers: *const Header, size: usize) {
+    let (shown, _) = shown_headers(trailers, size);
+    self.events.push(format!("stream_trailers({id}) [{shown}]"));
+  }
+
+  /// Records the stream's end; a 200 continues the request, and anything else replies with a 403.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  pub unsafe fn http_stream_complete(&mut self, cb: &Callbacks, envoy: *mut c_void, id: u64) {
+    let after = (cb.http_stream_send_data)(envoy, id, Buffer::of(b""), true);
+    self.events.push(format!(
+      "stream_complete({id}) body={} send_after={after}",
+      String::from_utf8_lossy(&self.stream.received)
+    ));
+    if self.stream.ok {
+      (cb.continue_decoding)(envoy);
+    } else {
+      self.stream_reply(cb, envoy);
+    }
+  }
+
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  pub unsafe fn http_stream_reset(
+    &mut self,
+    cb: &Callbacks,
+    envoy: *mut c_void,
+    id: u64,
+    reason: u32,
+  ) {
+    self.events.push(format!(
+      "stream_reset({id})={reason} body={}",
+      String::from_utf8_lossy(&self.stream.received)
+    ));
+    self.stream_reply(cb, envoy);
+  }
+
+  unsafe fn stream_reply(&mut self, cb: &Callbacks, envoy: *mut c_void) {
+    (cb.send_response)(
+      envoy,
+      403,
+      std::ptr::null_mut(),
+      0,
+      Buffer::of(b"stream"),
+      Buffer::of(b"recorder_stream"),
+    );
   }
 
   /// # Safety
@@ -1571,6 +1760,33 @@ macro_rules! export_recorder {
           body: Buffer,
           timeout_ms: u64,
         ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_start_http_stream")]
+        fn start_http_stream(
+          envoy: *mut c_void,
+          stream_id: *mut u64,
+          cluster: Buffer,
+          headers: *mut Header,
+          headers_size: usize,
+          body: Buffer,
+          end_stream: bool,
+          timeout_ms: u64,
+        ) -> u32;
+        #[link_name = concat!($prefix, "callback_http_filter_reset_http_stream")]
+        fn reset_http_stream(envoy: *mut c_void, stream_id: u64);
+        #[link_name = concat!($prefix, "callback_http_stream_send_data")]
+        fn http_stream_send_data(
+          envoy: *mut c_void,
+          stream_id: u64,
+          data: Buffer,
+          end_stream: bool,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_http_stream_send_trailers")]
+        fn http_stream_send_trailers(
+          envoy: *mut c_void,
+          stream_id: u64,
+          trailers: *mut Header,
+          trailers_size: usize,
+        ) -> bool;
         #[link_name = concat!($prefix, "callback_http_filter_config_define_counter")]
         fn define_counter(
           envoy: *mut c_void,
@@ -1709,6 +1925,10 @@ macro_rules! export_recorder {
         get_worker_index,
         recreate_stream,
         http_callout,
+        start_http_stream,
+        reset_http_stream,
+        http_stream_send_data,
+        http_stream_send_trailers,
         define_counter,
         define_gauge,
         define_histogram,
@@ -1843,17 +2063,62 @@ macro_rules! export_recorder {
           body_size,
         )
       }
-      // Envoy's HTTP filter requires these hooks. The recorder never starts what they report on.
       #[export_name = concat!($prefix, "on_http_filter_http_stream_headers")]
-      pub extern "C" fn http_stream_headers() {}
+      pub unsafe extern "C" fn http_stream_headers(
+        envoy: *mut c_void,
+        filter: *mut c_void,
+        stream_id: u64,
+        headers: *const Header,
+        headers_size: usize,
+        end_stream: bool,
+      ) {
+        recorder(filter).http_stream_headers(
+          &CALLBACKS,
+          envoy,
+          stream_id,
+          headers,
+          headers_size,
+          end_stream,
+        )
+      }
       #[export_name = concat!($prefix, "on_http_filter_http_stream_data")]
-      pub extern "C" fn http_stream_data() {}
+      pub unsafe extern "C" fn http_stream_data(
+        _envoy: *mut c_void,
+        filter: *mut c_void,
+        _stream_id: u64,
+        data: *const Buffer,
+        data_count: usize,
+        _end_stream: bool,
+      ) {
+        recorder(filter).http_stream_data(data, data_count)
+      }
       #[export_name = concat!($prefix, "on_http_filter_http_stream_trailers")]
-      pub extern "C" fn http_stream_trailers() {}
+      pub unsafe extern "C" fn http_stream_trailers(
+        _envoy: *mut c_void,
+        filter: *mut c_void,
+        stream_id: u64,
+        trailers: *const Header,
+        trailers_size: usize,
+      ) {
+        recorder(filter).http_stream_trailers(stream_id, trailers, trailers_size)
+      }
       #[export_name = concat!($prefix, "on_http_filter_http_stream_complete")]
-      pub extern "C" fn http_stream_complete() {}
+      pub unsafe extern "C" fn http_stream_complete(
+        envoy: *mut c_void,
+        filter: *mut c_void,
+        stream_id: u64,
+      ) {
+        recorder(filter).http_stream_complete(&CALLBACKS, envoy, stream_id)
+      }
       #[export_name = concat!($prefix, "on_http_filter_http_stream_reset")]
-      pub extern "C" fn http_stream_reset() {}
+      pub unsafe extern "C" fn http_stream_reset(
+        envoy: *mut c_void,
+        filter: *mut c_void,
+        stream_id: u64,
+        reason: u32,
+      ) {
+        recorder(filter).http_stream_reset(&CALLBACKS, envoy, stream_id, reason)
+      }
       #[export_name = concat!($prefix, "on_http_filter_scheduled")]
       pub unsafe extern "C" fn scheduled(envoy: *mut c_void, filter: *mut c_void, event_id: u64) {
         recorder(filter).scheduled(&CALLBACKS, envoy, event_id)
@@ -2196,6 +2461,10 @@ mod tests {
     get_worker_index,
     recreate_stream,
     http_callout,
+    start_http_stream,
+    reset_http_stream,
+    http_stream_send_data,
+    http_stream_send_trailers,
     define_counter,
     define_gauge,
     define_histogram,
@@ -2517,6 +2786,61 @@ mod tests {
       String::from_utf8_lossy(cluster.bytes())
     ));
     4
+  }
+
+  /// Starts stream 7 on the cluster `ok`, and no other.
+  #[allow(clippy::too_many_arguments)]
+  unsafe extern "C" fn start_http_stream(
+    _: *mut c_void,
+    id: *mut u64,
+    cluster: Buffer,
+    headers: *mut Header,
+    size: usize,
+    body: Buffer,
+    end_stream: bool,
+    _: u64,
+  ) -> u32 {
+    call(format!(
+      "start_http_stream {} [{}] body={} end={end_stream}",
+      String::from_utf8_lossy(cluster.bytes()),
+      pairs(headers, size),
+      String::from_utf8_lossy(body.bytes())
+    ));
+    if cluster.bytes() != b"ok" {
+      return 2;
+    }
+    *id = 7;
+    0
+  }
+
+  unsafe extern "C" fn reset_http_stream(_: *mut c_void, id: u64) {
+    call(format!("reset_http_stream {id}"));
+  }
+
+  unsafe extern "C" fn http_stream_send_data(
+    _: *mut c_void,
+    id: u64,
+    data: Buffer,
+    end_stream: bool,
+  ) -> bool {
+    call(format!(
+      "http_stream_send_data {id} {} {end_stream}",
+      String::from_utf8_lossy(data.bytes())
+    ));
+    id == 7
+  }
+
+  unsafe extern "C" fn http_stream_send_trailers(
+    _: *mut c_void,
+    id: u64,
+    trailers: *mut Header,
+    size: usize,
+  ) -> bool {
+    call(format!(
+      "http_stream_send_trailers {id} [{}]",
+      pairs(trailers, size)
+    ));
+    id == 7
   }
 
   /// Recreates the stream of `host(20)`, which has the whole request.
@@ -2974,6 +3298,7 @@ mod tests {
       callout: Vec::new(),
       callout_body: Vec::new(),
       callouts_left: 0,
+      stream: Stream::default(),
     }
   }
 
@@ -3158,6 +3483,112 @@ mod tests {
     assert_eq!(take_calls(), ["callout c"]);
     assert_eq!(r.events[2], "callout(c /p 5)=4");
     assert_eq!(r.events[3], "callout_done(2)=1 [] body=");
+  }
+
+  #[test]
+  fn streams_record_their_response_and_continue_or_reply() {
+    take_calls();
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    r.stream = Stream {
+      spec: b"ok /p 9".to_vec(),
+      body: b"hello".to_vec(),
+      open: true,
+      reset_at: b"start".to_vec(),
+      ..Default::default()
+    };
+    assert!(unsafe { r.start_stream(&CB, host(0)) });
+    assert_eq!(
+      take_calls(),
+      [
+        "start_http_stream ok [:method: POST, Host: stream.example.com, x-stream-from: recorder, \
+         :path: /p] body=hello end=false",
+        "http_stream_send_data 7  more false",
+        "http_stream_send_trailers 7 [x-stream-trailer: 1]",
+        "reset_http_stream 7",
+      ]
+    );
+    assert_eq!(
+      r.events,
+      [
+        "stream(ok /p 9)=0 id=7",
+        "stream_sent(true, true)",
+        "stream_reset_call(7)"
+      ]
+    );
+
+    // A stream that cannot start is recorded, and the request goes on.
+    r.events.clear();
+    r.stream = Stream {
+      spec: b"gone -".to_vec(),
+      ..Default::default()
+    };
+    assert!(!unsafe { r.start_stream(&CB, host(0)) });
+    assert_eq!(
+      take_calls(),
+      [
+        "start_http_stream gone [:method: GET, Host: stream.example.com, x-stream-from: recorder] \
+         body= end=true"
+      ]
+    );
+    assert_eq!(r.events, ["stream(gone -)=2"]);
+
+    // A 200 continues the request once the stream completes.
+    r.events.clear();
+    r.stream.reset_at = b"headers".to_vec();
+    let headers = header_vector(&[
+      (b":status", b"200"),
+      (b"x-envoy-upstream-service-time", b"3"),
+    ]);
+    let body = [Buffer::of(b"o"), Buffer::of(b"k")];
+    let trailers = header_vector(&[(b"x-t", b"1")]);
+    CONTINUED.with(|c| *c.borrow_mut() = false);
+    unsafe {
+      r.http_stream_headers(&CB, host(0), 7, headers.as_ptr(), 2, false);
+      r.http_stream_data(body.as_ptr(), 2);
+      r.http_stream_data(std::ptr::null(), 0);
+      r.http_stream_trailers(7, trailers.as_ptr(), 1);
+      r.http_stream_complete(&CB, host(0), 7);
+    }
+    assert!(CONTINUED.with(|c| *c.borrow()));
+    assert_eq!(
+      take_calls(),
+      ["reset_http_stream 7", "http_stream_send_data 7  true"]
+    );
+    assert_eq!(
+      r.events,
+      [
+        "stream_headers(7) [:status: 200, x-envoy-upstream-service-time: *] end=false",
+        "stream_reset_call(7)",
+        "stream_trailers(7) [x-t: 1]",
+        "stream_complete(7) body=ok send_after=true",
+      ]
+    );
+
+    // Another status, or a reset, replies.
+    for reset in [false, true] {
+      r.events.clear();
+      r.stream = Stream::default();
+      SENT.with(|s| *s.borrow_mut() = None);
+      CONTINUED.with(|c| *c.borrow_mut() = false);
+      unsafe {
+        r.http_stream_headers(&CB, host(0), 8, std::ptr::null(), 0, true);
+        if reset {
+          r.http_stream_reset(&CB, host(0), 8, 2);
+        } else {
+          r.http_stream_complete(&CB, host(0), 8);
+        }
+      }
+      assert_eq!(SENT.with(|s| *s.borrow()), Some(403));
+      assert!(!CONTINUED.with(|c| *c.borrow()));
+      assert_eq!(
+        r.events[1],
+        if reset {
+          "stream_reset(8)=2 body="
+        } else {
+          "stream_complete(8) body= send_after=false"
+        }
+      );
+    }
   }
 
   #[test]

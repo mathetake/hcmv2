@@ -263,7 +263,8 @@ impl std::fmt::Debug for RouteCache {
   }
 }
 
-/// A callout a filter sent, with its request headers as Envoy builds them.
+/// A callout a filter sent, or an HTTP stream it started, with its request headers as Envoy
+/// builds them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalloutRequest {
   pub filter: usize,
@@ -272,6 +273,28 @@ pub struct CalloutRequest {
   pub headers: HeaderMap,
   pub body: Vec<u8>,
   pub timeout_ms: u64,
+  /// For an HTTP stream, whether the request ends with the body.
+  pub stream: Option<bool>,
+}
+
+/// What a filter asked of one of its HTTP streams.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpStreamOp {
+  Data {
+    filter: usize,
+    stream_id: u64,
+    data: Vec<u8>,
+    end_stream: bool,
+  },
+  Trailers {
+    filter: usize,
+    stream_id: u64,
+    trailers: HeaderMap,
+  },
+  Reset {
+    filter: usize,
+    stream_id: u64,
+  },
 }
 
 #[derive(Debug, Default)]
@@ -324,6 +347,10 @@ pub struct StreamState {
   pub callouts: Vec<CalloutRequest>,
   /// The last callout ID of each filter, by filter index.
   pub callout_ids: Vec<u64>,
+  /// What filters asked of their HTTP streams; the connection acts on it once the hook returns.
+  pub http_stream_ops: Vec<HttpStreamOp>,
+  /// The HTTP streams whose filters have not heard their end, as (filter index, stream ID).
+  pub http_streams: Vec<(usize, u64)>,
 }
 
 /// Whether the cluster has a host at some priority. Without a connection to ask, it is taken to.
@@ -426,6 +453,91 @@ impl StreamState {
     filter: usize,
     callout: HttpCallout,
   ) -> Result<u64, HttpCalloutError> {
+    self.callout_request(filter, callout, None)
+  }
+
+  /// `start_http_stream` and `startHttpStream`, which check the request as `http_callout` does but
+  /// leave its framing to the codec.
+  pub fn start_http_stream(
+    &mut self,
+    filter: usize,
+    request: HttpCallout,
+    end_stream: bool,
+  ) -> Result<u64, HttpCalloutError> {
+    let id = self.callout_request(filter, request, Some(end_stream))?;
+    self.http_streams.push((filter, id));
+    Ok(id)
+  }
+
+  /// `sendStreamData`: queued for a stream the filter has not heard the end of.
+  pub fn http_stream_send_data(
+    &mut self,
+    filter: usize,
+    stream_id: u64,
+    data: &[u8],
+    end_stream: bool,
+  ) -> bool {
+    if !self.http_streams.contains(&(filter, stream_id)) {
+      return false;
+    }
+    self.http_stream_ops.push(HttpStreamOp::Data {
+      filter,
+      stream_id,
+      data: data.to_vec(),
+      end_stream,
+    });
+    true
+  }
+
+  /// `sendStreamTrailers`: queued for a stream the filter has not heard the end of.
+  pub fn http_stream_send_trailers(
+    &mut self,
+    filter: usize,
+    stream_id: u64,
+    trailers: Vec<(Vec<u8>, Vec<u8>)>,
+  ) -> bool {
+    if !self.http_streams.contains(&(filter, stream_id)) {
+      return false;
+    }
+    let mut map = HeaderMap::new();
+    for (k, v) in &trailers {
+      map.add(k, v);
+    }
+    self.http_stream_ops.push(HttpStreamOp::Trailers {
+      filter,
+      stream_id,
+      trailers: map,
+    });
+    true
+  }
+
+  /// `resetHttpStream`: the stream is over for the filter at once, and its reset is reported once
+  /// the hook returns.
+  pub fn reset_http_stream(&mut self, filter: usize, stream_id: u64) {
+    if self.end_http_stream(filter, stream_id) {
+      self
+        .http_stream_ops
+        .push(HttpStreamOp::Reset { filter, stream_id });
+    }
+  }
+
+  /// Forgets the HTTP stream, returning whether its filter had yet to hear its end.
+  pub fn end_http_stream(&mut self, filter: usize, stream_id: u64) -> bool {
+    let before = self.http_streams.len();
+    self.http_streams.retain(|s| *s != (filter, stream_id));
+    self.http_streams.len() != before
+  }
+
+  pub fn http_stream_live(&self, filter: usize, stream_id: u64) -> bool {
+    self.http_streams.contains(&(filter, stream_id))
+  }
+
+  fn callout_request(
+    &mut self,
+    filter: usize,
+    callout: HttpCallout,
+    stream: Option<bool>,
+  ) -> Result<u64, HttpCalloutError> {
     let mut headers = HeaderMap::new();
     for (k, v) in &callout.headers {
       let k = k.to_ascii_lowercase();
@@ -437,7 +549,7 @@ impl StreamState {
     {
       return Err(HttpCalloutError::MissingRequiredHeaders);
     }
-    if !callout.body.is_empty() {
+    if stream.is_none() && !callout.body.is_empty() {
       headers.set_in_place(b"content-length", callout.body.len().to_string().as_bytes());
     }
     if !crate::downstream::cluster_exists(&callout.cluster) {
@@ -458,6 +570,7 @@ impl StreamState {
       headers,
       body: callout.body,
       timeout_ms: callout.timeout_ms,
+      stream,
     });
     Ok(callout_id)
   }
@@ -800,6 +913,89 @@ mod tests {
   }
 
   #[test]
+  fn http_streams_share_callout_ids_and_leave_framing_to_the_codec() {
+    let mut s = StreamState::default();
+    assert_eq!(s.http_callout(0, callout("c", &REQUIRED, "")), Ok(1));
+    assert_eq!(
+      s.start_http_stream(0, callout("c", &REQUIRED, "body"), false),
+      Ok(2)
+    );
+    assert_eq!(
+      s.start_http_stream(1, callout("c", &REQUIRED, ""), true),
+      Ok(1)
+    );
+    assert_eq!(
+      (s.callouts[0].stream, s.callouts[1].stream),
+      (None, Some(false))
+    );
+    assert_eq!(s.callouts[2].stream, Some(true));
+    assert!(s.callouts[1].headers.get(b"content-length").is_none());
+    assert_eq!(s.callouts[1].body, b"body");
+    assert_eq!(s.http_streams, vec![(0, 2), (1, 1)]);
+    let missing = [(":method", "GET"), ("host", "h")];
+    assert_eq!(
+      s.start_http_stream(0, callout("c", &missing, ""), true),
+      Err(HttpCalloutError::MissingRequiredHeaders)
+    );
+    assert_eq!(s.http_streams.len(), 2);
+  }
+
+  #[test]
+  fn only_live_http_streams_of_the_filter_take_data_trailers_and_resets() {
+    let mut s = StreamState::default();
+    let id = s
+      .start_http_stream(0, callout("c", &REQUIRED, ""), false)
+      .unwrap();
+    assert!(s.http_stream_send_data(0, id, b"a", false));
+    assert!(s.http_stream_send_data(0, id, b"", true));
+    assert!(s.http_stream_send_trailers(0, id, vec![(b"X-T".to_vec(), b"1".to_vec())]));
+    // Another filter's stream with the same ID, and an unknown ID.
+    assert!(!s.http_stream_send_data(1, id, b"a", false));
+    assert!(!s.http_stream_send_trailers(0, id + 1, Vec::new()));
+    s.reset_http_stream(1, id);
+    s.reset_http_stream(0, id);
+    s.reset_http_stream(0, id);
+    assert!(!s.http_stream_send_data(0, id, b"a", false));
+    assert!(!s.http_stream_live(0, id));
+    let mut trailers = HeaderMap::new();
+    trailers.add(b"x-t", b"1");
+    assert_eq!(
+      s.http_stream_ops,
+      vec![
+        HttpStreamOp::Data {
+          filter: 0,
+          stream_id: id,
+          data: b"a".to_vec(),
+          end_stream: false
+        },
+        HttpStreamOp::Data {
+          filter: 0,
+          stream_id: id,
+          data: Vec::new(),
+          end_stream: true
+        },
+        HttpStreamOp::Trailers {
+          filter: 0,
+          stream_id: id,
+          trailers
+        },
+        HttpStreamOp::Reset {
+          filter: 0,
+          stream_id: id
+        },
+      ]
+    );
+    // A stream that ended is no longer live.
+    let id = s
+      .start_http_stream(0, callout("c", &REQUIRED, ""), true)
+      .unwrap();
+    assert!(s.end_http_stream(0, id));
+    assert!(!s.end_http_stream(0, id));
+    s.reset_http_stream(0, id);
+    assert_eq!(s.http_stream_ops.len(), 4);
+  }
+
+  #[test]
   fn callouts_need_a_cluster_with_hosts() {
     use crate::downstream::tests::FakeConnection;
     let mut connection = FakeConnection {
@@ -821,6 +1017,11 @@ mod tests {
       assert_eq!(send("unhealthy"), Ok(2));
       // A cluster without priorities to count is left to the connection.
       assert_eq!(send("unknown"), Ok(3));
+      let mut start = |cluster| s.start_http_stream(0, callout(cluster, &REQUIRED, ""), true);
+      assert_eq!(start("gone"), Err(HttpCalloutError::ClusterNotFound));
+      assert_eq!(start("empty"), Err(HttpCalloutError::CannotCreateRequest));
+      assert_eq!(start("backup"), Ok(4));
+      assert_eq!(s.http_streams, vec![(0, 4)]);
     });
   }
 

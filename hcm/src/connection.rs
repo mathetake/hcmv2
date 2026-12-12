@@ -3213,6 +3213,13 @@ mod tests {
     /// `:path` for `missing`, with the timeout in `x-callout-timeout`; a 200 continues the
     /// request, any other result replies with a 403.
     Callout,
+    /// Stops the request headers for an HTTP stream to `auth` for the path in `x-stream`, with the
+    /// timeout in `x-stream-timeout`. With `x-stream-open: send` the request is a POST of `a`, `b`
+    /// and trailers; with `x-stream-open: hold` it stays open. With `x-stream-late` the filter
+    /// ends the request with `late` once the response starts. `x-stream-reset` resets the stream
+    /// at its `start` or on its `headers`. The stream's completion continues the request, its
+    /// reset replies with a 403.
+    Stream,
   }
 
   thread_local! {
@@ -3292,6 +3299,51 @@ mod tests {
           if sent.is_ok() {
             return HeadersStatus::StopIteration;
           }
+        },
+        Behavior::Stream if headers.contains(b"x-stream") => {
+          let path = headers.get(b"x-stream").unwrap_or_default().to_vec();
+          let open = headers.get(b"x-stream-open").map(<[u8]>::to_vec);
+          let reset_at_start = headers.get(b"x-stream-reset") == Some(b"start");
+          let timeout_ms = headers
+            .get(b"x-stream-timeout")
+            .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
+            .unwrap_or(0);
+          let send = open.as_deref() == Some(b"send");
+          let started = cb.start_http_stream(
+            crate::filter::HttpCallout {
+              cluster: "auth".to_string(),
+              headers: vec![
+                (
+                  b":method".to_vec(),
+                  if open.is_some() {
+                    b"POST".to_vec()
+                  } else {
+                    b"GET".to_vec()
+                  },
+                ),
+                (b"Host".to_vec(), b"auth".to_vec()),
+                (b":path".to_vec(), path),
+              ],
+              body: if send { b"a".to_vec() } else { Vec::new() },
+              timeout_ms,
+            },
+            open.is_none(),
+          );
+          self.log(&format!("stream({started:?})"));
+          let Ok(id) = started else {
+            return HeadersStatus::Continue;
+          };
+          if send {
+            let data = cb.http_stream_send_data(id, b"b", false);
+            let trailers = cb.http_stream_send_trailers(id, vec![(b"X-T".to_vec(), b"1".to_vec())]);
+            self.log(&format!("sent({data}, {trailers})"));
+          }
+          if reset_at_start {
+            cb.reset_http_stream(id);
+            let after = cb.http_stream_send_data(id, b"c", true);
+            self.log(&format!("sent_after_reset({after})"));
+          }
+          return HeadersStatus::StopIteration;
         },
         Behavior::Control => {
           let (drain, reset) = (headers.contains(b"x-drain"), headers.contains(b"x-reset"));
@@ -3388,6 +3440,70 @@ mod tests {
           ..Default::default()
         });
       }
+    }
+
+    fn on_http_stream_headers(
+      &mut self,
+      cb: &mut dyn FilterCallbacks,
+      stream_id: u64,
+      headers: &HeaderMap,
+      end_stream: bool,
+    ) {
+      let names: Vec<_> = headers
+        .iter()
+        .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+        .collect();
+      self.log(&format!(
+        "stream_headers({stream_id}, {}, {end_stream}, {names:?})",
+        String::from_utf8_lossy(headers.get(b":status").unwrap_or_default())
+      ));
+      let request = cb.headers(HeaderKind::RequestHeaders).unwrap();
+      let reset = request.get(b"x-stream-reset") == Some(b"headers");
+      let late = request.contains(b"x-stream-late");
+      if reset {
+        cb.reset_http_stream(stream_id);
+      }
+      if late {
+        let late = cb.http_stream_send_data(stream_id, b"late", true);
+        self.log(&format!("sent_late({late})"));
+      }
+    }
+
+    fn on_http_stream_data(
+      &mut self,
+      _cb: &mut dyn FilterCallbacks,
+      stream_id: u64,
+      data: &[u8],
+      end_stream: bool,
+    ) {
+      self.log(&format!(
+        "stream_data({stream_id}, {}, {end_stream})",
+        String::from_utf8_lossy(data)
+      ));
+    }
+
+    fn on_http_stream_trailers(
+      &mut self,
+      _cb: &mut dyn FilterCallbacks,
+      stream_id: u64,
+      trailers: &HeaderMap,
+    ) {
+      self.log(&format!("stream_trailers({stream_id}, {})", trailers.len()));
+    }
+
+    fn on_http_stream_complete(&mut self, cb: &mut dyn FilterCallbacks, stream_id: u64) {
+      let after = cb.http_stream_send_data(stream_id, b"x", true);
+      self.log(&format!("stream_complete({stream_id}, {after})"));
+      cb.continue_decoding();
+    }
+
+    fn on_http_stream_reset(&mut self, cb: &mut dyn FilterCallbacks, stream_id: u64) {
+      self.log(&format!("stream_reset({stream_id})"));
+      cb.send_local_reply(LocalReply {
+        status: 403,
+        details: "stream".to_string(),
+        ..Default::default()
+      });
     }
 
     fn on_request_body(&mut self, _cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
@@ -7781,6 +7897,278 @@ mod tests {
           .is_empty()
       );
       assert!(logged(&log, "callout_done").is_empty());
+    }
+  }
+
+  mod http_streams {
+    use super::*;
+
+    fn streaming(extra: &str) -> (Connection, Arc<Mutex<Vec<String>>>, Vec<Action>) {
+      let (mut c, log) = connection(Behavior::Stream);
+      let request = format!("GET / HTTP/1.1\r\nhost: h\r\nx-stream: /s\r\n{extra}\r\n");
+      let actions = c.on_downstream_data(request.as_bytes(), false);
+      (c, log, actions)
+    }
+
+    fn logged(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+      log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("stream") || l.starts_with("sent"))
+        .cloned()
+        .collect()
+    }
+
+    fn timer(actions: &[Action], ms: u64) -> Option<u64> {
+      actions.iter().find_map(|a| match a {
+        Action::SetTimer { token, ms: m } if *m == ms => Some(*token),
+        _ => None,
+      })
+    }
+
+    #[test]
+    fn a_stream_goes_on_its_own_connection_and_its_response_goes_to_the_filter_as_it_comes() {
+      let (mut c, log, actions) = streaming("");
+      assert_eq!(text(&actions), vec!["CONNECT1:auth"]);
+      assert_eq!(
+        text(&c.on_upstream_ready(1)),
+        vec!["UP1:GET /s HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: true\r\n\r\n"]
+      );
+      let t = text(&c.on_upstream_data(
+        1,
+        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n",
+        false,
+      ));
+      assert!(t.is_empty(), "{t:?}");
+      let t = text(&c.on_upstream_data(1, b"2\r\nde\r\n0\r\n\r\n", false));
+      assert_eq!(t, vec!["RELEASE1", "CONNECT2:backend"]);
+      assert_eq!(
+        logged(&log),
+        vec![
+          "stream(Ok(1))",
+          "stream_headers(1, 200, false, [\":status\", \"transfer-encoding\", \
+           \"x-envoy-upstream-service-time\"])",
+          "stream_data(1, abc, false)",
+          "stream_data(1, de, false)",
+          "stream_data(1, , true)",
+          "stream_complete(1, false)",
+        ]
+      );
+    }
+
+    #[test]
+    fn a_stream_sends_its_request_as_the_filter_does_until_it_ends() {
+      let (mut c, log, actions) =
+        streaming("x-stream-open: send\r\nx-stream-timeout: 50\r\nx-stream-late: 1\r\n");
+      let token = timer(&actions, 50).unwrap();
+      assert_eq!(
+        text(&c.on_upstream_ready(1)),
+        vec![
+          "UP1:POST /s HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: \
+           true\r\nx-envoy-expected-rq-timeout-ms: 50\r\ntransfer-encoding: \
+           chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"
+        ]
+      );
+      let actions = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false);
+      assert_eq!(text(&actions), vec!["RELEASE1", "CONNECT2:backend"]);
+      assert!(
+        timers(&actions)
+          .iter()
+          .any(|a| matches!(a, Action::CancelTimer(t) if *t == token)),
+        "{actions:?}"
+      );
+      assert_eq!(
+        logged(&log),
+        vec![
+          "stream(Ok(1))",
+          "sent(true, true)",
+          "stream_headers(1, 200, false, [\":status\", \"content-length\", \
+           \"x-envoy-upstream-service-time\"])",
+          "sent_late(true)",
+          "stream_data(1, ok, false)",
+          "stream_data(1, , true)",
+          "stream_complete(1, false)",
+        ]
+      );
+    }
+
+    #[test]
+    fn a_stream_still_sending_has_no_timeout_and_its_connection_closes_with_the_response() {
+      let (mut c, log, actions) = streaming("x-stream-open: hold\r\nx-stream-timeout: 50\r\n");
+      assert!(timer(&actions, 50).is_none(), "{actions:?}");
+      assert_eq!(
+        text(&c.on_upstream_ready(1)),
+        vec![
+          "UP1:POST /s HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: \
+           true\r\nx-envoy-expected-rq-timeout-ms: 50\r\ntransfer-encoding: chunked\r\n\r\n"
+        ]
+      );
+      let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
+      assert_eq!(t, vec!["UPCLOSE1", "CONNECT2:backend"]);
+      assert_eq!(
+        logged(&log),
+        vec![
+          "stream(Ok(1))",
+          "stream_headers(1, 200, true, [\":status\", \"content-length\"])",
+          "stream_complete(1, false)",
+        ]
+      );
+    }
+
+    #[test]
+    fn what_a_stream_sends_once_its_connection_is_ready_goes_at_once_and_starts_its_timeout() {
+      let (mut c, log, actions) =
+        streaming("x-stream-open: hold\r\nx-stream-timeout: 50\r\nx-stream-late: 1\r\n");
+      assert!(timer(&actions, 50).is_none(), "{actions:?}");
+      c.on_upstream_ready(1);
+      let actions = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n", false);
+      assert_eq!(text(&actions), vec!["UP1:4\r\nlate\r\n0\r\n\r\n"]);
+      assert!(timer(&actions, 50).is_some(), "{actions:?}");
+      let t = text(&c.on_upstream_data(1, b"ok", false));
+      assert_eq!(t, vec!["RELEASE1", "CONNECT2:backend"]);
+      assert_eq!(
+        logged(&log),
+        vec![
+          "stream(Ok(1))",
+          "stream_headers(1, 200, false, [\":status\", \"content-length\"])",
+          "sent_late(true)",
+          "stream_data(1, ok, false)",
+          "stream_data(1, , true)",
+          "stream_complete(1, false)",
+        ]
+      );
+    }
+
+    #[test]
+    fn a_stream_the_filter_resets_is_reported_once_its_hook_returns() {
+      let (_, log, actions) = streaming("x-stream-reset: start\r\n");
+      let t = text(&actions);
+      assert_eq!(t[.. 2], ["CONNECT1:auth", "UPCLOSE1"], "{t:?}");
+      assert!(t[2].starts_with("DOWN:HTTP/1.1 403 Forbidden"), "{t:?}");
+      assert_eq!(
+        logged(&log),
+        vec![
+          "stream(Ok(1))",
+          "sent_after_reset(false)",
+          "stream_reset(1)"
+        ]
+      );
+
+      let (mut c, log, _) = streaming("x-stream-reset: headers\r\n");
+      c.on_upstream_ready(1);
+      let t =
+        text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false));
+      assert_eq!(t[0], "UPCLOSE1", "{t:?}");
+      assert!(t[1].starts_with("DOWN:HTTP/1.1 403 Forbidden"), "{t:?}");
+      assert_eq!(
+        logged(&log),
+        vec![
+          "stream(Ok(1))",
+          "stream_headers(1, 200, false, [\":status\", \"content-length\", \
+           \"x-envoy-upstream-service-time\"])",
+          "stream_reset(1)",
+        ]
+      );
+    }
+
+    #[test]
+    fn a_stream_whose_connection_fails_gets_the_router_reply_as_a_response() {
+      let (mut c, log, _) = streaming("");
+      let t = text(&c.on_upstream_failure(1, UpstreamFailure::Overflow, ""));
+      assert_eq!(t, vec!["CONNECT2:backend"]);
+      assert_eq!(
+        logged(&log),
+        vec![
+          "stream(Ok(1))",
+          "stream_headers(1, 503, false, [\":status\", \"x-envoy-overloaded\", \
+           \"content-length\", \"content-type\"])",
+          "stream_data(1, upstream connect error or disconnect/reset before headers. reset \
+           reason: overflow, true)",
+          "stream_complete(1, false)",
+        ]
+      );
+    }
+
+    #[test]
+    fn a_stream_times_out_with_a_504_before_its_response_and_a_reset_after() {
+      let (mut c, log, actions) = streaming("x-stream-timeout: 50\r\n");
+      let t = text(&c.on_timer(timer(&actions, 50).unwrap()));
+      assert_eq!(t[.. 2], ["UPCLOSE1", "CONNECT2:backend"], "{t:?}");
+      assert_eq!(
+        logged(&log)[1 ..],
+        [
+          "stream_headers(1, 504, false, [\":status\", \"content-length\", \"content-type\"])",
+          "stream_data(1, upstream request timeout, true)",
+          "stream_complete(1, false)",
+        ]
+      );
+
+      let (mut c, log, actions) = streaming("x-stream-timeout: 50\r\n");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      let t = text(&c.on_timer(timer(&actions, 50).unwrap()));
+      assert_eq!(t[0], "UPCLOSE1", "{t:?}");
+      assert_eq!(
+        logged(&log)[2 ..],
+        ["stream_data(1, ab, false)", "stream_reset(1)"]
+      );
+    }
+
+    #[test]
+    fn a_stream_closed_before_or_during_its_response() {
+      let (mut c, log, _) = streaming("");
+      c.on_upstream_ready(1);
+      let t = text(&c.on_upstream_close(1));
+      assert!(!t.iter().any(|a| a.contains("UPCLOSE1")), "{t:?}");
+      assert_eq!(
+        logged(&log)[1 ..],
+        [
+          "stream_headers(1, 503, false, [\":status\", \"content-length\", \"content-type\"])",
+          "stream_data(1, upstream connect error or disconnect/reset before headers. reset \
+           reason: connection termination, true)",
+          "stream_complete(1, false)",
+        ]
+      );
+
+      let (mut c, log, _) = streaming("");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      let t = text(&c.on_upstream_close(1));
+      assert!(!t.iter().any(|a| a.contains("UPCLOSE1")), "{t:?}");
+      assert_eq!(
+        logged(&log)[2 ..],
+        ["stream_data(1, ab, false)", "stream_reset(1)"]
+      );
+
+      let (mut c, log, _) = streaming("");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\n\r\nuntil", false);
+      c.on_upstream_close(1);
+      assert_eq!(
+        logged(&log)[2 ..],
+        [
+          "stream_data(1, until, false)",
+          "stream_data(1, , true)",
+          "stream_complete(1, false)"
+        ]
+      );
+    }
+
+    #[test]
+    fn streams_that_cannot_start_and_streams_that_end_with_their_stream() {
+      let (mut c, log) = connection(Behavior::Stream);
+      let t =
+        text(&c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\nx-stream: /s\r\n\r\n", false));
+      assert_eq!(t, vec!["CONNECT1:auth"]);
+      c.on_upstream_ready(1);
+      let t = text(&c.on_close());
+      assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+      assert!(
+        text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false))
+          .is_empty()
+      );
+      assert_eq!(logged(&log), vec!["stream(Ok(1))"]);
     }
   }
 

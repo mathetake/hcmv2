@@ -177,6 +177,32 @@ pub trait FilterCallbacks {
   fn http_callout(&mut self, _callout: HttpCallout) -> Result<u64, HttpCalloutError> {
     Err(HttpCalloutError::CannotCreateRequest)
   }
+  /// Starts a stream to `request.cluster`, as Envoy's `AsyncClient::start` does, sending its
+  /// headers and body, and ending the request if `end_stream`. Its response goes to this filter's
+  /// `on_http_stream_*` hooks with the ID returned, unless the stream ends first. IDs are shared
+  /// with callouts.
+  fn start_http_stream(
+    &mut self,
+    _request: HttpCallout,
+    _end_stream: bool,
+  ) -> Result<u64, HttpCalloutError> {
+    Err(HttpCalloutError::CannotCreateRequest)
+  }
+  /// Sends more of an HTTP stream's request; false if the stream is not this filter's or is over.
+  fn http_stream_send_data(&mut self, _stream_id: u64, _data: &[u8], _end_stream: bool) -> bool {
+    false
+  }
+  /// Ends an HTTP stream's request with trailers; false if the stream is not this filter's or is
+  /// over.
+  fn http_stream_send_trailers(
+    &mut self,
+    _stream_id: u64,
+    _trailers: Vec<(Vec<u8>, Vec<u8>)>,
+  ) -> bool {
+    false
+  }
+  /// Resets one of this filter's HTTP streams, whose `on_http_stream_reset` follows.
+  fn reset_http_stream(&mut self, _stream_id: u64) {}
   /// The stream's filter state.
   fn filter_state(&self) -> Option<&FilterState> {
     None
@@ -243,6 +269,41 @@ pub trait HttpFilter {
     _result: HttpCalloutResult,
   ) {
   }
+
+  /// Called with the response headers of an HTTP stream this filter started.
+  fn on_http_stream_headers(
+    &mut self,
+    _cb: &mut dyn FilterCallbacks,
+    _stream_id: u64,
+    _headers: &HeaderMap,
+    _end_stream: bool,
+  ) {
+  }
+
+  /// Called with response body of an HTTP stream this filter started.
+  fn on_http_stream_data(
+    &mut self,
+    _cb: &mut dyn FilterCallbacks,
+    _stream_id: u64,
+    _data: &[u8],
+    _end_stream: bool,
+  ) {
+  }
+
+  /// Called with the response trailers of an HTTP stream this filter started.
+  fn on_http_stream_trailers(
+    &mut self,
+    _cb: &mut dyn FilterCallbacks,
+    _stream_id: u64,
+    _trailers: &HeaderMap,
+  ) {
+  }
+
+  /// Called once an HTTP stream this filter started has its whole response.
+  fn on_http_stream_complete(&mut self, _cb: &mut dyn FilterCallbacks, _stream_id: u64) {}
+
+  /// Called when an HTTP stream this filter started is reset, by the filter or otherwise.
+  fn on_http_stream_reset(&mut self, _cb: &mut dyn FilterCallbacks, _stream_id: u64) {}
 
   /// Called once when the stream ends, however it ends.
   fn on_stream_complete(&mut self, _cb: &mut dyn FilterCallbacks) {}

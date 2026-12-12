@@ -1896,6 +1896,19 @@ static_resources:
   - name: empty
     type: STATIC
     load_assignment: {{cluster_name: empty}}
+  - name: fresh
+    type: STATIC
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        common_http_protocol_options: {{max_requests_per_connection: 1}}
+        explicit_http_config: {{http_protocol_options: {{}}}}
+    load_assignment:
+      cluster_name: fresh
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
 "#
   )
 }

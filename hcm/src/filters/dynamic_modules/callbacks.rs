@@ -1395,6 +1395,85 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_http_callo
   }
 }
 
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`, `stream_id_out` null or writable, and
+/// `headers` with `headers_size` headers or null.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_start_http_stream(
+  filter_envoy_ptr: *mut c_void,
+  stream_id_out: *mut u64,
+  cluster_name: ModuleBuffer,
+  headers: *mut abi::envoy_dynamic_module_type_module_http_header,
+  headers_size: usize,
+  body: ModuleBuffer,
+  end_stream: bool,
+  timeout_milliseconds: u64,
+) -> u32 {
+  let request = HttpCallout {
+    cluster: String::from_utf8_lossy(bytes(cluster_name)).into_owned(),
+    headers: module_headers(headers, headers_size),
+    body: bytes(body).to_vec(),
+    timeout_ms: timeout_milliseconds,
+  };
+  let result = with_callbacks(
+    filter_envoy_ptr,
+    Err(HttpCalloutError::CannotCreateRequest),
+    |cb| cb.start_http_stream(request, end_stream),
+  );
+  match result {
+    Ok(id) => {
+      if !stream_id_out.is_null() {
+        *stream_id_out = id;
+      }
+      0
+    },
+    Err(HttpCalloutError::MissingRequiredHeaders) => 1,
+    Err(HttpCalloutError::ClusterNotFound) => 2,
+    Err(HttpCalloutError::CannotCreateRequest) => 4,
+  }
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_reset_http_stream(
+  filter_envoy_ptr: *mut c_void,
+  stream_id: u64,
+) {
+  with_callbacks(filter_envoy_ptr, (), |cb| cb.reset_http_stream(stream_id));
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_stream_send_data(
+  filter_envoy_ptr: *mut c_void,
+  stream_id: u64,
+  data: ModuleBuffer,
+  end_stream: bool,
+) -> bool {
+  let data = bytes(data);
+  with_callbacks(filter_envoy_ptr, false, |cb| {
+    cb.http_stream_send_data(stream_id, data, end_stream)
+  })
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr` and `trailers` with `trailers_size` headers
+/// or null.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_stream_send_trailers(
+  filter_envoy_ptr: *mut c_void,
+  stream_id: u64,
+  trailers: *mut abi::envoy_dynamic_module_type_module_http_header,
+  trailers_size: usize,
+) -> bool {
+  let trailers = module_headers(trailers, trailers_size);
+  with_callbacks(filter_envoy_ptr, false, |cb| {
+    cb.http_stream_send_trailers(stream_id, trailers)
+  })
+}
+
 /// The address of the try's host once its upstream connection is ready, which is the
 /// connection's peer: the router's `upstreamHostsAttempted()` and `upstreamRemoteAddress()`.
 fn attempted_host(cb: &dyn FilterCallbacks) -> Option<Vec<u8>> {
@@ -2026,6 +2105,32 @@ mod tests {
       callout: crate::filter::HttpCallout,
     ) -> Result<u64, HttpCalloutError> {
       self.state.http_callout(0, callout)
+    }
+
+    fn start_http_stream(
+      &mut self,
+      request: crate::filter::HttpCallout,
+      end_stream: bool,
+    ) -> Result<u64, HttpCalloutError> {
+      self.state.start_http_stream(0, request, end_stream)
+    }
+
+    fn http_stream_send_data(&mut self, stream_id: u64, data: &[u8], end_stream: bool) -> bool {
+      self
+        .state
+        .http_stream_send_data(0, stream_id, data, end_stream)
+    }
+
+    fn http_stream_send_trailers(
+      &mut self,
+      stream_id: u64,
+      trailers: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> bool {
+      self.state.http_stream_send_trailers(0, stream_id, trailers)
+    }
+
+    fn reset_http_stream(&mut self, stream_id: u64) {
+      self.state.reset_http_stream(0, stream_id);
     }
 
     fn cluster_name(&mut self) -> Option<&str> {
@@ -2870,6 +2975,122 @@ mod tests {
       })
     });
     assert_eq!(missing, 2);
+  }
+
+  #[test]
+  fn http_streams_are_driven_through_the_abi() {
+    let mut f = Fixture::new();
+    let pairs: [(&[u8], &[u8]); 3] = [(b":method", b"POST"), (b":path", b"/a"), (b"Host", b"h")];
+    let mut headers: Vec<_> = pairs
+      .iter()
+      .map(|(k, v)| abi::envoy_dynamic_module_type_module_http_header {
+        key_ptr: k.as_ptr() as *const c_char,
+        key_length: k.len(),
+        value_ptr: v.as_ptr() as *const c_char,
+        value_length: v.len(),
+      })
+      .collect();
+    let (h, n) = (headers.as_mut_ptr(), headers.len());
+    let obj = f.obj();
+    let mut id = 0;
+    // Outside of a hook there is no stream to start or drive.
+    unsafe {
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_filter_start_http_stream(
+          obj,
+          &mut id,
+          buf(b"c"),
+          h,
+          n,
+          buf(b""),
+          true,
+          0,
+        ),
+        4
+      );
+      assert!(!envoy_dynamic_module_v2_callback_http_stream_send_data(
+        obj,
+        1,
+        buf(b"x"),
+        false
+      ));
+      envoy_dynamic_module_v2_callback_http_filter_reset_http_stream(obj, 1);
+    }
+    let results = f.hook(|obj| unsafe {
+      let started = [
+        envoy_dynamic_module_v2_callback_http_filter_start_http_stream(
+          obj,
+          &mut id,
+          buf(b"c"),
+          h,
+          n,
+          buf(b"xy"),
+          false,
+          5,
+        ),
+        envoy_dynamic_module_v2_callback_http_filter_start_http_stream(
+          obj,
+          std::ptr::null_mut(),
+          buf(b"c"),
+          h,
+          2,
+          buf(b""),
+          true,
+          0,
+        ),
+      ];
+      let trailer: [(&[u8], &[u8]); 1] = [(b"X-T", b"1")];
+      let mut trailers: Vec<_> = trailer
+        .iter()
+        .map(|(k, v)| abi::envoy_dynamic_module_type_module_http_header {
+          key_ptr: k.as_ptr() as *const c_char,
+          key_length: k.len(),
+          value_ptr: v.as_ptr() as *const c_char,
+          value_length: v.len(),
+        })
+        .collect();
+      let sent = [
+        envoy_dynamic_module_v2_callback_http_stream_send_data(obj, id, buf(b"z"), false),
+        envoy_dynamic_module_v2_callback_http_stream_send_trailers(
+          obj,
+          id,
+          trailers.as_mut_ptr(),
+          trailers.len(),
+        ),
+        envoy_dynamic_module_v2_callback_http_stream_send_data(obj, id + 1, buf(b"z"), true),
+        envoy_dynamic_module_v2_callback_http_stream_send_trailers(
+          obj,
+          id + 1,
+          std::ptr::null_mut(),
+          0,
+        ),
+      ];
+      envoy_dynamic_module_v2_callback_http_filter_reset_http_stream(obj, id);
+      let after_reset =
+        envoy_dynamic_module_v2_callback_http_stream_send_data(obj, id, buf(b""), true);
+      (started, sent, after_reset)
+    });
+    assert_eq!(results, ([0, 1], [true, true, false, false], false));
+    assert_eq!(id, 1);
+    let request = &f.cb.state.callouts[0];
+    assert_eq!(
+      (request.stream, &request.body[..], request.timeout_ms),
+      (Some(false), &b"xy"[..], 5)
+    );
+    assert_eq!(request.headers.get(b":authority"), Some(&b"h"[..]));
+    let ops = &f.cb.state.http_stream_ops;
+    assert_eq!(ops.len(), 3);
+    assert!(matches!(
+      &ops[1],
+      crate::stream::HttpStreamOp::Trailers { trailers, .. } if trailers.get(b"x-t") == Some(&b"1"[..])
+    ));
+    assert_eq!(
+      ops[2],
+      crate::stream::HttpStreamOp::Reset {
+        filter: 0,
+        stream_id: 1
+      }
+    );
   }
 
   #[test]

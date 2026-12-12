@@ -1892,6 +1892,63 @@ fn callout_cases() -> Vec<Case> {
   ]
 }
 
+fn stream_cases() -> Vec<Case> {
+  let stream = |extra: &str| req("/", &format!("Host: example.com\r\nx-stream: {extra}\r\n"));
+  vec![
+    (
+      "stream_continues_the_request",
+      vec![stream("backend /"), get("/")],
+    ),
+    (
+      "stream_responses",
+      vec![
+        stream("backend /no-content"),
+        stream("backend /repeated"),
+        stream("backend /chunked"),
+        stream("backend /until-close"),
+        stream("backend /continue"),
+        stream("backend /close"),
+      ],
+    ),
+    (
+      "stream_posts_a_body",
+      vec![stream("backend /echo 5000\r\nx-stream-body: hello")],
+    ),
+    (
+      // Envoy sends what comes before the connection is ready in one piece, so the stream needs a
+      // new connection, which `fresh` always makes it.
+      "stream_sends_more_and_trailers",
+      vec![stream(
+        "fresh /echo 5000\r\nx-stream-body: hello\r\nx-stream-open: 1",
+      )],
+    ),
+    (
+      "stream_failures",
+      vec![
+        stream("backend /reset"),
+        stream("backend /garbage"),
+        stream("backend /truncated"),
+        stream("dead /"),
+        stream("backend /slow 300"),
+        stream("backend /slow-body 300"),
+      ],
+    ),
+    (
+      "streams_that_cannot_start",
+      vec![stream("missing /"), stream("empty /"), stream("backend -")],
+    ),
+    (
+      "stream_reset_by_the_filter",
+      vec![
+        // Envoy writes the request at once on an idle pooled connection, which then reaches
+        // the backend despite the reset.
+        stream("dead /\r\nx-stream-reset: start"),
+        stream("backend /\r\nx-stream-reset: headers"),
+      ],
+    ),
+  ]
+}
+
 fn cookie_cases() -> Vec<Case> {
   let with = |cookies: &str| vec![req("/cookie", &format!("Host: example.com\r\n{cookies}"))];
   vec![
@@ -2197,6 +2254,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(cookie_cases());
   cases.extend(async_cases());
   cases.extend(callout_cases());
+  cases.extend(stream_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());
   cases.extend(grpc_cases());
@@ -2387,11 +2445,14 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
       }
       let mut v1 = observe(&envoy, &backend, Hcm::V1, &steps);
       let mut v2 = observe(&envoy, &backend, Hcm::V2, &steps);
-      if name.starts_with("mirror") || name.starts_with("callout") {
+      if ["mirror", "callout", "stream"]
+        .iter()
+        .any(|p| name.starts_with(p))
+      {
         for v in [&mut v1, &mut v2] {
           // A mirror request and the request it mirrors race to the backend. The HCM appends the
-          // node's address to the `x-forwarded-for` of mirrors and callouts, where HCM v2 appends
-          // the listener's.
+          // node's address to the `x-forwarded-for` of mirrors, callouts and streams, where HCM v2
+          // appends the listener's.
           if name.starts_with("mirror") {
             v.upstream.sort();
           }
