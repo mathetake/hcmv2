@@ -28,6 +28,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `/repeated`: 200 with repeated headers, some of which Envoy keeps inline.
 /// - `/slow...`: 200 after a second.
 /// - `/slow-body...`: the head and part of a chunked body, the rest after a second.
+/// - `/two-chunks`: the head and a 3-byte chunk, then after 200ms another and the end.
 /// - `/r/...`: for retries, depending on what the path contains, when the request says it is the
 ///   first attempt (`x-envoy-attempt-count: 1`): `fail-first` gets 503, `reset-first` a closed
 ///   connection, `slow-first` its response after a second, `conflict-first` 409, `header-first` 200
@@ -93,6 +94,12 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       if conn.write_all(response).is_err() || close {
         return;
       }
+      continue;
+    }
+    if path == "/two-chunks" {
+      let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n");
+      std::thread::sleep(std::time::Duration::from_millis(200));
+      let _ = conn.write_all(b"3\r\ndef\r\n0\r\n\r\n");
       continue;
     }
     if path.starts_with("/slow-body") {
@@ -497,6 +504,12 @@ const ROUTE_CONFIG: &str = r#"route_config:
     - match: {path: "/exact"}
       route: {cluster: backend}
       request_headers_to_add: [{header: {key: x-route, value: exact}}]
+    - match: {prefix: "/raised-buffer"}
+      route: {cluster: backend}
+      request_body_buffer_limit: 2097152
+    - match: {prefix: "/lowered-buffer"}
+      route: {cluster: backend}
+      request_body_buffer_limit: 4
     - match: {prefix: "/direct"}
       direct_response: {status: 418, body: {inline_string: "teapot"}}
       response_headers_to_add: [{header: {key: x-direct, value: "1"}}]

@@ -3,7 +3,9 @@
 //! `x-recorder-resp: 1` to responses, and replies to requests with an `x-deny` header: with the
 //! status it names, or 403. With `x-body: buffer` it buffers the request body and sends it on
 //! bracketed, with `x-body: add` it adds a body to a headers-only request, and with `x-body: resp`
-//! it buffers the response body and appends `!`, recording the bodies it sees.
+//! it buffers the response body and appends `!`, recording the bodies it sees; `x-body: hold`
+//! does the same but also stops the response headers until the body is in. With
+//! `x-buffer-limit` it records the stream's buffer limit and sets it to the header's value.
 //!
 //! The compatibility tests run it in both HCMs, so the same logic is exported under both symbol
 //! namespaces by [`export_recorder!`]: `hcm_v2_recorder_v1` uses Envoy's `envoy_dynamic_module_*`
@@ -84,6 +86,8 @@ pub struct Callbacks {
   pub drain_body: unsafe extern "C" fn(*mut c_void, u32, usize) -> bool,
   pub received_buffered_request_body: unsafe extern "C" fn(*mut c_void) -> bool,
   pub received_buffered_response_body: unsafe extern "C" fn(*mut c_void) -> bool,
+  pub get_buffer_limit: unsafe extern "C" fn(*mut c_void) -> u64,
+  pub set_buffer_limit: unsafe extern "C" fn(*mut c_void, u64),
 }
 
 /// The body of `body_type`, if the running hook has it.
@@ -242,6 +246,25 @@ impl Recorder {
         Buffer::of(b"1"),
       )
     };
+    let mut limit = Buffer::NULL;
+    if (cb.get_header)(
+      envoy,
+      REQUEST_HEADERS,
+      Buffer::of(b"x-buffer-limit"),
+      &mut limit,
+      0,
+      std::ptr::null_mut(),
+    ) {
+      let limit = std::str::from_utf8(limit.bytes())
+        .ok()
+        .and_then(|l| l.parse().ok());
+      if let Some(limit) = limit {
+        self
+          .events
+          .push(format!("buffer_limit={}", (cb.get_buffer_limit)(envoy)));
+        (cb.set_buffer_limit)(envoy, limit);
+      }
+    }
     let mut mode = Buffer::NULL;
     if (cb.get_header)(
       envoy,
@@ -324,7 +347,7 @@ impl Recorder {
         Buffer::of(b"1"),
       )
     };
-    if self.body_mode == b"resp" {
+    if self.buffers_response() {
       (cb.set_header)(
         envoy,
         RESPONSE_HEADERS,
@@ -332,13 +355,20 @@ impl Recorder {
         Buffer::NULL,
       );
     }
+    if self.body_mode == b"hold" && !eos {
+      return STOP_ITERATION;
+    }
     CONTINUE
+  }
+
+  fn buffers_response(&self) -> bool {
+    self.body_mode == b"resp" || self.body_mode == b"hold"
   }
 
   /// # Safety
   /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
   pub unsafe fn response_body(&mut self, cb: &Callbacks, envoy: *mut c_void, eos: bool) -> u32 {
-    if self.body_mode != b"resp" {
+    if !self.buffers_response() {
       self.events.push(format!("response_body(eos={eos})"));
       return CONTINUE;
     }
@@ -433,6 +463,10 @@ macro_rules! export_recorder {
         fn received_buffered_request_body(envoy: *mut c_void) -> bool;
         #[link_name = concat!($prefix, "callback_http_received_buffered_response_body")]
         fn received_buffered_response_body(envoy: *mut c_void) -> bool;
+        #[link_name = concat!($prefix, "callback_http_get_buffer_limit")]
+        fn get_buffer_limit(envoy: *mut c_void) -> u64;
+        #[link_name = concat!($prefix, "callback_http_set_buffer_limit")]
+        fn set_buffer_limit(envoy: *mut c_void, limit: u64);
         #[link_name = concat!($prefix, "callback_http_send_response")]
         fn send_response(
           envoy: *mut c_void,
@@ -457,6 +491,8 @@ macro_rules! export_recorder {
         drain_body,
         received_buffered_request_body,
         received_buffered_response_body,
+        get_buffer_limit,
+        set_buffer_limit,
       };
 
       #[export_name = concat!($prefix, "on_program_init")]
@@ -602,6 +638,7 @@ mod tests {
     static SENT: RefCell<Option<u32>> = const { RefCell::new(None) };
     static SET: RefCell<Vec<(u32, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
     static BODIES: RefCell<[Option<Vec<u8>>; 4]> = const { RefCell::new([None, None, None, None]) };
+    static LIMIT: RefCell<u64> = const { RefCell::new(1024) };
   }
 
   // A fake host whose request headers are `DENY` when `envoy` is non-null and empty otherwise.
@@ -614,6 +651,9 @@ mod tests {
   const BUFFER: [(&[u8], &[u8]); 2] = [(b":path", b"/"), (b"x-body", b"buffer")];
   const ADD: [(&[u8], &[u8]); 1] = [(b"x-body", b"add")];
   const RESP: [(&[u8], &[u8]); 1] = [(b"x-body", b"resp")];
+  const LIMITED: [(&[u8], &[u8]); 1] = [(b"x-buffer-limit", b"5")];
+  const BAD_LIMIT: [(&[u8], &[u8]); 1] = [(b"x-buffer-limit", b"-1")];
+  const HOLD: [(&[u8], &[u8]); 1] = [(b"x-body", b"hold")];
 
   fn headers_of(envoy: *mut c_void, header_type: u32) -> &'static [(&'static [u8], &'static [u8])] {
     if header_type != REQUEST_HEADERS {
@@ -624,6 +664,9 @@ mod tests {
       1 => &BUFFER,
       2 => &ADD,
       3 => &RESP,
+      4 => &LIMITED,
+      5 => &BAD_LIMIT,
+      6 => &HOLD,
       _ => &DENY,
     }
   }
@@ -755,6 +798,14 @@ mod tests {
     SENT.with(|s| *s.borrow_mut() = Some(status));
   }
 
+  unsafe extern "C" fn get_buffer_limit(_: *mut c_void) -> u64 {
+    LIMIT.with(|l| *l.borrow())
+  }
+
+  unsafe extern "C" fn set_buffer_limit(_: *mut c_void, limit: u64) {
+    LIMIT.with(|l| *l.borrow_mut() = limit);
+  }
+
   const CB: Callbacks = Callbacks {
     get_header,
     get_headers_size,
@@ -768,6 +819,8 @@ mod tests {
     drain_body,
     received_buffered_request_body: received_buffered,
     received_buffered_response_body: received_buffered,
+    get_buffer_limit,
+    set_buffer_limit,
   };
 
   fn recorder_writing_to(path: &std::path::Path) -> Recorder {
@@ -776,6 +829,39 @@ mod tests {
       events: Vec::new(),
       body_mode: Vec::new(),
     }
+  }
+
+  #[test]
+  fn holds_the_response_headers_until_the_body_is_in() {
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(6), true), CONTINUE);
+      assert_eq!(r.response_headers(&CB, host(6), false), STOP_ITERATION);
+      assert_eq!(r.response_headers(&CB, host(6), true), CONTINUE);
+      set_bodies([None, None, Some(b"ok"), None]);
+      assert_eq!(
+        r.response_body(&CB, host(6), false),
+        STOP_ITERATION_AND_BUFFER
+      );
+    }
+  }
+
+  #[test]
+  fn records_and_sets_the_buffer_limit() {
+    let mut r = recorder_writing_to(std::path::Path::new(""));
+    unsafe {
+      assert_eq!(r.request_headers(&CB, host(5), false), CONTINUE);
+      assert_eq!(get_buffer_limit(host(5)), 1024);
+      assert_eq!(r.request_headers(&CB, host(4), false), CONTINUE);
+      assert_eq!(get_buffer_limit(host(4)), 5);
+    }
+    assert_eq!(
+      r.events
+        .iter()
+        .filter(|e| e.starts_with("buffer_limit"))
+        .collect::<Vec<_>>(),
+      ["buffer_limit=1024"]
+    );
   }
 
   #[test]

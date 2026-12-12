@@ -1597,7 +1597,7 @@ fn the_router_consumes_its_request_headers() {
   assert!(h.contains(b"x-envoy-other"));
 }
 
-fn forwarded(d: Decision) -> (Option<RetryState>, u64) {
+fn forwarded(d: Decision) -> (Option<RetryState>, Option<u64>) {
   match d {
     Decision::Forward {
       retry,
@@ -1664,13 +1664,33 @@ fn request_body_buffer_limits() {
       let mut vh = vhost("vh", &["*"], vec![r]);
       vh.request_body_buffer_limit = vh_new.map(|v| with(|w: &mut UInt64Value| w.value = v));
       vh.per_request_buffer_limit_bytes = vh_old.map(|v| with(|w: &mut UInt32Value| w.value = v));
-      forwarded(decide(&table(vec![vh]), &mut req("a", "/"))).1
+      let t = table(vec![vh]);
+      let mut h = req("a", "/");
+      let selected = t.route(&h, 0).unwrap();
+      let limit = forwarded(decide(&t, &mut h)).1;
+      assert_eq!(t.request_body_buffer_limit(&selected), limit);
+      limit
     };
-  assert_eq!(limits(None, None, None, None), 1024 * 1024);
-  assert_eq!(limits(None, Some(4), None, None), 4);
-  assert_eq!(limits(None, Some(4), None, Some(3)), 3);
-  assert_eq!(limits(Some(2), Some(4), None, Some(3)), 2);
-  assert_eq!(limits(Some(2), Some(4), Some(1), Some(3)), 1);
+  assert_eq!(limits(None, None, None, None), None);
+  assert_eq!(limits(None, Some(4), None, None), Some(4));
+  assert_eq!(limits(None, Some(4), None, Some(3)), Some(3));
+  assert_eq!(limits(Some(2), Some(4), None, Some(3)), Some(2));
+  assert_eq!(limits(Some(2), Some(4), Some(1), Some(3)), Some(1));
+}
+
+#[test]
+#[allow(deprecated)]
+fn only_a_route_that_forwards_has_a_buffer_limit() {
+  let mut r = route(
+    prefix("/"),
+    Action::DirectResponse(with(|d: &mut DirectResponseAction| d.status = 200)),
+  );
+  r.request_body_buffer_limit = Some(with(|w: &mut UInt64Value| w.value = 9));
+  let mut vh = vhost("vh", &["*"], vec![r]);
+  vh.per_request_buffer_limit_bytes = Some(with(|w: &mut UInt32Value| w.value = 4));
+  let t = table(vec![vh]);
+  let selected = t.route(&req("a", "/"), 0).unwrap();
+  assert_eq!(t.request_body_buffer_limit(&selected), None);
 }
 
 #[test]

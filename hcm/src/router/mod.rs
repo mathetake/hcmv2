@@ -359,8 +359,9 @@ pub enum Decision {
     timeouts: Timeouts,
     /// The request's retries, if it may be retried.
     retry: Option<RetryState>,
-    /// How much of the request body the router keeps for retries, `calculateEffectiveBufferLimit`.
-    buffer_limit: u64,
+    /// The route's request body buffer limit, which `calculateEffectiveBufferLimit` prefers to
+    /// the stream's for the body the router keeps for retries.
+    buffer_limit: Option<u64>,
   },
   /// Reply locally, as the router's `sendLocalReply` does.
   Reply {
@@ -548,6 +549,17 @@ impl RouteTable {
     }
   }
 
+  /// `requestBodyBufferLimit`: the request body buffer limit the route that forwards sets, if any.
+  pub fn request_body_buffer_limit(&self, s: &Selected) -> Option<u64> {
+    let (route, _) = self.forward(s)?;
+    let vh = &self.vhosts[s.vhost];
+    route
+      .request_body_buffer_limit
+      .or(vh.request_body_buffer_limit)
+      .or(route.per_request_buffer_limit)
+      .or(vh.per_request_buffer_limit)
+  }
+
   /// The route's `idle_timeout`, which takes the place of the stream idle timeout.
   pub fn stream_idle_timeout(&self, s: &Selected) -> Option<u64> {
     self.forward(s).and_then(|(_, f)| f.idle_timeout_ms)
@@ -660,8 +672,7 @@ impl RouteTable {
           .request_body_buffer_limit
           .or(vh.request_body_buffer_limit)
           .or(route.per_request_buffer_limit)
-          .or(vh.per_request_buffer_limit)
-          .unwrap_or(DEFAULT_BUFFER_LIMIT);
+          .or(vh.per_request_buffer_limit);
         return Decision::Forward {
           cluster,
           timeouts,
@@ -873,9 +884,6 @@ const CONSUMED_HEADERS: &[&[u8]] = &[
 ];
 
 pub const ATTEMPT_COUNT: &[u8] = b"x-envoy-attempt-count";
-
-/// The stream buffer limit, which is the listener's default `per_connection_buffer_limit_bytes`.
-const DEFAULT_BUFFER_LIMIT: u64 = 1024 * 1024;
 
 /// `FilterUtility::setTimeoutHeaders`: tells the upstream how long it has.
 fn set_timeout_headers(

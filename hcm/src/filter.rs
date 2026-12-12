@@ -78,6 +78,13 @@ pub trait FilterCallbacks {
   fn cluster_name(&mut self) -> Option<&str> {
     None
   }
+  /// How much a filter may buffer in either direction before the stream ends with a 413 for the
+  /// request or a 500 for the response; 0 for no limit.
+  fn buffer_limit(&self) -> u64 {
+    0
+  }
+  /// Sets the stream's buffer limit for both directions.
+  fn set_buffer_limit(&mut self, _limit: u64) {}
 }
 
 /// One filter instance for one stream. Every hook has a default that continues.

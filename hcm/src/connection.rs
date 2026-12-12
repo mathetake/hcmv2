@@ -230,6 +230,7 @@ pub struct Connection {
   /// Set by an error reply: the response says `connection: close` and the connection closes after.
   closing: bool,
   downstream: DownstreamConnection,
+  buffer_limit: u32,
   /// The armed timers and their tokens.
   timers: Vec<(Timer, u64)>,
   next_timer_token: u64,
@@ -286,6 +287,7 @@ impl Connection {
       closed: false,
       closing: false,
       downstream: DownstreamConnection::default(),
+      buffer_limit: DEFAULT_BUFFER_LIMIT,
       timers: Vec::new(),
       next_timer_token: 0,
       deadlines: Vec::new(),
@@ -316,6 +318,11 @@ impl Connection {
   }
 
   /// The downstream connection's addresses and TLS state, which request headers depend on.
+  /// The connection's buffer limit, which each stream's filters start with; 0 for none.
+  pub fn set_buffer_limit(&mut self, limit: u32) {
+    self.buffer_limit = limit;
+  }
+
   pub fn set_downstream(&mut self, downstream: DownstreamConnection) {
     self.downstream = downstream;
   }
@@ -685,6 +692,7 @@ impl Connection {
       .is_some_and(|h| h.get(b":method") == Some(b"HEAD"));
     let state = StreamState {
       request_headers,
+      buffer_limit: u64::from(self.buffer_limit),
       ..Default::default()
     };
     let is_grpc = state
@@ -863,7 +871,11 @@ impl Connection {
               stream.timeouts = timeouts;
               stream.kept_body = retry.as_ref().filter(|r| r.enabled()).map(|_| Vec::new());
               stream.retry = retry;
-              stream.buffer_limit = buffer_limit;
+              stream.buffer_limit =
+                buffer_limit.unwrap_or(match stream.chain.state().buffer_limit {
+                  0 => u64::MAX,
+                  limit => limit,
+                });
             },
           }
           let h = stream
@@ -1560,6 +1572,9 @@ fn early_rejection(h: &HeaderMap) -> Option<(u32, &'static str)> {
 
 const GRPC_DEADLINE_EXCEEDED: u32 = 4;
 
+/// The default `per_connection_buffer_limit_bytes` of a listener.
+const DEFAULT_BUFFER_LIMIT: u32 = 1024 * 1024;
+
 /// A local reply from the router, which no filter sent, so every encoder filter sees it.
 fn router_reply(status: u32, body: String, details: String) -> LocalReplyRequest {
   router_reply_with(status, body.into_bytes(), vec![], &details)
@@ -1726,7 +1741,7 @@ mod tests {
     }
   }
 
-  #[derive(Clone, Copy, Default)]
+  #[derive(Clone, Copy, Default, PartialEq, Eq)]
   enum Behavior {
     #[default]
     Pass,
@@ -1734,6 +1749,8 @@ mod tests {
     Annotate,
     /// Sends a 403 when the request has `x-deny`.
     Deny,
+    /// Buffers whole bodies, as Envoy's buffer filter does.
+    Buffer,
   }
 
   struct TestFilter {
@@ -1767,6 +1784,7 @@ mod tests {
           });
           return HeadersStatus::StopIteration;
         },
+        Behavior::Buffer if !end_stream => return HeadersStatus::StopIteration,
         _ => {},
       }
       HeadersStatus::Continue
@@ -1774,6 +1792,9 @@ mod tests {
 
     fn on_request_body(&mut self, _cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
       self.log(&format!("req_body({end_stream})"));
+      if self.behavior == Behavior::Buffer && !end_stream {
+        return DataStatus::StopIterationAndBuffer;
+      }
       DataStatus::Continue
     }
 
@@ -1783,16 +1804,22 @@ mod tests {
       end_stream: bool,
     ) -> HeadersStatus {
       self.log(&format!("resp_headers({end_stream})"));
-      if let Behavior::Annotate = self.behavior {
-        cb.headers_mut(HeaderKind::ResponseHeaders)
+      match self.behavior {
+        Behavior::Annotate => cb
+          .headers_mut(HeaderKind::ResponseHeaders)
           .unwrap()
-          .add(b"x-filter-resp", b"1");
+          .add(b"x-filter-resp", b"1"),
+        Behavior::Buffer if !end_stream => return HeadersStatus::StopIteration,
+        _ => {},
       }
       HeadersStatus::Continue
     }
 
     fn on_response_body(&mut self, _cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
       self.log(&format!("resp_body({end_stream})"));
+      if self.behavior == Behavior::Buffer && !end_stream {
+        return DataStatus::StopIterationAndBuffer;
+      }
       DataStatus::Continue
     }
 
@@ -3161,6 +3188,91 @@ mod tests {
       text(&c.on_upstream_data(1, UNAVAILABLE, false)),
       vec!["RELEASE1"]
     );
+  }
+
+  #[test]
+  fn the_connection_buffer_limit_bounds_the_retry_buffer() {
+    let run = |connection_limit: u32, routes| {
+      let (mut c, _) = connection_with_routes(Behavior::Pass, routes);
+      c.set_buffer_limit(connection_limit);
+      c.on_downstream_data(POST, false);
+      c.on_downstream_data(b"abcd", false);
+      c.on_upstream_ready(1);
+      text(&c.on_upstream_data(1, UNAVAILABLE, false))
+    };
+    let t = run(3, retry_routes("5xx", |_| {}));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 503 "), "{t:?}");
+    assert_eq!(run(4, retry_routes("5xx", |_| {})), vec!["RELEASE1"]);
+    assert_eq!(run(0, retry_routes("5xx", |_| {})), vec!["RELEASE1"]);
+    assert_eq!(run(3, buffer_limited(4)), vec!["RELEASE1"]);
+    let t = run(4, buffer_limited(3));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 503 "), "{t:?}");
+  }
+
+  #[test]
+  fn a_buffered_request_body_over_the_buffer_limit_is_a_413() {
+    let (mut c, log) = connection(Behavior::Buffer);
+    c.set_buffer_limit(3);
+    c.on_downstream_data(
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\n",
+      false,
+    );
+    assert_eq!(
+      text(&c.on_downstream_data(b"abc", false)),
+      Vec::<String>::new()
+    );
+    let a = c.on_downstream_data(b"d", false);
+    assert_eq!(
+      text(&a),
+      vec![
+        "DOWN:HTTP/1.1 413 Payload Too Large\r\ncontent-length: 17\r\ncontent-type: \
+         text/plain\r\ndate: DATE\r\nserver: envoy\r\nconnection: close\r\n\r\nPayload Too Large",
+        "CLOSE_DELAYED"
+      ]
+    );
+    assert!(log
+      .lock()
+      .unwrap()
+      .contains(&"local_reply(413)".to_string()));
+  }
+
+  #[test]
+  fn a_buffered_request_body_at_the_buffer_limit_goes_upstream() {
+    let (mut c, _) = connection(Behavior::Buffer);
+    c.set_buffer_limit(4);
+    c.on_downstream_data(POST, false);
+    let a = c.on_downstream_data(b"abcd", false);
+    assert!(
+      a.iter()
+        .any(|a| matches!(a, Action::UpstreamConnect { .. })),
+      "{a:?}"
+    );
+  }
+
+  #[test]
+  fn a_buffered_response_body_over_the_buffer_limit_is_a_500() {
+    let (mut c, log) = connection(Behavior::Buffer);
+    c.set_buffer_limit(3);
+    c.on_downstream_data(GET, false);
+    c.on_upstream_ready(1);
+    let a = c.on_upstream_data(
+      1,
+      b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nabcd",
+      false,
+    );
+    let t = text(&a);
+    assert!(
+      t[0].starts_with(
+        "DOWN:HTTP/1.1 500 Internal Server Error\r\ncontent-length: 21\r\ncontent-type: \
+         text/plain\r\n"
+      ),
+      "{t:?}"
+    );
+    assert!(t[0].ends_with("\r\n\r\nInternal Server Error"), "{t:?}");
+    assert!(log
+      .lock()
+      .unwrap()
+      .contains(&"local_reply(500)".to_string()));
   }
 
   #[test]

@@ -254,6 +254,7 @@ fn failure(reason: FailureReason) -> UpstreamFailure {
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   fn on_new_connection(&mut self, envoy: &mut ENF) -> DataStatus {
     envoy.set_delayed_close_timeout(self.delayed_close_timeout);
+    self.connection.set_buffer_limit(envoy.get_buffer_limit());
     let address = |(ip, port): (String, u32)| {
       let ip = ip.parse::<std::net::IpAddr>().ok()?;
       Some(std::net::SocketAddr::new(ip, u16::try_from(port).ok()?))

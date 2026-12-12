@@ -59,11 +59,17 @@ struct Held {
   trailers: bool,
   /// The filter returned StopAll*, so held data has not been through its body hook yet.
   stop_all: bool,
+  /// The filter returned StopAllIterationAndWatermark.
+  watermark: bool,
 }
 
 impl Held {
   fn is_empty(&self) -> bool {
     self.headers.is_none() && self.data.is_none() && !self.trailers
+  }
+
+  fn data_len(&self) -> u64 {
+    self.data.as_ref().map_or(0, |(d, _)| d.len() as u64)
   }
 
   fn append_data(&mut self, data: Vec<u8>, end_stream: bool) {
@@ -84,12 +90,18 @@ struct DirState {
   headers_emitted: bool,
   end_emitted: bool,
   aborted: bool,
+  /// Envoy's `decoder_filters_streaming_`/`encoder_filters_streaming_`: a buffer over the limit
+  /// calls for backpressure rather than a local reply.
+  streaming: bool,
+  /// The buffer went over the limit, its watermark buffer's `above_high_watermark_called_`.
+  above_limit: bool,
 }
 
 impl DirState {
   fn new(n: usize) -> Self {
     Self {
       held: (0 .. n).map(|_| Held::default()).collect(),
+      streaming: true,
       ..Default::default()
     }
   }
@@ -268,6 +280,34 @@ impl FilterChain {
     self.state.local_reply.is_some()
   }
 
+  /// The watermark callback of Envoy's buffer for the filter at `pos`: a buffer over the limit
+  /// that is not streaming ends the stream with `requestDataTooLarge`'s 413, or
+  /// `responseDataTooLarge`'s 500. HCM v2 applies no backpressure to a streaming one.
+  fn check_buffer(&mut self, dir: Direction, pos: usize) {
+    let limit = self.state.buffer_limit;
+    let d = self.dir_mut(dir);
+    if limit == 0 || d.above_limit || d.held[pos].data_len() <= limit {
+      return;
+    }
+    d.above_limit = true;
+    if d.streaming {
+      return;
+    }
+    let (status, body, details) = match dir {
+      Direction::Decode => (413, "Payload Too Large", "request_payload_too_large"),
+      Direction::Encode => (500, "Internal Server Error", "response_payload_too_large"),
+    };
+    // The filter manager sends the reply, so every encoder filter sees it.
+    self.state.request_local_reply(LocalReplyRequest {
+      filter_index: usize::MAX,
+      status,
+      headers: Vec::new(),
+      body: body.as_bytes().to_vec(),
+      details: details.to_string(),
+      grpc_status: None,
+    });
+  }
+
   /// Hands the filter at `pos` the body it buffers in `dir`, for the hook about to run.
   fn enter_hook(&mut self, dir: Direction, pos: usize, can_buffer: bool) {
     let held = match dir {
@@ -400,6 +440,7 @@ impl FilterChain {
                 held.headers = Some(false);
                 held.data = Some((body, true));
                 held.stop_all = true;
+                held.watermark = status == HeadersStatus::StopAllIterationAndWatermark;
               },
             }
             return Flow::Continue;
@@ -422,36 +463,59 @@ impl FilterChain {
               let held = &mut self.dir_mut(dir).held[pos];
               held.headers = Some(eos);
               held.stop_all = true;
+              held.watermark = status == HeadersStatus::StopAllIterationAndWatermark;
               return Flow::Continue;
             },
           }
         },
         Frame::Data(data, eos) => {
-          let held = &mut self.dir_mut(dir).held[pos];
+          let d = self.dir_mut(dir);
+          let held = &mut d.held[pos];
           if held.stop_all {
+            d.streaming = held.watermark;
             held.append_data(data, eos);
-            return Flow::Continue;
+            self.check_buffer(dir, pos);
+            return if self.local_reply_pending() {
+              Flow::Abort
+            } else {
+              Flow::Continue
+            };
           }
           let had_held = !held.is_empty();
           self.enter_hook(dir, pos, true);
           let (status, data) = self.call_body(dir, idx, data, eos);
           let started = self.leave_hook(dir, pos);
+          let had_held = had_held || started.is_some();
+          if let Some(body) = started {
+            // Envoy's `addDecodedData` from a module streams.
+            self.dir_mut(dir).streaming = true;
+            self.dir_mut(dir).held[pos].data = Some((body, false));
+          }
+          self.check_buffer(dir, pos);
           if self.local_reply_pending() {
             return Flow::Abort;
           }
-          let had_held = had_held || started.is_some();
-          if let Some(body) = started {
-            self.dir_mut(dir).held[pos].data = Some((body, false));
-          }
           match status {
             DataStatus::Continue if had_held => {
+              // Envoy buffers the chunk before it continues, so the buffer is checked first.
               self.dir_mut(dir).held[pos].append_data(data, eos);
+              self.check_buffer(dir, pos);
+              if self.local_reply_pending() {
+                return Flow::Abort;
+              }
               return self.release(dir, pos, out);
             },
             DataStatus::Continue => Frame::Data(data, eos),
             DataStatus::StopIterationAndBuffer | DataStatus::StopIterationAndWatermark => {
-              self.dir_mut(dir).held[pos].append_data(data, eos);
-              return Flow::Continue;
+              let d = self.dir_mut(dir);
+              d.streaming = status == DataStatus::StopIterationAndWatermark;
+              d.held[pos].append_data(data, eos);
+              self.check_buffer(dir, pos);
+              return if self.local_reply_pending() {
+                Flow::Abort
+              } else {
+                Flow::Continue
+              };
             },
             DataStatus::StopIterationNoBuffer => {
               if eos {
@@ -478,10 +542,15 @@ impl FilterChain {
           // the data to the filters after it, before the trailers; a stopped filter buffers it.
           if let Some(body) = started {
             if had_held {
+              self.dir_mut(dir).streaming = true;
               self.dir_mut(dir).held[pos].data = Some((body, false));
             } else if self.deliver(dir, pos + 1, Frame::Data(body, false), out) == Flow::Abort {
               return Flow::Abort;
             }
+          }
+          self.check_buffer(dir, pos);
+          if self.local_reply_pending() {
+            return Flow::Abort;
           }
           match status {
             TrailersStatus::Continue if had_held => {
@@ -504,7 +573,9 @@ impl FilterChain {
 
   /// Sends the frames held at `pos` on, in order.
   fn release(&mut self, dir: Direction, pos: usize, out: &mut Vec<ChainOutput>) -> Flow {
-    let held = std::mem::take(&mut self.dir_mut(dir).held[pos]);
+    let d = self.dir_mut(dir);
+    let held = std::mem::take(&mut d.held[pos]);
+    d.above_limit = false;
     // Data held by StopAll* has not been through this filter's body hook yet.
     let body_start = if held.stop_all { pos } else { pos + 1 };
     if let Some(eos) = held.headers {
@@ -691,6 +762,14 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn cluster_name(&mut self) -> Option<&str> {
     self.state.route().and_then(|s| s.cluster())
+  }
+
+  fn buffer_limit(&self) -> u64 {
+    self.state.buffer_limit
+  }
+
+  fn set_buffer_limit(&mut self, limit: u64) {
+    self.state.buffer_limit = limit;
   }
 }
 
@@ -954,6 +1033,298 @@ mod tests {
 
   fn hook(f: impl Fn(&mut dyn FilterCallbacks, &str, bool) + 'static) -> Option<Hook> {
     Some(Rc::new(f))
+  }
+
+  fn limited(scripts: Vec<Script>, limit: u64) -> (FilterChain, Log) {
+    let (mut c, log) = chain(scripts);
+    c.state_mut().buffer_limit = limit;
+    (c, log)
+  }
+
+  fn reply(body: &str) -> Vec<ChainOutput> {
+    vec![
+      ChainOutput::ResponseHeaders { end_stream: false },
+      ChainOutput::ResponseData {
+        data: body.as_bytes().to_vec(),
+        end_stream: true,
+      },
+    ]
+  }
+
+  fn status(c: &FilterChain) -> String {
+    let h = c.state().response_headers.as_ref().unwrap();
+    String::from_utf8_lossy(h.get(b":status").unwrap()).into_owned()
+  }
+
+  fn buffering(statuses: Vec<DataStatus>) -> Script {
+    Script {
+      request_body: statuses,
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn a_buffered_request_body_over_the_limit_is_a_413() {
+    let (mut c, log) = limited(
+      vec![
+        buffering(vec![DataStatus::StopIterationAndBuffer; 3]),
+        Script::default(),
+      ],
+      4,
+    );
+    c.decode_headers(false);
+    assert_eq!(c.decode_data(b"ab".to_vec(), false), vec![]);
+    assert_eq!(c.decode_data(b"cd".to_vec(), false), vec![]);
+    take(&log);
+    assert_eq!(
+      c.decode_data(b"e".to_vec(), false),
+      reply("Payload Too Large")
+    );
+    assert_eq!(status(&c), "413");
+    assert_eq!(
+      take(&log),
+      [
+        "a:req_body(e,false)",
+        "a:local_reply(413,request_payload_too_large,false)",
+        "b:local_reply(413,request_payload_too_large,false)",
+        "b:resp_headers(false)",
+        "a:resp_headers(false)",
+        "b:resp_body(Payload Too Large,true)",
+        "a:resp_body(Payload Too Large,true)",
+      ]
+    );
+    assert_eq!(c.decode_data(b"f".to_vec(), true), vec![]);
+  }
+
+  #[test]
+  fn the_chunk_a_stopped_filter_continues_with_counts_toward_the_limit() {
+    let run = |chunk: &str| {
+      let (mut c, _) = limited(
+        vec![buffering(vec![
+          DataStatus::StopIterationAndBuffer,
+          DataStatus::Continue,
+        ])],
+        4,
+      );
+      c.decode_headers(false);
+      assert_eq!(c.decode_data(b"abc".to_vec(), false), vec![]);
+      c.decode_data(chunk.as_bytes().to_vec(), true)
+    };
+    assert_eq!(run("d"), vec![data("abcd", true)]);
+    assert_eq!(run("de"), reply("Payload Too Large"));
+  }
+
+  #[test]
+  fn there_is_no_buffer_limit_at_zero() {
+    let (mut c, _) = limited(
+      vec![buffering(vec![
+        DataStatus::StopIterationAndBuffer,
+        DataStatus::Continue,
+      ])],
+      0,
+    );
+    c.decode_headers(false);
+    assert_eq!(c.decode_data(vec![b'x'; 1 << 20], false), vec![]);
+    assert_eq!(c.decode_data(b"y".to_vec(), true).len(), 1);
+    assert!(c.state().local_reply.is_none());
+  }
+
+  #[test]
+  fn a_watermark_buffer_over_the_limit_carries_on() {
+    let (mut c, _) = limited(
+      vec![buffering(vec![
+        DataStatus::StopIterationAndWatermark,
+        DataStatus::StopIterationAndWatermark,
+        DataStatus::Continue,
+      ])],
+      2,
+    );
+    c.decode_headers(false);
+    assert_eq!(c.decode_data(b"abc".to_vec(), false), vec![]);
+    assert_eq!(c.decode_data(b"def".to_vec(), false), vec![]);
+    assert_eq!(
+      c.decode_data(b"g".to_vec(), true),
+      vec![data("abcdefg", true)]
+    );
+  }
+
+  #[test]
+  fn data_held_by_stop_all_counts_toward_the_limit() {
+    let run = |status: HeadersStatus| {
+      let (mut c, log) = limited(
+        vec![Script {
+          request_headers: vec![status],
+          ..Default::default()
+        }],
+        4,
+      );
+      c.decode_headers(false);
+      assert_eq!(c.decode_data(b"abc".to_vec(), false), vec![]);
+      let out = c.decode_data(b"de".to_vec(), false);
+      (out, take(&log))
+    };
+    let (out, log) = run(HeadersStatus::StopAllIterationAndBuffer);
+    assert_eq!(out, reply("Payload Too Large"));
+    assert!(!log.iter().any(|l| l.contains("req_body")), "{log:?}");
+    let (out, _) = run(HeadersStatus::StopAllIterationAndWatermark);
+    assert_eq!(out, vec![]);
+  }
+
+  #[test]
+  fn a_buffered_response_body_over_the_limit_is_a_500_until_headers_are_out() {
+    let respond = |headers: HeadersStatus| {
+      let (mut c, log) = limited(
+        vec![Script {
+          response_headers: vec![headers],
+          response_body: vec![DataStatus::StopIterationAndBuffer; 2],
+          ..Default::default()
+        }],
+        3,
+      );
+      c.decode_headers(true);
+      c.state_mut().response_headers = Some(HeaderMap::new());
+      let mut out = c.encode_headers(false);
+      out.extend(c.encode_data(b"abc".to_vec(), false));
+      out.extend(c.encode_data(b"d".to_vec(), false));
+      (c, out, take(&log))
+    };
+    let (c, out, log) = respond(HeadersStatus::StopIteration);
+    assert_eq!(out, reply("Internal Server Error"));
+    assert_eq!(status(&c), "500");
+    assert!(log.contains(&"a:local_reply(500,response_payload_too_large,false)".to_string()));
+    let (c, out, _) = respond(HeadersStatus::Continue);
+    assert_eq!(
+      out,
+      vec![
+        ChainOutput::ResponseHeaders { end_stream: false },
+        ChainOutput::Reset
+      ]
+    );
+    assert!(c.is_reset());
+  }
+
+  #[test]
+  fn appending_past_the_limit_to_a_buffer_is_a_413() {
+    let (mut c, log) = limited(
+      vec![Script {
+        request_body: vec![DataStatus::StopIterationAndBuffer; 2],
+        hook: hook(|cb, name, _| {
+          if name == "req_body" && cb.body_mut(BodyKind::BufferedRequest).is_some() {
+            assert!(cb.append_body(BodyKind::BufferedRequest, b"xxx"));
+          }
+        }),
+        ..Default::default()
+      }],
+      4,
+    );
+    c.decode_headers(false);
+    assert_eq!(c.decode_data(b"ab".to_vec(), false), vec![]);
+    take(&log);
+    assert_eq!(
+      c.decode_data(b"c".to_vec(), false),
+      reply("Payload Too Large")
+    );
+    assert_eq!(
+      take(&log)[.. 2],
+      [
+        "a:req_body(c,false)",
+        "a:local_reply(413,request_payload_too_large,false)"
+      ]
+    );
+  }
+
+  #[test]
+  fn a_buffer_a_module_starts_streams() {
+    let (mut c, _) = limited(
+      vec![Script {
+        hook: hook(|cb, name, _| {
+          if name == "req_body" {
+            assert!(cb.append_body(BodyKind::BufferedRequest, b"xxxxx"));
+          }
+        }),
+        ..Default::default()
+      }],
+      4,
+    );
+    c.decode_headers(false);
+    assert_eq!(
+      c.decode_data(b"ab".to_vec(), false),
+      vec![data("xxxxxab", false)]
+    );
+    assert!(c.state().local_reply.is_none());
+  }
+
+  #[test]
+  fn a_filter_reads_and_raises_the_buffer_limit() {
+    let limits: Log = Rc::default();
+    let l = limits.clone();
+    let (mut c, _) = limited(
+      vec![Script {
+        request_body: vec![DataStatus::StopIterationAndBuffer, DataStatus::Continue],
+        hook: hook(move |cb, name, _| {
+          if name == "req_headers" {
+            l.borrow_mut().push(cb.buffer_limit().to_string());
+            cb.set_buffer_limit(100);
+            l.borrow_mut().push(cb.buffer_limit().to_string());
+          }
+        }),
+        ..Default::default()
+      }],
+      4,
+    );
+    c.decode_headers(false);
+    assert_eq!(c.decode_data(b"abcdefgh".to_vec(), false), vec![]);
+    assert_eq!(
+      c.decode_data(b"i".to_vec(), true),
+      vec![data("abcdefghi", true)]
+    );
+    assert_eq!(take(&limits), ["4", "100"]);
+  }
+
+  #[test]
+  fn lowering_the_limit_below_a_buffer_is_a_413() {
+    let (mut c, _) = limited(
+      vec![Script {
+        request_body: vec![DataStatus::StopIterationAndBuffer; 2],
+        hook: hook(|cb, name, eos| {
+          if name == "req_body" && eos {
+            cb.set_buffer_limit(2);
+          }
+        }),
+        ..Default::default()
+      }],
+      100,
+    );
+    c.decode_headers(false);
+    assert_eq!(c.decode_data(b"abc".to_vec(), false), vec![]);
+    assert_eq!(
+      c.decode_data(b"d".to_vec(), true),
+      reply("Payload Too Large")
+    );
+  }
+
+  #[test]
+  fn a_released_buffer_is_checked_afresh() {
+    let (mut c, _) = limited(
+      vec![buffering(vec![
+        DataStatus::StopIterationAndWatermark,
+        DataStatus::Continue,
+        DataStatus::StopIterationAndBuffer,
+        DataStatus::StopIterationAndBuffer,
+      ])],
+      2,
+    );
+    c.decode_headers(false);
+    assert_eq!(c.decode_data(b"abc".to_vec(), false), vec![]);
+    assert_eq!(
+      c.decode_data(b"d".to_vec(), false),
+      vec![data("abcd", false)]
+    );
+    assert_eq!(c.decode_data(b"ef".to_vec(), false), vec![]);
+    assert_eq!(
+      c.decode_data(b"g".to_vec(), false),
+      reply("Payload Too Large")
+    );
   }
 
   #[test]

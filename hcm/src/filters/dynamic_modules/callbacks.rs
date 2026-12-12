@@ -369,6 +369,25 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_received_buffered
 /// # Safety
 /// Called by a module with a valid `filter_envoy_ptr`.
 #[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_buffer_limit(
+  filter_envoy_ptr: *mut c_void,
+) -> u64 {
+  with_callbacks(filter_envoy_ptr, 0, |cb| cb.buffer_limit())
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_buffer_limit(
+  filter_envoy_ptr: *mut c_void,
+  limit: u64,
+) {
+  with_callbacks(filter_envoy_ptr, (), |cb| cb.set_buffer_limit(limit));
+}
+
+/// # Safety
+/// Called by a module with a valid `filter_envoy_ptr`.
+#[no_mangle]
 pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_continue_decoding(
   filter_envoy_ptr: *mut c_void,
 ) {
@@ -509,6 +528,14 @@ mod tests {
 
     fn received_buffered_body(&self, direction: Direction) -> bool {
       self.state.received_buffered_body(direction)
+    }
+
+    fn buffer_limit(&self) -> u64 {
+      self.state.buffer_limit
+    }
+
+    fn set_buffer_limit(&mut self, limit: u64) {
+      self.state.buffer_limit = limit;
     }
 
     fn send_local_reply(&mut self, reply: LocalReply) {
@@ -694,6 +721,33 @@ mod tests {
         std::ptr::null_mut()
       ));
     }
+  }
+
+  #[test]
+  fn the_buffer_limit_is_read_and_set_in_a_hook() {
+    let mut f = Fixture::new();
+    f.cb.state.buffer_limit = 1024;
+    f.hook(|obj| unsafe {
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_get_buffer_limit(obj),
+        1024
+      );
+      envoy_dynamic_module_v2_callback_http_set_buffer_limit(obj, 7);
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_get_buffer_limit(obj),
+        7
+      );
+    });
+    assert_eq!(f.cb.state.buffer_limit, 7);
+    let obj = f.obj();
+    unsafe {
+      envoy_dynamic_module_v2_callback_http_set_buffer_limit(obj, 9);
+      assert_eq!(
+        envoy_dynamic_module_v2_callback_http_get_buffer_limit(obj),
+        0
+      );
+    }
+    assert_eq!(f.cb.state.buffer_limit, 7);
   }
 
   #[test]

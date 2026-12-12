@@ -97,6 +97,9 @@ pub struct StreamState {
   pub in_local_reply_hook: bool,
   pub completed: bool,
   pub route: RouteCache,
+  /// How much a filter may buffer in either direction, the filter manager's `buffer_limit_`; 0
+  /// for no limit.
+  pub buffer_limit: u64,
 }
 
 impl StreamState {
@@ -172,6 +175,19 @@ impl StreamState {
       random,
       cleared: false,
     };
+    self.refresh_buffer_limit();
+  }
+
+  /// `refreshBufferLimit`: the route's request body buffer limit raises the stream's.
+  fn refresh_buffer_limit(&mut self) {
+    let (Some(table), Some(selected)) = (&self.route.table, &self.route.selected) else {
+      return;
+    };
+    if let Some(limit) = table.request_body_buffer_limit(selected) {
+      if limit != u64::MAX && limit > self.buffer_limit {
+        self.buffer_limit = limit;
+      }
+    }
   }
 
   /// The stream's route, picked again if the cache was cleared.
@@ -182,6 +198,7 @@ impl StreamState {
         (Some(t), Some(h)) => t.route(h, self.route.random),
         _ => None,
       };
+      self.refresh_buffer_limit();
     }
     self.route.selected.as_ref()
   }
@@ -271,5 +288,80 @@ mod tests {
     let mut s = StreamState::default();
     s.request_continue(Direction::Encode, 1);
     assert_eq!(s.continue_requests, vec![(Direction::Encode, 1)]);
+  }
+
+  #[test]
+  fn the_route_only_raises_the_buffer_limit() {
+    use envoy_types::pb::envoy::config::route::v3::route::Action;
+    use envoy_types::pb::envoy::config::route::v3::route_action::ClusterSpecifier;
+    use envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier;
+    use envoy_types::pb::envoy::config::route::v3::{
+      Route,
+      RouteAction,
+      RouteConfiguration,
+      RouteMatch,
+      VirtualHost,
+    };
+    use envoy_types::pb::google::protobuf::UInt64Value;
+    let route = |path: &str, limit: Option<u64>| {
+      crate::with(|r: &mut Route| {
+        r.r#match = Some(crate::with(|m: &mut RouteMatch| {
+          m.path_specifier = Some(PathSpecifier::Path(path.to_string()))
+        }));
+        r.action = Some(Action::Route(crate::with(|a: &mut RouteAction| {
+          a.cluster_specifier = Some(ClusterSpecifier::Cluster("c".to_string()))
+        })));
+        r.request_body_buffer_limit = limit.map(|v| crate::with(|w: &mut UInt64Value| w.value = v));
+      })
+    };
+    let rc = crate::with(|rc: &mut RouteConfiguration| {
+      rc.virtual_hosts = vec![crate::with(|vh: &mut VirtualHost| {
+        vh.name = "vh".to_string();
+        vh.domains = vec!["*".to_string()];
+        vh.routes = vec![
+          route("/big", Some(5000)),
+          route("/small", Some(10)),
+          route("/max", Some(u64::MAX)),
+          route("/none", None),
+        ];
+      })];
+    });
+    let table = Arc::new(RouteTable::new(&rc).unwrap());
+    let limit = |path: &str, initial: u64| {
+      let mut h = HeaderMap::new();
+      h.add(b":authority", b"a");
+      h.add(b":path", path.as_bytes());
+      h.add(b":method", b"GET");
+      h.add(b"x-forwarded-proto", b"http");
+      let mut s = StreamState {
+        request_headers: Some(h),
+        buffer_limit: initial,
+        ..Default::default()
+      };
+      s.set_route_table(table.clone(), 0);
+      s.buffer_limit
+    };
+    assert_eq!(limit("/big", 1024), 5000);
+    assert_eq!(limit("/small", 1024), 1024);
+    assert_eq!(limit("/small", 0), 10);
+    assert_eq!(limit("/max", 1024), 1024);
+    assert_eq!(limit("/none", 1024), 1024);
+    assert_eq!(limit("/nothing", 1024), 1024);
+
+    let mut h = HeaderMap::new();
+    h.add(b":authority", b"a");
+    h.add(b":path", b"/none");
+    h.add(b"x-forwarded-proto", b"http");
+    let mut s = StreamState {
+      request_headers: Some(h),
+      buffer_limit: 1024,
+      ..Default::default()
+    };
+    s.set_route_table(table, 0);
+    s.request_headers.as_mut().unwrap().set(b":path", b"/big");
+    s.clear_route_cache();
+    assert_eq!(s.buffer_limit, 1024);
+    s.route();
+    assert_eq!(s.buffer_limit, 5000);
   }
 }

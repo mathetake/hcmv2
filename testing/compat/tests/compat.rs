@@ -664,9 +664,100 @@ fn body_cases() -> Vec<Case> {
   ]
 }
 
+fn buffer_limit_cases() -> Vec<Case> {
+  let ms = Duration::from_millis;
+  let buffered = |limit: u32| {
+    Step::new(
+      format!(
+        "POST /echo HTTP/1.1\r\nHost: example.com\r\nx-body: buffer\r\nx-buffer-limit: \
+         {limit}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+      )
+      .as_bytes(),
+    )
+    .responses(0)
+    .wait(ms(200))
+  };
+  vec![
+    (
+      "module_reads_the_connection_buffer_limit",
+      vec![req("/", "Host: example.com\r\nx-buffer-limit: 0\r\n")],
+    ),
+    (
+      "route_raises_the_buffer_limit",
+      vec![req(
+        "/raised-buffer",
+        "Host: example.com\r\nx-buffer-limit: 0\r\n",
+      )],
+    ),
+    (
+      "route_does_not_lower_the_buffer_limit",
+      vec![req(
+        "/lowered-buffer",
+        "Host: example.com\r\nx-buffer-limit: 0\r\n",
+      )],
+    ),
+    (
+      "buffered_request_body_over_the_limit_is_a_413",
+      vec![buffered(8), Step::new(b"6\r\n world\r\n")],
+    ),
+    (
+      "buffered_request_body_a_module_grows_past_the_limit_is_a_413",
+      vec![
+        buffered(11),
+        Step::new(b"6\r\n world\r\n").responses(0).wait(ms(200)),
+        Step::new(b"0\r\n\r\n"),
+      ],
+    ),
+    (
+      "buffered_request_body_at_the_limit_goes_upstream",
+      vec![
+        buffered(13),
+        Step::new(b"6\r\n world\r\n").responses(0).wait(ms(200)),
+        Step::new(b"0\r\n\r\n"),
+      ],
+    ),
+    (
+      "buffered_response_body_over_the_limit_is_a_500",
+      vec![req(
+        "/two-chunks",
+        "Host: example.com\r\nx-body: hold\r\nx-buffer-limit: 2\r\n",
+      )],
+    ),
+    (
+      "response_body_over_the_limit_after_its_headers_resets",
+      vec![req(
+        "/two-chunks",
+        "Host: example.com\r\nx-body: resp\r\nx-buffer-limit: 2\r\n",
+      )],
+    ),
+    (
+      "held_response_body_a_module_grows_past_the_limit_is_a_500",
+      vec![req(
+        "/two-chunks",
+        "Host: example.com\r\nx-body: hold\r\nx-buffer-limit: 6\r\n",
+      )],
+    ),
+    (
+      "held_response_body_at_the_limit_goes_through",
+      vec![req(
+        "/two-chunks",
+        "Host: example.com\r\nx-body: hold\r\nx-buffer-limit: 7\r\n",
+      )],
+    ),
+    (
+      "whole_response_body_over_the_limit_goes_through",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-body: hold\r\nx-buffer-limit: 1\r\n",
+      )],
+    ),
+  ]
+}
+
 fn cases() -> Vec<(&'static str, Vec<Step>)> {
   let mut cases = routing_cases();
   cases.extend(body_cases());
+  cases.extend(buffer_limit_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());
   cases.extend(grpc_cases());
