@@ -1,7 +1,10 @@
 //! The route configuration fields HCM v2 accepts but does not act on yet.
 
 use envoy_types::pb::envoy::config::route::v3::route::Action;
-use envoy_types::pb::envoy::config::route::v3::route_action::ClusterSpecifier;
+use envoy_types::pb::envoy::config::route::v3::route_action::{
+  ClusterSpecifier,
+  RequestMirrorPolicy,
+};
 use envoy_types::pb::envoy::config::route::v3::{RetryPolicy, RouteConfiguration};
 
 fn set<T: Default + PartialEq>(v: &T) -> bool {
@@ -27,6 +30,17 @@ fn retry_fields(p: &Option<RetryPolicy>) -> [(&'static str, bool); 6] {
   ]
 }
 
+/// The mirror policy fields HCM v2 does not act on, as it has no stats or tracing.
+fn mirror_fields(policies: &[RequestMirrorPolicy]) -> [(&'static str, bool); 2] {
+  [
+    ("stat_prefix", policies.iter().any(|p| set(&p.stat_prefix))),
+    (
+      "trace_sampled",
+      policies.iter().any(|p| set(&p.trace_sampled)),
+    ),
+  ]
+}
+
 /// The ignored fields, as `level.field`, each named once.
 #[allow(deprecated)]
 pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
@@ -41,10 +55,11 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
   };
   note(
     "route_config",
-    &[
-      ("request_mirror_policies", set(&rc.request_mirror_policies)),
-      ("route_specifiers", set(&rc.route_specifiers)),
-    ],
+    &[("route_specifiers", set(&rc.route_specifiers))],
+  );
+  note(
+    "route_config.request_mirror_policies",
+    &mirror_fields(&rc.request_mirror_policies),
   );
   for vh in &rc.virtual_hosts {
     note(
@@ -58,11 +73,14 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
           set(&vh.retry_policy_typed_config),
         ),
         ("hedge_policy", set(&vh.hedge_policy)),
-        ("request_mirror_policies", set(&vh.request_mirror_policies)),
         ("route_specifiers", set(&vh.route_specifiers)),
       ],
     );
     note("virtual_host.retry_policy", &retry_fields(&vh.retry_policy));
+    note(
+      "virtual_host.request_mirror_policies",
+      &mirror_fields(&vh.request_mirror_policies),
+    );
     for r in &vh.routes {
       note(
         "route",
@@ -85,7 +103,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
                 "retry_policy_typed_config",
                 set(&a.retry_policy_typed_config),
               ),
-              ("request_mirror_policies", set(&a.request_mirror_policies)),
               ("priority", set(&a.priority)),
               ("rate_limits", set(&a.rate_limits)),
               ("include_vh_rate_limits", set(&a.include_vh_rate_limits)),
@@ -101,6 +118,10 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
             ],
           );
           note("route.route.retry_policy", &retry_fields(&a.retry_policy));
+          note(
+            "route.route.request_mirror_policies",
+            &mirror_fields(&a.request_mirror_policies),
+          );
           if let Some(ClusterSpecifier::WeightedClusters(w)) = &a.cluster_specifier {
             note(
               "route.route.weighted_clusters",
@@ -188,12 +209,16 @@ mod tests {
           })];
         }),
       ];
-      rc.request_mirror_policies = vec![Default::default()];
+      rc.route_specifiers = vec![Default::default()];
+      rc.request_mirror_policies = vec![with(|p: &mut RequestMirrorPolicy| {
+        p.stat_prefix = "m".to_string();
+      })];
     });
     assert_eq!(
       ignored_fields(&rc),
       vec![
-        "route_config.request_mirror_policies",
+        "route_config.route_specifiers",
+        "route_config.request_mirror_policies.stat_prefix",
         "virtual_host.retry_policy.retry_priority",
         "route.stat_prefix",
         "route.route.weighted_clusters.runtime_key_prefix",

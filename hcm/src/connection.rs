@@ -37,6 +37,8 @@ use crate::timers::Wake;
 use crate::upgrade::{self, UpgradeConfig};
 use std::sync::Arc;
 
+mod shadow;
+
 /// Time and identifiers, injectable for tests.
 pub trait Environment: Send + Sync {
   fn now_millis(&self) -> u64;
@@ -180,6 +182,10 @@ enum Timer {
   ConnectionDuration,
   /// `drain_timer_`: how long a draining connection stays open.
   Drain,
+  /// The route timeout of a mirror request.
+  Shadow(UpstreamId),
+  /// The upstream request's `max_stream_duration_timer_`, from its connection on.
+  UpstreamDuration,
 }
 
 /// Timers whose deadline moves with activity. Moving the deadline later leaves the armed timer
@@ -287,6 +293,8 @@ pub struct Connection {
   last_stream: bool,
   /// The internal redirects of the request, kept across the streams that follow them.
   redirects: RedirectState,
+  /// The mirror requests in flight, which can outlive the stream they mirror.
+  shadows: Vec<shadow::Shadow>,
 }
 
 impl ActiveStream {
@@ -331,6 +339,7 @@ impl Connection {
       requests: 0,
       last_stream: false,
       redirects: RedirectState::default(),
+      shadows: Vec::new(),
     }
   }
 
@@ -393,7 +402,9 @@ impl Connection {
 
   /// The upstream connection `id` is ready.
   pub fn on_upstream_ready(&mut self, id: UpstreamId) -> Vec<Action> {
-    if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
+    if self.is_shadow(id) {
+      self.on_shadow_ready(id);
+    } else if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       if let Upstream::Connecting { buffered, .. } =
         std::mem::replace(&mut self.upstream, Upstream::Ready { id })
       {
@@ -401,6 +412,14 @@ impl Connection {
           s.upstream_request_started |= !buffered.is_empty();
         }
         self.send_upstream(buffered);
+      }
+      let duration_ms = self
+        .stream
+        .as_ref()
+        .filter(|s| !s.upstream_response_done)
+        .map_or(0, |s| s.timeouts.upstream_stream_duration_ms);
+      if duration_ms > 0 {
+        self.arm(Timer::UpstreamDuration, duration_ms);
       }
       if self.stream.as_ref().is_some_and(|s| s.request_sent) {
         self.start_per_try_timer();
@@ -416,6 +435,10 @@ impl Connection {
     failure: UpstreamFailure,
     transport_failure_reason: &str,
   ) -> Vec<Action> {
+    if self.is_shadow(id) {
+      self.on_shadow_gone(id, false);
+      return self.take_actions();
+    }
     if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       return self.take_actions();
     }
@@ -463,7 +486,11 @@ impl Connection {
 
   /// Bytes read from the upstream connection `id`.
   pub fn on_upstream_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) -> Vec<Action> {
-    if !self.closed && matches!(self.upstream, Upstream::Ready { id: current } if current == id) {
+    if self.is_shadow(id) {
+      self.on_shadow_data(id, data, end_stream);
+    } else if !self.closed
+      && matches!(self.upstream, Upstream::Ready { id: current } if current == id)
+    {
       self.client.dispatch(data, end_stream);
       self.read_upstream();
     }
@@ -472,7 +499,11 @@ impl Connection {
 
   /// The upstream connection `id` closed.
   pub fn on_upstream_close(&mut self, id: UpstreamId) -> Vec<Action> {
-    if !self.closed && matches!(self.upstream, Upstream::Ready { id: current } if current == id) {
+    if self.is_shadow(id) {
+      self.on_shadow_gone(id, true);
+    } else if !self.closed
+      && matches!(self.upstream, Upstream::Ready { id: current } if current == id)
+    {
       self.upstream = Upstream::None;
       self.client.dispatch(&[], true);
       self.read_upstream();
@@ -651,6 +682,7 @@ impl Connection {
     }
     self.stop_all_timers();
     self.finish_upstream(false);
+    self.close_shadows();
     self.take_actions()
   }
 
@@ -705,6 +737,7 @@ impl Connection {
   /// Lets go of the upstream connection after a stream: returns it to the pool if it can carry
   /// another request, closes it otherwise.
   fn finish_upstream(&mut self, reusable: bool) {
+    self.disarm(Timer::UpstreamDuration);
     match std::mem::replace(&mut self.upstream, Upstream::None) {
       Upstream::None => {},
       Upstream::Connecting { id, .. } => self.actions.push(Action::UpstreamClose(id)),
@@ -733,6 +766,7 @@ impl Connection {
     }
     self.stop_all_timers();
     self.finish_upstream(false);
+    self.cancel_streaming_shadows();
   }
 
   fn pump(&mut self) {
@@ -976,6 +1010,8 @@ impl Connection {
       let retry_pending = stream.retry_pending;
       let is_headers = matches!(output, ChainOutput::RequestHeaders { .. });
       let mut buf = Vec::new();
+      let mut shadows = None;
+      let mut shadow_write = None;
       let upstream = match output {
         ChainOutput::RequestHeaders { end_stream } => {
           let state = stream.chain.state_mut();
@@ -1022,6 +1058,10 @@ impl Connection {
                 });
             },
           }
+          let requests = shadow_requests(&self.shared.routes, stream);
+          if !requests.is_empty() {
+            shadows = Some((requests, end_stream, stream.timeouts.global_ms));
+          }
           let h = stream
             .chain
             .state_mut()
@@ -1040,6 +1080,9 @@ impl Connection {
         },
         ChainOutput::RequestData { data, end_stream } => {
           stream.request_sent |= end_stream;
+          if !self.shadows.is_empty() {
+            shadow_write = Some((data.clone(), end_stream, None));
+          }
           if let Some(kept) = stream.kept_body.as_mut() {
             if (kept.len() + data.len()) as u64 > stream.buffer_limit {
               // The router gives up on retries rather than buffer more.
@@ -1068,6 +1111,9 @@ impl Connection {
             .unwrap_or_default();
           if !retry_pending {
             self.client.encode_request_trailers(&trailers, &mut buf);
+          }
+          if !self.shadows.is_empty() {
+            shadow_write = Some((Vec::new(), true, Some(trailers)));
           }
           stream.request_sent = true;
           true
@@ -1114,6 +1160,14 @@ impl Connection {
             Some(held) => held.extend_from_slice(&buf),
             None => self.send_upstream(buf),
           }
+        }
+        if let Some((requests, end_stream, timeout_ms)) = shadows {
+          self.start_shadows(requests, end_stream, timeout_ms);
+        }
+        match shadow_write {
+          Some((_, _, Some(trailers))) => self.shadow_trailers(&trailers),
+          Some((data, end_stream, None)) => self.shadow_data(&data, end_stream),
+          None => {},
         }
         if is_headers && self.stream.as_ref().is_some_and(|s| s.websocket) {
           // A WebSocket handshake is timed from its headers, as its request never ends.
@@ -1247,6 +1301,8 @@ impl Connection {
           },
           Timer::ConnectionDuration => self.on_connection_duration(),
           Timer::Drain => self.on_drain_timeout(),
+          Timer::Shadow(id) => self.on_shadow_timeout(id),
+          Timer::UpstreamDuration => self.on_upstream_max_duration(),
         }
       }
     }
@@ -1500,7 +1556,34 @@ impl Connection {
     }
   }
 
+  /// `onStreamMaxDurationReached`: the try ends, and the router retries or replies.
+  fn on_upstream_max_duration(&mut self) {
+    self.finish_upstream(false);
+    if self.retry_on_reset(ResetReason::LocalReset, false) {
+      return;
+    }
+    let status = if self.last_byte_received() { 504 } else { 408 };
+    self.upstream_timeout_reply(
+      status,
+      "upstream max stream duration reached",
+      "upstream_max_stream_duration_reached",
+    );
+  }
+
   fn on_upstream_timeout(&mut self, details: &str) {
+    let (status, body) = if self
+      .stream
+      .as_ref()
+      .is_some_and(|s| s.timeouts.alt_response)
+    {
+      (204, "")
+    } else {
+      (504, "upstream request timeout")
+    };
+    self.upstream_timeout_reply(status, body, details);
+  }
+
+  fn upstream_timeout_reply(&mut self, status: u32, body: &str, details: &str) {
     if !self
       .stream
       .as_ref()
@@ -1515,12 +1598,7 @@ impl Connection {
     };
     stream.upstream_response_done = true;
     stream.retry_pending = false;
-    let (status, body) = if stream.timeouts.alt_response {
-      (204, String::new())
-    } else {
-      (504, "upstream request timeout".to_string())
-    };
-    let mut reply = router_reply(status, body, details.to_string());
+    let mut reply = router_reply(status, body.to_string(), details.to_string());
     add_attempt_count(&self.shared.routes, stream, &mut reply);
     stream.chain.state_mut().request_local_reply(reply);
     let out = stream.chain.poll();
@@ -1706,6 +1784,7 @@ impl Connection {
       return;
     };
     old.chain.complete();
+    self.cancel_streaming_shadows();
     self.stop_router_timers();
     self.clear_deadline(Timer::StreamIdle);
     self.disarm(Timer::StreamDuration);
@@ -1858,6 +1937,7 @@ impl Connection {
     let reusable = stream.request_sent && stream.upstream_response_done && self.client.reusable();
     let id = stream.id;
     self.stream = None;
+    self.cancel_streaming_shadows();
     self.stop_router_timers();
     self.end_stream_timers();
     self.codec.on_stream_complete(id);
@@ -1953,6 +2033,27 @@ fn router_reply(status: u32, body: String, details: String) -> LocalReplyRequest
 
 /// Encodes the request headers for the upstream, with the random bytes of a WebSocket key for the
 /// codec to add if the request has none.
+/// The shadows of the request the router forwards, with its random value for sampling, as the
+/// router's `decodeHeaders` starts them. Upgrades and `CONNECT` are not mirrored.
+fn shadow_requests(routes: &RouteTable, stream: &ActiveStream) -> Vec<(String, HeaderMap)> {
+  let Some((selected, _)) = &stream.forwarded else {
+    return Vec::new();
+  };
+  let state = stream.chain.state();
+  let Some(h) = state.request_headers.as_ref() else {
+    return Vec::new();
+  };
+  if upgrade::is_upgrade(h) || h.get(b":method") == Some(b"CONNECT") {
+    return Vec::new();
+  }
+  routes
+    .mirror_policies(selected)
+    .iter()
+    .filter(|p| p.sampled(state.route.random))
+    .filter_map(|p| p.request(h))
+    .collect()
+}
+
 fn encode_upstream_headers(
   client: &mut Http1Client,
   env: &dyn Environment,
@@ -5348,6 +5449,231 @@ mod tests {
       );
       let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
       assert!(text(&c.on_downstream_data(WS, false))[0].starts_with("DOWN:HTTP/1.1 403 "));
+    }
+  }
+
+  mod upstream_stream_duration {
+    use super::*;
+
+    const LIMITED: &[u8] = b"GET / HTTP/1.1\r\nhost: h\r\nx-forwarded-for: \
+      10.0.0.1\r\nx-envoy-upstream-stream-duration-ms: 300\r\n\r\n";
+
+    /// A connection whose requests are internal, so that they keep their Envoy headers.
+    fn connection(behavior: Behavior) -> (Connection, Arc<Mutex<Vec<String>>>) {
+      let mut settings = test_settings();
+      settings.headers.internal_addresses = Some(Default::default());
+      connection_with_settings(behavior, route_to("backend"), settings)
+    }
+
+    fn duration_timer(actions: &[Action]) -> Option<u64> {
+      actions.iter().find_map(|a| match a {
+        Action::SetTimer { token, ms: 300 } => Some(*token),
+        _ => None,
+      })
+    }
+
+    #[test]
+    fn each_try_is_limited_from_its_connection() {
+      let (mut c, _) = connection(Behavior::Pass);
+      assert_eq!(
+        text(&c.on_downstream_data(LIMITED, false)),
+        vec!["CONNECT1:backend"]
+      );
+      let ready = c.on_upstream_ready(1);
+      let up = text(&ready);
+      assert!(
+        !up[0].contains("stream-duration"),
+        "the header is consumed: {up:?}"
+      );
+      let token = duration_timer(&ready).expect("armed with the connection");
+      let t = text(&c.on_timer(token));
+      assert_eq!(t[0], "UPCLOSE1");
+      assert!(
+        t[1].starts_with("DOWN:HTTP/1.1 504 Gateway Timeout\r\n"),
+        "{t:?}"
+      );
+      assert!(
+        t[1].ends_with("upstream max stream duration reached"),
+        "{t:?}"
+      );
+    }
+
+    #[test]
+    fn an_incomplete_request_gets_a_408_and_a_started_response_a_reset() {
+      let (mut c, _) = connection(Behavior::Pass);
+      c.on_downstream_data(
+        b"POST / HTTP/1.1\r\nhost: h\r\nx-forwarded-for: 10.0.0.1\r\ncontent-length: \
+          4\r\nx-envoy-upstream-stream-duration-ms: 300\r\n\r\nbo",
+        false,
+      );
+      let token = duration_timer(&c.on_upstream_ready(1)).unwrap();
+      let t = text(&c.on_timer(token));
+      assert!(
+        t[1].starts_with("DOWN:HTTP/1.1 408 Request Timeout\r\n"),
+        "{t:?}"
+      );
+
+      let (mut c, _) = connection(Behavior::Pass);
+      c.on_downstream_data(LIMITED, false);
+      let token = duration_timer(&c.on_upstream_ready(1)).unwrap();
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab", false);
+      assert_eq!(text(&c.on_timer(token)), vec!["UPCLOSE1", "CLOSE"]);
+    }
+
+    #[test]
+    fn the_timer_stops_with_the_try_and_bad_values_are_ignored() {
+      let (mut c, _) = connection(Behavior::Pass);
+      c.on_downstream_data(LIMITED, false);
+      let token = duration_timer(&c.on_upstream_ready(1)).unwrap();
+      let done = c.on_upstream_data(1, OK, false);
+      assert!(done.contains(&Action::CancelTimer(token)), "{done:?}");
+
+      let (mut c, _) = connection(Behavior::Pass);
+      c.on_downstream_data(
+        b"GET / HTTP/1.1\r\nhost: h\r\nx-forwarded-for: 10.0.0.1\r\n\
+          x-envoy-upstream-stream-duration-ms: x\r\n\r\n",
+        false,
+      );
+      let ready = c.on_upstream_ready(1);
+      assert!(!text(&ready)[0].contains("stream-duration"), "{ready:?}");
+      assert!(timers(&ready).is_empty(), "{ready:?}");
+    }
+  }
+
+  mod mirror {
+    use super::*;
+    use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+
+    fn mirrored(
+      f: impl FnOnce(&mut envoy_types::pb::envoy::config::route::v3::RouteAction),
+    ) -> (Connection, Arc<Mutex<Vec<String>>>) {
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+        f(a);
+      });
+      connection_with_routes(Behavior::Pass, rc)
+    }
+
+    #[test]
+    fn a_mirror_goes_on_its_own_connection_and_its_response_is_dropped() {
+      let (mut c, _) = mirrored(|_| {});
+      assert_eq!(
+        text(&c.on_downstream_data(GET, false)),
+        vec!["CONNECT1:backend", "CONNECT2:mirror"]
+      );
+      let up = text(&c.on_upstream_ready(2));
+      assert_eq!(up.len(), 1, "{up:?}");
+      assert!(
+        up[0].starts_with("UP2:GET / HTTP/1.1\r\nhost: h-shadow\r\n"),
+        "{up:?}"
+      );
+      assert!(
+        up[0]
+          .ends_with("\r\nx-envoy-expected-rq-timeout-ms: 15000\r\nx-envoy-internal: true\r\n\r\n"),
+        "{up:?}"
+      );
+      assert_eq!(
+        timers(&c.on_upstream_data(2, OK, false)).len(),
+        1,
+        "the mirror's timer stops"
+      );
+      c.on_upstream_ready(1);
+      let t = text(&c.on_upstream_data(1, OK, false));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK"), "{t:?}");
+      assert_eq!(
+        text(&c.on_upstream_data(2, OK, false)),
+        Vec::<String>::new()
+      );
+    }
+
+    #[test]
+    fn a_mirror_outlives_the_stream_and_releases_its_connection() {
+      let (mut c, _) = mirrored(|_| {});
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_ready(2);
+      let t = text(&c.on_upstream_data(1, OK, false));
+      assert_eq!(t.last().map(String::as_str), Some("RELEASE1"), "{t:?}");
+      assert_eq!(text(&c.on_upstream_data(2, OK, false)), vec!["RELEASE2"]);
+    }
+
+    #[test]
+    fn the_request_body_streams_to_the_mirror() {
+      let (mut c, _) = mirrored(|_| {});
+      c.on_downstream_data(
+        b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n",
+        false,
+      );
+      let up = text(&c.on_upstream_ready(2));
+      assert!(
+        up[0].ends_with("transfer-encoding: chunked\r\n\r\n"),
+        "{up:?}"
+      );
+      let up = text(&c.on_downstream_data(b"4\r\nbody\r\n0\r\n\r\n", false));
+      assert!(
+        up.contains(&"UP2:4\r\nbody\r\n0\r\n\r\n".to_string()),
+        "{up:?}"
+      );
+    }
+
+    #[test]
+    fn a_mirror_still_streaming_is_cancelled_with_the_stream() {
+      let (mut c, _) = mirrored(|_| {});
+      c.on_downstream_data(
+        b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nbo",
+        false,
+      );
+      c.on_upstream_ready(1);
+      c.on_upstream_ready(2);
+      let t = text(&c.on_upstream_data(1, OK, false));
+      assert!(t.contains(&"UPCLOSE2".to_string()), "{t:?}");
+    }
+
+    #[test]
+    fn a_mirror_times_out_with_the_route_timeout() {
+      let (mut c, _) = mirrored(|a| a.timeout = duration(300));
+      let actions = c.on_downstream_data(GET, false);
+      // The mirror's timer comes before the route timer.
+      let token = actions
+        .iter()
+        .find_map(|a| match a {
+          Action::SetTimer { token, ms: 300 } => Some(*token),
+          _ => None,
+        })
+        .unwrap();
+      c.on_upstream_ready(2);
+      assert_eq!(text(&c.on_timer(token)), vec!["UPCLOSE2"]);
+      assert_eq!(
+        text(&c.on_upstream_data(2, OK, false)),
+        Vec::<String>::new()
+      );
+    }
+
+    #[test]
+    fn a_mirror_that_cannot_connect_or_is_not_sampled_changes_nothing() {
+      let (mut c, _) = mirrored(|_| {});
+      c.on_downstream_data(GET, false);
+      assert!(text(&c.on_upstream_failure(2, UpstreamFailure::ClusterNotFound, "")).is_empty());
+      c.on_upstream_ready(1);
+      let t = text(&c.on_upstream_data(1, OK, false));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK"), "{t:?}");
+
+      let (mut c, _) =
+        mirrored(|a| a.request_mirror_policies[0].runtime_fraction = Some(Default::default()));
+      assert_eq!(
+        text(&c.on_downstream_data(GET, false)),
+        vec!["CONNECT1:backend"]
+      );
+    }
+
+    #[test]
+    fn mirrors_end_with_the_downstream_connection() {
+      let (mut c, _) = mirrored(|_| {});
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(2);
+      assert_eq!(text(&c.on_close()), vec!["UPCLOSE1", "UPCLOSE2"]);
     }
   }
 

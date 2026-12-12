@@ -628,6 +628,36 @@ const ROUTE_CONFIG: &str = r#"route_config:
         retry_policy: {retry_on: connect-failure, num_retries: 1}
     - match: {prefix: "/r/"}
       route: {cluster: backend}
+  - name: mirrors
+    domains: ["mirrors.example.com", "mirrors.example.com:8080"]
+    request_mirror_policies: [{cluster: backend}]
+    routes:
+    - match: {prefix: "/m/direct"}
+      direct_response: {status: 200, body: {inline_string: "direct"}}
+    - match: {prefix: "/m/none/"}
+      route:
+        cluster: backend
+        request_mirror_policies:
+        - {cluster: backend, runtime_fraction: {default_value: {numerator: 0}}}
+    - match: {prefix: "/m/header/"}
+      route:
+        cluster: backend
+        request_mirror_policies:
+        - {cluster_header: x-mirror-to, disable_shadow_host_suffix_append: true}
+    - match: {prefix: "/m/two/"}
+      route:
+        cluster: backend
+        timeout: 0.5s
+        request_mirror_policies:
+        - cluster: backend
+          host_rewrite_literal: rewritten.example.com
+          request_headers_mutations:
+          - append: {header: {key: x-mirrored, value: "%REQ(:path)%"}}
+          - remove: x-drop
+        - {cluster: dead}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
+      request_headers_to_add: [{header: {key: x-route, value: mirrored}}]
   - name: redirects
     domains: ["redirects.example.com"]
     routes:

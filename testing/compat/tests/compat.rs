@@ -53,6 +53,7 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
   let host = "Host: example.com\r\n";
   let retries = "Host: retries.example.com\r\n";
   let redirects = "Host: redirects.example.com\r\n";
+  let mirrors = "Host: mirrors.example.com\r\n";
   vec![
     ("vhost_exact", vec![req("/", "Host: other.example.com\r\n")]),
     (
@@ -243,6 +244,30 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     ("hedge_on_per_try_timeout", vec![req("/slow-hedge", host)]),
     ("per_try_idle_timeout", vec![req("/slow-per-idle", host)]),
     (
+      "upstream_stream_duration",
+      vec![req(
+        "/slow-no-timeout",
+        "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-upstream-stream-duration-ms: \
+         300\r\n",
+      )],
+    ),
+    (
+      "upstream_stream_duration_retried",
+      vec![req(
+        "/r/slow-first",
+        "Host: retries.example.com\r\nx-forwarded-for: \
+         10.0.0.1\r\nx-envoy-upstream-stream-duration-ms: 300\r\n",
+      )],
+    ),
+    (
+      "upstream_stream_duration_bad_value",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-upstream-stream-duration-ms: \
+         soon\r\n",
+      )],
+    ),
+    (
       "per_try_idle_timeout_after_the_response_started",
       vec![req("/slow-body-per-idle", host)],
     ),
@@ -330,6 +355,39 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       ],
     ),
     ("retry_connect_failure", vec![req("/r/dead/", retries)]),
+    ("mirror", vec![req("/m/", mirrors)]),
+    (
+      "mirror_with_body",
+      vec![Step::new(
+        b"POST /m/ HTTP/1.1\r\nHost: mirrors.example.com:8080\r\ncontent-length: 4\r\n\r\nbody",
+      )],
+    ),
+    (
+      "mirror_chunked_body",
+      vec![Step::new(
+        b"POST /m/ HTTP/1.1\r\nHost: mirrors.example.com\r\ntransfer-encoding: \
+          chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n",
+      )],
+    ),
+    ("mirror_not_sampled", vec![req("/m/none/", mirrors)]),
+    (
+      "mirror_cluster_header",
+      vec![
+        req("/m/header/", mirrors),
+        req(
+          "/m/header/",
+          "Host: mirrors.example.com\r\nx-mirror-to: backend\r\n",
+        ),
+      ],
+    ),
+    (
+      "mirror_policies",
+      vec![req(
+        "/m/two/",
+        "Host: mirrors.example.com\r\nx-drop: 1\r\nx-keep: 1\r\n",
+      )],
+    ),
+    ("mirror_direct_response", vec![req("/m/direct", mirrors)]),
     ("internal_redirect", vec![req("/ir/found", redirects)]),
     (
       "internal_redirect_per_request",
@@ -1253,8 +1311,33 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
       if only.as_deref().is_some_and(|o| o != name) {
         continue;
       }
-      let v1 = observe(&envoy, &backend, Hcm::V1, &steps);
-      let v2 = observe(&envoy, &backend, Hcm::V2, &steps);
+      let mut v1 = observe(&envoy, &backend, Hcm::V1, &steps);
+      let mut v2 = observe(&envoy, &backend, Hcm::V2, &steps);
+      if name.starts_with("mirror") {
+        for v in [&mut v1, &mut v2] {
+          // A mirror request and the request it mirrors race to the backend, and the HCM appends
+          // the node's address to a mirror's `x-forwarded-for`, where HCM v2 appends the
+          // listener's.
+          v.upstream.sort();
+          for r in v
+            .upstream
+            .iter_mut()
+            .filter(|r| r.contains("\r\nx-envoy-internal: true\r\n"))
+          {
+            *r = r
+              .split("\r\n")
+              .map(|l| {
+                if l.starts_with("x-forwarded-for:") {
+                  "x-forwarded-for: *"
+                } else {
+                  l
+                }
+              })
+              .collect::<Vec<_>>()
+              .join("\r\n");
+          }
+        }
+      }
       if v1 != v2 {
         failures.push(format!("=== {name}\n--- v1\n{v1:#?}\n--- v2\n{v2:#?}"));
       } else if std::env::var_os("COMPAT_VERBOSE").is_some() {

@@ -5,6 +5,7 @@
 mod ignored;
 pub mod internal_redirect;
 pub mod matcher;
+pub mod mirror;
 pub mod mutation;
 pub mod per_filter;
 mod retry;
@@ -75,6 +76,7 @@ pub struct RouteTable {
   /// Some route has a `max_stream_duration`.
   max_stream_durations: bool,
   filter_configs: PerFilterConfigs,
+  mirrors: Vec<mirror::MirrorPolicy>,
 }
 
 struct VirtualHost {
@@ -94,6 +96,7 @@ struct VirtualHost {
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
   filter_configs: PerFilterConfigs,
+  mirrors: Vec<mirror::MirrorPolicy>,
 }
 
 struct Route {
@@ -150,6 +153,7 @@ struct Forward {
   /// `upgrade_configs`: lowercased upgrade types and whether they are enabled.
   upgrades: Vec<(String, bool)>,
   internal_redirect: Option<internal_redirect::InternalRedirectPolicy>,
+  mirrors: Vec<mirror::MirrorPolicy>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -356,6 +360,9 @@ pub struct Timeouts {
   pub alt_response: bool,
   /// The upstream learns the timeout from `grpc-timeout` too, for `max_grpc_timeout`.
   pub grpc_timeout: bool,
+  /// How long each try's upstream stream may last, from `x-envoy-upstream-stream-duration-ms`,
+  /// once it has a connection; 0 for no limit.
+  pub upstream_stream_duration_ms: u64,
 }
 
 /// A retry of a request.
@@ -442,6 +449,7 @@ impl RouteTable {
       most_specific_wins: rc.most_specific_header_mutations_wins,
       max_stream_durations: false,
       filter_configs: PerFilterConfigs::new(&rc.typed_per_filter_config, new_config)?,
+      mirrors: mirrors(&rc.request_mirror_policies)?,
     };
     for vh in &rc.virtual_hosts {
       let index = table.vhosts.len();
@@ -729,6 +737,17 @@ impl RouteTable {
     self.forward(s)?.1.internal_redirect.as_ref()
   }
 
+  /// The request mirror policies of the route, else of its virtual host, else of the table.
+  pub fn mirror_policies(&self, s: &Selected) -> &[mirror::MirrorPolicy] {
+    let Some((_, f)) = self.forward(s) else {
+      return &[];
+    };
+    [&f.mirrors, &self.vhosts[s.vhost].mirrors, &self.mirrors]
+      .into_iter()
+      .find(|m| !m.is_empty())
+      .map_or(&[], |m| m.as_slice())
+  }
+
   /// The route's `name`; empty for the virtual host's TLS redirect.
   pub fn route_name(&self, s: &Selected) -> &str {
     s.route
@@ -904,6 +923,10 @@ impl RouteTable {
     }
 
     let alt_response = h.contains(b"x-envoy-upstream-rq-timeout-alt-response");
+    let upstream_stream_duration_ms = h
+      .get(b"x-envoy-upstream-stream-duration-ms")
+      .and_then(parse_ms)
+      .unwrap_or(0);
     let default_policy = RetryPolicy::default();
     let policy = f
       .retry_policy
@@ -927,6 +950,7 @@ impl RouteTable {
       grpc_timeout: is_grpc_request(h)
         && f.max_stream_duration.is_none()
         && f.max_grpc_timeout_ms.is_some(),
+      upstream_stream_duration_ms,
     };
     (timeouts, retry)
   }
@@ -1303,6 +1327,7 @@ impl VirtualHost {
         &vh.response_headers_to_remove,
       )?,
       filter_configs: PerFilterConfigs::new(&vh.typed_per_filter_config, new_config)?,
+      mirrors: mirrors(&vh.request_mirror_policies)?,
     })
   }
 
@@ -1363,14 +1388,7 @@ impl Route {
       .runtime_fraction
       .as_ref()
       .and_then(|f| f.default_value.as_ref())
-      .map(|p| {
-        let denominator = match DenominatorType::try_from(p.denominator) {
-          Ok(DenominatorType::TenThousand) => 10_000,
-          Ok(DenominatorType::Million) => 1_000_000,
-          _ => 100,
-        };
-        (u64::from(p.numerator), denominator)
-      });
+      .map(fractional_percent);
     let action = match &r.action {
       Some(Action::Route(ra)) => {
         RouteActionKind::Forward(Box::new(Forward::new(ra, &path, new_config)?))
@@ -1621,6 +1639,7 @@ impl Forward {
       },
       upgrades,
       internal_redirect: internal_redirect::InternalRedirectPolicy::new(ra)?,
+      mirrors: mirrors(&ra.request_mirror_policies)?,
     })
   }
 }
@@ -1695,6 +1714,22 @@ fn substitution(r: &RegexMatchAndSubstitute) -> Result<(Regex, String), String> 
     }
   }
   Ok((re, sub))
+}
+
+fn mirrors(
+  policies: &[envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy],
+) -> Result<Vec<mirror::MirrorPolicy>, String> {
+  policies.iter().map(mirror::MirrorPolicy::new).collect()
+}
+
+/// A fractional percent as `numerator / denominator`.
+fn fractional_percent(p: &envoy_types::pb::envoy::r#type::v3::FractionalPercent) -> (u64, u64) {
+  let denominator = match DenominatorType::try_from(p.denominator) {
+    Ok(DenominatorType::TenThousand) => 10_000,
+    Ok(DenominatorType::Million) => 1_000_000,
+    _ => 100,
+  };
+  (u64::from(p.numerator), denominator)
 }
 
 /// `HeaderUtility::getPortStart`: the last `:`, unless a `]` follows it. The port is not checked.

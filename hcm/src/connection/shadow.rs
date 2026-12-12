@@ -1,0 +1,206 @@
+//! Request mirroring, as the router's shadow streams: each mirror goes on its own upstream
+//! connection, as `ShadowWriterImpl` sends it through the cluster's async client, and its response
+//! is read and dropped.
+
+use super::{Action, Connection, Timer, UpstreamId};
+use crate::codec::http1::{ClientEvent, Http1Client};
+use crate::headers::HeaderMap;
+
+pub(super) struct Shadow {
+  id: UpstreamId,
+  client: Http1Client,
+  /// The request bytes, until the connection is ready.
+  pending: Option<Vec<u8>>,
+  /// The whole request went, and the timeout runs.
+  request_done: bool,
+  /// The route timeout, which the async client's router starts when the request is complete.
+  timeout_ms: u64,
+}
+
+impl Connection {
+  /// `streamingShadow` for each of `requests`, which mirror the request the router is forwarding.
+  pub(super) fn start_shadows(
+    &mut self,
+    requests: Vec<(String, HeaderMap)>,
+    end_stream: bool,
+    timeout_ms: u64,
+  ) {
+    for (cluster, mut headers) in requests {
+      // `AsyncStreamImpl::sendHeaders` marks the request internal and appends the node's address,
+      // which a module cannot learn, to `x-forwarded-for`.
+      headers.set_in_place(b"x-envoy-internal", b"true");
+      if let Some(local) = self.downstream.local {
+        headers.append_value(b"x-forwarded-for", local.ip().to_string().as_bytes(), b",");
+      }
+      if timeout_ms > 0 && !self.shared.settings.router.suppress_envoy_headers {
+        headers.set_in_place(
+          b"x-envoy-expected-rq-timeout-ms",
+          timeout_ms.to_string().as_bytes(),
+        );
+      }
+      let mut client = Http1Client::default();
+      let mut bytes = Vec::new();
+      super::encode_upstream_headers(
+        &mut client,
+        &*self.shared.env,
+        &headers,
+        end_stream,
+        &mut bytes,
+      );
+      self.next_upstream_id += 1;
+      let id = self.next_upstream_id;
+      self.actions.push(Action::UpstreamConnect { id, cluster });
+      self.shadows.push(Shadow {
+        id,
+        client,
+        pending: Some(bytes),
+        request_done: false,
+        timeout_ms,
+      });
+      if end_stream {
+        self.shadow_request_done(id);
+      }
+    }
+  }
+
+  /// Sends more of the request to the shadows whose requests are not over.
+  pub(super) fn shadow_data(&mut self, data: &[u8], end_stream: bool) {
+    self.shadow_write(end_stream, |client, out| {
+      client.encode_request_data(data, end_stream, out)
+    });
+  }
+
+  pub(super) fn shadow_trailers(&mut self, trailers: &HeaderMap) {
+    self.shadow_write(true, |client, out| {
+      client.encode_request_trailers(trailers, out)
+    });
+  }
+
+  fn shadow_write(&mut self, end: bool, mut encode: impl FnMut(&mut Http1Client, &mut Vec<u8>)) {
+    let mut done = Vec::new();
+    for s in self.shadows.iter_mut().filter(|s| !s.request_done) {
+      let mut bytes = Vec::new();
+      encode(&mut s.client, &mut bytes);
+      match s.pending.as_mut() {
+        Some(pending) => pending.extend_from_slice(&bytes),
+        None if bytes.is_empty() => {},
+        None => match self.actions.last_mut() {
+          Some(Action::Upstream { id, bytes: b }) if *id == s.id => b.extend_from_slice(&bytes),
+          _ => self.actions.push(Action::Upstream { id: s.id, bytes }),
+        },
+      }
+      if end {
+        done.push(s.id);
+      }
+    }
+    for id in done {
+      self.shadow_request_done(id);
+    }
+  }
+
+  fn shadow_request_done(&mut self, id: UpstreamId) {
+    let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) else {
+      return;
+    };
+    s.request_done = true;
+    let ms = s.timeout_ms;
+    if ms > 0 {
+      self.arm(Timer::Shadow(id), ms);
+    }
+  }
+
+  /// The router went away: shadows still streaming their requests are cancelled; the others run
+  /// to their end.
+  pub(super) fn cancel_streaming_shadows(&mut self) {
+    let cancelled: Vec<UpstreamId> = self
+      .shadows
+      .iter()
+      .filter(|s| !s.request_done)
+      .map(|s| s.id)
+      .collect();
+    for id in cancelled {
+      self.end_shadow(id, Some(false));
+    }
+  }
+
+  /// The downstream connection is gone, and its shadows with it.
+  pub(super) fn close_shadows(&mut self) {
+    let ids: Vec<UpstreamId> = self.shadows.iter().map(|s| s.id).collect();
+    for id in ids {
+      self.end_shadow(id, Some(false));
+    }
+  }
+
+  pub(super) fn is_shadow(&self, id: UpstreamId) -> bool {
+    self.shadows.iter().any(|s| s.id == id)
+  }
+
+  pub(super) fn on_shadow_ready(&mut self, id: UpstreamId) {
+    if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
+      let bytes = s.pending.take().unwrap_or_default();
+      if !bytes.is_empty() {
+        self.actions.push(Action::Upstream { id, bytes });
+      }
+    }
+  }
+
+  /// The shadow's connection could not be had, or closed: it is over, with nothing to let go of.
+  pub(super) fn on_shadow_gone(&mut self, id: UpstreamId, eof: bool) {
+    if eof {
+      if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
+        s.client.dispatch(&[], true);
+      }
+      self.read_shadow(id);
+    }
+    self.end_shadow(id, None);
+  }
+
+  pub(super) fn on_shadow_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) {
+    if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
+      s.client.dispatch(data, end_stream);
+    }
+    self.read_shadow(id);
+  }
+
+  pub(super) fn on_shadow_timeout(&mut self, id: UpstreamId) {
+    self.end_shadow(id, Some(false));
+  }
+
+  /// Reads the shadow's response until it ends.
+  fn read_shadow(&mut self, id: UpstreamId) {
+    while let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
+      let Some(event) = s.client.poll() else {
+        return;
+      };
+      let end = match event {
+        ClientEvent::Headers { end_stream, .. } | ClientEvent::Data { end_stream, .. } => {
+          end_stream
+        },
+        ClientEvent::Trailers(_) => true,
+        ClientEvent::Error(_) => {
+          self.end_shadow(id, Some(false));
+          return;
+        },
+      };
+      if end {
+        let reusable = s.request_done && s.client.reusable();
+        self.end_shadow(id, Some(reusable));
+        return;
+      }
+    }
+  }
+
+  /// Forgets the shadow; its connection is released if `Some(true)`, closed if `Some(false)`.
+  fn end_shadow(&mut self, id: UpstreamId, connection: Option<bool>) {
+    let Some(i) = self.shadows.iter().position(|s| s.id == id) else {
+      return;
+    };
+    self.shadows.swap_remove(i);
+    self.disarm(Timer::Shadow(id));
+    match connection {
+      Some(true) => self.actions.push(Action::UpstreamRelease(id)),
+      Some(false) => self.actions.push(Action::UpstreamClose(id)),
+      None => {},
+    }
+  }
+}
