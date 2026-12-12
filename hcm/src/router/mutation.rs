@@ -89,6 +89,13 @@ impl HeaderMutations {
     self.apply(headers, None, info);
   }
 
+  /// Only the removals, which informational responses get.
+  pub fn remove_from(&self, headers: &mut HeaderMap) {
+    for name in &self.remove {
+      headers.remove(name);
+    }
+  }
+
   /// The same on response headers, of a response to `request`.
   pub fn apply_to_response(&self, headers: &mut HeaderMap, request: &HeaderMap, info: &StreamInfo) {
     self.apply(headers, Some(request), info);

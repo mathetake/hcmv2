@@ -296,6 +296,13 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     ),
     ("retry_5xx", vec![req("/r/policy/fail-first", retries)]),
     (
+      "no_retry_after_1xx",
+      vec![req("/r/policy/1xx-first", retries)],
+    ),
+    ("upstream_100_swallowed", vec![get("/continue")]),
+    ("upstream_103_swallowed", vec![get("/early-hints")]),
+    ("upstream_reset_after_1xx", vec![get("/1xx-reset")]),
+    (
       "retries_exhausted",
       vec![
         req("/r/policy/always-503", retries),
@@ -1468,12 +1475,15 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(connection_setting_cases())
     .chain(local_reply_cases())
   {
-    // `COMPAT_CASE` runs one case, or with a trailing `*`, the cases it prefixes.
+    // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
+    // prefixes.
     let only = std::env::var("COMPAT_CASE").ok();
     let selected = |name: &str| {
-      only.as_deref().is_none_or(|o| match o.strip_suffix('*') {
-        Some(prefix) => name.starts_with(prefix),
-        None => name == o,
+      only.as_deref().is_none_or(|o| {
+        o.split(',').any(|o| match o.strip_suffix('*') {
+          Some(prefix) => name.starts_with(prefix),
+          None => name == o,
+        })
       })
     };
     if !cases.iter().any(|(name, _)| selected(name)) {
@@ -1578,12 +1588,39 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     ),
     (
       Additions {
-        hcm: "http_protocol_options:\n  accept_http_10: true\n  default_host_for_http_10: \
-              other.example.com\n  enable_trailers: true\n  allow_chunked_length: true\n  \
-              allow_custom_methods: true\n  header_key_format: {proper_case_words: {}}",
+        hcm: "proxy_100_continue: true\nhttp_protocol_options:\n  accept_http_10: true\n  \
+              default_host_for_http_10: other.example.com\n  enable_trailers: true\n  \
+              allow_chunked_length: true\n  allow_custom_methods: true\n  header_key_format: \
+              {proper_case_words: {}}",
         ..Additions::default()
       },
       http1_option_cases(),
+    ),
+    (
+      Additions {
+        hcm: "proxy_100_continue: true",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "proxy_100_continue_forwards_expect",
+          vec![Step::new(
+            b"POST /echo HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\n\
+              content-length: 2\r\n\r\nhi",
+          )],
+        ),
+        ("proxied_100", vec![get("/continue")]),
+        ("proxied_103_only", vec![get("/early-hints")]),
+        ("reset_after_proxied_1xx", vec![get("/1xx-reset")]),
+        (
+          "no_retry_after_proxied_1xx",
+          vec![req("/r/policy/1xx-first", "Host: retries.example.com\r\n")],
+        ),
+        (
+          "proxied_100_and_keep_alive",
+          vec![get("/continue"), get("/early-hints")],
+        ),
+      ],
     ),
     (
       Additions {
@@ -1616,6 +1653,11 @@ fn http1_option_cases() -> Vec<Case> {
   let keep_alive = "Host: example.com\r\nConnection: keep-alive\r\n";
   vec![
     ("http10", vec![http10("/", host)]),
+    (
+      "http10_proxied_100",
+      vec![http10("/continue", keep_alive), http10("/", keep_alive)],
+    ),
+    ("proper_case_1xx", vec![get("/continue")]),
     (
       "http10_for_other_versions",
       vec![

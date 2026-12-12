@@ -177,6 +177,7 @@ impl Connection {
           end_stream
         },
         ClientEvent::Trailers(_) => true,
+        ClientEvent::Informational(_) => false,
         ClientEvent::Error(_) => {
           self.end_shadow(id, Some(false));
           return;

@@ -286,6 +286,21 @@ impl Http1Server {
     self.settings.enable_trailers = enabled;
   }
 
+  /// `encode1xxHeaders`: an informational response before the response of the active stream.
+  pub fn encode_informational(&self, headers: &HeaderMap, out: &mut Vec<u8>) {
+    let status = status_of(headers);
+    let version = if self.http10() { "1.0" } else { "1.1" };
+    out.extend_from_slice(
+      format!("HTTP/{version} {} {}\r\n", status, reason_phrase(status)).as_bytes(),
+    );
+    for (k, v) in headers.iter() {
+      if !k.starts_with(b":") {
+        body::write_header(out, k, v, self.settings.proper_case_header_keys);
+      }
+    }
+    out.extend_from_slice(b"\r\n");
+  }
+
   /// Whether the active request is HTTP/1.0.
   pub fn http10(&self) -> bool {
     self.active.is_some_and(|a| a.http10)
@@ -639,6 +654,8 @@ pub enum ClientEvent {
     end_stream: bool,
   },
   Trailers(HeaderMap),
+  /// `decode1xxHeaders`: 100, 102, 103 or 104 before the response.
+  Informational(HeaderMap),
   Error(CodecError),
 }
 
@@ -857,8 +874,10 @@ impl Http1Client {
             }
           }
           if (100 .. 200).contains(&status) && status != 101 {
-            // Informational responses are not proxied (Envoy's default without
-            // proxy_100_continue).
+            // `isSpecial1xx`: other informational responses are dropped.
+            if matches!(status, 100 | 102 | 103 | 104) {
+              self.pending.push_back(ClientEvent::Informational(headers));
+            }
             continue;
           }
           let sent = self.sent.pop_front();
@@ -1798,6 +1817,65 @@ mod tests {
   }
 
   #[test]
+  fn informational_responses() {
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    c.dispatch(
+      b"HTTP/1.1 100 Continue\r\nX-A: 1\r\n\r\nHTTP/1.1 199 Misc\r\nx-b: 2\r\n\r\nHTTP/1.1 102 \
+        Processing\r\n\r\nHTTP/1.1 103 Early Hints\r\nlink: </a>\r\ncontent-length: \
+        0\r\n\r\nHTTP/1.1 104 Upload Resumption\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
+      false,
+    );
+    let events = drain_client(&mut c);
+    let statuses: Vec<_> = events
+      .iter()
+      .map(|e| match e {
+        ClientEvent::Informational(h) => keys(h).join(" "),
+        ClientEvent::Headers { headers, .. } => keys(headers).join(" "),
+        e => panic!("{e:?}"),
+      })
+      .collect();
+    assert_eq!(
+      statuses,
+      [
+        ":status=100 x-a=1",
+        ":status=102",
+        ":status=103 link=</a>",
+        ":status=104",
+        ":status=204"
+      ]
+    );
+    assert!(c.reusable());
+  }
+
+  #[test]
+  fn informational_responses_are_encoded_on_their_own() {
+    let mut s = Http1Server::default();
+    s.dispatch(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n", false);
+    let Some(ServerEvent::Headers { stream, .. }) = s.poll() else {
+      panic!()
+    };
+    let headers = |pairs: &[(&str, &str)]| {
+      let mut h = HeaderMap::new();
+      for (k, v) in pairs {
+        h.add(k.as_bytes(), v.as_bytes());
+      }
+      h
+    };
+    let mut out = Vec::new();
+    s.encode_informational(&headers(&[(":status", "103"), ("link", "</a>")]), &mut out);
+    s.encode_headers(stream, &headers(&[(":status", "200")]), false, &mut out);
+    s.encode_data(stream, b"ok", true, &mut out);
+    assert_eq!(
+      String::from_utf8(out).unwrap(),
+      "HTTP/1.1 103 Unknown\r\nlink: </a>\r\n\r\nHTTP/1.1 200 OK\r\ntransfer-encoding: \
+       chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+    );
+    s.on_stream_complete(stream);
+    assert!(s.keep_alive());
+  }
+
+  #[test]
   fn response_decoding() {
     let mut c = Http1Client::default();
     request(&mut c, &[(":path", "/"), (":method", "GET")], true);
@@ -1806,7 +1884,8 @@ mod tests {
         a\r\nX: z\r\nvary: b\r\n\r\nok",
       false,
     );
-    let events = drain_client(&mut c);
+    let mut events = drain_client(&mut c);
+    assert!(matches!(events.remove(0), ClientEvent::Informational(_)));
     let ClientEvent::Headers {
       headers,
       end_stream: false,

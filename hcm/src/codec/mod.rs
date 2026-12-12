@@ -94,8 +94,6 @@ pub fn reason_phrase(code: u32) -> &'static str {
   match code {
     100 => "Continue",
     101 => "Switching Protocols",
-    102 => "Processing",
-    103 => "Early Hints",
     200 => "OK",
     201 => "Created",
     202 => "Accepted",
@@ -152,6 +150,7 @@ pub fn reason_phrase(code: u32) -> &'static str {
     508 => "Loop Detected",
     510 => "Not Extended",
     511 => "Network Authentication Required",
+    599 => "Last Unassigned Server Error Code",
     _ => "Unknown",
   }
 }
@@ -178,6 +177,8 @@ mod tests {
   fn reason_phrases() {
     assert_eq!(reason_phrase(200), "OK");
     assert_eq!(reason_phrase(403), "Forbidden");
-    assert_eq!(reason_phrase(599), "Unknown");
+    assert_eq!(reason_phrase(103), "Unknown");
+    assert_eq!(reason_phrase(598), "Unknown");
+    assert_eq!(reason_phrase(599), "Last Unassigned Server Error Code");
   }
 }

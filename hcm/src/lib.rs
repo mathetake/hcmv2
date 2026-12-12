@@ -124,6 +124,7 @@ impl HcmConfig {
             .collect::<Result<_, _>>()
             .map_err(|e| format!("access_log: {e}"))?,
           http1: config.http1.clone(),
+          proxy_100_continue: config.proxy_100_continue,
         },
         routes: Arc::new(
           router::RouteTable::new(&config.route_config)

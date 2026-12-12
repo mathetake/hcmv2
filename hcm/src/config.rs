@@ -63,6 +63,8 @@ pub struct Config {
   pub access_log: Vec<AccessLog>,
   /// `http_protocol_options`.
   pub http1: Http1Settings,
+  /// Upstream informational responses reach the client, which HCM v2 otherwise answers itself.
+  pub proxy_100_continue: bool,
   /// The names of the fields that are set but that HCM v2 does not act on yet.
   pub unsupported: Vec<&'static str>,
   /// The route configuration fields that are set but not acted on.
@@ -237,6 +239,7 @@ impl Config {
       local_reply_config: hcm.local_reply_config.clone(),
       access_log: hcm.access_log.clone(),
       http1: http1_settings(&hcm),
+      proxy_100_continue: hcm.proxy_100_continue,
       unsupported: unsupported_http1_fields(&hcm)
         .into_iter()
         .chain(unsupported_fields(hcm))
@@ -561,6 +564,7 @@ const FIELDS: &[(u32, &str)] = &[
 fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.codec_type = 0;
   hcm.http_protocol_options = None;
+  hcm.proxy_100_continue = false;
   hcm.stat_prefix.clear();
   hcm.route_specifier = None;
   hcm.http_filters.clear();
@@ -1099,7 +1103,6 @@ mod tests {
   #[test]
   fn unsupported_fields_are_reported() {
     let mut hcm = base();
-    hcm.proxy_100_continue = true;
     hcm.tracing = Some(Tracing::default());
     hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
       o.max_headers_count = u32_value(7);
@@ -1115,7 +1118,6 @@ mod tests {
       vec![
         "tracing",
         "forward_client_cert_details",
-        "proxy_100_continue",
         "internal_address_config",
         "common_http_protocol_options",
         "scheme_header_transformation"

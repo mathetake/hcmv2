@@ -18,6 +18,9 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `/chunked`: 200 with a chunked body.
 /// - `/until-close`: 200 with a body delimited by closing the connection.
 /// - `/no-content`: 204.
+/// - `/continue`: 100 with hop-by-hop headers, then 200.
+/// - `/early-hints`: 103, 102, then 200.
+/// - `/1xx-reset`: 100, then closes the connection.
 /// - `/reset`: closes the connection without a response.
 /// - `/garbage`: a malformed response, then closes.
 /// - `/truncated`: half of a response body, then closes.
@@ -32,9 +35,9 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `/r/...`: for retries, depending on what the path contains, when the request says it is the
 ///   first attempt (`x-envoy-attempt-count: 1`): `fail-first` gets 503, `reset-first` a closed
 ///   connection, `slow-first` its response after a second, `conflict-first` 409, `header-first` 200
-///   with `x-upstream-retry`, and `grpc-first` 200 with `grpc-status: 14`. `always-503` always gets
-///   503 with a body. Other attempts get the default response, or switch protocols if the request
-///   asks to upgrade.
+///   with `x-upstream-retry`, `grpc-first` 200 with `grpc-status: 14`, and `1xx-first` 100 then
+///   503. `always-503` always gets 503 with a body. Other attempts get the default response, or
+///   switch protocols if the request asks to upgrade.
 /// - `/ir/...`: a redirect with `x-copy: copied` and a body, depending on what the path contains:
 ///   `relative` 302 to `/target`, `see-other` 303 and `permanent` 301 to the target, `https` 302 to
 ///   the target over https, `loop` 302 to itself, `noroute` 302 to a host without a route for it,
@@ -148,6 +151,8 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         b"HTTP/1.1 200 OK\r\nx-upstream-retry: 1\r\ncontent-length: 2\r\n\r\nno"
       } else if has("grpc-first") {
         b"HTTP/1.1 200 OK\r\ngrpc-status: 14\r\ncontent-length: 0\r\n\r\n"
+      } else if has("1xx-first") {
+        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n"
       } else {
         b"HTTP/1.1 200 OK\r\nx-backend: 1\r\ncontent-length: 2\r\n\r\nok"
       };
@@ -187,6 +192,17 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         return;
       },
       "/no-content" => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+      "/continue" => b"HTTP/1.1 100 Continue\r\nx-info: 1\r\nkeep-alive: timeout=5\r\n\
+        proxy-connection: x\r\nconnection: x-info2\r\nx-info2: 2\r\n\r\nHTTP/1.1 200 OK\r\n\
+        content-length: 2\r\n\r\nok"
+        .to_vec(),
+      "/early-hints" => b"HTTP/1.1 103 Early Hints\r\nlink: </a.css>\r\n\r\nHTTP/1.1 102 \
+        Processing\r\nx-second: 1\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+        .to_vec(),
+      "/1xx-reset" => {
+        let _ = conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        return;
+      },
       "/reset" => return,
       "/garbage" => {
         let _ = conn.write_all(b"garbage\r\n\r\n");

@@ -113,6 +113,7 @@ pub struct Settings {
   pub access_logs: Vec<Arc<AccessLog>>,
   /// `http_protocol_options`.
   pub http1: Http1Settings,
+  pub proxy_100_continue: bool,
 }
 
 impl Default for Settings {
@@ -132,6 +133,7 @@ impl Default for Settings {
       local_reply: None,
       access_logs: Vec::new(),
       http1: Http1Settings::default(),
+      proxy_100_continue: false,
     }
   }
 }
@@ -267,6 +269,8 @@ struct ActiveStream {
   held: Option<Vec<u8>>,
   /// The forwarded request is a WebSocket upgrade.
   websocket: bool,
+  /// An informational response came, which starts the response for the router.
+  informational: bool,
 }
 
 pub struct Connection {
@@ -708,6 +712,10 @@ impl Connection {
           stream.chain.state_mut().response_trailers = Some(trailers);
           stream.chain.encode_trailers()
         },
+        ClientEvent::Informational(headers) => {
+          self.informational_response(headers);
+          continue;
+        },
         ClientEvent::Error(e) => {
           stream.upstream_response_done = true;
           let mut reply = if stream.chain.response_started() {
@@ -731,11 +739,23 @@ impl Connection {
           } else if e == CodecError::PrematureClose {
             let info = &mut stream.chain.state_mut().info;
             info.set_flag(ResponseFlag::UpstreamConnectionTermination);
-            upstream_reset_reply(503, "connection termination", "", stream.is_retry())
+            upstream_reset_reply(
+              503,
+              "connection termination",
+              "",
+              stream.is_retry(),
+              stream.informational,
+            )
           } else {
             let info = &mut stream.chain.state_mut().info;
             info.set_flag(ResponseFlag::UpstreamProtocolError);
-            upstream_reset_reply(502, "protocol error", "", stream.is_retry())
+            upstream_reset_reply(
+              502,
+              "protocol error",
+              "",
+              stream.is_retry(),
+              stream.informational,
+            )
           };
           add_attempt_count(&self.shared.routes, stream, &mut reply);
           stream.chain.state_mut().request_local_reply(reply);
@@ -1052,6 +1072,7 @@ impl Connection {
       request_complete_ms: None,
       held: None,
       websocket: false,
+      informational: false,
     }
   }
 
@@ -1070,9 +1091,10 @@ impl Connection {
     internal: bool,
   ) {
     self.disarm(Timer::RequestHeaders);
-    if headers
-      .get(b"expect")
-      .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
+    if !self.shared.settings.proxy_100_continue
+      && headers
+        .get(b"expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
     {
       self.send_downstream(b"HTTP/1.1 100 Continue\r\n\r\n".to_vec());
       headers.remove(b"expect");
@@ -1141,6 +1163,35 @@ impl Connection {
       &self.shared.settings.headers,
       || env.request_id(),
     )
+  }
+
+  /// `onUpstream1xxHeaders`: the router retries no more, and with `proxy_100_continue`, the first
+  /// informational response reaches the client.
+  fn informational_response(&mut self, mut headers: HeaderMap) {
+    let Some(stream) = self.stream.as_mut() else {
+      return;
+    };
+    if std::mem::replace(&mut stream.informational, true) {
+      return;
+    }
+    stream.retry = None;
+    if !self.shared.settings.proxy_100_continue {
+      return;
+    }
+    if let Some((selected, _)) = &stream.forwarded {
+      self
+        .shared
+        .routes
+        .remove_response_headers(selected, &mut headers);
+    }
+    request_headers::mutate_response_headers(
+      &mut headers,
+      stream.chain.state().request_headers.as_ref(),
+      &self.shared.settings.headers,
+    );
+    let mut out = Vec::new();
+    self.codec.encode_informational(&headers, &mut out);
+    self.send_downstream(out);
   }
 
   /// `ActiveStream::encodeHeaders` and `mutateResponseHeaders`.
@@ -2427,6 +2478,7 @@ fn upstream_reset_reply(
   reason: &str,
   transport_failure_reason: &str,
   retried: bool,
+  response_started: bool,
 ) -> LocalReplyRequest {
   let transport_details = if transport_failure_reason.is_empty() {
     String::new()
@@ -2443,8 +2495,11 @@ fn upstream_reset_reply(
         ""
       }
     ),
-    format!("upstream_reset_before_response_started{{{reason}{transport_details}}}")
-      .replace(char::is_whitespace, "_"),
+    format!(
+      "upstream_reset_{}_response_started{{{reason}{transport_details}}}",
+      if response_started { "after" } else { "before" }
+    )
+    .replace(char::is_whitespace, "_"),
   )
 }
 
@@ -2475,7 +2530,7 @@ fn failure_reply(
     UpstreamFailure::RemoteConnectionFailure => "remote connection failure",
     UpstreamFailure::Timeout => "connection timeout",
   };
-  upstream_reset_reply(503, reason, transport_failure_reason, retried)
+  upstream_reset_reply(503, reason, transport_failure_reason, retried, false)
 }
 
 /// Formats seconds since the epoch as an IMF-fixdate (RFC 9110).
@@ -3170,6 +3225,72 @@ mod tests {
     assert!(c
       .on_downstream_data(b"GET / HTTP/1.1\r\n\r\n", false)
       .is_empty());
+  }
+
+  fn proxying_100_continue(
+    routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+  ) -> Connection {
+    let settings = Settings {
+      proxy_100_continue: true,
+      ..test_settings()
+    };
+    connection_with_settings(Behavior::Pass, routes, settings).0
+  }
+
+  #[test]
+  fn proxy_100_continue_leaves_expect_to_the_upstream() {
+    let mut c = proxying_100_continue(route_to("backend"));
+    let up = send(
+      &mut c,
+      b"POST / HTTP/1.1\r\nhost: h\r\nexpect: 100-continue\r\ncontent-length: 1\r\n\r\nx",
+      1,
+    );
+    assert!(up[0].contains("\r\nexpect: 100-continue\r\n"), "{up:?}");
+  }
+
+  #[test]
+  fn the_first_informational_response_is_proxied() {
+    let mut rc = route_to("backend");
+    rc.response_headers_to_remove = vec!["x-internal".to_string()];
+    let mut c = proxying_100_continue(rc);
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_data(
+      1,
+      b"HTTP/1.1 100 Continue\r\nx-a: 1\r\nx-internal: 1\r\nconnection: x-a\r\nkeep-alive: \
+        timeout=1\r\nproxy-connection: x\r\n\r\nHTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\n",
+      false,
+    ));
+    assert_eq!(
+      t,
+      vec!["DOWN:HTTP/1.1 100 Continue\r\nx-a: 1\r\nkeep-alive: timeout=1\r\n\r\n"]
+    );
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
+    assert!(c.codec.keep_alive());
+  }
+
+  #[test]
+  fn informational_responses_are_dropped_without_proxy_100_continue() {
+    let (mut c, _) = connection(Behavior::Pass);
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 103 Early Hints\r\n\r\n", false));
+    assert!(t.is_empty(), "{t:?}");
+  }
+
+  #[test]
+  fn no_retry_after_an_informational_response() {
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+    send(&mut c, GET, 1);
+    let t = text(&c.on_upstream_data(
+      1,
+      b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 503 Service Unavailable\r\ncontent-length: \
+        0\r\n\r\n",
+      false,
+    ));
+    assert!(
+      t[0].starts_with("DOWN:HTTP/1.1 503 Service Unavailable\r\n"),
+      "{t:?}"
+    );
   }
 
   #[test]
@@ -6422,6 +6543,22 @@ mod tests {
       let (mut c, _, sink) = logged(no_routes(), None);
       c.on_downstream_data(GET, false);
       assert_eq!(lines(&sink), ["404 NR 0 0 route_not_found - 0 0 - - - - /"]);
+    }
+
+    #[test]
+    fn a_reset_after_an_informational_response_is_late() {
+      let (mut c, _, sink) = logged(route_to("backend"), None);
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 100 Continue\r\n\r\n", false);
+      c.on_upstream_close(1);
+      assert_eq!(
+        lines(&sink),
+        [
+          "503 UC 0 95 upstream_reset_after_response_started{connection_termination} backend 0 0 \
+           0 - - - /"
+        ]
+      );
     }
 
     #[test]

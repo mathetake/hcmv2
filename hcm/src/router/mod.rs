@@ -1113,6 +1113,27 @@ impl RouteTable {
 
   /// Changes response headers as the route says, as `finalizeResponseHeaders` does, with `info`
   /// of the route. The TLS redirect changes none.
+  /// `response_headers_to_remove` of every level, for an informational response.
+  pub fn remove_response_headers(&self, s: &Selected, h: &mut HeaderMap) {
+    let vh = &self.vhosts[s.vhost];
+    let Some(route_index) = s.route else {
+      return;
+    };
+    let route = &vh.routes[route_index];
+    if let (Some(i), RouteActionKind::Forward(f)) = (s.weighted, &route.action) {
+      if let Clusters::Weighted { clusters, .. } = &f.clusters {
+        clusters[i].response_mutations.remove_from(h);
+      }
+    }
+    for m in [
+      &route.response_mutations,
+      &vh.response_mutations,
+      &self.response_mutations,
+    ] {
+      m.remove_from(h);
+    }
+  }
+
   pub fn finalize_response_headers(
     &self,
     s: &Selected,
