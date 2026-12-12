@@ -43,6 +43,7 @@ pub mod response_flags;
 pub mod router;
 pub mod runtime;
 pub mod scheduler;
+pub mod stats;
 pub mod stream;
 pub mod timers;
 pub mod upgrade;
@@ -193,6 +194,7 @@ impl HcmConfig {
           early_header_mutations: router::mutation::HeaderMutationRules::new(
             &config.early_header_mutations,
           )?,
+          stats: stats::Stats::define(&config.stat_prefix),
         },
         routes: router::Routes::new(
           router::RouteTable::new(&config.route_config)
@@ -596,7 +598,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   ) {
     use abi::envoy_dynamic_module_type_network_connection_event::*;
     if matches!(event, RemoteClose | LocalClose) {
-      let actions = scoped(envoy, || self.connection.on_close());
+      let actions = scoped(envoy, || {
+        self.connection.on_close_event(event == LocalClose)
+      });
       self.run(envoy, actions);
     }
   }
@@ -670,8 +674,8 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     }
   }
 
-  fn on_destroy(&mut self, _: &mut ENF) {
-    self.connection.on_close();
+  fn on_destroy(&mut self, envoy: &mut ENF) {
+    scoped(envoy, || self.connection.on_close());
     for (_, handle) in self.timers.drain(..) {
       TimerService::global().cancel(handle);
     }
@@ -773,6 +777,18 @@ impl<EC: EnvoyNetworkFilterConfig> config_env::ConfigEnv for NetworkConfig<'_, E
       metrics::Kind::Counter => self.config.define_counter(name)?.0,
       metrics::Kind::Gauge => self.config.define_gauge(name)?.0,
       metrics::Kind::Histogram => self.config.define_histogram(name)?.0,
+    })
+  }
+
+  fn define_root_metric(
+    &mut self,
+    kind: metrics::Kind,
+    name: &str,
+  ) -> Result<usize, abi::envoy_dynamic_module_type_metrics_result> {
+    Ok(match kind {
+      metrics::Kind::Counter => self.config.define_root_counter(name)?.0,
+      metrics::Kind::Gauge => self.config.define_root_gauge(name)?.0,
+      metrics::Kind::Histogram => self.config.define_root_histogram(name)?.0,
     })
   }
 

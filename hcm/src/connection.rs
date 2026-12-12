@@ -40,6 +40,7 @@ use crate::router::{
   Timeouts,
 };
 use crate::scheduler::FilterEvents;
+use crate::stats::{Stat, Stats};
 use crate::stream::{Info, LocalReplyRequest, StreamState, UpstreamTry};
 use crate::timers::Wake;
 use crate::upgrade::{self, UpgradeConfig};
@@ -124,6 +125,7 @@ pub struct Settings {
   /// `early_header_mutation_extensions`.
   pub early_header_mutations: router::mutation::HeaderMutationRules,
   pub access_log_flush: AccessLogFlush,
+  pub stats: Stats,
 }
 
 impl Default for Settings {
@@ -147,6 +149,7 @@ impl Default for Settings {
       proxy_status: None,
       early_header_mutations: Default::default(),
       access_log_flush: AccessLogFlush::default(),
+      stats: Stats::default(),
     }
   }
 }
@@ -438,6 +441,16 @@ pub struct Connection {
   hedges: Vec<Hedge>,
   /// The kept try whose event is being handled in the current try's place.
   focused: Option<UpstreamId>,
+  /// Bytes were read, so Envoy would have made the codec, even with none.
+  codec_made: bool,
+  /// When the stream the stats count as active began.
+  counted_stream: Option<u64>,
+  /// The stats count the active stream as an upgrade.
+  counted_upgrade: bool,
+  /// The stream being completed is replaced by one that follows it, so it is not reset.
+  recreating: bool,
+  /// The stats count the connection as destroyed.
+  destroyed: bool,
 }
 
 /// `setFromForRecreateStream`: the start, the downstream timings and the bytes received.
@@ -501,12 +514,24 @@ impl Connection {
       callouts: Vec::new(),
       hedges: Vec::new(),
       focused: None,
+      codec_made: false,
+      counted_stream: None,
+      counted_upgrade: false,
+      recreating: false,
+      destroyed: false,
     }
   }
 
   /// The connection is open: its idle and duration timers start.
   pub fn start(&mut self) -> Vec<Action> {
     self.began = Some(self.shared.env.monotonic_nanos());
+    let stats = &self.shared.settings.stats;
+    stats.inc(Stat::DownstreamCxTotal);
+    stats.inc(Stat::DownstreamCxActive);
+    if self.downstream.ssl {
+      stats.inc(Stat::DownstreamCxSslTotal);
+      stats.inc(Stat::DownstreamCxSslActive);
+    }
     let t = self.shared.settings.timeouts;
     if t.idle_ms > 0 {
       self.set_deadline(Timer::ConnectionIdle, t.idle_ms);
@@ -562,6 +587,12 @@ impl Connection {
   }
 
   pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
+    let stats = &self.shared.settings.stats;
+    stats.add(Stat::DownstreamCxRxBytesTotal, data.len() as u64);
+    if !self.closed && !std::mem::replace(&mut self.codec_made, true) {
+      stats.inc(Stat::DownstreamCxHttp1Total);
+      stats.inc(Stat::DownstreamCxHttp1Active);
+    }
     if !self.closed {
       self.saw_data |= !data.is_empty();
       self.codec.dispatch(data, end_stream);
@@ -1101,6 +1132,28 @@ impl Connection {
     self.take_actions()
   }
 
+  /// Envoy closed the downstream connection, `local`ly or not: the stats count how, then
+  /// [`Connection::on_close`].
+  pub fn on_close_event(&mut self, local: bool) -> Vec<Action> {
+    if !self.destroyed {
+      let stats = &self.shared.settings.stats;
+      stats.inc(
+        if local {
+          Stat::DownstreamCxDestroyLocal
+        } else {
+          Stat::DownstreamCxDestroyRemote
+        },
+      );
+      // As in `doConnectionClose`, a stream still active when Envoy says so counts as remotely
+      // closed. A stream ends before HCM v2 closes the connection itself, as Envoy resets it first.
+      if self.stream.is_some() || self.stream_begun {
+        stats.inc(Stat::DownstreamCxDestroyRemoteActiveRq);
+        stats.inc(Stat::DownstreamCxDestroyActiveRq);
+      }
+    }
+    self.on_close()
+  }
+
   /// The downstream connection is gone; finish the stream.
   pub fn on_close(&mut self) -> Vec<Action> {
     let remote = !self.closed;
@@ -1109,6 +1162,7 @@ impl Connection {
       // Envoy's HTTP/1 codec makes the stream with the request's first byte.
       self.stream =
         Some(self.new_stream(0, None, false, false, None, self.shared.routes.snapshot()));
+      self.count_stream();
     }
     if let Some(mut stream) = self.stream.take() {
       if remote {
@@ -1123,7 +1177,72 @@ impl Connection {
     self.finish_upstream(false);
     self.close_hedges();
     self.close_shadows();
+    self.destroy();
     self.take_actions()
+  }
+
+  /// `~ConnectionManagerImpl`: the stats count the connection as destroyed, once.
+  fn destroy(&mut self) {
+    if std::mem::replace(&mut self.destroyed, true) {
+      return;
+    }
+    self.uncount_stream();
+    let stats = &self.shared.settings.stats;
+    stats.inc(Stat::DownstreamCxDestroy);
+    stats.dec(Stat::DownstreamCxActive);
+    if self.downstream.ssl {
+      stats.dec(Stat::DownstreamCxSslActive);
+    }
+    if self.codec_made {
+      stats.dec(Stat::DownstreamCxHttp1Active);
+    }
+    if self.soft_drain {
+      stats.dec(Stat::DownstreamCxHttp1SoftDrain);
+    }
+    if let Some(began) = self.began {
+      let nanos = self.shared.env.monotonic_nanos().saturating_sub(began);
+      stats.record(Stat::DownstreamCxLengthMs, nanos / 1_000_000);
+    }
+  }
+
+  /// The `ActiveStream` constructor: the stats count a stream, unless one is counted.
+  fn count_stream(&mut self) {
+    if self.counted_stream.is_some() || self.destroyed {
+      return;
+    }
+    self.counted_stream = Some(self.shared.env.monotonic_nanos());
+    let stats = &self.shared.settings.stats;
+    stats.inc(Stat::DownstreamRqTotal);
+    stats.inc(Stat::DownstreamRqActive);
+    stats.inc(Stat::DownstreamRqHttp1Total);
+  }
+
+  /// `completeRequest` and the `ActiveStream` destructor: the counted stream is over.
+  fn uncount_stream(&mut self) {
+    if let Some(began) = self.counted_stream.take() {
+      let stats = &self.shared.settings.stats;
+      stats.dec(Stat::DownstreamRqActive);
+      if std::mem::take(&mut self.counted_upgrade) {
+        stats.dec(Stat::DownstreamCxUpgradesActive);
+      }
+      let nanos = self.shared.env.monotonic_nanos().saturating_sub(began);
+      stats.record(Stat::DownstreamRqTime, nanos / 1_000_000);
+    }
+  }
+
+  /// `chargeStats`: the response headers with `status` went to the client.
+  fn charge_response(&self, status: Option<u32>) {
+    let stats = &self.shared.settings.stats;
+    stats.inc(Stat::DownstreamRqCompleted);
+    let class = match status.unwrap_or(0) / 100 {
+      1 => Stat::DownstreamRq1xx,
+      2 => Stat::DownstreamRq2xx,
+      3 => Stat::DownstreamRq3xx,
+      4 => Stat::DownstreamRq4xx,
+      5 => Stat::DownstreamRq5xx,
+      _ => return,
+    };
+    stats.inc(class);
   }
 
   fn take_actions(&mut self) -> Vec<Action> {
@@ -1135,6 +1254,11 @@ impl Connection {
     if bytes.is_empty() {
       return;
     }
+    self
+      .shared
+      .settings
+      .stats
+      .add(Stat::DownstreamCxTxBytesTotal, bytes.len() as u64);
     match self.actions.last_mut() {
       Some(Action::Downstream(b)) => b.extend_from_slice(&bytes),
       _ => self.actions.push(Action::Downstream(bytes)),
@@ -1514,10 +1638,18 @@ impl Connection {
         .get(b"expect")
         .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
     {
+      self.charge_response(Some(100));
       self.send_downstream(b"HTTP/1.1 100 Continue\r\n\r\n".to_vec());
       headers.remove(b"expect");
     }
     if let Some((status, details)) = early_rejection(&headers) {
+      if details == "absolute_path_rejected" {
+        self
+          .shared
+          .settings
+          .stats
+          .inc(Stat::DownstreamRqNonRelativePath);
+      }
       self.stream =
         Some(self.new_stream(id, Some(headers), true, end_stream, None, routes.clone()));
       self.reply_without_decoding(status, Vec::new(), Vec::new(), details);
@@ -1552,6 +1684,11 @@ impl Connection {
       match self.mutate_request_headers(&mut headers, routes.internal_only_headers()) {
         Ok(origin) => origin.remote_address,
         Err(status) => {
+          self
+            .shared
+            .settings
+            .stats
+            .inc(Stat::DownstreamRqRejectedViaIpDetection);
           self.stream =
             Some(self.new_stream(id, Some(headers), true, end_stream, None, routes.clone()));
           self.reply_without_decoding(
@@ -1581,16 +1718,23 @@ impl Connection {
       );
     }
     if let Some(upgrade_type) = upgrade_type {
-      // Without a route, the router replies 404 instead.
-      if let Some(selected) = stream.chain.state_mut().route().cloned() {
-        let route = stream.routes.upgrade_enabled(&selected, &upgrade_type);
-        if !upgrade::accepted(&upgrade_type, route, &self.shared.settings.upgrades) {
-          // The rest of the connection could be anything; it is not read as requests.
-          self.closing = true;
-          self.stream = Some(stream);
-          self.reply_without_decoding(403, Vec::new(), Vec::new(), "upgrade_failed");
-          return;
-        }
+      let selected = stream.chain.state_mut().route().cloned();
+      let route = selected
+        .as_ref()
+        .and_then(|s| stream.routes.upgrade_enabled(s, &upgrade_type));
+      let stats = &self.shared.settings.stats;
+      if upgrade::accepted(&upgrade_type, route, &self.shared.settings.upgrades) {
+        stats.inc(Stat::DownstreamCxUpgradesTotal);
+        stats.inc(Stat::DownstreamCxUpgradesActive);
+        self.counted_upgrade = true;
+      } else if selected.is_some() {
+        // Without a route, the router replies 404 instead. The rest of the connection could be
+        // anything; it is not read as requests.
+        stats.inc(Stat::DownstreamRqWsOnNonWsRoute);
+        self.closing = true;
+        self.stream = Some(stream);
+        self.reply_without_decoding(403, Vec::new(), Vec::new(), "upgrade_failed");
+        return;
       }
     }
     let out = stream.chain.decode_headers(end_stream);
@@ -1674,6 +1818,7 @@ impl Connection {
         info.response_code_details.as_deref(),
       );
     }
+    self.charge_response(status_code(&headers));
     let mut out = Vec::new();
     self.codec.encode_informational(&headers, &mut out);
     self.send_downstream(out);
@@ -1735,6 +1880,12 @@ impl Connection {
     if let Some(s) = self.stream.as_mut() {
       s.chain.state_mut().info.set_details("forced_goaway");
     }
+    // `sendGoAwayAndClose` closes the connection with the stream still in it.
+    if self.stream.is_some() || self.stream_begun {
+      let stats = &self.shared.settings.stats;
+      stats.inc(Stat::DownstreamCxDestroyLocalActiveRq);
+      stats.inc(Stat::DownstreamCxDestroyActiveRq);
+    }
     self.close_with(true);
     true
   }
@@ -1788,6 +1939,8 @@ impl Connection {
           let info = state.info.clone();
           let h = state.request_headers.get_or_insert_with(HeaderMap::new);
           let mut virtual_cluster = None;
+          let stats = &self.shared.settings.stats;
+          stats.inc(Stat::RqTotal);
           let decision = stream.routes.decide(
             selected.as_ref(),
             h,
@@ -1806,8 +1959,12 @@ impl Connection {
               stream.upstream_response_done = true;
               let state = stream.chain.state_mut();
               if details == "route_not_found" {
+                stats.inc(Stat::NoRoute);
                 state.info.set_flag(ResponseFlag::NoRouteFound);
+              } else if details == "direct_response" {
+                stats.inc(Stat::RqDirectResponse);
               } else if details == "cluster_not_found" {
+                stats.inc(Stat::NoCluster);
                 state.info.set_flag(ResponseFlag::NoClusterFound);
                 state.info.cluster_not_found = true;
               } else if details.starts_with("request_headers_failed_strict_check") {
@@ -1956,11 +2113,26 @@ impl Connection {
             .clone()
             .unwrap_or_default();
           let request = stream.chain.state().request_headers.clone();
+          let request_ended = stream
+            .chain
+            .state()
+            .info
+            .timing
+            .last_downstream_rx
+            .is_some();
           // `shouldDrainConnectionUponCompletion` closes an HTTP/1 connection after the stream.
           if stream.chain.state().info.should_drain {
             self.last_stream = true;
           }
           self.finalize_response_headers(&mut h, request.as_ref());
+          self.charge_response(status_code(&h));
+          if !request_ended {
+            self
+              .shared
+              .settings
+              .stats
+              .inc(Stat::DownstreamRqResponseBeforeRqComplete);
+          }
           self.codec.encode_headers(id, &h, end_stream, &mut buf);
           let now = self.shared.env.monotonic_nanos();
           let Some(stream) = self.stream.as_mut() else {
@@ -2005,6 +2177,7 @@ impl Connection {
           false
         },
         ChainOutput::Reset => {
+          self.shared.settings.stats.inc(Stat::DownstreamRqTxReset);
           self.close();
           return;
         },
@@ -2165,6 +2338,7 @@ impl Connection {
           Timer::StreamIdle => {
             if self.deadline_passed(timer) {
               self.stream_timeout(
+                Stat::DownstreamRqIdleTimeout,
                 "stream timeout",
                 "stream_idle_timeout",
                 None,
@@ -2172,16 +2346,22 @@ impl Connection {
               );
             }
           },
-          Timer::Request => {
-            self.stream_timeout("request timeout", "request_overall_timeout", None, None)
-          },
+          Timer::Request => self.stream_timeout(
+            Stat::DownstreamRqTimeout,
+            "request timeout",
+            "request_overall_timeout",
+            None,
+            None,
+          ),
           Timer::RequestHeaders => self.stream_timeout(
+            Stat::DownstreamRqHeaderTimeout,
             "request header timeout",
             "request_header_timeout",
             None,
             None,
           ),
           Timer::StreamDuration => self.stream_timeout(
+            Stat::DownstreamRqMaxDurationReached,
             "downstream duration timeout",
             "max_duration_timeout",
             Some(GRPC_DEADLINE_EXCEEDED),
@@ -2279,6 +2459,7 @@ impl Connection {
   /// the start time of the stream it replaces.
   fn begin_stream(&mut self, recreated: bool) {
     self.stream_begun = true;
+    self.count_stream();
     self.idle_since_drain_start = false;
     self.clear_deadline(Timer::ConnectionIdle);
     if !recreated {
@@ -2314,6 +2495,13 @@ impl Connection {
     }
     self.requests += 1;
     let max = self.shared.settings.max_requests_per_connection;
+    if max > 0 && self.requests >= max {
+      self
+        .shared
+        .settings
+        .stats
+        .inc(Stat::DownstreamCxMaxRequestsReached);
+    }
     self.last_stream |= self.soft_drain || (max > 0 && self.requests >= max);
   }
 
@@ -2386,6 +2574,7 @@ impl Connection {
   /// before, as `maybeRequestTimeoutCode` says; a reset if the response started.
   fn stream_timeout(
     &mut self,
+    stat: Stat,
     body: &str,
     details: &str,
     grpc_status: Option<u32>,
@@ -2394,6 +2583,7 @@ impl Connection {
     if !self.stream_begun {
       return;
     }
+    self.shared.settings.stats.inc(stat);
     let status = if self.last_byte_received() { 504 } else { 408 };
     self.stop_router_timers();
     self.finish_upstream(false);
@@ -2425,6 +2615,11 @@ impl Connection {
 
   /// `onIdleTimeout`: an idle connection drains, or closes if it never had a byte.
   fn on_connection_idle(&mut self) {
+    self
+      .shared
+      .settings
+      .stats
+      .inc(Stat::DownstreamCxIdleTimeout);
     if !self.saw_data {
       self.close_with(false);
     } else if !self.draining && !self.closing {
@@ -2434,6 +2629,11 @@ impl Connection {
 
   /// `onConnectionDurationTimeout`.
   fn on_connection_duration(&mut self) {
+    self
+      .shared
+      .settings
+      .stats
+      .inc(Stat::DownstreamCxMaxDurationReached);
     if !self.saw_data {
       self.close_with(false);
     } else if !self.draining && !self.closing {
@@ -2444,6 +2644,11 @@ impl Connection {
         .http1_safe_max_connection_duration
       {
         self.soft_drain = true;
+        self
+          .shared
+          .settings
+          .stats
+          .inc(Stat::DownstreamCxHttp1SoftDrain);
       } else {
         self.start_drain();
       }
@@ -2938,7 +3143,9 @@ impl Connection {
       return;
     };
     self.close_hedges();
+    self.recreating = true;
     self.complete(&mut old);
+    self.recreating = false;
     let state = old.chain.state_mut();
     state.info.set_details("internal_redirect");
     state.request_headers = Some(headers.clone());
@@ -3174,6 +3381,22 @@ impl Connection {
 
   /// `completeRequest`, then the filters' `onStreamComplete`.
   fn complete(&mut self, stream: &mut ActiveStream) {
+    // `doEndStream` resets the codec's stream unless both its request and response are complete,
+    // and the codec tells the stream of it.
+    let request_complete = stream
+      .chain
+      .state()
+      .info
+      .timing
+      .last_downstream_rx
+      .is_some();
+    if self.counted_stream.is_some()
+      && !self.recreating
+      && !(request_complete && stream.chain.response_ended())
+    {
+      self.shared.settings.stats.inc(Stat::DownstreamRqRxReset);
+    }
+    self.uncount_stream();
     let now = self.shared.env.monotonic_nanos();
     stream.chain.state_mut().info.timing.end.get_or_insert(now);
     stream.chain.complete();
@@ -3210,9 +3433,15 @@ impl Connection {
   }
 
   fn protocol_error(&mut self, e: CodecError) {
+    self
+      .shared
+      .settings
+      .stats
+      .inc(Stat::DownstreamCxProtocolError);
     if self.stream.is_none() {
       self.stream =
         Some(self.new_stream(0, None, false, false, None, self.shared.routes.snapshot()));
+      self.count_stream();
     }
     if let Some(s) = self.stream.as_mut() {
       let info = &mut s.chain.state_mut().info;
@@ -3235,6 +3464,7 @@ impl Connection {
     if self.stream.is_none() {
       self.stream =
         Some(self.new_stream(0, None, false, false, None, self.shared.routes.snapshot()));
+      self.count_stream();
     }
     self.reply_without_decoding(status, body, Vec::new(), details);
   }
@@ -4193,6 +4423,228 @@ mod tests {
       ]
     );
     assert!(!c.is_closed());
+  }
+
+  /// The HCM stats `f` changes on a connection: counters and gauges by their sums, and histograms
+  /// by how many values they got.
+  fn stats_of(
+    c: &mut Connection,
+    f: impl FnOnce(&mut Connection),
+  ) -> std::collections::BTreeMap<&'static str, i64> {
+    use crate::metrics::Update;
+    let mut d = crate::downstream::tests::FakeConnection::default();
+    crate::downstream::scoped(&mut d, || f(c));
+    let mut out = std::collections::BTreeMap::new();
+    for (id, update) in d.metrics {
+      let change = match update {
+        Update::Increment(v) | Update::Increase(v) => v as i64,
+        Update::Decrease(v) => -(v as i64),
+        Update::Set(_) => unreachable!(),
+        Update::Record(_) => 1,
+      };
+      *out.entry(Stat::ALL[id].name()).or_insert(0) += change;
+    }
+    out.retain(|_, v| *v != 0);
+    out
+  }
+
+  fn stats_settings() -> Settings {
+    Settings {
+      stats: Stats::indexed(),
+      ..test_settings()
+    }
+  }
+
+  #[test]
+  fn stats_count_the_connection_and_its_streams() {
+    let (mut c, _) =
+      connection_with_settings(Behavior::Pass, route_to("backend"), stats_settings());
+    c.set_downstream(DownstreamConnection {
+      ssl: true,
+      ..Default::default()
+    });
+    let mut down = 0;
+    let stats = stats_of(&mut c, |c| {
+      c.start();
+      send(c, GET, 1);
+      for a in c.on_upstream_data(1, OK, false) {
+        if let Action::Downstream(b) = a {
+          down += b.len();
+        }
+      }
+      c.on_close_event(false);
+      c.on_close();
+    });
+    assert_eq!(
+      stats,
+      [
+        ("downstream_cx_destroy", 1),
+        ("downstream_cx_destroy_remote", 1),
+        ("downstream_cx_http1_total", 1),
+        ("downstream_cx_length_ms", 1),
+        ("downstream_cx_rx_bytes_total", GET.len() as i64),
+        ("downstream_cx_ssl_total", 1),
+        ("downstream_cx_total", 1),
+        ("downstream_cx_tx_bytes_total", down as i64),
+        ("downstream_rq_2xx", 1),
+        ("downstream_rq_completed", 1),
+        ("downstream_rq_http1_total", 1),
+        ("downstream_rq_time", 1),
+        ("downstream_rq_total", 1),
+        ("rq_total", 1),
+      ]
+      .into_iter()
+      .collect()
+    );
+  }
+
+  #[test]
+  fn stats_count_stream_timeouts() {
+    let settings = Settings {
+      timeouts: TimeoutSettings {
+        request_headers_ms: 500,
+        ..TimeoutSettings::none()
+      },
+      ..stats_settings()
+    };
+    let (mut c, _, clock) = connection_with_clock(Behavior::Pass, route_to("backend"), settings);
+    let stats = stats_of(&mut c, |c| {
+      c.start();
+      c.on_downstream_data(b"GET / HTTP/1.1\r\nhost", false);
+      fire(c, &clock, 500, 1);
+    });
+    assert_eq!(stats.get("downstream_rq_header_timeout"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_4xx"), Some(&1));
+    assert_eq!(
+      stats.get("downstream_rq_response_before_rq_complete"),
+      Some(&1)
+    );
+    assert_eq!(stats.get("downstream_rq_rx_reset"), Some(&1));
+    assert_eq!(stats.get("rq_total"), None);
+    assert_eq!(stats.get("downstream_rq_active"), None);
+  }
+
+  #[test]
+  fn stats_count_protocol_errors_in_the_request_body_as_early_responses() {
+    let (mut c, _) =
+      connection_with_settings(Behavior::Pass, route_to("backend"), stats_settings());
+    let stats = stats_of(&mut c, |c| {
+      send(
+        c,
+        b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n1\r\nx\r\n",
+        1,
+      );
+      c.on_downstream_data(b"zz\r\n", false);
+    });
+    assert_eq!(stats.get("downstream_cx_protocol_error"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_4xx"), Some(&1));
+    assert_eq!(
+      stats.get("downstream_rq_response_before_rq_complete"),
+      Some(&1)
+    );
+    assert_eq!(stats.get("downstream_rq_rx_reset"), Some(&1));
+  }
+
+  #[test]
+  fn stats_count_router_replies() {
+    use envoy_types::pb::envoy::config::route::v3::*;
+    let mut routes = route_to("backend");
+    routes.virtual_hosts[0].domains = vec!["elsewhere".to_string()];
+    let (mut c, _) = connection_with_settings(Behavior::Pass, routes, stats_settings());
+    let stats = stats_of(&mut c, |c| {
+      c.on_downstream_data(GET, false);
+    });
+    assert_eq!(stats.get("rq_total"), Some(&1));
+    assert_eq!(stats.get("no_route"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_4xx"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_rx_reset"), None);
+
+    let mut routes = route_to("backend");
+    routes.virtual_hosts[0].routes[0].action = Some(route::Action::DirectResponse(crate::with(
+      |d: &mut DirectResponseAction| {
+        d.status = 200;
+      },
+    )));
+    let (mut c, _) = connection_with_settings(Behavior::Pass, routes, stats_settings());
+    let stats = stats_of(&mut c, |c| {
+      c.on_downstream_data(GET, false);
+    });
+    assert_eq!(stats.get("rq_direct_response"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_2xx"), Some(&1));
+  }
+
+  #[test]
+  fn stats_count_resets_after_the_response_started() {
+    let (mut c, _) =
+      connection_with_settings(Behavior::Pass, route_to("backend"), stats_settings());
+    let stats = stats_of(&mut c, |c| {
+      send(c, GET, 1);
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabc",
+        false,
+      );
+      c.on_upstream_close(1);
+    });
+    assert_eq!(stats.get("downstream_rq_tx_reset"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_rx_reset"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_2xx"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_active"), None);
+  }
+
+  #[test]
+  fn stats_count_streams_active_when_the_connection_closes() {
+    let (mut c, _) =
+      connection_with_settings(Behavior::Pass, route_to("backend"), stats_settings());
+    let stats = stats_of(&mut c, |c| {
+      c.start();
+      c.on_downstream_data(b"GET / HTTP/1.1\r\n", false);
+      c.on_close_event(true);
+    });
+    assert_eq!(stats.get("downstream_cx_destroy_local"), Some(&1));
+    assert_eq!(
+      stats.get("downstream_cx_destroy_remote_active_rq"),
+      Some(&1)
+    );
+    assert_eq!(stats.get("downstream_cx_destroy_active_rq"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_total"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_completed"), None);
+    assert_eq!(stats.get("downstream_rq_active"), None);
+  }
+
+  #[test]
+  fn stats_count_error_replies_and_continues() {
+    let (mut c, _) =
+      connection_with_settings(Behavior::Pass, route_to("backend"), stats_settings());
+    let stats = stats_of(&mut c, |c| {
+      c.start();
+      let actions = text(&c.on_downstream_data(b"BAD\r\n\r\n", false));
+      assert!(
+        actions.iter().any(|a| a.starts_with("CLOSE")),
+        "{actions:?}"
+      );
+      c.on_close_event(true);
+    });
+    assert_eq!(stats.get("downstream_rq_4xx"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_total"), Some(&1));
+    assert_eq!(stats.get("downstream_cx_destroy_local"), Some(&1));
+    assert_eq!(stats.get("downstream_cx_destroy_active_rq"), None);
+
+    let (mut c, _) =
+      connection_with_settings(Behavior::Pass, route_to("backend"), stats_settings());
+    let stats = stats_of(&mut c, |c| {
+      c.start();
+      c.on_downstream_data(
+        b"POST / HTTP/1.1\r\nhost: h\r\nexpect: 100-continue\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, OK, false);
+    });
+    assert_eq!(stats.get("downstream_rq_completed"), Some(&2));
+    assert_eq!(stats.get("downstream_rq_1xx"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_2xx"), Some(&1));
+    assert_eq!(stats.get("downstream_rq_total"), Some(&1));
   }
 
   #[test]

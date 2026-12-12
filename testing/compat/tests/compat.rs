@@ -14,16 +14,33 @@ struct Observation {
   access_log: Vec<String>,
   /// How the recorder's counters and gauges changed.
   stats: Vec<String>,
+  /// How the HCM's counters and gauges changed, of those HCM v2 keeps.
+  hcm_stats: Vec<String>,
 }
 
 /// The recorder's counters and gauges, in the namespace of modules' metrics.
 const RECORDER_STATS: &str = "dynamicmodulescustom.recorder.";
+
+/// The HCM's counters and gauges, by their names after its stat prefix.
+fn hcm_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i64> {
+  let prefix = match hcm {
+    Hcm::V1 => "http.v1.",
+    Hcm::V2 => "http.v2.",
+  };
+  envoy
+    .stats(prefix)
+    .into_iter()
+    .filter_map(|(name, value)| Some((name.strip_prefix(prefix)?.to_string(), value)))
+    .collect()
+}
 
 fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observation {
   backend.take_requests();
   envoy.take_traces(hcm);
   envoy.take_access_logs(hcm);
   let stats = envoy.stats(RECORDER_STATS);
+  let kept: Vec<String> = hcm_stats(envoy, Hcm::V2).into_keys().collect();
+  let hcm_before = hcm_stats(envoy, hcm);
   let client = run_client(envoy.port(hcm), steps);
   // Streams are traced when they complete, which can be just after the client has the response.
   let expected = client
@@ -38,6 +55,16 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
     std::thread::sleep(Duration::from_millis(10));
   }
   std::thread::sleep(Duration::from_millis(50));
+  // The connection's stats change when Envoy destroys it, just after the client closes it.
+  let active = |s: &std::collections::BTreeMap<String, i64>| {
+    s.get("downstream_cx_active").copied().unwrap_or(0)
+  };
+  let deadline = Instant::now() + Duration::from_secs(2);
+  let mut hcm_after = hcm_stats(envoy, hcm);
+  while active(&hcm_after) > active(&hcm_before) && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(10));
+    hcm_after = hcm_stats(envoy, hcm);
+  }
   Observation {
     client,
     upstream: backend
@@ -53,6 +80,18 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
       .filter_map(|(name, value)| {
         let change = value - stats.get(&name).copied().unwrap_or(0);
         (change != 0).then(|| format!("{name} {change:+}"))
+      })
+      .collect(),
+    hcm_stats: kept
+      .iter()
+      .filter_map(|name| {
+        let value = |s: &std::collections::BTreeMap<String, i64>| s.get(name).copied().unwrap_or(0);
+        let change = value(&hcm_after) - value(&hcm_before);
+        // Responses differ in length with `x-envoy-upstream-service-time`.
+        (change != 0).then(|| match name.as_str() {
+          "downstream_cx_tx_bytes_total" => format!("{name} changed"),
+          _ => format!("{name} {change:+}"),
+        })
       })
       .collect(),
   }
