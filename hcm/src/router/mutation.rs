@@ -385,8 +385,8 @@ mod tests {
     );
     assert!(err(&[option("x", "50%", Add)], &[]).contains("Couldn't find valid command"));
     assert_eq!(
-      err(&[option("x", "%BYTES_RETRANSMITTED%", Add)], &[]),
-      "command %BYTES_RETRANSMITTED% is not supported yet"
+      err(&[option("x", "%UPSTREAM_WIRE_BYTES_SENT%", Add)], &[]),
+      "command %UPSTREAM_WIRE_BYTES_SENT% is not supported yet"
     );
     assert_eq!(
       err(&[option("x", "%REQ()%", Add)], &[]),

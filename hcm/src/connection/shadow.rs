@@ -357,6 +357,7 @@ impl Connection {
       upstream_host: l.host.as_ref(),
       upstream_ready: l.ready,
       upstream_local: l.local,
+      upstream_info: true,
       ..StreamInfo::default()
     };
     let ctx = Context {

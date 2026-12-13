@@ -61,6 +61,8 @@ pub struct Info {
   /// how long, in nanoseconds.
   pub route_resolutions: u32,
   pub route_resolution_ns: u64,
+  /// The router made an upstream request: a try had a host.
+  pub upstream_info: bool,
   pub upstream_transport_failure_reason: Option<String>,
   /// The host the load balancer picked for the try's upstream connection.
   pub upstream_host: Option<Arc<UpstreamHost>>,
@@ -213,6 +215,7 @@ impl Info {
       virtual_cluster_name: self.virtual_cluster.as_deref(),
       route_resolutions: self.route_resolutions,
       route_resolution_ns: self.route_resolution_ns,
+      upstream_info: self.upstream_info,
       ..StreamInfo::default()
     }
   }

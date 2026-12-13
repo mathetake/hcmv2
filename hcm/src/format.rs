@@ -78,6 +78,8 @@ pub struct StreamInfo<'a> {
   /// `routeResolutionCount` and `routeResolutionTime`, in nanoseconds.
   pub route_resolutions: u32,
   pub route_resolution_ns: u64,
+  /// The router made an upstream request, which gave the stream an upstream info.
+  pub upstream_info: bool,
 }
 
 /// An upstream host, as Envoy's `HostDescription` describes it.
@@ -316,6 +318,15 @@ enum Piece {
   RouteResolutionTime,
   RouteResolutionCount,
   ConnectionPoolReadyDuration,
+  /// `DOWNSTREAM_DETECTED_CLOSE_TYPE`, or `UPSTREAM_DETECTED_CLOSE_TYPE` if `upstream`: the HCM's
+  /// streams never detect a close type other than `Normal`.
+  DetectedCloseType {
+    upstream: bool,
+  },
+  /// What only the connection's or QUIC's stream info has: a stream of the HCM never has a value.
+  Unset,
+  /// `BYTES_RETRANSMITTED` and `PACKETS_RETRANSMITTED`, which only QUIC counts.
+  Retransmitted,
   /// The first of the pieces that has a value.
   Coalesce {
     pieces: Vec<Piece>,
@@ -600,10 +611,7 @@ fn verify(syntax: Syntax, command: &str, arg: &str, len: Option<usize>) -> Resul
 const UNSUPPORTED: &[&str] = &[
   "PER_REQUEST_STATE",
   "DOWNSTREAM_HANDSHAKE_DURATION",
-  "ROUNDTRIP_DURATION",
   "DOWNSTREAM_CX_RTT",
-  "BYTES_RETRANSMITTED",
-  "PACKETS_RETRANSMITTED",
   "UPSTREAM_WIRE_BYTES_RECEIVED",
   "UPSTREAM_HEADER_BYTES_RECEIVED",
   "UPSTREAM_DECOMPRESSED_HEADER_BYTES_RECEIVED",
@@ -627,7 +635,6 @@ const UNSUPPORTED: &[&str] = &[
   "UPSTREAM_PEER_ISSUER",
   "UPSTREAM_PEER_CERT",
   "UPSTREAM_PEER_SUBJECT",
-  "DOWNSTREAM_DETECTED_CLOSE_TYPE",
   "DOWNSTREAM_LOCAL_ADDRESS_ENDPOINT_ID",
   "DOWNSTREAM_DIRECT_LOCAL_ADDRESS_ENDPOINT_ID",
   "UPSTREAM_PEER_URI_SAN",
@@ -649,10 +656,6 @@ const UNSUPPORTED: &[&str] = &[
   "DOWNSTREAM_PEER_SERIAL",
   "DOWNSTREAM_PEER_CHAIN_SERIALS",
   "DOWNSTREAM_PEER_ISSUER_SERIAL",
-  "DOWNSTREAM_TRANSPORT_FAILURE_REASON",
-  "DOWNSTREAM_LOCAL_CLOSE_REASON",
-  "UPSTREAM_DETECTED_CLOSE_TYPE",
-  "UPSTREAM_LOCAL_CLOSE_REASON",
   "ENVOY_VERSION",
   "FILTER_CHAIN_NAME",
   "LISTENER_NAME",
@@ -884,6 +887,13 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
     "ROUTE_RESOLUTION_TIME_US" => only(Piece::RouteResolutionTime),
     "ROUTE_RESOLUTION_COUNT" => only(Piece::RouteResolutionCount),
     "UPSTREAM_CONNECTION_POOL_READY_DURATION" => only(Piece::ConnectionPoolReadyDuration),
+    "DOWNSTREAM_DETECTED_CLOSE_TYPE" => only(Piece::DetectedCloseType { upstream: false }),
+    "UPSTREAM_DETECTED_CLOSE_TYPE" => only(Piece::DetectedCloseType { upstream: true }),
+    "DOWNSTREAM_LOCAL_CLOSE_REASON"
+    | "DOWNSTREAM_TRANSPORT_FAILURE_REASON"
+    | "UPSTREAM_LOCAL_CLOSE_REASON"
+    | "ROUNDTRIP_DURATION" => only(Piece::Unset),
+    "BYTES_RETRANSMITTED" | "PACKETS_RETRANSMITTED" => only(Piece::Retransmitted),
     "RESPONSE_FLAGS" => only(Piece::ResponseFlags { long: false }),
     "RESPONSE_FLAGS_LONG" => only(Piece::ResponseFlags { long: true }),
     "UPSTREAM_TRANSPORT_FAILURE_REASON" => only(Piece::UpstreamTransportFailureReason),
@@ -1096,6 +1106,7 @@ fn is_number(p: &Piece) -> bool {
       | Piece::RouteResolutionTime
       | Piece::RouteResolutionCount
       | Piece::ConnectionPoolReadyDuration
+      | Piece::Retransmitted
   )
 }
 
@@ -1600,6 +1611,10 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
     Piece::RouteResolutionTime if info.route_resolutions == 0 => None,
     Piece::RouteResolutionTime => owned((info.route_resolution_ns / 1_000).to_string()),
     Piece::RouteResolutionCount => owned(info.route_resolutions.to_string()),
+    Piece::DetectedCloseType { upstream: true } if !info.upstream_info => None,
+    Piece::DetectedCloseType { .. } => Some(Cow::Borrowed(b"Normal")),
+    Piece::Unset => None,
+    Piece::Retransmitted => Some(Cow::Borrowed(b"0")),
     Piece::ConnectionPoolReadyDuration => {
       owned((info.timing.connection_pool_callback_latency? / 1_000_000).to_string())
     },
@@ -1984,8 +1999,8 @@ pub(crate) mod tests {
       "DURATION does not take any parameters or length"
     );
     assert_eq!(
-      Format::parse("%ROUNDTRIP_DURATION%", false).unwrap_err(),
-      "command %ROUNDTRIP_DURATION% is not supported yet"
+      Format::parse("%DOWNSTREAM_HANDSHAKE_DURATION%", false).unwrap_err(),
+      "command %DOWNSTREAM_HANDSHAKE_DURATION% is not supported yet"
     );
   }
 
@@ -2462,8 +2477,8 @@ pub(crate) mod tests {
     );
     assert_eq!(err("%NOPE%"), "Not supported field in StreamInfo: NOPE");
     assert_eq!(
-      err("%BYTES_RETRANSMITTED%"),
-      "command %BYTES_RETRANSMITTED% is not supported yet"
+      err("%UPSTREAM_WIRE_BYTES_SENT%"),
+      "command %UPSTREAM_WIRE_BYTES_SENT% is not supported yet"
     );
     assert_eq!(
       err("%PROTOCOL(x)%"),
@@ -2774,6 +2789,43 @@ pub(crate) mod tests {
   }
 
   #[test]
+  fn close_types_reasons_and_retransmits_are_what_a_stream_of_the_hcm_has() {
+    let run = |upstream_info| {
+      with_headers(
+        "%DOWNSTREAM_DETECTED_CLOSE_TYPE% %UPSTREAM_DETECTED_CLOSE_TYPE% \
+         %DOWNSTREAM_LOCAL_CLOSE_REASON% %DOWNSTREAM_TRANSPORT_FAILURE_REASON% \
+         %UPSTREAM_LOCAL_CLOSE_REASON% %ROUNDTRIP_DURATION% %BYTES_RETRANSMITTED% \
+         %PACKETS_RETRANSMITTED%",
+        &[],
+        None,
+        None,
+        StreamInfo {
+          upstream_info,
+          ..StreamInfo::default()
+        },
+      )
+    };
+    assert_eq!(run(false), "Normal - - - - - 0 0");
+    assert_eq!(run(true), "Normal Normal - - - - 0 0");
+    let err = |f: &str| Format::parse(f, false).unwrap_err();
+    for command in [
+      "DOWNSTREAM_DETECTED_CLOSE_TYPE",
+      "UPSTREAM_DETECTED_CLOSE_TYPE",
+      "DOWNSTREAM_LOCAL_CLOSE_REASON",
+      "DOWNSTREAM_TRANSPORT_FAILURE_REASON",
+      "UPSTREAM_LOCAL_CLOSE_REASON",
+      "ROUNDTRIP_DURATION",
+      "BYTES_RETRANSMITTED",
+      "PACKETS_RETRANSMITTED",
+    ] {
+      assert_eq!(
+        err(&format!("%{command}(x)%")),
+        format!("{command} does not take any parameters or length")
+      );
+    }
+  }
+
+  #[test]
   fn route_resolution_and_pool_ready_commands_take_nothing() {
     let err = |f: &str| Format::parse(f, false).unwrap_err();
     for command in [
@@ -2993,8 +3045,11 @@ pub(crate) mod tests {
       at(0, "PROTOCOL does not take any parameters or length")
     );
     assert_eq!(
-      err(r#"{"operators":["ROUNDTRIP_DURATION"]}"#),
-      at(0, "command %ROUNDTRIP_DURATION% is not supported yet")
+      err(r#"{"operators":["DOWNSTREAM_HANDSHAKE_DURATION"]}"#),
+      at(
+        0,
+        "command %DOWNSTREAM_HANDSHAKE_DURATION% is not supported yet"
+      )
     );
   }
 }

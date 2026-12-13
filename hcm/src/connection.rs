@@ -1041,6 +1041,7 @@ impl Connection {
         s.upstream_try = Some(id);
         let info = &mut s.chain.state_mut().info;
         info.new_upstream_try();
+        info.upstream_info = true;
         info.timing.reset_upstream();
         info.upstream_transport_failure_reason = None;
         let state = s.chain.state_mut();
@@ -12991,6 +12992,51 @@ mod tests {
       c.on_upstream_ready(2);
       c.on_upstream_data(2, OK, false);
       assert_eq!(lines(&sink), ["4 1 0"], "a retry has a wait of its own");
+    }
+
+    #[test]
+    fn a_stream_has_an_upstream_close_type_once_a_try_had_a_host() {
+      let logged = |routes| {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let config = config_with(None, "%UPSTREAM_DETECTED_CLOSE_TYPE%\n");
+        let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+        let settings = Settings {
+          access_logs: vec![Arc::new(log)],
+          ..test_settings()
+        };
+        let (c, ..) = connection_with_clock(Behavior::Pass, routes, settings);
+        (c, sink)
+      };
+      let (mut c, sink) = logged(route_to("backend"));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_failure(1, UpstreamFailure::NoHealthyUpstream, "");
+      assert_eq!(
+        lines(&sink),
+        ["-"],
+        "without a host the router made no request"
+      );
+
+      let (mut c, sink) = logged(route_to("backend"));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_failure(1, UpstreamFailure::Overflow, "");
+      assert_eq!(lines(&sink), ["Normal"], "the pool refused a host it had");
+
+      let (mut c, sink) = logged(route_to("backend"));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, OK, false);
+      assert_eq!(lines(&sink), ["Normal"]);
+
+      let (mut c, sink) = logged(retry_routes("connect-failure", |_| {}));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+      assert_eq!(text(&c.on_timer(2)), ["CONNECT2:backend"]);
+      c.on_upstream_failure(2, UpstreamFailure::NoHealthyUpstream, "");
+      assert_eq!(
+        lines(&sink),
+        ["Normal"],
+        "a try without a host keeps the one before"
+      );
     }
 
     #[test]

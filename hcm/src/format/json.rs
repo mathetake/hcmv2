@@ -441,10 +441,16 @@ mod tests {
       ("count", s("%ROUTE_RESOLUTION_COUNT%")),
       ("time", s("%ROUTE_RESOLUTION_TIME_US%")),
       ("pool", s("%UPSTREAM_CONNECTION_POOL_READY_DURATION%")),
+      ("bytes", s("%BYTES_RETRANSMITTED%")),
+      ("close", s("%DOWNSTREAM_DETECTED_CLOSE_TYPE%")),
+      ("rtt", s("%ROUNDTRIP_DURATION%")),
     ]);
     assert_eq!(
       String::from_utf8(JsonFormat::new(&f, false).unwrap().format(&ctx)).unwrap(),
-      "{\"count\":2,\"pool\":4,\"time\":7}\n"
+      concat!(
+        r#"{"bytes":0,"close":"Normal","count":2,"pool":4,"rtt":null,"time":7}"#,
+        "\n"
+      )
     );
   }
 
