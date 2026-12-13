@@ -389,6 +389,10 @@ pub struct RouterSettings {
   pub suppress_grpc_request_failure_code_stats: bool,
   /// `strict_check_headers`, in the order the router checks them.
   pub strict_check_headers: Vec<StrictHeader>,
+  /// `flush_upstream_log_on_upstream_stream`.
+  pub upstream_log_on_stream: bool,
+  /// `upstream_log_flush_interval`, or 0.
+  pub upstream_log_flush_interval_ms: u64,
 }
 
 /// The headers `strict_check_headers` can name.

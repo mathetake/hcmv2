@@ -68,6 +68,32 @@ pub struct Info {
   /// The stream's dynamic metadata, which filters set.
   pub dynamic_metadata: Metadata,
   pub filter_state: FilterState,
+  /// What the router's upstream logs say of the current try, while it has upstream logs.
+  pub try_log: Option<Box<TryLog>>,
+}
+
+/// What `UpstreamRequest::stream_info_` holds of a try for the router's upstream logs.
+#[derive(Debug, Clone, Default)]
+pub struct TryLog {
+  /// The load balancer picked a host for the try, as it did before the router's upstream request
+  /// for it was made; a try without one is not logged.
+  pub host: bool,
+  pub start_ms: u64,
+  pub start_ns: u64,
+  pub response_code: Option<u32>,
+  pub flags: ResponseFlags,
+  /// The request body bytes the try's codec took.
+  pub bytes_sent: u64,
+  /// The response body bytes the try's codec gave.
+  pub bytes_received: u64,
+  pub response_headers: Option<HeaderMap>,
+  pub response_trailers: Option<HeaderMap>,
+  pub details: Option<&'static str>,
+  /// The route's name and cluster when the upstream request was made.
+  pub route_name: Option<String>,
+  pub cluster: Option<String>,
+  /// The try goes over a TCP connection pool, which has no HTTP protocol.
+  pub tcp: bool,
 }
 
 /// What the stream's info says of a try's upstream, kept aside while another try is the router's
@@ -80,6 +106,7 @@ pub struct UpstreamTry {
   local: Option<SocketAddr>,
   timing: Timing,
   transport_failure_reason: Option<String>,
+  log: Option<Box<TryLog>>,
 }
 
 impl Info {
@@ -92,7 +119,21 @@ impl Info {
       local: self.upstream_local,
       timing: self.timing,
       transport_failure_reason: self.upstream_transport_failure_reason.clone(),
+      log: None,
     }
+  }
+
+  /// What the info says of the current try's upstream, which it no longer logs.
+  pub fn take_upstream_try(&mut self) -> UpstreamTry {
+    UpstreamTry {
+      log: self.try_log.take(),
+      ..self.upstream_try()
+    }
+  }
+
+  /// The current try's upstream log record, if the try has one.
+  pub fn try_log_mut(&mut self) -> Option<&mut TryLog> {
+    self.try_log.as_deref_mut()
   }
 
   /// Trades what the info says of the current try's upstream with `other`.
@@ -107,6 +148,7 @@ impl Info {
       &mut self.upstream_transport_failure_reason,
       &mut other.transport_failure_reason,
     );
+    swap(&mut self.try_log, &mut other.log);
   }
 
   /// What routes match of the stream besides its request headers.
@@ -827,6 +869,78 @@ impl StreamState {
     };
     for log in logs {
       log.log(&ctx, random);
+    }
+  }
+
+  /// `UpstreamRequest::upstreamLog`: writes the router's upstream logs of the current try, as its
+  /// upstream request's info has it. `remote` is the connection's remote address, which the
+  /// upstream request takes rather than the stream's.
+  pub fn log_try(
+    &mut self,
+    logs: &[Arc<AccessLog>],
+    log_type: AccessLogType,
+    remote: Option<SocketAddr>,
+    random: &mut dyn FnMut() -> u64,
+  ) {
+    let Some(record) = self.info.try_log.take() else {
+      return;
+    };
+    if !record.host {
+      if log_type != AccessLogType::UpstreamEnd {
+        self.info.try_log = Some(record);
+      }
+      return;
+    }
+    self.route();
+    let mut info = self.route_info();
+    let t = &self.info.timing;
+    info.timing = Timing {
+      start: record.start_ns,
+      upstream_connect_start: t.upstream_connect_start,
+      upstream_connect_complete: t.upstream_connect_complete,
+      first_upstream_tx: t.first_upstream_tx,
+      last_upstream_tx: t.last_upstream_tx,
+      first_upstream_rx: t.first_upstream_rx,
+      first_upstream_rx_body: t.first_upstream_rx_body,
+      last_upstream_rx: t.last_upstream_rx,
+      end: (log_type == AccessLogType::UpstreamEnd).then_some(info.now_ns),
+      ..Timing::default()
+    };
+    info.start_ms = record.start_ms;
+    info.http10 = false;
+    info.http2 = self.info.upstream_http2;
+    info.no_protocol = !self.info.upstream_ready || record.tcp;
+    info.remote = remote;
+    info.virtual_host_name = None;
+    info.route_name = record.route_name.as_deref();
+    info.cluster = record.cluster.as_deref();
+    info.attempt_count = None;
+    info.response_code = record.response_code;
+    info.response_code_details = record.details;
+    info.response_flags = Some(&record.flags);
+    info.custom_flags = "";
+    info.bytes_received = record.bytes_received;
+    info.bytes_sent = if self.info.upstream_ready {
+      record.bytes_sent
+    } else {
+      0
+    };
+    info.dynamic_metadata = None;
+    info.filter_state = None;
+    info.virtual_cluster_name = None;
+    info.log_type = log_type;
+    let ctx = Context {
+      request_headers: self.request_headers.as_ref(),
+      response_headers: record.response_headers.as_ref(),
+      response_trailers: record.response_trailers.as_ref(),
+      local_reply_body: &[],
+      info,
+    };
+    for log in logs {
+      log.log(&ctx, random);
+    }
+    if log_type != AccessLogType::UpstreamEnd {
+      self.info.try_log = Some(record);
     }
   }
 

@@ -194,6 +194,23 @@ impl HcmConfig {
             .map(|c| access_log::AccessLog::new(c).map(Arc::new))
             .collect::<Result<_, _>>()
             .map_err(|e| format!("access_log: {e}"))?,
+          upstream_logs: config
+            .upstream_log
+            .iter()
+            .map(|c| access_log::AccessLog::new(c).map(Arc::new))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("router: upstream_log: {e}"))?,
+          upgrade_upstream_logs: config
+            .upgrade_upstream_logs
+            .iter()
+            .map(|list| {
+              list
+                .iter()
+                .map(|c| access_log::AccessLog::new(c).map(Arc::new))
+                .collect::<Result<_, _>>()
+            })
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("router: upstream_log: {e}"))?,
           http1: config.http1.clone(),
           http2: config.http2.clone(),
           codec_type: config.codec_type,

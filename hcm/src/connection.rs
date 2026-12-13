@@ -45,7 +45,7 @@ use crate::router::{
 };
 use crate::scheduler::FilterEvents;
 use crate::stats::{Stat, Stats};
-use crate::stream::{Info, LocalReplyRequest, StreamState, UpstreamTry};
+use crate::stream::{Info, LocalReplyRequest, StreamState, TryLog, UpstreamTry};
 use crate::timers::Wake;
 use crate::upgrade::{self, UpgradeConfig};
 use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
@@ -133,6 +133,10 @@ pub struct Settings {
   pub upgrades: Vec<UpgradeConfig>,
   pub local_reply: Option<Arc<LocalReplyConfig>>,
   pub access_logs: Vec<Arc<AccessLog>>,
+  /// The router's `upstream_log`.
+  pub upstream_logs: Vec<Arc<AccessLog>>,
+  /// The upstream logs of the routers of `upgrade_filters`, in its order.
+  pub upgrade_upstream_logs: Vec<Vec<Arc<AccessLog>>>,
   /// `http_protocol_options`.
   pub http1: Http1Settings,
   /// `http2_protocol_options`.
@@ -163,6 +167,8 @@ impl Default for Settings {
       upgrades: Vec::new(),
       local_reply: None,
       access_logs: Vec::new(),
+      upstream_logs: Vec::new(),
+      upgrade_upstream_logs: Vec::new(),
       http1: Http1Settings::default(),
       http2: Default::default(),
       codec_type: Default::default(),
@@ -323,6 +329,9 @@ enum Timer {
   UpstreamDuration(UpstreamId),
   /// `access_log_flush_timer_`: the stream is logged each time it fires.
   AccessLogFlush,
+  /// `upstream_log_flush_timer_` of the try on the upstream connection: the try is logged each
+  /// time it fires.
+  UpstreamLog(UpstreamId),
 }
 
 /// Timers whose deadline moves with activity. Moving the deadline later leaves the armed timer
@@ -423,6 +432,10 @@ struct ActiveStream {
   /// The request bytes held until the upstream accepts the upgrade, while the router's upstream
   /// request is `paused_for_websocket_` or `paused_for_generic_upgrade_`.
   held: Option<Vec<u8>>,
+  /// The request body bytes in `held`, which the try's upstream request counts once they go.
+  held_body: u64,
+  /// The stream's filters are those of the upgrade config at this index of `upgrade_filters`.
+  upgrade_chain: Option<usize>,
   /// The forwarded request is a WebSocket upgrade.
   websocket: bool,
   /// The port stripped from a `CONNECT` authority, which goes back on it upstream.
@@ -952,6 +965,9 @@ impl Connection {
 
   /// The load balancer picked `host` for the upstream connection `id`.
   pub fn on_upstream_host(&mut self, id: UpstreamId, host: UpstreamHost) {
+    if self.on_shadow_host(id, &host) {
+      return;
+    }
     if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       return;
     }
@@ -974,12 +990,26 @@ impl Connection {
         info.new_upstream_try();
         info.timing.reset_upstream();
         info.upstream_transport_failure_reason = None;
+        let state = s.chain.state_mut();
+        if state.info.try_log.is_some() {
+          let route = state.route_info();
+          let route_name = route.route_name.map(str::to_owned);
+          let cluster = route.cluster.map(str::to_owned);
+          if let Some(r) = state.info.try_log_mut() {
+            r.host = true;
+            r.route_name = route_name;
+            r.cluster = cluster;
+          }
+        }
       }
     }
   }
 
   /// The local address of the ready upstream connection `id`.
   pub fn on_upstream_local_address(&mut self, id: UpstreamId, address: SocketAddr) {
+    if self.on_shadow_local_address(id, address) {
+      return;
+    }
     if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       return;
     }
@@ -1069,6 +1099,9 @@ impl Connection {
           info.timing.upstream_connect_complete = Some(now);
         }
         self.auto_host_rewrite(&mut buffered);
+        if self.shared.settings.router.upstream_log_on_stream {
+          self.log_try(AccessLogType::UpstreamPoolReady);
+        }
         match self.resumed.take().filter(|(r, _)| *r == id) {
           Some((_, session)) => self.client.resume(session, &mut buffered),
           None => self.client.start(&mut buffered),
@@ -1136,7 +1169,7 @@ impl Connection {
     transport_failure_reason: &str,
   ) -> Vec<Action> {
     if self.is_shadow(id) {
-      self.on_shadow_failure(id, failure);
+      self.on_shadow_failure(id, failure, transport_failure_reason);
     } else if self.is_callout(id) {
       self.on_callout_failure(id, failure, transport_failure_reason);
     } else {
@@ -1162,8 +1195,13 @@ impl Connection {
     if has_host {
       self.begin_try(id);
       self.outlier_failure(id, failure);
+      self.flag_try(match failure {
+        UpstreamFailure::Overflow => ResponseFlag::UpstreamOverflow,
+        _ => ResponseFlag::UpstreamConnectionFailure,
+      });
     }
     self.upstream = Upstream::None;
+    self.disarm(Timer::UpstreamLog(id));
     self.client = UpstreamCodec::default();
     let missing = failure == UpstreamFailure::ClusterNotFound;
     let mut failure = failure;
@@ -1172,6 +1210,8 @@ impl Connection {
       let info = &mut s.chain.state_mut().info;
       if has_host {
         info.upstream_transport_failure_reason = Some(transport_failure_reason.to_string());
+      } else {
+        info.try_log = None;
       }
       // A retry's cluster may be gone; the stream keeps the info of the cluster it had, unless the
       // retry picked another.
@@ -1180,6 +1220,7 @@ impl Connection {
         info.cluster_not_found |= cluster_changed;
       }
     }
+    self.log_try(AccessLogType::UpstreamEnd);
     let reason = match failure {
       UpstreamFailure::ClusterNotFound | UpstreamFailure::NoHealthyUpstream => None,
       UpstreamFailure::Overflow => Some(ResetReason::Overflow),
@@ -1288,6 +1329,14 @@ impl Connection {
         self.disarm(Timer::UpstreamDuration(id));
         self.client.dispatch(&[], true);
         self.read_upstream();
+        if self
+          .stream
+          .as_ref()
+          .is_some_and(|s| s.upstream_try == Some(id))
+        {
+          self.disarm(Timer::UpstreamLog(id));
+          self.log_try(AccessLogType::UpstreamEnd);
+        }
         if matches!(self.upstream, Upstream::None) {
           self.client = UpstreamCodec::default();
         }
@@ -1310,6 +1359,24 @@ impl Connection {
         break;
       }
       let now = self.shared.env.monotonic_nanos();
+      let started = self.response_started();
+      let (upgraded, http2) = (self.client.upgraded(), self.client.is_http2());
+      if let Some(r) = self
+        .stream
+        .as_mut()
+        .and_then(|s| s.chain.state_mut().info.try_log_mut())
+      {
+        match &event {
+          ClientEvent::Headers { headers, .. } => {
+            r.response_code = status_code(headers);
+            r.response_headers = Some(headers.clone());
+          },
+          ClientEvent::Data { data, .. } => r.bytes_received += data.len() as u64,
+          ClientEvent::Trailers(trailers) => r.response_trailers = Some(trailers.clone()),
+          ClientEvent::Error(e) => r.flags.set(reset_flag(*e, started, upgraded, http2)),
+          _ => {},
+        }
+      }
       if let Some(s) = self.stream.as_mut() {
         let t = &mut s.chain.state_mut().info.timing;
         match &event {
@@ -1583,6 +1650,14 @@ impl Connection {
       }
       self.apply(out);
       self.maybe_finish();
+      if response_ends
+        && self
+          .stream
+          .as_ref()
+          .is_some_and(|s| s.upstream_try == try_id)
+      {
+        self.log_try(AccessLogType::UpstreamEnd);
+      }
       if handshake_failed {
         self.finish_upstream(false);
       }
@@ -1647,6 +1722,7 @@ impl Connection {
       self.count_stream();
     }
     if let Some(mut stream) = self.stream.take() {
+      self.log_ended_tries(&mut stream);
       if remote {
         let info = &mut stream.chain.state_mut().info;
         info.set_flag(ResponseFlag::DownstreamConnectionTermination);
@@ -1803,6 +1879,17 @@ impl Connection {
         let override_host = override_host.filter(|_| !stream.is_retry());
         self.next_upstream_id += 1;
         let id = self.next_upstream_id;
+        let asked = self.shared.env.monotonic_nanos();
+        let flush_ms = self.shared.settings.router.upstream_log_flush_interval_ms;
+        let logged = !upstream_logs(&self.shared, stream.upgrade_chain).is_empty();
+        if logged {
+          stream.chain.state_mut().info.try_log = Some(Box::new(TryLog {
+            start_ms: self.shared.env.now_millis(),
+            start_ns: asked,
+            tcp: stream.tunnel,
+            ..TryLog::default()
+          }));
+        }
         self.actions.push(Action::UpstreamConnect {
           id,
           cluster,
@@ -1821,8 +1908,11 @@ impl Connection {
         self.upstream = Upstream::Connecting {
           id,
           buffered: bytes,
-          asked: self.shared.env.monotonic_nanos(),
+          asked,
         };
+        if logged && flush_ms > 0 {
+          self.arm(Timer::UpstreamLog(id), flush_ms);
+        }
       },
       Upstream::Connecting { buffered, .. } => buffered.extend_from_slice(&bytes),
       Upstream::Ready { id } => {
@@ -1884,7 +1974,9 @@ impl Connection {
   fn finish_upstream(&mut self, reusable: bool) {
     if let Some(id) = self.upstream.id() {
       self.disarm(Timer::UpstreamDuration(id));
+      self.disarm(Timer::UpstreamLog(id));
     }
+    self.log_try(AccessLogType::UpstreamEnd);
     match std::mem::replace(&mut self.upstream, Upstream::None) {
       Upstream::None => {},
       Upstream::Connecting { id, .. } => self.actions.push(Action::UpstreamClose(id)),
@@ -1967,6 +2059,7 @@ impl Connection {
       };
     }
     if let Some(mut stream) = self.stream.take() {
+      self.log_ended_tries(&mut stream);
       self.complete(&mut stream);
       self.log_stream(&mut stream);
     }
@@ -2133,10 +2226,10 @@ impl Connection {
       .request_headers
       .as_ref()
       .is_some_and(router::is_grpc_request);
-    let configured: &[ConfiguredFilter] = if filters {
+    let (configured, upgrade_chain): (&[ConfiguredFilter], _) = if filters {
       self.chain_filters(&mut state)
     } else {
-      &[]
+      (&[], None)
     };
     let (names, filters) = configured
       .iter()
@@ -2170,6 +2263,8 @@ impl Connection {
       upstream_request_started: false,
       request_complete_ms: None,
       held: None,
+      held_body: 0,
+      upgrade_chain,
       websocket: false,
       original_connect_port: None,
       tunnel_connect: false,
@@ -2185,7 +2280,7 @@ impl Connection {
 
   /// `createUpgradeFilterChain`: an upgrade that its route or the connection manager allows gets
   /// the filters of its upgrade config, if it has any.
-  fn chain_filters(&self, state: &mut StreamState) -> &[ConfiguredFilter] {
+  fn chain_filters(&self, state: &mut StreamState) -> (&[ConfiguredFilter], Option<usize>) {
     let upgrade_type = state.request_headers.as_ref().and_then(|h| {
       if upgrade::is_upgrade(h) {
         h.get(b"upgrade").map(<[u8]>::to_vec)
@@ -2195,21 +2290,23 @@ impl Connection {
     });
     let Some(upgrade_type) = upgrade_type.filter(|_| !self.shared.upgrade_filters.is_empty())
     else {
-      return &self.shared.filters;
+      return (&self.shared.filters, None);
     };
     let table = state.route.table.clone();
     let route = state
       .route()
       .and_then(|s| table.as_ref()?.upgrade_enabled(s, &upgrade_type));
     if !upgrade::accepted(&upgrade_type, route, &self.shared.settings.upgrades) {
-      return &self.shared.filters;
+      return (&self.shared.filters, None);
     }
-    self
-      .shared
-      .upgrade_filters
+    let upgrades = &self.shared.upgrade_filters;
+    match upgrades
       .iter()
-      .find(|(t, _)| t.as_bytes().eq_ignore_ascii_case(&upgrade_type))
-      .map_or(&self.shared.filters, |(_, filters)| filters)
+      .position(|(t, _)| t.as_bytes().eq_ignore_ascii_case(&upgrade_type))
+    {
+      Some(i) => (&upgrades[i].1, Some(i)),
+      None => (&self.shared.filters, None),
+    }
   }
 
   fn start_stream(&mut self, id: StreamId, headers: HeaderMap, end_stream: bool) {
@@ -2721,6 +2818,11 @@ impl Connection {
           }
           if !retry_pending {
             self.client.encode_request_data(&data, end_stream, &mut buf);
+            if stream.held.is_some() {
+              stream.held_body += data.len() as u64;
+            } else if let Some(r) = stream.chain.state_mut().info.try_log_mut() {
+              r.bytes_sent += data.len() as u64;
+            }
           }
           true
         },
@@ -2948,6 +3050,7 @@ impl Connection {
     self.disarm(Timer::PerTry(id));
     self.disarm(Timer::PerTryIdle(id));
     self.disarm(Timer::UpstreamDuration(id));
+    self.disarm(Timer::UpstreamLog(id));
   }
 
   fn stop_router_timers(&mut self) {
@@ -2991,11 +3094,13 @@ impl Connection {
             // started, it runs on up to the route timeout.
             self.disarm(Timer::PerTryIdle(id));
             if !self.response_started() {
+              self.flag_try(ResponseFlag::UpstreamRequestTimeout);
               self.on_per_try_timeout("upstream_per_try_timeout", ClusterStat::PerTryTimeout);
             }
           },
           Timer::PerTryIdle(id) if self.upstream.id() == Some(id) => {
             self.disarm(Timer::PerTry(id));
+            self.flag_try(ResponseFlag::StreamIdleTimeout);
             self.on_per_try_timeout(
               "upstream_per_try_idle_timeout",
               ClusterStat::PerTryIdleTimeout,
@@ -3044,6 +3149,7 @@ impl Connection {
           Timer::Drain => self.on_drain_timeout(),
           Timer::ProactiveDrain => self.on_proactive_drain_timeout(),
           Timer::AccessLogFlush => self.on_access_log_flush(),
+          Timer::UpstreamLog(id) => self.on_upstream_log_flush(id),
           Timer::Shadow(id) => self.on_shadow_timeout(id),
           Timer::Callout(id) => self.on_callout_timeout(id),
           Timer::UpstreamDuration(id) => {
@@ -3517,7 +3623,7 @@ impl Connection {
         let hedge = Hedge {
           upstream: std::mem::replace(&mut self.upstream, Upstream::None),
           client: std::mem::take(&mut self.client),
-          info: stream.chain.state().info.upstream_try(),
+          info: stream.chain.state_mut().info.take_upstream_try(),
           upstream_try: stream.upstream_try,
           parked: false,
         };
@@ -3609,11 +3715,67 @@ impl Connection {
   }
 
   fn close_hedges(&mut self) {
-    for h in std::mem::take(&mut self.hedges) {
+    let remote = self.downstream.remote;
+    for mut h in std::mem::take(&mut self.hedges) {
       if let Some(id) = h.upstream.id() {
         self.disarm_try_timers(id);
         self.actions.push(Action::UpstreamClose(id));
       }
+      if let Some(s) = self.stream.as_mut() {
+        log_hedge(&self.shared, s, &mut h, remote);
+      }
+    }
+  }
+
+  /// `UpstreamRequest::upstreamLog` of the current try. Once a try logs its end, it logs no more.
+  fn log_try(&mut self, log_type: AccessLogType) {
+    let remote = self.downstream.remote;
+    if let Some(s) = self.stream.as_mut() {
+      log_try_of(&self.shared, s, log_type, remote);
+    }
+  }
+
+  /// Sets a response flag in the current try's upstream request info.
+  fn flag_try(&mut self, flag: ResponseFlag) {
+    if let Some(r) = self
+      .stream
+      .as_mut()
+      .and_then(|s| s.chain.state_mut().info.try_log_mut())
+    {
+      r.flags.set(flag);
+    }
+  }
+
+  /// The upstream requests of an ending stream's tries are destroyed, and log their end.
+  fn log_ended_tries(&mut self, stream: &mut ActiveStream) {
+    let remote = self.downstream.remote;
+    log_try_of(&self.shared, stream, AccessLogType::UpstreamEnd, remote);
+    for h in &mut self.hedges {
+      log_hedge(&self.shared, stream, h, remote);
+    }
+  }
+
+  /// `upstream_log_flush_timer_` of the try on the upstream connection `id` fired: the try is
+  /// logged, unless it logged its end.
+  fn on_upstream_log_flush(&mut self, id: UpstreamId) {
+    if self.is_shadow(id) {
+      self.on_shadow_log_flush(id);
+      return;
+    }
+    let focused = self.focus(id);
+    if self.upstream.id() == Some(id) {
+      self.log_try(AccessLogType::UpstreamPeriodic);
+      if self
+        .stream
+        .as_mut()
+        .is_some_and(|s| s.chain.state_mut().info.try_log_mut().is_some())
+      {
+        let ms = self.shared.settings.router.upstream_log_flush_interval_ms;
+        self.arm(Timer::UpstreamLog(id), ms);
+      }
+    }
+    if focused {
+      self.unfocus();
     }
   }
 
@@ -3722,13 +3884,13 @@ impl Connection {
     if connect {
       // `paused_for_connect_`: the request's bytes go only into a tunnel.
       if (200 .. 300).contains(&status) {
-        let held = stream.held.take().unwrap_or_default();
+        let held = release_held(stream);
         self.send_upstream(held);
       }
       return false;
     }
     if status == 101 {
-      let held = stream.held.take().unwrap_or_default();
+      let held = release_held(stream);
       let websocket = stream.websocket;
       self.send_upstream(held);
       if websocket {
@@ -3750,8 +3912,13 @@ impl Connection {
       return false;
     }
     stream.held = None;
+    stream.held_body = 0;
     headers.remove(b"content-length");
     headers.remove(b"content-type");
+    if let Some(r) = stream.chain.state_mut().info.try_log_mut() {
+      r.response_headers = Some(headers.clone());
+      r.details = Some("websocket_handshake_unsuccessful");
+    }
     true
   }
 
@@ -3910,6 +4077,15 @@ impl Connection {
     headers.set_in_place(b"x-envoy-original-url", &original_url);
     let reusable = end_stream && self.client.reusable();
     self.charge_cluster(ClusterStat::InternalRedirectSucceeded);
+    // The upstream request logs the request headers the redirect rewrote.
+    let original = self
+      .stream
+      .as_mut()
+      .and_then(|s| s.chain.state_mut().request_headers.replace(headers.clone()));
+    self.log_try(AccessLogType::UpstreamEnd);
+    if let Some(s) = self.stream.as_mut() {
+      s.chain.state_mut().request_headers = original;
+    }
     self.finish_upstream(reusable);
     self.recreate_stream(headers, body, Some(response.clone()));
     true
@@ -3949,6 +4125,14 @@ impl Connection {
     let Some(mut old) = self.stream.take() else {
       return;
     };
+    // The upstream requests log the request headers the redirect rewrote.
+    let original = old
+      .chain
+      .state_mut()
+      .request_headers
+      .replace(headers.clone());
+    self.log_ended_tries(&mut old);
+    old.chain.state_mut().request_headers = original;
     self.close_hedges();
     self.recreating = true;
     self.complete(&mut old);
@@ -4140,11 +4324,28 @@ impl Connection {
       self.client.encode_request_trailers(&t, &mut body_buf);
     }
     let websocket = stream.websocket;
-    match stream.held.as_mut() {
-      Some(held) => *held = body_buf,
-      None => buf.extend_from_slice(&body_buf),
-    }
+    let body_len = if kept_frames { body.len() as u64 } else { 0 };
+    let held = match stream.held.as_mut() {
+      Some(held) => {
+        *held = body_buf;
+        stream.held_body = body_len;
+        true
+      },
+      None => {
+        buf.extend_from_slice(&body_buf);
+        false
+      },
+    };
     self.send_upstream(buf);
+    if !held {
+      if let Some(r) = self
+        .stream
+        .as_mut()
+        .and_then(|s| s.chain.state_mut().info.try_log_mut())
+      {
+        r.bytes_sent += body_len;
+      }
+    }
     if websocket {
       self.start_per_try_timer();
     }
@@ -4187,6 +4388,7 @@ impl Connection {
     let Some(mut stream) = self.stream.take() else {
       return;
     };
+    self.log_ended_tries(&mut stream);
     self.complete(&mut stream);
     if stream.chain.state_mut().go_away.take() == Some(true) {
       self.go_away_sent = true;
@@ -4343,6 +4545,65 @@ impl Connection {
 }
 
 /// `ActiveStream::log`.
+fn log_try_of(
+  shared: &Shared,
+  stream: &mut ActiveStream,
+  log_type: AccessLogType,
+  remote: Option<SocketAddr>,
+) {
+  let logs = upstream_logs(shared, stream.upgrade_chain);
+  if !logs.is_empty() {
+    let state = stream.chain.state_mut();
+    state.log_try(logs, log_type, remote, &mut || shared.env.random());
+  }
+}
+
+/// The router's upstream logs for a stream with the filters of `upgrade_chain`.
+fn upstream_logs(shared: &Shared, upgrade_chain: Option<usize>) -> &[Arc<AccessLog>] {
+  let settings = &shared.settings;
+  match upgrade_chain {
+    Some(i) => settings
+      .upgrade_upstream_logs
+      .get(i)
+      .map_or(&[], Vec::as_slice),
+    None => &settings.upstream_logs,
+  }
+}
+
+/// Logs the end of a kept try, whose upstream info takes the current try's place meanwhile.
+fn log_hedge(
+  shared: &Shared,
+  stream: &mut ActiveStream,
+  h: &mut Hedge,
+  remote: Option<SocketAddr>,
+) {
+  stream.chain.state_mut().info.swap_upstream_try(&mut h.info);
+  log_try_of(shared, stream, AccessLogType::UpstreamEnd, remote);
+  stream.chain.state_mut().info.swap_upstream_try(&mut h.info);
+}
+
+/// The held request bytes go upstream, and the try's upstream request counts their body.
+fn release_held(stream: &mut ActiveStream) -> Vec<u8> {
+  let body = std::mem::take(&mut stream.held_body);
+  if let Some(r) = stream.chain.state_mut().info.try_log_mut() {
+    r.bytes_sent += body;
+  }
+  stream.held.take().unwrap_or_default()
+}
+
+/// The response flag the router sets in a try's upstream request info for a reset the codec
+/// reports, as the stream gets for it.
+fn reset_flag(e: CodecError, started: bool, upgraded: bool, http2: bool) -> ResponseFlag {
+  match e {
+    _ if started && upgraded => ResponseFlag::UpstreamConnectionTermination,
+    CodecError::RemoteReset | CodecError::RemoteRefusedStreamReset => {
+      ResponseFlag::UpstreamRemoteReset
+    },
+    CodecError::PrematureClose if !started || http2 => ResponseFlag::UpstreamConnectionTermination,
+    _ => ResponseFlag::UpstreamProtocolError,
+  }
+}
+
 fn log_state(shared: &Shared, state: &mut StreamState, log_type: AccessLogType) {
   let logs = &shared.settings.access_logs;
   if !logs.is_empty() {
@@ -11680,6 +11941,589 @@ mod tests {
     }
   }
 
+  mod upstream_logs {
+    use super::access_logs::{config_with, lines};
+    use super::*;
+
+    const FORMAT: &str = "%ACCESS_LOG_TYPE% %RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_RECEIVED% \
+                          %BYTES_SENT% %PROTOCOL% %UPSTREAM_HOST% \
+                          %UPSTREAM_REQUEST_ATTEMPT_COUNT% %RESPONSE_CODE_DETAILS% \
+                          %UPSTREAM_CLUSTER% %DURATION% %REQUEST_DURATION% %RESPONSE_DURATION% \
+                          %REQ(x-envoy-attempt-count)% %RESP(x-up)% %TRAILER(t)%\n";
+
+    fn logged_with(
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+      router: RouterSettings,
+    ) -> (Connection, Arc<AtomicU64>, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let log = AccessLog::with_sink(&config_with(None, FORMAT), sink.clone()).unwrap();
+      let settings = Settings {
+        upstream_logs: vec![Arc::new(log)],
+        router,
+        ..test_settings()
+      };
+      let (c, _, mono) = connection_with_clock(Behavior::Pass, routes, settings);
+      (c, mono, sink)
+    }
+
+    fn logged(
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+    ) -> (Connection, Arc<AtomicU64>, Arc<Mutex<Vec<u8>>>) {
+      logged_with(routes, RouterSettings::default())
+    }
+
+    #[test]
+    fn a_try_logs_what_its_upstream_said_once_its_response_ends() {
+      let (mut c, mono, sink) = logged(route_to("backend"));
+      mono.store(5, Ordering::Relaxed);
+      c.on_downstream_data(
+        b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 3\r\n\r\nabc",
+        false,
+      );
+      mono.store(10, Ordering::Relaxed);
+      c.on_upstream_host(1, host_id(1));
+      c.on_upstream_ready(1);
+      mono.store(50, Ordering::Relaxed);
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 200 OK\r\nx-up: 1\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n",
+        false,
+      );
+      assert!(lines(&sink).is_empty(), "the response goes on");
+      mono.store(60, Ordering::Relaxed);
+      // The upstream HTTP/1 codec drops trailers, as Envoy's does without `enable_trailers`.
+      c.on_upstream_data(1, b"0\r\nt: v\r\n\r\n", false);
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamEnd 200 - 2 3 HTTP/1.1 10.0.0.1:80 0 - backend 55 - 45 - 1 -"]
+      );
+    }
+
+    #[test]
+    fn without_upstream_logs_tries_keep_no_record() {
+      let (mut c, ..) = connection_with_clock(Behavior::Pass, route_to("backend"), test_settings());
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(1);
+      let s = c.stream.as_mut().unwrap();
+      assert!(s.chain.state_mut().info.try_log_mut().is_none());
+    }
+
+    #[test]
+    fn each_try_is_logged_with_the_request_it_sent() {
+      let (mut c, _, sink) = logged(retry_routes("5xx", |_| {}));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(1);
+      let a = c.on_upstream_data(1, UNAVAILABLE, false);
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamEnd 503 - 0 0 HTTP/1.1 - 0 - backend 0 - 0 1 - -"]
+      );
+      let retry = timers(&a)
+        .iter()
+        .find_map(|t| match t {
+          Action::SetTimer { token, .. } => Some(*token),
+          _ => None,
+        })
+        .unwrap();
+      c.on_timer(retry);
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, OK, false);
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamEnd 200 - 0 0 HTTP/1.1 - 0 - backend 0 - 0 2 - -"]
+      );
+    }
+
+    #[test]
+    fn a_failed_connection_is_logged_only_if_it_had_a_host() {
+      let (mut c, _, sink) = logged(route_to("backend"));
+      c.on_downstream_data(
+        b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 3\r\n\r\nabc",
+        false,
+      );
+      c.on_upstream_host(1, host_id(1));
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "refused");
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamEnd 0 UF 0 0 - 10.0.0.1:80 0 - backend 0 - - - - -"]
+      );
+
+      let (mut c, _, sink) = logged(route_to("backend"));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_failure(1, UpstreamFailure::Overflow, "");
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamEnd 0 UO 0 0 - - 0 - backend 0 - - - - -"]
+      );
+
+      let (mut c, _, sink) = logged(route_to("backend"));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_failure(1, UpstreamFailure::NoHealthyUpstream, "");
+      assert!(lines(&sink).is_empty());
+    }
+
+    #[test]
+    fn timeouts_and_resets_flag_the_try() {
+      let (mut c, _, sink) = logged(per_try(100));
+      send(&mut c, GET, 1);
+      c.on_timer(2);
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamEnd 0 UT 0 0 HTTP/1.1 - 0 - backend 0 - - - - -"]
+      );
+
+      let mut rc = per_try(0);
+      if let Some(envoy_types::pb::envoy::config::route::v3::route::Action::Route(a)) =
+        rc.virtual_hosts[0].routes[0].action.as_mut()
+      {
+        a.retry_policy.as_mut().unwrap().per_try_idle_timeout = duration(100);
+      }
+      let (mut c, _, sink) = logged(rc);
+      send(&mut c, GET, 1);
+      c.on_timer(2);
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamEnd 0 SI 0 0 HTTP/1.1 - 0 - backend 0 - - - - -"]
+      );
+
+      let (mut c, _, sink) = logged(route_to("backend"));
+      send(&mut c, GET, 1);
+      c.on_upstream_close(1);
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamEnd 0 UC 0 0 HTTP/1.1 - 0 - backend 0 - - - - -"]
+      );
+
+      let (mut c, _, sink) = logged(route_to("backend"));
+      send(&mut c, GET, 1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      c.on_upstream_close(1);
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamEnd 200 UPE 2 0 HTTP/1.1 - 0 - backend 0 - 0 - - -"]
+      );
+    }
+
+    #[test]
+    fn a_stream_that_ends_first_ends_its_try_unflagged() {
+      let (mut c, _, sink) = logged(route_to("backend"));
+      send(&mut c, GET, 1);
+      c.on_close();
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamEnd 0 - 0 0 HTTP/1.1 - 0 - backend 0 - - - - -"]
+      );
+    }
+
+    #[test]
+    fn tries_are_logged_when_ready_and_periodically_if_asked() {
+      let (mut c, mono, sink) = logged_with(
+        route_to("backend"),
+        RouterSettings {
+          upstream_log_on_stream: true,
+          upstream_log_flush_interval_ms: 100,
+          ..Default::default()
+        },
+      );
+      let flush = |a: &[Action]| {
+        a.iter().find_map(|t| match t {
+          Action::SetTimer { token, ms: 100 } => Some(*token),
+          _ => None,
+        })
+      };
+      let first = flush(&c.on_downstream_data(GET, false)).expect("the try arms its timer");
+      let second = flush(&c.on_timer(first)).expect("the timer is armed again");
+      assert!(
+        lines(&sink).is_empty(),
+        "a try without a host is not logged"
+      );
+      mono.store(20, Ordering::Relaxed);
+      c.on_upstream_ready(1);
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamPoolReady 0 - 0 0 HTTP/1.1 - 0 - backend 20 - - - - -"]
+      );
+      mono.store(30, Ordering::Relaxed);
+      let third = flush(&c.on_timer(second)).unwrap();
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamPeriodic 0 - 0 0 HTTP/1.1 - 0 - backend 30 - - - - -"]
+      );
+      let a = c.on_upstream_data(1, OK, false);
+      assert!(a.contains(&Action::CancelTimer(third)), "{a:?}");
+      assert_eq!(
+        lines(&sink),
+        ["UpstreamEnd 200 - 0 0 HTTP/1.1 - 0 - backend 30 - 30 - - -"]
+      );
+    }
+
+    #[test]
+    fn a_kept_try_is_logged_when_another_answers() {
+      let (mut c, _, sink) = logged(hedged(|_| {}));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_host(1, host_id(1));
+      c.on_upstream_ready(1);
+      c.on_timer(2);
+      assert!(lines(&sink).is_empty(), "the try is kept");
+      c.on_timer(3);
+      c.on_upstream_host(2, host_id(2));
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, OK, false);
+      assert_eq!(
+        lines(&sink),
+        [
+          // The request headers are as the retry left them.
+          "UpstreamEnd 0 UT 0 0 HTTP/1.1 10.0.0.1:80 0 - backend 0 - - 2 - -",
+          "UpstreamEnd 200 - 0 0 HTTP/1.1 10.0.0.2:80 0 - backend 0 - 0 2 - -",
+        ]
+      );
+
+      let (mut c, _, sink) = logged(hedged(|_| {}));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_host(1, host_id(1));
+      c.on_upstream_ready(1);
+      c.on_timer(2);
+      c.on_timer(3);
+      c.on_upstream_host(2, host_id(2));
+      c.on_upstream_ready(2);
+      c.on_upstream_data(1, OK, false);
+      assert_eq!(
+        lines(&sink),
+        [
+          "UpstreamEnd 0 - 0 0 HTTP/1.1 10.0.0.2:80 0 - backend 0 - - 2 - -",
+          "UpstreamEnd 200 UT 0 0 HTTP/1.1 10.0.0.1:80 0 - backend 0 - 0 2 - -",
+        ]
+      );
+    }
+
+    const WHO: &str = "%RESPONSE_CODE% %RESPONSE_FLAGS% %REQ(:path)% %ROUTE_NAME% \
+                       %UPSTREAM_CLUSTER% %PROTOCOL% %BYTES_SENT% %RESPONSE_CODE_DETAILS% \
+                       %RESP(content-type)% %UPSTREAM_TRANSPORT_FAILURE_REASON% \
+                       %DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%\n";
+
+    fn sink_log() -> (Arc<AccessLog>, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let log = AccessLog::with_sink(&config_with(None, WHO), sink.clone()).unwrap();
+      (Arc::new(log), sink)
+    }
+
+    fn logging(
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+      settings: Settings,
+    ) -> (Connection, Arc<Mutex<Vec<u8>>>) {
+      let (log, sink) = sink_log();
+      let settings = Settings {
+        upstream_logs: vec![log],
+        ..settings
+      };
+      let (mut c, ..) = connection_with_clock(Behavior::Pass, routes, settings);
+      c.set_downstream(DownstreamConnection {
+        remote: Some("10.9.9.9:1234".parse().unwrap()),
+        ..DownstreamConnection::default()
+      });
+      (c, sink)
+    }
+
+    #[test]
+    fn mirrors_log_their_tries_without_a_downstream_address() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = ["mirror", "dead", "gone"]
+          .iter()
+          .map(|cluster| crate::with(|p: &mut RequestMirrorPolicy| p.cluster = cluster.to_string()))
+          .collect();
+      });
+      let (mut c, sink) = logging(rc, test_settings());
+      assert_eq!(
+        text(&c.on_downstream_data(
+          b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 3\r\n\r\nabc",
+          false
+        )),
+        [
+          "CONNECT1:backend",
+          "CONNECT2:mirror",
+          "CONNECT3:dead",
+          "CONNECT4:gone"
+        ]
+      );
+      c.on_upstream_host(1, host_id(1));
+      c.on_upstream_ready(1);
+      c.on_upstream_host(3, host_id(3));
+      c.on_upstream_failure(3, UpstreamFailure::RemoteConnectionFailure, "refused");
+      c.on_upstream_failure(4, UpstreamFailure::NoHealthyUpstream, "");
+      assert_eq!(
+        lines(&sink),
+        ["0 UF / - dead - 0 - - refused -"],
+        "a mirror logs only once it has a host"
+      );
+      c.on_upstream_host(2, host_id(2));
+      c.on_upstream_ready(2);
+      c.on_upstream_data(
+        2,
+        b"HTTP/1.1 201 Created\r\ncontent-type: a/b\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      assert_eq!(lines(&sink), ["201 - / - mirror HTTP/1.1 3 - a/b - -"]);
+      c.on_upstream_data(1, OK, false);
+      assert_eq!(
+        lines(&sink),
+        ["200 - / - backend HTTP/1.1 3 - - - 10.9.9.9"]
+      );
+    }
+
+    #[test]
+    fn a_mirror_the_pool_overflows_logs_its_try() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+      });
+      let (mut c, sink) = logging(rc, test_settings());
+      c.on_downstream_data(GET, false);
+      c.on_upstream_failure(2, UpstreamFailure::Overflow, "");
+      assert_eq!(lines(&sink), ["0 UO / - mirror - 0 - - - -"]);
+    }
+
+    #[test]
+    fn a_mirror_cut_short_logs_its_end() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+      });
+      let (mut c, sink) = logging(rc, test_settings());
+      c.on_downstream_data(GET, false);
+      c.on_upstream_host(2, host_id(2));
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      c.on_upstream_close(2);
+      assert_eq!(lines(&sink), ["200 UPE / - mirror HTTP/1.1 0 - - - -"]);
+
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+      });
+      let (mut c, sink) = logging(rc, test_settings());
+      c.on_downstream_data(GET, false);
+      c.on_upstream_host(2, host_id(2));
+      c.on_close();
+      assert_eq!(lines(&sink), ["0 - / - mirror - 0 - - - -"]);
+    }
+
+    #[test]
+    fn mirrors_log_when_ready_and_periodically_if_asked() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+      });
+      let router = RouterSettings {
+        upstream_log_on_stream: true,
+        upstream_log_flush_interval_ms: 1000,
+        ..RouterSettings::default()
+      };
+      let (mut c, sink) = logging(
+        rc,
+        Settings {
+          router,
+          ..test_settings()
+        },
+      );
+      let a = c.on_downstream_data(GET, false);
+      let flushes: Vec<u64> = timers(&a)
+        .iter()
+        .filter_map(|t| match t {
+          Action::SetTimer { token, ms: 1000 } => Some(*token),
+          _ => None,
+        })
+        .collect();
+      assert_eq!(flushes.len(), 2, "the try's and the mirror's: {a:?}");
+      c.on_upstream_host(2, host_id(2));
+      c.on_upstream_ready(2);
+      assert_eq!(lines(&sink), ["0 - / - mirror HTTP/1.1 0 - - - -"]);
+      c.on_timer(flushes[1]);
+      assert_eq!(lines(&sink), ["0 - / - mirror HTTP/1.1 0 - - - -"]);
+      c.on_upstream_data(2, OK, false);
+      assert_eq!(lines(&sink), ["200 - / - mirror HTTP/1.1 0 - - - -"]);
+      c.on_timer(flushes[1]);
+      assert!(lines(&sink).is_empty(), "an ended mirror logs no more");
+    }
+
+    #[test]
+    fn a_redirected_try_logs_the_rewritten_request_with_its_own_route() {
+      use envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier;
+      let mut rc = routes_with(|a| a.internal_redirect_policy = Some(Default::default()));
+      rc.virtual_hosts[0].routes[0].name = "follow".into();
+      let mut target = route_to("other").virtual_hosts[0].routes[0].clone();
+      target.name = "target".into();
+      target.r#match.as_mut().unwrap().path_specifier = Some(PathSpecifier::Prefix("/next".into()));
+      rc.virtual_hosts[0].routes.insert(0, target);
+      let (mut c, sink) = logging(rc, test_settings());
+      c.on_downstream_data(b"GET /first HTTP/1.1\r\nhost: h\r\n\r\n", false);
+      c.on_upstream_ready(1);
+      let t = text(&c.on_upstream_data(
+        1,
+        b"HTTP/1.1 302 Found\r\nlocation: http://h/next\r\ncontent-length: 0\r\n\r\n",
+        false,
+      ));
+      assert_eq!(t.last().unwrap(), "CONNECT2:other", "{t:?}");
+      assert_eq!(
+        lines(&sink),
+        ["302 - /next follow backend HTTP/1.1 0 - - - 10.9.9.9"]
+      );
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, OK, false);
+      assert_eq!(
+        lines(&sink),
+        ["200 - /next target other HTTP/1.1 0 - - - 10.9.9.9"]
+      );
+    }
+
+    fn websocket_settings() -> Settings {
+      Settings {
+        upgrades: vec![UpgradeConfig {
+          upgrade_type: "websocket".to_string(),
+          enabled: true,
+        }],
+        ..test_settings()
+      }
+    }
+
+    const WS: &[u8] = b"GET /ws HTTP/1.1\r\nhost: h\r\nconnection: Upgrade\r\nupgrade: \
+      websocket\r\nsec-websocket-key: k\r\n\r\nearly";
+
+    #[test]
+    fn held_upgrade_bytes_count_once_they_go() {
+      let (mut c, sink) = logging(route_to("backend"), websocket_settings());
+      c.on_downstream_data(WS, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      assert_eq!(
+        lines(&sink),
+        ["403 - /ws - backend HTTP/1.1 0 - - - 10.9.9.9"]
+      );
+
+      let (mut c, sink) = logging(route_to("backend"), websocket_settings());
+      c.on_downstream_data(WS, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n",
+        false,
+      );
+      c.on_downstream_data(b"more", false);
+      c.on_upstream_data(1, b"", true);
+      assert_eq!(
+        lines(&sink),
+        ["101 UC /ws - backend HTTP/1.1 9 - - - 10.9.9.9"]
+      );
+    }
+
+    #[test]
+    fn a_failed_websocket_handshake_logs_the_reply_the_upstream_codec_made() {
+      let (mut c, sink) = logging(route_to("backend"), websocket_settings());
+      c.on_downstream_data(WS, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 2\r\n\r\nok",
+        false,
+      );
+      assert_eq!(
+        lines(&sink),
+        ["200 - /ws - backend HTTP/1.1 0 websocket_handshake_unsuccessful - - 10.9.9.9"]
+      );
+    }
+
+    #[test]
+    fn an_upgrade_s_own_router_has_its_own_upstream_logs() {
+      let routes = route_to("backend");
+      let make = |upstream: bool, upgrade: bool| {
+        let (log, sink) = sink_log();
+        let settings = Settings {
+          upstream_logs: if upstream {
+            vec![log.clone()]
+          } else {
+            Vec::new()
+          },
+          upgrade_upstream_logs: vec![if upgrade { vec![log] } else { Vec::new() }],
+          ..websocket_settings()
+        };
+        let (shared, ..) = shared_with_chain(vec![Behavior::Pass], routes.clone(), settings);
+        let mut shared = Arc::into_inner(shared).unwrap();
+        shared.upgrade_filters = vec![("WebSocket".into(), Vec::new())];
+        (Connection::new(Arc::new(shared)), sink)
+      };
+      let (mut c, sink) = make(true, false);
+      c.on_downstream_data(WS, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      assert!(lines(&sink).is_empty());
+      let (mut c, sink) = make(true, false);
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, OK, false);
+      assert_eq!(lines(&sink), ["200 - / - backend HTTP/1.1 0 - - - -"]);
+
+      let (mut c, sink) = make(false, true);
+      c.on_downstream_data(WS, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(
+        1,
+        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n",
+        false,
+      );
+      assert_eq!(lines(&sink), ["403 - /ws - backend HTTP/1.1 0 - - - -"]);
+    }
+
+    #[test]
+    fn a_tcp_tunnel_has_no_protocol() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::upgrade_config::ConnectConfig;
+      use envoy_types::pb::envoy::config::route::v3::route_action::UpgradeConfig as Upgrade;
+      use envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier;
+      let mut rc = routes_with(|a| {
+        a.upgrade_configs = vec![crate::with(|u: &mut Upgrade| {
+          u.upgrade_type = "CONNECT".into();
+          u.connect_config = Some(ConnectConfig::default());
+        })];
+      });
+      rc.virtual_hosts[0].routes[0]
+        .r#match
+        .as_mut()
+        .unwrap()
+        .path_specifier = Some(PathSpecifier::ConnectMatcher(Default::default()));
+      let settings = Settings {
+        upgrades: vec![UpgradeConfig {
+          upgrade_type: "CONNECT".to_string(),
+          enabled: true,
+        }],
+        ..test_settings()
+      };
+      let (mut c, sink) = logging(rc, settings);
+      c.on_downstream_data(
+        b"CONNECT a.com:443 HTTP/1.1\r\nhost: a.com:443\r\n\r\nhi",
+        false,
+      );
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"pong", false);
+      c.on_upstream_data(1, b"", true);
+      c.on_upstream_close(1);
+      assert_eq!(lines(&sink), ["200 - - - backend - 2 - - - 10.9.9.9"]);
+    }
+  }
+
   mod access_logs {
     use super::*;
     use envoy_types::pb::envoy::config::accesslog::v3::access_log::ConfigType;
@@ -11703,7 +12547,7 @@ mod tests {
       config_with(filter, FORMAT)
     }
 
-    fn config_with(filter: Option<AccessLogFilter>, format: &str) -> AccessLogConfig {
+    pub(super) fn config_with(filter: Option<AccessLogFilter>, format: &str) -> AccessLogConfig {
       let file = crate::with(|f: &mut FileAccessLog| {
         f.path = "unused".to_string();
         #[allow(deprecated)]
@@ -11751,7 +12595,7 @@ mod tests {
       rc
     }
 
-    fn lines(sink: &Mutex<Vec<u8>>) -> Vec<String> {
+    pub(super) fn lines(sink: &Mutex<Vec<u8>>) -> Vec<String> {
       String::from_utf8(std::mem::take(&mut *sink.lock().unwrap()))
         .unwrap()
         .lines()

@@ -887,20 +887,28 @@ impl Envoy {
   }
 
   /// The access log lines written since the last call for `hcm`, with their durations masked:
-  /// the text log's, then the JSON log's.
+  /// the text log's, the JSON log's, then the router's upstream log's.
   pub fn take_access_logs(&self, hcm: Hcm) -> Vec<String> {
     let mut lines = Vec::new();
-    for ext in ["log", "json"] {
+    for ext in ["log", "json", "upstream.log"] {
       let path = self.access_log_path(hcm, ext);
       let text = std::fs::read_to_string(&path).unwrap_or_default();
       let _ = std::fs::write(&path, "");
       // Each listener has its own outlier detection cluster.
-      lines.extend(text.lines().map(|l| {
-        mask_durations(
-          &l.replace("outlier_v1", "outlier_v*")
-            .replace("outlier_v2", "outlier_v*"),
-        )
-      }));
+      let mut masked: Vec<String> = text
+        .lines()
+        .map(|l| {
+          mask_durations(
+            &l.replace("outlier_v1", "outlier_v*")
+              .replace("outlier_v2", "outlier_v*"),
+          )
+        })
+        .collect();
+      // Tries that run at once, like mirrors, log in the order they end.
+      if ext == "upstream.log" {
+        masked.sort();
+      }
+      lines.extend(masked);
     }
     lines
   }
@@ -2020,6 +2028,18 @@ const ACCESS_LOG_FORMAT: &str =
    %FILTER_STATE(recorder.obj)% cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% \
    ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%\n";
 
+/// The router's upstream log, of each try.
+const UPSTREAM_LOG_FORMAT: &str =
+  "up %ACCESS_LOG_TYPE% %RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_RECEIVED% %BYTES_SENT% %PROTOCOL% \
+   \"%REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%\" a=%REQ(x-envoy-attempt-count)% \
+   \"%RESP(content-type)%\" \"%RESP(content-length)%\" \"%TRAILER(grpc-status)%\" \
+   \"%RESPONSE_CODE_DETAILS%\" \"%UPSTREAM_TRANSPORT_FAILURE_REASON%\" %ROUTE_NAME% \
+   %UPSTREAM_CLUSTER% %UPSTREAM_REQUEST_ATTEMPT_COUNT% d=%DURATION% rq=%REQUEST_DURATION% \
+   rqtx=%REQUEST_TX_DURATION% rs=%RESPONSE_DURATION% rstx=%RESPONSE_TX_DURATION% %UPSTREAM_HOST% \
+   %UPSTREAM_HOSTS_ATTEMPTED% %UPSTREAM_REMOTE_ADDRESS% m=%DYNAMIC_METADATA(recorder:tag)% \
+   fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.conn:PLAIN)% cf=%CUSTOM_FLAGS% \
+   vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%\n";
+
 fn hcm_yaml(
   indent: usize,
   stat_prefix: &str,
@@ -2066,6 +2086,7 @@ fn hcm_yaml(
     .replace("RECORDER_MODULE", recorder)
     .replace("TRACE_PATH", &format!("{trace:?}"));
   let access_log_format = ACCESS_LOG_FORMAT;
+  let upstream_log_format = UPSTREAM_LOG_FORMAT;
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
 stat_prefix: {stat_prefix}
@@ -2138,7 +2159,15 @@ http_filters:
 - name: envoy.filters.http.router
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
-    strict_check_headers: [x-envoy-retry-on, x-envoy-max-retries]"#
+    strict_check_headers: [x-envoy-retry-on, x-envoy-max-retries]
+    upstream_log:
+    - name: upstream
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+        path: {access_log}.upstream.log
+        log_format:
+          text_format_source:
+            inline_string: {upstream_log_format:?}"#
   );
   let pad = " ".repeat(indent);
   yaml

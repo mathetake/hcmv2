@@ -361,6 +361,10 @@ pub(super) struct AsyncStats {
 }
 
 impl AsyncStats {
+  pub(super) fn cluster(&self) -> &str {
+    &self.cluster
+  }
+
   pub(super) fn new(cluster: String, grpc: bool) -> Self {
     Self {
       cluster,

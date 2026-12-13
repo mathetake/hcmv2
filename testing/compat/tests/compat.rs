@@ -3000,6 +3000,16 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
           }
         }
       }
+      if kind == "h2up_websocket_goes_over_http1" {
+        // HCM v2 sends upgrades to an HTTP/2 cluster over HTTP/1.1, where the HCM uses HTTP/2.
+        for v in [&mut v1, &mut v2] {
+          for l in v.access_log.iter_mut().filter(|l| l.starts_with("up ")) {
+            *l =
+              l.replacen(" HTTP/2 \"", " HTTP/* \"", 1)
+                .replacen(" HTTP/1.1 \"", " HTTP/* \"", 1);
+          }
+        }
+      }
       if kind == "h2_concurrent_streams" {
         // Streams that go at once race to the backend.
         for v in [&mut v1, &mut v2] {

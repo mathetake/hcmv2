@@ -27,6 +27,8 @@ pub struct StreamInfo<'a> {
   pub http10: bool,
   /// `%PROTOCOL%` is `HTTP/2`.
   pub http2: bool,
+  /// `%PROTOCOL%` is not known, as for a try without a connection.
+  pub no_protocol: bool,
   /// When the format is evaluated, in milliseconds since the epoch.
   pub now_ms: u64,
   /// The client's address: trusted from `x-forwarded-for`, or the connection's peer.
@@ -1128,6 +1130,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       }
       Some(Cow::Borrowed(truncate(v, *max_length)))
     },
+    Piece::Protocol if info.no_protocol => None,
     Piece::Protocol => Some(Cow::Borrowed(info.protocol().as_bytes())),
     Piece::ResponseCode => owned(info.response_code.unwrap_or(0).to_string()),
     Piece::ResponseCodeDetails { allow_whitespaces } => {

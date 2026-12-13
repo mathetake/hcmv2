@@ -14,7 +14,12 @@ use super::{
 };
 use crate::codec::http1::{ClientEvent, Http1Client};
 use crate::codec::CodecError;
+use crate::format::{Context, StreamInfo, Timing, UpstreamHost};
 use crate::headers::HeaderMap;
+use crate::response_flags::ResponseFlag;
+use crate::stream::TryLog;
+use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
+use std::net::SocketAddr;
 
 pub(super) struct Shadow {
   id: UpstreamId,
@@ -30,6 +35,21 @@ pub(super) struct Shadow {
   /// When the whole request went.
   request_done_ms: Option<u64>,
   stats: AsyncStats,
+  log: Option<Box<ShadowLog>>,
+}
+
+/// What the router's upstream request of a shadow stream logs. The async client's stream has no
+/// downstream connection, and its route no name.
+struct ShadowLog {
+  headers: HeaderMap,
+  record: TryLog,
+  host: Option<UpstreamHost>,
+  local: Option<SocketAddr>,
+  ready: bool,
+  timing: Timing,
+  transport_failure_reason: Option<String>,
+  /// The stream's `upgrade_chain`, whose router's upstream logs the shadow writes.
+  chain: Option<usize>,
 }
 
 impl Connection {
@@ -70,6 +90,32 @@ impl Connection {
         options: ConnectOptions::default(),
       });
       let grpc = crate::router::is_grpc_request(&headers);
+      let chain = self.stream.as_ref().and_then(|s| s.upgrade_chain);
+      let logged = !super::upstream_logs(&self.shared, chain).is_empty();
+      let log = logged.then(|| {
+        let now = self.shared.env.monotonic_nanos();
+        Box::new(ShadowLog {
+          headers: headers.clone(),
+          record: TryLog {
+            start_ms: self.shared.env.now_millis(),
+            start_ns: now,
+            ..TryLog::default()
+          },
+          host: None,
+          local: None,
+          ready: false,
+          timing: Timing {
+            upstream_connect_start: Some(now),
+            ..Timing::default()
+          },
+          transport_failure_reason: None,
+          chain,
+        })
+      });
+      let flush_ms = self.shared.settings.router.upstream_log_flush_interval_ms;
+      if logged && flush_ms > 0 {
+        self.arm(Timer::UpstreamLog(id), flush_ms);
+      }
       self.shadows.push(Shadow {
         id,
         client,
@@ -79,6 +125,7 @@ impl Connection {
         started: false,
         request_done_ms: None,
         stats: AsyncStats::new(cluster, grpc),
+        log,
       });
       if end_stream {
         self.shadow_request_done(id);
@@ -88,6 +135,11 @@ impl Connection {
 
   /// Sends more of the request to the shadows whose requests are not over.
   pub(super) fn shadow_data(&mut self, data: &[u8], end_stream: bool) {
+    for s in self.shadows.iter_mut().filter(|s| !s.request_done) {
+      if let Some(l) = s.log.as_mut() {
+        l.record.bytes_sent += data.len() as u64;
+      }
+    }
     self.shadow_write(end_stream, |client, out| {
       client.encode_request_data(data, end_stream, out)
     });
@@ -128,6 +180,9 @@ impl Connection {
     };
     s.request_done = true;
     s.request_done_ms = Some(now);
+    if let Some(l) = s.log.as_mut().filter(|l| l.ready) {
+      l.timing.last_upstream_tx = Some(self.shared.env.monotonic_nanos());
+    }
     let ms = s.timeout_ms;
     if ms > 0 {
       self.arm(Timer::Shadow(id), ms);
@@ -160,22 +215,74 @@ impl Connection {
     self.shadows.iter().any(|s| s.id == id)
   }
 
+  /// The load balancer picked `host` for the shadow's connection, if `id` is a shadow's.
+  pub(super) fn on_shadow_host(&mut self, id: UpstreamId, host: &UpstreamHost) -> bool {
+    let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) else {
+      return false;
+    };
+    if let Some(l) = s.log.as_mut() {
+      l.record.host = true;
+      l.host = Some(host.clone());
+    }
+    true
+  }
+
+  pub(super) fn on_shadow_local_address(&mut self, id: UpstreamId, address: SocketAddr) -> bool {
+    let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) else {
+      return false;
+    };
+    if let Some(l) = s.log.as_mut() {
+      l.local = Some(address);
+    }
+    true
+  }
+
   pub(super) fn on_shadow_ready(&mut self, id: UpstreamId) {
+    let now = self.shared.env.monotonic_nanos();
     if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
       let bytes = s.pending.take().unwrap_or_default();
+      if let Some(l) = s.log.as_mut() {
+        l.ready = true;
+        l.timing.upstream_connect_complete = Some(now);
+        l.timing.first_upstream_tx = Some(now);
+        if s.request_done {
+          l.timing.last_upstream_tx = Some(now);
+        }
+      }
       self.outlier(id, OutlierResult::ConnectSuccess, 0);
       if !bytes.is_empty() {
         self.actions.push(Action::Upstream { id, bytes });
       }
+      if self.shared.settings.router.upstream_log_on_stream {
+        self.log_shadow(id, AccessLogType::UpstreamPoolReady);
+      }
     }
   }
 
-  pub(super) fn on_shadow_failure(&mut self, id: UpstreamId, failure: UpstreamFailure) {
+  pub(super) fn on_shadow_failure(
+    &mut self,
+    id: UpstreamId,
+    failure: UpstreamFailure,
+    transport_failure_reason: &str,
+  ) {
     if self.is_shadow(id) {
       self.outlier_failure(id, failure);
     }
     if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
       s.stats.failure(&mut self.actions, id, failure);
+      let has_host = !matches!(
+        failure,
+        UpstreamFailure::ClusterNotFound | UpstreamFailure::NoHealthyUpstream
+      );
+      if let Some(l) = s.log.as_mut().filter(|_| has_host) {
+        l.record.host = true;
+        if failure == UpstreamFailure::Overflow {
+          l.record.flags.set(ResponseFlag::UpstreamOverflow);
+        } else {
+          l.record.flags.set(ResponseFlag::UpstreamConnectionFailure);
+        }
+        l.transport_failure_reason = Some(transport_failure_reason.to_string());
+      }
     }
     self.on_shadow_gone(id, false);
   }
@@ -196,6 +303,63 @@ impl Connection {
       s.client.dispatch(data, end_stream);
     }
     self.read_shadow(id);
+  }
+
+  /// `upstream_log_flush_timer_` of the shadow `id` fired.
+  pub(super) fn on_shadow_log_flush(&mut self, id: UpstreamId) {
+    if self.is_shadow(id) {
+      self.log_shadow(id, AccessLogType::UpstreamPeriodic);
+      let ms = self.shared.settings.router.upstream_log_flush_interval_ms;
+      self.arm(Timer::UpstreamLog(id), ms);
+    }
+  }
+
+  /// `UpstreamRequest::upstreamLog` of the shadow `id`, once the load balancer picked its host.
+  fn log_shadow(&self, id: UpstreamId, log_type: AccessLogType) {
+    let Some(s) = self.shadows.iter().find(|s| s.id == id) else {
+      return;
+    };
+    let Some(l) = s.log.as_deref() else {
+      return;
+    };
+    if !l.record.host {
+      return;
+    }
+    let env = &self.shared.env;
+    let now_ns = env.monotonic_nanos();
+    let r = &l.record;
+    let info = StreamInfo {
+      start_ms: r.start_ms,
+      now_ms: env.now_millis(),
+      no_protocol: !l.ready,
+      cluster: Some(s.stats.cluster()),
+      response_code: r.response_code,
+      response_flags: Some(&r.flags),
+      bytes_received: r.bytes_received,
+      bytes_sent: if l.ready { r.bytes_sent } else { 0 },
+      timing: Timing {
+        start: r.start_ns,
+        end: (log_type == AccessLogType::UpstreamEnd).then_some(now_ns),
+        ..l.timing
+      },
+      now_ns,
+      upstream_transport_failure_reason: l.transport_failure_reason.as_deref(),
+      log_type,
+      upstream_host: l.host.as_ref(),
+      upstream_ready: l.ready,
+      upstream_local: l.local,
+      ..StreamInfo::default()
+    };
+    let ctx = Context {
+      request_headers: Some(&l.headers),
+      response_headers: r.response_headers.as_ref(),
+      response_trailers: r.response_trailers.as_ref(),
+      local_reply_body: &[],
+      info,
+    };
+    for log in super::upstream_logs(&self.shared, l.chain) {
+      log.log(&ctx, &mut || env.random());
+    }
   }
 
   pub(super) fn on_shadow_timeout(&mut self, id: UpstreamId) {
@@ -219,6 +383,42 @@ impl Connection {
       let grpc = s.stats.grpc;
       let started = s.started;
       s.started |= matches!(event, ClientEvent::Headers { .. });
+      if let Some(l) = s.log.as_mut() {
+        let now = self.shared.env.monotonic_nanos();
+        let t = &mut l.timing;
+        match &event {
+          ClientEvent::Headers {
+            headers,
+            end_stream,
+          } => {
+            t.first_upstream_rx.get_or_insert(now);
+            if *end_stream {
+              t.last_upstream_rx = Some(now);
+            }
+            l.record.response_code = super::status_code(headers);
+            l.record.response_headers = Some(headers.clone());
+          },
+          ClientEvent::Informational(_) => {
+            t.first_upstream_rx.get_or_insert(now);
+          },
+          ClientEvent::Data { data, end_stream } => {
+            t.first_upstream_rx_body.get_or_insert(now);
+            if *end_stream {
+              t.last_upstream_rx = Some(now);
+            }
+            l.record.bytes_received += data.len() as u64;
+          },
+          ClientEvent::Trailers(trailers) => {
+            t.last_upstream_rx = Some(now);
+            l.record.response_trailers = Some(trailers.clone());
+          },
+          ClientEvent::Error(e) => {
+            l.record
+              .flags
+              .set(super::reset_flag(*e, started, false, false));
+          },
+        }
+      }
       let stats = &mut s.stats;
       let out = &mut self.actions;
       match &event {
@@ -274,8 +474,10 @@ impl Connection {
     let Some(i) = self.shadows.iter().position(|s| s.id == id) else {
       return;
     };
+    self.log_shadow(id, AccessLogType::UpstreamEnd);
     self.shadows.swap_remove(i);
     self.disarm(Timer::Shadow(id));
+    self.disarm(Timer::UpstreamLog(id));
     match connection {
       Some(true) => self.actions.push(Action::UpstreamRelease(id)),
       Some(false) => self.actions.push(Action::UpstreamClose(id)),

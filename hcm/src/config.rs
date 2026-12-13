@@ -111,6 +111,10 @@ pub struct Config {
   pub local_reply_config: Option<LocalReplyConfig>,
   /// Checked by [`crate::access_log::parse`].
   pub access_log: Vec<AccessLog>,
+  /// The router's `upstream_log`, checked by [`crate::access_log::parse`].
+  pub upstream_log: Vec<AccessLog>,
+  /// The `upstream_log` of the router of each of `upgrade_filters`, in its order.
+  pub upgrade_upstream_logs: Vec<Vec<AccessLog>>,
   /// `http_protocol_options`.
   pub http1: Http1Settings,
   pub http2: crate::codec::http2::Http2Settings,
@@ -278,7 +282,22 @@ impl Config {
     };
     let (http_filters, router) = http_filters(&hcm.http_filters)?;
     let (upgrades, upgrade_chains) = upgrades(&hcm)?;
-    let upgrade_routers = upgrade_chains.iter().any(|(_, _, r)| *r != router);
+    let without_logs = |r: &Router| {
+      let mut r = r.clone();
+      r.upstream_log.clear();
+      r
+    };
+    let upgrade_routers = upgrade_chains
+      .iter()
+      .any(|(_, _, r)| without_logs(r) != without_logs(&router));
+    let mut upgrade_upstream_logs = Vec::new();
+    for (t, _, r) in &upgrade_chains {
+      for c in &r.upstream_log {
+        crate::access_log::parse(c)
+          .map_err(|e| format!("upgrade_configs '{t}': router: upstream_log: {e}"))?;
+      }
+      upgrade_upstream_logs.push(r.upstream_log.clone());
+    }
     let upgrade_filters = upgrade_chains
       .into_iter()
       .map(|(t, filters, _)| (t, filters))
@@ -298,6 +317,17 @@ impl Config {
     for c in &hcm.access_log {
       crate::access_log::parse(c).map_err(|e| format!("access_log: {e}"))?;
     }
+    for c in &router.upstream_log {
+      crate::access_log::parse(c).map_err(|e| format!("router: upstream_log: {e}"))?;
+    }
+    let upstream_log_options = router.upstream_log_options.unwrap_or_default();
+    let upstream_log_flush_interval_ms = match &upstream_log_options.upstream_log_flush_interval {
+      Some(d) if millis(d) == 0 => {
+        return Err("router: upstream_log_flush_interval must be at least 1ms".to_string())
+      },
+      Some(d) => millis(d),
+      None => 0,
+    };
     let server_name = if hcm.server_name.is_empty() {
       "envoy".to_string()
     } else {
@@ -335,6 +365,8 @@ impl Config {
         dynamic_stats_disabled: router.dynamic_stats.as_ref().is_some_and(|v| !v.value),
         suppress_grpc_request_failure_code_stats: router.suppress_grpc_request_failure_code_stats,
         strict_check_headers: strict_check_headers(&router)?,
+        upstream_log_on_stream: upstream_log_options.flush_upstream_log_on_upstream_stream,
+        upstream_log_flush_interval_ms,
       },
       headers,
       server_header: match ServerHeaderTransformation::try_from(hcm.server_header_transformation) {
@@ -374,6 +406,8 @@ impl Config {
       upgrade_filters,
       local_reply_config: hcm.local_reply_config.clone(),
       access_log: hcm.access_log.clone(),
+      upstream_log: router.upstream_log.clone(),
+      upgrade_upstream_logs,
       http1: http1_settings(&hcm),
       http2: http2_settings(&hcm),
       codec_type,
@@ -914,9 +948,6 @@ fn unsupported_http1_fields(hcm: &HttpConnectionManager) -> Vec<&'static str> {
 
 fn unsupported_router_fields(router: Router) -> Vec<&'static str> {
   let mut fields = Vec::new();
-  if !router.upstream_log.is_empty() {
-    fields.push("router.upstream_log");
-  }
   if !router.upstream_http_filters.is_empty() {
     fields.push("router.upstream_http_filters");
   }
@@ -1314,6 +1345,9 @@ mod tests {
 
   #[test]
   fn router_settings() {
+    use envoy_types::pb::envoy::extensions::filters::http::router::v3::router;
+    use envoy_types::pb::google::protobuf::Duration as ProtoDuration;
+    use router::UpstreamAccessLogOptions;
     let mut h = base();
     h.http_filters = vec![router_with(with(|r: &mut Router| {
       r.suppress_envoy_headers = true;
@@ -1326,6 +1360,10 @@ mod tests {
         "x-envoy-retry-on".to_string(),
       ];
       r.upstream_http_filters = vec![router()];
+      r.upstream_log_options = Some(with(|o: &mut UpstreamAccessLogOptions| {
+        o.flush_upstream_log_on_upstream_stream = true;
+        o.upstream_log_flush_interval = Some(with(|d: &mut ProtoDuration| d.nanos = 1_000_000));
+      }));
     }))];
     let c = parse(&h).unwrap();
     assert_eq!(
@@ -1336,7 +1374,25 @@ mod tests {
         dynamic_stats_disabled: true,
         suppress_grpc_request_failure_code_stats: true,
         strict_check_headers: vec![StrictHeader::MaxRetries, StrictHeader::RetryOn],
+        upstream_log_on_stream: true,
+        upstream_log_flush_interval_ms: 1,
       }
+    );
+    h.http_filters = vec![router_with(with(|r: &mut Router| {
+      r.upstream_log_options = Some(with(|o: &mut UpstreamAccessLogOptions| {
+        o.upstream_log_flush_interval = Some(with(|d: &mut ProtoDuration| d.nanos = 999_999));
+      }));
+    }))];
+    assert_eq!(
+      parse(&h).unwrap_err(),
+      "router: upstream_log_flush_interval must be at least 1ms"
+    );
+    h.http_filters = vec![router_with(with(|r: &mut Router| {
+      r.upstream_log = vec![Default::default()];
+    }))];
+    assert_eq!(
+      parse(&h).unwrap_err(),
+      "router: upstream_log: access log '' has no typed_config"
     );
     assert_eq!(c.unsupported, vec!["router.upstream_http_filters"]);
     h.http_filters = vec![router_with(with(|r: &mut Router| {
@@ -1963,6 +2019,40 @@ mod tests {
       parse(&hcm).unwrap().unsupported,
       ["upgrade_configs.filters (router)"],
       "an upgrade's router is the connection manager's own"
+    );
+    let log = |type_url: String| {
+      use envoy_types::pb::envoy::config::accesslog::v3::access_log::ConfigType;
+      with(|l: &mut AccessLog| {
+        l.name = "l".to_string();
+        l.config_type = Some(ConfigType::TypedConfig(with(
+          |a: &mut envoy_types::pb::google::protobuf::Any| a.type_url = type_url,
+        )));
+      })
+    };
+    let stdout = || {
+      use envoy_types::pb::envoy::extensions::access_loggers::stream::v3::StdoutAccessLog;
+      use prost::Name;
+      log(StdoutAccessLog::type_url())
+    };
+    hcm.upgrade_configs = chained(vec![router_with(with(|r: &mut Router| {
+      r.upstream_log = vec![stdout(), stdout()]
+    }))]);
+    let c = parse(&hcm).unwrap();
+    assert!(
+      c.unsupported.is_empty(),
+      "an upgrade's router has upstream logs of its own: {:?}",
+      c.unsupported
+    );
+    assert!(c.upstream_log.is_empty());
+    assert_eq!(c.upgrade_upstream_logs.len(), 1);
+    assert_eq!(c.upgrade_upstream_logs[0].len(), 2);
+    hcm.upgrade_configs = chained(vec![router_with(with(|r: &mut Router| {
+      r.upstream_log = vec![log("type.googleapis.com/x.Y".to_string())]
+    }))]);
+    assert_eq!(
+      parse(&hcm).unwrap_err(),
+      "upgrade_configs 'websocket': router: upstream_log: access log 'l' of type \
+       'type.googleapis.com/x.Y' is not supported yet"
     );
     hcm.upgrade_configs = chained(vec![filter("ws", "type.googleapis.com/a.A")]);
     assert_eq!(
