@@ -2560,6 +2560,8 @@ pub struct Step {
   pub h2: Vec<H2Request>,
   /// How long the client waits for the responses to `h2`.
   pub h2_timeout: Duration,
+  /// The HTTP/2 client keeps reading as it waits, as a client that answers `PING`s does.
+  pub awake: bool,
 }
 
 impl Step {
@@ -2572,6 +2574,7 @@ impl Step {
       wait: Duration::ZERO,
       h2: Vec::new(),
       h2_timeout: IO_TIMEOUT,
+      awake: false,
     }
   }
 
@@ -2586,6 +2589,11 @@ impl Step {
 
   pub fn wait(mut self, wait: Duration) -> Self {
     self.wait = wait;
+    self
+  }
+
+  pub fn awake(mut self) -> Self {
+    self.awake = true;
     self
   }
 
@@ -2616,7 +2624,11 @@ pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
     let mut responses = Vec::new();
     for step in steps {
       responses.extend(client.exchange(&step.h2, step.h2_timeout));
-      std::thread::sleep(step.wait);
+      if step.awake {
+        client.awake(step.wait);
+      } else {
+        std::thread::sleep(step.wait);
+      }
     }
     let end = client.end(Duration::from_millis(300));
     return ClientView { responses, end };
@@ -2656,7 +2668,13 @@ pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
     }
   };
   let _ = conn.shutdown(Shutdown::Both);
-  let end = if buf.is_empty() {
+  let end = if steps
+    .first()
+    .is_some_and(|s| s.send.starts_with(H2_PREFACE))
+  {
+    // Envoy's codec and HCM v2's frame their settings differently.
+    format!("{end} after PINGs {}", h2_pings(&buf))
+  } else if buf.is_empty() {
     end
   } else {
     format!(
@@ -2665,6 +2683,21 @@ pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
     )
   };
   ClientView { responses, end }
+}
+
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// How many `PING` frames, not acks, the HTTP/2 frames in `bytes` have.
+fn h2_pings(mut bytes: &[u8]) -> usize {
+  let mut pings = 0;
+  while bytes.len() >= 9 {
+    let len = u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]) as usize;
+    if bytes[3] == 6 && bytes[4] & 1 == 0 {
+      pings += 1;
+    }
+    bytes = &bytes[(9 + len).min(bytes.len()) ..];
+  }
+  pings
 }
 
 fn more(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Result<bool, String> {

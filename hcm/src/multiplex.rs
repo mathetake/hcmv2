@@ -32,6 +32,8 @@ enum Timer {
   Duration,
   Drain,
   ProactiveDrain,
+  KeepaliveSend,
+  KeepaliveTimeout,
 }
 
 struct Stream {
@@ -65,6 +67,8 @@ pub struct Http2Connection {
   proactive_drain: bool,
   /// `go_away_sent_`: a load shed point made the connection go away.
   go_away_sent: bool,
+  /// Why HCM v2 closed the connection at once, which its streams' details name.
+  abort_reason: Option<&'static str>,
 }
 
 impl Http2Connection {
@@ -94,6 +98,7 @@ impl Http2Connection {
       downstream_above: false,
       proactive_drain: false,
       go_away_sent: false,
+      abort_reason: None,
     };
     c.codec
       .refuse_streams_at(c.shared.settings.overload.reset_on_begin_headers.clone());
@@ -104,6 +109,7 @@ impl Http2Connection {
       c.timers.push((Timer::ProactiveDrain, token));
     }
     c.arm_idle();
+    c.on_keepalive_response();
     c
   }
 
@@ -141,6 +147,7 @@ impl Http2Connection {
       .add(Stat::DownstreamCxRxBytesTotal, data.len() as u64);
     if !self.closed {
       self.codec.dispatch(data, end_stream);
+      self.on_frames_received();
       self.pump();
     }
     self.take_actions()
@@ -280,6 +287,11 @@ impl Http2Connection {
               self.reset_tunnels();
             }
           },
+          Timer::KeepaliveSend => self.send_keepalive(),
+          Timer::KeepaliveTimeout => {
+            self.shared.settings.stats.inc(Stat::Http2KeepaliveTimeout);
+            self.abort("http2_ping_timeout");
+          },
           Timer::ProactiveDrain => {
             self.proactive_drain = true;
             if !self.draining {
@@ -322,7 +334,10 @@ impl Http2Connection {
     self.closed = true;
     // `resetAllStreams` takes the newest stream first.
     for (_, mut s) in std::mem::take(&mut self.streams).into_iter().rev() {
-      let actions = s.connection.on_close();
+      let actions = match self.abort_reason {
+        Some(reason) => s.connection.on_local_close(reason),
+        None => s.connection.on_close(),
+      };
       self.parked.append(&mut s.connection.take_all_parked());
       self.keep(None, actions);
     }
@@ -651,6 +666,69 @@ impl Http2Connection {
         let actions = s.connection.reset_tunnel();
         self.settle(index, actions);
       }
+    }
+  }
+
+  /// `onKeepaliveResponse`: the next `PING` is due after the interval and its jitter, and the last
+  /// one is answered.
+  fn on_keepalive_response(&mut self) {
+    let Some(k) = self.shared.settings.http2.keepalive else {
+      return;
+    };
+    self.disarm(Timer::KeepaliveTimeout);
+    if k.interval_ms > 0 {
+      let jitter = match k.jitter_ms {
+        0 => 0,
+        j => self.shared.env.random() % j,
+      };
+      self.arm(Timer::KeepaliveSend, k.interval_ms + jitter);
+    }
+  }
+
+  /// `sendKeepalive`, unless a `PING` awaits its ack: a `PING` with the time, which must be
+  /// answered, or any other frame come, before the timeout.
+  fn send_keepalive(&mut self) {
+    let Some(k) = self.shared.settings.http2.keepalive else {
+      return;
+    };
+    if self.armed(Timer::KeepaliveTimeout) {
+      return;
+    }
+    self.codec.ping(self.shared.env.now_millis());
+    self.arm(Timer::KeepaliveTimeout, k.timeout_ms);
+  }
+
+  /// A `PING` ack answers the keepalive; any other frame extends its wait, as it may come behind
+  /// them.
+  fn on_frames_received(&mut self) {
+    let Some(k) = self.shared.settings.http2.keepalive else {
+      return;
+    };
+    match self.codec.take_received() {
+      (_, true) => self.on_keepalive_response(),
+      (true, false) if self.armed(Timer::KeepaliveTimeout) => {
+        self.arm(Timer::KeepaliveTimeout, k.timeout_ms)
+      },
+      _ => {},
+    }
+  }
+
+  fn armed(&self, timer: Timer) -> bool {
+    self.timers.iter().any(|(t, _)| *t == timer)
+  }
+
+  /// Closes the downstream connection at once for `reason`; its streams end when Envoy reports the
+  /// close, as for a remote close.
+  fn abort(&mut self, reason: &'static str) {
+    if std::mem::replace(&mut self.closed, true) {
+      return;
+    }
+    self.abort_reason = Some(reason);
+    let _ = self.codec.take_output();
+    self.charge_codec();
+    self.actions.push(Action::Abort { reason });
+    for (_, token) in std::mem::take(&mut self.timers) {
+      self.actions.push(Action::CancelTimer(token));
     }
   }
 

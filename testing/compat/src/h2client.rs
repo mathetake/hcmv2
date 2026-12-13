@@ -294,6 +294,23 @@ impl H2Client {
   }
 
   /// How the connection is after `wait`: open, closed, or gone away.
+  /// Keeps reading for `wait`, answering what the server asks of the connection, such as `PING`s.
+  pub fn awake(&mut self, wait: Duration) {
+    let deadline = Instant::now() + wait;
+    while self.ended.is_none() && Instant::now() < deadline {
+      let left = deadline.saturating_duration_since(Instant::now());
+      if !self.read(
+        left
+          .min(Duration::from_millis(20))
+          .max(Duration::from_millis(1)),
+      ) {
+        self.drive();
+        break;
+      }
+      self.drive();
+    }
+  }
+
   pub fn end(mut self, wait: Duration) -> String {
     let deadline = Instant::now() + wait;
     while self.ended.is_none() && Instant::now() < deadline {

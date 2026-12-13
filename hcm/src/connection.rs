@@ -257,6 +257,8 @@ pub enum Action {
   /// also waits for the peer to close first, up to the delayed close timeout, so that it reads
   /// the reply instead of a reset.
   Close { delayed: bool },
+  /// Close the downstream connection at once, without flushing, for `reason`.
+  Abort { reason: &'static str },
   /// Call [`Connection::on_timer`] with `token` after `ms` milliseconds.
   SetTimer { token: u64, ms: u64 },
   /// The timer `token` no longer matters; it need not fire.
@@ -579,6 +581,8 @@ pub struct Connection {
   recreating: bool,
   /// The stats count the connection as destroyed.
   destroyed: bool,
+  /// Why HCM v2 closed the connection itself, which its stream's details name.
+  local_close_reason: Option<&'static str>,
   /// The downstream connection's write buffer is over its high watermark.
   downstream_above: bool,
   /// The flow control of the tries' upstream connections.
@@ -678,6 +682,7 @@ impl Connection {
       counted_upgrade: false,
       recreating: false,
       destroyed: false,
+      local_close_reason: None,
       downstream_above: false,
       filter_read_disabled: false,
       encoder_filter_above: false,
@@ -1728,6 +1733,13 @@ impl Connection {
   }
 
   /// The downstream connection is gone; finish the stream.
+  /// `onEvent` for a close HCM v2 made itself for `reason`, without ending the stream first: it
+  /// ends as for a remote close, with the reason in its details.
+  pub fn on_local_close(&mut self, reason: &'static str) -> Vec<Action> {
+    self.local_close_reason = Some(reason);
+    self.on_close()
+  }
+
   pub fn on_close(&mut self) -> Vec<Action> {
     let remote = !self.closed;
     self.closed = true;
@@ -1748,7 +1760,10 @@ impl Connection {
       if remote {
         let info = &mut stream.chain.state_mut().info;
         info.set_flag(ResponseFlag::DownstreamConnectionTermination);
-        info.set_details("downstream_remote_disconnect");
+        match self.local_close_reason {
+          Some(reason) => info.set_details(&format!("downstream_local_disconnect({reason})")),
+          None => info.set_details("downstream_remote_disconnect"),
+        }
       }
       self.complete(&mut stream);
       self.log_stream(&mut stream);
@@ -5731,6 +5746,7 @@ mod tests {
         Action::Downstream(b) => format!("DOWN:{}", String::from_utf8_lossy(b)),
         Action::Close { delayed: false } => "CLOSE".to_string(),
         Action::Close { delayed: true } => "CLOSE_DELAYED".to_string(),
+        Action::Abort { reason } => format!("ABORT:{reason}"),
         Action::UpstreamReadDisable { id, disable: true } => format!("UPDISABLE{id}"),
         Action::UpstreamReadDisable { id, disable: false } => format!("UPENABLE{id}"),
         Action::DownstreamReadDisable(true) => "DISABLE".to_string(),
@@ -16429,6 +16445,168 @@ mod tests {
       let a = c.on_timer(drain);
       assert!(
         text(&a).contains(&"CLOSE_DELAYED".to_string()),
+        "{:?}",
+        text(&a)
+      );
+    }
+
+    fn keepalive_manager(jitter_ms: u64) -> (ConnectionManager, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = super::access_logs::config_with(
+        None,
+        "%RESPONSE_CODE% %RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        stats: Stats::indexed(),
+        access_logs: vec![Arc::new(log)],
+        http2: crate::codec::http2::Http2Settings {
+          keepalive: Some(crate::codec::http2::Keepalive {
+            interval_ms: 7,
+            jitter_ms,
+            timeout_ms: 5,
+          }),
+          ..Default::default()
+        },
+        ..http2_settings()
+      };
+      let (mut c, _) = manager_with(vec![Behavior::Pass], route_to("backend"), settings);
+      c.start();
+      (c, sink)
+    }
+
+    fn timer_of(actions: &[Action], ms: u64) -> u64 {
+      actions
+        .iter()
+        .find_map(|a| match a {
+          Action::SetTimer { token, ms: m } if *m == ms => Some(*token),
+          _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {ms}ms timer: {:?}", text(actions)))
+    }
+
+    fn written(actions: &[Action]) -> Vec<u8> {
+      actions
+        .iter()
+        .filter_map(|a| match a {
+          Action::Downstream(b) => Some(b.clone()),
+          _ => None,
+        })
+        .flatten()
+        .collect()
+    }
+
+    #[test]
+    fn an_unanswered_keepalive_ping_closes_the_connection_at_once() {
+      let (mut c, sink) = keepalive_manager(0);
+      let mut client = TestClient::new();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        let _kept = client.request(get("/"), false);
+        let a = exchange(&mut c, &mut client);
+        let send = timer_of(&pending(&mut c, a), 7);
+        let a = c.on_timer(send);
+        let ping = written(&a);
+        assert_eq!(ping.len(), 17, "{ping:?}");
+        assert_eq!(&ping[.. 9], &[0, 0, 8, 6, 0, 0, 0, 0, 0]);
+        let timeout = timer_of(&a, 5);
+        let a = c.on_timer(timeout);
+        assert!(
+          a.iter().any(|a| matches!(
+            a,
+            Action::Abort {
+              reason: "http2_ping_timeout"
+            }
+          )),
+          "{:?}",
+          text(&a)
+        );
+        assert!(written(&a).is_empty(), "nothing is flushed");
+        assert!(c.on_timer(timeout).is_empty());
+        c.on_close_event(true);
+      });
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("http2.keepalive_timeout"), Some(&1), "{stats:?}");
+      assert_eq!(stats.get("downstream_cx_destroy_local"), Some(&1));
+      assert_eq!(
+        stats.get("downstream_cx_destroy_remote_active_rq"),
+        Some(&1)
+      );
+      assert_eq!(
+        String::from_utf8(sink.lock().unwrap().clone()).unwrap(),
+        "0 DC downstream_local_disconnect(http2_ping_timeout)\n"
+      );
+    }
+
+    #[test]
+    fn an_answered_ping_schedules_the_next_and_other_frames_extend_the_wait() {
+      let (mut c, _) = keepalive_manager(0);
+      let mut client = TestClient::new();
+      let a = exchange(&mut c, &mut client);
+      let send = timer_of(&a, 7);
+      let a = c.on_timer(send);
+      let timeout = timer_of(&a, 5);
+      deliver(a, &mut client);
+      let a = exchange(&mut c, &mut client);
+      assert!(
+        a.iter()
+          .any(|a| matches!(a, Action::CancelTimer(t) if *t == timeout)),
+        "{:?}",
+        text(&a)
+      );
+      let send = timer_of(&a, 7);
+      assert!(c.on_timer(timeout).is_empty(), "the ack stopped it");
+
+      let a = c.on_timer(send);
+      let timeout = timer_of(&a, 5);
+      let _kept = client.request(get("/"), false);
+      let a = exchange(&mut c, &mut client);
+      assert!(
+        a.iter()
+          .any(|a| matches!(a, Action::CancelTimer(t) if *t == timeout)),
+        "{:?}",
+        text(&a)
+      );
+      let extended = timer_of(&a, 5);
+      assert!(c.on_timer(timeout).is_empty());
+      let a = c.on_timer(extended);
+      assert!(a.iter().any(|a| matches!(a, Action::Abort { .. })));
+    }
+
+    #[test]
+    fn keepalive_pings_wait_for_the_interval_and_its_jitter() {
+      let (mut c, _) = keepalive_manager(3);
+      let mut client = TestClient::new();
+      let a = exchange(&mut c, &mut client);
+      let ms = a
+        .iter()
+        .find_map(|a| match a {
+          Action::SetTimer { ms, .. } if (7 .. 10).contains(ms) => Some(*ms),
+          _ => None,
+        })
+        .unwrap_or_else(|| panic!("{:?}", text(&a)));
+      assert!((7 .. 10).contains(&ms));
+    }
+
+    #[test]
+    fn without_an_interval_no_ping_goes() {
+      let settings = Settings {
+        http2: crate::codec::http2::Http2Settings {
+          keepalive: Some(crate::codec::http2::Keepalive {
+            interval_ms: 0,
+            jitter_ms: 0,
+            timeout_ms: 5,
+          }),
+          ..Default::default()
+        },
+        ..http2_settings()
+      };
+      let (mut c, _) = manager_with(vec![Behavior::Pass], route_to("backend"), settings);
+      c.start();
+      let mut client = TestClient::new();
+      let a = exchange(&mut c, &mut client);
+      assert!(
+        !a.iter().any(|a| matches!(a, Action::SetTimer { .. })),
         "{:?}",
         text(&a)
       );

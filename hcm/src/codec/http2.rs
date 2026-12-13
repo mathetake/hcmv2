@@ -36,6 +36,16 @@ pub struct Http2Settings {
   pub hpack_table_size: u32,
   pub max_header_list_size: u32,
   pub allow_connect: bool,
+  pub keepalive: Option<Keepalive>,
+}
+
+/// `connection_keepalive`: a `PING` goes every `interval_ms`, if set, plus up to `jitter_ms` at
+/// random, and the connection closes once one waits `timeout_ms` with no frame from the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keepalive {
+  pub interval_ms: u64,
+  pub jitter_ms: u64,
+  pub timeout_ms: u64,
 }
 
 impl Default for Http2Settings {
@@ -47,6 +57,7 @@ impl Default for Http2Settings {
       hpack_table_size: 4096,
       max_header_list_size: 60 * 1024,
       allow_connect: false,
+      keepalive: None,
     }
   }
 }
@@ -173,6 +184,12 @@ pub struct Http2Server {
   counts: Http2Counts,
   /// Where the frames written so far leave off.
   written: FrameScanner,
+  /// Where the frames read so far leave off, after the client's connection preface.
+  read: FrameScanner,
+  /// Frames other than a `PING` ack were read since [`Http2Server::take_received`].
+  received_frames: bool,
+  /// A `PING` ack was read since [`Http2Server::take_received`].
+  received_ping_ack: bool,
 }
 
 /// What Envoy's codec counts in its `http2.*` stats, since they were last taken.
@@ -185,27 +202,54 @@ pub struct Http2Counts {
   pub goaway_sent: u64,
 }
 
-/// Follows the frames of a byte stream across the chunks it comes in, for the `RST_STREAM` frames
-/// in it and their error codes.
+const RST_STREAM: u8 = 3;
+const PING: u8 = 6;
+const ACK: u8 = 1;
+const CLIENT_PREFACE_LEN: usize = 24;
+
+/// A frame a [`FrameScanner`] read through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Frame {
+  kind: u8,
+  flags: u8,
+  /// The error code of a `RST_STREAM` frame.
+  code: Option<u32>,
+}
+
+/// Follows the frames of a byte stream across the chunks it comes in.
 #[derive(Debug, Default)]
 struct FrameScanner {
+  /// The bytes before the frames, such as the client's connection preface, still to come.
+  skip: usize,
   header: Vec<u8>,
   /// The payload bytes of the frame being read that are still to come.
   left: usize,
-  /// The error code of the `RST_STREAM` frame being read, as far as it has come.
-  rst: Option<Vec<u8>>,
+  /// The type and flags of the frame being read, and the error code of a `RST_STREAM` frame as far
+  /// as it has come.
+  current: Option<(u8, u8, Option<Vec<u8>>)>,
 }
 
 impl FrameScanner {
-  /// The error codes of the `RST_STREAM` frames that `bytes` completes.
-  fn resets(&mut self, mut bytes: &[u8]) -> Vec<u32> {
-    let mut codes = Vec::new();
+  fn after(skip: usize) -> Self {
+    Self {
+      skip,
+      ..Self::default()
+    }
+  }
+
+  /// The frames that `bytes` completes.
+  fn frames(&mut self, mut bytes: &[u8]) -> Vec<Frame> {
+    let skipped = self.skip.min(bytes.len());
+    self.skip -= skipped;
+    bytes = &bytes[skipped ..];
+    let mut frames = Vec::new();
     loop {
       if self.left == 0 {
-        if let Some(code) = self.rst.take() {
-          if let Ok(code) = <[u8; 4]>::try_from(&code[..]) {
-            codes.push(u32::from_be_bytes(code));
-          }
+        if let Some((kind, flags, code)) = self.current.take() {
+          let code = code
+            .and_then(|c| <[u8; 4]>::try_from(&c[..]).ok())
+            .map(u32::from_be_bytes);
+          frames.push(Frame { kind, flags, code });
         }
         if bytes.is_empty() {
           break;
@@ -218,21 +262,31 @@ impl FrameScanner {
         }
         let h = std::mem::take(&mut self.header);
         self.left = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
-        self.rst = (h[3] == 3).then(Vec::new);
+        self.current = Some((h[3], h[4], (h[3] == RST_STREAM).then(Vec::new)));
         continue;
       }
       if bytes.is_empty() {
         break;
       }
       let n = self.left.min(bytes.len());
-      if let Some(code) = self.rst.as_mut() {
+      if let Some((_, _, Some(code))) = self.current.as_mut() {
         let wanted = 4usize.saturating_sub(code.len()).min(n);
         code.extend_from_slice(&bytes[.. wanted]);
       }
       self.left -= n;
       bytes = &bytes[n ..];
     }
-    codes
+    frames
+  }
+
+  /// The error codes of the `RST_STREAM` frames that `bytes` completes.
+  fn resets(&mut self, bytes: &[u8]) -> Vec<u32> {
+    self
+      .frames(bytes)
+      .into_iter()
+      .filter(|f| f.kind == RST_STREAM)
+      .filter_map(|f| f.code)
+      .collect()
   }
 }
 
@@ -261,6 +315,9 @@ impl Http2Server {
       resumed: VecDeque::new(),
       counts: Http2Counts::default(),
       written: FrameScanner::default(),
+      read: FrameScanner::after(CLIENT_PREFACE_LEN),
+      received_frames: false,
+      received_ping_ack: false,
     };
     server.drive();
     server
@@ -272,6 +329,13 @@ impl Http2Server {
 
   /// Feeds downstream bytes. `end_stream` reports that the downstream half-closed.
   pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
+    for frame in self.read.frames(data) {
+      if frame.kind == PING && frame.flags & ACK != 0 {
+        self.received_ping_ack = true;
+      } else {
+        self.received_frames = true;
+      }
+    }
     {
       let mut p = self.io.pipe();
       p.input.extend_from_slice(data);
@@ -476,6 +540,27 @@ impl Http2Server {
   }
 
   /// `shutdownNotice`: a `GOAWAY` with the largest stream id, so that the peer opens no more.
+  /// Whether frames other than a `PING` ack, and whether a `PING` ack, were read since this was
+  /// last called.
+  pub fn take_received(&mut self) -> (bool, bool) {
+    (
+      std::mem::take(&mut self.received_frames),
+      std::mem::take(&mut self.received_ping_ack),
+    )
+  }
+
+  /// `sendKeepalive`: a `PING` with `opaque` after what `h2` wrote, which acks the peer's but sends
+  /// its own only for its users.
+  pub fn ping(&mut self, opaque: u64) {
+    if matches!(self.state, State::Closed) {
+      return;
+    }
+    self.drive();
+    let mut frame = vec![0, 0, 8, PING, 0, 0, 0, 0, 0];
+    frame.extend_from_slice(&opaque.to_be_bytes());
+    self.io.pipe().output.extend_from_slice(&frame);
+  }
+
   pub fn shutdown_notice(&mut self) {
     self.go_away(0x7fff_ffff);
   }
@@ -2016,6 +2101,61 @@ mod tests {
     let codes: Vec<u32> = bytes.iter().flat_map(|b| scanner.resets(&[*b])).collect();
     assert_eq!(codes, [7, 3]);
     assert!(FrameScanner::default().resets(&[]).is_empty());
+  }
+
+  #[test]
+  fn frames_are_found_after_the_preface_however_it_is_split() {
+    let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    bytes.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&[0, 0, 8, 6, 1, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    let expected = [
+      Frame {
+        kind: 4,
+        flags: 0,
+        code: None,
+      },
+      Frame {
+        kind: PING,
+        flags: ACK,
+        code: None,
+      },
+    ];
+    for at in 0 ..= bytes.len() {
+      let mut scanner = FrameScanner::after(CLIENT_PREFACE_LEN);
+      let mut frames = scanner.frames(&bytes[.. at]);
+      frames.extend(scanner.frames(&bytes[at ..]));
+      assert_eq!(frames, expected, "split at {at}");
+    }
+  }
+
+  #[test]
+  fn a_ping_goes_after_what_h2_wrote_and_its_ack_is_found() {
+    let mut p = Peer::new();
+    assert_eq!(
+      p.server.take_received(),
+      (true, false),
+      "the client's SETTINGS"
+    );
+    assert_eq!(p.server.take_received(), (false, false));
+    p.server.ping(0x0102_0304_0506_0708);
+    let out = p.server.take_output();
+    assert!(
+      out.ends_with(&[0, 0, 8, PING, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]),
+      "{out:?}"
+    );
+    p.io.pipe().input.extend(out);
+    p.shuttle();
+    assert_eq!(p.server.take_received(), (false, true));
+    let (mut response, _) = p.request(get("http://h/"), true);
+    assert!(
+      matches!(p.events()[..], [Http2Event::Headers { stream: 1, .. }]),
+      "h2 takes an ack it did not ask for"
+    );
+    assert_eq!(p.server.take_received(), (true, false));
+    p.server
+      .encode_headers(1, &headers(&[(":status", "200")]), true);
+    p.shuttle();
+    assert!(matches!(poll(&mut response), Poll::Ready(Ok(_))));
   }
 }
 

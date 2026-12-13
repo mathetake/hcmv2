@@ -108,6 +108,7 @@ stats! {
   Counter Http2Trailers "http2.trailers",
   Counter Http2StreamRefusedErrors "http2.stream_refused_errors",
   Counter Http2GoawaySent "http2.goaway_sent",
+  Counter Http2KeepaliveTimeout "http2.keepalive_timeout",
 }
 
 /// The network filter's IDs of the stats, by [`Stat`]. A stat Envoy did not define is not kept.

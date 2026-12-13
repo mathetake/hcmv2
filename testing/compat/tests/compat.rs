@@ -3074,6 +3074,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(upstream_http2_reuse_cases())
     .chain(overload_cases())
     .chain(tracing_cases())
+    .chain(keepalive_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -3561,6 +3562,50 @@ fn drain_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ),
         ("drain_listeners_h2", vec![h2("/1"), h2("/2")]),
       ],
+    ),
+  ]
+}
+
+fn keepalive_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  // The client's connection preface and empty settings, after which it reads nothing.
+  let silent = || {
+    Step::new(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+      .responses(0)
+      .wait(Duration::from_millis(800))
+  };
+  vec![
+    (
+      Additions {
+        hcm: "http2_protocol_options:\n  connection_keepalive: {interval: 0.1s, timeout: 0.2s}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_keepalive_answered",
+          vec![Step::h2(vec![H2Request::get("/")])
+            .wait(Duration::from_millis(600))
+            .awake()],
+        ),
+        (
+          "h2_keepalive_unanswered",
+          vec![Step::h2(vec![H2Request::get("/")]).wait(Duration::from_millis(600))],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "http2_protocol_options:\n  connection_keepalive: {interval: 0.2s, interval_jitter: \
+              {value: 0}, timeout: 0.2s}",
+        ..Additions::default()
+      },
+      vec![("h2_keepalive_silent_client", vec![silent()])],
+    ),
+    (
+      Additions {
+        hcm: "http2_protocol_options:\n  connection_keepalive: {timeout: 0.1s}",
+        ..Additions::default()
+      },
+      vec![("h2_keepalive_without_interval", vec![silent()])],
     ),
   ]
 }

@@ -734,6 +734,13 @@ impl HcmFilter {
           );
           vec![]
         },
+        Action::Abort { reason } => {
+          envoy.close_with_details(
+            abi::envoy_dynamic_module_type_network_connection_close_type::NoFlush,
+            reason,
+          );
+          vec![]
+        },
         Action::SetTimer { token, ms } => {
           let waker = self.waker(envoy);
           let handle = TimerService::global().schedule(Duration::from_millis(ms), waker, token);

@@ -412,7 +412,7 @@ impl Config {
       upstream_log: router.upstream_log.clone(),
       upgrade_upstream_logs,
       http1: http1_settings(&hcm)?,
-      http2: http2_settings(&hcm),
+      http2: http2_settings(&hcm)?,
       codec_type,
       proxy_100_continue: hcm.proxy_100_continue,
       append_local_overload: hcm.append_local_overload,
@@ -881,7 +881,9 @@ fn strict_check_headers(router: &Router) -> Result<Vec<StrictHeader>, String> {
 
 /// `Http1::parseHttp1Settings` for the downstream codec.
 /// `Http2::Utility::initializeAndValidateOptions`, for what the codec applies.
-fn http2_settings(hcm: &HttpConnectionManager) -> crate::codec::http2::Http2Settings {
+fn http2_settings(
+  hcm: &HttpConnectionManager,
+) -> Result<crate::codec::http2::Http2Settings, String> {
   let mut s = crate::codec::http2::Http2Settings {
     max_header_list_size: hcm
       .max_request_headers_kb
@@ -890,8 +892,39 @@ fn http2_settings(hcm: &HttpConnectionManager) -> crate::codec::http2::Http2Sett
     ..Default::default()
   };
   let Some(o) = &hcm.http2_protocol_options else {
-    return s;
+    return Ok(s);
   };
+  if let Some(k) = &o.connection_keepalive {
+    const NAME: &str = "http2_protocol_options.connection_keepalive";
+    let at_least_1ms = |name: &str, d: &envoy_types::pb::google::protobuf::Duration| {
+      if d.seconds > 0 || (d.seconds == 0 && d.nanos >= 1_000_000) {
+        Ok(millis(d))
+      } else {
+        Err(format!(
+          "{NAME}.{name}: value must be greater than or equal to 1ms"
+        ))
+      }
+    };
+    let timeout_ms = match &k.timeout {
+      Some(d) => at_least_1ms("timeout", d)?,
+      None => return Err(format!("{NAME}.timeout: value is required")),
+    };
+    let interval_ms = k
+      .interval
+      .as_ref()
+      .map_or(Ok(0), |d| at_least_1ms("interval", d))?;
+    let percent = k.interval_jitter.as_ref().map_or(15.0, |p| p.value);
+    if !(0.0 ..= 100.0).contains(&percent) {
+      return Err(format!(
+        "{NAME}.interval_jitter: value must be inside range [0, 100]"
+      ));
+    }
+    s.keepalive = Some(crate::codec::http2::Keepalive {
+      interval_ms,
+      jitter_ms: (percent * interval_ms as f64 / 100.0) as u64,
+      timeout_ms,
+    });
+  }
   if let Some(v) = &o.hpack_table_size {
     s.hpack_table_size = v.value;
   }
@@ -905,7 +938,7 @@ fn http2_settings(hcm: &HttpConnectionManager) -> crate::codec::http2::Http2Sett
     s.initial_connection_window_size = v.value;
   }
   s.allow_connect = o.allow_connect;
-  s
+  Ok(s)
 }
 
 fn http1_settings(hcm: &HttpConnectionManager) -> Result<Http1Settings, String> {
@@ -1252,6 +1285,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     o.initial_stream_window_size = None;
     o.initial_connection_window_size = None;
     o.allow_connect = false;
+    o.connection_keepalive = None;
     if *o == Default::default() {
       hcm.http2_protocol_options = None;
     }
@@ -1273,7 +1307,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     hcm.access_log_flush_interval = None;
     hcm.flush_access_log_on_new_request = false;
   }
-  // Without tracing, the UUID extension only generates request IDs, as HCM v2 does.
+  // Of the request ID extensions, HCM v2 has the UUID one.
   if hcm.request_id_extension.as_ref().is_none_or(|r| {
     r.typed_config
       .as_ref()
@@ -2158,6 +2192,84 @@ mod tests {
     let c = parse(&hcm).unwrap();
     assert_eq!(c.upgrades[1].upgrade_type, "CONNECT");
     assert!(c.unsupported.is_empty());
+  }
+
+  #[test]
+  fn http2_keepalive_takes_its_interval_jitter_and_timeout() {
+    use crate::codec::http2::Keepalive;
+    use envoy_types::pb::envoy::config::core::v3::{Http2ProtocolOptions, KeepaliveSettings};
+    use envoy_types::pb::google::protobuf::Duration;
+    let ms = |ms: i64| {
+      Some(with(|d: &mut Duration| {
+        d.seconds = ms / 1000;
+        d.nanos = (ms % 1000 * 1_000_000) as i32;
+      }))
+    };
+    let keepalive = |k: KeepaliveSettings| {
+      let mut hcm = base();
+      hcm.http2_protocol_options = Some(with(|o: &mut Http2ProtocolOptions| {
+        o.connection_keepalive = Some(k)
+      }));
+      parse(&hcm)
+    };
+    let c = keepalive(with(|k: &mut KeepaliveSettings| {
+      k.interval = ms(1000);
+      k.timeout = ms(2500);
+    }))
+    .unwrap();
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    assert_eq!(
+      c.http2.keepalive,
+      Some(Keepalive {
+        interval_ms: 1000,
+        jitter_ms: 150,
+        timeout_ms: 2500
+      })
+    );
+    let c = keepalive(with(|k: &mut KeepaliveSettings| {
+      k.interval = ms(999);
+      k.interval_jitter = Some(with(|p: &mut Percent| p.value = 50.0));
+      k.timeout = ms(1);
+    }))
+    .unwrap();
+    assert_eq!(
+      c.http2.keepalive,
+      Some(Keepalive {
+        interval_ms: 999,
+        jitter_ms: 499,
+        timeout_ms: 1
+      })
+    );
+    let c = keepalive(with(|k: &mut KeepaliveSettings| k.timeout = ms(5))).unwrap();
+    assert_eq!(c.http2.keepalive.unwrap().interval_ms, 0);
+    let error = |k| keepalive(k).err().unwrap();
+    assert_eq!(
+      error(KeepaliveSettings::default()),
+      "http2_protocol_options.connection_keepalive.timeout: value is required"
+    );
+    assert_eq!(
+      error(with(|k: &mut KeepaliveSettings| {
+        k.timeout = Some(with(|d: &mut Duration| d.nanos = 999_999))
+      })),
+      "http2_protocol_options.connection_keepalive.timeout: value must be greater than or equal \
+       to 1ms"
+    );
+    assert_eq!(
+      error(with(|k: &mut KeepaliveSettings| {
+        k.timeout = ms(5);
+        k.interval = Some(Duration::default());
+      })),
+      "http2_protocol_options.connection_keepalive.interval: value must be greater than or equal \
+       to 1ms"
+    );
+    assert_eq!(
+      error(with(|k: &mut KeepaliveSettings| {
+        k.timeout = ms(5);
+        k.interval_jitter = Some(with(|p: &mut Percent| p.value = 100.5));
+      })),
+      "http2_protocol_options.connection_keepalive.interval_jitter: value must be inside range \
+       [0, 100]"
+    );
   }
 
   #[test]
