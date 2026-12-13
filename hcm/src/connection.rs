@@ -134,6 +134,7 @@ pub struct Settings {
   pub timeouts: TimeoutSettings,
   /// `upgrade_configs`.
   pub upgrades: Vec<UpgradeConfig>,
+  pub tracing: Option<crate::tracing::TracingConfig>,
   pub local_reply: Option<Arc<LocalReplyConfig>>,
   pub access_logs: Vec<Arc<AccessLog>>,
   /// The router's `upstream_log`.
@@ -168,6 +169,7 @@ impl Default for Settings {
       router: RouterSettings::default(),
       timeouts: TimeoutSettings::default(),
       upgrades: Vec::new(),
+      tracing: None,
       local_reply: None,
       access_logs: Vec::new(),
       upstream_logs: Vec::new(),
@@ -588,7 +590,8 @@ pub struct Connection {
   encoder_filter_above: bool,
 }
 
-/// `setFromForRecreateStream`: the start, the downstream timings and the bytes received.
+/// `setFromForRecreateStream`: the start, the downstream timings and the bytes received, but not
+/// the trace reason.
 #[derive(Debug, Clone, Copy)]
 struct Inherited {
   start_ms: u64,
@@ -1816,8 +1819,27 @@ impl Connection {
     }
   }
 
+  /// `chargeTracingStats`.
+  fn charge_tracing(&self, reason: crate::tracing::Reason) {
+    use crate::tracing::Reason;
+    if self.shared.settings.tracing.is_some() {
+      self.shared.settings.stats.inc(match reason {
+        Reason::ClientForced => Stat::TracingClientEnabled,
+        Reason::Sampling => Stat::TracingRandomSampling,
+        Reason::ServiceForced => Stat::TracingServiceForced,
+        Reason::NotTraceable => Stat::TracingNotTraceable,
+      });
+    }
+  }
+
   /// `chargeStats`: the response headers with `status` went to the client.
   fn charge_response(&self, status: Option<u32>) {
+    self.charge_tracing(
+      self
+        .stream
+        .as_ref()
+        .map_or_else(Default::default, |s| s.chain.state().info.trace_reason),
+    );
     let stats = &self.shared.settings.stats;
     stats.inc(Stat::DownstreamRqCompleted);
     let class = match status.unwrap_or(0) / 100 {
@@ -2522,6 +2544,9 @@ impl Connection {
     let mut stream = self.new_stream(id, Some(headers), true, end_stream, remote, routes.clone());
     stream.original_connect_port = stripped_port;
     self.refresh_route_timeouts(stream.chain.state_mut());
+    if !internal {
+      self.decide_trace(stream.chain.state_mut());
+    }
     if self.shared.settings.access_log_flush.on_new_request {
       log_state(
         &self.shared,
@@ -2550,10 +2575,71 @@ impl Connection {
         return;
       }
     }
+    self.start_tracing(stream.chain.state_mut());
     let out = stream.chain.decode_headers(end_stream);
     self.stream = Some(stream);
     self.apply(out);
     self.touch_stream();
+  }
+
+  /// `mutateTracingRequestHeader` under the stream's route; the stream info keeps the reason.
+  fn decide_trace(&self, state: &mut StreamState) {
+    let Some(config) = &self.shared.settings.tracing else {
+      return;
+    };
+    let selected = state.route().cloned();
+    let sampling = selected
+      .zip(state.route.table.clone())
+      .and_then(|(s, t)| t.tracing(&s).0.cloned());
+    let Some(h) = state.request_headers.as_mut() else {
+      return;
+    };
+    let env = &self.shared.env;
+    state.info.trace_reason = crate::tracing::decide(
+      h,
+      config,
+      sampling.as_ref(),
+      self.shared.settings.headers.pack_trace_reason,
+      &mut || env.random(),
+    );
+  }
+
+  /// `traceRequest`: the null tracer's span starts, and the route's decorator applies.
+  fn start_tracing(&self, state: &mut StreamState) {
+    if self.shared.settings.tracing.is_some() {
+      state.tracing = Some(crate::tracing::StreamTracing::default());
+      self.decorate_request(state);
+    }
+  }
+
+  /// `refreshTracing`, once the stream's route changed.
+  fn refresh_tracing(&self, state: &mut StreamState) {
+    if state.tracing.is_some() && state.request_headers.is_some() {
+      self.decide_trace(state);
+      self.decorate_request(state);
+    }
+  }
+
+  /// `setRequestDecorator` with the route's decorator; without a route, the last one stays.
+  fn decorate_request(&self, state: &mut StreamState) {
+    let Some(config) = &self.shared.settings.tracing else {
+      return;
+    };
+    let selected = state.route().cloned();
+    let found = selected.zip(state.route.table.clone()).map(|(s, t)| {
+      let (sampling, decorator) = t.tracing(&s);
+      (decorator.cloned(), sampling.is_some_and(|s| s.operation))
+    });
+    let (Some(t), Some(h)) = (state.tracing.as_mut(), state.request_headers.as_mut()) else {
+      return;
+    };
+    let (decorator, operation) = match found {
+      Some((decorator, route_operation)) => {
+        (decorator, config.sampling.operation || route_operation)
+      },
+      None => (t.decorator.clone(), t.operation),
+    };
+    t.decorate_request(h, self.downstream.outbound, decorator, operation);
   }
 
   /// `ConnectionManagerUtility::mutateRequestHeaders`.
@@ -2658,9 +2744,20 @@ impl Connection {
         info.response_code_details.as_deref(),
       );
     }
-    if self.is_multiplexed() {
-      return;
+    if !self.is_multiplexed() {
+      self.add_connection_header(h, request);
     }
+    if let Some(t) = self
+      .stream
+      .as_ref()
+      .and_then(|s| s.chain.state().tracing.as_ref())
+    {
+      t.decorate_response(h, self.downstream.outbound);
+    }
+  }
+
+  /// The `connection` header of an HTTP/1 response.
+  fn add_connection_header(&self, h: &mut HeaderMap, request: Option<&HeaderMap>) {
     // A tunnel's connection closes with it, and is no longer HTTP to say so.
     let tunneling = upgrade::is_tunnel(h, request);
     // An HTTP/1.0 response without a length ends with the connection.
@@ -2733,6 +2830,7 @@ impl Connection {
       {
         if let Some(mut s) = self.stream.take() {
           self.refresh_route_timeouts(s.chain.state_mut());
+          self.refresh_tracing(s.chain.state_mut());
           self.stream = Some(s);
         }
       }
@@ -4258,9 +4356,14 @@ impl Connection {
     let state = old.chain.state_mut();
     state.info.set_details("internal_redirect");
     state.request_headers = Some(headers.clone());
+    let redirected = response.is_some();
     if let Some(response) = response {
       state.info.response_code = status_code(&response);
       state.response_headers = Some(response);
+    }
+    // `chargeStats` of the redirect response charges only the tracing stats.
+    if redirected {
+      self.charge_tracing(old.chain.state().info.trace_reason);
     }
     self.log_stream(&mut old);
     let info = &old.chain.state().info;
@@ -13795,6 +13898,47 @@ mod tests {
       assert_eq!(got[0], "backend:301@1", "not a redirect code of the policy");
     }
 
+    #[test]
+    fn an_internal_redirect_charges_its_trace_and_the_new_stream_starts_untraced() {
+      use envoy_types::pb::envoy::config::route::v3::InternalRedirectPolicy;
+      let rc =
+        routes_with(|a| a.internal_redirect_policy = Some(InternalRedirectPolicy::default()));
+      let settings = Settings {
+        stats: Stats::indexed(),
+        tracing: Some(crate::tracing::TracingConfig {
+          request_id_sampling: true,
+          ..Default::default()
+        }),
+        ..test_settings()
+      };
+      let (mut c, _) = connection_with_settings(Behavior::Pass, rc, settings);
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let up = crate::downstream::scoped(&mut d, || {
+        send(
+          &mut c,
+          b"GET / HTTP/1.1\r\nhost: h\r\nx-request-id: 12345678-1234-4234-1234-123456789012\r\n\r\n",
+          1,
+        );
+        c.on_upstream_data(
+          1,
+          b"HTTP/1.1 302 Found\r\nlocation: http://h/next\r\ncontent-length: 0\r\n\r\n",
+          false,
+        );
+        let up = text(&c.on_upstream_ready(2));
+        c.on_upstream_data(2, OK, false);
+        up
+      });
+      assert!(
+        up[0].contains("\r\nx-request-id: 12345678-1234-9234-1234-123456789012\r\n"),
+        "{up:?}"
+      );
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("tracing.random_sampling"), Some(&1), "{stats:?}");
+      assert_eq!(stats.get("tracing.not_traceable"), Some(&1), "{stats:?}");
+      assert_eq!(stats.get("downstream_rq_3xx"), None, "{stats:?}");
+      assert_eq!(stats.get("downstream_rq_2xx"), Some(&1), "{stats:?}");
+    }
+
     fn mirrored(settings: Settings) -> Connection {
       use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
       let rc = routes_with(|a| {
@@ -16661,6 +16805,156 @@ content-length: 10
       assert_eq!(flow(&a), NONE);
       assert!(text(&a).contains(&"RELEASE1".to_string()), "{:?}", text(&a));
       assert_eq!(flow(&c.on_downstream_watermark(true)), NONE);
+    }
+  }
+
+  mod tracing {
+    use super::*;
+    use envoy_types::pb::envoy::config::route::v3::{Decorator, RouteConfiguration};
+
+    const ID: &str = "x-request-id: 12345678-1234-4234-1234-123456789012\r\n";
+    const DECORATED: &[u8] =
+      b"HTTP/1.1 200 OK\r\nx-envoy-decorator-operation: upstream-op\r\ncontent-length: 0\r\n\r\n";
+
+    fn decorated(propagate: bool) -> RouteConfiguration {
+      let mut rc = route_to("backend");
+      rc.virtual_hosts[0].routes[0].decorator = Some(crate::with(|d: &mut Decorator| {
+        d.operation = "op".to_string();
+        if !propagate {
+          d.propagate = Some(Default::default());
+        }
+      }));
+      rc
+    }
+
+    fn traced(rc: RouteConfiguration, outbound: bool, tracing: bool) -> Connection {
+      let settings = Settings {
+        stats: Stats::indexed(),
+        tracing: tracing.then(|| crate::tracing::TracingConfig {
+          request_id_sampling: true,
+          ..Default::default()
+        }),
+        ..test_settings()
+      };
+      let (mut c, _) = connection_with_settings(Behavior::Pass, rc, settings);
+      c.set_downstream(DownstreamConnection {
+        outbound,
+        ..Default::default()
+      });
+      c
+    }
+
+    /// The upstream request and the downstream response of a request with `extra` headers.
+    fn round_trip(c: &mut Connection, extra: &str, response: &[u8]) -> (String, String) {
+      let up = send(
+        c,
+        format!("GET / HTTP/1.1\r\nhost: h\r\n{ID}{extra}\r\n").as_bytes(),
+        1,
+      );
+      let down = text(&c.on_upstream_data(1, response, false));
+      (up.concat(), down.concat())
+    }
+
+    const OPERATION: &str = "\r\nx-envoy-decorator-operation: ";
+
+    #[test]
+    fn ingress_responses_carry_the_decorator_operation() {
+      let mut c = traced(decorated(true), false, true);
+      let (up, down) = round_trip(&mut c, "", DECORATED);
+      assert!(!up.contains(OPERATION), "{up}");
+      assert!(up.contains("-9234-"), "sampled: {up}");
+      assert!(down.contains(&format!("{OPERATION}op\r\n")), "{down}");
+      assert!(!down.contains("upstream-op"), "{down}");
+    }
+
+    #[test]
+    fn an_ingress_request_can_override_the_operation() {
+      let mut c = traced(decorated(true), false, true);
+      let (up, down) = round_trip(&mut c, "x-envoy-decorator-operation: client-op\r\n", OK);
+      assert!(!up.contains(OPERATION), "{up}");
+      assert!(!down.contains(OPERATION), "{down}");
+      let mut c = traced(decorated(true), false, true);
+      let (_, down) = round_trip(&mut c, "x-envoy-decorator-operation:\r\n", OK);
+      assert!(
+        down.contains(&format!("{OPERATION}op\r\n")),
+        "an empty one does not: {down}"
+      );
+    }
+
+    #[test]
+    fn an_operation_not_propagated_leaves_the_response_alone() {
+      let mut c = traced(decorated(false), false, true);
+      let (_, down) = round_trip(&mut c, "", DECORATED);
+      assert!(
+        down.contains(&format!("{OPERATION}upstream-op\r\n")),
+        "{down}"
+      );
+    }
+
+    #[test]
+    fn egress_sends_the_operation_upstream_but_not_back() {
+      let mut c = traced(decorated(true), true, true);
+      let (up, down) = round_trip(
+        &mut c,
+        "x-envoy-decorator-operation: client-op\r\n",
+        DECORATED,
+      );
+      assert!(up.contains(&format!("{OPERATION}op\r\n")), "{up}");
+      assert!(!up.contains("client-op"), "{up}");
+      assert!(!down.contains(OPERATION), "{down}");
+      let mut c = traced(decorated(false), true, true);
+      let (up, _) = round_trip(&mut c, "x-envoy-decorator-operation: client-op\r\n", OK);
+      assert!(
+        up.contains(&format!("{OPERATION}client-op\r\n")),
+        "not propagated: {up}"
+      );
+    }
+
+    #[test]
+    fn without_tracing_decorators_and_trace_reasons_are_left_alone() {
+      let mut c = traced(decorated(true), false, false);
+      let (up, down) = round_trip(
+        &mut c,
+        "x-envoy-decorator-operation: client-op\r\n",
+        DECORATED,
+      );
+      assert!(up.contains(&format!("{OPERATION}client-op\r\n")), "{up}");
+      assert!(up.contains("-4234-"), "{up}");
+      assert!(
+        down.contains(&format!("{OPERATION}upstream-op\r\n")),
+        "{down}"
+      );
+    }
+
+    #[test]
+    fn responses_charge_the_trace_reason() {
+      let mut c = traced(route_to("backend"), false, true);
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        round_trip(&mut c, "x-client-trace-id: c\r\n", OK);
+        let up = send(
+          &mut c,
+          b"GET / HTTP/1.1\r\nhost: h\r\nx-request-id: zzz\r\n\r\n",
+          2,
+        );
+        assert!(up.concat().contains("x-request-id: zzz"), "{up:?}");
+        c.on_upstream_data(2, OK, false);
+      });
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("tracing.client_enabled"), Some(&1), "{stats:?}");
+      assert_eq!(stats.get("tracing.not_traceable"), Some(&1), "{stats:?}");
+      assert_eq!(stats.get("tracing.random_sampling"), None, "{stats:?}");
+
+      let mut c = traced(route_to("backend"), false, false);
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        round_trip(&mut c, "", OK);
+      });
+      let stats = tally(&mut d);
+      assert!(
+        !stats.keys().any(|k| k.starts_with("tracing.")),
+        "{stats:?}"
+      );
     }
   }
 

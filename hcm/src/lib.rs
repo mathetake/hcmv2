@@ -48,6 +48,7 @@ pub mod scheduler;
 pub mod stats;
 pub mod stream;
 pub mod timers;
+pub mod tracing;
 pub mod upgrade;
 
 use config::Config;
@@ -182,6 +183,7 @@ impl HcmConfig {
           router: config.router.clone(),
           timeouts: config.timeouts,
           upgrades: config.upgrades.clone(),
+          tracing: config.tracing.clone(),
           local_reply: config
             .local_reply_config
             .as_ref()
@@ -910,6 +912,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       local_address_restored: envoy.is_local_address_restored(),
       ssl: envoy.is_ssl(),
       id: envoy.get_connection_id(),
+      outbound: envoy
+        .get_attribute_int(abi::envoy_dynamic_module_type_attribute_id::XdsListenerDirection)
+        == Some(2),
       ..Default::default()
     });
     let actions = scoped(envoy, || self.connection.start());

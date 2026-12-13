@@ -30,6 +30,8 @@ pub struct DownstreamConnection {
   pub requested_server_name: String,
   /// What the handshake of a TLS connection settled.
   pub certificates: Option<Arc<Certificates>>,
+  /// The listener's `traffic_direction` is `OUTBOUND`.
+  pub outbound: bool,
 }
 
 /// A TLS connection's version and certificates.
@@ -281,6 +283,8 @@ pub struct HeaderSettings {
   pub generate_request_id: bool,
   pub preserve_external_request_id: bool,
   pub always_set_request_id_in_response: bool,
+  /// The UUID request ID extension's `pack_trace_reason`: the request ID carries the trace reason.
+  pub pack_trace_reason: bool,
   pub forward_client_cert: ForwardClientCert,
   pub client_cert_details: ClientCertDetails,
   pub forward_client_cert_matcher: Option<ForwardClientCertMatcher>,
@@ -304,6 +308,7 @@ impl Default for HeaderSettings {
       generate_request_id: true,
       preserve_external_request_id: false,
       always_set_request_id_in_response: false,
+      pack_trace_reason: true,
       forward_client_cert: ForwardClientCert::Sanitize,
       client_cert_details: ClientCertDetails::default(),
       forward_client_cert_matcher: None,
@@ -470,10 +475,17 @@ pub fn mutate_request_headers(
       h.set_in_place(b"x-envoy-external-address", ip.to_string().as_bytes());
     }
   }
+  // `UUIDRequestIDExtension::set`: an external request ID that is kept carries no trace reason.
   if settings.generate_request_id {
     let missing = h.get(b"x-request-id").is_none_or(|v| v.is_empty());
     if missing || (edge && !settings.preserve_external_request_id) {
       h.set_in_place(b"x-request-id", request_id().as_bytes());
+    } else if edge {
+      crate::tracing::set_trace_reason(
+        h,
+        crate::tracing::Reason::NotTraceable,
+        settings.pack_trace_reason,
+      );
     }
   }
   let (mode, details) = settings
@@ -1298,6 +1310,28 @@ mod tests {
     };
     run(&mut h, &conn("8.8.8.8:5"), &keep);
     assert_eq!(h.get(b"x-request-id"), Some(&b"client"[..]));
+    // A kept external UUID loses its trace reason, unless the reason is not packed.
+    const FORCED: &str = "12345678-1234-a234-1234-123456789012";
+    let mut h = headers(&[("x-request-id", FORCED)]);
+    run(&mut h, &conn("8.8.8.8:5"), &keep);
+    assert_eq!(
+      h.get(b"x-request-id"),
+      Some(&b"12345678-1234-4234-1234-123456789012"[..])
+    );
+    let mut h = headers(&[("x-request-id", FORCED)]);
+    let unpacked = HeaderSettings {
+      pack_trace_reason: false,
+      ..keep.clone()
+    };
+    run(&mut h, &conn("8.8.8.8:5"), &unpacked);
+    assert_eq!(h.get(b"x-request-id"), Some(FORCED.as_bytes()));
+    let mut h = headers(&[("x-request-id", FORCED)]);
+    run(&mut h, &conn("127.0.0.1:5"), &keep);
+    assert_eq!(
+      h.get(b"x-request-id"),
+      Some(FORCED.as_bytes()),
+      "not an edge request"
+    );
 
     // A loopback peer is replaced by the local address; an internal peer is internal.
     let mut h = headers(&[("x-forwarded-for", "9.9.9.9")]);

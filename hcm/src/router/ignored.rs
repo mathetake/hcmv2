@@ -76,14 +76,7 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
       &mirror_fields(&vh.request_mirror_policies),
     );
     for r in &vh.routes {
-      note(
-        "route",
-        &[
-          ("decorator", set(&r.decorator)),
-          ("tracing", set(&r.tracing)),
-          ("route_specifiers", set(&r.route_specifiers)),
-        ],
-      );
+      note("route", &[("route_specifiers", set(&r.route_specifiers))]);
       if let Some(Action::Route(a)) = &r.action {
         note(
           "route.route",

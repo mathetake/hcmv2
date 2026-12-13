@@ -23,6 +23,8 @@ pub mod json;
 pub struct StreamInfo<'a> {
   /// When the stream started, in milliseconds since the epoch.
   pub start_ms: u64,
+  /// The stream is traced, as `shouldTraceRequest` decides.
+  pub traced: bool,
   /// `%PROTOCOL%` is `HTTP/1.0` rather than `HTTP/1.1`.
   pub http10: bool,
   /// `%PROTOCOL%` is `HTTP/2`.

@@ -213,6 +213,11 @@ fn filters() {
     ""
   );
   assert_eq!(run(&log_types(vec![0], false), &context(&h, &flags)), "");
+  let traceable = log(FilterSpecifier::TraceableFilter(Default::default()));
+  assert_eq!(run(&traceable, &context(&h, &flags)), "");
+  let mut traced = context(&h, &flags);
+  traced.info.traced = true;
+  assert_eq!(run(&traceable, &traced), "x");
   assert_eq!(
     parse(&response_flags(&["URX", "XX"])).unwrap_err(),
     "response_flag_filter flag 'XX' is invalid"

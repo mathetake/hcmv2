@@ -67,7 +67,13 @@ pub const FEATURES: &[(&str, bool)] = &[
 ];
 
 /// The integer keys HCM v2 reads on worker threads that its configuration does not name.
-pub const INTEGERS: &[&str] = &["upstream.base_retry_backoff_ms", "upstream.use_retry"];
+pub const INTEGERS: &[&str] = &[
+  "upstream.base_retry_backoff_ms",
+  "upstream.use_retry",
+  crate::tracing::CLIENT_ENABLED,
+  crate::tracing::RANDOM_SAMPLING,
+  crate::tracing::GLOBAL_ENABLED,
+];
 
 /// `Runtime::runtimeFeatureEnabled` for one of `FEATURES`.
 pub fn feature(key: &str) -> bool {

@@ -25,7 +25,7 @@ macro_rules! stats {
       /// `http2.rx_reset`, are named there as they are, and the others under the stat prefix.
       pub fn full_name(self, stat_prefix: &str) -> String {
         let name = self.name();
-        if name.contains('.') {
+        if name.starts_with("http2.") {
           name.to_string()
         } else {
           format!("http.{stat_prefix}.{name}")
@@ -89,6 +89,11 @@ stats! {
   Counter RqDirectResponse "rq_direct_response",
   Counter RqResetAfterDownstreamResponseStarted "rq_reset_after_downstream_response_started",
   Counter RqOverloadLocalReply "rq_overload_local_reply",
+  Counter TracingClientEnabled "tracing.client_enabled",
+  Counter TracingHealthCheck "tracing.health_check",
+  Counter TracingNotTraceable "tracing.not_traceable",
+  Counter TracingRandomSampling "tracing.random_sampling",
+  Counter TracingServiceForced "tracing.service_forced",
   Gauge DownstreamCxActive "downstream_cx_active",
   Gauge DownstreamCxSslActive "downstream_cx_ssl_active",
   Gauge DownstreamCxHttp1Active "downstream_cx_http1_active",

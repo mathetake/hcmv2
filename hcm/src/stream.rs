@@ -70,6 +70,7 @@ pub struct Info {
   pub filter_state: FilterState,
   /// What the router's upstream logs say of the current try, while it has upstream logs.
   pub try_log: Option<Box<TryLog>>,
+  pub trace_reason: crate::tracing::Reason,
 }
 
 /// What `UpstreamRequest::stream_info_` holds of a try for the router's upstream logs.
@@ -175,6 +176,7 @@ impl Info {
   pub fn view(&self) -> StreamInfo<'_> {
     StreamInfo {
       start_ms: self.start_ms,
+      traced: self.trace_reason.traced(),
       now_ms: self.clock.as_ref().map_or(self.start_ms, |c| c()),
       remote: self.remote,
       direct_remote: self.direct_remote,
@@ -414,6 +416,8 @@ pub struct StreamState {
   pub http_stream_ops: Vec<HttpStreamOp>,
   /// The HTTP streams whose filters have not heard their end, as (filter index, stream ID).
   pub http_streams: Vec<(usize, u64)>,
+  /// Set once the stream's span, the null tracer's, started.
+  pub tracing: Option<crate::tracing::StreamTracing>,
 }
 
 /// Whether the cluster has a host at some priority. Without a connection to ask, it is taken to.

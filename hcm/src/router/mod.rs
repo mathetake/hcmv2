@@ -213,6 +213,9 @@ struct Route {
   metadata: Metadata,
   dynamic_metadata: Vec<MetadataMatcher>,
   filter_state: Vec<FilterStateMatcher>,
+  /// `tracing`, whose sampling takes the place of the HCM's.
+  tracing: Option<crate::tracing::Sampling>,
+  decorator: Option<crate::tracing::Decorator>,
 }
 
 /// What routes match of the stream besides its request headers.
@@ -1029,6 +1032,20 @@ impl RouteTable {
       .or(vh.request_body_buffer_limit)
       .or(route.per_request_buffer_limit)
       .or(vh.per_request_buffer_limit)
+  }
+
+  /// The route's `tracing` sampling and `decorator`; the TLS redirect has neither.
+  pub fn tracing(
+    &self,
+    s: &Selected,
+  ) -> (
+    Option<&crate::tracing::Sampling>,
+    Option<&crate::tracing::Decorator>,
+  ) {
+    match s.route.map(|r| &self.vhosts[s.vhost].routes[r]) {
+      Some(route) => (route.tracing.as_ref(), route.decorator.as_ref()),
+      None => (None, None),
+    }
   }
 
   /// The route's `idle_timeout`, which takes the place of the stream idle timeout.
@@ -2134,6 +2151,33 @@ impl Route {
         .iter()
         .map(FilterStateMatcher::new)
         .collect::<Result<_, _>>()?,
+      tracing: r.tracing.as_ref().map(|t| {
+        let fraction = |p: &Option<_>| {
+          p.as_ref().map_or(crate::tracing::Fraction::ALL, |p| {
+            let (numerator, denominator) = fractional_percent(p);
+            crate::tracing::Fraction {
+              numerator,
+              denominator,
+            }
+          })
+        };
+        crate::tracing::Sampling {
+          client: fraction(&t.client_sampling),
+          random: fraction(&t.random_sampling),
+          overall: fraction(&t.overall_sampling),
+          operation: !t.operation.is_empty(),
+        }
+      }),
+      decorator: match &r.decorator {
+        Some(d) if d.operation.is_empty() => {
+          return Err("decorator: operation must not be empty".to_string())
+        },
+        Some(d) => Some(crate::tracing::Decorator {
+          operation: d.operation.clone(),
+          propagate: d.propagate.as_ref().is_none_or(|v| v.value),
+        }),
+        None => None,
+      },
     })
   }
 

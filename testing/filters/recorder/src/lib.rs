@@ -269,6 +269,13 @@ const RESPONSE_TOTAL_SIZE: u32 = 22;
 ///
 /// # Safety
 /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+fn masked_request_id(id: &str) -> String {
+  match id.as_bytes().get(14) {
+    Some(reason) if id.len() == 36 => format!("*{}", *reason as char),
+    _ => "*".to_string(),
+  }
+}
+
 unsafe fn attributes(cb: &Callbacks, envoy: *mut c_void) -> String {
   let mut shown = Vec::new();
   for id in 0 ..= LAST_ATTRIBUTE {
@@ -276,7 +283,7 @@ unsafe fn attributes(cb: &Callbacks, envoy: *mut c_void) -> String {
     if (cb.get_attribute_string)(envoy, id, &mut s) {
       let mut v = String::from_utf8_lossy(s.bytes()).into_owned();
       if id == REQUEST_ID {
-        v = "*".to_string();
+        v = masked_request_id(&v);
       } else if ADDRESSES_WITH_VOLATILE_PORTS.contains(&id) {
         if let Some(i) = v.rfind(':') {
           v.replace_range(i + 1 .., "*");
@@ -667,7 +674,8 @@ fn render(cb: &Callbacks, envoy: *mut c_void, header_type: u32) -> String {
       };
       let k = String::from_utf8_lossy(k);
       let v = match k.as_ref() {
-        "x-request-id" | "x-envoy-upstream-service-time" | "date" => "*".into(),
+        "x-request-id" => masked_request_id(&String::from_utf8_lossy(v)).into(),
+        "x-envoy-upstream-service-time" | "date" => "*".into(),
         _ => String::from_utf8_lossy(v),
       };
       format!("{k}: {v}")

@@ -13,8 +13,9 @@ use envoy_types::pb::envoy::config::accesslog::v3::{AccessLogFilter, ComparisonF
 pub enum Filter {
   StatusCode(Comparison),
   Duration(Comparison),
-  /// HCM v2 has no health checks and no tracing, so these are constant.
+  /// HCM v2 has no health checks, so this is constant.
   Constant(bool),
+  Traceable,
   Runtime {
     key: String,
     numerator: u64,
@@ -111,7 +112,7 @@ impl Filter {
         Self::Duration(Comparison::new(f.comparison.as_ref())?)
       },
       Some(FilterSpecifier::NotHealthCheckFilter(_)) => Self::Constant(true),
-      Some(FilterSpecifier::TraceableFilter(_)) => Self::Constant(false),
+      Some(FilterSpecifier::TraceableFilter(_)) => Self::Traceable,
       Some(FilterSpecifier::RuntimeFilter(f)) => {
         if f.runtime_key.is_empty() {
           return Err("runtime_filter has no runtime_key".to_string());
@@ -172,6 +173,7 @@ impl Filter {
       Self::StatusCode(c) => c.compare(u64::from(info.response_code.unwrap_or(0))),
       Self::Duration(c) => c.compare(info.duration_ms()),
       Self::Constant(v) => *v,
+      Self::Traceable => info.traced,
       Self::Runtime {
         key,
         numerator,
@@ -182,7 +184,7 @@ impl Filter {
           .request_headers
           .and_then(|h| h.get(b"x-request-id"))
           .filter(|_| !independent)
-          .and_then(request_id_integer);
+          .and_then(crate::tracing::request_id_integer);
         let value = id.map_or_else(&mut *random, |v| v % denominator);
         value % denominator < crate::runtime::integer(key, *numerator).min(*denominator)
       },
@@ -218,11 +220,6 @@ impl Filter {
 }
 
 /// `UUIDRequestIDExtension::toInteger`: the request id's first 8 characters, as hex.
-fn request_id_integer(id: &[u8]) -> Option<u64> {
-  let head = std::str::from_utf8(id.get(.. 8)?).ok()?;
-  u64::from_str_radix(head, 16).ok()
-}
-
 /// `Grpc::Common::getGrpcStatus` of the trailers, the headers, then the response code.
 fn grpc_status(ctx: &Context) -> Option<i32> {
   let from = |h: Option<&HeaderMap>| {

@@ -90,6 +90,8 @@ pub struct Config {
   pub http_filters: Vec<HttpFilter>,
   pub router: RouterSettings,
   pub headers: HeaderSettings,
+  /// `tracing`, with Envoy's null tracer.
+  pub tracing: Option<crate::tracing::TracingConfig>,
   pub server_header: ServerHeader,
   pub path: PathSettings,
   pub max_request_headers_kb: u32,
@@ -369,6 +371,7 @@ impl Config {
         upstream_log_flush_interval_ms,
       },
       headers,
+      tracing: tracing(&hcm)?,
       server_header: match ServerHeaderTransformation::try_from(hcm.server_header_transformation) {
         Ok(ServerHeaderTransformation::AppendIfAbsent) => ServerHeader::AppendIfAbsent,
         Ok(ServerHeaderTransformation::PassThrough) => ServerHeader::PassThrough,
@@ -415,6 +418,13 @@ impl Config {
       append_local_overload: hcm.append_local_overload,
       unsupported: unsupported_http1_fields(&hcm)
         .into_iter()
+        .chain(
+          hcm
+            .tracing
+            .as_ref()
+            .and_then(|t| t.provider.as_ref())
+            .map(|_| "tracing.provider"),
+        )
         .chain(unsupported_fields(hcm))
         .chain(unsupported_router_fields(router))
         .chain(upgrade_routers.then_some("upgrade_configs.filters (router)"))
@@ -551,6 +561,7 @@ fn header_settings(hcm: &HttpConnectionManager) -> Result<HeaderSettings, String
     generate_request_id: hcm.generate_request_id.as_ref().is_none_or(|v| v.value),
     preserve_external_request_id: hcm.preserve_external_request_id,
     always_set_request_id_in_response: hcm.always_set_request_id_in_response,
+    pack_trace_reason: request_id_options(hcm)?.0,
     forward_client_cert: forward_client_cert(hcm.forward_client_cert_details),
     client_cert_details: client_cert_details(hcm.set_current_client_cert_details.as_ref()),
     forward_client_cert_matcher: hcm
@@ -624,6 +635,63 @@ const EARLY_HEADER_MUTATION: &str = "type.googleapis.com/envoy.extensions.http.\
                                      early_header_mutation.header_mutation.v3.HeaderMutation";
 const UUID_REQUEST_ID: &str =
   "type.googleapis.com/envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig";
+
+/// The UUID request ID extension's `pack_trace_reason` and `use_request_id_for_trace_sampling`,
+/// which are on by default, as for the other extensions, which HCM v2 does not load.
+fn request_id_options(hcm: &HttpConnectionManager) -> Result<(bool, bool), String> {
+  use envoy_types::pb::envoy::extensions::request_id::uuid::v3::UuidRequestIdConfig;
+  let Some(any) = hcm
+    .request_id_extension
+    .as_ref()
+    .and_then(|r| r.typed_config.as_ref())
+    .filter(|a| a.type_url == UUID_REQUEST_ID)
+  else {
+    return Ok((true, true));
+  };
+  let c = UuidRequestIdConfig::decode(&any.value[..])
+    .map_err(|e| format!("request_id_extension: {e}"))?;
+  Ok((
+    c.pack_trace_reason.as_ref().is_none_or(|v| v.value),
+    c.use_request_id_for_trace_sampling
+      .as_ref()
+      .is_none_or(|v| v.value),
+  ))
+}
+
+/// `tracing`, as `ConnectionManagerTracingConfig` reads it. Without a span, nothing else of it
+/// has an effect, and spans are not reported to its `provider`.
+fn tracing(hcm: &HttpConnectionManager) -> Result<Option<crate::tracing::TracingConfig>, String> {
+  use crate::tracing::{Fraction, Sampling, TracingConfig};
+  let Some(t) = &hcm.tracing else {
+    return Ok(None);
+  };
+  let percent = |name: &str, p: &Option<Percent>| match p {
+    Some(p) if !(0.0 ..= 100.0).contains(&p.value) => Err(format!(
+      "tracing.{name}: value must be inside range [0, 100]"
+    )),
+    Some(p) => Ok(Some(p.value)),
+    None => Ok(None),
+  };
+  // `PROTOBUF_PERCENT_TO_ROUNDED_INTEGER_OR_DEFAULT` truncates.
+  let of_ten_thousand = |name: &str, p: &Option<Percent>| -> Result<Fraction, String> {
+    Ok(Fraction {
+      numerator: percent(name, p)?.map_or(10000, |v| (10000.0 * (v / 100.0)) as u64),
+      denominator: 10000,
+    })
+  };
+  Ok(Some(TracingConfig {
+    sampling: Sampling {
+      client: Fraction {
+        numerator: percent("client_sampling", &t.client_sampling)?.map_or(100, |v| v as u64),
+        denominator: 100,
+      },
+      random: of_ten_thousand("random_sampling", &t.random_sampling)?,
+      overall: of_ten_thousand("overall_sampling", &t.overall_sampling)?,
+      operation: !t.operation.is_empty(),
+    },
+    request_id_sampling: request_id_options(hcm)?.1,
+  }))
+}
 
 /// `early_header_mutation_extensions`, as one list: the header mutation extension never stops the
 /// ones after it.
@@ -1214,6 +1282,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     hcm.request_id_extension = None;
   }
   hcm.proxy_status_config = None;
+  hcm.tracing = None;
   hcm.add_user_agent = None;
   hcm.stream_error_on_invalid_http_message = None;
   hcm.append_local_overload = false;
@@ -2092,6 +2161,88 @@ mod tests {
   }
 
   #[test]
+  fn tracing_takes_its_sampling_as_envoy_rounds_it() {
+    use crate::tracing::{Fraction, Sampling, TracingConfig};
+    let mut hcm = base();
+    assert_eq!(parse(&hcm).unwrap().tracing, None);
+    hcm.tracing = Some(Tracing::default());
+    let c = parse(&hcm).unwrap();
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    assert_eq!(
+      c.tracing,
+      Some(TracingConfig {
+        sampling: Sampling {
+          client: Fraction::ALL,
+          random: Fraction {
+            numerator: 10000,
+            denominator: 10000
+          },
+          overall: Fraction {
+            numerator: 10000,
+            denominator: 10000
+          },
+          operation: false,
+        },
+        request_id_sampling: true,
+      })
+    );
+    let percent = |value| Some(with(|p: &mut Percent| p.value = value));
+    hcm.tracing = Some(with(|t: &mut Tracing| {
+      t.client_sampling = percent(50.9);
+      t.random_sampling = percent(12.345);
+      t.overall_sampling = percent(0.0);
+      t.operation = "%REQ(:path)%".to_string();
+      t.verbose = true;
+    }));
+    let sampling = parse(&hcm).unwrap().tracing.unwrap().sampling;
+    assert_eq!(
+      (
+        sampling.client,
+        sampling.random,
+        sampling.overall,
+        sampling.operation
+      ),
+      (
+        Fraction {
+          numerator: 50,
+          denominator: 100
+        },
+        Fraction {
+          numerator: 1234,
+          denominator: 10000
+        },
+        Fraction {
+          numerator: 0,
+          denominator: 10000
+        },
+        true
+      )
+    );
+    for bad in [-1.0, 100.5, f64::NAN] {
+      hcm.tracing = Some(with(|t: &mut Tracing| t.random_sampling = percent(bad)));
+      assert_eq!(
+        parse(&hcm).unwrap_err(),
+        "tracing.random_sampling: value must be inside range [0, 100]",
+        "{bad}"
+      );
+    }
+    hcm.tracing = Some(Tracing::default());
+    hcm.request_id_extension = Some(with(|r: &mut RequestIdExtension| {
+      use envoy_types::pb::envoy::extensions::request_id::uuid::v3::UuidRequestIdConfig;
+      r.typed_config = Some(with(|a: &mut Any| {
+        a.type_url = UUID_REQUEST_ID.to_string();
+        a.value = with(|c: &mut UuidRequestIdConfig| {
+          c.use_request_id_for_trace_sampling = Some(BoolValue::default());
+        })
+        .encode_to_vec();
+      }));
+    }));
+    let c = parse(&hcm).unwrap();
+    assert!(!c.tracing.unwrap().request_id_sampling);
+    assert!(c.headers.pack_trace_reason);
+  }
+
+  #[test]
   fn no_filters_means_the_router_alone() {
     let mut hcm = base();
     hcm.http_filters.clear();
@@ -2101,7 +2252,9 @@ mod tests {
   #[test]
   fn unsupported_fields_are_reported() {
     let mut hcm = base();
-    hcm.tracing = Some(Tracing::default());
+    hcm.tracing = Some(with(|t: &mut Tracing| {
+      t.provider = Some(Default::default())
+    }));
     hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
       o.max_headers_count = u32_value(7);
       o.max_response_headers_kb = u32_value(1);
@@ -2117,7 +2270,7 @@ mod tests {
     assert_eq!(
       parse(&hcm).unwrap().unsupported,
       vec![
-        "tracing",
+        "tracing.provider",
         "internal_address_config",
         "common_http_protocol_options",
         "scheme_header_transformation"
@@ -2652,6 +2805,16 @@ mod tests {
     hcm.always_set_request_id_in_response = true;
     hcm.forward_client_cert_details = ForwardClientCertDetails::AlwaysForwardOnly as i32;
     hcm.server_header_transformation = ServerHeaderTransformation::PassThrough as i32;
+    hcm.request_id_extension = Some(with(|r: &mut RequestIdExtension| {
+      use envoy_types::pb::envoy::extensions::request_id::uuid::v3::UuidRequestIdConfig;
+      r.typed_config = Some(with(|a: &mut Any| {
+        a.type_url = UUID_REQUEST_ID.to_string();
+        a.value = with(|c: &mut UuidRequestIdConfig| {
+          c.pack_trace_reason = Some(BoolValue::default());
+        })
+        .encode_to_vec();
+      }));
+    }));
     let c = parse(&hcm).unwrap();
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
     assert_eq!(c.server_header, ServerHeader::PassThrough);
@@ -2671,6 +2834,7 @@ mod tests {
         generate_request_id: true,
         preserve_external_request_id: true,
         always_set_request_id_in_response: true,
+        pack_trace_reason: false,
         forward_client_cert: ForwardClientCert::AlwaysForwardOnly,
         client_cert_details: ClientCertDetails::default(),
         forward_client_cert_matcher: None,

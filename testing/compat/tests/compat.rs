@@ -3073,6 +3073,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(drain_cases())
     .chain(upstream_http2_reuse_cases())
     .chain(overload_cases())
+    .chain(tracing_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -3154,7 +3155,10 @@ fn run_unit(
     let mut v1 = observe(&envoy, backend, Hcm::V1, &steps);
     let mut v2 = observe(&envoy, backend, Hcm::V2, &steps);
     let kind = name.strip_prefix("rds_").unwrap_or(name);
-    if kind.starts_with("ip_detection_append") || kind == "add_user_agent_edge" {
+    if kind.starts_with("ip_detection_append")
+      || kind == "add_user_agent_edge"
+      || kind.contains("edge_external_request_id")
+    {
       // The HCM appends the node's address for a loopback peer, where HCM v2 appends the
       // listener's.
       for v in [&mut v1, &mut v2] {
@@ -3556,6 +3560,315 @@ fn drain_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           vec![websocket("/ws", "early"), raw("ping")],
         ),
         ("drain_listeners_h2", vec![h2("/1"), h2("/2")]),
+      ],
+    ),
+  ]
+}
+
+fn tracing_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let traced = |hcm| Additions {
+    hcm,
+    ..Additions::default()
+  };
+  let at = |path: &str, extra: &str| req(path, &format!("Host: tracing.example.com\r\n{extra}"));
+  let id = |reason: char| format!("x-request-id: 12345678-1234-{reason}234-1234-123456789012\r\n");
+  let h2 = |path: &str, extra: &[(&str, &str)]| {
+    let mut r = H2Request {
+      authority: "tracing.example.com".to_string(),
+      ..H2Request::get(path)
+    };
+    for (k, v) in extra {
+      r = r.header(k, v);
+    }
+    Step::h2(vec![r])
+  };
+  vec![
+    (
+      traced("tracing: {}"),
+      vec![
+        ("tracing_sampled", vec![get("/")]),
+        (
+          "tracing_requests_one_after_another",
+          vec![get("/1"), get("/2")],
+        ),
+        (
+          "tracing_force_trace",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-force-trace: 1\r\n",
+          )],
+        ),
+        (
+          "tracing_external_force_trace_is_dropped",
+          vec![req("/", "Host: example.com\r\nx-envoy-force-trace: 1\r\n")],
+        ),
+        (
+          "tracing_client_trace_id",
+          vec![req("/", "Host: example.com\r\nx-client-trace-id: abc\r\n")],
+        ),
+        (
+          "tracing_reason_in_the_request_id",
+          vec![
+            req("/a", &format!("Host: example.com\r\n{}", id('a'))),
+            req("/b", &format!("Host: example.com\r\n{}", id('b'))),
+            req("/9", &format!("Host: example.com\r\n{}", id('9'))),
+            req("/4", &format!("Host: example.com\r\n{}", id('4'))),
+          ],
+        ),
+        (
+          "tracing_unparsable_request_id",
+          vec![
+            req("/", "Host: example.com\r\nx-request-id: zzzzzzzzzz\r\n"),
+            req("/", "Host: example.com\r\nx-request-id: abc\r\n"),
+            req(
+              "/",
+              "Host: example.com\r\nx-request-id: zzzzzzzz-1234-4234-1234-123456789012\r\n",
+            ),
+          ],
+        ),
+        ("tracing_route_unsampled", vec![at("/unsampled", "")]),
+        (
+          "tracing_route_unsampled_forced",
+          vec![at(
+            "/unsampled",
+            "x-forwarded-for: 10.0.0.1\r\nx-envoy-force-trace: 1\r\n",
+          )],
+        ),
+        ("tracing_decorator", vec![at("/decorated", "")]),
+        (
+          "tracing_decorator_and_the_upstream_operation",
+          vec![at("/decorated/respond-op", "")],
+        ),
+        (
+          "tracing_upstream_operation_without_decorator",
+          vec![req("/decorated/respond-op", "Host: example.com\r\n")],
+        ),
+        (
+          "tracing_decorator_overridden",
+          vec![at(
+            "/decorated",
+            "x-envoy-decorator-operation: client-op\r\n",
+          )],
+        ),
+        (
+          "tracing_decorator_header_without_decorator",
+          vec![at("/", "x-envoy-decorator-operation: client-op\r\n")],
+        ),
+        ("tracing_decorator_not_propagated", vec![at("/quiet", "")]),
+        (
+          "tracing_route_operation",
+          vec![at("/named", "x-envoy-decorator-operation: client-op\r\n")],
+        ),
+        ("tracing_decorator_direct_response", vec![at("/direct", "")]),
+        (
+          "tracing_route_refreshed",
+          vec![at("/rerouted", "x-reroute: 1\r\n")],
+        ),
+        ("tracing_route_not_refreshed", vec![at("/rerouted", "")]),
+        (
+          "tracing_decorator_local_reply",
+          vec![at("/decorated", "x-deny: 1\r\n")],
+        ),
+        (
+          "tracing_no_route",
+          vec![req(
+            "/x",
+            "Host: noroute.example.com\r\nx-envoy-decorator-operation: client-op\r\n",
+          )],
+        ),
+        (
+          "tracing_expect_100_continue",
+          vec![Step::new(
+            b"POST /decorated HTTP/1.1\r\nHost: tracing.example.com\r\nExpect: \
+              100-continue\r\ncontent-length: 2\r\n\r\nhi",
+          )],
+        ),
+        ("tracing_proxied_100", vec![get("/continue")]),
+        (
+          "tracing_internal_redirect",
+          vec![req(
+            "/ir/found",
+            "Host: redirects.example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-force-trace: \
+             1\r\n",
+          )],
+        ),
+        ("tracing_h2", vec![h2("/decorated", &[])]),
+        (
+          "tracing_h2_forced_and_overridden",
+          vec![h2(
+            "/decorated",
+            &[
+              ("x-forwarded-for", "10.0.0.1"),
+              ("x-envoy-force-trace", "1"),
+              ("x-envoy-decorator-operation", "client-op"),
+            ],
+          )],
+        ),
+      ],
+    ),
+    (
+      traced("tracing: {}\nproxy_100_continue: true"),
+      vec![("tracing_proxy_100_continue", vec![get("/continue")])],
+    ),
+    (
+      traced("tracing:\n  random_sampling: {value: 0}\n  client_sampling: {value: 0}"),
+      vec![
+        ("tracing_random_sampling_zero", vec![get("/")]),
+        (
+          "tracing_client_sampling_zero",
+          vec![req("/", "Host: example.com\r\nx-client-trace-id: abc\r\n")],
+        ),
+        (
+          "tracing_random_sampling_zero_forced",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-force-trace: 1\r\n",
+          )],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "tracing: {}",
+        runtime: "{tracing.random_sampling: 0, tracing.client_enabled: 0}",
+        ..Additions::default()
+      },
+      vec![
+        ("tracing_runtime_random_sampling_zero", vec![get("/")]),
+        (
+          "tracing_runtime_client_enabled_zero",
+          vec![req("/", "Host: example.com\r\nx-client-trace-id: abc\r\n")],
+        ),
+        (
+          "tracing_runtime_random_sampling_zero_forced",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-force-trace: 1\r\n",
+          )],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "tracing: {random_sampling: {value: 0}}",
+        runtime: "{tracing.random_sampling: 1000}",
+        ..Additions::default()
+      },
+      vec![("tracing_runtime_over_100_samples", vec![get("/")])],
+    ),
+    (
+      Additions {
+        hcm: "tracing: {}",
+        runtime: "{tracing.global_enabled: 0}",
+        ..Additions::default()
+      },
+      vec![(
+        "tracing_runtime_global_enabled_zero",
+        vec![req(
+          "/",
+          "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-force-trace: 1\r\n",
+        )],
+      )],
+    ),
+    (
+      traced("tracing: {overall_sampling: {value: 0}}"),
+      vec![
+        (
+          "tracing_overall_sampling_zero_forced",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-force-trace: 1\r\n",
+          )],
+        ),
+        (
+          "tracing_overall_sampling_zero_reason_in_the_request_id",
+          vec![req("/", &format!("Host: example.com\r\n{}", id('a')))],
+        ),
+      ],
+    ),
+    (
+      traced("tracing: {operation: \"%REQ(:path)%\"}"),
+      vec![(
+        "tracing_hcm_operation",
+        vec![at(
+          "/decorated",
+          "x-envoy-decorator-operation: client-op\r\n",
+        )],
+      )],
+    ),
+    (
+      traced(
+        "tracing: {}\nrequest_id_extension:\n  typed_config:\n    \"@type\": \
+         type.googleapis.com/envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig\n    \
+         pack_trace_reason: false",
+      ),
+      vec![(
+        "tracing_trace_reason_not_packed",
+        vec![
+          get("/"),
+          req("/", &format!("Host: example.com\r\n{}", id('a'))),
+        ],
+      )],
+    ),
+    (
+      traced(
+        "tracing: {}\nrequest_id_extension:\n  typed_config:\n    \"@type\": \
+         type.googleapis.com/envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig\n    \
+         use_request_id_for_trace_sampling: false",
+      ),
+      vec![(
+        "tracing_without_request_id_sampling",
+        vec![
+          get("/"),
+          req("/", "Host: example.com\r\nx-request-id: abc\r\n"),
+        ],
+      )],
+    ),
+    (
+      traced("tracing: {}\nuse_remote_address: true\npreserve_external_request_id: true"),
+      vec![(
+        "tracing_edge_external_request_id",
+        vec![req("/", &format!("Host: example.com\r\n{}", id('a')))],
+      )],
+    ),
+    (
+      traced("use_remote_address: true\npreserve_external_request_id: true"),
+      vec![(
+        "edge_external_request_id_loses_its_trace_reason",
+        vec![
+          req("/", &format!("Host: example.com\r\n{}", id('a'))),
+          req("/", "Host: example.com\r\nx-request-id: abc\r\n"),
+        ],
+      )],
+    ),
+    (
+      Additions {
+        hcm: "tracing: {}",
+        listener: "traffic_direction: OUTBOUND",
+        ..Additions::default()
+      },
+      vec![
+        ("tracing_egress", vec![get("/")]),
+        (
+          "tracing_egress_decorator",
+          vec![at(
+            "/decorated",
+            "x-envoy-decorator-operation: client-op\r\n",
+          )],
+        ),
+        (
+          "tracing_egress_decorator_not_propagated",
+          vec![at("/quiet", "x-envoy-decorator-operation: client-op\r\n")],
+        ),
+        ("tracing_egress_direct_response", vec![at("/direct", "")]),
+        (
+          "tracing_egress_route_refreshed",
+          vec![at("/rerouted", "x-reroute: 1\r\n")],
+        ),
+        (
+          "tracing_egress_decorator_response",
+          vec![at("/decorated/respond-op", "")],
+        ),
       ],
     ),
   ]

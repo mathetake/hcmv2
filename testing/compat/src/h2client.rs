@@ -370,7 +370,8 @@ fn advance(e: &mut Exchange) {
 
 fn shown(name: &str, v: &http::HeaderValue) -> String {
   match name {
-    "date" | "x-envoy-upstream-service-time" | "x-request-id" => "*".to_string(),
+    "date" | "x-envoy-upstream-service-time" => "*".to_string(),
+    "x-request-id" => crate::masked_request_id(&String::from_utf8_lossy(v.as_bytes())),
     _ => String::from_utf8_lossy(v.as_bytes()).into_owned(),
   }
 }

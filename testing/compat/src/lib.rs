@@ -42,6 +42,7 @@ const CERTS: &[(&str, &str)] = &[
 /// - `/close`: 200 with `connection: close`, then closes.
 /// - `/extra`: 200 followed by bytes that are not a response.
 /// - `/repeated`: 200 with repeated headers, some of which Envoy keeps inline.
+/// - `/decorated/respond-op`: 200 with an `x-envoy-decorator-operation` of its own.
 /// - `/slow...`: 200 after a second.
 /// - `/slow-body...`: the head and part of a chunked body, the rest after a second.
 /// - `/two-chunks`: the head and a 3-byte chunk, then after 200ms another and the end.
@@ -357,6 +358,9 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       "/repeated" => b"HTTP/1.1 200 OK\r\ncache-control: a\r\nset-cookie: s=1\r\nvary: x\r\n\
         Cache-Control: b\r\nset-cookie: t=2\r\nvary: y\r\netag: e1\r\netag: e2\r\nx-r: 1\r\n\
         x-r: 2\r\ncontent-length: 2\r\n\r\nok"
+        .to_vec(),
+      "/decorated/respond-op" => b"HTTP/1.1 200 OK\r\nx-envoy-decorator-operation: upstream-op\r\n\
+        content-length: 2\r\n\r\nok"
         .to_vec(),
       _ => b"HTTP/1.1 200 OK\r\nx-backend: 1\r\ncontent-length: 2\r\n\r\nok".to_vec(),
     };
@@ -1030,6 +1034,34 @@ const ROUTE_CONFIG: &str = r#"route_config:
     domains: ["noroute.example.com"]
     routes:
     - match: {path: "/only"}
+      route: {cluster: backend}
+  - name: tracing
+    domains: ["tracing.example.com"]
+    routes:
+    - match: {prefix: "/decorated"}
+      decorator: {operation: compat-op}
+      route: {cluster: backend}
+    - match: {prefix: "/quiet"}
+      decorator: {operation: quiet-op, propagate: false}
+      route: {cluster: backend}
+    - match: {prefix: "/unsampled"}
+      tracing: {random_sampling: {numerator: 0}}
+      route: {cluster: backend}
+    - match: {prefix: "/named"}
+      decorator: {operation: compat-op}
+      tracing: {operation: "%REQ(:path)%"}
+      route: {cluster: backend}
+    - match: {prefix: "/direct"}
+      decorator: {operation: direct-op}
+      direct_response: {status: 200}
+    - match: {prefix: "/rerouted", headers: [{name: x-recorder, present_match: true}]}
+      decorator: {operation: rerouted-op}
+      tracing: {overall_sampling: {numerator: 0}}
+      route: {cluster: backend}
+    - match: {prefix: "/rerouted"}
+      decorator: {operation: first-op}
+      route: {cluster: backend}
+    - match: {prefix: "/"}
       route: {cluster: backend}
   - name: attempts
     domains: ["attempts.example.com"]
@@ -2680,7 +2712,8 @@ fn read_response(
             _ => {},
           }
           let shown = match name.as_str() {
-            "date" | "x-envoy-upstream-service-time" | "x-request-id" => "*".to_string(),
+            "date" | "x-envoy-upstream-service-time" => "*".to_string(),
+            "x-request-id" => masked_request_id(&value),
             // A cookie a hash policy generates hashes the connection's addresses.
             "set-cookie" => generated_cookie(&value),
             _ => value,
@@ -2823,6 +2856,15 @@ fn generated_cookie(value: &str) -> String {
   }
 }
 
+/// A request ID, which differs from run to run, with only the trace reason a UUID carries: `*` and
+/// its 15th character.
+pub fn masked_request_id(id: &str) -> String {
+  match id.as_bytes().get(14) {
+    Some(reason) if id.len() == 36 => format!("*{}", *reason as char),
+    _ => "*".to_string(),
+  }
+}
+
 pub fn normalize_request(raw: &[u8]) -> String {
   let text = String::from_utf8_lossy(raw);
   // A retry's timeout is what is left of the route timeout, which depends on timing.
@@ -2837,7 +2879,12 @@ pub fn normalize_request(raw: &[u8]) -> String {
     .map(|line| {
       let lower = line.to_ascii_lowercase();
       if lower.starts_with("x-request-id:") {
-        format!("{}: *", &line[.. "x-request-id".len()])
+        let value = line["x-request-id:".len() ..].trim();
+        format!(
+          "{}: {}",
+          &line[.. "x-request-id".len()],
+          masked_request_id(value)
+        )
       } else if lower.starts_with("sec-websocket-key:") && !line.ends_with(CLIENT_WEBSOCKET_KEY) {
         // A key Envoy generated.
         format!("{}: *", &line[.. "sec-websocket-key".len()])
