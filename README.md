@@ -73,7 +73,8 @@ does not act on yet are named in a warning when the configuration loads.
 
 HTTP filters implement HCM v2's filter API (`hcm/src/filter.rs`): the hooks of Envoy's HTTP filters,
 called with the callbacks a filter uses on its stream. `hcm/src/filters` maps the type URL of a
-filter's `typed_config` to its implementation. The router is HCM v2 itself.
+filter's `typed_config` to its implementation. The router is HCM v2 itself. Of Envoy's own
+filters, the buffer filter (`envoy.filters.http.buffer`) is ported.
 
 ### Dynamic modules
 

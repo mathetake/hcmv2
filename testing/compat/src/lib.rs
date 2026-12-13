@@ -1361,6 +1361,25 @@ const ROUTE_CONFIG: &str = r#"route_config:
       match: {prefix: "/"}
       metadata: {filter_metadata: {route: {k: plain}}}
       route: {cluster: backend}
+  - name: buffers
+    domains: ["buffers.example.com"]
+    typed_per_filter_config:
+      buffer: {"@type": type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {}}
+    routes:
+    - match: {prefix: "/b/route-limit"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        buffer:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.BufferPerRoute
+          buffer: {max_request_bytes: 4}
+    - match: {prefix: "/b/off"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        buffer:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.BufferPerRoute
+          disabled: true
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: mirrors
     domains: ["mirrors.example.com", "mirrors.example.com:8080"]
     request_mirror_policies: [{cluster: backend}]
@@ -2230,6 +2249,11 @@ http_filters:
     filter_config:
       "@type": type.googleapis.com/google.protobuf.StringValue
       value: {trace:?}
+- name: buffer
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer
+    max_request_bytes: 8
 - name: envoy.filters.http.router
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

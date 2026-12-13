@@ -1,6 +1,9 @@
 //! The HTTP filters HCM v2 can run, by the type URL of their `typed_config`.
 
+pub mod buffer;
 pub mod dynamic_modules;
+#[cfg(test)]
+mod testing;
 
 use crate::config::HttpFilter;
 use crate::filter::HttpFilterFactory;
@@ -10,13 +13,19 @@ use crate::router::RouteConfig;
 type NewFactory = fn(&[u8]) -> Result<Box<dyn HttpFilterFactory>, String>;
 type NewRouteConfig = fn(&[u8]) -> Result<RouteConfig, String>;
 
-const FILTERS: &[(&str, NewFactory)] = &[(dynamic_modules::TYPE_URL, dynamic_modules::new_factory)];
+const FILTERS: &[(&str, NewFactory)] = &[
+  (dynamic_modules::TYPE_URL, dynamic_modules::new_factory),
+  (buffer::TYPE_URL, buffer::new_factory),
+];
 
 /// The filters' route configurations, by the type URL of their `typed_per_filter_config`.
-const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[(
-  dynamic_modules::ROUTE_TYPE_URL,
-  dynamic_modules::new_route_config,
-)];
+const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
+  (
+    dynamic_modules::ROUTE_TYPE_URL,
+    dynamic_modules::new_route_config,
+  ),
+  (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
+];
 
 /// Creates the factory of a configured filter, or `None` for an optional filter of an unknown
 /// type, which Envoy skips too. Must be called on the main thread.

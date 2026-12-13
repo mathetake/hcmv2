@@ -1985,6 +1985,60 @@ fn async_cases() -> Vec<Case> {
   ]
 }
 
+fn buffer_cases() -> Vec<Case> {
+  let post = |path: &str, extra: &str, body: &str| {
+    Step::new(
+      format!("POST {path} HTTP/1.1\r\nHost: buffers.example.com\r\n{extra}\r\n{body}").as_bytes(),
+    )
+  };
+  vec![
+    (
+      "buffer_headers_only",
+      vec![req("/echo", "Host: buffers.example.com\r\n")],
+    ),
+    (
+      "buffer_a_whole_body",
+      vec![post("/echo", "content-length: 5\r\n", "hello")],
+    ),
+    (
+      "buffer_a_chunked_body_gets_a_length",
+      vec![post(
+        "/echo",
+        "transfer-encoding: chunked\r\n",
+        "3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n",
+      )],
+    ),
+    (
+      "buffer_a_body_with_trailers",
+      vec![post(
+        "/echo",
+        "transfer-encoding: chunked\r\n",
+        "3\r\nhel\r\n0\r\nx-t: 1\r\n\r\n",
+      )],
+    ),
+    (
+      "buffer_over_the_limit",
+      vec![post("/echo", "content-length: 9\r\n", "123456789")],
+    ),
+    (
+      "buffer_chunked_over_the_limit",
+      vec![post(
+        "/echo",
+        "transfer-encoding: chunked\r\n",
+        "5\r\n12345\r\n5\r\n67890\r\n0\r\n\r\n",
+      )],
+    ),
+    (
+      "buffer_route_limit",
+      vec![post("/b/route-limit", "content-length: 5\r\n", "hello")],
+    ),
+    (
+      "buffer_disabled_on_the_route",
+      vec![post("/b/off", "content-length: 9\r\n", "123456789")],
+    ),
+  ]
+}
+
 fn callout_cases() -> Vec<Case> {
   let callout = |spec: &str| req("/", &format!("Host: example.com\r\nx-callout: {spec}\r\n"));
   vec![
@@ -2925,6 +2979,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(cookie_cases());
   cases.extend(async_cases());
   cases.extend(callout_cases());
+  cases.extend(buffer_cases());
   cases.extend(stream_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());
