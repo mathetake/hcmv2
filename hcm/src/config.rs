@@ -408,7 +408,7 @@ impl Config {
       access_log: hcm.access_log.clone(),
       upstream_log: router.upstream_log.clone(),
       upgrade_upstream_logs,
-      http1: http1_settings(&hcm),
+      http1: http1_settings(&hcm)?,
       http2: http2_settings(&hcm),
       codec_type,
       proxy_100_continue: hcm.proxy_100_continue,
@@ -840,18 +840,24 @@ fn http2_settings(hcm: &HttpConnectionManager) -> crate::codec::http2::Http2Sett
   s
 }
 
-fn http1_settings(hcm: &HttpConnectionManager) -> Http1Settings {
+fn http1_settings(hcm: &HttpConnectionManager) -> Result<Http1Settings, String> {
   let stream_error = hcm
     .stream_error_on_invalid_http_message
     .as_ref()
     .is_some_and(|v| v.value);
   let Some(o) = &hcm.http_protocol_options else {
-    return Http1Settings {
+    return Ok(Http1Settings {
       stream_error_on_invalid_http_message: stream_error,
       ..Http1Settings::default()
-    };
+    });
   };
-  Http1Settings {
+  let ignore_upgrades = o
+    .ignore_http_11_upgrade
+    .iter()
+    .map(crate::router::matcher::StringMatcher::new)
+    .collect::<Result<_, _>>()
+    .map_err(|e| format!("http_protocol_options.ignore_http_11_upgrade: {e}"))?;
+  Ok(Http1Settings {
     stream_error_on_invalid_http_message: o
       .override_stream_error_on_invalid_http_message
       .as_ref()
@@ -868,7 +874,8 @@ fn http1_settings(hcm: &HttpConnectionManager) -> Http1Settings {
         .and_then(|f| f.header_format.as_ref()),
       Some(http1::header_key_format::HeaderFormat::ProperCaseWords(_))
     ),
-  }
+    ignore_upgrades,
+  })
 }
 
 fn forward_client_cert(details: i32) -> ForwardClientCert {
@@ -939,9 +946,6 @@ fn unsupported_http1_fields(hcm: &HttpConnectionManager) -> Vec<&'static str> {
   #[allow(deprecated)]
   if o.use_balsa_parser.as_ref().is_some_and(|v| !v.value) {
     fields.push("http_protocol_options.use_balsa_parser");
-  }
-  if !o.ignore_http_11_upgrade.is_empty() {
-    fields.push("http_protocol_options.ignore_http_11_upgrade");
   }
   fields
 }
@@ -1681,6 +1685,8 @@ mod tests {
   #[test]
   fn http_protocol_options() {
     use envoy_types::pb::envoy::config::core::v3::{Http1ProtocolOptions, TypedExtensionConfig};
+    use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+    use envoy_types::pb::envoy::r#type::matcher::v3::StringMatcher as StringMatcherProto;
     use envoy_types::pb::google::protobuf::BoolValue;
     use http1::header_key_format::ProperCaseWords;
     use http1::HeaderKeyFormat;
@@ -1712,6 +1718,7 @@ mod tests {
         allow_custom_methods: true,
         proper_case_header_keys: true,
         stream_error_on_invalid_http_message: false,
+        ignore_upgrades: Vec::new(),
       }
     );
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
@@ -1754,7 +1761,6 @@ mod tests {
         TypedExtensionConfig::default(),
       ));
       o.override_stream_error_on_invalid_http_message = Some(BoolValue::default());
-      o.ignore_http_11_upgrade = vec![Default::default()];
       #[allow(deprecated)]
       {
         o.use_balsa_parser = Some(BoolValue::default());
@@ -1767,8 +1773,23 @@ mod tests {
       [
         "http_protocol_options.header_key_format.stateful_formatter",
         "http_protocol_options.use_balsa_parser",
-        "http_protocol_options.ignore_http_11_upgrade"
       ]
+    );
+
+    hcm.http_protocol_options = Some(with(|o: &mut Http1ProtocolOptions| {
+      o.ignore_http_11_upgrade = vec![with(|m: &mut StringMatcherProto| {
+        m.match_pattern = Some(MatchPattern::Prefix("tls/".to_string()));
+      })];
+    }));
+    let c = parse(&hcm).unwrap();
+    assert!(c.http1.ignore_upgrades[0].matches(b"tls/1.2"));
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    hcm.http_protocol_options = Some(with(|o: &mut Http1ProtocolOptions| {
+      o.ignore_http_11_upgrade = vec![StringMatcherProto::default()];
+    }));
+    assert_eq!(
+      parse(&hcm).err().unwrap(),
+      "http_protocol_options.ignore_http_11_upgrade: string matcher has no pattern"
     );
   }
 

@@ -2,6 +2,7 @@
 //! codec and router handle them.
 
 use crate::headers::HeaderMap;
+use crate::router::matcher::StringMatcher;
 use base64::Engine;
 
 /// An entry of `upgrade_configs` in the `HttpConnectionManager`.
@@ -47,6 +48,30 @@ pub fn strip_h2c(h: &mut HeaderMap) {
   h.remove(b"upgrade");
   remove_connection_tokens(h, &[b"upgrade", b"http2-settings"]);
   h.remove(b"http2-settings");
+}
+
+/// `ignore_http_11_upgrade`, `Utility::removeUpgrade`: the codec drops the upgrade protocols a
+/// matcher matches, and the `connection` header's `upgrade` with the last of them, so that what is
+/// left of the request may be an ordinary one.
+pub fn ignore(h: &mut HeaderMap, matchers: &[StringMatcher]) {
+  if matchers.is_empty() || !is_upgrade(h) {
+    return;
+  }
+  let Some(value) = h.get(b"upgrade") else {
+    return;
+  };
+  let kept: Vec<&[u8]> = value
+    .split(|b| *b == b',')
+    .map(<[u8]>::trim_ascii)
+    .filter(|t| !t.is_empty() && !matchers.iter().any(|m| m.matches(t)))
+    .collect();
+  let kept = kept.join(&b","[..]);
+  if kept.is_empty() {
+    h.remove(b"upgrade");
+    remove_connection_tokens(h, &[b"upgrade"]);
+  } else {
+    h.set_in_place(b"upgrade", &kept);
+  }
 }
 
 /// `Utility::removeConnectionUpgrade`.
@@ -98,6 +123,8 @@ pub fn compute_accept(key: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+  use envoy_types::pb::envoy::r#type::matcher::v3::StringMatcher as StringMatcherProto;
 
   fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut h = HeaderMap::new();
@@ -145,6 +172,62 @@ mod tests {
     assert!(!ws("websocket, foo"));
     assert!(!ws("h2c"));
     assert!(!is_websocket(&headers(&[("upgrade", "websocket")])));
+  }
+
+  fn matchers(patterns: &[MatchPattern]) -> Vec<StringMatcher> {
+    patterns
+      .iter()
+      .map(|p| {
+        StringMatcher::new(&crate::with(|m: &mut StringMatcherProto| {
+          m.match_pattern = Some(p.clone());
+          m.ignore_case = true;
+        }))
+        .unwrap()
+      })
+      .collect()
+  }
+
+  #[test]
+  fn ignored_upgrades_are_dropped_with_the_connection_upgrade_after_the_last() {
+    let ignored = matchers(&[
+      MatchPattern::Exact("websocket".to_string()),
+      MatchPattern::Prefix("tls/".to_string()),
+    ]);
+    let mut h = headers(&[
+      ("connection", "keep-alive, Upgrade"),
+      ("upgrade", "WebSocket"),
+      ("x-a", "1"),
+    ]);
+    ignore(&mut h, &ignored);
+    assert_eq!(render(&h), vec!["connection=keep-alive", "x-a=1"]);
+
+    let mut h = headers(&[
+      ("connection", "upgrade"),
+      ("upgrade", " TLS/1.2 , custom,, websocket "),
+    ]);
+    ignore(&mut h, &ignored);
+    assert_eq!(render(&h), vec!["connection=upgrade", "upgrade=custom"]);
+
+    let mut h = headers(&[("connection", "Upgrade"), ("upgrade", "websocket")]);
+    ignore(&mut h, &ignored);
+    assert!(h.is_empty());
+  }
+
+  #[test]
+  fn upgrades_are_kept_without_matchers_or_an_upgrade_request() {
+    let untouched = headers(&[("connection", "upgrade"), ("upgrade", "websocket")]);
+    let mut h = untouched.clone();
+    ignore(&mut h, &[]);
+    assert_eq!(h, untouched);
+    let ignored = matchers(&[MatchPattern::Exact("websocket".to_string())]);
+    let untouched = headers(&[("connection", "keep-alive"), ("upgrade", "websocket")]);
+    let mut h = untouched.clone();
+    ignore(&mut h, &ignored);
+    assert_eq!(h, untouched);
+    let untouched = headers(&[("connection", "upgrade"), ("upgrade", "custom")]);
+    let mut h = untouched.clone();
+    ignore(&mut h, &ignored);
+    assert_eq!(h, untouched);
   }
 
   #[test]

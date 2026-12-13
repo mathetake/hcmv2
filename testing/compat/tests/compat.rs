@@ -3984,6 +3984,45 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     ),
     (
       Additions {
+        hcm: "http_protocol_options:\n  ignore_http_11_upgrade:\n  - {exact: websocket, \
+              ignore_case: true}\n  - {prefix: tls/}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "ignored_upgrade_is_an_ordinary_request",
+          vec![req(
+            "/",
+            "Host: example.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: \
+             WebSocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: \
+             13\r\n",
+          )],
+        ),
+        (
+          "partly_ignored_upgrade_goes_on_with_the_rest",
+          vec![req(
+            "/",
+            "Host: example.com\r\nConnection: Upgrade\r\nUpgrade: tls/1.2, custom\r\n",
+          )],
+        ),
+        (
+          "unmatched_upgrade_is_not_ignored",
+          vec![req(
+            "/",
+            "Host: example.com\r\nConnection: Upgrade\r\nUpgrade: TLS/1.2\r\n",
+          )],
+        ),
+        (
+          "ignored_upgrade_with_a_body_is_an_ordinary_post",
+          vec![Step::new(
+            b"POST /echo HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: \
+              websocket\r\nContent-Length: 2\r\n\r\nhi",
+          )],
+        ),
+      ],
+    ),
+    (
+      Additions {
         hcm: "stream_error_on_invalid_http_message: true\ndrain_timeout_jitter: {value: \
               10}\nstream_flush_timeout: 1s",
         ..Additions::default()

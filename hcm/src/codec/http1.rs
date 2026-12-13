@@ -13,6 +13,7 @@ use super::{
   UnderscoreAction,
 };
 use crate::headers::HeaderMap;
+use crate::router::matcher::StringMatcher;
 use crate::upgrade;
 use std::collections::VecDeque;
 
@@ -38,6 +39,8 @@ pub struct Http1Settings {
   pub proper_case_header_keys: bool,
   /// `stream_error_on_invalid_http_message`: a `400` local reply leaves the connection open.
   pub stream_error_on_invalid_http_message: bool,
+  /// `ignore_http_11_upgrade`: the upgrade protocols that are dropped from requests.
+  pub ignore_upgrades: Vec<StringMatcher>,
 }
 
 impl Default for Http1Settings {
@@ -51,6 +54,7 @@ impl Default for Http1Settings {
       allow_custom_methods: false,
       proper_case_header_keys: false,
       stream_error_on_invalid_http_message: false,
+      ignore_upgrades: Vec::new(),
     }
   }
 }
@@ -468,6 +472,7 @@ impl Http1Server {
       headers.add_request_header(if k == b"host" { b":authority" } else { k }, v);
     }
     upgrade::strip_h2c(&mut headers);
+    upgrade::ignore(&mut headers, &self.settings.ignore_upgrades);
     let upgrade = upgrade::is_upgrade(&headers) || is_connect;
     if !upgrade && headers.contains(b"connection") && !sanitize_connection_header(&mut headers) {
       return Err(CodecError::BadRequest("http1.connection_header_rejected"));
@@ -2321,6 +2326,57 @@ mod tests {
       assert!(
         matches!(&events[1], ServerEvent::Data { data, end_stream: false, .. } if data == b"abcdef")
       );
+    }
+
+    #[test]
+    fn ignored_upgrades_are_ordinary_requests() {
+      use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+      use envoy_types::pb::envoy::r#type::matcher::v3::StringMatcher as Proto;
+      let settings = Http1Settings {
+        ignore_upgrades: vec![StringMatcher::new(&crate::with(|m: &mut Proto| {
+          m.match_pattern = Some(MatchPattern::Exact("websocket".to_string()));
+          m.ignore_case = true;
+        }))
+        .unwrap()],
+        ..Http1Settings::default()
+      };
+      let (s, events) = with(
+        &settings,
+        b"GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: \
+          WebSocket\r\nSec-WebSocket-Key: k\r\n\r\nGET",
+      );
+      let ServerEvent::Headers {
+        headers,
+        end_stream: true,
+        ..
+      } = &events[0]
+      else {
+        panic!("{events:?}");
+      };
+      assert_eq!(
+        keys(headers),
+        [
+          ":authority=h",
+          ":path=/",
+          ":method=GET",
+          "connection=keep-alive",
+          "sec-websocket-key=k"
+        ]
+      );
+      assert!(s.keep_alive());
+      let (_, events) = with(
+        &settings,
+        b"GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: custom\r\n\r\n",
+      );
+      let ServerEvent::Headers {
+        headers,
+        end_stream: false,
+        ..
+      } = &events[0]
+      else {
+        panic!("{events:?}");
+      };
+      assert_eq!(headers.get(b"upgrade"), Some(&b"custom"[..]));
     }
 
     #[test]

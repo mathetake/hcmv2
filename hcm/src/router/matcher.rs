@@ -88,6 +88,21 @@ impl StringMatcher {
   }
 }
 
+impl PartialEq for StringMatcher {
+  fn eq(&self, other: &Self) -> bool {
+    match (self, other) {
+      (Self::Exact(a, x), Self::Exact(b, y))
+      | (Self::Prefix(a, x), Self::Prefix(b, y))
+      | (Self::Suffix(a, x), Self::Suffix(b, y))
+      | (Self::Contains(a, x), Self::Contains(b, y)) => a == b && x == y,
+      (Self::Regex(a), Self::Regex(b)) => a.as_str() == b.as_str(),
+      _ => false,
+    }
+  }
+}
+
+impl Eq for StringMatcher {}
+
 #[derive(Debug, Clone)]
 enum HeaderMatch {
   Present(bool),
