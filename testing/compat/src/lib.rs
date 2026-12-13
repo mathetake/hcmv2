@@ -2066,7 +2066,7 @@ const ACCESS_LOG_FORMAT: &str =
    %DYNAMIC_METADATA(envoy.lb)% fs=%FILTER_STATE(recorder.fs:PLAIN)% \
    %FILTER_STATE(recorder.fs):4% %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% \
    %FILTER_STATE(recorder.obj)% cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% \
-   ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%\n";
+   ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% %TRACE_ID% %SPAN_ID%\n";
 
 /// The router's upstream log, of each try.
 const UPSTREAM_LOG_FORMAT: &str =

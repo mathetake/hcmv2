@@ -485,8 +485,6 @@ const UNSUPPORTED: &[&str] = &[
   "PER_REQUEST_STATE",
   "GRPC_STATUS",
   "GRPC_STATUS_NUMBER",
-  "TRACE_ID",
-  "SPAN_ID",
   "QUERY_PARAMS",
   "COALESCE",
   "DOWNSTREAM_HANDSHAKE_DURATION",
@@ -782,6 +780,8 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
     "ACCESS_LOG_TYPE" => only(Piece::AccessLogType),
     // The HCM never sets the stream's connection termination details.
     "CONNECTION_TERMINATION_DETAILS" => only(Piece::Nothing),
+    // The active span is the null tracer's, whose IDs are empty.
+    "TRACE_ID" | "SPAN_ID" => only(Piece::Nothing),
     "ENVIRONMENT" => {
       verify(ParamsRequiredLength, command, arg, len)?;
       let value = std::env::var_os(arg).map_or(b"-".to_vec(), |v| {
@@ -1534,10 +1534,10 @@ pub(crate) mod tests {
         "%BYTES_RECEIVED% %BYTES_SENT% %DURATION% %REQUEST_DURATION% %REQUEST_TX_DURATION% \
          %RESPONSE_DURATION% %RESPONSE_TX_DURATION% %RESPONSE_FLAGS% %RESPONSE_FLAGS_LONG% \
          %UPSTREAM_TRANSPORT_FAILURE_REASON% %CONNECTION_TERMINATION_DETAILS% %UPSTREAM_HOST% \
-         %ACCESS_LOG_TYPE%",
+         %ACCESS_LOG_TYPE% %TRACE_ID% %SPAN_ID%",
         none
       ),
-      "0 0 0 - - - - - - - - - NotSet"
+      "0 0 0 - - - - - - - - - NotSet - -"
     );
     flags.set(ResponseFlag::UpstreamRetryLimitExceeded);
     flags.set(ResponseFlag::UpstreamConnectionFailure);
