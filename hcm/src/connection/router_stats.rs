@@ -67,6 +67,10 @@ pub enum ClusterStat {
   InternalRedirectSucceeded,
   InternalRedirectFailed,
   RetryOrShadowAbandoned,
+  FlowControlPausedReading,
+  FlowControlResumedReading,
+  FlowControlBackedUp,
+  FlowControlDrained,
 }
 
 /// The counters of `VirtualClusterStats` and `RouteStats`.

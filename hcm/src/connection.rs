@@ -53,6 +53,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 mod callout;
+mod flow;
 mod router_stats;
 mod shadow;
 
@@ -248,6 +249,11 @@ pub enum Action {
   HostUnhealthy(UpstreamId),
   /// Charge the router's stats that Envoy keeps.
   RouterStat(RouterStat),
+  /// Stop reading from the ready upstream connection, or undo a stop. Releasing or closing the
+  /// connection undoes them all.
+  UpstreamReadDisable { id: UpstreamId, disable: bool },
+  /// Stop reading from the downstream connection, or undo a stop.
+  DownstreamReadDisable(bool),
 }
 
 /// The results the router reports to outlier detection, `Upstream::Outlier::Result`.
@@ -528,6 +534,10 @@ pub struct Connection {
   recreating: bool,
   /// The stats count the connection as destroyed.
   destroyed: bool,
+  /// The downstream connection's write buffer is over its high watermark.
+  downstream_above: bool,
+  /// The flow control of the tries' upstream connections.
+  flows: Vec<flow::Flow>,
 }
 
 /// `setFromForRecreateStream`: the start, the downstream timings and the bytes received.
@@ -612,6 +622,8 @@ impl Connection {
       counted_upgrade: false,
       recreating: false,
       destroyed: false,
+      downstream_above: false,
+      flows: Vec::new(),
     }
   }
 
@@ -663,6 +675,12 @@ impl Connection {
   }
 
   /// The connection's buffer limit, which each stream's filters start with; 0 for none.
+  /// The multiplexed connection this one is a stream of is over its write buffer's high
+  /// watermark as the stream opens.
+  pub fn set_downstream_above(&mut self, above: bool) {
+    self.downstream_above = above;
+  }
+
   pub fn set_buffer_limit(&mut self, limit: u32) {
     self.buffer_limit = limit;
   }
@@ -862,6 +880,7 @@ impl Connection {
       self.on_callout_ready(id);
     } else if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       self.begin_try(id);
+      self.flow_begin(id);
       self.outlier(id, OutlierResult::ConnectSuccess, 0);
       self.charge_route(RouteStat::Total);
       if let Upstream::Connecting {
@@ -1084,6 +1103,7 @@ impl Connection {
 
   /// The upstream connection `id` closed.
   pub fn on_upstream_close(&mut self, id: UpstreamId) -> Vec<Action> {
+    self.flow_end(id);
     if self.is_shadow(id) {
       self.on_shadow_gone(id, true);
     } else if self.is_callout(id) {
@@ -1160,6 +1180,11 @@ impl Connection {
         }
       }
       let try_id = self.stream.as_ref().and_then(|s| s.upstream_try);
+      if let (ClientEvent::Headers { .. } | ClientEvent::Informational(_), Some(id)) =
+        (&event, try_id)
+      {
+        self.flow_started(id);
+      }
       match (&event, try_id) {
         // The upstream codec's local reply for a failed handshake says nothing of the host.
         (ClientEvent::Headers { .. }, _) if handshake_failed => {},
@@ -1534,6 +1559,7 @@ impl Connection {
 
   fn take_actions(&mut self) -> Vec<Action> {
     self.start_callouts();
+    self.end_flows();
     std::mem::take(&mut self.actions)
   }
 
@@ -4915,6 +4941,10 @@ mod tests {
         Action::Downstream(b) => format!("DOWN:{}", String::from_utf8_lossy(b)),
         Action::Close { delayed: false } => "CLOSE".to_string(),
         Action::Close { delayed: true } => "CLOSE_DELAYED".to_string(),
+        Action::UpstreamReadDisable { id, disable: true } => format!("UPDISABLE{id}"),
+        Action::UpstreamReadDisable { id, disable: false } => format!("UPENABLE{id}"),
+        Action::DownstreamReadDisable(true) => "DISABLE".to_string(),
+        Action::DownstreamReadDisable(false) => "ENABLE".to_string(),
         Action::SetTimer { .. }
         | Action::CancelTimer(_)
         | Action::Outlier { .. }
@@ -12742,6 +12772,95 @@ mod tests {
       (status, headers, data, recv.is_end_stream())
     }
 
+    /// The read disables of upstream connections that the actions carry out.
+    fn upstream_reads(actions: &[Action]) -> Vec<String> {
+      text(actions)
+        .into_iter()
+        .filter(|t| t.starts_with("UPDISABLE") || t.starts_with("UPENABLE"))
+        .collect()
+    }
+
+    const PARTIAL: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nok";
+
+    #[test]
+    fn a_backed_up_connection_pauses_its_streams_and_the_streams_that_open_meanwhile() {
+      let mut c = manager();
+      c.start();
+      let mut client = TestClient::new();
+      let (_f1, _) = client.request(get("/1"), true);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      deliver(c.on_upstream_data(S1, PARTIAL, false), &mut client);
+      let a = deliver(c.on_downstream_watermark(true), &mut client);
+      assert_eq!(upstream_reads(&a), [format!("UPDISABLE{S1}")]);
+      let (_f2, _) = client.request(get("/2"), true);
+      assert_eq!(
+        text(&exchange(&mut c, &mut client)),
+        [format!("CONNECT{S2}:backend")]
+      );
+      assert_eq!(
+        upstream_reads(&c.on_upstream_ready(S2)),
+        Vec::<String>::new()
+      );
+      let a = deliver(c.on_upstream_data(S2, PARTIAL, false), &mut client);
+      assert_eq!(upstream_reads(&a), [format!("UPDISABLE{S2}")]);
+      let a = deliver(c.on_downstream_watermark(false), &mut client);
+      assert_eq!(
+        upstream_reads(&a),
+        [format!("UPENABLE{S1}"), format!("UPENABLE{S2}")]
+      );
+    }
+
+    #[test]
+    fn a_backed_up_upstream_holds_the_window_of_its_stream_only() {
+      let settings = Settings {
+        http2: crate::codec::http2::Http2Settings {
+          initial_stream_window_size: 65_535,
+          initial_connection_window_size: 1 << 20,
+          ..Default::default()
+        },
+        ..http2_settings()
+      };
+      let (mut c, _) = manager_with(vec![Behavior::Pass], route_to("backend"), settings);
+      c.start();
+      let mut client = TestClient::new();
+      let post = || {
+        http::Request::builder()
+          .method("POST")
+          .uri("http://h/")
+          .body(())
+          .unwrap()
+      };
+      let (_f1, mut send1) = client.request(post(), false);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      let (_f2, mut send2) = client.request(post(), false);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S2);
+      let a = deliver(c.on_upstream_watermark(S1, true), &mut client);
+      assert!(
+        !a.iter()
+          .any(|a| matches!(a, Action::DownstreamReadDisable(_))),
+        "the codec's to do"
+      );
+      for send in [&mut send1, &mut send2] {
+        send
+          .send_data(Bytes::from(vec![b'a'; 40000]), false)
+          .unwrap();
+      }
+      let a = exchange(&mut c, &mut client);
+      assert!(text(&a).iter().any(|t| t.starts_with(&format!("UP{S1}:"))));
+      assert!(text(&a).iter().any(|t| t.starts_with(&format!("UP{S2}:"))));
+      for send in [&mut send1, &mut send2] {
+        send.reserve_capacity(65535);
+      }
+      assert_eq!(send1.capacity(), 65535 - 40000);
+      assert_eq!(send2.capacity(), 65535);
+      deliver(c.on_upstream_watermark(S1, false), &mut client);
+      send1.reserve_capacity(65535);
+      assert_eq!(send1.capacity(), 65535);
+    }
+
     #[test]
     fn a_request_round_trips_over_http2() {
       let mut c = manager();
@@ -13205,6 +13324,220 @@ mod tests {
       let a = c.on_timer(tokens[1]);
       deliver(a, &mut client);
       assert_eq!(response(&mut second).0, 408);
+    }
+  }
+
+  mod flow_control {
+    use super::*;
+
+    /// The read disables the actions carry out, and the flow control stats they charge.
+    fn flow(actions: &[Action]) -> Vec<String> {
+      actions
+        .iter()
+        .filter_map(|a| match a {
+          Action::UpstreamReadDisable { id, disable: true } => Some(format!("UPDISABLE{id}")),
+          Action::UpstreamReadDisable { id, disable: false } => Some(format!("UPENABLE{id}")),
+          Action::DownstreamReadDisable(true) => Some("DISABLE".to_string()),
+          Action::DownstreamReadDisable(false) => Some("ENABLE".to_string()),
+          Action::RouterStat(RouterStat::Cluster { cluster, stat })
+            if matches!(
+              stat,
+              ClusterStat::FlowControlPausedReading
+                | ClusterStat::FlowControlResumedReading
+                | ClusterStat::FlowControlBackedUp
+                | ClusterStat::FlowControlDrained
+            ) =>
+          {
+            Some(format!("{cluster}:{stat:?}"))
+          },
+          _ => None,
+        })
+        .collect()
+    }
+
+    const NONE: [&str; 0] = [];
+    const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nok";
+    const POST: &[u8] = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 10\r\n\r\nhello";
+
+    fn ready(request: &[u8]) -> Connection {
+      let (mut c, _) = connection(Behavior::Pass);
+      send(&mut c, request, 1);
+      c
+    }
+
+    #[test]
+    fn a_backed_up_downstream_pauses_the_try_once_its_response_begins() {
+      let mut c = ready(GET);
+      assert_eq!(flow(&c.on_downstream_watermark(true)), NONE);
+      assert_eq!(
+        flow(&c.on_upstream_data(1, HEAD, false)),
+        ["backend:FlowControlPausedReading", "UPDISABLE1"]
+      );
+      assert_eq!(
+        flow(&c.on_downstream_watermark(false)),
+        ["backend:FlowControlResumedReading", "UPENABLE1"]
+      );
+      let a = c.on_upstream_data(1, b"!!", false);
+      assert_eq!(flow(&a), NONE);
+      assert!(text(&a).contains(&"RELEASE1".to_string()), "{:?}", text(&a));
+    }
+
+    #[test]
+    fn a_started_response_pauses_at_once_and_repeated_watermarks_are_ignored() {
+      let mut c = ready(GET);
+      c.on_upstream_data(1, HEAD, false);
+      assert_eq!(
+        flow(&c.on_downstream_watermark(true)),
+        ["backend:FlowControlPausedReading", "UPDISABLE1"]
+      );
+      assert_eq!(flow(&c.on_downstream_watermark(true)), NONE);
+      assert_eq!(
+        flow(&c.on_downstream_watermark(false)),
+        ["backend:FlowControlResumedReading", "UPENABLE1"]
+      );
+      assert_eq!(flow(&c.on_downstream_watermark(false)), NONE);
+    }
+
+    #[test]
+    fn a_downstream_that_drains_before_the_response_begins_cancels_the_pause() {
+      let mut c = ready(GET);
+      c.on_downstream_watermark(true);
+      assert_eq!(flow(&c.on_downstream_watermark(false)), NONE);
+      assert_eq!(flow(&c.on_upstream_data(1, HEAD, false)), NONE);
+    }
+
+    #[test]
+    fn an_informational_response_begins_the_response_for_the_pause() {
+      let mut c = ready(GET);
+      c.on_downstream_watermark(true);
+      assert_eq!(
+        flow(&c.on_upstream_data(1, b"HTTP/1.1 100 Continue\r\n\r\n", false)),
+        ["backend:FlowControlPausedReading", "UPDISABLE1"]
+      );
+      assert_eq!(flow(&c.on_upstream_data(1, HEAD, false)), NONE);
+    }
+
+    #[test]
+    fn a_try_that_begins_while_the_downstream_is_backed_up_waits_for_its_response() {
+      let (mut c, _) = connection(Behavior::Pass);
+      assert_eq!(flow(&c.on_downstream_watermark(true)), NONE);
+      assert_eq!(flow(&c.on_downstream_data(GET, false)), NONE);
+      assert_eq!(flow(&c.on_upstream_ready(1)), NONE);
+      assert_eq!(
+        flow(&c.on_upstream_data(1, HEAD, false)),
+        ["backend:FlowControlPausedReading", "UPDISABLE1"]
+      );
+    }
+
+    #[test]
+    fn a_complete_response_hears_no_more_and_the_next_stream_starts_backed_up() {
+      let mut c = ready(GET);
+      assert!(text(&c.on_upstream_data(1, OK, false)).contains(&"RELEASE1".to_string()));
+      assert_eq!(flow(&c.on_downstream_watermark(true)), NONE);
+      send(&mut c, GET, 2);
+      assert_eq!(
+        flow(&c.on_upstream_data(2, HEAD, false)),
+        ["backend:FlowControlPausedReading", "UPDISABLE2"]
+      );
+    }
+
+    #[test]
+    fn a_retry_waits_for_its_own_response() {
+      let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+      send(&mut c, GET, 1);
+      c.on_downstream_watermark(true);
+      let a = c.on_upstream_data(1, UNAVAILABLE, false);
+      assert_eq!(flow(&a), ["backend:FlowControlPausedReading", "UPDISABLE1"]);
+      let [Action::SetTimer { token, .. }] = timers(&a)[..] else {
+        panic!("no backoff: {:?}", text(&a));
+      };
+      assert_eq!(text(&c.on_timer(token)), ["CONNECT2:backend"]);
+      assert_eq!(flow(&c.on_upstream_ready(2)), NONE);
+      assert_eq!(
+        flow(&c.on_upstream_data(2, HEAD, false)),
+        ["backend:FlowControlPausedReading", "UPDISABLE2"]
+      );
+      assert_eq!(
+        flow(&c.on_downstream_watermark(false)),
+        ["backend:FlowControlResumedReading", "UPENABLE2"]
+      );
+    }
+
+    #[test]
+    fn a_backed_up_upstream_pauses_the_downstream_until_it_drains() {
+      let mut c = ready(POST);
+      assert_eq!(
+        flow(&c.on_upstream_watermark(1, true)),
+        ["backend:FlowControlBackedUp", "DISABLE"]
+      );
+      assert_eq!(
+        flow(&c.on_upstream_watermark(1, false)),
+        ["backend:FlowControlDrained", "ENABLE"]
+      );
+      assert_eq!(flow(&c.on_upstream_watermark(1, false)), NONE);
+    }
+
+    #[test]
+    fn watermarks_of_unknown_upstreams_are_ignored() {
+      let mut c = ready(POST);
+      assert_eq!(flow(&c.on_upstream_watermark(9, true)), NONE);
+      assert_eq!(flow(&c.on_upstream_watermark(9, false)), NONE);
+    }
+
+    #[test]
+    fn a_backed_up_upstream_that_closes_resumes_the_downstream() {
+      let mut c = ready(POST);
+      c.on_upstream_watermark(1, true);
+      assert_eq!(
+        flow(&c.on_upstream_close(1)),
+        ["ENABLE", "backend:FlowControlDrained"]
+      );
+      assert_eq!(flow(&c.on_upstream_watermark(1, false)), NONE);
+    }
+
+    #[test]
+    fn a_backed_up_upstream_of_a_closing_downstream_counts_the_resume_only() {
+      let mut c = ready(POST);
+      c.on_upstream_watermark(1, true);
+      let a = c.on_upstream_data(1, OK, false);
+      let t = text(&a);
+      assert!(
+        t.contains(&"UPCLOSE1".to_string()) && t.contains(&"CLOSE_DELAYED".to_string()),
+        "{t:?}"
+      );
+      assert_eq!(flow(&a), ["backend:FlowControlDrained"]);
+    }
+
+    #[test]
+    fn a_backed_up_try_that_is_retried_resumes_the_downstream() {
+      let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+      send(&mut c, GET, 1);
+      assert_eq!(
+        flow(&c.on_upstream_watermark(1, true)),
+        ["backend:FlowControlBackedUp", "DISABLE"]
+      );
+      let a = c.on_upstream_data(1, UNAVAILABLE, false);
+      assert_eq!(flow(&a), ["ENABLE", "backend:FlowControlDrained"]);
+      assert!(!c.is_closed());
+    }
+
+    #[test]
+    fn a_closed_downstream_is_not_read_enabled_but_counts_the_resume() {
+      let (mut c, _) =
+        connection_with_settings(Behavior::Pass, route_to("backend"), stats_settings());
+      let stats = stats_of(&mut c, |c| {
+        send(c, POST, 1);
+        assert_eq!(
+          flow(&c.on_upstream_watermark(1, true)),
+          ["backend:FlowControlBackedUp", "DISABLE"]
+        );
+        let mut a = c.on_close_event(false);
+        a.extend(c.on_close());
+        assert!(text(&a).contains(&"UPCLOSE1".to_string()), "{:?}", text(&a));
+        assert_eq!(flow(&a), ["backend:FlowControlDrained"]);
+      });
+      assert_eq!(stats["downstream_flow_control_paused_reading_total"], 1);
+      assert_eq!(stats["downstream_flow_control_resumed_reading_total"], 1);
     }
   }
 

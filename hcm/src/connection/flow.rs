@@ -1,0 +1,182 @@
+//! Flow control between the downstream connection and the upstream connections of the stream's
+//! tries, as the router's `UpstreamRequest` does it: reads from a try's upstream connection stop
+//! while the downstream connection's write buffer is over its high watermark, and reads from the
+//! downstream stop while an upstream connection's write buffer is.
+
+use super::{Action, ClusterStat, Connection, RouterStat, UpstreamId};
+use crate::stats::Stat;
+
+/// The flow control of a try's upstream connection.
+pub(super) struct Flow {
+  id: UpstreamId,
+  cluster: String,
+  /// The try's response began, so that read disables apply at once.
+  started: bool,
+  /// Read disables waiting for the response to begin, `deferred_read_disabling_count_`.
+  deferred: u32,
+  /// The upstream connection's read disables, which its release or close undoes.
+  paused: u32,
+  /// The downstream read disables of the upstream connection's backups,
+  /// `downstream_data_disabled_`.
+  backed_up: u32,
+}
+
+impl Connection {
+  /// The try on `id` is ready, `addDownstreamWatermarkCallbacks`: it hears of the downstream
+  /// connection's backup that is going on.
+  pub(super) fn flow_begin(&mut self, id: UpstreamId) {
+    let Some((_, cluster)) = self.stream.as_ref().and_then(|s| s.forwarded.as_ref()) else {
+      return;
+    };
+    self.flows.push(Flow {
+      id,
+      cluster: cluster.clone(),
+      started: false,
+      deferred: 0,
+      paused: 0,
+      backed_up: 0,
+    });
+    if self.downstream_above && self.flow_live() {
+      self.flow_disable(id, true);
+    }
+  }
+
+  /// The stream hears of the downstream connection's watermarks until its response is complete,
+  /// as Envoy's codec tells only the streams that still encode.
+  fn flow_live(&self) -> bool {
+    self
+      .stream
+      .as_ref()
+      .is_some_and(|s| !s.chain.response_ended())
+  }
+
+  /// The downstream connection's write buffer went over its high watermark, or back under its
+  /// low one: the tries' reads stop or go on, `DownstreamWatermarkManager`.
+  pub fn on_downstream_watermark(&mut self, above: bool) -> Vec<Action> {
+    if std::mem::replace(&mut self.downstream_above, above) != above && self.flow_live() {
+      let ids: Vec<UpstreamId> = self.flows.iter().map(|f| f.id).collect();
+      for id in ids {
+        self.flow_disable(id, above);
+      }
+    }
+    self.take_actions()
+  }
+
+  /// `readDisableOrDefer`: a try whose response has not begun reads on until it does.
+  fn flow_disable(&mut self, id: UpstreamId, disable: bool) {
+    let Some(f) = self.flows.iter_mut().find(|f| f.id == id) else {
+      return;
+    };
+    let stat = if disable {
+      if !f.started {
+        f.deferred += 1;
+        return;
+      }
+      f.paused += 1;
+      ClusterStat::FlowControlPausedReading
+    } else if f.deferred > 0 {
+      f.deferred -= 1;
+      return;
+    } else if f.paused > 0 {
+      f.paused -= 1;
+      ClusterStat::FlowControlResumedReading
+    } else {
+      return;
+    };
+    let cluster = f.cluster.clone();
+    self.flow_stat(cluster, stat);
+    self
+      .actions
+      .push(Action::UpstreamReadDisable { id, disable });
+  }
+
+  /// The response of the try on `id` began, `maybeHandleDeferredReadDisable`: the read disables
+  /// that waited for it apply.
+  pub(super) fn flow_started(&mut self, id: UpstreamId) {
+    let Some(f) = self.flows.iter_mut().find(|f| f.id == id) else {
+      return;
+    };
+    f.started = true;
+    let deferred = std::mem::take(&mut f.deferred);
+    f.paused += deferred;
+    let cluster = f.cluster.clone();
+    for _ in 0 .. deferred {
+      self.flow_stat(cluster.clone(), ClusterStat::FlowControlPausedReading);
+      self
+        .actions
+        .push(Action::UpstreamReadDisable { id, disable: true });
+    }
+  }
+
+  /// The upstream connection `id` went over its write buffer's high watermark, or back under its
+  /// low one: reads from the downstream stop or go on, `disableDataFromDownstreamForFlowControl`
+  /// and `enableDataFromDownstreamForFlowControl`.
+  pub fn on_upstream_watermark(&mut self, id: UpstreamId, above: bool) -> Vec<Action> {
+    if let Some(f) = self.flows.iter_mut().find(|f| f.id == id) {
+      if above {
+        f.backed_up += 1;
+        let cluster = f.cluster.clone();
+        self.flow_stat(cluster, ClusterStat::FlowControlBackedUp);
+        self.downstream_read_disable(true);
+      } else if f.backed_up > 0 {
+        f.backed_up -= 1;
+        let cluster = f.cluster.clone();
+        self.flow_stat(cluster, ClusterStat::FlowControlDrained);
+        self.downstream_read_disable(false);
+      }
+    }
+    self.take_actions()
+  }
+
+  /// `onDecoderFilterAboveWriteBufferHighWatermark` and
+  /// `onDecoderFilterBelowWriteBufferLowWatermark`.
+  fn downstream_read_disable(&mut self, disable: bool) {
+    if !self.closed {
+      self.actions.push(Action::DownstreamReadDisable(disable));
+    }
+    self.shared.settings.stats.inc(
+      if disable {
+        Stat::DownstreamFlowControlPausedReadingTotal
+      } else {
+        Stat::DownstreamFlowControlResumedReadingTotal
+      },
+    );
+  }
+
+  /// The upstream connection `id` is released or closed, `UpstreamRequest::cleanUp`: the
+  /// downstream reads its backups stopped go on.
+  pub(super) fn flow_end(&mut self, id: UpstreamId) {
+    let Some(i) = self.flows.iter().position(|f| f.id == id) else {
+      return;
+    };
+    let f = self.flows.swap_remove(i);
+    for _ in 0 .. f.backed_up {
+      self.downstream_read_disable(false);
+      self.flow_stat(f.cluster.clone(), ClusterStat::FlowControlDrained);
+    }
+  }
+
+  /// Ends the flow control of the upstream connections that the actions release or close.
+  pub(super) fn end_flows(&mut self) {
+    if self.flows.is_empty() {
+      return;
+    }
+    let ended: Vec<UpstreamId> = self
+      .actions
+      .iter()
+      .filter_map(|a| match a {
+        Action::UpstreamRelease(id) | Action::UpstreamClose(id) => Some(*id),
+        _ => None,
+      })
+      .collect();
+    for id in ended {
+      self.flow_end(id);
+    }
+  }
+
+  fn flow_stat(&mut self, cluster: String, stat: ClusterStat) {
+    self
+      .actions
+      .push(Action::RouterStat(RouterStat::Cluster { cluster, stat }));
+  }
+}

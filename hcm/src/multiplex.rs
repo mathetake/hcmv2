@@ -56,6 +56,8 @@ pub struct Http2Connection {
   closing: bool,
   closed: bool,
   destroyed: bool,
+  /// The connection's write buffer is over its high watermark.
+  downstream_above: bool,
 }
 
 impl Http2Connection {
@@ -81,6 +83,7 @@ impl Http2Connection {
       closing: false,
       closed: false,
       destroyed: false,
+      downstream_above: false,
     };
     if let Some(token) = handed_over.duration {
       c.timers.push((Timer::Duration, token));
@@ -165,6 +168,25 @@ impl Http2Connection {
 
   pub fn on_upstream_close(&mut self, id: UpstreamId) -> Vec<Action> {
     self.on_stream(index_of(id), |c| c.on_upstream_close(id))
+  }
+
+  pub fn on_upstream_watermark(&mut self, id: UpstreamId, above: bool) -> Vec<Action> {
+    self.on_stream(index_of(id), |c| c.on_upstream_watermark(id, above))
+  }
+
+  /// `onUnderlyingConnectionAboveWriteBufferHighWatermark` and its low counterpart: every stream
+  /// hears of it, and the streams that open meanwhile hear of it as they open.
+  pub fn on_downstream_watermark(&mut self, above: bool) -> Vec<Action> {
+    self.downstream_above = above;
+    let indexes: Vec<u64> = self.streams.keys().copied().collect();
+    for index in indexes {
+      if let Some(s) = self.streams.get_mut(&index) {
+        let actions = s.connection.on_downstream_watermark(above);
+        self.settle(index, actions);
+      }
+    }
+    self.pump();
+    self.take_actions()
   }
 
   pub fn on_filter_events(&mut self) -> Vec<Action> {
@@ -252,7 +274,7 @@ impl Http2Connection {
     self.closed = true;
     for (_, mut s) in std::mem::take(&mut self.streams) {
       let actions = s.connection.on_close();
-      self.keep(actions);
+      self.keep(None, actions);
     }
     for (_, token) in std::mem::take(&mut self.timers) {
       self.actions.push(Action::CancelTimer(token));
@@ -359,6 +381,7 @@ impl Http2Connection {
       Connection::multiplexed(self.shared.clone(), index << INDEX_SHIFT, self.began);
     connection.set_downstream(self.downstream.clone());
     connection.set_buffer_limit(self.buffer_limit);
+    connection.set_downstream_above(self.downstream_above);
     if let Some(w) = &self.waker {
       connection.set_waker(w.clone());
     }
@@ -405,11 +428,14 @@ impl Http2Connection {
   /// Takes what the stream at `index` did: its response goes to the codec, and a stream that
   /// closed is reset.
   fn settle(&mut self, index: u64, actions: Vec<Action>) {
-    let closed = self.keep(actions);
+    let Some(id) = self.streams.get(&index).map(|s| s.id) else {
+      self.keep(None, actions);
+      return;
+    };
+    let closed = self.keep(Some(id), actions);
     let Some(s) = self.streams.get_mut(&index) else {
       return;
     };
-    let id = s.id;
     for output in s.connection.take_stream_output() {
       match output {
         StreamOutput::Informational(h) => self.codec.encode_informational(id, &h),
@@ -429,7 +455,7 @@ impl Http2Connection {
       self.codec.reset(id);
       if let Some(s) = self.streams.get_mut(&index) {
         let actions = s.connection.on_close();
-        self.keep(actions);
+        self.keep(None, actions);
       }
     }
     if self
@@ -449,14 +475,19 @@ impl Http2Connection {
     }
   }
 
-  /// Keeps what a stream's connection did, except what is the codec's to do. Returns whether the
-  /// stream's connection closed.
-  fn keep(&mut self, actions: Vec<Action>) -> bool {
+  /// Keeps what a stream's connection did, except what is the codec's to do, which a read disable
+  /// of the codec's `stream` is. Returns whether the stream's connection closed.
+  fn keep(&mut self, stream: Option<StreamId>, actions: Vec<Action>) -> bool {
     let mut closed = false;
     for a in actions {
       match a {
         Action::Downstream(_) => {},
         Action::Close { .. } => closed = true,
+        Action::DownstreamReadDisable(disable) => {
+          if let Some(stream) = stream {
+            self.codec.read_disable(stream, disable);
+          }
+        },
         a => self.actions.push(a),
       }
     }
@@ -495,7 +526,7 @@ impl Http2Connection {
     self.actions.push(Action::Close { delayed });
     for (_, mut s) in std::mem::take(&mut self.streams) {
       let actions = s.connection.on_connection_close();
-      self.keep(actions);
+      self.keep(None, actions);
     }
     for (_, token) in std::mem::take(&mut self.timers) {
       self.actions.push(Action::CancelTimer(token));
@@ -678,6 +709,14 @@ impl ConnectionManager {
 
   pub fn on_upstream_close(&mut self, id: UpstreamId) -> Vec<Action> {
     each!(self, c => c.on_upstream_close(id))
+  }
+
+  pub fn on_upstream_watermark(&mut self, id: UpstreamId, above: bool) -> Vec<Action> {
+    each!(self, c => c.on_upstream_watermark(id, above))
+  }
+
+  pub fn on_downstream_watermark(&mut self, above: bool) -> Vec<Action> {
+    each!(self, c => c.on_downstream_watermark(above))
   }
 
   pub fn on_filter_events(&mut self) -> Vec<Action> {

@@ -287,6 +287,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       waker: None,
       timers: Vec::new(),
       handshake_read: false,
+      read_disabled: 0,
     })
   }
 
@@ -321,6 +322,8 @@ struct HcmFilter {
   timers: Vec<(u64, u64)>,
   /// Whether the connection's TLS handshake, done by its first data, was read.
   handshake_read: bool,
+  /// The read disables of the downstream connection.
+  read_disabled: u32,
 }
 
 impl HcmFilter {
@@ -618,6 +621,25 @@ impl HcmFilter {
           self.charge(envoy, stat);
           vec![]
         },
+        Action::UpstreamReadDisable { id, disable } => {
+          if let Some(&(_, e)) = self.upstreams.iter().find(|(l, _)| *l == id) {
+            envoy.upstream_read_disable(e, disable);
+          }
+          vec![]
+        },
+        Action::DownstreamReadDisable(disable) => {
+          use abi::envoy_dynamic_module_type_network_connection_state::Open;
+          // Envoy reads a closed connection's read disable as an error.
+          if envoy.get_connection_state() == Open && (disable || self.read_disabled > 0) {
+            if disable {
+              self.read_disabled += 1;
+            } else {
+              self.read_disabled -= 1;
+            }
+            envoy.read_disable(disable);
+          }
+          vec![]
+        },
       };
       for a in follow_up.into_iter().rev() {
         queue.push_front(a);
@@ -641,6 +663,10 @@ fn cluster_stat(stat: ClusterStat) -> abi::envoy_dynamic_module_type_network_fil
     ClusterStat::InternalRedirectSucceeded => UpstreamInternalRedirectSucceededTotal,
     ClusterStat::InternalRedirectFailed => UpstreamInternalRedirectFailedTotal,
     ClusterStat::RetryOrShadowAbandoned => RetryOrShadowAbandoned,
+    ClusterStat::FlowControlPausedReading => UpstreamFlowControlPausedReadingTotal,
+    ClusterStat::FlowControlResumedReading => UpstreamFlowControlResumedReadingTotal,
+    ClusterStat::FlowControlBackedUp => UpstreamFlowControlBackedUpTotal,
+    ClusterStat::FlowControlDrained => UpstreamFlowControlDrainedTotal,
   }
 }
 
@@ -824,6 +850,30 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       let actions = scoped(envoy, || {
         self.connection.on_upstream_data(id, &data, end_stream)
       });
+      self.run(envoy, actions);
+    }
+  }
+
+  fn on_above_write_buffer_high_watermark(&mut self, envoy: &mut ENF) {
+    let actions = scoped(envoy, || self.connection.on_downstream_watermark(true));
+    self.run(envoy, actions);
+  }
+
+  fn on_below_write_buffer_low_watermark(&mut self, envoy: &mut ENF) {
+    let actions = scoped(envoy, || self.connection.on_downstream_watermark(false));
+    self.run(envoy, actions);
+  }
+
+  fn on_upstream_above_write_buffer_high_watermark(&mut self, envoy: &mut ENF, connection_id: u64) {
+    if let Some(id) = self.local_id(connection_id) {
+      let actions = scoped(envoy, || self.connection.on_upstream_watermark(id, true));
+      self.run(envoy, actions);
+    }
+  }
+
+  fn on_upstream_below_write_buffer_low_watermark(&mut self, envoy: &mut ENF, connection_id: u64) {
+    if let Some(id) = self.local_id(connection_id) {
+      let actions = scoped(envoy, || self.connection.on_upstream_watermark(id, false));
       self.run(envoy, actions);
     }
   }

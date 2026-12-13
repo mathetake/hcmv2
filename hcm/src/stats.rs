@@ -67,6 +67,8 @@ stats! {
   Counter DownstreamRqResponseBeforeRqComplete "downstream_rq_response_before_rq_complete",
   Counter DownstreamRqRxReset "downstream_rq_rx_reset",
   Counter DownstreamRqTxReset "downstream_rq_tx_reset",
+  Counter DownstreamFlowControlPausedReadingTotal "downstream_flow_control_paused_reading_total",
+  Counter DownstreamFlowControlResumedReadingTotal "downstream_flow_control_resumed_reading_total",
   Counter RqTotal "rq_total",
   Counter NoRoute "no_route",
   Counter NoCluster "no_cluster",

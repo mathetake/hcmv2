@@ -6,7 +6,7 @@ use super::{CodecError, StreamId};
 use crate::headers::HeaderMap;
 use bytes::Bytes;
 use h2::server::{Connection, Handshake, SendResponse};
-use h2::{Reason, RecvStream, SendStream};
+use h2::{FlowControl, Reason, RecvStream, SendStream};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
@@ -124,6 +124,11 @@ struct Stream {
   recv: Option<RecvStream>,
   respond: SendResponse<Bytes>,
   send: Option<SendStream<Bytes>>,
+  /// What releases the stream's received bytes, which opens the peer's windows again.
+  flow: Option<FlowControl>,
+  /// While the stream is read disabled, the bytes it received are not released.
+  read_disabled: u32,
+  unreleased: usize,
 }
 
 /// Headers HTTP/2 forbids, as they are about the HTTP/1 connection.
@@ -248,6 +253,27 @@ impl Http2Server {
     self.drive();
   }
 
+  /// Stops opening the peer's windows for what `stream` receives, as Envoy's codec does for a read
+  /// disabled stream, or undoes a stop. The stop ends with the stream.
+  pub fn read_disable(&mut self, stream: StreamId, disable: bool) {
+    let Some(s) = self.streams.get_mut(&stream) else {
+      return;
+    };
+    if disable {
+      s.read_disabled += 1;
+      return;
+    }
+    s.read_disabled = s.read_disabled.saturating_sub(1);
+    if s.read_disabled > 0 || s.unreleased == 0 {
+      return;
+    }
+    let unreleased = std::mem::take(&mut s.unreleased);
+    if let Some(flow) = s.flow.as_mut() {
+      let _ = flow.release_capacity(unreleased);
+    }
+    self.drive();
+  }
+
   /// Resets `stream`, whose response is not complete, with `INTERNAL_ERROR` as Envoy's codec
   /// resets a stream locally.
   pub fn reset(&mut self, stream: StreamId) {
@@ -353,7 +379,7 @@ impl Http2Server {
     }
     self.last_stream = self.last_stream.max(id);
     let stream = StreamId::from(id);
-    let (parts, recv) = request.into_parts();
+    let (parts, mut recv) = request.into_parts();
     // `h2` keeps no order of pseudo-headers, so they are in the order clients send them.
     let mut headers = HeaderMap::new();
     headers.add(b":method", parts.method.as_str().as_bytes());
@@ -395,9 +421,12 @@ impl Http2Server {
     self.streams.insert(
       stream,
       Stream {
+        flow: (!end_stream).then(|| recv.flow_control().clone()),
         recv: (!end_stream).then_some(recv),
         respond,
         send: None,
+        read_disabled: 0,
+        unreleased: 0,
       },
     );
   }
@@ -424,7 +453,11 @@ impl Http2Server {
         match recv.poll_data(cx) {
           Poll::Ready(Some(Ok(data))) => {
             progress = true;
-            let _ = recv.flow_control().release_capacity(data.len());
+            if s.read_disabled == 0 {
+              let _ = recv.flow_control().release_capacity(data.len());
+            } else {
+              s.unreleased += data.len();
+            }
             let end_stream = recv.is_end_stream();
             self.events.push_back(Http2Event::Data {
               stream: id,
@@ -1314,6 +1347,86 @@ mod tests {
       p.shuttle();
     }
     assert_eq!(got.len(), data.len());
+  }
+
+  /// The send window the client has for a new stream, which the connection's window limits.
+  fn connection_window(p: &mut Peer) -> usize {
+    let (_, mut send) = p.request(get("http://h/w"), false);
+    send.reserve_capacity(65535);
+    send.capacity()
+  }
+
+  fn small_windows() -> Peer {
+    Peer::with(&Http2Settings {
+      initial_stream_window_size: 65_535,
+      initial_connection_window_size: 65_535,
+      ..Http2Settings::default()
+    })
+  }
+
+  fn received(p: &mut Peer) -> usize {
+    p.events()
+      .iter()
+      .map(|e| match e {
+        Http2Event::Data { data, .. } => data.len(),
+        _ => 0,
+      })
+      .sum()
+  }
+
+  #[test]
+  fn a_read_disabled_stream_opens_no_window_until_each_disable_is_undone() {
+    let mut p = small_windows();
+    let (_response, mut send) = p.request(get("http://h/"), false);
+    p.events();
+    p.server.read_disable(1, true);
+    p.server.read_disable(1, true);
+    send
+      .send_data(Bytes::from(vec![b'a'; 40000]), false)
+      .unwrap();
+    p.shuttle();
+    assert_eq!(received(&mut p), 40000);
+    send.reserve_capacity(65535);
+    assert_eq!(send.capacity(), 65535 - 40000);
+    p.server.read_disable(1, false);
+    p.shuttle();
+    assert_eq!(send.capacity(), 65535 - 40000);
+    p.server.read_disable(1, false);
+    p.shuttle();
+    assert_eq!(send.capacity(), 65535);
+    p.server.read_disable(1, false);
+    send
+      .send_data(Bytes::from(vec![b'a'; 40000]), false)
+      .unwrap();
+    p.shuttle();
+    assert_eq!(received(&mut p), 40000);
+    send.reserve_capacity(65535);
+    assert_eq!(send.capacity(), 65535);
+  }
+
+  #[test]
+  fn what_a_read_disabled_stream_got_before_its_end_opens_the_connection_window_when_enabled() {
+    let mut p = small_windows();
+    let (_response, mut send) = p.request(get("http://h/"), false);
+    p.server.read_disable(1, true);
+    send
+      .send_data(Bytes::from(vec![b'a'; 40000]), true)
+      .unwrap();
+    p.shuttle();
+    p.events();
+    assert_eq!(connection_window(&mut p), 65535 - 40000);
+    p.server.read_disable(1, false);
+    p.shuttle();
+    assert_eq!(connection_window(&mut p), 65535);
+  }
+
+  #[test]
+  fn read_disables_of_unknown_streams_are_ignored() {
+    let mut p = small_windows();
+    p.server.read_disable(7, true);
+    p.server.read_disable(7, false);
+    assert!(p.events().is_empty());
+    assert_eq!(connection_window(&mut p), 65535);
   }
 
   #[test]
