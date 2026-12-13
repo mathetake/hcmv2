@@ -594,7 +594,22 @@ pub struct Http2Client {
   events: VecDeque<ClientEvent>,
   /// The response ended, or the stream failed: nothing more comes.
   done: bool,
+  failed: bool,
+  /// The streams the connection opened, on earlier tries included.
+  streams: u32,
 }
+
+/// The session of an HTTP/2 upstream connection between streams, which the connection keeps in the
+/// TCP connection pool for its next stream.
+pub struct Http2Session {
+  io: MemIo,
+  conn: h2::client::Connection<MemIo, Bytes>,
+  send: h2::client::SendRequest<Bytes>,
+  streams: u32,
+}
+
+/// A connection stops taking streams well before it runs out of stream IDs.
+const MAX_STREAMS_PER_CONNECTION: u32 = 1 << 29;
 
 type ClientHandshakeFuture = dyn Future<
   Output = Result<
@@ -620,6 +635,8 @@ impl Http2Client {
       started: false,
       events: VecDeque::new(),
       done: false,
+      failed: false,
+      streams: 0,
     }
   }
 
@@ -699,6 +716,57 @@ impl Http2Client {
         return;
       },
     }
+    self.send_held(out);
+  }
+
+  /// The connection is ready with the session of its stream before: the client sends what it
+  /// held on it.
+  pub fn resume(&mut self, session: Http2Session, out: &mut Vec<u8>) {
+    if self.started {
+      return;
+    }
+    self.started = true;
+    self.io = session.io;
+    self.conn = Some(session.conn);
+    self._send = Some(session.send);
+    self.streams = session.streams;
+    self.send_held(out);
+  }
+
+  /// The stream ended well, and the connection can take another.
+  pub fn reusable(&mut self) -> bool {
+    if !self.done || self.failed || self.streams >= MAX_STREAMS_PER_CONNECTION {
+      return false;
+    }
+    let mut cx = Context::from_waker(Waker::noop());
+    self.conn.is_some()
+      && self
+        ._send
+        .as_mut()
+        .is_some_and(|s| matches!(s.poll_ready(&mut cx), Poll::Ready(Ok(()))))
+  }
+
+  /// Gives the session for the connection's next stream once its stream ended well, with what the
+  /// codec still has to write in `out`.
+  pub fn park(&mut self, out: &mut Vec<u8>) -> Option<Http2Session> {
+    if !self.reusable() {
+      return None;
+    }
+    self.body = None;
+    self.drive();
+    out.append(&mut self.io.pipe().output);
+    if !self.reusable() {
+      return None;
+    }
+    Some(Http2Session {
+      io: self.io.clone(),
+      conn: self.conn.take()?,
+      send: self._send.take()?,
+      streams: self.streams,
+    })
+  }
+
+  fn send_held(&mut self, out: &mut Vec<u8>) {
     for held in std::mem::take(&mut self.held) {
       match held {
         Held::Headers(h, end_stream) => self.send_headers(&h, end_stream),
@@ -727,6 +795,7 @@ impl Http2Client {
     };
     match send.send_request(request, end_stream) {
       Ok((response, body)) => {
+        self.streams += 1;
         self.response = Some(response);
         self.body = (!end_stream).then_some(body);
       },
@@ -868,6 +937,7 @@ impl Http2Client {
 
   fn fail(&mut self, error: CodecError) {
     self.done = true;
+    self.failed = true;
     self.response = None;
     self.recv = None;
     self.body = None;
@@ -955,6 +1025,21 @@ fn response(h: &HeaderMap) -> Option<http::Response<()>> {
   *response.status_mut() = http::StatusCode::from_u16(status).ok()?;
   *response.headers_mut() = header_map(h);
   Some(response)
+}
+
+#[cfg(test)]
+impl Http2Session {
+  /// The session of a connection that carried no stream yet.
+  pub(crate) fn idle() -> Self {
+    let mut client = Http2Client::new(&Http2Settings::default());
+    client.start(&mut Vec::new());
+    Http2Session {
+      io: client.io.clone(),
+      conn: client.conn.take().unwrap(),
+      send: client._send.take().unwrap(),
+      streams: 0,
+    }
+  }
 }
 
 /// An `h2` client that talks through bytes, for tests.

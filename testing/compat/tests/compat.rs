@@ -2583,6 +2583,35 @@ fn http2_cases() -> Vec<Case> {
   ]
 }
 
+/// Requests one after another over an HTTP/2 upstream connection, which the backend tells apart by
+/// the stream IDs it reports, on an Envoy of their own so that the connection's first stream is 1.
+fn upstream_http2_reuse_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let h1 = |path: &str| req(path, "Host: h2up.example.com\r\n");
+  let h2 = |path: &str| {
+    Step::h2(vec![H2Request {
+      authority: "h2up.example.com".to_string(),
+      ..H2Request::get(path)
+    }])
+  };
+  vec![(
+    Additions::default(),
+    vec![
+      (
+        "h2up_reuses_its_connection",
+        vec![h1("/stream-id"), h1("/stream-id")],
+      ),
+      (
+        "h2up_reuses_its_connection_for_another_client",
+        vec![h1("/stream-id")],
+      ),
+      (
+        "h2up_from_h2_reuses_its_connection",
+        vec![h2("/stream-id"), h2("/stream-id")],
+      ),
+    ],
+  )]
+}
+
 fn upstream_http2_cases() -> Vec<Case> {
   let h1 = |path: &str| req(path, "Host: h2up.example.com\r\n");
   let h1_post = |path: &str, extra: &str, body: &str| {
@@ -2835,6 +2864,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(extended_connect_cases())
     .chain(proxy_protocol_cases())
     .chain(drain_cases())
+    .chain(upstream_http2_reuse_cases())
   {
     // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
     // prefixes.

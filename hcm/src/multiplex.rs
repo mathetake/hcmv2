@@ -1,7 +1,7 @@
 //! HTTP/2 downstream connections. The codec multiplexes streams, and a [`Connection`] serves each
 //! stream as it serves an HTTP/1 connection, with what is about the connection done here.
 
-use crate::codec::http2::{Http2Event, Http2Server};
+use crate::codec::http2::{Http2Event, Http2Server, Http2Session};
 use crate::codec::stream::StreamOutput;
 use crate::codec::{ServerEvent, StreamId};
 use crate::connection::{
@@ -44,6 +44,8 @@ pub struct Http2Connection {
   codec: Http2Server,
   /// The streams' connections by index.
   streams: BTreeMap<u64, Stream>,
+  /// The sessions of the streams' HTTP/2 upstream connections that go back to the pool.
+  parked: Vec<(UpstreamId, Http2Session)>,
   next_index: u64,
   actions: Vec<Action>,
   downstream: DownstreamConnection,
@@ -73,6 +75,7 @@ impl Http2Connection {
       codec: Http2Server::new(&shared.settings.http2),
       shared,
       streams: BTreeMap::new(),
+      parked: Vec::new(),
       next_index: 1,
       actions: handed_over.actions,
       downstream: handed_over.downstream,
@@ -152,6 +155,26 @@ impl Http2Connection {
 
   pub fn on_upstream_ready(&mut self, id: UpstreamId) -> Vec<Action> {
     self.on_stream(index_of(id), |c| c.on_upstream_ready(id))
+  }
+
+  pub fn on_upstream_ready_with(
+    &mut self,
+    id: UpstreamId,
+    session: Option<Http2Session>,
+  ) -> Vec<Action> {
+    self.on_stream(index_of(id), |c| c.on_upstream_ready_with(id, session))
+  }
+
+  pub fn upstream_http2(&self, id: UpstreamId) -> bool {
+    self
+      .streams
+      .get(&index_of(id))
+      .is_some_and(|s| s.connection.upstream_http2(id))
+  }
+
+  pub fn take_parked(&mut self, id: UpstreamId) -> Option<Http2Session> {
+    let i = self.parked.iter().position(|(p, _)| *p == id)?;
+    Some(self.parked.swap_remove(i).1)
   }
 
   pub fn on_upstream_pending(&mut self, id: UpstreamId) -> Vec<Action> {
@@ -295,6 +318,7 @@ impl Http2Connection {
     // `resetAllStreams` takes the newest stream first.
     for (_, mut s) in std::mem::take(&mut self.streams).into_iter().rev() {
       let actions = s.connection.on_close();
+      self.parked.append(&mut s.connection.take_all_parked());
       self.keep(None, actions);
     }
     for (_, token) in std::mem::take(&mut self.timers) {
@@ -452,6 +476,10 @@ impl Http2Connection {
   /// Takes what the stream at `index` did: its response goes to the codec, and a stream that
   /// closed is reset.
   fn settle(&mut self, index: u64, actions: Vec<Action>) {
+    // The stream can end before its parked sessions go to the pool.
+    if let Some(s) = self.streams.get_mut(&index) {
+      self.parked.append(&mut s.connection.take_all_parked());
+    }
     let Some(id) = self.streams.get(&index).map(|s| s.id) else {
       self.keep(None, actions);
       return;
@@ -484,6 +512,7 @@ impl Http2Connection {
       self.codec.reset_with(id, code);
       if let Some(s) = self.streams.get_mut(&index) {
         let actions = s.connection.on_close();
+        self.parked.append(&mut s.connection.take_all_parked());
         self.keep(None, actions);
       }
     }
@@ -584,6 +613,7 @@ impl Http2Connection {
     self.actions.push(Action::Close { delayed });
     for (_, mut s) in std::mem::take(&mut self.streams).into_iter().rev() {
       let actions = s.connection.on_connection_close();
+      self.parked.append(&mut s.connection.take_all_parked());
       self.keep(None, actions);
     }
     for (_, token) in std::mem::take(&mut self.timers) {
@@ -746,6 +776,27 @@ impl ConnectionManager {
 
   pub fn on_upstream_ready(&mut self, id: UpstreamId) -> Vec<Action> {
     each!(self, c => c.on_upstream_ready(id))
+  }
+
+  pub fn on_upstream_ready_with(
+    &mut self,
+    id: UpstreamId,
+    session: Option<Http2Session>,
+  ) -> Vec<Action> {
+    each!(self, c => c.on_upstream_ready_with(id, session))
+  }
+
+  /// The try that awaits the connection `id` goes over HTTP/2.
+  pub fn upstream_http2(&self, id: UpstreamId) -> bool {
+    match &self.protocol {
+      Protocol::Http1(c) => c.upstream_http2(id),
+      Protocol::Http2(c) => c.upstream_http2(id),
+    }
+  }
+
+  /// The session that [`Action::UpstreamPark`] returns to the pool with the connection `id`.
+  pub fn take_parked(&mut self, id: UpstreamId) -> Option<Http2Session> {
+    each!(self, c => c.take_parked(id))
   }
 
   pub fn on_upstream_pending(&mut self, id: UpstreamId) -> Vec<Action> {

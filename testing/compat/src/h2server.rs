@@ -6,8 +6,8 @@
 //! a `/retry` prefix is ignored;
 //! `/reset-after-headers` resets it after the response headers and `/close` closes the connection
 //! after them; `/trailers` sends `ok` and trailers, `/echo` the request body, `/103` early hints
-//! first, `/big` 200000 bytes and `/204` a 204; anything else gets 200 with `x-backend: 1` and
-//! body `ok`.
+//! first, `/big` 200000 bytes, `/stream-id` the ID of its stream and `/204` a 204; anything else
+//! gets 200 with `x-backend: 1` and body `ok`.
 
 use crate::h2client::{cx, MemIo};
 use bytes::Bytes;
@@ -27,6 +27,7 @@ struct Request {
   path: String,
   retry: bool,
   body: Vec<u8>,
+  stream: u32,
 }
 
 /// Writes what the server has for the client; false once the socket is broken.
@@ -113,6 +114,7 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             );
             continue;
           }
+          let stream = u32::from(respond.stream_id());
           requests.push(Request {
             recv: (!recv.is_end_stream()).then_some(recv),
             respond: Some(respond),
@@ -120,6 +122,7 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             path,
             retry,
             body: Vec::new(),
+            stream,
           });
         },
         Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
@@ -192,6 +195,7 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             "/echo" => (std::mem::take(&mut r.body), false),
             "/big" => (vec![b'a'; 200_000], false),
             "/trailers" => (b"ok".to_vec(), true),
+            "/stream-id" => (r.stream.to_string().into_bytes(), false),
             _ => (b"ok".to_vec(), false),
           };
           let length = body.len().to_string();

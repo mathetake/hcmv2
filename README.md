@@ -12,7 +12,7 @@ Early. It speaks HTTP/1.1, and HTTP/1.0 with `accept_http_10`, parsed with `http
 `codec_type` is `HTTP2` or, under `AUTO`, the client opens with the HTTP/2 connection preface. It is the last filter of its filter chain
 and sends requests upstream over connections it takes from, and returns to, the cluster's TCP
 connection pool, through the network filter upstream ABI: over HTTP/1.1, or HTTP/2 with `h2` when the
-cluster asks for HTTP/2 alone. It routes with an inline `route_config`, one from RDS, or
+cluster asks for HTTP/2 alone, an HTTP/2 connection keeping its session in the pool for the next request. It routes with an inline `route_config`, one from RDS, or
 `scoped_routes` with the scopes listed inline, as Envoy's router does: virtual hosts with their match trees and virtual clusters, route matches including URI templates, redirects, direct responses, weighted clusters,
 header changes with Envoy's substitution formats, host and path rewrites, the route and per-try timeouts with their headers, and
 retries with their backoff, request body buffer and headers, hedged retries, internal redirects, request

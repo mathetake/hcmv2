@@ -54,6 +54,7 @@ use connection::{
   Action,
   ClusterStat,
   ConfiguredFilter,
+  ConnectOptions,
   HostStat,
   OutlierResult,
   RouteStat,
@@ -288,6 +289,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       delayed_close_timeout: self.delayed_close_timeout,
       add_proxy_protocol_connection_state: self.add_proxy_protocol_connection_state,
       upstreams: Vec::new(),
+      pending_connects: Vec::new(),
       ended: None,
       waker: None,
       timers: Vec::new(),
@@ -315,12 +317,53 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
   }
 }
 
+/// What an upstream connection keeps in the TCP connection pool for its next owner.
+enum UpstreamSession {
+  /// The connection carried HTTP/1 requests.
+  Http1,
+  Http2(Box<codec::http2::Http2Session>),
+}
+
+/// What a pooled connection kept for the try that gets it.
+enum Pooled {
+  /// A new connection, or one that carried HTTP/1 requests for an HTTP/1 try.
+  Fresh,
+  /// An HTTP/2 connection whose session the HTTP/2 try resumes.
+  Resumed(Box<codec::http2::Http2Session>),
+  /// A connection of the other HTTP version, which the try closes to get another.
+  Mismatched,
+}
+
+impl Pooled {
+  fn of(state: Option<Box<dyn std::any::Any>>, http2: bool) -> Pooled {
+    match state.map(|s| s.downcast::<UpstreamSession>()) {
+      None => Pooled::Fresh,
+      Some(Ok(s)) => match (*s, http2) {
+        (UpstreamSession::Http2(s), true) => Pooled::Resumed(s),
+        (UpstreamSession::Http1, false) => Pooled::Fresh,
+        _ => Pooled::Mismatched,
+      },
+      Some(Err(_)) => Pooled::Mismatched,
+    }
+  }
+
+  fn session(self) -> Option<codec::http2::Http2Session> {
+    match self {
+      Pooled::Resumed(s) => Some(*s),
+      _ => None,
+    }
+  }
+}
+
 struct HcmFilter {
   connection: multiplex::ConnectionManager,
   delayed_close_timeout: Duration,
   add_proxy_protocol_connection_state: bool,
   /// The connection's upstream IDs and the Envoy IDs of their connections.
   upstreams: Vec<(UpstreamId, u64)>,
+  /// The pending connects, which connect again if the pool gives a connection of the other HTTP
+  /// version.
+  pending_connects: Vec<(UpstreamId, String, ConnectOptions)>,
   /// The upstream connection whose failure or close hook runs, which outlier results can still go
   /// to.
   ended: Option<(UpstreamId, u64)>,
@@ -492,8 +535,18 @@ impl HcmFilter {
   }
 
   fn forget(&mut self, id: UpstreamId) -> Option<u64> {
+    self.pending_connects.retain(|(p, ..)| *p != id);
     let i = self.upstreams.iter().position(|(l, _)| *l == id)?;
     Some(self.upstreams.swap_remove(i).1)
+  }
+
+  /// What the pooled connection `e` kept for the try that awaits it: the session of an HTTP/2
+  /// connection resumes, and a connection of the other protocol will not do.
+  fn pooled<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, id: UpstreamId, e: u64) -> Pooled {
+    Pooled::of(
+      envoy.upstream_take_state(e),
+      self.connection.upstream_http2(id),
+    )
   }
 
   /// The filter's scheduler, which timers and filter schedulers wake the filter through.
@@ -543,45 +596,67 @@ impl HcmFilter {
           id,
           cluster,
           options,
-        } => match envoy.upstream_connect(
-          &cluster,
-          &UpstreamConnectOptions {
-            hash_key: options.hash_key,
-            skipped_host_ids: options.retry.skipped_hosts,
-            skip_canary_hosts: options.retry.skip_canary_hosts,
-            host_selection_retry_count: options.retry.retry_count,
-            metadata_match: options.metadata_match,
-            high_priority: options.high_priority,
-            request_metadata_match: options.request_metadata_match,
-            override_host_strict: options.override_host.as_ref().is_some_and(|(_, s)| *s),
-            override_host: options.override_host.map(|(h, _)| h),
-            half_close: options.half_close,
-          },
-        ) {
-          UpstreamConnectResult::Ready(e) => {
-            self.upstreams.push((id, e));
-            self.report_upstream_host(envoy, id, e);
-            self.report_upstream_local_address(envoy, id, e);
-            scoped(envoy, || self.connection.on_upstream_ready(id))
-          },
-          UpstreamConnectResult::Pending(e) => {
-            self.upstreams.push((id, e));
-            self.report_upstream_host(envoy, id, e);
-            scoped(envoy, || self.connection.on_upstream_pending(id))
-          },
-          UpstreamConnectResult::ClusterNotFound => scoped(envoy, || {
-            self
-              .connection
-              .on_upstream_failure(id, UpstreamFailure::ClusterNotFound, "")
-          }),
-          UpstreamConnectResult::NoHealthyUpstream => scoped(envoy, || {
-            self
-              .connection
-              .on_upstream_failure(id, UpstreamFailure::NoHealthyUpstream, "")
-          }),
-          UpstreamConnectResult::Failed(reason) => scoped(envoy, || {
-            self.connection.on_upstream_failure(id, failure(reason), "")
-          }),
+        } => {
+          let (retry_cluster, retry_options) = (cluster.clone(), options.clone());
+          match envoy.upstream_connect(
+            &cluster,
+            &UpstreamConnectOptions {
+              hash_key: options.hash_key,
+              skipped_host_ids: options.retry.skipped_hosts,
+              skip_canary_hosts: options.retry.skip_canary_hosts,
+              host_selection_retry_count: options.retry.retry_count,
+              metadata_match: options.metadata_match,
+              high_priority: options.high_priority,
+              request_metadata_match: options.request_metadata_match,
+              override_host_strict: options.override_host.as_ref().is_some_and(|(_, s)| *s),
+              override_host: options.override_host.map(|(h, _)| h),
+              half_close: options.half_close,
+            },
+          ) {
+            UpstreamConnectResult::Ready(e) => {
+              self.upstreams.push((id, e));
+              self.report_upstream_host(envoy, id, e);
+              match self.pooled(envoy, id, e) {
+                Pooled::Mismatched => {
+                  self.forget(id);
+                  envoy.upstream_close(e);
+                  vec![Action::UpstreamConnect {
+                    id,
+                    cluster: retry_cluster,
+                    options: retry_options,
+                  }]
+                },
+                pooled => {
+                  self.report_upstream_local_address(envoy, id, e);
+                  let session = pooled.session();
+                  scoped(envoy, || {
+                    self.connection.on_upstream_ready_with(id, session)
+                  })
+                },
+              }
+            },
+            UpstreamConnectResult::Pending(e) => {
+              self.upstreams.push((id, e));
+              self
+                .pending_connects
+                .push((id, retry_cluster, retry_options));
+              self.report_upstream_host(envoy, id, e);
+              scoped(envoy, || self.connection.on_upstream_pending(id))
+            },
+            UpstreamConnectResult::ClusterNotFound => scoped(envoy, || {
+              self
+                .connection
+                .on_upstream_failure(id, UpstreamFailure::ClusterNotFound, "")
+            }),
+            UpstreamConnectResult::NoHealthyUpstream => scoped(envoy, || {
+              self
+                .connection
+                .on_upstream_failure(id, UpstreamFailure::NoHealthyUpstream, "")
+            }),
+            UpstreamConnectResult::Failed(reason) => scoped(envoy, || {
+              self.connection.on_upstream_failure(id, failure(reason), "")
+            }),
+          }
         },
         Action::Upstream { id, bytes } => {
           if let Some(&(_, e)) = self.upstreams.iter().find(|(l, _)| *l == id) {
@@ -597,7 +672,23 @@ impl HcmFilter {
         },
         Action::UpstreamRelease(id) => {
           if let Some(e) = self.forget(id) {
+            // The mark keeps an HTTP/2 try from taking the connection for a fresh one.
+            envoy.upstream_set_state(e, Box::new(UpstreamSession::Http1));
             envoy.upstream_release(e);
+          }
+          vec![]
+        },
+        Action::UpstreamPark(id) => {
+          let session = self.connection.take_parked(id);
+          if let Some(e) = self.forget(id) {
+            let parked = session.is_some_and(|s| {
+              envoy.upstream_set_state(e, Box::new(UpstreamSession::Http2(Box::new(s))))
+            });
+            if parked {
+              envoy.upstream_release(e);
+            } else {
+              envoy.upstream_close(e);
+            }
           }
           vec![]
         },
@@ -844,8 +935,33 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
 
   fn on_upstream_ready(&mut self, envoy: &mut ENF, connection_id: u64) {
     if let Some(id) = self.local_id(connection_id) {
+      let connect = self
+        .pending_connects
+        .iter()
+        .position(|(p, ..)| *p == id)
+        .map(|i| self.pending_connects.swap_remove(i));
+      let session = match self.pooled(envoy, id, connection_id) {
+        Pooled::Mismatched => {
+          self.forget(id);
+          envoy.upstream_close(connection_id);
+          if let Some((id, cluster, options)) = connect {
+            self.run(
+              envoy,
+              vec![Action::UpstreamConnect {
+                id,
+                cluster,
+                options,
+              }],
+            );
+          }
+          return;
+        },
+        pooled => pooled.session(),
+      };
       self.report_upstream_local_address(envoy, id, connection_id);
-      let actions = scoped(envoy, || self.connection.on_upstream_ready(id));
+      let actions = scoped(envoy, || {
+        self.connection.on_upstream_ready_with(id, session)
+      });
       self.run(envoy, actions);
     }
   }
@@ -1174,6 +1290,28 @@ mod tests {
       })));
       f.is_optional = is_optional;
     })
+  }
+
+  #[test]
+  fn pooled_connections() {
+    use std::any::Any;
+    let http1 = || Some(Box::new(UpstreamSession::Http1) as Box<dyn Any>);
+    let http2 = || {
+      Some(Box::new(UpstreamSession::Http2(Box::new(
+        codec::http2::Http2Session::idle(),
+      ))) as Box<dyn Any>)
+    };
+    assert!(Pooled::of(http2(), true).session().is_some());
+    assert!(matches!(Pooled::of(http2(), false), Pooled::Mismatched));
+    assert!(matches!(Pooled::of(None, false), Pooled::Fresh));
+    assert!(matches!(Pooled::of(None, true), Pooled::Fresh));
+    assert!(matches!(Pooled::of(http1(), false), Pooled::Fresh));
+    assert!(matches!(Pooled::of(http1(), true), Pooled::Mismatched));
+    assert!(matches!(
+      Pooled::of(Some(Box::new(7u8)), false),
+      Pooled::Mismatched
+    ));
+    assert!(Pooled::of(None, true).session().is_none());
   }
 
   #[test]

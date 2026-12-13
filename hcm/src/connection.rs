@@ -4,7 +4,7 @@
 
 use crate::access_log::AccessLog;
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server, Http1Settings};
-use crate::codec::http2::Http2Settings;
+use crate::codec::http2::{Http2Session, Http2Settings};
 use crate::codec::stream::{DownstreamCodec, StreamCodec, StreamOutput};
 use crate::codec::upstream::UpstreamCodec;
 use crate::codec::{
@@ -230,6 +230,10 @@ pub enum Action {
   Upstream { id: UpstreamId, bytes: Vec<u8> },
   /// Return the idle upstream connection to the pool for reuse.
   UpstreamRelease(UpstreamId),
+  /// Return the idle HTTP/2 upstream connection to the pool with its session, which
+  /// [`Connection::take_parked`] gives, for the next stream to resume with
+  /// [`Connection::on_upstream_ready_with`]. Close it if the session cannot go with it.
+  UpstreamPark(UpstreamId),
   /// Close the upstream connection, or stop getting it.
   UpstreamClose(UpstreamId),
   /// Close the writing side of the ready upstream connection after the bytes before.
@@ -517,6 +521,10 @@ pub struct Connection {
   /// being processed. Processing waits for it, as Envoy's router picks the host before the codec
   /// reads on.
   awaiting_connect: Option<(UpstreamId, bool)>,
+  /// The sessions of HTTP/2 upstream connections that go back to the pool.
+  parked: Vec<(UpstreamId, Http2Session)>,
+  /// The session the connection that is getting ready resumes.
+  resumed: Option<(UpstreamId, Http2Session)>,
   /// The connection had no stream when draining started.
   idle_since_drain_start: bool,
   /// `proactive_drain_`: the connection drained on its own late in a drain sequence.
@@ -625,6 +633,8 @@ impl Connection {
       draining: false,
       dispatching: false,
       awaiting_connect: None,
+      parked: Vec::new(),
+      resumed: None,
       idle_since_drain_start: false,
       proactive_drain: false,
       connection_draining: false,
@@ -989,6 +999,34 @@ impl Connection {
   }
 
   /// The upstream connection `id` is ready.
+  /// Like [`Connection::on_upstream_ready`], for a pooled HTTP/2 connection that kept `session`.
+  pub fn on_upstream_ready_with(
+    &mut self,
+    id: UpstreamId,
+    session: Option<Http2Session>,
+  ) -> Vec<Action> {
+    self.resumed = session.map(|s| (id, s));
+    let actions = self.on_upstream_ready(id);
+    self.resumed = None;
+    actions
+  }
+
+  /// The try that awaits the connection `id` goes over HTTP/2.
+  pub fn upstream_http2(&self, id: UpstreamId) -> bool {
+    matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id)
+      && self.client.is_http2()
+  }
+
+  /// The session of the HTTP/2 connection `id` that [`Action::UpstreamPark`] returns to the pool.
+  pub fn take_parked(&mut self, id: UpstreamId) -> Option<Http2Session> {
+    let i = self.parked.iter().position(|(p, _)| *p == id)?;
+    Some(self.parked.swap_remove(i).1)
+  }
+
+  pub fn take_all_parked(&mut self) -> Vec<(UpstreamId, Http2Session)> {
+    std::mem::take(&mut self.parked)
+  }
+
   pub fn on_upstream_ready(&mut self, id: UpstreamId) -> Vec<Action> {
     if self.is_shadow(id) {
       self.on_shadow_ready(id);
@@ -1015,7 +1053,10 @@ impl Connection {
           info.timing.upstream_connect_complete = Some(now);
         }
         self.auto_host_rewrite(&mut buffered);
-        self.client.start(&mut buffered);
+        match self.resumed.take().filter(|(r, _)| *r == id) {
+          Some((_, session)) => self.client.resume(session, &mut buffered),
+          None => self.client.start(&mut buffered),
+        }
         if let Some(s) = self.stream.as_mut() {
           s.upstream_request_started |= !buffered.is_empty();
         }
@@ -1831,6 +1872,20 @@ impl Connection {
     match std::mem::replace(&mut self.upstream, Upstream::None) {
       Upstream::None => {},
       Upstream::Connecting { id, .. } => self.actions.push(Action::UpstreamClose(id)),
+      Upstream::Ready { id } if reusable && self.client.is_http2() => {
+        let mut out = Vec::new();
+        let session = self.client.park(&mut out);
+        if !out.is_empty() {
+          self.actions.push(Action::Upstream { id, bytes: out });
+        }
+        match session {
+          Some(session) => {
+            self.parked.push((id, session));
+            self.actions.push(Action::UpstreamPark(id));
+          },
+          None => self.actions.push(Action::UpstreamClose(id)),
+        }
+      },
       Upstream::Ready { id } => self.actions.push(
         if reusable {
           Action::UpstreamRelease(id)
@@ -5104,6 +5159,7 @@ mod tests {
         },
         Action::Upstream { id, bytes } => format!("UP{id}:{}", String::from_utf8_lossy(bytes)),
         Action::UpstreamRelease(id) => format!("RELEASE{id}"),
+        Action::UpstreamPark(id) => format!("PARK{id}"),
         Action::UpstreamClose(id) => format!("UPCLOSE{id}"),
         Action::UpstreamHalfClose(id) => format!("UPEOF{id}"),
         Action::Downstream(b) => format!("DOWN:{}", String::from_utf8_lossy(b)),
@@ -13619,6 +13675,48 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_parks_the_session_of_its_http2_upstream_with_the_connection() {
+      use crate::codec::http2::{Http2Server, Http2Settings};
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        ..Default::default()
+      };
+      let mut client = TestClient::new();
+      let mut server = Http2Server::new(&Http2Settings::default());
+      let (mut f, mut a) = (None, Vec::new());
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        f = Some(client.request(get("/1"), true).0);
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          [format!("CONNECT{S1}:backend")]
+        );
+        assert!(c.upstream_http2(S1));
+        for a in c.on_upstream_ready(S1) {
+          if let Action::Upstream { bytes, .. } = a {
+            server.dispatch(&bytes, false);
+          }
+        }
+        while server.poll().is_some() {}
+        let mut status = HeaderMap::new();
+        status.add(b":status", b"200");
+        server.encode_headers(1, &status, true);
+        a = deliver(
+          c.on_upstream_data(S1, &server.take_output(), false),
+          &mut client,
+        );
+      });
+      let t = text(&a);
+      assert_eq!(t.last(), Some(&format!("PARK{S1}")), "{t:?}");
+      assert!(c.take_parked(S1).is_some());
+      assert!(c.take_parked(S1).is_none());
+      assert!(!c.upstream_http2(S1), "the stream is gone");
+      assert_eq!(response(f.as_mut().unwrap()).0, 200);
+    }
+
+    #[test]
     fn a_response_drains_an_http2_connection_envoy_asks_to_once() {
       let mut c = drained_manager();
       let mut d = crate::downstream::tests::FakeConnection {
@@ -14680,8 +14778,85 @@ mod tests {
         "{t:?}"
       );
       assert!(t.concat().contains("2\r\nok\r\nDOWN:0\r\n\r\n"), "{t:?}");
-      // The connection carries its one stream, and is not pooled again.
-      assert_eq!(t.last().map(String::as_str), Some("UPCLOSE1"));
+      // The connection goes back to the pool with its session.
+      assert_eq!(t.last().map(String::as_str), Some("PARK1"));
+    }
+
+    /// Answers the one request on stream `stream` with a 200, and gives what the client did.
+    fn answer(
+      c: &mut Connection,
+      d: &mut FakeConnection,
+      server: &mut Http2Server,
+      id: UpstreamId,
+      stream: StreamId,
+    ) -> Vec<String> {
+      server.encode_headers(stream, &headers(&[(":status", "200")]), true);
+      let a = crate::downstream::scoped(d, || c.on_upstream_data(id, &server.take_output(), false));
+      text(&a)
+    }
+
+    #[test]
+    fn the_next_request_resumes_the_session_of_a_pooled_connection() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = http2_backend();
+      let mut server = forward(&mut c, &mut d, GET);
+      assert_eq!(events(&mut server).len(), 1);
+      let t = answer(&mut c, &mut d, &mut server, 1, 1);
+      assert_eq!(t.last().map(String::as_str), Some("PARK1"), "{t:?}");
+      let session = c
+        .take_parked(1)
+        .expect("the session goes with the connection");
+      assert!(c.take_parked(1).is_none());
+
+      let a = crate::downstream::scoped(&mut d, || c.on_downstream_data(GET, false));
+      assert_eq!(text(&a), ["CONNECT2:backend"]);
+      assert!(c.upstream_http2(2));
+      assert!(!c.upstream_http2(1));
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready_with(2, Some(session)));
+      let up = upstream_bytes(&a, 2);
+      assert!(!up.starts_with(b"PRI * HTTP/2.0"), "no new preface");
+      server.dispatch(&up, false);
+      assert!(
+        matches!(
+          &events(&mut server)[..],
+          [Http2Event::Headers {
+            stream: 3,
+            end_stream: true,
+            ..
+          }]
+        ),
+        "the request goes on the session's next stream"
+      );
+      let t = answer(&mut c, &mut d, &mut server, 2, 3);
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
+      assert_eq!(t.last().map(String::as_str), Some("PARK2"), "{t:?}");
+    }
+
+    #[test]
+    fn a_connection_the_upstream_goes_away_from_is_not_pooled() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = http2_backend();
+      let mut server = forward(&mut c, &mut d, GET);
+      assert_eq!(events(&mut server).len(), 1);
+      server.go_away_now();
+      let t = answer(&mut c, &mut d, &mut server, 1, 1);
+      assert_eq!(t.last().map(String::as_str), Some("UPCLOSE1"), "{t:?}");
+      assert!(c.take_parked(1).is_none());
+    }
+
+    #[test]
+    fn a_reset_stream_closes_its_connection() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = http2_backend();
+      let mut server = forward(&mut c, &mut d, GET);
+      assert_eq!(events(&mut server).len(), 1);
+      server.reset(1);
+      let a = crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(1, &server.take_output(), false)
+      });
+      let t = text(&a);
+      assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+      assert!(!t.iter().any(|t| t.starts_with("PARK")), "{t:?}");
     }
 
     #[test]

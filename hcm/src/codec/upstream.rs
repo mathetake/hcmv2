@@ -1,7 +1,7 @@
 //! The upstream codec of a try: HTTP/1.1, or HTTP/2 when the cluster asks for it.
 
 use super::http1::{ClientEvent, Http1Client};
-use super::http2::{Http2Client, Http2Settings};
+use super::http2::{Http2Client, Http2Session, Http2Settings};
 use crate::headers::HeaderMap;
 
 pub enum UpstreamCodec {
@@ -129,12 +129,28 @@ impl UpstreamCodec {
     }
   }
 
-  /// The connection can carry another request. An HTTP/2 connection carries one stream, as it
-  /// cannot go back to the TCP connection pool with the state of its session.
-  pub fn reusable(&self) -> bool {
+  /// The connection can carry another request. An HTTP/2 connection goes back to the TCP
+  /// connection pool with its session, which [`UpstreamCodec::park`] gives.
+  pub fn reusable(&mut self) -> bool {
     match self {
       UpstreamCodec::Http1(c) => c.reusable(),
-      UpstreamCodec::Http2(_) => false,
+      UpstreamCodec::Http2(c) => c.reusable(),
+    }
+  }
+
+  /// The session an HTTP/2 connection keeps for its next stream, with what the codec still has to
+  /// write in `out`.
+  pub fn park(&mut self, out: &mut Vec<u8>) -> Option<Http2Session> {
+    match self {
+      UpstreamCodec::Http1(_) => None,
+      UpstreamCodec::Http2(c) => c.park(out),
+    }
+  }
+
+  /// Starts an HTTP/2 connection on the session of its stream before.
+  pub fn resume(&mut self, session: Http2Session, out: &mut Vec<u8>) {
+    if let UpstreamCodec::Http2(c) = self {
+      c.resume(session, out);
     }
   }
 
