@@ -2678,6 +2678,65 @@ fn overload_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ("overload_load_shed_codec_creation_h2", vec![h2("/")]),
       ],
     ),
+    (
+      overloaded(
+        r#"  loadshed_points:
+  - name: envoy.load_shed_points.http1_server_abort_dispatch
+    triggers:
+    - name: envoy.resource_monitors.injected_resource
+      threshold: {value: 0.5}"#,
+        "",
+      ),
+      vec![
+        ("overload_load_shed_h1_abort_dispatch", vec![get("/")]),
+        ("overload_load_shed_h1_abort_dispatch_h2", vec![h2("/")]),
+      ],
+    ),
+    (
+      overloaded(
+        r#"  loadshed_points:
+  - name: envoy.load_shed_points.http2_server_go_away_on_dispatch
+    triggers:
+    - name: envoy.resource_monitors.injected_resource
+      threshold: {value: 0.5}"#,
+        "drain_timeout: 0.1s",
+      ),
+      vec![
+        ("overload_load_shed_go_away", vec![get("/1"), get("/2")]),
+        ("overload_load_shed_go_away_h2", vec![h2("/1"), h2("/2")]),
+      ],
+    ),
+    (
+      overloaded(
+        r#"  loadshed_points:
+  - name: envoy.load_shed_points.http2_server_go_away_and_close_on_dispatch
+    triggers:
+    - name: envoy.resource_monitors.injected_resource
+      threshold: {value: 0.5}"#,
+        "",
+      ),
+      vec![
+        ("overload_load_shed_go_away_and_close", vec![get("/")]),
+        ("overload_load_shed_go_away_and_close_h2", vec![h2("/")]),
+      ],
+    ),
+    (
+      overloaded(
+        r#"  loadshed_points:
+  - name: envoy.load_shed_points.http2_server_reset_stream_on_begin_headers
+    triggers:
+    - name: envoy.resource_monitors.injected_resource
+      threshold: {value: 0.5}"#,
+        "",
+      ),
+      vec![
+        ("overload_load_shed_reset_on_begin_headers", vec![get("/")]),
+        (
+          "overload_load_shed_reset_on_begin_headers_h2",
+          vec![h2("/1"), h2("/2")],
+        ),
+      ],
+    ),
   ]
 }
 

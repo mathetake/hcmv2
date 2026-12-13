@@ -15,6 +15,18 @@ pub struct Overload {
   pub decode_headers: Option<Arc<dyn EnvoyLoadShedPoint>>,
   /// `envoy.load_shed_points.hcm_ondata_creating_codec`: a connection closes on its first data.
   pub codec_creation: Option<Arc<dyn EnvoyLoadShedPoint>>,
+  /// `envoy.load_shed_points.http1_server_abort_dispatch`: an HTTP/1 connection replies 500 to
+  /// what it reads, and closes.
+  pub abort_dispatch: Option<Arc<dyn EnvoyLoadShedPoint>>,
+  /// `envoy.load_shed_points.http2_server_go_away_on_dispatch`: a connection drains on what it
+  /// reads.
+  pub go_away: Option<Arc<dyn EnvoyLoadShedPoint>>,
+  /// `envoy.load_shed_points.http2_server_go_away_and_close_on_dispatch`: a connection goes away
+  /// and closes on what it reads.
+  pub go_away_and_close: Option<Arc<dyn EnvoyLoadShedPoint>>,
+  /// `envoy.load_shed_points.http2_server_reset_stream_on_begin_headers`: an HTTP/2 stream is
+  /// refused.
+  pub reset_on_begin_headers: Option<Arc<dyn EnvoyLoadShedPoint>>,
   pub append_local_overload: bool,
 }
 
@@ -24,6 +36,12 @@ impl Overload {
     Self {
       decode_headers: point("envoy.load_shed_points.http_connection_manager_decode_headers"),
       codec_creation: point("envoy.load_shed_points.hcm_ondata_creating_codec"),
+      abort_dispatch: point("envoy.load_shed_points.http1_server_abort_dispatch"),
+      go_away: point("envoy.load_shed_points.http2_server_go_away_on_dispatch"),
+      go_away_and_close: point("envoy.load_shed_points.http2_server_go_away_and_close_on_dispatch"),
+      reset_on_begin_headers: point(
+        "envoy.load_shed_points.http2_server_reset_stream_on_begin_headers",
+      ),
       append_local_overload,
     }
   }
@@ -49,17 +67,25 @@ pub(crate) mod tests {
   use super::*;
   use std::sync::atomic::{AtomicU32, Ordering};
 
-  /// A load shed point that sheds while `shed`, counting the checks.
+  /// A load shed point that sheds while `shed`, or from its check `shed_from` on, counting the
+  /// checks.
   #[derive(Default)]
   pub(crate) struct FakePoint {
     pub shed: bool,
+    pub shed_from: Option<u32>,
     pub checks: AtomicU32,
+  }
+
+  impl FakePoint {
+    pub fn checked(&self) -> u32 {
+      self.checks.load(Ordering::Relaxed)
+    }
   }
 
   impl EnvoyLoadShedPoint for FakePoint {
     fn should_shed_load(&self) -> bool {
-      self.checks.fetch_add(1, Ordering::Relaxed);
-      self.shed
+      let check = self.checks.fetch_add(1, Ordering::Relaxed);
+      self.shed || self.shed_from.is_some_and(|from| check >= from)
     }
   }
 
@@ -83,13 +109,21 @@ pub(crate) mod tests {
       ..FakePoint::default()
     }));
     assert!(sheds(&shedding));
-    assert_eq!(point.checks.load(Ordering::Relaxed), 1);
+    assert_eq!(point.checked(), 1);
+    let later: Option<Arc<dyn EnvoyLoadShedPoint>> = Some(Arc::new(FakePoint {
+      shed_from: Some(1),
+      ..FakePoint::default()
+    }));
+    assert!(!sheds(&later));
+    assert!(sheds(&later));
   }
 
   #[test]
   fn points_come_from_the_configuration_env() {
     let overload = Overload::new(true);
     assert!(overload.decode_headers.is_none() && overload.codec_creation.is_none());
+    assert!(overload.abort_dispatch.is_none() && overload.go_away.is_none());
+    assert!(overload.go_away_and_close.is_none() && overload.reset_on_begin_headers.is_none());
     assert!(overload.append_local_overload);
   }
 }

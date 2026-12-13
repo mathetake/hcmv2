@@ -32,6 +32,10 @@ pub const FEATURES: &[(&str, bool)] = &[
     true,
   ),
   (
+    "envoy.reloadable_features.http2_fix_goaway_loadshed_point",
+    true,
+  ),
+  (
     "envoy.reloadable_features.http_pause_generic_upgrade_request_body",
     true,
   ),

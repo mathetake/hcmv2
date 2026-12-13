@@ -59,14 +59,17 @@ mod shadow;
 
 pub use router_stats::{ClusterStat, HostStat, RouteStat, RouterStat};
 
-/// Time and identifiers, injectable for tests.
 /// The HCM's `DrainCloseRampFactor`: a response drains the connection with a probability that
 /// grows over this part of the drain time.
 pub const DRAIN_CLOSE_RAMP_FACTOR: f64 = 0.5;
 /// The HCM's `ProactiveDrainWindowStart`: the part of the drain time after which a connection
 /// drains on its own.
 pub const PROACTIVE_DRAIN_WINDOW_START: f64 = 2.0 / 3.0;
+/// The details `handleCodecOverloadError` gives at `http2_server_go_away_and_close_on_dispatch`.
+pub const GO_AWAY_AND_CLOSE_DETAILS: &str =
+  "overload_error:Load_shed_point_http2_server_go_away_and_close_on_dispatch_triggered";
 
+/// Time and identifiers, injectable for tests.
 pub trait Environment: Send + Sync {
   fn now_millis(&self) -> u64;
   /// A monotonic clock in milliseconds, for timers.
@@ -947,14 +950,13 @@ impl Connection {
   }
 
   pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
-    let stats = &self.shared.settings.stats;
-    stats.add(Stat::DownstreamCxRxBytesTotal, data.len() as u64);
-    if !self.closed && !std::mem::replace(&mut self.codec_made, true) {
-      stats.inc(Stat::DownstreamCxHttp1Total);
-      stats.inc(Stat::DownstreamCxHttp1Active);
-    }
+    self.receive(data);
     if !self.closed {
       self.saw_data |= !data.is_empty();
+      if !data.is_empty() && crate::overload::sheds(&self.shared.settings.overload.abort_dispatch) {
+        self.overload_error();
+        return self.take_actions();
+      }
       self.codec.dispatch(data, end_stream);
       self.dispatching = true;
       self.pump();
@@ -2033,6 +2035,84 @@ impl Connection {
     self.take_actions()
   }
 
+  /// The bytes `data` arrived, for the codec, which the first of them makes.
+  fn receive(&mut self, data: &[u8]) {
+    let stats = &self.shared.settings.stats;
+    stats.add(Stat::DownstreamCxRxBytesTotal, data.len() as u64);
+    if !self.closed && !std::mem::replace(&mut self.codec_made, true) {
+      stats.inc(Stat::DownstreamCxHttp1Total);
+      stats.inc(Stat::DownstreamCxHttp1Active);
+    }
+  }
+
+  /// `sendGoAwayAndClose(graceful)` at `http2_server_go_away_on_dispatch`: the connection
+  /// drains, unless it went away before.
+  pub fn go_away_on_dispatch(&mut self) {
+    if !std::mem::replace(&mut self.go_away_sent, true) && !self.draining && !self.closing {
+      self.start_drain();
+    }
+  }
+
+  /// `http2_server_go_away_and_close_on_dispatch`: `sendGoAwayAndClose`, then
+  /// `handleCodecOverloadError`, without dispatching `data`.
+  pub fn go_away_and_close(&mut self, data: &[u8]) -> Vec<Action> {
+    self.receive(data);
+    if !self.closed {
+      let sent = std::mem::replace(&mut self.go_away_sent, true);
+      self.reset_going_away(sent);
+      self.close_going_away();
+    }
+    self.take_actions()
+  }
+
+  /// `resetAllStreams` as the connection goes away and closes at a load shed point: with
+  /// `forced_goaway`, or once it `went_away` before, as the overload error closes it.
+  pub fn reset_going_away(&mut self, went_away: bool) {
+    if let Some(s) = self.stream.as_mut() {
+      let info = &mut s.chain.state_mut().info;
+      if went_away {
+        info.set_flag(ResponseFlag::OverloadManager);
+        info.set_details(GO_AWAY_AND_CLOSE_DETAILS);
+      } else {
+        info.set_details("forced_goaway");
+      }
+    }
+  }
+
+  /// `sendOverloadError` at `http1_server_abort_dispatch`, then `handleCodecOverloadError`: the
+  /// stream, made if there is none, gets a 500, and the connection closes.
+  fn overload_error(&mut self) {
+    self
+      .shared
+      .settings
+      .stats
+      .inc(Stat::DownstreamRqOverloadClose);
+    if self.stream.is_none() {
+      self.stream = Some(self.new_stream(
+        0,
+        None,
+        false,
+        false,
+        None,
+        self.shared.routes.snapshot().into(),
+      ));
+      self.count_stream();
+    }
+    let request_done = self.last_byte_received();
+    if let Some(s) = self.stream.as_mut() {
+      let started = s.chain.response_started();
+      let info = &mut s.chain.state_mut().info;
+      if started {
+        info.set_flag(ResponseFlag::OverloadManager);
+        info.set_details("overload");
+      } else if !request_done {
+        // The codec resets the stream its reply ended before the request.
+        info.set_flag(ResponseFlag::DownstreamProtocolError);
+      }
+    }
+    self.error_reply(500, b"Internal Server Error".to_vec(), "overload");
+  }
+
   fn close_with(&mut self, delayed: bool) {
     if !self.closed {
       self.closed = true;
@@ -2605,14 +2685,18 @@ impl Connection {
       self.close_with(true);
       return true;
     }
-    // `sendGoAwayAndClose` closes the connection with the stream still in it.
+    self.close_going_away();
+    true
+  }
+
+  /// `sendGoAwayAndClose` closes the connection with the stream still in it.
+  fn close_going_away(&mut self) {
     if self.stream.is_some() || self.stream_begun {
       let stats = &self.shared.settings.stats;
       stats.inc(Stat::DownstreamCxDestroyLocalActiveRq);
       stats.inc(Stat::DownstreamCxDestroyActiveRq);
     }
     self.close_with(true);
-    true
   }
 
   fn apply(&mut self, outputs: Vec<ChainOutput>) {
@@ -5625,8 +5709,15 @@ mod tests {
     c: &mut Connection,
     f: impl FnOnce(&mut Connection),
   ) -> std::collections::BTreeMap<&'static str, i64> {
-    use crate::metrics::Update;
     crate::downstream::scoped(d, || f(c));
+    tally(d)
+  }
+
+  /// The stats changes `d` holds, by name.
+  fn tally(
+    d: &mut crate::downstream::tests::FakeConnection,
+  ) -> std::collections::BTreeMap<&'static str, i64> {
+    use crate::metrics::Update;
     let mut out = std::collections::BTreeMap::new();
     for (id, update) in std::mem::take(&mut d.metrics) {
       let change = match update {
@@ -14498,6 +14589,227 @@ mod tests {
       m.on_downstream_data(b"", false);
       assert_eq!(point.checks.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
+
+    fn shedding_from(check: u32) -> Arc<FakePoint> {
+      Arc::new(FakePoint {
+        shed_from: Some(check),
+        ..FakePoint::default()
+      })
+    }
+
+    const LOGGED: &str = "%RESPONSE_CODE% %RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%\n";
+
+    fn logged_settings(overload: Overload) -> (Settings, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = super::access_logs::config_with(None, LOGGED);
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        access_logs: vec![Arc::new(log)],
+        ..settings(overload)
+      };
+      (settings, sink)
+    }
+
+    fn logged_manager(overload: Overload) -> (ConnectionManager, Arc<Mutex<Vec<u8>>>) {
+      let (settings, sink) = logged_settings(overload);
+      let (shared, ..) = shared_with_chain(vec![Behavior::Pass], route_to("backend"), settings);
+      (ConnectionManager::new(shared), sink)
+    }
+
+    const POST: &[u8] = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nab";
+
+    #[test]
+    fn the_abort_dispatch_point_replies_500_to_what_it_reads_and_closes() {
+      let point = shedding(true);
+      let (settings, sink) = logged_settings(Overload {
+        abort_dispatch: Some(point.clone()),
+        ..Overload::default()
+      });
+      let (mut c, log, _) = connection_with_clock(Behavior::Pass, route_to("backend"), settings);
+      let (t, stats) = request(&mut c, &mut FakeConnection::default());
+      assert!(
+        t.starts_with("DOWN:HTTP/1.1 500 Internal Server Error\r\n"),
+        "{t}"
+      );
+      assert!(
+        t.ends_with("\r\n\r\nInternal Server ErrorCLOSE_DELAYED"),
+        "{t}"
+      );
+      assert!(!t.contains("CONNECT"), "{t}");
+      assert_eq!(
+        *log.lock().unwrap(),
+        [
+          "local_reply(500)",
+          "resp_headers(false)",
+          "resp_body(true)",
+          "complete"
+        ],
+        "the filters see the reply only"
+      );
+      assert_eq!(point.checked(), 1);
+      assert_eq!(stats.get("downstream_rq_overload_close"), Some(&1));
+      assert_eq!(stats.get("downstream_rq_total"), Some(&1));
+      assert_eq!(stats.get("downstream_rq_5xx"), Some(&1));
+      assert_eq!(stats.get("downstream_cx_protocol_error"), None);
+      assert_eq!(super::access_logs::lines(&sink), ["500 DPE overload"]);
+    }
+
+    #[test]
+    fn the_abort_dispatch_point_after_the_response_started_closes_with_the_overload_flag() {
+      let point = shedding_from(1);
+      let (settings, sink) = logged_settings(Overload {
+        abort_dispatch: Some(point.clone()),
+        ..Overload::default()
+      });
+      let (mut c, ..) = connection_with_clock(Behavior::Pass, route_to("backend"), settings);
+      let mut d = FakeConnection::default();
+      let mut a = Vec::new();
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        send(c, POST, 1);
+        c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nok", false);
+        a = c.on_downstream_data(b"cd", false);
+        a.extend(c.on_close_event(true));
+      });
+      let t = text(&a);
+      assert!(t.contains(&"CLOSE_DELAYED".to_string()), "{t:?}");
+      assert!(!t.concat().contains(" 500 "), "{t:?}");
+      assert!(
+        !t.concat().contains("UP1:cd"),
+        "nothing is dispatched: {t:?}"
+      );
+      assert_eq!(point.checked(), 2);
+      assert_eq!(stats.get("downstream_rq_overload_close"), Some(&1));
+      assert_eq!(super::access_logs::lines(&sink), ["200 OM overload"]);
+    }
+
+    #[test]
+    fn the_abort_dispatch_point_is_checked_only_with_bytes() {
+      let point = shedding(true);
+      let (mut c, _) = with_overload(Overload {
+        abort_dispatch: Some(point.clone()),
+        ..Overload::default()
+      });
+      c.start();
+      c.on_downstream_data(b"", false);
+      assert_eq!(point.checked(), 0);
+    }
+
+    #[test]
+    fn the_go_away_point_drains_an_http1_connection_once() {
+      let point = shedding(true);
+      let (mut m, _) = logged_manager(Overload {
+        go_away: Some(point.clone()),
+        ..Overload::default()
+      });
+      let mut d = FakeConnection::default();
+      let mut a = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        m.start();
+        a = m.on_downstream_data(POST, false);
+        a.extend(m.on_downstream_data(b"cd", false));
+        m.on_upstream_ready(1);
+        a.extend(m.on_upstream_data(1, OK, false));
+      });
+      let t = text(&a);
+      assert_eq!(point.checked(), 2);
+      assert_eq!(t[0], "CONNECT1:backend", "the request goes on: {t:?}");
+      let drains = a
+        .iter()
+        .filter(
+          |a| matches!(a, Action::SetTimer { ms, .. } if *ms == test_settings().timeouts.drain_ms),
+        )
+        .count();
+      assert_eq!(drains, 1, "{t:?}");
+      assert!(t.concat().contains("\r\nconnection: close\r\n"), "{t:?}");
+    }
+
+    #[test]
+    fn the_go_away_and_close_point_closes_an_http1_connection_without_dispatching() {
+      let point = shedding(true);
+      let (mut m, sink) = logged_manager(Overload {
+        go_away_and_close: Some(point.clone()),
+        go_away: Some(shedding(true)),
+        ..Overload::default()
+      });
+      let mut d = FakeConnection::default();
+      let mut a = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        m.start();
+        a = m.on_downstream_data(GET, false);
+        a.extend(m.on_close_event(true));
+      });
+      assert_eq!(text(&a), ["CLOSE_DELAYED"]);
+      assert!(super::access_logs::lines(&sink).is_empty());
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("downstream_cx_http1_total"), Some(&1));
+      assert_eq!(stats.get("downstream_rq_overload_close"), None);
+      assert_eq!(stats.get("downstream_rq_total"), None);
+    }
+
+    #[test]
+    fn going_away_and_closing_resets_the_stream_with_forced_goaway() {
+      let (mut m, sink) = logged_manager(Overload {
+        go_away_and_close: Some(shedding_from(1)),
+        ..Overload::default()
+      });
+      let mut d = FakeConnection::default();
+      let mut a = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        m.start();
+        m.on_downstream_data(POST, false);
+        a = m.on_downstream_data(b"cd", false);
+        a.extend(m.on_close_event(true));
+      });
+      let t = text(&a);
+      assert!(t.contains(&"CLOSE_DELAYED".to_string()), "{t:?}");
+      assert!(!t.concat().contains("UP1:cd"), "{t:?}");
+      assert_eq!(super::access_logs::lines(&sink), ["0 - forced_goaway"]);
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("downstream_cx_destroy_local_active_rq"), Some(&1));
+    }
+
+    #[test]
+    fn going_away_and_closing_after_going_away_closes_as_an_overload_error() {
+      let (mut m, sink) = logged_manager(Overload {
+        go_away_and_close: Some(shedding_from(1)),
+        go_away: Some(shedding(true)),
+        ..Overload::default()
+      });
+      let mut d = FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        m.start();
+        m.on_downstream_data(POST, false);
+        m.on_downstream_data(b"cd", false);
+        m.on_close_event(true);
+      });
+      assert_eq!(
+        super::access_logs::lines(&sink),
+        [format!("0 OM {GO_AWAY_AND_CLOSE_DETAILS}")]
+      );
+    }
+
+    #[test]
+    fn the_go_away_points_are_the_http2_codec_s_alone_before_the_fix() {
+      let legacy = [(
+        "envoy.reloadable_features.http2_fix_goaway_loadshed_point",
+        crate::runtime::tests::Value::Bool(false),
+      )];
+      crate::runtime::tests::with_values(&legacy, || {
+        let close = shedding(true);
+        let (mut m, _) = logged_manager(Overload {
+          go_away_and_close: Some(close.clone()),
+          go_away: Some(shedding(true)),
+          ..Overload::default()
+        });
+        m.start();
+        assert_eq!(
+          text(&m.on_downstream_data(GET, false)),
+          ["CONNECT1:backend"]
+        );
+        assert_eq!(close.checked(), 0);
+      });
+    }
   }
 
   mod http2 {
@@ -15469,6 +15781,236 @@ mod tests {
         text(&a)
       );
       assert!(c.is_closed());
+    }
+
+    fn shed_manager(
+      overload: crate::overload::Overload,
+    ) -> (ConnectionManager, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = super::access_logs::config_with(
+        None,
+        "%RESPONSE_CODE% %RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        overload,
+        access_logs: vec![Arc::new(log)],
+        stats: Stats::indexed(),
+        timeouts: TimeoutSettings {
+          drain_ms: 10,
+          ..TimeoutSettings::none()
+        },
+        ..http2_settings()
+      };
+      let (c, _) = manager_with(vec![Behavior::Pass], route_to("backend"), settings);
+      (c, sink)
+    }
+
+    fn shedding_from(check: u32) -> Arc<crate::overload::tests::FakePoint> {
+      Arc::new(crate::overload::tests::FakePoint {
+        shed_from: Some(check),
+        ..Default::default()
+      })
+    }
+
+    fn wire(actions: &[Action]) -> Vec<u8> {
+      actions
+        .iter()
+        .filter_map(|a| match a {
+          Action::Downstream(b) => Some(b.as_slice()),
+          _ => None,
+        })
+        .collect::<Vec<_>>()
+        .concat()
+    }
+
+    /// The last stream ids of the `GOAWAY` frames in `bytes`.
+    fn go_aways(bytes: &[u8]) -> Vec<u32> {
+      let mut out = Vec::new();
+      let mut rest = bytes;
+      while rest.len() >= 9 {
+        let len = u32::from_be_bytes([0, rest[0], rest[1], rest[2]]) as usize;
+        if rest[3] == 7 {
+          out.push(u32::from_be_bytes([rest[9], rest[10], rest[11], rest[12]]) & 0x7fff_ffff);
+        }
+        rest = &rest[9 + len ..];
+      }
+      out
+    }
+
+    fn connects(actions: &[Action]) -> usize {
+      text(actions)
+        .iter()
+        .filter(|t| t.starts_with("CONNECT"))
+        .count()
+    }
+
+    #[test]
+    fn the_go_away_and_close_point_goes_away_and_closes_before_the_preface_is_read() {
+      let point = shedding_from(0);
+      let (mut c, sink) = shed_manager(crate::overload::Overload {
+        go_away_and_close: Some(point.clone()),
+        ..Default::default()
+      });
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let mut client = TestClient::new();
+      let mut f = client.request(get("/"), true).0;
+      let mut a = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        a = c.on_downstream_data(&client.output(), false);
+        a.extend(c.on_close_event(true));
+      });
+      assert_eq!(text(&a).last().map(String::as_str), Some("CLOSE_DELAYED"));
+      assert_eq!(go_aways(&wire(&a)), [0x7fff_ffff, 0]);
+      assert_eq!(connects(&a), 0);
+      assert_eq!(point.checked(), 1);
+      assert_eq!(charged(&d, Stat::DownstreamCxHttp2Total), 1);
+      assert_eq!(charged(&d, Stat::DownstreamRqOverloadClose), 0);
+      assert_eq!(charged(&d, Stat::DownstreamRqTotal), 0);
+      assert!(super::access_logs::lines(&sink).is_empty());
+      deliver(a, &mut client);
+      assert!(
+        matches!(poll(&mut f), Poll::Ready(Err(_))),
+        "the client hears the GOAWAY"
+      );
+    }
+
+    #[test]
+    fn going_away_and_closing_resets_the_open_streams_with_forced_goaway() {
+      let (mut c, sink) = shed_manager(crate::overload::Overload {
+        go_away_and_close: Some(shedding_from(1)),
+        ..Default::default()
+      });
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let mut client = TestClient::new();
+      let mut a = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        let _f1 = client.request(get("/1"), true);
+        assert_eq!(connects(&exchange(&mut c, &mut client)), 1);
+        let _f2 = client.request(get("/2"), true);
+        a = c.on_downstream_data(&client.output(), false);
+        a.extend(c.on_close_event(true));
+      });
+      assert_eq!(go_aways(&wire(&a)), [0x7fff_ffff, 1]);
+      assert_eq!(connects(&a), 0);
+      assert_eq!(super::access_logs::lines(&sink), ["0 - forced_goaway"]);
+    }
+
+    #[test]
+    fn the_go_away_point_drains_an_http2_connection_once() {
+      let point = shedding_from(0);
+      let (mut c, _) = shed_manager(crate::overload::Overload {
+        go_away: Some(point.clone()),
+        ..Default::default()
+      });
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let mut client = TestClient::new();
+      let (mut first, mut second) = (Vec::new(), Vec::new());
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        let _f1 = client.request(get("/1"), true);
+        first = c.on_downstream_data(&client.output(), false);
+        let _f2 = client.request(get("/2"), true);
+        second = c.on_downstream_data(&client.output(), false);
+      });
+      assert!(timer(&first, 10).is_some(), "the drain sequence starts");
+      assert_eq!(go_aways(&wire(&first)), [0x7fff_ffff]);
+      assert_eq!(connects(&first), 1, "the stream goes on");
+      assert!(timer(&second, 10).is_none());
+      assert!(go_aways(&wire(&second)).is_empty());
+      assert_eq!(point.checked(), 2);
+    }
+
+    #[test]
+    fn the_reset_on_begin_headers_point_refuses_new_streams() {
+      let point = shedding_from(1);
+      let (mut c, sink) = shed_manager(crate::overload::Overload {
+        reset_on_begin_headers: Some(point.clone()),
+        ..Default::default()
+      });
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let mut client = TestClient::new();
+      let mut a = Vec::new();
+      let mut f2 = None;
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        let _f1 = client.request(get("/1"), true);
+        f2 = Some(client.request(get("/2"), true).0);
+        a = exchange(&mut c, &mut client);
+      });
+      assert_eq!(text(&a), [format!("CONNECT{S1}:backend")]);
+      assert_eq!(point.checked(), 2);
+      let Poll::Ready(Err(e)) = poll(f2.as_mut().unwrap()) else {
+        panic!("the second stream is refused");
+      };
+      assert_eq!(e.reason(), Some(h2::Reason::REFUSED_STREAM));
+      assert_eq!(charged(&d, Stat::DownstreamRqTotal), 1);
+      assert!(super::access_logs::lines(&sink).is_empty());
+    }
+
+    #[test]
+    fn before_the_fix_the_codec_goes_away_and_closing_is_an_overload_error() {
+      let legacy = [(
+        "envoy.reloadable_features.http2_fix_goaway_loadshed_point",
+        crate::runtime::tests::Value::Bool(false),
+      )];
+      crate::runtime::tests::with_values(&legacy, || {
+        let (mut c, sink) = shed_manager(crate::overload::Overload {
+          go_away_and_close: Some(shedding_from(1)),
+          ..Default::default()
+        });
+        let mut d = crate::downstream::tests::FakeConnection::default();
+        let mut client = TestClient::new();
+        let mut a = Vec::new();
+        crate::downstream::scoped(&mut d, || {
+          c.start();
+          let _f1 = client.request(get("/1"), true);
+          exchange(&mut c, &mut client);
+          let _f2 = client.request(get("/2"), true);
+          a = c.on_downstream_data(&client.output(), false);
+          a.extend(c.on_close_event(true));
+        });
+        assert_eq!(go_aways(&wire(&a)), [1]);
+        assert!(text(&a).contains(&"CLOSE_DELAYED".to_string()));
+        assert_eq!(charged(&d, Stat::DownstreamRqOverloadClose), 1);
+        assert_eq!(
+          super::access_logs::lines(&sink),
+          [format!("0 OM {}", super::super::GO_AWAY_AND_CLOSE_DETAILS)]
+        );
+      });
+    }
+
+    #[test]
+    fn before_the_fix_the_go_away_point_sends_the_codec_s_goaway_once() {
+      let legacy = [(
+        "envoy.reloadable_features.http2_fix_goaway_loadshed_point",
+        crate::runtime::tests::Value::Bool(false),
+      )];
+      crate::runtime::tests::with_values(&legacy, || {
+        let point = shedding_from(1);
+        let (mut c, _) = shed_manager(crate::overload::Overload {
+          go_away: Some(point.clone()),
+          ..Default::default()
+        });
+        let mut d = crate::downstream::tests::FakeConnection::default();
+        let mut client = TestClient::new();
+        let mut a = Vec::new();
+        crate::downstream::scoped(&mut d, || {
+          c.start();
+          let _f1 = client.request(get("/1"), true);
+          exchange(&mut c, &mut client);
+          let _f2 = client.request(get("/2"), true);
+          a = c.on_downstream_data(&client.output(), false);
+          let _f3 = client.request(get("/3"), true);
+          a.extend(c.on_downstream_data(&client.output(), false));
+        });
+        assert_eq!(go_aways(&wire(&a)), [1]);
+        assert!(timer(&a, 10).is_none(), "no drain sequence");
+        assert_eq!(connects(&a), 0, "streams after the GOAWAY are refused");
+        assert_eq!(point.checked(), 2);
+      });
     }
 
     #[test]

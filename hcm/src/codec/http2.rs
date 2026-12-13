@@ -5,6 +5,7 @@ use super::http1::ClientEvent;
 use super::{CodecError, StreamId};
 use crate::headers::HeaderMap;
 use bytes::Bytes;
+use envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint;
 use h2::server::{Connection, Handshake, SendResponse};
 use h2::{FlowControl, Reason, RecvStream, SendStream};
 use std::collections::{BTreeMap, VecDeque};
@@ -160,6 +161,8 @@ pub struct Http2Server {
   last_stream: u32,
   /// Whether new streams are refused, after the last `GOAWAY`.
   refusing: bool,
+  /// `http2_server_reset_stream_on_begin_headers`: a new stream is refused while it sheds load.
+  refuse_point: Option<Arc<dyn EnvoyLoadShedPoint>>,
 }
 
 impl Http2Server {
@@ -182,9 +185,14 @@ impl Http2Server {
       events: VecDeque::new(),
       last_stream: 0,
       refusing: false,
+      refuse_point: None,
     };
     server.drive();
     server
+  }
+
+  pub fn refuse_streams_at(&mut self, point: Option<Arc<dyn EnvoyLoadShedPoint>>) {
+    self.refuse_point = point;
   }
 
   /// Feeds downstream bytes. `end_stream` reports that the downstream half-closed.
@@ -339,7 +347,8 @@ impl Http2Server {
   /// Writes a `GOAWAY` frame with no error after what `h2` wrote, which sends one only with a
   /// `PING` or with every stream reset.
   fn go_away(&mut self, last_stream: u32) {
-    if !matches!(self.state, State::Open(_)) {
+    // While the client's preface is awaited, `h2` already wrote the `SETTINGS` a `GOAWAY` follows.
+    if matches!(self.state, State::Closed) {
       return;
     }
     self.drive();
@@ -418,6 +427,10 @@ impl Http2Server {
       return;
     }
     self.last_stream = self.last_stream.max(id);
+    if crate::overload::sheds(&self.refuse_point) {
+      respond.send_reset(Reason::REFUSED_STREAM);
+      return;
+    }
     let stream = StreamId::from(id);
     let (parts, mut recv) = request.into_parts();
     // `h2` keeps no order of pseudo-headers, so they are in the order clients send them.
@@ -1680,10 +1693,18 @@ mod tests {
   }
 
   #[test]
-  fn going_away_needs_an_open_connection() {
+  fn going_away_follows_the_settings_until_the_connection_closes() {
     let mut s = Http2Server::new(&Http2Settings::default());
-    s.take_output();
+    assert_eq!(s.take_output()[3], 4, "the SETTINGS come first");
     s.shutdown_notice();
+    assert_eq!(
+      s.take_output(),
+      [0, 0, 8, 7, 0, 0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff, 0, 0, 0, 0]
+    );
+    s.dispatch(b"not a preface at all, so the connection fails", false);
+    assert!(s.is_closed());
+    s.take_output();
+    s.go_away_now();
     assert!(s.take_output().is_empty());
   }
 }
