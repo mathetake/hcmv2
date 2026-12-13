@@ -81,7 +81,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
         note(
           "route.route",
           &[
-            ("flush_timeout", set(&a.flush_timeout)),
             ("early_data_policy", set(&a.early_data_policy)),
             (
               "retry_policy_typed_config",

@@ -121,6 +121,8 @@ pub struct H2Client {
   ended: Option<String>,
   /// Request streams kept open so that dropping them doesn't reset the stream.
   open: Vec<SendStream<Bytes>>,
+  /// The client never opens its streams' windows again.
+  hold: bool,
 }
 
 pub(crate) fn cx() -> Context<'static> {
@@ -129,8 +131,17 @@ pub(crate) fn cx() -> Context<'static> {
 
 impl H2Client {
   pub fn new(conn: TcpStream) -> Self {
+    Self::with_window(conn, None)
+  }
+
+  /// A client that gives each stream `window` bytes, if set, and never more.
+  pub fn with_window(conn: TcpStream, window: Option<u32>) -> Self {
     let io = MemIo::default();
-    let mut handshake = Box::pin(h2::client::handshake(io.clone()));
+    let mut builder = h2::client::Builder::new();
+    if let Some(w) = window {
+      builder.initial_window_size(w);
+    }
+    let mut handshake = Box::pin(builder.handshake::<_, Bytes>(io.clone()));
     let Poll::Ready(Ok((send, connection))) = handshake.as_mut().poll(&mut cx()) else {
       panic!("the client handshake needs no peer");
     };
@@ -141,6 +152,7 @@ impl H2Client {
       connection: Some(connection),
       ended: None,
       open: Vec::new(),
+      hold: window.is_some(),
     };
     c.drive();
     c
@@ -264,7 +276,7 @@ impl H2Client {
     let deadline = Instant::now() + timeout;
     loop {
       for e in exchanges.iter_mut() {
-        advance(e);
+        advance(e, self.hold);
       }
       if exchanges.iter().all(|e| matches!(e, Exchange::Done(_))) {
         break;
@@ -276,7 +288,7 @@ impl H2Client {
       self.drive();
       if !open && self.connection.is_none() {
         for e in exchanges.iter_mut() {
-          advance(e);
+          advance(e, self.hold);
         }
         break;
       }
@@ -326,7 +338,7 @@ impl H2Client {
   }
 }
 
-fn advance(e: &mut Exchange) {
+fn advance(e: &mut Exchange, hold: bool) {
   loop {
     match e {
       Exchange::Waiting(f) => match Pin::new(&mut *f).poll(&mut cx()) {
@@ -351,7 +363,9 @@ fn advance(e: &mut Exchange) {
         data,
       } => match body.poll_data(&mut cx()) {
         Poll::Ready(Some(Ok(d))) => {
-          let _ = body.flow_control().release_capacity(d.len());
+          if !hold {
+            let _ = body.flow_control().release_capacity(d.len());
+          }
           data.extend_from_slice(&d);
         },
         Poll::Ready(Some(Err(err))) => {

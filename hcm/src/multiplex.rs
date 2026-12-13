@@ -34,6 +34,8 @@ enum Timer {
   ProactiveDrain,
   KeepaliveSend,
   KeepaliveTimeout,
+  /// The stream's flush timer.
+  Flush(StreamId),
 }
 
 struct Stream {
@@ -288,6 +290,7 @@ impl Http2Connection {
             }
           },
           Timer::KeepaliveSend => self.send_keepalive(),
+          Timer::Flush(stream) => self.codec.flush_timeout(stream),
           Timer::KeepaliveTimeout => {
             self.shared.settings.stats.inc(Stat::Http2KeepaliveTimeout);
             self.abort("http2_ping_timeout");
@@ -508,6 +511,9 @@ impl Http2Connection {
     let Some(s) = self.streams.get_mut(&index) else {
       return;
     };
+    self
+      .codec
+      .set_flush_timeout(id, s.connection.flush_timeout_ms());
     for output in s.connection.take_stream_output() {
       match output {
         StreamOutput::Informational(h) => self.codec.encode_informational(id, &h),
@@ -749,21 +755,45 @@ impl Http2Connection {
     }
   }
 
+  /// Writes what the codec has for the client, then tells the streams whose response ended what
+  /// became of their end.
   fn flush(&mut self) {
     let out = self.codec.take_output();
     self.charge_codec();
-    if out.is_empty() {
+    let (start, stop) = self.codec.take_flush_timers();
+    for (stream, ms) in start {
+      self.arm(Timer::Flush(stream), ms);
+    }
+    for stream in stop {
+      self.disarm(Timer::Flush(stream));
+    }
+    if !out.is_empty() {
+      self
+        .shared
+        .settings
+        .stats
+        .add(Stat::DownstreamCxTxBytesTotal, out.len() as u64);
+      match self.actions.last_mut() {
+        Some(Action::Downstream(b)) => b.extend_from_slice(&out),
+        _ => self.actions.push(Action::Downstream(out)),
+      }
+    }
+    let ends = self.codec.take_stream_ends();
+    if ends.is_empty() {
       return;
     }
-    self
-      .shared
-      .settings
-      .stats
-      .add(Stat::DownstreamCxTxBytesTotal, out.len() as u64);
-    match self.actions.last_mut() {
-      Some(Action::Downstream(b)) => b.extend_from_slice(&out),
-      _ => self.actions.push(Action::Downstream(out)),
+    for (stream, end) in ends {
+      if let Some(i) = self.index_of_stream(stream) {
+        if let Some(s) = self.streams.get_mut(&i) {
+          let actions = s.connection.on_codec_end(end);
+          self.settle(i, actions);
+        }
+      }
     }
+    if !self.closed && self.closing && self.active_streams() == 0 {
+      self.close(true);
+    }
+    self.flush();
   }
 
   /// The downstream codec's `http2.*` stats.
@@ -776,6 +806,7 @@ impl Http2Connection {
       (Stat::Http2Trailers, counts.trailers),
       (Stat::Http2StreamRefusedErrors, counts.stream_refused_errors),
       (Stat::Http2GoawaySent, counts.goaway_sent),
+      (Stat::Http2TxFlushTimeout, counts.tx_flush_timeout),
     ] {
       if n > 0 {
         stats.add(stat, n);

@@ -297,6 +297,8 @@ struct Forward {
   grpc_timeout_offset_ms: Option<u64>,
   /// `idle_timeout`, which takes the place of the stream idle timeout; 0 turns it off.
   idle_timeout_ms: Option<u64>,
+  /// `flush_timeout`, which takes the place of the stream flush timeout.
+  flush_timeout_ms: Option<u64>,
   /// `max_stream_duration`, which also turns off the route timeout.
   max_stream_duration: Option<MaxStreamDuration>,
   cluster_not_found_status: u32,
@@ -1051,6 +1053,11 @@ impl RouteTable {
   /// The route's `idle_timeout`, which takes the place of the stream idle timeout.
   pub fn stream_idle_timeout(&self, s: &Selected) -> Option<u64> {
     self.forward(s).and_then(|(_, f)| f.idle_timeout_ms)
+  }
+
+  /// The route's `flush_timeout`, if it forwards and has one.
+  pub fn flush_timeout(&self, s: &Selected) -> Option<u64> {
+    self.forward(s).and_then(|(_, f)| f.flush_timeout_ms)
   }
 
   /// The headers that only internal requests may carry.
@@ -2480,6 +2487,7 @@ impl Forward {
       max_grpc_timeout_ms: ra.max_grpc_timeout.as_ref().map(millis),
       grpc_timeout_offset_ms: ra.grpc_timeout_offset.as_ref().map(millis),
       idle_timeout_ms: ra.idle_timeout.as_ref().map(millis),
+      flush_timeout_ms: ra.flush_timeout.as_ref().map(millis),
       max_stream_duration: ra.max_stream_duration.as_ref().map(|d| MaxStreamDuration {
         max_ms: d.max_stream_duration.as_ref().map(millis),
         header_max_ms: d.grpc_timeout_header_max.as_ref().map(millis),

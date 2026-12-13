@@ -1035,6 +1035,15 @@ const ROUTE_CONFIG: &str = r#"route_config:
     routes:
     - match: {path: "/only"}
       route: {cluster: backend}
+  - name: flush
+    domains: ["flush.example.com"]
+    routes:
+    - match: {prefix: "/fast"}
+      route: {cluster: backend, prefix_rewrite: "/echo", flush_timeout: 0.2s}
+    - match: {prefix: "/direct"}
+      direct_response: {status: 200, body: {inline_string: "0123456789abcdefghij"}}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: tracing
     domains: ["tracing.example.com"]
     routes:
@@ -2562,6 +2571,8 @@ pub struct Step {
   pub h2_timeout: Duration,
   /// The HTTP/2 client keeps reading as it waits, as a client that answers `PING`s does.
   pub awake: bool,
+  /// The window the HTTP/2 client gives each stream, which it never opens again.
+  pub h2_window: Option<u32>,
 }
 
 impl Step {
@@ -2575,6 +2586,7 @@ impl Step {
       h2: Vec::new(),
       h2_timeout: IO_TIMEOUT,
       awake: false,
+      h2_window: None,
     }
   }
 
@@ -2602,6 +2614,11 @@ impl Step {
     self
   }
 
+  pub fn h2_window(mut self, window: u32) -> Self {
+    self.h2_window = Some(window);
+    self
+  }
+
   pub fn responses(mut self, n: usize) -> Self {
     self.responses = n;
     self
@@ -2620,7 +2637,7 @@ pub struct ClientView {
 pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
   let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
   if steps.first().is_some_and(|s| !s.h2.is_empty()) {
-    let mut client = H2Client::new(conn);
+    let mut client = H2Client::with_window(conn, steps[0].h2_window);
     let mut responses = Vec::new();
     for step in steps {
       responses.extend(client.exchange(&step.h2, step.h2_timeout));

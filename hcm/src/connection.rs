@@ -4,7 +4,7 @@
 
 use crate::access_log::AccessLog;
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server, Http1Settings};
-use crate::codec::http2::{Http2Session, Http2Settings};
+use crate::codec::http2::{Http2Session, Http2Settings, StreamEnd};
 use crate::codec::stream::{DownstreamCodec, StreamCodec, StreamOutput};
 use crate::codec::upstream::UpstreamCodec;
 use crate::codec::{
@@ -526,6 +526,8 @@ pub struct Connection {
   inherited: Option<Inherited>,
   /// The stream idle timeout, which the route may change.
   stream_idle_ms: u64,
+  /// The HTTP/2 stream flush timeout, which the route may change.
+  flush_timeout_ms: u64,
   /// The stream has a max duration timer, armed or not.
   duration_timer: bool,
   /// The max stream duration the armed timer stands for.
@@ -583,6 +585,11 @@ pub struct Connection {
   destroyed: bool,
   /// Why HCM v2 closed the connection itself, which its stream's details name.
   local_close_reason: Option<&'static str>,
+  /// What the HTTP/2 codec made of the end of the stream's response.
+  codec_end: Option<StreamEnd>,
+  /// The stream is over but for its codec stream, as Envoy's zombie streams are, until the codec
+  /// writes its end or resets it.
+  awaiting_codec: bool,
   /// The downstream connection's write buffer is over its high watermark.
   downstream_above: bool,
   /// The flow control of the tries' upstream connections.
@@ -657,6 +664,7 @@ impl Connection {
       stream_start: (0, 0),
       inherited: None,
       stream_idle_ms: 0,
+      flush_timeout_ms: 0,
       duration_timer: false,
       duration_ms: 0,
       saw_data: false,
@@ -683,6 +691,8 @@ impl Connection {
       recreating: false,
       destroyed: false,
       local_close_reason: None,
+      codec_end: None,
+      awaiting_codec: false,
       downstream_above: false,
       filter_read_disabled: false,
       encoder_filter_above: false,
@@ -774,8 +784,12 @@ impl Connection {
     }
   }
 
-  /// An event of the stream this multiplexed connection serves.
+  /// An event of the stream this multiplexed connection serves, which a stream over but for its
+  /// codec stream takes no more of.
   pub fn on_stream_event(&mut self, event: ServerEvent) -> Vec<Action> {
+    if self.awaiting_codec {
+      return self.take_actions();
+    }
     if let (DownstreamCodec::Stream(s), false) = (&mut self.codec, self.closed) {
       s.push(event);
       self.dispatching = true;
@@ -802,6 +816,11 @@ impl Connection {
   }
 
   /// Whether the stream is over, with nothing of it left going: no upstream, mirror or callout.
+  /// The stream's HTTP/2 flush timeout, which its codec stream has.
+  pub fn flush_timeout_ms(&self) -> u64 {
+    self.flush_timeout_ms
+  }
+
   pub fn is_done(&self) -> bool {
     (self.closed || (self.requests > 0 && self.stream.is_none() && !self.stream_begun))
       && matches!(self.upstream, Upstream::None)
@@ -1757,6 +1776,10 @@ impl Connection {
     }
     if let Some(mut stream) = self.stream.take() {
       self.log_ended_tries(&mut stream);
+      // `onResetStream` of a zombie stream, which the connection manager did not reset.
+      if std::mem::take(&mut self.awaiting_codec) {
+        self.shared.settings.stats.inc(Stat::DownstreamRqRxReset);
+      }
       if remote {
         let info = &mut stream.chain.state_mut().info;
         info.set_flag(ResponseFlag::DownstreamConnectionTermination);
@@ -3136,7 +3159,7 @@ impl Connection {
             );
           }
           state.info.timing.first_downstream_tx = Some(now);
-          if end_stream {
+          if end_stream && !multiplexed {
             state.info.timing.last_downstream_tx = Some(now);
           }
           false
@@ -3145,7 +3168,7 @@ impl Connection {
           self.codec.encode_data(id, &data, end_stream, &mut buf);
           let info = &mut stream.chain.state_mut().info;
           info.bytes_sent += data.len() as u64;
-          if end_stream {
+          if end_stream && !multiplexed {
             info.timing.last_downstream_tx = Some(self.shared.env.monotonic_nanos());
           }
           false
@@ -3158,8 +3181,10 @@ impl Connection {
             .clone()
             .unwrap_or_default();
           self.codec.encode_trailers(id, &trailers, &mut buf);
-          let info = &mut stream.chain.state_mut().info;
-          info.timing.last_downstream_tx = Some(self.shared.env.monotonic_nanos());
+          if !multiplexed {
+            let info = &mut stream.chain.state_mut().info;
+            info.timing.last_downstream_tx = Some(self.shared.env.monotonic_nanos());
+          }
           false
         },
         ChainOutput::Reset => {
@@ -3465,6 +3490,8 @@ impl Connection {
   /// the start time of the stream it replaces.
   fn begin_stream(&mut self, recreated: bool) {
     self.stream_begun = true;
+    self.codec_end = None;
+    self.awaiting_codec = false;
     self.count_stream();
     self.idle_since_drain_start = false;
     self.clear_deadline(Timer::ConnectionIdle);
@@ -3480,6 +3507,7 @@ impl Connection {
       self.stream_began_ms = self.shared.env.monotonic_millis();
     }
     self.stream_idle_ms = t.stream_idle_ms;
+    self.flush_timeout_ms = t.stream_flush_ms;
     if t.stream_idle_ms > 0 {
       self.set_deadline(Timer::StreamIdle, t.stream_idle_ms);
     }
@@ -3548,6 +3576,11 @@ impl Connection {
       if ms == 0 {
         self.clear_deadline(Timer::StreamIdle);
       }
+    }
+    // The HCM sets a stream flush timeout at all times, so the route's idle timeout never stands in
+    // for it.
+    if let Some(ms) = routes.flush_timeout(&selected) {
+      self.flush_timeout_ms = ms;
     }
     let hcm_max_ms = self.shared.settings.timeouts.max_stream_duration_ms;
     let h = state.request_headers.get_or_insert_with(HeaderMap::new);
@@ -4621,6 +4654,11 @@ impl Connection {
     if !stream.chain.response_ended() {
       return;
     }
+    if self.is_multiplexed() && self.codec_end.is_none() {
+      self.await_codec();
+      return;
+    }
+    self.awaiting_codec = false;
     let Some(mut stream) = self.stream.take() else {
       return;
     };
@@ -4644,6 +4682,51 @@ impl Connection {
     if self.closing || self.last_stream || self.codec.is_closed() {
       self.close_with(self.closing || self.dispatching);
     }
+  }
+
+  /// `doDeferredStreamDestroy` of a stream whose codec stream has not told it of its end: its
+  /// timers stop and its upstream is done with, and the rest waits for
+  /// [`Connection::on_codec_end`].
+  fn await_codec(&mut self) {
+    if std::mem::replace(&mut self.awaiting_codec, true) {
+      return;
+    }
+    self.end_stream_timers();
+    let Some(mut stream) = self.stream.take() else {
+      return;
+    };
+    self.log_ended_tries(&mut stream);
+    let reusable = stream.request_sent && stream.upstream_response_done && self.client.reusable();
+    self.stream = Some(stream);
+    self.cancel_streaming_shadows();
+    self.stop_router_timers();
+    self.finish_upstream(reusable);
+    self.close_hedges();
+  }
+
+  /// What the HTTP/2 codec made of the end of the stream's response. Its last byte is sent once
+  /// the end is written; a stream whose end is held back stays until it is written or reset,
+  /// unless its request is still going, which the connection manager reset the stream for.
+  pub fn on_codec_end(&mut self, end: StreamEnd) -> Vec<Action> {
+    let request_open = self
+      .stream
+      .as_ref()
+      .is_some_and(|s| s.chain.state().info.timing.last_downstream_rx.is_none());
+    match end {
+      StreamEnd::Written => {
+        let now = self.shared.env.monotonic_nanos();
+        if let Some(s) = self.stream.as_mut() {
+          s.chain.state_mut().info.timing.last_downstream_tx = Some(now);
+        }
+      },
+      StreamEnd::Held if !request_open => return self.take_actions(),
+      StreamEnd::Held | StreamEnd::Reset => {},
+    }
+    self.codec_end = Some(end);
+    if self.awaiting_codec {
+      self.maybe_finish();
+    }
+    self.take_actions()
   }
 
   /// `completeRequest`, then the filters' `onStreamComplete`.
@@ -16641,6 +16724,297 @@ mod tests {
         .iter()
         .any(|a| matches!(a, Action::SetTimer { ms: 9, .. })));
       assert!(!c.is_closed());
+    }
+
+    fn flush_manager(
+      stream_flush_ms: u64,
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+    ) -> (ConnectionManager, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = super::access_logs::config_with(
+        None,
+        "%RESPONSE_CODE% %RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS% %RESPONSE_TX_DURATION%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        stats: Stats::indexed(),
+        access_logs: vec![Arc::new(log)],
+        timeouts: TimeoutSettings {
+          stream_flush_ms,
+          ..TimeoutSettings::none()
+        },
+        ..http2_settings()
+      };
+      let (c, _) = manager_with(vec![Behavior::Pass], routes, settings);
+      (c, sink)
+    }
+
+    /// A response of ten bytes, of which the client's window of four leaves six waiting, and what
+    /// else `c` did as the response came.
+    fn waiting_response(
+      c: &mut ConnectionManager,
+      client: &mut TestClient,
+    ) -> (h2::client::ResponseFuture, Vec<Action>) {
+      c.start();
+      let (f, _kept) = client.request(get("/"), true);
+      let a = exchange(c, client);
+      pending(c, a);
+      c.on_upstream_ready(S1);
+      let a = c.on_upstream_data(
+        S1,
+        b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n0123456789",
+        false,
+      );
+      (f, deliver(a, client))
+    }
+
+    const INTERNAL_ERROR_RESET: [u8; 13] = [0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 2];
+
+    #[test]
+    fn a_response_left_waiting_for_the_window_is_reset_at_the_flush_timeout() {
+      let (mut c, sink) = flush_manager(9, route_to("backend"));
+      let mut client = TestClient::windowed(4);
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        let (_f, a) = waiting_response(&mut c, &mut client);
+        let flush = timer_of(&a, 9);
+        assert!(
+          sink.lock().unwrap().is_empty(),
+          "the stream waits for its codec stream"
+        );
+        let a = c.on_timer(flush);
+        assert!(
+          written(&a).ends_with(&INTERNAL_ERROR_RESET),
+          "{:?}",
+          text(&a)
+        );
+        assert_eq!(
+          String::from_utf8(sink.lock().unwrap().clone()).unwrap(),
+          "200 - via_upstream -\n",
+          "its last byte never went"
+        );
+        assert!(c.on_timer(flush).is_empty());
+      });
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("http2.tx_flush_timeout"), Some(&1), "{stats:?}");
+      assert_eq!(stats.get("http2.tx_reset"), Some(&1));
+      assert_eq!(stats.get("downstream_rq_tx_reset"), None);
+      assert_eq!(stats.get("downstream_rq_rx_reset"), None);
+      assert_eq!(stats.get("downstream_rq_active"), None);
+    }
+
+    #[test]
+    fn a_held_response_is_logged_once_written() {
+      let (mut c, sink) = flush_manager(0, route_to("backend"));
+      let mut client = TestClient::windowed(4);
+      let (mut f, _) = waiting_response(&mut c, &mut client);
+      assert!(sink.lock().unwrap().is_empty());
+      let Poll::Ready(Ok(r)) = poll(&mut f) else {
+        panic!("no response");
+      };
+      let mut body = r.into_body();
+      let mut cx = Context::from_waker(Waker::noop());
+      while !body.is_end_stream() {
+        let Poll::Ready(Some(Ok(d))) = body.poll_data(&mut cx) else {
+          panic!("no more body");
+        };
+        body.flow_control().release_capacity(d.len()).unwrap();
+        exchange(&mut c, &mut client);
+      }
+      let log = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+      assert!(log.starts_with("200 - via_upstream "), "{log}");
+      assert!(!log.ends_with(" -\n"), "{log}");
+    }
+
+    #[test]
+    fn a_held_response_whose_request_is_still_going_is_reset_and_logged_at_once() {
+      let (mut c, sink) = flush_manager(9, routes_with(|a| a.timeout = duration(0)));
+      let mut client = TestClient::windowed(4);
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        let request = http::Request::builder()
+          .method("POST")
+          .uri("http://h/")
+          .body(())
+          .unwrap();
+        let (_f, _kept) = client.request(request, false);
+        let a = exchange(&mut c, &mut client);
+        pending(&mut c, a);
+        c.on_upstream_ready(S1);
+        let a = c.on_upstream_data(
+          S1,
+          b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n0123456789",
+          false,
+        );
+        assert!(
+          written(&a).ends_with(&INTERNAL_ERROR_RESET),
+          "{:?}",
+          text(&a)
+        );
+        assert!(
+          !a.iter()
+            .any(|a| matches!(a, Action::SetTimer { ms: 9, .. })),
+          "{:?}",
+          text(&a)
+        );
+      });
+      assert_eq!(
+        String::from_utf8(sink.lock().unwrap().clone()).unwrap(),
+        "200 - via_upstream -\n"
+      );
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("http2.tx_flush_timeout"), None, "{stats:?}");
+      assert_eq!(stats.get("downstream_rq_rx_reset"), Some(&1));
+    }
+
+    #[test]
+    fn a_body_that_comes_after_the_reply_to_a_request_still_going_is_not_taken() {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = super::access_logs::config_with(None, "%RESPONSE_CODE% %BYTES_RECEIVED%\n");
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        access_logs: vec![Arc::new(log)],
+        ..http2_settings()
+      };
+      let (mut c, _) = manager_with(vec![Behavior::Deny], route_to("backend"), settings);
+      c.start();
+      let mut client = TestClient::new();
+      let request = http::Request::builder()
+        .method("POST")
+        .uri("http://h/")
+        .header("x-deny", "1")
+        .body(())
+        .unwrap();
+      let (_f, mut body) = client.request(request, false);
+      body.send_data(Bytes::from_static(b"ab"), false).unwrap();
+      exchange(&mut c, &mut client);
+      assert_eq!(
+        String::from_utf8(sink.lock().unwrap().clone()).unwrap(),
+        "403 0\n"
+      );
+    }
+
+    #[test]
+    fn a_held_response_ends_with_its_connection() {
+      let (mut c, sink) = flush_manager(0, route_to("backend"));
+      let mut client = TestClient::windowed(4);
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        let _kept = waiting_response(&mut c, &mut client);
+        c.on_close_event(false);
+      });
+      assert_eq!(
+        String::from_utf8(sink.lock().unwrap().clone()).unwrap(),
+        "200 DC downstream_remote_disconnect -\n"
+      );
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("downstream_rq_rx_reset"), Some(&1), "{stats:?}");
+      assert_eq!(stats.get("downstream_cx_destroy_active_rq"), Some(&1));
+    }
+
+    #[test]
+    fn the_client_resetting_a_held_response_ends_it() {
+      let (mut c, sink) = flush_manager(9, route_to("backend"));
+      let mut client = TestClient::windowed(4);
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        let (_f, mut kept) = client.request(get("/"), true);
+        let a = exchange(&mut c, &mut client);
+        pending(&mut c, a);
+        c.on_upstream_ready(S1);
+        let a = c.on_upstream_data(
+          S1,
+          b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n0123456789",
+          false,
+        );
+        let flush = timer_of(&deliver(a, &mut client), 9);
+        kept.send_reset(h2::Reason::CANCEL);
+        let a = exchange(&mut c, &mut client);
+        assert!(
+          a.iter()
+            .any(|a| matches!(a, Action::CancelTimer(t) if *t == flush)),
+          "{:?}",
+          text(&a)
+        );
+      });
+      assert_eq!(
+        String::from_utf8(sink.lock().unwrap().clone()).unwrap(),
+        "200 DR http2.remote_reset -\n"
+      );
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("downstream_rq_rx_reset"), Some(&1), "{stats:?}");
+      assert_eq!(stats.get("http2.rx_reset"), Some(&1));
+    }
+
+    #[test]
+    fn a_response_written_before_the_flush_timeout_stops_it() {
+      let (mut c, _) = flush_manager(9, route_to("backend"));
+      let mut client = TestClient::windowed(4);
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        let (mut f, a) = waiting_response(&mut c, &mut client);
+        let flush = timer_of(&a, 9);
+        let Poll::Ready(Ok(r)) = poll(&mut f) else {
+          panic!("no response");
+        };
+        let mut body = r.into_body();
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Some(Ok(d))) = body.poll_data(&mut cx) else {
+          panic!("no body");
+        };
+        assert_eq!(&d[..], b"0123");
+        let mut a = Vec::new();
+        let mut released = d.len();
+        while !body.is_end_stream() {
+          body.flow_control().release_capacity(released).unwrap();
+          a.extend(exchange(&mut c, &mut client));
+          let Poll::Ready(Some(Ok(d))) = body.poll_data(&mut cx) else {
+            panic!("no more body");
+          };
+          released = d.len();
+        }
+        assert!(
+          a.iter()
+            .any(|a| matches!(a, Action::CancelTimer(t) if *t == flush)),
+          "{:?}",
+          text(&a)
+        );
+        assert!(c.on_timer(flush).is_empty());
+      });
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("http2.tx_flush_timeout"), None, "{stats:?}");
+      assert_eq!(stats.get("http2.tx_reset"), None);
+    }
+
+    #[test]
+    fn the_route_s_flush_timeout_takes_the_place_of_the_connection_manager_s() {
+      let (mut c, _) = flush_manager(9, routes_with(|a| a.flush_timeout = duration(5)));
+      let mut client = TestClient::windowed(4);
+      let (_f, a) = waiting_response(&mut c, &mut client);
+      let flush = timer_of(&a, 5);
+      assert!(
+        !a.iter()
+          .any(|a| matches!(a, Action::SetTimer { ms: 9, .. })),
+        "{:?}",
+        text(&a)
+      );
+      assert!(written(&c.on_timer(flush)).ends_with(&INTERNAL_ERROR_RESET));
+    }
+
+    #[test]
+    fn without_a_flush_timeout_a_response_waits_for_the_window() {
+      let (mut c, _) = flush_manager(0, routes_with(|a| a.idle_timeout = duration(5)));
+      let mut client = TestClient::windowed(4);
+      let (mut f, a) = waiting_response(&mut c, &mut client);
+      assert!(
+        !a.iter().any(|a| matches!(a, Action::SetTimer { .. })),
+        "{:?}",
+        text(&a)
+      );
+      let (status, _, data, end) = response(&mut f);
+      assert_eq!((status, &data[..], end), (200, &b"0123"[..], false));
     }
 
     #[test]

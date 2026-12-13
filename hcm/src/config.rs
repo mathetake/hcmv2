@@ -155,6 +155,9 @@ pub struct TimeoutSettings {
   pub drain_jitter_ms: u64,
   /// `stream_idle_timeout`.
   pub stream_idle_ms: u64,
+  /// `stream_flush_timeout`, or else the stream idle timeout: how long the rest of an HTTP/2
+  /// response may wait for the client's window once it ended.
+  pub stream_flush_ms: u64,
   /// `request_timeout`: until the request is complete.
   pub request_ms: u64,
   /// `request_headers_timeout`: until the request headers are complete.
@@ -173,6 +176,7 @@ impl Default for TimeoutSettings {
       drain_ms: 5000,
       drain_jitter_ms: 0,
       stream_idle_ms: 300_000,
+      stream_flush_ms: 300_000,
       request_ms: 0,
       request_headers_ms: 0,
       max_stream_duration_ms: 0,
@@ -186,6 +190,7 @@ impl TimeoutSettings {
     Self {
       idle_ms: 0,
       stream_idle_ms: 0,
+      stream_flush_ms: 0,
       ..Default::default()
     }
   }
@@ -201,6 +206,7 @@ impl TimeoutSettings {
     };
     let drain_ms = ms(&hcm.drain_timeout, d.drain_ms);
     let duration_ms = ms(&common.max_connection_duration, 0);
+    let stream_idle_ms = ms(&hcm.stream_idle_timeout, d.stream_idle_ms);
     Self {
       idle_ms: ms(&common.idle_timeout, d.idle_ms),
       max_connection_duration_ms: duration_ms,
@@ -211,7 +217,8 @@ impl TimeoutSettings {
       http1_safe_max_connection_duration: hcm.http1_safe_max_connection_duration,
       drain_ms,
       drain_jitter_ms: jitter(drain_ms, &hcm.drain_timeout_jitter),
-      stream_idle_ms: ms(&hcm.stream_idle_timeout, d.stream_idle_ms),
+      stream_idle_ms,
+      stream_flush_ms: ms(&hcm.stream_flush_timeout, stream_idle_ms),
       request_ms: ms(&hcm.request_timeout, 0),
       request_headers_ms: ms(&hcm.request_headers_timeout, 0),
       max_stream_duration_ms: ms(&common.max_stream_duration, 0),
@@ -1993,6 +2000,7 @@ mod tests {
         drain_ms: 100,
         drain_jitter_ms: 3,
         stream_idle_ms: 0,
+        stream_flush_ms: 10,
         request_ms: 7000,
         request_headers_ms: 250,
         max_stream_duration_ms: 1500,
@@ -2006,6 +2014,15 @@ mod tests {
     }));
     let c = parse(&hcm).unwrap();
     assert_eq!(c.timeouts.idle_ms, 3_600_000);
+    hcm.stream_flush_timeout = None;
+    hcm.stream_idle_timeout = pb(40);
+    assert_eq!(
+      parse(&hcm).unwrap().timeouts.stream_flush_ms,
+      40,
+      "the stream idle timeout stands in"
+    );
+    hcm.stream_idle_timeout = None;
+    assert_eq!(parse(&hcm).unwrap().timeouts.stream_flush_ms, 300_000);
     hcm.drain_timeout_jitter = Some(with(|p: &mut Percent| p.value = 0.0));
     assert_eq!(parse(&hcm).unwrap().timeouts.drain_jitter_ms, 0);
     hcm.drain_timeout = pb(0);

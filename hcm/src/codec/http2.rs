@@ -155,6 +155,32 @@ struct Stream {
   unreleased: usize,
   /// The body and trailers the stream received while read disabled.
   deferred: Vec<Http2Event>,
+  /// `setFlushTimeout`.
+  flush_timeout_ms: u64,
+}
+
+/// A stream whose response ended in the codec, until its end is written.
+struct Ending {
+  /// What sends the body, which a response of headers alone has none of.
+  send: Option<SendStream<Bytes>>,
+  flush_timeout_ms: u64,
+  /// The request was still going when the response ended.
+  request_open: bool,
+  /// Whether its end was found held back, after which it was told.
+  held: bool,
+  /// Whether its flush timer was asked for.
+  timed: bool,
+}
+
+/// What became of the end of a stream whose response ended in the codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamEnd {
+  /// The end was written: `onCodecEncodeComplete`.
+  Written,
+  /// The end waits for the client's window.
+  Held,
+  /// The codec reset the stream before its end was written: `onCodecLowLevelReset`.
+  Reset,
 }
 
 /// Headers HTTP/2 forbids, as they are about the HTTP/1 connection.
@@ -190,6 +216,12 @@ pub struct Http2Server {
   received_frames: bool,
   /// A `PING` ack was read since [`Http2Server::take_received`].
   received_ping_ack: bool,
+  /// The streams whose response ended but is not all written.
+  ending: BTreeMap<StreamId, Ending>,
+  /// The flush timers to start, with their timeouts, and to stop, since they were last taken.
+  flush_timers: (Vec<(StreamId, u64)>, Vec<StreamId>),
+  /// What became of the ends of streams, since it was last taken.
+  stream_ends: Vec<(StreamId, StreamEnd)>,
 }
 
 /// What Envoy's codec counts in its `http2.*` stats, since they were last taken.
@@ -200,11 +232,15 @@ pub struct Http2Counts {
   pub trailers: u64,
   pub stream_refused_errors: u64,
   pub goaway_sent: u64,
+  pub tx_flush_timeout: u64,
 }
 
+const DATA: u8 = 0;
+const HEADERS: u8 = 1;
 const RST_STREAM: u8 = 3;
 const PING: u8 = 6;
 const ACK: u8 = 1;
+const END_STREAM: u8 = 1;
 const CLIENT_PREFACE_LEN: usize = 24;
 
 /// A frame a [`FrameScanner`] read through.
@@ -212,8 +248,16 @@ const CLIENT_PREFACE_LEN: usize = 24;
 struct Frame {
   kind: u8,
   flags: u8,
+  stream: u32,
   /// The error code of a `RST_STREAM` frame.
   code: Option<u32>,
+}
+
+impl Frame {
+  /// Whether the frame ends its stream on the sender's side.
+  fn ends_stream(&self) -> bool {
+    self.kind == RST_STREAM || (matches!(self.kind, DATA | HEADERS) && self.flags & END_STREAM != 0)
+  }
 }
 
 /// Follows the frames of a byte stream across the chunks it comes in.
@@ -224,9 +268,9 @@ struct FrameScanner {
   header: Vec<u8>,
   /// The payload bytes of the frame being read that are still to come.
   left: usize,
-  /// The type and flags of the frame being read, and the error code of a `RST_STREAM` frame as far
-  /// as it has come.
-  current: Option<(u8, u8, Option<Vec<u8>>)>,
+  /// The type, flags and stream of the frame being read, and the error code of a `RST_STREAM`
+  /// frame as far as it has come.
+  current: Option<(u8, u8, u32, Option<Vec<u8>>)>,
 }
 
 impl FrameScanner {
@@ -245,11 +289,16 @@ impl FrameScanner {
     let mut frames = Vec::new();
     loop {
       if self.left == 0 {
-        if let Some((kind, flags, code)) = self.current.take() {
+        if let Some((kind, flags, stream, code)) = self.current.take() {
           let code = code
             .and_then(|c| <[u8; 4]>::try_from(&c[..]).ok())
             .map(u32::from_be_bytes);
-          frames.push(Frame { kind, flags, code });
+          frames.push(Frame {
+            kind,
+            flags,
+            stream,
+            code,
+          });
         }
         if bytes.is_empty() {
           break;
@@ -262,14 +311,15 @@ impl FrameScanner {
         }
         let h = std::mem::take(&mut self.header);
         self.left = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
-        self.current = Some((h[3], h[4], (h[3] == RST_STREAM).then(Vec::new)));
+        let stream = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
+        self.current = Some((h[3], h[4], stream, (h[3] == RST_STREAM).then(Vec::new)));
         continue;
       }
       if bytes.is_empty() {
         break;
       }
       let n = self.left.min(bytes.len());
-      if let Some((_, _, Some(code))) = self.current.as_mut() {
+      if let Some((_, _, _, Some(code))) = self.current.as_mut() {
         let wanted = 4usize.saturating_sub(code.len()).min(n);
         code.extend_from_slice(&bytes[.. wanted]);
       }
@@ -277,16 +327,6 @@ impl FrameScanner {
       bytes = &bytes[n ..];
     }
     frames
-  }
-
-  /// The error codes of the `RST_STREAM` frames that `bytes` completes.
-  fn resets(&mut self, bytes: &[u8]) -> Vec<u32> {
-    self
-      .frames(bytes)
-      .into_iter()
-      .filter(|f| f.kind == RST_STREAM)
-      .filter_map(|f| f.code)
-      .collect()
   }
 }
 
@@ -318,6 +358,9 @@ impl Http2Server {
       read: FrameScanner::after(CLIENT_PREFACE_LEN),
       received_frames: false,
       received_ping_ack: false,
+      ending: BTreeMap::new(),
+      flush_timers: Default::default(),
+      stream_ends: Vec::new(),
     };
     server.drive();
     server
@@ -329,11 +372,15 @@ impl Http2Server {
 
   /// Feeds downstream bytes. `end_stream` reports that the downstream half-closed.
   pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
+    let mut resets = Vec::new();
     for frame in self.read.frames(data) {
       if frame.kind == PING && frame.flags & ACK != 0 {
         self.received_ping_ack = true;
       } else {
         self.received_frames = true;
+      }
+      if frame.kind == RST_STREAM {
+        resets.push(StreamId::from(frame.stream));
       }
     }
     {
@@ -342,6 +389,21 @@ impl Http2Server {
       p.eof |= end_stream;
     }
     self.drive();
+    // `h2` drops a reset of a stream whose response ended, though the response waits for the
+    // window, where Envoy's codec closes the stream.
+    for id in resets {
+      let Some(e) = self.ending.remove(&id) else {
+        continue;
+      };
+      if e.timed {
+        self.flush_timers.1.push(id);
+      }
+      self.counts.rx_reset += 1;
+      self.events.push_back(Http2Event::Reset {
+        stream: id,
+        remote: true,
+      });
+    }
   }
 
   pub fn poll(&mut self) -> Option<Http2Event> {
@@ -399,16 +461,91 @@ impl Http2Server {
     None
   }
 
-  /// The bytes to write downstream.
+  /// The bytes to write downstream, after which the streams whose response ended learn what
+  /// became of their end. One held back gets a flush timer, as Envoy's codec's `onLocalEndStream`
+  /// does with pending data, unless its request is still going: Envoy's codec then resets it at its
+  /// next write, as the connection manager asked.
   pub fn take_output(&mut self) -> Vec<u8> {
-    let out = std::mem::take(&mut self.io.pipe().output);
-    for code in self.written.resets(&out) {
-      self.counts.tx_reset += 1;
-      if code == u32::from(Reason::REFUSED_STREAM) {
-        self.counts.stream_refused_errors += 1;
+    let mut out = Vec::new();
+    loop {
+      let chunk = std::mem::take(&mut self.io.pipe().output);
+      let mut ended = false;
+      for f in self.written.frames(&chunk) {
+        if f.kind == RST_STREAM {
+          self.counts.tx_reset += 1;
+          if f.code == Some(u32::from(Reason::REFUSED_STREAM)) {
+            self.counts.stream_refused_errors += 1;
+          }
+        }
+        if !f.ends_stream() {
+          continue;
+        }
+        let id = StreamId::from(f.stream);
+        if let Some(e) = self.ending.remove(&id) {
+          ended = true;
+          if e.timed {
+            self.flush_timers.1.push(id);
+          }
+          self.stream_ends.push((id, StreamEnd::Written));
+        }
       }
+      out.extend_from_slice(&chunk);
+      let mut reset = Vec::new();
+      for (id, e) in self.ending.iter_mut().filter(|(_, e)| !e.held) {
+        e.held = true;
+        self.stream_ends.push((*id, StreamEnd::Held));
+        if e.request_open {
+          reset.push(*id);
+        } else if e.flush_timeout_ms > 0 {
+          e.timed = true;
+          self.flush_timers.0.push((*id, e.flush_timeout_ms));
+        }
+      }
+      for id in reset {
+        if let Some(send) = self.ending.remove(&id).and_then(|e| e.send) {
+          ended = true;
+          let mut send = send;
+          send.send_reset(Reason::INTERNAL_ERROR);
+        }
+      }
+      // Once the last handle of a stream whose request is still going drops, `h2` resets it.
+      if !ended {
+        break;
+      }
+      self.drive();
     }
     out
+  }
+
+  /// What became of the ends of streams whose response ended, since this was last called.
+  pub fn take_stream_ends(&mut self) -> Vec<(StreamId, StreamEnd)> {
+    std::mem::take(&mut self.stream_ends)
+  }
+
+  /// `setFlushTimeout`: how long the rest of `stream`'s response may wait for the client's window
+  /// once it ended; 0 is for ever.
+  pub fn set_flush_timeout(&mut self, stream: StreamId, ms: u64) {
+    if let Some(s) = self.streams.get_mut(&stream) {
+      s.flush_timeout_ms = ms;
+    }
+  }
+
+  /// The flush timers to start, with their timeouts, and to stop, since they were last taken.
+  pub fn take_flush_timers(&mut self) -> (Vec<(StreamId, u64)>, Vec<StreamId>) {
+    std::mem::take(&mut self.flush_timers)
+  }
+
+  /// `onPendingFlushTimer`: what is left of `stream`'s response is dropped for a reset.
+  pub fn flush_timeout(&mut self, stream: StreamId) {
+    let Some(e) = self.ending.remove(&stream) else {
+      return;
+    };
+    self.counts.tx_flush_timeout += 1;
+    if let Some(mut send) = e.send {
+      send.send_reset(Reason::INTERNAL_ERROR);
+    }
+    self.stream_ends.push((stream, StreamEnd::Reset));
+    self.drive();
   }
 
   /// What the `http2.*` stats count since they were last taken, the bytes written included once
@@ -592,7 +729,18 @@ impl Http2Server {
   /// The response to `stream` is complete. Once it is written, `h2` resets the stream if its
   /// request is still going, as `doEndStream` does.
   fn finish(&mut self, stream: StreamId) {
-    self.streams.remove(&stream);
+    if let Some(s) = self.streams.remove(&stream) {
+      self.ending.insert(
+        stream,
+        Ending {
+          send: s.send,
+          flush_timeout_ms: s.flush_timeout_ms,
+          request_open: s.recv.is_some(),
+          held: false,
+          timed: false,
+        },
+      );
+    }
   }
 
   fn drive(&mut self) {
@@ -727,6 +875,7 @@ impl Http2Server {
         read_disabled: 0,
         unreleased: 0,
         deferred: Vec::new(),
+        flush_timeout_ms: 0,
       },
     );
   }
@@ -734,6 +883,29 @@ impl Http2Server {
   /// Reads the bodies, trailers and resets of the open streams.
   fn read_streams(&mut self, cx: &mut Context<'_>) -> bool {
     let mut progress = false;
+    let mut reset = Vec::new();
+    for (&id, e) in self.ending.iter_mut() {
+      let Some(Poll::Ready(r)) = e.send.as_mut().map(|s| s.poll_reset(cx)) else {
+        continue;
+      };
+      progress = true;
+      reset.push((id, e.timed));
+      if r.is_ok() {
+        self.counts.rx_reset += 1;
+        self.events.push_back(Http2Event::Reset {
+          stream: id,
+          remote: true,
+        });
+      } else {
+        self.stream_ends.push((id, StreamEnd::Reset));
+      }
+    }
+    for (id, timed) in reset {
+      self.ending.remove(&id);
+      if timed {
+        self.flush_timers.1.push(id);
+      }
+    }
     let mut gone = Vec::new();
     for (&id, s) in self.streams.iter_mut() {
       // While the request goes on, its body tells whether the peer or `h2` reset the stream, after
@@ -1314,16 +1486,28 @@ type ClientHandshake = dyn Future<
 #[cfg(test)]
 impl TestClient {
   pub fn new() -> Self {
+    Self::with(&h2::client::Builder::new())
+  }
+
+  /// A client that gives each stream a window of `window` bytes, and opens it again only for what
+  /// it releases.
+  pub fn windowed(window: u32) -> Self {
+    let mut client = h2::client::Builder::new();
+    client.initial_window_size(window);
+    Self::with(&client)
+  }
+
+  fn with(client: &h2::client::Builder) -> Self {
     Self {
       io: MemIo::default(),
       send: None,
       conn: None,
     }
-    .start()
+    .start(client)
   }
 
-  fn start(mut self) -> Self {
-    let mut hs: Pin<Box<ClientHandshake>> = Box::pin(h2::client::handshake(self.io.clone()));
+  fn start(mut self, client: &h2::client::Builder) -> Self {
+    let mut hs: Pin<Box<ClientHandshake>> = Box::pin(client.handshake(self.io.clone()));
     let mut cx = Context::from_waker(Waker::noop());
     if let Poll::Ready(Ok((send, conn))) = hs.as_mut().poll(&mut cx) {
       self.send = Some(send);
@@ -1393,9 +1577,21 @@ mod tests {
     }
 
     fn with(settings: &Http2Settings) -> Self {
+      Self::build(settings, &h2::client::Builder::new())
+    }
+
+    /// A peer whose client gives each stream a window of `window` bytes, and opens it again only
+    /// for what it releases.
+    fn windowed(window: u32) -> Self {
+      let mut client = h2::client::Builder::new();
+      client.initial_window_size(window);
+      Self::build(&Http2Settings::default(), &client)
+    }
+
+    fn build(settings: &Http2Settings, client: &h2::client::Builder) -> Self {
       let mut server = Http2Server::new(settings);
       let io = MemIo::default();
-      let mut handshake = Box::pin(h2::client::handshake(io.clone()));
+      let mut handshake = Box::pin(client.handshake(io.clone()));
       for _ in 0 .. 10 {
         if let Poll::Ready(r) = poll(&mut handshake) {
           let (send, conn) = r.unwrap();
@@ -2082,25 +2278,41 @@ mod tests {
   }
 
   #[test]
-  fn resets_are_found_in_frames_however_they_are_split() {
+  fn resets_and_stream_ends_are_found_in_frames_however_they_are_split() {
     let mut bytes = Vec::new();
     // SETTINGS, whose payload looks like the head of a RST_STREAM.
     bytes.extend_from_slice(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 0, 4, 3, 0, 0]);
     bytes.extend_from_slice(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 7]);
-    // An empty DATA frame, then a RST_STREAM too short to carry an error code.
+    // An empty DATA frame that ends its stream, then a RST_STREAM too short to carry an error code.
     bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 3]);
     bytes.extend_from_slice(&[0, 0, 0, 3, 0, 0, 0, 0, 5]);
     bytes.extend_from_slice(&[0, 0, 4, 3, 0, 0, 0, 0, 7, 0, 0, 0, 3]);
+    // HEADERS that do not end their stream, with the reserved bit of its id set.
+    bytes.extend_from_slice(&[0, 0, 0, 1, 4, 0x80, 0, 0, 9]);
+    let seen = |frames: Vec<Frame>| -> Vec<(u8, u32, Option<u32>, bool)> {
+      frames
+        .into_iter()
+        .map(|f| (f.kind, f.stream, f.code, f.ends_stream()))
+        .collect()
+    };
+    let expected = vec![
+      (4, 0, None, false),
+      (RST_STREAM, 1, Some(7), true),
+      (DATA, 3, None, true),
+      (RST_STREAM, 5, None, true),
+      (RST_STREAM, 7, Some(3), true),
+      (HEADERS, 9, None, false),
+    ];
     for at in 0 ..= bytes.len() {
       let mut scanner = FrameScanner::default();
-      let mut codes = scanner.resets(&bytes[.. at]);
-      codes.extend(scanner.resets(&bytes[at ..]));
-      assert_eq!(codes, [7, 3], "split at {at}");
+      let mut frames = scanner.frames(&bytes[.. at]);
+      frames.extend(scanner.frames(&bytes[at ..]));
+      assert_eq!(seen(frames), expected, "split at {at}");
     }
     let mut scanner = FrameScanner::default();
-    let codes: Vec<u32> = bytes.iter().flat_map(|b| scanner.resets(&[*b])).collect();
-    assert_eq!(codes, [7, 3]);
-    assert!(FrameScanner::default().resets(&[]).is_empty());
+    let frames: Vec<Frame> = bytes.iter().flat_map(|b| scanner.frames(&[*b])).collect();
+    assert_eq!(seen(frames), expected);
+    assert!(FrameScanner::default().frames(&[]).is_empty());
   }
 
   #[test]
@@ -2112,11 +2324,13 @@ mod tests {
       Frame {
         kind: 4,
         flags: 0,
+        stream: 0,
         code: None,
       },
       Frame {
         kind: PING,
         flags: ACK,
+        stream: 0,
         code: None,
       },
     ];
@@ -2126,6 +2340,216 @@ mod tests {
       frames.extend(scanner.frames(&bytes[at ..]));
       assert_eq!(frames, expected, "split at {at}");
     }
+  }
+
+  /// What came of `body`, released if `release` says so, until nothing more comes: the data, and
+  /// whether the body ended or the reason it was reset.
+  fn read(
+    peer: &mut Peer,
+    body: &mut RecvStream,
+    release: bool,
+  ) -> (Vec<u8>, Option<Result<(), Reason>>) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut data = Vec::new();
+    loop {
+      match body.poll_data(&mut cx) {
+        Poll::Ready(Some(Ok(d))) => {
+          data.extend_from_slice(&d);
+          if release {
+            let _ = body.flow_control().release_capacity(d.len());
+            peer.shuttle();
+          }
+        },
+        Poll::Ready(Some(Err(e))) => return (data, Some(Err(e.reason().unwrap()))),
+        Poll::Ready(None) => return (data, Some(Ok(()))),
+        Poll::Pending => return (data, None),
+      }
+    }
+  }
+
+  /// A windowed peer's response to its first request, ten bytes of body after the headers and
+  /// ending with `end`, which `ms` is the flush timeout of.
+  fn waiting_response(
+    request_ends: bool,
+    ms: u64,
+    end: impl FnOnce(&mut Http2Server),
+  ) -> (Peer, RecvStream, SendStream<Bytes>) {
+    let mut p = Peer::windowed(4);
+    let (mut response, request) = p.request(get("http://h/"), request_ends);
+    assert_eq!(p.events().len(), 1);
+    p.server.set_flush_timeout(1, ms);
+    p.server
+      .encode_headers(1, &headers(&[(":status", "200")]), false);
+    end(&mut p.server);
+    p.shuttle();
+    let Poll::Ready(Ok(r)) = poll(&mut response) else {
+      panic!("no response");
+    };
+    (p, r.into_body(), request)
+  }
+
+  #[test]
+  fn a_response_waiting_for_the_window_has_a_flush_timer_until_its_end_is_written() {
+    let (mut p, mut body, _request) =
+      waiting_response(true, 50, |s| s.encode_data(1, b"0123456789", true));
+    assert_eq!(p.server.take_flush_timers(), (vec![(1, 50)], vec![]));
+    assert_eq!(read(&mut p, &mut body, false), (b"0123".to_vec(), None));
+    assert_eq!(p.server.take_flush_timers(), (vec![], vec![]));
+    let _ = body.flow_control().release_capacity(4);
+    p.shuttle();
+    assert_eq!(
+      read(&mut p, &mut body, true),
+      (b"456789".to_vec(), Some(Ok(())))
+    );
+    assert_eq!(p.server.take_flush_timers(), (vec![], vec![1]));
+    assert!(p.server.ending.is_empty());
+    assert_eq!(p.server.take_counts(), Http2Counts::default());
+  }
+
+  #[test]
+  fn a_flush_timeout_resets_what_is_left_of_the_response() {
+    let (mut p, mut body, _request) = waiting_response(true, 50, |s| {
+      s.encode_data(1, b"0123456789", false);
+      s.encode_trailers(1, &headers(&[("x-t", "1")]));
+    });
+    assert_eq!(p.server.take_flush_timers(), (vec![(1, 50)], vec![]));
+    p.server.take_counts();
+    p.server.flush_timeout(1);
+    p.server.flush_timeout(1);
+    p.shuttle();
+    assert_eq!(
+      p.server.take_counts(),
+      Http2Counts {
+        tx_reset: 1,
+        tx_flush_timeout: 1,
+        ..Default::default()
+      }
+    );
+    assert_eq!(p.server.take_flush_timers(), (vec![], vec![]));
+    let (data, end) = read(&mut p, &mut body, true);
+    assert!(b"0123".starts_with(&data), "{data:?}");
+    assert_eq!(end, Some(Err(Reason::INTERNAL_ERROR)));
+  }
+
+  #[test]
+  fn a_response_written_at_once_needs_no_flush_timer() {
+    let mut p = Peer::new();
+    let (mut response, _) = p.request(get("http://h/"), true);
+    p.events();
+    p.server.set_flush_timeout(1, 50);
+    p.server
+      .encode_headers(1, &headers(&[(":status", "200")]), false);
+    p.server.encode_data(1, b"0123456789", true);
+    p.shuttle();
+    assert_eq!(body(&mut p, &mut response), (200, b"0123456789".to_vec()));
+    assert_eq!(p.server.take_flush_timers(), (vec![], vec![]));
+    assert!(p.server.ending.is_empty());
+    p.server.flush_timeout(1);
+    assert_eq!(p.server.take_counts().tx_flush_timeout, 0);
+  }
+
+  #[test]
+  fn without_a_flush_timeout_a_response_waits_for_the_window() {
+    let (mut p, mut body, _request) =
+      waiting_response(true, 0, |s| s.encode_data(1, b"0123456789", true));
+    assert_eq!(p.server.take_flush_timers(), (vec![], vec![]));
+    assert_eq!(read(&mut p, &mut body, false), (b"0123".to_vec(), None));
+    assert_eq!(p.server.ending.len(), 1);
+    let _ = body.flow_control().release_capacity(4);
+    p.shuttle();
+    assert_eq!(
+      read(&mut p, &mut body, true),
+      (b"456789".to_vec(), Some(Ok(())))
+    );
+    assert_eq!(p.server.take_flush_timers(), (vec![], vec![]));
+    assert!(p.server.ending.is_empty());
+  }
+
+  #[test]
+  fn a_held_response_whose_request_is_still_going_is_reset_at_once() {
+    let (mut p, mut body, _request) =
+      waiting_response(false, 50, |s| s.encode_data(1, b"0123456789", true));
+    assert_eq!(p.server.take_flush_timers(), (vec![], vec![]));
+    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Held)]);
+    assert_eq!(p.server.take_counts().tx_reset, 1);
+    let (data, end) = read(&mut p, &mut body, true);
+    assert!(b"0123".starts_with(&data), "{data:?}");
+    assert_eq!(end, Some(Err(Reason::INTERNAL_ERROR)));
+    assert!(p.server.ending.is_empty());
+  }
+
+  #[test]
+  fn a_written_response_whose_request_is_still_going_is_reset_after_its_end() {
+    let mut p = Peer::new();
+    let (mut response, mut request) = p.request(get("http://h/"), false);
+    p.events();
+    p.server
+      .encode_headers(1, &headers(&[(":status", "200")]), false);
+    p.server.encode_data(1, b"0123456789", true);
+    let out = p.server.take_output();
+    assert!(
+      out.ends_with(&[0, 0, 4, RST_STREAM, 0, 0, 0, 0, 1, 0, 0, 0, 0]),
+      "{out:?}"
+    );
+    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Written)]);
+    assert_eq!(p.server.take_counts().tx_reset, 1);
+    p.io.pipe().input.extend(out);
+    p.shuttle();
+    assert_eq!(body(&mut p, &mut response), (200, b"0123456789".to_vec()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+      request.poll_reset(&mut cx),
+      Poll::Ready(Ok(Reason::NO_ERROR))
+    ));
+  }
+
+  #[test]
+  fn streams_learn_what_became_of_their_end() {
+    let (mut p, mut body, _request) =
+      waiting_response(true, 50, |s| s.encode_data(1, b"0123456789", true));
+    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Held)]);
+    let _ = read(&mut p, &mut body, false);
+    assert_eq!(p.server.take_stream_ends(), [], "the window is not opened");
+    let _ = body.flow_control().release_capacity(4);
+    p.shuttle();
+    let _ = read(&mut p, &mut body, true);
+    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Written)]);
+
+    let (mut p, _body, _request) =
+      waiting_response(true, 50, |s| s.encode_data(1, b"0123456789", true));
+    p.server.take_stream_ends();
+    p.server.flush_timeout(1);
+    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Reset)]);
+
+    let mut p = Peer::new();
+    let _kept = p.request(get("http://h/"), true);
+    p.events();
+    p.server
+      .encode_headers(1, &headers(&[(":status", "204")]), true);
+    p.shuttle();
+    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Written)]);
+  }
+
+  #[test]
+  fn the_client_resetting_a_held_response_ends_it() {
+    let (mut p, _body, mut request) =
+      waiting_response(true, 50, |s| s.encode_data(1, b"0123456789", true));
+    assert_eq!(p.server.take_flush_timers(), (vec![(1, 50)], vec![]));
+    p.server.take_stream_ends();
+    p.server.take_counts();
+    request.send_reset(Reason::CANCEL);
+    p.shuttle();
+    assert!(matches!(
+      p.events()[..],
+      [Http2Event::Reset {
+        stream: 1,
+        remote: true
+      }]
+    ));
+    assert_eq!(p.server.take_flush_timers(), (vec![], vec![1]));
+    assert_eq!(p.server.take_stream_ends(), []);
+    assert_eq!(p.server.take_counts().rx_reset, 1);
+    assert!(p.server.ending.is_empty());
   }
 
   #[test]

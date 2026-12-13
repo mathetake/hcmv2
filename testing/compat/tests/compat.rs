@@ -3075,6 +3075,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(overload_cases())
     .chain(tracing_cases())
     .chain(keepalive_cases())
+    .chain(flush_timeout_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -3606,6 +3607,69 @@ fn keepalive_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ..Additions::default()
       },
       vec![("h2_keepalive_without_interval", vec![silent()])],
+    ),
+  ]
+}
+
+fn flush_timeout_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  // A response of twenty bytes to a client whose window takes ten.
+  let waiting = |path: &str, keep_open: bool, timeout: u64| {
+    let request = if path.starts_with("/direct") {
+      H2Request::get(path)
+    } else {
+      H2Request {
+        method: "POST".to_string(),
+        body: b"0123456789abcdefghij".to_vec(),
+        ..H2Request::get(path)
+      }
+    };
+    vec![Step::h2(vec![H2Request {
+      authority: "flush.example.com".to_string(),
+      keep_open,
+      ..request
+    }])
+    .h2_window(10)
+    .h2_timeout(Duration::from_millis(timeout))]
+  };
+  let hcm = |hcm| Additions {
+    hcm,
+    ..Additions::default()
+  };
+  vec![
+    (
+      hcm("stream_flush_timeout: 0.2s"),
+      vec![
+        (
+          "h2_flush_timeout_resets_a_waiting_response",
+          waiting("/echo", false, 1000),
+        ),
+        (
+          "h2_flush_timeout_after_a_direct_response",
+          waiting("/direct", false, 1000),
+        ),
+        (
+          "h2_flush_timeout_with_the_request_open",
+          waiting("/direct", true, 1000),
+        ),
+      ],
+    ),
+    (
+      hcm("stream_idle_timeout: 0.2s"),
+      vec![(
+        "h2_flush_timeout_from_the_stream_idle_timeout",
+        waiting("/echo", false, 1000),
+      )],
+    ),
+    (
+      Additions::default(),
+      vec![(
+        "h2_flush_timeout_of_the_route",
+        waiting("/fast", false, 1000),
+      )],
+    ),
+    (
+      hcm("stream_flush_timeout: 0s\nstream_idle_timeout: 0.2s"),
+      vec![("h2_flush_timeout_off", waiting("/echo", false, 600))],
     ),
   ]
 }
