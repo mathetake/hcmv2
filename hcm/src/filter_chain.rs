@@ -50,6 +50,11 @@ pub enum ChainOutput {
     response: Option<HeaderMap>,
     body: Vec<u8>,
   },
+  /// A buffer a filter streams in `direction` went over the limit, or drained to half of it after.
+  Watermark {
+    direction: Direction,
+    above: bool,
+  },
 }
 
 #[derive(Debug)]
@@ -109,6 +114,8 @@ struct DirState {
   streaming: bool,
   /// The buffer went over the limit, its watermark buffer's `above_high_watermark_called_`.
   above_limit: bool,
+  /// `request_buffer_backpressure_applied_`/`response_buffer_backpressure_applied_`.
+  backpressure: bool,
 }
 
 impl DirState {
@@ -135,6 +142,8 @@ pub struct FilterChain {
   releasing: bool,
   /// A filter sent its own response headers, and whether its response has ended since.
   own_response: Option<bool>,
+  /// The watermarks of the filters' buffers, for the next output.
+  watermarks: Vec<ChainOutput>,
 }
 
 impl FilterChain {
@@ -152,6 +161,7 @@ impl FilterChain {
       reset: false,
       releasing: false,
       own_response: None,
+      watermarks: Vec::new(),
     }
   }
 
@@ -302,6 +312,7 @@ impl FilterChain {
       if self.reset {
         return;
       }
+      out.append(&mut self.watermarks);
       if std::mem::take(&mut self.state.reset_requested) {
         self.reset = true;
         out.push(ChainOutput::Reset);
@@ -365,7 +376,7 @@ impl FilterChain {
 
   /// The watermark callback of Envoy's buffer for the filter at `pos`: a buffer over the limit
   /// that is not streaming ends the stream with `requestDataTooLarge`'s 413, or
-  /// `responseDataTooLarge`'s 500. HCM v2 applies no backpressure to a streaming one.
+  /// `responseDataTooLarge`'s 500, and a streaming one applies backpressure.
   fn check_buffer(&mut self, dir: Direction, pos: usize) {
     let limit = self.state.buffer_limit;
     let d = self.dir_mut(dir);
@@ -374,6 +385,11 @@ impl FilterChain {
     }
     d.above_limit = true;
     if d.streaming {
+      d.backpressure = true;
+      self.watermarks.push(ChainOutput::Watermark {
+        direction: dir,
+        above: true,
+      });
       return;
     }
     let (status, body, details) = match dir {
@@ -389,6 +405,23 @@ impl FilterChain {
       details: details.to_string(),
       grpc_status: None,
     });
+  }
+
+  /// The low watermark callback of Envoy's buffer for the filter at `pos`, once it holds half the
+  /// limit or less: `requestDataDrained` and `responseDataDrained` release the backpressure.
+  fn check_drained(&mut self, dir: Direction, pos: usize) {
+    let limit = self.state.buffer_limit;
+    let d = self.dir_mut(dir);
+    if !d.above_limit || d.held.get(pos).is_some_and(|h| h.data_len() > limit / 2) {
+      return;
+    }
+    d.above_limit = false;
+    if std::mem::take(&mut d.backpressure) {
+      self.watermarks.push(ChainOutput::Watermark {
+        direction: dir,
+        above: false,
+      });
+    }
   }
 
   /// Hands the filter at `pos` the body it buffers in `dir`, for the hook about to run.
@@ -575,6 +608,7 @@ impl FilterChain {
             self.dir_mut(dir).held[pos].data = Some((body, false));
           }
           self.check_buffer(dir, pos);
+          self.check_drained(dir, pos);
           if self.local_reply_pending() {
             return Flow::Abort;
           }
@@ -632,6 +666,7 @@ impl FilterChain {
             }
           }
           self.check_buffer(dir, pos);
+          self.check_drained(dir, pos);
           if self.local_reply_pending() {
             return Flow::Abort;
           }
@@ -656,9 +691,8 @@ impl FilterChain {
 
   /// Sends the frames held at `pos` on, in order.
   fn release(&mut self, dir: Direction, pos: usize, out: &mut Vec<ChainOutput>) -> Flow {
-    let d = self.dir_mut(dir);
-    let held = std::mem::take(&mut d.held[pos]);
-    d.above_limit = false;
+    let held = std::mem::take(&mut self.dir_mut(dir).held[pos]);
+    self.check_drained(dir, pos);
     // Data held by StopAll* has not been through this filter's body hook yet.
     let body_start = if held.stop_all { pos } else { pos + 1 };
     if let Some(eos) = held.headers {
@@ -736,6 +770,7 @@ impl FilterChain {
   }
 
   fn emit(&mut self, dir: Direction, frame: Frame, out: &mut Vec<ChainOutput>) {
+    out.append(&mut self.watermarks);
     let d = self.dir_mut(dir);
     let output = match (dir, frame) {
       (Direction::Decode, Frame::Headers(eos)) => {
@@ -1278,6 +1313,13 @@ mod tests {
     }
   }
 
+  fn watermark(above: bool) -> ChainOutput {
+    ChainOutput::Watermark {
+      direction: Direction::Decode,
+      above,
+    }
+  }
+
   fn seen(cb: &mut dyn FilterCallbacks, kind: BodyKind) -> String {
     match cb.body_mut(kind) {
       Some(b) => String::from_utf8_lossy(b).into_owned(),
@@ -1655,11 +1697,11 @@ mod tests {
       2,
     );
     c.decode_headers(false);
-    assert_eq!(c.decode_data(b"abc".to_vec(), false), vec![]);
+    assert_eq!(c.decode_data(b"abc".to_vec(), false), vec![watermark(true)]);
     assert_eq!(c.decode_data(b"def".to_vec(), false), vec![]);
     assert_eq!(
       c.decode_data(b"g".to_vec(), true),
-      vec![data("abcdefg", true)]
+      vec![watermark(false), data("abcdefg", true)]
     );
   }
 
@@ -1682,7 +1724,7 @@ mod tests {
     assert_eq!(out, reply("Payload Too Large"));
     assert!(!log.iter().any(|l| l.contains("req_body")), "{log:?}");
     let (out, _) = run(HeadersStatus::StopAllIterationAndWatermark);
-    assert_eq!(out, vec![]);
+    assert_eq!(out, vec![watermark(true)]);
   }
 
   #[test]
@@ -1764,7 +1806,7 @@ mod tests {
     c.decode_headers(false);
     assert_eq!(
       c.decode_data(b"ab".to_vec(), false),
-      vec![data("xxxxxab", false)]
+      vec![watermark(true), watermark(false), data("xxxxxab", false)]
     );
     assert!(c.state().local_reply.is_none());
   }
@@ -1830,10 +1872,10 @@ mod tests {
       2,
     );
     c.decode_headers(false);
-    assert_eq!(c.decode_data(b"abc".to_vec(), false), vec![]);
+    assert_eq!(c.decode_data(b"abc".to_vec(), false), vec![watermark(true)]);
     assert_eq!(
       c.decode_data(b"d".to_vec(), false),
-      vec![data("abcd", false)]
+      vec![watermark(false), data("abcd", false)]
     );
     assert_eq!(c.decode_data(b"ef".to_vec(), false), vec![]);
     assert_eq!(

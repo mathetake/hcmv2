@@ -581,6 +581,11 @@ pub struct Connection {
   downstream_above: bool,
   /// The flow control of the tries' upstream connections.
   flows: Vec<flow::Flow>,
+  /// A request body a filter streams is over the buffer limit, so reads from the downstream stop.
+  filter_read_disabled: bool,
+  /// A response body a filter streams is over the buffer limit,
+  /// `encoder_filter_high_watermark_count_`.
+  encoder_filter_above: bool,
 }
 
 /// `setFromForRecreateStream`: the start, the downstream timings and the bytes received.
@@ -671,6 +676,8 @@ impl Connection {
       recreating: false,
       destroyed: false,
       downstream_above: false,
+      filter_read_disabled: false,
+      encoder_filter_above: false,
       flows: Vec::new(),
     }
   }
@@ -1505,6 +1512,9 @@ impl Connection {
           ..
         } | ClientEvent::Trailers(_)
       );
+      if let (true, Some(id)) = (response_ends, try_id) {
+        self.flow_done(id);
+      }
 
       let Some(stream) = self.stream.as_mut() else {
         break;
@@ -2704,6 +2714,10 @@ impl Connection {
       return;
     }
     for output in outputs {
+      if let ChainOutput::Watermark { direction, above } = output {
+        self.on_filter_watermark(direction, above);
+        continue;
+      }
       if matches!(output, ChainOutput::RequestHeaders { .. })
         && self
           .stream
@@ -3041,6 +3055,7 @@ impl Connection {
           self.recreate_from_filter(response, body);
           return;
         },
+        ChainOutput::Watermark { .. } => continue,
       };
       if upstream {
         // Nothing more goes upstream once the upstream response is over or failed.
@@ -4524,6 +4539,7 @@ impl Connection {
       self.shared.settings.stats.inc(Stat::DownstreamRqRxReset);
     }
     self.uncount_stream();
+    self.end_filter_backpressure();
     let now = self.shared.env.monotonic_nanos();
     stream.chain.state_mut().info.timing.end.get_or_insert(now);
     stream.chain.complete();
@@ -5068,6 +5084,9 @@ mod tests {
     /// at its `start` or on its `headers`. The stream's completion continues the request, its
     /// reset replies with a 403.
     Stream,
+    /// Holds bodies with `StopIterationAndWatermark` until they end, and the request's end too
+    /// with `x-hold`.
+    Watermark,
   }
 
   thread_local! {
@@ -5354,10 +5373,18 @@ mod tests {
       });
     }
 
-    fn on_request_body(&mut self, _cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
+    fn on_request_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
       self.log(&format!("req_body({end_stream})"));
       if self.behavior == Behavior::Buffer && !end_stream {
         return DataStatus::StopIterationAndBuffer;
+      }
+      if self.behavior == Behavior::Watermark
+        && (!end_stream
+          || cb
+            .headers_mut(HeaderKind::RequestHeaders)
+            .is_some_and(|h| h.get(b"x-hold").is_some()))
+      {
+        return DataStatus::StopIterationAndWatermark;
       }
       DataStatus::Continue
     }
@@ -5394,6 +5421,9 @@ mod tests {
       self.log(&format!("resp_body({end_stream})"));
       if self.behavior == Behavior::Buffer && !end_stream {
         return DataStatus::StopIterationAndBuffer;
+      }
+      if self.behavior == Behavior::Watermark && !end_stream {
+        return DataStatus::StopIterationAndWatermark;
       }
       DataStatus::Continue
     }
@@ -15441,7 +15471,7 @@ mod tests {
     }
 
     #[test]
-    fn a_backed_up_upstream_holds_the_window_of_its_stream_only() {
+    fn a_backed_up_upstream_holds_the_body_and_window_of_its_stream_only() {
       let settings = Settings {
         http2: crate::codec::http2::Http2Settings {
           initial_stream_window_size: 65_535,
@@ -15478,16 +15508,81 @@ mod tests {
           .unwrap();
       }
       let a = exchange(&mut c, &mut client);
-      assert!(text(&a).iter().any(|t| t.starts_with(&format!("UP{S1}:"))));
+      assert!(!text(&a).iter().any(|t| t.starts_with(&format!("UP{S1}:"))));
       assert!(text(&a).iter().any(|t| t.starts_with(&format!("UP{S2}:"))));
       for send in [&mut send1, &mut send2] {
         send.reserve_capacity(65535);
       }
       assert_eq!(send1.capacity(), 65535 - 40000);
       assert_eq!(send2.capacity(), 65535);
-      deliver(c.on_upstream_watermark(S1, false), &mut client);
+      let a = deliver(c.on_upstream_watermark(S1, false), &mut client);
+      assert_eq!(
+        text(&a)
+          .iter()
+          .filter(|t| t.starts_with(&format!("UP{S1}:")))
+          .collect::<Vec<_>>(),
+        [&format!("UP{S1}:9c40\r\n{}\r\n", "a".repeat(40000))]
+      );
       send1.reserve_capacity(65535);
       assert_eq!(send1.capacity(), 65535);
+    }
+
+    #[test]
+    fn a_request_body_a_filter_holds_over_the_limit_holds_the_window_of_its_stream_only() {
+      let settings = Settings {
+        http2: crate::codec::http2::Http2Settings {
+          initial_stream_window_size: 65_535,
+          initial_connection_window_size: 1 << 20,
+          ..Default::default()
+        },
+        stats: Stats::indexed(),
+        ..http2_settings()
+      };
+      let (mut c, _) = manager_with(vec![Behavior::Watermark], route_to("backend"), settings);
+      c.set_buffer_limit(40000);
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        let mut client = TestClient::new();
+        let post = || {
+          http::Request::builder()
+            .method("POST")
+            .uri("http://h/")
+            .body(())
+            .unwrap()
+        };
+        let (_f1, mut send1) = client.request(post(), false);
+        exchange(&mut c, &mut client);
+        c.on_upstream_ready(S1);
+        let (_f2, mut send2) = client.request(post(), false);
+        exchange(&mut c, &mut client);
+        c.on_upstream_ready(S2);
+        send1
+          .send_data(Bytes::from(vec![b'a'; 50000]), false)
+          .unwrap();
+        send2
+          .send_data(Bytes::from(vec![b'b'; 35000]), false)
+          .unwrap();
+        let a = exchange(&mut c, &mut client);
+        assert!(
+          !a.iter()
+            .any(|a| matches!(a, Action::DownstreamReadDisable(_))),
+          "the codec's to do"
+        );
+        for send in [&mut send1, &mut send2] {
+          send.reserve_capacity(65535);
+        }
+        // The three 16384-byte frames that went over the limit were taken before the pause.
+        assert_eq!(send1.capacity(), 65535 - (50000 - 3 * 16384));
+        assert_eq!(send2.capacity(), 65535);
+        // The end waits for the stream to read on, which the filter waits for the end to let.
+        send1.send_data(Bytes::from_static(b"!"), true).unwrap();
+        let a = exchange(&mut c, &mut client);
+        assert!(!text(&a).iter().any(|t| t.starts_with(&format!("UP{S1}:"))));
+      });
+      let stats = tally(&mut d);
+      assert_eq!(stats["downstream_flow_control_paused_reading_total"], 1);
+      assert!(!stats.contains_key("downstream_flow_control_resumed_reading_total"));
     }
 
     #[test]
@@ -16426,6 +16521,101 @@ mod tests {
       });
       assert_eq!(stats["downstream_flow_control_paused_reading_total"], 1);
       assert_eq!(stats["downstream_flow_control_resumed_reading_total"], 1);
+    }
+
+    const LONG_POST: &[u8] = b"POST / HTTP/1.1
+host: h
+content-length: 10
+
+";
+
+    fn watermarked(limit: u32) -> Connection {
+      let (mut c, _) =
+        connection_with_settings(Behavior::Watermark, route_to("backend"), stats_settings());
+      c.set_buffer_limit(limit);
+      c
+    }
+
+    #[test]
+    fn a_request_body_a_filter_holds_over_the_limit_pauses_the_downstream_until_released() {
+      let mut c = watermarked(4);
+      let stats = stats_of(&mut c, |c| {
+        send(c, LONG_POST, 1);
+        assert_eq!(flow(&c.on_downstream_data(b"abc", false)), NONE);
+        assert_eq!(flow(&c.on_downstream_data(b"de", false)), ["DISABLE"]);
+        assert_eq!(flow(&c.on_downstream_data(b"fgh", false)), NONE);
+        let a = c.on_downstream_data(b"ij", false);
+        assert_eq!(flow(&a), ["ENABLE"]);
+        assert!(
+          text(&a).contains(&"UP1:abcdefghij".to_string()),
+          "{:?}",
+          text(&a)
+        );
+      });
+      assert_eq!(stats["downstream_flow_control_paused_reading_total"], 1);
+      assert_eq!(stats["downstream_flow_control_resumed_reading_total"], 1);
+    }
+
+    #[test]
+    fn a_request_body_at_the_limit_does_not_pause_the_downstream() {
+      let mut c = watermarked(4);
+      let stats = stats_of(&mut c, |c| {
+        send(c, LONG_POST, 1);
+        assert_eq!(flow(&c.on_downstream_data(b"abcd", false)), NONE);
+      });
+      assert!(!stats.contains_key("downstream_flow_control_paused_reading_total"));
+    }
+
+    #[test]
+    fn a_stream_that_ends_paused_by_its_filter_reads_on_without_counting_the_resume() {
+      let mut c = watermarked(4);
+      let stats = stats_of(&mut c, |c| {
+        send(
+          c,
+          b"POST / HTTP/1.1\r\nhost: h\r\nx-hold: 1\r\ncontent-length: 5\r\n\r\n",
+          1,
+        );
+        assert_eq!(flow(&c.on_downstream_data(b"abcde", false)), ["DISABLE"]);
+        let a = c.on_upstream_data(1, OK, false);
+        assert!(
+          text(&a)[0].starts_with("DOWN:HTTP/1.1 200 OK"),
+          "{:?}",
+          text(&a)
+        );
+        assert_eq!(flow(&a), ["ENABLE"]);
+        assert!(!c.is_closed());
+      });
+      assert_eq!(stats["downstream_flow_control_paused_reading_total"], 1);
+      assert!(!stats.contains_key("downstream_flow_control_resumed_reading_total"));
+    }
+
+    #[test]
+    fn a_closed_downstream_paused_by_its_filter_is_not_read_enabled() {
+      let mut c = watermarked(4);
+      send(&mut c, LONG_POST, 1);
+      assert_eq!(flow(&c.on_downstream_data(b"abcde", false)), ["DISABLE"]);
+      let mut a = c.on_close_event(false);
+      a.extend(c.on_close());
+      assert_eq!(flow(&a), NONE);
+    }
+
+    #[test]
+    fn a_response_body_a_filter_holds_over_the_limit_pauses_the_try_until_its_response_ends() {
+      let mut c = watermarked(4);
+      send(&mut c, GET, 1);
+      assert_eq!(
+        flow(&c.on_upstream_data(
+          1,
+          b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nabcde",
+          false
+        )),
+        ["backend:FlowControlPausedReading", "UPDISABLE1"]
+      );
+      // The release undoes the pause, as the router let go of the try before the end went through.
+      let a = c.on_upstream_data(1, b"f", false);
+      assert_eq!(flow(&a), NONE);
+      assert!(text(&a).contains(&"RELEASE1".to_string()), "{:?}", text(&a));
+      assert_eq!(flow(&c.on_downstream_watermark(true)), NONE);
     }
   }
 

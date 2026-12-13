@@ -4,7 +4,8 @@
 //! status it names, or 403. With `x-body: buffer` it buffers the request body and sends it on
 //! bracketed, with `x-body: add` it adds a body to a headers-only request, and with `x-body: resp`
 //! it buffers the response body and appends `!`, recording the bodies it sees; `x-body: hold`
-//! does the same but also stops the response headers until the body is in. With
+//! does the same but also stops the response headers until the body is in; `x-body: watermark`
+//! holds both bodies with `StopIterationAndWatermark` until they end. With
 //! `x-buffer-limit` it records the stream's buffer limit and sets it to the header's value. With
 //! `x-async: continue` or `x-async: reply` it stops the request headers and, from another thread,
 //! schedules two events; the second continues the request or replies with a 202. With
@@ -111,6 +112,7 @@ const RESPONSE_TRAILERS: u32 = 3;
 const CONTINUE: u32 = 0;
 const STOP_ITERATION: u32 = 1;
 const STOP_ITERATION_AND_BUFFER: u32 = 1;
+const STOP_ITERATION_AND_WATERMARK: u32 = 2;
 const STOP_ITERATION_NO_BUFFER: u32 = 3;
 const RECEIVED_REQUEST_BODY: u32 = 0;
 const BUFFERED_REQUEST_BODY: u32 = 1;
@@ -1271,7 +1273,7 @@ impl Recorder {
     }
     if self.body_mode != b"buffer" {
       self.events.push(format!("request_body(eos={eos})"));
-      return CONTINUE;
+      return self.watermark(eos);
     }
     let received = body(cb, envoy, RECEIVED_REQUEST_BODY);
     let buffered = body(cb, envoy, BUFFERED_REQUEST_BODY);
@@ -1344,6 +1346,14 @@ impl Recorder {
     CONTINUE
   }
 
+  fn watermark(&self, eos: bool) -> u32 {
+    if self.body_mode == b"watermark" && !eos {
+      STOP_ITERATION_AND_WATERMARK
+    } else {
+      CONTINUE
+    }
+  }
+
   fn buffers_response(&self) -> bool {
     self.body_mode == b"resp" || self.body_mode == b"hold"
   }
@@ -1353,7 +1363,7 @@ impl Recorder {
   pub unsafe fn response_body(&mut self, cb: &Callbacks, envoy: *mut c_void, eos: bool) -> u32 {
     if !self.buffers_response() {
       self.events.push(format!("response_body(eos={eos})"));
-      return CONTINUE;
+      return self.watermark(eos);
     }
     self.events.push(format!(
       "response_body(eos={eos}) received={} buffered={} request={} from_buffer={}",

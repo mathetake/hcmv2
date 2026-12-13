@@ -141,6 +141,8 @@ struct Stream {
   /// While the stream is read disabled, the bytes it received are not released.
   read_disabled: u32,
   unreleased: usize,
+  /// The body and trailers the stream received while read disabled.
+  deferred: Vec<Http2Event>,
 }
 
 /// Headers HTTP/2 forbids, as they are about the HTTP/1 connection.
@@ -163,6 +165,10 @@ pub struct Http2Server {
   refusing: bool,
   /// `http2_server_reset_stream_on_begin_headers`: a new stream is refused while it sheds load.
   refuse_point: Option<Arc<dyn EnvoyLoadShedPoint>>,
+  /// Bodies were released since the codec last ran, so it owes the peer window updates.
+  released: bool,
+  /// What streams that were enabled again had deferred, which comes before the other events.
+  resumed: VecDeque<Http2Event>,
 }
 
 impl Http2Server {
@@ -186,6 +192,8 @@ impl Http2Server {
       last_stream: 0,
       refusing: false,
       refuse_point: None,
+      released: false,
+      resumed: VecDeque::new(),
     };
     server.drive();
     server
@@ -206,7 +214,58 @@ impl Http2Server {
   }
 
   pub fn poll(&mut self) -> Option<Http2Event> {
-    self.events.pop_front()
+    if let Some(event) = self.resumed.pop_front() {
+      return Some(event);
+    }
+    while let Some(event) = self.events.pop_front() {
+      let event = self.take(event);
+      if self.events.is_empty() && std::mem::take(&mut self.released) {
+        self.drive();
+      }
+      if event.is_some() {
+        return event;
+      }
+    }
+    None
+  }
+
+  /// A body is released as it is taken, as Envoy's codec consumes a `DATA` frame before it decodes
+  /// the next one. A read disabled stream's body is not released, and it and the trailers wait for
+  /// the stream to be enabled again, as `decodeData` buffers them.
+  fn take(&mut self, event: Http2Event) -> Option<Http2Event> {
+    let (Http2Event::Data { stream, .. } | Http2Event::Trailers { stream, .. }) = &event else {
+      return Some(event);
+    };
+    let Some(s) = self.streams.get_mut(stream) else {
+      return Some(event);
+    };
+    if s.read_disabled == 0 {
+      if let (Http2Event::Data { data, .. }, Some(flow)) = (&event, s.flow.as_mut()) {
+        let _ = flow.release_capacity(data.len());
+        self.released = true;
+      }
+      return Some(event);
+    }
+    if let Http2Event::Data { data, .. } = &event {
+      s.unreleased += data.len();
+    }
+    match (s.deferred.last_mut(), event) {
+      (
+        Some(Http2Event::Data {
+          data: held,
+          end_stream: held_end,
+          ..
+        }),
+        Http2Event::Data {
+          data, end_stream, ..
+        },
+      ) => {
+        held.extend_from_slice(&data);
+        *held_end |= end_stream;
+      },
+      (_, event) => s.deferred.push(event),
+    }
+    None
   }
 
   /// The bytes to write downstream.
@@ -300,7 +359,11 @@ impl Http2Server {
       return;
     }
     s.read_disabled = s.read_disabled.saturating_sub(1);
-    if s.read_disabled > 0 || s.unreleased == 0 {
+    if s.read_disabled > 0 {
+      return;
+    }
+    self.resumed.extend(s.deferred.drain(..));
+    if s.unreleased == 0 {
       return;
     }
     let unreleased = std::mem::take(&mut s.unreleased);
@@ -495,6 +558,7 @@ impl Http2Server {
         send: None,
         read_disabled: 0,
         unreleased: 0,
+        deferred: Vec::new(),
       },
     );
   }
@@ -521,11 +585,6 @@ impl Http2Server {
         match recv.poll_data(cx) {
           Poll::Ready(Some(Ok(data))) => {
             progress = true;
-            if s.read_disabled == 0 {
-              let _ = recv.flow_control().release_capacity(data.len());
-            } else {
-              s.unreleased += data.len();
-            }
             let end_stream = recv.is_end_stream();
             self.events.push_back(Http2Event::Data {
               stream: id,
@@ -1528,6 +1587,58 @@ mod tests {
   }
 
   #[test]
+  fn a_stream_read_disabled_between_two_frames_defers_the_later_ones_and_holds_their_window() {
+    let mut p = small_windows();
+    let (_response, mut send) = p.request(get("http://h/"), false);
+    p.events();
+    send
+      .send_data(Bytes::from(vec![b'a'; 40000]), false)
+      .unwrap();
+    p.shuttle();
+    for _ in 0 .. 2 {
+      assert!(matches!(p.server.poll(), Some(Http2Event::Data { .. })));
+    }
+    p.server.read_disable(1, true);
+    assert_eq!(received(&mut p), 0);
+    p.shuttle();
+    send.reserve_capacity(65535);
+    assert_eq!(send.capacity(), 65535 - (40000 - 2 * 16384));
+    p.server.read_disable(1, false);
+    assert_eq!(received(&mut p), 40000 - 2 * 16384);
+  }
+
+  #[test]
+  fn a_read_disabled_stream_gets_what_it_deferred_as_one_body_then_its_trailers() {
+    let mut p = small_windows();
+    let (_response, mut send) = p.request(get("http://h/"), false);
+    p.events();
+    p.server.read_disable(1, true);
+    send.send_data(Bytes::from_static(b"ab"), false).unwrap();
+    p.shuttle();
+    send.send_data(Bytes::from_static(b"cd"), false).unwrap();
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-t", http::HeaderValue::from_static("1"));
+    send.send_trailers(trailers).unwrap();
+    p.shuttle();
+    assert!(p.events().is_empty());
+    p.server.read_disable(1, false);
+    assert_eq!(
+      p.events(),
+      [
+        Http2Event::Data {
+          stream: 1,
+          data: b"abcd".to_vec(),
+          end_stream: false,
+        },
+        Http2Event::Trailers {
+          stream: 1,
+          trailers: headers(&[("x-t", "1")]),
+        },
+      ]
+    );
+  }
+
+  #[test]
   fn a_read_disabled_stream_opens_no_window_until_each_disable_is_undone() {
     let mut p = small_windows();
     let (_response, mut send) = p.request(get("http://h/"), false);
@@ -1538,14 +1649,16 @@ mod tests {
       .send_data(Bytes::from(vec![b'a'; 40000]), false)
       .unwrap();
     p.shuttle();
-    assert_eq!(received(&mut p), 40000);
+    assert_eq!(received(&mut p), 0);
     send.reserve_capacity(65535);
     assert_eq!(send.capacity(), 65535 - 40000);
     p.server.read_disable(1, false);
     p.shuttle();
+    assert_eq!(received(&mut p), 0);
     assert_eq!(send.capacity(), 65535 - 40000);
     p.server.read_disable(1, false);
     p.shuttle();
+    assert_eq!(received(&mut p), 40000);
     assert_eq!(send.capacity(), 65535);
     p.server.read_disable(1, false);
     send
@@ -1553,6 +1666,7 @@ mod tests {
       .unwrap();
     p.shuttle();
     assert_eq!(received(&mut p), 40000);
+    p.shuttle();
     send.reserve_capacity(65535);
     assert_eq!(send.capacity(), 65535);
   }
@@ -1566,11 +1680,25 @@ mod tests {
       .send_data(Bytes::from(vec![b'a'; 40000]), true)
       .unwrap();
     p.shuttle();
-    p.events();
+    assert!(!p
+      .events()
+      .iter()
+      .any(|e| matches!(e, Http2Event::Data { .. })));
     assert_eq!(connection_window(&mut p), 65535 - 40000);
     p.server.read_disable(1, false);
     p.shuttle();
     assert_eq!(connection_window(&mut p), 65535);
+    assert_eq!(
+      p.events()
+        .into_iter()
+        .filter(|e| matches!(e, Http2Event::Data { .. }))
+        .collect::<Vec<_>>(),
+      [Http2Event::Data {
+        stream: 1,
+        data: vec![b'a'; 40000],
+        end_stream: true,
+      }]
+    );
   }
 
   #[test]

@@ -5,6 +5,7 @@
 
 use super::{Action, ClusterStat, Connection, RouterStat, UpstreamId};
 use crate::stats::Stat;
+use crate::stream::Direction;
 
 /// The flow control of a try's upstream connection.
 pub(super) struct Flow {
@@ -19,6 +20,9 @@ pub(super) struct Flow {
   /// The downstream read disables of the upstream connection's backups,
   /// `downstream_data_disabled_`.
   backed_up: u32,
+  /// The try's response is complete, so that the router has let go of the try and its reads stop
+  /// and go on no more.
+  done: bool,
 }
 
 impl Connection {
@@ -35,9 +39,41 @@ impl Connection {
       deferred: 0,
       paused: 0,
       backed_up: 0,
+      done: false,
     });
     if self.downstream_above && self.flow_live() {
       self.flow_disable(id, true);
+    }
+  }
+
+  /// A body a filter streams went over the buffer limit, or drained: for a request,
+  /// `onDecoderFilterAboveWriteBufferHighWatermark` stops reads from the downstream; for a
+  /// response, `callEncoderFilterHighWatermarkCallbacks` stops reads from the tries' upstream
+  /// connections.
+  pub(super) fn on_filter_watermark(&mut self, direction: Direction, above: bool) {
+    match direction {
+      Direction::Decode => {
+        if std::mem::replace(&mut self.filter_read_disabled, above) != above {
+          self.downstream_read_disable(above);
+        }
+      },
+      Direction::Encode => {
+        if std::mem::replace(&mut self.encoder_filter_above, above) != above {
+          let ids: Vec<UpstreamId> = self.flows.iter().map(|f| f.id).collect();
+          for id in ids {
+            self.flow_disable(id, above);
+          }
+        }
+      },
+    }
+  }
+
+  /// The stream is over with its filter's backpressure on: the HTTP/1 codec undoes the stream's
+  /// read disables as it lets the stream go, without counting them.
+  pub(super) fn end_filter_backpressure(&mut self) {
+    self.encoder_filter_above = false;
+    if std::mem::take(&mut self.filter_read_disabled) && !self.closed && !self.is_multiplexed() {
+      self.actions.push(Action::DownstreamReadDisable(false));
     }
   }
 
@@ -64,7 +100,7 @@ impl Connection {
 
   /// `readDisableOrDefer`: a try whose response has not begun reads on until it does.
   fn flow_disable(&mut self, id: UpstreamId, disable: bool) {
-    let Some(f) = self.flows.iter_mut().find(|f| f.id == id) else {
+    let Some(f) = self.flows.iter_mut().find(|f| f.id == id && !f.done) else {
       return;
     };
     let stat = if disable {
@@ -88,6 +124,14 @@ impl Connection {
     self
       .actions
       .push(Action::UpstreamReadDisable { id, disable });
+  }
+
+  /// The response of the try on `id` is complete: the router takes the try off its list before the
+  /// end goes through the filters.
+  pub(super) fn flow_done(&mut self, id: UpstreamId) {
+    if let Some(f) = self.flows.iter_mut().find(|f| f.id == id) {
+      f.done = true;
+    }
   }
 
   /// The response of the try on `id` began, `maybeHandleDeferredReadDisable`: the read disables

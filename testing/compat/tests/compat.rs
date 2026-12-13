@@ -36,8 +36,9 @@ fn hcm_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i64>
     .collect()
 }
 
-/// The router's counters of clusters and virtual hosts, which both HCMs charge. The connection
-/// pools' counters of clusters are left out, as HCM v2 uses TCP pools instead of HTTP ones.
+/// The router's counters of clusters and virtual hosts, and its flow control counters of clusters,
+/// which both HCMs charge. The connection pools' counters of clusters are left out, as HCM v2 uses
+/// TCP pools instead of HTTP ones.
 fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i64> {
   const POOL: &[&str] = &[
     "upstream_rq_total",
@@ -53,6 +54,7 @@ fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i
       && !leaf.starts_with("upstream_rq_pending_")
       && !POOL.contains(&leaf))
       || leaf.starts_with("upstream_internal_redirect_")
+      || leaf.starts_with("upstream_flow_control_")
       || leaf == "retry_or_shadow_abandoned"
   });
   stats.extend(envoy.stats("vhost."));
@@ -2413,6 +2415,17 @@ fn buffer_limit_cases() -> Vec<Case> {
     .responses(0)
     .wait(ms(200))
   };
+  let watermarked = |limit: u32| {
+    Step::new(
+      format!(
+        "POST /echo HTTP/1.1\r\nHost: example.com\r\nx-body: watermark\r\nx-buffer-limit: \
+         {limit}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+      )
+      .as_bytes(),
+    )
+    .responses(0)
+    .wait(ms(200))
+  };
   vec![
     (
       "module_reads_the_connection_buffer_limit",
@@ -2451,6 +2464,14 @@ fn buffer_limit_cases() -> Vec<Case> {
         Step::new(b"6\r\n world\r\n").responses(0).wait(ms(200)),
         Step::new(b"0\r\n\r\n"),
       ],
+    ),
+    (
+      "watermarked_request_body_over_the_limit_pauses_reading_until_it_ends",
+      vec![watermarked(8), Step::new(b"6\r\n world\r\n0\r\n\r\n")],
+    ),
+    (
+      "watermarked_request_body_at_the_limit_reads_on",
+      vec![watermarked(11), Step::new(b"6\r\n world\r\n0\r\n\r\n")],
     ),
     (
       "buffered_response_body_over_the_limit_is_a_500",
