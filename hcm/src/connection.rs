@@ -1098,6 +1098,23 @@ impl Connection {
     self.client.rewrite_head(h, buffered);
   }
 
+  /// Returns the HTTP/2 connection `id` to the pool with its session, or closes it if its session
+  /// cannot carry another stream.
+  fn park(&mut self, id: UpstreamId, client: &mut UpstreamCodec) {
+    let mut out = Vec::new();
+    let session = client.park(&mut out);
+    if !out.is_empty() {
+      self.actions.push(Action::Upstream { id, bytes: out });
+    }
+    match session {
+      Some(session) => {
+        self.parked.push((id, session));
+        self.actions.push(Action::UpstreamPark(id));
+      },
+      None => self.actions.push(Action::UpstreamClose(id)),
+    }
+  }
+
   /// The upstream connection `id` is ready.
   /// Like [`Connection::on_upstream_ready`], for a pooled HTTP/2 connection that kept `session`.
   pub fn on_upstream_ready_with(
@@ -1115,6 +1132,8 @@ impl Connection {
   pub fn upstream_http2(&self, id: UpstreamId) -> bool {
     matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id)
       && self.client.is_http2()
+      || self.shadow_http2(id)
+      || self.callout_http2(id)
   }
 
   /// The session of the HTTP/2 connection `id` that [`Action::UpstreamPark`] returns to the pool.
@@ -2084,18 +2103,8 @@ impl Connection {
       Upstream::None => {},
       Upstream::Connecting { id, .. } => self.actions.push(Action::UpstreamClose(id)),
       Upstream::Ready { id } if reusable && self.client.is_http2() => {
-        let mut out = Vec::new();
-        let session = self.client.park(&mut out);
-        if !out.is_empty() {
-          self.actions.push(Action::Upstream { id, bytes: out });
-        }
-        match session {
-          Some(session) => {
-            self.parked.push((id, session));
-            self.actions.push(Action::UpstreamPark(id));
-          },
-          None => self.actions.push(Action::UpstreamClose(id)),
-        }
+        let mut client = std::mem::take(&mut self.client);
+        self.park(id, &mut client);
       },
       Upstream::Ready { id } => self.actions.push(
         if reusable {
@@ -5152,6 +5161,16 @@ fn add_attempt_count(routes: &RouteTable, stream: &ActiveStream, reply: &mut Loc
 }
 
 /// The router's reply to an upstream reset before the response started.
+/// The status and reset reason of the router's reply to a request reset before its response.
+fn reset_status(e: CodecError) -> (u32, &'static str) {
+  match e {
+    CodecError::PrematureClose => (503, "connection termination"),
+    CodecError::RemoteReset => (503, "remote reset"),
+    CodecError::RemoteRefusedStreamReset => (503, "remote refused stream reset"),
+    _ => (502, "protocol error"),
+  }
+}
+
 fn upstream_reset_reply(
   status: u32,
   reason: &str,
@@ -5402,6 +5421,9 @@ mod tests {
           ];
           if path != b"missing" {
             callout_headers.push((b":path".to_vec(), path));
+          }
+          if headers.contains(b"x-callout-grpc") {
+            callout_headers.push((b"content-type".to_vec(), b"application/grpc".to_vec()));
           }
           let sent = cb.http_callout(crate::filter::HttpCallout {
             cluster: "auth".to_string(),
@@ -18067,6 +18089,362 @@ content-length: 10
       server.encode_headers(stream, &headers(&[(":status", "200")]), true);
       let a = crate::downstream::scoped(d, || c.on_upstream_data(id, &server.take_output(), false));
       text(&a)
+    }
+
+    fn mirrored_to_http2() -> (Connection, FakeConnection) {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+      });
+      let (c, _) = connection_with_routes(Behavior::Pass, rc);
+      let d = FakeConnection {
+        http2_clusters: vec!["mirror".to_string()],
+        ..FakeConnection::default()
+      };
+      (c, d)
+    }
+
+    const GRPC: &[u8] =
+      b"POST /s/m HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\ncontent-length: 2\r\n\r\nhi";
+
+    #[test]
+    fn a_grpc_mirror_goes_to_an_http2_cluster_over_http2_and_is_pooled() {
+      let (mut c, mut d) = mirrored_to_http2();
+      let a = crate::downstream::scoped(&mut d, || c.on_downstream_data(GRPC, false));
+      assert_eq!(text(&a), ["CONNECT1:backend", "CONNECT2:mirror"]);
+      assert!(c.upstream_http2(2));
+      assert!(!c.upstream_http2(1));
+      crate::downstream::scoped(&mut d, || c.on_upstream_pending(1));
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready(2));
+      let up = upstream_bytes(&a, 2);
+      assert!(up.starts_with(b"PRI * HTTP/2.0"), "{up:?}");
+      let mut server = Http2Server::new(&Http2Settings::default());
+      server.dispatch(&up, false);
+      let e = events(&mut server);
+      match &e[0] {
+        Http2Event::Headers {
+          stream: 1,
+          headers: h,
+          end_stream: false,
+        } => {
+          assert_eq!(h.get(b":authority"), Some(&b"h-shadow"[..]), "{h:?}");
+          assert_eq!(h.get(b":path"), Some(&b"/s/m"[..]), "{h:?}");
+        },
+        other => panic!("{other:?}"),
+      }
+      assert!(
+        e[1 ..]
+          .iter()
+          .any(|e| matches!(e, Http2Event::Data { data, .. } if data == b"hi")),
+        "{e:?}"
+      );
+      assert!(
+        matches!(
+          e.last(),
+          Some(Http2Event::Data {
+            end_stream: true,
+            ..
+          })
+        ),
+        "{e:?}"
+      );
+      server.encode_headers(1, &headers(&[(":status", "200")]), false);
+      server.encode_data(1, b"dropped", true);
+      let t = text(&crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(2, &server.take_output(), false)
+      }));
+      assert!(
+        t[0].starts_with("UP2:"),
+        "the client acknowledges the settings: {t:?}"
+      );
+      assert!(!t.iter().any(|t| t.starts_with("DOWN:")), "{t:?}");
+      assert_eq!(t.last().map(String::as_str), Some("PARK2"), "{t:?}");
+      assert!(c.take_parked(2).is_some());
+      assert!(!c.upstream_http2(2));
+    }
+
+    #[test]
+    fn a_mirror_over_http2_is_logged_with_its_protocol() {
+      use super::access_logs::{config_with, lines};
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+      });
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = config_with(None, "%UPSTREAM_CLUSTER% %PROTOCOL% %UPSTREAM_PROTOCOL%\n");
+      let settings = Settings {
+        upstream_logs: vec![Arc::new(
+          AccessLog::with_sink(&config, sink.clone()).unwrap(),
+        )],
+        ..test_settings()
+      };
+      let (mut c, _) = connection_with_settings(Behavior::Pass, rc, settings);
+      let mut d = FakeConnection {
+        http2_clusters: vec!["mirror".to_string()],
+        ..FakeConnection::default()
+      };
+      crate::downstream::scoped(&mut d, || c.on_downstream_data(GET, false));
+      crate::downstream::scoped(&mut d, || c.on_upstream_pending(1));
+      crate::downstream::scoped(&mut d, || c.on_upstream_host(2, host_id(2)));
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready(2));
+      let mut server = Http2Server::new(&Http2Settings::default());
+      server.dispatch(&upstream_bytes(&a, 2), false);
+      events(&mut server);
+      server.encode_headers(1, &headers(&[(":status", "200")]), true);
+      crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(2, &server.take_output(), false)
+      });
+      assert_eq!(lines(&sink), ["mirror HTTP/2 HTTP/2"]);
+    }
+
+    #[test]
+    fn a_mirror_resumes_the_session_of_a_pooled_connection() {
+      let (mut c, mut d) = mirrored_to_http2();
+      crate::downstream::scoped(&mut d, || c.on_downstream_data(GRPC, false));
+      crate::downstream::scoped(&mut d, || c.on_upstream_pending(1));
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready(2));
+      let mut server = Http2Server::new(&Http2Settings::default());
+      server.dispatch(&upstream_bytes(&a, 2), false);
+      events(&mut server);
+      server.encode_headers(1, &headers(&[(":status", "200")]), true);
+      crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(2, &server.take_output(), false)
+      });
+      let session = c.take_parked(2).expect("parked");
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready(1));
+      assert!(!upstream_bytes(&a, 1).is_empty());
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_data(1, OK, false));
+      assert!(
+        text(&a)[0].starts_with("DOWN:HTTP/1.1 200 OK"),
+        "{:?}",
+        text(&a)
+      );
+
+      let a = crate::downstream::scoped(&mut d, || c.on_downstream_data(GRPC, false));
+      assert_eq!(text(&a), ["CONNECT3:backend", "CONNECT4:mirror"]);
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready_with(4, Some(session)));
+      let up = upstream_bytes(&a, 4);
+      assert!(!up.starts_with(b"PRI * HTTP/2.0"), "no new preface");
+      server.dispatch(&up, false);
+      assert!(
+        matches!(
+          events(&mut server).first(),
+          Some(Http2Event::Headers { stream: 3, .. })
+        ),
+        "the mirror goes on the session's next stream"
+      );
+    }
+
+    #[test]
+    fn a_mirror_is_http2_only_when_grpc_to_a_cluster_using_the_downstream_protocol() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+      });
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      let mut d = FakeConnection {
+        downstream_protocol_clusters: vec!["mirror".to_string()],
+        ..FakeConnection::default()
+      };
+      crate::downstream::scoped(&mut d, || c.on_downstream_data(GET, false));
+      assert!(!c.upstream_http2(2));
+      crate::downstream::scoped(&mut d, || c.on_upstream_pending(1));
+      let t = text(&crate::downstream::scoped(&mut d, || {
+        c.on_upstream_ready(2)
+      }));
+      assert!(
+        t[0].starts_with("UP2:GET / HTTP/1.1\r\nhost: h-shadow\r\n"),
+        "{t:?}"
+      );
+      let t = text(&crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(2, OK, false)
+      }));
+      assert_eq!(t, ["RELEASE2"]);
+
+      crate::downstream::scoped(&mut d, || c.on_upstream_ready(1));
+      crate::downstream::scoped(&mut d, || c.on_upstream_data(1, OK, false));
+      let a = crate::downstream::scoped(&mut d, || c.on_downstream_data(GRPC, false));
+      assert_eq!(text(&a), ["CONNECT3:backend", "CONNECT4:mirror"]);
+      assert!(c.upstream_http2(4));
+    }
+
+    #[test]
+    fn a_mirror_the_http2_upstream_resets_is_not_pooled() {
+      let (mut c, mut d) = mirrored_to_http2();
+      crate::downstream::scoped(&mut d, || c.on_downstream_data(GRPC, false));
+      crate::downstream::scoped(&mut d, || c.on_upstream_pending(1));
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready(2));
+      let mut server = Http2Server::new(&Http2Settings::default());
+      server.dispatch(&upstream_bytes(&a, 2), false);
+      events(&mut server);
+      server.reset(1);
+      let a = crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(2, &server.take_output(), false)
+      });
+      let codes: Vec<u32> = a
+        .iter()
+        .filter_map(|a| match a {
+          Action::RouterStat(RouterStat::Code { status, .. }) => Some(*status),
+          _ => None,
+        })
+        .collect();
+      assert_eq!(codes, [503], "a reset is charged as the router's reply");
+      let t = text(&a);
+      assert!(!t.iter().any(|t| t.starts_with("PARK")), "{t:?}");
+      assert!(c.take_parked(2).is_none());
+    }
+
+    const CALLOUT: &[u8] = b"GET / HTTP/1.1\r\nhost: h\r\nx-callout: /check\r\n\r\n";
+
+    fn calling_out_to_http2(
+      d: &mut FakeConnection,
+    ) -> (Connection, Arc<Mutex<Vec<String>>>, Http2Server) {
+      let (mut c, log) = connection(Behavior::Callout);
+      let a = crate::downstream::scoped(d, || c.on_downstream_data(CALLOUT, false));
+      assert_eq!(text(&a), ["CONNECT1:auth"]);
+      assert!(c.upstream_http2(1));
+      let a = crate::downstream::scoped(d, || c.on_upstream_ready(1));
+      let up = upstream_bytes(&a, 1);
+      assert!(up.starts_with(b"PRI * HTTP/2.0"), "{up:?}");
+      let mut server = Http2Server::new(&Http2Settings::default());
+      server.dispatch(&up, false);
+      (c, log, server)
+    }
+
+    fn auth_http2() -> FakeConnection {
+      FakeConnection {
+        http2_clusters: vec!["auth".to_string()],
+        ..FakeConnection::default()
+      }
+    }
+
+    #[test]
+    fn a_callout_goes_to_an_http2_cluster_over_http2_and_is_pooled() {
+      let mut d = auth_http2();
+      let (mut c, log, mut server) = calling_out_to_http2(&mut d);
+      assert_eq!(
+        events(&mut server),
+        [Http2Event::Headers {
+          stream: 1,
+          headers: headers(&[
+            (":method", "GET"),
+            (":scheme", "http"),
+            (":authority", "auth"),
+            (":path", "/check"),
+            ("x-envoy-internal", "true"),
+          ]),
+          end_stream: true,
+        }]
+      );
+      server.encode_headers(1, &headers(&[(":status", "200")]), false);
+      server.encode_data(1, b"ok", true);
+      let t = text(&crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(1, &server.take_output(), false)
+      }));
+      assert!(
+        t[0].starts_with("UP1:"),
+        "the client acknowledges the settings: {t:?}"
+      );
+      assert_eq!(t[1 ..], ["PARK1", "CONNECT2:backend"], "{t:?}");
+      let done: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("callout_done"))
+        .cloned()
+        .collect();
+      assert_eq!(done, ["callout_done(1, 200 ok)"]);
+      assert!(c.take_parked(1).is_some());
+      assert!(!c.upstream_http2(1));
+    }
+
+    #[test]
+    fn a_callout_resumes_the_session_of_a_pooled_connection() {
+      let mut d = auth_http2();
+      let (mut c, _, mut server) = calling_out_to_http2(&mut d);
+      events(&mut server);
+      server.encode_headers(1, &headers(&[(":status", "200")]), true);
+      crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(1, &server.take_output(), false)
+      });
+      let session = c.take_parked(1).expect("parked");
+      crate::downstream::scoped(&mut d, || c.on_upstream_ready(2));
+      let t = text(&crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(2, OK, false)
+      }));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK"), "{t:?}");
+
+      let a = crate::downstream::scoped(&mut d, || c.on_downstream_data(CALLOUT, false));
+      assert_eq!(text(&a), ["CONNECT3:auth"]);
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready_with(3, Some(session)));
+      let up = upstream_bytes(&a, 3);
+      assert!(!up.starts_with(b"PRI * HTTP/2.0"), "no new preface");
+      server.dispatch(&up, false);
+      assert!(
+        matches!(
+          &events(&mut server)[..],
+          [Http2Event::Headers {
+            stream: 3,
+            end_stream: true,
+            ..
+          }]
+        ),
+        "the callout goes on the session's next stream"
+      );
+    }
+
+    #[test]
+    fn a_callout_the_http2_upstream_resets_is_not_pooled() {
+      let mut d = auth_http2();
+      let (mut c, log, mut server) = calling_out_to_http2(&mut d);
+      events(&mut server);
+      server.reset(1);
+      let t = text(&crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(1, &server.take_output(), false)
+      }));
+      assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+      assert!(!t.iter().any(|t| t.starts_with("PARK")), "{t:?}");
+      assert!(c.take_parked(1).is_none());
+      assert!(
+        log.lock().unwrap().iter().any(|l| l
+          == "callout_done(1, 503 upstream connect error or disconnect/reset before headers. \
+              reset reason: remote reset)"),
+        "{:?}",
+        log.lock().unwrap()
+      );
+    }
+
+    #[test]
+    fn a_callout_is_http2_only_when_grpc_to_a_cluster_using_the_downstream_protocol() {
+      let mut d = FakeConnection {
+        downstream_protocol_clusters: vec!["auth".to_string()],
+        ..FakeConnection::default()
+      };
+      let (mut c, _) = connection(Behavior::Callout);
+      crate::downstream::scoped(&mut d, || c.on_downstream_data(CALLOUT, false));
+      assert!(!c.upstream_http2(1));
+      let t = text(&crate::downstream::scoped(&mut d, || {
+        c.on_upstream_ready(1)
+      }));
+      assert_eq!(
+        t,
+        ["UP1:GET /check HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: true\r\n\r\n"]
+      );
+
+      let (mut c, _) = connection(Behavior::Callout);
+      crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(
+          b"GET / HTTP/1.1\r\nhost: h\r\nx-callout: /check\r\nx-callout-grpc: 1\r\n\r\n",
+          false,
+        )
+      });
+      assert!(c.upstream_http2(1));
     }
 
     #[test]

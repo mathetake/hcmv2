@@ -1388,6 +1388,10 @@ const ROUTE_CONFIG: &str = r#"route_config:
           - append: {header: {key: x-mirrored, value: "%REQ(:path)%"}}
           - remove: x-drop
         - {cluster: dead}
+    - match: {prefix: "/m/h2/"}
+      route:
+        cluster: backend
+        request_mirror_policies: [{cluster: h2}]
     - match: {prefix: "/"}
       route: {cluster: backend}
       request_headers_to_add: [{header: {key: x-route, value: mirrored}}]

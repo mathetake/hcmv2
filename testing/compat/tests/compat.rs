@@ -1375,6 +1375,13 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     ("mirror_direct_response", vec![req("/m/direct", mirrors)]),
+    ("mirror_to_http2", vec![req("/m/h2/", mirrors)]),
+    (
+      "mirror_to_http2_with_body",
+      vec![Step::new(
+        b"POST /m/h2/ HTTP/1.1\r\nHost: mirrors.example.com\r\ncontent-length: 4\r\n\r\nbody",
+      )],
+    ),
     (
       "formatted_headers",
       vec![req(
@@ -2011,6 +2018,20 @@ fn callout_cases() -> Vec<Case> {
         callout("dead /"),
         callout("backend /slow 300"),
         callout("backend /slow-body 300"),
+      ],
+    ),
+    (
+      "callout_to_http2",
+      vec![
+        callout("h2 /"),
+        callout("h2 /trailers"),
+        callout("h2 /204"),
+        callout("h2 /reset"),
+        callout("h2 /refuse"),
+        req(
+          "/",
+          "Host: example.com\r\nx-callout: h2 /echo 5000\r\nx-callout-body: hello\r\n",
+        ),
       ],
     ),
     (

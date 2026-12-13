@@ -144,6 +144,8 @@ pub(crate) mod tests {
     pub host_counts: HashMap<String, Vec<(usize, usize, usize)>>,
     /// The clusters whose HTTP protocol options ask for HTTP/2.
     pub http2_clusters: Vec<String>,
+    /// The clusters whose HTTP protocol options use the downstream's protocol.
+    pub downstream_protocol_clusters: Vec<String>,
     pub worker_index: u32,
     /// The metrics updated, by the network filter's IDs.
     pub metrics: Vec<(usize, Update)>,
@@ -203,10 +205,13 @@ pub(crate) mod tests {
     fn cluster_upstream_http_protocols(
       &self,
       name: &str,
-      _downstream: HttpProtocol,
+      downstream: HttpProtocol,
     ) -> Option<Vec<HttpProtocol>> {
       if !self.cluster_exists(name) {
         return None;
+      }
+      if self.downstream_protocol_clusters.iter().any(|c| c == name) {
+        return Some(vec![downstream]);
       }
       Some(vec![
         if self.http2_clusters.iter().any(|c| c == name) {

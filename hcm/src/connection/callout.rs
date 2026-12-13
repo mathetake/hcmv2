@@ -5,7 +5,7 @@
 
 use super::router_stats::AsyncStats;
 use super::{
-  encode_http1_headers,
+  encode_upstream_headers,
   failure_reply,
   upstream_reset_reply,
   Action,
@@ -16,8 +16,10 @@ use super::{
   UpstreamFailure,
   UpstreamId,
 };
-use crate::codec::http1::{ClientEvent, Http1Client};
+use crate::codec::http1::ClientEvent;
+use crate::codec::upstream::UpstreamCodec;
 use crate::codec::{CodecError, StreamId};
+use crate::downstream::HttpProtocol;
 use crate::filter::{FilterCallbacks, HttpCalloutResult, HttpFilter};
 use crate::filter_chain::local_reply_headers;
 use crate::headers::HeaderMap;
@@ -31,7 +33,7 @@ pub(super) struct Callout {
   stream: StreamId,
   filter: usize,
   callout_id: u64,
-  client: Http1Client,
+  client: UpstreamCodec,
   /// The request head, until the connection is ready.
   pending: Option<Vec<u8>>,
   /// The request body, whether the request is over and its trailers, until the connection is
@@ -102,19 +104,27 @@ impl Connection {
       );
     }
     let end_stream = request.stream.unwrap_or(true);
-    let mut client = Http1Client::default();
+    let is_grpc = crate::router::is_grpc_request(&headers);
+    // The async client's stream is HTTP/1.1 unless the request is gRPC, which the cluster's
+    // protocol options then pick from.
+    let protocol = if is_grpc {
+      HttpProtocol::Http2
+    } else {
+      HttpProtocol::Http11
+    };
+    let mut client = super::upstream_codec(&request.cluster, protocol, &headers, false);
     let mut bytes = Vec::new();
     let headers_only = end_stream && request.body.is_empty();
-    encode_http1_headers(
+    encode_upstream_headers(
       &mut client,
       &*self.shared.env,
       &headers,
       headers_only,
+      None,
       &mut bytes,
     );
     self.next_upstream_id += 1;
     let id = self.next_upstream_id;
-    let is_grpc = crate::router::is_grpc_request(&headers);
     self.actions.push(Action::UpstreamConnect {
       id,
       cluster: request.cluster.clone(),
@@ -247,6 +257,14 @@ impl Connection {
     self.callouts.iter().any(|c| c.id == id)
   }
 
+  /// The callout `id` goes over HTTP/2.
+  pub(super) fn callout_http2(&self, id: UpstreamId) -> bool {
+    self
+      .callouts
+      .iter()
+      .any(|c| c.id == id && c.client.is_http2())
+  }
+
   /// Sends the request head and what the router held, the body in one piece.
   pub(super) fn on_callout_ready(&mut self, id: UpstreamId) {
     let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
@@ -256,9 +274,14 @@ impl Connection {
       return;
     };
     self.outlier(id, OutlierResult::ConnectSuccess, 0);
+    let resumed = self.resumed.take().filter(|(r, _)| *r == id);
     let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
       return;
     };
+    match resumed {
+      Some((_, session)) => c.client.resume(session, &mut bytes),
+      None => c.client.start(&mut bytes),
+    }
     let body = std::mem::take(&mut c.held_body);
     let trailers = c.held_trailers.take();
     let data_ends = c.held_end && trailers.is_none();
@@ -298,6 +321,10 @@ impl Connection {
   pub(super) fn on_callout_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) {
     if let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
       c.client.dispatch(data, end_stream);
+      let bytes = c.client.take_output();
+      if !bytes.is_empty() {
+        self.actions.push(Action::Upstream { id, bytes });
+      }
     }
     self.read_callout(id);
   }
@@ -448,7 +475,7 @@ impl Connection {
   /// An HTTP stream's response is complete, which completes the async stream; the router resets
   /// the upstream request if the request is not.
   fn http_stream_done(&mut self, id: UpstreamId) {
-    let Some(c) = self.callouts.iter().find(|c| c.id == id) else {
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
       return;
     };
     let reusable = c.sent_ms.is_some() && c.client.reusable();
@@ -503,11 +530,7 @@ impl Connection {
   /// The upstream reset the callout, which the router turns into a reply until the response
   /// starts.
   fn callout_reset(&mut self, id: UpstreamId, e: CodecError) {
-    let (status, reason) = if e == CodecError::PrematureClose {
-      (503, "connection termination")
-    } else {
-      (502, "protocol error")
-    };
+    let (status, reason) = super::reset_status(e);
     if let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
       c.stats
         .abort(&mut self.actions, Some(id), status, c.started);
@@ -624,9 +647,12 @@ impl Connection {
   /// otherwise.
   fn end_callout(&mut self, id: UpstreamId, reusable: bool) -> Option<Callout> {
     let i = self.callouts.iter().position(|c| c.id == id)?;
-    let c = self.callouts.swap_remove(i);
+    let mut c = self.callouts.swap_remove(i);
     self.disarm(Timer::Callout(id));
-    if !c.gone {
+    if c.gone {
+    } else if reusable && c.client.is_http2() {
+      self.park(id, &mut c.client);
+    } else {
       self.actions.push(
         if reusable {
           Action::UpstreamRelease(id)

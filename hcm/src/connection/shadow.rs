@@ -12,8 +12,9 @@ use super::{
   UpstreamFailure,
   UpstreamId,
 };
-use crate::codec::http1::{ClientEvent, Http1Client};
-use crate::codec::CodecError;
+use crate::codec::http1::ClientEvent;
+use crate::codec::upstream::UpstreamCodec;
+use crate::downstream::HttpProtocol;
 use crate::format::{Context, StreamInfo, Timing, UpstreamHost};
 use crate::headers::HeaderMap;
 use crate::response_flags::ResponseFlag;
@@ -23,7 +24,7 @@ use std::net::SocketAddr;
 
 pub(super) struct Shadow {
   id: UpstreamId,
-  client: Http1Client,
+  client: UpstreamCodec,
   /// The request bytes, until the connection is ready.
   pending: Option<Vec<u8>>,
   /// The whole request went, and the timeout runs.
@@ -73,13 +74,21 @@ impl Connection {
           timeout_ms.to_string().as_bytes(),
         );
       }
-      let mut client = Http1Client::default();
+      // The async client's stream is HTTP/1.1 unless the request is gRPC, which the cluster's
+      // protocol options then pick from.
+      let protocol = if crate::router::is_grpc_request(&headers) {
+        HttpProtocol::Http2
+      } else {
+        HttpProtocol::Http11
+      };
+      let mut client = super::upstream_codec(&cluster, protocol, &headers, false);
       let mut bytes = Vec::new();
-      super::encode_http1_headers(
+      super::encode_upstream_headers(
         &mut client,
         &*self.shared.env,
         &headers,
         end_stream,
+        None,
         &mut bytes,
       );
       self.next_upstream_id += 1;
@@ -151,7 +160,7 @@ impl Connection {
     });
   }
 
-  fn shadow_write(&mut self, end: bool, mut encode: impl FnMut(&mut Http1Client, &mut Vec<u8>)) {
+  fn shadow_write(&mut self, end: bool, mut encode: impl FnMut(&mut UpstreamCodec, &mut Vec<u8>)) {
     let mut done = Vec::new();
     for s in self.shadows.iter_mut().filter(|s| !s.request_done) {
       let mut bytes = Vec::new();
@@ -215,6 +224,14 @@ impl Connection {
     self.shadows.iter().any(|s| s.id == id)
   }
 
+  /// The shadow `id` goes over HTTP/2.
+  pub(super) fn shadow_http2(&self, id: UpstreamId) -> bool {
+    self
+      .shadows
+      .iter()
+      .any(|s| s.id == id && s.client.is_http2())
+  }
+
   /// The load balancer picked `host` for the shadow's connection, if `id` is a shadow's.
   pub(super) fn on_shadow_host(&mut self, id: UpstreamId, host: &UpstreamHost) -> bool {
     let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) else {
@@ -239,8 +256,13 @@ impl Connection {
 
   pub(super) fn on_shadow_ready(&mut self, id: UpstreamId) {
     let now = self.shared.env.monotonic_nanos();
+    let resumed = self.resumed.take().filter(|(r, _)| *r == id);
     if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
-      let bytes = s.pending.take().unwrap_or_default();
+      let mut bytes = s.pending.take().unwrap_or_default();
+      match resumed {
+        Some((_, session)) => s.client.resume(session, &mut bytes),
+        None => s.client.start(&mut bytes),
+      }
       if let Some(l) = s.log.as_mut() {
         l.ready = true;
         l.timing.upstream_connect_complete = Some(now);
@@ -310,6 +332,10 @@ impl Connection {
   pub(super) fn on_shadow_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) {
     if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
       s.client.dispatch(data, end_stream);
+      let bytes = s.client.take_output();
+      if !bytes.is_empty() {
+        self.actions.push(Action::Upstream { id, bytes });
+      }
     }
     self.read_shadow(id);
   }
@@ -358,6 +384,8 @@ impl Connection {
       upstream_ready: l.ready,
       upstream_local: l.local,
       upstream_info: true,
+      http2: s.client.is_http2(),
+      upstream_http2: s.client.is_http2(),
       ..StreamInfo::default()
     };
     let ctx = Context {
@@ -439,12 +467,7 @@ impl Connection {
         ClientEvent::Informational(h) => stats.headers(out, id, h, false),
         ClientEvent::Trailers(t) => stats.trailers(out, id, t),
         ClientEvent::Error(e) => {
-          let status = if *e == CodecError::PrematureClose {
-            503
-          } else {
-            502
-          };
-          stats.abort(out, Some(id), status, started);
+          stats.abort(out, Some(id), super::reset_status(*e).0, started);
         },
         ClientEvent::Data { .. } => {},
       }
@@ -485,10 +508,11 @@ impl Connection {
       return;
     };
     self.log_shadow(id, AccessLogType::UpstreamEnd);
-    self.shadows.swap_remove(i);
+    let mut s = self.shadows.swap_remove(i);
     self.disarm(Timer::Shadow(id));
     self.disarm(Timer::UpstreamLog(id));
     match connection {
+      Some(true) if s.client.is_http2() => self.park(id, &mut s.client),
       Some(true) => self.actions.push(Action::UpstreamRelease(id)),
       Some(false) => self.actions.push(Action::UpstreamClose(id)),
       None => {},
