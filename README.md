@@ -16,7 +16,8 @@ cluster asks for HTTP/2 alone. It routes with an inline `route_config`, one from
 `scoped_routes` with the scopes listed inline, as Envoy's router does: virtual hosts with their match trees and virtual clusters, route matches including URI templates, redirects, direct responses, weighted clusters,
 header changes with Envoy's substitution formats, host and path rewrites, the route and per-try timeouts with their headers, and
 retries with their backoff, request body buffer and headers, hedged retries, internal redirects, request
-mirroring, and HTTP/1.1 upgrades such as WebSocket where `upgrade_configs` allow them. It also normalizes paths, adjusts
+mirroring, and upgrades such as WebSocket where `upgrade_configs` allow them, over HTTP/1.1 or as
+HTTP/2 extended `CONNECT`s with `allow_connect`. It also normalizes paths, adjusts
 request and response headers (`x-forwarded-for`, `x-request-id`, `via`, internal headers and so on),
 finds the client's address with the XFF and custom header original IP detection extensions,
 enforces the stream, request and connection timeouts, draining idle connections, and answers gRPC

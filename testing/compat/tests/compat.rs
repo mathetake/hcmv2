@@ -2832,6 +2832,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(mtls_cases())
     .chain(rds_cases())
     .chain(scoped_cases())
+    .chain(extended_connect_cases())
     .chain(proxy_protocol_cases())
   {
     // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -3315,6 +3316,61 @@ fn scoped_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     ),
     (scoped("{name: x-recorder, index: 0}", "\"1\""), by_filter),
   ]
+}
+
+/// WebSocket over HTTP/2: extended `CONNECT`s, which both HCMs take as HTTP/1.1 upgrades with
+/// `allow_connect`. A tunnel stays open, so the client gives up on it after a while.
+fn extended_connect_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let ws = |path: &str, protocol: &str| H2Request {
+    protocol: Some(protocol.to_string()),
+    body: b"hi".to_vec(),
+    keep_open: true,
+    ..H2Request::get(path).header("sec-websocket-version", "13")
+  };
+  let tunnel =
+    |requests: Vec<H2Request>| vec![Step::h2(requests).h2_timeout(Duration::from_millis(600))];
+  let cases: Vec<Case> = vec![
+    ("h2_websocket", tunnel(vec![ws("/ws", "websocket")])),
+    (
+      "h2_websocket_streams",
+      tunnel(vec![ws("/ws/1", "websocket"), ws("/ws/2", "websocket")]),
+    ),
+    (
+      "h2_websocket_with_its_request_ended",
+      tunnel(vec![H2Request {
+        keep_open: false,
+        ..ws("/ws", "websocket")
+      }]),
+    ),
+    (
+      "h2_websocket_rejected",
+      tunnel(vec![ws("/ws/reject", "websocket")]),
+    ),
+    ("h2_websocket_426", tunnel(vec![ws("/ws/426", "websocket")])),
+    ("h2_websocket_ok", tunnel(vec![ws("/ws/ok", "websocket")])),
+    (
+      "h2_websocket_upstream_closes",
+      tunnel(vec![ws("/ws/close", "websocket")]),
+    ),
+    (
+      "h2_websocket_bad_accept",
+      tunnel(vec![ws("/ws/bad-accept", "websocket")]),
+    ),
+    ("h2_generic_upgrade", tunnel(vec![ws("/ws", "foo")])),
+    ("h2_upgrade_not_allowed", tunnel(vec![ws("/ws", "unknown")])),
+    ("h2_upgrade_disabled", tunnel(vec![ws("/ws", "off-proto")])),
+    (
+      "h2_extended_connect_bytestream",
+      tunnel(vec![ws("/ws", "bytestream")]),
+    ),
+  ];
+  vec![(
+    Additions {
+      hcm: "http2_protocol_options: {allow_connect: true}",
+      ..Additions::default()
+    },
+    cases,
+  )]
 }
 
 fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {

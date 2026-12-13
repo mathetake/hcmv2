@@ -272,7 +272,8 @@ impl Http2Connection {
   /// The downstream connection is gone; its streams end.
   pub fn on_close(&mut self) -> Vec<Action> {
     self.closed = true;
-    for (_, mut s) in std::mem::take(&mut self.streams) {
+    // `resetAllStreams` takes the newest stream first.
+    for (_, mut s) in std::mem::take(&mut self.streams).into_iter().rev() {
       let actions = s.connection.on_close();
       self.keep(None, actions);
     }
@@ -452,7 +453,12 @@ impl Http2Connection {
     };
     let request = s.connection.take_connection_request();
     if closed {
-      self.codec.reset(id);
+      let code = self
+        .streams
+        .get(&index)
+        .map(|s| s.connection.reset_code())
+        .unwrap_or_default();
+      self.codec.reset_with(id, code);
       if let Some(s) = self.streams.get_mut(&index) {
         let actions = s.connection.on_close();
         self.keep(None, actions);
@@ -524,7 +530,7 @@ impl Http2Connection {
     }
     self.flush();
     self.actions.push(Action::Close { delayed });
-    for (_, mut s) in std::mem::take(&mut self.streams) {
+    for (_, mut s) in std::mem::take(&mut self.streams).into_iter().rev() {
       let actions = s.connection.on_connection_close();
       self.keep(None, actions);
     }

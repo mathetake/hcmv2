@@ -15,6 +15,17 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// Why a stream that has not completed is reset: `CONNECT_ERROR` for a tunnel whose upstream
+/// connection failed or ended, `PROTOCOL_ERROR` for the downstream's protocol error, and otherwise
+/// `INTERNAL_ERROR`, as `doEndStream` and `reasonToReset` pick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResetCode {
+  #[default]
+  Internal,
+  Connect,
+  Protocol,
+}
+
 /// `http2_protocol_options`, as the downstream codec applies them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Http2Settings {
@@ -218,6 +229,23 @@ impl Http2Server {
     let Some(s) = self.streams.get_mut(&stream) else {
       return;
     };
+    // `transformUpgradeResponseFromH1toH2`.
+    let upgraded;
+    let headers = if crate::upgrade::is_upgrade(headers) {
+      let mut h = headers.clone();
+      if h.get(b":status") == Some(b"101") {
+        h.set_in_place(b":status", b"200");
+      }
+      h.remove(b"upgrade");
+      h.remove(b"connection");
+      if h.get(b"content-length") == Some(b"0") {
+        h.remove(b"content-length");
+      }
+      upgraded = h;
+      &upgraded
+    } else {
+      headers
+    };
     match response(headers).map(|r| s.respond.send_response(r, end_stream)) {
       Some(Ok(send)) if !end_stream => s.send = Some(send),
       Some(Ok(_)) => self.finish(stream),
@@ -277,10 +305,20 @@ impl Http2Server {
   /// Resets `stream`, whose response is not complete, with `INTERNAL_ERROR` as Envoy's codec
   /// resets a stream locally.
   pub fn reset(&mut self, stream: StreamId) {
+    self.reset_with(stream, ResetCode::Internal);
+  }
+
+  /// `reset`, with the error code `reasonToReset` gives for why the stream ends.
+  pub fn reset_with(&mut self, stream: StreamId, code: ResetCode) {
+    let reason = match code {
+      ResetCode::Internal => Reason::INTERNAL_ERROR,
+      ResetCode::Connect => Reason::CONNECT_ERROR,
+      ResetCode::Protocol => Reason::PROTOCOL_ERROR,
+    };
     if let Some(mut s) = self.streams.remove(&stream) {
       match s.send.as_mut() {
-        Some(send) => send.send_reset(Reason::INTERNAL_ERROR),
-        None => s.respond.send_reset(Reason::INTERNAL_ERROR),
+        Some(send) => send.send_reset(reason),
+        None => s.respond.send_reset(reason),
       }
     }
     self.drive();
@@ -362,8 +400,10 @@ impl Http2Server {
     });
   }
 
+  /// The connection is over: its streams are reset, the newest first, as `resetAllStreams` takes
+  /// them.
   fn close_streams(&mut self) {
-    for (stream, _) in std::mem::take(&mut self.streams) {
+    for (stream, _) in std::mem::take(&mut self.streams).into_iter().rev() {
       self.events.push_back(Http2Event::Reset {
         stream,
         remote: true,
@@ -381,8 +421,19 @@ impl Http2Server {
     let stream = StreamId::from(id);
     let (parts, mut recv) = request.into_parts();
     // `h2` keeps no order of pseudo-headers, so they are in the order clients send them.
+    // `transformUpgradeRequestFromH2toH1`: an extended `CONNECT` is an HTTP/1.1 upgrade.
+    let protocol = parts.extensions.get::<h2::ext::Protocol>();
+    let upgrade = protocol
+      .map(|p| p.as_str())
+      .filter(|p| parts.method == http::Method::CONNECT && *p != "bytestream");
     let mut headers = HeaderMap::new();
-    headers.add(b":method", parts.method.as_str().as_bytes());
+    headers.add(
+      b":method",
+      match upgrade {
+        Some(_) => b"GET",
+        None => parts.method.as_str().as_bytes(),
+      },
+    );
     if let Some(s) = parts.uri.scheme_str() {
       headers.add(b":scheme", s.as_bytes());
     }
@@ -390,11 +441,11 @@ impl Http2Server {
     if let Some(a) = authority {
       headers.add(b":authority", a);
     }
-    if let Some(p) = parts.extensions.get::<h2::ext::Protocol>() {
+    if let Some(p) = protocol.filter(|_| upgrade.is_none()) {
       headers.add(b":protocol", p.as_str().as_bytes());
     }
     if let Some(pq) = parts.uri.path_and_query() {
-      if parts.method != http::Method::CONNECT || pq.as_str() != "/" {
+      if upgrade.is_some() || parts.method != http::Method::CONNECT || pq.as_str() != "/" {
         headers.add(b":path", pq.as_str().as_bytes());
       }
     }
@@ -411,6 +462,10 @@ impl Http2Server {
     }
     if !cookies.is_empty() {
       headers.add(b"cookie", &cookies.join(&b"; "[..]));
+    }
+    if let Some(p) = upgrade {
+      headers.set_in_place(b"upgrade", p.as_bytes());
+      headers.set_in_place(b"connection", b"upgrade");
     }
     let end_stream = recv.is_end_stream();
     self.events.push_back(Http2Event::Headers {

@@ -457,6 +457,8 @@ pub struct Connection {
   codec: DownstreamCodec,
   /// What this connection, a stream of a multiplexed one, asks of it.
   connection_request: Option<ConnectionRequest>,
+  /// How the multiplexed connection resets the stream if it ends before completing.
+  reset_code: crate::codec::http2::ResetCode,
   client: UpstreamCodec,
   upstream: Upstream,
   next_upstream_id: UpstreamId,
@@ -582,6 +584,7 @@ impl Connection {
       shared,
       codec,
       connection_request: None,
+      reset_code: Default::default(),
       client: UpstreamCodec::default(),
       upstream: Upstream::None,
       next_upstream_id: 0,
@@ -732,6 +735,10 @@ impl Connection {
 
   pub fn take_connection_request(&mut self) -> Option<ConnectionRequest> {
     self.connection_request.take()
+  }
+
+  pub fn reset_code(&self) -> crate::codec::http2::ResetCode {
+    self.reset_code
   }
 
   /// Whether the stream is over, with nothing of it left going: no upstream, mirror or callout.
@@ -1750,6 +1757,26 @@ impl Connection {
       self.closed = true;
       self.actions.push(Action::Close { delayed });
     }
+    if let Some(s) = self.stream.as_ref().filter(|_| self.is_multiplexed()) {
+      use crate::codec::http2::ResetCode;
+      let state = s.chain.state();
+      let flags = &state.info.response_flags;
+      // `requestWasConnect`: HTTP/2 upgrades were extended `CONNECT`s.
+      let tunnel = state
+        .request_headers
+        .as_ref()
+        .is_some_and(|h| upgrade::is_connect(h) || upgrade::is_upgrade(h));
+      self.reset_code = if tunnel
+        && (flags.has(ResponseFlag::UpstreamConnectionFailure)
+          || flags.has(ResponseFlag::UpstreamConnectionTermination))
+      {
+        ResetCode::Connect
+      } else if flags.has(ResponseFlag::DownstreamProtocolError) {
+        ResetCode::Protocol
+      } else {
+        ResetCode::Internal
+      };
+    }
     if let Some(mut stream) = self.stream.take() {
       self.complete(&mut stream);
       self.log_stream(&mut stream);
@@ -2090,6 +2117,7 @@ impl Connection {
         // anything; it is not read as requests.
         stats.inc(Stat::DownstreamRqWsOnNonWsRoute);
         self.closing = true;
+        stream.chain.state_mut().info.should_drain = true;
         self.stream = Some(stream);
         self.reply_without_decoding(403, Vec::new(), Vec::new(), "upgrade_failed");
         return;
@@ -13008,6 +13036,191 @@ mod tests {
 
     const PARTIAL: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nok";
 
+    fn websocket_over_http2(allow_connect: bool) -> ConnectionManager {
+      let settings = Settings {
+        upgrades: vec![crate::upgrade::UpgradeConfig {
+          upgrade_type: "websocket".to_string(),
+          enabled: true,
+        }],
+        http2: crate::codec::http2::Http2Settings {
+          allow_connect,
+          ..Default::default()
+        },
+        ..http2_settings()
+      };
+      manager_with(vec![Behavior::Pass], route_to("backend"), settings).0
+    }
+
+    fn extended_connect(protocol: &'static str) -> http::Request<()> {
+      let mut r = http::Request::builder()
+        .method("CONNECT")
+        .uri("http://h/ws?q=1")
+        .header("sec-websocket-version", "13")
+        .body(())
+        .unwrap();
+      r.extensions_mut()
+        .insert(h2::ext::Protocol::from_static(protocol));
+      r
+    }
+
+    fn sent_upstream(actions: &[Action], id: UpstreamId) -> String {
+      actions
+        .iter()
+        .filter_map(|a| match a {
+          Action::Upstream { id: i, bytes } if *i == id => Some(String::from_utf8_lossy(bytes)),
+          _ => None,
+        })
+        .collect()
+    }
+
+    /// The upstream's 101 to `request`, accepting the WebSocket key HTTP/1 made up for it, then
+    /// `hello`.
+    fn switched(request: &str) -> Vec<u8> {
+      let key = request
+        .split("\r\n")
+        .find_map(|l| l.strip_prefix("sec-websocket-key: "))
+        .unwrap();
+      format!(
+        "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: \
+         upgrade\r\nsec-websocket-accept: {}\r\n\r\nhello",
+        crate::upgrade::compute_accept(key.as_bytes())
+      )
+      .into_bytes()
+    }
+
+    #[test]
+    fn an_extended_connect_goes_upstream_as_an_http1_upgrade() {
+      let mut c = websocket_over_http2(true);
+      c.start();
+      let mut client = TestClient::new();
+      exchange(&mut c, &mut client);
+      let (mut f, mut send) = client.request(extended_connect("websocket"), false);
+      assert_eq!(
+        text(&exchange(&mut c, &mut client)),
+        [format!("CONNECT{S1}:backend")]
+      );
+      let up = sent_upstream(&c.on_upstream_ready(S1), S1);
+      assert!(
+        up.starts_with("GET /ws?q=1 HTTP/1.1\r\nhost: h\r\n"),
+        "{up}"
+      );
+      assert!(
+        up.contains("\r\nupgrade: websocket\r\nconnection: upgrade\r\n"),
+        "{up}"
+      );
+      assert!(!up.contains("protocol"), "{up}");
+      deliver(c.on_upstream_data(S1, &switched(&up), false), &mut client);
+      let (status, headers, data, end) = response(&mut f);
+      assert_eq!(
+        status,
+        200,
+        "{headers:?} {}",
+        String::from_utf8_lossy(&data)
+      );
+      assert!(
+        !headers
+          .iter()
+          .any(|(k, _)| k == "upgrade" || k == "connection"),
+        "{headers:?}"
+      );
+      assert_eq!(data, b"hello");
+      assert!(!end);
+      send.send_data(Bytes::from_static(b"ping"), false).unwrap();
+      assert_eq!(sent_upstream(&exchange(&mut c, &mut client), S1), "ping");
+      send.send_data(Bytes::from_static(b"more"), false).unwrap();
+      assert_eq!(sent_upstream(&exchange(&mut c, &mut client), S1), "more");
+    }
+
+    #[test]
+    fn a_refused_extended_connect_gets_its_response() {
+      let mut c = websocket_over_http2(true);
+      c.start();
+      let mut client = TestClient::new();
+      exchange(&mut c, &mut client);
+      let (mut f, _send) = client.request(extended_connect("websocket"), false);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      deliver(
+        c.on_upstream_data(
+          S1,
+          b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno",
+          false,
+        ),
+        &mut client,
+      );
+      let (status, _, data, end) = response(&mut f);
+      assert_eq!((status, &data[..], end), (403, &b"no"[..], true));
+    }
+
+    #[test]
+    fn an_upgraded_stream_whose_upstream_closes_is_reset_with_connect_error() {
+      let mut c = websocket_over_http2(true);
+      c.start();
+      let mut client = TestClient::new();
+      exchange(&mut c, &mut client);
+      let (mut f, _send) = client.request(extended_connect("websocket"), false);
+      exchange(&mut c, &mut client);
+      let up = sent_upstream(&c.on_upstream_ready(S1), S1);
+      deliver(c.on_upstream_data(S1, &switched(&up), false), &mut client);
+      deliver(c.on_upstream_close(S1), &mut client);
+      let Poll::Ready(Ok(r)) = poll(&mut f) else {
+        panic!("no response");
+      };
+      let mut recv = r.into_body();
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(matches!(recv.poll_data(&mut cx), Poll::Ready(Some(Ok(_)))));
+      let Poll::Ready(Some(Err(e))) = recv.poll_data(&mut cx) else {
+        panic!("not reset");
+      };
+      assert_eq!(e.reason(), Some(h2::Reason::CONNECT_ERROR));
+      assert!(!c.is_closed());
+    }
+
+    #[test]
+    fn an_extended_connect_of_an_upgrade_not_allowed_gets_a_403_and_drains_the_connection() {
+      let settings = Settings {
+        http2: crate::codec::http2::Http2Settings {
+          allow_connect: true,
+          ..Default::default()
+        },
+        timeouts: TimeoutSettings {
+          drain_ms: 10,
+          ..TimeoutSettings::none()
+        },
+        ..http2_settings()
+      };
+      let (mut c, _) = manager_with(vec![Behavior::Pass], route_to("backend"), settings);
+      c.start();
+      let mut client = TestClient::new();
+      exchange(&mut c, &mut client);
+      let (mut f, _send) = client.request(extended_connect("websocket"), false);
+      let a = exchange(&mut c, &mut client);
+      assert!(
+        a.iter()
+          .any(|a| matches!(a, Action::SetTimer { ms: 10, .. })),
+        "a drain: {:?}",
+        text(&a)
+      );
+      let (status, _, _, end) = response(&mut f);
+      assert_eq!((status, end), (403, true));
+    }
+
+    #[test]
+    fn a_bytestream_extended_connect_stays_a_connect() {
+      let mut c = websocket_over_http2(true);
+      c.start();
+      let mut client = TestClient::new();
+      exchange(&mut c, &mut client);
+      let (mut f, _send) = client.request(extended_connect("bytestream"), false);
+      exchange(&mut c, &mut client);
+      let (status, _, _, end) = response(&mut f);
+      assert_eq!(
+        (status, end),
+        (403, true),
+        "CONNECT is not an allowed upgrade"
+      );
+    }
+
     #[test]
     fn a_backed_up_connection_pauses_its_streams_and_the_streams_that_open_meanwhile() {
       let mut c = manager();
@@ -13279,6 +13492,35 @@ mod tests {
         .map(|f| (f.0, f.1 & 1))
         .collect();
       assert_eq!(on_first.last(), Some(&(0, 1)), "{on_first:?}");
+    }
+
+    /// `resetAllStreams` takes the newest stream first.
+    #[test]
+    fn a_closed_connection_ends_its_newest_stream_first() {
+      for local in [false, true] {
+        let mut c = manager();
+        c.start();
+        let mut client = TestClient::new();
+        let (_f1, _) = client.request(get("/1"), true);
+        let (_f2, _) = client.request(get("/2"), true);
+        exchange(&mut c, &mut client);
+        c.on_upstream_ready(S1);
+        c.on_upstream_ready(S2);
+        let a = if local {
+          c.on_downstream_data(b"garbage that is no frame", false)
+        } else {
+          c.on_close_event(false)
+        };
+        let closed: Vec<_> = text(&a)
+          .into_iter()
+          .filter(|t| t.starts_with("UPCLOSE"))
+          .collect();
+        assert_eq!(
+          closed,
+          [format!("UPCLOSE{S2}"), format!("UPCLOSE{S1}")],
+          "local: {local}"
+        );
+      }
     }
 
     #[test]

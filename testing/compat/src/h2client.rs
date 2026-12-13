@@ -23,6 +23,11 @@ pub struct H2Request {
   pub trailers: Vec<(String, String)>,
   /// Resets the stream once the request is sent.
   pub reset: bool,
+  /// The `:protocol` of an extended `CONNECT`, which the request becomes once the server allows
+  /// it.
+  pub protocol: Option<String>,
+  /// Keeps the request open after its body.
+  pub keep_open: bool,
 }
 
 impl H2Request {
@@ -183,18 +188,46 @@ impl H2Client {
     }
   }
 
+  /// Waits up to a second for the server's settings to allow extended `CONNECT`.
+  fn await_extended_connect(&mut self) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while self
+      .send
+      .as_ref()
+      .is_some_and(|s| !s.is_extended_connect_protocol_enabled())
+      && Instant::now() < deadline
+    {
+      if !self.read(Duration::from_millis(20)) {
+        break;
+      }
+      self.drive();
+    }
+  }
+
   fn start(&mut self, r: &H2Request) -> Exchange {
+    if r.protocol.is_some() {
+      self.await_extended_connect();
+    }
     let Some(send) = self.send.as_mut() else {
       return Exchange::Done("<no connection>".to_string());
     };
+    let method = match r.protocol {
+      Some(_) => "CONNECT",
+      None => r.method.as_str(),
+    };
     let mut builder = http::Request::builder()
-      .method(r.method.as_str())
+      .method(method)
       .uri(format!("http://{}{}", r.authority, r.path));
     for (k, v) in &r.headers {
       builder = builder.header(k, v);
     }
-    let end = r.body.is_empty() && r.trailers.is_empty() && !r.reset;
-    let request = builder.body(()).unwrap();
+    let end = r.body.is_empty() && r.trailers.is_empty() && !r.reset && !r.keep_open;
+    let mut request = builder.body(()).unwrap();
+    if let Some(p) = &r.protocol {
+      request
+        .extensions_mut()
+        .insert(h2::ext::Protocol::from(p.as_str()));
+    }
     let (response, mut stream) = match send.send_request(request, end) {
       Ok(s) => s,
       Err(e) => return Exchange::Done(render_error(&e)),
@@ -202,7 +235,7 @@ impl H2Client {
     if !r.body.is_empty() {
       let _ = stream.send_data(
         Bytes::from(r.body.clone()),
-        r.trailers.is_empty() && !r.reset,
+        r.trailers.is_empty() && !r.reset && !r.keep_open,
       );
     }
     if !r.trailers.is_empty() {

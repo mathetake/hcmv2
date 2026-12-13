@@ -2412,6 +2412,8 @@ pub struct Step {
   pub wait: Duration,
   /// Requests that go at once on streams of an HTTP/2 connection, instead of `send`.
   pub h2: Vec<H2Request>,
+  /// How long the client waits for the responses to `h2`.
+  pub h2_timeout: Duration,
 }
 
 impl Step {
@@ -2423,6 +2425,7 @@ impl Step {
       connect: send.starts_with(b"CONNECT "),
       wait: Duration::ZERO,
       h2: Vec::new(),
+      h2_timeout: IO_TIMEOUT,
     }
   }
 
@@ -2437,6 +2440,11 @@ impl Step {
 
   pub fn wait(mut self, wait: Duration) -> Self {
     self.wait = wait;
+    self
+  }
+
+  pub fn h2_timeout(mut self, timeout: Duration) -> Self {
+    self.h2_timeout = timeout;
     self
   }
 
@@ -2461,7 +2469,7 @@ pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
     let mut client = H2Client::new(conn);
     let mut responses = Vec::new();
     for step in steps {
-      responses.extend(client.exchange(&step.h2, IO_TIMEOUT));
+      responses.extend(client.exchange(&step.h2, step.h2_timeout));
       std::thread::sleep(step.wait);
     }
     let end = client.end(Duration::from_millis(300));
