@@ -2079,7 +2079,8 @@ const ACCESS_LOG_FORMAT: &str = concat!(
    %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% \
    up=%UPSTREAM_PROTOCOL% cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% \
    cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% \
-   cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)% ",
+   cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)% rrc=%ROUTE_RESOLUTION_COUNT% \
+   rrt=%ROUTE_RESOLUTION_TIME_US% prd=%UPSTREAM_CONNECTION_POOL_READY_DURATION% ",
   r#"co=%COALESCE({"operators":[{"command":"REQ","param":"x-missing"},{"command":"RESP","param":"content-type","max_length":4},"RESPONSE_CODE"]}):3%"#,
   "\n"
 );
@@ -2095,7 +2096,8 @@ const UPSTREAM_LOG_FORMAT: &str =
    %UPSTREAM_HOSTS_ATTEMPTED% %UPSTREAM_REMOTE_ADDRESS% m=%DYNAMIC_METADATA(recorder:tag)% \
    fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.conn:PLAIN)% cf=%CUSTOM_FLAGS% \
    vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% g=%GRPC_STATUS_NUMBER% \
-   up=%UPSTREAM_PROTOCOL%\n";
+   up=%UPSTREAM_PROTOCOL% rrc=%ROUTE_RESOLUTION_COUNT% rrt=%ROUTE_RESOLUTION_TIME_US% \
+   prd=%UPSTREAM_CONNECTION_POOL_READY_DURATION%\n";
 
 fn hcm_yaml(
   indent: usize,
@@ -2873,6 +2875,7 @@ fn mask_durations(line: &str) -> String {
   let mut rest = line;
   while let Some(i) = [
     " d=", " rq=", " rqtx=", " rs=", " rstx=", "\"rs\":", " cd=", " cdh=", " cdc=", " cdu=",
+    " rrt=", " prd=",
   ]
   .iter()
   .filter_map(|m| rest.find(m).map(|at| at + m.len()))

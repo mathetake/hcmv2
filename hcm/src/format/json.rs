@@ -424,6 +424,31 @@ mod tests {
   }
 
   #[test]
+  fn route_resolutions_and_pool_ready_durations_are_numbers() {
+    let ctx = Context {
+      info: StreamInfo {
+        route_resolutions: 2,
+        route_resolution_ns: 7_000,
+        timing: crate::format::Timing {
+          connection_pool_callback_latency: Some(4_000_000),
+          ..Default::default()
+        },
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let f = obj(&[
+      ("count", s("%ROUTE_RESOLUTION_COUNT%")),
+      ("time", s("%ROUTE_RESOLUTION_TIME_US%")),
+      ("pool", s("%UPSTREAM_CONNECTION_POOL_READY_DURATION%")),
+    ]);
+    assert_eq!(
+      String::from_utf8(JsonFormat::new(&f, false).unwrap().format(&ctx)).unwrap(),
+      "{\"count\":2,\"pool\":4,\"time\":7}\n"
+    );
+  }
+
+  #[test]
   fn coalesce_keeps_the_type_of_the_value_it_gives() {
     let m = crate::format::tests::sample_metadata();
     let mut req = HeaderMap::new();

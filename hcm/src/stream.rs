@@ -57,6 +57,10 @@ pub struct Info {
   pub bytes_received: u64,
   pub bytes_sent: u64,
   pub timing: Timing,
+  /// `routeResolutionCount` and `routeResolutionTime`: how often the route was picked, and for
+  /// how long, in nanoseconds.
+  pub route_resolutions: u32,
+  pub route_resolution_ns: u64,
   pub upstream_transport_failure_reason: Option<String>,
   /// The host the load balancer picked for the try's upstream connection.
   pub upstream_host: Option<Arc<UpstreamHost>>,
@@ -207,8 +211,16 @@ impl Info {
       dynamic_metadata: Some(&self.dynamic_metadata),
       filter_state: Some(&self.filter_state),
       virtual_cluster_name: self.virtual_cluster.as_deref(),
+      route_resolutions: self.route_resolutions,
+      route_resolution_ns: self.route_resolution_ns,
       ..StreamInfo::default()
     }
+  }
+
+  /// `addRouteResolutionTime`: the route was picked, beginning at `begin`.
+  pub fn add_route_resolution(&mut self, begin: u64) {
+    self.route_resolutions += 1;
+    self.route_resolution_ns += self.now_ns().saturating_sub(begin);
   }
 
   /// A try's upstream connection is asked for: what the last one had is gone.
@@ -692,9 +704,13 @@ impl StreamState {
     random: u64,
     connection: ConnectionMatch,
   ) {
+    let begin = self.info.now_ns();
     let (vhost, selected) = self.request_headers.as_ref().map_or((None, None), |h| {
       table.pick(h, random, connection, self.info.stream_match())
     });
+    if self.request_headers.is_some() {
+      self.info.add_route_resolution(begin);
+    }
     self.route = RouteCache {
       selected,
       vhost,
@@ -758,6 +774,8 @@ impl StreamState {
         self.snap_scope(&h);
         self.request_headers = Some(h);
       }
+      let begin = self.info.now_ns();
+      let resolves = self.route.table.is_some() && self.request_headers.is_some();
       (self.route.vhost, self.route.selected) = match (&self.route.table, &self.request_headers) {
         (Some(t), Some(h)) => t.pick(
           h,
@@ -767,6 +785,9 @@ impl StreamState {
         ),
         _ => (None, None),
       };
+      if resolves {
+        self.info.add_route_resolution(begin);
+      }
       self.refresh_buffer_limit();
     }
     self.route.selected.as_ref()
@@ -775,6 +796,7 @@ impl StreamState {
   /// Picks the route again from `headers`, which the stream keeps.
   pub fn reroute(&mut self, headers: &HeaderMap) -> Option<Selected> {
     self.snap_scope(headers);
+    let begin = self.info.now_ns();
     let route = &mut self.route;
     route.cleared = false;
     route.tried.clear();
@@ -786,6 +808,9 @@ impl StreamState {
         self.info.stream_match(),
       )
     });
+    if self.route.table.is_some() {
+      self.info.add_route_resolution(begin);
+    }
     self.refresh_buffer_limit();
     self.route.selected.clone()
   }
@@ -911,10 +936,13 @@ impl StreamState {
       first_upstream_rx: t.first_upstream_rx,
       first_upstream_rx_body: t.first_upstream_rx_body,
       last_upstream_rx: t.last_upstream_rx,
+      connection_pool_callback_latency: t.connection_pool_callback_latency,
       end: (log_type == AccessLogType::UpstreamEnd).then_some(info.now_ns),
       ..Timing::default()
     };
     info.start_ms = record.start_ms;
+    info.route_resolutions = 0;
+    info.route_resolution_ns = 0;
     info.http10 = false;
     info.http2 = self.info.upstream_http2;
     info.no_protocol = !self.info.upstream_ready || record.tcp;
@@ -1436,6 +1464,73 @@ mod tests {
     assert_eq!(s.buffer_limit, 1024);
     s.route();
     assert_eq!(s.buffer_limit, 5000);
+  }
+
+  #[test]
+  fn each_pick_of_the_route_is_counted_and_timed() {
+    use envoy_types::pb::envoy::config::route::v3::{RouteConfiguration, VirtualHost};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let rc = crate::with(|rc: &mut RouteConfiguration| {
+      rc.virtual_hosts = vec![crate::with(|vh: &mut VirtualHost| {
+        vh.name = "vh".to_string();
+        vh.domains = vec!["*".to_string()];
+      })];
+    });
+    let table = Arc::new(RouteTable::new(&rc).unwrap());
+    let state = |headers: bool| {
+      let ticks = Arc::new(AtomicU64::new(0));
+      let mut h = HeaderMap::new();
+      h.add(b":authority", b"a");
+      h.add(b":path", b"/");
+      StreamState {
+        request_headers: headers.then_some(h),
+        info: Info {
+          monotonic: Some(Arc::new(move || ticks.fetch_add(1_500, Ordering::Relaxed))),
+          ..Default::default()
+        },
+        ..Default::default()
+      }
+    };
+    let resolutions = |s: &StreamState| {
+      let view = s.info.view();
+      (view.route_resolutions, view.route_resolution_ns)
+    };
+
+    let mut s = state(true);
+    s.set_route_table(table.clone(), 0, ConnectionMatch::default());
+    assert_eq!(resolutions(&s), (1, 1_500));
+    s.route();
+    assert_eq!(resolutions(&s), (1, 1_500), "a cached route is not picked");
+    s.clear_route_cache();
+    assert_eq!(
+      resolutions(&s),
+      (1, 1_500),
+      "a cleared route is picked when asked for"
+    );
+    s.route();
+    assert_eq!(resolutions(&s), (2, 3_000));
+    let headers = s.request_headers.clone().unwrap();
+    s.reroute(&headers);
+    assert_eq!(resolutions(&s), (3, 4_500));
+
+    let mut s = state(false);
+    s.set_route_table(table, 0, ConnectionMatch::default());
+    s.clear_route_cache();
+    s.route();
+    assert_eq!(
+      resolutions(&s),
+      (0, 0),
+      "without request headers nothing is picked"
+    );
+
+    let mut s = state(true);
+    s.clear_route_cache();
+    s.route();
+    assert_eq!(
+      resolutions(&s),
+      (0, 0),
+      "without a route table nothing is picked"
+    );
   }
 
   #[test]

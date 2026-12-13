@@ -75,6 +75,9 @@ pub struct StreamInfo<'a> {
   pub dynamic_metadata: Option<&'a Metadata>,
   pub filter_state: Option<&'a FilterState>,
   pub virtual_cluster_name: Option<&'a str>,
+  /// `routeResolutionCount` and `routeResolutionTime`, in nanoseconds.
+  pub route_resolutions: u32,
+  pub route_resolution_ns: u64,
 }
 
 /// An upstream host, as Envoy's `HostDescription` describes it.
@@ -141,6 +144,9 @@ pub struct Timing {
   pub last_downstream_tx: Option<u64>,
   /// When the downstream connection closed with the stream still in it.
   pub downstream_connection_end: Option<u64>,
+  /// `connectionPoolCallbackLatency`: from the try's connection being asked for until it was
+  /// ready or failed.
+  pub connection_pool_callback_latency: Option<u64>,
   /// `final_time_`: when the stream ended.
   pub end: Option<u64>,
 }
@@ -165,6 +171,10 @@ impl Timing {
       &mut other.first_upstream_rx_body,
     );
     swap(&mut self.last_upstream_rx, &mut other.last_upstream_rx);
+    swap(
+      &mut self.connection_pool_callback_latency,
+      &mut other.connection_pool_callback_latency,
+    );
   }
 
   /// A new try has upstream timings of its own.
@@ -176,6 +186,7 @@ impl Timing {
     self.first_upstream_rx = None;
     self.first_upstream_rx_body = None;
     self.last_upstream_rx = None;
+    self.connection_pool_callback_latency = None;
   }
 
   fn since_start(&self, t: Option<u64>) -> Option<u64> {
@@ -302,6 +313,9 @@ enum Piece {
     precision: Precision,
   },
   UpstreamProtocol,
+  RouteResolutionTime,
+  RouteResolutionCount,
+  ConnectionPoolReadyDuration,
   /// The first of the pieces that has a value.
   Coalesce {
     pieces: Vec<Piece>,
@@ -602,8 +616,6 @@ const UNSUPPORTED: &[&str] = &[
   "DOWNSTREAM_WIRE_BYTES_SENT",
   "DOWNSTREAM_HEADER_BYTES_SENT",
   "DOWNSTREAM_DECOMPRESSED_HEADER_BYTES_SENT",
-  "ROUTE_RESOLUTION_TIME_US",
-  "ROUTE_RESOLUTION_COUNT",
   "UPSTREAM_CONNECTION_ID",
   "UPSTREAM_CONNECTION_IDS_ATTEMPTED",
   "UPSTREAM_REMOTE_ADDRESS_ENDPOINT_ID",
@@ -651,7 +663,6 @@ const UNSUPPORTED: &[&str] = &[
   "DOWNSTREAM_PEER_CERT_V_END",
   "UPSTREAM_PEER_CERT_V_START",
   "UPSTREAM_PEER_CERT_V_END",
-  "UPSTREAM_CONNECTION_POOL_READY_DURATION",
 ];
 
 fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, String> {
@@ -870,6 +881,9 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
     "REQUEST_TX_DURATION" => only(Piece::SinceStart(Milestone::LastUpstreamTx)),
     "RESPONSE_DURATION" => only(Piece::SinceStart(Milestone::FirstUpstreamRx)),
     "RESPONSE_TX_DURATION" => only(Piece::ResponseTxDuration),
+    "ROUTE_RESOLUTION_TIME_US" => only(Piece::RouteResolutionTime),
+    "ROUTE_RESOLUTION_COUNT" => only(Piece::RouteResolutionCount),
+    "UPSTREAM_CONNECTION_POOL_READY_DURATION" => only(Piece::ConnectionPoolReadyDuration),
     "RESPONSE_FLAGS" => only(Piece::ResponseFlags { long: false }),
     "RESPONSE_FLAGS_LONG" => only(Piece::ResponseFlags { long: true }),
     "UPSTREAM_TRANSPORT_FAILURE_REASON" => only(Piece::UpstreamTransportFailureReason),
@@ -1079,6 +1093,9 @@ fn is_number(p: &Piece) -> bool {
       | Piece::ResponseTxDuration
       | Piece::GrpcStatus(GrpcStatusFormat::Number)
       | Piece::CommonDuration { .. }
+      | Piece::RouteResolutionTime
+      | Piece::RouteResolutionCount
+      | Piece::ConnectionPoolReadyDuration
   )
 }
 
@@ -1580,6 +1597,12 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
     Piece::UpstreamProtocol if !info.upstream_ready || info.upstream_tcp => None,
     Piece::UpstreamProtocol if info.upstream_http2 => Some(Cow::Borrowed(b"HTTP/2")),
     Piece::UpstreamProtocol => Some(Cow::Borrowed(b"HTTP/1.1")),
+    Piece::RouteResolutionTime if info.route_resolutions == 0 => None,
+    Piece::RouteResolutionTime => owned((info.route_resolution_ns / 1_000).to_string()),
+    Piece::RouteResolutionCount => owned(info.route_resolutions.to_string()),
+    Piece::ConnectionPoolReadyDuration => {
+      owned((info.timing.connection_pool_callback_latency? / 1_000_000).to_string())
+    },
     Piece::Coalesce {
       pieces,
       max_length,
@@ -2643,6 +2666,7 @@ pub(crate) mod tests {
       first_downstream_tx: Some(10_010_000_000),
       last_downstream_tx: Some(10_011_000_000),
       downstream_connection_end: Some(10_012_000_000),
+      connection_pool_callback_latency: None,
       end: Some(10_013_000_000),
     };
     let run = |format: &str, timing| {
@@ -2705,6 +2729,67 @@ pub(crate) mod tests {
       "0 - -",
       "the connection begins with the stream when nothing else says when"
     );
+  }
+
+  #[test]
+  fn route_resolution_is_how_often_and_how_long_the_route_was_picked() {
+    let run = |route_resolutions, route_resolution_ns| {
+      with_headers(
+        "%ROUTE_RESOLUTION_COUNT% %ROUTE_RESOLUTION_TIME_US%",
+        &[],
+        None,
+        None,
+        StreamInfo {
+          route_resolutions,
+          route_resolution_ns,
+          ..StreamInfo::default()
+        },
+      )
+    };
+    assert_eq!(run(0, 0), "0 -");
+    assert_eq!(run(1, 0), "1 0");
+    assert_eq!(run(2, 2_500_999), "2 2500");
+  }
+
+  #[test]
+  fn connection_pool_ready_duration_is_until_the_pool_answered() {
+    let run = |connection_pool_callback_latency| {
+      with_headers(
+        "%UPSTREAM_CONNECTION_POOL_READY_DURATION%",
+        &[],
+        None,
+        None,
+        StreamInfo {
+          timing: Timing {
+            connection_pool_callback_latency,
+            ..Timing::default()
+          },
+          ..StreamInfo::default()
+        },
+      )
+    };
+    assert_eq!(run(None), "-");
+    assert_eq!(run(Some(0)), "0");
+    assert_eq!(run(Some(3_999_999)), "3");
+  }
+
+  #[test]
+  fn route_resolution_and_pool_ready_commands_take_nothing() {
+    let err = |f: &str| Format::parse(f, false).unwrap_err();
+    for command in [
+      "ROUTE_RESOLUTION_COUNT",
+      "ROUTE_RESOLUTION_TIME_US",
+      "UPSTREAM_CONNECTION_POOL_READY_DURATION",
+    ] {
+      assert_eq!(
+        err(&format!("%{command}(x)%")),
+        format!("{command} does not take any parameters or length")
+      );
+      assert_eq!(
+        err(&format!("%{command}:2%")),
+        format!("{command} does not take any parameters or length")
+      );
+    }
   }
 
   #[test]

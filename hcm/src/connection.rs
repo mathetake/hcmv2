@@ -1151,6 +1151,7 @@ impl Connection {
           // `onPoolReady` takes both from the connection.
           info.timing.upstream_connect_start = Some(asked);
           info.timing.upstream_connect_complete = Some(now);
+          info.timing.connection_pool_callback_latency = Some(now.saturating_sub(asked));
         }
         self.auto_host_rewrite(&mut buffered);
         if self.shared.settings.router.upstream_log_on_stream {
@@ -1239,15 +1240,23 @@ impl Connection {
     failure: UpstreamFailure,
     transport_failure_reason: &str,
   ) {
-    if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
-      return;
-    }
+    let asked = match self.upstream {
+      Upstream::Connecting {
+        id: current, asked, ..
+      } if current == id => asked,
+      _ => return,
+    };
     let has_host = !matches!(
       failure,
       UpstreamFailure::ClusterNotFound | UpstreamFailure::NoHealthyUpstream
     );
     if has_host {
       self.begin_try(id);
+      let now = self.shared.env.monotonic_nanos();
+      if let Some(s) = self.stream.as_mut() {
+        let timing = &mut s.chain.state_mut().info.timing;
+        timing.connection_pool_callback_latency = Some(now.saturating_sub(asked));
+      }
       self.outlier_failure(id, failure);
       self.flag_try(match failure {
         UpstreamFailure::Overflow => ResponseFlag::UpstreamOverflow,
@@ -2503,7 +2512,8 @@ impl Connection {
         .settings
         .stats
         .inc(Stat::DownstreamRqOverloadClose);
-      let stream = self.new_stream_with(id, Some(headers), false, end_stream, None, routes, false);
+      // `sendLocalReply` picks the route, which is none without `x-forwarded-proto`.
+      let stream = self.new_stream_with(id, Some(headers), true, end_stream, None, routes, false);
       self.stream = Some(stream);
       let headers = if self.shared.settings.overload.append_local_overload {
         vec![(b"x-envoy-local-overloaded".to_vec(), b"true".to_vec())]
@@ -12931,6 +12941,90 @@ mod tests {
       );
     }
 
+    fn pool_logged(
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+    ) -> (Connection, Arc<AtomicU64>, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = config_with(
+        None,
+        "%UPSTREAM_CONNECTION_POOL_READY_DURATION% %ROUTE_RESOLUTION_COUNT% \
+         %ROUTE_RESOLUTION_TIME_US%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        access_logs: vec![Arc::new(log)],
+        ..test_settings()
+      };
+      let (c, _, mono) = connection_with_clock(Behavior::Pass, routes, settings);
+      (c, mono, sink)
+    }
+
+    #[test]
+    fn the_pool_ready_duration_is_the_last_try_s_wait_for_its_connection() {
+      let (mut c, mono, sink) = pool_logged(route_to("backend"));
+      mono.store(1, Ordering::Relaxed);
+      c.on_downstream_data(GET, false);
+      mono.store(4, Ordering::Relaxed);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, OK, false);
+      assert_eq!(lines(&sink), ["3 1 0"]);
+
+      let (mut c, mono, sink) = pool_logged(route_to("backend"));
+      mono.store(1, Ordering::Relaxed);
+      c.on_downstream_data(GET, false);
+      mono.store(3, Ordering::Relaxed);
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "refused");
+      assert_eq!(lines(&sink), ["2 1 0"], "a failed connection answers too");
+
+      let (mut c, _, sink) = pool_logged(route_to("backend"));
+      c.on_downstream_data(GET, false);
+      c.on_upstream_failure(1, UpstreamFailure::NoHealthyUpstream, "");
+      assert_eq!(lines(&sink), ["- 1 0"], "without a host there is no try");
+
+      let (mut c, mono, sink) = pool_logged(retry_routes("connect-failure", |_| {}));
+      c.on_downstream_data(GET, false);
+      mono.store(2, Ordering::Relaxed);
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+      mono.store(5, Ordering::Relaxed);
+      assert_eq!(text(&c.on_timer(2)), ["CONNECT2:backend"]);
+      mono.store(9, Ordering::Relaxed);
+      c.on_upstream_ready(2);
+      c.on_upstream_data(2, OK, false);
+      assert_eq!(lines(&sink), ["4 1 0"], "a retry has a wait of its own");
+    }
+
+    #[test]
+    fn a_mirror_logs_its_own_wait_for_its_connection() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = ["mirror", "dead"]
+          .iter()
+          .map(|cluster| crate::with(|p: &mut RequestMirrorPolicy| p.cluster = cluster.to_string()))
+          .collect();
+      });
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = config_with(
+        None,
+        "%UPSTREAM_CLUSTER% %UPSTREAM_CONNECTION_POOL_READY_DURATION% %ROUTE_RESOLUTION_COUNT%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        upstream_logs: vec![Arc::new(log)],
+        ..test_settings()
+      };
+      let (mut c, _, mono) = connection_with_clock(Behavior::Pass, rc, settings);
+      mono.store(1, Ordering::Relaxed);
+      c.on_downstream_data(GET, false);
+      mono.store(3, Ordering::Relaxed);
+      c.on_upstream_host(2, host_id(2));
+      c.on_upstream_ready(2);
+      mono.store(6, Ordering::Relaxed);
+      c.on_upstream_failure(3, UpstreamFailure::RemoteConnectionFailure, "refused");
+      assert_eq!(lines(&sink), ["dead 5 0"]);
+      c.on_upstream_data(2, OK, false);
+      assert_eq!(lines(&sink), ["mirror 2 0"]);
+    }
+
     #[test]
     fn a_stream_the_connection_s_close_ends_has_its_end() {
       let (mut c, mono, sink) = protocol_logged(route_to("backend"), test_settings());
@@ -14910,6 +15004,23 @@ mod tests {
       assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
       assert_eq!(stats.get("downstream_rq_overload_close"), Some(&1));
       assert_eq!(stats.get("downstream_rq_5xx"), Some(&1));
+    }
+
+    #[test]
+    fn a_refused_request_picked_its_route_once_without_finding_one() {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = super::access_logs::config_with(
+        None,
+        "%ROUTE_RESOLUTION_COUNT% %UPSTREAM_CLUSTER% %RESPONSE_CODE_DETAILS%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        access_logs: vec![Arc::new(log)],
+        ..settings(Overload::default())
+      };
+      let (mut c, ..) = connection_with_clock(Behavior::Pass, route_to("backend"), settings);
+      request(&mut c, &mut overloaded(STOP_ACCEPTING_REQUESTS, 1.0));
+      assert_eq!(super::access_logs::lines(&sink), ["1 - overload"]);
     }
 
     #[test]

@@ -244,6 +244,10 @@ impl Connection {
       if let Some(l) = s.log.as_mut() {
         l.ready = true;
         l.timing.upstream_connect_complete = Some(now);
+        l.timing.connection_pool_callback_latency = l
+          .timing
+          .upstream_connect_start
+          .map(|asked| now.saturating_sub(asked));
         l.timing.first_upstream_tx = Some(now);
         if s.request_done {
           l.timing.last_upstream_tx = Some(now);
@@ -268,6 +272,7 @@ impl Connection {
     if self.is_shadow(id) {
       self.outlier_failure(id, failure);
     }
+    let now = self.shared.env.monotonic_nanos();
     if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
       s.stats.failure(&mut self.actions, id, failure);
       let has_host = !matches!(
@@ -282,6 +287,10 @@ impl Connection {
           l.record.flags.set(ResponseFlag::UpstreamConnectionFailure);
         }
         l.transport_failure_reason = Some(transport_failure_reason.to_string());
+        l.timing.connection_pool_callback_latency = l
+          .timing
+          .upstream_connect_start
+          .map(|asked| now.saturating_sub(asked));
       }
     }
     self.on_shadow_gone(id, false);
