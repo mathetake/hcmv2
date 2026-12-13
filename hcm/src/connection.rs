@@ -945,11 +945,18 @@ impl Connection {
     }
   }
 
-  /// The peer reset the stream this multiplexed connection serves; `onResetStream`.
-  pub fn on_stream_reset(&mut self) -> Vec<Action> {
+  /// The peer reset the stream this multiplexed connection serves, or, not `remote`, the codec did
+  /// as the peer broke the protocol on it; `onResetStream`.
+  pub fn on_stream_reset(&mut self, remote: bool) -> Vec<Action> {
     if let Some(s) = self.stream.as_mut() {
       let info = &mut s.chain.state_mut().info;
-      info.set_flag(ResponseFlag::DownstreamRemoteReset);
+      info.set_flag(
+        if remote {
+          ResponseFlag::DownstreamRemoteReset
+        } else {
+          ResponseFlag::DownstreamProtocolError
+        },
+      );
       info.set_details("http2.remote_reset");
     }
     self.closed = true;
@@ -15806,6 +15813,44 @@ mod tests {
           "local: {local}"
         );
       }
+    }
+
+    #[test]
+    fn the_codec_stats_count_what_the_codec_does() {
+      let (mut c, _) = manager_with(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        Settings {
+          stats: Stats::indexed(),
+          ..http2_settings()
+        },
+      );
+      let mut client = TestClient::new();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        let (_, mut body) = client.request(get("/"), false);
+        let a = exchange(&mut c, &mut client);
+        pending(&mut c, a);
+        body.send_reset(h2::Reason::CANCEL);
+        exchange(&mut c, &mut client);
+        let request = http::Request::builder()
+          .method("POST")
+          .uri("http://h/")
+          .header("content-length", "1")
+          .body(())
+          .unwrap();
+        let (_, mut body) = client.request(request, false);
+        let a = exchange(&mut c, &mut client);
+        pending(&mut c, a);
+        body.send_data(Bytes::from_static(b"ab"), true).unwrap();
+        exchange(&mut c, &mut client);
+      });
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("http2.rx_reset"), Some(&1));
+      assert_eq!(stats.get("http2.tx_reset"), Some(&1));
+      assert_eq!(stats.get("downstream_rq_rx_reset"), Some(&2), "{stats:?}");
+      assert_eq!(stats.get("http2.goaway_sent"), None);
     }
 
     #[test]

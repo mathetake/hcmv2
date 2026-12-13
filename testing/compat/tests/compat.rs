@@ -58,6 +58,13 @@ fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i
       || leaf == "retry_or_shadow_abandoned"
   });
   stats.extend(envoy.stats("vhost."));
+  // Which library Envoy's codec uses means nothing to HCM v2's.
+  stats.extend(
+    envoy
+      .stats("http2.")
+      .into_iter()
+      .filter(|(name, _)| !name.contains("nghttp2_") && !name.contains("oghttp2_")),
+  );
   // Each HCM has its own cluster for outlier detection.
   let (own, other) = match hcm {
     Hcm::V1 => ("outlier_v1", "outlier_v2"),
@@ -2589,6 +2596,14 @@ fn http2_cases() -> Vec<Case> {
         },
         get("/fast"),
       ]),
+    ),
+    (
+      "h2_body_longer_than_its_content_length",
+      h2(vec![post("/echo", "hello").header("content-length", "3")]),
+    ),
+    (
+      "h2_body_shorter_than_its_content_length",
+      h2(vec![post("/echo", "hi").header("content-length", "5")]),
     ),
     (
       "h2_hop_by_hop_te",

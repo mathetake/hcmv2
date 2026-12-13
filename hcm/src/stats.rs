@@ -21,6 +21,17 @@ macro_rules! stats {
         }
       }
 
+      /// The name in the server's stats scope: the downstream codec's stats, such as
+      /// `http2.rx_reset`, are named there as they are, and the others under the stat prefix.
+      pub fn full_name(self, stat_prefix: &str) -> String {
+        let name = self.name();
+        if name.contains('.') {
+          name.to_string()
+        } else {
+          format!("http.{stat_prefix}.{name}")
+        }
+      }
+
       pub fn kind(self) -> Kind {
         match self {
           $(Stat::$variant => Kind::$kind,)*
@@ -87,6 +98,11 @@ stats! {
   Gauge DownstreamCxHttp1SoftDrain "downstream_cx_http1_soft_drain",
   Histogram DownstreamCxLengthMs "downstream_cx_length_ms",
   Histogram DownstreamRqTime "downstream_rq_time",
+  Counter Http2RxReset "http2.rx_reset",
+  Counter Http2TxReset "http2.tx_reset",
+  Counter Http2Trailers "http2.trailers",
+  Counter Http2StreamRefusedErrors "http2.stream_refused_errors",
+  Counter Http2GoawaySent "http2.goaway_sent",
 }
 
 /// The network filter's IDs of the stats, by [`Stat`]. A stat Envoy did not define is not kept.
@@ -99,9 +115,7 @@ impl Stats {
     Self(
       Stat::ALL
         .iter()
-        .map(|s| {
-          config_env::define_root_metric(s.kind(), &format!("http.{stat_prefix}.{}", s.name())).ok()
-        })
+        .map(|s| config_env::define_root_metric(s.kind(), &s.full_name(stat_prefix)).ok())
         .collect(),
     )
   }
@@ -163,6 +177,13 @@ mod tests {
       Kind::Histogram,
       "http.ingress.downstream_rq_time".to_string()
     )));
+    assert!(env
+      .defined
+      .contains(&(Kind::Counter, "http2.rx_reset".to_string())));
+    assert!(!env
+      .defined
+      .iter()
+      .any(|(_, name)| name.starts_with("http.ingress.http2")));
     let mut c = FakeConnection::default();
     downstream::scoped(&mut c, || {
       stats.inc(Stat::DownstreamRqTotal);

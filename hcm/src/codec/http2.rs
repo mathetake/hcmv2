@@ -67,7 +67,8 @@ pub enum Http2Event {
     stream: StreamId,
     trailers: HeaderMap,
   },
-  /// The peer reset `stream`, or the codec did as the peer broke the protocol on it.
+  /// The peer reset `stream`, or, not `remote`, the codec did as the peer broke the protocol on
+  /// it.
   Reset { stream: StreamId, remote: bool },
   /// The connection failed, and is going away. A `protocol` error is the peer breaking HTTP/2;
   /// otherwise the peer closed the connection or went away with an error.
@@ -169,6 +170,70 @@ pub struct Http2Server {
   released: bool,
   /// What streams that were enabled again had deferred, which comes before the other events.
   resumed: VecDeque<Http2Event>,
+  counts: Http2Counts,
+  /// Where the frames written so far leave off.
+  written: FrameScanner,
+}
+
+/// What Envoy's codec counts in its `http2.*` stats, since they were last taken.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Http2Counts {
+  pub rx_reset: u64,
+  pub tx_reset: u64,
+  pub trailers: u64,
+  pub stream_refused_errors: u64,
+  pub goaway_sent: u64,
+}
+
+/// Follows the frames of a byte stream across the chunks it comes in, for the `RST_STREAM` frames
+/// in it and their error codes.
+#[derive(Debug, Default)]
+struct FrameScanner {
+  header: Vec<u8>,
+  /// The payload bytes of the frame being read that are still to come.
+  left: usize,
+  /// The error code of the `RST_STREAM` frame being read, as far as it has come.
+  rst: Option<Vec<u8>>,
+}
+
+impl FrameScanner {
+  /// The error codes of the `RST_STREAM` frames that `bytes` completes.
+  fn resets(&mut self, mut bytes: &[u8]) -> Vec<u32> {
+    let mut codes = Vec::new();
+    loop {
+      if self.left == 0 {
+        if let Some(code) = self.rst.take() {
+          if let Ok(code) = <[u8; 4]>::try_from(&code[..]) {
+            codes.push(u32::from_be_bytes(code));
+          }
+        }
+        if bytes.is_empty() {
+          break;
+        }
+        let n = (9 - self.header.len()).min(bytes.len());
+        self.header.extend_from_slice(&bytes[.. n]);
+        bytes = &bytes[n ..];
+        if self.header.len() < 9 {
+          break;
+        }
+        let h = std::mem::take(&mut self.header);
+        self.left = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
+        self.rst = (h[3] == 3).then(Vec::new);
+        continue;
+      }
+      if bytes.is_empty() {
+        break;
+      }
+      let n = self.left.min(bytes.len());
+      if let Some(code) = self.rst.as_mut() {
+        let wanted = 4usize.saturating_sub(code.len()).min(n);
+        code.extend_from_slice(&bytes[.. wanted]);
+      }
+      self.left -= n;
+      bytes = &bytes[n ..];
+    }
+    codes
+  }
 }
 
 impl Http2Server {
@@ -194,6 +259,8 @@ impl Http2Server {
       refuse_point: None,
       released: false,
       resumed: VecDeque::new(),
+      counts: Http2Counts::default(),
+      written: FrameScanner::default(),
     };
     server.drive();
     server
@@ -270,7 +337,20 @@ impl Http2Server {
 
   /// The bytes to write downstream.
   pub fn take_output(&mut self) -> Vec<u8> {
-    std::mem::take(&mut self.io.pipe().output)
+    let out = std::mem::take(&mut self.io.pipe().output);
+    for code in self.written.resets(&out) {
+      self.counts.tx_reset += 1;
+      if code == u32::from(Reason::REFUSED_STREAM) {
+        self.counts.stream_refused_errors += 1;
+      }
+    }
+    out
+  }
+
+  /// What the `http2.*` stats count since they were last taken, the bytes written included once
+  /// they are taken.
+  pub fn take_counts(&mut self) -> Http2Counts {
+    std::mem::take(&mut self.counts)
   }
 
   pub fn is_closed(&self) -> bool {
@@ -404,21 +484,24 @@ impl Http2Server {
   /// refused.
   pub fn go_away_now(&mut self) {
     self.refusing = true;
-    self.go_away(self.last_stream);
+    if self.go_away(self.last_stream) {
+      self.counts.goaway_sent += 1;
+    }
   }
 
   /// Writes a `GOAWAY` frame with no error after what `h2` wrote, which sends one only with a
   /// `PING` or with every stream reset.
-  fn go_away(&mut self, last_stream: u32) {
+  fn go_away(&mut self, last_stream: u32) -> bool {
     // While the client's preface is awaited, `h2` already wrote the `SETTINGS` a `GOAWAY` follows.
     if matches!(self.state, State::Closed) {
-      return;
+      return false;
     }
     self.drive();
     let mut frame = vec![0, 0, 8, 7, 0, 0, 0, 0, 0];
     frame.extend_from_slice(&(last_stream & 0x7fff_ffff).to_be_bytes());
     frame.extend_from_slice(&0u32.to_be_bytes());
     self.io.pipe().output.extend_from_slice(&frame);
+    true
   }
 
   /// The response to `stream` is complete. Once it is written, `h2` resets the stream if its
@@ -568,17 +651,24 @@ impl Http2Server {
     let mut progress = false;
     let mut gone = Vec::new();
     for (&id, s) in self.streams.iter_mut() {
-      let reset = match s.send.as_mut() {
-        Some(send) => send.poll_reset(cx),
-        None => s.respond.poll_reset(cx),
-      };
-      if let Poll::Ready(r) = reset {
-        progress = true;
-        gone.push(id);
-        self.events.push_back(Http2Event::Reset {
-          stream: id,
-          remote: r.is_ok(),
-        });
+      // While the request goes on, its body tells whether the peer or `h2` reset the stream, after
+      // what came before the reset.
+      if s.recv.is_none() {
+        let reset = match s.send.as_mut() {
+          Some(send) => send.poll_reset(cx),
+          None => s.respond.poll_reset(cx),
+        };
+        if let Poll::Ready(r) = reset {
+          progress = true;
+          if r.is_ok() {
+            self.counts.rx_reset += 1;
+          }
+          gone.push(id);
+          self.events.push_back(Http2Event::Reset {
+            stream: id,
+            remote: r.is_ok(),
+          });
+        }
         continue;
       }
       while let Some(recv) = s.recv.as_mut() {
@@ -598,6 +688,7 @@ impl Http2Server {
           Poll::Ready(Some(Err(e))) => {
             progress = true;
             gone.push(id);
+            self.counts.rx_reset += u64::from(e.is_reset() && e.is_remote());
             self.events.push_back(Http2Event::Reset {
               stream: id,
               remote: e.is_remote(),
@@ -607,6 +698,7 @@ impl Http2Server {
           Poll::Ready(None) => match recv.poll_trailers(cx) {
             Poll::Ready(Ok(trailers)) => {
               progress = true;
+              self.counts.trailers += u64::from(trailers.is_some());
               self.events.push_back(match trailers {
                 Some(t) => Http2Event::Trailers {
                   stream: id,
@@ -623,6 +715,7 @@ impl Http2Server {
             Poll::Ready(Err(e)) => {
               progress = true;
               gone.push(id);
+              self.counts.rx_reset += u64::from(e.is_reset() && e.is_remote());
               self.events.push_back(Http2Event::Reset {
                 stream: id,
                 remote: e.is_remote(),
@@ -1359,6 +1452,14 @@ mod tests {
         trailers: headers(&[("x-t", "1")]),
       }
     );
+    assert_eq!(
+      p.server.take_counts(),
+      Http2Counts {
+        trailers: 1,
+        ..Http2Counts::default()
+      }
+    );
+    assert_eq!(p.server.take_counts(), Http2Counts::default());
   }
 
   #[test]
@@ -1483,10 +1584,46 @@ mod tests {
         remote: true
       }]
     );
+    assert_eq!(
+      p.server.take_counts(),
+      Http2Counts {
+        rx_reset: 1,
+        ..Http2Counts::default()
+      }
+    );
     assert!(!p.server.has_stream(1));
     p.server
       .encode_headers(1, &headers(&[(":status", "200")]), true);
     assert!(p.events().is_empty());
+  }
+
+  #[test]
+  fn a_body_longer_than_its_content_length_is_reset_by_the_codec_not_the_peer() {
+    let mut p = Peer::new();
+    let request = http::Request::builder()
+      .method("POST")
+      .uri("http://h/")
+      .header("content-length", "3")
+      .body(())
+      .unwrap();
+    let (_, mut send) = p.request(request, false);
+    p.events();
+    send.send_data(Bytes::from_static(b"hello"), true).unwrap();
+    p.shuttle();
+    assert_eq!(
+      p.events(),
+      vec![Http2Event::Reset {
+        stream: 1,
+        remote: false
+      }]
+    );
+    assert_eq!(
+      p.server.take_counts(),
+      Http2Counts {
+        tx_reset: 1,
+        ..Http2Counts::default()
+      }
+    );
   }
 
   #[test]
@@ -1497,7 +1634,19 @@ mod tests {
     p.server
       .encode_headers(1, &headers(&[(":status", "200")]), false);
     p.server.reset(1);
+    assert_eq!(
+      p.server.take_counts(),
+      Http2Counts::default(),
+      "not until it is written"
+    );
     p.shuttle();
+    assert_eq!(
+      p.server.take_counts(),
+      Http2Counts {
+        tx_reset: 1,
+        ..Http2Counts::default()
+      }
+    );
     let Poll::Ready(Ok(r)) = poll(&mut response) else {
       panic!("no response");
     };
@@ -1811,6 +1960,15 @@ mod tests {
     assert!(p.events().is_empty());
     let back = p.server.take_output();
     assert_eq!(frames(&back), [(3, 3)]);
+    assert_eq!(
+      p.server.take_counts(),
+      Http2Counts {
+        tx_reset: 1,
+        stream_refused_errors: 1,
+        goaway_sent: 1,
+        ..Http2Counts::default()
+      }
+    );
     p.io.pipe().input.extend(back);
     p.shuttle();
     assert!(matches!(poll(&mut late), Poll::Ready(Err(_))));
@@ -1829,11 +1987,35 @@ mod tests {
       s.take_output(),
       [0, 0, 8, 7, 0, 0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff, 0, 0, 0, 0]
     );
+    assert_eq!(s.take_counts(), Http2Counts::default());
     s.dispatch(b"not a preface at all, so the connection fails", false);
     assert!(s.is_closed());
     s.take_output();
     s.go_away_now();
     assert!(s.take_output().is_empty());
+    assert_eq!(s.take_counts(), Http2Counts::default());
+  }
+
+  #[test]
+  fn resets_are_found_in_frames_however_they_are_split() {
+    let mut bytes = Vec::new();
+    // SETTINGS, whose payload looks like the head of a RST_STREAM.
+    bytes.extend_from_slice(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 0, 4, 3, 0, 0]);
+    bytes.extend_from_slice(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 7]);
+    // An empty DATA frame, then a RST_STREAM too short to carry an error code.
+    bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 3]);
+    bytes.extend_from_slice(&[0, 0, 0, 3, 0, 0, 0, 0, 5]);
+    bytes.extend_from_slice(&[0, 0, 4, 3, 0, 0, 0, 0, 7, 0, 0, 0, 3]);
+    for at in 0 ..= bytes.len() {
+      let mut scanner = FrameScanner::default();
+      let mut codes = scanner.resets(&bytes[.. at]);
+      codes.extend(scanner.resets(&bytes[at ..]));
+      assert_eq!(codes, [7, 3], "split at {at}");
+    }
+    let mut scanner = FrameScanner::default();
+    let codes: Vec<u32> = bytes.iter().flat_map(|b| scanner.resets(&[*b])).collect();
+    assert_eq!(codes, [7, 3]);
+    assert!(FrameScanner::default().resets(&[]).is_empty());
   }
 }
 

@@ -395,10 +395,10 @@ impl Http2Connection {
         Http2Event::Trailers { stream, trailers } => {
           self.stream_event(stream, ServerEvent::Trailers { stream, trailers })
         },
-        Http2Event::Reset { stream, .. } => {
+        Http2Event::Reset { stream, remote } => {
           if let Some(i) = self.index_of_stream(stream) {
             if let Some(s) = self.streams.get_mut(&i) {
-              let actions = s.connection.on_stream_reset();
+              let actions = s.connection.on_stream_reset(remote);
               self.settle(i, actions);
             }
           }
@@ -673,6 +673,7 @@ impl Http2Connection {
 
   fn flush(&mut self) {
     let out = self.codec.take_output();
+    self.charge_codec();
     if out.is_empty() {
       return;
     }
@@ -684,6 +685,23 @@ impl Http2Connection {
     match self.actions.last_mut() {
       Some(Action::Downstream(b)) => b.extend_from_slice(&out),
       _ => self.actions.push(Action::Downstream(out)),
+    }
+  }
+
+  /// The downstream codec's `http2.*` stats.
+  fn charge_codec(&mut self) {
+    let counts = self.codec.take_counts();
+    let stats = &self.shared.settings.stats;
+    for (stat, n) in [
+      (Stat::Http2RxReset, counts.rx_reset),
+      (Stat::Http2TxReset, counts.tx_reset),
+      (Stat::Http2Trailers, counts.trailers),
+      (Stat::Http2StreamRefusedErrors, counts.stream_refused_errors),
+      (Stat::Http2GoawaySent, counts.goaway_sent),
+    ] {
+      if n > 0 {
+        stats.add(stat, n);
+      }
     }
   }
 
