@@ -895,6 +895,9 @@ pub struct Additions<'a> {
   pub upgrades: &'a str,
   /// Whether both HCMs take the route configuration over RDS, from a file, instead of inline.
   pub rds: bool,
+  /// `scoped_routes` for both HCMs instead of `route_config`, as YAML in which a `ROUTES` line is
+  /// the route configuration of the listeners, indented as a `route_configuration` 6 spaces in.
+  pub scoped: &'a str,
   /// Whether both listeners read a PROXY protocol header first.
   pub proxy_protocol: bool,
 }
@@ -1979,6 +1982,7 @@ fn hcm_yaml(
     hcm,
     upgrades,
     rds,
+    scoped,
     ..
   } = additions;
   if rds {
@@ -1996,6 +2000,11 @@ fn hcm_yaml(
       "rds:\n  route_config_name: routes\n  config_source: {{path_config_source: {{path: \
        {path:?}}}, resource_api_version: V3}}"
     );
+  }
+  if !scoped.is_empty() {
+    let body = route_config.strip_prefix("route_config:\n").unwrap();
+    let routes: Vec<String> = body.lines().map(|l| format!("      {l}")).collect();
+    route_config = scoped.replace("ROUTES", &routes.join("\n"));
   }
   let upgrades = upgrades
     .replace("RECORDER_MODULE", recorder)

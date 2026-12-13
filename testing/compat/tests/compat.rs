@@ -2831,6 +2831,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(runtime_setting_cases())
     .chain(mtls_cases())
     .chain(rds_cases())
+    .chain(scoped_cases())
     .chain(proxy_protocol_cases())
   {
     // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -3213,6 +3214,107 @@ fn rds_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     ..Additions::default()
   };
   vec![(rds, cases)]
+}
+
+/// `scoped_routes` whose scope of key `MAIN` has the route configuration of the other cases and
+/// scope `other` replies directly, for the key in `KEY`.
+const SCOPED_ROUTES: &str = r#"scoped_routes:
+  name: scopes
+  scope_key_builder:
+    fragments:
+    - header_value_extractor: KEY
+  scoped_route_configurations_list:
+    scoped_route_configurations:
+    - name: other
+      key: {fragments: [{string_key: other}]}
+      route_configuration:
+        virtual_hosts:
+        - name: other_scope
+          domains: ["*"]
+          routes:
+          - match: {prefix: "/"}
+            direct_response: {status: 200, body: {inline_string: "other scope"}}
+    - name: main
+      key: {fragments: [{string_key: MAIN}]}
+      route_configuration:
+ROUTES"#;
+
+/// Cases under scoped routes: some of `cases` in the scope that has their route configuration,
+/// and requests for other scopes, or none, by the `s` element of `x-scope`. A filter that clears
+/// the route cache picks the scope again, here by the `x-recorder: 1` the recorder adds.
+fn scoped_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const NAMES: &[&str] = &[
+    "vhost_exact",
+    "direct_response",
+    "redirect_host_and_path",
+    "retry_5xx",
+    "weighted_clusters",
+    "internal_redirect",
+    "internal_redirect_with_body",
+    "per_route_config_from_the_route",
+  ];
+  let in_main = |mut step: Step| {
+    assert!(step.h2.is_empty());
+    let request = String::from_utf8(step.send).unwrap();
+    step.send = request
+      .replace(" HTTP/1.1\r\n", " HTTP/1.1\r\nx-scope: t=1;s=main\r\n")
+      .into_bytes();
+    step
+  };
+  let mut by_header: Vec<Case> = cases()
+    .into_iter()
+    .filter(|(name, _)| NAMES.contains(name))
+    .map(|(name, steps)| {
+      (
+        &*format!("scoped_{name}").leak(),
+        steps.into_iter().map(in_main).collect(),
+      )
+    })
+    .collect();
+  assert_eq!(by_header.len(), NAMES.len());
+  let scope = |value: &str| req("/", &format!("Host: example.com\r\nx-scope: {value}\r\n"));
+  by_header.extend([
+    ("scoped_other_scope", vec![scope("s=other")]),
+    ("scoped_without_a_key", vec![get("/")]),
+    ("scoped_unknown_scope", vec![scope("s=none")]),
+    ("scoped_key_element_missing", vec![scope("t=main")]),
+    ("scoped_key_element_empty", vec![scope("s")]),
+    (
+      "scoped_first_header_value",
+      vec![req(
+        "/",
+        "Host: example.com\r\nx-scope: s=other\r\nx-scope: s=main\r\n",
+      )],
+    ),
+  ]);
+  let by_filter: Vec<Case> = vec![
+    ("scoped_by_filter_without_reroute", vec![get("/")]),
+    (
+      "scoped_by_filter_reroute",
+      vec![req("/", "Host: example.com\r\nx-reroute: 1\r\n")],
+    ),
+    (
+      "scoped_by_filter_client_key",
+      vec![req("/", "Host: example.com\r\nx-recorder: other\r\n")],
+    ),
+  ];
+  let scoped = |key: &str, main: &str| Additions {
+    scoped: SCOPED_ROUTES
+      .replace("KEY", key)
+      .replace("MAIN", main)
+      .leak(),
+    ..Additions::default()
+  };
+  vec![
+    (
+      scoped(
+        r#"{name: x-scope, element_separator: ";", element: {key: s, separator: "="}}"#,
+        "main",
+      ),
+      by_header,
+    ),
+    (scoped("{name: x-recorder, index: 0}", "\"1\""), by_filter),
+  ]
 }
 
 fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {

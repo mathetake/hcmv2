@@ -1463,8 +1463,14 @@ impl Connection {
     self.closed = true;
     if remote && self.stream.is_none() && self.stream_begun {
       // Envoy's HTTP/1 codec makes the stream with the request's first byte.
-      self.stream =
-        Some(self.new_stream(0, None, false, false, None, self.shared.routes.snapshot()));
+      self.stream = Some(self.new_stream(
+        0,
+        None,
+        false,
+        false,
+        None,
+        self.shared.routes.snapshot().into(),
+      ));
       self.count_stream();
     }
     if let Some(mut stream) = self.stream.take() {
@@ -1815,7 +1821,7 @@ impl Connection {
     route: bool,
     end_stream: bool,
     remote: Option<SocketAddr>,
-    routes: Arc<RouteTable>,
+    routes: router::Snapshot,
   ) -> ActiveStream {
     let remote = remote.or(self.downstream.remote);
     let is_head = request_headers
@@ -1875,7 +1881,7 @@ impl Connection {
       state.info.bytes_received = inherited.bytes_received;
     }
     if route {
-      state.set_route_table(
+      state.set_routes(
         routes.clone(),
         self.shared.env.random(),
         ConnectionMatch {
@@ -1900,7 +1906,7 @@ impl Connection {
     chain.set_grpc_request(is_grpc);
     ActiveStream {
       id,
-      routes,
+      routes: routes.table,
       chain,
       sent_upstream: false,
       request_sent: false,
@@ -1977,7 +1983,7 @@ impl Connection {
     end_stream: bool,
     internal: bool,
   ) {
-    let routes = self.shared.routes.snapshot();
+    let routes = self.shared.routes.snapshot_for(&headers);
     self.disarm(Timer::RequestHeaders);
     if !self.shared.settings.proxy_100_continue
       && headers
@@ -2033,7 +2039,7 @@ impl Connection {
     let remote = if internal {
       None
     } else {
-      match self.mutate_request_headers(&mut headers, routes.internal_only_headers()) {
+      match self.mutate_request_headers(&mut headers, routes.table.internal_only_headers()) {
         Ok(origin) => origin.remote_address,
         Err(status) => {
           self
@@ -2299,6 +2305,10 @@ impl Connection {
         ChainOutput::RequestHeaders { end_stream } => {
           let state = stream.chain.state_mut();
           let selected = state.route().cloned();
+          // The router keeps the route table of the route it forwards with.
+          if let Some(table) = &state.route.table {
+            stream.routes = table.clone();
+          }
           let info = state.info.clone();
           let h = state.request_headers.get_or_insert_with(HeaderMap::new);
           let mut virtual_cluster = None;
@@ -2864,8 +2874,7 @@ impl Connection {
       );
     }
     let t = self.shared.settings.timeouts;
-    if !recreated
-      && (t.max_stream_duration_ms > 0 || self.shared.routes.snapshot().has_max_stream_durations())
+    if !recreated && (t.max_stream_duration_ms > 0 || self.shared.routes.has_max_stream_durations())
     {
       self.stream_began_ms = self.shared.env.monotonic_millis();
     }
@@ -2987,8 +2996,14 @@ impl Connection {
     self.finish_upstream(false);
     self.close_hedges();
     if self.stream.is_none() {
-      self.stream =
-        Some(self.new_stream(0, None, false, false, None, self.shared.routes.snapshot()));
+      self.stream = Some(self.new_stream(
+        0,
+        None,
+        false,
+        false,
+        None,
+        self.shared.routes.snapshot().into(),
+      ));
     }
     let Some(stream) = self.stream.as_mut() else {
       return;
@@ -3605,17 +3620,16 @@ impl Connection {
     };
     headers.set_in_place(b":path", path);
     // `clearRouteCache`: the stream keeps the target's route even if the redirect then fails.
-    let Some(target) = self
-      .stream
-      .as_mut()
-      .and_then(|s| s.chain.state_mut().reroute(&headers))
-    else {
+    let Some((target, target_routes)) = self.stream.as_mut().and_then(|s| {
+      let state = s.chain.state_mut();
+      Some((state.reroute(&headers)?, state.route.table.clone()?))
+    }) else {
       return self.redirect_failed();
     };
     if !policy.accepts(
       &mut self.redirects,
       routes.route_name(&selected),
-      routes.route_name(&target),
+      target_routes.route_name(&target),
       !scheme_is_http,
       !target_is_http,
     ) {
@@ -3988,8 +4002,14 @@ impl Connection {
       .stats
       .inc(Stat::DownstreamCxProtocolError);
     if self.stream.is_none() {
-      self.stream =
-        Some(self.new_stream(0, None, false, false, None, self.shared.routes.snapshot()));
+      self.stream = Some(self.new_stream(
+        0,
+        None,
+        false,
+        false,
+        None,
+        self.shared.routes.snapshot().into(),
+      ));
       self.count_stream();
     }
     if let Some(s) = self.stream.as_mut() {
@@ -4011,8 +4031,14 @@ impl Connection {
   fn error_reply(&mut self, status: u32, body: Vec<u8>, details: &str) {
     self.closing = true;
     if self.stream.is_none() {
-      self.stream =
-        Some(self.new_stream(0, None, false, false, None, self.shared.routes.snapshot()));
+      self.stream = Some(self.new_stream(
+        0,
+        None,
+        false,
+        false,
+        None,
+        self.shared.routes.snapshot().into(),
+      ));
       self.count_stream();
     }
     self.reply_without_decoding(status, body, Vec::new(), details);
@@ -10930,6 +10956,206 @@ mod tests {
       c.on_downstream_data(GET, false);
       c.on_upstream_ready(2);
       assert_eq!(text(&c.on_close()), vec!["UPCLOSE1", "UPCLOSE2"]);
+    }
+  }
+
+  mod scoped_routes {
+    use super::*;
+    use crate::router::scoped::{
+      Extract,
+      HeaderValueExtractor,
+      ScopeConfig,
+      ScopedRoutesConfig,
+      Scopes,
+    };
+    use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
+
+    /// Sets `x-scope` to the value of `x-scope-to` and clears the route cache.
+    struct Rescope;
+
+    impl HttpFilterFactory for Rescope {
+      fn create(&self) -> Box<dyn HttpFilter> {
+        Box::new(Rescope)
+      }
+    }
+
+    impl HttpFilter for Rescope {
+      fn on_request_headers(&mut self, cb: &mut dyn FilterCallbacks, _: bool) -> HeadersStatus {
+        let headers = cb.headers_mut(HeaderKind::RequestHeaders).unwrap();
+        if let Some(to) = headers.get(b"x-scope-to").map(<[u8]>::to_vec) {
+          headers.set_in_place(b"x-scope", &to);
+          headers.remove(b"x-scope-to");
+          cb.clear_route_cache();
+        }
+        HeadersStatus::Continue
+      }
+    }
+
+    fn scope(name: &str, key: &str, routes: RouteConfiguration) -> ScopeConfig {
+      ScopeConfig {
+        name: name.to_string(),
+        key: vec![key.to_string()],
+        route_configuration: routes,
+      }
+    }
+
+    fn connection(key: HeaderValueExtractor, scopes: Vec<ScopeConfig>) -> Connection {
+      let config = ScopedRoutesConfig {
+        key: vec![key],
+        scopes,
+      };
+      Connection::new(Arc::new(Shared {
+        settings: test_settings(),
+        routes: Routes::scoped(Scopes::new(&config).unwrap()),
+        filters: vec![ConfiguredFilter {
+          name: "rescope".into(),
+          disabled: false,
+          factory: Box::new(Rescope),
+        }],
+        upgrade_filters: Vec::new(),
+        env: Box::new(FixedEnvironment {
+          millis: AtomicU64::new(100),
+          mono: Arc::new(AtomicU64::new(0)),
+        }),
+      }))
+    }
+
+    /// Scopes `a` and `b` for the `s` element of `x-scope`, as in `x-scope: t=1;s=b`.
+    fn two_scopes() -> Connection {
+      connection(
+        HeaderValueExtractor {
+          name: "x-scope".to_string(),
+          element_separator: ";".to_string(),
+          extract: Extract::Element {
+            separator: "=".to_string(),
+            key: "s".to_string(),
+          },
+        },
+        vec![
+          scope("a", "a", route_to("ca")),
+          scope("b", "b", route_to("cb")),
+        ],
+      )
+    }
+
+    fn get(headers: &str) -> Vec<u8> {
+      format!("GET / HTTP/1.1\r\nhost: h\r\n{headers}\r\n").into_bytes()
+    }
+
+    fn not_found(t: &[String]) -> bool {
+      t[0].starts_with("DOWN:HTTP/1.1 404 Not Found\r\n")
+    }
+
+    #[test]
+    fn the_scope_key_picks_the_route_configuration() {
+      for (scope, cluster) in [("s=a", "ca"), ("t=1;s=b", "cb"), ("s=b;s=a", "cb")] {
+        let mut c = two_scopes();
+        assert_eq!(
+          text(&c.on_downstream_data(&get(&format!("x-scope: {scope}\r\n")), false)),
+          vec![format!("CONNECT1:{cluster}")],
+          "{scope}"
+        );
+      }
+    }
+
+    #[test]
+    fn a_request_whose_key_picks_no_scope_has_no_route() {
+      for headers in ["", "x-scope: s=c\r\n", "x-scope: t=a\r\n"] {
+        let mut c = two_scopes();
+        let t = text(&c.on_downstream_data(&get(headers), false));
+        assert!(not_found(&t), "{headers}: {t:?}");
+      }
+    }
+
+    #[test]
+    fn clearing_the_route_cache_picks_the_scope_again() {
+      let mut c = two_scopes();
+      assert_eq!(
+        text(&c.on_downstream_data(&get("x-scope: s=a\r\nx-scope-to: s=b\r\n"), false)),
+        vec!["CONNECT1:cb"]
+      );
+      let mut c = two_scopes();
+      let t = text(&c.on_downstream_data(&get("x-scope-to: s=a\r\n"), false));
+      assert_eq!(t, vec!["CONNECT1:ca"]);
+      let mut c = two_scopes();
+      let t = text(&c.on_downstream_data(&get("x-scope: s=a\r\nx-scope-to: s=c\r\n"), false));
+      assert!(not_found(&t), "{t:?}");
+    }
+
+    /// Scopes for `:authority`: `h` follows redirects to `backend`, `other.example.com` goes to
+    /// `other`.
+    fn by_authority() -> Connection {
+      connection(
+        HeaderValueExtractor {
+          name: ":authority".to_string(),
+          element_separator: String::new(),
+          extract: Extract::Index(0),
+        },
+        vec![
+          scope(
+            "h",
+            "h",
+            routes_with(|a| a.internal_redirect_policy = Some(Default::default())),
+          ),
+          scope("other", "other.example.com", route_to("other")),
+        ],
+      )
+    }
+
+    const POST: &[u8] = b"POST /first HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nbody";
+
+    fn found(location: &str) -> Vec<u8> {
+      format!("HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\n\r\n")
+        .into_bytes()
+    }
+
+    #[test]
+    fn an_internal_redirect_takes_the_route_of_the_scope_of_its_target() {
+      let mut c = by_authority();
+      assert_eq!(
+        text(&c.on_downstream_data(POST, false)),
+        vec!["CONNECT1:backend"]
+      );
+      c.on_upstream_ready(1);
+      let t = text(&c.on_upstream_data(1, &found("http://other.example.com/next"), false));
+      assert_eq!(t.last().unwrap(), "CONNECT2:other", "{t:?}");
+      let up = text(&c.on_upstream_ready(2));
+      assert!(
+        up[0].starts_with("UP2:POST /next HTTP/1.1\r\nhost: other.example.com\r\n"),
+        "{up:?}"
+      );
+    }
+
+    #[test]
+    fn a_redirect_to_a_host_of_no_scope_reaches_the_client() {
+      let mut c = by_authority();
+      assert_eq!(
+        text(&c.on_downstream_data(POST, false)),
+        vec!["CONNECT1:backend"]
+      );
+      c.on_upstream_ready(1);
+      let t = text(&c.on_upstream_data(1, &found("http://elsewhere/next"), false));
+      assert!(
+        t.iter()
+          .any(|a| a.starts_with("DOWN:HTTP/1.1 302 Found\r\n")),
+        "{t:?}"
+      );
+      assert!(!t.iter().any(|a| a.starts_with("CONNECT")), "{t:?}");
+    }
+
+    #[test]
+    fn streams_of_a_connection_each_pick_their_scope() {
+      let mut c = two_scopes();
+      let first = get("x-scope: s=a\r\n");
+      assert_eq!(
+        text(&c.on_downstream_data(&first, false)),
+        vec!["CONNECT1:ca"]
+      );
+      c.on_upstream_ready(1);
+      let t = text(&c.on_upstream_data(1, OK, false));
+      assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
+      let t = text(&c.on_downstream_data(&get("x-scope: s=b\r\n"), false));
+      assert_eq!(t, vec!["CONNECT2:cb"]);
     }
   }
 

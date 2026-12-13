@@ -13,6 +13,7 @@ pub mod mirror;
 pub mod mutation;
 pub mod per_filter;
 mod retry;
+pub mod scoped;
 mod uri_template;
 
 use crate::filter_state::FilterState;
@@ -96,19 +97,70 @@ pub struct RouteTable {
 }
 
 /// The route table, which RDS updates replace; a stream keeps the table it started with.
-pub struct Routes(RwLock<Arc<RouteTable>>);
+pub enum Routes {
+  Table(RwLock<Arc<RouteTable>>),
+  Scoped(Arc<scoped::Scopes>),
+}
+
+/// The route configuration a stream starts with: its route table, and the scopes that pick it
+/// again when the route cache is cleared.
+#[derive(Clone)]
+pub struct Snapshot {
+  pub table: Arc<RouteTable>,
+  pub scopes: Option<Arc<scoped::Scopes>>,
+}
+
+impl From<Arc<RouteTable>> for Snapshot {
+  fn from(table: Arc<RouteTable>) -> Self {
+    Self {
+      table,
+      scopes: None,
+    }
+  }
+}
 
 impl Routes {
   pub fn new(table: RouteTable) -> Self {
-    Self(RwLock::new(Arc::new(table)))
+    Self::Table(RwLock::new(Arc::new(table)))
   }
 
+  pub fn scoped(scopes: scoped::Scopes) -> Self {
+    Self::Scoped(Arc::new(scopes))
+  }
+
+  /// The route table of a stream without request headers.
   pub fn snapshot(&self) -> Arc<RouteTable> {
-    self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    match self {
+      Self::Table(t) => t.read().unwrap_or_else(|e| e.into_inner()).clone(),
+      Self::Scoped(s) => s.none(),
+    }
+  }
+
+  /// The route configuration of a stream with `headers`.
+  pub fn snapshot_for(&self, headers: &HeaderMap) -> Snapshot {
+    match self {
+      Self::Table(_) => Snapshot {
+        table: self.snapshot(),
+        scopes: None,
+      },
+      Self::Scoped(s) => Snapshot {
+        table: s.table(headers),
+        scopes: Some(s.clone()),
+      },
+    }
   }
 
   pub fn replace(&self, table: RouteTable) {
-    *self.0.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(table);
+    if let Self::Table(t) = self {
+      *t.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(table);
+    }
+  }
+
+  pub fn has_max_stream_durations(&self) -> bool {
+    match self {
+      Self::Table(_) => self.snapshot().has_max_stream_durations(),
+      Self::Scoped(s) => s.has_max_stream_durations(),
+    }
   }
 }
 

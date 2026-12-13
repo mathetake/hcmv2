@@ -203,10 +203,15 @@ impl HcmConfig {
           )?,
           stats: stats::Stats::define(&config.stat_prefix),
         },
-        routes: router::Routes::new(
-          router::RouteTable::new(&config.route_config)
-            .map_err(|e| format!("route_config: {e}"))?,
-        ),
+        routes: match &config.scoped_routes {
+          Some(scoped) => router::Routes::scoped(
+            router::scoped::Scopes::new(scoped).map_err(|e| format!("scoped_routes: {e}"))?,
+          ),
+          None => router::Routes::new(
+            router::RouteTable::new(&config.route_config)
+              .map_err(|e| format!("route_config: {e}"))?,
+          ),
+        },
         filters,
         upgrade_filters,
         env: Box::new(SystemEnvironment),

@@ -20,6 +20,7 @@ use crate::path::{EscapedSlashes, PathSettings, StripPort};
 use crate::proxy_status::ProxyStatus;
 use crate::router::mutation::HeaderMutationRules;
 use crate::router::match_tree::{typed_value, unknown_extension, Inputs, MatchTree};
+use crate::router::scoped::{Extract, HeaderValueExtractor, ScopeConfig, ScopedRoutesConfig};
 use crate::router::{self, millis, RouterSettings, StrictHeader};
 use envoy_types::pb::envoy::config::common::mutation_rules::v3::HeaderMutation;
 use crate::runtime;
@@ -51,6 +52,8 @@ use envoy_types::pb::envoy::extensions::filters::network::http_connection_manage
   HttpConnectionManager,
   HttpFilter as HttpFilterProto,
   LocalReplyConfig,
+  scoped_routes,
+  ScopedRoutes,
 };
 use envoy_types::pb::xds::r#type::matcher::v3::Matcher as XdsMatcher;
 use prost::{Message, Name};
@@ -79,9 +82,10 @@ pub struct Config {
   pub stat_prefix: String,
   /// The `server` response header.
   pub server_name: String,
-  /// The static `route_config`, or empty under `rds`.
+  /// The static `route_config`, or empty under `rds` or `scoped_routes`.
   pub route_config: RouteConfiguration,
   pub rds: Option<Rds>,
+  pub scoped_routes: Option<ScopedRoutesConfig>,
   /// The HTTP filters before the router, which HCM v2 itself stands for.
   pub http_filters: Vec<HttpFilter>,
   pub router: RouterSettings,
@@ -251,6 +255,7 @@ impl Config {
         v.name
       ));
     }
+    let mut scoped_routes = None;
     let (route_config, rds) = match &hcm.route_specifier {
       Some(RouteSpecifier::RouteConfig(rc)) => (rc.clone(), None),
       Some(RouteSpecifier::Rds(rds)) => {
@@ -263,8 +268,9 @@ impl Config {
         };
         (RouteConfiguration::default(), Some(rds))
       },
-      Some(RouteSpecifier::ScopedRoutes(_)) => {
-        return Err("scoped_routes is not supported yet".to_string())
+      Some(RouteSpecifier::ScopedRoutes(sr)) => {
+        scoped_routes = Some(scoped(sr).map_err(|e| format!("scoped_routes: {e}"))?);
+        (RouteConfiguration::default(), None)
       },
       None => return Err("route_config is required".to_string()),
       Some(_) => return Err("this route specifier is not supported yet".to_string()),
@@ -305,9 +311,22 @@ impl Config {
         .as_ref()
         .map(|c| ProxyStatus::new(c, &server_name, &node.id)),
       server_name,
-      ignored_route_fields: router::ignored_fields(&route_config),
+      ignored_route_fields: match &scoped_routes {
+        Some(s) => s
+          .scopes
+          .iter()
+          .flat_map(|scope| router::ignored_fields(&scope.route_configuration))
+          .fold(Vec::new(), |mut fields, field| {
+            if !fields.contains(&field) {
+              fields.push(field);
+            }
+            fields
+          }),
+        None => router::ignored_fields(&route_config),
+      },
       route_config,
       rds,
+      scoped_routes,
       http_filters,
       router: RouterSettings {
         suppress_envoy_headers: router.suppress_envoy_headers,
@@ -902,6 +921,111 @@ fn unsupported_router_fields(router: Router) -> Vec<&'static str> {
   fields
 }
 
+/// `scoped_routes` with the scopes listed in it, each with its route configuration, as Envoy
+/// takes them: it fetches no route configuration of a listed scope by name, nor scopes from SRDS.
+fn scoped(sr: &ScopedRoutes) -> Result<ScopedRoutesConfig, String> {
+  use envoy_types::pb::envoy::config::route::v3::scoped_route_configuration::key::fragment;
+  use scoped_routes::scope_key_builder::fragment_builder::header_value_extractor::ExtractType;
+  use scoped_routes::scope_key_builder::fragment_builder::Type;
+  use scoped_routes::ConfigSpecifier;
+  if sr.name.is_empty() {
+    return Err("name is required".to_string());
+  }
+  let builder = sr
+    .scope_key_builder
+    .as_ref()
+    .ok_or("scope_key_builder is required")?;
+  if builder.fragments.is_empty() {
+    return Err("scope_key_builder needs a fragment".to_string());
+  }
+  let key = builder
+    .fragments
+    .iter()
+    .map(|f| {
+      let Some(Type::HeaderValueExtractor(h)) = &f.r#type else {
+        return Err("a fragment builder needs header_value_extractor".to_string());
+      };
+      if h.name.is_empty() {
+        return Err("header_value_extractor needs a name".to_string());
+      }
+      let extract = match &h.extract_type {
+        Some(ExtractType::Index(i)) if *i != 0 && h.element_separator.is_empty() => {
+          return Err("Index > 0 for empty string element separator.".to_string())
+        },
+        Some(ExtractType::Index(i)) => Extract::Index(*i),
+        Some(ExtractType::Element(e)) if e.separator.is_empty() || e.key.is_empty() => {
+          return Err("element needs a separator and a key".to_string())
+        },
+        Some(ExtractType::Element(e)) => Extract::Element {
+          separator: e.separator.clone(),
+          key: e.key.clone(),
+        },
+        _ => return Err("HeaderValueExtractor extract_type not set.".to_string()),
+      };
+      Ok(HeaderValueExtractor {
+        name: h.name.to_ascii_lowercase(),
+        element_separator: h.element_separator.clone(),
+        extract,
+      })
+    })
+    .collect::<Result<_, String>>()?;
+  let list = match &sr.config_specifier {
+    Some(ConfigSpecifier::ScopedRouteConfigurationsList(list)) => list,
+    Some(ConfigSpecifier::ScopedRds(_)) => {
+      return Err("scoped_rds is not supported yet".to_string())
+    },
+    _ => return Err("scoped_route_configurations_list is required".to_string()),
+  };
+  if list.scoped_route_configurations.is_empty() {
+    return Err("scoped_route_configurations_list needs a scope".to_string());
+  }
+  let scopes = list
+    .scoped_route_configurations
+    .iter()
+    .map(|c| {
+      if c.name.is_empty() {
+        return Err("a scope needs a name".to_string());
+      }
+      if !c.route_configuration_name.is_empty() {
+        return Err(
+          "Fetching routes via RDS (route_configuration_name) is not supported with inline scoped \
+           routes."
+            .to_string(),
+        );
+      }
+      let Some(route_configuration) = c.route_configuration.clone() else {
+        return Err(
+          "You must specify a route_configuration with inline scoped routes.".to_string(),
+        );
+      };
+      let fragments = c
+        .key
+        .as_ref()
+        .map(|k| k.fragments.as_slice())
+        .unwrap_or_default();
+      if fragments.is_empty() {
+        return Err(format!("scope '{}' needs a key fragment", c.name));
+      }
+      let key = fragments
+        .iter()
+        .map(|f| match &f.r#type {
+          Some(fragment::Type::StringKey(k)) => Ok(k.clone()),
+          _ => Err(format!(
+            "a key fragment of scope '{}' needs string_key",
+            c.name
+          )),
+        })
+        .collect::<Result<_, String>>()?;
+      Ok(ScopeConfig {
+        name: c.name.clone(),
+        key,
+        route_configuration,
+      })
+    })
+    .collect::<Result<_, String>>()?;
+  Ok(ScopedRoutesConfig { key, scopes })
+}
+
 /// `HttpConnectionManager` field numbers and names.
 const FIELDS: &[(u32, &str)] = &[
   (1, "codec_type"),
@@ -1268,6 +1392,211 @@ mod tests {
     assert!(c.ignored_route_fields.is_empty());
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
     assert_eq!(parse(&base()).unwrap().rds, None);
+  }
+
+  #[test]
+  fn scoped_routes() {
+    use super::scoped_routes::scope_key_builder::fragment_builder::header_value_extractor::{
+      ExtractType,
+      KvElement,
+    };
+    use super::scoped_routes::scope_key_builder::fragment_builder::{
+      HeaderValueExtractor as Extractor,
+      Type,
+    };
+    use super::scoped_routes::scope_key_builder::FragmentBuilder;
+    use super::scoped_routes::{ConfigSpecifier, ScopeKeyBuilder};
+    use crate::router::scoped::{Extract, HeaderValueExtractor, ScopeConfig, ScopedRoutesConfig};
+    use envoy_types::pb::envoy::config::route::v3::scoped_route_configuration::{key, Key};
+    use envoy_types::pb::envoy::config::route::v3::ScopedRouteConfiguration;
+    use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::{
+      ScopedRds,
+      ScopedRouteConfigurationsList,
+      ScopedRoutes,
+    };
+    let extractor = |name: &str, separator: &str, extract: Option<ExtractType>| {
+      with(|f: &mut FragmentBuilder| {
+        f.r#type = Some(Type::HeaderValueExtractor(with(|h: &mut Extractor| {
+          h.name = name.to_string();
+          h.element_separator = separator.to_string();
+          h.extract_type = extract;
+        })))
+      })
+    };
+    let element = |separator: &str, key: &str| {
+      Some(ExtractType::Element(with(|e: &mut KvElement| {
+        e.separator = separator.to_string();
+        e.key = key.to_string();
+      })))
+    };
+    let scope = |name: &str, key: &[&str], routes: Option<RouteConfiguration>| {
+      with(|s: &mut ScopedRouteConfiguration| {
+        s.name = name.to_string();
+        s.key = Some(with(|k: &mut Key| {
+          k.fragments = key
+            .iter()
+            .map(|f| {
+              with(|x: &mut key::Fragment| {
+                x.r#type = Some(key::fragment::Type::StringKey(f.to_string()))
+              })
+            })
+            .collect();
+        }));
+        s.route_configuration = routes;
+      })
+    };
+    let mut ignored = route_config(&["b"]);
+    #[allow(deprecated)]
+    {
+      ignored.virtual_hosts[0].rate_limits = vec![Default::default()];
+    }
+    let scoped = |f: &dyn Fn(&mut ScopedRoutes)| {
+      let mut hcm = base();
+      hcm.route_specifier = Some(RouteSpecifier::ScopedRoutes(with(
+        |s: &mut ScopedRoutes| {
+          s.name = "scopes".to_string();
+          s.scope_key_builder = Some(with(|b: &mut ScopeKeyBuilder| {
+            b.fragments = vec![
+              extractor("X-Tenant", "", Some(ExtractType::Index(0))),
+              extractor("x-route", ";", element("=", "r")),
+            ];
+          }));
+          s.config_specifier = Some(ConfigSpecifier::ScopedRouteConfigurationsList(with(
+            |l: &mut ScopedRouteConfigurationsList| {
+              l.scoped_route_configurations = vec![
+                scope("a", &["t", "1"], Some(route_config(&["a"]))),
+                scope("b", &["t", "2"], Some(ignored.clone())),
+                scope("c", &["u", "1"], Some(ignored.clone())),
+              ];
+            },
+          )));
+          f(s);
+        },
+      )));
+      parse(&hcm)
+    };
+    let c = scoped(&|_| {}).unwrap();
+    assert_eq!(
+      c.scoped_routes,
+      Some(ScopedRoutesConfig {
+        key: vec![
+          HeaderValueExtractor {
+            name: "x-tenant".to_string(),
+            element_separator: String::new(),
+            extract: Extract::Index(0),
+          },
+          HeaderValueExtractor {
+            name: "x-route".to_string(),
+            element_separator: ";".to_string(),
+            extract: Extract::Element {
+              separator: "=".to_string(),
+              key: "r".to_string(),
+            },
+          },
+        ],
+        scopes: vec![
+          ScopeConfig {
+            name: "a".to_string(),
+            key: vec!["t".to_string(), "1".to_string()],
+            route_configuration: route_config(&["a"]),
+          },
+          ScopeConfig {
+            name: "b".to_string(),
+            key: vec!["t".to_string(), "2".to_string()],
+            route_configuration: ignored.clone(),
+          },
+          ScopeConfig {
+            name: "c".to_string(),
+            key: vec!["u".to_string(), "1".to_string()],
+            route_configuration: ignored.clone(),
+          },
+        ],
+      })
+    );
+    assert_eq!(c.route_config, RouteConfiguration::default());
+    assert_eq!(c.rds, None);
+    assert_eq!(c.ignored_route_fields, ["virtual_host.rate_limits"]);
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    assert_eq!(parse(&base()).unwrap().scoped_routes, None);
+
+    let err = |f: &dyn Fn(&mut ScopedRoutes)| scoped(f).err().unwrap();
+    fn list(s: &mut ScopedRoutes) -> &mut Vec<ScopedRouteConfiguration> {
+      match &mut s.config_specifier {
+        Some(ConfigSpecifier::ScopedRouteConfigurationsList(l)) => {
+          &mut l.scoped_route_configurations
+        },
+        _ => unreachable!(),
+      }
+    }
+    fn key(s: &mut ScopedRoutes) -> &mut Vec<FragmentBuilder> {
+      &mut s.scope_key_builder.as_mut().unwrap().fragments
+    }
+    for (f, e) in [
+      (
+        &(|s: &mut ScopedRoutes| s.name.clear()) as &dyn Fn(&mut ScopedRoutes),
+        "name is required",
+      ),
+      (
+        &|s| s.scope_key_builder = None,
+        "scope_key_builder is required",
+      ),
+      (&|s| key(s).clear(), "scope_key_builder needs a fragment"),
+      (
+        &|s| key(s)[0].r#type = None,
+        "a fragment builder needs header_value_extractor",
+      ),
+      (
+        &|s| key(s)[1] = extractor("", ";", element("=", "r")),
+        "header_value_extractor needs a name",
+      ),
+      (
+        &|s| key(s)[0] = extractor("x", "", Some(ExtractType::Index(1))),
+        "Index > 0 for empty string element separator.",
+      ),
+      (
+        &|s| key(s)[0] = extractor("x", "", None),
+        "HeaderValueExtractor extract_type not set.",
+      ),
+      (
+        &|s| key(s)[1] = extractor("x", ";", element("", "r")),
+        "element needs a separator and a key",
+      ),
+      (
+        &|s| key(s)[1] = extractor("x", ";", element("=", "")),
+        "element needs a separator and a key",
+      ),
+      (
+        &|s| s.config_specifier = None,
+        "scoped_route_configurations_list is required",
+      ),
+      (
+        &|s| s.config_specifier = Some(ConfigSpecifier::ScopedRds(ScopedRds::default())),
+        "scoped_rds is not supported yet",
+      ),
+      (
+        &|s| list(s).clear(),
+        "scoped_route_configurations_list needs a scope",
+      ),
+      (&|s| list(s)[1].name.clear(), "a scope needs a name"),
+      (
+        &|s| list(s)[1].route_configuration_name = "rds".to_string(),
+        "Fetching routes via RDS (route_configuration_name) is not supported with inline scoped \
+         routes.",
+      ),
+      (
+        &|s| list(s)[2].route_configuration = None,
+        "You must specify a route_configuration with inline scoped routes.",
+      ),
+      (&|s| list(s)[0].key = None, "scope 'a' needs a key fragment"),
+      (
+        &|s| list(s)[0].key.as_mut().unwrap().fragments[1].r#type = None,
+        "a key fragment of scope 'a' needs string_key",
+      ),
+    ] {
+      assert_eq!(err(f), format!("scoped_routes: {e}"));
+    }
+    // An index into the only element is allowed without a separator.
+    assert!(scoped(&|s| key(s)[0] = extractor("x", "", Some(ExtractType::Index(0)))).is_ok());
   }
 
   fn u32_value(value: u32) -> Option<UInt32Value> {

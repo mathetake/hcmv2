@@ -11,7 +11,8 @@ use crate::local_reply::LocalReplyConfig;
 use crate::metadata::Metadata;
 use crate::request_headers::Certificates;
 use crate::response_flags::{ResponseFlag, ResponseFlags};
-use crate::router::{ConnectionMatch, RouteConfig, RouteTable, Selected, StreamMatch};
+use crate::router::scoped::Scopes;
+use crate::router::{ConnectionMatch, RouteConfig, RouteTable, Selected, Snapshot, StreamMatch};
 use crate::scheduler::FilterEvents;
 use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
 use std::net::SocketAddr;
@@ -256,6 +257,8 @@ pub enum ResponseFrame {
 #[derive(Default)]
 pub struct RouteCache {
   pub table: Option<Arc<RouteTable>>,
+  /// The scopes that pick the table again when the route is picked again.
+  pub scopes: Option<Arc<Scopes>>,
   /// Picks among weighted clusters and samples runtime fractions, as Envoy's stream ID does.
   pub random: u64,
   pub connection: ConnectionMatch,
@@ -646,12 +649,27 @@ impl StreamState {
       selected,
       vhost,
       table: Some(table),
+      scopes: None,
       random,
       connection,
       cleared: false,
       tried: Vec::new(),
     };
     self.refresh_buffer_limit();
+  }
+
+  /// Picks the route from the request headers, in the scope they pick if the routes are scoped.
+  pub fn set_routes(&mut self, routes: Snapshot, random: u64, connection: ConnectionMatch) {
+    self.set_route_table(routes.table, random, connection);
+    self.route.scopes = routes.scopes;
+  }
+
+  /// `snapScopedRouteConfig`: the scope is picked again, as a filter may have changed the
+  /// headers that pick it.
+  fn snap_scope(&mut self, headers: &HeaderMap) {
+    if let Some(scopes) = &self.route.scopes {
+      self.route.table = Some(scopes.table(headers));
+    }
   }
 
   /// `refreshBufferLimit`: the route's request body buffer limit raises the stream's.
@@ -686,6 +704,10 @@ impl StreamState {
     if self.route.cleared {
       self.route.cleared = false;
       self.route.tried.clear();
+      if let Some(h) = self.request_headers.take() {
+        self.snap_scope(&h);
+        self.request_headers = Some(h);
+      }
       (self.route.vhost, self.route.selected) = match (&self.route.table, &self.request_headers) {
         (Some(t), Some(h)) => t.pick(
           h,
@@ -702,6 +724,7 @@ impl StreamState {
 
   /// Picks the route again from `headers`, which the stream keeps.
   pub fn reroute(&mut self, headers: &HeaderMap) -> Option<Selected> {
+    self.snap_scope(headers);
     let route = &mut self.route;
     route.cleared = false;
     route.tried.clear();
