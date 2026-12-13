@@ -2737,6 +2737,23 @@ fn overload_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ),
       ],
     ),
+    (
+      overloaded(
+        r#"  loadshed_points:
+  - name: envoy.load_shed_points.http_downstream_filter_check
+    triggers:
+    - name: envoy.resource_monitors.injected_resource
+      threshold: {value: 0.5}"#,
+        "",
+      ),
+      vec![
+        (
+          "overload_load_shed_filter_check",
+          vec![get("/1"), get("/2")],
+        ),
+        ("overload_load_shed_filter_check_h2", vec![h2("/")]),
+      ],
+    ),
   ]
 }
 

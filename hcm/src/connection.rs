@@ -2812,6 +2812,18 @@ impl Connection {
               stream.stat_names = stat_names;
               stream.chain.state_mut().info.attempt_count = Some(stream.attempt);
               stream.timeouts = timeouts;
+              // `shouldLoadShed`, which the router asks once it has an upstream to forward to.
+              if crate::overload::sheds(&self.shared.settings.overload.filter_check) {
+                stats.inc(Stat::RqOverloadLocalReply);
+                stream.upstream_response_done = true;
+                let mut reply =
+                  router_reply(503, "envoy overloaded".to_string(), "overload".to_string());
+                add_attempt_count(&stream.routes, stream, &mut reply);
+                stream.chain.state_mut().request_local_reply(reply);
+                let out = stream.chain.poll();
+                self.apply(out);
+                continue;
+              }
               stream.kept_body =
                 (redirects || retry.as_ref().is_some_and(|r| r.enabled())).then(Vec::new);
               stream.retry = retry;
@@ -14712,6 +14724,63 @@ mod tests {
       );
       assert_eq!(stats.get("downstream_rq_overload_close"), Some(&1));
       assert_eq!(super::access_logs::lines(&sink), ["500 DPE overload"]);
+    }
+
+    fn filter_checked(
+      rc: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+      point: &Arc<FakePoint>,
+    ) -> (
+      String,
+      std::collections::BTreeMap<&'static str, i64>,
+      Vec<String>,
+    ) {
+      let (settings, sink) = logged_settings(Overload {
+        filter_check: Some(point.clone()),
+        ..Overload::default()
+      });
+      let (mut c, ..) = connection_with_clock(Behavior::Pass, rc, settings);
+      let (t, stats) = request(&mut c, &mut FakeConnection::default());
+      (t, stats, super::access_logs::lines(&sink))
+    }
+
+    #[test]
+    fn the_filter_check_point_makes_the_router_reply_503() {
+      let point = shedding(true);
+      let mut rc = route_to("backend");
+      rc.virtual_hosts[0].include_attempt_count_in_response = true;
+      let (t, stats, logs) = filter_checked(rc, &point);
+      assert!(
+        t.starts_with("DOWN:HTTP/1.1 503 Service Unavailable\r\n"),
+        "{t}"
+      );
+      assert!(t.contains("\r\nx-envoy-attempt-count: 1\r\n"), "{t}");
+      assert!(t.ends_with("\r\n\r\nenvoy overloaded"), "{t}");
+      assert!(!t.contains("CONNECT"), "{t}");
+      assert_eq!(point.checked(), 1);
+      assert_eq!(stats.get("rq_overload_local_reply"), Some(&1));
+      assert_eq!(stats.get("rq_total"), Some(&1));
+      assert_eq!(stats.get("downstream_rq_overload_close"), None);
+      assert_eq!(logs, ["503 - overload"]);
+    }
+
+    #[test]
+    fn the_filter_check_point_is_not_asked_for_a_request_the_router_does_not_forward() {
+      let point = shedding(true);
+      let mut rc = route_to("backend");
+      rc.virtual_hosts[0].domains = vec!["elsewhere".to_string()];
+      let (t, stats, _) = filter_checked(rc, &point);
+      assert!(t.starts_with("DOWN:HTTP/1.1 404 Not Found\r\n"), "{t}");
+      assert_eq!(point.checked(), 0);
+      assert_eq!(stats.get("rq_overload_local_reply"), None);
+    }
+
+    #[test]
+    fn requests_are_forwarded_while_the_filter_check_point_does_not_shed() {
+      let point = shedding(false);
+      let (t, stats, _) = filter_checked(route_to("backend"), &point);
+      assert_eq!(t, "CONNECT1:backend");
+      assert_eq!(point.checked(), 1);
+      assert_eq!(stats.get("rq_overload_local_reply"), None);
     }
 
     #[test]

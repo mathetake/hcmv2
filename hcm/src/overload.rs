@@ -27,6 +27,9 @@ pub struct Overload {
   /// `envoy.load_shed_points.http2_server_reset_stream_on_begin_headers`: an HTTP/2 stream is
   /// refused.
   pub reset_on_begin_headers: Option<Arc<dyn EnvoyLoadShedPoint>>,
+  /// `envoy.load_shed_points.http_downstream_filter_check`: the router replies 503 to a request
+  /// it would forward.
+  pub filter_check: Option<Arc<dyn EnvoyLoadShedPoint>>,
   pub append_local_overload: bool,
 }
 
@@ -42,6 +45,7 @@ impl Overload {
       reset_on_begin_headers: point(
         "envoy.load_shed_points.http2_server_reset_stream_on_begin_headers",
       ),
+      filter_check: point("envoy.load_shed_points.http_downstream_filter_check"),
       append_local_overload,
     }
   }
@@ -124,6 +128,7 @@ pub(crate) mod tests {
     assert!(overload.decode_headers.is_none() && overload.codec_creation.is_none());
     assert!(overload.abort_dispatch.is_none() && overload.go_away.is_none());
     assert!(overload.go_away_and_close.is_none() && overload.reset_on_begin_headers.is_none());
+    assert!(overload.filter_check.is_none());
     assert!(overload.append_local_overload);
   }
 }
