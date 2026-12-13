@@ -2947,10 +2947,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
       modules.join(lib).display()
     );
   }
-  let backend = Backend::start();
-  let mut failures = Vec::new();
-  let mut logs = Vec::new();
-  for (additions, cases) in [(Additions::default(), cases())]
+  let groups = [(Additions::default(), cases())]
     .into_iter()
     .chain(connection_setting_cases())
     .chain(local_reply_cases())
@@ -2964,106 +2961,56 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(drain_cases())
     .chain(upstream_http2_reuse_cases())
     .chain(overload_cases())
-  {
-    // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
-    // prefixes.
-    let only = std::env::var("COMPAT_CASE").ok();
-    let selected = |name: &str| {
-      only.as_deref().is_none_or(|o| {
-        o.split(',').any(|o| match o.strip_suffix('*') {
-          Some(prefix) => name.starts_with(prefix),
-          None => name == o,
-        })
+    .collect::<Vec<_>>();
+  // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
+  // prefixes.
+  let only = std::env::var("COMPAT_CASE").ok();
+  let selected = |name: &str| {
+    only.as_deref().is_none_or(|o| {
+      o.split(',').any(|o| match o.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == o,
       })
-    };
-    if !cases.iter().any(|(name, _)| selected(name)) {
-      continue;
-    }
-    let envoy = Envoy::start_with(&envoy_bin, &modules, &backend, additions);
-    let before = failures.len();
-    for (name, steps) in cases {
-      if !selected(name) {
-        continue;
-      }
-      let mut v1 = observe(&envoy, &backend, Hcm::V1, &steps);
-      let mut v2 = observe(&envoy, &backend, Hcm::V2, &steps);
-      let kind = name.strip_prefix("rds_").unwrap_or(name);
-      if kind.starts_with("ip_detection_append") || kind == "add_user_agent_edge" {
-        // The HCM appends the node's address for a loopback peer, where HCM v2 appends the
-        // listener's.
-        for v in [&mut v1, &mut v2] {
-          for r in &mut v.upstream {
-            *r = mask_appended_xff(r, "\r\n");
-          }
-          for t in &mut v.trace {
-            *t = mask_appended_xff(t, ", x-");
-          }
-        }
-      }
-      if kind == "h2up_websocket_goes_over_http1" {
-        // HCM v2 sends upgrades to an HTTP/2 cluster over HTTP/1.1, where the HCM uses HTTP/2.
-        for v in [&mut v1, &mut v2] {
-          for l in v.access_log.iter_mut().filter(|l| l.starts_with("up ")) {
-            *l =
-              l.replacen(" HTTP/2 \"", " HTTP/* \"", 1)
-                .replacen(" HTTP/1.1 \"", " HTTP/* \"", 1);
-          }
-        }
-      }
-      if kind == "h2_concurrent_streams" {
-        // Streams that go at once race to the backend.
-        for v in [&mut v1, &mut v2] {
-          v.upstream.sort();
-          v.trace.sort();
-          v.access_log.sort();
-        }
-      }
-      if ["mirror", "callout", "stream"]
-        .iter()
-        .any(|p| kind.starts_with(p))
-      {
-        for v in [&mut v1, &mut v2] {
-          // A mirror request and the request it mirrors race to the backend. The HCM appends the
-          // node's address to the `x-forwarded-for` of mirrors, callouts and streams, where HCM v2
-          // appends the listener's.
-          if kind.starts_with("mirror") {
-            v.upstream.sort();
-          }
-          for r in v
-            .upstream
-            .iter_mut()
-            .filter(|r| r.contains("\r\nx-envoy-internal: true\r\n"))
-          {
-            *r = r
-              .split("\r\n")
-              .map(|l| {
-                if l.starts_with("x-forwarded-for:") {
-                  "x-forwarded-for: *"
-                } else {
-                  l
-                }
-              })
-              .collect::<Vec<_>>()
-              .join("\r\n");
-          }
-        }
-      }
-      if v1 != v2 {
-        failures.push(format!("=== {name}\n--- v1\n{v1:#?}\n--- v2\n{v2:#?}"));
-      } else if std::env::var_os("COMPAT_VERBOSE").is_some() {
-        eprintln!("=== {name} (same)\n{v1:#?}");
-      }
-    }
-    if failures.len() > before {
-      logs.extend(
-        envoy
-          .log()
-          .lines()
-          .filter(|l| l.contains("[error]") || l.contains("[critical]") || l.contains("[warning]"))
-          .map(str::to_string),
-      );
+    })
+  };
+  // Runs of a group's cases each go to an Envoy and a backend of their own, so that they can run
+  // at once. Cases in a run share their Envoy, as v1 and v2 of each case do.
+  let chunk = env_number("COMPAT_CHUNK", 4).max(1);
+  let mut units = std::collections::VecDeque::new();
+  for (additions, cases) in groups {
+    let mut cases = cases
+      .into_iter()
+      .filter(|(name, _)| selected(name))
+      .peekable();
+    while cases.peek().is_some() {
+      let i = units.len();
+      units.push_back((i, additions, cases.by_ref().take(chunk).collect::<Vec<_>>()));
     }
   }
+  let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+  let jobs = env_number("COMPAT_JOBS", (parallelism / 2).clamp(1, 48)).clamp(1, units.len().max(1));
+  let units = std::sync::Mutex::new(units);
+  let done = std::sync::Mutex::new(Vec::new());
+  std::thread::scope(|s| {
+    for _ in 0 .. jobs {
+      s.spawn(|| {
+        let backend = Backend::start();
+        loop {
+          // The groups with settings of their own, whose cases are slower, go first.
+          let next = units.lock().unwrap().pop_back();
+          let Some((i, additions, cases)) = next else {
+            break;
+          };
+          let result = run_unit(&envoy_bin, &modules, &backend, additions, cases);
+          done.lock().unwrap().push((i, result));
+        }
+      });
+    }
+  });
+  let mut done = done.into_inner().unwrap();
+  done.sort_by_key(|(i, _)| *i);
+  let (failures, logs): (Vec<_>, Vec<_>) = done.into_iter().map(|(_, r)| r).unzip();
+  let (failures, logs) = (failures.concat(), logs.concat());
   assert!(
     failures.is_empty(),
     "{} case(s) differ:\n{}\n\nenvoy log:\n{}",
@@ -3071,6 +3018,106 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     failures.join("\n"),
     logs.join("\n")
   );
+}
+
+fn env_number(name: &str, default: usize) -> usize {
+  std::env::var(name)
+    .ok()
+    .and_then(|v| v.parse().ok())
+    .unwrap_or(default)
+}
+
+/// Runs `cases` on an Envoy of their own, and returns how they differ and Envoy's complaints if
+/// they do.
+fn run_unit(
+  envoy_bin: &std::path::Path,
+  modules: &std::path::Path,
+  backend: &Backend,
+  additions: Additions<'static>,
+  cases: Vec<Case>,
+) -> (Vec<String>, Vec<String>) {
+  let envoy = Envoy::start_with(envoy_bin, modules, backend, additions);
+  let mut failures = Vec::new();
+  for (name, steps) in cases {
+    let mut v1 = observe(&envoy, backend, Hcm::V1, &steps);
+    let mut v2 = observe(&envoy, backend, Hcm::V2, &steps);
+    let kind = name.strip_prefix("rds_").unwrap_or(name);
+    if kind.starts_with("ip_detection_append") || kind == "add_user_agent_edge" {
+      // The HCM appends the node's address for a loopback peer, where HCM v2 appends the
+      // listener's.
+      for v in [&mut v1, &mut v2] {
+        for r in &mut v.upstream {
+          *r = mask_appended_xff(r, "\r\n");
+        }
+        for t in &mut v.trace {
+          *t = mask_appended_xff(t, ", x-");
+        }
+      }
+    }
+    if kind == "h2up_websocket_goes_over_http1" {
+      // HCM v2 sends upgrades to an HTTP/2 cluster over HTTP/1.1, where the HCM uses HTTP/2.
+      for v in [&mut v1, &mut v2] {
+        for l in v.access_log.iter_mut().filter(|l| l.starts_with("up ")) {
+          *l = l
+            .replacen(" HTTP/2 \"", " HTTP/* \"", 1)
+            .replacen(" HTTP/1.1 \"", " HTTP/* \"", 1);
+        }
+      }
+    }
+    if kind == "h2_concurrent_streams" {
+      // Streams that go at once race to the backend.
+      for v in [&mut v1, &mut v2] {
+        v.upstream.sort();
+        v.trace.sort();
+        v.access_log.sort();
+      }
+    }
+    if ["mirror", "callout", "stream"]
+      .iter()
+      .any(|p| kind.starts_with(p))
+    {
+      for v in [&mut v1, &mut v2] {
+        // A mirror request and the request it mirrors race to the backend. The HCM appends the
+        // node's address to the `x-forwarded-for` of mirrors, callouts and streams, where HCM v2
+        // appends the listener's.
+        if kind.starts_with("mirror") {
+          v.upstream.sort();
+        }
+        for r in v
+          .upstream
+          .iter_mut()
+          .filter(|r| r.contains("\r\nx-envoy-internal: true\r\n"))
+        {
+          *r = r
+            .split("\r\n")
+            .map(|l| {
+              if l.starts_with("x-forwarded-for:") {
+                "x-forwarded-for: *"
+              } else {
+                l
+              }
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        }
+      }
+    }
+    if v1 != v2 {
+      failures.push(format!("=== {name}\n--- v1\n{v1:#?}\n--- v2\n{v2:#?}"));
+    } else if std::env::var_os("COMPAT_VERBOSE").is_some() {
+      eprintln!("=== {name} (same)\n{v1:#?}");
+    }
+  }
+  if failures.is_empty() {
+    return (failures, Vec::new());
+  }
+  let logs = envoy
+    .log()
+    .lines()
+    .filter(|l| l.contains("[error]") || l.contains("[critical]") || l.contains("[warning]"))
+    .map(str::to_string)
+    .collect();
+  (failures, logs)
 }
 
 /// Cases that need connection-wide settings of their own, each group run with its

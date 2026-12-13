@@ -119,4 +119,6 @@ cargo build --workspace
 ENVOY_BIN=/path/to/envoy-static cargo test -p hcm_v2_compat
 ```
 
-`COMPAT_CASE=<name>` runs one case and `COMPAT_VERBOSE=1` prints what each side saw.
+`COMPAT_CASE=<name>` runs one case and `COMPAT_VERBOSE=1` prints what each side saw. Runs of
+`COMPAT_CHUNK` cases (4) each get an Envoy of their own, and `COMPAT_JOBS` of them (half the
+CPUs, at most 48) run at once.

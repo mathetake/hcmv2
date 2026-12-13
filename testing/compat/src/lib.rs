@@ -661,6 +661,7 @@ impl Drop for Envoy {
   fn drop(&mut self) {
     let _ = self.child.kill();
     let _ = self.child.wait();
+    let _ = std::fs::remove_dir_all(&self.dir);
   }
 }
 
@@ -694,8 +695,15 @@ impl Envoy {
     backend: &Backend,
     additions: Additions,
   ) -> Self {
-    Self::try_start_with(envoy_bin, module_dir, backend, true, additions)
-      .unwrap_or_else(|e| panic!("{e}"))
+    // A port given to a listener can be taken by another connection before Envoy binds it.
+    let mut tries = 0;
+    loop {
+      match Self::try_start_with(envoy_bin, module_dir, backend, true, additions) {
+        Ok(envoy) => return envoy,
+        Err(e) if e.contains("Address already in use") && tries < 5 => tries += 1,
+        Err(e) => panic!("{e}"),
+      }
+    }
   }
 
   /// Like `start`, but returns Envoy's log if it exits, and loads HCM v2 with `load_globally` as
