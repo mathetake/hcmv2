@@ -60,6 +60,13 @@ mod shadow;
 pub use router_stats::{ClusterStat, HostStat, RouteStat, RouterStat};
 
 /// Time and identifiers, injectable for tests.
+/// The HCM's `DrainCloseRampFactor`: a response drains the connection with a probability that
+/// grows over this part of the drain time.
+pub const DRAIN_CLOSE_RAMP_FACTOR: f64 = 0.5;
+/// The HCM's `ProactiveDrainWindowStart`: the part of the drain time after which a connection
+/// drains on its own.
+pub const PROACTIVE_DRAIN_WINDOW_START: f64 = 2.0 / 3.0;
+
 pub trait Environment: Send + Sync {
   fn now_millis(&self) -> u64;
   /// A monotonic clock in milliseconds, for timers.
@@ -299,6 +306,8 @@ enum Timer {
   ConnectionDuration,
   /// `drain_timer_`: how long a draining connection stays open.
   Drain,
+  /// `proactive_drain_timer_`: the connection drains on its own late in a drain sequence.
+  ProactiveDrain,
   /// The route timeout of a mirror request.
   Shadow(UpstreamId),
   /// The route timeout of a filter's callout.
@@ -437,6 +446,8 @@ pub struct HandOver {
   pub buffer_limit: u32,
   /// The armed max connection duration timer's token.
   pub duration: Option<u64>,
+  /// The armed proactive drain timer's token.
+  pub proactive_drain: Option<u64>,
   /// The first timer token not used yet.
   pub next_token: u64,
   /// What stops the timers.
@@ -508,6 +519,10 @@ pub struct Connection {
   awaiting_connect: Option<(UpstreamId, bool)>,
   /// The connection had no stream when draining started.
   idle_since_drain_start: bool,
+  /// `proactive_drain_`: the connection drained on its own late in a drain sequence.
+  proactive_drain: bool,
+  /// The multiplexed connection the stream is on drains.
+  connection_draining: bool,
   /// The max connection duration passed with `http1_safe_max_connection_duration`: the next
   /// stream is the last.
   soft_drain: bool,
@@ -611,6 +626,8 @@ impl Connection {
       dispatching: false,
       awaiting_connect: None,
       idle_since_drain_start: false,
+      proactive_drain: false,
+      connection_draining: false,
       soft_drain: false,
       requests: 0,
       last_stream: false,
@@ -769,11 +786,15 @@ impl Connection {
   /// The connection is to speak another protocol before it serves anything: its timers stop,
   /// except its max duration's, whose token is handed over. The stats count it as it was.
   pub fn hand_over(&mut self) -> HandOver {
-    let duration = self
-      .timers
-      .iter()
-      .position(|(t, _)| *t == Timer::ConnectionDuration)
-      .map(|i| self.timers.swap_remove(i).1);
+    let mut take = |timer| {
+      self
+        .timers
+        .iter()
+        .position(|(t, _)| *t == timer)
+        .map(|i| self.timers.swap_remove(i).1)
+    };
+    let duration = take(Timer::ConnectionDuration);
+    let proactive_drain = take(Timer::ProactiveDrain);
     self.stop_all_timers();
     self.closed = true;
     self.destroyed = true;
@@ -782,8 +803,96 @@ impl Connection {
       downstream: self.downstream.clone(),
       buffer_limit: self.buffer_limit,
       duration,
+      proactive_drain,
       next_token: self.next_timer_token,
       actions: self.take_actions(),
+    }
+  }
+
+  /// `onDrain`: the connection drains on its own after `ms`.
+  pub fn on_drain(&mut self, ms: u64) -> Vec<Action> {
+    if !self.closed {
+      self.arm(Timer::ProactiveDrain, ms);
+    }
+    self.take_actions()
+  }
+
+  /// The multiplexed connection the stream is on drains.
+  pub fn set_connection_draining(&mut self) {
+    self.connection_draining = true;
+  }
+
+  /// `is_tunneling_`: the stream's response made it an upgrade or a `CONNECT` tunnel.
+  pub fn is_tunneling(&self) -> bool {
+    self.stream.as_ref().is_some_and(|s| {
+      let state = s.chain.state();
+      state.info.timing.first_downstream_tx.is_some()
+        && state
+          .response_headers
+          .as_ref()
+          .is_some_and(|h| upgrade::is_tunnel(h, state.request_headers.as_ref()))
+    })
+  }
+
+  /// `resetTunnelingStreams`: a tunnel that would keep the drained connection open is reset.
+  pub fn reset_tunnel(&mut self) -> Vec<Action> {
+    self.reset_tunnel_for_drain();
+    self.take_actions()
+  }
+
+  fn reset_tunnel_for_drain(&mut self) {
+    if !self.is_tunneling() {
+      return;
+    }
+    if let Some(s) = self.stream.as_mut() {
+      s.chain.state_mut().info.set_details("on_drain_deadline");
+    }
+    self.shared.settings.stats.inc(Stat::DownstreamRqTxReset);
+    if self.is_multiplexed() {
+      self.close();
+    } else {
+      self.close_reset_http1();
+    }
+  }
+
+  /// The HCM's `DrainState::Closing` of an HTTP/1 connection: it closes after its stream.
+  fn http1_closing(&self) -> bool {
+    self.closing
+      || self.last_stream
+      || (self
+        .stream
+        .as_ref()
+        .is_some_and(|s| s.chain.state().info.timing.first_downstream_tx.is_some())
+        && !self.last_byte_received())
+  }
+
+  /// `encodeHeaders`: a connection that does not drain yet starts its drain sequence when Envoy
+  /// asks it to. The HCM asks before the response itself closes an HTTP/1 connection.
+  fn check_drain_close(&mut self) {
+    let draining = if self.is_multiplexed() {
+      self.connection_draining
+    } else {
+      self.draining || self.last_stream
+    };
+    if !draining && crate::downstream::should_drain_close(DRAIN_CLOSE_RAMP_FACTOR) {
+      self.shared.settings.stats.inc(Stat::DownstreamCxDrainClose);
+      self.start_drain();
+    }
+  }
+
+  /// `onProactiveDrainTimeout`: the drain sequence starts, or the tunnels that keep a closing
+  /// connection open are reset.
+  fn on_proactive_drain_timeout(&mut self) {
+    self.proactive_drain = true;
+    if !self.saw_data {
+      self.shared.settings.stats.inc(Stat::DownstreamCxDrainClose);
+      self.close_with(false);
+    } else if self.http1_closing() {
+      self.shared.settings.stats.inc(Stat::DownstreamCxDrainClose);
+      self.reset_tunnel_for_drain();
+    } else if !self.draining {
+      self.shared.settings.stats.inc(Stat::DownstreamCxDrainClose);
+      self.start_drain();
     }
   }
 
@@ -2533,8 +2642,10 @@ impl Connection {
             .timing
             .last_downstream_rx
             .is_some();
+          let should_drain = stream.chain.state().info.should_drain;
+          self.check_drain_close();
           // `shouldDrainConnectionUponCompletion` closes an HTTP/1 connection after the stream.
-          if stream.chain.state().info.should_drain {
+          if should_drain {
             if multiplexed {
               self
                 .connection_request
@@ -2807,6 +2918,7 @@ impl Connection {
           },
           Timer::ConnectionDuration => self.on_connection_duration(),
           Timer::Drain => self.on_drain_timeout(),
+          Timer::ProactiveDrain => self.on_proactive_drain_timeout(),
           Timer::AccessLogFlush => self.on_access_log_flush(),
           Timer::Shadow(id) => self.on_shadow_timeout(id),
           Timer::Callout(id) => self.on_callout_timeout(id),
@@ -3130,6 +3242,8 @@ impl Connection {
             "envoy.reloadable_features.http1_skip_delayed_close_on_idle_drain",
           ),
       );
+    } else if self.proactive_drain {
+      self.reset_tunnel_for_drain();
     }
   }
 
@@ -5112,11 +5226,23 @@ mod tests {
     c: &mut Connection,
     f: impl FnOnce(&mut Connection),
   ) -> std::collections::BTreeMap<&'static str, i64> {
+    stats_with(
+      &mut crate::downstream::tests::FakeConnection::default(),
+      c,
+      f,
+    )
+  }
+
+  /// [`stats_of`], with `d` as the downstream connection.
+  fn stats_with(
+    d: &mut crate::downstream::tests::FakeConnection,
+    c: &mut Connection,
+    f: impl FnOnce(&mut Connection),
+  ) -> std::collections::BTreeMap<&'static str, i64> {
     use crate::metrics::Update;
-    let mut d = crate::downstream::tests::FakeConnection::default();
-    crate::downstream::scoped(&mut d, || f(c));
+    crate::downstream::scoped(d, || f(c));
     let mut out = std::collections::BTreeMap::new();
-    for (id, update) in d.metrics {
+    for (id, update) in std::mem::take(&mut d.metrics) {
       let change = match update {
         Update::Increment(v) | Update::Increase(v) => v as i64,
         Update::Decrease(v) => -(v as i64),
@@ -12927,6 +13053,287 @@ mod tests {
     }
   }
 
+  mod listener_drain {
+    use super::*;
+    use crate::downstream::tests::FakeConnection;
+
+    fn draining(drain_close: bool) -> FakeConnection {
+      FakeConnection {
+        drain_close,
+        ..FakeConnection::default()
+      }
+    }
+
+    fn drained(t: TimeoutSettings) -> (Connection, Arc<AtomicU64>) {
+      let settings = Settings {
+        timeouts: t,
+        stats: Stats::indexed(),
+        upgrades: vec![crate::upgrade::UpgradeConfig {
+          upgrade_type: "websocket".to_string(),
+          enabled: true,
+        }],
+        ..test_settings()
+      };
+      let (c, _, clock) = connection_with_clock(Behavior::Pass, route_to("backend"), settings);
+      (c, clock)
+    }
+
+    fn drain() -> TimeoutSettings {
+      TimeoutSettings {
+        drain_ms: 500,
+        ..TimeoutSettings::none()
+      }
+    }
+    const WEBSOCKET: &[u8] = b"GET /ws HTTP/1.1\r\nhost: h\r\nconnection: Upgrade\r\nupgrade: \
+                               websocket\r\nsec-websocket-key: k\r\n\r\n";
+
+    /// The token of the timer `actions` set for `ms`.
+    fn token(actions: &[Action], ms: u64) -> u64 {
+      actions
+        .iter()
+        .find_map(|a| match a {
+          Action::SetTimer { token, ms: m } if *m == ms => Some(*token),
+          _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {ms}ms timer in {actions:?}"))
+    }
+
+    fn switched() -> Vec<u8> {
+      format!(
+        "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: \
+         upgrade\r\nsec-websocket-accept: {}\r\n\r\n",
+        crate::upgrade::compute_accept(b"k")
+      )
+      .into_bytes()
+    }
+
+    #[test]
+    fn a_response_drains_the_connection_envoy_asks_to() {
+      let (mut c, clock) = drained(drain());
+      let mut d = draining(true);
+      let mut a = Vec::new();
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        send(c, GET, 1);
+        a = c.on_upstream_data(1, OK, false);
+      });
+      assert_eq!(
+        text(&a),
+        [reply_close(), "RELEASE1".to_string()],
+        "the connection stays open until the drain timeout"
+      );
+      let drain = token(&a, 500);
+      assert_eq!(stats.get("downstream_cx_drain_close"), Some(&1));
+      assert_eq!(
+        text(&fire(&mut c, &clock, 500, drain)),
+        ["CLOSE_DELAYED"],
+        "the drain started with a stream"
+      );
+    }
+
+    fn reply_close() -> String {
+      "DOWN:HTTP/1.1 200 OK\r\ncontent-length: 0\r\nx-envoy-upstream-service-time: 5\r\ndate: \
+       DATE\r\nserver: envoy\r\nconnection: close\r\n\r\n"
+        .to_string()
+    }
+
+    #[test]
+    fn a_connection_asks_envoy_on_each_response_until_it_drains() {
+      let (mut c, _) = drained(drain());
+      let mut d = draining(false);
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        send(c, GET, 1);
+        assert_eq!(
+          text(&c.on_upstream_data(1, OK, false)),
+          [OK_RESPONSE, "RELEASE1"]
+        );
+        send(c, GET, 2);
+        c.on_upstream_data(2, OK, false);
+      });
+      assert_eq!(d.drain_close_asks, 2);
+      assert_eq!(stats.get("downstream_cx_drain_close"), None);
+
+      d.drain_close = true;
+      stats_with(&mut d, &mut c, |c| {
+        send(c, GET, 3);
+        c.on_upstream_data(3, OK, false);
+        send(c, GET, 4);
+        let a = c.on_upstream_data(4, OK, false);
+        assert_eq!(text(&a)[0], reply_close());
+      });
+      assert_eq!(d.drain_close_asks, 3, "a draining connection does not ask");
+    }
+
+    #[test]
+    fn a_connection_closing_after_its_stream_does_not_ask() {
+      let settings = Settings {
+        timeouts: drain(),
+        stats: Stats::indexed(),
+        max_requests_per_connection: 1,
+        ..test_settings()
+      };
+      let (mut c, ..) = connection_with_clock(Behavior::Pass, route_to("backend"), settings);
+      let mut d = draining(true);
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        send(c, GET, 1);
+        c.on_upstream_data(1, OK, false);
+      });
+      assert_eq!(d.drain_close_asks, 0);
+      assert_eq!(stats.get("downstream_cx_drain_close"), None);
+    }
+
+    #[test]
+    fn an_upgrade_drains_the_connection_envoy_asks_to_without_closing_it() {
+      let (mut c, _) = drained(drain());
+      let mut d = draining(true);
+      let mut a = Vec::new();
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        send(c, WEBSOCKET, 1);
+        a = c.on_upstream_data(1, &switched(), false);
+      });
+      let response = &text(&a)[0];
+      assert!(response.starts_with("DOWN:HTTP/1.1 101"), "{a:?}");
+      assert!(!response.contains("connection: close"), "{response}");
+      assert_eq!(stats.get("downstream_cx_drain_close"), Some(&1));
+    }
+
+    #[test]
+    fn an_error_reply_drains_the_connection_envoy_asks_to() {
+      let (mut c, _) = drained(drain());
+      let mut d = draining(true);
+      let mut a = Vec::new();
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        a = c.on_downstream_data(b"GET / HTTP/1.0\r\n\r\n", false);
+      });
+      assert!(text(&a)[0].starts_with("DOWN:HTTP/1.1 426"), "{a:?}");
+      assert_eq!(d.drain_close_asks, 1);
+      assert_eq!(stats.get("downstream_cx_drain_close"), Some(&1));
+    }
+
+    #[test]
+    fn without_envoy_a_connection_does_not_drain() {
+      let (mut c, _) = drained(drain());
+      c.start();
+      send(&mut c, GET, 1);
+      assert_eq!(
+        text(&c.on_upstream_data(1, OK, false)),
+        [OK_RESPONSE, "RELEASE1"]
+      );
+    }
+
+    #[test]
+    fn a_connection_without_a_byte_closes_at_its_proactive_drain() {
+      let (mut c, clock) = drained(drain());
+      let mut d = draining(false);
+      let mut a = Vec::new();
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        assert_eq!(timers(&c.on_drain(2000)), [set(1, 2000)]);
+        a = fire(c, &clock, 2000, 1);
+      });
+      assert_eq!(text(&a), ["CLOSE"]);
+      assert_eq!(stats.get("downstream_cx_drain_close"), Some(&1));
+    }
+
+    #[test]
+    fn an_idle_connection_starts_its_drain_at_its_proactive_drain() {
+      let (mut c, clock) = drained(drain());
+      let mut d = draining(false);
+      let mut a = Vec::new();
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        send(c, GET, 1);
+        c.on_upstream_data(1, OK, false);
+        let proactive = token(&c.on_drain(2000), 2000);
+        a = fire(c, &clock, 2000, proactive);
+      });
+      let drain = token(&a, 500);
+      assert_eq!(stats.get("downstream_cx_drain_close"), Some(&1));
+      assert_eq!(text(&fire(&mut c, &clock, 2500, drain)), ["CLOSE"]);
+    }
+
+    #[test]
+    fn a_draining_connection_waits_for_its_drain_at_its_proactive_drain() {
+      let t = TimeoutSettings {
+        idle_ms: 1000,
+        ..drain()
+      };
+      let (mut c, clock) = drained(t);
+      let mut d = draining(false);
+      let mut a = Vec::new();
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        c.on_downstream_data(GET, false);
+        c.on_upstream_ready(1);
+        c.on_upstream_data(1, OK, false);
+        assert_eq!(timers(&fire(c, &clock, 1000, 1)), [set(3, 500)]);
+        let proactive = token(&c.on_drain(100), 100);
+        a = fire(c, &clock, 1100, proactive);
+      });
+      assert_eq!(a, []);
+      assert_eq!(stats.get("downstream_cx_drain_close"), None);
+    }
+
+    #[test]
+    fn a_tunnel_is_reset_at_the_proactive_drain() {
+      let (mut c, clock) = drained(drain());
+      let mut d = draining(false);
+      let mut a = Vec::new();
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        send(c, WEBSOCKET, 1);
+        let switched = c.on_upstream_data(1, &switched(), false);
+        assert!(
+          text(&switched)[0].starts_with("DOWN:HTTP/1.1 101"),
+          "{switched:?}"
+        );
+        let proactive = token(&c.on_drain(2000), 2000);
+        a = fire(c, &clock, 2000, proactive);
+      });
+      assert!(text(&a).iter().any(|t| t.starts_with("CLOSE")), "{a:?}");
+      assert_eq!(stats.get("downstream_cx_drain_close"), Some(&1));
+      assert_eq!(stats.get("downstream_rq_tx_reset"), Some(&1));
+    }
+
+    #[test]
+    fn a_tunnel_opened_while_draining_is_reset_at_the_drain_timeout_after_a_proactive_drain() {
+      let t = TimeoutSettings {
+        idle_ms: 1000,
+        ..drain()
+      };
+      let (mut c, clock) = drained(t);
+      let mut d = draining(false);
+      let mut a = Vec::new();
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        c.on_downstream_data(GET, false);
+        c.on_upstream_ready(1);
+        c.on_upstream_data(1, OK, false);
+        assert_eq!(timers(&fire(c, &clock, 1000, 1)), [set(3, 500)]);
+        let proactive = token(&c.on_drain(100), 100);
+        fire(c, &clock, 1100, proactive);
+        send(c, WEBSOCKET, 2);
+        c.on_upstream_data(2, &switched(), false);
+        a = fire(c, &clock, 1500, 3);
+      });
+      assert!(text(&a).iter().any(|t| t.starts_with("CLOSE")), "{a:?}");
+      assert_eq!(stats.get("downstream_rq_tx_reset"), Some(&1));
+      assert_eq!(stats.get("downstream_cx_drain_close"), None);
+    }
+
+    #[test]
+    fn a_closed_connection_arms_no_proactive_drain() {
+      let (mut c, _) = drained(drain());
+      c.start();
+      c.on_close();
+      assert_eq!(timers(&c.on_drain(2000)), []);
+    }
+  }
+
   mod http2 {
     use super::*;
     use crate::codec::http2::TestClient;
@@ -13174,6 +13581,169 @@ mod tests {
       };
       assert_eq!(e.reason(), Some(h2::Reason::CONNECT_ERROR));
       assert!(!c.is_closed());
+    }
+
+    /// A connection that takes WebSocket over HTTP/2 and counts its stats by index.
+    fn drained_manager() -> ConnectionManager {
+      let settings = Settings {
+        upgrades: vec![crate::upgrade::UpgradeConfig {
+          upgrade_type: "websocket".to_string(),
+          enabled: true,
+        }],
+        http2: crate::codec::http2::Http2Settings {
+          allow_connect: true,
+          ..Default::default()
+        },
+        timeouts: TimeoutSettings {
+          drain_ms: 10,
+          ..TimeoutSettings::none()
+        },
+        stats: Stats::indexed(),
+        ..http2_settings()
+      };
+      manager_with(vec![Behavior::Pass], route_to("backend"), settings).0
+    }
+
+    fn charged(d: &crate::downstream::tests::FakeConnection, stat: Stat) -> usize {
+      d.metrics
+        .iter()
+        .filter(|(id, _)| *id == stat as usize)
+        .count()
+    }
+
+    fn timer(actions: &[Action], ms: u64) -> Option<u64> {
+      actions.iter().find_map(|a| match a {
+        Action::SetTimer { token, ms: m } if *m == ms => Some(*token),
+        _ => None,
+      })
+    }
+
+    #[test]
+    fn a_response_drains_an_http2_connection_envoy_asks_to_once() {
+      let mut c = drained_manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        drain_close: true,
+        ..Default::default()
+      };
+      let mut client = TestClient::new();
+      let (mut f1, mut f2, mut drain) = (None, None, None);
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        f1 = Some(client.request(get("/1"), true).0);
+        f2 = Some(client.request(get("/2"), true).0);
+        exchange(&mut c, &mut client);
+        c.on_upstream_ready(S1);
+        c.on_upstream_ready(S2);
+        let a = deliver(c.on_upstream_data(S1, OK, false), &mut client);
+        drain = timer(&a, 10);
+        deliver(c.on_upstream_data(S2, OK, false), &mut client);
+      });
+      assert!(drain.is_some(), "the drain sequence started");
+      assert_eq!(d.drain_close_asks, 1, "a draining connection does not ask");
+      assert_eq!(charged(&d, Stat::DownstreamCxDrainClose), 1);
+      assert_eq!(response(f1.as_mut().unwrap()).0, 200);
+      assert_eq!(
+        response(f2.as_mut().unwrap()).0,
+        200,
+        "a stream open before the GOAWAY completes"
+      );
+    }
+
+    #[test]
+    fn a_proactive_drain_armed_before_the_preface_drains_the_http2_connection() {
+      let mut c = drained_manager();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let mut client = TestClient::new();
+      let mut drain = None;
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        let proactive = timer(&c.on_drain(2000), 2000).unwrap();
+        exchange(&mut c, &mut client);
+        drain = timer(&c.on_timer(proactive), 10);
+      });
+      assert!(drain.is_some(), "the drain sequence started");
+      assert_eq!(charged(&d, Stat::DownstreamCxDrainClose), 1);
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        let a = text(&c.on_timer(drain.unwrap()));
+        assert_eq!(a.last().map(String::as_str), Some("CLOSE_DELAYED"), "{a:?}");
+        assert!(a[0].starts_with("DOWN:"), "the last GOAWAY");
+      });
+    }
+
+    #[test]
+    fn a_tunnel_is_reset_when_the_proactive_drain_sequence_ends() {
+      let mut c = drained_manager();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let mut client = TestClient::new();
+      let mut f = None;
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        let (r, send) = client.request(extended_connect("websocket"), false);
+        f = Some((r, send));
+        exchange(&mut c, &mut client);
+        let up = sent_upstream(&c.on_upstream_ready(S1), S1);
+        deliver(c.on_upstream_data(S1, &switched(&up), false), &mut client);
+        let proactive = timer(&c.on_drain(2000), 2000).unwrap();
+        let drain = timer(&c.on_timer(proactive), 10).unwrap();
+        deliver(c.on_timer(drain), &mut client);
+      });
+      assert_eq!(charged(&d, Stat::DownstreamCxDrainClose), 1);
+      assert_eq!(charged(&d, Stat::DownstreamRqTxReset), 1);
+      let Poll::Ready(Ok(r)) = poll(&mut f.as_mut().unwrap().0) else {
+        panic!("no response");
+      };
+      let mut recv = r.into_body();
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(matches!(recv.poll_data(&mut cx), Poll::Ready(Some(Ok(_)))));
+      assert!(
+        matches!(recv.poll_data(&mut cx), Poll::Ready(Some(Err(_)))),
+        "the tunnel is reset"
+      );
+    }
+
+    #[test]
+    fn a_tunnel_is_reset_at_the_proactive_drain_of_a_closing_http2_connection() {
+      let mut c = drained_manager();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let mut client = TestClient::new();
+      let (mut f, mut proactive) = (None, 0);
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        f = Some(client.request(extended_connect("websocket"), false));
+        exchange(&mut c, &mut client);
+        let up = sent_upstream(&c.on_upstream_ready(S1), S1);
+        deliver(c.on_upstream_data(S1, &switched(&up), false), &mut client);
+        proactive = timer(&c.on_drain(2000), 2000).unwrap();
+        // A response drained the connection before.
+        let drain = {
+          let mut d = crate::downstream::tests::FakeConnection {
+            drain_close: true,
+            ..Default::default()
+          };
+          crate::downstream::scoped(&mut d, || {
+            let (_f, _) = client.request(get("/"), true);
+            exchange(&mut c, &mut client);
+            c.on_upstream_ready(S2);
+            timer(&deliver(c.on_upstream_data(S2, OK, false), &mut client), 10).unwrap()
+          })
+        };
+        deliver(c.on_timer(drain), &mut client);
+      });
+      assert_eq!(
+        charged(&d, Stat::DownstreamRqTxReset),
+        0,
+        "the tunnel stays"
+      );
+      assert!(f.is_some());
+      crate::downstream::scoped(&mut d, || {
+        deliver(c.on_timer(proactive), &mut client);
+      });
+      assert_eq!(charged(&d, Stat::DownstreamCxDrainClose), 1);
+      assert_eq!(charged(&d, Stat::DownstreamRqTxReset), 1);
     }
 
     #[test]

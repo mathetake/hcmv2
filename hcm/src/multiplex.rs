@@ -31,6 +31,7 @@ enum Timer {
   Idle,
   Duration,
   Drain,
+  ProactiveDrain,
 }
 
 struct Stream {
@@ -58,6 +59,8 @@ pub struct Http2Connection {
   destroyed: bool,
   /// The connection's write buffer is over its high watermark.
   downstream_above: bool,
+  /// `proactive_drain_`: the connection drained on its own late in a drain sequence.
+  proactive_drain: bool,
 }
 
 impl Http2Connection {
@@ -84,9 +87,13 @@ impl Http2Connection {
       closed: false,
       destroyed: false,
       downstream_above: false,
+      proactive_drain: false,
     };
     if let Some(token) = handed_over.duration {
       c.timers.push((Timer::Duration, token));
+    }
+    if let Some(token) = handed_over.proactive_drain {
+      c.timers.push((Timer::ProactiveDrain, token));
     }
     c.arm_idle();
     c
@@ -241,6 +248,19 @@ impl Http2Connection {
           Timer::Drain => {
             self.closing = true;
             self.codec.go_away_now();
+            if self.proactive_drain {
+              self.reset_tunnels();
+            }
+          },
+          Timer::ProactiveDrain => {
+            self.proactive_drain = true;
+            if !self.draining {
+              self.shared.settings.stats.inc(Stat::DownstreamCxDrainClose);
+              self.start_drain();
+            } else if self.closing {
+              self.shared.settings.stats.inc(Stat::DownstreamCxDrainClose);
+              self.reset_tunnels();
+            }
           },
         }
         self.pump();
@@ -386,6 +406,9 @@ impl Http2Connection {
     if let Some(w) = &self.waker {
       connection.set_waker(w.clone());
     }
+    if self.draining {
+      connection.set_connection_draining();
+    }
     self.streams.insert(index, Stream { connection, id });
     self.disarm(Timer::Idle);
     self.requests += 1;
@@ -514,6 +537,9 @@ impl Http2Connection {
     if std::mem::replace(&mut self.draining, true) || self.closed {
       return;
     }
+    for s in self.streams.values_mut() {
+      s.connection.set_connection_draining();
+    }
     self.codec.shutdown_notice();
     let t = self.shared.settings.timeouts;
     let ms = match t.drain_jitter_ms {
@@ -521,6 +547,32 @@ impl Http2Connection {
       max => t.drain_ms + self.shared.env.random() % max,
     };
     self.arm(Timer::Drain, ms);
+  }
+
+  /// `onDrain`: the connection drains on its own after `ms`.
+  pub fn on_drain(&mut self, ms: u64) -> Vec<Action> {
+    if !self.closed {
+      self.arm(Timer::ProactiveDrain, ms);
+    }
+    self.take_actions()
+  }
+
+  /// `resetTunnelingStreams`: the upgraded and `CONNECT` streams, which a `GOAWAY` does not end,
+  /// are reset, the newest first.
+  fn reset_tunnels(&mut self) {
+    let tunnels: Vec<u64> = self
+      .streams
+      .iter()
+      .rev()
+      .filter(|(_, s)| s.connection.is_tunneling())
+      .map(|(i, _)| *i)
+      .collect();
+    for index in tunnels {
+      if let Some(s) = self.streams.get_mut(&index) {
+        let actions = s.connection.reset_tunnel();
+        self.settle(index, actions);
+      }
+    }
   }
 
   /// Closes the downstream connection, ending its streams.
@@ -723,6 +775,10 @@ impl ConnectionManager {
 
   pub fn on_downstream_watermark(&mut self, above: bool) -> Vec<Action> {
     each!(self, c => c.on_downstream_watermark(above))
+  }
+
+  pub fn on_drain(&mut self, ms: u64) -> Vec<Action> {
+    each!(self, c => c.on_drain(ms))
   }
 
   pub fn on_filter_events(&mut self) -> Vec<Action> {

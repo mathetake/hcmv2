@@ -2834,6 +2834,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(scoped_cases())
     .chain(extended_connect_cases())
     .chain(proxy_protocol_cases())
+    .chain(drain_cases())
   {
     // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
     // prefixes.
@@ -2868,6 +2869,14 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
           for t in &mut v.trace {
             *t = mask_appended_xff(t, ", x-");
           }
+        }
+      }
+      if kind == "h2_concurrent_streams" {
+        // Streams that go at once race to the backend.
+        for v in [&mut v1, &mut v2] {
+          v.upstream.sort();
+          v.trace.sort();
+          v.access_log.sort();
         }
       }
       if ["mirror", "callout", "stream"]
@@ -3126,7 +3135,6 @@ const UPGRADE_FILTERS: &str = r#"- upgrade_type: chained
       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
       strict_check_headers: [x-envoy-retry-on, x-envoy-max-retries]"#;
 
-/// Requests over mutual TLS, which `x-forwarded-client-cert` can describe.
 /// Requests behind a PROXY protocol header, whose destination port names the scheme.
 fn proxy_protocol_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let behind = |port: u16| {
@@ -3184,6 +3192,73 @@ fn proxy_protocol_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         "proxy_protocol_upstream_without_state",
         vec![req("/proxied", "Host: tls.example.com\r\n")],
       )],
+    ),
+  ]
+}
+
+/// Requests to an Envoy that fails its health check, which drains the connections of listeners
+/// with the default drain type, or that drains its listeners.
+fn drain_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let failed = |listener| Additions {
+    health_check_failed: true,
+    listener,
+    ..Additions::default()
+  };
+  let h2 = |path: &str| Step::h2(vec![H2Request::get(path)]);
+  vec![
+    (
+      failed(""),
+      vec![
+        ("health_check_failed_closes_the_connection", vec![get("/")]),
+        (
+          "health_check_failed_ends_keep_alive",
+          vec![get("/1"), get("/2")],
+        ),
+        (
+          "health_check_failed_http_1_0_keep_alive",
+          vec![Step::new(
+            b"GET / HTTP/1.0\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n",
+          )],
+        ),
+        (
+          "health_check_failed_local_reply",
+          vec![req("/", "Host: example.com\r\nx-deny: 1\r\n")],
+        ),
+        (
+          "health_check_failed_head",
+          vec![Step::new(b"HEAD / HTTP/1.1\r\nHost: example.com\r\n\r\n")],
+        ),
+        (
+          "health_check_failed_websocket",
+          vec![websocket("/ws", "early"), raw("ping")],
+        ),
+        ("health_check_failed_h2", vec![h2("/")]),
+        ("health_check_failed_h2_streams", vec![h2("/1"), h2("/2")]),
+      ],
+    ),
+    (
+      failed("drain_type: MODIFY_ONLY"),
+      vec![(
+        "health_check_failed_modify_only_listener",
+        vec![get("/1"), get("/2")],
+      )],
+    ),
+    (
+      Additions {
+        drain_listeners: true,
+        ..Additions::default()
+      },
+      vec![
+        (
+          "drain_listeners_closes_the_connection",
+          vec![get("/1"), get("/2")],
+        ),
+        (
+          "drain_listeners_websocket",
+          vec![websocket("/ws", "early"), raw("ping")],
+        ),
+        ("drain_listeners_h2", vec![h2("/1"), h2("/2")]),
+      ],
     ),
   ]
 }
@@ -3373,6 +3448,7 @@ fn extended_connect_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   )]
 }
 
+/// Requests over mutual TLS, which `x-forwarded-client-cert` can describe.
 fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let mtls = |hcm| Additions {
     mtls: true,

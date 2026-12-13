@@ -20,7 +20,8 @@ mirroring, and upgrades such as WebSocket where `upgrade_configs` allow them, ov
 HTTP/2 extended `CONNECT`s with `allow_connect`. It also normalizes paths, adjusts
 request and response headers (`x-forwarded-for`, `x-request-id`, `via`, internal headers and so on),
 finds the client's address with the XFF and custom header original IP detection extensions,
-enforces the stream, request and connection timeouts, draining idle connections, and answers gRPC
+enforces the stream, request and connection timeouts, draining idle connections and those of
+draining listeners or a server that fails its health check, and answers gRPC
 requests with trailers-only gRPC local replies, rewriting local replies as `local_reply_config`
 says, and writes access logs to files, stdout or stderr with response flags, byte counts and timings,
 as the HTTP connection manager does. It reads Envoy's runtime where the HTTP connection manager

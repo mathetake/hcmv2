@@ -748,6 +748,13 @@ impl Envoy {
       .arg(&config_path)
       .args(["--concurrency", "1", "--use-dynamic-base-id", "-l", "info"])
       .args(["--file-flush-interval-msec", "10"])
+      .args(
+        if additions.drain_listeners {
+          &["--drain-strategy", "immediate"][..]
+        } else {
+          &[]
+        },
+      )
       .arg("--log-path")
       .arg(&log_path)
       .env("ENVOY_DYNAMIC_MODULES_SEARCH_PATH", module_dir)
@@ -775,11 +782,28 @@ impl Envoy {
         let mut out = String::new();
         let _ = c.read_to_string(&mut out);
         if out.starts_with("HTTP/1.1 200") {
+          if additions.health_check_failed {
+            envoy.admin_post("/healthcheck/fail");
+          }
+          if additions.drain_listeners {
+            envoy.admin_post("/drain_listeners?graceful");
+          }
           return Ok(envoy);
         }
       }
       std::thread::sleep(Duration::from_millis(100));
     }
+  }
+
+  fn admin_post(&self, path: &str) {
+    let mut c = TcpStream::connect(("127.0.0.1", self.admin_port)).unwrap();
+    let request = format!(
+      "POST {path} HTTP/1.1\r\nhost: admin\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+    c.write_all(request.as_bytes()).unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "POST {path}: {out}");
   }
 
   /// The counters and gauges whose names start with `prefix`.
@@ -900,6 +924,13 @@ pub struct Additions<'a> {
   pub scoped: &'a str,
   /// Whether both listeners read a PROXY protocol header first.
   pub proxy_protocol: bool,
+  /// Fields of both listeners, as YAML.
+  pub listener: &'a str,
+  /// Whether Envoy fails its health check once it is ready, as `POST /healthcheck/fail` does.
+  pub health_check_failed: bool,
+  /// Whether Envoy drains its listeners at once once it is ready, as `POST
+  /// /drain_listeners?graceful` does with `--drain-strategy immediate`.
+  pub drain_listeners: bool,
 }
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
@@ -2197,12 +2228,16 @@ fn config_yaml(
     &dir.join("v2.access").display().to_string(),
     additions,
   );
-  let listener_filters = if additions.proxy_protocol {
+  let mut listener_filters = if additions.proxy_protocol {
     "listener_filters: [{name: envoy.filters.listener.proxy_protocol, typed_config: {\"@type\": \
      type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol}}]\n    "
+      .to_string()
   } else {
-    ""
+    String::new()
   };
+  if !additions.listener.is_empty() {
+    listener_filters.push_str(&format!("{}\n    ", additions.listener));
+  }
   // A subscription needs the node's ID and cluster, which `add_user_agent` and
   // `proxy_status_config.use_node_id` name.
   let node = "node: {id: compat-node, cluster: compat-cluster}";

@@ -36,6 +36,8 @@ pub trait DownstreamConnection {
   ) -> Option<Vec<HttpProtocol>>;
   /// The index of the worker thread the connection runs on.
   fn worker_index(&self) -> u32;
+  /// Envoy asks the connection to drain and close now, as the HCM's `shouldDrainClose`.
+  fn should_drain_close(&mut self, ramp_factor: f64) -> bool;
   /// Updates the network filter's metric `id`.
   fn update_metric(&mut self, id: usize, update: Update) -> MetricsResult;
   /// Adds a socket option to the connection's upstream connections from now on.
@@ -110,6 +112,11 @@ pub fn worker_index() -> u32 {
   with_connection(|c| c.worker_index()).unwrap_or(0)
 }
 
+/// Envoy asks the connection to drain and close now. Without a connection, it does not.
+pub fn should_drain_close(ramp_factor: f64) -> bool {
+  with_connection(|c| c.should_drain_close(ramp_factor)).unwrap_or(false)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
   use super::*;
@@ -134,6 +141,10 @@ pub(crate) mod tests {
     /// The metrics updated, by the network filter's IDs.
     pub metrics: Vec<(usize, Update)>,
     pub upstream_socket_options: Vec<(i64, i64, State, SocketValue)>,
+    /// What `should_drain_close` gives.
+    pub drain_close: bool,
+    /// How many times `should_drain_close` was asked.
+    pub drain_close_asks: u32,
   }
 
   impl DownstreamConnection for FakeConnection {
@@ -199,6 +210,12 @@ pub(crate) mod tests {
 
     fn worker_index(&self) -> u32 {
       self.worker_index
+    }
+
+    fn should_drain_close(&mut self, ramp_factor: f64) -> bool {
+      assert_eq!(ramp_factor, crate::connection::DRAIN_CLOSE_RAMP_FACTOR);
+      self.drain_close_asks += 1;
+      self.drain_close
     }
 
     fn update_metric(&mut self, id: usize, update: Update) -> MetricsResult {

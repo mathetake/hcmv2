@@ -293,6 +293,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       timers: Vec::new(),
       handshake_read: false,
       read_disabled: 0,
+      drain_ms: self.shared.settings.timeouts.drain_ms,
+      started: false,
+      drain_pending: false,
     })
   }
 
@@ -329,9 +332,30 @@ struct HcmFilter {
   handshake_read: bool,
   /// The read disables of the downstream connection.
   read_disabled: u32,
+  /// `drain_timeout`, which a proactive drain leaves for the drain sequence.
+  drain_ms: u64,
+  /// The connection was passed to HCM v2.
+  started: bool,
+  /// Envoy told the connection it drains before it was passed to HCM v2.
+  drain_pending: bool,
 }
 
 impl HcmFilter {
+  /// `onDrain`: the connection drains on its own late in the drain sequence, if nothing drained
+  /// it before.
+  fn drain<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF) {
+    let delay = envoy.get_proactive_drain_delay(
+      Duration::from_millis(self.drain_ms),
+      connection::PROACTIVE_DRAIN_WINDOW_START,
+    );
+    if delay.is_zero() || self.connection.is_closed() {
+      return;
+    }
+    let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+    let actions = scoped(envoy, || self.connection.on_drain(ms));
+    self.run(envoy, actions);
+  }
+
   /// Reads what the TLS handshake settles, which Envoy has not done on a new connection.
   fn read_handshake<ENF: EnvoyNetworkFilter>(&mut self, envoy: &ENF) {
     let mut downstream = self.connection.downstream().clone();
@@ -780,6 +804,10 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     });
     let actions = scoped(envoy, || self.connection.start());
     self.run(envoy, actions);
+    self.started = true;
+    if self.drain_pending {
+      self.drain(envoy);
+    }
     DataStatus::StopIteration
   }
 
@@ -867,6 +895,14 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   fn on_below_write_buffer_low_watermark(&mut self, envoy: &mut ENF) {
     let actions = scoped(envoy, || self.connection.on_downstream_watermark(false));
     self.run(envoy, actions);
+  }
+
+  fn on_drain(&mut self, envoy: &mut ENF) {
+    if self.started {
+      self.drain(envoy);
+    } else {
+      self.drain_pending = true;
+    }
   }
 
   fn on_upstream_above_write_buffer_high_watermark(&mut self, envoy: &mut ENF, connection_id: u64) {
@@ -972,6 +1008,10 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
 
   fn worker_index(&self) -> u32 {
     self.0.get_worker_index()
+  }
+
+  fn should_drain_close(&mut self, ramp_factor: f64) -> bool {
+    self.0.should_drain_close(ramp_factor)
   }
 
   fn add_upstream_socket_option(
