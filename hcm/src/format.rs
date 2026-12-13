@@ -69,6 +69,8 @@ pub struct StreamInfo<'a> {
   pub upstream_ready: bool,
   /// The try's request goes over HTTP/2.
   pub upstream_http2: bool,
+  /// The try goes over a TCP connection pool, which has no HTTP protocol.
+  pub upstream_tcp: bool,
   pub upstream_local: Option<SocketAddr>,
   pub dynamic_metadata: Option<&'a Metadata>,
   pub filter_state: Option<&'a FilterState>,
@@ -137,6 +139,8 @@ pub struct Timing {
   pub last_upstream_rx: Option<u64>,
   pub first_downstream_tx: Option<u64>,
   pub last_downstream_tx: Option<u64>,
+  /// When the downstream connection closed with the stream still in it.
+  pub downstream_connection_end: Option<u64>,
   /// `final_time_`: when the stream ended.
   pub end: Option<u64>,
 }
@@ -287,6 +291,17 @@ enum Piece {
   CustomFlags,
   UpstreamTransportFailureReason,
   AccessLogType,
+  GrpcStatus(GrpcStatusFormat),
+  QueryParams {
+    decoded: bool,
+    max_length: Option<usize>,
+  },
+  CommonDuration {
+    begin: TimePoint,
+    end: TimePoint,
+    precision: Precision,
+  },
+  UpstreamProtocol,
   /// The dynamic metadata of a namespace, or the value at a path of keys in it.
   DynamicMetadata {
     namespace: String,
@@ -328,6 +343,81 @@ pub enum FilterStateSerialization {
   /// `getField`, which no object HCM v2 knows has.
   Field,
 }
+
+/// `GrpcStatusFormatter::Format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrpcStatusFormat {
+  CamelString,
+  SnakeString,
+  Number,
+}
+
+/// The time points of `%COMMON_DURATION%`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimePoint {
+  DownstreamRxBegin,
+  DownstreamRxHeadersEnd,
+  DownstreamRxEnd,
+  DownstreamConnectionBegin,
+  DownstreamConnectionEnd,
+  UpstreamConnectBegin,
+  UpstreamConnectEnd,
+  UpstreamTxBegin,
+  UpstreamTxEnd,
+  UpstreamRxBegin,
+  UpstreamRxBodyBegin,
+  UpstreamRxEnd,
+  DownstreamTxBegin,
+  DownstreamTxEnd,
+  /// The TLS handshakes' time points, and those filters name, which HCM v2 does not know.
+  Unknown,
+}
+
+impl TimePoint {
+  fn new(name: &str) -> Self {
+    match name {
+      "DS_RX_BEG" => Self::DownstreamRxBegin,
+      "DS_RX_HDR_END" => Self::DownstreamRxHeadersEnd,
+      "DS_RX_END" => Self::DownstreamRxEnd,
+      "DS_CX_BEG" => Self::DownstreamConnectionBegin,
+      "DS_CX_END" => Self::DownstreamConnectionEnd,
+      "US_CX_BEG" => Self::UpstreamConnectBegin,
+      "US_CX_END" => Self::UpstreamConnectEnd,
+      "US_TX_BEG" => Self::UpstreamTxBegin,
+      "US_TX_END" => Self::UpstreamTxEnd,
+      "US_RX_BEG" => Self::UpstreamRxBegin,
+      "US_RX_BODY_BEG" => Self::UpstreamRxBodyBegin,
+      "US_RX_END" => Self::UpstreamRxEnd,
+      "DS_TX_BEG" => Self::DownstreamTxBegin,
+      "DS_TX_END" => Self::DownstreamTxEnd,
+      _ => Self::Unknown,
+    }
+  }
+
+  fn at(self, t: &Timing) -> Option<u64> {
+    match self {
+      Self::DownstreamRxBegin => Some(t.start),
+      Self::DownstreamRxHeadersEnd => t.last_downstream_header_rx,
+      Self::DownstreamRxEnd => t.last_downstream_rx,
+      Self::DownstreamConnectionBegin => Some(t.downstream_connection_begin.unwrap_or(t.start)),
+      Self::DownstreamConnectionEnd => t.downstream_connection_end,
+      Self::UpstreamConnectBegin => t.upstream_connect_start,
+      Self::UpstreamConnectEnd => t.upstream_connect_complete,
+      Self::UpstreamTxBegin => t.first_upstream_tx,
+      Self::UpstreamTxEnd => t.last_upstream_tx,
+      Self::UpstreamRxBegin => t.first_upstream_rx,
+      Self::UpstreamRxBodyBegin => t.first_upstream_rx_body,
+      Self::UpstreamRxEnd => t.last_upstream_rx,
+      Self::DownstreamTxBegin => t.first_downstream_tx,
+      Self::DownstreamTxEnd => t.last_downstream_tx,
+      Self::Unknown => None,
+    }
+  }
+}
+
+/// `DurationPrecision`, as the nanoseconds in one unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Precision(u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Milestone {
@@ -460,6 +550,7 @@ enum Syntax {
   CommandOnly,
   ParamsOptional,
   ParamsOptionalLength,
+  ParamsRequired,
   ParamsRequiredLength,
 }
 
@@ -467,7 +558,11 @@ fn verify(syntax: Syntax, command: &str, arg: &str, len: Option<usize>) -> Resul
   if syntax == Syntax::CommandOnly && (!arg.is_empty() || len.is_some()) {
     return Err(format!("{command} does not take any parameters or length"));
   }
-  if syntax == Syntax::ParamsRequiredLength && arg.is_empty() {
+  if matches!(
+    syntax,
+    Syntax::ParamsRequired | Syntax::ParamsRequiredLength
+  ) && arg.is_empty()
+  {
     return Err(format!("{command} requires parameters"));
   }
   if !matches!(
@@ -483,9 +578,6 @@ fn verify(syntax: Syntax, command: &str, arg: &str, len: Option<usize>) -> Resul
 /// The commands Envoy knows that HCM v2 cannot give a value for.
 const UNSUPPORTED: &[&str] = &[
   "PER_REQUEST_STATE",
-  "GRPC_STATUS",
-  "GRPC_STATUS_NUMBER",
-  "QUERY_PARAMS",
   "COALESCE",
   "DOWNSTREAM_HANDSHAKE_DURATION",
   "ROUNDTRIP_DURATION",
@@ -498,7 +590,6 @@ const UNSUPPORTED: &[&str] = &[
   "DOWNSTREAM_WIRE_BYTES_RECEIVED",
   "DOWNSTREAM_HEADER_BYTES_RECEIVED",
   "DOWNSTREAM_DECOMPRESSED_HEADER_BYTES_RECEIVED",
-  "UPSTREAM_PROTOCOL",
   "UPSTREAM_WIRE_BYTES_SENT",
   "UPSTREAM_HEADER_BYTES_SENT",
   "UPSTREAM_DECOMPRESSED_HEADER_BYTES_SENT",
@@ -507,7 +598,6 @@ const UNSUPPORTED: &[&str] = &[
   "DOWNSTREAM_DECOMPRESSED_HEADER_BYTES_SENT",
   "ROUTE_RESOLUTION_TIME_US",
   "ROUTE_RESOLUTION_COUNT",
-  "COMMON_DURATION",
   "UPSTREAM_CONNECTION_ID",
   "UPSTREAM_CONNECTION_IDS_ATTEMPTED",
   "UPSTREAM_REMOTE_ADDRESS_ENDPOINT_ID",
@@ -778,6 +868,55 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
     "RESPONSE_FLAGS_LONG" => only(Piece::ResponseFlags { long: true }),
     "UPSTREAM_TRANSPORT_FAILURE_REASON" => only(Piece::UpstreamTransportFailureReason),
     "ACCESS_LOG_TYPE" => only(Piece::AccessLogType),
+    "GRPC_STATUS" => {
+      verify(ParamsOptional, command, arg, len)?;
+      Ok(Piece::GrpcStatus(match arg {
+        "" | "CAMEL_STRING" => GrpcStatusFormat::CamelString,
+        "SNAKE_STRING" => GrpcStatusFormat::SnakeString,
+        "NUMBER" => GrpcStatusFormat::Number,
+        _ => {
+          return Err(format!(
+            "GrpcStatusFormatter only supports CAMEL_STRING, SNAKE_STRING or NUMBER. Got: {arg}"
+          ))
+        },
+      }))
+    },
+    "GRPC_STATUS_NUMBER" => only(Piece::GrpcStatus(GrpcStatusFormat::Number)),
+    "QUERY_PARAMS" => {
+      verify(ParamsOptionalLength, command, arg, len)?;
+      let decoded = match arg {
+        "" | "ORIG" => false,
+        "DECODED" => true,
+        _ => {
+          return Err(format!(
+            "Invalid QUERY_PARAMS option: '{arg}', only 'ORIG'/'DECODED' are allowed"
+          ))
+        },
+      };
+      Ok(Piece::QueryParams {
+        decoded,
+        max_length: len,
+      })
+    },
+    "COMMON_DURATION" => {
+      verify(ParamsRequired, command, arg, len)?;
+      let parts: Vec<&str> = arg.split(':').collect();
+      if !(2 ..= 3).contains(&parts.len()) {
+        return Err(format!("Invalid common duration configuration: {arg}."));
+      }
+      let precision = match parts.get(2).copied().unwrap_or("ms") {
+        "ms" => Precision(1_000_000),
+        "us" => Precision(1_000),
+        "ns" => Precision(1),
+        p => return Err(format!("Invalid common duration precision: {p}.")),
+      };
+      Ok(Piece::CommonDuration {
+        begin: TimePoint::new(parts[0]),
+        end: TimePoint::new(parts[1]),
+        precision,
+      })
+    },
+    "UPSTREAM_PROTOCOL" => only(Piece::UpstreamProtocol),
     // The HCM never sets the stream's connection termination details.
     "CONNECTION_TERMINATION_DETAILS" => only(Piece::Nothing),
     // The active span is the null tracer's, whose IDs are empty.
@@ -857,6 +996,8 @@ fn is_number(p: &Piece) -> bool {
       | Piece::Duration
       | Piece::SinceStart(_)
       | Piece::ResponseTxDuration
+      | Piece::GrpcStatus(GrpcStatusFormat::Number)
+      | Piece::CommonDuration { .. }
   )
 }
 
@@ -1288,8 +1429,120 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       owned(reason.replace(' ', "_"))
     },
     Piece::AccessLogType => Some(Cow::Borrowed(info.log_type.as_str_name().as_bytes())),
+    Piece::GrpcStatus(format) => {
+      let status = grpc_status(ctx)?;
+      let name = match format {
+        GrpcStatusFormat::CamelString => GRPC_STATUS_NAMES.get(status as usize).map(|n| n.0),
+        GrpcStatusFormat::SnakeString => GRPC_STATUS_NAMES.get(status as usize).map(|n| n.1),
+        GrpcStatusFormat::Number => None,
+      };
+      match name {
+        Some(n) => Some(Cow::Borrowed(n.as_bytes())),
+        None => owned(status.to_string()),
+      }
+    },
+    Piece::QueryParams {
+      decoded,
+      max_length,
+    } => {
+      let path = ctx.request_headers?.get(b":path").unwrap_or_default();
+      let i = path.iter().position(|&c| c == b'?')?;
+      let query = &path[i + 1 ..];
+      if *decoded {
+        let mut v = url_decode_query_parameter(query);
+        v.truncate(max_length.unwrap_or(usize::MAX));
+        Some(Cow::Owned(v))
+      } else {
+        Some(Cow::Borrowed(truncate(query, *max_length)))
+      }
+    },
+    Piece::CommonDuration {
+      begin,
+      end,
+      precision,
+    } => {
+      let (begin, end) = (begin.at(&info.timing)?, end.at(&info.timing)?);
+      owned((end.checked_sub(begin)? / precision.0).to_string())
+    },
+    Piece::UpstreamProtocol if !info.upstream_ready || info.upstream_tcp => None,
+    Piece::UpstreamProtocol if info.upstream_http2 => Some(Cow::Borrowed(b"HTTP/2")),
+    Piece::UpstreamProtocol => Some(Cow::Borrowed(b"HTTP/1.1")),
     Piece::Nothing => None,
   }
+}
+
+/// `Grpc::Utility::grpcStatusToString` and `absl::StatusCodeToString` of each well known status.
+const GRPC_STATUS_NAMES: [(&str, &str); 17] = [
+  ("OK", "OK"),
+  ("Canceled", "CANCELLED"),
+  ("Unknown", "UNKNOWN"),
+  ("InvalidArgument", "INVALID_ARGUMENT"),
+  ("DeadlineExceeded", "DEADLINE_EXCEEDED"),
+  ("NotFound", "NOT_FOUND"),
+  ("AlreadyExists", "ALREADY_EXISTS"),
+  ("PermissionDenied", "PERMISSION_DENIED"),
+  ("ResourceExhausted", "RESOURCE_EXHAUSTED"),
+  ("FailedPrecondition", "FAILED_PRECONDITION"),
+  ("Aborted", "ABORTED"),
+  ("OutOfRange", "OUT_OF_RANGE"),
+  ("Unimplemented", "UNIMPLEMENTED"),
+  ("Internal", "INTERNAL"),
+  ("Unavailable", "UNAVAILABLE"),
+  ("DataLoss", "DATA_LOSS"),
+  ("Unauthenticated", "UNAUTHENTICATED"),
+];
+
+/// `GrpcStatusFormatter::getGrpcStatus`: for a gRPC request, the `grpc-status` of the trailers,
+/// else of the headers, else the response code's, with statuses beyond the known ones allowed.
+fn grpc_status(ctx: &Context) -> Option<i64> {
+  if !ctx
+    .request_headers
+    .is_some_and(crate::router::is_grpc_request)
+  {
+    return None;
+  }
+  let of = |h: Option<&HeaderMap>| -> Option<i64> {
+    let v = h?.get(b"grpc-status").filter(|v| !v.is_empty())?;
+    // `InvalidCode`, for a value that is not a number.
+    Some(
+      std::str::from_utf8(v)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(-1, |s| s as i64),
+    )
+  };
+  of(ctx.response_trailers)
+    .or_else(|| of(ctx.response_headers))
+    .or_else(|| {
+      let code = ctx.info.response_code?;
+      Some(i64::from(crate::filter_chain::http_to_grpc_status(code)))
+    })
+}
+
+/// `Http::Utility::PercentEncoding::urlDecodeQueryParameter`: decodes only the characters a URL
+/// may carry as they are, and drops a `%` that no hex digits follow.
+fn url_decode_query_parameter(s: &[u8]) -> Vec<u8> {
+  let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+  let decodable = |c: u8| c.is_ascii_alphanumeric() || b"!#$%&'()*+,-./:;=?@[]_`~".contains(&c);
+  let mut out = Vec::with_capacity(s.len());
+  let mut i = 0;
+  while i < s.len() {
+    if s[i] == b'%' && i + 2 < s.len() {
+      if let (Some(hi), Some(lo)) = (hex(s[i + 1]), hex(s[i + 2])) {
+        let c = hi * 16 + lo;
+        if decodable(c) {
+          out.push(c);
+        } else {
+          out.extend_from_slice(&s[i .. i + 3]);
+        }
+        i += 2;
+      }
+    } else {
+      out.push(s[i]);
+    }
+    i += 1;
+  }
+  out
 }
 
 /// `Http::Utility::PercentEncoding::decode`.
@@ -1581,8 +1834,8 @@ pub(crate) mod tests {
       "DURATION does not take any parameters or length"
     );
     assert_eq!(
-      Format::parse("%COMMON_DURATION(DS_RX_BEG:DS_RX_END)%", false).unwrap_err(),
-      "command %COMMON_DURATION% is not supported yet"
+      Format::parse("%ROUNDTRIP_DURATION%", false).unwrap_err(),
+      "command %ROUNDTRIP_DURATION% is not supported yet"
     );
   }
 
@@ -2088,5 +2341,301 @@ pub(crate) mod tests {
       "Invalid header configuration. Format string contains invalid characters."
     );
     assert!(err("%REQUESTED_SERVER_NAME(x)%").contains("not supported yet"));
+  }
+
+  fn with_headers(
+    format: &str,
+    request: &[(&str, &str)],
+    response: Option<&[(&str, &str)]>,
+    trailers: Option<&[(&str, &str)]>,
+    info: StreamInfo,
+  ) -> String {
+    let req = headers(request);
+    let resp = response.map(headers);
+    let trail = trailers.map(headers);
+    let ctx = Context {
+      request_headers: (!request.is_empty()).then_some(&req),
+      response_headers: resp.as_ref(),
+      response_trailers: trail.as_ref(),
+      local_reply_body: b"",
+      info,
+    };
+    String::from_utf8(Format::parse(format, false).unwrap().format(&ctx)).unwrap()
+  }
+
+  const GRPC: &[(&str, &str)] = &[(":path", "/s/m"), ("content-type", "application/grpc")];
+  const ALL_GRPC: &str = "%GRPC_STATUS% %GRPC_STATUS(CAMEL_STRING)% %GRPC_STATUS(SNAKE_STRING)% \
+                          %GRPC_STATUS(NUMBER)% %GRPC_STATUS_NUMBER%";
+
+  #[test]
+  fn grpc_status_comes_from_trailers_then_headers_then_the_response_code() {
+    let code = |c| StreamInfo {
+      response_code: c,
+      ..StreamInfo::default()
+    };
+    let run = |response, trailers, info| with_headers(ALL_GRPC, GRPC, response, trailers, info);
+    assert_eq!(
+      run(
+        Some(&[("grpc-status", "5")]),
+        Some(&[("grpc-status", "1")]),
+        code(Some(200))
+      ),
+      "Canceled Canceled CANCELLED 1 1"
+    );
+    assert_eq!(
+      run(Some(&[("grpc-status", "16")]), None, code(Some(200))),
+      "Unauthenticated Unauthenticated UNAUTHENTICATED 16 16"
+    );
+    assert_eq!(
+      run(
+        Some(&[("grpc-status", "0")]),
+        Some(&[("grpc-status", "")]),
+        code(Some(200))
+      ),
+      "OK OK OK 0 0"
+    );
+    assert_eq!(
+      run(None, None, code(Some(503))),
+      "Unavailable Unavailable UNAVAILABLE 14 14"
+    );
+    assert_eq!(
+      run(Some(&[]), None, code(Some(200))),
+      "Unknown Unknown UNKNOWN 2 2",
+      "a code with no status of its own is Unknown"
+    );
+    assert_eq!(run(None, None, code(None)), "- - - - -");
+  }
+
+  #[test]
+  fn grpc_status_beyond_the_known_ones_is_a_number() {
+    let run = |status| {
+      with_headers(
+        ALL_GRPC,
+        GRPC,
+        None,
+        Some(&[("grpc-status", status)]),
+        info(),
+      )
+    };
+    assert_eq!(run("17"), "17 17 17 17 17");
+    assert_eq!(run("abc"), "-1 -1 -1 -1 -1", "InvalidCode");
+    assert_eq!(run("-3"), "-1 -1 -1 -1 -1");
+    assert_eq!(
+      run("18446744073709551615"),
+      "-1 -1 -1 -1 -1",
+      "the largest value wraps as in Envoy's cast"
+    );
+  }
+
+  #[test]
+  fn grpc_status_is_only_for_grpc_requests() {
+    let resp: &[(&str, &str)] = &[("grpc-status", "3")];
+    for request in [
+      &[(":path", "/s/m"), ("content-type", "application/json")][..],
+      &[(":path", "/s/m"), ("content-type", "application/grpc-web")][..],
+      &[("content-type", "application/grpc")][..],
+      &[][..],
+    ] {
+      assert_eq!(
+        with_headers(ALL_GRPC, request, Some(resp), None, info()),
+        "- - - - -",
+        "{request:?}"
+      );
+    }
+    let proto: &[(&str, &str)] = &[
+      (":path", "/s/m"),
+      ("content-type", "application/grpc+proto"),
+    ];
+    assert_eq!(
+      with_headers(ALL_GRPC, proto, Some(resp), None, info()),
+      "InvalidArgument InvalidArgument INVALID_ARGUMENT 3 3"
+    );
+  }
+
+  #[test]
+  fn grpc_status_commands_are_checked() {
+    let err = |f| Format::parse(f, false).unwrap_err();
+    assert_eq!(
+      err("%GRPC_STATUS(LOWER)%"),
+      "GrpcStatusFormatter only supports CAMEL_STRING, SNAKE_STRING or NUMBER. Got: LOWER"
+    );
+    assert_eq!(
+      err("%GRPC_STATUS:3%"),
+      "GRPC_STATUS does not allow length to be specified."
+    );
+    assert_eq!(
+      err("%GRPC_STATUS_NUMBER(NUMBER)%"),
+      "GRPC_STATUS_NUMBER does not take any parameters or length"
+    );
+  }
+
+  #[test]
+  fn query_params_are_what_follows_the_question_mark() {
+    let run =
+      |format: &str, path: &str| with_headers(format, &[(":path", path)], None, None, info());
+    let path = "/p?a=%20b%2Fc&d=%zz%e2%82%ac&e=%41%4";
+    assert_eq!(
+      run("%QUERY_PARAMS%", path),
+      "a=%20b%2Fc&d=%zz%e2%82%ac&e=%41%4"
+    );
+    assert_eq!(
+      run("%QUERY_PARAMS(ORIG)%", path),
+      run("%QUERY_PARAMS%", path)
+    );
+    assert_eq!(
+      run("%QUERY_PARAMS(DECODED)%", path),
+      "a=%20b/c&d=zz%e2%82%ac&e=A%4",
+      "only what a URL carries as it is decodes, and a `%` without hex digits goes"
+    );
+    assert_eq!(run("%QUERY_PARAMS:5%", path), "a=%20");
+    assert_eq!(run("%QUERY_PARAMS(DECODED):5%", path), "a=%20");
+    assert_eq!(run("%QUERY_PARAMS(DECODED):3%", "/p?a=%2Fc"), "a=/");
+    assert_eq!(run("[%QUERY_PARAMS%]", "/p?"), "[]");
+    assert_eq!(run("%QUERY_PARAMS%", "/p"), "-");
+    assert_eq!(with_headers("%QUERY_PARAMS%", &[], None, None, info()), "-");
+    assert_eq!(
+      Format::parse("%QUERY_PARAMS(RAW)%", false).unwrap_err(),
+      "Invalid QUERY_PARAMS option: 'RAW', only 'ORIG'/'DECODED' are allowed"
+    );
+  }
+
+  #[test]
+  fn common_duration_is_between_two_time_points() {
+    let timing = Timing {
+      start: 10_000_000_000,
+      downstream_connection_begin: Some(9_000_000_000),
+      last_downstream_header_rx: Some(10_000_001_500),
+      last_downstream_rx: Some(10_002_000_000),
+      upstream_connect_start: Some(10_003_000_000),
+      upstream_connect_complete: Some(10_004_000_000),
+      first_upstream_tx: Some(10_005_000_000),
+      last_upstream_tx: Some(10_006_000_000),
+      first_upstream_rx: Some(10_007_000_000),
+      first_upstream_rx_body: Some(10_008_000_000),
+      last_upstream_rx: Some(10_009_000_000),
+      first_downstream_tx: Some(10_010_000_000),
+      last_downstream_tx: Some(10_011_000_000),
+      downstream_connection_end: Some(10_012_000_000),
+      end: Some(10_013_000_000),
+    };
+    let run = |format: &str, timing| {
+      with_headers(
+        format,
+        &[],
+        None,
+        None,
+        StreamInfo {
+          timing,
+          ..StreamInfo::default()
+        },
+      )
+    };
+    assert_eq!(
+      run(
+        "%COMMON_DURATION(DS_RX_BEG:DS_RX_HDR_END)% %COMMON_DURATION(DS_RX_BEG:DS_RX_HDR_END:ms)% \
+         %COMMON_DURATION(DS_RX_BEG:DS_RX_HDR_END:us)% \
+         %COMMON_DURATION(DS_RX_BEG:DS_RX_HDR_END:ns)%",
+        timing
+      ),
+      "0 0 1 1500"
+    );
+    assert_eq!(
+      run(
+        "%COMMON_DURATION(DS_CX_BEG:DS_RX_BEG)% %COMMON_DURATION(DS_RX_BEG:DS_RX_END)% \
+         %COMMON_DURATION(DS_RX_END:US_CX_BEG)% %COMMON_DURATION(US_CX_BEG:US_CX_END)% \
+         %COMMON_DURATION(US_CX_END:US_TX_BEG)% %COMMON_DURATION(US_TX_BEG:US_TX_END)% \
+         %COMMON_DURATION(US_TX_END:US_RX_BEG)% %COMMON_DURATION(US_RX_BEG:US_RX_BODY_BEG)% \
+         %COMMON_DURATION(US_RX_BODY_BEG:US_RX_END)% %COMMON_DURATION(US_RX_END:DS_TX_BEG)% \
+         %COMMON_DURATION(DS_TX_BEG:DS_TX_END)% %COMMON_DURATION(DS_TX_END:DS_CX_END)%",
+        timing
+      ),
+      "1000 2 1 1 1 1 1 1 1 1 1 1"
+    );
+    assert_eq!(
+      run("%COMMON_DURATION(DS_RX_END:DS_RX_BEG)%", timing),
+      "-",
+      "an end before the beginning has no duration"
+    );
+    assert_eq!(
+      run(
+        "%COMMON_DURATION(DS_RX_BEG:DS_RX_BEG:ns)% %COMMON_DURATION(DS_HS_BEG:DS_HS_END)% \
+         %COMMON_DURATION(DS_RX_BEG:US_HS_END)% %COMMON_DURATION(DS_RX_BEG:custom)% \
+         %COMMON_DURATION(:DS_RX_END)%",
+        timing
+      ),
+      "0 - - - -"
+    );
+    let early = Timing {
+      start: 5,
+      ..Timing::default()
+    };
+    assert_eq!(
+      run(
+        "%COMMON_DURATION(DS_CX_BEG:DS_RX_BEG:ns)% %COMMON_DURATION(DS_RX_BEG:DS_RX_END)% \
+         %COMMON_DURATION(DS_RX_BEG:DS_CX_END)%",
+        early
+      ),
+      "0 - -",
+      "the connection begins with the stream when nothing else says when"
+    );
+  }
+
+  #[test]
+  fn common_duration_is_checked() {
+    let err = |f| Format::parse(f, false).unwrap_err();
+    assert_eq!(
+      err("%COMMON_DURATION(DS_RX_BEG)%"),
+      "Invalid common duration configuration: DS_RX_BEG."
+    );
+    assert_eq!(
+      err("%COMMON_DURATION(A:B:ms:x)%"),
+      "Invalid common duration configuration: A:B:ms:x."
+    );
+    assert_eq!(
+      err("%COMMON_DURATION(A:B:s)%"),
+      "Invalid common duration precision: s."
+    );
+    assert_eq!(
+      err("%COMMON_DURATION(A:B:)%"),
+      "Invalid common duration precision: ."
+    );
+    assert_eq!(
+      err("%COMMON_DURATION%"),
+      "COMMON_DURATION requires parameters"
+    );
+    assert_eq!(
+      err("%COMMON_DURATION(A:B):3%"),
+      "COMMON_DURATION does not allow length to be specified."
+    );
+  }
+
+  #[test]
+  fn upstream_protocol_is_the_ready_connection_s() {
+    let run = |ready, http2, tcp| {
+      with_headers(
+        "%UPSTREAM_PROTOCOL%",
+        &[],
+        None,
+        None,
+        StreamInfo {
+          upstream_ready: ready,
+          upstream_http2: http2,
+          upstream_tcp: tcp,
+          ..StreamInfo::default()
+        },
+      )
+    };
+    assert_eq!(run(false, false, false), "-");
+    assert_eq!(run(true, false, false), "HTTP/1.1");
+    assert_eq!(run(true, true, false), "HTTP/2");
+    assert_eq!(
+      run(true, false, true),
+      "-",
+      "a TCP pool has no HTTP protocol"
+    );
+    assert_eq!(
+      Format::parse("%UPSTREAM_PROTOCOL(x)%", false).unwrap_err(),
+      "UPSTREAM_PROTOCOL does not take any parameters or length"
+    );
   }
 }

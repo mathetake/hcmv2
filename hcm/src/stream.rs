@@ -64,6 +64,8 @@ pub struct Info {
   pub upstream_ready: bool,
   /// The try's request goes over HTTP/2.
   pub upstream_http2: bool,
+  /// The try goes over a TCP connection pool, which has no HTTP protocol.
+  pub upstream_tcp: bool,
   pub upstream_local: Option<SocketAddr>,
   /// The stream's dynamic metadata, which filters set.
   pub dynamic_metadata: Metadata,
@@ -200,6 +202,7 @@ impl Info {
       upstream_host: self.upstream_host.as_deref(),
       upstream_ready: self.upstream_ready,
       upstream_http2: self.upstream_http2,
+      upstream_tcp: self.upstream_tcp,
       upstream_local: self.upstream_local,
       dynamic_metadata: Some(&self.dynamic_metadata),
       filter_state: Some(&self.filter_state),
@@ -213,6 +216,7 @@ impl Info {
     self.upstream_host = None;
     self.upstream_ready = false;
     self.upstream_http2 = false;
+    self.upstream_tcp = false;
     self.upstream_local = None;
   }
 

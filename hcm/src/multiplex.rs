@@ -63,6 +63,8 @@ pub struct Http2Connection {
   closing: bool,
   closed: bool,
   destroyed: bool,
+  /// The codec is reading the client's frames, as Envoy's `dispatching_`.
+  dispatching: bool,
   /// The connection's write buffer is over its high watermark.
   downstream_above: bool,
   /// `proactive_drain_`: the connection drained on its own late in a drain sequence.
@@ -97,6 +99,7 @@ impl Http2Connection {
       closing: false,
       closed: false,
       destroyed: false,
+      dispatching: false,
       downstream_above: false,
       proactive_drain: false,
       go_away_sent: false,
@@ -148,9 +151,11 @@ impl Http2Connection {
       .stats
       .add(Stat::DownstreamCxRxBytesTotal, data.len() as u64);
     if !self.closed {
+      self.dispatching = true;
       self.codec.dispatch(data, end_stream);
       self.on_frames_received();
       self.pump();
+      self.dispatching = false;
     }
     self.take_actions()
   }
@@ -337,6 +342,7 @@ impl Http2Connection {
     self.closed = true;
     // `resetAllStreams` takes the newest stream first.
     for (_, mut s) in std::mem::take(&mut self.streams).into_iter().rev() {
+      s.connection.on_downstream_connection_end();
       let actions = match self.abort_reason {
         Some(reason) => s.connection.on_local_close(reason),
         None => s.connection.on_close(),
@@ -785,7 +791,7 @@ impl Http2Connection {
     for (stream, end) in ends {
       if let Some(i) = self.index_of_stream(stream) {
         if let Some(s) = self.streams.get_mut(&i) {
-          let actions = s.connection.on_codec_end(end);
+          let actions = s.connection.on_codec_end(end, self.dispatching);
           self.settle(i, actions);
         }
       }

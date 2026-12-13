@@ -127,6 +127,11 @@ pub fn timing_info(info: &StreamInfo) -> TimingInfo {
     &mut out.request_complete_duration_ns,
     &mut out.has_request_complete,
   );
+  set(
+    t.downstream_connection_end,
+    &mut out.downstream_connection_end_ns,
+    &mut out.has_downstream_connection_end,
+  );
   out
 }
 

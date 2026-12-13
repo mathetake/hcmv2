@@ -2075,7 +2075,11 @@ const ACCESS_LOG_FORMAT: &str =
    %DYNAMIC_METADATA(envoy.lb)% fs=%FILTER_STATE(recorder.fs:PLAIN)% \
    %FILTER_STATE(recorder.fs):4% %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% \
    %FILTER_STATE(recorder.obj)% cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% \
-   ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% %TRACE_ID% %SPAN_ID%\n";
+   ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% \
+   %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% \
+   up=%UPSTREAM_PROTOCOL% cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% \
+   cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% \
+   cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)%\n";
 
 /// The router's upstream log, of each try.
 const UPSTREAM_LOG_FORMAT: &str =
@@ -2087,7 +2091,8 @@ const UPSTREAM_LOG_FORMAT: &str =
    rqtx=%REQUEST_TX_DURATION% rs=%RESPONSE_DURATION% rstx=%RESPONSE_TX_DURATION% %UPSTREAM_HOST% \
    %UPSTREAM_HOSTS_ATTEMPTED% %UPSTREAM_REMOTE_ADDRESS% m=%DYNAMIC_METADATA(recorder:tag)% \
    fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.conn:PLAIN)% cf=%CUSTOM_FLAGS% \
-   vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%\n";
+   vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% g=%GRPC_STATUS_NUMBER% \
+   up=%UPSTREAM_PROTOCOL%\n";
 
 fn hcm_yaml(
   indent: usize,
@@ -2186,6 +2191,8 @@ access_log:
         fs: "%FILTER_STATE(recorder.fs:PLAIN):2%"
         fs_typed: "%FILTER_STATE(recorder.fs):2%"
         flag: "%FILTER_STATE(envoy.bool)%"
+        grpc: "%GRPC_STATUS_NUMBER%"
+        up: "%UPSTREAM_PROTOCOL%"
 {route_config}
 http_filters:
 - name: recorder
@@ -2860,10 +2867,12 @@ pub const CLIENT_WEBSOCKET_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 fn mask_durations(line: &str) -> String {
   let mut out = String::with_capacity(line.len());
   let mut rest = line;
-  while let Some(i) = [" d=", " rq=", " rqtx=", " rs=", " rstx=", "\"rs\":"]
-    .iter()
-    .filter_map(|m| rest.find(m).map(|at| at + m.len()))
-    .min()
+  while let Some(i) = [
+    " d=", " rq=", " rqtx=", " rs=", " rstx=", "\"rs\":", " cd=", " cdh=", " cdc=", " cdu=",
+  ]
+  .iter()
+  .filter_map(|m| rest.find(m).map(|at| at + m.len()))
+  .min()
   {
     out.push_str(&rest[.. i]);
     rest = &rest[i ..];

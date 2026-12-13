@@ -390,6 +390,46 @@ mod tests {
   }
 
   #[test]
+  fn grpc_status_numbers_and_durations_are_numbers() {
+    let mut req = HeaderMap::new();
+    req.add(b":path", b"/s/m?a=%41");
+    req.add(b"content-type", b"application/grpc");
+    let info = StreamInfo {
+      response_code: Some(503),
+      timing: crate::format::Timing {
+        start: 1_000_000,
+        last_downstream_rx: Some(3_000_000),
+        ..Default::default()
+      },
+      upstream_ready: true,
+      ..Default::default()
+    };
+    let ctx = Context {
+      request_headers: Some(&req),
+      info,
+      ..Default::default()
+    };
+    let f = obj(&[
+      ("camel", s("%GRPC_STATUS%")),
+      ("snake", s("%GRPC_STATUS(SNAKE_STRING)%")),
+      ("number", s("%GRPC_STATUS(NUMBER)%")),
+      ("number2", s("%GRPC_STATUS_NUMBER%")),
+      ("duration", s("%COMMON_DURATION(DS_RX_BEG:DS_RX_END)%")),
+      ("none", s("%COMMON_DURATION(DS_RX_BEG:US_TX_END)%")),
+      ("query", s("%QUERY_PARAMS(DECODED)%")),
+      ("protocol", s("%UPSTREAM_PROTOCOL%")),
+    ]);
+    assert_eq!(
+      String::from_utf8(JsonFormat::new(&f, false).unwrap().format(&ctx)).unwrap(),
+      concat!(
+        r#"{"camel":"Unavailable","duration":2,"none":null,"number":14,"number2":14,"#,
+        r#""protocol":"HTTP/1.1","query":"a=A","snake":"UNAVAILABLE"}"#,
+        "\n"
+      )
+    );
+  }
+
+  #[test]
   fn typed_values_sorted_keys_and_constants() {
     let f = obj(&[
       ("status", s("%RESPONSE_CODE%")),

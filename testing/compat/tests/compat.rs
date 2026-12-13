@@ -314,6 +314,14 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       vec![req("/", "Host: example.com\r\nx-forwarded-proto:\r\n")],
     ),
     ("query_mismatch", vec![req("/query?q=2&p=1", host)]),
+    (
+      "query_params_logged",
+      vec![
+        req("/?a=%41%2F%zz%20b%e2%82%ac&long=0123456789", host),
+        req("/?", host),
+        req("/?%4", host),
+      ],
+    ),
     ("query_missing_param", vec![req("/query?q=1", host)]),
     (
       "strict_check_max_retries",
@@ -3179,6 +3187,13 @@ fn run_unit(
           *l = l
             .replacen(" HTTP/2 \"", " HTTP/* \"", 1)
             .replacen(" HTTP/1.1 \"", " HTTP/* \"", 1);
+        }
+        for l in v.access_log.iter_mut() {
+          *l = l
+            .replace(" up=HTTP/2", " up=HTTP/*")
+            .replace(" up=HTTP/1.1", " up=HTTP/*")
+            .replace("\"up\":\"HTTP/2\"", "\"up\":\"HTTP/*\"")
+            .replace("\"up\":\"HTTP/1.1\"", "\"up\":\"HTTP/*\"");
         }
       }
     }

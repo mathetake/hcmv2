@@ -841,8 +841,18 @@ impl Connection {
 
   /// The multiplexed connection this one is a stream of closed on its own: the stream is over.
   pub fn on_connection_close(&mut self) -> Vec<Action> {
+    self.on_downstream_connection_end();
     self.close_with(false);
     self.on_close()
+  }
+
+  /// `onDownstreamConnectionEnd`: the downstream connection closes with the stream in it.
+  pub fn on_downstream_connection_end(&mut self) {
+    let now = self.shared.env.monotonic_nanos();
+    if let Some(s) = self.stream.as_mut() {
+      let timing = &mut s.chain.state_mut().info.timing;
+      timing.downstream_connection_end.get_or_insert(now);
+    }
   }
 
   /// The connection is to speak another protocol before it serves anything: its timers stop,
@@ -1137,6 +1147,7 @@ impl Connection {
           let info = &mut s.chain.state_mut().info;
           info.upstream_ready = true;
           info.upstream_http2 = self.client.is_http2();
+          info.upstream_tcp = s.tunnel;
           // `onPoolReady` takes both from the connection.
           info.timing.upstream_connect_start = Some(asked);
           info.timing.upstream_connect_complete = Some(now);
@@ -1773,6 +1784,9 @@ impl Connection {
         self.shared.routes.snapshot().into(),
       ));
       self.count_stream();
+    }
+    if !self.is_multiplexed() {
+      self.on_downstream_connection_end();
     }
     if let Some(mut stream) = self.stream.take() {
       self.log_ended_tries(&mut stream);
@@ -2843,6 +2857,7 @@ impl Connection {
 
   /// `sendGoAwayAndClose` closes the connection with the stream still in it.
   fn close_going_away(&mut self) {
+    self.on_downstream_connection_end();
     if self.stream.is_some() || self.stream_begun {
       let stats = &self.shared.settings.stats;
       stats.inc(Stat::DownstreamCxDestroyLocalActiveRq);
@@ -4707,12 +4722,17 @@ impl Connection {
   /// What the HTTP/2 codec made of the end of the stream's response. Its last byte is sent once
   /// the end is written; a stream whose end is held back stays until it is written or reset,
   /// unless its request is still going, which the connection manager reset the stream for.
-  pub fn on_codec_end(&mut self, end: StreamEnd) -> Vec<Action> {
+  ///
+  /// While the codec reads the client's frames, it writes nothing, so the end of a response made
+  /// meanwhile to a request still going is written after `doEndStream` reset the stream, which
+  /// then no longer hears of it.
+  pub fn on_codec_end(&mut self, end: StreamEnd, dispatching: bool) -> Vec<Action> {
     let request_open = self
       .stream
       .as_ref()
       .is_some_and(|s| s.chain.state().info.timing.last_downstream_rx.is_none());
     match end {
+      StreamEnd::Written if request_open && dispatching => {},
       StreamEnd::Written => {
         let now = self.shared.env.monotonic_nanos();
         if let Some(s) = self.stream.as_mut() {
@@ -4804,6 +4824,14 @@ impl Connection {
       let info = &mut s.chain.state_mut().info;
       info.set_flag(ResponseFlag::DownstreamProtocolError);
       info.set_details(e.details());
+    }
+    // `handleCodecError` closes the connection with a stream whose response started still in it.
+    if self
+      .stream
+      .as_ref()
+      .is_some_and(|s| s.chain.response_started())
+    {
+      self.on_downstream_connection_end();
     }
     let status = e.status();
     self.error_reply(
@@ -12864,6 +12892,139 @@ mod tests {
       c.on_upstream_close(1);
       assert_eq!(lines(&sink), ["200 - - - backend - 2 - - - 10.9.9.9"]);
     }
+
+    fn protocol_logged(
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+      settings: Settings,
+    ) -> (Connection, Arc<AtomicU64>, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = config_with(
+        None,
+        "%UPSTREAM_PROTOCOL% %COMMON_DURATION(DS_RX_BEG:DS_CX_END)% \
+         %COMMON_DURATION(US_CX_BEG:US_CX_END)%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        access_logs: vec![Arc::new(log)],
+        ..settings
+      };
+      let (c, _, mono) = connection_with_clock(Behavior::Pass, routes, settings);
+      (c, mono, sink)
+    }
+
+    #[test]
+    fn the_upstream_protocol_is_the_ready_try_s() {
+      let (mut c, mono, sink) = protocol_logged(route_to("backend"), test_settings());
+      c.on_downstream_data(GET, false);
+      mono.store(3, Ordering::Relaxed);
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, OK, false);
+      assert_eq!(lines(&sink), ["HTTP/1.1 - 3"]);
+
+      let (mut c, _, sink) = protocol_logged(route_to("backend"), test_settings());
+      c.on_downstream_data(GET, false);
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "refused");
+      assert_eq!(
+        lines(&sink),
+        ["- - -"],
+        "a try without a connection has none"
+      );
+    }
+
+    #[test]
+    fn a_stream_the_connection_s_close_ends_has_its_end() {
+      let (mut c, mono, sink) = protocol_logged(route_to("backend"), test_settings());
+      mono.store(5, Ordering::Relaxed);
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(1);
+      mono.store(45, Ordering::Relaxed);
+      c.on_close_event(false);
+      assert_eq!(lines(&sink), ["HTTP/1.1 40 0"]);
+
+      let (mut c, mono, sink) = protocol_logged(route_to("backend"), test_settings());
+      mono.store(5, Ordering::Relaxed);
+      c.on_downstream_data(b"GET / HTTP/1.1\r\n", false);
+      mono.store(8, Ordering::Relaxed);
+      c.on_close_event(false);
+      assert_eq!(
+        lines(&sink),
+        ["- 3 -"],
+        "a request cut short ends with the connection too"
+      );
+    }
+
+    #[test]
+    fn a_codec_error_after_the_response_started_ends_the_stream_with_the_connection() {
+      let (mut c, mono, sink) = protocol_logged(route_to("backend"), test_settings());
+      c.on_downstream_data(
+        b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n",
+        false,
+      );
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n", false);
+      mono.store(7, Ordering::Relaxed);
+      c.on_downstream_data(b"zz\r\n", false);
+      mono.store(9, Ordering::Relaxed);
+      c.on_close_event(true);
+      assert_eq!(lines(&sink), ["HTTP/1.1 7 0"]);
+
+      let (mut c, mono, sink) = protocol_logged(route_to("backend"), test_settings());
+      c.on_downstream_data(
+        b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n",
+        false,
+      );
+      c.on_downstream_data(b"zz\r\n", false);
+      mono.store(7, Ordering::Relaxed);
+      c.on_upstream_pending(1);
+      mono.store(8, Ordering::Relaxed);
+      c.on_close_event(true);
+      assert_eq!(
+        lines(&sink),
+        ["- - -"],
+        "the codec's reply ends the stream before the connection"
+      );
+    }
+
+    #[test]
+    fn a_tcp_tunnel_has_no_upstream_protocol() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::upgrade_config::ConnectConfig;
+      use envoy_types::pb::envoy::config::route::v3::route_action::UpgradeConfig as Upgrade;
+      use envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier;
+      let mut rc = routes_with(|a| {
+        a.upgrade_configs = vec![crate::with(|u: &mut Upgrade| {
+          u.upgrade_type = "CONNECT".into();
+          u.connect_config = Some(ConnectConfig::default());
+        })];
+      });
+      rc.virtual_hosts[0].routes[0]
+        .r#match
+        .as_mut()
+        .unwrap()
+        .path_specifier = Some(PathSpecifier::ConnectMatcher(Default::default()));
+      let settings = Settings {
+        upgrades: vec![UpgradeConfig {
+          upgrade_type: "CONNECT".to_string(),
+          enabled: true,
+        }],
+        ..test_settings()
+      };
+      let (mut c, _, sink) = protocol_logged(rc, settings);
+      c.on_downstream_data(
+        b"CONNECT a.com:443 HTTP/1.1\r\nhost: a.com:443\r\n\r\n",
+        false,
+      );
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"pong", false);
+      c.on_downstream_data(b"", true);
+      c.on_upstream_data(1, b"", true);
+      c.on_upstream_close(1);
+      c.on_close_event(false);
+      assert_eq!(
+        lines(&sink),
+        ["- - 0"],
+        "the stream ends with its tunnel, before the connection"
+      );
+    }
   }
 
   mod access_logs {
@@ -15128,6 +15289,36 @@ mod tests {
     }
 
     #[test]
+    fn going_away_and_closing_ends_the_stream_with_the_connection() {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = super::access_logs::config_with(
+        None,
+        "%RESPONSE_CODE_DETAILS% %COMMON_DURATION(DS_RX_BEG:DS_CX_END)%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        access_logs: vec![Arc::new(log)],
+        ..settings(Overload {
+          go_away_and_close: Some(shedding_from(1)),
+          ..Overload::default()
+        })
+      };
+      let (shared, _, mono) =
+        shared_with_chain(vec![Behavior::Pass], route_to("backend"), settings);
+      let mut m = ConnectionManager::new(shared);
+      let mut d = FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        m.start();
+        m.on_downstream_data(POST, false);
+        mono.store(6, Ordering::Relaxed);
+        m.on_downstream_data(b"cd", false);
+        mono.store(9, Ordering::Relaxed);
+        m.on_close_event(true);
+      });
+      assert_eq!(super::access_logs::lines(&sink), ["forced_goaway 6"]);
+    }
+
+    #[test]
     fn going_away_and_closing_resets_the_stream_with_forced_goaway() {
       let (mut m, sink) = logged_manager(Overload {
         go_away_and_close: Some(shedding_from(1)),
@@ -16824,6 +17015,99 @@ mod tests {
       let log = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
       assert!(log.starts_with("200 - via_upstream "), "{log}");
       assert!(!log.ends_with(" -\n"), "{log}");
+    }
+
+    fn timing_manager(
+      routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+    ) -> (ConnectionManager, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = super::access_logs::config_with(
+        None,
+        "%RESPONSE_CODE% tx=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% \
+         cx=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        access_logs: vec![Arc::new(log)],
+        ..http2_settings()
+      };
+      let (c, _) = manager_with(vec![Behavior::Pass], routes, settings);
+      (c, sink)
+    }
+
+    fn direct_ok() -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+      use envoy_types::pb::envoy::config::route::v3::{route, DirectResponseAction};
+      let mut routes = route_to("backend");
+      routes.virtual_hosts[0].routes[0].action = Some(route::Action::DirectResponse(crate::with(
+        |d: &mut DirectResponseAction| d.status = 200,
+      )));
+      routes
+    }
+
+    fn post() -> http::Request<()> {
+      http::Request::builder()
+        .method("POST")
+        .uri("http://h/")
+        .body(())
+        .unwrap()
+    }
+
+    fn logged(sink: &Mutex<Vec<u8>>) -> String {
+      String::from_utf8(std::mem::take(&mut *sink.lock().unwrap())).unwrap()
+    }
+
+    #[test]
+    fn a_response_made_as_a_request_still_going_is_read_never_hears_its_end_was_written() {
+      let (mut c, sink) = timing_manager(direct_ok());
+      let mut client = TestClient::new();
+      c.start();
+      let (_f, _kept) = client.request(post(), false);
+      exchange(&mut c, &mut client);
+      assert_eq!(logged(&sink), "200 tx=- cx=-\n");
+
+      let (mut c, sink) = timing_manager(direct_ok());
+      let mut client = TestClient::new();
+      c.start();
+      let (_f, _kept) = client.request(get("/"), true);
+      exchange(&mut c, &mut client);
+      assert_eq!(
+        logged(&sink),
+        "200 tx=0 cx=-\n",
+        "a complete request waits for the codec"
+      );
+    }
+
+    #[test]
+    fn a_response_from_upstream_to_a_request_still_going_hears_its_end_was_written() {
+      let (mut c, sink) = timing_manager(route_to("backend"));
+      let mut client = TestClient::new();
+      c.start();
+      let (_f, _kept) = client.request(post(), false);
+      let a = exchange(&mut c, &mut client);
+      pending(&mut c, a);
+      c.on_upstream_ready(S1);
+      let a = c.on_upstream_data(S1, OK, false);
+      deliver(a, &mut client);
+      assert_eq!(logged(&sink), "200 tx=0 cx=-\n");
+    }
+
+    #[test]
+    fn only_the_connection_s_close_ends_a_stream_with_the_connection() {
+      let (mut c, sink) = timing_manager(route_to("backend"));
+      let mut client = TestClient::new();
+      c.start();
+      let (_, mut body) = client.request(post(), false);
+      let a = exchange(&mut c, &mut client);
+      pending(&mut c, a);
+      body.send_reset(h2::Reason::CANCEL);
+      exchange(&mut c, &mut client);
+      assert_eq!(logged(&sink), "0 tx=- cx=-\n");
+
+      let (_, _kept) = client.request(post(), false);
+      let a = exchange(&mut c, &mut client);
+      pending(&mut c, a);
+      c.on_close_event(false);
+      assert_eq!(logged(&sink), "0 tx=- cx=0\n");
     }
 
     #[test]
