@@ -302,6 +302,13 @@ enum Piece {
     precision: Precision,
   },
   UpstreamProtocol,
+  /// The first of the pieces that has a value.
+  Coalesce {
+    pieces: Vec<Piece>,
+    max_length: Option<usize>,
+    /// An empty value counts as one.
+    accept_empty: bool,
+  },
   /// The dynamic metadata of a namespace, or the value at a path of keys in it.
   DynamicMetadata {
     namespace: String,
@@ -578,7 +585,6 @@ fn verify(syntax: Syntax, command: &str, arg: &str, len: Option<usize>) -> Resul
 /// The commands Envoy knows that HCM v2 cannot give a value for.
 const UNSUPPORTED: &[&str] = &[
   "PER_REQUEST_STATE",
-  "COALESCE",
   "DOWNSTREAM_HANDSHAKE_DURATION",
   "ROUNDTRIP_DURATION",
   "DOWNSTREAM_CX_RTT",
@@ -917,6 +923,10 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
       })
     },
     "UPSTREAM_PROTOCOL" => only(Piece::UpstreamProtocol),
+    "COALESCE" => {
+      verify(ParamsRequiredLength, command, arg, len)?;
+      coalesce(arg, len)
+    },
     // The HCM never sets the stream's connection termination details.
     "CONNECTION_TERMINATION_DETAILS" => only(Piece::Nothing),
     // The active span is the null tracer's, whose IDs are empty.
@@ -932,6 +942,77 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
     },
     _ if UNSUPPORTED.contains(&command) => Err(format!("command %{command}% is not supported yet")),
     _ => Err(format!("Not supported field in StreamInfo: {command}")),
+  }
+}
+
+/// `CoalesceFormatter::create`: the commands of a JSON configuration's `operators`.
+fn coalesce(config: &str, max_length: Option<usize>) -> Result<Piece, String> {
+  let json: serde_json::Value = serde_json::from_str(config)
+    .map_err(|e| format!("COALESCE: failed to parse JSON configuration: {e}"))?;
+  let Some(operators) = json.get("operators") else {
+    return Err("COALESCE: JSON configuration must contain 'operators' array".to_string());
+  };
+  let Some(operators) = operators.as_array() else {
+    return Err("COALESCE: 'operators' must be an array".to_string());
+  };
+  if operators.is_empty() {
+    return Err("COALESCE: 'operators' array must not be empty".to_string());
+  }
+  let pieces = operators
+    .iter()
+    .enumerate()
+    .map(|(i, entry)| {
+      coalesced_operator(entry)
+        .map_err(|e| format!("COALESCE: failed to parse operator at index {i}: {e}"))
+    })
+    .collect::<Result<_, _>>()?;
+  Ok(Piece::Coalesce {
+    pieces,
+    max_length,
+    accept_empty: crate::runtime::feature(
+      "envoy.reloadable_features.coalesce_formatter_accept_empty_values",
+    ),
+  })
+}
+
+/// `CoalesceFormatter::parseOperatorEntry`: a command's name, or an object with its `command`, and
+/// its `param` and `max_length` if it has them.
+fn coalesced_operator(entry: &serde_json::Value) -> Result<Piece, String> {
+  let (command, param, max_length) = match entry {
+    serde_json::Value::String(command) => (command.as_str(), "", None),
+    serde_json::Value::Object(o) => {
+      let command = o
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("operator object must have 'command' field")?;
+      let param = match o.get("param") {
+        None => "",
+        Some(p) => p.as_str().ok_or("'param' field must be a string")?,
+      };
+      let max_length = match o.get("max_length") {
+        None => None,
+        Some(m) => {
+          let m = m.as_i64().ok_or("'max_length' field must be an integer")?;
+          if m <= 0 {
+            return Err("'max_length' must be a positive integer".to_string());
+          }
+          Some(m as usize)
+        },
+      };
+      (command, param, max_length)
+    },
+    _ => {
+      return Err(
+        "operator entry must be either a string (command name) or an object with 'command' field"
+          .to_string(),
+      )
+    },
+  };
+  match parse_command(command, param, max_length) {
+    Err(e) if e.starts_with("Not supported field in StreamInfo") => {
+      Err(format!("unknown command: '{command}'"))
+    },
+    piece => piece,
   }
 }
 
@@ -1134,49 +1215,81 @@ fn typed_filter_state(
   key: &str,
   serialization: &FilterStateSerialization,
   max_length: Option<usize>,
-) -> Option<Vec<u8>> {
+) -> Option<Value> {
   let mut v = filter_state_value(ctx, key, serialization)?;
   match serialization {
     FilterStateSerialization::Plain => v.truncate(max_length.unwrap_or(usize::MAX)),
-    _ if is_bool_filter_state(ctx, key) => return Some(v),
+    _ if is_bool_filter_state(ctx, key) => {
+      return Some(metadata::value(Kind::BoolValue(v == b"true")))
+    },
     _ => {},
   }
-  let mut out = Vec::new();
-  json::value_json(
-    &metadata::value(Kind::StringValue(String::from_utf8_lossy(&v).into_owned())),
-    &mut out,
-  );
-  Some(out)
+  Some(metadata::value(Kind::StringValue(
+    String::from_utf8_lossy(&v).into_owned(),
+  )))
 }
 
-/// The JSON a typed format gives a piece whose value has a type of its own, or `None` for other
-/// pieces.
-fn typed_value(p: &Piece, ctx: &Context) -> Option<Option<Vec<u8>>> {
-  if let Piece::FilterState {
-    key,
-    serialization,
-    max_length,
-  } = p
-  {
-    return Some(typed_filter_state(ctx, key, serialization, *max_length));
+/// What `formatValue` gives a piece in a typed format.
+enum Typed<'a> {
+  /// A number, as its text.
+  Number(Cow<'a, [u8]>),
+  Str(Cow<'a, [u8]>),
+  Value(Value),
+}
+
+/// `formatValue`: the piece's value with its type, if it has one.
+fn typed<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Typed<'a>> {
+  match p {
+    Piece::FilterState {
+      key,
+      serialization,
+      max_length,
+    } => typed_filter_state(ctx, key, serialization, *max_length).map(Typed::Value),
+    Piece::DynamicMetadata {
+      namespace,
+      path,
+      max_length,
+    } => metadata_value(ctx.info.dynamic_metadata?, namespace, path, *max_length)
+      .map(|v| Typed::Value(v.into_owned())),
+    Piece::Coalesce {
+      pieces,
+      max_length,
+      accept_empty,
+    } => pieces.iter().find_map(|p| {
+      let empty = |s: &[u8]| s.is_empty() && !accept_empty;
+      match typed(p, ctx)? {
+        Typed::Value(Value {
+          kind: None | Some(Kind::NullValue(_)),
+          ..
+        }) => None,
+        Typed::Value(Value {
+          kind: Some(Kind::StringValue(mut s)),
+          ..
+        }) => {
+          if empty(s.as_bytes()) {
+            return None;
+          }
+          if let Some(l) = max_length.filter(|l| *l < s.len()) {
+            s.truncate(s.floor_char_boundary(l));
+          }
+          Some(Typed::Value(metadata::value(Kind::StringValue(s))))
+        },
+        Typed::Str(s) if empty(&s) => None,
+        Typed::Str(s) => Some(Typed::Str(Cow::Owned(truncate(&s, *max_length).to_vec()))),
+        t => Some(t),
+      }
+    }),
+    _ => {
+      let v = value(p, ctx)?;
+      Some(
+        if is_number(p) {
+          Typed::Number(v)
+        } else {
+          Typed::Str(v)
+        },
+      )
+    },
   }
-  let Piece::DynamicMetadata {
-    namespace,
-    path,
-    max_length,
-  } = p
-  else {
-    return None;
-  };
-  let v = ctx
-    .info
-    .dynamic_metadata
-    .and_then(|m| metadata_value(m, namespace, path, *max_length));
-  Some(v.map(|v| {
-    let mut out = Vec::new();
-    json::value_json(&v, &mut out);
-    out
-  }))
 }
 
 fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
@@ -1467,6 +1580,20 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
     Piece::UpstreamProtocol if !info.upstream_ready || info.upstream_tcp => None,
     Piece::UpstreamProtocol if info.upstream_http2 => Some(Cow::Borrowed(b"HTTP/2")),
     Piece::UpstreamProtocol => Some(Cow::Borrowed(b"HTTP/1.1")),
+    Piece::Coalesce {
+      pieces,
+      max_length,
+      accept_empty,
+    } => pieces.iter().find_map(|p| {
+      let v = value(p, ctx)?;
+      if v.is_empty() && !accept_empty {
+        return None;
+      }
+      Some(match v {
+        Cow::Borrowed(v) => Cow::Borrowed(truncate(v, *max_length)),
+        Cow::Owned(v) => Cow::Owned(truncate(&v, *max_length).to_vec()),
+      })
+    }),
     Piece::Nothing => None,
   }
 }
@@ -2636,6 +2763,153 @@ pub(crate) mod tests {
     assert_eq!(
       Format::parse("%UPSTREAM_PROTOCOL(x)%", false).unwrap_err(),
       "UPSTREAM_PROTOCOL does not take any parameters or length"
+    );
+  }
+
+  #[test]
+  fn coalesce_gives_the_first_value() {
+    let run = |format: &str| {
+      with_headers(
+        format,
+        &[(":path", "/p"), ("x-request-id", "rid"), ("x-empty", "")],
+        None,
+        None,
+        StreamInfo {
+          cluster: None,
+          ..info()
+        },
+      )
+    };
+    assert_eq!(
+      run(r#"%COALESCE({"operators":["UPSTREAM_CLUSTER","ROUTE_NAME"]})%"#),
+      "r1"
+    );
+    assert_eq!(
+      run(
+        r#"%COALESCE({"operators":[{"command":"REQ","param":"x-missing"},{"command":"REQ","param":"x-request-id","max_length":2}]})%"#
+      ),
+      "ri"
+    );
+    assert_eq!(
+      run(r#"%COALESCE({"operators":[{"command":"REQ","param":"x-gone?x-request-id"}]}):1%"#),
+      "r"
+    );
+    assert_eq!(
+      run(r#"[%COALESCE({"operators":[{"command":"REQ","param":"x-empty"},"ROUTE_NAME"]})%]"#),
+      "[]",
+      "an empty value counts"
+    );
+    assert_eq!(
+      run(
+        r#"%COALESCE({"operators":[{"command":"REQ","param":"x-missing"},"UPSTREAM_CLUSTER"]})%"#
+      ),
+      "-"
+    );
+    assert_eq!(
+      run(
+        r#"%COALESCE({"operators":[{"command":"COALESCE","param":"{\"operators\":[\"UPSTREAM_CLUSTER\"]}"},"RESPONSE_CODE"]})%"#
+      ),
+      "503"
+    );
+  }
+
+  #[test]
+  fn coalesce_can_leave_out_empty_values() {
+    let Ok(Piece::Coalesce { pieces, .. }) = parse_command(
+      "COALESCE",
+      r#"{"operators":[{"command":"REQ","param":"x-empty"},"ROUTE_NAME"]}"#,
+      None,
+    ) else {
+      panic!("no coalesce");
+    };
+    let format = Format {
+      pieces: vec![Piece::Coalesce {
+        pieces,
+        max_length: None,
+        accept_empty: false,
+      }],
+      omit_empty_values: false,
+    };
+    let req = headers(&[("x-empty", "")]);
+    let ctx = Context {
+      request_headers: Some(&req),
+      info: info(),
+      ..Context::default()
+    };
+    assert_eq!(format.format(&ctx), b"r1");
+  }
+
+  #[test]
+  fn coalesce_configurations_are_checked() {
+    let err = |config: &str| Format::parse(&format!("%COALESCE({config})%"), false).unwrap_err();
+    assert_eq!(
+      Format::parse("%COALESCE%", false).unwrap_err(),
+      "COALESCE requires parameters"
+    );
+    assert!(err("{").starts_with("COALESCE: failed to parse JSON configuration: "));
+    assert_eq!(
+      err("{}"),
+      "COALESCE: JSON configuration must contain 'operators' array"
+    );
+    assert_eq!(
+      err("[1]"),
+      "COALESCE: JSON configuration must contain 'operators' array"
+    );
+    assert_eq!(
+      err(r#"{"operators":1}"#),
+      "COALESCE: 'operators' must be an array"
+    );
+    assert_eq!(
+      err(r#"{"operators":[]}"#),
+      "COALESCE: 'operators' array must not be empty"
+    );
+    let at = |i: usize, e: &str| format!("COALESCE: failed to parse operator at index {i}: {e}");
+    assert_eq!(
+      err(r#"{"operators":["ROUTE_NAME",1]}"#),
+      at(
+        1,
+        "operator entry must be either a string (command name) or an object with 'command' field"
+      )
+    );
+    assert_eq!(
+      err(r#"{"operators":[{"param":"x"}]}"#),
+      at(0, "operator object must have 'command' field")
+    );
+    assert_eq!(
+      err(r#"{"operators":[{"command":1}]}"#),
+      at(0, "operator object must have 'command' field")
+    );
+    assert_eq!(
+      err(r#"{"operators":[{"command":"REQ","param":1}]}"#),
+      at(0, "'param' field must be a string")
+    );
+    assert_eq!(
+      err(r#"{"operators":[{"command":"REQ","param":"a","max_length":"2"}]}"#),
+      at(0, "'max_length' field must be an integer")
+    );
+    assert_eq!(
+      err(r#"{"operators":[{"command":"REQ","param":"a","max_length":1.5}]}"#),
+      at(0, "'max_length' field must be an integer")
+    );
+    assert_eq!(
+      err(r#"{"operators":[{"command":"REQ","param":"a","max_length":0}]}"#),
+      at(0, "'max_length' must be a positive integer")
+    );
+    assert_eq!(
+      err(r#"{"operators":["NOPE"]}"#),
+      at(0, "unknown command: 'NOPE'")
+    );
+    assert_eq!(
+      err(r#"{"operators":["REQ"]}"#),
+      at(0, "REQ requires parameters")
+    );
+    assert_eq!(
+      err(r#"{"operators":[{"command":"PROTOCOL","max_length":2}]}"#),
+      at(0, "PROTOCOL does not take any parameters or length")
+    );
+    assert_eq!(
+      err(r#"{"operators":["ROUNDTRIP_DURATION"]}"#),
+      at(0, "command %ROUNDTRIP_DURATION% is not supported yet")
     );
   }
 }

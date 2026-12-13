@@ -1,7 +1,7 @@
 //! Envoy's `JsonFormatterImpl` and `OmitEmptyJsonFormatterImpl`: a `json_format` struct whose
 //! string values may be format strings.
 
-use super::{is_number, parse, typed_value, value, Context, Piece};
+use super::{parse, typed, value, Context, Piece, Typed};
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{Struct, Value};
 
@@ -77,18 +77,12 @@ fn emit(node: &Node, ctx: &Context, omit: bool, out: &mut Vec<u8>) -> bool {
     Node::Null if omit => return false,
     Node::Null => out.extend_from_slice(b"null"),
     Node::Constant(c) => out.extend_from_slice(c),
-    Node::Template(pieces) if pieces.len() == 1 && typed_value(&pieces[0], ctx).is_some() => {
-      match typed_value(&pieces[0], ctx).flatten() {
-        None if omit => return false,
-        None => out.extend_from_slice(b"null"),
-        Some(v) => out.extend_from_slice(&v),
-      }
-    },
-    Node::Template(pieces) if pieces.len() == 1 => match value(&pieces[0], ctx) {
+    Node::Template(pieces) if pieces.len() == 1 => match typed(&pieces[0], ctx) {
       None if omit => return false,
       None => out.extend_from_slice(b"null"),
-      Some(v) if is_number(&pieces[0]) => out.extend_from_slice(&v),
-      Some(v) => quote(&v, out),
+      Some(Typed::Number(v)) => out.extend_from_slice(&v),
+      Some(Typed::Str(v)) => quote(&v, out),
+      Some(Typed::Value(v)) => value_json(&v, out),
     },
     Node::Template(pieces) => {
       out.push(b'"');
@@ -424,6 +418,57 @@ mod tests {
       concat!(
         r#"{"camel":"Unavailable","duration":2,"none":null,"number":14,"number2":14,"#,
         r#""protocol":"HTTP/1.1","query":"a=A","snake":"UNAVAILABLE"}"#,
+        "\n"
+      )
+    );
+  }
+
+  #[test]
+  fn coalesce_keeps_the_type_of_the_value_it_gives() {
+    let m = crate::format::tests::sample_metadata();
+    let mut req = HeaderMap::new();
+    req.add(b"x-id", b"abcdef");
+    let ctx = Context {
+      request_headers: Some(&req),
+      info: StreamInfo {
+        response_code: Some(503),
+        dynamic_metadata: Some(&m),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let f = obj(&[
+      (
+        "code",
+        s(r#"%COALESCE({"operators":["UPSTREAM_CLUSTER","RESPONSE_CODE"]})%"#),
+      ),
+      (
+        "id",
+        s(r#"%COALESCE({"operators":[{"command":"REQ","param":"x-id"}]}):3%"#),
+      ),
+      (
+        "meta",
+        s(
+          r#"%COALESCE({"operators":[{"command":"DYNAMIC_METADATA","param":"ns:null"},{"command":"DYNAMIC_METADATA","param":"ns:s"}]}):4%"#,
+        ),
+      ),
+      (
+        "number",
+        s(r#"%COALESCE({"operators":[{"command":"DYNAMIC_METADATA","param":"ns:n"}]}):1%"#),
+      ),
+      (
+        "none",
+        s(r#"%COALESCE({"operators":[{"command":"REQ","param":"x-gone"}]})%"#),
+      ),
+      (
+        "text",
+        s(r#"c=%COALESCE({"operators":["RESPONSE_CODE"]})%"#),
+      ),
+    ]);
+    assert_eq!(
+      String::from_utf8(JsonFormat::new(&f, false).unwrap().format(&ctx)).unwrap(),
+      concat!(
+        r#"{"code":503,"id":"abc","meta":"hell","none":null,"number":2,"text":"c=503"}"#,
         "\n"
       )
     );

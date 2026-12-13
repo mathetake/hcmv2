@@ -2061,7 +2061,7 @@ const ROUTE_CONFIG: &str = r#"route_config:
 /// by `indent` spaces. Only the stat prefix and the recorder module and trace file differ. The
 /// recorder named `second` is disabled unless a route enables it.
 /// The access log both HCMs write, with what can be compared of each stream.
-const ACCESS_LOG_FORMAT: &str =
+const ACCESS_LOG_FORMAT: &str = concat!(
   "%RESPONSE_CODE% %RESPONSE_FLAGS% %RESPONSE_FLAGS_LONG% %BYTES_RECEIVED% %BYTES_SENT% \
    \"%REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH)% %PROTOCOL%\" \"%RESPONSE_CODE_DETAILS%\" \
    \"%UPSTREAM_TRANSPORT_FAILURE_REASON%\" \"%CONNECTION_TERMINATION_DETAILS%\" %ROUTE_NAME% \
@@ -2079,7 +2079,10 @@ const ACCESS_LOG_FORMAT: &str =
    %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% \
    up=%UPSTREAM_PROTOCOL% cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% \
    cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% \
-   cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)%\n";
+   cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)% ",
+  r#"co=%COALESCE({"operators":[{"command":"REQ","param":"x-missing"},{"command":"RESP","param":"content-type","max_length":4},"RESPONSE_CODE"]}):3%"#,
+  "\n"
+);
 
 /// The router's upstream log, of each try.
 const UPSTREAM_LOG_FORMAT: &str =
@@ -2192,6 +2195,7 @@ access_log:
         fs_typed: "%FILTER_STATE(recorder.fs):2%"
         flag: "%FILTER_STATE(envoy.bool)%"
         grpc: "%GRPC_STATUS_NUMBER%"
+        co: '%COALESCE({{"operators":[{{"command":"DYNAMIC_METADATA","param":"recorder:tag"}},"UPSTREAM_CLUSTER","RESPONSE_CODE"]}})%'
         up: "%UPSTREAM_PROTOCOL%"
 {route_config}
 http_filters:

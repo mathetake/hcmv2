@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 /// The reloadable features HCM v2 reads, with their defaults.
 pub const FEATURES: &[(&str, bool)] = &[
   (
+    "envoy.reloadable_features.coalesce_formatter_accept_empty_values",
+    true,
+  ),
+  (
     "envoy.reloadable_features.enable_new_query_param_present_match_behavior",
     true,
   ),
