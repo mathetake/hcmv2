@@ -9039,6 +9039,30 @@ mod tests {
   }
 
   #[test]
+  fn a_body_over_the_buffer_limit_in_the_packet_of_its_end_closes_the_connection() {
+    let (mut c, log) = connection(Behavior::Buffer);
+    c.set_buffer_limit(3);
+    let a = c.on_downstream_data(
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\nabcde",
+      false,
+    );
+    assert_eq!(
+      text(&a),
+      vec![
+        "DOWN:HTTP/1.1 413 Payload Too Large\r\ncontent-length: 17\r\ncontent-type: \
+         text/plain\r\ndate: DATE\r\nserver: envoy\r\nconnection: close\r\n\r\nPayload Too Large",
+        "CLOSE_DELAYED"
+      ]
+    );
+    let log = log.lock().unwrap();
+    assert_eq!(
+      log.iter().filter(|l| l.starts_with("req_headers")).count(),
+      1,
+      "{log:?}"
+    );
+  }
+
+  #[test]
   fn a_buffered_request_body_at_the_buffer_limit_goes_upstream() {
     let (mut c, _) = connection(Behavior::Buffer);
     c.set_buffer_limit(4);
@@ -9095,16 +9119,17 @@ mod tests {
       text(&a),
       vec![
         "DOWN:HTTP/1.1 507 Insufficient Storage\r\nx-envoy-attempt-count: 1\r\ncontent-length: \
-         53\r\ncontent-type: text/plain\r\ndate: DATE\r\nserver: envoy\r\n\r\nexceeded request \
-         buffer limit while retrying upstream"
-      ]
+         53\r\ncontent-type: text/plain\r\ndate: DATE\r\nserver: envoy\r\nconnection: \
+         close\r\n\r\nexceeded request buffer limit while retrying upstream",
+        "CLOSE_DELAYED"
+      ],
+      "the end of the body had not reached the connection manager"
     );
     assert!(log
       .lock()
       .unwrap()
       .contains(&"local_reply(507)".to_string()));
     assert_eq!(c.on_timer(1), []);
-    assert_eq!(send(&mut c, GET, 2).len(), 1, "the connection stays open");
   }
 
   #[test]
@@ -9800,7 +9825,11 @@ mod tests {
     c.on_downstream_data(PARTIAL_POST, false);
     c.on_upstream_pending(1);
     let a = c.on_downstream_data(b"cd", false);
-    assert_eq!(timers(&a), [Action::CancelTimer(1), set(2, 15000)]);
+    assert_eq!(
+      timers(&a),
+      [set(2, 15000), Action::CancelTimer(1)],
+      "the request is decoded before its timer stops, as for headers"
+    );
     let (mut c, _) = timed(t, route_to("backend"));
     let a = c.on_downstream_data(GET, false);
     assert_eq!(

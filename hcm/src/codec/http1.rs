@@ -363,8 +363,13 @@ impl Http1Server {
   }
 
   /// Whether the request of the active stream has been fully decoded.
+  /// The whole request reached the connection manager: its body is decoded and given out.
   pub fn request_complete(&self) -> bool {
     !matches!(self.state, ServerState::Body(..))
+      && !self
+        .pending
+        .iter()
+        .any(|e| matches!(e, ServerEvent::Data { .. } | ServerEvent::Trailers { .. }))
   }
 
   /// Whether the codec is between requests with no buffered bytes.
