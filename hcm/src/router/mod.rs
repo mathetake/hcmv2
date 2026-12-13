@@ -2102,6 +2102,13 @@ impl Route {
           format,
         }))
       },
+      // Envoy makes a route entry of the default route action, whose cluster is empty.
+      Some(Action::NonForwardingAction(_) | Action::FilterAction(_)) => {
+        let ra = crate::with(|a: &mut RouteAction| {
+          a.cluster_specifier = Some(ClusterSpecifier::Cluster(String::new()))
+        });
+        RouteActionKind::Forward(Box::new(Forward::new(&ra, &path, new_config, plugins)?))
+      },
       Some(_) => return Err("this route action is not supported yet".to_string()),
       None => return Err("route has no action".to_string()),
     };

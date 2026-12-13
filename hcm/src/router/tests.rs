@@ -2021,6 +2021,37 @@ fn header_mutation_levels() {
 }
 
 #[test]
+fn a_route_that_does_not_forward_has_no_cluster() {
+  use crate::downstream::scoped;
+  use crate::downstream::tests::FakeConnection;
+  use envoy_types::pb::envoy::config::route::v3::{FilterAction, NonForwardingAction};
+  for action in [
+    Action::NonForwardingAction(NonForwardingAction::default()),
+    Action::FilterAction(FilterAction::default()),
+  ] {
+    let mut r = route(prefix("/"), action);
+    r.request_headers_to_add = vec![add("x-added", "1")];
+    let t = one_route(r);
+    let mut h = req("a", "/");
+    let mut connection = FakeConnection {
+      missing_clusters: vec![String::new()],
+      ..FakeConnection::default()
+    };
+    scoped(&mut connection, || {
+      assert_eq!(
+        decide(&t, &mut h),
+        Decision::Reply {
+          status: 503,
+          body: Vec::new(),
+          headers: Vec::new(),
+          details: "cluster_not_found",
+        }
+      );
+    });
+  }
+}
+
+#[test]
 fn a_missing_cluster_is_replied_to_before_the_route_changes_the_request() {
   use crate::downstream::scoped;
   use crate::downstream::tests::FakeConnection;

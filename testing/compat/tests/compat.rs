@@ -223,6 +223,7 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     ("exact_path_ignores_query", vec![req("/exact?x=1", host)]),
     ("exact_path_mismatch", vec![req("/exact/more", host)]),
     ("direct_response", vec![req("/direct", host)]),
+    ("non_forwarding_route", vec![req("/non-forwarding", host)]),
     (
       "direct_response_head",
       vec![Step::new(
