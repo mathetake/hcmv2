@@ -14684,6 +14684,37 @@ mod tests {
     }
 
     #[test]
+    fn the_abort_dispatch_point_replies_500_after_a_100_continue() {
+      let (settings, sink) = logged_settings(Overload {
+        abort_dispatch: Some(shedding_from(1)),
+        ..Overload::default()
+      });
+      let (mut c, ..) = connection_with_clock(Behavior::Pass, route_to("backend"), settings);
+      let mut d = FakeConnection::default();
+      let (mut first, mut second) = (Vec::new(), Vec::new());
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        first = c.on_downstream_data(
+          b"POST / HTTP/1.1\r\nhost: h\r\nexpect: 100-continue\r\ncontent-length: 4\r\n\r\n",
+          false,
+        );
+        second = c.on_downstream_data(b"abcd", false);
+      });
+      assert!(
+        text(&first).concat().contains("HTTP/1.1 100 Continue\r\n"),
+        "{:?}",
+        text(&first)
+      );
+      let t = text(&second).concat();
+      assert!(
+        t.starts_with("DOWN:HTTP/1.1 500 Internal Server Error\r\n"),
+        "a 1xx does not start the response: {t}"
+      );
+      assert_eq!(stats.get("downstream_rq_overload_close"), Some(&1));
+      assert_eq!(super::access_logs::lines(&sink), ["500 DPE overload"]);
+    }
+
+    #[test]
     fn the_abort_dispatch_point_is_checked_only_with_bytes() {
       let point = shedding(true);
       let (mut c, _) = with_overload(Overload {
