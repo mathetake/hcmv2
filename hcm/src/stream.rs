@@ -768,6 +768,25 @@ impl StreamState {
     table.filter_config(self.route()?, &name).cloned()
   }
 
+  /// The route configurations of the filter at `filter_index` from every level of the current
+  /// route, least specific first.
+  pub fn route_configs(&mut self, filter_index: usize) -> Vec<RouteConfig> {
+    let (Some(name), Some(table)) = (
+      self.filter_names.get(filter_index).cloned(),
+      self.route.table.clone(),
+    ) else {
+      return Vec::new();
+    };
+    match self.route() {
+      Some(s) => table
+        .filter_configs(s, &name)
+        .into_iter()
+        .cloned()
+        .collect(),
+      None => Vec::new(),
+    }
+  }
+
   /// The stream's route, picked again if the cache was cleared.
   pub fn route(&mut self) -> Option<&Selected> {
     if self.route.cleared {

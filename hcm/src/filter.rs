@@ -150,6 +150,12 @@ pub trait FilterCallbacks {
   fn route_config(&mut self) -> Option<RouteConfig> {
     None
   }
+  /// This filter's configurations for the stream's route from every level that sets one by the
+  /// filter's name, least specific first: the route configuration, virtual host, route and
+  /// weighted cluster.
+  fn route_configs(&mut self) -> Vec<RouteConfig> {
+    Vec::new()
+  }
   /// Makes the request's first try go to `host`, an IP address with an optional port, before the
   /// load balancer picks one; with `strict`, to no other host. Returns false if `host` is not an
   /// IP address.

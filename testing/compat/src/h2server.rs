@@ -3,7 +3,7 @@
 //! It logs each request as `METHOD PATH HTTP/2`, then `:authority` and `:scheme`, the headers, a
 //! blank line, the body and any trailers as `trailer k: v` lines, and answers by path:
 //! `/reset` resets the stream at once and `/refuse` refuses it, unless the request is a retry;
-//! a `/retry` prefix is ignored;
+//! a `/retry` prefix and the query are ignored;
 //! `/reset-after-headers` resets it after the response headers and `/close` closes the connection
 //! after them; `/trailers` sends `ok` and trailers, `/echo` the request body, `/103` early hints
 //! first, `/big` 200000 bytes, `/stream-id` the ID of its stream and `/204` a 204; anything else
@@ -98,7 +98,8 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             raw.extend_from_slice(b"\r\n");
           }
           raw.extend_from_slice(b"\r\n");
-          let path = path.strip_prefix("/retry").unwrap_or(&path).to_string();
+          let path = path.split(['?']).next().unwrap_or_default();
+          let path = path.strip_prefix("/retry").unwrap_or(path).to_string();
           let retry = parts
             .headers
             .get("x-envoy-attempt-count")

@@ -970,6 +970,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     self.state.route_config(self.index)
   }
 
+  fn route_configs(&mut self) -> Vec<RouteConfig> {
+    self.state.route_configs(self.index)
+  }
+
   fn set_upstream_override_host(&mut self, host: &str, strict: bool) -> bool {
     self.state.set_upstream_override_host(host, strict)
   }

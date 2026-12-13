@@ -1016,6 +1016,19 @@ impl RouteTable {
       .find_map(|c| c.get(name))
   }
 
+  /// `perFilterConfigs`: the filter's configurations from every level that has one, least
+  /// specific first.
+  pub fn filter_configs(&self, s: &Selected, name: &str) -> Vec<&RouteConfig> {
+    let mut configs: Vec<_> = self
+      .filter_config_levels(s)
+      .into_iter()
+      .flatten()
+      .filter_map(|c| c.get(name))
+      .collect();
+    configs.reverse();
+    configs
+  }
+
   /// `filterDisabled`: whether the most specific level that names the filter disables it.
   pub fn filter_disabled(&self, s: &Selected, name: &str) -> Option<bool> {
     self

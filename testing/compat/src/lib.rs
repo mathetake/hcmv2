@@ -1380,6 +1380,59 @@ const ROUTE_CONFIG: &str = r#"route_config:
           disabled: true
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: mutations
+    domains: ["mutations.example.com"]
+    typed_per_filter_config:
+      header_mutation:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute
+        mutations:
+          response_mutations:
+          - append: {header: {key: x-level, value: vhost}, append_action: OVERWRITE_IF_EXISTS_OR_ADD}
+          - append: {header: {key: x-l, value: vhost}}
+      hm_specific:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute
+        mutations:
+          response_mutations:
+          - append: {header: {key: x-specific, value: vhost}, append_action: OVERWRITE_IF_EXISTS_OR_ADD}
+    routes:
+    - match: {prefix: "/hm/route"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        header_mutation:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute
+          mutations:
+            request_mutations:
+            - append: {header: {key: x-route-saw, value: "%REQ(x-filter)%|%REQ(:path)%"}}
+            query_parameter_mutations:
+            - append: {record: {key: route, value: "r"}, action: OVERWRITE_IF_EXISTS_OR_ADD}
+            response_mutations:
+            - append: {header: {key: x-level, value: route}, append_action: OVERWRITE_IF_EXISTS_OR_ADD}
+            - append: {header: {key: x-l, value: route}}
+        hm_specific:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute
+          mutations:
+            response_mutations:
+            - append: {header: {key: x-specific, value: route}, append_action: OVERWRITE_IF_EXISTS_OR_ADD}
+    - match: {prefix: "/hm/weighted"}
+      route:
+        weighted_clusters:
+          clusters:
+          - name: backend
+            weight: 1
+            typed_per_filter_config:
+              header_mutation:
+                "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute
+                mutations:
+                  response_mutations:
+                  - append: {header: {key: x-l, value: cluster}}
+    - match: {prefix: "/hm/h2/"}
+      route: {cluster: h2, prefix_rewrite: "/"}
+    - match: {prefix: "/hm/missing"}
+      route: {cluster: missing}
+    - match: {prefix: "/hm/direct"}
+      direct_response: {status: 200, body: {inline_string: "direct"}}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: mirrors
     domains: ["mirrors.example.com", "mirrors.example.com:8080"]
     request_mirror_policies: [{cluster: backend}]
@@ -2254,6 +2307,36 @@ http_filters:
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer
     max_request_bytes: 8
+- name: header_mutation
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+    mutations:
+      request_mutations:
+      - append: {{header: {{key: x-filter, value: "%REQ(:path)%"}}}}
+      - remove: x-gone
+      - remove_on_match: {{key_matcher: {{prefix: x-strip-}}}}
+      - append: {{header: {{key: x-once, value: filter}}, append_action: ADD_IF_ABSENT}}
+      query_parameter_mutations:
+      - append: {{record: {{key: added, value: "%REQ(x-q)%"}}, action: ADD_IF_ABSENT}}
+      - append: {{record: {{key: dup, value: "2"}}}}
+      - append: {{record: {{key: over, value: "o"}}, action: OVERWRITE_IF_EXISTS}}
+      - remove: drop
+      response_mutations:
+      - append: {{header: {{key: x-resp, value: "%REQ(x-filter)% %RESP(:status)% %RESPONSE_CODE%"}}}}
+      - append: {{header: {{key: x-level, value: filter}}, append_action: OVERWRITE_IF_EXISTS_OR_ADD}}
+      - append: {{header: {{key: x-l, value: filter}}}}
+      - remove: x-upstream-gone
+      response_trailers_mutations:
+      - append: {{header: {{key: x-trailer, value: "%RESP(:status)% %TRAILER(x-t)%"}}}}
+      request_trailers_mutations:
+      - append: {{header: {{key: x-rt, value: "%REQ(x-q)%"}}}}
+      - remove: x-t-gone
+- name: hm_specific
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+    most_specific_header_mutations_wins: true
 - name: envoy.filters.http.router
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

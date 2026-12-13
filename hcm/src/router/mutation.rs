@@ -3,6 +3,7 @@
 use super::matcher::StringMatcher;
 use crate::format::{Context, Format, StreamInfo};
 use crate::headers::HeaderMap;
+use crate::stream::HeaderKind;
 use envoy_types::pb::envoy::config::common::mutation_rules::v3::header_mutation::Action;
 use envoy_types::pb::envoy::config::common::mutation_rules::v3::HeaderMutation;
 use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
@@ -133,14 +134,61 @@ impl HeaderMutationRules {
   }
 
   pub fn apply(&self, headers: &mut HeaderMap, info: &StreamInfo) {
+    let base = Context {
+      info: *info,
+      ..Context::default()
+    };
+    self.evaluate(headers, HeaderKind::RequestHeaders, &base);
+  }
+
+  /// `HeaderMutations::evaluateHeaders` on the stream's map of `kind`. Each value is formatted
+  /// against `base` with the map as it is then, except request trailers, which formats do not see.
+  pub fn evaluate(&self, headers: &mut HeaderMap, kind: HeaderKind, base: &Context) {
     for rule in &self.0 {
       match rule {
         Rule::Remove(name) => {
           headers.remove(name);
         },
-        Rule::Append(add) => add.apply_to_request(headers, info),
+        Rule::Append(add) => {
+          for h in &add.add {
+            h.evaluate(headers, kind, base);
+          }
+        },
         Rule::RemoveOnMatch(m) => headers.remove_if(|k| m.matches(k)),
       }
+    }
+  }
+}
+
+impl HeaderToAdd {
+  /// `AppendMutation::evaluateHeaders`.
+  fn evaluate(&self, headers: &mut HeaderMap, kind: HeaderKind, base: &Context) {
+    let present = headers.contains(&self.key);
+    if (self.action == AppendAction::AddIfAbsent && present)
+      || (self.action == AppendAction::OverwriteIfExists && !present)
+    {
+      return;
+    }
+    let current = headers.clone();
+    let mut ctx = *base;
+    match kind {
+      HeaderKind::RequestHeaders => ctx.request_headers = Some(&current),
+      HeaderKind::ResponseHeaders => ctx.response_headers = Some(&current),
+      HeaderKind::ResponseTrailers => ctx.response_trailers = Some(&current),
+      HeaderKind::RequestTrailers => {},
+    }
+    let value = self.value.format(&ctx);
+    if value.is_empty() && !self.keep_empty_value {
+      return;
+    }
+    match (self.action, kind) {
+      (AppendAction::OverwriteIfExists | AppendAction::OverwriteIfExistsOrAdd, _) => {
+        headers.set(&self.key, &value)
+      },
+      (_, HeaderKind::RequestHeaders) => headers.add_request_header(&self.key, &value),
+      (_, HeaderKind::ResponseHeaders) => headers.add_response_header(&self.key, &value),
+      (_, HeaderKind::ResponseTrailers) => headers.add_response_trailer(&self.key, &value),
+      (_, HeaderKind::RequestTrailers) => headers.add(&self.key, &value),
     }
   }
 }

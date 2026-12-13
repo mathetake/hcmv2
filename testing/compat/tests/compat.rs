@@ -2039,6 +2039,61 @@ fn buffer_cases() -> Vec<Case> {
   ]
 }
 
+fn header_mutation_cases() -> Vec<Case> {
+  let host = "Host: mutations.example.com\r\n";
+  let h2 = |r: H2Request| {
+    vec![Step::h2(vec![H2Request {
+      authority: "mutations.example.com".to_string(),
+      ..r
+    }])]
+  };
+  vec![
+    (
+      "header_mutation_request_and_query",
+      vec![req(
+        "/hm/route?drop=1&b=%41&over=1&dup=1&a&route=x",
+        &format!(
+          "{host}x-gone: 1\r\nx-strip-a: 1\r\nx-strip-b: 2\r\nx-once: client\r\nx-q: v/w&x\r\n"
+        ),
+      )],
+    ),
+    (
+      "header_mutation_levels",
+      vec![
+        req("/other", host),
+        req("/hm/route", host),
+        req("/hm/weighted", host),
+      ],
+    ),
+    (
+      "header_mutation_http1_request_trailers",
+      vec![Step::new(
+        format!(
+          "POST /hm/route HTTP/1.1\r\n{host}x-q: 1\r\ntransfer-encoding: \
+           chunked\r\n\r\n3\r\nhel\r\n0\r\nx-t-gone: 1\r\nx-t: 2\r\n\r\n"
+        )
+        .as_bytes(),
+      )],
+    ),
+    (
+      "header_mutation_trailers",
+      h2(H2Request {
+        method: "POST".to_string(),
+        body: b"hi".to_vec(),
+        trailers: vec![
+          ("x-t-gone".to_string(), "1".to_string()),
+          ("x-t".to_string(), "2".to_string()),
+        ],
+        ..H2Request::get("/hm/h2/trailers").header("x-q", "q")
+      }),
+    ),
+    (
+      "header_mutation_local_replies",
+      vec![req("/hm/missing", host), req("/hm/direct", host)],
+    ),
+  ]
+}
+
 fn callout_cases() -> Vec<Case> {
   let callout = |spec: &str| req("/", &format!("Host: example.com\r\nx-callout: {spec}\r\n"));
   vec![
@@ -2980,6 +3035,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(async_cases());
   cases.extend(callout_cases());
   cases.extend(buffer_cases());
+  cases.extend(header_mutation_cases());
   cases.extend(stream_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());

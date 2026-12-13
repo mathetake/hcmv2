@@ -1509,7 +1509,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
         TlsField::Version => c.tls_version.clone(),
         TlsField::PeerFingerprint256 => c.peer_digest.clone(),
         TlsField::PeerCert => url_encode(&c.peer_certificate),
-        TlsField::PeerCertChain => c.peer_chain.iter().map(|p| url_encode(p)).collect(),
+        TlsField::PeerCertChain => c.peer_chain.iter().map(url_encode).collect(),
       };
       (!value.is_empty()).then(|| Cow::Owned(value.into_bytes()))
     },
@@ -1711,7 +1711,7 @@ fn url_decode_query_parameter(s: &[u8]) -> Vec<u8> {
 }
 
 /// `Http::Utility::PercentEncoding::decode`.
-fn percent_decode(s: &[u8]) -> Vec<u8> {
+pub(crate) fn percent_decode(s: &[u8]) -> Vec<u8> {
   let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
   let mut out = Vec::with_capacity(s.len());
   let mut i = 0;

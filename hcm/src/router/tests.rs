@@ -3567,6 +3567,27 @@ mod per_filter_configs {
   }
 
   #[test]
+  fn every_level_with_a_config_is_given_least_specific_first() {
+    let t = levels();
+    let all = |path: &str, random: u64, name: &str| {
+      t.filter_configs(&t.route(&req("x", path), random).unwrap(), name)
+        .into_iter()
+        .map(|c| c.downcast_ref::<String>().unwrap().clone())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+      all("/weighted", 0, "f"),
+      ["rc", "vhost", "weighted-route", "cluster"]
+    );
+    assert_eq!(all("/weighted", 1, "f"), ["rc", "vhost", "weighted-route"]);
+    assert_eq!(all("/direct", 0, "f"), ["rc", "vhost"]);
+    assert_eq!(all("/route", 0, "g"), ["rc-g"]);
+    assert!(all("/other", 0, "unset").is_empty());
+    let s = t.route(&req("secure.example.com", "/"), 0).unwrap();
+    assert!(t.filter_configs(&s, "f").is_empty());
+  }
+
+  #[test]
   fn the_most_specific_level_naming_a_filter_enables_or_disables_it() {
     let t = levels();
     let at = |path: &str| t.route(&req("x", path), 0).unwrap();

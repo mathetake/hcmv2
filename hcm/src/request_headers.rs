@@ -588,7 +588,7 @@ fn xfcc_text(c: &Certificates, details: ClientCertDetails) -> String {
     parts.push(format!("Cert=\"{}\"", url_encode(&c.peer_certificate)));
   }
   if details.chain && !c.peer_chain.is_empty() {
-    let chain: String = c.peer_chain.iter().map(|p| url_encode(p)).collect();
+    let chain: String = c.peer_chain.iter().map(url_encode).collect();
     parts.push(format!("Chain=\"{chain}\""));
   }
   if details.subject {
@@ -671,9 +671,10 @@ fn xfcc_json(c: &Certificates, details: ClientCertDetails, out: &mut Vec<u8>) {
 }
 
 /// `PercentEncoding::urlEncode`: every byte but alphanumerics and `*-._` is percent-encoded.
-pub(crate) fn url_encode(s: &str) -> String {
+pub(crate) fn url_encode(s: impl AsRef<[u8]>) -> String {
+  let s = s.as_ref();
   let mut out = String::with_capacity(s.len());
-  for &b in s.as_bytes() {
+  for &b in s {
     if b.is_ascii_alphanumeric() || b"*-._".contains(&b) {
       out.push(b as char);
     } else {

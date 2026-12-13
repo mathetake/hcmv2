@@ -19,6 +19,8 @@ pub struct FakeCallbacks {
   /// The body chunk the running body hook got.
   pub received: Option<Vec<u8>>,
   pub route: Option<RouteConfig>,
+  /// Every level's route configuration, least specific first.
+  pub routes: Vec<RouteConfig>,
   pub buffer_limit: Option<u64>,
   pub replies: Vec<LocalReply>,
   pub continued: usize,
@@ -89,5 +91,9 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn route_config(&mut self) -> Option<RouteConfig> {
     self.route.clone()
+  }
+
+  fn route_configs(&mut self) -> Vec<RouteConfig> {
+    self.routes.clone()
   }
 }
