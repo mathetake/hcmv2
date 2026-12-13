@@ -747,6 +747,16 @@ impl ConnectionManager {
   pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
     if !self.picked && !data.is_empty() {
       self.picked = true;
+      if crate::overload::sheds(&self.shared.settings.overload.codec_creation) {
+        self
+          .shared
+          .settings
+          .stats
+          .inc(Stat::DownstreamRqOverloadClose);
+        if let Protocol::Http1(c) = &mut self.protocol {
+          return c.close_for_overload(data);
+        }
+      }
       let http2 = match self.shared.settings.codec_type {
         CodecType::Http2 => true,
         CodecType::Http1 => false,

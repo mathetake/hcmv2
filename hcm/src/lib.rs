@@ -36,6 +36,7 @@ pub mod local_reply;
 pub mod metadata;
 pub mod metrics;
 pub mod multiplex;
+pub mod overload;
 pub mod path;
 pub mod proxy_protocol;
 pub mod proxy_status;
@@ -203,6 +204,7 @@ impl HcmConfig {
             &config.early_header_mutations,
           )?,
           stats: stats::Stats::define(&config.stat_prefix),
+          overload: overload::Overload::new(config.append_local_overload),
         },
         routes: match &config.scoped_routes {
           Some(scoped) => router::Routes::scoped(
@@ -1128,6 +1130,10 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
 
   fn should_drain_close(&mut self, ramp_factor: f64) -> bool {
     self.0.should_drain_close(ramp_factor)
+  }
+
+  fn overload_action_state(&mut self, name: &str) -> f64 {
+    self.0.get_overload_action_state(name)
   }
 
   fn add_upstream_socket_option(

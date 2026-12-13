@@ -144,6 +144,7 @@ pub struct Settings {
   pub early_header_mutations: router::mutation::HeaderMutationRules,
   pub access_log_flush: AccessLogFlush,
   pub stats: Stats,
+  pub overload: crate::overload::Overload,
 }
 
 impl Default for Settings {
@@ -170,6 +171,7 @@ impl Default for Settings {
       early_header_mutations: Default::default(),
       access_log_flush: AccessLogFlush::default(),
       stats: Stats::default(),
+      overload: Default::default(),
     }
   }
 }
@@ -884,7 +886,21 @@ impl Connection {
     } else {
       self.draining || self.last_stream
     };
-    if !draining && crate::downstream::should_drain_close(DRAIN_CLOSE_RAMP_FACTOR) {
+    if draining {
+      return;
+    }
+    let overload = crate::overload::bernoulli(
+      crate::downstream::overload_action_state(crate::overload::DISABLE_HTTP_KEEPALIVE),
+      || self.shared.env.random(),
+    );
+    if overload {
+      self
+        .shared
+        .settings
+        .stats
+        .inc(Stat::DownstreamCxOverloadDisableKeepalive);
+    }
+    if overload || crate::downstream::should_drain_close(DRAIN_CLOSE_RAMP_FACTOR) {
       self.shared.settings.stats.inc(Stat::DownstreamCxDrainClose);
       self.start_drain();
     }
@@ -1916,6 +1932,15 @@ impl Connection {
     self.close_with(!skip_delay || self.dispatching);
   }
 
+  /// `handleCodecOverloadError`: the connection closes before it has a codec, as Envoy is
+  /// overloaded.
+  pub fn close_for_overload(&mut self, data: &[u8]) -> Vec<Action> {
+    let stats = &self.shared.settings.stats;
+    stats.add(Stat::DownstreamCxRxBytesTotal, data.len() as u64);
+    self.close_with(true);
+    self.take_actions()
+  }
+
   fn close_with(&mut self, delayed: bool) {
     if !self.closed {
       self.closed = true;
@@ -2014,6 +2039,29 @@ impl Connection {
     remote: Option<SocketAddr>,
     routes: router::Snapshot,
   ) -> ActiveStream {
+    self.new_stream_with(id, request_headers, route, end_stream, remote, routes, true)
+  }
+
+  /// The HCM drops a new request as soon as it has its headers while Envoy is overloaded.
+  fn overloaded(&self) -> bool {
+    crate::overload::sheds(&self.shared.settings.overload.decode_headers)
+      || crate::overload::bernoulli(
+        crate::downstream::overload_action_state(crate::overload::STOP_ACCEPTING_REQUESTS),
+        || self.shared.env.random(),
+      )
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn new_stream_with(
+    &self,
+    id: StreamId,
+    request_headers: Option<HeaderMap>,
+    route: bool,
+    end_stream: bool,
+    remote: Option<SocketAddr>,
+    routes: router::Snapshot,
+    filters: bool,
+  ) -> ActiveStream {
     let remote = remote.or(self.downstream.remote);
     let is_head = request_headers
       .as_ref()
@@ -2085,8 +2133,12 @@ impl Connection {
       .request_headers
       .as_ref()
       .is_some_and(router::is_grpc_request);
-    let (names, filters) = self
-      .chain_filters(&mut state)
+    let configured: &[ConfiguredFilter] = if filters {
+      self.chain_filters(&mut state)
+    } else {
+      &[]
+    };
+    let (names, filters) = configured
       .iter()
       .filter(|f| !state.filter_disabled(&f.name).unwrap_or(f.disabled))
       .map(|f| (f.name.clone(), f.factory.create()))
@@ -2176,6 +2228,23 @@ impl Connection {
   ) {
     let routes = self.shared.routes.snapshot_for(&headers);
     self.disarm(Timer::RequestHeaders);
+    if self.overloaded() {
+      // The stream gets no filters, as memory may be short.
+      self
+        .shared
+        .settings
+        .stats
+        .inc(Stat::DownstreamRqOverloadClose);
+      let stream = self.new_stream_with(id, Some(headers), false, end_stream, None, routes, false);
+      self.stream = Some(stream);
+      let headers = if self.shared.settings.overload.append_local_overload {
+        vec![(b"x-envoy-local-overloaded".to_vec(), b"true".to_vec())]
+      } else {
+        Vec::new()
+      };
+      self.reply_without_decoding(503, b"envoy overloaded".to_vec(), headers, "overload");
+      return;
+    }
     if !self.shared.settings.proxy_100_continue
       && headers
         .get(b"expect")
@@ -13387,6 +13456,203 @@ mod tests {
       c.start();
       c.on_close();
       assert_eq!(timers(&c.on_drain(2000)), []);
+    }
+  }
+
+  mod overload {
+    use super::*;
+    use crate::downstream::tests::FakeConnection;
+    use crate::multiplex::ConnectionManager;
+    use crate::overload::tests::FakePoint;
+    use crate::overload::{Overload, DISABLE_HTTP_KEEPALIVE, STOP_ACCEPTING_REQUESTS};
+
+    fn overloaded(action: &str, state: f64) -> FakeConnection {
+      FakeConnection {
+        overload_actions: [(action.to_string(), state)].into(),
+        ..FakeConnection::default()
+      }
+    }
+
+    fn settings(overload: Overload) -> Settings {
+      Settings {
+        stats: Stats::indexed(),
+        overload,
+        ..test_settings()
+      }
+    }
+
+    fn with_overload(overload: Overload) -> (Connection, Arc<Mutex<Vec<String>>>) {
+      let (c, log, _) =
+        connection_with_clock(Behavior::Pass, route_to("backend"), settings(overload));
+      (c, log)
+    }
+
+    fn shedding(shed: bool) -> Arc<FakePoint> {
+      Arc::new(FakePoint {
+        shed,
+        ..FakePoint::default()
+      })
+    }
+
+    /// What the connection did with a request while `d` is the downstream connection, and the
+    /// stats it changed.
+    fn request(
+      c: &mut Connection,
+      d: &mut FakeConnection,
+    ) -> (String, std::collections::BTreeMap<&'static str, i64>) {
+      let mut a = Vec::new();
+      let stats = stats_with(d, c, |c| {
+        c.start();
+        a = c.on_downstream_data(GET, false);
+      });
+      (text(&a).concat(), stats)
+    }
+
+    #[test]
+    fn a_request_gets_a_503_without_filters_while_envoy_stops_accepting_requests() {
+      let (mut c, log) = with_overload(Overload::default());
+      let (t, stats) = request(&mut c, &mut overloaded(STOP_ACCEPTING_REQUESTS, 1.0));
+      assert!(
+        t.starts_with("DOWN:HTTP/1.1 503 Service Unavailable\r\n"),
+        "{t}"
+      );
+      assert!(t.ends_with("\r\n\r\nenvoy overloaded"), "{t}");
+      assert!(!t.contains("overloaded:"), "{t}");
+      assert!(!t.contains("CONNECT"), "{t}");
+      assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+      assert_eq!(stats.get("downstream_rq_overload_close"), Some(&1));
+      assert_eq!(stats.get("downstream_rq_5xx"), Some(&1));
+    }
+
+    #[test]
+    fn append_local_overload_marks_the_reply() {
+      let (mut c, _) = with_overload(Overload {
+        append_local_overload: true,
+        ..Overload::default()
+      });
+      let (t, _) = request(&mut c, &mut overloaded(STOP_ACCEPTING_REQUESTS, 1.0));
+      assert!(t.contains("\r\nx-envoy-local-overloaded: true\r\n"), "{t}");
+    }
+
+    #[test]
+    fn a_load_shed_point_that_sheds_refuses_a_request() {
+      let point = shedding(true);
+      let (mut c, _) = with_overload(Overload {
+        decode_headers: Some(point.clone()),
+        ..Overload::default()
+      });
+      let (t, stats) = request(&mut c, &mut FakeConnection::default());
+      assert!(t.starts_with("DOWN:HTTP/1.1 503"), "{t}");
+      assert_eq!(stats.get("downstream_rq_overload_close"), Some(&1));
+      assert_eq!(point.checks.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn requests_go_on_while_nothing_sheds() {
+      let point = shedding(false);
+      let (mut c, _) = with_overload(Overload {
+        decode_headers: Some(point.clone()),
+        ..Overload::default()
+      });
+      let (t, stats) = request(&mut c, &mut overloaded(STOP_ACCEPTING_REQUESTS, 0.0));
+      assert_eq!(t, "CONNECT1:backend");
+      assert_eq!(stats.get("downstream_rq_overload_close"), None);
+      assert_eq!(point.checks.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn without_envoy_requests_are_not_refused() {
+      let (mut c, _) = with_overload(Overload::default());
+      c.start();
+      assert_eq!(
+        text(&c.on_downstream_data(GET, false)),
+        ["CONNECT1:backend"]
+      );
+    }
+
+    #[test]
+    fn a_response_drains_the_connection_while_envoy_disables_keep_alive() {
+      let (mut c, _) = with_overload(Overload::default());
+      let mut d = FakeConnection {
+        drain_close: true,
+        ..overloaded(DISABLE_HTTP_KEEPALIVE, 1.0)
+      };
+      let mut a = Vec::new();
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        send(c, GET, 1);
+        a = c.on_upstream_data(1, OK, false);
+      });
+      let t = text(&a).concat();
+      assert!(t.contains("\r\nconnection: close\r\n"), "{t}");
+      assert_eq!(
+        stats.get("downstream_cx_overload_disable_keepalive"),
+        Some(&1)
+      );
+      assert_eq!(stats.get("downstream_cx_drain_close"), Some(&1));
+      assert_eq!(d.drain_close_asks, 0, "the overload decides first");
+    }
+
+    #[test]
+    fn an_inactive_keep_alive_action_leaves_the_connection_open() {
+      let (mut c, _) = with_overload(Overload::default());
+      let mut d = overloaded(DISABLE_HTTP_KEEPALIVE, 0.0);
+      let mut a = Vec::new();
+      let stats = stats_with(&mut d, &mut c, |c| {
+        c.start();
+        send(c, GET, 1);
+        a = c.on_upstream_data(1, OK, false);
+      });
+      assert_eq!(text(&a), [OK_RESPONSE, "RELEASE1"]);
+      assert_eq!(stats.get("downstream_cx_overload_disable_keepalive"), None);
+      assert_eq!(d.drain_close_asks, 1);
+    }
+
+    #[test]
+    fn a_connection_closes_before_its_codec_while_the_codec_load_shed_point_sheds() {
+      let (shared, log, _) = shared_with_chain(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        settings(Overload {
+          codec_creation: Some(shedding(true)),
+          ..Overload::default()
+        }),
+      );
+      let mut m = ConnectionManager::new(shared);
+      let mut d = FakeConnection::default();
+      let mut a = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        m.start();
+        a = m.on_downstream_data(GET, false);
+        a.extend(m.on_downstream_data(GET, false));
+      });
+      assert_eq!(text(&a), ["CLOSE_DELAYED"]);
+      assert!(log.lock().unwrap().is_empty());
+      let rx = |id: Stat| d.metrics.iter().filter(|(i, _)| *i == id as usize).count();
+      assert_eq!(rx(Stat::DownstreamRqOverloadClose), 1);
+      assert_eq!(rx(Stat::DownstreamCxHttp1Total), 0, "no codec is made");
+      assert_eq!(rx(Stat::DownstreamCxRxBytesTotal), 2);
+    }
+
+    #[test]
+    fn a_connection_gets_its_codec_while_the_codec_load_shed_point_does_not_shed() {
+      let point = shedding(false);
+      let (shared, ..) = shared_with_chain(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        settings(Overload {
+          codec_creation: Some(point.clone()),
+          ..Overload::default()
+        }),
+      );
+      let mut m = ConnectionManager::new(shared);
+      m.start();
+      assert_eq!(
+        text(&m.on_downstream_data(GET, false)),
+        ["CONNECT1:backend"]
+      );
+      m.on_downstream_data(b"", false);
+      assert_eq!(point.checks.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
   }
 

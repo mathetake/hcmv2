@@ -2583,6 +2583,104 @@ fn http2_cases() -> Vec<Case> {
   ]
 }
 
+/// Requests while Envoy is overloaded, with the overload actions and load shed points that the HCM
+/// acts on triggered.
+fn overload_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let overloaded = |overload, hcm| Additions {
+    overload,
+    hcm,
+    ..Additions::default()
+  };
+  let h2 = |path: &str| Step::h2(vec![H2Request::get(path)]);
+  vec![
+    (
+      overloaded(
+        r#"  actions:
+  - name: envoy.overload_actions.stop_accepting_requests
+    triggers:
+    - name: envoy.resource_monitors.injected_resource
+      threshold: {value: 0.5}"#,
+        "",
+      ),
+      vec![
+        (
+          "overload_stop_accepting_requests",
+          vec![get("/1"), get("/2")],
+        ),
+        (
+          "overload_stop_accepting_requests_post",
+          vec![Step::new(
+            b"POST /echo HTTP/1.1\r\nHost: example.com\r\ncontent-length: 2\r\n\r\nhi",
+          )],
+        ),
+        (
+          "overload_stop_accepting_requests_h2",
+          vec![h2("/1"), h2("/2")],
+        ),
+      ],
+    ),
+    (
+      overloaded(
+        r#"  actions:
+  - name: envoy.overload_actions.stop_accepting_requests
+    triggers:
+    - name: envoy.resource_monitors.injected_resource
+      threshold: {value: 0.5}"#,
+        "append_local_overload: true",
+      ),
+      vec![("overload_append_local_overload", vec![get("/")])],
+    ),
+    (
+      overloaded(
+        r#"  actions:
+  - name: envoy.overload_actions.disable_http_keepalive
+    triggers:
+    - name: envoy.resource_monitors.injected_resource
+      threshold: {value: 0.5}"#,
+        "",
+      ),
+      vec![
+        (
+          "overload_disable_http_keepalive",
+          vec![get("/1"), get("/2")],
+        ),
+        (
+          "overload_disable_http_keepalive_h2",
+          vec![h2("/1"), h2("/2")],
+        ),
+      ],
+    ),
+    (
+      overloaded(
+        r#"  loadshed_points:
+  - name: envoy.load_shed_points.http_connection_manager_decode_headers
+    triggers:
+    - name: envoy.resource_monitors.injected_resource
+      threshold: {value: 0.5}"#,
+        "",
+      ),
+      vec![
+        ("overload_load_shed_decode_headers", vec![get("/")]),
+        ("overload_load_shed_decode_headers_h2", vec![h2("/")]),
+      ],
+    ),
+    (
+      overloaded(
+        r#"  loadshed_points:
+  - name: envoy.load_shed_points.hcm_ondata_creating_codec
+    triggers:
+    - name: envoy.resource_monitors.injected_resource
+      threshold: {value: 0.5}"#,
+        "",
+      ),
+      vec![
+        ("overload_load_shed_codec_creation", vec![get("/")]),
+        ("overload_load_shed_codec_creation_h2", vec![h2("/")]),
+      ],
+    ),
+  ]
+}
+
 /// Requests one after another over an HTTP/2 upstream connection, which the backend tells apart by
 /// the stream IDs it reports, on an Envoy of their own so that the connection's first stream is 1.
 fn upstream_http2_reuse_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
@@ -2865,6 +2963,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(proxy_protocol_cases())
     .chain(drain_cases())
     .chain(upstream_http2_reuse_cases())
+    .chain(overload_cases())
   {
     // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
     // prefixes.

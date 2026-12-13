@@ -742,6 +742,9 @@ impl Envoy {
     );
     let config_path = dir.join("envoy.yaml");
     std::fs::write(&config_path, config).unwrap();
+    if !additions.overload.is_empty() {
+      std::fs::write(dir.join("pressure"), "1").unwrap();
+    }
     let log_path = dir.join("envoy.log");
     let child = Command::new(envoy_bin)
       .arg("-c")
@@ -788,11 +791,30 @@ impl Envoy {
           if additions.drain_listeners {
             envoy.admin_post("/drain_listeners?graceful");
           }
+          if !additions.overload.is_empty() {
+            envoy.await_pressure(deadline)?;
+          }
           return Ok(envoy);
         }
       }
       std::thread::sleep(Duration::from_millis(100));
     }
+  }
+
+  /// Waits for the overload manager to read the pressure, and for the workers to hear of it.
+  fn await_pressure(&self, deadline: Instant) -> Result<(), String> {
+    let stat = "overload.envoy.resource_monitors.injected_resource.pressure";
+    while self.stats(stat).get(stat) != Some(&100) {
+      if Instant::now() > deadline {
+        return Err(format!(
+          "the overload manager did not read the pressure:\n{}",
+          self.log()
+        ));
+      }
+      std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    Ok(())
   }
 
   fn admin_post(&self, path: &str) {
@@ -931,6 +953,9 @@ pub struct Additions<'a> {
   /// Whether Envoy drains its listeners at once once it is ready, as `POST
   /// /drain_listeners?graceful` does with `--drain-strategy immediate`.
   pub drain_listeners: bool,
+  /// `actions` and `loadshed_points` of an overload manager whose one resource monitor,
+  /// `envoy.resource_monitors.injected_resource`, is at full pressure, as YAML 2 spaces in.
+  pub overload: &'a str,
 }
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
@@ -2424,13 +2449,30 @@ static_resources:
       - lb_endpoints:
         - endpoint:
             address: {{socket_address: {{address: 127.0.0.1, port_value: {h2}}}}}
-{runtime}"#,
+{runtime}{overload}"#,
     runtime = if additions.runtime.is_empty() {
       String::new()
     } else {
       format!(
         "layered_runtime:\n  layers:\n  - name: static\n    static_layer: {}\n",
         additions.runtime
+      )
+    },
+    overload = if additions.overload.is_empty() {
+      String::new()
+    } else {
+      format!(
+        r#"overload_manager:
+  refresh_interval: 0.05s
+  resource_monitors:
+  - name: envoy.resource_monitors.injected_resource
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.injected_resource.v3.InjectedResourceConfig
+      filename: {}
+{}
+"#,
+        dir.join("pressure").display(),
+        additions.overload
       )
     }
   )

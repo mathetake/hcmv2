@@ -117,6 +117,7 @@ pub struct Config {
   pub codec_type: crate::multiplex::CodecType,
   /// Upstream informational responses reach the client, which HCM v2 otherwise answers itself.
   pub proxy_100_continue: bool,
+  pub append_local_overload: bool,
   /// `proxy_status_config`.
   pub proxy_status: Option<ProxyStatus>,
   pub access_log_flush: AccessLogFlush,
@@ -377,6 +378,7 @@ impl Config {
       http2: http2_settings(&hcm),
       codec_type,
       proxy_100_continue: hcm.proxy_100_continue,
+      append_local_overload: hcm.append_local_overload,
       unsupported: unsupported_http1_fields(&hcm)
         .into_iter()
         .chain(unsupported_fields(hcm))

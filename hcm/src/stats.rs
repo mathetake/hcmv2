@@ -57,6 +57,8 @@ stats! {
   Counter DownstreamCxMaxDurationReached "downstream_cx_max_duration_reached",
   Counter DownstreamCxMaxRequestsReached "downstream_cx_max_requests_reached",
   Counter DownstreamCxDrainClose "downstream_cx_drain_close",
+  Counter DownstreamCxOverloadDisableKeepalive "downstream_cx_overload_disable_keepalive",
+  Counter DownstreamRqOverloadClose "downstream_rq_overload_close",
   Counter DownstreamCxUpgradesTotal "downstream_cx_upgrades_total",
   Counter DownstreamRqIdleTimeout "downstream_rq_idle_timeout",
   Counter DownstreamRqTimeout "downstream_rq_timeout",
