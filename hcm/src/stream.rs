@@ -297,7 +297,6 @@ pub enum HeaderKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalReplyRequest {
-  pub filter_index: usize,
   pub status: u32,
   pub headers: Vec<(Vec<u8>, Vec<u8>)>,
   pub body: Vec<u8>,
@@ -310,7 +309,8 @@ pub struct LocalReplyRequest {
 /// `encodeTrailers` of its decoder callbacks do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseFrame {
-  Headers(HeaderMap, bool),
+  /// The headers, whether they end the response, and the response code details.
+  Headers(HeaderMap, bool, &'static str),
   Data(Vec<u8>, bool),
   Trailers(HeaderMap),
 }
@@ -396,9 +396,8 @@ pub struct StreamState {
   pub can_buffer: bool,
   /// Set by a filter's `send_response`; the chain acts on it once the hook returns.
   pub local_reply: Option<LocalReplyRequest>,
-  /// The response frames filters sent, by filter index; the chain sends them once the hook
-  /// returns.
-  pub sent_response: Vec<(usize, ResponseFrame)>,
+  /// The response frames filters sent; the chain sends them once the hook returns.
+  pub sent_response: Vec<ResponseFrame>,
   /// A filter reset the stream.
   pub reset_requested: bool,
   /// Set by a filter's `recreate_stream`, with the response headers to log.
@@ -694,9 +693,9 @@ impl StreamState {
     self.reset_requested |= !graceful;
   }
 
-  pub fn send_response(&mut self, filter_index: usize, frame: ResponseFrame) {
+  pub fn send_response(&mut self, frame: ResponseFrame) {
     if self.stream_control_allowed() {
-      self.sent_response.push((filter_index, frame));
+      self.sent_response.push(frame);
     }
   }
 
@@ -1292,7 +1291,6 @@ mod tests {
 
   fn reply(status: u32) -> LocalReplyRequest {
     LocalReplyRequest {
-      filter_index: 0,
       status,
       headers: vec![],
       body: vec![],
@@ -1360,7 +1358,7 @@ mod tests {
       let mut s = blocked;
       s.reset_stream();
       s.send_go_away(false);
-      s.send_response(0, ResponseFrame::Data(Vec::new(), true));
+      s.send_response(ResponseFrame::Data(Vec::new(), true));
       assert!(!s.reset_requested && s.go_away.is_none() && s.sent_response.is_empty());
       s.send_go_away(true);
       assert_eq!(s.go_away, Some(true));

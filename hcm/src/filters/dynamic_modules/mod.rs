@@ -206,6 +206,9 @@ pub struct FilterSlot {
   pub metrics: Arc<metrics::Ids>,
   /// The socket options the module set, newest last.
   pub socket_options: RefCell<Vec<SocketOption>>,
+  /// Whether the module sent a local reply or a response of its own, whose frames its response
+  /// hooks then skip, as Envoy's `sent_local_reply_`.
+  pub sent_local_reply: Cell<bool>,
 }
 
 /// A socket option a module set, with the ABI's level, name, state and direction.
@@ -468,7 +471,7 @@ impl HttpFilter for ModuleFilter {
     cb: &mut dyn FilterCallbacks,
     end_stream: bool,
   ) -> HeadersStatus {
-    if self.init_failed() {
+    if self.init_failed() || self.slot.sent_local_reply.get() {
       return HeadersStatus::Continue;
     }
     headers_status(self.call(cb, |h, e, m| unsafe {
@@ -477,14 +480,14 @@ impl HttpFilter for ModuleFilter {
   }
 
   fn on_response_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
-    if self.init_failed() {
+    if self.init_failed() || self.slot.sent_local_reply.get() {
       return DataStatus::Continue;
     }
     data_status(self.call(cb, |h, e, m| unsafe { (h.response_body)(e, m, end_stream) }))
   }
 
   fn on_response_trailers(&mut self, cb: &mut dyn FilterCallbacks) -> TrailersStatus {
-    if self.init_failed() {
+    if self.init_failed() || self.slot.sent_local_reply.get() {
       return TrailersStatus::Continue;
     }
     trailers_status(self.call(cb, |h, e, m| unsafe { (h.response_trailers)(e, m) }))
@@ -1041,6 +1044,10 @@ mod tests {
       _ => Some(dummy),
     })
     .unwrap();
+    filter_with(hooks)
+  }
+
+  fn filter_with(hooks: HttpFilterHooks) -> ModuleFilter {
     let config = Arc::new(ModuleConfig {
       hooks,
       config_slot: NonNull::new(Box::into_raw(Box::default())).unwrap(),
@@ -1149,6 +1156,100 @@ mod tests {
     filter.on_http_stream_complete(&mut rec, 1);
     filter.on_http_stream_reset(&mut rec, 1);
     assert!(STREAM_EVENTS.with(|c| c.take()).is_empty());
+  }
+
+  thread_local! {
+    static RESPONSE_HOOKS: Cell<usize> = const { Cell::new(0) };
+  }
+
+  unsafe extern "C" fn reply(
+    envoy: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
+    _: abi::envoy_dynamic_module_type_http_filter_module_ptr,
+    _: bool,
+  ) -> u32 {
+    let empty = abi::envoy_dynamic_module_type_module_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    callbacks::envoy_dynamic_module_v2_callback_http_send_response(
+      envoy,
+      403,
+      std::ptr::null_mut(),
+      0,
+      empty,
+      empty,
+    );
+    1
+  }
+
+  unsafe extern "C" fn count_response(
+    _: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
+    _: abi::envoy_dynamic_module_type_http_filter_module_ptr,
+    _: bool,
+  ) -> u32 {
+    RESPONSE_HOOKS.with(|c| c.set(c.get() + 1));
+    1
+  }
+
+  unsafe extern "C" fn count_response_trailers(
+    _: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
+    _: abi::envoy_dynamic_module_type_http_filter_module_ptr,
+  ) -> u32 {
+    RESPONSE_HOOKS.with(|c| c.set(c.get() + 1));
+    1
+  }
+
+  #[test]
+  fn a_module_skips_its_response_hooks_once_it_sent_a_reply() {
+    let dummy = no_op as *mut c_void;
+    let hooks = HttpFilterHooks::resolve_with(|name| match name {
+      "envoy_dynamic_module_v2_on_http_filter_request_headers" => Some(reply as *mut c_void),
+      "envoy_dynamic_module_v2_on_http_filter_response_headers"
+      | "envoy_dynamic_module_v2_on_http_filter_response_body" => {
+        Some(count_response as *mut c_void)
+      },
+      "envoy_dynamic_module_v2_on_http_filter_response_trailers" => {
+        Some(count_response_trailers as *mut c_void)
+      },
+      _ => Some(dummy),
+    })
+    .unwrap();
+    let mut rec = Recorder {
+      headers: HeaderMap::new(),
+      continued: 0,
+    };
+    let mut filter = filter_with(hooks);
+    assert_eq!(
+      filter.on_response_headers(&mut rec, false),
+      HeadersStatus::StopIteration
+    );
+    assert_eq!(
+      filter.on_response_body(&mut rec, false),
+      DataStatus::StopIterationAndBuffer
+    );
+    assert_eq!(
+      filter.on_response_trailers(&mut rec),
+      TrailersStatus::StopIteration
+    );
+    assert_eq!(RESPONSE_HOOKS.with(|c| c.take()), 3);
+
+    assert_eq!(
+      filter.on_request_headers(&mut rec, true),
+      HeadersStatus::StopIteration
+    );
+    assert_eq!(
+      filter.on_response_headers(&mut rec, false),
+      HeadersStatus::Continue
+    );
+    assert_eq!(
+      filter.on_response_body(&mut rec, true),
+      DataStatus::Continue
+    );
+    assert_eq!(
+      filter.on_response_trailers(&mut rec),
+      TrailersStatus::Continue
+    );
+    assert_eq!(RESPONSE_HOOKS.with(|c| c.take()), 0);
   }
 
   #[test]

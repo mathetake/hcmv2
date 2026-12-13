@@ -133,7 +133,6 @@ pub struct FilterChain {
   filters: Vec<Box<dyn HttpFilter>>,
   decode: DirState,
   encode: DirState,
-  local_reply_sender: Option<usize>,
   local_reply_status: Option<u32>,
   is_head_request: bool,
   is_grpc_request: bool,
@@ -154,7 +153,6 @@ impl FilterChain {
       filters,
       decode: DirState::new(n),
       encode: DirState::new(n),
-      local_reply_sender: None,
       local_reply_status: None,
       is_head_request: false,
       is_grpc_request: false,
@@ -398,7 +396,6 @@ impl FilterChain {
     };
     // The filter manager sends the reply, so every encoder filter sees it.
     self.state.request_local_reply(LocalReplyRequest {
-      filter_index: usize::MAX,
       status,
       headers: Vec::new(),
       body: body.as_bytes().to_vec(),
@@ -524,10 +521,6 @@ impl FilterChain {
     let mut pos = start;
     while pos < n {
       let idx = self.index(dir, pos);
-      if dir == Direction::Encode && self.local_reply_sender == Some(idx) {
-        pos += 1;
-        continue;
-      }
       frame = match frame {
         Frame::Headers(eos) => {
           self.enter_hook(dir, pos, eos);
@@ -729,25 +722,23 @@ impl FilterChain {
   }
 
   /// Runs the frames of a filter's own response through the encoder filters, as Envoy's
-  /// `encodeHeaders(nullptr, ...)` does. The sender's response hooks are skipped, as the dynamic
-  /// modules filter skips them once it has sent a response. Headers once the response has
+  /// `encodeHeaders(nullptr, ...)` does, the sender's included. Headers once the response has
   /// started, and frames after the end of the filter's response or a local reply, are dropped.
   fn process_sent_response(&mut self, out: &mut Vec<ChainOutput>) -> Flow {
     let frames = std::mem::take(&mut self.state.sent_response);
-    for (index, frame) in frames {
+    for frame in frames {
       if self.reset {
         break;
       }
       let sending = self.own_response == Some(false) && self.local_reply_status.is_none();
       let frame = match frame {
-        ResponseFrame::Headers(headers, end_stream) => {
+        ResponseFrame::Headers(headers, end_stream, details) => {
           if self.encode.started {
             continue;
           }
           self.state.response_headers = Some(headers);
-          self.state.info.set_details("");
+          self.state.info.set_details(details);
           self.encode.started = true;
-          self.local_reply_sender.get_or_insert(index);
           self.own_response = Some(end_stream);
           Frame::Headers(end_stream)
         },
@@ -852,9 +843,6 @@ impl FilterChain {
     let direct = self.encode.started;
     self.encode = DirState::new(self.filters.len());
     self.encode.started = true;
-    if self.local_reply_sender.is_none() {
-      self.local_reply_sender = Some(reply.filter_index);
-    }
     if direct {
       // Envoy's sendDirectLocalReply: the response was already being encoded, so the reply
       // bypasses the encoder filters.
@@ -902,7 +890,7 @@ impl FilterCallbacks for StreamCallbacks<'_> {
   }
 
   fn send_response(&mut self, frame: ResponseFrame) {
-    self.state.send_response(self.index, frame);
+    self.state.send_response(frame);
   }
 
   fn reset_stream(&mut self) {
@@ -923,7 +911,6 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn send_local_reply(&mut self, reply: LocalReply) {
     self.state.request_local_reply(LocalReplyRequest {
-      filter_index: self.index,
       status: reply.status,
       headers: reply.headers,
       body: reply.body,
@@ -1376,7 +1363,7 @@ mod tests {
       request_headers: vec![HeadersStatus::StopIteration],
       request_body: vec![DataStatus::StopIterationNoBuffer; 4],
       hook: hook(|cb, name, end_stream| match name {
-        "req_headers" => cb.send_response(ResponseFrame::Headers(status_headers("200"), false)),
+        "req_headers" => cb.send_response(ResponseFrame::Headers(status_headers("200"), false, "")),
         "req_body" => {
           let body = seen(cb, BodyKind::ReceivedRequest).into_bytes();
           cb.send_response(ResponseFrame::Data(body, end_stream));
@@ -1388,7 +1375,7 @@ mod tests {
   }
 
   #[test]
-  fn a_filter_streams_its_own_response_through_the_encoder_filters_but_its_own() {
+  fn a_filter_streams_its_own_response_through_every_encoder_filter() {
     let (mut c, log) = chain(vec![Script::default(), echo(), Script::default()]);
     assert_eq!(
       c.decode_headers(false),
@@ -1401,6 +1388,7 @@ mod tests {
         "a:req_headers(false)",
         "b:req_headers(false)",
         "c:resp_headers(false)",
+        "b:resp_headers(false)",
         "a:resp_headers(false)",
       ]
     );
@@ -1424,10 +1412,12 @@ mod tests {
         "a:req_body(x,false)",
         "b:req_body(x,false)",
         "c:resp_body(x,false)",
+        "b:resp_body(x,false)",
         "a:resp_body(x,false)",
         "a:req_body(y,true)",
         "b:req_body(y,true)",
         "c:resp_body(y,true)",
+        "b:resp_body(y,true)",
         "a:resp_body(y,true)",
       ]
     );
@@ -1458,7 +1448,7 @@ mod tests {
     let (mut c, _log) = chain(vec![Script {
       hook: hook(|cb, name, _| {
         if name == "req_headers" {
-          cb.send_response(ResponseFrame::Headers(status_headers("200"), false));
+          cb.send_response(ResponseFrame::Headers(status_headers("200"), false, ""));
           cb.send_response(ResponseFrame::Data(b"a".to_vec(), false));
           let mut t = HeaderMap::new();
           t.add(b"grpc-status", b"0");
@@ -1491,8 +1481,12 @@ mod tests {
         if name == "req_headers" {
           cb.send_response(ResponseFrame::Data(b"early".to_vec(), false));
           cb.send_response(ResponseFrame::Trailers(HeaderMap::new()));
-          cb.send_response(ResponseFrame::Headers(status_headers("201"), true));
-          cb.send_response(ResponseFrame::Headers(status_headers("202"), false));
+          cb.send_response(ResponseFrame::Headers(status_headers("201"), true, "first"));
+          cb.send_response(ResponseFrame::Headers(
+            status_headers("202"),
+            false,
+            "second",
+          ));
           cb.send_response(ResponseFrame::Data(b"late".to_vec(), true));
         }
       }),
@@ -1504,6 +1498,10 @@ mod tests {
       vec![ChainOutput::ResponseHeaders { end_stream: true }]
     );
     assert_eq!(status(&c), "201");
+    assert_eq!(
+      c.state().info.response_code_details.as_deref(),
+      Some("first")
+    );
   }
 
   #[test]
@@ -1511,7 +1509,7 @@ mod tests {
     let (mut c, _log) = chain(vec![Script {
       hook: hook(|cb, name, _| {
         if name == "resp_body" {
-          cb.send_response(ResponseFrame::Headers(status_headers("299"), true));
+          cb.send_response(ResponseFrame::Headers(status_headers("299"), true, ""));
         }
       }),
       ..Default::default()
@@ -1533,7 +1531,7 @@ mod tests {
   fn a_local_reply_after_a_filter_answered_resets_the_stream() {
     let (mut c, _log) = chain(vec![Script {
       hook: hook(|cb, name, _| match name {
-        "req_headers" => cb.send_response(ResponseFrame::Headers(status_headers("200"), false)),
+        "req_headers" => cb.send_response(ResponseFrame::Headers(status_headers("200"), false, "")),
         "req_body" => cb.send_local_reply(LocalReply {
           status: 500,
           ..Default::default()
@@ -1556,7 +1554,7 @@ mod tests {
         request_headers: vec![HeadersStatus::StopIteration],
         hook: hook(|cb, name, _| {
           if name == "scheduled" {
-            cb.send_response(ResponseFrame::Headers(status_headers("204"), true));
+            cb.send_response(ResponseFrame::Headers(status_headers("204"), true, ""));
           }
         }),
         ..Default::default()
@@ -1568,10 +1566,17 @@ mod tests {
       c.on_scheduled(1, 7),
       vec![ChainOutput::ResponseHeaders { end_stream: true }]
     );
-    assert_eq!(take(&log), vec!["b:scheduled(7)", "a:resp_headers(true)"]);
+    assert_eq!(
+      take(&log),
+      vec![
+        "b:scheduled(7)",
+        "b:resp_headers(true)",
+        "a:resp_headers(true)"
+      ]
+    );
     c.complete();
     c.state_mut()
-      .send_response(0, ResponseFrame::Data(b"x".to_vec(), true));
+      .send_response(ResponseFrame::Data(b"x".to_vec(), true));
     assert!(c.state().sent_response.is_empty());
   }
 
@@ -2379,7 +2384,7 @@ mod tests {
   }
 
   #[test]
-  fn local_reply_runs_encoders_from_start_skipping_sender() {
+  fn local_reply_runs_every_encoder_from_the_start() {
     let (mut c, log) = chain(vec![
       Script::default(),
       Script {
@@ -2409,8 +2414,10 @@ mod tests {
         "b:local_reply(403,test,false)",
         "c:local_reply(403,test,false)",
         "c:resp_headers(false)",
+        "b:resp_headers(false)",
         "a:resp_headers(false)",
         "c:resp_body(denied,true)",
+        "b:resp_body(denied,true)",
         "a:resp_body(denied,true)",
       ]
     );
@@ -2509,7 +2516,6 @@ mod tests {
     c.encode_headers(false);
     take(&log);
     c.state_mut().request_local_reply(LocalReplyRequest {
-      filter_index: usize::MAX,
       status: 502,
       headers: vec![],
       body: b"ignored".to_vec(),
@@ -2541,7 +2547,6 @@ mod tests {
   #[test]
   fn local_reply_headers_follow_prepare_local_reply() {
     let mut reply = LocalReplyRequest {
-      filter_index: 0,
       status: 200,
       headers: vec![
         (b"content-length".to_vec(), b"99".to_vec()),
@@ -2562,7 +2567,6 @@ mod tests {
 
   fn grpc_reply(status: u32, body: &[u8]) -> LocalReplyRequest {
     LocalReplyRequest {
-      filter_index: 0,
       status,
       headers: vec![],
       body: body.to_vec(),

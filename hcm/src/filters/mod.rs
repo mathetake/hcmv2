@@ -1,6 +1,7 @@
 //! The HTTP filters HCM v2 can run, by the type URL of their `typed_config`.
 
 pub mod buffer;
+pub mod cors;
 pub mod dynamic_modules;
 pub mod header_mutation;
 #[cfg(test)]
@@ -8,16 +9,36 @@ mod testing;
 
 use crate::config::HttpFilter;
 use crate::filter::HttpFilterFactory;
+use crate::metrics::Counter;
 use crate::router::per_filter::type_name;
 use crate::router::RouteConfig;
 
-type NewFactory = fn(&[u8]) -> Result<Box<dyn HttpFilterFactory>, String>;
+/// What a filter's factory may use while Envoy creates the connection manager's configuration.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FactoryContext<'a> {
+  /// The connection manager's `stat_prefix`.
+  pub stat_prefix: &'a str,
+}
+
+impl FactoryContext<'_> {
+  /// Defines the counter `http.<stat_prefix>.<name>`, as Envoy names the stats of HTTP filters.
+  pub fn counter(&self, name: &str) -> Counter {
+    Counter::define(&format!("http.{}.{name}", self.stat_prefix))
+  }
+}
+
+type NewFactory = fn(&FactoryContext, &[u8]) -> Result<Box<dyn HttpFilterFactory>, String>;
 type NewRouteConfig = fn(&[u8]) -> Result<RouteConfig, String>;
 
 const FILTERS: &[(&str, NewFactory)] = &[
-  (dynamic_modules::TYPE_URL, dynamic_modules::new_factory),
-  (buffer::TYPE_URL, buffer::new_factory),
-  (header_mutation::TYPE_URL, header_mutation::new_factory),
+  (dynamic_modules::TYPE_URL, |_, c| {
+    dynamic_modules::new_factory(c)
+  }),
+  (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
+  (cors::TYPE_URL, cors::new_factory),
+  (header_mutation::TYPE_URL, |_, c| {
+    header_mutation::new_factory(c)
+  }),
 ];
 
 /// The filters' route configurations, by the type URL of their `typed_per_filter_config`.
@@ -27,6 +48,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
     dynamic_modules::new_route_config,
   ),
   (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
+  (cors::ROUTE_TYPE_URL, cors::new_route_config),
   (
     header_mutation::ROUTE_TYPE_URL,
     header_mutation::new_route_config,
@@ -35,10 +57,13 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
 
 /// Creates the factory of a configured filter, or `None` for an optional filter of an unknown
 /// type, which Envoy skips too. Must be called on the main thread.
-pub fn new_factory(filter: &HttpFilter) -> Result<Option<Box<dyn HttpFilterFactory>>, String> {
+pub fn new_factory(
+  ctx: &FactoryContext,
+  filter: &HttpFilter,
+) -> Result<Option<Box<dyn HttpFilterFactory>>, String> {
   let name = type_name(&filter.type_url);
   match FILTERS.iter().find(|(t, _)| type_name(t) == name) {
-    Some((_, new)) => new(&filter.config)
+    Some((_, new)) => new(ctx, &filter.config)
       .map(Some)
       .map_err(|e| format!("HTTP filter '{}': {e}", filter.name)),
     None if filter.is_optional => Ok(None),
@@ -75,16 +100,22 @@ mod tests {
 
   #[test]
   fn unknown_types_are_rejected_unless_optional() {
-    let e = new_factory(&filter("type.googleapis.com/x.Y", false))
-      .err()
-      .unwrap();
+    let e = new_factory(
+      &FactoryContext::default(),
+      &filter("type.googleapis.com/x.Y", false),
+    )
+    .err()
+    .unwrap();
     assert_eq!(
       e,
       "HTTP filter 'f': no implementation for type URL 'type.googleapis.com/x.Y'"
     );
-    assert!(new_factory(&filter("type.googleapis.com/x.Y", true))
-      .unwrap()
-      .is_none());
+    assert!(new_factory(
+      &FactoryContext::default(),
+      &filter("type.googleapis.com/x.Y", true)
+    )
+    .unwrap()
+    .is_none());
   }
 
   #[test]
@@ -93,10 +124,13 @@ mod tests {
       "example.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter",
       false,
     );
-    let e = new_factory(&f).err().unwrap();
+    let e = new_factory(&FactoryContext::default(), &f).err().unwrap();
     assert!(e.starts_with("HTTP filter 'f': invalid"), "{e}");
     f.type_url = "envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilterX".into();
-    assert!(new_factory(&f).err().unwrap().contains("no implementation"));
+    assert!(new_factory(&FactoryContext::default(), &f)
+      .err()
+      .unwrap()
+      .contains("no implementation"));
   }
 
   #[test]
@@ -113,10 +147,38 @@ mod tests {
   }
 
   #[test]
+  fn filters_count_under_the_stat_prefix() {
+    use crate::config_env::scoped;
+    use crate::config_env::tests::FakeConfigEnv;
+    use crate::downstream::tests::FakeConnection;
+    use crate::metrics::{Kind, Update};
+    let ctx = FactoryContext {
+      stat_prefix: "ingress",
+    };
+    let mut env = FakeConfigEnv::default();
+    let counter = scoped(&mut env, || ctx.counter("f.count"));
+    assert_eq!(
+      env.defined,
+      [(Kind::Counter, "http.ingress.f.count".to_string())]
+    );
+    let undefined = ctx.counter("f.other");
+    let mut c = FakeConnection::default();
+    crate::downstream::scoped(&mut c, || {
+      counter.inc();
+      undefined.inc();
+    });
+    assert_eq!(c.metrics.len(), 1);
+    assert_eq!(c.metrics[0].1, Update::Increment(1));
+  }
+
+  #[test]
   fn errors_name_the_filter() {
-    let e = new_factory(&filter(dynamic_modules::TYPE_URL, false))
-      .err()
-      .unwrap();
+    let e = new_factory(
+      &FactoryContext::default(),
+      &filter(dynamic_modules::TYPE_URL, false),
+    )
+    .err()
+    .unwrap();
     assert!(e.starts_with("HTTP filter 'f': invalid"), "{e}");
   }
 }

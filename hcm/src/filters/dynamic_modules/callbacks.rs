@@ -58,6 +58,18 @@ fn with_callbacks<R>(
   }
 }
 
+/// [`with_callbacks`] for a callback that sends a local reply or a part of the module's own
+/// response, which marks that the module sent one.
+fn sending(filter_envoy_ptr: *mut c_void, f: impl FnOnce(&mut dyn FilterCallbacks)) {
+  // SAFETY: as in `with_callbacks`.
+  if let Some(slot) = unsafe { (filter_envoy_ptr as *const FilterSlot).as_ref() } {
+    slot.with_callbacks((), |cb| {
+      slot.sent_local_reply.set(true);
+      f(cb)
+    });
+  }
+}
+
 fn header_kind(header_type: u32) -> Option<HeaderKind> {
   match header_type {
     0 => Some(HeaderKind::RequestHeaders),
@@ -311,7 +323,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response(
     d if d.is_empty() => "dynamic_module".to_string(),
     d => d.into_owned(),
   };
-  with_callbacks(filter_envoy_ptr, (), |cb| {
+  sending(filter_envoy_ptr, |cb| {
     cb.send_local_reply(LocalReply {
       status: status_code,
       headers,
@@ -334,8 +346,8 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response_hea
   end_stream: bool,
 ) {
   let headers = header_map(headers_vector, headers_vector_size);
-  with_callbacks(filter_envoy_ptr, (), |cb| {
-    cb.send_response(ResponseFrame::Headers(headers, end_stream))
+  sending(filter_envoy_ptr, |cb| {
+    cb.send_response(ResponseFrame::Headers(headers, end_stream, ""))
   });
 }
 
@@ -349,7 +361,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response_dat
   end_stream: bool,
 ) {
   let data = bytes(data).to_vec();
-  with_callbacks(filter_envoy_ptr, (), |cb| {
+  sending(filter_envoy_ptr, |cb| {
     cb.send_response(ResponseFrame::Data(data, end_stream))
   });
 }
@@ -364,7 +376,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response_tra
   trailers_vector_size: usize,
 ) {
   let trailers = header_map(trailers_vector, trailers_vector_size);
-  with_callbacks(filter_envoy_ptr, (), |cb| {
+  sending(filter_envoy_ptr, |cb| {
     cb.send_response(ResponseFrame::Trailers(trailers))
   });
 }
@@ -2767,7 +2779,7 @@ mod tests {
     }
 
     fn send_response(&mut self, frame: ResponseFrame) {
-      self.state.send_response(0, frame);
+      self.state.send_response(frame);
     }
 
     fn reset_stream(&mut self) {
@@ -3464,17 +3476,11 @@ mod tests {
     headers.add(b"x-a", b"1");
     let mut trailers = HeaderMap::new();
     trailers.add(b"x-a", b"1");
-    let frames: Vec<_> = f
-      .cb
-      .state
-      .sent_response
-      .iter()
-      .map(|(_, fr)| fr.clone())
-      .collect();
+    let frames: Vec<_> = f.cb.state.sent_response.to_vec();
     assert_eq!(
       frames,
       [
-        ResponseFrame::Headers(headers, false),
+        ResponseFrame::Headers(headers, false, ""),
         ResponseFrame::Data(b"body".to_vec(), false),
         ResponseFrame::Data(Vec::new(), false),
         ResponseFrame::Trailers(trailers),

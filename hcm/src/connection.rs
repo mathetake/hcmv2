@@ -4899,7 +4899,6 @@ impl Connection {
       .chain
       .state_mut()
       .request_local_reply(LocalReplyRequest {
-        filter_index: usize::MAX,
         status,
         headers,
         body,
@@ -5137,7 +5136,6 @@ fn router_reply_with(
   details: &str,
 ) -> LocalReplyRequest {
   LocalReplyRequest {
-    filter_index: usize::MAX,
     status,
     headers,
     body,
@@ -6311,7 +6309,7 @@ mod tests {
   }
 
   #[test]
-  fn local_reply_is_not_forwarded() {
+  fn local_reply_runs_the_senders_response_hooks_and_is_not_forwarded() {
     let (mut c, log) = connection(Behavior::Deny);
     let actions = c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\nx-deny: 1\r\n\r\n", false);
     assert_eq!(
@@ -6323,7 +6321,13 @@ mod tests {
     );
     assert_eq!(
       *log.lock().unwrap(),
-      vec!["req_headers(true)", "local_reply(403)", "complete"]
+      vec![
+        "req_headers(true)",
+        "local_reply(403)",
+        "resp_headers(false)",
+        "resp_body(true)",
+        "complete"
+      ]
     );
     assert!(!c.is_closed());
   }

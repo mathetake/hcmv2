@@ -2039,6 +2039,59 @@ fn buffer_cases() -> Vec<Case> {
   ]
 }
 
+fn cors_cases() -> Vec<Case> {
+  let preflight = |path: &str, origin: &str, extra: &str| {
+    Step::new(
+      format!(
+        "OPTIONS {path} HTTP/1.1\r\nHost: cors.example.com\r\norigin: \
+         {origin}\r\naccess-control-request-method: PUT\r\naccess-control-request-headers: \
+         x-b\r\n{extra}\r\n"
+      )
+      .as_bytes(),
+    )
+  };
+  let get = |path: &str, extra: &str| req(path, &format!("Host: cors.example.com\r\n{extra}"));
+  vec![
+    (
+      "cors_preflight_from_an_allowed_origin",
+      vec![preflight("/", "https://a.example", "")],
+    ),
+    (
+      "cors_preflight_with_wildcards_on_the_route",
+      vec![preflight(
+        "/c/route",
+        "https://p.example",
+        "access-control-request-private-network: true\r\n",
+      )],
+    ),
+    (
+      "cors_preflight_from_another_origin",
+      vec![
+        preflight("/", "https://b.example", ""),
+        preflight("/c/strict", "https://b.example", ""),
+      ],
+    ),
+    (
+      "cors_simple_requests",
+      vec![
+        get("/", "origin: https://p.x\r\n"),
+        get("/", "origin: https://b.example\r\n"),
+        get("/", "origin: https://a.example\r\norigin: https://p.x\r\n"),
+        get("/", ""),
+      ],
+    ),
+    (
+      "cors_disabled_shadowed_and_direct",
+      vec![
+        preflight("/c/off", "https://a.example", ""),
+        preflight("/c/shadow", "https://a.example", ""),
+        get("/c/shadow", "origin: https://a.example\r\n"),
+        preflight("/c/direct", "https://a.example", ""),
+      ],
+    ),
+  ]
+}
+
 fn header_mutation_cases() -> Vec<Case> {
   let host = "Host: mutations.example.com\r\n";
   let h2 = |r: H2Request| {
@@ -3036,6 +3089,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(callout_cases());
   cases.extend(buffer_cases());
   cases.extend(header_mutation_cases());
+  cases.extend(cors_cases());
   cases.extend(stream_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());

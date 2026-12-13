@@ -163,11 +163,14 @@ impl HcmConfig {
         config.ignored_route_fields.join(", ")
       );
     }
-    let filters = configured_filters(&config.http_filters)?;
+    let ctx = filters::FactoryContext {
+      stat_prefix: &config.stat_prefix,
+    };
+    let filters = configured_filters(&ctx, &config.http_filters)?;
     let upgrade_filters = config
       .upgrade_filters
       .iter()
-      .map(|(t, list)| Ok((t.clone(), configured_filters(list)?)))
+      .map(|(t, list)| Ok((t.clone(), configured_filters(&ctx, list)?)))
       .collect::<Result<_, String>>()?;
     Ok(Self {
       shared: Arc::new(Shared {
@@ -284,10 +287,13 @@ fn route_table(bytes: &[u8]) -> Result<router::RouteTable, String> {
 }
 
 /// The factories of `list`, without the optional filters of unknown types.
-fn configured_filters(list: &[config::HttpFilter]) -> Result<Vec<ConfiguredFilter>, String> {
+fn configured_filters(
+  ctx: &filters::FactoryContext,
+  list: &[config::HttpFilter],
+) -> Result<Vec<ConfiguredFilter>, String> {
   let mut filters = Vec::new();
   for f in list {
-    match filters::new_factory(f)? {
+    match filters::new_factory(ctx, f)? {
       Some(factory) => filters.push(ConfiguredFilter {
         name: f.name.as_str().into(),
         disabled: f.disabled,

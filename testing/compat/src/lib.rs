@@ -1380,6 +1380,49 @@ const ROUTE_CONFIG: &str = r#"route_config:
           disabled: true
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: cors
+    domains: ["cors.example.com"]
+    typed_per_filter_config:
+      cors:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy
+        allow_origin_string_match: [{exact: "https://a.example"}, {prefix: "https://p."}]
+        allow_methods: "GET, POST"
+        allow_headers: x-a
+        expose_headers: x-e
+        max_age: "60"
+        allow_credentials: true
+    routes:
+    - match: {prefix: "/c/route"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        cors:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy
+          allow_methods: "*"
+          allow_headers: "*"
+          allow_private_network_access: true
+    - match: {prefix: "/c/strict"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        cors:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy
+          forward_not_matching_preflights: false
+    - match: {prefix: "/c/off"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        cors:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy
+          filter_enabled: {default_value: {numerator: 0}}
+    - match: {prefix: "/c/shadow"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        cors:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy
+          filter_enabled: {default_value: {numerator: 0}}
+          shadow_enabled: {default_value: {numerator: 100}}
+    - match: {prefix: "/c/direct"}
+      direct_response: {status: 200}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: mutations
     domains: ["mutations.example.com"]
     typed_per_filter_config:
@@ -2307,6 +2350,10 @@ http_filters:
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer
     max_request_bytes: 8
+- name: cors
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors
 - name: header_mutation
   disabled: true
   typed_config:

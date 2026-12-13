@@ -31,6 +31,25 @@ impl Update {
   }
 }
 
+/// A counter of a filter ported from Envoy, which Envoy names in the server's stats scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counter(Option<usize>);
+
+impl Counter {
+  /// Defines the counter while Envoy creates the network filter's configuration; a counter Envoy
+  /// did not define counts nothing.
+  pub fn define(name: &str) -> Self {
+    Self(config_env::define_root_metric(Kind::Counter, name).ok())
+  }
+
+  /// Adds one, on the downstream connection.
+  pub fn inc(&self) {
+    if let Some(id) = self.0 {
+      crate::downstream::with_connection(|c| c.update_metric(id, Update::Increment(1)));
+    }
+  }
+}
+
 /// The network filter's IDs of one filter configuration's metrics, by the IDs it gave the filter.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Ids {

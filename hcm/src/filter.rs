@@ -102,8 +102,8 @@ pub trait FilterCallbacks {
   /// Ends the stream with a local reply once the hook returns. Only the first reply counts, and
   /// none is sent from `on_local_reply` or after the stream completed.
   fn send_local_reply(&mut self, reply: LocalReply);
-  /// Sends a part of the filter's own response. The encoder filters run on it, but not this
-  /// filter's response hooks, and the upstream's response, if any, is dropped.
+  /// Sends a part of the filter's own response. Every encoder filter runs on it, this one's
+  /// included, as on a local reply, and the upstream's response, if any, is dropped.
   fn send_response(&mut self, _frame: ResponseFrame) {}
   /// Resets the stream; for HTTP/1 the connection closes.
   fn reset_stream(&mut self) {}

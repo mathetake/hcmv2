@@ -7,6 +7,7 @@ use crate::filter::{
   HeaderKind,
   HeaderMap,
   LocalReply,
+  ResponseFrame,
   RouteConfig,
 };
 
@@ -23,7 +24,10 @@ pub struct FakeCallbacks {
   pub routes: Vec<RouteConfig>,
   pub buffer_limit: Option<u64>,
   pub replies: Vec<LocalReply>,
+  pub sent: Vec<ResponseFrame>,
   pub continued: usize,
+  /// The cluster of the route, if it forwards.
+  pub cluster: Option<String>,
 }
 
 impl FakeCallbacks {
@@ -95,5 +99,13 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn route_configs(&mut self) -> Vec<RouteConfig> {
     self.routes.clone()
+  }
+
+  fn send_response(&mut self, frame: ResponseFrame) {
+    self.sent.push(frame);
+  }
+
+  fn cluster_name(&mut self) -> Option<&str> {
+    self.cluster.as_deref()
   }
 }
