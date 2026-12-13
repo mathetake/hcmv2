@@ -907,6 +907,14 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     Some((c.total, c.healthy, c.degraded))
   }
 
+  fn cluster_upstream_http_protocols(
+    &self,
+    name: &str,
+    downstream: downstream::HttpProtocol,
+  ) -> Option<Vec<downstream::HttpProtocol>> {
+    self.0.get_cluster_upstream_http_protocols(name, downstream)
+  }
+
   fn worker_index(&self) -> u32 {
     self.0.get_worker_index()
   }

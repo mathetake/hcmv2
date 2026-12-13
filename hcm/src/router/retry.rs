@@ -234,6 +234,8 @@ pub enum ResetReason {
   ConnectionTermination,
   LocalReset,
   ProtocolError,
+  RemoteReset,
+  RemoteRefusedStreamReset,
 }
 
 /// `RetryStatus`.
@@ -447,6 +449,7 @@ impl RetryState {
     (on(RETRY_ON_RESET_BEFORE_REQUEST) && !started)
       || on(RETRY_ON_RESET)
       || on(RETRY_ON_5XX | RETRY_ON_GATEWAY_ERROR)
+      || (on(RETRY_ON_REFUSED_STREAM) && reason == ResetReason::RemoteRefusedStreamReset)
   }
 
   /// `shouldRetry`: spends a retry if the request would be retried. `random` jitters the backoff.

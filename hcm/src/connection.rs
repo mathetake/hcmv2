@@ -4,7 +4,9 @@
 
 use crate::access_log::AccessLog;
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server, Http1Settings};
+use crate::codec::http2::Http2Settings;
 use crate::codec::stream::{DownstreamCodec, StreamCodec, StreamOutput};
+use crate::codec::upstream::UpstreamCodec;
 use crate::codec::{
   reason_phrase,
   request_line,
@@ -14,6 +16,7 @@ use crate::codec::{
   UnderscoreAction,
 };
 use crate::config::{AccessLogFlush, ServerHeader, TimeoutSettings};
+use crate::downstream::HttpProtocol;
 use crate::filter::HttpFilterFactory;
 use crate::filter_chain::{ChainOutput, FilterChain};
 use crate::format::{StreamInfo, UpstreamHost};
@@ -353,7 +356,7 @@ impl Upstream {
 /// the try takes the current try's place, which is `parked` here meanwhile.
 struct Hedge {
   upstream: Upstream,
-  client: Http1Client,
+  client: UpstreamCodec,
   info: UpstreamTry,
   upstream_try: Option<UpstreamId>,
   parked: bool,
@@ -448,7 +451,7 @@ pub struct Connection {
   codec: DownstreamCodec,
   /// What this connection, a stream of a multiplexed one, asks of it.
   connection_request: Option<ConnectionRequest>,
-  client: Http1Client,
+  client: UpstreamCodec,
   upstream: Upstream,
   next_upstream_id: UpstreamId,
   stream: Option<ActiveStream>,
@@ -569,7 +572,7 @@ impl Connection {
       shared,
       codec,
       connection_request: None,
-      client: Http1Client::default(),
+      client: UpstreamCodec::default(),
       upstream: Upstream::None,
       next_upstream_id: 0,
       stream: None,
@@ -678,6 +681,16 @@ impl Connection {
 
   fn is_multiplexed(&self) -> bool {
     matches!(self.codec, DownstreamCodec::Stream(_))
+  }
+
+  fn downstream_protocol(&self) -> HttpProtocol {
+    if self.is_multiplexed() {
+      HttpProtocol::Http2
+    } else if self.codec.http10() {
+      HttpProtocol::Http10
+    } else {
+      HttpProtocol::Http11
+    }
   }
 
   /// An event of the stream this multiplexed connection serves.
@@ -838,11 +851,7 @@ impl Connection {
     {
       return;
     }
-    if let Some(end) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
-      let mut head = Vec::new();
-      self.client.reencode_request_head(h, &mut head);
-      buffered.splice(.. end + 4, head);
-    }
+    self.client.rewrite_head(h, buffered);
   }
 
   /// The upstream connection `id` is ready.
@@ -865,11 +874,13 @@ impl Connection {
         if let Some(s) = self.stream.as_mut() {
           let info = &mut s.chain.state_mut().info;
           info.upstream_ready = true;
+          info.upstream_http2 = self.client.is_http2();
           // `onPoolReady` takes both from the connection.
           info.timing.upstream_connect_start = Some(asked);
           info.timing.upstream_connect_complete = Some(now);
         }
         self.auto_host_rewrite(&mut buffered);
+        self.client.start(&mut buffered);
         if let Some(s) = self.stream.as_mut() {
           s.upstream_request_started |= !buffered.is_empty();
         }
@@ -961,7 +972,7 @@ impl Connection {
       self.outlier_failure(id, failure);
     }
     self.upstream = Upstream::None;
-    self.client = Http1Client::default();
+    self.client = UpstreamCodec::default();
     let missing = failure == UpstreamFailure::ClusterNotFound;
     let mut failure = failure;
     if let Some(s) = self.stream.as_mut() {
@@ -1060,6 +1071,8 @@ impl Connection {
       let focused = self.focus(id);
       if matches!(self.upstream, Upstream::Ready { id: current } if current == id) {
         self.client.dispatch(data, end_stream);
+        let out = self.client.take_output();
+        self.write_upstream(id, out);
         self.read_upstream();
       }
       if focused {
@@ -1083,7 +1096,7 @@ impl Connection {
         self.client.dispatch(&[], true);
         self.read_upstream();
         if matches!(self.upstream, Upstream::None) {
-          self.client = Http1Client::default();
+          self.client = UpstreamCodec::default();
         }
       }
       if focused {
@@ -1185,10 +1198,11 @@ impl Connection {
           }
         },
         ClientEvent::Error(e) => {
-          let reason = if *e == CodecError::PrematureClose {
-            ResetReason::ConnectionTermination
-          } else {
-            ResetReason::ProtocolError
+          let reason = match e {
+            CodecError::PrematureClose => ResetReason::ConnectionTermination,
+            CodecError::RemoteReset => ResetReason::RemoteReset,
+            CodecError::RemoteRefusedStreamReset => ResetReason::RemoteRefusedStreamReset,
+            _ => ResetReason::ProtocolError,
           };
           let started = self.response_started();
           if !started && self.retry_on_reset(reason, false) {
@@ -1300,14 +1314,24 @@ impl Connection {
           let mut reply = if stream.chain.response_started() {
             // Envoy's HTTP/1 codec reports any failure in a response body as a protocol error,
             // but a closed tunnel as the connection's termination.
-            let (status, reason, flag) = if self.client.upgraded() {
-              (
+            let (status, reason, flag) = match e {
+              _ if self.client.upgraded() => (
                 503,
                 "connection_termination",
                 ResponseFlag::UpstreamConnectionTermination,
-              )
-            } else {
-              (502, "protocol_error", ResponseFlag::UpstreamProtocolError)
+              ),
+              CodecError::PrematureClose if self.client.is_http2() => (
+                503,
+                "connection_termination",
+                ResponseFlag::UpstreamConnectionTermination,
+              ),
+              CodecError::RemoteReset => (503, "remote_reset", ResponseFlag::UpstreamRemoteReset),
+              CodecError::RemoteRefusedStreamReset => (
+                503,
+                "remote_refused_stream_reset",
+                ResponseFlag::UpstreamRemoteReset,
+              ),
+              _ => (502, "protocol_error", ResponseFlag::UpstreamProtocolError),
             };
             stream.chain.state_mut().info.set_flag(flag);
             router_reply(
@@ -1315,6 +1339,14 @@ impl Connection {
               String::new(),
               format!("upstream_reset_after_response_started{{{reason}}}"),
             )
+          } else if let Some(reason) = match e {
+            CodecError::RemoteReset => Some("remote reset"),
+            CodecError::RemoteRefusedStreamReset => Some("remote refused stream reset"),
+            _ => None,
+          } {
+            let info = &mut stream.chain.state_mut().info;
+            info.set_flag(ResponseFlag::UpstreamRemoteReset);
+            upstream_reset_reply(503, reason, "", stream.is_retry(), stream.informational)
           } else if e == CodecError::PrematureClose {
             let info = &mut stream.chain.state_mut().info;
             info.set_flag(ResponseFlag::UpstreamConnectionTermination);
@@ -1527,7 +1559,8 @@ impl Connection {
         .stream
         .as_mut()
         .is_some_and(|s| std::mem::take(&mut s.tunnel_connect));
-    if bytes.is_empty() && !tunnel_connect {
+    let held = matches!(self.upstream, Upstream::None) && self.client.awaits_connection();
+    if bytes.is_empty() && !tunnel_connect && !held {
       return;
     }
     match &mut self.upstream {
@@ -1600,6 +1633,17 @@ impl Connection {
     }
   }
 
+  /// Writes what the upstream codec wrote on its own to the ready connection `id`.
+  fn write_upstream(&mut self, id: UpstreamId, bytes: Vec<u8>) {
+    if bytes.is_empty() {
+      return;
+    }
+    match self.actions.last_mut() {
+      Some(Action::Upstream { id: last, bytes: b }) if *last == id => b.extend_from_slice(&bytes),
+      _ => self.actions.push(Action::Upstream { id, bytes }),
+    }
+  }
+
   /// `TcpUpstream::encodeData`: the end of a tunneled request half-closes the ready connection.
   fn half_close_tunnel(&mut self) {
     let Upstream::Ready { id } = self.upstream else {
@@ -1647,11 +1691,26 @@ impl Connection {
         },
       ),
     }
-    self.client = Http1Client::default();
+    self.client = UpstreamCodec::default();
   }
 
   fn close(&mut self) {
     self.close_with(self.closing);
+  }
+
+  /// `doEndStream` drains an HTTP/1 connection whose stream is reset, and `checkForDeferredClose`
+  /// closes it with a delay, unless the response said `connection: close` and the request was
+  /// read, or an HTTP/1.0 response has no length (`shouldSkipDeferredCloseDelay`).
+  fn close_reset_http1(&mut self) {
+    let drain = self.closing || self.draining || self.last_stream || !self.codec.keep_alive();
+    let http10_sans_length = self.codec.http10()
+      && !self
+        .stream
+        .as_ref()
+        .and_then(|s| s.chain.state().response_headers.as_ref())
+        .is_some_and(|h| h.contains(b"content-length"));
+    let skip_delay = drain && (self.last_byte_received() || http10_sans_length);
+    self.close_with(!skip_delay || self.dispatching);
   }
 
   fn close_with(&mut self, delayed: bool) {
@@ -2199,6 +2258,7 @@ impl Connection {
         }
       }
       let multiplexed = self.is_multiplexed();
+      let downstream_protocol = self.downstream_protocol();
       let Some(stream) = self.stream.as_mut() else {
         return;
       };
@@ -2315,6 +2375,9 @@ impl Connection {
           stream.tunnel_connect = tunnel.is_some();
           stream.tunnel = tunnel.is_some();
           stream.tunnel_half_closed = false;
+          if let Some((_, cluster)) = &stream.forwarded {
+            self.client = upstream_codec(cluster, downstream_protocol, h, tunnel.is_some());
+          }
           encode_upstream_headers(
             &mut self.client,
             &*self.shared.env,
@@ -2470,7 +2533,11 @@ impl Connection {
         },
         ChainOutput::Reset => {
           self.shared.settings.stats.inc(Stat::DownstreamRqTxReset);
-          self.close();
+          if multiplexed {
+            self.close();
+          } else {
+            self.close_reset_http1();
+          }
           return;
         },
         ChainOutput::Recreate { response, body } => {
@@ -3705,6 +3772,7 @@ impl Connection {
       .as_ref()
       .is_some_and(|r| r.backoff_ratelimited());
     self.charge_do_retry(ratelimited);
+    let downstream_protocol = self.downstream_protocol();
     let Some(stream) = self.stream.as_mut() else {
       return;
     };
@@ -3732,7 +3800,6 @@ impl Connection {
       &timeouts,
       &self.shared.settings.router,
     );
-    self.client = Http1Client::default();
     let mut buf = Vec::new();
     let body_end = complete && trailers.is_none();
     let headers_end = body_end && !kept_frames;
@@ -3745,6 +3812,10 @@ impl Connection {
     stream.tunnel_connect = tunnel.is_some();
     stream.tunnel = tunnel.is_some();
     stream.tunnel_half_closed = false;
+    self.client = match &stream.forwarded {
+      Some((_, cluster)) => upstream_codec(cluster, downstream_protocol, h, tunnel.is_some()),
+      None => UpstreamCodec::default(),
+    };
     encode_upstream_headers(
       &mut self.client,
       &*self.shared.env,
@@ -3797,7 +3868,11 @@ impl Connection {
       return;
     };
     if stream.chain.is_reset() {
-      self.close();
+      if self.is_multiplexed() {
+        self.close();
+      } else {
+        self.close_reset_http1();
+      }
       return;
     }
     if !stream.chain.response_ended() {
@@ -4063,18 +4138,45 @@ fn tunnel_head(
   })
 }
 
+/// The codec for a try to `cluster`: HTTP/2 if the cluster's HTTP protocol options ask for it
+/// alone. Upgrades and tunnels go over HTTP/1.1.
+fn upstream_codec(
+  cluster: &str,
+  downstream: HttpProtocol,
+  h: &HeaderMap,
+  tunnel: bool,
+) -> UpstreamCodec {
+  if tunnel || upgrade::is_upgrade(h) || upgrade::is_connect(h) {
+    return UpstreamCodec::default();
+  }
+  match crate::downstream::cluster_upstream_http_protocols(cluster, downstream).as_deref() {
+    Some([HttpProtocol::Http2]) => UpstreamCodec::http2(&Http2Settings::default()),
+    _ => UpstreamCodec::default(),
+  }
+}
+
 fn encode_upstream_headers(
-  client: &mut Http1Client,
+  client: &mut UpstreamCodec,
   env: &dyn Environment,
   h: &HeaderMap,
   end_stream: bool,
   tunnel: Option<&[u8]>,
   out: &mut Vec<u8>,
 ) {
-  if let Some(head) = tunnel {
-    client.encode_tunnel(head, out);
-    return;
+  match (client, tunnel) {
+    (UpstreamCodec::Http1(c), Some(head)) => c.encode_tunnel(head, out),
+    (UpstreamCodec::Http1(c), None) => encode_http1_headers(c, env, h, end_stream, out),
+    (c, _) => c.encode_request_headers(h, end_stream, out),
   }
+}
+
+fn encode_http1_headers(
+  client: &mut Http1Client,
+  env: &dyn Environment,
+  h: &HeaderMap,
+  end_stream: bool,
+  out: &mut Vec<u8>,
+) {
   if upgrade::is_websocket(h) && !h.contains(b"sec-websocket-key") {
     client.set_websocket_nonce([env.random(), env.random()]);
   }
@@ -5317,7 +5419,7 @@ mod tests {
   fn a_filter_resets_the_stream_before_the_filters_after_it() {
     let (mut c, log) = connection_with_filters(vec![Behavior::Control, Behavior::Annotate]);
     let t = text(&c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\nx-reset: 1\r\n\r\n", false));
-    assert_eq!(t, ["CLOSE"]);
+    assert_eq!(t, ["CLOSE_DELAYED"]);
     assert_eq!(
       *log.lock().unwrap(),
       ["req_headers(true)", "complete", "complete"]
@@ -6510,7 +6612,7 @@ mod tests {
       false,
     );
     let t = text(&c.on_timer(1));
-    assert_eq!(t, vec!["UPCLOSE1", "CLOSE"]);
+    assert_eq!(t, vec!["UPCLOSE1", "CLOSE_DELAYED"]);
   }
 
   #[test]
@@ -6615,7 +6717,11 @@ mod tests {
     let a = c.on_upstream_data(1, b"c", false);
     let idle = last_timer(&a);
     let t = text(&c.on_timer(idle));
-    assert_eq!(t, vec!["UPCLOSE1", "CLOSE"], "a started response is reset");
+    assert_eq!(
+      t,
+      vec!["UPCLOSE1", "CLOSE_DELAYED"],
+      "a started response is reset"
+    );
     assert!(log
       .lock()
       .unwrap()
@@ -7287,7 +7393,7 @@ mod tests {
     send(&mut c, GET, 1);
     let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab", false));
     assert_eq!(t.len(), 1);
-    assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE"]);
+    assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE_DELAYED"]);
   }
 
   /// What outlier detection gets of a request whose upstream connection becomes ready and answers
@@ -8092,11 +8198,51 @@ mod tests {
     let (mut c, log) = connection(Behavior::Pass);
     send(&mut c, GET, 1);
     c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
-    assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE"]);
+    assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE_DELAYED"]);
     assert_eq!(
       log.lock().unwrap()[2 ..],
       ["resp_body(false)", "local_reply(502)", "complete"]
     );
+  }
+
+  #[test]
+  fn a_reset_closes_at_once_when_the_connection_was_to_close_after_the_whole_request() {
+    let (mut c, _) = connection(Behavior::Pass);
+    send(
+      &mut c,
+      b"GET / HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n",
+      1,
+    );
+    c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+    assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE"]);
+  }
+
+  #[test]
+  fn a_reset_before_the_whole_request_closes_with_a_delay() {
+    let (mut c, _) = connection(Behavior::Pass);
+    send(
+      &mut c,
+      b"POST / HTTP/1.1\r\nhost: h\r\nconnection: close\r\ncontent-length: 5\r\n\r\nab",
+      1,
+    );
+    c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+    assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE_DELAYED"]);
+  }
+
+  #[test]
+  fn a_reset_of_an_http10_response_without_a_length_closes_at_once() {
+    let mut c = http10_connection();
+    send(
+      &mut c,
+      b"POST / HTTP/1.0\r\nhost: h\r\ncontent-length: 5\r\n\r\nab",
+      1,
+    );
+    c.on_upstream_data(
+      1,
+      b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n",
+      false,
+    );
+    assert_eq!(text(&c.on_upstream_close(1)), vec!["CLOSE"]);
   }
 
   #[test]
@@ -8106,7 +8252,7 @@ mod tests {
     c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
     assert_eq!(
       text(&c.on_upstream_data(1, b"", true)),
-      vec!["CLOSE", "UPCLOSE1"]
+      vec!["CLOSE_DELAYED", "UPCLOSE1"]
     );
   }
 
@@ -8563,7 +8709,7 @@ mod tests {
     let a = fire(&mut c, &clock, 1600, 3);
     assert_eq!(
       text(&a),
-      ["UPCLOSE1", "CLOSE"],
+      ["UPCLOSE1", "CLOSE_DELAYED"],
       "a started response is reset"
     );
     assert!(log
@@ -10006,7 +10152,7 @@ mod tests {
       c.on_downstream_data(LIMITED, false);
       let token = duration_timer(&c.on_upstream_ready(1)).unwrap();
       c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab", false);
-      assert_eq!(text(&c.on_timer(token)), vec!["UPCLOSE1", "CLOSE"]);
+      assert_eq!(text(&c.on_timer(token)), vec!["UPCLOSE1", "CLOSE_DELAYED"]);
     }
 
     #[test]
@@ -12710,6 +12856,87 @@ mod tests {
     }
 
     #[test]
+    fn a_response_ends_after_a_local_reply_on_another_stream() {
+      let (mut c, _) = manager_with(vec![Behavior::Deny], route_to("backend"), http2_settings());
+      c.start();
+      let mut client = TestClient::new();
+      let (mut first, _) = client.request(get("/1"), true);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      let denied = http::Request::builder()
+        .uri("http://h/2")
+        .header("x-deny", "1")
+        .body(())
+        .unwrap();
+      let (mut second, _) = client.request(denied, true);
+      exchange(&mut c, &mut client);
+      assert_eq!(response(&mut second).0, 403);
+      let a = c.on_upstream_data(
+        S1,
+        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: keep-alive\r\n\r\nok",
+        false,
+      );
+      deliver(a, &mut client);
+      let (status, _, data, ended) = response(&mut first);
+      assert_eq!((status, data.as_slice(), ended), (200, &b"ok"[..], true));
+    }
+
+    /// The type, flags and stream of each frame in `bytes`.
+    fn frames(bytes: &[u8]) -> Vec<(u8, u8, u32)> {
+      let mut out = Vec::new();
+      let mut rest = bytes;
+      while rest.len() >= 9 {
+        let len = u32::from_be_bytes([0, rest[0], rest[1], rest[2]]) as usize;
+        let stream = u32::from_be_bytes([rest[5], rest[6], rest[7], rest[8]]) & 0x7fff_ffff;
+        out.push((rest[3], rest[4], stream));
+        rest = &rest[9 + len ..];
+      }
+      out
+    }
+
+    #[test]
+    fn a_response_ends_for_a_client_that_never_acks_settings() {
+      let (mut c, _) = manager_with(vec![Behavior::Deny], route_to("backend"), http2_settings());
+      c.start();
+      let mut client = TestClient::new();
+      let _first = client.request(get("/1"), true);
+      let mut wire = Vec::new();
+      let a = c.on_downstream_data(&client.output(), false);
+      for a in a {
+        if let Action::Downstream(b) = a {
+          wire.extend(b);
+        }
+      }
+      c.on_upstream_ready(S1);
+      let denied = http::Request::builder()
+        .uri("http://h/2")
+        .header("x-deny", "1")
+        .body(())
+        .unwrap();
+      let _second = client.request(denied, true);
+      for a in c.on_downstream_data(&client.output(), false) {
+        if let Action::Downstream(b) = a {
+          wire.extend(b);
+        }
+      }
+      for a in c.on_upstream_data(
+        S1,
+        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: keep-alive\r\n\r\nok",
+        false,
+      ) {
+        if let Action::Downstream(b) = a {
+          wire.extend(b);
+        }
+      }
+      let on_first: Vec<_> = frames(&wire)
+        .into_iter()
+        .filter(|f| f.2 == 1)
+        .map(|f| (f.0, f.1 & 1))
+        .collect();
+      assert_eq!(on_first.last(), Some(&(0, 1)), "{on_first:?}");
+    }
+
+    #[test]
     fn the_client_resetting_a_stream_ends_it() {
       let mut c = manager();
       c.start();
@@ -12978,6 +13205,245 @@ mod tests {
       let a = c.on_timer(tokens[1]);
       deliver(a, &mut client);
       assert_eq!(response(&mut second).0, 408);
+    }
+  }
+
+  mod upstream_http2 {
+    use super::*;
+    use crate::codec::http2::{Http2Event, Http2Server};
+    use crate::downstream::tests::FakeConnection;
+
+    fn http2_backend() -> FakeConnection {
+      FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        ..FakeConnection::default()
+      }
+    }
+
+    fn upstream_bytes(actions: &[Action], id: UpstreamId) -> Vec<u8> {
+      actions
+        .iter()
+        .filter_map(|a| match a {
+          Action::Upstream { id: i, bytes } if *i == id => Some(bytes.clone()),
+          _ => None,
+        })
+        .flatten()
+        .collect()
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+      let mut h = HeaderMap::new();
+      for (k, v) in pairs {
+        h.add(k.as_bytes(), v.as_bytes());
+      }
+      h
+    }
+
+    /// Sends `request` to the HTTP/2 cluster, and gives the upstream server what came on the
+    /// ready connection 1.
+    fn forward(c: &mut Connection, d: &mut FakeConnection, request: &[u8]) -> Http2Server {
+      let a = crate::downstream::scoped(d, || c.on_downstream_data(request, false));
+      assert_eq!(text(&a), ["CONNECT1:backend"]);
+      let a = crate::downstream::scoped(d, || c.on_upstream_ready(1));
+      let mut server = Http2Server::new(&Http2Settings::default());
+      server.dispatch(&upstream_bytes(&a, 1), false);
+      server
+    }
+
+    fn events(server: &mut Http2Server) -> Vec<Http2Event> {
+      std::iter::from_fn(|| server.poll()).collect()
+    }
+
+    #[test]
+    fn a_request_goes_to_an_http2_cluster_over_http2() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = http2_backend();
+      let mut server = forward(
+        &mut c,
+        &mut d,
+        b"POST /a?b=1 HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\nx-a: 1\r\n\r\nhi",
+      );
+      assert!(c.stream.as_ref().unwrap().chain.state().info.upstream_http2);
+      assert_eq!(
+        events(&mut server),
+        [
+          Http2Event::Headers {
+            stream: 1,
+            headers: headers(&[
+              (":method", "POST"),
+              (":scheme", "http"),
+              (":authority", "h"),
+              (":path", "/a?b=1"),
+              ("content-length", "2"),
+              ("x-a", "1"),
+              ("x-forwarded-proto", "http"),
+              ("x-request-id", "RID"),
+              ("x-envoy-expected-rq-timeout-ms", "15000"),
+            ]),
+            end_stream: false,
+          },
+          // The body and its end come apart, as the downstream codec decodes them.
+          Http2Event::Data {
+            stream: 1,
+            data: b"hi".to_vec(),
+            end_stream: false,
+          },
+          Http2Event::Data {
+            stream: 1,
+            data: Vec::new(),
+            end_stream: true,
+          },
+        ]
+      );
+      server.encode_headers(1, &headers(&[(":status", "200"), ("x-r", "1")]), false);
+      server.encode_data(1, b"ok", false);
+      server.encode_trailers(1, &headers(&[("x-t", "2")]));
+      let a = crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(1, &server.take_output(), false)
+      });
+      let t = text(&a);
+      // The client acknowledges the server's settings first.
+      assert!(t[0].starts_with("UP1:"), "{t:?}");
+      assert!(
+        t[1].starts_with("DOWN:HTTP/1.1 200 OK\r\nx-r: 1\r\n"),
+        "{t:?}"
+      );
+      assert!(t.concat().contains("2\r\nok\r\nDOWN:0\r\n\r\n"), "{t:?}");
+      // The connection carries its one stream, and is not pooled again.
+      assert_eq!(t.last().map(String::as_str), Some("UPCLOSE1"));
+    }
+
+    #[test]
+    fn a_body_on_a_head_response_closes_with_a_delay() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = http2_backend();
+      let mut server = forward(&mut c, &mut d, b"HEAD / HTTP/1.1\r\nhost: h\r\n\r\n");
+      assert_eq!(events(&mut server).len(), 1);
+      server.encode_headers(
+        1,
+        &headers(&[(":status", "200"), ("content-length", "2")]),
+        false,
+      );
+      server.encode_data(1, b"ok", true);
+      let a = crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(1, &server.take_output(), false)
+      });
+      let t = text(&a);
+      assert!(
+        t.iter().any(|t| t.starts_with("DOWN:HTTP/1.1 200 OK\r\n")),
+        "{t:?}"
+      );
+      assert!(t.contains(&"CLOSE_DELAYED".to_string()), "{t:?}");
+    }
+
+    #[test]
+    fn a_reset_after_the_headers_closes_with_a_delay() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = http2_backend();
+      let mut server = forward(&mut c, &mut d, GET);
+      assert_eq!(events(&mut server).len(), 1);
+      server.encode_headers(
+        1,
+        &headers(&[(":status", "200"), ("content-length", "2")]),
+        false,
+      );
+      server.reset(1);
+      let a = crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(1, &server.take_output(), false)
+      });
+      let t = text(&a);
+      assert!(t.contains(&"CLOSE_DELAYED".to_string()), "{t:?}");
+    }
+
+    #[test]
+    fn a_cluster_without_http2_gets_http1() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = FakeConnection::default();
+      let a = crate::downstream::scoped(&mut d, || c.on_downstream_data(GET, false));
+      assert_eq!(text(&a), ["CONNECT1:backend"]);
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready(1));
+      assert!(text(&a)[0].starts_with("UP1:GET / HTTP/1.1\r\n"));
+      assert!(!c.stream.as_ref().unwrap().chain.state().info.upstream_http2);
+    }
+
+    #[test]
+    fn upgrades_tunnels_and_unknown_clusters_go_over_http1() {
+      let mut d = http2_backend();
+      let get = headers(&[(":method", "GET"), (":path", "/")]);
+      let mut upgrade = get.clone();
+      upgrade.add(b"connection", b"upgrade");
+      upgrade.add(b"upgrade", b"websocket");
+      let connect = headers(&[(":method", "CONNECT"), (":authority", "h:443")]);
+      let http2 = |cluster: &str, h: &HeaderMap, tunnel: bool| {
+        upstream_codec(cluster, HttpProtocol::Http11, h, tunnel).is_http2()
+      };
+      crate::downstream::scoped(&mut d, || {
+        assert!(http2("backend", &get, false));
+        assert!(!http2("backend", &get, true));
+        assert!(!http2("backend", &upgrade, false));
+        assert!(!http2("backend", &connect, false));
+        assert!(!http2("other", &get, false));
+      });
+      // Without a connection, the cluster cannot be asked.
+      assert!(!http2("backend", &get, false));
+    }
+
+    #[test]
+    fn window_updates_go_upstream() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = http2_backend();
+      let mut server = forward(&mut c, &mut d, GET);
+      events(&mut server);
+      server.encode_headers(1, &headers(&[(":status", "200")]), false);
+      // More than half the stream window: the client gives it back.
+      server.encode_data(1, &vec![b'a'; 9 * 1024 * 1024], false);
+      let a = crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(1, &server.take_output(), false)
+      });
+      assert!(!upstream_bytes(&a, 1).is_empty());
+    }
+
+    #[test]
+    fn an_upstream_reset_gets_the_routers_reply() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = http2_backend();
+      let mut server = forward(&mut c, &mut d, GET);
+      events(&mut server);
+      server.reset(1);
+      let a = crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(1, &server.take_output(), false)
+      });
+      let t = text(&a).concat();
+      assert!(
+        t.contains("DOWN:HTTP/1.1 503 Service Unavailable\r\n"),
+        "{t}"
+      );
+      assert!(
+        t.contains(
+          "upstream connect error or disconnect/reset before headers. reset reason: remote reset"
+        ),
+        "{t}"
+      );
+    }
+
+    #[test]
+    fn a_refused_stream_is_retried_on_refused_stream() {
+      let routes = routes_with(|a| {
+        a.retry_policy = Some(crate::with(|p: &mut RetryPolicyProto| {
+          p.retry_on = "refused-stream".to_string();
+        }))
+      });
+      let (mut c, _) = connection_with_routes(Behavior::Pass, routes);
+      let mut d = http2_backend();
+      let mut server = forward(&mut c, &mut d, GET);
+      events(&mut server);
+      // RST_STREAM(1, REFUSED_STREAM).
+      let mut bytes = server.take_output();
+      bytes.extend_from_slice(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 7]);
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_data(1, &bytes, false));
+      let t = text(&a);
+      assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+      assert!(!t.concat().contains("DOWN:"), "{t:?}");
     }
   }
 }

@@ -10,6 +10,9 @@ use envoy_proxy_dynamic_modules_rust_sdk::abi::{
 use std::cell::Cell;
 use std::ptr::NonNull;
 
+pub type HttpProtocol =
+  envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_http_protocol;
+
 pub trait DownstreamConnection {
   /// `get_filter_state_bytes` of the connection's filter state.
   fn filter_state_bytes(&self, key: &str) -> Option<Vec<u8>>;
@@ -25,6 +28,12 @@ pub trait DownstreamConnection {
   fn cluster_exists(&self, name: &str) -> bool;
   /// The cluster's total, healthy and degraded hosts at `priority`, if it has the priority.
   fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)>;
+  /// The versions of HTTP the cluster's HTTP protocol options pick for a request of `downstream`.
+  fn cluster_upstream_http_protocols(
+    &self,
+    name: &str,
+    downstream: HttpProtocol,
+  ) -> Option<Vec<HttpProtocol>>;
   /// The index of the worker thread the connection runs on.
   fn worker_index(&self) -> u32;
   /// Updates the network filter's metric `id`.
@@ -90,6 +99,13 @@ pub fn cluster_host_count(name: &str, priority: u32) -> Option<(usize, usize, us
   with_connection(|c| c.cluster_host_count(name, priority)).flatten()
 }
 
+pub fn cluster_upstream_http_protocols(
+  name: &str,
+  downstream: HttpProtocol,
+) -> Option<Vec<HttpProtocol>> {
+  with_connection(|c| c.cluster_upstream_http_protocols(name, downstream)).flatten()
+}
+
 pub fn worker_index() -> u32 {
   with_connection(|c| c.worker_index()).unwrap_or(0)
 }
@@ -112,6 +128,8 @@ pub(crate) mod tests {
     pub missing_clusters: Vec<String>,
     /// Each cluster's host counts by priority.
     pub host_counts: HashMap<String, Vec<(usize, usize, usize)>>,
+    /// The clusters whose HTTP protocol options ask for HTTP/2.
+    pub http2_clusters: Vec<String>,
     pub worker_index: u32,
     /// The metrics updated, by the network filter's IDs.
     pub metrics: Vec<(usize, Update)>,
@@ -160,6 +178,23 @@ pub(crate) mod tests {
 
     fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)> {
       self.host_counts.get(name)?.get(priority as usize).copied()
+    }
+
+    fn cluster_upstream_http_protocols(
+      &self,
+      name: &str,
+      _downstream: HttpProtocol,
+    ) -> Option<Vec<HttpProtocol>> {
+      if !self.cluster_exists(name) {
+        return None;
+      }
+      Some(vec![
+        if self.http2_clusters.iter().any(|c| c == name) {
+          HttpProtocol::Http2
+        } else {
+          HttpProtocol::Http11
+        },
+      ])
     }
 
     fn worker_index(&self) -> u32 {

@@ -1,7 +1,8 @@
 //! The downstream HTTP/2 codec: the `h2` crate's server, driven sans-IO over in-memory buffers.
 //! Every call drives the connection until it can't progress, so a no-op waker is enough.
 
-use super::StreamId;
+use super::http1::ClientEvent;
+use super::{CodecError, StreamId};
 use crate::headers::HeaderMap;
 use bytes::Bytes;
 use h2::server::{Connection, Handshake, SendResponse};
@@ -479,6 +480,358 @@ impl Http2Server {
     }
     progress
   }
+}
+
+/// What the client holds until its connection is ready.
+enum Held {
+  Headers(HeaderMap, bool),
+  Data(Vec<u8>, bool),
+  Trailers(HeaderMap),
+}
+
+/// The upstream HTTP/2 codec: the `h2` crate's client, sending one request on its connection.
+/// Until the connection is ready, it holds the request, which it starts once [`Self::start`] is
+/// called.
+pub struct Http2Client {
+  settings: Http2Settings,
+  io: MemIo,
+  conn: Option<h2::client::Connection<MemIo, Bytes>>,
+  /// Kept while the request is in flight: dropping it can close the connection.
+  _send: Option<h2::client::SendRequest<Bytes>>,
+  response: Option<h2::client::ResponseFuture>,
+  body: Option<SendStream<Bytes>>,
+  recv: Option<RecvStream>,
+  held: Vec<Held>,
+  started: bool,
+  events: VecDeque<ClientEvent>,
+  /// The response ended, or the stream failed: nothing more comes.
+  done: bool,
+}
+
+type ClientHandshakeFuture = dyn Future<
+  Output = Result<
+    (
+      h2::client::SendRequest<Bytes>,
+      h2::client::Connection<MemIo, Bytes>,
+    ),
+    h2::Error,
+  >,
+>;
+
+impl Http2Client {
+  pub fn new(settings: &Http2Settings) -> Self {
+    Self {
+      settings: settings.clone(),
+      io: MemIo::default(),
+      conn: None,
+      _send: None,
+      response: None,
+      body: None,
+      recv: None,
+      held: Vec::new(),
+      started: false,
+      events: VecDeque::new(),
+      done: false,
+    }
+  }
+
+  /// The client holds a request for a connection it does not have yet.
+  pub fn awaits_connection(&self) -> bool {
+    !self.started && !self.held.is_empty()
+  }
+
+  /// Replaces the held request headers, as a host rewrite does once the host is known.
+  pub fn rewrite_head(&mut self, headers: &HeaderMap) {
+    for held in &mut self.held {
+      if let Held::Headers(h, _) = held {
+        *h = headers.clone();
+      }
+    }
+  }
+
+  pub fn encode_request_headers(
+    &mut self,
+    headers: &HeaderMap,
+    end_stream: bool,
+    out: &mut Vec<u8>,
+  ) {
+    if !self.started {
+      self.held.push(Held::Headers(headers.clone(), end_stream));
+      return;
+    }
+    self.send_headers(headers, end_stream);
+    self.flush(out);
+  }
+
+  pub fn encode_request_data(&mut self, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
+    if !self.started {
+      self.held.push(Held::Data(data.to_vec(), end_stream));
+      return;
+    }
+    if let Some(body) = self.body.as_mut() {
+      let _ = body.send_data(Bytes::copy_from_slice(data), end_stream);
+    }
+    self.flush(out);
+  }
+
+  pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {
+    if !self.started {
+      self.held.push(Held::Trailers(trailers.clone()));
+      return;
+    }
+    if let Some(body) = self.body.as_mut() {
+      let _ = body.send_trailers(header_map(trailers));
+    }
+    self.flush(out);
+  }
+
+  /// The connection is ready: the client starts it and sends what it held.
+  pub fn start(&mut self, out: &mut Vec<u8>) {
+    if self.started {
+      return;
+    }
+    self.started = true;
+    let mut builder = h2::client::Builder::new();
+    builder
+      .enable_push(false)
+      .initial_window_size(self.settings.initial_stream_window_size)
+      .initial_connection_window_size(self.settings.initial_connection_window_size)
+      .header_table_size(self.settings.hpack_table_size)
+      .max_header_list_size(self.settings.max_header_list_size);
+    let mut handshake: Pin<Box<ClientHandshakeFuture>> =
+      Box::pin(builder.handshake(self.io.clone()));
+    let mut cx = Context::from_waker(Waker::noop());
+    match handshake.as_mut().poll(&mut cx) {
+      Poll::Ready(Ok((send, conn))) => {
+        self._send = Some(send);
+        self.conn = Some(conn);
+      },
+      _ => {
+        self.fail(CodecError::BadRequest("http2.handshake_failed"));
+        return;
+      },
+    }
+    for held in std::mem::take(&mut self.held) {
+      match held {
+        Held::Headers(h, end_stream) => self.send_headers(&h, end_stream),
+        Held::Data(data, end_stream) => {
+          if let Some(body) = self.body.as_mut() {
+            let _ = body.send_data(Bytes::from(data), end_stream);
+          }
+        },
+        Held::Trailers(t) => {
+          if let Some(body) = self.body.as_mut() {
+            let _ = body.send_trailers(header_map(&t));
+          }
+        },
+      }
+    }
+    self.flush(out);
+  }
+
+  fn send_headers(&mut self, headers: &HeaderMap, end_stream: bool) {
+    let Some(send) = self._send.as_mut() else {
+      return;
+    };
+    let Some(request) = request(headers) else {
+      self.fail(CodecError::BadRequest("http2.invalid_request"));
+      return;
+    };
+    match send.send_request(request, end_stream) {
+      Ok((response, body)) => {
+        self.response = Some(response);
+        self.body = (!end_stream).then_some(body);
+      },
+      Err(e) => self.fail(stream_error(&e)),
+    }
+  }
+
+  fn flush(&mut self, out: &mut Vec<u8>) {
+    self.drive();
+    out.append(&mut self.io.pipe().output);
+  }
+
+  /// Bytes from the upstream; `end_stream` says the connection closed.
+  pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
+    {
+      let mut p = self.io.pipe();
+      p.input.extend_from_slice(data);
+      p.eof |= end_stream;
+    }
+    self.drive();
+  }
+
+  /// What the codec wrote that the upstream still has to get, such as window updates.
+  pub fn take_output(&mut self) -> Vec<u8> {
+    std::mem::take(&mut self.io.pipe().output)
+  }
+
+  pub fn poll(&mut self) -> Option<ClientEvent> {
+    self.events.pop_front()
+  }
+
+  pub fn is_idle(&self) -> bool {
+    self.events.is_empty()
+  }
+
+  fn drive(&mut self) {
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+      if let Some(conn) = self.conn.as_mut() {
+        match Pin::new(conn).poll(&mut cx) {
+          Poll::Ready(Ok(())) => self.conn = None,
+          Poll::Ready(Err(e)) => {
+            self.conn = None;
+            if !self.done {
+              self.fail(connection_error(&e));
+            }
+          },
+          Poll::Pending => {},
+        }
+      }
+      if !self.read_response(&mut cx) {
+        break;
+      }
+    }
+    if self.conn.is_none() && self.started && !self.done {
+      self.fail(CodecError::PrematureClose);
+    }
+  }
+
+  fn read_response(&mut self, cx: &mut Context<'_>) -> bool {
+    if self.done {
+      return false;
+    }
+    let mut progress = false;
+    if let Some(f) = self.response.as_mut() {
+      while let Poll::Ready(Some(Ok(r))) = f.poll_informational(cx) {
+        progress = true;
+        self
+          .events
+          .push_back(ClientEvent::Informational(response_headers(&r)));
+      }
+      match Pin::new(f).poll(cx) {
+        Poll::Ready(Ok(r)) => {
+          progress = true;
+          self.response = None;
+          let headers = response_headers(&r);
+          let recv = r.into_body();
+          let end_stream = recv.is_end_stream();
+          self.events.push_back(ClientEvent::Headers {
+            headers,
+            end_stream,
+          });
+          if end_stream {
+            self.done = true;
+            return true;
+          }
+          self.recv = Some(recv);
+        },
+        Poll::Ready(Err(e)) => {
+          self.fail(stream_error(&e));
+          return true;
+        },
+        Poll::Pending => return progress,
+      }
+    }
+    while let Some(recv) = self.recv.as_mut() {
+      match recv.poll_data(cx) {
+        Poll::Ready(Some(Ok(data))) => {
+          progress = true;
+          let _ = recv.flow_control().release_capacity(data.len());
+          let end_stream = recv.is_end_stream();
+          self.events.push_back(ClientEvent::Data {
+            data: data.to_vec(),
+            end_stream,
+          });
+          if end_stream {
+            self.recv = None;
+            self.done = true;
+          }
+        },
+        Poll::Ready(Some(Err(e))) => {
+          self.fail(stream_error(&e));
+          return true;
+        },
+        Poll::Ready(None) => match recv.poll_trailers(cx) {
+          Poll::Ready(Ok(trailers)) => {
+            progress = true;
+            self.events.push_back(match trailers {
+              Some(t) => ClientEvent::Trailers(headers_of(&t)),
+              None => ClientEvent::Data {
+                data: Vec::new(),
+                end_stream: true,
+              },
+            });
+            self.recv = None;
+            self.done = true;
+          },
+          Poll::Ready(Err(e)) => {
+            self.fail(stream_error(&e));
+            return true;
+          },
+          Poll::Pending => break,
+        },
+        Poll::Pending => break,
+      }
+    }
+    progress
+  }
+
+  fn fail(&mut self, error: CodecError) {
+    self.done = true;
+    self.response = None;
+    self.recv = None;
+    self.body = None;
+    self.events.push_back(ClientEvent::Error(error));
+  }
+}
+
+/// What a failed stream tells the router.
+fn stream_error(e: &h2::Error) -> CodecError {
+  match e.reason() {
+    Some(Reason::REFUSED_STREAM) if e.is_remote() => CodecError::RemoteRefusedStreamReset,
+    Some(_) if e.is_reset() && e.is_remote() => CodecError::RemoteReset,
+    _ => connection_error(e),
+  }
+}
+
+/// What a failed connection tells the router.
+fn connection_error(e: &h2::Error) -> CodecError {
+  if e.is_library() || (e.is_go_away() && e.reason() != Some(Reason::NO_ERROR)) {
+    CodecError::BadRequest("http2.protocol_error")
+  } else {
+    CodecError::PrematureClose
+  }
+}
+
+fn response_headers<T>(r: &http::Response<T>) -> HeaderMap {
+  let mut headers = HeaderMap::new();
+  headers.add(b":status", r.status().as_str().as_bytes());
+  for (name, value) in r.headers() {
+    headers.add(name.as_str().as_bytes(), value.as_bytes());
+  }
+  headers
+}
+
+/// The request for `h2`, with the pseudo-headers in the URI.
+fn request(h: &HeaderMap) -> Option<http::Request<()>> {
+  let method = http::Method::from_bytes(h.get(b":method")?).ok()?;
+  let authority = h.get(b":authority").or_else(|| h.get(b"host"));
+  let path = h.get(b":path").unwrap_or(b"/");
+  let mut uri = http::Uri::builder();
+  if let Some(a) = authority {
+    uri = uri
+      .scheme(h.get(b":scheme").unwrap_or(b"http"))
+      .authority(a);
+  }
+  let mut request = http::Request::new(());
+  *request.method_mut() = method;
+  *request.uri_mut() = uri.path_and_query(path).build().ok()?;
+  let mut without_host = h.clone();
+  without_host.remove(b"host");
+  *request.headers_mut() = header_map(&without_host);
+  Some(request)
 }
 
 fn headers_of(h: &http::HeaderMap) -> HeaderMap {
@@ -1079,5 +1432,327 @@ mod tests {
     s.take_output();
     s.shutdown_notice();
     assert!(s.take_output().is_empty());
+  }
+}
+
+#[cfg(test)]
+mod client_tests {
+  use super::*;
+
+  /// An [`Http2Client`] talking to an [`Http2Server`] through memory.
+  struct Upstream {
+    client: Http2Client,
+    server: Http2Server,
+  }
+
+  impl Upstream {
+    fn new() -> Self {
+      Self::with(&Http2Settings::default())
+    }
+
+    fn with(settings: &Http2Settings) -> Self {
+      Self {
+        client: Http2Client::new(settings),
+        server: Http2Server::new(&Http2Settings::default()),
+      }
+    }
+
+    /// Starts the client with the request it holds, and moves bytes until neither side writes.
+    fn start(&mut self) {
+      let mut out = Vec::new();
+      self.client.start(&mut out);
+      self.server.dispatch(&out, false);
+      self.shuttle();
+    }
+
+    fn shuttle(&mut self) {
+      for _ in 0 .. 100 {
+        let to_client = self.server.take_output();
+        let to_server = self.client.take_output();
+        if to_client.is_empty() && to_server.is_empty() {
+          return;
+        }
+        self.client.dispatch(&to_client, false);
+        self.server.dispatch(&to_server, false);
+      }
+      panic!("the peers keep writing");
+    }
+
+    fn server_events(&mut self) -> Vec<Http2Event> {
+      std::iter::from_fn(|| self.server.poll()).collect()
+    }
+
+    fn client_events(&mut self) -> Vec<ClientEvent> {
+      std::iter::from_fn(|| self.client.poll()).collect()
+    }
+  }
+
+  fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for (k, v) in pairs {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    h
+  }
+
+  fn get() -> HeaderMap {
+    headers(&[
+      (":method", "GET"),
+      (":scheme", "http"),
+      (":authority", "h"),
+      (":path", "/p?q=1"),
+    ])
+  }
+
+  const S1: StreamId = 1;
+
+  #[test]
+  fn the_request_waits_for_the_connection() {
+    let mut u = Upstream::new();
+    let mut out = Vec::new();
+    let mut h = headers(&[
+      (":method", "POST"),
+      (":scheme", "http"),
+      (":authority", "h"),
+      (":path", "/p"),
+      ("host", "h"),
+      ("connection", "keep-alive"),
+      ("te", "trailers"),
+      ("x-a", "1"),
+    ]);
+    u.client.encode_request_headers(&h, false, &mut out);
+    u.client.encode_request_data(b"ab", false, &mut out);
+    u.client
+      .encode_request_trailers(&headers(&[("x-t", "2")]), &mut out);
+    assert!(out.is_empty());
+    assert!(u.client.awaits_connection());
+    h.set_in_place(b":authority", b"rewritten");
+    u.client.rewrite_head(&h);
+    u.start();
+    assert!(!u.client.awaits_connection());
+    assert_eq!(
+      u.server_events(),
+      [
+        Http2Event::Headers {
+          stream: S1,
+          headers: headers(&[
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":authority", "rewritten"),
+            (":path", "/p"),
+            ("te", "trailers"),
+            ("x-a", "1"),
+          ]),
+          end_stream: false,
+        },
+        Http2Event::Data {
+          stream: S1,
+          data: b"ab".to_vec(),
+          end_stream: false,
+        },
+        Http2Event::Trailers {
+          stream: S1,
+          trailers: headers(&[("x-t", "2")]),
+        },
+      ]
+    );
+  }
+
+  #[test]
+  fn the_request_goes_at_once_after_the_start() {
+    let mut u = Upstream::new();
+    let mut out = Vec::new();
+    u.client.encode_request_headers(&get(), false, &mut out);
+    u.start();
+    u.server_events();
+    u.client.encode_request_data(b"x", true, &mut out);
+    assert!(!out.is_empty());
+    u.server.dispatch(&out, false);
+    assert_eq!(
+      u.server_events(),
+      [Http2Event::Data {
+        stream: S1,
+        data: b"x".to_vec(),
+        end_stream: true,
+      }]
+    );
+  }
+
+  #[test]
+  fn responses_come_as_events() {
+    let mut u = Upstream::new();
+    u.client
+      .encode_request_headers(&get(), true, &mut Vec::new());
+    u.start();
+    u.server_events();
+    u.server
+      .encode_informational(S1, &headers(&[(":status", "103"), ("link", "</a>")]));
+    u.server.encode_headers(
+      S1,
+      &headers(&[(":status", "200"), ("x-r", "1"), ("connection", "close")]),
+      false,
+    );
+    u.server.encode_data(S1, b"ok", false);
+    u.server
+      .encode_trailers(S1, &headers(&[("grpc-status", "0")]));
+    u.shuttle();
+    assert_eq!(
+      u.client_events(),
+      [
+        ClientEvent::Informational(headers(&[(":status", "103"), ("link", "</a>")])),
+        ClientEvent::Headers {
+          headers: headers(&[(":status", "200"), ("x-r", "1")]),
+          end_stream: false,
+        },
+        ClientEvent::Data {
+          data: b"ok".to_vec(),
+          end_stream: false,
+        },
+        ClientEvent::Trailers(headers(&[("grpc-status", "0")])),
+      ]
+    );
+    assert!(u.client.is_idle());
+  }
+
+  #[test]
+  fn a_response_can_end_with_its_headers_or_an_empty_frame() {
+    let mut u = Upstream::new();
+    u.client
+      .encode_request_headers(&get(), true, &mut Vec::new());
+    u.start();
+    u.server
+      .encode_headers(S1, &headers(&[(":status", "204")]), true);
+    u.shuttle();
+    assert_eq!(
+      u.client_events(),
+      [ClientEvent::Headers {
+        headers: headers(&[(":status", "204")]),
+        end_stream: true,
+      }]
+    );
+
+    let mut u = Upstream::new();
+    u.client
+      .encode_request_headers(&get(), true, &mut Vec::new());
+    u.start();
+    u.server
+      .encode_headers(S1, &headers(&[(":status", "200")]), false);
+    u.server.encode_data(S1, b"", true);
+    u.shuttle();
+    assert_eq!(
+      u.client_events(),
+      [
+        ClientEvent::Headers {
+          headers: headers(&[(":status", "200")]),
+          end_stream: false,
+        },
+        ClientEvent::Data {
+          data: Vec::new(),
+          end_stream: true,
+        },
+      ]
+    );
+  }
+
+  #[test]
+  fn a_reset_stream_is_a_remote_reset() {
+    let mut u = Upstream::new();
+    u.client
+      .encode_request_headers(&get(), true, &mut Vec::new());
+    u.start();
+    u.server.reset(S1);
+    u.shuttle();
+    assert_eq!(
+      u.client_events(),
+      [ClientEvent::Error(CodecError::RemoteReset)]
+    );
+  }
+
+  #[test]
+  fn a_refused_stream_is_told_apart() {
+    let mut u = Upstream::new();
+    u.client
+      .encode_request_headers(&get(), true, &mut Vec::new());
+    u.start();
+    // RST_STREAM(1, REFUSED_STREAM).
+    u.client
+      .dispatch(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 7], false);
+    assert_eq!(
+      u.client_events(),
+      [ClientEvent::Error(CodecError::RemoteRefusedStreamReset)]
+    );
+  }
+
+  #[test]
+  fn a_closed_connection_ends_the_response_early() {
+    let mut u = Upstream::new();
+    u.client
+      .encode_request_headers(&get(), true, &mut Vec::new());
+    u.start();
+    u.server
+      .encode_headers(S1, &headers(&[(":status", "200")]), false);
+    u.shuttle();
+    u.client_events();
+    u.client.dispatch(&[], true);
+    assert_eq!(
+      u.client_events(),
+      [ClientEvent::Error(CodecError::PrematureClose)]
+    );
+  }
+
+  #[test]
+  fn an_upstream_that_does_not_speak_http2_is_a_protocol_error() {
+    let mut u = Upstream::new();
+    u.client
+      .encode_request_headers(&get(), true, &mut Vec::new());
+    u.client.start(&mut Vec::new());
+    u.client
+      .dispatch(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false);
+    assert_eq!(
+      u.client_events(),
+      [ClientEvent::Error(CodecError::BadRequest(
+        "http2.protocol_error"
+      ))]
+    );
+  }
+
+  #[test]
+  fn a_request_without_a_method_cannot_be_sent() {
+    let mut u = Upstream::new();
+    u.client
+      .encode_request_headers(&headers(&[(":path", "/")]), true, &mut Vec::new());
+    u.client.start(&mut Vec::new());
+    assert_eq!(
+      u.client_events(),
+      [ClientEvent::Error(CodecError::BadRequest(
+        "http2.invalid_request"
+      ))]
+    );
+  }
+
+  #[test]
+  fn a_large_response_opens_the_windows() {
+    let small = Http2Settings {
+      initial_stream_window_size: 65_535,
+      initial_connection_window_size: 65_535,
+      ..Http2Settings::default()
+    };
+    let mut u = Upstream::with(&small);
+    u.client
+      .encode_request_headers(&get(), true, &mut Vec::new());
+    u.start();
+    u.server
+      .encode_headers(S1, &headers(&[(":status", "200")]), false);
+    u.server.encode_data(S1, &vec![b'a'; 300_000], true);
+    u.shuttle();
+    let mut body = 0;
+    let mut ended = false;
+    for e in u.client_events() {
+      if let ClientEvent::Data { data, end_stream } = e {
+        body += data.len();
+        ended |= end_stream;
+      }
+    }
+    assert_eq!((body, ended), (300_000, true));
   }
 }

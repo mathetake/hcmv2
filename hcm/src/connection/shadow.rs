@@ -55,12 +55,11 @@ impl Connection {
       }
       let mut client = Http1Client::default();
       let mut bytes = Vec::new();
-      super::encode_upstream_headers(
+      super::encode_http1_headers(
         &mut client,
         &*self.shared.env,
         &headers,
         end_stream,
-        None,
         &mut bytes,
       );
       self.next_upstream_id += 1;

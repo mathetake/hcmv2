@@ -1,0 +1,225 @@
+//! The backend's HTTP/2 port: an `h2` server driven over a blocking socket.
+//!
+//! It logs each request as `METHOD PATH HTTP/2`, then `:authority` and `:scheme`, the headers, a
+//! blank line, the body and any trailers as `trailer k: v` lines, and answers by path:
+//! `/reset` resets the stream at once and `/refuse` refuses it, unless the request is a retry;
+//! a `/retry` prefix is ignored;
+//! `/reset-after-headers` resets it after the response headers and `/close` closes the connection
+//! after them; `/trailers` sends `ok` and trailers, `/echo` the request body, `/103` early hints
+//! first, `/big` 200000 bytes and `/204` a 204; anything else gets 200 with `x-backend: 1` and
+//! body `ok`.
+
+use crate::h2client::{cx, MemIo};
+use bytes::Bytes;
+use h2::server::SendResponse;
+use h2::{Reason, RecvStream};
+use std::future::Future;
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::sync::Mutex;
+use std::task::Poll;
+use std::time::Duration;
+
+struct Request {
+  recv: Option<RecvStream>,
+  respond: Option<SendResponse<Bytes>>,
+  raw: Vec<u8>,
+  path: String,
+  retry: bool,
+  body: Vec<u8>,
+}
+
+/// Writes what the server has for the client; false once the socket is broken.
+fn flush(io: &MemIo, conn: &mut TcpStream) -> bool {
+  let out = std::mem::take(&mut io.pipe().output);
+  out.is_empty() || conn.write_all(&out).is_ok()
+}
+
+/// Reads what the client sent within `wait`; false once the socket is closed.
+fn read(io: &MemIo, conn: &mut TcpStream, wait: Duration) -> bool {
+  let _ = conn.set_read_timeout(Some(wait));
+  let mut chunk = [0u8; 16384];
+  match conn.read(&mut chunk) {
+    Ok(0) => false,
+    Ok(n) => {
+      io.pipe().input.extend_from_slice(&chunk[.. n]);
+      true
+    },
+    Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => true,
+    Err(_) => false,
+  }
+}
+
+fn response(status: u16, headers: &[(&str, &str)]) -> http::Response<()> {
+  let mut r = http::Response::builder().status(status);
+  for (k, v) in headers {
+    r = r.header(*k, *v);
+  }
+  r.body(()).unwrap()
+}
+
+pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
+  let io = MemIo::default();
+  let mut handshake = Box::pin(h2::server::handshake(io.clone()));
+  let mut server = loop {
+    match handshake.as_mut().poll(&mut cx()) {
+      Poll::Ready(Ok(s)) => break s,
+      Poll::Ready(Err(_)) => return,
+      Poll::Pending => {},
+    }
+    if !flush(&io, &mut conn) || !read(&io, &mut conn, Duration::from_millis(20)) {
+      return;
+    }
+  };
+  let mut requests: Vec<Request> = Vec::new();
+  // Kept until the connection ends, so that no stream is reset while its data waits for window.
+  let mut sending = Vec::new();
+  loop {
+    loop {
+      match server.poll_accept(&mut cx()) {
+        Poll::Ready(Some(Ok((request, mut respond)))) => {
+          let (parts, recv) = request.into_parts();
+          let path = parts
+            .uri
+            .path_and_query()
+            .map_or("/".to_string(), |p| p.to_string());
+          let mut raw = format!("{} {path} HTTP/2\r\n", parts.method).into_bytes();
+          if let Some(a) = parts.uri.authority() {
+            raw.extend_from_slice(format!(":authority: {a}\r\n").as_bytes());
+          }
+          if let Some(s) = parts.uri.scheme_str() {
+            raw.extend_from_slice(format!(":scheme: {s}\r\n").as_bytes());
+          }
+          for (k, v) in &parts.headers {
+            raw.extend_from_slice(k.as_str().as_bytes());
+            raw.extend_from_slice(b": ");
+            raw.extend_from_slice(v.as_bytes());
+            raw.extend_from_slice(b"\r\n");
+          }
+          raw.extend_from_slice(b"\r\n");
+          let path = path.strip_prefix("/retry").unwrap_or(&path).to_string();
+          let retry = parts
+            .headers
+            .get("x-envoy-attempt-count")
+            .is_some_and(|v| v != "1");
+          if !retry && (path == "/reset" || path == "/refuse") {
+            log.lock().unwrap().push(raw);
+            respond.send_reset(
+              if path == "/reset" {
+                Reason::INTERNAL_ERROR
+              } else {
+                Reason::REFUSED_STREAM
+              },
+            );
+            continue;
+          }
+          requests.push(Request {
+            recv: (!recv.is_end_stream()).then_some(recv),
+            respond: Some(respond),
+            raw,
+            path,
+            retry,
+            body: Vec::new(),
+          });
+        },
+        Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
+          let _ = flush(&io, &mut conn);
+          return;
+        },
+        Poll::Pending => break,
+      }
+    }
+    for r in requests.iter_mut() {
+      while let Some(recv) = r.recv.as_mut() {
+        match recv.poll_data(&mut cx()) {
+          Poll::Ready(Some(Ok(d))) => {
+            let _ = recv.flow_control().release_capacity(d.len());
+            r.body.extend_from_slice(&d);
+          },
+          Poll::Ready(Some(Err(_))) => {
+            r.recv = None;
+            r.respond = None;
+          },
+          Poll::Ready(None) => match recv.poll_trailers(&mut cx()) {
+            Poll::Ready(Ok(t)) => {
+              let mut trailers = Vec::new();
+              for (k, v) in t.iter().flatten() {
+                trailers.extend_from_slice(format!("\r\ntrailer {k}: ").as_bytes());
+                trailers.extend_from_slice(v.as_bytes());
+              }
+              r.body.extend_from_slice(&trailers);
+              r.recv = None;
+            },
+            Poll::Ready(Err(_)) => {
+              r.recv = None;
+              r.respond = None;
+            },
+            Poll::Pending => break,
+          },
+          Poll::Pending => break,
+        }
+      }
+    }
+    let mut close = false;
+    for r in requests.iter_mut().filter(|r| r.recv.is_none()) {
+      let Some(mut respond) = r.respond.take() else {
+        continue;
+      };
+      let mut raw = std::mem::take(&mut r.raw);
+      raw.extend_from_slice(&r.body);
+      log.lock().unwrap().push(raw);
+      let path = if r.retry { "/" } else { r.path.as_str() };
+      match path {
+        "/204" => {
+          let _ = respond.send_response(response(204, &[]), true);
+        },
+        "/reset-after-headers" | "/close" => {
+          let _ = respond.send_response(response(200, &[("content-length", "10")]), false);
+          if path == "/close" {
+            close = true;
+          } else {
+            let _ = server.poll_accept(&mut cx());
+            let _ = flush(&io, &mut conn);
+            std::thread::sleep(Duration::from_millis(50));
+            respond.send_reset(Reason::INTERNAL_ERROR);
+          }
+        },
+        _ => {
+          if path == "/103" {
+            let _ = respond.send_informational(response(103, &[("link", "</style.css>")]));
+          }
+          let (body, trailers) = match path {
+            "/echo" => (std::mem::take(&mut r.body), false),
+            "/big" => (vec![b'a'; 200_000], false),
+            "/trailers" => (b"ok".to_vec(), true),
+            _ => (b"ok".to_vec(), false),
+          };
+          let length = body.len().to_string();
+          let headers: &[(&str, &str)] = if path == "/trailers" {
+            &[("x-backend", "1")]
+          } else {
+            &[("x-backend", "1"), ("content-length", &length)]
+          };
+          if let Ok(mut send) = respond.send_response(response(200, headers), false) {
+            let _ = send.send_data(Bytes::from(body), !trailers);
+            if trailers {
+              let mut t = http::HeaderMap::new();
+              t.insert("x-t", http::HeaderValue::from_static("1"));
+              let _ = send.send_trailers(t);
+            }
+            sending.push(send);
+          }
+        },
+      }
+    }
+    requests.retain(|r| r.respond.is_some() || r.recv.is_some());
+    let _ = server.poll_accept(&mut cx());
+    if !flush(&io, &mut conn) || close {
+      let _ = conn.shutdown(std::net::Shutdown::Both);
+      return;
+    }
+    if !read(&io, &mut conn, Duration::from_millis(20)) {
+      return;
+    }
+  }
+}

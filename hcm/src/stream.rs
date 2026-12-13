@@ -61,6 +61,8 @@ pub struct Info {
   pub upstream_host: Option<Arc<UpstreamHost>>,
   /// The try's upstream connection is ready.
   pub upstream_ready: bool,
+  /// The try's request goes over HTTP/2.
+  pub upstream_http2: bool,
   pub upstream_local: Option<SocketAddr>,
   /// The stream's dynamic metadata, which filters set.
   pub dynamic_metadata: Metadata,
@@ -73,6 +75,7 @@ pub struct Info {
 pub struct UpstreamTry {
   host: Option<Arc<UpstreamHost>>,
   ready: bool,
+  http2: bool,
   local: Option<SocketAddr>,
   timing: Timing,
   transport_failure_reason: Option<String>,
@@ -84,6 +87,7 @@ impl Info {
     UpstreamTry {
       host: self.upstream_host.clone(),
       ready: self.upstream_ready,
+      http2: self.upstream_http2,
       local: self.upstream_local,
       timing: self.timing,
       transport_failure_reason: self.upstream_transport_failure_reason.clone(),
@@ -95,6 +99,7 @@ impl Info {
     use std::mem::swap;
     swap(&mut self.upstream_host, &mut other.host);
     swap(&mut self.upstream_ready, &mut other.ready);
+    swap(&mut self.upstream_http2, &mut other.http2);
     swap(&mut self.upstream_local, &mut other.local);
     self.timing.swap_upstream(&mut other.timing);
     swap(
@@ -149,6 +154,7 @@ impl Info {
       http2: self.http2,
       upstream_host: self.upstream_host.as_deref(),
       upstream_ready: self.upstream_ready,
+      upstream_http2: self.upstream_http2,
       upstream_local: self.upstream_local,
       dynamic_metadata: Some(&self.dynamic_metadata),
       filter_state: Some(&self.filter_state),
@@ -161,6 +167,7 @@ impl Info {
   pub fn new_upstream_try(&mut self) {
     self.upstream_host = None;
     self.upstream_ready = false;
+    self.upstream_http2 = false;
     self.upstream_local = None;
   }
 

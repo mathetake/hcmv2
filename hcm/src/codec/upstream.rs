@@ -1,0 +1,147 @@
+//! The upstream codec of a try: HTTP/1.1, or HTTP/2 when the cluster asks for it.
+
+use super::http1::{ClientEvent, Http1Client};
+use super::http2::{Http2Client, Http2Settings};
+use crate::headers::HeaderMap;
+
+pub enum UpstreamCodec {
+  Http1(Http1Client),
+  Http2(Box<Http2Client>),
+}
+
+impl Default for UpstreamCodec {
+  fn default() -> Self {
+    UpstreamCodec::Http1(Http1Client::default())
+  }
+}
+
+impl UpstreamCodec {
+  pub fn http2(settings: &Http2Settings) -> Self {
+    UpstreamCodec::Http2(Box::new(Http2Client::new(settings)))
+  }
+
+  pub fn is_http2(&self) -> bool {
+    matches!(self, UpstreamCodec::Http2(_))
+  }
+
+  #[cfg(test)]
+  pub fn set_enable_trailers(&mut self, enabled: bool) {
+    if let UpstreamCodec::Http1(c) = self {
+      c.set_enable_trailers(enabled);
+    }
+  }
+
+  pub fn set_websocket_nonce(&mut self, nonce: [u64; 2]) {
+    if let UpstreamCodec::Http1(c) = self {
+      c.set_websocket_nonce(nonce);
+    }
+  }
+
+  pub fn encode_request_headers(
+    &mut self,
+    headers: &HeaderMap,
+    end_stream: bool,
+    out: &mut Vec<u8>,
+  ) {
+    match self {
+      UpstreamCodec::Http1(c) => c.encode_request_headers(headers, end_stream, out),
+      UpstreamCodec::Http2(c) => c.encode_request_headers(headers, end_stream, out),
+    }
+  }
+
+  /// A TCP tunnel's head; tunnels are not HTTP, so they always have an HTTP/1 codec.
+  pub fn encode_tunnel(&mut self, head: &[u8], out: &mut Vec<u8>) {
+    if let UpstreamCodec::Http1(c) = self {
+      c.encode_tunnel(head, out);
+    }
+  }
+
+  pub fn encode_request_data(&mut self, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
+    match self {
+      UpstreamCodec::Http1(c) => c.encode_request_data(data, end_stream, out),
+      UpstreamCodec::Http2(c) => c.encode_request_data(data, end_stream, out),
+    }
+  }
+
+  pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {
+    match self {
+      UpstreamCodec::Http1(c) => c.encode_request_trailers(trailers, out),
+      UpstreamCodec::Http2(c) => c.encode_request_trailers(trailers, out),
+    }
+  }
+
+  /// Rewrites the request headers that wait for the connection: the head at the start of
+  /// `buffered` for HTTP/1, the held headers for HTTP/2.
+  pub fn rewrite_head(&mut self, headers: &HeaderMap, buffered: &mut Vec<u8>) {
+    match self {
+      UpstreamCodec::Http1(c) => {
+        if let Some(end) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+          let mut head = Vec::new();
+          c.reencode_request_head(headers, &mut head);
+          buffered.splice(.. end + 4, head);
+        }
+      },
+      UpstreamCodec::Http2(c) => c.rewrite_head(headers),
+    }
+  }
+
+  /// The codec holds a request for a connection it does not have yet.
+  pub fn awaits_connection(&self) -> bool {
+    match self {
+      UpstreamCodec::Http1(_) => false,
+      UpstreamCodec::Http2(c) => c.awaits_connection(),
+    }
+  }
+
+  /// The connection is ready: what the codec held goes to `out`.
+  pub fn start(&mut self, out: &mut Vec<u8>) {
+    if let UpstreamCodec::Http2(c) = self {
+      c.start(out);
+    }
+  }
+
+  pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
+    match self {
+      UpstreamCodec::Http1(c) => c.dispatch(data, end_stream),
+      UpstreamCodec::Http2(c) => c.dispatch(data, end_stream),
+    }
+  }
+
+  /// What the codec wrote on its own while decoding, such as HTTP/2 window updates.
+  pub fn take_output(&mut self) -> Vec<u8> {
+    match self {
+      UpstreamCodec::Http1(_) => Vec::new(),
+      UpstreamCodec::Http2(c) => c.take_output(),
+    }
+  }
+
+  pub fn upgraded(&self) -> bool {
+    match self {
+      UpstreamCodec::Http1(c) => c.upgraded(),
+      UpstreamCodec::Http2(_) => false,
+    }
+  }
+
+  pub fn is_idle(&self) -> bool {
+    match self {
+      UpstreamCodec::Http1(c) => c.is_idle(),
+      UpstreamCodec::Http2(c) => c.is_idle(),
+    }
+  }
+
+  /// The connection can carry another request. An HTTP/2 connection carries one stream, as it
+  /// cannot go back to the TCP connection pool with the state of its session.
+  pub fn reusable(&self) -> bool {
+    match self {
+      UpstreamCodec::Http1(c) => c.reusable(),
+      UpstreamCodec::Http2(_) => false,
+    }
+  }
+
+  pub fn poll(&mut self) -> Option<ClientEvent> {
+    match self {
+      UpstreamCodec::Http1(c) => c.poll(),
+      UpstreamCodec::Http2(c) => c.poll(),
+    }
+  }
+}

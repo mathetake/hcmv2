@@ -67,7 +67,13 @@ pub fn string(cb: &dyn FilterCallbacks, id: Id) -> Option<Vec<u8>> {
       let info = cb.stream_info()?;
       match id {
         Id::RequestProtocol => text(info.protocol()),
-        Id::UpstreamProtocol => info.upstream_ready.then(|| b"HTTP/1.1".to_vec()),
+        Id::UpstreamProtocol => info.upstream_ready.then(|| {
+          if info.upstream_http2 {
+            b"HTTP/2".to_vec()
+          } else {
+            b"HTTP/1.1".to_vec()
+          }
+        }),
         Id::ResponseCodeDetails => info.response_code_details.and_then(text),
         Id::XdsRouteName => info.route_name.and_then(text),
         Id::XdsVirtualHostName => info.virtual_host_name.and_then(text),
@@ -355,6 +361,24 @@ mod tests {
     assert_eq!(int(&cb, Id::RequestDuration), None);
     assert_eq!(boolean(&cb, Id::HealthCheck), Some(false));
     assert_eq!(boolean(&cb, Id::ConnectionMtls), None);
+  }
+
+  #[test]
+  fn a_request_over_http2_upstream_says_so() {
+    let mut cb = with_request(&[]);
+    cb.info = Some(StreamInfo {
+      http2: true,
+      upstream_ready: true,
+      upstream_http2: true,
+      ..StreamInfo::default()
+    });
+    assert_eq!(s(&cb, Id::RequestProtocol).as_deref(), Some("HTTP/2"));
+    assert_eq!(s(&cb, Id::UpstreamProtocol).as_deref(), Some("HTTP/2"));
+    cb.info = Some(StreamInfo {
+      upstream_http2: true,
+      ..StreamInfo::default()
+    });
+    assert_eq!(s(&cb, Id::UpstreamProtocol), None);
   }
 
   #[test]

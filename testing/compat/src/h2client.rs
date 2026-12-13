@@ -42,17 +42,17 @@ impl H2Request {
 }
 
 #[derive(Default)]
-struct Pipe {
-  input: Vec<u8>,
-  output: Vec<u8>,
-  eof: bool,
+pub(crate) struct Pipe {
+  pub(crate) input: Vec<u8>,
+  pub(crate) output: Vec<u8>,
+  pub(crate) eof: bool,
 }
 
 #[derive(Clone, Default)]
-struct MemIo(Arc<Mutex<Pipe>>);
+pub(crate) struct MemIo(Arc<Mutex<Pipe>>);
 
 impl MemIo {
-  fn pipe(&self) -> std::sync::MutexGuard<'_, Pipe> {
+  pub(crate) fn pipe(&self) -> std::sync::MutexGuard<'_, Pipe> {
     self.0.lock().unwrap_or_else(|e| e.into_inner())
   }
 }
@@ -118,7 +118,7 @@ pub struct H2Client {
   open: Vec<SendStream<Bytes>>,
 }
 
-fn cx() -> Context<'static> {
+pub(crate) fn cx() -> Context<'static> {
   Context::from_waker(Waker::noop())
 }
 

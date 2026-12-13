@@ -5,7 +5,7 @@
 
 use super::router_stats::AsyncStats;
 use super::{
-  encode_upstream_headers,
+  encode_http1_headers,
   failure_reply,
   upstream_reset_reply,
   Action,
@@ -105,12 +105,11 @@ impl Connection {
     let mut client = Http1Client::default();
     let mut bytes = Vec::new();
     let headers_only = end_stream && request.body.is_empty();
-    encode_upstream_headers(
+    encode_http1_headers(
       &mut client,
       &*self.shared.env,
       &headers,
       headers_only,
-      None,
       &mut bytes,
     );
     self.next_upstream_id += 1;

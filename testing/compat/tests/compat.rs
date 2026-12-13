@@ -2583,6 +2583,70 @@ fn http2_cases() -> Vec<Case> {
   ]
 }
 
+fn upstream_http2_cases() -> Vec<Case> {
+  let h1 = |path: &str| req(path, "Host: h2up.example.com\r\n");
+  let h1_post = |path: &str, extra: &str, body: &str| {
+    Step::new(
+      format!("POST {path} HTTP/1.1\r\nHost: h2up.example.com\r\n{extra}\r\n{body}").as_bytes(),
+    )
+  };
+  let get = |path: &str| H2Request {
+    authority: "h2up.example.com".to_string(),
+    ..H2Request::get(path)
+  };
+  let h2 = |requests: Vec<H2Request>| vec![Step::h2(requests)];
+  vec![
+    ("h2up_get", vec![h1("/path?q=1")]),
+    (
+      "h2up_post_echo",
+      vec![h1_post("/echo", "Content-Length: 5\r\n", "hello")],
+    ),
+    (
+      "h2up_post_chunked_with_trailers",
+      vec![h1_post(
+        "/echo",
+        "Transfer-Encoding: chunked\r\n",
+        "5\r\nhello\r\n0\r\nx-t: 1\r\n\r\n",
+      )],
+    ),
+    ("h2up_trailers", vec![h1("/trailers")]),
+    (
+      "h2up_head",
+      vec![Step::new(
+        b"HEAD / HTTP/1.1\r\nHost: h2up.example.com\r\n\r\n",
+      )],
+    ),
+    ("h2up_no_content", vec![h1("/204")]),
+    ("h2up_early_hints", vec![h1("/103")]),
+    ("h2up_big", vec![h1("/big")]),
+    ("h2up_reset", vec![h1("/reset")]),
+    ("h2up_refused", vec![h1("/refuse")]),
+    ("h2up_refused_retried", vec![h1("/retry/refuse")]),
+    ("h2up_reset_after_headers", vec![h1("/reset-after-headers")]),
+    ("h2up_close_after_headers", vec![h1("/close")]),
+    ("h2up_keep_alive", vec![h1("/1"), h1("/2")]),
+    (
+      "h2up_websocket_goes_over_http1",
+      vec![Step::new(
+        b"GET /ws HTTP/1.1\r\nHost: h2up.example.com\r\nConnection: Upgrade\r\nUpgrade: \
+          websocket\r\n\r\n",
+      )],
+    ),
+    ("h2up_from_h2", h2(vec![get("/a"), get("/trailers")])),
+    (
+      "h2up_from_h2_post",
+      h2(vec![H2Request {
+        method: "POST".to_string(),
+        body: b"hello".to_vec(),
+        trailers: vec![("x-t".to_string(), "1".to_string())],
+        ..get("/echo")
+      }]),
+    ),
+    ("h2up_from_h2_reset", h2(vec![get("/reset")])),
+    ("h2up_from_h2_early_hints", h2(vec![get("/103")])),
+  ]
+}
+
 fn cases() -> Vec<(&'static str, Vec<Step>)> {
   let mut cases = routing_cases();
   cases.extend(body_cases());
@@ -2597,6 +2661,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(timeout_cases());
   cases.extend(grpc_cases());
   cases.extend(http2_cases());
+  cases.extend(upstream_http2_cases());
   cases.extend(runtime_cases("runtime_default"));
   cases.extend(vec![
     (

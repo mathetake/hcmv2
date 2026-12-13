@@ -7,6 +7,7 @@ pub mod http1;
 pub mod http2;
 pub(crate) mod request_line;
 pub mod stream;
+pub mod upstream;
 
 use crate::headers::HeaderMap;
 
@@ -30,12 +31,17 @@ pub enum CodecError {
   UpgradeRequired(&'static str),
   /// The peer closed the connection in the middle of a message.
   PrematureClose,
+  /// The HTTP/2 peer reset the stream.
+  RemoteReset,
+  /// The HTTP/2 peer refused the stream, before it processed any of it.
+  RemoteRefusedStreamReset,
 }
 
 impl CodecError {
   pub fn status(&self) -> u32 {
     match self {
       CodecError::BadRequest(_) | CodecError::PrematureClose => 400,
+      CodecError::RemoteReset | CodecError::RemoteRefusedStreamReset => 503,
       CodecError::HeadersTooLarge(_) => 431,
       CodecError::NotImplemented(_) => 501,
       CodecError::UpgradeRequired(_) => 426,
@@ -49,6 +55,8 @@ impl CodecError {
       | CodecError::NotImplemented(d)
       | CodecError::UpgradeRequired(d) => d,
       CodecError::PrematureClose => "http1.premature_close",
+      CodecError::RemoteReset => "http2.remote_reset",
+      CodecError::RemoteRefusedStreamReset => "http2.remote_refuse",
     }
   }
 }

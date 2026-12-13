@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod h2client;
+mod h2server;
 pub use h2client::{H2Client, H2Request};
 
 /// A test CA, and the certificates it issued to the proxy and its client.
@@ -72,9 +73,12 @@ const CERTS: &[(&str, &str)] = &[
 /// Its `tcp_port` is a raw TCP upstream: it logs a PROXY protocol header with the ports masked,
 /// then logs every read and echoes it back after `echo:`. It closes after a read of `close`, and
 /// 50ms after the end of the peer's stream, so that Envoy reads the close apart from any echo.
+///
+/// Its `h2_port` speaks HTTP/2 only; see [`h2server`].
 pub struct Backend {
   pub port: u16,
   pub tcp_port: u16,
+  pub h2_port: u16,
   requests: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -99,9 +103,19 @@ impl Backend {
         std::thread::spawn(move || serve_tcp(conn, &log));
       }
     });
+    let h2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let h2_port = h2.local_addr().unwrap().port();
+    let log = requests.clone();
+    std::thread::spawn(move || {
+      for conn in h2.incoming().flatten() {
+        let log = log.clone();
+        std::thread::spawn(move || h2server::serve(conn, &log));
+      }
+    });
     Self {
       port,
       tcp_port,
+      h2_port,
       requests,
     }
   }
@@ -954,6 +968,14 @@ const ROUTE_CONFIG: &str = r#"route_config:
     - match: {prefix: "/"}
       route: {cluster: backend}
       request_headers_to_add: [{header: {key: x-attempt, value: "%REQ(x-envoy-attempt-count)%"}}]
+  - name: h2up
+    domains: ["h2up.example.com"]
+    include_request_attempt_count: true
+    routes:
+    - match: {prefix: "/retry/"}
+      route: {cluster: h2, retry_policy: {retry_on: refused-stream, num_retries: 1}}
+    - match: {prefix: "/"}
+      route: {cluster: h2}
   - name: retries
     domains: ["retries.example.com"]
     include_request_attempt_count: true
@@ -2070,7 +2092,7 @@ fn config_yaml(
   load_globally: bool,
   additions: Additions,
 ) -> String {
-  let (backend, tcp) = (backend.port, backend.tcp_port);
+  let (backend, tcp, h2) = (backend.port, backend.tcp_port, backend.h2_port);
   let (mut v1_listen, mut v2_listen) = (v1, v2);
   let (mut server_tls, mut tls_clients, mut tls_client_clusters) =
     (String::new(), String::new(), String::new());
@@ -2346,6 +2368,18 @@ static_resources:
       - lb_endpoints:
         - endpoint:
             address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: h2
+    type: STATIC
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: {{http2_protocol_options: {{}}}}
+    load_assignment:
+      cluster_name: h2
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {h2}}}}}
 {runtime}"#,
     runtime = if additions.runtime.is_empty() {
       String::new()

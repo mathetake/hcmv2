@@ -63,6 +63,8 @@ pub struct StreamInfo<'a> {
   pub upstream_host: Option<&'a UpstreamHost>,
   /// The try's upstream connection is ready.
   pub upstream_ready: bool,
+  /// The try's request goes over HTTP/2.
+  pub upstream_http2: bool,
   pub upstream_local: Option<SocketAddr>,
   pub dynamic_metadata: Option<&'a Metadata>,
   pub filter_state: Option<&'a FilterState>,
