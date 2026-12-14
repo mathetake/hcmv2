@@ -909,8 +909,10 @@ impl Envoy {
     let mut command = match &strace {
       Some(out) => {
         let mut c = Command::new("strace");
-        if std::env::var_os("ENVOY_STRACE_RAW").is_some() {
-          c.args(["-f", "-tt", "-e", "trace=futex", "-o"]);
+        if let Some(calls) = std::env::var_os("ENVOY_STRACE_RAW") {
+          let calls = calls.to_string_lossy();
+          let calls = if calls == "1" { "futex" } else { &calls };
+          c.args(["-f", "-tt", "-e", &format!("trace={calls}"), "-o"]);
         } else {
           c.args(["-f", "-c", "-o"]);
         }

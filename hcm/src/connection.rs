@@ -19326,6 +19326,18 @@ content-length: 10
         }
         let id = id.unwrap_or_else(|| panic!("no upstream connection: {actions:?}"));
         let ready = c.on_upstream_ready(id);
+        if std::env::var_os("PERF_ACTIONS").is_some() && i < 3 {
+          let kinds = |a: &[Action]| {
+            a.iter()
+              .map(|a| format!("{a:?}").chars().take(28).collect::<String>())
+              .collect::<Vec<_>>()
+          };
+          println!(
+            "round {i}: {:?} | ready {:?}",
+            kinds(&actions),
+            kinds(&ready)
+          );
+        }
         open.push_back(id);
         if open.len() >= depth {
           let id = open.pop_front().unwrap();
