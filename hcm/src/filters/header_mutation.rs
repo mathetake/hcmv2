@@ -165,12 +165,12 @@ fn query_mutation(m: &KeyValueMutation) -> Result<QueryMutation, String> {
 }
 
 /// `Http::Utility::QueryParamsMulti`: parameters by name, in name order.
-struct QueryParams(BTreeMap<Vec<u8>, Vec<Vec<u8>>>);
+pub(crate) struct QueryParams(BTreeMap<Vec<u8>, Vec<Vec<u8>>>);
 
 impl QueryParams {
   /// `parseAndDecodeQueryString`: every parameter after the first `?`, its name and value
   /// percent-decoded. An empty parameter between two `&` counts; a trailing `&` does not.
-  fn parse_and_decode(path: &[u8]) -> Self {
+  pub(crate) fn parse_and_decode(path: &[u8]) -> Self {
     let mut params = Self(BTreeMap::new());
     let Some(start) = path.iter().position(|&c| c == b'?') else {
       return params;
@@ -190,6 +190,27 @@ impl QueryParams {
 
   fn add(&mut self, key: &[u8], value: Vec<u8>) {
     self.0.entry(key.to_vec()).or_default().push(value);
+  }
+
+  /// `getFirstValue`.
+  pub(crate) fn first(&self, key: &[u8]) -> Option<&[u8]> {
+    self.0.get(key).and_then(|v| v.first()).map(Vec::as_slice)
+  }
+
+  /// The parameters as `QueryParameterMatcher` matches them.
+  pub(crate) fn pairs(&self) -> Vec<(String, String)> {
+    self
+      .0
+      .iter()
+      .flat_map(|(k, values)| {
+        values.iter().map(move |v| {
+          (
+            String::from_utf8_lossy(k).into_owned(),
+            String::from_utf8_lossy(v).into_owned(),
+          )
+        })
+      })
+      .collect()
   }
 
   /// `replaceQueryString`: the path without its query, then the parameters as they are, unless

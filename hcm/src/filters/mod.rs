@@ -5,6 +5,7 @@ pub mod cors;
 pub mod dynamic_modules;
 pub mod header_mutation;
 pub mod local_ratelimit;
+pub mod rate_limit;
 #[cfg(test)]
 mod testing;
 

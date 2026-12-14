@@ -2135,6 +2135,46 @@ fn local_ratelimit_cases() -> Vec<Case> {
       "local_ratelimit_all_levels",
       vec![all("/a"), all("/b"), all("/c")],
     ),
+    (
+      "local_ratelimit_descriptors",
+      vec![
+        get("/rl/descriptors", "x-user: a\r\n"),
+        get("/rl/descriptors", "x-user: a\r\n"),
+        get("/rl/descriptors", "x-user: b\r\n"),
+        get("/rl/descriptors", "x-user: b\r\n"),
+        get("/rl/descriptors", "x-user: c\r\n"),
+        get("/rl/descriptors", "x-user: b\r\n"),
+        get("/rl/descriptors", ""),
+      ],
+    ),
+    (
+      "local_ratelimit_descriptor_actions",
+      vec![
+        get("/rl/actions?q=a%20b", "x-all: 1\r\n"),
+        get("/rl/actions?q=a%20b", "x-all: 1\r\n"),
+        get("/rl/actions?q=other", "x-all: 1\r\n"),
+        get("/rl/actions?q=a%20b", ""),
+      ],
+    ),
+    (
+      "local_ratelimit_shadow_mode",
+      vec![
+        get("/rl/shadow", "x-user: a\r\n"),
+        get("/rl/shadow", "x-user: a\r\n"),
+        get("/rl/shadow", "x-user: b\r\n"),
+      ],
+    ),
+    (
+      "local_ratelimit_stream_done_and_negative_hits",
+      vec![
+        get("/rl/stream_done", "x-user: a\r\nx-cost: 3\r\n"),
+        get("/rl/stream_done", "x-user: a\r\nx-cost: 1\r\n"),
+        get("/rl/stream_done", "x-user: a\r\nx-cost: 9\r\n"),
+        get("/rl/stream_done", "x-user: a\r\nx-cost: 1\r\n"),
+        get("/rl/stream_done", "x-refund: a\r\n"),
+        get("/rl/stream_done", "x-user: a\r\n"),
+      ],
+    ),
   ]
 }
 

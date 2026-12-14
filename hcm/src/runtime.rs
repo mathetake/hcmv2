@@ -15,6 +15,10 @@ pub const FEATURES: &[(&str, bool)] = &[
     true,
   ),
   (
+    "envoy.reloadable_features.enable_formatter_for_ratelimit_action_descriptor_value",
+    false,
+  ),
+  (
     "envoy.reloadable_features.enable_new_query_param_present_match_behavior",
     true,
   ),
@@ -45,6 +49,14 @@ pub const FEATURES: &[(&str, bool)] = &[
   ),
   (
     "envoy.reloadable_features.http_reject_path_with_fragment",
+    true,
+  ),
+  (
+    "envoy.reloadable_features.local_ratelimit_shadow_mode_no_short_circuit",
+    true,
+  ),
+  (
+    "envoy.reloadable_features.local_ratelimit_zero_cost_probe",
     true,
   ),
   (

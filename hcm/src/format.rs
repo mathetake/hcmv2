@@ -474,6 +474,12 @@ impl Format {
     })
   }
 
+  /// The number of commands and literal texts, as `SubstitutionFormatParser::parse` counts its
+  /// providers.
+  pub fn pieces(&self) -> usize {
+    self.pieces.len()
+  }
+
   /// The format has no commands.
   pub fn is_literal(&self) -> bool {
     self.pieces.iter().all(|p| matches!(p, Piece::Literal(_)))

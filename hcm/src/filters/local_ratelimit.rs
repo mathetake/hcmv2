@@ -11,20 +11,25 @@ use crate::filter::{
   LocalReply,
   ResponseFlag,
 };
+use crate::filters::rate_limit::{Descriptor, Policies, Request};
 use crate::headers::HeaderMap;
 use crate::metrics::Counter;
 use crate::router::mutation::HeaderMutations;
 use crate::router::RouteConfig;
 use crate::runtime::Fraction;
+use envoy_types::pb::envoy::config::route::v3::rate_limit::XRateLimitOption;
 use envoy_types::pb::envoy::extensions::common::ratelimit::v3::{
+  LocalRateLimitDescriptor,
   RateLimitsOverrideOption,
   VhRateLimitsOptions,
   XRateLimitHeadersRfcVersion,
 };
 use envoy_types::pb::envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit;
+use envoy_types::pb::envoy::r#type::v3::TokenBucket as TokenBucketProto;
 use prost::Message;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub const TYPE_URL: &str =
   "type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit";
@@ -40,16 +45,21 @@ const MIN_FILL_RATE: f64 = 1.0 / (365.0 * 24.0 * 60.0 * 60.0);
 struct TokenBucket {
   max_tokens: f64,
   fill_rate: f64,
+  /// A descriptor's bucket that denies no request.
+  shadow_mode: bool,
   /// When the bucket was last empty, as `f64` bits. It starts full.
   empty_at: AtomicU64,
 }
 
+const ZERO_COST_PROBE: &str = "envoy.reloadable_features.local_ratelimit_zero_cost_probe";
+
 impl TokenBucket {
-  fn new(max_tokens: u32, tokens_per_fill: u32, fill_interval_ms: u64) -> Self {
+  fn new(max_tokens: u32, tokens_per_fill: u32, fill_interval_ms: u64, shadow_mode: bool) -> Self {
     Self {
       max_tokens: f64::from(max_tokens),
       fill_rate: (f64::from(tokens_per_fill) / (fill_interval_ms as f64 / 1000.0))
         .max(MIN_FILL_RATE),
+      shadow_mode,
       empty_at: AtomicU64::new(f64::NEG_INFINITY.to_bits()),
     }
   }
@@ -58,25 +68,64 @@ impl TokenBucket {
     ((now - f64::from_bits(empty_at)) * self.fill_rate).min(self.max_tokens)
   }
 
-  /// Takes a token if the bucket holds one.
-  fn consume(&self, now: f64) -> bool {
+  /// `AtomicTokenBucketImpl::consume`: takes the tokens `consumed` asks for of the tokens there
+  /// are, and returns them. A negative count gives tokens back; a count over what there is
+  /// borrows.
+  fn consume_with(&self, now: f64, consumed: impl Fn(f64) -> f64) -> f64 {
     let mut old = self.empty_at.load(Ordering::Relaxed);
     loop {
       let tokens = self.tokens(old, now);
-      if tokens < 1.0 {
-        return false;
+      let c = consumed(tokens);
+      if c == 0.0 {
+        return 0.0;
       }
-      let empty_at = now - (tokens - 1.0) / self.fill_rate;
+      let empty_at = now - (tokens - c) / self.fill_rate;
       match self.empty_at.compare_exchange_weak(
         old,
         empty_at.to_bits(),
         Ordering::Relaxed,
         Ordering::Relaxed,
       ) {
-        Ok(_) => return true,
+        Ok(_) => return c,
         Err(current) => old = current,
       }
     }
+  }
+
+  /// `RateLimitTokenBucket::consume` without sharing. A cost of 0 only checks that a token is
+  /// there. With `overdraft`, the bucket lends up to its size.
+  fn consume(&self, now: f64, cost: u64, overdraft: bool) -> bool {
+    let check_only = cost == 0 && crate::runtime::feature(ZERO_COST_PROBE);
+    if check_only {
+      return overdraft || self.remaining(now) >= 1.0;
+    }
+    let tokens = cost as f64;
+    let max = self.max_tokens;
+    self.consume_with(now, |total| {
+      if overdraft {
+        tokens.min(total + max).max(0.0)
+      } else if total >= tokens {
+        tokens
+      } else {
+        0.0
+      }
+    }) != 0.0
+  }
+
+  /// `RateLimitTokenBucket::refill`: gives back tokens, up to the bucket's size.
+  fn refill(&self, now: f64, tokens: u64) {
+    if tokens == 0 {
+      return;
+    }
+    let max = self.max_tokens;
+    self.consume_with(now, |total| {
+      let headroom = max - total;
+      if headroom <= 0.0 {
+        0.0
+      } else {
+        -(tokens as f64).min(headroom)
+      }
+    });
   }
 
   fn remaining(&self, now: f64) -> f64 {
@@ -98,23 +147,294 @@ impl TokenBucket {
   }
 }
 
-/// `LocalRateLimiterImpl` without descriptors: its default token bucket.
+type Entries = Vec<(String, Vec<u8>)>;
+
+fn entries_string<V: AsRef<[u8]>>(entries: &[(String, V)]) -> String {
+  entries
+    .iter()
+    .map(|(k, v)| format!("{k}={}", String::from_utf8_lossy(v.as_ref())))
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// The most recently used buckets of a `DynamicDescriptor`.
+#[derive(Debug, Default)]
+struct Lru {
+  tick: u64,
+  buckets: HashMap<Entries, (Arc<TokenBucket>, u64)>,
+  /// The buckets' entries by when they were last used.
+  order: BTreeMap<u64, Entries>,
+}
+
+/// `DynamicDescriptor`: a descriptor with wildcard values, which gives every descriptor it matches
+/// a token bucket of its own, keeping the most recently used ones.
 #[derive(Debug)]
-enum Limiter {
-  /// No token bucket: every request is allowed.
+struct DynamicDescriptor {
+  /// An empty value matches any value.
+  entries: Vec<(String, String)>,
+  max_tokens: u32,
+  tokens_per_fill: u32,
+  fill_interval_ms: u64,
+  shadow_mode: bool,
+  lru_size: usize,
+  lru: Mutex<Lru>,
+}
+
+impl DynamicDescriptor {
+  /// `DynamicDescriptorMap::matchDescriptorEntries`.
+  fn matches(&self, entries: &Entries) -> bool {
+    entries.len() == self.entries.len()
+      && entries
+        .iter()
+        .zip(&self.entries)
+        .all(|((k, v), (ck, cv))| k == ck && (cv.is_empty() || v == cv.as_bytes()))
+  }
+
+  /// `addOrGetDescriptor`.
+  fn bucket(&self, entries: &Entries) -> Arc<TokenBucket> {
+    let mut guard = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+    let Lru {
+      tick,
+      buckets,
+      order,
+    } = &mut *guard;
+    *tick += 1;
+    if let Some((bucket, used)) = buckets.get_mut(entries) {
+      if let Some(e) = order.remove(used) {
+        order.insert(*tick, e);
+      }
+      *used = *tick;
+      return bucket.clone();
+    }
+    let bucket = Arc::new(TokenBucket::new(
+      self.max_tokens,
+      self.tokens_per_fill,
+      self.fill_interval_ms,
+      self.shadow_mode,
+    ));
+    buckets.insert(entries.clone(), (bucket.clone(), *tick));
+    order.insert(*tick, entries.clone());
+    if buckets.len() > self.lru_size {
+      if let Some((_, oldest)) = order.pop_first() {
+        buckets.remove(&oldest);
+      }
+    }
+    bucket
+  }
+}
+
+/// The default token bucket of a `LocalRateLimiterImpl`.
+#[derive(Debug)]
+enum DefaultBucket {
+  /// No token bucket: requests are allowed.
   None,
-  /// `max_tokens` of 0: every request is limited.
+  /// `max_tokens` of 0: requests are limited.
   DenyAll,
   Bucket(Arc<TokenBucket>),
 }
 
+/// What a limiter decided, and the bucket that decided it.
+#[derive(Debug)]
+struct Decision {
+  allowed: bool,
+  bucket: Option<Arc<TokenBucket>>,
+  x_ratelimit_option: XRateLimitOption,
+}
+
+impl Decision {
+  fn new(allowed: bool, bucket: Option<Arc<TokenBucket>>) -> Self {
+    Self {
+      allowed,
+      bucket,
+      x_ratelimit_option: XRateLimitOption::Unspecified,
+    }
+  }
+}
+
+/// `LocalRateLimiterImpl`.
+#[derive(Debug)]
+struct Limiter {
+  default: DefaultBucket,
+  descriptors: HashMap<Entries, Arc<TokenBucket>>,
+  dynamic: Vec<DynamicDescriptor>,
+  always_consume_default: bool,
+}
+
+/// The cost of a request to a descriptor's bucket: a formatted cost of 0 costs a token.
+fn request_cost(d: &Descriptor) -> u64 {
+  match d.hits_addend.unwrap_or(1) {
+    0 if d.hits_addend_formatted && crate::runtime::feature(ZERO_COST_PROBE) => 1,
+    cost => cost,
+  }
+}
+
 impl Limiter {
-  /// Whether the request is allowed, and the bucket that decided.
-  fn request_allowed(&self, now: f64) -> (bool, Option<Arc<TokenBucket>>) {
-    match self {
-      Limiter::None => (true, None),
-      Limiter::DenyAll => (false, None),
-      Limiter::Bucket(b) => (b.consume(now), Some(b.clone())),
+  /// `LocalRateLimiterImpl`'s constructor, for a validated configuration.
+  fn new(c: &LocalRateLimit, fill_interval_ms: u64) -> Result<Self, String> {
+    let max_tokens = c.token_bucket.as_ref().map_or(0, |b| b.max_tokens);
+    let default = if fill_interval_ms == 0 {
+      DefaultBucket::None
+    } else if max_tokens == 0 {
+      DefaultBucket::DenyAll
+    } else {
+      if fill_interval_ms < 50 {
+        return Err("local rate limit token bucket fill timer must be >= 50ms".to_string());
+      }
+      let tokens_per_fill = c
+        .token_bucket
+        .as_ref()
+        .and_then(|b| b.tokens_per_fill)
+        .map_or(1, |t| t.value);
+      DefaultBucket::Bucket(Arc::new(TokenBucket::new(
+        max_tokens,
+        tokens_per_fill,
+        fill_interval_ms,
+        false,
+      )))
+    };
+    let lru_size = c.max_dynamic_descriptors.map_or(20, |m| m.value) as usize;
+    let mut descriptors: HashMap<Entries, Arc<TokenBucket>> = HashMap::new();
+    let mut dynamic: Vec<DynamicDescriptor> = Vec::new();
+    for d in &c.descriptors {
+      let b = d.token_bucket.unwrap_or_default();
+      let tokens_per_fill = b.tokens_per_fill.map_or(1, |t| t.value);
+      let fill_interval_ms = b.fill_interval.as_ref().map_or(0, crate::router::millis);
+      if b.max_tokens != 0 && fill_interval_ms < 50 {
+        return Err(
+          "local rate limit descriptor token bucket fill timer must be >= 50ms".to_string(),
+        );
+      }
+      let entries: Vec<(String, String)> = d
+        .entries
+        .iter()
+        .map(|e| (e.key.clone(), e.value.clone()))
+        .collect();
+      let duplicate = || {
+        format!(
+          "duplicate descriptor in the local rate descriptor: {}",
+          entries_string(&entries)
+        )
+      };
+      if entries.iter().any(|(_, v)| v.is_empty()) {
+        if dynamic.iter().any(|x| x.entries == entries) {
+          return Err(duplicate());
+        }
+        dynamic.push(DynamicDescriptor {
+          entries,
+          max_tokens: b.max_tokens,
+          tokens_per_fill,
+          fill_interval_ms,
+          shadow_mode: d.shadow_mode,
+          lru_size,
+          lru: Mutex::default(),
+        });
+        continue;
+      }
+      let key: Entries = entries
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone().into_bytes()))
+        .collect();
+      if descriptors.contains_key(&key) {
+        return Err(duplicate());
+      }
+      descriptors.insert(
+        key,
+        Arc::new(TokenBucket::new(
+          b.max_tokens,
+          tokens_per_fill,
+          fill_interval_ms,
+          d.shadow_mode,
+        )),
+      );
+    }
+    Ok(Self {
+      default,
+      descriptors,
+      dynamic,
+      always_consume_default: c
+        .always_consume_default_token_bucket
+        .as_ref()
+        .is_none_or(|v| v.value),
+    })
+  }
+
+  fn bucket(&self, d: &Descriptor) -> Option<Arc<TokenBucket>> {
+    if let Some(b) = self.descriptors.get(&d.entries) {
+      return Some(b.clone());
+    }
+    self
+      .dynamic
+      .iter()
+      .find(|x| x.matches(&d.entries))
+      .map(|x| x.bucket(&d.entries))
+  }
+
+  /// `requestAllowed`: the matched descriptors' buckets, the slowest to fill first, then the
+  /// default bucket if no descriptor matched or it is always consumed.
+  fn request_allowed(&self, descriptors: &[Descriptor], now: f64) -> Decision {
+    let mut matched: Vec<_> = descriptors
+      .iter()
+      .filter_map(|d| Some((self.bucket(d)?, d)))
+      .collect();
+    matched.sort_by(|a, b| a.0.fill_rate.total_cmp(&b.0.fill_rate));
+    let no_short_circuit = crate::runtime::feature(
+      "envoy.reloadable_features.local_ratelimit_shadow_mode_no_short_circuit",
+    );
+    let mut failed_shadow = None;
+    for (bucket, d) in &matched {
+      if let (true, Some(n)) = (d.is_negative_hits, d.hits_addend) {
+        bucket.refill(now, n);
+      } else if !bucket.consume(now, request_cost(d), false) {
+        let decision = Decision {
+          allowed: false,
+          bucket: Some(bucket.clone()),
+          x_ratelimit_option: d.x_ratelimit_option,
+        };
+        if no_short_circuit && bucket.shadow_mode {
+          failed_shadow.get_or_insert(decision);
+          continue;
+        }
+        return decision;
+      }
+    }
+    if matched.is_empty() || self.always_consume_default {
+      match &self.default {
+        DefaultBucket::None => {},
+        DefaultBucket::DenyAll => return Decision::new(false, None),
+        DefaultBucket::Bucket(b) => {
+          if !b.consume(now, 1, false) {
+            return Decision::new(false, Some(b.clone()));
+          }
+        },
+      }
+    }
+    if let Some(decision) = failed_shadow {
+      return decision;
+    }
+    match matched.first() {
+      Some((bucket, d)) => Decision {
+        allowed: true,
+        bucket: Some(bucket.clone()),
+        x_ratelimit_option: d.x_ratelimit_option,
+      },
+      None => match &self.default {
+        DefaultBucket::Bucket(b) => Decision::new(true, Some(b.clone())),
+        _ => Decision::new(true, None),
+      },
+    }
+  }
+
+  /// `consumeDescriptors`: charges the descriptors once the stream is done, lending tokens.
+  fn consume_descriptors(&self, descriptors: &[Descriptor], now: f64) {
+    for d in descriptors {
+      let Some(bucket) = self.bucket(d) else {
+        continue;
+      };
+      if let (true, Some(n)) = (d.is_negative_hits, d.hits_addend) {
+        bucket.refill(now, n);
+      } else {
+        bucket.consume(now, d.hits_addend.unwrap_or(1), true);
+      }
     }
   }
 }
@@ -125,21 +445,20 @@ struct Stats {
   enforced: Counter,
   rate_limited: Counter,
   ok: Counter,
+  shadow_mode: Counter,
 }
 
 impl Stats {
   /// `<stat_prefix>.http_local_rate_limit.<stat>`, named by the filter's own prefix.
   fn new(prefix: &str) -> Self {
     let counter = |name: &str| Counter::define(&format!("{prefix}.http_local_rate_limit.{name}"));
-    let stats = Self {
+    Self {
       enabled: counter("enabled"),
       enforced: counter("enforced"),
       rate_limited: counter("rate_limited"),
       ok: counter("ok"),
-    };
-    // Defined, as Envoy defines every stat of the filter, but never counted without descriptors.
-    counter("shadow_mode");
-    stats
+      shadow_mode: counter("shadow_mode"),
+    }
   }
 }
 
@@ -149,6 +468,8 @@ struct Config {
   stats: Stats,
   status: u32,
   limiter: Limiter,
+  rate_limits: Policies,
+  has_descriptors: bool,
   filter_enabled: Option<Fraction>,
   filter_enforced: Option<Fraction>,
   request_headers_when_not_enforced: HeaderMutations,
@@ -163,13 +484,48 @@ fn invalid(field: &str, reason: &str) -> String {
   format!("Proto constraint validation failed (LocalRateLimitValidationError.{field}: {reason})")
 }
 
-fn token_bucket_invalid(field: &str, reason: &str) -> String {
+fn embedded(field: &str, cause: &str) -> String {
   invalid(
-    "TokenBucket",
-    &format!(
-      "embedded message failed validation | caused by TokenBucketValidationError.{field}: {reason}"
-    ),
+    field,
+    &format!("embedded message failed validation | caused by {cause}"),
   )
+}
+
+/// Validates a `TokenBucket` as its constraints say, and returns its fill interval.
+fn validate_token_bucket(b: &TokenBucketProto) -> Result<u64, String> {
+  let invalid = |field: &str, reason: &str| format!("TokenBucketValidationError.{field}: {reason}");
+  if b.tokens_per_fill.is_some_and(|t| t.value == 0) {
+    return Err(invalid("TokensPerFill", "value must be greater than 0"));
+  }
+  let Some(d) = &b.fill_interval else {
+    return Err(invalid("FillInterval", "value is required"));
+  };
+  if d.seconds < 0 || (d.seconds == 0 && d.nanos <= 0) {
+    return Err(invalid("FillInterval", "value must be greater than 0s"));
+  }
+  Ok(crate::router::millis(d))
+}
+
+/// Validates a `LocalRateLimitDescriptor` as its constraints say.
+fn validate_descriptor(d: &LocalRateLimitDescriptor) -> Result<(), String> {
+  const M: &str = "LocalRateLimitDescriptorValidationError";
+  if d.entries.is_empty() {
+    return Err(format!(
+      "{M}.Entries: value must contain at least 1 item(s)"
+    ));
+  }
+  if let Some(i) = d.entries.iter().position(|e| e.key.is_empty()) {
+    return Err(format!(
+      "{M}.Entries[{i}]: embedded message failed validation | caused by \
+       RateLimitDescriptor_EntryValidationError.Key: value length must be at least 1 characters"
+    ));
+  }
+  let Some(b) = &d.token_bucket else {
+    return Err(format!("{M}.TokenBucket: value is required"));
+  };
+  validate_token_bucket(b)
+    .map_err(|e| format!("{M}.TokenBucket: embedded message failed validation | caused by {e}"))?;
+  Ok(())
 }
 
 impl Config {
@@ -219,29 +575,15 @@ impl Config {
         "value must be greater than or equal to 1",
       ));
     }
-    let mut fill_interval_ms = 0;
-    if let Some(b) = &c.token_bucket {
-      if b.tokens_per_fill.is_some_and(|t| t.value == 0) {
-        return Err(token_bucket_invalid(
-          "TokensPerFill",
-          "value must be greater than 0",
-        ));
-      }
-      let Some(d) = &b.fill_interval else {
-        return Err(token_bucket_invalid("FillInterval", "value is required"));
-      };
-      if d.seconds < 0 || (d.seconds == 0 && d.nanos <= 0) {
-        return Err(token_bucket_invalid(
-          "FillInterval",
-          "value must be greater than 0s",
-        ));
-      }
-      fill_interval_ms = crate::router::millis(d);
+    let fill_interval_ms = match &c.token_bucket {
+      Some(b) => validate_token_bucket(b).map_err(|e| embedded("TokenBucket", &e))?,
+      None => 0,
+    };
+    for (i, d) in c.descriptors.iter().enumerate() {
+      validate_descriptor(d).map_err(|e| embedded(&format!("Descriptors[{i}]"), &e))?;
     }
 
     for (unsupported, field) in [
-      (!c.descriptors.is_empty(), "descriptors"),
-      (!c.rate_limits.is_empty(), "rate_limits"),
       (
         c.local_cluster_rate_limit.is_some(),
         "local_cluster_rate_limit",
@@ -262,26 +604,21 @@ impl Config {
     if per_route && c.token_bucket.is_none() {
       return Err("local rate limit token bucket must be set for per filter configs".to_string());
     }
-    let max_tokens = c.token_bucket.as_ref().map_or(0, |b| b.max_tokens);
-    let limiter = if fill_interval_ms == 0 {
-      Limiter::None
-    } else if max_tokens == 0 {
-      Limiter::DenyAll
-    } else {
-      if fill_interval_ms < 50 {
-        return Err("local rate limit token bucket fill timer must be >= 50ms".to_string());
+    let rate_limits = Policies::new(&c.rate_limits).map_err(|(i, e)| {
+      if e.contains("ValidationError.") {
+        embedded(&format!("RateLimits[{i}]"), &e)
+      } else {
+        e
       }
-      let tokens_per_fill = c
-        .token_bucket
-        .as_ref()
-        .and_then(|b| b.tokens_per_fill)
-        .map_or(1, |t| t.value);
-      Limiter::Bucket(Arc::new(TokenBucket::new(
-        max_tokens,
-        tokens_per_fill,
-        fill_interval_ms,
-      )))
-    };
+    })?;
+    if !c.descriptors.is_empty() && rate_limits.is_empty() {
+      return Err(
+        "local rate limit: descriptors without rate_limits, which take the rate limits of the \
+         route, are not supported"
+          .to_string(),
+      );
+    }
+    let limiter = Limiter::new(c, fill_interval_ms)?;
     let status = match c.status.as_ref().map_or(0, |s| s.code) {
       code if code >= 400 => code as u32,
       _ => 429,
@@ -290,6 +627,8 @@ impl Config {
       stats: Stats::new(&c.stat_prefix),
       status,
       limiter,
+      rate_limits,
+      has_descriptors: !c.descriptors.is_empty(),
       filter_enabled: c.filter_enabled.as_ref().map(Fraction::new),
       filter_enforced: c.filter_enforced.as_ref().map(Fraction::new),
       request_headers_when_not_enforced,
@@ -329,7 +668,10 @@ impl HttpFilterFactory for Factory {
     Box::new(Filter {
       config: self.0.clone(),
       routes: Vec::new(),
+      option: RateLimitsOverrideOption::Unspecified,
+      enabled: false,
       bucket: None,
+      x_ratelimit_option: XRateLimitOption::Unspecified,
       limited: false,
     })
   }
@@ -339,8 +681,13 @@ struct Filter {
   config: Arc<Config>,
   /// The route's configurations, most specific first.
   routes: Vec<RouteConfig>,
+  /// The most specific override option that is set.
+  option: RateLimitsOverrideOption,
+  /// Whether the filter was enabled for the request, which stream completion respects.
+  enabled: bool,
   /// The bucket that decided the request, for the `x-ratelimit-*` headers.
   bucket: Option<Arc<TokenBucket>>,
+  x_ratelimit_option: XRateLimitOption,
   /// Whether the filter sent its local reply, whose response flag Envoy sets once the reply is
   /// sent: `local_reply_config` does not see it, access logs do.
   limited: bool,
@@ -348,6 +695,33 @@ struct Filter {
 
 fn now(cb: &dyn FilterCallbacks) -> f64 {
   cb.stream_info().map_or(0, |i| i.now_ns) as f64 / 1e9
+}
+
+/// The descriptors of `rate_limits` for the stream, on the request or once it is done.
+fn descriptors(
+  cb: &mut dyn FilterCallbacks,
+  rate_limits: &Policies,
+  on_stream_done: bool,
+) -> Vec<Descriptor> {
+  if rate_limits.is_empty() {
+    return Vec::new();
+  }
+  let cluster = cb.cluster_name().map(str::to_string);
+  let Some(headers) = cb.headers(HeaderKind::RequestHeaders) else {
+    return Vec::new();
+  };
+  let request = Request {
+    headers,
+    response_headers: if on_stream_done {
+      cb.headers(HeaderKind::ResponseHeaders)
+    } else {
+      None
+    },
+    info: cb.stream_info().unwrap_or_default(),
+    cluster: cluster.as_deref(),
+    route_metadata: cb.route_metadata(),
+  };
+  rate_limits.populate(&request, on_stream_done)
 }
 
 impl Filter {
@@ -364,26 +738,71 @@ impl Filter {
     self.configs().next().unwrap_or(&self.config)
   }
 
-  /// `requestAllowedByConfigs` without descriptors: the configurations applied by the override
-  /// option, the most specific first, consume their buckets until one denies.
-  fn request_allowed(
-    &self,
-    option: RateLimitsOverrideOption,
-    now: f64,
-  ) -> (bool, Option<Arc<TokenBucket>>) {
-    let applied = match option {
+  /// `appliedConfigs`: every configuration with `ALL_LEVELS`, else the one used.
+  fn applied(&self) -> impl Iterator<Item = &Config> {
+    let applied = match self.option {
       RateLimitsOverrideOption::AllLevels => usize::MAX,
       _ => 1,
     };
-    let mut result = None;
-    for config in self.configs().take(applied) {
-      let level = config.limiter.request_allowed(now);
-      if !level.0 {
+    self.configs().take(applied)
+  }
+
+  fn request_allowed(&self, cb: &mut dyn FilterCallbacks, now: f64) -> Decision {
+    if self.option != RateLimitsOverrideOption::Unspecified {
+      return self.request_allowed_by_configs(cb, now);
+    }
+    let config = self.used();
+    let descriptors = if config.has_descriptors {
+      descriptors(cb, &config.rate_limits, false)
+    } else {
+      Vec::new()
+    };
+    config.limiter.request_allowed(&descriptors, now)
+  }
+
+  /// `requestAllowedByConfigs`: the applied configurations, the most specific first, match their
+  /// own rate limits' descriptors until one denies. The first shadow mode denial, else the most
+  /// specific decision, is the result.
+  fn request_allowed_by_configs(&self, cb: &mut dyn FilterCallbacks, now: f64) -> Decision {
+    let mut result: Option<Decision> = None;
+    for config in self.applied() {
+      let descriptors = descriptors(cb, &config.rate_limits, false);
+      let level = config.limiter.request_allowed(&descriptors, now);
+      let shadow = level.bucket.as_ref().is_some_and(|b| b.shadow_mode);
+      if !level.allowed && !shadow {
         return level;
       }
-      result.get_or_insert(level);
+      if result.as_ref().is_none_or(|r| r.allowed && !level.allowed) {
+        result = Some(level);
+      }
     }
-    result.unwrap_or((true, None))
+    result.unwrap_or(Decision::new(true, None))
+  }
+
+  /// `onDestroy`: the rate limits that apply once the stream is done charge their descriptors.
+  fn consume_on_stream_done(&self, cb: &mut dyn FilterCallbacks) {
+    let now = now(cb);
+    if self.option != RateLimitsOverrideOption::Unspecified {
+      for config in self.applied() {
+        if config.rate_limits.on_stream_done() {
+          let descriptors = descriptors(cb, &config.rate_limits, true);
+          config.limiter.consume_descriptors(&descriptors, now);
+        }
+      }
+      return;
+    }
+    let config = self.used();
+    if config.has_descriptors && config.rate_limits.on_stream_done() {
+      let descriptors = descriptors(cb, &config.rate_limits, true);
+      config.limiter.consume_descriptors(&descriptors, now);
+    }
+  }
+
+  fn x_ratelimit_headers(&self) -> bool {
+    match self.x_ratelimit_option {
+      XRateLimitOption::Unspecified => self.used().x_ratelimit_headers,
+      option => option == XRateLimitOption::DraftVersion03,
+    }
   }
 
   fn reply(&self, cb: &dyn FilterCallbacks, config: &Config, now: f64) -> LocalReply {
@@ -422,25 +841,31 @@ impl HttpFilter for Filter {
     self.routes = cb.route_configs();
     self.routes.retain(|r| r.is::<Config>());
     self.routes.reverse();
-    let config = self.used();
-    if !config.enabled() {
-      return HeadersStatus::Continue;
-    }
-    config.stats.enabled.inc();
     let option = self
       .configs()
       .map(|c| c.override_option)
       .find(|o| *o != RateLimitsOverrideOption::Unspecified)
       .unwrap_or_default();
+    self.option = option;
+    self.enabled = self.used().enabled();
+    if !self.enabled {
+      return HeadersStatus::Continue;
+    }
+    self.used().stats.enabled.inc();
     let now = now(cb);
-    let (allowed, bucket) = self.request_allowed(option, now);
-    self.bucket = bucket;
+    let decision = self.request_allowed(cb, now);
+    self.bucket = decision.bucket;
+    self.x_ratelimit_option = decision.x_ratelimit_option;
     let config = self.used();
-    if allowed {
+    if decision.allowed {
       config.stats.ok.inc();
       return HeadersStatus::Continue;
     }
     config.stats.rate_limited.inc();
+    if self.bucket.as_ref().is_some_and(|b| b.shadow_mode) {
+      config.stats.shadow_mode.inc();
+      return HeadersStatus::Continue;
+    }
     if !config.enforced() {
       let info = cb.stream_info().unwrap_or_default();
       if let Some(mut headers) = cb.headers(HeaderKind::RequestHeaders).cloned() {
@@ -464,13 +889,16 @@ impl HttpFilter for Filter {
     if self.limited {
       cb.set_response_flag(ResponseFlag::RateLimited);
     }
+    if self.enabled {
+      self.consume_on_stream_done(cb);
+    }
   }
 
   fn on_response_headers(&mut self, cb: &mut dyn FilterCallbacks, _: bool) -> HeadersStatus {
     let Some(bucket) = self.bucket.clone() else {
       return HeadersStatus::Continue;
     };
-    if !self.used().x_ratelimit_headers {
+    if !self.x_ratelimit_headers() {
       return HeadersStatus::Continue;
     }
     let now = now(cb);
@@ -502,8 +930,18 @@ mod tests {
     HeaderValueOption,
     RuntimeFractionalPercent,
   };
+  use envoy_types::pb::envoy::config::route::v3::rate_limit::action::{
+    ActionSpecifier,
+    RequestHeaders as RequestHeadersAction,
+  };
+  use envoy_types::pb::envoy::config::route::v3::rate_limit::{
+    Action as RateLimitAction,
+    HitsAddend,
+  };
+  use envoy_types::pb::envoy::config::route::v3::RateLimit;
+  use envoy_types::pb::envoy::extensions::common::ratelimit::v3::rate_limit_descriptor::Entry;
   use envoy_types::pb::envoy::r#type::v3::{FractionalPercent, HttpStatus, TokenBucket as Bucket};
-  use envoy_types::pb::google::protobuf::{Duration, UInt32Value};
+  use envoy_types::pb::google::protobuf::{BoolValue, Duration, UInt32Value, UInt64Value};
 
   const SECOND: u64 = 1_000_000_000;
 
@@ -574,6 +1012,80 @@ mod tests {
     (status, cb)
   }
 
+  /// A rate limit whose descriptor has an entry for each of `keys`, from the request header
+  /// `x-<key>`.
+  fn limit(keys: &[&str], f: impl FnOnce(&mut RateLimit)) -> RateLimit {
+    with(|r: &mut RateLimit| {
+      r.actions = keys
+        .iter()
+        .map(|k| {
+          with(|a: &mut RateLimitAction| {
+            a.action_specifier = Some(ActionSpecifier::RequestHeaders(with(
+              |h: &mut RequestHeadersAction| {
+                h.header_name = format!("x-{k}");
+                h.descriptor_key = k.to_string();
+              },
+            )));
+          })
+        })
+        .collect();
+      f(r)
+    })
+  }
+
+  /// A descriptor whose bucket refills a token every second.
+  fn descriptor(
+    entries: &[(&str, &str)],
+    max_tokens: u32,
+    shadow_mode: bool,
+  ) -> LocalRateLimitDescriptor {
+    with(|d: &mut LocalRateLimitDescriptor| {
+      d.entries = entries
+        .iter()
+        .map(|(k, v)| {
+          with(|e: &mut Entry| {
+            e.key = k.to_string();
+            e.value = v.to_string();
+          })
+        })
+        .collect();
+      d.token_bucket = bucket(max_tokens, 1, 1000);
+      d.shadow_mode = shadow_mode;
+    })
+  }
+
+  fn stream_with(headers: &[(&str, &str)]) -> FakeCallbacks {
+    let mut pairs = vec![(":path", "/")];
+    pairs.extend_from_slice(headers);
+    FakeCallbacks::with_request(&pairs)
+  }
+
+  /// Runs a request and a response with `response` headers.
+  fn exchange(
+    factory: &dyn HttpFilterFactory,
+    mut cb: FakeCallbacks,
+    response: &[(&str, &str)],
+  ) -> (HeadersStatus, FakeCallbacks) {
+    let mut f = factory.create();
+    let status = f.on_request_headers(&mut cb, true);
+    let mut h = HeaderMap::new();
+    h.add(b":status", b"200");
+    for (k, v) in response {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    cb.response_headers = Some(h);
+    f.on_response_headers(&mut cb, true);
+    f.on_stream_complete(&mut cb);
+    (status, cb)
+  }
+
+  fn limit_header(cb: &FakeCallbacks) -> Option<String> {
+    cb.response_headers
+      .as_ref()?
+      .get(b"x-ratelimit-limit")
+      .map(|v| String::from_utf8_lossy(v).into_owned())
+  }
+
   fn pairs(h: &HeaderMap) -> Vec<(String, String)> {
     h.iter()
       .map(|(k, v)| {
@@ -587,25 +1099,551 @@ mod tests {
 
   #[test]
   fn the_bucket_refills_at_its_rate_up_to_its_size() {
-    let b = TokenBucket::new(2, 1, 500);
+    let b = TokenBucket::new(2, 1, 500, false);
     assert_eq!(b.remaining_tokens(0.0), 2);
-    assert!(b.consume(0.0));
-    assert!(b.consume(0.0));
-    assert!(!b.consume(0.0));
+    assert!(b.consume(0.0, 1, false));
+    assert!(b.consume(0.0, 1, false));
+    assert!(!b.consume(0.0, 1, false));
     assert_eq!(b.remaining_tokens(0.0), 0);
     assert_eq!(b.reset_seconds(0.0), 1);
     assert_eq!(b.reset_seconds(0.25), 1);
-    assert!(!b.consume(0.25));
-    assert!(b.consume(0.5));
-    assert!(!b.consume(0.5));
+    assert!(!b.consume(0.25, 1, false));
+    assert!(b.consume(0.5, 1, false));
+    assert!(!b.consume(0.5, 1, false));
     assert_eq!(b.remaining_tokens(10.0), 2);
     assert_eq!(b.reset_seconds(10.0), 0);
 
-    let slow = TokenBucket::new(1, 1, 3000);
-    assert!(slow.consume(0.0));
+    let slow = TokenBucket::new(1, 1, 3000, false);
+    assert!(slow.consume(0.0, 1, false));
     assert_eq!(slow.reset_seconds(0.0), 3);
     assert_eq!(slow.reset_seconds(1.5), 2);
     assert_eq!(slow.fill_rate, 1.0 / 3.0);
+  }
+
+  #[test]
+  fn the_bucket_takes_costs_lends_and_takes_tokens_back() {
+    let b = TokenBucket::new(3, 1, 1000, false);
+    assert!(!b.consume(0.0, 4, false));
+    assert!(b.consume(0.0, 2, false));
+    // A cost of 0 checks that a token is there.
+    assert!(b.consume(0.0, 0, false));
+    assert_eq!(b.remaining(0.0), 1.0);
+    // An overdraft lends up to the bucket's size.
+    assert!(b.consume(0.0, 10, true));
+    assert_eq!(b.remaining(0.0), -3.0);
+    assert_eq!(b.remaining_tokens(0.0), 0);
+    assert_eq!(b.reset_seconds(0.0), 4);
+    assert!(!b.consume(0.0, 0, false));
+    assert!(b.consume(0.0, 0, true));
+    assert!(!b.consume(0.0, 1, true));
+    b.refill(0.0, 2);
+    assert_eq!(b.remaining(0.0), -1.0);
+    b.refill(0.0, 0);
+    assert_eq!(b.remaining(0.0), -1.0);
+    b.refill(0.0, 100);
+    assert_eq!(b.remaining(0.0), 3.0);
+    b.refill(0.0, 1);
+    assert_eq!(b.remaining(0.0), 3.0);
+
+    use crate::runtime::tests::{with_values, Value};
+    with_values(&[(ZERO_COST_PROBE, Value::Bool(false))], || {
+      assert!(!b.consume(0.0, 0, false));
+      assert!(!b.consume(0.0, 0, true));
+    });
+    assert_eq!(b.remaining(0.0), 3.0);
+  }
+
+  #[test]
+  fn matched_descriptors_decide_with_their_own_buckets() {
+    let f = factory(|c| {
+      c.token_bucket = bucket(3, 1, 1000);
+      c.descriptors = vec![
+        descriptor(&[("user", "a")], 1, false),
+        descriptor(&[("user", "b"), ("tier", "gold")], 2, false),
+      ];
+      c.rate_limits = vec![limit(&["user"], |_| {}), limit(&["user", "tier"], |_| {})];
+      c.always_consume_default_token_bucket = Some(with(|b: &mut BoolValue| b.value = false));
+      c.enable_x_ratelimit_headers = XRateLimitHeadersRfcVersion::DraftVersion03 as i32;
+    });
+    let (status, cb) = request(&*f, stream_with(&[("x-user", "a")]));
+    assert_eq!(status, HeadersStatus::Continue);
+    assert_eq!(limit_header(&cb).as_deref(), Some("1"));
+    let (status, cb) = request(&*f, stream_with(&[("x-user", "a")]));
+    assert_eq!(status, HeadersStatus::StopIteration);
+    assert_eq!(limit_header(&cb).as_deref(), Some("1"));
+    let (status, cb) = request(&*f, stream_with(&[("x-user", "b"), ("x-tier", "gold")]));
+    assert_eq!(status, HeadersStatus::Continue);
+    assert_eq!(limit_header(&cb).as_deref(), Some("2"));
+    // The default bucket decides what no descriptor matches, and nothing else.
+    for _ in 0 .. 3 {
+      let (status, cb) = request(&*f, stream_with(&[("x-user", "c")]));
+      assert_eq!(status, HeadersStatus::Continue);
+      assert_eq!(limit_header(&cb).as_deref(), Some("3"));
+    }
+    assert_eq!(
+      request(&*f, stream_with(&[])).0,
+      HeadersStatus::StopIteration
+    );
+  }
+
+  #[test]
+  fn the_default_bucket_is_consumed_too_unless_configured_otherwise() {
+    let f = factory(|c| {
+      c.token_bucket = bucket(1, 1, 1000);
+      c.descriptors = vec![descriptor(&[("user", "a")], 5, false)];
+      c.rate_limits = vec![limit(&["user"], |_| {})];
+      c.enable_x_ratelimit_headers = XRateLimitHeadersRfcVersion::DraftVersion03 as i32;
+    });
+    let (status, cb) = request(&*f, stream_with(&[("x-user", "a")]));
+    assert_eq!(status, HeadersStatus::Continue);
+    assert_eq!(limit_header(&cb).as_deref(), Some("5"));
+    let (status, cb) = request(&*f, stream_with(&[("x-user", "a")]));
+    assert_eq!(status, HeadersStatus::StopIteration);
+    assert_eq!(limit_header(&cb).as_deref(), Some("1"));
+
+    let deny = factory(|c| {
+      c.token_bucket = bucket(0, 1, 1000);
+      c.descriptors = vec![descriptor(&[("user", "a")], 5, false)];
+      c.rate_limits = vec![limit(&["user"], |_| {})];
+    });
+    assert_eq!(
+      request(&*deny, stream_with(&[("x-user", "a")])).0,
+      HeadersStatus::StopIteration
+    );
+    let none = factory(|c| {
+      c.token_bucket = None;
+      c.descriptors = vec![descriptor(&[("user", "a")], 1, false)];
+      c.rate_limits = vec![limit(&["user"], |_| {})];
+      c.enable_x_ratelimit_headers = XRateLimitHeadersRfcVersion::DraftVersion03 as i32;
+    });
+    let (status, cb) = request(&*none, stream_with(&[("x-user", "a")]));
+    assert_eq!(status, HeadersStatus::Continue);
+    assert_eq!(limit_header(&cb).as_deref(), Some("1"));
+    let (status, cb) = request(&*none, stream_with(&[]));
+    assert_eq!(status, HeadersStatus::Continue);
+    assert_eq!(limit_header(&cb), None);
+  }
+
+  #[test]
+  fn the_slowest_bucket_to_fill_is_consumed_first_and_a_denial_stops() {
+    let slow = with(|d: &mut LocalRateLimitDescriptor| {
+      *d = descriptor(&[("user", "a")], 1, false);
+      d.token_bucket = bucket(1, 1, 10_000);
+    });
+    let f = factory(|c| {
+      c.token_bucket = None;
+      c.descriptors = vec![descriptor(&[("tier", "gold")], 2, false), slow];
+      c.rate_limits = vec![limit(&["tier"], |_| {}), limit(&["user"], |_| {})];
+    });
+    let both = [("x-user", "a"), ("x-tier", "gold")];
+    assert_eq!(request(&*f, stream_with(&both)).0, HeadersStatus::Continue);
+    assert_eq!(
+      request(&*f, stream_with(&both)).0,
+      HeadersStatus::StopIteration
+    );
+    let gold = [("x-tier", "gold")];
+    assert_eq!(request(&*f, stream_with(&gold)).0, HeadersStatus::Continue);
+    assert_eq!(
+      request(&*f, stream_with(&gold)).0,
+      HeadersStatus::StopIteration
+    );
+  }
+
+  #[test]
+  fn wildcard_descriptors_keep_a_bucket_for_each_recent_value() {
+    let run = |max_dynamic: u32, users: &[&str]| {
+      let f = factory(|c| {
+        c.token_bucket = None;
+        c.descriptors = vec![
+          descriptor(&[("user", ""), ("tier", "gold")], 1, false),
+          descriptor(&[("user", "vip"), ("tier", "gold")], 2, false),
+        ];
+        c.rate_limits = vec![limit(&["user", "tier"], |_| {})];
+        c.max_dynamic_descriptors = Some(with(|v: &mut UInt32Value| v.value = max_dynamic));
+      });
+      users
+        .iter()
+        .map(|u| {
+          request(&*f, stream_with(&[("x-user", u), ("x-tier", "gold")])).0
+            == HeadersStatus::Continue
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+      run(2, &["a", "b", "a", "b", "vip", "vip", "vip"]),
+      [true, true, false, false, true, true, false]
+    );
+    // The least recently used bucket goes.
+    assert_eq!(
+      run(1, &["a", "a", "b", "a", "b"]),
+      [true, false, true, true, true]
+    );
+    assert_eq!(
+      run(2, &["a", "b", "a", "c", "a", "b"]),
+      [true, true, false, true, false, true]
+    );
+    // Other values of fixed entries do not match.
+    let f = factory(|c| {
+      c.token_bucket = bucket(0, 1, 1000);
+      c.descriptors = vec![descriptor(&[("user", ""), ("tier", "gold")], 1, false)];
+      c.rate_limits = vec![limit(&["user", "tier"], |_| {})];
+      c.always_consume_default_token_bucket = Some(with(|b: &mut BoolValue| b.value = false));
+    });
+    assert_eq!(
+      request(&*f, stream_with(&[("x-user", "a"), ("x-tier", "gold")])).0,
+      HeadersStatus::Continue
+    );
+    assert_eq!(
+      request(&*f, stream_with(&[("x-user", "a"), ("x-tier", "silver")])).0,
+      HeadersStatus::StopIteration
+    );
+    assert_eq!(
+      request(&*f, stream_with(&[("x-user", "a")])).0,
+      HeadersStatus::StopIteration
+    );
+  }
+
+  #[test]
+  fn shadow_mode_descriptors_count_but_do_not_deny() {
+    use crate::config_env::scoped;
+    use crate::config_env::tests::FakeConfigEnv;
+    use crate::downstream::tests::FakeConnection;
+    let f = scoped(&mut FakeConfigEnv::default(), || {
+      factory(|c| {
+        c.token_bucket = None;
+        c.descriptors = vec![
+          descriptor(&[("user", "a")], 0, true),
+          descriptor(&[("tier", "gold")], 1, false),
+        ];
+        c.rate_limits = vec![limit(&["user"], |_| {}), limit(&["tier"], |_| {})];
+        c.filter_enforced = percent(0);
+        c.request_headers_to_add_when_not_enforced = vec![header("x-would-limit", "1")];
+        c.enable_x_ratelimit_headers = XRateLimitHeadersRfcVersion::DraftVersion03 as i32;
+      })
+    });
+    let mut conn = FakeConnection::default();
+    let (status, cb) = crate::downstream::scoped(&mut conn, || {
+      request(&*f, stream_with(&[("x-user", "a"), ("x-tier", "gold")]))
+    });
+    assert_eq!(status, HeadersStatus::Continue);
+    assert!(cb.replies.is_empty() && cb.flags.is_empty());
+    assert!(!cb
+      .request_headers
+      .as_ref()
+      .unwrap()
+      .contains(b"x-would-limit"));
+    assert_eq!(limit_header(&cb).as_deref(), Some("0"));
+    // enabled, rate_limited and shadow_mode.
+    let mut counted: Vec<usize> = conn.metrics.iter().map(|(id, _)| *id).collect();
+    counted.dedup();
+    assert_eq!(counted.len(), 3);
+    // The enforced descriptor was consumed after the shadow mode one failed.
+    let (_, cb) = request(&*f, stream_with(&[("x-user", "a"), ("x-tier", "gold")]));
+    assert!(cb
+      .request_headers
+      .as_ref()
+      .unwrap()
+      .contains(b"x-would-limit"));
+    assert_eq!(limit_header(&cb).as_deref(), Some("1"));
+
+    use crate::runtime::tests::{with_values, Value};
+    let short_circuit = [(
+      "envoy.reloadable_features.local_ratelimit_shadow_mode_no_short_circuit",
+      Value::Bool(false),
+    )];
+    let f = factory(|c| {
+      c.token_bucket = None;
+      c.descriptors = vec![
+        descriptor(&[("user", "a")], 0, true),
+        descriptor(&[("tier", "gold")], 1, false),
+      ];
+      c.rate_limits = vec![limit(&["user"], |_| {}), limit(&["tier"], |_| {})];
+    });
+    with_values(&short_circuit, || {
+      for _ in 0 .. 2 {
+        let (status, cb) = request(&*f, stream_with(&[("x-user", "a"), ("x-tier", "gold")]));
+        assert_eq!(status, HeadersStatus::Continue);
+        assert!(cb.replies.is_empty());
+      }
+    });
+  }
+
+  #[test]
+  fn hits_addends_set_the_cost_and_negative_hits_give_tokens_back() {
+    let hits = |f: &dyn Fn(&mut HitsAddend)| Some(with(|h: &mut HitsAddend| f(h)));
+    let f = factory(|c| {
+      c.token_bucket = None;
+      c.descriptors = vec![descriptor(&[("user", "a")], 3, false)];
+      c.rate_limits = vec![
+        limit(&["user"], |r| {
+          r.hits_addend = hits(&|h| h.number = Some(with(|v: &mut UInt64Value| v.value = 2)))
+        }),
+        limit(&["refund"], |r| {
+          r.actions[0] = limit(&["refund"], |_| {}).actions[0].clone();
+          if let Some(ActionSpecifier::RequestHeaders(h)) = &mut r.actions[0].action_specifier {
+            h.descriptor_key = "user".to_string();
+          }
+          r.hits_addend = hits(&|h| {
+            h.number = Some(with(|v: &mut UInt64Value| v.value = 2));
+            h.is_negative_hits = true;
+          })
+        }),
+      ];
+    });
+    let user = [("x-user", "a")];
+    assert_eq!(request(&*f, stream_with(&user)).0, HeadersStatus::Continue);
+    assert_eq!(
+      request(&*f, stream_with(&user)).0,
+      HeadersStatus::StopIteration
+    );
+    assert_eq!(
+      request(&*f, stream_with(&[("x-refund", "a")])).0,
+      HeadersStatus::Continue
+    );
+    assert_eq!(request(&*f, stream_with(&user)).0, HeadersStatus::Continue);
+
+    // A cost of 0 checks; a formatted cost of 0 costs a token.
+    let f = factory(|c| {
+      c.token_bucket = None;
+      c.descriptors = vec![descriptor(&[("user", "a")], 2, false)];
+      c.rate_limits = vec![limit(&["user"], |r| {
+        r.hits_addend = hits(&|h| h.number = Some(UInt64Value::default()))
+      })];
+    });
+    for _ in 0 .. 3 {
+      assert_eq!(request(&*f, stream_with(&user)).0, HeadersStatus::Continue);
+    }
+    let f = factory(|c| {
+      c.token_bucket = None;
+      c.descriptors = vec![descriptor(&[("user", "a")], 2, false)];
+      c.rate_limits = vec![limit(&["user"], |r| {
+        r.hits_addend = hits(&|h| h.format = "%REQ(x-cost)%".to_string())
+      })];
+    });
+    let free = [("x-user", "a"), ("x-cost", "0")];
+    assert_eq!(request(&*f, stream_with(&free)).0, HeadersStatus::Continue);
+    assert_eq!(request(&*f, stream_with(&free)).0, HeadersStatus::Continue);
+    assert_eq!(
+      request(&*f, stream_with(&free)).0,
+      HeadersStatus::StopIteration
+    );
+  }
+
+  #[test]
+  fn rate_limits_applied_on_stream_done_charge_the_response_s_cost() {
+    let make = || {
+      factory(|c| {
+        c.token_bucket = None;
+        c.descriptors = vec![descriptor(&[("user", "a")], 2, false)];
+        c.rate_limits = vec![
+          limit(&["user"], |r| {
+            r.hits_addend = Some(with(|h: &mut HitsAddend| {
+              h.number = Some(UInt64Value::default())
+            }))
+          }),
+          limit(&["user"], |r| {
+            r.apply_on_stream_done = true;
+            r.hits_addend = Some(with(|h: &mut HitsAddend| {
+              h.format = "%RESP(x-cost)%".to_string()
+            }));
+          }),
+        ];
+      })
+    };
+    let user = [("x-user", "a")];
+    let f = make();
+    assert_eq!(
+      exchange(&*f, stream_with(&user), &[("x-cost", "5")]).0,
+      HeadersStatus::Continue
+    );
+    assert_eq!(
+      exchange(&*f, stream_with(&user), &[]).0,
+      HeadersStatus::StopIteration
+    );
+    // Four seconds refill what the bucket lent.
+    let later = FakeCallbacks {
+      now_ns: 5 * SECOND,
+      ..stream_with(&user)
+    };
+    assert_eq!(exchange(&*f, later, &[]).0, HeadersStatus::Continue);
+
+    // Negative hits give tokens back once the stream is done.
+    let f = factory(|c| {
+      c.token_bucket = None;
+      c.descriptors = vec![descriptor(&[("user", "a")], 2, false)];
+      c.rate_limits = vec![
+        limit(&["user"], |_| {}),
+        limit(&["user"], |r| {
+          r.apply_on_stream_done = true;
+          r.hits_addend = Some(with(|h: &mut HitsAddend| {
+            h.number = Some(with(|v: &mut UInt64Value| v.value = 1));
+            h.is_negative_hits = true;
+          }));
+        }),
+      ];
+    });
+    for _ in 0 .. 4 {
+      assert_eq!(
+        exchange(&*f, stream_with(&user), &[]).0,
+        HeadersStatus::Continue
+      );
+    }
+
+    // Nothing is charged for a request the filter was not enabled for.
+    let f = make();
+    use crate::runtime::tests::{with_values, Value};
+    with_values(&[("local_rate_limit.test", Value::Int(0))], || {
+      exchange(&*f, stream_with(&user), &[("x-cost", "5")])
+    });
+    assert_eq!(
+      exchange(&*f, stream_with(&user), &[]).0,
+      HeadersStatus::Continue
+    );
+    // Nor without request headers.
+    let f = make();
+    let mut filter = f.create();
+    let mut cb = stream_with(&user);
+    filter.on_request_headers(&mut cb, true);
+    cb.request_headers = None;
+    cb.response_headers = Some(HeaderMap::new());
+    cb.response_headers.as_mut().unwrap().add(b"x-cost", b"5");
+    filter.on_stream_complete(&mut cb);
+    assert_eq!(
+      exchange(&*f, stream_with(&user), &[]).0,
+      HeadersStatus::Continue
+    );
+  }
+
+  #[test]
+  fn a_descriptor_s_x_ratelimit_option_overrides_the_configuration() {
+    let make = |config: XRateLimitHeadersRfcVersion, option: XRateLimitOption| {
+      factory(|c| {
+        c.token_bucket = bucket(5, 1, 1000);
+        c.descriptors = vec![descriptor(&[("user", "a")], 2, false)];
+        c.rate_limits = vec![limit(&["user"], |r| r.x_ratelimit_option = option as i32)];
+        c.enable_x_ratelimit_headers = config as i32;
+      })
+    };
+    let user = [("x-user", "a")];
+    let headers = |config, option| {
+      let f = make(config, option);
+      (
+        limit_header(&request(&*f, stream_with(&user)).1),
+        limit_header(&request(&*f, stream_with(&[])).1),
+      )
+    };
+    use XRateLimitHeadersRfcVersion as V;
+    assert_eq!(
+      headers(V::Off, XRateLimitOption::DraftVersion03),
+      (Some("2".to_string()), None)
+    );
+    assert_eq!(
+      headers(V::DraftVersion03, XRateLimitOption::Off),
+      (None, Some("5".to_string()))
+    );
+    assert_eq!(
+      headers(V::DraftVersion03, XRateLimitOption::Unspecified),
+      (Some("2".to_string()), Some("5".to_string()))
+    );
+  }
+
+  #[test]
+  fn every_level_matches_its_own_rate_limits_with_all_levels() {
+    let f = factory(|c| {
+      c.token_bucket = None;
+      c.descriptors = vec![descriptor(&[("tier", "gold")], 1, false)];
+      c.rate_limits = vec![limit(&["tier"], |_| {})];
+      c.enable_x_ratelimit_headers = XRateLimitHeadersRfcVersion::DraftVersion03 as i32;
+    });
+    let route_level = route(|c| {
+      c.token_bucket = bucket(100, 1, 1000);
+      c.descriptors = vec![descriptor(&[("user", "a")], 5, false)];
+      c.rate_limits = vec![limit(&["user"], |_| {})];
+      c.rate_limits_override_option = RateLimitsOverrideOption::AllLevels as i32;
+      c.enable_x_ratelimit_headers = XRateLimitHeadersRfcVersion::DraftVersion03 as i32;
+    });
+    let run = |headers: &[(&str, &str)]| {
+      let cb = FakeCallbacks {
+        routes: vec![route_level.clone()],
+        ..stream_with(headers)
+      };
+      let (status, cb) = request(&*f, cb);
+      (status, limit_header(&cb))
+    };
+    let both = [("x-user", "a"), ("x-tier", "gold")];
+    assert_eq!(run(&both), (HeadersStatus::Continue, Some("5".to_string())));
+    assert_eq!(
+      run(&both),
+      (HeadersStatus::StopIteration, Some("1".to_string()))
+    );
+    // The filter's descriptors do not match the route level's descriptors.
+    assert_eq!(
+      run(&[("x-user", "gold")]),
+      (HeadersStatus::Continue, Some("100".to_string()))
+    );
+
+    // A shadow mode denial of a level is the result if no level denies.
+    let shadow = factory(|c| {
+      c.token_bucket = None;
+      c.descriptors = vec![descriptor(&[("tier", "gold")], 0, true)];
+      c.rate_limits = vec![limit(&["tier"], |_| {})];
+    });
+    let cb = FakeCallbacks {
+      routes: vec![route_level.clone()],
+      ..stream_with(&[("x-user", "b"), ("x-tier", "gold")])
+    };
+    let (status, cb) = request(&*shadow, cb);
+    assert_eq!(status, HeadersStatus::Continue);
+    assert_eq!(limit_header(&cb).as_deref(), Some("0"));
+    let shadow_route = route(|c| {
+      c.token_bucket = bucket(100, 1, 1000);
+      c.descriptors = vec![descriptor(&[("user", "a")], 0, true)];
+      c.rate_limits = vec![limit(&["user"], |_| {})];
+      c.rate_limits_override_option = RateLimitsOverrideOption::AllLevels as i32;
+      c.enable_x_ratelimit_headers = XRateLimitHeadersRfcVersion::DraftVersion03 as i32;
+    });
+    let deny = factory(|c| c.token_bucket = bucket(0, 1, 1000));
+    let cb = FakeCallbacks {
+      routes: vec![shadow_route],
+      ..stream_with(&[("x-user", "a")])
+    };
+    assert_eq!(request(&*deny, cb).0, HeadersStatus::StopIteration);
+  }
+
+  #[test]
+  fn rate_limits_on_stream_done_charge_every_applied_level() {
+    let f = factory(|c| {
+      c.token_bucket = None;
+      c.descriptors = vec![descriptor(&[("user", "a")], 2, false)];
+      c.rate_limits = vec![limit(&["user"], |r| r.apply_on_stream_done = true)];
+    });
+    let route_level = route(|c| {
+      c.token_bucket = bucket(100, 1, 1000);
+      c.rate_limits_override_option = RateLimitsOverrideOption::AllLevels as i32;
+    });
+    let only = route(|c| {
+      c.token_bucket = bucket(100, 1, 1000);
+      c.rate_limits_override_option = RateLimitsOverrideOption::MostSpecificOnly as i32;
+    });
+    let run = |r: &RouteConfig| {
+      let cb = FakeCallbacks {
+        routes: vec![r.clone()],
+        ..stream_with(&[("x-user", "a")])
+      };
+      exchange(&*f, cb, &[]).0
+    };
+    for _ in 0 .. 3 {
+      assert_eq!(run(&only), HeadersStatus::Continue);
+    }
+    assert_eq!(request(&*f, stream_with(&[])).0, HeadersStatus::Continue);
+    run(&route_level);
+    run(&route_level);
+    // The filter level's bucket is empty now, which its own requests do not consume.
+    let cb = FakeCallbacks {
+      routes: vec![route_level.clone()],
+      ..stream_with(&[("x-user", "a")])
+    };
+    assert_eq!(exchange(&*f, cb, &[]).0, HeadersStatus::Continue);
   }
 
   #[test]
@@ -861,8 +1899,80 @@ mod tests {
       error(&|c| c.local_rate_limit_per_downstream_connection = true),
       "local rate limit: local_rate_limit_per_downstream_connection is not supported"
     );
-    assert!(error(&|c| c.descriptors = vec![Default::default()]).contains("descriptors"));
-    assert!(error(&|c| c.rate_limits = vec![Default::default()]).contains("rate_limits"));
+    assert!(
+      error(&|c| c.descriptors = vec![Default::default()]).contains(
+        "LocalRateLimitValidationError.Descriptors[0]: embedded message failed validation | \
+         caused by LocalRateLimitDescriptorValidationError.Entries: value must contain at least 1 \
+         item(s)"
+      )
+    );
+    assert!(
+      error(&|c| c.rate_limits = vec![Default::default()]).contains(
+        "LocalRateLimitValidationError.RateLimits[0]: embedded message failed validation | caused \
+         by RateLimitValidationError.Actions"
+      )
+    );
+    assert_eq!(
+      error(&|c| c.rate_limits = vec![limit(&["x"], |r| r.limit = Some(Default::default()))]),
+      "'limit' field is not supported"
+    );
+    assert_eq!(
+      error(&|c| c.descriptors = vec![descriptor(&[("k", "v")], 1, false)]),
+      "local rate limit: descriptors without rate_limits, which take the rate limits of the \
+       route, are not supported"
+    );
+    let with_descriptors = |descriptors: Vec<LocalRateLimitDescriptor>| {
+      error(&move |c| {
+        c.descriptors = descriptors.clone();
+        c.rate_limits = vec![limit(&["x"], |_| {})];
+      })
+    };
+    assert_eq!(
+      with_descriptors(vec![
+        descriptor(&[("k", "v"), ("k2", "v2")], 1, false),
+        descriptor(&[("k", "v"), ("k2", "v2")], 2, false),
+      ]),
+      "duplicate descriptor in the local rate descriptor: k=v, k2=v2"
+    );
+    assert_eq!(
+      with_descriptors(vec![
+        descriptor(&[("k", "")], 1, false),
+        descriptor(&[("k", "")], 2, false),
+      ]),
+      "duplicate descriptor in the local rate descriptor: k="
+    );
+    let fast = with(|d: &mut LocalRateLimitDescriptor| {
+      *d = descriptor(&[("k", "v")], 1, false);
+      d.token_bucket = bucket(1, 1, 49);
+    });
+    assert_eq!(
+      with_descriptors(vec![fast.clone()]),
+      "local rate limit descriptor token bucket fill timer must be >= 50ms"
+    );
+    let mut never = fast;
+    never.token_bucket = bucket(0, 1, 49);
+    assert!(new_factory(
+      &config(|c| {
+        c.descriptors = vec![never.clone()];
+        c.rate_limits = vec![limit(&["x"], |_| {})];
+      })
+      .encode_to_vec()
+    )
+    .is_ok());
+    let invalid_descriptor = |f: &dyn Fn(&mut LocalRateLimitDescriptor)| {
+      let mut d = descriptor(&[("k", "v")], 1, false);
+      f(&mut d);
+      with_descriptors(vec![d])
+    };
+    assert!(invalid_descriptor(&|d| d.entries[0].key.clear()).contains("EntryValidationError.Key"));
+    assert!(invalid_descriptor(&|d| d.token_bucket = None)
+      .contains("LocalRateLimitDescriptorValidationError.TokenBucket: value is required"));
+    assert!(
+      invalid_descriptor(&|d| d.token_bucket = bucket(1, 0, 1000)).contains(
+        "TokenBucket: embedded message failed validation | caused by \
+         TokenBucketValidationError.TokensPerFill"
+      )
+    );
     assert!(
       error(&|c| c.local_cluster_rate_limit = Some(Default::default()))
         .contains("local_cluster_rate_limit")

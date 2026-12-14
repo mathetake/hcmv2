@@ -1,0 +1,1388 @@
+//! Rate limit descriptors, as Envoy's `Filters::Common::RateLimit::RateLimitConfig` produces them
+//! with the actions of `envoy.config.route.v3.RateLimit`.
+
+use crate::filters::header_mutation::QueryParams;
+use crate::format::{Context, Format, StreamInfo};
+use crate::headers::HeaderMap;
+use crate::metadata::{self, Metadata, Step};
+use crate::request_headers::CidrRange;
+use crate::router::matcher::{headers_match, HeaderMatcher, QueryParameterMatcher};
+use envoy_types::pb::envoy::config::route::v3::rate_limit::action::meta_data::Source;
+use envoy_types::pb::envoy::config::route::v3::rate_limit::action::ActionSpecifier;
+use envoy_types::pb::envoy::config::route::v3::rate_limit::XRateLimitOption;
+use envoy_types::pb::envoy::config::route::v3::RateLimit;
+use envoy_types::pb::envoy::r#type::metadata::v3::metadata_key::path_segment::Segment;
+use envoy_types::pb::envoy::r#type::metadata::v3::MetadataKey;
+use std::borrow::Cow;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::OnceLock;
+
+const MAX_HITS_ADDEND: f64 = 1e9;
+
+static LOCAL_CLUSTER: OnceLock<String> = OnceLock::new();
+
+/// Sets the server node's cluster, which `source_cluster` actions name.
+pub fn set_local_cluster(cluster: &str) {
+  let _ = LOCAL_CLUSTER.set(cluster.to_string());
+}
+
+fn local_cluster() -> &'static str {
+  LOCAL_CLUSTER.get().map_or("", String::as_str)
+}
+
+/// `RateLimit::Descriptor`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Descriptor {
+  pub entries: Vec<(String, Vec<u8>)>,
+  pub hits_addend: Option<u64>,
+  /// The addend came from a format rather than a number.
+  pub hits_addend_formatted: bool,
+  pub is_negative_hits: bool,
+  pub x_ratelimit_option: XRateLimitOption,
+}
+
+/// What actions read of a stream.
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+  pub headers: &'a HeaderMap,
+  pub response_headers: Option<&'a HeaderMap>,
+  pub info: StreamInfo<'a>,
+  /// The route's cluster, without a route that has one.
+  pub cluster: Option<&'a str>,
+  pub route_metadata: Option<&'a Metadata>,
+}
+
+impl Request<'_> {
+  fn context(&self) -> Context<'_> {
+    Context {
+      request_headers: Some(self.headers),
+      info: self.info,
+      ..Default::default()
+    }
+  }
+
+  fn remote_ip(&self) -> Option<IpAddr> {
+    self.info.remote.map(|a| a.ip())
+  }
+}
+
+#[derive(Debug)]
+enum Value {
+  Literal(String),
+  Format(Format),
+}
+
+/// The condition of the actions that produce a value.
+#[derive(Debug)]
+enum Condition {
+  Always,
+  Headers(Vec<HeaderMatcher>, bool),
+  QueryParameters(Vec<QueryParameterMatcher>, bool),
+  RemoteAddress(Vec<CidrRange>, bool),
+}
+
+impl Condition {
+  fn applies(&self, r: &Request) -> bool {
+    match self {
+      Condition::Always => true,
+      Condition::Headers(m, expect) => headers_match(m, r.headers) == *expect,
+      Condition::QueryParameters(m, expect) => {
+        let params =
+          QueryParams::parse_and_decode(r.headers.get(b":path").unwrap_or_default()).pairs();
+        m.iter().all(|m| m.matches(&params)) == *expect
+      },
+      Condition::RemoteAddress(ranges, invert) => r
+        .remote_ip()
+        .is_some_and(|ip| ranges.iter().any(|c| c.contains(ip)) != *invert),
+    }
+  }
+}
+
+#[derive(Debug)]
+enum Action {
+  SourceCluster,
+  DestinationCluster,
+  RequestHeaders {
+    name: Vec<u8>,
+    key: String,
+    skip_if_absent: bool,
+  },
+  QueryParameters {
+    name: Vec<u8>,
+    key: String,
+    skip_if_absent: bool,
+  },
+  RemoteAddress,
+  MaskedRemoteAddress {
+    v4: u32,
+    v6: u32,
+  },
+  Metadata {
+    key: String,
+    namespace: String,
+    path: Vec<String>,
+    default: String,
+    route: bool,
+    skip_if_absent: bool,
+  },
+  /// `generic_key`, `header_value_match`, `query_parameter_value_match` and
+  /// `remote_address_match`.
+  Value {
+    key: String,
+    value: Value,
+    default: String,
+    condition: Condition,
+  },
+}
+
+/// The outcome of an action: `None` fails the descriptor, `Some(None)` adds no entry.
+type Entry = Option<Option<(String, Vec<u8>)>>;
+
+fn entry(key: &str, value: impl Into<Vec<u8>>) -> Entry {
+  Some(Some((key.to_string(), value.into())))
+}
+
+fn masked(ip: IpAddr, v4: u32, v6: u32) -> String {
+  match ip {
+    IpAddr::V4(a) => {
+      let len = v4.min(32);
+      let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
+      format!("{}/{len}", Ipv4Addr::from(u32::from(a) & mask))
+    },
+    IpAddr::V6(a) => {
+      let len = v6.min(128);
+      let mask = u128::MAX.checked_shl(128 - len).unwrap_or(0);
+      format!("{}/{len}", Ipv6Addr::from(u128::from(a) & mask))
+    },
+  }
+}
+
+impl Action {
+  fn populate(&self, r: &Request) -> Entry {
+    match self {
+      Action::SourceCluster => entry("source_cluster", local_cluster()),
+      Action::DestinationCluster => entry("destination_cluster", r.cluster?),
+      Action::RequestHeaders {
+        name,
+        key,
+        skip_if_absent,
+      } => match r.headers.get(name) {
+        Some(v) => entry(key, v),
+        None => skip_if_absent.then_some(None),
+      },
+      Action::QueryParameters {
+        name,
+        key,
+        skip_if_absent,
+      } => {
+        let params = QueryParams::parse_and_decode(r.headers.get(b":path").unwrap_or_default());
+        match params.first(name) {
+          Some(v) => entry(key, v),
+          None => skip_if_absent.then_some(None),
+        }
+      },
+      Action::RemoteAddress => entry("remote_address", r.remote_ip()?.to_string()),
+      Action::MaskedRemoteAddress { v4, v6 } => {
+        entry("masked_remote_address", masked(r.remote_ip()?, *v4, *v6))
+      },
+      Action::Metadata {
+        key,
+        namespace,
+        path,
+        default,
+        route,
+        skip_if_absent,
+      } => {
+        let source = if *route {
+          r.route_metadata
+        } else {
+          r.info.dynamic_metadata
+        };
+        let steps: Vec<_> = path
+          .iter()
+          .map(|k| Step::Key(Cow::Borrowed(k.as_str())))
+          .collect();
+        let value = source
+          .and_then(|m| metadata::lookup(m, namespace, &steps))
+          .and_then(|v| match &v.kind {
+            Some(envoy_types::pb::google::protobuf::value::Kind::StringValue(s)) => Some(s),
+            _ => None,
+          })
+          .filter(|s| !s.is_empty());
+        match value {
+          Some(v) => entry(key, v.as_str()),
+          None if !default.is_empty() => entry(key, default.as_str()),
+          None => skip_if_absent.then_some(None),
+        }
+      },
+      Action::Value {
+        key,
+        value,
+        default,
+        condition,
+      } => {
+        if !condition.applies(r) {
+          return None;
+        }
+        let v = match value {
+          Value::Literal(s) => return entry(key, s.as_str()),
+          Value::Format(f) => f.format(&r.context()),
+        };
+        if !v.is_empty() {
+          entry(key, v)
+        } else if !default.is_empty() {
+          entry(key, default.as_str())
+        } else {
+          None
+        }
+      },
+    }
+  }
+}
+
+#[derive(Debug)]
+enum HitsAddend {
+  None,
+  Number(u64),
+  Format(Format),
+}
+
+/// `RateLimitPolicy`.
+#[derive(Debug)]
+struct Policy {
+  actions: Vec<Action>,
+  hits_addend: HitsAddend,
+  is_negative_hits: bool,
+  apply_on_stream_done: bool,
+  x_ratelimit_option: XRateLimitOption,
+}
+
+fn invalid(message: &str, field: &str, reason: &str) -> String {
+  format!("{message}ValidationError.{field}: {reason}")
+}
+
+fn embedded(message: &str, field: &str, cause: String) -> String {
+  invalid(
+    message,
+    field,
+    &format!("embedded message failed validation | caused by {cause}"),
+  )
+}
+
+fn min_len(message: &str, field: &str, value: &str) -> Result<(), String> {
+  if value.is_empty() {
+    return Err(invalid(
+      message,
+      field,
+      "value length must be at least 1 characters",
+    ));
+  }
+  Ok(())
+}
+
+fn metadata_key(message: &str, k: Option<&MetadataKey>) -> Result<(String, Vec<String>), String> {
+  let Some(k) = k else {
+    return Err(invalid(message, "MetadataKey", "value is required"));
+  };
+  let key_error = |field: &str, reason: &str| {
+    embedded(
+      message,
+      "MetadataKey",
+      invalid("MetadataKey", field, reason),
+    )
+  };
+  if k.key.is_empty() {
+    return Err(key_error(
+      "Key",
+      "value length must be at least 1 characters",
+    ));
+  }
+  if k.path.is_empty() {
+    return Err(key_error("Path", "value must contain at least 1 item(s)"));
+  }
+  let path = k
+    .path
+    .iter()
+    .enumerate()
+    .map(|(i, s)| match &s.segment {
+      Some(Segment::Key(key)) if !key.is_empty() => Ok(key.clone()),
+      Some(_) => Err(key_error(
+        &format!("Path[{i}]"),
+        "embedded message failed validation | caused by \
+         MetadataKey_PathSegmentValidationError.Key: value length must be at least 1 characters",
+      )),
+      None => Err(key_error(
+        &format!("Path[{i}]"),
+        "embedded message failed validation | caused by \
+         MetadataKey_PathSegmentValidationError.Segment: value is required",
+      )),
+    })
+    .collect::<Result<_, _>>()?;
+  Ok((k.key.clone(), path))
+}
+
+fn or_default(key: &str, default: &str) -> String {
+  if key.is_empty() {
+    default.to_string()
+  } else {
+    key.to_string()
+  }
+}
+
+/// The value of an action, a format with the runtime feature that makes it one.
+fn descriptor_value(value: &str) -> Result<Value, String> {
+  if crate::runtime::feature(
+    "envoy.reloadable_features.enable_formatter_for_ratelimit_action_descriptor_value",
+  ) {
+    Ok(Value::Format(Format::parse(value, true)?))
+  } else {
+    Ok(Value::Literal(value.to_string()))
+  }
+}
+
+#[allow(deprecated)]
+fn action(
+  a: &envoy_types::pb::envoy::config::route::v3::rate_limit::Action,
+) -> Result<Action, String> {
+  const ACTION: &str = "RateLimit_Action";
+  let Some(specifier) = &a.action_specifier else {
+    return Err(invalid(ACTION, "ActionSpecifier", "value is required"));
+  };
+  Ok(match specifier {
+    ActionSpecifier::SourceCluster(_) => Action::SourceCluster,
+    ActionSpecifier::DestinationCluster(_) => Action::DestinationCluster,
+    ActionSpecifier::RequestHeaders(h) => {
+      const M: &str = "RateLimit_Action_RequestHeaders";
+      let check = || {
+        min_len(M, "HeaderName", &h.header_name)?;
+        if h
+          .header_name
+          .bytes()
+          .any(|b| matches!(b, 0 | b'\r' | b'\n'))
+        {
+          return Err(invalid(
+            M,
+            "HeaderName",
+            "value does not match regex pattern \"^[^\\x00\\n\\r]*$\"",
+          ));
+        }
+        min_len(M, "DescriptorKey", &h.descriptor_key)
+      };
+      check().map_err(|e| embedded(ACTION, "RequestHeaders", e))?;
+      Action::RequestHeaders {
+        name: h.header_name.to_ascii_lowercase().into_bytes(),
+        key: h.descriptor_key.clone(),
+        skip_if_absent: h.skip_if_absent,
+      }
+    },
+    ActionSpecifier::QueryParameters(q) => {
+      const M: &str = "RateLimit_Action_QueryParameters";
+      min_len(M, "QueryParameterName", &q.query_parameter_name)
+        .and_then(|_| min_len(M, "DescriptorKey", &q.descriptor_key))
+        .map_err(|e| embedded(ACTION, "QueryParameters", e))?;
+      Action::QueryParameters {
+        name: q.query_parameter_name.clone().into_bytes(),
+        key: q.descriptor_key.clone(),
+        skip_if_absent: q.skip_if_absent,
+      }
+    },
+    ActionSpecifier::RemoteAddress(_) => Action::RemoteAddress,
+    ActionSpecifier::MaskedRemoteAddress(m) => {
+      const M: &str = "RateLimit_Action_MaskedRemoteAddress";
+      let v4 = m.v4_prefix_mask_len.map_or(32, |v| v.value);
+      let v6 = m.v6_prefix_mask_len.map_or(128, |v| v.value);
+      if v4 > 32 {
+        return Err(embedded(
+          ACTION,
+          "MaskedRemoteAddress",
+          invalid(
+            M,
+            "V4PrefixMaskLen",
+            "value must be less than or equal to 32",
+          ),
+        ));
+      }
+      if v6 > 128 {
+        return Err(embedded(
+          ACTION,
+          "MaskedRemoteAddress",
+          invalid(
+            M,
+            "V6PrefixMaskLen",
+            "value must be less than or equal to 128",
+          ),
+        ));
+      }
+      Action::MaskedRemoteAddress { v4, v6 }
+    },
+    ActionSpecifier::GenericKey(g) => {
+      min_len(
+        "RateLimit_Action_GenericKey",
+        "DescriptorValue",
+        &g.descriptor_value,
+      )
+      .map_err(|e| embedded(ACTION, "GenericKey", e))?;
+      Action::Value {
+        key: or_default(&g.descriptor_key, "generic_key"),
+        value: descriptor_value(&g.descriptor_value)?,
+        default: g.default_value.clone(),
+        condition: Condition::Always,
+      }
+    },
+    ActionSpecifier::HeaderValueMatch(h) => {
+      const M: &str = "RateLimit_Action_HeaderValueMatch";
+      min_len(M, "DescriptorValue", &h.descriptor_value)
+        .map_err(|e| embedded(ACTION, "HeaderValueMatch", e))?;
+      if h.headers.is_empty() {
+        return Err(embedded(
+          ACTION,
+          "HeaderValueMatch",
+          invalid(M, "Headers", "value must contain at least 1 item(s)"),
+        ));
+      }
+      Action::Value {
+        key: or_default(&h.descriptor_key, "header_match"),
+        value: descriptor_value(&h.descriptor_value)?,
+        default: h.default_value.clone(),
+        condition: Condition::Headers(
+          h.headers
+            .iter()
+            .map(HeaderMatcher::new)
+            .collect::<Result<_, _>>()?,
+          h.expect_match.as_ref().is_none_or(|v| v.value),
+        ),
+      }
+    },
+    ActionSpecifier::DynamicMetadata(d) => {
+      const M: &str = "RateLimit_Action_DynamicMetaData";
+      min_len(M, "DescriptorKey", &d.descriptor_key)
+        .map_err(|e| embedded(ACTION, "DynamicMetadata", e))?;
+      let (namespace, path) = metadata_key(M, d.metadata_key.as_ref())
+        .map_err(|e| embedded(ACTION, "DynamicMetadata", e))?;
+      Action::Metadata {
+        key: d.descriptor_key.clone(),
+        namespace,
+        path,
+        default: d.default_value.clone(),
+        route: false,
+        skip_if_absent: false,
+      }
+    },
+    ActionSpecifier::Metadata(m) => {
+      const M: &str = "RateLimit_Action_MetaData";
+      min_len(M, "DescriptorKey", &m.descriptor_key)
+        .map_err(|e| embedded(ACTION, "Metadata", e))?;
+      let (namespace, path) =
+        metadata_key(M, m.metadata_key.as_ref()).map_err(|e| embedded(ACTION, "Metadata", e))?;
+      let route = match Source::try_from(m.source) {
+        Ok(Source::Dynamic) => false,
+        Ok(Source::RouteEntry) => true,
+        Ok(_) => {
+          return Err(format!(
+            "rate limit metadata action source {} is not supported",
+            Source::try_from(m.source).map_or("", |s| s.as_str_name())
+          ))
+        },
+        Err(_) => {
+          return Err(embedded(
+            ACTION,
+            "Metadata",
+            invalid(M, "Source", "value must be one of the defined enum values"),
+          ))
+        },
+      };
+      Action::Metadata {
+        key: m.descriptor_key.clone(),
+        namespace,
+        path,
+        default: m.default_value.clone(),
+        route,
+        skip_if_absent: m.skip_if_absent,
+      }
+    },
+    ActionSpecifier::Extension(e) => {
+      return Err(format!(
+        "rate limit action extension '{}' is not supported",
+        e.name
+      ))
+    },
+    ActionSpecifier::QueryParameterValueMatch(q) => {
+      const M: &str = "RateLimit_Action_QueryParameterValueMatch";
+      min_len(M, "DescriptorValue", &q.descriptor_value)
+        .map_err(|e| embedded(ACTION, "QueryParameterValueMatch", e))?;
+      if q.query_parameters.is_empty() {
+        return Err(embedded(
+          ACTION,
+          "QueryParameterValueMatch",
+          invalid(
+            M,
+            "QueryParameters",
+            "value must contain at least 1 item(s)",
+          ),
+        ));
+      }
+      Action::Value {
+        key: or_default(&q.descriptor_key, "query_match"),
+        value: descriptor_value(&q.descriptor_value)?,
+        default: q.default_value.clone(),
+        condition: Condition::QueryParameters(
+          q.query_parameters
+            .iter()
+            .map(QueryParameterMatcher::new)
+            .collect::<Result<_, _>>()?,
+          q.expect_match.as_ref().is_none_or(|v| v.value),
+        ),
+      }
+    },
+    ActionSpecifier::RemoteAddressMatch(m) => {
+      const M: &str = "RateLimit_Action_RemoteAddressMatch";
+      min_len(M, "DescriptorValue", &m.descriptor_value)
+        .map_err(|e| embedded(ACTION, "RemoteAddressMatch", e))?;
+      let Some(matcher) = &m.address_matcher else {
+        return Err(embedded(
+          ACTION,
+          "RemoteAddressMatch",
+          invalid(M, "AddressMatcher", "value is required"),
+        ));
+      };
+      let ranges = matcher
+        .ranges
+        .iter()
+        .map(|r| {
+          let len = r.prefix_len.as_ref().map_or(0, |v| v.value);
+          CidrRange::new(&r.address_prefix, len).map_err(|_| {
+            format!(
+              "invalid ip/mask combo '{}/{len}' (format is <ip>/<# mask bits>)",
+              r.address_prefix
+            )
+          })
+        })
+        .collect::<Result<_, _>>()?;
+      Action::Value {
+        key: or_default(&m.descriptor_key, "remote_address_match"),
+        value: Value::Format(Format::parse(&m.descriptor_value, true)?),
+        default: m.default_value.clone(),
+        condition: Condition::RemoteAddress(ranges, matcher.invert_match),
+      }
+    },
+    _ => return Err("unknown rate limit action".to_string()),
+  })
+}
+
+impl Policy {
+  /// `RateLimitPolicy` of a filter, which takes no `limit`.
+  fn new(c: &RateLimit) -> Result<Self, String> {
+    const M: &str = "RateLimit";
+    if c.stage.is_some_and(|s| s.value > 10) {
+      return Err(invalid(
+        M,
+        "Stage",
+        "value must be less than or equal to 10",
+      ));
+    }
+    if c.actions.is_empty() {
+      return Err(invalid(
+        M,
+        "Actions",
+        "value must contain at least 1 item(s)",
+      ));
+    }
+    let mut hits = HitsAddend::None;
+    let mut is_negative_hits = false;
+    if let Some(h) = &c.hits_addend {
+      let addend_error = |field: &str, reason: &str| {
+        embedded(
+          M,
+          "HitsAddend",
+          invalid("RateLimit_HitsAddend", field, reason),
+        )
+      };
+      if h.number.is_some_and(|n| n.value > 1_000_000_000) {
+        return Err(addend_error(
+          "Number",
+          "value must be less than or equal to 1000000000",
+        ));
+      }
+      if !h.format.is_empty() && !h.format.starts_with('%') {
+        return Err(addend_error("Format", "value does not have prefix \"%\""));
+      }
+      if !h.format.is_empty() && !h.format.ends_with('%') {
+        return Err(addend_error("Format", "value does not have suffix \"%\""));
+      }
+      hits = match (h.format.is_empty(), h.number) {
+        (false, None) => {
+          let f = Format::parse(&h.format, true)?;
+          if f.pieces() != 1 {
+            return Err("hits_addend format must contain exactly one substitution".to_string());
+          }
+          HitsAddend::Format(f)
+        },
+        (true, Some(n)) => HitsAddend::Number(n.value),
+        _ => return Err("hits_addend must contain either a format or a number".to_string()),
+      };
+      is_negative_hits = h.is_negative_hits;
+    }
+    if c.stage.is_some() || !c.disable_key.is_empty() {
+      return Err("'stage' field and 'disable_key' field are not supported".to_string());
+    }
+    if c.limit.is_some() {
+      return Err("'limit' field is not supported".to_string());
+    }
+    let actions = c
+      .actions
+      .iter()
+      .enumerate()
+      .map(|(i, a)| {
+        action(a).map_err(|e| {
+          if e.contains("ValidationError.") {
+            embedded(M, &format!("Actions[{i}]"), e)
+          } else {
+            e
+          }
+        })
+      })
+      .collect::<Result<_, _>>()?;
+    Ok(Self {
+      actions,
+      hits_addend: hits,
+      is_negative_hits,
+      apply_on_stream_done: c.apply_on_stream_done,
+      x_ratelimit_option: XRateLimitOption::try_from(c.x_ratelimit_option).unwrap_or_default(),
+    })
+  }
+
+  /// Adds the descriptor of the actions, unless one fails.
+  fn populate(&self, r: &Request, out: &mut Vec<Descriptor>) {
+    let mut d = Descriptor::default();
+    for a in &self.actions {
+      if let Some((key, value)) = a.populate(r).map(Option::unwrap_or_default) {
+        if !key.is_empty() {
+          d.entries.push((key, value));
+        }
+      } else {
+        return;
+      }
+    }
+    match &self.hits_addend {
+      HitsAddend::None => {},
+      HitsAddend::Number(n) => d.hits_addend = Some(*n),
+      HitsAddend::Format(f) => {
+        let ctx = Context {
+          response_headers: r.response_headers,
+          ..r.context()
+        };
+        let Some(n) = hits_addend(&f.format(&ctx)) else {
+          return;
+        };
+        d.hits_addend = Some(n);
+        d.hits_addend_formatted = true;
+      },
+    }
+    d.is_negative_hits = self.is_negative_hits;
+    d.x_ratelimit_option = self.x_ratelimit_option;
+    out.push(d);
+  }
+}
+
+/// A formatted addend, as `absl::SimpleAtod` reads it, from 0 to `MAX_HITS_ADDEND`.
+fn hits_addend(v: &[u8]) -> Option<u64> {
+  let n: f64 = std::str::from_utf8(v).ok()?.trim_ascii().parse().ok()?;
+  (0.0 ..= MAX_HITS_ADDEND).contains(&n).then_some(n as u64)
+}
+
+/// `RateLimitConfig`: the rate limits of a filter.
+#[derive(Debug, Default)]
+pub struct Policies(Vec<Policy>);
+
+impl Policies {
+  /// The rate limits, or the error of the first invalid one, with its index.
+  pub fn new(c: &[RateLimit]) -> Result<Self, (usize, String)> {
+    c.iter()
+      .enumerate()
+      .map(|(i, r)| Policy::new(r).map_err(|e| (i, e)))
+      .collect::<Result<_, _>>()
+      .map(Self)
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.0.is_empty()
+  }
+
+  /// Some rate limit applies once the stream is done.
+  pub fn on_stream_done(&self) -> bool {
+    self.0.iter().any(|p| p.apply_on_stream_done)
+  }
+
+  /// The descriptors of the rate limits that apply on the request, or once the stream is done.
+  pub fn populate(&self, r: &Request, on_stream_done: bool) -> Vec<Descriptor> {
+    let mut out = Vec::new();
+    for p in self
+      .0
+      .iter()
+      .filter(|p| p.apply_on_stream_done == on_stream_done)
+    {
+      p.populate(r, &mut out);
+    }
+    out
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::with;
+  use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecifier;
+  use envoy_types::pb::envoy::config::route::v3::rate_limit::action::{
+    self as action,
+    DestinationCluster,
+    RemoteAddress,
+    SourceCluster,
+  };
+  use envoy_types::pb::envoy::config::route::v3::rate_limit::{Action as ActionProto, HitsAddend};
+  use envoy_types::pb::envoy::config::route::v3::{
+    query_parameter_matcher as query_matcher,
+    HeaderMatcher as HeaderMatcherProto,
+    QueryParameterMatcher as QueryParameterMatcherProto,
+  };
+  use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+  use envoy_types::pb::envoy::r#type::matcher::v3::{
+    AddressMatcher,
+    StringMatcher as StringMatcherProto,
+  };
+  use envoy_types::pb::envoy::r#type::metadata::v3::metadata_key::PathSegment;
+  use envoy_types::pb::google::protobuf::value::Kind;
+  use envoy_types::pb::google::protobuf::{BoolValue, UInt32Value, UInt64Value};
+  use envoy_types::pb::xds::core::v3::CidrRange as CidrRangeProto;
+  use std::net::SocketAddr;
+
+  fn act(a: ActionSpecifier) -> ActionProto {
+    with(|x: &mut ActionProto| x.action_specifier = Some(a))
+  }
+
+  fn rate_limit(actions: Vec<ActionSpecifier>) -> RateLimit {
+    with(|r: &mut RateLimit| r.actions = actions.into_iter().map(act).collect())
+  }
+
+  fn request_headers(name: &str, key: &str, skip_if_absent: bool) -> ActionSpecifier {
+    ActionSpecifier::RequestHeaders(with(|h: &mut action::RequestHeaders| {
+      h.header_name = name.to_string();
+      h.descriptor_key = key.to_string();
+      h.skip_if_absent = skip_if_absent;
+    }))
+  }
+
+  fn generic_key(value: &str, key: &str, default: &str) -> ActionSpecifier {
+    ActionSpecifier::GenericKey(with(|g: &mut action::GenericKey| {
+      g.descriptor_value = value.to_string();
+      g.descriptor_key = key.to_string();
+      g.default_value = default.to_string();
+    }))
+  }
+
+  fn metadata_key(ns: &str, path: &[&str]) -> Option<MetadataKey> {
+    Some(with(|k: &mut MetadataKey| {
+      k.key = ns.to_string();
+      k.path = path
+        .iter()
+        .map(|p| with(|s: &mut PathSegment| s.segment = Some(Segment::Key(p.to_string()))))
+        .collect();
+    }))
+  }
+
+  fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for (k, v) in pairs {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    h
+  }
+
+  struct Stream {
+    headers: HeaderMap,
+    response: Option<HeaderMap>,
+    remote: Option<SocketAddr>,
+    cluster: Option<&'static str>,
+    route_metadata: Option<Metadata>,
+    dynamic_metadata: Option<Metadata>,
+  }
+
+  fn stream(pairs: &[(&str, &str)]) -> Stream {
+    Stream {
+      headers: headers(pairs),
+      response: None,
+      remote: Some("10.1.2.3:5000".parse().unwrap()),
+      cluster: Some("backend"),
+      route_metadata: None,
+      dynamic_metadata: None,
+    }
+  }
+
+  impl Stream {
+    fn populate(&self, limits: &[RateLimit], on_stream_done: bool) -> Vec<Descriptor> {
+      let info = StreamInfo {
+        remote: self.remote,
+        dynamic_metadata: self.dynamic_metadata.as_ref(),
+        ..Default::default()
+      };
+      let r = Request {
+        headers: &self.headers,
+        response_headers: self.response.as_ref(),
+        info,
+        cluster: self.cluster,
+        route_metadata: self.route_metadata.as_ref(),
+      };
+      Policies::new(limits).unwrap().populate(&r, on_stream_done)
+    }
+
+    /// The entries of the descriptors of one rate limit with `actions`.
+    fn entries(&self, actions: Vec<ActionSpecifier>) -> Option<Vec<(String, String)>> {
+      let d = self.populate(&[rate_limit(actions)], false);
+      assert!(d.len() <= 1);
+      d.into_iter().next().map(|d| {
+        d.entries
+          .into_iter()
+          .map(|(k, v)| (k, String::from_utf8(v).unwrap()))
+          .collect()
+      })
+    }
+  }
+
+  fn e(pairs: &[(&str, &str)]) -> Option<Vec<(String, String)>> {
+    Some(
+      pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect(),
+    )
+  }
+
+  #[test]
+  fn clusters_and_addresses_name_the_stream() {
+    set_local_cluster("local");
+    let s = stream(&[]);
+    assert_eq!(
+      s.entries(vec![
+        ActionSpecifier::SourceCluster(SourceCluster::default()),
+        ActionSpecifier::DestinationCluster(DestinationCluster::default()),
+        ActionSpecifier::RemoteAddress(RemoteAddress::default()),
+        ActionSpecifier::MaskedRemoteAddress(Default::default()),
+        ActionSpecifier::MaskedRemoteAddress(with(|m: &mut action::MaskedRemoteAddress| {
+          m.v4_prefix_mask_len = Some(with(|v: &mut UInt32Value| v.value = 16));
+        })),
+      ]),
+      e(&[
+        ("source_cluster", "local"),
+        ("destination_cluster", "backend"),
+        ("remote_address", "10.1.2.3"),
+        ("masked_remote_address", "10.1.2.3/32"),
+        ("masked_remote_address", "10.1.0.0/16"),
+      ])
+    );
+    let v6 = Stream {
+      remote: Some("[2001:db8:1:2::3]:80".parse().unwrap()),
+      ..stream(&[])
+    };
+    assert_eq!(
+      v6.entries(vec![
+        ActionSpecifier::RemoteAddress(RemoteAddress::default()),
+        ActionSpecifier::MaskedRemoteAddress(Default::default()),
+        ActionSpecifier::MaskedRemoteAddress(with(|m: &mut action::MaskedRemoteAddress| {
+          m.v6_prefix_mask_len = Some(with(|v: &mut UInt32Value| v.value = 48));
+          m.v4_prefix_mask_len = Some(with(|v: &mut UInt32Value| v.value = 0));
+        })),
+      ]),
+      e(&[
+        ("remote_address", "2001:db8:1:2::3"),
+        ("masked_remote_address", "2001:db8:1:2::3/128"),
+        ("masked_remote_address", "2001:db8:1::/48"),
+      ])
+    );
+    let nowhere = Stream {
+      remote: None,
+      cluster: None,
+      ..stream(&[])
+    };
+    for a in [
+      ActionSpecifier::DestinationCluster(DestinationCluster::default()),
+      ActionSpecifier::RemoteAddress(RemoteAddress::default()),
+      ActionSpecifier::MaskedRemoteAddress(Default::default()),
+    ] {
+      assert_eq!(nowhere.entries(vec![a]), None);
+    }
+  }
+
+  #[test]
+  fn request_headers_and_query_parameters_give_their_first_value() {
+    let s = stream(&[
+      (":path", "/p?a=1&b=x%20y&a=2"),
+      ("x-user", "alice"),
+      ("x-user", "bob"),
+    ]);
+    let query = |name: &str, skip: bool| {
+      ActionSpecifier::QueryParameters(with(|q: &mut action::QueryParameters| {
+        q.query_parameter_name = name.to_string();
+        q.descriptor_key = format!("q_{name}");
+        q.skip_if_absent = skip;
+      }))
+    };
+    assert_eq!(
+      s.entries(vec![
+        request_headers("X-User", "user", false),
+        query("a", false),
+        query("b", false),
+        request_headers("x-none", "none", true),
+        query("none", true),
+      ]),
+      e(&[("user", "alice"), ("q_a", "1"), ("q_b", "x y"),])
+    );
+    assert_eq!(
+      s.entries(vec![request_headers("x-none", "none", false)]),
+      None
+    );
+    assert_eq!(s.entries(vec![query("none", false)]), None);
+    assert_eq!(stream(&[]).entries(vec![query("a", true)]), e(&[]));
+  }
+
+  #[test]
+  fn generic_keys_are_literal_unless_the_runtime_feature_formats_them() {
+    let s = stream(&[("x-tenant", "t1")]);
+    assert_eq!(
+      s.entries(vec![
+        generic_key("%REQ(x-tenant)%", "", ""),
+        generic_key("v", "k", ""),
+      ]),
+      e(&[("generic_key", "%REQ(x-tenant)%"), ("k", "v")])
+    );
+    use crate::runtime::tests::{with_values, Value as RuntimeValue};
+    let formatted = [(
+      "envoy.reloadable_features.enable_formatter_for_ratelimit_action_descriptor_value",
+      RuntimeValue::Bool(true),
+    )];
+    with_values(&formatted, || {
+      assert_eq!(
+        s.entries(vec![generic_key("%REQ(x-tenant)%", "", "")]),
+        e(&[("generic_key", "t1")])
+      );
+      assert_eq!(
+        s.entries(vec![generic_key("%REQ(x-none)%", "", "fallback")]),
+        e(&[("generic_key", "fallback")])
+      );
+      assert_eq!(s.entries(vec![generic_key("%REQ(x-none)%", "", "")]), None);
+    });
+  }
+
+  #[test]
+  fn metadata_gives_string_values_else_the_default() {
+    let mut dynamic = Metadata::default();
+    metadata::set(&mut dynamic, "ns", "user", Kind::StringValue("u1".into()));
+    metadata::set(&mut dynamic, "ns", "n", Kind::NumberValue(1.0));
+    metadata::set(
+      &mut dynamic,
+      "ns",
+      "empty",
+      Kind::StringValue(String::new()),
+    );
+    let mut route = Metadata::default();
+    metadata::set(&mut route, "ns", "user", Kind::StringValue("r1".into()));
+    let s = Stream {
+      dynamic_metadata: Some(dynamic),
+      route_metadata: Some(route),
+      ..stream(&[])
+    };
+    let meta = |path: &str, source: Source, default: &str, skip: bool| {
+      ActionSpecifier::Metadata(with(|m: &mut action::MetaData| {
+        m.descriptor_key = path.to_string();
+        m.metadata_key = metadata_key("ns", &[path]);
+        m.source = source as i32;
+        m.default_value = default.to_string();
+        m.skip_if_absent = skip;
+      }))
+    };
+    #[allow(deprecated)]
+    let dynamic_meta = |path: &str| {
+      ActionSpecifier::DynamicMetadata(with(|m: &mut action::DynamicMetaData| {
+        m.descriptor_key = "d".to_string();
+        m.metadata_key = metadata_key("ns", &[path]);
+      }))
+    };
+    assert_eq!(
+      s.entries(vec![
+        meta("user", Source::Dynamic, "", false),
+        meta("user", Source::RouteEntry, "", false),
+        meta("n", Source::Dynamic, "dflt", false),
+        meta("empty", Source::Dynamic, "dflt", false),
+        meta("none", Source::Dynamic, "", true),
+        dynamic_meta("user"),
+      ]),
+      e(&[
+        ("user", "u1"),
+        ("user", "r1"),
+        ("n", "dflt"),
+        ("empty", "dflt"),
+        ("d", "u1"),
+      ])
+    );
+    assert_eq!(
+      s.entries(vec![meta("none", Source::Dynamic, "", false)]),
+      None
+    );
+    assert_eq!(s.entries(vec![dynamic_meta("none")]), None);
+    assert_eq!(
+      stream(&[]).entries(vec![meta("user", Source::RouteEntry, "", false)]),
+      None
+    );
+  }
+
+  #[test]
+  fn match_actions_add_their_value_when_they_match_as_expected() {
+    let s = stream(&[(":path", "/?debug=1"), ("x-env", "prod")]);
+    let header_match = |value: &str, expect: Option<bool>| {
+      ActionSpecifier::HeaderValueMatch(with(|h: &mut action::HeaderValueMatch| {
+        h.descriptor_value = "matched".to_string();
+        h.headers = vec![with(|m: &mut HeaderMatcherProto| {
+          m.name = "x-env".to_string();
+          m.header_match_specifier = Some(HeaderMatchSpecifier::StringMatch(with(
+            |sm: &mut StringMatcherProto| {
+              sm.match_pattern = Some(MatchPattern::Exact(value.to_string()))
+            },
+          )));
+        })];
+        h.expect_match = expect.map(|v| with(|b: &mut BoolValue| b.value = v));
+      }))
+    };
+    let query_match = |name: &str, expect: Option<bool>| {
+      ActionSpecifier::QueryParameterValueMatch(with(|q: &mut action::QueryParameterValueMatch| {
+        q.descriptor_value = "q".to_string();
+        q.descriptor_key = "qk".to_string();
+        q.query_parameters = vec![with(|m: &mut QueryParameterMatcherProto| {
+          m.name = name.to_string();
+          m.query_parameter_match_specifier = Some(
+            query_matcher::QueryParameterMatchSpecifier::PresentMatch(true),
+          );
+        })];
+        q.expect_match = expect.map(|v| with(|b: &mut BoolValue| b.value = v));
+      }))
+    };
+    assert_eq!(
+      s.entries(vec![
+        header_match("prod", None),
+        header_match("dev", Some(false)),
+        query_match("debug", Some(true)),
+        query_match("trace", Some(false)),
+      ]),
+      e(&[
+        ("header_match", "matched"),
+        ("header_match", "matched"),
+        ("qk", "q"),
+        ("qk", "q"),
+      ])
+    );
+    assert_eq!(s.entries(vec![header_match("dev", None)]), None);
+    assert_eq!(s.entries(vec![header_match("prod", Some(false))]), None);
+    assert_eq!(s.entries(vec![query_match("trace", None)]), None);
+    let both = ActionSpecifier::QueryParameterValueMatch(with(
+      |q: &mut action::QueryParameterValueMatch| {
+        q.descriptor_value = "q".to_string();
+        q.query_parameters = ["debug", "trace"]
+          .iter()
+          .map(|name| {
+            with(|m: &mut QueryParameterMatcherProto| {
+              m.name = name.to_string();
+              m.query_parameter_match_specifier = Some(
+                query_matcher::QueryParameterMatchSpecifier::PresentMatch(true),
+              );
+            })
+          })
+          .collect();
+      },
+    ));
+    assert_eq!(s.entries(vec![both]), None);
+  }
+
+  #[test]
+  fn remote_address_matches_format_their_value() {
+    let range = |prefix: &str, len: u32| {
+      with(|r: &mut CidrRangeProto| {
+        r.address_prefix = prefix.to_string();
+        r.prefix_len = Some(with(|v: &mut UInt32Value| v.value = len));
+      })
+    };
+    let address_match = |value: &str, default: &str, invert: bool| {
+      ActionSpecifier::RemoteAddressMatch(with(|m: &mut action::RemoteAddressMatch| {
+        m.descriptor_value = value.to_string();
+        m.default_value = default.to_string();
+        m.address_matcher = Some(with(|a: &mut AddressMatcher| {
+          a.ranges = vec![range("10.0.0.0", 8), range("192.168.0.0", 16)];
+          a.invert_match = invert;
+        }));
+      }))
+    };
+    let s = stream(&[("x-v", "header")]);
+    assert_eq!(
+      s.entries(vec![
+        address_match("internal", "", false),
+        address_match("%REQ(x-v)%", "", false),
+        address_match("%REQ(x-none)%", "dflt", false),
+      ]),
+      e(&[
+        ("remote_address_match", "internal"),
+        ("remote_address_match", "header"),
+        ("remote_address_match", "dflt"),
+      ])
+    );
+    assert_eq!(s.entries(vec![address_match("x", "", true)]), None);
+    assert_eq!(
+      s.entries(vec![address_match("%REQ(x-none)%", "", false)]),
+      None
+    );
+    let outside = Stream {
+      remote: Some("8.8.8.8:1".parse().unwrap()),
+      ..stream(&[])
+    };
+    assert_eq!(
+      outside.entries(vec![address_match("external", "", true)]),
+      e(&[("remote_address_match", "external")])
+    );
+    let unknown = Stream {
+      remote: None,
+      ..stream(&[])
+    };
+    assert_eq!(unknown.entries(vec![address_match("x", "", true)]), None);
+  }
+
+  #[test]
+  fn hits_addends_come_from_a_number_or_a_format_in_range() {
+    let with_hits = |h: HitsAddend| {
+      with(|r: &mut RateLimit| {
+        r.actions = vec![act(generic_key("v", "", ""))];
+        r.hits_addend = Some(h);
+      })
+    };
+    let number = |n: u64, negative: bool| {
+      with_hits(with(|h: &mut HitsAddend| {
+        h.number = Some(with(|v: &mut UInt64Value| v.value = n));
+        h.is_negative_hits = negative;
+      }))
+    };
+    let format = |f: &str| with_hits(with(|h: &mut HitsAddend| h.format = f.to_string()));
+    let mut s = stream(&[("x-hits", " 3 "), ("x-big", "1000000001"), ("x-neg", "-1")]);
+    s.response = Some(headers(&[("x-cost", "2.9")]));
+    let d = s.populate(
+      &[
+        number(5, true),
+        format("%REQ(x-hits)%"),
+        format("%RESP(x-cost)%"),
+        format("%REQ(x-big)%"),
+        format("%REQ(x-neg)%"),
+        format("%REQ(x-none)%"),
+        rate_limit(vec![generic_key("plain", "", "")]),
+      ],
+      false,
+    );
+    let got: Vec<_> = d
+      .iter()
+      .map(|d| (d.hits_addend, d.hits_addend_formatted, d.is_negative_hits))
+      .collect();
+    assert_eq!(
+      got,
+      [
+        (Some(5), false, true),
+        (Some(3), true, false),
+        (Some(2), true, false),
+        (None, false, false),
+      ]
+    );
+    s.response = None;
+    assert_eq!(s.populate(&[format("%RESP(x-cost)%")], false), []);
+  }
+
+  #[test]
+  fn rate_limits_apply_on_the_request_or_once_the_stream_is_done() {
+    let s = stream(&[("x-a", "a")]);
+    let done = with(|r: &mut RateLimit| {
+      r.actions = vec![act(generic_key("done", "", ""))];
+      r.apply_on_stream_done = true;
+      r.x_ratelimit_option = XRateLimitOption::Off as i32;
+    });
+    let limits = [
+      rate_limit(vec![generic_key("req", "", "")]),
+      done,
+      // A failed action drops its descriptor, not the others.
+      rate_limit(vec![
+        generic_key("x", "", ""),
+        request_headers("x-none", "n", false),
+      ]),
+    ];
+    let request = s.populate(&limits, false);
+    assert_eq!(request.len(), 1);
+    assert_eq!(
+      request[0].entries,
+      [("generic_key".to_string(), b"req".to_vec())]
+    );
+    assert_eq!(request[0].x_ratelimit_option, XRateLimitOption::Unspecified);
+    let done = s.populate(&limits, true);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].entries[0].1, b"done");
+    assert_eq!(done[0].x_ratelimit_option, XRateLimitOption::Off);
+    assert!(Policies::new(&limits).unwrap().on_stream_done());
+    assert!(!Policies::new(&limits[.. 1]).unwrap().on_stream_done());
+    assert!(Policies::default().is_empty());
+  }
+
+  #[test]
+  fn invalid_rate_limits_are_rejected() {
+    let error = |r: RateLimit| Policies::new(&[rate_limit(vec![]), r]).err().unwrap();
+    let (i, e) = error(rate_limit(vec![]));
+    assert_eq!(i, 0);
+    assert!(e.contains("RateLimitValidationError.Actions: value must contain at least 1"));
+    let error = |r: RateLimit| {
+      Policies::new(&[rate_limit(vec![generic_key("v", "", "")]), r])
+        .err()
+        .unwrap()
+    };
+    let (i, e) = error(with(|r: &mut RateLimit| {
+      r.actions = vec![ActionProto::default()]
+    }));
+    assert_eq!(i, 1);
+    assert!(
+      e.contains(
+        "Actions[0]: embedded message failed validation | caused by \
+         RateLimit_ActionValidationError.ActionSpecifier: value is required"
+      ),
+      "{e}"
+    );
+    let one = |a: ActionSpecifier| error(rate_limit(vec![a])).1;
+    assert!(one(request_headers("", "k", false)).contains("HeaderName: value length"));
+    assert!(one(request_headers("a\nb", "k", false)).contains("HeaderName: value does not match"));
+    assert!(one(request_headers("x", "", false)).contains("DescriptorKey"));
+    assert!(
+      one(ActionSpecifier::QueryParameters(Default::default())).contains("QueryParameterName")
+    );
+    assert!(one(generic_key("", "", "")).contains("GenericKeyValidationError.DescriptorValue"));
+    assert!(one(ActionSpecifier::MaskedRemoteAddress(with(
+      |m: &mut action::MaskedRemoteAddress| {
+        m.v4_prefix_mask_len = Some(with(|v: &mut UInt32Value| v.value = 33));
+      }
+    )))
+    .contains("V4PrefixMaskLen"));
+    assert!(one(ActionSpecifier::MaskedRemoteAddress(with(
+      |m: &mut action::MaskedRemoteAddress| {
+        m.v6_prefix_mask_len = Some(with(|v: &mut UInt32Value| v.value = 129));
+      }
+    )))
+    .contains("V6PrefixMaskLen"));
+    assert!(one(ActionSpecifier::HeaderValueMatch(with(
+      |h: &mut action::HeaderValueMatch| {
+        h.descriptor_value = "v".to_string();
+      }
+    )))
+    .contains("Headers: value must contain at least 1"));
+    assert!(one(ActionSpecifier::QueryParameterValueMatch(with(
+      |h: &mut action::QueryParameterValueMatch| h.descriptor_value = "v".to_string()
+    )))
+    .contains("QueryParameters: value must contain at least 1"));
+    assert!(one(ActionSpecifier::RemoteAddressMatch(with(
+      |h: &mut action::RemoteAddressMatch| {
+        h.descriptor_value = "v".to_string();
+      }
+    )))
+    .contains("AddressMatcher: value is required"));
+    assert_eq!(
+      one(ActionSpecifier::RemoteAddressMatch(with(
+        |h: &mut action::RemoteAddressMatch| {
+          h.descriptor_value = "v".to_string();
+          h.address_matcher = Some(with(|a: &mut AddressMatcher| {
+            a.ranges = vec![with(|r: &mut CidrRangeProto| {
+              r.address_prefix = "nope".to_string()
+            })];
+          }));
+        }
+      ))),
+      "invalid ip/mask combo 'nope/0' (format is <ip>/<# mask bits>)"
+    );
+    let meta = |f: &dyn Fn(&mut action::MetaData)| {
+      one(ActionSpecifier::Metadata(with(
+        |m: &mut action::MetaData| {
+          m.descriptor_key = "k".to_string();
+          m.metadata_key = metadata_key("ns", &["a"]);
+          f(m)
+        },
+      )))
+    };
+    assert!(meta(&|m| m.descriptor_key.clear()).contains("MetaDataValidationError.DescriptorKey"));
+    assert!(meta(&|m| m.metadata_key = None).contains("MetadataKey: value is required"));
+    assert!(meta(&|m| m.metadata_key = metadata_key("", &["a"]))
+      .contains("MetadataKeyValidationError.Key"));
+    assert!(meta(&|m| m.metadata_key = metadata_key("ns", &[]))
+      .contains("MetadataKeyValidationError.Path"));
+    assert!(meta(&|m| m.metadata_key = metadata_key("ns", &[""]))
+      .contains("PathSegmentValidationError.Key"));
+    assert!(
+      meta(&|m| m.metadata_key.as_mut().unwrap().path[0].segment = None)
+        .contains("Segment: value is required")
+    );
+    assert!(
+      meta(&|m| m.source = 9).contains("Source: value must be one of the defined enum values")
+    );
+    assert_eq!(
+      meta(&|m| m.source = Source::ClusterEntry as i32),
+      "rate limit metadata action source CLUSTER_ENTRY is not supported"
+    );
+    #[allow(deprecated)]
+    let dynamic = one(ActionSpecifier::DynamicMetadata(Default::default()));
+    assert!(dynamic.contains("DynamicMetaDataValidationError.DescriptorKey"));
+    assert_eq!(
+      one(ActionSpecifier::Extension(with(
+        |t: &mut envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig| {
+          t.name = "custom".to_string()
+        }
+      ))),
+      "rate limit action extension 'custom' is not supported"
+    );
+
+    let limit = |f: &dyn Fn(&mut RateLimit)| {
+      error(with(|r: &mut RateLimit| {
+        r.actions = vec![act(generic_key("v", "", ""))];
+        f(r)
+      }))
+      .1
+    };
+    assert!(limit(&|r| r.stage = Some(with(|v: &mut UInt32Value| v.value = 11))).contains("Stage"));
+    assert_eq!(
+      limit(&|r| r.stage = Some(UInt32Value::default())),
+      "'stage' field and 'disable_key' field are not supported"
+    );
+    assert_eq!(
+      limit(&|r| r.disable_key = "k".to_string()),
+      "'stage' field and 'disable_key' field are not supported"
+    );
+    assert_eq!(
+      limit(&|r| r.limit = Some(Default::default())),
+      "'limit' field is not supported"
+    );
+    let hits = |f: &dyn Fn(&mut HitsAddend)| {
+      limit(&|r| r.hits_addend = Some(with(|h: &mut HitsAddend| f(h))))
+    };
+    assert_eq!(
+      hits(&|_| {}),
+      "hits_addend must contain either a format or a number"
+    );
+    assert_eq!(
+      hits(&|h| {
+        h.format = "%REQ(x)%".to_string();
+        h.number = Some(UInt64Value::default());
+      }),
+      "hits_addend must contain either a format or a number"
+    );
+    assert_eq!(
+      hits(&|h| h.format = "%REQ(x)%%REQ(y)%".to_string()),
+      "hits_addend format must contain exactly one substitution"
+    );
+    assert!(hits(&|h| h.format = "REQ(x)%".to_string()).contains("prefix"));
+    assert!(hits(&|h| h.format = "%REQ(x)".to_string()).contains("suffix"));
+    assert!(
+      hits(&|h| h.number = Some(with(|v: &mut UInt64Value| v.value = 1_000_000_001)))
+        .contains("Number")
+    );
+  }
+}

@@ -1474,6 +1474,113 @@ const ROUTE_CONFIG: &str = r#"route_config:
           "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
           stat_prefix: compat_rl_disabled
           token_bucket: {max_tokens: 0, fill_interval: 1s}
+    - match: {prefix: "/rl/descriptors"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        local_ratelimit:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+          stat_prefix: compat_rl_descriptors
+          token_bucket: {max_tokens: 3, fill_interval: 3600s}
+          filter_enabled: {default_value: {numerator: 100}}
+          filter_enforced: {default_value: {numerator: 100}}
+          enable_x_ratelimit_headers: DRAFT_VERSION_03
+          max_dynamic_descriptors: 1
+          always_consume_default_token_bucket: false
+          rate_limits:
+          - actions:
+            - request_headers: {header_name: x-user, descriptor_key: user}
+          descriptors:
+          - entries: [{key: user, value: a}]
+            token_bucket: {max_tokens: 1, fill_interval: 3600s}
+          - entries: [{key: user, value: ""}]
+            token_bucket: {max_tokens: 1, fill_interval: 3600s}
+    - match: {prefix: "/rl/actions"}
+      route: {cluster: backend}
+      metadata:
+        filter_metadata:
+          compat.rl: {tier: gold}
+      typed_per_filter_config:
+        local_ratelimit:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+          stat_prefix: compat_rl_actions
+          token_bucket: {max_tokens: 3, fill_interval: 3600s}
+          filter_enabled: {default_value: {numerator: 100}}
+          filter_enforced: {default_value: {numerator: 100}}
+          enable_x_ratelimit_headers: DRAFT_VERSION_03
+          rate_limits:
+          - actions:
+            - source_cluster: {}
+            - destination_cluster: {}
+            - remote_address: {}
+            - masked_remote_address: {v4_prefix_mask_len: 8}
+            - generic_key: {descriptor_value: gk}
+            - header_value_match: {descriptor_value: matched, headers: [{name: x-all, present_match: true}]}
+            - query_parameters: {query_parameter_name: q, descriptor_key: q}
+            - query_parameter_value_match:
+                descriptor_value: qm
+                query_parameters: [{name: q, string_match: {exact: "a b"}}]
+            - metadata:
+                descriptor_key: meta
+                metadata_key: {key: compat.rl, path: [{key: tier}]}
+                source: ROUTE_ENTRY
+            - remote_address_match:
+                descriptor_value: local
+                address_matcher: {ranges: [{address_prefix: 127.0.0.0, prefix_len: 8}]}
+            x_ratelimit_option: "OFF"
+          descriptors:
+          - entries:
+            - {key: source_cluster, value: compat-cluster}
+            - {key: destination_cluster, value: backend}
+            - {key: remote_address, value: 127.0.0.1}
+            - {key: masked_remote_address, value: 127.0.0.0/8}
+            - {key: generic_key, value: gk}
+            - {key: header_match, value: matched}
+            - {key: q, value: "a b"}
+            - {key: query_match, value: qm}
+            - {key: meta, value: gold}
+            - {key: remote_address_match, value: local}
+            token_bucket: {max_tokens: 1, fill_interval: 3600s}
+    - match: {prefix: "/rl/shadow"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        local_ratelimit:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+          stat_prefix: compat_rl_shadow
+          token_bucket: {max_tokens: 3, fill_interval: 3600s}
+          filter_enabled: {default_value: {numerator: 100}}
+          filter_enforced: {default_value: {numerator: 100}}
+          enable_x_ratelimit_headers: DRAFT_VERSION_03
+          rate_limits:
+          - actions:
+            - request_headers: {header_name: x-user, descriptor_key: user}
+          descriptors:
+          - entries: [{key: user, value: a}]
+            token_bucket: {max_tokens: 0, fill_interval: 3600s}
+            shadow_mode: true
+    - match: {prefix: "/rl/stream_done"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        local_ratelimit:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+          stat_prefix: compat_rl_stream_done
+          token_bucket: {max_tokens: 3, fill_interval: 3600s}
+          filter_enabled: {default_value: {numerator: 100}}
+          filter_enforced: {default_value: {numerator: 100}}
+          enable_x_ratelimit_headers: DRAFT_VERSION_03
+          rate_limits:
+          - actions:
+            - request_headers: {header_name: x-user, descriptor_key: user}
+            hits_addend: {number: 0}
+          - actions:
+            - request_headers: {header_name: x-user, descriptor_key: user}
+            apply_on_stream_done: true
+            hits_addend: {format: "%REQ(x-cost)%"}
+          - actions:
+            - request_headers: {header_name: x-refund, descriptor_key: user}
+            hits_addend: {number: 2, is_negative_hits: true}
+          descriptors:
+          - entries: [{key: user, value: a}]
+            token_bucket: {max_tokens: 4, fill_interval: 3600s}
     - match: {prefix: "/"}
       route: {cluster: backend}
   - name: ratelimit_all
