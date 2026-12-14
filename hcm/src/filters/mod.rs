@@ -2,6 +2,7 @@
 
 pub mod buffer;
 pub mod cors;
+pub mod csrf;
 pub mod dynamic_modules;
 pub mod ext_authz;
 pub mod ext_proc;
@@ -55,6 +56,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   }),
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
   (cors::TYPE_URL, cors::new_factory),
+  (csrf::TYPE_URL, csrf::new_factory),
   (ext_authz::TYPE_URL, ext_authz::new_factory),
   (ext_proc::TYPE_URL, ext_proc::new_factory),
   (fault::TYPE_URL, fault::new_factory),
@@ -80,6 +82,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   ),
   (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
   (cors::ROUTE_TYPE_URL, cors::new_route_config),
+  (csrf::ROUTE_TYPE_URL, csrf::new_route_config),
   (ext_authz::ROUTE_TYPE_URL, ext_authz::new_route_config),
   (ext_proc::ROUTE_TYPE_URL, ext_proc::new_route_config),
   (fault::ROUTE_TYPE_URL, fault::new_route_config),

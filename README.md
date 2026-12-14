@@ -75,7 +75,7 @@ HTTP filters implement HCM v2's filter API (`hcm/src/filter.rs`): the hooks of E
 called with the callbacks a filter uses on its stream. `hcm/src/filters` maps the type URL of a
 filter's `typed_config` to its implementation. The router is HCM v2 itself. Of Envoy's own
 filters, the buffer filter (`envoy.filters.http.buffer`), the CORS filter
-(`envoy.filters.http.cors`), the external authorization filter with an HTTP or Envoy gRPC
+(`envoy.filters.http.cors`), the CSRF filter (`envoy.filters.http.csrf`), the external authorization filter with an HTTP or Envoy gRPC
 authorization service (`envoy.filters.http.ext_authz`), the external processing filter with an
 Envoy gRPC processor, for headers, trailers, and buffered, partially buffered, streamed and full-duplex bodies (`envoy.filters.http.ext_proc`), the fault injection
 filter (`envoy.filters.http.fault`), the header mutation filter (`envoy.filters.http.header_mutation`), the header to metadata filter

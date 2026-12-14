@@ -2262,6 +2262,31 @@ const ROUTE_CONFIG: &str = r#"route_config:
         hc_cache_degraded:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+    - match: {prefix: "/csrf/on"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        csrf:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/csrf/shadow"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        csrf_shadow:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/csrf/route"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        csrf:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.csrf.v3.CsrfPolicy
+          filter_enabled: {default_value: {numerator: 100}}
+          additional_origins: [{exact: route.example.com}]
+    - match: {prefix: "/csrf/off"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        csrf:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.csrf.v3.CsrfPolicy
+          filter_enabled: {default_value: {numerator: 0}}
     - match: {prefix: "/ep/off/"}
       route: {cluster: backend}
       typed_per_filter_config:
@@ -3557,6 +3582,18 @@ http_filters:
     "@type": type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck
     pass_through_mode: true
     cache_time: 3600s
+- name: csrf
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.csrf.v3.CsrfPolicy
+    filter_enabled: {{default_value: {{numerator: 100}}}}
+    additional_origins: [{{exact: allowed.example.com}}, {{suffix: .trusted.example.com}}]
+- name: csrf_shadow
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.csrf.v3.CsrfPolicy
+    filter_enabled: {{default_value: {{numerator: 0}}}}
+    shadow_enabled: {{default_value: {{numerator: 100}}}}
 - name: fault
   disabled: true
   typed_config:

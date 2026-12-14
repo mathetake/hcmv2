@@ -13,8 +13,6 @@ use envoy_types::pb::envoy::config::accesslog::v3::{AccessLogFilter, ComparisonF
 pub enum Filter {
   StatusCode(Comparison),
   Duration(Comparison),
-  /// HCM v2 has no health checks, so this is constant.
-  Constant(bool),
   NotHealthCheck,
   Traceable,
   Runtime {
@@ -173,7 +171,6 @@ impl Filter {
     match self {
       Self::StatusCode(c) => c.compare(u64::from(info.response_code.unwrap_or(0))),
       Self::Duration(c) => c.compare(info.duration_ms()),
-      Self::Constant(v) => *v,
       Self::NotHealthCheck => !info.health_check,
       Self::Traceable => info.trace_reason == crate::tracing::Reason::ServiceForced,
       Self::Runtime {

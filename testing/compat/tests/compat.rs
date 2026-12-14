@@ -2638,6 +2638,84 @@ fn health_check_cases() -> Vec<Case> {
   ]
 }
 
+fn csrf_cases() -> Vec<Case> {
+  let send = |method: &str, path: &str, extra: &str| {
+    Step::new(
+      format!(
+        "{method} {path} HTTP/1.1\r\nHost: ep.example.com\r\ncontent-length: 0\r\n{extra}\r\n"
+      )
+      .as_bytes(),
+    )
+  };
+  let post = |path: &str, extra: &str| send("POST", path, extra);
+  vec![
+    (
+      "csrf_methods",
+      vec![
+        send("GET", "/csrf/on", "origin: http://evil.example.com\r\n"),
+        send("OPTIONS", "/csrf/on", "origin: http://evil.example.com\r\n"),
+        send("post", "/csrf/on", "origin: http://evil.example.com\r\n"),
+        send("PUT", "/csrf/on", "origin: http://evil.example.com\r\n"),
+        send("DELETE", "/csrf/on", "origin: http://evil.example.com\r\n"),
+        send("PATCH", "/csrf/on", "origin: http://evil.example.com\r\n"),
+      ],
+    ),
+    (
+      "csrf_origins",
+      vec![
+        post("/csrf/on", "origin: http://ep.example.com\r\n"),
+        post("/csrf/on", "origin: https://ep.example.com/x?y\r\n"),
+        post("/csrf/on", "origin: http://user@ep.example.com\r\n"),
+        post("/csrf/on", "origin: http://ep.example.com:8080\r\n"),
+        post("/csrf/on", "origin: ep.example.com\r\n"),
+        post("/csrf/on", "origin: http://ep.example.com:99999\r\n"),
+        post("/csrf/on", "origin: http://[::1]:80\r\n"),
+        post("/csrf/on", "origin: http://ep.example.com/a b\r\n"),
+        post("/csrf/on", "origin: http://evil.example.com\r\n"),
+      ],
+    ),
+    (
+      "csrf_missing_origins",
+      vec![
+        post("/csrf/on", ""),
+        post(
+          "/csrf/on",
+          "origin: null\r\nreferer: http://ep.example.com/a\r\n",
+        ),
+        post(
+          "/csrf/on",
+          "origin: \r\nreferer: http://ep.example.com/a\r\n",
+        ),
+        post("/csrf/on", "referer: http://evil.example.com/a\r\n"),
+      ],
+    ),
+    (
+      "csrf_additional_origins",
+      vec![
+        post("/csrf/on", "origin: http://allowed.example.com\r\n"),
+        post("/csrf/on", "origin: http://a.trusted.example.com\r\n"),
+        post("/csrf/on", "origin: http://allowed.example.com:80\r\n"),
+      ],
+    ),
+    (
+      "csrf_shadow",
+      vec![
+        post("/csrf/shadow", "origin: http://evil.example.com\r\n"),
+        post("/csrf/shadow", ""),
+        post("/csrf/shadow", "origin: http://ep.example.com\r\n"),
+      ],
+    ),
+    (
+      "csrf_route_policies",
+      vec![
+        post("/csrf/route", "origin: http://route.example.com\r\n"),
+        post("/csrf/route", "origin: http://allowed.example.com\r\n"),
+        post("/csrf/off", "origin: http://evil.example.com\r\n"),
+      ],
+    ),
+  ]
+}
+
 fn global_ratelimit_runtime_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let get = |path: &str| req(path, "Host: rls.example.com\r\n");
   vec![
@@ -3783,6 +3861,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(global_ratelimit_cases());
   cases.extend(header_to_metadata_cases());
   cases.extend(health_check_cases());
+  cases.extend(csrf_cases());
   cases.extend(ext_proc_cases());
   cases.extend(rbac_cases());
   cases.extend(fault_cases());
