@@ -72,7 +72,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::*;
 use format::UpstreamHost;
 use request_headers::DownstreamConnection;
 use scheduler::FILTER_EVENTS;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use timers::{TimerService, Wake};
@@ -319,11 +319,12 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       connection: multiplex::ConnectionManager::new(self.shared.clone()),
       delayed_close_timeout: self.delayed_close_timeout,
       add_proxy_protocol_connection_state: self.add_proxy_protocol_connection_state,
-      upstreams: Vec::new(),
+      upstreams: HashMap::new(),
+      by_envoy: HashMap::new(),
       pending_connects: Vec::new(),
       ended: None,
       waker: None,
-      timers: Vec::new(),
+      timers: HashMap::new(),
       handshake_read: false,
       read_disabled: 0,
       drain_ms: self.shared.settings.timeouts.drain_ms,
@@ -391,7 +392,9 @@ struct HcmFilter {
   delayed_close_timeout: Duration,
   add_proxy_protocol_connection_state: bool,
   /// The connection's upstream IDs and the Envoy IDs of their connections.
-  upstreams: Vec<(UpstreamId, u64)>,
+  upstreams: HashMap<UpstreamId, u64>,
+  /// The same by the Envoy IDs.
+  by_envoy: HashMap<u64, UpstreamId>,
   /// The pending connects, which connect again if the pool gives a connection of the other HTTP
   /// version.
   pending_connects: Vec<(UpstreamId, String, ConnectOptions)>,
@@ -401,7 +404,7 @@ struct HcmFilter {
   /// The filter's scheduler, which timers fire through.
   waker: Option<Arc<dyn Wake>>,
   /// The connection's timer tokens and their handles in the timer service.
-  timers: Vec<(u64, u64)>,
+  timers: HashMap<u64, u64>,
   /// Whether the connection's TLS handshake, done by its first data, was read.
   handshake_read: bool,
   /// The read disables of the downstream connection.
@@ -459,11 +462,12 @@ type FailureReason = abi::envoy_dynamic_module_type_network_filter_upstream_fail
 
 impl HcmFilter {
   fn local_id(&self, envoy_id: u64) -> Option<UpstreamId> {
-    self
-      .upstreams
-      .iter()
-      .find(|(_, e)| *e == envoy_id)
-      .map(|(l, _)| *l)
+    self.by_envoy.get(&envoy_id).copied()
+  }
+
+  fn add_upstream(&mut self, id: UpstreamId, e: u64) {
+    self.upstreams.insert(id, e);
+    self.by_envoy.insert(e, id);
   }
 
   /// Charges the router's stats with Envoy's, the stats of the cluster under the alt stat name
@@ -559,16 +563,16 @@ impl HcmFilter {
   fn envoy_id(&self, id: UpstreamId) -> Option<u64> {
     self
       .upstreams
-      .iter()
-      .chain(self.ended.iter())
-      .find(|(l, _)| *l == id)
-      .map(|&(_, e)| e)
+      .get(&id)
+      .copied()
+      .or_else(|| self.ended.filter(|(l, _)| *l == id).map(|(_, e)| e))
   }
 
   fn forget(&mut self, id: UpstreamId) -> Option<u64> {
     self.pending_connects.retain(|(p, ..)| *p != id);
-    let i = self.upstreams.iter().position(|(l, _)| *l == id)?;
-    Some(self.upstreams.swap_remove(i).1)
+    let e = self.upstreams.remove(&id)?;
+    self.by_envoy.remove(&e);
+    Some(e)
   }
 
   /// What the pooled connection `e` kept for the try that awaits it: the session of an HTTP/2
@@ -645,7 +649,7 @@ impl HcmFilter {
             },
           ) {
             UpstreamConnectResult::Ready(e) => {
-              self.upstreams.push((id, e));
+              self.add_upstream(id, e);
               self.report_upstream_host(envoy, id, e);
               match self.pooled(envoy, id, e) {
                 Pooled::Mismatched => {
@@ -667,7 +671,7 @@ impl HcmFilter {
               }
             },
             UpstreamConnectResult::Pending(e) => {
-              self.upstreams.push((id, e));
+              self.add_upstream(id, e);
               self
                 .pending_connects
                 .push((id, retry_cluster, retry_options));
@@ -690,13 +694,13 @@ impl HcmFilter {
           }
         },
         Action::Upstream { id, bytes } => {
-          if let Some(&(_, e)) = self.upstreams.iter().find(|(l, _)| *l == id) {
+          if let Some(&e) = self.upstreams.get(&id) {
             envoy.upstream_write(e, &bytes, false);
           }
           vec![]
         },
         Action::UpstreamHalfClose(id) => {
-          if let Some(&(_, e)) = self.upstreams.iter().find(|(l, _)| *l == id) {
+          if let Some(&e) = self.upstreams.get(&id) {
             envoy.upstream_write(e, &[], true);
           }
           vec![]
@@ -754,12 +758,12 @@ impl HcmFilter {
         Action::SetTimer { token, ms } => {
           let waker = self.waker(envoy);
           let handle = TimerService::global().schedule(Duration::from_millis(ms), waker, token);
-          self.timers.push((token, handle));
+          self.timers.insert(token, handle);
           vec![]
         },
         Action::CancelTimer(token) => {
-          if let Some(i) = self.timers.iter().position(|(t, _)| *t == token) {
-            TimerService::global().cancel(self.timers.swap_remove(i).1);
+          if let Some(handle) = self.timers.remove(&token) {
+            TimerService::global().cancel(handle);
           }
           vec![]
         },
@@ -780,7 +784,7 @@ impl HcmFilter {
           vec![]
         },
         Action::UpstreamReadDisable { id, disable } => {
-          if let Some(&(_, e)) = self.upstreams.iter().find(|(l, _)| *l == id) {
+          if let Some(&e) = self.upstreams.get(&id) {
             envoy.upstream_read_disable(e, disable);
           }
           vec![]
@@ -1097,8 +1101,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       self.run(envoy, actions);
       return;
     }
-    if let Some(i) = self.timers.iter().position(|(t, _)| *t == event_id) {
-      self.timers.swap_remove(i);
+    if self.timers.remove(&event_id).is_some() {
       let actions = scoped(envoy, || self.connection.on_timer(event_id));
       self.run(envoy, actions);
     }
@@ -1106,7 +1109,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
 
   fn on_destroy(&mut self, envoy: &mut ENF) {
     scoped(envoy, || self.connection.on_close());
-    for (_, handle) in self.timers.drain(..) {
+    for (_, handle) in self.timers.drain() {
       TimerService::global().cancel(handle);
     }
   }

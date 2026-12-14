@@ -819,11 +819,19 @@ fn free_port() -> u16 {
 impl Envoy {
   /// Envoy's CPU time so far (user plus system) in microseconds.
   pub fn cpu_micros(&self) -> u64 {
+    let (user, system) = self.cpu_split();
+    user + system
+  }
+
+  /// Envoy's user and system CPU time so far in microseconds.
+  pub fn cpu_split(&self) -> (u64, u64) {
     let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.child.id())).unwrap();
     let rest = &stat[stat.rfind(')').unwrap() + 2 ..];
     let f: Vec<&str> = rest.split(' ').collect();
-    let ticks: u64 = f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap();
-    ticks * 10_000
+    (
+      f[11].parse::<u64>().unwrap() * 10_000,
+      f[12].parse::<u64>().unwrap() * 10_000,
+    )
   }
 
   /// Starts `envoy_bin` with modules from `module_dir` and waits until it is ready.

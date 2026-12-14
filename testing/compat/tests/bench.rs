@@ -362,11 +362,13 @@ fn run(envoy: &Envoy, port: u16, case: &Case, secs: u64) -> Result {
   };
   std::thread::sleep(Duration::from_millis(500));
   let cpu0 = envoy.cpu_micros();
+  let split0 = envoy.cpu_split();
   let t0 = Instant::now();
   measuring.store(true, Ordering::Relaxed);
   std::thread::sleep(Duration::from_secs(secs));
   measuring.store(false, Ordering::Relaxed);
   let cpu1 = envoy.cpu_micros();
+  let split1 = envoy.cpu_split();
   let elapsed = t0.elapsed().as_secs_f64();
   stop.store(true, Ordering::Relaxed);
   let mut lat: Vec<u64> = threads
@@ -375,6 +377,13 @@ fn run(envoy: &Envoy, port: u16, case: &Case, secs: u64) -> Result {
     .collect();
   lat.sort_unstable();
   let n = lat.len().max(1);
+  if std::env::var_os("BENCH_SPLIT").is_some() {
+    eprintln!(
+      "  cpu split: user {:.1}us sys {:.1}us per request",
+      (split1.0 - split0.0) as f64 / n as f64,
+      (split1.1 - split0.1) as f64 / n as f64
+    );
+  }
   Result {
     requests: lat.len() as u64,
     secs: elapsed,
