@@ -23,7 +23,7 @@ pub fn start() {
     let thread = parts.next().unwrap_or("worker").to_string();
     let Ok(guard) = pprof::ProfilerGuardBuilder::default()
       .frequency(1000)
-      .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+      .blocklist(&["libgcc", "pthread", "vdso"])
       .build()
     else {
       return;
@@ -35,6 +35,7 @@ pub fn start() {
       };
       let mut own: HashMap<String, isize> = HashMap::new();
       let mut inclusive: HashMap<String, isize> = HashMap::new();
+      let mut callers: HashMap<(String, String), isize> = HashMap::new();
       let mut total = 0;
       for (frames, count) in &report.data {
         if !frames.thread_name.contains(&thread) {
@@ -53,6 +54,14 @@ pub fn start() {
           .collect();
         if let Some(leaf) = names.first() {
           *own.entry(leaf.clone()).or_default() += count;
+          let caller = names
+            .iter()
+            .skip(1)
+            .find(|n| n.contains("hcm_v2") || n.contains("Envoy"))
+            .map_or("?", |n| n.as_str());
+          *callers
+            .entry((leaf.clone(), caller.to_string()))
+            .or_default() += count;
         }
         let mut seen: Vec<&str> = Vec::new();
         for n in &names {
@@ -76,6 +85,18 @@ pub fn start() {
             name.chars().take(160).collect::<String>()
           );
         }
+      }
+      let mut top: Vec<_> = callers.into_iter().collect();
+      top.sort_by_key(|r| std::cmp::Reverse(r.1));
+      let _ = writeln!(out, "-- callers of the functions that ran themselves");
+      for ((leaf, caller), n) in top.into_iter().take(40) {
+        let _ = writeln!(
+          out,
+          "{:5.1}% {} <- {}",
+          100.0 * n as f64 / total.max(1) as f64,
+          leaf.chars().take(60).collect::<String>(),
+          caller.chars().take(110).collect::<String>()
+        );
       }
       let _ = std::fs::write(file, out);
     });

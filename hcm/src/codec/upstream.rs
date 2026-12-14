@@ -63,6 +63,12 @@ impl UpstreamCodec {
     }
   }
 
+  /// Whether the request body goes out as HTTP/1 chunks, whose framing can be written around the
+  /// data without copying it.
+  pub fn request_chunked(&self) -> bool {
+    matches!(self, UpstreamCodec::Http1(c) if c.request_chunked())
+  }
+
   pub fn encode_request_data_owned(&mut self, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {
     match self {
       UpstreamCodec::Http1(c) => c.encode_request_data_owned(data, end_stream, out),

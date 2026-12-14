@@ -884,6 +884,11 @@ impl Http1Client {
     body::encode_data(self.request_framing, data, end_stream, out);
   }
 
+  /// Whether the request body goes out in chunks.
+  pub fn request_chunked(&self) -> bool {
+    self.request_framing == Framing::Chunked
+  }
+
   pub fn encode_request_data_owned(&mut self, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {
     body::encode_data_owned(self.request_framing, data, end_stream, out);
   }

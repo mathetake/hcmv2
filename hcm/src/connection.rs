@@ -217,6 +217,10 @@ impl Default for Settings {
 /// A write this big is kept as it is rather than copied into the one before it.
 const MERGE_LIMIT: usize = 4096;
 
+/// A chunk of a request body this long is written in pieces around its data rather than copied
+/// into one buffer with its framing.
+const CHUNK_IN_PIECES: usize = 16384;
+
 pub struct Shared {
   pub settings: Settings,
   pub routes: Routes,
@@ -3010,6 +3014,7 @@ impl Connection {
       });
       let mut shadows = None;
       let mut shadow_write = None;
+      let mut pieces: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
       let upstream = match output {
         ChainOutput::RequestHeaders { end_stream } => {
           let state = stream.chain.state_mut();
@@ -3181,9 +3186,22 @@ impl Connection {
           }
           if !retry_pending {
             let len = data.len() as u64;
-            self
-              .client
-              .encode_request_data_owned(data, end_stream, &mut buf);
+            if buf.is_empty()
+              && stream.held.is_none()
+              && data.len() >= CHUNK_IN_PIECES
+              && self.client.request_chunked()
+            {
+              // The chunk's framing goes around its data, which is not copied for it.
+              let mut tail = b"\r\n".to_vec();
+              if end_stream {
+                tail.extend_from_slice(b"0\r\n\r\n");
+              }
+              pieces = Some((format!("{:x}\r\n", data.len()).into_bytes(), data, tail));
+            } else {
+              self
+                .client
+                .encode_request_data_owned(data, end_stream, &mut buf);
+            }
             if stream.held.is_some() {
               stream.held_body += len;
             } else if let Some(r) = stream.chain.state_mut().info.try_log_mut() {
@@ -3322,7 +3340,14 @@ impl Connection {
         if let Some(s) = self.stream.as_mut().filter(|s| !s.upstream_response_done) {
           match s.held.as_mut().filter(|_| !is_headers) {
             Some(held) => held.extend_from_slice(&buf),
-            None => self.send_upstream(buf),
+            None => match pieces.take() {
+              Some((head, data, tail)) => {
+                self.send_upstream(head);
+                self.send_upstream(data);
+                self.send_upstream(tail);
+              },
+              None => self.send_upstream(buf),
+            },
           }
           self.half_close_tunnel();
         }
@@ -16514,13 +16539,11 @@ mod tests {
       assert_eq!(send1.capacity(), 65535 - 40000);
       assert_eq!(send2.capacity(), 65535);
       let a = deliver(c.on_upstream_watermark(S1, false), &mut client);
-      assert_eq!(
-        text(&a)
-          .iter()
-          .filter(|t| t.starts_with(&format!("UP{S1}:")))
-          .collect::<Vec<_>>(),
-        [&format!("UP{S1}:9c40\r\n{}\r\n", "a".repeat(40000))]
-      );
+      let sent: String = text(&a)
+        .iter()
+        .filter_map(|t| t.strip_prefix(&format!("UP{S1}:")))
+        .collect();
+      assert_eq!(sent, format!("9c40\r\n{}\r\n", "a".repeat(40000)));
       send1.reserve_capacity(65535);
       assert_eq!(send1.capacity(), 65535);
     }
@@ -16674,6 +16697,38 @@ mod tests {
       body.send_trailers(trailers).unwrap();
       let a = exchange(&mut c, &mut client);
       assert_eq!(text(&a), [format!("UP{S1}:0\r\n\r\n")]);
+    }
+
+    #[test]
+    fn a_long_chunk_goes_upstream_with_its_framing_around_it() {
+      let mut c = manager();
+      c.start();
+      let mut client = TestClient::new();
+      let request = http::Request::builder()
+        .method("POST")
+        .uri("http://h/")
+        .body(())
+        .unwrap();
+      let (_, mut body) = client.request(request, false);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      let long = vec![b'x'; 20000];
+      body.send_data(Bytes::from(long.clone()), true).unwrap();
+      let a = exchange(&mut c, &mut client);
+      let mut sent = Vec::new();
+      for action in &a {
+        if let Action::Upstream { bytes, .. } = action {
+          sent.extend_from_slice(bytes);
+        }
+      }
+      // The peer's frames are 16384 bytes at most, so the data is two chunks, the first of them
+      // long enough to be written around.
+      let mut expected = b"4000\r\n".to_vec();
+      expected.extend_from_slice(&long[.. 16384]);
+      expected.extend_from_slice(b"\r\ne20\r\n");
+      expected.extend_from_slice(&long[16384 ..]);
+      expected.extend_from_slice(b"\r\n0\r\n\r\n");
+      assert_eq!(sent, expected);
     }
 
     #[test]

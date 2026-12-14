@@ -955,11 +955,31 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     if !std::mem::replace(&mut self.handshake_read, true) {
       self.read_handshake(envoy);
     }
-    let data = with_flat(envoy.get_read_buffer_chunks().0, <[u8]>::to_vec);
-    envoy.drain_read_buffer(data.len());
-    let actions = scoped(envoy, || {
-      self.connection.on_downstream_data(&data, end_stream)
-    });
+    let spans: Vec<(*const u8, usize)> = envoy
+      .get_read_buffer_chunks()
+      .0
+      .iter()
+      .map(|c| (c.as_slice().as_ptr(), c.as_slice().len()))
+      .collect();
+    let total: usize = spans.iter().map(|s| s.1).sum();
+    let mut actions = Vec::new();
+    let last = spans.len().saturating_sub(1);
+    if spans.is_empty() {
+      actions = scoped(envoy, || {
+        self.connection.on_downstream_data(&[], end_stream)
+      });
+    }
+    for (i, &(ptr, len)) in spans.iter().enumerate() {
+      // SAFETY: Envoy's read buffer holds these bytes until `drain_read_buffer`, which comes
+      // after the connection has taken them all, and nothing the connection calls on Envoy reads
+      // or drains that buffer.
+      let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+      let end = end_stream && i == last;
+      actions.extend(scoped(envoy, || {
+        self.connection.on_downstream_data(data, end)
+      }));
+    }
+    envoy.drain_read_buffer(total);
     self.run(envoy, actions);
     DataStatus::StopIteration
   }
