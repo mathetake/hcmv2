@@ -34,6 +34,7 @@ use envoy_types::pb::google::protobuf::value::Kind as ValueKind;
 use envoy_types::pb::google::protobuf::{Any, BoolValue, Struct, UInt32Value, Value};
 
 const CTX: FactoryContext = FactoryContext {
+  local_cluster: "",
   stat_prefix: "in",
   filter_name: "ext_proc",
 };

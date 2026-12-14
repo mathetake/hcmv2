@@ -808,6 +808,7 @@ mod tests {
 
   fn harness(f: impl FnOnce(&mut HttpFault)) -> Harness {
     let ctx = FactoryContext {
+      local_cluster: "",
       stat_prefix: "p",
       filter_name: "fault",
     };
@@ -850,6 +851,7 @@ mod tests {
   #[test]
   fn aborts_take_the_configured_body_headers_and_grpc_status() {
     let ctx = FactoryContext {
+      local_cluster: "",
       stat_prefix: "p",
       filter_name: "fault",
     };
@@ -896,6 +898,7 @@ mod tests {
       (50, 50, false),
     ] {
       let ctx = FactoryContext {
+        local_cluster: "",
         stat_prefix: "p",
         filter_name: "fault",
       };
@@ -1449,6 +1452,7 @@ mod tests {
   fn stats_count_under_the_connection_manager_s_prefix() {
     let mut env = FakeConfigEnv::default();
     let ctx = FactoryContext {
+      local_cluster: "",
       stat_prefix: "ingress",
       filter_name: "fault",
     };
@@ -1547,6 +1551,7 @@ mod tests {
   #[test]
   fn factories_name_their_metadata_after_the_filter() {
     let ctx = FactoryContext {
+      local_cluster: "",
       stat_prefix: "p",
       filter_name: "my-fault",
     };

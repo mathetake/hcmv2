@@ -160,7 +160,7 @@ pub fn int(cb: &dyn FilterCallbacks, id: Id) -> Option<u64> {
 pub fn boolean(cb: &dyn FilterCallbacks, id: Id) -> Option<bool> {
   match id {
     Id::ConnectionMtls => with_connection(|c| c.attribute_bool(id)).flatten(),
-    Id::HealthCheck => cb.stream_info().map(|_| false),
+    Id::HealthCheck => cb.stream_info().map(|i| i.health_check),
     _ => None,
   }
 }
@@ -361,6 +361,12 @@ mod tests {
     assert_eq!(int(&cb, Id::RequestDuration), None);
     assert_eq!(boolean(&cb, Id::HealthCheck), Some(false));
     assert_eq!(boolean(&cb, Id::ConnectionMtls), None);
+    let mut health_check = with_request(&[]);
+    health_check.info = Some(StreamInfo {
+      health_check: true,
+      ..StreamInfo::default()
+    });
+    assert_eq!(boolean(&health_check, Id::HealthCheck), Some(true));
   }
 
   #[test]

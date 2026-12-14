@@ -56,6 +56,7 @@ fn error(f: impl FnOnce(&mut RateLimit)) -> String {
 fn filter(f: impl FnOnce(&mut RateLimit)) -> Box<dyn HttpFilter> {
   new_factory(
     &FactoryContext {
+      local_cluster: "",
       stat_prefix: "p",
       filter_name: "rl",
     },

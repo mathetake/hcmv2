@@ -34,6 +34,7 @@ const CERTS: &[(&str, &str)] = &[
 /// - `/chunked`: 200 with a chunked body.
 /// - `/until-close`: 200 with a body delimited by closing the connection.
 /// - `/no-content`: 204.
+/// - `/degraded`: 503 from a degraded host, with `x-envoy-degraded`.
 /// - `/continue`: 100 with hop-by-hop headers, then 200.
 /// - `/early-hints`: 103, 102, then 200.
 /// - `/1xx-reset`: 100, then closes the connection.
@@ -351,6 +352,9 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         return;
       },
       "/no-content" => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+      "/degraded" => b"HTTP/1.1 503 Service Unavailable\r\nx-envoy-degraded: 1\r\n\
+                       content-length: 4\r\n\r\ndown"
+        .to_vec(),
       "/continue" => b"HTTP/1.1 100 Continue\r\nx-info: 1\r\nkeep-alive: timeout=5\r\n\
         proxy-connection: x\r\nconnection: x-info2\r\nx-info2: 2\r\n\r\nHTTP/1.1 200 OK\r\n\
         content-length: 2\r\n\r\nok"
@@ -2216,6 +2220,48 @@ const ROUTE_CONFIG: &str = r#"route_config:
         ep_partial:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+    - match: {prefix: "/hc/ok"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        hc:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/hc/hdr"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        hc_hdr:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/hc/clusters"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        hc_clusters:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/hc/missing"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        hc_missing:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/hc/pass"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        hc_pass:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/hc/cache"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        hc_cache:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/hc/degraded"}
+      route: {cluster: backend, prefix_rewrite: "/degraded"}
+      typed_per_filter_config:
+        hc_cache_degraded:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
     - match: {prefix: "/ep/off/"}
       route: {cluster: backend}
       typed_per_filter_config:
@@ -3471,6 +3517,46 @@ http_filters:
       request_body_mode: BUFFERED_PARTIAL
       response_body_mode: BUFFERED_PARTIAL
       request_trailer_mode: SEND
+- name: hc
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck
+    pass_through_mode: false
+- name: hc_hdr
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck
+    pass_through_mode: false
+    headers: [{{name: x-hc, present_match: true}}]
+- name: hc_clusters
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck
+    pass_through_mode: false
+    cluster_min_healthy_percentages: {{backend: {{value: 100}}, h2: {{value: 50.5}}}}
+- name: hc_missing
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck
+    pass_through_mode: false
+    cluster_min_healthy_percentages: {{backend: {{value: 1}}, missing: {{value: 1}}}}
+- name: hc_pass
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck
+    pass_through_mode: true
+- name: hc_cache
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck
+    pass_through_mode: true
+    cache_time: 3600s
+- name: hc_cache_degraded
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck
+    pass_through_mode: true
+    cache_time: 3600s
 - name: fault
   disabled: true
   typed_config:

@@ -1146,6 +1146,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     self.state.info.set_flag(flag);
   }
 
+  fn set_health_check(&mut self) {
+    self.state.info.health_check = true;
+  }
+
   fn route_metadata(&self) -> Option<&Metadata> {
     let route = &self.state.route;
     Some(

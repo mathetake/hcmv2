@@ -166,6 +166,7 @@ impl HcmConfig {
     }
     let ctx = filters::FactoryContext {
       stat_prefix: &config.stat_prefix,
+      local_cluster: &node.cluster,
       ..filters::FactoryContext::default()
     };
     let filters = configured_filters(&ctx, &config.http_filters)?;

@@ -80,6 +80,8 @@ pub struct Info {
   /// What the router's upstream logs say of the current try, while it has upstream logs.
   pub try_log: Option<Box<TryLog>>,
   pub trace_reason: crate::tracing::Reason,
+  /// A filter took the stream for a health check, as `StreamInfo::healthCheck` says.
+  pub health_check: bool,
 }
 
 /// What `UpstreamRequest::stream_info_` holds of a try for the router's upstream logs.
@@ -181,11 +183,21 @@ impl std::fmt::Debug for Info {
 }
 
 impl Info {
+  /// `shouldTraceRequest`: a health check is not traced.
+  pub fn trace_decision(&self) -> crate::tracing::Reason {
+    if self.health_check {
+      crate::tracing::Reason::NotTraceable
+    } else {
+      self.trace_reason
+    }
+  }
+
   /// The values formats read, as of now.
   pub fn view(&self) -> StreamInfo<'_> {
     StreamInfo {
       start_ms: self.start_ms,
-      trace_reason: self.trace_reason,
+      trace_reason: self.trace_decision(),
+      health_check: self.health_check,
       now_ms: self.clock.as_ref().map_or(self.start_ms, |c| c()),
       remote: self.remote,
       direct_remote: self.direct_remote,
@@ -1122,6 +1134,24 @@ impl StreamState {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_health_check_is_not_traced() {
+    let mut info = Info {
+      trace_reason: crate::tracing::Reason::ServiceForced,
+      ..Info::default()
+    };
+    assert_eq!(
+      info.view().trace_reason,
+      crate::tracing::Reason::ServiceForced
+    );
+    info.health_check = true;
+    assert_eq!(
+      info.view().trace_reason,
+      crate::tracing::Reason::NotTraceable
+    );
+    assert!(info.view().health_check);
+  }
 
   fn callout(cluster: &str, headers: &[(&str, &str)], body: &str) -> HttpCallout {
     HttpCallout {

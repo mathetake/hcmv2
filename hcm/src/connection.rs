@@ -1900,6 +1900,14 @@ impl Connection {
     }
   }
 
+  /// A filter took the stream for a health check.
+  fn health_check(&self) -> bool {
+    self
+      .stream
+      .as_ref()
+      .is_some_and(|s| s.chain.state().info.health_check)
+  }
+
   /// `chargeTracingStats`.
   fn charge_tracing(&self, reason: crate::tracing::Reason) {
     use crate::tracing::Reason;
@@ -1919,8 +1927,11 @@ impl Connection {
       self
         .stream
         .as_ref()
-        .map_or_else(Default::default, |s| s.chain.state().info.trace_reason),
+        .map_or_else(Default::default, |s| s.chain.state().info.trace_decision()),
     );
+    if self.health_check() {
+      return;
+    }
     let stats = &self.shared.settings.stats;
     stats.inc(Stat::DownstreamRqCompleted);
     let class = match status.unwrap_or(0) / 100 {
@@ -4464,7 +4475,7 @@ impl Connection {
     }
     // `chargeStats` of the redirect response charges only the tracing stats.
     if redirected {
-      self.charge_tracing(old.chain.state().info.trace_reason);
+      self.charge_tracing(old.chain.state().info.trace_decision());
     }
     self.log_stream(&mut old);
     let info = &old.chain.state().info;
@@ -4803,6 +4814,9 @@ impl Connection {
       && !(request_complete && stream.chain.response_ended())
     {
       self.shared.settings.stats.inc(Stat::DownstreamRqRxReset);
+    }
+    if self.counted_stream.is_some() && stream.chain.state().info.health_check {
+      self.shared.settings.stats.inc(Stat::TracingHealthCheck);
     }
     self.uncount_stream();
     self.end_filter_backpressure();
@@ -5340,7 +5354,8 @@ mod tests {
   enum Behavior {
     #[default]
     Pass,
-    /// Adds a request header and a response header.
+    /// Adds a request header and a response header; takes a request with `x-health-check` for a
+    /// health check.
     Annotate,
     /// Sends a 403 when the request has `x-deny`.
     Deny,
@@ -5426,7 +5441,12 @@ mod tests {
       self.log(&format!("req_headers({end_stream})"));
       let headers = cb.headers_mut(HeaderKind::RequestHeaders).unwrap();
       match self.behavior {
-        Behavior::Annotate => headers.add(b"x-filter", b"1"),
+        Behavior::Annotate => {
+          headers.add(b"x-filter", b"1");
+          if headers.contains(b"x-health-check") {
+            cb.set_health_check();
+          }
+        },
         Behavior::Deny if headers.contains(b"x-deny") => {
           if headers.contains(b"x-deny-charge") {
             cb.charge_cluster_response_code("auth", 401);
@@ -14122,6 +14142,63 @@ mod tests {
     }
 
     #[test]
+    fn a_health_check_charges_no_code_or_time() {
+      const HC: &[u8] = b"GET / HTTP/1.1\r\nhost: h\r\nx-health-check: 1\r\n\r\n";
+      let (mut c, _) =
+        connection_with_routes(Behavior::Annotate, with_stat_prefix(route_to("backend")));
+      let mut got = charged(&c.on_downstream_data(HC, false));
+      got.extend(charged(&c.on_upstream_ready(1)));
+      got.extend(charged(&c.on_upstream_data(1, OK, false)));
+      assert_eq!(got, ["vh||rt:Total", "host1:Success"]);
+
+      let (mut c, _) = connection(Behavior::Annotate);
+      send(&mut c, HC, 1);
+      let got = charged(&c.on_upstream_data(
+        1,
+        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
+        false,
+      ));
+      assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn a_health_check_is_charged_to_tracing_but_not_to_the_downstream_codes() {
+      for (request, health_check) in [
+        (
+          &b"GET / HTTP/1.1\r\nhost: h\r\nx-health-check: 1\r\n\r\n"[..],
+          true,
+        ),
+        (GET, false),
+      ] {
+        let settings = Settings {
+          stats: Stats::indexed(),
+          tracing: Some(crate::tracing::TracingConfig::default()),
+          ..test_settings()
+        };
+        let (mut c, _) =
+          connection_with_settings(Behavior::Annotate, route_to("backend"), settings);
+        let mut d = crate::downstream::tests::FakeConnection::default();
+        crate::downstream::scoped(&mut d, || {
+          send(&mut c, request, 1);
+          c.on_upstream_data(1, OK, false);
+        });
+        let stats = tally(&mut d);
+        let counted = |name| stats.get(name).copied();
+        let (yes, no) = if health_check {
+          (Some(1), None)
+        } else {
+          (None, Some(1))
+        };
+        assert_eq!(counted("tracing.health_check"), yes, "{stats:?}");
+        assert_eq!(counted("tracing.not_traceable"), yes, "{stats:?}");
+        assert_eq!(counted("tracing.random_sampling"), no, "{stats:?}");
+        assert_eq!(counted("downstream_rq_completed"), no, "{stats:?}");
+        assert_eq!(counted("downstream_rq_2xx"), no, "{stats:?}");
+        assert_eq!(counted("downstream_rq_total"), Some(1), "{stats:?}");
+      }
+    }
+
+    #[test]
     fn the_time_needs_the_whole_request_and_response() {
       let (mut c, _) = connection(Behavior::Pass);
       send(
@@ -14554,6 +14631,38 @@ mod tests {
       assert_eq!(stats.get("tracing.not_traceable"), Some(&1), "{stats:?}");
       assert_eq!(stats.get("downstream_rq_3xx"), None, "{stats:?}");
       assert_eq!(stats.get("downstream_rq_2xx"), Some(&1), "{stats:?}");
+    }
+
+    #[test]
+    fn an_internal_redirect_of_a_health_check_is_not_traced() {
+      use envoy_types::pb::envoy::config::route::v3::InternalRedirectPolicy;
+      let rc =
+        routes_with(|a| a.internal_redirect_policy = Some(InternalRedirectPolicy::default()));
+      let settings = Settings {
+        stats: Stats::indexed(),
+        tracing: Some(crate::tracing::TracingConfig::default()),
+        ..test_settings()
+      };
+      let (mut c, _) = connection_with_settings(Behavior::Annotate, rc, settings);
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        send(
+          &mut c,
+          b"GET / HTTP/1.1\r\nhost: h\r\nx-health-check: 1\r\n\r\n",
+          1,
+        );
+        c.on_upstream_data(
+          1,
+          b"HTTP/1.1 302 Found\r\nlocation: http://h/next\r\ncontent-length: 0\r\n\r\n",
+          false,
+        );
+        c.on_upstream_ready(2);
+        c.on_upstream_data(2, OK, false);
+      });
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("tracing.not_traceable"), Some(&2), "{stats:?}");
+      assert_eq!(stats.get("tracing.random_sampling"), None, "{stats:?}");
+      assert_eq!(stats.get("downstream_rq_2xx"), None, "{stats:?}");
     }
 
     fn mirrored(settings: Settings) -> Connection {

@@ -70,6 +70,7 @@ pub struct FakeCallbacks {
   pub bytes_received: u64,
   pub http2: bool,
   pub flags: Vec<ResponseFlag>,
+  pub health_check: bool,
   /// The `rate_limits` of the route, of its virtual host, and `include_vh_rate_limits`.
   pub rate_limits: Option<(RoutePolicies, RoutePolicies, bool)>,
   pub remote: Option<SocketAddr>,
@@ -232,6 +233,7 @@ impl FilterCallbacks for FakeCallbacks {
       requested_server_name: &self.requested_server_name,
       certificates: self.certificates.as_ref(),
       dynamic_metadata: Some(&self.dynamic_metadata),
+      health_check: self.health_check,
       ..StreamInfo::default()
     })
   }
@@ -271,6 +273,10 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn set_response_flag(&mut self, flag: ResponseFlag) {
     self.flags.push(flag);
+  }
+
+  fn set_health_check(&mut self) {
+    self.health_check = true;
   }
 
   fn charge_cluster_response_code(&mut self, cluster: &str, status: u32) {

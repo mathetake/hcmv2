@@ -148,6 +148,10 @@ pub trait FilterCallbacks {
   fn add_custom_flag(&mut self, _flag: &str) {}
   /// `setResponseFlag`.
   fn set_response_flag(&mut self, _flag: ResponseFlag) {}
+  /// Takes the stream for a health check, as `StreamInfo::healthCheck(true)` does: it is not
+  /// traced, its responses are not charged to the downstream or cluster stats, and
+  /// `not_health_check_filter` does not match it.
+  fn set_health_check(&mut self) {}
   /// `chargeResponseStat` of an internal request's response `status` in the stats of `cluster`.
   fn charge_cluster_response_code(&mut self, _cluster: &str, _status: u32) {}
   /// The cluster the request is routed to, if its route forwards it.

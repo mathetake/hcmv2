@@ -15,6 +15,7 @@ pub enum Filter {
   Duration(Comparison),
   /// HCM v2 has no health checks, so this is constant.
   Constant(bool),
+  NotHealthCheck,
   Traceable,
   Runtime {
     key: String,
@@ -111,7 +112,7 @@ impl Filter {
       Some(FilterSpecifier::DurationFilter(f)) => {
         Self::Duration(Comparison::new(f.comparison.as_ref())?)
       },
-      Some(FilterSpecifier::NotHealthCheckFilter(_)) => Self::Constant(true),
+      Some(FilterSpecifier::NotHealthCheckFilter(_)) => Self::NotHealthCheck,
       Some(FilterSpecifier::TraceableFilter(_)) => Self::Traceable,
       Some(FilterSpecifier::RuntimeFilter(f)) => {
         if f.runtime_key.is_empty() {
@@ -173,6 +174,7 @@ impl Filter {
       Self::StatusCode(c) => c.compare(u64::from(info.response_code.unwrap_or(0))),
       Self::Duration(c) => c.compare(info.duration_ms()),
       Self::Constant(v) => *v,
+      Self::NotHealthCheck => !info.health_check,
       Self::Traceable => info.trace_reason == crate::tracing::Reason::ServiceForced,
       Self::Runtime {
         key,

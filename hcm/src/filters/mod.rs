@@ -10,6 +10,7 @@ pub mod global_ratelimit;
 mod grpc;
 pub mod header_mutation;
 pub mod header_to_metadata;
+pub mod health_check;
 pub mod local_ratelimit;
 pub mod rate_limit;
 pub mod rbac;
@@ -29,6 +30,8 @@ pub struct FactoryContext<'a> {
   pub stat_prefix: &'a str,
   /// The filter's configured `name`, as `filterConfigName` gives it.
   pub filter_name: &'a str,
+  /// The local node's cluster, as `LocalInfo::clusterName` gives it.
+  pub local_cluster: &'a str,
 }
 
 impl FactoryContext<'_> {
@@ -62,6 +65,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (header_to_metadata::TYPE_URL, |_, c| {
     header_to_metadata::new_factory(c)
   }),
+  (health_check::TYPE_URL, health_check::new_factory),
   (local_ratelimit::TYPE_URL, |_, c| {
     local_ratelimit::new_factory(c)
   }),

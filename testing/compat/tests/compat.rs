@@ -2601,6 +2601,43 @@ fn header_to_metadata_cases() -> Vec<Case> {
   ]
 }
 
+fn health_check_cases() -> Vec<Case> {
+  let get = |path: &str, extra: &str| req(path, &format!("Host: ep.example.com\r\n{extra}"));
+  vec![
+    (
+      "health_check_answered",
+      vec![
+        get("/hc/ok", ""),
+        Step::new(
+          b"POST /hc/ok HTTP/1.1\r\nHost: ep.example.com\r\ntransfer-encoding: \
+            chunked\r\n\r\n5\r\nhello\r\n",
+        )
+        .responses(0)
+        .wait(Duration::from_millis(100)),
+        Step::new(b"0\r\nx-t: 1\r\n\r\n"),
+      ],
+    ),
+    (
+      "health_check_headers",
+      vec![get("/hc/hdr", ""), get("/hc/hdr", "x-hc: 1\r\n")],
+    ),
+    (
+      "health_check_clusters",
+      vec![get("/hc/clusters", ""), get("/hc/missing", "")],
+    ),
+    ("health_check_pass_through", vec![get("/hc/pass", "")]),
+    (
+      "health_check_cached",
+      vec![
+        get("/hc/cache", ""),
+        get("/hc/cache", ""),
+        get("/hc/degraded", ""),
+        get("/hc/degraded", ""),
+      ],
+    ),
+  ]
+}
+
 fn global_ratelimit_runtime_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let get = |path: &str| req(path, "Host: rls.example.com\r\n");
   vec![
@@ -3745,6 +3782,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(local_ratelimit_cases());
   cases.extend(global_ratelimit_cases());
   cases.extend(header_to_metadata_cases());
+  cases.extend(health_check_cases());
   cases.extend(ext_proc_cases());
   cases.extend(rbac_cases());
   cases.extend(fault_cases());
@@ -4701,6 +4739,17 @@ fn tracing_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
             "/",
             "Host: noroute.example.com\r\nx-client-trace-id: abc\r\n",
           )],
+        ),
+        (
+          "tracing_traceable_filter_of_a_health_check",
+          vec![req(
+            "/hc/ok",
+            "Host: ep.example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-force-trace: 1\r\n",
+          )],
+        ),
+        (
+          "tracing_health_check_passed",
+          vec![req("/hc/pass", "Host: ep.example.com\r\n")],
         ),
         (
           "tracing_traceable_filter_of_a_forced_trace",
@@ -5728,6 +5777,10 @@ fn local_reply_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           vec![lr("/x", noroute, "text-source")],
         ),
         ("local_reply_filters", vec![lr("/x", noroute, "filters")]),
+        (
+          "local_reply_filters_of_a_health_check",
+          vec![lr("/hc/missing", "ep.example.com", "filters")],
+        ),
         (
           "local_reply_filters_of_a_missing_cluster",
           vec![lr("/f/missing", "formats.example.com", "filters")],

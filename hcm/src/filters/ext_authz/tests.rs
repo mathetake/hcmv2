@@ -95,6 +95,7 @@ fn with_service(c: &mut ExtAuthz, f: impl FnOnce(&mut HttpService)) {
 
 fn ctx() -> FactoryContext<'static> {
   FactoryContext {
+    local_cluster: "",
     stat_prefix: "p",
     filter_name: "authz",
   }
@@ -1457,6 +1458,7 @@ fn metadata_ingestion_can_be_disabled() {
 #[test]
 fn counts_decisions() {
   let ctx = FactoryContext {
+    local_cluster: "",
     stat_prefix: "ingress",
     filter_name: "authz",
   };

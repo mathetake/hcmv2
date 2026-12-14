@@ -116,7 +116,7 @@ impl Connection {
     status: u32,
     canary: bool,
   ) {
-    if self.shared.settings.router.dynamic_stats_disabled {
+    if self.shared.settings.router.dynamic_stats_disabled || self.health_check() {
       return;
     }
     let Some((target, names)) = self.stat_target() else {
@@ -214,7 +214,7 @@ impl Connection {
   /// `onUpstreamComplete`: the response on `id` ended, so the time since the request ended goes to
   /// the `upstream_rq_time` histograms, if the request did end.
   pub(super) fn charge_response_time(&mut self, id: Option<UpstreamId>) {
-    if self.shared.settings.router.dynamic_stats_disabled {
+    if self.shared.settings.router.dynamic_stats_disabled || self.health_check() {
       return;
     }
     let now = self.shared.env.now_millis();

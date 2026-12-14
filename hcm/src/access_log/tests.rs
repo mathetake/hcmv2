@@ -225,6 +225,11 @@ fn filters() {
     traced.info.trace_reason = reason;
     assert_eq!(run(&traceable, &traced), logged, "{reason:?}");
   }
+  let not_health_check = log(FilterSpecifier::NotHealthCheckFilter(Default::default()));
+  assert_eq!(run(&not_health_check, &context(&h, &flags)), "x");
+  let mut health_check = context(&h, &flags);
+  health_check.info.health_check = true;
+  assert_eq!(run(&not_health_check, &health_check), "");
   assert_eq!(
     parse(&response_flags(&["URX", "XX"])).unwrap_err(),
     "response_flag_filter flag 'XX' is invalid"

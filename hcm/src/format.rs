@@ -25,6 +25,8 @@ pub struct StreamInfo<'a> {
   pub start_ms: u64,
   /// Why the stream is traced, or not, as `shouldTraceRequest` decides.
   pub trace_reason: crate::tracing::Reason,
+  /// A filter took the stream for a health check.
+  pub health_check: bool,
   /// `%PROTOCOL%` is `HTTP/1.0` rather than `HTTP/1.1`.
   pub http10: bool,
   /// `%PROTOCOL%` is `HTTP/2`.

@@ -14,7 +14,7 @@ pub const GLOBAL_ENABLED: &str = "tracing.global_enabled";
 /// Where a UUID request ID carries the trace reason.
 const TRACE_BYTE: usize = 14;
 
-/// `Tracing::Reason`, without the health checks HCM v2 does not have.
+/// `Tracing::Reason`; a health check's `HealthCheck` is `NotTraceable`, as it is charged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Reason {
   #[default]
