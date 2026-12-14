@@ -3,7 +3,7 @@
 
 use crate::config_env;
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_metrics_result as Result;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -102,7 +102,11 @@ impl Ids {
 }
 
 /// A filter configuration's metrics: defining more fails once it is created, as in Envoy.
-pub struct Definitions(Mutex<State>);
+pub struct Definitions {
+  state: Mutex<State>,
+  /// Set once by [`Definitions::freeze`], so updates after it take no lock.
+  frozen: OnceLock<Arc<Ids>>,
+}
 
 enum State {
   Created(Ids),
@@ -111,7 +115,10 @@ enum State {
 
 impl Default for Definitions {
   fn default() -> Self {
-    Self(Mutex::new(State::Created(Ids::default())))
+    Self {
+      state: Mutex::new(State::Created(Ids::default())),
+      frozen: OnceLock::new(),
+    }
   }
 }
 
@@ -121,7 +128,7 @@ impl Definitions {
   }
 
   fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-    self.0.lock().unwrap_or_else(|e| e.into_inner())
+    self.state.lock().unwrap_or_else(|e| e.into_inner())
   }
 
   /// Defines a metric without labels, and gives the filter's ID of it. Metrics with labels are not
@@ -157,12 +164,16 @@ impl Definitions {
       State::Frozen(ids) => ids,
     };
     *state = State::Frozen(ids.clone());
+    let _ = self.frozen.set(ids.clone());
     ids
   }
 
   /// Updates the filter's metric `id` from the configuration: through the configuration while it is
   /// created, and on the downstream connection after.
   pub fn update(&self, id: usize, labels: usize, update: Update) -> Result {
+    if let Some(ids) = self.frozen.get() {
+      return self::update(ids, id, labels, update);
+    }
     let ids = match &*self.lock() {
       State::Created(ids) => match ids.get(update.kind(), id).filter(|_| labels == 0) {
         Some(id) => Ok(id),

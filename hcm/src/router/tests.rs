@@ -4051,6 +4051,47 @@ fn internal_only_headers_are_lowercased() {
 }
 
 #[test]
+fn every_thread_sees_a_replaced_table() {
+  let routes = std::sync::Arc::new(Routes::new(one_route(route(prefix("/"), to("old")))));
+  let cluster = |routes: &Routes| {
+    let t = routes.snapshot();
+    decide(&t, &mut req("h", "/"))
+  };
+  let name = |d: Decision| match d {
+    Decision::Forward { cluster, .. } => cluster.to_string(),
+    _ => panic!("not forwarded"),
+  };
+  assert_eq!(name(cluster(&routes)), "old");
+  assert_eq!(name(cluster(&routes)), "old");
+  let other = routes.clone();
+  let on_thread = std::thread::spawn(move || name(cluster(&other)));
+  assert_eq!(on_thread.join().unwrap(), "old");
+  routes.replace(one_route(route(prefix("/"), to("new"))));
+  assert_eq!(name(cluster(&routes)), "new");
+  let other = routes.clone();
+  let on_thread = std::thread::spawn(move || name(cluster(&other)));
+  assert_eq!(on_thread.join().unwrap(), "new");
+  routes.replace(one_route(route(prefix("/"), to("newer"))));
+  assert_eq!(name(cluster(&routes)), "newer");
+}
+
+#[test]
+fn a_thread_serves_many_route_sets_past_its_memory_of_them() {
+  let all: Vec<_> = (0 .. 200)
+    .map(|i| Routes::new(one_route(route(prefix("/"), to(&format!("c{i}"))))))
+    .collect();
+  for round in 0 .. 2 {
+    for (i, routes) in all.iter().enumerate() {
+      let t = routes.snapshot();
+      match decide(&t, &mut req("h", "/")) {
+        Decision::Forward { cluster, .. } => assert_eq!(&*cluster, format!("c{i}"), "{round}"),
+        _ => panic!("not forwarded"),
+      }
+    }
+  }
+}
+
+#[test]
 fn snapshots_outlive_replaced_tables() {
   let routes = Routes::new(one_route(route(prefix("/"), to("old"))));
   let before = routes.snapshot();

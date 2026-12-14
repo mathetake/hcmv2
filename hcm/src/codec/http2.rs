@@ -8,11 +8,13 @@ use bytes::Bytes;
 use envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint;
 use h2::server::{Connection, Handshake, SendResponse};
 use h2::{FlowControl, Reason, RecvStream, SendStream};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -94,11 +96,11 @@ struct Pipe {
 }
 
 #[derive(Clone, Default)]
-struct MemIo(Arc<Mutex<Pipe>>);
+struct MemIo(Rc<RefCell<Pipe>>);
 
 impl MemIo {
-  fn pipe(&self) -> std::sync::MutexGuard<'_, Pipe> {
-    self.0.lock().unwrap_or_else(|e| e.into_inner())
+  fn pipe(&self) -> std::cell::RefMut<'_, Pipe> {
+    self.0.borrow_mut()
   }
 }
 

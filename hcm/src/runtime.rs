@@ -4,9 +4,8 @@
 //! created, read on the main thread, and read again there through the configuration's scheduler at
 //! most once a second while workers read them. Without Envoy, every key has its default.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 /// The reloadable features HCM v2 reads, with their defaults.
 pub const FEATURES: &[(&str, bool)] = &[
@@ -227,11 +226,135 @@ fn present_integer(read: &Reader, key: &str) -> Option<u64> {
   }
 }
 
-/// The declared keys' values, which are `None` for keys runtime does not have.
+/// A declared key's value. Cells are never removed while the table lives, so readers hold no lock.
+struct Cell {
+  key: Box<str>,
+  present: AtomicBool,
+  value: AtomicU64,
+  next: AtomicPtr<Cell>,
+}
+
+impl Cell {
+  fn load(&self) -> Option<u64> {
+    self
+      .present
+      .load(Ordering::Acquire)
+      .then(|| self.value.load(Ordering::Relaxed))
+  }
+
+  fn store(&self, value: Option<u64>) {
+    match value {
+      Some(v) => {
+        self.value.store(v, Ordering::Relaxed);
+        self.present.store(true, Ordering::Release);
+      },
+      None => self.present.store(false, Ordering::Release),
+    }
+  }
+}
+
+const BUCKETS: usize = 64;
+
+/// An insert-only hash table of cells: reads walk a bucket's list with atomic loads.
+struct Table {
+  heads: [AtomicPtr<Cell>; BUCKETS],
+}
+
+impl Default for Table {
+  fn default() -> Self {
+    Self {
+      heads: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+    }
+  }
+}
+
+impl Table {
+  fn bucket(key: &str) -> usize {
+    let hash = key.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
+      (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    (hash % BUCKETS as u64) as usize
+  }
+
+  fn cells(&self) -> impl Iterator<Item = &Cell> {
+    self.heads.iter().flat_map(|head| {
+      let mut next = head.load(Ordering::Acquire);
+      std::iter::from_fn(move || {
+        // SAFETY: cells are freed only when the table is dropped, which the borrow rules out.
+        let cell = unsafe { next.as_ref() }?;
+        next = cell.next.load(Ordering::Acquire);
+        Some(cell)
+      })
+    })
+  }
+
+  /// The cell for `key` in the list that starts at `first`, which only gains cells in front.
+  fn find<'a>(first: *mut Cell, key: &str) -> Option<&'a Cell> {
+    let mut next = first;
+    // SAFETY: as in `cells`.
+    while let Some(cell) = unsafe { next.as_ref() } {
+      if *cell.key == *key {
+        return Some(cell);
+      }
+      next = cell.next.load(Ordering::Acquire);
+    }
+    None
+  }
+
+  fn get(&self, key: &str) -> Option<&Cell> {
+    Self::find(self.heads[Self::bucket(key)].load(Ordering::Acquire), key)
+  }
+
+  /// Sets `key`'s value, adding the key if it is new.
+  fn set(&self, key: &str, value: Option<u64>) {
+    let head = &self.heads[Self::bucket(key)];
+    let node = Box::into_raw(Box::new(Cell {
+      key: key.into(),
+      present: AtomicBool::new(false),
+      value: AtomicU64::new(0),
+      next: AtomicPtr::new(std::ptr::null_mut()),
+    }));
+    // SAFETY: `node` is ours until it is published below.
+    unsafe { (*node).store(value) };
+    loop {
+      let current = head.load(Ordering::Acquire);
+      // The list below `current` can no longer change, so a key missing from it is new if
+      // `current` is still the head when the node goes in.
+      if let Some(cell) = Self::find(current, key) {
+        // SAFETY: the node was never published.
+        drop(unsafe { Box::from_raw(node) });
+        return cell.store(value);
+      }
+      // SAFETY: as above.
+      unsafe { (*node).next.store(current, Ordering::Relaxed) };
+      if head
+        .compare_exchange(current, node, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+      {
+        return;
+      }
+    }
+  }
+}
+
+impl Drop for Table {
+  fn drop(&mut self) {
+    for head in &self.heads {
+      let mut next = head.load(Ordering::Acquire);
+      while !next.is_null() {
+        // SAFETY: the table is going away, and every cell was made by `Box::into_raw`.
+        let cell = unsafe { Box::from_raw(next) };
+        next = cell.next.load(Ordering::Acquire);
+      }
+    }
+  }
+}
+
+/// The declared keys' values, which are `None` for keys runtime does not have. Reads take no lock.
 #[derive(Default)]
 struct Snapshot {
-  booleans: RwLock<HashMap<String, Option<bool>>>,
-  integers: RwLock<HashMap<String, Option<u64>>>,
+  booleans: Table,
+  integers: Table,
   refreshed_ms: AtomicU64,
   requested_ms: AtomicU64,
   wakes: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
@@ -239,52 +362,42 @@ struct Snapshot {
 
 impl Snapshot {
   fn declare_boolean(&self, read: &Reader, key: &str, now_ms: u64) {
-    let value = present_boolean(read, key);
     self
       .booleans
-      .write()
-      .unwrap()
-      .insert(key.to_string(), value);
+      .set(key, present_boolean(read, key).map(u64::from));
     self.refreshed_ms.store(now_ms, Ordering::Relaxed);
   }
 
   fn declare_integer(&self, read: &Reader, key: &str, now_ms: u64) {
-    let value = present_integer(read, key);
-    self
-      .integers
-      .write()
-      .unwrap()
-      .insert(key.to_string(), value);
+    self.integers.set(key, present_integer(read, key));
     self.refreshed_ms.store(now_ms, Ordering::Relaxed);
   }
 
   fn refresh(&self, read: &Reader, now_ms: u64) {
-    for (key, value) in self.booleans.write().unwrap().iter_mut() {
-      *value = present_boolean(read, key);
+    for cell in self.booleans.cells() {
+      cell.store(present_boolean(read, &cell.key).map(u64::from));
     }
-    for (key, value) in self.integers.write().unwrap().iter_mut() {
-      *value = present_integer(read, key);
+    for cell in self.integers.cells() {
+      cell.store(present_integer(read, &cell.key));
     }
     self.refreshed_ms.store(now_ms, Ordering::Relaxed);
   }
 
   fn boolean(&self, read: &Reader, key: &str, default: bool, now_ms: u64) -> bool {
-    let declared = self.booleans.read().unwrap().get(key).copied();
-    match declared {
-      Some(value) => {
+    match self.booleans.get(key) {
+      Some(cell) => {
         self.wake_if_stale(now_ms);
-        value.unwrap_or(default)
+        cell.load().map_or(default, |v| v != 0)
       },
       None => (read.0)(key, default),
     }
   }
 
   fn integer(&self, read: &Reader, key: &str, default: u64, now_ms: u64) -> u64 {
-    let declared = self.integers.read().unwrap().get(key).copied();
-    match declared {
-      Some(value) => {
+    match self.integers.get(key) {
+      Some(cell) => {
         self.wake_if_stale(now_ms);
-        value.unwrap_or(default)
+        cell.load().unwrap_or(default)
       },
       None => (read.1)(key, default),
     }
@@ -583,5 +696,55 @@ pub(crate) mod tests {
     with_values(&[("k", Value::Int(1000))], || {
       assert!(percent_enabled("k", 0, || unreachable!()));
     });
+  }
+
+  #[test]
+  fn many_keys_share_buckets_and_keep_their_values() {
+    let snapshot = Snapshot::default();
+    let read: Reader = (|_, d| d, |k, _| k.len() as u64);
+    for i in 0 .. 500 {
+      snapshot.declare_integer(&read, &format!("k{i}"), 0);
+    }
+    for i in 0 .. 500 {
+      let key = format!("k{i}");
+      assert_eq!(
+        snapshot.integer(&read, &key, 7, 0),
+        key.len() as u64,
+        "{key}"
+      );
+    }
+    assert_eq!(snapshot.integers.cells().count(), 500);
+  }
+
+  #[test]
+  fn declaring_a_key_again_updates_it_without_adding_a_cell() {
+    let snapshot = Snapshot::default();
+    snapshot.declare_boolean(&(|_, _| true, |_, d| d), "a", 0);
+    snapshot.declare_boolean(&(|_, _| false, |_, d| d), "a", 0);
+    assert!(!snapshot.boolean(&(|_, d| d, |_, d| d), "a", true, 0));
+    assert_eq!(snapshot.booleans.cells().count(), 1);
+  }
+
+  #[test]
+  fn threads_declaring_and_reading_the_same_keys_agree() {
+    let snapshot = std::sync::Arc::new(Snapshot::default());
+    let threads: Vec<_> = (0 .. 8)
+      .map(|t| {
+        let snapshot = snapshot.clone();
+        std::thread::spawn(move || {
+          let read: Reader = (|_, d| d, |_, _| 6);
+          for i in 0 .. 200 {
+            let key = format!("shared{}", i % 50);
+            snapshot.declare_integer(&read, &key, 0);
+            assert_eq!(snapshot.integer(&read, &key, 5, 0), 6, "thread {t} {key}");
+            snapshot.refresh(&read, 0);
+          }
+        })
+      })
+      .collect();
+    for t in threads {
+      t.join().unwrap();
+    }
+    assert_eq!(snapshot.integers.cells().count(), 50);
   }
 }
