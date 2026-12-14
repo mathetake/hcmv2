@@ -55,6 +55,8 @@ pub struct LocalReply {
   pub details: String,
   /// The `grpc-status` of the reply to a gRPC request; mapped from `status` when unset.
   pub grpc_status: Option<u32>,
+  /// Removed from the response headers before `headers` are added.
+  pub remove_headers: Vec<Vec<u8>>,
 }
 
 /// A request a filter sends to a cluster on its own, as Envoy's `AsyncClient::send` does.
@@ -66,6 +68,8 @@ pub struct HttpCallout {
   pub body: Vec<u8>,
   /// The route timeout of the request; 0 for none.
   pub timeout_ms: u64,
+  /// Leaves out the `x-forwarded-for` the async client adds, as `setSendXff(false)` does.
+  pub skip_xff: bool,
 }
 
 /// Why a callout could not be sent.
@@ -132,6 +136,8 @@ pub trait FilterCallbacks {
   fn add_custom_flag(&mut self, _flag: &str) {}
   /// `setResponseFlag`.
   fn set_response_flag(&mut self, _flag: ResponseFlag) {}
+  /// `chargeResponseStat` of an internal request's response `status` in the stats of `cluster`.
+  fn charge_cluster_response_code(&mut self, _cluster: &str, _status: u32) {}
   /// The cluster the request is routed to, if its route forwards it.
   fn cluster_name(&mut self) -> Option<&str> {
     None

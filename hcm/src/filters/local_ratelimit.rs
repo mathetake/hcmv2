@@ -848,6 +848,7 @@ impl Filter {
       }
     }
     LocalReply {
+      remove_headers: Vec::new(),
       status: config.status,
       headers: headers
         .iter()
@@ -1813,6 +1814,7 @@ mod tests {
     assert_eq!(
       cb.replies,
       [LocalReply {
+        remove_headers: Vec::new(),
         status: 429,
         headers: vec![
           (b"x-limited".to_vec(), b"r".to_vec()),

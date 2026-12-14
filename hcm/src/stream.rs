@@ -305,6 +305,8 @@ pub struct LocalReplyRequest {
   pub details: String,
   /// The `grpc-status` of the reply to a gRPC request; mapped from `status` when unset.
   pub grpc_status: Option<u32>,
+  /// Removed from the reply's headers before `headers` are added.
+  pub remove_headers: Vec<Vec<u8>>,
 }
 
 /// A part of a response that a filter sends itself, as `encodeHeaders`, `encodeData` and
@@ -358,6 +360,7 @@ pub struct CalloutRequest {
   pub timeout_ms: u64,
   /// For an HTTP stream, whether the request ends with the body.
   pub stream: Option<bool>,
+  pub skip_xff: bool,
 }
 
 /// What a filter asked of one of its HTTP streams.
@@ -430,6 +433,9 @@ pub struct StreamState {
   /// The clusters of callouts and HTTP streams that the async client's router answered at once
   /// for want of hosts, whose stats the connection charges.
   pub refused_callouts: Vec<String>,
+  /// The responses filters charged to clusters, as (cluster, status), whose stats the connection
+  /// charges.
+  pub charged_responses: Vec<(String, u32)>,
   /// The last callout ID of each filter, by filter index.
   pub callout_ids: Vec<u64>,
   /// What filters asked of their HTTP streams; the connection acts on it once the hook returns.
@@ -659,6 +665,7 @@ impl StreamState {
       body: callout.body,
       timeout_ms: callout.timeout_ms,
       stream,
+      skip_xff: callout.skip_xff,
     });
     Ok(callout_id)
   }
@@ -1060,6 +1067,7 @@ mod tests {
 
   fn callout(cluster: &str, headers: &[(&str, &str)], body: &str) -> HttpCallout {
     HttpCallout {
+      skip_xff: false,
       cluster: cluster.to_string(),
       headers: headers
         .iter()
@@ -1293,6 +1301,7 @@ mod tests {
 
   fn reply(status: u32) -> LocalReplyRequest {
     LocalReplyRequest {
+      remove_headers: Vec::new(),
       status,
       headers: vec![],
       body: vec![],

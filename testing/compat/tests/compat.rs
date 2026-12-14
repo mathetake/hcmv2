@@ -2209,6 +2209,63 @@ fn fault_cases() -> Vec<Case> {
   ]
 }
 
+fn ext_authz_cases() -> Vec<Case> {
+  let get = |path: &str, extra: &str| req(path, &format!("Host: ext-authz.example.com\r\n{extra}"));
+  let post = |path: &str, body: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\nHost: ext-authz.example.com\r\nx-authz-in: 1\r\ncontent-length: \
+         {}\r\n\r\n{body}",
+        body.len()
+      )
+      .as_bytes(),
+    )
+  };
+  vec![
+    (
+      "ext_authz_allow",
+      vec![
+        get(
+          "/ea/allow?q=1",
+          "x-authz-in: 1\r\nx-authz-in: 2\r\nx-authz-secret: s\r\nx-strip: s\r\nx-authz-up: \
+           old\r\nx-authz-append: old\r\nauthorization: t\r\nx-other: o\r\n",
+        ),
+        get("/ea/off", "x-authz-in: 1\r\n"),
+      ],
+    ),
+    (
+      "ext_authz_deny_and_errors",
+      vec![
+        get("/ea/deny", ""),
+        get("/ea/redirect", ""),
+        get("/ea/error", ""),
+        get("/ea/reset", ""),
+        get("/ea/other", ""),
+      ],
+    ),
+    ("ext_authz_timeout", vec![get("/ea/slow", "")]),
+    (
+      "ext_authz_bodies",
+      vec![
+        post("/ea/allow", "hello world"),
+        post("/ea/allow", "hi"),
+        post("/ea/body", "hello world"),
+        post("/ea/nobody", "hello world"),
+        post("/ea/deny", "hello world"),
+      ],
+    ),
+    (
+      "ext_authz_failure_mode_and_shadow",
+      vec![
+        get("/ea/fm", "x-authz-in: 1\r\nx-a: 1\r\nx-a: 2\r\n"),
+        get("/ea/shadow/deny", ""),
+        get("/ea/shadow/error", ""),
+        get("/ea/shadow/allow", ""),
+      ],
+    ),
+  ]
+}
+
 fn local_ratelimit_cases() -> Vec<Case> {
   let get = |path: &str, extra: &str| req(path, &format!("Host: ratelimit.example.com\r\n{extra}"));
   let all = |path: &str| req(path, "Host: ratelimit-all.example.com\r\n");
@@ -3330,6 +3387,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(local_ratelimit_cases());
   cases.extend(rbac_cases());
   cases.extend(fault_cases());
+  cases.extend(ext_authz_cases());
   cases.extend(stream_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());

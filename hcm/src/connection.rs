@@ -1934,6 +1934,16 @@ impl Connection {
     stats.inc(class);
   }
 
+  /// Charges the responses the stream's filters charged to clusters.
+  fn charge_filter_responses(&mut self) {
+    let Some(s) = self.stream.as_mut() else {
+      return;
+    };
+    for (cluster, status) in std::mem::take(&mut s.chain.state_mut().charged_responses) {
+      router_stats::AsyncStats::new(cluster, false).code(&mut self.actions, None, status, false);
+    }
+  }
+
   fn take_actions(&mut self) -> Vec<Action> {
     self.start_callouts();
     self.end_flows();
@@ -2889,6 +2899,7 @@ impl Connection {
   }
 
   fn apply(&mut self, outputs: Vec<ChainOutput>) {
+    self.charge_filter_responses();
     if self.go_away() {
       return;
     }
@@ -4901,6 +4912,7 @@ impl Connection {
       .chain
       .state_mut()
       .request_local_reply(LocalReplyRequest {
+        remove_headers: Vec::new(),
         status,
         headers,
         body,
@@ -5138,6 +5150,7 @@ fn router_reply_with(
   details: &str,
 ) -> LocalReplyRequest {
   LocalReplyRequest {
+    remove_headers: Vec::new(),
     status,
     headers,
     body,
@@ -5395,7 +5408,11 @@ mod tests {
       match self.behavior {
         Behavior::Annotate => headers.add(b"x-filter", b"1"),
         Behavior::Deny if headers.contains(b"x-deny") => {
+          if headers.contains(b"x-deny-charge") {
+            cb.charge_cluster_response_code("auth", 401);
+          }
           cb.send_local_reply(LocalReply {
+            remove_headers: Vec::new(),
             status: 403,
             headers: vec![(b"x-denied".to_vec(), b"yes".to_vec())],
             body: b"denied".to_vec(),
@@ -5425,7 +5442,9 @@ mod tests {
           if headers.contains(b"x-callout-grpc") {
             callout_headers.push((b"content-type".to_vec(), b"application/grpc".to_vec()));
           }
+          let skip_xff = headers.contains(b"x-callout-skip-xff");
           let sent = cb.http_callout(crate::filter::HttpCallout {
+            skip_xff,
             cluster: "auth".to_string(),
             headers: callout_headers,
             body: Vec::new(),
@@ -5447,6 +5466,7 @@ mod tests {
           let send = open.as_deref() == Some(b"send");
           let started = cb.start_http_stream(
             crate::filter::HttpCallout {
+              skip_xff: false,
               cluster: "auth".to_string(),
               headers: vec![
                 (
@@ -11251,6 +11271,29 @@ mod tests {
     }
 
     #[test]
+    fn a_callout_can_leave_out_x_forwarded_for() {
+      for (extra, xff) in [
+        ("", "x-forwarded-for: 10.0.0.2\r\n"),
+        ("x-callout-skip-xff: 1\r\n", ""),
+      ] {
+        let (mut c, _) = connection(Behavior::Callout);
+        c.set_downstream(DownstreamConnection {
+          remote: Some("10.0.0.1:1234".parse().unwrap()),
+          local: Some("10.0.0.2:80".parse().unwrap()),
+          ..DownstreamConnection::default()
+        });
+        let request = format!("GET / HTTP/1.1\r\nhost: h\r\nx-callout: /check\r\n{extra}\r\n");
+        c.on_downstream_data(request.as_bytes(), false);
+        assert_eq!(
+          text(&c.on_upstream_ready(1)),
+          vec![format!(
+            "UP1:GET /check HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: true\r\n{xff}\r\n"
+          )]
+        );
+      }
+    }
+
+    #[test]
     fn a_callout_response_carries_the_upstream_service_time() {
       let (mut c, log, _) = calling_out("");
       c.on_upstream_ready(1);
@@ -13878,6 +13921,23 @@ mod tests {
 
   mod router_stats {
     use super::*;
+
+    #[test]
+    fn filters_charge_response_codes_of_internal_requests() {
+      let (mut c, _) = connection(Behavior::Deny);
+      let a = c.on_downstream_data(
+        b"GET / HTTP/1.1\r\nhost: h\r\nx-deny: 1\r\nx-deny-charge: 1\r\n\r\n",
+        false,
+      );
+      assert_eq!(charged(&a), ["auth:401"]);
+      let names = a.iter().find_map(|a| match a {
+        Action::RouterStat(RouterStat::Code { names, .. }) => Some(names.clone()),
+        _ => None,
+      });
+      assert!(names.unwrap().internal);
+      let a = c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\nx-deny: 1\r\n\r\n", false);
+      assert!(charged(&a).is_empty());
+    }
 
     /// What the actions charge of the router's stats that Envoy keeps.
     fn charged(actions: &[Action]) -> Vec<String> {

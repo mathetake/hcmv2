@@ -635,6 +635,7 @@ impl Filter {
         .apply_to_local_reply(&mut headers, &request, &info);
     }
     cb.send_local_reply(LocalReply {
+      remove_headers: Vec::new(),
       status,
       headers: headers
         .iter()

@@ -396,6 +396,7 @@ impl FilterChain {
     };
     // The filter manager sends the reply, so every encoder filter sees it.
     self.state.request_local_reply(LocalReplyRequest {
+      remove_headers: Vec::new(),
       status,
       headers: Vec::new(),
       body: body.as_bytes().to_vec(),
@@ -916,6 +917,7 @@ impl FilterCallbacks for StreamCallbacks<'_> {
       body: reply.body,
       details: reply.details,
       grpc_status: reply.grpc_status,
+      remove_headers: reply.remove_headers,
     });
   }
 
@@ -1023,6 +1025,13 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     self.state.info.add_custom_flag(flag);
   }
 
+  fn charge_cluster_response_code(&mut self, cluster: &str, status: u32) {
+    self
+      .state
+      .charged_responses
+      .push((cluster.to_string(), status));
+  }
+
   fn set_response_flag(&mut self, flag: crate::response_flags::ResponseFlag) {
     self.state.info.set_flag(flag);
   }
@@ -1067,6 +1076,9 @@ pub fn local_reply_headers<S>(
   let mut h = HeaderMap::new();
   h.add(b":status", reply.status.to_string().as_bytes());
   route(state, &mut h);
+  for k in &reply.remove_headers {
+    h.remove(k);
+  }
   for (k, v) in &reply.headers {
     h.add(k, v);
   }
@@ -2534,6 +2546,7 @@ mod tests {
     c.encode_headers(false);
     take(&log);
     c.state_mut().request_local_reply(LocalReplyRequest {
+      remove_headers: Vec::new(),
       status: 502,
       headers: vec![],
       body: b"ignored".to_vec(),
@@ -2565,6 +2578,7 @@ mod tests {
   #[test]
   fn local_reply_headers_follow_prepare_local_reply() {
     let mut reply = LocalReplyRequest {
+      remove_headers: Vec::new(),
       status: 200,
       headers: vec![
         (b"content-length".to_vec(), b"99".to_vec()),
@@ -2583,8 +2597,38 @@ mod tests {
     assert!(!h.contains(b"content-type"));
   }
 
+  #[test]
+  fn local_reply_headers_are_removed_before_the_filters_are_added() {
+    let reply = LocalReplyRequest {
+      remove_headers: vec![
+        b":status".to_vec(),
+        b"x-route".to_vec(),
+        b"x-absent".to_vec(),
+      ],
+      status: 403,
+      headers: vec![
+        (b":status".to_vec(), b"401".to_vec()),
+        (b"x-route".to_vec(), b"filter".to_vec()),
+      ],
+      body: Vec::new(),
+      details: String::new(),
+      grpc_status: None,
+    };
+    let h = prepare(&reply, None, |h| {
+      h.add(b"x-route", b"route");
+      h.add(b"x-kept", b"1");
+    });
+    let expected: Vec<(String, String)> =
+      [(":status", "401"), ("x-kept", "1"), ("x-route", "filter")]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    assert_eq!(entries(&h), expected);
+  }
+
   fn grpc_reply(status: u32, body: &[u8]) -> LocalReplyRequest {
     LocalReplyRequest {
+      remove_headers: Vec::new(),
       status,
       headers: vec![],
       body: body.to_vec(),

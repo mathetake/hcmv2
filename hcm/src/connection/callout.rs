@@ -94,7 +94,7 @@ impl Connection {
     // `AsyncStreamImpl::sendHeaders`, then the router, which the async client's configuration lets
     // add its headers.
     headers.set_in_place(b"x-envoy-internal", b"true");
-    if let Some(local) = self.downstream.local {
+    if let Some(local) = self.downstream.local.filter(|_| !request.skip_xff) {
       headers.append_value(b"x-forwarded-for", local.ip().to_string().as_bytes(), b",");
     }
     if request.timeout_ms > 0 {

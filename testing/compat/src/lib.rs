@@ -61,6 +61,11 @@ const CERTS: &[(&str, &str)] = &[
 ///   `relative` 302 to `/target`, `see-other` 303 and `permanent` 301 to the target, `https` 302 to
 ///   the target over https, `loop` 302 to itself, `noroute` 302 to a host without a route for it,
 ///   `direct` 302 to a direct response, and otherwise 302 to the target with a query and fragment.
+/// - `/authz...`: an authorization service, depending on what the path contains: `deny` gets 403
+///   with `x-authz-reason`, `x-authz-meta`, `www-authenticate`, `x-other` and a body, `error` 503,
+///   `redirect` 302 to `/login`, `reset` a closed connection, and otherwise, after a second if
+///   `slow`, 200 with `x-authz-up`, `x-authz-append`, `x-authz-client`, `x-authz-meta`,
+///   `x-authz-body` of the request body, and `x-envoy-auth-headers-to-remove: x-strip, x-authz-in`.
 /// - `/ws...`, for a request that asks to upgrade, depending on the path: `reject` gets 403, `426`
 ///   426 with upgrade headers, `ok` 200 with a body, `close` 101 then `bye` and a close,
 ///   `bad-accept` 101 with a wrong `sec-websocket-accept`, `never` nothing for two seconds, and
@@ -280,6 +285,34 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         b"HTTP/1.1 200 OK\r\nx-backend: 1\r\ncontent-length: 2\r\n\r\nok"
       };
       if conn.write_all(response).is_err() || close {
+        return;
+      }
+      continue;
+    }
+    if let Some(authz_path) = path.strip_prefix("/authz") {
+      let has = |s: &str| authz_path.contains(s);
+      let response = if has("deny") {
+        "HTTP/1.1 403 Forbidden\r\nx-authz-reason: denied\r\nx-authz-meta: d\r\nwww-authenticate: \
+         Basic\r\nx-other: o\r\ncontent-length: 11\r\n\r\nnot allowed"
+          .to_string()
+      } else if has("error") {
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\n\r\ndown".to_string()
+      } else if has("redirect") {
+        "HTTP/1.1 302 Found\r\nlocation: /login\r\ncontent-length: 0\r\n\r\n".to_string()
+      } else if has("reset") {
+        return;
+      } else {
+        if has("slow") {
+          std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        format!(
+          "HTTP/1.1 200 OK\r\nx-authz-up: up\r\nx-authz-append: a\r\nx-authz-client: \
+           c\r\nx-authz-meta: m\r\nx-authz-body: {}\r\nx-envoy-auth-headers-to-remove: x-strip, \
+           x-authz-in\r\ncontent-length: 0\r\n\r\n",
+          String::from_utf8_lossy(&body)
+        )
+      };
+      if conn.write_all(response.as_bytes()).is_err() || close {
         return;
       }
       continue;
@@ -1882,6 +1915,54 @@ const ROUTE_CONFIG: &str = r#"route_config:
           "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
           abort: {http_status: 503, percentage: {numerator: 100}}
           max_active_faults: 0
+  - name: ext_authz
+    domains: ["ext-authz.example.com"]
+    routes:
+    - match: {prefix: "/ea/off"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ext_authz:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+          disabled: true
+    - match: {prefix: "/ea/body"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ext_authz:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+          check_settings: {with_request_body: {max_request_bytes: 100}}
+    - match: {prefix: "/ea/nobody"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ext_authz:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+          check_settings: {disable_request_body_buffering: true}
+    - match: {prefix: "/ea/other"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ext_authz:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+          check_settings:
+            http_service:
+              server_uri: {uri: "http://authz", cluster: backend, timeout: 0.5s}
+              path_override: /authz/deny
+    - match: {prefix: "/ea/fm"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ea_fm:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ea/shadow"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ea_shadow:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ea/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ext_authz:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
   - name: mutations
     domains: ["mutations.example.com"]
     typed_per_filter_config:
@@ -2655,18 +2736,20 @@ const ACCESS_LOG_FORMAT: &str = concat!(
    %DYNAMIC_METADATA(recorder:l:2)% %DYNAMIC_METADATA(recorder:l):4% %DYNAMIC_METADATA(recorder)% \
    %DYNAMIC_METADATA(envoy.lb)% rbac=%DYNAMIC_METADATA(envoy.filters.http.rbac)% \
    %DYNAMIC_METADATA(envoy.common)% fault=%DYNAMIC_METADATA(fault)% \
-   fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.fs):4% \
-   %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% %FILTER_STATE(recorder.obj)% \
-   cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% \
-   %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% \
-   q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% up=%UPSTREAM_PROTOCOL% \
-   cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% \
-   cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)% \
-   rrc=%ROUTE_RESOLUTION_COUNT% rrt=%ROUTE_RESOLUTION_TIME_US% \
-   prd=%UPSTREAM_CONNECTION_POOL_READY_DURATION% ct=%DOWNSTREAM_DETECTED_CLOSE_TYPE% \
-   %UPSTREAM_DETECTED_CLOSE_TYPE% %DOWNSTREAM_LOCAL_CLOSE_REASON% \
-   %DOWNSTREAM_TRANSPORT_FAILURE_REASON% %UPSTREAM_LOCAL_CLOSE_REASON% %ROUNDTRIP_DURATION% \
-   %BYTES_RETRANSMITTED% %PACKETS_RETRANSMITTED% ",
+   ea=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:x-authz-meta)% \
+   %FILTER_STATE(ea_shadow.shadow:PLAIN)% fs=%FILTER_STATE(recorder.fs:PLAIN)% \
+   %FILTER_STATE(recorder.fs):4% %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% \
+   %FILTER_STATE(recorder.obj)% cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% \
+   ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% \
+   %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% \
+   up=%UPSTREAM_PROTOCOL% cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% \
+   cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% \
+   cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)% rrc=%ROUTE_RESOLUTION_COUNT% \
+   rrt=%ROUTE_RESOLUTION_TIME_US% prd=%UPSTREAM_CONNECTION_POOL_READY_DURATION% \
+   ct=%DOWNSTREAM_DETECTED_CLOSE_TYPE% %UPSTREAM_DETECTED_CLOSE_TYPE% \
+   %DOWNSTREAM_LOCAL_CLOSE_REASON% %DOWNSTREAM_TRANSPORT_FAILURE_REASON% \
+   %UPSTREAM_LOCAL_CLOSE_REASON% %ROUNDTRIP_DURATION% %BYTES_RETRANSMITTED% \
+   %PACKETS_RETRANSMITTED% ",
   r#"co=%COALESCE({"operators":[{"command":"REQ","param":"x-missing"},{"command":"RESP","param":"content-type","max_length":4},"RESPONSE_CODE"]}):3%"#,
   "\n"
 );
@@ -2896,6 +2979,50 @@ http_filters:
           permissions: [{{any: true}}]
           principals:
           - direct_remote_ip: {{address_prefix: 127.0.0.0, prefix_len: 8}}
+- name: ext_authz
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+    stat_prefix: compat
+    transport_api_version: V3
+    allowed_headers: {{patterns: [{{prefix: x-authz-}}]}}
+    disallowed_headers: {{patterns: [{{exact: x-authz-secret}}]}}
+    with_request_body: {{max_request_bytes: 4, allow_partial_message: true}}
+    clear_route_cache: true
+    status_on_error: {{code: 429}}
+    max_denied_response_body_bytes: 6
+    http_service:
+      server_uri: {{uri: "http://authz", cluster: backend, timeout: 0.5s}}
+      path_prefix: /authz
+      authorization_request:
+        headers_to_add:
+        - {{key: x-authz-from, value: "%REQ(:path)%"}}
+      authorization_response:
+        allowed_upstream_headers: {{patterns: [{{exact: x-authz-up}}, {{exact: x-authz-body}}]}}
+        allowed_upstream_headers_to_append: {{patterns: [{{exact: x-authz-append}}]}}
+        allowed_client_headers: {{patterns: [{{exact: x-authz-reason}}]}}
+        allowed_client_headers_on_success: {{patterns: [{{exact: x-authz-client}}]}}
+        dynamic_metadata_from_headers: {{patterns: [{{exact: x-authz-meta}}]}}
+- name: ea_fm
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+    failure_mode_allow: true
+    failure_mode_allow_header_add: true
+    encode_raw_headers: true
+    http_service:
+      server_uri: {{uri: "http://authz", cluster: backend, timeout: 0.5s}}
+      path_override: /authz/error
+- name: ea_shadow
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+    shadow_mode: true
+    http_service:
+      server_uri: {{uri: "http://authz", cluster: backend, timeout: 0.5s}}
+      path_prefix: /authz
+      authorization_response:
+        allowed_client_headers: {{patterns: [{{exact: x-authz-reason}}]}}
 - name: fault
   disabled: true
   typed_config:
@@ -3624,6 +3751,15 @@ pub fn masked_request_id(id: &str) -> String {
 
 pub fn normalize_request(raw: &[u8]) -> String {
   let text = String::from_utf8_lossy(raw);
+  let mut lines: Vec<&str> = text.split("\r\n").collect();
+  // An authorization request has the request headers in protobuf map order.
+  if lines[0].contains(" /authz") {
+    let end = lines
+      .iter()
+      .position(|l| l.is_empty())
+      .unwrap_or(lines.len());
+    lines[1 .. end].sort_unstable();
+  }
   // A retry's timeout is what is left of the route timeout, which depends on timing.
   let retry = text.split("\r\n").any(|line| {
     line
@@ -3631,8 +3767,8 @@ pub fn normalize_request(raw: &[u8]) -> String {
       .strip_prefix("x-envoy-attempt-count:")
       .is_some_and(|v| v.trim() != "1")
   });
-  text
-    .split("\r\n")
+  lines
+    .into_iter()
     .map(|line| {
       let lower = line.to_ascii_lowercase();
       if lower.starts_with("x-request-id:") {

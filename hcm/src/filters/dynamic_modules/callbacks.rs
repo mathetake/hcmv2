@@ -325,6 +325,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_send_response(
   };
   sending(filter_envoy_ptr, |cb| {
     cb.send_local_reply(LocalReply {
+      remove_headers: Vec::new(),
       status: status_code,
       headers,
       body,
@@ -1389,6 +1390,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_http_callo
   timeout_milliseconds: u64,
 ) -> u32 {
   let callout = HttpCallout {
+    skip_xff: false,
     cluster: String::from_utf8_lossy(bytes(cluster_name)).into_owned(),
     headers: module_headers(headers, headers_size),
     body: bytes(body).to_vec(),
@@ -1427,6 +1429,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_start_http
   timeout_milliseconds: u64,
 ) -> u32 {
   let request = HttpCallout {
+    skip_xff: false,
     cluster: String::from_utf8_lossy(bytes(cluster_name)).into_owned(),
     headers: module_headers(headers, headers_size),
     body: bytes(body).to_vec(),
@@ -3309,6 +3312,7 @@ mod tests {
     assert_eq!(
       f.cb.replies,
       vec![LocalReply {
+        remove_headers: Vec::new(),
         status: 403,
         headers: vec![(b"x-reason".to_vec(), b"no".to_vec())],
         body: b"denied".to_vec(),

@@ -7,6 +7,8 @@ use crate::filter::{
   FilterScheduler,
   HeaderKind,
   HeaderMap,
+  HttpCallout,
+  HttpCalloutError,
   LocalReply,
   ResponseFlag,
   ResponseFrame,
@@ -52,6 +54,15 @@ pub struct FakeCallbacks {
   pub filter_state: FilterState,
   pub route_metadata: Option<Metadata>,
   pub ignore_path_parameters: bool,
+  /// The request body buffered so far, and whether the running body hook got it.
+  pub buffered: Option<Vec<u8>>,
+  pub received_buffered: bool,
+  pub callouts: Vec<HttpCallout>,
+  /// What `http_callout` returns instead of the next ID.
+  pub callout_error: Option<HttpCalloutError>,
+  /// The responses charged to clusters, as (cluster, status).
+  pub charged: Vec<(String, u32)>,
+  pub cleared_route_cache: usize,
 }
 
 impl FakeCallbacks {
@@ -88,8 +99,11 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn body_mut(&mut self, kind: BodyKind) -> Option<&mut Vec<u8>> {
     match kind {
-      BodyKind::ReceivedRequest | BodyKind::ReceivedResponse => self.received.as_mut(),
-      _ => None,
+      BodyKind::BufferedRequest if !self.received_buffered => self.buffered.as_mut(),
+      BodyKind::ReceivedRequest
+      | BodyKind::ReceivedResponse
+      | BodyKind::BufferedRequest
+      | BodyKind::BufferedResponse => self.received.as_mut(),
     }
   }
 
@@ -97,8 +111,8 @@ impl FilterCallbacks for FakeCallbacks {
     false
   }
 
-  fn received_buffered_body(&self, _direction: Direction) -> bool {
-    false
+  fn received_buffered_body(&self, direction: Direction) -> bool {
+    direction == Direction::Decode && self.received_buffered
   }
 
   fn send_local_reply(&mut self, reply: LocalReply) {
@@ -182,6 +196,22 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn set_response_flag(&mut self, flag: ResponseFlag) {
     self.flags.push(flag);
+  }
+
+  fn charge_cluster_response_code(&mut self, cluster: &str, status: u32) {
+    self.charged.push((cluster.to_string(), status));
+  }
+
+  fn clear_route_cache(&mut self) {
+    self.cleared_route_cache += 1;
+  }
+
+  fn http_callout(&mut self, callout: HttpCallout) -> Result<u64, HttpCalloutError> {
+    if let Some(e) = self.callout_error {
+      return Err(e);
+    }
+    self.callouts.push(callout);
+    Ok(self.callouts.len() as u64)
   }
 
   fn new_scheduler(&mut self) -> Option<FilterScheduler> {

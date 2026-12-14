@@ -7,7 +7,7 @@ use crate::stream::HeaderKind;
 use envoy_types::pb::envoy::config::common::mutation_rules::v3::header_mutation::Action;
 use envoy_types::pb::envoy::config::common::mutation_rules::v3::HeaderMutation;
 use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
-use envoy_types::pb::envoy::config::core::v3::HeaderValueOption;
+use envoy_types::pb::envoy::config::core::v3::{HeaderValue, HeaderValueOption};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppendAction {
@@ -89,6 +89,20 @@ impl HeaderMutations {
 
   pub fn is_empty(&self) -> bool {
     self.add.is_empty() && self.remove.is_empty()
+  }
+
+  /// `HeaderParser::configure` of header values, which overwrite headers or add them.
+  pub fn overwriting(values: &[HeaderValue]) -> Result<Self, String> {
+    let options: Vec<HeaderValueOption> = values
+      .iter()
+      .map(|v| {
+        crate::with(|o: &mut HeaderValueOption| {
+          o.header = Some(v.clone());
+          o.append_action = HeaderAppendAction::OverwriteIfExistsOrAdd as i32;
+        })
+      })
+      .collect();
+    Self::build(&options, &[], false)
   }
 }
 
