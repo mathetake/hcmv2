@@ -19263,7 +19263,8 @@ content-length: 10
       out
     }
 
-    fn measure_h2(name: &str, extra: usize, body: usize, response: &[u8]) {
+    /// `depth` streams are open at once: a request goes in as the oldest one is answered.
+    fn measure_h2(name: &str, extra: usize, body: usize, depth: usize, response: &[u8]) {
       use crate::multiplex::{CodecType, ConnectionManager};
       let scale = (body / 16384 + 1) as u32;
       let warmup = (2000 / scale).max(50);
@@ -19299,7 +19300,8 @@ content-length: 10
       let requests: Vec<Vec<u8>> = (0 .. warmup + n)
         .map(|i| h2_request(2 * i + 1, extra, body, response.len()))
         .collect();
-      let round = |c: &mut ConnectionManager, i: u32| {
+      let mut open = std::collections::VecDeque::new();
+      let mut round = |c: &mut ConnectionManager, i: u32| {
         let mut actions = c.on_downstream_data(&requests[i as usize], false);
         let mut id = None;
         let mut i = 0;
@@ -19313,8 +19315,12 @@ content-length: 10
         }
         let id = id.unwrap_or_else(|| panic!("no upstream connection: {actions:?}"));
         let ready = c.on_upstream_ready(id);
-        let a = c.on_upstream_data(id, response, false);
-        assert!(!a.is_empty(), "{ready:?} {actions:?}");
+        open.push_back(id);
+        if open.len() >= depth {
+          let id = open.pop_front().unwrap();
+          let a = c.on_upstream_data(id, response, false);
+          assert!(!a.is_empty(), "{ready:?} {actions:?}");
+        }
       };
       for i in 0 .. warmup {
         round(&mut c, i);
@@ -19349,13 +19355,14 @@ content-length: 10
     #[test]
     #[ignore]
     fn per_request_cost_h2() {
-      measure_h2("h2_get", 0, 0, OK);
-      measure_h2("h2_get_30_headers", 30, 0, OK);
-      measure_h2("h2_post_1k", 0, 1024, &body_response(1024));
-      measure_h2("h2_post_16k", 0, 16384, &body_response(16384));
-      measure_h2("h2_post_64k", 0, 65536, &body_response(65536));
-      measure_h2("h2_post_256k", 0, 262144, &body_response(262144));
-      measure_h2("h2_post_1m", 0, 1 << 20, &body_response(1 << 20));
+      measure_h2("h2_get", 0, 0, 1, OK);
+      measure_h2("h2_get_100_open", 0, 0, 100, OK);
+      measure_h2("h2_get_30_headers", 30, 0, 1, OK);
+      measure_h2("h2_post_1k", 0, 1024, 1, &body_response(1024));
+      measure_h2("h2_post_16k", 0, 16384, 1, &body_response(16384));
+      measure_h2("h2_post_64k", 0, 65536, 1, &body_response(65536));
+      measure_h2("h2_post_256k", 0, 262144, 1, &body_response(262144));
+      measure_h2("h2_post_1m", 0, 1 << 20, 1, &body_response(1 << 20));
     }
 
     fn body_response(n: usize) -> Vec<u8> {

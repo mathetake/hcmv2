@@ -17,7 +17,7 @@ use crate::format::UpstreamHost;
 use crate::request_headers::DownstreamConnection;
 use crate::stats::Stat;
 use crate::timers::Wake;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// The upstream ids and timer tokens of a stream start at its index shifted by this.
@@ -41,6 +41,9 @@ enum Timer {
 struct Stream {
   connection: Connection,
   id: StreamId,
+  /// What `refresh` last counted of the stream.
+  awaiting: bool,
+  active: bool,
 }
 
 pub struct Http2Connection {
@@ -48,6 +51,11 @@ pub struct Http2Connection {
   codec: Http2Server,
   /// The streams' connections by index.
   streams: BTreeMap<u64, Stream>,
+  /// The streams by the codec's id.
+  by_id: HashMap<StreamId, u64>,
+  /// How many streams wait for their upstream connection, and how many are going.
+  awaiting: usize,
+  active: usize,
   /// The sessions of the streams' HTTP/2 upstream connections that go back to the pool.
   parked: Vec<(UpstreamId, Http2Session)>,
   next_index: u64,
@@ -85,6 +93,9 @@ impl Http2Connection {
       codec: Http2Server::new(&shared.settings.http2),
       shared,
       streams: BTreeMap::new(),
+      by_id: HashMap::new(),
+      awaiting: 0,
+      active: 0,
       parked: Vec::new(),
       next_index: 1,
       actions: handed_over.actions,
@@ -341,7 +352,7 @@ impl Http2Connection {
   pub fn on_close(&mut self) -> Vec<Action> {
     self.closed = true;
     // `resetAllStreams` takes the newest stream first.
-    for (_, mut s) in std::mem::take(&mut self.streams).into_iter().rev() {
+    for (_, mut s) in self.clear_streams().into_iter().rev() {
       s.connection.on_downstream_connection_end();
       let actions = match self.abort_reason {
         Some(reason) => s.connection.on_local_close(reason),
@@ -390,11 +401,7 @@ impl Http2Connection {
   /// Handles the codec's events until it has none, or a stream waits for its upstream connection
   /// to begin, which Envoy's codec would have made before it decoded more.
   fn pump(&mut self) {
-    while !self
-      .streams
-      .values()
-      .any(|s| s.connection.is_awaiting_connect())
-    {
+    while self.awaiting == 0 {
       let Some(event) = self.codec.poll() else {
         break;
       };
@@ -462,7 +469,16 @@ impl Http2Connection {
     if self.draining {
       connection.set_connection_draining();
     }
-    self.streams.insert(index, Stream { connection, id });
+    self.by_id.insert(id, index);
+    self.streams.insert(
+      index,
+      Stream {
+        connection,
+        id,
+        awaiting: false,
+        active: false,
+      },
+    );
     self.disarm(Timer::Idle);
     self.requests += 1;
     let max = self.shared.settings.max_requests_per_connection;
@@ -495,16 +511,61 @@ impl Http2Connection {
   }
 
   fn index_of_stream(&self, id: StreamId) -> Option<u64> {
-    self
-      .streams
-      .iter()
-      .find(|(_, s)| s.id == id && !s.connection.is_closed())
-      .map(|(i, _)| *i)
+    let index = *self.by_id.get(&id)?;
+    let s = self.streams.get(&index)?;
+    (!s.connection.is_closed()).then_some(index)
+  }
+
+  /// Counts what the stream at `index` is now.
+  fn refresh(&mut self, index: u64) {
+    let Some(s) = self.streams.get_mut(&index) else {
+      return;
+    };
+    let awaiting = s.connection.is_awaiting_connect();
+    let active = s.connection.has_stream();
+    if awaiting != s.awaiting {
+      s.awaiting = awaiting;
+      if awaiting {
+        self.awaiting += 1;
+      } else {
+        self.awaiting -= 1;
+      }
+    }
+    if active != s.active {
+      s.active = active;
+      if active {
+        self.active += 1;
+      } else {
+        self.active -= 1;
+      }
+    }
+  }
+
+  fn remove_stream(&mut self, index: u64) {
+    if let Some(s) = self.streams.remove(&index) {
+      self.awaiting -= usize::from(s.awaiting);
+      self.active -= usize::from(s.active);
+      if self.by_id.get(&s.id) == Some(&index) {
+        self.by_id.remove(&s.id);
+      }
+    }
+  }
+
+  fn clear_streams(&mut self) -> BTreeMap<u64, Stream> {
+    self.by_id.clear();
+    self.awaiting = 0;
+    self.active = 0;
+    std::mem::take(&mut self.streams)
   }
 
   /// Takes what the stream at `index` did: its response goes to the codec, and a stream that
   /// closed is reset.
   fn settle(&mut self, index: u64, actions: Vec<Action>) {
+    self.settle_stream(index, actions);
+    self.refresh(index);
+  }
+
+  fn settle_stream(&mut self, index: u64, actions: Vec<Action>) {
     // The stream can end before its parked sessions go to the pool.
     if let Some(s) = self.streams.get_mut(&index) {
       self.parked.append(&mut s.connection.take_all_parked());
@@ -555,7 +616,7 @@ impl Http2Connection {
       .get(&index)
       .is_some_and(|s| s.connection.is_done())
     {
-      self.streams.remove(&index);
+      self.remove_stream(index);
     }
     match request {
       Some(ConnectionRequest::Drain) => self.start_drain(),
@@ -587,11 +648,7 @@ impl Http2Connection {
   }
 
   fn active_streams(&self) -> usize {
-    self
-      .streams
-      .values()
-      .filter(|s| s.connection.has_stream())
-      .count()
+    self.active
   }
 
   /// `startDrainSequence`: a graceful `GOAWAY`, and the connection closes once its streams are
@@ -753,7 +810,7 @@ impl Http2Connection {
     }
     self.flush();
     self.actions.push(Action::Close { delayed });
-    for (_, mut s) in std::mem::take(&mut self.streams).into_iter().rev() {
+    for (_, mut s) in self.clear_streams().into_iter().rev() {
       let actions = s.connection.on_connection_close();
       self.parked.append(&mut s.connection.take_all_parked());
       self.keep(None, actions);
