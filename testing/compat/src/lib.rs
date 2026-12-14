@@ -352,6 +352,15 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         return;
       },
       "/no-content" => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+      "/jwks" => {
+        let jwks = br#"{"keys":[{"kty":"oct","alg":"HS256","k":"Y29tcGF0LXNlY3JldA"}]}"#;
+        let mut r =
+          format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", jwks.len()).into_bytes();
+        r.extend_from_slice(jwks);
+        r
+      },
+      "/jwks/invalid" => b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_vec(),
+      "/jwks/empty" => b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_vec(),
       "/degraded" => b"HTTP/1.1 503 Service Unavailable\r\nx-envoy-degraded: 1\r\n\
                        content-length: 4\r\n\r\ndown"
         .to_vec(),
@@ -2287,6 +2296,36 @@ const ROUTE_CONFIG: &str = r#"route_config:
         csrf:
           "@type": type.googleapis.com/envoy.extensions.filters.http.csrf.v3.CsrfPolicy
           filter_enabled: {default_value: {numerator: 0}}
+    - match: {prefix: "/jwt/route/off"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        jwt:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig
+          disabled: true
+    - match: {prefix: "/jwt/route/lenient"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        jwt:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig
+          requirement_name: lenient
+    - match: {prefix: "/jwt/route/wrong"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        jwt:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig
+          requirement_name: nope
+    - match: {prefix: "/jwt/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        jwt:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/jwt-strip/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        jwt_strip:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
     - match: {prefix: "/ep/off/"}
       route: {cluster: backend}
       typed_per_filter_config:
@@ -3084,7 +3123,8 @@ const ACCESS_LOG_FORMAT: &str = concat!(
    ea=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:x-authz-meta)% \
    rl=%DYNAMIC_METADATA(envoy.filters.http.ratelimit)% %FILTER_STATE(ea_shadow.shadow:PLAIN)% \
    h2m=%DYNAMIC_METADATA(envoy.filters.http.header_to_metadata)% %DYNAMIC_METADATA(h2m)% \
-   ep=%DYNAMIC_METADATA(ep)% fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.fs):4% \
+   ep=%DYNAMIC_METADATA(ep)% jwt=%DYNAMIC_METADATA(envoy.filters.http.jwt_authn)% \
+   fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.fs):4% \
    %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% %FILTER_STATE(recorder.obj)% \
    cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% \
    %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% \
@@ -3594,6 +3634,64 @@ http_filters:
     "@type": type.googleapis.com/envoy.extensions.filters.http.csrf.v3.CsrfPolicy
     filter_enabled: {{default_value: {{numerator: 0}}}}
     shadow_enabled: {{default_value: {{numerator: 100}}}}
+- name: jwt
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+    providers:
+      p:
+        issuer: https://issuer.example.com
+        audiences: [api]
+        local_jwks: {{inline_string: '{{"keys":[{{"kty":"oct","alg":"HS256","k":"Y29tcGF0LXNlY3JldA"}}]}}'}}
+        forward_payload_header: x-jwt-payload
+        claim_to_headers:
+        - {{header_name: x-jwt-sub, claim_name: sub}}
+        - {{header_name: x-jwt-n, claim_name: "n"}}
+        - {{header_name: x-jwt-o, claim_path: [{{key: o}}]}}
+        payload_in_metadata: payload
+        normalize_payload_in_metadata: {{space_delimited_claims: [scope]}}
+        header_in_metadata: header
+        failed_status_in_metadata: failed
+        jwt_cache_config: {{}}
+      q:
+        issuer: other
+        from_headers: [{{name: x-other-jwt, value_prefix: "Token "}}]
+        from_params: [jwt]
+        forward: true
+        local_jwks: {{inline_string: '{{"keys":[{{"kty":"oct","alg":"HS256","k":"Y29tcGF0LXNlY3JldA"}}]}}'}}
+    rules:
+    - match: {{prefix: /jwt/open}}
+    - match: {{prefix: /jwt/any}}
+      requires: {{requires_any: {{requirements: [{{provider_name: p}}, {{provider_name: q}}]}}}}
+    - match: {{prefix: /jwt/all}}
+      requires: {{requires_all: {{requirements: [{{provider_name: p}}, {{provider_name: q}}]}}}}
+    - match: {{prefix: /jwt/missing}}
+      requires: {{requires_any: {{requirements: [{{provider_name: p}}, {{allow_missing: {{}}}}]}}}}
+    - match: {{prefix: /jwt/failed}}
+      requires: {{allow_missing_or_failed: {{}}}}
+    - match: {{prefix: /jwt/extract}}
+      requires: {{extract_only_without_validation: {{}}}}
+    - match: {{prefix: /jwt/aud}}
+      requires: {{provider_and_audiences: {{provider_name: p, audiences: [web]}}}}
+    - match: {{prefix: /jwt/}}
+      requires: {{provider_name: p}}
+    requirement_map:
+      strict: {{provider_name: p}}
+      lenient: {{allow_missing: {{}}}}
+    bypass_cors_preflight: true
+- name: jwt_strip
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+    stat_prefix: strip.
+    strip_failure_response: true
+    providers:
+      p:
+        issuer: https://issuer.example.com
+        local_jwks: {{inline_string: '{{"keys":[{{"kty":"oct","alg":"HS256","k":"Y29tcGF0LXNlY3JldA"}}]}}'}}
+    rules:
+    - match: {{prefix: /}}
+      requires: {{provider_name: p}}
 - name: fault
   disabled: true
   typed_config:

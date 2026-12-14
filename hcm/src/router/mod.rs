@@ -14,7 +14,7 @@ pub mod mutation;
 pub mod per_filter;
 mod retry;
 pub mod scoped;
-mod uri_template;
+pub(crate) mod uri_template;
 
 use crate::filter_state::FilterState;
 use crate::filters::rate_limit::RoutePolicies;

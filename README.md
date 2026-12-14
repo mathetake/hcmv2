@@ -80,7 +80,8 @@ authorization service (`envoy.filters.http.ext_authz`), the external processing 
 Envoy gRPC processor, for headers, trailers, and buffered, partially buffered, streamed and full-duplex bodies (`envoy.filters.http.ext_proc`), the fault injection
 filter (`envoy.filters.http.fault`), the header mutation filter (`envoy.filters.http.header_mutation`), the header to metadata filter
 (`envoy.filters.http.header_to_metadata`), the health check filter
-(`envoy.filters.http.health_check`), the local rate limit filter
+(`envoy.filters.http.health_check`), the JWT authentication filter with local JWKS
+(`envoy.filters.http.jwt_authn`), the local rate limit filter
 (`envoy.filters.http.local_ratelimit`), the rate limit filter with an Envoy gRPC rate limit service
 (`envoy.filters.http.ratelimit`) and the RBAC filter (`envoy.filters.http.rbac`) are ported.
 

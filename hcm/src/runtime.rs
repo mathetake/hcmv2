@@ -52,6 +52,22 @@ pub const FEATURES: &[(&str, bool)] = &[
     true,
   ),
   (
+    "envoy.reloadable_features.jwt_authn_add_verification_status_header",
+    true,
+  ),
+  (
+    "envoy.reloadable_features.jwt_authn_remove_query_param_in_place",
+    true,
+  ),
+  (
+    "envoy.reloadable_features.jwt_authn_sanitize_payload_headers_filter_wide",
+    true,
+  ),
+  (
+    "envoy.reloadable_features.jwt_authn_select_key_by_x5t",
+    true,
+  ),
+  (
     "envoy.reloadable_features.local_ratelimit_shadow_mode_no_short_circuit",
     true,
   ),

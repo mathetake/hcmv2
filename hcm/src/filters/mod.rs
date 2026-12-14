@@ -12,6 +12,7 @@ mod grpc;
 pub mod header_mutation;
 pub mod header_to_metadata;
 pub mod health_check;
+pub mod jwt_authn;
 pub mod local_ratelimit;
 pub mod rate_limit;
 pub mod rbac;
@@ -68,6 +69,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
     header_to_metadata::new_factory(c)
   }),
   (health_check::TYPE_URL, health_check::new_factory),
+  (jwt_authn::TYPE_URL, jwt_authn::new_factory),
   (local_ratelimit::TYPE_URL, |_, c| {
     local_ratelimit::new_factory(c)
   }),
@@ -83,6 +85,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
   (cors::ROUTE_TYPE_URL, cors::new_route_config),
   (csrf::ROUTE_TYPE_URL, csrf::new_route_config),
+  (jwt_authn::ROUTE_TYPE_URL, jwt_authn::new_route_config),
   (ext_authz::ROUTE_TYPE_URL, ext_authz::new_route_config),
   (ext_proc::ROUTE_TYPE_URL, ext_proc::new_route_config),
   (fault::ROUTE_TYPE_URL, fault::new_route_config),

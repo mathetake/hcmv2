@@ -1,0 +1,1210 @@
+//! The filter, through the filter callbacks.
+
+use super::jwks::tests::{b64, signed};
+use super::*;
+use crate::config_env::scoped;
+use crate::config_env::tests::FakeConfigEnv;
+use crate::downstream::tests::FakeConnection;
+use crate::filter_state::{LifeSpan, Object};
+use crate::filters::testing::FakeCallbacks;
+use crate::with;
+use envoy_types::pb::envoy::config::core::v3::data_source::Specifier;
+use envoy_types::pb::envoy::config::core::v3::DataSource;
+use envoy_types::pb::envoy::config::route::v3 as route;
+use envoy_types::pb::google::protobuf::value::Kind;
+use envoy_types::pb::google::protobuf::{Duration, Empty};
+use pb::jwt_claim_to_header::PathSegment;
+use pb::jwt_provider::NormalizePayload;
+use pb::jwt_requirement::RequiresType;
+use pb::{
+  ExtractOnlyWithoutValidation,
+  FilterStateRule,
+  JwtCacheConfig,
+  JwtClaimToHeader,
+  JwtHeader,
+  JwtRequirement,
+  JwtRequirementAndList,
+  JwtRequirementOrList,
+  ProviderWithAudiences,
+  RemoteJwks,
+  RequirementRule,
+};
+
+const CTX: FactoryContext = FactoryContext {
+  stat_prefix: "ingress",
+  filter_name: "jwt",
+  local_cluster: "",
+};
+
+const NOW: u64 = 1_700_000_000;
+
+fn hmac(secret: &'static [u8]) -> impl Fn(&[u8]) -> Vec<u8> {
+  move |d| {
+    ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret), d)
+      .as_ref()
+      .to_vec()
+  }
+}
+
+/// A JWT of `payload` that the provider made by `provider` verifies.
+fn token(payload: &str) -> String {
+  signed(r#"{"alg":"HS256","typ":"JWT"}"#, payload, hmac(b"secret"))
+}
+
+fn good() -> String {
+  token(r#"{"iss":"iss","sub":"me","aud":"api","exp":1700000100}"#)
+}
+
+fn inline(s: &str) -> DataSource {
+  with(|d: &mut DataSource| d.specifier = Some(Specifier::InlineString(s.to_string())))
+}
+
+fn provider(f: impl FnOnce(&mut JwtProvider)) -> JwtProvider {
+  with(|p: &mut JwtProvider| {
+    p.issuer = "iss".to_string();
+    let jwks = format!(r#"{{"keys":[{{"kty":"oct","k":"{}"}}]}}"#, b64(b"secret"));
+    p.jwks_source_specifier = Some(JwksSourceSpecifier::LocalJwks(inline(&jwks)));
+    f(p);
+  })
+}
+
+fn by_name(name: &str) -> JwtRequirement {
+  with(|r: &mut JwtRequirement| {
+    r.requires_type = Some(RequiresType::ProviderName(name.to_string()))
+  })
+}
+
+fn requires(t: RequiresType) -> JwtRequirement {
+  with(|r: &mut JwtRequirement| r.requires_type = Some(t))
+}
+
+fn any(rs: Vec<JwtRequirement>) -> JwtRequirement {
+  requires(RequiresType::RequiresAny(with(
+    |l: &mut JwtRequirementOrList| l.requirements = rs,
+  )))
+}
+
+fn all(rs: Vec<JwtRequirement>) -> JwtRequirement {
+  requires(RequiresType::RequiresAll(with(
+    |l: &mut JwtRequirementAndList| l.requirements = rs,
+  )))
+}
+
+fn route_match(f: impl FnOnce(&mut RouteMatch)) -> RouteMatch {
+  with(|m: &mut RouteMatch| {
+    m.path_specifier = Some(PathSpecifier::Prefix("/".to_string()));
+    f(m);
+  })
+}
+
+fn rule(m: RouteMatch, r: Option<JwtRequirement>) -> RequirementRule {
+  with(|rule: &mut RequirementRule| {
+    rule.r#match = Some(m);
+    rule.requirement_type = r.map(RequirementType::Requires);
+  })
+}
+
+/// A configuration with provider `p` of `provider`, required on every path.
+fn config(f: impl FnOnce(&mut JwtAuthentication)) -> Vec<u8> {
+  with(|c: &mut JwtAuthentication| {
+    c.providers.insert("p".to_string(), provider(|_| {}));
+    c.rules.push(rule(route_match(|_| {}), Some(by_name("p"))));
+    f(c);
+  })
+  .encode_to_vec()
+}
+
+struct Harness {
+  factory: Box<dyn HttpFilterFactory>,
+  env: FakeConfigEnv,
+  conn: FakeConnection,
+}
+
+impl Harness {
+  fn new(config: Vec<u8>) -> Self {
+    let mut env = FakeConfigEnv::default();
+    let factory = scoped(&mut env, || new_factory(&CTX, &config)).unwrap();
+    Self {
+      factory,
+      env,
+      conn: FakeConnection::default(),
+    }
+  }
+
+  /// The filter's answer to the request of `cb`, and the stats it counted.
+  fn run(&mut self, cb: &mut FakeCallbacks) -> (HeadersStatus, Vec<String>) {
+    let mut filter = self.factory.create();
+    cb.now_ms = cb.now_ms.max(NOW * 1000);
+    let status = crate::downstream::scoped(&mut self.conn, || filter.on_request_headers(cb, true));
+    assert_eq!(
+      status == HeadersStatus::StopIteration,
+      !cb.replies.is_empty()
+    );
+    let counted = std::mem::take(&mut self.conn.metrics)
+      .iter()
+      .map(|(id, _)| {
+        let name = &self.env.defined[id - 10].1;
+        name
+          .strip_prefix("http.ingress.jwt_authn.")
+          .unwrap()
+          .to_string()
+      })
+      .collect();
+    (status, counted)
+  }
+
+  /// The reply to a request with `headers`, if any, and the request's headers after.
+  fn request(&mut self, headers: &[(&str, &str)]) -> (Option<LocalReply>, HeaderMap) {
+    let mut cb = request(headers);
+    self.run(&mut cb);
+    (cb.replies.pop(), cb.request_headers.unwrap())
+  }
+
+  /// The status of a request with `headers`: the reply's body, or "OK".
+  fn status(&mut self, headers: &[(&str, &str)]) -> String {
+    match self.request(headers).0 {
+      Some(r) => String::from_utf8(r.body).unwrap(),
+      None => "OK".to_string(),
+    }
+  }
+}
+
+fn request(extra: &[(&str, &str)]) -> FakeCallbacks {
+  let h = vec![
+    (":method", "GET"),
+    (":path", "/p"),
+    (":authority", "h"),
+    ("x-forwarded-proto", "https"),
+  ];
+  let mut cb = FakeCallbacks::with_request(&h);
+  let headers = cb.request_headers.as_mut().unwrap();
+  for (k, v) in extra {
+    if k.starts_with(':') {
+      headers.set(k.as_bytes(), v.as_bytes());
+    } else {
+      headers.add(k.as_bytes(), v.as_bytes());
+    }
+  }
+  cb
+}
+
+fn bearer(token: &str) -> String {
+  format!("Bearer {token}")
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+  names.iter().map(|s| s.to_string()).collect()
+}
+
+fn header(reply: &LocalReply, name: &str) -> Option<String> {
+  reply
+    .headers
+    .iter()
+    .find(|(k, _)| k == name.as_bytes())
+    .map(|(_, v)| String::from_utf8(v.clone()).unwrap())
+}
+
+fn extracted(cb: &FakeCallbacks) -> Option<&Struct> {
+  cb.dynamic_metadata.filter_metadata.get(METADATA_NAMESPACE)
+}
+
+use envoy_types::pb::google::protobuf::Struct;
+
+#[test]
+fn a_verified_jwt_is_allowed_and_removed() {
+  let mut h = Harness::new(config(|_| {}));
+  let auth = bearer(&good());
+  let mut cb = request(&[("authorization", &auth)]);
+  assert_eq!(
+    h.run(&mut cb),
+    (
+      HeadersStatus::Continue,
+      names(&["jwt_cache_miss", "allowed"])
+    )
+  );
+  let headers = cb.request_headers.as_ref().unwrap();
+  assert_eq!(headers.get(b"authorization"), None);
+  assert!(extracted(&cb).is_none());
+  // Kept when forwarded.
+  let mut h = Harness::new(config(|c| {
+    c.providers
+      .insert("p".to_string(), provider(|p| p.forward = true));
+  }));
+  let (reply, headers) = h.request(&[("authorization", &auth)]);
+  assert!(reply.is_none());
+  assert_eq!(headers.get(b"authorization"), Some(auth.as_bytes()));
+}
+
+#[test]
+fn a_missing_jwt_is_denied_without_an_error() {
+  let mut h = Harness::new(config(|_| {}));
+  let mut cb = request(&[]);
+  assert_eq!(
+    h.run(&mut cb),
+    (HeadersStatus::StopIteration, names(&["denied"]))
+  );
+  let r = &cb.replies[0];
+  assert_eq!((r.status, &r.body[..]), (401, &b"Jwt is missing"[..]));
+  assert_eq!(r.details, "jwt_authn_access_denied{Jwt_is_missing}");
+  assert_eq!(
+    header(r, "www-authenticate").as_deref(),
+    Some(r#"Bearer realm="https://h/p""#)
+  );
+  assert_eq!(r.remove_headers, vec![b"www-authenticate".to_vec()]);
+}
+
+#[test]
+fn a_bad_jwt_is_denied_with_an_error() {
+  let mut h = Harness::new(config(|_| {}));
+  let wrong = signed(r#"{"alg":"HS256"}"#, r#"{"iss":"iss"}"#, hmac(b"other"));
+  let long_path = format!("/{}", "a".repeat(300));
+  let mut cb = request(&[
+    ("authorization", &bearer(&wrong)),
+    ("x-envoy-original-path", &long_path),
+  ]);
+  h.run(&mut cb);
+  let r = &cb.replies[0];
+  assert_eq!(
+    (r.status, &r.body[..]),
+    (401, &b"Jwt verification fails"[..])
+  );
+  assert_eq!(r.details, "jwt_authn_access_denied{Jwt_verification_fails}");
+  assert_eq!(
+    header(r, "www-authenticate"),
+    Some(format!(
+      r#"Bearer realm="https://h{}", error="invalid_token""#,
+      &long_path[.. 256]
+    ))
+  );
+  let cases = [
+    (
+      "not a jwt",
+      "Jwt is not in the form of Header.Payload.Signature with two dots and 3 sections",
+    ),
+    ("YQ.e30.c", "Jwt header is an invalid JSON"),
+    ("a.e30.c", "Jwt header is an invalid Base64url encoded"),
+  ];
+  for (t, want) in cases {
+    assert_eq!(h.status(&[("authorization", &bearer(t))]), want, "{t}");
+  }
+  // Without a path, the realm is empty.
+  let mut h = Harness::new(config(|c| {
+    c.rules[0].r#match = Some(route_match(|m| {
+      m.path_specifier = Some(PathSpecifier::ConnectMatcher(Default::default()))
+    }));
+  }));
+  let mut cb = FakeCallbacks::with_request(&[
+    (":method", "CONNECT"),
+    (":authority", "h:443"),
+    ("authorization", "Bearer x"),
+  ]);
+  h.run(&mut cb);
+  assert_eq!(
+    header(&cb.replies[0], "www-authenticate").as_deref(),
+    Some(r#"Bearer realm="", error="invalid_token""#)
+  );
+}
+
+#[test]
+fn claims_are_checked() {
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "p".to_string(),
+      provider(|p| p.audiences = vec!["api".to_string()]),
+    );
+  }));
+  let cases = [
+    (r#"{"iss":"iss","aud":"api"}"#, "OK"),
+    (r#"{"iss":"iss","aud":["x","https://api/"]}"#, "OK"),
+    (
+      r#"{"iss":"iss","aud":"other"}"#,
+      "Audiences in Jwt are not allowed",
+    ),
+    (r#"{"iss":"iss"}"#, "Audiences in Jwt are not allowed"),
+    (
+      r#"{"iss":"other","aud":"api"}"#,
+      "Jwt issuer is not configured",
+    ),
+    (r#"{"aud":"api"}"#, "Jwt issuer is not configured"),
+    (r#"{"iss":"iss","aud":"api","exp":1699999940}"#, "OK"),
+    (
+      r#"{"iss":"iss","aud":"api","exp":1699999939}"#,
+      "Jwt is expired",
+    ),
+    (r#"{"iss":"iss","aud":"api","nbf":1700000060}"#, "OK"),
+    (
+      r#"{"iss":"iss","aud":"api","nbf":1700000061}"#,
+      "Jwt not yet valid",
+    ),
+  ];
+  for (payload, want) in cases {
+    let auth = bearer(&token(payload));
+    assert_eq!(h.status(&[("authorization", &auth)]), want, "{payload}");
+  }
+  let (reply, _) = h.request(&[("authorization", &bearer(&token(r#"{"iss":"iss"}"#)))]);
+  let r = reply.unwrap();
+  assert_eq!(r.status, 403);
+  assert_eq!(
+    header(&r, "www-authenticate").as_deref(),
+    Some(r#"Bearer realm="https://h/p", error="invalid_token""#)
+  );
+}
+
+#[test]
+fn provider_checks_apply_in_order() {
+  let subjects = with(|s: &mut StringMatcherProto| {
+    s.match_pattern = Some(MatchPattern::Prefix("spiffe://".to_string()))
+  });
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "p".to_string(),
+      provider(|p| {
+        p.subjects = Some(subjects);
+        p.max_lifetime = Some(with(|d: &mut Duration| d.seconds = 100));
+        p.allowed_algorithms = vec![Algorithm::Hs256 as i32, Algorithm::Eddsa as i32];
+        p.clock_skew_seconds = 10;
+      }),
+    );
+  }));
+  let cases = [
+    (r#"{"iss":"iss","sub":"spiffe://a","exp":1700000099}"#, "OK"),
+    (
+      r#"{"iss":"iss","sub":"spiffe://a","exp":1700000100}"#,
+      "Jwt verification fails",
+    ),
+    (
+      r#"{"iss":"iss","sub":"spiffe://a"}"#,
+      "Jwt verification fails",
+    ),
+    (
+      r#"{"iss":"iss","sub":"other","exp":1700000099}"#,
+      "Jwt verification fails",
+    ),
+    (
+      r#"{"iss":"iss","exp":1700000099}"#,
+      "Jwt verification fails",
+    ),
+    (r#"{"iss":"iss","sub":"spiffe://a","exp":1699999990}"#, "OK"),
+    (
+      r#"{"iss":"iss","sub":"spiffe://a","exp":1699999989}"#,
+      "Jwt is expired",
+    ),
+  ];
+  for (payload, want) in cases {
+    let auth = bearer(&token(payload));
+    assert_eq!(h.status(&[("authorization", &auth)]), want, "{payload}");
+  }
+  let hs384 = signed(
+    r#"{"alg":"HS384"}"#,
+    r#"{"iss":"iss","sub":"spiffe://a","exp":1700000099}"#,
+    |_| vec![1],
+  );
+  assert_eq!(
+    h.status(&[("authorization", &bearer(&hs384))]),
+    "Jwt algorithm is not allowed"
+  );
+  // A JWT must expire when required to.
+  let mut h = Harness::new(config(|c| {
+    c.providers
+      .insert("p".to_string(), provider(|p| p.require_expiration = true));
+  }));
+  let auth = bearer(&token(r#"{"iss":"iss"}"#));
+  assert_eq!(
+    h.status(&[("authorization", &auth)]),
+    "Jwt verification fails"
+  );
+  assert_eq!(h.status(&[("authorization", &bearer(&good()))]), "OK");
+}
+
+#[test]
+fn tokens_are_found_where_providers_say() {
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "p".to_string(),
+      provider(|p| {
+        p.from_headers = vec![
+          with(|j: &mut JwtHeader| {
+            j.name = "X-Jwt".to_string();
+            j.value_prefix = "Token ".to_string();
+          }),
+          with(|j: &mut JwtHeader| j.name = "x-raw".to_string()),
+        ];
+        p.from_params = vec!["jwt".to_string()];
+        p.from_cookies = vec!["session".to_string()];
+      }),
+    );
+  }));
+  let t = good();
+  let prefixed = format!("a=1, Token  \"{t}");
+  let (reply, headers) = h.request(&[("x-jwt", &prefixed)]);
+  assert!(reply.is_none());
+  assert_eq!(headers.get(b"x-jwt"), None);
+  // The token is the rest of the value.
+  let quoted = format!("Token {t}\"");
+  assert_eq!(
+    h.status(&[("x-jwt", &quoted)]),
+    "Jwt signature is an invalid Base64url encoded"
+  );
+  assert_eq!(h.status(&[("x-raw", &t)]), "OK");
+  // The prefix must be there.
+  assert_eq!(h.status(&[("x-jwt", &t)]), "Jwt is missing");
+  // Not the default locations.
+  assert_eq!(
+    h.status(&[("authorization", &bearer(&t))]),
+    "Jwt is missing"
+  );
+  let path = format!("/p?a=1&jwt={t}&b=2");
+  let (reply, headers) = h.request(&[(":path", &path)]);
+  assert!(reply.is_none());
+  assert_eq!(headers.get(b":path"), Some(&b"/p?a=1&b=2"[..]));
+  let cookie = format!("a=b; session={t}; session=x");
+  let (reply, headers) = h.request(&[("cookie", &cookie)]);
+  assert!(reply.is_none());
+  assert_eq!(headers.get(b"cookie"), Some(cookie.as_bytes()));
+  // Every token must verify, the last found first.
+  let path = format!("/p?jwt={t}");
+  assert_eq!(
+    h.status(&[(":path", &path), ("x-raw", "bad")]),
+    "Jwt is not in the form of Header.Payload.Signature with two dots and 3 sections"
+  );
+}
+
+#[test]
+fn tokens_are_in_the_bearer_header_or_the_access_token_by_default() {
+  let mut h = Harness::new(config(|_| {}));
+  let t = good();
+  let path = format!("/p?access_token={t}");
+  let (reply, headers) = h.request(&[(":path", &path)]);
+  assert!(reply.is_none());
+  assert_eq!(headers.get(b":path"), Some(&b"/p"[..]));
+  assert_eq!(h.status(&[("authorization", &t)]), "Jwt is missing");
+  assert_eq!(
+    h.status(&[("authorization", &format!("Bearer  {t}"))]),
+    "OK"
+  );
+}
+
+#[test]
+fn the_legacy_param_removal_reencodes_the_query() {
+  let legacy = [(
+    "envoy.reloadable_features.jwt_authn_remove_query_param_in_place",
+    crate::runtime::tests::Value::Bool(false),
+  )];
+  let mut h = Harness::new(config(|_| {}));
+  let path = format!("/p?b=%7E&access_token={}&a=1", good());
+  crate::runtime::tests::with_values(&legacy, || {
+    let (reply, headers) = h.request(&[(":path", &path)]);
+    assert!(reply.is_none());
+    assert_eq!(headers.get(b":path"), Some(&b"/p?a=1&b=~"[..]));
+  });
+}
+
+#[test]
+fn verified_claims_are_forwarded() {
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "p".to_string(),
+      provider(|p| {
+        p.forward_payload_header = "X-Payload".to_string();
+        p.claim_to_headers = vec![
+          with(|c: &mut JwtClaimToHeader| {
+            c.header_name = "x-sub".to_string();
+            c.claim_name = "sub".to_string();
+          }),
+          with(|c: &mut JwtClaimToHeader| {
+            c.header_name = "x-nested".to_string();
+            c.claim_name = "o.k".to_string();
+          }),
+          with(|c: &mut JwtClaimToHeader| {
+            c.header_name = "x-dotted".to_string();
+            c.claim_path = ["a.b", "c"]
+              .iter()
+              .map(|k| with(|s: &mut PathSegment| s.key = k.to_string()))
+              .collect();
+          }),
+          with(|c: &mut JwtClaimToHeader| {
+            c.header_name = "x-empty".to_string();
+            c.claim_name = "e".to_string();
+          }),
+          with(|c: &mut JwtClaimToHeader| {
+            c.header_name = "x-missing".to_string();
+            c.claim_name = "missing".to_string();
+          }),
+        ];
+      }),
+    );
+  }));
+  let payload = r#"{"iss":"iss","sub":"me","o":{"k":2},"a.b":{"c":true},"e":""}"#;
+  let t = token(payload);
+  let (reply, headers) = h.request(&[
+    ("authorization", &bearer(&t)),
+    ("x-sub", "spoofed"),
+    ("x-missing", "spoofed"),
+    ("x-payload", "spoofed"),
+  ]);
+  assert!(reply.is_none());
+  assert_eq!(
+    headers.get_all(b"x-payload"),
+    vec![b64(payload.as_bytes()).as_bytes()]
+  );
+  assert_eq!(headers.get_all(b"x-sub"), vec![&b"me"[..]]);
+  assert_eq!(headers.get(b"x-nested"), Some(&b"2"[..]));
+  assert_eq!(headers.get(b"x-dotted"), Some(&b"true"[..]));
+  assert_eq!(headers.get(b"x-empty"), None);
+  assert_eq!(headers.get(b"x-missing"), None);
+  // Spoofed headers are removed even when no JWT is required.
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "p".to_string(),
+      provider(|p| {
+        p.forward_payload_header = "x-payload".to_string();
+        p.pad_forward_payload_header = true;
+      }),
+    );
+    c.rules.insert(
+      0,
+      rule(
+        route_match(|m| m.path_specifier = Some(PathSpecifier::Prefix("/open".to_string()))),
+        None,
+      ),
+    );
+  }));
+  let (reply, headers) = h.request(&[(":path", "/open"), ("x-payload", "spoofed")]);
+  assert!(reply.is_none());
+  assert_eq!(headers.get(b"x-payload"), None);
+  let payload = r#"{"iss":"iss"}"#;
+  let (_, headers) = h.request(&[("authorization", &bearer(&token(payload)))]);
+  assert_eq!(
+    headers.get(b"x-payload"),
+    Some(format!("{}==", b64(payload.as_bytes())).as_bytes())
+  );
+}
+
+#[test]
+fn verified_jwts_go_to_metadata() {
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "p".to_string(),
+      provider(|p| {
+        p.payload_in_metadata = "payload".to_string();
+        p.header_in_metadata = "header".to_string();
+        p.failed_status_in_metadata = "failed".to_string();
+        p.normalize_payload_in_metadata = Some(with(|n: &mut NormalizePayload| {
+          n.space_delimited_claims = vec!["scope".to_string()]
+        }));
+        p.clear_route_cache = true;
+      }),
+    );
+  }));
+  let t = token(r#"{"iss":"iss","scope":"a b"}"#);
+  let mut cb = request(&[("authorization", &bearer(&t))]);
+  h.run(&mut cb);
+  assert!(cb.replies.is_empty());
+  let m = extracted(&cb).unwrap();
+  let Some(Kind::StructValue(payload)) = &m.fields["payload"].kind else {
+    panic!("{m:?}");
+  };
+  assert!(matches!(&payload.fields["scope"].kind, Some(Kind::ListValue(l)) if l.values.len() == 2));
+  let Some(Kind::StructValue(header)) = &m.fields["header"].kind else {
+    panic!("{m:?}");
+  };
+  assert_eq!(
+    header.fields["typ"].kind,
+    Some(Kind::StringValue("JWT".to_string()))
+  );
+  assert!(!m.fields.contains_key("failed"));
+  assert_eq!(cb.cleared_route_cache, 1);
+  // A failure's status.
+  let mut cb = request(&[("authorization", "Bearer bad")]);
+  h.run(&mut cb);
+  let m = extracted(&cb).unwrap();
+  let Some(Kind::StructValue(failed)) = &m.fields["failed"].kind else {
+    panic!("{m:?}");
+  };
+  assert_eq!(failed.fields["code"].kind, Some(Kind::NumberValue(4.0)));
+  assert_eq!(cb.cleared_route_cache, 0);
+  // Without a token, the status goes to the only provider's metadata.
+  let mut cb = request(&[]);
+  h.run(&mut cb);
+  let m = extracted(&cb).unwrap();
+  let Some(Kind::StructValue(failed)) = &m.fields["failed"].kind else {
+    panic!("{m:?}");
+  };
+  assert_eq!(failed.fields["code"].kind, Some(Kind::NumberValue(1.0)));
+  assert_eq!(
+    failed.fields["message"].kind,
+    Some(Kind::StringValue("Jwt is missing".to_string()))
+  );
+}
+
+#[test]
+fn requirements_combine() {
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "other".to_string(),
+      provider(|p| {
+        p.issuer = "other".to_string();
+        p.from_headers = vec![with(|j: &mut JwtHeader| j.name = "x-other".to_string())];
+        p.payload_in_metadata = "other".to_string();
+      }),
+    );
+    c.rules = vec![
+      rule(
+        route_match(|m| m.path_specifier = Some(PathSpecifier::Path("/any-failed".to_string()))),
+        Some(any(vec![
+          by_name("p"),
+          requires(RequiresType::AllowMissingOrFailed(Empty::default())),
+        ])),
+      ),
+      rule(
+        route_match(|m| m.path_specifier = Some(PathSpecifier::Path("/any".to_string()))),
+        Some(any(vec![by_name("p"), by_name("other")])),
+      ),
+      rule(
+        route_match(|m| m.path_specifier = Some(PathSpecifier::Path("/all".to_string()))),
+        Some(all(vec![by_name("p"), by_name("other")])),
+      ),
+      rule(
+        route_match(|m| m.path_specifier = Some(PathSpecifier::Path("/missing".to_string()))),
+        Some(any(vec![
+          by_name("p"),
+          requires(RequiresType::AllowMissing(Empty::default())),
+        ])),
+      ),
+      rule(
+        route_match(|m| m.path_specifier = Some(PathSpecifier::Path("/failed".to_string()))),
+        Some(requires(RequiresType::AllowMissingOrFailed(
+          Empty::default(),
+        ))),
+      ),
+      rule(
+        route_match(|m| m.path_specifier = Some(PathSpecifier::Path("/audiences".to_string()))),
+        Some(requires(RequiresType::ProviderAndAudiences(with(
+          |p: &mut ProviderWithAudiences| {
+            p.provider_name = "p".to_string();
+            p.audiences = vec!["other".to_string()];
+          },
+        )))),
+      ),
+    ];
+  }));
+  let p = bearer(&good());
+  let other = token(r#"{"iss":"other"}"#);
+  let bad = "Bearer bad";
+  let bad_form = "Jwt is not in the form of Header.Payload.Signature with two dots and 3 sections";
+  type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
+  let cases: Vec<Case> = vec![
+    ("/any", vec![("authorization", &p)], "OK"),
+    ("/any", vec![("x-other", &other)], "OK"),
+    ("/any", vec![], "Jwt is missing"),
+    ("/any", vec![("authorization", bad)], bad_form),
+    (
+      "/any",
+      vec![("authorization", bad), ("x-other", &other)],
+      "OK",
+    ),
+    (
+      "/all",
+      vec![("authorization", &p), ("x-other", &other)],
+      "OK",
+    ),
+    ("/all", vec![("authorization", &p)], "Jwt is missing"),
+    ("/all", vec![("x-other", &other)], "Jwt is missing"),
+    ("/missing", vec![], "OK"),
+    ("/missing", vec![("authorization", &p)], "OK"),
+    ("/missing", vec![("authorization", bad)], bad_form),
+    ("/failed", vec![("authorization", bad)], "OK"),
+    ("/failed", vec![], "OK"),
+    ("/any-failed", vec![("authorization", bad)], "OK"),
+    ("/any-failed", vec![], "OK"),
+    ("/any-failed", vec![("authorization", &p)], "OK"),
+    (
+      "/audiences",
+      vec![("authorization", &p)],
+      "Audiences in Jwt are not allowed",
+    ),
+  ];
+  for (path, extra, want) in cases {
+    let mut headers = vec![(":path", path)];
+    headers.extend(extra.iter().copied());
+    assert_eq!(h.status(&headers), want, "{path} {extra:?}");
+  }
+  // Allowing a missing JWT does not verify the JWTs of other providers.
+  let mut cb = request(&[(":path", "/missing"), ("x-other", &other)]);
+  assert_eq!(h.run(&mut cb).0, HeadersStatus::Continue);
+  assert!(extracted(&cb).is_none());
+  let mut cb = request(&[(":path", "/failed"), ("x-other", &other)]);
+  assert_eq!(h.run(&mut cb).0, HeadersStatus::Continue);
+  assert!(extracted(&cb).unwrap().fields.contains_key("other"));
+}
+
+#[test]
+fn unverified_jwts_can_be_extracted() {
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "p".to_string(),
+      provider(|p| p.payload_in_metadata = "payload".to_string()),
+    );
+    c.rules = vec![rule(
+      route_match(|_| {}),
+      Some(requires(RequiresType::ExtractOnlyWithoutValidation(
+        ExtractOnlyWithoutValidation::default(),
+      ))),
+    )];
+  }));
+  let wrong = signed(r#"{"alg":"HS256"}"#, r#"{"iss":"iss"}"#, hmac(b"other"));
+  let mut cb = request(&[("authorization", &bearer(&wrong))]);
+  assert_eq!(
+    h.run(&mut cb),
+    (HeadersStatus::Continue, names(&["allowed"]))
+  );
+  let headers = cb.request_headers.as_ref().unwrap();
+  assert_eq!(
+    headers.get(b"x-jwt-signature-verified"),
+    Some(&b"false"[..])
+  );
+  let (reply, headers) = h.request(&[]);
+  assert!(reply.is_none());
+  assert_eq!(headers.get(b"x-jwt-signature-verified"), None);
+  let (_, headers) = h.request(&[("authorization", &bearer(&good()))]);
+  assert_eq!(headers.get(b"x-jwt-signature-verified"), None);
+  // A JWT that fails does not stop the others from being extracted.
+  let path = format!("/p?access_token={wrong}");
+  let mut cb = request(&[(":path", &path), ("authorization", &bearer(&good()))]);
+  h.run(&mut cb);
+  assert!(extracted(&cb).unwrap().fields.contains_key("payload"));
+  let headers = cb.request_headers.as_ref().unwrap();
+  assert_eq!(headers.get(b"x-jwt-signature-verified"), None);
+}
+
+#[test]
+fn rules_match_requests() {
+  let mut h = Harness::new(config(|c| {
+    c.rules = vec![
+      rule(
+        route_match(|m| {
+          m.path_specifier = Some(PathSpecifier::Prefix("/Open".to_string()));
+          m.case_sensitive = Some(with(
+            |b: &mut envoy_types::pb::google::protobuf::BoolValue| b.value = false,
+          ));
+        }),
+        None,
+      ),
+      rule(
+        route_match(|m| {
+          m.path_specifier = Some(PathSpecifier::PathSeparatedPrefix("/sep".to_string()))
+        }),
+        None,
+      ),
+      rule(
+        route_match(|m| {
+          m.headers = vec![with(|h: &mut route::HeaderMatcher| {
+            h.name = "x-open".to_string();
+            h.header_match_specifier = Some(
+              route::header_matcher::HeaderMatchSpecifier::PresentMatch(true),
+            );
+          })];
+        }),
+        None,
+      ),
+      rule(
+        route_match(|m| {
+          m.query_parameters = vec![with(|q: &mut route::QueryParameterMatcher| {
+            q.name = "open".to_string();
+            q.query_parameter_match_specifier = Some(
+              route::query_parameter_matcher::QueryParameterMatchSpecifier::PresentMatch(true),
+            );
+          })];
+        }),
+        None,
+      ),
+      rule(
+        route_match(|m| m.path_specifier = Some(PathSpecifier::ConnectMatcher(Default::default()))),
+        None,
+      ),
+      rule(
+        route_match(|m| {
+          m.path_specifier = Some(PathSpecifier::PathMatchPolicy(
+            crate::router::uri_template::tests::matcher_config("/t/{id}"),
+          ))
+        }),
+        None,
+      ),
+      rule(route_match(|_| {}), Some(by_name("p"))),
+    ];
+  }));
+  let missing = "Jwt is missing";
+  let cases = [
+    (vec![(":path", "/open/x")], "OK"),
+    (vec![(":path", "/OPEN?x")], "OK"),
+    (vec![(":path", "/sep")], "OK"),
+    (vec![(":path", "/sep/x")], "OK"),
+    (vec![(":path", "/sep?x")], "OK"),
+    (vec![(":path", "/sepx")], missing),
+    (vec![("x-open", "")], "OK"),
+    (vec![(":path", "/p?open")], "OK"),
+    (vec![(":path", "/p?x&open=1")], "OK"),
+    (vec![(":method", "CONNECT")], "OK"),
+    (vec![(":path", "/t/1?x#y")], "OK"),
+    (vec![(":path", "/t/1/2")], missing),
+    (vec![], missing),
+  ];
+  for (headers, want) in cases {
+    let mut cb = request(&[]);
+    for (k, v) in &headers {
+      cb.request_headers
+        .as_mut()
+        .unwrap()
+        .set(k.as_bytes(), v.as_bytes());
+    }
+    let (status, _) = h.run(&mut cb);
+    let got = if status == HeadersStatus::Continue {
+      "OK"
+    } else {
+      missing
+    };
+    assert_eq!(got, want, "{headers:?}");
+  }
+}
+
+#[test]
+fn rules_without_a_match_fall_back_to_filter_state() {
+  let mut h = Harness::new(config(|c| {
+    c.rules = vec![rule(
+      route_match(|m| m.path_specifier = Some(PathSpecifier::Path("/rule".to_string()))),
+      Some(by_name("p")),
+    )];
+    c.filter_state_rules = Some(with(|f: &mut FilterStateRule| {
+      f.name = "jwt_selector".to_string();
+      f.requires.insert("strict".to_string(), by_name("p"));
+    }));
+  }));
+  let missing = "Jwt is missing";
+  assert_eq!(h.status(&[(":path", "/rule")]), missing);
+  assert_eq!(h.status(&[]), "OK");
+  for (value, want) in [("strict", missing), ("other", "OK")] {
+    let mut cb = request(&[]);
+    cb.filter_state.set(
+      "jwt_selector",
+      Object::Bytes(value.as_bytes().to_vec()),
+      LifeSpan::FilterChain,
+    );
+    let (status, _) = h.run(&mut cb);
+    assert_eq!(status == HeadersStatus::Continue, want == "OK", "{value}");
+  }
+}
+
+#[test]
+fn routes_can_disable_or_pick_requirements() {
+  let mut h = Harness::new(config(|c| {
+    c.requirement_map.insert("strict".to_string(), by_name("p"));
+    c.requirement_map.insert(
+      "lenient".to_string(),
+      requires(RequiresType::AllowMissing(Empty::default())),
+    );
+  }));
+  let route = |c: PerRouteConfig| new_route_config(&c.encode_to_vec()).unwrap();
+  let per_route = |s: RequirementSpecifier| {
+    route(with(|c: &mut PerRouteConfig| {
+      c.requirement_specifier = Some(s)
+    }))
+  };
+  let mut cb = request(&[]);
+  cb.route = Some(per_route(RequirementSpecifier::Disabled(true)));
+  assert_eq!(
+    h.run(&mut cb),
+    (HeadersStatus::Continue, names(&["allowed"]))
+  );
+  let mut cb = request(&[]);
+  cb.route = Some(per_route(RequirementSpecifier::RequirementName(
+    "lenient".to_string(),
+  )));
+  assert_eq!(h.run(&mut cb).0, HeadersStatus::Continue);
+  // Allowing a missing JWT does not allow a bad one.
+  let mut cb = request(&[("authorization", "Bearer bad")]);
+  cb.route = Some(per_route(RequirementSpecifier::RequirementName(
+    "lenient".to_string(),
+  )));
+  assert_eq!(h.run(&mut cb).0, HeadersStatus::StopIteration);
+  let mut cb = request(&[]);
+  cb.route = Some(per_route(RequirementSpecifier::RequirementName(
+    "strict".to_string(),
+  )));
+  assert_eq!(h.run(&mut cb).0, HeadersStatus::StopIteration);
+  let mut cb = request(&[]);
+  cb.route = Some(per_route(RequirementSpecifier::RequirementName(
+    "nope".to_string(),
+  )));
+  assert_eq!(
+    h.run(&mut cb),
+    (HeadersStatus::StopIteration, names(&["denied"]))
+  );
+  let r = &cb.replies[0];
+  let message = "Wrong requirement_name: nope. It should be one of [lenient,strict]";
+  assert_eq!(
+    (r.status, String::from_utf8(r.body.clone()).unwrap()),
+    (403, format!("Failed JWT authentication: {message}"))
+  );
+  assert_eq!(
+    r.details,
+    "jwt_authn_access_denied{Wrong_requirement_name:_nope._It_should_be_one_of_[lenient,strict]}"
+  );
+  assert!(r.headers.is_empty());
+  for bad in [
+    RequirementSpecifier::Disabled(false),
+    RequirementSpecifier::RequirementName(String::new()),
+  ] {
+    assert!(new_route_config(
+      &with(|c: &mut PerRouteConfig| c.requirement_specifier = Some(bad)).encode_to_vec()
+    )
+    .is_err());
+  }
+  assert!(new_route_config(&PerRouteConfig::default().encode_to_vec()).is_err());
+}
+
+#[test]
+fn cors_preflights_can_bypass() {
+  let mut h = Harness::new(config(|c| c.bypass_cors_preflight = true));
+  let preflight = [
+    (":method", "OPTIONS"),
+    ("origin", "http://o"),
+    ("access-control-request-method", "GET"),
+  ];
+  let mut cb = request(&preflight);
+  assert_eq!(
+    h.run(&mut cb),
+    (
+      HeadersStatus::Continue,
+      names(&["cors_preflight_bypassed", "allowed"])
+    )
+  );
+  for i in 0 .. 3 {
+    let mut partial = preflight.to_vec();
+    partial[i].1 = "";
+    assert_eq!(h.status(&partial), "Jwt is missing", "{partial:?}");
+  }
+  let mut h = Harness::new(config(|_| {}));
+  assert_eq!(h.status(&preflight), "Jwt is missing");
+}
+
+#[test]
+fn failure_responses_can_be_stripped() {
+  let mut h = Harness::new(config(|c| {
+    c.strip_failure_response = true;
+    c.requirement_map.insert("strict".to_string(), by_name("p"));
+  }));
+  let (reply, _) = h.request(&[("authorization", "Bearer bad")]);
+  let r = reply.unwrap();
+  assert_eq!(
+    (r.status, r.body.is_empty(), r.headers.is_empty()),
+    (401, true, true)
+  );
+  assert!(r
+    .details
+    .starts_with("jwt_authn_access_denied{Jwt_is_not_in_the_form"));
+  let mut cb = request(&[]);
+  cb.route = Some(
+    new_route_config(
+      &with(|c: &mut PerRouteConfig| {
+        c.requirement_specifier = Some(RequirementSpecifier::RequirementName("x".to_string()))
+      })
+      .encode_to_vec(),
+    )
+    .unwrap(),
+  );
+  h.run(&mut cb);
+  assert!(cb.replies[0].body.is_empty());
+}
+
+#[test]
+fn verified_jwts_are_cached() {
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "p".to_string(),
+      provider(|p| p.jwt_cache_config = Some(JwtCacheConfig::default())),
+    );
+    c.rules.push(rule(
+      route_match(|_| {}),
+      Some(any(vec![by_name("p"), by_name("p")])),
+    ));
+  }));
+  let auth = bearer(&good());
+  let mut cb = request(&[("authorization", &auth)]);
+  assert_eq!(h.run(&mut cb).1, names(&["jwt_cache_miss", "allowed"]));
+  let mut cb = request(&[("authorization", &auth)]);
+  assert_eq!(h.run(&mut cb).1, names(&["jwt_cache_hit", "allowed"]));
+  // Not once it expires.
+  let mut cb = request(&[("authorization", &auth)]);
+  cb.now_ms = (1_700_000_100 + 61) * 1000;
+  assert_eq!(h.run(&mut cb).1, names(&["jwt_cache_miss", "denied"]));
+  // Misses count without a cache.
+  let mut h = Harness::new(config(|_| {}));
+  let mut cb = request(&[("authorization", &auth)]);
+  assert_eq!(h.run(&mut cb).1, names(&["jwt_cache_miss", "allowed"]));
+  // But not for requirements that are not of one provider.
+  let mut h = Harness::new(config(|c| {
+    c.rules = vec![rule(
+      route_match(|_| {}),
+      Some(requires(RequiresType::AllowMissingOrFailed(
+        Empty::default(),
+      ))),
+    )];
+  }));
+  let mut cb = request(&[("authorization", &auth)]);
+  assert_eq!(h.run(&mut cb).1, names(&["allowed"]));
+  // Nor do they fill the cache.
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "p".to_string(),
+      provider(|p| p.jwt_cache_config = Some(JwtCacheConfig::default())),
+    );
+    c.rules.insert(
+      0,
+      rule(
+        route_match(|m| m.path_specifier = Some(PathSpecifier::Path("/lenient".to_string()))),
+        Some(requires(RequiresType::AllowMissingOrFailed(
+          Empty::default(),
+        ))),
+      ),
+    );
+  }));
+  let mut cb = request(&[(":path", "/lenient"), ("authorization", &auth)]);
+  assert_eq!(h.run(&mut cb).1, names(&["allowed"]));
+  let mut cb = request(&[("authorization", &auth)]);
+  assert_eq!(h.run(&mut cb).1, names(&["jwt_cache_miss", "allowed"]));
+}
+
+#[test]
+fn routes_are_cleared_once_claims_change_the_request() {
+  let claims = vec![with(|c: &mut JwtClaimToHeader| {
+    c.header_name = "x-sub".to_string();
+    c.claim_name = "sub".to_string();
+  })];
+  let cleared = |f: &dyn Fn(&mut JwtProvider), payload: &str| {
+    let mut h = Harness::new(config(|c| {
+      c.providers.insert(
+        "p".to_string(),
+        provider(|p| {
+          p.clear_route_cache = true;
+          f(p);
+        }),
+      );
+    }));
+    let mut cb = request(&[("authorization", &bearer(&token(payload)))]);
+    assert_eq!(h.run(&mut cb).0, HeadersStatus::Continue);
+    cb.cleared_route_cache
+  };
+  let with_sub = r#"{"iss":"iss","sub":"me"}"#;
+  let without_sub = r#"{"iss":"iss"}"#;
+  assert_eq!(
+    cleared(&|p| p.claim_to_headers = claims.clone(), with_sub),
+    1
+  );
+  assert_eq!(
+    cleared(&|p| p.claim_to_headers = claims.clone(), without_sub),
+    0
+  );
+  assert_eq!(cleared(&|_| {}, with_sub), 0);
+  assert_eq!(
+    cleared(&|p| p.payload_in_metadata = "m".to_string(), without_sub),
+    1
+  );
+  assert_eq!(
+    cleared(
+      &|p| {
+        p.payload_in_metadata = "m".to_string();
+        p.clear_route_cache = false;
+      },
+      without_sub
+    ),
+    0
+  );
+}
+
+#[test]
+fn the_empty_issuer_provider_takes_other_issuers() {
+  let mut h = Harness::new(config(|c| {
+    c.providers
+      .insert("any".to_string(), provider(|p| p.issuer = String::new()));
+    c.rules = vec![rule(
+      route_match(|_| {}),
+      Some(requires(RequiresType::AllowMissingOrFailed(
+        Empty::default(),
+      ))),
+    )];
+    c.providers.get_mut("any").unwrap().payload_in_metadata = "any".to_string();
+    c.providers.get_mut("p").unwrap().payload_in_metadata = "p".to_string();
+  }));
+  for (iss, want) in [("iss", "p"), ("other", "any")] {
+    let t = token(&format!(r#"{{"iss":"{iss}"}}"#));
+    let mut cb = request(&[("authorization", &bearer(&t))]);
+    h.run(&mut cb);
+    let m = extracted(&cb).unwrap();
+    assert_eq!(m.fields.keys().collect::<Vec<_>>(), vec![want], "{iss}");
+  }
+}
+
+#[test]
+fn configs_are_checked() {
+  let err = |f: &dyn Fn(&mut JwtAuthentication)| {
+    let config = config(f);
+    let mut env = FakeConfigEnv::default();
+    scoped(&mut env, || new_factory(&CTX, &config).err()).unwrap()
+  };
+  assert_eq!(
+    err(&|c| {
+      c.providers.get_mut("p").unwrap().jwks_source_specifier =
+        Some(JwksSourceSpecifier::LocalJwks(inline("{")));
+    }),
+    "Provider 'p' in jwt_authn config has invalid local jwks: Jwks is an invalid JSON"
+  );
+  assert_eq!(
+    err(&|c| c.rules[0] = rule(route_match(|_| {}), Some(by_name("x")))),
+    "Required provider ['x'] is not configured."
+  );
+  assert_eq!(
+    err(&|c| {
+      c.requirement_map.insert("a".to_string(), by_name("p"));
+      c.rules[0].requirement_type = Some(RequirementType::RequirementName("b".to_string()));
+    }),
+    "Wrong requirement_name: b. It should be one of [a]"
+  );
+  assert!(err(&|c| {
+    c.providers.get_mut("p").unwrap().claim_to_headers = vec![with(|h: &mut JwtClaimToHeader| {
+      h.header_name = "x".to_string();
+    })];
+  })
+  .contains("exactly one of claim_name and claim_path"));
+  assert!(err(&|c| {
+    c.providers.get_mut("p").unwrap().jwks_source_specifier =
+      Some(JwksSourceSpecifier::RemoteJwks(RemoteJwks::default()));
+  })
+  .contains("remote_jwks"));
+  assert!(
+    err(&|c| c.providers.get_mut("p").unwrap().jwks_source_specifier = None).contains("jwks")
+  );
+  assert!(err(&|c| c.rules[0] = rule(RouteMatch::default(), None)).contains("path_specifier"));
+  assert!(err(&|c| c.rules[0] = rule(
+    route_match(|m| m.path_specifier = Some(PathSpecifier::PathSeparatedPrefix("/a/".to_string()))),
+    None
+  ))
+  .contains("path_separated_prefix"));
+  assert!(err(&|c| c.rules[0] = rule(
+    route_match(|m| m.path_specifier = Some(PathSpecifier::PathSeparatedPrefix("a".to_string()))),
+    None
+  ))
+  .contains("path_separated_prefix"));
+  assert!(
+    err(&|c| c.rules[0] = rule(route_match(|_| {}), Some(any(vec![by_name("p")]))))
+      .contains("requires_any")
+  );
+  // An empty local JWKS verifies nothing.
+  let mut h = Harness::new(config(|c| {
+    c.providers.get_mut("p").unwrap().jwks_source_specifier =
+      Some(JwksSourceSpecifier::LocalJwks(inline("")));
+  }));
+  assert_eq!(
+    h.status(&[("authorization", &bearer(&good()))]),
+    "Jwks doesn't have any valid public key"
+  );
+}

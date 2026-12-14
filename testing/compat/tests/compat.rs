@@ -2716,6 +2716,128 @@ fn csrf_cases() -> Vec<Case> {
   ]
 }
 
+/// JWTs signed with the HS256 key of the compat JWKS, which expire in 2100 or never.
+const JWT_GOOD: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXIxIiwiYXVkIjoiYXBpIiwiZXhwIjo0MTAyNDQ0ODAwLCJzY29wZSI6InJlYWQgd3JpdGUiLCJuIjozLCJvIjp7ImsiOnRydWV9fQ.a5GDqLwtd4rfdiXGgoYtGu0-jq4OAMcmxUwilDysmlE";
+const JWT_EXPIRED: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXIxIiwiYXVkIjoiYXBpIiwiZXhwIjoxMDAwMDAwMDAwfQ.CVM9cvp5drQmYyTIfJgmlqFcaZqHfGg4jNEZnO8gEGI";
+const JWT_EARLY: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXIxIiwiYXVkIjoiYXBpIiwibmJmIjo0MTAyNDQ0ODAwfQ.BktRW6iPt3qyKcz88idyerUIOEb4uQiBUvY6cckiwFM";
+const JWT_WRONG_AUD: &str =
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
+   eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXIxIiwiYXVkIjoid2ViIn0.\
+   3VmSwGoPvM_p2FMO-9py5BQUvNGO6t0joZem5ewK55g";
+const JWT_WRONG_KEY: &str =
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
+   eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXIxIiwiYXVkIjoiYXBpIn0.\
+   Ww8WXw0dBepyitPfvAc5kK6tBow4Ln9hsocWdNNo55M";
+const JWT_NO_ISS: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
+                          eyJzdWIiOiJ1c2VyMSIsImF1ZCI6ImFwaSJ9.\
+                          Njyf1KCRPsy1V__UgyyyQslT2L8fY6GGC8cNxaO0h2c";
+const JWT_OTHER: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
+                         eyJpc3MiOiJvdGhlciIsInN1YiI6InN2YyJ9.\
+                         vq_59NrAfdgiaAfvYj2eabtHc6nmfoKOJ3e5sunEXaY";
+
+fn jwt_authn_cases() -> Vec<Case> {
+  let send = |method: &str, path: &str, extra: &str| {
+    Step::new(
+      format!(
+        "{method} {path} HTTP/1.1\r\nHost: ep.example.com\r\ncontent-length: 0\r\n{extra}\r\n"
+      )
+      .as_bytes(),
+    )
+  };
+  let get = |path: &str, extra: &str| send("GET", path, extra);
+  let bearer = |t: &str| format!("authorization: Bearer {t}\r\n");
+  let other = format!("x-other-jwt: Token {JWT_OTHER}\r\n");
+  vec![
+    (
+      "jwt_authn_verified",
+      vec![
+        get("/jwt/a", &bearer(JWT_GOOD)),
+        get("/jwt/a?x=1", &bearer(JWT_GOOD)),
+        get(&format!("/jwt/a?b=1&access_token={JWT_GOOD}&c"), ""),
+        get(
+          "/jwt/a",
+          &format!("authorization: Bearer  {JWT_GOOD}\r\nx-jwt-sub: spoofed\r\n"),
+        ),
+      ],
+    ),
+    (
+      "jwt_authn_denied",
+      vec![
+        get("/jwt/a", ""),
+        get("/jwt/a", "authorization: Basic abc\r\n"),
+        get("/jwt/a", &bearer(JWT_EXPIRED)),
+        get("/jwt/a", &bearer(JWT_EARLY)),
+        get("/jwt/a", &bearer(JWT_WRONG_AUD)),
+        get("/jwt/a", &bearer(JWT_WRONG_KEY)),
+        get("/jwt/a", &bearer(JWT_NO_ISS)),
+        get("/jwt/a", &bearer(JWT_OTHER)),
+        get("/jwt/a", &bearer("abc")),
+        get("/jwt/a", &bearer("a.b.c")),
+        get("/jwt/a", &bearer("e30.e30.c")),
+        get("/jwt/a", &format!("{}{}", bearer(JWT_GOOD), bearer("bad"))),
+      ],
+    ),
+    (
+      "jwt_authn_requirements",
+      vec![
+        get("/jwt/any", &bearer(JWT_GOOD)),
+        get("/jwt/any", &other),
+        get(&format!("/jwt/any?jwt={JWT_OTHER}"), ""),
+        get("/jwt/any", ""),
+        get("/jwt/any", &format!("{}{other}", bearer("bad"))),
+        get("/jwt/all", &format!("{}{other}", bearer(JWT_GOOD))),
+        get("/jwt/all", &bearer(JWT_GOOD)),
+        get("/jwt/missing", ""),
+        get("/jwt/missing", &bearer(JWT_EXPIRED)),
+        get("/jwt/failed", &bearer(JWT_EXPIRED)),
+        get("/jwt/failed", &bearer(JWT_GOOD)),
+        get("/jwt/aud", &bearer(JWT_WRONG_AUD)),
+        get("/jwt/aud", &bearer(JWT_GOOD)),
+      ],
+    ),
+    (
+      "jwt_authn_extract_only",
+      vec![
+        get("/jwt/extract", &bearer(JWT_WRONG_KEY)),
+        get("/jwt/extract", &bearer(JWT_GOOD)),
+        get("/jwt/extract", ""),
+      ],
+    ),
+    (
+      "jwt_authn_routes",
+      vec![
+        get(
+          "/jwt/open",
+          "x-jwt-payload: spoofed\r\nx-jwt-sub: spoofed\r\n",
+        ),
+        get("/jwt/route/off", "x-jwt-sub: spoofed\r\n"),
+        get("/jwt/route/lenient", ""),
+        get("/jwt/route/lenient", &bearer(JWT_EXPIRED)),
+        get("/jwt/route/wrong", &bearer(JWT_GOOD)),
+      ],
+    ),
+    (
+      "jwt_authn_cors_preflight",
+      vec![
+        send(
+          "OPTIONS",
+          "/jwt/a",
+          "origin: http://o.example.com\r\naccess-control-request-method: GET\r\n",
+        ),
+        send("OPTIONS", "/jwt/a", "origin: http://o.example.com\r\n"),
+      ],
+    ),
+    (
+      "jwt_authn_strip_failure_response",
+      vec![
+        get("/jwt-strip/a", ""),
+        get("/jwt-strip/a", &bearer(JWT_EXPIRED)),
+        get("/jwt-strip/a", &bearer(JWT_GOOD)),
+      ],
+    ),
+  ]
+}
+
 fn global_ratelimit_runtime_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let get = |path: &str| req(path, "Host: rls.example.com\r\n");
   vec![
@@ -3862,6 +3984,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(header_to_metadata_cases());
   cases.extend(health_check_cases());
   cases.extend(csrf_cases());
+  cases.extend(jwt_authn_cases());
   cases.extend(ext_proc_cases());
   cases.extend(rbac_cases());
   cases.extend(fault_cases());

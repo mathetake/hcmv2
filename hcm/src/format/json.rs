@@ -141,7 +141,7 @@ fn emit_object(fields: &[(Vec<u8>, Node)], ctx: &Context, omit: bool, out: &mut 
 }
 
 /// `Json::Utility::appendValueToString`: struct keys sorted, unset values null.
-pub(super) fn value_json(v: &Value, out: &mut Vec<u8>) {
+pub(crate) fn value_json(v: &Value, out: &mut Vec<u8>) {
   match &v.kind {
     Some(Kind::NumberValue(n)) => out.extend_from_slice(serialize_double(*n).as_bytes()),
     Some(Kind::StringValue(s)) => quote(s.as_bytes(), out),

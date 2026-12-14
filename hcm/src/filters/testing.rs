@@ -66,6 +66,8 @@ pub struct FakeCallbacks {
   pub cluster: Option<String>,
   /// The monotonic clock of the stream's info, in nanoseconds.
   pub now_ns: u64,
+  /// The wall clock of the stream's info, in milliseconds since the epoch.
+  pub now_ms: u64,
   pub start_ms: u64,
   pub bytes_received: u64,
   pub http2: bool,
@@ -223,6 +225,7 @@ impl FilterCallbacks for FakeCallbacks {
   fn stream_info(&self) -> Option<StreamInfo<'_>> {
     Some(StreamInfo {
       now_ns: self.now_ns,
+      now_ms: self.now_ms,
       start_ms: self.start_ms,
       bytes_received: self.bytes_received,
       http2: self.http2,
