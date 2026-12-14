@@ -2497,6 +2497,24 @@ fn ext_proc_cases() -> Vec<Case> {
       ],
     ),
     (
+      "ext_proc_duplex",
+      vec![
+        post("/ep/duplex/x", "hello"),
+        post("/ep/duplex/split", "hello"),
+        post("/ep/duplex/normal", "hello"),
+        post("/ep/duplex/body-immediate", "hello"),
+        get("/ep/duplex/x", ""),
+        // The second chunk goes after the headers' answer.
+        Step::new(
+          b"POST /ep/duplex/split HTTP/1.1\r\nHost: ep.example.com\r\n\
+            transfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        )
+        .responses(0)
+        .wait(Duration::from_millis(200)),
+        Step::new(b"5\r\nworld\r\n0\r\n\r\n"),
+      ],
+    ),
+    (
       "ext_proc_trailers",
       vec![
         Step::h2(vec![h2(
@@ -2511,6 +2529,11 @@ fn ext_proc_cases() -> Vec<Case> {
         Step::h2(vec![h2("/ep/bt/body-new", &[("x-rt", "1")])]),
         Step::h2(vec![h2("/ep/st/x", &[("x-rt", "1")])]),
         Step::h2(vec![h2("/ep/st/stream-upper", &[("x-rt", "1")])]),
+        Step::h2(vec![h2("/ep/duplex-t/x", &[("x-rt", "1")])]),
+        Step::h2(vec![h2(
+          "/ep/duplex-t/trailers",
+          &[("x-rt", "1"), ("x-gone", "g")],
+        )]),
       ],
     ),
   ]

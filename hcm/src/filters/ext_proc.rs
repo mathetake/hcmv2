@@ -1,6 +1,6 @@
 //! Envoy's external processing filter (`envoy.filters.http.ext_proc`) with a gRPC processing
-//! service: the stream's headers, buffered or streamed bodies and trailers go to the service on one
-//! gRPC stream, and its answers change them, or reply in the stream's place.
+//! service: the stream's headers, buffered, streamed or full-duplex bodies and trailers go to the
+//! service on one gRPC stream, and its answers change them, or reply in the stream's place.
 
 use super::ext_authz::{
   key_matcher,
@@ -193,7 +193,7 @@ impl Mode {
 
   /// The body modes this port does not support yet.
   fn unsupported_body(&self) -> Option<&'static str> {
-    let supported = |m: i32| m == NONE || m == BUFFERED || m == STREAMED;
+    let supported = |m: i32| m == NONE || m == BUFFERED || m == STREAMED || m == FULL_DUPLEX;
     if !supported(self.request_body) {
       Some("request_body_mode")
     } else if !supported(self.response_body) {
@@ -488,7 +488,9 @@ fn verify(c: &ExternalProcessor) -> Result<(), String> {
     return unsupported("on_processing_response");
   }
   if let Some(field) = mode.unsupported_body() {
-    return unsupported(&format!("a {field} other than NONE, BUFFERED or STREAMED"));
+    return unsupported(&format!(
+      "a {field} other than NONE, BUFFERED, STREAMED or FULL_DUPLEX_STREAMED"
+    ));
   }
   Ok(())
 }
@@ -650,7 +652,8 @@ impl PerRoute {
     let mode = o.processing_mode.as_ref().map(Mode::new);
     if let Some(field) = mode.as_ref().and_then(Mode::unsupported_body) {
       return Err(format!(
-        "ext_proc: a {field} other than NONE, BUFFERED or STREAMED is not supported"
+        "ext_proc: a {field} other than NONE, BUFFERED, STREAMED or FULL_DUPLEX_STREAMED is not \
+         supported"
       ));
     }
     if o.processing_request_modifier.is_some() {
@@ -746,6 +749,8 @@ struct DirState {
   /// A hook of this direction stopped iteration, to be continued.
   paused: bool,
   no_body: bool,
+  /// `body_received_`: a chunk that is not empty, or ends the body, came.
+  body_received: bool,
   complete_body_available: bool,
   /// A CONTINUE_AND_REPLACE response replaced the body, so what comes after is dropped.
   body_replaced: bool,
@@ -784,9 +789,25 @@ impl DirState {
     self.waiting == Waiting::Idle && (eos_seen || (!self.send_trailers && self.trailers_held))
   }
 
-  /// `eosSeenInBody`, before the answer is handled: only a streamed chunk says the body ended.
-  fn eos_seen_in_body(&self) -> bool {
-    self.body_mode == STREAMED && self.chunks.front().is_some_and(|c| c.1)
+  /// `eosSeenInBody`, before the answer is handled: whether the streamed chunk, or the
+  /// processor's full-duplex answer, ends the body.
+  fn eos_seen_in_body(&self, r: &BodyResponse) -> bool {
+    match self.body_mode {
+      STREAMED => self.chunks.front().is_some_and(|c| c.1),
+      FULL_DUPLEX => {
+        let m = r.response.as_ref().and_then(|c| c.body_mutation.as_ref());
+        matches!(
+          m.and_then(|m| m.mutation.as_ref()),
+          Some(BodyMutationKind::StreamedResponse(b)) if b.end_of_stream
+        )
+      },
+      _ => false,
+    }
+  }
+
+  /// `canFailOpen`: a full-duplex body the service took cannot pass unprocessed.
+  fn can_fail_open(&self) -> bool {
+    self.body_mode != FULL_DUPLEX || !self.body_received
   }
 
   /// `isLastResponseAfterHeaderResp`.
@@ -986,7 +1007,7 @@ impl Filter {
 
   /// `failureModeAllow`.
   fn failure_mode_allow(&self) -> bool {
-    self.effective.failure_mode_allow
+    self.dirs.iter().all(DirState::can_fail_open) && self.effective.failure_mode_allow
   }
 
   /// `openStream`: the stream is started before the first message that needs it, and never
@@ -1392,6 +1413,9 @@ impl Filter {
 
   /// `onData`, for the body modes this port supports.
   fn on_data(&mut self, cb: &mut dyn FilterCallbacks, d: usize, end_stream: bool) -> DataStatus {
+    if end_stream || cb.body_mut(received_kind(d)).is_some_and(|b| !b.is_empty()) {
+      self.dirs[d].body_received = true;
+    }
     if end_stream {
       self.dirs[d].complete_body_available = true;
     }
@@ -1416,7 +1440,7 @@ impl Filter {
         DataStatus::StopIterationAndWatermark
       };
     }
-    if s.body_mode == STREAMED {
+    if s.body_mode == STREAMED || s.body_mode == FULL_DUPLEX {
       return self.on_streamed_data(cb, d, end_stream);
     }
     if s.body_mode != BUFFERED {
@@ -1510,6 +1534,13 @@ impl Filter {
     waiting: Waiting,
     end_stream: bool,
   ) {
+    if self.dirs[d].body_mode == FULL_DUPLEX {
+      // The service answers with what goes on, so nothing is kept.
+      let request = self.body_request(cb, d, chunk, end_stream);
+      self.start_call(cb, d, waiting);
+      self.send(cb, request);
+      return;
+    }
     let request = self.body_request(cb, d, chunk.clone(), end_stream);
     self.dirs[d].chunks.push_back((chunk, end_stream));
     self.start_call(cb, d, waiting);
@@ -1565,7 +1596,9 @@ impl Filter {
   fn should_remove_content_length(&self, d: usize) -> bool {
     let s = &self.dirs[d];
     !self.config.allow_content_length_header
-      && (s.body_mode == STREAMED || (s.body_mode == BUFFERED && !s.send_headers))
+      && (s.body_mode == STREAMED
+        || s.body_mode == FULL_DUPLEX
+        || (s.body_mode == BUFFERED && !s.send_headers))
   }
 
   /// Removes the `content-length` of headers whose body the service may change unseen.
@@ -1709,12 +1742,17 @@ impl Filter {
     }
     self.clear_route_cache(cb, d, &common);
     let s = &self.dirs[d];
-    let next = if !replacing
-      && s.body_mode == STREAMED
+    // `getCallbackStateAfterHeaderResp`.
+    let next = if replacing {
+      Waiting::Idle
+    } else if (s.body_mode == STREAMED
       && self.config.send_body_without_waiting
-      && !s.chunks.is_empty()
+      && !s.chunks.is_empty())
+      || (s.body_mode == FULL_DUPLEX && s.body_received)
     {
       Waiting::StreamedBody
+    } else if s.body_mode == FULL_DUPLEX && s.trailers_held {
+      Waiting::Trailers
     } else {
       Waiting::Idle
     };
@@ -1764,7 +1802,7 @@ impl Filter {
     } else if !s.no_body && s.body_mode == BUFFERED {
       // The headers wait for the body, which may still change them.
       return Ok(());
-    } else if !s.no_body && s.body_mode == STREAMED {
+    } else if !s.no_body && (s.body_mode == STREAMED || s.body_mode == FULL_DUPLEX) {
       self.send_buffered_streamed(cb, d, false);
       self.dirs[d].headers_held = false;
       cb.inject_headers(direction_of(d), false);
@@ -1845,10 +1883,27 @@ impl Filter {
     common: &CommonResponse,
   ) -> Result<bool, Failure> {
     let mutation = common.body_mutation.as_ref();
-    if let Some(BodyMutationKind::StreamedResponse(_)) = mutation.and_then(|m| m.mutation.as_ref())
+    if let Some(BodyMutationKind::StreamedResponse(r)) = mutation.and_then(|m| m.mutation.as_ref())
     {
+      if self.dirs[d].body_mode != FULL_DUPLEX {
+        return Err(Failure::Spurious(
+          "spurious message: streamed_response is received while body_mode_ is not \
+           FULL_DUPLEX_STREAMED",
+        ));
+      }
+      // `handleDuplexStreamedBodyResponse`: the answer goes on as it is.
+      cb.inject_data(direction_of(d), r.body.clone(), r.end_of_stream);
+      let next = if r.end_of_stream {
+        Waiting::Idle
+      } else {
+        Waiting::StreamedBody
+      };
+      self.finish_call(d, next);
+      return Ok(r.end_of_stream);
+    }
+    if self.dirs[d].body_mode == FULL_DUPLEX {
       return Err(Failure::Spurious(
-        "spurious message: streamed_response is received while body_mode_ is not \
+        "spurious message: Normal body mutation response is received while body_mode_ is \
          FULL_DUPLEX_STREAMED",
       ));
     }
@@ -1943,28 +1998,54 @@ impl Filter {
     }
   }
 
-  /// The response's `mode_override`, if the filter allows one now.
-  fn apply_mode_override(&mut self, r: &ProcessingResponse) {
+  /// The response's `mode_override`, if the filter allows one now: whether it did, and so what the
+  /// request body mode was.
+  fn apply_mode_override(&mut self, r: &ProcessingResponse) -> Option<i32> {
     let c = &self.config;
-    let Some(o) = &r.mode_override else {
-      return;
-    };
+    let o = r.mode_override.as_ref()?;
     if !c.allow_mode_override
       || c.send_body_without_waiting
       || c.mode.request_body == FULL_DUPLEX
       || c.mode.response_body == FULL_DUPLEX
       || !self.dirs.iter().any(|d| d.waiting == Waiting::Headers)
     {
-      return;
+      return None;
     }
     let m = c.mode.overridden(o);
     if !c.allowed_override_modes.is_empty() && !c.allowed_override_modes.contains(&m.key()) {
-      return;
+      return None;
     }
     if m.unsupported_body().is_some() {
-      return;
+      return None;
     }
+    let old = self.dirs[DEC].body_mode;
     self.set_mode(m);
+    Some(old)
+  }
+
+  /// `handleStandaloneModeOverride`: an override alone may turn the request body full-duplex
+  /// while its headers are with the service, and what the chain holds goes to it at once.
+  fn standalone_override(&mut self, cb: &mut dyn FilterCallbacks, old_body: i32) -> bool {
+    let s = &self.dirs[DEC];
+    if s.waiting != Waiting::Headers
+      || (old_body != STREAMED && old_body != NONE)
+      || s.body_mode != FULL_DUPLEX
+      || !s.send_trailers
+    {
+      return false;
+    }
+    let end_stream = s.complete_body_available && !s.trailers_held;
+    self.cancel_timer(DEC);
+    if let Some(b) = cb.body_mut(buffered_kind(DEC)) {
+      if !b.is_empty() || end_stream {
+        let chunk = std::mem::take(b);
+        self.send_streamed_chunk(cb, DEC, chunk, Waiting::Headers, end_stream);
+      }
+    }
+    if self.dirs[DEC].trailers_held {
+      self.send_trailers(cb, DEC);
+    }
+    true
   }
 
   /// `onReceiveMessage`.
@@ -1976,10 +2057,14 @@ impl Filter {
       self.on_new_timeout(cb, t);
       return;
     }
-    self.apply_mode_override(&r);
+    if let Some(old_body) = self.apply_mode_override(&r) {
+      if r.response.is_none() && self.standalone_override(cb, old_body) {
+        return;
+      }
+    }
     let eos_seen = match &r.response {
-      Some(Response::RequestBody(_)) => self.dirs[DEC].eos_seen_in_body(),
-      Some(Response::ResponseBody(_)) => self.dirs[ENC].eos_seen_in_body(),
+      Some(Response::RequestBody(b)) => self.dirs[DEC].eos_seen_in_body(b),
+      Some(Response::ResponseBody(b)) => self.dirs[ENC].eos_seen_in_body(b),
       _ => false,
     };
     let result = match &r.response {

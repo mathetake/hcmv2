@@ -2188,6 +2188,20 @@ const ROUTE_CONFIG: &str = r#"route_config:
         ep_stream:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+    - match: {prefix: "/ep/duplex/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ep_duplex:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ep/duplex-t/"}
+      route:
+        cluster: h2
+        regex_rewrite: {pattern: {regex: "^.*$"}, substitution: "/trailers"}
+      typed_per_filter_config:
+        ep_duplex:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
     - match: {prefix: "/ep/off/"}
       route: {cluster: backend}
       typed_per_filter_config:
@@ -3422,6 +3436,17 @@ http_filters:
     grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}
     message_timeout: 0.3s
     processing_mode: {{request_body_mode: STREAMED, response_body_mode: STREAMED}}
+- name: ep_duplex
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+    grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}
+    message_timeout: 0.3s
+    processing_mode:
+      request_body_mode: FULL_DUPLEX_STREAMED
+      response_body_mode: FULL_DUPLEX_STREAMED
+      request_trailer_mode: SEND
+      response_trailer_mode: SEND
 - name: fault
   disabled: true
   typed_config:

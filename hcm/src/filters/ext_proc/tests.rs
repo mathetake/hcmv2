@@ -394,18 +394,9 @@ fn what_is_not_ported_yet_is_rejected() {
     ),
     (
       Box::new(|c: &mut ExternalProcessor| {
-        c.processing_mode = mode(|m| {
-          m.request_body_mode = FULL_DUPLEX;
-          m.request_trailer_mode = SEND;
-        })
-      }),
-      "a request_body_mode other than NONE, BUFFERED or STREAMED",
-    ),
-    (
-      Box::new(|c: &mut ExternalProcessor| {
         c.processing_mode = mode(|m| m.response_body_mode = BodySendMode::Grpc as i32)
       }),
-      "a response_body_mode other than NONE, BUFFERED or STREAMED",
+      "a response_body_mode other than NONE, BUFFERED, STREAMED or FULL_DUPLEX_STREAMED",
     ),
     (
       Box::new(|c: &mut ExternalProcessor| {
@@ -414,7 +405,7 @@ fn what_is_not_ported_yet_is_rejected() {
           m.request_body_mode = BodySendMode::BufferedPartial as i32;
         })
       }),
-      "a request_body_mode other than NONE, BUFFERED or STREAMED",
+      "a request_body_mode other than NONE, BUFFERED, STREAMED or FULL_DUPLEX_STREAMED",
     ),
     (
       Box::new(|c: &mut ExternalProcessor| {
@@ -590,10 +581,15 @@ fn per_route_configs_take_one_override() {
     )
   );
   assert_eq!(
-    overrides(|o| o.processing_mode = mode(|m| m.response_body_mode = FULL_DUPLEX))
+    overrides(|o| o.processing_mode = mode(|m| m.response_body_mode = FULL_DUPLEX)).err(),
+    None
+  );
+  assert_eq!(
+    overrides(|o| o.processing_mode = mode(|m| m.response_body_mode = BodySendMode::Grpc as i32))
       .err()
       .unwrap(),
-    "ext_proc: a response_body_mode other than NONE, BUFFERED or STREAMED is not supported"
+    "ext_proc: a response_body_mode other than NONE, BUFFERED, STREAMED or FULL_DUPLEX_STREAMED \
+     is not supported"
   );
   assert_eq!(
     overrides(|o| o.grpc_service = Some(grpc_service("")))
@@ -4527,4 +4523,416 @@ fn a_streamed_body_after_skipped_headers_goes_on_at_its_end() {
   t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
   assert_eq!(cb.injected, [injected(Direction::Decode, "ab", true)]);
   assert_eq!(cb.continued_decoding, 1);
+}
+
+// Full-duplex streamed bodies.
+
+fn duplex(f: impl FnOnce(&mut ProcessingMode)) -> impl FnOnce(&mut ExternalProcessor) {
+  |c: &mut ExternalProcessor| {
+    c.processing_mode = mode(|m| {
+      m.request_body_mode = FULL_DUPLEX;
+      m.request_trailer_mode = SEND;
+      f(m);
+    })
+  }
+}
+
+fn duplex_answer(d: usize, body: &str, end_of_stream: bool) -> ProcessingResponse {
+  let body = body.as_bytes().to_vec();
+  body_response(d, |c| {
+    c.body_mutation = Some(with(|m: &mut BodyMutation| {
+      m.mutation = Some(BodyMutationKind::StreamedResponse(with(
+        |r: &mut envoy_types::pb::envoy::service::ext_proc::v3::StreamedBodyResponse| {
+          r.body = body;
+          r.end_of_stream = end_of_stream;
+        },
+      )))
+    }))
+  })
+}
+
+fn standalone_override(f: impl FnOnce(&mut ProcessingMode)) -> ProcessingResponse {
+  with(|r: &mut ProcessingResponse| r.mode_override = Some(with(f)))
+}
+
+#[test]
+fn a_full_duplex_body_goes_on_as_the_service_answers() {
+  let mut t = T::new(duplex(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.request_headers
+    .as_mut()
+    .unwrap()
+    .add(b"content-length", b"4");
+  t.request_headers(&mut f, &mut cb, false);
+  assert_eq!(
+    cb.request_headers.as_ref().unwrap().get(b"content-length"),
+    None
+  );
+  // Chunks go even while the headers are with the service.
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "ab", false),
+    DataStatus::StopIterationNoBuffer
+  );
+  assert_eq!(sent_body(&sent(&cb)[1]), ("ab", false));
+  assert_eq!(cb.buffered, None);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.injected, [HEADERS_ON]);
+  t.body(&mut f, &mut cb, DEC, "cd", true);
+  assert_eq!(sent_body(&sent(&cb)[2]), ("cd", true));
+  // The answers need not match the chunks.
+  t.respond(&mut f, &mut cb, duplex_answer(DEC, "A", false));
+  t.respond(&mut f, &mut cb, duplex_answer(DEC, "BCD", false));
+  assert_eq!(cb.continued_decoding, 0);
+  t.respond(&mut f, &mut cb, duplex_answer(DEC, "!", true));
+  assert_eq!(
+    cb.injected[1 ..],
+    [
+      injected(Direction::Decode, "A", false),
+      injected(Direction::Decode, "BCD", false),
+      injected(Direction::Decode, "!", true)
+    ]
+  );
+  assert_eq!(cb.continued_decoding, 1);
+  assert!(t.scheduled().is_empty(), "no message timer");
+  assert!(cb.replies.is_empty());
+  assert!(f.dirs[DEC].chunks.is_empty(), "nothing is kept");
+}
+
+#[test]
+fn an_empty_end_is_a_full_duplex_body() {
+  let mut t = T::new(duplex(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "", true);
+  assert_eq!(sent_body(&sent(&cb)[1]), ("", true));
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert!(cb.injected.is_empty());
+  assert_eq!(cb.continued_decoding, 0);
+  t.respond(&mut f, &mut cb, duplex_answer(DEC, "", true));
+  assert_eq!(cb.injected, [injected(Direction::Decode, "", true)]);
+  assert!(cb.replies.is_empty());
+}
+
+#[test]
+fn a_full_duplex_answer_must_be_streamed() {
+  let mut t = T::new(duplex(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "ab", true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| c.body_mutation = new_body("x")),
+  );
+  assert_eq!(cb.replies[0].status, 500);
+  assert_eq!(
+    cb.replies[0].details,
+    "spurious_message:\
+     _Normal_body_mutation_response_is_received_while_body_mode__is_FULL_DUPLEX_STREAMED"
+  );
+  assert_eq!(cb.injected, [HEADERS_ON]);
+}
+
+#[test]
+fn full_duplex_trailers_go_while_the_body_is_out() {
+  let mut t = T::new(duplex(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "ab", false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::StopIteration
+  );
+  assert!(matches!(
+    sent(&cb)[2].request,
+    Some(Request::RequestTrailers(_))
+  ));
+  t.respond(&mut f, &mut cb, duplex_answer(DEC, "AB", false));
+  assert_eq!(cb.continued_decoding, 0);
+  assert_eq!(sent(&cb).len(), 3);
+  t.respond(
+    &mut f,
+    &mut cb,
+    trailers_response(DEC, Some(mutation(vec![set("x-t", "2", None)], &[]))),
+  );
+  assert_eq!(
+    cb.request_trailers.as_ref().unwrap().get(b"x-t"),
+    Some(&b"2"[..])
+  );
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(
+    cb.injected[1 ..],
+    [injected(Direction::Decode, "AB", false)]
+  );
+  assert!(cb.replies.is_empty());
+}
+
+#[test]
+fn full_duplex_trailers_during_the_headers_call_hold_the_headers() {
+  let mut t = T::new(duplex(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::StopIteration
+  );
+  assert!(matches!(
+    sent(&cb)[1].request,
+    Some(Request::RequestTrailers(_))
+  ));
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert!(cb.injected.is_empty());
+  assert_eq!(cb.continued_decoding, 0);
+  t.respond(&mut f, &mut cb, trailers_response(DEC, None));
+  assert_eq!(cb.continued_decoding, 1);
+  assert!(cb.replies.is_empty());
+}
+
+#[test]
+fn a_full_duplex_body_the_service_took_cannot_fail_open() {
+  let fail = |t: &mut T, f: &mut Filter, cb: &mut FakeCallbacks| {
+    t.run(|| f.on_http_stream_trailers(cb, 1, &headers(&[("grpc-status", "14")])));
+  };
+  let config = |c: &mut ExternalProcessor| {
+    duplex(|_| {})(c);
+    c.failure_mode_allow = true;
+  };
+  let mut t = T::new(config);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "ab", false);
+  fail(&mut t, &mut f, &mut cb);
+  assert_eq!(cb.replies[0].status, 500);
+  assert_eq!(cb.continued_decoding, 0);
+  assert_eq!(t.count("failure_mode_allowed"), 0);
+
+  // Before any body, or with only an empty chunk that does not end it, it can.
+  for chunk in [None, Some("")] {
+    let mut t = T::new(config);
+    let mut f = t.filter();
+    let mut cb = get_request();
+    t.request_headers(&mut f, &mut cb, false);
+    if let Some(chunk) = chunk {
+      t.body(&mut f, &mut cb, DEC, chunk, false);
+    }
+    fail(&mut t, &mut f, &mut cb);
+    assert!(cb.replies.is_empty(), "{chunk:?}");
+    assert_eq!(cb.continued_decoding, 1);
+    assert_eq!(t.count("failure_mode_allowed"), 1);
+  }
+
+  // Nor a response body.
+  let mut t = T::new(|c| {
+    duplex(|m| {
+      m.request_body_mode = NONE;
+      m.response_body_mode = FULL_DUPLEX;
+      m.response_trailer_mode = SEND;
+    })(c);
+    c.failure_mode_allow = true;
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.response_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, ENC, "ab", false);
+  fail(&mut t, &mut f, &mut cb);
+  assert_eq!(cb.replies[0].status, 500);
+  assert_eq!(t.count("failure_mode_allowed"), 0);
+}
+
+#[test]
+fn an_empty_chunk_is_not_a_full_duplex_body() {
+  let mut t = T::new(duplex(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "", false);
+  assert_eq!(sent(&cb).len(), 1);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.injected, [HEADERS_ON]);
+  t.respond(&mut f, &mut cb, duplex_answer(DEC, "x", true));
+  assert_eq!(cb.replies[0].details, "spurious_message");
+}
+
+#[test]
+fn the_last_full_duplex_answer_may_close_the_side_stream() {
+  let mut t = T::new(duplex(|m| m.response_header_mode = SKIP));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "ab", true);
+  t.respond(&mut f, &mut cb, duplex_answer(DEC, "AB", false));
+  assert!(!half_closed(&cb));
+  t.respond(&mut f, &mut cb, duplex_answer(DEC, "", true));
+  assert!(half_closed(&cb));
+}
+
+#[test]
+fn a_full_duplex_response_body_goes_on_as_the_service_answers() {
+  let mut t = T::new(duplex(|m| {
+    m.request_header_mode = SKIP;
+    m.request_body_mode = NONE;
+    m.request_trailer_mode = SKIP;
+    m.response_body_mode = FULL_DUPLEX;
+    m.response_trailer_mode = SEND;
+  }));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.response_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, response_headers(|_| {}));
+  assert_eq!(cb.injected, [(Direction::Encode, Resume::Headers(false))]);
+  t.body(&mut f, &mut cb, ENC, "ab", true);
+  assert_eq!(sent_body(&sent(&cb)[1]), ("ab", true));
+  t.respond(&mut f, &mut cb, duplex_answer(ENC, "AB", true));
+  assert_eq!(cb.injected[1 ..], [injected(Direction::Encode, "AB", true)]);
+  assert_eq!(cb.continued_encoding, 1);
+}
+
+#[test]
+fn an_override_alone_may_turn_the_request_body_full_duplex() {
+  let to_duplex = |m: &mut ProcessingMode| {
+    m.request_body_mode = FULL_DUPLEX;
+    m.request_trailer_mode = SEND;
+  };
+  let mut t = T::new(|c| {
+    c.allow_mode_override = true;
+    c.processing_mode = mode(|m| m.request_body_mode = STREAMED);
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "ab", true),
+    DataStatus::StopIterationAndWatermark
+  );
+  t.respond(&mut f, &mut cb, standalone_override(to_duplex));
+  assert_eq!(sent_body(&sent(&cb)[1]), ("ab", true));
+  assert_eq!(t.canceled(), [1], "no message timer from now on");
+  assert_eq!(t.count("stream_msgs_received"), 0);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert!(cb.injected.is_empty());
+  assert_eq!(sent(&cb).len(), 2);
+  t.respond(&mut f, &mut cb, duplex_answer(DEC, "AB", true));
+  assert_eq!(cb.injected, [injected(Direction::Decode, "AB", true)]);
+  assert!(cb.replies.is_empty());
+
+  // From no request body, held trailers follow what the chain holds.
+  let mut t = T::new(|c| c.allow_mode_override = true);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "ab", false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  t.run(|| f.on_request_trailers(&mut cb));
+  assert_eq!(sent(&cb).len(), 1);
+  t.respond(&mut f, &mut cb, standalone_override(to_duplex));
+  assert_eq!(sent_body(&sent(&cb)[1]), ("ab", false));
+  assert!(matches!(
+    sent(&cb)[2].request,
+    Some(Request::RequestTrailers(_))
+  ));
+
+  // An override with the headers' answer streams what came in full duplex.
+  let mut t = T::new(|c| {
+    c.allow_mode_override = true;
+    c.processing_mode = mode(|m| m.request_body_mode = STREAMED);
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "ab", false);
+  t.respond(&mut f, &mut cb, override_mode(to_duplex));
+  assert_eq!(sent_body(&sent(&cb)[1]), ("ab", false));
+  assert_eq!(cb.injected, [HEADERS_ON]);
+  t.respond(&mut f, &mut cb, duplex_answer(DEC, "AB", false));
+  assert_eq!(
+    cb.injected[1 ..],
+    [injected(Direction::Decode, "AB", false)]
+  );
+}
+
+#[test]
+fn an_override_alone_otherwise_is_unhandled() {
+  let check = |before: i32, to: fn(&mut ProcessingMode)| {
+    let mut t = T::new(|c| {
+      c.allow_mode_override = true;
+      c.processing_mode = mode(|m| m.request_body_mode = before);
+    });
+    let mut f = t.filter();
+    let mut cb = get_request();
+    t.request_headers(&mut f, &mut cb, false);
+    t.respond(&mut f, &mut cb, standalone_override(to));
+    assert_eq!(cb.replies[0].status, 500, "{before}");
+    assert_eq!(cb.replies[0].details, "unhandled_message");
+  };
+  check(BUFFERED, |m| {
+    m.request_body_mode = FULL_DUPLEX;
+    m.request_trailer_mode = SEND;
+  });
+  check(STREAMED, |m| m.request_body_mode = FULL_DUPLEX);
+  check(STREAMED, |m| {
+    m.request_body_mode = BUFFERED;
+    m.request_trailer_mode = SEND;
+  });
+
+  // Nor once the request headers were answered, while the response headers are out.
+  let mut t = T::new(|c| {
+    c.allow_mode_override = true;
+    c.processing_mode = mode(|m| m.request_body_mode = STREAMED);
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.response_headers(&mut f, &mut cb, false);
+  t.respond(
+    &mut f,
+    &mut cb,
+    standalone_override(|m| {
+      m.request_body_mode = FULL_DUPLEX;
+      m.request_trailer_mode = SEND;
+    }),
+  );
+  assert_eq!(cb.replies[0].details, "unhandled_message");
+}
+
+#[test]
+fn an_override_alone_sends_an_empty_chunk_only_if_it_ends_the_body() {
+  for end in [false, true] {
+    let mut t = T::new(|c| {
+      c.allow_mode_override = true;
+      c.processing_mode = mode(|m| m.request_body_mode = STREAMED);
+    });
+    let mut f = t.filter();
+    let mut cb = get_request();
+    t.request_headers(&mut f, &mut cb, false);
+    t.body(&mut f, &mut cb, DEC, "", end);
+    assert_eq!(cb.buffered.as_deref(), Some(&b""[..]));
+    t.respond(
+      &mut f,
+      &mut cb,
+      standalone_override(|m| {
+        m.request_body_mode = FULL_DUPLEX;
+        m.request_trailer_mode = SEND;
+      }),
+    );
+    if end {
+      assert_eq!(sent_body(&sent(&cb)[1]), ("", true));
+    } else {
+      assert_eq!(sent(&cb).len(), 1);
+    }
+  }
 }

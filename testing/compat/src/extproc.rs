@@ -18,6 +18,8 @@
 //!   immediate response, as well as a new body for the body `change me`, whose path the processor
 //!   may not have seen, and `stream-upper` the body in upper case with a header mutation; for
 //!   response bodies, `resp-body` a new body and `resp-upper` the body in upper case;
+//! - for full-duplex bodies, on paths with `duplex`: each chunk in upper case as a streamed
+//!   response, in two halves for `split`, and as a body response that is not streamed for `normal`;
 //!
 //! and CONTINUE otherwise. A stream the client ends gets `grpc-status: 0`.
 
@@ -39,6 +41,7 @@ use envoy_types::pb::envoy::service::ext_proc::v3::{
   ImmediateResponse,
   ProcessingRequest,
   ProcessingResponse,
+  StreamedBodyResponse,
   TrailersResponse,
 };
 use envoy_types::pb::google::protobuf::value::Kind;
@@ -107,6 +110,39 @@ fn headers_response(response: Option<CommonResponse>) -> HeadersResponse {
 
 fn message(f: impl FnOnce(&mut ProcessingResponse)) -> Action {
   Action::Message(with(f).encode_to_vec())
+}
+
+/// The streamed responses to a full-duplex chunk: in upper case, in two halves when `split`.
+fn duplex(body: &[u8], end_of_stream: bool, split: bool, request: bool) -> Vec<Action> {
+  let upper = body.to_ascii_uppercase();
+  let parts = if split {
+    let (a, b) = upper.split_at(upper.len() / 2);
+    vec![(a.to_vec(), false), (b.to_vec(), end_of_stream)]
+  } else {
+    vec![(upper, end_of_stream)]
+  };
+  parts
+    .into_iter()
+    .map(|(body, eos)| {
+      let streamed = with(|r: &mut StreamedBodyResponse| {
+        r.body = body;
+        r.end_of_stream = eos;
+      });
+      let mutation =
+        with(|m: &mut BodyMutation| m.mutation = Some(Mutation::StreamedResponse(streamed)));
+      let b =
+        with(|b: &mut BodyResponse| b.response = common(|c| c.body_mutation = Some(mutation)));
+      message(|m| {
+        m.response = Some(
+          if request {
+            Response::RequestBody(b)
+          } else {
+            Response::ResponseBody(b)
+          },
+        )
+      })
+    })
+    .collect()
 }
 
 fn immediate(code: i32, grpc: bool) -> Action {
@@ -439,6 +475,9 @@ impl Session {
         if has("body-immediate") {
           return vec![immediate(403, false)];
         }
+        if has("duplex") && !has("normal") {
+          return duplex(&b.body, b.end_of_stream, has("split"), true);
+        }
         let response = if b.body == b"change me" {
           common(|c| c.body_mutation = new_body("changed unseen"))
         } else if has("body-new") {
@@ -473,6 +512,9 @@ impl Session {
         vec![message(|m| m.response = Some(Response::RequestBody(b)))]
       },
       Some(Request::ResponseBody(b)) => {
+        if has("duplex") {
+          return duplex(&b.body, b.end_of_stream, false, false);
+        }
         let response = if has("resp-upper") {
           common(|c| c.body_mutation = new_body(&String::from_utf8_lossy(&b.body).to_uppercase()))
         } else if has("resp-body") {
