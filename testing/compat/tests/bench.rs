@@ -16,10 +16,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 struct Shape {
   path: String,
   headers: Vec<(String, String)>,
   body: usize,
+  host: &'static str,
+  /// A gRPC call sending this many 64-byte messages, each in its own DATA frame, then reading
+  /// the response and its trailers.
+  msgs: usize,
+}
+
+fn grpc(path: &str, msgs: usize) -> Shape {
+  Shape {
+    host: "h2up.example.com",
+    msgs,
+    ..shape(path, vec![], 0)
+  }
 }
 
 fn shape(path: &str, headers: Vec<(String, String)>, body: usize) -> Shape {
@@ -27,6 +40,8 @@ fn shape(path: &str, headers: Vec<(String, String)>, body: usize) -> Shape {
     path: path.to_string(),
     headers,
     body,
+    host: "bench.example.com",
+    msgs: 0,
   }
 }
 
@@ -146,6 +161,19 @@ fn cases() -> Vec<Case> {
     Proto::H2 { streams: 100 },
     shape("/2", vec![], 0),
   ));
+  for (name, path, msgs) in [
+    ("h2_grpc_unary", "/grpc/1", 1),
+    ("h2_grpc_client_stream", "/grpc/1", 10),
+    ("h2_grpc_server_stream", "/grpc/10", 1),
+    ("h2_grpc_bidi_stream", "/grpc/10", 10),
+  ] {
+    cases.push(case(
+      name.into(),
+      4,
+      Proto::H2 { streams: 8 },
+      grpc(path, msgs),
+    ));
+  }
   cases
 }
 
@@ -239,10 +267,21 @@ async fn h2_stream(
   while !stop.load(Ordering::Relaxed) {
     let t = Instant::now();
     let mut builder = http::Request::builder()
-      .method(if shape.body > 0 { "POST" } else { "GET" })
-      .uri(format!("http://bench.example.com{}", shape.path))
+      .method(
+        if shape.body + shape.msgs > 0 {
+          "POST"
+        } else {
+          "GET"
+        },
+      )
+      .uri(format!("http://{}{}", shape.host, shape.path))
       .header("user-agent", "bench")
       .header("accept", "*/*");
+    if shape.msgs > 0 {
+      builder = builder
+        .header("content-type", "application/grpc")
+        .header("te", "trailers");
+    }
     for (n, v) in &shape.headers {
       builder = builder.header(n.as_str(), v.as_str());
     }
@@ -251,9 +290,19 @@ async fn h2_stream(
       Ok(s) => s,
       Err(_) => break,
     };
-    let Ok((response, mut body)) = send.send_request(request, shape.body == 0) else {
+    let Ok((response, mut body)) = send.send_request(request, shape.body + shape.msgs == 0) else {
       break;
     };
+    for i in 0 .. shape.msgs {
+      let mut frame = vec![0u8, 0, 0, 0, 64];
+      frame.extend_from_slice(&[b'x'; 64]);
+      if body
+        .send_data(Bytes::from(frame), i + 1 == shape.msgs)
+        .is_err()
+      {
+        return lat;
+      }
+    }
     if shape.body > 0 {
       let mut left = shape.body;
       while left > 0 {
@@ -277,6 +326,15 @@ async fn h2_stream(
     while let Some(chunk) = data.data().await {
       let Ok(chunk) = chunk else { return lat };
       let _ = data.flow_control().release_capacity(chunk.len());
+    }
+    if shape.msgs > 0 {
+      let Ok(Some(trailers)) = data.trailers().await else {
+        return lat;
+      };
+      assert_eq!(
+        trailers.get("grpc-status").map(|v| v.as_bytes()),
+        Some(&b"0"[..])
+      );
     }
     if measuring.load(Ordering::Relaxed) {
       lat.push(t.elapsed().as_micros() as u64);
@@ -351,11 +409,7 @@ fn run(envoy: &Envoy, port: u16, case: &Case, secs: u64) -> Result {
       port,
       case.conns,
       streams,
-      shape(
-        &case.shape.path,
-        case.shape.headers.clone(),
-        case.shape.body,
-      ),
+      case.shape.clone(),
       &stop,
       &measuring,
     ),

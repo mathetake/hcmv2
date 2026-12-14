@@ -15,6 +15,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 mod authz;
 mod extproc;
 mod h2client;
+mod h2min;
 mod h2server;
 mod rls;
 pub use h2client::{H2Client, H2Request};
@@ -103,10 +104,13 @@ impl Backend {
         std::thread::spawn(move || serve_minimal(conn));
       }
     });
+    let h2 = bind_unique();
+    let h2_port = h2.local_addr().unwrap().port();
+    h2min::serve(h2);
     Self {
       port,
       tcp_port: bind_unique().local_addr().unwrap().port(),
-      h2_port: bind_unique().local_addr().unwrap().port(),
+      h2_port,
       requests: Arc::new(Mutex::new(Vec::new())),
     }
   }
