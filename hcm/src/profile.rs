@@ -54,11 +54,12 @@ pub fn start() {
         if let Some(leaf) = names.first() {
           *own.entry(leaf.clone()).or_default() += count;
         }
-        let mut seen: Vec<&String> = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
         for n in &names {
-          if !seen.contains(&n) {
-            seen.push(n);
-            *inclusive.entry(n.clone()).or_default() += count;
+          let function = n.split(" @").next().unwrap_or(n);
+          if !seen.contains(&function) {
+            seen.push(function);
+            *inclusive.entry(function.to_string()).or_default() += count;
           }
         }
       }
@@ -67,7 +68,7 @@ pub fn start() {
         let mut rows: Vec<_> = table.into_iter().collect();
         rows.sort_by_key(|r| std::cmp::Reverse(r.1));
         let _ = writeln!(out, "-- {title} ({total} samples)");
-        for (name, n) in rows.into_iter().take(70) {
+        for (name, n) in rows.into_iter().take(130) {
           let _ = writeln!(
             out,
             "{:5.1}% {}",
