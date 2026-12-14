@@ -3,6 +3,7 @@
 pub mod buffer;
 pub mod cors;
 pub mod dynamic_modules;
+pub mod fault;
 pub mod header_mutation;
 pub mod local_ratelimit;
 pub mod rate_limit;
@@ -12,7 +13,7 @@ mod testing;
 
 use crate::config::HttpFilter;
 use crate::filter::HttpFilterFactory;
-use crate::metrics::Counter;
+use crate::metrics::{Counter, Gauge};
 use crate::router::per_filter::type_name;
 use crate::router::RouteConfig;
 
@@ -21,12 +22,19 @@ use crate::router::RouteConfig;
 pub struct FactoryContext<'a> {
   /// The connection manager's `stat_prefix`.
   pub stat_prefix: &'a str,
+  /// The filter's configured `name`, as `filterConfigName` gives it.
+  pub filter_name: &'a str,
 }
 
 impl FactoryContext<'_> {
   /// Defines the counter `http.<stat_prefix>.<name>`, as Envoy names the stats of HTTP filters.
   pub fn counter(&self, name: &str) -> Counter {
     Counter::define(&format!("http.{}.{name}", self.stat_prefix))
+  }
+
+  /// Defines the gauge `http.<stat_prefix>.<name>`.
+  pub fn gauge(&self, name: &str) -> Gauge {
+    Gauge::define(&format!("http.{}.{name}", self.stat_prefix))
   }
 }
 
@@ -39,6 +47,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   }),
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
   (cors::TYPE_URL, cors::new_factory),
+  (fault::TYPE_URL, fault::new_factory),
   (header_mutation::TYPE_URL, |_, c| {
     header_mutation::new_factory(c)
   }),
@@ -56,6 +65,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   ),
   (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
   (cors::ROUTE_TYPE_URL, cors::new_route_config),
+  (fault::ROUTE_TYPE_URL, fault::new_route_config),
   (
     header_mutation::ROUTE_TYPE_URL,
     header_mutation::new_route_config,
@@ -74,8 +84,12 @@ pub fn new_factory(
   filter: &HttpFilter,
 ) -> Result<Option<Box<dyn HttpFilterFactory>>, String> {
   let name = type_name(&filter.type_url);
+  let ctx = FactoryContext {
+    filter_name: &filter.name,
+    ..*ctx
+  };
   match FILTERS.iter().find(|(t, _)| type_name(t) == name) {
-    Some((_, new)) => new(ctx, &filter.config)
+    Some((_, new)) => new(&ctx, &filter.config)
       .map(Some)
       .map_err(|e| format!("HTTP filter '{}': {e}", filter.name)),
     None if filter.is_optional => Ok(None),
@@ -166,6 +180,7 @@ mod tests {
     use crate::metrics::{Kind, Update};
     let ctx = FactoryContext {
       stat_prefix: "ingress",
+      ..FactoryContext::default()
     };
     let mut env = FakeConfigEnv::default();
     let counter = scoped(&mut env, || ctx.counter("f.count"));
@@ -181,6 +196,33 @@ mod tests {
     });
     assert_eq!(c.metrics.len(), 1);
     assert_eq!(c.metrics[0].1, Update::Increment(1));
+  }
+
+  #[test]
+  fn filters_learn_their_configured_name() {
+    use envoy_types::pb::envoy::extensions::filters::http::fault::v3::fault_abort::ErrorType;
+    use envoy_types::pb::envoy::extensions::filters::http::fault::v3::{FaultAbort, HttpFault};
+    use envoy_types::pb::envoy::r#type::v3::FractionalPercent;
+    use prost::Message;
+    let config = crate::with(|c: &mut HttpFault| {
+      c.abort = Some(crate::with(|a: &mut FaultAbort| {
+        a.error_type = Some(ErrorType::HttpStatus(503));
+        a.percentage = Some(crate::with(|p: &mut FractionalPercent| p.numerator = 100));
+      }));
+    });
+    let f = HttpFilter {
+      name: "my-fault".to_string(),
+      type_url: fault::TYPE_URL.to_string(),
+      config: config.encode_to_vec(),
+      is_optional: false,
+      disabled: false,
+    };
+    let factory = new_factory(&FactoryContext::default(), &f)
+      .unwrap()
+      .unwrap();
+    let mut cb = testing::FakeCallbacks::default();
+    factory.create().on_request_headers(&mut cb, true);
+    assert!(cb.dynamic_metadata.filter_metadata.contains_key("my-fault"));
   }
 
   #[test]

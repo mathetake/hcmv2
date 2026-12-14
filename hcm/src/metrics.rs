@@ -50,6 +50,34 @@ impl Counter {
   }
 }
 
+/// A gauge of a filter ported from Envoy, which Envoy names in the server's stats scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gauge(Option<usize>);
+
+impl Gauge {
+  /// Defines the gauge while Envoy creates the network filter's configuration; a gauge Envoy did
+  /// not define changes nothing.
+  pub fn define(name: &str) -> Self {
+    Self(config_env::define_root_metric(Kind::Gauge, name).ok())
+  }
+
+  /// Adds one, on the downstream connection.
+  pub fn inc(&self) {
+    self.update(Update::Increase(1));
+  }
+
+  /// Subtracts one, on the downstream connection.
+  pub fn dec(&self) {
+    self.update(Update::Decrease(1));
+  }
+
+  fn update(&self, update: Update) {
+    if let Some(id) = self.0 {
+      crate::downstream::with_connection(|c| c.update_metric(id, update));
+    }
+  }
+}
+
 /// The network filter's IDs of one filter configuration's metrics, by the IDs it gave the filter.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Ids {

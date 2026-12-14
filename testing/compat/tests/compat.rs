@@ -2140,6 +2140,75 @@ fn rbac_cases() -> Vec<Case> {
   ]
 }
 
+fn fault_cases() -> Vec<Case> {
+  let get = |path: &str, extra: &str| req(path, &format!("Host: fault.example.com\r\n{extra}"));
+  let grpc = "content-type: application/grpc\r\nte: trailers\r\n";
+  vec![
+    (
+      "fault_header_aborts",
+      vec![
+        get("/fault/filter", ""),
+        get(
+          "/fault/filter",
+          "x-envoy-fault-abort-request: 404\r\nx-in: a\r\n",
+        ),
+        get(
+          "/fault/filter",
+          "x-envoy-fault-abort-request: 404\r\nx-envoy-fault-abort-request-percentage: 0\r\n",
+        ),
+        get(
+          "/fault/filter",
+          &format!("x-envoy-fault-abort-grpc-request: 5\r\n{grpc}"),
+        ),
+        get("/fault/filter", "x-envoy-fault-abort-request: 999\r\n"),
+      ],
+    ),
+    (
+      "fault_header_delays",
+      vec![
+        get("/fault/filter", "x-envoy-fault-delay-request: 10\r\n"),
+        get(
+          "/fault/filter",
+          "x-envoy-fault-delay-request: 10\r\nx-envoy-fault-abort-request: 429\r\n",
+        ),
+        get("/fault/filter", "x-envoy-fault-delay-request: 0\r\n"),
+      ],
+    ),
+    (
+      "fault_route_aborts",
+      vec![
+        get("/fault/abort", ""),
+        get("/fault/grpc", grpc),
+        get("/fault/grpc", ""),
+        get("/fault/dry_run", ""),
+      ],
+    ),
+    (
+      "fault_route_delays",
+      vec![
+        get("/fault/slow", ""),
+        Step::new(
+          b"POST /fault/slow HTTP/1.1\r\nHost: fault.example.com\r\ncontent-length: 5\r\n\r\nhello",
+        ),
+        get("/fault/slow_abort", ""),
+      ],
+    ),
+    (
+      "fault_matchers_and_overflow",
+      vec![
+        get(
+          "/fault/matchers",
+          "x-envoy-downstream-service-node: n1\r\nx-match: 1\r\n",
+        ),
+        get("/fault/matchers", "x-match: 1\r\n"),
+        get("/fault/matchers", "x-envoy-downstream-service-node: n1\r\n"),
+        get("/fault/other_cluster", ""),
+        get("/fault/overflow", ""),
+      ],
+    ),
+  ]
+}
+
 fn local_ratelimit_cases() -> Vec<Case> {
   let get = |path: &str, extra: &str| req(path, &format!("Host: ratelimit.example.com\r\n{extra}"));
   let all = |path: &str| req(path, "Host: ratelimit-all.example.com\r\n");
@@ -3260,6 +3329,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(cors_cases());
   cases.extend(local_ratelimit_cases());
   cases.extend(rbac_cases());
+  cases.extend(fault_cases());
   cases.extend(stream_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());

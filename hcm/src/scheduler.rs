@@ -74,6 +74,12 @@ impl FilterScheduler {
   }
 }
 
+impl Wake for FilterScheduler {
+  fn wake(&self, event_id: u64) {
+    self.commit(event_id);
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -107,6 +113,14 @@ mod tests {
     let events = Arc::new(FilterEvents::default());
     FilterScheduler::new(Arc::downgrade(&events), 1, 0).commit(1);
     assert_eq!(events.take(), [(1, 0, 1)]);
+  }
+
+  #[test]
+  fn a_scheduler_wakes_as_a_timer_s_waker() {
+    let events = Arc::new(FilterEvents::default());
+    let waker: Arc<dyn Wake> = Arc::new(FilterScheduler::new(Arc::downgrade(&events), 2, 1));
+    waker.wake(5);
+    assert_eq!(events.take(), [(2, 1, 5)]);
   }
 
   #[test]

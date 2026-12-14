@@ -85,7 +85,7 @@ pub struct Backend {
 
 impl Backend {
   pub fn start() -> Self {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = bind_unique();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let log = requests.clone();
@@ -95,7 +95,7 @@ impl Backend {
         std::thread::spawn(move || serve(conn, &log));
       }
     });
-    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp = bind_unique();
     let tcp_port = tcp.local_addr().unwrap().port();
     let log = requests.clone();
     std::thread::spawn(move || {
@@ -104,7 +104,7 @@ impl Backend {
         std::thread::spawn(move || serve_tcp(conn, &log));
       }
     });
-    let h2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let h2 = bind_unique();
     let h2_port = h2.local_addr().unwrap().port();
     let log = requests.clone();
     std::thread::spawn(move || {
@@ -671,19 +671,26 @@ impl Drop for Envoy {
 
 /// A free port that no other caller in this process got, as Envoy's listeners are given ports
 /// before any of them binds.
-fn free_port() -> u16 {
+/// A listener on a port no other listener or [`free_port`] of the process was given, so a port
+/// given to an Envoy that has yet to bind it is never taken by a backend of a test running at the
+/// same time.
+fn bind_unique() -> TcpListener {
   static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
+  // Holding the listeners of ports given before keeps the kernel from giving them again.
+  let mut taken = Vec::new();
   loop {
-    let port = TcpListener::bind("127.0.0.1:0")
-      .unwrap()
-      .local_addr()
-      .unwrap()
-      .port();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     if GIVEN.lock().unwrap().insert(port) {
-      return port;
+      return listener;
     }
+    taken.push(listener);
   }
+}
+
+fn free_port() -> u16 {
+  bind_unique().local_addr().unwrap().port()
 }
 
 impl Envoy {
@@ -793,6 +800,7 @@ impl Envoy {
         return Err(format!("envoy did not become ready:\n{}", envoy.log()));
       }
       if let Ok(mut c) = TcpStream::connect(("127.0.0.1", admin_port)) {
+        let _ = c.set_read_timeout(Some(Duration::from_secs(1)));
         let _ = c.write_all(b"GET /ready HTTP/1.1\r\nhost: admin\r\nconnection: close\r\n\r\n");
         let mut out = String::new();
         let _ = c.read_to_string(&mut out);
@@ -1805,6 +1813,75 @@ const ROUTE_CONFIG: &str = r#"route_config:
           config: {}
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: fault
+    domains: ["fault.example.com"]
+    routes:
+    - match: {prefix: "/fault/filter"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        fault:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/fault/abort"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        fault:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+          abort:
+            http_status: 503
+            percentage: {numerator: 100}
+            response_body: injected
+            response_headers_to_add:
+            - header: {key: x-fault, value: route}
+          filter_metadata: {level: route}
+    - match: {prefix: "/fault/grpc"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        fault:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+          abort: {grpc_status: 14, percentage: {numerator: 100}}
+    - match: {prefix: "/fault/dry_run"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        fault:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+          abort: {http_status: 500, percentage: {numerator: 100}, dry_run: true}
+    - match: {prefix: "/fault/slow_abort"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        fault:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+          delay: {fixed_delay: 0.02s, percentage: {numerator: 100}}
+          abort: {http_status: 418, percentage: {numerator: 100}}
+    - match: {prefix: "/fault/slow"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        fault:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+          delay: {fixed_delay: 0.01s, percentage: {numerator: 100}}
+    - match: {prefix: "/fault/matchers"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        fault:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+          abort: {http_status: 502, percentage: {numerator: 100}}
+          upstream_cluster: backend
+          downstream_nodes: [n1]
+          headers: [{name: x-match, present_match: true}]
+    - match: {prefix: "/fault/other_cluster"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        fault:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+          abort: {http_status: 502, percentage: {numerator: 100}}
+          upstream_cluster: elsewhere
+    - match: {prefix: "/fault/overflow"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        fault:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+          abort: {http_status: 503, percentage: {numerator: 100}}
+          max_active_faults: 0
   - name: mutations
     domains: ["mutations.example.com"]
     typed_per_filter_config:
@@ -2577,19 +2654,19 @@ const ACCESS_LOG_FORMAT: &str = concat!(
    %UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT% m=%DYNAMIC_METADATA(recorder:tag)% \
    %DYNAMIC_METADATA(recorder:l:2)% %DYNAMIC_METADATA(recorder:l):4% %DYNAMIC_METADATA(recorder)% \
    %DYNAMIC_METADATA(envoy.lb)% rbac=%DYNAMIC_METADATA(envoy.filters.http.rbac)% \
-   %DYNAMIC_METADATA(envoy.common)% fs=%FILTER_STATE(recorder.fs:PLAIN)% \
-   %FILTER_STATE(recorder.fs):4% %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% \
-   %FILTER_STATE(recorder.obj)% cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% \
-   ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% \
-   %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% \
-   up=%UPSTREAM_PROTOCOL% cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% \
-   cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% \
-   cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)% rrc=%ROUTE_RESOLUTION_COUNT% \
-   rrt=%ROUTE_RESOLUTION_TIME_US% prd=%UPSTREAM_CONNECTION_POOL_READY_DURATION% \
-   ct=%DOWNSTREAM_DETECTED_CLOSE_TYPE% %UPSTREAM_DETECTED_CLOSE_TYPE% \
-   %DOWNSTREAM_LOCAL_CLOSE_REASON% %DOWNSTREAM_TRANSPORT_FAILURE_REASON% \
-   %UPSTREAM_LOCAL_CLOSE_REASON% %ROUNDTRIP_DURATION% %BYTES_RETRANSMITTED% \
-   %PACKETS_RETRANSMITTED% ",
+   %DYNAMIC_METADATA(envoy.common)% fault=%DYNAMIC_METADATA(fault)% \
+   fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.fs):4% \
+   %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% %FILTER_STATE(recorder.obj)% \
+   cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% \
+   %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% \
+   q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% up=%UPSTREAM_PROTOCOL% \
+   cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% \
+   cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)% \
+   rrc=%ROUTE_RESOLUTION_COUNT% rrt=%ROUTE_RESOLUTION_TIME_US% \
+   prd=%UPSTREAM_CONNECTION_POOL_READY_DURATION% ct=%DOWNSTREAM_DETECTED_CLOSE_TYPE% \
+   %UPSTREAM_DETECTED_CLOSE_TYPE% %DOWNSTREAM_LOCAL_CLOSE_REASON% \
+   %DOWNSTREAM_TRANSPORT_FAILURE_REASON% %UPSTREAM_LOCAL_CLOSE_REASON% %ROUNDTRIP_DURATION% \
+   %BYTES_RETRANSMITTED% %PACKETS_RETRANSMITTED% ",
   r#"co=%COALESCE({"operators":[{"command":"REQ","param":"x-missing"},{"command":"RESP","param":"content-type","max_length":4},"RESPONSE_CODE"]}):3%"#,
   "\n"
 );
@@ -2819,6 +2896,19 @@ http_filters:
           permissions: [{{any: true}}]
           principals:
           - direct_remote_ip: {{address_prefix: 127.0.0.0, prefix_len: 8}}
+- name: fault
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+    abort:
+      header_abort: {{}}
+      percentage: {{numerator: 100}}
+      response_headers_to_add:
+      - header: {{key: x-fault, value: "%REQ(x-in)% %RESPONSE_CODE% %RESPONSE_FLAGS%"}}
+    delay:
+      header_delay: {{}}
+      percentage: {{numerator: 100}}
+    filter_metadata: {{level: filter}}
 - name: envoy.filters.http.router
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

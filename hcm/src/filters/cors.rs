@@ -555,6 +555,7 @@ mod tests {
     let mut env = FakeConfigEnv::default();
     let ctx = FactoryContext {
       stat_prefix: "ingress",
+      ..FactoryContext::default()
     };
     let factory = scoped(&mut env, || new_factory(&ctx, &[]).unwrap());
     let names: Vec<_> = env.defined.iter().map(|(_, n)| n.as_str()).collect();

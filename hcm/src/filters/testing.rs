@@ -4,6 +4,7 @@ use crate::filter::{
   BodyKind,
   Direction,
   FilterCallbacks,
+  FilterScheduler,
   HeaderKind,
   HeaderMap,
   LocalReply,
@@ -181,5 +182,9 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn set_response_flag(&mut self, flag: ResponseFlag) {
     self.flags.push(flag);
+  }
+
+  fn new_scheduler(&mut self) -> Option<FilterScheduler> {
+    Some(FilterScheduler::new(std::sync::Weak::new(), 0, 0))
   }
 }
