@@ -951,7 +951,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     if !std::mem::replace(&mut self.handshake_read, true) {
       self.read_handshake(envoy);
     }
-    let data = flatten(envoy.get_read_buffer_chunks().0);
+    let data = with_flat(envoy.get_read_buffer_chunks().0, <[u8]>::to_vec);
     envoy.drain_read_buffer(data.len());
     let actions = scoped(envoy, || {
       self.connection.on_downstream_data(&data, end_stream)
@@ -1040,9 +1040,10 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     end_stream: bool,
   ) {
     if let Some(id) = self.local_id(connection_id) {
-      let data = flatten(data);
-      let actions = scoped(envoy, || {
-        self.connection.on_upstream_data(id, &data, end_stream)
+      let actions = with_flat(data, |data| {
+        scoped(envoy, || {
+          self.connection.on_upstream_data(id, data, end_stream)
+        })
       });
       self.run(envoy, actions);
     }
@@ -1273,12 +1274,18 @@ fn scoped<ENF: EnvoyNetworkFilter, R>(envoy: &mut ENF, f: impl FnOnce() -> R) ->
   downstream::scoped(&mut Downstream(envoy), f)
 }
 
-fn flatten(chunks: Vec<EnvoyBuffer>) -> Vec<u8> {
-  let mut data = Vec::with_capacity(chunks.iter().map(|c| c.as_slice().len()).sum());
-  for c in &chunks {
-    data.extend_from_slice(c.as_slice());
+/// Runs `f` on the chunks as one slice: a single chunk is passed as it is, and several are joined.
+fn with_flat<R>(chunks: Vec<EnvoyBuffer>, f: impl FnOnce(&[u8]) -> R) -> R {
+  match chunks.as_slice() {
+    [one] => f(one.as_slice()),
+    _ => {
+      let mut data = Vec::with_capacity(chunks.iter().map(|c| c.as_slice().len()).sum());
+      for c in &chunks {
+        data.extend_from_slice(c.as_slice());
+      }
+      f(&data)
+    },
   }
-  data
 }
 
 /// Builds a default `T` changed by `f`, for the generated protos, which are non-exhaustive.

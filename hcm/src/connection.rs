@@ -19369,6 +19369,7 @@ content-length: 10
       measure_h2("h2_get", 0, 0, 1, OK);
       measure_h2("h2_get_100_open", 0, 0, 100, OK);
       measure_h2("h2_get_30_headers", 30, 0, 1, OK);
+      measure_h2("h2_resp_64k", 0, 0, 1, &body_response(65536));
       measure_h2("h2_post_1k", 0, 1024, 1, &body_response(1024));
       measure_h2("h2_post_16k", 0, 16384, 1, &body_response(16384));
       measure_h2("h2_post_64k", 0, 65536, 1, &body_response(65536));
