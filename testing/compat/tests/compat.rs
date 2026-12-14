@@ -2102,6 +2102,12 @@ fn cors_cases() -> Vec<Case> {
 fn local_ratelimit_cases() -> Vec<Case> {
   let get = |path: &str, extra: &str| req(path, &format!("Host: ratelimit.example.com\r\n{extra}"));
   let all = |path: &str| req(path, "Host: ratelimit-all.example.com\r\n");
+  let route = |path: &str, extra: &str| {
+    req(
+      path,
+      &format!("Host: ratelimit-route.example.com\r\n{extra}"),
+    )
+  };
   vec![
     (
       "local_ratelimit_filter_level",
@@ -2173,6 +2179,41 @@ fn local_ratelimit_cases() -> Vec<Case> {
         get("/rl/stream_done", "x-user: a\r\nx-cost: 1\r\n"),
         get("/rl/stream_done", "x-refund: a\r\n"),
         get("/rl/stream_done", "x-user: a\r\n"),
+      ],
+    ),
+    (
+      "local_ratelimit_route_rate_limits",
+      vec![
+        route("/rlr/override", "x-user: a\r\nx-tier: gold\r\n"),
+        route("/rlr/override", "x-user: a\r\nx-tier: gold\r\n"),
+        route("/rlr/override", "x-user: b\r\nx-tier: gold\r\n"),
+        route("/rlr/override", "x-user: b\r\nx-tier: gold\r\n"),
+        route("/rlr/include", "x-user: b\r\nx-tier: gold\r\n"),
+        route("/rlr/include", "x-user: b\r\nx-tier: gold\r\n"),
+        route("/rlr/include", "x-user: a\r\n"),
+        route("/rlr/include", "x-user: a\r\n"),
+      ],
+    ),
+    (
+      "local_ratelimit_virtual_host_rate_limits",
+      vec![
+        route("/rlr/vh_only", "x-user: a\r\nx-tier: gold\r\n"),
+        route("/rlr/vh_only", "x-user: a\r\nx-tier: gold\r\n"),
+        route("/rlr/ignore", "x-user: a\r\nx-tier: gold\r\n"),
+        route("/rlr/ignore", "x-user: a\r\nx-tier: gold\r\n"),
+        route("/rlr/ignore", "x-user: a\r\nx-tier: gold\r\n"),
+        route("/rlr/vh_included", "x-user: b\r\nx-tier: gold\r\n"),
+        route("/rlr/vh_included", "x-user: b\r\nx-tier: gold\r\n"),
+      ],
+    ),
+    (
+      "local_ratelimit_route_rate_limit_stages",
+      vec![
+        route("/rlr/stage", "x-user: b\r\nx-tier: gold\r\n"),
+        route("/rlr/stage", "x-user: b\r\nx-tier: gold\r\n"),
+        route("/rlr/stage", "x-user: a\r\nx-tier: gold\r\n"),
+        route("/rlr/stage", "x-user: a\r\nx-tier: gold\r\n"),
+        route("/rlr/stage", "x-tier: gold\r\n"),
       ],
     ),
   ]

@@ -4054,3 +4054,73 @@ fn snapshots_outlive_replaced_tables() {
   assert_eq!(cluster(&after), "new");
   assert!(!Arc::ptr_eq(&before, &after));
 }
+
+#[test]
+#[allow(deprecated)]
+fn rate_limits_of_routes_and_virtual_hosts() {
+  use envoy_types::pb::envoy::config::route::v3::rate_limit::action::{
+    ActionSpecifier,
+    GenericKey,
+  };
+  use envoy_types::pb::envoy::config::route::v3::rate_limit::Action as RateLimitAction;
+  use envoy_types::pb::envoy::config::route::v3::RateLimit;
+  let rate_limit = |value: &str| {
+    with(|r: &mut RateLimit| {
+      r.actions = vec![with(|a: &mut RateLimitAction| {
+        a.action_specifier = Some(ActionSpecifier::GenericKey(with(|g: &mut GenericKey| {
+          g.descriptor_value = value.to_string()
+        })))
+      })]
+    })
+  };
+  let mut vh = vhost(
+    "vh",
+    &["*"],
+    vec![
+      route(
+        prefix("/included"),
+        forward(|a| {
+          a.rate_limits = vec![rate_limit("route")];
+          a.include_vh_rate_limits = Some(with(|b: &mut BoolValue| b.value = true));
+        }),
+      ),
+      route(prefix("/plain"), to("c")),
+      route(
+        prefix("/direct"),
+        Action::DirectResponse(with(|d: &mut DirectResponseAction| d.status = 200)),
+      ),
+    ],
+  );
+  vh.rate_limits = vec![rate_limit("vh")];
+  let t = table(vec![vh.clone()]);
+  let limits = |path: &str| {
+    let s = t.route(&req("a", path), 0).unwrap();
+    t.rate_limits(&s).map(|r| {
+      (
+        r.route.is_empty(),
+        r.virtual_host.is_empty(),
+        r.include_virtual_host,
+      )
+    })
+  };
+  assert_eq!(limits("/included"), Some((false, false, true)));
+  assert_eq!(limits("/plain"), Some((true, false, false)));
+  assert_eq!(limits("/direct"), None);
+
+  let error = |vh: VirtualHostProto| RouteTable::new(&config(vec![vh])).err().unwrap();
+  let mut invalid = vh.clone();
+  invalid.rate_limits = vec![RateLimit::default()];
+  assert!(
+    error(invalid).contains("RateLimitValidationError.Actions"),
+    "virtual host"
+  );
+  let mut invalid = vh;
+  invalid.routes[1] = route(
+    prefix("/plain"),
+    forward(|a| a.rate_limits = vec![RateLimit::default()]),
+  );
+  assert!(
+    error(invalid).contains("RateLimitValidationError.Actions"),
+    "route"
+  );
+}

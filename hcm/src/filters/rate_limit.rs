@@ -9,6 +9,7 @@ use crate::request_headers::CidrRange;
 use crate::router::matcher::{headers_match, HeaderMatcher, QueryParameterMatcher};
 use envoy_types::pb::envoy::config::route::v3::rate_limit::action::meta_data::Source;
 use envoy_types::pb::envoy::config::route::v3::rate_limit::action::ActionSpecifier;
+use envoy_types::pb::envoy::config::route::v3::rate_limit::r#override::OverrideSpecifier;
 use envoy_types::pb::envoy::config::route::v3::rate_limit::XRateLimitOption;
 use envoy_types::pb::envoy::config::route::v3::RateLimit;
 use envoy_types::pb::envoy::r#type::metadata::v3::metadata_key::path_segment::Segment;
@@ -569,46 +570,90 @@ fn action(
   })
 }
 
+/// Validates a rate limit as its constraints say.
+fn validate(c: &RateLimit) -> Result<(), String> {
+  const M: &str = "RateLimit";
+  if c.stage.is_some_and(|s| s.value > 10) {
+    return Err(invalid(
+      M,
+      "Stage",
+      "value must be less than or equal to 10",
+    ));
+  }
+  if c.actions.is_empty() {
+    return Err(invalid(
+      M,
+      "Actions",
+      "value must contain at least 1 item(s)",
+    ));
+  }
+  if let Some(o) = &c.limit {
+    const O: &str = "RateLimit_Override";
+    match &o.override_specifier {
+      None => {
+        return Err(embedded(
+          M,
+          "Limit",
+          invalid(O, "OverrideSpecifier", "value is required"),
+        ))
+      },
+      Some(OverrideSpecifier::DynamicMetadata(d)) => {
+        metadata_key(
+          "RateLimit_Override_DynamicMetadata",
+          d.metadata_key.as_ref(),
+        )
+        .map_err(|e| embedded(M, "Limit", embedded(O, "DynamicMetadata", e)))?;
+      },
+      Some(_) => {},
+    }
+  }
+  if let Some(h) = &c.hits_addend {
+    let addend_error = |field: &str, reason: &str| {
+      embedded(
+        M,
+        "HitsAddend",
+        invalid("RateLimit_HitsAddend", field, reason),
+      )
+    };
+    if h.number.is_some_and(|n| n.value > 1_000_000_000) {
+      return Err(addend_error(
+        "Number",
+        "value must be less than or equal to 1000000000",
+      ));
+    }
+    if !h.format.is_empty() && !h.format.starts_with('%') {
+      return Err(addend_error("Format", "value does not have prefix \"%\""));
+    }
+    if !h.format.is_empty() && !h.format.ends_with('%') {
+      return Err(addend_error("Format", "value does not have suffix \"%\""));
+    }
+  }
+  Ok(())
+}
+
+fn actions(c: &RateLimit) -> Result<Vec<Action>, String> {
+  c.actions
+    .iter()
+    .enumerate()
+    .map(|(i, a)| {
+      action(a).map_err(|e| {
+        if e.contains("ValidationError.") {
+          embedded("RateLimit", &format!("Actions[{i}]"), e)
+        } else {
+          e
+        }
+      })
+    })
+    .collect()
+}
+
 impl Policy {
   /// `RateLimitPolicy` of a filter, which takes no `limit`.
   fn new(c: &RateLimit) -> Result<Self, String> {
-    const M: &str = "RateLimit";
-    if c.stage.is_some_and(|s| s.value > 10) {
-      return Err(invalid(
-        M,
-        "Stage",
-        "value must be less than or equal to 10",
-      ));
-    }
-    if c.actions.is_empty() {
-      return Err(invalid(
-        M,
-        "Actions",
-        "value must contain at least 1 item(s)",
-      ));
-    }
+    validate(c)?;
     let mut hits = HitsAddend::None;
     let mut is_negative_hits = false;
     if let Some(h) = &c.hits_addend {
-      let addend_error = |field: &str, reason: &str| {
-        embedded(
-          M,
-          "HitsAddend",
-          invalid("RateLimit_HitsAddend", field, reason),
-        )
-      };
-      if h.number.is_some_and(|n| n.value > 1_000_000_000) {
-        return Err(addend_error(
-          "Number",
-          "value must be less than or equal to 1000000000",
-        ));
-      }
-      if !h.format.is_empty() && !h.format.starts_with('%') {
-        return Err(addend_error("Format", "value does not have prefix \"%\""));
-      }
-      if !h.format.is_empty() && !h.format.ends_with('%') {
-        return Err(addend_error("Format", "value does not have suffix \"%\""));
-      }
       hits = match (h.format.is_empty(), h.number) {
         (false, None) => {
           let f = Format::parse(&h.format, true)?;
@@ -628,22 +673,8 @@ impl Policy {
     if c.limit.is_some() {
       return Err("'limit' field is not supported".to_string());
     }
-    let actions = c
-      .actions
-      .iter()
-      .enumerate()
-      .map(|(i, a)| {
-        action(a).map_err(|e| {
-          if e.contains("ValidationError.") {
-            embedded(M, &format!("Actions[{i}]"), e)
-          } else {
-            e
-          }
-        })
-      })
-      .collect::<Result<_, _>>()?;
     Ok(Self {
-      actions,
+      actions: actions(c)?,
       hits_addend: hits,
       is_negative_hits,
       apply_on_stream_done: c.apply_on_stream_done,
@@ -653,16 +684,13 @@ impl Policy {
 
   /// Adds the descriptor of the actions, unless one fails.
   fn populate(&self, r: &Request, out: &mut Vec<Descriptor>) {
-    let mut d = Descriptor::default();
-    for a in &self.actions {
-      if let Some((key, value)) = a.populate(r).map(Option::unwrap_or_default) {
-        if !key.is_empty() {
-          d.entries.push((key, value));
-        }
-      } else {
-        return;
-      }
-    }
+    let Some(entries) = entries(&self.actions, r) else {
+      return;
+    };
+    let mut d = Descriptor {
+      entries,
+      ..Default::default()
+    };
     match &self.hits_addend {
       HitsAddend::None => {},
       HitsAddend::Number(n) => d.hits_addend = Some(*n),
@@ -688,6 +716,67 @@ impl Policy {
 fn hits_addend(v: &[u8]) -> Option<u64> {
   let n: f64 = std::str::from_utf8(v).ok()?.trim_ascii().parse().ok()?;
   (0.0 ..= MAX_HITS_ADDEND).contains(&n).then_some(n as u64)
+}
+
+/// `RateLimitPolicyEntryImpl`: a rate limit of a route or virtual host, whose descriptors have
+/// only entries, as the local rate limit filter takes them.
+#[derive(Debug)]
+struct RoutePolicy {
+  stage: u32,
+  disable_key: bool,
+  actions: Vec<Action>,
+  x_ratelimit_option: XRateLimitOption,
+}
+
+/// `RateLimitPolicyImpl`: the rate limits of a route or virtual host.
+#[derive(Debug, Default)]
+pub struct RoutePolicies(Vec<RoutePolicy>);
+
+impl RoutePolicies {
+  pub fn new(c: &[RateLimit]) -> Result<Self, String> {
+    c.iter()
+      .map(|r| {
+        validate(r)?;
+        Ok(RoutePolicy {
+          stage: r.stage.map_or(0, |s| s.value),
+          disable_key: !r.disable_key.is_empty(),
+          actions: actions(r)?,
+          x_ratelimit_option: XRateLimitOption::try_from(r.x_ratelimit_option).unwrap_or_default(),
+        })
+      })
+      .collect::<Result<_, String>>()
+      .map(Self)
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.0.is_empty()
+  }
+
+  /// Adds the descriptors of the rate limits of `stage` without a `disable_key`, as the local
+  /// rate limit filter takes them.
+  pub fn populate_local(&self, r: &Request, stage: u32, out: &mut Vec<Descriptor>) {
+    for p in self.0.iter().filter(|p| p.stage == stage && !p.disable_key) {
+      if let Some(entries) = entries(&p.actions, r) {
+        out.push(Descriptor {
+          entries,
+          x_ratelimit_option: p.x_ratelimit_option,
+          ..Default::default()
+        });
+      }
+    }
+  }
+}
+
+/// The entries of the actions, without those of empty keys, unless one fails.
+fn entries(actions: &[Action], r: &Request) -> Option<Vec<(String, Vec<u8>)>> {
+  let mut out = Vec::new();
+  for a in actions {
+    let (key, value) = a.populate(r)?.unwrap_or_default();
+    if !key.is_empty() {
+      out.push((key, value));
+    }
+  }
+  Some(out)
 }
 
 /// `RateLimitConfig`: the rate limits of a filter.
@@ -738,7 +827,12 @@ mod tests {
     RemoteAddress,
     SourceCluster,
   };
-  use envoy_types::pb::envoy::config::route::v3::rate_limit::{Action as ActionProto, HitsAddend};
+  use envoy_types::pb::envoy::config::route::v3::rate_limit::{
+    r#override,
+    Action as ActionProto,
+    HitsAddend,
+    Override,
+  };
   use envoy_types::pb::envoy::config::route::v3::{
     query_parameter_matcher as query_matcher,
     HeaderMatcher as HeaderMatcherProto,
@@ -818,20 +912,48 @@ mod tests {
   }
 
   impl Stream {
-    fn populate(&self, limits: &[RateLimit], on_stream_done: bool) -> Vec<Descriptor> {
-      let info = StreamInfo {
-        remote: self.remote,
-        dynamic_metadata: self.dynamic_metadata.as_ref(),
-        ..Default::default()
-      };
-      let r = Request {
+    fn request(&self) -> Request<'_> {
+      Request {
         headers: &self.headers,
         response_headers: self.response.as_ref(),
-        info,
+        info: StreamInfo {
+          remote: self.remote,
+          dynamic_metadata: self.dynamic_metadata.as_ref(),
+          ..Default::default()
+        },
         cluster: self.cluster,
         route_metadata: self.route_metadata.as_ref(),
-      };
-      Policies::new(limits).unwrap().populate(&r, on_stream_done)
+      }
+    }
+
+    fn populate(&self, limits: &[RateLimit], on_stream_done: bool) -> Vec<Descriptor> {
+      Policies::new(limits)
+        .unwrap()
+        .populate(&self.request(), on_stream_done)
+    }
+
+    /// The entries and `x_ratelimit_option` of the descriptors of a route's rate limits.
+    fn populate_local(
+      &self,
+      limits: &[RateLimit],
+      stage: u32,
+    ) -> Vec<(Vec<(String, String)>, XRateLimitOption)> {
+      let mut out = Vec::new();
+      RoutePolicies::new(limits)
+        .unwrap()
+        .populate_local(&self.request(), stage, &mut out);
+      out
+        .into_iter()
+        .map(|d| {
+          assert_eq!(d.hits_addend, None);
+          let entries = d
+            .entries
+            .into_iter()
+            .map(|(k, v)| (k, String::from_utf8(v).unwrap()))
+            .collect();
+          (entries, d.x_ratelimit_option)
+        })
+        .collect()
     }
 
     /// The entries of the descriptors of one rate limit with `actions`.
@@ -1229,6 +1351,111 @@ mod tests {
     assert!(Policies::default().is_empty());
   }
 
+  fn static_limit() -> Override {
+    with(|o: &mut Override| {
+      o.override_specifier = Some(OverrideSpecifier::RateLimit(Default::default()))
+    })
+  }
+
+  fn dynamic_limit(key: Option<MetadataKey>) -> Override {
+    with(|o: &mut Override| {
+      o.override_specifier = Some(OverrideSpecifier::DynamicMetadata(with(
+        |d: &mut r#override::DynamicMetadata| d.metadata_key = key,
+      )))
+    })
+  }
+
+  #[test]
+  #[allow(deprecated)]
+  fn route_rate_limits_take_stages_disable_keys_and_limits() {
+    let s = stream(&[("x-user", "a")]);
+    let staged = |stage: u32, actions| {
+      with(|r: &mut RateLimit| {
+        *r = rate_limit(actions);
+        r.stage = Some(with(|v: &mut UInt32Value| v.value = stage));
+      })
+    };
+    let limits = [
+      with(|r: &mut RateLimit| {
+        *r = rate_limit(vec![
+          request_headers("x-user", "user", false),
+          request_headers("x-absent", "absent", true),
+          generic_key("v", "", ""),
+        ]);
+        r.limit = Some(static_limit());
+        r.hits_addend = Some(with(|h: &mut HitsAddend| {
+          h.number = Some(with(|v: &mut UInt64Value| v.value = 3))
+        }));
+        r.x_ratelimit_option = XRateLimitOption::Off as i32;
+      }),
+      staged(1, vec![generic_key("one", "", "")]),
+      with(|r: &mut RateLimit| {
+        *r = staged(1, vec![generic_key("disabled", "", "")]);
+        r.disable_key = "k".to_string();
+      }),
+      rate_limit(vec![request_headers("x-absent", "absent", false)]),
+      with(|r: &mut RateLimit| {
+        *r = rate_limit(vec![generic_key("dynamic", "", "")]);
+        r.limit = Some(dynamic_limit(metadata_key("ns", &["a"])));
+      }),
+    ];
+    let pairs = |p: &[(&str, &str)]| {
+      p.iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+      s.populate_local(&limits, 0),
+      [
+        (
+          pairs(&[("user", "a"), ("generic_key", "v")]),
+          XRateLimitOption::Off
+        ),
+        (
+          pairs(&[("generic_key", "dynamic")]),
+          XRateLimitOption::Unspecified
+        ),
+      ]
+    );
+    assert_eq!(
+      s.populate_local(&limits, 1),
+      [(
+        pairs(&[("generic_key", "one")]),
+        XRateLimitOption::Unspecified
+      )]
+    );
+    assert_eq!(s.populate_local(&limits, 10), []);
+    assert!(RoutePolicies::new(&[]).unwrap().is_empty());
+    assert!(!RoutePolicies::new(&limits).unwrap().is_empty());
+
+    let error = |r: RateLimit| {
+      RoutePolicies::new(&[rate_limit(vec![generic_key("v", "", "")]), r])
+        .err()
+        .unwrap()
+    };
+    assert_eq!(
+      error(staged(11, vec![generic_key("v", "", "")])),
+      "RateLimitValidationError.Stage: value must be less than or equal to 10"
+    );
+    assert_eq!(
+      error(rate_limit(vec![])),
+      "RateLimitValidationError.Actions: value must contain at least 1 item(s)"
+    );
+    assert!(error(with(|r: &mut RateLimit| {
+      *r = rate_limit(vec![generic_key("v", "", "")]);
+      r.limit = Some(Default::default());
+    }))
+    .contains("OverrideSpecifier: value is required"));
+    assert!(error(rate_limit(vec![request_headers("", "k", false)]))
+      .contains("RateLimitValidationError.Actions[0]: embedded message failed validation"));
+    assert_eq!(
+      error(rate_limit(vec![ActionSpecifier::Extension(
+        Default::default()
+      )])),
+      "rate limit action extension '' is not supported"
+    );
+  }
+
   #[test]
   fn invalid_rate_limits_are_rejected() {
     let error = |r: RateLimit| Policies::new(&[rate_limit(vec![]), r]).err().unwrap();
@@ -1358,7 +1585,21 @@ mod tests {
     );
     assert_eq!(
       limit(&|r| r.limit = Some(Default::default())),
+      "RateLimitValidationError.Limit: embedded message failed validation | caused by \
+       RateLimit_OverrideValidationError.OverrideSpecifier: value is required"
+    );
+    assert_eq!(
+      limit(&|r| r.limit = Some(static_limit())),
       "'limit' field is not supported"
+    );
+    assert!(limit(&|r| r.limit = Some(dynamic_limit(None))).contains(
+      "RateLimitValidationError.Limit: embedded message failed validation | caused by \
+       RateLimit_OverrideValidationError.DynamicMetadata: embedded message failed validation | \
+       caused by RateLimit_Override_DynamicMetadataValidationError.MetadataKey: value is required"
+    ));
+    assert!(
+      limit(&|r| r.limit = Some(dynamic_limit(metadata_key("", &["a"]))))
+        .contains("MetadataKeyValidationError.Key")
     );
     let hits = |f: &dyn Fn(&mut HitsAddend)| {
       limit(&|r| r.hits_addend = Some(with(|h: &mut HitsAddend| f(h))))

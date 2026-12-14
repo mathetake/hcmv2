@@ -61,7 +61,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
     note(
       "virtual_host",
       &[
-        ("rate_limits", set(&vh.rate_limits)),
         ("cors", set(&vh.cors)),
         (
           "retry_policy_typed_config",
@@ -86,8 +85,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
               "retry_policy_typed_config",
               set(&a.retry_policy_typed_config),
             ),
-            ("rate_limits", set(&a.rate_limits)),
-            ("include_vh_rate_limits", set(&a.include_vh_rate_limits)),
             ("cors", set(&a.cors)),
             (
               "upgrade_configs.connect_config (CONNECT-UDP)",

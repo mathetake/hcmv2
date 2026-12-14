@@ -177,6 +177,11 @@ pub trait FilterCallbacks {
   fn route_metadata(&self) -> Option<&Metadata> {
     None
   }
+  /// The `rate_limits` of the stream's route and its virtual host, as last picked, if the route
+  /// forwards.
+  fn route_rate_limits(&self) -> Option<crate::router::RouteRateLimits<'_>> {
+    None
+  }
   /// What the stream's info says as of now, with its route as last picked.
   fn stream_info(&self) -> Option<StreamInfo<'_>> {
     None

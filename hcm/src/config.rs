@@ -1618,10 +1618,7 @@ mod tests {
       })
     };
     let mut ignored = route_config(&["b"]);
-    #[allow(deprecated)]
-    {
-      ignored.virtual_hosts[0].rate_limits = vec![Default::default()];
-    }
+    ignored.virtual_hosts[0].retry_policy_typed_config = Some(Default::default());
     let scoped = |f: &dyn Fn(&mut ScopedRoutes)| {
       let mut hcm = base();
       hcm.route_specifier = Some(RouteSpecifier::ScopedRoutes(with(
@@ -1687,7 +1684,10 @@ mod tests {
     );
     assert_eq!(c.route_config, RouteConfiguration::default());
     assert_eq!(c.rds, None);
-    assert_eq!(c.ignored_route_fields, ["virtual_host.rate_limits"]);
+    assert_eq!(
+      c.ignored_route_fields,
+      ["virtual_host.retry_policy_typed_config"]
+    );
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
     assert_eq!(parse(&base()).unwrap().scoped_routes, None);
 

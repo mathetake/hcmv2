@@ -17,6 +17,7 @@ pub mod scoped;
 mod uri_template;
 
 use crate::filter_state::FilterState;
+use crate::filters::rate_limit::RoutePolicies;
 use crate::format::{Context, Format, Formatter, StreamInfo};
 use crate::headers::HeaderMap;
 use cluster_specifier::ClusterPlugin;
@@ -187,6 +188,7 @@ struct VirtualHost {
   mirrors: Vec<mirror::MirrorPolicy>,
   /// `virtual_clusters`: names and the headers that pick them.
   virtual_clusters: Vec<(String, Vec<HeaderMatcher>)>,
+  rate_limits: RoutePolicies,
 }
 
 struct Route {
@@ -312,6 +314,16 @@ struct Forward {
   metadata_match: Option<Vec<u8>>,
   /// `priority: HIGH`.
   high_priority: bool,
+  rate_limits: RoutePolicies,
+  include_vh_rate_limits: bool,
+}
+
+/// The `rate_limits` of a route and its virtual host.
+pub struct RouteRateLimits<'a> {
+  pub route: &'a RoutePolicies,
+  pub virtual_host: &'a RoutePolicies,
+  /// `include_vh_rate_limits` of the route.
+  pub include_virtual_host: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1237,6 +1249,16 @@ impl RouteTable {
     }
   }
 
+  /// The `rate_limits` of the route and its virtual host, for a route that forwards.
+  pub fn rate_limits(&self, s: &Selected) -> Option<RouteRateLimits<'_>> {
+    let (_, f) = self.forward(s)?;
+    Some(RouteRateLimits {
+      route: &f.rate_limits,
+      virtual_host: &self.vhosts[s.vhost].rate_limits,
+      include_virtual_host: f.include_vh_rate_limits,
+    })
+  }
+
   /// The route's `metadata`; none for the virtual host's TLS redirect, as Envoy's
   /// `SslRedirectRoute` has.
   pub fn route_metadata(&self, s: &Selected) -> &Metadata {
@@ -1995,6 +2017,7 @@ impl VirtualHost {
           Ok((c.name.clone(), headers))
         })
         .collect::<Result<_, String>>()?,
+      rate_limits: RoutePolicies::new(&vh.rate_limits)?,
     })
   }
 
@@ -2527,6 +2550,8 @@ impl Forward {
       hash_policy: hash::HashPolicy::new(&ra.hash_policy)?,
       metadata_match: route_metadata.map(Message::encode_to_vec),
       high_priority: ra.priority == RoutingPriority::High as i32,
+      rate_limits: RoutePolicies::new(&ra.rate_limits)?,
+      include_vh_rate_limits: ra.include_vh_rate_limits.is_some_and(|v| v.value),
     })
   }
 }

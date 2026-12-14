@@ -12,6 +12,8 @@ use crate::filter::{
   RouteConfig,
   StreamInfo,
 };
+use crate::filters::rate_limit::RoutePolicies;
+use crate::router::RouteRateLimits;
 
 #[derive(Default)]
 pub struct FakeCallbacks {
@@ -33,6 +35,8 @@ pub struct FakeCallbacks {
   /// The monotonic clock of the stream's info, in nanoseconds.
   pub now_ns: u64,
   pub flags: Vec<ResponseFlag>,
+  /// The `rate_limits` of the route, of its virtual host, and `include_vh_rate_limits`.
+  pub rate_limits: Option<(RoutePolicies, RoutePolicies, bool)>,
 }
 
 impl FakeCallbacks {
@@ -118,6 +122,15 @@ impl FilterCallbacks for FakeCallbacks {
     Some(StreamInfo {
       now_ns: self.now_ns,
       ..StreamInfo::default()
+    })
+  }
+
+  fn route_rate_limits(&self) -> Option<RouteRateLimits<'_>> {
+    let (route, virtual_host, include_virtual_host) = self.rate_limits.as_ref()?;
+    Some(RouteRateLimits {
+      route,
+      virtual_host,
+      include_virtual_host: *include_virtual_host,
     })
   }
 
