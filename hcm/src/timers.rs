@@ -31,6 +31,9 @@ impl Timers for TimerService {
 pub struct TimerService {
   state: Mutex<State>,
   changed: Condvar,
+  /// How often the thread was told of an earlier deadline.
+  #[cfg(test)]
+  notified: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -52,6 +55,8 @@ impl TimerService {
     let service = Arc::new(Self {
       state: Mutex::new(State::default()),
       changed: Condvar::new(),
+      #[cfg(test)]
+      notified: std::sync::atomic::AtomicU64::new(0),
     });
     let runner = service.clone();
     std::thread::Builder::new()
@@ -67,10 +72,18 @@ impl TimerService {
     let mut st = self.state.lock().unwrap();
     st.next_handle += 1;
     let handle = st.next_handle;
+    // The thread sleeps until the earliest deadline, so only an earlier one needs to wake it.
+    let earlier = st.heap.peek().is_none_or(|&Reverse((first, _))| at < first);
     st.heap.push(Reverse((at, handle)));
     st.timers.insert(handle, (at, waker, event_id));
     drop(st);
-    self.changed.notify_one();
+    if earlier {
+      #[cfg(test)]
+      self
+        .notified
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      self.changed.notify_one();
+    }
     handle
   }
 
@@ -176,6 +189,22 @@ mod tests {
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
     assert_eq!(Arc::strong_count(&w), 1);
+  }
+
+  #[test]
+  fn only_an_earlier_deadline_wakes_the_thread() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let service = TimerService::start();
+    let (w, rx) = waker();
+    service.schedule(Duration::from_secs(60), w.clone(), 1);
+    assert_eq!(service.notified.load(Relaxed), 1);
+    for i in 0 .. 100 {
+      service.schedule(Duration::from_secs(61 + i), w.clone(), 2);
+    }
+    assert_eq!(service.notified.load(Relaxed), 1);
+    service.schedule(Duration::from_millis(10), w.clone(), 3);
+    assert_eq!(service.notified.load(Relaxed), 2);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 3);
   }
 
   #[test]

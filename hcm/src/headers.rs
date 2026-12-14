@@ -9,11 +9,26 @@
 use smallvec::SmallVec;
 
 #[derive(Clone, Copy, Debug)]
+/// A header in the buffer. Its `tag` is the length of the name, then the name's first byte, so
+/// that a lookup passes over most names without reading them.
 struct Entry {
   key: u32,
-  key_len: u32,
+  tag: u32,
   value: u32,
   value_len: u32,
+}
+
+impl Entry {
+  fn key_len(&self) -> u32 {
+    self.tag >> 8
+  }
+}
+
+/// The `tag` of a name, which is stored lower-cased.
+#[inline]
+fn tag_of(name: &[u8]) -> u32 {
+  debug_assert!(name.len() < 1 << 24);
+  (name.len() as u32) << 8 | u32::from(name.first().map_or(0, u8::to_ascii_lowercase))
 }
 
 /// The headers a map holds without allocating for them.
@@ -103,8 +118,14 @@ impl HeaderMap {
     self.entries.is_empty()
   }
 
+  /// Whether `e` is the header `key` names, in any case.
+  #[inline]
+  fn matches(&self, e: &Entry, key: &[u8]) -> bool {
+    e.tag == tag_of(key) && self.key_of(e).eq_ignore_ascii_case(key)
+  }
+
   fn key_of(&self, e: &Entry) -> &[u8] {
-    &self.data[e.key as usize .. (e.key + e.key_len) as usize]
+    &self.data[e.key as usize .. (e.key + e.key_len()) as usize]
   }
 
   fn value_of(&self, e: &Entry) -> &[u8] {
@@ -127,7 +148,7 @@ impl HeaderMap {
     self
       .entries
       .iter()
-      .position(|e| self.data[e.key as usize] != b':' || e.key_len == 0)
+      .position(|e| e.tag & 0xff != u32::from(b':'))
       .unwrap_or(self.entries.len())
   }
 
@@ -138,7 +159,7 @@ impl HeaderMap {
     self.data.extend_from_slice(value);
     Entry {
       key: start as u32,
-      key_len: key.len() as u32,
+      tag: tag_of(key),
       value: (start + key.len()) as u32,
       value_len: value.len() as u32,
     }
@@ -210,7 +231,7 @@ impl HeaderMap {
     let mut data = Vec::with_capacity(self.data.len() - self.garbage);
     for e in &mut self.entries {
       let key = data.len();
-      data.extend_from_slice(&self.data[e.key as usize .. (e.key + e.key_len) as usize]);
+      data.extend_from_slice(&self.data[e.key as usize .. (e.key + e.key_len()) as usize]);
       let value = data.len();
       data.extend_from_slice(&self.data[e.value as usize .. (e.value + e.value_len) as usize]);
       e.key = key as u32;
@@ -227,7 +248,7 @@ impl HeaderMap {
       self.replace_value(pos, value);
       let mut i = pos + 1;
       while i < self.entries.len() {
-        if name_eq(self.key_of(&self.entries[i]), key) {
+        if self.matches(&self.entries[i], key) {
           self.remove_at(i);
         } else {
           i += 1;
@@ -240,7 +261,7 @@ impl HeaderMap {
 
   fn remove_at(&mut self, i: usize) {
     let e = self.entries.remove(i);
-    self.garbage += (e.key_len + e.value_len) as usize;
+    self.garbage += (e.key_len() + e.value_len) as usize;
   }
 
   /// Adds a header Envoy keeps inline: a repeated value joins the first after `,`, as
@@ -304,10 +325,10 @@ impl HeaderMap {
     let (data, garbage) = (&self.data, &mut self.garbage);
     let before = self.entries.len();
     self.entries.retain(|e| {
-      let key = &data[e.key as usize .. (e.key + e.key_len) as usize];
+      let key = &data[e.key as usize .. (e.key + e.key_len()) as usize];
       let drop = f(key);
       if drop {
-        *garbage += (e.key_len + e.value_len) as usize;
+        *garbage += (e.key_len() + e.value_len) as usize;
       }
       !drop
     });
@@ -317,17 +338,14 @@ impl HeaderMap {
   }
 
   fn position(&self, key: &[u8]) -> Option<usize> {
-    self
-      .entries
-      .iter()
-      .position(|e| name_eq(self.key_of(e), key))
+    self.entries.iter().position(|e| self.matches(e, key))
   }
 
   pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
     self
       .entries
       .iter()
-      .find(|e| name_eq(self.key_of(e), key))
+      .find(|e| self.matches(e, key))
       .map(|e| self.value_of(e))
   }
 
@@ -335,7 +353,7 @@ impl HeaderMap {
     self
       .entries
       .iter()
-      .filter(|e| name_eq(self.key_of(e), key))
+      .filter(|e| self.matches(e, key))
       .nth(index)
       .map(|e| self.value_of(e))
   }
@@ -344,17 +362,13 @@ impl HeaderMap {
     self
       .entries
       .iter()
-      .filter(|e| name_eq(self.key_of(e), key))
+      .filter(|e| self.matches(e, key))
       .map(|e| self.value_of(e))
       .collect()
   }
 
   pub fn count(&self, key: &[u8]) -> usize {
-    self
-      .entries
-      .iter()
-      .filter(|e| name_eq(self.key_of(e), key))
-      .count()
+    self.entries.iter().filter(|e| self.matches(e, key)).count()
   }
 
   pub fn contains(&self, key: &[u8]) -> bool {

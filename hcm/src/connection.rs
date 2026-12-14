@@ -106,12 +106,39 @@ impl Environment for SystemEnvironment {
   }
 
   fn request_id(&self) -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Builder::from_random_bytes(random_bytes())
+      .into_uuid()
+      .to_string()
   }
 
   fn random(&self) -> u64 {
-    uuid::Uuid::new_v4().as_u64_pair().0
+    u64::from_ne_bytes(random_bytes::<8>())
   }
+}
+
+/// `N` random bytes from a buffer a thread fills with 1 KiB at a time, as Envoy's
+/// `RandomGeneratorImpl` does, so that a request does not make a system call for them.
+fn random_bytes<const N: usize>() -> [u8; N] {
+  const POOL: usize = 1024;
+  struct Pool {
+    bytes: [u8; POOL],
+    used: usize,
+  }
+  thread_local! {
+    static POOL_OF_THREAD: std::cell::RefCell<Pool> =
+      const { std::cell::RefCell::new(Pool { bytes: [0; POOL], used: POOL }) };
+  }
+  POOL_OF_THREAD.with_borrow_mut(|p| {
+    if p.used + N > POOL {
+      ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut p.bytes)
+        .expect("the system's random source");
+      p.used = 0;
+    }
+    let mut out = [0; N];
+    out.copy_from_slice(&p.bytes[p.used .. p.used + N]);
+    p.used += N;
+    out
+  })
 }
 
 fn monotonic() -> std::time::Duration {
@@ -19058,6 +19085,23 @@ content-length: 10
 
   /// The cost of a request in the connection alone, with no I/O: run with
   /// `cargo test --release -p hcm_v2 --lib -- --ignored --nocapture --test-threads=1 perf::`.
+  #[test]
+  fn random_values_do_not_repeat_across_refills_of_the_pool() {
+    let env = SystemEnvironment;
+    let values: std::collections::HashSet<u64> = (0 .. 5000).map(|_| env.random()).collect();
+    assert_eq!(values.len(), 5000);
+    let ids: std::collections::HashSet<String> = (0 .. 500).map(|_| env.request_id()).collect();
+    assert_eq!(ids.len(), 500);
+    for id in ids {
+      let b = id.as_bytes();
+      assert_eq!(b.len(), 36, "{id}");
+      assert_eq!(b[14], b'4', "{id}");
+      assert!(matches!(b[19], b'8' | b'9' | b'a' | b'b'), "{id}");
+    }
+    assert_eq!(random_bytes::<1>().len(), 1);
+    assert_eq!(random_bytes::<1024>().len(), 1024);
+  }
+
   mod perf {
     use super::*;
     use crate::alloc_count;
@@ -19078,19 +19122,27 @@ content-length: 10
       for _ in 0 .. 2000 {
         round(&mut c);
       }
-      const N: u64 = 20000;
+      let n: u64 = std::env::var("PERF_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20000);
       let (allocs, bytes) = alloc_count::snapshot();
       let start = Instant::now();
-      for _ in 0 .. N {
-        round(&mut c);
+      if std::env::var("PERF_ONLY").is_ok_and(|o| name != o) {
+        return;
       }
+      profiled(|| {
+        for _ in 0 .. n {
+          round(&mut c);
+        }
+      });
       let elapsed = start.elapsed();
       let (a, b) = alloc_count::snapshot();
       println!(
         "{name:<28} {:>7} ns/req {:>5} allocs/req {:>7} bytes/req",
-        elapsed.as_nanos() as u64 / N,
-        (a - allocs) / N,
-        (b - bytes) / N
+        elapsed.as_nanos() as u64 / n,
+        (a - allocs) / n,
+        (b - bytes) / n
       );
     }
 

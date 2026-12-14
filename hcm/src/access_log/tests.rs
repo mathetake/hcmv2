@@ -401,3 +401,30 @@ fn metadata_filters() {
     "metadata matcher has no path"
   );
 }
+
+#[test]
+fn a_writer_keeps_every_line_in_order_through_bursts_and_quiet() {
+  struct Shared(Arc<Mutex<Vec<u8>>>);
+  impl Write for Shared {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+      self.0.lock().unwrap().extend_from_slice(b);
+      Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+  let out = Arc::new(Mutex::new(Vec::new()));
+  let w = Writer::spawn(Shared(out.clone()));
+  let mut want = Vec::new();
+  for burst in 0 .. 3 {
+    for i in 0 .. 500 {
+      let line = format!("{burst}-{i}\n").into_bytes();
+      want.extend_from_slice(&line);
+      w.lines.send(line).unwrap();
+    }
+    // A quiet time longer than the writer's interval, after which it has to wake again.
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert_eq!(*out.lock().unwrap(), want);
+  }
+}

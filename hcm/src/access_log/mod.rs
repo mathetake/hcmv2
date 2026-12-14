@@ -174,6 +174,9 @@ impl Sink {
   }
 }
 
+/// How long a writer lets lines gather while they keep coming.
+const COALESCE: std::time::Duration = std::time::Duration::from_millis(5);
+
 struct Writer {
   lines: Sender<Vec<u8>>,
 }
@@ -184,12 +187,23 @@ impl Writer {
     let _ = std::thread::Builder::new()
       .name("hcm_v2_access_log".to_string())
       .spawn(move || {
+        // Asleep until a line comes, which wakes the thread once. While lines keep coming it wakes
+        // by itself, so that a stream's line does not cost a wake-up and a write of its own, as
+        // Envoy's file flush thread keeps them for its interval.
         while let Ok(mut buf) = rx.recv() {
-          while let Ok(more) = rx.try_recv() {
-            buf.extend_from_slice(&more);
+          loop {
+            while let Ok(more) = rx.try_recv() {
+              buf.extend_from_slice(&more);
+            }
+            let _ = out.write_all(&buf);
+            let _ = out.flush();
+            buf.clear();
+            std::thread::sleep(COALESCE);
+            match rx.try_recv() {
+              Ok(line) => buf = line,
+              Err(_) => break,
+            }
           }
-          let _ = out.write_all(&buf);
-          let _ = out.flush();
         }
       });
     Arc::new(Self { lines })

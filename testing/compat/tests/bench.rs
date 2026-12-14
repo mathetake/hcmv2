@@ -420,6 +420,10 @@ fn v1_against_v2() {
     let (mut v1, mut v2): (Option<Result>, Option<Result>) = (None, None);
     for _ in 0 .. rounds {
       for (port, slot) in [(envoy.v1_port, &mut v1), (envoy.v2_port, &mut v2)] {
+        let side = std::env::var("BENCH_SIDE").unwrap_or_default();
+        if (side == "v1" && port != envoy.v1_port) || (side == "v2" && port != envoy.v2_port) {
+          continue;
+        }
         let r = run(&envoy, port, &case, secs);
         let rps = r.requests as f64 / r.secs;
         if slot
@@ -429,6 +433,11 @@ fn v1_against_v2() {
           *slot = Some(r);
         }
       }
+    }
+    if std::env::var_os("BENCH_SIDE").is_some() {
+      let r = v1.or(v2).unwrap();
+      println!("{} requests in {:.1}s", r.requests, r.secs);
+      continue;
     }
     let (a, b) = (v1.unwrap(), v2.unwrap());
     let (ra, rb) = (a.requests as f64 / a.secs, b.requests as f64 / b.secs);

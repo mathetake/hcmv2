@@ -765,11 +765,22 @@ pub struct Envoy {
   pub v1_port: u16,
   pub v2_port: u16,
   admin_port: u16,
+  /// `ENVOY_STRACE` was given: Envoy runs under `strace -c`, whose summary is written when it
+  /// exits.
+  traced: bool,
 }
 
 impl Drop for Envoy {
   fn drop(&mut self) {
     let exited = matches!(self.child.try_wait(), Ok(Some(_)));
+    if self.traced && !exited {
+      // Lets Envoy exit, so that `strace` writes its summary.
+      self.admin_post("/quitquitquit");
+      let end = Instant::now() + Duration::from_secs(20);
+      while Instant::now() < end && matches!(self.child.try_wait(), Ok(None)) {
+        std::thread::sleep(Duration::from_millis(50));
+      }
+    }
     let _ = self.child.kill();
     let _ = self.child.wait();
     if exited && std::thread::panicking() {
@@ -886,7 +897,21 @@ impl Envoy {
       std::fs::write(dir.join("pressure"), "1").unwrap();
     }
     let log_path = dir.join("envoy.log");
-    let child = Command::new(envoy_bin)
+    let strace = std::env::var_os("ENVOY_STRACE");
+    let mut command = match &strace {
+      Some(out) => {
+        let mut c = Command::new("strace");
+        if std::env::var_os("ENVOY_STRACE_RAW").is_some() {
+          c.args(["-f", "-tt", "-e", "trace=futex", "-o"]);
+        } else {
+          c.args(["-f", "-c", "-o"]);
+        }
+        c.arg(out).arg(envoy_bin);
+        c
+      },
+      None => Command::new(envoy_bin),
+    };
+    let child = command
       .arg("-c")
       .arg(&config_path)
       .args(["--concurrency", "1", "--use-dynamic-base-id", "-l", "info"])
@@ -911,6 +936,7 @@ impl Envoy {
       v1_port,
       v2_port,
       admin_port,
+      traced: strace.is_some(),
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
