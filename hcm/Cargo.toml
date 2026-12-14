@@ -25,4 +25,5 @@ ring = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
+smallvec = { workspace = true }
 tokio = { workspace = true }

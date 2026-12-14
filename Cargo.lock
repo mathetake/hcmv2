@@ -217,6 +217,7 @@ dependencies = [
  "regex",
  "ring",
  "serde_json",
+ "smallvec",
  "tokio",
  "uuid",
 ]

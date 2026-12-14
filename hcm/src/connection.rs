@@ -2930,7 +2930,7 @@ impl Connection {
     self.close_with(true);
   }
 
-  fn apply(&mut self, outputs: Vec<ChainOutput>) {
+  fn apply(&mut self, outputs: crate::filter_chain::Outputs) {
     self.charge_filter_responses();
     if self.go_away() {
       return;

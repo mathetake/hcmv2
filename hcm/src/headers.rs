@@ -6,6 +6,8 @@
 //! two allocations to build or clone, however many headers it has. Replaced and removed bytes stay
 //! in the buffer as garbage until there is enough of it to compact.
 
+use smallvec::SmallVec;
+
 #[derive(Clone, Copy, Debug)]
 struct Entry {
   key: u32,
@@ -14,10 +16,13 @@ struct Entry {
   value_len: u32,
 }
 
+/// The headers a map holds without allocating for them.
+const INLINE_ENTRIES: usize = 6;
+
 #[derive(Clone, Default)]
 pub struct HeaderMap {
   data: Vec<u8>,
-  entries: Vec<Entry>,
+  entries: SmallVec<[Entry; INLINE_ENTRIES]>,
   /// The bytes of `data` that no entry uses.
   garbage: usize,
 }
@@ -64,7 +69,7 @@ impl HeaderMap {
   pub const fn new() -> Self {
     Self {
       data: Vec::new(),
-      entries: Vec::new(),
+      entries: SmallVec::new_const(),
       garbage: 0,
     }
   }
@@ -73,7 +78,7 @@ impl HeaderMap {
   pub fn with_capacity(headers: usize, bytes: usize) -> Self {
     Self {
       data: Vec::with_capacity(bytes),
-      entries: Vec::with_capacity(headers),
+      entries: SmallVec::with_capacity(headers),
       garbage: 0,
     }
   }

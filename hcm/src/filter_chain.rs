@@ -23,6 +23,9 @@ use crate::filter::{
 use crate::headers::HeaderMap;
 use crate::stream::{BodyKind, Direction, HeaderKind, LocalReplyRequest, Resume, StreamState};
 
+/// What a chain call produced.
+pub type Outputs = Vec<ChainOutput>;
+
 /// What reached the end of the chain, for the connection to send on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainOutput {
@@ -104,7 +107,7 @@ impl Held {
 
 #[derive(Debug, Default)]
 struct DirState {
-  held: Vec<Held>,
+  held: smallvec::SmallVec<[Held; 4]>,
   /// Envoy's `end_stream_` of each filter: it saw the end of the stream in a body.
   ended: Flags,
   started: bool,
@@ -172,7 +175,7 @@ pub struct FilterChain {
   /// A filter sent its own response headers, and whether its response has ended since.
   own_response: Option<bool>,
   /// The watermarks of the filters' buffers, for the next output.
-  watermarks: Vec<ChainOutput>,
+  watermarks: Outputs,
 }
 
 impl FilterChain {
@@ -232,35 +235,35 @@ impl FilterChain {
   }
 
   /// Runs the request headers, already in the stream state, through the chain.
-  pub fn decode_headers(&mut self, end_stream: bool) -> Vec<ChainOutput> {
+  pub fn decode_headers(&mut self, end_stream: bool) -> Outputs {
     self.decode.started = true;
     self.run(Direction::Decode, Frame::Headers(end_stream))
   }
 
-  pub fn decode_data(&mut self, data: Vec<u8>, end_stream: bool) -> Vec<ChainOutput> {
+  pub fn decode_data(&mut self, data: Vec<u8>, end_stream: bool) -> Outputs {
     self.run(Direction::Decode, Frame::Data(data, end_stream))
   }
 
   /// Runs the request trailers, already in the stream state, through the chain.
-  pub fn decode_trailers(&mut self) -> Vec<ChainOutput> {
+  pub fn decode_trailers(&mut self) -> Outputs {
     self.run(Direction::Decode, Frame::Trailers)
   }
 
-  pub fn encode_headers(&mut self, end_stream: bool) -> Vec<ChainOutput> {
+  pub fn encode_headers(&mut self, end_stream: bool) -> Outputs {
     self.encode.started = true;
     self.run(Direction::Encode, Frame::Headers(end_stream))
   }
 
-  pub fn encode_data(&mut self, data: Vec<u8>, end_stream: bool) -> Vec<ChainOutput> {
+  pub fn encode_data(&mut self, data: Vec<u8>, end_stream: bool) -> Outputs {
     self.run(Direction::Encode, Frame::Data(data, end_stream))
   }
 
-  pub fn encode_trailers(&mut self) -> Vec<ChainOutput> {
+  pub fn encode_trailers(&mut self) -> Outputs {
     self.run(Direction::Encode, Frame::Trailers)
   }
 
   /// Runs pending continue requests and local replies that filters made outside of a chain call.
-  pub fn poll(&mut self) -> Vec<ChainOutput> {
+  pub fn poll(&mut self) -> Outputs {
     let mut out = Vec::new();
     if !self.reset {
       self.settle(Flow::Continue, &mut out);
@@ -270,7 +273,7 @@ impl FilterChain {
 
   /// Runs the `on_scheduled` hook of the filter at `filter` for an event committed to one of its
   /// schedulers, and whatever it asks for.
-  pub fn on_scheduled(&mut self, filter: usize, event_id: u64) -> Vec<ChainOutput> {
+  pub fn on_scheduled(&mut self, filter: usize, event_id: u64) -> Outputs {
     let mut out = Vec::new();
     if self.reset || self.state.completed || filter >= self.filters.len() {
       return out;
@@ -294,7 +297,7 @@ impl FilterChain {
     &mut self,
     filter: usize,
     hook: impl FnOnce(&mut dyn HttpFilter, &mut dyn FilterCallbacks),
-  ) -> Vec<ChainOutput> {
+  ) -> Outputs {
     let mut out = Vec::new();
     if self.reset || self.state.completed || filter >= self.filters.len() {
       return out;
@@ -326,7 +329,7 @@ impl FilterChain {
     }
   }
 
-  fn run(&mut self, dir: Direction, frame: Frame) -> Vec<ChainOutput> {
+  fn run(&mut self, dir: Direction, frame: Frame) -> Outputs {
     let mut out = Vec::new();
     if self.reset || self.dir(dir).aborted || self.dir(dir).end_emitted {
       return out;
@@ -339,7 +342,7 @@ impl FilterChain {
     out
   }
 
-  fn settle(&mut self, mut flow: Flow, out: &mut Vec<ChainOutput>) {
+  fn settle(&mut self, mut flow: Flow, out: &mut Outputs) {
     loop {
       if self.reset {
         return;
@@ -537,7 +540,7 @@ impl FilterChain {
     start: usize,
     data: Vec<u8>,
     end_stream: bool,
-    out: &mut Vec<ChainOutput>,
+    out: &mut Outputs,
   ) -> Flow {
     let releasing = std::mem::replace(&mut self.releasing, true);
     let flow = self.deliver(dir, start, Frame::Data(data, end_stream), out);
@@ -588,13 +591,7 @@ impl FilterChain {
     }
   }
 
-  fn deliver(
-    &mut self,
-    dir: Direction,
-    start: usize,
-    frame: Frame,
-    out: &mut Vec<ChainOutput>,
-  ) -> Flow {
+  fn deliver(&mut self, dir: Direction, start: usize, frame: Frame, out: &mut Outputs) -> Flow {
     let n = self.filters.len();
     let mut frame = frame;
     let mut pos = start;
@@ -770,7 +767,7 @@ impl FilterChain {
   }
 
   /// Sends the frames held at `pos` on, in order.
-  fn release(&mut self, dir: Direction, pos: usize, out: &mut Vec<ChainOutput>) -> Flow {
+  fn release(&mut self, dir: Direction, pos: usize, out: &mut Outputs) -> Flow {
     let held = std::mem::take(&mut self.dir_mut(dir).held[pos]);
     self.check_drained(dir, pos);
     // Data held by StopAll* has not been through this filter's body hook yet.
@@ -791,7 +788,7 @@ impl FilterChain {
     Flow::Continue
   }
 
-  fn process_continues(&mut self, out: &mut Vec<ChainOutput>) -> Flow {
+  fn process_continues(&mut self, out: &mut Outputs) -> Flow {
     let requests = std::mem::take(&mut self.state.continue_requests);
     for (dir, idx, resume) in requests {
       if self.dir(dir).aborted || idx >= self.filters.len() {
@@ -822,7 +819,7 @@ impl FilterChain {
     dir: Direction,
     pos: usize,
     end_stream: bool,
-    out: &mut Vec<ChainOutput>,
+    out: &mut Outputs,
   ) -> Flow {
     if self.dir_mut(dir).held[pos].headers.take().is_none() {
       return Flow::Continue;
@@ -833,7 +830,7 @@ impl FilterChain {
   /// Runs the frames of a filter's own response through the encoder filters, as Envoy's
   /// `encodeHeaders(nullptr, ...)` does, the sender's included. Headers once the response has
   /// started, and frames after the end of the filter's response or a local reply, are dropped.
-  fn process_sent_response(&mut self, out: &mut Vec<ChainOutput>) -> Flow {
+  fn process_sent_response(&mut self, out: &mut Outputs) -> Flow {
     let frames = std::mem::take(&mut self.state.sent_response);
     for frame in frames {
       if self.reset {
@@ -869,13 +866,13 @@ impl FilterChain {
     Flow::Continue
   }
 
-  fn flush_watermarks(&mut self, out: &mut Vec<ChainOutput>) {
+  fn flush_watermarks(&mut self, out: &mut Outputs) {
     out.append(&mut self.watermarks);
     let raised = self.state.filter_watermarks.drain(..);
     out.extend(raised.map(|(direction, above)| ChainOutput::Watermark { direction, above }));
   }
 
-  fn emit(&mut self, dir: Direction, frame: Frame, out: &mut Vec<ChainOutput>) {
+  fn emit(&mut self, dir: Direction, frame: Frame, out: &mut Outputs) {
     self.flush_watermarks(out);
     let d = self.dir_mut(dir);
     let output = match (dir, frame) {
@@ -915,7 +912,7 @@ impl FilterChain {
     out.push(output);
   }
 
-  fn handle_local_reply(&mut self, out: &mut Vec<ChainOutput>) -> Flow {
+  fn handle_local_reply(&mut self, out: &mut Outputs) -> Flow {
     let Some(reply) = self.state.local_reply.take() else {
       return Flow::Continue;
     };
