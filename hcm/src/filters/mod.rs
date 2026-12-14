@@ -5,6 +5,7 @@ pub mod cors;
 pub mod dynamic_modules;
 pub mod ext_authz;
 pub mod fault;
+mod grpc;
 pub mod header_mutation;
 pub mod local_ratelimit;
 pub mod rate_limit;

@@ -2263,6 +2263,44 @@ fn ext_authz_cases() -> Vec<Case> {
         get("/ea/shadow/allow", ""),
       ],
     ),
+    (
+      "ext_authz_grpc_allow",
+      vec![
+        get(
+          "/eg/allow?q=1&r=2",
+          "x-authz-in: 1\r\nx-strip: s\r\nx-authz-append: old\r\ncookie: c=1\r\nx-authz-set: \
+           old\r\n",
+        ),
+        get("/eg/query?q=1&r=2", ""),
+        get("/eg/invalid-append", ""),
+      ],
+    ),
+    (
+      "ext_authz_grpc_deny_and_errors",
+      vec![
+        get("/eg/deny", ""),
+        get("/eg/plain-deny", ""),
+        get("/eg/error", ""),
+        get("/eg/fail", ""),
+        get("/eg/http503", ""),
+        get("/eg/bad", ""),
+        get("/eg/reset", ""),
+        get("/eg/slow", ""),
+      ],
+    ),
+    (
+      "ext_authz_grpc_settings",
+      vec![
+        post("/eg/allow", "hello world"),
+        get("/eg/ctx/allow", ""),
+        get("/eg/other/allow", ""),
+        post("/eg/raw/allow", "hello"),
+        get("/eg/raw/query?q=1&r=2", "x-authz-in: 1\r\nx-other: o\r\n"),
+        get("/eg/raw/invalid-append", ""),
+        get("/eg/raw/bad-header", ""),
+        get("/eg/raw/fail", ""),
+      ],
+    ),
   ]
 }
 
@@ -3690,13 +3728,14 @@ fn run_unit(
         v.access_log.sort();
       }
     }
-    if ["mirror", "callout", "stream"]
+    if ["mirror", "callout", "stream", "ext_authz_grpc"]
       .iter()
       .any(|p| kind.starts_with(p))
     {
       for v in [&mut v1, &mut v2] {
         // A mirror request and the request it mirrors race to the backend. The HCM appends the
-        // node's address to the `x-forwarded-for` of mirrors, callouts and streams, where HCM v2
+        // node's address to the `x-forwarded-for` of mirrors, callouts and streams (and gRPC
+        // authorization checks), where HCM v2
         // appends the listener's.
         if kind.starts_with("mirror") {
           v.upstream.sort();

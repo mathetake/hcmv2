@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+mod authz;
 mod h2client;
 mod h2server;
 pub use h2client::{H2Client, H2Request};
@@ -696,8 +697,14 @@ pub struct Envoy {
 
 impl Drop for Envoy {
   fn drop(&mut self) {
+    let exited = matches!(self.child.try_wait(), Ok(Some(_)));
     let _ = self.child.kill();
     let _ = self.child.wait();
+    if exited && std::thread::panicking() {
+      let log = self.log();
+      let tail = log.len().saturating_sub(20000);
+      eprintln!("envoy log:\n{}", &log[log.floor_char_boundary(tail) ..]);
+    }
     let _ = std::fs::remove_dir_all(&self.dir);
   }
 }
@@ -1963,6 +1970,32 @@ const ROUTE_CONFIG: &str = r#"route_config:
         ext_authz:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+    - match: {prefix: "/eg/raw"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ea_grpc_raw:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/eg/ctx"}
+      route: {cluster: backend}
+      metadata: {filter_metadata: {ns: {k: v}, other: {k: o}}}
+      typed_per_filter_config:
+        ea_grpc:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+          check_settings: {context_extensions: {route: r, both: route}}
+    - match: {prefix: "/eg/other"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ea_grpc:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+          check_settings:
+            grpc_service: {envoy_grpc: {cluster_name: h2, authority: other}, timeout: 0.5s}
+    - match: {prefix: "/eg/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ea_grpc:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
   - name: mutations
     domains: ["mutations.example.com"]
     typed_per_filter_config:
@@ -3023,6 +3056,33 @@ http_filters:
       path_prefix: /authz
       authorization_response:
         allowed_client_headers: {{patterns: [{{exact: x-authz-reason}}]}}
+- name: ea_grpc
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+    transport_api_version: V3
+    include_peer_certificate: true
+    include_tls_session: true
+    metadata_context_namespaces: [envoy.filters.http.ext_authz]
+    route_metadata_context_namespaces: [ns]
+    with_request_body: {{max_request_bytes: 4, allow_partial_message: true}}
+    grpc_service:
+      envoy_grpc: {{cluster_name: h2}}
+      timeout: 0.5s
+      initial_metadata:
+      - {{key: x-from, value: "%REQ(:path)%"}}
+      - {{key: x-token-bin, value: abc}}
+- name: ea_grpc_raw
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+    encode_raw_headers: true
+    validate_mutations: true
+    failure_mode_allow: true
+    allowed_headers: {{patterns: [{{prefix: x-authz-}}]}}
+    with_request_body: {{max_request_bytes: 100, pack_as_bytes: true}}
+    grpc_service:
+      envoy_grpc: {{cluster_name: h2, authority: authz.example, skip_envoy_headers: true}}
 - name: fault
   disabled: true
   typed_config:

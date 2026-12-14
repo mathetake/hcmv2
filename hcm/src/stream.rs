@@ -361,6 +361,7 @@ pub struct CalloutRequest {
   /// For an HTTP stream, whether the request ends with the body.
   pub stream: Option<bool>,
   pub skip_xff: bool,
+  pub skip_internal: bool,
 }
 
 /// What a filter asked of one of its HTTP streams.
@@ -431,8 +432,8 @@ pub struct StreamState {
   /// The callouts filters sent; the connection sends them once the hook returns.
   pub callouts: Vec<CalloutRequest>,
   /// The clusters of callouts and HTTP streams that the async client's router answered at once
-  /// for want of hosts, whose stats the connection charges.
-  pub refused_callouts: Vec<String>,
+  /// for want of hosts, whose stats the connection charges, and whether each was internal.
+  pub refused_callouts: Vec<(String, bool)>,
   /// The responses filters charged to clusters, as (cluster, status), whose stats the connection
   /// charges.
   pub charged_responses: Vec<(String, u32)>,
@@ -649,7 +650,9 @@ impl StreamState {
       return Err(HttpCalloutError::ClusterNotFound);
     }
     if !has_hosts(&callout.cluster) {
-      self.refused_callouts.push(callout.cluster);
+      self
+        .refused_callouts
+        .push((callout.cluster, !callout.skip_internal));
       return Err(HttpCalloutError::CannotCreateRequest);
     }
     if self.callout_ids.len() <= filter {
@@ -666,6 +669,7 @@ impl StreamState {
       timeout_ms: callout.timeout_ms,
       stream,
       skip_xff: callout.skip_xff,
+      skip_internal: callout.skip_internal,
     });
     Ok(callout_id)
   }
@@ -1068,6 +1072,7 @@ mod tests {
   fn callout(cluster: &str, headers: &[(&str, &str)], body: &str) -> HttpCallout {
     HttpCallout {
       skip_xff: false,
+      skip_internal: false,
       cluster: cluster.to_string(),
       headers: headers
         .iter()
@@ -1245,14 +1250,18 @@ mod tests {
       assert_eq!(send("unhealthy"), Ok(2));
       // A cluster without priorities to count is left to the connection.
       assert_eq!(send("unknown"), Ok(3));
-      let mut start = |cluster| s.start_http_stream(0, callout(cluster, &REQUIRED, ""), true);
+      let mut start = |cluster| {
+        let mut c = callout(cluster, &REQUIRED, "");
+        c.skip_internal = true;
+        s.start_http_stream(0, c, true)
+      };
       assert_eq!(start("gone"), Err(HttpCalloutError::ClusterNotFound));
       assert_eq!(start("empty"), Err(HttpCalloutError::CannotCreateRequest));
       assert_eq!(start("backup"), Ok(4));
       assert_eq!(s.http_streams, vec![(0, 4)]);
       assert_eq!(
         s.refused_callouts,
-        ["empty", "empty"],
+        [("empty".to_string(), true), ("empty".to_string(), false)],
         "the async client's router answers them, charging the cluster"
       );
     });

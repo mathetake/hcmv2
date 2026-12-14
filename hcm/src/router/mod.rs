@@ -1818,7 +1818,7 @@ fn grpc_timeout_ms(h: &HeaderMap) -> Option<u64> {
 }
 
 /// `Grpc::Common::toGrpcTimeout`.
-fn grpc_timeout_value(ms: u64) -> String {
+pub(crate) fn grpc_timeout_value(ms: u64) -> String {
   let units = ['m', 'S', 'M', 'H'];
   let mut unit = 0;
   let mut time = ms;

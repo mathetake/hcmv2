@@ -70,8 +70,8 @@ impl Connection {
       let requests = std::mem::take(&mut state.callouts);
       let ops = std::mem::take(&mut state.http_stream_ops);
       // `sendNoHealthyUpstreamResponse` of the async client's router.
-      for cluster in std::mem::take(&mut state.refused_callouts) {
-        AsyncStats::new(cluster, false).code(&mut self.actions, None, 503, false);
+      for (cluster, internal) in std::mem::take(&mut state.refused_callouts) {
+        AsyncStats::new(cluster, false, internal).code(&mut self.actions, None, 503, false);
       }
       if requests.is_empty() && ops.is_empty() {
         return;
@@ -93,7 +93,9 @@ impl Connection {
     let mut headers = request.headers;
     // `AsyncStreamImpl::sendHeaders`, then the router, which the async client's configuration lets
     // add its headers.
-    headers.set_in_place(b"x-envoy-internal", b"true");
+    if !request.skip_internal {
+      headers.set_in_place(b"x-envoy-internal", b"true");
+    }
     if let Some(local) = self.downstream.local.filter(|_| !request.skip_xff) {
       headers.append_value(b"x-forwarded-for", local.ip().to_string().as_bytes(), b",");
     }
@@ -149,7 +151,7 @@ impl Connection {
       response: None,
       body: Vec::new(),
       gone: false,
-      stats: AsyncStats::new(request.cluster, is_grpc),
+      stats: AsyncStats::new(request.cluster, is_grpc, !request.skip_internal),
     });
     if end_stream {
       self.callout_request_done(id);

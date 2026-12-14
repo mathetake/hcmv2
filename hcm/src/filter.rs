@@ -70,6 +70,8 @@ pub struct HttpCallout {
   pub timeout_ms: u64,
   /// Leaves out the `x-forwarded-for` the async client adds, as `setSendXff(false)` does.
   pub skip_xff: bool,
+  /// Leaves out the `x-envoy-internal` the async client adds, as `setSendInternal(false)` does.
+  pub skip_internal: bool,
 }
 
 /// Why a callout could not be sent.

@@ -41,6 +41,9 @@ pub struct FakeCallbacks {
   pub cluster: Option<String>,
   /// The monotonic clock of the stream's info, in nanoseconds.
   pub now_ns: u64,
+  pub start_ms: u64,
+  pub bytes_received: u64,
+  pub http2: bool,
   pub flags: Vec<ResponseFlag>,
   /// The `rate_limits` of the route, of its virtual host, and `include_vh_rate_limits`.
   pub rate_limits: Option<(RoutePolicies, RoutePolicies, bool)>,
@@ -63,6 +66,9 @@ pub struct FakeCallbacks {
   /// The responses charged to clusters, as (cluster, status).
   pub charged: Vec<(String, u32)>,
   pub cleared_route_cache: usize,
+  /// The IDs of the callouts that started HTTP streams, and whether their requests ended.
+  pub streams: Vec<(u64, bool)>,
+  pub reset_streams: Vec<u64>,
 }
 
 impl FakeCallbacks {
@@ -150,6 +156,9 @@ impl FilterCallbacks for FakeCallbacks {
   fn stream_info(&self) -> Option<StreamInfo<'_>> {
     Some(StreamInfo {
       now_ns: self.now_ns,
+      start_ms: self.start_ms,
+      bytes_received: self.bytes_received,
+      http2: self.http2,
       remote: self.remote,
       direct_remote: self.direct_remote,
       connection_remote: self.connection_remote,
@@ -212,6 +221,20 @@ impl FilterCallbacks for FakeCallbacks {
     }
     self.callouts.push(callout);
     Ok(self.callouts.len() as u64)
+  }
+
+  fn start_http_stream(
+    &mut self,
+    request: HttpCallout,
+    end_stream: bool,
+  ) -> Result<u64, HttpCalloutError> {
+    let id = self.http_callout(request)?;
+    self.streams.push((id, end_stream));
+    Ok(id)
+  }
+
+  fn reset_http_stream(&mut self, stream_id: u64) {
+    self.reset_streams.push(stream_id);
   }
 
   fn new_scheduler(&mut self) -> Option<FilterScheduler> {

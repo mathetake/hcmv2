@@ -7,8 +7,9 @@
 //! `/reset-after-headers` resets it after the response headers and `/close` closes the connection
 //! after them; `/trailers` sends `ok` and trailers, `/echo` the request body, `/103` early hints
 //! first, `/big` 200000 bytes, `/stream-id` the ID of its stream and `/204` a 204; anything else
-//! gets 200 with `x-backend: 1` and body `ok`.
+//! gets 200 with `x-backend: 1` and body `ok`. [`authz::CHECK`] goes to [`authz::check`].
 
+use crate::authz::{self, Answer};
 use crate::h2client::{cx, MemIo};
 use bytes::Bytes;
 use h2::server::SendResponse;
@@ -170,6 +171,35 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         continue;
       };
       let mut raw = std::mem::take(&mut r.raw);
+      if r.path == authz::CHECK {
+        let (description, answer) = authz::check(&r.body);
+        raw.extend_from_slice(description.as_bytes());
+        log.lock().unwrap().push(raw);
+        let grpc = ("content-type", "application/grpc");
+        match answer {
+          Answer::Message(m) => {
+            if let Ok(mut send) = respond.send_response(response(200, &[grpc]), false) {
+              let mut framed = vec![0];
+              framed.extend_from_slice(&(m.len() as u32).to_be_bytes());
+              framed.extend_from_slice(&m);
+              let _ = send.send_data(Bytes::from(framed), false);
+              let mut t = http::HeaderMap::new();
+              t.insert("grpc-status", http::HeaderValue::from_static("0"));
+              let _ = send.send_trailers(t);
+              sending.push(send);
+            }
+          },
+          Answer::Status(s) => {
+            let s = s.to_string();
+            let _ = respond.send_response(response(200, &[grpc, ("grpc-status", &s)]), true);
+          },
+          Answer::Http(s) => {
+            let _ = respond.send_response(response(s, &[]), true);
+          },
+          Answer::Reset => respond.send_reset(Reason::INTERNAL_ERROR),
+        }
+        continue;
+      }
       raw.extend_from_slice(&r.body);
       log.lock().unwrap().push(raw);
       let path = if r.retry { "/" } else { r.path.as_str() };

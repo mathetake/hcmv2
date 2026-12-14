@@ -1391,6 +1391,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_http_callo
 ) -> u32 {
   let callout = HttpCallout {
     skip_xff: false,
+    skip_internal: false,
     cluster: String::from_utf8_lossy(bytes(cluster_name)).into_owned(),
     headers: module_headers(headers, headers_size),
     body: bytes(body).to_vec(),
@@ -1430,6 +1431,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_start_http
 ) -> u32 {
   let request = HttpCallout {
     skip_xff: false,
+    skip_internal: false,
     cluster: String::from_utf8_lossy(bytes(cluster_name)).into_owned(),
     headers: module_headers(headers, headers_size),
     body: bytes(body).to_vec(),

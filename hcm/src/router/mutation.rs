@@ -102,7 +102,7 @@ impl HeaderMutations {
         })
       })
       .collect();
-    Self::build(&options, &[], false)
+    Self::build(&options, &[], true)
   }
 }
 

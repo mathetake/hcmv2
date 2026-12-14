@@ -349,10 +349,11 @@ fn grpc_host_stat(h: &HeaderMap) -> HostStat {
 
 /// The router's stats of a request that a cluster's async client sends, a mirror or a callout. Its
 /// router has no virtual host, virtual cluster or route, always charges dynamic stats and sees the
-/// request as internal, which the async client marks it. A host is that of the request's upstream
+/// request as internal when the async client marks it so. A host is that of the request's upstream
 /// connection, if it has one.
 pub(super) struct AsyncStats {
   cluster: String,
+  internal: bool,
   pub(super) grpc: bool,
   canary: bool,
   /// The response's gRPC success waits for its trailers.
@@ -365,9 +366,10 @@ impl AsyncStats {
     &self.cluster
   }
 
-  pub(super) fn new(cluster: String, grpc: bool) -> Self {
+  pub(super) fn new(cluster: String, grpc: bool, internal: bool) -> Self {
     Self {
       cluster,
+      internal,
       grpc,
       canary: false,
       grpc_deferred: false,
@@ -375,9 +377,9 @@ impl AsyncStats {
     }
   }
 
-  fn names() -> Arc<StatNames> {
+  fn names(&self) -> Arc<StatNames> {
     Arc::new(StatNames {
-      internal: true,
+      internal: self.internal,
       ..StatNames::default()
     })
   }
@@ -396,7 +398,7 @@ impl AsyncStats {
   ) {
     out.push(Action::RouterStat(RouterStat::Code {
       cluster: self.cluster.clone(),
-      names: Self::names(),
+      names: self.names(),
       id,
       status,
       canary,
@@ -497,7 +499,7 @@ impl AsyncStats {
   pub(super) fn complete(&self, out: &mut Vec<Action>, id: UpstreamId, ms: u64) {
     out.push(Action::RouterStat(RouterStat::Time {
       cluster: self.cluster.clone(),
-      names: Self::names(),
+      names: self.names(),
       id: Some(id),
       ms,
       canary: self.canary,

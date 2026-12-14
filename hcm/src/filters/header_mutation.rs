@@ -171,6 +171,15 @@ impl QueryParams {
   /// `parseAndDecodeQueryString`: every parameter after the first `?`, its name and value
   /// percent-decoded. An empty parameter between two `&` counts; a trailing `&` does not.
   pub(crate) fn parse_and_decode(path: &[u8]) -> Self {
+    Self::parse_parameters(path, percent_decode)
+  }
+
+  /// `parseQueryString`: as `parse_and_decode`, with names and values as they are.
+  pub(crate) fn parse(path: &[u8]) -> Self {
+    Self::parse_parameters(path, <[u8]>::to_vec)
+  }
+
+  fn parse_parameters(path: &[u8], percent_decode: fn(&[u8]) -> Vec<u8>) -> Self {
     let mut params = Self(BTreeMap::new());
     let Some(start) = path.iter().position(|&c| c == b'?') else {
       return params;
@@ -190,6 +199,15 @@ impl QueryParams {
 
   fn add(&mut self, key: &[u8], value: Vec<u8>) {
     self.0.entry(key.to_vec()).or_default().push(value);
+  }
+
+  /// `overwrite`: `value` becomes the only value of `key`.
+  pub(crate) fn overwrite(&mut self, key: &[u8], value: &[u8]) {
+    self.0.insert(key.to_vec(), vec![value.to_vec()]);
+  }
+
+  pub(crate) fn remove(&mut self, key: &[u8]) {
+    self.0.remove(key);
   }
 
   /// `getFirstValue`.
@@ -215,7 +233,7 @@ impl QueryParams {
 
   /// `replaceQueryString`: the path without its query, then the parameters as they are, unless
   /// there are none.
-  fn replace_query_string(&self, path: &[u8]) -> Vec<u8> {
+  pub(crate) fn replace_query_string(&self, path: &[u8]) -> Vec<u8> {
     let end = path.iter().position(|&c| c == b'?').unwrap_or(path.len());
     let mut out = path[.. end].to_vec();
     let mut delim = b'?';

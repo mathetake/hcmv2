@@ -1940,7 +1940,12 @@ impl Connection {
       return;
     };
     for (cluster, status) in std::mem::take(&mut s.chain.state_mut().charged_responses) {
-      router_stats::AsyncStats::new(cluster, false).code(&mut self.actions, None, status, false);
+      router_stats::AsyncStats::new(cluster, false, true).code(
+        &mut self.actions,
+        None,
+        status,
+        false,
+      );
     }
   }
 
@@ -5443,8 +5448,10 @@ mod tests {
             callout_headers.push((b"content-type".to_vec(), b"application/grpc".to_vec()));
           }
           let skip_xff = headers.contains(b"x-callout-skip-xff");
+          let skip_internal = headers.contains(b"x-callout-skip-internal");
           let sent = cb.http_callout(crate::filter::HttpCallout {
             skip_xff,
+            skip_internal,
             cluster: "auth".to_string(),
             headers: callout_headers,
             body: Vec::new(),
@@ -5467,6 +5474,7 @@ mod tests {
           let started = cb.start_http_stream(
             crate::filter::HttpCallout {
               skip_xff: false,
+              skip_internal: false,
               cluster: "auth".to_string(),
               headers: vec![
                 (
@@ -11271,10 +11279,23 @@ mod tests {
     }
 
     #[test]
-    fn a_callout_can_leave_out_x_forwarded_for() {
-      for (extra, xff) in [
-        ("", "x-forwarded-for: 10.0.0.2\r\n"),
-        ("x-callout-skip-xff: 1\r\n", ""),
+    fn a_callout_can_leave_out_the_envoy_headers() {
+      for (extra, internal, xff) in [
+        (
+          "",
+          "x-envoy-internal: true\r\n",
+          "x-forwarded-for: 10.0.0.2\r\n",
+        ),
+        (
+          "x-callout-skip-xff: 1\r\n",
+          "x-envoy-internal: true\r\n",
+          "",
+        ),
+        (
+          "x-callout-skip-internal: 1\r\n",
+          "",
+          "x-forwarded-for: 10.0.0.2\r\n",
+        ),
       ] {
         let (mut c, _) = connection(Behavior::Callout);
         c.set_downstream(DownstreamConnection {
@@ -11287,7 +11308,7 @@ mod tests {
         assert_eq!(
           text(&c.on_upstream_ready(1)),
           vec![format!(
-            "UP1:GET /check HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: true\r\n{xff}\r\n"
+            "UP1:GET /check HTTP/1.1\r\nhost: auth\r\n{internal}{xff}\r\n"
           )]
         );
       }
@@ -14715,6 +14736,29 @@ mod tests {
           expected,
           "{failure:?}"
         );
+      }
+    }
+
+    #[test]
+    fn callouts_without_the_internal_header_charge_external_stats() {
+      let internal = |a: &[Action]| {
+        a.iter()
+          .filter_map(|a| match a {
+            Action::RouterStat(RouterStat::Code { names, .. } | RouterStat::Time { names, .. }) => {
+              Some(names.internal)
+            },
+            _ => None,
+          })
+          .collect::<Vec<_>>()
+      };
+      for (extra, expected) in [("", true), ("x-callout-skip-internal: 1\r\n", false)] {
+        let (mut c, _) = calling_out(extra);
+        c.on_upstream_ready(1);
+        let a = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false);
+        assert_eq!(internal(&a), [expected, expected], "{extra}");
+        let (mut c, _) = calling_out(extra);
+        let a = c.on_upstream_failure(1, UpstreamFailure::NoHealthyUpstream, "");
+        assert_eq!(internal(&a), [expected], "{extra}");
       }
     }
 

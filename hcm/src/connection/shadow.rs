@@ -133,7 +133,7 @@ impl Connection {
         timeout_ms,
         started: false,
         request_done_ms: None,
-        stats: AsyncStats::new(cluster, grpc),
+        stats: AsyncStats::new(cluster, grpc, true),
         log,
       });
       if end_stream {

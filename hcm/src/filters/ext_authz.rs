@@ -1,7 +1,9 @@
-//! Envoy's external authorization filter (`envoy.filters.http.ext_authz`) with an HTTP
+//! Envoy's external authorization filter (`envoy.filters.http.ext_authz`) with an HTTP or gRPC
 //! authorization service: each request waits for the service's answer, which lets it go on with
 //! the headers the service adds, or answers it in the service's place.
 
+use super::grpc::{self, GrpcClient};
+use super::header_mutation::QueryParams;
 use super::FactoryContext;
 use crate::filter::{
   BodyKind,
@@ -26,8 +28,19 @@ use crate::router::mutation::HeaderMutations;
 use crate::router::{millis, RouteConfig};
 use crate::{metadata, runtime};
 use envoy_types::pb::envoy::config::common::mutation_rules::v3::HeaderMutationRules;
+use envoy_types::pb::envoy::config::core::v3::address::Address as AddressKind;
+use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
 use envoy_types::pb::envoy::config::core::v3::http_uri::HttpUpstreamType;
-use envoy_types::pb::envoy::config::core::v3::{ApiVersion, HttpUri};
+use envoy_types::pb::envoy::config::core::v3::socket_address::PortSpecifier;
+use envoy_types::pb::envoy::config::core::v3::{
+  Address,
+  ApiVersion,
+  HeaderValue,
+  HeaderValueOption,
+  HttpUri,
+  Metadata,
+  SocketAddress,
+};
 use envoy_types::pb::envoy::extensions::filters::http::ext_authz::v3 as proto;
 use envoy_types::pb::envoy::extensions::filters::http::ext_authz::v3::{
   BufferSettings,
@@ -36,11 +49,14 @@ use envoy_types::pb::envoy::extensions::filters::http::ext_authz::v3::{
   HttpService,
 };
 use envoy_types::pb::envoy::r#type::matcher::v3::ListStringMatcher;
-use envoy_types::pb::envoy::r#type::v3::StatusCode;
+use envoy_types::pb::envoy::r#type::v3::{HttpStatus, StatusCode};
+use envoy_types::pb::envoy::service::auth::v3 as auth;
 use envoy_types::pb::google::protobuf::value::Kind;
-use envoy_types::pb::google::protobuf::Struct;
+use envoy_types::pb::google::protobuf::{Struct, Timestamp};
 use prost::Message;
 use regex::Regex;
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub const TYPE_URL: &str =
@@ -49,6 +65,7 @@ pub const ROUTE_TYPE_URL: &str =
   "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute";
 
 const DEFAULT_TIMEOUT_MS: u64 = 200;
+const CHECK_PATH: &str = "/envoy.service.auth.v3.Authorization/Check";
 const PARTIAL_BODY: &[u8] = b"x-envoy-auth-partial-body";
 const HEADERS_TO_REMOVE: &[u8] = b"x-envoy-auth-headers-to-remove";
 const FAILURE_MODE_ALLOWED: &[u8] = b"x-envoy-auth-failure-mode-allowed";
@@ -99,6 +116,13 @@ fn authority_is_valid(value: &[u8]) -> bool {
   value
     .iter()
     .all(|c| c.is_ascii_alphanumeric() || b"!$%&'()*+,-.:;=@[]_~".contains(c))
+}
+
+/// `PercentEncoding::queryParameterIsUrlEncoded`.
+fn url_encoded(value: &str) -> bool {
+  value
+    .bytes()
+    .all(|c| c.is_ascii_alphanumeric() || b"*-._".contains(&c))
 }
 
 /// `HeaderUtility::isRemovableHeader`.
@@ -194,7 +218,7 @@ fn server_uri(uri: &HttpUri) -> Result<(), String> {
     return Err(invalid(
       "HttpUri",
       "Uri",
-      "value length must be at least 1 runes",
+      "value length must be at least 1 characters",
     ));
   }
   match &uri.http_upstream_type {
@@ -202,7 +226,7 @@ fn server_uri(uri: &HttpUri) -> Result<(), String> {
       return Err(invalid(
         "HttpUri",
         "Cluster",
-        "value length must be at least 1 runes",
+        "value length must be at least 1 characters",
       ));
     },
     Some(_) => {},
@@ -356,6 +380,115 @@ impl HttpClient {
   }
 }
 
+/// A positive status of a custom response.
+fn http_status(s: &Option<HttpStatus>) -> u32 {
+  s.as_ref()
+    .and_then(|s| u32::try_from(s.code).ok())
+    .unwrap_or(0)
+}
+
+/// `GrpcClientImpl::onSuccess`: what the gRPC service's answer says, with header values from
+/// `raw_value` if `raw` and it has one.
+#[allow(deprecated)]
+fn grpc_response(c: auth::CheckResponse, raw: bool) -> Response {
+  use auth::check_response::HttpResponse;
+  let value = |h: &Option<HeaderValue>| {
+    let h = h.clone().unwrap_or_default();
+    let v = if raw && !h.raw_value.is_empty() {
+      h.raw_value
+    } else {
+      h.value.into_bytes()
+    };
+    (h.key.into_bytes(), v)
+  };
+  let copy = |r: &mut Response, headers: &[HeaderValueOption]| {
+    for o in headers {
+      let header = value(&o.header);
+      if o.append.is_some_and(|a| a.value) {
+        r.headers_to_append.push(header);
+      } else {
+        r.headers_to_set.push(header);
+      }
+    }
+  };
+  let ok_metadata = match &c.http_response {
+    Some(HttpResponse::OkResponse(ok)) => ok.dynamic_metadata.clone(),
+    _ => None,
+  };
+  let mut r = Response::default();
+  match (c.status.as_ref().map_or(0, |s| s.code), c.http_response) {
+    (0, response) => {
+      if let Some(HttpResponse::OkResponse(ok)) = response {
+        copy(&mut r, &ok.headers);
+        for o in &ok.response_headers_to_add {
+          let list = match o.append {
+            Some(a) if a.value => &mut r.response_headers_to_add,
+            Some(_) => &mut r.response_headers_to_set,
+            None => match HeaderAppendAction::try_from(o.append_action) {
+              Ok(HeaderAppendAction::AppendIfExistsOrAdd) => &mut r.response_headers_to_add,
+              Ok(HeaderAppendAction::AddIfAbsent) => &mut r.response_headers_to_add_if_absent,
+              Ok(HeaderAppendAction::OverwriteIfExists) => {
+                &mut r.response_headers_to_overwrite_if_exists
+              },
+              Ok(HeaderAppendAction::OverwriteIfExistsOrAdd) => &mut r.response_headers_to_set,
+              _ => {
+                r.saw_invalid_append_actions = true;
+                continue;
+              },
+            },
+          };
+          list.push(value(&o.header));
+        }
+        r.headers_to_remove = ok
+          .headers_to_remove
+          .into_iter()
+          .map(String::into_bytes)
+          .collect();
+        r.query_parameters_to_set = ok
+          .query_parameters_to_set
+          .into_iter()
+          .map(|q| (q.key, q.value))
+          .collect();
+        r.query_parameters_to_remove = ok.query_parameters_to_remove;
+      }
+    },
+    (_, Some(HttpResponse::ErrorResponse(e))) => {
+      r.status = Status::Error;
+      copy(&mut r, &e.headers);
+      r.status_code = http_status(&e.status);
+      r.body = e.body.into_bytes();
+    },
+    (_, response) => {
+      r.status = Status::Denied;
+      r.status_code = 403;
+      if let Some(HttpResponse::DeniedResponse(d)) = response {
+        copy(&mut r, &d.headers);
+        r.status_code = match http_status(&d.status) {
+          0 => 403,
+          s => s,
+        };
+        r.body = d.body.into_bytes();
+      }
+    },
+  }
+  r.dynamic_metadata = ok_metadata.or(c.dynamic_metadata).unwrap_or_default();
+  r
+}
+
+/// The authorization service, as `RawHttpClientImpl` or `GrpcClientImpl` asks it.
+#[derive(Debug, Clone)]
+enum Service {
+  Http(Arc<HttpClient>),
+  Grpc(Arc<GrpcClient>),
+}
+
+/// A check in flight.
+#[derive(Debug)]
+enum Call {
+  Http(u64, Arc<HttpClient>),
+  Grpc(grpc::Call),
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Status {
   #[default]
@@ -364,18 +497,28 @@ enum Status {
   Error,
 }
 
-/// `Filters::Common::ExtAuthz::Response`, as the HTTP client gives it.
+type Headers = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// `Filters::Common::ExtAuthz::Response`.
 #[derive(Debug, Default)]
 struct Response {
   status: Status,
-  headers_to_set: Vec<(Vec<u8>, Vec<u8>)>,
-  headers_to_add: Vec<(Vec<u8>, Vec<u8>)>,
-  response_headers_to_add: Vec<(Vec<u8>, Vec<u8>)>,
+  headers_to_set: Headers,
+  headers_to_add: Headers,
+  /// Appended to the request headers that exist.
+  headers_to_append: Headers,
+  response_headers_to_add: Headers,
+  response_headers_to_set: Headers,
+  response_headers_to_add_if_absent: Headers,
+  response_headers_to_overwrite_if_exists: Headers,
   headers_to_remove: Vec<Vec<u8>>,
+  query_parameters_to_set: Vec<(String, String)>,
+  query_parameters_to_remove: Vec<String>,
   body: Vec<u8>,
   /// 0 when the answer has none.
   status_code: u32,
   dynamic_metadata: Struct,
+  saw_invalid_append_actions: bool,
 }
 
 impl Response {
@@ -390,6 +533,7 @@ impl Response {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operation {
   Set,
+  Append,
   Remove,
 }
 
@@ -455,7 +599,7 @@ impl MutationRules {
     {
       return false;
     }
-    if name.starts_with(b":") && self.disallow_system {
+    if name.starts_with(b":") && (op == Operation::Append || self.disallow_system) {
       return false;
     }
     self.allow_envoy || !name.starts_with(b"x-envoy")
@@ -552,7 +696,7 @@ impl Body {
 struct Config {
   /// The filter's configured name, which names its shadow decision.
   name: String,
-  client: Arc<HttpClient>,
+  client: Service,
   failure_mode_allow: bool,
   failure_mode_allow_header_add: bool,
   shadow_mode: bool,
@@ -570,8 +714,19 @@ struct Config {
   /// The runtime key and default of `deny_at_disable`.
   deny_at_disable: Option<(String, bool)>,
   charge_cluster_response_stats: bool,
-  allowed_headers: KeyMatcher,
+  /// The request headers the service may see; all of them if none.
+  allowed_headers: Option<KeyMatcher>,
   disallowed_headers: Option<KeyMatcher>,
+  pack_as_bytes: bool,
+  read_raw_header_value: bool,
+  include_peer_certificate: bool,
+  include_tls_session: bool,
+  metadata_context_namespaces: Vec<String>,
+  typed_metadata_context_namespaces: Vec<String>,
+  route_metadata_context_namespaces: Vec<String>,
+  route_typed_metadata_context_namespaces: Vec<String>,
+  /// The stream ID the gRPC service sees.
+  random: fn() -> u64,
   stats: Stats,
 }
 
@@ -600,7 +755,7 @@ fn validate(c: &ExtAuthz) -> Result<(), String> {
       return Err(invalid(
         M,
         &format!("ClearRouteCacheHeaders[{i}]"),
-        "value length must be at least 1 runes",
+        "value length must be at least 1 characters",
       ));
     }
     if h.contains(['\0', '\n', '\r']) {
@@ -651,7 +806,7 @@ fn validate(c: &ExtAuthz) -> Result<(), String> {
       Some(invalid(
         "RuntimeFeatureFlag",
         "RuntimeKey",
-        "value length must be at least 1 runes",
+        "value length must be at least 1 characters",
       ))
     } else {
       None
@@ -667,50 +822,72 @@ impl Config {
   fn new(ctx: &FactoryContext, bytes: &[u8]) -> Result<Self, String> {
     let c = ExtAuthz::decode(bytes).map_err(|e| e.to_string())?;
     validate(&c).map_err(pgv)?;
-    let service = match &c.services {
-      Some(proto::ext_authz::Services::HttpService(s)) => s,
-      Some(_) => return Err("grpc_service is not supported".to_string()),
-      None => return Err("ext_authz needs an http_service".to_string()),
-    };
-    #[allow(deprecated)]
-    let request_allowed = service
-      .authorization_request
-      .as_ref()
-      .and_then(|r| r.allowed_headers.as_ref());
-    if c.allowed_headers.is_some() && request_allowed.is_some() {
-      return Err("Invalid duplicate configuration for allowed_headers.".to_string());
-    }
-    let http = |e: String| {
+    let wrap = |field: &str, e: String| {
       if e.contains("ValidationError.") {
-        pgv(embedded("ExtAuthz", "HttpService", e))
+        pgv(embedded("ExtAuthz", field, e))
       } else {
         e
       }
     };
-    let allowed_headers = match request_allowed {
-      Some(list) => key_matcher(
-        "AuthorizationRequest",
-        "AllowedHeaders",
-        Some(list),
-        REQUEST,
-      )
-      .map_err(|e| embedded("HttpService", "AuthorizationRequest", e))
-      .map_err(http)?,
-      None => key_matcher(
-        "ExtAuthz",
-        "AllowedHeaders",
-        c.allowed_headers.as_ref(),
-        REQUEST,
-      )
-      .map_err(pgv)?,
+    let (client, allowed_headers) = match &c.services {
+      Some(proto::ext_authz::Services::HttpService(service)) => {
+        #[allow(deprecated)]
+        let request_allowed = service
+          .authorization_request
+          .as_ref()
+          .and_then(|r| r.allowed_headers.as_ref());
+        if c.allowed_headers.is_some() && request_allowed.is_some() {
+          return Err("Invalid duplicate configuration for allowed_headers.".to_string());
+        }
+        let allowed_headers = match request_allowed {
+          Some(list) => key_matcher(
+            "AuthorizationRequest",
+            "AllowedHeaders",
+            Some(list),
+            REQUEST,
+          )
+          .map_err(|e| embedded("HttpService", "AuthorizationRequest", e))
+          .map_err(|e| wrap("HttpService", e))?,
+          None => key_matcher(
+            "ExtAuthz",
+            "AllowedHeaders",
+            c.allowed_headers.as_ref(),
+            REQUEST,
+          )
+          .map_err(pgv)?,
+        };
+        let client = HttpClient::new(service).map_err(|e| wrap("HttpService", e))?;
+        (Service::Http(Arc::new(client)), Some(allowed_headers))
+      },
+      Some(proto::ext_authz::Services::GrpcService(service)) => {
+        #[allow(deprecated)]
+        if c.transport_api_version == ApiVersion::V2 as i32 {
+          return Err(
+            "V2 xDS transport protocol version is deprecated in ext_authz. The v2 xDS major \
+             version has been removed and is no longer supported. See the advice in \
+             https://www.envoyproxy.io/docs/envoy/latest/faq/api/envoy_v3."
+              .to_string(),
+          );
+        }
+        let allowed_headers = c
+          .allowed_headers
+          .as_ref()
+          .map(|l| key_matcher("ExtAuthz", "AllowedHeaders", Some(l), &[]))
+          .transpose()
+          .map_err(pgv)?;
+        let client =
+          GrpcClient::new(service, DEFAULT_TIMEOUT_MS).map_err(|e| wrap("GrpcService", e))?;
+        (Service::Grpc(Arc::new(client)), allowed_headers)
+      },
+      _ => return Err("ext_authz needs a grpc_service or an http_service".to_string()),
     };
+    let http = matches!(client, Service::Http(_));
     let disallowed_headers = c
       .disallowed_headers
       .as_ref()
       .map(|l| key_matcher("ExtAuthz", "DisallowedHeaders", Some(l), &[]))
       .transpose()
       .map_err(pgv)?;
-    let client = Arc::new(HttpClient::new(service).map_err(http)?);
     let filter_enabled_metadata = c
       .filter_enabled_metadata
       .as_ref()
@@ -754,6 +931,15 @@ impl Config {
       charge_cluster_response_stats: c.charge_cluster_response_stats.is_none_or(|v| v.value),
       allowed_headers,
       disallowed_headers,
+      pack_as_bytes: http || c.with_request_body.is_some_and(|b| b.pack_as_bytes),
+      read_raw_header_value: c.read_raw_header_value,
+      include_peer_certificate: c.include_peer_certificate,
+      include_tls_session: c.include_tls_session,
+      metadata_context_namespaces: c.metadata_context_namespaces.clone(),
+      typed_metadata_context_namespaces: c.typed_metadata_context_namespaces.clone(),
+      route_metadata_context_namespaces: c.route_metadata_context_namespaces.clone(),
+      route_typed_metadata_context_namespaces: c.route_typed_metadata_context_namespaces.clone(),
+      random: || uuid::Uuid::new_v4().as_u64_pair().0,
       stats: Stats::new(ctx, &c.stat_prefix),
     })
   }
@@ -813,7 +999,8 @@ struct PerRoute {
   disabled: bool,
   with_request_body: Option<Body>,
   disable_request_body_buffering: bool,
-  client: Option<Arc<HttpClient>>,
+  client: Option<Service>,
+  context_extensions: HashMap<String, String>,
 }
 
 pub fn new_route_config(bytes: &[u8]) -> Result<RouteConfig, String> {
@@ -840,18 +1027,21 @@ pub fn new_route_config(bytes: &[u8]) -> Result<RouteConfig, String> {
     .as_ref()
     .map(|b| Body::new(b).map_err(|e| settings(embedded("CheckSettings", "WithRequestBody", e))))
     .transpose()?;
+  let wrap = |field: &str, e: String| {
+    if e.contains("ValidationError.") {
+      settings(embedded("CheckSettings", field, e))
+    } else {
+      e
+    }
+  };
   let client = match &s.service_override {
-    Some(proto::check_settings::ServiceOverride::HttpService(h)) => {
-      Some(Arc::new(HttpClient::new(h).map_err(|e| {
-        if e.contains("ValidationError.") {
-          settings(embedded("CheckSettings", "HttpService", e))
-        } else {
-          e
-        }
-      })?))
-    },
-    Some(_) => return Err("grpc_service is not supported".to_string()),
-    None => None,
+    Some(proto::check_settings::ServiceOverride::HttpService(h)) => Some(Service::Http(Arc::new(
+      HttpClient::new(h).map_err(|e| wrap("HttpService", e))?,
+    ))),
+    Some(proto::check_settings::ServiceOverride::GrpcService(g)) => Some(Service::Grpc(Arc::new(
+      GrpcClient::new(g, DEFAULT_TIMEOUT_MS).map_err(|e| wrap("GrpcService", e))?,
+    ))),
+    _ => None,
   };
   if s.disable_request_body_buffering && with_request_body.is_some() {
     return Err(
@@ -865,6 +1055,7 @@ pub fn new_route_config(bytes: &[u8]) -> Result<RouteConfig, String> {
     with_request_body,
     disable_request_body_buffering: s.disable_request_body_buffering,
     client,
+    context_extensions: s.context_extensions,
   }))
 }
 
@@ -910,6 +1101,46 @@ fn shadow_decision_json(result: &str, status: u32, headers: &[(Vec<u8>, Vec<u8>)
   json
 }
 
+fn text(v: &[u8]) -> String {
+  String::from_utf8_lossy(v).into_owned()
+}
+
+/// `addressToProtobufAddress`.
+fn address(a: SocketAddr) -> Address {
+  crate::with(|out: &mut Address| {
+    out.address = Some(AddressKind::SocketAddress(crate::with(
+      |s: &mut SocketAddress| {
+        s.address = a.ip().to_string();
+        s.port_specifier = Some(PortSpecifier::PortValue(a.port().into()));
+      },
+    )));
+  })
+}
+
+/// A peer's principal: its first SAN of the first kind it has, else its subject.
+fn principal(sans: &[&Vec<String>], subject: &str) -> String {
+  let first = sans.iter().find_map(|s| s.first());
+  text(&sanitize_utf8(
+    first.map_or(subject, String::as_str).as_bytes(),
+  ))
+}
+
+/// `fillMetadataContext`: the namespaces of `source` that are listed.
+fn metadata_context(source: &Metadata, namespaces: &[String], typed: &[String]) -> Metadata {
+  crate::with(|m: &mut Metadata| {
+    for ns in namespaces {
+      if let Some(v) = source.filter_metadata.get(ns) {
+        m.filter_metadata.insert(ns.clone(), v.clone());
+      }
+    }
+    for ns in typed {
+      if let Some(v) = source.typed_filter_metadata.get(ns) {
+        m.typed_filter_metadata.insert(ns.clone(), v.clone());
+      }
+    }
+  })
+}
+
 /// `ext_authz::Filter`.
 struct Filter {
   config: Arc<Config>,
@@ -920,12 +1151,12 @@ struct Filter {
   /// `FilterReturn::StopDecoding`: the request waits for the service.
   stopped: bool,
   initiating_call: bool,
-  /// The call in flight, and the client that reads its answer.
-  callout: Option<(u64, Arc<HttpClient>)>,
+  call: Option<Call>,
   /// The cluster of the route when the call started.
   cluster: Option<String>,
   start_ns: Option<u64>,
-  response_headers_to_add: Vec<(Vec<u8>, Vec<u8>)>,
+  /// The response headers to add, to set, to add if absent and to overwrite if present.
+  response_headers: [Headers; 4],
 }
 
 impl Filter {
@@ -938,10 +1169,10 @@ impl Filter {
       max_request_bytes: 0,
       stopped: false,
       initiating_call: false,
-      callout: None,
+      call: None,
       cluster: None,
       start_ns: None,
-      response_headers_to_add: Vec::new(),
+      response_headers: Default::default(),
     }
   }
 
@@ -962,45 +1193,60 @@ impl Filter {
       return;
     }
     let routes = cb.route_configs();
-    let client = routes
+    let per_route: Vec<&PerRoute> = routes
       .iter()
-      .rev()
-      .find_map(|r| r.downcast_ref::<PerRoute>())
+      .filter_map(|r| r.downcast_ref::<PerRoute>())
+      .collect();
+    let mut context_extensions = HashMap::new();
+    for r in &per_route {
+      context_extensions.extend(r.context_extensions.clone());
+    }
+    let service = per_route
+      .last()
       .and_then(|r| r.client.clone())
       .unwrap_or_else(|| self.config.client.clone());
-    let callout = self.request(cb, &client, body);
-    self.start_ns = cb.stream_info().map(|i| i.now_ns);
-    self.stopped = true;
-    self.cluster = cb.cluster_name().map(str::to_string);
-    self.initiating_call = true;
-    match cb.http_callout(callout) {
-      Ok(id) => self.callout = Some((id, client)),
+    let started = match service {
+      Service::Http(client) => {
+        let callout = self.request(cb, &client, body);
+        self.calling(cb);
+        cb.http_callout(callout).map(|id| Call::Http(id, client))
+      },
+      Service::Grpc(client) => {
+        let message = self.check_request(cb, body, context_extensions);
+        let callout = client.request(cb, CHECK_PATH, &message.encode_to_vec());
+        self.calling(cb);
+        cb.start_http_stream(callout, true)
+          .map(|id| Call::Grpc(client.call(id)))
+      },
+    };
+    match started {
+      Ok(call) => self.call = Some(call),
       Err(_) => self.on_complete(cb, Response::error()),
     }
     self.initiating_call = false;
   }
 
-  /// `createHttpCheck` and `RawHttpClientImpl::check`: the request headers the service may see,
-  /// and as much of the body as it may.
-  fn request(
-    &self,
-    cb: &mut dyn FilterCallbacks,
-    client: &HttpClient,
-    body: Option<Vec<u8>>,
-  ) -> HttpCallout {
+  fn calling(&mut self, cb: &mut dyn FilterCallbacks) {
+    self.start_ns = cb.stream_info().map(|i| i.now_ns);
+    self.stopped = true;
+    self.cluster = cb.cluster_name().map(str::to_string);
+    self.initiating_call = true;
+  }
+
+  /// The allowed request headers, merged after `,` and sanitized unless raw.
+  fn header_entries(&self, request: &HeaderMap) -> Headers {
     let config = &self.config;
-    let request = cb
-      .headers(HeaderKind::RequestHeaders)
-      .cloned()
-      .unwrap_or_default();
-    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut entries: Headers = Vec::new();
     for (k, v) in request.iter() {
       if k == PARTIAL_BODY
         || config
           .disallowed_headers
           .as_ref()
           .is_some_and(|m| m.matches(k))
-        || !config.allowed_headers.matches(k)
+        || config
+          .allowed_headers
+          .as_ref()
+          .is_some_and(|m| !m.matches(k))
       {
         continue;
       }
@@ -1017,15 +1263,141 @@ impl Filter {
         None => entries.push((k.to_vec(), v)),
       }
     }
+    entries
+  }
+
+  /// As much of the buffered body as the service may see, and whether that is only part of it.
+  fn body_part(&self, buffer: &[u8]) -> (Vec<u8>, &'static [u8]) {
+    let len = buffer.len().min(self.max_request_bytes as usize);
+    let partial: &[u8] = if len != buffer.len() {
+      b"true"
+    } else {
+      b"false"
+    };
+    (buffer[.. len].to_vec(), partial)
+  }
+
+  /// `CheckRequestUtils::createHttpCheck`.
+  fn check_request(
+    &self,
+    cb: &dyn FilterCallbacks,
+    body: Option<Vec<u8>>,
+    context_extensions: HashMap<String, String>,
+  ) -> auth::CheckRequest {
+    use auth::attribute_context::{HttpRequest, Peer, Request, TlsSession};
+    let config = &self.config;
+    let request = cb
+      .headers(HeaderKind::RequestHeaders)
+      .cloned()
+      .unwrap_or_default();
+    let header = |k: &[u8]| text(&sanitize_utf8(request.get(k).unwrap_or_default()));
+    let info = cb.stream_info().unwrap_or_default();
+    let certs = info.certificates;
+    let source = crate::with(|p: &mut Peer| {
+      p.address = info.connection_remote.map(address);
+      if let Some(c) = certs {
+        p.principal = principal(&[&c.peer_uri_sans, &c.peer_dns_sans], &c.peer_subject);
+        if config.include_peer_certificate {
+          p.certificate = crate::request_headers::url_encode(&c.peer_certificate);
+        }
+      }
+      p.service = header(b"x-envoy-downstream-service-cluster");
+    });
+    let destination = crate::with(|p: &mut Peer| {
+      p.address = info.local.map(address);
+      if let Some(c) = certs {
+        p.principal = principal(&[&c.local_uri_sans], &c.local_subject);
+      }
+    });
+    let mut entries = self.header_entries(&request);
+    let http = crate::with(|h: &mut HttpRequest| {
+      h.id = (config.random)().to_string();
+      h.method = header(b":method");
+      h.path = header(b":path");
+      h.host = header(b":authority");
+      h.scheme = header(b":scheme");
+      h.size = info.bytes_received as i64;
+      h.protocol = info.protocol().to_string();
+      if let Some(buffer) = &body {
+        let (data, partial) = self.body_part(buffer);
+        if config.pack_as_bytes {
+          h.raw_body = data;
+        } else {
+          h.body = text(&sanitize_utf8(&data));
+        }
+        entries.push((PARTIAL_BODY.to_vec(), partial.to_vec()));
+      }
+      if config.encode_raw_headers {
+        h.header_map = Some(crate::with(
+          |m: &mut envoy_types::pb::envoy::config::core::v3::HeaderMap| {
+            m.headers = entries
+              .iter()
+              .map(|(k, v)| {
+                crate::with(|hv: &mut HeaderValue| {
+                  hv.key = text(k);
+                  hv.raw_value = v.clone();
+                })
+              })
+              .collect();
+          },
+        ));
+      } else {
+        h.headers = entries.iter().map(|(k, v)| (text(k), text(v))).collect();
+      }
+    });
+    let time = crate::with(|t: &mut Timestamp| {
+      t.seconds = (info.start_ms / 1000) as i64;
+      t.nanos = ((info.start_ms % 1000) * 1_000_000) as i32;
+    });
+    let dynamic = cb.dynamic_metadata().unwrap_or_else(|| metadata::empty());
+    let route = cb.route_metadata();
+    let attributes = crate::with(|a: &mut auth::AttributeContext| {
+      a.source = Some(source);
+      a.destination = Some(destination);
+      a.request = Some(crate::with(|r: &mut Request| {
+        r.time = Some(time);
+        r.http = Some(http);
+      }));
+      if config.include_tls_session {
+        a.tls_session = Some(crate::with(|t: &mut TlsSession| {
+          t.sni = info.requested_server_name.to_string();
+        }));
+      }
+      a.context_extensions = context_extensions;
+      a.metadata_context = Some(metadata_context(
+        dynamic,
+        &config.metadata_context_namespaces,
+        &config.typed_metadata_context_namespaces,
+      ));
+      a.route_metadata_context = Some(match route {
+        Some(m) => metadata_context(
+          m,
+          &config.route_metadata_context_namespaces,
+          &config.route_typed_metadata_context_namespaces,
+        ),
+        None => Metadata::default(),
+      });
+    });
+    crate::with(|c: &mut auth::CheckRequest| c.attributes = Some(attributes))
+  }
+
+  /// `createHttpCheck` and `RawHttpClientImpl::check`: the request headers the service may see,
+  /// and as much of the body as it may.
+  fn request(
+    &self,
+    cb: &mut dyn FilterCallbacks,
+    client: &HttpClient,
+    body: Option<Vec<u8>>,
+  ) -> HttpCallout {
+    let request = cb
+      .headers(HeaderKind::RequestHeaders)
+      .cloned()
+      .unwrap_or_default();
+    let mut entries = self.header_entries(&request);
     let mut payload = Vec::new();
     if let Some(buffer) = body {
-      let len = buffer.len().min(self.max_request_bytes as usize);
-      payload = buffer[.. len].to_vec();
-      let partial: &[u8] = if len != buffer.len() {
-        b"true"
-      } else {
-        b"false"
-      };
+      let (data, partial) = self.body_part(&buffer);
+      payload = data;
       entries.push((PARTIAL_BODY.to_vec(), partial.to_vec()));
     }
     let mut headers = HeaderMap::new();
@@ -1053,6 +1425,7 @@ impl Filter {
       body: payload,
       timeout_ms: client.timeout_ms,
       skip_xff: true,
+      skip_internal: false,
     }
   }
 
@@ -1105,7 +1478,10 @@ impl Filter {
 
   /// `onComplete`.
   fn on_complete(&mut self, cb: &mut dyn FilterCallbacks, mut r: Response) {
-    self.callout = None;
+    self.call = None;
+    if r.saw_invalid_append_actions && self.config.validate_mutations {
+      return self.reject(cb);
+    }
     if !r.dynamic_metadata.fields.is_empty() {
       if !self.config.enable_dynamic_metadata_ingestion {
         self.config.stats.ignored_dynamic_metadata.inc();
@@ -1131,7 +1507,7 @@ impl Filter {
     }
   }
 
-  fn allow(&mut self, cb: &mut dyn FilterCallbacks, r: Response) {
+  fn allow(&mut self, cb: &mut dyn FilterCallbacks, mut r: Response) {
     let config = self.config.clone();
     if config.clear_route_cache && config.clears_route_cache(&r) {
       cb.clear_route_cache();
@@ -1143,16 +1519,27 @@ impl Filter {
     for (k, v) in &r.headers_to_add {
       mutations.push((Operation::Set, k, v, false));
     }
+    for (k, v) in &r.headers_to_append {
+      mutations.push((Operation::Append, k, v, false));
+    }
     for (op, k, v, set) in mutations {
       match config.check_mutation(op, k, v) {
         Check::Ok => {
           let key = k.to_ascii_lowercase();
-          if let Some(h) = cb.headers_mut(HeaderKind::RequestHeaders) {
-            if set {
-              h.remove(&key);
+          let Some(h) = cb.headers_mut(HeaderKind::RequestHeaders) else {
+            continue;
+          };
+          if op == Operation::Append {
+            if h.contains(&key) && !v.is_empty() {
+              let delimiter: &[u8] = if key == b"cookie" { b"; " } else { b"," };
+              h.append_value(&key, v, delimiter);
             }
-            h.add_request_header(&key, v);
+            continue;
           }
+          if set {
+            h.remove(&key);
+          }
+          h.add_request_header(&key, v);
         },
         Check::Ignore => {},
         Check::Fail => return self.reject(cb),
@@ -1176,20 +1563,55 @@ impl Filter {
         Check::Fail => return self.reject(cb),
       }
     }
-    if config.validate_mutations
-      && r
-        .response_headers_to_add
-        .iter()
-        .any(|(k, v)| !name_is_valid(k) || !value_is_valid(v))
-    {
+    let lists = [
+      std::mem::take(&mut r.response_headers_to_add),
+      std::mem::take(&mut r.response_headers_to_set),
+      std::mem::take(&mut r.response_headers_to_add_if_absent),
+      std::mem::take(&mut r.response_headers_to_overwrite_if_exists),
+    ];
+    for (i, list) in lists.into_iter().enumerate() {
+      if config.validate_mutations
+        && list
+          .iter()
+          .any(|(k, v)| !name_is_valid(k) || !value_is_valid(v))
+      {
+        return self.reject(cb);
+      }
+      self.response_headers[i] = list;
+    }
+    if !self.modify_query_parameters(cb, &r) {
       return self.reject(cb);
     }
     if config.shadow_mode {
       self.set_shadow_decision(cb, &r);
     }
-    self.response_headers_to_add = r.response_headers_to_add;
     config.stats.ok.inc();
     self.continue_decoding(cb);
+  }
+
+  /// `modifyQueryParameters`, then the request's path with them; false if they are rejected.
+  fn modify_query_parameters(&self, cb: &mut dyn FilterCallbacks, r: &Response) -> bool {
+    if r.query_parameters_to_set.is_empty() && r.query_parameters_to_remove.is_empty() {
+      return true;
+    }
+    let validate = self.config.validate_mutations;
+    let headers = cb.headers_mut(HeaderKind::RequestHeaders);
+    let Some((h, path)) = headers.and_then(|h| h.get(b":path").map(<[u8]>::to_vec).map(|p| (h, p)))
+    else {
+      return !validate;
+    };
+    let mut params = QueryParams::parse(&path);
+    for (k, v) in &r.query_parameters_to_set {
+      if validate && !(url_encoded(k) && url_encoded(v)) {
+        return false;
+      }
+      params.overwrite(k.as_bytes(), v.as_bytes());
+    }
+    for k in &r.query_parameters_to_remove {
+      params.remove(k.as_bytes());
+    }
+    h.set_in_place(b":path", &params.replace_query_string(&path));
+    true
   }
 
   fn truncate(&self, body: &mut Vec<u8>) {
@@ -1245,6 +1667,19 @@ impl Filter {
       self.set_shadow_decision(cb, &r);
       return self.continue_decoding(cb);
     }
+    // `validateAndClearInvalidErrorResponseAttributes`.
+    if config.validate_mutations
+      && r
+        .headers_to_set
+        .iter()
+        .chain(&r.headers_to_append)
+        .any(|(k, v)| !name_is_valid(k) || !value_is_valid(v))
+    {
+      r.headers_to_set.clear();
+      r.headers_to_append.clear();
+      r.body.clear();
+      r.status_code = 0;
+    }
     self.truncate(&mut r.body);
     if config.failure_mode_allow {
       config.stats.failure_mode_allowed.inc();
@@ -1256,6 +1691,10 @@ impl Filter {
       return self.continue_decoding(cb);
     }
     cb.set_response_flag(ResponseFlag::UnauthorizedExternalService);
+    let lower = |h: Headers| h.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v));
+    let mut headers: Headers = lower(r.headers_to_set).collect();
+    let remove_headers = headers.iter().map(|(k, _)| k.clone()).collect();
+    headers.extend(lower(r.headers_to_append));
     cb.send_local_reply(LocalReply {
       status: match r.status_code {
         0 => config.status_on_error,
@@ -1263,8 +1702,31 @@ impl Filter {
       },
       body: r.body,
       details: ERROR.to_string(),
-      ..LocalReply::default()
+      headers,
+      remove_headers,
+      grpc_status: None,
     });
+  }
+
+  fn grpc_call(&mut self, stream_id: u64) -> Option<&mut grpc::Call> {
+    match &mut self.call {
+      Some(Call::Grpc(c)) if c.stream_id == stream_id => Some(c),
+      _ => None,
+    }
+  }
+
+  /// `GrpcClientImpl::onSuccess` or `onFailure`, once the call ends.
+  fn grpc_done(&mut self, cb: &mut dyn FilterCallbacks, outcome: Option<grpc::Outcome>) {
+    let Some(outcome) = outcome else {
+      return;
+    };
+    let response = outcome
+      .and_then(|m| auth::CheckResponse::decode(&m[..]).map_err(|_| grpc::INTERNAL))
+      .map_or_else(
+        |_| Response::error(),
+        |c| grpc_response(c, self.config.read_raw_header_value),
+      );
+    self.on_complete(cb, response);
   }
 
   /// The decoding buffer once `addDecodedData` took the body chunk the hook got.
@@ -1390,8 +1852,25 @@ impl HttpFilter for Filter {
     cb: &mut dyn FilterCallbacks,
     _end_stream: bool,
   ) -> HeadersStatus {
-    if let Some(h) = cb.headers_mut(HeaderKind::ResponseHeaders) {
-      for (k, v) in &self.response_headers_to_add {
+    let Some(h) = cb.headers_mut(HeaderKind::ResponseHeaders) else {
+      return HeadersStatus::Continue;
+    };
+    let [add, set, add_if_absent, overwrite_if_exists] = &self.response_headers;
+    for (k, v) in add {
+      h.add_response_header(k, v);
+    }
+    for (k, v) in set {
+      h.remove(k);
+      h.add_response_header(k, v);
+    }
+    for (k, v) in add_if_absent {
+      if !h.contains(k) {
+        h.add_response_header(k, v);
+      }
+    }
+    for (k, v) in overwrite_if_exists {
+      if h.contains(k) {
+        h.remove(k);
         h.add_response_header(k, v);
       }
     }
@@ -1404,14 +1883,52 @@ impl HttpFilter for Filter {
     callout_id: u64,
     result: HttpCalloutResult,
   ) {
-    let Some((id, client)) = self.callout.clone() else {
-      return;
+    let response = match &self.call {
+      Some(Call::Http(id, client)) if *id == callout_id => client.response(result),
+      _ => return,
     };
-    if id != callout_id {
-      return;
-    }
-    let response = client.response(result);
     self.on_complete(cb, response);
+  }
+
+  fn on_http_stream_headers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    stream_id: u64,
+    headers: &HeaderMap,
+    end_stream: bool,
+  ) {
+    let outcome = self
+      .grpc_call(stream_id)
+      .and_then(|c| c.on_headers(cb, headers, end_stream));
+    self.grpc_done(cb, outcome);
+  }
+
+  fn on_http_stream_data(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    stream_id: u64,
+    data: &[u8],
+    end_stream: bool,
+  ) {
+    let outcome = self
+      .grpc_call(stream_id)
+      .and_then(|c| c.on_data(cb, data, end_stream));
+    self.grpc_done(cb, outcome);
+  }
+
+  fn on_http_stream_trailers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    stream_id: u64,
+    trailers: &HeaderMap,
+  ) {
+    let outcome = self.grpc_call(stream_id).map(|c| c.close(trailers));
+    self.grpc_done(cb, outcome);
+  }
+
+  fn on_http_stream_reset(&mut self, cb: &mut dyn FilterCallbacks, stream_id: u64) {
+    let outcome = self.grpc_call(stream_id).map(|_| Err(grpc::INTERNAL));
+    self.grpc_done(cb, outcome);
   }
 }
 

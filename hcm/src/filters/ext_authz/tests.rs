@@ -199,14 +199,15 @@ fn shadow(cb: &FakeCallbacks) -> String {
 }
 
 #[test]
-fn needs_an_http_service() {
+fn needs_a_service() {
   assert_eq!(
     error(|c| c.services = None),
-    "ext_authz needs an http_service"
+    "ext_authz needs a grpc_service or an http_service"
   );
   assert_eq!(
     error(|c| c.services = Some(Services::GrpcService(GrpcService::default()))),
-    "grpc_service is not supported"
+    "Proto constraint validation failed (ExtAuthzValidationError.GrpcService: embedded message \
+     failed validation | caused by GrpcServiceValidationError.TargetSpecifier: value is required)"
   );
   assert_eq!(
     error(|c| with_service(c, |s| s.retry_policy = Some(RetryPolicy::default()))),
@@ -226,6 +227,26 @@ fn rejects_both_kinds_of_allowed_headers() {
     });
   });
   assert_eq!(e, "Invalid duplicate configuration for allowed_headers.");
+}
+
+#[test]
+fn added_request_headers_cannot_be_host_or_pseudo_headers() {
+  for name in ["host", "Host", ":path"] {
+    let e = error(|c| {
+      with_service(c, |s| {
+        s.authorization_request = Some(with(|r: &mut AuthorizationRequest| {
+          r.headers_to_add = vec![with(|h: &mut HeaderValue| {
+            h.key = name.to_string();
+            h.value = "v".to_string();
+          })];
+        }))
+      })
+    });
+    assert_eq!(
+      e, ":-prefixed or host headers may not be modified",
+      "{name}"
+    );
+  }
 }
 
 #[test]
@@ -269,7 +290,7 @@ fn validates_proto_constraints() {
     error(|c| c.transport_api_version = 7).contains("ExtAuthzValidationError.TransportApiVersion")
   );
   assert!(error(|c| c.clear_route_cache_headers = vec![String::new()])
-    .contains("ClearRouteCacheHeaders[0]: value length must be at least 1 runes"));
+    .contains("ClearRouteCacheHeaders[0]: value length must be at least 1 characters"));
   assert!(
     error(|c| c.clear_route_cache_headers = vec!["a\nb".to_string()])
       .contains("ClearRouteCacheHeaders[0]: value does not match regex pattern")
@@ -293,7 +314,9 @@ fn validates_proto_constraints() {
       f.default_value = Some(yes())
     }))
   })
-  .contains("RuntimeFeatureFlagValidationError.RuntimeKey"));
+  .contains(
+    "RuntimeFeatureFlagValidationError.RuntimeKey: value length must be at least 1 characters"
+  ));
   assert!(
     error(|c| with_service(c, |s| s.server_uri.as_mut().unwrap().timeout = None)).contains(
       "ExtAuthzValidationError.HttpService: embedded message failed validation | caused by \
@@ -303,7 +326,7 @@ fn validates_proto_constraints() {
   );
   assert!(
     error(|c| with_service(c, |s| s.server_uri.as_mut().unwrap().uri = String::new()))
-      .contains("HttpUriValidationError.Uri")
+      .contains("HttpUriValidationError.Uri: value length must be at least 1 characters")
   );
   assert!(error(|c| with_service(c, |s| {
     s.server_uri.as_mut().unwrap().http_upstream_type = None
@@ -313,7 +336,7 @@ fn validates_proto_constraints() {
     s.server_uri.as_mut().unwrap().http_upstream_type =
       Some(HttpUpstreamType::Cluster(String::new()))
   }))
-  .contains("HttpUriValidationError.Cluster"));
+  .contains("HttpUriValidationError.Cluster: value length must be at least 1 characters"));
   assert!(error(|c| with_service(c, |s| {
     s.server_uri.as_mut().unwrap().timeout = Some(with(|d: &mut ProtoDuration| d.seconds = -1))
   }))
@@ -401,7 +424,10 @@ fn route_configs_disable_or_change_the_check() {
     })
     .err()
     .unwrap(),
-    "grpc_service is not supported"
+    "Proto constraint validation failed (ExtAuthzPerRouteValidationError.CheckSettings: embedded \
+     message failed validation | caused by CheckSettingsValidationError.GrpcService: embedded \
+     message failed validation | caused by GrpcServiceValidationError.TargetSpecifier: value is \
+     required)"
   );
   assert!(route_config(|r| {
     r.r#override = Some(Override::CheckSettings(with(|s: &mut CheckSettings| {
@@ -544,8 +570,8 @@ fn the_service_path_can_be_overridden_and_headers_added() {
             h.value = "%REQ(x-in)%".to_string();
           }),
           with(|h: &mut HeaderValue| {
-            h.key = ":authority".to_string();
-            h.value = "authz".to_string();
+            h.key = "x-authz".to_string();
+            h.value = "1".to_string();
           }),
         ];
       }));
@@ -559,9 +585,10 @@ fn the_service_path_can_be_overridden_and_headers_added() {
     expect(&[
       (":method", "GET"),
       (":path", "/check"),
-      (":authority", "authz"),
+      (":authority", "host"),
       ("content-length", "0"),
       ("x-from", "v"),
+      ("x-authz", "1"),
     ])
   );
 }
@@ -1646,3 +1673,5 @@ fn a_buffer_exactly_full_is_full() {
     &(PARTIAL_BODY.to_vec(), b"false".to_vec())
   );
 }
+
+mod grpc;
