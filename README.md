@@ -52,9 +52,10 @@ HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compa
 Build the module first with `cargo build --release -p hcm_v2`; the benchmark does not build it. Building it with `--features profile` and running with `HCM_PPROF=<file>[,<seconds>[,<thread>]]` writes where the Envoy worker spent its time, in Envoy and in the module. `BENCH_ONLY`,
 `BENCH_SIDE`, `ENVOY_WORKERS`, `BENCH_SPLIT` (user and system CPU), `ENVOY_STRACE` and `ENVOY_STRACE_RAW` narrow or explain a run.
 
-v2 is faster than v1 for small requests, many headers, large cookies and small bodies (1.0x to 1.5x), at parity for
-bodies of 64 KiB, and slower for 1 MiB request bodies over HTTP/1.1 (0.86x): the module copies bytes in and out of
-Envoy where Envoy's own codecs move buffers. Many streams open on one HTTP/2 connection are at 0.94x. Numbers vary by
+v2 handles 1.0x to 1.6x the requests per second of v1 in every shape but large request bodies: small requests, many
+headers, large cookies, bodies and responses up to 64 KiB, new connections and many streams on one HTTP/2 connection.
+Request bodies of 64 KiB or more are at 0.8x to 1.0x: the module copies the bytes in and out of Envoy where Envoy's own
+codecs move buffers. Numbers vary by
 about 10% between runs.
 
 `cargo test --release -p hcm_v2 --lib -- --ignored --nocapture perf::` measures the cost of the connection manager
