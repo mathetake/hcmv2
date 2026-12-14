@@ -50,7 +50,7 @@ HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compa
 ```
 
 Build the module first with `cargo build --release -p hcm_v2`; the benchmark does not build it. `BENCH_ONLY`,
-`BENCH_SIDE`, `BENCH_SPLIT` (user and system CPU), `ENVOY_STRACE` and `ENVOY_STRACE_RAW` narrow or explain a run.
+`BENCH_SIDE`, `ENVOY_WORKERS`, `BENCH_SPLIT` (user and system CPU), `ENVOY_STRACE` and `ENVOY_STRACE_RAW` narrow or explain a run.
 
 v2 is faster than v1 for small requests, many headers, large cookies and small bodies (1.0x to 1.5x), at parity for
 bodies of 64 KiB, and slower for 1 MiB request bodies over HTTP/1.1 (0.86x): the module copies bytes in and out of

@@ -924,7 +924,13 @@ impl Envoy {
     let child = command
       .arg("-c")
       .arg(&config_path)
-      .args(["--concurrency", "1", "--use-dynamic-base-id", "-l", "info"])
+      .args([
+        "--concurrency",
+        &std::env::var("ENVOY_WORKERS").unwrap_or_else(|_| "1".to_string()),
+        "--use-dynamic-base-id",
+        "-l",
+        "info",
+      ])
       .args(["--file-flush-interval-msec", "10"])
       .args(
         if additions.drain_listeners {
