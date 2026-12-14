@@ -151,6 +151,14 @@ impl UpstreamCodec {
     }
   }
 
+  /// The session of the HTTP/2 connection the codec runs on, for other streams to share.
+  pub fn session(&self) -> Option<Http2Session> {
+    match self {
+      UpstreamCodec::Http1(_) => None,
+      UpstreamCodec::Http2(c) => c.session(),
+    }
+  }
+
   /// The session an HTTP/2 connection keeps for its next stream, with what the codec still has to
   /// write in `out`.
   pub fn park(&mut self, out: &mut Vec<u8>) -> Option<Http2Session> {

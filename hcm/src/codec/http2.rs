@@ -1087,9 +1087,8 @@ enum Held {
 pub struct Http2Client {
   settings: Http2Settings,
   io: MemIo,
-  conn: Option<h2::client::Connection<MemIo, Bytes>>,
-  /// Kept while the request is in flight: dropping it can close the connection.
-  _send: Option<h2::client::SendRequest<Bytes>>,
+  /// The connection, which other streams can share.
+  core: Option<Rc<RefCell<Core>>>,
   response: Option<h2::client::ResponseFuture>,
   body: Option<SendStream<Bytes>>,
   recv: Option<RecvStream>,
@@ -1099,17 +1098,43 @@ pub struct Http2Client {
   /// The response ended, or the stream failed: nothing more comes.
   done: bool,
   failed: bool,
+}
+
+/// An HTTP/2 upstream connection: the `h2` client, which runs on the bytes of `io`.
+struct Core {
+  conn: Option<h2::client::Connection<MemIo, Bytes>>,
+  /// Kept while a stream is in flight: dropping it can close the connection.
+  send: h2::client::SendRequest<Bytes>,
   /// The streams the connection opened, on earlier tries included.
   streams: u32,
 }
 
-/// The session of an HTTP/2 upstream connection between streams, which the connection keeps in the
-/// TCP connection pool for its next stream.
+/// The session of an HTTP/2 upstream connection: what the connection keeps in the TCP connection
+/// pool between streams, and what streams that share the connection hold.
+#[derive(Clone)]
 pub struct Http2Session {
   io: MemIo,
-  conn: h2::client::Connection<MemIo, Bytes>,
-  send: h2::client::SendRequest<Bytes>,
-  streams: u32,
+  core: Rc<RefCell<Core>>,
+}
+
+impl Http2Session {
+  /// The connection can take another stream now.
+  pub fn can_open(&self) -> bool {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut core = self.core.borrow_mut();
+    core.conn.is_some()
+      && core.streams < MAX_STREAMS_PER_CONNECTION
+      && matches!(core.send.poll_ready(&mut cx), Poll::Ready(Ok(())))
+  }
+
+  /// Runs the connection, and gives what it has to write.
+  pub fn flush(&self) -> Vec<u8> {
+    let mut cx = Context::from_waker(Waker::noop());
+    if let Some(conn) = self.core.borrow_mut().conn.as_mut() {
+      let _ = Pin::new(conn).poll(&mut cx);
+    }
+    std::mem::take(&mut self.io.pipe().output)
+  }
 }
 
 /// A connection stops taking streams well before it runs out of stream IDs.
@@ -1130,8 +1155,7 @@ impl Http2Client {
     Self {
       settings: settings.clone(),
       io: MemIo::default(),
-      conn: None,
-      _send: None,
+      core: None,
       response: None,
       body: None,
       recv: None,
@@ -1140,8 +1164,15 @@ impl Http2Client {
       events: VecDeque::new(),
       done: false,
       failed: false,
-      streams: 0,
     }
+  }
+
+  /// The session of the connection, for streams to share it.
+  pub fn session(&self) -> Option<Http2Session> {
+    Some(Http2Session {
+      io: self.io.clone(),
+      core: self.core.clone()?,
+    })
   }
 
   /// The client holds a request for a connection it does not have yet.
@@ -1212,8 +1243,11 @@ impl Http2Client {
     let mut cx = Context::from_waker(Waker::noop());
     match handshake.as_mut().poll(&mut cx) {
       Poll::Ready(Ok((send, conn))) => {
-        self._send = Some(send);
-        self.conn = Some(conn);
+        self.core = Some(Rc::new(RefCell::new(Core {
+          conn: Some(conn),
+          send,
+          streams: 0,
+        })));
       },
       _ => {
         self.fail(CodecError::BadRequest("http2.handshake_failed"));
@@ -1231,23 +1265,24 @@ impl Http2Client {
     }
     self.started = true;
     self.io = session.io;
-    self.conn = Some(session.conn);
-    self._send = Some(session.send);
-    self.streams = session.streams;
+    self.core = Some(session.core);
     self.send_held(out);
   }
 
   /// The stream ended well, and the connection can take another.
   pub fn reusable(&mut self) -> bool {
-    if !self.done || self.failed || self.streams >= MAX_STREAMS_PER_CONNECTION {
+    if !self.done || self.failed {
       return false;
     }
     let mut cx = Context::from_waker(Waker::noop());
-    self.conn.is_some()
-      && self
-        ._send
-        .as_mut()
-        .is_some_and(|s| matches!(s.poll_ready(&mut cx), Poll::Ready(Ok(()))))
+    let Some(core) = self.core.as_ref() else {
+      return false;
+    };
+    let mut core = core.borrow_mut();
+    // A connection at its limit of streams still takes another once one ends.
+    core.conn.is_some()
+      && core.streams < MAX_STREAMS_PER_CONNECTION
+      && !matches!(core.send.poll_ready(&mut cx), Poll::Ready(Err(_)))
   }
 
   /// Gives the session for the connection's next stream once its stream ended well, with what the
@@ -1264,9 +1299,7 @@ impl Http2Client {
     }
     Some(Http2Session {
       io: self.io.clone(),
-      conn: self.conn.take()?,
-      send: self._send.take()?,
-      streams: self.streams,
+      core: self.core.take()?,
     })
   }
 
@@ -1290,16 +1323,17 @@ impl Http2Client {
   }
 
   fn send_headers(&mut self, headers: &HeaderMap, end_stream: bool) {
-    let Some(send) = self._send.as_mut() else {
+    let Some(core) = self.core.clone() else {
       return;
     };
     let Some(request) = request(headers) else {
       self.fail(CodecError::BadRequest("http2.invalid_request"));
       return;
     };
-    match send.send_request(request, end_stream) {
+    let sent = core.borrow_mut().send.send_request(request, end_stream);
+    match sent {
       Ok((response, body)) => {
-        self.streams += 1;
+        core.borrow_mut().streams += 1;
         self.response = Some(response);
         self.body = (!end_stream).then_some(body);
       },
@@ -1338,23 +1372,30 @@ impl Http2Client {
   fn drive(&mut self) {
     let mut cx = Context::from_waker(Waker::noop());
     loop {
-      if let Some(conn) = self.conn.as_mut() {
-        match Pin::new(conn).poll(&mut cx) {
-          Poll::Ready(Ok(())) => self.conn = None,
-          Poll::Ready(Err(e)) => {
-            self.conn = None;
-            if !self.done {
-              self.fail(connection_error(&e));
-            }
-          },
-          Poll::Pending => {},
+      if let Some(core) = self.core.clone() {
+        let mut core = core.borrow_mut();
+        if let Some(conn) = core.conn.as_mut() {
+          match Pin::new(conn).poll(&mut cx) {
+            Poll::Ready(Ok(())) => core.conn = None,
+            Poll::Ready(Err(e)) => {
+              core.conn = None;
+              if !self.done {
+                self.fail(connection_error(&e));
+              }
+            },
+            Poll::Pending => {},
+          }
         }
       }
       if !self.read_response(&mut cx) {
         break;
       }
     }
-    if self.conn.is_none() && self.started && !self.done {
+    let open = self
+      .core
+      .as_ref()
+      .is_some_and(|c| c.borrow().conn.is_some());
+    if !open && self.started && !self.done {
       self.fail(CodecError::PrematureClose);
     }
   }
@@ -1548,9 +1589,7 @@ impl Http2Session {
     client.start(&mut Vec::new());
     Http2Session {
       io: client.io.clone(),
-      conn: client.conn.take().unwrap(),
-      send: client._send.take().unwrap(),
-      streams: 0,
+      core: client.core.take().unwrap(),
     }
   }
 }

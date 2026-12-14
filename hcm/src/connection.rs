@@ -263,6 +263,13 @@ pub struct ConnectOptions {
   pub half_close: bool,
 }
 
+impl ConnectOptions {
+  /// Streams of one HTTP/2 connection can share an upstream connection got with these options.
+  pub fn shareable(&self) -> bool {
+    self.retry == RetryHostSelection::default() && self.override_host.is_none() && !self.half_close
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
   /// Get a connection to a host of the cluster. Report the host with
@@ -1177,6 +1184,20 @@ impl Connection {
     let actions = self.on_upstream_ready(id);
     self.resumed = None;
     actions
+  }
+
+  /// The session of the HTTP/2 connection `id`, which the try on it runs on.
+  pub fn upstream_session(&self, id: UpstreamId) -> Option<Http2Session> {
+    match self.upstream {
+      Upstream::Ready { id: current } if current == id => self.client.session(),
+      _ => None,
+    }
+  }
+
+  /// The request's own try that awaits the connection `id` goes over HTTP/2.
+  pub fn try_http2(&self, id: UpstreamId) -> bool {
+    matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id)
+      && self.client.is_http2()
   }
 
   /// The try that awaits the connection `id` goes over HTTP/2.
@@ -16289,6 +16310,105 @@ mod tests {
       assert!(c.take_parked(S1).is_none());
       assert!(!c.upstream_http2(S1), "the stream is gone");
       assert_eq!(response(f.as_mut().unwrap()).0, 200);
+    }
+
+    #[test]
+    fn streams_of_a_connection_share_its_http2_upstream_connection() {
+      use crate::codec::http2::{Http2Event, Http2Server, Http2Settings};
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        ..Default::default()
+      };
+      let mut client = TestClient::new();
+      let mut server = Http2Server::new(&Http2Settings::default());
+      let (mut f1, mut f2) = (None, None);
+      let mut done = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        f1 = Some(client.request(get("/1"), true).0);
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          [format!("CONNECT{S1}:backend")]
+        );
+        for a in c.on_upstream_ready(S1) {
+          if let Action::Upstream { bytes, .. } = a {
+            server.dispatch(&bytes, false);
+          }
+        }
+        f2 = Some(client.request(get("/2"), true).0);
+        let a = exchange(&mut c, &mut client);
+        assert!(
+          !text(&a).iter().any(|t| t.starts_with("CONNECT")),
+          "the second stream takes the first's connection: {:?}",
+          text(&a)
+        );
+        for a in a {
+          if let Action::Upstream { id, bytes } = a {
+            assert_eq!(id, S1, "on the connection's id");
+            server.dispatch(&bytes, false);
+          }
+        }
+        let mut streams = Vec::new();
+        while let Some(e) = server.poll() {
+          if let Http2Event::Headers { stream, .. } = e {
+            streams.push(stream);
+          }
+        }
+        assert_eq!(streams, [1, 3], "both requests are on the one connection");
+        let mut status = HeaderMap::new();
+        status.add(b":status", b"200");
+        // The second stream's response comes first, and the connection stays for the first.
+        server.encode_headers(3, &status, true);
+        done.push(deliver(
+          c.on_upstream_data(S1, &server.take_output(), false),
+          &mut client,
+        ));
+        server.encode_headers(1, &status, true);
+        done.push(deliver(
+          c.on_upstream_data(S1, &server.take_output(), false),
+          &mut client,
+        ));
+      });
+      let first = text(&done[0]);
+      assert!(
+        !first
+          .iter()
+          .any(|t| t.starts_with("PARK") || t.starts_with("CLOSE")),
+        "{first:?}"
+      );
+      let last = text(&done[1]);
+      assert_eq!(last.last(), Some(&format!("PARK{S1}")), "{last:?}");
+      assert!(c.take_parked(S1).is_some());
+      assert_eq!(response(f1.as_mut().unwrap()).0, 200);
+      assert_eq!(response(f2.as_mut().unwrap()).0, 200);
+    }
+
+    #[test]
+    fn the_close_of_a_shared_http2_upstream_connection_ends_its_streams() {
+      use crate::codec::http2::{Http2Server, Http2Settings};
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        ..Default::default()
+      };
+      let mut client = TestClient::new();
+      let mut server = Http2Server::new(&Http2Settings::default());
+      let (mut f1, mut f2) = (None, None);
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        f1 = Some(client.request(get("/1"), true).0);
+        exchange(&mut c, &mut client);
+        c.on_upstream_ready(S1);
+        f2 = Some(client.request(get("/2"), true).0);
+        exchange(&mut c, &mut client);
+        let _ = &mut server;
+        deliver(c.on_upstream_close(S1), &mut client);
+      });
+      assert_eq!(response(f1.as_mut().unwrap()).0, 503);
+      assert_eq!(response(f2.as_mut().unwrap()).0, 503);
     }
 
     #[test]

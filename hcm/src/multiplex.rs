@@ -6,6 +6,7 @@ use crate::codec::stream::StreamOutput;
 use crate::codec::{ServerEvent, StreamId};
 use crate::connection::{
   Action,
+  ConnectOptions,
   Connection,
   ConnectionRequest,
   HandOver,
@@ -46,6 +47,19 @@ struct Stream {
   active: bool,
 }
 
+/// An HTTP/2 upstream connection that the connection's streams share, as Envoy's pool has its
+/// streams share one. It carries the id of the stream that got it from the pool, and each stream
+/// on it goes by an id of its own.
+struct Hub {
+  cluster: String,
+  options: ConnectOptions,
+  host: Option<UpstreamHost>,
+  session: Http2Session,
+  users: Vec<UpstreamId>,
+  /// The users that read disabled the connection.
+  read_disabled: Vec<UpstreamId>,
+}
+
 pub struct Http2Connection {
   shared: Arc<Shared>,
   codec: Http2Server,
@@ -58,6 +72,14 @@ pub struct Http2Connection {
   active: usize,
   /// The sessions of the streams' HTTP/2 upstream connections that go back to the pool.
   parked: Vec<(UpstreamId, Http2Session)>,
+  /// The shared upstream connections by their id, and the one each stream's id is on.
+  hubs: HashMap<UpstreamId, Hub>,
+  user_hub: HashMap<UpstreamId, UpstreamId>,
+  /// What the HTTP/2 tries that await a connection asked for, and its host once it is known.
+  asked: HashMap<UpstreamId, (String, ConnectOptions)>,
+  hosts: HashMap<UpstreamId, UpstreamHost>,
+  /// Hubs whose connection has bytes to write after a stream left it.
+  dirty: Vec<UpstreamId>,
   next_index: u64,
   actions: Vec<Action>,
   downstream: DownstreamConnection,
@@ -97,6 +119,11 @@ impl Http2Connection {
       awaiting: 0,
       active: 0,
       parked: Vec::new(),
+      hubs: HashMap::new(),
+      user_hub: HashMap::new(),
+      asked: HashMap::new(),
+      hosts: HashMap::new(),
+      dirty: Vec::new(),
       next_index: 1,
       actions: handed_over.actions,
       downstream: handed_over.downstream,
@@ -172,6 +199,9 @@ impl Http2Connection {
   }
 
   pub fn on_upstream_host(&mut self, id: UpstreamId, host: UpstreamHost) {
+    if self.asked.contains_key(&id) {
+      self.hosts.insert(id, host.clone());
+    }
     if let Some(s) = self.streams.get_mut(&index_of(id)) {
       s.connection.on_upstream_host(id, host);
     }
@@ -184,7 +214,7 @@ impl Http2Connection {
   }
 
   pub fn on_upstream_ready(&mut self, id: UpstreamId) -> Vec<Action> {
-    self.on_stream(index_of(id), |c| c.on_upstream_ready(id))
+    self.on_stream_ready(id, |c| c.on_upstream_ready(id))
   }
 
   pub fn on_upstream_ready_with(
@@ -192,7 +222,41 @@ impl Http2Connection {
     id: UpstreamId,
     session: Option<Http2Session>,
   ) -> Vec<Action> {
-    self.on_stream(index_of(id), |c| c.on_upstream_ready_with(id, session))
+    self.on_stream_ready(id, |c| c.on_upstream_ready_with(id, session))
+  }
+
+  /// The connection `id` of a stream is ready: if it is HTTP/2, the connection's other streams
+  /// can share it from now on.
+  fn on_stream_ready(
+    &mut self,
+    id: UpstreamId,
+    f: impl FnOnce(&mut Connection) -> Vec<Action>,
+  ) -> Vec<Action> {
+    let index = index_of(id);
+    if let Some(s) = self.streams.get_mut(&index) {
+      let actions = f(&mut s.connection);
+      if let Some((cluster, options)) = self.asked.remove(&id) {
+        let session = s.connection.upstream_session(id);
+        let host = self.hosts.remove(&id);
+        if let Some(session) = session {
+          self.hubs.insert(
+            id,
+            Hub {
+              cluster,
+              options,
+              host,
+              session,
+              users: vec![id],
+              read_disabled: Vec::new(),
+            },
+          );
+          self.user_hub.insert(id, id);
+        }
+      }
+      self.settle(index, actions);
+      self.pump();
+    }
+    self.take_actions()
   }
 
   pub fn upstream_http2(&self, id: UpstreamId) -> bool {
@@ -217,21 +281,63 @@ impl Http2Connection {
     failure: UpstreamFailure,
     transport: &str,
   ) -> Vec<Action> {
+    self.asked.remove(&id);
+    self.hosts.remove(&id);
     self.on_stream(index_of(id), |c| {
       c.on_upstream_failure(id, failure, transport)
     })
   }
 
+  /// The streams on the shared connection `hub`, those that heard of an event before.
+  fn users_of(&self, hub: UpstreamId) -> Vec<UpstreamId> {
+    self
+      .hubs
+      .get(&hub)
+      .map(|h| h.users.clone())
+      .unwrap_or_default()
+  }
+
   pub fn on_upstream_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) -> Vec<Action> {
-    self.on_stream(index_of(id), |c| c.on_upstream_data(id, data, end_stream))
+    if !self.hubs.contains_key(&id) {
+      return self.on_stream(index_of(id), |c| c.on_upstream_data(id, data, end_stream));
+    }
+    // The first stream's codec takes the bytes in, and every stream's reads what came for it.
+    let mut first = true;
+    for user in self.users_of(id) {
+      if !self.user_hub.contains_key(&user) {
+        continue;
+      }
+      let (data, end_stream) = if std::mem::take(&mut first) {
+        (data, end_stream)
+      } else {
+        (&[][..], false)
+      };
+      self.run_stream(index_of(user), |c| {
+        c.on_upstream_data(user, data, end_stream)
+      });
+    }
+    self.take_actions()
   }
 
   pub fn on_upstream_close(&mut self, id: UpstreamId) -> Vec<Action> {
-    self.on_stream(index_of(id), |c| c.on_upstream_close(id))
+    let Some(hub) = self.hubs.remove(&id) else {
+      return self.on_stream(index_of(id), |c| c.on_upstream_close(id));
+    };
+    for user in hub.users {
+      self.run_stream(index_of(user), |c| c.on_upstream_close(user));
+      self.user_hub.remove(&user);
+    }
+    self.take_actions()
   }
 
   pub fn on_upstream_watermark(&mut self, id: UpstreamId, above: bool) -> Vec<Action> {
-    self.on_stream(index_of(id), |c| c.on_upstream_watermark(id, above))
+    if !self.hubs.contains_key(&id) {
+      return self.on_stream(index_of(id), |c| c.on_upstream_watermark(id, above));
+    }
+    for user in self.users_of(id) {
+      self.run_stream(index_of(user), |c| c.on_upstream_watermark(user, above));
+    }
+    self.take_actions()
   }
 
   /// `onUnderlyingConnectionAboveWriteBufferHighWatermark` and its low counterpart: every stream
@@ -364,6 +470,10 @@ impl Http2Connection {
     for (_, token) in std::mem::take(&mut self.timers) {
       self.actions.push(Action::CancelTimer(token));
     }
+    self.user_hub.clear();
+    for (hub, _) in std::mem::take(&mut self.hubs) {
+      self.actions.push(Action::UpstreamClose(hub));
+    }
     self.destroy();
     self.take_actions()
   }
@@ -390,12 +500,16 @@ impl Http2Connection {
     index: u64,
     f: impl FnOnce(&mut Connection) -> Vec<Action>,
   ) -> Vec<Action> {
+    self.run_stream(index, f);
+    self.take_actions()
+  }
+
+  fn run_stream(&mut self, index: u64, f: impl FnOnce(&mut Connection) -> Vec<Action>) {
     if let Some(s) = self.streams.get_mut(&index) {
       let actions = f(&mut s.connection);
       self.settle(index, actions);
       self.pump();
     }
-    self.take_actions()
   }
 
   /// Handles the codec's events until it has none, or a stream waits for its upstream connection
@@ -563,6 +677,181 @@ impl Http2Connection {
   fn settle(&mut self, index: u64, actions: Vec<Action>) {
     self.settle_stream(index, actions);
     self.refresh(index);
+    self.flush_dirty();
+  }
+
+  /// Writes what the shared connections have after streams left them: the resets of the streams.
+  fn flush_dirty(&mut self) {
+    for hub in std::mem::take(&mut self.dirty) {
+      if let Some(h) = self.hubs.get(&hub) {
+        let bytes = h.session.flush();
+        if !bytes.is_empty() {
+          self.actions.push(Action::Upstream { id: hub, bytes });
+        }
+      }
+    }
+  }
+
+  /// Takes the connects of HTTP/2 tries that a shared connection can serve out of `actions`, and
+  /// remembers what the others ask for, to share the connection they get.
+  fn claim(
+    &mut self,
+    index: u64,
+    actions: Vec<Action>,
+    claimed: &mut Vec<(UpstreamId, UpstreamId)>,
+  ) -> Vec<Action> {
+    if !actions
+      .iter()
+      .any(|a| matches!(a, Action::UpstreamConnect { .. }))
+    {
+      return actions;
+    }
+    let mut kept = Vec::with_capacity(actions.len());
+    for a in actions {
+      if let Action::UpstreamConnect {
+        id,
+        cluster,
+        options,
+      } = &a
+      {
+        if options.shareable()
+          && self
+            .streams
+            .get(&index)
+            .is_some_and(|s| s.connection.try_http2(*id))
+        {
+          let hub = self
+            .hubs
+            .iter()
+            .filter(|(_, h)| h.cluster == *cluster && h.options == *options && h.session.can_open())
+            .min_by_key(|(_, h)| h.users.len())
+            .map(|(hub, _)| *hub);
+          match hub {
+            Some(hub) => {
+              claimed.push((*id, hub));
+              continue;
+            },
+            None => {
+              self.asked.insert(*id, (cluster.clone(), options.clone()));
+            },
+          }
+        }
+      }
+      kept.push(a);
+    }
+    kept
+  }
+
+  /// The stream `id` starts on the shared connection `hub`, as on a pooled connection that is
+  /// ready at once.
+  fn attach(&mut self, index: u64, id: UpstreamId, hub: UpstreamId) {
+    if !self.streams.contains_key(&index) {
+      return;
+    }
+    let Some(h) = self.hubs.get_mut(&hub) else {
+      return;
+    };
+    h.users.push(id);
+    let (session, host) = (h.session.clone(), h.host.clone());
+    self.user_hub.insert(id, hub);
+    let Some(s) = self.streams.get_mut(&index) else {
+      return;
+    };
+    if let Some(host) = host {
+      s.connection.on_upstream_host(id, host);
+    }
+    let actions = s.connection.on_upstream_ready_with(id, Some(session));
+    self.settle_stream(index, actions);
+  }
+
+  /// What a stream did with its upstream connection `id`, when the connection is shared: the
+  /// actions go to the connection's id, and a stream that leaves it leaves the connection to the
+  /// others.
+  fn push_action(&mut self, a: Action) {
+    let id = match &a {
+      Action::Upstream { id, .. }
+      | Action::UpstreamHalfClose(id)
+      | Action::UpstreamRelease(id)
+      | Action::UpstreamPark(id)
+      | Action::UpstreamClose(id)
+      | Action::UpstreamReadDisable { id, .. }
+      | Action::Outlier { id, .. }
+      | Action::HostUnhealthy(id) => *id,
+      _ => return self.actions.push(a),
+    };
+    let Some(&hub) = self.user_hub.get(&id) else {
+      if let Action::UpstreamClose(id) = &a {
+        self.asked.remove(id);
+        self.hosts.remove(id);
+      }
+      return self.actions.push(a);
+    };
+    match a {
+      Action::Upstream { bytes, .. } => self.actions.push(Action::Upstream { id: hub, bytes }),
+      Action::UpstreamHalfClose(_) => self.actions.push(Action::UpstreamHalfClose(hub)),
+      Action::Outlier { result, status, .. } => self.actions.push(Action::Outlier {
+        id: hub,
+        result,
+        status,
+      }),
+      Action::HostUnhealthy(_) => self.actions.push(Action::HostUnhealthy(hub)),
+      Action::UpstreamReadDisable { disable, .. } => {
+        let Some(h) = self.hubs.get_mut(&hub) else {
+          return;
+        };
+        let before = !h.read_disabled.is_empty();
+        h.read_disabled.retain(|u| *u != id);
+        if disable {
+          h.read_disabled.push(id);
+        }
+        let after = !h.read_disabled.is_empty();
+        if before != after {
+          self.actions.push(Action::UpstreamReadDisable {
+            id: hub,
+            disable: after,
+          });
+        }
+      },
+      Action::UpstreamPark(_) => self.leave(id, hub, true),
+      _ => self.leave(id, hub, false),
+    }
+  }
+
+  /// The stream `id` is done with the shared connection `hub`, which goes back to the pool with
+  /// its session if the stream `park`s it and it was the last, and closes otherwise.
+  fn leave(&mut self, id: UpstreamId, hub: UpstreamId, park: bool) {
+    self.user_hub.remove(&id);
+    let session = self
+      .parked
+      .iter()
+      .position(|(p, _)| *p == id)
+      .map(|i| self.parked.swap_remove(i).1);
+    let Some(h) = self.hubs.get_mut(&hub) else {
+      return;
+    };
+    h.users.retain(|u| *u != id);
+    let was_disabled = !h.read_disabled.is_empty();
+    h.read_disabled.retain(|u| *u != id);
+    if h.users.is_empty() {
+      self.hubs.remove(&hub);
+      match session {
+        Some(session) if park => {
+          self.parked.push((hub, session));
+          self.actions.push(Action::UpstreamPark(hub));
+        },
+        _ => self.actions.push(Action::UpstreamClose(hub)),
+      }
+      return;
+    }
+    if was_disabled && h.read_disabled.is_empty() {
+      self.actions.push(Action::UpstreamReadDisable {
+        id: hub,
+        disable: false,
+      });
+    }
+    if !self.dirty.contains(&hub) {
+      self.dirty.push(hub);
+    }
   }
 
   fn settle_stream(&mut self, index: u64, actions: Vec<Action>) {
@@ -574,6 +863,8 @@ impl Http2Connection {
       self.keep(None, actions);
       return;
     };
+    let mut claimed = Vec::new();
+    let actions = self.claim(index, actions, &mut claimed);
     let closed = self.keep(Some(id), actions);
     let Some(s) = self.streams.get_mut(&index) else {
       return;
@@ -626,6 +917,9 @@ impl Http2Connection {
     if !self.closed && self.active_streams() == 0 {
       self.arm_idle();
     }
+    for (stream, hub) in claimed {
+      self.attach(index, stream, hub);
+    }
   }
 
   /// Keeps what a stream's connection did, except what is the codec's to do, which a read disable
@@ -641,7 +935,7 @@ impl Http2Connection {
             self.codec.read_disable(stream, disable);
           }
         },
-        a => self.actions.push(a),
+        a => self.push_action(a),
       }
     }
     closed
