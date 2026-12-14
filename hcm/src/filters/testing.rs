@@ -12,8 +12,12 @@ use crate::filter::{
   RouteConfig,
   StreamInfo,
 };
+use crate::filter_state::FilterState;
 use crate::filters::rate_limit::RoutePolicies;
+use crate::request_headers::Certificates;
 use crate::router::RouteRateLimits;
+use envoy_types::pb::envoy::config::core::v3::Metadata;
+use std::net::SocketAddr;
 
 #[derive(Default)]
 pub struct FakeCallbacks {
@@ -37,6 +41,16 @@ pub struct FakeCallbacks {
   pub flags: Vec<ResponseFlag>,
   /// The `rate_limits` of the route, of its virtual host, and `include_vh_rate_limits`.
   pub rate_limits: Option<(RoutePolicies, RoutePolicies, bool)>,
+  pub remote: Option<SocketAddr>,
+  pub direct_remote: Option<SocketAddr>,
+  pub connection_remote: Option<SocketAddr>,
+  pub local: Option<SocketAddr>,
+  pub requested_server_name: String,
+  pub certificates: Option<Certificates>,
+  pub dynamic_metadata: Metadata,
+  pub filter_state: FilterState,
+  pub route_metadata: Option<Metadata>,
+  pub ignore_path_parameters: bool,
 }
 
 impl FakeCallbacks {
@@ -121,8 +135,39 @@ impl FilterCallbacks for FakeCallbacks {
   fn stream_info(&self) -> Option<StreamInfo<'_>> {
     Some(StreamInfo {
       now_ns: self.now_ns,
+      remote: self.remote,
+      direct_remote: self.direct_remote,
+      connection_remote: self.connection_remote,
+      local: self.local,
+      requested_server_name: &self.requested_server_name,
+      certificates: self.certificates.as_ref(),
+      dynamic_metadata: Some(&self.dynamic_metadata),
       ..StreamInfo::default()
     })
+  }
+
+  fn dynamic_metadata(&self) -> Option<&Metadata> {
+    Some(&self.dynamic_metadata)
+  }
+
+  fn dynamic_metadata_mut(&mut self) -> Option<&mut Metadata> {
+    Some(&mut self.dynamic_metadata)
+  }
+
+  fn filter_state(&self) -> Option<&FilterState> {
+    Some(&self.filter_state)
+  }
+
+  fn filter_state_mut(&mut self) -> Option<&mut FilterState> {
+    Some(&mut self.filter_state)
+  }
+
+  fn route_metadata(&self) -> Option<&Metadata> {
+    self.route_metadata.as_ref()
+  }
+
+  fn ignores_path_parameters(&self) -> bool {
+    self.ignore_path_parameters
   }
 
   fn route_rate_limits(&self) -> Option<RouteRateLimits<'_>> {

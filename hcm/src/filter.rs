@@ -177,6 +177,11 @@ pub trait FilterCallbacks {
   fn route_metadata(&self) -> Option<&Metadata> {
     None
   }
+  /// Whether the stream has a route, as last picked, of a route configuration that ignores path
+  /// parameters in path matching.
+  fn ignores_path_parameters(&self) -> bool {
+    false
+  }
   /// The `rate_limits` of the stream's route and its virtual host, as last picked, if the route
   /// forwards.
   fn route_rate_limits(&self) -> Option<crate::router::RouteRateLimits<'_>> {

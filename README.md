@@ -75,8 +75,9 @@ HTTP filters implement HCM v2's filter API (`hcm/src/filter.rs`): the hooks of E
 called with the callbacks a filter uses on its stream. `hcm/src/filters` maps the type URL of a
 filter's `typed_config` to its implementation. The router is HCM v2 itself. Of Envoy's own
 filters, the buffer filter (`envoy.filters.http.buffer`), the CORS filter
-(`envoy.filters.http.cors`), the header mutation filter (`envoy.filters.http.header_mutation`)
-and the local rate limit filter (`envoy.filters.http.local_ratelimit`) are ported.
+(`envoy.filters.http.cors`), the header mutation filter (`envoy.filters.http.header_mutation`),
+the local rate limit filter (`envoy.filters.http.local_ratelimit`) and the RBAC filter
+(`envoy.filters.http.rbac`) are ported.
 
 ### Dynamic modules
 

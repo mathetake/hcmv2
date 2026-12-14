@@ -6,6 +6,7 @@ pub mod dynamic_modules;
 pub mod header_mutation;
 pub mod local_ratelimit;
 pub mod rate_limit;
+pub mod rbac;
 #[cfg(test)]
 mod testing;
 
@@ -44,6 +45,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (local_ratelimit::TYPE_URL, |_, c| {
     local_ratelimit::new_factory(c)
   }),
+  (rbac::TYPE_URL, rbac::new_factory),
 ];
 
 /// The filters' route configurations, by the type URL of their `typed_per_filter_config`.
@@ -62,6 +64,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
     local_ratelimit::ROUTE_TYPE_URL,
     local_ratelimit::new_route_config,
   ),
+  (rbac::ROUTE_TYPE_URL, rbac::new_route_config),
 ];
 
 /// Creates the factory of a configured filter, or `None` for an optional filter of an unknown

@@ -36,6 +36,8 @@ pub struct StreamInfo<'a> {
   /// The client's address: trusted from `x-forwarded-for`, or the connection's peer.
   pub remote: Option<SocketAddr>,
   pub direct_remote: Option<SocketAddr>,
+  /// The connection's remote address, as listener filters such as the PROXY protocol leave it.
+  pub connection_remote: Option<SocketAddr>,
   pub local: Option<SocketAddr>,
   /// The local address before a listener filter restored another.
   pub direct_local: Option<SocketAddr>,

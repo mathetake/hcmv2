@@ -1268,6 +1268,11 @@ impl RouteTable {
     }
   }
 
+  /// `ignore_path_parameters_in_path_matching` of the route configuration.
+  pub fn ignores_path_parameters(&self) -> bool {
+    self.ignore_path_parameters
+  }
+
   /// The route's `name`; empty for the virtual host's TLS redirect.
   pub fn route_name(&self, s: &Selected) -> &str {
     s.route

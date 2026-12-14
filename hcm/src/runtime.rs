@@ -64,6 +64,10 @@ pub const FEATURES: &[(&str, bool)] = &[
     true,
   ),
   (
+    "envoy.reloadable_features.rbac_respect_ignore_path_parameters",
+    true,
+  ),
+  (
     "envoy.reloadable_features.response_headers_to_remove_on_1xx",
     true,
   ),

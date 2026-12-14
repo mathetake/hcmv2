@@ -2099,6 +2099,47 @@ fn cors_cases() -> Vec<Case> {
   ]
 }
 
+fn rbac_cases() -> Vec<Case> {
+  let get = |path: &str, extra: &str| req(path, &format!("Host: rbac.example.com\r\n{extra}"));
+  let post = |path: &str| {
+    Step::new(
+      format!("POST {path} HTTP/1.1\r\nHost: rbac.example.com\r\ncontent-length: 0\r\n\r\n")
+        .as_bytes(),
+    )
+  };
+  vec![
+    (
+      "rbac_filter_rules",
+      vec![
+        get("/rbac/filter", ""),
+        get("/rbac/filter", "x-user: alice\r\n"),
+        get("/rbac/filter", "x-user: bob\r\n"),
+        post("/rbac/filter"),
+        get("/other", ""),
+      ],
+    ),
+    (
+      "rbac_route_rules",
+      vec![
+        get("/rbac/route", ""),
+        get("/rbac/route", "x-tier: 1\r\n"),
+        get("/rbac/route/blocked?q=1", ""),
+        get("/rbac/route", "x-shadow: 1\r\n"),
+      ],
+    ),
+    (
+      "rbac_log_off_and_direct",
+      vec![
+        get("/rbac/log", ""),
+        post("/rbac/log"),
+        post("/rbac/off"),
+        post("/rbac/direct"),
+        get("/rbac/direct", ""),
+      ],
+    ),
+  ]
+}
+
 fn local_ratelimit_cases() -> Vec<Case> {
   let get = |path: &str, extra: &str| req(path, &format!("Host: ratelimit.example.com\r\n{extra}"));
   let all = |path: &str| req(path, "Host: ratelimit-all.example.com\r\n");
@@ -3218,6 +3259,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(header_mutation_cases());
   cases.extend(cors_cases());
   cases.extend(local_ratelimit_cases());
+  cases.extend(rbac_cases());
   cases.extend(stream_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());

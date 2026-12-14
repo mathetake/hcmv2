@@ -1735,6 +1735,76 @@ const ROUTE_CONFIG: &str = r#"route_config:
             token_bucket: {max_tokens: 1, fill_interval: 3600s}
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: rbac
+    domains: ["rbac.example.com"]
+    routes:
+    - match: {prefix: "/rbac/filter"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/rbac/route"}
+      route: {cluster: backend}
+      metadata:
+        filter_metadata:
+          compat.rbac: {tier: gold}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+          rbac:
+            rules_stat_prefix: route.
+            rules:
+              action: DENY
+              policies:
+                "deny gold":
+                  permissions:
+                  - sourced_metadata:
+                      metadata_source: ROUTE
+                      metadata_matcher:
+                        filter: compat.rbac
+                        path: [{key: tier}]
+                        value: {string_match: {exact: gold}}
+                  principals:
+                  - header: {name: x-tier, present_match: true}
+                deny-path:
+                  permissions:
+                  - and_rules:
+                      rules:
+                      - url_path: {path: {exact: /rbac/route/blocked}}
+                      - not_rule: {destination_port: 1}
+                  principals: [{any: true}]
+            shadow_rules:
+              action: ALLOW
+              policies:
+                none:
+                  permissions: [{header: {name: x-shadow, present_match: true}}]
+                  principals: [{authenticated: {}}]
+    - match: {prefix: "/rbac/log"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+          rbac:
+            rules:
+              action: LOG
+              policies:
+                log-post:
+                  permissions: [{header: {name: ":method", string_match: {exact: POST}}}]
+                  principals: [{any: true}]
+    - match: {prefix: "/rbac/off"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+    - match: {prefix: "/rbac/direct"}
+      direct_response: {status: 200}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: mutations
     domains: ["mutations.example.com"]
     typed_per_filter_config:
@@ -2506,7 +2576,8 @@ const ACCESS_LOG_FORMAT: &str = concat!(
    %UPSTREAM_HOST_NAME_WITHOUT_PORT% %UPSTREAM_HOSTS_ATTEMPTED% %UPSTREAM_REMOTE_ADDRESS% \
    %UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT% m=%DYNAMIC_METADATA(recorder:tag)% \
    %DYNAMIC_METADATA(recorder:l:2)% %DYNAMIC_METADATA(recorder:l):4% %DYNAMIC_METADATA(recorder)% \
-   %DYNAMIC_METADATA(envoy.lb)% fs=%FILTER_STATE(recorder.fs:PLAIN)% \
+   %DYNAMIC_METADATA(envoy.lb)% rbac=%DYNAMIC_METADATA(envoy.filters.http.rbac)% \
+   %DYNAMIC_METADATA(envoy.common)% fs=%FILTER_STATE(recorder.fs:PLAIN)% \
    %FILTER_STATE(recorder.fs):4% %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% \
    %FILTER_STATE(recorder.obj)% cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% \
    ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% \
@@ -2716,6 +2787,38 @@ http_filters:
     token_bucket: {{max_tokens: 1, fill_interval: 3600s}}
     filter_enabled: {{default_value: {{numerator: 100}}}}
     filter_enforced: {{default_value: {{numerator: 100}}}}
+- name: rbac
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+    rules_stat_prefix: compat.
+    track_per_rule_stats: true
+    rules:
+      action: ALLOW
+      policies:
+        get-from-allowed:
+          permissions:
+          - and_rules:
+              rules:
+              - header: {{name: ":method", string_match: {{exact: GET}}}}
+              - url_path: {{path: {{prefix: /rbac/}}}}
+          principals:
+          - or_ids:
+              ids:
+              - header: {{name: x-user, string_match: {{exact: alice}}}}
+              - not_id: {{header: {{name: x-user, present_match: true}}}}
+        port-only:
+          permissions:
+          - destination_port_range: {{start: 1, end: 2}}
+          principals:
+          - remote_ip: {{address_prefix: 127.0.0.1, prefix_len: 32}}
+    shadow_rules:
+      action: DENY
+      policies:
+        shadow-local:
+          permissions: [{{any: true}}]
+          principals:
+          - direct_remote_ip: {{address_prefix: 127.0.0.0, prefix_len: 8}}
 - name: envoy.filters.http.router
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
