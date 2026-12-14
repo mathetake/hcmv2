@@ -1,5 +1,5 @@
 //! Envoy's external processing filter (`envoy.filters.http.ext_proc`) with a gRPC processing
-//! service: the stream's headers, buffered, streamed or full-duplex bodies and trailers go to the
+//! service: the stream's headers, bodies in every mode but GRPC, and trailers go to the
 //! service on one gRPC stream, and its answers change them, or reply in the stream's place.
 
 use super::ext_authz::{
@@ -132,6 +132,7 @@ const NONE: i32 = BodySendMode::None as i32;
 const BUFFERED: i32 = BodySendMode::Buffered as i32;
 const STREAMED: i32 = BodySendMode::Streamed as i32;
 const FULL_DUPLEX: i32 = BodySendMode::FullDuplexStreamed as i32;
+const BUFFERED_PARTIAL: i32 = BodySendMode::BufferedPartial as i32;
 
 impl Mode {
   fn new(m: &ProcessingMode) -> Self {
@@ -193,7 +194,7 @@ impl Mode {
 
   /// The body modes this port does not support yet.
   fn unsupported_body(&self) -> Option<&'static str> {
-    let supported = |m: i32| m == NONE || m == BUFFERED || m == STREAMED || m == FULL_DUPLEX;
+    let supported = |m: i32| m != BodySendMode::Grpc as i32;
     if !supported(self.request_body) {
       Some("request_body_mode")
     } else if !supported(self.response_body) {
@@ -488,9 +489,7 @@ fn verify(c: &ExternalProcessor) -> Result<(), String> {
     return unsupported("on_processing_response");
   }
   if let Some(field) = mode.unsupported_body() {
-    return unsupported(&format!(
-      "a {field} other than NONE, BUFFERED, STREAMED or FULL_DUPLEX_STREAMED"
-    ));
+    return unsupported(&format!("a GRPC {field}"));
   }
   Ok(())
 }
@@ -651,10 +650,7 @@ impl PerRoute {
     validate_chunk_size(O, o.max_streamed_body_chunk_size.map(|v| v.value)).map_err(overrides)?;
     let mode = o.processing_mode.as_ref().map(Mode::new);
     if let Some(field) = mode.as_ref().and_then(Mode::unsupported_body) {
-      return Err(format!(
-        "ext_proc: a {field} other than NONE, BUFFERED, STREAMED or FULL_DUPLEX_STREAMED is not \
-         supported"
-      ));
+      return Err(format!("ext_proc: a GRPC {field} is not supported"));
     }
     if o.processing_request_modifier.is_some() {
       return Err("ext_proc: processing_request_modifier is not supported".to_string());
@@ -736,6 +732,7 @@ enum Waiting {
   Headers,
   BufferedBody,
   StreamedBody,
+  BufferedPartialBody,
   Trailers,
 }
 
@@ -763,6 +760,8 @@ struct DirState {
   chunks: VecDeque<(Vec<u8>, bool)>,
   /// `eos_sent_to_server_with_body_`.
   eos_sent_with_body: bool,
+  /// `partial_body_processed_`: the service answered the partial body, so the rest passes.
+  partial_body_processed: bool,
   last_response: bool,
   /// The message timer, as (handle, event ID).
   timer: Option<(u64, u64)>,
@@ -803,6 +802,14 @@ impl DirState {
       },
       _ => false,
     }
+  }
+
+  /// `consolidateStreamedChunks`: the kept chunks as one, with the last one's end_stream.
+  fn consolidate(&mut self) -> (Vec<u8>, bool) {
+    let end_stream = self.chunks.back().is_some_and(|c| c.1);
+    let body: Vec<u8> = self.chunks.drain(..).flat_map(|c| c.0).collect();
+    self.chunks.push_back((body.clone(), end_stream));
+    (body, end_stream)
   }
 
   /// `canFailOpen`: a full-duplex body the service took cannot pass unprocessed.
@@ -1172,8 +1179,9 @@ impl Filter {
       self.finish_call(d, Waiting::Idle);
       // The streamed chunks the service did not answer go on as they came.
       let chunks = std::mem::take(&mut self.dirs[d].chunks);
-      if let Some(&(_, end_stream)) = chunks.back() {
-        let data = chunks.into_iter().flat_map(|(c, _)| c).collect();
+      let end_stream = chunks.back().is_some_and(|c| c.1);
+      let data: Vec<u8> = chunks.into_iter().flat_map(|(c, _)| c).collect();
+      if !data.is_empty() {
         cb.inject_data(direction_of(d), data, end_stream);
       }
       self.continue_if_necessary(cb, d);
@@ -1443,6 +1451,9 @@ impl Filter {
     if s.body_mode == STREAMED || s.body_mode == FULL_DUPLEX {
       return self.on_streamed_data(cb, d, end_stream);
     }
+    if s.body_mode == BUFFERED_PARTIAL {
+      return self.on_partial_data(cb, d, end_stream);
+    }
     if s.body_mode != BUFFERED {
       return DataStatus::Continue;
     }
@@ -1499,6 +1510,54 @@ impl Filter {
     // `getBodyCallbackResultInStreamedMode`, with `ext_proc_return_stop_iteration` on.
     self.dirs[d].paused = true;
     DataStatus::StopIterationNoBuffer
+  }
+
+  /// `handleDataBufferedPartialMode`: chunks are kept until the body ends or they pass the buffer
+  /// limit, and then go to the service as one; once it answers, the rest of the body passes.
+  fn on_partial_data(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    d: usize,
+    end_stream: bool,
+  ) -> DataStatus {
+    if self.dirs[d].partial_body_processed {
+      self.dirs[d].headers_held = false;
+      return DataStatus::Continue;
+    }
+    let chunk = cb
+      .body_mut(received_kind(d))
+      .map(std::mem::take)
+      .unwrap_or_default();
+    self.dirs[d].chunks.push_back((chunk, end_stream));
+    if self.dirs[d].waiting == Waiting::BufferedPartialBody {
+      self.dirs[d].paused = true;
+      return DataStatus::StopIterationNoBuffer;
+    }
+    if end_stream || self.queue_over_limit(cb, d) {
+      // `sendStreamChunk`. Paused first: a stream that fails open sends the kept chunks on, this
+      // one's included, and then releases what this hook holds back.
+      self.dirs[d].paused = true;
+      match self.open_stream(cb) {
+        Open::Error => self.dirs[d].paused = false,
+        Open::Ignore => {},
+        Open::Ok => self.send_partial(cb, d, end_stream),
+      }
+    }
+    DataStatus::StopIterationNoBuffer
+  }
+
+  /// `queueOverHighLimit`.
+  fn queue_over_limit(&self, cb: &dyn FilterCallbacks, d: usize) -> bool {
+    let kept: usize = self.dirs[d].chunks.iter().map(|c| c.0.len()).sum();
+    kept as u64 > cb.buffer_limit()
+  }
+
+  /// The kept chunks go to the service as one, and stay kept until it answers.
+  fn send_partial(&mut self, cb: &mut dyn FilterCallbacks, d: usize, end_stream: bool) {
+    let (body, _) = self.dirs[d].consolidate();
+    let request = self.body_request(cb, d, body, end_stream);
+    self.start_call(cb, d, Waiting::BufferedPartialBody);
+    self.send(cb, request);
   }
 
   /// `sendStreamedBodyChunk`: in pieces of at most `max_streamed_body_chunk_size`.
@@ -1598,6 +1657,7 @@ impl Filter {
     !self.config.allow_content_length_header
       && (s.body_mode == STREAMED
         || s.body_mode == FULL_DUPLEX
+        || s.body_mode == BUFFERED_PARTIAL
         || (s.body_mode == BUFFERED && !s.send_headers))
   }
 
@@ -1635,6 +1695,17 @@ impl Filter {
       }
       self.send_body(cb, d, body, false);
       self.dirs[d].paused = true;
+      return TrailersStatus::StopIteration;
+    }
+    let s = &self.dirs[d];
+    if !body_delivered && s.body_mode == BUFFERED_PARTIAL && !s.chunks.is_empty() {
+      // The trailers say the kept chunks are all of the body. Paused first, as for a chunk.
+      self.dirs[d].paused = true;
+      match self.open_stream(cb) {
+        Open::Error => self.dirs[d].paused = false,
+        Open::Ignore => {},
+        Open::Ok => self.send_partial(cb, d, false),
+      }
       return TrailersStatus::StopIteration;
     }
     let s = &mut self.dirs[d];
@@ -1802,6 +1873,16 @@ impl Filter {
     } else if !s.no_body && s.body_mode == BUFFERED {
       // The headers wait for the body, which may still change them.
       return Ok(());
+    } else if !s.no_body && s.body_mode == BUFFERED_PARTIAL {
+      // `handleBufferedPartialMode`: what the chain holds joins the kept chunks.
+      if let Some(b) = cb.body_mut(buffered_kind(d)).filter(|b| !b.is_empty()) {
+        let chunk = std::mem::take(b);
+        self.dirs[d].chunks.push_back((chunk, false));
+      }
+      if self.queue_over_limit(cb, d) {
+        self.send_partial(cb, d, false);
+      }
+      return Ok(());
     } else if !s.no_body && (s.body_mode == STREAMED || s.body_mode == FULL_DUPLEX) {
       self.send_buffered_streamed(cb, d, false);
       self.dirs[d].headers_held = false;
@@ -1837,6 +1918,7 @@ impl Filter {
         true
       },
       Waiting::StreamedBody => self.handle_streamed_body(cb, d, &common)?,
+      Waiting::BufferedPartialBody => self.handle_partial_body(cb, d, &common)?,
       _ => return Err(Failure::Spurious("spurious message")),
     };
     self.clear_route_cache(cb, d, &common);
@@ -1872,6 +1954,45 @@ impl Filter {
     }
     self.finish_call(d, Waiting::Idle);
     Ok(())
+  }
+
+  /// `handleBufferedPartialBodyCallback`: the answer to the kept chunks, which go on with what
+  /// came since; the rest of the body passes.
+  fn handle_partial_body(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    d: usize,
+    common: &CommonResponse,
+  ) -> Result<bool, Failure> {
+    let Some((mut chunk, end_stream)) = self.dirs[d].chunks.pop_front() else {
+      return Err(Failure::Error("Invalid chunk in partial body callback"));
+    };
+    if let Some(m) = &common.header_mutation {
+      if self.dirs[d].headers_held {
+        let replacing = common.status == ResponseStatus::ContinueAndReplace as i32;
+        self.mutate(cb, kind_of(d, false), m, replacing)?;
+      }
+    }
+    if let Some(m) = &common.body_mutation {
+      apply_body_mutation(m, &mut chunk);
+    }
+    if !chunk.is_empty() {
+      cb.inject_data(direction_of(d), chunk, end_stream);
+    }
+    self.finish_call(d, Waiting::Idle);
+    let s = &mut self.dirs[d];
+    if s.chunks.iter().any(|c| !c.0.is_empty()) {
+      let (rest, end_stream) = s.consolidate();
+      s.chunks.clear();
+      if !end_stream {
+        // As Envoy's queue keeps the merged chunk without its data: held trailers pass
+        // unprocessed, and later ones first send the service an empty body.
+        s.chunks.push_back((Vec::new(), false));
+      }
+      cb.inject_data(direction_of(d), rest, end_stream);
+    }
+    self.dirs[d].partial_body_processed = true;
+    Ok(true)
   }
 
   /// `handleStreamedBodyCallback`: the answer to the oldest chunk, which then goes on. Whether it

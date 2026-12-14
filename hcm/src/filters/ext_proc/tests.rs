@@ -396,16 +396,16 @@ fn what_is_not_ported_yet_is_rejected() {
       Box::new(|c: &mut ExternalProcessor| {
         c.processing_mode = mode(|m| m.response_body_mode = BodySendMode::Grpc as i32)
       }),
-      "a response_body_mode other than NONE, BUFFERED, STREAMED or FULL_DUPLEX_STREAMED",
+      "a GRPC response_body_mode",
     ),
     (
       Box::new(|c: &mut ExternalProcessor| {
         c.processing_mode = mode(|m| {
           m.response_body_mode = STREAMED;
-          m.request_body_mode = BodySendMode::BufferedPartial as i32;
+          m.request_body_mode = BodySendMode::Grpc as i32;
         })
       }),
-      "a request_body_mode other than NONE, BUFFERED, STREAMED or FULL_DUPLEX_STREAMED",
+      "a GRPC request_body_mode",
     ),
     (
       Box::new(|c: &mut ExternalProcessor| {
@@ -588,8 +588,7 @@ fn per_route_configs_take_one_override() {
     overrides(|o| o.processing_mode = mode(|m| m.response_body_mode = BodySendMode::Grpc as i32))
       .err()
       .unwrap(),
-    "ext_proc: a response_body_mode other than NONE, BUFFERED, STREAMED or FULL_DUPLEX_STREAMED \
-     is not supported"
+    "ext_proc: a GRPC response_body_mode is not supported"
   );
   assert_eq!(
     overrides(|o| o.grpc_service = Some(grpc_service("")))
@@ -2562,13 +2561,13 @@ fn overrides_with_a_body_or_out_of_turn_are_ignored() {
     &mut cb,
     override_mode(|m| {
       m.response_header_mode = SKIP;
-      m.request_body_mode = BodySendMode::BufferedPartial as i32;
+      m.request_body_mode = BodySendMode::Grpc as i32;
     }),
   );
   assert_eq!(
     t.response_headers(&mut f, &mut cb, true),
     HeadersStatus::StopIteration,
-    "partial bodies are not processed yet"
+    "GRPC bodies are not processed"
   );
 
   let mut t = T::new(|c| {
@@ -4935,4 +4934,532 @@ fn an_override_alone_sends_an_empty_chunk_only_if_it_ends_the_body() {
       assert_eq!(sent(&cb).len(), 1);
     }
   }
+}
+
+fn partial(limit: u64, f: impl FnOnce(&mut ProcessingMode)) -> (T, Filter, FakeCallbacks) {
+  let t = T::new(|c| {
+    c.processing_mode = mode(|m| {
+      m.request_body_mode = BUFFERED_PARTIAL;
+      f(m);
+    })
+  });
+  let f = t.filter();
+  let mut cb = get_request();
+  cb.buffer_limit = Some(limit);
+  (t, f, cb)
+}
+
+fn is_trailers(r: &ProcessingRequest) -> bool {
+  matches!(r.request, Some(Request::RequestTrailers(_)))
+}
+
+#[test]
+fn partial_chunks_are_kept_until_the_body_ends() {
+  let (mut t, mut f, mut cb) = partial(10, |_| {});
+  cb.request_headers
+    .as_mut()
+    .unwrap()
+    .add(b"content-length", b"4");
+  t.request_headers(&mut f, &mut cb, false);
+  assert_eq!(
+    cb.request_headers.as_ref().unwrap().get(b"content-length"),
+    None
+  );
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.continued_decoding, 0, "the headers wait for the body");
+  assert!(cb.injected.is_empty());
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "ab", false),
+    DataStatus::StopIterationNoBuffer
+  );
+  assert_eq!(sent(&cb).len(), 1);
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "cd", true),
+    DataStatus::StopIterationNoBuffer
+  );
+  assert_eq!(sent_body(&sent(&cb)[1]), ("abcd", true));
+  assert_eq!(
+    t.scheduled().len(),
+    2,
+    "the partial body has a message timer"
+  );
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| c.body_mutation = new_body("X")),
+  );
+  assert_eq!(cb.injected, [injected(Direction::Decode, "X", true)]);
+  assert_eq!(cb.continued_decoding, 1);
+  assert!(f.dirs[DEC].chunks.is_empty());
+  assert!(cb.replies.is_empty());
+}
+
+#[test]
+fn partial_chunks_over_the_limit_go_before_the_end() {
+  let (mut t, mut f, mut cb) = partial(4, |_| {});
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  assert_eq!(sent(&cb).len(), 1, "at the limit is not over it");
+  t.body(&mut f, &mut cb, DEC, "d", false);
+  assert_eq!(sent(&cb).len(), 1);
+  t.body(&mut f, &mut cb, DEC, "e", false);
+  assert_eq!(sent_body(&sent(&cb)[1]), ("abcde", false));
+  // What comes while the service has the chunks waits for its answer.
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "f", false),
+    DataStatus::StopIterationNoBuffer
+  );
+  t.body(&mut f, &mut cb, DEC, "g", true);
+  assert_eq!(sent(&cb).len(), 2);
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| c.body_mutation = new_body("ABCDE")),
+  );
+  assert_eq!(
+    cb.injected,
+    [
+      injected(Direction::Decode, "ABCDE", false),
+      injected(Direction::Decode, "fg", true)
+    ]
+  );
+  assert_eq!(cb.continued_decoding, 1);
+  assert!(f.dirs[DEC].chunks.is_empty());
+}
+
+#[test]
+fn the_rest_of_a_partial_body_passes() {
+  let (mut t, mut f, mut cb) = partial(2, |m| m.request_trailer_mode = SEND);
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(cb.injected, [injected(Direction::Decode, "abc", false)]);
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "defg", false),
+    DataStatus::Continue
+  );
+  assert_eq!(sent(&cb).len(), 2);
+  // With nothing left over, trailers go to the service as usual.
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::StopIteration
+  );
+  assert!(is_trailers(&sent(&cb)[2]));
+}
+
+#[test]
+fn leftovers_make_later_trailers_send_an_empty_body_first() {
+  let (mut t, mut f, mut cb) = partial(2, |m| m.request_trailer_mode = SEND);
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  t.body(&mut f, &mut cb, DEC, "d", false);
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(
+    cb.injected,
+    [
+      injected(Direction::Decode, "abc", false),
+      injected(Direction::Decode, "d", false)
+    ]
+  );
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "e", false),
+    DataStatus::Continue
+  );
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::StopIteration
+  );
+  assert_eq!(sent_body(&sent(&cb)[2]), ("", false));
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(cb.injected.len(), 2, "an empty chunk is not injected");
+  assert!(is_trailers(&sent(&cb)[3]));
+}
+
+#[test]
+fn held_trailers_pass_unprocessed_after_leftovers() {
+  for leftover in [false, true] {
+    let (mut t, mut f, mut cb) = partial(2, |m| m.request_trailer_mode = SEND);
+    t.request_headers(&mut f, &mut cb, false);
+    t.respond(&mut f, &mut cb, request_headers(|_| {}));
+    t.body(&mut f, &mut cb, DEC, "abc", false);
+    if leftover {
+      t.body(&mut f, &mut cb, DEC, "d", false);
+    }
+    cb.request_trailers = Some(headers(&[("x-t", "1")]));
+    assert_eq!(
+      t.run(|| f.on_request_trailers(&mut cb)),
+      TrailersStatus::StopIteration
+    );
+    assert_eq!(sent(&cb).len(), 2);
+    t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+    if leftover {
+      assert_eq!(sent(&cb).len(), 2);
+      assert_eq!(cb.continued_decoding, 1);
+    } else {
+      assert!(is_trailers(&sent(&cb)[2]));
+      assert_eq!(cb.continued_decoding, 0);
+    }
+  }
+}
+
+#[test]
+fn trailers_send_the_kept_chunks() {
+  for send in [false, true] {
+    let (mut t, mut f, mut cb) = partial(10, |m| {
+      if send {
+        m.request_trailer_mode = SEND;
+      }
+    });
+    t.request_headers(&mut f, &mut cb, false);
+    t.respond(&mut f, &mut cb, request_headers(|_| {}));
+    t.body(&mut f, &mut cb, DEC, "ab", false);
+    cb.request_trailers = Some(headers(&[("x-t", "1")]));
+    assert_eq!(
+      t.run(|| f.on_request_trailers(&mut cb)),
+      TrailersStatus::StopIteration
+    );
+    assert_eq!(sent_body(&sent(&cb)[1]), ("ab", false));
+    t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+    assert_eq!(cb.injected, [injected(Direction::Decode, "ab", false)]);
+    if send {
+      assert!(is_trailers(&sent(&cb)[2]));
+      assert_eq!(cb.continued_decoding, 0);
+      t.respond(&mut f, &mut cb, trailers_response(DEC, None));
+    }
+    assert_eq!(cb.continued_decoding, 1);
+  }
+  // Without kept chunks, the trailers do not make up a body.
+  let (mut t, mut f, mut cb) = partial(10, |_| {});
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::Continue
+  );
+  assert_eq!(sent(&cb).len(), 1);
+}
+
+#[test]
+fn the_headers_answer_moves_held_data_into_the_kept_chunks() {
+  for (more, sends) in [("", false), ("cde", true)] {
+    let (mut t, mut f, mut cb) = partial(4, |_| {});
+    t.request_headers(&mut f, &mut cb, false);
+    assert_eq!(
+      t.body(&mut f, &mut cb, DEC, "ab", false),
+      DataStatus::StopIterationAndWatermark
+    );
+    if !more.is_empty() {
+      t.body(&mut f, &mut cb, DEC, more, false);
+    }
+    t.respond(&mut f, &mut cb, request_headers(|_| {}));
+    assert_eq!(cb.buffered.as_deref(), Some(&b""[..]));
+    assert_eq!(cb.continued_decoding, 0);
+    if sends {
+      assert_eq!(sent_body(&sent(&cb)[1]), ("abcde", false));
+      continue;
+    }
+    assert_eq!(sent(&cb).len(), 1);
+    t.body(&mut f, &mut cb, DEC, "c", true);
+    assert_eq!(sent_body(&sent(&cb)[1]), ("abc", true));
+  }
+}
+
+#[test]
+fn a_whole_body_during_the_headers_call_goes_buffered() {
+  let (mut t, mut f, mut cb) = partial(4, |_| {});
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "abcdef", true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(sent_body(&sent(&cb)[1]), ("abcdef", true));
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| c.body_mutation = new_body("X")),
+  );
+  assert_eq!(cb.buffered.as_deref(), Some(&b"X"[..]));
+  assert!(cb.injected.is_empty());
+  assert_eq!(cb.continued_decoding, 1);
+}
+
+#[test]
+fn a_partial_answer_mutates_only_held_headers() {
+  for skip in [false, true] {
+    let (mut t, mut f, mut cb) = partial(2, |m| {
+      if skip {
+        m.request_header_mode = SKIP;
+      }
+    });
+    t.request_headers(&mut f, &mut cb, false);
+    if !skip {
+      t.respond(&mut f, &mut cb, request_headers(|_| {}));
+    }
+    t.body(&mut f, &mut cb, DEC, "abc", false);
+    t.respond(
+      &mut f,
+      &mut cb,
+      body_response(DEC, |c| {
+        c.header_mutation = Some(mutation(vec![set("x-new", "1", None)], &[]))
+      }),
+    );
+    let h = cb.request_headers.as_ref().unwrap().get(b"x-new");
+    assert_eq!(h.is_some(), !skip);
+    assert_eq!(cb.injected, [injected(Direction::Decode, "abc", false)]);
+  }
+}
+
+#[test]
+fn an_emptied_partial_chunk_is_not_injected() {
+  let (mut t, mut f, mut cb) = partial(2, |_| {});
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  t.body(&mut f, &mut cb, DEC, "d", true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| c.body_mutation = clear_body(true)),
+  );
+  assert_eq!(cb.injected, [injected(Direction::Decode, "d", true)]);
+  assert_eq!(cb.continued_decoding, 1);
+}
+
+#[test]
+fn a_partial_body_fails_open_with_its_kept_chunks() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| m.request_body_mode = BUFFERED_PARTIAL);
+    c.failure_mode_allow = true;
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.buffer_limit = Some(2);
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  t.body(&mut f, &mut cb, DEC, "d", false);
+  let (_, event) = t.scheduled()[1];
+  t.run(|| f.on_scheduled(&mut cb, event));
+  assert!(cb.replies.is_empty());
+  assert_eq!(cb.injected, [injected(Direction::Decode, "abcd", false)]);
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "e", true),
+    DataStatus::Continue
+  );
+}
+
+#[test]
+fn a_partial_body_times_out_closed() {
+  let (mut t, mut f, mut cb) = partial(2, |_| {});
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  let (after, event) = t.scheduled()[1];
+  assert_eq!(after, Duration::from_millis(DEFAULT_MESSAGE_TIMEOUT_MS));
+  t.run(|| f.on_scheduled(&mut cb, event));
+  assert_eq!(cb.replies[0].status, 504);
+  assert!(cb.injected.is_empty());
+}
+
+#[test]
+fn a_kept_chunk_that_cannot_open_the_stream() {
+  for allow in [false, true] {
+    let mut t = T::new(|c| {
+      c.processing_mode = mode(|m| {
+        m.request_header_mode = SKIP;
+        m.request_body_mode = BUFFERED_PARTIAL;
+      });
+      c.failure_mode_allow = allow;
+    });
+    let mut f = t.filter();
+    let mut cb = get_request();
+    cb.buffer_limit = Some(10);
+    cb.callout_error = Some(HttpCalloutError::ClusterNotFound);
+    t.request_headers(&mut f, &mut cb, false);
+    t.body(&mut f, &mut cb, DEC, "ab", false);
+    assert_eq!(
+      t.body(&mut f, &mut cb, DEC, "c", true),
+      DataStatus::StopIterationNoBuffer
+    );
+    assert_eq!(cb.replies.len(), usize::from(!allow));
+    if allow {
+      // The kept chunks go on in order, and then what the chain holds for this filter.
+      assert_eq!(cb.injected, [injected(Direction::Decode, "abc", true)]);
+      assert_eq!(cb.continued_decoding, 1);
+    } else {
+      assert!(cb.injected.is_empty());
+      assert_eq!(cb.continued_decoding, 0);
+      assert!(!f.dirs[DEC].paused);
+    }
+  }
+}
+
+#[test]
+fn trailers_that_cannot_open_the_stream_for_kept_chunks() {
+  for allow in [false, true] {
+    let mut t = T::new(|c| {
+      c.processing_mode = mode(|m| {
+        m.request_header_mode = SKIP;
+        m.request_body_mode = BUFFERED_PARTIAL;
+      });
+      c.failure_mode_allow = allow;
+    });
+    let mut f = t.filter();
+    let mut cb = get_request();
+    cb.buffer_limit = Some(10);
+    cb.callout_error = Some(HttpCalloutError::ClusterNotFound);
+    t.request_headers(&mut f, &mut cb, false);
+    t.body(&mut f, &mut cb, DEC, "ab", false);
+    cb.request_trailers = Some(headers(&[("x-t", "1")]));
+    assert_eq!(
+      t.run(|| f.on_request_trailers(&mut cb)),
+      TrailersStatus::StopIteration
+    );
+    assert_eq!(cb.replies.len(), usize::from(!allow));
+    if allow {
+      assert_eq!(cb.injected, [injected(Direction::Decode, "ab", false)]);
+      assert_eq!(cb.continued_decoding, 1);
+    } else {
+      assert!(cb.injected.is_empty());
+      assert!(!f.dirs[DEC].paused);
+    }
+  }
+}
+
+#[test]
+fn an_override_may_make_a_body_partial() {
+  let mut t = T::new(|c| c.allow_mode_override = true);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.buffer_limit = Some(10);
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(
+    &mut f,
+    &mut cb,
+    override_mode(|m| m.request_body_mode = BUFFERED_PARTIAL),
+  );
+  assert_eq!(cb.continued_decoding, 0);
+  t.body(&mut f, &mut cb, DEC, "ab", true);
+  assert_eq!(sent_body(&sent(&cb)[1]), ("ab", true));
+}
+
+#[test]
+fn a_partial_response_body_goes_the_same_way() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| {
+      m.request_header_mode = SKIP;
+      m.response_body_mode = BUFFERED_PARTIAL;
+    })
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.buffer_limit = Some(2);
+  t.request_headers(&mut f, &mut cb, true);
+  cb.response_headers = Some(headers(&[(":status", "200"), ("content-length", "4")]));
+  t.response_headers(&mut f, &mut cb, false);
+  assert_eq!(
+    cb.response_headers.as_ref().unwrap().get(b"content-length"),
+    None
+  );
+  t.respond(&mut f, &mut cb, response_headers(|_| {}));
+  t.body(&mut f, &mut cb, ENC, "abc", false);
+  assert_eq!(sent_body(&sent(&cb)[1]), ("abc", false));
+  t.body(&mut f, &mut cb, ENC, "d", true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(ENC, |c| c.body_mutation = new_body("X")),
+  );
+  assert_eq!(
+    cb.injected,
+    [
+      injected(Direction::Encode, "X", false),
+      injected(Direction::Encode, "d", true)
+    ]
+  );
+  assert_eq!(cb.continued_encoding, 1);
+}
+
+fn injected_data(cb: &FakeCallbacks) -> usize {
+  cb.injected
+    .iter()
+    .filter(|i| matches!(i.1, Resume::Data(..)))
+    .count()
+}
+
+#[test]
+fn an_empty_streamed_end_that_fails_open_is_released_not_injected() {
+  let mut t = T::new(|c| {
+    streamed(|_| {})(c);
+    c.failure_mode_allow = true;
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  let continued = cb.continued_decoding;
+  t.body(&mut f, &mut cb, DEC, "", true);
+  assert_eq!(sent_body(&sent(&cb)[1]), ("", true));
+  let (_, event) = t.scheduled()[1];
+  t.run(|| f.on_scheduled(&mut cb, event));
+  assert!(cb.replies.is_empty());
+  assert_eq!(injected_data(&cb), 0);
+  assert_eq!(cb.continued_decoding, continued + 1);
+}
+
+#[test]
+fn the_chunk_envoy_keeps_after_leftovers_is_not_injected_on_failing_open() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| m.request_body_mode = BUFFERED_PARTIAL);
+    c.failure_mode_allow = true;
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.buffer_limit = Some(2);
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  t.body(&mut f, &mut cb, DEC, "d", false);
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(injected_data(&cb), 2);
+  t.body(&mut f, &mut cb, DEC, "e", true);
+  t.response_headers(&mut f, &mut cb, false);
+  let (_, event) = *t.scheduled().last().unwrap();
+  t.run(|| f.on_scheduled(&mut cb, event));
+  assert!(cb.replies.is_empty());
+  assert_eq!(injected_data(&cb), 2);
+}
+
+#[test]
+fn an_empty_chunk_held_during_the_headers_call_is_not_kept() {
+  let (mut t, mut f, mut cb) = partial(10, |_| {});
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "", false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::Continue
+  );
+  assert_eq!(sent(&cb).len(), 1);
+}
+
+#[test]
+fn an_empty_end_during_the_partial_call_is_released_not_injected() {
+  let (mut t, mut f, mut cb) = partial(2, |_| {});
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "", true),
+    DataStatus::StopIterationNoBuffer
+  );
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(cb.injected, [injected(Direction::Decode, "abc", false)]);
+  assert_eq!(cb.continued_decoding, 1);
 }

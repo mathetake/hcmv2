@@ -189,6 +189,10 @@ impl FilterCallbacks for FakeCallbacks {
       .push((direction, Resume::Data(data, end_stream)));
   }
 
+  fn buffer_limit(&self) -> u64 {
+    self.buffer_limit.unwrap_or(0)
+  }
+
   fn set_buffer_limit(&mut self, limit: u64) {
     self.buffer_limit = Some(limit);
   }

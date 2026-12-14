@@ -2515,6 +2515,18 @@ fn ext_proc_cases() -> Vec<Case> {
       ],
     ),
     (
+      "ext_proc_partial",
+      vec![
+        post("/ep/partial/x", "hello"),
+        post("/ep/partial/stream-upper", "hello"),
+        post("/ep/partial/body-new", "hello"),
+        post("/ep/partial/body-silent", "hello"),
+        post("/ep/partial/body-immediate", "hello"),
+        get("/ep/partial/resp-upper", ""),
+        get("/ep/partial/resp-upper", "x-buffer-limit: 8\r\n"),
+      ],
+    ),
+    (
       "ext_proc_trailers",
       vec![
         Step::h2(vec![h2(
@@ -2530,6 +2542,8 @@ fn ext_proc_cases() -> Vec<Case> {
         Step::h2(vec![h2("/ep/st/x", &[("x-rt", "1")])]),
         Step::h2(vec![h2("/ep/st/stream-upper", &[("x-rt", "1")])]),
         Step::h2(vec![h2("/ep/duplex-t/x", &[("x-rt", "1")])]),
+        Step::h2(vec![h2("/ep/partial-t/x", &[("x-rt", "1")])]),
+        Step::h2(vec![h2("/ep/partial-t/stream-upper", &[("x-rt", "1")])]),
         Step::h2(vec![h2(
           "/ep/duplex-t/trailers",
           &[("x-rt", "1"), ("x-gone", "g")],
