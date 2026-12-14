@@ -317,7 +317,7 @@ impl FilterChain {
       if self.reset {
         return;
       }
-      out.append(&mut self.watermarks);
+      self.flush_watermarks(out);
       if std::mem::take(&mut self.state.reset_requested) {
         self.reset = true;
         out.push(ChainOutput::Reset);
@@ -842,8 +842,14 @@ impl FilterChain {
     Flow::Continue
   }
 
-  fn emit(&mut self, dir: Direction, frame: Frame, out: &mut Vec<ChainOutput>) {
+  fn flush_watermarks(&mut self, out: &mut Vec<ChainOutput>) {
     out.append(&mut self.watermarks);
+    let raised = self.state.filter_watermarks.drain(..);
+    out.extend(raised.map(|(direction, above)| ChainOutput::Watermark { direction, above }));
+  }
+
+  fn emit(&mut self, dir: Direction, frame: Frame, out: &mut Vec<ChainOutput>) {
+    self.flush_watermarks(out);
     let d = self.dir_mut(dir);
     let output = match (dir, frame) {
       (Direction::Decode, Frame::Headers(eos)) => {
@@ -1020,6 +1026,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     self
       .state
       .request_resume(direction, self.index, Resume::Data(data, end_stream));
+  }
+
+  fn watermark(&mut self, direction: Direction, above: bool) {
+    self.state.filter_watermarks.push((direction, above));
   }
 
   fn clear_route_cache(&mut self) {
@@ -2381,6 +2391,37 @@ mod tests {
       vec![data("abcdefghi", true)]
     );
     assert_eq!(take(&limits), ["4", "100"]);
+  }
+
+  #[test]
+  fn a_filter_s_watermarks_go_out_before_what_it_lets_on() {
+    let (mut c, _) = chain(vec![Script {
+      hook: hook(|cb, name, _| {
+        if name == "req_headers" {
+          cb.watermark(Direction::Decode, true);
+          cb.watermark(Direction::Encode, true);
+        }
+        if name == "req_body" {
+          cb.watermark(Direction::Decode, false);
+        }
+      }),
+      ..Default::default()
+    }]);
+    assert_eq!(
+      c.decode_headers(false),
+      vec![
+        watermark(true),
+        ChainOutput::Watermark {
+          direction: Direction::Encode,
+          above: true
+        },
+        ChainOutput::RequestHeaders { end_stream: false }
+      ]
+    );
+    assert_eq!(
+      c.decode_data(b"a".to_vec(), true),
+      vec![watermark(false), data("a", true)]
+    );
   }
 
   #[test]

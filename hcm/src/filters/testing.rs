@@ -57,6 +57,8 @@ pub struct FakeCallbacks {
   /// Every level's route configuration, least specific first.
   pub routes: Vec<RouteConfig>,
   pub buffer_limit: Option<u64>,
+  /// The watermarks the filter raised, or lowered, in order.
+  pub watermarks: Vec<(Direction, bool)>,
   pub replies: Vec<LocalReply>,
   pub sent: Vec<ResponseFrame>,
   pub continued: usize,
@@ -195,6 +197,10 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn set_buffer_limit(&mut self, limit: u64) {
     self.buffer_limit = Some(limit);
+  }
+
+  fn watermark(&mut self, direction: Direction, above: bool) {
+    self.watermarks.push((direction, above));
   }
 
   fn route_config(&mut self) -> Option<RouteConfig> {

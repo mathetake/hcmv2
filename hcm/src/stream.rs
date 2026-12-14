@@ -428,6 +428,8 @@ pub struct StreamState {
   pub go_away_sent: bool,
   /// What filters asked of the frames they hold back, by filter index, in order.
   pub continue_requests: Vec<(Direction, usize, Resume)>,
+  /// The watermarks filters raised, or lowered, in order.
+  pub filter_watermarks: Vec<(Direction, bool)>,
   pub in_local_reply_hook: bool,
   pub completed: bool,
   pub route: RouteCache,

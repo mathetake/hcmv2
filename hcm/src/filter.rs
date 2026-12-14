@@ -161,6 +161,12 @@ pub trait FilterCallbacks {
   }
   /// Sets the stream's buffer limit for both directions.
   fn set_buffer_limit(&mut self, _limit: u64) {}
+  /// `onDecoderFilterAboveWriteBufferHighWatermark` and
+  /// `onEncoderFilterAboveWriteBufferHighWatermark` with `above`, or their low counterparts
+  /// without: data the filter keeps of its own pushes back on what sends it, the downstream for
+  /// the request and the tries' upstream connections for the response. Each raise needs a
+  /// lowering of its own.
+  fn watermark(&mut self, _direction: Direction, _above: bool) {}
   /// A scheduler that runs this filter's `on_scheduled` hook on the stream's worker thread, which
   /// any thread can commit events to.
   fn new_scheduler(&mut self) -> Option<FilterScheduler> {

@@ -762,6 +762,8 @@ struct DirState {
   eos_sent_with_body: bool,
   /// `partial_body_processed_`: the service answered the partial body, so the rest passes.
   partial_body_processed: bool,
+  /// `watermark_requested_`: the kept chunks raised this direction's watermark.
+  watermark_requested: bool,
   last_response: bool,
   /// The message timer, as (handle, event ID).
   timer: Option<(u64, u64)>,
@@ -1184,6 +1186,7 @@ impl Filter {
       if !data.is_empty() {
         cb.inject_data(direction_of(d), data, end_stream);
       }
+      self.clear_watermark(cb, d);
       self.continue_if_necessary(cb, d);
     }
   }
@@ -1528,7 +1531,7 @@ impl Filter {
       .body_mut(received_kind(d))
       .map(std::mem::take)
       .unwrap_or_default();
-    self.dirs[d].chunks.push_back((chunk, end_stream));
+    self.enqueue(cb, d, chunk, end_stream);
     if self.dirs[d].waiting == Waiting::BufferedPartialBody {
       self.dirs[d].paused = true;
       return DataStatus::StopIterationNoBuffer;
@@ -1548,8 +1551,35 @@ impl Filter {
 
   /// `queueOverHighLimit`.
   fn queue_over_limit(&self, cb: &dyn FilterCallbacks, d: usize) -> bool {
-    let kept: usize = self.dirs[d].chunks.iter().map(|c| c.0.len()).sum();
-    kept as u64 > cb.buffer_limit()
+    self.kept(d) > cb.buffer_limit()
+  }
+
+  fn kept(&self, d: usize) -> u64 {
+    self.dirs[d].chunks.iter().map(|c| c.0.len() as u64).sum()
+  }
+
+  /// `enqueueStreamingChunk`.
+  fn enqueue(&mut self, cb: &mut dyn FilterCallbacks, d: usize, chunk: Vec<u8>, end_stream: bool) {
+    self.dirs[d].chunks.push_back((chunk, end_stream));
+    if self.queue_over_limit(cb, d)
+      && !std::mem::replace(&mut self.dirs[d].watermark_requested, true)
+    {
+      cb.watermark(direction_of(d), true);
+    }
+  }
+
+  /// `clearWatermark`.
+  fn clear_watermark(&mut self, cb: &mut dyn FilterCallbacks, d: usize) {
+    if std::mem::take(&mut self.dirs[d].watermark_requested) {
+      cb.watermark(direction_of(d), false);
+    }
+  }
+
+  /// `queueBelowLowLimit`, then `clearWatermark`.
+  fn clear_watermark_below_half(&mut self, cb: &mut dyn FilterCallbacks, d: usize) {
+    if self.kept(d) < cb.buffer_limit() / 2 {
+      self.clear_watermark(cb, d);
+    }
   }
 
   /// The kept chunks go to the service as one, and stay kept until it answers.
@@ -1601,7 +1631,7 @@ impl Filter {
       return;
     }
     let request = self.body_request(cb, d, chunk.clone(), end_stream);
-    self.dirs[d].chunks.push_back((chunk, end_stream));
+    self.enqueue(cb, d, chunk, end_stream);
     self.start_call(cb, d, waiting);
     self.send(cb, request);
   }
@@ -1609,14 +1639,13 @@ impl Filter {
   /// `sendBufferedDataInStreamedMode`: what the filter chain holds goes as a chunk.
   fn send_buffered_streamed(&mut self, cb: &mut dyn FilterCallbacks, d: usize, end_stream: bool) {
     let eos_sent = self.dirs[d].eos_sent_with_body;
-    let Some(buffered) = cb.body_mut(buffered_kind(d)) else {
-      return;
-    };
-    if buffered.is_empty() && (!end_stream || eos_sent) {
-      return;
+    if let Some(buffered) = cb.body_mut(buffered_kind(d)) {
+      if !buffered.is_empty() || (end_stream && !eos_sent) {
+        let chunk = std::mem::take(buffered);
+        self.send_streamed_chunk(cb, d, chunk, Waiting::StreamedBody, end_stream);
+      }
     }
-    let chunk = std::mem::take(buffered);
-    self.send_streamed_chunk(cb, d, chunk, Waiting::StreamedBody, end_stream);
+    self.clear_watermark_below_half(cb, d);
   }
 
   /// `sendBodyChunk`, for a buffered body.
@@ -1848,7 +1877,8 @@ impl Filter {
       s.chunks.clear();
       s.body_mode = NONE;
       s.send_trailers = false;
-      s.headers_held = false;
+      self.clear_watermark(cb, d);
+      self.dirs[d].headers_held = false;
       self.continue_if_necessary(cb, d);
       return Ok(());
     }
@@ -1868,19 +1898,23 @@ impl Filter {
         } else {
           self.send_body(cb, d, body, end_stream);
         }
+        self.clear_watermark(cb, d);
         return Ok(());
       }
     } else if !s.no_body && s.body_mode == BUFFERED {
       // The headers wait for the body, which may still change them.
+      self.clear_watermark(cb, d);
       return Ok(());
     } else if !s.no_body && s.body_mode == BUFFERED_PARTIAL {
       // `handleBufferedPartialMode`: what the chain holds joins the kept chunks.
       if let Some(b) = cb.body_mut(buffered_kind(d)).filter(|b| !b.is_empty()) {
         let chunk = std::mem::take(b);
-        self.dirs[d].chunks.push_back((chunk, false));
+        self.enqueue(cb, d, chunk, false);
       }
       if self.queue_over_limit(cb, d) {
         self.send_partial(cb, d, false);
+      } else {
+        self.clear_watermark(cb, d);
       }
       return Ok(());
     } else if !s.no_body && (s.body_mode == STREAMED || s.body_mode == FULL_DUPLEX) {
@@ -1898,10 +1932,12 @@ impl Filter {
     let s = &mut self.dirs[d];
     if s.send_trailers && s.trailers_held {
       self.send_trailers(cb, d);
+      self.clear_watermark(cb, d);
       return;
     }
     s.headers_held = false;
     self.continue_if_necessary(cb, d);
+    self.clear_watermark(cb, d);
   }
 
   /// `handleBodyResponse`.
@@ -1952,6 +1988,7 @@ impl Filter {
         apply_body_mutation(m, body);
       }
     }
+    self.clear_watermark(cb, d);
     self.finish_call(d, Waiting::Idle);
     Ok(())
   }
@@ -1967,6 +2004,7 @@ impl Filter {
     let Some((mut chunk, end_stream)) = self.dirs[d].chunks.pop_front() else {
       return Err(Failure::Error("Invalid chunk in partial body callback"));
     };
+    self.clear_watermark_below_half(cb, d);
     if let Some(m) = &common.header_mutation {
       if self.dirs[d].headers_held {
         let replacing = common.status == ResponseStatus::ContinueAndReplace as i32;
@@ -1991,6 +2029,7 @@ impl Filter {
       }
       cb.inject_data(direction_of(d), rest, end_stream);
     }
+    self.clear_watermark(cb, d);
     self.dirs[d].partial_body_processed = true;
     Ok(true)
   }
@@ -2031,6 +2070,7 @@ impl Filter {
     let Some((mut chunk, end_stream)) = self.dirs[d].chunks.pop_front() else {
       return Ok(false);
     };
+    self.clear_watermark_below_half(cb, d);
     if let Some(m) = mutation {
       apply_body_mutation(m, &mut chunk);
     }

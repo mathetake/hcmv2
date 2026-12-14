@@ -2494,6 +2494,17 @@ fn ext_proc_cases() -> Vec<Case> {
         .responses(0)
         .wait(Duration::from_millis(100)),
         Step::new(b"5\r\nworld\r\n0\r\n\r\n"),
+        // Chunks past the buffer limit push back on the client until the processor answers.
+        Step::new(
+          b"POST /ep/stream/stream-upper HTTP/1.1\r\nHost: ep.example.com\r\n\
+            x-buffer-limit: 8\r\ntransfer-encoding: chunked\r\n\r\n",
+        )
+        .responses(0)
+        .wait(Duration::from_millis(200)),
+        Step::new(b"b\r\nhello world\r\n")
+          .responses(0)
+          .wait(Duration::from_millis(200)),
+        Step::new(b"0\r\n\r\n"),
       ],
     ),
     (
@@ -2524,6 +2535,18 @@ fn ext_proc_cases() -> Vec<Case> {
         post("/ep/partial/body-immediate", "hello"),
         get("/ep/partial/resp-upper", ""),
         get("/ep/partial/resp-upper", "x-buffer-limit: 8\r\n"),
+        // Past the buffer limit, the kept chunks go before the body ends and push back on the
+        // client until the processor answers; then the rest passes.
+        Step::new(
+          b"POST /ep/partial/stream-upper HTTP/1.1\r\nHost: ep.example.com\r\n\
+            x-buffer-limit: 8\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        )
+        .responses(0)
+        .wait(Duration::from_millis(200)),
+        Step::new(b"6\r\n world\r\n")
+          .responses(0)
+          .wait(Duration::from_millis(200)),
+        Step::new(b"4\r\nrest\r\n0\r\n\r\n"),
       ],
     ),
     (

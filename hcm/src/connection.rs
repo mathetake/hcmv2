@@ -594,11 +594,11 @@ pub struct Connection {
   downstream_above: bool,
   /// The flow control of the tries' upstream connections.
   flows: Vec<flow::Flow>,
-  /// A request body a filter streams is over the buffer limit, so reads from the downstream stop.
-  filter_read_disabled: bool,
-  /// A response body a filter streams is over the buffer limit,
+  /// The read disables of the request watermarks the filters and their buffers raised.
+  filter_read_disables: u32,
+  /// The response watermarks the filters and their buffers raised,
   /// `encoder_filter_high_watermark_count_`.
-  encoder_filter_above: bool,
+  encoder_filter_aboves: u32,
 }
 
 /// `setFromForRecreateStream`: the start, the downstream timings and the bytes received, but not
@@ -694,8 +694,8 @@ impl Connection {
       codec_end: None,
       awaiting_codec: false,
       downstream_above: false,
-      filter_read_disabled: false,
-      encoder_filter_above: false,
+      filter_read_disables: 0,
+      encoder_filter_aboves: 0,
       flows: Vec::new(),
     }
   }
@@ -5300,6 +5300,7 @@ mod tests {
     LocalReply,
     LocalReplyStatus,
   };
+  use crate::stream::Direction;
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::Mutex;
 
@@ -5369,7 +5370,9 @@ mod tests {
     /// reset replies with a 403.
     Stream,
     /// Holds bodies with `StopIterationAndWatermark` until they end, and the request's end too
-    /// with `x-hold`.
+    /// with `x-hold`. With `x-raise` it raises the request watermark itself on the request headers
+    /// and lowers it at the request's end, unless `x-raise: keep`; with `x-raise-resp` it raises
+    /// the response watermark on the response headers and lowers it on the first response chunk.
     Watermark,
   }
 
@@ -5394,6 +5397,8 @@ mod tests {
   struct TestFilter {
     behavior: Behavior,
     log: Arc<Mutex<Vec<String>>>,
+    /// The response watermark it raised is lowered.
+    lowered: bool,
   }
 
   impl TestFilter {
@@ -5471,6 +5476,9 @@ mod tests {
           if sent.is_ok() {
             return HeadersStatus::StopIteration;
           }
+        },
+        Behavior::Watermark if headers.contains(b"x-raise") => {
+          cb.watermark(Direction::Decode, true);
         },
         Behavior::Stream if headers.contains(b"x-stream") => {
           let path = headers.get(b"x-stream").unwrap_or_default().to_vec();
@@ -5687,12 +5695,17 @@ mod tests {
       if self.behavior == Behavior::Buffer && !end_stream {
         return DataStatus::StopIterationAndBuffer;
       }
-      if self.behavior == Behavior::Watermark
-        && (!end_stream
-          || cb
-            .headers_mut(HeaderKind::RequestHeaders)
-            .is_some_and(|h| h.get(b"x-hold").is_some()))
+      let request = cb.headers_mut(HeaderKind::RequestHeaders);
+      let raised = request
+        .as_ref()
+        .and_then(|h| h.get(b"x-raise"))
+        .map(<[u8]>::to_vec);
+      let hold = request.is_some_and(|h| h.get(b"x-hold").is_some());
+      if self.behavior == Behavior::Watermark && end_stream && raised.is_some_and(|v| v != b"keep")
       {
+        cb.watermark(Direction::Decode, false);
+      }
+      if self.behavior == Behavior::Watermark && (!end_stream || hold) {
         return DataStatus::StopIterationAndWatermark;
       }
       DataStatus::Continue
@@ -5710,6 +5723,13 @@ mod tests {
           .unwrap()
           .add(b"x-filter-resp", b"1"),
         Behavior::Buffer if !end_stream => return HeadersStatus::StopIteration,
+        Behavior::Watermark
+          if cb
+            .headers_mut(HeaderKind::RequestHeaders)
+            .is_some_and(|h| h.contains(b"x-raise-resp")) =>
+        {
+          cb.watermark(Direction::Encode, true);
+        },
         Behavior::Control => {
           let request = cb.headers_mut(HeaderKind::RequestHeaders).unwrap();
           if request.get(b"x-recreate") == Some(&b"response"[..]) {
@@ -5726,10 +5746,18 @@ mod tests {
       HeadersStatus::Continue
     }
 
-    fn on_response_body(&mut self, _cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
+    fn on_response_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
       self.log(&format!("resp_body({end_stream})"));
       if self.behavior == Behavior::Buffer && !end_stream {
         return DataStatus::StopIterationAndBuffer;
+      }
+      if self.behavior == Behavior::Watermark
+        && !std::mem::replace(&mut self.lowered, true)
+        && cb
+          .headers_mut(HeaderKind::RequestHeaders)
+          .is_some_and(|h| h.contains(b"x-raise-resp"))
+      {
+        cb.watermark(Direction::Encode, false);
       }
       if self.behavior == Behavior::Watermark && !end_stream {
         return DataStatus::StopIterationAndWatermark;
@@ -5770,6 +5798,7 @@ mod tests {
       Box::new(TestFilter {
         behavior: self.behavior,
         log: self.log.clone(),
+        lowered: false,
       })
     }
   }
@@ -18009,6 +18038,66 @@ content-length: 10
       assert_eq!(flow(&a), NONE);
       assert!(text(&a).contains(&"RELEASE1".to_string()), "{:?}", text(&a));
       assert_eq!(flow(&c.on_downstream_watermark(true)), NONE);
+    }
+
+    #[test]
+    fn a_filter_s_own_request_watermark_pauses_the_downstream_until_it_lowers_it() {
+      let mut c = watermarked(100);
+      let stats = stats_of(&mut c, |c| {
+        let a = c.on_downstream_data(
+          b"POST / HTTP/1.1\r\nhost: h\r\nx-raise: 1\r\ncontent-length: 3\r\n\r\n",
+          false,
+        );
+        assert_eq!(flow(&a), ["DISABLE"]);
+        c.on_upstream_ready(1);
+        assert_eq!(flow(&c.on_downstream_data(b"abc", false)), ["ENABLE"]);
+        // A lowering with no raise left is not a resume.
+        c.on_filter_watermark(Direction::Decode, false);
+        assert_eq!(flow(&c.take_actions()), NONE);
+      });
+      assert_eq!(stats["downstream_flow_control_paused_reading_total"], 1);
+      assert_eq!(stats["downstream_flow_control_resumed_reading_total"], 1);
+    }
+
+    #[test]
+    fn a_filter_s_watermark_and_its_buffer_s_count_apart() {
+      let mut c = watermarked(4);
+      let stats = stats_of(&mut c, |c| {
+        let a = c.on_downstream_data(
+          b"POST / HTTP/1.1\r\nhost: h\r\nx-raise: keep\r\nx-hold: 1\r\n\
+            content-length: 5\r\n\r\n",
+          false,
+        );
+        assert_eq!(flow(&a), ["DISABLE"]);
+        c.on_upstream_ready(1);
+        assert_eq!(flow(&c.on_downstream_data(b"abcde", false)), ["DISABLE"]);
+        // The stream ends with both: the codec undoes both read disables, counting neither.
+        assert_eq!(
+          flow(&c.on_upstream_data(1, OK, false)),
+          ["ENABLE", "ENABLE"]
+        );
+      });
+      assert_eq!(stats["downstream_flow_control_paused_reading_total"], 2);
+      assert!(!stats.contains_key("downstream_flow_control_resumed_reading_total"));
+    }
+
+    #[test]
+    fn a_filter_s_own_response_watermark_pauses_the_try_until_it_lowers_it() {
+      let mut c = watermarked(100);
+      send(
+        &mut c,
+        b"GET / HTTP/1.1\r\nhost: h\r\nx-raise-resp: 1\r\n\r\n",
+        1,
+      );
+      assert_eq!(
+        flow(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nabc", false)),
+        [
+          "backend:FlowControlPausedReading",
+          "UPDISABLE1",
+          "backend:FlowControlResumedReading",
+          "UPENABLE1"
+        ]
+      );
     }
   }
 

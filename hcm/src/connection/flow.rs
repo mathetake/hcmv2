@@ -51,29 +51,36 @@ impl Connection {
   /// response, `callEncoderFilterHighWatermarkCallbacks` stops reads from the tries' upstream
   /// connections.
   pub(super) fn on_filter_watermark(&mut self, direction: Direction, above: bool) {
-    match direction {
-      Direction::Decode => {
-        if std::mem::replace(&mut self.filter_read_disabled, above) != above {
-          self.downstream_read_disable(above);
-        }
-      },
-      Direction::Encode => {
-        if std::mem::replace(&mut self.encoder_filter_above, above) != above {
-          let ids: Vec<UpstreamId> = self.flows.iter().map(|f| f.id).collect();
-          for id in ids {
-            self.flow_disable(id, above);
-          }
-        }
-      },
+    let count = match direction {
+      Direction::Decode => &mut self.filter_read_disables,
+      Direction::Encode => &mut self.encoder_filter_aboves,
+    };
+    if above {
+      *count += 1;
+    } else if *count > 0 {
+      *count -= 1;
+    } else {
+      return;
+    }
+    if direction == Direction::Decode {
+      self.downstream_read_disable(above);
+      return;
+    }
+    let ids: Vec<UpstreamId> = self.flows.iter().map(|f| f.id).collect();
+    for id in ids {
+      self.flow_disable(id, above);
     }
   }
 
   /// The stream is over with its filter's backpressure on: the HTTP/1 codec undoes the stream's
   /// read disables as it lets the stream go, without counting them.
   pub(super) fn end_filter_backpressure(&mut self) {
-    self.encoder_filter_above = false;
-    if std::mem::take(&mut self.filter_read_disabled) && !self.closed && !self.is_multiplexed() {
-      self.actions.push(Action::DownstreamReadDisable(false));
+    self.encoder_filter_aboves = 0;
+    let disables = std::mem::take(&mut self.filter_read_disables);
+    if !self.closed && !self.is_multiplexed() {
+      for _ in 0 .. disables {
+        self.actions.push(Action::DownstreamReadDisable(false));
+      }
     }
   }
 

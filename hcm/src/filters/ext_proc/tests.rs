@@ -5463,3 +5463,188 @@ fn an_empty_end_during_the_partial_call_is_released_not_injected() {
   assert_eq!(cb.injected, [injected(Direction::Decode, "abc", false)]);
   assert_eq!(cb.continued_decoding, 1);
 }
+
+const RAISED: (Direction, bool) = (Direction::Decode, true);
+const LOWERED: (Direction, bool) = (Direction::Decode, false);
+
+#[test]
+fn streamed_chunks_over_the_limit_raise_the_watermark_until_half_drained() {
+  let mut t = T::new(streamed(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.buffer_limit = Some(4);
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  assert!(cb.watermarks.is_empty(), "at the limit is not over it");
+  t.body(&mut f, &mut cb, DEC, "de", false);
+  t.body(&mut f, &mut cb, DEC, "f", false);
+  assert_eq!(cb.watermarks, [RAISED], "raised once");
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(
+    cb.watermarks,
+    [RAISED],
+    "3 kept is not under half the limit"
+  );
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(cb.watermarks, [RAISED, LOWERED]);
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(cb.watermarks, [RAISED, LOWERED]);
+}
+
+#[test]
+fn a_streamed_response_raises_the_response_watermark() {
+  // Under half of a limit of 1 is nothing kept below none.
+  for (limit, lowers) in [(2, true), (1, false)] {
+    let mut t = T::new(|c| {
+      c.processing_mode = mode(|m| {
+        m.request_header_mode = SKIP;
+        m.response_body_mode = STREAMED;
+      })
+    });
+    let mut f = t.filter();
+    let mut cb = get_request();
+    cb.buffer_limit = Some(limit);
+    t.request_headers(&mut f, &mut cb, true);
+    cb.response_headers = Some(headers(&[(":status", "200")]));
+    t.response_headers(&mut f, &mut cb, false);
+    t.respond(&mut f, &mut cb, response_headers(|_| {}));
+    t.body(&mut f, &mut cb, ENC, "abc", true);
+    assert_eq!(cb.watermarks, [(Direction::Encode, true)]);
+    t.respond(&mut f, &mut cb, body_response(ENC, |_| {}));
+    assert_eq!(cb.watermarks.len(), 1 + usize::from(lowers));
+  }
+}
+
+#[test]
+fn a_partial_body_lowers_the_watermark_once_answered() {
+  for leftover in [false, true] {
+    let (mut t, mut f, mut cb) = partial(4, |_| {});
+    t.request_headers(&mut f, &mut cb, false);
+    t.respond(&mut f, &mut cb, request_headers(|_| {}));
+    t.body(&mut f, &mut cb, DEC, "abcde", false);
+    assert_eq!(cb.watermarks, [RAISED]);
+    if leftover {
+      t.body(&mut f, &mut cb, DEC, "fghij", false);
+      assert_eq!(cb.watermarks, [RAISED]);
+    }
+    t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+    assert_eq!(cb.watermarks, [RAISED, LOWERED]);
+  }
+}
+
+#[test]
+fn chunks_moved_from_the_chain_may_raise_the_watermark() {
+  let (mut t, mut f, mut cb) = partial(4, |_| {});
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "abcde", false);
+  assert!(cb.watermarks.is_empty(), "the chain holds it");
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.watermarks, [RAISED]);
+  assert_eq!(sent_body(&sent(&cb)[1]), ("abcde", false));
+}
+
+#[test]
+fn failing_open_lowers_the_watermark() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| m.request_body_mode = BUFFERED_PARTIAL);
+    c.failure_mode_allow = true;
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.buffer_limit = Some(2);
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  let (_, event) = t.scheduled()[1];
+  t.run(|| f.on_scheduled(&mut cb, event));
+  assert_eq!(cb.watermarks, [RAISED, LOWERED]);
+}
+
+#[test]
+fn replacing_the_message_lowers_the_watermark() {
+  let mut t = T::new(|c| {
+    streamed(|_| {})(c);
+    c.send_body_without_waiting_for_header_response = true;
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.buffer_limit = Some(2);
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  assert_eq!(cb.watermarks, [RAISED]);
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| c.status = ResponseStatus::ContinueAndReplace as i32),
+  );
+  assert_eq!(cb.watermarks, [RAISED, LOWERED]);
+}
+
+#[test]
+fn trailers_after_the_body_lower_the_watermark() {
+  let (mut t, mut f, mut cb) = partial(2, |m| m.request_trailer_mode = SEND);
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "abc", false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.watermarks, [RAISED]);
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(cb.watermarks, [RAISED, LOWERED]);
+}
+
+#[test]
+fn a_whole_body_sent_in_streamed_chunks_lowers_the_watermark_at_once() {
+  let mut t = T::new(|c| {
+    streamed(|_| {})(c);
+    c.max_streamed_body_chunk_size = Some(with(|v: &mut UInt32Value| v.value = 1024));
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.buffer_limit = Some(4);
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "abcde", true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(sent_body(&sent(&cb)[1]), ("abcde", true));
+  assert_eq!(cb.watermarks, [RAISED, LOWERED]);
+}
+
+#[test]
+fn a_raised_limit_lowers_the_watermark_when_the_headers_are_answered() {
+  for (limit, lowers) in [(100, true), (6, false)] {
+    let mut t = T::new(|c| {
+      streamed(|_| {})(c);
+      c.send_body_without_waiting_for_header_response = true;
+    });
+    let mut f = t.filter();
+    let mut cb = get_request();
+    cb.buffer_limit = Some(2);
+    t.request_headers(&mut f, &mut cb, false);
+    t.body(&mut f, &mut cb, DEC, "abc", false);
+    assert_eq!(cb.watermarks, [RAISED]);
+    cb.buffer_limit = Some(limit);
+    t.respond(&mut f, &mut cb, request_headers(|_| {}));
+    assert_eq!(
+      cb.watermarks.len(),
+      1 + usize::from(lowers),
+      "limit {limit}"
+    );
+  }
+}
+
+#[test]
+fn a_rejected_partial_answer_still_lowers_the_watermark() {
+  let (mut t, mut f, mut cb) = partial(4, |_| {});
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abcde", false);
+  assert_eq!(cb.watermarks, [RAISED]);
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| {
+      c.header_mutation = Some(mutation(vec![], &["bad name"]))
+    }),
+  );
+  assert_eq!(cb.replies.len(), 1);
+  assert_eq!(cb.watermarks, [RAISED, LOWERED]);
+}
