@@ -8,12 +8,15 @@ mod tests;
 mod verifier;
 
 use crate::filter::{
+  DataStatus,
   FilterCallbacks,
   HeaderKind,
   HeadersStatus,
+  HttpCalloutResult,
   HttpFilter,
   HttpFilterFactory,
   LocalReply,
+  TrailersStatus,
 };
 use crate::filters::FactoryContext;
 use crate::headers::HeaderMap;
@@ -25,6 +28,7 @@ use crate::router::matcher::{
   StringMatcher,
 };
 use crate::router::RouteConfig;
+use envoy_types::pb::envoy::config::core::v3::http_uri::HttpUpstreamType;
 use envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier;
 use envoy_types::pb::envoy::config::route::v3::RouteMatch;
 use envoy_types::pb::envoy::extensions::filters::http::jwt_authn::v3 as pb;
@@ -34,11 +38,24 @@ use jwt::Status;
 use pb::jwt_provider::{Algorithm, JwksSourceSpecifier};
 use pb::per_route_config::RequirementSpecifier;
 use pb::requirement_rule::RequirementType;
-use pb::{JwtAuthentication, JwtProvider, PerRouteConfig};
+use pb::{JwtAuthentication, JwtProvider, PerRouteConfig, RemoteJwks};
 use prost::Message;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use verifier::{Cache, Context, Extractor, Lifetime, Provider, Providers, Stats, Verifier};
+use std::sync::{Arc, Mutex};
+use verifier::{
+  Cache,
+  Context,
+  Extractor,
+  Fetch,
+  Fetches,
+  Keys,
+  Lifetime,
+  Provider,
+  Providers,
+  Remote,
+  Stats,
+  Verifier,
+};
 
 pub const TYPE_URL: &str =
   "type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication";
@@ -146,9 +163,9 @@ struct Config {
   stats: Stats,
   /// Every provider's payload and claim headers.
   sanitizer: Option<Extractor>,
-  rules: Vec<(RuleMatcher, Option<Verifier>)>,
-  filter_state: Option<(String, HashMap<String, Verifier>)>,
-  by_name: BTreeMap<String, Verifier>,
+  rules: Vec<(RuleMatcher, Option<Arc<Verifier>>)>,
+  filter_state: Option<(String, HashMap<String, Arc<Verifier>>)>,
+  by_name: BTreeMap<String, Arc<Verifier>>,
   bypass_cors_preflight: bool,
   strip_failure_response: bool,
 }
@@ -157,6 +174,44 @@ struct Config {
 enum PerRoute {
   Disabled,
   Requirement(String),
+}
+
+/// `RemoteJwks`, as its constraints and `JwksDataImpl` check it.
+fn remote(r: &RemoteJwks) -> Result<Remote, String> {
+  let invalid = |e: &str| format!("remote_jwks: {e}");
+  let http_uri = r
+    .http_uri
+    .as_ref()
+    .ok_or_else(|| invalid("http_uri is required"))?;
+  if http_uri.uri.is_empty() {
+    return Err(invalid("http_uri: uri is required"));
+  }
+  let cluster = match &http_uri.http_upstream_type {
+    Some(HttpUpstreamType::Cluster(c)) if !c.is_empty() => c.clone(),
+    _ => return Err(invalid("http_uri: cluster is required")),
+  };
+  let timeout = match &http_uri.timeout {
+    Some(t) if t.seconds >= 0 && t.nanos >= 0 && t.seconds < 1 << 32 => t,
+    Some(_) => return Err(invalid("http_uri: timeout must be in [0s, 4294967296s)")),
+    None => return Err(invalid("http_uri: timeout is required")),
+  };
+  if r.retry_policy.is_some() {
+    return Err(invalid("retry_policy is not supported yet"));
+  }
+  let cache_duration_ms = match &r.cache_duration {
+    Some(d) if d.seconds >= 9_000_000_000 || (d.seconds, d.nanos) < (0, 1_000_000) => {
+      return Err(invalid("cache_duration must be in [1ms, 9000000000s)"));
+    },
+    Some(d) => d.seconds as u64 * 1000,
+    None => 600_000,
+  };
+  Ok(Remote {
+    cluster,
+    uri: http_uri.uri.clone(),
+    timeout_ms: timeout.seconds as u64 * 1000 + timeout.nanos as u64 / 1_000_000,
+    cache_duration_ms,
+    fetched: Mutex::new(None),
+  })
 }
 
 fn provider(name: &str, p: &JwtProvider) -> Result<Provider, String> {
@@ -175,25 +230,21 @@ fn provider(name: &str, p: &JwtProvider) -> Result<Provider, String> {
       ));
     }
   }
-  let jwks = match &p.jwks_source_specifier {
+  let keys = match &p.jwks_source_specifier {
     Some(JwksSourceSpecifier::LocalJwks(source)) => {
       let data = crate::data_source::read(source, true, 0).map_err(invalid)?;
       if data.is_empty() {
-        None
+        Keys::Local(None)
       } else {
-        Some(jwks::Jwks::parse(&data).map_err(|s| {
+        Keys::Local(Some(Arc::new(jwks::Jwks::parse(&data).map_err(|s| {
           format!(
             "Provider '{name}' in jwt_authn config has invalid local jwks: {}",
             s.message()
           )
-        })?)
+        })?)))
       }
     },
-    Some(JwksSourceSpecifier::RemoteJwks(_)) => {
-      return Err(invalid(
-        "has remote_jwks, which is not supported yet".to_string(),
-      ));
-    },
+    Some(JwksSourceSpecifier::RemoteJwks(r)) => Keys::Remote(remote(r).map_err(invalid)?),
     _ => return Err(invalid("has no jwks_source_specifier".to_string())),
   };
   let lifetime = match &p.max_lifetime {
@@ -221,7 +272,7 @@ fn provider(name: &str, p: &JwtProvider) -> Result<Provider, String> {
       .transpose()
       .map_err(|e| invalid(format!("subjects: {e}")))?,
     lifetime,
-    jwks,
+    keys,
     forward: p.forward,
     forward_payload_header: lower(&p.forward_payload_header),
     pad_forward_payload_header: p.pad_forward_payload_header,
@@ -275,19 +326,19 @@ pub fn new_factory(
     (!providers.by_name.is_empty()).then(|| Extractor::new(providers.by_name.values()));
   let mut requirements = BTreeMap::new();
   for (name, r) in &c.requirement_map {
-    requirements.insert(name.clone(), Verifier::new(r, &providers)?);
+    requirements.insert(name.clone(), Arc::new(Verifier::new(r, &providers)?));
   }
   let names = requirements.keys().cloned().collect::<Vec<_>>().join(",");
   let mut rules = Vec::new();
   for rule in &c.rules {
     let m = rule.r#match.as_ref().ok_or("rules: match is required")?;
     let verifier = match &rule.requirement_type {
-      Some(RequirementType::Requires(r)) => Some(Verifier::new(r, &providers)?),
+      Some(RequirementType::Requires(r)) => Some(Arc::new(Verifier::new(r, &providers)?)),
       Some(RequirementType::RequirementName(name)) => {
         let r = c.requirement_map.get(name).ok_or_else(|| {
           format!("Wrong requirement_name: {name}. It should be one of [{names}]")
         })?;
-        Some(Verifier::new(r, &providers)?)
+        Some(Arc::new(Verifier::new(r, &providers)?))
       },
       _ => None,
     };
@@ -300,16 +351,13 @@ pub fn new_factory(
       }
       let mut verifiers = HashMap::new();
       for (value, r) in &f.requires {
-        verifiers.insert(value.clone(), Verifier::new(r, &providers)?);
+        verifiers.insert(value.clone(), Arc::new(Verifier::new(r, &providers)?));
       }
       Some((f.name.clone(), verifiers))
     },
     None => None,
   };
   let counter = |name: &str| ctx.counter(&format!("jwt_authn.{}{name}", c.stat_prefix));
-  for name in ["jwks_fetch_success", "jwks_fetch_failed"] {
-    counter(name);
-  }
   Ok(Box::new(Factory(Arc::new(Config {
     providers,
     stats: Stats {
@@ -318,6 +366,8 @@ pub fn new_factory(
       denied: counter("denied"),
       jwt_cache_hit: counter("jwt_cache_hit"),
       jwt_cache_miss: counter("jwt_cache_miss"),
+      jwks_fetch_success: counter("jwks_fetch_success"),
+      jwks_fetch_failed: counter("jwks_fetch_failed"),
     },
     sanitizer,
     rules,
@@ -350,11 +400,25 @@ struct Factory(Arc<Config>);
 
 impl HttpFilterFactory for Factory {
   fn create(&self) -> Box<dyn HttpFilter> {
-    Box::new(Filter(self.0.clone()))
+    Box::new(Filter {
+      config: self.0.clone(),
+      verification: None,
+    })
   }
 }
 
-struct Filter(Arc<Config>);
+struct Filter {
+  config: Arc<Config>,
+  /// The verification waiting for fetches.
+  verification: Option<Verification>,
+}
+
+struct Verification {
+  verifier: Arc<Verifier>,
+  /// The original URI for `www-authenticate`.
+  uri: Vec<u8>,
+  fetches: Fetches,
+}
 
 /// `isCorsPreflightRequest`.
 fn is_cors_preflight(h: &HeaderMap) -> bool {
@@ -400,7 +464,7 @@ fn original_uri(h: &HeaderMap) -> Vec<u8> {
 impl Filter {
   /// `Filter::onComplete`.
   fn complete(&self, cb: &mut dyn FilterCallbacks, status: Status, uri: &[u8]) -> HeadersStatus {
-    let c = &self.0;
+    let c = &self.config;
     if status == Status::Ok {
       c.stats.allowed.inc();
       return HeadersStatus::Continue;
@@ -430,17 +494,49 @@ impl Filter {
   }
 
   /// `FilterConfig::findVerifier`.
-  fn find_verifier(&self, cb: &dyn FilterCallbacks, h: &HeaderMap) -> Option<&Verifier> {
-    let c = &self.0;
+  fn find_verifier(&self, cb: &dyn FilterCallbacks, h: &HeaderMap) -> Option<Arc<Verifier>> {
+    let c = &self.config;
     if let Some((_, verifier)) = c.rules.iter().find(|(m, _)| m.matches(h)) {
-      return verifier.as_ref();
+      return verifier.clone();
     }
     let (name, verifiers) = c.filter_state.as_ref()?;
     if verifiers.is_empty() {
       return None;
     }
     let value = cb.filter_state()?.bytes(name)?;
-    verifiers.get(String::from_utf8_lossy(&value).as_ref())
+    verifiers
+      .get(String::from_utf8_lossy(&value).as_ref())
+      .cloned()
+  }
+
+  /// Runs the verification until its requirement is done, sending the fetches it waits for one at
+  /// a time, as the authenticators send them in turn: its status, or none while fetches are
+  /// pending.
+  fn verify(&mut self, cb: &mut dyn FilterCallbacks) -> Option<Status> {
+    let c = self.config.clone();
+    loop {
+      let v = self.verification.as_mut()?;
+      let headers = cb.headers(HeaderKind::RequestHeaders).cloned();
+      let now_ms = cb.stream_info().map_or(0, |i| i.now_ms);
+      let mut ctx = Context::new(headers, &c.providers, &c.stats, now_ms, &v.fetches);
+      if let Some(status) = v.verifier.verify(&mut ctx) {
+        ctx.commit(cb);
+        self.verification = None;
+        return Some(status);
+      }
+      let (node, number, provider) = ctx.needed.into_iter().next()?;
+      let Keys::Remote(remote) = &c.providers.by_name[&provider].keys else {
+        return None;
+      };
+      let fetch = match cb.http_callout(remote.callout()) {
+        Ok(id) => Fetch::Pending { id, provider },
+        Err(_) => {
+          c.stats.jwks_fetch_failed.inc();
+          Fetch::Failed
+        },
+      };
+      v.fetches.insert((node, number), fetch);
+    }
   }
 }
 
@@ -450,7 +546,7 @@ impl HttpFilter for Filter {
     cb: &mut dyn FilterCallbacks,
     _end_stream: bool,
   ) -> HeadersStatus {
-    let c = self.0.clone();
+    let c = self.config.clone();
     let Some(h) = cb.headers_mut(HeaderKind::RequestHeaders) else {
       return HeadersStatus::Continue;
     };
@@ -470,7 +566,7 @@ impl HttpFilter for Filter {
     let verifier = match route.as_ref().and_then(|r| r.downcast_ref::<PerRoute>()) {
       Some(PerRoute::Disabled) => None,
       Some(PerRoute::Requirement(name)) => match c.by_name.get(name) {
-        Some(v) => Some(v),
+        Some(v) => Some(v.clone()),
         None => {
           let names = c.by_name.keys().cloned().collect::<Vec<_>>().join(",");
           let message = format!("Wrong requirement_name: {name}. It should be one of [{names}]");
@@ -494,8 +590,73 @@ impl HttpFilter for Filter {
       return self.complete(cb, Status::Ok, b"");
     };
     let uri = original_uri(&h);
-    let now_ms = cb.stream_info().map_or(0, |i| i.now_ms);
-    let status = verifier.verify(&mut Context::new(cb, &c.providers, &c.stats, now_ms));
-    self.complete(cb, status, &uri)
+    self.verification = Some(Verification {
+      verifier,
+      uri: uri.clone(),
+      fetches: Fetches::new(),
+    });
+    match self.verify(cb) {
+      Some(status) => self.complete(cb, status, &uri),
+      None => HeadersStatus::StopIteration,
+    }
+  }
+
+  fn on_request_body(&mut self, _cb: &mut dyn FilterCallbacks, _end_stream: bool) -> DataStatus {
+    if self.verification.is_some() {
+      return DataStatus::StopIterationAndWatermark;
+    }
+    DataStatus::Continue
+  }
+
+  fn on_request_trailers(&mut self, _cb: &mut dyn FilterCallbacks) -> TrailersStatus {
+    if self.verification.is_some() {
+      return TrailersStatus::StopIteration;
+    }
+    TrailersStatus::Continue
+  }
+
+  /// `onJwksSuccess` and `onJwksError`, with `JwksFetcherImpl`'s checks of the response.
+  fn on_http_callout_done(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    callout_id: u64,
+    result: HttpCalloutResult,
+  ) {
+    let c = self.config.clone();
+    let Some(v) = self.verification.as_mut() else {
+      return;
+    };
+    let pending = v.fetches.iter().find_map(|(at, f)| match f {
+      Fetch::Pending { id, provider } if *id == callout_id => Some((*at, provider.clone())),
+      _ => None,
+    });
+    let Some((at, provider)) = pending else {
+      return;
+    };
+    let jwks = match result {
+      HttpCalloutResult::Success { headers, body } if headers.get(b":status") == Some(b"200") => {
+        jwks::Jwks::parse(&body).ok()
+      },
+      _ => None,
+    };
+    let fetch = match (jwks, &c.providers.by_name[&provider].keys) {
+      (Some(jwks), Keys::Remote(remote)) => {
+        c.stats.jwks_fetch_success.inc();
+        let jwks = Arc::new(jwks);
+        remote.store(jwks.clone(), cb.stream_info().map_or(0, |i| i.now_ms));
+        Fetch::Done(jwks)
+      },
+      _ => {
+        c.stats.jwks_fetch_failed.inc();
+        Fetch::Failed
+      },
+    };
+    v.fetches.insert(at, fetch);
+    let uri = v.uri.clone();
+    if let Some(status) = self.verify(cb) {
+      if self.complete(cb, status, &uri) == HeadersStatus::Continue {
+        cb.continue_decoding();
+      }
+    }
   }
 }

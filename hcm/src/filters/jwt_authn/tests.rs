@@ -5,11 +5,12 @@ use super::*;
 use crate::config_env::scoped;
 use crate::config_env::tests::FakeConfigEnv;
 use crate::downstream::tests::FakeConnection;
+use crate::filter::HttpCalloutError;
 use crate::filter_state::{LifeSpan, Object};
 use crate::filters::testing::FakeCallbacks;
 use crate::with;
 use envoy_types::pb::envoy::config::core::v3::data_source::Specifier;
-use envoy_types::pb::envoy::config::core::v3::DataSource;
+use envoy_types::pb::envoy::config::core::v3::{DataSource, HttpUri, RetryPolicy};
 use envoy_types::pb::envoy::config::route::v3 as route;
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{Duration, Empty};
@@ -133,14 +134,38 @@ impl Harness {
 
   /// The filter's answer to the request of `cb`, and the stats it counted.
   fn run(&mut self, cb: &mut FakeCallbacks) -> (HeadersStatus, Vec<String>) {
-    let mut filter = self.factory.create();
-    cb.now_ms = cb.now_ms.max(NOW * 1000);
-    let status = crate::downstream::scoped(&mut self.conn, || filter.on_request_headers(cb, true));
+    let (_, status) = self.start(cb);
     assert_eq!(
       status == HeadersStatus::StopIteration,
       !cb.replies.is_empty()
     );
-    let counted = std::mem::take(&mut self.conn.metrics)
+    (status, self.counted())
+  }
+
+  /// A new filter, and its answer to the request headers of `cb`.
+  fn start(&mut self, cb: &mut FakeCallbacks) -> (Box<dyn HttpFilter>, HeadersStatus) {
+    let mut filter = self.factory.create();
+    cb.now_ms = cb.now_ms.max(NOW * 1000);
+    let status = crate::downstream::scoped(&mut self.conn, || filter.on_request_headers(cb, true));
+    (filter, status)
+  }
+
+  /// Hands `result` to the callout `id` of `filter`.
+  fn done(
+    &mut self,
+    filter: &mut Box<dyn HttpFilter>,
+    cb: &mut FakeCallbacks,
+    id: u64,
+    result: HttpCalloutResult,
+  ) {
+    crate::downstream::scoped(&mut self.conn, || {
+      filter.on_http_callout_done(cb, id, result)
+    });
+  }
+
+  /// The stats counted since last asked.
+  fn counted(&mut self) -> Vec<String> {
+    std::mem::take(&mut self.conn.metrics)
       .iter()
       .map(|(id, _)| {
         let name = &self.env.defined[id - 10].1;
@@ -149,8 +174,7 @@ impl Harness {
           .unwrap()
           .to_string()
       })
-      .collect();
-    (status, counted)
+      .collect()
   }
 
   /// The reply to a request with `headers`, if any, and the request's headers after.
@@ -1072,6 +1096,34 @@ fn verified_jwts_are_cached() {
   assert_eq!(h.run(&mut cb).1, names(&["allowed"]));
   let mut cb = request(&[("authorization", &auth)]);
   assert_eq!(h.run(&mut cb).1, names(&["jwt_cache_miss", "allowed"]));
+  // A JWT one requirement verified is cached for the next of the same request, if it fits.
+  let twice = |max_token_size: u32| {
+    let mut h = Harness::new(config(|c| {
+      c.providers.insert(
+        "p".to_string(),
+        provider(|p| {
+          p.forward = true;
+          p.jwt_cache_config = Some(with(|c: &mut JwtCacheConfig| {
+            c.jwt_max_token_size = max_token_size
+          }));
+        }),
+      );
+      c.rules[0] = rule(
+        route_match(|_| {}),
+        Some(all(vec![by_name("p"), by_name("p")])),
+      );
+    }));
+    let mut cb = request(&[("authorization", &auth)]);
+    h.run(&mut cb).1
+  };
+  assert_eq!(
+    twice(0),
+    names(&["jwt_cache_hit", "jwt_cache_miss", "allowed"])
+  );
+  assert_eq!(
+    twice(10),
+    names(&["jwt_cache_miss", "jwt_cache_miss", "allowed"])
+  );
 }
 
 #[test]
@@ -1207,4 +1259,489 @@ fn configs_are_checked() {
     h.status(&[("authorization", &bearer(&good()))]),
     "Jwks doesn't have any valid public key"
   );
+}
+
+/// The JWKS of the provider made by `provider`.
+fn secret_jwks() -> String {
+  format!(r#"{{"keys":[{{"kty":"oct","k":"{}"}}]}}"#, b64(b"secret"))
+}
+
+fn http_uri(uri: &str) -> HttpUri {
+  with(|u: &mut HttpUri| {
+    u.uri = uri.to_string();
+    u.http_upstream_type = Some(HttpUpstreamType::Cluster("jwks".to_string()));
+    u.timeout = Some(with(|d: &mut Duration| d.seconds = 1));
+  })
+}
+
+/// A provider like `provider`'s, with remote JWKS of `f`.
+fn remote_provider(f: impl FnOnce(&mut RemoteJwks)) -> JwtProvider {
+  provider(|p| {
+    p.jwks_source_specifier = Some(JwksSourceSpecifier::RemoteJwks(with(
+      |r: &mut RemoteJwks| {
+        r.http_uri = Some(http_uri("https://jwks.example.com/keys"));
+        f(r);
+      },
+    )));
+  })
+}
+
+fn answer(status: &str, body: &str) -> HttpCalloutResult {
+  let mut headers = HeaderMap::new();
+  headers.add(b":status", status.as_bytes());
+  HttpCalloutResult::Success {
+    headers,
+    body: body.as_bytes().to_vec(),
+  }
+}
+
+fn jwks_answer() -> HttpCalloutResult {
+  answer("200", &secret_jwks())
+}
+
+fn pairs(h: &[(Vec<u8>, Vec<u8>)]) -> Vec<(String, String)> {
+  h.iter()
+    .map(|(k, v)| {
+      (
+        String::from_utf8(k.clone()).unwrap(),
+        String::from_utf8(v.clone()).unwrap(),
+      )
+    })
+    .collect()
+}
+
+#[test]
+fn remote_jwks_are_fetched_when_needed() {
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "p".to_string(),
+      remote_provider(|r| {
+        r.http_uri.as_mut().unwrap().timeout = Some(with(|d: &mut Duration| {
+          d.seconds = 1;
+          d.nanos = 500_000_000;
+        }));
+        r.cache_duration = Some(with(|d: &mut Duration| {
+          d.seconds = 2;
+          d.nanos = 999_000_000;
+        }));
+      }),
+    );
+    c.providers.get_mut("p").unwrap().payload_in_metadata = "payload".to_string();
+  }));
+  let token = good();
+  let mut cb = request(&[("authorization", &bearer(&token))]);
+  let (mut filter, status) = h.start(&mut cb);
+  assert_eq!(status, HeadersStatus::StopIteration);
+  assert!(cb.replies.is_empty());
+  assert_eq!(cb.callouts.len(), 1);
+  let callout = &cb.callouts[0];
+  assert_eq!(callout.cluster, "jwks");
+  assert_eq!(callout.timeout_ms, 1500);
+  assert!(!callout.skip_xff && !callout.skip_internal && callout.body.is_empty());
+  let expected = [
+    (":scheme", "https"),
+    (":path", "/keys"),
+    ("host", "jwks.example.com"),
+    (":method", "GET"),
+    ("user-agent", "Go-browser"),
+  ];
+  assert_eq!(
+    pairs(&callout.headers),
+    expected
+      .iter()
+      .map(|(k, v)| (k.to_string(), v.to_string()))
+      .collect::<Vec<_>>()
+  );
+  // Nothing is done to the request until the fetch is.
+  assert_eq!(h.counted(), names(&[]));
+  assert!(cb
+    .request_headers
+    .as_ref()
+    .unwrap()
+    .contains(b"authorization"));
+  assert!(extracted(&cb).is_none());
+  assert_eq!(
+    filter.on_request_body(&mut cb, false),
+    DataStatus::StopIterationAndWatermark
+  );
+  assert_eq!(
+    filter.on_request_trailers(&mut cb),
+    TrailersStatus::StopIteration
+  );
+  // A result the filter did not ask for.
+  h.done(&mut filter, &mut cb, 7, jwks_answer());
+  assert_eq!(cb.continued, 0);
+  h.done(&mut filter, &mut cb, 1, jwks_answer());
+  assert_eq!(cb.continued, 1);
+  assert!(cb.replies.is_empty());
+  assert!(!cb
+    .request_headers
+    .as_ref()
+    .unwrap()
+    .contains(b"authorization"));
+  assert!(extracted(&cb).unwrap().fields.contains_key("payload"));
+  assert_eq!(
+    h.counted(),
+    names(&["jwks_fetch_success", "jwt_cache_miss", "allowed"])
+  );
+  assert_eq!(filter.on_request_body(&mut cb, true), DataStatus::Continue);
+  assert_eq!(
+    filter.on_request_trailers(&mut cb),
+    TrailersStatus::Continue
+  );
+  // A second result changes nothing.
+  h.done(&mut filter, &mut cb, 1, jwks_answer());
+  assert_eq!((cb.continued, h.counted()), (1, names(&[])));
+
+  // The keys are kept for whole seconds of the cache duration from when they came.
+  for (ms, fetched) in [(1999, false), (2000, true)] {
+    let mut cb = request(&[("authorization", &bearer(&token))]);
+    cb.now_ms = NOW * 1000 + ms;
+    let (_, status) = h.start(&mut cb);
+    assert_eq!(status == HeadersStatus::StopIteration, fetched, "{ms}");
+    assert_eq!(cb.callouts.len(), usize::from(fetched));
+    h.counted();
+  }
+}
+
+#[test]
+fn remote_jwks_requests_follow_the_uri() {
+  let callout = |uri: &str| {
+    let mut h = Harness::new(config(|c| {
+      c.providers.insert(
+        "p".to_string(),
+        remote_provider(|r| r.http_uri = Some(http_uri(uri))),
+      );
+    }));
+    let mut cb = request(&[("authorization", &bearer(&good()))]);
+    h.start(&mut cb);
+    pairs(&cb.callouts[0].headers)[.. 3].to_vec()
+  };
+  let p = |v: &[(&str, &str)]| {
+    v.iter()
+      .map(|(k, v)| (k.to_string(), v.to_string()))
+      .collect::<Vec<_>>()
+  };
+  assert_eq!(
+    callout("http://a:8080"),
+    p(&[(":scheme", "http"), (":path", "/"), ("host", "a:8080")])
+  );
+  assert_eq!(
+    callout("a/b?c"),
+    p(&[(":path", "/b?c"), ("host", "a"), (":method", "GET")])
+  );
+}
+
+#[test]
+fn failed_fetches_deny() {
+  let new = || {
+    Harness::new(config(|c| {
+      c.providers.insert("p".to_string(), remote_provider(|_| {}));
+      c.providers.get_mut("p").unwrap().failed_status_in_metadata = "failed".to_string();
+    }))
+  };
+  let failed = |result: HttpCalloutResult| {
+    let mut h = new();
+    let mut cb = request(&[("authorization", &bearer(&good()))]);
+    let (mut filter, _) = h.start(&mut cb);
+    h.done(&mut filter, &mut cb, 1, result);
+    assert_eq!(cb.continued, 0);
+    let reply = cb.replies.pop().unwrap();
+    assert_eq!(reply.status, 401);
+    assert_eq!(
+      String::from_utf8(reply.body.clone()).unwrap(),
+      "Jwks remote fetch is failed"
+    );
+    assert_eq!(
+      header(&reply, "www-authenticate").unwrap(),
+      "Bearer realm=\"https://h/p\", error=\"invalid_token\""
+    );
+    let failed = &extracted(&cb).unwrap().fields["failed"];
+    assert!(format!("{failed:?}").contains("40.0"));
+    h.counted()
+  };
+  let counted = names(&["jwks_fetch_failed", "jwt_cache_miss", "denied"]);
+  assert_eq!(failed(answer("503", &secret_jwks())), counted);
+  assert_eq!(failed(answer("200", "")), counted);
+  assert_eq!(failed(answer("200", "{}")), counted);
+  assert_eq!(failed(answer("200", "{")), counted);
+  assert_eq!(failed(HttpCalloutResult::Reset), counted);
+  assert_eq!(
+    failed(HttpCalloutResult::ExceedResponseBufferLimit),
+    counted
+  );
+  // A failed fetch keeps nothing.
+  let mut h = new();
+  let mut cb = request(&[("authorization", &bearer(&good()))]);
+  let (mut filter, _) = h.start(&mut cb);
+  h.done(&mut filter, &mut cb, 1, answer("500", ""));
+  let mut cb = request(&[("authorization", &bearer(&good()))]);
+  assert_eq!(h.start(&mut cb).1, HeadersStatus::StopIteration);
+  assert_eq!(cb.callouts.len(), 1);
+
+  // A fetch that cannot start fails at once.
+  let mut h = new();
+  let mut cb = request(&[("authorization", &bearer(&good()))]);
+  cb.callout_error = Some(HttpCalloutError::ClusterNotFound);
+  let (_, status) = h.start(&mut cb);
+  assert_eq!(status, HeadersStatus::StopIteration);
+  assert_eq!(cb.replies[0].body, b"Jwks remote fetch is failed".to_vec());
+  assert_eq!(h.counted(), counted);
+
+  // The keys fetched still have to verify the JWT.
+  let mut h = new();
+  let other = signed(r#"{"alg":"HS256"}"#, r#"{"iss":"iss"}"#, hmac(b"other"));
+  let mut cb = request(&[("authorization", &bearer(&other))]);
+  let (mut filter, _) = h.start(&mut cb);
+  h.done(&mut filter, &mut cb, 1, jwks_answer());
+  assert_eq!(cb.replies[0].body, b"Jwt verification fails".to_vec());
+  assert_eq!(
+    h.counted(),
+    names(&["jwks_fetch_success", "jwt_cache_miss", "denied"])
+  );
+  // Without a fetch for a bad JWT.
+  let mut cb = request(&[("authorization", "Bearer a.b")]);
+  h.start(&mut cb);
+  assert!(cb.callouts.is_empty());
+  assert_eq!(cb.replies[0].status, 401);
+}
+
+#[test]
+fn fetches_wait_while_other_requirements_go_on() {
+  let config_with = |r: JwtRequirement| {
+    config(|c| {
+      c.providers.insert("p".to_string(), remote_provider(|_| {}));
+      c.providers.insert(
+        "q".to_string(),
+        provider(|p| {
+          p.from_headers = vec![with(|h: &mut JwtHeader| h.name = "x-q".to_string())];
+        }),
+      );
+      c.rules[0] = rule(route_match(|_| {}), Some(r));
+    })
+  };
+  let both = [("authorization", bearer(&good())), ("x-q", good())];
+  let both: Vec<(&str, &str)> = both.iter().map(|(k, v)| (*k, v.as_str())).collect();
+  // Any requirement done goes without the fetch.
+  let mut h = Harness::new(config_with(any(vec![by_name("p"), by_name("q")])));
+  let mut cb = request(&both);
+  let (_, status) = h.start(&mut cb);
+  assert_eq!(status, HeadersStatus::Continue);
+  assert!(cb.callouts.is_empty());
+  assert!(cb
+    .request_headers
+    .as_ref()
+    .unwrap()
+    .contains(b"authorization"));
+  assert!(!cb.request_headers.as_ref().unwrap().contains(b"x-q"));
+  // As does a failed requirement of all.
+  let mut h = Harness::new(config_with(all(vec![by_name("p"), by_name("q")])));
+  let mut cb = request(&[("authorization", &bearer(&good())), ("x-q", "a.b")]);
+  let (_, status) = h.start(&mut cb);
+  assert_eq!(status, HeadersStatus::StopIteration);
+  assert!(cb.callouts.is_empty());
+  assert_eq!(cb.replies[0].status, 401);
+  h.counted();
+  // Otherwise all of them wait.
+  let mut cb = request(&both);
+  let (mut filter, status) = h.start(&mut cb);
+  assert_eq!(status, HeadersStatus::StopIteration);
+  assert!(cb.request_headers.as_ref().unwrap().contains(b"x-q"));
+  h.done(&mut filter, &mut cb, 1, jwks_answer());
+  assert_eq!(cb.continued, 1);
+  let headers = cb.request_headers.as_ref().unwrap();
+  assert!(!headers.contains(b"authorization") && !headers.contains(b"x-q"));
+  assert_eq!(
+    h.counted(),
+    names(&[
+      "jwks_fetch_success",
+      "jwt_cache_miss",
+      "jwt_cache_miss",
+      "allowed"
+    ])
+  );
+}
+
+#[test]
+fn each_authenticator_fetches_on_its_own() {
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert("p".to_string(), remote_provider(|_| {}));
+    c.providers.insert(
+      "r".to_string(),
+      provider(|p| {
+        p.issuer = "r".to_string();
+        p.jwks_source_specifier = remote_provider(|_| {}).jwks_source_specifier;
+        p.from_headers = vec![with(|h: &mut JwtHeader| h.name = "x-r".to_string())];
+      }),
+    );
+    c.rules[0] = rule(
+      route_match(|_| {}),
+      Some(any(vec![by_name("p"), by_name("r")])),
+    );
+  }));
+  let r = token(r#"{"iss":"r"}"#);
+  let mut cb = request(&[("authorization", &bearer(&good())), ("x-r", &r)]);
+  let (mut filter, status) = h.start(&mut cb);
+  assert_eq!(status, HeadersStatus::StopIteration);
+  assert_eq!(cb.callouts.len(), 2);
+  // The first requirement done ends the request's wait, and the other fetch is forgotten.
+  h.done(&mut filter, &mut cb, 2, jwks_answer());
+  assert_eq!(cb.continued, 1);
+  assert!(!cb.request_headers.as_ref().unwrap().contains(b"x-r"));
+  assert!(cb
+    .request_headers
+    .as_ref()
+    .unwrap()
+    .contains(b"authorization"));
+  h.done(&mut filter, &mut cb, 1, jwks_answer());
+  assert_eq!(
+    h.counted(),
+    names(&[
+      "jwks_fetch_success",
+      "jwt_cache_miss",
+      "jwt_cache_miss",
+      "allowed"
+    ])
+  );
+  let mut cb = request(&[("authorization", &bearer(&good()))]);
+  assert_eq!(h.start(&mut cb).1, HeadersStatus::StopIteration);
+  let mut cb = request(&[("x-r", &r)]);
+  assert_eq!(h.start(&mut cb).1, HeadersStatus::Continue);
+}
+
+#[test]
+fn tokens_after_a_fetch_use_its_keys() {
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert("p".to_string(), remote_provider(|_| {}));
+    let p = c.providers.get_mut("p").unwrap();
+    p.from_headers = ["x-a", "x-b"]
+      .iter()
+      .map(|n| with(|h: &mut JwtHeader| h.name = n.to_string()))
+      .collect();
+    p.jwt_cache_config = Some(JwtCacheConfig::default());
+    c.rules[0] = rule(
+      route_match(|_| {}),
+      Some(requires(RequiresType::AllowMissingOrFailed(
+        Empty::default(),
+      ))),
+    );
+  }));
+  let other = token(r#"{"iss":"iss","sub":"other"}"#);
+  let mut cb = request(&[("x-a", &good()), ("x-b", &other)]);
+  let (mut filter, _) = h.start(&mut cb);
+  assert_eq!(cb.callouts.len(), 1);
+  h.done(&mut filter, &mut cb, 1, jwks_answer());
+  assert_eq!(cb.callouts.len(), 1);
+  assert_eq!(cb.continued, 1);
+  assert_eq!(h.counted(), names(&["jwks_fetch_success", "allowed"]));
+  // But a failed fetch leaves the next token to fetch again, and nothing is cached.
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert("p".to_string(), remote_provider(|_| {}));
+    let p = c.providers.get_mut("p").unwrap();
+    p.from_headers = ["x-a", "x-b"]
+      .iter()
+      .map(|n| with(|h: &mut JwtHeader| h.name = n.to_string()))
+      .collect();
+    c.rules[0] = rule(
+      route_match(|_| {}),
+      Some(requires(RequiresType::AllowMissingOrFailed(
+        Empty::default(),
+      ))),
+    );
+  }));
+  let mut cb = request(&[("x-a", &good()), ("x-b", &other)]);
+  let (mut filter, _) = h.start(&mut cb);
+  h.done(&mut filter, &mut cb, 1, answer("404", ""));
+  assert_eq!((cb.callouts.len(), cb.continued), (2, 0));
+  h.done(&mut filter, &mut cb, 2, jwks_answer());
+  assert_eq!(cb.continued, 1);
+  // The token whose fetch failed is left, and the other removed.
+  let headers = cb.request_headers.as_ref().unwrap();
+  assert!(headers.contains(b"x-b") && !headers.contains(b"x-a"));
+  assert_eq!(
+    h.counted(),
+    names(&["jwks_fetch_failed", "jwks_fetch_success", "allowed"])
+  );
+}
+
+#[test]
+fn remote_jwks_configs_are_checked() {
+  let err = |f: &dyn Fn(&mut RemoteJwks)| {
+    let config = config(|c| {
+      c.providers.insert("p".to_string(), remote_provider(f));
+    });
+    let mut env = FakeConfigEnv::default();
+    scoped(&mut env, || new_factory(&CTX, &config).err())
+  };
+  assert_eq!(err(&|_| {}), None);
+  let message = |m: &str| Some(format!("Provider 'p' remote_jwks: {m}"));
+  assert_eq!(err(&|r| r.http_uri = None), message("http_uri is required"));
+  assert_eq!(
+    err(&|r| r.http_uri.as_mut().unwrap().uri.clear()),
+    message("http_uri: uri is required")
+  );
+  assert_eq!(
+    err(&|r| r.http_uri.as_mut().unwrap().http_upstream_type = None),
+    message("http_uri: cluster is required")
+  );
+  assert_eq!(
+    err(&|r| {
+      r.http_uri.as_mut().unwrap().http_upstream_type =
+        Some(HttpUpstreamType::Cluster(String::new()))
+    }),
+    message("http_uri: cluster is required")
+  );
+  assert_eq!(
+    err(&|r| r.http_uri.as_mut().unwrap().timeout = None),
+    message("http_uri: timeout is required")
+  );
+  let timeout = |seconds: i64, nanos: i32| {
+    err(&|r| {
+      r.http_uri.as_mut().unwrap().timeout = Some(with(|d: &mut Duration| {
+        d.seconds = seconds;
+        d.nanos = nanos;
+      }))
+    })
+  };
+  let bad_timeout = message("http_uri: timeout must be in [0s, 4294967296s)");
+  assert_eq!(timeout(0, 0), None);
+  assert_eq!(timeout(4_294_967_295, 0), None);
+  assert_eq!(timeout(4_294_967_296, 0), bad_timeout);
+  assert_eq!(timeout(-1, 0), bad_timeout);
+  assert_eq!(timeout(0, -1), bad_timeout);
+  let cache_duration = |seconds: i64, nanos: i32| {
+    err(&|r| {
+      r.cache_duration = Some(with(|d: &mut Duration| {
+        d.seconds = seconds;
+        d.nanos = nanos;
+      }))
+    })
+  };
+  let bad_duration = message("cache_duration must be in [1ms, 9000000000s)");
+  assert_eq!(cache_duration(0, 1_000_000), None);
+  assert_eq!(cache_duration(0, 999_999), bad_duration);
+  assert_eq!(cache_duration(-1, 0), bad_duration);
+  assert_eq!(cache_duration(8_999_999_999, 0), None);
+  assert_eq!(cache_duration(9_000_000_000, 0), bad_duration);
+  assert_eq!(
+    err(&|r| r.retry_policy = Some(RetryPolicy::default())),
+    message("retry_policy is not supported yet")
+  );
+}
+
+#[test]
+fn a_cache_duration_under_a_second_keeps_nothing() {
+  let mut h = Harness::new(config(|c| {
+    c.providers.insert(
+      "p".to_string(),
+      remote_provider(|r| r.cache_duration = Some(with(|d: &mut Duration| d.nanos = 999_000_000))),
+    );
+  }));
+  for _ in 0 .. 2 {
+    let mut cb = request(&[("authorization", &bearer(&good()))]);
+    let (mut filter, status) = h.start(&mut cb);
+    assert_eq!(status, HeadersStatus::StopIteration);
+    h.done(&mut filter, &mut cb, 1, jwks_answer());
+    assert_eq!(cb.continued, 1);
+  }
 }

@@ -2326,6 +2326,12 @@ const ROUTE_CONFIG: &str = r#"route_config:
         jwt_strip:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+    - match: {prefix: "/jwt-remote/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        jwt_remote:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
     - match: {prefix: "/ep/off/"}
       route: {cluster: backend}
       typed_per_filter_config:
@@ -3692,6 +3698,44 @@ http_filters:
     rules:
     - match: {{prefix: /}}
       requires: {{provider_name: p}}
+- name: jwt_remote
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+    stat_prefix: remote.
+    providers:
+      r:
+        issuer: https://remote.example.com
+        remote_jwks: {{http_uri: {{uri: "http://jwks.example.com/jwks", cluster: backend, timeout: 1s}}}}
+        payload_in_metadata: remote
+      r_unavailable:
+        issuer: https://remote.example.com
+        remote_jwks: {{http_uri: {{uri: "http://jwks.example.com/degraded", cluster: backend, timeout: 1s}}}}
+      r_invalid:
+        issuer: https://remote.example.com
+        remote_jwks: {{http_uri: {{uri: "http://jwks.example.com/jwks/invalid", cluster: backend, timeout: 1s}}}}
+      r_empty:
+        issuer: https://remote.example.com
+        remote_jwks: {{http_uri: {{uri: "http://jwks.example.com/jwks/empty", cluster: backend, timeout: 1s}}}}
+      r_no_cluster:
+        issuer: https://remote.example.com
+        remote_jwks: {{http_uri: {{uri: "http://jwks.example.com/jwks", cluster: missing, timeout: 1s}}}}
+      r_body:
+        issuer: https://remote.example.com
+        remote_jwks: {{http_uri: {{uri: "http://jwks.example.com/jwks", cluster: backend, timeout: 1s}}}}
+    rules:
+    - match: {{prefix: /jwt-remote/ok}}
+      requires: {{provider_name: r}}
+    - match: {{prefix: /jwt-remote/unavailable}}
+      requires: {{provider_name: r_unavailable}}
+    - match: {{prefix: /jwt-remote/invalid}}
+      requires: {{provider_name: r_invalid}}
+    - match: {{prefix: /jwt-remote/empty}}
+      requires: {{provider_name: r_empty}}
+    - match: {{prefix: /jwt-remote/no-cluster}}
+      requires: {{provider_name: r_no_cluster}}
+    - match: {{prefix: /jwt-remote/body}}
+      requires: {{provider_name: r_body}}
 - name: fault
   disabled: true
   typed_config:

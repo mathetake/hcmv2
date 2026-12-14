@@ -2735,6 +2735,14 @@ const JWT_OTHER: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
                          eyJpc3MiOiJvdGhlciIsInN1YiI6InN2YyJ9.\
                          vq_59NrAfdgiaAfvYj2eabtHc6nmfoKOJ3e5sunEXaY";
 
+/// JWTs of the issuer whose JWKS the compat backend serves.
+const JWT_REMOTE: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
+                          eyJpc3MiOiJodHRwczovL3JlbW90ZS5leGFtcGxlLmNvbSIsInN1YiI6InIifQ.\
+                          ntpX4YBF92gbAOFrDEY60ERrB5G0_-yoRdcPtswCWXk";
+const JWT_REMOTE_WRONG_KEY: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
+                                    eyJpc3MiOiJodHRwczovL3JlbW90ZS5leGFtcGxlLmNvbSIsInN1YiI6InIifQ.\
+                                    fXY02ILZeCNDhNpQFueU-CuZ4nMz0rBMIAoRNhb1Rw0";
+
 fn jwt_authn_cases() -> Vec<Case> {
   let send = |method: &str, path: &str, extra: &str| {
     Step::new(
@@ -2825,6 +2833,35 @@ fn jwt_authn_cases() -> Vec<Case> {
           "origin: http://o.example.com\r\naccess-control-request-method: GET\r\n",
         ),
         send("OPTIONS", "/jwt/a", "origin: http://o.example.com\r\n"),
+      ],
+    ),
+    (
+      "jwt_authn_remote_jwks",
+      vec![
+        get("/jwt-remote/ok", ""),
+        get("/jwt-remote/ok", &bearer(JWT_REMOTE)),
+        get("/jwt-remote/ok", &bearer(JWT_REMOTE)),
+        get("/jwt-remote/ok", &bearer(JWT_REMOTE_WRONG_KEY)),
+        // The body waits for the fetch.
+        Step::new(
+          format!(
+            "POST /jwt-remote/body HTTP/1.1\r\nHost: ep.example.com\r\ncontent-length: \
+             4\r\n{}\r\nbody",
+            bearer(JWT_REMOTE)
+          )
+          .as_bytes(),
+        ),
+      ],
+    ),
+    (
+      "jwt_authn_remote_jwks_failures",
+      vec![
+        get("/jwt-remote/unavailable", &bearer(JWT_REMOTE)),
+        get("/jwt-remote/unavailable", &bearer(JWT_REMOTE)),
+        get("/jwt-remote/invalid", &bearer(JWT_REMOTE)),
+        get("/jwt-remote/empty", &bearer(JWT_REMOTE)),
+        get("/jwt-remote/no-cluster", &bearer(JWT_REMOTE)),
+        get("/jwt-remote/unavailable", ""),
       ],
     ),
     (
@@ -4299,6 +4336,7 @@ fn run_unit(
       "ext_authz_grpc",
       "global_ratelimit",
       "ext_proc",
+      "jwt_authn_remote",
     ]
     .iter()
     .any(|p| kind.starts_with(p))
@@ -4306,7 +4344,7 @@ fn run_unit(
       for v in [&mut v1, &mut v2] {
         // A mirror request and the request it mirrors race to the backend. The HCM appends the
         // node's address to the `x-forwarded-for` of mirrors, callouts and streams (and gRPC
-        // authorization checks), where HCM v2
+        // authorization checks and JWKS fetches), where HCM v2
         // appends the listener's.
         if kind.starts_with("mirror") {
           v.upstream.sort();

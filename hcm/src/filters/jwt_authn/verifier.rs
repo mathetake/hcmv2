@@ -3,7 +3,7 @@
 
 use super::jwks::{self, Jwks};
 use super::jwt::{value_by_path, CheckAudience, Found, Jwt, Status, CLOCK_SKEW_SECONDS};
-use crate::filter::{FilterCallbacks, HeaderKind};
+use crate::filter::{FilterCallbacks, HeaderKind, HttpCallout};
 use crate::filters::header_mutation::QueryParams;
 use crate::headers::HeaderMap;
 use crate::metrics::Counter;
@@ -11,7 +11,7 @@ use crate::router::matcher::StringMatcher;
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{ListValue, Struct, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// `JwtAuthnFilterStats`.
 pub struct Stats {
@@ -20,6 +20,8 @@ pub struct Stats {
   pub denied: Counter,
   pub jwt_cache_hit: Counter,
   pub jwt_cache_miss: Counter,
+  pub jwks_fetch_success: Counter,
+  pub jwks_fetch_failed: Counter,
 }
 
 /// `JwtProvider`'s `max_lifetime` and `require_expiration`.
@@ -77,8 +79,12 @@ impl Cache {
     Some(jwt)
   }
 
+  fn fits(&self, token: &[u8]) -> bool {
+    token.len() <= self.max_token_size
+  }
+
   fn insert(&self, token: &[u8], jwt: Jwt) {
-    if token.len() > self.max_token_size {
+    if !self.fits(token) {
       return;
     }
     let Ok(mut s) = self.state.lock() else {
@@ -106,7 +112,7 @@ pub struct Provider {
   pub allowed_algorithms: HashSet<String>,
   pub subjects: Option<StringMatcher>,
   pub lifetime: Lifetime,
-  pub jwks: Option<Jwks>,
+  pub keys: Keys,
   pub forward: bool,
   pub forward_payload_header: Vec<u8>,
   pub pad_forward_payload_header: bool,
@@ -124,6 +130,77 @@ pub struct Provider {
   pub from_params: Vec<String>,
   pub from_cookies: Vec<String>,
 }
+
+/// Where a provider's JWKS come from.
+pub enum Keys {
+  Local(Option<Arc<Jwks>>),
+  Remote(Remote),
+}
+
+/// `RemoteJwks`, with the JWKS fetched last and when they expire, in milliseconds since the epoch.
+pub struct Remote {
+  pub cluster: String,
+  pub uri: String,
+  pub timeout_ms: u64,
+  pub cache_duration_ms: u64,
+  pub fetched: Mutex<Option<(Arc<Jwks>, u64)>>,
+}
+
+impl Remote {
+  /// The request of `JwksFetcherImpl::fetch`, to the scheme, host and path of
+  /// `extractSchemeHostPathFromUri`.
+  pub fn callout(&self) -> HttpCallout {
+    let (scheme, rest) = match self.uri.find("://") {
+      Some(i) => (&self.uri[.. i], &self.uri[i + 3 ..]),
+      None => ("", self.uri.as_str()),
+    };
+    let (host, path) = match rest.find('/') {
+      Some(i) => (&rest[.. i], &rest[i ..]),
+      None => (rest, "/"),
+    };
+    let mut headers = Vec::new();
+    if !scheme.is_empty() {
+      headers.push((b":scheme".to_vec(), scheme.as_bytes().to_vec()));
+    }
+    headers.extend([
+      (b":path".to_vec(), path.as_bytes().to_vec()),
+      (b"host".to_vec(), host.as_bytes().to_vec()),
+      (b":method".to_vec(), b"GET".to_vec()),
+      (b"user-agent".to_vec(), b"Go-browser".to_vec()),
+    ]);
+    HttpCallout {
+      cluster: self.cluster.clone(),
+      headers,
+      timeout_ms: self.timeout_ms,
+      ..HttpCallout::default()
+    }
+  }
+
+  /// `getJwksObj`, unless `isExpired`.
+  fn cached(&self, now_ms: u64) -> Option<Arc<Jwks>> {
+    let fetched = self.fetched.lock().ok()?;
+    let (jwks, expire) = fetched.as_ref()?;
+    (now_ms < *expire).then(|| jwks.clone())
+  }
+
+  /// `setRemoteJwks`.
+  pub fn store(&self, jwks: Arc<Jwks>, now_ms: u64) {
+    if let Ok(mut fetched) = self.fetched.lock() {
+      *fetched = Some((jwks, now_ms.saturating_add(self.cache_duration_ms)));
+    }
+  }
+}
+
+/// The JWKS fetch of an authenticator for one of its tokens.
+#[derive(Debug, Clone)]
+pub enum Fetch {
+  Pending { id: u64, provider: String },
+  Done(Arc<Jwks>),
+  Failed,
+}
+
+/// A request's fetches, by authenticator node and token number.
+pub type Fetches = HashMap<(usize, usize), Fetch>;
 
 /// `JwksCache`: the providers by name, and the first of each issuer.
 pub struct Providers {
@@ -353,15 +430,26 @@ impl Extractor {
   }
 }
 
-/// What a request's verification needs: `Verifier::Context`.
+/// What a request's verification needs: `Verifier::Context`. It runs on a copy of the request
+/// headers and keeps what it does to the request until the requirement is done, so that a run
+/// left waiting for a fetch can be run again once the fetch is done.
 pub struct Context<'a> {
-  pub cb: &'a mut dyn FilterCallbacks,
+  pub headers: Option<HeaderMap>,
   pub providers: &'a Providers,
   pub stats: &'a Stats,
   pub now_ms: u64,
+  pub fetches: &'a Fetches,
+  /// The fetches that authenticators wait for and that are not sent yet, in the order found: the
+  /// node, the token number and the provider.
+  pub needed: Vec<(usize, usize, String)>,
   states: HashMap<usize, State>,
   extracted: Struct,
   done: Option<Status>,
+  clear_route_cache: bool,
+  cache_hits: u64,
+  cache_misses: u64,
+  /// The JWTs to cache, by provider and token.
+  verified: Vec<(String, Vec<u8>, Jwt)>,
 }
 
 /// `CompletionState`.
@@ -384,24 +472,67 @@ impl Default for State {
 
 impl<'a> Context<'a> {
   pub fn new(
-    cb: &'a mut dyn FilterCallbacks,
+    headers: Option<HeaderMap>,
     providers: &'a Providers,
     stats: &'a Stats,
     now_ms: u64,
+    fetches: &'a Fetches,
   ) -> Self {
     Self {
-      cb,
+      headers,
       providers,
       stats,
       now_ms,
+      fetches,
+      needed: Vec::new(),
       states: HashMap::new(),
       extracted: Struct::default(),
       done: None,
+      clear_route_cache: false,
+      cache_hits: 0,
+      cache_misses: 0,
+      verified: Vec::new(),
+    }
+  }
+
+  /// Applies to the request what the run did, once the requirement is done.
+  pub fn commit(self, cb: &mut dyn FilterCallbacks) {
+    if let (Some(h), Some(headers)) = (cb.headers_mut(HeaderKind::RequestHeaders), self.headers) {
+      *h = headers;
+    }
+    if !self.extracted.fields.is_empty() {
+      if let Some(m) = cb.dynamic_metadata_mut() {
+        crate::metadata::merge(m, super::METADATA_NAMESPACE, self.extracted);
+      }
+    }
+    if self.clear_route_cache {
+      cb.clear_route_cache();
+    }
+    for _ in 0 .. self.cache_hits {
+      self.stats.jwt_cache_hit.inc();
+    }
+    for _ in 0 .. self.cache_misses {
+      self.stats.jwt_cache_miss.inc();
+    }
+    for (name, token, jwt) in self.verified {
+      if let Some(c) = &self.providers.by_name[&name].cache {
+        c.insert(&token, jwt);
+      }
     }
   }
 
   fn headers(&mut self) -> Option<&mut HeaderMap> {
-    self.cb.headers_mut(HeaderKind::RequestHeaders)
+    self.headers.as_mut()
+  }
+
+  /// `JwtCache::lookup` of the provider's cache, with the JWTs this run verified.
+  fn lookup(&mut self, name: &str, token: &[u8], now: u64) -> Option<Jwt> {
+    let cache = self.providers.by_name[name].cache.as_ref()?;
+    let mut verified = self.verified.iter();
+    if let Some((_, _, jwt)) = verified.find(|(n, t, _)| n == name && t == token) {
+      return Some(jwt.clone());
+    }
+    cache.lookup(token, now)
   }
 
   fn add_extracted(&mut self, name: &str, s: Struct) {
@@ -424,45 +555,51 @@ struct Auth {
 /// The authenticator of one token location, `AuthenticatorImpl`, run to completion.
 struct Authenticator<'s> {
   auth: &'s Auth,
+  node: usize,
   tokens: Vec<Token>,
+  started: usize,
   provider: Option<String>,
   clear_route_cache: bool,
 }
 
 impl<'s> Authenticator<'s> {
-  fn run(auth: &'s Auth, tokens: Vec<Token>, ctx: &mut Context) -> Status {
+  /// The requirement's status, or none while a fetch is pending.
+  fn run(auth: &'s Auth, node: usize, tokens: Vec<Token>, ctx: &mut Context) -> Option<Status> {
     let mut a = Self {
       auth,
+      node,
       tokens,
+      started: 0,
       provider: None,
       clear_route_cache: false,
     };
     if a.tokens.is_empty() {
-      return a.done(Status::JwtMissed, ctx).unwrap_or(Status::JwtMissed);
+      return Some(a.done(Status::JwtMissed, ctx).unwrap_or(Status::JwtMissed));
     }
     loop {
-      let status = a.start(ctx);
+      let status = a.start(ctx)?;
       if let Some(s) = a.done(status, ctx) {
-        return s;
+        return Some(s);
       }
     }
   }
 
-  /// `startVerify`, up to `doneWithStatus`.
-  fn start(&mut self, ctx: &mut Context) -> Status {
+  /// `startVerify`, up to `doneWithStatus`, or none while the token's fetch is pending.
+  fn start(&mut self, ctx: &mut Context) -> Option<Status> {
     let Some(token) = self.tokens.pop() else {
-      return Status::JwtMissed;
+      return Some(Status::JwtMissed);
     };
+    let number = self.started;
+    self.started += 1;
     let now_s = ctx.now_ms / 1000;
     let mut cached = None;
     if let Some(name) = &self.auth.provider {
       self.provider = Some(name.clone());
-      let p = &ctx.providers.by_name[name];
-      cached = p.cache.as_ref().and_then(|c| c.lookup(&token.token, now_s));
+      cached = ctx.lookup(name, &token.token, now_s);
       if cached.is_some() {
-        ctx.stats.jwt_cache_hit.inc();
+        ctx.cache_hits += 1;
       } else {
-        ctx.stats.jwt_cache_miss.inc();
+        ctx.cache_misses += 1;
       }
     }
     let cache_hit = cached.is_some();
@@ -470,17 +607,17 @@ impl<'s> Authenticator<'s> {
       Some(jwt) => jwt,
       None => match Jwt::parse(&token.token) {
         Ok(jwt) => jwt,
-        Err(s) => return s,
+        Err(s) => return Some(s),
       },
     };
     if !token.issuers.allows(&jwt.iss) {
-      return Status::JwtUnknownIssuer;
+      return Some(Status::JwtUnknownIssuer);
     }
     if self.auth.provider.is_none() {
       self.provider = ctx.providers.by_issuer(&jwt.iss).map(str::to_string);
     }
     let Some(name) = self.provider.clone() else {
-      return Status::JwtUnknownIssuer;
+      return Some(Status::JwtUnknownIssuer);
     };
     let p = &ctx.providers.by_name[&name];
     let skew = if p.clock_skew_seconds > 0 {
@@ -490,21 +627,21 @@ impl<'s> Authenticator<'s> {
     };
     let status = jwt.verify_time(now_s, skew);
     if status != Status::Ok {
-      return status;
+      return Some(status);
     }
     let audiences = self.auth.audiences.as_ref().unwrap_or(&p.audiences);
     if !audiences.allows(&jwt.audiences) {
-      return Status::JwtAudienceNotAllowed;
+      return Some(Status::JwtAudienceNotAllowed);
     }
     if !p.allowed_algorithms.is_empty() && !p.allowed_algorithms.contains(&jwt.alg) {
-      return Status::JwtAlgorithmNotAllowed;
+      return Some(Status::JwtAlgorithmNotAllowed);
     }
     if p
       .subjects
       .as_ref()
       .is_some_and(|m| !m.matches(jwt.sub.as_bytes()))
     {
-      return Status::JwtVerificationFail;
+      return Some(Status::JwtVerificationFail);
     }
     let lifetime_ok = match p.lifetime {
       Lifetime::Any => true,
@@ -515,26 +652,41 @@ impl<'s> Authenticator<'s> {
       },
     };
     if !lifetime_ok {
-      return Status::JwtVerificationFail;
+      return Some(Status::JwtVerificationFail);
     }
     if !cache_hit {
-      let Some(keys) = &p.jwks else {
-        return Status::JwksNoValidKeys;
+      let keys = match &p.keys {
+        Keys::Local(keys) => keys.clone(),
+        Keys::Remote(remote) => match ctx.fetches.get(&(self.node, number)) {
+          Some(Fetch::Pending { .. }) => return None,
+          Some(Fetch::Failed) => return Some(Status::JwksFetchFail),
+          Some(Fetch::Done(keys)) => Some(keys.clone()),
+          None => match remote.cached(ctx.now_ms) {
+            Some(keys) => Some(keys),
+            None => {
+              ctx.needed.push((self.node, number, name));
+              return None;
+            },
+          },
+        },
       };
-      let status = jwks::verify(&jwt, keys);
+      let Some(keys) = keys else {
+        return Some(Status::JwksNoValidKeys);
+      };
+      let status = jwks::verify(&jwt, &keys);
       if status != Status::Ok {
-        return status;
+        return Some(status);
       }
     }
     self.good(&name, &token, jwt, cache_hit, ctx);
-    Status::Ok
+    Some(Status::Ok)
   }
 
   /// `handleGoodJwt`.
   fn good(&mut self, name: &str, token: &Token, jwt: Jwt, cache_hit: bool, ctx: &mut Context) {
     let p = &ctx.providers.by_name[name];
     let mut header_added = false;
-    if let Some(h) = ctx.cb.headers_mut(HeaderKind::RequestHeaders) {
+    if let Some(h) = ctx.headers.as_mut() {
       if !p.forward_payload_header.is_empty() {
         let mut payload = jwt.payload_base64url.clone();
         if p.pad_forward_payload_header {
@@ -566,10 +718,13 @@ impl<'s> Authenticator<'s> {
       let payload = normalized(&jwt.payload, &p.space_delimited_claims);
       ctx.add_extracted(&p.payload_in_metadata, payload);
     }
-    if self.auth.provider.is_some() && !cache_hit {
-      if let Some(c) = &p.cache {
-        c.insert(&token.token, jwt);
-      }
+    if self.auth.provider.is_some()
+      && !cache_hit
+      && p.cache.as_ref().is_some_and(|c| c.fits(&token.token))
+    {
+      ctx
+        .verified
+        .push((name.to_string(), token.token.clone(), jwt));
     }
   }
 
@@ -592,7 +747,7 @@ impl<'s> Authenticator<'s> {
     }
     self.tokens.clear();
     if self.clear_route_cache {
-      ctx.cb.clear_route_cache();
+      ctx.clear_route_cache = true;
     }
     Some(
       if allow_failed || (allow_missing && status == Status::JwtMissed) {
@@ -819,10 +974,10 @@ impl Verifier {
     }
   }
 
-  /// `Verifier::verify` of the root, run to completion: its status, with the extracted data set.
-  pub fn verify(&self, ctx: &mut Context) -> Status {
+  /// `Verifier::verify` of the root: its status, or none while it waits for fetches.
+  pub fn verify(&self, ctx: &mut Context) -> Option<Status> {
     self.verify_node(0, ctx);
-    ctx.done.unwrap_or(Status::Ok)
+    ctx.done
   }
 
   fn state<'c>(ctx: &'c mut Context, node: usize) -> &'c mut State {
@@ -839,8 +994,9 @@ impl Verifier {
           },
           None => Vec::new(),
         };
-        let status = Authenticator::run(auth, tokens, ctx);
-        self.on_complete(node, status, ctx);
+        if let Some(status) = Authenticator::run(auth, node, tokens, ctx) {
+          self.on_complete(node, status, ctx);
+        }
       },
       Node::ExtractOnly(auth, extractor, header) => {
         let tokens = match ctx.headers() {
@@ -850,7 +1006,9 @@ impl Verifier {
           },
           None => Vec::new(),
         };
-        let status = Authenticator::run(auth, tokens, ctx);
+        let Some(status) = Authenticator::run(auth, node, tokens, ctx) else {
+          return;
+        };
         if status != Status::Ok
           && status != Status::JwtMissed
           && crate::runtime::feature(
@@ -880,12 +1038,6 @@ impl Verifier {
     if let Some(parent) = self.0[node].1 {
       Self::state(ctx, node).status = status;
       return self.on_complete(parent, status, ctx);
-    }
-    if !ctx.extracted.fields.is_empty() {
-      let extracted = std::mem::take(&mut ctx.extracted);
-      if let Some(m) = ctx.cb.dynamic_metadata_mut() {
-        crate::metadata::merge(m, super::METADATA_NAMESPACE, extracted);
-      }
     }
     ctx.done = Some(status);
   }
