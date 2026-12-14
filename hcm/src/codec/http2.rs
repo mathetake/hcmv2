@@ -9,6 +9,7 @@ use bytes::Bytes;
 use envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint;
 use h2::server::{Connection, Handshake, SendResponse};
 use h2::{FlowControl, Reason, RecvStream, SendStream};
+use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -290,13 +291,17 @@ impl Frame {
 struct FrameScanner {
   /// The bytes before the frames, such as the client's connection preface, still to come.
   skip: usize,
-  header: Vec<u8>,
+  header: [u8; 9],
+  header_len: usize,
   /// The payload bytes of the frame being read that are still to come.
   left: usize,
   /// The type, flags and stream of the frame being read, and the error code of a `RST_STREAM`
   /// frame as far as it has come.
-  current: Option<(u8, u8, u32, Option<Vec<u8>>)>,
+  current: Option<(u8, u8, u32, Option<RstCode>)>,
 }
+
+/// The error code of a `RST_STREAM` frame as far as it has come, and how many of its bytes.
+type RstCode = ([u8; 4], usize);
 
 impl FrameScanner {
   fn after(skip: usize) -> Self {
@@ -307,17 +312,17 @@ impl FrameScanner {
   }
 
   /// The frames that `bytes` completes.
-  fn frames(&mut self, mut bytes: &[u8]) -> Vec<Frame> {
+  fn frames(&mut self, mut bytes: &[u8]) -> SmallVec<[Frame; 4]> {
     let skipped = self.skip.min(bytes.len());
     self.skip -= skipped;
     bytes = &bytes[skipped ..];
-    let mut frames = Vec::new();
+    let mut frames = SmallVec::new();
     loop {
       if self.left == 0 {
         if let Some((kind, flags, stream, code)) = self.current.take() {
           let code = code
-            .and_then(|c| <[u8; 4]>::try_from(&c[..]).ok())
-            .map(u32::from_be_bytes);
+            .filter(|(_, n)| *n == 4)
+            .map(|(c, _)| u32::from_be_bytes(c));
           frames.push(Frame {
             kind,
             flags,
@@ -328,25 +333,33 @@ impl FrameScanner {
         if bytes.is_empty() {
           break;
         }
-        let n = (9 - self.header.len()).min(bytes.len());
-        self.header.extend_from_slice(&bytes[.. n]);
+        let n = (9 - self.header_len).min(bytes.len());
+        self.header[self.header_len .. self.header_len + n].copy_from_slice(&bytes[.. n]);
+        self.header_len += n;
         bytes = &bytes[n ..];
-        if self.header.len() < 9 {
+        if self.header_len < 9 {
           break;
         }
-        let h = std::mem::take(&mut self.header);
+        self.header_len = 0;
+        let h = self.header;
         self.left = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
         let stream = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
-        self.current = Some((h[3], h[4], stream, (h[3] == RST_STREAM).then(Vec::new)));
+        self.current = Some((
+          h[3],
+          h[4],
+          stream,
+          (h[3] == RST_STREAM).then_some(([0; 4], 0)),
+        ));
         continue;
       }
       if bytes.is_empty() {
         break;
       }
       let n = self.left.min(bytes.len());
-      if let Some((_, _, _, Some(code))) = self.current.as_mut() {
-        let wanted = 4usize.saturating_sub(code.len()).min(n);
-        code.extend_from_slice(&bytes[.. wanted]);
+      if let Some((_, _, _, Some((code, have)))) = self.current.as_mut() {
+        let wanted = 4usize.saturating_sub(*have).min(n);
+        code[*have .. *have + wanted].copy_from_slice(&bytes[.. wanted]);
+        *have += wanted;
       }
       self.left -= n;
       bytes = &bytes[n ..];
@@ -871,7 +884,14 @@ impl Http2Server {
     let upgrade = protocol
       .map(|p| p.as_str())
       .filter(|p| parts.method == http::Method::CONNECT && *p != "bytestream");
-    let mut headers = HeaderMap::new();
+    let bytes = parts.uri.path().len()
+      + parts
+        .headers
+        .iter()
+        .map(|(n, v)| n.as_str().len() + v.len())
+        .sum::<usize>()
+      + 64;
+    let mut headers = HeaderMap::with_capacity(parts.headers.len() + 5, bytes);
     headers.add(
       b":method",
       match upgrade {
@@ -1531,9 +1551,7 @@ fn request(h: &HeaderMap) -> Option<http::Request<()>> {
   let mut request = http::Request::new(());
   *request.method_mut() = method;
   *request.uri_mut() = uri.path_and_query(path).build().ok()?;
-  let mut without_host = h.clone();
-  without_host.remove(b"host");
-  *request.headers_mut() = header_map(&without_host);
+  *request.headers_mut() = header_map_with(h, true);
   Some(request)
 }
 
@@ -1555,14 +1573,46 @@ fn send_request_trailers(body: &mut SendStream<Bytes>, trailers: &HeaderMap) {
 }
 
 fn header_map(h: &HeaderMap) -> http::HeaderMap {
-  let mut out = http::HeaderMap::with_capacity(h.len());
+  header_map_with(h, false)
+}
+
+/// The `h2` headers of `h`, without its pseudo headers or the connection ones, and without `host`
+/// if `without_host`, which `:authority` replaces.
+fn header_map_with(h: &HeaderMap, without_host: bool) -> http::HeaderMap {
+  let skipped = |k: &[u8], v: &[u8]| {
+    (without_host && k.eq_ignore_ascii_case(b"host"))
+      || k.starts_with(b":")
+      || CONNECTION_HEADERS.contains(&k)
+      || (k == b"te" && v != b"trailers")
+  };
+  // The values share one allocation, which each value's `Bytes` slices.
+  let total: usize = h
+    .iter()
+    .filter(|(k, v)| !skipped(k, v))
+    .map(|(_, v)| v.len())
+    .sum();
+  let mut values = Vec::with_capacity(total);
+  let mut spans = SmallVec::<[(usize, usize); 16]>::new();
   for (k, v) in h.iter() {
-    if k.starts_with(b":") || CONNECTION_HEADERS.contains(&k) || (k == b"te" && v != b"trailers") {
+    if skipped(k, v) {
       continue;
     }
+    spans.push((values.len(), v.len()));
+    values.extend_from_slice(v);
+  }
+  let values = Bytes::from(values);
+  let mut out = http::HeaderMap::with_capacity(spans.len());
+  let mut spans = spans.into_iter();
+  for (k, v) in h.iter() {
+    if skipped(k, v) {
+      continue;
+    }
+    let Some((at, len)) = spans.next() else {
+      break;
+    };
     if let (Ok(k), Ok(v)) = (
       http::HeaderName::from_bytes(k),
-      http::HeaderValue::from_bytes(v),
+      http::HeaderValue::from_maybe_shared(values.slice(at .. at + len)),
     ) {
       out.append(k, v);
     }
@@ -2487,7 +2537,7 @@ mod tests {
       let mut scanner = FrameScanner::default();
       let mut frames = scanner.frames(&bytes[.. at]);
       frames.extend(scanner.frames(&bytes[at ..]));
-      assert_eq!(seen(frames), expected, "split at {at}");
+      assert_eq!(seen(frames.to_vec()), expected, "split at {at}");
     }
     let mut scanner = FrameScanner::default();
     let frames: Vec<Frame> = bytes.iter().flat_map(|b| scanner.frames(&[*b])).collect();
@@ -2518,7 +2568,7 @@ mod tests {
       let mut scanner = FrameScanner::after(CLIENT_PREFACE_LEN);
       let mut frames = scanner.frames(&bytes[.. at]);
       frames.extend(scanner.frames(&bytes[at ..]));
-      assert_eq!(frames, expected, "split at {at}");
+      assert_eq!(frames.as_slice(), expected, "split at {at}");
     }
   }
 

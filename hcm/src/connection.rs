@@ -660,6 +660,24 @@ impl ActiveStream {
   }
 }
 
+/// The clock, the monotonic clock and the random numbers that a connection's streams read.
+pub fn numbers_of(shared: &Arc<Shared>) -> [crate::stream::Numbers; 3] {
+  [
+    Arc::new({
+      let shared = shared.clone();
+      move || shared.env.now_millis()
+    }),
+    Arc::new({
+      let shared = shared.clone();
+      move || shared.env.monotonic_nanos()
+    }),
+    Arc::new({
+      let shared = shared.clone();
+      move || shared.env.random()
+    }),
+  ]
+}
+
 impl Connection {
   pub fn new(shared: Arc<Shared>) -> Self {
     let mut codec = Http1Server::new(
@@ -668,13 +686,23 @@ impl Connection {
     );
     codec.set_underscore_action(shared.settings.headers_with_underscores);
     codec.set_settings(shared.settings.http1.clone());
-    Self::with_codec(shared, DownstreamCodec::Http1(codec))
+    let numbers = numbers_of(&shared);
+    Self::with_codec(shared, DownstreamCodec::Http1(codec), numbers)
   }
 
   /// One stream of a multiplexed connection, which opened at `began` (monotonic nanoseconds). Its
   /// upstream ids and timer tokens start after `id_base`.
-  pub fn multiplexed(shared: Arc<Shared>, id_base: u64, began: Option<u64>) -> Self {
-    let mut c = Self::with_codec(shared, DownstreamCodec::Stream(StreamCodec::default()));
+  pub fn multiplexed(
+    shared: Arc<Shared>,
+    numbers: [crate::stream::Numbers; 3],
+    id_base: u64,
+    began: Option<u64>,
+  ) -> Self {
+    let mut c = Self::with_codec(
+      shared,
+      DownstreamCodec::Stream(StreamCodec::default()),
+      numbers,
+    );
     c.next_upstream_id = id_base;
     c.next_timer_token = id_base;
     c.began = began;
@@ -682,21 +710,11 @@ impl Connection {
     c
   }
 
-  fn with_codec(shared: Arc<Shared>, codec: DownstreamCodec) -> Self {
-    let numbers: [crate::stream::Numbers; 3] = [
-      Arc::new({
-        let shared = shared.clone();
-        move || shared.env.now_millis()
-      }),
-      Arc::new({
-        let shared = shared.clone();
-        move || shared.env.monotonic_nanos()
-      }),
-      Arc::new({
-        let shared = shared.clone();
-        move || shared.env.random()
-      }),
-    ];
+  fn with_codec(
+    shared: Arc<Shared>,
+    codec: DownstreamCodec,
+    numbers: [crate::stream::Numbers; 3],
+  ) -> Self {
     Self {
       numbers,
       shared,

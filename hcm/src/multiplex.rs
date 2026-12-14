@@ -73,6 +73,7 @@ pub struct Http2Connection {
   /// The sessions of the streams' HTTP/2 upstream connections that go back to the pool.
   parked: Vec<(UpstreamId, Http2Session)>,
   /// The shared upstream connections by their id, and the one each stream's id is on.
+  numbers: [crate::stream::Numbers; 3],
   hubs: HashMap<UpstreamId, Hub>,
   user_hub: HashMap<UpstreamId, UpstreamId>,
   /// What the HTTP/2 tries that await a connection asked for, and its host once it is known.
@@ -111,6 +112,7 @@ impl Http2Connection {
     let stats = &shared.settings.stats;
     stats.inc(Stat::DownstreamCxHttp2Total);
     stats.inc(Stat::DownstreamCxHttp2Active);
+    let numbers = crate::connection::numbers_of(&shared);
     let mut c = Self {
       codec: Http2Server::new(&shared.settings.http2),
       shared,
@@ -119,6 +121,7 @@ impl Http2Connection {
       awaiting: 0,
       active: 0,
       parked: Vec::new(),
+      numbers,
       hubs: HashMap::new(),
       user_hub: HashMap::new(),
       asked: HashMap::new(),
@@ -572,8 +575,12 @@ impl Http2Connection {
   fn start_stream(&mut self, id: StreamId, headers: crate::headers::HeaderMap, end_stream: bool) {
     let index = self.next_index;
     self.next_index += 1;
-    let mut connection =
-      Connection::multiplexed(self.shared.clone(), index << INDEX_SHIFT, self.began);
+    let mut connection = Connection::multiplexed(
+      self.shared.clone(),
+      self.numbers.clone(),
+      index << INDEX_SHIFT,
+      self.began,
+    );
     connection.set_downstream(self.downstream.clone());
     connection.set_buffer_limit(self.buffer_limit);
     connection.set_downstream_above(self.downstream_above);
