@@ -420,15 +420,22 @@ pub fn mutate_request_headers(
   }
   if !h.contains(b":scheme") {
     let proto = h.get(b"x-forwarded-proto").unwrap_or_default();
+    let mut copy = [0; 5];
     let scheme = if proto.eq_ignore_ascii_case(b"http") || proto.eq_ignore_ascii_case(b"https") {
-      proto.to_vec()
+      copy[.. proto.len()].copy_from_slice(proto);
+      &copy[.. proto.len()]
     } else {
-      connection_scheme.to_vec()
+      connection_scheme
     };
+    h.set_in_place(b":scheme", scheme);
+  }
+  if h
+    .get(b":scheme")
+    .is_some_and(|s| s.iter().any(u8::is_ascii_uppercase))
+  {
+    let scheme = h.get(b":scheme").unwrap_or_default().to_ascii_lowercase();
     h.set_in_place(b":scheme", &scheme);
   }
-  let scheme = h.get(b":scheme").unwrap_or_default().to_ascii_lowercase();
-  h.set_in_place(b":scheme", &scheme);
 
   let internal = allow_trusted_address_checks
     && remote.is_some_and(|ip| {
@@ -472,7 +479,7 @@ pub fn mutate_request_headers(
   }
   if edge {
     if let Some(ip) = remote {
-      h.set_in_place(b"x-envoy-external-address", ip.to_string().as_bytes());
+      with_display(&ip, |v| h.set_in_place(b"x-envoy-external-address", v));
     }
   }
   // `UUIDRequestIDExtension::set`: an external request ID that is kept carries no trace reason.
@@ -791,12 +798,24 @@ fn append_xff(h: &mut HeaderMap, conn: &DownstreamConnection) {
   } else {
     peer.ip()
   };
-  h.append_value(b"x-forwarded-for", ip.to_string().as_bytes(), b",");
+  with_display(&ip, |v| h.append_value(b"x-forwarded-for", v, b","));
+}
+
+/// Calls `f` with what `value` displays as, which is kept off the heap if it is short.
+fn with_display<R>(value: &impl std::fmt::Display, f: impl FnOnce(&[u8]) -> R) -> R {
+  use std::io::Write;
+  let mut buf = [0_u8; 64];
+  let mut cursor = &mut buf[..];
+  if write!(cursor, "{value}").is_ok() {
+    let left = cursor.len();
+    return f(&buf[.. 64 - left]);
+  }
+  f(value.to_string().as_bytes())
 }
 
 fn set_forwarded_port(h: &mut HeaderMap, conn: &DownstreamConnection) {
   if let Some(local) = conn.local {
-    h.set_in_place(b"x-forwarded-port", local.port().to_string().as_bytes());
+    h.set_in_place_num(b"x-forwarded-port", local.port());
   }
 }
 

@@ -65,26 +65,26 @@ impl Default for Http1Settings {
 fn handle_path(
   headers: &mut HeaderMap,
   method: &[u8],
-  url: Vec<u8>,
+  url: &[u8],
   allow_absolute_url: bool,
 ) -> Result<(), CodecError> {
   if method == b"CONNECT" {
-    if !request_line::connect_target_is_valid(&url) {
+    if !request_line::connect_target_is_valid(url) {
       return Err(CodecError::BadRequest("http1.invalid_url"));
     }
     if headers.contains(b":authority") {
-      headers.set_in_place(b":authority", &url);
+      headers.set_in_place(b":authority", url);
     } else {
-      headers.add(b":authority", &url);
+      headers.add(b":authority", url);
     }
     return Ok(());
   }
   if url[0] == b'/' || (method == b"OPTIONS" && url[0] == b'*') || !allow_absolute_url {
-    headers.add(b":path", &url);
+    headers.add(b":path", url);
     return Ok(());
   }
   let absolute =
-    request_line::parse_absolute_url(&url).ok_or(CodecError::BadRequest("http1.invalid_url"))?;
+    request_line::parse_absolute_url(url).ok_or(CodecError::BadRequest("http1.invalid_url"))?;
   let scheme = absolute.scheme.to_ascii_lowercase();
   if scheme != b"http" && scheme != b"https" {
     return Err(CodecError::BadRequest("http1.invalid_scheme"));
@@ -441,11 +441,11 @@ impl Http1Server {
     if consumed > self.max_header_bytes {
       return Err(CodecError::HeadersTooLarge("http1.headers_too_large"));
     }
-    let method = req.method.unwrap_or_default().as_bytes().to_vec();
-    let path = req.path.unwrap_or_default().as_bytes().to_vec();
+    let method = req.method.unwrap_or_default().as_bytes();
+    let path = req.path.unwrap_or_default().as_bytes();
     let is_connect = method == b"CONNECT";
-    if !(self.settings.allow_custom_methods || request_line::method_is_valid(&method))
-      || !request_line::url_is_valid(&path, is_connect)
+    if !(self.settings.allow_custom_methods || request_line::method_is_valid(method))
+      || !request_line::url_is_valid(path, is_connect)
     {
       return Err(CodecError::BadRequest("http1.codec_error"));
     }
@@ -500,13 +500,8 @@ impl Http1Server {
     if !upgrade && headers.contains(b"connection") && !sanitize_connection_header(&mut headers) {
       return Err(CodecError::BadRequest("http1.connection_header_rejected"));
     }
-    handle_path(
-      &mut headers,
-      &method,
-      path,
-      self.settings.allow_absolute_url,
-    )?;
-    headers.add(b":method", &method);
+    handle_path(&mut headers, method, path, self.settings.allow_absolute_url)?;
+    headers.add(b":method", method);
     if req.version != Some(1) && !(http10 && self.settings.accept_http_10) {
       return Err(CodecError::UpgradeRequired("low_version"));
     }
@@ -523,12 +518,13 @@ impl Http1Server {
       return Err(CodecError::BadRequest("http.invalid_authority"));
     }
 
+    let is_head = method == b"HEAD";
     self.buf.drain(.. consumed);
     let id = self.next_id;
     self.next_id += 1;
     self.active = Some(ActiveRequest {
       id,
-      is_head: method == b"HEAD",
+      is_head,
       keep_alive: keep_alive && !upgrade,
       http10,
       upgrade,
