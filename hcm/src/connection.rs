@@ -19111,11 +19111,19 @@ content-length: 10
       let (mut c, ..) = connection_with_chain(behaviors, route_to("backend"), test_settings());
       c.start();
       let mut id = 0;
+      let chunk: usize = std::env::var("PERF_CHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(usize::MAX);
       let mut round = |c: &mut Connection| {
         id += 1;
-        let a = c.on_downstream_data(request, false);
+        let mut pieces = request.chunks(chunk);
+        let a = c.on_downstream_data(pieces.next().unwrap(), false);
         assert!(!a.is_empty());
         c.on_upstream_ready(id);
+        for piece in pieces {
+          c.on_downstream_data(piece, false);
+        }
         let a = c.on_upstream_data(id, response, false);
         assert!(!a.is_empty());
       };
@@ -19300,6 +19308,7 @@ content-length: 10
       let requests: Vec<Vec<u8>> = (0 .. warmup + n)
         .map(|i| h2_request(2 * i + 1, extra, body, response.len()))
         .collect();
+      let pending = std::env::var_os("PERF_PENDING").is_some();
       let mut open = std::collections::VecDeque::new();
       let mut round = |c: &mut ConnectionManager, i: u32| {
         let mut actions = c.on_downstream_data(&requests[i as usize], false);
@@ -19308,8 +19317,10 @@ content-length: 10
         while i < actions.len() {
           if let Action::UpstreamConnect { id: u, .. } = &actions[i] {
             id = Some(*u);
-            let more = c.on_upstream_pending(*u);
-            actions.extend(more);
+            if pending {
+              let more = c.on_upstream_pending(*u);
+              actions.extend(more);
+            }
           }
           i += 1;
         }
@@ -19447,6 +19458,12 @@ content-length: 10
         vec![Behavior::Pass],
         &post(65536),
         &body_response(65536),
+      );
+      measure(
+        "post_1m",
+        vec![Behavior::Pass],
+        &post(1 << 20),
+        &body_response(1 << 20),
       );
     }
   }

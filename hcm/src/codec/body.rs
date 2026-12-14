@@ -304,6 +304,7 @@ pub fn encode_data(framing: Framing, data: &[u8], end_stream: bool, out: &mut Ve
   match framing {
     Framing::Chunked => {
       if !data.is_empty() {
+        out.reserve(data.len() + 24);
         out.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
         out.extend_from_slice(data);
         out.extend_from_slice(b"\r\n");

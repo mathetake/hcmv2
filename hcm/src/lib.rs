@@ -1492,19 +1492,37 @@ pub(crate) mod alloc_count {
     MIN_TRACED.load(Ordering::Relaxed)
   }
 
+  fn frames_wanted() -> usize {
+    std::env::var("PERF_FRAMES")
+      .ok()
+      .and_then(|v| v.parse().ok())
+      .unwrap_or(3)
+  }
+
   fn record(size: usize) {
     if !TRACING.load(Ordering::Relaxed) || size < min_traced() || BUSY.replace(true) {
       return;
     }
     let trace = std::backtrace::Backtrace::force_capture().to_string();
-    let frames: Vec<&str> = trace
-      .lines()
-      .filter(|l| {
-        l.trim_start().starts_with(|c: char| c.is_ascii_digit()) && l.contains("hcm_v2::")
+    let lines: Vec<&str> = trace.lines().collect();
+    let frames: Vec<String> = lines
+      .iter()
+      .enumerate()
+      .filter(|(_, l)| {
+        l.trim_start().starts_with(|c: char| c.is_ascii_digit()) && l.contains("hcm_v2")
       })
-      .filter(|l| !l.contains("alloc_count") && !l.contains("::tests::") && !l.contains("alloc::"))
-      .take(3)
-      .map(|l| l.split_once(": ").map_or(l, |x| x.1).trim())
+      .filter(|(_, l)| {
+        !l.contains("alloc_count") && !l.contains("::tests::") && !l.contains("alloc::")
+      })
+      .take(frames_wanted())
+      .map(|(i, l)| {
+        let name = l.split_once(": ").map_or(*l, |x| x.1).trim();
+        let at = lines
+          .get(i + 1)
+          .map_or("", |a| a.trim().trim_start_matches("at "));
+        let at = at.rsplit('/').next().unwrap_or(at);
+        format!("{name} @{at}")
+      })
       .collect();
     let key = if frames.is_empty() {
       trace
