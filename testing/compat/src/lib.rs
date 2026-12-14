@@ -1868,6 +1868,31 @@ const ROUTE_CONFIG: &str = r#"route_config:
           config: {}
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: grpc_web
+    domains: ["grpc-web.example.com"]
+    typed_per_filter_config:
+      grpc_web:
+        "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+        config: {}
+    routes:
+    - match: {prefix: "/h2/"}
+      route: {cluster: h2, prefix_rewrite: "/"}
+    - match: {prefix: "/direct"}
+      direct_response: {status: 418, body: {inline_string: "teapot ~%"}}
+    - match: {prefix: "/fault/grpc"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        fault:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+          abort: {grpc_status: 14, percentage: {numerator: 100}}
+    - match: {prefix: "/fault"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        fault:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+          abort: {http_status: 503, percentage: {numerator: 100}, response_body: "injected ~"}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: fault
     domains: ["fault.example.com"]
     routes:
@@ -3736,6 +3761,10 @@ http_filters:
       requires: {{provider_name: r_no_cluster}}
     - match: {{prefix: /jwt-remote/body}}
       requires: {{provider_name: r_body}}
+- name: grpc_web
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb
 - name: fault
   disabled: true
   typed_config:

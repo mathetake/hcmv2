@@ -1245,7 +1245,7 @@ pub(crate) fn http_to_grpc_status(status: u32) -> u32 {
 }
 
 /// `Http::Utility::PercentEncoding::encode`, which escapes what a `grpc-message` cannot carry.
-fn percent_encode(value: &[u8]) -> Vec<u8> {
+pub(crate) fn percent_encode(value: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(value.len());
   for &b in value {
     if !(b' ' .. b'~').contains(&b) || b == b'%' {

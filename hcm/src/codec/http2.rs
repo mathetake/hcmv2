@@ -617,7 +617,11 @@ impl Http2Server {
     self.drive();
   }
 
+  /// Empty trailers end the body instead, as Envoy's codec does.
   pub fn encode_trailers(&mut self, stream: StreamId, trailers: &HeaderMap) {
+    if trailers.is_empty() {
+      return self.encode_data(stream, &[], true);
+    }
     let Some(send) = self.streams.get_mut(&stream).and_then(|s| s.send.as_mut()) else {
       return;
     };
@@ -1107,7 +1111,7 @@ impl Http2Client {
       return;
     }
     if let Some(body) = self.body.as_mut() {
-      let _ = body.send_trailers(header_map(trailers));
+      send_request_trailers(body, trailers);
     }
     self.flush(out);
   }
@@ -1199,7 +1203,7 @@ impl Http2Client {
         },
         Held::Trailers(t) => {
           if let Some(body) = self.body.as_mut() {
-            let _ = body.send_trailers(header_map(&t));
+            send_request_trailers(body, &t);
           }
         },
       }
@@ -1420,6 +1424,15 @@ fn headers_of(h: &http::HeaderMap) -> HeaderMap {
     out.add(name.as_str().as_bytes(), value.as_bytes());
   }
   out
+}
+
+/// Empty trailers end the body instead, as Envoy's codec does.
+fn send_request_trailers(body: &mut SendStream<Bytes>, trailers: &HeaderMap) {
+  let _ = if trailers.is_empty() {
+    body.send_data(Bytes::new(), true)
+  } else {
+    body.send_trailers(header_map(trailers))
+  };
 }
 
 fn header_map(h: &HeaderMap) -> http::HeaderMap {
@@ -1823,6 +1836,30 @@ mod tests {
       panic!("no trailers");
     };
     assert_eq!(t["grpc-status"], "0");
+  }
+
+  #[test]
+  fn empty_trailers_go_out_as_the_end_of_the_body() {
+    let mut p = Peer::new();
+    let (mut response, _) = p.request(get("http://h/"), true);
+    p.events();
+    p.server
+      .encode_headers(1, &headers(&[(":status", "200")]), false);
+    p.server.encode_data(1, b"x", false);
+    p.server.encode_trailers(1, &HeaderMap::new());
+    p.shuttle();
+    let Poll::Ready(Ok(r)) = poll(&mut response) else {
+      panic!("no response");
+    };
+    let mut recv = r.into_body();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut data = Vec::new();
+    while let Poll::Ready(Some(Ok(d))) = recv.poll_data(&mut cx) {
+      data.extend_from_slice(&d);
+    }
+    assert_eq!(data, b"x");
+    assert!(matches!(recv.poll_trailers(&mut cx), Poll::Ready(Ok(None))));
+    assert!(!p.server.has_stream(1));
   }
 
   #[test]
@@ -2703,6 +2740,53 @@ mod client_tests {
           trailers: headers(&[("x-t", "2")]),
         },
       ]
+    );
+  }
+
+  #[test]
+  fn empty_request_trailers_go_out_as_the_end_of_the_body() {
+    let mut u = Upstream::new();
+    let mut out = Vec::new();
+    u.client.encode_request_headers(&get(), false, &mut out);
+    u.start();
+    u.server_events();
+    u.client.encode_request_data(b"x", false, &mut out);
+    u.client
+      .encode_request_trailers(&HeaderMap::new(), &mut out);
+    u.server.dispatch(&out, false);
+    assert_eq!(
+      u.server_events(),
+      [
+        Http2Event::Data {
+          stream: S1,
+          data: b"x".to_vec(),
+          end_stream: false,
+        },
+        Http2Event::Data {
+          stream: S1,
+          data: Vec::new(),
+          end_stream: true,
+        },
+      ]
+    );
+  }
+
+  #[test]
+  fn empty_request_trailers_held_for_the_connection_end_the_body() {
+    let mut u = Upstream::new();
+    let mut out = Vec::new();
+    u.client.encode_request_headers(&get(), false, &mut out);
+    u.client
+      .encode_request_trailers(&HeaderMap::new(), &mut out);
+    u.start();
+    let events = u.server_events();
+    assert_eq!(
+      events[1 ..],
+      [Http2Event::Data {
+        stream: S1,
+        data: Vec::new(),
+        end_stream: true,
+      }]
     );
   }
 

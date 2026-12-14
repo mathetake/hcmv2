@@ -2875,6 +2875,134 @@ fn jwt_authn_cases() -> Vec<Case> {
   ]
 }
 
+fn grpc_web_cases() -> Vec<Case> {
+  use base64::Engine as _;
+  let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
+  let frame = |flags: u8, data: &[u8]| {
+    let mut f = vec![flags];
+    f.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    f.extend_from_slice(data);
+    f
+  };
+  let web = |path: &str, content_type: &str, accept: &str, body: Vec<u8>| H2Request {
+    method: "POST".to_string(),
+    authority: "grpc-web.example.com".to_string(),
+    body,
+    ..H2Request::get(path)
+      .header("content-type", content_type)
+      .header("accept", accept)
+  };
+  let h1 = |path: &str, headers: &str, body: &[u8]| {
+    let mut s = format!(
+      "POST {path} HTTP/1.1\r\nHost: grpc-web.example.com\r\n{headers}content-length: {}\r\n\r\n",
+      body.len()
+    )
+    .into_bytes();
+    s.extend_from_slice(body);
+    Step::new(&s)
+  };
+  let text = "content-type: application/grpc-web-text\r\n";
+  let binary = "content-type: application/grpc-web\r\n";
+  let hello = frame(0, b"hello");
+  let mut two = frame(0, b"ok");
+  two.extend(frame(1, b""));
+  let mut bad_flags = frame(0, b"ok");
+  bad_flags.extend(frame(2, b"x"));
+  let encoded = b64(&hello);
+  vec![
+    (
+      "grpc_web_h2",
+      [
+        web("/h2/grpc", "application/grpc-web", "", hello.clone()),
+        web(
+          "/h2/grpc",
+          "application/grpc-web+proto",
+          "application/grpc-web-text",
+          two.clone(),
+        ),
+        web(
+          "/h2/grpc",
+          "application/grpc-web-text",
+          "application/grpc-web-text+proto",
+          encoded.clone().into_bytes(),
+        ),
+        web(
+          "/h2/grpc",
+          "application/grpc-web",
+          "application/grpc-web-text",
+          bad_flags,
+        ),
+        web(
+          "/h2/grpc-trailers-only",
+          "application/grpc-web",
+          "",
+          Vec::new(),
+        ),
+        web("/h2/big", "application/grpc-web", "", Vec::new()),
+        web(
+          "/h2/grpc",
+          "application/grpc-web; charset=utf-8",
+          "",
+          hello.clone(),
+        ),
+      ]
+      .into_iter()
+      .map(|r| Step::h2(vec![r]))
+      .collect(),
+    ),
+    (
+      "grpc_web_h1",
+      vec![
+        h1(
+          "/h2/grpc",
+          &format!("{text}accept: application/grpc-web-text\r\n"),
+          b64(&two).as_bytes(),
+        ),
+        h1("/h2/grpc", binary, &hello),
+        // The base64 text is cut short of a quantum.
+        Step::new(
+          format!(
+            "POST /h2/grpc HTTP/1.1\r\nHost: grpc-web.example.com\r\n{text}transfer-encoding: \
+             chunked\r\n\r\n3\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            &encoded[.. 3],
+            encoded.len() - 3,
+            &encoded[3 ..]
+          )
+          .as_bytes(),
+        ),
+      ],
+    ),
+    (
+      "grpc_web_other_responses",
+      vec![
+        h1("/echo", text, b64(b"hi %\n~").as_bytes()),
+        h1("/degraded", binary, b""),
+        h1(
+          "/two-chunks",
+          &format!("{binary}accept: application/grpc-web-text\r\n"),
+          b"",
+        ),
+        h1("/no-content", binary, b""),
+        h1("/direct", binary, b""),
+        h1("/fault", binary, b""),
+        h1("/fault/grpc", binary, b""),
+        h1("/echo", "content-type: text/plain\r\n", b"plain"),
+        h1("/echo", text, b"QUJ"),
+      ],
+    ),
+    (
+      "grpc_web_bad_base64",
+      [&b"QUJ"[..], b"QR==", b"QQ==QUJD", b"QUJD QUJ", b""]
+        .into_iter()
+        .map(|body| {
+          let r = web("/echo", "application/grpc-web-text", "", body.to_vec());
+          Step::h2(vec![r])
+        })
+        .collect(),
+    ),
+  ]
+}
+
 fn global_ratelimit_runtime_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let get = |path: &str| req(path, "Host: rls.example.com\r\n");
   vec![
@@ -4022,6 +4150,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(health_check_cases());
   cases.extend(csrf_cases());
   cases.extend(jwt_authn_cases());
+  cases.extend(grpc_web_cases());
   cases.extend(ext_proc_cases());
   cases.extend(rbac_cases());
   cases.extend(fault_cases());

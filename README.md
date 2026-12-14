@@ -78,7 +78,7 @@ filters, the buffer filter (`envoy.filters.http.buffer`), the CORS filter
 (`envoy.filters.http.cors`), the CSRF filter (`envoy.filters.http.csrf`), the external authorization filter with an HTTP or Envoy gRPC
 authorization service (`envoy.filters.http.ext_authz`), the external processing filter with an
 Envoy gRPC processor, for headers, trailers, and buffered, partially buffered, streamed and full-duplex bodies (`envoy.filters.http.ext_proc`), the fault injection
-filter (`envoy.filters.http.fault`), the header mutation filter (`envoy.filters.http.header_mutation`), the header to metadata filter
+filter (`envoy.filters.http.fault`), the gRPC-Web filter (`envoy.filters.http.grpc_web`), the header mutation filter (`envoy.filters.http.header_mutation`), the header to metadata filter
 (`envoy.filters.http.header_to_metadata`), the health check filter
 (`envoy.filters.http.health_check`), the JWT authentication filter
 (`envoy.filters.http.jwt_authn`), the local rate limit filter

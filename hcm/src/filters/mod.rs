@@ -9,6 +9,7 @@ pub mod ext_proc;
 pub mod fault;
 pub mod global_ratelimit;
 mod grpc;
+pub mod grpc_web;
 pub mod header_mutation;
 pub mod header_to_metadata;
 pub mod health_check;
@@ -62,6 +63,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (ext_proc::TYPE_URL, ext_proc::new_factory),
   (fault::TYPE_URL, fault::new_factory),
   (global_ratelimit::TYPE_URL, global_ratelimit::new_factory),
+  (grpc_web::TYPE_URL, |_, c| grpc_web::new_factory(c)),
   (header_mutation::TYPE_URL, |_, c| {
     header_mutation::new_factory(c)
   }),

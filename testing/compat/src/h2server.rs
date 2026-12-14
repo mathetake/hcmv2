@@ -6,8 +6,9 @@
 //! a `/retry` prefix and the query are ignored;
 //! `/reset-after-headers` resets it after the response headers and `/close` closes the connection
 //! after them; `/trailers` sends `ok` and trailers, `/echo` the request body, `/103` early hints
-//! first, `/big` 200000 bytes, `/stream-id` the ID of its stream and `/204` a 204; anything else
-//! gets 200 with `x-backend: 1` and body `ok`. [`authz::CHECK`] goes to [`authz::check`],
+//! first, `/big` 200000 bytes, `/stream-id` the ID of its stream, `/204` a 204, `/grpc` the
+//! request body as a gRPC response with trailers and `/grpc-trailers-only` a gRPC status; anything
+//! else gets 200 with `x-backend: 1` and body `ok`. [`authz::CHECK`] goes to [`authz::check`],
 //! [`rls::SHOULD_RATE_LIMIT`] to [`rls::should_rate_limit`] and [`extproc::PROCESS`] streams to an
 //! [`extproc::Session`], which answers each message as it comes.
 
@@ -308,6 +309,21 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       match path {
         "/204" => {
           let _ = respond.send_response(response(204, &[]), true);
+        },
+        "/grpc" => {
+          let grpc = ("content-type", "application/grpc");
+          if let Ok(mut send) = respond.send_response(response(200, &[grpc]), false) {
+            let _ = send.send_data(Bytes::from(std::mem::take(&mut r.body)), false);
+            let mut t = http::HeaderMap::new();
+            t.insert("grpc-status", http::HeaderValue::from_static("0"));
+            t.insert("grpc-message", http::HeaderValue::from_static("ok"));
+            let _ = send.send_trailers(t);
+            sending.push(send);
+          }
+        },
+        "/grpc-trailers-only" => {
+          let headers = [("content-type", "application/grpc"), ("grpc-status", "5")];
+          let _ = respond.send_response(response(200, &headers), true);
         },
         "/reset-after-headers" | "/close" => {
           let _ = respond.send_response(response(200, &[("content-length", "10")]), false);
