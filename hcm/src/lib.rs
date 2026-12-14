@@ -33,6 +33,7 @@ pub mod filters;
 pub mod format;
 pub mod headers;
 pub mod local_reply;
+pub mod local_timers;
 pub mod metadata;
 pub mod metrics;
 pub mod multiplex;
@@ -76,7 +77,7 @@ use request_headers::DownstreamConnection;
 use scheduler::FILTER_EVENTS;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use timers::{TimerService, Wake};
 
 declare_network_filter_init_functions!(init, new_network_filter_config);
@@ -133,6 +134,8 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
 /// The configuration's scheduler events: filters' configuration events, and runtime refreshes.
 const FILTER_CONFIG_EVENT: u64 = 0;
 const RUNTIME_EVENT: u64 = 1;
+/// The event of the timer service's timer for a connection's timers.
+const TIMERS_DUE: u64 = u64::MAX - 1;
 
 struct HcmConfig {
   shared: Arc<Shared>,
@@ -328,7 +331,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       pending_connects: Vec::new(),
       ended: None,
       waker: None,
-      timers: HashMap::new(),
+      timers: Default::default(),
       handshake_read: false,
       read_disabled: 0,
       drain_ms: self.shared.settings.timeouts.drain_ms,
@@ -407,8 +410,8 @@ struct HcmFilter {
   ended: Option<(UpstreamId, u64)>,
   /// The filter's scheduler, which timers fire through.
   waker: Option<Arc<dyn Wake>>,
-  /// The connection's timer tokens and their handles in the timer service.
-  timers: HashMap<u64, u64>,
+  /// The connection's timers, of which the timer service holds the earliest.
+  timers: local_timers::LocalTimers,
   /// Whether the connection's TLS handshake, done by its first data, was read.
   handshake_read: bool,
   /// The read disables of the downstream connection.
@@ -627,6 +630,14 @@ impl HcmFilter {
   }
 
   /// Carries out the actions, and the actions that carrying them out leads to, in order.
+  /// Sets the timer service's timer for the connection to `at`.
+  fn arm_timer<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, at: Instant) {
+    let waker = self.waker(envoy);
+    let after = at.saturating_duration_since(Instant::now());
+    let handle = TimerService::global().schedule(after, waker, TIMERS_DUE);
+    self.timers.armed(handle, at);
+  }
+
   fn run<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, actions: Vec<Action>) {
     let mut queue = VecDeque::from(actions);
     while let Some(action) = queue.pop_front() {
@@ -760,15 +771,17 @@ impl HcmFilter {
           vec![]
         },
         Action::SetTimer { token, ms } => {
-          let waker = self.waker(envoy);
-          let handle = TimerService::global().schedule(Duration::from_millis(ms), waker, token);
-          self.timers.insert(token, handle);
+          let at = Instant::now() + Duration::from_millis(ms);
+          if let Some((at, replaced)) = self.timers.set(token, at) {
+            if let Some(handle) = replaced {
+              TimerService::global().cancel(handle);
+            }
+            self.arm_timer(envoy, at);
+          }
           vec![]
         },
         Action::CancelTimer(token) => {
-          if let Some(handle) = self.timers.remove(&token) {
-            TimerService::global().cancel(handle);
-          }
+          self.timers.cancel(token);
           vec![]
         },
         Action::Outlier { id, result, status } => {
@@ -1126,15 +1139,20 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       self.run(envoy, actions);
       return;
     }
-    if self.timers.remove(&event_id).is_some() {
-      let actions = scoped(envoy, || self.connection.on_timer(event_id));
-      self.run(envoy, actions);
+    if event_id == TIMERS_DUE {
+      for token in self.timers.due(Instant::now()) {
+        let actions = scoped(envoy, || self.connection.on_timer(token));
+        self.run(envoy, actions);
+      }
+      if let Some(at) = self.timers.earliest() {
+        self.arm_timer(envoy, at);
+      }
     }
   }
 
   fn on_destroy(&mut self, envoy: &mut ENF) {
     scoped(envoy, || self.connection.on_close());
-    for (_, handle) in self.timers.drain() {
+    if let Some(handle) = self.timers.take_armed() {
       TimerService::global().cancel(handle);
     }
   }
