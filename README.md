@@ -40,6 +40,27 @@ its scheduler, on the filter's worker thread.
 [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) lists where it behaves differently from Envoy's HTTP
 connection manager.
 
+## Performance
+
+`testing/compat/tests/bench.rs` drives the same traffic through Envoy's HTTP connection manager (v1) and HCM v2 in one
+Envoy with a single worker, over HTTP/1.1 and HTTP/2, and compares requests per second and Envoy's CPU per request:
+
+```
+HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compat --test bench -- --ignored --nocapture
+```
+
+Build the module first with `cargo build --release -p hcm_v2`; the benchmark does not build it. `BENCH_ONLY`,
+`BENCH_SIDE`, `BENCH_SPLIT` (user and system CPU), `ENVOY_STRACE` and `ENVOY_STRACE_RAW` narrow or explain a run.
+
+v2 is faster than v1 for small requests, many headers, large cookies and small bodies (1.0x to 1.5x), at parity for
+bodies of 64 KiB, and slower for 1 MiB request bodies over HTTP/1.1 (0.86x): the module copies bytes in and out of
+Envoy where Envoy's own codecs move buffers. Many streams open on one HTTP/2 connection are at 0.94x. Numbers vary by
+about 10% between runs.
+
+`cargo test --release -p hcm_v2 --lib -- --ignored --nocapture perf::` measures the cost of the connection manager
+alone, with allocations per request. `PERF_PROFILE=1` prints a `pprof` profile and `PERF_TRACE=1` the places that
+allocate.
+
 ## Configuration
 
 The configuration is Envoy's `HttpConnectionManager`, unchanged: move the HTTP connection manager's
