@@ -8,6 +8,7 @@ pub mod fault;
 pub mod global_ratelimit;
 mod grpc;
 pub mod header_mutation;
+pub mod header_to_metadata;
 pub mod local_ratelimit;
 pub mod rate_limit;
 pub mod rbac;
@@ -56,6 +57,9 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (header_mutation::TYPE_URL, |_, c| {
     header_mutation::new_factory(c)
   }),
+  (header_to_metadata::TYPE_URL, |_, c| {
+    header_to_metadata::new_factory(c)
+  }),
   (local_ratelimit::TYPE_URL, |_, c| {
     local_ratelimit::new_factory(c)
   }),
@@ -79,6 +83,10 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   (
     header_mutation::ROUTE_TYPE_URL,
     header_mutation::new_route_config,
+  ),
+  (
+    header_to_metadata::ROUTE_TYPE_URL,
+    header_to_metadata::new_route_config,
   ),
   (
     local_ratelimit::ROUTE_TYPE_URL,

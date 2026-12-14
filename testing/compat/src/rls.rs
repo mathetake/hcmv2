@@ -4,7 +4,7 @@
 //! of its descriptors' entries contain: `over-plain` gets OVER_LIMIT alone, `over` OVER_LIMIT with
 //! statuses, headers, a body and metadata, `fail` `grpc-status: 14` without a message, `http503`
 //! 503, `bad` a message that does not decode and `reset` resets the stream; anything else (after a
-//! second when it contains `slow`) gets OK with a status, headers and metadata.
+//! half a second when it contains `slow`) gets OK with a status, headers and metadata.
 
 use crate::authz::Answer;
 use envoy_types::pb::envoy::config::core::v3::HeaderValue;
@@ -137,7 +137,7 @@ pub(crate) fn should_rate_limit(framed: &[u8]) -> (String, Answer) {
     )
   } else {
     if has("slow") {
-      std::thread::sleep(std::time::Duration::from_secs(1));
+      std::thread::sleep(std::time::Duration::from_millis(500));
     }
     Answer::Message(
       with(|a: &mut RateLimitResponse| {

@@ -2085,6 +2085,26 @@ const ROUTE_CONFIG: &str = r#"route_config:
         rls:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+  - name: h2m
+    domains: ["h2m.example.com"]
+    routes:
+    - match: {prefix: "/h2m/route"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        h2m:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config:
+            "@type": type.googleapis.com/envoy.extensions.filters.http.header_to_metadata.v3.Config
+            response_rules:
+            - header: x-backend
+              remove: true
+              on_header_present: {key: route}
+    - match: {prefix: "/h2m/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        h2m:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
   - name: mutations
     domains: ["mutations.example.com"]
     typed_per_filter_config:
@@ -2860,6 +2880,7 @@ const ACCESS_LOG_FORMAT: &str = concat!(
    %DYNAMIC_METADATA(envoy.common)% fault=%DYNAMIC_METADATA(fault)% \
    ea=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:x-authz-meta)% \
    rl=%DYNAMIC_METADATA(envoy.filters.http.ratelimit)% %FILTER_STATE(ea_shadow.shadow:PLAIN)% \
+   h2m=%DYNAMIC_METADATA(envoy.filters.http.header_to_metadata)% %DYNAMIC_METADATA(h2m)% \
    fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.fs):4% \
    %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% %FILTER_STATE(recorder.obj)% \
    cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% \
@@ -3214,6 +3235,32 @@ http_filters:
     filter_enforced: {{default_value: {{numerator: 0}}}}
     rate_limit_service:
       grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}
+- name: h2m
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.header_to_metadata.v3.Config
+    stat_prefix: h2m
+    request_rules:
+    - header: X-H2m-A
+      on_header_present: {{key: a}}
+    - header: x-h2m-n
+      remove: true
+      on_header_present: {{key: num, type: NUMBER}}
+    - cookie: session
+      on_header_present: {{key: s, metadata_namespace: h2m}}
+    - header: x-h2m-missing
+      on_header_missing: {{key: m, value: absent}}
+    - header: ":path"
+      on_header_present:
+        key: p
+        regex_value_rewrite: {{pattern: {{regex: "^/h2m/(\\w+).*$"}}, substitution: "\\1"}}
+    - header: x-h2m-b64
+      on_header_present: {{key: b, encode: BASE64}}
+    - header: x-h2m-a
+      on_header_present: {{key: last, metadata_namespace: h2m}}
+    response_rules:
+    - header: x-backend
+      on_header_present: {{key: backend, metadata_namespace: h2m, type: NUMBER}}
 - name: fault
   disabled: true
   typed_config:

@@ -2347,8 +2347,34 @@ fn global_ratelimit_cases() -> Vec<Case> {
         get("/gr/bad", ""),
         get("/gr/reset", ""),
         get("/gr/filter/fail", ""),
-        // The answer comes after a second, once the filter stopped waiting for it.
-        get("/gr/fast/slow", "").wait(Duration::from_millis(1200)),
+        // The answer comes after half a second, once the filter stopped waiting for it, and well
+        // before the connection's idle timeout and drain close it.
+        get("/gr/fast/slow", "").wait(Duration::from_millis(600)),
+      ],
+    ),
+  ]
+}
+
+fn header_to_metadata_cases() -> Vec<Case> {
+  let get = |path: &str, extra: &str| req(path, &format!("Host: h2m.example.com\r\n{extra}"));
+  vec![
+    (
+      "header_to_metadata_present",
+      vec![get(
+        "/h2m/abc/def",
+        "x-h2m-a: 1\r\nX-H2M-A: 2\r\nx-h2m-n:  42 \r\ncookie: a=b; \
+         session=\"abc\"\r\nx-h2m-missing: here\r\nx-h2m-b64: aGk\r\n",
+      )],
+    ),
+    (
+      "header_to_metadata_missing_and_bad",
+      vec![
+        get("/h2m/", ""),
+        get(
+          "/h2m/x",
+          "x-h2m-n: nope\r\nx-h2m-b64: !!\r\ncookie: session=\r\n",
+        ),
+        get("/h2m/route/x", "x-h2m-a: 1\r\n"),
       ],
     ),
   ]
@@ -3497,6 +3523,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(cors_cases());
   cases.extend(local_ratelimit_cases());
   cases.extend(global_ratelimit_cases());
+  cases.extend(header_to_metadata_cases());
   cases.extend(rbac_cases());
   cases.extend(fault_cases());
   cases.extend(ext_authz_cases());

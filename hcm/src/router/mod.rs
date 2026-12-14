@@ -2624,7 +2624,7 @@ impl Redirect {
 
 /// A `RegexMatchAndSubstitute`, with the substitution's `\N` references in the `regex` crate's
 /// syntax.
-fn substitution(r: &RegexMatchAndSubstitute) -> Result<(Regex, String), String> {
+pub(crate) fn substitution(r: &RegexMatchAndSubstitute) -> Result<(Regex, String), String> {
   let pattern = r.pattern.as_ref().ok_or("regex rewrite has no pattern")?;
   let re =
     Regex::new(&pattern.regex).map_err(|e| format!("invalid regex '{}': {e}", pattern.regex))?;
