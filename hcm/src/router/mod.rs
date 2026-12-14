@@ -1661,7 +1661,7 @@ impl RouteTable {
   ) {
     let vh = &self.vhosts[s.vhost];
     if vh.attempt_count_in_request {
-      h.set_in_place(ATTEMPT_COUNT, attempt.count.to_string().as_bytes());
+      h.set_in_place_num(ATTEMPT_COUNT, attempt.count);
     }
     if vh.timeout_retry_header {
       h.set_in_place(
@@ -1770,10 +1770,7 @@ fn set_timeout_headers(
     };
   }
   if !settings.suppress_envoy_headers {
-    h.set_in_place(
-      b"x-envoy-expected-rq-timeout-ms",
-      expected.to_string().as_bytes(),
-    );
+    h.set_in_place_num(b"x-envoy-expected-rq-timeout-ms", expected);
   }
   if t.grpc_timeout {
     h.set_in_place(b"grpc-timeout", grpc_timeout_value(expected).as_bytes());

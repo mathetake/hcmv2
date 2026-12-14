@@ -944,8 +944,15 @@ impl Http1Client {
             }
             return None;
           }
-          let mut raw = vec![httparse::EMPTY_HEADER; self.max_headers];
-          let mut resp = httparse::Response::new(&mut raw);
+          let mut stack = [httparse::EMPTY_HEADER; STACK_HEADERS];
+          let mut heap;
+          let raw: &mut [httparse::Header<'_>] = if self.max_headers <= STACK_HEADERS {
+            &mut stack[.. self.max_headers]
+          } else {
+            heap = vec![httparse::EMPTY_HEADER; self.max_headers];
+            &mut heap
+          };
+          let mut resp = httparse::Response::new(raw);
           let consumed = match resp.parse(&self.buf) {
             Ok(httparse::Status::Complete(n)) => n,
             Ok(httparse::Status::Partial) => {
@@ -960,7 +967,7 @@ impl Http1Client {
           let status = u32::from(resp.code.unwrap_or(0));
           let http11 = resp.version == Some(1);
           let mut headers = HeaderMap::new();
-          headers.add(b":status", status.to_string().as_bytes());
+          headers.add_num(b":status", status);
           for h in resp.headers.iter() {
             headers.add_response_header(h.name.as_bytes(), h.value);
           }

@@ -22,6 +22,19 @@ pub struct HeaderMap {
   garbage: usize,
 }
 
+/// The decimal digits of `n`, written at the end of `buf`.
+fn digits(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+  let mut at = buf.len();
+  loop {
+    at -= 1;
+    buf[at] = b'0' + (n % 10) as u8;
+    n /= 10;
+    if n == 0 {
+      return &buf[at ..];
+    }
+  }
+}
+
 /// A map with no headers, for borrowing where there is none.
 pub static NO_HEADERS: HeaderMap = HeaderMap::new();
 
@@ -112,6 +125,16 @@ impl HeaderMap {
       value: (start + key.len()) as u32,
       value_len: value.len() as u32,
     }
+  }
+
+  /// [`HeaderMap::add`] with a number, written without an allocation.
+  pub fn add_num(&mut self, key: &[u8], value: impl Into<u64>) {
+    self.add(key, digits(value.into(), &mut [0; 20]));
+  }
+
+  /// [`HeaderMap::set_in_place`] with a number, written without an allocation.
+  pub fn set_in_place_num(&mut self, key: &[u8], value: impl Into<u64>) {
+    self.set_in_place(key, digits(value.into(), &mut [0; 20]));
   }
 
   pub fn add(&mut self, key: &[u8], value: &[u8]) {
@@ -533,6 +556,28 @@ mod tests {
     );
     h.set_in_place(b"c", b"5");
     assert_eq!(h.get(b"c"), Some(&b"5"[..]));
+  }
+
+  #[test]
+  fn numbers_are_written_as_decimal() {
+    let mut h = HeaderMap::new();
+    for (i, n) in [0_u64, 7, 10, 99, 1234567890, u64::MAX]
+      .into_iter()
+      .enumerate()
+    {
+      h.add_num(format!("a{i}").as_bytes(), n);
+      h.set_in_place_num(format!("b{i}").as_bytes(), n);
+      assert_eq!(
+        h.get(format!("a{i}").as_bytes()),
+        Some(n.to_string().as_bytes())
+      );
+      assert_eq!(
+        h.get(format!("b{i}").as_bytes()),
+        Some(n.to_string().as_bytes())
+      );
+    }
+    h.set_in_place_num(b"a1", 8_u32);
+    assert_eq!(h.get(b"a1"), Some(&b"8"[..]));
   }
 
   #[test]

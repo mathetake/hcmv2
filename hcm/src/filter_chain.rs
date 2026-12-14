@@ -106,7 +106,7 @@ impl Held {
 struct DirState {
   held: Vec<Held>,
   /// Envoy's `end_stream_` of each filter: it saw the end of the stream in a body.
-  ended: Vec<bool>,
+  ended: Flags,
   started: bool,
   headers_emitted: bool,
   end_emitted: bool,
@@ -120,11 +120,38 @@ struct DirState {
   backpressure: bool,
 }
 
+/// One flag per filter, kept inline for the first 64 filters.
+#[derive(Debug, Default)]
+struct Flags {
+  inline: u64,
+  spill: Vec<bool>,
+}
+
+impl Flags {
+  fn get(&self, i: usize) -> bool {
+    if i < 64 {
+      self.inline >> i & 1 == 1
+    } else {
+      self.spill.get(i - 64).copied().unwrap_or(false)
+    }
+  }
+
+  fn set(&mut self, i: usize, v: bool) {
+    if i < 64 {
+      self.inline = self.inline & !(1 << i) | u64::from(v) << i;
+    } else {
+      if self.spill.len() <= i - 64 {
+        self.spill.resize(i - 63, false);
+      }
+      self.spill[i - 64] = v;
+    }
+  }
+}
+
 impl DirState {
   fn new(n: usize) -> Self {
     Self {
       held: (0 .. n).map(|_| Held::default()).collect(),
-      ended: vec![false; n],
       streaming: true,
       ..Default::default()
     }
@@ -643,10 +670,10 @@ impl FilterChain {
             };
           }
           // Data after the end of the stream the filter saw is not for it, nor the filters after.
-          if d.ended[pos] {
+          if d.ended.get(pos) {
             return Flow::Continue;
           }
-          d.ended[pos] = eos;
+          d.ended.set(pos, eos);
           let had_held = !d.held[pos].is_empty();
           self.enter_hook(dir, pos, true);
           let (status, data) = self.call_body(dir, idx, data, eos);
@@ -1188,7 +1215,7 @@ pub fn local_reply_headers<S>(
   rewrite: impl FnOnce(&mut S, &mut HeaderMap, &mut u32, &mut Vec<u8>) -> Vec<u8>,
 ) -> (HeaderMap, Vec<u8>) {
   let mut h = HeaderMap::new();
-  h.add(b":status", reply.status.to_string().as_bytes());
+  h.add_num(b":status", reply.status);
   route(state, &mut h);
   for k in &reply.remove_headers {
     h.remove(k);
@@ -1224,7 +1251,7 @@ pub fn local_reply_headers<S>(
     h.remove(b"content-length");
     h.remove(b"content-type");
   } else {
-    h.set_in_place(b"content-length", body.len().to_string().as_bytes());
+    h.set_in_place_num(b"content-length", body.len() as u64);
     if !h.contains(b"content-type") || (body != reply.body && !custom_content_type) {
       h.set_in_place(b"content-type", &content_type);
     }
@@ -1259,6 +1286,20 @@ pub(crate) fn percent_encode(value: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn flags_hold_one_bit_per_filter_beyond_64() {
+    let mut f = Flags::default();
+    for i in [0, 1, 63, 64, 65, 200] {
+      assert!(!f.get(i));
+      f.set(i, true);
+      assert!(f.get(i), "{i}");
+    }
+    assert!(!f.get(2) && !f.get(62) && !f.get(66) && !f.get(199));
+    f.set(63, false);
+    f.set(200, false);
+    assert!(!f.get(63) && !f.get(200) && f.get(1) && f.get(64));
+  }
+
   use super::*;
   use std::cell::RefCell;
   use std::rc::Rc;
@@ -3230,7 +3271,7 @@ mod tests {
                content_type: &[u8]| {
       let rewrite = |_: &mut (), h: &mut HeaderMap, code: &mut u32, body: &mut Vec<u8>| {
         *code = new_code;
-        h.set_in_place(b":status", new_code.to_string().as_bytes());
+        h.set_in_place_num(b":status", new_code);
         *body = new_body.to_vec();
         if let Some(v) = header {
           h.set_in_place(b"content-type", v);

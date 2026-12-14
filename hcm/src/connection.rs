@@ -1628,10 +1628,7 @@ impl Connection {
             .filter(|_| !self.shared.settings.router.suppress_envoy_headers)
           {
             let elapsed = self.shared.env.now_millis().saturating_sub(complete_ms);
-            headers.set_in_place(
-              b"x-envoy-upstream-service-time",
-              elapsed.to_string().as_bytes(),
-            );
+            headers.set_in_place_num(b"x-envoy-upstream-service-time", elapsed);
           }
           for cookie in &stream.set_cookies {
             headers.add(b"set-cookie", cookie);
@@ -1661,7 +1658,7 @@ impl Connection {
               .routes
               .finalize_response_headers(selected, &mut headers, request, &info);
             if stream.routes.attempt_count_in_response(selected) {
-              headers.set_in_place(router::ATTEMPT_COUNT, stream.attempt.to_string().as_bytes());
+              headers.set_in_place_num(router::ATTEMPT_COUNT, stream.attempt);
             }
           }
           stream.chain.state_mut().response_headers = Some(headers);
@@ -2980,7 +2977,10 @@ impl Connection {
       let request_was_complete = stream.request_sent;
       let retry_pending = stream.retry_pending;
       let is_headers = matches!(output, ChainOutput::RequestHeaders { .. });
-      let mut buf = Vec::new();
+      let mut buf = Vec::with_capacity(match output {
+        ChainOutput::RequestHeaders { .. } | ChainOutput::ResponseHeaders { .. } => 512,
+        _ => 0,
+      });
       let mut shadows = None;
       let mut shadow_write = None;
       let upstream = match output {

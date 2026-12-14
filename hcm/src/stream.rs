@@ -704,7 +704,7 @@ impl StreamState {
       return Err(HttpCalloutError::MissingRequiredHeaders);
     }
     if stream.is_none() && !callout.body.is_empty() {
-      headers.set_in_place(b"content-length", callout.body.len().to_string().as_bytes());
+      headers.set_in_place_num(b"content-length", callout.body.len() as u64);
     }
     if !crate::downstream::cluster_exists(&callout.cluster) {
       return Err(HttpCalloutError::ClusterNotFound);
