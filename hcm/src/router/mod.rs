@@ -895,15 +895,21 @@ impl RouteTable {
         cluster: None,
       });
     }
-    let matches = |i: &usize| {
-      vh.routes[*i].matches(
-        headers,
-        random,
-        self.ignore_path_parameters,
-        connection,
-        stream,
-      )
+    let full = headers.get(b":path").map(String::from_utf8_lossy);
+    let stripped = full.as_deref().map(strip_query);
+    let params_removed = match stripped {
+      Some(p) if self.ignore_path_parameters => Some(remove_path_parameters(p)),
+      _ => None,
     };
+    let folded = std::cell::OnceCell::new();
+    let request_path = RequestPath {
+      full: full.as_deref(),
+      stripped,
+      path: params_removed.as_deref().or(stripped),
+      folded: &folded,
+    };
+    let matches =
+      |i: &usize| vh.routes[*i].matches(headers, &request_path, random, connection, stream);
     let matches = |i: &usize| {
       matches(i)
         && !matches!(
@@ -1496,12 +1502,9 @@ impl RouteTable {
       HostRewrite::Literal(host) => Some(host.as_bytes().to_vec()),
       HostRewrite::Header(name) => h.get(name).map(<[u8]>::to_vec),
       HostRewrite::PathRegex(re, sub) => {
-        let path = strip_query(h.get(b":path").unwrap_or_default());
-        Some(
-          re.replace_all(&path, sub.as_str())
-            .into_owned()
-            .into_bytes(),
-        )
+        let path = String::from_utf8_lossy(h.get(b":path").unwrap_or_default());
+        let path = strip_query(&path);
+        Some(re.replace_all(path, sub.as_str()).into_owned().into_bytes())
       },
       HostRewrite::Format(f) => Some(f.format(&Context {
         request_headers: Some(h),
@@ -2236,8 +2239,8 @@ impl Route {
   fn matches(
     &self,
     headers: &HeaderMap,
+    request_path: &RequestPath,
     random: u64,
-    ignore_path_parameters: bool,
     connection: ConnectionMatch,
     stream: StreamMatch,
   ) -> bool {
@@ -2248,28 +2251,30 @@ impl Route {
       return false;
     }
     // `supportsPathlessHeaders`: only a `connect_matcher` matches a request without a path.
-    let full_path = match headers.get(b":path") {
-      Some(p) => String::from_utf8_lossy(p),
-      None if matches!(self.path, PathMatcher::Connect) => Default::default(),
+    let (full_path, path, stripped) = match request_path.path {
+      Some(path) => (
+        request_path.full.unwrap_or_default(),
+        path,
+        request_path.stripped.unwrap_or_default(),
+      ),
+      None if matches!(self.path, PathMatcher::Connect) => ("", "", ""),
       None => return false,
     };
-    let mut path = strip_query(full_path.as_bytes());
-    if ignore_path_parameters {
-      path = remove_path_parameters(&path);
-    }
-    let folded = if self.case_sensitive {
-      path.clone()
+    let folded: &str = if self.case_sensitive {
+      path
     } else {
-      path.to_ascii_lowercase()
+      request_path
+        .folded
+        .get_or_init(|| path.to_ascii_lowercase())
     };
     let path_matches = match &self.path {
       PathMatcher::Prefix(p) => folded.starts_with(p.as_str()),
       PathMatcher::Path(p) => folded == *p,
-      PathMatcher::Regex(re) => re.is_match(&path),
+      PathMatcher::Regex(re) => re.is_match(path),
       PathMatcher::SeparatedPrefix(p) => {
         folded == *p || folded.starts_with(p.as_str()) && folded.as_bytes()[p.len()] == b'/'
       },
-      PathMatcher::Template(t) => t.matches(&strip_query(full_path.as_bytes())),
+      PathMatcher::Template(t) => t.matches(stripped),
       PathMatcher::Connect => {
         crate::upgrade::is_connect(headers)
           || headers
@@ -2684,10 +2689,21 @@ fn remove_path_parameters(path: &str) -> String {
   out
 }
 
-fn strip_query(path: &[u8]) -> String {
-  let path = String::from_utf8_lossy(path);
-  let end = path.find(['?', '#']).unwrap_or(path.len());
-  path[.. end].to_string()
+fn strip_query(path: &str) -> &str {
+  &path[.. path.find(['?', '#']).unwrap_or(path.len())]
+}
+
+/// A request's path, worked out once for all the routes that try it.
+struct RequestPath<'a> {
+  /// With its query.
+  full: Option<&'a str>,
+  /// Without its query.
+  stripped: Option<&'a str>,
+  /// What the routes match: without the query, and without its path parameters if they are
+  /// ignored.
+  path: Option<&'a str>,
+  /// `path` in lower case, once a route needs it.
+  folded: &'a std::cell::OnceCell<String>,
 }
 
 #[cfg(test)]

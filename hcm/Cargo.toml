@@ -27,6 +27,11 @@ http = { workspace = true }
 bytes = { workspace = true }
 smallvec = { workspace = true }
 tokio = { workspace = true }
+pprof = { workspace = true, optional = true }
+
+[features]
+# Samples the whole process while it runs under `HCM_PPROF`; see `profile.rs`.
+profile = ["dep:pprof"]
 
 [dev-dependencies]
 pprof = { workspace = true }

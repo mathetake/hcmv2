@@ -1,0 +1,82 @@
+//! A sampling profile of the whole process, for finding where Envoy spends its time with the
+//! module loaded. Built only with the `profile` feature, which Envoy's own build does not use.
+//!
+//! With `HCM_PPROF=<file>[,<seconds>[,<thread>]]` the process is sampled from the first
+//! configuration for `seconds` (20 by default), and the functions that the threads whose name
+//! contains `thread` (`worker` by default) ran, by what they ran themselves and with what they
+//! called, are written to `file`.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::Once;
+use std::time::Duration;
+
+pub fn start() {
+  static ONCE: Once = Once::new();
+  ONCE.call_once(|| {
+    let Ok(spec) = std::env::var("HCM_PPROF") else {
+      return;
+    };
+    let mut parts = spec.split(',');
+    let file = parts.next().unwrap_or("hcm.pprof.txt").to_string();
+    let secs = parts.next().and_then(|s| s.parse().ok()).unwrap_or(20);
+    let thread = parts.next().unwrap_or("worker").to_string();
+    let Ok(guard) = pprof::ProfilerGuardBuilder::default()
+      .frequency(1000)
+      .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+      .build()
+    else {
+      return;
+    };
+    std::thread::spawn(move || {
+      std::thread::sleep(Duration::from_secs(secs));
+      let Ok(report) = guard.report().build() else {
+        return;
+      };
+      let mut own: HashMap<String, isize> = HashMap::new();
+      let mut inclusive: HashMap<String, isize> = HashMap::new();
+      let mut total = 0;
+      for (frames, count) in &report.data {
+        if !frames.thread_name.contains(&thread) {
+          continue;
+        }
+        total += count;
+        let names: Vec<String> = frames
+          .frames
+          .iter()
+          .flat_map(|f| f.iter())
+          .map(|s| {
+            let file = s.filename();
+            let file = file.rsplit('/').next().unwrap_or("");
+            format!("{} @{file}:{}", s.name(), s.lineno())
+          })
+          .collect();
+        if let Some(leaf) = names.first() {
+          *own.entry(leaf.clone()).or_default() += count;
+        }
+        let mut seen: Vec<&String> = Vec::new();
+        for n in &names {
+          if !seen.contains(&n) {
+            seen.push(n);
+            *inclusive.entry(n.clone()).or_default() += count;
+          }
+        }
+      }
+      let mut out = String::new();
+      for (title, table) in [("self", own), ("inclusive", inclusive)] {
+        let mut rows: Vec<_> = table.into_iter().collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+        let _ = writeln!(out, "-- {title} ({total} samples)");
+        for (name, n) in rows.into_iter().take(70) {
+          let _ = writeln!(
+            out,
+            "{:5.1}% {}",
+            100.0 * n as f64 / total.max(1) as f64,
+            name.chars().take(160).collect::<String>()
+          );
+        }
+      }
+      let _ = std::fs::write(file, out);
+    });
+  });
+}

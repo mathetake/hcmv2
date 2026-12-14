@@ -49,7 +49,7 @@ Envoy with a single worker, over HTTP/1.1 and HTTP/2, and compares requests per 
 HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compat --test bench -- --ignored --nocapture
 ```
 
-Build the module first with `cargo build --release -p hcm_v2`; the benchmark does not build it. `BENCH_ONLY`,
+Build the module first with `cargo build --release -p hcm_v2`; the benchmark does not build it. Building it with `--features profile` and running with `HCM_PPROF=<file>[,<seconds>[,<thread>]]` writes where the Envoy worker spent its time, in Envoy and in the module. `BENCH_ONLY`,
 `BENCH_SIDE`, `ENVOY_WORKERS`, `BENCH_SPLIT` (user and system CPU), `ENVOY_STRACE` and `ENVOY_STRACE_RAW` narrow or explain a run.
 
 v2 is faster than v1 for small requests, many headers, large cookies and small bodies (1.0x to 1.5x), at parity for

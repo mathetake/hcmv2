@@ -38,6 +38,8 @@ pub mod metrics;
 pub mod multiplex;
 pub mod overload;
 pub mod path;
+#[cfg(feature = "profile")]
+mod profile;
 pub mod proxy_protocol;
 pub mod proxy_status;
 pub mod request_headers;
@@ -146,6 +148,8 @@ struct HcmConfig {
 
 impl HcmConfig {
   fn new(bytes: &[u8], node: &config::LocalNode) -> Result<Self, String> {
+    #[cfg(feature = "profile")]
+    profile::start();
     for (key, _) in runtime::FEATURES {
       runtime::declare_boolean(key);
     }

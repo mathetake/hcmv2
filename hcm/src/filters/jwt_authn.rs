@@ -41,7 +41,7 @@ use pb::requirement_rule::RequirementType;
 use pb::{JwtAuthentication, JwtProvider, PerRouteConfig, RemoteJwks};
 use prost::Message;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use verifier::{
   Cache,
   Context,
@@ -210,7 +210,7 @@ fn remote(r: &RemoteJwks) -> Result<Remote, String> {
     uri: http_uri.uri.clone(),
     timeout_ms: timeout.seconds as u64 * 1000 + timeout.nanos as u64 / 1_000_000,
     cache_duration_ms,
-    fetched: Mutex::new(None),
+    fetched: crate::swap::Swap::new(None),
   })
 }
 

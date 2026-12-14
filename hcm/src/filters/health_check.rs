@@ -19,7 +19,8 @@ use crate::router::matcher::HeaderMatcher;
 use envoy_types::pb::envoy::extensions::filters::http::health_check::v3::HealthCheck;
 use prost::Message;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 pub const TYPE_URL: &str =
   "type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck";
@@ -56,43 +57,59 @@ impl Stats {
 /// `cache_time` it came in ends. The periods start with the first health check.
 struct Cache {
   period_ns: u64,
-  state: Mutex<CacheState>,
+  /// When the first health check came in, or `UNSET`.
+  start_ns: AtomicU64,
+  /// The period the response came in, or `UNSET`.
+  period: AtomicU64,
+  /// The response: the status, and above it the degraded flag.
+  response: AtomicU64,
 }
 
-#[derive(Default)]
-struct CacheState {
-  start_ns: Option<u64>,
-  /// The period the response came in.
-  period: Option<u64>,
-  status: u32,
-  degraded: bool,
-}
+/// No start or period yet.
+const UNSET: u64 = u64::MAX;
 
 impl Cache {
-  fn period(&self, s: &mut CacheState, now_ns: u64) -> u64 {
-    let start = *s.start_ns.get_or_insert(now_ns);
+  fn new(period_ns: u64) -> Self {
+    Self {
+      period_ns,
+      start_ns: AtomicU64::new(UNSET),
+      period: AtomicU64::new(UNSET),
+      response: AtomicU64::new(0),
+    }
+  }
+
+  fn current_period(&self, now_ns: u64) -> u64 {
+    let start =
+      match self
+        .start_ns
+        .compare_exchange(UNSET, now_ns, Ordering::AcqRel, Ordering::Acquire)
+      {
+        Ok(_) => now_ns,
+        Err(start) => start,
+      };
     now_ns.saturating_sub(start) / self.period_ns
   }
 
   /// `useCachedResponse`.
   fn fresh(&self, now_ns: u64) -> bool {
-    let mut s = self.state.lock().unwrap();
-    let period = self.period(&mut s, now_ns);
-    s.period == Some(period)
+    let period = self.current_period(now_ns);
+    self.period.load(Ordering::Acquire) == period
   }
 
   /// `getCachedResponse`.
   fn response(&self) -> (u32, bool) {
-    let s = self.state.lock().unwrap();
-    (s.status, s.degraded)
+    let r = self.response.load(Ordering::Acquire);
+    (r as u32, r >> 32 != 0)
   }
 
   /// `setCachedResponse`.
   fn set(&self, now_ns: u64, status: u32, degraded: bool) {
-    let mut s = self.state.lock().unwrap();
-    s.period = Some(self.period(&mut s, now_ns));
-    s.status = status;
-    s.degraded = degraded;
+    let period = self.current_period(now_ns);
+    self.response.store(
+      u64::from(status) | u64::from(degraded) << 32,
+      Ordering::Release,
+    );
+    self.period.store(period, Ordering::Release);
   }
 }
 
@@ -147,10 +164,7 @@ pub fn new_factory(
     }
     clusters.insert(name.clone(), percent.value as u64);
   }
-  let cache = (cache_time_ms > 0).then(|| Cache {
-    period_ns: cache_time_ms as u64 * 1_000_000,
-    state: Mutex::default(),
-  });
+  let cache = (cache_time_ms > 0).then(|| Cache::new(cache_time_ms as u64 * 1_000_000));
   Ok(Box::new(Factory(Arc::new(Config {
     pass_through,
     cache,

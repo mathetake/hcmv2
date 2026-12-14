@@ -11,7 +11,8 @@ use crate::router::matcher::StringMatcher;
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{ListValue, Struct, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// `JwtAuthnFilterStats`.
 pub struct Stats {
@@ -35,17 +36,19 @@ pub enum Lifetime {
 }
 
 /// `JwtCache`: verified JWTs by token, the least recently used dropped first.
+///
+/// Lookups read a snapshot of the map without a lock and only bump the entry's recency; inserts and
+/// drops replace the map.
 pub struct Cache {
   size: usize,
   max_token_size: usize,
-  state: Mutex<CacheState>,
+  entries: crate::swap::Swap<HashMap<Arc<[u8]>, Arc<Entry>>>,
+  tick: AtomicU64,
 }
 
-#[derive(Default)]
-struct CacheState {
-  tick: u64,
-  entries: HashMap<Vec<u8>, (Jwt, u64)>,
-  order: BTreeMap<u64, Vec<u8>>,
+struct Entry {
+  jwt: Jwt,
+  used: AtomicU64,
 }
 
 impl Cache {
@@ -57,26 +60,32 @@ impl Cache {
       } else {
         max_token_size as usize
       },
-      state: Mutex::default(),
+      entries: crate::swap::Swap::new(HashMap::new()),
+      tick: AtomicU64::new(0),
     }
+  }
+
+  fn touch(&self) -> u64 {
+    self.tick.fetch_add(1, Ordering::Relaxed) + 1
   }
 
   /// `JwtCache::lookup`: an expired JWT is dropped.
   fn lookup(&self, token: &[u8], now: u64) -> Option<Jwt> {
-    let mut s = self.state.lock().ok()?;
-    let (jwt, tick) = s.entries.get(token)?.clone();
-    s.order.remove(&tick);
-    if jwt.verify_time(now, CLOCK_SKEW_SECONDS) == Status::JwtExpired {
-      s.entries.remove(token);
+    let entries = self.entries.get();
+    let entry = entries.get(token)?;
+    if entry.jwt.verify_time(now, CLOCK_SKEW_SECONDS) == Status::JwtExpired {
+      let gone = entry.clone();
+      self.entries.update(|m| {
+        let mut m = m.clone();
+        if m.get(token).is_some_and(|e| Arc::ptr_eq(e, &gone)) {
+          m.remove(token);
+        }
+        m
+      });
       return None;
     }
-    s.tick += 1;
-    let t = s.tick;
-    s.order.insert(t, token.to_vec());
-    if let Some(e) = s.entries.get_mut(token) {
-      e.1 = t;
-    }
-    Some(jwt)
+    entry.used.store(self.touch(), Ordering::Relaxed);
+    Some(entry.jwt.clone())
   }
 
   fn fits(&self, token: &[u8]) -> bool {
@@ -87,21 +96,25 @@ impl Cache {
     if !self.fits(token) {
       return;
     }
-    let Ok(mut s) = self.state.lock() else {
-      return;
-    };
-    s.tick += 1;
-    let t = s.tick;
-    if let Some((_, old)) = s.entries.insert(token.to_vec(), (jwt, t)) {
-      s.order.remove(&old);
-    }
-    s.order.insert(t, token.to_vec());
-    while s.entries.len() > self.size {
-      let Some((_, oldest)) = s.order.pop_first() else {
-        break;
-      };
-      s.entries.remove(&oldest);
-    }
+    let entry = Arc::new(Entry {
+      jwt,
+      used: AtomicU64::new(self.touch()),
+    });
+    self.entries.update(|m| {
+      let mut m = m.clone();
+      m.insert(Arc::from(token), entry);
+      while m.len() > self.size {
+        let Some(oldest) = m
+          .iter()
+          .min_by_key(|(_, e)| e.used.load(Ordering::Relaxed))
+          .map(|(k, _)| k.clone())
+        else {
+          break;
+        };
+        m.remove(&oldest);
+      }
+      m
+    });
   }
 }
 
@@ -143,7 +156,7 @@ pub struct Remote {
   pub uri: String,
   pub timeout_ms: u64,
   pub cache_duration_ms: u64,
-  pub fetched: Mutex<Option<(Arc<Jwks>, u64)>>,
+  pub fetched: crate::swap::Swap<Option<(Arc<Jwks>, u64)>>,
 }
 
 impl Remote {
@@ -178,16 +191,16 @@ impl Remote {
 
   /// `getJwksObj`, unless `isExpired`.
   fn cached(&self, now_ms: u64) -> Option<Arc<Jwks>> {
-    let fetched = self.fetched.lock().ok()?;
-    let (jwks, expire) = fetched.as_ref()?;
+    let fetched = self.fetched.get();
+    let (jwks, expire) = fetched.as_ref().as_ref()?;
     (now_ms < *expire).then(|| jwks.clone())
   }
 
   /// `setRemoteJwks`.
   pub fn store(&self, jwks: Arc<Jwks>, now_ms: u64) {
-    if let Ok(mut fetched) = self.fetched.lock() {
-      *fetched = Some((jwks, now_ms.saturating_add(self.cache_duration_ms)));
-    }
+    self
+      .fetched
+      .set(Some((jwks, now_ms.saturating_add(self.cache_duration_ms))));
   }
 }
 
@@ -1100,6 +1113,47 @@ mod tests {
     assert_eq!(double_string(-1.0), "-1.000000");
     assert_eq!(double_string(1e20), "100000000000000000000.000000");
     assert_eq!(double_string(0.0), "0");
+  }
+
+  #[test]
+  fn threads_inserting_and_looking_up_keep_the_cache_within_its_size() {
+    let cache = Arc::new(Cache::new(8, 0));
+    let threads: Vec<_> = (0 .. 4)
+      .map(|t| {
+        let cache = cache.clone();
+        std::thread::spawn(move || {
+          for i in 0 .. 200 {
+            let token = format!("{t}-{}", i % 20).into_bytes();
+            if cache.lookup(&token, 0).is_none() {
+              cache.insert(&token, Jwt::default());
+            }
+          }
+        })
+      })
+      .collect();
+    for t in threads {
+      t.join().unwrap();
+    }
+    assert!(cache.entries.get().len() <= 8);
+    assert!(!cache.entries.get().is_empty());
+  }
+
+  #[test]
+  fn remote_keys_are_replaced_and_expire() {
+    let remote = Remote {
+      cluster: String::new(),
+      uri: String::new(),
+      timeout_ms: 0,
+      cache_duration_ms: 100,
+      fetched: crate::swap::Swap::new(None),
+    };
+    assert!(remote.cached(0).is_none());
+    remote.store(
+      Arc::new(Jwks::parse(br#"{"keys":[{"kty":"oct","alg":"HS256","k":"c2VjcmV0"}]}"#).unwrap()),
+      1000,
+    );
+    assert!(remote.cached(1099).is_some());
+    assert!(remote.cached(1100).is_none());
   }
 
   #[test]
