@@ -69,8 +69,7 @@ use regex::Regex;
 pub use retry::{ResetReason, RetryHostSelection, RetryPolicy, RetryState, RetryStatus};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// The route timeout when a route sets none.
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -100,71 +99,8 @@ pub struct RouteTable {
 
 /// The route table, which RDS updates replace; a stream keeps the table it started with.
 pub enum Routes {
-  Table(Versioned),
+  Table(crate::swap::Swap<RouteTable>),
   Scoped(Arc<scoped::Scopes>),
-}
-
-/// A route table that streams read without a lock: each thread keeps the table of the version it
-/// last saw, and takes the lock only to pick up a newer one.
-pub struct Versioned {
-  id: u64,
-  version: AtomicU64,
-  table: RwLock<Arc<RouteTable>>,
-}
-
-/// What a thread has seen of the versioned tables: id, version and table.
-type Seen = Vec<(u64, u64, Arc<RouteTable>)>;
-
-thread_local! {
-  static SEEN: std::cell::RefCell<Seen> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// The tables a thread remembers; a thread forgets the oldest one past it.
-const SEEN_LIMIT: usize = 64;
-
-impl Versioned {
-  fn new(table: RouteTable) -> Self {
-    static IDS: AtomicU64 = AtomicU64::new(0);
-    Self {
-      id: IDS.fetch_add(1, Ordering::Relaxed),
-      version: AtomicU64::new(0),
-      table: RwLock::new(Arc::new(table)),
-    }
-  }
-
-  fn get(&self) -> Arc<RouteTable> {
-    let version = self.version.load(Ordering::Acquire);
-    SEEN.with(|seen| {
-      let mut seen = seen.borrow_mut();
-      if let Some(entry) = seen.iter_mut().find(|e| e.0 == self.id) {
-        if entry.1 == version {
-          return entry.2.clone();
-        }
-        let (version, table) = self.read();
-        entry.1 = version;
-        entry.2 = table.clone();
-        return table;
-      }
-      let (version, table) = self.read();
-      if seen.len() == SEEN_LIMIT {
-        seen.remove(0);
-      }
-      seen.push((self.id, version, table.clone()));
-      table
-    })
-  }
-
-  /// The table and its version, which `replace` changes together under the lock.
-  fn read(&self) -> (u64, Arc<RouteTable>) {
-    let table = self.table.read().unwrap_or_else(|e| e.into_inner());
-    (self.version.load(Ordering::Acquire), table.clone())
-  }
-
-  fn replace(&self, table: RouteTable) {
-    let mut current = self.table.write().unwrap_or_else(|e| e.into_inner());
-    *current = Arc::new(table);
-    self.version.fetch_add(1, Ordering::Release);
-  }
 }
 
 /// The route configuration a stream starts with: its route table, and the scopes that pick it
@@ -186,7 +122,7 @@ impl From<Arc<RouteTable>> for Snapshot {
 
 impl Routes {
   pub fn new(table: RouteTable) -> Self {
-    Self::Table(Versioned::new(table))
+    Self::Table(crate::swap::Swap::new(table))
   }
 
   pub fn scoped(scopes: scoped::Scopes) -> Self {
@@ -217,7 +153,7 @@ impl Routes {
 
   pub fn replace(&self, table: RouteTable) {
     if let Self::Table(t) = self {
-      t.replace(table);
+      t.set(table);
     }
   }
 

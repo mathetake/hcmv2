@@ -47,6 +47,7 @@ pub mod runtime;
 pub mod scheduler;
 pub mod stats;
 pub mod stream;
+pub mod swap;
 pub mod timers;
 pub mod tracing;
 pub mod upgrade;
