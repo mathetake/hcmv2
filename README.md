@@ -5,6 +5,12 @@ dynamic module. It does not use Envoy's HTTP connection manager, codecs, router 
 pools: it parses and encodes HTTP itself, runs HTTP-filter modules and manages its own upstream
 connections. It isn't tied to one HTTP version.
 
+## Envoy changes
+
+This currently depends on Envoy core changes that are not upstream. They live on the `hcm-v2`
+branch of the fork, [mathetake/envoy#2](https://github.com/mathetake/envoy/pull/2). Build Envoy
+from that branch to run the module.
+
 ## Status
 
 Early. It speaks HTTP/1.1, and HTTP/1.0 with `accept_http_10`, parsed with `httparse` and following
