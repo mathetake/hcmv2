@@ -6,11 +6,12 @@
 use super::{Action, ClusterStat, Connection, RouterStat, UpstreamId};
 use crate::stats::Stat;
 use crate::stream::Direction;
+use std::sync::Arc;
 
 /// The flow control of a try's upstream connection.
 pub(super) struct Flow {
   id: UpstreamId,
-  cluster: String,
+  cluster: Arc<str>,
   /// The try's response began, so that read disables apply at once.
   started: bool,
   /// Read disables waiting for the response to begin, `deferred_read_disabling_count_`.
@@ -225,7 +226,7 @@ impl Connection {
     }
   }
 
-  fn flow_stat(&mut self, cluster: String, stat: ClusterStat) {
+  fn flow_stat(&mut self, cluster: Arc<str>, stat: ClusterStat) {
     self
       .actions
       .push(Action::RouterStat(RouterStat::Cluster { cluster, stat }));

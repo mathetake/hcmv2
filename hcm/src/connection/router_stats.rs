@@ -15,7 +15,7 @@ pub enum RouterStat {
   /// upstream connection `id`, if any, gave the response; `canary` is whether the response says
   /// the host is a canary.
   Code {
-    cluster: String,
+    cluster: Arc<str>,
     names: Arc<StatNames>,
     id: Option<UpstreamId>,
     status: u32,
@@ -23,21 +23,21 @@ pub enum RouterStat {
   },
   /// `chargeBasicResponseStat` under `retry.` of a response that the request is retried for.
   RetriedCode {
-    cluster: String,
+    cluster: Arc<str>,
     status: u32,
     exclude: bool,
   },
   /// `chargeResponseTiming` of the time from the end of the request to the end of the response,
   /// under the names that [`RouterStat::Code`] charges.
   Time {
-    cluster: String,
+    cluster: Arc<str>,
     names: Arc<StatNames>,
     id: Option<UpstreamId>,
     ms: u64,
     canary: bool,
   },
   Cluster {
-    cluster: String,
+    cluster: Arc<str>,
     stat: ClusterStat,
   },
   /// A counter of the names' virtual cluster and route.
@@ -46,10 +46,7 @@ pub enum RouterStat {
     stat: RouteStat,
   },
   /// A counter of the host of the upstream connection.
-  Host {
-    id: UpstreamId,
-    stat: HostStat,
-  },
+  Host { id: UpstreamId, stat: HostStat },
 }
 
 /// The counters of a cluster's traffic stats that the router charges.
@@ -97,7 +94,7 @@ impl Connection {
   }
 
   /// The cluster the router forwarded the stream to, and the names of its stats.
-  fn stat_target(&self) -> Option<(String, Arc<StatNames>)> {
+  fn stat_target(&self) -> Option<(Arc<str>, Arc<StatNames>)> {
     let stream = self.stream.as_ref()?;
     let (_, cluster) = stream.forwarded.as_ref()?;
     Some((cluster.clone(), stream.stat_names.clone()))
@@ -111,7 +108,7 @@ impl Connection {
   /// [`Connection::charge_code`] in the stats of `cluster` rather than the stream's, if given.
   pub(super) fn charge_code_in(
     &mut self,
-    cluster: Option<String>,
+    cluster: Option<Arc<str>>,
     id: Option<UpstreamId>,
     status: u32,
     canary: bool,
@@ -352,7 +349,7 @@ fn grpc_host_stat(h: &HeaderMap) -> HostStat {
 /// request as internal when the async client marks it so. A host is that of the request's upstream
 /// connection, if it has one.
 pub(super) struct AsyncStats {
-  cluster: String,
+  cluster: Arc<str>,
   internal: bool,
   pub(super) grpc: bool,
   canary: bool,
@@ -366,9 +363,9 @@ impl AsyncStats {
     &self.cluster
   }
 
-  pub(super) fn new(cluster: String, grpc: bool, internal: bool) -> Self {
+  pub(super) fn new(cluster: impl Into<Arc<str>>, grpc: bool, internal: bool) -> Self {
     Self {
-      cluster,
+      cluster: cluster.into(),
       internal,
       grpc,
       canary: false,

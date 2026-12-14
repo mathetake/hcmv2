@@ -22,6 +22,9 @@ pub struct HeaderMap {
   garbage: usize,
 }
 
+/// A map with no headers, for borrowing where there is none.
+pub static NO_HEADERS: HeaderMap = HeaderMap::new();
+
 impl PartialEq for HeaderMap {
   fn eq(&self, other: &Self) -> bool {
     self.iter().eq(other.iter())
@@ -45,8 +48,12 @@ impl std::fmt::Debug for HeaderMap {
 }
 
 impl HeaderMap {
-  pub fn new() -> Self {
-    Self::default()
+  pub const fn new() -> Self {
+    Self {
+      data: Vec::new(),
+      entries: Vec::new(),
+      garbage: 0,
+    }
   }
 
   /// A map with room for `headers` headers of `bytes` bytes in all.

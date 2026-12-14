@@ -20,7 +20,7 @@ use crate::downstream::HttpProtocol;
 use crate::filter::HttpFilterFactory;
 use crate::filter_chain::{ChainOutput, FilterChain};
 use crate::format::{StreamInfo, UpstreamHost};
-use crate::headers::HeaderMap;
+use crate::headers::{HeaderMap, NO_HEADERS};
 use crate::local_reply::LocalReplyConfig;
 use crate::path::{self, PathAction, PathSettings};
 use crate::request_headers::{self, DownstreamConnection, HeaderSettings};
@@ -408,14 +408,14 @@ struct ActiveStream {
   request_sent: bool,
   upstream_response_done: bool,
   /// The route and cluster the router forwarded the request with.
-  forwarded: Option<(Selected, String)>,
+  forwarded: Option<(Selected, Arc<str>)>,
   /// The connect whose try has a host, [`Connection::begin_try`].
   upstream_try: Option<UpstreamId>,
   /// The last retry picked a cluster of another name.
   cluster_changed: bool,
   /// The cluster that the last retry's refresh left, which the router keeps if the new one is
   /// missing.
-  refreshed_from: Option<String>,
+  refreshed_from: Option<Arc<str>>,
   /// The `set-cookie` values of the cookies the hash policy generated, `downstream_set_cookies_`.
   set_cookies: Vec<Vec<u8>>,
   timeouts: Timeouts,
@@ -491,6 +491,8 @@ pub enum ConnectionRequest {
 
 pub struct Connection {
   shared: Arc<Shared>,
+  /// What each stream's info reads time and randomness through.
+  numbers: [crate::stream::Numbers; 3],
   codec: DownstreamCodec,
   /// What this connection, a stream of a multiplexed one, asks of it.
   connection_request: Option<ConnectionRequest>,
@@ -640,7 +642,22 @@ impl Connection {
   }
 
   fn with_codec(shared: Arc<Shared>, codec: DownstreamCodec) -> Self {
+    let numbers: [crate::stream::Numbers; 3] = [
+      Arc::new({
+        let shared = shared.clone();
+        move || shared.env.now_millis()
+      }),
+      Arc::new({
+        let shared = shared.clone();
+        move || shared.env.monotonic_nanos()
+      }),
+      Arc::new({
+        let shared = shared.clone();
+        move || shared.env.random()
+      }),
+    ];
     Self {
+      numbers,
       shared,
       codec,
       connection_request: None,
@@ -1630,7 +1647,7 @@ impl Connection {
           }
           if let Some((selected, _)) = &stream.forwarded {
             let state = stream.chain.state();
-            let request = state.request_headers.as_ref().cloned().unwrap_or_default();
+            let request = state.request_headers.as_ref().unwrap_or(&NO_HEADERS);
             let view = state.info.view();
             let info = StreamInfo {
               response_code: status_code(&headers),
@@ -1639,7 +1656,7 @@ impl Connection {
             };
             stream
               .routes
-              .finalize_response_headers(selected, &mut headers, &request, &info);
+              .finalize_response_headers(selected, &mut headers, request, &info);
             if stream.routes.attempt_count_in_response(selected) {
               headers.set_in_place(router::ATTEMPT_COUNT, stream.attempt.to_string().as_bytes());
             }
@@ -2040,7 +2057,7 @@ impl Connection {
         }
         self.actions.push(Action::UpstreamConnect {
           id,
-          cluster,
+          cluster: cluster.to_string(),
           options: ConnectOptions {
             hash_key: hash.key,
             retry,
@@ -2392,8 +2409,6 @@ impl Connection {
     if end_stream {
       timing.last_downstream_rx = Some(now_ns);
     }
-    let shared = self.shared.clone();
-    let monotonic = shared.clone();
     let mut state = StreamState {
       request_headers,
       go_away_sent: self.go_away_sent,
@@ -2401,12 +2416,9 @@ impl Connection {
       events: Arc::downgrade(&self.events),
       stream_id: id,
       info: Info {
-        clock: Some(Arc::new({
-          let shared = shared.clone();
-          move || shared.env.now_millis()
-        })),
-        monotonic: Some(Arc::new(move || monotonic.env.monotonic_nanos())),
-        random: Some(Arc::new(move || shared.env.random())),
+        clock: Some(self.numbers[0].clone()),
+        monotonic: Some(self.numbers[1].clone()),
+        random: Some(self.numbers[2].clone()),
         start_ms,
         remote,
         direct_remote: self.downstream.direct_remote.or(self.downstream.remote),
@@ -2414,7 +2426,7 @@ impl Connection {
         direct_local: self.downstream.direct_local.or(self.downstream.local),
         local: self.downstream.local,
         connection_id: self.downstream.id,
-        requested_server_name: self.downstream.requested_server_name.as_str().into(),
+        requested_server_name: self.downstream.requested_server_name.clone(),
         certificates: self.downstream.certificates.clone(),
         timing,
         http10: self.codec.http10(),
@@ -3173,11 +3185,11 @@ impl Connection {
           }
           let mut h = stream
             .chain
-            .state()
+            .state_mut()
             .response_headers
-            .clone()
+            .take()
             .unwrap_or_default();
-          let request = stream.chain.state().request_headers.clone();
+          let request = stream.chain.state_mut().request_headers.take();
           let request_ended = stream
             .chain
             .state()
@@ -3212,6 +3224,7 @@ impl Connection {
             return;
           };
           let state = stream.chain.state_mut();
+          state.request_headers = request;
           state.info.response_code = status_code(&h);
           let tunnel = upgrade::is_tunnel(&h, state.request_headers.as_ref());
           state.response_headers = Some(h);
@@ -4584,7 +4597,7 @@ impl Connection {
           &mut state.route.tried,
         );
       }
-      let refreshed = selected.cluster().unwrap_or_default().to_string();
+      let refreshed: Arc<str> = selected.cluster().unwrap_or_default().into();
       stream.cluster_changed = refreshed != cluster;
       stream.refreshed_from = Some(cluster.clone());
       state.route.selected = Some(selected.clone());

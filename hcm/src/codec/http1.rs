@@ -16,6 +16,7 @@ use crate::headers::HeaderMap;
 use crate::router::matcher::StringMatcher;
 use crate::upgrade;
 use std::collections::VecDeque;
+use std::io::Write;
 
 pub const DEFAULT_MAX_HEADERS: usize = 100;
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 60 * 1024;
@@ -287,6 +288,9 @@ struct ActiveRequest {
   connect: bool,
 }
 
+/// The headers of a request head parsed without allocating, when the limit allows.
+const STACK_HEADERS: usize = 128;
+
 pub struct Http1Server {
   buf: Vec<u8>,
   eof: bool,
@@ -341,8 +345,11 @@ impl Http1Server {
   pub fn encode_informational(&self, headers: &HeaderMap, out: &mut Vec<u8>) {
     let status = status_of(headers);
     let version = if self.http10() { "1.0" } else { "1.1" };
-    out.extend_from_slice(
-      format!("HTTP/{version} {} {}\r\n", status, reason_phrase(status)).as_bytes(),
+    let _ = write!(
+      out,
+      "HTTP/{version} {} {}\r\n",
+      status,
+      reason_phrase(status)
     );
     for (k, v) in headers.iter() {
       if !k.starts_with(b":") {
@@ -386,9 +393,16 @@ impl Http1Server {
   }
 
   fn parse_head(&mut self) -> Result<bool, CodecError> {
-    let mut raw = vec![httparse::EMPTY_HEADER; self.max_headers];
+    let mut stack = [httparse::EMPTY_HEADER; STACK_HEADERS];
+    let mut heap;
+    let raw: &mut [httparse::Header<'_>] = if self.max_headers <= STACK_HEADERS {
+      &mut stack[.. self.max_headers]
+    } else {
+      heap = vec![httparse::EMPTY_HEADER; self.max_headers];
+      &mut heap
+    };
     let mut all;
-    let mut req = httparse::Request::new(&mut raw);
+    let mut req = httparse::Request::new(raw);
     let mut parsed = req.parse(&self.buf);
     if parsed == Err(httparse::Error::TooManyHeaders) && self.underscores != UnderscoreAction::Allow
     {
@@ -432,7 +446,7 @@ impl Http1Server {
       return Err(CodecError::BadRequest("http1.codec_error"));
     }
 
-    let mut wire = HeaderMap::new();
+    let mut wire = HeaderMap::with_capacity(req.headers.len(), consumed);
     for h in req.headers.iter() {
       if self.underscores != UnderscoreAction::Allow && h.name.contains('_') {
         if self.underscores == UnderscoreAction::Reject {
@@ -472,7 +486,7 @@ impl Http1Server {
       !wire.has_token(b"connection", b"close")
     } && !wire.has_token(b"proxy-connection", b"close");
 
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::with_capacity(wire.len() + 5, consumed + path.len() + 64);
     for (k, v) in wire.iter() {
       headers.add_request_header(if k == b"host" { b":authority" } else { k }, v);
     }
@@ -645,8 +659,11 @@ impl ServerCodec for Http1Server {
         a.keep_alive = false;
       }
     }
-    out.extend_from_slice(
-      format!("HTTP/{version} {} {}\r\n", status, reason_phrase(status)).as_bytes(),
+    let _ = write!(
+      out,
+      "HTTP/{version} {} {}\r\n",
+      status,
+      reason_phrase(status)
     );
     for (k, v) in headers.iter() {
       if !k.starts_with(b":") {

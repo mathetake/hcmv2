@@ -903,8 +903,9 @@ fn weighted_and_header_clusters() {
     }))
   };
   let t = one_route(route(prefix("/"), weighted(None)));
-  let cluster =
-    |t: &RouteTable, h: &HeaderMap, random| t.route(h, random).unwrap().cluster.unwrap();
+  let cluster = |t: &RouteTable, h: &HeaderMap, random| {
+    t.route(h, random).unwrap().cluster.unwrap().to_string()
+  };
   assert_eq!(cluster(&t, &req("a", "/"), 29), "a");
   assert_eq!(cluster(&t, &req("a", "/"), 30), "c");
   assert_eq!(cluster(&t, &req("a", "/"), 129), "a");
@@ -961,7 +962,11 @@ fn runtime_overrides_weighted_cluster_weights() {
       )));
     })),
   ));
-  let cluster = |random| t.route(&req("a", "/"), random).and_then(|s| s.cluster);
+  let cluster = |random| {
+    t.route(&req("a", "/"), random)
+      .and_then(|s| s.cluster)
+      .map(|c| c.to_string())
+  };
   assert_eq!(cluster(29).as_deref(), Some("a"));
   assert_eq!(cluster(30).as_deref(), Some("b"));
   with_values(&[("rt.a", Value::Int(1)), ("rt.b", Value::Int(1))], || {
@@ -1028,6 +1033,7 @@ fn weighted_clusters_may_be_picked_with_the_hash_policy() {
       .unwrap()
       .cluster
       .unwrap()
+      .to_string()
   };
   let by_hash = |key: &[u8]| ["a", "b", "c"][(hash::xxh64(key, 0) % 3) as usize];
   let user = PolicySpecifier::Header(with(|h: &mut Header| h.header_name = "x-user".into()));
@@ -1157,7 +1163,7 @@ fn cluster_specifier_plugins_name_the_cluster() {
     if let Some(v) = env {
       h.add(b"x-env", v.as_bytes());
     }
-    t.route(&h, 0).map(|s| s.cluster)
+    t.route(&h, 0).map(|s| s.cluster.map(|c| c.to_string()))
   };
   assert_eq!(
     cluster("/named", Some("prod")),
@@ -2243,7 +2249,9 @@ fn virtual_host_matchers() {
     if let Some(v) = tenant {
       h.add(b"x-tenant", v.as_bytes());
     }
-    t.route(&h, 0).and_then(|s| s.cluster)
+    t.route(&h, 0)
+      .and_then(|s| s.cluster)
+      .map(|c| c.to_string())
   };
   assert_eq!(cluster("/api/x", Some("a")).as_deref(), Some("api"));
   assert_eq!(cluster("/x", Some("a")).as_deref(), Some("a"));
@@ -2541,13 +2549,14 @@ mod metadata_matches {
         .unwrap()
         .cluster
         .unwrap()
+        .to_string()
     };
     assert_eq!(pick(&sample()), "tagged");
     assert_eq!(pick(&Metadata::default()), "plain");
     let mut partial = Metadata::default();
     metadata::set(&mut partial, "ns", "s", Kind::StringValue("v".into()));
     assert_eq!(pick(&partial), "plain", "every matcher must match");
-    assert_eq!(t.route(&h, 0).unwrap().cluster.unwrap(), "plain");
+    assert_eq!(t.route(&h, 0).unwrap().cluster.unwrap().as_ref(), "plain");
   }
 }
 
@@ -2646,6 +2655,7 @@ mod filter_state_matches {
         .unwrap()
         .cluster
         .unwrap()
+        .to_string()
     };
     let mut s = FilterState::default();
     assert_eq!(pick(&s), "plain");
@@ -2653,7 +2663,7 @@ mod filter_state_matches {
     assert_eq!(pick(&s), "plain", "every matcher must match");
     s.set("b", Object::Bytes(b"2".to_vec()), LifeSpan::FilterChain);
     assert_eq!(pick(&s), "tagged");
-    assert_eq!(t.route(&h, 0).unwrap().cluster.unwrap(), "plain");
+    assert_eq!(t.route(&h, 0).unwrap().cluster.unwrap().as_ref(), "plain");
   }
 }
 
@@ -4047,7 +4057,7 @@ fn snapshots_outlive_replaced_tables() {
   routes.replace(one_route(route(prefix("/"), to("new"))));
   let after = routes.snapshot();
   let cluster = |t: &RouteTable| match decide(t, &mut req("h", "/")) {
-    Decision::Forward { cluster, .. } => cluster,
+    Decision::Forward { cluster, .. } => cluster.to_string(),
     _ => panic!("not forwarded"),
   };
   assert_eq!(cluster(&before), "old");

@@ -337,7 +337,7 @@ struct MaxStreamDuration {
 type Plugins = HashMap<String, ClusterPlugin>;
 
 enum Clusters {
-  Name(String),
+  Name(Arc<str>),
   Header(Vec<u8>),
   /// A cluster specifier plugin, which may name no cluster.
   Plugin(ClusterPlugin),
@@ -349,7 +349,7 @@ enum Clusters {
 }
 
 struct WeightedCluster {
-  name: String,
+  name: Arc<str>,
   /// The request header that names the cluster in place of `name`; only its first value counts.
   header: Option<Vec<u8>>,
   weight: u64,
@@ -587,9 +587,9 @@ impl WeightedCluster {
     }
   }
 
-  fn cluster_name(&self, headers: &HeaderMap) -> String {
+  fn cluster_name(&self, headers: &HeaderMap) -> Arc<str> {
     match &self.header {
-      Some(h) => String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned(),
+      Some(h) => String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into(),
       None => self.name.clone(),
     }
   }
@@ -602,7 +602,7 @@ pub struct Selected {
   /// `None` for the virtual host's TLS redirect, Envoy's `SslRedirectRoute`.
   route: Option<usize>,
   weighted: Option<usize>,
-  cluster: Option<String>,
+  cluster: Option<Arc<str>>,
 }
 
 impl Selected {
@@ -662,7 +662,7 @@ pub enum StreamDuration {
 pub enum Decision {
   /// Send the request, as the route changed it, to the cluster.
   Forward {
-    cluster: String,
+    cluster: Arc<str>,
     timeouts: Timeouts,
     /// The request's retries, if it may be retried.
     retry: Option<RetryState>,
@@ -927,7 +927,7 @@ impl RouteTable {
         Clusters::Name(c) => (None, Some(c.clone())),
         Clusters::Header(h) => (
           None,
-          Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned()),
+          Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into()),
         ),
         Clusters::Plugin(p) => (None, plugin_cluster(p, headers, stream.filter_state)),
         Clusters::Weighted { clusters, .. } => {
@@ -964,7 +964,7 @@ impl RouteTable {
     match &f.clusters {
       Clusters::Name(_) => {},
       Clusters::Header(h) => {
-        s.cluster = Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into_owned())
+        s.cluster = Some(String::from_utf8_lossy(headers.get(h).unwrap_or_default()).into())
       },
       Clusters::Plugin(p) => s.cluster = plugin_cluster(p, headers, filter_state),
       Clusters::Weighted { clusters, .. } => {
@@ -2334,13 +2334,16 @@ fn plugin_cluster(
   p: &ClusterPlugin,
   headers: &HeaderMap,
   filter_state: Option<&FilterState>,
-) -> Option<String> {
+) -> Option<Arc<str>> {
   match p {
     ClusterPlugin::Null => None,
-    ClusterPlugin::Matcher(m) => Some(m.cluster(Data {
-      headers,
-      filter_state,
-    })),
+    ClusterPlugin::Matcher(m) => Some(
+      m.cluster(Data {
+        headers,
+        filter_state,
+      })
+      .into(),
+    ),
   }
 }
 
@@ -2354,7 +2357,7 @@ impl Forward {
   ) -> Result<Self, String> {
     let route_metadata = lb_metadata(&ra.metadata_match);
     let clusters = match &ra.cluster_specifier {
-      Some(ClusterSpecifier::Cluster(c)) => Clusters::Name(c.clone()),
+      Some(ClusterSpecifier::Cluster(c)) => Clusters::Name(c.as_str().into()),
       Some(ClusterSpecifier::ClusterHeader(h)) => {
         Clusters::Header(h.to_ascii_lowercase().into_bytes())
       },
@@ -2371,7 +2374,7 @@ impl Forward {
             _ => {},
           }
           clusters.push(WeightedCluster {
-            name: c.name.clone(),
+            name: c.name.as_str().into(),
             header: (!c.cluster_header.is_empty())
               .then(|| c.cluster_header.to_ascii_lowercase().into_bytes()),
             weight: c.weight.as_ref().map_or(0, |w| u64::from(w.value)),

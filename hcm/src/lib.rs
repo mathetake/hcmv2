@@ -434,7 +434,7 @@ impl HcmFilter {
     let mut downstream = self.connection.downstream().clone();
     downstream.requested_server_name = envoy
       .get_requested_server_name()
-      .map(|s| String::from_utf8_lossy(s.as_slice()).into_owned())
+      .map(|s| String::from_utf8_lossy(s.as_slice()).into())
       .unwrap_or_default();
     downstream.peer_certificate_presented = downstream.ssl
       && envoy
@@ -1496,7 +1496,46 @@ pub(crate) mod alloc_count {
       .take(3)
       .map(|l| l.split_once(": ").map_or(l, |x| x.1).trim())
       .collect();
-    let key = frames.join(" < ");
+    let key = if frames.is_empty() {
+      trace
+        .lines()
+        .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        .filter(|l| !l.contains("alloc_count") && !l.contains("backtrace"))
+        .filter(|l| {
+          ![
+            "alloc::",
+            "core::",
+            "raw_vec",
+            "__rust",
+            "grow",
+            "reserve",
+            "to_vec",
+            "with_capacity",
+            "alloc_impl",
+            "allocate",
+            "realloc",
+            "RawVec",
+            "extend",
+            "spec_",
+            "from_iter",
+            "clone",
+            "record",
+            "to_owned",
+            "{closure",
+            "map",
+            "call_once",
+            "__rust",
+          ]
+          .iter()
+          .any(|p| l.contains(p))
+        })
+        .take(4)
+        .map(|l| l.split_once(": ").map_or(l, |x| x.1).trim())
+        .collect::<Vec<_>>()
+        .join(" < ")
+    } else {
+      frames.join(" < ")
+    };
     let mut sites = SITES.lock().unwrap();
     match sites.iter_mut().find(|(k, _)| *k == key) {
       Some(s) => s.1 += 1,

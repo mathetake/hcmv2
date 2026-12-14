@@ -6,7 +6,7 @@ use crate::codec::StreamId;
 use crate::filter::{HttpCallout, HttpCalloutError};
 use crate::filter_state::FilterState;
 use crate::format::{Context, StreamInfo, Timing, UpstreamHost};
-use crate::headers::HeaderMap;
+use crate::headers::{HeaderMap, NO_HEADERS};
 use crate::local_reply::LocalReplyConfig;
 use crate::metadata::Metadata;
 use crate::request_headers::Certificates;
@@ -919,10 +919,11 @@ impl StreamState {
       return;
     };
     if table.is_route_entry(&selected) {
-      let request = self.request_headers.clone().unwrap_or_default();
-      self.with_reply_info(details, |info| {
-        table.finalize_response_headers(&selected, h, &request, info)
-      });
+      self.route();
+      let mut info = self.route_info();
+      info.response_code_details = Some(details);
+      let request = self.request_headers.as_ref().unwrap_or(&NO_HEADERS);
+      table.finalize_response_headers(&selected, h, request, &info);
     }
   }
 
@@ -939,14 +940,15 @@ impl StreamState {
     let Some(config) = self.local_reply_config.clone() else {
       return b"text/plain".to_vec();
     };
-    let request = self.request_headers.clone().unwrap_or_default();
     let random = self.info.random.clone();
     let mut random = move || random.as_ref().map_or(0, |r| r());
-    let content_type = self.with_reply_info(details, |info| {
-      config
-        .rewrite(&request, h, info, code, body, &mut random)
-        .content_type
-    });
+    self.route();
+    let mut info = self.route_info();
+    info.response_code_details = Some(details);
+    let request = self.request_headers.as_ref().unwrap_or(&NO_HEADERS);
+    let content_type = config
+      .rewrite(request, h, &info, code, body, &mut random)
+      .content_type;
     self.info.response_code = Some(*code);
     content_type
   }
@@ -967,14 +969,6 @@ impl StreamState {
       info.cluster = None;
     }
     info
-  }
-
-  /// What formats see while a local reply with `details` is prepared.
-  fn with_reply_info<R>(&mut self, details: &str, f: impl FnOnce(&StreamInfo) -> R) -> R {
-    self.route();
-    let mut info = self.route_info();
-    info.response_code_details = Some(details);
-    f(&info)
   }
 
   /// Writes the stream's access logs, as of its end.

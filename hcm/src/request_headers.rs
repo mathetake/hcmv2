@@ -27,7 +27,7 @@ pub struct DownstreamConnection {
   pub peer_certificate_presented: bool,
   pub id: u64,
   /// The SNI of a TLS connection.
-  pub requested_server_name: String,
+  pub requested_server_name: Arc<str>,
   /// What the handshake of a TLS connection settled.
   pub certificates: Option<Arc<Certificates>>,
   /// The listener's `traffic_direction` is `OUTBOUND`.
