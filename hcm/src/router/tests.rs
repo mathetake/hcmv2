@@ -1955,8 +1955,8 @@ fn weighted_cluster_host_rewrite_comes_first() {
   assert!(t.is_route_entry(&s));
   let mut response = HeaderMap::new();
   t.finalize_response_headers(&s, &mut response, &h, &StreamInfo::default());
-  assert_eq!(response.entries()[0].0, b"x-w-resp");
-  assert_eq!(response.entries()[1].0, b"x-r-resp");
+  assert_eq!(response.pairs()[0].0, b"x-w-resp");
+  assert_eq!(response.pairs()[1].0, b"x-r-resp");
 
   let t = weighted(Some("route.com"));
   let mut h = req("orig.com", "/");

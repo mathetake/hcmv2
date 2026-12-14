@@ -182,7 +182,7 @@ fn expect(h: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 fn request_headers(cb: &FakeCallbacks) -> Vec<(String, String)> {
-  pairs(cb.request_headers.as_ref().unwrap().entries())
+  pairs(&cb.request_headers.as_ref().unwrap().pairs())
 }
 
 /// Sends `cb`'s request to `f` with no body, which answers it with `result`.
@@ -869,7 +869,7 @@ fn allowed_requests_take_the_service_headers() {
     HeadersStatus::Continue
   );
   assert_eq!(
-    pairs(cb.response_headers.as_ref().unwrap().entries()),
+    pairs(&cb.response_headers.as_ref().unwrap().pairs()),
     expect(&[(":status", "200"), ("x-client", "c")])
   );
   assert_eq!(cb.cleared_route_cache, 0);

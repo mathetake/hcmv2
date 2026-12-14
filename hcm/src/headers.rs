@@ -1,15 +1,61 @@
 //! An ordered, multi-valued header map with the same ordering rules as Envoy's `HeaderMapImpl`:
 //! names are stored lower-cased, and pseudo-headers (names starting with `:`) are kept ahead of
 //! regular headers in insertion order.
+//!
+//! The bytes of every name and value live in one buffer, which the entries index, so a map costs
+//! two allocations to build or clone, however many headers it has. Replaced and removed bytes stay
+//! in the buffer as garbage until there is enough of it to compact.
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+  key: u32,
+  key_len: u32,
+  value: u32,
+  value_len: u32,
+}
+
+#[derive(Clone, Default)]
 pub struct HeaderMap {
-  entries: Vec<(Vec<u8>, Vec<u8>)>,
+  data: Vec<u8>,
+  entries: Vec<Entry>,
+  /// The bytes of `data` that no entry uses.
+  garbage: usize,
+}
+
+impl PartialEq for HeaderMap {
+  fn eq(&self, other: &Self) -> bool {
+    self.iter().eq(other.iter())
+  }
+}
+
+impl Eq for HeaderMap {}
+
+impl std::fmt::Debug for HeaderMap {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("HeaderMap")
+      .field(
+        "entries",
+        &self
+          .iter()
+          .map(|(k, v)| (String::from_utf8_lossy(k), String::from_utf8_lossy(v)))
+          .collect::<Vec<_>>(),
+      )
+      .finish()
+  }
 }
 
 impl HeaderMap {
   pub fn new() -> Self {
     Self::default()
+  }
+
+  /// A map with room for `headers` headers of `bytes` bytes in all.
+  pub fn with_capacity(headers: usize, bytes: usize) -> Self {
+    Self {
+      data: Vec::with_capacity(bytes),
+      entries: Vec::with_capacity(headers),
+      garbage: 0,
+    }
   }
 
   pub fn len(&self) -> usize {
@@ -20,32 +66,54 @@ impl HeaderMap {
     self.entries.is_empty()
   }
 
-  pub fn entries(&self) -> &[(Vec<u8>, Vec<u8>)] {
-    &self.entries
+  fn key_of(&self, e: &Entry) -> &[u8] {
+    &self.data[e.key as usize .. (e.key + e.key_len) as usize]
+  }
+
+  fn value_of(&self, e: &Entry) -> &[u8] {
+    &self.data[e.value as usize .. (e.value + e.value_len) as usize]
+  }
+
+  /// The headers as owned name and value pairs.
+  pub fn pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+    self.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect()
   }
 
   pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
     self
       .entries
       .iter()
-      .map(|(k, v)| (k.as_slice(), v.as_slice()))
+      .map(|e| (self.key_of(e), self.value_of(e)))
   }
 
   fn pseudo_end(&self) -> usize {
     self
       .entries
       .iter()
-      .position(|(k, _)| !k.starts_with(b":"))
+      .position(|e| self.data[e.key as usize] != b':' || e.key_len == 0)
       .unwrap_or(self.entries.len())
   }
 
+  /// Appends `key`, lower-cased, and `value` to the buffer.
+  fn push_bytes(&mut self, key: &[u8], value: &[u8]) -> Entry {
+    let start = self.data.len();
+    self.data.extend(key.iter().map(u8::to_ascii_lowercase));
+    self.data.extend_from_slice(value);
+    Entry {
+      key: start as u32,
+      key_len: key.len() as u32,
+      value: (start + key.len()) as u32,
+      value_len: value.len() as u32,
+    }
+  }
+
   pub fn add(&mut self, key: &[u8], value: &[u8]) {
-    let key = key.to_ascii_lowercase();
-    if key.starts_with(b":") {
+    let entry = self.push_bytes(key, value);
+    if key.first() == Some(&b':') {
       let at = self.pseudo_end();
-      self.entries.insert(at, (key, value.to_vec()));
+      self.entries.insert(at, entry);
     } else {
-      self.entries.push((key, value.to_vec()));
+      self.entries.push(entry);
     }
   }
 
@@ -56,15 +124,64 @@ impl HeaderMap {
     self.add(key, value);
   }
 
+  /// Gives the entry at `pos` the value `value`, in place when it fits.
+  fn replace_value(&mut self, pos: usize, value: &[u8]) {
+    let e = self.entries[pos];
+    if value.len() <= e.value_len as usize {
+      let at = e.value as usize;
+      self.data[at .. at + value.len()].copy_from_slice(value);
+      self.garbage += e.value_len as usize - value.len();
+      self.entries[pos].value_len = value.len() as u32;
+    } else {
+      self.garbage += e.value_len as usize;
+      self.entries[pos].value = self.data.len() as u32;
+      self.entries[pos].value_len = value.len() as u32;
+      self.data.extend_from_slice(value);
+    }
+    self.compact_if_needed();
+  }
+
+  /// Appends `delimiter` and `value` to the value of the entry at `pos`.
+  fn extend_value(&mut self, pos: usize, delimiter: &[u8], value: &[u8]) {
+    let e = self.entries[pos];
+    let start = self.data.len();
+    self
+      .data
+      .extend_from_within(e.value as usize .. (e.value + e.value_len) as usize);
+    self.data.extend_from_slice(delimiter);
+    self.data.extend_from_slice(value);
+    self.garbage += e.value_len as usize;
+    self.entries[pos].value = start as u32;
+    self.entries[pos].value_len = (self.data.len() - start) as u32;
+    self.compact_if_needed();
+  }
+
+  fn compact_if_needed(&mut self) {
+    if self.garbage < 256 || self.garbage * 2 < self.data.len() {
+      return;
+    }
+    let mut data = Vec::with_capacity(self.data.len() - self.garbage);
+    for e in &mut self.entries {
+      let key = data.len();
+      data.extend_from_slice(&self.data[e.key as usize .. (e.key + e.key_len) as usize]);
+      let value = data.len();
+      data.extend_from_slice(&self.data[e.value as usize .. (e.value + e.value_len) as usize]);
+      e.key = key as u32;
+      e.value = value as u32;
+    }
+    self.data = data;
+    self.garbage = 0;
+  }
+
   /// Replaces the value of the first `key` in place, or adds it. Used for pseudo-headers and
   /// framing headers that keep their position, as Envoy's inline `setReference*` setters do.
   pub fn set_in_place(&mut self, key: &[u8], value: &[u8]) {
     if let Some(pos) = self.position(key) {
-      self.entries[pos].1 = value.to_vec();
+      self.replace_value(pos, value);
       let mut i = pos + 1;
       while i < self.entries.len() {
-        if self.entries[i].0.eq_ignore_ascii_case(key) {
-          self.entries.remove(i);
+        if self.key_of(&self.entries[i]).eq_ignore_ascii_case(key) {
+          self.remove_at(i);
         } else {
           i += 1;
         }
@@ -74,18 +191,18 @@ impl HeaderMap {
     }
   }
 
+  fn remove_at(&mut self, i: usize) {
+    let e = self.entries.remove(i);
+    self.garbage += (e.key_len + e.value_len) as usize;
+  }
+
   /// Adds a header Envoy keeps inline: a repeated value joins the first after `,`, as
   /// `HeaderMapImpl::addCopy` does for inline headers. An empty repeated value is dropped.
   pub fn add_inline(&mut self, key: &[u8], value: &[u8]) {
     match self.position(key) {
       Some(_) if value.is_empty() => {},
-      Some(pos) => {
-        let v = &mut self.entries[pos].1;
-        if !v.is_empty() {
-          v.push(b',');
-        }
-        v.extend_from_slice(value);
-      },
+      Some(pos) if self.entries[pos].value_len == 0 => self.replace_value(pos, value),
+      Some(pos) => self.extend_value(pos, b",", value),
       None => self.add(key, value),
     }
   }
@@ -121,53 +238,65 @@ impl HeaderMap {
   /// inline `append*` setters do.
   pub fn append_value(&mut self, key: &[u8], value: &[u8], delimiter: &[u8]) {
     match self.position(key) {
-      Some(pos) if !self.entries[pos].1.is_empty() => {
-        let v = &mut self.entries[pos].1;
-        v.extend_from_slice(delimiter);
-        v.extend_from_slice(value);
-      },
-      Some(pos) => self.entries[pos].1 = value.to_vec(),
+      Some(pos) if self.entries[pos].value_len != 0 => self.extend_value(pos, delimiter, value),
+      Some(pos) => self.replace_value(pos, value),
       None => self.add(key, value),
     }
   }
 
   pub fn remove(&mut self, key: &[u8]) -> bool {
     let before = self.entries.len();
-    self.entries.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+    self.remove_if(|k| k.eq_ignore_ascii_case(key));
     before != self.entries.len()
   }
 
   /// Removes the headers whose names `f` picks.
   pub fn remove_if(&mut self, mut f: impl FnMut(&[u8]) -> bool) {
-    self.entries.retain(|(k, _)| !f(k));
+    let (data, garbage) = (&self.data, &mut self.garbage);
+    let before = self.entries.len();
+    self.entries.retain(|e| {
+      let key = &data[e.key as usize .. (e.key + e.key_len) as usize];
+      let drop = f(key);
+      if drop {
+        *garbage += (e.key_len + e.value_len) as usize;
+      }
+      !drop
+    });
+    if before != self.entries.len() {
+      self.compact_if_needed();
+    }
   }
 
   fn position(&self, key: &[u8]) -> Option<usize> {
     self
       .entries
       .iter()
-      .position(|(k, _)| k.eq_ignore_ascii_case(key))
+      .position(|e| self.key_of(e).eq_ignore_ascii_case(key))
   }
 
   pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-    self.get_nth(key, 0)
+    self
+      .entries
+      .iter()
+      .find(|e| self.key_of(e).eq_ignore_ascii_case(key))
+      .map(|e| self.value_of(e))
   }
 
   pub fn get_nth(&self, key: &[u8], index: usize) -> Option<&[u8]> {
     self
       .entries
       .iter()
-      .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+      .filter(|e| self.key_of(e).eq_ignore_ascii_case(key))
       .nth(index)
-      .map(|(_, v)| v.as_slice())
+      .map(|e| self.value_of(e))
   }
 
   pub fn get_all(&self, key: &[u8]) -> Vec<&[u8]> {
     self
       .entries
       .iter()
-      .filter(|(k, _)| k.eq_ignore_ascii_case(key))
-      .map(|(_, v)| v.as_slice())
+      .filter(|e| self.key_of(e).eq_ignore_ascii_case(key))
+      .map(|e| self.value_of(e))
       .collect()
   }
 
@@ -175,7 +304,7 @@ impl HeaderMap {
     self
       .entries
       .iter()
-      .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+      .filter(|e| self.key_of(e).eq_ignore_ascii_case(key))
       .count()
   }
 
@@ -186,17 +315,17 @@ impl HeaderMap {
   /// Returns whether any comma-separated token of any `key` value equals `token`,
   /// case-insensitively.
   pub fn has_token(&self, key: &[u8], token: &[u8]) -> bool {
-    self.get_all(key).iter().any(|v| {
+    self.get_all(key).into_iter().any(|v| {
       v.split(|b| *b == b',')
         .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
     })
   }
 }
 
-
 fn is_inline(list: &[&str], key: &[u8]) -> bool {
-  let key = key.to_ascii_lowercase();
-  list.binary_search_by(|n| n.as_bytes().cmp(&key)).is_ok()
+  list
+    .binary_search_by(|n| n.bytes().cmp(key.iter().map(u8::to_ascii_lowercase)))
+    .is_ok()
 }
 
 /// The request headers Envoy keeps inline: its built-in ones and those its extensions register
@@ -322,7 +451,7 @@ mod tests {
     h.add_request_header(b"date", b"d1");
     h.add_request_header(b"date", b"d2");
     assert_eq!(
-      h.entries(),
+      h.pairs(),
       [
         (b"cache-control".to_vec(), b"a,b".to_vec()),
         (b"x-other".to_vec(), b"1".to_vec()),
@@ -373,8 +502,8 @@ mod tests {
     h.add(b"a", b"3");
     h.set(b"A", b"4");
     assert_eq!(
-      h.entries(),
-      &[
+      h.pairs(),
+      [
         (b"b".to_vec(), b"2".to_vec()),
         (b"a".to_vec(), b"4".to_vec())
       ]
@@ -389,14 +518,51 @@ mod tests {
     h.add(b"a", b"3");
     h.set_in_place(b"a", b"4");
     assert_eq!(
-      h.entries(),
-      &[
+      h.pairs(),
+      [
         (b"a".to_vec(), b"4".to_vec()),
         (b"b".to_vec(), b"2".to_vec())
       ]
     );
     h.set_in_place(b"c", b"5");
     assert_eq!(h.get(b"c"), Some(&b"5"[..]));
+  }
+
+  #[test]
+  fn compaction_keeps_order_and_values() {
+    let mut h = HeaderMap::new();
+    h.add(b":path", b"/");
+    for i in 0 .. 50 {
+      h.add(format!("x-{i}").as_bytes(), &[b'a'; 40]);
+    }
+    for round in 0 .. 20 {
+      h.set_in_place(b"x-3", &vec![b'0' + (round % 10) as u8; 100 + round]);
+      h.append_value(b"x-4", b"more", b",");
+    }
+    for i in 10 .. 50 {
+      h.remove(format!("x-{i}").as_bytes());
+    }
+    assert!(h.garbage < h.data.len());
+    assert_eq!(h.len(), 11);
+    assert_eq!(h.iter().next().unwrap().0, b":path");
+    assert_eq!(h.get(b"x-3").unwrap().len(), 119);
+    assert_eq!(h.get(b"x-4").unwrap().len(), 40 + 20 * 5);
+    assert_eq!(h.get(b"x-9"), Some(&[b'a'; 40][..]));
+    assert_eq!(h.clone(), h);
+  }
+
+  #[test]
+  fn shorter_values_replace_in_place_and_empty_values_work() {
+    let mut h = HeaderMap::new();
+    h.add(b"a", b"long-value");
+    h.set_in_place(b"a", b"x");
+    assert_eq!(h.get(b"a"), Some(&b"x"[..]));
+    h.set_in_place(b"a", b"");
+    assert_eq!(h.get(b"a"), Some(&b""[..]));
+    h.append_value(b"a", b"v", b",");
+    assert_eq!(h.get(b"a"), Some(&b"v"[..]));
+    h.add(b"", b"empty-name");
+    assert_eq!(h.get(b""), Some(&b"empty-name"[..]));
   }
 
   #[test]

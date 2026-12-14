@@ -206,7 +206,7 @@ fn pairs(p: &[(&str, &str)]) -> Vec<(String, String)> {
 fn upstream_response(f: &mut dyn HttpFilter, cb: &mut FakeCallbacks) -> Vec<(String, String)> {
   cb.response_headers = Some(map(&[(":status", "200"), ("content-type", "text/html")]));
   assert_eq!(f.on_response_headers(cb, false), HeadersStatus::Continue);
-  strs(cb.response_headers.as_ref().unwrap().entries())
+  strs(&cb.response_headers.as_ref().unwrap().pairs())
 }
 
 #[test]

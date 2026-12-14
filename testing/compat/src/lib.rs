@@ -4539,5 +4539,5 @@ pub fn module_dir() -> PathBuf {
     || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
     PathBuf::from,
   );
-  target.join("debug")
+  target.join(std::env::var("HCM_PROFILE").unwrap_or_else(|_| "debug".to_string()))
 }

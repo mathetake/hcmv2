@@ -118,7 +118,7 @@ fn response_headers(
   }
   cb.response_headers = Some(h);
   f.on_response_headers(cb, false);
-  super::pairs(cb.response_headers.as_ref().unwrap().entries())
+  super::pairs(&cb.response_headers.as_ref().unwrap().pairs())
 }
 
 #[test]

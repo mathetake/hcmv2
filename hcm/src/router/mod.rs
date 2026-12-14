@@ -1436,7 +1436,7 @@ impl RouteTable {
     Decision::Reply {
       status,
       body,
-      headers: response.entries().to_vec(),
+      headers: response.pairs(),
       details: "direct_response",
     }
   }

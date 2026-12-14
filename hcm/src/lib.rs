@@ -1440,3 +1440,89 @@ mod tests {
     assert!(e.contains("no implementation for type URL"), "{e}");
   }
 }
+
+/// Counts the allocations of the unit tests, for the cost benchmarks.
+#[cfg(test)]
+pub(crate) mod alloc_count {
+  use std::alloc::{GlobalAlloc, Layout, System};
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  static ALLOCS: AtomicU64 = AtomicU64::new(0);
+  static BYTES: AtomicU64 = AtomicU64::new(0);
+
+  struct Counting;
+
+  unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+      record(layout.size());
+      ALLOCS.fetch_add(1, Ordering::Relaxed);
+      BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+      System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+      System.dealloc(ptr, layout)
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+      record(new_size);
+      ALLOCS.fetch_add(1, Ordering::Relaxed);
+      BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+      System.realloc(ptr, layout, new_size)
+    }
+  }
+
+  #[global_allocator]
+  static GLOBAL: Counting = Counting;
+
+  static SITES: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+  static TRACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+  thread_local! {
+    static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  }
+
+  fn record(size: usize) {
+    if !TRACING.load(Ordering::Relaxed) || BUSY.replace(true) {
+      return;
+    }
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let frames: Vec<&str> = trace
+      .lines()
+      .filter(|l| {
+        l.trim_start().starts_with(|c: char| c.is_ascii_digit()) && l.contains("hcm_v2::")
+      })
+      .filter(|l| !l.contains("alloc_count") && !l.contains("::tests::") && !l.contains("alloc::"))
+      .take(3)
+      .map(|l| l.split_once(": ").map_or(l, |x| x.1).trim())
+      .collect();
+    let key = frames.join(" < ");
+    let mut sites = SITES.lock().unwrap();
+    match sites.iter_mut().find(|(k, _)| *k == key) {
+      Some(s) => s.1 += 1,
+      None => sites.push((key, 1)),
+    }
+    let _ = size;
+    BUSY.set(false);
+  }
+
+  /// Runs `f` and prints the places that allocated most.
+  pub fn trace(rounds: u64, f: impl FnOnce()) {
+    TRACING.store(true, Ordering::Relaxed);
+    f();
+    TRACING.store(false, Ordering::Relaxed);
+    let mut sites = SITES.lock().unwrap();
+    sites.sort_by_key(|a| std::cmp::Reverse(a.1));
+    for (k, n) in sites.iter().take(40) {
+      println!("{:>6.1}/req  {k}", *n as f64 / rounds as f64);
+    }
+    sites.clear();
+  }
+
+  pub fn snapshot() -> (u64, u64) {
+    (
+      ALLOCS.load(Ordering::Relaxed),
+      BYTES.load(Ordering::Relaxed),
+    )
+  }
+}

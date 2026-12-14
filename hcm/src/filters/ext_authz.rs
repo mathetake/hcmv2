@@ -1421,7 +1421,7 @@ impl Filter {
     }
     HttpCallout {
       cluster: client.cluster.clone(),
-      headers: headers.entries().to_vec(),
+      headers: headers.pairs(),
       body: payload,
       timeout_ms: client.timeout_ms,
       skip_xff: true,

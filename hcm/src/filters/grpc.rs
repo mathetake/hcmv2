@@ -120,7 +120,7 @@ impl GrpcClient {
     base64_escape_bin_headers(&mut headers);
     HttpCallout {
       cluster: self.cluster.clone(),
-      headers: headers.entries().to_vec(),
+      headers: headers.pairs(),
       body: Vec::new(),
       timeout_ms: self.timeout_ms,
       skip_xff: self.skip_envoy_headers,

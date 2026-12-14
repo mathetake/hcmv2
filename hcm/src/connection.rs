@@ -19031,4 +19031,117 @@ content-length: 10
       assert!(!t.concat().contains("DOWN:"), "{t:?}");
     }
   }
+
+  /// The cost of a request in the connection alone, with no I/O: run with
+  /// `cargo test --release -p hcm_v2 --lib -- --ignored --nocapture --test-threads=1 perf::`.
+  mod perf {
+    use super::*;
+    use crate::alloc_count;
+    use std::time::Instant;
+
+    fn measure(name: &str, behaviors: Vec<Behavior>, request: &[u8], response: &[u8]) {
+      let (mut c, ..) = connection_with_chain(behaviors, route_to("backend"), test_settings());
+      c.start();
+      let mut id = 0;
+      let mut round = |c: &mut Connection| {
+        id += 1;
+        let a = c.on_downstream_data(request, false);
+        assert!(!a.is_empty());
+        c.on_upstream_ready(id);
+        let a = c.on_upstream_data(id, response, false);
+        assert!(!a.is_empty());
+      };
+      for _ in 0 .. 2000 {
+        round(&mut c);
+      }
+      const N: u64 = 20000;
+      let (allocs, bytes) = alloc_count::snapshot();
+      let start = Instant::now();
+      for _ in 0 .. N {
+        round(&mut c);
+      }
+      let elapsed = start.elapsed();
+      let (a, b) = alloc_count::snapshot();
+      println!(
+        "{name:<28} {:>7} ns/req {:>5} allocs/req {:>7} bytes/req",
+        elapsed.as_nanos() as u64 / N,
+        (a - allocs) / N,
+        (b - bytes) / N
+      );
+    }
+
+    /// Where a plain GET and a GET with 30 headers allocate: `PERF_TRACE=1` with the benchmark.
+    #[test]
+    #[ignore]
+    fn allocation_sites() {
+      for (name, request) in [
+        ("get", GET.to_vec()),
+        (
+          "30 headers",
+          format!(
+            "GET / HTTP/1.1\r\nhost: h\r\n{}\r\n",
+            (0 .. 30)
+              .map(|i| format!("x-header-{i}: value-{i}\r\n"))
+              .collect::<String>()
+          )
+          .into_bytes(),
+        ),
+      ] {
+        let (mut c, ..) =
+          connection_with_chain(vec![Behavior::Pass], route_to("backend"), test_settings());
+        c.start();
+        let mut id = 0;
+        let mut round = |c: &mut Connection| {
+          id += 1;
+          c.on_downstream_data(&request, false);
+          c.on_upstream_ready(id);
+          c.on_upstream_data(id, OK, false);
+        };
+        for _ in 0 .. 50 {
+          round(&mut c);
+        }
+        println!("== {name}");
+        alloc_count::trace(100, || {
+          for _ in 0 .. 100 {
+            round(&mut c);
+          }
+        });
+      }
+    }
+
+    #[test]
+    #[ignore]
+    fn per_request_cost() {
+      let many: String = (0 .. 30)
+        .map(|i| format!("x-header-{i}: value-{i}\r\n"))
+        .collect();
+      let many = format!("GET / HTTP/1.1\r\nhost: h\r\n{many}\r\n");
+      let post = |n: usize| {
+        let mut r =
+          format!("POST / HTTP/1.1\r\nhost: h\r\ncontent-length: {n}\r\n\r\n").into_bytes();
+        r.extend(std::iter::repeat_n(b'x', n));
+        r
+      };
+      let body_response = |n: usize| {
+        let mut r = format!("HTTP/1.1 200 OK\r\ncontent-length: {n}\r\n\r\n").into_bytes();
+        r.extend(std::iter::repeat_n(b'y', n));
+        r
+      };
+      measure("get", vec![Behavior::Pass], GET, OK);
+      measure("get_5_filters", vec![Behavior::Pass; 5], GET, OK);
+      measure("get_30_headers", vec![Behavior::Pass], many.as_bytes(), OK);
+      measure(
+        "post_1k",
+        vec![Behavior::Pass],
+        &post(1024),
+        &body_response(1024),
+      );
+      measure(
+        "post_64k",
+        vec![Behavior::Pass],
+        &post(65536),
+        &body_response(65536),
+      );
+    }
+  }
 }
