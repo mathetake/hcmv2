@@ -2174,6 +2174,20 @@ const ROUTE_CONFIG: &str = r#"route_config:
         ep_skip:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+    - match: {prefix: "/ep/stream/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ep_stream:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ep/st/"}
+      route:
+        cluster: h2
+        regex_rewrite: {pattern: {regex: "^.*$"}, substitution: "/trailers"}
+      typed_per_filter_config:
+        ep_stream:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
     - match: {prefix: "/ep/off/"}
       route: {cluster: backend}
       typed_per_filter_config:
@@ -3401,6 +3415,13 @@ http_filters:
       response_header_mode: SKIP
       request_body_mode: BUFFERED
       response_body_mode: BUFFERED
+- name: ep_stream
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+    grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}
+    message_timeout: 0.3s
+    processing_mode: {{request_body_mode: STREAMED, response_body_mode: STREAMED}}
 - name: fault
   disabled: true
   typed_config:

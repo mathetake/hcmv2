@@ -21,7 +21,7 @@ use crate::filter::{
   TrailersStatus,
 };
 use crate::headers::HeaderMap;
-use crate::stream::{BodyKind, Direction, HeaderKind, LocalReplyRequest, StreamState};
+use crate::stream::{BodyKind, Direction, HeaderKind, LocalReplyRequest, Resume, StreamState};
 
 /// What reached the end of the chain, for the connection to send on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +105,8 @@ impl Held {
 #[derive(Debug, Default)]
 struct DirState {
   held: Vec<Held>,
+  /// Envoy's `end_stream_` of each filter: it saw the end of the stream in a body.
+  ended: Vec<bool>,
   started: bool,
   headers_emitted: bool,
   end_emitted: bool,
@@ -122,6 +124,7 @@ impl DirState {
   fn new(n: usize) -> Self {
     Self {
       held: (0 .. n).map(|_| Held::default()).collect(),
+      ended: vec![false; n],
       streaming: true,
       ..Default::default()
     }
@@ -639,7 +642,12 @@ impl FilterChain {
               Flow::Continue
             };
           }
-          let had_held = !held.is_empty();
+          // Data after the end of the stream the filter saw is not for it, nor the filters after.
+          if d.ended[pos] {
+            return Flow::Continue;
+          }
+          d.ended[pos] = eos;
+          let had_held = !d.held[pos].is_empty();
           self.enter_hook(dir, pos, true);
           let (status, data) = self.call_body(dir, idx, data, eos);
           let started = self.leave_hook(dir, pos);
@@ -727,6 +735,9 @@ impl FilterChain {
       };
       pos += 1;
     }
+    if matches!(frame, Frame::Data(..)) && self.dir(dir).end_emitted {
+      return Flow::Continue;
+    }
     self.emit(dir, frame, out);
     Flow::Continue
   }
@@ -755,19 +766,41 @@ impl FilterChain {
 
   fn process_continues(&mut self, out: &mut Vec<ChainOutput>) -> Flow {
     let requests = std::mem::take(&mut self.state.continue_requests);
-    for (dir, idx) in requests {
+    for (dir, idx, resume) in requests {
       if self.dir(dir).aborted || idx >= self.filters.len() {
         continue;
       }
       let pos = self.index(dir, idx);
-      if self.dir(dir).held[pos].is_empty() {
-        continue;
-      }
-      if self.release(dir, pos, out) == Flow::Abort {
+      let flow = match resume {
+        Resume::Continue if self.dir(dir).held[pos].is_empty() => continue,
+        Resume::Continue => self.release(dir, pos, out),
+        Resume::Headers(end_stream) => self.inject_headers(dir, pos, end_stream, out),
+        Resume::Data(data, end_stream) => {
+          if self.inject_headers(dir, pos, false, out) == Flow::Abort {
+            return Flow::Abort;
+          }
+          self.deliver(dir, pos + 1, Frame::Data(data, end_stream), out)
+        },
+      };
+      if flow == Flow::Abort {
         return Flow::Abort;
       }
     }
     Flow::Continue
+  }
+
+  /// Sends on the headers the filter at `pos` holds back, once, without what else it holds.
+  fn inject_headers(
+    &mut self,
+    dir: Direction,
+    pos: usize,
+    end_stream: bool,
+    out: &mut Vec<ChainOutput>,
+  ) -> Flow {
+    if self.dir_mut(dir).held[pos].headers.take().is_none() {
+      return Flow::Continue;
+    }
+    self.deliver(dir, pos + 1, Frame::Headers(end_stream), out)
   }
 
   /// Runs the frames of a filter's own response through the encoder filters, as Envoy's
@@ -888,7 +921,7 @@ impl FilterChain {
     self
       .state
       .continue_requests
-      .retain(|(d, _)| *d != Direction::Encode);
+      .retain(|(d, ..)| *d != Direction::Encode);
     let direct = self.encode.started;
     self.encode = DirState::new(self.filters.len());
     self.encode.started = true;
@@ -975,6 +1008,18 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn continue_encoding(&mut self) {
     self.state.request_continue(Direction::Encode, self.index);
+  }
+
+  fn inject_headers(&mut self, direction: Direction, end_stream: bool) {
+    self
+      .state
+      .request_resume(direction, self.index, Resume::Headers(end_stream));
+  }
+
+  fn inject_data(&mut self, direction: Direction, data: Vec<u8>, end_stream: bool) {
+    self
+      .state
+      .request_resume(direction, self.index, Resume::Data(data, end_stream));
   }
 
   fn clear_route_cache(&mut self) {
@@ -1712,6 +1757,204 @@ mod tests {
       vec![ChainOutput::ResponseHeaders { end_stream: true }]
     );
     assert!(take(&log).contains(&"a:local_reply(503,,false)".to_string()));
+  }
+
+  /// A hook that runs `f` with the number of the event, from 1.
+  fn on_events(f: impl Fn(&mut dyn FilterCallbacks, u32) + 'static) -> Option<Hook> {
+    let n = std::cell::Cell::new(0);
+    hook(move |cb, name, _| {
+      if name == "scheduled" {
+        n.set(n.get() + 1);
+        f(cb, n.get());
+      }
+    })
+  }
+
+  #[test]
+  fn injected_data_follows_the_held_headers() {
+    let (mut c, log) = chain(vec![
+      Script {
+        request_headers: vec![HeadersStatus::StopIteration],
+        request_body: vec![DataStatus::StopIterationNoBuffer; 2],
+        hook: on_events(|cb, n| match n {
+          1 => cb.inject_data(Direction::Decode, b"X".to_vec(), false),
+          _ => {
+            cb.inject_data(Direction::Decode, b"Y".to_vec(), true);
+            cb.continue_decoding();
+          },
+        }),
+        ..Default::default()
+      },
+      Script::default(),
+    ]);
+    c.decode_headers(false);
+    assert_eq!(c.decode_data(b"x".to_vec(), false), vec![]);
+    take(&log);
+    assert_eq!(
+      c.on_scheduled(0, 1),
+      vec![
+        ChainOutput::RequestHeaders { end_stream: false },
+        data("X", false)
+      ]
+    );
+    assert_eq!(
+      take(&log),
+      [
+        "a:scheduled(1)",
+        "b:req_headers(false)",
+        "b:req_body(X,false)"
+      ]
+    );
+    assert_eq!(c.decode_data(b"y".to_vec(), true), vec![]);
+    take(&log);
+    // What the filter holds after the end of the stream it injected is dropped.
+    assert_eq!(c.on_scheduled(0, 2), vec![data("Y", true)]);
+    assert_eq!(take(&log), ["a:scheduled(2)", "b:req_body(Y,true)"]);
+  }
+
+  #[test]
+  fn data_injected_by_the_last_filter_ends_the_stream_once() {
+    let (mut c, _) = chain(vec![Script {
+      request_headers: vec![HeadersStatus::StopIteration],
+      request_body: vec![DataStatus::StopIterationNoBuffer],
+      hook: on_events(|cb, _| {
+        cb.inject_data(Direction::Decode, b"Y".to_vec(), true);
+        cb.continue_decoding();
+      }),
+      ..Default::default()
+    }]);
+    c.decode_headers(false);
+    c.decode_data(b"y".to_vec(), true);
+    assert_eq!(
+      c.on_scheduled(0, 1),
+      vec![
+        ChainOutput::RequestHeaders { end_stream: false },
+        data("Y", true)
+      ]
+    );
+  }
+
+  #[test]
+  fn injected_headers_leave_the_held_body() {
+    let (mut c, log) = chain(vec![
+      Script {
+        request_headers: vec![HeadersStatus::StopIteration],
+        request_body: vec![DataStatus::StopIterationAndBuffer],
+        hook: on_events(|cb, n| match n {
+          1 => {
+            cb.inject_headers(Direction::Decode, false);
+            cb.inject_headers(Direction::Decode, true);
+          },
+          _ => cb.continue_decoding(),
+        }),
+        ..Default::default()
+      },
+      Script::default(),
+    ]);
+    c.decode_headers(false);
+    c.decode_data(b"ab".to_vec(), false);
+    take(&log);
+    assert_eq!(
+      c.on_scheduled(0, 1),
+      vec![ChainOutput::RequestHeaders { end_stream: false }]
+    );
+    assert_eq!(take(&log), ["a:scheduled(1)", "b:req_headers(false)"]);
+    assert_eq!(c.on_scheduled(0, 2), vec![data("ab", false)]);
+
+    // Headers injected with the end of the stream end it.
+    let (mut c, _) = chain(vec![Script {
+      request_headers: vec![HeadersStatus::StopIteration],
+      hook: on_events(|cb, _| cb.inject_headers(Direction::Decode, true)),
+      ..Default::default()
+    }]);
+    c.decode_headers(false);
+    assert_eq!(
+      c.on_scheduled(0, 1),
+      vec![ChainOutput::RequestHeaders { end_stream: true }]
+    );
+  }
+
+  #[test]
+  fn data_injected_after_the_headers_went_on_goes_alone() {
+    let (mut c, log) = chain(vec![
+      Script {
+        request_body: vec![DataStatus::StopIterationNoBuffer],
+        hook: on_events(|cb, _| cb.inject_data(Direction::Decode, b"X".to_vec(), true)),
+        ..Default::default()
+      },
+      Script::default(),
+    ]);
+    c.decode_headers(false);
+    c.decode_data(b"x".to_vec(), true);
+    take(&log);
+    assert_eq!(c.on_scheduled(0, 1), vec![data("X", true)]);
+    assert_eq!(take(&log), ["a:scheduled(1)", "b:req_body(X,true)"]);
+  }
+
+  #[test]
+  fn injected_response_data_runs_through_the_encoders_after() {
+    let (mut c, log) = chain(vec![
+      Script::default(),
+      Script {
+        response_headers: vec![HeadersStatus::StopIteration],
+        response_body: vec![DataStatus::StopIterationNoBuffer],
+        hook: on_events(|cb, _| cb.inject_data(Direction::Encode, b"R".to_vec(), true)),
+        ..Default::default()
+      },
+    ]);
+    c.decode_headers(true);
+    c.encode_headers(false);
+    c.encode_data(b"r".to_vec(), true);
+    take(&log);
+    assert_eq!(
+      c.on_scheduled(1, 1),
+      vec![
+        ChainOutput::ResponseHeaders { end_stream: false },
+        ChainOutput::ResponseData {
+          data: b"R".to_vec(),
+          end_stream: true
+        }
+      ]
+    );
+    assert_eq!(
+      take(&log),
+      [
+        "b:scheduled(1)",
+        "a:resp_headers(false)",
+        "a:resp_body(R,true)"
+      ]
+    );
+  }
+
+  #[test]
+  fn a_local_reply_drops_response_injections() {
+    let (mut c, _) = chain(vec![
+      Script {
+        hook: on_events(|cb, _| {
+          cb.inject_data(Direction::Encode, b"R".to_vec(), true);
+          cb.send_local_reply(LocalReply {
+            status: 503,
+            headers: vec![],
+            body: vec![],
+            details: "x".to_string(),
+            grpc_status: None,
+            remove_headers: vec![],
+          });
+        }),
+        ..Default::default()
+      },
+      Script {
+        request_headers: vec![HeadersStatus::StopIteration],
+        response_headers: vec![HeadersStatus::StopIteration],
+        ..Default::default()
+      },
+    ]);
+    c.decode_headers(true);
+    let out = c.on_scheduled(0, 1);
+    assert!(
+      out.is_empty(),
+      "the reply is held, and the data dropped: {out:?}"
+    );
   }
 
   #[test]

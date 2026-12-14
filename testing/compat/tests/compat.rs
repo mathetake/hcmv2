@@ -2470,6 +2470,33 @@ fn ext_proc_cases() -> Vec<Case> {
       ],
     ),
     (
+      "ext_proc_stream",
+      vec![
+        post("/ep/stream/x", "hello"),
+        post("/ep/stream/stream-upper", "hello"),
+        post("/ep/stream/body-new", "hello"),
+        post("/ep/stream/body-silent", "hello"),
+        post("/ep/stream/body-immediate", "hello"),
+        get("/ep/stream/resp-upper", ""),
+        get("/ep/stream/resp-body", ""),
+        // A body in two writes streams the second chunk after the headers' answer.
+        Step::new(
+          b"POST /ep/stream/stream-upper HTTP/1.1\r\nHost: ep.example.com\r\n\
+            transfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        )
+        .responses(0)
+        .wait(Duration::from_millis(200)),
+        Step::new(b"5\r\nworld\r\n0\r\n\r\n"),
+        Step::new(
+          b"POST /ep/stream/body-silent HTTP/1.1\r\nHost: ep.example.com\r\n\
+            transfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        )
+        .responses(0)
+        .wait(Duration::from_millis(100)),
+        Step::new(b"5\r\nworld\r\n0\r\n\r\n"),
+      ],
+    ),
+    (
       "ext_proc_trailers",
       vec![
         Step::h2(vec![h2(
@@ -2482,6 +2509,8 @@ fn ext_proc_cases() -> Vec<Case> {
         Step::h2(vec![h2("/ep/t/x", &[])]),
         Step::h2(vec![h2("/ep/bt/x", &[("x-rt", "1")])]),
         Step::h2(vec![h2("/ep/bt/body-new", &[("x-rt", "1")])]),
+        Step::h2(vec![h2("/ep/st/x", &[("x-rt", "1")])]),
+        Step::h2(vec![h2("/ep/st/stream-upper", &[("x-rt", "1")])]),
       ],
     ),
   ]

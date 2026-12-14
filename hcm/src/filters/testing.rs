@@ -12,6 +12,7 @@ use crate::filter::{
   LocalReply,
   ResponseFlag,
   ResponseFrame,
+  Resume,
   RouteConfig,
   StreamInfo,
 };
@@ -100,6 +101,8 @@ pub struct FakeCallbacks {
   pub stream_details: Vec<(u64, String)>,
   pub continued_decoding: usize,
   pub continued_encoding: usize,
+  /// What the filter injected, in order.
+  pub injected: Vec<(Direction, Resume)>,
 }
 
 impl FakeCallbacks {
@@ -174,6 +177,16 @@ impl FilterCallbacks for FakeCallbacks {
   fn continue_encoding(&mut self) {
     self.continued += 1;
     self.continued_encoding += 1;
+  }
+
+  fn inject_headers(&mut self, direction: Direction, end_stream: bool) {
+    self.injected.push((direction, Resume::Headers(end_stream)));
+  }
+
+  fn inject_data(&mut self, direction: Direction, data: Vec<u8>, end_stream: bool) {
+    self
+      .injected
+      .push((direction, Resume::Data(data, end_stream)));
   }
 
   fn set_buffer_limit(&mut self, limit: u64) {

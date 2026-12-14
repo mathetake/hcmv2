@@ -265,6 +265,17 @@ pub enum Direction {
   Encode,
 }
 
+/// What a filter asks of the frames it holds back in a direction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resume {
+  /// `continueDecoding`/`continueEncoding`.
+  Continue,
+  /// `injectDecodedHeadersToFilterChain`/`injectEncodedHeadersToFilterChain`.
+  Headers(bool),
+  /// `injectDecodedDataToFilterChain`/`injectEncodedDataToFilterChain`.
+  Data(Vec<u8>, bool),
+}
+
 /// A body a filter can read and change, as `envoy_dynamic_module_type_http_body_type` names them.
 /// The received body is the chunk handed to the running body hook; the buffered body is what the
 /// running filter holds back in the hook's direction.
@@ -415,8 +426,8 @@ pub struct StreamState {
   pub go_away: Option<bool>,
   /// The connection's `go_away_sent_`: a filter asked it to go away before.
   pub go_away_sent: bool,
-  /// `continue_decoding`/`continue_encoding` requests, by filter index.
-  pub continue_requests: Vec<(Direction, usize)>,
+  /// What filters asked of the frames they hold back, by filter index, in order.
+  pub continue_requests: Vec<(Direction, usize, Resume)>,
   pub in_local_reply_hook: bool,
   pub completed: bool,
   pub route: RouteCache,
@@ -1094,8 +1105,14 @@ impl StreamState {
   }
 
   pub fn request_continue(&mut self, direction: Direction, filter_index: usize) {
+    self.request_resume(direction, filter_index, Resume::Continue);
+  }
+
+  pub fn request_resume(&mut self, direction: Direction, filter_index: usize, resume: Resume) {
     if self.stream_control_allowed() {
-      self.continue_requests.push((direction, filter_index));
+      self
+        .continue_requests
+        .push((direction, filter_index, resume));
     }
   }
 }
@@ -1395,7 +1412,14 @@ mod tests {
 
     let mut s = StreamState::default();
     s.request_continue(Direction::Encode, 1);
-    assert_eq!(s.continue_requests, vec![(Direction::Encode, 1)]);
+    s.request_resume(Direction::Decode, 0, Resume::Data(b"a".to_vec(), true));
+    assert_eq!(
+      s.continue_requests,
+      vec![
+        (Direction::Encode, 1, Resume::Continue),
+        (Direction::Decode, 0, Resume::Data(b"a".to_vec(), true)),
+      ]
+    );
   }
 
   #[test]

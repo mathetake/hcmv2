@@ -16,7 +16,8 @@
 //! - for request bodies: `body-new` a new body with a `content-length` to match, `body-mismatch`
 //!   one without, `body-empty` a cleared body, `body-silent` nothing and `body-immediate` an
 //!   immediate response, as well as a new body for the body `change me`, whose path the processor
-//!   may not have seen; for response bodies, `resp-body` a new body;
+//!   may not have seen, and `stream-upper` the body in upper case with a header mutation; for
+//!   response bodies, `resp-body` a new body and `resp-upper` the body in upper case;
 //!
 //! and CONTINUE otherwise. A stream the client ends gets `grpc-status: 0`.
 
@@ -451,6 +452,11 @@ impl Session {
             );
             c.body_mutation = new_body("mutated!");
           })
+        } else if has("stream-upper") {
+          common(|c| {
+            c.header_mutation = mutation(vec![set("x-ep-ignored", "1", None)], &[]);
+            c.body_mutation = new_body(&String::from_utf8_lossy(&b.body).to_uppercase());
+          })
         } else if has("body-mismatch") {
           common(|c| c.body_mutation = new_body("too long for it"))
         } else if has("body-empty") {
@@ -466,8 +472,10 @@ impl Session {
         let b = with(|b: &mut BodyResponse| b.response = response);
         vec![message(|m| m.response = Some(Response::RequestBody(b)))]
       },
-      Some(Request::ResponseBody(_)) => {
-        let response = if has("resp-body") {
+      Some(Request::ResponseBody(b)) => {
+        let response = if has("resp-upper") {
+          common(|c| c.body_mutation = new_body(&String::from_utf8_lossy(&b.body).to_uppercase()))
+        } else if has("resp-body") {
           common(|c| {
             c.header_mutation = mutation(
               vec![

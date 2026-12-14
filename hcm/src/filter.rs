@@ -13,7 +13,7 @@ pub use crate::metadata::Metadata;
 pub use crate::response_flags::ResponseFlag;
 pub use crate::router::RouteConfig;
 pub use crate::scheduler::FilterScheduler;
-pub use crate::stream::{BodyKind, Direction, HeaderKind, ResponseFrame};
+pub use crate::stream::{BodyKind, Direction, HeaderKind, ResponseFrame, Resume};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadersStatus {
@@ -130,6 +130,14 @@ pub trait FilterCallbacks {
   fn continue_decoding(&mut self);
   /// Resumes response iteration that this filter stopped, once the hook returns.
   fn continue_encoding(&mut self);
+  /// `injectDecodedHeadersToFilterChain`/`injectEncodedHeadersToFilterChain`, once the hook or
+  /// event returns: the headers this filter holds back in `direction` go on to the filters after
+  /// it, if they have not, while what else it holds stays.
+  fn inject_headers(&mut self, _direction: Direction, _end_stream: bool) {}
+  /// `injectDecodedDataToFilterChain`/`injectEncodedDataToFilterChain`, once the hook or event
+  /// returns: `data` goes to the filters after this one, after the headers it holds back, which
+  /// then do not end the stream. A filter drops data after the end of the stream it saw.
+  fn inject_data(&mut self, _direction: Direction, _data: Vec<u8>, _end_stream: bool) {}
   /// Makes the router pick the route again from the request headers as they are then. The route
   /// is first picked when the request headers arrive, before any filter runs.
   fn clear_route_cache(&mut self) {}

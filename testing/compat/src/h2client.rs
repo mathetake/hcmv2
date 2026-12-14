@@ -145,7 +145,7 @@ impl H2Client {
     let Poll::Ready(Ok((send, connection))) = handshake.as_mut().poll(&mut cx()) else {
       panic!("the client handshake needs no peer");
     };
-    let mut c = Self {
+    let c = Self {
       conn,
       io,
       send: Some(send),
@@ -154,7 +154,7 @@ impl H2Client {
       open: Vec::new(),
       hold: window.is_some(),
     };
-    c.drive();
+    // The preface goes with the first requests, so that the server reads them at once.
     c
   }
 
@@ -202,6 +202,7 @@ impl H2Client {
 
   /// Waits up to a second for the server's settings to allow extended `CONNECT`.
   fn await_extended_connect(&mut self) {
+    self.drive();
     let deadline = Instant::now() + Duration::from_secs(1);
     while self
       .send
