@@ -1,6 +1,6 @@
 //! Envoy's external processing filter (`envoy.filters.http.ext_proc`) with a gRPC processing
-//! service: the stream's headers and trailers go to the service on one gRPC stream, and its
-//! answers change them, or reply in the stream's place.
+//! service: the stream's headers, buffered bodies and trailers go to the service on one gRPC
+//! stream, and its answers change them, or reply in the stream's place.
 
 use super::ext_authz::{
   key_matcher,
@@ -14,7 +14,9 @@ use super::ext_authz::{
 use super::grpc::{self, Closed, GrpcClient, Reader};
 use super::FactoryContext;
 use crate::filter::{
+  BodyKind,
   DataStatus,
+  Direction,
   FilterCallbacks,
   FilterScheduler,
   HeaderKind,
@@ -28,7 +30,7 @@ use crate::filter::{
 use crate::headers::HeaderMap;
 use crate::metadata;
 use crate::metrics::Counter;
-use crate::router::{millis, RouteConfig};
+use crate::router::{millis, simple_atoi_u64, RouteConfig};
 use crate::timers::{TimerService, Timers};
 use config::ext_proc_per_route::Override;
 use config::external_processor::RouteCacheAction;
@@ -38,13 +40,17 @@ use config::{ExtProcPerRoute, ExternalProcessor, MetadataOptions, ProcessingMode
 use envoy_types::pb::envoy::config::core::v3::{GrpcService, HeaderValue, Metadata};
 use envoy_types::pb::envoy::extensions::filters::http::ext_proc::v3 as config;
 use envoy_types::pb::envoy::r#type::v3::{HttpStatus, StatusCode};
+use envoy_types::pb::envoy::service::ext_proc::v3::body_mutation::Mutation as BodyMutationKind;
 use envoy_types::pb::envoy::service::ext_proc::v3::common_response::ResponseStatus;
 use envoy_types::pb::envoy::service::ext_proc::v3::processing_request::Request;
 use envoy_types::pb::envoy::service::ext_proc::v3::processing_response::Response;
 use envoy_types::pb::envoy::service::ext_proc::v3::{
+  BodyMutation,
+  BodyResponse,
   CommonResponse,
   HeaderMutation,
   HeadersResponse,
+  HttpBody,
   HttpHeaders,
   HttpTrailers,
   ImmediateResponse,
@@ -186,9 +192,10 @@ impl Mode {
 
   /// The body modes this port does not support yet.
   fn unsupported_body(&self) -> Option<&'static str> {
-    if self.request_body != NONE {
+    let supported = |m: i32| m == NONE || m == BUFFERED;
+    if !supported(self.request_body) {
       Some("request_body_mode")
-    } else if self.response_body != NONE {
+    } else if !supported(self.response_body) {
       Some("response_body_mode")
     } else {
       None
@@ -315,6 +322,7 @@ struct Config {
   forwarding: Namespaces,
   receiving: Namespaces,
   send_body_without_waiting: bool,
+  allow_content_length_header: bool,
   allowed_override_modes: Vec<i64>,
   status_on_error: u32,
   stats: Stats,
@@ -478,7 +486,7 @@ fn verify(c: &ExternalProcessor) -> Result<(), String> {
     return unsupported("on_processing_response");
   }
   if let Some(field) = mode.unsupported_body() {
-    return unsupported(&format!("a {field} other than NONE"));
+    return unsupported(&format!("a {field} other than NONE or BUFFERED"));
   }
   Ok(())
 }
@@ -528,6 +536,7 @@ impl Config {
       forwarding: metadata.forwarding.unwrap_or_default(),
       receiving: metadata.receiving.unwrap_or_default(),
       send_body_without_waiting: c.send_body_without_waiting_for_header_response,
+      allow_content_length_header: c.allow_content_length_header,
       allowed_override_modes: c
         .allowed_override_modes
         .iter()
@@ -637,7 +646,7 @@ impl PerRoute {
     let mode = o.processing_mode.as_ref().map(Mode::new);
     if let Some(field) = mode.as_ref().and_then(Mode::unsupported_body) {
       return Err(format!(
-        "ext_proc: a {field} other than NONE is not supported"
+        "ext_proc: a {field} other than NONE or BUFFERED is not supported"
       ));
     }
     if o.processing_request_modifier.is_some() {
@@ -714,6 +723,7 @@ enum Waiting {
   #[default]
   Idle,
   Headers,
+  BufferedBody,
   Trailers,
 }
 
@@ -728,6 +738,8 @@ struct DirState {
   paused: bool,
   no_body: bool,
   complete_body_available: bool,
+  /// A CONTINUE_AND_REPLACE response replaced the body, so what comes after is dropped.
+  body_replaced: bool,
   /// The direction's headers may still change.
   headers_held: bool,
   /// The direction's trailers came and may still change.
@@ -752,6 +764,16 @@ impl DirState {
 
   fn no_more_external_process(&self) -> bool {
     self.no_external_process() || self.last_response
+  }
+
+  /// `shouldRemoveContentLength`, for the body modes this port supports.
+  fn should_remove_content_length(&self) -> bool {
+    self.body_mode == BUFFERED && !self.send_headers
+  }
+
+  /// `isLastResponseAfterBodyResp`, where a buffered body never says it ended.
+  fn last_after_body(&self) -> bool {
+    self.waiting == Waiting::Idle && !self.send_trailers && self.trailers_held
   }
 
   /// `isLastResponseAfterHeaderResp`.
@@ -822,6 +844,34 @@ fn kind_of(d: usize, trailers: bool) -> HeaderKind {
     (DEC, true) => HeaderKind::RequestTrailers,
     (_, false) => HeaderKind::ResponseHeaders,
     (_, true) => HeaderKind::ResponseTrailers,
+  }
+}
+
+fn buffered_kind(d: usize) -> BodyKind {
+  if d == DEC {
+    BodyKind::BufferedRequest
+  } else {
+    BodyKind::BufferedResponse
+  }
+}
+
+fn received_kind(d: usize) -> BodyKind {
+  if d == DEC {
+    BodyKind::ReceivedRequest
+  } else {
+    BodyKind::ReceivedResponse
+  }
+}
+
+/// `MutationUtils::applyBodyMutations`.
+fn apply_body_mutation(m: &BodyMutation, body: &mut Vec<u8>) {
+  match &m.mutation {
+    Some(BodyMutationKind::Body(b)) => {
+      body.clear();
+      body.extend_from_slice(b);
+    },
+    Some(BodyMutationKind::ClearBody(true)) => body.clear(),
+    _ => {},
   }
 }
 
@@ -1299,9 +1349,15 @@ impl Filter {
   }
 
   /// `onData`, for the body modes this port supports.
-  fn on_data(&mut self, d: usize, end_stream: bool) -> DataStatus {
+  fn on_data(&mut self, cb: &mut dyn FilterCallbacks, d: usize, end_stream: bool) -> DataStatus {
     if end_stream {
       self.dirs[d].complete_body_available = true;
+    }
+    if self.dirs[d].body_replaced {
+      if let Some(b) = cb.body_mut(received_kind(d)) {
+        b.clear();
+      }
+      return DataStatus::Continue;
     }
     if self.processing_complete {
       return DataStatus::Continue;
@@ -1318,7 +1374,71 @@ impl Filter {
         DataStatus::StopIterationAndWatermark
       };
     }
-    DataStatus::Continue
+    if s.body_mode != BUFFERED {
+      return DataStatus::Continue;
+    }
+    // `handleDataBufferedMode`.
+    if !end_stream {
+      s.paused = true;
+      return DataStatus::StopIterationAndBuffer;
+    }
+    match self.open_stream(cb) {
+      Open::Error => return DataStatus::StopIterationNoBuffer,
+      Open::Ignore => return DataStatus::Continue,
+      Open::Ok => {},
+    }
+    // The chunk joins the buffered body once the hook returns; a chunk that is the buffered
+    // body handed on by an earlier filter is the whole body.
+    let direction = if d == DEC {
+      Direction::Decode
+    } else {
+      Direction::Encode
+    };
+    let chunk = cb.body_mut(received_kind(d)).cloned().unwrap_or_default();
+    let body = if cb.received_buffered_body(direction) {
+      chunk
+    } else {
+      let mut body = cb.body_mut(buffered_kind(d)).cloned().unwrap_or_default();
+      body.extend_from_slice(&chunk);
+      body
+    };
+    self.send_body(cb, d, body, true);
+    self.dirs[d].paused = true;
+    DataStatus::StopIterationAndBuffer
+  }
+
+  /// `setupBodyChunk` and `sendBodyChunk`.
+  fn send_body(&mut self, cb: &mut dyn FilterCallbacks, d: usize, body: Vec<u8>, end_stream: bool) {
+    let body = crate::with(|b: &mut HttpBody| {
+      b.body = body;
+      b.end_of_stream = end_stream;
+    });
+    let request = crate::with(|r: &mut ProcessingRequest| {
+      r.metadata_context = Some(self.metadata_context(cb));
+      r.request = Some(
+        if d == DEC {
+          Request::RequestBody(body)
+        } else {
+          Request::ResponseBody(body)
+        },
+      );
+    });
+    self.start_call(cb, d, Waiting::BufferedBody);
+    self.send(cb, request);
+  }
+
+  /// Removes the `content-length` of headers whose body the service may change unseen, as
+  /// `shouldRemoveContentLength` says.
+  fn remove_content_length(&self, cb: &mut dyn FilterCallbacks, d: usize) {
+    if self.processing_complete
+      || self.config.allow_content_length_header
+      || !self.dirs[d].should_remove_content_length()
+    {
+      return;
+    }
+    if let Some(h) = cb.headers_mut(kind_of(d, false)) {
+      h.remove(b"content-length");
+    }
   }
 
   /// `onTrailers`.
@@ -1327,12 +1447,27 @@ impl Filter {
       return TrailersStatus::Continue;
     }
     let s = &mut self.dirs[d];
-    s.complete_body_available = true;
+    let body_delivered = std::mem::replace(&mut s.complete_body_available, true);
     s.trailers_held = true;
     if s.waiting != Waiting::Idle && s.body_mode != FULL_DUPLEX {
       s.paused = true;
       return TrailersStatus::StopIteration;
     }
+    let buffered = (!body_delivered && s.body_mode == BUFFERED)
+      .then(|| cb.body_mut(buffered_kind(d)).cloned())
+      .flatten();
+    if let Some(body) = buffered {
+      // The trailers say the buffered body is complete.
+      match self.open_stream(cb) {
+        Open::Error => return TrailersStatus::StopIteration,
+        Open::Ignore => return TrailersStatus::Continue,
+        Open::Ok => {},
+      }
+      self.send_body(cb, d, body, false);
+      self.dirs[d].paused = true;
+      return TrailersStatus::StopIteration;
+    }
+    let s = &mut self.dirs[d];
     if !s.send_trailers {
       return TrailersStatus::Continue;
     }
@@ -1439,6 +1574,20 @@ impl Filter {
     self.finish_call(d, Waiting::Idle);
     if replacing {
       // `handleHeaderContinueAndReplace`: nothing more of this direction goes to the service.
+      if let Some(m) = &common.body_mutation {
+        if let Some(h) = cb.headers_mut(kind_of(d, false)) {
+          h.remove(b"content-length");
+        }
+        self.dirs[d].body_replaced = true;
+        match cb.body_mut(buffered_kind(d)) {
+          Some(body) => apply_body_mutation(m, body),
+          None => {
+            let mut body = Vec::new();
+            apply_body_mutation(m, &mut body);
+            cb.append_body(buffered_kind(d), &body);
+          },
+        }
+      }
       let s = &mut self.dirs[d];
       s.body_mode = NONE;
       s.send_trailers = false;
@@ -1446,14 +1595,96 @@ impl Filter {
       self.continue_if_necessary(cb, d);
       return Ok(());
     }
-    // `handleHeaderContinue`, then `handleTrailersAndCleanup`, for a body mode of NONE.
+    // `handleHeaderContinue`.
+    let s = &self.dirs[d];
+    if !s.no_body && s.complete_body_available && s.body_mode != NONE {
+      // `handleCompleteBodyAvailable`: the body came while the headers were with the service.
+      if let Some(body) = cb.body_mut(buffered_kind(d)).cloned() {
+        let end_stream = !s.trailers_held;
+        self.send_body(cb, d, body, end_stream);
+        return Ok(());
+      }
+    } else if !s.no_body && s.body_mode == BUFFERED {
+      // The headers wait for the body, which may still change them.
+      return Ok(());
+    }
+    self.trailers_and_cleanup(cb, d);
+    Ok(())
+  }
+
+  /// `handleTrailersAndCleanup`.
+  fn trailers_and_cleanup(&mut self, cb: &mut dyn FilterCallbacks, d: usize) {
     let s = &mut self.dirs[d];
     if s.send_trailers && s.trailers_held {
       self.send_trailers(cb, d);
-      return Ok(());
+      return;
     }
     s.headers_held = false;
     self.continue_if_necessary(cb, d);
+  }
+
+  /// `handleBodyResponse`, for a buffered body.
+  fn handle_body_response(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    d: usize,
+    r: &BodyResponse,
+  ) -> Result<(), Failure> {
+    if self.dirs[d].waiting != Waiting::BufferedBody {
+      return Err(Failure::Spurious("spurious message"));
+    }
+    let common = r.response.clone().unwrap_or_default();
+    if let Some(m) = &common.header_mutation {
+      if self.dirs[d].headers_held {
+        let replacing = common.status == ResponseStatus::ContinueAndReplace as i32;
+        self.mutate(cb, kind_of(d, false), m, replacing)?;
+      }
+    }
+    if let Some(m) = &common.body_mutation {
+      self.validate_content_length(cb, d, m)?;
+      if let Some(body) = cb.body_mut(buffered_kind(d)) {
+        apply_body_mutation(m, body);
+      }
+    }
+    self.finish_call(d, Waiting::Idle);
+    self.clear_route_cache(cb, d, &common);
+    // `finalizeBodyResponse`.
+    let s = &mut self.dirs[d];
+    s.headers_held = false;
+    if s.send_trailers && s.trailers_held {
+      self.send_trailers(cb, d);
+    } else {
+      self.continue_if_necessary(cb, d);
+    }
+    Ok(())
+  }
+
+  /// `validateContentLength`: a new body must be as long as the held headers say.
+  fn validate_content_length(
+    &self,
+    cb: &dyn FilterCallbacks,
+    d: usize,
+    m: &BodyMutation,
+  ) -> Result<(), Failure> {
+    if !self.dirs[d].headers_held {
+      return Ok(());
+    }
+    let Some(length) = cb
+      .headers(kind_of(d, false))
+      .and_then(|h| h.get(b"content-length"))
+      .and_then(simple_atoi_u64)
+    else {
+      return Ok(());
+    };
+    let body = match &m.mutation {
+      Some(BodyMutationKind::Body(b)) => b.len(),
+      _ => 0,
+    };
+    if length != body as u64 {
+      return Err(Failure::Error(
+        "mismatch between content length and the length of the mutated body",
+      ));
+    }
     Ok(())
   }
 
@@ -1554,10 +1785,13 @@ impl Filter {
         self.set_dynamic_metadata(cb, &r);
         self.handle_trailers_response(cb, ENC, t)
       },
-      Some(Response::RequestBody(_) | Response::ResponseBody(_)) => {
-        // No body is ever sent, so none is waited for.
+      Some(Response::RequestBody(b)) => {
         self.set_dynamic_metadata(cb, &r);
-        Err(Failure::Spurious("spurious message"))
+        self.handle_body_response(cb, DEC, b)
+      },
+      Some(Response::ResponseBody(b)) => {
+        self.set_dynamic_metadata(cb, &r);
+        self.handle_body_response(cb, ENC, b)
       },
       Some(Response::StreamedImmediateResponse(_)) => {
         self.set_dynamic_metadata(cb, &r);
@@ -1630,14 +1864,15 @@ impl Filter {
     if self.side.is_none() {
       return;
     }
-    let (d, trailers) = match &r.response {
-      Some(Response::RequestHeaders(_)) => (DEC, false),
-      Some(Response::ResponseHeaders(_)) => (ENC, false),
+    let (d, last) = match &r.response {
+      Some(Response::RequestHeaders(_)) => (DEC, self.dirs[DEC].last_after_headers()),
+      Some(Response::ResponseHeaders(_)) => (ENC, self.dirs[ENC].last_after_headers()),
+      Some(Response::RequestBody(_)) => (DEC, self.dirs[DEC].last_after_body()),
+      Some(Response::ResponseBody(_)) => (ENC, self.dirs[ENC].last_after_body()),
       Some(Response::RequestTrailers(_)) => (DEC, true),
       Some(Response::ResponseTrailers(_)) => (ENC, true),
       _ => return,
     };
-    let last = trailers || self.dirs[d].last_after_headers();
     self.dirs[d].last_response = last;
     if last && self.dirs[1 - d].no_more_external_process() {
       self.close_stream_gracefully(cb);
@@ -1740,14 +1975,17 @@ impl HttpFilter for Filter {
     if end_stream {
       self.dirs[DEC].complete_body_available = true;
     }
-    if !self.dirs[DEC].send_headers {
-      return HeadersStatus::Continue;
-    }
-    self.on_headers(cb, DEC, end_stream)
+    let status = if self.dirs[DEC].send_headers {
+      self.on_headers(cb, DEC, end_stream)
+    } else {
+      HeadersStatus::Continue
+    };
+    self.remove_content_length(cb, DEC);
+    status
   }
 
-  fn on_request_body(&mut self, _: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
-    self.on_data(DEC, end_stream)
+  fn on_request_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
+    self.on_data(cb, DEC, end_stream)
   }
 
   fn on_request_trailers(&mut self, cb: &mut dyn FilterCallbacks) -> TrailersStatus {
@@ -1768,14 +2006,15 @@ impl HttpFilter for Filter {
     } else {
       HeadersStatus::Continue
     };
+    self.remove_content_length(cb, ENC);
     if self.dirs[ENC].no_external_process() && self.dirs[DEC].no_more_external_process() {
       self.close_stream_gracefully(cb);
     }
     status
   }
 
-  fn on_response_body(&mut self, _: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
-    self.on_data(ENC, end_stream)
+  fn on_response_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
+    self.on_data(cb, ENC, end_stream)
   }
 
   fn on_response_trailers(&mut self, cb: &mut dyn FilterCallbacks) -> TrailersStatus {

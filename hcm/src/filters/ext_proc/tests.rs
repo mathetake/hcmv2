@@ -393,15 +393,24 @@ fn what_is_not_ported_yet_is_rejected() {
     ),
     (
       Box::new(|c: &mut ExternalProcessor| {
-        c.processing_mode = mode(|m| m.request_body_mode = BUFFERED)
+        c.processing_mode = mode(|m| m.request_body_mode = STREAMED)
       }),
-      "a request_body_mode other than NONE",
+      "a request_body_mode other than NONE or BUFFERED",
     ),
     (
       Box::new(|c: &mut ExternalProcessor| {
         c.processing_mode = mode(|m| m.response_body_mode = BodySendMode::Grpc as i32)
       }),
-      "a response_body_mode other than NONE",
+      "a response_body_mode other than NONE or BUFFERED",
+    ),
+    (
+      Box::new(|c: &mut ExternalProcessor| {
+        c.processing_mode = mode(|m| {
+          m.response_body_mode = BUFFERED;
+          m.request_body_mode = BodySendMode::BufferedPartial as i32;
+        })
+      }),
+      "a request_body_mode other than NONE or BUFFERED",
     ),
     (
       Box::new(|c: &mut ExternalProcessor| {
@@ -580,7 +589,7 @@ fn per_route_configs_take_one_override() {
     overrides(|o| o.processing_mode = mode(|m| m.response_body_mode = STREAMED))
       .err()
       .unwrap(),
-    "ext_proc: a response_body_mode other than NONE is not supported"
+    "ext_proc: a response_body_mode other than NONE or BUFFERED is not supported"
   );
   assert_eq!(
     overrides(|o| o.grpc_service = Some(grpc_service("")))
@@ -3123,4 +3132,752 @@ fn grpc_error_details_edges() {
   t.run(|| f.on_http_stream_data(&mut cb, 1, &grpc::frame(b"\xff\xff"), true));
   assert_eq!(cb.replies[0].details, "ext_proc_error_gRPC_error_13{}");
   assert!(cb.reset_streams.is_empty(), "the stream ended");
+}
+
+// Buffered bodies.
+
+fn buffered(f: impl FnOnce(&mut ProcessingMode)) -> impl FnOnce(&mut ExternalProcessor) {
+  |c: &mut ExternalProcessor| {
+    c.processing_mode = mode(|m| {
+      m.request_body_mode = BUFFERED;
+      f(m);
+    })
+  }
+}
+
+fn body_response(d: usize, f: impl FnOnce(&mut CommonResponse)) -> ProcessingResponse {
+  let b = with(|b: &mut BodyResponse| b.response = Some(with(f)));
+  response(
+    if d == DEC {
+      Response::RequestBody(b)
+    } else {
+      Response::ResponseBody(b)
+    },
+  )
+}
+
+fn new_body(b: &str) -> Option<BodyMutation> {
+  let b = b.as_bytes().to_vec();
+  Some(with(|m: &mut BodyMutation| {
+    m.mutation = Some(BodyMutationKind::Body(b))
+  }))
+}
+
+fn clear_body(clear: bool) -> Option<BodyMutation> {
+  Some(with(|m: &mut BodyMutation| {
+    m.mutation = Some(BodyMutationKind::ClearBody(clear))
+  }))
+}
+
+fn sent_body(r: &ProcessingRequest) -> (&str, bool) {
+  match &r.request {
+    Some(Request::RequestBody(b) | Request::ResponseBody(b)) => {
+      (std::str::from_utf8(&b.body).unwrap(), b.end_of_stream)
+    },
+    r => panic!("{r:?}"),
+  }
+}
+
+impl T {
+  /// Runs a body chunk through the filter, and buffers it as the filter chain does on a stop.
+  fn body(
+    &mut self,
+    f: &mut Filter,
+    cb: &mut FakeCallbacks,
+    d: usize,
+    chunk: &str,
+    end: bool,
+  ) -> DataStatus {
+    cb.received = Some(chunk.as_bytes().to_vec());
+    let status = self.run(|| {
+      if d == DEC {
+        f.on_request_body(cb, end)
+      } else {
+        f.on_response_body(cb, end)
+      }
+    });
+    let chunk = cb.received.take().unwrap();
+    if matches!(
+      status,
+      DataStatus::StopIterationAndBuffer | DataStatus::StopIterationAndWatermark
+    ) {
+      let buffered = if d == DEC {
+        &mut cb.buffered
+      } else {
+        &mut cb.buffered_response
+      };
+      buffered.get_or_insert_with(Vec::new).extend(chunk);
+    }
+    status
+  }
+}
+
+#[test]
+fn a_buffered_request_body_goes_to_the_service_whole() {
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.continued_decoding, 0, "the headers wait for the body");
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "ab", false),
+    DataStatus::StopIterationAndBuffer
+  );
+  assert_eq!(sent(&cb).len(), 1);
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "c", true),
+    DataStatus::StopIterationAndBuffer
+  );
+  let body = &sent(&cb)[1];
+  assert_eq!(sent_body(body), ("abc", true));
+  assert!(body.metadata_context.is_some());
+  assert!(body.protocol_config.is_none());
+  assert_eq!(t.scheduled().len(), 2);
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| {
+      c.header_mutation = Some(mutation(vec![set("x-b", "1", None)], &[]));
+      c.body_mutation = new_body("xyz");
+    }),
+  );
+  assert_eq!(cb.buffered.as_deref(), Some(&b"xyz"[..]));
+  assert_eq!(
+    cb.request_headers.as_ref().unwrap().get(b"x-b"),
+    Some(&b"1"[..])
+  );
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(t.canceled(), [1, 2]);
+  assert_eq!(t.count("stream_msgs_received"), 2);
+  assert!(!half_closed(&cb), "a buffered body never says it ended");
+}
+
+#[test]
+fn the_protocol_configuration_tells_the_body_modes() {
+  let mut t = T::new(buffered(|m| m.response_body_mode = BUFFERED));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  let p = sent(&cb)[0].protocol_config.unwrap();
+  assert_eq!(
+    (p.request_body_mode, p.response_body_mode),
+    (BUFFERED, BUFFERED)
+  );
+}
+
+#[test]
+fn a_body_that_came_while_the_headers_were_out_follows_their_response() {
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "abc", true),
+    DataStatus::StopIterationAndBuffer
+  );
+  assert_eq!(sent(&cb).len(), 1);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(sent_body(&sent(&cb)[1]), ("abc", true));
+  assert_eq!(cb.continued_decoding, 0);
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(cb.buffered.as_deref(), Some(&b"abc"[..]));
+  assert_eq!(cb.continued_decoding, 1);
+
+  // With trailers, the body did not end the stream.
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "ab", false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::StopIteration
+  );
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(sent_body(&sent(&cb)[1]), ("ab", false));
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(cb.continued_decoding, 1);
+}
+
+#[test]
+fn trailers_complete_a_buffered_body() {
+  let mut t = T::new(buffered(|m| m.request_trailer_mode = SEND));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "ab", false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::StopIteration
+  );
+  assert_eq!(sent_body(&sent(&cb)[1]), ("ab", false));
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert!(matches!(
+    sent(&cb)[2].request,
+    Some(Request::RequestTrailers(_))
+  ));
+  assert_eq!(cb.continued_decoding, 0);
+  t.respond(&mut f, &mut cb, trailers_response(DEC, None));
+  assert_eq!(cb.continued_decoding, 1);
+
+  // Trailers the service does not want leave the body its last answer.
+  let mut t = T::new(buffered(|m| m.response_header_mode = SKIP));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "ab", false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  t.run(|| f.on_request_trailers(&mut cb));
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(cb.continued_decoding, 1);
+  assert!(half_closed(&cb));
+}
+
+#[test]
+fn trailers_without_a_body_go_on() {
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::Continue
+  );
+  assert_eq!(sent(&cb).len(), 1);
+
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  t.run(|| f.on_request_trailers(&mut cb));
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(sent(&cb).len(), 1);
+  assert_eq!(cb.continued_decoding, 1);
+}
+
+#[test]
+fn a_request_without_a_body_does_not_wait_for_one() {
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(sent(&cb).len(), 1);
+}
+
+#[test]
+fn a_new_body_must_be_as_long_as_the_content_length_says() {
+  for (length, body, error) in [
+    ("3", new_body("abc"), false),
+    ("3", new_body("toolong"), true),
+    ("3", clear_body(true), true),
+    ("3", clear_body(false), true),
+    (" +3", new_body("toolong"), true),
+    ("x", new_body("toolong"), false),
+  ] {
+    let mut t = T::new(|c| {
+      buffered(|_| {})(c);
+      c.failure_mode_allow = true;
+    });
+    let mut f = t.filter();
+    let mut cb = get_request();
+    cb.request_headers
+      .as_mut()
+      .unwrap()
+      .add(b"content-length", length.as_bytes());
+    t.request_headers(&mut f, &mut cb, false);
+    t.respond(&mut f, &mut cb, request_headers(|_| {}));
+    t.body(&mut f, &mut cb, DEC, "abc", true);
+    t.respond(
+      &mut f,
+      &mut cb,
+      body_response(DEC, |c| c.body_mutation = body),
+    );
+    if error {
+      assert_eq!(cb.replies[0].status, 500, "{length}");
+      assert_eq!(
+        cb.replies[0].details,
+        "mismatch_between_content_length_and_the_length_of_the_mutated_body"
+      );
+      assert_eq!(cb.buffered.as_deref(), Some(&b"abc"[..]));
+      assert_eq!(t.count("stream_msgs_received"), 2);
+    } else {
+      assert!(cb.replies.is_empty(), "{length}");
+    }
+  }
+}
+
+#[test]
+fn skipped_headers_lose_their_content_length() {
+  let skip = |allow: bool| {
+    move |c: &mut ExternalProcessor| {
+      buffered(|m| {
+        m.request_header_mode = SKIP;
+        m.response_header_mode = SKIP;
+        m.response_body_mode = BUFFERED;
+      })(c);
+      c.allow_content_length_header = allow;
+    }
+  };
+  let mut t = T::new(skip(false));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.request_headers
+    .as_mut()
+    .unwrap()
+    .add(b"content-length", b"3");
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, false),
+    HeadersStatus::Continue
+  );
+  assert!(!cb
+    .request_headers
+    .as_ref()
+    .unwrap()
+    .contains(b"content-length"));
+  cb.response_headers = Some(headers(&[(":status", "200"), ("content-length", "2")]));
+  t.response_headers(&mut f, &mut cb, false);
+  assert!(!cb
+    .response_headers
+    .as_ref()
+    .unwrap()
+    .contains(b"content-length"));
+  t.body(&mut f, &mut cb, DEC, "abc", true);
+  assert_eq!(sent_body(&sent(&cb)[0]), ("abc", true));
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| {
+      c.header_mutation = Some(mutation(vec![set("x-b", "1", None)], &[]));
+      c.body_mutation = new_body("abcd");
+    }),
+  );
+  assert!(cb.replies.is_empty());
+  assert!(
+    !cb.request_headers.as_ref().unwrap().contains(b"x-b"),
+    "the headers went on"
+  );
+  assert_eq!(cb.buffered.as_deref(), Some(&b"abcd"[..]));
+  assert_eq!(cb.continued_decoding, 1);
+
+  let mut t = T::new(skip(true));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.request_headers
+    .as_mut()
+    .unwrap()
+    .add(b"content-length", b"3");
+  t.request_headers(&mut f, &mut cb, false);
+  assert!(cb
+    .request_headers
+    .as_ref()
+    .unwrap()
+    .contains(b"content-length"));
+
+  // Sent headers keep theirs, and so do a stream's after processing ended.
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.request_headers
+    .as_mut()
+    .unwrap()
+    .add(b"content-length", b"3");
+  t.request_headers(&mut f, &mut cb, false);
+  assert!(cb
+    .request_headers
+    .as_ref()
+    .unwrap()
+    .contains(b"content-length"));
+  let mut t = T::new(|c| {
+    skip(false)(c);
+    c.failure_mode_allow = true;
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.callout_error = Some(HttpCalloutError::ClusterNotFound);
+  t.request_headers(&mut f, &mut cb, false);
+  assert_eq!(
+    t.body(&mut f, &mut cb, DEC, "abc", true),
+    DataStatus::Continue
+  );
+  cb.response_headers = Some(headers(&[(":status", "200"), ("content-length", "2")]));
+  t.response_headers(&mut f, &mut cb, false);
+  assert!(cb
+    .response_headers
+    .as_ref()
+    .unwrap()
+    .contains(b"content-length"));
+
+  // Without a body to buffer, skipped headers keep theirs.
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| {
+      m.request_header_mode = SKIP;
+      m.request_trailer_mode = SEND;
+    })
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.request_headers
+    .as_mut()
+    .unwrap()
+    .add(b"content-length", b"3");
+  t.request_headers(&mut f, &mut cb, false);
+  assert!(cb
+    .request_headers
+    .as_ref()
+    .unwrap()
+    .contains(b"content-length"));
+}
+
+#[test]
+fn a_content_length_only_binds_headers_still_held() {
+  let mut t = T::new(|c| {
+    buffered(|m| m.request_header_mode = SKIP)(c);
+    c.allow_content_length_header = true;
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.request_headers
+    .as_mut()
+    .unwrap()
+    .add(b"content-length", b"3");
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "abc", true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| c.body_mutation = new_body("toolong")),
+  );
+  assert!(cb.replies.is_empty());
+  assert_eq!(cb.buffered.as_deref(), Some(&b"toolong"[..]));
+  assert_eq!(cb.continued_decoding, 1);
+}
+
+#[test]
+fn a_body_mutation_that_does_not_clear_leaves_the_body() {
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| c.body_mutation = clear_body(false)),
+  );
+  assert_eq!(cb.buffered.as_deref(), Some(&b"abc"[..]));
+  assert_eq!(cb.continued_decoding, 1);
+}
+
+#[test]
+fn a_body_response_replacing_the_message_may_change_the_method() {
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| {
+      c.status = ResponseStatus::ContinueAndReplace as i32;
+      c.header_mutation = Some(mutation(vec![set(":method", "POST", None)], &[]));
+    }),
+  );
+  assert_eq!(
+    cb.request_headers.as_ref().unwrap().get(b":method"),
+    Some(&b"POST"[..])
+  );
+  assert_eq!(t.count("rejected_header_mutations"), 0);
+  assert_eq!(cb.continued_decoding, 1);
+}
+
+#[test]
+fn the_side_stream_closes_after_the_last_body_answer() {
+  // A buffered body never says it ended, so its answer is not the last.
+  let mut t = T::new(buffered(|m| m.response_header_mode = SKIP));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", true);
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(cb.continued_decoding, 1);
+  assert!(!half_closed(&cb));
+
+  // Trailers the service wants are still to go.
+  let mut t = T::new(buffered(|m| {
+    m.response_header_mode = SKIP;
+    m.request_trailer_mode = SEND;
+  }));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "ab", false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  t.run(|| f.on_request_trailers(&mut cb));
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert!(matches!(
+    sent(&cb)[2].request,
+    Some(Request::RequestTrailers(_))
+  ));
+  assert!(!half_closed(&cb));
+  t.respond(&mut f, &mut cb, trailers_response(DEC, None));
+  assert!(half_closed(&cb));
+}
+
+#[test]
+fn a_body_that_ends_the_stream_sends_no_trailers() {
+  let mut t = T::new(buffered(|m| m.request_trailer_mode = SEND));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", true);
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(sent(&cb).len(), 2);
+  assert_eq!(cb.continued_decoding, 1);
+}
+
+#[test]
+fn a_replacement_body_takes_the_place_of_the_request_s() {
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.can_buffer = true;
+  cb.request_headers
+    .as_mut()
+    .unwrap()
+    .add(b"content-length", b"5");
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| {
+      c.status = ResponseStatus::ContinueAndReplace as i32;
+      c.body_mutation = new_body("new");
+    }),
+  );
+  assert_eq!(cb.buffered.as_deref(), Some(&b"new"[..]));
+  assert!(!cb
+    .request_headers
+    .as_ref()
+    .unwrap()
+    .contains(b"content-length"));
+  assert_eq!(cb.continued_decoding, 1);
+
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.body(&mut f, &mut cb, DEC, "old", false);
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| {
+      c.status = ResponseStatus::ContinueAndReplace as i32;
+      c.body_mutation = clear_body(true);
+    }),
+  );
+  assert_eq!(cb.buffered.as_deref(), Some(&b""[..]));
+  cb.received = Some(b"more".to_vec());
+  assert_eq!(
+    t.run(|| f.on_request_body(&mut cb, true)),
+    DataStatus::Continue
+  );
+  assert_eq!(cb.received.as_deref(), Some(&b""[..]), "dropped");
+  assert_eq!(sent(&cb).len(), 1);
+
+  // Without a body mutation, the body passes untouched.
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| c.status = ResponseStatus::ContinueAndReplace as i32),
+  );
+  cb.received = Some(b"more".to_vec());
+  assert_eq!(
+    t.run(|| f.on_request_body(&mut cb, true)),
+    DataStatus::Continue
+  );
+  assert_eq!(cb.received.as_deref(), Some(&b"more"[..]));
+}
+
+#[test]
+fn a_body_response_out_of_turn_is_spurious() {
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, body_response(DEC, |_| {}));
+  assert_eq!(cb.replies[0].details, "spurious_message");
+}
+
+#[test]
+fn a_buffered_body_times_out() {
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", true);
+  let (after, event) = t.scheduled()[1];
+  assert_eq!(after, Duration::from_millis(DEFAULT_MESSAGE_TIMEOUT_MS));
+  t.run(|| f.on_scheduled(&mut cb, event));
+  assert_eq!(cb.replies[0].status, 504);
+}
+
+#[test]
+fn a_buffer_an_earlier_filter_hands_on_is_the_whole_body() {
+  let mut t = T::new(buffered(|m| m.request_header_mode = SKIP));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  cb.received = Some(b"abc".to_vec());
+  cb.received_buffered = true;
+  cb.buffered = Some(b"stale".to_vec());
+  assert_eq!(
+    t.run(|| f.on_request_body(&mut cb, true)),
+    DataStatus::StopIterationAndBuffer
+  );
+  assert_eq!(sent_body(&sent(&cb)[0]), ("abc", true));
+}
+
+#[test]
+fn a_body_that_cannot_open_the_stream() {
+  for allow in [false, true] {
+    let mut t = T::new(|c| {
+      buffered(|m| m.request_header_mode = SKIP)(c);
+      c.failure_mode_allow = allow;
+    });
+    let mut f = t.filter();
+    let mut cb = get_request();
+    cb.callout_error = Some(HttpCalloutError::ClusterNotFound);
+    t.request_headers(&mut f, &mut cb, false);
+    assert_eq!(
+      t.body(&mut f, &mut cb, DEC, "ab", false),
+      DataStatus::StopIterationAndBuffer
+    );
+    assert_eq!(t.count("streams_started"), 0);
+    let expected = if allow {
+      DataStatus::Continue
+    } else {
+      DataStatus::StopIterationNoBuffer
+    };
+    assert_eq!(t.body(&mut f, &mut cb, DEC, "c", true), expected);
+    assert_eq!(cb.replies.len(), usize::from(!allow));
+
+    // Trailers that complete the body try to open it too.
+    let mut t = T::new(|c| {
+      buffered(|m| m.request_header_mode = SKIP)(c);
+      c.failure_mode_allow = allow;
+    });
+    let mut f = t.filter();
+    let mut cb = get_request();
+    cb.callout_error = Some(HttpCalloutError::ClusterNotFound);
+    t.request_headers(&mut f, &mut cb, false);
+    t.body(&mut f, &mut cb, DEC, "ab", false);
+    cb.request_trailers = Some(headers(&[("x-t", "1")]));
+    let expected = if allow {
+      TrailersStatus::Continue
+    } else {
+      TrailersStatus::StopIteration
+    };
+    assert_eq!(t.run(|| f.on_request_trailers(&mut cb)), expected);
+    assert_eq!(cb.replies.len(), usize::from(!allow));
+  }
+}
+
+#[test]
+fn a_buffered_response_body_goes_to_the_service_whole() {
+  let mut t = T::new(|c| c.processing_mode = mode(|m| m.response_body_mode = BUFFERED));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.response_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, response_headers(|_| {}));
+  assert_eq!(cb.continued_encoding, 0);
+  assert_eq!(
+    t.body(&mut f, &mut cb, ENC, "ok", true),
+    DataStatus::StopIterationAndBuffer
+  );
+  assert!(matches!(
+    sent(&cb)[2].request,
+    Some(Request::ResponseBody(_))
+  ));
+  assert_eq!(sent_body(&sent(&cb)[2]), ("ok", true));
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(ENC, |c| {
+      c.header_mutation = Some(mutation(vec![set("x-rb", "1", None)], &[]));
+      c.body_mutation = new_body("changed");
+      c.clear_route_cache = true;
+    }),
+  );
+  assert_eq!(cb.buffered_response.as_deref(), Some(&b"changed"[..]));
+  assert_eq!(
+    cb.response_headers.as_ref().unwrap().get(b"x-rb"),
+    Some(&b"1"[..])
+  );
+  assert_eq!(cb.continued_encoding, 1);
+  assert_eq!(
+    cb.cleared_route_cache, 0,
+    "only the request's answers clear it"
+  );
+}
+
+#[test]
+fn a_request_body_response_may_clear_the_route_cache() {
+  let mut t = T::new(buffered(|_| {}));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.body(&mut f, &mut cb, DEC, "abc", true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    body_response(DEC, |c| {
+      c.header_mutation = Some(HeaderMutation::default());
+      c.clear_route_cache = true;
+    }),
+  );
+  assert_eq!(cb.cleared_route_cache, 1);
+}
+
+#[test]
+fn a_mode_override_may_buffer_a_body() {
+  let mut t = T::new(|c| c.allow_mode_override = true);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    override_mode(|m| m.response_body_mode = BUFFERED),
+  );
+  t.response_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, response_headers(|_| {}));
+  assert_eq!(
+    t.body(&mut f, &mut cb, ENC, "ok", true),
+    DataStatus::StopIterationAndBuffer
+  );
+  assert_eq!(sent_body(&sent(&cb)[2]), ("ok", true));
 }

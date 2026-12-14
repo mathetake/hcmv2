@@ -6,12 +6,17 @@
 //!   then extends the message's timeout and answers late), `fail` `grpc-status: 13`, `close`
 //!   `grpc-status: 0`, `http503` 503, `reset` resets the stream, `bad` sends a message that does
 //!   not decode, `immediate` an immediate response, `invalid` a header value that is not valid,
-//!   `clear` a new path and a cleared route cache, `replace` CONTINUE_AND_REPLACE, `metadata`
-//!   dynamic metadata, `override` a mode override and `mutate` header mutations;
+//!   `clear` a new path and a cleared route cache, `body-replace` CONTINUE_AND_REPLACE with a body,
+//!   `replace` without, `metadata` dynamic metadata, `override` a mode override and `mutate` header
+//!   mutations;
 //! - for response headers: `resp-immediate` an immediate response, `resp-silent` nothing,
 //!   `resp-fail` `grpc-status: 13`, `resp-invalid` a header value that is not valid and `mutate`
 //!   header mutations;
 //! - for trailers: `trailers` trailer mutations;
+//! - for request bodies: `body-new` a new body with a `content-length` to match, `body-mismatch`
+//!   one without, `body-empty` a cleared body, `body-silent` nothing and `body-immediate` an
+//!   immediate response, as well as a new body for the body `change me`, whose path the processor
+//!   may not have seen; for response bodies, `resp-body` a new body;
 //!
 //! and CONTINUE otherwise. A stream the client ends gets `grpc-status: 0`.
 
@@ -19,10 +24,13 @@ use crate::masked_request_id;
 use envoy_types::pb::envoy::config::core::v3::{HeaderMap, HeaderValue, HeaderValueOption};
 use envoy_types::pb::envoy::extensions::filters::http::ext_proc::v3 as config;
 use envoy_types::pb::envoy::r#type::v3::HttpStatus;
+use envoy_types::pb::envoy::service::ext_proc::v3::body_mutation::Mutation;
 use envoy_types::pb::envoy::service::ext_proc::v3::common_response::ResponseStatus;
 use envoy_types::pb::envoy::service::ext_proc::v3::processing_request::Request;
 use envoy_types::pb::envoy::service::ext_proc::v3::processing_response::Response;
 use envoy_types::pb::envoy::service::ext_proc::v3::{
+  BodyMutation,
+  BodyResponse,
   CommonResponse,
   GrpcStatus,
   HeaderMutation,
@@ -83,6 +91,13 @@ fn mutation(sets: Vec<HeaderValueOption>, removes: &[&str]) -> Option<HeaderMuta
 
 fn common(f: impl FnOnce(&mut CommonResponse)) -> Option<CommonResponse> {
   Some(with(f))
+}
+
+fn new_body(body: &str) -> Option<BodyMutation> {
+  let body = body.as_bytes().to_vec();
+  Some(with(|m: &mut BodyMutation| {
+    m.mutation = Some(Mutation::Body(body))
+  }))
 }
 
 fn headers_response(response: Option<CommonResponse>) -> HeadersResponse {
@@ -311,6 +326,12 @@ impl Session {
             c.header_mutation = mutation(vec![set(":path", "/ep/cleared", None)], &[]);
             c.clear_route_cache = true;
           })
+        } else if has("body-replace") {
+          common(|c| {
+            c.status = ResponseStatus::ContinueAndReplace as i32;
+            c.header_mutation = mutation(vec![set(":method", "POST", None)], &[]);
+            c.body_mutation = new_body("a new body");
+          })
         } else if has("replace") {
           common(|c| {
             c.status = ResponseStatus::ContinueAndReplace as i32;
@@ -409,6 +430,59 @@ impl Session {
             },
           )
         })]
+      },
+      Some(Request::RequestBody(b)) => {
+        if has("body-silent") {
+          return Vec::new();
+        }
+        if has("body-immediate") {
+          return vec![immediate(403, false)];
+        }
+        let response = if b.body == b"change me" {
+          common(|c| c.body_mutation = new_body("changed unseen"))
+        } else if has("body-new") {
+          common(|c| {
+            c.header_mutation = mutation(
+              vec![
+                set("content-length", "8", None),
+                set("x-ep-body", "1", None),
+              ],
+              &[],
+            );
+            c.body_mutation = new_body("mutated!");
+          })
+        } else if has("body-mismatch") {
+          common(|c| c.body_mutation = new_body("too long for it"))
+        } else if has("body-empty") {
+          common(|c| {
+            c.header_mutation = mutation(vec![set("content-length", "0", None)], &[]);
+            c.body_mutation = Some(with(|m: &mut BodyMutation| {
+              m.mutation = Some(Mutation::ClearBody(true))
+            }));
+          })
+        } else {
+          None
+        };
+        let b = with(|b: &mut BodyResponse| b.response = response);
+        vec![message(|m| m.response = Some(Response::RequestBody(b)))]
+      },
+      Some(Request::ResponseBody(_)) => {
+        let response = if has("resp-body") {
+          common(|c| {
+            c.header_mutation = mutation(
+              vec![
+                set("content-length", "12", None),
+                set("x-ep-rbody", "1", None),
+              ],
+              &[],
+            );
+            c.body_mutation = new_body("new response");
+          })
+        } else {
+          None
+        };
+        let b = with(|b: &mut BodyResponse| b.response = response);
+        vec![message(|m| m.response = Some(Response::ResponseBody(b)))]
       },
       _ => vec![Action::Close(12, "unexpected")],
     }

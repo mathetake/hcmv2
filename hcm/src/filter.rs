@@ -99,10 +99,12 @@ pub trait FilterCallbacks {
   fn headers(&self, kind: HeaderKind) -> Option<&HeaderMap>;
   fn headers_mut(&mut self, kind: HeaderKind) -> Option<&mut HeaderMap>;
   /// The body of `kind`, if the running hook has it: the received body in a body hook, the
-  /// buffered body in any hook of its direction once the filter buffers. Changes are passed on.
+  /// buffered body in any hook of its direction, or in an event of the filter's own, once the
+  /// filter buffers. Changes are passed on.
   fn body_mut(&mut self, kind: BodyKind) -> Option<&mut Vec<u8>>;
-  /// Appends to the body of `kind`, starting a buffered body if the hook may. Returns whether
-  /// the body was there to append to.
+  /// Appends to the body of `kind`, starting a buffered body if the hook may, or if an event of
+  /// the filter's own comes while it holds the direction back. Returns whether the body was there
+  /// to append to.
   fn append_body(&mut self, kind: BodyKind, data: &[u8]) -> bool;
   /// Whether the running body hook was handed the body buffered so far rather than a new chunk.
   fn received_buffered_body(&self, direction: Direction) -> bool;

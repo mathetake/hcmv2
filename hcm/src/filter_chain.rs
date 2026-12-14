@@ -245,6 +245,7 @@ impl FilterChain {
     if self.reset || self.state.completed || filter >= self.filters.len() {
       return out;
     }
+    self.enter_event(filter);
     self.filters[filter].on_scheduled(
       &mut StreamCallbacks {
         state: &mut self.state,
@@ -252,6 +253,7 @@ impl FilterChain {
       },
       event_id,
     );
+    self.leave_event(filter);
     self.settle(Flow::Continue, &mut out);
     out
   }
@@ -267,6 +269,7 @@ impl FilterChain {
     if self.reset || self.state.completed || filter >= self.filters.len() {
       return out;
     }
+    self.enter_event(filter);
     hook(
       &mut *self.filters[filter],
       &mut StreamCallbacks {
@@ -274,6 +277,7 @@ impl FilterChain {
         index: filter,
       },
     );
+    self.leave_event(filter);
     self.settle(Flow::Continue, &mut out);
     out
   }
@@ -419,6 +423,50 @@ impl FilterChain {
         direction: dir,
         above: false,
       });
+    }
+  }
+
+  /// Hands the filter at `filter` the bodies it buffers, for an event of its own. As Envoy's
+  /// `addDecodedData` and `addEncodedData` outside a hook do, it may start one where it holds
+  /// frames back.
+  fn enter_event(&mut self, filter: usize) {
+    let bodies = [Direction::Decode, Direction::Encode].map(|dir| {
+      let pos = self.index(dir, filter);
+      let held = &mut self.dir_mut(dir).held[pos];
+      let can_buffer = !held.is_empty();
+      (
+        held.data.as_mut().map(|(b, _)| std::mem::take(b)),
+        can_buffer,
+      )
+    });
+    self.state.event_bodies = Some(bodies);
+  }
+
+  /// Takes back the bodies the filter at `filter` buffers after an event. A body it started
+  /// follows the held headers, which no longer end the stream.
+  fn leave_event(&mut self, filter: usize) {
+    let Some(bodies) = self.state.event_bodies.take() else {
+      return;
+    };
+    for (dir, (body, _)) in [Direction::Decode, Direction::Encode]
+      .into_iter()
+      .zip(bodies)
+    {
+      let pos = self.index(dir, filter);
+      let held = &mut self.dir_mut(dir).held[pos];
+      match (&mut held.data, body) {
+        (Some((b, _)), Some(body)) => *b = body,
+        (None, Some(body)) => {
+          let eos = held.headers == Some(true);
+          if eos {
+            held.headers = Some(false);
+          }
+          held.data = Some((body, eos));
+        },
+        _ => {},
+      }
+      self.check_buffer(dir, pos);
+      self.check_drained(dir, pos);
     }
   }
 
@@ -1664,6 +1712,214 @@ mod tests {
       vec![ChainOutput::ResponseHeaders { end_stream: true }]
     );
     assert!(take(&log).contains(&"a:local_reply(503,,false)".to_string()));
+  }
+
+  #[test]
+  fn an_event_changes_what_its_filter_buffers() {
+    let (mut c, log) = chain(vec![
+      Script {
+        request_headers: vec![HeadersStatus::StopIteration],
+        request_body: vec![DataStatus::StopIterationAndBuffer; 2],
+        hook: hook(|cb, name, _| {
+          if name == "scheduled" {
+            let seen = format!(
+              "{} {} {}",
+              seen(cb, BodyKind::BufferedRequest),
+              seen(cb, BodyKind::ReceivedRequest),
+              seen(cb, BodyKind::BufferedResponse)
+            );
+            assert_eq!(seen, "ab - -");
+            assert!(!cb.received_buffered_body(Direction::Decode));
+            assert!(!cb.append_body(BodyKind::ReceivedRequest, b"x"));
+            assert!(!cb.append_body(BodyKind::BufferedResponse, b"x"));
+            let b = cb.body_mut(BodyKind::BufferedRequest).unwrap();
+            b.clear();
+            b.extend_from_slice(b"new");
+            assert!(cb.append_body(BodyKind::BufferedRequest, b"!"));
+            cb.continue_decoding();
+          }
+        }),
+        ..Default::default()
+      },
+      Script::default(),
+    ]);
+    c.decode_headers(false);
+    c.decode_data(b"a".to_vec(), false);
+    c.decode_data(b"b".to_vec(), true);
+    take(&log);
+    assert_eq!(
+      c.on_scheduled(0, 1),
+      vec![
+        ChainOutput::RequestHeaders { end_stream: false },
+        data("new!", true)
+      ]
+    );
+    assert_eq!(
+      take(&log),
+      [
+        "a:scheduled(1)",
+        "b:req_headers(false)",
+        "b:req_body(new!,true)"
+      ]
+    );
+  }
+
+  #[test]
+  fn an_event_adds_a_body_only_where_its_filter_holds_frames() {
+    let adding = || {
+      hook(|cb, name, _| {
+        if name == "scheduled" {
+          assert_eq!(seen(cb, BodyKind::BufferedRequest), "-");
+          assert!(cb.append_body(BodyKind::BufferedRequest, b"x"));
+          assert!(!cb.append_body(BodyKind::BufferedResponse, b"y"));
+          cb.continue_decoding();
+        }
+      })
+    };
+    let (mut c, log) = chain(vec![
+      Script {
+        request_headers: vec![HeadersStatus::StopIteration],
+        hook: adding(),
+        ..Default::default()
+      },
+      Script::default(),
+    ]);
+    c.decode_headers(true);
+    take(&log);
+    assert_eq!(
+      c.on_scheduled(0, 1),
+      vec![
+        ChainOutput::RequestHeaders { end_stream: false },
+        data("x", true)
+      ]
+    );
+    assert_eq!(
+      take(&log),
+      [
+        "a:scheduled(1)",
+        "b:req_headers(false)",
+        "b:req_body(x,true)"
+      ]
+    );
+
+    let (mut c, _) = chain(vec![
+      Script {
+        request_headers: vec![HeadersStatus::StopIteration],
+        request_trailers: vec![TrailersStatus::StopIteration],
+        hook: adding(),
+        ..Default::default()
+      },
+      Script::default(),
+    ]);
+    c.decode_headers(false);
+    c.decode_trailers();
+    assert_eq!(
+      c.on_scheduled(0, 1),
+      vec![
+        ChainOutput::RequestHeaders { end_stream: false },
+        data("x", false),
+        ChainOutput::RequestTrailers
+      ]
+    );
+
+    let (mut c, _) = chain(vec![Script {
+      request_headers: vec![HeadersStatus::StopIteration],
+      hook: adding(),
+      ..Default::default()
+    }]);
+    c.decode_headers(false);
+    assert_eq!(
+      c.on_scheduled(0, 1),
+      vec![
+        ChainOutput::RequestHeaders { end_stream: false },
+        data("x", false)
+      ]
+    );
+
+    let (mut c, _) = chain(vec![Script {
+      hook: hook(|cb, name, _| {
+        if name == "scheduled" {
+          assert!(!cb.append_body(BodyKind::BufferedRequest, b"x"));
+          assert!(cb.body_mut(BodyKind::BufferedRequest).is_none());
+        }
+      }),
+      ..Default::default()
+    }]);
+    c.decode_headers(false);
+    assert_eq!(c.on_scheduled(0, 1), vec![]);
+  }
+
+  #[test]
+  fn an_event_reaches_the_response_its_filter_buffers() {
+    let (mut c, _) = chain(vec![
+      Script::default(),
+      Script {
+        response_body: vec![DataStatus::StopIterationAndBuffer],
+        ..Default::default()
+      },
+    ]);
+    c.state_mut().response_headers = Some(status_headers("200"));
+    c.decode_headers(true);
+    c.encode_headers(false);
+    assert_eq!(c.encode_data(b"ab".to_vec(), true), vec![]);
+    let outputs = c.on_filter_event(1, |_, cb| {
+      assert!(cb.body_mut(BodyKind::BufferedRequest).is_none());
+      cb.body_mut(BodyKind::BufferedResponse).unwrap().push(b'c');
+      cb.continue_encoding();
+    });
+    assert_eq!(
+      outputs,
+      vec![ChainOutput::ResponseData {
+        data: b"abc".to_vec(),
+        end_stream: true
+      }]
+    );
+  }
+
+  #[test]
+  fn a_body_an_event_grows_over_the_limit_is_a_413() {
+    let (mut c, _) = limited(
+      vec![Script {
+        request_headers: vec![HeadersStatus::StopIteration],
+        request_body: vec![DataStatus::StopIterationAndBuffer],
+        hook: hook(|cb, name, _| {
+          if name == "scheduled" {
+            cb.body_mut(BodyKind::BufferedRequest)
+              .unwrap()
+              .extend_from_slice(b"cdef");
+          }
+        }),
+        ..Default::default()
+      }],
+      4,
+    );
+    c.decode_headers(false);
+    c.decode_data(b"ab".to_vec(), true);
+    assert_eq!(c.on_scheduled(0, 1), reply("Payload Too Large"));
+    assert_eq!(status(&c), "413");
+  }
+
+  #[test]
+  fn a_body_an_event_drains_releases_the_backpressure() {
+    let (mut c, _) = limited(
+      vec![Script {
+        request_headers: vec![HeadersStatus::StopIteration],
+        request_body: vec![DataStatus::StopIterationAndWatermark],
+        hook: hook(|cb, name, _| {
+          if name == "scheduled" {
+            cb.body_mut(BodyKind::BufferedRequest).unwrap().clear();
+          }
+        }),
+        ..Default::default()
+      }],
+      4,
+    );
+    c.decode_headers(false);
+    assert_eq!(
+      c.decode_data(b"abcde".to_vec(), false),
+      vec![watermark(true)]
+    );
+    assert_eq!(c.on_scheduled(0, 1), vec![watermark(false)]);
   }
 
   #[test]

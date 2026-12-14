@@ -400,6 +400,9 @@ pub struct StreamState {
   pub received_buffered: bool,
   /// The running hook may start a buffered body.
   pub can_buffer: bool,
+  /// While a filter handles an event of its own, what it buffers in each direction, decoding
+  /// first, and whether it may start a buffered body there.
+  pub event_bodies: Option<[(Option<Vec<u8>>, bool); 2]>,
   /// Set by a filter's `send_response`; the chain acts on it once the hook returns.
   pub local_reply: Option<LocalReplyRequest>,
   /// The response frames filters sent; the chain sends them once the hook returns.
@@ -506,6 +509,12 @@ impl StreamState {
   }
 
   pub fn body_mut(&mut self, kind: BodyKind) -> Option<&mut Vec<u8>> {
+    if let Some(bodies) = &mut self.event_bodies {
+      return bodies[kind.direction() as usize]
+        .0
+        .as_mut()
+        .filter(|_| kind.buffered());
+    }
     if self.hook_direction != Some(kind.direction()) {
       return None;
     }
@@ -524,6 +533,14 @@ impl StreamState {
     }
     if let Some(body) = self.body_mut(kind) {
       body.extend_from_slice(data);
+      return true;
+    }
+    if let Some(bodies) = &mut self.event_bodies {
+      let (body, can_buffer) = &mut bodies[kind.direction() as usize];
+      if !kind.buffered() || !*can_buffer {
+        return false;
+      }
+      *body = Some(data.to_vec());
       return true;
     }
     if !kind.buffered() || self.hook_direction != Some(kind.direction()) || !self.can_buffer {

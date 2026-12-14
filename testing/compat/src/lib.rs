@@ -2154,6 +2154,26 @@ const ROUTE_CONFIG: &str = r#"route_config:
           "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
           overrides:
             grpc_initial_metadata: [{key: host, value: x}]
+    - match: {prefix: "/ep/body/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ep_body:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ep/bt/"}
+      route:
+        cluster: h2
+        regex_rewrite: {pattern: {regex: "^.*$"}, substitution: "/trailers"}
+      typed_per_filter_config:
+        ep_body:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ep/skip/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ep_skip:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
     - match: {prefix: "/ep/off/"}
       route: {cluster: backend}
       typed_per_filter_config:
@@ -3363,6 +3383,24 @@ http_filters:
     mutation_rules: {{allow_all_routing: true, allow_envoy: true}}
     forward_rules: {{disallowed_headers: {{patterns: [{{exact: x-drop}}]}}}}
     disable_clear_route_cache: true
+- name: ep_body
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+    grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}
+    message_timeout: 0.3s
+    processing_mode: {{request_body_mode: BUFFERED, response_body_mode: BUFFERED}}
+    mutation_rules: {{allow_all_routing: true}}
+- name: ep_skip
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+    grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}
+    processing_mode:
+      request_header_mode: SKIP
+      response_header_mode: SKIP
+      request_body_mode: BUFFERED
+      response_body_mode: BUFFERED
 - name: fault
   disabled: true
   typed_config:

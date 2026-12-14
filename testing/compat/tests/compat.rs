@@ -2455,6 +2455,21 @@ fn ext_proc_cases() -> Vec<Case> {
       ],
     ),
     (
+      "ext_proc_body",
+      vec![
+        post("/ep/body/x", "hello"),
+        post("/ep/body/body-new", "hello"),
+        post("/ep/body/body-mismatch", "hello"),
+        post("/ep/body/body-empty", "hello"),
+        post("/ep/body/body-silent", "hello"),
+        post("/ep/body/body-immediate", "hello"),
+        get("/ep/body/body-replace", ""),
+        get("/ep/body/resp-body", ""),
+        post("/ep/skip/x", "hello"),
+        post("/ep/skip/x", "change me"),
+      ],
+    ),
+    (
       "ext_proc_trailers",
       vec![
         Step::h2(vec![h2(
@@ -2465,6 +2480,8 @@ fn ext_proc_cases() -> Vec<Case> {
         Step::h2(vec![h2("/ep/trailers/fail", &[("x-rt", "1")])]),
         Step::h2(vec![h2("/ep/t/override", &[])]),
         Step::h2(vec![h2("/ep/t/x", &[])]),
+        Step::h2(vec![h2("/ep/bt/x", &[("x-rt", "1")])]),
+        Step::h2(vec![h2("/ep/bt/body-new", &[("x-rt", "1")])]),
       ],
     ),
   ]

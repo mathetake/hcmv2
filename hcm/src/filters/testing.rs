@@ -82,6 +82,9 @@ pub struct FakeCallbacks {
   /// The request body buffered so far, and whether the running body hook got it.
   pub buffered: Option<Vec<u8>>,
   pub received_buffered: bool,
+  pub buffered_response: Option<Vec<u8>>,
+  /// Whether `append_body` may start a buffered body.
+  pub can_buffer: bool,
   pub callouts: Vec<HttpCallout>,
   /// What `http_callout` returns instead of the next ID.
   pub callout_error: Option<HttpCalloutError>,
@@ -134,15 +137,25 @@ impl FilterCallbacks for FakeCallbacks {
   fn body_mut(&mut self, kind: BodyKind) -> Option<&mut Vec<u8>> {
     match kind {
       BodyKind::BufferedRequest if !self.received_buffered => self.buffered.as_mut(),
-      BodyKind::ReceivedRequest
-      | BodyKind::ReceivedResponse
-      | BodyKind::BufferedRequest
-      | BodyKind::BufferedResponse => self.received.as_mut(),
+      BodyKind::BufferedResponse => self.buffered_response.as_mut(),
+      BodyKind::ReceivedRequest | BodyKind::ReceivedResponse | BodyKind::BufferedRequest => {
+        self.received.as_mut()
+      },
     }
   }
 
-  fn append_body(&mut self, _kind: BodyKind, _data: &[u8]) -> bool {
-    false
+  fn append_body(&mut self, kind: BodyKind, data: &[u8]) -> bool {
+    let body = match kind {
+      BodyKind::BufferedRequest => &mut self.buffered,
+      BodyKind::BufferedResponse => &mut self.buffered_response,
+      _ => return false,
+    };
+    match body {
+      Some(b) => b.extend_from_slice(data),
+      None if self.can_buffer => *body = Some(data.to_vec()),
+      None => return false,
+    }
+    true
   }
 
   fn received_buffered_body(&self, direction: Direction) -> bool {
