@@ -65,6 +65,18 @@ impl std::fmt::Debug for HeaderMap {
   }
 }
 
+/// Whether two header names are the same, ignoring case. Most names that are compared differ, and
+/// most of those in their first letter or length, which this finds before it reads the rest.
+#[inline]
+fn name_eq(a: &[u8], b: &[u8]) -> bool {
+  match (a.first(), b.first()) {
+    (Some(x), Some(y)) => {
+      a.len() == b.len() && (x | 0x20) == (y | 0x20) && (a == b || a.eq_ignore_ascii_case(b))
+    },
+    _ => a.is_empty() && b.is_empty(),
+  }
+}
+
 impl HeaderMap {
   pub const fn new() -> Self {
     Self {
@@ -215,7 +227,7 @@ impl HeaderMap {
       self.replace_value(pos, value);
       let mut i = pos + 1;
       while i < self.entries.len() {
-        if self.key_of(&self.entries[i]).eq_ignore_ascii_case(key) {
+        if name_eq(self.key_of(&self.entries[i]), key) {
           self.remove_at(i);
         } else {
           i += 1;
@@ -280,9 +292,11 @@ impl HeaderMap {
   }
 
   pub fn remove(&mut self, key: &[u8]) -> bool {
-    let before = self.entries.len();
-    self.remove_if(|k| k.eq_ignore_ascii_case(key));
-    before != self.entries.len()
+    if self.position(key).is_none() {
+      return false;
+    }
+    self.remove_if(|k| name_eq(k, key));
+    true
   }
 
   /// Removes the headers whose names `f` picks.
@@ -306,14 +320,14 @@ impl HeaderMap {
     self
       .entries
       .iter()
-      .position(|e| self.key_of(e).eq_ignore_ascii_case(key))
+      .position(|e| name_eq(self.key_of(e), key))
   }
 
   pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
     self
       .entries
       .iter()
-      .find(|e| self.key_of(e).eq_ignore_ascii_case(key))
+      .find(|e| name_eq(self.key_of(e), key))
       .map(|e| self.value_of(e))
   }
 
@@ -321,7 +335,7 @@ impl HeaderMap {
     self
       .entries
       .iter()
-      .filter(|e| self.key_of(e).eq_ignore_ascii_case(key))
+      .filter(|e| name_eq(self.key_of(e), key))
       .nth(index)
       .map(|e| self.value_of(e))
   }
@@ -330,7 +344,7 @@ impl HeaderMap {
     self
       .entries
       .iter()
-      .filter(|e| self.key_of(e).eq_ignore_ascii_case(key))
+      .filter(|e| name_eq(self.key_of(e), key))
       .map(|e| self.value_of(e))
       .collect()
   }
@@ -339,7 +353,7 @@ impl HeaderMap {
     self
       .entries
       .iter()
-      .filter(|e| self.key_of(e).eq_ignore_ascii_case(key))
+      .filter(|e| name_eq(self.key_of(e), key))
       .count()
   }
 
@@ -472,6 +486,31 @@ const INLINE_RESPONSE_HEADERS: &[&str] = &[
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn names_compare_without_case_and_only_whole() {
+    assert!(name_eq(b"Content-Length", b"content-length"));
+    assert!(name_eq(b":path", b":PATH"));
+    assert!(name_eq(b"", b""));
+    assert!(!name_eq(b"", b"a"));
+    assert!(!name_eq(b"a", b""));
+    assert!(!name_eq(b"x-a", b"x-ab"));
+    assert!(!name_eq(b"x-a", b"x-b"));
+    // Bytes that differ from a letter by the case bit alone are not that letter.
+    assert!(!name_eq(b"@", b"`"));
+    assert!(!name_eq(b"[x", b"{x"));
+  }
+
+  #[test]
+  fn removing_a_name_that_is_absent_changes_nothing() {
+    let mut h = HeaderMap::new();
+    h.add(b"a", b"1");
+    h.add(b"B", b"2");
+    assert!(!h.remove(b"c"));
+    assert!(h.remove(b"b"));
+    assert!(!h.remove(b"b"));
+    assert_eq!(h.pairs().len(), 1);
+  }
 
   #[test]
   fn inline_headers_join_repeated_values() {

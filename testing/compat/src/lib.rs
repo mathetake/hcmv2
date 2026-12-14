@@ -93,6 +93,24 @@ pub struct Backend {
 }
 
 impl Backend {
+  /// A backend that only answers, for load tests: `GET /<n>` returns `n` bytes, and a body sent
+  /// with the request is read and dropped. It records nothing.
+  pub fn minimal() -> Self {
+    let listener = bind_unique();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+      for conn in listener.incoming().flatten() {
+        std::thread::spawn(move || serve_minimal(conn));
+      }
+    });
+    Self {
+      port,
+      tcp_port: bind_unique().local_addr().unwrap().port(),
+      h2_port: bind_unique().local_addr().unwrap().port(),
+      requests: Arc::new(Mutex::new(Vec::new())),
+    }
+  }
+
   pub fn start() -> Self {
     let listener = bind_unique();
     let port = listener.local_addr().unwrap().port();
@@ -168,6 +186,45 @@ fn hedge_response(behavior: &str, first_attempt: bool) -> &'static [u8] {
       FIRST
     },
     (_, false) => LATER,
+  }
+}
+
+fn serve_minimal(mut conn: TcpStream) {
+  let _ = conn.set_nodelay(true);
+  let mut buf = Vec::new();
+  loop {
+    let end = loop {
+      if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break i + 4;
+      }
+      if fill(&mut conn, &mut buf).is_none() {
+        return;
+      }
+    };
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    let _ = req.parse(&buf[.. end]);
+    let size: usize = req
+      .path
+      .and_then(|p| p.trim_start_matches('/').parse().ok())
+      .unwrap_or(2);
+    let body_len: usize = req
+      .headers
+      .iter()
+      .find(|h| h.name.eq_ignore_ascii_case("content-length"))
+      .and_then(|h| std::str::from_utf8(h.value).ok()?.parse().ok())
+      .unwrap_or(0);
+    while buf.len() < end + body_len {
+      if fill(&mut conn, &mut buf).is_none() {
+        return;
+      }
+    }
+    buf.drain(.. end + body_len);
+    let mut out = format!("HTTP/1.1 200 OK\r\ncontent-length: {size}\r\n\r\n").into_bytes();
+    out.resize(out.len() + size, b'x');
+    if conn.write_all(&out).is_err() {
+      return;
+    }
   }
 }
 
@@ -749,6 +806,15 @@ fn free_port() -> u16 {
 }
 
 impl Envoy {
+  /// Envoy's CPU time so far (user plus system) in microseconds.
+  pub fn cpu_micros(&self) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.child.id())).unwrap();
+    let rest = &stat[stat.rfind(')').unwrap() + 2 ..];
+    let f: Vec<&str> = rest.split(' ').collect();
+    let ticks: u64 = f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap();
+    ticks * 10_000
+  }
+
   /// Starts `envoy_bin` with modules from `module_dir` and waits until it is ready.
   pub fn start(envoy_bin: &Path, module_dir: &Path, backend: &Backend) -> Self {
     Self::start_with(envoy_bin, module_dir, backend, Additions::default())

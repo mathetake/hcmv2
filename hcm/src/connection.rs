@@ -19094,6 +19094,218 @@ content-length: 10
       );
     }
 
+    /// Runs `f` under `pprof` when `PERF_PROFILE` is set, and prints where the samples were: by
+    /// function alone and with what it called.
+    fn profiled(f: impl FnOnce()) {
+      if std::env::var_os("PERF_PROFILE").is_none() {
+        return f();
+      }
+      let guard = pprof::ProfilerGuardBuilder::default()
+        .frequency(2000)
+        .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+        .build()
+        .unwrap();
+      f();
+      let report = guard.report().build().unwrap();
+      let mut own = std::collections::HashMap::<String, isize>::new();
+      let mut total = std::collections::HashMap::<String, isize>::new();
+      let mut samples = 0;
+      let mut callers =
+        std::collections::HashMap::<String, std::collections::HashMap<String, isize>>::new();
+      for (frames, count) in &report.data {
+        let names: Vec<String> = frames.frames.iter().flatten().map(|s| s.name()).collect();
+        let Some(first) = names.first() else {
+          continue;
+        };
+        samples += count;
+        *own.entry(first.clone()).or_default() += count;
+        let chain = names[1 ..]
+          .iter()
+          .take(3)
+          .cloned()
+          .collect::<Vec<_>>()
+          .join(" < ");
+        *callers
+          .entry(first.clone())
+          .or_default()
+          .entry(chain)
+          .or_default() += count;
+        let mut seen = std::collections::HashSet::new();
+        for n in &names {
+          if seen.insert(n) {
+            *total.entry(n.clone()).or_default() += count;
+          }
+        }
+      }
+      let mut top: Vec<_> = own.iter().collect();
+      top.sort_by_key(|r| -*r.1);
+      for (name, _) in top.into_iter().take(10) {
+        let mut c: Vec<_> = callers[name].iter().collect();
+        c.sort_by_key(|r| -*r.1);
+        println!("== {}", &name[.. name.len().min(100)]);
+        for (chain, n) in c.into_iter().take(3) {
+          println!("   {n:>4} {}", &chain[.. chain.len().min(200)]);
+        }
+      }
+      for (title, table) in [("self", own), ("with callees", total)] {
+        let mut rows: Vec<_> = table.into_iter().collect();
+        rows.sort_by_key(|r| -r.1);
+        println!("-- {title} ({samples} samples)");
+        for (name, n) in rows
+          .into_iter()
+          .filter(|r| !r.0.contains("std::") && !r.0.contains("test::") && !r.0.contains("core::"))
+          .take(70)
+        {
+          println!(
+            "{:>5.1}% {}",
+            n as f64 * 100.0 / samples as f64,
+            &name[.. name.len().min(150)]
+          );
+        }
+      }
+    }
+
+    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+      let mut f = vec![
+        (payload.len() >> 16) as u8,
+        (payload.len() >> 8) as u8,
+        payload.len() as u8,
+      ];
+      f.extend_from_slice(&[kind, flags]);
+      f.extend_from_slice(&stream.to_be_bytes());
+      f.extend_from_slice(payload);
+      f
+    }
+
+    /// The request `stream` of a client's connection as frames written ahead, so that the codec's
+    /// cost is all that is measured. The headers are literals, so no frame depends on another.
+    fn h2_request(stream: u32, extra: usize, body: usize, window: usize) -> Vec<u8> {
+      let literal = |name: &str, value: &str| {
+        let mut b = vec![0, name.len() as u8];
+        b.extend_from_slice(name.as_bytes());
+        b.push(value.len() as u8);
+        b.extend_from_slice(value.as_bytes());
+        b
+      };
+      let mut block = vec![if body > 0 { 0x83 } else { 0x82 }, 0x86, 0x84, 0x01, 17];
+      block.extend_from_slice(b"bench.example.com");
+      block.extend(literal("user-agent", "bench"));
+      block.extend(literal("accept", "*/*"));
+      for i in 0 .. extra {
+        block.extend(literal(&format!("x-header-{i}"), &format!("value-{i}")));
+      }
+      let mut out = frame(8, 0, 0, &(window as u32).to_be_bytes());
+      out.extend(frame(1, if body > 0 { 4 } else { 5 }, stream, &block));
+      if body > 0 {
+        let chunks = body.div_ceil(16384);
+        for i in 0 .. chunks {
+          let len = (body - i * 16384).min(16384);
+          out.extend(frame(
+            0,
+            u8::from(i + 1 == chunks),
+            stream,
+            &vec![b'x'; len],
+          ));
+        }
+      }
+      out
+    }
+
+    fn measure_h2(name: &str, extra: usize, body: usize, response: &[u8]) {
+      use crate::multiplex::{CodecType, ConnectionManager};
+      let scale = (body / 16384 + 1) as u32;
+      let warmup = (2000 / scale).max(50);
+      let n: u32 = std::env::var("PERF_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20000 / scale)
+        .max(300);
+      if std::env::var("PERF_ONLY").is_ok_and(|o| name != o) {
+        return;
+      }
+      if std::env::var_os("PERF_ROUNDS").is_some() {
+        // Lets a sampler attach: `scripts/sample.sh`.
+        extern "C" {
+          fn prctl(option: i32, arg2: u64, ...) -> i32;
+        }
+        // SAFETY: `PR_SET_PTRACER` takes the pid of who may attach, here any.
+        unsafe { prctl(0x5961_6d61, u64::MAX) };
+      }
+      let settings = Settings {
+        codec_type: CodecType::Http2,
+        ..test_settings()
+      };
+      let (shared, ..) = shared_with_chain(vec![Behavior::Pass], route_to("backend"), settings);
+      let mut c = ConnectionManager::new(shared);
+      c.start();
+      let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+      // `INITIAL_WINDOW_SIZE`: 16 MiB, so that a response is not held for the window.
+      hello.extend(frame(4, 0, 0, &[0, 4, 1, 0, 0, 0]));
+      // The server's own settings, which it applies once they are acked.
+      hello.extend(frame(4, 1, 0, &[]));
+      c.on_downstream_data(&hello, false);
+      let requests: Vec<Vec<u8>> = (0 .. warmup + n)
+        .map(|i| h2_request(2 * i + 1, extra, body, response.len()))
+        .collect();
+      let round = |c: &mut ConnectionManager, i: u32| {
+        let mut actions = c.on_downstream_data(&requests[i as usize], false);
+        let mut id = None;
+        let mut i = 0;
+        while i < actions.len() {
+          if let Action::UpstreamConnect { id: u, .. } = &actions[i] {
+            id = Some(*u);
+            let more = c.on_upstream_pending(*u);
+            actions.extend(more);
+          }
+          i += 1;
+        }
+        let id = id.unwrap_or_else(|| panic!("no upstream connection: {actions:?}"));
+        let ready = c.on_upstream_ready(id);
+        let a = c.on_upstream_data(id, response, false);
+        assert!(!a.is_empty(), "{ready:?} {actions:?}");
+      };
+      for i in 0 .. warmup {
+        round(&mut c, i);
+      }
+      if std::env::var_os("PERF_TRACE").is_some() {
+        println!("== {name}");
+        alloc_count::trace(100, || {
+          for i in warmup + n - 100 .. warmup + n {
+            round(&mut c, i);
+          }
+        });
+        return;
+      }
+      let (allocs, bytes) = alloc_count::snapshot();
+      let start = Instant::now();
+      profiled(|| {
+        for i in warmup .. warmup + n - 100 {
+          round(&mut c, i);
+        }
+      });
+      let elapsed = start.elapsed();
+      let (a, b) = alloc_count::snapshot();
+      println!(
+        "{name:<28} {:>7} ns/req {:>5} allocs/req {:>7} bytes/req",
+        elapsed.as_nanos() as u64 / u64::from(n - 100),
+        (a - allocs) / u64::from(n - 100),
+        (b - bytes) / u64::from(n - 100)
+      );
+    }
+
+    /// `h2_get` and the like are this codec's counterparts of `per_request_cost`.
+    #[test]
+    #[ignore]
+    fn per_request_cost_h2() {
+      measure_h2("h2_get", 0, 0, OK);
+      measure_h2("h2_get_30_headers", 30, 0, OK);
+      measure_h2("h2_post_1k", 0, 1024, &body_response(1024));
+      measure_h2("h2_post_16k", 0, 16384, &body_response(16384));
+      measure_h2("h2_post_64k", 0, 65536, &body_response(65536));
+      measure_h2("h2_post_256k", 0, 262144, &body_response(262144));
+      measure_h2("h2_post_1m", 0, 1 << 20, &body_response(1 << 20));
+    }
+
     fn body_response(n: usize) -> Vec<u8> {
       let mut r = format!("HTTP/1.1 200 OK\r\ncontent-length: {n}\r\n\r\n").into_bytes();
       r.extend(std::iter::repeat_n(b'y', n));

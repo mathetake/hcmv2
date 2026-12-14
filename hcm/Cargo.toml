@@ -27,3 +27,6 @@ http = { workspace = true }
 bytes = { workspace = true }
 smallvec = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+pprof = { workspace = true }

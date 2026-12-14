@@ -8,6 +8,7 @@ pub mod http2;
 pub(crate) mod request_line;
 pub mod stream;
 pub mod upstream;
+pub(crate) mod wake;
 
 use crate::headers::HeaderMap;
 

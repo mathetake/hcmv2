@@ -527,7 +527,9 @@ impl Http2Connection {
           headers,
           end_stream,
         } => self.codec.encode_headers(id, &headers, end_stream),
-        StreamOutput::Data { data, end_stream } => self.codec.encode_data(id, &data, end_stream),
+        StreamOutput::Data { data, end_stream } => {
+          self.codec.encode_data_owned(id, data, end_stream)
+        },
         StreamOutput::Trailers(t) => self.codec.encode_trailers(id, &t),
       }
     }

@@ -2,6 +2,7 @@
 //! Every call drives the connection until it can't progress, so a no-op waker is enough.
 
 use super::http1::ClientEvent;
+use super::wake::{Wake, Wakes};
 use super::{CodecError, StreamId};
 use crate::headers::HeaderMap;
 use bytes::Bytes;
@@ -90,7 +91,9 @@ pub enum Http2Event {
 
 #[derive(Default)]
 struct Pipe {
+  /// What was written to the connection, of which the first `read` bytes were read.
   input: Vec<u8>,
+  read: usize,
   output: Vec<u8>,
   eof: bool,
 }
@@ -111,16 +114,24 @@ impl AsyncRead for MemIo {
     buf: &mut ReadBuf<'_>,
   ) -> Poll<io::Result<()>> {
     let mut p = self.pipe();
-    if p.input.is_empty() {
+    if p.read == p.input.len() {
       return if p.eof {
         Poll::Ready(Ok(()))
       } else {
         Poll::Pending
       };
     }
-    let n = buf.remaining().min(p.input.len());
-    buf.put_slice(&p.input[.. n]);
-    p.input.drain(.. n);
+    let n = buf.remaining().min(p.input.len() - p.read);
+    buf.put_slice(&p.input[p.read .. p.read + n]);
+    p.read += n;
+    if p.read == p.input.len() {
+      p.input.clear();
+      p.read = 0;
+    } else if p.read >= 64 * 1024 && p.read * 2 >= p.input.len() {
+      let read = p.read;
+      p.input.drain(.. read);
+      p.read = 0;
+    }
     Poll::Ready(Ok(()))
   }
 }
@@ -159,6 +170,8 @@ struct Stream {
   deferred: Vec<Http2Event>,
   /// `setFlushTimeout`.
   flush_timeout_ms: u64,
+  wake: Arc<Wake>,
+  waker: Waker,
 }
 
 /// A stream whose response ended in the codec, until its end is written.
@@ -172,6 +185,7 @@ struct Ending {
   held: bool,
   /// Whether its flush timer was asked for.
   timed: bool,
+  waker: Waker,
 }
 
 /// What became of the end of a stream whose response ended in the codec.
@@ -224,6 +238,15 @@ pub struct Http2Server {
   flush_timers: (Vec<(StreamId, u64)>, Vec<StreamId>),
   /// What became of the ends of streams, since it was last taken.
   stream_ends: Vec<(StreamId, StreamEnd)>,
+  /// The streams `h2` has news of, which are all that is polled.
+  wakes: Arc<Wakes>,
+  ready: Vec<u32>,
+}
+
+impl Drop for Http2Server {
+  fn drop(&mut self) {
+    self.wakes.close();
+  }
 }
 
 /// What Envoy's codec counts in its `http2.*` stats, since they were last taken.
@@ -363,6 +386,8 @@ impl Http2Server {
       ending: BTreeMap::new(),
       flush_timers: Default::default(),
       stream_ends: Vec::new(),
+      wakes: Wakes::new(),
+      ready: Vec::new(),
     };
     server.drive();
     server
@@ -491,7 +516,11 @@ impl Http2Server {
           self.stream_ends.push((id, StreamEnd::Written));
         }
       }
-      out.extend_from_slice(&chunk);
+      if out.is_empty() {
+        out = chunk;
+      } else {
+        out.extend_from_slice(&chunk);
+      }
       let mut reset = Vec::new();
       for (id, e) in self.ending.iter_mut().filter(|(_, e)| !e.held) {
         e.held = true;
@@ -596,6 +625,7 @@ impl Http2Server {
     } else {
       headers
     };
+    s.wake.queue();
     match response(headers).map(|r| s.respond.send_response(r, end_stream)) {
       Some(Ok(send)) if !end_stream => s.send = Some(send),
       Some(Ok(_)) => self.finish(stream),
@@ -605,13 +635,23 @@ impl Http2Server {
   }
 
   pub fn encode_data(&mut self, stream: StreamId, data: &[u8], end_stream: bool) {
-    let Some(send) = self.streams.get_mut(&stream).and_then(|s| s.send.as_mut()) else {
+    self.send_data(stream, Bytes::copy_from_slice(data), end_stream);
+  }
+
+  /// `encode_data`, which keeps `data` as it is instead of copying it.
+  pub fn encode_data_owned(&mut self, stream: StreamId, data: Vec<u8>, end_stream: bool) {
+    self.send_data(stream, Bytes::from(data), end_stream);
+  }
+
+  fn send_data(&mut self, stream: StreamId, data: Bytes, end_stream: bool) {
+    let Some(s) = self.streams.get_mut(&stream) else {
       return;
     };
-    if send
-      .send_data(Bytes::copy_from_slice(data), end_stream)
-      .is_err()
-    {
+    s.wake.queue();
+    let Some(send) = s.send.as_mut() else {
+      return;
+    };
+    if send.send_data(data, end_stream).is_err() {
       self.reset(stream);
     } else if end_stream {
       self.finish(stream);
@@ -624,7 +664,11 @@ impl Http2Server {
     if trailers.is_empty() {
       return self.encode_data(stream, &[], true);
     }
-    let Some(send) = self.streams.get_mut(&stream).and_then(|s| s.send.as_mut()) else {
+    let Some(s) = self.streams.get_mut(&stream) else {
+      return;
+    };
+    s.wake.queue();
+    let Some(send) = s.send.as_mut() else {
       return;
     };
     if send.send_trailers(header_map(trailers)).is_err() {
@@ -657,6 +701,7 @@ impl Http2Server {
     if let Some(flow) = s.flow.as_mut() {
       let _ = flow.release_capacity(unreleased);
     }
+    s.wake.queue();
     self.drive();
   }
 
@@ -736,6 +781,7 @@ impl Http2Server {
   /// request is still going, as `doEndStream` does.
   fn finish(&mut self, stream: StreamId) {
     if let Some(s) = self.streams.remove(&stream) {
+      s.wake.queue();
       self.ending.insert(
         stream,
         Ending {
@@ -744,6 +790,7 @@ impl Http2Server {
           request_open: s.recv.is_some(),
           held: false,
           timed: false,
+          waker: s.waker,
         },
       );
     }
@@ -779,7 +826,7 @@ impl Http2Server {
         },
         Poll::Pending => {},
       }
-      progress |= self.read_streams(&mut cx);
+      progress |= self.read_streams();
       if !progress {
         return;
       }
@@ -866,6 +913,8 @@ impl Http2Server {
       headers.set_in_place(b"connection", b"upgrade");
     }
     let end_stream = recv.is_end_stream();
+    let (wake, waker) = Wake::new(id, &self.wakes);
+    wake.queue();
     self.events.push_back(Http2Event::Headers {
       stream,
       headers,
@@ -882,16 +931,28 @@ impl Http2Server {
         unreleased: 0,
         deferred: Vec::new(),
         flush_timeout_ms: 0,
+        wake,
+        waker,
       },
     );
   }
 
-  /// Reads the bodies, trailers and resets of the open streams.
-  fn read_streams(&mut self, cx: &mut Context<'_>) -> bool {
+  /// Reads the bodies, trailers and resets of the streams `h2` woke, in the order of their ids. A
+  /// stream that had news is read again.
+  fn read_streams(&mut self) -> bool {
+    self.wakes.take(&mut self.ready);
+    if self.ready.is_empty() {
+      return false;
+    }
     let mut progress = false;
     let mut reset = Vec::new();
-    for (&id, e) in self.ending.iter_mut() {
-      let Some(Poll::Ready(r)) = e.send.as_mut().map(|s| s.poll_reset(cx)) else {
+    for &id in &self.ready {
+      let id = StreamId::from(id);
+      let Some(e) = self.ending.get_mut(&id) else {
+        continue;
+      };
+      let mut cx = Context::from_waker(&e.waker);
+      let Some(Poll::Ready(r)) = e.send.as_mut().map(|s| s.poll_reset(&mut cx)) else {
         continue;
       };
       progress = true;
@@ -913,7 +974,15 @@ impl Http2Server {
       }
     }
     let mut gone = Vec::new();
-    for (&id, s) in self.streams.iter_mut() {
+    for &id in &self.ready {
+      let id = StreamId::from(id);
+      let Some(s) = self.streams.get_mut(&id) else {
+        continue;
+      };
+      let waker = s.waker.clone();
+      let mut cx = Context::from_waker(&waker);
+      let cx = &mut cx;
+      let mut moved = false;
       // While the request goes on, its body tells whether the peer or `h2` reset the stream, after
       // what came before the reset.
       if s.recv.is_none() {
@@ -938,6 +1007,7 @@ impl Http2Server {
         match recv.poll_data(cx) {
           Poll::Ready(Some(Ok(data))) => {
             progress = true;
+            moved = true;
             let end_stream = recv.is_end_stream();
             self.events.push_back(Http2Event::Data {
               stream: id,
@@ -950,6 +1020,7 @@ impl Http2Server {
           },
           Poll::Ready(Some(Err(e))) => {
             progress = true;
+            moved = true;
             gone.push(id);
             self.counts.rx_reset += u64::from(e.is_reset() && e.is_remote());
             self.events.push_back(Http2Event::Reset {
@@ -961,6 +1032,7 @@ impl Http2Server {
           Poll::Ready(None) => match recv.poll_trailers(cx) {
             Poll::Ready(Ok(trailers)) => {
               progress = true;
+              moved = true;
               self.counts.trailers += u64::from(trailers.is_some());
               self.events.push_back(match trailers {
                 Some(t) => Http2Event::Trailers {
@@ -977,6 +1049,7 @@ impl Http2Server {
             },
             Poll::Ready(Err(e)) => {
               progress = true;
+              moved = true;
               gone.push(id);
               self.counts.rx_reset += u64::from(e.is_reset() && e.is_remote());
               self.events.push_back(Http2Event::Reset {
@@ -989,6 +1062,9 @@ impl Http2Server {
           },
           Poll::Pending => break,
         }
+      }
+      if moved {
+        s.wake.queue();
       }
     }
     for id in gone {
@@ -1573,6 +1649,32 @@ impl TestClient {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_pipe_is_read_in_pieces_and_refilled_in_between() {
+    let mut io = MemIo::default();
+    let data: Vec<u8> = (0 .. 300_000u32).map(|i| i as u8).collect();
+    io.pipe().input.extend_from_slice(&data);
+    let mut got = Vec::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut extra = 0;
+    loop {
+      let mut chunk = [0u8; 8192];
+      let mut buf = ReadBuf::new(&mut chunk);
+      match Pin::new(&mut io).poll_read(&mut cx, &mut buf) {
+        Poll::Ready(Ok(())) if !buf.filled().is_empty() => got.extend_from_slice(buf.filled()),
+        _ => break,
+      }
+      if got.len() > 100_000 && extra == 0 {
+        extra = 5;
+        io.pipe().input.extend_from_slice(b"tail!");
+      }
+    }
+    assert_eq!(got.len(), data.len() + extra);
+    assert_eq!(&got[.. data.len()], &data[..]);
+    assert_eq!(&got[data.len() ..], b"tail!");
+    assert!(io.pipe().input.is_empty());
+  }
 
   fn poll<F: Future + Unpin>(f: &mut F) -> Poll<F::Output> {
     Pin::new(f).poll(&mut Context::from_waker(Waker::noop()))

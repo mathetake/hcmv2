@@ -747,19 +747,15 @@ fn sanitize_te(h: &mut HeaderMap) {
 
 /// `cleanInternalHeaders`.
 fn clean_internal_headers(h: &mut HeaderMap, edge: bool, internal_only: &[Vec<u8>]) {
-  if edge {
-    for name in [
-      &b"x-envoy-decorator-operation"[..],
-      b"x-envoy-downstream-service-cluster",
-      b"x-envoy-downstream-service-node",
-      b"x-envoy-original-path",
-      b"x-envoy-original-host",
-    ] {
-      h.remove(name);
-    }
-  }
-  for name in [
-    &b"x-envoy-retriable-status-codes"[..],
+  const EDGE: [&[u8]; 5] = [
+    b"x-envoy-decorator-operation",
+    b"x-envoy-downstream-service-cluster",
+    b"x-envoy-downstream-service-node",
+    b"x-envoy-original-path",
+    b"x-envoy-original-host",
+  ];
+  const ALWAYS: [&[u8]; 14] = [
+    b"x-envoy-retriable-status-codes",
     b"x-envoy-retriable-header-names",
     b"x-envoy-retry-on",
     b"x-envoy-retry-grpc-on",
@@ -773,15 +769,19 @@ fn clean_internal_headers(h: &mut HeaderMap, edge: bool, internal_only: &[Vec<u8
     b"x-envoy-ip-tags",
     b"x-envoy-original-url",
     b"x-envoy-hedge-on-per-try-timeout",
-  ] {
-    h.remove(name);
-  }
-  if crate::runtime::feature("envoy.reloadable_features.sanitize_upstream_stream_duration_header") {
-    h.remove(b"x-envoy-upstream-stream-duration-ms");
-  }
-  for name in internal_only {
-    h.remove(name);
-  }
+  ];
+  let duration =
+    crate::runtime::feature("envoy.reloadable_features.sanitize_upstream_stream_duration_header");
+  let is = |k: &[u8], names: &[&[u8]]| names.iter().any(|n| k.eq_ignore_ascii_case(n));
+  // One pass: the names above all begin `x-envoy-`, which few headers do.
+  h.remove_if(|k| {
+    let envoy = k.len() > 8 && k[.. 8].eq_ignore_ascii_case(b"x-envoy-");
+    (envoy
+      && ((edge && is(k, &EDGE))
+        || is(k, &ALWAYS)
+        || (duration && k.eq_ignore_ascii_case(b"x-envoy-upstream-stream-duration-ms"))))
+      || internal_only.iter().any(|n| k.eq_ignore_ascii_case(n))
+  });
 }
 
 /// `ConnectionManagerUtility::appendXff`: the peer's address, or for a loopback peer the local
