@@ -4686,6 +4686,32 @@ fn tracing_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ],
     ),
     (
+      traced(
+        "tracing: {}\nlocal_reply_config:\n  mappers:\n  - filter: {traceable_filter: {}}\n    \
+         status_code: 299",
+      ),
+      vec![
+        (
+          "tracing_traceable_filter_of_a_sampled_trace",
+          vec![req("/", "Host: noroute.example.com\r\n")],
+        ),
+        (
+          "tracing_traceable_filter_of_a_client_trace",
+          vec![req(
+            "/",
+            "Host: noroute.example.com\r\nx-client-trace-id: abc\r\n",
+          )],
+        ),
+        (
+          "tracing_traceable_filter_of_a_forced_trace",
+          vec![req(
+            "/",
+            "Host: noroute.example.com\r\nx-forwarded-for: 10.0.0.1\r\nx-envoy-force-trace: 1\r\n",
+          )],
+        ),
+      ],
+    ),
+    (
       traced("tracing: {}\nproxy_100_continue: true"),
       vec![("tracing_proxy_100_continue", vec![get("/continue")])],
     ),

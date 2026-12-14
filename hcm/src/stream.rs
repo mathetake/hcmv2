@@ -185,7 +185,7 @@ impl Info {
   pub fn view(&self) -> StreamInfo<'_> {
     StreamInfo {
       start_ms: self.start_ms,
-      traced: self.trace_reason.traced(),
+      trace_reason: self.trace_reason,
       now_ms: self.clock.as_ref().map_or(self.start_ms, |c| c()),
       remote: self.remote,
       direct_remote: self.direct_remote,

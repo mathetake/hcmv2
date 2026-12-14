@@ -173,7 +173,7 @@ impl Filter {
       Self::StatusCode(c) => c.compare(u64::from(info.response_code.unwrap_or(0))),
       Self::Duration(c) => c.compare(info.duration_ms()),
       Self::Constant(v) => *v,
-      Self::Traceable => info.traced,
+      Self::Traceable => info.trace_reason == crate::tracing::Reason::ServiceForced,
       Self::Runtime {
         key,
         numerator,

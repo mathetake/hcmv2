@@ -2,6 +2,7 @@ use super::*;
 use crate::format::StreamInfo;
 use crate::headers::HeaderMap;
 use crate::response_flags::{ResponseFlag, ResponseFlags};
+use crate::tracing::Reason;
 use envoy_types::pb::envoy::config::accesslog::v3::access_log_filter::FilterSpecifier;
 use envoy_types::pb::envoy::config::accesslog::v3::{
   AccessLogFilter,
@@ -216,8 +217,14 @@ fn filters() {
   let traceable = log(FilterSpecifier::TraceableFilter(Default::default()));
   assert_eq!(run(&traceable, &context(&h, &flags)), "");
   let mut traced = context(&h, &flags);
-  traced.info.traced = true;
-  assert_eq!(run(&traceable, &traced), "x");
+  for (reason, logged) in [
+    (Reason::ServiceForced, "x"),
+    (Reason::Sampling, ""),
+    (Reason::ClientForced, ""),
+  ] {
+    traced.info.trace_reason = reason;
+    assert_eq!(run(&traceable, &traced), logged, "{reason:?}");
+  }
   assert_eq!(
     parse(&response_flags(&["URX", "XX"])).unwrap_err(),
     "response_flag_filter flag 'XX' is invalid"
