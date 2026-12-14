@@ -76,6 +76,11 @@ impl GrpcClient {
     })
   }
 
+  /// Waits `ms` for the response instead, 0 for no limit.
+  pub(crate) fn set_timeout(&mut self, ms: u64) {
+    self.timeout_ms = ms;
+  }
+
   /// The request of a call of `path`, `/<service>/<method>`, with `message`: `prepareHeaders`, the
   /// `initial_metadata` evaluated against the stream's request headers, and `message` framed.
   pub(crate) fn request(

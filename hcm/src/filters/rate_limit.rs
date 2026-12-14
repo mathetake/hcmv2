@@ -14,6 +14,7 @@ use envoy_types::pb::envoy::config::route::v3::rate_limit::XRateLimitOption;
 use envoy_types::pb::envoy::config::route::v3::RateLimit;
 use envoy_types::pb::envoy::r#type::metadata::v3::metadata_key::path_segment::Segment;
 use envoy_types::pb::envoy::r#type::metadata::v3::MetadataKey;
+use envoy_types::pb::envoy::r#type::v3::RateLimitUnit;
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
@@ -40,6 +41,74 @@ pub struct Descriptor {
   pub hits_addend_formatted: bool,
   pub is_negative_hits: bool,
   pub x_ratelimit_option: XRateLimitOption,
+  pub limit: Option<Limit>,
+}
+
+/// `RateLimit::RateLimitOverride`: the limit a descriptor asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+  pub requests_per_unit: u32,
+  /// A `RateLimitUnit`.
+  pub unit: i32,
+}
+
+/// `RateLimitOverrideAction`.
+#[derive(Debug)]
+enum Override {
+  Static(Limit),
+  /// A struct of the dynamic metadata, with a number `requests_per_unit` and a `unit` name.
+  Metadata(String, Vec<String>),
+}
+
+impl Override {
+  fn new(c: &RateLimit) -> Option<Self> {
+    match c.limit.as_ref()?.override_specifier.as_ref()? {
+      OverrideSpecifier::RateLimit(l) => Some(Self::Static(Limit {
+        requests_per_unit: l.requests_per_unit,
+        unit: l.unit,
+      })),
+      OverrideSpecifier::DynamicMetadata(d) => {
+        let k = d.metadata_key.as_ref()?;
+        let path = k
+          .path
+          .iter()
+          .filter_map(|s| match &s.segment {
+            Some(Segment::Key(key)) => Some(key.clone()),
+            _ => None,
+          })
+          .collect();
+        Some(Self::Metadata(k.key.clone(), path))
+      },
+      #[allow(unreachable_patterns)]
+      _ => None,
+    }
+  }
+
+  fn limit(&self, r: &Request) -> Option<Limit> {
+    use envoy_types::pb::google::protobuf::value::Kind;
+    let (namespace, path) = match self {
+      Self::Static(l) => return Some(*l),
+      Self::Metadata(namespace, path) => (namespace, path),
+    };
+    let steps: Vec<_> = path
+      .iter()
+      .map(|k| Step::Key(Cow::Borrowed(k.as_str())))
+      .collect();
+    let value = metadata::lookup(r.info.dynamic_metadata?, namespace, &steps)?;
+    let Some(Kind::StructValue(s)) = &value.kind else {
+      return None;
+    };
+    let Some(Kind::NumberValue(n)) = s.fields.get("requests_per_unit")?.kind else {
+      return None;
+    };
+    let Some(Kind::StringValue(unit)) = &s.fields.get("unit")?.kind else {
+      return None;
+    };
+    Some(Limit {
+      requests_per_unit: (n as i64) as u32,
+      unit: RateLimitUnit::from_str_name(unit)? as i32,
+    })
+  }
 }
 
 /// What actions read of a stream.
@@ -256,6 +325,7 @@ struct Policy {
   is_negative_hits: bool,
   apply_on_stream_done: bool,
   x_ratelimit_option: XRateLimitOption,
+  limit: Option<Override>,
 }
 
 fn invalid(message: &str, field: &str, reason: &str) -> String {
@@ -648,8 +718,8 @@ fn actions(c: &RateLimit) -> Result<Vec<Action>, String> {
 }
 
 impl Policy {
-  /// `RateLimitPolicy` of a filter, which takes no `limit`.
-  fn new(c: &RateLimit) -> Result<Self, String> {
+  /// `RateLimitPolicy` of a filter, which takes a `limit` unless `no_limit`.
+  fn new(c: &RateLimit, no_limit: bool) -> Result<Self, String> {
     validate(c)?;
     let mut hits = HitsAddend::None;
     let mut is_negative_hits = false;
@@ -670,7 +740,7 @@ impl Policy {
     if c.stage.is_some() || !c.disable_key.is_empty() {
       return Err("'stage' field and 'disable_key' field are not supported".to_string());
     }
-    if c.limit.is_some() {
+    if c.limit.is_some() && no_limit {
       return Err("'limit' field is not supported".to_string());
     }
     Ok(Self {
@@ -679,6 +749,7 @@ impl Policy {
       is_negative_hits,
       apply_on_stream_done: c.apply_on_stream_done,
       x_ratelimit_option: XRateLimitOption::try_from(c.x_ratelimit_option).unwrap_or_default(),
+      limit: Override::new(c),
     })
   }
 
@@ -707,6 +778,7 @@ impl Policy {
       },
     }
     d.is_negative_hits = self.is_negative_hits;
+    d.limit = self.limit.as_ref().and_then(|l| l.limit(r));
     d.x_ratelimit_option = self.x_ratelimit_option;
     out.push(d);
   }
@@ -718,14 +790,19 @@ fn hits_addend(v: &[u8]) -> Option<u64> {
   (0.0 ..= MAX_HITS_ADDEND).contains(&n).then_some(n as u64)
 }
 
-/// `RateLimitPolicyEntryImpl`: a rate limit of a route or virtual host, whose descriptors have
-/// only entries, as the local rate limit filter takes them.
+/// `RateLimitPolicyEntryImpl`: a rate limit of a route or virtual host.
 #[derive(Debug)]
 struct RoutePolicy {
   stage: u32,
-  disable_key: bool,
+  disable_key: String,
+  apply_on_stream_done: bool,
   actions: Vec<Action>,
   x_ratelimit_option: XRateLimitOption,
+  limit: Option<Override>,
+}
+
+fn disable_key_runtime(key: &str) -> String {
+  format!("ratelimit.{key}.http_filter_enabled")
 }
 
 /// `RateLimitPolicyImpl`: the rate limits of a route or virtual host.
@@ -733,19 +810,27 @@ struct RoutePolicy {
 pub struct RoutePolicies(Vec<RoutePolicy>);
 
 impl RoutePolicies {
+  /// The rate limits; this declares the runtime keys of their `disable_key`s, so it must be called
+  /// on the main thread.
   pub fn new(c: &[RateLimit]) -> Result<Self, String> {
-    c.iter()
+    let policies = c
+      .iter()
       .map(|r| {
         validate(r)?;
         Ok(RoutePolicy {
           stage: r.stage.map_or(0, |s| s.value),
-          disable_key: !r.disable_key.is_empty(),
+          disable_key: r.disable_key.clone(),
+          apply_on_stream_done: r.apply_on_stream_done,
           actions: actions(r)?,
           x_ratelimit_option: XRateLimitOption::try_from(r.x_ratelimit_option).unwrap_or_default(),
+          limit: Override::new(r),
         })
       })
-      .collect::<Result<_, String>>()
-      .map(Self)
+      .collect::<Result<Vec<_>, String>>()?;
+    for p in policies.iter().filter(|p| !p.disable_key.is_empty()) {
+      crate::runtime::declare_integer(&disable_key_runtime(&p.disable_key));
+    }
+    Ok(Self(policies))
   }
 
   pub fn is_empty(&self) -> bool {
@@ -755,10 +840,46 @@ impl RoutePolicies {
   /// Adds the descriptors of the rate limits of `stage` without a `disable_key`, as the local
   /// rate limit filter takes them.
   pub fn populate_local(&self, r: &Request, stage: u32, out: &mut Vec<Descriptor>) {
-    for p in self.0.iter().filter(|p| p.stage == stage && !p.disable_key) {
+    for p in self
+      .0
+      .iter()
+      .filter(|p| p.stage == stage && p.disable_key.is_empty())
+    {
       if let Some(entries) = entries(&p.actions, r) {
         out.push(Descriptor {
           entries,
+          x_ratelimit_option: p.x_ratelimit_option,
+          ..Default::default()
+        });
+      }
+    }
+  }
+
+  /// Adds the descriptors of the rate limits of `stage` that apply on the request, or once the
+  /// stream is done, as the global rate limit filter takes them: those with a `disable_key` only
+  /// while `ratelimit.<disable_key>.http_filter_enabled` enables them, which `random` decides.
+  pub fn populate_global(
+    &self,
+    r: &Request,
+    stage: u32,
+    on_stream_done: bool,
+    random: &mut dyn FnMut() -> u64,
+    out: &mut Vec<Descriptor>,
+  ) {
+    for p in self.0.iter().filter(|p| p.stage == stage) {
+      if !p.disable_key.is_empty()
+        && !crate::runtime::percent_enabled(&disable_key_runtime(&p.disable_key), 100, &mut *random)
+      {
+        continue;
+      }
+      if p.apply_on_stream_done != on_stream_done {
+        continue;
+      }
+      let limit = p.limit.as_ref().and_then(|l| l.limit(r));
+      if let Some(entries) = entries(&p.actions, r) {
+        out.push(Descriptor {
+          entries,
+          limit,
           x_ratelimit_option: p.x_ratelimit_option,
           ..Default::default()
         });
@@ -784,11 +905,20 @@ fn entries(actions: &[Action], r: &Request) -> Option<Vec<(String, Vec<u8>)>> {
 pub struct Policies(Vec<Policy>);
 
 impl Policies {
-  /// The rate limits, or the error of the first invalid one, with its index.
+  /// The rate limits, without a `limit`, or the error of the first invalid one, with its index.
   pub fn new(c: &[RateLimit]) -> Result<Self, (usize, String)> {
+    Self::build(c, true)
+  }
+
+  /// The rate limits, which may have a `limit`.
+  pub fn with_limits(c: &[RateLimit]) -> Result<Self, (usize, String)> {
+    Self::build(c, false)
+  }
+
+  fn build(c: &[RateLimit], no_limit: bool) -> Result<Self, (usize, String)> {
     c.iter()
       .enumerate()
-      .map(|(i, r)| Policy::new(r).map_err(|e| (i, e)))
+      .map(|(i, r)| Policy::new(r, no_limit).map_err(|e| (i, e)))
       .collect::<Result<_, _>>()
       .map(Self)
   }
@@ -1625,5 +1755,206 @@ mod tests {
       hits(&|h| h.number = Some(with(|v: &mut UInt64Value| v.value = 1_000_000_001)))
         .contains("Number")
     );
+  }
+
+  fn limited(o: Override) -> RateLimit {
+    with(|r: &mut RateLimit| {
+      *r = rate_limit(vec![generic_key("v", "", "")]);
+      r.limit = Some(o);
+    })
+  }
+
+  fn static_of(requests_per_unit: u32, unit: i32) -> Override {
+    with(|o: &mut Override| {
+      o.override_specifier = Some(OverrideSpecifier::RateLimit(with(
+        |l: &mut r#override::RateLimitOverride| {
+          l.requests_per_unit = requests_per_unit;
+          l.unit = unit;
+        },
+      )))
+    })
+  }
+
+  #[test]
+  fn filter_rate_limits_take_a_limit_only_when_allowed() {
+    let limits = [limited(static_of(5, RateLimitUnit::Minute as i32))];
+    assert_eq!(
+      Policies::new(&limits).err().unwrap(),
+      (0, "'limit' field is not supported".to_string())
+    );
+    let s = stream(&[]);
+    let d = Policies::with_limits(&limits)
+      .unwrap()
+      .populate(&s.request(), false);
+    assert_eq!(
+      d[0].limit,
+      Some(Limit {
+        requests_per_unit: 5,
+        unit: RateLimitUnit::Minute as i32
+      })
+    );
+    // Units the enum does not define pass through, as Envoy's open enums do.
+    let d = Policies::with_limits(&[limited(static_of(1, 42))])
+      .unwrap()
+      .populate(&s.request(), false);
+    assert_eq!(d[0].limit.unwrap().unit, 42);
+    // A failed hits addend drops the descriptor before its limit is read.
+    let failed = with(|r: &mut RateLimit| {
+      *r = limited(static_of(5, 1));
+      r.hits_addend = Some(with(|h: &mut HitsAddend| {
+        h.format = "%REQ(x-cost)%".to_string()
+      }));
+    });
+    assert_eq!(
+      Policies::with_limits(&[failed])
+        .unwrap()
+        .populate(&s.request(), false),
+      []
+    );
+  }
+
+  #[test]
+  fn dynamic_limits_need_a_number_and_a_unit_name() {
+    use envoy_types::pb::google::protobuf::Struct;
+    let limits = [limited(dynamic_limit(metadata_key("ns", &["a", "b"])))];
+    let policies = Policies::with_limits(&limits).unwrap();
+    let routes = RoutePolicies::new(&limits).unwrap();
+    let limit_of = |value: Option<Kind>| {
+      let mut s = stream(&[]);
+      if let Some(v) = value {
+        let mut m = Metadata::default();
+        let inner = with(|st: &mut Struct| {
+          st.fields.insert("b".to_string(), metadata::value(v));
+        });
+        metadata::set(&mut m, "ns", "a", Kind::StructValue(inner));
+        s.dynamic_metadata = Some(m);
+      }
+      let filter = policies.populate(&s.request(), false)[0].limit;
+      let mut out = Vec::new();
+      routes.populate_global(&s.request(), 0, false, &mut || 0, &mut out);
+      assert_eq!(out[0].limit, filter);
+      filter
+    };
+    let fields = |pairs: Vec<(&str, Kind)>| {
+      Some(Kind::StructValue(with(|st: &mut Struct| {
+        for (k, v) in pairs {
+          st.fields.insert(k.to_string(), metadata::value(v));
+        }
+      })))
+    };
+    assert_eq!(
+      limit_of(fields(vec![
+        ("requests_per_unit", Kind::NumberValue(7.9)),
+        ("unit", Kind::StringValue("HOUR".to_string())),
+      ])),
+      Some(Limit {
+        requests_per_unit: 7,
+        unit: RateLimitUnit::Hour as i32
+      })
+    );
+    assert_eq!(limit_of(None), None);
+    assert_eq!(limit_of(Some(Kind::StringValue("x".to_string()))), None);
+    assert_eq!(
+      limit_of(fields(vec![(
+        "unit",
+        Kind::StringValue("HOUR".to_string())
+      )])),
+      None
+    );
+    assert_eq!(
+      limit_of(fields(vec![("requests_per_unit", Kind::NumberValue(1.0))])),
+      None
+    );
+    assert_eq!(
+      limit_of(fields(vec![
+        ("requests_per_unit", Kind::StringValue("1".to_string())),
+        ("unit", Kind::StringValue("HOUR".to_string())),
+      ])),
+      None
+    );
+    assert_eq!(
+      limit_of(fields(vec![
+        ("requests_per_unit", Kind::NumberValue(1.0)),
+        ("unit", Kind::NumberValue(1.0)),
+      ])),
+      None
+    );
+    assert_eq!(
+      limit_of(fields(vec![
+        ("requests_per_unit", Kind::NumberValue(1.0)),
+        ("unit", Kind::StringValue("hour".to_string())),
+      ])),
+      None
+    );
+  }
+
+  #[test]
+  #[allow(deprecated)]
+  fn global_route_rate_limits_take_disable_keys_from_runtime_and_stream_done_ones_apart() {
+    use crate::runtime::tests::{with_values, Value as RuntimeValue};
+    let s = stream(&[]);
+    let keyed = |value: &str, key: &str| {
+      with(|r: &mut RateLimit| {
+        *r = rate_limit(vec![generic_key(value, "", "")]);
+        r.disable_key = key.to_string();
+      })
+    };
+    let limits = [
+      keyed("plain", ""),
+      keyed("keyed", "k"),
+      with(|r: &mut RateLimit| {
+        *r = limited(static_of(3, 1));
+        r.apply_on_stream_done = true;
+        r.x_ratelimit_option = XRateLimitOption::DraftVersion03 as i32;
+      }),
+      with(|r: &mut RateLimit| {
+        *r = rate_limit(vec![generic_key("staged", "", "")]);
+        r.stage = Some(with(|v: &mut UInt32Value| v.value = 2));
+      }),
+    ];
+    let policies = RoutePolicies::new(&limits).unwrap();
+    let values = |stage: u32, on_stream_done: bool, random: u64| {
+      let mut out = Vec::new();
+      policies.populate_global(
+        &s.request(),
+        stage,
+        on_stream_done,
+        &mut || random,
+        &mut out,
+      );
+      out
+        .iter()
+        .map(|d| String::from_utf8(d.entries[0].1.clone()).unwrap())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(values(0, false, 0), ["plain", "keyed"]);
+    assert_eq!(values(2, false, 0), ["staged"]);
+    let done = {
+      let mut out = Vec::new();
+      policies.populate_global(&s.request(), 0, true, &mut || 0, &mut out);
+      out
+    };
+    assert_eq!(done.len(), 1);
+    assert_eq!(
+      done[0].limit,
+      Some(Limit {
+        requests_per_unit: 3,
+        unit: 1
+      })
+    );
+    assert_eq!(done[0].x_ratelimit_option, XRateLimitOption::DraftVersion03);
+    let key = "ratelimit.k.http_filter_enabled";
+    with_values(&[(key, RuntimeValue::Int(0))], || {
+      assert_eq!(values(0, false, 0), ["plain"]);
+    });
+    with_values(&[(key, RuntimeValue::Int(30))], || {
+      assert_eq!(values(0, false, 29), ["plain", "keyed"]);
+      assert_eq!(values(0, false, 30), ["plain"]);
+      assert_eq!(values(0, false, 130), ["plain"]);
+    });
+    // The local filter leaves out every rate limit with a disable key.
+    let mut out = Vec::new();
+    policies.populate_local(&s.request(), 0, &mut out);
+    assert_eq!(out.len(), 2);
   }
 }

@@ -7,10 +7,12 @@
 //! `/reset-after-headers` resets it after the response headers and `/close` closes the connection
 //! after them; `/trailers` sends `ok` and trailers, `/echo` the request body, `/103` early hints
 //! first, `/big` 200000 bytes, `/stream-id` the ID of its stream and `/204` a 204; anything else
-//! gets 200 with `x-backend: 1` and body `ok`. [`authz::CHECK`] goes to [`authz::check`].
+//! gets 200 with `x-backend: 1` and body `ok`. [`authz::CHECK`] goes to [`authz::check`] and
+//! [`rls::SHOULD_RATE_LIMIT`] to [`rls::should_rate_limit`].
 
 use crate::authz::{self, Answer};
 use crate::h2client::{cx, MemIo};
+use crate::rls;
 use bytes::Bytes;
 use h2::server::SendResponse;
 use h2::{Reason, RecvStream};
@@ -171,8 +173,13 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         continue;
       };
       let mut raw = std::mem::take(&mut r.raw);
-      if r.path == authz::CHECK {
-        let (description, answer) = authz::check(&r.body);
+      let grpc_service = match r.path.as_str() {
+        authz::CHECK => Some(authz::check as fn(&[u8]) -> (String, Answer)),
+        rls::SHOULD_RATE_LIMIT => Some(rls::should_rate_limit as fn(&[u8]) -> (String, Answer)),
+        _ => None,
+      };
+      if let Some(service) = grpc_service {
+        let (description, answer) = service(&r.body);
         raw.extend_from_slice(description.as_bytes());
         log.lock().unwrap().push(raw);
         let grpc = ("content-type", "application/grpc");

@@ -15,6 +15,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 mod authz;
 mod h2client;
 mod h2server;
+mod rls;
 pub use h2client::{H2Client, H2Request};
 
 /// A test CA, and the certificates it issued to the proxy and its client.
@@ -1996,6 +1997,94 @@ const ROUTE_CONFIG: &str = r#"route_config:
         ea_grpc:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+  - name: rls
+    domains: ["rls.example.com"]
+    rate_limits:
+    - actions: [{generic_key: {descriptor_value: vhost}}]
+    routes:
+    - match: {prefix: "/gr/filter"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rls_filter:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/gr/fast"}
+      route:
+        cluster: backend
+        rate_limits:
+        - actions: [{request_headers: {header_name: ":path", descriptor_key: path}}]
+      typed_per_filter_config:
+        rls_fast:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/gr/vh/"}
+      route:
+        cluster: backend
+        include_vh_rate_limits: true
+        rate_limits:
+        - actions: [{request_headers: {header_name: ":path", descriptor_key: path}}]
+        - stage: 1
+          actions: [{generic_key: {descriptor_value: staged}}]
+      typed_per_filter_config:
+        rls:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/gr/include/"}
+      route:
+        cluster: backend
+        rate_limits:
+        - actions: [{request_headers: {header_name: ":path", descriptor_key: path}}]
+      typed_per_filter_config:
+        rls:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
+          vh_rate_limits: INCLUDE
+    - match: {prefix: "/gr/ignore"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rls:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
+          vh_rate_limits: IGNORE
+    - match: {prefix: "/gr/vhost"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rls:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/gr/keyed/"}
+      route:
+        cluster: backend
+        rate_limits:
+        - disable_key: gr_keyed
+          actions: [{request_headers: {header_name: ":path", descriptor_key: path}}]
+        - actions: [{generic_key: {descriptor_value: keyed}}]
+      typed_per_filter_config:
+        rls:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/gr/per-route/"}
+      route:
+        cluster: backend
+        rate_limits:
+        - actions: [{generic_key: {descriptor_value: route-policy}}]
+      typed_per_filter_config:
+        rls:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
+          domain: per-route
+          rate_limits:
+          - actions:
+            - {request_headers: {header_name: ":path", descriptor_key: path}}
+            - {generic_key: {descriptor_value: per-route}}
+    - match: {prefix: "/gr/"}
+      route:
+        cluster: backend
+        rate_limits:
+        - actions:
+          - {request_headers: {header_name: ":path", descriptor_key: path}}
+          - {generic_key: {descriptor_value: route}}
+      typed_per_filter_config:
+        rls:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
   - name: mutations
     domains: ["mutations.example.com"]
     typed_per_filter_config:
@@ -2770,19 +2859,19 @@ const ACCESS_LOG_FORMAT: &str = concat!(
    %DYNAMIC_METADATA(envoy.lb)% rbac=%DYNAMIC_METADATA(envoy.filters.http.rbac)% \
    %DYNAMIC_METADATA(envoy.common)% fault=%DYNAMIC_METADATA(fault)% \
    ea=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:x-authz-meta)% \
-   %FILTER_STATE(ea_shadow.shadow:PLAIN)% fs=%FILTER_STATE(recorder.fs:PLAIN)% \
-   %FILTER_STATE(recorder.fs):4% %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% \
-   %FILTER_STATE(recorder.obj)% cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% \
-   ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% \
-   %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% \
-   up=%UPSTREAM_PROTOCOL% cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% \
-   cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% \
-   cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)% rrc=%ROUTE_RESOLUTION_COUNT% \
-   rrt=%ROUTE_RESOLUTION_TIME_US% prd=%UPSTREAM_CONNECTION_POOL_READY_DURATION% \
-   ct=%DOWNSTREAM_DETECTED_CLOSE_TYPE% %UPSTREAM_DETECTED_CLOSE_TYPE% \
-   %DOWNSTREAM_LOCAL_CLOSE_REASON% %DOWNSTREAM_TRANSPORT_FAILURE_REASON% \
-   %UPSTREAM_LOCAL_CLOSE_REASON% %ROUNDTRIP_DURATION% %BYTES_RETRANSMITTED% \
-   %PACKETS_RETRANSMITTED% ",
+   rl=%DYNAMIC_METADATA(envoy.filters.http.ratelimit)% %FILTER_STATE(ea_shadow.shadow:PLAIN)% \
+   fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.fs):4% \
+   %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% %FILTER_STATE(recorder.obj)% \
+   cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% \
+   %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% \
+   q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% up=%UPSTREAM_PROTOCOL% \
+   cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% \
+   cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)% \
+   rrc=%ROUTE_RESOLUTION_COUNT% rrt=%ROUTE_RESOLUTION_TIME_US% \
+   prd=%UPSTREAM_CONNECTION_POOL_READY_DURATION% ct=%DOWNSTREAM_DETECTED_CLOSE_TYPE% \
+   %UPSTREAM_DETECTED_CLOSE_TYPE% %DOWNSTREAM_LOCAL_CLOSE_REASON% \
+   %DOWNSTREAM_TRANSPORT_FAILURE_REASON% %UPSTREAM_LOCAL_CLOSE_REASON% %ROUNDTRIP_DURATION% \
+   %BYTES_RETRANSMITTED% %PACKETS_RETRANSMITTED% ",
   r#"co=%COALESCE({"operators":[{"command":"REQ","param":"x-missing"},{"command":"RESP","param":"content-type","max_length":4},"RESPONSE_CODE"]}):3%"#,
   "\n"
 );
@@ -3083,6 +3172,48 @@ http_filters:
     with_request_body: {{max_request_bytes: 100, pack_as_bytes: true}}
     grpc_service:
       envoy_grpc: {{cluster_name: h2, authority: authz.example, skip_envoy_headers: true}}
+- name: rls
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimit
+    domain: compat
+    timeout: 0.5s
+    enable_x_ratelimit_headers: DRAFT_VERSION_03
+    enable_retry_after_header: true
+    rate_limited_as_resource_exhausted: true
+    response_headers_to_add:
+    - header: {{key: x-rl-config, value: "%RESP(x-rls)%"}}
+    rate_limit_service:
+      grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}
+      transport_api_version: V3
+- name: rls_filter
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimit
+    domain: filter
+    timeout: 0.5s
+    failure_mode_deny: true
+    status_on_error: {{code: 503}}
+    rate_limited_status: {{code: 503}}
+    disable_x_envoy_ratelimited_header: true
+    metadata_namespace: rl_filter
+    rate_limits:
+    - actions: [{{request_headers: {{header_name: ":path", descriptor_key: path}}}}]
+      hits_addend: {{number: 2, is_negative_hits: true}}
+      limit: {{rate_limit: {{requests_per_unit: 5, unit: MINUTE}}}}
+      x_ratelimit_option: DRAFT_VERSION_03
+    - actions: [{{generic_key: {{descriptor_value: second}}}}]
+    rate_limit_service:
+      grpc_service: {{envoy_grpc: {{cluster_name: h2, authority: rls.example}}}}
+- name: rls_fast
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimit
+    domain: fast
+    timeout: 0.2s
+    filter_enforced: {{default_value: {{numerator: 0}}}}
+    rate_limit_service:
+      grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}
 - name: fault
   disabled: true
   typed_config:

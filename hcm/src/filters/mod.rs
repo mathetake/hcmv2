@@ -5,6 +5,7 @@ pub mod cors;
 pub mod dynamic_modules;
 pub mod ext_authz;
 pub mod fault;
+pub mod global_ratelimit;
 mod grpc;
 pub mod header_mutation;
 pub mod local_ratelimit;
@@ -51,6 +52,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (cors::TYPE_URL, cors::new_factory),
   (ext_authz::TYPE_URL, ext_authz::new_factory),
   (fault::TYPE_URL, fault::new_factory),
+  (global_ratelimit::TYPE_URL, global_ratelimit::new_factory),
   (header_mutation::TYPE_URL, |_, c| {
     header_mutation::new_factory(c)
   }),
@@ -70,6 +72,10 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   (cors::ROUTE_TYPE_URL, cors::new_route_config),
   (ext_authz::ROUTE_TYPE_URL, ext_authz::new_route_config),
   (fault::ROUTE_TYPE_URL, fault::new_route_config),
+  (
+    global_ratelimit::ROUTE_TYPE_URL,
+    global_ratelimit::new_route_config,
+  ),
   (
     header_mutation::ROUTE_TYPE_URL,
     header_mutation::new_route_config,

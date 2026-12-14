@@ -1959,8 +1959,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_filter_state_
 }
 
 /// Stores the bytes as the object the `ObjectFactory` named by the key would make. The factories
-/// of `envoy.string` and `envoy.hashable_string` make strings; Envoy's registry cannot be reached
-/// for others, so any other key is accepted, with an object that serializes back to the bytes.
+/// of `envoy.string` and `envoy.hashable_string` make strings, and that of
+/// `envoy.ratelimit.hits_addend` a number; Envoy's registry cannot be reached for others, so any
+/// other key is accepted, with an object that serializes back to the bytes.
 ///
 /// # Safety
 /// Called by a module with valid buffers.
@@ -1977,6 +1978,12 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_filter_state_
     "envoy.bool" => match parse_bool(&value) {
       Some(b) => Object::Bool(b),
       None => return false,
+    },
+    crate::filters::global_ratelimit::HITS_ADDEND => {
+      match crate::filters::global_ratelimit::parse_hits_addend(&value) {
+        Some(n) => Object::Typed(n.to_string().into_bytes()),
+        None => return false,
+      }
     },
     _ => Object::Typed(value),
   };
@@ -4204,6 +4211,25 @@ mod tests {
         }
         assert_eq!(get(obj, b"envoy.bool", true).unwrap(), b"false");
         assert_eq!(get(obj, b"envoy.bool", false), None);
+        let hits = buf(b"envoy.ratelimit.hits_addend");
+        for (v, want) in [
+          (&b" 7 "[..], &b"7"[..]),
+          (b"+3", b"3"),
+          (b"4294967295", b"4294967295"),
+        ] {
+          assert!(envoy_dynamic_module_v2_callback_http_set_filter_state_typed(obj, hits, buf(v)));
+          assert_eq!(
+            get(obj, b"envoy.ratelimit.hits_addend", true).unwrap(),
+            want
+          );
+        }
+        for v in [&b""[..], b"-1", b"4294967296", b"1.5", b"x"] {
+          assert!(!envoy_dynamic_module_v2_callback_http_set_filter_state_typed(obj, hits, buf(v)));
+        }
+        assert_eq!(
+          get(obj, b"envoy.ratelimit.hits_addend", true).unwrap(),
+          b"4294967295"
+        );
         // A key keeps its life span.
         assert!(
           !envoy_dynamic_module_v2_callback_http_set_filter_state_value(

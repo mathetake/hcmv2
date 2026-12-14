@@ -2304,6 +2304,79 @@ fn ext_authz_cases() -> Vec<Case> {
   ]
 }
 
+fn global_ratelimit_cases() -> Vec<Case> {
+  let get = |path: &str, extra: &str| req(path, &format!("Host: rls.example.com\r\n{extra}"));
+  let post = |path: &str, body: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\nHost: rls.example.com\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+      )
+      .as_bytes(),
+    )
+  };
+  vec![
+    (
+      "global_ratelimit_ok",
+      vec![
+        get("/gr/ok", "x-rls-req: old\r\n"),
+        post("/gr/ok", "hello"),
+        get("/gr/vh/ok", ""),
+        get("/gr/include/ok", ""),
+        get("/gr/vhost", ""),
+        get("/gr/ignore", ""),
+        get("/gr/per-route/ok", ""),
+        get("/gr/keyed/ok", ""),
+      ],
+    ),
+    (
+      "global_ratelimit_over",
+      vec![
+        get("/gr/over", ""),
+        get("/gr/over-plain", ""),
+        get("/gr/filter/over", ""),
+        get("/gr/fast/over", ""),
+        get("/gr/per-route/over", ""),
+      ],
+    ),
+    (
+      "global_ratelimit_errors",
+      vec![
+        get("/gr/fail", ""),
+        get("/gr/http503", ""),
+        get("/gr/bad", ""),
+        get("/gr/reset", ""),
+        get("/gr/filter/fail", ""),
+        // The answer comes after a second, once the filter stopped waiting for it.
+        get("/gr/fast/slow", "").wait(Duration::from_millis(1200)),
+      ],
+    ),
+  ]
+}
+
+fn global_ratelimit_runtime_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let get = |path: &str| req(path, "Host: rls.example.com\r\n");
+  vec![
+    (
+      Additions {
+        runtime: "{ratelimit.http_filter_enforcing: 0, ratelimit.gr_keyed.http_filter_enabled: 0}",
+        ..Additions::default()
+      },
+      vec![(
+        "global_ratelimit_runtime_unenforced",
+        vec![get("/gr/over"), get("/gr/keyed/ok")],
+      )],
+    ),
+    (
+      Additions {
+        runtime: "{ratelimit.http_filter_enabled: 0}",
+        ..Additions::default()
+      },
+      vec![("global_ratelimit_runtime_disabled", vec![get("/gr/over")])],
+    ),
+  ]
+}
+
 fn local_ratelimit_cases() -> Vec<Case> {
   let get = |path: &str, extra: &str| req(path, &format!("Host: ratelimit.example.com\r\n{extra}"));
   let all = |path: &str| req(path, "Host: ratelimit-all.example.com\r\n");
@@ -3423,6 +3496,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(header_mutation_cases());
   cases.extend(cors_cases());
   cases.extend(local_ratelimit_cases());
+  cases.extend(global_ratelimit_cases());
   cases.extend(rbac_cases());
   cases.extend(fault_cases());
   cases.extend(ext_authz_cases());
@@ -3596,6 +3670,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(local_reply_cases())
     .chain(ip_detection_cases())
     .chain(runtime_setting_cases())
+    .chain(global_ratelimit_runtime_cases())
     .chain(mtls_cases())
     .chain(rds_cases())
     .chain(scoped_cases())
@@ -3728,9 +3803,15 @@ fn run_unit(
         v.access_log.sort();
       }
     }
-    if ["mirror", "callout", "stream", "ext_authz_grpc"]
-      .iter()
-      .any(|p| kind.starts_with(p))
+    if [
+      "mirror",
+      "callout",
+      "stream",
+      "ext_authz_grpc",
+      "global_ratelimit",
+    ]
+    .iter()
+    .any(|p| kind.starts_with(p))
     {
       for v in [&mut v1, &mut v2] {
         // A mirror request and the request it mirrors race to the backend. The HCM appends the

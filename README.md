@@ -78,7 +78,8 @@ filters, the buffer filter (`envoy.filters.http.buffer`), the CORS filter
 (`envoy.filters.http.cors`), the external authorization filter with an HTTP or Envoy gRPC
 authorization service (`envoy.filters.http.ext_authz`), the fault injection filter (`envoy.filters.http.fault`), the header
 mutation filter (`envoy.filters.http.header_mutation`), the local rate limit filter
-(`envoy.filters.http.local_ratelimit`) and the RBAC filter (`envoy.filters.http.rbac`) are ported.
+(`envoy.filters.http.local_ratelimit`), the rate limit filter with an Envoy gRPC rate limit service
+(`envoy.filters.http.ratelimit`) and the RBAC filter (`envoy.filters.http.rbac`) are ported.
 
 ### Dynamic modules
 
