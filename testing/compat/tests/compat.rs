@@ -18,7 +18,12 @@ struct Observation {
   hcm_stats: Vec<String>,
   /// How the router's counters of clusters and virtual hosts changed.
   router_stats: Vec<String>,
+  /// How the counters of filters named by their own stat prefix changed.
+  filter_stats: Vec<String>,
 }
+
+/// The stat prefix of the filters whose stats are named by their own.
+const FILTER_STATS: &str = "compat_";
 
 /// The recorder's counters and gauges, in the namespace of modules' metrics.
 const RECORDER_STATS: &str = "dynamicmodulescustom.recorder.";
@@ -98,6 +103,7 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
   let kept: Vec<String> = hcm_stats(envoy, Hcm::V2).into_keys().collect();
   let hcm_before = hcm_stats(envoy, hcm);
   let router_before = router_stats(envoy, hcm);
+  let filter_before = envoy.stats(FILTER_STATS);
   let client = run_client(envoy.port(hcm), steps);
   // Streams are traced when they complete, which can be just after the client has the response.
   let expected = client
@@ -133,6 +139,7 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
     access_log: envoy.take_access_logs(hcm),
     stats: changes(&stats, &envoy.stats(RECORDER_STATS)),
     router_stats: changes(&router_before, &router_stats(envoy, hcm)),
+    filter_stats: changes(&filter_before, &envoy.stats(FILTER_STATS)),
     hcm_stats: kept
       .iter()
       .filter_map(|name| {
@@ -2092,6 +2099,45 @@ fn cors_cases() -> Vec<Case> {
   ]
 }
 
+fn local_ratelimit_cases() -> Vec<Case> {
+  let get = |path: &str, extra: &str| req(path, &format!("Host: ratelimit.example.com\r\n{extra}"));
+  let all = |path: &str| req(path, "Host: ratelimit-all.example.com\r\n");
+  vec![
+    (
+      "local_ratelimit_filter_level",
+      vec![
+        get("/rl/filter", ""),
+        get("/rl/filter", ""),
+        get("/rl/filter/again", ""),
+      ],
+    ),
+    (
+      "local_ratelimit_route_level",
+      vec![
+        get("/rl/route", "x-in: a\r\n"),
+        get("/rl/route", "x-in: b\r\n"),
+      ],
+    ),
+    (
+      "local_ratelimit_not_enforced_grpc_and_disabled",
+      vec![
+        get("/rl/not_enforced", ""),
+        get(
+          "/rl/grpc",
+          "content-type: application/grpc\r\nte: trailers\r\n",
+        ),
+        get("/rl/grpc", ""),
+        get("/rl/disabled", ""),
+        get("/", ""),
+      ],
+    ),
+    (
+      "local_ratelimit_all_levels",
+      vec![all("/a"), all("/b"), all("/c")],
+    ),
+  ]
+}
+
 fn header_mutation_cases() -> Vec<Case> {
   let host = "Host: mutations.example.com\r\n";
   let h2 = |r: H2Request| {
@@ -3090,6 +3136,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(buffer_cases());
   cases.extend(header_mutation_cases());
   cases.extend(cors_cases());
+  cases.extend(local_ratelimit_cases());
   cases.extend(stream_cases());
   cases.extend(request_check_cases());
   cases.extend(timeout_cases());
@@ -4889,6 +4936,12 @@ const LOCAL_REPLY_MAPPERS: &str = r#"local_reply_config:
     text_format: "%LOCAL_REPLY_BODY% (%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%)\n"
   mappers:
   - filter:
+      and_filter:
+        filters:
+        - header_filter: {header: {name: x-lr, string_match: {exact: rl}}}
+        - response_flag_filter: {flags: [RL]}
+    body: {inline_string: "mapped %RESPONSE_FLAGS%"}
+  - filter:
       metadata_filter:
         matcher: {filter: recorder, path: [{key: tag}], value: {string_match: {exact: lr}}}
         match_if_key_not_found: false
@@ -5037,6 +5090,10 @@ fn local_reply_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           vec![lr("/", "other.example.com", "filters")],
         ),
         ("local_reply_excluded", vec![lr("/x", noroute, "excluded")]),
+        (
+          "local_reply_of_a_rate_limited_request",
+          vec![lr("/rl/grpc", "ratelimit.example.com", "rl")],
+        ),
         ("local_reply_or", vec![lr("/x", noroute, "or")]),
         (
           "local_reply_metadata_filter",

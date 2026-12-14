@@ -197,7 +197,7 @@ impl HeaderMutations {
   /// `HeaderParser::evaluateHeaders` on request headers: removes, then overwrites, then appends.
   /// Values are formatted against the headers as they are after the removals.
   pub fn apply_to_request(&self, headers: &mut HeaderMap, info: &StreamInfo) {
-    self.apply(headers, None, info);
+    self.apply(headers, None, true, info);
   }
 
   /// Only the removals, which informational responses get.
@@ -209,10 +209,27 @@ impl HeaderMutations {
 
   /// The same on response headers, of a response to `request`.
   pub fn apply_to_response(&self, headers: &mut HeaderMap, request: &HeaderMap, info: &StreamInfo) {
-    self.apply(headers, Some(request), info);
+    self.apply(headers, Some(request), true, info);
   }
 
-  fn apply(&self, headers: &mut HeaderMap, request: Option<&HeaderMap>, info: &StreamInfo) {
+  /// The same on the headers of a local reply to `request`, formatted without them, as
+  /// `HeaderParser::evaluateHeaders` with the stream info alone formats.
+  pub fn apply_to_local_reply(
+    &self,
+    headers: &mut HeaderMap,
+    request: &HeaderMap,
+    info: &StreamInfo,
+  ) {
+    self.apply(headers, Some(request), false, info);
+  }
+
+  fn apply(
+    &self,
+    headers: &mut HeaderMap,
+    request: Option<&HeaderMap>,
+    formats_target: bool,
+    info: &StreamInfo,
+  ) {
     if self.is_empty() {
       return;
     }
@@ -222,7 +239,7 @@ impl HeaderMutations {
     let current = headers.clone();
     let ctx = Context {
       request_headers: Some(request.unwrap_or(&current)),
-      response_headers: request.map(|_| &current),
+      response_headers: request.map(|_| &current).filter(|_| formats_target),
       info: *info,
       ..Context::default()
     };
@@ -402,6 +419,9 @@ mod tests {
     let mut request_only = map(&[("x-req", "q")]);
     m.apply_to_request(&mut request_only, &StreamInfo::default());
     assert_eq!(entries(&request_only).last().unwrap().1, "q/");
+    let mut reply = map(&[("x-resp", "s")]);
+    m.apply_to_local_reply(&mut reply, &request, &StreamInfo::default());
+    assert_eq!(entries(&reply), pairs(&[("x-resp", "s"), ("x-both", "q/")]));
   }
 
   #[test]

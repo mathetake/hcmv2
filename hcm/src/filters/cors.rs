@@ -15,7 +15,7 @@ use crate::headers::HeaderMap;
 use crate::metrics::Counter;
 use crate::router::matcher::StringMatcher;
 use crate::router::RouteConfig;
-use envoy_types::pb::envoy::config::core::v3::RuntimeFractionalPercent;
+use crate::runtime::Fraction;
 use envoy_types::pb::envoy::extensions::filters::http::cors::v3::{Cors, CorsPolicy};
 use prost::Message;
 use std::sync::Arc;
@@ -23,31 +23,6 @@ use std::sync::Arc;
 pub const TYPE_URL: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors";
 pub const ROUTE_TYPE_URL: &str =
   "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy";
-
-/// A `RuntimeFractionalPercent`, sampled each time it is read, as Envoy's runtime does.
-#[derive(Debug)]
-struct Fraction {
-  runtime_key: String,
-  default: (u64, u64),
-}
-
-impl Fraction {
-  fn new(f: &RuntimeFractionalPercent) -> Self {
-    crate::runtime::declare_integer(&f.runtime_key);
-    Self {
-      runtime_key: f.runtime_key.clone(),
-      default: f
-        .default_value
-        .as_ref()
-        .map_or((0, 100), crate::router::fractional_percent),
-    }
-  }
-
-  fn enabled(&self) -> bool {
-    let random = uuid::Uuid::new_v4().as_u64_pair().0;
-    crate::runtime::fraction_enabled(&self.runtime_key, self.default, random)
-  }
-}
 
 /// `Router::CorsPolicy`.
 #[derive(Debug)]
@@ -285,6 +260,7 @@ mod tests {
   use super::*;
   use crate::filters::testing::FakeCallbacks;
   use crate::with;
+  use envoy_types::pb::envoy::config::core::v3::RuntimeFractionalPercent;
   use envoy_types::pb::envoy::r#type::matcher::v3::{string_matcher, StringMatcher as Matcher};
   use envoy_types::pb::envoy::r#type::v3::FractionalPercent;
   use envoy_types::pb::google::protobuf::BoolValue;

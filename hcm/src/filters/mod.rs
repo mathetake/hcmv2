@@ -4,6 +4,7 @@ pub mod buffer;
 pub mod cors;
 pub mod dynamic_modules;
 pub mod header_mutation;
+pub mod local_ratelimit;
 #[cfg(test)]
 mod testing;
 
@@ -39,6 +40,9 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (header_mutation::TYPE_URL, |_, c| {
     header_mutation::new_factory(c)
   }),
+  (local_ratelimit::TYPE_URL, |_, c| {
+    local_ratelimit::new_factory(c)
+  }),
 ];
 
 /// The filters' route configurations, by the type URL of their `typed_per_filter_config`.
@@ -52,6 +56,10 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   (
     header_mutation::ROUTE_TYPE_URL,
     header_mutation::new_route_config,
+  ),
+  (
+    local_ratelimit::ROUTE_TYPE_URL,
+    local_ratelimit::new_route_config,
   ),
 ];
 

@@ -1423,6 +1423,80 @@ const ROUTE_CONFIG: &str = r#"route_config:
       direct_response: {status: 200}
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: ratelimit
+    domains: ["ratelimit.example.com"]
+    routes:
+    - match: {prefix: "/rl/filter"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        local_ratelimit:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/rl/route"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        local_ratelimit:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+          stat_prefix: compat_rl_route
+          token_bucket: {max_tokens: 1, fill_interval: 3600s}
+          filter_enabled: {runtime_key: rl.enabled, default_value: {numerator: 100}}
+          filter_enforced: {runtime_key: rl.enforced, default_value: {numerator: 100}}
+          status: {code: ServiceUnavailable}
+          enable_retry_after_header: true
+          response_headers_to_add:
+          - header: {key: x-rl-route, value: "%REQ(x-in)%"}
+            append_action: OVERWRITE_IF_EXISTS_OR_ADD
+    - match: {prefix: "/rl/not_enforced"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        local_ratelimit:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+          stat_prefix: compat_rl_not_enforced
+          token_bucket: {max_tokens: 0, fill_interval: 1s}
+          filter_enabled: {default_value: {numerator: 100}}
+          request_headers_to_add_when_not_enforced:
+          - header: {key: x-would-limit, value: "%REQ(:path)%"}
+          enable_x_ratelimit_headers: DRAFT_VERSION_03
+    - match: {prefix: "/rl/grpc"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        local_ratelimit:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+          stat_prefix: compat_rl_grpc
+          token_bucket: {max_tokens: 0, fill_interval: 1s}
+          filter_enabled: {default_value: {numerator: 100}}
+          filter_enforced: {default_value: {numerator: 100}}
+          rate_limited_as_resource_exhausted: true
+    - match: {prefix: "/rl/disabled"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        local_ratelimit:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+          stat_prefix: compat_rl_disabled
+          token_bucket: {max_tokens: 0, fill_interval: 1s}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
+  - name: ratelimit_all
+    domains: ["ratelimit-all.example.com"]
+    typed_per_filter_config:
+      rl_all:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+        stat_prefix: compat_rl_all_vhost
+        token_bucket: {max_tokens: 3, fill_interval: 3600s}
+        filter_enabled: {default_value: {numerator: 100}}
+        filter_enforced: {default_value: {numerator: 100}}
+    routes:
+    - match: {prefix: "/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rl_all:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+          stat_prefix: compat_rl_all_route
+          token_bucket: {max_tokens: 5, fill_interval: 3600s}
+          filter_enabled: {default_value: {numerator: 100}}
+          filter_enforced: {default_value: {numerator: 100}}
+          rate_limits_override_option: ALL_LEVELS
+          enable_x_ratelimit_headers: DRAFT_VERSION_03
   - name: mutations
     domains: ["mutations.example.com"]
     typed_per_filter_config:
@@ -2384,6 +2458,26 @@ http_filters:
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
     most_specific_header_mutations_wins: true
+- name: local_ratelimit
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+    stat_prefix: compat_rl
+    token_bucket: {{max_tokens: 2, fill_interval: 3600s}}
+    filter_enabled: {{default_value: {{numerator: 100}}}}
+    filter_enforced: {{default_value: {{numerator: 100}}}}
+    enable_x_ratelimit_headers: DRAFT_VERSION_03
+    enable_retry_after_header: true
+    response_headers_to_add:
+    - header: {{key: x-rl, value: "%REQ(:path)%"}}
+- name: rl_all
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+    stat_prefix: compat_rl_all
+    token_bucket: {{max_tokens: 1, fill_interval: 3600s}}
+    filter_enabled: {{default_value: {{numerator: 100}}}}
+    filter_enforced: {{default_value: {{numerator: 100}}}}
 - name: envoy.filters.http.router
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

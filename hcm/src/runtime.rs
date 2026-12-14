@@ -142,6 +142,33 @@ pub fn fraction_enabled(key: &str, (numerator, denominator): (u64, u64), random:
   random % denominator.max(1) < numerator
 }
 
+/// A `RuntimeFractionalPercent`, sampled each time it is read, as Envoy's
+/// `Runtime::FractionalPercent` is.
+#[derive(Debug)]
+pub struct Fraction {
+  runtime_key: String,
+  default: (u64, u64),
+}
+
+impl Fraction {
+  /// Declares the runtime key, so it must be called on the main thread.
+  pub fn new(f: &envoy_types::pb::envoy::config::core::v3::RuntimeFractionalPercent) -> Self {
+    declare_integer(&f.runtime_key);
+    Self {
+      runtime_key: f.runtime_key.clone(),
+      default: f
+        .default_value
+        .as_ref()
+        .map_or((0, 100), crate::router::fractional_percent),
+    }
+  }
+
+  pub fn enabled(&self) -> bool {
+    let random = uuid::Uuid::new_v4().as_u64_pair().0;
+    fraction_enabled(&self.runtime_key, self.default, random)
+  }
+}
+
 /// `Snapshot::featureEnabled` with a percentage default, which `random` decides between 0 and 100.
 pub fn percent_enabled(key: &str, default: u64, random: impl FnOnce() -> u64) -> bool {
   match integer(key, default).min(100) {

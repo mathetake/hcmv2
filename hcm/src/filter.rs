@@ -10,6 +10,7 @@ pub use crate::filter_state::FilterState;
 pub use crate::format::StreamInfo;
 pub use crate::headers::HeaderMap;
 pub use crate::metadata::Metadata;
+pub use crate::response_flags::ResponseFlag;
 pub use crate::router::RouteConfig;
 pub use crate::scheduler::FilterScheduler;
 pub use crate::stream::{BodyKind, Direction, HeaderKind, ResponseFrame};
@@ -129,6 +130,8 @@ pub trait FilterCallbacks {
   fn refresh_route_cluster(&mut self) {}
   /// `addCustomFlag`: a flag for `%CUSTOM_FLAGS%`.
   fn add_custom_flag(&mut self, _flag: &str) {}
+  /// `setResponseFlag`.
+  fn set_response_flag(&mut self, _flag: ResponseFlag) {}
   /// The cluster the request is routed to, if its route forwards it.
   fn cluster_name(&mut self) -> Option<&str> {
     None

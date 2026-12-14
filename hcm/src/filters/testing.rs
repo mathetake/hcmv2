@@ -7,8 +7,10 @@ use crate::filter::{
   HeaderKind,
   HeaderMap,
   LocalReply,
+  ResponseFlag,
   ResponseFrame,
   RouteConfig,
+  StreamInfo,
 };
 
 #[derive(Default)]
@@ -28,6 +30,9 @@ pub struct FakeCallbacks {
   pub continued: usize,
   /// The cluster of the route, if it forwards.
   pub cluster: Option<String>,
+  /// The monotonic clock of the stream's info, in nanoseconds.
+  pub now_ns: u64,
+  pub flags: Vec<ResponseFlag>,
 }
 
 impl FakeCallbacks {
@@ -107,5 +112,16 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn cluster_name(&mut self) -> Option<&str> {
     self.cluster.as_deref()
+  }
+
+  fn stream_info(&self) -> Option<StreamInfo<'_>> {
+    Some(StreamInfo {
+      now_ns: self.now_ns,
+      ..StreamInfo::default()
+    })
+  }
+
+  fn set_response_flag(&mut self, flag: ResponseFlag) {
+    self.flags.push(flag);
   }
 }

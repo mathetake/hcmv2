@@ -1023,6 +1023,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     self.state.info.add_custom_flag(flag);
   }
 
+  fn set_response_flag(&mut self, flag: crate::response_flags::ResponseFlag) {
+    self.state.info.set_flag(flag);
+  }
+
   fn route_metadata(&self) -> Option<&Metadata> {
     let route = &self.state.route;
     Some(
