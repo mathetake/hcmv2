@@ -1,0 +1,3126 @@
+use super::*;
+use crate::config_env::scoped;
+use crate::config_env::tests::FakeConfigEnv;
+use crate::downstream::tests::FakeConnection;
+use crate::filters::testing::{FakeCallbacks, FakeTimers};
+use crate::metrics::{Kind, Update};
+use crate::with;
+use envoy_types::pb::envoy::config::common::mutation_rules::v3::HeaderMutationRules;
+use envoy_types::pb::envoy::config::core::v3::grpc_service::{
+  EnvoyGrpc,
+  GoogleGrpc,
+  TargetSpecifier,
+};
+use envoy_types::pb::envoy::config::core::v3::{
+  HeaderMap as ProtoHeaderMap,
+  HeaderValueOption,
+  HttpService,
+  TypedExtensionConfig,
+};
+use envoy_types::pb::envoy::extensions::filters::http::ext_proc::v3::{
+  ExtProcHttpService,
+  ExtProcOverrides,
+  HeaderForwardingRules,
+};
+use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+use envoy_types::pb::envoy::r#type::matcher::v3::{ListStringMatcher, StringMatcher};
+use envoy_types::pb::envoy::service::ext_proc::v3::{
+  BodyResponse,
+  GrpcStatus,
+  StreamedImmediateResponse,
+};
+use envoy_types::pb::google::protobuf::value::Kind as ValueKind;
+use envoy_types::pb::google::protobuf::{Any, BoolValue, Struct, UInt32Value, Value};
+
+const CTX: FactoryContext = FactoryContext {
+  stat_prefix: "in",
+  filter_name: "ext_proc",
+};
+
+fn grpc_service(cluster: &str) -> GrpcService {
+  with(|s: &mut GrpcService| {
+    s.target_specifier = Some(TargetSpecifier::EnvoyGrpc(with(|t: &mut EnvoyGrpc| {
+      t.cluster_name = cluster.to_string()
+    })));
+  })
+}
+
+fn config(f: impl FnOnce(&mut ExternalProcessor)) -> ExternalProcessor {
+  let mut c = with(|c: &mut ExternalProcessor| c.grpc_service = Some(grpc_service("ext")));
+  f(&mut c);
+  c
+}
+
+fn error(f: impl FnOnce(&mut ExternalProcessor)) -> String {
+  Config::new(&CTX, &config(f).encode_to_vec()).err().unwrap()
+}
+
+fn mode(f: impl FnOnce(&mut ProcessingMode)) -> Option<ProcessingMode> {
+  Some(with(f))
+}
+
+/// A gRPC service's `initial_metadata` entry, whose `value` is a format.
+fn md(key: &str, value: &str) -> HeaderValue {
+  with(|h: &mut HeaderValue| {
+    h.key = key.to_string();
+    h.value = value.to_string();
+  })
+}
+
+fn header_value(key: &str, value: &str) -> HeaderValue {
+  with(|h: &mut HeaderValue| {
+    h.key = key.to_string();
+    h.raw_value = value.as_bytes().to_vec();
+  })
+}
+
+#[allow(deprecated)]
+fn set(key: &str, value: &str, append: Option<bool>) -> HeaderValueOption {
+  with(|o: &mut HeaderValueOption| {
+    o.header = Some(header_value(key, value));
+    o.append = append.map(|v| with(|b: &mut BoolValue| b.value = v));
+  })
+}
+
+fn mutation(sets: Vec<HeaderValueOption>, removes: &[&str]) -> HeaderMutation {
+  with(|m: &mut HeaderMutation| {
+    m.set_headers = sets;
+    m.remove_headers = removes.iter().map(|s| s.to_string()).collect();
+  })
+}
+
+fn response(r: Response) -> ProcessingResponse {
+  with(|p: &mut ProcessingResponse| p.response = Some(r))
+}
+
+fn common(f: impl FnOnce(&mut CommonResponse)) -> HeadersResponse {
+  with(|h: &mut HeadersResponse| h.response = Some(with(f)))
+}
+
+fn request_headers(f: impl FnOnce(&mut CommonResponse)) -> ProcessingResponse {
+  response(Response::RequestHeaders(common(f)))
+}
+
+fn response_headers(f: impl FnOnce(&mut CommonResponse)) -> ProcessingResponse {
+  response(Response::ResponseHeaders(common(f)))
+}
+
+fn trailers_response(d: usize, m: Option<HeaderMutation>) -> ProcessingResponse {
+  let t = with(|t: &mut TrailersResponse| t.header_mutation = m);
+  response(
+    if d == DEC {
+      Response::RequestTrailers(t)
+    } else {
+      Response::ResponseTrailers(t)
+    },
+  )
+}
+
+fn immediate(f: impl FnOnce(&mut ImmediateResponse)) -> ProcessingResponse {
+  response(Response::ImmediateResponse(with(f)))
+}
+
+fn status(code: i32) -> Option<HttpStatus> {
+  Some(with(|s: &mut HttpStatus| s.code = code))
+}
+
+fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+  let mut h = HeaderMap::new();
+  for (k, v) in pairs {
+    h.add(k.as_bytes(), v.as_bytes());
+  }
+  h
+}
+
+fn get_request() -> FakeCallbacks {
+  FakeCallbacks::with_request(&[
+    (":method", "GET"),
+    (":path", "/a"),
+    (":authority", "host"),
+    ("x-a", "1"),
+  ])
+}
+
+fn sent(cb: &FakeCallbacks) -> Vec<ProcessingRequest> {
+  cb.stream_data
+    .iter()
+    .filter(|(_, d, _)| !d.is_empty())
+    .map(|(_, d, _)| ProcessingRequest::decode(&d[5 ..]).unwrap())
+    .collect()
+}
+
+fn sent_headers(r: &ProcessingRequest) -> Vec<(String, String)> {
+  let h = match &r.request {
+    Some(Request::RequestHeaders(h) | Request::ResponseHeaders(h)) => h.headers.as_ref(),
+    Some(Request::RequestTrailers(t) | Request::ResponseTrailers(t)) => t.trailers.as_ref(),
+    _ => None,
+  };
+  h.into_iter()
+    .flat_map(|h| &h.headers)
+    .map(|h| {
+      assert!(h.value.is_empty());
+      (
+        h.key.clone(),
+        String::from_utf8_lossy(&h.raw_value).into_owned(),
+      )
+    })
+    .collect()
+}
+
+/// Whether the side stream was half-closed: an empty last message.
+fn half_closed(cb: &FakeCallbacks) -> bool {
+  cb.stream_data
+    .iter()
+    .any(|(_, d, end)| d.is_empty() && *end)
+}
+
+fn pairs(h: Option<&HeaderMap>) -> Vec<(String, String)> {
+  h.unwrap()
+    .iter()
+    .map(|(k, v)| {
+      (
+        String::from_utf8(k.to_vec()).unwrap(),
+        String::from_utf8(v.to_vec()).unwrap(),
+      )
+    })
+    .collect()
+}
+
+fn owned(p: &[(&str, &str)]) -> Vec<(String, String)> {
+  p.iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+struct T {
+  config: Arc<Config>,
+  timers: Arc<FakeTimers>,
+  env: FakeConfigEnv,
+  conn: FakeConnection,
+}
+
+impl T {
+  fn new(f: impl FnOnce(&mut ExternalProcessor)) -> Self {
+    let mut env = FakeConfigEnv::default();
+    let bytes = config(f).encode_to_vec();
+    let mut c = scoped(&mut env, || Config::new(&CTX, &bytes)).unwrap();
+    let timers = Arc::new(FakeTimers::default());
+    c.timers = timers.clone();
+    Self {
+      config: Arc::new(c),
+      timers,
+      env,
+      conn: FakeConnection::default(),
+    }
+  }
+
+  fn filter(&self) -> Filter {
+    Filter::new(self.config.clone())
+  }
+
+  fn run<R>(&mut self, f: impl FnOnce() -> R) -> R {
+    crate::downstream::scoped(&mut self.conn, f)
+  }
+
+  fn count(&self, name: &str) -> u64 {
+    let full = format!("http.in.ext_proc.{name}");
+    let counters: Vec<&str> = self
+      .env
+      .defined
+      .iter()
+      .filter(|(k, _)| *k == Kind::Counter)
+      .map(|(_, n)| n.as_str())
+      .collect();
+    assert!(counters.contains(&full.as_str()), "{full}");
+    self
+      .conn
+      .metrics
+      .iter()
+      .filter(|(id, _)| counters.get(id - 10) == Some(&full.as_str()))
+      .map(|(_, u)| match u {
+        Update::Increment(n) => *n,
+        _ => 0,
+      })
+      .sum()
+  }
+
+  /// The counters that moved, by name without the prefix.
+  fn counts(&self) -> Vec<(String, u64)> {
+    let counters: Vec<&str> = self
+      .env
+      .defined
+      .iter()
+      .filter(|(k, _)| *k == Kind::Counter)
+      .map(|(_, n)| n.trim_start_matches("http.in.ext_proc."))
+      .collect();
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for (id, u) in &self.conn.metrics {
+      let name = counters[id - 10].to_string();
+      let n = match u {
+        Update::Increment(n) => *n,
+        _ => 0,
+      };
+      match out.iter_mut().find(|(k, _)| *k == name) {
+        Some((_, v)) => *v += n,
+        None => out.push((name, n)),
+      }
+    }
+    out.sort();
+    out
+  }
+
+  fn respond(&mut self, f: &mut Filter, cb: &mut FakeCallbacks, r: ProcessingResponse) {
+    self.run(|| f.on_http_stream_data(cb, 1, &grpc::frame(&r.encode_to_vec()), false));
+  }
+
+  fn request_headers(
+    &mut self,
+    f: &mut Filter,
+    cb: &mut FakeCallbacks,
+    end: bool,
+  ) -> HeadersStatus {
+    self.run(|| f.on_request_headers(cb, end))
+  }
+
+  fn response_headers(
+    &mut self,
+    f: &mut Filter,
+    cb: &mut FakeCallbacks,
+    end: bool,
+  ) -> HeadersStatus {
+    cb.response_headers
+      .get_or_insert_with(|| headers(&[(":status", "200"), ("x-r", "1")]));
+    self.run(|| f.on_response_headers(cb, end))
+  }
+
+  fn scheduled(&self) -> Vec<(Duration, u64)> {
+    self.timers.scheduled.lock().unwrap().clone()
+  }
+
+  fn canceled(&self) -> Vec<u64> {
+    self.timers.canceled.lock().unwrap().clone()
+  }
+}
+
+fn counts(p: &[(&str, u64)]) -> Vec<(String, u64)> {
+  let mut v: Vec<_> = p.iter().map(|(k, n)| (k.to_string(), *n)).collect();
+  v.sort();
+  v
+}
+
+// Configuration.
+
+#[test]
+fn a_service_of_one_kind_is_required() {
+  assert_eq!(
+    error(|c| c.grpc_service = None),
+    "One and only one of grpc_service or http_service must be configured"
+  );
+  assert_eq!(
+    error(|c| c.http_service = Some(ExtProcHttpService::default())),
+    "One and only one of grpc_service or http_service must be configured"
+  );
+  assert_eq!(
+    error(|c| {
+      c.grpc_service = None;
+      c.http_service = Some(with(|s: &mut ExtProcHttpService| {
+        s.http_service = Some(HttpService::default())
+      }));
+    }),
+    "ext_proc: http_service is not supported"
+  );
+}
+
+#[test]
+fn load_time_checks_run_in_envoy_s_order() {
+  assert_eq!(
+    error(|c| {
+      c.disable_clear_route_cache = true;
+      c.route_cache_action = RouteCacheAction::Clear as i32;
+    }),
+    "disable_clear_route_cache and route_cache_action can not be set to none-default at the same \
+     time."
+  );
+  assert_eq!(
+    error(|c| {
+      c.grpc_service = None;
+      c.http_service = Some(ExtProcHttpService::default());
+      c.processing_mode = mode(|m| m.request_trailer_mode = SEND);
+    }),
+    "If the ext_proc filter is configured with http_service instead of gRPC service, then the \
+     processing modes of this filter can not be configured to send body or trailer."
+  );
+  assert_eq!(
+    error(|c| c.processing_mode = mode(|m| m.request_body_mode = FULL_DUPLEX)),
+    "If the ext_proc filter has the request_body_mode set to FULL_DUPLEX_STREAMED, then the \
+     request_trailer_mode has to be set to SEND"
+  );
+  assert_eq!(
+    error(|c| c.processing_mode = mode(|m| m.response_body_mode = FULL_DUPLEX)),
+    "If the ext_proc filter has the response_body_mode set to FULL_DUPLEX_STREAMED, then the \
+     response_trailer_mode has to be set to SEND"
+  );
+}
+
+#[test]
+fn what_is_not_ported_yet_is_rejected() {
+  let ext = || {
+    Some(with(|e: &mut TypedExtensionConfig| {
+      e.name = "x".to_string()
+    }))
+  };
+  for (f, what) in [
+    (
+      Box::new(|c: &mut ExternalProcessor| c.request_attributes = vec!["request.path".into()])
+        as Box<dyn FnOnce(&mut ExternalProcessor)>,
+      "request_attributes and response_attributes",
+    ),
+    (
+      Box::new(|c: &mut ExternalProcessor| c.response_attributes = vec!["response.code".into()]),
+      "request_attributes and response_attributes",
+    ),
+    (
+      Box::new(|c: &mut ExternalProcessor| c.observability_mode = true),
+      "observability_mode",
+    ),
+    (
+      Box::new(move |c: &mut ExternalProcessor| c.processing_request_modifier = ext()),
+      "processing_request_modifier",
+    ),
+    (
+      Box::new(move |c: &mut ExternalProcessor| c.on_processing_response = ext()),
+      "on_processing_response",
+    ),
+    (
+      Box::new(|c: &mut ExternalProcessor| {
+        c.processing_mode = mode(|m| m.request_body_mode = BUFFERED)
+      }),
+      "a request_body_mode other than NONE",
+    ),
+    (
+      Box::new(|c: &mut ExternalProcessor| {
+        c.processing_mode = mode(|m| m.response_body_mode = BodySendMode::Grpc as i32)
+      }),
+      "a response_body_mode other than NONE",
+    ),
+    (
+      Box::new(|c: &mut ExternalProcessor| {
+        c.metadata_options = Some(with(|o: &mut MetadataOptions| {
+          o.cluster_metadata_forwarding_namespaces = Some(with(|n: &mut MetadataNamespaces| {
+            n.typed = vec!["a".into()]
+          }))
+        }))
+      }),
+      "cluster_metadata_forwarding_namespaces",
+    ),
+  ] {
+    assert_eq!(error(f), format!("ext_proc: {what} is not supported"));
+  }
+  assert_eq!(
+    error(|c| {
+      c.grpc_service = Some(with(|s: &mut GrpcService| {
+        s.target_specifier = Some(TargetSpecifier::GoogleGrpc(GoogleGrpc::default()))
+      }))
+    }),
+    "google_grpc is not supported"
+  );
+  assert!(Config::new(
+    &CTX,
+    &config(
+      |c| c.metadata_options = Some(with(|o: &mut MetadataOptions| {
+        o.cluster_metadata_forwarding_namespaces = Some(MetadataNamespaces::default())
+      }))
+    )
+    .encode_to_vec()
+  )
+  .is_ok());
+}
+
+#[test]
+fn proto_constraints_are_checked() {
+  let pgv =
+    |s: &str| format!("Proto constraint validation failed (ExternalProcessorValidationError.{s})");
+  assert_eq!(
+    error(|c| c.message_timeout = Some(with(|d: &mut ProtoDuration| d.seconds = 3601))),
+    pgv("MessageTimeout: value must be inside range [0s, 1h0m0s]")
+  );
+  assert_eq!(
+    error(|c| {
+      c.max_message_timeout = Some(with(|d: &mut ProtoDuration| {
+        d.seconds = 3600;
+        d.nanos = 1;
+      }))
+    }),
+    pgv("MaxMessageTimeout: value must be inside range [0s, 1h0m0s]")
+  );
+  assert_eq!(
+    error(|c| c.message_timeout = Some(with(|d: &mut ProtoDuration| d.nanos = -1))),
+    pgv("MessageTimeout: value must be inside range [0s, 1h0m0s]")
+  );
+  assert_eq!(
+    error(|c| c.max_streamed_body_chunk_size = Some(with(|v: &mut UInt32Value| v.value = 1023))),
+    pgv("MaxStreamedBodyChunkSize: value must be greater than or equal to 1024")
+  );
+  assert_eq!(
+    error(|c| c.status_on_error = status(0)),
+    pgv(
+      "StatusOnError: embedded message failed validation | caused by \
+       HttpStatusValidationError.Code: value must not be in list [Empty]"
+    )
+  );
+  assert_eq!(
+    error(|c| c.status_on_error = status(299)),
+    pgv(
+      "StatusOnError: embedded message failed validation | caused by \
+       HttpStatusValidationError.Code: value must be one of the defined enum values"
+    )
+  );
+  assert_eq!(
+    error(|c| c.processing_mode = mode(|m| m.response_trailer_mode = 3)),
+    pgv(
+      "ProcessingMode: embedded message failed validation | caused by \
+       ProcessingModeValidationError.ResponseTrailerMode: value must be one of the defined enum \
+       values"
+    )
+  );
+  assert_eq!(
+    error(
+      |c| c.allowed_override_modes = vec![with(|m: &mut ProcessingMode| m.request_body_mode = 6)]
+    ),
+    pgv(
+      "AllowedOverrideModes[0]: embedded message failed validation | caused by \
+       ProcessingModeValidationError.RequestBodyMode: value must be one of the defined enum values"
+    )
+  );
+  assert_eq!(
+    error(|c| {
+      c.forward_rules = Some(with(|r: &mut HeaderForwardingRules| {
+        r.allowed_headers = Some(ListStringMatcher::default())
+      }))
+    }),
+    pgv(
+      "ForwardRules: embedded message failed validation | caused by \
+       HeaderForwardingRulesValidationError.AllowedHeaders: embedded message failed validation | \
+       caused by ListStringMatcherValidationError.Patterns: value must contain at least 1 item(s)"
+    )
+  );
+  assert_eq!(
+    error(|c| c.grpc_service = Some(grpc_service(""))),
+    pgv(
+      "GrpcService: embedded message failed validation | caused by \
+       GrpcServiceValidationError.EnvoyGrpc: embedded message failed validation | caused by \
+       EnvoyGrpcValidationError.ClusterName: value length must be at least 1 characters"
+    )
+  );
+  assert!(Config::new(
+    &CTX,
+    &config(|c| {
+      c.message_timeout = Some(with(|d: &mut ProtoDuration| d.seconds = 3600));
+      c.max_streamed_body_chunk_size = Some(with(|v: &mut UInt32Value| v.value = 1024));
+      c.status_on_error = status(503);
+    })
+    .encode_to_vec()
+  )
+  .is_ok());
+}
+
+#[test]
+fn only_4xx_and_5xx_error_statuses_are_kept() {
+  assert_eq!(error_code(&None), 500);
+  assert_eq!(error_code(&status(200)), 500);
+  assert_eq!(error_code(&status(302)), 500);
+  assert_eq!(error_code(&status(400)), 400);
+  assert_eq!(error_code(&status(599)), 599);
+}
+
+#[test]
+fn per_route_configs_take_one_override() {
+  let pgv =
+    |s: &str| format!("Proto constraint validation failed (ExtProcPerRouteValidationError.{s})");
+  let route = |c: ExtProcPerRoute| new_route_config(&c.encode_to_vec());
+  assert_eq!(
+    route(ExtProcPerRoute::default()).err().unwrap(),
+    "Proto constraint validation failed (field: \"override\", reason: is required)"
+  );
+  assert_eq!(
+    route(with(
+      |c: &mut ExtProcPerRoute| c.r#override = Some(Override::Disabled(false))
+    ))
+    .err()
+    .unwrap(),
+    pgv("Disabled: value must equal true")
+  );
+  let overrides = |f: fn(&mut ExtProcOverrides)| {
+    route(with(|c: &mut ExtProcPerRoute| {
+      c.r#override = Some(Override::Overrides(with(f)))
+    }))
+  };
+  assert_eq!(
+    overrides(|o| o.max_streamed_body_chunk_size = Some(with(|v: &mut UInt32Value| v.value = 1)))
+      .err()
+      .unwrap(),
+    pgv(
+      "Overrides: embedded message failed validation | caused by \
+       ExtProcOverridesValidationError.MaxStreamedBodyChunkSize: value must be greater than or \
+       equal to 1024"
+    )
+  );
+  assert_eq!(
+    overrides(|o| o.processing_mode = mode(|m| m.request_header_mode = 7))
+      .err()
+      .unwrap(),
+    pgv(
+      "Overrides: embedded message failed validation | caused by \
+       ExtProcOverridesValidationError.ProcessingMode: embedded message failed validation | \
+       caused by ProcessingModeValidationError.RequestHeaderMode: value must be one of the \
+       defined enum values"
+    )
+  );
+  assert_eq!(
+    overrides(|o| o.processing_mode = mode(|m| m.response_body_mode = STREAMED))
+      .err()
+      .unwrap(),
+    "ext_proc: a response_body_mode other than NONE is not supported"
+  );
+  assert_eq!(
+    overrides(|o| o.grpc_service = Some(grpc_service("")))
+      .err()
+      .unwrap()
+      .split(" | caused by ")
+      .nth(1)
+      .unwrap(),
+    "ExtProcOverridesValidationError.GrpcService: embedded message failed validation"
+  );
+  assert_eq!(
+    overrides(|o| o.grpc_initial_metadata = vec![md("a", "b"), md("", "")])
+      .err()
+      .unwrap(),
+    pgv(
+      "Overrides: embedded message failed validation | caused by \
+       ExtProcOverridesValidationError.GrpcInitialMetadata[1]: embedded message failed validation \
+       | caused by HeaderValueValidationError.Key: value length must be at least 1 characters"
+    )
+  );
+  assert!(overrides(|o| o.grpc_initial_metadata = vec![md("a", "%REQ(x)%")]).is_ok());
+  // Envoy leaves the filter-level checks out of per-route configurations.
+  assert!(overrides(|o| o.processing_mode = mode(|m| m.request_trailer_mode = SKIP)).is_ok());
+  assert!(overrides(|_| {}).is_ok());
+  assert!(route(with(
+    |c: &mut ExtProcPerRoute| c.r#override = Some(Override::Disabled(true))
+  ))
+  .is_ok());
+}
+
+#[test]
+fn stats_are_named_under_the_filter_s_prefix() {
+  for (prefix, name) in [
+    ("", "http.in.ext_proc.streams_started"),
+    ("p", "http.in.ext_proc.p.streams_started"),
+    ("p.", "http.in.ext_proc.p.streams_started"),
+  ] {
+    let mut env = FakeConfigEnv::default();
+    let bytes = config(|c| c.stat_prefix = prefix.to_string()).encode_to_vec();
+    scoped(&mut env, || Config::new(&CTX, &bytes)).unwrap();
+    assert_eq!(env.defined.len(), 18);
+    assert!(env.defined.iter().all(|(k, _)| *k == Kind::Counter));
+    assert!(env.defined.iter().any(|(_, n)| n == name), "{prefix}");
+  }
+}
+
+// The headers of each direction.
+
+#[test]
+fn request_headers_go_to_the_service_on_a_new_stream() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.request_headers.as_mut().unwrap().add(b"x-bin", b"\xff");
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, true),
+    HeadersStatus::StopIteration
+  );
+  assert_eq!(cb.streams, [(1, false)]);
+  let callout = &cb.callouts[0];
+  assert_eq!(callout.cluster, "ext");
+  assert_eq!(callout.timeout_ms, 0);
+  let h: Vec<_> = callout.headers.iter().map(|(k, _)| k.as_slice()).collect();
+  assert!(!h.contains(&&b"grpc-timeout"[..]));
+  assert!(callout
+    .headers
+    .contains(&(b":path".to_vec(), PROCESS_PATH.as_bytes().to_vec())));
+  let messages = sent(&cb);
+  assert_eq!(messages.len(), 1);
+  let m = &messages[0];
+  assert_eq!(m.metadata_context, Some(Metadata::default()));
+  let p = m.protocol_config.as_ref().unwrap();
+  assert_eq!(
+    (
+      p.request_body_mode,
+      p.response_body_mode,
+      p.send_body_without_waiting_for_header_response
+    ),
+    (NONE, NONE, false)
+  );
+  let Some(Request::RequestHeaders(h)) = &m.request else {
+    panic!("{m:?}");
+  };
+  assert!(h.end_of_stream);
+  let raw: Vec<_> = h
+    .headers
+    .as_ref()
+    .unwrap()
+    .headers
+    .iter()
+    .map(|h| h.raw_value.clone())
+    .collect();
+  assert_eq!(raw.last().unwrap(), b"\xff");
+  assert_eq!(
+    sent_headers(m)[.. 4],
+    owned(&[
+      (":method", "GET"),
+      (":path", "/a"),
+      (":authority", "host"),
+      ("x-a", "1")
+    ])
+  );
+  assert_eq!(t.scheduled(), [(Duration::from_millis(200), 2)]);
+  assert_eq!(
+    t.counts(),
+    counts(&[("streams_started", 1), ("stream_msgs_sent", 1)])
+  );
+}
+
+#[test]
+fn a_headers_response_mutates_the_headers_and_continues() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.request_headers.as_mut().unwrap().add(b"x-b", b"2");
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| {
+      c.header_mutation = Some(mutation(
+        vec![
+          set("x-a", "new", None),
+          set("X-B", "more", Some(true)),
+          set("x-c", "3", Some(true)),
+          with(|o: &mut HeaderValueOption| o.header = None),
+        ],
+        &["x-gone", "x-b-not-there"],
+      ));
+    }),
+  );
+  assert_eq!(
+    pairs(cb.request_headers.as_ref()),
+    owned(&[
+      (":method", "GET"),
+      (":path", "/a"),
+      (":authority", "host"),
+      ("x-b", "2"),
+      ("x-a", "new"),
+      ("x-b", "more"),
+      ("x-c", "3"),
+    ])
+  );
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(t.canceled(), [1]);
+  assert!(cb.replies.is_empty());
+  assert!(!half_closed(&cb), "the response headers are still to go");
+  assert_eq!(
+    t.counts(),
+    counts(&[
+      ("streams_started", 1),
+      ("stream_msgs_sent", 1),
+      ("stream_msgs_received", 1)
+    ])
+  );
+}
+
+#[test]
+fn only_raw_values_are_read() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  let mut only_value = set("x-v", "", None);
+  only_value.header.as_mut().unwrap().value = "ignored".to_string();
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| c.header_mutation = Some(mutation(vec![only_value], &[]))),
+  );
+  assert_eq!(
+    cb.request_headers.as_ref().unwrap().get(b"x-v"),
+    Some(&b""[..])
+  );
+}
+
+#[test]
+fn the_stream_closes_after_the_last_response_it_owes() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert!(!half_closed(&cb));
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, false),
+    HeadersStatus::StopIteration
+  );
+  let messages = sent(&cb);
+  assert_eq!(messages.len(), 2);
+  assert!(
+    messages[1].protocol_config.is_none(),
+    "only on the first message"
+  );
+  assert_eq!(
+    sent_headers(&messages[1]),
+    owned(&[(":status", "200"), ("x-r", "1")])
+  );
+  let Some(Request::ResponseHeaders(h)) = &messages[1].request else {
+    panic!();
+  };
+  assert!(!h.end_of_stream);
+  t.respond(
+    &mut f,
+    &mut cb,
+    response_headers(|c| c.header_mutation = Some(mutation(vec![set("x-r", "2", None)], &[]))),
+  );
+  assert_eq!(
+    cb.response_headers.as_ref().unwrap().get(b"x-r"),
+    Some(&b"2"[..])
+  );
+  assert_eq!(cb.continued_encoding, 1);
+  assert!(half_closed(&cb));
+  assert!(cb.reset_streams.is_empty());
+  assert_eq!(t.count("streams_closed"), 1);
+  // The service's close is not waited for, and its later messages go nowhere.
+  t.run(|| f.on_http_stream_trailers(&mut cb, 1, &headers(&[("grpc-status", "13")])));
+  t.run(|| f.on_stream_complete(&mut cb));
+  assert!(cb.replies.is_empty());
+  assert_eq!(t.count("streams_failed"), 0);
+  assert_eq!(t.count("streams_closed"), 1);
+}
+
+#[test]
+fn request_only_processing_closes_after_the_request_headers() {
+  let mut t = T::new(|c| c.processing_mode = mode(|m| m.response_header_mode = SKIP));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert!(half_closed(&cb));
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+  assert_eq!(sent(&cb).len(), 1);
+}
+
+#[test]
+fn response_only_processing_opens_the_stream_on_the_response() {
+  let mut t = T::new(|c| c.processing_mode = mode(|m| m.request_header_mode = SKIP));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+  assert!(cb.streams.is_empty());
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::StopIteration
+  );
+  assert!(sent(&cb)[0].protocol_config.is_some());
+  t.respond(&mut f, &mut cb, response_headers(|_| {}));
+  assert!(half_closed(&cb));
+}
+
+#[test]
+fn skipping_everything_never_opens_a_stream() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| {
+      m.request_header_mode = SKIP;
+      m.response_header_mode = SKIP;
+    })
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+  t.run(|| f.on_stream_complete(&mut cb));
+  assert!(cb.streams.is_empty());
+  assert!(cb.stream_data.is_empty());
+  assert!(t.counts().is_empty());
+}
+
+#[test]
+fn forward_rules_pick_the_headers_sent() {
+  let list = |exact: &[&str]| {
+    Some(with(|l: &mut ListStringMatcher| {
+      l.patterns = exact
+        .iter()
+        .map(|e| {
+          with(|m: &mut StringMatcher| m.match_pattern = Some(MatchPattern::Exact(e.to_string())))
+        })
+        .collect()
+    }))
+  };
+  let mut t = T::new(|c| {
+    c.forward_rules = Some(with(|r: &mut HeaderForwardingRules| {
+      r.allowed_headers = list(&[":path", "x-a", "x-b"]);
+      r.disallowed_headers = list(&["x-b"]);
+    }))
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.request_headers.as_mut().unwrap().add(b"x-b", b"2");
+  t.request_headers(&mut f, &mut cb, true);
+  assert_eq!(
+    sent_headers(&sent(&cb)[0]),
+    owned(&[(":path", "/a"), ("x-a", "1")])
+  );
+}
+
+#[test]
+fn data_waits_for_the_headers_response() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  assert_eq!(
+    t.run(|| f.on_request_body(&mut cb, false)),
+    DataStatus::StopIterationAndWatermark
+  );
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(
+    t.run(|| f.on_request_body(&mut cb, true)),
+    DataStatus::Continue
+  );
+  assert_eq!(sent(&cb).len(), 1, "no body goes to the service");
+}
+
+// Trailers.
+
+#[test]
+fn held_trailers_go_after_the_headers_response() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| {
+      m.request_trailer_mode = SEND;
+      m.response_header_mode = SKIP;
+    })
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::StopIteration
+  );
+  assert_eq!(sent(&cb).len(), 1, "trailers wait for the headers response");
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.continued_decoding, 0);
+  let messages = sent(&cb);
+  assert_eq!(messages.len(), 2);
+  assert_eq!(sent_headers(&messages[1]), owned(&[("x-t", "1")]));
+  assert!(matches!(
+    messages[1].request,
+    Some(Request::RequestTrailers(_))
+  ));
+  assert!(!half_closed(&cb));
+  t.respond(
+    &mut f,
+    &mut cb,
+    trailers_response(DEC, Some(mutation(vec![set("x-t", "2", None)], &[]))),
+  );
+  assert_eq!(pairs(cb.request_trailers.as_ref()), owned(&[("x-t", "2")]));
+  assert_eq!(cb.continued_decoding, 1);
+  assert!(half_closed(&cb));
+  assert_eq!(t.scheduled().len(), 2);
+  assert_eq!(t.canceled(), [1, 2]);
+}
+
+#[test]
+fn trailers_go_when_the_direction_is_idle() {
+  let mut t = T::new(|c| c.processing_mode = mode(|m| m.response_trailer_mode = SEND));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.response_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, response_headers(|_| {}));
+  assert!(!half_closed(&cb), "trailers may follow");
+  assert_eq!(
+    t.run(|| f.on_response_body(&mut cb, false)),
+    DataStatus::Continue
+  );
+  cb.response_trailers = Some(headers(&[("grpc-status", "0")]));
+  assert_eq!(
+    t.run(|| f.on_response_trailers(&mut cb)),
+    TrailersStatus::StopIteration
+  );
+  assert!(matches!(
+    sent(&cb)[2].request,
+    Some(Request::ResponseTrailers(_))
+  ));
+  // Trailers that may not change are still answered by an empty mutation.
+  t.respond(&mut f, &mut cb, trailers_response(ENC, None));
+  assert_eq!(cb.continued_encoding, 2);
+  assert!(half_closed(&cb));
+}
+
+#[test]
+fn trailers_are_not_made_up() {
+  let mut t = T::new(|c| c.processing_mode = mode(|m| m.response_trailer_mode = SEND));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.response_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, response_headers(|_| {}));
+  t.run(|| f.on_response_body(&mut cb, true));
+  assert_eq!(sent(&cb).len(), 2);
+  t.run(|| f.on_stream_complete(&mut cb));
+  assert!(half_closed(&cb));
+}
+
+#[test]
+fn trailers_that_are_not_sent_pass() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::Continue
+  );
+  assert_eq!(sent(&cb).len(), 1);
+}
+
+// Mutation failures.
+
+fn failed_mutation(t: &mut T, m: HeaderMutation) -> (FakeCallbacks, Filter) {
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| c.header_mutation = Some(m)),
+  );
+  (cb, f)
+}
+
+#[test]
+fn routing_and_system_headers_are_ignored_by_default() {
+  let mut t = T::new(|_| {});
+  let (cb, _) = failed_mutation(
+    &mut t,
+    mutation(
+      vec![
+        set(":method", "POST", None),
+        set(":authority", "other", None),
+        set("host", "other", None),
+        set(":scheme", "https", None),
+        set("x-envoy-foo", "1", None),
+        set(":path", "/b", None),
+        set(":path", "/c", Some(true)),
+      ],
+      &[":path", "host"],
+    ),
+  );
+  assert_eq!(
+    pairs(cb.request_headers.as_ref()),
+    owned(&[
+      (":method", "GET"),
+      (":authority", "host"),
+      (":path", "/b"),
+      ("x-a", "1")
+    ])
+  );
+  assert!(cb.replies.is_empty());
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(t.count("rejected_header_mutations"), 8);
+}
+
+#[test]
+fn a_rejected_mutation_fails_the_stream_when_it_is_an_error() {
+  let mut t = T::new(|c| {
+    c.mutation_rules = Some(with(|r: &mut HeaderMutationRules| {
+      r.disallow_is_error = Some(with(|b: &mut BoolValue| b.value = true))
+    }));
+    c.status_on_error = status(503);
+  });
+  let (cb, _) = failed_mutation(
+    &mut t,
+    mutation(
+      vec![set("x-z", "1", None), set(":method", "POST", None)],
+      &[],
+    ),
+  );
+  assert_eq!(cb.replies.len(), 1);
+  assert_eq!(cb.replies[0].status, 503);
+  assert_eq!(cb.replies[0].details, "header_mutation_set_headers_failed");
+  assert_eq!(
+    cb.request_headers.as_ref().unwrap().get(b"x-z"),
+    Some(&b"1"[..]),
+    "kept"
+  );
+  assert_eq!(cb.reset_streams, [1]);
+  assert_eq!(cb.continued_decoding, 0);
+  assert_eq!(
+    t.counts(),
+    counts(&[
+      ("streams_started", 1),
+      ("stream_msgs_sent", 1),
+      ("stream_msgs_received", 1),
+      ("rejected_header_mutations", 1),
+      ("streams_closed", 1),
+      ("immediate_responses_sent", 1),
+    ])
+  );
+  let mut t = T::new(|c| {
+    c.mutation_rules = Some(with(|r: &mut HeaderMutationRules| {
+      r.disallow_is_error = Some(with(|b: &mut BoolValue| b.value = true))
+    }));
+    c.failure_mode_allow = true;
+  });
+  let (cb, _) = failed_mutation(&mut t, mutation(vec![], &[":path"]));
+  assert_eq!(
+    cb.replies[0].details, "header_mutation_remove_headers_failed",
+    "never fails open"
+  );
+}
+
+#[test]
+fn invalid_mutations_fail_the_stream() {
+  for (m, details) in [
+    (
+      mutation(vec![set("x-a", "a\nb", None)], &[]),
+      "header_mutation_set_contains_invalid_character",
+    ),
+    (
+      mutation(vec![set("x a", "1", None)], &[]),
+      "header_mutation_set_contains_invalid_character",
+    ),
+    (
+      mutation(vec![], &["x\u{1}"]),
+      "header_mutation_remove_contains_invalid_character",
+    ),
+    (
+      mutation(vec![set("x", "1", None); 101], &[]),
+      "header_mutation_operation_count_exceeds_limit",
+    ),
+    (
+      mutation(vec![], &["x"; 101]),
+      "header_mutation_operation_count_exceeds_limit",
+    ),
+    (
+      mutation(
+        (0 .. 100)
+          .map(|i| set(&format!("x-{i}"), "1", None))
+          .collect(),
+        &[],
+      ),
+      "header_mutation_result_exceeds_limit",
+    ),
+    (
+      mutation(vec![set("x-big", &"a".repeat(60 * 1024), None)], &[]),
+      "header_mutation_result_exceeds_limit",
+    ),
+  ] {
+    let mut t = T::new(|c| c.failure_mode_allow = true);
+    let (cb, _) = failed_mutation(&mut t, m);
+    assert_eq!(cb.replies.len(), 1, "{details}");
+    assert_eq!(cb.replies[0].status, 500);
+    assert_eq!(cb.replies[0].details, details);
+    assert_eq!(t.count("rejected_header_mutations"), 1);
+  }
+  let mut t = T::new(|_| {});
+  let (cb, _) = failed_mutation(
+    &mut t,
+    mutation(
+      (0 .. 100)
+        .map(|i| set(&format!("x-{i}"), "1", None))
+        .collect(),
+      &[],
+    ),
+  );
+  assert_eq!(
+    cb.request_headers.as_ref().unwrap().len(),
+    104,
+    "left mutated"
+  );
+  let (cb, _) = failed_mutation(
+    &mut t,
+    mutation(vec![set("x-a", "", None), set("", "", None)], &[]),
+  );
+  assert!(cb.replies.is_empty(), "an empty name and value are valid");
+}
+
+#[test]
+fn replacing_the_message_may_change_the_method() {
+  let mut t = T::new(|c| c.processing_mode = mode(|m| m.request_trailer_mode = SEND));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  t.run(|| f.on_request_trailers(&mut cb));
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| {
+      c.status = ResponseStatus::ContinueAndReplace as i32;
+      c.header_mutation = Some(mutation(vec![set(":method", "POST", None)], &[]));
+    }),
+  );
+  assert_eq!(
+    cb.request_headers.as_ref().unwrap().get(b":method"),
+    Some(&b"POST"[..])
+  );
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(sent(&cb).len(), 1, "nothing more of the request goes");
+  assert_eq!(t.count("rejected_header_mutations"), 0);
+}
+
+// Route cache.
+
+#[test]
+fn the_route_cache_clears_as_the_action_says() {
+  let with_mutation = |clear: bool| {
+    request_headers(move |c| {
+      c.clear_route_cache = clear;
+      c.header_mutation = Some(HeaderMutation::default());
+    })
+  };
+  for (action, disable, r, cleared, stat) in [
+    (
+      RouteCacheAction::Default,
+      false,
+      with_mutation(true),
+      1,
+      None,
+    ),
+    (
+      RouteCacheAction::Default,
+      false,
+      with_mutation(false),
+      0,
+      None,
+    ),
+    (
+      RouteCacheAction::Default,
+      false,
+      request_headers(|c| c.clear_route_cache = true),
+      0,
+      Some("clear_route_cache_ignored"),
+    ),
+    (
+      RouteCacheAction::Clear,
+      false,
+      with_mutation(false),
+      1,
+      None,
+    ),
+    (
+      RouteCacheAction::Clear,
+      false,
+      request_headers(|c| c.clear_route_cache = true),
+      0,
+      Some("clear_route_cache_ignored"),
+    ),
+    (
+      RouteCacheAction::Retain,
+      false,
+      with_mutation(true),
+      0,
+      Some("clear_route_cache_disabled"),
+    ),
+    (
+      RouteCacheAction::Default,
+      true,
+      with_mutation(true),
+      0,
+      Some("clear_route_cache_disabled"),
+    ),
+  ] {
+    let mut t = T::new(|c| {
+      c.route_cache_action = action as i32;
+      c.disable_clear_route_cache = disable;
+    });
+    let mut f = t.filter();
+    let mut cb = get_request();
+    t.request_headers(&mut f, &mut cb, true);
+    t.respond(&mut f, &mut cb, r);
+    assert_eq!(cb.cleared_route_cache, cleared, "{action:?} {disable}");
+    if let Some(stat) = stat {
+      assert_eq!(t.count(stat), 1, "{action:?} {disable}");
+    }
+  }
+  let mut t = T::new(|c| c.route_cache_action = RouteCacheAction::Clear as i32);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.response_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    response_headers(|c| {
+      c.clear_route_cache = true;
+      c.header_mutation = Some(HeaderMutation::default());
+    }),
+  );
+  assert_eq!(
+    cb.cleared_route_cache, 0,
+    "only the request's responses clear it"
+  );
+  assert_eq!(t.count("clear_route_cache_ignored"), 0);
+}
+
+// Responses out of turn.
+
+#[test]
+fn a_spurious_message_fails_closed() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, response_headers(|_| {}));
+  assert_eq!(cb.replies.len(), 1);
+  assert_eq!(cb.replies[0].status, 500);
+  assert_eq!(cb.replies[0].details, "spurious_message");
+  assert_eq!(cb.reset_streams, [1]);
+  assert_eq!(
+    t.counts(),
+    counts(&[
+      ("streams_started", 1),
+      ("stream_msgs_sent", 1),
+      ("spurious_msgs_received", 1),
+      ("streams_closed", 1),
+      ("immediate_responses_sent", 1),
+    ])
+  );
+  // Later messages are dropped without a count.
+  t.run(|| {
+    f.on_http_stream_data(
+      &mut cb,
+      1,
+      &grpc::frame(&request_headers(|_| {}).encode_to_vec()),
+      false,
+    )
+  });
+  assert_eq!(t.count("spurious_msgs_received"), 1);
+}
+
+#[test]
+fn a_spurious_message_fails_open_if_allowed() {
+  let mut t = T::new(|c| c.failure_mode_allow = true);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    response(Response::RequestBody(BodyResponse::default())),
+  );
+  assert!(cb.replies.is_empty());
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(cb.reset_streams, [1]);
+  assert_eq!(t.count("failure_mode_allowed"), 1);
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+  assert_eq!(sent(&cb).len(), 1, "processing is over");
+}
+
+#[test]
+fn unhandled_messages_are_spurious() {
+  for r in [
+    ProcessingResponse::default(),
+    response(Response::StreamedImmediateResponse(
+      StreamedImmediateResponse::default(),
+    )),
+    trailers_response(DEC, None),
+  ] {
+    let mut t = T::new(|_| {});
+    let mut f = t.filter();
+    let mut cb = get_request();
+    t.request_headers(&mut f, &mut cb, true);
+    let expected = if matches!(r.response, Some(Response::RequestTrailers(_))) {
+      "spurious_message"
+    } else {
+      "unhandled_message"
+    };
+    t.respond(&mut f, &mut cb, r);
+    assert_eq!(cb.replies[0].details, expected);
+  }
+}
+
+#[test]
+fn an_undecodable_message_is_an_internal_error() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.run(|| f.on_http_stream_data(&mut cb, 1, &grpc::frame(b"\xff\xff"), false));
+  assert_eq!(cb.replies[0].details, "ext_proc_error_gRPC_error_13{}");
+  assert_eq!(cb.reset_streams, [1]);
+  assert_eq!(t.count("streams_failed"), 1);
+}
+
+// Immediate responses.
+
+#[test]
+fn an_immediate_response_replies_in_the_stream_s_place() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  let r = immediate(|i| {
+    i.status = status(403);
+    i.body = b"no".to_vec();
+    i.details = "not\tallowed here".to_string();
+    i.grpc_status = Some(with(|g: &mut GrpcStatus| g.status = 999));
+    i.headers = Some(mutation(
+      vec![
+        set("x-a", "1", None),
+        set("x-a", "2", Some(true)),
+        set("x-envoy-z", "1", None),
+      ],
+      &["x-r"],
+    ));
+  });
+  let mut frame = grpc::frame(&r.encode_to_vec());
+  frame.extend(grpc::frame(&trailers_response(DEC, None).encode_to_vec()));
+  t.run(|| f.on_http_stream_data(&mut cb, 1, &frame, false));
+  assert_eq!(
+    cb.replies,
+    [LocalReply {
+      status: 403,
+      headers: vec![
+        (b"x-a".to_vec(), b"1".to_vec()),
+        (b"x-a".to_vec(), b"2".to_vec())
+      ],
+      body: b"no".to_vec(),
+      details: "not_allowed_here".to_string(),
+      grpc_status: Some(999),
+      remove_headers: vec![b"x-r".to_vec(), b"x-a".to_vec(), b"x-envoy-z".to_vec()],
+    }]
+  );
+  assert!(half_closed(&cb));
+  assert!(cb.reset_streams.is_empty());
+  assert_eq!(cb.continued_decoding, 0);
+  assert_eq!(t.canceled(), [1]);
+  assert_eq!(
+    t.counts(),
+    counts(&[
+      ("streams_started", 1),
+      ("stream_msgs_sent", 1),
+      ("stream_msgs_received", 1),
+      ("streams_closed", 1),
+      ("immediate_responses_sent", 1),
+      ("rejected_header_mutations", 1),
+    ])
+  );
+}
+
+#[test]
+fn an_immediate_response_status_is_at_least_200() {
+  for (s, expected) in [
+    (None, 200),
+    (status(100), 200),
+    (status(0), 200),
+    (status(600), 600),
+  ] {
+    let mut t = T::new(|_| {});
+    let mut f = t.filter();
+    let mut cb = get_request();
+    t.request_headers(&mut f, &mut cb, true);
+    t.respond(&mut f, &mut cb, immediate(|i| i.status = s));
+    assert_eq!(cb.replies[0].status, expected);
+    assert_eq!(cb.replies[0].grpc_status, None);
+  }
+}
+
+#[test]
+fn an_immediate_response_may_set_its_status_header() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    immediate(|i| {
+      i.status = status(403);
+      i.headers = Some(mutation(
+        vec![
+          set(":status", "401", None),
+          set("x-a", "1", None),
+          set("x\n", "1", None),
+          set("x-b", "1", None),
+        ],
+        &[],
+      ));
+    }),
+  );
+  let r = &cb.replies[0];
+  assert_eq!(r.status, 401);
+  assert_eq!(
+    r.headers,
+    [(b"x-a".to_vec(), b"1".to_vec())],
+    "an error only ends the mutation"
+  );
+}
+
+#[test]
+fn an_immediate_response_comes_in_any_state() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.respond(&mut f, &mut cb, immediate(|i| i.status = status(429)));
+  assert_eq!(cb.replies[0].status, 429);
+}
+
+#[test]
+fn a_disabled_immediate_response_is_spurious() {
+  let mut t = T::new(|c| {
+    c.disable_immediate_response = true;
+    c.metadata_options = Some(with(|o: &mut MetadataOptions| {
+      o.receiving_namespaces = Some(with(|n: &mut MetadataNamespaces| {
+        n.untyped = vec!["ns".into()]
+      }))
+    }));
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  let mut r = immediate(|i| i.status = status(429));
+  r.dynamic_metadata = Some(metadata_struct("ns", "k", "v"));
+  t.respond(&mut f, &mut cb, r);
+  assert_eq!(cb.replies[0].status, 500);
+  assert_eq!(
+    cb.replies[0].details,
+    "unhandled_immediate_response_due_to_config_disabled_it"
+  );
+  assert!(cb.dynamic_metadata.filter_metadata.is_empty());
+  let mut t = T::new(|c| {
+    c.disable_immediate_response = true;
+    c.failure_mode_allow = true;
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, immediate(|i| i.status = status(429)));
+  assert!(cb.replies.is_empty());
+  assert_eq!(cb.continued_decoding, 1);
+}
+
+// Metadata.
+
+fn string_value(s: &str) -> Value {
+  with(|v: &mut Value| v.kind = Some(ValueKind::StringValue(s.to_string())))
+}
+
+fn fields(k: &str, v: &str) -> Struct {
+  with(|s: &mut Struct| {
+    s.fields.insert(k.to_string(), string_value(v));
+  })
+}
+
+/// `{ns: {k: v}}`.
+fn metadata_struct(ns: &str, k: &str, v: &str) -> Struct {
+  with(|s: &mut Struct| {
+    s.fields.insert(
+      ns.to_string(),
+      with(|x: &mut Value| x.kind = Some(ValueKind::StructValue(fields(k, v)))),
+    );
+  })
+}
+
+fn any(type_url: &str) -> Any {
+  with(|a: &mut Any| a.type_url = type_url.to_string())
+}
+
+#[test]
+fn forwarding_namespaces_pick_the_metadata_sent() {
+  let mut t = T::new(|c| {
+    c.metadata_options = Some(with(|o: &mut MetadataOptions| {
+      o.forwarding_namespaces = Some(with(|n: &mut MetadataNamespaces| {
+        n.untyped = vec!["a".into(), "missing".into()];
+        n.typed = vec!["t".into()];
+      }))
+    }))
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  let m = &mut cb.dynamic_metadata;
+  m.filter_metadata.insert("a".into(), fields("k", "v"));
+  m.filter_metadata.insert("b".into(), fields("k", "v"));
+  m.typed_filter_metadata.insert("t".into(), any("x"));
+  m.typed_filter_metadata.insert("a".into(), any("y"));
+  t.request_headers(&mut f, &mut cb, true);
+  let sent_metadata = sent(&cb)[0].metadata_context.clone().unwrap();
+  assert_eq!(
+    sent_metadata.filter_metadata.keys().collect::<Vec<_>>(),
+    ["a"]
+  );
+  assert_eq!(
+    sent_metadata
+      .typed_filter_metadata
+      .keys()
+      .collect::<Vec<_>>(),
+    ["t"]
+  );
+}
+
+#[test]
+fn receiving_namespaces_merge_the_metadata_taken() {
+  let mut t = T::new(|c| {
+    c.metadata_options = Some(with(|o: &mut MetadataOptions| {
+      o.receiving_namespaces = Some(with(|n: &mut MetadataNamespaces| {
+        n.untyped = vec!["a".into(), "s".into()];
+        n.typed = vec!["t".into()];
+      }))
+    }))
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.dynamic_metadata
+    .filter_metadata
+    .insert("a".into(), fields("old", "1"));
+  t.request_headers(&mut f, &mut cb, true);
+  // A spurious message still sets it.
+  let mut r = response_headers(|_| {});
+  let mut s = metadata_struct("a", "new", "2");
+  s.fields.insert("s".into(), string_value("not a struct"));
+  s.fields.insert(
+    "other".into(),
+    with(|x: &mut Value| x.kind = Some(ValueKind::StructValue(fields("k", "v")))),
+  );
+  r.dynamic_metadata = Some(s);
+  r.typed_dynamic_metadata.insert("t".into(), any("x"));
+  r.typed_dynamic_metadata.insert("u".into(), any("y"));
+  t.respond(&mut f, &mut cb, r);
+  let m = &cb.dynamic_metadata;
+  assert_eq!(m.filter_metadata["a"].fields.len(), 2);
+  assert_eq!(m.filter_metadata["s"], Struct::default());
+  assert!(!m.filter_metadata.contains_key("other"));
+  assert_eq!(m.typed_filter_metadata.keys().collect::<Vec<_>>(), ["t"]);
+  assert_eq!(cb.replies[0].details, "spurious_message");
+}
+
+// Timeouts.
+
+#[test]
+fn a_message_timeout_replies_504() {
+  let mut t = T::new(|c| {
+    c.message_timeout = Some(with(|d: &mut ProtoDuration| d.nanos = 50_000_000));
+    c.status_on_error = status(503);
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  assert_eq!(t.scheduled(), [(Duration::from_millis(50), 2)]);
+  t.run(|| f.on_scheduled(&mut cb, 3));
+  assert!(cb.replies.is_empty(), "another event");
+  t.run(|| f.on_scheduled(&mut cb, 2));
+  assert_eq!(cb.replies[0].status, 504);
+  assert_eq!(
+    cb.replies[0].details,
+    "ext_proc_error_per-message_timeout_exceeded"
+  );
+  assert_eq!(cb.reset_streams, [1]);
+  assert_eq!(
+    t.counts(),
+    counts(&[
+      ("streams_started", 1),
+      ("stream_msgs_sent", 1),
+      ("message_timeouts", 1),
+      ("streams_closed", 1),
+      ("immediate_responses_sent", 1),
+    ])
+  );
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.continued_decoding, 0, "a late answer is dropped");
+}
+
+#[test]
+fn a_message_timeout_fails_open_if_allowed() {
+  let mut t = T::new(|c| c.failure_mode_allow = true);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.run(|| f.on_scheduled(&mut cb, 2));
+  t.run(|| f.on_scheduled(&mut cb, 2));
+  assert!(cb.replies.is_empty());
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(t.count("message_timeouts"), 1);
+  assert_eq!(t.count("failure_mode_allowed"), 1);
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+}
+
+#[test]
+fn the_service_may_extend_a_message_timeout_once() {
+  let timeout = |ms: i32| {
+    with(|r: &mut ProcessingResponse| {
+      r.override_message_timeout = Some(with(|d: &mut ProtoDuration| d.nanos = ms * 1_000_000));
+      r.response = Some(Response::RequestHeaders(common(|c| {
+        c.header_mutation = Some(mutation(vec![set("x-a", "changed", None)], &[]))
+      })));
+    })
+  };
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, timeout(100));
+  assert_eq!(
+    t.count("override_message_timeout_ignored"),
+    1,
+    "no max by default"
+  );
+  let mut t = T::new(|c| c.max_message_timeout = Some(with(|d: &mut ProtoDuration| d.seconds = 1)));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, timeout(0));
+  t.respond(&mut f, &mut cb, timeout(1001));
+  assert_eq!(t.count("override_message_timeout_ignored"), 2);
+  t.respond(&mut f, &mut cb, timeout(1000));
+  assert_eq!(t.count("override_message_timeout_received"), 1);
+  assert_eq!(
+    t.scheduled(),
+    [
+      (Duration::from_millis(200), 2),
+      (Duration::from_millis(1000), 4)
+    ]
+  );
+  assert_eq!(t.canceled(), [1]);
+  t.respond(&mut f, &mut cb, timeout(500));
+  assert_eq!(t.count("override_message_timeout_ignored"), 3);
+  assert_eq!(
+    cb.request_headers.as_ref().unwrap().get(b"x-a"),
+    Some(&b"1"[..])
+  );
+  assert_eq!(t.count("stream_msgs_received"), 0);
+  t.run(|| f.on_scheduled(&mut cb, 2));
+  assert!(cb.replies.is_empty(), "the first timer is gone");
+  t.run(|| f.on_scheduled(&mut cb, 4));
+  assert_eq!(cb.replies[0].status, 504);
+
+  let mut t = T::new(|c| c.max_message_timeout = Some(with(|d: &mut ProtoDuration| d.seconds = 1)));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.respond(&mut f, &mut cb, timeout(100));
+  assert_eq!(
+    t.count("override_message_timeout_ignored"),
+    1,
+    "nothing is waited for"
+  );
+}
+
+// gRPC errors and closes.
+
+#[test]
+fn a_grpc_error_fails_closed_with_its_details() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  cb.stream_details.push((1, "via_upstream".to_string()));
+  t.run(|| f.on_http_stream_headers(&mut cb, 1, &headers(&[(":status", "200")]), false));
+  t.run(|| {
+    f.on_http_stream_trailers(
+      &mut cb,
+      1,
+      &headers(&[("grpc-status", "13"), ("grpc-message", "bo om")]),
+    )
+  });
+  assert_eq!(cb.replies[0].status, 500);
+  assert_eq!(
+    cb.replies[0].details,
+    "ext_proc_error_gRPC_error_13{bo_om{via_upstream}}"
+  );
+  assert!(cb.reset_streams.is_empty(), "the stream is over");
+  assert_eq!(
+    t.counts(),
+    counts(&[
+      ("streams_started", 1),
+      ("stream_msgs_sent", 1),
+      ("streams_failed", 1),
+      ("server_half_closed", 1),
+      ("immediate_responses_sent", 1),
+    ])
+  );
+}
+
+#[test]
+fn a_grpc_error_fails_open_if_allowed() {
+  let mut t = T::new(|c| c.failure_mode_allow = true);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.run(|| f.on_http_stream_trailers(&mut cb, 1, &headers(&[("grpc-status", "14")])));
+  assert!(cb.replies.is_empty());
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(
+    t.counts(),
+    counts(&[
+      ("streams_started", 1),
+      ("stream_msgs_sent", 1),
+      ("streams_failed", 1),
+      ("server_half_closed", 2),
+      ("streams_closed", 1),
+      ("failure_mode_allowed", 1),
+    ])
+  );
+}
+
+#[test]
+fn a_clean_close_passes_the_stream_unprocessed() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.run(|| {
+    f.on_http_stream_headers(
+      &mut cb,
+      1,
+      &headers(&[(":status", "200"), ("grpc-status", "0")]),
+      true,
+    )
+  });
+  assert!(cb.replies.is_empty());
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(t.canceled(), [1]);
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+  assert_eq!(
+    t.counts(),
+    counts(&[
+      ("streams_started", 1),
+      ("stream_msgs_sent", 1),
+      ("streams_closed", 1),
+      ("server_half_closed", 1),
+    ])
+  );
+}
+
+#[test]
+fn http_failures_of_the_stream_are_grpc_errors() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  cb.stream_details.push((1, "via_upstream".to_string()));
+  t.run(|| f.on_http_stream_headers(&mut cb, 1, &headers(&[(":status", "503")]), false));
+  assert_eq!(
+    cb.replies[0].details,
+    "ext_proc_error_gRPC_error_14{via_upstream}"
+  );
+  assert_eq!(cb.reset_streams, [1]);
+
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  cb.stream_details.push((
+    1,
+    "upstream_reset_after_response_started{remote_reset}".to_string(),
+  ));
+  t.run(|| f.on_http_stream_reset(&mut cb, 1));
+  assert_eq!(
+    cb.replies[0].details,
+    "ext_proc_error_gRPC_error_13{upstream_reset_after_response_started{remote_reset}}"
+  );
+  assert!(cb.reset_streams.is_empty());
+
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.run(|| f.on_http_stream_data(&mut cb, 1, b"", true));
+  assert_eq!(cb.replies[0].details, "ext_proc_error_gRPC_error_2{}");
+  t.run(|| f.on_http_stream_reset(&mut cb, 2));
+  assert_eq!(cb.replies.len(), 1, "another stream");
+}
+
+#[test]
+fn a_stream_that_cannot_start_is_unavailable() {
+  for (e, details) in [
+    (
+      HttpCalloutError::ClusterNotFound,
+      "ext_proc_error_gRPC_error_14{Cluster_not_available}",
+    ),
+    (
+      HttpCalloutError::CannotCreateRequest,
+      "ext_proc_error_gRPC_error_14{no_healthy_upstream{no_healthy_upstream}}",
+    ),
+  ] {
+    let mut t = T::new(|_| {});
+    let mut f = t.filter();
+    let mut cb = get_request();
+    cb.callout_error = Some(e);
+    assert_eq!(
+      t.request_headers(&mut f, &mut cb, true),
+      HeadersStatus::StopIteration
+    );
+    assert_eq!(cb.replies[0].details, details);
+    assert_eq!(
+      t.counts(),
+      counts(&[
+        ("streams_failed", 1),
+        ("server_half_closed", 1),
+        ("immediate_responses_sent", 1),
+      ])
+    );
+    let mut t = T::new(|c| c.failure_mode_allow = true);
+    let mut f = t.filter();
+    let mut cb = get_request();
+    cb.callout_error = Some(e);
+    assert_eq!(
+      t.request_headers(&mut f, &mut cb, true),
+      HeadersStatus::Continue
+    );
+    assert!(cb.replies.is_empty());
+    assert_eq!(
+      t.response_headers(&mut f, &mut cb, true),
+      HeadersStatus::Continue
+    );
+    assert_eq!(cb.callouts.len(), 0, "never again");
+    assert_eq!(t.count("failure_mode_allowed"), 1);
+  }
+}
+
+#[test]
+fn the_end_of_the_stream_closes_the_side_stream() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.run(|| f.on_stream_complete(&mut cb));
+  assert!(half_closed(&cb));
+  assert_eq!(t.canceled(), [1]);
+  assert_eq!(t.count("streams_closed"), 1);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.continued_decoding, 0);
+}
+
+// Mode overrides.
+
+fn override_mode(f: impl FnOnce(&mut ProcessingMode)) -> ProcessingResponse {
+  let mut r = request_headers(|_| {});
+  r.mode_override = Some(with(f));
+  r
+}
+
+#[test]
+fn a_mode_override_needs_the_filter_s_leave() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    override_mode(|m| m.response_header_mode = SKIP),
+  );
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::StopIteration
+  );
+
+  let mut t = T::new(|c| c.allow_mode_override = true);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    override_mode(|m| m.response_header_mode = SKIP),
+  );
+  assert!(half_closed(&cb));
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+}
+
+#[test]
+fn allowed_override_modes_match_exactly() {
+  let allowed = |c: &mut ExternalProcessor| {
+    c.allow_mode_override = true;
+    c.allowed_override_modes = vec![with(|m: &mut ProcessingMode| {
+      m.response_header_mode = SKIP;
+      m.request_header_mode = SEND;
+    })];
+  };
+  for (m, sent_response) in [
+    (
+      Box::new(|m: &mut ProcessingMode| m.response_header_mode = SKIP)
+        as Box<dyn FnOnce(&mut ProcessingMode)>,
+      false,
+    ),
+    (
+      Box::new(|m: &mut ProcessingMode| {
+        m.response_header_mode = SKIP;
+        m.request_header_mode = SKIP;
+      }),
+      false,
+    ),
+    (
+      Box::new(|m: &mut ProcessingMode| m.response_header_mode = SEND),
+      true,
+    ),
+    (
+      Box::new(|m: &mut ProcessingMode| {
+        m.response_header_mode = SKIP;
+        m.response_trailer_mode = SKIP;
+      }),
+      true,
+    ),
+    (
+      Box::new(|m: &mut ProcessingMode| {
+        m.response_header_mode = SKIP;
+        m.response_body_mode = STREAMED;
+      }),
+      true,
+    ),
+  ] {
+    let mut t = T::new(allowed);
+    let mut f = t.filter();
+    let mut cb = get_request();
+    t.request_headers(&mut f, &mut cb, true);
+    t.respond(&mut f, &mut cb, override_mode(m));
+    t.response_headers(&mut f, &mut cb, true);
+    assert_eq!(sent(&cb).len() == 2, sent_response);
+  }
+}
+
+#[test]
+fn an_override_alone_is_unhandled_after_it_applies() {
+  let mut t = T::new(|c| {
+    c.allow_mode_override = true;
+    c.failure_mode_allow = true;
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  let mut r = ProcessingResponse::default();
+  r.mode_override = Some(with(|m: &mut ProcessingMode| m.response_header_mode = SKIP));
+  t.respond(&mut f, &mut cb, r);
+  assert_eq!(t.count("spurious_msgs_received"), 1);
+  assert_eq!(cb.continued_decoding, 1);
+}
+
+// Route configurations.
+
+fn per_route(f: impl FnOnce(&mut ExtProcOverrides)) -> RouteConfig {
+  new_route_config(
+    &with(|c: &mut ExtProcPerRoute| c.r#override = Some(Override::Overrides(with(f))))
+      .encode_to_vec(),
+  )
+  .unwrap()
+}
+
+fn disabled() -> RouteConfig {
+  new_route_config(
+    &with(|c: &mut ExtProcPerRoute| c.r#override = Some(Override::Disabled(true))).encode_to_vec(),
+  )
+  .unwrap()
+}
+
+#[test]
+fn a_route_may_disable_processing() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.routes = vec![disabled(), Arc::new(1u32)];
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+  assert!(cb.streams.is_empty());
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.routes = vec![disabled(), per_route(|_| {})];
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, true),
+    HeadersStatus::StopIteration,
+    "a more specific override enables it again"
+  );
+}
+
+#[test]
+fn a_route_s_mode_replaces_the_filter_s_whole() {
+  let mut t = T::new(|c| c.processing_mode = mode(|m| m.request_trailer_mode = SEND));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.routes = vec![
+    per_route(|o| o.processing_mode = mode(|m| m.request_header_mode = SKIP)),
+    per_route(|o| o.failure_mode_allow = Some(with(|b: &mut BoolValue| b.value = true))),
+  ];
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, false),
+    HeadersStatus::Continue
+  );
+  cb.request_trailers = Some(headers(&[]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::Continue
+  );
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::StopIteration
+  );
+  let p = sent(&cb)[0].protocol_config.unwrap();
+  assert_eq!(p.request_body_mode, NONE);
+  t.run(|| f.on_scheduled(&mut cb, 3));
+  assert!(cb.replies.is_empty(), "the route allows failing open");
+  assert_eq!(cb.continued_encoding, 1);
+}
+
+#[test]
+fn a_route_may_change_the_service() {
+  let mut t = T::new(|c| {
+    c.grpc_service.as_mut().unwrap().initial_metadata = vec![md("x-m", "filter"), md("x-f", "1")];
+  });
+  let metadata = |cb: &FakeCallbacks| -> Vec<(String, String)> {
+    cb.callouts[0]
+      .headers
+      .iter()
+      .filter(|(k, _)| k.starts_with(b"x-"))
+      .map(|(k, v)| {
+        (
+          String::from_utf8(k.clone()).unwrap(),
+          String::from_utf8(v.clone()).unwrap(),
+        )
+      })
+      .collect()
+  };
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.routes = vec![
+    per_route(|o| o.grpc_initial_metadata = vec![md("x-m", "less"), md("x-l", "1")]),
+    per_route(|o| o.grpc_initial_metadata = vec![md("x-m", "more")]),
+  ];
+  t.request_headers(&mut f, &mut cb, true);
+  assert_eq!(cb.callouts[0].cluster, "ext");
+  assert_eq!(
+    metadata(&cb),
+    owned(&[("x-m", "more"), ("x-f", "1"), ("x-l", "1")])
+  );
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.routes = vec![
+    per_route(|o| o.grpc_service = Some(grpc_service("other"))),
+    per_route(|o| o.grpc_initial_metadata = vec![md("x-r", "1")]),
+  ];
+  t.request_headers(&mut f, &mut cb, true);
+  assert_eq!(cb.callouts[0].cluster, "other");
+  assert_eq!(
+    metadata(&cb),
+    owned(&[("x-r", "1")]),
+    "the filter's metadata is not inherited"
+  );
+}
+
+#[test]
+fn a_route_s_namespaces_replace_the_filter_s_by_message() {
+  let options = |forward: &[&str], receive: Option<&[&str]>| {
+    let forward: Vec<String> = forward.iter().map(|s| s.to_string()).collect();
+    let receive: Option<Vec<String>> = receive.map(|r| r.iter().map(|s| s.to_string()).collect());
+    Some(with(move |o: &mut MetadataOptions| {
+      o.forwarding_namespaces = Some(with(|n: &mut MetadataNamespaces| n.untyped = forward));
+      o.receiving_namespaces = receive.map(|r| with(|n: &mut MetadataNamespaces| n.untyped = r));
+    }))
+  };
+  let mut t = T::new(|c| c.metadata_options = options(&["a"], Some(&["a"])));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.dynamic_metadata
+    .filter_metadata
+    .insert("a".into(), fields("k", "v"));
+  cb.dynamic_metadata
+    .filter_metadata
+    .insert("b".into(), fields("k", "v"));
+  cb.routes = vec![per_route(move |o| {
+    o.metadata_options = options(&["b"], None)
+  })];
+  t.request_headers(&mut f, &mut cb, true);
+  let m = sent(&cb)[0].metadata_context.clone().unwrap();
+  assert_eq!(m.filter_metadata.keys().collect::<Vec<_>>(), ["b"]);
+  let mut r = request_headers(|_| {});
+  r.dynamic_metadata = Some(metadata_struct("a", "new", "1"));
+  t.respond(&mut f, &mut cb, r);
+  assert_eq!(
+    cb.dynamic_metadata.filter_metadata["a"].fields.len(),
+    2,
+    "still the filter's"
+  );
+
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.dynamic_metadata
+    .filter_metadata
+    .insert("a".into(), fields("k", "v"));
+  cb.routes = vec![per_route(|_| {})];
+  t.request_headers(&mut f, &mut cb, true);
+  let m = sent(&cb)[0].metadata_context.clone().unwrap();
+  assert_eq!(m.filter_metadata.keys().collect::<Vec<_>>(), ["a"]);
+}
+
+#[test]
+fn the_route_merges_once_per_stream() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  cb.routes = vec![disabled()];
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::StopIteration
+  );
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.routes = vec![disabled()];
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue,
+    "merged on the response if not on the request"
+  );
+}
+
+#[test]
+fn merging_keeps_the_most_specific_values() {
+  let less = PerRoute {
+    mode: Some(Mode {
+      request_header: SKIP,
+      ..Mode::default()
+    }),
+    grpc_service: Some(grpc_service("less")),
+    failure_mode_allow: Some(true),
+    initial_metadata: vec![md("a", "1"), md("a", "2"), md("b", "1")],
+    ..PerRoute::default()
+  };
+  let more = PerRoute {
+    initial_metadata: vec![md("a", "3"), md("A", "4")],
+    ..PerRoute::default()
+  };
+  let m = PerRoute::merged(&less, &more);
+  assert_eq!(m.mode, less.mode);
+  assert_eq!(m.grpc_service, less.grpc_service);
+  assert_eq!(m.failure_mode_allow, Some(true));
+  assert_eq!(
+    m.initial_metadata,
+    [md("a", "3"), md("a", "3"), md("b", "1"), md("A", "4")]
+  );
+  let off = PerRoute {
+    disabled: true,
+    ..PerRoute::default()
+  };
+  let m = PerRoute::merged(&less, &off);
+  assert!(m.disabled);
+  assert_eq!(m.mode, None);
+  assert!(!PerRoute::merged(&off, &more).disabled);
+}
+
+#[test]
+fn whitespace_in_details_becomes_underscores() {
+  assert_eq!(
+    replace_all_empty_space("a b\tc\nd\re\x0bf\x0cg"),
+    "a_b_c_d_e_f_g"
+  );
+  assert_eq!(replace_all_empty_space("ü"), "ü");
+}
+
+#[test]
+fn the_override_key_leaves_out_the_request_header_mode() {
+  let a = Mode {
+    request_header: SKIP,
+    response_header: SEND,
+    ..Mode::default()
+  };
+  let b = Mode {
+    response_header: SEND,
+    ..Mode::default()
+  };
+  assert_eq!(a.key(), b.key());
+  assert_ne!(
+    b.key(),
+    Mode {
+      response_header: DEFAULT_MODE,
+      ..b
+    }
+    .key()
+  );
+  assert_eq!(
+    Mode {
+      response_header: 1,
+      request_body: 2,
+      response_body: 3,
+      request_trailer: 1,
+      response_trailer: 2,
+      request_header: 2,
+    }
+    .key(),
+    213_210
+  );
+}
+
+#[test]
+fn proto_headers_stay_in_map_order() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = FakeCallbacks::with_request(&[(":path", "/"), ("b", "1"), ("a", "2"), ("b", "3")]);
+  t.request_headers(&mut f, &mut cb, true);
+  let h: ProtoHeaderMap = match &sent(&cb)[0].request {
+    Some(Request::RequestHeaders(h)) => h.headers.clone().unwrap(),
+    _ => panic!(),
+  };
+  let keys: Vec<_> = h.headers.iter().map(|h| h.key.as_str()).collect();
+  assert_eq!(keys, [":path", "b", "a", "b"]);
+}
+
+// Gaps found by mutating the filter.
+
+#[test]
+fn every_mode_field_is_validated() {
+  let pgv =
+    |s: &str| format!("Proto constraint validation failed (ExternalProcessorValidationError.{s})");
+  for (f, field) in [
+    (
+      Box::new(|m: &mut ProcessingMode| m.response_header_mode = 3)
+        as Box<dyn FnOnce(&mut ProcessingMode)>,
+      "ResponseHeaderMode",
+    ),
+    (
+      Box::new(|m: &mut ProcessingMode| m.request_trailer_mode = 3),
+      "RequestTrailerMode",
+    ),
+  ] {
+    assert_eq!(
+      error(|c| c.processing_mode = mode(f)),
+      pgv(&format!(
+        "ProcessingMode: embedded message failed validation | caused by \
+         ProcessingModeValidationError.{field}: value must be one of the defined enum values"
+      ))
+    );
+  }
+  assert_eq!(
+    error(|c| {
+      c.forward_rules = Some(with(|r: &mut HeaderForwardingRules| {
+        r.disallowed_headers = Some(ListStringMatcher::default())
+      }))
+    }),
+    pgv(
+      "ForwardRules: embedded message failed validation | caused by \
+       HeaderForwardingRulesValidationError.DisallowedHeaders: embedded message failed validation \
+       | caused by ListStringMatcherValidationError.Patterns: value must contain at least 1 \
+       item(s)"
+    )
+  );
+}
+
+#[test]
+fn every_conflicting_setting_is_rejected() {
+  assert_eq!(
+    error(|c| {
+      c.disable_clear_route_cache = true;
+      c.route_cache_action = RouteCacheAction::Retain as i32;
+    }),
+    "disable_clear_route_cache and route_cache_action can not be set to none-default at the same \
+     time."
+  );
+  for f in [
+    Box::new(|m: &mut ProcessingMode| m.response_body_mode = BUFFERED)
+      as Box<dyn FnOnce(&mut ProcessingMode)>,
+    Box::new(|m: &mut ProcessingMode| m.response_trailer_mode = SEND),
+  ] {
+    assert_eq!(
+      error(|c| {
+        c.grpc_service = None;
+        c.http_service = Some(ExtProcHttpService::default());
+        c.processing_mode = mode(f);
+      }),
+      "If the ext_proc filter is configured with http_service instead of gRPC service, then the \
+       processing modes of this filter can not be configured to send body or trailer."
+    );
+  }
+  let ext = Some(with(|e: &mut TypedExtensionConfig| {
+    e.name = "x".to_string()
+  }));
+  assert_eq!(
+    new_route_config(
+      &with(|c: &mut ExtProcPerRoute| {
+        c.r#override = Some(Override::Overrides(with(|o: &mut ExtProcOverrides| {
+          o.processing_request_modifier = ext
+        })))
+      })
+      .encode_to_vec()
+    )
+    .err()
+    .unwrap(),
+    "ext_proc: processing_request_modifier is not supported"
+  );
+}
+
+#[test]
+fn streams_never_time_out() {
+  let timeout = |s: &mut GrpcService| s.timeout = Some(with(|d: &mut ProtoDuration| d.seconds = 5));
+  let mut t = T::new(|c| timeout(c.grpc_service.as_mut().unwrap()));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  assert_eq!(cb.callouts[0].timeout_ms, 0);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.routes = vec![per_route(|o| {
+    let mut s = grpc_service("other");
+    timeout(&mut s);
+    o.grpc_service = Some(s);
+  })];
+  t.request_headers(&mut f, &mut cb, true);
+  assert_eq!(cb.callouts[0].cluster, "other");
+  assert_eq!(cb.callouts[0].timeout_ms, 0);
+}
+
+#[test]
+fn sending_bodies_without_waiting_is_told_and_blocks_overrides() {
+  let mut t = T::new(|c| {
+    c.send_body_without_waiting_for_header_response = true;
+    c.allow_mode_override = true;
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  assert!(
+    sent(&cb)[0]
+      .protocol_config
+      .unwrap()
+      .send_body_without_waiting_for_header_response
+  );
+  t.respond(
+    &mut f,
+    &mut cb,
+    override_mode(|m| m.response_header_mode = SKIP),
+  );
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::StopIteration
+  );
+}
+
+#[test]
+fn initial_metadata_that_cannot_be_sent_fails_each_stream() {
+  let details = "ext_proc_error_gRPC_error_13{:-prefixed_or_host_headers_may_not_be_modified}";
+  let mut t = T::new(|c| {
+    c.grpc_service.as_mut().unwrap().initial_metadata = vec![md(":path", "/x")];
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, true),
+    HeadersStatus::StopIteration
+  );
+  assert!(cb.streams.is_empty());
+  assert_eq!(cb.replies[0].details, details);
+  assert_eq!(
+    t.counts(),
+    counts(&[
+      ("streams_failed", 1),
+      ("server_half_closed", 1),
+      ("immediate_responses_sent", 1),
+    ])
+  );
+
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.routes = vec![per_route(|o| {
+    o.grpc_initial_metadata = vec![md("host", "x")]
+  })];
+  t.request_headers(&mut f, &mut cb, true);
+  assert_eq!(cb.replies[0].details, details);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.routes = vec![per_route(|o| {
+    let mut s = grpc_service("other");
+    s.initial_metadata = vec![md(":authority", "x")];
+    o.grpc_service = Some(s);
+  })];
+  t.request_headers(&mut f, &mut cb, true);
+  assert_eq!(cb.replies[0].details, details);
+
+  let mut t = T::new(|c| {
+    c.failure_mode_allow = true;
+    c.grpc_service.as_mut().unwrap().initial_metadata = vec![md(":path", "/x")];
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+  assert!(cb.replies.is_empty());
+  assert_eq!(t.count("failure_mode_allowed"), 1);
+}
+
+#[test]
+fn an_override_keeps_the_modes_it_leaves_default() {
+  let mut t = T::new(|c| {
+    c.allow_mode_override = true;
+    c.processing_mode = mode(|m| m.response_trailer_mode = SEND);
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    override_mode(|m| m.response_header_mode = SKIP),
+  );
+  assert!(!half_closed(&cb), "the response trailers are still owed");
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, false),
+    HeadersStatus::Continue
+  );
+  cb.response_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_response_trailers(&mut cb)),
+    TrailersStatus::StopIteration
+  );
+  assert!(matches!(
+    sent(&cb)[1].request,
+    Some(Request::ResponseTrailers(_))
+  ));
+}
+
+#[test]
+fn an_override_of_the_request_header_mode_keeps_the_stream_open() {
+  let mut t = T::new(|c| {
+    c.allow_mode_override = true;
+    c.processing_mode = mode(|m| m.request_header_mode = SKIP);
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.response_headers(&mut f, &mut cb, true);
+  let mut r = response_headers(|_| {});
+  r.mode_override = Some(with(|m: &mut ProcessingMode| m.request_header_mode = SEND));
+  t.respond(&mut f, &mut cb, r);
+  assert_eq!(cb.continued_encoding, 1);
+  assert!(!half_closed(&cb));
+}
+
+#[test]
+fn overrides_with_a_body_or_out_of_turn_are_ignored() {
+  let mut t = T::new(|c| c.allow_mode_override = true);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    override_mode(|m| {
+      m.response_header_mode = SKIP;
+      m.request_body_mode = STREAMED;
+    }),
+  );
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::StopIteration,
+    "bodies are not processed yet"
+  );
+
+  let mut t = T::new(|c| {
+    c.allow_mode_override = true;
+    c.processing_mode = mode(|m| m.request_trailer_mode = SEND);
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  t.run(|| f.on_request_trailers(&mut cb));
+  let mut r = trailers_response(DEC, None);
+  r.mode_override = Some(with(|m: &mut ProcessingMode| m.response_header_mode = SKIP));
+  t.respond(&mut f, &mut cb, r);
+  assert_eq!(cb.continued_decoding, 2);
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::StopIteration,
+    "no headers were waited for"
+  );
+}
+
+#[test]
+fn the_more_specific_route_wins_each_field() {
+  let namespaces = |n: &str| {
+    Some(Namespaces {
+      untyped: vec![n.to_string()],
+      typed: Vec::new(),
+    })
+  };
+  let less = PerRoute {
+    mode: Some(Mode {
+      request_header: SKIP,
+      ..Mode::default()
+    }),
+    grpc_service: Some(grpc_service("less")),
+    failure_mode_allow: Some(true),
+    metadata: MetadataSettingsPerRoute {
+      forwarding: namespaces("f"),
+      receiving: namespaces("r"),
+    },
+    ..PerRoute::default()
+  };
+  let more = PerRoute {
+    mode: Some(Mode {
+      response_header: SKIP,
+      ..Mode::default()
+    }),
+    grpc_service: Some(grpc_service("more")),
+    failure_mode_allow: Some(false),
+    ..PerRoute::default()
+  };
+  let m = PerRoute::merged(&less, &more);
+  assert_eq!(m.mode, more.mode);
+  assert_eq!(m.grpc_service, more.grpc_service);
+  assert_eq!(m.failure_mode_allow, Some(false));
+  assert_eq!(m.metadata.forwarding, namespaces("f"));
+  assert_eq!(m.metadata.receiving, namespaces("r"));
+}
+
+#[test]
+fn a_route_s_receiving_namespaces_apply() {
+  let options = |receive: &str| {
+    let receive = receive.to_string();
+    Some(with(move |o: &mut MetadataOptions| {
+      o.receiving_namespaces = Some(with(|n: &mut MetadataNamespaces| n.untyped = vec![receive]));
+    }))
+  };
+  let mut t = T::new(|c| c.metadata_options = options("a"));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.routes = vec![per_route(move |o| o.metadata_options = options("b"))];
+  t.request_headers(&mut f, &mut cb, true);
+  let mut r = request_headers(|_| {});
+  let mut s = metadata_struct("a", "k", "1");
+  s.fields.extend(metadata_struct("b", "k", "1").fields);
+  r.dynamic_metadata = Some(s);
+  t.respond(&mut f, &mut cb, r);
+  assert_eq!(
+    cb.dynamic_metadata
+      .filter_metadata
+      .keys()
+      .collect::<Vec<_>>(),
+    ["b"]
+  );
+}
+
+#[test]
+fn trailers_carry_the_metadata_context() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| {
+      m.request_header_mode = SKIP;
+      m.request_trailer_mode = SEND;
+    });
+    c.metadata_options = Some(with(|o: &mut MetadataOptions| {
+      o.forwarding_namespaces = Some(with(|n: &mut MetadataNamespaces| {
+        n.untyped = vec!["a".into()]
+      }))
+    }));
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.dynamic_metadata
+    .filter_metadata
+    .insert("a".into(), fields("k", "v"));
+  t.request_headers(&mut f, &mut cb, false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  t.run(|| f.on_request_trailers(&mut cb));
+  let m = sent(&cb)[0].metadata_context.clone().unwrap();
+  assert_eq!(m.filter_metadata.keys().collect::<Vec<_>>(), ["a"]);
+}
+
+fn applied(t: &mut T, cb: FakeCallbacks, m: HeaderMutation) -> FakeCallbacks {
+  let mut cb = cb;
+  let mut f = t.filter();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| c.header_mutation = Some(m)),
+  );
+  cb
+}
+
+#[test]
+fn mutations_lower_case_names_before_checking_them() {
+  let mut t = T::new(|_| {});
+  let mut cb = get_request();
+  cb.request_headers
+    .as_mut()
+    .unwrap()
+    .add(b"x-envoy-foo", b"1");
+  let cb = applied(
+    &mut t,
+    cb,
+    mutation(
+      vec![set("X-Envoy-Bar", "1", None), set("Host", "other", None)],
+      &["X-A", "X-Envoy-Foo"],
+    ),
+  );
+  assert_eq!(
+    pairs(cb.request_headers.as_ref()),
+    owned(&[
+      (":method", "GET"),
+      (":path", "/a"),
+      (":authority", "host"),
+      ("x-envoy-foo", "1")
+    ])
+  );
+  assert_eq!(t.count("rejected_header_mutations"), 3);
+}
+
+#[test]
+fn append_is_read_from_its_value() {
+  let mut t = T::new(|_| {});
+  let mut cb = get_request();
+  cb.request_headers.as_mut().unwrap().add(b"accept", b"a");
+  let cb = applied(
+    &mut t,
+    cb,
+    mutation(
+      vec![
+        set("x-a", "2", Some(false)),
+        set(":x", "1", Some(true)),
+        set("accept", "b", Some(true)),
+      ],
+      &[],
+    ),
+  );
+  let h = cb.request_headers.as_ref().unwrap();
+  assert_eq!(h.get_all(b"x-a"), [&b"2"[..]]);
+  assert_eq!(h.get(b":x"), Some(&b"1"[..]), "a new header is set");
+  assert_eq!(h.get_all(b"accept"), [&b"a,b"[..]], "inline");
+  assert_eq!(t.count("rejected_header_mutations"), 0);
+
+  let mut t = T::new(|c| c.processing_mode = mode(|m| m.response_trailer_mode = SEND));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  cb.response_headers = Some(headers(&[
+    (":status", "200"),
+    ("access-control-allow-origin", "a"),
+  ]));
+  t.response_headers(&mut f, &mut cb, false);
+  t.respond(
+    &mut f,
+    &mut cb,
+    response_headers(|c| {
+      c.header_mutation = Some(mutation(
+        vec![set("access-control-allow-origin", "b", Some(true))],
+        &[],
+      ))
+    }),
+  );
+  assert_eq!(
+    cb.response_headers
+      .as_ref()
+      .unwrap()
+      .get_all(b"access-control-allow-origin"),
+    [&b"a,b"[..]]
+  );
+  cb.response_trailers = Some(headers(&[("grpc-message", "a")]));
+  t.run(|| f.on_response_trailers(&mut cb));
+  t.respond(
+    &mut f,
+    &mut cb,
+    trailers_response(
+      ENC,
+      Some(mutation(vec![set("grpc-message", "b", Some(true))], &[])),
+    ),
+  );
+  assert_eq!(
+    cb.response_trailers
+      .as_ref()
+      .unwrap()
+      .get_all(b"grpc-message"),
+    [&b"a,b"[..]]
+  );
+}
+
+#[test]
+fn mutation_limits_count_names_and_allow_exactly_100() {
+  let mut t = T::new(|_| {});
+  let cb = applied(&mut t, get_request(), mutation(vec![], &["x"; 100]));
+  assert!(cb.replies.is_empty());
+  let cb = applied(
+    &mut t,
+    get_request(),
+    mutation(vec![set(&"k".repeat(60 * 1024), "", None)], &[]),
+  );
+  assert_eq!(
+    cb.replies[0].details,
+    "header_mutation_result_exceeds_limit"
+  );
+}
+
+#[test]
+fn a_failed_remove_counts_as_rejected() {
+  let mut t = T::new(|c| {
+    c.mutation_rules = Some(with(|r: &mut HeaderMutationRules| {
+      r.disallow_is_error = Some(with(|b: &mut BoolValue| b.value = true))
+    }));
+  });
+  let (cb, _) = failed_mutation(&mut t, mutation(vec![], &[":path"]));
+  assert_eq!(
+    cb.replies[0].details,
+    "header_mutation_remove_headers_failed"
+  );
+  assert_eq!(t.count("rejected_header_mutations"), 1);
+}
+
+#[test]
+fn immediate_response_edges() {
+  for (s, expected) in [(status(199), 200), (status(-1), 200), (status(200), 200)] {
+    let mut t = T::new(|_| {});
+    let mut f = t.filter();
+    let mut cb = get_request();
+    t.request_headers(&mut f, &mut cb, true);
+    t.respond(&mut f, &mut cb, immediate(|i| i.status = s));
+    assert_eq!(cb.replies[0].status, expected);
+  }
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    immediate(|i| {
+      i.headers = Some(mutation(
+        vec![set("X-B", "1", None), set("content-length", "5", None)],
+        &["X-R"],
+      ))
+    }),
+  );
+  assert_eq!(
+    cb.replies[0].headers,
+    [
+      (b"x-b".to_vec(), b"1".to_vec()),
+      (b"content-length".to_vec(), b"5".to_vec())
+    ]
+  );
+  assert_eq!(
+    cb.replies[0].remove_headers,
+    [b"x-r".to_vec(), b"x-b".to_vec(), b"content-length".to_vec()]
+  );
+}
+
+#[test]
+fn retaining_the_route_cache_counts_only_asked_clears() {
+  let mut t = T::new(|c| c.route_cache_action = RouteCacheAction::Retain as i32);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| c.header_mutation = Some(HeaderMutation::default())),
+  );
+  assert_eq!(t.count("clear_route_cache_disabled"), 0);
+}
+
+#[test]
+fn a_headers_response_to_trailers_is_spurious() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| {
+      m.request_header_mode = SKIP;
+      m.request_trailer_mode = SEND;
+    })
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  t.run(|| f.on_request_trailers(&mut cb));
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(cb.replies[0].details, "spurious_message");
+}
+
+#[test]
+fn trailers_after_a_replace_are_not_sent() {
+  let mut t = T::new(|c| c.processing_mode = mode(|m| m.request_trailer_mode = SEND));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| c.status = ResponseStatus::ContinueAndReplace as i32),
+  );
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::Continue
+  );
+  assert_eq!(sent(&cb).len(), 1);
+}
+
+#[test]
+fn every_kind_of_response_may_carry_metadata() {
+  let receiving = |c: &mut ExternalProcessor| {
+    c.processing_mode = mode(|m| m.request_trailer_mode = SEND);
+    c.metadata_options = Some(with(|o: &mut MetadataOptions| {
+      o.receiving_namespaces = Some(with(|n: &mut MetadataNamespaces| {
+        n.untyped = vec!["a".into()]
+      }))
+    }));
+  };
+  let with_metadata = |mut r: ProcessingResponse| {
+    r.dynamic_metadata = Some(metadata_struct("a", "k", "v"));
+    r
+  };
+  for (r, trailers) in [
+    (with_metadata(trailers_response(DEC, None)), true),
+    (
+      with_metadata(response(Response::RequestBody(BodyResponse::default()))),
+      false,
+    ),
+    (
+      with_metadata(response(Response::StreamedImmediateResponse(
+        StreamedImmediateResponse::default(),
+      ))),
+      false,
+    ),
+    (with_metadata(immediate(|_| {})), false),
+  ] {
+    let mut t = T::new(receiving);
+    let mut f = t.filter();
+    let mut cb = get_request();
+    t.request_headers(&mut f, &mut cb, false);
+    if trailers {
+      t.respond(&mut f, &mut cb, request_headers(|_| {}));
+      cb.request_trailers = Some(headers(&[("x-t", "1")]));
+      t.run(|| f.on_request_trailers(&mut cb));
+    }
+    t.respond(&mut f, &mut cb, r);
+    assert!(
+      cb.dynamic_metadata.filter_metadata.contains_key("a"),
+      "{trailers}"
+    );
+  }
+}
+
+#[test]
+fn trailers_alone_keep_the_stream_open() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| {
+      m.response_header_mode = SKIP;
+      m.response_trailer_mode = SEND;
+    })
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert!(!half_closed(&cb));
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, false),
+    HeadersStatus::Continue
+  );
+  assert!(!half_closed(&cb));
+  cb.response_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_response_trailers(&mut cb)),
+    TrailersStatus::StopIteration
+  );
+  assert_eq!(sent(&cb).len(), 2);
+}
+
+#[test]
+fn a_body_that_ended_lets_the_stream_close_after_the_headers_response() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| {
+      m.response_header_mode = SKIP;
+      m.request_trailer_mode = SEND;
+    })
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.run(|| f.on_request_body(&mut cb, true));
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert!(half_closed(&cb));
+}
+
+#[test]
+fn the_request_s_pending_trailers_keep_the_stream_open() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| {
+      m.response_header_mode = SKIP;
+      m.request_trailer_mode = SEND;
+    })
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue
+  );
+  assert!(!half_closed(&cb));
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  t.run(|| f.on_request_trailers(&mut cb));
+  assert_eq!(sent(&cb).len(), 2);
+}
+
+#[test]
+fn trailers_that_cannot_open_the_stream_stop() {
+  let mut t = T::new(|c| {
+    c.processing_mode = mode(|m| {
+      m.request_header_mode = SKIP;
+      m.response_header_mode = SKIP;
+      m.request_trailer_mode = SEND;
+    })
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.callout_error = Some(HttpCalloutError::ClusterNotFound);
+  t.request_headers(&mut f, &mut cb, false);
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::StopIteration
+  );
+  assert_eq!(cb.replies.len(), 1);
+}
+
+#[test]
+fn a_continued_direction_is_not_continued_again() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.response_headers(&mut f, &mut cb, true);
+  t.run(|| f.on_http_stream_trailers(&mut cb, 1, &headers(&[("grpc-status", "0")])));
+  assert_eq!(cb.continued_decoding, 1);
+  assert_eq!(cb.continued_encoding, 1);
+}
+
+#[test]
+fn timer_edges() {
+  let mut t = T::new(|c| c.max_message_timeout = Some(with(|d: &mut ProtoDuration| d.seconds = 5)));
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  let mut r = ProcessingResponse::default();
+  r.override_message_timeout = Some(with(|d: &mut ProtoDuration| {
+    d.seconds = 1;
+    d.nanos = -1;
+  }));
+  t.respond(&mut f, &mut cb, r);
+  assert_eq!(t.count("override_message_timeout_ignored"), 1);
+
+  // An error reply stops the timer.
+  t.respond(&mut f, &mut cb, response_headers(|_| {}));
+  assert_eq!(t.canceled(), [1]);
+
+  // A timeout stops the other direction's timer.
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.response_headers(&mut f, &mut cb, true);
+  assert_eq!(t.scheduled().len(), 2);
+  t.run(|| f.on_scheduled(&mut cb, 2));
+  assert_eq!(cb.replies[0].status, 504);
+  assert_eq!(t.canceled(), [2]);
+
+  // The stream's end stops the response's timer.
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  t.response_headers(&mut f, &mut cb, true);
+  t.run(|| f.on_stream_complete(&mut cb));
+  assert_eq!(t.canceled(), [1, 2]);
+}
+
+#[test]
+fn an_error_reply_ends_processing() {
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.respond(&mut f, &mut cb, response_headers(|_| {}));
+  assert_eq!(cb.replies.len(), 1);
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, true),
+    HeadersStatus::Continue,
+    "the reply's own headers pass"
+  );
+  assert_eq!(cb.streams.len(), 1);
+}
+
+#[test]
+fn grpc_error_details_edges() {
+  for (trailers, details) in [
+    (vec![("grpc-status", "x")], "ext_proc_error_gRPC_error_-1{}"),
+    (
+      vec![("grpc-status", "13"), ("grpc-message", "boom")],
+      "ext_proc_error_gRPC_error_13{boom}",
+    ),
+  ] {
+    let mut t = T::new(|c| c.status_on_error = status(503));
+    let mut f = t.filter();
+    let mut cb = get_request();
+    t.request_headers(&mut f, &mut cb, true);
+    t.run(|| f.on_http_stream_trailers(&mut cb, 1, &headers(&trailers)));
+    assert_eq!(cb.replies[0].status, 503);
+    assert_eq!(cb.replies[0].details, details);
+  }
+  let mut t = T::new(|_| {});
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, true);
+  t.run(|| f.on_http_stream_data(&mut cb, 1, &grpc::frame(b"\xff\xff"), true));
+  assert_eq!(cb.replies[0].details, "ext_proc_error_gRPC_error_13{}");
+  assert!(cb.reset_streams.is_empty(), "the stream ended");
+}

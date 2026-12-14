@@ -76,8 +76,9 @@ called with the callbacks a filter uses on its stream. `hcm/src/filters` maps th
 filter's `typed_config` to its implementation. The router is HCM v2 itself. Of Envoy's own
 filters, the buffer filter (`envoy.filters.http.buffer`), the CORS filter
 (`envoy.filters.http.cors`), the external authorization filter with an HTTP or Envoy gRPC
-authorization service (`envoy.filters.http.ext_authz`), the fault injection filter (`envoy.filters.http.fault`), the header
-mutation filter (`envoy.filters.http.header_mutation`), the header to metadata filter
+authorization service (`envoy.filters.http.ext_authz`), the external processing filter with an
+Envoy gRPC processor, for headers and trailers (`envoy.filters.http.ext_proc`), the fault injection
+filter (`envoy.filters.http.fault`), the header mutation filter (`envoy.filters.http.header_mutation`), the header to metadata filter
 (`envoy.filters.http.header_to_metadata`), the local rate limit filter
 (`envoy.filters.http.local_ratelimit`), the rate limit filter with an Envoy gRPC rate limit service
 (`envoy.filters.http.ratelimit`) and the RBAC filter (`envoy.filters.http.rbac`) are ported.

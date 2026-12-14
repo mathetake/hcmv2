@@ -230,6 +230,11 @@ pub trait FilterCallbacks {
   }
   /// Resets one of this filter's HTTP streams, whose `on_http_stream_reset` follows.
   fn reset_http_stream(&mut self, _stream_id: u64) {}
+  /// The response code details of one of this filter's HTTP streams, as its async stream's stream
+  /// info has them: `via_upstream` once the upstream's response started, else the router's.
+  fn http_stream_details(&self, _stream_id: u64) -> Option<String> {
+    None
+  }
   /// The stream's filter state.
   fn filter_state(&self) -> Option<&FilterState> {
     None

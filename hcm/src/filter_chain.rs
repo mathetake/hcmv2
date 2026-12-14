@@ -1009,6 +1009,13 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     self.state.reset_http_stream(self.index, stream_id);
   }
 
+  fn http_stream_details(&self, stream_id: u64) -> Option<String> {
+    self
+      .state
+      .http_stream_details(self.index, stream_id)
+      .map(str::to_string)
+  }
+
   fn filter_state(&self) -> Option<&FilterState> {
     Some(&self.state.info.filter_state)
   }

@@ -89,6 +89,13 @@ impl GrpcClient {
     path: &str,
     message: &[u8],
   ) -> HttpCallout {
+    let mut callout = self.stream_request(cb, path);
+    callout.body = frame(message);
+    callout
+  }
+
+  /// The request head of a stream of `path`, whose messages follow as [`frame`]s.
+  pub(crate) fn stream_request(&self, cb: &dyn FilterCallbacks, path: &str) -> HttpCallout {
     let mut headers = HeaderMap::new();
     headers.add(b":method", b"POST");
     headers.add(b":path", path.as_bytes());
@@ -111,14 +118,10 @@ impl GrpcClient {
         .apply_to_local_reply(&mut headers, &request, &info);
     }
     base64_escape_bin_headers(&mut headers);
-    let mut body = Vec::with_capacity(5 + message.len());
-    body.push(0);
-    body.extend_from_slice(&(message.len() as u32).to_be_bytes());
-    body.extend_from_slice(message);
     HttpCallout {
       cluster: self.cluster.clone(),
       headers: headers.entries().to_vec(),
-      body,
+      body: Vec::new(),
       timeout_ms: self.timeout_ms,
       skip_xff: self.skip_envoy_headers,
       skip_internal: self.skip_envoy_headers,
@@ -129,9 +132,134 @@ impl GrpcClient {
   pub(crate) fn call(&self, stream_id: u64) -> Call {
     Call {
       stream_id,
+      reader: self.reader(),
+      message: None,
+    }
+  }
+
+  /// A reader of the response of a stream of this client.
+  pub(crate) fn reader(&self) -> Reader {
+    Reader {
       max_receive_message_length: self.max_receive_message_length,
       pending: Vec::new(),
-      message: None,
+    }
+  }
+}
+
+/// `message` with the gRPC frame header, uncompressed.
+pub(crate) fn frame(message: &[u8]) -> Vec<u8> {
+  let mut body = Vec::with_capacity(5 + message.len());
+  body.push(0);
+  body.extend_from_slice(&(message.len() as u32).to_be_bytes());
+  body.extend_from_slice(message);
+  body
+}
+
+/// `Grpc::Common::getGrpcStatus`, for a stream that closes: none or empty is `Unknown`, and a
+/// status that does not parse or is past the known ones is `InvalidCode`.
+fn grpc_status(trailers: &HeaderMap) -> u32 {
+  match trailers.get(b"grpc-status").filter(|v| !v.is_empty()) {
+    None => UNKNOWN,
+    Some(v) => std::str::from_utf8(v)
+      .ok()
+      .and_then(|v| v.parse::<u64>().ok())
+      .filter(|s| *s <= MAXIMUM_KNOWN)
+      .map_or(INVALID_CODE, |s| s as u32),
+  }
+}
+
+/// How a stream closed: its gRPC status and message, and whether its HTTP stream is to be reset,
+/// as `streamError` does while the response is not over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Closed {
+  pub(crate) status: u32,
+  pub(crate) message: String,
+  pub(crate) reset: bool,
+}
+
+impl Closed {
+  fn error(status: u32, over: bool) -> Self {
+    Self {
+      status,
+      message: String::new(),
+      reset: !over,
+    }
+  }
+}
+
+/// Reads a stream's response as `Grpc::AsyncStreamImpl` does: its messages as they come, then how
+/// it closed.
+#[derive(Debug)]
+pub(crate) struct Reader {
+  max_receive_message_length: u32,
+  /// Response bytes that do not make a whole frame yet.
+  pending: Vec<u8>,
+}
+
+impl Reader {
+  /// `AsyncStreamImpl::onHeaders`: a status other than 200 fails the stream, unless the response
+  /// is trailers-only with a `grpc-status`, which closes it as trailers do.
+  pub(crate) fn on_headers(&mut self, headers: &HeaderMap, end_stream: bool) -> Option<Closed> {
+    let status = headers
+      .get(b":status")
+      .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u32>().ok())
+      .unwrap_or(0);
+    if status != 200 && !(end_stream && headers.contains(b"grpc-status")) {
+      return Some(Closed::error(http_to_grpc_status(status), end_stream));
+    }
+    end_stream.then(|| Self::on_trailers(headers))
+  }
+
+  /// `AsyncStreamImpl::onData`: the messages of the frames `Grpc::Decoder` decodes from `data`,
+  /// and how the stream closed if it did. A frame that does not decode fails the stream before
+  /// any message of `data`; a compressed message fails it after the messages before it.
+  pub(crate) fn on_data(
+    &mut self,
+    data: &[u8],
+    end_stream: bool,
+  ) -> (Vec<Vec<u8>>, Option<Closed>) {
+    self.pending.extend_from_slice(data);
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while let Some(&flags) = self.pending.get(at) {
+      if flags & !1 != 0 {
+        return (Vec::new(), Some(Closed::error(INTERNAL, end_stream)));
+      }
+      let Some(len) = self.pending.get(at + 1 .. at + 5) else {
+        break;
+      };
+      let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]);
+      if self.max_receive_message_length != 0 && len > self.max_receive_message_length {
+        return (
+          Vec::new(),
+          Some(Closed::error(RESOURCE_EXHAUSTED, end_stream)),
+        );
+      }
+      let end = at + 5 + len as usize;
+      let Some(message) = self.pending.get(at + 5 .. end) else {
+        break;
+      };
+      frames.push((flags, message.to_vec()));
+      at = end;
+    }
+    self.pending.drain(.. at);
+    let mut messages = Vec::new();
+    for (flags, message) in frames {
+      if !message.is_empty() && flags != 0 {
+        return (messages, Some(Closed::error(INTERNAL, end_stream)));
+      }
+      messages.push(message);
+    }
+    (messages, end_stream.then(|| Closed::error(UNKNOWN, true)))
+  }
+
+  /// `AsyncStreamImpl::onTrailers`.
+  pub(crate) fn on_trailers(trailers: &HeaderMap) -> Closed {
+    Closed {
+      status: grpc_status(trailers),
+      message: String::from_utf8_lossy(trailers.get(b"grpc-message").unwrap_or_default())
+        .into_owned(),
+      reset: false,
     }
   }
 }
@@ -161,9 +289,7 @@ pub(crate) type Outcome = Result<Vec<u8>, u32>;
 #[derive(Debug)]
 pub(crate) struct Call {
   pub(crate) stream_id: u64,
-  max_receive_message_length: u32,
-  /// Response bytes that do not make a whole frame yet.
-  pending: Vec<u8>,
+  reader: Reader,
   message: Option<Vec<u8>>,
 }
 
@@ -175,77 +301,44 @@ impl Call {
     headers: &HeaderMap,
     end_stream: bool,
   ) -> Option<Outcome> {
-    let status = headers
-      .get(b":status")
-      .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u32>().ok())
-      .unwrap_or(0);
-    if status != 200 && !(end_stream && headers.contains(b"grpc-status")) {
-      return Some(self.fail(cb, http_to_grpc_status(status), end_stream));
-    }
-    end_stream.then(|| self.close(headers))
+    let closed = self.reader.on_headers(headers, end_stream)?;
+    Some(self.outcome(cb, closed))
   }
 
-  /// `AsyncStreamImpl::onData`: the frames `Grpc::Decoder` decodes from `data`.
+  /// `AsyncStreamImpl::onData`.
   pub(crate) fn on_data(
     &mut self,
     cb: &mut dyn FilterCallbacks,
     data: &[u8],
     end_stream: bool,
   ) -> Option<Outcome> {
-    self.pending.extend_from_slice(data);
-    let mut messages = Vec::new();
-    let mut at = 0;
-    while let Some(&flags) = self.pending.get(at) {
-      if flags & !1 != 0 {
-        return Some(self.fail(cb, INTERNAL, end_stream));
-      }
-      let Some(len) = self.pending.get(at + 1 .. at + 5) else {
-        break;
-      };
-      let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]);
-      if self.max_receive_message_length != 0 && len > self.max_receive_message_length {
-        return Some(self.fail(cb, RESOURCE_EXHAUSTED, end_stream));
-      }
-      let end = at + 5 + len as usize;
-      let Some(message) = self.pending.get(at + 5 .. end) else {
-        break;
-      };
-      messages.push((flags, message.to_vec()));
-      at = end;
+    let (messages, closed) = self.reader.on_data(data, end_stream);
+    if let Some(m) = messages.into_iter().last() {
+      self.message = Some(m);
     }
-    self.pending.drain(.. at);
-    for (flags, message) in messages {
-      if !message.is_empty() && flags != 0 {
-        return Some(self.fail(cb, INTERNAL, end_stream));
-      }
-      self.message = Some(message);
-    }
-    end_stream.then_some(Err(UNKNOWN))
+    Some(self.outcome(cb, closed?))
   }
 
   /// `AsyncStreamImpl::onTrailers`, then `AsyncRequestImpl::onRemoteClose`.
   pub(crate) fn close(&mut self, trailers: &HeaderMap) -> Outcome {
-    let status = match trailers.get(b"grpc-status").filter(|v| !v.is_empty()) {
-      None => u64::from(UNKNOWN),
-      Some(v) => std::str::from_utf8(v)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|s| *s <= MAXIMUM_KNOWN)
-        .unwrap_or(u64::from(INVALID_CODE)),
-    };
+    let closed = Reader::on_trailers(trailers);
+    self.finish(closed.status)
+  }
+
+  fn finish(&mut self, status: u32) -> Outcome {
     match (status, self.message.take()) {
       (0, Some(message)) => Ok(message),
       (0, None) => Err(INTERNAL),
-      (s, _) => Err(s as u32),
+      (s, _) => Err(s),
     }
   }
 
-  /// `streamError`: the call fails with `status` and its stream is reset, unless it is over.
-  fn fail(&mut self, cb: &mut dyn FilterCallbacks, status: u32, over: bool) -> Outcome {
-    if !over {
+  /// `streamError` resets the stream unless it is over.
+  fn outcome(&mut self, cb: &mut dyn FilterCallbacks, closed: Closed) -> Outcome {
+    if closed.reset {
       cb.reset_http_stream(self.stream_id);
     }
-    Err(status)
+    self.finish(closed.status)
   }
 }
 

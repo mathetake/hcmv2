@@ -7,15 +7,17 @@
 //! `/reset-after-headers` resets it after the response headers and `/close` closes the connection
 //! after them; `/trailers` sends `ok` and trailers, `/echo` the request body, `/103` early hints
 //! first, `/big` 200000 bytes, `/stream-id` the ID of its stream and `/204` a 204; anything else
-//! gets 200 with `x-backend: 1` and body `ok`. [`authz::CHECK`] goes to [`authz::check`] and
-//! [`rls::SHOULD_RATE_LIMIT`] to [`rls::should_rate_limit`].
+//! gets 200 with `x-backend: 1` and body `ok`. [`authz::CHECK`] goes to [`authz::check`],
+//! [`rls::SHOULD_RATE_LIMIT`] to [`rls::should_rate_limit`] and [`extproc::PROCESS`] streams to an
+//! [`extproc::Session`], which answers each message as it comes.
 
 use crate::authz::{self, Answer};
+use crate::extproc::{self, Action};
 use crate::h2client::{cx, MemIo};
 use crate::rls;
 use bytes::Bytes;
-use h2::server::SendResponse;
-use h2::{Reason, RecvStream};
+use h2::server::{Connection, SendResponse};
+use h2::{Reason, RecvStream, SendStream};
 use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -31,6 +33,9 @@ struct Request {
   retry: bool,
   body: Vec<u8>,
   stream: u32,
+  session: Option<extproc::Session>,
+  send: Option<SendStream<Bytes>>,
+  closed: bool,
 }
 
 /// Writes what the server has for the client; false once the socket is broken.
@@ -60,6 +65,74 @@ fn response(status: u16, headers: &[(&str, &str)]) -> http::Response<()> {
     r = r.header(*k, *v);
   }
   r.body(()).unwrap()
+}
+
+fn framed(message: &[u8]) -> Bytes {
+  let mut framed = vec![0];
+  framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+  framed.extend_from_slice(message);
+  Bytes::from(framed)
+}
+
+/// Answers on an [`extproc::Session`]'s stream.
+fn act(
+  r: &mut Request,
+  action: Action,
+  server: &mut Connection<MemIo, Bytes>,
+  io: &MemIo,
+  conn: &mut TcpStream,
+) {
+  if r.closed {
+    return;
+  }
+  let grpc = ("content-type", "application/grpc");
+  match action {
+    Action::Message(m) => {
+      if let Some(mut respond) = r.respond.take() {
+        r.send = respond.send_response(response(200, &[grpc]), false).ok();
+      }
+      if let Some(send) = r.send.as_mut() {
+        let _ = send.send_data(framed(&m), false);
+      }
+    },
+    Action::Close(status, message) => {
+      let status = status.to_string();
+      let mut headers = vec![("grpc-status", status.as_str())];
+      if !message.is_empty() {
+        headers.push(("grpc-message", message));
+      }
+      if let Some(mut respond) = r.respond.take() {
+        headers.insert(0, grpc);
+        let _ = respond.send_response(response(200, &headers), true);
+      } else if let Some(send) = r.send.as_mut() {
+        let mut t = http::HeaderMap::new();
+        for (k, v) in headers {
+          t.insert(k, http::HeaderValue::from_str(v).unwrap());
+        }
+        let _ = send.send_trailers(t);
+      }
+      r.closed = true;
+    },
+    Action::Http(status) => {
+      if let Some(mut respond) = r.respond.take() {
+        let _ = respond.send_response(response(status, &[]), true);
+      }
+      r.closed = true;
+    },
+    Action::Reset => {
+      if let Some(mut respond) = r.respond.take() {
+        respond.send_reset(Reason::INTERNAL_ERROR);
+      } else if let Some(send) = r.send.as_mut() {
+        send.send_reset(Reason::INTERNAL_ERROR);
+      }
+      r.closed = true;
+    },
+    Action::Wait(d) => {
+      let _ = server.poll_closed(&mut cx());
+      let _ = flush(io, conn);
+      std::thread::sleep(d);
+    },
+  }
 }
 
 pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
@@ -119,6 +192,10 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             continue;
           }
           let stream = u32::from(respond.stream_id());
+          let session = (path == extproc::PROCESS).then(|| {
+            log.lock().unwrap().push(std::mem::take(&mut raw));
+            extproc::Session::default()
+          });
           requests.push(Request {
             recv: (!recv.is_end_stream()).then_some(recv),
             respond: Some(respond),
@@ -127,6 +204,9 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             retry,
             body: Vec::new(),
             stream,
+            session,
+            send: None,
+            closed: false,
           });
         },
         Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
@@ -141,11 +221,26 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         match recv.poll_data(&mut cx()) {
           Poll::Ready(Some(Ok(d))) => {
             let _ = recv.flow_control().release_capacity(d.len());
-            r.body.extend_from_slice(&d);
+            let Some(session) = r.session.as_mut() else {
+              r.body.extend_from_slice(&d);
+              continue;
+            };
+            for (description, actions) in session.feed(&d) {
+              log.lock().unwrap().push(description.into_bytes());
+              for action in actions {
+                act(r, action, &mut server, &io, &mut conn);
+              }
+            }
           },
           Poll::Ready(Some(Err(_))) => {
             r.recv = None;
             r.respond = None;
+            r.send = None;
+          },
+          Poll::Ready(None) if r.session.is_some() => {
+            r.recv = None;
+            act(r, Action::Close(0, ""), &mut server, &io, &mut conn);
+            sending.extend(r.send.take());
           },
           Poll::Ready(None) => match recv.poll_trailers(&mut cx()) {
             Poll::Ready(Ok(t)) => {
@@ -168,7 +263,10 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       }
     }
     let mut close = false;
-    for r in requests.iter_mut().filter(|r| r.recv.is_none()) {
+    for r in requests
+      .iter_mut()
+      .filter(|r| r.recv.is_none() && r.session.is_none())
+    {
       let Some(mut respond) = r.respond.take() else {
         continue;
       };
@@ -186,10 +284,7 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         match answer {
           Answer::Message(m) => {
             if let Ok(mut send) = respond.send_response(response(200, &[grpc]), false) {
-              let mut framed = vec![0];
-              framed.extend_from_slice(&(m.len() as u32).to_be_bytes());
-              framed.extend_from_slice(&m);
-              let _ = send.send_data(Bytes::from(framed), false);
+              let _ = send.send_data(framed(&m), false);
               let mut t = http::HeaderMap::new();
               t.insert("grpc-status", http::HeaderValue::from_static("0"));
               let _ = send.send_trailers(t);
@@ -255,6 +350,9 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       }
     }
     requests.retain(|r| r.respond.is_some() || r.recv.is_some());
+    for r in requests.iter_mut().filter(|r| r.closed) {
+      sending.extend(r.send.take());
+    }
     let _ = server.poll_accept(&mut cx());
     if !flush(&io, &mut conn) || close {
       let _ = conn.shutdown(std::net::Shutdown::Both);

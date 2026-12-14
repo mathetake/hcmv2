@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod authz;
+mod extproc;
 mod h2client;
 mod h2server;
 mod rls;
@@ -2105,6 +2106,75 @@ const ROUTE_CONFIG: &str = r#"route_config:
         h2m:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+  - name: ep
+    domains: ["ep.example.com"]
+    routes:
+    - match: {prefix: "/ep/cleared"}
+      route: {cluster: backend}
+      response_headers_to_add: [{header: {key: x-route, value: cleared}}]
+      typed_per_filter_config:
+        ep:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ep/open/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ep_open:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ep/trailers/"}
+      route:
+        cluster: h2
+        regex_rewrite: {pattern: {regex: "^.*$"}, substitution: "/trailers"}
+      typed_per_filter_config:
+        ep_trailers:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ep/t/"}
+      route:
+        cluster: h2
+        regex_rewrite: {pattern: {regex: "^.*$"}, substitution: "/trailers"}
+      typed_per_filter_config:
+        ep:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ep/route/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ep:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+          overrides:
+            processing_mode: {response_header_mode: SKIP}
+            grpc_service: {envoy_grpc: {cluster_name: h2, authority: route.example}}
+            grpc_initial_metadata: [{key: x-route-md, value: r}]
+    - match: {prefix: "/ep/badmd/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ep:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+          overrides:
+            grpc_initial_metadata: [{key: host, value: x}]
+    - match: {prefix: "/ep/off/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ep:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+          disabled: true
+    - match: {prefix: "/ep/forward/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        h2m:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+        ep:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ep/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ep:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
   - name: mutations
     domains: ["mutations.example.com"]
     typed_per_filter_config:
@@ -2881,7 +2951,7 @@ const ACCESS_LOG_FORMAT: &str = concat!(
    ea=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:x-authz-meta)% \
    rl=%DYNAMIC_METADATA(envoy.filters.http.ratelimit)% %FILTER_STATE(ea_shadow.shadow:PLAIN)% \
    h2m=%DYNAMIC_METADATA(envoy.filters.http.header_to_metadata)% %DYNAMIC_METADATA(h2m)% \
-   fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.fs):4% \
+   ep=%DYNAMIC_METADATA(ep)% fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.fs):4% \
    %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% %FILTER_STATE(recorder.obj)% \
    cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% \
    %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% \
@@ -3261,6 +3331,38 @@ http_filters:
     response_rules:
     - header: x-backend
       on_header_present: {{key: backend, metadata_namespace: h2m, type: NUMBER}}
+- name: ep
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+    grpc_service:
+      envoy_grpc: {{cluster_name: h2, authority: ep.example}}
+      initial_metadata: [{{key: x-md, value: filter}}]
+    message_timeout: 0.3s
+    max_message_timeout: 1s
+    stat_prefix: ep
+    allow_mode_override: true
+    metadata_options:
+      forwarding_namespaces: {{untyped: [h2m, envoy.filters.http.header_to_metadata]}}
+      receiving_namespaces: {{untyped: [ep]}}
+- name: ep_open
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+    grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}
+    failure_mode_allow: true
+    message_timeout: 0.3s
+    processing_mode: {{response_header_mode: SKIP}}
+- name: ep_trailers
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+    grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}
+    status_on_error: {{code: 503}}
+    processing_mode: {{request_trailer_mode: SEND, response_trailer_mode: SEND}}
+    mutation_rules: {{allow_all_routing: true, allow_envoy: true}}
+    forward_rules: {{disallowed_headers: {{patterns: [{{exact: x-drop}}]}}}}
+    disable_clear_route_cache: true
 - name: fault
   disabled: true
   typed_config:

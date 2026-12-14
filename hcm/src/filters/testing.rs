@@ -21,6 +21,28 @@ use crate::request_headers::Certificates;
 use crate::router::RouteRateLimits;
 use envoy_types::pb::envoy::config::core::v3::Metadata;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Timers that only record what is scheduled, as (delay, event ID), and canceled, by handle; the
+/// handle of a timer is its position in `scheduled`, from 1.
+#[derive(Default)]
+pub struct FakeTimers {
+  pub scheduled: Mutex<Vec<(Duration, u64)>>,
+  pub canceled: Mutex<Vec<u64>>,
+}
+
+impl crate::timers::Timers for FakeTimers {
+  fn schedule(&self, after: Duration, _: Arc<dyn crate::timers::Wake>, event_id: u64) -> u64 {
+    let mut s = self.scheduled.lock().unwrap();
+    s.push((after, event_id));
+    s.len() as u64
+  }
+
+  fn cancel(&self, handle: u64) {
+    self.canceled.lock().unwrap().push(handle);
+  }
+}
 
 #[derive(Default)]
 pub struct FakeCallbacks {
@@ -69,6 +91,12 @@ pub struct FakeCallbacks {
   /// The IDs of the callouts that started HTTP streams, and whether their requests ended.
   pub streams: Vec<(u64, bool)>,
   pub reset_streams: Vec<u64>,
+  /// What was sent on HTTP streams, as (ID, data, end of stream).
+  pub stream_data: Vec<(u64, Vec<u8>, bool)>,
+  /// The response code details of HTTP streams, by ID.
+  pub stream_details: Vec<(u64, String)>,
+  pub continued_decoding: usize,
+  pub continued_encoding: usize,
 }
 
 impl FakeCallbacks {
@@ -127,10 +155,12 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn continue_decoding(&mut self) {
     self.continued += 1;
+    self.continued_decoding += 1;
   }
 
   fn continue_encoding(&mut self) {
     self.continued += 1;
+    self.continued_encoding += 1;
   }
 
   fn set_buffer_limit(&mut self, limit: u64) {
@@ -235,6 +265,21 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn reset_http_stream(&mut self, stream_id: u64) {
     self.reset_streams.push(stream_id);
+  }
+
+  fn http_stream_send_data(&mut self, stream_id: u64, data: &[u8], end_stream: bool) -> bool {
+    self
+      .stream_data
+      .push((stream_id, data.to_vec(), end_stream));
+    true
+  }
+
+  fn http_stream_details(&self, stream_id: u64) -> Option<String> {
+    self
+      .stream_details
+      .iter()
+      .find(|(id, _)| *id == stream_id)
+      .map(|(_, d)| d.clone())
   }
 
   fn new_scheduler(&mut self) -> Option<FilterScheduler> {

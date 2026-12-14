@@ -1,0 +1,1882 @@
+//! Envoy's external processing filter (`envoy.filters.http.ext_proc`) with a gRPC processing
+//! service: the stream's headers and trailers go to the service on one gRPC stream, and its
+//! answers change them, or reply in the stream's place.
+
+use super::ext_authz::{
+  key_matcher,
+  name_is_valid,
+  value_is_valid,
+  Check,
+  KeyMatcher,
+  MutationRules,
+  Operation,
+};
+use super::grpc::{self, Closed, GrpcClient, Reader};
+use super::FactoryContext;
+use crate::filter::{
+  DataStatus,
+  FilterCallbacks,
+  FilterScheduler,
+  HeaderKind,
+  HeadersStatus,
+  HttpCalloutError,
+  HttpFilter,
+  HttpFilterFactory,
+  LocalReply,
+  TrailersStatus,
+};
+use crate::headers::HeaderMap;
+use crate::metadata;
+use crate::metrics::Counter;
+use crate::router::{millis, RouteConfig};
+use crate::timers::{TimerService, Timers};
+use config::ext_proc_per_route::Override;
+use config::external_processor::RouteCacheAction;
+use config::metadata_options::MetadataNamespaces;
+use config::processing_mode::{BodySendMode, HeaderSendMode};
+use config::{ExtProcPerRoute, ExternalProcessor, MetadataOptions, ProcessingMode};
+use envoy_types::pb::envoy::config::core::v3::{GrpcService, HeaderValue, Metadata};
+use envoy_types::pb::envoy::extensions::filters::http::ext_proc::v3 as config;
+use envoy_types::pb::envoy::r#type::v3::{HttpStatus, StatusCode};
+use envoy_types::pb::envoy::service::ext_proc::v3::common_response::ResponseStatus;
+use envoy_types::pb::envoy::service::ext_proc::v3::processing_request::Request;
+use envoy_types::pb::envoy::service::ext_proc::v3::processing_response::Response;
+use envoy_types::pb::envoy::service::ext_proc::v3::{
+  CommonResponse,
+  HeaderMutation,
+  HeadersResponse,
+  HttpHeaders,
+  HttpTrailers,
+  ImmediateResponse,
+  ProcessingRequest,
+  ProcessingResponse,
+  ProtocolConfiguration,
+  TrailersResponse,
+};
+use envoy_types::pb::google::protobuf::Duration as ProtoDuration;
+use prost::Message;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const TYPE_URL: &str =
+  "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor";
+pub const ROUTE_TYPE_URL: &str =
+  "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute";
+
+const PROCESS_PATH: &str = "/envoy.service.ext_proc.v3.ExternalProcessor/Process";
+const DEFAULT_MESSAGE_TIMEOUT_MS: u64 = 200;
+/// The connection manager's default header limits, which filters cannot read.
+const MAX_HEADERS_COUNT: usize = 100;
+const MAX_HEADERS_BYTES: usize = 60 * 1024;
+const UNAVAILABLE: u32 = 14;
+const DEADLINE_EXCEEDED_REPLY: u32 = 504;
+
+const DEC: usize = 0;
+const ENC: usize = 1;
+
+fn pgv(e: String) -> String {
+  if e.contains("ValidationError.") {
+    format!("Proto constraint validation failed ({e})")
+  } else {
+    e
+  }
+}
+
+fn invalid(message: &str, field: &str, reason: &str) -> String {
+  format!("{message}ValidationError.{field}: {reason}")
+}
+
+fn embedded(message: &str, field: &str, cause: String) -> String {
+  invalid(
+    message,
+    field,
+    &format!("embedded message failed validation | caused by {cause}"),
+  )
+}
+
+/// `StringUtil::replaceAllEmptySpace`.
+fn replace_all_empty_space(s: &str) -> String {
+  s.chars()
+    .map(|c| {
+      if c.is_ascii_whitespace() || c == '\x0b' {
+        '_'
+      } else {
+        c
+      }
+    })
+    .collect()
+}
+
+/// A `ProcessingMode`, its enums as numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Mode {
+  request_header: i32,
+  response_header: i32,
+  request_body: i32,
+  response_body: i32,
+  request_trailer: i32,
+  response_trailer: i32,
+}
+
+const SEND: i32 = HeaderSendMode::Send as i32;
+const SKIP: i32 = HeaderSendMode::Skip as i32;
+const DEFAULT_MODE: i32 = HeaderSendMode::Default as i32;
+const NONE: i32 = BodySendMode::None as i32;
+const BUFFERED: i32 = BodySendMode::Buffered as i32;
+const STREAMED: i32 = BodySendMode::Streamed as i32;
+const FULL_DUPLEX: i32 = BodySendMode::FullDuplexStreamed as i32;
+
+impl Mode {
+  fn new(m: &ProcessingMode) -> Self {
+    Self {
+      request_header: m.request_header_mode,
+      response_header: m.response_header_mode,
+      request_body: m.request_body_mode,
+      response_body: m.response_body_mode,
+      request_trailer: m.request_trailer_mode,
+      response_trailer: m.response_trailer_mode,
+    }
+  }
+
+  /// The mode's PGV constraints, as an embedded message of `field`.
+  fn validate(m: &ProcessingMode) -> Result<(), String> {
+    let headers = |v: i32| HeaderSendMode::try_from(v).is_ok();
+    let body = |v: i32| BodySendMode::try_from(v).is_ok();
+    for (field, ok) in [
+      ("RequestHeaderMode", headers(m.request_header_mode)),
+      ("ResponseHeaderMode", headers(m.response_header_mode)),
+      ("RequestBodyMode", body(m.request_body_mode)),
+      ("ResponseBodyMode", body(m.response_body_mode)),
+      ("RequestTrailerMode", headers(m.request_trailer_mode)),
+      ("ResponseTrailerMode", headers(m.response_trailer_mode)),
+    ] {
+      if !ok {
+        return Err(invalid(
+          "ProcessingMode",
+          field,
+          "value must be one of the defined enum values",
+        ));
+      }
+    }
+    Ok(())
+  }
+
+  /// `effectiveModeOverride`: `o`'s header and trailer modes that are not `DEFAULT`, and both of
+  /// its body modes, over this mode.
+  fn overridden(self, o: &ProcessingMode) -> Self {
+    let pick = |mine: i32, theirs: i32| if theirs == DEFAULT_MODE { mine } else { theirs };
+    Self {
+      request_header: pick(self.request_header, o.request_header_mode),
+      response_header: pick(self.response_header, o.response_header_mode),
+      request_trailer: pick(self.request_trailer, o.request_trailer_mode),
+      response_trailer: pick(self.response_trailer, o.response_trailer_mode),
+      request_body: o.request_body_mode,
+      response_body: o.response_body_mode,
+    }
+  }
+
+  /// `AllowedOverrideModesSet::processingModeToInt`, which leaves out the request header mode.
+  fn key(&self) -> i64 {
+    i64::from(self.response_header) * 10
+      + i64::from(self.request_body) * 100
+      + i64::from(self.response_body) * 1000
+      + i64::from(self.request_trailer) * 10000
+      + i64::from(self.response_trailer) * 100000
+  }
+
+  /// The body modes this port does not support yet.
+  fn unsupported_body(&self) -> Option<&'static str> {
+    if self.request_body != NONE {
+      Some("request_body_mode")
+    } else if self.response_body != NONE {
+      Some("response_body_mode")
+    } else {
+      None
+    }
+  }
+}
+
+/// Which metadata namespaces go to the service, or are taken from it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Namespaces {
+  untyped: Vec<String>,
+  typed: Vec<String>,
+}
+
+impl Namespaces {
+  fn new(n: &MetadataNamespaces) -> Self {
+    Self {
+      untyped: n.untyped.clone(),
+      typed: n.typed.clone(),
+    }
+  }
+}
+
+/// The `metadata_options`, each set only if its message is.
+#[derive(Debug, Clone, Default)]
+struct MetadataSettings {
+  forwarding: Option<Namespaces>,
+  receiving: Option<Namespaces>,
+}
+
+impl MetadataSettings {
+  fn new(o: &Option<MetadataOptions>) -> Result<Self, String> {
+    let Some(o) = o else {
+      return Ok(Self::default());
+    };
+    if o
+      .cluster_metadata_forwarding_namespaces
+      .as_ref()
+      .is_some_and(|n| !n.untyped.is_empty() || !n.typed.is_empty())
+    {
+      return Err("ext_proc: cluster_metadata_forwarding_namespaces is not supported".to_string());
+    }
+    Ok(Self {
+      forwarding: o.forwarding_namespaces.as_ref().map(Namespaces::new),
+      receiving: o.receiving_namespaces.as_ref().map(Namespaces::new),
+    })
+  }
+}
+
+#[derive(Debug)]
+struct Stats {
+  streams_started: Counter,
+  stream_msgs_sent: Counter,
+  stream_msgs_received: Counter,
+  spurious_msgs_received: Counter,
+  streams_closed: Counter,
+  streams_failed: Counter,
+  failure_mode_allowed: Counter,
+  message_timeouts: Counter,
+  rejected_header_mutations: Counter,
+  override_message_timeout_received: Counter,
+  override_message_timeout_ignored: Counter,
+  clear_route_cache_ignored: Counter,
+  clear_route_cache_disabled: Counter,
+  immediate_responses_sent: Counter,
+  server_half_closed: Counter,
+}
+
+impl Stats {
+  /// `<stat_prefix>ext_proc.<filter stat_prefix>[.]<stat>`, with a dot only if the filter's prefix
+  /// is not empty and does not end with one.
+  fn new(ctx: &FactoryContext, prefix: &str) -> Self {
+    let counter = |name: &str| {
+      ctx.counter(
+        &if prefix.is_empty() || prefix.ends_with('.') {
+          format!("ext_proc.{prefix}{name}")
+        } else {
+          format!("ext_proc.{prefix}.{name}")
+        },
+      )
+    };
+    for name in [
+      "clear_route_cache_upstream_ignored",
+      "http_not_ok_resp_received",
+      "downstream_flow_control_pushback_skipped",
+    ] {
+      counter(name);
+    }
+    Self {
+      streams_started: counter("streams_started"),
+      stream_msgs_sent: counter("stream_msgs_sent"),
+      stream_msgs_received: counter("stream_msgs_received"),
+      spurious_msgs_received: counter("spurious_msgs_received"),
+      streams_closed: counter("streams_closed"),
+      streams_failed: counter("streams_failed"),
+      failure_mode_allowed: counter("failure_mode_allowed"),
+      message_timeouts: counter("message_timeouts"),
+      rejected_header_mutations: counter("rejected_header_mutations"),
+      override_message_timeout_received: counter("override_message_timeout_received"),
+      override_message_timeout_ignored: counter("override_message_timeout_ignored"),
+      clear_route_cache_ignored: counter("clear_route_cache_ignored"),
+      clear_route_cache_disabled: counter("clear_route_cache_disabled"),
+      immediate_responses_sent: counter("immediate_responses_sent"),
+      server_half_closed: counter("server_half_closed"),
+    }
+  }
+}
+
+/// `FilterConfig`.
+struct Config {
+  service: GrpcService,
+  /// The client, or why `getOrCreateRawAsyncClientWithHashKey` fails to make it.
+  client: Result<Arc<GrpcClient>, String>,
+  failure_mode_allow: bool,
+  mode: Mode,
+  message_timeout_ms: u64,
+  max_message_timeout_ms: u64,
+  rules: MutationRules,
+  route_cache_action: i32,
+  allowed_headers: Option<KeyMatcher>,
+  disallowed_headers: Option<KeyMatcher>,
+  allow_mode_override: bool,
+  disable_immediate_response: bool,
+  forwarding: Namespaces,
+  receiving: Namespaces,
+  send_body_without_waiting: bool,
+  allowed_override_modes: Vec<i64>,
+  status_on_error: u32,
+  stats: Stats,
+  timers: Arc<dyn Timers>,
+}
+
+/// The PGV constraints of a `message_timeout` or `max_message_timeout`.
+fn validate_timeout(field: &str, d: &Option<ProtoDuration>) -> Result<(), String> {
+  let Some(d) = d else {
+    return Ok(());
+  };
+  let negative = d.seconds < 0 || (d.seconds == 0 && d.nanos < 0);
+  if negative || d.seconds > 3600 || (d.seconds == 3600 && d.nanos > 0) {
+    return Err(invalid(
+      "ExternalProcessor",
+      field,
+      "value must be inside range [0s, 1h0m0s]",
+    ));
+  }
+  Ok(())
+}
+
+fn validate_chunk_size(message: &str, v: Option<u32>) -> Result<(), String> {
+  if v.is_some_and(|v| v < 1024) {
+    return Err(invalid(
+      message,
+      "MaxStreamedBodyChunkSize",
+      "value must be greater than or equal to 1024",
+    ));
+  }
+  Ok(())
+}
+
+/// `toErrorCode`: only 4xx and 5xx statuses are kept.
+fn error_code(s: &Option<HttpStatus>) -> u32 {
+  match s.as_ref().map(|s| s.code) {
+    Some(c @ 400 ..= 599) => c as u32,
+    _ => 500,
+  }
+}
+
+/// A gRPC client of `s`, whose streams have no timeout.
+fn stream_client(s: &GrpcService) -> Result<GrpcClient, String> {
+  let mut client = GrpcClient::new(s, 0)?;
+  client.set_timeout(0);
+  Ok(client)
+}
+
+/// Checks `s` as it loads. Its `initial_metadata` is checked only as a stream starts, when Envoy
+/// makes the client.
+fn check_service(s: &GrpcService) -> Result<(), String> {
+  let mut s = s.clone();
+  s.initial_metadata.clear();
+  stream_client(&s).map(|_| ())
+}
+
+/// Validates the configuration as its constraints and `verifyFilterConfig` say.
+#[allow(deprecated)]
+fn validate(c: &ExternalProcessor) -> Result<(), String> {
+  const M: &str = "ExternalProcessor";
+  if let Some(s) = &c.grpc_service {
+    check_service(s).map_err(|e| {
+      if e.contains("ValidationError.") {
+        embedded(M, "GrpcService", e)
+      } else {
+        e
+      }
+    })?;
+  }
+  if let Some(m) = &c.processing_mode {
+    Mode::validate(m).map_err(|e| embedded(M, "ProcessingMode", e))?;
+  }
+  validate_timeout("MessageTimeout", &c.message_timeout)?;
+  validate_timeout("MaxMessageTimeout", &c.max_message_timeout)?;
+  if let Some(rules) = &c.forward_rules {
+    for (field, list) in [
+      ("AllowedHeaders", &rules.allowed_headers),
+      ("DisallowedHeaders", &rules.disallowed_headers),
+    ] {
+      if let Some(list) = list {
+        key_matcher("HeaderForwardingRules", field, Some(list), &[])
+          .map_err(|e| embedded(M, "ForwardRules", e))?;
+      }
+    }
+  }
+  for (i, m) in c.allowed_override_modes.iter().enumerate() {
+    Mode::validate(m).map_err(|e| embedded(M, &format!("AllowedOverrideModes[{i}]"), e))?;
+  }
+  if let Some(s) = &c.status_on_error {
+    let reason = match s.code {
+      0 => Some("value must not be in list [Empty]"),
+      c if StatusCode::try_from(c).is_err() => Some("value must be one of the defined enum values"),
+      _ => None,
+    };
+    if let Some(reason) = reason {
+      return Err(embedded(
+        M,
+        "StatusOnError",
+        invalid("HttpStatus", "Code", reason),
+      ));
+    }
+  }
+  validate_chunk_size(M, c.max_streamed_body_chunk_size.map(|v| v.value))?;
+  Ok(())
+}
+
+/// `verifyFilterConfig`, then what this port does not support.
+fn verify(c: &ExternalProcessor) -> Result<(), String> {
+  let mode = c
+    .processing_mode
+    .as_ref()
+    .map(Mode::new)
+    .unwrap_or_default();
+  if c.grpc_service.is_some() == c.http_service.is_some() {
+    return Err("One and only one of grpc_service or http_service must be configured".to_string());
+  }
+  if c.disable_clear_route_cache && c.route_cache_action != RouteCacheAction::Default as i32 {
+    return Err(
+      "disable_clear_route_cache and route_cache_action can not be set to none-default at the \
+       same time."
+        .to_string(),
+    );
+  }
+  if c.http_service.is_some()
+    && (mode.request_body != NONE
+      || mode.response_body != NONE
+      || mode.request_trailer == SEND
+      || mode.response_trailer == SEND)
+  {
+    return Err(
+      "If the ext_proc filter is configured with http_service instead of gRPC service, then the \
+       processing modes of this filter can not be configured to send body or trailer."
+        .to_string(),
+    );
+  }
+  for (body, trailer, direction) in [
+    (mode.request_body, mode.request_trailer, "request"),
+    (mode.response_body, mode.response_trailer, "response"),
+  ] {
+    if body == FULL_DUPLEX && trailer != SEND {
+      return Err(format!(
+        "If the ext_proc filter has the {direction}_body_mode set to FULL_DUPLEX_STREAMED, then \
+         the {direction}_trailer_mode has to be set to SEND"
+      ));
+    }
+  }
+  let unsupported = |what: &str| Err(format!("ext_proc: {what} is not supported"));
+  if c.http_service.is_some() {
+    return unsupported("http_service");
+  }
+  if !c.request_attributes.is_empty() || !c.response_attributes.is_empty() {
+    return unsupported("request_attributes and response_attributes");
+  }
+  if c.observability_mode {
+    return unsupported("observability_mode");
+  }
+  if c.processing_request_modifier.is_some() {
+    return unsupported("processing_request_modifier");
+  }
+  if c.on_processing_response.is_some() {
+    return unsupported("on_processing_response");
+  }
+  if let Some(field) = mode.unsupported_body() {
+    return unsupported(&format!("a {field} other than NONE"));
+  }
+  Ok(())
+}
+
+impl Config {
+  fn new(ctx: &FactoryContext, bytes: &[u8]) -> Result<Self, String> {
+    let c = ExternalProcessor::decode(bytes).map_err(|e| e.to_string())?;
+    validate(&c).map_err(pgv)?;
+    verify(&c)?;
+    let service = c.grpc_service.clone().unwrap_or_default();
+    check_service(&service)?;
+    let client = stream_client(&service).map(Arc::new);
+    let rules = MutationRules::new(&c.mutation_rules.clone().unwrap_or_default())?;
+    let forward = c.forward_rules.clone().unwrap_or_default();
+    let matcher = |list: &Option<_>| -> Result<Option<KeyMatcher>, String> {
+      list
+        .as_ref()
+        .map(|l| KeyMatcher::new(Some(l), &[]))
+        .transpose()
+    };
+    let metadata = MetadataSettings::new(&c.metadata_options)?;
+    let route_cache_action = if c.disable_clear_route_cache {
+      RouteCacheAction::Retain as i32
+    } else {
+      c.route_cache_action
+    };
+    Ok(Self {
+      service,
+      client,
+      failure_mode_allow: c.failure_mode_allow,
+      mode: c
+        .processing_mode
+        .as_ref()
+        .map(Mode::new)
+        .unwrap_or_default(),
+      message_timeout_ms: c
+        .message_timeout
+        .as_ref()
+        .map_or(DEFAULT_MESSAGE_TIMEOUT_MS, millis),
+      max_message_timeout_ms: c.max_message_timeout.as_ref().map_or(0, millis),
+      rules,
+      route_cache_action,
+      allowed_headers: matcher(&forward.allowed_headers)?,
+      disallowed_headers: matcher(&forward.disallowed_headers)?,
+      allow_mode_override: c.allow_mode_override,
+      disable_immediate_response: c.disable_immediate_response,
+      forwarding: metadata.forwarding.unwrap_or_default(),
+      receiving: metadata.receiving.unwrap_or_default(),
+      send_body_without_waiting: c.send_body_without_waiting_for_header_response,
+      allowed_override_modes: c
+        .allowed_override_modes
+        .iter()
+        .map(|m| Mode::new(m).key())
+        .collect(),
+      status_on_error: error_code(&c.status_on_error),
+      stats: Stats::new(ctx, &c.stat_prefix),
+      timers: TimerService::global().clone(),
+    })
+  }
+
+  /// `headerCanBeForwarded`.
+  fn forwards(&self, key: &[u8]) -> bool {
+    if self
+      .disallowed_headers
+      .as_ref()
+      .is_some_and(|m| m.matches(key))
+    {
+      return false;
+    }
+    self.allowed_headers.as_ref().is_none_or(|m| m.matches(key))
+  }
+}
+
+/// `FilterConfigPerRoute`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PerRoute {
+  disabled: bool,
+  mode: Option<Mode>,
+  grpc_service: Option<GrpcService>,
+  initial_metadata: Vec<HeaderValue>,
+  metadata: MetadataSettingsPerRoute,
+  failure_mode_allow: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MetadataSettingsPerRoute {
+  forwarding: Option<Namespaces>,
+  receiving: Option<Namespaces>,
+}
+
+/// `mergeHeaderValues`: replaces every entry of `header`'s key, or appends it.
+fn merge_header_value(metadata: &mut Vec<HeaderValue>, header: &HeaderValue) {
+  let mut found = false;
+  for h in metadata.iter_mut().filter(|h| h.key == header.key) {
+    *h = header.clone();
+    found = true;
+  }
+  if !found {
+    metadata.push(header.clone());
+  }
+}
+
+impl PerRoute {
+  #[allow(deprecated)]
+  fn new(bytes: &[u8]) -> Result<Self, String> {
+    const M: &str = "ExtProcPerRoute";
+    let c = ExtProcPerRoute::decode(bytes).map_err(|e| e.to_string())?;
+    let o = match c.r#override {
+      None => {
+        return Err(
+          "Proto constraint validation failed (field: \"override\", reason: is required)"
+            .to_string(),
+        )
+      },
+      Some(Override::Disabled(false)) => {
+        return Err(pgv(invalid(M, "Disabled", "value must equal true")));
+      },
+      Some(Override::Disabled(true)) => {
+        return Ok(Self {
+          disabled: true,
+          ..Self::default()
+        })
+      },
+      Some(Override::Overrides(o)) => o,
+      Some(_) => return Err(pgv(invalid(M, "Override", "value is required"))),
+    };
+    let overrides = |e: String| pgv(embedded(M, "Overrides", e));
+    const O: &str = "ExtProcOverrides";
+    if let Some(m) = &o.processing_mode {
+      Mode::validate(m).map_err(|e| overrides(embedded(O, "ProcessingMode", e)))?;
+    }
+    if let Some(s) = &o.grpc_service {
+      check_service(s).map_err(|e| {
+        if e.contains("ValidationError.") {
+          overrides(embedded(O, "GrpcService", e))
+        } else {
+          e
+        }
+      })?;
+    }
+    for (i, h) in o.grpc_initial_metadata.iter().enumerate() {
+      if h.key.is_empty() {
+        let key = invalid(
+          "HeaderValue",
+          "Key",
+          "value length must be at least 1 characters",
+        );
+        return Err(overrides(embedded(
+          O,
+          &format!("GrpcInitialMetadata[{i}]"),
+          key,
+        )));
+      }
+    }
+    validate_chunk_size(O, o.max_streamed_body_chunk_size.map(|v| v.value)).map_err(overrides)?;
+    let mode = o.processing_mode.as_ref().map(Mode::new);
+    if let Some(field) = mode.as_ref().and_then(Mode::unsupported_body) {
+      return Err(format!(
+        "ext_proc: a {field} other than NONE is not supported"
+      ));
+    }
+    if o.processing_request_modifier.is_some() {
+      return Err("ext_proc: processing_request_modifier is not supported".to_string());
+    }
+    let metadata = MetadataSettings::new(&o.metadata_options)?;
+    Ok(Self {
+      disabled: false,
+      mode,
+      grpc_service: o.grpc_service.clone(),
+      initial_metadata: o.grpc_initial_metadata.clone(),
+      metadata: MetadataSettingsPerRoute {
+        forwarding: metadata.forwarding,
+        receiving: metadata.receiving,
+      },
+      failure_mode_allow: o.failure_mode_allow.map(|v| v.value),
+    })
+  }
+
+  /// `FilterConfigPerRoute(less_specific, more_specific)`.
+  fn merged(less: &Self, more: &Self) -> Self {
+    let mut initial_metadata = less.initial_metadata.clone();
+    for h in &more.initial_metadata {
+      merge_header_value(&mut initial_metadata, h);
+    }
+    Self {
+      disabled: more.disabled,
+      mode: if more.disabled {
+        None
+      } else {
+        more.mode.or(less.mode)
+      },
+      grpc_service: more.grpc_service.clone().or(less.grpc_service.clone()),
+      initial_metadata,
+      metadata: MetadataSettingsPerRoute {
+        forwarding: more
+          .metadata
+          .forwarding
+          .clone()
+          .or(less.metadata.forwarding.clone()),
+        receiving: more
+          .metadata
+          .receiving
+          .clone()
+          .or(less.metadata.receiving.clone()),
+      },
+      failure_mode_allow: more.failure_mode_allow.or(less.failure_mode_allow),
+    }
+  }
+}
+
+pub fn new_route_config(bytes: &[u8]) -> Result<RouteConfig, String> {
+  Ok(Arc::new(PerRoute::new(bytes)?))
+}
+
+struct Factory(Arc<Config>);
+
+pub fn new_factory(
+  ctx: &FactoryContext,
+  config: &[u8],
+) -> Result<Box<dyn HttpFilterFactory>, String> {
+  Ok(Box::new(Factory(Arc::new(Config::new(ctx, config)?))))
+}
+
+impl HttpFilterFactory for Factory {
+  fn create(&self) -> Box<dyn HttpFilter> {
+    Box::new(Filter::new(self.0.clone()))
+  }
+}
+
+/// What a direction waits for from the service: `ProcessorState::CallbackState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Waiting {
+  #[default]
+  Idle,
+  Headers,
+  Trailers,
+}
+
+/// `ProcessorState`: one direction's processing.
+#[derive(Debug, Default)]
+struct DirState {
+  waiting: Waiting,
+  send_headers: bool,
+  send_trailers: bool,
+  body_mode: i32,
+  /// A hook of this direction stopped iteration, to be continued.
+  paused: bool,
+  no_body: bool,
+  complete_body_available: bool,
+  /// The direction's headers may still change.
+  headers_held: bool,
+  /// The direction's trailers came and may still change.
+  trailers_held: bool,
+  trailers_sent: bool,
+  last_response: bool,
+  /// The message timer, as (handle, event ID).
+  timer: Option<(u64, u64)>,
+  new_timeout_received: bool,
+}
+
+impl DirState {
+  fn set_mode(&mut self, headers: i32, body: i32, trailers: i32) {
+    self.send_headers = headers != SKIP;
+    self.send_trailers = trailers == SEND;
+    self.body_mode = body;
+  }
+
+  fn no_external_process(&self) -> bool {
+    !self.send_headers && !self.send_trailers && self.body_mode == NONE
+  }
+
+  fn no_more_external_process(&self) -> bool {
+    self.no_external_process() || self.last_response
+  }
+
+  /// `isLastResponseAfterHeaderResp`.
+  fn last_after_headers(&self) -> bool {
+    if self.waiting != Waiting::Idle {
+      return false;
+    }
+    if self.no_body {
+      return true;
+    }
+    match (self.body_mode == NONE, self.send_trailers) {
+      (true, false) => true,
+      (true, true) => self.complete_body_available && !self.trailers_held,
+      (false, false) => self.trailers_held,
+      (false, true) => false,
+    }
+  }
+}
+
+/// The open gRPC stream to the service.
+#[derive(Debug)]
+struct Side {
+  id: u64,
+  reader: Reader,
+}
+
+/// The per-stream settings, from the route's configurations over the filter's.
+struct Effective {
+  /// The client, or why `getOrCreateRawAsyncClientWithHashKey` fails to make it.
+  client: Result<Arc<GrpcClient>, String>,
+  failure_mode_allow: bool,
+  forwarding: Namespaces,
+  receiving: Namespaces,
+}
+
+/// How `openStream` went.
+enum Open {
+  Ok,
+  /// Processing is over; the hook goes on.
+  Ignore,
+  /// The filter replied; the hook stops.
+  Error,
+}
+
+/// Why a response was not applied: `FailedPrecondition` for one the filter did not expect, which
+/// may fail open, and otherwise an error that never does.
+enum Failure {
+  Spurious(&'static str),
+  Error(&'static str),
+}
+
+struct Filter {
+  config: Arc<Config>,
+  merged: bool,
+  effective: Effective,
+  dirs: [DirState; 2],
+  side: Option<Side>,
+  processing_complete: bool,
+  sent_immediate_response: bool,
+  protocol_config_sent: bool,
+  scheduler: Option<Arc<FilterScheduler>>,
+  next_event: u64,
+}
+
+fn kind_of(d: usize, trailers: bool) -> HeaderKind {
+  match (d, trailers) {
+    (DEC, false) => HeaderKind::RequestHeaders,
+    (DEC, true) => HeaderKind::RequestTrailers,
+    (_, false) => HeaderKind::ResponseHeaders,
+    (_, true) => HeaderKind::ResponseTrailers,
+  }
+}
+
+/// `HeaderMapImpl::byteSize`.
+fn byte_size(h: &HeaderMap) -> usize {
+  h.iter().map(|(k, v)| k.len() + v.len()).sum()
+}
+
+impl Filter {
+  fn new(config: Arc<Config>) -> Self {
+    let mut dirs: [DirState; 2] = Default::default();
+    let m = config.mode;
+    dirs[DEC].set_mode(m.request_header, m.request_body, m.request_trailer);
+    dirs[ENC].set_mode(m.response_header, m.response_body, m.response_trailer);
+    Self {
+      effective: Effective {
+        client: config.client.clone(),
+        failure_mode_allow: config.failure_mode_allow,
+        forwarding: config.forwarding.clone(),
+        receiving: config.receiving.clone(),
+      },
+      config,
+      merged: false,
+      dirs,
+      side: None,
+      processing_complete: false,
+      sent_immediate_response: false,
+      protocol_config_sent: false,
+      scheduler: None,
+      next_event: 0,
+    }
+  }
+
+  fn set_mode(&mut self, m: Mode) {
+    self.dirs[DEC].set_mode(m.request_header, m.request_body, m.request_trailer);
+    self.dirs[ENC].set_mode(m.response_header, m.response_body, m.response_trailer);
+  }
+
+  /// `mergePerRouteConfig`, once per stream.
+  fn merge_per_route(&mut self, cb: &mut dyn FilterCallbacks) {
+    if std::mem::replace(&mut self.merged, true) {
+      return;
+    }
+    let routes = cb.route_configs();
+    let Some(merged) = routes
+      .iter()
+      .filter_map(|r| r.downcast_ref::<PerRoute>())
+      .fold(None, |acc: Option<PerRoute>, more| {
+        Some(match acc {
+          None => more.clone(),
+          Some(less) => PerRoute::merged(&less, more),
+        })
+      })
+    else {
+      return;
+    };
+    if merged.disabled {
+      for d in &mut self.dirs {
+        d.set_mode(SKIP, NONE, SKIP);
+      }
+      return;
+    }
+    if let Some(m) = merged.mode {
+      self.set_mode(m);
+    }
+    let mut service = merged.grpc_service.clone();
+    if !merged.initial_metadata.is_empty() {
+      let s = service.get_or_insert_with(|| self.config.service.clone());
+      for h in &merged.initial_metadata {
+        merge_header_value(&mut s.initial_metadata, h);
+      }
+    }
+    if let Some(s) = &service {
+      self.effective.client = stream_client(s).map(Arc::new);
+    }
+    if let Some(n) = merged.metadata.forwarding {
+      self.effective.forwarding = n;
+    }
+    if let Some(n) = merged.metadata.receiving {
+      self.effective.receiving = n;
+    }
+    if let Some(f) = merged.failure_mode_allow {
+      self.effective.failure_mode_allow = f;
+    }
+  }
+
+  /// `failureModeAllow`.
+  fn failure_mode_allow(&self) -> bool {
+    self.effective.failure_mode_allow
+  }
+
+  /// `openStream`: the stream is started before the first message that needs it, and never
+  /// again once processing is over.
+  fn open_stream(&mut self, cb: &mut dyn FilterCallbacks) -> Open {
+    if self.processing_complete {
+      return Open::Ignore;
+    }
+    if self.side.is_some() {
+      return Open::Ok;
+    }
+    let client = match &self.effective.client {
+      Ok(client) => client.clone(),
+      Err(e) => {
+        let e = e.clone();
+        self.on_grpc_error(cb, grpc::INTERNAL, &e);
+        return self.open_failed();
+      },
+    };
+    let callout = client.stream_request(cb, PROCESS_PATH);
+    match cb.start_http_stream(callout, false) {
+      Ok(id) => {
+        self.side = Some(Side {
+          id,
+          reader: client.reader(),
+        });
+        self.config.stats.streams_started.inc();
+        Open::Ok
+      },
+      Err(e) => {
+        let message = match e {
+          HttpCalloutError::ClusterNotFound => "Cluster not available",
+          // The async client's router answers at once for want of a host.
+          HttpCalloutError::CannotCreateRequest => "no healthy upstream{no_healthy_upstream}",
+          HttpCalloutError::MissingRequiredHeaders => "",
+        };
+        self.on_grpc_error(cb, UNAVAILABLE, message);
+        self.open_failed()
+      },
+    }
+  }
+
+  fn open_failed(&self) -> Open {
+    if self.sent_immediate_response {
+      Open::Error
+    } else {
+      Open::Ignore
+    }
+  }
+
+  /// `sendRequest`, with the protocol configuration on the stream's first message.
+  fn send(&mut self, cb: &mut dyn FilterCallbacks, mut request: ProcessingRequest) {
+    if !std::mem::replace(&mut self.protocol_config_sent, true) {
+      request.protocol_config = Some(crate::with(|p: &mut ProtocolConfiguration| {
+        p.request_body_mode = self.dirs[DEC].body_mode;
+        p.response_body_mode = self.dirs[ENC].body_mode;
+        p.send_body_without_waiting_for_header_response = self.config.send_body_without_waiting;
+      }));
+    }
+    if let Some(side) = &self.side {
+      cb.http_stream_send_data(side.id, &grpc::frame(&request.encode_to_vec()), false);
+    }
+    self.config.stats.stream_msgs_sent.inc();
+  }
+
+  /// `addDynamicMetadata`: the forwarding namespaces of the stream's dynamic metadata.
+  fn metadata_context(&self, cb: &dyn FilterCallbacks) -> Metadata {
+    let n = &self.effective.forwarding;
+    crate::with(|m: &mut Metadata| {
+      let Some(source) = cb.dynamic_metadata() else {
+        return;
+      };
+      for ns in &n.untyped {
+        if let Some(v) = source.filter_metadata.get(ns) {
+          m.filter_metadata.insert(ns.clone(), v.clone());
+        }
+      }
+      for ns in &n.typed {
+        if let Some(v) = source.typed_filter_metadata.get(ns) {
+          m.typed_filter_metadata.insert(ns.clone(), v.clone());
+        }
+      }
+    })
+  }
+
+  /// `headersToProto`: the headers that may be forwarded, by raw value.
+  fn headers_proto(
+    &self,
+    h: Option<&HeaderMap>,
+  ) -> envoy_types::pb::envoy::config::core::v3::HeaderMap {
+    crate::with(
+      |m: &mut envoy_types::pb::envoy::config::core::v3::HeaderMap| {
+        for (k, v) in h.into_iter().flat_map(HeaderMap::iter) {
+          if self.config.forwards(k) {
+            m.headers.push(crate::with(|h: &mut HeaderValue| {
+              h.key = String::from_utf8_lossy(k).into_owned();
+              h.raw_value = v.to_vec();
+            }));
+          }
+        }
+      },
+    )
+  }
+
+  /// `onStartProcessorCall`: the direction waits, under its message timer.
+  fn start_call(&mut self, cb: &mut dyn FilterCallbacks, d: usize, waiting: Waiting) {
+    self.dirs[d].waiting = waiting;
+    self.dirs[d].new_timeout_received = false;
+    if self.dirs[d].body_mode != FULL_DUPLEX {
+      self.arm_timer(cb, d, self.config.message_timeout_ms);
+    }
+  }
+
+  /// `onFinishProcessorCall`.
+  fn finish_call(&mut self, d: usize, next: Waiting) {
+    self.cancel_timer(d);
+    self.dirs[d].waiting = next;
+    self.dirs[d].new_timeout_received = false;
+  }
+
+  fn finish_calls(&mut self) {
+    self.finish_call(DEC, Waiting::Idle);
+    self.finish_call(ENC, Waiting::Idle);
+  }
+
+  fn arm_timer(&mut self, cb: &mut dyn FilterCallbacks, d: usize, ms: u64) {
+    self.cancel_timer(d);
+    if self.scheduler.is_none() {
+      self.scheduler = cb.new_scheduler().map(Arc::new);
+    }
+    let Some(scheduler) = self.scheduler.clone() else {
+      return;
+    };
+    self.next_event += 1;
+    let event = self.next_event << 1 | d as u64;
+    let handle = self
+      .config
+      .timers
+      .schedule(Duration::from_millis(ms), scheduler, event);
+    self.dirs[d].timer = Some((handle, event));
+  }
+
+  fn cancel_timer(&mut self, d: usize) {
+    if let Some((handle, _)) = self.dirs[d].timer.take() {
+      self.config.timers.cancel(handle);
+    }
+  }
+
+  fn continue_if_necessary(&mut self, cb: &mut dyn FilterCallbacks, d: usize) {
+    if std::mem::take(&mut self.dirs[d].paused) {
+      if d == DEC {
+        cb.continue_decoding();
+      } else {
+        cb.continue_encoding();
+      }
+    }
+  }
+
+  /// `clearAsyncState`: both directions stop waiting and go on.
+  fn clear_async_state(&mut self, cb: &mut dyn FilterCallbacks) {
+    for d in [DEC, ENC] {
+      self.finish_call(d, Waiting::Idle);
+      self.continue_if_necessary(cb, d);
+    }
+  }
+
+  /// `closeStream`: the stream is reset, unless the service closed it.
+  fn close_stream(&mut self, cb: &mut dyn FilterCallbacks) {
+    if let Some(side) = self.side.take() {
+      cb.reset_http_stream(side.id);
+      self.config.stats.streams_closed.inc();
+    }
+  }
+
+  /// `closeStreamMaybeGraceful`: the request ends, and the service's close is not waited for.
+  fn close_stream_gracefully(&mut self, cb: &mut dyn FilterCallbacks) {
+    self.processing_complete = true;
+    if let Some(side) = self.side.take() {
+      cb.http_stream_send_data(side.id, &[], true);
+      self.config.stats.streams_closed.inc();
+    }
+  }
+
+  fn log_fail_open(&self) {
+    self.config.stats.failure_mode_allowed.inc();
+  }
+
+  /// `sendImmediateResponse`.
+  fn send_immediate_response(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    status: u32,
+    details: &str,
+    body: Vec<u8>,
+    grpc_status: Option<u32>,
+    mutation: Option<&HeaderMutation>,
+  ) {
+    let mut reply = LocalReply {
+      status: if status < 200 { 200 } else { status },
+      body,
+      details: replace_all_empty_space(details),
+      grpc_status,
+      ..LocalReply::default()
+    };
+    if let Some(m) = mutation {
+      self.local_reply_mutation(m, &mut reply);
+    }
+    self.sent_immediate_response = true;
+    self.config.stats.immediate_responses_sent.inc();
+    cb.send_local_reply(reply);
+  }
+
+  /// The reply's headers after `m`, applied as `applyHeaderMutations` applies it to headers that
+  /// have only the status; its errors only end it early.
+  fn local_reply_mutation(&self, m: &HeaderMutation, reply: &mut LocalReply) {
+    let mut h = HeaderMap::new();
+    h.add(b":status", reply.status.to_string().as_bytes());
+    let _ = self.apply_mutation(&mut h, m, false, HeaderKind::ResponseHeaders);
+    let status = h
+      .get(b":status")
+      .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u32>().ok());
+    if let Some(s) = status {
+      reply.status = s;
+    }
+    let mut touched: Vec<Vec<u8>> = m
+      .remove_headers
+      .iter()
+      .map(|k| k.to_ascii_lowercase().into_bytes())
+      .collect();
+    touched.extend(
+      m.set_headers
+        .iter()
+        .filter_map(|s| s.header.as_ref())
+        .map(|hv| hv.key.to_ascii_lowercase().into_bytes()),
+    );
+    touched.retain(|k| k != b":status");
+    touched.dedup();
+    reply.remove_headers = touched.clone();
+    reply.headers = h
+      .iter()
+      .filter(|(k, _)| touched.iter().any(|t| t == k))
+      .map(|(k, v)| (k.to_vec(), v.to_vec()))
+      .collect();
+  }
+
+  /// `MutationUtils::applyHeaderMutations`.
+  #[allow(deprecated)]
+  fn apply_mutation(
+    &self,
+    h: &mut HeaderMap,
+    m: &HeaderMutation,
+    replacing: bool,
+    kind: HeaderKind,
+  ) -> Result<(), Failure> {
+    let rejected = &self.config.stats.rejected_header_mutations;
+    if m.remove_headers.len() > MAX_HEADERS_COUNT || m.set_headers.len() > MAX_HEADERS_COUNT {
+      rejected.inc();
+      return Err(Failure::Error(
+        "header_mutation_operation_count_exceeds_limit",
+      ));
+    }
+    for name in &m.remove_headers {
+      if !name_is_valid(name.as_bytes()) {
+        rejected.inc();
+        return Err(Failure::Error(
+          "header_mutation_remove_contains_invalid_character",
+        ));
+      }
+      let key = name.to_ascii_lowercase();
+      match self
+        .config
+        .rules
+        .check(Operation::Remove, key.as_bytes(), b"")
+      {
+        Check::Ok => {
+          h.remove(key.as_bytes());
+        },
+        Check::Ignore => rejected.inc(),
+        Check::Fail => {
+          rejected.inc();
+          return Err(Failure::Error("header_mutation_remove_headers_failed"));
+        },
+      }
+    }
+    for s in &m.set_headers {
+      let Some(hv) = &s.header else {
+        continue;
+      };
+      let value = &hv.raw_value[..];
+      if !name_is_valid(hv.key.as_bytes()) || !value_is_valid(value) {
+        rejected.inc();
+        return Err(Failure::Error(
+          "header_mutation_set_contains_invalid_character",
+        ));
+      }
+      let key = hv.key.to_ascii_lowercase();
+      let key = key.as_bytes();
+      let append = s.append.as_ref().is_some_and(|v| v.value);
+      let op = if append && h.contains(key) {
+        Operation::Append
+      } else {
+        Operation::Set
+      };
+      let check = if replacing && key == b":method" {
+        Check::Ok
+      } else {
+        self.config.rules.check(op, key, value)
+      };
+      match check {
+        Check::Ok => {
+          if !append {
+            h.remove(key);
+          }
+          match kind {
+            HeaderKind::RequestHeaders => h.add_request_header(key, value),
+            HeaderKind::ResponseHeaders => h.add_response_header(key, value),
+            HeaderKind::ResponseTrailers => h.add_response_trailer(key, value),
+            HeaderKind::RequestTrailers => h.add(key, value),
+          }
+        },
+        Check::Ignore => rejected.inc(),
+        Check::Fail => {
+          rejected.inc();
+          return Err(Failure::Error("header_mutation_set_headers_failed"));
+        },
+      }
+    }
+    if byte_size(h) > MAX_HEADERS_BYTES || h.len() > MAX_HEADERS_COUNT {
+      rejected.inc();
+      return Err(Failure::Error("header_mutation_result_exceeds_limit"));
+    }
+    Ok(())
+  }
+
+  /// Applies `m` to the stream's headers or trailers of `kind`, if it has them.
+  fn mutate(
+    &self,
+    cb: &mut dyn FilterCallbacks,
+    kind: HeaderKind,
+    m: &HeaderMutation,
+    replacing: bool,
+  ) -> Result<(), Failure> {
+    let Some(h) = cb.headers_mut(kind) else {
+      return Ok(());
+    };
+    let mut copy = h.clone();
+    let result = self.apply_mutation(&mut copy, m, replacing, kind);
+    if let Some(h) = cb.headers_mut(kind) {
+      *h = copy;
+    }
+    result
+  }
+
+  /// `onHeaders`.
+  fn on_headers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    d: usize,
+    end_stream: bool,
+  ) -> HeadersStatus {
+    match self.open_stream(cb) {
+      Open::Error => return HeadersStatus::StopIteration,
+      Open::Ignore => return HeadersStatus::Continue,
+      Open::Ok => {},
+    }
+    self.dirs[d].headers_held = true;
+    self.dirs[d].no_body = end_stream;
+    let headers = crate::with(|h: &mut HttpHeaders| {
+      h.headers = Some(self.headers_proto(cb.headers(kind_of(d, false))));
+      h.end_of_stream = end_stream;
+    });
+    let request = crate::with(|r: &mut ProcessingRequest| {
+      r.metadata_context = Some(self.metadata_context(cb));
+      r.request = Some(
+        if d == DEC {
+          Request::RequestHeaders(headers)
+        } else {
+          Request::ResponseHeaders(headers)
+        },
+      );
+    });
+    self.start_call(cb, d, Waiting::Headers);
+    self.send(cb, request);
+    self.dirs[d].paused = true;
+    HeadersStatus::StopIteration
+  }
+
+  /// `onData`, for the body modes this port supports.
+  fn on_data(&mut self, d: usize, end_stream: bool) -> DataStatus {
+    if end_stream {
+      self.dirs[d].complete_body_available = true;
+    }
+    if self.processing_complete {
+      return DataStatus::Continue;
+    }
+    let s = &mut self.dirs[d];
+    if s.waiting == Waiting::Headers
+      && !(s.body_mode == STREAMED && self.config.send_body_without_waiting)
+      && s.body_mode != FULL_DUPLEX
+    {
+      s.paused = true;
+      return if s.body_mode == BUFFERED {
+        DataStatus::StopIterationAndBuffer
+      } else {
+        DataStatus::StopIterationAndWatermark
+      };
+    }
+    DataStatus::Continue
+  }
+
+  /// `onTrailers`.
+  fn on_trailers(&mut self, cb: &mut dyn FilterCallbacks, d: usize) -> TrailersStatus {
+    if self.processing_complete {
+      return TrailersStatus::Continue;
+    }
+    let s = &mut self.dirs[d];
+    s.complete_body_available = true;
+    s.trailers_held = true;
+    if s.waiting != Waiting::Idle && s.body_mode != FULL_DUPLEX {
+      s.paused = true;
+      return TrailersStatus::StopIteration;
+    }
+    if !s.send_trailers {
+      return TrailersStatus::Continue;
+    }
+    match self.open_stream(cb) {
+      Open::Error => return TrailersStatus::StopIteration,
+      Open::Ignore => return TrailersStatus::Continue,
+      Open::Ok => {},
+    }
+    self.send_trailers(cb, d);
+    self.dirs[d].paused = true;
+    TrailersStatus::StopIteration
+  }
+
+  /// `sendTrailers`, at most once per direction.
+  fn send_trailers(&mut self, cb: &mut dyn FilterCallbacks, d: usize) {
+    if std::mem::replace(&mut self.dirs[d].trailers_sent, true) {
+      return;
+    }
+    let trailers = crate::with(|t: &mut HttpTrailers| {
+      t.trailers = Some(self.headers_proto(cb.headers(kind_of(d, true))));
+    });
+    let request = crate::with(|r: &mut ProcessingRequest| {
+      r.metadata_context = Some(self.metadata_context(cb));
+      r.request = Some(
+        if d == DEC {
+          Request::RequestTrailers(trailers)
+        } else {
+          Request::ResponseTrailers(trailers)
+        },
+      );
+    });
+    let waiting = match self.dirs[d].waiting {
+      Waiting::Idle => Waiting::Trailers,
+      w => w,
+    };
+    self.start_call(cb, d, waiting);
+    self.send(cb, request);
+  }
+
+  /// `setDynamicMetadata`: the response's metadata of the receiving namespaces, merged.
+  fn set_dynamic_metadata(&self, cb: &mut dyn FilterCallbacks, r: &ProcessingResponse) {
+    let n = &self.effective.receiving;
+    let Some(m) = cb.dynamic_metadata_mut() else {
+      return;
+    };
+    if let Some(s) = &r.dynamic_metadata {
+      for (ns, v) in &s.fields {
+        if n.untyped.contains(ns) {
+          let fields = match &v.kind {
+            Some(envoy_types::pb::google::protobuf::value::Kind::StructValue(s)) => s.clone(),
+            _ => Default::default(),
+          };
+          metadata::merge(m, ns, fields);
+        }
+      }
+    }
+    for (ns, any) in &r.typed_dynamic_metadata {
+      if n.typed.contains(ns) {
+        metadata::merge_typed(m, ns, any.clone());
+      }
+    }
+  }
+
+  /// `clearRouteCache`, which only the request's responses do.
+  fn clear_route_cache(&self, cb: &mut dyn FilterCallbacks, d: usize, common: &CommonResponse) {
+    if d != DEC {
+      return;
+    }
+    let stats = &self.config.stats;
+    if common.header_mutation.is_none() {
+      if common.clear_route_cache {
+        stats.clear_route_cache_ignored.inc();
+      }
+      return;
+    }
+    match RouteCacheAction::try_from(self.config.route_cache_action) {
+      Ok(RouteCacheAction::Default) if common.clear_route_cache => cb.clear_route_cache(),
+      Ok(RouteCacheAction::Clear) => cb.clear_route_cache(),
+      Ok(RouteCacheAction::Retain) if common.clear_route_cache => {
+        stats.clear_route_cache_disabled.inc();
+      },
+      _ => {},
+    }
+  }
+
+  /// `handleHeadersResponse`.
+  fn handle_headers_response(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    d: usize,
+    r: &HeadersResponse,
+  ) -> Result<(), Failure> {
+    if self.dirs[d].waiting != Waiting::Headers {
+      return Err(Failure::Spurious("spurious message"));
+    }
+    let common = r.response.clone().unwrap_or_default();
+    let replacing = common.status == ResponseStatus::ContinueAndReplace as i32;
+    if let Some(m) = &common.header_mutation {
+      if self.dirs[d].headers_held {
+        self.mutate(cb, kind_of(d, false), m, replacing)?;
+      }
+    }
+    self.clear_route_cache(cb, d, &common);
+    self.finish_call(d, Waiting::Idle);
+    if replacing {
+      // `handleHeaderContinueAndReplace`: nothing more of this direction goes to the service.
+      let s = &mut self.dirs[d];
+      s.body_mode = NONE;
+      s.send_trailers = false;
+      s.headers_held = false;
+      self.continue_if_necessary(cb, d);
+      return Ok(());
+    }
+    // `handleHeaderContinue`, then `handleTrailersAndCleanup`, for a body mode of NONE.
+    let s = &mut self.dirs[d];
+    if s.send_trailers && s.trailers_held {
+      self.send_trailers(cb, d);
+      return Ok(());
+    }
+    s.headers_held = false;
+    self.continue_if_necessary(cb, d);
+    Ok(())
+  }
+
+  /// `handleTrailersResponse`.
+  fn handle_trailers_response(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    d: usize,
+    r: &TrailersResponse,
+  ) -> Result<(), Failure> {
+    if self.dirs[d].waiting != Waiting::Trailers && self.dirs[d].body_mode != FULL_DUPLEX {
+      return Err(Failure::Spurious("spurious message"));
+    }
+    self.dirs[d].waiting = Waiting::Trailers;
+    if let Some(m) = &r.header_mutation {
+      if self.dirs[d].trailers_held {
+        self.mutate(cb, kind_of(d, true), m, false)?;
+      }
+    }
+    self.dirs[d].trailers_held = false;
+    self.finish_call(d, Waiting::Idle);
+    self.continue_if_necessary(cb, d);
+    Ok(())
+  }
+
+  /// `onNewTimeout`.
+  fn on_new_timeout(&mut self, cb: &mut dyn FilterCallbacks, t: &ProtoDuration) {
+    let config = self.config.clone();
+    let stats = &config.stats;
+    let ms = (t.seconds >= 0 && t.nanos >= 0 && t.seconds <= i64::MAX / 1000).then(|| millis(t));
+    let Some(ms) = ms.filter(|ms| *ms >= 1 && *ms <= self.config.max_message_timeout_ms) else {
+      stats.override_message_timeout_ignored.inc();
+      return;
+    };
+    let mut restarted = false;
+    for d in [DEC, ENC] {
+      if self.dirs[d].timer.is_some() && !self.dirs[d].new_timeout_received {
+        self.arm_timer(cb, d, ms);
+        self.dirs[d].new_timeout_received = true;
+        restarted = true;
+      }
+    }
+    if restarted {
+      stats.override_message_timeout_received.inc();
+    } else {
+      stats.override_message_timeout_ignored.inc();
+    }
+  }
+
+  /// The response's `mode_override`, if the filter allows one now.
+  fn apply_mode_override(&mut self, r: &ProcessingResponse) {
+    let c = &self.config;
+    let Some(o) = &r.mode_override else {
+      return;
+    };
+    if !c.allow_mode_override
+      || c.send_body_without_waiting
+      || c.mode.request_body == FULL_DUPLEX
+      || c.mode.response_body == FULL_DUPLEX
+      || !self.dirs.iter().any(|d| d.waiting == Waiting::Headers)
+    {
+      return;
+    }
+    let m = c.mode.overridden(o);
+    if !c.allowed_override_modes.is_empty() && !c.allowed_override_modes.contains(&m.key()) {
+      return;
+    }
+    if m.unsupported_body().is_some() {
+      return;
+    }
+    self.set_mode(m);
+  }
+
+  /// `onReceiveMessage`.
+  fn on_receive_message(&mut self, cb: &mut dyn FilterCallbacks, r: ProcessingResponse) {
+    if self.processing_complete {
+      return;
+    }
+    if let Some(t) = &r.override_message_timeout {
+      self.on_new_timeout(cb, t);
+      return;
+    }
+    self.apply_mode_override(&r);
+    let result = match &r.response {
+      Some(Response::RequestHeaders(h)) => {
+        self.set_dynamic_metadata(cb, &r);
+        self.handle_headers_response(cb, DEC, h)
+      },
+      Some(Response::ResponseHeaders(h)) => {
+        self.set_dynamic_metadata(cb, &r);
+        self.handle_headers_response(cb, ENC, h)
+      },
+      Some(Response::RequestTrailers(t)) => {
+        self.set_dynamic_metadata(cb, &r);
+        self.handle_trailers_response(cb, DEC, t)
+      },
+      Some(Response::ResponseTrailers(t)) => {
+        self.set_dynamic_metadata(cb, &r);
+        self.handle_trailers_response(cb, ENC, t)
+      },
+      Some(Response::RequestBody(_) | Response::ResponseBody(_)) => {
+        // No body is ever sent, so none is waited for.
+        self.set_dynamic_metadata(cb, &r);
+        Err(Failure::Spurious("spurious message"))
+      },
+      Some(Response::StreamedImmediateResponse(_)) => {
+        self.set_dynamic_metadata(cb, &r);
+        Err(Failure::Spurious("unhandled message"))
+      },
+      Some(Response::ImmediateResponse(i)) => {
+        if self.config.disable_immediate_response {
+          Err(Failure::Spurious(
+            "unhandled immediate response due to config disabled it",
+          ))
+        } else {
+          self.set_dynamic_metadata(cb, &r);
+          self.processing_complete = true;
+          self.finish_calls();
+          self.close_stream_gracefully(cb);
+          self.config.stats.stream_msgs_received.inc();
+          self.immediate_response(cb, i);
+          return;
+        }
+      },
+      _ => Err(Failure::Spurious("unhandled message")),
+    };
+    match result {
+      Ok(()) => {
+        self.config.stats.stream_msgs_received.inc();
+        self.close_if_last_response(cb, &r);
+      },
+      Err(Failure::Spurious(message)) => {
+        self.config.stats.spurious_msgs_received.inc();
+        if self.failure_mode_allow() {
+          self.log_fail_open();
+          self.close_stream(cb);
+          self.clear_async_state(cb);
+          self.processing_complete = true;
+        } else {
+          self.handle_error_response(cb, message);
+        }
+      },
+      Err(Failure::Error(message)) => {
+        self.config.stats.stream_msgs_received.inc();
+        self.handle_error_response(cb, message);
+      },
+    }
+  }
+
+  fn immediate_response(&mut self, cb: &mut dyn FilterCallbacks, i: &ImmediateResponse) {
+    let status = i.status.as_ref().map_or(200, |s| s.code.max(0) as u32);
+    let grpc_status = i.grpc_status.as_ref().map(|s| s.status);
+    self.send_immediate_response(
+      cb,
+      status,
+      &i.details,
+      i.body.clone(),
+      grpc_status,
+      i.headers.as_ref(),
+    );
+  }
+
+  /// `handleErrorResponse`.
+  fn handle_error_response(&mut self, cb: &mut dyn FilterCallbacks, message: &str) {
+    self.processing_complete = true;
+    self.finish_calls();
+    self.close_stream(cb);
+    let status = self.config.status_on_error;
+    self.send_immediate_response(cb, status, message, Vec::new(), None, None);
+  }
+
+  /// `closeGrpcStreamIfLastRespReceived`.
+  fn close_if_last_response(&mut self, cb: &mut dyn FilterCallbacks, r: &ProcessingResponse) {
+    if self.side.is_none() {
+      return;
+    }
+    let (d, trailers) = match &r.response {
+      Some(Response::RequestHeaders(_)) => (DEC, false),
+      Some(Response::ResponseHeaders(_)) => (ENC, false),
+      Some(Response::RequestTrailers(_)) => (DEC, true),
+      Some(Response::ResponseTrailers(_)) => (ENC, true),
+      _ => return,
+    };
+    let last = trailers || self.dirs[d].last_after_headers();
+    self.dirs[d].last_response = last;
+    if last && self.dirs[1 - d].no_more_external_process() {
+      self.close_stream_gracefully(cb);
+    }
+  }
+
+  /// `onGrpcError`.
+  fn on_grpc_error(&mut self, cb: &mut dyn FilterCallbacks, status: u32, message: &str) {
+    let stats = &self.config.stats;
+    stats.streams_failed.inc();
+    if self.processing_complete {
+      return;
+    }
+    stats.server_half_closed.inc();
+    if self.failure_mode_allow() {
+      self.on_grpc_close(cb);
+      self.log_fail_open();
+      return;
+    }
+    self.processing_complete = true;
+    self.finish_calls();
+    self.close_stream(cb);
+    let code = if status == grpc::INVALID_CODE {
+      "-1".to_string()
+    } else {
+      status.to_string()
+    };
+    let details = format!("ext_proc_error_gRPC_error_{code}{{{message}}}");
+    let status = self.config.status_on_error;
+    self.send_immediate_response(cb, status, &details, Vec::new(), None, None);
+  }
+
+  /// `onGrpcCloseWithStatus`: the stream is over, and the stream goes on unprocessed.
+  fn on_grpc_close(&mut self, cb: &mut dyn FilterCallbacks) {
+    if self.processing_complete {
+      return;
+    }
+    self.processing_complete = true;
+    self.config.stats.streams_closed.inc();
+    self.config.stats.server_half_closed.inc();
+    self.close_stream(cb);
+    self.clear_async_state(cb);
+  }
+
+  /// `onMessageTimeout`.
+  fn on_message_timeout(&mut self, cb: &mut dyn FilterCallbacks) {
+    self.config.stats.message_timeouts.inc();
+    self.processing_complete = true;
+    self.close_stream(cb);
+    if self.failure_mode_allow() {
+      self.log_fail_open();
+      self.clear_async_state(cb);
+      return;
+    }
+    self.finish_calls();
+    self.send_immediate_response(
+      cb,
+      DEADLINE_EXCEEDED_REPLY,
+      "ext_proc_error_per-message_timeout_exceeded",
+      Vec::new(),
+      None,
+      None,
+    );
+  }
+
+  /// `onRemoteClose`, with the message that `enhancedGrpcMessage` adds the stream's response
+  /// code details to.
+  fn on_closed(&mut self, cb: &mut dyn FilterCallbacks, closed: Closed) {
+    let Some(side) = self.side.take() else {
+      return;
+    };
+    if closed.reset {
+      cb.reset_http_stream(side.id);
+    }
+    if closed.status == 0 {
+      self.on_grpc_close(cb);
+      return;
+    }
+    let details = cb.http_stream_details(side.id).unwrap_or_default();
+    let message = match (closed.message.is_empty(), details.is_empty()) {
+      (true, _) => details,
+      (false, true) => closed.message,
+      (false, false) => format!("{}{{{details}}}", closed.message),
+    };
+    self.on_grpc_error(cb, closed.status, &message);
+  }
+
+  fn side_is(&self, id: u64) -> bool {
+    self.side.as_ref().is_some_and(|s| s.id == id)
+  }
+}
+
+impl HttpFilter for Filter {
+  fn on_request_headers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    end_stream: bool,
+  ) -> HeadersStatus {
+    self.merge_per_route(cb);
+    if end_stream {
+      self.dirs[DEC].complete_body_available = true;
+    }
+    if !self.dirs[DEC].send_headers {
+      return HeadersStatus::Continue;
+    }
+    self.on_headers(cb, DEC, end_stream)
+  }
+
+  fn on_request_body(&mut self, _: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
+    self.on_data(DEC, end_stream)
+  }
+
+  fn on_request_trailers(&mut self, cb: &mut dyn FilterCallbacks) -> TrailersStatus {
+    self.on_trailers(cb, DEC)
+  }
+
+  fn on_response_headers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    end_stream: bool,
+  ) -> HeadersStatus {
+    self.merge_per_route(cb);
+    if end_stream {
+      self.dirs[ENC].complete_body_available = true;
+    }
+    let status = if !self.processing_complete && self.dirs[ENC].send_headers {
+      self.on_headers(cb, ENC, end_stream)
+    } else {
+      HeadersStatus::Continue
+    };
+    if self.dirs[ENC].no_external_process() && self.dirs[DEC].no_more_external_process() {
+      self.close_stream_gracefully(cb);
+    }
+    status
+  }
+
+  fn on_response_body(&mut self, _: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
+    self.on_data(ENC, end_stream)
+  }
+
+  fn on_response_trailers(&mut self, cb: &mut dyn FilterCallbacks) -> TrailersStatus {
+    self.on_trailers(cb, ENC)
+  }
+
+  fn on_scheduled(&mut self, cb: &mut dyn FilterCallbacks, event_id: u64) {
+    let Some(d) = [DEC, ENC]
+      .into_iter()
+      .find(|d| self.dirs[*d].timer.is_some_and(|(_, e)| e == event_id))
+    else {
+      return;
+    };
+    self.dirs[d].timer = None;
+    self.on_message_timeout(cb);
+  }
+
+  fn on_http_stream_headers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    stream_id: u64,
+    headers: &HeaderMap,
+    end_stream: bool,
+  ) {
+    let Some(side) = self.side.as_mut().filter(|s| s.id == stream_id) else {
+      return;
+    };
+    if let Some(closed) = side.reader.on_headers(headers, end_stream) {
+      self.on_closed(cb, closed);
+    }
+  }
+
+  fn on_http_stream_data(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    stream_id: u64,
+    data: &[u8],
+    end_stream: bool,
+  ) {
+    let Some(side) = self.side.as_mut().filter(|s| s.id == stream_id) else {
+      return;
+    };
+    let (messages, mut closed) = side.reader.on_data(data, end_stream);
+    for m in messages {
+      if !self.side_is(stream_id) {
+        return;
+      }
+      match ProcessingResponse::decode(&m[..]) {
+        Ok(r) => self.on_receive_message(cb, r),
+        Err(_) => {
+          closed = Some(Closed {
+            status: grpc::INTERNAL,
+            message: String::new(),
+            reset: !end_stream,
+          });
+          break;
+        },
+      }
+    }
+    if let Some(c) = closed.filter(|_| self.side_is(stream_id)) {
+      self.on_closed(cb, c);
+    }
+  }
+
+  fn on_http_stream_trailers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    stream_id: u64,
+    trailers: &HeaderMap,
+  ) {
+    if self.side_is(stream_id) {
+      self.on_closed(cb, Reader::on_trailers(trailers));
+    }
+  }
+
+  fn on_http_stream_reset(&mut self, cb: &mut dyn FilterCallbacks, stream_id: u64) {
+    if self.side_is(stream_id) {
+      self.on_closed(
+        cb,
+        Closed {
+          status: grpc::INTERNAL,
+          message: String::new(),
+          reset: false,
+        },
+      );
+    }
+  }
+
+  fn on_http_stream_complete(&mut self, _: &mut dyn FilterCallbacks, stream_id: u64) {
+    if self.side_is(stream_id) {
+      self.side = None;
+    }
+  }
+
+  fn on_stream_complete(&mut self, cb: &mut dyn FilterCallbacks) {
+    self.processing_complete = true;
+    self.cancel_timer(DEC);
+    self.cancel_timer(ENC);
+    self.close_stream_gracefully(cb);
+  }
+}
+
+#[cfg(test)]
+mod tests;

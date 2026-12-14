@@ -93,7 +93,7 @@ fn embedded(message: &str, field: &str, cause: String) -> String {
 }
 
 /// `HeaderUtility::headerNameIsValid`.
-fn name_is_valid(name: &[u8]) -> bool {
+pub(super) fn name_is_valid(name: &[u8]) -> bool {
   let name = match name.strip_prefix(b":") {
     Some([]) => return false,
     Some(rest) => rest,
@@ -105,14 +105,14 @@ fn name_is_valid(name: &[u8]) -> bool {
 }
 
 /// `HeaderUtility::headerValueIsValid`, which allows obs-text.
-fn value_is_valid(value: &[u8]) -> bool {
+pub(super) fn value_is_valid(value: &[u8]) -> bool {
   value
     .iter()
     .all(|&c| c == b'\t' || (0x20 .. 0x7f).contains(&c) || c >= 0x80)
 }
 
 /// `HeaderUtility::authorityIsValid`.
-fn authority_is_valid(value: &[u8]) -> bool {
+pub(super) fn authority_is_valid(value: &[u8]) -> bool {
   value
     .iter()
     .all(|c| c.is_ascii_alphanumeric() || b"!$%&'()*+,-.:;=@[]_~".contains(c))
@@ -144,14 +144,14 @@ fn sanitize_utf8(value: &[u8]) -> Vec<u8> {
 
 /// `HeaderKeyMatcher`, or `NotHeaderKeyMatcher` when `negated`.
 #[derive(Debug, Default)]
-struct KeyMatcher {
+pub(super) struct KeyMatcher {
   matchers: Vec<StringMatcher>,
   negated: bool,
 }
 
 impl KeyMatcher {
   /// The patterns of `list`, which must have some, and an exact matcher of each of `extra`.
-  fn new(list: Option<&ListStringMatcher>, extra: &[&str]) -> Result<Self, String> {
+  pub(super) fn new(list: Option<&ListStringMatcher>, extra: &[&str]) -> Result<Self, String> {
     let mut matchers = Vec::new();
     if let Some(list) = list {
       if list.patterns.is_empty() {
@@ -176,13 +176,13 @@ impl KeyMatcher {
     })
   }
 
-  fn matches(&self, key: &[u8]) -> bool {
+  pub(super) fn matches(&self, key: &[u8]) -> bool {
     self.matchers.iter().any(|m| m.matches(key)) != self.negated
   }
 }
 
 /// A list of `message`'s `field`, as an embedded message.
-fn key_matcher(
+pub(super) fn key_matcher(
   message: &str,
   field: &str,
   list: Option<&ListStringMatcher>,
@@ -531,14 +531,14 @@ impl Response {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Operation {
+pub(super) enum Operation {
   Set,
   Append,
   Remove,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Check {
+pub(super) enum Check {
   Ok,
   Ignore,
   Fail,
@@ -546,7 +546,7 @@ enum Check {
 
 /// `Filters::Common::MutationRules::Checker`.
 #[derive(Debug)]
-struct MutationRules {
+pub(super) struct MutationRules {
   allow_all_routing: bool,
   allow_envoy: bool,
   disallow_system: bool,
@@ -557,7 +557,7 @@ struct MutationRules {
 }
 
 impl MutationRules {
-  fn new(r: &HeaderMutationRules) -> Result<Self, String> {
+  pub(super) fn new(r: &HeaderMutationRules) -> Result<Self, String> {
     let flag = |v: &Option<bool>| v.unwrap_or(false);
     Ok(Self {
       allow_all_routing: flag(&r.allow_all_routing.map(|v| v.value)),
@@ -570,7 +570,7 @@ impl MutationRules {
     })
   }
 
-  fn check(&self, op: Operation, name: &[u8], value: &[u8]) -> Check {
+  pub(super) fn check(&self, op: Operation, name: &[u8], value: &[u8]) -> Check {
     if self.allowed(op, name) && (op == Operation::Remove || Self::valid_value(name, value)) {
       Check::Ok
     } else if self.disallow_is_error {

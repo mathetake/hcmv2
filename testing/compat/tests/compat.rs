@@ -2355,6 +2355,121 @@ fn global_ratelimit_cases() -> Vec<Case> {
   ]
 }
 
+fn ext_proc_cases() -> Vec<Case> {
+  let get = |path: &str, extra: &str| req(path, &format!("Host: ep.example.com\r\n{extra}"));
+  let post = |path: &str, body: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\nHost: ep.example.com\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+      )
+      .as_bytes(),
+    )
+  };
+  let h2 = |path: &str, trailers: &[(&str, &str)]| H2Request {
+    method: "POST".to_string(),
+    authority: "ep.example.com".to_string(),
+    body: b"hello".to_vec(),
+    headers: vec![("x-drop".to_string(), "1".to_string())],
+    trailers: trailers
+      .iter()
+      .map(|(k, v)| (k.to_string(), v.to_string()))
+      .collect(),
+    ..H2Request::get(path)
+  };
+  let grpc = |path: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\nHost: ep.example.com\r\ncontent-type: application/grpc\r\nte: \
+         trailers\r\ncontent-length: 5\r\n\r\n\0\0\0\0\0"
+      )
+      .as_bytes(),
+    )
+  };
+  vec![
+    (
+      "ext_proc_continue",
+      vec![get("/ep/ok", "x-in: 1\r\n"), post("/ep/ok", "hello")],
+    ),
+    (
+      "ext_proc_mutate",
+      vec![
+        get("/ep/mutate", "x-in: 1\r\nx-remove-me: 1\r\n"),
+        post("/ep/mutate", "hello"),
+      ],
+    ),
+    (
+      "ext_proc_immediate",
+      vec![
+        get("/ep/immediate", ""),
+        get("/ep/resp-immediate", ""),
+        grpc("/ep/immediate-grpc"),
+        grpc("/ep/fail-grpc"),
+      ],
+    ),
+    (
+      "ext_proc_errors",
+      vec![
+        get("/ep/fail", ""),
+        get("/ep/close", ""),
+        get("/ep/http503", ""),
+        get("/ep/reset", ""),
+        get("/ep/bad", ""),
+        get("/ep/spurious", ""),
+        get("/ep/invalid", ""),
+        get("/ep/resp-invalid", ""),
+        get("/ep/resp-fail", ""),
+      ],
+    ),
+    (
+      "ext_proc_timeouts",
+      vec![
+        get("/ep/silent", ""),
+        get("/ep/resp-silent", ""),
+        get("/ep/slow", ""),
+      ],
+    ),
+    (
+      "ext_proc_fail_open",
+      vec![
+        get("/ep/open/fail", ""),
+        get("/ep/open/silent", ""),
+        get("/ep/open/spurious", ""),
+        get("/ep/open/reset", ""),
+        get("/ep/open/immediate", ""),
+        get("/ep/open/invalid", ""),
+        get("/ep/open/mutate", "x-in: 1\r\n"),
+      ],
+    ),
+    (
+      "ext_proc_route",
+      vec![
+        get("/ep/clear", ""),
+        get("/ep/replace", ""),
+        get("/ep/route/mutate", ""),
+        get("/ep/off/mutate", ""),
+        get("/ep/badmd/mutate", ""),
+        get("/ep/metadata", ""),
+        get("/ep/override", ""),
+        get("/ep/forward/x", "x-h2m-a: 1\r\ncookie: session=abc\r\n"),
+      ],
+    ),
+    (
+      "ext_proc_trailers",
+      vec![
+        Step::h2(vec![h2(
+          "/ep/trailers/x",
+          &[("x-rt", "1"), ("x-gone", "g")],
+        )]),
+        Step::h2(vec![h2("/ep/trailers/mutate", &[])]),
+        Step::h2(vec![h2("/ep/trailers/fail", &[("x-rt", "1")])]),
+        Step::h2(vec![h2("/ep/t/override", &[])]),
+        Step::h2(vec![h2("/ep/t/x", &[])]),
+      ],
+    ),
+  ]
+}
+
 fn header_to_metadata_cases() -> Vec<Case> {
   let get = |path: &str, extra: &str| req(path, &format!("Host: h2m.example.com\r\n{extra}"));
   vec![
@@ -3524,6 +3639,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(local_ratelimit_cases());
   cases.extend(global_ratelimit_cases());
   cases.extend(header_to_metadata_cases());
+  cases.extend(ext_proc_cases());
   cases.extend(rbac_cases());
   cases.extend(fault_cases());
   cases.extend(ext_authz_cases());
@@ -3836,6 +3952,7 @@ fn run_unit(
       "stream",
       "ext_authz_grpc",
       "global_ratelimit",
+      "ext_proc",
     ]
     .iter()
     .any(|p| kind.starts_with(p))

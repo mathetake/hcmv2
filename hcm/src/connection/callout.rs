@@ -356,7 +356,7 @@ impl Connection {
       self.outlier(id, OutlierResult::Timeout, 504);
     }
     if self.callouts.iter().any(|c| c.id == id && c.started) {
-      self.reset_started_callout(id);
+      self.reset_started_callout(id, "response_timeout".to_string());
     } else {
       let reply = super::router_reply(
         504,
@@ -447,6 +447,7 @@ impl Connection {
         headers,
         end_stream,
       } => {
+        self.set_http_stream_details(stream, filter, stream_id, "via_upstream".to_string());
         self.http_stream_event(stream, filter, stream_id, false, |f, cb| {
           f.on_http_stream_headers(cb, stream_id, &headers, end_stream)
         });
@@ -491,8 +492,8 @@ impl Connection {
     });
   }
 
-  /// The callout or HTTP stream was reset once its response started.
-  fn reset_started_callout(&mut self, id: UpstreamId) {
+  /// The callout or HTTP stream was reset once its response started, with `details`.
+  fn reset_started_callout(&mut self, id: UpstreamId, details: String) {
     if !self.callouts.iter().any(|c| c.id == id && c.streaming) {
       self.finish_callout(id, false, HttpCalloutResult::Reset);
       return;
@@ -501,6 +502,7 @@ impl Connection {
       return;
     };
     let stream_id = c.callout_id;
+    self.set_http_stream_details(c.stream, c.filter, stream_id, details);
     self.http_stream_event(c.stream, c.filter, stream_id, true, |f, cb| {
       f.on_http_stream_reset(cb, stream_id)
     });
@@ -539,7 +541,8 @@ impl Connection {
       self.outlier(id, OutlierResult::ConnectFailed, 0);
     }
     if self.callouts.iter().any(|c| c.id == id && c.started) {
-      self.reset_started_callout(id);
+      let details = format!("upstream_reset_after_response_started{{{reason}}}");
+      self.reset_started_callout(id, details.replace(char::is_whitespace, "_"));
       return;
     }
     let reply = upstream_reset_reply(status, reason, "", false, false);
@@ -572,6 +575,7 @@ impl Connection {
       return;
     };
     let (stream, filter, stream_id) = (c.stream, c.filter, c.callout_id);
+    self.set_http_stream_details(stream, filter, stream_id, reply.details.clone());
     let headers_only = body.is_empty();
     self.http_stream_event(stream, filter, stream_id, false, |f, cb| {
       f.on_http_stream_headers(cb, stream_id, &headers, headers_only)
@@ -596,6 +600,20 @@ impl Connection {
     self.filter_event(c.stream, c.filter, |f, cb| {
       f.on_http_callout_done(cb, callout_id, result)
     });
+  }
+
+  fn set_http_stream_details(
+    &mut self,
+    stream: StreamId,
+    filter: usize,
+    stream_id: u64,
+    details: String,
+  ) {
+    if let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) {
+      s.chain
+        .state_mut()
+        .set_http_stream_details(filter, stream_id, details);
+    }
   }
 
   /// Runs `hook` for an HTTP stream of the filter at `filter` if the filter has yet to hear the

@@ -18,7 +18,7 @@ use crate::metrics::{Counter, Gauge};
 use crate::router::matcher::HeaderMatcher;
 use crate::router::mutation::HeaderMutations;
 use crate::router::{fractional_percent, simple_atoi_u64, RouteConfig};
-use crate::timers::{TimerService, Wake};
+use crate::timers::{TimerService, Timers};
 use crate::{runtime, with};
 use envoy_types::pb::envoy::config::core::v3::HeaderValueOption;
 use envoy_types::pb::envoy::extensions::filters::common::fault::v3::fault_delay::FaultDelaySecifier;
@@ -364,22 +364,6 @@ impl Stats {
       faults_overflow: counter("faults_overflow"),
       active_faults: ctx.gauge("fault.active_faults"),
     }
-  }
-}
-
-/// Starts and cancels the delay timers.
-trait Timers: Send + Sync {
-  fn schedule(&self, after: Duration, waker: Arc<dyn Wake>, event_id: u64) -> u64;
-  fn cancel(&self, handle: u64);
-}
-
-impl Timers for TimerService {
-  fn schedule(&self, after: Duration, waker: Arc<dyn Wake>, event_id: u64) -> u64 {
-    TimerService::schedule(self, after, waker, event_id)
-  }
-
-  fn cancel(&self, handle: u64) {
-    TimerService::cancel(self, handle)
   }
 }
 
@@ -745,7 +729,7 @@ mod tests {
   use crate::config_env::scoped;
   use crate::config_env::tests::FakeConfigEnv;
   use crate::downstream::tests::FakeConnection;
-  use crate::filters::testing::FakeCallbacks;
+  use crate::filters::testing::{FakeCallbacks, FakeTimers};
   use crate::metrics::Update;
   use crate::runtime::tests::{with_values, Value as RuntimeValue};
   use envoy_types::pb::envoy::config::core::v3::HeaderValue;
@@ -756,24 +740,6 @@ mod tests {
   use envoy_types::pb::envoy::extensions::filters::http::fault::v3::fault_abort::HeaderAbort;
   use envoy_types::pb::envoy::r#type::matcher::v3::RegexMatcher;
   use envoy_types::pb::google::protobuf::{Duration as ProtoDuration, UInt32Value};
-
-  #[derive(Default)]
-  struct FakeTimers {
-    scheduled: Mutex<Vec<(Duration, u64)>>,
-    canceled: Mutex<Vec<u64>>,
-  }
-
-  impl Timers for FakeTimers {
-    fn schedule(&self, after: Duration, _: Arc<dyn Wake>, event_id: u64) -> u64 {
-      let mut s = self.scheduled.lock().unwrap();
-      s.push((after, event_id));
-      s.len() as u64
-    }
-
-    fn cancel(&self, handle: u64) {
-      self.canceled.lock().unwrap().push(handle);
-    }
-  }
 
   fn percent(numerator: u32) -> Option<FractionalPercent> {
     Some(with(|p: &mut FractionalPercent| p.numerator = numerator))

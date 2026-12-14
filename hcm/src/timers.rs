@@ -12,6 +12,22 @@ pub trait Wake: Send + Sync {
   fn wake(&self, event_id: u64);
 }
 
+/// Starts and cancels timers: the [`TimerService`], or a fake in tests.
+pub trait Timers: Send + Sync {
+  fn schedule(&self, after: Duration, waker: Arc<dyn Wake>, event_id: u64) -> u64;
+  fn cancel(&self, handle: u64);
+}
+
+impl Timers for TimerService {
+  fn schedule(&self, after: Duration, waker: Arc<dyn Wake>, event_id: u64) -> u64 {
+    TimerService::schedule(self, after, waker, event_id)
+  }
+
+  fn cancel(&self, handle: u64) {
+    TimerService::cancel(self, handle)
+  }
+}
+
 pub struct TimerService {
   state: Mutex<State>,
   changed: Condvar,

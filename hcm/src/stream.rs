@@ -443,6 +443,9 @@ pub struct StreamState {
   pub http_stream_ops: Vec<HttpStreamOp>,
   /// The HTTP streams whose filters have not heard their end, as (filter index, stream ID).
   pub http_streams: Vec<(usize, u64)>,
+  /// The response code details of each HTTP stream's async stream, as (filter index, stream ID,
+  /// details), as of its last response event.
+  pub http_stream_details: Vec<(usize, u64, String)>,
   /// Set once the stream's span, the null tracer's, started.
   pub tracing: Option<crate::tracing::StreamTracing>,
 }
@@ -620,6 +623,21 @@ impl StreamState {
     let before = self.http_streams.len();
     self.http_streams.retain(|s| *s != (filter, stream_id));
     self.http_streams.len() != before
+  }
+
+  pub fn set_http_stream_details(&mut self, filter: usize, stream_id: u64, details: String) {
+    self
+      .http_stream_details
+      .retain(|(f, id, _)| (*f, *id) != (filter, stream_id));
+    self.http_stream_details.push((filter, stream_id, details));
+  }
+
+  pub fn http_stream_details(&self, filter: usize, stream_id: u64) -> Option<&str> {
+    self
+      .http_stream_details
+      .iter()
+      .find(|(f, id, _)| (*f, *id) == (filter, stream_id))
+      .map(|(_, _, d)| d.as_str())
   }
 
   pub fn http_stream_live(&self, filter: usize, stream_id: u64) -> bool {

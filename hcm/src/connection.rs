@@ -5400,6 +5400,16 @@ mod tests {
     fn log(&self, s: &str) {
       self.log.lock().unwrap().push(s.to_string());
     }
+
+    fn log_details(&self, cb: &dyn FilterCallbacks, stream_id: u64) {
+      let asked = cb
+        .headers(HeaderKind::RequestHeaders)
+        .is_some_and(|h| h.contains(b"x-stream-details"));
+      if asked {
+        let details = cb.http_stream_details(stream_id);
+        self.log(&format!("stream_details({stream_id}, {details:?})"));
+      }
+    }
   }
 
   impl HttpFilter for TestFilter {
@@ -5621,6 +5631,7 @@ mod tests {
         "stream_headers({stream_id}, {}, {end_stream}, {names:?})",
         String::from_utf8_lossy(headers.get(b":status").unwrap_or_default())
       ));
+      self.log_details(cb, stream_id);
       let request = cb.headers(HeaderKind::RequestHeaders).unwrap();
       let reset = request.get(b"x-stream-reset") == Some(b"headers");
       let late = request.contains(b"x-stream-late");
@@ -5663,6 +5674,7 @@ mod tests {
 
     fn on_http_stream_reset(&mut self, cb: &mut dyn FilterCallbacks, stream_id: u64) {
       self.log(&format!("stream_reset({stream_id})"));
+      self.log_details(cb, stream_id);
       cb.send_local_reply(LocalReply {
         status: 403,
         details: "stream".to_string(),
@@ -11745,6 +11757,44 @@ mod tests {
       assert_eq!(
         logged(&log)[2 ..],
         ["stream_data(1, ab, false)", "stream_reset(1)"]
+      );
+    }
+
+    #[test]
+    fn a_stream_s_details_say_who_answered() {
+      let details = |log: &Arc<Mutex<Vec<String>>>| -> Vec<String> {
+        logged(log)
+          .into_iter()
+          .filter(|l| l.starts_with("stream_details"))
+          .collect()
+      };
+      let (mut c, log, _) = streaming("x-stream-details: 1\r\n");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      c.on_upstream_close(1);
+      assert_eq!(
+        details(&log),
+        [
+          "stream_details(1, Some(\"via_upstream\"))",
+          "stream_details(1, \
+           Some(\"upstream_reset_after_response_started{connection_termination}\"))",
+        ]
+      );
+
+      let (mut c, log, _) = streaming("x-stream-details: 1\r\n");
+      c.on_upstream_failure(1, UpstreamFailure::Overflow, "");
+      assert_eq!(
+        details(&log),
+        ["stream_details(1, Some(\"upstream_reset_before_response_started{overflow}\"))"]
+      );
+
+      let (mut c, log, actions) = streaming("x-stream-details: 1\r\nx-stream-timeout: 50\r\n");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", false);
+      c.on_timer(timer(&actions, 50).unwrap());
+      assert_eq!(
+        details(&log)[1 ..],
+        ["stream_details(1, Some(\"response_timeout\"))"]
       );
     }
 
