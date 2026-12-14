@@ -135,8 +135,12 @@ impl BodyDecoder {
         State::Done => break,
         State::Length(remaining) => {
           let n = (*remaining).min(rest.len() as u64) as usize;
-          data.extend_from_slice(&rest[.. n]);
-          consumed += n;
+          if consumed == 0 && n == rest.len() {
+            data = std::mem::take(buf);
+          } else {
+            data.extend_from_slice(&rest[.. n]);
+            consumed += n;
+          }
           *remaining -= n as u64;
           if *remaining == 0 {
             self.state = State::Done;
@@ -144,16 +148,24 @@ impl BodyDecoder {
           break;
         },
         State::UntilClose => {
-          data.extend_from_slice(rest);
-          consumed += rest.len();
+          if consumed == 0 {
+            data = std::mem::take(buf);
+          } else {
+            data.extend_from_slice(rest);
+            consumed += rest.len();
+          }
           if eof {
             self.state = State::Done;
           }
           break;
         },
         State::Raw => {
-          data.extend_from_slice(rest);
-          consumed += rest.len();
+          if consumed == 0 {
+            data = std::mem::take(buf);
+          } else {
+            data.extend_from_slice(rest);
+            consumed += rest.len();
+          }
           break;
         },
         State::Chunked(chunk) => match chunk {
@@ -305,6 +317,16 @@ pub fn encode_data(framing: Framing, data: &[u8], end_stream: bool, out: &mut Ve
   }
 }
 
+/// [`encode_data`] for data the caller owns, which an empty `out` takes whole where the framing
+/// adds nothing to it.
+pub fn encode_data_owned(framing: Framing, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {
+  if out.is_empty() && matches!(framing, Framing::Length(_) | Framing::UntilClose) {
+    *out = data;
+  } else {
+    encode_data(framing, &data, end_stream, out);
+  }
+}
+
 /// Encodes trailers, which end the message. They are only representable with chunked framing.
 /// Unless `enabled`, they end the body without being sent, as Envoy does without
 /// `enable_trailers`.
@@ -361,6 +383,50 @@ mod tests {
       data: d.to_vec(),
       end_stream,
     }
+  }
+
+  #[test]
+  fn a_body_that_fills_the_buffer_is_handed_over_whole() {
+    let mut d = BodyDecoder::new(Framing::Length(6), false).unwrap();
+    let mut buf = b"abcd".to_vec();
+    assert_eq!(
+      d.decode(&mut buf, false).unwrap(),
+      vec![data(b"abcd", false)]
+    );
+    assert!(buf.is_empty());
+    let mut buf = b"efGET /".to_vec();
+    assert_eq!(
+      d.decode(&mut buf, false).unwrap(),
+      vec![data(b"ef", false), data(b"", true)]
+    );
+    assert_eq!(buf, b"GET /");
+  }
+
+  #[test]
+  fn raw_and_until_close_bodies_empty_the_buffer() {
+    let mut d = BodyDecoder::new(Framing::UntilClose, false).unwrap();
+    let mut buf = b"xyz".to_vec();
+    assert_eq!(
+      d.decode(&mut buf, false).unwrap(),
+      vec![data(b"xyz", false)]
+    );
+    assert!(buf.is_empty());
+    assert_eq!(d.decode(&mut buf, true).unwrap(), vec![data(b"", true)]);
+  }
+
+  #[test]
+  fn owned_data_moves_into_an_empty_output_only_without_framing_bytes() {
+    let mut out = Vec::new();
+    encode_data_owned(Framing::Length(2), b"ab".to_vec(), false, &mut out);
+    assert_eq!(out, b"ab");
+    encode_data_owned(Framing::Length(2), b"cd".to_vec(), false, &mut out);
+    assert_eq!(out, b"abcd");
+    let mut out = Vec::new();
+    encode_data_owned(Framing::Chunked, b"ab".to_vec(), true, &mut out);
+    assert_eq!(out, b"2\r\nab\r\n0\r\n\r\n");
+    let mut out = Vec::new();
+    encode_data_owned(Framing::None, b"ab".to_vec(), false, &mut out);
+    assert!(out.is_empty());
   }
 
   #[test]

@@ -187,6 +187,9 @@ impl Default for Settings {
   }
 }
 
+/// A write this big is kept as it is rather than copied into the one before it.
+const MERGE_LIMIT: usize = 4096;
+
 pub struct Shared {
   pub settings: Settings,
   pub routes: Routes,
@@ -1993,7 +1996,7 @@ impl Connection {
       .stats
       .add(Stat::DownstreamCxTxBytesTotal, bytes.len() as u64);
     match self.actions.last_mut() {
-      Some(Action::Downstream(b)) => b.extend_from_slice(&bytes),
+      Some(Action::Downstream(b)) if bytes.len() < MERGE_LIMIT => b.extend_from_slice(&bytes),
       _ => self.actions.push(Action::Downstream(bytes)),
     }
   }
@@ -2083,7 +2086,9 @@ impl Connection {
       Upstream::Ready { id } => {
         let id = *id;
         match self.actions.last_mut() {
-          Some(Action::Upstream { id: last, bytes: b }) if *last == id => {
+          Some(Action::Upstream { id: last, bytes: b })
+            if *last == id && bytes.len() < MERGE_LIMIT =>
+          {
             b.extend_from_slice(&bytes)
           },
           _ => self.actions.push(Action::Upstream { id, bytes }),
@@ -2099,7 +2104,9 @@ impl Connection {
       return;
     }
     match self.actions.last_mut() {
-      Some(Action::Upstream { id: last, bytes: b }) if *last == id => b.extend_from_slice(&bytes),
+      Some(Action::Upstream { id: last, bytes: b }) if *last == id && bytes.len() < MERGE_LIMIT => {
+        b.extend_from_slice(&bytes)
+      },
       _ => self.actions.push(Action::Upstream { id, bytes }),
     }
   }
@@ -3146,11 +3153,14 @@ impl Connection {
             }
           }
           if !retry_pending {
-            self.client.encode_request_data(&data, end_stream, &mut buf);
+            let len = data.len() as u64;
+            self
+              .client
+              .encode_request_data_owned(data, end_stream, &mut buf);
             if stream.held.is_some() {
-              stream.held_body += data.len() as u64;
+              stream.held_body += len;
             } else if let Some(r) = stream.chain.state_mut().info.try_log_mut() {
-              r.bytes_sent += data.len() as u64;
+              r.bytes_sent += len;
             }
           }
           true
@@ -3242,9 +3252,10 @@ impl Connection {
           false
         },
         ChainOutput::ResponseData { data, end_stream } => {
-          self.codec.encode_data(id, &data, end_stream, &mut buf);
+          let len = data.len() as u64;
+          self.codec.encode_data_owned(id, data, end_stream, &mut buf);
           let info = &mut stream.chain.state_mut().info;
-          info.bytes_sent += data.len() as u64;
+          info.bytes_sent += len;
           if end_stream && !multiplexed {
             info.timing.last_downstream_tx = Some(self.shared.env.monotonic_nanos());
           }
@@ -19083,6 +19094,12 @@ content-length: 10
       );
     }
 
+    fn body_response(n: usize) -> Vec<u8> {
+      let mut r = format!("HTTP/1.1 200 OK\r\ncontent-length: {n}\r\n\r\n").into_bytes();
+      r.extend(std::iter::repeat_n(b'y', n));
+      r
+    }
+
     /// Where a plain GET and a GET with 30 headers allocate: `PERF_TRACE=1` with the benchmark.
     #[test]
     #[ignore]
@@ -19099,7 +19116,17 @@ content-length: 10
           )
           .into_bytes(),
         ),
+        ("post 64k", {
+          let mut r = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 65536\r\n\r\n".to_vec();
+          r.extend(std::iter::repeat_n(b'x', 65536));
+          r
+        }),
       ] {
+        let response = if name == "post 64k" {
+          body_response(65536)
+        } else {
+          OK.to_vec()
+        };
         let (mut c, ..) =
           connection_with_chain(vec![Behavior::Pass], route_to("backend"), test_settings());
         c.start();
@@ -19108,7 +19135,7 @@ content-length: 10
           id += 1;
           c.on_downstream_data(&request, false);
           c.on_upstream_ready(id);
-          c.on_upstream_data(id, OK, false);
+          c.on_upstream_data(id, &response, false);
         };
         for _ in 0 .. 50 {
           round(&mut c);
@@ -19133,11 +19160,6 @@ content-length: 10
         let mut r =
           format!("POST / HTTP/1.1\r\nhost: h\r\ncontent-length: {n}\r\n\r\n").into_bytes();
         r.extend(std::iter::repeat_n(b'x', n));
-        r
-      };
-      let body_response = |n: usize| {
-        let mut r = format!("HTTP/1.1 200 OK\r\ncontent-length: {n}\r\n\r\n").into_bytes();
-        r.extend(std::iter::repeat_n(b'y', n));
         r
       };
       measure("get", vec![Behavior::Pass], GET, OK);

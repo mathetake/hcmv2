@@ -63,6 +63,13 @@ impl UpstreamCodec {
     }
   }
 
+  pub fn encode_request_data_owned(&mut self, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {
+    match self {
+      UpstreamCodec::Http1(c) => c.encode_request_data_owned(data, end_stream, out),
+      UpstreamCodec::Http2(c) => c.encode_request_data(&data, end_stream, out),
+    }
+  }
+
   pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {
     match self {
       UpstreamCodec::Http1(c) => c.encode_request_trailers(trailers, out),

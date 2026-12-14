@@ -1482,8 +1482,14 @@ pub(crate) mod alloc_count {
     static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
   }
 
+  static MIN_TRACED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+  fn min_traced() -> usize {
+    MIN_TRACED.load(Ordering::Relaxed)
+  }
+
   fn record(size: usize) {
-    if !TRACING.load(Ordering::Relaxed) || BUSY.replace(true) {
+    if !TRACING.load(Ordering::Relaxed) || size < min_traced() || BUSY.replace(true) {
       return;
     }
     let trace = std::backtrace::Backtrace::force_capture().to_string();
@@ -1547,6 +1553,11 @@ pub(crate) mod alloc_count {
 
   /// Runs `f` and prints the places that allocated most.
   pub fn trace(rounds: u64, f: impl FnOnce()) {
+    let min = std::env::var("PERF_MIN_BYTES")
+      .ok()
+      .and_then(|v| v.parse().ok())
+      .unwrap_or(0);
+    MIN_TRACED.store(min, Ordering::Relaxed);
     TRACING.store(true, Ordering::Relaxed);
     f();
     TRACING.store(false, Ordering::Relaxed);

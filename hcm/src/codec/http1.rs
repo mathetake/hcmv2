@@ -312,6 +312,10 @@ impl Default for Http1Server {
 }
 
 impl Http1Server {
+  pub fn encode_data_owned(&mut self, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {
+    body::encode_data_owned(self.response_framing, data, end_stream, out);
+  }
+
   pub fn new(max_headers: usize, max_header_bytes: usize) -> Self {
     Self {
       buf: Vec::new(),
@@ -882,6 +886,10 @@ impl Http1Client {
 
   pub fn encode_request_data(&mut self, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
     body::encode_data(self.request_framing, data, end_stream, out);
+  }
+
+  pub fn encode_request_data_owned(&mut self, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {
+    body::encode_data_owned(self.request_framing, data, end_stream, out);
   }
 
   pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {

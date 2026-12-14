@@ -143,6 +143,19 @@ impl DownstreamCodec {
     }
   }
 
+  pub fn encode_data_owned(
+    &mut self,
+    _stream: StreamId,
+    data: Vec<u8>,
+    end_stream: bool,
+    out: &mut Vec<u8>,
+  ) {
+    match self {
+      DownstreamCodec::Http1(c) => c.encode_data_owned(data, end_stream, out),
+      DownstreamCodec::Stream(s) => s.output.push(StreamOutput::Data { data, end_stream }),
+    }
+  }
+
   pub fn encode_data(
     &mut self,
     stream: StreamId,
