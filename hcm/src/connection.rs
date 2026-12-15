@@ -15732,6 +15732,38 @@ mod tests {
       assert_eq!(point.checks.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
+    #[test]
+    fn the_negotiated_protocol_picks_the_codec_of_auto_before_the_preface_does() {
+      for (alpn, first, http2) in [
+        ("", &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..], true),
+        ("", GET, false),
+        ("h2", GET, true),
+        ("http/1.1", &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..], false),
+      ] {
+        let (shared, ..) = shared_with_chain(
+          vec![Behavior::Pass],
+          route_to("backend"),
+          settings(Overload::default()),
+        );
+        let mut m = ConnectionManager::new(shared);
+        let mut d = FakeConnection::default();
+        crate::downstream::scoped(&mut d, || {
+          m.start();
+          m.set_downstream(crate::request_headers::DownstreamConnection {
+            negotiated_protocol: alpn.into(),
+            ..Default::default()
+          });
+          m.on_downstream_data(first, false);
+        });
+        let total = |id: Stat| d.metrics.iter().filter(|(i, _)| *i == id as usize).count();
+        assert_eq!(
+          total(Stat::DownstreamCxHttp2Total),
+          usize::from(http2),
+          "{alpn:?} {first:?}"
+        );
+      }
+    }
+
     fn shedding_from(check: u32) -> Arc<FakePoint> {
       Arc::new(FakePoint {
         shed_from: Some(check),

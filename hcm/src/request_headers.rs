@@ -28,6 +28,8 @@ pub struct DownstreamConnection {
   pub id: u64,
   /// The SNI of a TLS connection.
   pub requested_server_name: Arc<str>,
+  /// The application protocol that the TLS handshake negotiated, empty if none.
+  pub negotiated_protocol: Arc<str>,
   /// What the handshake of a TLS connection settled.
   pub certificates: Option<Arc<Certificates>>,
   /// The listener's `traffic_direction` is `OUTBOUND`.

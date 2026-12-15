@@ -471,6 +471,10 @@ impl HcmFilter {
       .get_requested_server_name()
       .map(|s| String::from_utf8_lossy(s.as_slice()).into())
       .unwrap_or_default();
+    downstream.negotiated_protocol = envoy
+      .negotiated_protocol(0)
+      .map(|p| String::from_utf8_lossy(p.as_slice()).into())
+      .unwrap_or_default();
     downstream.peer_certificate_presented = downstream.ssl
       && envoy
         .get_attribute_bool(abi::envoy_dynamic_module_type_attribute_id::ConnectionMtls)

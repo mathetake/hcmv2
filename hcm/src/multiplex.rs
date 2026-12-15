@@ -1322,7 +1322,12 @@ impl ConnectionManager {
       let http2 = match self.shared.settings.codec_type {
         CodecType::Http2 => true,
         CodecType::Http1 => false,
-        CodecType::Auto => data.starts_with(CLIENT_MAGIC_PREFIX),
+        // `ConnectionManagerUtility::determineNextProtocol`: the negotiated protocol, if any, else
+        // the preface.
+        CodecType::Auto => match &*self.downstream().negotiated_protocol {
+          "" => data.starts_with(CLIENT_MAGIC_PREFIX),
+          protocol => protocol == "h2",
+        },
       };
       if let (true, Protocol::Http1(c)) = (http2, &mut self.protocol) {
         if !c.is_closed() {
