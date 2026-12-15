@@ -263,20 +263,9 @@ impl Core {
     self.alive() && self.opened < MAX_STREAMS_PER_CONNECTION && self.waiting.is_empty()
   }
 
-  /// What to write, joined.
-  fn take_output(&mut self) -> Vec<u8> {
-    let mut parts = self.wire.take();
-    match parts.len() {
-      0 => Vec::new(),
-      1 => parts.pop().unwrap_or_default().into_vec(),
-      _ => {
-        let mut out = Vec::new();
-        for p in parts {
-          p.copy_to(&mut out);
-        }
-        out
-      },
-    }
+  /// What to write: the frames, with the body pieces in them as they are.
+  fn take_output(&mut self) -> Body {
+    self.wire.take().pop().unwrap_or_default()
   }
 
   /// Opens a stream for a request, which waits if the peer's limit of streams is reached.
@@ -1299,7 +1288,7 @@ impl Http2Session {
   }
 
   /// What the connection has to write.
-  pub fn flush(&self) -> Vec<u8> {
+  pub fn flush(&self) -> Body {
     self.core.borrow_mut().take_output()
   }
 
@@ -1363,19 +1352,22 @@ impl Http2Client {
   }
 
   pub fn encode_request_data(&mut self, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
-    self.encode_request_body(data.into(), end_stream, out);
+    self
+      .encode_request_body(data.into(), end_stream)
+      .write_to(out);
   }
 
-  /// [`Http2Client::encode_request_data`] of a body piece, which goes out as it is.
-  pub fn encode_request_body(&mut self, data: Body, end_stream: bool, out: &mut Vec<u8>) {
+  /// [`Http2Client::encode_request_data`] of a body piece, which goes out as it is: returns what to
+  /// write, the piece in it not copied.
+  pub fn encode_request_body(&mut self, data: Body, end_stream: bool) -> Body {
     if !self.started {
       self.held.push(Held::Data(data, end_stream));
-      return;
+      return Body::default();
     }
     if let Some(core) = self.core.as_ref() {
       core.borrow_mut().send_data(self.id, data, end_stream);
     }
-    self.flush(out);
+    self.take_output()
   }
 
   pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {
@@ -1389,25 +1381,25 @@ impl Http2Client {
     self.flush(out);
   }
 
-  /// The connection is ready: the client starts it and sends what it held.
-  pub fn start(&mut self, out: &mut Vec<u8>) {
+  /// The connection is ready: the client starts it and sends what it held, which it returns.
+  pub fn start(&mut self) -> Body {
     if self.started {
-      return;
+      return Body::default();
     }
     self.started = true;
     self.core = Some(Rc::new(RefCell::new(Core::new(&self.settings))));
-    self.send_held(out);
+    self.send_held()
   }
 
   /// The connection is ready with the session of its stream before: the client sends what it
-  /// held on it.
-  pub fn resume(&mut self, session: Http2Session, out: &mut Vec<u8>) {
+  /// held on it, which it returns.
+  pub fn resume(&mut self, session: Http2Session) -> Body {
     if self.started {
-      return;
+      return Body::default();
     }
     self.started = true;
     self.core = Some(session.core);
-    self.send_held(out);
+    self.send_held()
   }
 
   /// Whether the response ended, and whether the stream failed.
@@ -1439,7 +1431,7 @@ impl Http2Client {
 
   /// Gives the session for the connection's next stream once its stream ended well, with what the
   /// codec still has to write in `out`.
-  pub fn park(&mut self, out: &mut Vec<u8>) -> Option<Http2Session> {
+  pub fn park(&mut self, out: &mut Body) -> Option<Http2Session> {
     if !self.reusable() {
       return None;
     }
@@ -1447,7 +1439,7 @@ impl Http2Client {
     {
       let mut c = core.borrow_mut();
       c.release(std::mem::take(&mut self.id));
-      out.append(&mut c.take_output());
+      out.append(c.take_output());
       if !c.alive() {
         return None;
       }
@@ -1455,7 +1447,7 @@ impl Http2Client {
     Some(Http2Session { core })
   }
 
-  fn send_held(&mut self, out: &mut Vec<u8>) {
+  fn send_held(&mut self) -> Body {
     for held in std::mem::take(&mut self.held) {
       match held {
         Held::Headers(h, end_stream) => self.send_headers(&h, end_stream),
@@ -1471,7 +1463,7 @@ impl Http2Client {
         },
       }
     }
-    self.flush(out);
+    self.take_output()
   }
 
   fn send_headers(&mut self, headers: &HeaderMap, end_stream: bool) {
@@ -1492,9 +1484,7 @@ impl Http2Client {
   }
 
   fn flush(&mut self, out: &mut Vec<u8>) {
-    if let Some(core) = self.core.as_ref() {
-      out.append(&mut core.borrow_mut().take_output());
-    }
+    self.take_output().write_to(out);
   }
 
   /// Bytes from the upstream; `end_stream` says the connection closed.
@@ -1504,8 +1494,9 @@ impl Http2Client {
     }
   }
 
-  /// What the codec wrote that the upstream still has to get, such as window updates.
-  pub fn take_output(&mut self) -> Vec<u8> {
+  /// What the codec wrote that the upstream still has to get, such as window updates and the body
+  /// pieces the windows let go.
+  pub fn take_output(&mut self) -> Body {
     self
       .core
       .as_ref()
@@ -1630,9 +1621,9 @@ mod tests {
     let mut c = Http2Client::new(&Http2Settings::default());
     let mut out = Vec::new();
     c.encode_request_headers(&request(method), end_stream, &mut out);
-    c.start(&mut out);
+    c.start().write_to(&mut out);
     c.dispatch(&settings(peer_settings), false);
-    out.append(&mut c.take_output());
+    out.append(&mut c.take_output().into_vec());
     (c, out)
   }
 
@@ -1753,10 +1744,10 @@ mod tests {
     let mut c = Http2Client::new(&Http2Settings::default());
     let mut out = Vec::new();
     c.encode_request_headers(&request("GET"), true, &mut out);
-    c.start(&mut out);
+    c.start().write_to(&mut out);
     c.dispatch(&frame(PING, 0, 0, &[0; 8]), false);
     assert_eq!(events(&mut c), [BAD]);
-    assert_eq!(kinds(&c.take_output()), [(GOAWAY, 0)]);
+    assert_eq!(kinds(&c.take_output().into_vec()), [(GOAWAY, 0)]);
     assert!(!c.reusable());
     assert!(!c.session().unwrap().can_open());
   }
@@ -1767,7 +1758,7 @@ mod tests {
     c.dispatch(&frame(PING, 0, 0, b"12345678"), false);
     c.dispatch(&frame(PING, ACK, 0, b"12345678"), false);
     assert_eq!(
-      frames(&c.take_output()),
+      frames(&c.take_output().into_vec()),
       [(PING, ACK, 0, b"12345678".to_vec())]
     );
     for bad in [frame(PING, 0, 1, b"12345678"), frame(PING, 0, 0, b"1234")] {
@@ -1801,12 +1792,12 @@ mod tests {
     let mut second = Http2Client::new(&Http2Settings::default());
     let mut out = Vec::new();
     second.encode_request_headers(&request("GET"), true, &mut out);
-    second.resume(session.clone(), &mut out);
+    second.resume(session.clone()).write_to(&mut out);
     assert!(kinds(&out).is_empty(), "the second request waits");
     assert!(!session.can_open());
     let mut peer = Peer::new();
     first.dispatch(&peer.headers(1, END_STREAM, &[(":status", "204")]), false);
-    assert_eq!(kinds(&second.take_output()), [(HEADERS, 3)]);
+    assert_eq!(kinds(&second.take_output().into_vec()), [(HEADERS, 3)]);
     assert!(session.can_open());
     second.dispatch(&peer.headers(3, END_STREAM, &[(":status", "200")]), false);
     assert_eq!(
@@ -1824,11 +1815,11 @@ mod tests {
     let session = first.session().unwrap();
     let mut second = Http2Client::new(&Http2Settings::default());
     second.encode_request_headers(&request("GET"), true, &mut Vec::new());
-    second.resume(session.clone(), &mut Vec::new());
+    second.resume(session.clone());
     drop(second);
     assert!(session.can_open());
     drop(first);
-    assert_eq!(kinds(&session.flush()), [(RST_STREAM, 1)]);
+    assert_eq!(kinds(&session.flush().into_vec()), [(RST_STREAM, 1)]);
   }
 
   #[test]
@@ -1837,19 +1828,69 @@ mod tests {
     let body = Body::Shared(bytes::Bytes::from_static(
       b"0123456789abcdefghijklmnopqrstuvwxy",
     ));
-    let mut out = Vec::new();
-    c.encode_request_body(body, true, &mut out);
+    let out = c.encode_request_body(body, true).into_vec();
     assert_eq!(frames(&out), [(DATA, 0, 1, b"0123456789".to_vec())]);
     c.dispatch(&u32_frame(WINDOW_UPDATE, 1, 20), false);
     assert_eq!(
-      frames(&c.take_output()),
+      frames(&c.take_output().into_vec()),
       [(DATA, 0, 1, b"abcdefghijklmnopqrst".to_vec())]
     );
     c.dispatch(&u32_frame(WINDOW_UPDATE, 1, 100), false);
     assert_eq!(
-      frames(&c.take_output()),
+      frames(&c.take_output().into_vec()),
       [(DATA, END_STREAM, 1, b"uvwxy".to_vec())]
     );
+  }
+
+  /// Whether one of the pieces of `out` is `piece` itself, not a copy of it.
+  fn shares(out: &Body, piece: &[u8]) -> bool {
+    out
+      .parts()
+      .any(|p| std::ptr::eq(p.as_ptr(), piece.as_ptr()) && p.len() == piece.len())
+  }
+
+  #[test]
+  fn a_request_body_goes_out_in_the_pieces_it_came_in() {
+    static BODY: &[u8] = b"0123456789abcdefghij";
+    let (mut c, _) = started("POST", false, &[(0x4, 10)]);
+    let out = c.encode_request_body(Body::Shared(bytes::Bytes::from_static(BODY)), true);
+    assert!(shares(&out, &BODY[.. 10]));
+    assert_eq!(
+      frames(&out.into_vec()),
+      [(DATA, 0, 1, BODY[.. 10].to_vec())]
+    );
+    // What the windows let go later is not copied either.
+    c.dispatch(&u32_frame(WINDOW_UPDATE, 1, 20), false);
+    let out = c.take_output();
+    assert!(shares(&out, &BODY[10 ..]));
+    assert_eq!(
+      frames(&out.into_vec()),
+      [(DATA, END_STREAM, 1, BODY[10 ..].to_vec())]
+    );
+  }
+
+  #[test]
+  fn an_empty_end_of_a_request_body_is_a_frame_of_its_own() {
+    let (mut c, _) = started("POST", false, &[]);
+    let out = c.encode_request_body(Body::default(), true);
+    assert!(matches!(out, Body::Owned(_)));
+    assert_eq!(frames(&out.into_vec()), [(DATA, END_STREAM, 1, Vec::new())]);
+    assert!(c.take_output().is_empty());
+  }
+
+  #[test]
+  fn a_held_request_body_goes_out_as_it_is_once_the_connection_is_ready() {
+    static BODY: &[u8] = b"held body";
+    let mut c = Http2Client::new(&Http2Settings::default());
+    c.encode_request_headers(&request("POST"), false, &mut Vec::new());
+    let held = c.encode_request_body(Body::Shared(bytes::Bytes::from_static(BODY)), true);
+    assert!(held.is_empty());
+    let out = c.start();
+    assert!(shares(&out, BODY));
+    let f = frames(&out.into_vec());
+    assert_eq!(f.last(), Some(&(DATA, END_STREAM, 1, BODY.to_vec())));
+    // Starting again writes nothing.
+    assert!(c.start().is_empty());
   }
 
   #[test]
@@ -1861,7 +1902,7 @@ mod tests {
     assert!(kinds(&out).is_empty());
     c.dispatch(&settings(&[(0x4, 100)]), false);
     assert_eq!(
-      kinds(&c.take_output()),
+      kinds(&c.take_output().into_vec()),
       [(SETTINGS, 0), (DATA, 1), (HEADERS, 1)]
     );
   }
@@ -1872,7 +1913,7 @@ mod tests {
     let session = first.session().unwrap();
     let mut second = Http2Client::new(&Http2Settings::default());
     second.encode_request_headers(&request("POST"), false, &mut Vec::new());
-    second.resume(session.clone(), &mut Vec::new());
+    second.resume(session.clone());
     let mut out = Vec::new();
     first.encode_request_data(&vec![b'a'; 65_535], false, &mut out);
     second.encode_request_data(b"b", true, &mut out);
@@ -1883,7 +1924,7 @@ mod tests {
     );
     first.dispatch(&u32_frame(WINDOW_UPDATE, 0, 10), false);
     assert_eq!(
-      frames(&session.flush()),
+      frames(&session.flush().into_vec()),
       [
         (DATA, END_STREAM, 3, b"b".to_vec()),
         (DATA, END_STREAM, 1, b"c".to_vec())
@@ -1896,7 +1937,7 @@ mod tests {
     let (c, _) = started("POST", false, &[]);
     let session = c.session().unwrap();
     drop(c);
-    assert_eq!(rst(&session.flush()), Some((1, CANCEL)));
+    assert_eq!(rst(&session.flush().into_vec()), Some((1, CANCEL)));
 
     let (mut c, _) = started("GET", true, &[]);
     let session = c.session().unwrap();
@@ -1905,7 +1946,7 @@ mod tests {
       false,
     );
     drop(c);
-    assert_eq!(kinds(&session.flush()), []);
+    assert_eq!(kinds(&session.flush().into_vec()), []);
   }
 
   #[test]
@@ -1915,22 +1956,22 @@ mod tests {
       &Peer::new().headers(1, END_STREAM, &[(":status", "200")]),
       false,
     );
-    let mut out = Vec::new();
+    let mut out = Body::default();
     let session = c.park(&mut out).expect("the connection goes on");
-    assert_eq!(rst(&out), Some((1, CANCEL)));
+    assert_eq!(rst(&out.into_vec()), Some((1, CANCEL)));
     assert!(session.can_open());
   }
 
   #[test]
   fn a_stream_failed_or_not_over_is_not_parked() {
     let (mut c, _) = started("GET", true, &[]);
-    assert!(c.park(&mut Vec::new()).is_none());
+    assert!(c.park(&mut Body::default()).is_none());
     c.dispatch(&u32_frame(RST_STREAM, 1, 2), false);
     assert_eq!(
       events(&mut c),
       [ClientEvent::Error(CodecError::RemoteReset)]
     );
-    assert!(c.park(&mut Vec::new()).is_none());
+    assert!(c.park(&mut Body::default()).is_none());
   }
 
   #[test]
@@ -1963,7 +2004,7 @@ mod tests {
       let session = first.session().unwrap();
       let mut second = Http2Client::new(&Http2Settings::default());
       second.encode_request_headers(&request("GET"), true, &mut Vec::new());
-      second.resume(session.clone(), &mut Vec::new());
+      second.resume(session.clone());
       first.dispatch(&goaway(1, code), false);
       assert_eq!(events(&mut second), [error]);
       assert!(!session.can_open());
@@ -2037,7 +2078,11 @@ mod tests {
       let (mut c, _) = started("GET", true, &[]);
       c.dispatch(&Peer::new().headers(1, flags, &fields), false);
       assert_eq!(events(&mut c), [BAD], "{name}");
-      assert_eq!(rst(&c.take_output()), Some((1, PROTOCOL_ERROR)), "{name}");
+      assert_eq!(
+        rst(&c.take_output().into_vec()),
+        Some((1, PROTOCOL_ERROR)),
+        "{name}"
+      );
       assert!(!c.reusable());
     }
   }
@@ -2097,7 +2142,7 @@ mod tests {
         false,
       );
       assert_eq!(events(&mut c)[1 ..], [BAD]);
-      assert_eq!(rst(&c.take_output()), Some((1, PROTOCOL_ERROR)));
+      assert_eq!(rst(&c.take_output().into_vec()), Some((1, PROTOCOL_ERROR)));
     }
     let (mut c, _) = started("GET", true, &[]);
     let mut peer = Peer::new();
@@ -2143,7 +2188,7 @@ mod tests {
     let (mut c, _) = started("GET", true, &[]);
     c.dispatch(&frame(DATA, 0, 1, b"x"), false);
     assert_eq!(events(&mut c), [BAD]);
-    assert_eq!(rst(&c.take_output()), Some((1, PROTOCOL_ERROR)));
+    assert_eq!(rst(&c.take_output().into_vec()), Some((1, PROTOCOL_ERROR)));
 
     let small = Http2Settings {
       initial_stream_window_size: 4,
@@ -2151,12 +2196,12 @@ mod tests {
     };
     let mut c = Http2Client::new(&small);
     c.encode_request_headers(&request("GET"), true, &mut Vec::new());
-    c.start(&mut Vec::new());
+    c.start();
     c.dispatch(&settings(&[]), false);
     c.dispatch(&Peer::new().headers(1, 0, &[(":status", "200")]), false);
     c.dispatch(&frame(DATA, 0, 1, b"12345"), false);
     assert_eq!(events(&mut c)[1 ..], [BAD]);
-    assert!(rst(&c.take_output()).is_some_and(|r| r == (1, FLOW_CONTROL_ERROR)));
+    assert!(rst(&c.take_output().into_vec()).is_some_and(|r| r == (1, FLOW_CONTROL_ERROR)));
   }
 
   #[test]
@@ -2178,7 +2223,7 @@ mod tests {
       c.dispatch(&Peer::new().headers(1, 0, &[(":status", "200")]), false);
       c.dispatch(&bad, false);
       assert_eq!(events(&mut c)[1 ..], [BAD], "{bad:?}");
-      assert!(kinds(&c.take_output()).contains(&(GOAWAY, 0)));
+      assert!(kinds(&c.take_output().into_vec()).contains(&(GOAWAY, 0)));
     }
   }
 
@@ -2190,9 +2235,9 @@ mod tests {
     };
     let mut c = Http2Client::new(&small);
     c.encode_request_headers(&request("GET"), true, &mut Vec::new());
-    c.start(&mut Vec::new());
+    c.start();
     c.dispatch(&settings(&[]), false);
-    c.take_output();
+    c.take_output().into_vec();
     c.dispatch(&u32_frame(RST_STREAM, 1, 8), false);
     let mut peer = Peer::new();
     c.dispatch(&peer.headers(1, 0, &[(":status", "200")]), false);
@@ -2203,7 +2248,7 @@ mod tests {
       events(&mut c),
       [ClientEvent::Error(CodecError::RemoteReset)]
     );
-    assert_eq!(kinds(&c.take_output()), [(WINDOW_UPDATE, 0)]);
+    assert_eq!(kinds(&c.take_output().into_vec()), [(WINDOW_UPDATE, 0)]);
   }
 
   #[test]
@@ -2221,7 +2266,7 @@ mod tests {
     let mut c = Http2Client::new(&Http2Settings::default());
     let mut out = Vec::new();
     c.encode_request_headers(&big, true, &mut out);
-    c.start(&mut out);
+    c.start().write_to(&mut out);
     let k = kinds(&out);
     assert_eq!(k[2 ..], [(HEADERS, 1), (CONTINUATION, 1)]);
   }
@@ -2254,7 +2299,7 @@ mod tests {
     let mut c = Http2Client::new(&Http2Settings::default());
     let mut out = Vec::new();
     c.encode_request_headers(&h, true, &mut out);
-    c.start(&mut out);
+    c.start().write_to(&mut out);
     let block = frames(&out).into_iter().find(|f| f.0 == HEADERS).unwrap().3;
     let mut fields = Vec::new();
     Decoder::new(4096)
@@ -2293,7 +2338,7 @@ mod tests {
       }
       let mut c = Http2Client::new(&Http2Settings::default());
       c.encode_request_headers(&h, true, &mut Vec::new());
-      c.start(&mut Vec::new());
+      c.start();
       assert_eq!(
         events(&mut c),
         [ClientEvent::Error(CodecError::BadRequest(
@@ -2326,7 +2371,7 @@ mod tests {
     c.dispatch(&goaway(1, NO_ERROR), false);
     let mut next = Http2Client::new(&Http2Settings::default());
     next.encode_request_headers(&request("GET"), true, &mut Vec::new());
-    next.resume(c.session().unwrap(), &mut Vec::new());
+    next.resume(c.session().unwrap());
     assert_eq!(
       events(&mut next),
       [ClientEvent::Error(CodecError::PrematureClose)]
@@ -2338,10 +2383,13 @@ mod tests {
     let (mut c, _) = started("POST", false, &[]);
     c.dispatch(&u32_frame(WINDOW_UPDATE, 1, 0), false);
     assert_eq!(events(&mut c), [BAD]);
-    assert_eq!(rst(&c.take_output()), Some((1, PROTOCOL_ERROR)));
+    assert_eq!(rst(&c.take_output().into_vec()), Some((1, PROTOCOL_ERROR)));
     let (mut c, _) = started("POST", false, &[]);
     c.dispatch(&u32_frame(WINDOW_UPDATE, 1, 0x7fff_ffff), false);
-    assert_eq!(rst(&c.take_output()), Some((1, FLOW_CONTROL_ERROR)));
+    assert_eq!(
+      rst(&c.take_output().into_vec()),
+      Some((1, FLOW_CONTROL_ERROR))
+    );
     for bad in [
       u32_frame(WINDOW_UPDATE, 0, 0),
       u32_frame(WINDOW_UPDATE, 0, 0x7fff_ffff),
@@ -2349,7 +2397,7 @@ mod tests {
       let (mut c, _) = started("POST", false, &[]);
       c.dispatch(&bad, false);
       assert_eq!(events(&mut c), [BAD]);
-      assert!(kinds(&c.take_output()).contains(&(GOAWAY, 0)));
+      assert!(kinds(&c.take_output().into_vec()).contains(&(GOAWAY, 0)));
     }
   }
 }

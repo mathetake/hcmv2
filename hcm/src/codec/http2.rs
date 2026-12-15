@@ -1487,8 +1487,7 @@ mod client_tests {
 
     /// Starts the client with the request it holds, and moves bytes until neither side writes.
     fn start(&mut self) {
-      let mut out = Vec::new();
-      self.client.start(&mut out);
+      let out = self.client.start().into_vec();
       self.server.dispatch(&out, false);
       self.shuttle();
     }
@@ -1496,7 +1495,7 @@ mod client_tests {
     fn shuttle(&mut self) {
       for _ in 0 .. 100 {
         let to_client = self.server.take_output();
-        let to_server = self.client.take_output();
+        let to_server = self.client.take_output().into_vec();
         if to_client.is_empty() && to_server.is_empty() {
           return;
         }
@@ -1785,7 +1784,7 @@ mod client_tests {
     let mut u = Upstream::new();
     u.client
       .encode_request_headers(&get(), true, &mut Vec::new());
-    u.client.start(&mut Vec::new());
+    u.client.start();
     u.client
       .dispatch(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false);
     assert_eq!(
@@ -1801,7 +1800,7 @@ mod client_tests {
     let mut u = Upstream::new();
     u.client
       .encode_request_headers(&headers(&[(":path", "/")]), true, &mut Vec::new());
-    u.client.start(&mut Vec::new());
+    u.client.start();
     assert_eq!(
       u.client_events(),
       [ClientEvent::Error(CodecError::BadRequest(

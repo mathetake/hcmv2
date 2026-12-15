@@ -283,9 +283,10 @@ impl Connection {
       return;
     };
     match resumed {
-      Some((_, session)) => c.client.resume(session, &mut bytes),
-      None => c.client.start(&mut bytes),
+      Some((_, session)) => c.client.resume(session),
+      None => c.client.start(),
     }
+    .write_to(&mut bytes);
     let body = std::mem::take(&mut c.held_body);
     let trailers = c.held_trailers.take();
     let data_ends = c.held_end && trailers.is_none();
@@ -330,10 +331,7 @@ impl Connection {
       c.client.dispatch(data, end_stream);
       let bytes = c.client.take_output();
       if !bytes.is_empty() {
-        self.actions.push(Action::Upstream {
-          id,
-          bytes: bytes.into(),
-        });
+        self.actions.push(Action::Upstream { id, bytes });
       }
     }
     self.read_callout(id);

@@ -741,10 +741,7 @@ impl Http2Connection {
       if let Some(h) = self.hubs.get(&hub) {
         let bytes = h.session.flush();
         if !bytes.is_empty() {
-          self.actions.push(Action::Upstream {
-            id: hub,
-            bytes: bytes.into(),
-          });
+          self.actions.push(Action::Upstream { id: hub, bytes });
         }
       }
     }

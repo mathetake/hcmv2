@@ -71,7 +71,8 @@ impl UpstreamCodec {
   }
 
   /// Encodes a request body piece without a copy of it: what goes before it into `out`, and after
-  /// it into `tail`. Returns the piece if it is written as it is, after `out`.
+  /// it into `tail`. Returns what is written after `out`: the piece as it is, or for HTTP/2 the
+  /// frames with the piece in them.
   pub fn encode_request_body(
     &mut self,
     data: Body,
@@ -84,8 +85,8 @@ impl UpstreamCodec {
         .frame_request_data(data.len(), end_stream, out, tail)
         .then_some(data),
       UpstreamCodec::Http2(c) => {
-        c.encode_request_body(data, end_stream, out);
-        None
+        let written = c.encode_request_body(data, end_stream);
+        (!written.is_empty()).then_some(written)
       },
     }
   }
@@ -107,7 +108,9 @@ impl UpstreamCodec {
   pub fn encode_request_data_owned(&mut self, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {
     match self {
       UpstreamCodec::Http1(c) => c.encode_request_data_owned(data, end_stream, out),
-      UpstreamCodec::Http2(c) => c.encode_request_data(&data, end_stream, out),
+      UpstreamCodec::Http2(c) => c
+        .encode_request_body(Body::Owned(data), end_stream)
+        .write_to(out),
     }
   }
 
@@ -141,10 +144,11 @@ impl UpstreamCodec {
     }
   }
 
-  /// The connection is ready: what the codec held goes to `out`.
-  pub fn start(&mut self, out: &mut Vec<u8>) {
-    if let UpstreamCodec::Http2(c) = self {
-      c.start(out);
+  /// The connection is ready: returns what the codec held, to write.
+  pub fn start(&mut self) -> Body {
+    match self {
+      UpstreamCodec::Http1(_) => Body::default(),
+      UpstreamCodec::Http2(c) => c.start(),
     }
   }
 
@@ -156,9 +160,9 @@ impl UpstreamCodec {
   }
 
   /// What the codec wrote on its own while decoding, such as HTTP/2 window updates.
-  pub fn take_output(&mut self) -> Vec<u8> {
+  pub fn take_output(&mut self) -> Body {
     match self {
-      UpstreamCodec::Http1(_) => Vec::new(),
+      UpstreamCodec::Http1(_) => Body::default(),
       UpstreamCodec::Http2(c) => c.take_output(),
     }
   }
@@ -196,17 +200,19 @@ impl UpstreamCodec {
 
   /// The session an HTTP/2 connection keeps for its next stream, with what the codec still has to
   /// write in `out`.
-  pub fn park(&mut self, out: &mut Vec<u8>) -> Option<Http2Session> {
+  pub fn park(&mut self, out: &mut Body) -> Option<Http2Session> {
     match self {
       UpstreamCodec::Http1(_) => None,
       UpstreamCodec::Http2(c) => c.park(out),
     }
   }
 
-  /// Starts an HTTP/2 connection on the session of its stream before.
-  pub fn resume(&mut self, session: Http2Session, out: &mut Vec<u8>) {
-    if let UpstreamCodec::Http2(c) = self {
-      c.resume(session, out);
+  /// Starts an HTTP/2 connection on the session of its stream before: returns what the codec held,
+  /// to write.
+  pub fn resume(&mut self, session: Http2Session) -> Body {
+    match self {
+      UpstreamCodec::Http1(_) => Body::default(),
+      UpstreamCodec::Http2(c) => c.resume(session),
     }
   }
 

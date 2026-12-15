@@ -482,7 +482,7 @@ struct ActiveStream {
   request_lease: Option<crate::downstream::RetryLease>,
   /// The request body kept for retries, while the router may retry, and whether the request had
   /// a body frame at all, as the router's decoding buffer does.
-  kept_body: Option<Vec<u8>>,
+  kept_body: Option<Body>,
   kept_frames: bool,
   buffer_limit: u64,
   /// The router's `attempt_count_`.
@@ -1237,13 +1237,10 @@ impl Connection {
   /// Returns the HTTP/2 connection `id` to the pool with its session, or closes it if its session
   /// cannot carry another stream.
   fn park(&mut self, id: UpstreamId, client: &mut UpstreamCodec) {
-    let mut out = Vec::new();
+    let mut out = Body::default();
     let session = client.park(&mut out);
     if !out.is_empty() {
-      self.actions.push(Action::Upstream {
-        id,
-        bytes: out.into(),
-      });
+      self.actions.push(Action::Upstream { id, bytes: out });
     }
     match session {
       Some(session) => {
@@ -1334,14 +1331,17 @@ impl Connection {
         if self.shared.settings.router.upstream_log_on_stream {
           self.log_try(AccessLogType::UpstreamPoolReady);
         }
-        match self.resumed.take().filter(|(r, _)| *r == id) {
-          Some((_, session)) => self.client.resume(session, &mut buffered),
-          None => self.client.start(&mut buffered),
-        }
+        let started = match self.resumed.take().filter(|(r, _)| *r == id) {
+          Some((_, session)) => self.client.resume(session),
+          None => self.client.start(),
+        };
         if let Some(s) = self.stream.as_mut() {
-          s.upstream_request_started |= !buffered.is_empty() || !rest.is_empty();
+          s.upstream_request_started |=
+            !buffered.is_empty() || !started.is_empty() || !rest.is_empty();
         }
         self.send_upstream(buffered);
+        let is_body = !matches!(started, Body::Owned(_));
+        self.send_upstream_piece(started, is_body);
         for (piece, is_body) in rest {
           self.send_upstream_piece(piece, is_body);
         }
@@ -2400,8 +2400,9 @@ impl Connection {
   }
 
   /// Writes what the upstream codec wrote on its own to the ready connection `id`.
-  fn write_upstream(&mut self, id: UpstreamId, bytes: Vec<u8>) {
-    self.push_upstream(id, Body::Owned(bytes), false);
+  fn write_upstream(&mut self, id: UpstreamId, bytes: Body) {
+    let is_body = !matches!(bytes, Body::Owned(_));
+    self.push_upstream(id, bytes, is_body);
   }
 
   /// `TcpUpstream::encodeData`: the end of a tunneled request half-closes the ready connection.
@@ -3367,7 +3368,7 @@ impl Connection {
                 continue;
               }
               stream.kept_body =
-                (redirects || retry.as_ref().is_some_and(|r| r.enabled())).then(Vec::new);
+                (redirects || retry.as_ref().is_some_and(|r| r.enabled())).then(Body::default);
               stream.retry = retry;
               stream.buffer_limit =
                 buffer_limit.unwrap_or(match stream.chain.state().buffer_limit {
@@ -3422,10 +3423,13 @@ impl Connection {
           stream.request_sent = end_stream;
           true
         },
-        ChainOutput::RequestData { data, end_stream } => {
+        ChainOutput::RequestData {
+          mut data,
+          end_stream,
+        } => {
           stream.request_sent |= end_stream;
           if !self.shadows.is_empty() {
-            shadow_write = Some((data.clone(), end_stream, None));
+            shadow_write = Some((data.share(), end_stream, None));
           }
           let redirects = stream
             .forwarded
@@ -3450,7 +3454,8 @@ impl Connection {
                 continue;
               }
             } else {
-              kept.extend_from_slice(&data);
+              // The kept body shares the pieces that go upstream.
+              kept.append(data.share());
               stream.kept_frames = true;
             }
           }
@@ -4781,7 +4786,7 @@ impl Connection {
     if status == 303 && !matches!(headers.get(b":method"), Some(b"GET" | b"HEAD")) {
       headers.set_in_place(b":method", b"GET");
       headers.remove(b"content-length");
-      body.clear();
+      body = Body::default();
     }
     self.redirects.count += 1;
     headers.set_in_place(b"x-envoy-original-url", &original_url);
@@ -4822,7 +4827,7 @@ impl Connection {
     let body = if body.is_empty() {
       stream.kept_body.clone().unwrap_or_default()
     } else {
-      body
+      Body::Owned(body)
     };
     let reusable = stream.request_sent && stream.upstream_response_done && self.client.reusable();
     self.finish_upstream(reusable);
@@ -4831,7 +4836,7 @@ impl Connection {
 
   /// `recreateStream`: the stream ends, and a new one takes over its codec stream with the
   /// redirected request and the request body.
-  fn recreate_stream(&mut self, headers: HeaderMap, body: Vec<u8>, response: Option<HeaderMap>) {
+  fn recreate_stream(&mut self, headers: HeaderMap, body: Body, response: Option<HeaderMap>) {
     let Some(mut old) = self.stream.take() else {
       return;
     };
@@ -5035,29 +5040,38 @@ impl Connection {
       tunnel.as_deref(),
       &mut buf,
     );
-    let mut body_buf = Vec::new();
-    if kept_frames {
-      self
-        .client
-        .encode_request_data(&body, body_end, &mut body_buf);
-    }
-    if let Some(t) = trailers {
-      self.client.encode_request_trailers(&t, &mut body_buf);
-    }
     let websocket = stream.websocket;
     let body_len = if kept_frames { body.len() as u64 } else { 0 };
-    let held = match stream.held.as_mut() {
-      Some(held) => {
-        *held = body_buf;
-        stream.held_body = body_len;
-        true
-      },
-      None => {
-        buf.extend_from_slice(&body_buf);
-        false
-      },
-    };
+    let held = stream.held.is_some();
+    // The kept body goes again as the pieces it is in, between its framing.
+    let (mut piece, mut tail) = (None, Vec::new());
+    if held {
+      let mut body_buf = Vec::new();
+      if kept_frames {
+        self
+          .client
+          .encode_request_data_owned(body.into_vec(), body_end, &mut body_buf);
+      }
+      if let Some(t) = trailers {
+        self.client.encode_request_trailers(&t, &mut body_buf);
+      }
+      stream.held = Some(body_buf);
+      stream.held_body = body_len;
+    } else {
+      if kept_frames {
+        piece = self
+          .client
+          .encode_request_body(body, body_end, &mut buf, &mut tail);
+      }
+      if let Some(t) = trailers {
+        self.client.encode_request_trailers(&t, &mut tail);
+      }
+    }
     self.send_upstream(buf);
+    if let Some(piece) = piece {
+      self.send_upstream_body(piece);
+    }
+    self.send_upstream(tail);
     if !held {
       if let Some(r) = self
         .stream
@@ -7125,7 +7139,14 @@ mod tests {
       b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nab",
       1,
     );
-    let kept = |c: &Connection| c.stream.as_ref().unwrap().kept_body.clone();
+    let kept = |c: &Connection| {
+      c.stream
+        .as_ref()
+        .unwrap()
+        .kept_body
+        .clone()
+        .map(Body::into_vec)
+    };
     assert_eq!(kept(&c).as_deref(), Some(&b"ab"[..]));
     let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n", false));
     assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
@@ -19826,6 +19847,43 @@ content-length: 10
       );
       // The connection goes back to the pool with its session.
       assert_eq!(t.last().map(String::as_str), Some("PARK1"));
+    }
+
+    #[test]
+    fn a_request_body_goes_to_an_http2_cluster_as_the_piece_it_was_read_in() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = http2_backend();
+      let mut server = forward(
+        &mut c,
+        &mut d,
+        b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 8\r\n\r\n",
+      );
+      assert_eq!(events(&mut server).len(), 1);
+      // Envoy lends what it read, which the body piece is.
+      let read: &'static [u8] = b"abcdefgh";
+      let source = crate::body::ReadSource::Downstream;
+      d.read = Some((source, vec![(read.as_ptr() as usize, read.len())]));
+      let a = crate::downstream::scoped(&mut d, || {
+        crate::body::lend(source, &[(read.as_ptr(), read.len())], || {
+          c.on_downstream_data(read, false)
+        })
+      });
+      assert!(
+        a.iter().any(|a| matches!(a, Action::Upstream { id: 1, bytes }
+          if bytes.parts().any(|p| std::ptr::eq(p.as_ptr(), read.as_ptr()) && p.len() == read.len()))),
+        "{:?}",
+        text(&a)
+      );
+      server.dispatch(&upstream_bytes(&a, 1), false);
+      let data: Vec<u8> = events(&mut server)
+        .into_iter()
+        .filter_map(|e| match e {
+          Http2Event::Data { data, .. } => Some(data.into_vec()),
+          _ => None,
+        })
+        .flatten()
+        .collect();
+      assert_eq!(data, read);
     }
 
     /// Answers the one request on stream `stream` with a 200, and gives what the client did.

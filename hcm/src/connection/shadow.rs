@@ -257,11 +257,11 @@ impl Connection {
     let now = self.shared.env.monotonic_nanos();
     let resumed = self.resumed.take().filter(|(r, _)| *r == id);
     if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
-      let mut bytes = s.pending.take().unwrap_or_default();
-      match resumed {
-        Some((_, session)) => s.client.resume(session, &mut bytes),
-        None => s.client.start(&mut bytes),
-      }
+      let bytes = s.pending.take().unwrap_or_default();
+      let started = match resumed {
+        Some((_, session)) => s.client.resume(session),
+        None => s.client.start(),
+      };
       if let Some(l) = s.log.as_mut() {
         l.ready = true;
         l.timing.upstream_connect_complete = Some(now);
@@ -275,11 +275,10 @@ impl Connection {
         }
       }
       self.outlier(id, OutlierResult::ConnectSuccess, 0);
-      if !bytes.is_empty() {
-        self.actions.push(Action::Upstream {
-          id,
-          bytes: bytes.into(),
-        });
+      for bytes in [Body::Owned(bytes), started] {
+        if !bytes.is_empty() {
+          self.actions.push(Action::Upstream { id, bytes });
+        }
       }
       if self.shared.settings.router.upstream_log_on_stream {
         self.log_shadow(id, AccessLogType::UpstreamPoolReady);
@@ -336,10 +335,7 @@ impl Connection {
       s.client.dispatch(data, end_stream);
       let bytes = s.client.take_output();
       if !bytes.is_empty() {
-        self.actions.push(Action::Upstream {
-          id,
-          bytes: bytes.into(),
-        });
+        self.actions.push(Action::Upstream { id, bytes });
       }
     }
     self.read_shadow(id);

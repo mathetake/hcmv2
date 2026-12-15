@@ -154,7 +154,7 @@ impl BodyDecoder {
     let data = match (scan.ranges.as_slice(), kept) {
       ([(a, b)], Some(kept)) => Body::Shared(kept.slice_ref(&input[*a .. *b])),
       ([(a, b)], None) => Body::lent(&input[*a .. *b]),
-      (ranges, _) => joined(input, ranges),
+      (ranges, kept) => pieces(input, ranges, kept),
     };
     Ok((self.events(data, scan.trailers, eof)?, scan.consumed))
   }
@@ -351,6 +351,26 @@ fn push_range(ranges: &mut SmallVec<[(usize, usize); 2]>, at: usize, len: usize)
   }
 }
 
+/// The body bytes of several pieces of `input` as one body, as Envoy's codec hands them over in
+/// one `decodeData`: each piece shares `kept` or what Envoy lent, and only pieces of neither are
+/// copied.
+fn pieces(input: &[u8], ranges: &[(usize, usize)], kept: Option<&bytes::Bytes>) -> Body {
+  if kept.is_none() && !crate::body::lending() {
+    return joined(input, ranges);
+  }
+  let parts = ranges
+    .iter()
+    .map(|&(a, b)| {
+      let piece = &input[a .. b];
+      kept
+        .map(|k| k.slice_ref(piece))
+        .or_else(|| crate::body::borrow(piece))
+        .unwrap_or_else(|| bytes::Bytes::copy_from_slice(piece))
+    })
+    .collect();
+  Body::from_parts(parts)
+}
+
 /// The body bytes of several pieces of `input`, joined as Envoy's codec hands them over in one
 /// `decodeData`.
 fn joined(input: &[u8], ranges: &[(usize, usize)]) -> Body {
@@ -473,6 +493,37 @@ mod tests {
       data: d.to_vec().into(),
       end_stream,
     }
+  }
+
+  #[test]
+  fn chunks_read_at_once_share_what_they_were_read_into() {
+    let input = bytes::Bytes::from_static(b"2\r\nab\r\n3\r\ncde\r\n");
+    let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    let (events, consumed) = d.decode_lent(&input, Some(&input), false).unwrap();
+    assert_eq!(consumed, input.len());
+    let [BodyEvent::Data {
+      data,
+      end_stream: false,
+    }] = events.as_slice()
+    else {
+      panic!("one piece of data");
+    };
+    let parts: Vec<&[u8]> = data.parts().collect();
+    assert_eq!(parts, [&b"ab"[..], &b"cde"[..]]);
+    assert!(std::ptr::eq(parts[0].as_ptr(), input[3 ..].as_ptr()));
+    assert!(std::ptr::eq(parts[1].as_ptr(), input[10 ..].as_ptr()));
+  }
+
+  #[test]
+  fn chunks_read_at_once_that_nothing_lends_are_joined() {
+    let input = b"2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n";
+    let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    let (events, consumed) = d.decode_lent(input, None, false).unwrap();
+    assert_eq!(consumed, input.len());
+    let [BodyEvent::Data { data, .. }, ..] = events.as_slice() else {
+      panic!("data first");
+    };
+    assert!(matches!(data, Body::Owned(v) if v == b"abcde"));
   }
 
   #[test]

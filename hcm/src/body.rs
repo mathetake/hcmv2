@@ -79,6 +79,29 @@ fn take(source: ReadSource) -> SmallVec<[(usize, Bytes); 4]> {
   })
 }
 
+/// Whether Envoy lends what is being read.
+pub fn lending() -> bool {
+  LENT.with(|l| l.borrow().is_some())
+}
+
+/// `bytes` shared with what Envoy lent, if they are a piece of one chunk of it.
+pub fn borrow(bytes: &[u8]) -> Option<Bytes> {
+  let at = bytes.as_ptr() as usize;
+  LENT.with(|l| {
+    let mut l = l.borrow_mut();
+    let lent = l.as_mut()?;
+    let &(start, _) = lent
+      .chunks
+      .iter()
+      .find(|&&(p, n)| at >= p && at + bytes.len() <= p + n)?;
+    let source = lent.source;
+    let taken = lent.taken.get_or_insert_with(|| take(source));
+    let (_, chunk) = taken.iter().find(|(p, _)| *p == start)?;
+    let offset = at - start;
+    Some(chunk.slice(offset .. offset + bytes.len()))
+  })
+}
+
 #[derive(Clone)]
 pub enum Body {
   Owned(Vec<u8>),
@@ -89,7 +112,6 @@ pub enum Body {
 }
 
 /// Two or more pieces, none of them empty.
-#[derive(Clone)]
 pub struct Pieces {
   /// As many as Envoy reads into at once inline.
   parts: SmallVec<[Bytes; 8]>,
@@ -105,6 +127,17 @@ thread_local! {
 /// How many times this thread joined pieces of a body, each a copy of them.
 pub fn joins() -> u64 {
   JOINS.with(std::cell::Cell::get)
+}
+
+impl Clone for Pieces {
+  /// The same pieces, without a copy of what they were joined into.
+  fn clone(&self) -> Self {
+    Self {
+      parts: self.parts.clone(),
+      len: self.len,
+      joined: std::cell::OnceCell::new(),
+    }
+  }
 }
 
 impl Pieces {
@@ -157,21 +190,7 @@ impl Body {
     if bytes.is_empty() {
       return Body::default();
     }
-    let at = bytes.as_ptr() as usize;
-    let shared = LENT.with(|l| {
-      let mut l = l.borrow_mut();
-      let lent = l.as_mut()?;
-      let &(start, _) = lent
-        .chunks
-        .iter()
-        .find(|&&(p, n)| at >= p && at + bytes.len() <= p + n)?;
-      let source = lent.source;
-      let taken = lent.taken.get_or_insert_with(|| take(source));
-      let (_, chunk) = taken.iter().find(|(p, _)| *p == start)?;
-      let offset = at - start;
-      Some(chunk.slice(offset .. offset + bytes.len()))
-    });
-    match shared {
+    match borrow(bytes) {
       Some(b) => Body::Shared(b),
       None => Body::Owned(bytes.to_vec()),
     }
@@ -284,6 +303,22 @@ impl Body {
       pieces.parts.push(part.into_bytes());
     }
     *self = Body::Pieces(pieces);
+  }
+
+  /// Another handle to the same bytes, not a copy of them: an owned vector becomes shared for it.
+  pub fn share(&mut self) -> Body {
+    if let Body::Owned(v) = self {
+      *self = Body::Shared(std::mem::take(v).into());
+    }
+    self.clone()
+  }
+
+  /// Puts the bytes at the end of `out`: an owned vector becomes an empty `out` as it is.
+  pub fn write_to(self, out: &mut Vec<u8>) {
+    match self {
+      Body::Owned(v) if out.is_empty() => *out = v,
+      b => b.copy_to(out),
+    }
   }
 
   /// Copies the bytes to the end of `out`, from the pieces they are in.
