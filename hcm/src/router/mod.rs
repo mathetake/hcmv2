@@ -632,7 +632,7 @@ pub struct Timeouts {
   pub grpc_timeout: bool,
   /// How long each try's upstream stream may last, from `x-envoy-upstream-stream-duration-ms`,
   /// once it has a connection; 0 for no limit.
-  pub upstream_stream_duration_ms: u64,
+  pub upstream_stream_duration_ms: Option<u64>,
 }
 
 /// A retry of a request.
@@ -1559,8 +1559,7 @@ impl RouteTable {
     let alt_response = h.contains(b"x-envoy-upstream-rq-timeout-alt-response");
     let upstream_stream_duration_ms = h
       .get(b"x-envoy-upstream-stream-duration-ms")
-      .and_then(parse_ms)
-      .unwrap_or(0);
+      .and_then(parse_ms);
     let default_policy = RetryPolicy::default();
     let policy = f
       .retry_policy

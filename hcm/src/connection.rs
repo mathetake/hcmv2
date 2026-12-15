@@ -1295,7 +1295,14 @@ impl Connection {
         .stream
         .as_ref()
         .filter(|s| !s.upstream_response_done)
-        .map_or(0, |s| s.timeouts.upstream_stream_duration_ms);
+        .map_or(0, |s| {
+          s.timeouts.upstream_stream_duration_ms.unwrap_or_else(|| {
+            s.forwarded.as_ref().map_or(0, |(_, cluster)| {
+              crate::downstream::cluster_upstream_http_protocol_options(cluster)
+                .map_or(0, |o| o.max_stream_duration_ms)
+            })
+          })
+        });
       if duration_ms > 0 {
         self.arm(Timer::UpstreamDuration(id), duration_ms);
       }
@@ -11459,6 +11466,36 @@ mod tests {
     }
 
     #[test]
+    fn a_cluster_s_max_stream_duration_limits_a_request_without_the_header() {
+      use crate::downstream::UpstreamHttpOptions;
+      const PLAIN: &[u8] = b"GET / HTTP/1.1\r\nhost: h\r\n\r\n";
+      const ZERO: &[u8] = b"GET / HTTP/1.1\r\nhost: h\r\nx-forwarded-for: \
+        10.0.0.1\r\nx-envoy-upstream-stream-duration-ms: 0\r\n\r\n";
+      let armed = |request: &[u8], limit: u64| {
+        let (mut c, _) = connection(Behavior::Pass);
+        let mut d = crate::downstream::tests::FakeConnection::default();
+        d.upstream_http_options.insert(
+          "backend".to_string(),
+          UpstreamHttpOptions {
+            max_stream_duration_ms: limit,
+            ..Default::default()
+          },
+        );
+        crate::downstream::scoped(&mut d, || {
+          c.on_downstream_data(request, false);
+          c.on_upstream_ready(1)
+        })
+        .iter()
+        .any(|a| matches!(a, Action::SetTimer { ms: 1500, .. }))
+      };
+      assert!(armed(PLAIN, 1500));
+      assert!(!armed(PLAIN, 0));
+      // The header, even zero, replaces the cluster's limit.
+      assert!(!armed(ZERO, 1500));
+      assert!(!armed(LIMITED, 1500));
+    }
+
+    #[test]
     fn an_incomplete_request_gets_a_408_and_a_started_response_a_reset() {
       let (mut c, _) = connection(Behavior::Pass);
       c.on_downstream_data(
@@ -15832,6 +15869,7 @@ mod tests {
             auto_sni,
             auto_san_validation,
             override_auto_sni_header: header.to_string(),
+            max_stream_duration_ms: 0,
           },
         );
       }
