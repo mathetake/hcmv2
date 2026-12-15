@@ -1530,14 +1530,35 @@ impl Connection {
 
   /// Bytes read from the upstream connection `id`.
   pub fn on_upstream_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) -> Vec<Action> {
-    if self.is_shadow(id) {
-      self.on_shadow_data(id, data, end_stream);
-    } else if self.is_callout(id) {
-      self.on_callout_data(id, data, end_stream);
+    self.on_upstream_reads(id, &[data], end_stream)
+  }
+
+  /// What one read of the upstream connection `id` got, in the pieces Envoy has it in: the codec
+  /// takes them all in before the response goes on, so that a body read at once goes on at once.
+  pub fn on_upstream_reads(
+    &mut self,
+    id: UpstreamId,
+    reads: &[&[u8]],
+    end_stream: bool,
+  ) -> Vec<Action> {
+    let last = reads.len().saturating_sub(1);
+    if self.is_shadow(id) || self.is_callout(id) {
+      for i in 0 ..= last {
+        let data = reads.get(i).copied().unwrap_or_default();
+        let end_stream = end_stream && i == last;
+        if self.is_shadow(id) {
+          self.on_shadow_data(id, data, end_stream);
+        } else if self.is_callout(id) {
+          self.on_callout_data(id, data, end_stream);
+        }
+      }
     } else if !self.closed {
       let focused = self.focus(id);
       if matches!(self.upstream, Upstream::Ready { id: current } if current == id) {
-        self.client.dispatch(data, end_stream);
+        for i in 0 ..= last {
+          let data = reads.get(i).copied().unwrap_or_default();
+          self.client.dispatch(data, end_stream && i == last);
+        }
         let out = self.client.take_output();
         self.write_upstream(id, out);
         self.read_upstream();
@@ -2133,7 +2154,7 @@ impl Connection {
       .settings
       .stats
       .add(Stat::DownstreamCxTxBytesTotal, bytes.len() as u64);
-    let shared = matches!(bytes, Body::Shared(_));
+    let shared = !matches!(bytes, Body::Owned(_));
     let after_shared = std::mem::replace(&mut self.downstream_tail_body, shared);
     if !shared {
       if let Some(Action::Downstream(Body::Owned(b))) = self.actions.last_mut() {
@@ -3537,7 +3558,7 @@ impl Connection {
           let piece = self
             .codec
             .encode_body(id, data, end_stream, &mut buf, &mut tail);
-          pieces = Some((piece.into_iter().collect(), tail));
+          pieces = Some((piece.into_iter().flat_map(Body::into_parts).collect(), tail));
           let info = &mut stream.chain.state_mut().info;
           info.bytes_sent += len;
           if end_stream && !multiplexed {
@@ -6514,6 +6535,72 @@ mod tests {
       ]
     );
     assert!(!c.is_closed());
+  }
+
+  #[test]
+  fn a_response_body_read_at_once_goes_through_the_filters_and_out_as_one_without_a_copy() {
+    let (mut c, log) = connection(Behavior::Annotate);
+    send(&mut c, b"GET /p HTTP/1.1\r\nHost: h\r\n\r\n", 1);
+    let head = b"HTTP/1.1 200 OK\r\ncontent-length: 12\r\n\r\nabcd".to_vec();
+    let (efgh, ijkl) = (b"efgh".to_vec(), b"ijkl".to_vec());
+    let reads: [&[u8]; 3] = [&head, &efgh, &ijkl];
+    let source = crate::body::ReadSource::Upstream(7);
+    let mut envoy = crate::downstream::tests::FakeConnection {
+      read: Some((
+        source,
+        reads
+          .iter()
+          .map(|r| (r.as_ptr() as usize, r.len()))
+          .collect(),
+      )),
+      ..Default::default()
+    };
+    let spans: Vec<(*const u8, usize)> = reads.iter().map(|r| (r.as_ptr(), r.len())).collect();
+    let joins = crate::body::joins();
+    let actions = crate::downstream::scoped(&mut envoy, || {
+      crate::body::lend(source, &spans, || c.on_upstream_reads(1, &reads, false))
+    });
+    assert_eq!(crate::body::joins(), joins, "nothing joined the pieces");
+    let mut pieces = Vec::new();
+    for action in &actions {
+      if let Action::Downstream(bytes) = action {
+        for part in bytes.parts() {
+          let read = reads
+            .iter()
+            .position(|r| r.as_ptr_range().contains(&part.as_ptr()));
+          if read.is_some() {
+            pieces.push((String::from_utf8_lossy(part).into_owned(), read));
+          }
+        }
+      }
+    }
+    assert_eq!(
+      pieces,
+      [
+        ("abcd".to_string(), Some(0)),
+        ("efgh".to_string(), Some(1)),
+        ("ijkl".to_string(), Some(2))
+      ]
+    );
+    assert!(text(&actions).iter().any(|a| a == "RELEASE1"));
+    assert_eq!(
+      *log.lock().unwrap(),
+      vec![
+        "req_headers(true)",
+        "resp_headers(false)",
+        "resp_body(false)",
+        "resp_body(true)",
+        "complete"
+      ]
+    );
+
+    // With no pieces, the end of the upstream is still the end of a read.
+    let (mut c, _) = connection(Behavior::Annotate);
+    send(&mut c, b"GET /p HTTP/1.1\r\nHost: h\r\n\r\n", 1);
+    c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\n\r\nab", false);
+    let actions = c.on_upstream_reads(1, &[], true);
+    let t = text(&actions);
+    assert!(t.iter().any(|a| a.starts_with("DOWN:")), "{t:?}");
   }
 
   /// The HCM stats `f` changes on a connection: counters and gauges by their sums, and histograms

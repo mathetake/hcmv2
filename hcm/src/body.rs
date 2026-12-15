@@ -83,6 +83,71 @@ fn take(source: ReadSource) -> SmallVec<[(usize, Bytes); 4]> {
 pub enum Body {
   Owned(Vec<u8>),
   Shared(Bytes),
+  /// Pieces of what a codec read at once, as one body: they go on as they are, and are joined,
+  /// once, only for what needs the bytes in one place.
+  Pieces(Box<Pieces>),
+}
+
+/// Two or more pieces, none of them empty.
+#[derive(Clone)]
+pub struct Pieces {
+  parts: SmallVec<[Bytes; 4]>,
+  len: usize,
+  joined: std::cell::OnceCell<Box<[u8]>>,
+}
+
+thread_local! {
+  /// How many times pieces were joined, each a copy of them.
+  static JOINS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread joined pieces of a body, each a copy of them.
+pub fn joins() -> u64 {
+  JOINS.with(std::cell::Cell::get)
+}
+
+impl Pieces {
+  fn join(&self) -> &[u8] {
+    self.joined.get_or_init(|| {
+      JOINS.with(|j| j.set(j.get() + 1));
+      let mut v = Vec::with_capacity(self.len);
+      for part in &self.parts {
+        v.extend_from_slice(part);
+      }
+      v.into_boxed_slice()
+    })
+  }
+
+  fn into_vec(self) -> Vec<u8> {
+    match self.joined.into_inner() {
+      Some(joined) => joined.into_vec(),
+      None => {
+        JOINS.with(|j| j.set(j.get() + 1));
+        let mut v = Vec::with_capacity(self.len);
+        for part in &self.parts {
+          v.extend_from_slice(part);
+        }
+        v
+      },
+    }
+  }
+}
+
+/// The pieces a body's bytes are in.
+pub enum Parts<'a> {
+  One(Option<&'a [u8]>),
+  Many(std::slice::Iter<'a, Bytes>),
+}
+
+impl<'a> Iterator for Parts<'a> {
+  type Item = &'a [u8];
+
+  fn next(&mut self) -> Option<&'a [u8]> {
+    match self {
+      Parts::One(one) => one.take(),
+      Parts::Many(many) => many.next().map(|b| &b[..]),
+    }
+  }
 }
 
 impl Body {
@@ -113,12 +178,14 @@ impl Body {
 
   /// The bytes to change, copied out of what they are shared with first.
   pub fn make_mut(&mut self) -> &mut Vec<u8> {
-    if let Body::Shared(b) = self {
-      *self = Body::Owned(b.to_vec());
+    match self {
+      Body::Owned(_) => {},
+      Body::Shared(b) => *self = Body::Owned(b.to_vec()),
+      Body::Pieces(_) => *self = Body::Owned(std::mem::take(self).into_vec()),
     }
     match self {
       Body::Owned(v) => v,
-      Body::Shared(_) => unreachable!(),
+      _ => unreachable!(),
     }
   }
 
@@ -126,6 +193,7 @@ impl Body {
     match self {
       Body::Owned(v) => v,
       Body::Shared(b) => b.to_vec(),
+      Body::Pieces(p) => p.into_vec(),
     }
   }
 
@@ -134,6 +202,7 @@ impl Body {
     match self {
       Body::Owned(v) => Bytes::from(v),
       Body::Shared(b) => b,
+      Body::Pieces(p) => Bytes::from(p.into_vec()),
     }
   }
 
@@ -141,7 +210,72 @@ impl Body {
   pub fn spare(&self) -> usize {
     match self {
       Body::Owned(v) => v.capacity() - v.len(),
-      Body::Shared(_) => 0,
+      Body::Shared(_) | Body::Pieces(_) => 0,
+    }
+  }
+
+  pub fn len(&self) -> usize {
+    match self {
+      Body::Owned(v) => v.len(),
+      Body::Shared(b) => b.len(),
+      Body::Pieces(p) => p.len,
+    }
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+
+  /// The pieces the bytes are in, without joining them.
+  pub fn parts(&self) -> Parts<'_> {
+    match self {
+      Body::Owned(v) => Parts::One((!v.is_empty()).then_some(&v[..])),
+      Body::Shared(b) => Parts::One((!b.is_empty()).then_some(&b[..])),
+      Body::Pieces(p) => Parts::Many(p.parts.iter()),
+    }
+  }
+
+  /// The body as its pieces, each a body of its own, without joining them.
+  pub fn into_parts(self) -> impl Iterator<Item = Body> {
+    let (one, many) = match self {
+      Body::Pieces(p) => (None, Some(p.parts.into_iter().map(Body::Shared))),
+      one => (Some(one), None),
+    };
+    one.into_iter().chain(many.into_iter().flatten())
+  }
+
+  /// Adds `other` after the bytes, as a piece of its own rather than a copy.
+  pub fn append(&mut self, other: Body) {
+    if other.is_empty() {
+      return;
+    }
+    if self.is_empty() {
+      *self = other;
+      return;
+    }
+    let mut pieces = match std::mem::take(self) {
+      Body::Pieces(mut p) => {
+        p.joined = std::cell::OnceCell::new();
+        p
+      },
+      first => Box::new(Pieces {
+        len: first.len(),
+        parts: smallvec::smallvec![first.into_bytes()],
+        joined: std::cell::OnceCell::new(),
+      }),
+    };
+    for part in other.into_parts() {
+      pieces.len += part.len();
+      pieces.parts.push(part.into_bytes());
+    }
+    *self = Body::Pieces(pieces);
+  }
+
+  /// Copies the bytes to the end of `out`, from the pieces they are in.
+  pub fn copy_to(&self, out: &mut Vec<u8>) {
+    out.reserve(self.len());
+    for part in self.parts() {
+      out.extend_from_slice(part);
     }
   }
 }
@@ -155,10 +289,13 @@ impl Default for Body {
 impl Deref for Body {
   type Target = [u8];
 
+  /// Pieces are joined for it, once: what can take the pieces as they are takes
+  /// [`Body::parts`] instead.
   fn deref(&self) -> &[u8] {
     match self {
       Body::Owned(v) => v,
       Body::Shared(b) => b,
+      Body::Pieces(p) => p.join(),
     }
   }
 }
@@ -333,6 +470,55 @@ pub(crate) mod tests {
     assert!(matches!(body, Body::Owned(_)));
     assert_eq!(body, b"bcd");
     assert_eq!(read, &b"abc"[..]);
+  }
+
+  #[test]
+  fn pieces_go_on_as_they_are_and_are_joined_only_when_the_bytes_must_be_in_one_place() {
+    let a = Bytes::from_static(b"ab");
+    let b = Bytes::from_static(b"cde");
+    let mut body = Body::default();
+    body.append(Body::default());
+    assert!(body.is_empty());
+    body.append(Body::from(a.clone()));
+    assert!(
+      matches!(&body, Body::Shared(x) if x.as_ptr() == a.as_ptr()),
+      "one piece as it is"
+    );
+    body.append(Body::from(b.clone()));
+    body.append(Body::default());
+    body.append(Body::from(b"f".to_vec()));
+    let before = joins();
+    assert_eq!(body.len(), 6);
+    assert!(!body.is_empty());
+    assert_eq!(body.spare(), 0);
+    let parts: Vec<&[u8]> = body.parts().collect();
+    assert_eq!(parts, [&b"ab"[..], b"cde", b"f"]);
+    assert_eq!(parts[0].as_ptr(), a.as_ptr());
+    assert_eq!(parts[1].as_ptr(), b.as_ptr());
+    let mut copied = b"x".to_vec();
+    body.copy_to(&mut copied);
+    assert_eq!(copied, b"xabcdef");
+    assert_eq!(joins(), before, "nothing joined them");
+    // What needs the bytes in one place joins them, once.
+    assert_eq!(&body[..], b"abcdef");
+    assert_eq!(body, b"abcdef");
+    assert_eq!(joins(), before + 1);
+    // Pieces appended to pieces are pieces, and what was joined is no longer what they are.
+    let mut more = body.clone();
+    more.append(body.clone());
+    assert_eq!(more.parts().count(), 6);
+    assert_eq!(more, b"abcdefabcdef");
+    let parts: Vec<Body> = more.into_parts().collect();
+    assert_eq!(parts.len(), 6);
+    assert!(parts.iter().all(|p| matches!(p, Body::Shared(_))));
+    assert_eq!(body.clone().into_vec(), b"abcdef");
+    assert_eq!(body.clone().into_bytes(), &b"abcdef"[..]);
+    body.make_mut().push(b'g');
+    assert!(matches!(&body, Body::Owned(v) if v == b"abcdefg"));
+    let one: Vec<Body> = Body::from(b"z".to_vec()).into_parts().collect();
+    assert_eq!(one, [Body::from(b"z".to_vec())]);
+    assert_eq!(Body::default().parts().count(), 0);
+    assert_eq!(Body::from(Bytes::new()).parts().count(), 0);
   }
 
   #[test]

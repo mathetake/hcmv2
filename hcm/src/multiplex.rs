@@ -318,8 +318,18 @@ impl Http2Connection {
   }
 
   pub fn on_upstream_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) -> Vec<Action> {
+    self.on_upstream_reads(id, &[data], end_stream)
+  }
+
+  /// What one read of the upstream connection `id` got, in the pieces Envoy has it in.
+  pub fn on_upstream_reads(
+    &mut self,
+    id: UpstreamId,
+    reads: &[&[u8]],
+    end_stream: bool,
+  ) -> Vec<Action> {
     if !self.hubs.contains_key(&id) {
-      return self.on_stream(index_of(id), |c| c.on_upstream_data(id, data, end_stream));
+      return self.on_stream(index_of(id), |c| c.on_upstream_reads(id, reads, end_stream));
     }
     // The first stream's codec takes the bytes in, and every stream's reads what came for it.
     let mut first = true;
@@ -327,13 +337,13 @@ impl Http2Connection {
       if !self.user_hub.contains_key(&user) {
         continue;
       }
-      let (data, end_stream) = if std::mem::take(&mut first) {
-        (data, end_stream)
+      let (reads, end_stream) = if std::mem::take(&mut first) {
+        (reads, end_stream)
       } else {
         (&[][..], false)
       };
       self.run_stream(index_of(user), |c| {
-        c.on_upstream_data(user, data, end_stream)
+        c.on_upstream_reads(user, reads, end_stream)
       });
     }
     self.take_actions()
@@ -1496,6 +1506,15 @@ impl ConnectionManager {
 
   pub fn on_upstream_data(&mut self, id: UpstreamId, data: &[u8], end_stream: bool) -> Vec<Action> {
     each!(self, c => c.on_upstream_data(id, data, end_stream))
+  }
+
+  pub fn on_upstream_reads(
+    &mut self,
+    id: UpstreamId,
+    reads: &[&[u8]],
+    end_stream: bool,
+  ) -> Vec<Action> {
+    each!(self, c => c.on_upstream_reads(id, reads, end_stream))
   }
 
   pub fn on_upstream_close(&mut self, id: UpstreamId) -> Vec<Action> {

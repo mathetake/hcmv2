@@ -1005,6 +1005,31 @@ impl Default for Http1Client {
   }
 }
 
+/// `event`, with the body pieces right after it that were decoded with it: a body read at once goes
+/// on as one, as Envoy's HTTP/1 codec passes on what a read has of a body, with its end on its own.
+fn merge_data(mut event: ClientEvent, next: &mut VecDeque<ClientEvent>) -> ClientEvent {
+  if let ClientEvent::Data { data, end_stream } = &mut event {
+    while !*end_stream {
+      let Some(ClientEvent::Data { data: more, .. }) = next.front() else {
+        break;
+      };
+      if more.is_empty() {
+        break;
+      }
+      let Some(ClientEvent::Data {
+        data: more,
+        end_stream: end,
+      }) = next.pop_front()
+      else {
+        unreachable!()
+      };
+      data.append(more);
+      *end_stream = end;
+    }
+  }
+  event
+}
+
 impl Http1Client {
   /// Decode and encode trailers instead of dropping them, like `enable_trailers` in Envoy.
   pub fn set_enable_trailers(&mut self, enabled: bool) {
@@ -1204,7 +1229,7 @@ impl Http1Client {
   pub fn poll(&mut self) -> Option<ClientEvent> {
     loop {
       if let Some(e) = self.pending.pop_front() {
-        return Some(e);
+        return Some(merge_data(e, &mut self.pending));
       }
       if !self.advance() {
         return None;
@@ -1929,13 +1954,27 @@ mod tests {
 
   /// Runs `f` with `read` lent from `source`, which Envoy hands over when asked.
   fn lending<R>(source: crate::body::ReadSource, read: &[u8], f: impl FnOnce() -> R) -> (R, u32) {
+    lending_reads(source, &[read], f)
+  }
+
+  /// `lending`, with a read in the pieces Envoy has it in.
+  fn lending_reads<R>(
+    source: crate::body::ReadSource,
+    reads: &[&[u8]],
+    f: impl FnOnce() -> R,
+  ) -> (R, u32) {
     let mut connection = crate::downstream::tests::FakeConnection {
-      read: Some((source, vec![(read.as_ptr() as usize, read.len())])),
+      read: Some((
+        source,
+        reads
+          .iter()
+          .map(|r| (r.as_ptr() as usize, r.len()))
+          .collect(),
+      )),
       ..Default::default()
     };
-    let r = crate::downstream::scoped(&mut connection, || {
-      crate::body::lend(source, &[(read.as_ptr(), read.len())], f)
-    });
+    let spans: Vec<(*const u8, usize)> = reads.iter().map(|r| (r.as_ptr(), r.len())).collect();
+    let r = crate::downstream::scoped(&mut connection, || crate::body::lend(source, &spans, f));
     (r, connection.reads_taken)
   }
 
@@ -2247,6 +2286,114 @@ mod tests {
     );
     assert!(matches!(&events[2], ClientEvent::Data { data, end_stream: true } if data.is_empty()));
     assert!(c.reusable());
+  }
+
+  /// The body bytes of `events`, piece by piece, with the read each piece shares, if any.
+  fn response_pieces(events: &[ClientEvent], reads: &[&[u8]]) -> Vec<Vec<(String, Option<usize>)>> {
+    events
+      .iter()
+      .filter_map(|e| match e {
+        ClientEvent::Data { data, .. } if !data.is_empty() => Some(
+          data
+            .parts()
+            .map(|p| {
+              let read = reads
+                .iter()
+                .position(|r| r.as_ptr_range().contains(&p.as_ptr()));
+              (String::from_utf8_lossy(p).into_owned(), read)
+            })
+            .collect(),
+        ),
+        _ => None,
+      })
+      .collect()
+  }
+
+  #[test]
+  fn a_response_body_read_at_once_comes_up_as_one_in_the_pieces_it_was_read_in() {
+    use crate::body::ReadSource::Upstream;
+    let get = [(":method", "GET"), (":path", "/"), (":authority", "h")];
+    let decode = |reads: &[&[u8]], trailers: bool| {
+      let mut c = Http1Client::default();
+      c.set_enable_trailers(trailers);
+      request(&mut c, &get, true);
+      let joins = crate::body::joins();
+      let (events, _) = lending_reads(Upstream(3), reads, || {
+        for r in reads {
+          c.dispatch(r, false);
+        }
+        drain_client(&mut c)
+      });
+      assert_eq!(crate::body::joins(), joins, "nothing joined the pieces");
+      let pieces = response_pieces(&events, reads);
+      (events, pieces)
+    };
+    let kinds = |events: &[ClientEvent]| -> Vec<String> {
+      events
+        .iter()
+        .map(|e| match e {
+          ClientEvent::Headers { .. } => "headers".to_string(),
+          ClientEvent::Data { data, end_stream } => format!("data({},{end_stream})", data.len()),
+          ClientEvent::Trailers(_) => "trailers".to_string(),
+          other => format!("{other:?}"),
+        })
+        .collect()
+    };
+    let head = b"HTTP/1.1 200 OK\r\ncontent-length: 12\r\n\r\nabcd".to_vec();
+    let (efgh, ijkl) = (b"efgh".to_vec(), b"ijkl".to_vec());
+    let reads: [&[u8]; 3] = [&head, &efgh, &ijkl];
+    let (events, pieces) = decode(&reads, false);
+    // The end comes on its own, as Envoy's codec passes it on.
+    assert_eq!(
+      kinds(&events),
+      ["headers", "data(12,false)", "data(0,true)"]
+    );
+    assert_eq!(
+      pieces,
+      [vec![
+        ("abcd".to_string(), Some(0)),
+        ("efgh".to_string(), Some(1)),
+        ("ijkl".to_string(), Some(2))
+      ]]
+    );
+
+    let head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4\r\nabcd\r\n".to_vec();
+    let rest = b"3\r\nefg\r\n0\r\nx: y\r\n\r\n".to_vec();
+    let reads: [&[u8]; 2] = [&head, &rest];
+    let (events, pieces) = decode(&reads, true);
+    assert_eq!(kinds(&events), ["headers", "data(7,false)", "trailers"]);
+    assert_eq!(
+      pieces,
+      [vec![
+        ("abcd".to_string(), Some(0)),
+        ("efg".to_string(), Some(1))
+      ]]
+    );
+
+    // A body does not run into the next response's.
+    let first = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nab".to_vec();
+    let second = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\ncd".to_vec();
+    let reads: [&[u8]; 2] = [&first, &second];
+    let mut c = Http1Client::default();
+    request(&mut c, &get, true);
+    request(&mut c, &get, true);
+    let (events, _) = lending_reads(Upstream(3), &reads, || {
+      for r in reads {
+        c.dispatch(r, false);
+      }
+      drain_client(&mut c)
+    });
+    assert_eq!(
+      kinds(&events),
+      [
+        "headers",
+        "data(2,false)",
+        "data(0,true)",
+        "headers",
+        "data(2,false)",
+        "data(0,true)"
+      ]
+    );
   }
 
   #[test]
@@ -3512,6 +3659,40 @@ mod tests {
             data: b"de".to_vec().into(),
             end_stream: false
           },
+          ClientEvent::Data {
+            data: Body::default(),
+            end_stream: false
+          },
+          ClientEvent::Error(CodecError::PrematureClose)
+        ]
+      );
+    }
+
+    #[test]
+    fn what_an_upgraded_connection_reads_at_once_comes_up_as_one() {
+      let mut c = Http1Client::default();
+      ws_request(&mut c, &[("sec-websocket-key", "k")]);
+      let head = b"HTTP/1.1 200 OK\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\nab".to_vec();
+      let more = b"cd".to_vec();
+      let reads: [&[u8]; 2] = [&head, &more];
+      let (events, _) = super::lending_reads(crate::body::ReadSource::Upstream(3), &reads, || {
+        for r in reads {
+          c.dispatch(r, false);
+        }
+        drain_client(&mut c)
+      });
+      assert_eq!(
+        super::response_pieces(&events, &reads),
+        [vec![
+          ("ab".to_string(), Some(0)),
+          ("cd".to_string(), Some(1))
+        ]]
+      );
+      c.dispatch(b"", true);
+      // What ends the tunnel stays on its own.
+      assert_eq!(
+        drain_client(&mut c),
+        [
           ClientEvent::Data {
             data: Body::default(),
             end_stream: false

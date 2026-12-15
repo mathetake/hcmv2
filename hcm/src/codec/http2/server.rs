@@ -1219,10 +1219,8 @@ impl Http2Server {
     let Some(s) = self.stream_mut(stream) else {
       return;
     };
-    let data = data.into();
-    if !data.is_empty() {
-      s.queue.push_back(data);
-    }
+    s.queue
+      .extend(data.into().into_parts().filter(|p| !p.is_empty()));
     if end_stream {
       s.end = Some(End::Data);
     }
@@ -3027,12 +3025,53 @@ mod tests {
       .iter()
       .filter_map(|p| match p {
         Body::Shared(b) => Some((b.as_ptr() as usize - at, b.len())),
-        Body::Owned(_) => None,
+        _ => None,
       })
       .collect();
     assert_eq!(shared, [(0, 16_384), (16_384, 20_000 - 16_384)]);
     let wire: Vec<u8> = pieces.iter().flat_map(|p| p.iter().copied()).collect();
     let out = frames(&wire);
+    assert_eq!(out.last().map(|f| f.flags), Some(END_STREAM));
+  }
+
+  #[test]
+  fn a_body_in_pieces_goes_out_piece_by_piece_without_joining_them() {
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.out();
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), false);
+    let (a, b) = (
+      bytes::Bytes::from(vec![b'a'; 10_000]),
+      bytes::Bytes::from(vec![b'b'; 20_000]),
+    );
+    let mut body = Body::Shared(a.clone());
+    body.append(Body::Shared(b.clone()));
+    let joins = crate::body::joins();
+    r.server.encode_data_owned(1, body, true);
+    assert_eq!(crate::body::joins(), joins);
+    let pieces = r.server.take_pieces();
+    let shared: Vec<(usize, usize)> = pieces
+      .iter()
+      .filter_map(|p| match p {
+        Body::Shared(s) if s.as_ptr() == a.as_ptr() => Some((0, s.len())),
+        Body::Shared(s) => Some((s.as_ptr() as usize - b.as_ptr() as usize + 1, s.len())),
+        _ => None,
+      })
+      .collect();
+    // Each piece is its own frames, at most a frame's size each.
+    assert_eq!(
+      shared,
+      [(0, 10_000), (1, 16_384), (16_385, 20_000 - 16_384)]
+    );
+    let wire: Vec<u8> = pieces.iter().flat_map(|p| p.iter().copied()).collect();
+    let out = frames(&wire);
+    let data: Vec<usize> = out
+      .iter()
+      .filter(|f| f.kind == DATA)
+      .map(|f| f.payload.len())
+      .collect();
+    assert_eq!(data, [10_000, 16_384, 20_000 - 16_384]);
     assert_eq!(out.last().map(|f| f.flags), Some(END_STREAM));
   }
 
