@@ -690,7 +690,8 @@ impl HcmFilter {
               override_host: options.override_host.map(|(h, _)| h),
               half_close: options.half_close,
               alpn: options.alpn,
-              ..UpstreamConnectOptions::default()
+              server_name: options.server_name,
+              verify_san: options.verify_san,
             },
           ) {
             UpstreamConnectResult::Ready(e) => {
@@ -1238,6 +1239,13 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
 
   fn cluster_exists(&self, name: &str) -> bool {
     self.0.get_cluster_host_count(name, 0).is_some()
+  }
+
+  fn cluster_upstream_http_protocol_options(
+    &self,
+    name: &str,
+  ) -> Option<downstream::UpstreamHttpOptions> {
+    self.0.get_cluster_upstream_http_protocol_options(name)
   }
 
   fn acquire_cluster_retry(

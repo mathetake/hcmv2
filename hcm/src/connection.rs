@@ -265,6 +265,10 @@ pub struct ConnectOptions {
   /// HTTP connection pool offers its protocol's; none for a tunnel. It also keeps the connections
   /// of the two HTTP versions apart in the cluster's pool.
   pub alpn: Option<&'static str>,
+  /// The server name (SNI) of the upstream TLS handshake, and the name its certificate is verified
+  /// against, which the cluster's `auto_sni` and `auto_san_validation` take from the request.
+  pub server_name: Option<String>,
+  pub verify_san: Option<String>,
 }
 
 impl ConnectOptions {
@@ -2118,6 +2122,12 @@ impl Connection {
           _ => RetryHostSelection::default(),
         };
         let override_host = override_host.filter(|_| !stream.is_retry());
+        let (server_name, verify_san) = stream
+          .chain
+          .state()
+          .request_headers
+          .as_ref()
+          .map_or((None, None), |h| upstream_tls_names(&cluster, h));
         self.next_upstream_id += 1;
         let id = self.next_upstream_id;
         let asked = self.shared.env.monotonic_nanos();
@@ -2147,6 +2157,8 @@ impl Connection {
               (false, true) => Some("h2"),
               (false, false) => Some("http/1.1"),
             },
+            server_name,
+            verify_san,
           },
         });
         let dispatching = self.awaiting_connect.map_or(self.dispatching, |(_, d)| d);
@@ -5276,6 +5288,51 @@ fn upstream_codec(
     Some([HttpProtocol::Http2]) => UpstreamCodec::http2(&Http2Settings::default()),
     _ => UpstreamCodec::default(),
   }
+}
+
+/// The authority split into its host, without the brackets of an IPv6 address, and whether that is
+/// an IP address, as `Http::Utility::parseAuthority` does.
+fn parse_authority(authority: &str) -> (&str, bool) {
+  let host = match authority.strip_prefix('[') {
+    Some(rest) => rest.split(']').next().unwrap_or(rest),
+    None => match authority.rsplit_once(':') {
+      Some((host, port)) if !host.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => host,
+      _ => authority,
+    },
+  };
+  (host, host.parse::<std::net::IpAddr>().is_ok())
+}
+
+/// The server name and the name to verify the certificate against that the router sets for a try
+/// to `cluster` if the cluster's `auto_sni` and `auto_san_validation` say so: the authority, or
+/// the value of `override_auto_sni_header`.
+fn upstream_tls_names(cluster: &str, h: &HeaderMap) -> (Option<String>, Option<String>) {
+  let Some(options) = crate::downstream::cluster_upstream_http_protocol_options(cluster) else {
+    return (None, None);
+  };
+  if !options.auto_sni && !options.auto_san_validation {
+    return (None, None);
+  }
+  let mut value = h.get(b":authority").unwrap_or_default();
+  if !options.override_auto_sni_header.is_empty() {
+    if let Some(overridden) = h
+      .get(
+        options
+          .override_auto_sni_header
+          .to_ascii_lowercase()
+          .as_bytes(),
+      )
+      .filter(|v| !v.is_empty())
+    {
+      value = overridden;
+    }
+  }
+  let authority = String::from_utf8_lossy(value);
+  let (host, is_ip) = parse_authority(&authority);
+  (
+    (options.auto_sni && !is_ip).then(|| host.to_string()),
+    options.auto_san_validation.then(|| host.to_string()),
+  )
 }
 
 fn encode_upstream_headers(
@@ -15730,6 +15787,80 @@ mod tests {
       );
       m.on_downstream_data(b"", false);
       assert_eq!(point.checks.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn authorities_split_into_hosts() {
+      use crate::connection::parse_authority;
+      for (authority, host, is_ip) in [
+        ("example.com", "example.com", false),
+        ("example.com:8080", "example.com", false),
+        ("10.0.0.1", "10.0.0.1", true),
+        ("10.0.0.1:80", "10.0.0.1", true),
+        ("[::1]:80", "::1", true),
+        ("[::1]", "::1", true),
+        ("::1", "::1", true),
+        ("", "", false),
+        ("a:b", "a:b", false),
+      ] {
+        assert_eq!(parse_authority(authority), (host, is_ip), "{authority}");
+      }
+    }
+
+    #[test]
+    fn a_cluster_s_auto_sni_and_auto_san_validation_name_the_upstream_tls_handshake() {
+      use crate::connection::upstream_tls_names;
+      use crate::downstream::UpstreamHttpOptions;
+      let headers = |pairs: &[(&str, &str)]| {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+          h.add(k.as_bytes(), v.as_bytes());
+        }
+        h
+      };
+      let mut d = FakeConnection::default();
+      for (name, auto_sni, auto_san_validation, header) in [
+        ("both", true, true, ""),
+        ("sni", true, false, ""),
+        ("san", false, true, ""),
+        ("none", false, false, ""),
+        ("override", true, true, "X-Sni"),
+      ] {
+        d.upstream_http_options.insert(
+          name.to_string(),
+          UpstreamHttpOptions {
+            auto_sni,
+            auto_san_validation,
+            override_auto_sni_header: header.to_string(),
+          },
+        );
+      }
+      let some = |s: &str| Some(s.to_string());
+      crate::downstream::scoped(&mut d, || {
+        let h = headers(&[(":authority", "a.example:8443"), ("x-sni", "b.example")]);
+        assert_eq!(
+          upstream_tls_names("both", &h),
+          (some("a.example"), some("a.example"))
+        );
+        assert_eq!(upstream_tls_names("sni", &h), (some("a.example"), None));
+        assert_eq!(upstream_tls_names("san", &h), (None, some("a.example")));
+        assert_eq!(upstream_tls_names("none", &h), (None, None));
+        assert_eq!(upstream_tls_names("unknown", &h), (None, None));
+        assert_eq!(
+          upstream_tls_names("override", &h),
+          (some("b.example"), some("b.example"))
+        );
+        // No header, or an empty one, leaves the authority.
+        let h = headers(&[(":authority", "a.example"), ("x-sni", "")]);
+        assert_eq!(
+          upstream_tls_names("override", &h),
+          (some("a.example"), some("a.example"))
+        );
+        // An IP address is no server name, but is a name to verify.
+        let h = headers(&[(":authority", "10.1.2.3:80")]);
+        assert_eq!(upstream_tls_names("both", &h), (None, some("10.1.2.3")));
+        assert_eq!(upstream_tls_names("sni", &h), (None, None));
+      });
     }
 
     #[test]

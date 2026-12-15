@@ -7,6 +7,9 @@ use envoy_proxy_dynamic_modules_rust_sdk::abi::{
   envoy_dynamic_module_type_metrics_result as MetricsResult,
   envoy_dynamic_module_type_socket_option_state as State,
 };
+pub use envoy_proxy_dynamic_modules_rust_sdk::network::ClusterUpstreamHttpProtocolOptions;
+
+pub type UpstreamHttpOptions = ClusterUpstreamHttpProtocolOptions;
 use std::cell::Cell;
 use std::ptr::NonNull;
 
@@ -37,6 +40,8 @@ pub trait DownstreamConnection {
     name: &str,
     downstream: HttpProtocol,
   ) -> Option<Vec<HttpProtocol>>;
+  /// What the cluster's `upstream_http_protocol_options` ask the router to do for each request.
+  fn cluster_upstream_http_protocol_options(&self, name: &str) -> Option<UpstreamHttpOptions>;
   /// Takes one unit of the cluster's retries resource, which its circuit breaker limits, held until
   /// the lease drops. `None` if the circuit breaker is open.
   fn acquire_cluster_retry(&mut self, name: &str, high_priority: bool) -> Option<RetryLease>;
@@ -105,6 +110,10 @@ pub fn cluster_exists(name: &str) -> bool {
   with_connection(|c| c.cluster_exists(name)).unwrap_or(true)
 }
 
+pub fn cluster_upstream_http_protocol_options(name: &str) -> Option<UpstreamHttpOptions> {
+  with_connection(|c| c.cluster_upstream_http_protocol_options(name)).flatten()
+}
+
 /// The outcome of taking a unit of a cluster's retries resource.
 pub enum RetryBreaker {
   /// Taken, if there is anything to give back.
@@ -164,6 +173,8 @@ pub(crate) mod tests {
     pub ints: HashMap<Id, u64>,
     pub bools: HashMap<Id, bool>,
     pub missing_clusters: Vec<String>,
+    /// The `upstream_http_protocol_options` of the clusters.
+    pub upstream_http_options: HashMap<String, UpstreamHttpOptions>,
     /// The clusters whose retries circuit breaker is open.
     pub open_retry_breakers: Vec<String>,
     /// The retries held now, which the leases give back.
@@ -224,6 +235,10 @@ pub(crate) mod tests {
 
     fn cluster_exists(&self, name: &str) -> bool {
       !self.missing_clusters.iter().any(|c| c == name)
+    }
+
+    fn cluster_upstream_http_protocol_options(&self, name: &str) -> Option<UpstreamHttpOptions> {
+      self.upstream_http_options.get(name).cloned()
     }
 
     fn acquire_cluster_retry(&mut self, name: &str, _high_priority: bool) -> Option<RetryLease> {
