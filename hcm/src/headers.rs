@@ -120,8 +120,8 @@ impl HeaderMap {
 
   /// Whether `e` is the header `key` names, in any case.
   #[inline]
-  fn matches(&self, e: &Entry, key: &[u8]) -> bool {
-    e.tag == tag_of(key) && self.key_of(e).eq_ignore_ascii_case(key)
+  fn matches(&self, e: &Entry, tag: u32, key: &[u8]) -> bool {
+    e.tag == tag && self.key_of(e).eq_ignore_ascii_case(key)
   }
 
   fn key_of(&self, e: &Entry) -> &[u8] {
@@ -246,9 +246,10 @@ impl HeaderMap {
   pub fn set_in_place(&mut self, key: &[u8], value: &[u8]) {
     if let Some(pos) = self.position(key) {
       self.replace_value(pos, value);
+      let tag = tag_of(key);
       let mut i = pos + 1;
       while i < self.entries.len() {
-        if self.matches(&self.entries[i], key) {
+        if self.matches(&self.entries[i], tag, key) {
           self.remove_at(i);
         } else {
           i += 1;
@@ -338,37 +339,46 @@ impl HeaderMap {
   }
 
   fn position(&self, key: &[u8]) -> Option<usize> {
-    self.entries.iter().position(|e| self.matches(e, key))
+    let tag = tag_of(key);
+    self.entries.iter().position(|e| self.matches(e, tag, key))
   }
 
   pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+    let tag = tag_of(key);
     self
       .entries
       .iter()
-      .find(|e| self.matches(e, key))
+      .find(|e| self.matches(e, tag, key))
       .map(|e| self.value_of(e))
   }
 
   pub fn get_nth(&self, key: &[u8], index: usize) -> Option<&[u8]> {
+    let tag = tag_of(key);
     self
       .entries
       .iter()
-      .filter(|e| self.matches(e, key))
+      .filter(|e| self.matches(e, tag, key))
       .nth(index)
       .map(|e| self.value_of(e))
   }
 
   pub fn get_all(&self, key: &[u8]) -> Vec<&[u8]> {
+    let tag = tag_of(key);
     self
       .entries
       .iter()
-      .filter(|e| self.matches(e, key))
+      .filter(|e| self.matches(e, tag, key))
       .map(|e| self.value_of(e))
       .collect()
   }
 
   pub fn count(&self, key: &[u8]) -> usize {
-    self.entries.iter().filter(|e| self.matches(e, key)).count()
+    let tag = tag_of(key);
+    self
+      .entries
+      .iter()
+      .filter(|e| self.matches(e, tag, key))
+      .count()
   }
 
   pub fn contains(&self, key: &[u8]) -> bool {
