@@ -7,6 +7,7 @@ use crate::body::Body;
 use crate::codec::hpack::{Decoder, Encoder};
 use crate::codec::StreamId;
 use crate::headers::HeaderMap;
+use bytes::Bytes;
 use envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, VecDeque};
@@ -134,7 +135,8 @@ struct Stream {
 #[derive(Default)]
 struct Wire {
   out: Vec<u8>,
-  pieces: Vec<Body>,
+  /// The bodies to write, each after the bytes of `out` up to where it is.
+  pieces: Vec<(usize, Body)>,
 }
 
 impl Wire {
@@ -147,20 +149,32 @@ impl Wire {
   }
 
   fn piece(&mut self, piece: Body) {
-    if piece.is_empty() {
-      return;
+    if !piece.is_empty() {
+      self.pieces.push((self.out.len(), piece));
     }
-    if !self.out.is_empty() {
-      self.pieces.push(Body::Owned(std::mem::take(&mut self.out)));
-    }
-    self.pieces.push(piece);
   }
 
+  /// What to write: the frames and the bodies in them go out as one write, which shares the
+  /// bodies and the frames' heads in one buffer.
   fn take(&mut self) -> Vec<Body> {
-    if !self.out.is_empty() {
-      self.pieces.push(Body::Owned(std::mem::take(&mut self.out)));
+    let out = std::mem::take(&mut self.out);
+    if self.pieces.is_empty() {
+      return if out.is_empty() {
+        Vec::new()
+      } else {
+        vec![Body::Owned(out)]
+      };
     }
-    std::mem::take(&mut self.pieces)
+    let out = Bytes::from(out);
+    let mut parts = SmallVec::with_capacity(2 * self.pieces.len() + 1);
+    let mut at = 0;
+    for (end, piece) in self.pieces.drain(..) {
+      parts.push(out.slice(at .. end));
+      at = end;
+      parts.extend(piece.into_parts().map(Body::into_bytes));
+    }
+    parts.push(out.slice(at ..));
+    vec![Body::from_parts(parts)]
   }
 }
 
@@ -532,12 +546,26 @@ impl Http2Server {
             s.recv_open = false;
           }
         }
-        self.events.push_back(Http2Event::Data {
-          stream: StreamId::from(id),
-          data: Body::lent(&input[.. n]),
-          end_stream,
-          more: d.data_left > 0,
-        });
+        let (data, more) = (Body::lent(&input[.. n]), d.data_left > 0);
+        match self.events.back_mut() {
+          // The rest of a frame read in pieces goes with what came of it before, as Envoy's codec
+          // decodes the data of a frame at once.
+          Some(Http2Event::Data {
+            stream,
+            data: before,
+            end_stream: e,
+            more: m,
+          }) if *m && *stream == StreamId::from(id) => {
+            before.append(data);
+            (*e, *m) = (end_stream, more);
+          },
+          _ => self.events.push_back(Http2Event::Data {
+            stream: StreamId::from(id),
+            data,
+            end_stream,
+            more,
+          }),
+        }
       }
       input = &input[n ..];
     }
@@ -3021,12 +3049,14 @@ mod tests {
     r.server
       .encode_data_owned(1, Body::Shared(body.clone()), true);
     let pieces = r.server.take_pieces();
+    // The frames and the body go out in one write.
+    assert_eq!(pieces.len(), 1);
+    let range = body.as_ptr_range();
     let shared: Vec<(usize, usize)> = pieces
       .iter()
-      .filter_map(|p| match p {
-        Body::Shared(b) => Some((b.as_ptr() as usize - at, b.len())),
-        _ => None,
-      })
+      .flat_map(|p| p.parts())
+      .filter(|b| range.contains(&b.as_ptr()))
+      .map(|b| (b.as_ptr() as usize - at, b.len()))
       .collect();
     assert_eq!(shared, [(0, 16_384), (16_384, 20_000 - 16_384)]);
     let wire: Vec<u8> = pieces.iter().flat_map(|p| p.iter().copied()).collect();
@@ -3051,12 +3081,18 @@ mod tests {
     r.server.encode_data_owned(1, body, true);
     assert_eq!(crate::body::joins(), joins);
     let pieces = r.server.take_pieces();
+    assert_eq!(pieces.len(), 1);
     let shared: Vec<(usize, usize)> = pieces
       .iter()
-      .filter_map(|p| match p {
-        Body::Shared(s) if s.as_ptr() == a.as_ptr() => Some((0, s.len())),
-        Body::Shared(s) => Some((s.as_ptr() as usize - b.as_ptr() as usize + 1, s.len())),
-        _ => None,
+      .flat_map(|p| p.parts())
+      .filter_map(|s| {
+        if s.as_ptr() == a.as_ptr() {
+          Some((0, s.len()))
+        } else if b.as_ptr_range().contains(&s.as_ptr()) {
+          Some((s.as_ptr() as usize - b.as_ptr() as usize + 1, s.len()))
+        } else {
+          None
+        }
       })
       .collect();
     // Each piece is its own frames, at most a frame's size each.
@@ -3115,6 +3151,103 @@ mod tests {
       ]
     );
     assert_eq!(connection.reads_taken, 1);
+  }
+
+  #[test]
+  fn a_frame_read_in_pieces_comes_up_as_one_as_envoy_decodes_a_frame_at_once() {
+    let mut raw = Raw::new();
+    raw.request(1, POST, false);
+    raw.events();
+    let whole = frame(DATA, 0, 1, b"helloworld");
+    let mut tail = whole[whole.len() - 3 ..].to_vec();
+    tail.extend(frame(DATA, END_STREAM, 1, b"!"));
+    let reads: [&[u8]; 3] = [&whole[.. 12], &whole[12 .. whole.len() - 3], &tail];
+    let source = crate::body::ReadSource::Downstream;
+    let spans: Vec<(*const u8, usize)> = reads.iter().map(|r| (r.as_ptr(), r.len())).collect();
+    let mut connection = crate::downstream::tests::FakeConnection {
+      read: Some((
+        source,
+        spans.iter().map(|&(p, n)| (p as usize, n)).collect(),
+      )),
+      ..Default::default()
+    };
+    let joins = crate::body::joins();
+    let events = crate::downstream::scoped(&mut connection, || {
+      crate::body::lend(source, &spans, || {
+        for r in reads {
+          raw.server.dispatch(r, false);
+        }
+        raw.events()
+      })
+    });
+    assert_eq!(crate::body::joins(), joins, "nothing joined the pieces");
+    let data: Vec<(Vec<Option<usize>>, String, bool, bool)> = events
+      .iter()
+      .filter_map(|e| match e {
+        Http2Event::Data {
+          data,
+          end_stream,
+          more,
+          ..
+        } => Some((
+          data
+            .parts()
+            .map(|p| {
+              reads
+                .iter()
+                .position(|r| r.as_ptr_range().contains(&p.as_ptr()))
+            })
+            .collect(),
+          String::from_utf8_lossy(data).into_owned(),
+          *end_stream,
+          *more,
+        )),
+        _ => None,
+      })
+      .collect();
+    // The frames stay apart, each whole, in the pieces they were read in.
+    assert_eq!(
+      data,
+      [
+        (
+          vec![Some(0), Some(1), Some(2)],
+          "helloworld".to_string(),
+          false,
+          false
+        ),
+        (vec![Some(2)], "!".to_string(), true, false)
+      ]
+    );
+
+    // What came of a frame before is passed on as it was, and the rest of the frame after it.
+    let mut raw = Raw::new();
+    raw.request(1, POST, false);
+    raw.events();
+    let whole = frame(DATA, END_STREAM, 1, b"helloworld");
+    raw.send(&whole[.. 12]);
+    let first = raw.events();
+    raw.send(&whole[12 ..]);
+    let second = raw.events();
+    let pieces = |events: &[Http2Event]| -> Vec<(String, bool, bool)> {
+      events
+        .iter()
+        .filter_map(|e| match e {
+          Http2Event::Data {
+            data,
+            end_stream,
+            more,
+            ..
+          } => Some((
+            String::from_utf8_lossy(data).into_owned(),
+            *end_stream,
+            *more,
+          )),
+          _ => None,
+        })
+        .collect()
+    };
+    assert_eq!(pieces(&first), [("hel".to_string(), false, true)]);
+    assert_eq!(pieces(&second), [("loworld".to_string(), true, false)]);
   }
 
   #[test]

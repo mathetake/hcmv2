@@ -720,10 +720,98 @@ impl Http1Server {
     self.lent = &[];
     Some(ServerEvent::Error(e))
   }
+
+  fn next_event(&mut self) -> Option<ServerEvent> {
+    loop {
+      if let Some(e) = self.pending.pop_front() {
+        return Some(e);
+      }
+      match &mut self.state {
+        ServerState::Head => {
+          if !self.kept.is_empty() {
+            self.unkeep();
+          }
+          if self.buf.is_empty() && self.lent.is_empty() {
+            return None;
+          }
+          match self.parse_head() {
+            Ok(true) => continue,
+            Ok(false) => return None,
+            Err(e) => return self.fail(e),
+          }
+        },
+        ServerState::Body(..) => match self.decode_body() {
+          Ok(true) => {},
+          Ok(false) => return None,
+          Err(e) => return self.fail(e),
+        },
+        ServerState::WaitResponse(_) | ServerState::Closed => return None,
+      }
+    }
+  }
+
+  /// Decodes what it can of the body, and returns whether that got anywhere.
+  fn decode_body(&mut self) -> Result<bool, CodecError> {
+    let ServerState::Body(id, decoder) = &mut self.state else {
+      return Ok(false);
+    };
+    let id = *id;
+    // A close ends an upgraded connection rather than its request.
+    if self.buf.is_empty() && self.lent.is_empty() && !self.kept.is_empty() {
+      self.lend_kept();
+      return Ok(true);
+    }
+    // The close ends what comes last, not what comes before it.
+    let last = if self.buf.is_empty() {
+      !self.lent_kept || self.kept.len() == 1
+    } else {
+      self.lent.is_empty() && self.kept.is_empty()
+    };
+    let eof = last && self.eof && !self.active.is_some_and(|a| a.upgrade);
+    let decoded = if self.buf.is_empty() {
+      let kept = self.kept.front().filter(|_| self.lent_kept);
+      decoder
+        .decode_lent(self.lent, kept, eof)
+        .map(|(events, n)| (events, Some(n)))
+    } else {
+      decoder.decode(&mut self.buf, eof).map(|e| (e, None))
+    };
+    let (events, n) = decoded?;
+    if decoder.is_done() {
+      self.state = ServerState::WaitResponse(id);
+    }
+    if let Some(n) = n {
+      self.lent_read(n);
+    }
+    if events.is_empty() {
+      return Ok(self.join_kept());
+    }
+    self.pending.extend(events.into_iter().map(|e| match e {
+      BodyEvent::Data { data, end_stream } => ServerEvent::Data {
+        stream: id,
+        data,
+        end_stream,
+        more: false,
+      },
+      BodyEvent::Trailers(trailers) => ServerEvent::Trailers {
+        stream: id,
+        trailers,
+      },
+    }));
+    Ok(true)
+  }
 }
 
 impl ServerCodec for Http1Server {
   fn dispatch(&mut self, data: &[u8], end_stream: bool) {
+    if matches!(self.state, ServerState::Head) && !self.lent.is_empty() && !data.is_empty() {
+      // A read in pieces: the head in what came before is read now, so that the body after it is
+      // kept as it was read rather than copied.
+      if let Err(e) = self.parse_head() {
+        let e = self.fail(e);
+        self.pending.extend(e);
+      }
+    }
     if !matches!(self.state, ServerState::Closed) {
       // A head that began in an earlier read has only its rest copied, so that what follows it
       // is lent.
@@ -758,81 +846,42 @@ impl ServerCodec for Http1Server {
   }
 
   fn poll(&mut self) -> Option<ServerEvent> {
-    loop {
-      if let Some(e) = self.pending.pop_front() {
-        return Some(e);
-      }
-      match &mut self.state {
-        ServerState::Head => {
-          if !self.kept.is_empty() {
-            self.unkeep();
-          }
-          if self.buf.is_empty() && self.lent.is_empty() {
-            return None;
-          }
-          match self.parse_head() {
+    let mut event = self.next_event()?;
+    // What has come of a body goes on as one, as Envoy's codec passes on what a dispatch has of a
+    // body, with its end on its own.
+    if let ServerEvent::Data {
+      data, end_stream, ..
+    } = &mut event
+    {
+      while !*end_stream {
+        if self.pending.is_empty() {
+          match self.decode_body() {
             Ok(true) => continue,
-            Ok(false) => return None,
-            Err(e) => return self.fail(e),
-          }
-        },
-        ServerState::Body(id, decoder) => {
-          let id = *id;
-          // A close ends an upgraded connection rather than its request.
-          if self.buf.is_empty() && self.lent.is_empty() && !self.kept.is_empty() {
-            self.lend_kept();
-            continue;
-          }
-          // The close ends what comes last, not what comes before it.
-          let last = if self.buf.is_empty() {
-            !self.lent_kept || self.kept.len() == 1
-          } else {
-            self.lent.is_empty() && self.kept.is_empty()
-          };
-          let eof = last && self.eof && !self.active.is_some_and(|a| a.upgrade);
-          let decoded = if self.buf.is_empty() {
-            let kept = self.kept.front().filter(|_| self.lent_kept);
-            decoder
-              .decode_lent(self.lent, kept, eof)
-              .map(|(events, n)| (events, Some(n)))
-          } else {
-            decoder.decode(&mut self.buf, eof).map(|e| (e, None))
-          };
-          match decoded {
-            Ok((events, n)) => {
-              if decoder.is_done() {
-                self.state = ServerState::WaitResponse(id);
-              }
-              if let Some(n) = n {
-                self.lent_read(n);
-              }
-              if events.is_empty() {
-                if self.join_kept() {
-                  continue;
-                }
-                return None;
-              }
-              for e in events {
-                self.pending.push_back(match e {
-                  BodyEvent::Data { data, end_stream } => ServerEvent::Data {
-                    stream: id,
-                    data,
-                    end_stream,
-                    more: false,
-                  },
-                  BodyEvent::Trailers(trailers) => ServerEvent::Trailers {
-                    stream: id,
-                    trailers,
-                  },
-                });
-              }
+            Ok(false) => break,
+            Err(e) => {
+              let e = self.fail(e);
+              self.pending.extend(e);
+              break;
             },
-            Err(e) => return self.fail(e),
           }
-        },
-        ServerState::WaitResponse(_) | ServerState::Closed => return None,
+        }
+        match self.pending.front() {
+          Some(ServerEvent::Data { data: more, .. }) if !more.is_empty() => {},
+          _ => break,
+        }
+        let Some(ServerEvent::Data {
+          data: more,
+          end_stream: end,
+          ..
+        }) = self.pending.pop_front()
+        else {
+          unreachable!()
+        };
+        data.append(more);
+        *end_stream = end;
       }
     }
+    Some(event)
   }
 
   fn encode_headers(
@@ -2019,6 +2068,135 @@ mod tests {
     assert!(s.is_idle());
   }
 
+  /// The body bytes of `events`, piece by piece, with the read each piece shares, if any.
+  fn request_pieces(events: &[ServerEvent], reads: &[&[u8]]) -> Vec<Vec<(String, Option<usize>)>> {
+    events
+      .iter()
+      .filter_map(|e| match e {
+        ServerEvent::Data { data, .. } if !data.is_empty() => Some(
+          data
+            .parts()
+            .map(|p| {
+              let read = reads
+                .iter()
+                .position(|r| r.as_ptr_range().contains(&p.as_ptr()));
+              (String::from_utf8_lossy(p).into_owned(), read)
+            })
+            .collect(),
+        ),
+        _ => None,
+      })
+      .collect()
+  }
+
+  fn server_kinds(events: &[ServerEvent]) -> Vec<String> {
+    events
+      .iter()
+      .map(|e| match e {
+        ServerEvent::Headers { stream, .. } => format!("headers({stream})"),
+        ServerEvent::Data {
+          data, end_stream, ..
+        } => format!("data({},{end_stream})", data.len()),
+        ServerEvent::Trailers { .. } => "trailers".to_string(),
+        other => format!("{other:?}"),
+      })
+      .collect()
+  }
+
+  #[test]
+  fn a_request_body_read_at_once_comes_up_as_one_in_the_pieces_it_was_read_in() {
+    use crate::body::ReadSource::Downstream;
+    let decode = |reads: &[&[u8]], trailers: bool| {
+      let mut s = Http1Server::default();
+      s.set_enable_trailers(trailers);
+      let joins = crate::body::joins();
+      let (events, _) = lending_reads(Downstream, reads, || {
+        for r in reads {
+          s.dispatch(r, false);
+        }
+        let events = drain(&mut s);
+        s.settle();
+        events
+      });
+      assert_eq!(crate::body::joins(), joins, "nothing joined the pieces");
+      let pieces = request_pieces(&events, reads);
+      (server_kinds(&events), pieces, s)
+    };
+    let head = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 12\r\n\r\nabcd".to_vec();
+    let (efgh, ijkl) = (b"efgh".to_vec(), b"ijkl".to_vec());
+    let (kinds, pieces, mut s) = decode(&[&head, &efgh, &ijkl], false);
+    // The end comes on its own, as Envoy's codec passes it on.
+    assert_eq!(kinds, ["headers(1)", "data(12,false)", "data(0,true)"]);
+    assert_eq!(
+      pieces,
+      [vec![
+        ("abcd".to_string(), Some(0)),
+        ("efgh".to_string(), Some(1)),
+        ("ijkl".to_string(), Some(2))
+      ]]
+    );
+    s.on_stream_complete(1);
+    assert!(s.is_idle());
+
+    let head =
+      b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n4\r\nabcd\r\n".to_vec();
+    let rest = b"3\r\nefg\r\n0\r\nx: y\r\n\r\n".to_vec();
+    let (kinds, pieces, _) = decode(&[&head, &rest], true);
+    assert_eq!(kinds, ["headers(1)", "data(7,false)", "trailers"]);
+    assert_eq!(
+      pieces,
+      [vec![
+        ("abcd".to_string(), Some(0)),
+        ("efg".to_string(), Some(1))
+      ]]
+    );
+
+    // A head in pieces is read whole; the body after it is still shared.
+    let (start, end) = (
+      b"POST / HTTP/1.1\r\nhost: h\r\n".to_vec(),
+      b"content-length: 4\r\n\r\nab".to_vec(),
+    );
+    let cd = b"cd".to_vec();
+    let (kinds, pieces, _) = decode(&[&start, &end, &cd], false);
+    assert_eq!(kinds, ["headers(1)", "data(4,false)", "data(0,true)"]);
+    assert_eq!(
+      pieces,
+      [vec![
+        ("ab".to_string(), Some(1)),
+        ("cd".to_string(), Some(2))
+      ]]
+    );
+
+    // A body does not run into the next request, which waits for the first to complete.
+    let first = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nab".to_vec();
+    let second = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\ncd".to_vec();
+    let (kinds, pieces, mut s) = decode(&[&first, &second], false);
+    assert_eq!(kinds, ["headers(1)", "data(2,false)", "data(0,true)"]);
+    assert_eq!(pieces, [vec![("ab".to_string(), Some(0))]]);
+    s.on_stream_complete(1);
+    assert_eq!(
+      server_kinds(&drain(&mut s)),
+      ["headers(2)", "data(2,false)", "data(0,true)"]
+    );
+
+    // A bad head in pieces fails the connection once, and what comes after is not read.
+    let bad = b"BAD\x01 / HTTP/1.1\r\n\r\n".to_vec();
+    let more = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nab".to_vec();
+    let (kinds, pieces, s) = decode(&[&bad, &more], false);
+    assert_eq!(kinds.len(), 1, "{kinds:?}");
+    assert!(kinds[0].starts_with("Error"), "{kinds:?}");
+    assert!(pieces.is_empty());
+    assert!(s.is_closed());
+
+    // Without a body, what follows a head waits for the request to complete.
+    let get = b"GET / HTTP/1.1\r\nhost: h\r\n\r\n".to_vec();
+    let next = b"GET /next HTTP/1.1\r\nhost: h\r\n\r\n".to_vec();
+    let (kinds, _, mut s) = decode(&[&get, &next], false);
+    assert_eq!(kinds, ["headers(1)"]);
+    s.on_stream_complete(1);
+    assert_eq!(server_kinds(&drain(&mut s)), ["headers(2)"]);
+  }
+
   #[test]
   fn a_body_that_waits_keeps_what_envoy_read_for_it_rather_than_copying_it() {
     use crate::body::ReadSource::Downstream;
@@ -2047,20 +2225,20 @@ mod tests {
       events
     });
     let reads = [&first[first.len() - 2 ..], &second[..], &third[..]];
-    let pieces: Vec<&Body> = events
+    // What waited goes on as one, in the pieces it was read in.
+    let bodies: Vec<&Body> = events
       .iter()
       .filter_map(|e| match e {
         ServerEvent::Data { data, .. } if !data.is_empty() => Some(data),
         _ => None,
       })
       .collect();
+    assert_eq!(bodies.len(), 1, "{events:?}");
+    let pieces: Vec<&[u8]> = bodies[0].parts().collect();
     assert_eq!(pieces.len(), reads.len(), "{events:?}");
     for (piece, read) in pieces.iter().zip(reads) {
       assert_eq!(&piece[..], read);
-      assert!(
-        matches!(piece, Body::Shared(b) if b.as_ptr() == read.as_ptr()),
-        "{piece:?} is not shared"
-      );
+      assert_eq!(piece.as_ptr(), read.as_ptr(), "{piece:?} is not shared");
     }
     assert!(matches!(
       events.last(),

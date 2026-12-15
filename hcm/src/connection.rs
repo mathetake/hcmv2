@@ -1118,14 +1118,30 @@ impl Connection {
   }
 
   pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
-    self.receive(data);
+    self.on_downstream_reads(&[data], end_stream)
+  }
+
+  /// What Envoy read at once, in the pieces it has it in, which go through as one dispatch does
+  /// in Envoy's codec.
+  pub fn on_downstream_reads(&mut self, reads: &[&[u8]], end_stream: bool) -> Vec<Action> {
+    let data = reads.iter().any(|r| !r.is_empty());
+    for r in reads {
+      self.receive(r);
+    }
+    if reads.is_empty() {
+      self.receive(&[]);
+    }
     if !self.closed {
-      self.saw_data |= !data.is_empty();
-      if !data.is_empty() && crate::overload::sheds(&self.shared.settings.overload.abort_dispatch) {
+      self.saw_data |= data;
+      if data && crate::overload::sheds(&self.shared.settings.overload.abort_dispatch) {
         self.overload_error();
         return self.take_actions();
       }
-      self.codec.dispatch(data, end_stream);
+      let last = reads.len().saturating_sub(1);
+      for i in 0 ..= last {
+        let read = reads.get(i).copied().unwrap_or_default();
+        self.codec.dispatch(read, end_stream && i == last);
+      }
       self.dispatching = true;
       self.joining = true;
       self.pump();
@@ -6619,6 +6635,85 @@ mod tests {
     let actions = c.on_upstream_reads(1, &[], true);
     let t = text(&actions);
     assert!(t.iter().any(|a| a.starts_with("DOWN:")), "{t:?}");
+  }
+
+  #[test]
+  fn a_request_body_read_at_once_goes_through_the_filters_and_up_as_one_without_a_copy() {
+    let (mut c, log) = connection(Behavior::Annotate);
+    send(
+      &mut c,
+      b"POST /p HTTP/1.1\r\nHost: h\r\ncontent-length: 12\r\n\r\n",
+      1,
+    );
+    let (abcd, efgh, ijkl) = (b"abcd".to_vec(), b"efgh".to_vec(), b"ijkl".to_vec());
+    let reads: [&[u8]; 3] = [&abcd, &efgh, &ijkl];
+    let source = crate::body::ReadSource::Downstream;
+    let mut envoy = crate::downstream::tests::FakeConnection {
+      read: Some((
+        source,
+        reads
+          .iter()
+          .map(|r| (r.as_ptr() as usize, r.len()))
+          .collect(),
+      )),
+      ..Default::default()
+    };
+    let spans: Vec<(*const u8, usize)> = reads.iter().map(|r| (r.as_ptr(), r.len())).collect();
+    let joins = crate::body::joins();
+    let actions = crate::downstream::scoped(&mut envoy, || {
+      crate::body::lend(source, &spans, || c.on_downstream_reads(&reads, false))
+    });
+    assert_eq!(crate::body::joins(), joins, "nothing joined the pieces");
+    let writes: Vec<&Body> = actions
+      .iter()
+      .filter_map(|a| match a {
+        Action::Upstream { id: 1, bytes } if !matches!(bytes, Body::Owned(_)) => Some(bytes),
+        _ => None,
+      })
+      .collect();
+    // The pieces go to Envoy in one write.
+    assert_eq!(writes.len(), 1, "{:?}", text(&actions));
+    let pieces: Vec<(String, Option<usize>)> = writes[0]
+      .parts()
+      .map(|part| {
+        let read = reads
+          .iter()
+          .position(|r| r.as_ptr_range().contains(&part.as_ptr()));
+        (String::from_utf8_lossy(part).into_owned(), read)
+      })
+      .collect();
+    assert_eq!(
+      pieces,
+      [
+        ("abcd".to_string(), Some(0)),
+        ("efgh".to_string(), Some(1)),
+        ("ijkl".to_string(), Some(2))
+      ]
+    );
+    assert_eq!(
+      *log.lock().unwrap(),
+      vec!["req_headers(false)", "req_body(false)", "req_body(true)"]
+    );
+
+    // With no pieces, the end of the downstream is still the end of a read.
+    let ended = |reads: bool| {
+      let (mut c, _) = connection(Behavior::Annotate);
+      send(&mut c, b"GET /p HTTP/1.1\r\nHost: h\r\n\r\n", 1);
+      let mut actions = text(
+        &if reads {
+          c.on_downstream_reads(&[], true)
+        } else {
+          c.on_downstream_data(&[], true)
+        },
+      );
+      actions.extend(text(&c.on_upstream_data(1, OK, false)));
+      (actions, c.is_closed())
+    };
+    assert_eq!(ended(true), ended(false));
+    assert!(
+      ended(true).1,
+      "the half close ends the connection after the response"
+    );
   }
 
   /// The HCM stats `f` changes on a connection: counters and gauges by their sums, and histograms
@@ -16317,28 +16412,95 @@ mod tests {
         ("h2", GET, true),
         ("http/1.1", &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..], false),
       ] {
-        let (shared, ..) = shared_with_chain(
-          vec![Behavior::Pass],
-          route_to("backend"),
-          settings(Overload::default()),
-        );
-        let mut m = ConnectionManager::new(shared);
-        let mut d = FakeConnection::default();
-        crate::downstream::scoped(&mut d, || {
-          m.start();
-          m.set_downstream(crate::request_headers::DownstreamConnection {
-            negotiated_protocol: alpn.into(),
-            ..Default::default()
+        // The preface is looked for in the read, whatever pieces Envoy has it in.
+        for pieces in [false, true] {
+          let (shared, ..) = shared_with_chain(
+            vec![Behavior::Pass],
+            route_to("backend"),
+            settings(Overload::default()),
+          );
+          let mut m = ConnectionManager::new(shared);
+          let mut d = FakeConnection::default();
+          crate::downstream::scoped(&mut d, || {
+            m.start();
+            m.set_downstream(crate::request_headers::DownstreamConnection {
+              negotiated_protocol: alpn.into(),
+              ..Default::default()
+            });
+            if pieces {
+              m.on_downstream_reads(&[b"", &first[.. 5], &first[5 ..]], false);
+            } else {
+              m.on_downstream_data(first, false);
+            }
           });
-          m.on_downstream_data(first, false);
-        });
-        let total = |id: Stat| d.metrics.iter().filter(|(i, _)| *i == id as usize).count();
-        assert_eq!(
-          total(Stat::DownstreamCxHttp2Total),
-          usize::from(http2),
-          "{alpn:?} {first:?}"
-        );
+          let total = |id: Stat| d.metrics.iter().filter(|(i, _)| *i == id as usize).count();
+          assert_eq!(
+            total(Stat::DownstreamCxHttp2Total),
+            usize::from(http2),
+            "{alpn:?} {first:?} {pieces}"
+          );
+        }
       }
+    }
+
+    #[test]
+    fn a_read_in_pieces_goes_through_the_codec_as_one_dispatch() {
+      let (shared, log, _) = shared_with_chain(
+        vec![Behavior::Annotate],
+        route_to("backend"),
+        settings(Overload::default()),
+      );
+      let mut m = ConnectionManager::new(shared);
+      let mut d = FakeConnection::default();
+      let (mut connect, mut ready) = (Vec::new(), Vec::new());
+      crate::downstream::scoped(&mut d, || {
+        m.start();
+        connect = text(&m.on_downstream_reads(&[POST, b"cd"], false));
+        ready = text(&m.on_upstream_ready(1));
+      });
+      assert_eq!(connect, ["CONNECT1:backend"]);
+      assert!(
+        ready.iter().any(|a| a.ends_with("\r\n\r\nabcd")),
+        "the body goes up whole: {ready:?}"
+      );
+      assert_eq!(
+        *log.lock().unwrap(),
+        ["req_headers(false)", "req_body(false)", "req_body(true)"]
+      );
+      let rx: u64 = d
+        .metrics
+        .iter()
+        .filter_map(|(i, u)| match u {
+          crate::metrics::Update::Increment(n) if *i == Stat::DownstreamCxRxBytesTotal as usize => {
+            Some(*n)
+          },
+          _ => None,
+        })
+        .sum();
+      assert_eq!(rx, (POST.len() + 2) as u64);
+    }
+
+    #[test]
+    fn a_read_in_pieces_is_checked_piece_by_piece_by_a_go_away_load_shed_point() {
+      let point = shedding(false);
+      let (shared, ..) = shared_with_chain(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        settings(Overload {
+          go_away: Some(point.clone()),
+          ..Overload::default()
+        }),
+      );
+      let mut m = ConnectionManager::new(shared);
+      let mut d = FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        m.start();
+        assert_eq!(
+          text(&m.on_downstream_reads(&[POST, b"cd"], false)),
+          ["CONNECT1:backend"]
+        );
+      });
+      assert_eq!(point.checks.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     fn shedding_from(check: u32) -> Arc<FakePoint> {
@@ -20413,6 +20575,154 @@ content-length: 10
         }
       }
       out
+    }
+
+    /// The HTTP/1 request in `up`: its head, and the body of its chunks; it fails on bytes past
+    /// the last chunk.
+    fn chunked_request(up: &[u8]) -> (String, usize) {
+      let head_end = up.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+      let head = String::from_utf8_lossy(&up[.. head_end]).into_owned();
+      let mut at = head_end;
+      let mut body = 0;
+      loop {
+        let line = up[at ..].windows(2).position(|w| w == b"\r\n").unwrap();
+        let size = usize::from_str_radix(std::str::from_utf8(&up[at .. at + line]).unwrap(), 16)
+          .unwrap_or_else(|_| panic!("a chunk size at {at}: {:?}", &up[at .. at + line]));
+        at += line + 2;
+        if size == 0 {
+          assert_eq!(&up[at ..], b"\r\n", "nothing follows the last chunk");
+          return (head, body);
+        }
+        body += size;
+        at += size;
+        assert_eq!(&up[at .. at + 2], b"\r\n");
+        at += 2;
+      }
+    }
+
+    #[test]
+    fn an_http2_request_body_goes_upstream_framed_once_however_it_is_read() {
+      use crate::multiplex::{CodecType, ConnectionManager};
+      let request = h2_request(1, 0, 65536, 1 << 20);
+      let cuts: Vec<usize> = (1 .. request.len()).step_by(4093).collect();
+      for (i, &a) in cuts.iter().enumerate() {
+        for &b in &cuts[i ..] {
+          for pieces in [false, true] {
+            let settings = Settings {
+              codec_type: CodecType::Http2,
+              ..test_settings()
+            };
+            let (shared, ..) =
+              shared_with_chain(vec![Behavior::Pass], route_to("backend"), settings);
+            let mut c = ConnectionManager::new(shared);
+            c.start();
+            let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            hello.extend(frame(4, 0, 0, &[0, 4, 1, 0, 0, 0]));
+            hello.extend(frame(4, 1, 0, &[]));
+            c.on_downstream_data(&hello, false);
+            let reads: Vec<&[u8]> = if b > a {
+              vec![&request[.. a], &request[a .. b], &request[b ..]]
+            } else {
+              vec![&request[.. a], &request[a ..]]
+            };
+            let mut up = Vec::new();
+            let mut run = |c: &mut ConnectionManager, actions: Vec<Action>| {
+              let mut queue = std::collections::VecDeque::from(actions);
+              while let Some(a) = queue.pop_front() {
+                match a {
+                  Action::UpstreamConnect { id, .. } => queue.extend(c.on_upstream_ready(id)),
+                  Action::Upstream { bytes, .. } => up.extend_from_slice(&bytes),
+                  _ => {},
+                }
+              }
+            };
+            if pieces {
+              let actions = c.on_downstream_reads(&reads, false);
+              run(&mut c, actions);
+            } else {
+              for r in &reads {
+                let actions = c.on_downstream_data(r, false);
+                run(&mut c, actions);
+              }
+            }
+            let (head, body) = chunked_request(&up);
+            assert!(head.contains("transfer-encoding: chunked"), "{head}");
+            assert_eq!(body, 65536, "cut at {a} and {b}, pieces {pieces}");
+          }
+        }
+      }
+    }
+
+    #[test]
+    fn an_http2_response_body_goes_out_with_its_frames_in_one_write_without_a_copy() {
+      use crate::multiplex::{CodecType, ConnectionManager};
+      let settings = Settings {
+        codec_type: CodecType::Http2,
+        ..test_settings()
+      };
+      let (shared, ..) = shared_with_chain(vec![Behavior::Pass], route_to("backend"), settings);
+      let mut c = ConnectionManager::new(shared);
+      c.start();
+      let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+      hello.extend(frame(4, 0, 0, &[0, 4, 1, 0, 0, 0]));
+      hello.extend(frame(4, 1, 0, &[]));
+      c.on_downstream_data(&hello, false);
+      let actions = c.on_downstream_data(&h2_request(1, 0, 0, 1 << 20), false);
+      let id = actions
+        .iter()
+        .find_map(|a| match a {
+          Action::UpstreamConnect { id, .. } => Some(*id),
+          _ => None,
+        })
+        .unwrap();
+      c.on_upstream_ready(id);
+      let head = b"HTTP/1.1 200 OK\r\ncontent-length: 40000\r\n\r\n".to_vec();
+      let mut first = head.clone();
+      first.extend(vec![b'a'; 16384 - head.len()]);
+      let (second, third) = (
+        vec![b'b'; 16384],
+        vec![b'c'; 40000 - 2 * 16384 + head.len()],
+      );
+      let reads: [&[u8]; 3] = [&first, &second, &third];
+      let source = crate::body::ReadSource::Upstream(id);
+      let mut envoy = crate::downstream::tests::FakeConnection {
+        read: Some((
+          source,
+          reads
+            .iter()
+            .map(|r| (r.as_ptr() as usize, r.len()))
+            .collect(),
+        )),
+        ..Default::default()
+      };
+      let spans: Vec<(*const u8, usize)> = reads.iter().map(|r| (r.as_ptr(), r.len())).collect();
+      let joins = crate::body::joins();
+      let actions = crate::downstream::scoped(&mut envoy, || {
+        crate::body::lend(source, &spans, || c.on_upstream_reads(id, &reads, false))
+      });
+      assert_eq!(crate::body::joins(), joins, "nothing joined the pieces");
+      let writes: Vec<&Body> = actions
+        .iter()
+        .filter_map(|a| match a {
+          Action::Downstream(b) => Some(b),
+          _ => None,
+        })
+        .collect();
+      // The response's frames and the body in them go to Envoy in one write.
+      assert_eq!(writes.len(), 1, "{writes:?}");
+      let shared: Vec<(usize, usize)> = writes[0]
+        .parts()
+        .filter_map(|p| {
+          let read = reads
+            .iter()
+            .position(|r| r.as_ptr_range().contains(&p.as_ptr()))?;
+          Some((read, p.len()))
+        })
+        .collect();
+      assert_eq!(
+        shared,
+        [(0, 16384 - head.len()), (1, 16384), (2, third.len())]
+      );
     }
 
     /// `depth` streams are open at once: a request goes in as the oldest one is answered.

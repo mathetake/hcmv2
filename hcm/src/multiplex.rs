@@ -197,14 +197,24 @@ impl Http2Connection {
   }
 
   pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
+    self.on_downstream_reads(&[data], end_stream)
+  }
+
+  /// What Envoy read at once, in the pieces it has it in.
+  pub fn on_downstream_reads(&mut self, reads: &[&[u8]], end_stream: bool) -> Vec<Action> {
+    let len: usize = reads.iter().map(|r| r.len()).sum();
     self
       .shared
       .settings
       .stats
-      .add(Stat::DownstreamCxRxBytesTotal, data.len() as u64);
+      .add(Stat::DownstreamCxRxBytesTotal, len as u64);
     if !self.closed {
       self.dispatching = true;
-      self.codec.dispatch(data, end_stream);
+      let last = reads.len().saturating_sub(1);
+      for i in 0 ..= last {
+        let read = reads.get(i).copied().unwrap_or_default();
+        self.codec.dispatch(read, end_stream && i == last);
+      }
       self.on_frames_received();
       self.pump();
       self.dispatching = false;
@@ -1376,6 +1386,34 @@ impl ConnectionManager {
     }
   }
 
+  /// What Envoy read at once, in the pieces it has it in: they go through the codec as one
+  /// dispatch, unless a load shed point checks each.
+  pub fn on_downstream_reads(&mut self, reads: &[&[u8]], end_stream: bool) -> Vec<Action> {
+    let overload = &self.shared.settings.overload;
+    let checked = overload.go_away.is_some()
+      || overload.go_away_and_close.is_some()
+      || overload.codec_creation.is_some();
+    if reads.len() <= 1 || checked {
+      let last = reads.len().saturating_sub(1);
+      let mut actions = Vec::new();
+      for i in 0 ..= last {
+        let read = reads.get(i).copied().unwrap_or_default();
+        actions.extend(self.on_downstream_data(read, end_stream && i == last));
+      }
+      return actions;
+    }
+    if !self.picked && reads.iter().any(|r| !r.is_empty()) {
+      self.picked = true;
+      let mut first: SmallVec<[u8; 16]> = SmallVec::new();
+      for r in reads {
+        let n = (CLIENT_MAGIC_PREFIX.len() - first.len()).min(r.len());
+        first.extend_from_slice(&r[.. n]);
+      }
+      self.pick_protocol(&first);
+    }
+    each!(self, c => c.on_downstream_reads(reads, end_stream))
+  }
+
   pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
     if self.picked && !data.is_empty() && !self.is_closed() {
       if let Some(actions) = self.shed_on_dispatch(data) {
@@ -1394,26 +1432,7 @@ impl ConnectionManager {
           return c.close_for_overload(data);
         }
       }
-      let http2 = match self.shared.settings.codec_type {
-        CodecType::Http2 => true,
-        CodecType::Http1 => false,
-        // `ConnectionManagerUtility::determineNextProtocol`: the negotiated protocol, if any, else
-        // the preface.
-        CodecType::Auto => match &*self.downstream().negotiated_protocol {
-          "" => data.starts_with(CLIENT_MAGIC_PREFIX),
-          protocol => protocol == "h2",
-        },
-      };
-      if let (true, Protocol::Http1(c)) = (http2, &mut self.protocol) {
-        if !c.is_closed() {
-          let handed_over = c.hand_over();
-          self.protocol = Protocol::Http2(Box::new(Http2Connection::new(
-            self.shared.clone(),
-            handed_over,
-            self.waker.clone(),
-          )));
-        }
-      }
+      self.pick_protocol(data);
       if !self.is_closed() {
         if let Some(actions) = self.shed_on_dispatch(data) {
           return actions;
@@ -1421,6 +1440,30 @@ impl ConnectionManager {
       }
     }
     each!(self, c => c.on_downstream_data(data, end_stream))
+  }
+
+  /// The codec for the connection, by the first bytes read on it.
+  fn pick_protocol(&mut self, data: &[u8]) {
+    let http2 = match self.shared.settings.codec_type {
+      CodecType::Http2 => true,
+      CodecType::Http1 => false,
+      // `ConnectionManagerUtility::determineNextProtocol`: the negotiated protocol, if any, else
+      // the preface.
+      CodecType::Auto => match &*self.downstream().negotiated_protocol {
+        "" => data.starts_with(CLIENT_MAGIC_PREFIX),
+        protocol => protocol == "h2",
+      },
+    };
+    if let (true, Protocol::Http1(c)) = (http2, &mut self.protocol) {
+      if !c.is_closed() {
+        let handed_over = c.hand_over();
+        self.protocol = Protocol::Http2(Box::new(Http2Connection::new(
+          self.shared.clone(),
+          handed_over,
+          self.waker.clone(),
+        )));
+      }
+    }
   }
 
   /// The HCM's `onData` checks the go away load shed points before each dispatch, of either

@@ -245,6 +245,20 @@ impl Body {
     one.into_iter().chain(many.into_iter().flatten())
   }
 
+  /// A body of `parts`, in order, none of them copied.
+  pub fn from_parts(mut parts: SmallVec<[Bytes; 8]>) -> Body {
+    parts.retain(|p| !p.is_empty());
+    match parts.len() {
+      0 => Body::default(),
+      1 => Body::Shared(parts.swap_remove(0)),
+      _ => Body::Pieces(Box::new(Pieces {
+        len: parts.iter().map(Bytes::len).sum(),
+        parts,
+        joined: std::cell::OnceCell::new(),
+      })),
+    }
+  }
+
   /// Adds `other` after the bytes, as a piece of its own rather than a copy.
   pub fn append(&mut self, other: Body) {
     if other.is_empty() {
@@ -394,6 +408,24 @@ pub(crate) mod tests {
 
   fn released() -> Vec<usize> {
     RELEASED.with(|r| std::mem::take(&mut *r.borrow_mut()))
+  }
+
+  #[test]
+  fn a_body_of_parts_keeps_them_as_they_are() {
+    let (a, b) = (Bytes::from_static(b"ab"), Bytes::from_static(b"cd"));
+    assert!(Body::from_parts(SmallVec::new()).is_empty());
+    let empty = Body::from_parts(smallvec::smallvec![Bytes::new(), Bytes::new()]);
+    assert!(empty.is_empty());
+    assert!(matches!(empty, Body::Owned(_)));
+    let one = Body::from_parts(smallvec::smallvec![Bytes::new(), a.clone()]);
+    assert!(matches!(&one, Body::Shared(s) if s.as_ptr() == a.as_ptr()));
+    let before = joins();
+    let two = Body::from_parts(smallvec::smallvec![a.clone(), Bytes::new(), b.clone()]);
+    assert_eq!(two.len(), 4);
+    let parts: Vec<*const u8> = two.parts().map(|p| p.as_ptr()).collect();
+    assert_eq!(parts, [a.as_ptr(), b.as_ptr()]);
+    assert_eq!(joins(), before);
+    assert_eq!(&two[..], b"abcd");
   }
 
   #[test]

@@ -1028,24 +1028,17 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       .map(|c| (c.as_slice().as_ptr(), c.as_slice().len()))
       .collect();
     let total: usize = spans.iter().map(|s| s.1).sum();
-    let mut actions = Vec::new();
-    let last = spans.len().saturating_sub(1);
-    if spans.is_empty() {
-      actions = scoped(envoy, &self.upstreams, || {
-        self.connection.on_downstream_data(&[], end_stream)
-      });
-    }
     let connection = &mut self.connection;
-    scoped(envoy, &self.upstreams, || {
+    let actions = scoped(envoy, &self.upstreams, || {
       body::lend(body::ReadSource::Downstream, &spans, || {
-        for (i, &(ptr, len)) in spans.iter().enumerate() {
-          // SAFETY: Envoy's read buffer holds these bytes until `drain_read_buffer`, which comes
-          // after the connection has taken them all, or the bytes are handed over where they are,
-          // and nothing the connection calls on Envoy otherwise reads or drains that buffer.
-          let data = unsafe { std::slice::from_raw_parts(ptr, len) };
-          let end = end_stream && i == last;
-          actions.extend(connection.on_downstream_data(data, end));
-        }
+        // SAFETY: Envoy's read buffer holds these bytes until `drain_read_buffer`, which comes
+        // after the connection has taken them all, or the bytes are handed over where they are,
+        // and nothing the connection calls on Envoy otherwise reads or drains that buffer.
+        let reads: SmallVec<[&[u8]; 8]> = spans
+          .iter()
+          .map(|&(ptr, len)| unsafe { std::slice::from_raw_parts(ptr, len) })
+          .collect();
+        connection.on_downstream_reads(&reads, end_stream)
       })
     });
     // Whatever was handed over is no longer in the buffer.
