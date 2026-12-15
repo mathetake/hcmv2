@@ -78,6 +78,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::*;
 use format::UpstreamHost;
 use request_headers::DownstreamConnection;
 use scheduler::FILTER_EVENTS;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -783,7 +784,7 @@ impl HcmFilter {
           vec![]
         },
         Action::Downstream(bytes) => {
-          if bytes.len() >= OWNED_WRITE {
+          if owned_write(&bytes) {
             give_owned(bytes, |b, release, ctx| unsafe {
               envoy.inject_write_data_owned(b, release, ctx, false)
             });
@@ -1024,16 +1025,20 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
         self.connection.on_downstream_data(&[], end_stream)
       });
     }
-    for (i, &(ptr, len)) in spans.iter().enumerate() {
-      // SAFETY: Envoy's read buffer holds these bytes until `drain_read_buffer`, which comes
-      // after the connection has taken them all, and nothing the connection calls on Envoy reads
-      // or drains that buffer.
-      let data = unsafe { std::slice::from_raw_parts(ptr, len) };
-      let end = end_stream && i == last;
-      actions.extend(scoped(envoy, &self.upstreams, || {
-        self.connection.on_downstream_data(data, end)
-      }));
-    }
+    let connection = &mut self.connection;
+    scoped(envoy, &self.upstreams, || {
+      body::lend(body::ReadSource::Downstream, &spans, || {
+        for (i, &(ptr, len)) in spans.iter().enumerate() {
+          // SAFETY: Envoy's read buffer holds these bytes until `drain_read_buffer`, which comes
+          // after the connection has taken them all, or the bytes are handed over where they are,
+          // and nothing the connection calls on Envoy otherwise reads or drains that buffer.
+          let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+          let end = end_stream && i == last;
+          actions.extend(connection.on_downstream_data(data, end));
+        }
+      })
+    });
+    // Whatever was handed over is no longer in the buffer.
     envoy.drain_read_buffer(total);
     self.run(envoy, actions);
     DataStatus::StopIteration
@@ -1119,9 +1124,24 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     end_stream: bool,
   ) {
     if let Some(id) = self.local_id(connection_id) {
-      let actions = with_flat(data, |data| {
-        scoped(envoy, &self.upstreams, || {
-          self.connection.on_upstream_data(id, data, end_stream)
+      let spans: SmallVec<[(*const u8, usize); 4]> = data
+        .iter()
+        .map(|c| (c.as_slice().as_ptr(), c.as_slice().len()))
+        .collect();
+      let mut actions = Vec::new();
+      let connection = &mut self.connection;
+      scoped(envoy, &self.upstreams, || {
+        body::lend(body::ReadSource::Upstream(connection_id), &spans, || {
+          if spans.is_empty() {
+            actions = connection.on_upstream_data(id, &[], end_stream);
+          }
+          let last = spans.len().saturating_sub(1);
+          for (i, &(ptr, len)) in spans.iter().enumerate() {
+            // SAFETY: Envoy holds the chunks until the hook returns, or hands them over where
+            // they are.
+            let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+            actions.extend(connection.on_upstream_data(id, data, end_stream && i == last));
+          }
         })
       });
       self.run(envoy, actions);
@@ -1337,6 +1357,13 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     }
   }
 
+  fn take_read(&mut self, source: body::ReadSource, slices: &mut Vec<network::EnvoySlice>) {
+    match source {
+      body::ReadSource::Downstream => self.0.take_read_buffer(slices),
+      body::ReadSource::Upstream(e) => self.0.take_upstream_data(e, slices),
+    }
+  }
+
   fn update_metric(
     &mut self,
     id: usize,
@@ -1461,20 +1488,6 @@ fn from_connect_options(options: UpstreamConnectOptions) -> connection::ConnectO
     alpn: options.alpn,
     server_name: options.server_name,
     verify_san: options.verify_san,
-  }
-}
-
-/// Runs `f` on the chunks as one slice: a single chunk is passed as it is, and several are joined.
-fn with_flat<R>(chunks: Vec<EnvoyBuffer>, f: impl FnOnce(&[u8]) -> R) -> R {
-  match chunks.as_slice() {
-    [one] => f(one.as_slice()),
-    _ => {
-      let mut data = Vec::with_capacity(chunks.iter().map(|c| c.as_slice().len()).sum());
-      for c in &chunks {
-        data.extend_from_slice(c.as_slice());
-      }
-      f(&data)
-    },
   }
 }
 

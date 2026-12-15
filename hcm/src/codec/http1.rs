@@ -289,11 +289,35 @@ struct ActiveRequest {
   connect: bool,
 }
 
+/// Where in `data` the head that `before` begins ends: just past the empty line that ends it.
+fn head_end(before: &[u8], data: &[u8]) -> Option<usize> {
+  let at = |i: usize, back: usize| -> Option<u8> {
+    match i.checked_sub(back) {
+      Some(j) => data.get(j).copied(),
+      None => before.len().checked_sub(back - i).map(|j| before[j]),
+    }
+  };
+  data
+    .iter()
+    .enumerate()
+    .filter(|(_, &b)| b == b'\n')
+    .find(|&(i, _)| match at(i, 1) {
+      Some(b'\n') => true,
+      Some(b'\r') => at(i, 2) == Some(b'\n'),
+      _ => false,
+    })
+    .map(|(i, _)| i + 1)
+}
+
 /// The headers of a request head parsed without allocating, when the limit allows.
 const STACK_HEADERS: usize = 128;
 
 pub struct Http1Server {
   buf: Vec<u8>,
+  /// What the connection lends from its read and the codec has not consumed yet, when `buf` is
+  /// empty: a body read from it shares it. [`Http1Server::settle`] copies what is left into `buf`
+  /// before the read goes away.
+  lent: &'static [u8],
   eof: bool,
   state: ServerState,
   pending: VecDeque<ServerEvent>,
@@ -317,9 +341,21 @@ impl Http1Server {
     body::encode_data_owned(self.response_framing, data, end_stream, out);
   }
 
+  /// [`body::frame_data`] of a response body piece.
+  pub fn frame_response_data(
+    &self,
+    len: usize,
+    end_stream: bool,
+    head: &mut Vec<u8>,
+    tail: &mut Vec<u8>,
+  ) -> bool {
+    body::frame_data(self.response_framing, len, end_stream, head, tail)
+  }
+
   pub fn new(max_headers: usize, max_header_bytes: usize) -> Self {
     Self {
       buf: Vec::new(),
+      lent: &[],
       eof: false,
       state: ServerState::Head,
       pending: VecDeque::new(),
@@ -386,7 +422,31 @@ impl Http1Server {
 
   /// Whether the codec is between requests with no buffered bytes.
   pub fn is_idle(&self) -> bool {
-    matches!(self.state, ServerState::Head) && self.buf.is_empty() && self.pending.is_empty()
+    matches!(self.state, ServerState::Head)
+      && self.buf.is_empty()
+      && self.lent.is_empty()
+      && self.pending.is_empty()
+  }
+
+  /// Copies what is left of the lent read into `buf`, as the read is going away.
+  pub fn settle(&mut self) {
+    if !self.lent.is_empty() {
+      self.buf.extend_from_slice(self.lent);
+      self.lent = &[];
+    }
+  }
+
+  /// Drops `n` bytes read from where the bytes are.
+  fn consume(&mut self, n: usize) {
+    if self.buf.is_empty() {
+      self.lent = &self.lent[n ..];
+    } else {
+      self.buf.drain(.. n);
+      if !self.buf.is_empty() {
+        // What is lent comes after what is left.
+        self.settle();
+      }
+    }
   }
 
   pub fn saw_end_stream(&self) -> bool {
@@ -408,18 +468,30 @@ impl Http1Server {
     };
     let mut all;
     let mut req = httparse::Request::new(raw);
-    let mut parsed = req.parse(&self.buf);
+    let input: &[u8] = if self.buf.is_empty() {
+      self.lent
+    } else {
+      &self.buf
+    };
+    let mut parsed = req.parse(input);
     if parsed == Err(httparse::Error::TooManyHeaders) && self.underscores != UnderscoreAction::Allow
     {
       // Envoy's codec checks each header for underscores before it counts the headers, and
       // does not count those it drops, so the limit is checked below instead.
       all = vec![httparse::EMPTY_HEADER; self.max_header_bytes / 3 + 1];
       req = httparse::Request::new(&mut all);
-      parsed = req.parse(&self.buf);
+      parsed = req.parse(input);
     }
     let consumed = match parsed {
       Ok(httparse::Status::Complete(n)) => n,
       Ok(httparse::Status::Partial) => {
+        if !self.buf.is_empty() && !self.lent.is_empty() {
+          // The head did not end where it seemed to, and goes on in what is lent.
+          self.settle();
+          return self.parse_head();
+        }
+        // The rest of the head comes with a later read.
+        self.settle();
         if self.buf.len() > self.max_header_bytes {
           return Err(CodecError::HeadersTooLarge("http1.headers_too_large"));
         }
@@ -429,9 +501,10 @@ impl Http1Server {
         return Err(CodecError::HeadersTooLarge("http1.too_many_headers"));
       },
       Err(httparse::Error::Version) => {
-        let e = unsupported_version(&self.buf, self.settings.allow_custom_methods);
+        let e = unsupported_version(input, self.settings.allow_custom_methods);
         if self.settings.accept_http_10 && matches!(e, CodecError::UpgradeRequired(_)) {
           // Envoy's codec serves any version but HTTP/1.1 as HTTP/1.0.
+          self.settle();
           self.rewrite_version_as_http10();
           return self.parse_head();
         }
@@ -520,7 +593,7 @@ impl Http1Server {
     }
 
     let is_head = method == b"HEAD";
-    self.buf.drain(.. consumed);
+    self.consume(consumed);
     let id = self.next_id;
     self.next_id += 1;
     self.active = Some(ActiveRequest {
@@ -541,7 +614,7 @@ impl Http1Server {
       headers,
       end_stream: decoder.is_none(),
     });
-    if upgrade && self.buf.is_empty() {
+    if upgrade && self.buf.is_empty() && self.lent.is_empty() {
       // Envoy's codec passes what follows an upgrade head on at the end of each read, even if
       // nothing does.
       self.pending.push_back(ServerEvent::Data {
@@ -575,6 +648,7 @@ impl Http1Server {
   fn fail(&mut self, e: CodecError) -> Option<ServerEvent> {
     self.state = ServerState::Closed;
     self.buf.clear();
+    self.lent = &[];
     Some(ServerEvent::Error(e))
   }
 }
@@ -582,7 +656,28 @@ impl Http1Server {
 impl ServerCodec for Http1Server {
   fn dispatch(&mut self, data: &[u8], end_stream: bool) {
     if !matches!(self.state, ServerState::Closed) {
-      self.buf.extend_from_slice(data);
+      // A head that began in an earlier read has only its rest copied, so that what follows it
+      // is lent.
+      let head = if !self.buf.is_empty() && self.lent.is_empty() {
+        matches!(self.state, ServerState::Head)
+          .then(|| head_end(&self.buf, data))
+          .flatten()
+      } else {
+        None
+      };
+      if let Some(end) = head {
+        self.buf.extend_from_slice(&data[.. end]);
+        // SAFETY: as below.
+        self.lent = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(&data[end ..]) };
+      } else if self.buf.is_empty() && self.lent.is_empty() {
+        // SAFETY: the connection settles the codec, which copies what is left of `data`, before
+        // `data` goes away, and nothing keeps a reference to it past that: a body shares it only
+        // through what Envoy hands over.
+        self.lent = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(data) };
+      } else {
+        self.settle();
+        self.buf.extend_from_slice(data);
+      }
     }
     self.eof |= end_stream;
   }
@@ -594,7 +689,7 @@ impl ServerCodec for Http1Server {
       }
       match &mut self.state {
         ServerState::Head => {
-          if self.buf.is_empty() {
+          if self.buf.is_empty() && self.lent.is_empty() {
             return None;
           }
           match self.parse_head() {
@@ -607,7 +702,15 @@ impl ServerCodec for Http1Server {
           let id = *id;
           // A close ends an upgraded connection rather than its request.
           let eof = self.eof && !self.active.is_some_and(|a| a.upgrade);
-          match decoder.decode(&mut self.buf, eof) {
+          let decoded = if self.buf.is_empty() {
+            decoder.decode_lent(self.lent, eof).map(|(events, n)| {
+              self.lent = &self.lent[n ..];
+              events
+            })
+          } else {
+            decoder.decode(&mut self.buf, eof)
+          };
+          match decoded {
             Ok(events) => {
               if decoder.is_done() {
                 self.state = ServerState::WaitResponse(id);
@@ -619,7 +722,7 @@ impl ServerCodec for Http1Server {
                 self.pending.push_back(match e {
                   BodyEvent::Data { data, end_stream } => ServerEvent::Data {
                     stream: id,
-                    data: data.into(),
+                    data,
                     end_stream,
                   },
                   BodyEvent::Trailers(trailers) => ServerEvent::Trailers {
@@ -740,7 +843,7 @@ pub enum ClientEvent {
     end_stream: bool,
   },
   Data {
-    data: Vec<u8>,
+    data: Body,
     end_stream: bool,
   },
   Trailers(HeaderMap),
@@ -771,6 +874,9 @@ struct SentRequest {
 /// The upstream side: encodes requests and decodes their responses in order.
 pub struct Http1Client {
   buf: Vec<u8>,
+  /// What a dispatch lends and the codec has not consumed yet, when `buf` is empty. The dispatch
+  /// decodes what it can of it, and copies what is left into `buf`.
+  lent: &'static [u8],
   eof: bool,
   state: ClientState,
   pending: VecDeque<ClientEvent>,
@@ -789,6 +895,7 @@ impl Default for Http1Client {
   fn default() -> Self {
     Self {
       buf: Vec::new(),
+      lent: &[],
       eof: false,
       state: ClientState::Head,
       pending: VecDeque::new(),
@@ -916,10 +1023,59 @@ impl Http1Client {
   }
 
   pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
-    if !matches!(self.state, ClientState::Closed) {
-      self.buf.extend_from_slice(data);
-    }
     self.eof |= end_stream;
+    if matches!(self.state, ClientState::Closed) {
+      return;
+    }
+    let mut data = data;
+    if !self.buf.is_empty() {
+      // A head that began in an earlier read has only its rest copied, so that what follows it
+      // is lent.
+      match matches!(self.state, ClientState::Head)
+        .then(|| head_end(&self.buf, data))
+        .flatten()
+      {
+        Some(end) => {
+          self.buf.extend_from_slice(&data[.. end]);
+          data = &data[end ..];
+        },
+        None => {
+          self.buf.extend_from_slice(data);
+          return;
+        },
+      }
+    }
+    // SAFETY: the bytes are decoded and what is left of them copied before this returns, and a
+    // body shares them only through what Envoy hands over.
+    self.lent = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(data) };
+    while self.advance() {}
+    if !self.lent.is_empty() {
+      self.buf.extend_from_slice(self.lent);
+    }
+    self.lent = &[];
+  }
+
+  /// The bytes to decode from.
+  fn input(&self) -> &[u8] {
+    if self.buf.is_empty() {
+      self.lent
+    } else {
+      &self.buf
+    }
+  }
+
+  /// Drops `n` bytes decoded from where the bytes are.
+  fn consume(&mut self, n: usize) {
+    if self.buf.is_empty() {
+      self.lent = &self.lent[n ..];
+    } else {
+      self.buf.drain(.. n);
+      if !self.buf.is_empty() && !self.lent.is_empty() {
+        // What is lent comes after what is left.
+        self.buf.extend_from_slice(self.lent);
+        self.lent = &[];
+      }
+    }
   }
 
   /// Whether the upstream switched protocols.
@@ -929,7 +1085,10 @@ impl Http1Client {
 
   /// Whether a response is in progress or bytes are buffered.
   pub fn is_idle(&self) -> bool {
-    matches!(self.state, ClientState::Head) && self.buf.is_empty() && self.pending.is_empty()
+    matches!(self.state, ClientState::Head)
+      && self.buf.is_empty()
+      && self.lent.is_empty()
+      && self.pending.is_empty()
   }
 
   /// Whether the connection can carry another request: the last response allowed it and ended by
@@ -938,10 +1097,13 @@ impl Http1Client {
     self.keep_alive && self.is_idle() && !self.eof && self.sent.is_empty()
   }
 
-  fn fail(&mut self, e: CodecError) -> Option<ClientEvent> {
+  /// Ends the connection's decoding with `e`, which is the next event.
+  fn fail(&mut self, e: CodecError) -> bool {
     self.state = ClientState::Closed;
     self.buf.clear();
-    Some(ClientEvent::Error(e))
+    self.lent = &[];
+    self.pending.push_back(ClientEvent::Error(e));
+    true
   }
 
   pub fn poll(&mut self) -> Option<ClientEvent> {
@@ -949,13 +1111,22 @@ impl Http1Client {
       if let Some(e) = self.pending.pop_front() {
         return Some(e);
       }
+      if !self.advance() {
+        return None;
+      }
+    }
+  }
+
+  /// Decodes what it can of the bytes into events, and returns whether that got anywhere.
+  fn advance(&mut self) -> bool {
+    {
       match &mut self.state {
         ClientState::Head => {
-          if self.buf.is_empty() {
+          if self.input().is_empty() {
             if self.eof && !self.sent.is_empty() {
               return self.fail(CodecError::PrematureClose);
             }
-            return None;
+            return false;
           }
           let mut stack = [httparse::EMPTY_HEADER; STACK_HEADERS];
           let mut heap;
@@ -966,14 +1137,19 @@ impl Http1Client {
             &mut heap
           };
           let mut resp = httparse::Response::new(raw);
-          let consumed = match resp.parse(&self.buf) {
+          let input: &[u8] = if self.buf.is_empty() {
+            self.lent
+          } else {
+            &self.buf
+          };
+          let consumed = match resp.parse(input) {
             Ok(httparse::Status::Complete(n)) => n,
             Ok(httparse::Status::Partial) => {
               if self.eof {
                 // Envoy's codec reports a close in a response head as a protocol error.
                 return self.fail(CodecError::BadRequest("upstream.codec_error"));
               }
-              return None;
+              return false;
             },
             Err(_) => return self.fail(CodecError::BadRequest("upstream.codec_error")),
           };
@@ -984,7 +1160,7 @@ impl Http1Client {
           for h in resp.headers.iter() {
             headers.add_response_header(h.name.as_bytes(), h.value);
           }
-          self.buf.drain(.. consumed);
+          self.consume(consumed);
           if status == 101 {
             if let Some(key) = self.sent.front().and_then(|r| r.websocket_key.as_ref()) {
               let accept = headers.get_all(b"sec-websocket-accept");
@@ -1016,7 +1192,7 @@ impl Http1Client {
             if matches!(status, 100 | 102 | 103 | 104) {
               self.pending.push_back(ClientEvent::Informational(headers));
             }
-            continue;
+            return true;
           }
           let sent = self.sent.pop_front();
           let is_head = sent.as_ref().is_some_and(|r| r.head);
@@ -1032,9 +1208,9 @@ impl Http1Client {
               headers,
               end_stream: false,
             });
-            if self.buf.is_empty() {
+            if self.input().is_empty() {
               self.pending.push_back(ClientEvent::Data {
-                data: Vec::new(),
+                data: Body::default(),
                 end_stream: false,
               });
             }
@@ -1045,7 +1221,7 @@ impl Http1Client {
                 BodyDecoder::raw()
               },
             );
-            continue;
+            return true;
           }
           let framing = if is_head || status == 204 || status == 304 {
             Framing::None
@@ -1070,25 +1246,37 @@ impl Http1Client {
           if let Some(d) = decoder {
             self.state = ClientState::Body(d);
           }
+          true
         },
-        ClientState::Body(decoder) => match decoder.decode(&mut self.buf, self.eof) {
-          Ok(events) => {
-            if decoder.is_done() {
-              self.state = ClientState::Head;
-            }
-            if events.is_empty() {
-              return None;
-            }
-            for e in events {
-              self.pending.push_back(match e {
-                BodyEvent::Data { data, end_stream } => ClientEvent::Data { data, end_stream },
-                BodyEvent::Trailers(t) => ClientEvent::Trailers(t),
-              });
-            }
-          },
-          Err(e) => return self.fail(e),
+        ClientState::Body(decoder) => {
+          let decoded = if self.buf.is_empty() {
+            decoder.decode_lent(self.lent, self.eof).map(|(events, n)| {
+              self.lent = &self.lent[n ..];
+              events
+            })
+          } else {
+            decoder.decode(&mut self.buf, self.eof)
+          };
+          match decoded {
+            Ok(events) => {
+              if decoder.is_done() {
+                self.state = ClientState::Head;
+              }
+              if events.is_empty() {
+                return false;
+              }
+              for e in events {
+                self.pending.push_back(match e {
+                  BodyEvent::Data { data, end_stream } => ClientEvent::Data { data, end_stream },
+                  BodyEvent::Trailers(t) => ClientEvent::Trailers(t),
+                });
+              }
+              true
+            },
+            Err(e) => self.fail(e),
+          }
         },
-        ClientState::Closed => return None,
+        ClientState::Closed => false,
       }
     }
   }
@@ -1639,6 +1827,172 @@ mod tests {
     assert!(s.keep_alive());
   }
 
+  /// Runs `f` with `read` lent from `source`, which Envoy hands over when asked.
+  fn lending<R>(source: crate::body::ReadSource, read: &[u8], f: impl FnOnce() -> R) -> (R, u32) {
+    let mut connection = crate::downstream::tests::FakeConnection {
+      read: Some((source, vec![(read.as_ptr() as usize, read.len())])),
+      ..Default::default()
+    };
+    let r = crate::downstream::scoped(&mut connection, || {
+      crate::body::lend(source, &[(read.as_ptr(), read.len())], f)
+    });
+    (r, connection.reads_taken)
+  }
+
+  /// The body bytes of `events`, and whether each piece shares `read`.
+  fn shared_pieces(events: &[ServerEvent], read: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let range = read.as_ptr_range();
+    events
+      .iter()
+      .filter_map(|e| match e {
+        ServerEvent::Data { data, .. } if !data.is_empty() => Some((
+          data.to_vec(),
+          matches!(data, Body::Shared(b) if range.contains(&b.as_ptr())),
+        )),
+        _ => None,
+      })
+      .collect()
+  }
+
+  #[test]
+  fn a_request_body_in_a_lent_read_shares_it() {
+    use crate::body::ReadSource::Downstream;
+    let read = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nbody".to_vec();
+    let mut s = Http1Server::default();
+    let (events, taken) = lending(Downstream, &read, || {
+      s.dispatch(&read, false);
+      let events = drain(&mut s);
+      s.settle();
+      events
+    });
+    assert_eq!(taken, 1);
+    assert!(matches!(events[0], ServerEvent::Headers { stream: 1, .. }));
+    assert_eq!(shared_pieces(&events, &read), [(b"body".to_vec(), true)]);
+    assert!(matches!(
+      events.last(),
+      Some(ServerEvent::Data {
+        end_stream: true,
+        ..
+      })
+    ));
+    assert!(!s.is_idle());
+    s.on_stream_complete(1);
+    assert!(s.is_idle());
+  }
+
+  #[test]
+  fn a_head_split_across_reads_has_only_its_head_copied() {
+    use crate::body::ReadSource::Downstream;
+    let mut s = Http1Server::default();
+    let first = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-le".to_vec();
+    let (events, taken) = lending(Downstream, &first, || {
+      s.dispatch(&first, false);
+      let events = drain(&mut s);
+      s.settle();
+      events
+    });
+    assert!(events.is_empty());
+    assert_eq!(taken, 0);
+    drop(first);
+    let second = b"ngth: 3\r\n\r\nabc".to_vec();
+    let (events, taken) = lending(Downstream, &second, || {
+      s.dispatch(&second, false);
+      let events = drain(&mut s);
+      s.settle();
+      events
+    });
+    assert_eq!(taken, 1);
+    assert_eq!(request_path(&events), "/");
+    assert_eq!(shared_pieces(&events, &second), [(b"abc".to_vec(), true)]);
+  }
+
+  #[test]
+  fn a_head_that_seems_to_end_early_goes_on_in_the_lent_read() {
+    let mut s = Http1Server::default();
+    // Empty lines before a request line are skipped, so the first empty line does not end it.
+    s.dispatch(b"\r\n", false);
+    s.settle();
+    assert!(drain(&mut s).is_empty());
+    let rest = b"\r\nGET /x HTTP/1.1\r\nhost: h\r\n\r\n".to_vec();
+    s.dispatch(&rest, false);
+    let events = drain(&mut s);
+    s.settle();
+    drop(rest);
+    assert_eq!(request_path(&events), "/x");
+    s.on_stream_complete(1);
+    assert!(s.is_idle());
+  }
+
+  #[test]
+  fn what_is_left_of_a_lent_read_is_kept() {
+    let mut s = Http1Server::default();
+    let read = b"GET /1 HTTP/1.1\r\nhost: h\r\n\r\nGET /2 HTTP/1.1\r\nho".to_vec();
+    s.dispatch(&read, false);
+    assert_eq!(drain(&mut s).len(), 1);
+    s.settle();
+    drop(read);
+    s.on_stream_complete(1);
+    assert!(drain(&mut s).is_empty());
+    s.dispatch(b"st: h\r\n\r\n", false);
+    let events = drain(&mut s);
+    s.settle();
+    assert_eq!(request_path(&events), "/2");
+  }
+
+  #[test]
+  fn head_ends_are_found_across_reads() {
+    assert_eq!(head_end(b"", b"GET / HTTP/1.1\r\n\r\nbody"), Some(18));
+    assert_eq!(head_end(b"GET / HTTP/1.1\r\n", b"\r\nbody"), Some(2));
+    assert_eq!(head_end(b"GET / HTTP/1.1\r\n\r", b"\nbody"), Some(1));
+    assert_eq!(head_end(b"GET / HTTP/1.1\n", b"\nbody"), Some(1));
+    assert_eq!(head_end(b"GET / HTTP/1.1", b"\r\nhost: h\r\n"), None);
+    assert_eq!(head_end(b"", b"\nx"), None);
+    assert_eq!(head_end(b"", b""), None);
+  }
+
+  /// The `:path` of the request headers in `events`.
+  fn request_path(events: &[ServerEvent]) -> String {
+    events
+      .iter()
+      .find_map(|e| match e {
+        ServerEvent::Headers { headers, .. } => headers
+          .get(b":path")
+          .map(|p| String::from_utf8_lossy(p).into_owned()),
+        _ => None,
+      })
+      .unwrap_or_default()
+  }
+
+  #[test]
+  fn a_response_body_in_a_lent_read_shares_it() {
+    use crate::body::ReadSource::Upstream;
+    let mut c = Http1Client::default();
+    request(
+      &mut c,
+      &[(":method", "GET"), (":path", "/"), (":authority", "h")],
+      true,
+    );
+    let head = b"HTTP/1.1 200 OK\r\ncontent-le".to_vec();
+    let (_, taken) = lending(Upstream(3), &head, || c.dispatch(&head, false));
+    assert_eq!(taken, 0);
+    drop(head);
+    let read = b"ngth: 5\r\n\r\nhello".to_vec();
+    let (events, taken) = lending(Upstream(3), &read, || {
+      c.dispatch(&read, false);
+      drain_client(&mut c)
+    });
+    assert_eq!(taken, 1);
+    assert!(matches!(&events[0], ClientEvent::Headers { .. }));
+    let range = read.as_ptr_range();
+    assert!(
+      matches!(&events[1], ClientEvent::Data { data: Body::Shared(b), end_stream: false }
+        if b == &b"hello"[..] && range.contains(&b.as_ptr())),
+      "{events:?}"
+    );
+    assert!(matches!(&events[2], ClientEvent::Data { data, end_stream: true } if data.is_empty()));
+    assert!(c.reusable());
+  }
+
   #[test]
   fn connection_close_disables_keep_alive() {
     let mut s = Http1Server::default();
@@ -2084,11 +2438,11 @@ mod tests {
       events[1 ..],
       [
         ClientEvent::Data {
-          data: b"ok".to_vec(),
+          data: b"ok".to_vec().into(),
           end_stream: false
         },
         ClientEvent::Data {
-          data: vec![],
+          data: Body::default(),
           end_stream: true
         }
       ]
@@ -2125,7 +2479,7 @@ mod tests {
     assert_eq!(
       drain_client(&mut c),
       vec![ClientEvent::Data {
-        data: vec![],
+        data: Body::default(),
         end_stream: true
       }]
     );
@@ -2611,7 +2965,7 @@ mod tests {
       assert_eq!(
         events[1 ..],
         [ClientEvent::Data {
-          data: b"b\r\n".to_vec(),
+          data: b"b\r\n".to_vec().into(),
           end_stream: false
         }]
       );
@@ -2628,11 +2982,11 @@ mod tests {
         events[1 ..],
         [
           ClientEvent::Data {
-            data: b"no".to_vec(),
+            data: b"no".to_vec().into(),
             end_stream: false
           },
           ClientEvent::Data {
-            data: Vec::new(),
+            data: Body::default(),
             end_stream: true
           }
         ]
@@ -2805,7 +3159,7 @@ mod tests {
       assert_eq!(
         events[1 ..],
         [ClientEvent::Data {
-          data: b"raw".to_vec(),
+          data: b"raw".to_vec().into(),
           end_stream: false
         }]
       );
@@ -2894,11 +3248,11 @@ mod tests {
         drain_client(&mut c),
         [
           ClientEvent::Data {
-            data: b"de".to_vec(),
+            data: b"de".to_vec().into(),
             end_stream: false
           },
           ClientEvent::Data {
-            data: Vec::new(),
+            data: Body::default(),
             end_stream: false
           },
           ClientEvent::Error(CodecError::PrematureClose)
@@ -2923,11 +3277,11 @@ mod tests {
         events[1 ..],
         [
           ClientEvent::Data {
-            data: Vec::new(),
+            data: Body::default(),
             end_stream: false
           },
           ClientEvent::Data {
-            data: Vec::new(),
+            data: Body::default(),
             end_stream: false
           },
           ClientEvent::Error(CodecError::PrematureClose)

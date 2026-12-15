@@ -1,7 +1,9 @@
 //! HTTP/1 message body framing shared by the request and response decoders.
 
 use super::CodecError;
+use crate::body::Body;
 use crate::headers::HeaderMap;
+use smallvec::SmallVec;
 use std::io::Write;
 
 const MAX_TRAILERS: usize = 100;
@@ -22,7 +24,7 @@ pub enum BodyEvent {
   /// Like Envoy's HTTP/1 codec, the end of a body without trailers is its own empty event with
   /// `end_stream` set.
   Data {
-    data: Vec<u8>,
+    data: Body,
     end_stream: bool,
   },
   Trailers(HeaderMap),
@@ -127,21 +129,46 @@ impl BodyDecoder {
     if let Some(e) = self.error.take() {
       return Err(e);
     }
-    let mut data = Vec::new();
+    let scan = self.scan(buf, eof)?;
+    let data = match scan.ranges.as_slice() {
+      [(0, n)] if *n == buf.len() && scan.consumed == buf.len() => Body::Owned(std::mem::take(buf)),
+      ranges => joined(buf, ranges),
+    };
+    buf.drain(.. scan.consumed.min(buf.len()));
+    self.events(data, scan.trailers, eof)
+  }
+
+  /// [`BodyDecoder::decode`] of bytes the codec does not keep, of which it returns how many it
+  /// consumed: a body that is one piece of them shares what Envoy lent.
+  pub fn decode_lent(
+    &mut self,
+    input: &[u8],
+    eof: bool,
+  ) -> Result<(Vec<BodyEvent>, usize), CodecError> {
+    if let Some(e) = self.error.take() {
+      return Err(e);
+    }
+    let scan = self.scan(input, eof)?;
+    let data = match scan.ranges.as_slice() {
+      [(a, b)] => Body::lent(&input[*a .. *b]),
+      ranges => joined(input, ranges),
+    };
+    Ok((self.events(data, scan.trailers, eof)?, scan.consumed))
+  }
+
+  /// Finds the body bytes in `input`, and how much of it they and their framing take.
+  fn scan(&mut self, input: &[u8], eof: bool) -> Result<Scan, CodecError> {
+    let mut ranges = SmallVec::new();
     let mut consumed = 0;
     let mut trailers = None;
     loop {
-      let rest = &buf[consumed ..];
+      let rest = &input[consumed ..];
       match &mut self.state {
         State::Done => break,
         State::Length(remaining) => {
           let n = (*remaining).min(rest.len() as u64) as usize;
-          if consumed == 0 && n == rest.len() {
-            data = std::mem::take(buf);
-          } else {
-            data.extend_from_slice(&rest[.. n]);
-            consumed += n;
-          }
+          push_range(&mut ranges, consumed, n);
+          consumed += n;
           *remaining -= n as u64;
           if *remaining == 0 {
             self.state = State::Done;
@@ -149,24 +176,16 @@ impl BodyDecoder {
           break;
         },
         State::UntilClose => {
-          if consumed == 0 {
-            data = std::mem::take(buf);
-          } else {
-            data.extend_from_slice(rest);
-            consumed += rest.len();
-          }
+          push_range(&mut ranges, consumed, rest.len());
+          consumed += rest.len();
           if eof {
             self.state = State::Done;
           }
           break;
         },
         State::Raw => {
-          if consumed == 0 {
-            data = std::mem::take(buf);
-          } else {
-            data.extend_from_slice(rest);
-            consumed += rest.len();
-          }
+          push_range(&mut ranges, consumed, rest.len());
+          consumed += rest.len();
           break;
         },
         State::Chunked(chunk) => match chunk {
@@ -187,7 +206,7 @@ impl BodyDecoder {
               break;
             }
             let n = (*remaining).min(rest.len() as u64) as usize;
-            data.extend_from_slice(&rest[.. n]);
+            push_range(&mut ranges, consumed, n);
             consumed += n;
             *remaining -= n as u64;
             if *remaining == 0 {
@@ -238,8 +257,20 @@ impl BodyDecoder {
         },
       }
     }
-    buf.drain(.. consumed);
+    Ok(Scan {
+      ranges,
+      consumed,
+      trailers,
+    })
+  }
 
+  /// The events of one decode, of `data` and `trailers`.
+  fn events(
+    &mut self,
+    data: Body,
+    trailers: Option<HeaderMap>,
+    eof: bool,
+  ) -> Result<Vec<BodyEvent>, CodecError> {
     if eof && !self.is_done() {
       let mut events = Vec::new();
       if !data.is_empty() {
@@ -252,7 +283,7 @@ impl BodyDecoder {
         // Envoy's codec client dispatches nothing when the peer closes, which a raw body passes
         // on.
         events.push(BodyEvent::Data {
-          data: Vec::new(),
+          data: Body::default(),
           end_stream: false,
         });
       }
@@ -290,7 +321,7 @@ impl BodyDecoder {
         }
         if done {
           events.push(BodyEvent::Data {
-            data: Vec::new(),
+            data: Body::default(),
             end_stream: true,
           });
         }
@@ -298,6 +329,30 @@ impl BodyDecoder {
     }
     Ok(events)
   }
+}
+
+/// The body bytes one decode found, and how much of its input they and their framing took.
+struct Scan {
+  ranges: SmallVec<[(usize, usize); 2]>,
+  consumed: usize,
+  trailers: Option<HeaderMap>,
+}
+
+/// Adds `len` bytes at `at` to the body bytes found.
+fn push_range(ranges: &mut SmallVec<[(usize, usize); 2]>, at: usize, len: usize) {
+  if len > 0 {
+    ranges.push((at, at + len));
+  }
+}
+
+/// The body bytes of several pieces of `input`, joined as Envoy's codec hands them over in one
+/// `decodeData`.
+fn joined(input: &[u8], ranges: &[(usize, usize)]) -> Body {
+  let mut data = Vec::with_capacity(ranges.iter().map(|(a, b)| b - a).sum());
+  for &(a, b) in ranges {
+    data.extend_from_slice(&input[a .. b]);
+  }
+  Body::Owned(data)
 }
 
 /// Encodes body bytes for the peer according to `framing`.
@@ -409,7 +464,7 @@ mod tests {
 
   fn data(d: &[u8], end_stream: bool) -> BodyEvent {
     BodyEvent::Data {
-      data: d.to_vec(),
+      data: d.to_vec().into(),
       end_stream,
     }
   }

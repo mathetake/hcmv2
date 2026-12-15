@@ -220,7 +220,7 @@ const MERGE_LIMIT: usize = 4096;
 
 /// Whether `bytes` is copied into the write `into` before it: a small write goes into one that is
 /// small too, or that has the room for it, so that a big write is never grown.
-fn merges(into: &[u8], capacity: usize, bytes: &[u8]) -> bool {
+pub(crate) fn merges(into: &[u8], capacity: usize, bytes: &[u8]) -> bool {
   bytes.len() < MERGE_LIMIT && (into.len() < MERGE_LIMIT || capacity - into.len() >= bytes.len())
 }
 
@@ -305,7 +305,7 @@ pub enum Action {
   /// Close the writing side of the ready upstream connection after the bytes before.
   UpstreamHalfClose(UpstreamId),
   /// Bytes for the downstream connection.
-  Downstream(Vec<u8>),
+  Downstream(Body),
   /// Close the downstream connection after flushing. A `delayed` close, used after an error reply,
   /// also waits for the peer to close first, up to the delayed close timeout, so that it reads
   /// the reply instead of a reset.
@@ -562,6 +562,8 @@ pub struct Connection {
   next_upstream_id: UpstreamId,
   /// The last write to the upstream is a body piece, which bytes go into only where it has room.
   upstream_tail_body: bool,
+  /// The same for the last write to the downstream.
+  downstream_tail_body: bool,
   stream: Option<ActiveStream>,
   actions: Vec<Action>,
   closed: bool,
@@ -745,6 +747,7 @@ impl Connection {
       upstream: Upstream::None,
       next_upstream_id: 0,
       upstream_tail_body: false,
+      downstream_tail_body: false,
       stream: None,
       actions: Vec::new(),
       closed: false,
@@ -1109,6 +1112,7 @@ impl Connection {
       self.dispatching = true;
       self.pump();
       self.dispatching = false;
+      self.codec.settle();
     }
     self.take_actions()
   }
@@ -2092,6 +2096,13 @@ impl Connection {
   }
 
   fn send_downstream(&mut self, bytes: Vec<u8>) {
+    self.push_downstream(Body::Owned(bytes));
+  }
+
+  /// Writes `bytes` downstream. Bytes of the module's own go into the write before them when they
+  /// fit, without growing a body piece shared with what was read, which is never copied and is a
+  /// write of its own.
+  fn push_downstream(&mut self, bytes: Body) {
     if bytes.is_empty() {
       return;
     }
@@ -2100,10 +2111,21 @@ impl Connection {
       .settings
       .stats
       .add(Stat::DownstreamCxTxBytesTotal, bytes.len() as u64);
-    match self.actions.last_mut() {
-      Some(Action::Downstream(b)) if merges(b, b.capacity(), &bytes) => b.extend_from_slice(&bytes),
-      _ => self.actions.push(Action::Downstream(bytes)),
+    let shared = matches!(bytes, Body::Shared(_));
+    let after_shared = std::mem::replace(&mut self.downstream_tail_body, shared);
+    if !shared {
+      if let Some(Action::Downstream(Body::Owned(b))) = self.actions.last_mut() {
+        let spare = b.capacity() - b.len();
+        if bytes.len() < MERGE_LIMIT
+          && (spare >= bytes.len() || (!after_shared && b.len() < MERGE_LIMIT))
+        {
+          b.extend_from_slice(&bytes);
+          self.downstream_tail_body = after_shared;
+          return;
+        }
+      }
     }
+    self.actions.push(Action::Downstream(bytes));
   }
 
   /// Sends request bytes upstream, getting a connection first if there is none.
@@ -3423,9 +3445,12 @@ impl Connection {
         },
         ChainOutput::ResponseData { data, end_stream } => {
           let len = data.len() as u64;
-          self
+          // The framing goes around the piece, which is not copied for it.
+          let mut tail = Vec::new();
+          let piece = self
             .codec
-            .encode_data_owned(id, data.into_vec(), end_stream, &mut buf);
+            .encode_body(id, data, end_stream, &mut buf, &mut tail);
+          pieces = Some((piece, tail));
           let info = &mut stream.chain.state_mut().info;
           info.bytes_sent += len;
           if end_stream && !multiplexed {
@@ -3504,6 +3529,12 @@ impl Connection {
         }
       } else {
         self.send_downstream(buf);
+        if let Some((piece, tail)) = pieces {
+          if let Some(piece) = piece {
+            self.push_downstream(piece);
+          }
+          self.send_downstream(tail);
+        }
       }
     }
   }
@@ -17492,7 +17523,7 @@ mod tests {
       let a = c.on_downstream_data(&client.output(), false);
       for a in a {
         if let Action::Downstream(b) = a {
-          wire.extend(b);
+          wire.extend_from_slice(&b);
         }
       }
       c.on_upstream_ready(S1);
@@ -17504,7 +17535,7 @@ mod tests {
       let _second = client.request(denied, true);
       for a in c.on_downstream_data(&client.output(), false) {
         if let Action::Downstream(b) = a {
-          wire.extend(b);
+          wire.extend_from_slice(&b);
         }
       }
       for a in c.on_upstream_data(
@@ -17513,7 +17544,7 @@ mod tests {
         false,
       ) {
         if let Action::Downstream(b) = a {
-          wire.extend(b);
+          wire.extend_from_slice(&b);
         }
       }
       let on_first: Vec<_> = frames(&wire)
@@ -17795,7 +17826,7 @@ mod tests {
       actions
         .iter()
         .filter_map(|a| match a {
-          Action::Downstream(b) => Some(b.as_slice()),
+          Action::Downstream(b) => Some(&b[..]),
           _ => None,
         })
         .collect::<Vec<_>>()
@@ -18067,7 +18098,7 @@ mod tests {
       actions
         .iter()
         .filter_map(|a| match a {
-          Action::Downstream(b) => Some(b.clone()),
+          Action::Downstream(b) => Some(b.to_vec()),
           _ => None,
         })
         .flatten()
@@ -19258,7 +19289,11 @@ content-length: 10
         t[1].starts_with("DOWN:HTTP/1.1 200 OK\r\nx-r: 1\r\n"),
         "{t:?}"
       );
-      assert!(t.concat().contains("2\r\nok\r\nDOWN:0\r\n\r\n"), "{t:?}");
+      // The body piece the codec read goes down as it is, between its framing.
+      assert!(
+        t.concat().contains("2\r\nDOWN:okDOWN:\r\nDOWN:0\r\n\r\n"),
+        "{t:?}"
+      );
       // The connection goes back to the pool with its session.
       assert_eq!(t.last().map(String::as_str), Some("PARK1"));
     }

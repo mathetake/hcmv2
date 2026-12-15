@@ -8,6 +8,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::abi::{
   envoy_dynamic_module_type_socket_option_state as State,
 };
 pub use envoy_proxy_dynamic_modules_rust_sdk::network::ClusterUpstreamHttpProtocolOptions;
+use envoy_proxy_dynamic_modules_rust_sdk::network::EnvoySlice;
 
 pub type UpstreamHttpOptions = ClusterUpstreamHttpProtocolOptions;
 use std::cell::Cell;
@@ -74,6 +75,9 @@ pub trait DownstreamConnection {
     state: State,
     value: &SocketValue,
   );
+  /// Has Envoy hand over the bytes it lent for the read from `source` being handled, as slices
+  /// where they are, onto `slices`.
+  fn take_read(&mut self, _source: crate::body::ReadSource, _slices: &mut Vec<EnvoySlice>) {}
 }
 
 /// The value of a socket option.
@@ -241,6 +245,10 @@ pub(crate) mod tests {
     pub drain_close_asks: u32,
     /// The states of the overload actions; the others are inactive.
     pub overload_actions: HashMap<String, f64>,
+    /// The read Envoy hands over, from where, by the addresses and lengths of its chunks.
+    pub read: Option<(crate::body::ReadSource, Vec<(usize, usize)>)>,
+    /// How many times a read was handed over.
+    pub reads_taken: u32,
   }
 
   impl DownstreamConnection for FakeConnection {
@@ -390,6 +398,17 @@ pub(crate) mod tests {
       self
         .upstream_socket_options
         .push((level, name, state, value.clone()));
+    }
+
+    fn take_read(&mut self, source: crate::body::ReadSource, slices: &mut Vec<EnvoySlice>) {
+      let Some((from, chunks)) = self.read.take().filter(|(from, _)| *from == source) else {
+        return;
+      };
+      self.reads_taken += 1;
+      let _ = from;
+      for (i, &(ptr, len)) in chunks.iter().enumerate() {
+        slices.push(crate::body::tests::envoy_slice(i + 1, ptr, len));
+      }
     }
   }
 

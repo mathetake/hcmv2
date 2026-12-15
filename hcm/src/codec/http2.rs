@@ -741,8 +741,8 @@ impl Http2Server {
   }
 
   /// `encode_data`, which keeps `data` as it is instead of copying it.
-  pub fn encode_data_owned(&mut self, stream: StreamId, data: Vec<u8>, end_stream: bool) {
-    self.send_data(stream, Bytes::from(data), end_stream);
+  pub fn encode_data_owned(&mut self, stream: StreamId, data: impl Into<Body>, end_stream: bool) {
+    self.send_data(stream, data.into().into_bytes(), end_stream);
   }
 
   fn send_data(&mut self, stream: StreamId, data: Bytes, end_stream: bool) {
@@ -1560,7 +1560,7 @@ impl Http2Client {
           let _ = recv.flow_control().release_capacity(data.len());
           let end_stream = recv.is_end_stream();
           self.events.push_back(ClientEvent::Data {
-            data: data.to_vec(),
+            data: data.into(),
             end_stream,
           });
           if end_stream {
@@ -1578,7 +1578,7 @@ impl Http2Client {
             self.events.push_back(match trailers {
               Some(t) => ClientEvent::Trailers(headers_of(&t)),
               None => ClientEvent::Data {
-                data: Vec::new(),
+                data: Body::default(),
                 end_stream: true,
               },
             });
@@ -3181,7 +3181,7 @@ mod client_tests {
           end_stream: false,
         },
         ClientEvent::Data {
-          data: b"ok".to_vec(),
+          data: b"ok".to_vec().into(),
           end_stream: false,
         },
         ClientEvent::Trailers(headers(&[("grpc-status", "0")])),
@@ -3223,7 +3223,7 @@ mod client_tests {
           end_stream: false,
         },
         ClientEvent::Data {
-          data: Vec::new(),
+          data: Body::default(),
           end_stream: true,
         },
       ]

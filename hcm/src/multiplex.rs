@@ -1,10 +1,12 @@
 //! HTTP/2 downstream connections. The codec multiplexes streams, and a [`Connection`] serves each
 //! stream as it serves an HTTP/1 connection, with what is about the connection done here.
 
+use crate::body::Body;
 use crate::codec::http2::{Http2Event, Http2Server, Http2Session};
 use crate::codec::stream::StreamOutput;
 use crate::codec::{ServerEvent, StreamId};
 use crate::connection::{
+  merges,
   Action,
   ConnectOptions,
   Connection,
@@ -1193,8 +1195,10 @@ impl Http2Connection {
         .stats
         .add(Stat::DownstreamCxTxBytesTotal, out.len() as u64);
       match self.actions.last_mut() {
-        Some(Action::Downstream(b)) => b.extend_from_slice(&out),
-        _ => self.actions.push(Action::Downstream(out)),
+        Some(Action::Downstream(Body::Owned(b))) if merges(b, b.capacity(), &out) => {
+          b.extend_from_slice(&out)
+        },
+        _ => self.actions.push(Action::Downstream(out.into())),
       }
     }
     let ends = self.codec.take_stream_ends();

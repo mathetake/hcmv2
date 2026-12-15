@@ -4,6 +4,7 @@
 
 use super::http1::Http1Server;
 use super::{ServerCodec, ServerEvent, StreamId};
+use crate::body::Body;
 use crate::headers::HeaderMap;
 use std::collections::VecDeque;
 
@@ -16,7 +17,7 @@ pub enum StreamOutput {
     end_stream: bool,
   },
   Data {
-    data: Vec<u8>,
+    data: Body,
     end_stream: bool,
   },
   Trailers(HeaderMap),
@@ -49,6 +50,13 @@ impl DownstreamCodec {
   pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
     if let DownstreamCodec::Http1(c) = self {
       c.dispatch(data, end_stream);
+    }
+  }
+
+  /// The read the codec was dispatched is going away: what the codec keeps of it is copied.
+  pub fn settle(&mut self) {
+    if let DownstreamCodec::Http1(c) = self {
+      c.settle();
     }
   }
 
@@ -152,7 +160,32 @@ impl DownstreamCodec {
   ) {
     match self {
       DownstreamCodec::Http1(c) => c.encode_data_owned(data, end_stream, out),
-      DownstreamCodec::Stream(s) => s.output.push(StreamOutput::Data { data, end_stream }),
+      DownstreamCodec::Stream(s) => s.output.push(StreamOutput::Data {
+        data: data.into(),
+        end_stream,
+      }),
+    }
+  }
+
+  /// Encodes a body piece without copying it: the framing that goes before it into `out`, and
+  /// after it into `tail`. Returns the piece, if it goes between them.
+  pub fn encode_body(
+    &mut self,
+    _stream: StreamId,
+    data: Body,
+    end_stream: bool,
+    out: &mut Vec<u8>,
+    tail: &mut Vec<u8>,
+  ) -> Option<Body> {
+    match self {
+      DownstreamCodec::Http1(c) => c
+        .frame_response_data(data.len(), end_stream, out, tail)
+        .then_some(data)
+        .filter(|d| !d.is_empty()),
+      DownstreamCodec::Stream(s) => {
+        s.output.push(StreamOutput::Data { data, end_stream });
+        None
+      },
     }
   }
 
@@ -166,7 +199,7 @@ impl DownstreamCodec {
     match self {
       DownstreamCodec::Http1(c) => c.encode_data(stream, data, end_stream, out),
       DownstreamCodec::Stream(s) => s.output.push(StreamOutput::Data {
-        data: data.to_vec(),
+        data: data.into(),
         end_stream,
       }),
     }
@@ -254,7 +287,7 @@ mod tests {
           end_stream: false
         },
         StreamOutput::Data {
-          data: b"x".to_vec(),
+          data: b"x".to_vec().into(),
           end_stream: false
         },
         StreamOutput::Trailers(h),
