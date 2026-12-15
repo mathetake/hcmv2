@@ -2134,12 +2134,12 @@ impl Connection {
           _ => RetryHostSelection::default(),
         };
         let override_host = override_host.filter(|_| !stream.is_retry());
-        let (server_name, verify_san) = stream
-          .chain
-          .state()
-          .request_headers
-          .as_ref()
-          .map_or((None, None), |h| upstream_tls_names(&cluster, h));
+        let state = stream.chain.state();
+        let (server_name, verify_san) = request_tls_names(
+          &cluster,
+          state.request_headers.as_ref(),
+          &state.info.filter_state,
+        );
         self.next_upstream_id += 1;
         let id = self.next_upstream_id;
         let asked = self.shared.env.monotonic_nanos();
@@ -5345,6 +5345,34 @@ fn upstream_tls_names(cluster: &str, h: &HeaderMap) -> (Option<String>, Option<S
   (
     (options.auto_sni && !is_ip).then(|| host.to_string()),
     options.auto_san_validation.then(|| host.to_string()),
+  )
+}
+
+const UPSTREAM_SERVER_NAME: &str = "envoy.network.upstream_server_name";
+const UPSTREAM_SUBJECT_ALT_NAMES: &str = "envoy.network.upstream_subject_alt_names";
+
+/// The server name and the names to verify the certificate against of a try: the request's own
+/// filter state objects, or else [`upstream_tls_names`] unless the connection's filter state
+/// holds them, which Envoy reads itself, as the router sets the names only where none are.
+fn request_tls_names(
+  cluster: &str,
+  h: Option<&HeaderMap>,
+  filter_state: &crate::filter_state::FilterState,
+) -> (Option<String>, Option<String>) {
+  let own = |key: &str| {
+    filter_state
+      .get(key)
+      .and_then(|o| o.serialized())
+      .map(|b| String::from_utf8_lossy(b).into_owned())
+  };
+  let (own_sni, own_san) = (own(UPSTREAM_SERVER_NAME), own(UPSTREAM_SUBJECT_ALT_NAMES));
+  let (auto_sni, auto_san) = match (&own_sni, &own_san, h) {
+    (Some(_), Some(_), _) | (_, _, None) => (None, None),
+    (_, _, Some(h)) => upstream_tls_names(cluster, h),
+  };
+  (
+    own_sni.or_else(|| auto_sni.filter(|_| !filter_state.has(UPSTREAM_SERVER_NAME))),
+    own_san.or_else(|| auto_san.filter(|_| !filter_state.has(UPSTREAM_SUBJECT_ALT_NAMES))),
   )
 }
 
@@ -10906,7 +10934,8 @@ mod tests {
       assert_eq!(text(&a), vec!["CONNECT1:backend"]);
       assert_eq!(timers(&a), [], "no route timeout");
       assert!(
-        matches!(&a[..], [Action::UpstreamConnect { options, .. }] if options.half_close && options.alpn.is_none()),
+        matches!(&a[..], [Action::UpstreamConnect { options, .. }]
+          if options.half_close && options.alpn.is_none()),
         "{a:?}"
       );
       assert_eq!(text(&c.on_upstream_pending(1)), Vec::<String>::new());
@@ -15930,6 +15959,65 @@ mod tests {
         let h = headers(&[(":authority", "10.1.2.3:80")]);
         assert_eq!(upstream_tls_names("both", &h), (None, some("10.1.2.3")));
         assert_eq!(upstream_tls_names("sni", &h), (None, None));
+      });
+    }
+
+    #[test]
+    fn a_request_s_filter_state_names_the_upstream_tls_handshake_over_auto_sni() {
+      use crate::connection::{
+        request_tls_names,
+        UPSTREAM_SERVER_NAME,
+        UPSTREAM_SUBJECT_ALT_NAMES,
+      };
+      use crate::downstream::UpstreamHttpOptions;
+      use crate::filter_state::{FilterState, LifeSpan, Object};
+      let mut h = HeaderMap::new();
+      h.add(b":authority", b"a.example");
+      let some = |s: &str| Some(s.to_string());
+      let mut d = FakeConnection::default();
+      d.upstream_http_options.insert(
+        "both".to_string(),
+        UpstreamHttpOptions {
+          auto_sni: true,
+          auto_san_validation: true,
+          ..Default::default()
+        },
+      );
+      crate::downstream::scoped(&mut d, || {
+        let mut fs = FilterState::default();
+        assert_eq!(
+          request_tls_names("both", Some(&h), &fs),
+          (some("a.example"), some("a.example"))
+        );
+        assert_eq!(request_tls_names("both", None, &fs), (None, None));
+        // The request's own objects win, whatever the cluster asks.
+        fs.set(
+          UPSTREAM_SERVER_NAME,
+          Object::Typed(b"own.example".to_vec()),
+          LifeSpan::FilterChain,
+        );
+        assert_eq!(
+          request_tls_names("both", Some(&h), &fs),
+          (some("own.example"), some("a.example"))
+        );
+        fs.set(
+          UPSTREAM_SUBJECT_ALT_NAMES,
+          Object::Typed(b"x.example,y.example".to_vec()),
+          LifeSpan::FilterChain,
+        );
+        assert_eq!(
+          request_tls_names("none", Some(&h), &fs),
+          (some("own.example"), some("x.example,y.example"))
+        );
+      });
+      // The connection's objects stop the cluster's names, so Envoy uses them.
+      d.typed
+        .insert(UPSTREAM_SERVER_NAME.to_string(), b"conn.example".to_vec());
+      crate::downstream::scoped(&mut d, || {
+        assert_eq!(
+          request_tls_names("both", Some(&h), &FilterState::default()),
+          (None, some("a.example"))
+        );
       });
     }
 
