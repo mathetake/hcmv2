@@ -62,7 +62,6 @@ use std::time::Duration;
 pub const ROUTER_TYPE_URL: &str =
   "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router";
 
-/// `rds`: the route configuration that a config source serves.
 /// The server's node, which `add_user_agent` and `proxy_status_config.use_node_id` name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalNode {
@@ -70,6 +69,7 @@ pub struct LocalNode {
   pub cluster: String,
 }
 
+/// `rds`: the route configuration that a config source serves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rds {
   /// The serialized `config_source`.
