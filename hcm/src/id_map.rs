@@ -10,7 +10,14 @@ pub struct IdHasher(u64);
 
 impl Hasher for IdHasher {
   fn finish(&self) -> u64 {
-    self.0
+    // The finalizer of MurmurHash3, which spreads the bits of keys that differ only in a few of
+    // them over the low bits that pick a bucket and the high bits that tag it.
+    let mut h = self.0;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
   }
 
   fn write(&mut self, bytes: &[u8]) {
@@ -24,7 +31,7 @@ impl Hasher for IdHasher {
   }
 
   fn write_u64(&mut self, n: u64) {
-    self.0 = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    self.0 = (self.0 ^ n).wrapping_add(0x9e37_79b9_7f4a_7c15);
   }
 }
 

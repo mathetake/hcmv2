@@ -462,11 +462,31 @@ enum Milestone {
   FirstUpstreamRx,
 }
 
+/// The length of the last text a format gave, which the next one starts with the room for. It takes
+/// no part in comparing formats.
+#[derive(Debug, Default)]
+struct LengthHint(std::sync::atomic::AtomicUsize);
+
+impl Clone for LengthHint {
+  fn clone(&self) -> Self {
+    Self(self.0.load(std::sync::atomic::Ordering::Relaxed).into())
+  }
+}
+
+impl PartialEq for LengthHint {
+  fn eq(&self, _: &Self) -> bool {
+    true
+  }
+}
+
+impl Eq for LengthHint {}
+
 /// A parsed format string, as Envoy's `FormatterImpl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Format {
   pieces: Vec<Piece>,
   omit_empty_values: bool,
+  length: LengthHint,
 }
 
 impl Format {
@@ -475,6 +495,7 @@ impl Format {
     Ok(Self {
       pieces: parse(format)?,
       omit_empty_values,
+      length: LengthHint::default(),
     })
   }
 
@@ -490,7 +511,8 @@ impl Format {
   }
 
   pub fn format(&self, ctx: &Context) -> Vec<u8> {
-    let mut out = Vec::new();
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = Vec::with_capacity(self.length.0.load(Relaxed).min(8192));
     for p in &self.pieces {
       match value(p, ctx) {
         Some(v) => out.extend_from_slice(&v),
@@ -498,6 +520,7 @@ impl Format {
         None => {},
       }
     }
+    self.length.0.store(out.len(), Relaxed);
     out
   }
 }
@@ -2976,6 +2999,7 @@ pub(crate) mod tests {
         accept_empty: false,
       }],
       omit_empty_values: false,
+      length: LengthHint::default(),
     };
     let req = headers(&[("x-empty", "")]);
     let ctx = Context {
