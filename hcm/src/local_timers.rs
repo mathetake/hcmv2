@@ -2,14 +2,15 @@
 //! one timer per connection, for its earliest deadline, and sets it only when a new deadline comes
 //! before it. Most timers end canceled, so most never reach the service.
 
+use crate::id_map::IdMap;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::time::Instant;
 
 #[derive(Default)]
 pub struct LocalTimers {
   /// The deadline of each live timer.
-  live: HashMap<u64, Instant>,
+  live: IdMap<u64, Instant>,
   /// The deadlines, with those of canceled timers until they come up or the heap is rebuilt.
   heap: BinaryHeap<Reverse<(Instant, u64)>>,
   /// The service's timer for this connection: its handle and deadline.

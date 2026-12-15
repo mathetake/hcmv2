@@ -32,6 +32,7 @@ pub mod filter_state;
 pub mod filters;
 pub mod format;
 pub mod headers;
+pub mod id_map;
 pub mod local_reply;
 pub mod local_timers;
 pub mod metadata;
@@ -75,7 +76,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::*;
 use format::UpstreamHost;
 use request_headers::DownstreamConnection;
 use scheduler::FILTER_EVENTS;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -349,8 +350,8 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       connection: multiplex::ConnectionManager::new(self.shared.clone()),
       delayed_close_timeout: self.delayed_close_timeout,
       add_proxy_protocol_connection_state: self.add_proxy_protocol_connection_state,
-      upstreams: HashMap::new(),
-      by_envoy: HashMap::new(),
+      upstreams: id_map::IdMap::default(),
+      by_envoy: id_map::IdMap::default(),
       pending_connects: Vec::new(),
       ended: None,
       waker: None,
@@ -422,9 +423,9 @@ struct HcmFilter {
   delayed_close_timeout: Duration,
   add_proxy_protocol_connection_state: bool,
   /// The connection's upstream IDs and the Envoy IDs of their connections.
-  upstreams: HashMap<UpstreamId, u64>,
+  upstreams: id_map::IdMap<UpstreamId, u64>,
   /// The same by the Envoy IDs.
-  by_envoy: HashMap<u64, UpstreamId>,
+  by_envoy: id_map::IdMap<u64, UpstreamId>,
   /// The pending connects, which connect again if the pool gives a connection of the other HTTP
   /// version.
   pending_connects: Vec<(UpstreamId, String, ConnectOptions)>,

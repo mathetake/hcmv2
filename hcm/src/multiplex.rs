@@ -15,10 +15,11 @@ use crate::connection::{
   UpstreamId,
 };
 use crate::format::UpstreamHost;
+use crate::id_map::IdMap;
 use crate::request_headers::DownstreamConnection;
 use crate::stats::Stat;
 use crate::timers::Wake;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The upstream ids and timer tokens of a stream start at its index shifted by this.
@@ -67,7 +68,7 @@ pub struct Http2Connection {
   /// The streams' connections by index.
   streams: BTreeMap<u64, Stream>,
   /// The streams by the codec's id.
-  by_id: HashMap<StreamId, u64>,
+  by_id: IdMap<StreamId, u64>,
   /// How many streams wait for their upstream connection, and how many are going.
   awaiting: usize,
   active: usize,
@@ -75,12 +76,12 @@ pub struct Http2Connection {
   parked: Vec<(UpstreamId, Http2Session)>,
   /// The shared upstream connections by their id, and the one each stream's id is on.
   numbers: [crate::stream::Numbers; 3],
-  hubs: HashMap<UpstreamId, Hub>,
-  user_hub: HashMap<UpstreamId, UpstreamId>,
+  hubs: IdMap<UpstreamId, Hub>,
+  user_hub: IdMap<UpstreamId, UpstreamId>,
   /// What the HTTP/2 tries that await a connection asked for, and its host once it is known.
-  asked: HashMap<UpstreamId, (String, ConnectOptions)>,
-  hosts: HashMap<UpstreamId, UpstreamHost>,
-  locals: HashMap<UpstreamId, std::net::SocketAddr>,
+  asked: IdMap<UpstreamId, (String, ConnectOptions)>,
+  hosts: IdMap<UpstreamId, UpstreamHost>,
+  locals: IdMap<UpstreamId, std::net::SocketAddr>,
   /// Hubs whose connection has bytes to write after a stream left it.
   dirty: Vec<UpstreamId>,
   next_index: u64,
@@ -119,16 +120,16 @@ impl Http2Connection {
       codec: Http2Server::new(&shared.settings.http2),
       shared,
       streams: BTreeMap::new(),
-      by_id: HashMap::new(),
+      by_id: IdMap::default(),
       awaiting: 0,
       active: 0,
       parked: Vec::new(),
       numbers,
-      hubs: HashMap::new(),
-      user_hub: HashMap::new(),
-      asked: HashMap::new(),
-      hosts: HashMap::new(),
-      locals: HashMap::new(),
+      hubs: IdMap::default(),
+      user_hub: IdMap::default(),
+      asked: IdMap::default(),
+      hosts: IdMap::default(),
+      locals: IdMap::default(),
       dirty: Vec::new(),
       next_index: 1,
       actions: handed_over.actions,
