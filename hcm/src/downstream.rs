@@ -48,6 +48,8 @@ pub trait DownstreamConnection {
   /// Takes one unit of the cluster's requests resource, which its circuit breaker limits with
   /// `max_requests`, held until the lease drops. `None` if the circuit breaker is open.
   fn acquire_cluster_request(&mut self, name: &str, high_priority: bool) -> Option<RetryLease>;
+  /// The pool started draining the upstream connection `id`, so no new streams go on it.
+  fn upstream_is_draining(&self, id: crate::connection::UpstreamId) -> bool;
   /// The index of the worker thread the connection runs on.
   fn worker_index(&self) -> u32;
   /// Envoy asks the connection to drain and close now, as the HCM's `shouldDrainClose`.
@@ -135,6 +137,11 @@ pub fn acquire_cluster_retry(name: &str, high_priority: bool) -> RetryBreaker {
   }
 }
 
+/// Whether the pool drains the upstream connection `id`. Without a connection, none drains.
+pub fn upstream_is_draining(id: crate::connection::UpstreamId) -> bool {
+  with_connection(|c| c.upstream_is_draining(id)).unwrap_or(false)
+}
+
 /// Takes a unit of the cluster's requests resource. Without a connection, nothing limits the
 /// requests.
 pub fn acquire_cluster_request(name: &str, high_priority: bool) -> RetryBreaker {
@@ -192,6 +199,8 @@ pub(crate) mod tests {
     pub open_retry_breakers: Vec<String>,
     /// The clusters whose requests circuit breaker is open.
     pub open_request_breakers: Vec<String>,
+    /// The upstream connections that the pool drains.
+    pub draining_upstreams: Vec<crate::connection::UpstreamId>,
     /// The requests held now, which the leases give back.
     pub requests_held: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// The retries held now, which the leases give back.
@@ -271,6 +280,10 @@ pub(crate) mod tests {
       }
       self.retries_held.fetch_add(1, Ordering::SeqCst);
       Some(Box::new(Held(self.retries_held.clone())))
+    }
+
+    fn upstream_is_draining(&self, id: crate::connection::UpstreamId) -> bool {
+      self.draining_upstreams.contains(&id)
     }
 
     fn acquire_cluster_request(&mut self, name: &str, _high_priority: bool) -> Option<RetryLease> {

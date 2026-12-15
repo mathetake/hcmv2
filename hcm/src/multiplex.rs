@@ -740,7 +740,12 @@ impl Http2Connection {
           let hub = self
             .hubs
             .iter()
-            .filter(|(_, h)| h.cluster == *cluster && h.options == *options && h.session.can_open())
+            .filter(|(hub, h)| {
+              h.cluster == *cluster
+                && h.options == *options
+                && h.session.can_open()
+                && !crate::downstream::upstream_is_draining(**hub)
+            })
             .min_by_key(|(_, h)| h.users.len())
             .map(|(hub, _)| *hub);
           match hub {

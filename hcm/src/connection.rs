@@ -16710,6 +16710,33 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_http2_upstream_connection_that_the_pool_drains_takes_no_new_streams() {
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        draining_upstreams: vec![S1],
+        ..Default::default()
+      };
+      let mut client = TestClient::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        let _f1 = client.request(get("/1"), true).0;
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          [format!("CONNECT{S1}:backend")]
+        );
+        c.on_upstream_ready(S1);
+        let _f2 = client.request(get("/2"), true).0;
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          [format!("CONNECT{S2}:backend")],
+          "the second stream gets a connection of its own"
+        );
+      });
+    }
+
+    #[test]
     fn the_close_of_a_shared_http2_upstream_connection_ends_its_streams() {
       use crate::codec::http2::{Http2Server, Http2Settings};
       let mut c = manager();
