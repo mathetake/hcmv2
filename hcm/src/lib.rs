@@ -652,7 +652,6 @@ impl HcmFilter {
     }
   }
 
-  /// Carries out the actions, and the actions that carrying them out leads to, in order.
   /// Sets the timer service's timer for the connection to `at`.
   fn arm_timer<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, at: Instant) {
     let waker = self.waker(envoy);
@@ -661,6 +660,7 @@ impl HcmFilter {
     self.timers.armed(handle, at);
   }
 
+  /// Carries out the actions, and the actions that carrying them out leads to, in order.
   fn run<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, actions: Vec<Action>) {
     let mut queue = VecDeque::from(actions);
     while let Some(action) = queue.pop_front() {
@@ -684,6 +684,8 @@ impl HcmFilter {
               override_host_strict: options.override_host.as_ref().is_some_and(|(_, s)| *s),
               override_host: options.override_host.map(|(h, _)| h),
               half_close: options.half_close,
+              alpn: options.alpn,
+              ..UpstreamConnectOptions::default()
             },
           ) {
             UpstreamConnectResult::Ready(e) => {

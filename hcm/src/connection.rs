@@ -261,6 +261,10 @@ pub struct ConnectOptions {
   pub override_host: Option<(String, bool)>,
   /// Whether the upstream's end of stream half-closes the connection, as a TCP tunnel's does.
   pub half_close: bool,
+  /// The ALPN protocol an upstream TLS handshake offers unless the cluster sets its own, as an
+  /// HTTP connection pool offers its protocol's; none for a tunnel. It also keeps the connections
+  /// of the two HTTP versions apart in the cluster's pool.
+  pub alpn: Option<&'static str>,
 }
 
 impl ConnectOptions {
@@ -2136,6 +2140,11 @@ impl Connection {
             request_metadata_match,
             override_host,
             half_close: stream.tunnel,
+            alpn: match (stream.tunnel, self.client.is_http2()) {
+              (true, _) => None,
+              (false, true) => Some("h2"),
+              (false, false) => Some("http/1.1"),
+            },
           },
         });
         let dispatching = self.awaiting_connect.map_or(self.dispatching, |(_, d)| d);
@@ -10807,7 +10816,7 @@ mod tests {
       assert_eq!(text(&a), vec!["CONNECT1:backend"]);
       assert_eq!(timers(&a), [], "no route timeout");
       assert!(
-        matches!(&a[..], [Action::UpstreamConnect { options, .. }] if options.half_close),
+        matches!(&a[..], [Action::UpstreamConnect { options, .. }] if options.half_close && options.alpn.is_none()),
         "{a:?}"
       );
       assert_eq!(text(&c.on_upstream_pending(1)), Vec::<String>::new());
@@ -10926,7 +10935,8 @@ mod tests {
         false,
       );
       assert!(
-        matches!(&a[..], [Action::UpstreamConnect { options, .. }] if !options.half_close),
+        matches!(&a[..], [Action::UpstreamConnect { options, .. }]
+          if !options.half_close && options.alpn == Some("http/1.1")),
         "{a:?}"
       );
       assert_eq!(
@@ -16346,9 +16356,14 @@ mod tests {
         c.start();
         exchange(&mut c, &mut client);
         f1 = Some(client.request(get("/1"), true).0);
-        assert_eq!(
-          text(&exchange(&mut c, &mut client)),
-          [format!("CONNECT{S1}:backend")]
+        let first = exchange(&mut c, &mut client);
+        assert_eq!(text(&first), [format!("CONNECT{S1}:backend")]);
+        assert!(
+          first
+            .iter()
+            .any(|a| matches!(a, Action::UpstreamConnect { options, .. }
+            if options.alpn == Some("h2"))),
+          "{first:?}"
         );
         for a in c.on_upstream_ready(S1) {
           if let Action::Upstream { bytes, .. } = a {

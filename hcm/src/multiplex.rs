@@ -54,6 +54,7 @@ struct Hub {
   cluster: String,
   options: ConnectOptions,
   host: Option<UpstreamHost>,
+  local: Option<std::net::SocketAddr>,
   session: Http2Session,
   users: Vec<UpstreamId>,
   /// The users that read disabled the connection.
@@ -79,6 +80,7 @@ pub struct Http2Connection {
   /// What the HTTP/2 tries that await a connection asked for, and its host once it is known.
   asked: HashMap<UpstreamId, (String, ConnectOptions)>,
   hosts: HashMap<UpstreamId, UpstreamHost>,
+  locals: HashMap<UpstreamId, std::net::SocketAddr>,
   /// Hubs whose connection has bytes to write after a stream left it.
   dirty: Vec<UpstreamId>,
   next_index: u64,
@@ -126,6 +128,7 @@ impl Http2Connection {
       user_hub: HashMap::new(),
       asked: HashMap::new(),
       hosts: HashMap::new(),
+      locals: HashMap::new(),
       dirty: Vec::new(),
       next_index: 1,
       actions: handed_over.actions,
@@ -211,6 +214,9 @@ impl Http2Connection {
   }
 
   pub fn on_upstream_local_address(&mut self, id: UpstreamId, address: std::net::SocketAddr) {
+    if self.asked.contains_key(&id) {
+      self.locals.insert(id, address);
+    }
     if let Some(s) = self.streams.get_mut(&index_of(id)) {
       s.connection.on_upstream_local_address(id, address);
     }
@@ -241,6 +247,7 @@ impl Http2Connection {
       if let Some((cluster, options)) = self.asked.remove(&id) {
         let session = s.connection.upstream_session(id);
         let host = self.hosts.remove(&id);
+        let local = self.locals.remove(&id);
         if let Some(session) = session {
           self.hubs.insert(
             id,
@@ -248,6 +255,7 @@ impl Http2Connection {
               cluster,
               options,
               host,
+              local,
               session,
               users: vec![id],
               read_disabled: Vec::new(),
@@ -286,6 +294,7 @@ impl Http2Connection {
   ) -> Vec<Action> {
     self.asked.remove(&id);
     self.hosts.remove(&id);
+    self.locals.remove(&id);
     self.on_stream(index_of(id), |c| {
       c.on_upstream_failure(id, failure, transport)
     })
@@ -759,13 +768,16 @@ impl Http2Connection {
       return;
     };
     h.users.push(id);
-    let (session, host) = (h.session.clone(), h.host.clone());
+    let (session, host, local) = (h.session.clone(), h.host.clone(), h.local);
     self.user_hub.insert(id, hub);
     let Some(s) = self.streams.get_mut(&index) else {
       return;
     };
     if let Some(host) = host {
       s.connection.on_upstream_host(id, host);
+    }
+    if let Some(local) = local {
+      s.connection.on_upstream_local_address(id, local);
     }
     let actions = s.connection.on_upstream_ready_with(id, Some(session));
     self.settle_stream(index, actions);
@@ -790,6 +802,7 @@ impl Http2Connection {
       if let Action::UpstreamClose(id) = &a {
         self.asked.remove(id);
         self.hosts.remove(id);
+        self.locals.remove(id);
       }
       return self.actions.push(a);
     };
