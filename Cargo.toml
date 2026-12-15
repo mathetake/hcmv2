@@ -16,7 +16,7 @@ repository = "https://github.com/mathetake/hcmv2"
 publish = false
 
 [workspace.dependencies]
-envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/mathetake/envoy", rev = "a17dfa78189bb0899b551da973b9c3a201937c87" }
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/mathetake/envoy", rev = "04fdd33b8a47d68240001edce15138abbf627693" }
 httparse = "1.10"
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }

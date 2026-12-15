@@ -318,6 +318,39 @@ impl Connection {
     }
   }
 
+  /// The pool's `onPoolReady`: takes the cluster's requests resource for the try on the connection
+  /// `id`, which the request holds until its next try or its end. If the circuit breaker is open,
+  /// the connection goes back and the try fails with an overflow, and this returns true.
+  pub(super) fn gate_request(&mut self, id: UpstreamId) -> bool {
+    let Some(stream) = self.stream.as_mut() else {
+      return false;
+    };
+    stream.request_lease = None;
+    let Some((selected, cluster)) = stream.forwarded.as_ref() else {
+      return false;
+    };
+    let high_priority = stream.routes.high_priority(selected);
+    use crate::downstream::RetryBreaker;
+    match crate::downstream::acquire_cluster_request(cluster, high_priority) {
+      RetryBreaker::Closed(lease) => {
+        stream.request_lease = lease;
+        false
+      },
+      RetryBreaker::Open => {
+        match self.resumed.take() {
+          Some((_, session)) => {
+            self.parked.push((id, session));
+            self.actions.push(Action::UpstreamPark(id));
+          },
+          None => self.actions.push(Action::UpstreamClose(id)),
+        }
+        self.upstream_failure(id, UpstreamFailure::Overflow, "");
+        self.connect_began(id);
+        true
+      },
+    }
+  }
+
   /// `updateStatsOnDoRetry`.
   pub(super) fn charge_do_retry(&mut self, ratelimited: bool) {
     self.charge_retry_stat(ClusterStat::Retry, RouteStat::Retry);

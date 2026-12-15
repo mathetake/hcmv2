@@ -45,6 +45,9 @@ pub trait DownstreamConnection {
   /// Takes one unit of the cluster's retries resource, which its circuit breaker limits, held until
   /// the lease drops. `None` if the circuit breaker is open.
   fn acquire_cluster_retry(&mut self, name: &str, high_priority: bool) -> Option<RetryLease>;
+  /// Takes one unit of the cluster's requests resource, which its circuit breaker limits with
+  /// `max_requests`, held until the lease drops. `None` if the circuit breaker is open.
+  fn acquire_cluster_request(&mut self, name: &str, high_priority: bool) -> Option<RetryLease>;
   /// The index of the worker thread the connection runs on.
   fn worker_index(&self) -> u32;
   /// Envoy asks the connection to drain and close now, as the HCM's `shouldDrainClose`.
@@ -132,6 +135,16 @@ pub fn acquire_cluster_retry(name: &str, high_priority: bool) -> RetryBreaker {
   }
 }
 
+/// Takes a unit of the cluster's requests resource. Without a connection, nothing limits the
+/// requests.
+pub fn acquire_cluster_request(name: &str, high_priority: bool) -> RetryBreaker {
+  match with_connection(|c| c.acquire_cluster_request(name, high_priority)) {
+    None => RetryBreaker::Closed(None),
+    Some(None) => RetryBreaker::Open,
+    Some(Some(lease)) => RetryBreaker::Closed(Some(lease)),
+  }
+}
+
 pub fn cluster_host_count(name: &str, priority: u32) -> Option<(usize, usize, usize)> {
   with_connection(|c| c.cluster_host_count(name, priority)).flatten()
 }
@@ -177,6 +190,10 @@ pub(crate) mod tests {
     pub upstream_http_options: HashMap<String, UpstreamHttpOptions>,
     /// The clusters whose retries circuit breaker is open.
     pub open_retry_breakers: Vec<String>,
+    /// The clusters whose requests circuit breaker is open.
+    pub open_request_breakers: Vec<String>,
+    /// The requests held now, which the leases give back.
+    pub requests_held: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// The retries held now, which the leases give back.
     pub retries_held: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// Each cluster's host counts by priority.
@@ -254,6 +271,21 @@ pub(crate) mod tests {
       }
       self.retries_held.fetch_add(1, Ordering::SeqCst);
       Some(Box::new(Held(self.retries_held.clone())))
+    }
+
+    fn acquire_cluster_request(&mut self, name: &str, _high_priority: bool) -> Option<RetryLease> {
+      use std::sync::atomic::Ordering;
+      if self.open_request_breakers.iter().any(|c| c == name) {
+        return None;
+      }
+      struct Held(std::sync::Arc<std::sync::atomic::AtomicU32>);
+      impl Drop for Held {
+        fn drop(&mut self) {
+          self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+      }
+      self.requests_held.fetch_add(1, Ordering::SeqCst);
+      Some(Box::new(Held(self.requests_held.clone())))
     }
 
     fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)> {

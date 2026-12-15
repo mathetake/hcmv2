@@ -1257,6 +1257,15 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     Some(Box::new(retry))
   }
 
+  fn acquire_cluster_request(
+    &mut self,
+    name: &str,
+    high_priority: bool,
+  ) -> Option<downstream::RetryLease> {
+    let request = self.0.cluster_request_acquire(name, high_priority)?;
+    Some(Box::new(request))
+  }
+
   fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)> {
     let c = self.0.get_cluster_host_count(name, priority)?;
     Some((c.total, c.healthy, c.degraded))

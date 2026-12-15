@@ -472,6 +472,8 @@ struct ActiveStream {
   retry: Option<RetryState>,
   /// The cluster's retries resource, held while a retry is in progress.
   retry_lease: Option<crate::downstream::RetryLease>,
+  /// The cluster's requests resource, held while the request's try is on an upstream connection.
+  request_lease: Option<crate::downstream::RetryLease>,
   /// The request body kept for retries, while the router may retry, and whether the request had
   /// a body frame at all, as the router's decoding buffer does.
   kept_body: Option<Vec<u8>>,
@@ -1252,6 +1254,9 @@ impl Connection {
     } else if self.is_callout(id) {
       self.on_callout_ready(id);
     } else if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
+      if self.gate_request(id) {
+        return self.take_actions();
+      }
       self.begin_try(id);
       self.flow_begin(id);
       self.outlier(id, OutlierResult::ConnectSuccess, 0);
@@ -2588,6 +2593,7 @@ impl Connection {
       timeouts: Timeouts::default(),
       retry: None,
       retry_lease: None,
+      request_lease: None,
       kept_body: None,
       kept_frames: false,
       buffer_limit: 0,
@@ -14581,6 +14587,32 @@ mod tests {
           "backend:time@1"
         ]
       );
+    }
+
+    #[test]
+    fn a_request_takes_the_cluster_s_requests_circuit_breaker_while_it_is_on_a_connection() {
+      use std::sync::atomic::Ordering;
+      let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let held = d.requests_held.clone();
+      crate::downstream::scoped(&mut d, || {
+        send(&mut c, GET, 1);
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false);
+      });
+      assert_eq!(held.load(Ordering::SeqCst), 0);
+
+      let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      d.open_request_breakers.push("backend".to_string());
+      let held = d.requests_held.clone();
+      let t = crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(GET, false);
+        text(&c.on_upstream_ready(1))
+      });
+      assert_eq!(held.load(Ordering::SeqCst), 0);
+      assert_eq!(t[0], "UPCLOSE1", "{t:?}");
+      assert!(t[1].starts_with("DOWN:HTTP/1.1 503 "), "{t:?}");
     }
 
     #[test]
