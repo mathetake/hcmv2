@@ -135,6 +135,27 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
 const FILTER_CONFIG_EVENT: u64 = 0;
 const RUNTIME_EVENT: u64 = 1;
 /// The event of the timer service's timer for a connection's timers.
+/// The size from which bytes for the upstream go to Envoy without a copy, which costs a
+/// separate allocation and slice in its buffer.
+const OWNED_WRITE: usize = 16384;
+
+/// Writes `bytes` to the upstream connection `e`, which Envoy refers to until it has written
+/// them.
+fn write_owned<ENF: EnvoyNetworkFilter>(envoy: &mut ENF, e: u64, bytes: Vec<u8>) {
+  unsafe extern "C" fn release(ctx: *mut std::ffi::c_void) {
+    // SAFETY: `ctx` is the `Box<Vec<u8>>` that `write_owned` leaked, released once.
+    drop(unsafe { Box::from_raw(ctx as *mut Vec<u8>) });
+  }
+  let owned = Box::into_raw(Box::new(bytes));
+  // SAFETY: the vector's heap buffer stays as it is until `release` drops it.
+  let taken =
+    unsafe { envoy.upstream_write_owned(e, (*owned).as_slice(), release, owned.cast(), false) };
+  if !taken {
+    // SAFETY: Envoy did not take the box, so it is still ours.
+    drop(unsafe { Box::from_raw(owned) });
+  }
+}
+
 const TIMERS_DUE: u64 = u64::MAX - 1;
 
 struct HcmConfig {
@@ -710,7 +731,11 @@ impl HcmFilter {
         },
         Action::Upstream { id, bytes } => {
           if let Some(&e) = self.upstreams.get(&id) {
-            envoy.upstream_write(e, &bytes, false);
+            if bytes.len() >= OWNED_WRITE {
+              write_owned(envoy, e, bytes);
+            } else {
+              envoy.upstream_write(e, &bytes, false);
+            }
           }
           vec![]
         },
