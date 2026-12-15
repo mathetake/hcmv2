@@ -4,7 +4,7 @@
 //! With `HCM_PPROF=<file>[,<seconds>[,<thread>]]` the process is sampled from the first
 //! configuration for `seconds` (20 by default), and the functions that the threads whose name
 //! contains `thread` (`worker` by default) ran, by what they ran themselves and with what they
-//! called, are written to `file`.
+//! called, are written to `file`, and their stacks, root first, to `file.folded`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -37,6 +37,7 @@ pub fn start() {
       let mut inclusive: HashMap<String, isize> = HashMap::new();
       let mut callers: HashMap<(String, String), isize> = HashMap::new();
       let mut total = 0;
+      let mut folded = String::new();
       for (frames, count) in &report.data {
         if !frames.thread_name.contains(&thread) {
           continue;
@@ -52,6 +53,12 @@ pub fn start() {
             format!("{} @{file}:{}", s.name(), s.lineno())
           })
           .collect();
+        let stack: Vec<&str> = names
+          .iter()
+          .rev()
+          .map(|n| n.split(" @").next().unwrap_or(n))
+          .collect();
+        let _ = writeln!(folded, "{} {count}", stack.join(";"));
         if let Some(leaf) = names.first() {
           *own.entry(leaf.clone()).or_default() += count;
           let caller = names
@@ -98,6 +105,7 @@ pub fn start() {
           caller.chars().take(110).collect::<String>()
         );
       }
+      let _ = std::fs::write(format!("{file}.folded"), folded);
       let _ = std::fs::write(file, out);
     });
   });

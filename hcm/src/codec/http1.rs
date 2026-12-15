@@ -1079,6 +1079,31 @@ fn merge_data(mut event: ClientEvent, next: &mut VecDeque<ClientEvent>) -> Clien
   event
 }
 
+/// Queues `event`; a body piece joins the piece before it that waits, as [`merge_data`] joins them,
+/// so that the queue does not grow by a piece for each chunk of a read.
+fn push_merged(pending: &mut VecDeque<ClientEvent>, event: ClientEvent) {
+  let event = match event {
+    ClientEvent::Data {
+      data: more,
+      end_stream: end,
+    } if !more.is_empty() => {
+      if let Some(ClientEvent::Data { data, end_stream }) = pending.back_mut() {
+        if !*end_stream {
+          data.append(more);
+          *end_stream = end;
+          return;
+        }
+      }
+      ClientEvent::Data {
+        data: more,
+        end_stream: end,
+      }
+    },
+    event => event,
+  };
+  pending.push_back(event);
+}
+
 impl Http1Client {
   /// Decode and encode trailers instead of dropping them, like `enable_trailers` in Envoy.
   pub fn set_enable_trailers(&mut self, enabled: bool) {
@@ -1437,10 +1462,13 @@ impl Http1Client {
                 return false;
               }
               for e in events {
-                self.pending.push_back(match e {
-                  BodyEvent::Data { data, end_stream } => ClientEvent::Data { data, end_stream },
-                  BodyEvent::Trailers(t) => ClientEvent::Trailers(t),
-                });
+                push_merged(
+                  &mut self.pending,
+                  match e {
+                    BodyEvent::Data { data, end_stream } => ClientEvent::Data { data, end_stream },
+                    BodyEvent::Trailers(t) => ClientEvent::Trailers(t),
+                  },
+                );
               }
               true
             },
@@ -2485,6 +2513,38 @@ mod tests {
         _ => None,
       })
       .collect()
+  }
+
+  #[test]
+  fn queued_body_pieces_join_only_the_piece_before_them_that_has_not_ended() {
+    let data = |d: &[u8], end_stream: bool| ClientEvent::Data {
+      data: d.to_vec().into(),
+      end_stream,
+    };
+    let mut q = VecDeque::new();
+    push_merged(&mut q, data(b"ab", false));
+    push_merged(&mut q, data(b"cd", false));
+    // An empty piece, as an end on its own is, waits as it is.
+    push_merged(&mut q, data(b"", false));
+    push_merged(&mut q, data(b"ef", true));
+    // Nothing joins a piece that ended.
+    push_merged(&mut q, data(b"gh", false));
+    push_merged(&mut q, ClientEvent::Trailers(HeaderMap::new()));
+    push_merged(&mut q, data(b"ij", false));
+    let got: Vec<String> = q
+      .iter()
+      .map(|e| match e {
+        ClientEvent::Data { data, end_stream } => {
+          format!("{}:{end_stream}", String::from_utf8_lossy(data))
+        },
+        other => format!("{other:?}"),
+      })
+      .collect();
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert_eq!(got[0], "abcd:false");
+    assert_eq!(got[1], "ef:true");
+    assert_eq!(got[2], "gh:false");
+    assert_eq!(got[4], "ij:false");
   }
 
   #[test]

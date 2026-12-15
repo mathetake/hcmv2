@@ -19,9 +19,9 @@ pub enum ReadSource {
 struct Lent {
   source: ReadSource,
   /// Where each chunk starts, and how long it is.
-  chunks: SmallVec<[(usize, usize); 4]>,
+  chunks: SmallVec<[(usize, usize); 8]>,
   /// The chunks as Envoy handed them over, once a piece of them is kept.
-  taken: Option<SmallVec<[(usize, Bytes); 4]>>,
+  taken: Option<SmallVec<[(usize, Bytes); 8]>>,
 }
 
 thread_local! {
@@ -63,7 +63,7 @@ impl AsRef<[u8]> for EnvoyBytes {
 }
 
 /// Has Envoy hand over what it lent, each chunk with where it is.
-fn take(source: ReadSource) -> SmallVec<[(usize, Bytes); 4]> {
+fn take(source: ReadSource) -> SmallVec<[(usize, Bytes); 8]> {
   SLICES.with(|s| {
     let mut slices = s.borrow_mut();
     crate::downstream::with_connection(|c| c.take_read(source, &mut slices));
@@ -298,9 +298,10 @@ impl Body {
         joined: std::cell::OnceCell::new(),
       }),
     };
-    for part in other.into_parts() {
-      pieces.len += part.len();
-      pieces.parts.push(part.into_bytes());
+    pieces.len += other.len();
+    match other {
+      Body::Pieces(p) => pieces.parts.extend(p.parts),
+      one => pieces.parts.push(one.into_bytes()),
     }
     *self = Body::Pieces(pieces);
   }
