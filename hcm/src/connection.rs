@@ -2156,8 +2156,8 @@ impl Connection {
       .add(Stat::DownstreamCxTxBytesTotal, bytes.len() as u64);
     let shared = !matches!(bytes, Body::Owned(_));
     let after_shared = std::mem::replace(&mut self.downstream_tail_body, shared);
-    if !shared {
-      if let Some(Action::Downstream(Body::Owned(b))) = self.actions.last_mut() {
+    match self.actions.last_mut() {
+      Some(Action::Downstream(Body::Owned(b))) if !shared => {
         let spare = b.capacity() - b.len();
         if bytes.len() < MERGE_LIMIT
           && (spare >= bytes.len() || (!after_shared && b.len() < MERGE_LIMIT))
@@ -2166,7 +2166,13 @@ impl Connection {
           self.downstream_tail_body = after_shared;
           return;
         }
-      }
+      },
+      // Body pieces next to each other go in one write, each as it is.
+      Some(Action::Downstream(last)) if shared && !matches!(last, Body::Owned(_)) => {
+        last.append(bytes);
+        return;
+      },
+      _ => {},
     }
     self.actions.push(Action::Downstream(bytes));
   }
@@ -2351,22 +2357,28 @@ impl Connection {
       return;
     }
     let after_body = std::mem::replace(&mut self.upstream_tail_body, is_body);
-    if !is_body {
-      if let Some(Action::Upstream {
+    match self.actions.last_mut() {
+      Some(Action::Upstream {
         id: last,
         bytes: Body::Owned(b),
-      }) = self.actions.last_mut()
-      {
+      }) if !is_body && *last == id => {
         let spare = b.capacity() - b.len();
-        if *last == id
-          && bytes.len() < MERGE_LIMIT
+        if bytes.len() < MERGE_LIMIT
           && (spare >= bytes.len() || (!after_body && b.len() < MERGE_LIMIT))
         {
           b.extend_from_slice(&bytes);
           self.upstream_tail_body = after_body;
           return;
         }
-      }
+      },
+      // Body pieces next to each other go in one write, each as it is.
+      Some(Action::Upstream { id: last, bytes: b })
+        if is_body && after_body && *last == id && !matches!(b, Body::Owned(_)) =>
+      {
+        b.append(bytes);
+        return;
+      },
+      _ => {},
     }
     self.actions.push(Action::Upstream { id, bytes });
   }
@@ -3558,7 +3570,7 @@ impl Connection {
           let piece = self
             .codec
             .encode_body(id, data, end_stream, &mut buf, &mut tail);
-          pieces = Some((piece.into_iter().flat_map(Body::into_parts).collect(), tail));
+          pieces = Some((piece.into_iter().collect(), tail));
           let info = &mut stream.chain.state_mut().info;
           info.bytes_sent += len;
           if end_stream && !multiplexed {
@@ -6562,6 +6574,12 @@ mod tests {
     });
     assert_eq!(crate::body::joins(), joins, "nothing joined the pieces");
     let mut pieces = Vec::new();
+    let body_writes = actions
+      .iter()
+      .filter(|a| matches!(a, Action::Downstream(b) if !matches!(b, Body::Owned(_))))
+      .count();
+    // The pieces go to Envoy in one write.
+    assert_eq!(body_writes, 1);
     for action in &actions {
       if let Action::Downstream(bytes) = action {
         for part in bytes.parts() {
@@ -17776,17 +17794,20 @@ mod tests {
       let a = exchange_lent(&mut c, &mut client);
       let mut sent = Vec::new();
       let mut shared = Vec::new();
+      let mut writes = 0;
       for action in &a {
         if let Action::Upstream { bytes, .. } = action {
-          sent.extend_from_slice(bytes);
-          if let Body::Shared(b) = bytes {
-            shared.push(b.len());
+          bytes.copy_to(&mut sent);
+          if !matches!(bytes, Body::Owned(_)) {
+            writes += 1;
+            shared.extend(bytes.parts().map(<[u8]>::len));
           }
         }
       }
-      // The peer's frames are 16384 bytes at most, so the data is two pieces, each of them a
-      // write of what the codec read, not copied, which go as one chunk as they were one read.
+      // The peer's frames are 16384 bytes at most, so the data is two pieces of what the codec
+      // read, not copied, which go as one chunk, in one write, as they were one read.
       assert_eq!(shared, [16384, 20000 - 16384]);
+      assert_eq!(writes, 1);
       let mut expected = b"4e20\r\n".to_vec();
       expected.extend_from_slice(&long);
       expected.extend_from_slice(b"\r\n0\r\n\r\n");

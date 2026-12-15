@@ -125,7 +125,7 @@ impl BodyDecoder {
   /// closed its side, which ends an `UntilClose` body and truncates any other. As in Envoy's codec,
   /// a malformed body drops the bytes decoded with it, and a premature close returns them first and
   /// the error from the next call.
-  pub fn decode(&mut self, buf: &mut Vec<u8>, eof: bool) -> Result<Vec<BodyEvent>, CodecError> {
+  pub fn decode(&mut self, buf: &mut Vec<u8>, eof: bool) -> Result<BodyEvents, CodecError> {
     if let Some(e) = self.error.take() {
       return Err(e);
     }
@@ -146,7 +146,7 @@ impl BodyDecoder {
     input: &[u8],
     kept: Option<&bytes::Bytes>,
     eof: bool,
-  ) -> Result<(Vec<BodyEvent>, usize), CodecError> {
+  ) -> Result<(BodyEvents, usize), CodecError> {
     if let Some(e) = self.error.take() {
       return Err(e);
     }
@@ -273,9 +273,9 @@ impl BodyDecoder {
     data: Body,
     trailers: Option<HeaderMap>,
     eof: bool,
-  ) -> Result<Vec<BodyEvent>, CodecError> {
+  ) -> Result<BodyEvents, CodecError> {
     if eof && !self.is_done() {
-      let mut events = Vec::new();
+      let mut events = BodyEvents::new();
       if !data.is_empty() {
         events.push(BodyEvent::Data {
           data,
@@ -297,7 +297,7 @@ impl BodyDecoder {
       return Ok(events);
     }
 
-    let mut events = Vec::new();
+    let mut events = BodyEvents::new();
     let done = self.is_done();
     match trailers {
       Some(t) => {
@@ -333,6 +333,9 @@ impl BodyDecoder {
     Ok(events)
   }
 }
+
+/// What one decode found: at most a piece of the body and its end, or the body and trailers.
+pub type BodyEvents = SmallVec<[BodyEvent; 2]>;
 
 /// The body bytes one decode found, and how much of its input they and their framing took.
 struct Scan {
@@ -477,13 +480,13 @@ mod tests {
     let mut d = BodyDecoder::new(Framing::Length(6), false).unwrap();
     let mut buf = b"abcd".to_vec();
     assert_eq!(
-      d.decode(&mut buf, false).unwrap(),
+      d.decode(&mut buf, false).unwrap().into_vec(),
       vec![data(b"abcd", false)]
     );
     assert!(buf.is_empty());
     let mut buf = b"efGET /".to_vec();
     assert_eq!(
-      d.decode(&mut buf, false).unwrap(),
+      d.decode(&mut buf, false).unwrap().into_vec(),
       vec![data(b"ef", false), data(b"", true)]
     );
     assert_eq!(buf, b"GET /");
@@ -494,11 +497,14 @@ mod tests {
     let mut d = BodyDecoder::new(Framing::UntilClose, false).unwrap();
     let mut buf = b"xyz".to_vec();
     assert_eq!(
-      d.decode(&mut buf, false).unwrap(),
+      d.decode(&mut buf, false).unwrap().into_vec(),
       vec![data(b"xyz", false)]
     );
     assert!(buf.is_empty());
-    assert_eq!(d.decode(&mut buf, true).unwrap(), vec![data(b"", true)]);
+    assert_eq!(
+      d.decode(&mut buf, true).unwrap().into_vec(),
+      vec![data(b"", true)]
+    );
   }
 
   #[test]
@@ -526,10 +532,13 @@ mod tests {
   fn content_length_across_reads() {
     let mut d = BodyDecoder::new(Framing::Length(5), false).unwrap();
     let mut buf = b"he".to_vec();
-    assert_eq!(d.decode(&mut buf, false).unwrap(), vec![data(b"he", false)]);
+    assert_eq!(
+      d.decode(&mut buf, false).unwrap().into_vec(),
+      vec![data(b"he", false)]
+    );
     buf.extend_from_slice(b"lloEXTRA");
     assert_eq!(
-      d.decode(&mut buf, false).unwrap(),
+      d.decode(&mut buf, false).unwrap().into_vec(),
       vec![data(b"llo", false), data(b"", true)]
     );
     assert_eq!(buf, b"EXTRA");
@@ -540,15 +549,21 @@ mod tests {
   fn content_length_with_no_new_bytes_emits_nothing() {
     let mut d = BodyDecoder::new(Framing::Length(5), false).unwrap();
     let mut buf = Vec::new();
-    assert!(d.decode(&mut buf, false).unwrap().is_empty());
+    assert!(d.decode(&mut buf, false).unwrap().into_vec().is_empty());
   }
 
   #[test]
   fn premature_close_is_an_error() {
     let mut d = BodyDecoder::new(Framing::Length(5), false).unwrap();
     let mut buf = b"he".to_vec();
-    assert_eq!(d.decode(&mut buf, true), Ok(vec![data(b"he", false)]));
-    assert_eq!(d.decode(&mut buf, true), Err(CodecError::PrematureClose));
+    assert_eq!(
+      d.decode(&mut buf, true).map(|e| e.into_vec()),
+      Ok(vec![data(b"he", false)])
+    );
+    assert_eq!(
+      d.decode(&mut buf, true).map(|e| e.into_vec()),
+      Err(CodecError::PrematureClose)
+    );
     let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
     assert_eq!(d.decode(&mut vec![], true), Err(CodecError::PrematureClose));
   }
@@ -558,10 +573,13 @@ mod tests {
     let mut d = BodyDecoder::new(Framing::UntilClose, false).unwrap();
     let mut buf = b"abc".to_vec();
     assert_eq!(
-      d.decode(&mut buf, false).unwrap(),
+      d.decode(&mut buf, false).unwrap().into_vec(),
       vec![data(b"abc", false)]
     );
-    assert_eq!(d.decode(&mut buf, true).unwrap(), vec![data(b"", true)]);
+    assert_eq!(
+      d.decode(&mut buf, true).unwrap().into_vec(),
+      vec![data(b"", true)]
+    );
   }
 
   #[test]
@@ -569,16 +587,19 @@ mod tests {
     let mut d = BodyDecoder::tcp();
     let mut buf = b"abc".to_vec();
     assert_eq!(
-      d.decode(&mut buf, false).unwrap(),
+      d.decode(&mut buf, false).unwrap().into_vec(),
       vec![data(b"abc", false)]
     );
     buf.extend_from_slice(b"de");
-    assert_eq!(d.decode(&mut buf, true).unwrap(), vec![data(b"de", true)]);
+    assert_eq!(
+      d.decode(&mut buf, true).unwrap().into_vec(),
+      vec![data(b"de", true)]
+    );
     assert!(d.is_done());
 
     let mut d = BodyDecoder::tcp();
     assert_eq!(
-      d.decode(&mut Vec::new(), true).unwrap(),
+      d.decode(&mut Vec::new(), true).unwrap().into_vec(),
       vec![data(b"", true)],
       "an end alone"
     );
@@ -589,7 +610,7 @@ mod tests {
     let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
     let mut buf = b"3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\n\r\nNEXT".to_vec();
     assert_eq!(
-      d.decode(&mut buf, false).unwrap(),
+      d.decode(&mut buf, false).unwrap().into_vec(),
       vec![data(b"abcde", false), data(b"", true)]
     );
     assert_eq!(buf, b"NEXT");
@@ -604,7 +625,7 @@ mod tests {
     let mut ended = false;
     for b in input {
       buf.push(*b);
-      for e in d.decode(&mut buf, false).unwrap() {
+      for e in d.decode(&mut buf, false).unwrap().into_vec() {
         if let BodyEvent::Data { data, end_stream } = e {
           got.extend_from_slice(&data);
           ended |= end_stream;
@@ -620,20 +641,23 @@ mod tests {
   fn chunked_with_trailers() {
     let input = b"1\r\nx\r\n0\r\nX-T: v\r\n\r\n";
     let mut d = BodyDecoder::new(Framing::Chunked, true).unwrap();
-    let events = d.decode(&mut input.to_vec(), false).unwrap();
+    let events = d.decode(&mut input.to_vec(), false).unwrap().into_vec();
     let mut t = HeaderMap::new();
     t.add(b"x-t", b"v");
     assert_eq!(events, vec![data(b"x", false), BodyEvent::Trailers(t)]);
 
     let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
-    let events = d.decode(&mut input.to_vec(), false).unwrap();
+    let events = d.decode(&mut input.to_vec(), false).unwrap().into_vec();
     assert_eq!(events, vec![data(b"x", false), data(b"", true)]);
   }
 
   #[test]
   fn kept_but_empty_trailers_end_with_data() {
     let mut d = BodyDecoder::new(Framing::Chunked, true).unwrap();
-    let events = d.decode(&mut b"0\r\n\r\n".to_vec(), false).unwrap();
+    let events = d
+      .decode(&mut b"0\r\n\r\n".to_vec(), false)
+      .unwrap()
+      .into_vec();
     assert_eq!(events, vec![data(b"", true)]);
   }
 
@@ -642,16 +666,16 @@ mod tests {
     let error = Err(CodecError::BadRequest("http1.codec_error"));
     let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
     let mut buf = b"zz\r\n".to_vec();
-    assert_eq!(d.decode(&mut buf, false), error);
+    assert_eq!(d.decode(&mut buf, false).map(|e| e.into_vec()), error);
 
     // The chunk decoded with the error is dropped.
     let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
     let mut buf = b"1\r\nx\r\nzz\r\n".to_vec();
-    assert_eq!(d.decode(&mut buf, false), error);
+    assert_eq!(d.decode(&mut buf, false).map(|e| e.into_vec()), error);
 
     let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
     let mut buf = b"0\r\nbad header\r\n\r\n".to_vec();
-    assert_eq!(d.decode(&mut buf, false), error);
+    assert_eq!(d.decode(&mut buf, false).map(|e| e.into_vec()), error);
   }
 
   #[test]
@@ -675,7 +699,7 @@ mod tests {
       let mut events = Vec::new();
       for part in [&b"1\r\nx\r"[..], b"\n0\r\n\r\n"] {
         let mut buf = part.to_vec();
-        events.extend(d.decode(&mut buf, false).unwrap());
+        events.extend(d.decode(&mut buf, false).unwrap().into_vec());
         assert!(buf.is_empty());
       }
       assert_eq!(events, vec![data(b"x", false), data(b"", true)]);
@@ -689,11 +713,14 @@ mod tests {
   fn bytes_before_the_line_feed_after_a_chunk_are_skipped() {
     let mut d = BodyDecoder::new(Framing::Chunked, false).unwrap();
     let mut buf = b"1\r\nxYY".to_vec();
-    assert_eq!(d.decode(&mut buf, false), Ok(vec![data(b"x", false)]));
+    assert_eq!(
+      d.decode(&mut buf, false).map(|e| e.into_vec()),
+      Ok(vec![data(b"x", false)])
+    );
     assert!(buf.is_empty());
     let mut buf = b"Z\n1\r\nyAB\r\r\n0\r\n\r\n".to_vec();
     assert_eq!(
-      d.decode(&mut buf, false),
+      d.decode(&mut buf, false).map(|e| e.into_vec()),
       Ok(vec![data(b"y", false), data(b"", true)])
     );
   }

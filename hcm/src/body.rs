@@ -91,7 +91,8 @@ pub enum Body {
 /// Two or more pieces, none of them empty.
 #[derive(Clone)]
 pub struct Pieces {
-  parts: SmallVec<[Bytes; 4]>,
+  /// As many as Envoy reads into at once inline.
+  parts: SmallVec<[Bytes; 8]>,
   len: usize,
   joined: std::cell::OnceCell<Box<[u8]>>,
 }

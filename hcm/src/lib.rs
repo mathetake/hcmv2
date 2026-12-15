@@ -145,20 +145,30 @@ const RUNTIME_EVENT: u64 = 1;
 const OWNED_WRITE: usize = 16384;
 
 /// Gives `bytes` to Envoy, which refers to them until it has written them: `give` is called with
-/// them, a release function and its argument, and says whether Envoy took them.
+/// their pieces, a release function and its argument, and says whether Envoy took them.
 fn give_owned(
-  bytes: impl Into<Body>,
-  give: impl FnOnce(&[u8], unsafe extern "C" fn(*mut c_void), *mut c_void) -> bool,
+  bytes: Body,
+  give: impl FnOnce(
+    &[abi::envoy_dynamic_module_type_module_buffer],
+    unsafe extern "C" fn(*mut c_void),
+    *mut c_void,
+  ) -> bool,
 ) {
   unsafe extern "C" fn release(ctx: *mut c_void) {
     // SAFETY: `ctx` is the `Box<Body>` that `give_owned` leaked, released once.
     drop(unsafe { Box::from_raw(ctx as *mut Body) });
   }
-  let owned = Box::into_raw(Box::new(bytes.into()));
+  let owned = Box::into_raw(Box::new(bytes));
   // SAFETY: the bytes stay where they are until `release` drops them: neither a vector nor a
   // `Bytes` moves its heap buffer when it moves.
-  let bytes: &[u8] = unsafe { &*owned };
-  if !give(bytes, release, owned.cast()) {
+  let pieces: SmallVec<[abi::envoy_dynamic_module_type_module_buffer; 16]> = unsafe { &*owned }
+    .parts()
+    .map(|p| abi::envoy_dynamic_module_type_module_buffer {
+      ptr: p.as_ptr() as *const _ as *mut _,
+      length: p.len(),
+    })
+    .collect();
+  if !give(&pieces, release, owned.cast()) {
     // SAFETY: Envoy did not take the box, so it is still ours.
     drop(unsafe { Box::from_raw(owned) });
   }
@@ -739,14 +749,12 @@ impl HcmFilter {
         },
         Action::Upstream { id, bytes } => {
           if let Some(&e) = self.upstreams.get(&id) {
-            for bytes in bytes.into_parts() {
-              if owned_write(&bytes) {
-                give_owned(bytes, |b, release, ctx| unsafe {
-                  envoy.upstream_write_owned(e, b, release, ctx, false)
-                });
-              } else {
-                envoy.upstream_write(e, &bytes, false);
-              }
+            if owned_write(&bytes) {
+              give_owned(bytes, |b, release, ctx| unsafe {
+                envoy.upstream_write_owned(e, b, release, ctx, false)
+              });
+            } else {
+              envoy.upstream_write(e, &bytes, false);
             }
           }
           vec![]
@@ -786,14 +794,12 @@ impl HcmFilter {
           vec![]
         },
         Action::Downstream(bytes) => {
-          for bytes in bytes.into_parts() {
-            if owned_write(&bytes) {
-              give_owned(bytes, |b, release, ctx| unsafe {
-                envoy.inject_write_data_owned(b, release, ctx, false)
-              });
-            } else {
-              envoy.inject_write_data(&bytes, false);
-            }
+          if owned_write(&bytes) {
+            give_owned(bytes, |b, release, ctx| unsafe {
+              envoy.inject_write_data_owned(b, release, ctx, false)
+            });
+          } else {
+            envoy.inject_write_data(&bytes, false);
           }
           vec![]
         },
