@@ -15,49 +15,49 @@ use std::sync::Arc;
 
 const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-const DATA: u8 = 0;
-const HEADERS: u8 = 1;
-const PRIORITY: u8 = 2;
+pub(super) const DATA: u8 = 0;
+pub(super) const HEADERS: u8 = 1;
+pub(super) const PRIORITY: u8 = 2;
 pub(super) const RST_STREAM: u8 = 3;
-const SETTINGS: u8 = 4;
-const PUSH_PROMISE: u8 = 5;
+pub(super) const SETTINGS: u8 = 4;
+pub(super) const PUSH_PROMISE: u8 = 5;
 pub(super) const PING: u8 = 6;
-const GOAWAY: u8 = 7;
-const WINDOW_UPDATE: u8 = 8;
-const CONTINUATION: u8 = 9;
+pub(super) const GOAWAY: u8 = 7;
+pub(super) const WINDOW_UPDATE: u8 = 8;
+pub(super) const CONTINUATION: u8 = 9;
 
-const END_STREAM: u8 = 0x1;
-const ACK: u8 = 0x1;
-const END_HEADERS: u8 = 0x4;
-const PADDED: u8 = 0x8;
-const PRIORITY_FLAG: u8 = 0x20;
+pub(super) const END_STREAM: u8 = 0x1;
+pub(super) const ACK: u8 = 0x1;
+pub(super) const END_HEADERS: u8 = 0x4;
+pub(super) const PADDED: u8 = 0x8;
+pub(super) const PRIORITY_FLAG: u8 = 0x20;
 
-const NO_ERROR: u32 = 0x0;
-const PROTOCOL_ERROR: u32 = 0x1;
+pub(super) const NO_ERROR: u32 = 0x0;
+pub(super) const PROTOCOL_ERROR: u32 = 0x1;
 const INTERNAL_ERROR: u32 = 0x2;
-const FLOW_CONTROL_ERROR: u32 = 0x3;
-const STREAM_CLOSED: u32 = 0x5;
-const FRAME_SIZE_ERROR: u32 = 0x6;
-const REFUSED_STREAM: u32 = 0x7;
-const COMPRESSION_ERROR: u32 = 0x9;
+pub(super) const FLOW_CONTROL_ERROR: u32 = 0x3;
+pub(super) const STREAM_CLOSED: u32 = 0x5;
+pub(super) const FRAME_SIZE_ERROR: u32 = 0x6;
+pub(super) const REFUSED_STREAM: u32 = 0x7;
+pub(super) const COMPRESSION_ERROR: u32 = 0x9;
 const CONNECT_ERROR: u32 = 0xa;
 
 /// The largest frame the codec takes: the default `SETTINGS_MAX_FRAME_SIZE`, which it keeps.
-const MAX_FRAME: usize = 16_384;
-const MAX_WINDOW: i64 = (1 << 31) - 1;
+pub(super) const MAX_FRAME: usize = 16_384;
+pub(super) const MAX_WINDOW: i64 = (1 << 31) - 1;
 /// The window every connection and stream starts with.
-const DEFAULT_WINDOW: i64 = 65_535;
+pub(super) const DEFAULT_WINDOW: i64 = 65_535;
 
 #[derive(Debug, Clone, Copy)]
-struct Head {
-  len: usize,
-  kind: u8,
-  flags: u8,
-  stream: u32,
+pub(super) struct Head {
+  pub(super) len: usize,
+  pub(super) kind: u8,
+  pub(super) flags: u8,
+  pub(super) stream: u32,
 }
 
 impl Head {
-  fn parse(b: &[u8]) -> Self {
+  pub(super) fn parse(b: &[u8]) -> Self {
     Self {
       len: usize::from(b[0]) << 16 | usize::from(b[1]) << 8 | usize::from(b[2]),
       kind: b[3],
@@ -133,14 +133,14 @@ struct Stream {
 
 /// The bytes going to the peer: frames, and body pieces as they are.
 #[derive(Default)]
-struct Wire {
-  out: Vec<u8>,
+pub(super) struct Wire {
+  pub(super) out: Vec<u8>,
   /// The bodies to write, each after the bytes of `out` up to where it is.
   pieces: Vec<(usize, Body)>,
 }
 
 impl Wire {
-  fn head(&mut self, len: usize, kind: u8, flags: u8, stream: u32) {
+  pub(super) fn head(&mut self, len: usize, kind: u8, flags: u8, stream: u32) {
     let [_, a, b, c] = (len as u32).to_be_bytes();
     let [d, e, f, g] = stream.to_be_bytes();
     self
@@ -148,7 +148,7 @@ impl Wire {
       .extend_from_slice(&[a, b, c, kind, flags, d, e, f, g]);
   }
 
-  fn piece(&mut self, piece: Body) {
+  pub(super) fn piece(&mut self, piece: Body) {
     if !piece.is_empty() {
       self.pieces.push((self.out.len(), piece));
     }
@@ -156,7 +156,7 @@ impl Wire {
 
   /// What to write: the frames and the bodies in them go out as one write, which shares the
   /// bodies and the frames' heads in one buffer.
-  fn take(&mut self) -> Vec<Body> {
+  pub(super) fn take(&mut self) -> Vec<Body> {
     let out = std::mem::take(&mut self.out);
     if self.pieces.is_empty() {
       return if out.is_empty() {
@@ -179,7 +179,7 @@ impl Wire {
 }
 
 /// The first `n` bytes of `body`, which keeps the rest; neither is copied.
-fn split_front(body: &mut Body, n: usize) -> Body {
+pub(super) fn split_front(body: &mut Body, n: usize) -> Body {
   let mut bytes = std::mem::take(body).into_bytes();
   let front = bytes.split_to(n);
   *body = Body::Shared(bytes);
@@ -1538,7 +1538,7 @@ fn valid_name(name: &[u8]) -> bool {
 }
 
 /// A header value as the `http` crate takes it: no control characters but tab.
-fn valid_value(value: &[u8]) -> bool {
+pub(super) fn valid_value(value: &[u8]) -> bool {
   value
     .iter()
     .all(|&b| (b >= 0x20 && b != 0x7f) || b == b'\t')

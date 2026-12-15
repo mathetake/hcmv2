@@ -19803,8 +19803,14 @@ content-length: 10
       server.encode_headers(1, &headers(&[(":status", "200"), ("x-r", "1")]), false);
       server.encode_data(1, b"ok", false);
       server.encode_trailers(1, &headers(&[("x-t", "2")]));
+      // Envoy lends what it read, which the body piece is.
+      let read = server.take_output();
+      let source = crate::body::ReadSource::Upstream(1);
+      d.read = Some((source, vec![(read.as_ptr() as usize, read.len())]));
       let a = crate::downstream::scoped(&mut d, || {
-        c.on_upstream_data(1, &server.take_output(), false)
+        crate::body::lend(source, &[(read.as_ptr(), read.len())], || {
+          c.on_upstream_data(1, &read, false)
+        })
       });
       let t = text(&a);
       // The client acknowledges the server's settings first.

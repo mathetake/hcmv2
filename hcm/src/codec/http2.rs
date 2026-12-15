@@ -1,23 +1,35 @@
 //! The downstream HTTP/2 codec: the `h2` crate's server, driven sans-IO over in-memory buffers.
 //! Every call drives the connection until it can't progress, so a no-op waker is enough.
 
+mod client;
 mod server;
 
+#[cfg(test)]
 use super::http1::ClientEvent;
-use super::{CodecError, StreamId};
+#[cfg(test)]
+use super::CodecError;
+use super::StreamId;
 use crate::body::Body;
 use crate::headers::HeaderMap;
+#[cfg(test)]
 use bytes::Bytes;
+pub use client::{Http2Client, Http2Session};
+#[cfg(test)]
 use h2::{Reason, RecvStream, SendStream};
 pub use server::Http2Server;
-use smallvec::SmallVec;
+#[cfg(test)]
 use std::cell::RefCell;
-use std::collections::VecDeque;
+#[cfg(test)]
 use std::future::Future;
+#[cfg(test)]
 use std::io;
+#[cfg(test)]
 use std::pin::Pin;
+#[cfg(test)]
 use std::rc::Rc;
+#[cfg(test)]
 use std::task::{Context, Poll, Waker};
+#[cfg(test)]
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Why a stream that has not completed is reset: `CONNECT_ERROR` for a tunnel whose upstream
@@ -94,6 +106,7 @@ pub enum Http2Event {
 
 /// Bytes written to the connection and not read yet, as the chunks they came in, so that more of
 /// them never moves those before.
+#[cfg(test)]
 #[derive(Default)]
 struct Input {
   chunks: std::collections::VecDeque<Vec<u8>>,
@@ -102,6 +115,7 @@ struct Input {
   len: usize,
 }
 
+#[cfg(test)]
 impl Input {
   fn is_empty(&self) -> bool {
     self.len == 0
@@ -152,6 +166,7 @@ impl Input {
   }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct Pipe {
   /// What was written to the connection and not read.
@@ -164,6 +179,7 @@ struct Pipe {
   eof: bool,
 }
 
+#[cfg(test)]
 impl Pipe {
   /// Whether there is nothing to read.
   fn drained(&self) -> bool {
@@ -171,9 +187,11 @@ impl Pipe {
   }
 }
 
+#[cfg(test)]
 #[derive(Clone, Default)]
 struct MemIo(Rc<RefCell<Pipe>>);
 
+#[cfg(test)]
 impl MemIo {
   fn pipe(&self) -> std::cell::RefMut<'_, Pipe> {
     self.0.borrow_mut()
@@ -205,6 +223,7 @@ impl MemIo {
   }
 }
 
+#[cfg(test)]
 impl AsyncRead for MemIo {
   fn poll_read(
     self: Pin<&mut Self>,
@@ -231,6 +250,7 @@ impl AsyncRead for MemIo {
   }
 }
 
+#[cfg(test)]
 impl AsyncWrite for MemIo {
   fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
     self.pipe().output.extend_from_slice(buf);
@@ -277,553 +297,6 @@ pub struct Http2Counts {
   pub tx_flush_timeout: u64,
 }
 
-
-/// What the client holds until its connection is ready.
-enum Held {
-  Headers(HeaderMap, bool),
-  Data(Body, bool),
-  Trailers(HeaderMap),
-}
-
-/// The upstream HTTP/2 codec: the `h2` crate's client, sending one request on its connection.
-/// Until the connection is ready, it holds the request, which it starts once [`Self::start`] is
-/// called.
-pub struct Http2Client {
-  settings: Http2Settings,
-  io: MemIo,
-  /// The connection, which other streams can share.
-  core: Option<Rc<RefCell<Core>>>,
-  response: Option<h2::client::ResponseFuture>,
-  body: Option<SendStream<Bytes>>,
-  recv: Option<RecvStream>,
-  held: Vec<Held>,
-  started: bool,
-  events: VecDeque<ClientEvent>,
-  /// The response ended, or the stream failed: nothing more comes.
-  done: bool,
-  failed: bool,
-}
-
-/// An HTTP/2 upstream connection: the `h2` client, which runs on the bytes of `io`.
-struct Core {
-  conn: Option<h2::client::Connection<MemIo, Bytes>>,
-  /// Kept while a stream is in flight: dropping it can close the connection.
-  send: h2::client::SendRequest<Bytes>,
-  /// The streams the connection opened, on earlier tries included.
-  streams: u32,
-}
-
-/// The session of an HTTP/2 upstream connection: what the connection keeps in the TCP connection
-/// pool between streams, and what streams that share the connection hold.
-#[derive(Clone)]
-pub struct Http2Session {
-  io: MemIo,
-  core: Rc<RefCell<Core>>,
-}
-
-impl Http2Session {
-  /// The connection can take another stream now.
-  pub fn can_open(&self) -> bool {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut core = self.core.borrow_mut();
-    core.conn.is_some()
-      && core.streams < MAX_STREAMS_PER_CONNECTION
-      && matches!(core.send.poll_ready(&mut cx), Poll::Ready(Ok(())))
-  }
-
-  /// Runs the connection, and gives what it has to write.
-  pub fn flush(&self) -> Vec<u8> {
-    let mut cx = Context::from_waker(Waker::noop());
-    if let Some(conn) = self.core.borrow_mut().conn.as_mut() {
-      let _ = Pin::new(conn).poll(&mut cx);
-    }
-    std::mem::take(&mut self.io.pipe().output)
-  }
-}
-
-/// A connection stops taking streams well before it runs out of stream IDs.
-const MAX_STREAMS_PER_CONNECTION: u32 = 1 << 29;
-
-type ClientHandshakeFuture = dyn Future<
-  Output = Result<
-    (
-      h2::client::SendRequest<Bytes>,
-      h2::client::Connection<MemIo, Bytes>,
-    ),
-    h2::Error,
-  >,
->;
-
-impl Http2Client {
-  pub fn new(settings: &Http2Settings) -> Self {
-    Self {
-      settings: settings.clone(),
-      io: MemIo::default(),
-      core: None,
-      response: None,
-      body: None,
-      recv: None,
-      held: Vec::new(),
-      started: false,
-      events: VecDeque::new(),
-      done: false,
-      failed: false,
-    }
-  }
-
-  /// The session of the connection, for streams to share it.
-  pub fn session(&self) -> Option<Http2Session> {
-    Some(Http2Session {
-      io: self.io.clone(),
-      core: self.core.clone()?,
-    })
-  }
-
-  /// The client holds a request for a connection it does not have yet.
-  pub fn awaits_connection(&self) -> bool {
-    !self.started && !self.held.is_empty()
-  }
-
-  /// Replaces the held request headers, as a host rewrite does once the host is known.
-  pub fn rewrite_head(&mut self, headers: &HeaderMap) {
-    for held in &mut self.held {
-      if let Held::Headers(h, _) = held {
-        *h = headers.clone();
-      }
-    }
-  }
-
-  pub fn encode_request_headers(
-    &mut self,
-    headers: &HeaderMap,
-    end_stream: bool,
-    out: &mut Vec<u8>,
-  ) {
-    if !self.started {
-      self.held.push(Held::Headers(headers.clone(), end_stream));
-      return;
-    }
-    self.send_headers(headers, end_stream);
-    self.flush(out);
-  }
-
-  pub fn encode_request_data(&mut self, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
-    if !self.started {
-      self.held.push(Held::Data(data.into(), end_stream));
-      return;
-    }
-    if let Some(body) = self.body.as_mut() {
-      let _ = body.send_data(Bytes::copy_from_slice(data), end_stream);
-    }
-    self.flush(out);
-  }
-
-  /// [`Http2Client::encode_request_data`] of a body piece, which `h2` takes as it is.
-  pub fn encode_request_body(&mut self, data: Body, end_stream: bool, out: &mut Vec<u8>) {
-    if !self.started {
-      self.held.push(Held::Data(data, end_stream));
-      return;
-    }
-    if let Some(body) = self.body.as_mut() {
-      let _ = body.send_data(data.into_bytes(), end_stream);
-    }
-    self.flush(out);
-  }
-
-  pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {
-    if !self.started {
-      self.held.push(Held::Trailers(trailers.clone()));
-      return;
-    }
-    if let Some(body) = self.body.as_mut() {
-      send_request_trailers(body, trailers);
-    }
-    self.flush(out);
-  }
-
-  /// The connection is ready: the client starts it and sends what it held.
-  pub fn start(&mut self, out: &mut Vec<u8>) {
-    if self.started {
-      return;
-    }
-    self.started = true;
-    let mut builder = h2::client::Builder::new();
-    builder
-      .enable_push(false)
-      .initial_window_size(self.settings.initial_stream_window_size)
-      .initial_connection_window_size(self.settings.initial_connection_window_size)
-      .header_table_size(self.settings.hpack_table_size)
-      .max_header_list_size(self.settings.max_header_list_size);
-    let mut handshake: Pin<Box<ClientHandshakeFuture>> =
-      Box::pin(builder.handshake(self.io.clone()));
-    let mut cx = Context::from_waker(Waker::noop());
-    match handshake.as_mut().poll(&mut cx) {
-      Poll::Ready(Ok((send, conn))) => {
-        self.core = Some(Rc::new(RefCell::new(Core {
-          conn: Some(conn),
-          send,
-          streams: 0,
-        })));
-      },
-      _ => {
-        self.fail(CodecError::BadRequest("http2.handshake_failed"));
-        return;
-      },
-    }
-    self.send_held(out);
-  }
-
-  /// The connection is ready with the session of its stream before: the client sends what it
-  /// held on it.
-  pub fn resume(&mut self, session: Http2Session, out: &mut Vec<u8>) {
-    if self.started {
-      return;
-    }
-    self.started = true;
-    self.io = session.io;
-    self.core = Some(session.core);
-    self.send_held(out);
-  }
-
-  /// The stream ended well, and the connection can take another.
-  pub fn reusable(&mut self) -> bool {
-    if !self.done || self.failed {
-      return false;
-    }
-    let mut cx = Context::from_waker(Waker::noop());
-    let Some(core) = self.core.as_ref() else {
-      return false;
-    };
-    let mut core = core.borrow_mut();
-    // A connection at its limit of streams still takes another once one ends.
-    core.conn.is_some()
-      && core.streams < MAX_STREAMS_PER_CONNECTION
-      && !matches!(core.send.poll_ready(&mut cx), Poll::Ready(Err(_)))
-  }
-
-  /// Gives the session for the connection's next stream once its stream ended well, with what the
-  /// codec still has to write in `out`.
-  pub fn park(&mut self, out: &mut Vec<u8>) -> Option<Http2Session> {
-    if !self.reusable() {
-      return None;
-    }
-    self.body = None;
-    self.drive();
-    out.append(&mut self.io.pipe().output);
-    if !self.reusable() {
-      return None;
-    }
-    Some(Http2Session {
-      io: self.io.clone(),
-      core: self.core.take()?,
-    })
-  }
-
-  fn send_held(&mut self, out: &mut Vec<u8>) {
-    for held in std::mem::take(&mut self.held) {
-      match held {
-        Held::Headers(h, end_stream) => self.send_headers(&h, end_stream),
-        Held::Data(data, end_stream) => {
-          if let Some(body) = self.body.as_mut() {
-            let _ = body.send_data(data.into_bytes(), end_stream);
-          }
-        },
-        Held::Trailers(t) => {
-          if let Some(body) = self.body.as_mut() {
-            send_request_trailers(body, &t);
-          }
-        },
-      }
-    }
-    self.flush(out);
-  }
-
-  fn send_headers(&mut self, headers: &HeaderMap, end_stream: bool) {
-    let Some(core) = self.core.clone() else {
-      return;
-    };
-    let Some(request) = request(headers) else {
-      self.fail(CodecError::BadRequest("http2.invalid_request"));
-      return;
-    };
-    let sent = core.borrow_mut().send.send_request(request, end_stream);
-    match sent {
-      Ok((response, body)) => {
-        core.borrow_mut().streams += 1;
-        self.response = Some(response);
-        self.body = (!end_stream).then_some(body);
-      },
-      Err(e) => self.fail(stream_error(&e)),
-    }
-  }
-
-  fn flush(&mut self, out: &mut Vec<u8>) {
-    self.drive();
-    out.append(&mut self.io.pipe().output);
-  }
-
-  /// Bytes from the upstream; `end_stream` says the connection closed.
-  pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
-    let io = self.io.clone();
-    io.feed(data, end_stream, || self.drive());
-  }
-
-  /// What the codec wrote that the upstream still has to get, such as window updates.
-  pub fn take_output(&mut self) -> Vec<u8> {
-    std::mem::take(&mut self.io.pipe().output)
-  }
-
-  pub fn poll(&mut self) -> Option<ClientEvent> {
-    self.events.pop_front()
-  }
-
-  pub fn is_idle(&self) -> bool {
-    self.events.is_empty()
-  }
-
-  fn drive(&mut self) {
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-      if let Some(core) = self.core.clone() {
-        let mut core = core.borrow_mut();
-        if let Some(conn) = core.conn.as_mut() {
-          match Pin::new(conn).poll(&mut cx) {
-            Poll::Ready(Ok(())) => core.conn = None,
-            Poll::Ready(Err(e)) => {
-              core.conn = None;
-              if !self.done {
-                self.fail(connection_error(&e));
-              }
-            },
-            Poll::Pending => {},
-          }
-        }
-      }
-      if !self.read_response(&mut cx) {
-        break;
-      }
-    }
-    let open = self
-      .core
-      .as_ref()
-      .is_some_and(|c| c.borrow().conn.is_some());
-    if !open && self.started && !self.done {
-      self.fail(CodecError::PrematureClose);
-    }
-  }
-
-  fn read_response(&mut self, cx: &mut Context<'_>) -> bool {
-    if self.done {
-      return false;
-    }
-    let mut progress = false;
-    if let Some(f) = self.response.as_mut() {
-      while let Poll::Ready(Some(Ok(r))) = f.poll_informational(cx) {
-        progress = true;
-        self
-          .events
-          .push_back(ClientEvent::Informational(response_headers(&r)));
-      }
-      match Pin::new(f).poll(cx) {
-        Poll::Ready(Ok(r)) => {
-          progress = true;
-          self.response = None;
-          let headers = response_headers(&r);
-          let recv = r.into_body();
-          let end_stream = recv.is_end_stream();
-          self.events.push_back(ClientEvent::Headers {
-            headers,
-            end_stream,
-          });
-          if end_stream {
-            self.done = true;
-            return true;
-          }
-          self.recv = Some(recv);
-        },
-        Poll::Ready(Err(e)) => {
-          self.fail(stream_error(&e));
-          return true;
-        },
-        Poll::Pending => return progress,
-      }
-    }
-    while let Some(recv) = self.recv.as_mut() {
-      match recv.poll_data(cx) {
-        Poll::Ready(Some(Ok(data))) => {
-          progress = true;
-          let _ = recv.flow_control().release_capacity(data.len());
-          let end_stream = recv.is_end_stream();
-          self.events.push_back(ClientEvent::Data {
-            data: data.into(),
-            end_stream,
-          });
-          if end_stream {
-            self.recv = None;
-            self.done = true;
-          }
-        },
-        Poll::Ready(Some(Err(e))) => {
-          self.fail(stream_error(&e));
-          return true;
-        },
-        Poll::Ready(None) => match recv.poll_trailers(cx) {
-          Poll::Ready(Ok(trailers)) => {
-            progress = true;
-            self.events.push_back(match trailers {
-              Some(t) => ClientEvent::Trailers(headers_of(&t)),
-              None => ClientEvent::Data {
-                data: Body::default(),
-                end_stream: true,
-              },
-            });
-            self.recv = None;
-            self.done = true;
-          },
-          Poll::Ready(Err(e)) => {
-            self.fail(stream_error(&e));
-            return true;
-          },
-          Poll::Pending => break,
-        },
-        Poll::Pending => break,
-      }
-    }
-    progress
-  }
-
-  fn fail(&mut self, error: CodecError) {
-    self.done = true;
-    self.failed = true;
-    self.response = None;
-    self.recv = None;
-    self.body = None;
-    self.events.push_back(ClientEvent::Error(error));
-  }
-}
-
-/// What a failed stream tells the router.
-fn stream_error(e: &h2::Error) -> CodecError {
-  match e.reason() {
-    Some(Reason::REFUSED_STREAM) if e.is_remote() => CodecError::RemoteRefusedStreamReset,
-    Some(_) if e.is_reset() && e.is_remote() => CodecError::RemoteReset,
-    _ => connection_error(e),
-  }
-}
-
-/// What a failed connection tells the router.
-fn connection_error(e: &h2::Error) -> CodecError {
-  if e.is_library() || (e.is_go_away() && e.reason() != Some(Reason::NO_ERROR)) {
-    CodecError::BadRequest("http2.protocol_error")
-  } else {
-    CodecError::PrematureClose
-  }
-}
-
-fn response_headers<T>(r: &http::Response<T>) -> HeaderMap {
-  let mut headers = HeaderMap::new();
-  headers.add(b":status", r.status().as_str().as_bytes());
-  for (name, value) in r.headers() {
-    headers.add(name.as_str().as_bytes(), value.as_bytes());
-  }
-  headers
-}
-
-/// The request for `h2`, with the pseudo-headers in the URI.
-fn request(h: &HeaderMap) -> Option<http::Request<()>> {
-  let method = http::Method::from_bytes(h.get(b":method")?).ok()?;
-  let authority = h.get(b":authority").or_else(|| h.get(b"host"));
-  let path = h.get(b":path").unwrap_or(b"/");
-  let mut uri = http::Uri::builder();
-  if let Some(a) = authority {
-    uri = uri
-      .scheme(h.get(b":scheme").unwrap_or(b"http"))
-      .authority(a);
-  }
-  let mut request = http::Request::new(());
-  *request.method_mut() = method;
-  *request.uri_mut() = uri.path_and_query(path).build().ok()?;
-  *request.headers_mut() = header_map_with(h, true);
-  Some(request)
-}
-
-fn headers_of(h: &http::HeaderMap) -> HeaderMap {
-  let mut out = HeaderMap::new();
-  for (name, value) in h {
-    out.add(name.as_str().as_bytes(), value.as_bytes());
-  }
-  out
-}
-
-/// Empty trailers end the body instead, as Envoy's codec does.
-fn send_request_trailers(body: &mut SendStream<Bytes>, trailers: &HeaderMap) {
-  let _ = if trailers.is_empty() {
-    body.send_data(Bytes::new(), true)
-  } else {
-    body.send_trailers(header_map(trailers))
-  };
-}
-
-fn header_map(h: &HeaderMap) -> http::HeaderMap {
-  header_map_with(h, false)
-}
-
-/// The `h2` headers of `h`, without its pseudo headers or the connection ones, and without `host`
-/// if `without_host`, which `:authority` replaces.
-fn header_map_with(h: &HeaderMap, without_host: bool) -> http::HeaderMap {
-  let skipped = |k: &[u8], v: &[u8]| {
-    (without_host && k.eq_ignore_ascii_case(b"host"))
-      || k.starts_with(b":")
-      || CONNECTION_HEADERS.contains(&k)
-      || (k == b"te" && v != b"trailers")
-  };
-  // The values share one allocation, which each value's `Bytes` slices.
-  let total: usize = h
-    .iter()
-    .filter(|(k, v)| !skipped(k, v))
-    .map(|(_, v)| v.len())
-    .sum();
-  let mut values = Vec::with_capacity(total);
-  let mut spans = SmallVec::<[(usize, usize); 16]>::new();
-  for (k, v) in h.iter() {
-    if skipped(k, v) {
-      continue;
-    }
-    spans.push((values.len(), v.len()));
-    values.extend_from_slice(v);
-  }
-  let values = Bytes::from(values);
-  let mut out = http::HeaderMap::with_capacity(spans.len());
-  let mut spans = spans.into_iter();
-  for (k, v) in h.iter() {
-    if skipped(k, v) {
-      continue;
-    }
-    let Some((at, len)) = spans.next() else {
-      break;
-    };
-    if let (Ok(k), Ok(v)) = (
-      http::HeaderName::from_bytes(k),
-      http::HeaderValue::from_maybe_shared(values.slice(at .. at + len)),
-    ) {
-      out.append(k, v);
-    }
-  }
-  out
-}
-
-#[cfg(test)]
-impl Http2Session {
-  /// The session of a connection that carried no stream yet.
-  pub(crate) fn idle() -> Self {
-    let mut client = Http2Client::new(&Http2Settings::default());
-    client.start(&mut Vec::new());
-    Http2Session {
-      io: client.io.clone(),
-      core: client.core.take().unwrap(),
-    }
-  }
-}
 
 /// An `h2` client that talks through bytes, for tests.
 #[cfg(test)]
