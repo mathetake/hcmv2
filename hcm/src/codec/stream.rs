@@ -248,6 +248,7 @@ mod tests {
         stream: 1,
         data: crate::body::Body::default(),
         end_stream: true,
+        more: false,
       },
       ServerEvent::Trailers {
         stream: 1,

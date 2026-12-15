@@ -75,6 +75,9 @@ pub struct Http2Connection {
   /// How many streams wait for their upstream connection, and how many are going.
   awaiting: usize,
   active: usize,
+  /// The streams whose request body pieces wait to go upstream as one chunk when the read is
+  /// over.
+  reading: SmallVec<[u64; 4]>,
   /// The sessions of the streams' HTTP/2 upstream connections that go back to the pool.
   parked: Vec<(UpstreamId, Http2Session)>,
   /// The shared upstream connections by their id, and the one each stream's id is on.
@@ -126,6 +129,7 @@ impl Http2Connection {
       by_id: IdMap::default(),
       awaiting: 0,
       active: 0,
+      reading: SmallVec::new(),
       parked: Vec::new(),
       numbers,
       hubs: IdMap::default(),
@@ -545,12 +549,14 @@ impl Http2Connection {
           stream,
           data,
           end_stream,
+          more,
         } => self.stream_event(
           stream,
           ServerEvent::Data {
             stream,
             data,
             end_stream,
+            more,
           },
         ),
         Http2Event::Trailers { stream, trailers } => {
@@ -574,6 +580,12 @@ impl Http2Connection {
           }
           self.close(false);
         },
+      }
+    }
+    for index in std::mem::take(&mut self.reading) {
+      if let Some(s) = self.streams.get_mut(&index) {
+        let actions = s.connection.end_read();
+        self.settle(index, actions);
       }
     }
     if !self.closed && self.codec.is_closed() {
@@ -640,6 +652,9 @@ impl Http2Connection {
     };
     if let Some(s) = self.streams.get_mut(&index) {
       let actions = s.connection.on_stream_event(event);
+      if s.connection.holds_chunk() && !self.reading.contains(&index) {
+        self.reading.push(index);
+      }
       self.settle(index, actions);
     }
   }
@@ -1151,7 +1166,7 @@ impl Http2Connection {
       return;
     }
     self.abort_reason = Some(reason);
-    let _ = self.codec.take_output();
+    let _ = self.codec.take_pieces();
     self.charge_codec();
     self.actions.push(Action::Abort { reason });
     for (_, token) in std::mem::take(&mut self.timers) {
@@ -1179,7 +1194,7 @@ impl Http2Connection {
   /// Writes what the codec has for the client, then tells the streams whose response ended what
   /// became of their end.
   fn flush(&mut self) {
-    let out = self.codec.take_output();
+    let pieces = self.codec.take_pieces();
     self.charge_codec();
     let (start, stop) = self.codec.take_flush_timers();
     for (stream, ms) in start {
@@ -1188,18 +1203,25 @@ impl Http2Connection {
     for stream in stop {
       self.disarm(Timer::Flush(stream));
     }
-    if !out.is_empty() {
+    let written: usize = pieces.iter().map(|p| p.len()).sum();
+    if written > 0 {
       self
         .shared
         .settings
         .stats
-        .add(Stat::DownstreamCxTxBytesTotal, out.len() as u64);
-      match self.actions.last_mut() {
-        Some(Action::Downstream(Body::Owned(b))) if merges(b, b.capacity(), &out) => {
-          b.extend_from_slice(&out)
-        },
-        _ => self.actions.push(Action::Downstream(out.into())),
+        .add(Stat::DownstreamCxTxBytesTotal, written as u64);
+    }
+    // The frames go into the write before them when they are small, the bodies as they are.
+    for piece in pieces {
+      if let (Some(Action::Downstream(Body::Owned(b))), Body::Owned(p)) =
+        (self.actions.last_mut(), &piece)
+      {
+        if merges(b, b.capacity(), p) {
+          b.extend_from_slice(p);
+          continue;
+        }
       }
+      self.actions.push(Action::Downstream(piece));
     }
     let ends = self.codec.take_stream_ends();
     if ends.is_empty() {

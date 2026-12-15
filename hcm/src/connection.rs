@@ -562,6 +562,16 @@ pub struct Connection {
   next_upstream_id: UpstreamId,
   /// The last write to the upstream is a body piece, which bytes go into only where it has room.
   upstream_tail_body: bool,
+  /// Request body pieces for the ready upstream that go out as one chunk, and their length: what
+  /// the codec reads of the body at once is one chunk, rather than a chunk a piece, which would
+  /// take many more writes.
+  chunk: smallvec::SmallVec<[Body; 4]>,
+  chunk_len: usize,
+  /// The codec passes on data, which joins the chunk until the read is over, unlike data a
+  /// filter adds, a chunk of its own as in Envoy.
+  joining: bool,
+  /// The frame the codec passed on data of last has more of it to read.
+  frame_open: bool,
   /// The same for the last write to the downstream.
   downstream_tail_body: bool,
   stream: Option<ActiveStream>,
@@ -747,6 +757,10 @@ impl Connection {
       upstream: Upstream::None,
       next_upstream_id: 0,
       upstream_tail_body: false,
+      chunk: smallvec::SmallVec::new(),
+      chunk_len: 0,
+      joining: false,
+      frame_open: false,
       downstream_tail_body: false,
       stream: None,
       actions: Vec::new(),
@@ -891,10 +905,13 @@ impl Connection {
       return self.take_actions();
     }
     if let (DownstreamCodec::Stream(s), false) = (&mut self.codec, self.closed) {
+      self.joining = matches!(event, ServerEvent::Data { .. });
       s.push(event);
       self.dispatching = true;
       self.pump();
       self.dispatching = false;
+      // What the read passed on waits for the end of it.
+      self.joining &= !self.chunk.is_empty();
     }
     self.take_actions()
   }
@@ -1110,7 +1127,9 @@ impl Connection {
       }
       self.codec.dispatch(data, end_stream);
       self.dispatching = true;
+      self.joining = true;
       self.pump();
+      self.joining = false;
       self.dispatching = false;
       self.codec.settle();
     }
@@ -2090,6 +2109,9 @@ impl Connection {
   }
 
   fn take_actions(&mut self) -> Vec<Action> {
+    if !self.joining {
+      self.send_chunk();
+    }
     self.start_callouts();
     self.end_flows();
     std::mem::take(&mut self.actions)
@@ -2140,7 +2162,52 @@ impl Connection {
     self.send_upstream_piece(body, true);
   }
 
+  /// Whether request body pieces wait to go as a chunk when the read is over.
+  pub fn holds_chunk(&self) -> bool {
+    !self.chunk.is_empty()
+  }
+
+  /// The read is over: the request body pieces that wait go as a chunk, unless the frame they are
+  /// of has more of its data to read, which joins them then.
+  pub fn end_read(&mut self) -> Vec<Action> {
+    self.joining = false;
+    if self.frame_open {
+      return Vec::new();
+    }
+    self.take_actions()
+  }
+
+  fn send_chunk(&mut self) {
+    if self.chunk.is_empty() {
+      return;
+    }
+    let pieces = std::mem::take(&mut self.chunk);
+    let len = std::mem::take(&mut self.chunk_len);
+    let live = matches!(self.upstream, Upstream::Ready { .. })
+      && self
+        .stream
+        .as_ref()
+        .is_some_and(|s| !s.upstream_response_done && s.held.is_none() && !s.retry_pending);
+    // What waited for an upstream that is gone is dropped: a retry replays the body it kept.
+    if !live {
+      return;
+    }
+    let (mut head, mut tail) = (Vec::new(), Vec::new());
+    self
+      .client
+      .frame_request_chunk(len, false, &mut head, &mut tail);
+    self.send_upstream(head);
+    for piece in pieces {
+      self.send_upstream_body(piece);
+    }
+    self.send_upstream(tail);
+  }
+
   fn send_upstream_piece(&mut self, bytes: Body, is_body: bool) {
+    // What waits to go as a chunk goes before anything else.
+    if !bytes.is_empty() {
+      self.send_chunk();
+    }
     let tunnel_connect = matches!(self.upstream, Upstream::None)
       && self
         .stream
@@ -2492,6 +2559,9 @@ impl Connection {
       let Some(event) = self.codec.poll() else {
         break;
       };
+      if let ServerEvent::Data { more, .. } = &event {
+        self.frame_open = *more;
+      }
       match event {
         ServerEvent::Headers {
           stream,
@@ -3165,7 +3235,7 @@ impl Connection {
       });
       let mut shadows = None;
       let mut shadow_write = None;
-      let mut pieces: Option<(Option<Body>, Vec<u8>)> = None;
+      let mut pieces: Option<(smallvec::SmallVec<[Body; 4]>, Vec<u8>)> = None;
       let upstream = match output {
         ChainOutput::RequestHeaders { end_stream } => {
           let state = stream.chain.state_mut();
@@ -3341,13 +3411,30 @@ impl Connection {
               self
                 .client
                 .encode_request_data_owned(data.into_vec(), end_stream, &mut buf);
+            } else if self.client.request_chunked()
+              && matches!(self.upstream, Upstream::Ready { .. })
+            {
+              if !data.is_empty() {
+                self.chunk_len += data.len();
+                self.chunk.push(data);
+              }
+              if end_stream || !self.joining {
+                let mut tail = Vec::new();
+                self.client.frame_request_chunk(
+                  std::mem::take(&mut self.chunk_len),
+                  end_stream,
+                  &mut buf,
+                  &mut tail,
+                );
+                pieces = Some((std::mem::take(&mut self.chunk), tail));
+              }
             } else {
               // The framing goes around the piece, which is not copied for it.
               let mut tail = Vec::new();
               let piece = self
                 .client
                 .encode_request_body(data, end_stream, &mut buf, &mut tail);
-              pieces = Some((piece, tail));
+              pieces = Some((piece.into_iter().collect(), tail));
             }
             if stream.held.is_some() {
               stream.held_body += len;
@@ -3450,7 +3537,7 @@ impl Connection {
           let piece = self
             .codec
             .encode_body(id, data, end_stream, &mut buf, &mut tail);
-          pieces = Some((piece, tail));
+          pieces = Some((piece.into_iter().collect(), tail));
           let info = &mut stream.chain.state_mut().info;
           info.bytes_sent += len;
           if end_stream && !multiplexed {
@@ -3494,8 +3581,8 @@ impl Connection {
             Some(held) => held.extend_from_slice(&buf),
             None => {
               self.send_upstream(buf);
-              if let Some((piece, tail)) = pieces.take() {
-                if let Some(piece) = piece {
+              if let Some((body, tail)) = pieces.take() {
+                for piece in body {
                   self.send_upstream_body(piece);
                 }
                 self.send_upstream(tail);
@@ -3529,8 +3616,8 @@ impl Connection {
         }
       } else {
         self.send_downstream(buf);
-        if let Some((piece, tail)) = pieces {
-          if let Some(piece) = piece {
+        if let Some((body, tail)) = pieces {
+          for piece in body {
             self.push_downstream(piece);
           }
           self.send_downstream(tail);
@@ -16536,6 +16623,23 @@ mod tests {
       deliver(actions, client)
     }
 
+    /// `exchange`, with what the client sent lent as Envoy lends what it reads.
+    fn exchange_lent(c: &mut ConnectionManager, client: &mut TestClient) -> Vec<Action> {
+      // The pieces kept of the read outlive the exchange.
+      let out: &'static [u8] = client.output().leak();
+      let source = crate::body::ReadSource::Downstream;
+      let mut connection = crate::downstream::tests::FakeConnection {
+        read: Some((source, vec![(out.as_ptr() as usize, out.len())])),
+        ..Default::default()
+      };
+      let actions = crate::downstream::scoped(&mut connection, || {
+        crate::body::lend(source, &[(out.as_ptr(), out.len())], || {
+          c.on_downstream_data(out, false)
+        })
+      });
+      deliver(actions, client)
+    }
+
     /// What `c` does as Envoy tells it that the upstream connections `actions` asked for are
     /// pending, as it does before the codec decodes more.
     fn pending(c: &mut ConnectionManager, actions: Vec<Action>) -> Vec<Action> {
@@ -17250,12 +17354,14 @@ mod tests {
         send.reserve_capacity(65535);
       }
       assert_eq!(send1.capacity(), 65535 - 40000);
-      assert_eq!(send2.capacity(), 65535);
+      // A window opens once half of it was taken, as Envoy's codec opens it.
+      assert_eq!(send2.capacity(), 65535 - (40000 - 2 * 16384));
       let a = deliver(c.on_upstream_watermark(S1, false), &mut client);
       let sent: String = text(&a)
         .iter()
         .filter_map(|t| t.strip_prefix(&format!("UP{S1}:")))
         .collect();
+      // What waited goes on as one chunk.
       assert_eq!(sent, format!("9c40\r\n{}\r\n", "a".repeat(40000)));
       send1.reserve_capacity(65535);
       assert_eq!(send1.capacity(), 65535);
@@ -17306,9 +17412,10 @@ mod tests {
         for send in [&mut send1, &mut send2] {
           send.reserve_capacity(65535);
         }
-        // The three 16384-byte frames that went over the limit were taken before the pause.
-        assert_eq!(send1.capacity(), 65535 - (50000 - 3 * 16384));
-        assert_eq!(send2.capacity(), 65535);
+        // The three 16384-byte frames that went over the limit were taken before the pause, of
+        // which the window gets the first two back, as it opens once half of it was taken.
+        assert_eq!(send1.capacity(), 65535 - (50000 - 2 * 16384));
+        assert_eq!(send2.capacity(), 65535 - (35000 - 2 * 16384));
         // The end waits for the stream to read on, which the filter waits for the end to let.
         send1.send_data(Bytes::from_static(b"!"), true).unwrap();
         let a = exchange(&mut c, &mut client);
@@ -17403,7 +17510,7 @@ mod tests {
       exchange(&mut c, &mut client);
       c.on_upstream_ready(S1);
       body.send_data(Bytes::from_static(b"abc"), false).unwrap();
-      let a = exchange(&mut c, &mut client);
+      let a = exchange_lent(&mut c, &mut client);
       assert_eq!(text(&a), [format!("UP{S1}:3\r\nabc\r\n")]);
       assert!(
         a.iter()
@@ -17415,6 +17522,153 @@ mod tests {
       body.send_trailers(trailers).unwrap();
       let a = exchange(&mut c, &mut client);
       assert_eq!(text(&a), [format!("UP{S1}:0\r\n\r\n")]);
+    }
+
+    #[test]
+    fn the_request_body_of_a_frame_read_in_pieces_goes_upstream_as_one_chunk() {
+      let mut c = manager();
+      c.start();
+      let mut client = TestClient::new();
+      let request = http::Request::builder()
+        .method("POST")
+        .uri("http://h/")
+        .body(())
+        .unwrap();
+      let (_, mut body) = client.request(request, false);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      body.send_data(Bytes::from_static(b"abcde"), false).unwrap();
+      let out = client.output();
+      // The frame's head and part of its data come in one read, and the rest in the next.
+      let a = deliver(c.on_downstream_data(&out[.. 11], false), &mut client);
+      assert!(
+        !text(&a).iter().any(|t| t.starts_with(&format!("UP{S1}:"))),
+        "{:?}",
+        text(&a)
+      );
+      let a = deliver(c.on_downstream_data(&out[11 ..], false), &mut client);
+      assert_eq!(text(&a).concat(), format!("UP{S1}:5\r\nabcde\r\n"));
+      // The frames of a read are one chunk too.
+      body.send_data(Bytes::from_static(b"ab"), false).unwrap();
+      body.send_data(Bytes::from_static(b"cd"), false).unwrap();
+      let a = exchange_lent(&mut c, &mut client);
+      assert_eq!(text(&a).concat(), format!("UP{S1}:4\r\nabcd\r\n"));
+      // The trailers (dropped, as in v1) end the body after the next frame.
+      body.send_data(Bytes::from_static(b"f"), false).unwrap();
+      let mut trailers = http::HeaderMap::new();
+      trailers.insert("x-t", "1".parse().unwrap());
+      body.send_trailers(trailers).unwrap();
+      let a = exchange(&mut c, &mut client);
+      let sent: String = text(&a)
+        .iter()
+        .filter_map(|t| t.strip_prefix(&format!("UP{S1}:")))
+        .collect();
+      assert_eq!(sent, "1\r\nf\r\n0\r\n\r\n");
+    }
+
+    #[test]
+    fn a_request_body_waiting_to_go_as_a_chunk_is_dropped_with_its_upstream() {
+      let mut c = manager();
+      c.start();
+      let mut client = TestClient::new();
+      let request = http::Request::builder()
+        .method("POST")
+        .uri("http://h/")
+        .body(())
+        .unwrap();
+      let (_, mut body) = client.request(request, false);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      body.send_data(Bytes::from_static(b"abcde"), false).unwrap();
+      let out = client.output();
+      deliver(c.on_downstream_data(&out[.. 11], false), &mut client);
+      let a = deliver(c.on_upstream_close(S1), &mut client);
+      let a = [
+        a,
+        deliver(c.on_downstream_data(&out[11 ..], false), &mut client),
+      ]
+      .concat();
+      assert!(
+        !text(&a).iter().any(|t| t.starts_with("UP")),
+        "{:?}",
+        text(&a)
+      );
+    }
+
+    #[test]
+    fn a_request_body_waiting_to_go_as_a_chunk_does_not_go_to_the_retry() {
+      let routes = super::retry_routes("reset", |_| {});
+      let mut c = manager_with(vec![Behavior::Pass], routes, http2_settings()).0;
+      c.start();
+      let mut client = TestClient::new();
+      let request = http::Request::builder()
+        .method("POST")
+        .uri("http://h/")
+        .body(())
+        .unwrap();
+      let (_, mut body) = client.request(request, false);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      body.send_data(Bytes::from_static(b"abcde"), false).unwrap();
+      let out = client.output();
+      deliver(c.on_downstream_data(&out[.. 11], false), &mut client);
+      let a = deliver(c.on_upstream_close(S1), &mut client);
+      let token = a
+        .iter()
+        .find_map(|a| match a {
+          Action::SetTimer { token, ms: 0 } => Some(*token),
+          _ => None,
+        })
+        .expect("a retry");
+      let a = deliver(c.on_timer(token), &mut client);
+      let retry = a
+        .iter()
+        .find_map(|a| match a {
+          Action::UpstreamConnect { id, .. } => Some(*id),
+          _ => None,
+        })
+        .expect("a connection for the retry");
+      let mut a = deliver(c.on_upstream_ready(retry), &mut client);
+      a.extend(deliver(
+        c.on_downstream_data(&out[11 ..], false),
+        &mut client,
+      ));
+      let sent: String = text(&a)
+        .iter()
+        .filter_map(|t| t.strip_prefix(&format!("UP{retry}:")))
+        .collect();
+      let mut chunks = &sent[sent.find("\r\n\r\n").expect("the head") + 4 ..];
+      let mut body = String::new();
+      while let Some((size, rest)) = chunks.split_once("\r\n") {
+        let n = usize::from_str_radix(size, 16).unwrap();
+        body.push_str(&rest[.. n]);
+        chunks = &rest[n + 2 ..];
+      }
+      // What waited for the attempt that failed goes once, with what the retry replays.
+      assert_eq!(body, "abcde", "{sent:?}");
+    }
+
+    #[test]
+    fn a_request_body_waiting_to_go_as_a_chunk_is_dropped_with_its_stream() {
+      let mut c = manager();
+      c.start();
+      let mut client = TestClient::new();
+      let request = http::Request::builder()
+        .method("POST")
+        .uri("http://h/")
+        .body(())
+        .unwrap();
+      let (_, mut body) = client.request(request, false);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      body.send_data(Bytes::from_static(b"ab"), false).unwrap();
+      body.send_reset(h2::Reason::CANCEL);
+      let a = exchange(&mut c, &mut client);
+      assert!(
+        !text(&a).iter().any(|t| t.starts_with(&format!("UP{S1}:"))),
+        "{:?}",
+        text(&a)
+      );
     }
 
     #[test]
@@ -17432,7 +17686,7 @@ mod tests {
       c.on_upstream_ready(S1);
       let long = vec![b'x'; 20000];
       body.send_data(Bytes::from(long.clone()), true).unwrap();
-      let a = exchange(&mut c, &mut client);
+      let a = exchange_lent(&mut c, &mut client);
       let mut sent = Vec::new();
       let mut shared = Vec::new();
       for action in &a {
@@ -17443,13 +17697,11 @@ mod tests {
           }
         }
       }
-      // The peer's frames are 16384 bytes at most, so the data is two chunks, each of them a
-      // write of what the codec read, not copied.
+      // The peer's frames are 16384 bytes at most, so the data is two pieces, each of them a
+      // write of what the codec read, not copied, which go as one chunk as they were one read.
       assert_eq!(shared, [16384, 20000 - 16384]);
-      let mut expected = b"4000\r\n".to_vec();
-      expected.extend_from_slice(&long[.. 16384]);
-      expected.extend_from_slice(b"\r\ne20\r\n");
-      expected.extend_from_slice(&long[16384 ..]);
+      let mut expected = b"4e20\r\n".to_vec();
+      expected.extend_from_slice(&long);
       expected.extend_from_slice(b"\r\n0\r\n\r\n");
       assert_eq!(sent, expected);
     }
@@ -19268,11 +19520,13 @@ content-length: 10
             stream: 1,
             data: b"hi".to_vec().into(),
             end_stream: false,
+            more: false,
           },
           Http2Event::Data {
             stream: 1,
             data: Body::default(),
             end_stream: true,
+            more: false,
           },
         ]
       );

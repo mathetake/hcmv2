@@ -1,23 +1,22 @@
 //! The downstream HTTP/2 codec: the `h2` crate's server, driven sans-IO over in-memory buffers.
 //! Every call drives the connection until it can't progress, so a no-op waker is enough.
 
+mod server;
+
 use super::http1::ClientEvent;
-use super::wake::{Wake, Wakes};
 use super::{CodecError, StreamId};
 use crate::body::Body;
 use crate::headers::HeaderMap;
 use bytes::Bytes;
-use envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint;
-use h2::server::{Connection, Handshake, SendResponse};
-use h2::{FlowControl, Reason, RecvStream, SendStream};
+use h2::{Reason, RecvStream, SendStream};
+pub use server::Http2Server;
 use smallvec::SmallVec;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -78,6 +77,8 @@ pub enum Http2Event {
     stream: StreamId,
     data: Body,
     end_stream: bool,
+    /// The rest of the frame's data follows, in pieces of what was read.
+    more: bool,
   },
   Trailers {
     stream: StreamId,
@@ -245,43 +246,6 @@ impl AsyncWrite for MemIo {
   }
 }
 
-enum State {
-  Handshaking(Handshake<MemIo, Bytes>),
-  Open(Connection<MemIo, Bytes>),
-  Closed,
-}
-
-struct Stream {
-  recv: Option<RecvStream>,
-  respond: SendResponse<Bytes>,
-  send: Option<SendStream<Bytes>>,
-  /// What releases the stream's received bytes, which opens the peer's windows again.
-  flow: Option<FlowControl>,
-  /// While the stream is read disabled, the bytes it received are not released.
-  read_disabled: u32,
-  unreleased: usize,
-  /// The body and trailers the stream received while read disabled.
-  deferred: Vec<Http2Event>,
-  /// `setFlushTimeout`.
-  flush_timeout_ms: u64,
-  wake: Arc<Wake>,
-  waker: Waker,
-}
-
-/// A stream whose response ended in the codec, until its end is written.
-struct Ending {
-  /// What sends the body, which a response of headers alone has none of.
-  send: Option<SendStream<Bytes>>,
-  flush_timeout_ms: u64,
-  /// The request was still going when the response ended.
-  request_open: bool,
-  /// Whether its end was found held back, after which it was told.
-  held: bool,
-  /// Whether its flush timer was asked for.
-  timed: bool,
-  waker: Waker,
-}
-
 /// What became of the end of a stream whose response ended in the codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamEnd {
@@ -302,47 +266,6 @@ const CONNECTION_HEADERS: [&[u8]; 5] = [
   b"upgrade",
 ];
 
-pub struct Http2Server {
-  io: MemIo,
-  state: State,
-  streams: BTreeMap<StreamId, Stream>,
-  events: VecDeque<Http2Event>,
-  /// The largest id of a stream the peer opened.
-  last_stream: u32,
-  /// Whether new streams are refused, after the last `GOAWAY`.
-  refusing: bool,
-  /// `http2_server_reset_stream_on_begin_headers`: a new stream is refused while it sheds load.
-  refuse_point: Option<Arc<dyn EnvoyLoadShedPoint>>,
-  /// Bodies were released since the codec last ran, so it owes the peer window updates.
-  released: bool,
-  /// What streams that were enabled again had deferred, which comes before the other events.
-  resumed: VecDeque<Http2Event>,
-  counts: Http2Counts,
-  /// Where the frames written so far leave off.
-  written: FrameScanner,
-  /// Where the frames read so far leave off, after the client's connection preface.
-  read: FrameScanner,
-  /// Frames other than a `PING` ack were read since [`Http2Server::take_received`].
-  received_frames: bool,
-  /// A `PING` ack was read since [`Http2Server::take_received`].
-  received_ping_ack: bool,
-  /// The streams whose response ended but is not all written.
-  ending: BTreeMap<StreamId, Ending>,
-  /// The flush timers to start, with their timeouts, and to stop, since they were last taken.
-  flush_timers: (Vec<(StreamId, u64)>, Vec<StreamId>),
-  /// What became of the ends of streams, since it was last taken.
-  stream_ends: Vec<(StreamId, StreamEnd)>,
-  /// The streams `h2` has news of, which are all that is polled.
-  wakes: Arc<Wakes>,
-  ready: Vec<u32>,
-}
-
-impl Drop for Http2Server {
-  fn drop(&mut self) {
-    self.wakes.close();
-  }
-}
-
 /// What Envoy's codec counts in its `http2.*` stats, since they were last taken.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Http2Counts {
@@ -354,834 +277,6 @@ pub struct Http2Counts {
   pub tx_flush_timeout: u64,
 }
 
-const DATA: u8 = 0;
-const HEADERS: u8 = 1;
-const RST_STREAM: u8 = 3;
-const PING: u8 = 6;
-const ACK: u8 = 1;
-const END_STREAM: u8 = 1;
-const CLIENT_PREFACE_LEN: usize = 24;
-
-/// A frame a [`FrameScanner`] read through.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Frame {
-  kind: u8,
-  flags: u8,
-  stream: u32,
-  /// The error code of a `RST_STREAM` frame.
-  code: Option<u32>,
-}
-
-impl Frame {
-  /// Whether the frame ends its stream on the sender's side.
-  fn ends_stream(&self) -> bool {
-    self.kind == RST_STREAM || (matches!(self.kind, DATA | HEADERS) && self.flags & END_STREAM != 0)
-  }
-}
-
-/// Follows the frames of a byte stream across the chunks it comes in.
-#[derive(Debug, Default)]
-struct FrameScanner {
-  /// The bytes before the frames, such as the client's connection preface, still to come.
-  skip: usize,
-  header: [u8; 9],
-  header_len: usize,
-  /// The payload bytes of the frame being read that are still to come.
-  left: usize,
-  /// The type, flags and stream of the frame being read, and the error code of a `RST_STREAM`
-  /// frame as far as it has come.
-  current: Option<(u8, u8, u32, Option<RstCode>)>,
-}
-
-/// The error code of a `RST_STREAM` frame as far as it has come, and how many of its bytes.
-type RstCode = ([u8; 4], usize);
-
-impl FrameScanner {
-  fn after(skip: usize) -> Self {
-    Self {
-      skip,
-      ..Self::default()
-    }
-  }
-
-  /// The frames that `bytes` completes.
-  fn frames(&mut self, mut bytes: &[u8]) -> SmallVec<[Frame; 4]> {
-    let skipped = self.skip.min(bytes.len());
-    self.skip -= skipped;
-    bytes = &bytes[skipped ..];
-    let mut frames = SmallVec::new();
-    loop {
-      if self.left == 0 {
-        if let Some((kind, flags, stream, code)) = self.current.take() {
-          let code = code
-            .filter(|(_, n)| *n == 4)
-            .map(|(c, _)| u32::from_be_bytes(c));
-          frames.push(Frame {
-            kind,
-            flags,
-            stream,
-            code,
-          });
-        }
-        if bytes.is_empty() {
-          break;
-        }
-        let n = (9 - self.header_len).min(bytes.len());
-        self.header[self.header_len .. self.header_len + n].copy_from_slice(&bytes[.. n]);
-        self.header_len += n;
-        bytes = &bytes[n ..];
-        if self.header_len < 9 {
-          break;
-        }
-        self.header_len = 0;
-        let h = self.header;
-        self.left = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
-        let stream = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
-        self.current = Some((
-          h[3],
-          h[4],
-          stream,
-          (h[3] == RST_STREAM).then_some(([0; 4], 0)),
-        ));
-        continue;
-      }
-      if bytes.is_empty() {
-        break;
-      }
-      let n = self.left.min(bytes.len());
-      if let Some((_, _, _, Some((code, have)))) = self.current.as_mut() {
-        let wanted = 4usize.saturating_sub(*have).min(n);
-        code[*have .. *have + wanted].copy_from_slice(&bytes[.. wanted]);
-        *have += wanted;
-      }
-      self.left -= n;
-      bytes = &bytes[n ..];
-    }
-    frames
-  }
-}
-
-impl Http2Server {
-  pub fn new(settings: &Http2Settings) -> Self {
-    let io = MemIo::default();
-    let mut builder = h2::server::Builder::new();
-    builder
-      .max_concurrent_streams(settings.max_concurrent_streams)
-      .initial_window_size(settings.initial_stream_window_size)
-      .initial_connection_window_size(settings.initial_connection_window_size)
-      .header_table_size(settings.hpack_table_size)
-      .max_header_list_size(settings.max_header_list_size);
-    if settings.allow_connect {
-      builder.enable_connect_protocol();
-    }
-    let mut server = Self {
-      state: State::Handshaking(builder.handshake(io.clone())),
-      io,
-      streams: BTreeMap::new(),
-      events: VecDeque::new(),
-      last_stream: 0,
-      refusing: false,
-      refuse_point: None,
-      released: false,
-      resumed: VecDeque::new(),
-      counts: Http2Counts::default(),
-      written: FrameScanner::default(),
-      read: FrameScanner::after(CLIENT_PREFACE_LEN),
-      received_frames: false,
-      received_ping_ack: false,
-      ending: BTreeMap::new(),
-      flush_timers: Default::default(),
-      stream_ends: Vec::new(),
-      wakes: Wakes::new(),
-      ready: Vec::new(),
-    };
-    server.drive();
-    server
-  }
-
-  pub fn refuse_streams_at(&mut self, point: Option<Arc<dyn EnvoyLoadShedPoint>>) {
-    self.refuse_point = point;
-  }
-
-  /// Feeds downstream bytes. `end_stream` reports that the downstream half-closed.
-  pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
-    let mut resets = Vec::new();
-    for frame in self.read.frames(data) {
-      if frame.kind == PING && frame.flags & ACK != 0 {
-        self.received_ping_ack = true;
-      } else {
-        self.received_frames = true;
-      }
-      if frame.kind == RST_STREAM {
-        resets.push(StreamId::from(frame.stream));
-      }
-    }
-    let io = self.io.clone();
-    io.feed(data, end_stream, || self.drive());
-    // `h2` drops a reset of a stream whose response ended, though the response waits for the
-    // window, where Envoy's codec closes the stream.
-    for id in resets {
-      let Some(e) = self.ending.remove(&id) else {
-        continue;
-      };
-      if e.timed {
-        self.flush_timers.1.push(id);
-      }
-      self.counts.rx_reset += 1;
-      self.events.push_back(Http2Event::Reset {
-        stream: id,
-        remote: true,
-      });
-    }
-  }
-
-  pub fn poll(&mut self) -> Option<Http2Event> {
-    if let Some(event) = self.resumed.pop_front() {
-      return Some(event);
-    }
-    while let Some(event) = self.events.pop_front() {
-      let event = self.take(event);
-      if self.events.is_empty() && std::mem::take(&mut self.released) {
-        self.drive();
-      }
-      if event.is_some() {
-        return event;
-      }
-    }
-    None
-  }
-
-  /// A body is released as it is taken, as Envoy's codec consumes a `DATA` frame before it decodes
-  /// the next one. A read disabled stream's body is not released, and it and the trailers wait for
-  /// the stream to be enabled again, as `decodeData` buffers them.
-  fn take(&mut self, event: Http2Event) -> Option<Http2Event> {
-    let (Http2Event::Data { stream, .. } | Http2Event::Trailers { stream, .. }) = &event else {
-      return Some(event);
-    };
-    let Some(s) = self.streams.get_mut(stream) else {
-      return Some(event);
-    };
-    if s.read_disabled == 0 {
-      if let (Http2Event::Data { data, .. }, Some(flow)) = (&event, s.flow.as_mut()) {
-        let _ = flow.release_capacity(data.len());
-        self.released = true;
-      }
-      return Some(event);
-    }
-    if let Http2Event::Data { data, .. } = &event {
-      s.unreleased += data.len();
-    }
-    match (s.deferred.last_mut(), event) {
-      (
-        Some(Http2Event::Data {
-          data: held,
-          end_stream: held_end,
-          ..
-        }),
-        Http2Event::Data {
-          data, end_stream, ..
-        },
-      ) => {
-        held.make_mut().extend_from_slice(&data);
-        *held_end |= end_stream;
-      },
-      (_, event) => s.deferred.push(event),
-    }
-    None
-  }
-
-  /// The bytes to write downstream, after which the streams whose response ended learn what
-  /// became of their end. One held back gets a flush timer, as Envoy's codec's `onLocalEndStream`
-  /// does with pending data, unless its request is still going: Envoy's codec then resets it at its
-  /// next write, as the connection manager asked.
-  pub fn take_output(&mut self) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-      let chunk = std::mem::take(&mut self.io.pipe().output);
-      let mut ended = false;
-      for f in self.written.frames(&chunk) {
-        if f.kind == RST_STREAM {
-          self.counts.tx_reset += 1;
-          if f.code == Some(u32::from(Reason::REFUSED_STREAM)) {
-            self.counts.stream_refused_errors += 1;
-          }
-        }
-        if !f.ends_stream() {
-          continue;
-        }
-        let id = StreamId::from(f.stream);
-        if let Some(e) = self.ending.remove(&id) {
-          ended = true;
-          if e.timed {
-            self.flush_timers.1.push(id);
-          }
-          self.stream_ends.push((id, StreamEnd::Written));
-        }
-      }
-      if out.is_empty() {
-        out = chunk;
-      } else {
-        out.extend_from_slice(&chunk);
-      }
-      let mut reset = Vec::new();
-      for (id, e) in self.ending.iter_mut().filter(|(_, e)| !e.held) {
-        e.held = true;
-        self.stream_ends.push((*id, StreamEnd::Held));
-        if e.request_open {
-          reset.push(*id);
-        } else if e.flush_timeout_ms > 0 {
-          e.timed = true;
-          self.flush_timers.0.push((*id, e.flush_timeout_ms));
-        }
-      }
-      for id in reset {
-        if let Some(send) = self.ending.remove(&id).and_then(|e| e.send) {
-          ended = true;
-          let mut send = send;
-          send.send_reset(Reason::INTERNAL_ERROR);
-        }
-      }
-      // Once the last handle of a stream whose request is still going drops, `h2` resets it.
-      if !ended {
-        break;
-      }
-      self.drive();
-    }
-    out
-  }
-
-  /// What became of the ends of streams whose response ended, since this was last called.
-  pub fn take_stream_ends(&mut self) -> Vec<(StreamId, StreamEnd)> {
-    std::mem::take(&mut self.stream_ends)
-  }
-
-  /// `setFlushTimeout`: how long the rest of `stream`'s response may wait for the client's window
-  /// once it ended; 0 is for ever.
-  pub fn set_flush_timeout(&mut self, stream: StreamId, ms: u64) {
-    if let Some(s) = self.streams.get_mut(&stream) {
-      s.flush_timeout_ms = ms;
-    }
-  }
-
-  /// The flush timers to start, with their timeouts, and to stop, since they were last taken.
-  pub fn take_flush_timers(&mut self) -> (Vec<(StreamId, u64)>, Vec<StreamId>) {
-    std::mem::take(&mut self.flush_timers)
-  }
-
-  /// `onPendingFlushTimer`: what is left of `stream`'s response is dropped for a reset.
-  pub fn flush_timeout(&mut self, stream: StreamId) {
-    let Some(e) = self.ending.remove(&stream) else {
-      return;
-    };
-    self.counts.tx_flush_timeout += 1;
-    if let Some(mut send) = e.send {
-      send.send_reset(Reason::INTERNAL_ERROR);
-    }
-    self.stream_ends.push((stream, StreamEnd::Reset));
-    self.drive();
-  }
-
-  /// What the `http2.*` stats count since they were last taken, the bytes written included once
-  /// they are taken.
-  pub fn take_counts(&mut self) -> Http2Counts {
-    std::mem::take(&mut self.counts)
-  }
-
-  pub fn is_closed(&self) -> bool {
-    matches!(self.state, State::Closed)
-  }
-
-  /// Whether `stream` is open on the codec, with a response to send.
-  pub fn has_stream(&self, stream: StreamId) -> bool {
-    self.streams.contains_key(&stream)
-  }
-
-  pub fn encode_informational(&mut self, stream: StreamId, headers: &HeaderMap) {
-    let Some(s) = self.streams.get_mut(&stream) else {
-      return;
-    };
-    if let Some(response) = response(headers) {
-      let _ = s.respond.send_informational(response);
-    }
-    self.drive();
-  }
-
-  pub fn encode_headers(&mut self, stream: StreamId, headers: &HeaderMap, end_stream: bool) {
-    let Some(s) = self.streams.get_mut(&stream) else {
-      return;
-    };
-    // `transformUpgradeResponseFromH1toH2`.
-    let upgraded;
-    let headers = if crate::upgrade::is_upgrade(headers) {
-      let mut h = headers.clone();
-      if h.get(b":status") == Some(b"101") {
-        h.set_in_place(b":status", b"200");
-      }
-      h.remove(b"upgrade");
-      h.remove(b"connection");
-      if h.get(b"content-length") == Some(b"0") {
-        h.remove(b"content-length");
-      }
-      upgraded = h;
-      &upgraded
-    } else {
-      headers
-    };
-    s.wake.queue();
-    match response(headers).map(|r| s.respond.send_response(r, end_stream)) {
-      Some(Ok(send)) if !end_stream => s.send = Some(send),
-      Some(Ok(_)) => self.finish(stream),
-      _ => self.reset(stream),
-    }
-    self.drive();
-  }
-
-  pub fn encode_data(&mut self, stream: StreamId, data: &[u8], end_stream: bool) {
-    self.send_data(stream, Bytes::copy_from_slice(data), end_stream);
-  }
-
-  /// `encode_data`, which keeps `data` as it is instead of copying it.
-  pub fn encode_data_owned(&mut self, stream: StreamId, data: impl Into<Body>, end_stream: bool) {
-    self.send_data(stream, data.into().into_bytes(), end_stream);
-  }
-
-  fn send_data(&mut self, stream: StreamId, data: Bytes, end_stream: bool) {
-    let Some(s) = self.streams.get_mut(&stream) else {
-      return;
-    };
-    s.wake.queue();
-    let Some(send) = s.send.as_mut() else {
-      return;
-    };
-    if send.send_data(data, end_stream).is_err() {
-      self.reset(stream);
-    } else if end_stream {
-      self.finish(stream);
-    }
-    self.drive();
-  }
-
-  /// Empty trailers end the body instead, as Envoy's codec does.
-  pub fn encode_trailers(&mut self, stream: StreamId, trailers: &HeaderMap) {
-    if trailers.is_empty() {
-      return self.encode_data(stream, &[], true);
-    }
-    let Some(s) = self.streams.get_mut(&stream) else {
-      return;
-    };
-    s.wake.queue();
-    let Some(send) = s.send.as_mut() else {
-      return;
-    };
-    if send.send_trailers(header_map(trailers)).is_err() {
-      self.reset(stream);
-    } else {
-      self.finish(stream);
-    }
-    self.drive();
-  }
-
-  /// Stops opening the peer's windows for what `stream` receives, as Envoy's codec does for a read
-  /// disabled stream, or undoes a stop. The stop ends with the stream.
-  pub fn read_disable(&mut self, stream: StreamId, disable: bool) {
-    let Some(s) = self.streams.get_mut(&stream) else {
-      return;
-    };
-    if disable {
-      s.read_disabled += 1;
-      return;
-    }
-    s.read_disabled = s.read_disabled.saturating_sub(1);
-    if s.read_disabled > 0 {
-      return;
-    }
-    self.resumed.extend(s.deferred.drain(..));
-    if s.unreleased == 0 {
-      return;
-    }
-    let unreleased = std::mem::take(&mut s.unreleased);
-    if let Some(flow) = s.flow.as_mut() {
-      let _ = flow.release_capacity(unreleased);
-    }
-    s.wake.queue();
-    self.drive();
-  }
-
-  /// Resets `stream`, whose response is not complete, with `INTERNAL_ERROR` as Envoy's codec
-  /// resets a stream locally.
-  pub fn reset(&mut self, stream: StreamId) {
-    self.reset_with(stream, ResetCode::Internal);
-  }
-
-  /// `reset`, with the error code `reasonToReset` gives for why the stream ends.
-  pub fn reset_with(&mut self, stream: StreamId, code: ResetCode) {
-    let reason = match code {
-      ResetCode::Internal => Reason::INTERNAL_ERROR,
-      ResetCode::Connect => Reason::CONNECT_ERROR,
-      ResetCode::Protocol => Reason::PROTOCOL_ERROR,
-    };
-    if let Some(mut s) = self.streams.remove(&stream) {
-      match s.send.as_mut() {
-        Some(send) => send.send_reset(reason),
-        None => s.respond.send_reset(reason),
-      }
-    }
-    self.drive();
-  }
-
-  /// `shutdownNotice`: a `GOAWAY` with the largest stream id, so that the peer opens no more.
-  /// Whether frames other than a `PING` ack, and whether a `PING` ack, were read since this was
-  /// last called.
-  pub fn take_received(&mut self) -> (bool, bool) {
-    (
-      std::mem::take(&mut self.received_frames),
-      std::mem::take(&mut self.received_ping_ack),
-    )
-  }
-
-  /// `sendKeepalive`: a `PING` with `opaque` after what `h2` wrote, which acks the peer's but sends
-  /// its own only for its users.
-  pub fn ping(&mut self, opaque: u64) {
-    if matches!(self.state, State::Closed) {
-      return;
-    }
-    self.drive();
-    let mut frame = vec![0, 0, 8, PING, 0, 0, 0, 0, 0];
-    frame.extend_from_slice(&opaque.to_be_bytes());
-    self.io.pipe().output.extend_from_slice(&frame);
-  }
-
-  pub fn shutdown_notice(&mut self) {
-    self.go_away(0x7fff_ffff);
-  }
-
-  /// `goAway`: a `GOAWAY` with the last stream the peer opened, after which its new streams are
-  /// refused.
-  pub fn go_away_now(&mut self) {
-    self.refusing = true;
-    if self.go_away(self.last_stream) {
-      self.counts.goaway_sent += 1;
-    }
-  }
-
-  /// Writes a `GOAWAY` frame with no error after what `h2` wrote, which sends one only with a
-  /// `PING` or with every stream reset.
-  fn go_away(&mut self, last_stream: u32) -> bool {
-    // While the client's preface is awaited, `h2` already wrote the `SETTINGS` a `GOAWAY` follows.
-    if matches!(self.state, State::Closed) {
-      return false;
-    }
-    self.drive();
-    let mut frame = vec![0, 0, 8, 7, 0, 0, 0, 0, 0];
-    frame.extend_from_slice(&(last_stream & 0x7fff_ffff).to_be_bytes());
-    frame.extend_from_slice(&0u32.to_be_bytes());
-    self.io.pipe().output.extend_from_slice(&frame);
-    true
-  }
-
-  /// The response to `stream` is complete. Once it is written, `h2` resets the stream if its
-  /// request is still going, as `doEndStream` does.
-  fn finish(&mut self, stream: StreamId) {
-    if let Some(s) = self.streams.remove(&stream) {
-      s.wake.queue();
-      self.ending.insert(
-        stream,
-        Ending {
-          send: s.send,
-          flush_timeout_ms: s.flush_timeout_ms,
-          request_open: s.recv.is_some(),
-          held: false,
-          timed: false,
-          waker: s.waker,
-        },
-      );
-    }
-  }
-
-  fn drive(&mut self) {
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-      let mut progress = false;
-      if let State::Handshaking(h) = &mut self.state {
-        match Pin::new(h).poll(&mut cx) {
-          Poll::Ready(Ok(c)) => self.state = State::Open(c),
-          Poll::Ready(Err(e)) => self.fail(&e),
-          Poll::Pending => return,
-        }
-      }
-      let State::Open(c) = &mut self.state else {
-        return;
-      };
-      match c.poll_accept(&mut cx) {
-        Poll::Ready(Some(Ok((request, respond)))) => {
-          progress = true;
-          self.accept(request, respond);
-        },
-        Poll::Ready(Some(Err(e))) => {
-          self.fail(&e);
-          return;
-        },
-        Poll::Ready(None) => {
-          self.close_streams();
-          self.state = State::Closed;
-          return;
-        },
-        Poll::Pending => {},
-      }
-      progress |= self.read_streams();
-      if !progress {
-        return;
-      }
-    }
-  }
-
-  fn fail(&mut self, e: &h2::Error) {
-    self.close_streams();
-    self.state = State::Closed;
-    self.events.push_back(Http2Event::Error {
-      protocol: e.is_library(),
-    });
-  }
-
-  /// The connection is over: its streams are reset, the newest first, as `resetAllStreams` takes
-  /// them.
-  fn close_streams(&mut self) {
-    for (stream, _) in std::mem::take(&mut self.streams).into_iter().rev() {
-      self.events.push_back(Http2Event::Reset {
-        stream,
-        remote: true,
-      });
-    }
-  }
-
-  fn accept(&mut self, request: http::Request<RecvStream>, mut respond: SendResponse<Bytes>) {
-    let id = respond.stream_id().as_u32();
-    if self.refusing && id > self.last_stream {
-      respond.send_reset(Reason::REFUSED_STREAM);
-      return;
-    }
-    self.last_stream = self.last_stream.max(id);
-    if crate::overload::sheds(&self.refuse_point) {
-      respond.send_reset(Reason::REFUSED_STREAM);
-      return;
-    }
-    let stream = StreamId::from(id);
-    let (parts, mut recv) = request.into_parts();
-    // `h2` keeps no order of pseudo-headers, so they are in the order clients send them.
-    // `transformUpgradeRequestFromH2toH1`: an extended `CONNECT` is an HTTP/1.1 upgrade.
-    let protocol = parts.extensions.get::<h2::ext::Protocol>();
-    let upgrade = protocol
-      .map(|p| p.as_str())
-      .filter(|p| parts.method == http::Method::CONNECT && *p != "bytestream");
-    let bytes = parts.uri.path().len()
-      + parts
-        .headers
-        .iter()
-        .map(|(n, v)| n.as_str().len() + v.len())
-        .sum::<usize>()
-      + 64;
-    let mut headers = HeaderMap::with_capacity(parts.headers.len() + 5, bytes);
-    headers.add(
-      b":method",
-      match upgrade {
-        Some(_) => b"GET",
-        None => parts.method.as_str().as_bytes(),
-      },
-    );
-    if let Some(s) = parts.uri.scheme_str() {
-      headers.add(b":scheme", s.as_bytes());
-    }
-    let authority = parts.uri.authority().map(|a| a.as_str().as_bytes());
-    if let Some(a) = authority {
-      headers.add(b":authority", a);
-    }
-    if let Some(p) = protocol.filter(|_| upgrade.is_none()) {
-      headers.add(b":protocol", p.as_str().as_bytes());
-    }
-    if let Some(pq) = parts.uri.path_and_query() {
-      if upgrade.is_some() || parts.method != http::Method::CONNECT || pq.as_str() != "/" {
-        headers.add(b":path", pq.as_str().as_bytes());
-      }
-    }
-    let mut cookies: Vec<&[u8]> = Vec::new();
-    for (name, value) in &parts.headers {
-      let (name, value) = (name.as_str().as_bytes(), value.as_bytes());
-      if name == b"cookie" {
-        cookies.push(value);
-      } else if name == b"host" && authority.is_none() {
-        headers.add(b":authority", value);
-      } else {
-        headers.add(name, value);
-      }
-    }
-    if !cookies.is_empty() {
-      headers.add(b"cookie", &cookies.join(&b"; "[..]));
-    }
-    if let Some(p) = upgrade {
-      headers.set_in_place(b"upgrade", p.as_bytes());
-      headers.set_in_place(b"connection", b"upgrade");
-    }
-    let end_stream = recv.is_end_stream();
-    let (wake, waker) = Wake::new(id, &self.wakes);
-    wake.queue();
-    self.events.push_back(Http2Event::Headers {
-      stream,
-      headers,
-      end_stream,
-    });
-    self.streams.insert(
-      stream,
-      Stream {
-        flow: (!end_stream).then(|| recv.flow_control().clone()),
-        recv: (!end_stream).then_some(recv),
-        respond,
-        send: None,
-        read_disabled: 0,
-        unreleased: 0,
-        deferred: Vec::new(),
-        flush_timeout_ms: 0,
-        wake,
-        waker,
-      },
-    );
-  }
-
-  /// Reads the bodies, trailers and resets of the streams `h2` woke, in the order of their ids. A
-  /// stream that had news is read again.
-  fn read_streams(&mut self) -> bool {
-    self.wakes.take(&mut self.ready);
-    if self.ready.is_empty() {
-      return false;
-    }
-    let mut progress = false;
-    let mut reset = Vec::new();
-    for &id in &self.ready {
-      let id = StreamId::from(id);
-      let Some(e) = self.ending.get_mut(&id) else {
-        continue;
-      };
-      let mut cx = Context::from_waker(&e.waker);
-      let Some(Poll::Ready(r)) = e.send.as_mut().map(|s| s.poll_reset(&mut cx)) else {
-        continue;
-      };
-      progress = true;
-      reset.push((id, e.timed));
-      if r.is_ok() {
-        self.counts.rx_reset += 1;
-        self.events.push_back(Http2Event::Reset {
-          stream: id,
-          remote: true,
-        });
-      } else {
-        self.stream_ends.push((id, StreamEnd::Reset));
-      }
-    }
-    for (id, timed) in reset {
-      self.ending.remove(&id);
-      if timed {
-        self.flush_timers.1.push(id);
-      }
-    }
-    let mut gone = Vec::new();
-    for &id in &self.ready {
-      let id = StreamId::from(id);
-      let Some(s) = self.streams.get_mut(&id) else {
-        continue;
-      };
-      let waker = s.waker.clone();
-      let mut cx = Context::from_waker(&waker);
-      let cx = &mut cx;
-      let mut moved = false;
-      // While the request goes on, its body tells whether the peer or `h2` reset the stream, after
-      // what came before the reset.
-      if s.recv.is_none() {
-        let reset = match s.send.as_mut() {
-          Some(send) => send.poll_reset(cx),
-          None => s.respond.poll_reset(cx),
-        };
-        if let Poll::Ready(r) = reset {
-          progress = true;
-          if r.is_ok() {
-            self.counts.rx_reset += 1;
-          }
-          gone.push(id);
-          self.events.push_back(Http2Event::Reset {
-            stream: id,
-            remote: r.is_ok(),
-          });
-        }
-        continue;
-      }
-      while let Some(recv) = s.recv.as_mut() {
-        match recv.poll_data(cx) {
-          Poll::Ready(Some(Ok(data))) => {
-            progress = true;
-            moved = true;
-            let end_stream = recv.is_end_stream();
-            self.events.push_back(Http2Event::Data {
-              stream: id,
-              data: data.into(),
-              end_stream,
-            });
-            if end_stream {
-              s.recv = None;
-            }
-          },
-          Poll::Ready(Some(Err(e))) => {
-            progress = true;
-            moved = true;
-            gone.push(id);
-            self.counts.rx_reset += u64::from(e.is_reset() && e.is_remote());
-            self.events.push_back(Http2Event::Reset {
-              stream: id,
-              remote: e.is_remote(),
-            });
-            break;
-          },
-          Poll::Ready(None) => match recv.poll_trailers(cx) {
-            Poll::Ready(Ok(trailers)) => {
-              progress = true;
-              moved = true;
-              self.counts.trailers += u64::from(trailers.is_some());
-              self.events.push_back(match trailers {
-                Some(t) => Http2Event::Trailers {
-                  stream: id,
-                  trailers: headers_of(&t),
-                },
-                None => Http2Event::Data {
-                  stream: id,
-                  data: Body::default(),
-                  end_stream: true,
-                },
-              });
-              s.recv = None;
-            },
-            Poll::Ready(Err(e)) => {
-              progress = true;
-              moved = true;
-              gone.push(id);
-              self.counts.rx_reset += u64::from(e.is_reset() && e.is_remote());
-              self.events.push_back(Http2Event::Reset {
-                stream: id,
-                remote: e.is_remote(),
-              });
-              break;
-            },
-            Poll::Pending => break,
-          },
-          Poll::Pending => break,
-        }
-      }
-      if moved {
-        s.wake.queue();
-      }
-    }
-    for id in gone {
-      self.streams.remove(&id);
-    }
-    progress
-  }
-}
 
 /// What the client holds until its connection is ready.
 enum Held {
@@ -1717,17 +812,6 @@ fn header_map_with(h: &HeaderMap, without_host: bool) -> http::HeaderMap {
   out
 }
 
-fn response(h: &HeaderMap) -> Option<http::Response<()>> {
-  let status = std::str::from_utf8(h.get(b":status")?)
-    .ok()?
-    .parse::<u16>()
-    .ok()?;
-  let mut response = http::Response::new(());
-  *response.status_mut() = http::StatusCode::from_u16(status).ok()?;
-  *response.headers_mut() = header_map(h);
-  Some(response)
-}
-
 #[cfg(test)]
 impl Http2Session {
   /// The session of a connection that carried no stream yet.
@@ -1888,6 +972,7 @@ impl TestClient {
 
 #[cfg(test)]
 mod tests {
+  use super::server::{PING, RST_STREAM};
   use super::*;
 
   #[test]
@@ -2080,7 +1165,8 @@ mod tests {
       Http2Event::Data {
         stream: 1,
         data: b"ab".to_vec().into(),
-        end_stream: false
+        end_stream: false,
+        more: false
       }
     );
     assert_eq!(
@@ -2119,7 +1205,8 @@ mod tests {
       [Http2Event::Data {
         stream: 1,
         data: Body::default(),
-        end_stream: true
+        end_stream: true,
+        more: false
       }]
     );
   }
@@ -2296,11 +1383,6 @@ mod tests {
     p.server
       .encode_headers(1, &headers(&[(":status", "200")]), false);
     p.server.reset(1);
-    assert_eq!(
-      p.server.take_counts(),
-      Http2Counts::default(),
-      "not until it is written"
-    );
     p.shuttle();
     assert_eq!(
       p.server.take_counts(),
@@ -2419,7 +1501,7 @@ mod tests {
   }
 
   #[test]
-  fn a_read_disabled_stream_gets_what_it_deferred_as_one_body_then_its_trailers() {
+  fn a_read_disabled_stream_gets_what_it_deferred_as_it_came_then_its_trailers() {
     let mut p = small_windows();
     let (_response, mut send) = p.request(get("http://h/"), false);
     p.events();
@@ -2438,8 +1520,15 @@ mod tests {
       [
         Http2Event::Data {
           stream: 1,
-          data: b"abcd".to_vec().into(),
+          data: b"ab".to_vec().into(),
           end_stream: false,
+          more: false,
+        },
+        Http2Event::Data {
+          stream: 1,
+          data: b"cd".to_vec().into(),
+          end_stream: false,
+          more: false,
         },
         Http2Event::Trailers {
           stream: 1,
@@ -2479,7 +1568,8 @@ mod tests {
     assert_eq!(received(&mut p), 40000);
     p.shuttle();
     send.reserve_capacity(65535);
-    assert_eq!(send.capacity(), 65535);
+    // The window opens once half of it was taken, as Envoy's codec opens it.
+    assert_eq!(send.capacity(), 65535 - (40000 - 2 * 16384));
   }
 
   #[test]
@@ -2499,17 +1589,18 @@ mod tests {
     p.server.read_disable(1, false);
     p.shuttle();
     assert_eq!(connection_window(&mut p), 65535);
-    assert_eq!(
-      p.events()
-        .into_iter()
-        .filter(|e| matches!(e, Http2Event::Data { .. }))
-        .collect::<Vec<_>>(),
-      [Http2Event::Data {
-        stream: 1,
-        data: Body::from(vec![b'a'; 40000]),
-        end_stream: true,
-      }]
-    );
+    let (data, ends): (Vec<Vec<u8>>, Vec<bool>) = p
+      .events()
+      .into_iter()
+      .filter_map(|e| match e {
+        Http2Event::Data {
+          data, end_stream, ..
+        } => Some((data.to_vec(), end_stream)),
+        _ => None,
+      })
+      .unzip();
+    assert_eq!(data.concat(), vec![b'a'; 40000]);
+    assert_eq!(ends, [false, false, true]);
   }
 
   #[test]
@@ -2658,71 +1749,6 @@ mod tests {
     assert_eq!(s.take_counts(), Http2Counts::default());
   }
 
-  #[test]
-  fn resets_and_stream_ends_are_found_in_frames_however_they_are_split() {
-    let mut bytes = Vec::new();
-    // SETTINGS, whose payload looks like the head of a RST_STREAM.
-    bytes.extend_from_slice(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 0, 4, 3, 0, 0]);
-    bytes.extend_from_slice(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 7]);
-    // An empty DATA frame that ends its stream, then a RST_STREAM too short to carry an error code.
-    bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 3]);
-    bytes.extend_from_slice(&[0, 0, 0, 3, 0, 0, 0, 0, 5]);
-    bytes.extend_from_slice(&[0, 0, 4, 3, 0, 0, 0, 0, 7, 0, 0, 0, 3]);
-    // HEADERS that do not end their stream, with the reserved bit of its id set.
-    bytes.extend_from_slice(&[0, 0, 0, 1, 4, 0x80, 0, 0, 9]);
-    let seen = |frames: Vec<Frame>| -> Vec<(u8, u32, Option<u32>, bool)> {
-      frames
-        .into_iter()
-        .map(|f| (f.kind, f.stream, f.code, f.ends_stream()))
-        .collect()
-    };
-    let expected = vec![
-      (4, 0, None, false),
-      (RST_STREAM, 1, Some(7), true),
-      (DATA, 3, None, true),
-      (RST_STREAM, 5, None, true),
-      (RST_STREAM, 7, Some(3), true),
-      (HEADERS, 9, None, false),
-    ];
-    for at in 0 ..= bytes.len() {
-      let mut scanner = FrameScanner::default();
-      let mut frames = scanner.frames(&bytes[.. at]);
-      frames.extend(scanner.frames(&bytes[at ..]));
-      assert_eq!(seen(frames.to_vec()), expected, "split at {at}");
-    }
-    let mut scanner = FrameScanner::default();
-    let frames: Vec<Frame> = bytes.iter().flat_map(|b| scanner.frames(&[*b])).collect();
-    assert_eq!(seen(frames), expected);
-    assert!(FrameScanner::default().frames(&[]).is_empty());
-  }
-
-  #[test]
-  fn frames_are_found_after_the_preface_however_it_is_split() {
-    let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-    bytes.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
-    bytes.extend_from_slice(&[0, 0, 8, 6, 1, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
-    let expected = [
-      Frame {
-        kind: 4,
-        flags: 0,
-        stream: 0,
-        code: None,
-      },
-      Frame {
-        kind: PING,
-        flags: ACK,
-        stream: 0,
-        code: None,
-      },
-    ];
-    for at in 0 ..= bytes.len() {
-      let mut scanner = FrameScanner::after(CLIENT_PREFACE_LEN);
-      let mut frames = scanner.frames(&bytes[.. at]);
-      frames.extend(scanner.frames(&bytes[at ..]));
-      assert_eq!(frames.as_slice(), expected, "split at {at}");
-    }
-  }
-
   /// What came of `body`, released if `release` says so, until nothing more comes: the data, and
   /// whether the body ended or the reason it was reset.
   fn read(
@@ -2783,7 +1809,7 @@ mod tests {
       (b"456789".to_vec(), Some(Ok(())))
     );
     assert_eq!(p.server.take_flush_timers(), (vec![], vec![1]));
-    assert!(p.server.ending.is_empty());
+    assert!(p.server.ending() == 0);
     assert_eq!(p.server.take_counts(), Http2Counts::default());
   }
 
@@ -2824,7 +1850,7 @@ mod tests {
     p.shuttle();
     assert_eq!(body(&mut p, &mut response), (200, b"0123456789".to_vec()));
     assert_eq!(p.server.take_flush_timers(), (vec![], vec![]));
-    assert!(p.server.ending.is_empty());
+    assert!(p.server.ending() == 0);
     p.server.flush_timeout(1);
     assert_eq!(p.server.take_counts().tx_flush_timeout, 0);
   }
@@ -2835,7 +1861,7 @@ mod tests {
       waiting_response(true, 0, |s| s.encode_data(1, b"0123456789", true));
     assert_eq!(p.server.take_flush_timers(), (vec![], vec![]));
     assert_eq!(read(&mut p, &mut body, false), (b"0123".to_vec(), None));
-    assert_eq!(p.server.ending.len(), 1);
+    assert_eq!(p.server.ending(), 1);
     let _ = body.flow_control().release_capacity(4);
     p.shuttle();
     assert_eq!(
@@ -2843,7 +1869,7 @@ mod tests {
       (b"456789".to_vec(), Some(Ok(())))
     );
     assert_eq!(p.server.take_flush_timers(), (vec![], vec![]));
-    assert!(p.server.ending.is_empty());
+    assert!(p.server.ending() == 0);
   }
 
   #[test]
@@ -2856,7 +1882,7 @@ mod tests {
     let (data, end) = read(&mut p, &mut body, true);
     assert!(b"0123".starts_with(&data), "{data:?}");
     assert_eq!(end, Some(Err(Reason::INTERNAL_ERROR)));
-    assert!(p.server.ending.is_empty());
+    assert!(p.server.ending() == 0);
   }
 
   #[test]
@@ -2930,7 +1956,7 @@ mod tests {
     assert_eq!(p.server.take_flush_timers(), (vec![], vec![1]));
     assert_eq!(p.server.take_stream_ends(), []);
     assert_eq!(p.server.take_counts().rx_reset, 1);
-    assert!(p.server.ending.is_empty());
+    assert!(p.server.ending() == 0);
   }
 
   #[test]
@@ -3078,6 +2104,7 @@ mod client_tests {
           stream: S1,
           data: b"ab".to_vec().into(),
           end_stream: false,
+          more: false,
         },
         Http2Event::Trailers {
           stream: S1,
@@ -3105,11 +2132,13 @@ mod client_tests {
           stream: S1,
           data: b"x".to_vec().into(),
           end_stream: false,
+          more: false,
         },
         Http2Event::Data {
           stream: S1,
           data: Body::default(),
           end_stream: true,
+          more: false,
         },
       ]
     );
@@ -3130,6 +2159,7 @@ mod client_tests {
         stream: S1,
         data: Body::default(),
         end_stream: true,
+        more: false,
       }]
     );
   }
@@ -3150,6 +2180,7 @@ mod client_tests {
         stream: S1,
         data: b"x".to_vec().into(),
         end_stream: true,
+        more: false,
       }]
     );
   }

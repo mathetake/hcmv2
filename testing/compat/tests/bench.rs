@@ -5,7 +5,8 @@
 //! `cargo build --release --workspace && HCM_PROFILE=release ENVOY_BIN=<an optimized envoy>
 //! cargo test --release -p hcm_v2_compat --test bench -- --ignored --nocapture`
 //! `BENCH_SECS` sets the seconds of each measurement (default 3), `BENCH_ROUNDS` the rounds (2),
-//! `BENCH_ONLY` keeps the cases whose names contain it.
+//! of which a side keeps its best and in which the sides take turns going first, `BENCH_ONLY` keeps
+//! the cases whose names contain it, and `BENCH_EACH` prints every measurement.
 
 use bytes::Bytes;
 use hcm_v2_compat::{module_dir, Backend, Envoy};
@@ -481,14 +482,24 @@ fn v1_against_v2() {
   let only = std::env::var("BENCH_ONLY").unwrap_or_default();
   for case in cases().into_iter().filter(|c| c.name.contains(&only)) {
     let (mut v1, mut v2): (Option<Result>, Option<Result>) = (None, None);
-    for _ in 0 .. rounds {
-      for (port, slot) in [(envoy.v1_port, &mut v1), (envoy.v2_port, &mut v2)] {
+    for round in 0 .. rounds {
+      // The side that goes first in a case runs before the load of the case has warmed the
+      // machine up, and goes faster for it, so the sides take turns going first.
+      let mut order = [(envoy.v1_port, &mut v1), (envoy.v2_port, &mut v2)];
+      if round % 2 == 1 {
+        order.reverse();
+      }
+      for (port, slot) in order {
         let side = std::env::var("BENCH_SIDE").unwrap_or_default();
         if (side == "v1" && port != envoy.v1_port) || (side == "v2" && port != envoy.v2_port) {
           continue;
         }
         let r = run(&envoy, port, &case, secs);
         let rps = r.requests as f64 / r.secs;
+        if std::env::var_os("BENCH_EACH").is_some() {
+          let side = if port == envoy.v1_port { "v1" } else { "v2" };
+          eprintln!("  {side}: {rps:.0} req/s, {:.1}us cpu", r.cpu_us_per_req);
+        }
         if slot
           .as_ref()
           .is_none_or(|b| rps > b.requests as f64 / b.secs)

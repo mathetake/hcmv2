@@ -90,6 +90,20 @@ impl UpstreamCodec {
     }
   }
 
+  /// The framing of a chunk of `len` bytes of the request body, which goes around its pieces:
+  /// before them into `out`, and after them into `tail`. Only for a body that goes in chunks.
+  pub fn frame_request_chunk(
+    &self,
+    len: usize,
+    end_stream: bool,
+    out: &mut Vec<u8>,
+    tail: &mut Vec<u8>,
+  ) {
+    if let UpstreamCodec::Http1(c) = self {
+      c.frame_request_data(len, end_stream, out, tail);
+    }
+  }
+
   pub fn encode_request_data_owned(&mut self, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {
     match self {
       UpstreamCodec::Http1(c) => c.encode_request_data_owned(data, end_stream, out),

@@ -621,6 +621,7 @@ impl Http1Server {
         stream: id,
         data: Body::default(),
         end_stream: false,
+        more: false,
       });
     }
     self.state = match decoder {
@@ -724,6 +725,7 @@ impl ServerCodec for Http1Server {
                     stream: id,
                     data,
                     end_stream,
+                    more: false,
                   },
                   BodyEvent::Trailers(trailers) => ServerEvent::Trailers {
                     stream: id,
@@ -1743,7 +1745,8 @@ mod tests {
       ServerEvent::Data {
         stream: 1,
         data: b"he".to_vec().into(),
-        end_stream: false
+        end_stream: false,
+        more: false
       }
     );
     assert!(!s.request_complete());
@@ -1754,12 +1757,14 @@ mod tests {
         ServerEvent::Data {
           stream: 1,
           data: b"llo".to_vec().into(),
-          end_stream: false
+          end_stream: false,
+          more: false
         },
         ServerEvent::Data {
           stream: 1,
           data: Body::default(),
-          end_stream: true
+          end_stream: true,
+          more: false
         }
       ]
     );
@@ -2655,7 +2660,8 @@ mod tests {
         [ServerEvent::Data {
           stream: 1,
           data: b"0\r\n\r\nraw".to_vec().into(),
-          end_stream: false
+          end_stream: false,
+          more: false
         }]
       );
       s.dispatch(b"GET / HTTP/1.1\r\n\r\n", true);
@@ -2664,7 +2670,8 @@ mod tests {
         [ServerEvent::Data {
           stream: 1,
           data: b"GET / HTTP/1.1\r\n\r\n".to_vec().into(),
-          end_stream: false
+          end_stream: false,
+          more: false
         }]
       );
       assert!(!s.request_complete());
@@ -2685,7 +2692,8 @@ mod tests {
         [ServerEvent::Data {
           stream: 1,
           data: Body::default(),
-          end_stream: false
+          end_stream: false,
+          more: false
         }]
       );
       s.dispatch(b"x", false);
@@ -2694,7 +2702,8 @@ mod tests {
         [ServerEvent::Data {
           stream: 1,
           data: b"x".to_vec().into(),
-          end_stream: false
+          end_stream: false,
+          more: false
         }]
       );
     }
@@ -2841,7 +2850,8 @@ mod tests {
         [ServerEvent::Data {
           stream: 1,
           data: b"raw".to_vec().into(),
-          end_stream: false
+          end_stream: false,
+          more: false
         }]
       );
       assert!(!s.keep_alive());

@@ -1,0 +1,3103 @@
+//! The downstream HTTP/2 codec: an HTTP/2 server (RFC 9113) on the bytes Envoy reads and writes.
+//! A request body goes up as the very bytes Envoy read, and a response body goes down as the very
+//! bytes it is given, with the frames written around them.
+
+use super::{Http2Counts, Http2Event, Http2Settings, ResetCode, StreamEnd, CONNECTION_HEADERS};
+use crate::body::Body;
+use crate::codec::hpack::{Decoder, Encoder};
+use crate::codec::StreamId;
+use crate::headers::HeaderMap;
+use envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint;
+use smallvec::SmallVec;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+const DATA: u8 = 0;
+const HEADERS: u8 = 1;
+const PRIORITY: u8 = 2;
+pub(super) const RST_STREAM: u8 = 3;
+const SETTINGS: u8 = 4;
+const PUSH_PROMISE: u8 = 5;
+pub(super) const PING: u8 = 6;
+const GOAWAY: u8 = 7;
+const WINDOW_UPDATE: u8 = 8;
+const CONTINUATION: u8 = 9;
+
+const END_STREAM: u8 = 0x1;
+const ACK: u8 = 0x1;
+const END_HEADERS: u8 = 0x4;
+const PADDED: u8 = 0x8;
+const PRIORITY_FLAG: u8 = 0x20;
+
+const NO_ERROR: u32 = 0x0;
+const PROTOCOL_ERROR: u32 = 0x1;
+const INTERNAL_ERROR: u32 = 0x2;
+const FLOW_CONTROL_ERROR: u32 = 0x3;
+const STREAM_CLOSED: u32 = 0x5;
+const FRAME_SIZE_ERROR: u32 = 0x6;
+const REFUSED_STREAM: u32 = 0x7;
+const COMPRESSION_ERROR: u32 = 0x9;
+const CONNECT_ERROR: u32 = 0xa;
+
+/// The largest frame the codec takes: the default `SETTINGS_MAX_FRAME_SIZE`, which it keeps.
+const MAX_FRAME: usize = 16_384;
+const MAX_WINDOW: i64 = (1 << 31) - 1;
+/// The window every connection and stream starts with.
+const DEFAULT_WINDOW: i64 = 65_535;
+
+#[derive(Debug, Clone, Copy)]
+struct Head {
+  len: usize,
+  kind: u8,
+  flags: u8,
+  stream: u32,
+}
+
+impl Head {
+  fn parse(b: &[u8]) -> Self {
+    Self {
+      len: usize::from(b[0]) << 16 | usize::from(b[1]) << 8 | usize::from(b[2]),
+      kind: b[3],
+      flags: b[4],
+      stream: u32::from_be_bytes([b[5], b[6], b[7], b[8]]) & 0x7fff_ffff,
+    }
+  }
+}
+
+/// What the codec reads next.
+enum Read {
+  /// The client's connection preface, of which this many bytes came.
+  Preface(usize),
+  /// A frame header, the start of which may wait in `buf`.
+  Head,
+  /// The payload of a frame other than `DATA`, the start of which may wait in `buf`.
+  Payload(Head),
+  /// The payload of a `DATA` frame, which goes on to its stream as it comes.
+  Data(DataIn),
+}
+
+struct DataIn {
+  stream: u32,
+  /// The bytes of the frame still to come.
+  left: usize,
+  /// The frame is padded, and its pad length still to come.
+  pad_len_pending: bool,
+  /// The bytes of data still to come; the rest of `left` is padding.
+  data_left: usize,
+  end_stream: bool,
+  /// Whether the stream takes the data, or it is dropped.
+  deliver: bool,
+}
+
+/// What ends a response the codec has not all written.
+enum End {
+  /// Its body, or `END_STREAM` on its own.
+  Data,
+  Trailers(HeaderMap),
+}
+
+struct Stream {
+  /// The peer has not ended the request.
+  recv_open: bool,
+  /// What the peer may still send on the stream.
+  recv_window: i64,
+  /// What was taken and not yet given back to the peer's window.
+  unacked: usize,
+  /// What is left of the request's `content-length`.
+  content_left: Option<u64>,
+  /// While the stream is read disabled, what it takes is not given back.
+  read_disabled: u32,
+  unreleased: usize,
+  /// The body and trailers the stream received while read disabled.
+  deferred: Vec<Http2Event>,
+  /// What the stream may still send.
+  send_window: i64,
+  /// The response's body waiting for the windows.
+  queue: VecDeque<Body>,
+  /// The response ended in the codec: once the queue goes, this goes.
+  end: Option<End>,
+  /// `setFlushTimeout`.
+  flush_timeout_ms: u64,
+  /// Its end was found waiting for the window, after which it was told.
+  held: bool,
+  /// It is in the list of streams whose end waits for the window.
+  listed: bool,
+  /// Its flush timer was asked for.
+  timed: bool,
+  /// It is in the line of streams waiting for the windows.
+  blocked: bool,
+}
+
+/// The bytes going to the peer: frames, and body pieces as they are.
+#[derive(Default)]
+struct Wire {
+  out: Vec<u8>,
+  pieces: Vec<Body>,
+}
+
+impl Wire {
+  fn head(&mut self, len: usize, kind: u8, flags: u8, stream: u32) {
+    let [_, a, b, c] = (len as u32).to_be_bytes();
+    let [d, e, f, g] = stream.to_be_bytes();
+    self
+      .out
+      .extend_from_slice(&[a, b, c, kind, flags, d, e, f, g]);
+  }
+
+  fn piece(&mut self, piece: Body) {
+    if piece.is_empty() {
+      return;
+    }
+    if !self.out.is_empty() {
+      self.pieces.push(Body::Owned(std::mem::take(&mut self.out)));
+    }
+    self.pieces.push(piece);
+  }
+
+  fn take(&mut self) -> Vec<Body> {
+    if !self.out.is_empty() {
+      self.pieces.push(Body::Owned(std::mem::take(&mut self.out)));
+    }
+    std::mem::take(&mut self.pieces)
+  }
+}
+
+/// The first `n` bytes of `body`, which keeps the rest; neither is copied.
+fn split_front(body: &mut Body, n: usize) -> Body {
+  let mut bytes = std::mem::take(body).into_bytes();
+  let front = bytes.split_to(n);
+  *body = Body::Shared(bytes);
+  Body::Shared(front)
+}
+
+pub struct Http2Server {
+  max_concurrent_streams: usize,
+  initial_stream_window: i64,
+  initial_connection_window: i64,
+  max_header_list_size: usize,
+  allow_connect: bool,
+  read: Read,
+  /// The start of a frame header or payload that came in pieces.
+  buf: Vec<u8>,
+  /// The header block of a stream that waits for its `CONTINUATION` frames, with its flags.
+  continuation: Option<(u32, u8, Vec<u8>)>,
+  decoder: Decoder,
+  encoder: Encoder,
+  /// Scratch for the pseudo-headers and cookies of a request.
+  pseudo: Vec<u8>,
+  cookies: Vec<u8>,
+  closed: bool,
+  streams: BTreeMap<u32, Stream>,
+  events: VecDeque<Http2Event>,
+  /// What streams that were enabled again had deferred, which comes before the other events.
+  resumed: VecDeque<Http2Event>,
+  /// The largest id of a stream the peer opened.
+  last_stream: u32,
+  /// The largest stream id the peer used: those above are idle.
+  highest_seen: u32,
+  /// Whether new streams are refused, after the last `GOAWAY`.
+  refusing: bool,
+  /// `http2_server_reset_stream_on_begin_headers`: a new stream is refused while it sheds load.
+  refuse_point: Option<Arc<dyn EnvoyLoadShedPoint>>,
+  /// The peer went away: the connection ends with its last stream.
+  peer_gone: bool,
+  recv_window: i64,
+  /// What was taken on the connection and not yet given back to the peer's window.
+  unacked: usize,
+  send_window: i64,
+  /// The window the peer gives each stream it did not open, by its `SETTINGS`.
+  peer_initial_window: i64,
+  peer_max_frame: usize,
+  /// The streams waiting for the windows, in turn.
+  blocked: VecDeque<u32>,
+  /// The streams whose end waits for the windows, which are not told yet.
+  unwritten_ends: SmallVec<[u32; 4]>,
+  wire: Wire,
+  counts: Http2Counts,
+  /// Frames other than a `PING` ack were read since [`Http2Server::take_received`].
+  received_frames: bool,
+  /// A `PING` ack was read since [`Http2Server::take_received`].
+  received_ping_ack: bool,
+  /// The flush timers to start, with their timeouts, and to stop, since they were last taken.
+  flush_timers: (Vec<(StreamId, u64)>, Vec<StreamId>),
+  /// What became of the ends of streams, since it was last taken.
+  stream_ends: Vec<(StreamId, StreamEnd)>,
+}
+
+impl Http2Server {
+  pub fn new(settings: &Http2Settings) -> Self {
+    let mut server = Self {
+      max_concurrent_streams: settings.max_concurrent_streams as usize,
+      initial_stream_window: i64::from(settings.initial_stream_window_size),
+      initial_connection_window: i64::from(settings.initial_connection_window_size)
+        .max(DEFAULT_WINDOW),
+      max_header_list_size: settings.max_header_list_size as usize,
+      allow_connect: settings.allow_connect,
+      read: Read::Preface(0),
+      buf: Vec::new(),
+      continuation: None,
+      decoder: Decoder::new(settings.hpack_table_size as usize),
+      encoder: Encoder::default(),
+      pseudo: Vec::new(),
+      cookies: Vec::new(),
+      closed: false,
+      streams: BTreeMap::new(),
+      events: VecDeque::new(),
+      resumed: VecDeque::new(),
+      last_stream: 0,
+      highest_seen: 0,
+      refusing: false,
+      refuse_point: None,
+      peer_gone: false,
+      recv_window: 0,
+      unacked: 0,
+      send_window: DEFAULT_WINDOW,
+      peer_initial_window: DEFAULT_WINDOW,
+      peer_max_frame: MAX_FRAME,
+      blocked: VecDeque::new(),
+      unwritten_ends: SmallVec::new(),
+      wire: Wire::default(),
+      counts: Http2Counts::default(),
+      received_frames: false,
+      received_ping_ack: false,
+      flush_timers: Default::default(),
+      stream_ends: Vec::new(),
+    };
+    server.recv_window = server.initial_connection_window;
+    let mut params: SmallVec<[(u16, u32); 6]> = SmallVec::new();
+    if settings.hpack_table_size != 4096 {
+      params.push((0x1, settings.hpack_table_size));
+    }
+    params.push((0x3, settings.max_concurrent_streams));
+    params.push((0x4, settings.initial_stream_window_size));
+    params.push((0x6, settings.max_header_list_size));
+    if settings.allow_connect {
+      params.push((0x8, 1));
+    }
+    server.wire.head(params.len() * 6, SETTINGS, 0, 0);
+    for (id, value) in params {
+      server.wire.out.extend_from_slice(&id.to_be_bytes());
+      server.wire.out.extend_from_slice(&value.to_be_bytes());
+    }
+    let more = server.initial_connection_window - DEFAULT_WINDOW;
+    if more > 0 {
+      server.window_update(0, more as u32);
+    }
+    server
+  }
+
+  pub fn refuse_streams_at(&mut self, point: Option<Arc<dyn EnvoyLoadShedPoint>>) {
+    self.refuse_point = point;
+  }
+
+  /// Feeds downstream bytes. `end_stream` reports that the downstream half-closed.
+  pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
+    let mut input = data;
+    while !input.is_empty() && !self.closed {
+      input = match self.read {
+        Read::Preface(n) => self.read_preface(n, input),
+        Read::Head => self.read_head(input),
+        Read::Payload(head) => self.read_payload(head, input),
+        Read::Data(_) => self.read_data(input),
+      };
+    }
+    if end_stream && !self.closed {
+      self.close_streams();
+      self.closed = true;
+    }
+  }
+
+  fn read_preface<'a>(&mut self, n: usize, input: &'a [u8]) -> &'a [u8] {
+    let k = (PREFACE.len() - n).min(input.len());
+    if input[.. k] != PREFACE[n .. n + k] {
+      self.close_streams();
+      self.closed = true;
+      self.events.push_back(Http2Event::Error { protocol: true });
+      return &[];
+    }
+    self.read = if n + k == PREFACE.len() {
+      Read::Head
+    } else {
+      Read::Preface(n + k)
+    };
+    &input[k ..]
+  }
+
+  fn read_head<'a>(&mut self, input: &'a [u8]) -> &'a [u8] {
+    let (head, rest) = if self.buf.is_empty() && input.len() >= 9 {
+      (Head::parse(input), &input[9 ..])
+    } else {
+      let k = (9 - self.buf.len()).min(input.len());
+      self.buf.extend_from_slice(&input[.. k]);
+      if self.buf.len() < 9 {
+        return &input[k ..];
+      }
+      let head = Head::parse(&self.buf);
+      self.buf.clear();
+      (head, &input[k ..])
+    };
+    self.on_head(head);
+    rest
+  }
+
+  fn on_head(&mut self, head: Head) {
+    if head.kind == PING && head.flags & ACK != 0 {
+      self.received_ping_ack = true;
+    } else {
+      self.received_frames = true;
+    }
+    if head.len > MAX_FRAME {
+      return self.fail(FRAME_SIZE_ERROR);
+    }
+    if let Some((stream, ..)) = &self.continuation {
+      if head.kind != CONTINUATION || head.stream != *stream {
+        return self.fail(PROTOCOL_ERROR);
+      }
+    }
+    if head.kind == DATA {
+      return self.data_head(head);
+    }
+    if head.len == 0 {
+      self.read = Read::Head;
+      self.frame(head, &[]);
+    } else {
+      self.read = Read::Payload(head);
+    }
+  }
+
+  fn read_payload<'a>(&mut self, head: Head, input: &'a [u8]) -> &'a [u8] {
+    if self.buf.is_empty() && input.len() >= head.len {
+      self.read = Read::Head;
+      self.frame(head, &input[.. head.len]);
+      return &input[head.len ..];
+    }
+    let k = (head.len - self.buf.len()).min(input.len());
+    self.buf.extend_from_slice(&input[.. k]);
+    if self.buf.len() == head.len {
+      self.read = Read::Head;
+      let payload = std::mem::take(&mut self.buf);
+      self.frame(head, &payload);
+      self.buf = payload;
+      self.buf.clear();
+    }
+    &input[k ..]
+  }
+
+  /// A `DATA` frame begins: the connection's window takes all of it at once, as does the stream's
+  /// if it takes the data.
+  fn data_head(&mut self, head: Head) {
+    let id = head.stream;
+    if id == 0 || id > self.highest_seen {
+      return self.fail(PROTOCOL_ERROR);
+    }
+    let len = head.len as i64;
+    if len > self.recv_window {
+      return self.fail(FLOW_CONTROL_ERROR);
+    }
+    self.recv_window -= len;
+    let padded = head.flags & PADDED != 0;
+    if padded && head.len == 0 {
+      return self.fail(PROTOCOL_ERROR);
+    }
+    let verdict = match self.streams.get_mut(&id) {
+      Some(s) if s.recv_open && s.end.is_none() => {
+        if len > s.recv_window {
+          Err(FLOW_CONTROL_ERROR)
+        } else {
+          s.recv_window -= len;
+          Ok(true)
+        }
+      },
+      // The response ended while the request goes on: the rest of the request is dropped.
+      Some(s) if s.recv_open => {
+        s.recv_open &= head.flags & END_STREAM == 0;
+        Ok(false)
+      },
+      Some(_) => Err(STREAM_CLOSED),
+      None => Ok(false),
+    };
+    let deliver = match verdict {
+      Ok(deliver) => deliver,
+      Err(code) => {
+        self.stream_error(id, code);
+        false
+      },
+    };
+    if !deliver {
+      self.release(None, head.len);
+    }
+    self.read = Read::Data(DataIn {
+      stream: id,
+      left: head.len,
+      pad_len_pending: padded,
+      data_left: if padded { 0 } else { head.len },
+      end_stream: head.flags & END_STREAM != 0,
+      deliver,
+    });
+    if !padded {
+      self.data_started();
+    }
+  }
+
+  /// The length of a `DATA` frame's data is known: it must fit the request's `content-length`,
+  /// and an empty frame that ends the stream ends it now.
+  fn data_started(&mut self) {
+    let Read::Data(d) = &mut self.read else {
+      return;
+    };
+    let (id, n, end_stream, deliver) = (d.stream, d.data_left, d.end_stream, d.deliver);
+    if d.left == 0 {
+      self.read = Read::Head;
+    }
+    if !deliver {
+      return;
+    }
+    let Some(s) = self.streams.get_mut(&id) else {
+      return;
+    };
+    if let Some(left) = s.content_left {
+      let n = n as u64;
+      if n > left || (end_stream && n < left) {
+        if let Read::Data(d) = &mut self.read {
+          d.deliver = false;
+        }
+        self.stream_error(id, PROTOCOL_ERROR);
+        self.release_dropped_frame();
+        return;
+      }
+      s.content_left = Some(left - n);
+    }
+    if n == 0 && end_stream {
+      s.recv_open = false;
+      self.events.push_back(Http2Event::Data {
+        stream: StreamId::from(id),
+        data: Body::default(),
+        end_stream: true,
+        more: false,
+      });
+    }
+  }
+
+  /// The data of the frame being read was charged to the connection's window for a stream that
+  /// no longer takes it, so it goes back to the connection now, as its padding already went.
+  fn release_dropped_frame(&mut self) {
+    if let Read::Data(d) = &self.read {
+      let n = d.data_left;
+      self.release(None, n);
+    }
+  }
+
+  fn read_data<'a>(&mut self, mut input: &'a [u8]) -> &'a [u8] {
+    let Read::Data(d) = &mut self.read else {
+      return input;
+    };
+    if d.pad_len_pending {
+      let pad = usize::from(input[0]);
+      input = &input[1 ..];
+      d.left -= 1;
+      d.pad_len_pending = false;
+      if pad > d.left {
+        self.fail(PROTOCOL_ERROR);
+        return &[];
+      }
+      d.data_left = d.left - pad;
+      let (id, deliver) = (d.stream, d.deliver);
+      // The pad length and the padding go back to the windows at once.
+      if deliver {
+        self.release(Some(id), 1 + pad);
+      }
+      self.data_started();
+      if self.closed {
+        return &[];
+      }
+    }
+    self.read_data_rest(input)
+  }
+
+  fn read_data_rest<'a>(&mut self, mut input: &'a [u8]) -> &'a [u8] {
+    let Read::Data(d) = &mut self.read else {
+      return input;
+    };
+    let n = d.data_left.min(input.len());
+    if n > 0 {
+      d.data_left -= n;
+      d.left -= n;
+      let end_stream = d.end_stream && d.data_left == 0;
+      let id = d.stream;
+      if d.deliver {
+        if end_stream {
+          if let Some(s) = self.streams.get_mut(&id) {
+            s.recv_open = false;
+          }
+        }
+        self.events.push_back(Http2Event::Data {
+          stream: StreamId::from(id),
+          data: Body::lent(&input[.. n]),
+          end_stream,
+          more: d.data_left > 0,
+        });
+      }
+      input = &input[n ..];
+    }
+    let Read::Data(d) = &mut self.read else {
+      return input;
+    };
+    if d.data_left == 0 {
+      let skip = d.left.min(input.len());
+      d.left -= skip;
+      input = &input[skip ..];
+    }
+    if d.left == 0 {
+      self.read = Read::Head;
+    }
+    input
+  }
+
+  fn frame(&mut self, head: Head, payload: &[u8]) {
+    match head.kind {
+      HEADERS => self.headers_frame(head, payload),
+      CONTINUATION => self.continuation_frame(head, payload),
+      PRIORITY => {
+        if head.stream == 0 {
+          self.fail(PROTOCOL_ERROR);
+        } else if payload.len() != 5 {
+          self.stream_error(head.stream, FRAME_SIZE_ERROR);
+        }
+      },
+      RST_STREAM => self.rst_frame(head, payload),
+      SETTINGS => self.settings_frame(head, payload),
+      PUSH_PROMISE => self.fail(PROTOCOL_ERROR),
+      PING => {
+        if head.stream != 0 {
+          return self.fail(PROTOCOL_ERROR);
+        }
+        if payload.len() != 8 {
+          return self.fail(FRAME_SIZE_ERROR);
+        }
+        if head.flags & ACK == 0 {
+          self.wire.head(8, PING, ACK, 0);
+          self.wire.out.extend_from_slice(payload);
+        }
+      },
+      GOAWAY => self.goaway_frame(head, payload),
+      WINDOW_UPDATE => self.window_update_frame(head, payload),
+      _ => {},
+    }
+  }
+
+  fn settings_frame(&mut self, head: Head, payload: &[u8]) {
+    if head.stream != 0 {
+      return self.fail(PROTOCOL_ERROR);
+    }
+    if head.flags & ACK != 0 {
+      if !payload.is_empty() {
+        self.fail(FRAME_SIZE_ERROR);
+      }
+      return;
+    }
+    if !payload.len().is_multiple_of(6) {
+      return self.fail(FRAME_SIZE_ERROR);
+    }
+    let mut opened = false;
+    for p in payload.as_chunks::<6>().0 {
+      let id = u16::from_be_bytes([p[0], p[1]]);
+      let value = u32::from_be_bytes([p[2], p[3], p[4], p[5]]);
+      match id {
+        0x1 => self.encoder.set_limit(value as usize),
+        0x2 if value > 1 => return self.fail(PROTOCOL_ERROR),
+        0x4 => {
+          if i64::from(value) > MAX_WINDOW {
+            return self.fail(FLOW_CONTROL_ERROR);
+          }
+          let delta = i64::from(value) - self.peer_initial_window;
+          self.peer_initial_window = i64::from(value);
+          for s in self.streams.values_mut() {
+            s.send_window += delta;
+            if s.send_window > MAX_WINDOW {
+              return self.fail(FLOW_CONTROL_ERROR);
+            }
+          }
+          opened |= delta > 0;
+        },
+        0x5 => {
+          if !(16_384 ..= 16_777_215).contains(&value) {
+            return self.fail(PROTOCOL_ERROR);
+          }
+          self.peer_max_frame = value as usize;
+        },
+        0x8 if value > 1 => return self.fail(PROTOCOL_ERROR),
+        _ => {},
+      }
+    }
+    self.wire.head(0, SETTINGS, ACK, 0);
+    if opened {
+      let ids: SmallVec<[u32; 8]> = self
+        .streams
+        .iter()
+        .filter(|(_, s)| !s.queue.is_empty() || s.end.is_some())
+        .map(|(id, _)| *id)
+        .collect();
+      for id in ids {
+        self.send_stream(id);
+      }
+    }
+  }
+
+  fn goaway_frame(&mut self, head: Head, payload: &[u8]) {
+    if head.stream != 0 {
+      return self.fail(PROTOCOL_ERROR);
+    }
+    if payload.len() < 8 {
+      return self.fail(FRAME_SIZE_ERROR);
+    }
+    let code = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    if code != NO_ERROR {
+      self.close_streams();
+      self.closed = true;
+      self.events.push_back(Http2Event::Error { protocol: false });
+      return;
+    }
+    self.peer_gone = true;
+    self.maybe_gone();
+  }
+
+  fn window_update_frame(&mut self, head: Head, payload: &[u8]) {
+    if payload.len() != 4 {
+      return self.fail(FRAME_SIZE_ERROR);
+    }
+    let increment =
+      i64::from(u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff);
+    let id = head.stream;
+    if id == 0 {
+      if increment == 0 {
+        return self.fail(PROTOCOL_ERROR);
+      }
+      self.send_window += increment;
+      if self.send_window > MAX_WINDOW {
+        return self.fail(FLOW_CONTROL_ERROR);
+      }
+      return self.send_blocked();
+    }
+    if id > self.highest_seen {
+      return self.fail(PROTOCOL_ERROR);
+    }
+    let Some(s) = self.streams.get_mut(&id) else {
+      return;
+    };
+    if increment == 0 {
+      return self.stream_error(id, PROTOCOL_ERROR);
+    }
+    s.send_window += increment;
+    if s.send_window > MAX_WINDOW {
+      return self.stream_error(id, FLOW_CONTROL_ERROR);
+    }
+    self.send_stream(id);
+  }
+
+  fn rst_frame(&mut self, head: Head, payload: &[u8]) {
+    let id = head.stream;
+    if id == 0 || id > self.highest_seen {
+      return self.fail(PROTOCOL_ERROR);
+    }
+    if payload.len() != 4 {
+      return self.fail(FRAME_SIZE_ERROR);
+    }
+    let Some(s) = self.streams.remove(&id) else {
+      return;
+    };
+    self.counts.rx_reset += 1;
+    if s.timed {
+      self.flush_timers.1.push(StreamId::from(id));
+    }
+    self.release(None, s.unreleased);
+    self.events.push_back(Http2Event::Reset {
+      stream: StreamId::from(id),
+      remote: true,
+    });
+    self.maybe_gone();
+  }
+
+  fn headers_frame(&mut self, head: Head, payload: &[u8]) {
+    if head.stream == 0 {
+      return self.fail(PROTOCOL_ERROR);
+    }
+    let mut p = payload;
+    let mut pad = 0;
+    if head.flags & PADDED != 0 {
+      let Some((&n, rest)) = p.split_first() else {
+        return self.fail(PROTOCOL_ERROR);
+      };
+      pad = usize::from(n);
+      p = rest;
+    }
+    if head.flags & PRIORITY_FLAG != 0 {
+      if p.len() < 5 {
+        return self.fail(PROTOCOL_ERROR);
+      }
+      let dependency = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff;
+      if dependency == head.stream {
+        return self.fail(PROTOCOL_ERROR);
+      }
+      p = &p[5 ..];
+    }
+    if pad > p.len() {
+      return self.fail(PROTOCOL_ERROR);
+    }
+    let fragment = &p[.. p.len() - pad];
+    if head.flags & END_HEADERS != 0 {
+      self.header_block(head.stream, head.flags, fragment);
+    } else {
+      self.continuation = Some((head.stream, head.flags, fragment.to_vec()));
+    }
+  }
+
+  fn continuation_frame(&mut self, head: Head, payload: &[u8]) {
+    let Some((stream, flags, mut block)) = self.continuation.take() else {
+      return self.fail(PROTOCOL_ERROR);
+    };
+    block.extend_from_slice(payload);
+    // A block this far beyond the largest header list is someone wasting the codec's memory.
+    if block.len() > 2 * self.max_header_list_size + MAX_FRAME {
+      return self.fail(PROTOCOL_ERROR);
+    }
+    if head.flags & END_HEADERS != 0 {
+      self.header_block(stream, flags, &block);
+    } else {
+      self.continuation = Some((stream, flags, block));
+    }
+  }
+
+  fn header_block(&mut self, id: u32, flags: u8, block: &[u8]) {
+    let end_stream = flags & END_STREAM != 0;
+    match self.streams.get(&id) {
+      Some(s) if s.recv_open => self.trailers(id, end_stream, block),
+      Some(_) => {
+        if self.skip_block(block) {
+          self.stream_error(id, STREAM_CLOSED);
+        }
+      },
+      // A closed stream: what the peer sent before it learned is dropped.
+      None if id <= self.highest_seen => {
+        self.skip_block(block);
+      },
+      None => self.request(id, end_stream, block),
+    }
+  }
+
+  /// Reads a block only for the table; whether it read.
+  fn skip_block(&mut self, block: &[u8]) -> bool {
+    if self.decoder.decode(block, |_, _| {}).is_err() {
+      self.fail(COMPRESSION_ERROR);
+      return false;
+    }
+    true
+  }
+
+  fn request(&mut self, id: u32, end_stream: bool, block: &[u8]) {
+    if id.is_multiple_of(2) {
+      return self.fail(PROTOCOL_ERROR);
+    }
+    self.highest_seen = id;
+    let mut pseudo = std::mem::take(&mut self.pseudo);
+    let mut cookies = std::mem::take(&mut self.cookies);
+    pseudo.clear();
+    cookies.clear();
+    let mut sink = RequestSink {
+      headers: HeaderMap::with_capacity(16, block.len() * 2 + 64),
+      pseudo: &mut pseudo,
+      cookies: &mut cookies,
+      spans: [None; 5],
+      regular: false,
+      malformed: false,
+      size: 0,
+      content_length: None,
+      upgrade: None,
+      allow_connect: self.allow_connect,
+    };
+    let decoded = self.decoder.decode(block, |n, v| sink.field(n, v));
+    let request = sink.finish();
+    self.pseudo = pseudo;
+    self.cookies = cookies;
+    if decoded.is_err() {
+      return self.fail(COMPRESSION_ERROR);
+    }
+    let oversize = request.size >= self.max_header_list_size;
+    if oversize {
+      // As `h2` answers headers too large to take.
+      let mut block = Vec::new();
+      self.encoder.begin(&mut block);
+      self.encoder.encode(b":status", b"431", &mut block);
+      self
+        .wire
+        .head(block.len(), HEADERS, END_STREAM | END_HEADERS, id);
+      self.wire.out.extend_from_slice(&block);
+      return self.write_rst(id, PROTOCOL_ERROR);
+    }
+    let content_length = match request.content_length {
+      Some(Ok(n)) => Some(n),
+      Some(Err(())) => return self.write_rst(id, PROTOCOL_ERROR),
+      None => None,
+    };
+    if request.malformed || (end_stream && content_length.is_some_and(|n| n > 0)) {
+      return self.write_rst(id, PROTOCOL_ERROR);
+    }
+    if self.streams.len() >= self.max_concurrent_streams {
+      return self.write_rst(id, REFUSED_STREAM);
+    }
+    if self.refusing && id > self.last_stream {
+      return self.write_rst(id, REFUSED_STREAM);
+    }
+    self.last_stream = self.last_stream.max(id);
+    if crate::overload::sheds(&self.refuse_point) {
+      return self.write_rst(id, REFUSED_STREAM);
+    }
+    self.events.push_back(Http2Event::Headers {
+      stream: StreamId::from(id),
+      headers: request.headers,
+      end_stream,
+    });
+    self.streams.insert(
+      id,
+      Stream {
+        recv_open: !end_stream,
+        recv_window: self.initial_stream_window,
+        unacked: 0,
+        content_left: content_length,
+        read_disabled: 0,
+        unreleased: 0,
+        deferred: Vec::new(),
+        send_window: self.peer_initial_window,
+        queue: VecDeque::new(),
+        end: None,
+        flush_timeout_ms: 0,
+        held: false,
+        listed: false,
+        timed: false,
+        blocked: false,
+      },
+    );
+  }
+
+  fn trailers(&mut self, id: u32, end_stream: bool, block: &[u8]) {
+    let mut sink = TrailerSink {
+      headers: HeaderMap::with_capacity(4, block.len() * 2),
+      malformed: false,
+      size: 0,
+    };
+    if self.decoder.decode(block, |n, v| sink.field(n, v)).is_err() {
+      return self.fail(COMPRESSION_ERROR);
+    }
+    let Some(s) = self.streams.get_mut(&id) else {
+      return;
+    };
+    if s.end.is_some() {
+      s.recv_open &= !end_stream;
+      return;
+    }
+    if !end_stream
+      || sink.malformed
+      || sink.size >= self.max_header_list_size
+      || s.content_left.is_some_and(|n| n > 0)
+    {
+      return self.stream_error(id, PROTOCOL_ERROR);
+    }
+    s.recv_open = false;
+    self.counts.trailers += 1;
+    self.events.push_back(Http2Event::Trailers {
+      stream: StreamId::from(id),
+      trailers: sink.headers,
+    });
+  }
+
+  /// A connection error: a `GOAWAY` with `code`, and the connection is over.
+  fn fail(&mut self, code: u32) {
+    if self.closed {
+      return;
+    }
+    self.wire.head(8, GOAWAY, 0, 0);
+    self
+      .wire
+      .out
+      .extend_from_slice(&self.last_stream.to_be_bytes());
+    self.wire.out.extend_from_slice(&code.to_be_bytes());
+    self.close_streams();
+    self.closed = true;
+    self.events.push_back(Http2Event::Error { protocol: true });
+  }
+
+  /// A stream error: the codec resets the stream with `code`.
+  fn stream_error(&mut self, id: u32, code: u32) {
+    self.write_rst(id, code);
+    let Some(s) = self.streams.remove(&id) else {
+      return;
+    };
+    self.release(None, s.unreleased);
+    if s.end.is_some() {
+      if s.timed {
+        self.flush_timers.1.push(StreamId::from(id));
+      }
+      self
+        .stream_ends
+        .push((StreamId::from(id), StreamEnd::Reset));
+    } else {
+      self.events.push_back(Http2Event::Reset {
+        stream: StreamId::from(id),
+        remote: false,
+      });
+    }
+    self.maybe_gone();
+  }
+
+  fn write_rst(&mut self, id: u32, code: u32) {
+    self.wire.head(4, RST_STREAM, 0, id);
+    self.wire.out.extend_from_slice(&code.to_be_bytes());
+    self.counts.tx_reset += 1;
+    if code == REFUSED_STREAM {
+      self.counts.stream_refused_errors += 1;
+    }
+  }
+
+  fn window_update(&mut self, id: u32, increment: u32) {
+    self.wire.head(4, WINDOW_UPDATE, 0, id);
+    self.wire.out.extend_from_slice(&increment.to_be_bytes());
+  }
+
+  /// `n` bytes of `stream`, or of a stream gone, were consumed: once half a window is, the peer
+  /// gets it back.
+  fn release(&mut self, stream: Option<u32>, n: usize) {
+    if n == 0 {
+      return;
+    }
+    self.unacked += n;
+    if self.unacked as i64 >= self.initial_connection_window / 2 {
+      let n = std::mem::take(&mut self.unacked);
+      self.recv_window += n as i64;
+      self.window_update(0, n as u32);
+    }
+    let Some(id) = stream else {
+      return;
+    };
+    let Some(s) = self.streams.get_mut(&id) else {
+      return;
+    };
+    if !s.recv_open {
+      return;
+    }
+    s.unacked += n;
+    if s.unacked as i64 >= self.initial_stream_window / 2 {
+      let n = std::mem::take(&mut s.unacked);
+      s.recv_window += n as i64;
+      self.window_update(id, n as u32);
+    }
+  }
+
+  /// The peer went away and its last stream ended: so does the connection.
+  fn maybe_gone(&mut self) {
+    if self.peer_gone && self.streams.is_empty() && !self.closed {
+      self.closed = true;
+    }
+  }
+
+  /// The connection is over: its open streams are reset, the newest first, as `resetAllStreams`
+  /// takes them.
+  fn close_streams(&mut self) {
+    for (id, s) in std::mem::take(&mut self.streams).into_iter().rev() {
+      if s.end.is_none() {
+        self.events.push_back(Http2Event::Reset {
+          stream: StreamId::from(id),
+          remote: true,
+        });
+      }
+    }
+  }
+
+  pub fn poll(&mut self) -> Option<Http2Event> {
+    if let Some(event) = self.resumed.pop_front() {
+      return Some(event);
+    }
+    while let Some(event) = self.events.pop_front() {
+      if let Some(event) = self.take(event) {
+        return Some(event);
+      }
+    }
+    None
+  }
+
+  /// A body is released as it is taken, as Envoy's codec consumes a `DATA` frame before it decodes
+  /// the next one. A read disabled stream's body is not released, and it and the trailers wait for
+  /// the stream to be enabled again, as `decodeData` buffers them.
+  fn take(&mut self, event: Http2Event) -> Option<Http2Event> {
+    let (Http2Event::Data { stream, .. } | Http2Event::Trailers { stream, .. }) = &event else {
+      return Some(event);
+    };
+    let id = *stream as u32;
+    let Some(s) = self.streams.get_mut(&id) else {
+      if let Http2Event::Data { data, .. } = &event {
+        self.release(None, data.len());
+      }
+      return Some(event);
+    };
+    if s.read_disabled == 0 {
+      if let Http2Event::Data { data, .. } = &event {
+        let n = data.len();
+        self.release(Some(id), n);
+      }
+      return Some(event);
+    }
+    if let Http2Event::Data { data, .. } = &event {
+      s.unreleased += data.len();
+    }
+    s.deferred.push(event);
+    None
+  }
+
+  /// The pieces to write downstream, after which the streams whose response ended learn what
+  /// became of their end. One held back gets a flush timer, as Envoy's codec's `onLocalEndStream`
+  /// does with pending data, unless its request is still going: Envoy's codec then resets it at its
+  /// next write, as the connection manager asked.
+  pub fn take_pieces(&mut self) -> Vec<Body> {
+    for id in std::mem::take(&mut self.unwritten_ends) {
+      let Some(s) = self
+        .streams
+        .get_mut(&id)
+        .filter(|s| s.end.is_some() && !s.held)
+      else {
+        continue;
+      };
+      s.held = true;
+      self.stream_ends.push((StreamId::from(id), StreamEnd::Held));
+      if s.recv_open {
+        if let Some(s) = self.streams.remove(&id) {
+          self.release(None, s.unreleased);
+        }
+        self.write_rst(id, INTERNAL_ERROR);
+        self.maybe_gone();
+      } else if s.flush_timeout_ms > 0 {
+        s.timed = true;
+        self
+          .flush_timers
+          .0
+          .push((StreamId::from(id), s.flush_timeout_ms));
+      }
+    }
+    self.wire.take()
+  }
+
+  /// [`Http2Server::take_pieces`] as one buffer.
+  #[cfg(test)]
+  pub fn take_output(&mut self) -> Vec<u8> {
+    self
+      .take_pieces()
+      .iter()
+      .flat_map(|p| p.iter().copied())
+      .collect()
+  }
+
+  /// The streams whose response ended but is not all written.
+  #[cfg(test)]
+  pub(super) fn ending(&self) -> usize {
+    self.streams.values().filter(|s| s.end.is_some()).count()
+  }
+
+  /// What became of the ends of streams whose response ended, since this was last called.
+  pub fn take_stream_ends(&mut self) -> Vec<(StreamId, StreamEnd)> {
+    std::mem::take(&mut self.stream_ends)
+  }
+
+  /// `setFlushTimeout`: how long the rest of `stream`'s response may wait for the client's window
+  /// once it ended; 0 is for ever.
+  pub fn set_flush_timeout(&mut self, stream: StreamId, ms: u64) {
+    if let Some(s) = self.stream_mut(stream) {
+      s.flush_timeout_ms = ms;
+    }
+  }
+
+  /// The flush timers to start, with their timeouts, and to stop, since they were last taken.
+  pub fn take_flush_timers(&mut self) -> (Vec<(StreamId, u64)>, Vec<StreamId>) {
+    std::mem::take(&mut self.flush_timers)
+  }
+
+  /// `onPendingFlushTimer`: what is left of `stream`'s response is dropped for a reset.
+  pub fn flush_timeout(&mut self, stream: StreamId) {
+    let Ok(id) = u32::try_from(stream) else {
+      return;
+    };
+    if !self.streams.get(&id).is_some_and(|s| s.end.is_some()) {
+      return;
+    }
+    if let Some(s) = self.streams.remove(&id) {
+      self.release(None, s.unreleased);
+    }
+    self.counts.tx_flush_timeout += 1;
+    self.write_rst(id, INTERNAL_ERROR);
+    self.stream_ends.push((stream, StreamEnd::Reset));
+    self.maybe_gone();
+  }
+
+  /// What the `http2.*` stats count since they were last taken.
+  pub fn take_counts(&mut self) -> Http2Counts {
+    std::mem::take(&mut self.counts)
+  }
+
+  pub fn is_closed(&self) -> bool {
+    self.closed
+  }
+
+  /// Whether `stream` is open on the codec, with a response to send.
+  pub fn has_stream(&self, stream: StreamId) -> bool {
+    u32::try_from(stream)
+      .ok()
+      .and_then(|id| self.streams.get(&id))
+      .is_some_and(|s| s.end.is_none())
+  }
+
+  /// The stream with a response still to send.
+  fn stream_mut(&mut self, stream: StreamId) -> Option<&mut Stream> {
+    let id = u32::try_from(stream).ok()?;
+    self.streams.get_mut(&id).filter(|s| s.end.is_none())
+  }
+
+  pub fn encode_informational(&mut self, stream: StreamId, headers: &HeaderMap) {
+    let Some(status) = status(headers).filter(|s| s.starts_with(b"1")) else {
+      return;
+    };
+    if self.stream_mut(stream).is_some() {
+      self.write_headers(stream as u32, 0, Some(status), headers);
+    }
+  }
+
+  pub fn encode_headers(&mut self, stream: StreamId, headers: &HeaderMap, end_stream: bool) {
+    if self.stream_mut(stream).is_none() {
+      return;
+    }
+    let id = stream as u32;
+    // `transformUpgradeResponseFromH1toH2`.
+    let upgraded;
+    let headers = if crate::upgrade::is_upgrade(headers) {
+      let mut h = headers.clone();
+      if h.get(b":status") == Some(b"101") {
+        h.set_in_place(b":status", b"200");
+      }
+      h.remove(b"upgrade");
+      h.remove(b"connection");
+      if h.get(b"content-length") == Some(b"0") {
+        h.remove(b"content-length");
+      }
+      upgraded = h;
+      &upgraded
+    } else {
+      headers
+    };
+    let Some(status) = status(headers) else {
+      return self.reset(stream);
+    };
+    let status: SmallVec<[u8; 3]> = SmallVec::from_slice(status);
+    if end_stream {
+      if let Some(s) = self.streams.get_mut(&id) {
+        s.end = Some(End::Data);
+      }
+    }
+    self.write_headers(
+      id,
+      if end_stream { END_STREAM } else { 0 },
+      Some(&status),
+      headers,
+    );
+    if end_stream {
+      self.end_written(id);
+    }
+  }
+
+  pub fn encode_data(&mut self, stream: StreamId, data: &[u8], end_stream: bool) {
+    self.encode_data_owned(stream, data.to_vec(), end_stream);
+  }
+
+  /// `encode_data`, which keeps `data` as it is instead of copying it.
+  pub fn encode_data_owned(&mut self, stream: StreamId, data: impl Into<Body>, end_stream: bool) {
+    let Some(s) = self.stream_mut(stream) else {
+      return;
+    };
+    let data = data.into();
+    if !data.is_empty() {
+      s.queue.push_back(data);
+    }
+    if end_stream {
+      s.end = Some(End::Data);
+    }
+    self.send_stream(stream as u32);
+  }
+
+  /// Empty trailers end the body instead, as Envoy's codec does.
+  pub fn encode_trailers(&mut self, stream: StreamId, trailers: &HeaderMap) {
+    if trailers.is_empty() {
+      return self.encode_data_owned(stream, Body::default(), true);
+    }
+    let Some(s) = self.stream_mut(stream) else {
+      return;
+    };
+    s.end = Some(End::Trailers(trailers.clone()));
+    self.send_stream(stream as u32);
+  }
+
+  /// Writes what `id` has to send as far as the windows let it, and its end once all its body is
+  /// written.
+  fn send_stream(&mut self, id: u32) {
+    let Some(s) = self.streams.get_mut(&id) else {
+      return;
+    };
+    while let Some(front) = s.queue.front_mut() {
+      let room = s
+        .send_window
+        .min(self.send_window)
+        .min(self.peer_max_frame as i64);
+      if room <= 0 {
+        if !s.blocked {
+          s.blocked = true;
+          self.blocked.push_back(id);
+        }
+        if s.end.is_some() && !s.listed {
+          s.listed = true;
+          self.unwritten_ends.push(id);
+        }
+        return;
+      }
+      let n = (room as usize).min(front.len());
+      let piece = if n == front.len() {
+        s.queue.pop_front().unwrap_or_default()
+      } else {
+        split_front(front, n)
+      };
+      s.send_window -= n as i64;
+      self.send_window -= n as i64;
+      let last = s.queue.is_empty() && matches!(s.end, Some(End::Data));
+      self
+        .wire
+        .head(n, DATA, if last { END_STREAM } else { 0 }, id);
+      self.wire.piece(piece);
+      if last {
+        return self.end_written(id);
+      }
+    }
+    match s.end.take() {
+      Some(End::Data) => {
+        s.end = Some(End::Data);
+        self.wire.head(0, DATA, END_STREAM, id);
+        self.end_written(id);
+      },
+      Some(End::Trailers(t)) => {
+        s.end = Some(End::Data);
+        self.write_headers(id, END_STREAM, None, &t);
+        self.end_written(id);
+      },
+      None => {},
+    }
+  }
+
+  /// The streams waiting for the connection's window get their turns while it lasts.
+  fn send_blocked(&mut self) {
+    let mut turns = self.blocked.len();
+    while turns > 0 && self.send_window > 0 {
+      turns -= 1;
+      let Some(id) = self.blocked.pop_front() else {
+        break;
+      };
+      let Some(s) = self.streams.get_mut(&id) else {
+        continue;
+      };
+      s.blocked = false;
+      self.send_stream(id);
+    }
+  }
+
+  /// `END_STREAM` went out on `id`: the stream is over unless its request goes on, which a reset
+  /// then ends, as `h2` and Envoy's codec do.
+  fn end_written(&mut self, id: u32) {
+    let Some(s) = self.streams.remove(&id) else {
+      return;
+    };
+    self
+      .stream_ends
+      .push((StreamId::from(id), StreamEnd::Written));
+    if s.timed {
+      self.flush_timers.1.push(StreamId::from(id));
+    }
+    if s.recv_open {
+      self.write_rst(id, NO_ERROR);
+    }
+    self.release(None, s.unreleased);
+    self.maybe_gone();
+  }
+
+  /// Writes a `HEADERS` frame, with `CONTINUATION` frames if the block needs them.
+  fn write_headers(&mut self, id: u32, flags: u8, status: Option<&[u8]>, headers: &HeaderMap) {
+    let start = self.wire.out.len();
+    self.wire.head(0, HEADERS, flags | END_HEADERS, id);
+    let block_start = self.wire.out.len();
+    self.encoder.begin(&mut self.wire.out);
+    if let Some(status) = status {
+      self.encoder.encode(b":status", status, &mut self.wire.out);
+    }
+    let mut lower = Vec::new();
+    for (k, v) in headers.iter() {
+      let k = if k.iter().any(u8::is_ascii_uppercase) {
+        lower.clear();
+        lower.extend(k.iter().map(u8::to_ascii_lowercase));
+        &lower[..]
+      } else {
+        k
+      };
+      if k.first() == Some(&b':')
+        || CONNECTION_HEADERS.contains(&k)
+        || (k == b"te" && v != b"trailers")
+        || !valid_name(k)
+        || !valid_value(v)
+      {
+        continue;
+      }
+      self.encoder.encode(k, v, &mut self.wire.out);
+    }
+    let len = self.wire.out.len() - block_start;
+    if len <= self.peer_max_frame {
+      let [_, a, b, c] = (len as u32).to_be_bytes();
+      self.wire.out[start .. start + 3].copy_from_slice(&[a, b, c]);
+      return;
+    }
+    // The block is cut into frames of the largest size the peer takes.
+    let block = self.wire.out.split_off(block_start);
+    self.wire.out.truncate(start);
+    let mut chunks = block.chunks(self.peer_max_frame).peekable();
+    let mut kind = HEADERS;
+    let mut first_flags = flags;
+    while let Some(chunk) = chunks.next() {
+      let end = if chunks.peek().is_none() {
+        END_HEADERS
+      } else {
+        0
+      };
+      self.wire.head(chunk.len(), kind, first_flags | end, id);
+      self.wire.out.extend_from_slice(chunk);
+      kind = CONTINUATION;
+      first_flags = 0;
+    }
+  }
+
+  /// Stops opening the peer's windows for what `stream` receives, as Envoy's codec does for a read
+  /// disabled stream, or undoes a stop. The stop ends with the stream.
+  pub fn read_disable(&mut self, stream: StreamId, disable: bool) {
+    let Ok(id) = u32::try_from(stream) else {
+      return;
+    };
+    let Some(s) = self.streams.get_mut(&id) else {
+      return;
+    };
+    if disable {
+      s.read_disabled += 1;
+      return;
+    }
+    s.read_disabled = s.read_disabled.saturating_sub(1);
+    if s.read_disabled > 0 {
+      return;
+    }
+    self.resumed.extend(s.deferred.drain(..));
+    let unreleased = std::mem::take(&mut s.unreleased);
+    self.release(Some(id), unreleased);
+  }
+
+  /// Resets `stream`, whose response is not complete, with `INTERNAL_ERROR` as Envoy's codec
+  /// resets a stream locally.
+  pub fn reset(&mut self, stream: StreamId) {
+    self.reset_with(stream, ResetCode::Internal);
+  }
+
+  /// `reset`, with the error code `reasonToReset` gives for why the stream ends.
+  pub fn reset_with(&mut self, stream: StreamId, code: ResetCode) {
+    if self.stream_mut(stream).is_none() {
+      return;
+    }
+    let id = stream as u32;
+    if let Some(s) = self.streams.remove(&id) {
+      self.release(None, s.unreleased);
+    }
+    self.write_rst(
+      id,
+      match code {
+        ResetCode::Internal => INTERNAL_ERROR,
+        ResetCode::Connect => CONNECT_ERROR,
+        ResetCode::Protocol => PROTOCOL_ERROR,
+      },
+    );
+    self.maybe_gone();
+  }
+
+  /// Whether frames other than a `PING` ack, and whether a `PING` ack, were read since this was
+  /// last called.
+  pub fn take_received(&mut self) -> (bool, bool) {
+    (
+      std::mem::take(&mut self.received_frames),
+      std::mem::take(&mut self.received_ping_ack),
+    )
+  }
+
+  /// `sendKeepalive`: a `PING` with `opaque`.
+  pub fn ping(&mut self, opaque: u64) {
+    if self.closed {
+      return;
+    }
+    self.wire.head(8, PING, 0, 0);
+    self.wire.out.extend_from_slice(&opaque.to_be_bytes());
+  }
+
+  /// `shutdownNotice`: a `GOAWAY` with the largest stream id, so that the peer opens no more.
+  pub fn shutdown_notice(&mut self) {
+    self.go_away(0x7fff_ffff);
+  }
+
+  /// `goAway`: a `GOAWAY` with the last stream the peer opened, after which its new streams are
+  /// refused.
+  pub fn go_away_now(&mut self) {
+    self.refusing = true;
+    if self.go_away(self.last_stream) {
+      self.counts.goaway_sent += 1;
+    }
+  }
+
+  /// Writes a `GOAWAY` frame with no error.
+  fn go_away(&mut self, last_stream: u32) -> bool {
+    if self.closed {
+      return false;
+    }
+    self.wire.head(8, GOAWAY, 0, 0);
+    self
+      .wire
+      .out
+      .extend_from_slice(&(last_stream & 0x7fff_ffff).to_be_bytes());
+    self.wire.out.extend_from_slice(&NO_ERROR.to_be_bytes());
+    true
+  }
+}
+
+/// The `:status` of response headers, if it is one HTTP knows the form of.
+fn status(headers: &HeaderMap) -> Option<&[u8]> {
+  let s = headers.get(b":status")?;
+  (s.len() == 3 && s.iter().all(u8::is_ascii_digit) && s[0] != b'0').then_some(s)
+}
+
+/// A header name as HTTP/2 has it: a token, in lower case.
+fn valid_name(name: &[u8]) -> bool {
+  !name.is_empty()
+    && name.iter().all(|&b| {
+      b.is_ascii_lowercase()
+        || b.is_ascii_digit()
+        || matches!(
+          b,
+          b'!'
+            | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+        )
+    })
+}
+
+/// A header value as the `http` crate takes it: no control characters but tab.
+fn valid_value(value: &[u8]) -> bool {
+  value
+    .iter()
+    .all(|&b| (b >= 0x20 && b != 0x7f) || b == b'\t')
+}
+
+/// A method: a token.
+fn valid_method(m: &[u8]) -> bool {
+  !m.is_empty()
+    && m
+      .iter()
+      .all(|&b| b.is_ascii_uppercase() || valid_name(&[b]))
+}
+
+/// A scheme as the `http` crate takes one.
+fn valid_scheme(s: &[u8]) -> bool {
+  !s.is_empty()
+    && s.len() <= 64
+    && s
+      .iter()
+      .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// An authority as the `http` crate takes one.
+fn valid_authority(s: &[u8]) -> bool {
+  if s.is_empty() {
+    return false;
+  }
+  let (mut colons, mut open, mut close, mut percent, mut at) = (0, false, false, false, None);
+  for (i, &b) in s.iter().enumerate() {
+    match b {
+      b'%' => percent = true,
+      b':' => {
+        colons += 1;
+        if colons > 8 {
+          return false;
+        }
+      },
+      b'[' => {
+        if percent || open {
+          return false;
+        }
+        open = true;
+      },
+      b']' => {
+        if !open || close {
+          return false;
+        }
+        close = true;
+        colons = 0;
+        percent = false;
+      },
+      b'@' => {
+        at = Some(i);
+        colons = 0;
+        percent = false;
+      },
+      b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b'-' | b'.' | b';' | b'='
+      | b'_' | b'~' => {},
+      _ if b.is_ascii_alphanumeric() => {},
+      _ => return false,
+    }
+  }
+  open == close && colons <= 1 && at != Some(s.len() - 1) && !percent
+}
+
+/// The path and query of `:path` as the `http` crate takes them, without a fragment.
+fn path_of(p: &[u8]) -> Option<&[u8]> {
+  let mut end = p.len();
+  let mut query = false;
+  let mut high = false;
+  for (i, &b) in p.iter().enumerate() {
+    match b {
+      b'#' => {
+        end = i;
+        break;
+      },
+      b'?' if !query => query = true,
+      0x7f ..= 0xff => high = true,
+      0x21 | 0x24 ..= 0x3b | 0x3d | 0x40 ..= 0x5f | 0x61 ..= 0x7a | 0x7c | 0x7e => {},
+      b'"' | b'{' | b'}' if !query => {},
+      b'?' | 0x3c | 0x3e | 0x60 | 0x7b | 0x7d | b'"' if query => {},
+      _ => return None,
+    }
+  }
+  let p = &p[.. end];
+  if high && std::str::from_utf8(p).is_err() {
+    return None;
+  }
+  Some(p)
+}
+
+const METHOD: usize = 0;
+const SCHEME: usize = 1;
+const AUTHORITY: usize = 2;
+const PATH: usize = 3;
+const PROTOCOL: usize = 4;
+
+/// What a request's header block came to.
+struct Request {
+  headers: HeaderMap,
+  malformed: bool,
+  size: usize,
+  content_length: Option<Result<u64, ()>>,
+}
+
+/// Builds a request's headers as its block is read: the pseudo-headers in the order the
+/// connection manager expects, then the rest as they came, with the cookies joined at the end.
+struct RequestSink<'a> {
+  headers: HeaderMap,
+  pseudo: &'a mut Vec<u8>,
+  cookies: &'a mut Vec<u8>,
+  /// Where each pseudo-header's value is in `pseudo`.
+  spans: [Option<(usize, usize)>; 5],
+  /// A regular header came, so the pseudo-headers are in `headers`.
+  regular: bool,
+  malformed: bool,
+  size: usize,
+  content_length: Option<Result<u64, ()>>,
+  /// The protocol an extended `CONNECT` upgrades to.
+  upgrade: Option<(usize, usize)>,
+  allow_connect: bool,
+}
+
+impl RequestSink<'_> {
+  fn field(&mut self, name: &[u8], value: &[u8]) {
+    self.size += name.len() + value.len() + 32;
+    if self.malformed {
+      return;
+    }
+    if name.first() == Some(&b':') {
+      let slot = match name {
+        b":method" => METHOD,
+        b":scheme" => SCHEME,
+        b":authority" => AUTHORITY,
+        b":path" => PATH,
+        b":protocol" => PROTOCOL,
+        _ => {
+          self.malformed = true;
+          return;
+        },
+      };
+      if self.regular || self.spans[slot].is_some() {
+        self.malformed = true;
+        return;
+      }
+      self.spans[slot] = Some((self.pseudo.len(), value.len()));
+      self.pseudo.extend_from_slice(value);
+      return;
+    }
+    if !self.regular {
+      self.regular = true;
+      self.pseudo_headers();
+      if self.malformed {
+        return;
+      }
+    }
+    if CONNECTION_HEADERS.contains(&name)
+      || (name == b"te" && value != b"trailers")
+      || !valid_name(name)
+      || !valid_value(value)
+    {
+      self.malformed = true;
+      return;
+    }
+    match name {
+      b"cookie" => {
+        if !self.cookies.is_empty() {
+          self.cookies.extend_from_slice(b"; ");
+        }
+        self.cookies.extend_from_slice(value);
+      },
+      b"host" if self.spans[AUTHORITY].is_none() => self.headers.add(b":authority", value),
+      _ => {
+        if name == b"content-length" {
+          let n = parse_u64(value);
+          self.content_length = match (self.content_length, n) {
+            (None, Some(n)) => Some(Ok(n)),
+            (Some(Ok(a)), Some(b)) if a == b => Some(Ok(a)),
+            _ => Some(Err(())),
+          };
+        }
+        self.headers.add(name, value);
+      },
+    }
+  }
+
+  fn span(&self, slot: usize) -> Option<&[u8]> {
+    self.spans[slot].map(|(at, len)| &self.pseudo[at .. at + len])
+  }
+
+  /// Checks the pseudo-headers as `h2` does, and puts them first in `headers`.
+  fn pseudo_headers(&mut self) {
+    let Some(method) = self.span(METHOD) else {
+      self.malformed = true;
+      return;
+    };
+    let connect = method == b"CONNECT";
+    let protocol = self.span(PROTOCOL);
+    let ok = valid_method(method)
+      && (protocol.is_none() || (connect && self.allow_connect))
+      && match self.span(SCHEME) {
+        Some(s) => !(connect && protocol.is_none()) && valid_scheme(s),
+        None => connect && protocol.is_none(),
+      }
+      && self.span(AUTHORITY).is_none_or(valid_authority)
+      && match self.span(PATH) {
+        Some(p) => !(connect && protocol.is_none()) && !p.is_empty() && path_of(p).is_some(),
+        None => connect && protocol.is_none(),
+      };
+    if !ok {
+      self.malformed = true;
+      return;
+    }
+    let upgrade = protocol.filter(|p| *p != b"bytestream").is_some();
+    if upgrade {
+      self.upgrade = self.spans[PROTOCOL];
+    }
+    let pseudo = std::mem::take(self.pseudo);
+    let get = |slot: usize| self.spans[slot].map(|(at, len)| &pseudo[at .. at + len]);
+    let headers = &mut self.headers;
+    headers.add(
+      b":method",
+      if upgrade {
+        b"GET"
+      } else {
+        method_of(&pseudo, self.spans[METHOD])
+      },
+    );
+    if let Some(s) = get(SCHEME) {
+      headers.add(b":scheme", s);
+    }
+    if let Some(a) = get(AUTHORITY) {
+      headers.add(b":authority", a);
+    }
+    if let Some(p) = get(PROTOCOL).filter(|_| !upgrade) {
+      headers.add(b":protocol", p);
+    }
+    if let Some(p) = get(PATH).and_then(path_of) {
+      if upgrade || !connect || p != b"/" {
+        headers.add(b":path", p);
+      }
+    }
+    *self.pseudo = pseudo;
+  }
+
+  fn finish(mut self) -> Request {
+    if !self.regular && !self.malformed {
+      self.pseudo_headers();
+    }
+    if !self.malformed {
+      if !self.cookies.is_empty() {
+        self.headers.add(b"cookie", self.cookies);
+      }
+      if let Some((at, len)) = self.upgrade {
+        self
+          .headers
+          .set_in_place(b"upgrade", &self.pseudo[at .. at + len]);
+        self.headers.set_in_place(b"connection", b"upgrade");
+      }
+    }
+    Request {
+      headers: self.headers,
+      malformed: self.malformed,
+      size: self.size,
+      content_length: self.content_length,
+    }
+  }
+}
+
+fn method_of(pseudo: &[u8], span: Option<(usize, usize)>) -> &[u8] {
+  span.map_or(&[][..], |(at, len)| &pseudo[at .. at + len])
+}
+
+fn parse_u64(v: &[u8]) -> Option<u64> {
+  if v.is_empty() || v.len() > 19 || !v.iter().all(u8::is_ascii_digit) {
+    return None;
+  }
+  Some(v.iter().fold(0u64, |n, d| n * 10 + u64::from(d - b'0')))
+}
+
+/// Builds the trailers of a request as their block is read.
+struct TrailerSink {
+  headers: HeaderMap,
+  malformed: bool,
+  size: usize,
+}
+
+impl TrailerSink {
+  fn field(&mut self, name: &[u8], value: &[u8]) {
+    self.size += name.len() + value.len() + 32;
+    if name.first() == Some(&b':')
+      || CONNECTION_HEADERS.contains(&name)
+      || (name == b"te" && value != b"trailers")
+      || !valid_name(name)
+      || !valid_value(value)
+    {
+      self.malformed = true;
+      return;
+    }
+    self.headers.add(name, value);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A frame as the peer reads or writes it.
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  struct F {
+    kind: u8,
+    flags: u8,
+    stream: u32,
+    payload: Vec<u8>,
+  }
+
+  fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut w = Wire::default();
+    w.head(payload.len(), kind, flags, stream);
+    w.out.extend_from_slice(payload);
+    w.out
+  }
+
+  fn frames(mut b: &[u8]) -> Vec<F> {
+    let mut out = Vec::new();
+    while b.len() >= 9 {
+      let h = Head::parse(b);
+      out.push(F {
+        kind: h.kind,
+        flags: h.flags,
+        stream: h.stream,
+        payload: b[9 .. 9 + h.len].to_vec(),
+      });
+      b = &b[9 + h.len ..];
+    }
+    assert!(b.is_empty(), "a partial frame");
+    out
+  }
+
+  fn code(f: &F) -> u32 {
+    let p = &f.payload[f.payload.len() - 4 ..];
+    u32::from_be_bytes([p[0], p[1], p[2], p[3]])
+  }
+
+  fn map(pairs: &[(&str, &str)]) -> HeaderMap {
+    let mut h = HeaderMap::with_capacity(pairs.len(), 64);
+    for (k, v) in pairs {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    h
+  }
+
+  const GET: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "http"),
+    (":authority", "h"),
+    (":path", "/"),
+  ];
+  const POST: &[(&str, &str)] = &[
+    (":method", "POST"),
+    (":scheme", "http"),
+    (":authority", "h"),
+    (":path", "/"),
+  ];
+
+  /// A client that writes raw frames.
+  struct Raw {
+    server: Http2Server,
+    encoder: Encoder,
+  }
+
+  impl Raw {
+    fn with(settings: &Http2Settings) -> Self {
+      let mut raw = Raw {
+        server: Http2Server::new(settings),
+        encoder: Encoder::default(),
+      };
+      let mut hello = PREFACE.to_vec();
+      hello.extend(frame(SETTINGS, 0, 0, &[]));
+      raw.server.dispatch(&hello, false);
+      raw.out();
+      raw
+    }
+
+    fn new() -> Self {
+      Self::with(&Http2Settings::default())
+    }
+
+    /// Windows of the protocol's default size.
+    fn small() -> Self {
+      Self::with(&Http2Settings {
+        initial_stream_window_size: 65_535,
+        initial_connection_window_size: 65_535,
+        ..Default::default()
+      })
+    }
+
+    fn block(&mut self, pairs: &[(&str, &str)]) -> Vec<u8> {
+      let mut b = Vec::new();
+      self.encoder.begin(&mut b);
+      for (k, v) in pairs {
+        self.encoder.encode(k.as_bytes(), v.as_bytes(), &mut b);
+      }
+      b
+    }
+
+    fn headers(&mut self, stream: u32, pairs: &[(&str, &str)], end_stream: bool) -> Vec<u8> {
+      let b = self.block(pairs);
+      frame(
+        HEADERS,
+        END_HEADERS | if end_stream { END_STREAM } else { 0 },
+        stream,
+        &b,
+      )
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+      self.server.dispatch(bytes, false);
+    }
+
+    fn request(&mut self, stream: u32, pairs: &[(&str, &str)], end_stream: bool) {
+      let f = self.headers(stream, pairs, end_stream);
+      self.send(&f);
+    }
+
+    fn events(&mut self) -> Vec<Http2Event> {
+      std::iter::from_fn(|| self.server.poll()).collect()
+    }
+
+    fn out(&mut self) -> Vec<F> {
+      frames(&self.server.take_output())
+    }
+  }
+
+  fn data_of(events: &[Http2Event]) -> (Vec<u8>, Vec<bool>) {
+    let mut body = Vec::new();
+    let mut ends = Vec::new();
+    for e in events {
+      if let Http2Event::Data {
+        data, end_stream, ..
+      } = e
+      {
+        body.extend_from_slice(data);
+        ends.push(*end_stream);
+      }
+    }
+    (body, ends)
+  }
+
+  fn window_updates(out: &[F], stream: u32) -> u32 {
+    out
+      .iter()
+      .filter(|f| f.kind == WINDOW_UPDATE && f.stream == stream)
+      .map(code)
+      .sum()
+  }
+
+  fn goaway(out: &[F]) -> Option<u32> {
+    out.iter().find(|f| f.kind == GOAWAY).map(code)
+  }
+
+  fn rst(out: &[F], stream: u32) -> Option<u32> {
+    out
+      .iter()
+      .find(|f| f.kind == RST_STREAM && f.stream == stream)
+      .map(code)
+  }
+
+  #[test]
+  fn the_server_starts_with_its_settings_and_connection_window() {
+    let mut s = Http2Server::new(&Http2Settings {
+      allow_connect: true,
+      hpack_table_size: 100,
+      ..Default::default()
+    });
+    let out = frames(&s.take_output());
+    assert_eq!(out[0].kind, SETTINGS);
+    let params: Vec<(u16, u32)> = out[0]
+      .payload
+      .chunks(6)
+      .map(|p| {
+        (
+          u16::from_be_bytes([p[0], p[1]]),
+          u32::from_be_bytes([p[2], p[3], p[4], p[5]]),
+        )
+      })
+      .collect();
+    assert_eq!(
+      params,
+      [(1, 100), (3, 1024), (4, 16 << 20), (6, 60 << 10), (8, 1)]
+    );
+    assert_eq!(window_updates(&out, 0), (24 << 20) - 65_535);
+  }
+
+  #[test]
+  fn a_bad_preface_ends_the_connection() {
+    let mut s = Http2Server::new(&Http2Settings::default());
+    s.take_output();
+    s.dispatch(b"PRI * HTTP/2.0\r\n\r\nXX", false);
+    assert!(s.is_closed());
+    assert_eq!(s.poll(), Some(Http2Event::Error { protocol: true }));
+    assert!(s.take_output().is_empty());
+  }
+
+  #[test]
+  fn the_preface_and_frames_are_read_however_they_are_split() {
+    let mut bytes = PREFACE.to_vec();
+    bytes.extend(frame(SETTINGS, 0, 0, &[]));
+    let mut enc = Raw::new();
+    bytes.extend(enc.headers(1, POST, false));
+    bytes.extend(frame(DATA, PADDED, 1, &[3, b'a', b'b', 0, 0, 0]));
+    bytes.extend(frame(DATA, END_STREAM, 1, b"cd"));
+    for at in 0 ..= bytes.len() {
+      let mut s = Http2Server::new(&Http2Settings::default());
+      s.dispatch(&bytes[.. at], false);
+      s.dispatch(&bytes[at ..], false);
+      let events: Vec<_> = std::iter::from_fn(|| s.poll()).collect();
+      assert!(
+        matches!(
+          events[0],
+          Http2Event::Headers {
+            stream: 1,
+            end_stream: false,
+            ..
+          }
+        ),
+        "split at {at}: {events:?}"
+      );
+      let (body, ends) = data_of(&events);
+      assert_eq!(body, b"abcd", "split at {at}");
+      assert_eq!(ends.last(), Some(&true), "split at {at}");
+      assert!(ends[.. ends.len() - 1].iter().all(|e| !e), "split at {at}");
+    }
+    let mut s = Http2Server::new(&Http2Settings::default());
+    for b in &bytes {
+      s.dispatch(std::slice::from_ref(b), false);
+    }
+    let events: Vec<_> = std::iter::from_fn(|| s.poll()).collect();
+    assert_eq!(data_of(&events).0, b"abcd");
+  }
+
+  #[test]
+  fn padding_goes_back_to_the_windows_at_once_and_data_once_taken() {
+    let mut r = Raw::small();
+    r.request(1, POST, false);
+    r.events();
+    let mut payload = vec![200u8];
+    payload.extend(vec![b'x'; 16_000 - 201]);
+    payload.extend(vec![0; 200]);
+    for _ in 0 .. 3 {
+      r.send(&frame(DATA, PADDED, 1, &payload));
+    }
+    // Only the padding of the first two frames went back, which is not half a window.
+    let out = r.out();
+    assert_eq!(window_updates(&out, 0), 0);
+    let (body, _) = data_of(&r.events());
+    assert_eq!(body.len(), 3 * (16_000 - 201));
+    let out = r.out();
+    assert_eq!(window_updates(&out, 0), 48_000);
+    assert_eq!(window_updates(&out, 1), 48_000);
+  }
+
+  #[test]
+  fn padding_longer_than_its_frame_ends_the_connection() {
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.send(&frame(DATA, PADDED, 1, &[5, b'a']));
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    assert!(r.server.is_closed());
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.send(&frame(DATA, PADDED, 1, &[]));
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+  }
+
+  #[test]
+  fn frames_too_large_end_the_connection() {
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.send(&frame(DATA, 0, 1, &vec![0; MAX_FRAME + 1]));
+    assert_eq!(goaway(&r.out()), Some(FRAME_SIZE_ERROR));
+    assert!(r.events().contains(&Http2Event::Error { protocol: true }));
+  }
+
+  #[test]
+  fn data_on_an_idle_stream_or_stream_zero_ends_the_connection() {
+    for stream in [0, 3] {
+      let mut r = Raw::new();
+      r.request(1, POST, false);
+      r.send(&frame(DATA, 0, stream, b"a"));
+      assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR), "stream {stream}");
+      assert_eq!(
+        r.events().last(),
+        Some(&Http2Event::Error { protocol: true })
+      );
+    }
+  }
+
+  #[test]
+  fn data_over_the_stream_window_resets_the_stream() {
+    let mut r = Raw::with(&Http2Settings {
+      initial_stream_window_size: 100,
+      initial_connection_window_size: 65_535,
+      ..Default::default()
+    });
+    r.request(1, POST, false);
+    r.events();
+    r.send(&frame(DATA, 0, 1, &[b'a'; 101]));
+    assert_eq!(rst(&r.out(), 1), Some(FLOW_CONTROL_ERROR));
+    assert_eq!(
+      r.events(),
+      [Http2Event::Reset {
+        stream: 1,
+        remote: false
+      }]
+    );
+    assert!(!r.server.is_closed());
+  }
+
+  #[test]
+  fn data_over_the_connection_window_ends_the_connection() {
+    let mut r = Raw::small();
+    for id in [1, 3, 5, 7, 9] {
+      r.request(id, POST, false);
+    }
+    for id in [1, 3, 5, 7] {
+      r.send(&frame(DATA, 0, id, &[b'a'; 16_384]));
+    }
+    r.send(&frame(DATA, 0, 9, &[b'a'; 1000]));
+    assert_eq!(goaway(&r.out()), Some(FLOW_CONTROL_ERROR));
+  }
+
+  #[test]
+  fn data_on_a_half_closed_stream_resets_it() {
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.events();
+    r.send(&frame(DATA, 0, 1, b"a"));
+    assert_eq!(rst(&r.out(), 1), Some(STREAM_CLOSED));
+    assert_eq!(
+      r.events(),
+      [Http2Event::Reset {
+        stream: 1,
+        remote: false
+      }]
+    );
+  }
+
+  #[test]
+  fn data_of_a_stream_gone_is_dropped_and_its_window_given_back() {
+    let mut r = Raw::small();
+    r.request(1, POST, false);
+    r.events();
+    r.server.reset(1);
+    r.out();
+    for _ in 0 .. 3 {
+      r.send(&frame(DATA, 0, 1, &[b'a'; 16_000]));
+    }
+    assert!(r.events().is_empty());
+    assert_eq!(window_updates(&r.out(), 0), 48_000);
+  }
+
+  #[test]
+  fn content_length_must_match_the_data() {
+    let cl = |n: &'static str| {
+      let mut h = POST.to_vec();
+      h.push(("content-length", n));
+      h
+    };
+    // More than it says.
+    let mut r = Raw::new();
+    r.request(1, &cl("3"), false);
+    r.events();
+    r.send(&frame(DATA, 0, 1, b"ab"));
+    r.send(&frame(DATA, 0, 1, b"cd"));
+    assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
+    let events = r.events();
+    assert_eq!(data_of(&events).0, b"ab");
+    assert_eq!(
+      events.last(),
+      Some(&Http2Event::Reset {
+        stream: 1,
+        remote: false
+      })
+    );
+    // Less than it says.
+    let mut r = Raw::new();
+    r.request(1, &cl("3"), false);
+    r.events();
+    r.send(&frame(DATA, END_STREAM, 1, b"ab"));
+    assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
+    assert_eq!(
+      r.events(),
+      [Http2Event::Reset {
+        stream: 1,
+        remote: false
+      }]
+    );
+    // None at all.
+    let mut r = Raw::new();
+    r.request(1, &cl("3"), true);
+    assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
+    assert!(r.events().is_empty());
+    // Trailers before all of it.
+    let mut r = Raw::new();
+    r.request(1, &cl("3"), false);
+    r.send(&frame(DATA, 0, 1, b"ab"));
+    r.request(1, &[("x-t", "1")], true);
+    assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
+    // Two that differ.
+    let mut h = cl("3");
+    h.push(("content-length", "4"));
+    let mut r = Raw::new();
+    r.request(1, &h, false);
+    assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
+    assert!(r.events().is_empty());
+    // Not a number.
+    let mut r = Raw::new();
+    r.request(1, &cl("x"), false);
+    assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
+    // All of it.
+    let mut r = Raw::new();
+    r.request(1, &cl("3"), false);
+    r.send(&frame(DATA, 0, 1, b"ab"));
+    r.send(&frame(DATA, END_STREAM, 1, b"c"));
+    assert_eq!(rst(&r.out(), 1), None);
+    assert_eq!(data_of(&r.events()).0, b"abc");
+  }
+
+  #[test]
+  fn malformed_requests_are_reset_without_a_word() {
+    let cases: &[&[(&str, &str)]] = &[
+      &[(":scheme", "http"), (":path", "/")],
+      &[(":method", "GET"), (":scheme", "http"), (":path", "")],
+      &[(":method", "GET"), (":path", "/")],
+      &[(":method", "GET"), (":scheme", "http")],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        (":status", "200"),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        (":method", "GET"),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        ("a", "b"),
+        (":path", "/"),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        ("A", "b"),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        ("connection", "close"),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        ("te", "gzip"),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        ("a", "b\nc"),
+      ],
+      &[(":method", "GET"), (":scheme", "http"), (":path", "/a b")],
+      &[(":method", "GET"), (":scheme", "ht tp"), (":path", "/")],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":authority", "a/b"),
+        (":path", "/"),
+      ],
+      &[(":method", "G T"), (":scheme", "http"), (":path", "/")],
+      &[
+        (":method", "CONNECT"),
+        (":authority", "h:1"),
+        (":path", "/"),
+      ],
+      &[
+        (":method", "CONNECT"),
+        (":scheme", "http"),
+        (":authority", "h:1"),
+      ],
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "http"),
+        (":path", "/"),
+      ],
+      &[
+        (":method", "GET"),
+        (":protocol", "websocket"),
+        (":scheme", "http"),
+        (":path", "/"),
+      ],
+    ];
+    for (i, case) in cases.iter().enumerate() {
+      let mut r = Raw::new();
+      r.request(1, case, true);
+      assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR), "case {i}");
+      assert!(r.events().is_empty(), "case {i}");
+      // The connection goes on.
+      r.request(3, GET, true);
+      assert!(
+        matches!(r.events()[..], [Http2Event::Headers { stream: 3, .. }]),
+        "case {i}"
+      );
+    }
+  }
+
+  #[test]
+  fn requests_come_up_with_their_pseudo_headers_first() {
+    let mut r = Raw::new();
+    r.request(
+      1,
+      &[
+        (":path", "/a?b#frag"),
+        (":authority", "h"),
+        (":scheme", "https"),
+        (":method", "GET"),
+        ("cookie", "a=1"),
+        ("x", "1"),
+        ("cookie", "b=2"),
+        ("te", "trailers"),
+      ],
+      true,
+    );
+    let events = r.events();
+    let [Http2Event::Headers {
+      headers,
+      end_stream: true,
+      ..
+    }] = &events[..]
+    else {
+      panic!("{events:?}");
+    };
+    let got: Vec<(String, String)> = headers
+      .iter()
+      .map(|(k, v)| {
+        (
+          String::from_utf8_lossy(k).into(),
+          String::from_utf8_lossy(v).into(),
+        )
+      })
+      .collect();
+    let want: Vec<(String, String)> = [
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "h"),
+      (":path", "/a?b"),
+      ("x", "1"),
+      ("te", "trailers"),
+      ("cookie", "a=1; b=2"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn host_stands_in_for_a_missing_authority() {
+    let mut r = Raw::new();
+    r.request(
+      1,
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        ("host", "h:8"),
+      ],
+      true,
+    );
+    let events = r.events();
+    let [Http2Event::Headers { headers, .. }] = &events[..] else {
+      panic!("{events:?}");
+    };
+    assert_eq!(headers.get(b":authority"), Some(&b"h:8"[..]));
+    assert_eq!(headers.get(b"host"), None);
+  }
+
+  #[test]
+  fn connect_and_extended_connect_come_up_as_envoy_has_them() {
+    let mut r = Raw::with(&Http2Settings {
+      allow_connect: true,
+      ..Default::default()
+    });
+    r.request(1, &[(":method", "CONNECT"), (":authority", "h:443")], false);
+    r.request(
+      3,
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "http"),
+        (":authority", "h"),
+        (":path", "/ws"),
+      ],
+      false,
+    );
+    r.request(
+      5,
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "bytestream"),
+        (":scheme", "http"),
+        (":authority", "h"),
+        (":path", "/"),
+      ],
+      false,
+    );
+    let pairs = |h: &HeaderMap| -> Vec<(String, String)> {
+      h.iter()
+        .map(|(k, v)| {
+          (
+            String::from_utf8_lossy(k).into(),
+            String::from_utf8_lossy(v).into(),
+          )
+        })
+        .collect()
+    };
+    let events = r.events();
+    let heads: Vec<_> = events
+      .iter()
+      .filter_map(|e| match e {
+        Http2Event::Headers { headers, .. } => Some(pairs(headers)),
+        _ => None,
+      })
+      .collect();
+    let s = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+      v.iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+    };
+    assert_eq!(
+      heads,
+      [
+        s(&[(":method", "CONNECT"), (":authority", "h:443")]),
+        s(&[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/ws"),
+          ("upgrade", "websocket"),
+          ("connection", "upgrade")
+        ]),
+        s(&[
+          (":method", "CONNECT"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":protocol", "bytestream")
+        ]),
+      ]
+    );
+  }
+
+  #[test]
+  fn header_blocks_go_on_in_continuation_frames() {
+    let mut r = Raw::new();
+    let block = r.block(GET);
+    let (a, b) = block.split_at(block.len() / 2);
+    r.send(&frame(HEADERS, END_STREAM, 1, a));
+    assert!(r.events().is_empty());
+    r.send(&frame(CONTINUATION, END_HEADERS, 1, b));
+    assert!(matches!(
+      r.events()[..],
+      [Http2Event::Headers {
+        stream: 1,
+        end_stream: true,
+        ..
+      }]
+    ));
+    // Any other frame in between ends the connection.
+    let mut r = Raw::new();
+    let block = r.block(GET);
+    r.send(&frame(HEADERS, END_STREAM, 1, &block[.. 2]));
+    r.send(&frame(PING, 0, 0, &[0; 8]));
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    // As does a continuation of another stream, or of none.
+    let mut r = Raw::new();
+    r.send(&frame(HEADERS, END_STREAM, 1, &block[.. 2]));
+    r.send(&frame(CONTINUATION, END_HEADERS, 3, &block[2 ..]));
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    let mut r = Raw::new();
+    r.send(&frame(CONTINUATION, END_HEADERS, 1, &block));
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+  }
+
+  #[test]
+  fn headers_with_padding_and_priority_are_read() {
+    let mut r = Raw::new();
+    let block = r.block(GET);
+    let mut p = vec![2u8, 0, 0, 0, 0, 16];
+    p.extend_from_slice(&block);
+    p.extend_from_slice(&[0, 0]);
+    r.send(&frame(
+      HEADERS,
+      END_HEADERS | END_STREAM | PADDED | PRIORITY_FLAG,
+      1,
+      &p,
+    ));
+    assert!(matches!(
+      r.events()[..],
+      [Http2Event::Headers { stream: 1, .. }]
+    ));
+    // A stream that depends on itself is an error.
+    let mut r = Raw::new();
+    let block = r.block(GET);
+    let mut p = vec![0u8, 0, 0, 1, 16];
+    p.extend_from_slice(&block);
+    r.send(&frame(HEADERS, END_HEADERS | PRIORITY_FLAG, 1, &p));
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+  }
+
+  #[test]
+  fn bad_header_blocks_and_stream_ids_end_the_connection() {
+    let mut r = Raw::new();
+    r.send(&frame(HEADERS, END_HEADERS, 1, &[0xff, 0xff, 0xff, 0xff]));
+    assert_eq!(goaway(&r.out()), Some(COMPRESSION_ERROR));
+    let mut r = Raw::new();
+    r.request(2, GET, true);
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    let mut r = Raw::new();
+    r.request(0, GET, true);
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    let mut r = Raw::new();
+    r.send(&frame(PUSH_PROMISE, END_HEADERS, 1, &[0, 0, 0, 2]));
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+  }
+
+  #[test]
+  fn headers_too_large_are_answered_with_431() {
+    let mut r = Raw::with(&Http2Settings {
+      max_header_list_size: 1000,
+      ..Default::default()
+    });
+    let big = "a".repeat(1000);
+    let mut h = GET.to_vec();
+    h.push(("x", &big));
+    r.request(1, &h, true);
+    let out = r.out();
+    assert_eq!(out[0].kind, HEADERS);
+    assert_eq!(out[0].flags, END_STREAM | END_HEADERS);
+    let mut d = Decoder::new(4096);
+    let mut status = Vec::new();
+    d.decode(&out[0].payload, |_, v| status = v.to_vec())
+      .unwrap();
+    assert_eq!(status, b"431");
+    assert_eq!(rst(&out, 1), Some(PROTOCOL_ERROR));
+    assert!(r.events().is_empty());
+  }
+
+  #[test]
+  fn trailers_must_end_the_stream_without_pseudo_headers() {
+    for (trailers, end) in [
+      (&[("x-t", "1")][..], false),
+      (&[(":path", "/")][..], true),
+      (&[("connection", "x")][..], true),
+    ] {
+      let mut r = Raw::new();
+      r.request(1, POST, false);
+      r.request(1, trailers, end);
+      assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR), "{trailers:?}");
+    }
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.request(1, &[("x-t", "1")], true);
+    let events = r.events();
+    assert_eq!(
+      events.last(),
+      Some(&Http2Event::Trailers {
+        stream: 1,
+        trailers: map(&[("x-t", "1")])
+      })
+    );
+    assert_eq!(r.server.take_counts().trailers, 1);
+  }
+
+  #[test]
+  fn settings_errors_end_the_connection() {
+    let cases: &[(Vec<u8>, u32)] = &[
+      (frame(SETTINGS, 0, 0, &[0, 2, 0, 0, 0, 2]), PROTOCOL_ERROR),
+      (
+        frame(SETTINGS, 0, 0, &[0, 5, 0, 0, 0x3f, 0xff]),
+        PROTOCOL_ERROR,
+      ),
+      (frame(SETTINGS, 0, 0, &[0, 5, 1, 0, 0, 0]), PROTOCOL_ERROR),
+      (
+        frame(SETTINGS, 0, 0, &[0, 4, 0x80, 0, 0, 0]),
+        FLOW_CONTROL_ERROR,
+      ),
+      (frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0]), FRAME_SIZE_ERROR),
+      (
+        frame(SETTINGS, ACK, 0, &[0, 4, 0, 0, 0, 0]),
+        FRAME_SIZE_ERROR,
+      ),
+      (frame(SETTINGS, 0, 1, &[]), PROTOCOL_ERROR),
+      (frame(PING, 0, 0, &[0; 7]), FRAME_SIZE_ERROR),
+      (frame(PING, 0, 1, &[0; 8]), PROTOCOL_ERROR),
+      (frame(WINDOW_UPDATE, 0, 0, &[0, 0, 0, 0]), PROTOCOL_ERROR),
+      (
+        frame(WINDOW_UPDATE, 0, 0, &[0x7f, 0xff, 0xff, 0xff]),
+        FLOW_CONTROL_ERROR,
+      ),
+      (frame(WINDOW_UPDATE, 0, 0, &[0, 0, 1]), FRAME_SIZE_ERROR),
+      (frame(WINDOW_UPDATE, 0, 9, &[0, 0, 0, 1]), PROTOCOL_ERROR),
+      (frame(RST_STREAM, 0, 0, &[0, 0, 0, 0]), PROTOCOL_ERROR),
+      (frame(RST_STREAM, 0, 9, &[0, 0, 0, 0]), PROTOCOL_ERROR),
+      (frame(PRIORITY, 0, 0, &[0; 5]), PROTOCOL_ERROR),
+      (frame(GOAWAY, 0, 0, &[0; 4]), FRAME_SIZE_ERROR),
+    ];
+    for (i, (bytes, want)) in cases.iter().enumerate() {
+      let mut r = Raw::new();
+      r.send(bytes);
+      assert_eq!(goaway(&r.out()), Some(*want), "case {i}");
+      assert!(r.server.is_closed(), "case {i}");
+    }
+  }
+
+  #[test]
+  fn settings_and_pings_are_acked() {
+    let mut r = Raw::new();
+    r.send(&frame(SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 1]));
+    r.send(&frame(PING, 0, 0, &[1, 2, 3, 4, 5, 6, 7, 8]));
+    r.send(&frame(PING, ACK, 0, &[0; 8]));
+    r.send(&frame(0xfa, 0, 0, b"unknown"));
+    let out = r.out();
+    assert_eq!(
+      out,
+      [
+        F {
+          kind: SETTINGS,
+          flags: ACK,
+          stream: 0,
+          payload: vec![]
+        },
+        F {
+          kind: PING,
+          flags: ACK,
+          stream: 0,
+          payload: vec![1, 2, 3, 4, 5, 6, 7, 8]
+        },
+      ]
+    );
+    assert_eq!(r.server.take_received(), (true, true));
+    assert_eq!(r.server.take_received(), (false, false));
+  }
+
+  #[test]
+  fn stream_window_errors_reset_only_the_stream() {
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.events();
+    r.send(&frame(WINDOW_UPDATE, 0, 1, &[0, 0, 0, 0]));
+    assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
+    assert_eq!(
+      r.events(),
+      [Http2Event::Reset {
+        stream: 1,
+        remote: false
+      }]
+    );
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.events();
+    r.send(&frame(WINDOW_UPDATE, 0, 1, &[0x7f, 0xff, 0xff, 0xff]));
+    assert_eq!(rst(&r.out(), 1), Some(FLOW_CONTROL_ERROR));
+    assert!(!r.server.is_closed());
+  }
+
+  #[test]
+  fn a_response_goes_out_as_the_windows_and_frame_size_let_it() {
+    let mut r = Raw::new();
+    // The peer's stream windows are 10 bytes.
+    r.send(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 10]));
+    r.request(1, GET, true);
+    r.events();
+    r.out();
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), false);
+    r.server.set_flush_timeout(1, 50);
+    r.server
+      .encode_data_owned(1, b"0123456789abcdefghijklmno".to_vec(), true);
+    let out = r.out();
+    assert_eq!(out.len(), 2);
+    assert_eq!((out[1].kind, out[1].flags), (DATA, 0));
+    assert_eq!(out[1].payload, b"0123456789");
+    assert_eq!(r.server.take_stream_ends(), [(1, StreamEnd::Held)]);
+    assert_eq!(r.server.take_flush_timers(), (vec![(1, 50)], vec![]));
+    assert!(!r.server.has_stream(1));
+    r.send(&frame(WINDOW_UPDATE, 0, 1, &[0, 0, 0, 10]));
+    let out = r.out();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].payload, b"abcdefghij");
+    r.send(&frame(WINDOW_UPDATE, 0, 1, &[0, 0, 0, 100]));
+    let out = r.out();
+    assert_eq!((out[0].kind, out[0].flags), (DATA, END_STREAM));
+    assert_eq!(out[0].payload, b"klmno");
+    assert_eq!(r.server.take_stream_ends(), [(1, StreamEnd::Written)]);
+    assert_eq!(r.server.take_flush_timers(), (vec![], vec![1]));
+    assert_eq!(r.server.ending(), 0);
+  }
+
+  #[test]
+  fn the_connection_window_is_shared_by_the_streams_in_turn() {
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.request(3, GET, true);
+    r.events();
+    r.out();
+    for id in [1, 3] {
+      r.server
+        .encode_headers(id, &map(&[(":status", "200")]), false);
+      r.server.encode_data_owned(id, vec![b'a'; 40_000], true);
+    }
+    let sent = |out: &[F], id: u32| -> usize {
+      out
+        .iter()
+        .filter(|f| f.kind == DATA && f.stream == id)
+        .map(|f| f.payload.len())
+        .sum()
+    };
+    let ended = |out: &[F]| -> Vec<u32> {
+      out
+        .iter()
+        .filter(|f| f.flags & END_STREAM != 0)
+        .map(|f| f.stream)
+        .collect()
+    };
+    let out = r.out();
+    assert_eq!((sent(&out, 1), sent(&out, 3)), (40_000, 65_535 - 40_000));
+    assert_eq!(ended(&out), [1]);
+    r.send(&frame(WINDOW_UPDATE, 0, 0, &[0, 0, 0x80, 0]));
+    let out = r.out();
+    assert_eq!(sent(&out, 3), 80_000 - 65_535);
+    assert_eq!(ended(&out), [3]);
+  }
+
+  #[test]
+  fn a_larger_frame_size_from_the_peer_makes_larger_frames() {
+    let mut r = Raw::new();
+    r.send(&frame(
+      SETTINGS,
+      0,
+      0,
+      &[0, 5, 0, 1, 0, 0, 0, 4, 0, 1, 0, 0],
+    ));
+    r.send(&frame(WINDOW_UPDATE, 0, 0, &[0, 1, 0, 0]));
+    r.request(1, GET, true);
+    r.out();
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), false);
+    r.server.encode_data_owned(1, vec![b'a'; 50_000], true);
+    let out = r.out();
+    let data: Vec<usize> = out
+      .iter()
+      .filter(|f| f.kind == DATA)
+      .map(|f| f.payload.len())
+      .collect();
+    assert_eq!(data, [50_000]);
+  }
+
+  #[test]
+  fn large_header_blocks_go_out_in_continuation_frames() {
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.out();
+    let big = "b".repeat(60_000);
+    r.server
+      .encode_headers(1, &map(&[(":status", "200"), ("x-big", &big)]), true);
+    let out = r.out();
+    let kinds: Vec<(u8, u8)> = out.iter().map(|f| (f.kind, f.flags)).collect();
+    assert_eq!(
+      kinds,
+      [
+        (HEADERS, END_STREAM),
+        (CONTINUATION, 0),
+        (CONTINUATION, END_HEADERS)
+      ]
+    );
+    let block: Vec<u8> = out.iter().flat_map(|f| f.payload.clone()).collect();
+    let mut got = Vec::new();
+    Decoder::new(4096)
+      .decode(&block, |k, v| got.push((k.to_vec(), v.len())))
+      .unwrap();
+    assert_eq!(got, [(b":status".to_vec(), 3), (b"x-big".to_vec(), 60_000)]);
+  }
+
+  #[test]
+  fn response_headers_drop_what_http2_forbids() {
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.out();
+    r.server.encode_headers(
+      1,
+      &map(&[
+        (":status", "200"),
+        ("Content-Type", "text/plain"),
+        ("connection", "close"),
+        ("transfer-encoding", "chunked"),
+        ("te", "gzip"),
+        ("bad name", "x"),
+        ("x-bad", "a\rb"),
+      ]),
+      true,
+    );
+    let out = r.out();
+    let mut got = Vec::new();
+    Decoder::new(4096)
+      .decode(&out[0].payload, |k, v| {
+        got.push((
+          String::from_utf8_lossy(k).to_string(),
+          String::from_utf8_lossy(v).to_string(),
+        ))
+      })
+      .unwrap();
+    assert_eq!(
+      got,
+      [
+        (":status".to_string(), "200".to_string()),
+        ("content-type".to_string(), "text/plain".to_string())
+      ]
+    );
+  }
+
+  #[test]
+  fn a_bad_status_resets_the_stream() {
+    for status in ["", "20", "2000", "abc", "099"] {
+      let mut r = Raw::new();
+      r.request(1, GET, true);
+      r.out();
+      r.server
+        .encode_headers(1, &map(&[(":status", status)]), true);
+      assert_eq!(rst(&r.out(), 1), Some(INTERNAL_ERROR), "{status:?}");
+      assert!(!r.server.has_stream(1));
+    }
+  }
+
+  #[test]
+  fn the_end_of_a_response_resets_a_request_that_goes_on() {
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.events();
+    r.out();
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), true);
+    let out = r.out();
+    assert_eq!(out[0].flags, END_STREAM | END_HEADERS);
+    assert_eq!(rst(&out, 1), Some(NO_ERROR));
+    assert_eq!(r.server.take_stream_ends(), [(1, StreamEnd::Written)]);
+    // What comes on the stream after is dropped.
+    r.send(&frame(DATA, END_STREAM, 1, b"late"));
+    assert!(r.events().is_empty());
+  }
+
+  #[test]
+  fn a_held_end_with_the_request_going_on_is_reset() {
+    let mut r = Raw::new();
+    r.send(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 1]));
+    r.request(1, POST, false);
+    r.events();
+    r.out();
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), false);
+    r.server.encode_data_owned(1, b"ab".to_vec(), true);
+    let out = r.out();
+    assert_eq!(rst(&out, 1), Some(INTERNAL_ERROR));
+    assert_eq!(r.server.take_stream_ends(), [(1, StreamEnd::Held)]);
+    assert_eq!(r.server.ending(), 0);
+  }
+
+  #[test]
+  fn a_flush_timeout_resets_what_is_left() {
+    let mut r = Raw::new();
+    r.send(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 1]));
+    r.request(1, GET, true);
+    r.out();
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), false);
+    r.server.set_flush_timeout(1, 10);
+    r.server.encode_data_owned(1, b"ab".to_vec(), true);
+    r.out();
+    r.server.take_stream_ends();
+    r.server.flush_timeout(1);
+    assert_eq!(rst(&r.out(), 1), Some(INTERNAL_ERROR));
+    assert_eq!(r.server.take_stream_ends(), [(1, StreamEnd::Reset)]);
+    assert_eq!(r.server.take_counts().tx_flush_timeout, 1);
+    // Not twice.
+    r.server.flush_timeout(1);
+    assert!(r.out().is_empty());
+  }
+
+  #[test]
+  fn a_peer_reset_of_a_held_end_stops_its_timer() {
+    let mut r = Raw::new();
+    r.send(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 1]));
+    r.request(1, GET, true);
+    r.events();
+    r.out();
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), false);
+    r.server.set_flush_timeout(1, 10);
+    r.server.encode_data_owned(1, b"ab".to_vec(), true);
+    r.out();
+    r.server.take_flush_timers();
+    r.send(&frame(RST_STREAM, 0, 1, &[0, 0, 0, 8]));
+    assert_eq!(
+      r.events(),
+      [Http2Event::Reset {
+        stream: 1,
+        remote: true
+      }]
+    );
+    assert_eq!(r.server.take_flush_timers(), (vec![], vec![1]));
+    assert_eq!(r.server.take_counts().rx_reset, 1);
+  }
+
+  #[test]
+  fn going_away_with_no_error_waits_for_the_streams() {
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.events();
+    r.send(&frame(GOAWAY, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(!r.server.is_closed());
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), true);
+    assert!(r.server.is_closed());
+    // An error ends it at once.
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.events();
+    r.send(&frame(GOAWAY, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 2]));
+    assert!(r.server.is_closed());
+    assert_eq!(
+      r.events(),
+      [
+        Http2Event::Reset {
+          stream: 1,
+          remote: true
+        },
+        Http2Event::Error { protocol: false }
+      ]
+    );
+  }
+
+  #[test]
+  fn new_streams_past_the_last_goaway_or_the_limit_are_refused() {
+    let mut r = Raw::with(&Http2Settings {
+      max_concurrent_streams: 1,
+      ..Default::default()
+    });
+    r.request(1, GET, true);
+    r.request(3, GET, true);
+    assert_eq!(rst(&r.out(), 3), Some(REFUSED_STREAM));
+    r.server.go_away_now();
+    let out = r.out();
+    assert_eq!(goaway(&out), Some(NO_ERROR));
+    // A refused stream was not opened.
+    assert_eq!(out[0].payload[.. 4], 1u32.to_be_bytes());
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), true);
+    r.request(5, GET, true);
+    assert_eq!(rst(&r.out(), 5), Some(REFUSED_STREAM));
+    let counts = r.server.take_counts();
+    assert_eq!(counts.stream_refused_errors, 2);
+    assert_eq!(counts.goaway_sent, 1);
+    let events = r.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+  }
+
+  #[test]
+  fn the_peers_header_table_size_is_followed() {
+    let mut r = Raw::new();
+    r.send(&frame(SETTINGS, 0, 0, &[0, 1, 0, 0, 0, 0]));
+    r.request(1, GET, true);
+    r.out();
+    r.server
+      .encode_headers(1, &map(&[(":status", "200"), ("x-a", "b")]), true);
+    let out = r.out();
+    // A table of 0 bytes, then nothing indexed.
+    let mut d = Decoder::new(4096);
+    d.decode(&out[0].payload, |_, _| {}).unwrap();
+    assert_eq!(out[0].payload[0], 0x20);
+  }
+
+  #[test]
+  fn a_shared_body_goes_out_as_it_is() {
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.out();
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), false);
+    let body = bytes::Bytes::from(vec![b'z'; 20_000]);
+    let at = body.as_ptr() as usize;
+    r.server
+      .encode_data_owned(1, Body::Shared(body.clone()), true);
+    let pieces = r.server.take_pieces();
+    let shared: Vec<(usize, usize)> = pieces
+      .iter()
+      .filter_map(|p| match p {
+        Body::Shared(b) => Some((b.as_ptr() as usize - at, b.len())),
+        Body::Owned(_) => None,
+      })
+      .collect();
+    assert_eq!(shared, [(0, 16_384), (16_384, 20_000 - 16_384)]);
+    let wire: Vec<u8> = pieces.iter().flat_map(|p| p.iter().copied()).collect();
+    let out = frames(&wire);
+    assert_eq!(out.last().map(|f| f.flags), Some(END_STREAM));
+  }
+
+  #[test]
+  fn data_in_a_lent_read_comes_up_shared() {
+    let mut raw = Raw::new();
+    raw.request(1, POST, false);
+    raw.events();
+    let mut read = frame(DATA, 0, 1, b"hello");
+    read.extend(frame(DATA, PADDED | END_STREAM, 1, &[1, b'!', 0]));
+    let source = crate::body::ReadSource::Downstream;
+    let mut connection = crate::downstream::tests::FakeConnection {
+      read: Some((source, vec![(read.as_ptr() as usize, read.len())])),
+      ..Default::default()
+    };
+    let events = crate::downstream::scoped(&mut connection, || {
+      crate::body::lend(source, &[(read.as_ptr(), read.len())], || {
+        raw.send(&read);
+        raw.events()
+      })
+    });
+    let range = read.as_ptr_range();
+    let pieces: Vec<(Vec<u8>, bool, bool)> = events
+      .iter()
+      .filter_map(|e| match e {
+        Http2Event::Data {
+          data, end_stream, ..
+        } => Some((
+          data.to_vec(),
+          matches!(data, Body::Shared(b) if range.contains(&b.as_ptr())),
+          *end_stream,
+        )),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      pieces,
+      [
+        (b"hello".to_vec(), true, false),
+        (b"!".to_vec(), true, true)
+      ]
+    );
+    assert_eq!(connection.reads_taken, 1);
+  }
+
+  #[test]
+  fn the_end_of_the_input_resets_the_open_streams() {
+    let mut r = Raw::new();
+    r.request(1, GET, false);
+    r.request(3, GET, false);
+    r.events();
+    r.server.dispatch(&[], true);
+    assert!(r.server.is_closed());
+    assert_eq!(
+      r.events(),
+      [
+        Http2Event::Reset {
+          stream: 3,
+          remote: true
+        },
+        Http2Event::Reset {
+          stream: 1,
+          remote: true
+        }
+      ]
+    );
+  }
+}

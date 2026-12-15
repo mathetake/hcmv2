@@ -3,12 +3,12 @@
 //! the same trait with many.
 
 pub mod body;
+mod hpack;
 pub mod http1;
 pub mod http2;
 pub(crate) mod request_line;
 pub mod stream;
 pub mod upstream;
-pub(crate) mod wake;
 
 use crate::body::Body;
 use crate::headers::HeaderMap;
@@ -74,6 +74,8 @@ pub enum ServerEvent {
     stream: StreamId,
     data: Body,
     end_stream: bool,
+    /// More of the data Envoy's codec passes on at once follows: the rest of an HTTP/2 frame.
+    more: bool,
   },
   Trailers {
     stream: StreamId,
