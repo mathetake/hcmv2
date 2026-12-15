@@ -16,6 +16,7 @@ use crate::body::Body;
 use crate::headers::HeaderMap;
 use crate::router::matcher::StringMatcher;
 use crate::upgrade;
+use bytes::Bytes;
 use std::collections::VecDeque;
 use std::io::Write;
 
@@ -316,8 +317,13 @@ pub struct Http1Server {
   buf: Vec<u8>,
   /// What the connection lends from its read and the codec has not consumed yet, when `buf` is
   /// empty: a body read from it shares it. [`Http1Server::settle`] copies what is left into `buf`
-  /// before the read goes away.
+  /// before the read goes away, or keeps it, if it is of a body.
   lent: &'static [u8],
+  /// What Envoy handed over of the reads that came while a body was not all read, after `buf`:
+  /// they are kept to be read rather than copied.
+  kept: VecDeque<Bytes>,
+  /// `lent` is what is left of the first of `kept`, rather than of the connection's read.
+  lent_kept: bool,
   eof: bool,
   state: ServerState,
   pending: VecDeque<ServerEvent>,
@@ -356,6 +362,8 @@ impl Http1Server {
     Self {
       buf: Vec::new(),
       lent: &[],
+      kept: VecDeque::new(),
+      lent_kept: false,
       eof: false,
       state: ServerState::Head,
       pending: VecDeque::new(),
@@ -425,15 +433,75 @@ impl Http1Server {
     matches!(self.state, ServerState::Head)
       && self.buf.is_empty()
       && self.lent.is_empty()
+      && self.kept.is_empty()
       && self.pending.is_empty()
   }
 
-  /// Copies what is left of the lent read into `buf`, as the read is going away.
+  /// Copies what is left of the lent read into `buf`, as the read is going away, or keeps it if it
+  /// is of a body.
   pub fn settle(&mut self) {
-    if !self.lent.is_empty() {
+    if self.lent.is_empty() {
+      return;
+    }
+    if self.lent_kept {
+      if let Some(first) = self.kept.front_mut() {
+        *first = first.slice_ref(self.lent);
+      }
+      self.lent_kept = false;
+    } else if matches!(self.state, ServerState::Body(..)) {
+      self.kept.push_back(Body::lent(self.lent).into_bytes());
+    } else {
+      self.buf.extend_from_slice(self.lent);
+    }
+    self.lent = &[];
+  }
+
+  /// What was kept of the reads past the body they came for is copied, to be read as the next
+  /// request.
+  fn unkeep(&mut self) {
+    self.settle();
+    for kept in std::mem::take(&mut self.kept) {
+      self.buf.extend_from_slice(&kept);
+    }
+  }
+
+  /// Reads the first of `kept` as it is lent, if nothing comes before it.
+  fn lend_kept(&mut self) {
+    if self.buf.is_empty() && self.lent.is_empty() {
+      if let Some(first) = self.kept.front() {
+        // SAFETY: the bytes stay where they are while `kept` holds them, which it does until
+        // `lent` is all read or `settle` is done with it.
+        self.lent = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(first.as_ref()) };
+        self.lent_kept = true;
+      }
+    }
+  }
+
+  /// `n` bytes of what is lent were read: the first of `kept` goes once it is all read.
+  fn lent_read(&mut self, n: usize) {
+    self.lent = &self.lent[n ..];
+    if self.lent_kept && self.lent.is_empty() {
+      self.kept.pop_front();
+      self.lent_kept = false;
+    }
+  }
+
+  /// No more of a body can be read from what comes first, which ends in the middle of framing:
+  /// it is copied with the read after it, if there is one, to be read as one.
+  fn join_kept(&mut self) -> bool {
+    if self.kept.len() <= usize::from(self.lent_kept) {
+      return false;
+    }
+    if self.lent_kept {
       self.buf.extend_from_slice(self.lent);
       self.lent = &[];
+      self.lent_kept = false;
+      self.kept.pop_front();
     }
+    if let Some(next) = self.kept.pop_front() {
+      self.buf.extend_from_slice(&next);
+    }
+    true
   }
 
   /// Drops `n` bytes read from where the bytes are.
@@ -670,11 +738,17 @@ impl ServerCodec for Http1Server {
         self.buf.extend_from_slice(&data[.. end]);
         // SAFETY: as below.
         self.lent = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(&data[end ..]) };
-      } else if self.buf.is_empty() && self.lent.is_empty() {
+      } else if self.buf.is_empty() && self.lent.is_empty() && self.kept.is_empty() {
         // SAFETY: the connection settles the codec, which copies what is left of `data`, before
         // `data` goes away, and nothing keeps a reference to it past that: a body shares it only
         // through what Envoy hands over.
         self.lent = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(data) };
+      } else if matches!(self.state, ServerState::Body(..)) {
+        // A body that came before is not all read: what Envoy read is kept, not copied.
+        self.settle();
+        if !data.is_empty() {
+          self.kept.push_back(Body::lent(data).into_bytes());
+        }
       } else {
         self.settle();
         self.buf.extend_from_slice(data);
@@ -690,6 +764,9 @@ impl ServerCodec for Http1Server {
       }
       match &mut self.state {
         ServerState::Head => {
+          if !self.kept.is_empty() {
+            self.unkeep();
+          }
           if self.buf.is_empty() && self.lent.is_empty() {
             return None;
           }
@@ -702,21 +779,37 @@ impl ServerCodec for Http1Server {
         ServerState::Body(id, decoder) => {
           let id = *id;
           // A close ends an upgraded connection rather than its request.
-          let eof = self.eof && !self.active.is_some_and(|a| a.upgrade);
-          let decoded = if self.buf.is_empty() {
-            decoder.decode_lent(self.lent, eof).map(|(events, n)| {
-              self.lent = &self.lent[n ..];
-              events
-            })
+          if self.buf.is_empty() && self.lent.is_empty() && !self.kept.is_empty() {
+            self.lend_kept();
+            continue;
+          }
+          // The close ends what comes last, not what comes before it.
+          let last = if self.buf.is_empty() {
+            !self.lent_kept || self.kept.len() == 1
           } else {
-            decoder.decode(&mut self.buf, eof)
+            self.lent.is_empty() && self.kept.is_empty()
+          };
+          let eof = last && self.eof && !self.active.is_some_and(|a| a.upgrade);
+          let decoded = if self.buf.is_empty() {
+            let kept = self.kept.front().filter(|_| self.lent_kept);
+            decoder
+              .decode_lent(self.lent, kept, eof)
+              .map(|(events, n)| (events, Some(n)))
+          } else {
+            decoder.decode(&mut self.buf, eof).map(|e| (e, None))
           };
           match decoded {
-            Ok(events) => {
+            Ok((events, n)) => {
               if decoder.is_done() {
                 self.state = ServerState::WaitResponse(id);
               }
+              if let Some(n) = n {
+                self.lent_read(n);
+              }
               if events.is_empty() {
+                if self.join_kept() {
+                  continue;
+                }
                 return None;
               }
               for e in events {
@@ -1252,10 +1345,12 @@ impl Http1Client {
         },
         ClientState::Body(decoder) => {
           let decoded = if self.buf.is_empty() {
-            decoder.decode_lent(self.lent, self.eof).map(|(events, n)| {
-              self.lent = &self.lent[n ..];
-              events
-            })
+            decoder
+              .decode_lent(self.lent, None, self.eof)
+              .map(|(events, n)| {
+                self.lent = &self.lent[n ..];
+                events
+              })
           } else {
             decoder.decode(&mut self.buf, self.eof)
           };
@@ -1883,6 +1978,162 @@ mod tests {
     assert!(!s.is_idle());
     s.on_stream_complete(1);
     assert!(s.is_idle());
+  }
+
+  #[test]
+  fn a_body_that_waits_keeps_what_envoy_read_for_it_rather_than_copying_it() {
+    use crate::body::ReadSource::Downstream;
+    let mut s = Http1Server::default();
+    let first = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 6\r\n\r\nab".to_vec();
+    let (head, taken) = lending(Downstream, &first, || {
+      s.dispatch(&first, false);
+      // The stream waits after its head, as for its upstream connection.
+      let head = s.poll();
+      s.settle();
+      head
+    });
+    assert!(matches!(head, Some(ServerEvent::Headers { stream: 1, .. })));
+    assert_eq!(taken, 1, "what is left of the read is handed over");
+    let second = b"cd".to_vec();
+    let (_, taken) = lending(Downstream, &second, || {
+      s.dispatch(&second, false);
+      s.settle();
+    });
+    assert_eq!(taken, 1);
+    let third = b"ef".to_vec();
+    let (events, _) = lending(Downstream, &third, || {
+      s.dispatch(&third, false);
+      let events = drain(&mut s);
+      s.settle();
+      events
+    });
+    let reads = [&first[first.len() - 2 ..], &second[..], &third[..]];
+    let pieces: Vec<&Body> = events
+      .iter()
+      .filter_map(|e| match e {
+        ServerEvent::Data { data, .. } if !data.is_empty() => Some(data),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(pieces.len(), reads.len(), "{events:?}");
+    for (piece, read) in pieces.iter().zip(reads) {
+      assert_eq!(&piece[..], read);
+      assert!(
+        matches!(piece, Body::Shared(b) if b.as_ptr() == read.as_ptr()),
+        "{piece:?} is not shared"
+      );
+    }
+    assert!(matches!(
+      events.last(),
+      Some(ServerEvent::Data {
+        end_stream: true,
+        ..
+      })
+    ));
+    s.on_stream_complete(1);
+    assert!(s.is_idle());
+  }
+
+  /// `events` with the data of each stretch of them joined.
+  fn summary(events: &[ServerEvent]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut data = Vec::new();
+    let flush = |data: &mut Vec<u8>, out: &mut Vec<String>, end: bool| {
+      if !data.is_empty() || end {
+        out.push(format!(
+          "data {:?} end={end}",
+          String::from_utf8_lossy(data)
+        ));
+        data.clear();
+      }
+    };
+    for e in events {
+      if let ServerEvent::Data {
+        data: d,
+        end_stream,
+        ..
+      } = e
+      {
+        data.extend_from_slice(d);
+        if *end_stream {
+          flush(&mut data, &mut out, true);
+        }
+        continue;
+      }
+      flush(&mut data, &mut out, false);
+      out.push(match e {
+        ServerEvent::Headers { stream, .. } => format!("headers {stream}"),
+        ServerEvent::Trailers { trailers, .. } => format!("trailers {:?}", keys(trailers)),
+        ServerEvent::Error(e) => format!("error {e:?}"),
+        ServerEvent::Data { .. } => unreachable!(),
+      });
+    }
+    flush(&mut data, &mut out, false);
+    out
+  }
+
+  #[test]
+  fn a_body_read_while_its_stream_waits_is_read_as_it_is_at_once() {
+    let requests: [(&[u8], bool); 6] = [
+      (b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 6\r\n\r\nabcdef", false),
+      (b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 6\r\n\r\nabcd", true),
+      (
+        b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n1\r\nd\r\n0\r\n\r\n",
+        false,
+      ),
+      (
+        b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\nzz\r\n",
+        false,
+      ),
+      (
+        b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n2\r\nab\r\n",
+        true,
+      ),
+      (
+        b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nabGET /2 HTTP/1.1\r\nhost: h\r\n\r\n",
+        false,
+      ),
+    ];
+    // Each read is a copy that goes away once the codec settles, as Envoy's read does.
+    let run = |reads: &[&[u8]], eof: bool| {
+      let mut s = Http1Server::default();
+      let mut events = Vec::new();
+      for (i, read) in reads.iter().enumerate() {
+        let read = read.to_vec();
+        let last = i + 1 == reads.len();
+        s.dispatch(&read, eof && last);
+        if last {
+          events.extend(drain(&mut s));
+        } else if i == 0 {
+          // The stream waits after its head, as for its upstream connection.
+          events.extend(s.poll());
+        }
+        s.settle();
+      }
+      s.on_stream_complete(1);
+      events.extend(drain(&mut s));
+      summary(&events)
+    };
+    for (input, eof) in requests {
+      let head = input.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+      let whole = run(&[input], eof);
+      for a in head .. input.len() {
+        for b in a ..= input.len() {
+          let reads = [&input[.. a], &input[a .. b], &input[b ..]];
+          let got = run(&reads, eof);
+          let context = format!("{:?} read as {reads:?}", String::from_utf8_lossy(input));
+          if whole.last().is_some_and(|e| e.starts_with("error")) {
+            // As in Envoy, a malformed body drops what was read of it with the error, but not
+            // what came in reads before.
+            assert_eq!(got.first(), whole.first(), "{context}");
+            assert_eq!(got.last(), whole.last(), "{context}");
+            assert!(got.len() <= whole.len() + 1, "{got:?} {context}");
+          } else {
+            assert_eq!(got, whole, "{context}");
+          }
+        }
+      }
+    }
   }
 
   #[test]

@@ -41,6 +41,8 @@ impl StreamCodec {
   }
 }
 
+// Boxing the HTTP/1 codec would cost each connection an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum DownstreamCodec {
   Http1(Http1Server),
   Stream(StreamCodec),

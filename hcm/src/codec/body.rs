@@ -139,19 +139,22 @@ impl BodyDecoder {
   }
 
   /// [`BodyDecoder::decode`] of bytes the codec does not keep, of which it returns how many it
-  /// consumed: a body that is one piece of them shares what Envoy lent.
+  /// consumed: a body that is one piece of them shares what Envoy lent, or `kept`, which they are
+  /// a part of.
   pub fn decode_lent(
     &mut self,
     input: &[u8],
+    kept: Option<&bytes::Bytes>,
     eof: bool,
   ) -> Result<(Vec<BodyEvent>, usize), CodecError> {
     if let Some(e) = self.error.take() {
       return Err(e);
     }
     let scan = self.scan(input, eof)?;
-    let data = match scan.ranges.as_slice() {
-      [(a, b)] => Body::lent(&input[*a .. *b]),
-      ranges => joined(input, ranges),
+    let data = match (scan.ranges.as_slice(), kept) {
+      ([(a, b)], Some(kept)) => Body::Shared(kept.slice_ref(&input[*a .. *b])),
+      ([(a, b)], None) => Body::lent(&input[*a .. *b]),
+      (ranges, _) => joined(input, ranges),
     };
     Ok((self.events(data, scan.trailers, eof)?, scan.consumed))
   }
