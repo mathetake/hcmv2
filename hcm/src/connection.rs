@@ -20654,6 +20654,133 @@ content-length: 10
     }
 
     #[test]
+    fn an_http2_request_body_goes_upstream_in_order_when_its_connection_comes_late() {
+      use crate::multiplex::{CodecType, ConnectionManager};
+      let request = h2_request(1, 0, 65536, 1 << 20);
+      let cuts: Vec<usize> = (1 .. request.len()).step_by(4093).collect();
+      for (i, &a) in cuts.iter().enumerate() {
+        for &b in &cuts[i ..] {
+          for ready_after in 0 .. 3 {
+            for pieces in [false, true] {
+              let settings = Settings {
+                codec_type: CodecType::Http2,
+                ..test_settings()
+              };
+              let (shared, ..) =
+                shared_with_chain(vec![Behavior::Pass], route_to("backend"), settings);
+              let mut c = ConnectionManager::new(shared);
+              c.start();
+              let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+              hello.extend(frame(4, 0, 0, &[0, 4, 1, 0, 0, 0]));
+              hello.extend(frame(4, 1, 0, &[]));
+              c.on_downstream_data(&hello, false);
+              let reads: Vec<&[u8]> = if b > a {
+                vec![&request[.. a], &request[a .. b], &request[b ..]]
+              } else {
+                vec![&request[.. a], &request[a ..]]
+              };
+              let mut up = Vec::new();
+              let mut connects = Vec::new();
+              let mut run = |c: &mut ConnectionManager,
+                             actions: Vec<Action>,
+                             connects: &mut Vec<UpstreamId>,
+                             ready: bool| {
+                let mut queue = std::collections::VecDeque::from(actions);
+                if ready {
+                  for id in connects.drain(..) {
+                    queue.extend(c.on_upstream_ready(id));
+                  }
+                }
+                while let Some(a) = queue.pop_front() {
+                  match a {
+                    Action::UpstreamConnect { id, .. } if ready => {
+                      queue.extend(c.on_upstream_ready(id))
+                    },
+                    Action::UpstreamConnect { id, .. } => connects.push(id),
+                    Action::Upstream { bytes, .. } => up.extend_from_slice(&bytes),
+                    _ => {},
+                  }
+                }
+              };
+              if pieces {
+                let actions = c.on_downstream_reads(&reads, false);
+                run(&mut c, actions, &mut connects, false);
+              } else {
+                for (n, r) in reads.iter().enumerate() {
+                  let actions = c.on_downstream_data(r, false);
+                  run(&mut c, actions, &mut connects, n > ready_after);
+                }
+              }
+              run(&mut c, Vec::new(), &mut connects, true);
+              let (head, body) = chunked_request(&up);
+              assert!(head.contains("transfer-encoding: chunked"), "{head}");
+              assert_eq!(
+                body, 65536,
+                "cut at {a} and {b}, ready after {ready_after}, pieces {pieces}"
+              );
+            }
+          }
+        }
+      }
+    }
+
+    #[test]
+    fn a_request_body_goes_upstream_in_order_when_another_stream_gets_its_connection_at_once() {
+      use crate::multiplex::{CodecType, ConnectionManager};
+      let settings = Settings {
+        codec_type: CodecType::Http2,
+        ..test_settings()
+      };
+      let (shared, ..) = shared_with_chain(vec![Behavior::Pass], route_to("backend"), settings);
+      let mut c = ConnectionManager::new(shared);
+      c.start();
+      let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+      hello.extend(frame(4, 0, 0, &[0, 4, 1, 0, 0, 0]));
+      hello.extend(frame(4, 1, 0, &[]));
+      c.on_downstream_data(&hello, false);
+      let post = h2_request(1, 0, 65536, 1 << 20);
+      let frame_end = |at: usize| {
+        at + 9
+          + (usize::from(post[at]) << 16
+            | usize::from(post[at + 1]) << 8
+            | usize::from(post[at + 2]))
+      };
+      let head_end = frame_end(frame_end(0));
+      let first_data_end = frame_end(head_end);
+      // The pool has a connection for each stream at once, as Envoy's gives an idle one inline.
+      let mut up: std::collections::HashMap<UpstreamId, Vec<u8>> = Default::default();
+      let mut run = |c: &mut ConnectionManager, actions: Vec<Action>| {
+        let mut queue = std::collections::VecDeque::from(actions);
+        while let Some(a) = queue.pop_front() {
+          match a {
+            Action::UpstreamConnect { id, .. } => {
+              let more = c.on_upstream_ready(id);
+              crate::follow_up(&mut queue, more);
+            },
+            Action::Upstream { id, bytes } => up.entry(id).or_default().extend_from_slice(&bytes),
+            _ => {},
+          }
+        }
+      };
+      let actions = c.on_downstream_data(&post[.. head_end], false);
+      run(&mut c, actions);
+      // A stream begins between the frames of the body, whose first frame waits for the end of the
+      // read when the new stream asks for its connection.
+      let mut read = post[head_end .. first_data_end].to_vec();
+      read.extend(h2_request(3, 0, 0, 1));
+      read.extend_from_slice(&post[first_data_end ..]);
+      let actions = c.on_downstream_data(&read, false);
+      run(&mut c, actions);
+      let posted = up
+        .values()
+        .find(|b| b.starts_with(b"POST"))
+        .expect("the POST went upstream");
+      let (head, body) = chunked_request(posted);
+      assert!(head.contains("transfer-encoding: chunked"), "{head}");
+      assert_eq!(body, 65536);
+    }
+
+    #[test]
     fn an_http2_response_body_goes_out_with_its_frames_in_one_write_without_a_copy() {
       use crate::multiplex::{CodecType, ConnectionManager};
       let settings = Settings {

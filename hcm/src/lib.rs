@@ -871,11 +871,16 @@ impl HcmFilter {
           vec![]
         },
       };
-      for a in follow_up.into_iter().rev() {
-        queue.push_front(a);
-      }
+      crate::follow_up(&mut queue, follow_up);
     }
   }
+}
+
+/// Queues what carrying out an action led to after the actions queued before it, which the module
+/// asked for first: a connection Envoy's pool gives at once can resume streams, whose writes then
+/// go after the writes they had asked for.
+pub(crate) fn follow_up(queue: &mut VecDeque<Action>, actions: Vec<Action>) {
+  queue.extend(actions);
 }
 
 fn cluster_stat(stat: ClusterStat) -> abi::envoy_dynamic_module_type_network_filter_cluster_stat {
