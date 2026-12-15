@@ -4,6 +4,7 @@
 use super::http1::ClientEvent;
 use super::wake::{Wake, Wakes};
 use super::{CodecError, StreamId};
+use crate::body::Body;
 use crate::headers::HeaderMap;
 use bytes::Bytes;
 use envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint;
@@ -75,7 +76,7 @@ pub enum Http2Event {
   },
   Data {
     stream: StreamId,
-    data: Vec<u8>,
+    data: Body,
     end_stream: bool,
   },
   Trailers {
@@ -581,7 +582,7 @@ impl Http2Server {
           data, end_stream, ..
         },
       ) => {
-        held.extend_from_slice(&data);
+        held.make_mut().extend_from_slice(&data);
         *held_end |= end_stream;
       },
       (_, event) => s.deferred.push(event),
@@ -1119,7 +1120,7 @@ impl Http2Server {
             let end_stream = recv.is_end_stream();
             self.events.push_back(Http2Event::Data {
               stream: id,
-              data: data.to_vec(),
+              data: data.into(),
               end_stream,
             });
             if end_stream {
@@ -1149,7 +1150,7 @@ impl Http2Server {
                 },
                 None => Http2Event::Data {
                   stream: id,
-                  data: Vec::new(),
+                  data: Body::default(),
                   end_stream: true,
                 },
               });
@@ -1185,7 +1186,7 @@ impl Http2Server {
 /// What the client holds until its connection is ready.
 enum Held {
   Headers(HeaderMap, bool),
-  Data(Vec<u8>, bool),
+  Data(Body, bool),
   Trailers(HeaderMap),
 }
 
@@ -1313,11 +1314,23 @@ impl Http2Client {
 
   pub fn encode_request_data(&mut self, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
     if !self.started {
-      self.held.push(Held::Data(data.to_vec(), end_stream));
+      self.held.push(Held::Data(data.into(), end_stream));
       return;
     }
     if let Some(body) = self.body.as_mut() {
       let _ = body.send_data(Bytes::copy_from_slice(data), end_stream);
+    }
+    self.flush(out);
+  }
+
+  /// [`Http2Client::encode_request_data`] of a body piece, which `h2` takes as it is.
+  pub fn encode_request_body(&mut self, data: Body, end_stream: bool, out: &mut Vec<u8>) {
+    if !self.started {
+      self.held.push(Held::Data(data, end_stream));
+      return;
+    }
+    if let Some(body) = self.body.as_mut() {
+      let _ = body.send_data(data.into_bytes(), end_stream);
     }
     self.flush(out);
   }
@@ -1417,7 +1430,7 @@ impl Http2Client {
         Held::Headers(h, end_stream) => self.send_headers(&h, end_stream),
         Held::Data(data, end_stream) => {
           if let Some(body) = self.body.as_mut() {
-            let _ = body.send_data(Bytes::from(data), end_stream);
+            let _ = body.send_data(data.into_bytes(), end_stream);
           }
         },
         Held::Trailers(t) => {
@@ -2066,7 +2079,7 @@ mod tests {
       events[1],
       Http2Event::Data {
         stream: 1,
-        data: b"ab".to_vec(),
+        data: b"ab".to_vec().into(),
         end_stream: false
       }
     );
@@ -2105,7 +2118,7 @@ mod tests {
       events[2 ..],
       [Http2Event::Data {
         stream: 1,
-        data: Vec::new(),
+        data: Body::default(),
         end_stream: true
       }]
     );
@@ -2425,7 +2438,7 @@ mod tests {
       [
         Http2Event::Data {
           stream: 1,
-          data: b"abcd".to_vec(),
+          data: b"abcd".to_vec().into(),
           end_stream: false,
         },
         Http2Event::Trailers {
@@ -2493,7 +2506,7 @@ mod tests {
         .collect::<Vec<_>>(),
       [Http2Event::Data {
         stream: 1,
-        data: vec![b'a'; 40000],
+        data: Body::from(vec![b'a'; 40000]),
         end_stream: true,
       }]
     );
@@ -3063,7 +3076,7 @@ mod client_tests {
         },
         Http2Event::Data {
           stream: S1,
-          data: b"ab".to_vec(),
+          data: b"ab".to_vec().into(),
           end_stream: false,
         },
         Http2Event::Trailers {
@@ -3090,12 +3103,12 @@ mod client_tests {
       [
         Http2Event::Data {
           stream: S1,
-          data: b"x".to_vec(),
+          data: b"x".to_vec().into(),
           end_stream: false,
         },
         Http2Event::Data {
           stream: S1,
-          data: Vec::new(),
+          data: Body::default(),
           end_stream: true,
         },
       ]
@@ -3115,7 +3128,7 @@ mod client_tests {
       events[1 ..],
       [Http2Event::Data {
         stream: S1,
-        data: Vec::new(),
+        data: Body::default(),
         end_stream: true,
       }]
     );
@@ -3135,7 +3148,7 @@ mod client_tests {
       u.server_events(),
       [Http2Event::Data {
         stream: S1,
-        data: b"x".to_vec(),
+        data: b"x".to_vec().into(),
         end_stream: true,
       }]
     );

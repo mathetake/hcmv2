@@ -3,15 +3,8 @@
 //! is read and dropped.
 
 use super::router_stats::AsyncStats;
-use super::{
-  Action,
-  ConnectOptions,
-  Connection,
-  OutlierResult,
-  Timer,
-  UpstreamFailure,
-  UpstreamId,
-};
+use super::{Action, Connection, OutlierResult, Timer, UpstreamFailure, UpstreamId};
+use crate::body::Body;
 use crate::codec::http1::ClientEvent;
 use crate::codec::upstream::UpstreamCodec;
 use crate::downstream::HttpProtocol;
@@ -96,7 +89,7 @@ impl Connection {
       self.actions.push(Action::UpstreamConnect {
         id,
         cluster: cluster.clone(),
-        options: ConnectOptions::default(),
+        options: Box::default(),
       });
       let grpc = crate::router::is_grpc_request(&headers);
       let chain = self.stream.as_ref().and_then(|s| s.upgrade_chain);
@@ -169,8 +162,14 @@ impl Connection {
         Some(pending) => pending.extend_from_slice(&bytes),
         None if bytes.is_empty() => {},
         None => match self.actions.last_mut() {
-          Some(Action::Upstream { id, bytes: b }) if *id == s.id => b.extend_from_slice(&bytes),
-          _ => self.actions.push(Action::Upstream { id: s.id, bytes }),
+          Some(Action::Upstream {
+            id,
+            bytes: Body::Owned(b),
+          }) if *id == s.id => b.extend_from_slice(&bytes),
+          _ => self.actions.push(Action::Upstream {
+            id: s.id,
+            bytes: bytes.into(),
+          }),
         },
       }
       if end {
@@ -277,7 +276,10 @@ impl Connection {
       }
       self.outlier(id, OutlierResult::ConnectSuccess, 0);
       if !bytes.is_empty() {
-        self.actions.push(Action::Upstream { id, bytes });
+        self.actions.push(Action::Upstream {
+          id,
+          bytes: bytes.into(),
+        });
       }
       if self.shared.settings.router.upstream_log_on_stream {
         self.log_shadow(id, AccessLogType::UpstreamPoolReady);
@@ -334,7 +336,10 @@ impl Connection {
       s.client.dispatch(data, end_stream);
       let bytes = s.client.take_output();
       if !bytes.is_empty() {
-        self.actions.push(Action::Upstream { id, bytes });
+        self.actions.push(Action::Upstream {
+          id,
+          bytes: bytes.into(),
+        });
       }
     }
     self.read_shadow(id);

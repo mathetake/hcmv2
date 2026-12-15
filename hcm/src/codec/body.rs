@@ -2,6 +2,7 @@
 
 use super::CodecError;
 use crate::headers::HeaderMap;
+use std::io::Write;
 
 const MAX_TRAILERS: usize = 100;
 
@@ -315,6 +316,33 @@ pub fn encode_data(framing: Framing, data: &[u8], end_stream: bool, out: &mut Ve
     },
     Framing::Length(_) | Framing::UntilClose => out.extend_from_slice(data),
     Framing::None => {},
+  }
+}
+
+/// The framing around a piece of a body that is written as it is: what goes before it into
+/// `head`, and after it into `tail`. Returns whether the piece itself goes.
+pub fn frame_data(
+  framing: Framing,
+  len: usize,
+  end_stream: bool,
+  head: &mut Vec<u8>,
+  tail: &mut Vec<u8>,
+) -> bool {
+  match framing {
+    Framing::Chunked => {
+      if len > 0 {
+        let _ = write!(head, "{len:x}\r\n");
+        // Room for the next chunk's size line, which then goes with this chunk's end.
+        tail.reserve(24);
+        tail.extend_from_slice(b"\r\n");
+      }
+      if end_stream {
+        tail.extend_from_slice(b"0\r\n\r\n");
+      }
+      true
+    },
+    Framing::Length(_) | Framing::UntilClose => true,
+    Framing::None => false,
   }
 }
 

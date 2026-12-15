@@ -213,7 +213,7 @@ mod tests {
       headers(true),
       ServerEvent::Data {
         stream: 1,
-        data: Vec::new(),
+        data: crate::body::Body::default(),
         end_stream: true,
       },
       ServerEvent::Trailers {

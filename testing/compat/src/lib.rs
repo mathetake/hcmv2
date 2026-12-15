@@ -218,12 +218,54 @@ fn serve_minimal(mut conn: TcpStream) {
       .find(|h| h.name.eq_ignore_ascii_case("content-length"))
       .and_then(|h| std::str::from_utf8(h.value).ok()?.parse().ok())
       .unwrap_or(0);
-    while buf.len() < end + body_len {
-      if fill(&mut conn, &mut buf).is_none() {
-        return;
+    let chunked = req.headers.iter().any(|h| {
+      h.name.eq_ignore_ascii_case("transfer-encoding") && h.value.eq_ignore_ascii_case(b"chunked")
+    });
+    let consumed = if chunked {
+      let mut at = end;
+      loop {
+        let Some(line) = buf[at ..].windows(2).position(|w| w == b"\r\n") else {
+          if fill(&mut conn, &mut buf).is_none() {
+            return;
+          }
+          continue;
+        };
+        let size = std::str::from_utf8(&buf[at .. at + line])
+          .ok()
+          .and_then(|l| usize::from_str_radix(l.split(';').next()?.trim(), 16).ok())
+          .unwrap_or(0);
+        if size == 0 {
+          // The last chunk, then trailers up to an empty line.
+          let mut t = at + line + 2;
+          break loop {
+            match buf[t ..].windows(2).position(|w| w == b"\r\n") {
+              Some(0) => break t + 2,
+              Some(n) => t += n + 2,
+              None => {
+                if fill(&mut conn, &mut buf).is_none() {
+                  return;
+                }
+              },
+            }
+          };
+        }
+        let next = at + line + 2 + size + 2;
+        while buf.len() < next {
+          if fill(&mut conn, &mut buf).is_none() {
+            return;
+          }
+        }
+        at = next;
       }
-    }
-    buf.drain(.. end + body_len);
+    } else {
+      while buf.len() < end + body_len {
+        if fill(&mut conn, &mut buf).is_none() {
+          return;
+        }
+      }
+      end + body_len
+    };
+    buf.drain(.. consumed);
     let mut out = format!("HTTP/1.1 200 OK\r\ncontent-length: {size}\r\n\r\n").into_bytes();
     out.resize(out.len() + size, b'x');
     if conn.write_all(&out).is_err() {
@@ -746,7 +788,7 @@ fn read_request(
 }
 
 fn fill(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Option<()> {
-  let mut chunk = [0u8; 4096];
+  let mut chunk = [0u8; 65536];
   match conn.read(&mut chunk) {
     Ok(0) | Err(_) => None,
     Ok(n) => {

@@ -12,6 +12,7 @@ use super::{
   StreamId,
   UnderscoreAction,
 };
+use crate::body::Body;
 use crate::headers::HeaderMap;
 use crate::router::matcher::StringMatcher;
 use crate::upgrade;
@@ -545,7 +546,7 @@ impl Http1Server {
       // nothing does.
       self.pending.push_back(ServerEvent::Data {
         stream: id,
-        data: Vec::new(),
+        data: Body::default(),
         end_stream: false,
       });
     }
@@ -618,7 +619,7 @@ impl ServerCodec for Http1Server {
                 self.pending.push_back(match e {
                   BodyEvent::Data { data, end_stream } => ServerEvent::Data {
                     stream: id,
-                    data,
+                    data: data.into(),
                     end_stream,
                   },
                   BodyEvent::Trailers(trailers) => ServerEvent::Trailers {
@@ -891,6 +892,17 @@ impl Http1Client {
 
   pub fn encode_request_data_owned(&mut self, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {
     body::encode_data_owned(self.request_framing, data, end_stream, out);
+  }
+
+  /// [`body::frame_data`] of a request body piece.
+  pub fn frame_request_data(
+    &self,
+    len: usize,
+    end_stream: bool,
+    head: &mut Vec<u8>,
+    tail: &mut Vec<u8>,
+  ) -> bool {
+    body::frame_data(self.request_framing, len, end_stream, head, tail)
   }
 
   pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {
@@ -1542,7 +1554,7 @@ mod tests {
       events[1],
       ServerEvent::Data {
         stream: 1,
-        data: b"he".to_vec(),
+        data: b"he".to_vec().into(),
         end_stream: false
       }
     );
@@ -1553,12 +1565,12 @@ mod tests {
       vec![
         ServerEvent::Data {
           stream: 1,
-          data: b"llo".to_vec(),
+          data: b"llo".to_vec().into(),
           end_stream: false
         },
         ServerEvent::Data {
           stream: 1,
-          data: vec![],
+          data: Body::default(),
           end_stream: true
         }
       ]
@@ -2288,7 +2300,7 @@ mod tests {
         events[1 ..],
         [ServerEvent::Data {
           stream: 1,
-          data: b"0\r\n\r\nraw".to_vec(),
+          data: b"0\r\n\r\nraw".to_vec().into(),
           end_stream: false
         }]
       );
@@ -2297,7 +2309,7 @@ mod tests {
         drain(&mut s),
         [ServerEvent::Data {
           stream: 1,
-          data: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+          data: b"GET / HTTP/1.1\r\n\r\n".to_vec().into(),
           end_stream: false
         }]
       );
@@ -2318,7 +2330,7 @@ mod tests {
         events[1 ..],
         [ServerEvent::Data {
           stream: 1,
-          data: Vec::new(),
+          data: Body::default(),
           end_stream: false
         }]
       );
@@ -2327,7 +2339,7 @@ mod tests {
         drain(&mut s),
         [ServerEvent::Data {
           stream: 1,
-          data: b"x".to_vec(),
+          data: b"x".to_vec().into(),
           end_stream: false
         }]
       );
@@ -2474,7 +2486,7 @@ mod tests {
         events[1 ..],
         [ServerEvent::Data {
           stream: 1,
-          data: b"raw".to_vec(),
+          data: b"raw".to_vec().into(),
           end_stream: false
         }]
       );

@@ -20,6 +20,7 @@ macro_rules! envoy_callback {
 
 pub mod access_log;
 pub mod any;
+pub mod body;
 pub mod codec;
 pub mod config;
 pub mod config_env;
@@ -56,6 +57,7 @@ pub mod timers;
 pub mod tracing;
 pub mod upgrade;
 
+use body::Body;
 use config::Config;
 use connection::{
   Action,
@@ -144,19 +146,27 @@ const OWNED_WRITE: usize = 16384;
 /// Gives `bytes` to Envoy, which refers to them until it has written them: `give` is called with
 /// them, a release function and its argument, and says whether Envoy took them.
 fn give_owned(
-  bytes: Vec<u8>,
+  bytes: impl Into<Body>,
   give: impl FnOnce(&[u8], unsafe extern "C" fn(*mut c_void), *mut c_void) -> bool,
 ) {
   unsafe extern "C" fn release(ctx: *mut c_void) {
-    // SAFETY: `ctx` is the `Box<Vec<u8>>` that `give_owned` leaked, released once.
-    drop(unsafe { Box::from_raw(ctx as *mut Vec<u8>) });
+    // SAFETY: `ctx` is the `Box<Body>` that `give_owned` leaked, released once.
+    drop(unsafe { Box::from_raw(ctx as *mut Body) });
   }
-  let owned = Box::into_raw(Box::new(bytes));
-  // SAFETY: the vector's heap buffer stays as it is until `release` drops it.
-  if !give(unsafe { (*owned).as_slice() }, release, owned.cast()) {
+  let owned = Box::into_raw(Box::new(bytes.into()));
+  // SAFETY: the bytes stay where they are until `release` drops them: neither a vector nor a
+  // `Bytes` moves its heap buffer when it moves.
+  let bytes: &[u8] = unsafe { &*owned };
+  if !give(bytes, release, owned.cast()) {
     // SAFETY: Envoy did not take the box, so it is still ours.
     drop(unsafe { Box::from_raw(owned) });
   }
+}
+
+/// Whether bytes go to Envoy without a copy: a body piece shared with what a codec read always
+/// does, as do bytes big enough to be worth their own slice.
+fn owned_write(bytes: &Body) -> bool {
+  matches!(bytes, Body::Shared(_)) || bytes.len() >= OWNED_WRITE
 }
 
 const TIMERS_DUE: u64 = u64::MAX - 1;
@@ -675,8 +685,10 @@ impl HcmFilter {
           cluster,
           options,
         } => {
-          let (retry_cluster, retry_options) = (cluster.clone(), options.clone());
-          match envoy.upstream_connect(&cluster, &connect_options(options)) {
+          let raw = connect_options(*options);
+          let result = envoy.upstream_connect(&cluster, &raw);
+          let (retry_cluster, retry_options) = (cluster, from_connect_options(raw));
+          match result {
             UpstreamConnectResult::Ready(e) => {
               self.add_upstream(id, e);
               self.report_upstream_host(envoy, id, e);
@@ -687,7 +699,7 @@ impl HcmFilter {
                   vec![Action::UpstreamConnect {
                     id,
                     cluster: retry_cluster,
-                    options: retry_options,
+                    options: Box::new(retry_options),
                   }]
                 },
                 pooled => {
@@ -726,7 +738,7 @@ impl HcmFilter {
         },
         Action::Upstream { id, bytes } => {
           if let Some(&e) = self.upstreams.get(&id) {
-            if bytes.len() >= OWNED_WRITE {
+            if owned_write(&bytes) {
               give_owned(bytes, |b, release, ctx| unsafe {
                 envoy.upstream_write_owned(e, b, release, ctx, false)
               });
@@ -1062,7 +1074,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
               vec![Action::UpstreamConnect {
                 id,
                 cluster,
-                options,
+                options: Box::new(options),
               }],
             );
           }
@@ -1423,6 +1435,28 @@ fn connect_options(options: connection::ConnectOptions) -> UpstreamConnectOption
     request_metadata_match: options.request_metadata_match,
     override_host_strict: options.override_host.as_ref().is_some_and(|(_, s)| *s),
     override_host: options.override_host.map(|(h, _)| h),
+    half_close: options.half_close,
+    alpn: options.alpn,
+    server_name: options.server_name,
+    verify_san: options.verify_san,
+  }
+}
+
+/// The options [`connect_options`] made, back.
+fn from_connect_options(options: UpstreamConnectOptions) -> connection::ConnectOptions {
+  connection::ConnectOptions {
+    hash_key: options.hash_key,
+    retry: router::RetryHostSelection {
+      skipped_hosts: options.skipped_host_ids,
+      skip_canary_hosts: options.skip_canary_hosts,
+      retry_count: options.host_selection_retry_count,
+    },
+    metadata_match: options.metadata_match,
+    high_priority: options.high_priority,
+    request_metadata_match: options.request_metadata_match,
+    override_host: options
+      .override_host
+      .map(|h| (h, options.override_host_strict)),
     half_close: options.half_close,
     alpn: options.alpn,
     server_name: options.server_name,

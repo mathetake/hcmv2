@@ -704,7 +704,10 @@ impl Http2Connection {
       if let Some(h) = self.hubs.get(&hub) {
         let bytes = h.session.flush();
         if !bytes.is_empty() {
-          self.actions.push(Action::Upstream { id: hub, bytes });
+          self.actions.push(Action::Upstream {
+            id: hub,
+            bytes: bytes.into(),
+          });
         }
       }
     }
@@ -743,7 +746,7 @@ impl Http2Connection {
             .iter()
             .filter(|(hub, h)| {
               h.cluster == *cluster
-                && h.options == *options
+                && h.options == **options
                 && h.session.can_open()
                 && !crate::downstream::upstream_is_draining(**hub)
             })
@@ -771,7 +774,9 @@ impl Http2Connection {
               },
               Err(address) => {
                 // A host no shared connection goes to: a connection of its own to that host.
-                self.asked.insert(*id, (cluster.clone(), options.clone()));
+                self
+                  .asked
+                  .insert(*id, (cluster.clone(), (**options).clone()));
                 let mut options = options.clone();
                 options.override_host = Some((address, true));
                 kept.push(Action::UpstreamConnect {
@@ -783,7 +788,9 @@ impl Http2Connection {
               },
             }
           }
-          self.asked.insert(*id, (cluster.clone(), options.clone()));
+          self
+            .asked
+            .insert(*id, (cluster.clone(), (**options).clone()));
         }
       }
       kept.push(a);
@@ -1386,6 +1393,9 @@ impl ConnectionManager {
   fn shed_on_dispatch(&mut self, data: &[u8]) -> Option<Vec<Action>> {
     use crate::overload::sheds;
     let overload = &self.shared.settings.overload;
+    if overload.go_away.is_none() && overload.go_away_and_close.is_none() {
+      return None;
+    }
     if crate::runtime::feature("envoy.reloadable_features.http2_fix_goaway_loadshed_point") {
       if sheds(&overload.go_away_and_close) {
         return Some(match &mut self.protocol {

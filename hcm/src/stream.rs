@@ -2,6 +2,7 @@
 //! [`crate::filter::FilterCallbacks`] while one of their hooks runs.
 
 use crate::access_log::AccessLog;
+use crate::body::Body;
 use crate::codec::StreamId;
 use crate::filter::{HttpCallout, HttpCalloutError};
 use crate::filter_state::FilterState;
@@ -285,7 +286,7 @@ pub enum Resume {
   /// `injectDecodedHeadersToFilterChain`/`injectEncodedHeadersToFilterChain`.
   Headers(bool),
   /// `injectDecodedDataToFilterChain`/`injectEncodedDataToFilterChain`.
-  Data(Vec<u8>, bool),
+  Data(Body, bool),
 }
 
 /// A body a filter can read and change, as `envoy_dynamic_module_type_http_body_type` names them.
@@ -414,18 +415,18 @@ pub struct StreamState {
   pub response_headers: Option<HeaderMap>,
   pub response_trailers: Option<HeaderMap>,
   /// The body chunk handed to the running body hook.
-  pub current_body: Option<Vec<u8>>,
+  pub current_body: Option<Body>,
   /// The direction of the running hook.
   pub hook_direction: Option<Direction>,
   /// What the running filter buffers in the hook's direction.
-  pub buffered_body: Option<Vec<u8>>,
+  pub buffered_body: Option<Body>,
   /// The running body hook was handed a buffered body, so its chunk is the buffered body.
   pub received_buffered: bool,
   /// The running hook may start a buffered body.
   pub can_buffer: bool,
   /// While a filter handles an event of its own, what it buffers in each direction, decoding
   /// first, and whether it may start a buffered body there.
-  pub event_bodies: Option<[(Option<Vec<u8>>, bool); 2]>,
+  pub event_bodies: Option<[(Option<Body>, bool); 2]>,
   /// Set by a filter's `send_response`; the chain acts on it once the hook returns.
   pub local_reply: Option<LocalReplyRequest>,
   /// The response frames filters sent; the chain sends them once the hook returns.
@@ -538,15 +539,35 @@ impl StreamState {
       return bodies[kind.direction() as usize]
         .0
         .as_mut()
+        .filter(|_| kind.buffered())
+        .map(Body::make_mut);
+    }
+    if self.hook_direction != Some(kind.direction()) {
+      return None;
+    }
+    if kind.buffered() && !self.received_buffered {
+      self.buffered_body.as_mut().map(Body::make_mut)
+    } else {
+      self.current_body.as_mut().map(Body::make_mut)
+    }
+  }
+
+  /// The body of `kind` as [`StreamState::body_mut`] finds it, to read, which leaves a body that
+  /// is shared with what a codec read as it is.
+  pub fn body(&self, kind: BodyKind) -> Option<&[u8]> {
+    if let Some(bodies) = &self.event_bodies {
+      return bodies[kind.direction() as usize]
+        .0
+        .as_deref()
         .filter(|_| kind.buffered());
     }
     if self.hook_direction != Some(kind.direction()) {
       return None;
     }
     if kind.buffered() && !self.received_buffered {
-      self.buffered_body.as_mut()
+      self.buffered_body.as_deref()
     } else {
-      self.current_body.as_mut()
+      self.current_body.as_deref()
     }
   }
 
@@ -565,13 +586,13 @@ impl StreamState {
       if !kind.buffered() || !*can_buffer {
         return false;
       }
-      *body = Some(data.to_vec());
+      *body = Some(data.into());
       return true;
     }
     if !kind.buffered() || self.hook_direction != Some(kind.direction()) || !self.can_buffer {
       return false;
     }
-    self.buffered_body = Some(data.to_vec());
+    self.buffered_body = Some(data.into());
     true
   }
 
@@ -1438,12 +1459,20 @@ mod tests {
 
     let mut s = StreamState::default();
     s.request_continue(Direction::Encode, 1);
-    s.request_resume(Direction::Decode, 0, Resume::Data(b"a".to_vec(), true));
+    s.request_resume(
+      Direction::Decode,
+      0,
+      Resume::Data(b"a".to_vec().into(), true),
+    );
     assert_eq!(
       s.continue_requests,
       vec![
         (Direction::Encode, 1, Resume::Continue),
-        (Direction::Decode, 0, Resume::Data(b"a".to_vec(), true)),
+        (
+          Direction::Decode,
+          0,
+          Resume::Data(b"a".to_vec().into(), true)
+        ),
       ]
     );
   }

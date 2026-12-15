@@ -3,6 +3,7 @@
 //! frames that reach it until it continues; a local reply aborts decoding and runs the encoder
 //! chain from the start, skipping the filter that sent it.
 
+use crate::body::Body;
 use crate::filter::{
   DataStatus,
   FilterCallbacks,
@@ -33,7 +34,7 @@ pub enum ChainOutput {
     end_stream: bool,
   },
   RequestData {
-    data: Vec<u8>,
+    data: Body,
     end_stream: bool,
   },
   RequestTrailers,
@@ -41,7 +42,7 @@ pub enum ChainOutput {
     end_stream: bool,
   },
   ResponseData {
-    data: Vec<u8>,
+    data: Body,
     end_stream: bool,
   },
   ResponseTrailers,
@@ -63,7 +64,7 @@ pub enum ChainOutput {
 #[derive(Debug)]
 enum Frame {
   Headers(bool),
-  Data(Vec<u8>, bool),
+  Data(Body, bool),
   Trailers,
 }
 
@@ -77,7 +78,7 @@ enum Flow {
 #[derive(Debug, Default)]
 struct Held {
   headers: Option<bool>,
-  data: Option<(Vec<u8>, bool)>,
+  data: Option<(Body, bool)>,
   trailers: bool,
   /// The filter returned StopAll*, so held data has not been through its body hook yet.
   stop_all: bool,
@@ -94,10 +95,10 @@ impl Held {
     self.data.as_ref().map_or(0, |(d, _)| d.len() as u64)
   }
 
-  fn append_data(&mut self, data: Vec<u8>, end_stream: bool) {
+  fn append_data(&mut self, data: Body, end_stream: bool) {
     match &mut self.data {
       Some((buffered, eos)) => {
-        buffered.extend_from_slice(&data);
+        buffered.make_mut().extend_from_slice(&data);
         *eos |= end_stream;
       },
       None => self.data = Some((data, end_stream)),
@@ -240,8 +241,8 @@ impl FilterChain {
     self.run(Direction::Decode, Frame::Headers(end_stream))
   }
 
-  pub fn decode_data(&mut self, data: Vec<u8>, end_stream: bool) -> Outputs {
-    self.run(Direction::Decode, Frame::Data(data, end_stream))
+  pub fn decode_data(&mut self, data: impl Into<Body>, end_stream: bool) -> Outputs {
+    self.run(Direction::Decode, Frame::Data(data.into(), end_stream))
   }
 
   /// Runs the request trailers, already in the stream state, through the chain.
@@ -254,8 +255,8 @@ impl FilterChain {
     self.run(Direction::Encode, Frame::Headers(end_stream))
   }
 
-  pub fn encode_data(&mut self, data: Vec<u8>, end_stream: bool) -> Outputs {
-    self.run(Direction::Encode, Frame::Data(data, end_stream))
+  pub fn encode_data(&mut self, data: impl Into<Body>, end_stream: bool) -> Outputs {
+    self.run(Direction::Encode, Frame::Data(data.into(), end_stream))
   }
 
   pub fn encode_trailers(&mut self) -> Outputs {
@@ -361,7 +362,7 @@ impl FilterChain {
           .held
           .iter_mut()
           .filter_map(|h| h.data.take())
-          .flat_map(|(data, _)| data)
+          .flat_map(|(data, _)| data.into_vec())
           .collect();
         out.push(ChainOutput::Recreate { response, body });
         return;
@@ -515,7 +516,7 @@ impl FilterChain {
   }
 
   /// Takes back the body the filter at `pos` buffers, and returns one the hook started.
-  fn leave_hook(&mut self, dir: Direction, pos: usize) -> Option<Vec<u8>> {
+  fn leave_hook(&mut self, dir: Direction, pos: usize) -> Option<Body> {
     self.state.hook_direction = None;
     self.state.can_buffer = false;
     self.state.received_buffered = false;
@@ -538,7 +539,7 @@ impl FilterChain {
     &mut self,
     dir: Direction,
     start: usize,
-    data: Vec<u8>,
+    data: Body,
     end_stream: bool,
     out: &mut Outputs,
   ) -> Flow {
@@ -563,9 +564,9 @@ impl FilterChain {
     &mut self,
     dir: Direction,
     idx: usize,
-    data: Vec<u8>,
+    data: Body,
     end_stream: bool,
-  ) -> (DataStatus, Vec<u8>) {
+  ) -> (DataStatus, Body) {
     self.state.current_body = Some(data);
     self.state.received_buffered = self.releasing;
     let cb = &mut StreamCallbacks {
@@ -636,7 +637,7 @@ impl FilterChain {
               if self.deliver(dir, pos + 1, Frame::Headers(false), out) == Flow::Abort {
                 return Flow::Abort;
               }
-              return self.deliver(dir, pos + 1, Frame::Data(Vec::new(), true), out);
+              return self.deliver(dir, pos + 1, Frame::Data(Body::default(), true), out);
             },
             HeadersStatus::ContinueAndDontEndStream => Frame::Headers(eos),
             HeadersStatus::StopIteration => {
@@ -710,7 +711,7 @@ impl FilterChain {
             },
             DataStatus::StopIterationNoBuffer => {
               if eos {
-                self.dir_mut(dir).held[pos].append_data(Vec::new(), true);
+                self.dir_mut(dir).held[pos].append_data(Body::default(), true);
               }
               return Flow::Continue;
             },
@@ -850,7 +851,7 @@ impl FilterChain {
         },
         ResponseFrame::Data(data, end_stream) if sending => {
           self.own_response = Some(end_stream);
-          Frame::Data(data, end_stream)
+          Frame::Data(data.into(), end_stream)
         },
         ResponseFrame::Trailers(trailers) if sending => {
           self.state.response_trailers = Some(trailers);
@@ -960,7 +961,7 @@ impl FilterChain {
       // bypasses the encoder filters.
       self.emit(Direction::Encode, Frame::Headers(headers_only), out);
       if !headers_only {
-        self.emit(Direction::Encode, Frame::Data(body, true), out);
+        self.emit(Direction::Encode, Frame::Data(body.into(), true), out);
       }
       return Flow::Continue;
     }
@@ -968,7 +969,7 @@ impl FilterChain {
       return Flow::Abort;
     }
     if !headers_only {
-      return self.deliver(Direction::Encode, 0, Frame::Data(body, true), out);
+      return self.deliver(Direction::Encode, 0, Frame::Data(body.into(), true), out);
     }
     Flow::Continue
   }
@@ -991,6 +992,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn body_mut(&mut self, kind: BodyKind) -> Option<&mut Vec<u8>> {
     self.state.body_mut(kind)
+  }
+
+  fn body(&self, kind: BodyKind) -> Option<&[u8]> {
+    self.state.body(kind)
   }
 
   fn append_body(&mut self, kind: BodyKind, data: &[u8]) -> bool {
@@ -1049,7 +1054,7 @@ impl FilterCallbacks for StreamCallbacks<'_> {
   fn inject_data(&mut self, direction: Direction, data: Vec<u8>, end_stream: bool) {
     self
       .state
-      .request_resume(direction, self.index, Resume::Data(data, end_stream));
+      .request_resume(direction, self.index, Resume::Data(data.into(), end_stream));
   }
 
   fn watermark(&mut self, direction: Direction, above: bool) {
@@ -1481,7 +1486,7 @@ mod tests {
 
   fn data(d: &str, end_stream: bool) -> ChainOutput {
     ChainOutput::RequestData {
-      data: d.as_bytes().to_vec(),
+      data: d.as_bytes().to_vec().into(),
       end_stream,
     }
   }
@@ -1514,7 +1519,7 @@ mod tests {
     vec![
       ChainOutput::ResponseHeaders { end_stream: false },
       ChainOutput::ResponseData {
-        data: body.as_bytes().to_vec(),
+        data: body.as_bytes().to_vec().into(),
         end_stream: true,
       },
     ]
@@ -1577,14 +1582,14 @@ mod tests {
     assert_eq!(
       c.decode_data(b"x".to_vec(), false),
       vec![ChainOutput::ResponseData {
-        data: b"x".to_vec(),
+        data: b"x".to_vec().into(),
         end_stream: false
       }]
     );
     assert_eq!(
       c.decode_data(b"y".to_vec(), true),
       vec![ChainOutput::ResponseData {
-        data: b"y".to_vec(),
+        data: b"y".to_vec().into(),
         end_stream: true
       }]
     );
@@ -1619,7 +1624,7 @@ mod tests {
     assert_eq!(
       c.decode_data(b"x".to_vec(), true),
       vec![ChainOutput::ResponseData {
-        data: b"x".to_vec(),
+        data: b"x".to_vec().into(),
         end_stream: true
       }]
     );
@@ -1645,7 +1650,7 @@ mod tests {
       vec![
         ChainOutput::ResponseHeaders { end_stream: false },
         ChainOutput::ResponseData {
-          data: b"a".to_vec(),
+          data: b"a".to_vec().into(),
           end_stream: false
         },
         ChainOutput::ResponseTrailers,
@@ -1702,7 +1707,7 @@ mod tests {
     assert_eq!(
       c.encode_data(b"up".to_vec(), true),
       vec![ChainOutput::ResponseData {
-        data: b"up".to_vec(),
+        data: b"up".to_vec().into(),
         end_stream: true
       }]
     );
@@ -1963,7 +1968,7 @@ mod tests {
       vec![
         ChainOutput::ResponseHeaders { end_stream: false },
         ChainOutput::ResponseData {
-          data: b"R".to_vec(),
+          data: b"R".to_vec().into(),
           end_stream: true
         }
       ]
@@ -2165,7 +2170,7 @@ mod tests {
     assert_eq!(
       outputs,
       vec![ChainOutput::ResponseData {
-        data: b"abc".to_vec(),
+        data: b"abc".to_vec().into(),
         end_stream: true
       }]
     );
@@ -2739,7 +2744,7 @@ mod tests {
     assert_eq!(
       c.encode_data(b"rs".to_vec(), true),
       vec![ChainOutput::ResponseData {
-        data: b"s+".to_vec(),
+        data: b"s+".to_vec().into(),
         end_stream: true
       }]
     );
@@ -2765,7 +2770,7 @@ mod tests {
     assert_eq!(
       c.encode_data(b"y".to_vec(), true),
       vec![ChainOutput::ResponseData {
-        data: b"y".to_vec(),
+        data: b"y".to_vec().into(),
         end_stream: true
       }]
     );
@@ -3019,7 +3024,7 @@ mod tests {
       vec![
         ChainOutput::ResponseHeaders { end_stream: false },
         ChainOutput::ResponseData {
-          data: b"denied".to_vec(),
+          data: b"denied".to_vec().into(),
           end_stream: true
         }
       ]

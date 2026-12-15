@@ -9,7 +9,6 @@ use super::{
   failure_reply,
   upstream_reset_reply,
   Action,
-  ConnectOptions,
   Connection,
   OutlierResult,
   Timer,
@@ -130,7 +129,7 @@ impl Connection {
     self.actions.push(Action::UpstreamConnect {
       id,
       cluster: request.cluster.clone(),
-      options: ConnectOptions::default(),
+      options: Box::default(),
     });
     self.callouts.push(Callout {
       id,
@@ -234,7 +233,10 @@ impl Connection {
         None => c.client.encode_request_data(data, end_stream, &mut bytes),
       }
       if !bytes.is_empty() && !c.gone {
-        self.actions.push(Action::Upstream { id, bytes });
+        self.actions.push(Action::Upstream {
+          id,
+          bytes: bytes.into(),
+        });
       }
     }
     if end {
@@ -294,7 +296,10 @@ impl Connection {
       c.client.encode_request_trailers(&t, &mut bytes);
     }
     if !bytes.is_empty() {
-      self.actions.push(Action::Upstream { id, bytes });
+      self.actions.push(Action::Upstream {
+        id,
+        bytes: bytes.into(),
+      });
     }
   }
 
@@ -325,7 +330,10 @@ impl Connection {
       c.client.dispatch(data, end_stream);
       let bytes = c.client.take_output();
       if !bytes.is_empty() {
-        self.actions.push(Action::Upstream { id, bytes });
+        self.actions.push(Action::Upstream {
+          id,
+          bytes: bytes.into(),
+        });
       }
     }
     self.read_callout(id);

@@ -3894,7 +3894,7 @@ fn streamed(f: impl FnOnce(&mut ProcessingMode)) -> impl FnOnce(&mut ExternalPro
 }
 
 fn injected(d: Direction, data: &str, end_stream: bool) -> (Direction, Resume) {
-  (d, Resume::Data(data.as_bytes().to_vec(), end_stream))
+  (d, Resume::Data(data.as_bytes().to_vec().into(), end_stream))
 }
 
 const HEADERS_ON: (Direction, Resume) = (Direction::Decode, Resume::Headers(false));

@@ -855,6 +855,10 @@ mod tests {
       None
     }
 
+    fn body(&self, _: BodyKind) -> Option<&[u8]> {
+      None
+    }
+
     fn append_body(&mut self, _: BodyKind, _: &[u8]) -> bool {
       false
     }

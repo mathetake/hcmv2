@@ -90,6 +90,20 @@ fn body_kind(body_type: u32) -> Option<BodyKind> {
   }
 }
 
+/// Runs `f` on the body of `body_type` to read it, or returns `default` if the running hook has
+/// none.
+fn read_body<R>(
+  filter_envoy_ptr: *mut c_void,
+  body_type: u32,
+  default: R,
+  f: impl FnOnce(&[u8]) -> R,
+) -> R {
+  let Some(kind) = body_kind(body_type) else {
+    return default;
+  };
+  with_callbacks(filter_envoy_ptr, None, |cb| cb.body(kind).map(f)).unwrap_or(default)
+}
+
 /// Runs `f` on the body of `body_type`, or returns `default` if the running hook has none.
 fn with_body<R>(
   filter_envoy_ptr: *mut c_void,
@@ -389,7 +403,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_body_size(
   filter_envoy_ptr: *mut c_void,
   body_type: u32,
 ) -> usize {
-  with_body(filter_envoy_ptr, body_type, 0, |b| b.len())
+  read_body(filter_envoy_ptr, body_type, 0, |b| b.len())
 }
 
 /// The body is one chunk, or none if it is empty, as an empty Envoy buffer has no slices.
@@ -401,7 +415,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_body_chunks_s
   filter_envoy_ptr: *mut c_void,
   body_type: u32,
 ) -> usize {
-  with_body(filter_envoy_ptr, body_type, 0, |b| {
+  read_body(filter_envoy_ptr, body_type, 0, |b| {
     usize::from(!b.is_empty())
   })
 }
@@ -414,7 +428,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_body_chunks(
   body_type: u32,
   result_buffer_vector: *mut EnvoyBuffer,
 ) -> bool {
-  with_body(filter_envoy_ptr, body_type, false, |b| {
+  read_body(filter_envoy_ptr, body_type, false, |b| {
     if !b.is_empty() && !result_buffer_vector.is_null() {
       *result_buffer_vector = envoy_buffer(b);
     }
@@ -2726,6 +2740,10 @@ mod tests {
       self.state.body_mut(kind)
     }
 
+    fn body(&self, kind: BodyKind) -> Option<&[u8]> {
+      self.state.body(kind)
+    }
+
     fn append_body(&mut self, kind: BodyKind, data: &[u8]) -> bool {
       self.state.append_body(kind, data)
     }
@@ -2916,8 +2934,8 @@ mod tests {
   fn body_callbacks_reach_the_received_and_buffered_bodies() {
     let mut f = Fixture::new();
     f.cb.state.hook_direction = Some(Direction::Decode);
-    f.cb.state.current_body = Some(b"chunk".to_vec());
-    f.cb.state.buffered_body = Some(b"held".to_vec());
+    f.cb.state.current_body = Some(b"chunk".to_vec().into());
+    f.cb.state.buffered_body = Some(b"held".to_vec().into());
     f.hook(|obj| unsafe {
       assert_eq!(body_of(obj, 0).as_deref(), Some(&b"chunk"[..]));
       assert_eq!(body_of(obj, 1).as_deref(), Some(&b"held"[..]));
@@ -2996,7 +3014,7 @@ mod tests {
   fn a_released_buffer_is_both_bodies() {
     let mut f = Fixture::new();
     f.cb.state.hook_direction = Some(Direction::Encode);
-    f.cb.state.current_body = Some(b"all".to_vec());
+    f.cb.state.current_body = Some(b"all".to_vec().into());
     f.cb.state.received_buffered = true;
     f.hook(|obj| unsafe {
       assert!(envoy_dynamic_module_v2_callback_http_received_buffered_response_body(obj));

@@ -3,6 +3,7 @@
 //! [`Action`]s.
 
 use crate::access_log::AccessLog;
+use crate::body::Body;
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server, Http1Settings};
 use crate::codec::http2::{Http2Session, Http2Settings, StreamEnd};
 use crate::codec::stream::{DownstreamCodec, StreamCodec, StreamOutput};
@@ -217,9 +218,12 @@ impl Default for Settings {
 /// A write this big is kept as it is rather than copied into the one before it.
 const MERGE_LIMIT: usize = 4096;
 
-/// A chunk of a request body this long is written in pieces around its data rather than copied
-/// into one buffer with its framing.
-const CHUNK_IN_PIECES: usize = 16384;
+/// Whether `bytes` is copied into the write `into` before it: a small write goes into one that is
+/// small too, or that has the room for it, so that a big write is never grown.
+fn merges(into: &[u8], capacity: usize, bytes: &[u8]) -> bool {
+  bytes.len() < MERGE_LIMIT && (into.len() < MERGE_LIMIT || capacity - into.len() >= bytes.len())
+}
+
 
 pub struct Shared {
   pub settings: Settings,
@@ -286,10 +290,10 @@ pub enum Action {
   UpstreamConnect {
     id: UpstreamId,
     cluster: String,
-    options: ConnectOptions,
+    options: Box<ConnectOptions>,
   },
   /// Bytes for the ready upstream connection.
-  Upstream { id: UpstreamId, bytes: Vec<u8> },
+  Upstream { id: UpstreamId, bytes: Body },
   /// Return the idle upstream connection to the pool for reuse.
   UpstreamRelease(UpstreamId),
   /// Return the idle HTTP/2 upstream connection to the pool with its session, which
@@ -420,6 +424,8 @@ enum Upstream {
   Connecting {
     id: UpstreamId,
     buffered: Vec<u8>,
+    /// What waits after `buffered` from the first body piece on, and whether each is body.
+    rest: Vec<(Body, bool)>,
     /// When the connection was asked for.
     asked: u64,
   },
@@ -554,6 +560,8 @@ pub struct Connection {
   client: UpstreamCodec,
   upstream: Upstream,
   next_upstream_id: UpstreamId,
+  /// The last write to the upstream is a body piece, which bytes go into only where it has room.
+  upstream_tail_body: bool,
   stream: Option<ActiveStream>,
   actions: Vec<Action>,
   closed: bool,
@@ -736,6 +744,7 @@ impl Connection {
       client: UpstreamCodec::default(),
       upstream: Upstream::None,
       next_upstream_id: 0,
+      upstream_tail_body: false,
       stream: None,
       actions: Vec::new(),
       closed: false,
@@ -1192,7 +1201,10 @@ impl Connection {
     let mut out = Vec::new();
     let session = client.park(&mut out);
     if !out.is_empty() {
-      self.actions.push(Action::Upstream { id, bytes: out });
+      self.actions.push(Action::Upstream {
+        id,
+        bytes: out.into(),
+      });
     }
     match session {
       Some(session) => {
@@ -1263,6 +1275,7 @@ impl Connection {
       self.charge_route(RouteStat::Total);
       if let Upstream::Connecting {
         mut buffered,
+        rest,
         asked,
         ..
       } = std::mem::replace(&mut self.upstream, Upstream::Ready { id })
@@ -1287,9 +1300,12 @@ impl Connection {
           None => self.client.start(&mut buffered),
         }
         if let Some(s) = self.stream.as_mut() {
-          s.upstream_request_started |= !buffered.is_empty();
+          s.upstream_request_started |= !buffered.is_empty() || !rest.is_empty();
         }
         self.send_upstream(buffered);
+        for (piece, is_body) in rest {
+          self.send_upstream_piece(piece, is_body);
+        }
         // `UpstreamCodecFilter::decodeHeaders` times a tunnel's head, which can be no bytes.
         if self.stream.as_ref().is_some_and(|s| s.tunnel) {
           self.upstream_written();
@@ -2085,13 +2101,24 @@ impl Connection {
       .stats
       .add(Stat::DownstreamCxTxBytesTotal, bytes.len() as u64);
     match self.actions.last_mut() {
-      Some(Action::Downstream(b)) if bytes.len() < MERGE_LIMIT => b.extend_from_slice(&bytes),
+      Some(Action::Downstream(b)) if merges(b, b.capacity(), &bytes) => b.extend_from_slice(&bytes),
       _ => self.actions.push(Action::Downstream(bytes)),
     }
   }
 
   /// Sends request bytes upstream, getting a connection first if there is none.
+  /// Sends bytes of the module's own, such as heads and framing, which go with the bytes next to
+  /// them.
   fn send_upstream(&mut self, bytes: Vec<u8>) {
+    self.send_upstream_piece(Body::Owned(bytes), false);
+  }
+
+  /// Sends a piece of the body, which goes to Envoy as it is, never copied.
+  fn send_upstream_body(&mut self, body: Body) {
+    self.send_upstream_piece(body, true);
+  }
+
+  fn send_upstream_piece(&mut self, bytes: Body, is_body: bool) {
     let tunnel_connect = matches!(self.upstream, Upstream::None)
       && self
         .stream
@@ -2156,7 +2183,7 @@ impl Connection {
         self.actions.push(Action::UpstreamConnect {
           id,
           cluster: cluster.to_string(),
-          options: ConnectOptions {
+          options: Box::new(ConnectOptions {
             hash_key: hash.key,
             retry,
             metadata_match: stream.routes.metadata_match(selected).map(<[u8]>::to_vec),
@@ -2171,46 +2198,72 @@ impl Connection {
             },
             server_name,
             verify_san,
-          },
+          }),
         });
         let dispatching = self.awaiting_connect.map_or(self.dispatching, |(_, d)| d);
         self.awaiting_connect = Some((id, dispatching));
-        self.upstream = Upstream::Connecting {
-          id,
-          buffered: bytes,
-          asked,
+        self.upstream = match (bytes, is_body) {
+          (Body::Owned(bytes), false) => Upstream::Connecting {
+            id,
+            buffered: bytes,
+            rest: Vec::new(),
+            asked,
+          },
+          (bytes, _) => Upstream::Connecting {
+            id,
+            buffered: Vec::new(),
+            rest: vec![(bytes, true)],
+            asked,
+          },
         };
         if logged && flush_ms > 0 {
           self.arm(Timer::UpstreamLog(id), flush_ms);
         }
       },
-      Upstream::Connecting { buffered, .. } => buffered.extend_from_slice(&bytes),
+      Upstream::Connecting { buffered, rest, .. } => match (bytes, is_body) {
+        (Body::Owned(bytes), false) if rest.is_empty() => buffered.extend_from_slice(&bytes),
+        (bytes, _) if !bytes.is_empty() => rest.push((bytes, is_body)),
+        _ => {},
+      },
       Upstream::Ready { id } => {
         let id = *id;
-        match self.actions.last_mut() {
-          Some(Action::Upstream { id: last, bytes: b })
-            if *last == id && bytes.len() < MERGE_LIMIT =>
-          {
-            b.extend_from_slice(&bytes)
-          },
-          _ => self.actions.push(Action::Upstream { id, bytes }),
-        }
+        self.push_upstream(id, bytes, is_body);
         self.upstream_written();
       },
     }
   }
 
-  /// Writes what the upstream codec wrote on its own to the ready connection `id`.
-  fn write_upstream(&mut self, id: UpstreamId, bytes: Vec<u8>) {
+  /// Writes `bytes` to the ready connection `id`. Bytes of the module's own go into the write
+  /// before them when they fit, without growing a body piece, which is never copied; a body piece
+  /// is a write of its own.
+  fn push_upstream(&mut self, id: UpstreamId, bytes: Body, is_body: bool) {
     if bytes.is_empty() {
       return;
     }
-    match self.actions.last_mut() {
-      Some(Action::Upstream { id: last, bytes: b }) if *last == id && bytes.len() < MERGE_LIMIT => {
-        b.extend_from_slice(&bytes)
-      },
-      _ => self.actions.push(Action::Upstream { id, bytes }),
+    let after_body = std::mem::replace(&mut self.upstream_tail_body, is_body);
+    if !is_body {
+      if let Some(Action::Upstream {
+        id: last,
+        bytes: Body::Owned(b),
+      }) = self.actions.last_mut()
+      {
+        let spare = b.capacity() - b.len();
+        if *last == id
+          && bytes.len() < MERGE_LIMIT
+          && (spare >= bytes.len() || (!after_body && b.len() < MERGE_LIMIT))
+        {
+          b.extend_from_slice(&bytes);
+          self.upstream_tail_body = after_body;
+          return;
+        }
+      }
     }
+    self.actions.push(Action::Upstream { id, bytes });
+  }
+
+  /// Writes what the upstream codec wrote on its own to the ready connection `id`.
+  fn write_upstream(&mut self, id: UpstreamId, bytes: Vec<u8>) {
+    self.push_upstream(id, Body::Owned(bytes), false);
   }
 
   /// `TcpUpstream::encodeData`: the end of a tunneled request half-closes the ready connection.
@@ -3090,7 +3143,7 @@ impl Connection {
       });
       let mut shadows = None;
       let mut shadow_write = None;
-      let mut pieces: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+      let mut pieces: Option<(Option<Body>, Vec<u8>)> = None;
       let upstream = match output {
         ChainOutput::RequestHeaders { end_stream } => {
           let state = stream.chain.state_mut();
@@ -3262,21 +3315,17 @@ impl Connection {
           }
           if !retry_pending {
             let len = data.len() as u64;
-            if buf.is_empty()
-              && stream.held.is_none()
-              && data.len() >= CHUNK_IN_PIECES
-              && self.client.request_chunked()
-            {
-              // The chunk's framing goes around its data, which is not copied for it.
-              let mut tail = b"\r\n".to_vec();
-              if end_stream {
-                tail.extend_from_slice(b"0\r\n\r\n");
-              }
-              pieces = Some((format!("{:x}\r\n", data.len()).into_bytes(), data, tail));
-            } else {
+            if stream.held.is_some() {
               self
                 .client
-                .encode_request_data_owned(data, end_stream, &mut buf);
+                .encode_request_data_owned(data.into_vec(), end_stream, &mut buf);
+            } else {
+              // The framing goes around the piece, which is not copied for it.
+              let mut tail = Vec::new();
+              let piece = self
+                .client
+                .encode_request_body(data, end_stream, &mut buf, &mut tail);
+              pieces = Some((piece, tail));
             }
             if stream.held.is_some() {
               stream.held_body += len;
@@ -3297,7 +3346,7 @@ impl Connection {
             self.client.encode_request_trailers(&trailers, &mut buf);
           }
           if !self.shadows.is_empty() {
-            shadow_write = Some((Vec::new(), true, Some(trailers)));
+            shadow_write = Some((Body::default(), true, Some(trailers)));
           }
           stream.request_sent = true;
           true
@@ -3374,7 +3423,9 @@ impl Connection {
         },
         ChainOutput::ResponseData { data, end_stream } => {
           let len = data.len() as u64;
-          self.codec.encode_data_owned(id, data, end_stream, &mut buf);
+          self
+            .codec
+            .encode_data_owned(id, data.into_vec(), end_stream, &mut buf);
           let info = &mut stream.chain.state_mut().info;
           info.bytes_sent += len;
           if end_stream && !multiplexed {
@@ -3416,13 +3467,14 @@ impl Connection {
         if let Some(s) = self.stream.as_mut().filter(|s| !s.upstream_response_done) {
           match s.held.as_mut().filter(|_| !is_headers) {
             Some(held) => held.extend_from_slice(&buf),
-            None => match pieces.take() {
-              Some((head, data, tail)) => {
-                self.send_upstream(head);
-                self.send_upstream(data);
+            None => {
+              self.send_upstream(buf);
+              if let Some((piece, tail)) = pieces.take() {
+                if let Some(piece) = piece {
+                  self.send_upstream_body(piece);
+                }
                 self.send_upstream(tail);
-              },
-              None => self.send_upstream(buf),
+              }
             },
           }
           self.half_close_tunnel();
@@ -6165,8 +6217,21 @@ mod tests {
     })
   }
 
+  /// The actions as text, back-to-back writes to an upstream connection as one: a body piece is
+  /// a write of its own.
   fn text(actions: &[Action]) -> Vec<String> {
-    actions
+    let mut joined: Vec<Action> = Vec::with_capacity(actions.len());
+    for a in actions {
+      match (joined.last_mut(), a) {
+        (Some(Action::Upstream { id: last, bytes: b }), Action::Upstream { id, bytes })
+          if last == id =>
+        {
+          b.make_mut().extend_from_slice(bytes)
+        },
+        _ => joined.push(a.clone()),
+      }
+    }
+    joined
       .iter()
       .map(|a| match a {
         Action::UpstreamConnect {
@@ -17309,6 +17374,11 @@ mod tests {
       body.send_data(Bytes::from_static(b"abc"), false).unwrap();
       let a = exchange(&mut c, &mut client);
       assert_eq!(text(&a), [format!("UP{S1}:3\r\nabc\r\n")]);
+      assert!(
+        a.iter()
+          .any(|a| matches!(a, Action::Upstream { bytes: Body::Shared(b), .. } if b == "abc")),
+        "{a:?}"
+      );
       let mut trailers = http::HeaderMap::new();
       trailers.insert("x-t", "1".parse().unwrap());
       body.send_trailers(trailers).unwrap();
@@ -17317,7 +17387,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_chunk_goes_upstream_with_its_framing_around_it() {
+    fn request_body_pieces_go_upstream_as_the_codec_read_them_with_framing_around_them() {
       let mut c = manager();
       c.start();
       let mut client = TestClient::new();
@@ -17333,13 +17403,18 @@ mod tests {
       body.send_data(Bytes::from(long.clone()), true).unwrap();
       let a = exchange(&mut c, &mut client);
       let mut sent = Vec::new();
+      let mut shared = Vec::new();
       for action in &a {
         if let Action::Upstream { bytes, .. } = action {
           sent.extend_from_slice(bytes);
+          if let Body::Shared(b) = bytes {
+            shared.push(b.len());
+          }
         }
       }
-      // The peer's frames are 16384 bytes at most, so the data is two chunks, the first of them
-      // long enough to be written around.
+      // The peer's frames are 16384 bytes at most, so the data is two chunks, each of them a
+      // write of what the codec read, not copied.
+      assert_eq!(shared, [16384, 20000 - 16384]);
       let mut expected = b"4000\r\n".to_vec();
       expected.extend_from_slice(&long[.. 16384]);
       expected.extend_from_slice(b"\r\ne20\r\n");
@@ -19099,7 +19174,7 @@ content-length: 10
       actions
         .iter()
         .filter_map(|a| match a {
-          Action::Upstream { id: i, bytes } if *i == id => Some(bytes.clone()),
+          Action::Upstream { id: i, bytes } if *i == id => Some(bytes.to_vec()),
           _ => None,
         })
         .flatten()
@@ -19160,12 +19235,12 @@ content-length: 10
           // The body and its end come apart, as the downstream codec decodes them.
           Http2Event::Data {
             stream: 1,
-            data: b"hi".to_vec(),
+            data: b"hi".to_vec().into(),
             end_stream: false,
           },
           Http2Event::Data {
             stream: 1,
-            data: Vec::new(),
+            data: Body::default(),
             end_stream: true,
           },
         ]

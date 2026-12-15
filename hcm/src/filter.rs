@@ -102,6 +102,9 @@ pub trait FilterCallbacks {
   /// buffered body in any hook of its direction, or in an event of the filter's own, once the
   /// filter buffers. Changes are passed on.
   fn body_mut(&mut self, kind: BodyKind) -> Option<&mut Vec<u8>>;
+  /// The body [`FilterCallbacks::body_mut`] finds, to read: a body piece shared with what the
+  /// codec read is not copied for it.
+  fn body(&self, kind: BodyKind) -> Option<&[u8]>;
   /// Appends to the body of `kind`, starting a buffered body if the hook may, or if an event of
   /// the filter's own comes while it holds the direction back. Returns whether the body was there
   /// to append to.

@@ -2,6 +2,7 @@
 
 use super::http1::{ClientEvent, Http1Client};
 use super::http2::{Http2Client, Http2Session, Http2Settings};
+use crate::body::Body;
 use crate::headers::HeaderMap;
 
 pub enum UpstreamCodec {
@@ -67,6 +68,26 @@ impl UpstreamCodec {
   /// data without copying it.
   pub fn request_chunked(&self) -> bool {
     matches!(self, UpstreamCodec::Http1(c) if c.request_chunked())
+  }
+
+  /// Encodes a request body piece without a copy of it: what goes before it into `out`, and after
+  /// it into `tail`. Returns the piece if it is written as it is, after `out`.
+  pub fn encode_request_body(
+    &mut self,
+    data: Body,
+    end_stream: bool,
+    out: &mut Vec<u8>,
+    tail: &mut Vec<u8>,
+  ) -> Option<Body> {
+    match self {
+      UpstreamCodec::Http1(c) => c
+        .frame_request_data(data.len(), end_stream, out, tail)
+        .then_some(data),
+      UpstreamCodec::Http2(c) => {
+        c.encode_request_body(data, end_stream, out);
+        None
+      },
+    }
   }
 
   pub fn encode_request_data_owned(&mut self, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {

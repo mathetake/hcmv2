@@ -152,6 +152,16 @@ impl FilterCallbacks for FakeCallbacks {
     }
   }
 
+  fn body(&self, kind: BodyKind) -> Option<&[u8]> {
+    match kind {
+      BodyKind::BufferedRequest if !self.received_buffered => self.buffered.as_deref(),
+      BodyKind::BufferedResponse => self.buffered_response.as_deref(),
+      BodyKind::ReceivedRequest | BodyKind::ReceivedResponse | BodyKind::BufferedRequest => {
+        self.received.as_deref()
+      },
+    }
+  }
+
   fn append_body(&mut self, kind: BodyKind, data: &[u8]) -> bool {
     let body = match kind {
       BodyKind::BufferedRequest => &mut self.buffered,
@@ -191,7 +201,7 @@ impl FilterCallbacks for FakeCallbacks {
   fn inject_data(&mut self, direction: Direction, data: Vec<u8>, end_stream: bool) {
     self
       .injected
-      .push((direction, Resume::Data(data, end_stream)));
+      .push((direction, Resume::Data(data.into(), end_stream)));
   }
 
   fn buffer_limit(&self) -> u64 {

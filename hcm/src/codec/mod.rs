@@ -10,6 +10,7 @@ pub mod stream;
 pub mod upstream;
 pub(crate) mod wake;
 
+use crate::body::Body;
 use crate::headers::HeaderMap;
 
 pub type StreamId = u64;
@@ -71,7 +72,7 @@ pub enum ServerEvent {
   },
   Data {
     stream: StreamId,
-    data: Vec<u8>,
+    data: Body,
     end_stream: bool,
   },
   Trailers {
