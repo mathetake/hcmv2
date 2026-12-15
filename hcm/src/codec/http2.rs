@@ -90,13 +90,83 @@ pub enum Http2Event {
   Error { protocol: bool },
 }
 
+/// Bytes written to the connection and not read yet, as the chunks they came in, so that more of
+/// them never moves those before.
+#[derive(Default)]
+struct Input {
+  chunks: std::collections::VecDeque<Vec<u8>>,
+  /// How much of the first chunk was read.
+  read: usize,
+  len: usize,
+}
+
+impl Input {
+  fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  fn extend_from_slice(&mut self, data: &[u8]) {
+    if data.is_empty() {
+      return;
+    }
+    self.len += data.len();
+    if let Some(last) = self.chunks.back_mut() {
+      if last.capacity() - last.len() >= data.len() {
+        last.extend_from_slice(data);
+        return;
+      }
+    }
+    self.chunks.push_back(data.to_vec());
+  }
+
+  /// Moves the first of what is there, as much as `buf` has room for, into `buf`.
+  fn read_into(&mut self, buf: &mut ReadBuf<'_>) {
+    let Some(first) = self.chunks.front() else {
+      return;
+    };
+    let n = buf.remaining().min(first.len() - self.read);
+    buf.put_slice(&first[self.read .. self.read + n]);
+    self.read += n;
+    self.len -= n;
+    if self.read == first.len() {
+      self.chunks.pop_front();
+      self.read = 0;
+    }
+  }
+
+  #[cfg(test)]
+  fn extend(&mut self, data: impl IntoIterator<Item = u8>) {
+    let data: Vec<u8> = data.into_iter().collect();
+    self.extend_from_slice(&data);
+  }
+
+  #[cfg(test)]
+  fn to_vec(&self) -> Vec<u8> {
+    let mut all = Vec::new();
+    for (i, c) in self.chunks.iter().enumerate() {
+      all.extend_from_slice(&c[if i == 0 { self.read } else { 0 } ..]);
+    }
+    all
+  }
+}
+
 #[derive(Default)]
 struct Pipe {
-  /// What was written to the connection, of which the first `read` bytes were read.
-  input: Vec<u8>,
-  read: usize,
+  /// What was written to the connection and not read.
+  input: Input,
+  /// Bytes that come after `input` and are lent for the one [`MemIo::feed`] call, so that the
+  /// codec reads them where they are instead of from a copy. Empty outside that call.
+  lent: &'static [u8],
+  lent_read: usize,
   output: Vec<u8>,
   eof: bool,
+}
+
+impl Pipe {
+  /// Whether there is nothing to read.
+  fn drained(&self) -> bool {
+    self.input.is_empty() && self.lent_read == self.lent.len()
+  }
 }
 
 #[derive(Clone, Default)]
@@ -105,6 +175,31 @@ struct MemIo(Rc<RefCell<Pipe>>);
 impl MemIo {
   fn pipe(&self) -> std::cell::RefMut<'_, Pipe> {
     self.0.borrow_mut()
+  }
+
+  /// Makes `data` readable to `drive`, which reads what it can of it from where it is. What it does
+  /// not read is copied for later, as it must be if the codec is not reading.
+  fn feed(&self, data: &[u8], end_stream: bool, drive: impl FnOnce()) {
+    {
+      let mut p = self.pipe();
+      p.eof |= end_stream;
+      if p.input.is_empty() {
+        // SAFETY: the slice is dropped from the pipe before `data` goes out of scope, below, and
+        // nothing keeps it: reads copy out of it.
+        p.lent = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(data) };
+        p.lent_read = 0;
+      } else {
+        p.input.extend_from_slice(data);
+      }
+    }
+    drive();
+    let mut p = self.pipe();
+    let (lent, read) = (p.lent, p.lent_read);
+    p.lent = &[];
+    p.lent_read = 0;
+    if read < lent.len() {
+      p.input.extend_from_slice(&lent[read ..]);
+    }
   }
 }
 
@@ -115,23 +210,20 @@ impl AsyncRead for MemIo {
     buf: &mut ReadBuf<'_>,
   ) -> Poll<io::Result<()>> {
     let mut p = self.pipe();
-    if p.read == p.input.len() {
+    if p.drained() {
       return if p.eof {
         Poll::Ready(Ok(()))
       } else {
         Poll::Pending
       };
     }
-    let n = buf.remaining().min(p.input.len() - p.read);
-    buf.put_slice(&p.input[p.read .. p.read + n]);
-    p.read += n;
-    if p.read == p.input.len() {
-      p.input.clear();
-      p.read = 0;
-    } else if p.read >= 64 * 1024 && p.read * 2 >= p.input.len() {
-      let read = p.read;
-      p.input.drain(.. read);
-      p.read = 0;
+    if p.input.is_empty() {
+      let (lent, at) = (p.lent, p.lent_read);
+      let n = buf.remaining().min(lent.len() - at);
+      buf.put_slice(&lent[at .. at + n]);
+      p.lent_read += n;
+    } else {
+      p.input.read_into(buf);
     }
     Poll::Ready(Ok(()))
   }
@@ -423,12 +515,8 @@ impl Http2Server {
         resets.push(StreamId::from(frame.stream));
       }
     }
-    {
-      let mut p = self.io.pipe();
-      p.input.extend_from_slice(data);
-      p.eof |= end_stream;
-    }
-    self.drive();
+    let io = self.io.clone();
+    io.feed(data, end_stream, || self.drive());
     // `h2` drops a reset of a stream whose response ended, though the response waits for the
     // window, where Envoy's codec closes the stream.
     for id in resets {
@@ -1368,12 +1456,8 @@ impl Http2Client {
 
   /// Bytes from the upstream; `end_stream` says the connection closed.
   pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
-    {
-      let mut p = self.io.pipe();
-      p.input.extend_from_slice(data);
-      p.eof |= end_stream;
-    }
-    self.drive();
+    let io = self.io.clone();
+    io.feed(data, end_stream, || self.drive());
   }
 
   /// What the codec wrote that the upstream still has to get, such as window updates.
@@ -1650,6 +1734,60 @@ pub(crate) struct TestClient {
   io: MemIo,
   send: Option<h2::client::SendRequest<Bytes>>,
   conn: Option<h2::client::Connection<MemIo, Bytes>>,
+}
+
+#[cfg(test)]
+mod memio_tests {
+  use super::*;
+
+  fn read(io: &mut MemIo, room: usize) -> Vec<u8> {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut storage = vec![0u8; room];
+    let mut buf = ReadBuf::new(&mut storage);
+    match Pin::new(io).poll_read(&mut cx, &mut buf) {
+      Poll::Ready(Ok(())) => buf.filled().to_vec(),
+      _ => panic!("not ready"),
+    }
+  }
+
+  #[test]
+  fn lent_bytes_are_read_where_they_are_and_the_rest_is_kept_in_order() {
+    let mut io = MemIo::default();
+    let mut seen = Vec::new();
+    io.clone().feed(b"abcdef", false, || {
+      seen.extend(read(&mut io, 4));
+    });
+    assert_eq!(seen, b"abcd");
+    assert_eq!(io.pipe().input.to_vec(), b"ef");
+    assert!(io.pipe().lent.is_empty());
+
+    // Bytes still waiting come first, and new ones go behind them.
+    let mut seen = Vec::new();
+    io.clone().feed(b"gh", false, || {
+      seen.extend(read(&mut io, 3));
+      seen.extend(read(&mut io, 3));
+    });
+    assert_eq!(seen, b"efgh");
+    assert!(io.pipe().drained());
+  }
+
+  #[test]
+  fn lent_bytes_all_read_are_not_copied_and_eof_follows() {
+    let mut io = MemIo::default();
+    io.clone().feed(b"xyz", true, || {
+      assert_eq!(read(&mut io, 8), b"xyz");
+      assert!(read(&mut io, 8).is_empty());
+    });
+    assert!(io.pipe().input.is_empty());
+    assert!(io.pipe().eof);
+  }
+
+  #[test]
+  fn lent_bytes_not_read_at_all_are_kept() {
+    let io = MemIo::default();
+    io.feed(b"later", false, || {});
+    assert_eq!(io.pipe().input.to_vec(), b"later");
+  }
 }
 
 #[cfg(test)]
