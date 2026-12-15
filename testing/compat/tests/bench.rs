@@ -482,6 +482,23 @@ fn v1_against_v2() {
   let only = std::env::var("BENCH_ONLY").unwrap_or_default();
   for case in cases().into_iter().filter(|c| c.name.contains(&only)) {
     let (mut v1, mut v2): (Option<Result>, Option<Result>) = (None, None);
+    let side = std::env::var("BENCH_SIDE").unwrap_or_default();
+    // The first seconds of load after a pause run much faster than the rest, which the best
+    // round of whichever side goes first would show: both sides warm up unmeasured.
+    for port in [envoy.v1_port, envoy.v2_port] {
+      if (side == "v1" && port != envoy.v1_port) || (side == "v2" && port != envoy.v2_port) {
+        continue;
+      }
+      let r = run(&envoy, port, &case, secs.min(2));
+      if std::env::var_os("BENCH_EACH").is_some() {
+        let side = if port == envoy.v1_port { "v1" } else { "v2" };
+        let rps = r.requests as f64 / r.secs;
+        eprintln!(
+          "  {side} warm-up: {rps:.0} req/s, {:.1}us cpu",
+          r.cpu_us_per_req
+        );
+      }
+    }
     for round in 0 .. rounds {
       // The side that goes first in a case runs before the load of the case has warmed the
       // machine up, and goes faster for it, so the sides take turns going first.
@@ -490,7 +507,6 @@ fn v1_against_v2() {
         order.reverse();
       }
       for (port, slot) in order {
-        let side = std::env::var("BENCH_SIDE").unwrap_or_default();
         if (side == "v1" && port != envoy.v1_port) || (side == "v2" && port != envoy.v2_port) {
           continue;
         }
