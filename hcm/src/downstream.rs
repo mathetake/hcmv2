@@ -48,6 +48,14 @@ pub trait DownstreamConnection {
   /// Takes one unit of the cluster's requests resource, which its circuit breaker limits with
   /// `max_requests`, held until the lease drops. `None` if the circuit breaker is open.
   fn acquire_cluster_request(&mut self, name: &str, high_priority: bool) -> Option<RetryLease>;
+  /// The host the cluster's load balancer picks with `options`: its id if it is one of `hosts`,
+  /// or else its address. `None` if it picks none.
+  fn cluster_choose_host(
+    &mut self,
+    name: &str,
+    options: &crate::connection::ConnectOptions,
+    hosts: &[u64],
+  ) -> Option<Result<u64, String>>;
   /// The pool started draining the upstream connection `id`, so no new streams go on it.
   fn upstream_is_draining(&self, id: crate::connection::UpstreamId) -> bool;
   /// The index of the worker thread the connection runs on.
@@ -137,6 +145,16 @@ pub fn acquire_cluster_retry(name: &str, high_priority: bool) -> RetryBreaker {
   }
 }
 
+/// The host the cluster's load balancer picks for a stream, as the router picks one for each
+/// request: one of `hosts` by its id, or another by its address. Without a connection, none.
+pub fn cluster_choose_host(
+  name: &str,
+  options: &crate::connection::ConnectOptions,
+  hosts: &[u64],
+) -> Option<Result<u64, String>> {
+  with_connection(|c| c.cluster_choose_host(name, options, hosts)).flatten()
+}
+
 /// Whether the pool drains the upstream connection `id`. Without a connection, none drains.
 pub fn upstream_is_draining(id: crate::connection::UpstreamId) -> bool {
   with_connection(|c| c.upstream_is_draining(id)).unwrap_or(false)
@@ -201,6 +219,8 @@ pub(crate) mod tests {
     pub open_request_breakers: Vec<String>,
     /// The upstream connections that the pool drains.
     pub draining_upstreams: Vec<crate::connection::UpstreamId>,
+    /// The hosts each cluster's load balancer picks in turn, by id and address.
+    pub chosen_hosts: HashMap<String, std::collections::VecDeque<(u64, String)>>,
     /// The requests held now, which the leases give back.
     pub requests_held: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// The retries held now, which the leases give back.
@@ -280,6 +300,22 @@ pub(crate) mod tests {
       }
       self.retries_held.fetch_add(1, Ordering::SeqCst);
       Some(Box::new(Held(self.retries_held.clone())))
+    }
+
+    fn cluster_choose_host(
+      &mut self,
+      name: &str,
+      _options: &crate::connection::ConnectOptions,
+      hosts: &[u64],
+    ) -> Option<Result<u64, String>> {
+      let (id, address) = self.chosen_hosts.get_mut(name)?.pop_front()?;
+      Some(
+        if hosts.contains(&id) {
+          Ok(id)
+        } else {
+          Err(address)
+        },
+      )
     }
 
     fn upstream_is_draining(&self, id: crate::connection::UpstreamId) -> bool {

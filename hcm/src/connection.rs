@@ -16737,6 +16737,64 @@ mod tests {
     }
 
     #[test]
+    fn each_stream_shares_the_connection_to_the_host_the_load_balancer_picks_for_it() {
+      let host = |id: u64| crate::format::UpstreamHost {
+        address: format!("10.0.0.{id}:80"),
+        hostname: String::new(),
+        id,
+      };
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        ..Default::default()
+      };
+      d.chosen_hosts.insert(
+        "backend".to_string(),
+        [
+          (2, "10.0.0.2:80".to_string()),
+          (1, "10.0.0.1:80".to_string()),
+        ]
+        .into(),
+      );
+      let mut client = TestClient::new();
+      let mut connects = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        let _f1 = client.request(get("/1"), true).0;
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          [format!("CONNECT{S1}:backend")]
+        );
+        c.on_upstream_host(S1, host(1));
+        c.on_upstream_ready(S1);
+        // The load balancer picks host 2, which no shared connection goes to.
+        let _f2 = client.request(get("/2"), true).0;
+        connects = exchange(&mut c, &mut client);
+        // And then host 1, whose connection the third stream shares.
+        let _f3 = client.request(get("/3"), true).0;
+        let third = exchange(&mut c, &mut client);
+        assert!(
+          !text(&third).iter().any(|t| t.starts_with("CONNECT")),
+          "{:?}",
+          text(&third)
+        );
+      });
+      let Some((id, options)) = connects.iter().find_map(|a| match a {
+        Action::UpstreamConnect { id, options, .. } => Some((id, options)),
+        _ => None,
+      }) else {
+        panic!("{connects:?}");
+      };
+      assert_eq!(*id, S2);
+      assert_eq!(
+        options.override_host,
+        Some(("10.0.0.2:80".to_string(), true)),
+        "the connection goes to the host picked"
+      );
+    }
+
+    #[test]
     fn the_close_of_a_shared_http2_upstream_connection_ends_its_streams() {
       use crate::codec::http2::{Http2Server, Http2Settings};
       let mut c = manager();

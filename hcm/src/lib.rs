@@ -676,24 +676,7 @@ impl HcmFilter {
           options,
         } => {
           let (retry_cluster, retry_options) = (cluster.clone(), options.clone());
-          match envoy.upstream_connect(
-            &cluster,
-            &UpstreamConnectOptions {
-              hash_key: options.hash_key,
-              skipped_host_ids: options.retry.skipped_hosts,
-              skip_canary_hosts: options.retry.skip_canary_hosts,
-              host_selection_retry_count: options.retry.retry_count,
-              metadata_match: options.metadata_match,
-              high_priority: options.high_priority,
-              request_metadata_match: options.request_metadata_match,
-              override_host_strict: options.override_host.as_ref().is_some_and(|(_, s)| *s),
-              override_host: options.override_host.map(|(h, _)| h),
-              half_close: options.half_close,
-              alpn: options.alpn,
-              server_name: options.server_name,
-              verify_san: options.verify_san,
-            },
-          ) {
+          match envoy.upstream_connect(&cluster, &connect_options(options)) {
             UpstreamConnectResult::Ready(e) => {
               self.add_upstream(id, e);
               self.report_upstream_host(envoy, id, e);
@@ -1271,6 +1254,23 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     Some(Box::new(retry))
   }
 
+  fn cluster_choose_host(
+    &mut self,
+    name: &str,
+    options: &connection::ConnectOptions,
+    hosts: &[u64],
+  ) -> Option<Result<u64, String>> {
+    let options = connect_options(options.clone());
+    let (id, address) = self.0.cluster_choose_host(name, &options)?;
+    Some(
+      if hosts.contains(&id) {
+        Ok(id)
+      } else {
+        Err(String::from_utf8_lossy(address.as_slice()).into_owned())
+      },
+    )
+  }
+
   fn upstream_is_draining(&self, id: UpstreamId) -> bool {
     self
       .1
@@ -1409,6 +1409,25 @@ fn scoped<ENF: EnvoyNetworkFilter, R>(
   f: impl FnOnce() -> R,
 ) -> R {
   downstream::scoped(&mut Downstream(envoy, upstreams), f)
+}
+
+/// The SDK's form of `options`.
+fn connect_options(options: connection::ConnectOptions) -> UpstreamConnectOptions {
+  UpstreamConnectOptions {
+    hash_key: options.hash_key,
+    skipped_host_ids: options.retry.skipped_hosts,
+    skip_canary_hosts: options.retry.skip_canary_hosts,
+    host_selection_retry_count: options.retry.retry_count,
+    metadata_match: options.metadata_match,
+    high_priority: options.high_priority,
+    request_metadata_match: options.request_metadata_match,
+    override_host_strict: options.override_host.as_ref().is_some_and(|(_, s)| *s),
+    override_host: options.override_host.map(|(h, _)| h),
+    half_close: options.half_close,
+    alpn: options.alpn,
+    server_name: options.server_name,
+    verify_san: options.verify_san,
+  }
 }
 
 /// Runs `f` on the chunks as one slice: a single chunk is passed as it is, and several are joined.

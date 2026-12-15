@@ -19,6 +19,7 @@ use crate::id_map::IdMap;
 use crate::request_headers::DownstreamConnection;
 use crate::stats::Stat;
 use crate::timers::Wake;
+use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -737,7 +738,7 @@ impl Http2Connection {
             .get(&index)
             .is_some_and(|s| s.connection.try_http2(*id))
         {
-          let hub = self
+          let open: SmallVec<[(UpstreamId, usize, u64); 4]> = self
             .hubs
             .iter()
             .filter(|(hub, h)| {
@@ -746,17 +747,43 @@ impl Http2Connection {
                 && h.session.can_open()
                 && !crate::downstream::upstream_is_draining(**hub)
             })
-            .min_by_key(|(_, h)| h.users.len())
-            .map(|(hub, _)| *hub);
-          match hub {
-            Some(hub) => {
-              claimed.push((*id, hub));
-              continue;
-            },
-            None => {
-              self.asked.insert(*id, (cluster.clone(), options.clone()));
-            },
+            .map(|(hub, h)| (*hub, h.users.len(), h.host.as_ref().map_or(0, |h| h.id)))
+            .collect();
+          if !open.is_empty() {
+            // The router picks a host for each request; the stream shares a connection to it.
+            let hosts: SmallVec<[u64; 4]> = open.iter().map(|o| o.2).collect();
+            let picked = match crate::downstream::cluster_choose_host(cluster, options, &hosts) {
+              None => Ok(None),
+              Some(Ok(host)) => Ok(Some(host)),
+              Some(Err(address)) => Err(address),
+            };
+            match picked {
+              Ok(host) => {
+                let hub = open
+                  .iter()
+                  .filter(|o| host.is_none_or(|h| o.2 == h))
+                  .min_by_key(|o| o.1)
+                  .map(|o| o.0);
+                if let Some(hub) = hub {
+                  claimed.push((*id, hub));
+                  continue;
+                }
+              },
+              Err(address) => {
+                // A host no shared connection goes to: a connection of its own to that host.
+                self.asked.insert(*id, (cluster.clone(), options.clone()));
+                let mut options = options.clone();
+                options.override_host = Some((address, true));
+                kept.push(Action::UpstreamConnect {
+                  id: *id,
+                  cluster: cluster.clone(),
+                  options,
+                });
+                continue;
+              },
+            }
           }
+          self.asked.insert(*id, (cluster.clone(), options.clone()));
         }
       }
       kept.push(a);
