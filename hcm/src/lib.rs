@@ -174,6 +174,18 @@ fn give_owned(
   }
 }
 
+/// Has Envoy hand over what it read from `source`.
+fn take_read<ENF: EnvoyNetworkFilter>(
+  envoy: &mut ENF,
+  source: body::ReadSource,
+  slices: &mut Vec<network::EnvoySlice>,
+) {
+  match source {
+    body::ReadSource::Downstream => envoy.take_read_buffer(slices),
+    body::ReadSource::Upstream(e) => envoy.take_upstream_data(e, slices),
+  }
+}
+
 /// Whether bytes go to Envoy without a copy: a body piece shared with what a codec read always
 /// does, as do bytes big enough to be worth their own slice.
 fn owned_write(bytes: &Body) -> bool {
@@ -749,12 +761,16 @@ impl HcmFilter {
         },
         Action::Upstream { id, bytes } => {
           if let Some(&e) = self.upstreams.get(&id) {
-            if owned_write(&bytes) {
-              give_owned(bytes, |b, release, ctx| unsafe {
+            match body::moved(bytes, |source, slices| take_read(envoy, source, slices)) {
+              Ok(moved) => moved.give(|b, release, ctx| unsafe {
+                envoy.upstream_write_moved(e, b, release, ctx, false)
+              }),
+              Err(bytes) if owned_write(&bytes) => give_owned(bytes, |b, release, ctx| unsafe {
                 envoy.upstream_write_owned(e, b, release, ctx, false)
-              });
-            } else {
-              envoy.upstream_write(e, &bytes, false);
+              }),
+              Err(bytes) => {
+                envoy.upstream_write(e, &bytes, false);
+              },
             }
           }
           vec![]
@@ -794,12 +810,14 @@ impl HcmFilter {
           vec![]
         },
         Action::Downstream(bytes) => {
-          if owned_write(&bytes) {
-            give_owned(bytes, |b, release, ctx| unsafe {
+          match body::moved(bytes, |source, slices| take_read(envoy, source, slices)) {
+            Ok(moved) => moved.give(|b, release, ctx| unsafe {
+              envoy.inject_write_data_moved(b, release, ctx, false)
+            }),
+            Err(bytes) if owned_write(&bytes) => give_owned(bytes, |b, release, ctx| unsafe {
               envoy.inject_write_data_owned(b, release, ctx, false)
-            });
-          } else {
-            envoy.inject_write_data(&bytes, false);
+            }),
+            Err(bytes) => envoy.inject_write_data(&bytes, false),
           }
           vec![]
         },
@@ -1033,22 +1051,22 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       .map(|c| (c.as_slice().as_ptr(), c.as_slice().len()))
       .collect();
     let total: usize = spans.iter().map(|s| s.1).sum();
+    let lending = body::Lending::start(body::ReadSource::Downstream, &spans);
     let connection = &mut self.connection;
     let actions = scoped(envoy, &self.upstreams, || {
-      body::lend(body::ReadSource::Downstream, &spans, || {
-        // SAFETY: Envoy's read buffer holds these bytes until `drain_read_buffer`, which comes
-        // after the connection has taken them all, or the bytes are handed over where they are,
-        // and nothing the connection calls on Envoy otherwise reads or drains that buffer.
-        let reads: SmallVec<[&[u8]; 8]> = spans
-          .iter()
-          .map(|&(ptr, len)| unsafe { std::slice::from_raw_parts(ptr, len) })
-          .collect();
-        connection.on_downstream_reads(&reads, end_stream)
-      })
+      // SAFETY: Envoy's read buffer holds these bytes until `drain_read_buffer`, which comes after
+      // the connection has read them all, or until the writes that move them out of it, which
+      // nothing refers to then, or Envoy hands them over where they are.
+      let reads: SmallVec<[&[u8]; 8]> = spans
+        .iter()
+        .map(|&(ptr, len)| unsafe { std::slice::from_raw_parts(ptr, len) })
+        .collect();
+      connection.on_downstream_reads(&reads, end_stream)
     });
-    // Whatever was handed over is no longer in the buffer.
-    envoy.drain_read_buffer(total);
     self.run(envoy, actions);
+    lending.finish(|_, slices| envoy.take_read_buffer(slices));
+    // Whatever was moved out or handed over is no longer in the buffer.
+    envoy.drain_read_buffer(total);
     DataStatus::StopIteration
   }
 
@@ -1136,20 +1154,19 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
         .iter()
         .map(|c| (c.as_slice().as_ptr(), c.as_slice().len()))
         .collect();
-      let mut actions = Vec::new();
+      let lending = body::Lending::start(body::ReadSource::Upstream(connection_id), &spans);
       let connection = &mut self.connection;
-      scoped(envoy, &self.upstreams, || {
-        body::lend(body::ReadSource::Upstream(connection_id), &spans, || {
-          // SAFETY: Envoy holds the chunks until the hook returns, or hands them over where they
-          // are.
-          let reads: SmallVec<[&[u8]; 8]> = spans
-            .iter()
-            .map(|&(ptr, len)| unsafe { std::slice::from_raw_parts(ptr, len) })
-            .collect();
-          actions = connection.on_upstream_reads(id, &reads, end_stream);
-        })
+      let actions = scoped(envoy, &self.upstreams, || {
+        // SAFETY: Envoy holds the chunks until the hook returns, or until the writes that move
+        // them out, which nothing refers to then, or hands them over where they are.
+        let reads: SmallVec<[&[u8]; 8]> = spans
+          .iter()
+          .map(|&(ptr, len)| unsafe { std::slice::from_raw_parts(ptr, len) })
+          .collect();
+        connection.on_upstream_reads(id, &reads, end_stream)
       });
       self.run(envoy, actions);
+      lending.finish(|_, slices| envoy.take_upstream_data(connection_id, slices));
     }
   }
 

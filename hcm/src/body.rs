@@ -2,10 +2,12 @@
 //! copied only if it is changed.
 
 use bytes::Bytes;
+use envoy_proxy_dynamic_modules_rust_sdk::abi;
 use envoy_proxy_dynamic_modules_rust_sdk::network::EnvoySlice;
 use smallvec::SmallVec;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Deref;
+use std::rc::Rc;
 
 /// The connection the bytes a codec reads come from, which Envoy can hand them over from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,68 +17,232 @@ pub enum ReadSource {
   Upstream(u64),
 }
 
-/// The chunks Envoy lends for the read being handled.
+/// A chunk of a read that pieces are lent from.
+struct Slot {
+  /// Where the chunk's bytes start, past what Envoy moved out of it, and where they end.
+  start: usize,
+  end: usize,
+  /// How many owners of pieces refer to the chunk.
+  owners: usize,
+  /// The chunk as Envoy handed it over, once a piece of it is kept past the read.
+  slice: Option<EnvoySlice>,
+}
+
+/// The chunks of a read, which the owners of the pieces lent from them share.
+struct LentRead {
+  slots: RefCell<SmallVec<[Slot; 8]>>,
+  /// The read is over: a chunk Envoy handed over goes back once its last owner drops.
+  over: Cell<bool>,
+}
+
+/// What the pieces of a chunk refer to: its bytes, which stay where Envoy read them while the read
+/// is handled, and after it for as long as Envoy hands them over.
+struct LentChunk {
+  read: Rc<LentRead>,
+  index: usize,
+  ptr: *const u8,
+  len: usize,
+}
+
+// SAFETY: the pieces of a chunk stay on the worker thread that read it, as everything of a
+// connection does, so the chunk goes back to Envoy there.
+unsafe impl Send for LentChunk {}
+
+impl AsRef<[u8]> for LentChunk {
+  fn as_ref(&self) -> &[u8] {
+    // SAFETY: the bytes stay where they are while an owner refers to them, as above.
+    unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+  }
+}
+
+impl Drop for LentChunk {
+  fn drop(&mut self) {
+    let slice = {
+      let mut slots = self.read.slots.borrow_mut();
+      let slot = &mut slots[self.index];
+      slot.owners -= 1;
+      if slot.owners == 0 && self.read.over.get() {
+        slot.slice.take()
+      } else {
+        None
+      }
+    };
+    drop(slice);
+  }
+}
+
+/// The read being handled, which pieces are lent from.
 struct Lent {
   source: ReadSource,
-  /// Where each chunk starts, and how long it is.
+  /// Where each chunk started when the read was lent, and how long it was.
   chunks: SmallVec<[(usize, usize); 8]>,
-  /// The chunks as Envoy handed them over, once a piece of them is kept.
-  taken: Option<SmallVec<[(usize, Bytes); 8]>>,
+  /// The chunks, once a piece of one is lent.
+  read: Option<Rc<LentRead>>,
+  /// An owner of each chunk a piece is lent from, which the pieces after it share.
+  owners: SmallVec<[Option<Bytes>; 8]>,
+  /// Envoy handed the chunks over.
+  taken: bool,
+}
+
+impl Lent {
+  fn read(&mut self) -> Rc<LentRead> {
+    let chunks = &self.chunks;
+    self
+      .read
+      .get_or_insert_with(|| {
+        Rc::new(LentRead {
+          slots: RefCell::new(
+            chunks
+              .iter()
+              .map(|&(start, len)| Slot {
+                start,
+                end: start + len,
+                owners: 0,
+                slice: None,
+              })
+              .collect(),
+          ),
+          over: Cell::new(false),
+        })
+      })
+      .clone()
+  }
+
+  /// An owner of what is left of a chunk, if anything is.
+  fn owner(&mut self, index: usize) -> Option<&Bytes> {
+    if self.owners.len() <= index {
+      self.owners.resize(self.chunks.len(), None);
+    }
+    if self.owners[index].is_none() {
+      let read = self.read();
+      let (start, end) = {
+        let mut slots = read.slots.borrow_mut();
+        let slot = &mut slots[index];
+        if slot.start == slot.end {
+          return None;
+        }
+        slot.owners += 1;
+        (slot.start, slot.end)
+      };
+      self.owners[index] = Some(Bytes::from_owner(LentChunk {
+        read,
+        index,
+        ptr: start as *const u8,
+        len: end - start,
+      }));
+    }
+    self.owners[index].as_ref()
+  }
+
+  /// Has Envoy hand over what is left of the read, once.
+  fn take(&mut self, take: impl FnOnce(ReadSource, &mut Vec<EnvoySlice>)) {
+    if std::mem::replace(&mut self.taken, true) {
+      return;
+    }
+    let Some(read) = &self.read else {
+      return;
+    };
+    SLICES.with(|s| {
+      let mut slices = s.borrow_mut();
+      take(self.source, &mut slices);
+      let mut slots = read.slots.borrow_mut();
+      for slice in slices.drain(..) {
+        let at = slice.as_slice().as_ptr() as usize;
+        if let Some(slot) = slots.iter_mut().find(|s| s.start == at && s.start < s.end) {
+          slot.slice = Some(slice);
+        }
+      }
+    });
+  }
 }
 
 thread_local! {
   static LENT: RefCell<Option<Lent>> = const { RefCell::new(None) };
   /// Where Envoy hands chunks over, kept for its room.
   static SLICES: RefCell<Vec<EnvoySlice>> = const { RefCell::new(Vec::new()) };
+  /// How many writes had Envoy hand a read over rather than move pieces out of it.
+  static TAKES: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Runs `f` while `chunks`, which Envoy read from `source`, are lent: a piece of them that
-/// [`Body::lent`] keeps has Envoy hand them over instead of being copied.
-pub fn lend<R>(source: ReadSource, chunks: &[(*const u8, usize)], f: impl FnOnce() -> R) -> R {
-  struct Restore(Option<Lent>);
-  impl Drop for Restore {
-    fn drop(&mut self) {
-      let lent = LENT.with(|l| std::mem::replace(&mut *l.borrow_mut(), self.0.take()));
-      drop(lent);
+/// How many times this thread had Envoy hand a read over for a write rather than move its pieces.
+pub fn takes() -> u64 {
+  TAKES.with(Cell::get)
+}
+
+/// A read lent while it is handled: [`Body::lent`] shares its bytes rather than copying them, a
+/// write can have Envoy move them out of the read, and those still kept when it ends have Envoy
+/// hand them over.
+pub struct Lending(Option<Option<Lent>>);
+
+impl Lending {
+  /// Lends `chunks`, which Envoy read from `source`.
+  pub fn start(source: ReadSource, chunks: &[(*const u8, usize)]) -> Lending {
+    let lent = Lent {
+      source,
+      chunks: chunks.iter().map(|&(p, n)| (p as usize, n)).collect(),
+      read: None,
+      owners: SmallVec::new(),
+      taken: false,
+    };
+    Lending(Some(LENT.with(|l| l.borrow_mut().replace(lent))))
+  }
+
+  /// Ends the read: `take` has Envoy hand over its chunks if anything keeps a piece of them.
+  pub fn finish(mut self, take: impl FnOnce(ReadSource, &mut Vec<EnvoySlice>)) {
+    self.end(take);
+  }
+
+  fn end(&mut self, take: impl FnOnce(ReadSource, &mut Vec<EnvoySlice>)) {
+    let Some(before) = self.0.take() else {
+      return;
+    };
+    let Some(mut lent) = LENT.with(|l| std::mem::replace(&mut *l.borrow_mut(), before)) else {
+      return;
+    };
+    drop(std::mem::take(&mut lent.owners));
+    let Some(read) = lent.read.clone() else {
+      return;
+    };
+    let kept = read
+      .slots
+      .borrow()
+      .iter()
+      .any(|s| s.owners > 0 && s.slice.is_none());
+    if kept {
+      lent.take(take);
+      assert!(
+        read
+          .slots
+          .borrow()
+          .iter()
+          .all(|s| s.owners == 0 || s.slice.is_some()),
+        "Envoy handed over every chunk a piece of which is kept"
+      );
     }
+    read.over.set(true);
+    let unused: SmallVec<[EnvoySlice; 8]> = read
+      .slots
+      .borrow_mut()
+      .iter_mut()
+      .filter(|s| s.owners == 0)
+      .filter_map(|s| s.slice.take())
+      .collect();
+    drop(unused);
   }
-  let lent = Lent {
-    source,
-    chunks: chunks.iter().map(|&(p, n)| (p as usize, n)).collect(),
-    taken: None,
-  };
-  let _restore = Restore(LENT.with(|l| l.borrow_mut().replace(lent)));
+}
+
+impl Drop for Lending {
+  fn drop(&mut self) {
+    self.end(|source, slices| {
+      crate::downstream::with_connection(|c| c.take_read(source, slices));
+    });
+  }
+}
+
+/// Runs `f` while `chunks`, which Envoy read from `source`, are lent, as [`Lending`] does.
+pub fn lend<R>(source: ReadSource, chunks: &[(*const u8, usize)], f: impl FnOnce() -> R) -> R {
+  let _lending = Lending::start(source, chunks);
   f()
-}
-
-/// A chunk Envoy handed over, which goes back to Envoy when the last piece of it drops.
-struct EnvoyBytes(EnvoySlice);
-
-// SAFETY: the pieces of a chunk stay on the worker thread that took it, as everything of a
-// connection does, so the chunk goes back to Envoy there.
-unsafe impl Send for EnvoyBytes {}
-
-impl AsRef<[u8]> for EnvoyBytes {
-  fn as_ref(&self) -> &[u8] {
-    self.0.as_slice()
-  }
-}
-
-/// Has Envoy hand over what it lent, each chunk with where it is.
-fn take(source: ReadSource) -> SmallVec<[(usize, Bytes); 8]> {
-  SLICES.with(|s| {
-    let mut slices = s.borrow_mut();
-    crate::downstream::with_connection(|c| c.take_read(source, &mut slices));
-    slices
-      .drain(..)
-      .map(|s| {
-        (
-          s.as_slice().as_ptr() as usize,
-          Bytes::from_owner(EnvoyBytes(s)),
-        )
-      })
-      .collect()
-  })
 }
 
 /// Whether Envoy lends what is being read.
@@ -87,19 +253,159 @@ pub fn lending() -> bool {
 /// `bytes` shared with what Envoy lent, if they are a piece of one chunk of it.
 pub fn borrow(bytes: &[u8]) -> Option<Bytes> {
   let at = bytes.as_ptr() as usize;
+  let end = at + bytes.len();
   LENT.with(|l| {
     let mut l = l.borrow_mut();
     let lent = l.as_mut()?;
-    let &(start, _) = lent
+    let index = lent
       .chunks
       .iter()
-      .find(|&&(p, n)| at >= p && at + bytes.len() <= p + n)?;
-    let source = lent.source;
-    let taken = lent.taken.get_or_insert_with(|| take(source));
-    let (_, chunk) = taken.iter().find(|(p, _)| *p == start)?;
-    let offset = at - start;
-    Some(chunk.slice(offset .. offset + bytes.len()))
+      .position(|&(p, n)| at >= p && end <= p + n)?;
+    let owner = lent.owner(index)?;
+    let base = owner.as_ptr() as usize;
+    (at >= base).then(|| owner.slice(at - base .. end - base))
   })
+}
+
+/// A write some pieces of which lie in the read being handled, for Envoy to move out of it.
+pub struct Moved {
+  pieces: SmallVec<[abi::envoy_dynamic_module_type_module_buffer; 16]>,
+  /// The other pieces, which Envoy refers to until it releases them.
+  owned: SmallVec<[Bytes; 8]>,
+  /// The last chunk a piece is moved from, and where in it the piece ends.
+  last: (usize, usize),
+}
+
+/// `body` to write with Envoy moving its pieces that lie in the read being handled, or back if it
+/// has none. If something else still refers to what the write would move out of the read, `take`
+/// has Envoy hand the read over instead, and the body comes back with its pieces in that.
+pub fn moved(
+  body: Body,
+  take: impl FnOnce(ReadSource, &mut Vec<EnvoySlice>),
+) -> Result<Moved, Body> {
+  if matches!(body, Body::Owned(_)) {
+    return Err(body);
+  }
+  LENT.with(|l| {
+    let mut l = l.borrow_mut();
+    let Some(lent) = l.as_mut().filter(|l| !l.taken) else {
+      return Err(body);
+    };
+    let Some(read) = lent.read.clone() else {
+      return Err(body);
+    };
+    // The chunk each piece lies in, if any, and the last of them, if they are in order.
+    let mut places: SmallVec<[Option<usize>; 16]> = SmallVec::new();
+    let mut last: Option<(usize, usize)> = None;
+    let mut ordered = true;
+    {
+      let slots = read.slots.borrow();
+      for part in body.parts() {
+        let at = part.as_ptr() as usize;
+        let end = at + part.len();
+        let place = slots
+          .iter()
+          .position(|s| at >= s.start && end <= s.end && s.start < s.end);
+        if let Some(chunk) = place {
+          if let Some((c, e)) = last {
+            ordered &= chunk > c || (chunk == c && at >= e);
+          }
+          last = Some((chunk, end));
+        }
+        places.push(place);
+      }
+    }
+    let Some(last) = last else {
+      return Err(body);
+    };
+    let parts: SmallVec<[Bytes; 8]> = match body {
+      Body::Shared(b) => smallvec::smallvec![b],
+      Body::Pieces(p) => p.parts,
+      Body::Owned(_) => unreachable!(),
+    };
+    let mut pieces = SmallVec::new();
+    let mut owned = SmallVec::new();
+    for (part, place) in parts.into_iter().zip(&places) {
+      pieces.push(abi::envoy_dynamic_module_type_module_buffer {
+        ptr: part.as_ptr() as *const _ as *mut _,
+        length: part.len(),
+      });
+      if place.is_none() {
+        owned.push(part);
+      }
+    }
+    // What refers to the chunks up to the last piece, other than this write, keeps them.
+    for owner in lent.owners.iter_mut().take(last.0 + 1) {
+      drop(owner.take());
+    }
+    let kept = read.slots.borrow()[..= last.0].iter().any(|s| s.owners > 0);
+    if ordered && !kept {
+      return Ok(Moved {
+        pieces,
+        owned,
+        last,
+      });
+    }
+    TAKES.with(|t| t.set(t.get() + 1));
+    lent.take(take);
+    let mut owned = owned.into_iter();
+    let mut parts = SmallVec::new();
+    for (piece, place) in pieces.iter().zip(places) {
+      let part = match place {
+        None => owned.next(),
+        Some(chunk) => lent.owner(chunk).map(|owner| {
+          let at = piece.ptr as usize - owner.as_ptr() as usize;
+          owner.slice(at .. at + piece.length)
+        }),
+      };
+      parts.extend(part);
+    }
+    Err(Body::from_parts(parts))
+  })
+}
+
+impl Moved {
+  /// Gives the write to Envoy: `give` is called with its pieces, a release function for those
+  /// Envoy does not move, if there are any, and its argument, and says whether Envoy took them.
+  pub fn give(
+    self,
+    give: impl FnOnce(
+      &[abi::envoy_dynamic_module_type_module_buffer],
+      Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+      *mut std::ffi::c_void,
+    ) -> bool,
+  ) {
+    unsafe extern "C" fn release(ctx: *mut std::ffi::c_void) {
+      // SAFETY: `ctx` is the box `give` leaked, released once.
+      drop(unsafe { Box::from_raw(ctx as *mut SmallVec<[Bytes; 8]>) });
+    }
+    let Moved {
+      pieces,
+      owned,
+      last,
+    } = self;
+    let owned = (!owned.is_empty()).then(|| Box::into_raw(Box::new(owned)));
+    let release_fn = owned.map(|_| release as unsafe extern "C" fn(*mut std::ffi::c_void));
+    let ctx = owned.map_or(std::ptr::null_mut(), |o| o.cast());
+    if !give(&pieces, release_fn, ctx) {
+      if let Some(owned) = owned {
+        // SAFETY: Envoy did not take the box, so it is still ours.
+        drop(unsafe { Box::from_raw(owned) });
+      }
+      return;
+    }
+    LENT.with(|l| {
+      let l = l.borrow();
+      let Some(read) = l.as_ref().and_then(|l| l.read.as_ref()) else {
+        return;
+      };
+      let mut slots = read.slots.borrow_mut();
+      for slot in &mut slots[.. last.0] {
+        slot.start = slot.end;
+      }
+      slots[last.0].start = last.1;
+    });
+  }
 }
 
 #[derive(Clone)]
@@ -506,26 +812,212 @@ pub(crate) mod tests {
   }
 
   #[test]
-  fn a_piece_envoy_does_not_hand_over_is_copied() {
+  fn a_piece_nothing_keeps_past_the_read_is_not_handed_over() {
     let data = b"data".to_vec();
     let chunks = [(data.as_ptr(), data.len())];
-    // Envoy hands over the read of another connection, or nothing.
-    for read in [
-      Some((ReadSource::Upstream(7), vec![(data.as_ptr() as usize, 4)])),
-      None,
-    ] {
-      let mut connection = FakeConnection {
-        read,
-        ..Default::default()
-      };
-      let body = crate::downstream::scoped(&mut connection, || {
-        lend(ReadSource::Upstream(8), &chunks, || Body::lent(&data[1 ..]))
+    let mut connection = FakeConnection {
+      read: Some((
+        ReadSource::Downstream,
+        vec![(data.as_ptr() as usize, data.len())],
+      )),
+      ..Default::default()
+    };
+    let len = crate::downstream::scoped(&mut connection, || {
+      lend(ReadSource::Downstream, &chunks, || {
+        let body = Body::lent(&data[1 ..]);
+        assert!(matches!(&body, Body::Shared(b) if b.as_ptr() == data[1 ..].as_ptr()));
+        body.len()
+      })
+    });
+    assert_eq!(len, 3);
+    assert_eq!(connection.reads_taken, 0);
+    // Outside the read, a piece is copied.
+    assert!(matches!(Body::lent(&data), Body::Owned(_)));
+  }
+
+  /// Reads `chunks` from `source` while `f` runs, with what Envoy hands over of them, and how many
+  /// times it did.
+  fn reading<R>(source: ReadSource, chunks: &[&[u8]], f: impl FnOnce() -> R) -> (R, u32) {
+    let spans: Vec<(*const u8, usize)> = chunks.iter().map(|c| (c.as_ptr(), c.len())).collect();
+    let mut connection = FakeConnection {
+      read: Some((
+        source,
+        spans.iter().map(|&(p, n)| (p as usize, n)).collect(),
+      )),
+      ..Default::default()
+    };
+    let r = crate::downstream::scoped(&mut connection, || {
+      let lending = Lending::start(source, &spans);
+      let r = f();
+      lending.finish(|source, slices| {
+        crate::downstream::with_connection(|c| c.take_read(source, slices));
       });
-      assert!(matches!(&body, Body::Owned(v) if v == b"ata"));
-    }
-    // Without a connection, there is no one to hand it over.
-    let body = lend(ReadSource::Downstream, &chunks, || Body::lent(&data));
-    assert!(matches!(body, Body::Owned(_)));
+      r
+    });
+    (r, connection.reads_taken)
+  }
+
+  fn handed_over(source: ReadSource, slices: &mut Vec<EnvoySlice>) {
+    crate::downstream::with_connection(|c| c.take_read(source, slices));
+  }
+
+  /// The pieces `moved` gives Envoy, each as its address and bytes, and whether it had a release.
+  fn give(moved: Moved, took: bool) -> (Vec<(usize, Vec<u8>)>, bool) {
+    let mut given = Vec::new();
+    let mut released = false;
+    moved.give(|pieces, release, ctx| {
+      for p in pieces {
+        // SAFETY: the pieces are valid while `give` runs.
+        let bytes = unsafe { std::slice::from_raw_parts(p.ptr as *const u8, p.length) };
+        given.push((p.ptr as usize, bytes.to_vec()));
+      }
+      if let Some(release) = release {
+        released = true;
+        if took {
+          // SAFETY: Envoy releases what it took, once.
+          unsafe { release(ctx) };
+        }
+      } else {
+        assert!(ctx.is_null());
+      }
+      took
+    });
+    (given, released)
+  }
+
+  #[test]
+  fn a_write_moves_the_pieces_of_the_read_nothing_else_keeps() {
+    let first = b"HEAD body".to_vec();
+    let second = b"more tail".to_vec();
+    let source = ReadSource::Upstream(3);
+    let takes_before = takes();
+    let ((given, released), taken) = reading(source, &[&first, &second], || {
+      let mut body = Body::lent(&first[5 ..]);
+      body.append(Body::from(&b"|"[..]));
+      body.append(Body::lent(&second[.. 4]));
+      let moved = moved(body, |_, _| panic!("nothing is handed over"))
+        .ok()
+        .unwrap();
+      let given = give(moved, true);
+      // What is left of the last chunk is still lent, from where the write left it; what came
+      // before is gone, so a piece of it is copied.
+      let rest = Body::lent(&second[5 ..]);
+      assert!(matches!(&rest, Body::Shared(b) if b.as_ptr() == second[5 ..].as_ptr()));
+      assert!(matches!(Body::lent(&second[.. 2]), Body::Owned(_)));
+      assert!(matches!(Body::lent(&first[5 ..]), Body::Owned(_)));
+      given
+    });
+    assert_eq!(
+      given,
+      [
+        (first[5 ..].as_ptr() as usize, b"body".to_vec()),
+        (given[1].0, b"|".to_vec()),
+        (second.as_ptr() as usize, b"more".to_vec()),
+      ]
+    );
+    assert!(released);
+    assert_eq!(taken, 0);
+    assert_eq!(takes(), takes_before);
+  }
+
+  #[test]
+  fn a_write_of_only_pieces_of_the_read_has_nothing_to_release() {
+    let read = b"abcdef".to_vec();
+    let ((given, released), taken) = reading(ReadSource::Downstream, &[&read], || {
+      let first = moved(Body::lent(&read[.. 2]), handed_over).ok().unwrap();
+      let given = give(first, true);
+      // A later write moves what comes after.
+      let second = moved(Body::lent(&read[3 ..]), handed_over).ok().unwrap();
+      assert_eq!(
+        give(second, true).0,
+        [(read[3 ..].as_ptr() as usize, b"def".to_vec())]
+      );
+      given
+    });
+    assert_eq!(given, [(read.as_ptr() as usize, b"ab".to_vec())]);
+    assert!(!released);
+    assert_eq!(taken, 0);
+  }
+
+  #[test]
+  fn a_write_of_pieces_something_else_keeps_has_envoy_hand_the_read_over() {
+    let read = b"HEAD body".to_vec();
+    let takes_before = takes();
+    released();
+    let ((kept, written), taken) = reading(ReadSource::Downstream, &[&read], || {
+      // A retry keeps the body that is written.
+      let mut kept = Body::lent(&read[5 ..]);
+      let written = moved(kept.share(), handed_over).err().unwrap();
+      assert!(matches!(&written, Body::Shared(b) if b.as_ptr() == read[5 ..].as_ptr()));
+      // Once handed over, nothing is moved.
+      assert!(moved(Body::lent(&read[5 ..]), handed_over).is_err());
+      (kept, written)
+    });
+    assert_eq!(taken, 1);
+    assert_eq!(takes(), takes_before + 1);
+    assert_eq!(written, b"body");
+    drop(kept);
+    assert!(released().is_empty());
+    drop(written);
+    assert_eq!(released(), [1]);
+  }
+
+  #[test]
+  fn a_write_of_pieces_out_of_order_has_envoy_hand_the_read_over() {
+    let read = b"abcdef".to_vec();
+    let (written, taken) = reading(ReadSource::Downstream, &[&read], || {
+      let mut body = Body::lent(&read[3 ..]);
+      body.append(Body::lent(&read[.. 2]));
+      let written = moved(body, handed_over).err().unwrap();
+      written
+        .parts()
+        .map(|p| p.as_ptr() as usize)
+        .collect::<Vec<_>>()
+    });
+    assert_eq!(
+      written,
+      [read[3 ..].as_ptr() as usize, read.as_ptr() as usize]
+    );
+    assert_eq!(taken, 1);
+  }
+
+  #[test]
+  fn a_write_with_nothing_of_the_read_goes_as_it_is() {
+    let read = b"abcdef".to_vec();
+    let own = Bytes::from_static(b"own");
+    let (_, taken) = reading(ReadSource::Downstream, &[&read], || {
+      // Before anything is lent, and after.
+      let body = moved(Body::from(own.clone()), handed_over).err().unwrap();
+      assert!(matches!(&body, Body::Shared(b) if b.as_ptr() == own.as_ptr()));
+      let lent = Body::lent(&read[1 ..]);
+      assert!(matches!(
+        moved(Body::from(b"vec".to_vec()), handed_over),
+        Err(Body::Owned(_))
+      ));
+      let body = moved(Body::from(own.clone()), handed_over).err().unwrap();
+      assert!(matches!(&body, Body::Shared(b) if b.as_ptr() == own.as_ptr()));
+      drop(lent);
+    });
+    assert_eq!(taken, 0);
+    // Without a read, nothing is moved.
+    assert!(moved(Body::from(own.clone()), handed_over).is_err());
+  }
+
+  #[test]
+  fn a_write_envoy_refuses_moves_nothing() {
+    let read = b"abcdef".to_vec();
+    let ((given, released), taken) = reading(ReadSource::Downstream, &[&read], || {
+      let mut body = Body::lent(&read[.. 3]);
+      body.append(Body::from(&b"own"[..]));
+      let given = give(moved(body, handed_over).ok().unwrap(), false);
+      // The read is as it was.
+      let again = Body::lent(&read[.. 3]);
+      assert!(matches!(&again, Body::Shared(b) if b.as_ptr() == read.as_ptr()));
+      given
+    });
+    assert_eq!(given.len(), 2);
+    assert!(released);
+    assert_eq!(taken, 0);
   }
 
   #[test]
