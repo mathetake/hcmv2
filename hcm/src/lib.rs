@@ -76,6 +76,7 @@ use format::UpstreamHost;
 use request_headers::DownstreamConnection;
 use scheduler::FILTER_EVENTS;
 use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use timers::{TimerService, Wake};
@@ -139,18 +140,19 @@ const RUNTIME_EVENT: u64 = 1;
 /// separate allocation and slice in its buffer.
 const OWNED_WRITE: usize = 16384;
 
-/// Writes `bytes` to the upstream connection `e`, which Envoy refers to until it has written
-/// them.
-fn write_owned<ENF: EnvoyNetworkFilter>(envoy: &mut ENF, e: u64, bytes: Vec<u8>) {
-  unsafe extern "C" fn release(ctx: *mut std::ffi::c_void) {
-    // SAFETY: `ctx` is the `Box<Vec<u8>>` that `write_owned` leaked, released once.
+/// Gives `bytes` to Envoy, which refers to them until it has written them: `give` is called with
+/// them, a release function and its argument, and says whether Envoy took them.
+fn give_owned(
+  bytes: Vec<u8>,
+  give: impl FnOnce(&[u8], unsafe extern "C" fn(*mut c_void), *mut c_void) -> bool,
+) {
+  unsafe extern "C" fn release(ctx: *mut c_void) {
+    // SAFETY: `ctx` is the `Box<Vec<u8>>` that `give_owned` leaked, released once.
     drop(unsafe { Box::from_raw(ctx as *mut Vec<u8>) });
   }
   let owned = Box::into_raw(Box::new(bytes));
   // SAFETY: the vector's heap buffer stays as it is until `release` drops it.
-  let taken =
-    unsafe { envoy.upstream_write_owned(e, (*owned).as_slice(), release, owned.cast(), false) };
-  if !taken {
+  if !give(unsafe { (*owned).as_slice() }, release, owned.cast()) {
     // SAFETY: Envoy did not take the box, so it is still ours.
     drop(unsafe { Box::from_raw(owned) });
   }
@@ -732,7 +734,9 @@ impl HcmFilter {
         Action::Upstream { id, bytes } => {
           if let Some(&e) = self.upstreams.get(&id) {
             if bytes.len() >= OWNED_WRITE {
-              write_owned(envoy, e, bytes);
+              give_owned(bytes, |b, release, ctx| unsafe {
+                envoy.upstream_write_owned(e, b, release, ctx, false)
+              });
             } else {
               envoy.upstream_write(e, &bytes, false);
             }
@@ -774,7 +778,13 @@ impl HcmFilter {
           vec![]
         },
         Action::Downstream(bytes) => {
-          envoy.inject_write_data(&bytes, false);
+          if bytes.len() >= OWNED_WRITE {
+            give_owned(bytes, |b, release, ctx| unsafe {
+              envoy.inject_write_data_owned(b, release, ctx, false)
+            });
+          } else {
+            envoy.inject_write_data(&bytes, false);
+          }
           vec![]
         },
         Action::Close { delayed } => {
