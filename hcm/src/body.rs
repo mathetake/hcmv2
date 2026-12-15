@@ -76,6 +76,8 @@ struct Lent {
   source: ReadSource,
   /// Where each chunk started when the read was lent, and how long it was.
   chunks: SmallVec<[(usize, usize); 8]>,
+  /// The chunks in the order of where they start, to find the one a piece is in.
+  by_address: SmallVec<[(usize, usize); 8]>,
   /// The chunks, once a piece of one is lent.
   read: Option<Rc<LentRead>>,
   /// An owner of each chunk a piece is lent from, which the pieces after it share.
@@ -85,6 +87,14 @@ struct Lent {
 }
 
 impl Lent {
+  /// The chunk the bytes from `at` to `end` are in, if they are in one.
+  fn find(&self, at: usize, end: usize) -> Option<usize> {
+    let after = self.by_address.partition_point(|&(start, _)| start <= at);
+    let &(_, index) = self.by_address.get(after.checked_sub(1)?)?;
+    let (start, len) = self.chunks[index];
+    (end <= start + len).then_some(index)
+  }
+
   fn read(&mut self) -> Rc<LentRead> {
     let chunks = &self.chunks;
     self
@@ -177,9 +187,19 @@ pub struct Lending(Option<Option<Lent>>);
 impl Lending {
   /// Lends `chunks`, which Envoy read from `source`.
   pub fn start(source: ReadSource, chunks: &[(*const u8, usize)]) -> Lending {
+    let chunks: SmallVec<[(usize, usize); 8]> =
+      chunks.iter().map(|&(p, n)| (p as usize, n)).collect();
+    let mut by_address: SmallVec<[(usize, usize); 8]> = chunks
+      .iter()
+      .enumerate()
+      .filter(|(_, &(_, n))| n > 0)
+      .map(|(i, &(p, _))| (p, i))
+      .collect();
+    by_address.sort_unstable();
     let lent = Lent {
       source,
-      chunks: chunks.iter().map(|&(p, n)| (p as usize, n)).collect(),
+      chunks,
+      by_address,
       read: None,
       owners: SmallVec::new(),
       taken: false,
@@ -257,10 +277,7 @@ pub fn borrow(bytes: &[u8]) -> Option<Bytes> {
   LENT.with(|l| {
     let mut l = l.borrow_mut();
     let lent = l.as_mut()?;
-    let index = lent
-      .chunks
-      .iter()
-      .position(|&(p, n)| at >= p && end <= p + n)?;
+    let index = lent.find(at, end)?;
     let owner = lent.owner(index)?;
     let base = owner.as_ptr() as usize;
     (at >= base).then(|| owner.slice(at - base .. end - base))
@@ -303,9 +320,9 @@ pub fn moved(
       for part in body.parts() {
         let at = part.as_ptr() as usize;
         let end = at + part.len();
-        let place = slots
-          .iter()
-          .position(|s| at >= s.start && end <= s.end && s.start < s.end);
+        let place = lent
+          .find(at, end)
+          .filter(|&c| at >= slots[c].start && slots[c].start < slots[c].end);
         if let Some(chunk) = place {
           if let Some((c, e)) = last {
             ordered &= chunk > c || (chunk == c && at >= e);
@@ -883,6 +900,32 @@ pub(crate) mod tests {
       took
     });
     (given, released)
+  }
+
+  #[test]
+  fn a_piece_is_found_in_chunks_in_any_order_of_where_they_are() {
+    let read = b"abcdefghijkl".to_vec();
+    // The chunks are given against the order of their addresses, and one is empty.
+    let (third, second, first) = (&read[8 ..], &read[4 .. 8], &read[.. 4]);
+    let ((pieces, across, outside), taken) = reading(
+      ReadSource::Downstream,
+      &[third, &read[4 .. 4], second, first],
+      || {
+        let pieces: Vec<Body> = [&read[9 .. 11], &read[4 .. 8], &read[.. 1]]
+          .into_iter()
+          .map(Body::lent)
+          .collect();
+        let across = Body::lent(&read[2 .. 6]);
+        let outside = Body::lent(b"zz");
+        (pieces, across, outside)
+      },
+    );
+    for (piece, at) in pieces.iter().zip([9, 4, 0]) {
+      assert!(matches!(piece, Body::Shared(b) if b.as_ptr() == read[at ..].as_ptr()));
+    }
+    assert!(matches!(&across, Body::Owned(v) if v == b"cdef"));
+    assert!(matches!(&outside, Body::Owned(v) if v == b"zz"));
+    assert_eq!(taken, 1);
   }
 
   #[test]
