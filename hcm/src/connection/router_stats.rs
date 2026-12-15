@@ -58,6 +58,7 @@ pub enum ClusterStat {
   Retry,
   RetrySuccess,
   RetryLimitExceeded,
+  RetryOverflow,
   RetryBackoffExponential,
   RetryBackoffRatelimited,
   MaxDurationReached,
@@ -78,6 +79,7 @@ pub enum RouteStat {
   Retry,
   RetrySuccess,
   RetryLimitExceeded,
+  RetryOverflow,
 }
 
 /// The counters of a host's stats that the router charges.
@@ -284,7 +286,35 @@ impl Connection {
           RouteStat::RetryLimitExceeded,
         );
       },
+      RetryStatus::Overflow => {
+        self.charge_retry_stat(ClusterStat::RetryOverflow, RouteStat::RetryOverflow);
+      },
       _ => {},
+    }
+  }
+
+  /// `RetryStateImpl::shouldRetry`'s circuit breaker: gives back what the previous retry held and,
+  /// for a retry, takes the cluster's retries resource, which the request holds until it ends or is
+  /// retried again.
+  pub(super) fn gate_retry(&mut self, status: RetryStatus) -> RetryStatus {
+    let Some(stream) = self.stream.as_mut() else {
+      return status;
+    };
+    stream.retry_lease = None;
+    if !matches!(status, RetryStatus::Yes { .. }) {
+      return status;
+    }
+    let Some((selected, cluster)) = stream.forwarded.as_ref() else {
+      return status;
+    };
+    let high_priority = stream.routes.high_priority(selected);
+    use crate::downstream::RetryBreaker;
+    match crate::downstream::acquire_cluster_retry(cluster, high_priority) {
+      RetryBreaker::Closed(lease) => {
+        stream.retry_lease = lease;
+        status
+      },
+      RetryBreaker::Open => RetryStatus::Overflow,
     }
   }
 

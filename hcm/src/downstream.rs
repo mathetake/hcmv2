@@ -10,6 +10,9 @@ use envoy_proxy_dynamic_modules_rust_sdk::abi::{
 use std::cell::Cell;
 use std::ptr::NonNull;
 
+/// What a cluster's retries resource is held by, which gives it back when dropped.
+pub type RetryLease = Box<dyn std::any::Any + Send>;
+
 pub type HttpProtocol =
   envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_http_protocol;
 
@@ -34,6 +37,9 @@ pub trait DownstreamConnection {
     name: &str,
     downstream: HttpProtocol,
   ) -> Option<Vec<HttpProtocol>>;
+  /// Takes one unit of the cluster's retries resource, which its circuit breaker limits, held until
+  /// the lease drops. `None` if the circuit breaker is open.
+  fn acquire_cluster_retry(&mut self, name: &str, high_priority: bool) -> Option<RetryLease>;
   /// The index of the worker thread the connection runs on.
   fn worker_index(&self) -> u32;
   /// Envoy asks the connection to drain and close now, as the HCM's `shouldDrainClose`.
@@ -99,6 +105,24 @@ pub fn cluster_exists(name: &str) -> bool {
   with_connection(|c| c.cluster_exists(name)).unwrap_or(true)
 }
 
+/// The outcome of taking a unit of a cluster's retries resource.
+pub enum RetryBreaker {
+  /// Taken, if there is anything to give back.
+  Closed(Option<RetryLease>),
+  /// The circuit breaker is open.
+  Open,
+}
+
+/// Takes a unit of the cluster's retries resource. Without a connection, nothing limits the
+/// retries.
+pub fn acquire_cluster_retry(name: &str, high_priority: bool) -> RetryBreaker {
+  match with_connection(|c| c.acquire_cluster_retry(name, high_priority)) {
+    None => RetryBreaker::Closed(None),
+    Some(None) => RetryBreaker::Open,
+    Some(Some(lease)) => RetryBreaker::Closed(Some(lease)),
+  }
+}
+
 pub fn cluster_host_count(name: &str, priority: u32) -> Option<(usize, usize, usize)> {
   with_connection(|c| c.cluster_host_count(name, priority)).flatten()
 }
@@ -140,6 +164,10 @@ pub(crate) mod tests {
     pub ints: HashMap<Id, u64>,
     pub bools: HashMap<Id, bool>,
     pub missing_clusters: Vec<String>,
+    /// The clusters whose retries circuit breaker is open.
+    pub open_retry_breakers: Vec<String>,
+    /// The retries held now, which the leases give back.
+    pub retries_held: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// Each cluster's host counts by priority.
     pub host_counts: HashMap<String, Vec<(usize, usize, usize)>>,
     /// The clusters whose HTTP protocol options ask for HTTP/2.
@@ -196,6 +224,21 @@ pub(crate) mod tests {
 
     fn cluster_exists(&self, name: &str) -> bool {
       !self.missing_clusters.iter().any(|c| c == name)
+    }
+
+    fn acquire_cluster_retry(&mut self, name: &str, _high_priority: bool) -> Option<RetryLease> {
+      use std::sync::atomic::Ordering;
+      if self.open_retry_breakers.iter().any(|c| c == name) {
+        return None;
+      }
+      struct Held(std::sync::Arc<std::sync::atomic::AtomicU32>);
+      impl Drop for Held {
+        fn drop(&mut self) {
+          self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+      }
+      self.retries_held.fetch_add(1, Ordering::SeqCst);
+      Some(Box::new(Held(self.retries_held.clone())))
     }
 
     fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)> {

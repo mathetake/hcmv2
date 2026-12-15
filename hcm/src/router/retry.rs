@@ -250,6 +250,8 @@ pub enum RetryStatus {
   LimitExceeded,
   /// The request would be retried, but the `upstream.use_retry` runtime value says not to.
   NoRuntime,
+  /// The request would be retried, but the cluster's retries circuit breaker is open.
+  Overflow,
 }
 
 /// The retries of one request, `RetryStateImpl`.

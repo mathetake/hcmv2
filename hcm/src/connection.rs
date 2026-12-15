@@ -466,6 +466,8 @@ struct ActiveStream {
   timeouts: Timeouts,
   /// The request's retries, until the router gives up on retrying, `retry_state_`.
   retry: Option<RetryState>,
+  /// The cluster's retries resource, held while a retry is in progress.
+  retry_lease: Option<crate::downstream::RetryLease>,
   /// The request body kept for retries, while the router may retry, and whether the request had
   /// a body frame at all, as the router's decoding buffer does.
   kept_body: Option<Vec<u8>>,
@@ -2566,6 +2568,7 @@ impl Connection {
       set_cookies: Vec::new(),
       timeouts: Timeouts::default(),
       retry: None,
+      retry_lease: None,
       kept_body: None,
       kept_frames: false,
       buffer_limit: 0,
@@ -4066,6 +4069,7 @@ impl Connection {
       return;
     };
     let status = retry.should_retry(true, random);
+    let status = self.gate_retry(status);
     self.charge_no_retry(&status);
     let Some(stream) = self.stream.as_mut() else {
       return;
@@ -4085,6 +4089,10 @@ impl Connection {
       RetryStatus::LimitExceeded => {
         let info = &mut stream.chain.state_mut().info;
         info.set_flag(ResponseFlag::UpstreamRetryLimitExceeded);
+      },
+      RetryStatus::Overflow => {
+        let info = &mut stream.chain.state_mut().info;
+        info.set_flag(ResponseFlag::UpstreamOverflow);
       },
       RetryStatus::No | RetryStatus::NoRuntime => {},
     }
@@ -4404,6 +4412,7 @@ impl Connection {
     }
     let now_secs = || env.now_millis() / 1000;
     let status = retry.should_retry_headers(headers, now_secs, random);
+    let status = self.gate_retry(status);
     self.charge_no_retry(&status);
     let Some(stream) = self.stream.as_mut() else {
       return HeadersRetry::No;
@@ -4413,6 +4422,11 @@ impl Connection {
       RetryStatus::LimitExceeded => {
         let info = &mut stream.chain.state_mut().info;
         info.set_flag(ResponseFlag::UpstreamRetryLimitExceeded);
+        return HeadersRetry::CouldNot;
+      },
+      RetryStatus::Overflow => {
+        let info = &mut stream.chain.state_mut().info;
+        info.set_flag(ResponseFlag::UpstreamOverflow);
         return HeadersRetry::CouldNot;
       },
       RetryStatus::No | RetryStatus::NoRuntime => return HeadersRetry::No,
@@ -4651,6 +4665,7 @@ impl Connection {
     };
     let would_retry = retry.would_retry_reset(reason, started);
     let status = retry.should_retry(would_retry, random);
+    let status = self.gate_retry(status);
     self.charge_no_retry(&status);
     let Some(stream) = self.stream.as_mut() else {
       return false;
@@ -4660,6 +4675,11 @@ impl Connection {
       RetryStatus::LimitExceeded => {
         let info = &mut stream.chain.state_mut().info;
         info.set_flag(ResponseFlag::UpstreamRetryLimitExceeded);
+        return false;
+      },
+      RetryStatus::Overflow => {
+        let info = &mut stream.chain.state_mut().info;
+        info.set_flag(ResponseFlag::UpstreamOverflow);
         return false;
       },
       RetryStatus::No | RetryStatus::NoRuntime => return false,
@@ -14427,6 +14447,44 @@ mod tests {
           "backend:503@2",
           "host2:Error",
           "backend:time@2"
+        ]
+      );
+    }
+
+    #[test]
+    fn a_retry_waits_for_the_clusters_retries_circuit_breaker() {
+      use std::sync::atomic::Ordering;
+      let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let held = d.retries_held.clone();
+      crate::downstream::scoped(&mut d, || {
+        send(&mut c, GET, 1);
+        c.on_upstream_data(1, UNAVAILABLE, false);
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        c.on_timer(2);
+        c.on_upstream_ready(2);
+        // The request holds its retry until it is retried again or ends.
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        c.on_upstream_data(2, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false);
+        assert_eq!(held.load(Ordering::SeqCst), 0);
+      });
+
+      let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      d.open_retry_breakers.push("backend".to_string());
+      let held = d.retries_held.clone();
+      let charged_all = crate::downstream::scoped(&mut d, || {
+        send(&mut c, GET, 1);
+        charged(&c.on_upstream_data(1, UNAVAILABLE, false))
+      });
+      assert_eq!(held.load(Ordering::SeqCst), 0);
+      assert_eq!(
+        charged_all,
+        [
+          "backend:RetryOverflow",
+          "backend:503@1",
+          "host1:Error",
+          "backend:time@1"
         ]
       );
     }

@@ -873,6 +873,7 @@ fn cluster_stat(stat: ClusterStat) -> abi::envoy_dynamic_module_type_network_fil
     ClusterStat::Retry => UpstreamRqRetry,
     ClusterStat::RetrySuccess => UpstreamRqRetrySuccess,
     ClusterStat::RetryLimitExceeded => UpstreamRqRetryLimitExceeded,
+    ClusterStat::RetryOverflow => UpstreamRqRetryOverflow,
     ClusterStat::RetryBackoffExponential => UpstreamRqRetryBackoffExponential,
     ClusterStat::RetryBackoffRatelimited => UpstreamRqRetryBackoffRatelimited,
     ClusterStat::MaxDurationReached => UpstreamRqMaxDurationReached,
@@ -894,6 +895,7 @@ fn route_stat(stat: RouteStat) -> abi::envoy_dynamic_module_type_network_filter_
     RouteStat::Retry => UpstreamRqRetry,
     RouteStat::RetrySuccess => UpstreamRqRetrySuccess,
     RouteStat::RetryLimitExceeded => UpstreamRqRetryLimitExceeded,
+    RouteStat::RetryOverflow => UpstreamRqRetryOverflow,
   }
 }
 
@@ -1231,6 +1233,15 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
 
   fn cluster_exists(&self, name: &str) -> bool {
     self.0.get_cluster_host_count(name, 0).is_some()
+  }
+
+  fn acquire_cluster_retry(
+    &mut self,
+    name: &str,
+    high_priority: bool,
+  ) -> Option<downstream::RetryLease> {
+    let retry = self.0.cluster_retry_acquire(name, high_priority)?;
+    Some(Box::new(retry))
   }
 
   fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)> {
