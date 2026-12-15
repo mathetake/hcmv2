@@ -6,7 +6,10 @@
 //! cargo test --release -p hcm_v2_compat --test bench -- --ignored --nocapture`
 //! `BENCH_SECS` sets the seconds of each measurement (default 3), `BENCH_ROUNDS` the rounds (2),
 //! of which a side keeps its best and in which the sides take turns going first, `BENCH_ONLY` keeps
-//! the cases whose names contain it, and `BENCH_EACH` prints every measurement.
+//! the cases whose names contain it, and `BENCH_EACH` prints every measurement. On Linux, the bench
+//! and Envoy run on the CPUs that share an L3 cache with the one the bench starts on, or on those
+//! of `BENCH_CPUS` (such as `8-15`, or `all`): whether the scheduler puts Envoy and its peers on
+//! one cache or on two otherwise decides how fast the bytes between them are copied, run by run.
 
 use bytes::Bytes;
 use hcm_v2_compat::{module_dir, Backend, Envoy};
@@ -448,6 +451,62 @@ fn run(envoy: &Envoy, port: u16, case: &Case, secs: u64) -> Result {
   }
 }
 
+/// The CPUs of a list such as `0-7,16`.
+fn cpu_list(list: &str) -> Vec<usize> {
+  list
+    .trim()
+    .split(',')
+    .filter(|r| !r.is_empty())
+    .flat_map(|r| {
+      let (a, b) = r.split_once('-').unwrap_or((r, r));
+      let (a, b): (usize, usize) = (a.trim().parse().unwrap(), b.trim().parse().unwrap());
+      a ..= b
+    })
+    .collect()
+}
+
+/// Keeps this thread, and the threads and processes it starts, on one L3 cache's CPUs.
+#[cfg(target_os = "linux")]
+fn pin() {
+  extern "C" {
+    fn sched_getcpu() -> i32;
+    fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+  }
+  let list = match std::env::var("BENCH_CPUS") {
+    Ok(list) if list == "all" => return,
+    Ok(list) => list,
+    // SAFETY: no arguments; it returns the CPU the thread runs on, or -1.
+    Err(_) => match unsafe { sched_getcpu() } {
+      cpu if cpu >= 0 => match std::fs::read_to_string(format!(
+        "/sys/devices/system/cpu/cpu{cpu}/cache/index3/shared_cpu_list"
+      )) {
+        Ok(list) => list,
+        Err(_) => return,
+      },
+      _ => return,
+    },
+  };
+  let cpus = cpu_list(&list);
+  let mut mask = [0u64; 16];
+  for &cpu in &cpus {
+    mask[cpu / 64] |= 1 << (cpu % 64);
+  }
+  // SAFETY: the mask is as long as the size given, and 0 is this thread.
+  let pinned = unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) } == 0;
+  assert!(pinned, "BENCH_CPUS={list:?} cannot be used");
+  eprintln!("on CPUs {}", list.trim());
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin() {}
+
+#[test]
+fn cpu_lists_parse() {
+  assert_eq!(cpu_list("8-15\n"), (8 ..= 15).collect::<Vec<_>>());
+  assert_eq!(cpu_list("0-1,4,6-7"), [0, 1, 4, 6, 7]);
+  assert_eq!(cpu_list(""), Vec::<usize>::new());
+}
+
 #[test]
 #[ignore]
 fn v1_against_v2() {
@@ -455,6 +514,7 @@ fn v1_against_v2() {
     eprintln!("skipped: set ENVOY_BIN to an optimized Envoy binary");
     return;
   };
+  pin();
   let secs = std::env::var("BENCH_SECS")
     .ok()
     .and_then(|v| v.parse().ok())
