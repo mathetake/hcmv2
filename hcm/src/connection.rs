@@ -712,6 +712,9 @@ pub struct Connection {
   awaiting_codec: bool,
   /// The downstream connection's write buffer is over its high watermark.
   downstream_above: bool,
+  /// The stream's response body waiting for the HTTP/2 client's windows is over its high
+  /// watermark.
+  send_above: bool,
   /// The flow control of the tries' upstream connections.
   flows: smallvec::SmallVec<[flow::Flow; 1]>,
   /// The read disables of the request watermarks the filters and their buffers raised.
@@ -860,6 +863,7 @@ impl Connection {
       codec_end: None,
       awaiting_codec: false,
       downstream_above: false,
+      send_above: false,
       filter_read_disables: 0,
       encoder_filter_aboves: 0,
       flows: smallvec::SmallVec::new(),
@@ -984,10 +988,16 @@ impl Connection {
     self.take_actions()
   }
 
-  /// What the stream this multiplexed connection serves sends downstream.
-  pub fn take_stream_output(&mut self) -> crate::codec::stream::StreamOutputs {
+  /// What the stream this multiplexed connection serves sends downstream, and the tries whose
+  /// responses ended meanwhile, each with the number of outputs from before its end.
+  pub fn take_stream_output(
+    &mut self,
+  ) -> (
+    crate::codec::stream::StreamOutputs,
+    crate::codec::stream::EndedTries,
+  ) {
     match &mut self.codec {
-      DownstreamCodec::Stream(s) => s.take_output(),
+      DownstreamCodec::Stream(s) => (s.take_output(), s.take_ended()),
       DownstreamCodec::Http1(_) => Default::default(),
     }
   }
@@ -17880,6 +17890,234 @@ mod tests {
       let a = deliver(c.on_downstream_watermark(false), &mut client);
       let enables: Vec<String> = ids.iter().map(|id| format!("UPENABLE{id}")).collect();
       assert_eq!(upstream_reads(&a), enables);
+    }
+
+    /// The upstream read disables the actions carry out, and the flow control stats they charge.
+    fn send_flow(actions: &[Action]) -> Vec<String> {
+      actions
+        .iter()
+        .filter_map(|a| match a {
+          Action::UpstreamReadDisable { id, disable: true } => Some(format!("UPDISABLE{id}")),
+          Action::UpstreamReadDisable { id, disable: false } => Some(format!("UPENABLE{id}")),
+          Action::RouterStat(RouterStat::Cluster { cluster, stat })
+            if matches!(
+              stat,
+              ClusterStat::FlowControlPausedReading | ClusterStat::FlowControlResumedReading
+            ) =>
+          {
+            Some(format!("{cluster}:{stat:?}"))
+          },
+          _ => None,
+        })
+        .collect()
+    }
+
+    /// A manager whose streams' initial window, the high watermark of a response waiting for the
+    /// client's windows, is `window`, with a connection buffer limit far under it.
+    fn send_window_manager(window: u32) -> ConnectionManager {
+      let settings = Settings {
+        http2: crate::codec::http2::Http2Settings {
+          initial_stream_window_size: window,
+          ..Default::default()
+        },
+        ..http2_settings()
+      };
+      let (mut c, _) = manager_with(vec![Behavior::Pass], route_to("backend"), settings);
+      c.set_buffer_limit(1);
+      c
+    }
+
+    /// A response the client's window holds back pauses its upstream once more than the initial
+    /// stream window waits, and lets it go on once half of that is left, as the pending data of a
+    /// stream of Envoy's codec does.
+    #[test]
+    fn a_response_backed_up_on_its_window_pauses_its_upstream_until_half_of_it_goes() {
+      let mut c = send_window_manager(16);
+      c.start();
+      let mut client = TestClient::windowed(4);
+      let (mut f, _) = client.request(get("/"), true);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      let head = b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\n0123456789abcdef";
+      let a = deliver(c.on_upstream_data(S1, head, false), &mut client);
+      assert!(send_flow(&a).is_empty(), "12 bytes wait: {:?}", text(&a));
+      let a = deliver(c.on_upstream_data(S1, b"0123", false), &mut client);
+      assert!(send_flow(&a).is_empty(), "16 bytes wait: {:?}", text(&a));
+      let a = deliver(c.on_upstream_data(S1, b"4567", false), &mut client);
+      assert_eq!(
+        send_flow(&a),
+        [
+          "backend:FlowControlPausedReading".to_string(),
+          format!("UPDISABLE{S1}")
+        ],
+        "20 bytes wait"
+      );
+      let Poll::Ready(Ok(r)) = poll(&mut f) else {
+        panic!("no response");
+      };
+      let mut body = r.into_body();
+      let mut cx = Context::from_waker(Waker::noop());
+      let mut reads = Vec::new();
+      for _ in 0 .. 3 {
+        let Poll::Ready(Some(Ok(d))) = body.poll_data(&mut cx) else {
+          panic!("no more body");
+        };
+        body.flow_control().release_capacity(d.len()).unwrap();
+        reads.push(send_flow(&exchange(&mut c, &mut client)));
+      }
+      assert_eq!(
+        reads,
+        [
+          vec![],
+          vec![],
+          vec![
+            "backend:FlowControlResumedReading".to_string(),
+            format!("UPENABLE{S1}")
+          ]
+        ],
+        "16 and then 12 bytes wait, and then 8"
+      );
+    }
+
+    /// A body that goes over the high watermark in the read that ends the response pauses the
+    /// upstream still, as Envoy's codec takes the body before the router hears of the end.
+    #[test]
+    fn a_response_backed_up_in_the_read_that_ends_it_pauses_its_upstream() {
+      let mut c = send_window_manager(16);
+      c.start();
+      let mut client = TestClient::windowed(4);
+      let (_f, _) = client.request(get("/"), true);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      let response = b"HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\n0123456789abcdefghij";
+      let a = deliver(c.on_upstream_data(S1, response, false), &mut client);
+      assert_eq!(
+        send_flow(&a),
+        ["backend:FlowControlPausedReading"],
+        "{:?}",
+        text(&a)
+      );
+    }
+
+    /// The body of an HTTP/2 upstream's last frame reaches the codec after the router let go of the
+    /// try, as it hears of the end first, so that going over the high watermark pauses nothing;
+    /// the body of a frame before the end does.
+    #[test]
+    fn a_response_backed_up_by_the_body_of_its_last_http2_frame_pauses_nothing() {
+      use crate::codec::http2::{Http2Server, Http2Settings};
+      for (frames, paused) in [
+        (vec![(&b"0123456789abcdefghij"[..], true)], false),
+        (
+          vec![(&b"0123456789abcdefghij"[..], false), (&b""[..], true)],
+          true,
+        ),
+      ] {
+        let mut c = send_window_manager(16);
+        let mut d = crate::downstream::tests::FakeConnection {
+          http2_clusters: vec!["backend".to_string()],
+          ..Default::default()
+        };
+        let mut client = TestClient::windowed(4);
+        let mut server = Http2Server::new(&Http2Settings::default());
+        let mut a = Vec::new();
+        crate::downstream::scoped(&mut d, || {
+          c.start();
+          exchange(&mut c, &mut client);
+          let _f = client.request(get("/1"), true).0;
+          exchange(&mut c, &mut client);
+          for a in c.on_upstream_ready(S1) {
+            if let Action::Upstream { bytes, .. } = a {
+              server.dispatch(&bytes, false);
+            }
+          }
+          while server.poll().is_some() {}
+          let mut status = HeaderMap::new();
+          status.add(b":status", b"200");
+          server.encode_headers(1, &status, false);
+          // One read of frames apart, as the server joins an empty end with the frame before it.
+          let mut read = server.take_output();
+          for (data, end) in &frames {
+            server.encode_data(1, data, *end);
+            read.extend(server.take_output());
+          }
+          a = deliver(c.on_upstream_data(S1, &read, false), &mut client);
+        });
+        let expected: &[&str] = if paused {
+          &["backend:FlowControlPausedReading"]
+        } else {
+          &[]
+        };
+        assert_eq!(send_flow(&a), expected, "{frames:?}: {:?}", text(&a));
+      }
+    }
+
+    /// A body a filter lets go only once the response ended reaches the codec after the router let
+    /// go of the try, so that it pauses no upstream.
+    #[test]
+    fn a_response_backed_up_by_what_comes_after_its_end_pauses_no_upstream() {
+      let settings = Settings {
+        http2: crate::codec::http2::Http2Settings {
+          initial_stream_window_size: 16,
+          ..Default::default()
+        },
+        ..http2_settings()
+      };
+      let (mut c, _) = manager_with(vec![Behavior::Buffer], route_to("backend"), settings);
+      c.start();
+      let mut client = TestClient::windowed(4);
+      let (_f, _) = client.request(get("/"), true);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      let response = b"HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\n0123456789abcdefghij";
+      let a = deliver(c.on_upstream_data(S1, response, false), &mut client);
+      assert!(send_flow(&a).is_empty(), "{:?}", text(&a));
+    }
+
+    /// Neither the connection's buffer limit nor an initial stream window of 0 is a high watermark
+    /// for a response waiting for the client's windows.
+    #[test]
+    fn a_response_under_the_initial_stream_window_never_pauses_its_upstream_for_its_window() {
+      for window in [0, 4096] {
+        let mut c = send_window_manager(window);
+        c.start();
+        let mut client = TestClient::windowed(4);
+        let (_f, _) = client.request(get("/"), true);
+        exchange(&mut c, &mut client);
+        c.on_upstream_ready(S1);
+        let head = b"HTTP/1.1 200 OK\r\ncontent-length: 8192\r\n\r\n";
+        let mut a = deliver(c.on_upstream_data(S1, head, false), &mut client);
+        a.extend(deliver(
+          c.on_upstream_data(S1, &[b'x'; 4096], false),
+          &mut client,
+        ));
+        assert!(send_flow(&a).is_empty(), "window {window}: {:?}", text(&a));
+      }
+    }
+
+    /// A body over the high watermark that the windows let go at once pauses the upstream and lets
+    /// it go on, as Envoy's codec moves it into the stream's pending data before writing it.
+    #[test]
+    fn a_response_over_the_initial_stream_window_that_goes_at_once_pauses_its_upstream_for_no_time()
+    {
+      let mut c = send_window_manager(16);
+      c.start();
+      let mut client = TestClient::new();
+      let (_f, _) = client.request(get("/"), true);
+      exchange(&mut c, &mut client);
+      c.on_upstream_ready(S1);
+      let head = b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\n0123456789abcdef";
+      let a = deliver(c.on_upstream_data(S1, head, false), &mut client);
+      assert!(send_flow(&a).is_empty(), "{:?}", text(&a));
+      let a = deliver(c.on_upstream_data(S1, &[b'x'; 17], false), &mut client);
+      assert_eq!(
+        send_flow(&a),
+        [
+          "backend:FlowControlPausedReading".to_string(),
+          format!("UPDISABLE{S1}"),
+          "backend:FlowControlResumedReading".to_string(),
+          format!("UPENABLE{S1}")
+        ]
+      );
     }
 
     #[test]

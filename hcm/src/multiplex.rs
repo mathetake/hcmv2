@@ -1021,7 +1021,9 @@ impl Http2Connection {
     self
       .codec
       .set_flush_timeout(id, s.connection.flush_timeout_ms());
-    for output in s.connection.take_stream_output() {
+    let (outputs, ended) = s.connection.take_stream_output();
+    let mut watermarked = Vec::new();
+    for (i, output) in outputs.into_iter().enumerate() {
       match output {
         StreamOutput::Informational(h) => self.codec.encode_informational(id, &h),
         StreamOutput::Headers {
@@ -1033,6 +1035,16 @@ impl Http2Connection {
         },
         StreamOutput::Trailers(t) => self.codec.encode_trailers(id, &t),
       }
+      // Envoy's codec raises the watermark as it takes the output, which the tries that ended only
+      // after it was queued still hear of.
+      for (_, above) in self.codec.take_watermarks() {
+        if let Some(s) = self.streams.get_mut(&index) {
+          watermarked.extend(s.connection.on_send_watermark(above, &ended, i));
+        }
+      }
+    }
+    if !watermarked.is_empty() {
+      self.keep(Some(id), watermarked);
     }
     let Some(s) = self.streams.get_mut(&index) else {
       return;
@@ -1298,9 +1310,20 @@ impl Http2Connection {
       }
       self.actions.push(Action::Downstream(piece));
     }
+    let watermarks = self.codec.take_watermarks();
     let ends = self.codec.take_stream_ends();
-    if ends.is_empty() {
+    if watermarks.is_empty() && ends.is_empty() {
       return;
+    }
+    for (stream, above) in watermarks {
+      if let Some(i) = self.index_of_stream(stream) {
+        if let Some(s) = self.streams.get_mut(&i) {
+          let actions = s
+            .connection
+            .on_send_watermark(above, &Default::default(), 0);
+          self.settle(i, actions);
+        }
+      }
     }
     for (stream, end) in ends {
       if let Some(i) = self.index_of_stream(stream) {

@@ -118,6 +118,10 @@ struct Stream {
   send_window: i64,
   /// The response's body waiting for the windows.
   queue: Queue<[Option<Body>; 2]>,
+  /// The bytes of `queue`.
+  queued: usize,
+  /// `queued` went over the high watermark and not yet back to the low one.
+  above: bool,
   /// The response ended in the codec: once the queue goes, this goes.
   end: Option<End>,
   /// `setFlushTimeout`.
@@ -273,6 +277,12 @@ pub struct Http2Server {
   flush_timers: (Vec<(StreamId, u64)>, Vec<StreamId>),
   /// What became of the ends of streams, since it was last taken.
   stream_ends: SmallVec<[(StreamId, StreamEnd); 4]>,
+  /// The high watermark of a stream's body waiting for the windows, which Envoy's codec sets
+  /// `pending_send_data_`'s to the initial stream window, or 0 for none.
+  stream_limit: usize,
+  /// The streams whose waiting body went over the high watermark, or back to the low one, since
+  /// this was last taken.
+  watermarks: SmallVec<[(StreamId, bool); 2]>,
 }
 
 impl Http2Server {
@@ -313,6 +323,8 @@ impl Http2Server {
       received_ping_ack: false,
       flush_timers: Default::default(),
       stream_ends: SmallVec::new(),
+      stream_limit: settings.initial_stream_window_size as usize,
+      watermarks: SmallVec::new(),
     };
     server.recv_window = server.initial_connection_window;
     let mut params: SmallVec<[(u16, u32); 6]> = SmallVec::new();
@@ -933,6 +945,8 @@ impl Http2Server {
         deferred: Vec::new(),
         send_window: self.peer_initial_window,
         queue: Queue::new(),
+        queued: 0,
+        above: false,
         end: None,
         flush_timeout_ms: 0,
         held: false,
@@ -1284,17 +1298,32 @@ impl Http2Server {
 
   /// `encode_data`, which keeps `data` as it is instead of copying it.
   pub fn encode_data_owned(&mut self, stream: StreamId, data: impl Into<Body>, end_stream: bool) {
+    let limit = self.stream_limit;
     let Some(s) = self.stream_mut(stream) else {
       return;
     };
     let data = data.into();
     if !data.is_empty() {
+      s.queued += data.len();
       s.queue.push_back(data);
     }
+    // As Envoy's codec moves the data into the stream's pending data before it writes what the
+    // windows let it, the watermark is checked before the body goes.
+    let above = limit > 0 && !s.above && s.queued > limit;
+    s.above |= above;
     if end_stream {
       s.end = Some(End::Data);
     }
+    if above {
+      self.watermarks.push((stream, true));
+    }
     self.send_stream(stream as u32);
+  }
+
+  /// The streams whose body waiting for the windows went over the high watermark, or back to the
+  /// low one, in order, since this was last called.
+  pub fn take_watermarks(&mut self) -> SmallVec<[(StreamId, bool); 2]> {
+    std::mem::take(&mut self.watermarks)
   }
 
   /// Empty trailers end the body instead, as Envoy's codec does.
@@ -1340,6 +1369,11 @@ impl Http2Server {
       };
       s.send_window -= n as i64;
       self.send_window -= n as i64;
+      s.queued -= n;
+      if s.above && s.queued <= self.stream_limit / 2 {
+        s.above = false;
+        self.watermarks.push((StreamId::from(id), false));
+      }
       let last = s.queue.is_empty() && matches!(s.end, Some(End::Data));
       self.wire.data(
         n,

@@ -8,6 +8,7 @@ use crate::body::Body;
 use crate::headers::HeaderMap;
 use crate::queue::Queue;
 use smallvec::SmallVec;
+use std::sync::Arc;
 
 /// What a stream of a multiplexed connection sends downstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,12 +29,19 @@ pub enum StreamOutput {
 /// the end of its body.
 pub type StreamOutputs = SmallVec<[StreamOutput; 3]>;
 
+/// The tries whose responses ended, each with the number of outputs queued before its end and its
+/// cluster.
+pub type EndedTries = SmallVec<[(u64, usize, Arc<str>); 1]>;
+
 /// One stream of a multiplexed connection.
 #[derive(Debug, Default)]
 pub struct StreamCodec {
   events: Queue<[Option<ServerEvent>; 2]>,
   output: StreamOutputs,
   request_complete: bool,
+  /// The tries whose responses ended, each with the number of outputs queued before: Envoy's codec
+  /// took those while the router still had the try.
+  ended: EndedTries,
 }
 
 impl StreamCodec {
@@ -45,9 +53,25 @@ impl StreamCodec {
     std::mem::take(&mut self.output)
   }
 
+  /// The response of the try `id` to `cluster` ended: what is queued from here on reaches Envoy's
+  /// codec after the router let go of the try.
+  pub fn mark_ended(&mut self, id: u64, cluster: Arc<str>) {
+    self.ended.push((id, self.output.len(), cluster));
+  }
+
+  /// The tries whose responses ended since this was last taken.
+  pub fn take_ended(&mut self) -> EndedTries {
+    std::mem::take(&mut self.ended)
+  }
+
   /// Queues `output`. A piece of the body joins the piece before it that waits, as its frames go
-  /// one after the other for them: neither is copied.
+  /// one after the other for them: neither is copied. A piece that comes after a try's end joins
+  /// no piece from before it, unless it is empty.
   fn push_output(&mut self, output: StreamOutput) {
+    let after_end = self
+      .ended
+      .last()
+      .is_some_and(|(_, at, _)| *at == self.output.len());
     let output = match (output, self.output.last_mut()) {
       (
         StreamOutput::Data { data, end_stream },
@@ -55,7 +79,7 @@ impl StreamCodec {
           data: before,
           end_stream: ended @ false,
         }),
-      ) => {
+      ) if !after_end || data.is_empty() => {
         before.append(data);
         *ended = end_stream;
         return;
@@ -348,6 +372,35 @@ mod tests {
       panic!("{out:?}");
     };
     assert_eq!(data.parts().collect::<Vec<_>>(), [b"a", b"b", b"c"]);
+  }
+
+  /// What comes after a try's end reaches the codec after the router let go of the try, so that
+  /// it joins nothing from before, but for the end alone.
+  #[test]
+  fn a_piece_after_a_tries_end_joins_no_piece_from_before_it_but_an_empty_one() {
+    let data = |d: &[u8], end_stream| StreamOutput::Data {
+      data: d.to_vec().into(),
+      end_stream,
+    };
+    for (after, joined) in [
+      (
+        vec![data(b"b", false), data(b"", true)],
+        vec![data(b"a", false), data(b"b", true)],
+      ),
+      (vec![data(b"", true)], vec![data(b"a", true)]),
+    ] {
+      let mut s = StreamCodec::default();
+      s.push_output(data(b"a", false));
+      s.mark_ended(7, "backend".into());
+      for output in after {
+        s.push_output(output);
+      }
+      assert_eq!(s.take_output().into_vec(), joined);
+      let ended = s.take_ended();
+      assert_eq!(ended.len(), 1);
+      assert_eq!((ended[0].0, ended[0].1, &*ended[0].2), (7, 1, "backend"));
+      assert!(s.take_ended().is_empty());
+    }
   }
 
   #[test]

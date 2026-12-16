@@ -4948,6 +4948,19 @@ fn flush_timeout_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       hcm("stream_flush_timeout: 0s\nstream_idle_timeout: 0.2s"),
       vec![("h2_flush_timeout_off", waiting("/echo", false, 600))],
     ),
+    (
+      // More of the response waits for the client's window than the initial stream window.
+      hcm("http2_protocol_options: {initial_stream_window_size: 65535}"),
+      vec![(
+        "h2_response_backed_up_on_its_window_pauses_the_upstream",
+        vec![Step::h2(vec![H2Request {
+          authority: "flush.example.com".to_string(),
+          ..H2Request::get("/big")
+        }])
+        .h2_window(10)
+        .h2_timeout(Duration::from_millis(500))],
+      )],
+    ),
   ]
 }
 

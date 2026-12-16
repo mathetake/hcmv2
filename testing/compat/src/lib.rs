@@ -455,6 +455,11 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         return;
       },
       "/no-content" => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+      "/big" => {
+        let mut r = b"HTTP/1.1 200 OK\r\ncontent-length: 131072\r\n\r\n".to_vec();
+        r.resize(r.len() + 131072, b'x');
+        r
+      },
       "/jwks" => {
         let jwks = br#"{"keys":[{"kty":"oct","alg":"HS256","k":"Y29tcGF0LXNlY3JldA"}]}"#;
         let mut r =

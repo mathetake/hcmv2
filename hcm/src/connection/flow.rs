@@ -4,6 +4,7 @@
 //! downstream stop while an upstream connection's write buffer is.
 
 use super::{Action, ClusterStat, Connection, RouterStat, UpstreamId};
+use crate::codec::stream::EndedTries;
 use crate::stats::Stat;
 use crate::stream::Direction;
 use std::sync::Arc;
@@ -106,6 +107,36 @@ impl Connection {
     self.take_actions()
   }
 
+  /// The stream's response body waiting for the HTTP/2 client's windows went over its high
+  /// watermark, or back to its low one: the tries' reads stop or go on, as the pending data of a
+  /// stream of Envoy's codec raise its watermark callbacks. The codec took output `at`, so that the
+  /// tries of `ended` that ended after it were still the router's.
+  pub fn on_send_watermark(&mut self, above: bool, ended: &EndedTries, at: usize) -> Vec<Action> {
+    if std::mem::replace(&mut self.send_above, above) != above {
+      if self.flow_live() {
+        let ids: smallvec::SmallVec<[UpstreamId; 2]> = self.flows.iter().map(|f| f.id).collect();
+        for id in ids {
+          self.flow_disable(id, above);
+        }
+      }
+      // The router heard of it before it let go of the tries that ended after the output, whose
+      // responses were complete, so that their reads were over.
+      for (_, end, cluster) in ended {
+        if *end > at {
+          self.flow_stat(
+            cluster.clone(),
+            if above {
+              ClusterStat::FlowControlPausedReading
+            } else {
+              ClusterStat::FlowControlResumedReading
+            },
+          );
+        }
+      }
+    }
+    self.take_actions()
+  }
+
   /// `readDisableOrDefer`: a try whose response has not begun reads on until it does.
   fn flow_disable(&mut self, id: UpstreamId, disable: bool) {
     let Some(f) = self.flows.iter_mut().find(|f| f.id == id && !f.done) else {
@@ -139,6 +170,9 @@ impl Connection {
   pub(super) fn flow_done(&mut self, id: UpstreamId) {
     if let Some(f) = self.flows.iter_mut().find(|f| f.id == id) {
       f.done = true;
+      if let super::DownstreamCodec::Stream(s) = &mut self.codec {
+        s.mark_ended(id, f.cluster.clone());
+      }
     }
   }
 
