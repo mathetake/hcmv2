@@ -137,8 +137,9 @@ struct Stream {
 }
 
 /// The room for frames a connection takes at first: once what was written of it is gone, the next
-/// frames go in it again.
-const WIRE_BUFFER: usize = 1024;
+/// frames go in it again. The heads of a batch of its streams' messages, each taken while those
+/// before it wait to go, fit, rather than taking another buffer while the first is held.
+const WIRE_BUFFER: usize = 4096;
 
 /// The bytes going to the peer: frames, and body pieces as they are.
 pub(super) struct Wire {
@@ -165,6 +166,11 @@ impl Default for Wire {
 impl Wire {
   pub(super) fn head(&mut self, len: usize, kind: u8, flags: u8, stream: u32) {
     self.data = None;
+    // A write starts at the front of the buffer once nothing refers to the writes before it, so
+    // that its frames stay in the memory the last ones were in.
+    if self.out.is_empty() && self.out.capacity() < WIRE_BUFFER {
+      let _ = self.out.try_reclaim(WIRE_BUFFER);
+    }
     let [_, a, b, c] = (len as u32).to_be_bytes();
     let [d, e, f, g] = stream.to_be_bytes();
     self
@@ -3324,6 +3330,50 @@ mod tests {
       assert_eq!(out[0][9 ..], (i as u64).to_be_bytes());
     }
     assert!(w.take().is_empty());
+  }
+
+  #[test]
+  fn a_write_starts_at_the_front_of_the_buffer_once_those_before_it_are_gone() {
+    let mut w = Wire::default();
+    let start = w.out.as_ptr() as usize;
+    let ping = |w: &mut Wire| {
+      w.head(8, PING, 0, 0);
+      w.out.extend_from_slice(&[1; 8]);
+      w.take()
+    };
+    for i in 0 .. 3 {
+      assert_eq!(ping(&mut w)[0].as_ptr() as usize, start, "write {i}");
+    }
+    // While a write is held, the next goes after it, in the same buffer.
+    let held = ping(&mut w);
+    let after = ping(&mut w);
+    assert_eq!(after[0].as_ptr() as usize, start + 17);
+    drop(after);
+    assert_eq!(ping(&mut w)[0].as_ptr() as usize, start + 34);
+    drop(held);
+    assert_eq!(ping(&mut w)[0].as_ptr() as usize, start);
+  }
+
+  #[test]
+  fn the_writes_of_a_connections_streams_held_at_once_share_its_first_buffer() {
+    let mut w = Wire::default();
+    let start = w.out.as_ptr() as usize;
+    let room = start .. start + w.out.capacity();
+    // The heads of eight streams' requests, each with a few headers no table indexes, taken one
+    // by one before any goes.
+    let held: Vec<_> = (0 .. 8u32)
+      .map(|i| {
+        w.head(160, HEADERS, END_HEADERS, 2 * i + 1);
+        w.out.extend_from_slice(&[b'h'; 160]);
+        w.data(64, END_STREAM, 2 * i + 1, 16384);
+        w.piece(Body::Shared(bytes::Bytes::from_static(&[b'd'; 64])));
+        w.take()
+      })
+      .collect();
+    for (i, write) in held.iter().enumerate() {
+      let head = write[0].parts().next().unwrap();
+      assert!(room.contains(&(head.as_ptr() as usize)), "write {i}");
+    }
   }
 
   #[test]

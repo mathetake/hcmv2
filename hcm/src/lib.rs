@@ -171,8 +171,7 @@ fn give_owned(
 ) {
   unsafe extern "C" fn release(ctx: *mut c_void) {
     // SAFETY: `ctx` is the `Box<Body>` that `give_owned` leaked, released once.
-    let owned = unsafe { Box::from_raw(ctx as *mut Body) };
-    let _ = OWNED_WRITE_BOXES.try_with(move |spares| spares.keep(owned));
+    drop(unsafe { Box::from_raw(ctx as *mut Body) });
   }
   let pieces = |bytes: &Body| -> SmallVec<[abi::envoy_dynamic_module_type_module_buffer; 16]> {
     bytes
@@ -187,27 +186,15 @@ fn give_owned(
     give(&pieces(&bytes), None, std::ptr::null_mut());
     return;
   }
-  let mut bytes = Some(bytes);
-  let owned = OWNED_WRITE_BOXES
-    .try_with(|spares| spares.boxed(bytes.take().expect("boxed once")))
-    .unwrap_or_else(|_| Box::new(bytes.take().expect("boxed once")));
-  let owned = Box::into_raw(owned);
+  let owned = Box::into_raw(Box::new(bytes));
   // SAFETY: the bytes stay where they are until `release` drops them: neither a vector nor a
   // `Bytes` moves its heap buffer when it moves.
   if !give(&pieces(unsafe { &*owned }), Some(release), owned.cast()) {
     // SAFETY: Envoy did not take the box, so it is still ours.
-    unsafe { release(owned.cast()) };
+    drop(unsafe { Box::from_raw(owned) });
   }
 }
 
-/// The boxes of writes Envoy refers to until it has written them, which a worker keeps: as many as
-/// a connection's streams may have going at once.
-const SPARE_OWNED_WRITES: usize = 64;
-
-thread_local! {
-  /// The boxes of writes Envoy released, for the next ones.
-  static OWNED_WRITE_BOXES: spare::Spares<Body> = const { spare::Spares::new(SPARE_OWNED_WRITES) };
-}
 
 /// Has Envoy hand over what it read from `source`.
 fn take_read<ENF: EnvoyNetworkFilter>(
@@ -632,6 +619,7 @@ impl HcmFilter {
 
   /// Reads what the TLS handshake settles, which Envoy has not done on a new connection.
   /// Hands the connection what Envoy read from the downstream, in `spans`, as `on_read`.
+  #[inline(always)]
   fn read_downstream<ENF: EnvoyNetworkFilter, const N: usize>(
     &mut self,
     envoy: &mut ENF,
@@ -657,8 +645,11 @@ impl HcmFilter {
     envoy.drain_read_buffer(total);
   }
 
-  /// A read of more chunks than most reads have, which takes more room for them.
+  /// A read of more chunks than most reads have, which takes more room for them: on a stack frame
+  /// of its own, so that the frames of most reads, under which all of their handling runs, stay
+  /// small.
   #[cold]
+  #[inline(never)]
   fn read_many_downstream<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, end_stream: bool) {
     let mut chunks = [EnvoyBuffer::default(); MANY_READ_CHUNKS];
     let spans: SmallVec<[_; MANY_READ_CHUNKS]> =
@@ -669,8 +660,23 @@ impl HcmFilter {
     self.read_downstream::<_, MANY_READ_CHUNKS>(envoy, &spans, end_stream);
   }
 
+  /// [`HcmFilter::read_many_downstream`] of an upstream read.
+  #[cold]
+  #[inline(never)]
+  fn read_many_upstream<ENF: EnvoyNetworkFilter>(
+    &mut self,
+    envoy: &mut ENF,
+    id: UpstreamId,
+    connection_id: u64,
+    data: &[EnvoyBuffer],
+    end_stream: bool,
+  ) {
+    self.read_upstream::<_, MANY_READ_CHUNKS>(envoy, id, connection_id, data, end_stream);
+  }
+
   /// Hands the connection what Envoy read from the upstream connection `id`, as
   /// `on_upstream_data`.
+  #[inline(always)]
   fn read_upstream<ENF: EnvoyNetworkFilter, const N: usize>(
     &mut self,
     envoy: &mut ENF,
@@ -1408,7 +1414,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       if data.len() <= READ_CHUNKS {
         self.read_upstream::<_, READ_CHUNKS>(envoy, id, connection_id, data, end_stream);
       } else {
-        self.read_upstream::<_, MANY_READ_CHUNKS>(envoy, id, connection_id, data, end_stream);
+        self.read_many_upstream(envoy, id, connection_id, data, end_stream);
       }
     }
   }
@@ -1837,38 +1843,6 @@ mod tests {
       // Released, refused or copied, the write keeps nothing of it.
       assert!(piece.is_unique(), "{len} {took}");
     }
-  }
-
-  #[test]
-  fn the_box_of_a_released_owned_write_holds_the_next() {
-    let long = || Body::from(bytes::Bytes::from(vec![b'x'; body::ENVOY_COPIES_BELOW]));
-    let mut boxes = Vec::new();
-    for took in [true, true, false, true] {
-      give_owned(long(), |_, release, ctx| {
-        boxes.push(ctx as usize);
-        if took {
-          // SAFETY: Envoy releases what it took, once.
-          unsafe { release.unwrap()(ctx) };
-        }
-        took
-      });
-      assert_eq!(OWNED_WRITE_BOXES.with(spare::Spares::kept), 1, "{took}");
-    }
-    assert!(boxes.iter().all(|b| *b == boxes[0]), "{boxes:?}");
-    // Envoy keeps writes it took until it has written them: those each take a box.
-    let mut held = Vec::new();
-    for _ in 0 .. 2 {
-      give_owned(long(), |_, release, ctx| {
-        held.push((release.unwrap(), ctx));
-        true
-      });
-    }
-    assert_eq!(OWNED_WRITE_BOXES.with(spare::Spares::kept), 0);
-    for (release, ctx) in held {
-      // SAFETY: Envoy releases what it took, once.
-      unsafe { release(ctx) };
-    }
-    assert_eq!(OWNED_WRITE_BOXES.with(spare::Spares::kept), 2);
   }
 
   #[test]
