@@ -16,4 +16,5 @@ http = { workspace = true }
 bytes = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"] }
 envoy-types = { workspace = true }
+libc = { workspace = true }
 prost = { workspace = true }

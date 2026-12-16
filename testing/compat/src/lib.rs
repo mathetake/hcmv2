@@ -4,6 +4,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -97,6 +98,11 @@ impl Backend {
   /// A backend that only answers, for load tests: `GET /<n>` returns `n` bytes, and a body sent
   /// with the request is read and dropped. It records nothing.
   pub fn minimal() -> Self {
+    Self::minimal_with(2)
+  }
+
+  /// [`Backend::minimal`], whose HTTP/2 port runs on `h2_threads` threads.
+  pub fn minimal_with(h2_threads: usize) -> Self {
     let listener = bind_unique();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -106,7 +112,7 @@ impl Backend {
     });
     let h2 = bind_unique();
     let h2_port = h2.local_addr().unwrap().port();
-    h2min::serve(h2);
+    h2min::serve(h2, h2_threads);
     Self {
       port,
       tcp_port: bind_unique().local_addr().unwrap().port(),
@@ -857,6 +863,12 @@ fn bind_unique() -> TcpListener {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     if GIVEN.lock().unwrap().insert(port) {
+      // std listens with a backlog of 128, which a burst of new connections from many workers
+      // overflows, and the kernel may reset what overflows: allow what the kernel allows, as
+      // Envoy's listeners do.
+      // SAFETY: the descriptor is the listener's own and stays open.
+      let listened = unsafe { libc::listen(listener.as_raw_fd(), libc::SOMAXCONN) };
+      assert_eq!(listened, 0, "{}", std::io::Error::last_os_error());
       return listener;
     }
     taken.push(listener);
@@ -977,7 +989,10 @@ impl Envoy {
       .arg(&config_path)
       .args([
         "--concurrency",
-        &std::env::var("ENVOY_WORKERS").unwrap_or_else(|_| "1".to_string()),
+        &match additions.workers {
+          0 => std::env::var("ENVOY_WORKERS").unwrap_or_else(|_| "1".to_string()),
+          n => n.to_string(),
+        },
         "--use-dynamic-base-id",
         "-l",
         "info",
@@ -997,6 +1012,16 @@ impl Envoy {
       .stderr(Stdio::null())
       .spawn()
       .unwrap_or_else(|e| panic!("cannot run {}: {e}", envoy_bin.display()));
+    if let Some(cgroup) = additions.cgroup {
+      // All of Envoy's threads move, those it started already too.
+      let procs = cgroup.join("cgroup.procs");
+      if let Err(e) = std::fs::write(&procs, child.id().to_string()) {
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("cannot move envoy into {}: {e}", procs.display()));
+      }
+    }
     let mut envoy = Self {
       child,
       dir,
@@ -1198,6 +1223,10 @@ pub struct Additions<'a> {
   /// `actions` and `loadshed_points` of an overload manager whose one resource monitor,
   /// `envoy.resource_monitors.injected_resource`, is at full pressure, as YAML 2 spaces in.
   pub overload: &'a str,
+  /// Envoy's worker threads; 0 is `ENVOY_WORKERS`, else 1.
+  pub workers: usize,
+  /// A cgroup v2 directory that Envoy is moved into as it starts.
+  pub cgroup: Option<&'a Path>,
 }
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route

@@ -6,11 +6,12 @@ use bytes::Bytes;
 use h2::server::SendResponse;
 use std::net::TcpListener;
 
-/// Serves HTTP/2 connections (prior knowledge) accepted from `listener` on a thread of its own.
-pub fn serve(listener: TcpListener) {
+/// Serves HTTP/2 connections (prior knowledge) accepted from `listener` on `threads` threads of
+/// its own.
+pub fn serve(listener: TcpListener, threads: usize) {
   std::thread::spawn(move || {
     let rt = tokio::runtime::Builder::new_multi_thread()
-      .worker_threads(2)
+      .worker_threads(threads)
       .enable_all()
       .build()
       .unwrap();
