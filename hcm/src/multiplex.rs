@@ -760,6 +760,11 @@ impl Http2Connection {
       if self.by_id.get(&s.id) == Some(&index) {
         self.by_id.remove(&s.id);
       }
+      // A stream's idle timer stays armed past its end, as an HTTP/1 connection's next stream
+      // takes it over.
+      for token in s.connection.take_timers() {
+        self.actions.push(Action::CancelTimer(token));
+      }
       let actions = s.connection.take_action_buffer();
       keep_spare_stream((crate::spare::emptied(s), actions));
     }

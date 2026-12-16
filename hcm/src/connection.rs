@@ -4015,6 +4015,13 @@ impl Connection {
     self.take_actions()
   }
 
+  /// The tokens of the timers still armed, which stop with the stream that is done.
+  pub fn take_timers(&mut self) -> impl Iterator<Item = u64> {
+    std::mem::take(&mut self.timers)
+      .into_iter()
+      .map(|(_, token)| token)
+  }
+
   fn stop_all_timers(&mut self) {
     for (_, token) in std::mem::take(&mut self.timers) {
       self.actions.push(Action::CancelTimer(token));
@@ -22087,6 +22094,61 @@ content-length: 10
       let (head, body) = chunked_request(posted);
       assert!(head.contains("transfer-encoding: chunked"), "{head}");
       assert_eq!(body, 65536);
+    }
+
+    #[test]
+    fn the_timers_of_finished_http2_streams_stop() {
+      use crate::multiplex::{CodecType, ConnectionManager};
+      let settings = Settings {
+        codec_type: CodecType::Http2,
+        timeouts: TimeoutSettings {
+          stream_idle_ms: 1000,
+          ..TimeoutSettings::none()
+        },
+        ..test_settings()
+      };
+      let (shared, ..) = shared_with_chain(vec![Behavior::Pass], route_to("backend"), settings);
+      let mut c = ConnectionManager::new(shared);
+      let mut live = std::collections::HashSet::new();
+      let mut asked = Vec::new();
+      let run = |c: &mut ConnectionManager,
+                 actions: Vec<Action>,
+                 asked: &mut Vec<UpstreamId>,
+                 live: &mut std::collections::HashSet<u64>| {
+        let mut queue = std::collections::VecDeque::from(actions);
+        while let Some(a) = queue.pop_front() {
+          match a {
+            Action::UpstreamConnect { id, .. } => {
+              let more = c.on_upstream_ready(id);
+              crate::follow_up(&mut queue, more);
+            },
+            Action::Upstream { id, bytes } if bytes.starts_with(b"GET") => asked.push(id),
+            Action::SetTimer { token, .. } => assert!(live.insert(token)),
+            Action::CancelTimer(token) => {
+              live.remove(&token);
+            },
+            _ => {},
+          }
+        }
+      };
+      let actions = c.start();
+      run(&mut c, actions, &mut asked, &mut live);
+      let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+      hello.extend(frame(4, 0, 0, &[0, 4, 1, 0, 0, 0]));
+      hello.extend(frame(4, 1, 0, &[]));
+      let actions = c.on_downstream_data(&hello, false);
+      run(&mut c, actions, &mut asked, &mut live);
+      for stream in (1 ..= 9).step_by(2) {
+        let actions = c.on_downstream_data(&h2_request(stream, 0, 0, 1), false);
+        run(&mut c, actions, &mut asked, &mut live);
+        let id = asked.pop().expect("the request went upstream");
+        let actions = c.on_upstream_data(id, OK, false);
+        run(&mut c, actions, &mut asked, &mut live);
+        assert!(
+          live.iter().all(|token| token >> 32 == 0),
+          "after stream {stream}: {live:?}"
+        );
+      }
     }
 
     #[test]
