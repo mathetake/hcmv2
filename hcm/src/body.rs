@@ -2,7 +2,7 @@
 //! copied only if it is changed.
 
 use crate::spare::{Kept, Spare, Spares};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use envoy_proxy_dynamic_modules_rust_sdk::abi;
 use envoy_proxy_dynamic_modules_rust_sdk::network::EnvoySlice;
 use smallvec::SmallVec;
@@ -491,7 +491,17 @@ pub fn borrow(bytes: &[u8]) -> Option<Bytes> {
     let index = lent.find(at, end)?;
     let owner = lent.owner(index)?;
     let base = owner.as_ptr() as usize;
-    (at >= base).then(|| owner.slice(at - base .. end - base))
+    if at < base {
+      return None;
+    }
+    if end < base + owner.len() {
+      return Some(owner.slice(at - base .. end - base));
+    }
+    // No piece of the chunk mostly comes after one that reaches its end, so the piece takes the
+    // owner rather than shares it: a piece that does come makes another.
+    let mut owner = lent.owners[index].take()?;
+    owner.advance(at - base);
+    Some(owner)
   })
 }
 
@@ -1440,6 +1450,51 @@ pub(crate) mod tests {
     drop(body);
     assert_eq!(released(), [1]);
     assert!(matches!(Body::lent(&[]), Body::Owned(v) if v.is_empty()));
+  }
+
+  #[test]
+  fn a_piece_to_the_end_of_a_chunk_takes_its_owner_and_one_after_it_makes_another() {
+    let data = b"0123456789".to_vec();
+    let chunks = [(data.as_ptr(), data.len())];
+    let mut connection = FakeConnection {
+      read: Some((
+        ReadSource::Downstream,
+        vec![(data.as_ptr() as usize, data.len())],
+      )),
+      ..Default::default()
+    };
+    let cached = || LENT.with_borrow(|l| l.owners.first().is_some_and(Option::is_some));
+    let owners = || LENT.with_borrow(|l| l.read.as_ref().map(|r| r.slots.borrow()[0].owners));
+    released();
+    let (head, tail, again, whole) = crate::downstream::scoped(&mut connection, || {
+      lend(ReadSource::Downstream, &chunks, || {
+        let head = borrow(&data[.. 4]).unwrap();
+        assert!(cached(), "a piece short of the end shares the owner");
+        let tail = borrow(&data[6 ..]).unwrap();
+        assert!(!cached(), "a piece to the end takes it");
+        assert_eq!(owners(), Some(1));
+        let again = borrow(&data[2 .. 8]).unwrap();
+        let whole = borrow(&data[..]).unwrap();
+        assert_eq!(
+          owners(),
+          Some(2),
+          "the second owner, taken by the whole chunk"
+        );
+        assert!(!cached());
+        (head, tail, again, whole)
+      })
+    });
+    assert_eq!(
+      (&head[..], &tail[..], &again[..], &whole[..]),
+      (&b"0123"[..], &b"6789"[..], &b"234567"[..], &data[..])
+    );
+    assert_eq!(whole.as_ptr(), data.as_ptr());
+    for piece in [head, tail, again] {
+      drop(piece);
+      assert!(released().is_empty());
+    }
+    drop(whole);
+    assert_eq!(released(), [1]);
   }
 
   #[test]
