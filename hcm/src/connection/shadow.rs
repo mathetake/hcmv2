@@ -34,6 +34,14 @@ pub(super) struct Shadow {
   /// The backups of the upstream connection, `downstream_data_disabled_` of the async client's
   /// router: while the request streams, each stops reads from the downstream.
   backed_up: u32,
+  /// The request body the router's upstream request holds until the connection is ready, and its
+  /// high watermark, the stream's buffer limit as the router gives it to the async client.
+  held: u64,
+  held_limit: u64,
+  /// The connection pool has the shadow wait for its connection.
+  held_pending: bool,
+  /// The held body is over its limit, a backup.
+  held_above: bool,
 }
 
 /// What the router's upstream request of a shadow stream logs. The async client's stream has no
@@ -48,6 +56,15 @@ struct ShadowLog {
   transport_failure_reason: Option<String>,
   /// The stream's `upgrade_chain`, whose router's upstream logs the shadow writes.
   chain: Option<usize>,
+}
+
+impl Shadow {
+  /// The held body went over its limit once the pool has the shadow wait.
+  fn backs_up_held(&mut self) -> bool {
+    let above = self.held_pending && !self.held_above && self.held > self.held_limit;
+    self.held_above |= above;
+    above
+  }
 }
 
 impl Connection {
@@ -122,6 +139,7 @@ impl Connection {
       if logged && flush_ms > 0 {
         self.arm(Timer::UpstreamLog(id), flush_ms);
       }
+      let held_limit = self.stream.as_ref().map_or(u64::MAX, |s| s.buffer_limit);
       self.shadows.push(Shadow {
         id,
         client,
@@ -133,6 +151,10 @@ impl Connection {
         stats: AsyncStats::new(cluster, grpc, true),
         log,
         backed_up: 0,
+        held: 0,
+        held_limit,
+        held_pending: false,
+        held_above: false,
       });
       if end_stream {
         self.shadow_request_done(id);
@@ -147,18 +169,23 @@ impl Connection {
         l.record.bytes_sent += data.len() as u64;
       }
     }
-    self.shadow_write(end_stream, |client, out| {
+    self.shadow_write(end_stream, data.len() as u64, |client, out| {
       client.encode_request_data(data, end_stream, out)
     });
   }
 
   pub(super) fn shadow_trailers(&mut self, trailers: &HeaderMap) {
-    self.shadow_write(true, |client, out| {
+    self.shadow_write(true, 0, |client, out| {
       client.encode_request_trailers(trailers, out)
     });
   }
 
-  fn shadow_write(&mut self, end: bool, mut encode: impl FnMut(&mut UpstreamCodec, &mut Vec<u8>)) {
+  fn shadow_write(
+    &mut self,
+    end: bool,
+    body_len: u64,
+    mut encode: impl FnMut(&mut UpstreamCodec, &mut Vec<u8>),
+  ) {
     let mut done = Vec::new();
     let mut watermarks = SmallVec::<[(UpstreamId, bool); 2]>::new();
     for s in self.shadows.iter_mut().filter(|s| !s.request_done) {
@@ -170,6 +197,12 @@ impl Connection {
           .into_iter()
           .map(|w| (s.id, w)),
       );
+      if s.pending.is_some() {
+        s.held += body_len;
+        if s.backs_up_held() {
+          watermarks.push((s.id, true));
+        }
+      }
       match s.pending.as_mut() {
         Some(pending) => pending.extend_from_slice(&bytes),
         None if bytes.is_empty() => {},
@@ -305,10 +338,24 @@ impl Connection {
     true
   }
 
+  /// The connection pool has the shadow `id` wait for its connection: the body sent to it so far
+  /// is held.
+  pub(super) fn on_shadow_pending(&mut self, id: UpstreamId) {
+    let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) else {
+      return;
+    };
+    s.held_pending = true;
+    if s.backs_up_held() {
+      self.on_shadow_watermark(id, true);
+    }
+  }
+
   pub(super) fn on_shadow_ready(&mut self, id: UpstreamId) {
     let now = self.shared.env.monotonic_nanos();
     let resumed = self.resumed.take().filter(|(r, _)| *r == id);
     if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
+      // The connection takes the held body.
+      let drained = std::mem::take(&mut s.held_above);
       let bytes = s.pending.take().unwrap_or_default();
       let started = match resumed {
         Some((_, session)) => s.client.resume(session),
@@ -334,6 +381,9 @@ impl Connection {
       }
       if self.shared.settings.router.upstream_log_on_stream {
         self.log_shadow(id, AccessLogType::UpstreamPoolReady);
+      }
+      if drained {
+        self.on_shadow_watermark(id, false);
       }
     }
   }

@@ -1470,6 +1470,8 @@ impl Connection {
     if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       self.begin_try(id);
       self.hold_request_pending(id);
+    } else {
+      self.on_shadow_pending(id);
     }
     self.connect_began(id);
     self.take_actions()
@@ -20393,6 +20395,97 @@ mod tests {
         text(&a).contains(&"UP1:123456789".to_string()),
         "{:?}",
         text(&a)
+      );
+    }
+
+    /// A connection with a buffer limit of 8 bytes whose request streams to a mirror waiting for
+    /// its connection, with the route's buffer limit `route` if any.
+    fn mirror_connecting(route: Option<u32>) -> Connection {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let mut rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+      });
+      #[allow(deprecated)]
+      if let Some(limit) = route {
+        rc.virtual_hosts[0].routes[0].per_request_buffer_limit_bytes = Some(crate::with(
+          |v: &mut envoy_types::pb::google::protobuf::UInt32Value| v.value = limit,
+        ));
+      }
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      c.set_buffer_limit(8);
+      assert_eq!(
+        text(&c.on_downstream_data(BODY_POST, false)),
+        ["CONNECT1:backend", "CONNECT2:mirror"]
+      );
+      c.on_upstream_ready(1);
+      c
+    }
+
+    /// The async client's router holds a mirror's body until its connection is ready as the
+    /// router holds a try's: over the limit, the backup counts and stops reads from the downstream
+    /// while the request streams.
+    #[test]
+    fn a_mirrors_body_waiting_for_its_connection_over_the_limit_pauses_the_downstream() {
+      let mut c = mirror_connecting(None);
+      c.on_upstream_pending(2);
+      assert_eq!(flow(&c.on_downstream_data(b"12345678", false)), NONE);
+      assert_eq!(
+        flow(&c.on_downstream_data(b"9", false)),
+        ["mirror:FlowControlBackedUp", "DISABLE"]
+      );
+      assert_eq!(flow(&c.on_downstream_data(b"ab", false)), NONE);
+      assert_eq!(
+        flow(&c.on_upstream_ready(2)),
+        ["mirror:FlowControlDrained", "ENABLE"]
+      );
+
+      let mut c = mirror_connecting(None);
+      c.on_upstream_pending(2);
+      c.on_downstream_data(b"123456789", false);
+      assert_eq!(
+        flow(&c.on_downstream_data(b"abcdefghijk", false)),
+        ["ENABLE"],
+        "the request's end lets go of the downstream"
+      );
+      assert_eq!(flow(&c.on_upstream_ready(2)), ["mirror:FlowControlDrained"]);
+    }
+
+    #[test]
+    fn a_mirrors_body_sent_before_the_pool_answers_is_held_once_it_has_the_mirror_wait() {
+      let mut c = mirror_connecting(None);
+      assert_eq!(flow(&c.on_downstream_data(b"123456789", false)), NONE);
+      assert_eq!(flow(&c.on_upstream_ready(2)), NONE);
+
+      let mut c = mirror_connecting(None);
+      c.on_downstream_data(b"123456789", false);
+      assert_eq!(
+        flow(&c.on_upstream_pending(2)),
+        ["mirror:FlowControlBackedUp", "DISABLE"]
+      );
+    }
+
+    /// The router gives the async client the route's buffer limit, or else the stream's.
+    #[test]
+    fn a_mirrors_held_body_has_the_route_s_limit_or_else_the_stream_s() {
+      let mut c = mirror_connecting(Some(4));
+      c.on_upstream_pending(2);
+      assert_eq!(flow(&c.on_downstream_data(b"1234", false)), NONE);
+      assert_eq!(
+        flow(&c.on_downstream_data(b"5", false)),
+        ["mirror:FlowControlBackedUp", "DISABLE"]
+      );
+
+      let mut c = mirror_connecting(Some(16));
+      c.on_upstream_pending(2);
+      assert_eq!(
+        flow(&c.on_downstream_data(b"123456789abcdefg", false)),
+        NONE
+      );
+      assert_eq!(
+        flow(&c.on_downstream_data(b"h", false)),
+        ["mirror:FlowControlBackedUp", "DISABLE"]
       );
     }
 
