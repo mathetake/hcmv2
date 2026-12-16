@@ -25,6 +25,7 @@ use crate::filter::{
   TrailersStatus,
 };
 use crate::metrics;
+use crate::spare::Kept;
 use envoy_proxy_dynamic_modules_rust_sdk::{abi, envoy_log_warn};
 use envoy_types::pb::envoy::extensions::dynamic_modules::v3::DynamicModuleConfig;
 use envoy_types::pb::envoy::extensions::filters::http::dynamic_modules::v3::{
@@ -220,7 +221,32 @@ pub struct SocketOption {
   pub value: SocketValue,
 }
 
+/// The boxes of filter slots a worker keeps, as many as a burst of its streams' filters takes.
+const SPARE_FILTER_SLOTS: usize = 128;
+
+thread_local! {
+  /// The boxes of the slots of filters that went, for the next filters.
+  static FILTER_SLOTS: crate::spare::Spares<FilterSlot> =
+    const { crate::spare::Spares::new(SPARE_FILTER_SLOTS) };
+}
+
+impl crate::spare::Spare for FilterSlot {
+  fn spares() -> &'static std::thread::LocalKey<crate::spare::Spares<Self>> {
+    &FILTER_SLOTS
+  }
+}
+
 impl FilterSlot {
+  pub fn new(metrics: Arc<metrics::Ids>) -> Self {
+    Self {
+      callbacks: Cell::new(None),
+      scratch: RefCell::new(Vec::new()),
+      metrics,
+      socket_options: RefCell::new(Vec::new()),
+      sent_local_reply: Cell::new(false),
+    }
+  }
+
   /// Runs `f` with the running hook's callbacks, or returns `default` outside of a hook or when a
   /// callback re-enters another.
   pub fn with_callbacks<R>(&self, default: R, f: impl FnOnce(&mut dyn FilterCallbacks) -> R) -> R {
@@ -350,10 +376,7 @@ impl Factory {
 
 impl HttpFilterFactory for Factory {
   fn create(&self) -> Box<dyn HttpFilter> {
-    let slot = Box::new(FilterSlot {
-      metrics: self.0.metrics.clone(),
-      ..Default::default()
-    });
+    let slot = Kept::new(FilterSlot::new(self.0.metrics.clone()));
     let module_filter = unsafe {
       (self.0.hooks.filter_new)(
         self.0.in_module_config,
@@ -370,7 +393,7 @@ impl HttpFilterFactory for Factory {
 
 struct ModuleFilter {
   config: Arc<ModuleConfig>,
-  slot: Box<FilterSlot>,
+  slot: Kept<FilterSlot>,
   module_filter: abi::envoy_dynamic_module_type_http_filter_module_ptr,
 }
 
@@ -1061,10 +1084,32 @@ mod tests {
     });
     ModuleFilter {
       config,
-      slot: Box::default(),
+      slot: Kept::default(),
       // Not null, so that the filter's hooks run; the module never sees it but as an argument.
       module_filter: std::ptr::NonNull::<u8>::dangling().as_ptr() as *const c_void,
     }
+  }
+
+  unsafe extern "C" fn new_filter(_: *const c_void, _: *mut c_void) -> *const c_void {
+    std::ptr::NonNull::<u8>::dangling().as_ptr() as *const c_void
+  }
+
+  #[test]
+  fn the_slot_of_a_filter_that_went_holds_the_next_filter() {
+    let dummy = no_op as *mut c_void;
+    let hooks = HttpFilterHooks::resolve_with(|name| match name {
+      "envoy_dynamic_module_v2_on_http_filter_new" => Some(new_filter as *mut c_void),
+      _ => Some(dummy),
+    })
+    .unwrap();
+    let factory = Factory(filter_with(hooks).config.clone());
+    let kept = || FILTER_SLOTS.with(crate::spare::Spares::kept);
+    assert_eq!(kept(), 1, "the slot of the filter the factory came from");
+    let first = factory.create();
+    assert_eq!(kept(), 0);
+    let second = factory.create();
+    drop((first, second));
+    assert_eq!(kept(), 2);
   }
 
   #[test]

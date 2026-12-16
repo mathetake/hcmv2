@@ -56,27 +56,27 @@ HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compa
 
 | Request | HTTP/1.1, 16 connections | HTTP/2, 4 connections x 8 streams |
 |---|---|---|
-| GET, 2-byte response | 1.30x | 1.22x |
-| 30 extra headers | 1.30x | 1.21x |
-| 8 KB cookie | 1.41x | 1.19x |
-| 4 KiB response | 1.31x | 1.18x |
-| 64 KiB response | 1.19x | 1.08x |
-| 1 MiB response | 1.06x | 1.01x |
-| 1 KiB request body | 1.29x | 1.23x |
-| 64 KiB request body | 1.12x | 1.14x |
-| 1 MiB request body | 1.02x | 1.07x |
+| GET, 2-byte response | 1.46x | 1.68x |
+| 30 extra headers | 1.48x | 1.68x |
+| 8 KB cookie | 1.53x | 1.43x |
+| 4 KiB response | 1.40x | 1.65x |
+| 64 KiB response | 1.29x | 1.24x |
+| 1 MiB response | 1.11x | 1.05x |
+| 1 KiB request body | 1.38x | 1.52x |
+| 64 KiB request body | 1.21x | 1.29x |
+| 1 MiB request body | 1.06x | 1.11x |
 
 | Other loads | v2 / v1 |
 |---|---|
-| HTTP/1.1, 1 connection | 1.36x |
-| HTTP/1.1, 64 connections | 1.36x |
-| HTTP/1.1, a new connection per request | 1.13x |
-| HTTP/2, 1 connection, 1 stream | 1.30x |
-| HTTP/2, 1 connection, 100 streams | 1.13x |
-| gRPC unary | 1.28x |
-| gRPC client streaming, 10 messages | 1.24x |
-| gRPC server streaming, 10 messages | 1.25x |
-| gRPC bidirectional streaming, 10 messages each way | 1.21x |
+| HTTP/1.1, 1 connection | 1.50x |
+| HTTP/1.1, 64 connections | 1.41x |
+| HTTP/1.1, a new connection per request | 1.35x |
+| HTTP/2, 1 connection, 1 stream | 1.39x |
+| HTTP/2, 1 connection, 100 streams | 1.48x |
+| gRPC unary | 1.65x |
+| gRPC client streaming, 10 messages | 1.52x |
+| gRPC server streaming, 10 messages | 1.57x |
+| gRPC bidirectional streaming, 10 messages each way | 1.55x |
 
 ## Configuration
 

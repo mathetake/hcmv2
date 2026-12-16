@@ -3909,10 +3909,7 @@ mod tests {
       ]
     );
     let f = Fixture {
-      slot: Box::new(FilterSlot {
-        metrics: config.metrics.freeze(),
-        ..Default::default()
-      }),
+      slot: Box::new(FilterSlot::new(config.metrics.freeze())),
       cb: TestCallbacks::default(),
     };
     let obj = f.obj();
