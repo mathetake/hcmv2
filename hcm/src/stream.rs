@@ -85,6 +85,25 @@ pub struct Info {
   pub health_check: bool,
 }
 
+/// The boxes of try log records a worker keeps, as many as a burst of its tries may take.
+const SPARE_TRY_LOGS: usize = 64;
+
+thread_local! {
+  /// The boxes of tries' log records that were written, for the next tries'.
+  static TRY_LOGS: crate::spare::Spares<TryLog> =
+    const { crate::spare::Spares::new(SPARE_TRY_LOGS) };
+}
+
+/// `log` in a box, one of those this worker kept if there is one.
+pub fn boxed_try_log(log: TryLog) -> Box<TryLog> {
+  TRY_LOGS.with(|s| s.boxed(log))
+}
+
+/// Drops `log`, whose box this worker keeps.
+fn keep_try_log(log: Box<TryLog>) {
+  TRY_LOGS.with(|s| s.keep(log));
+}
+
 /// What `UpstreamRequest::stream_info_` holds of a try for the router's upstream logs.
 #[derive(Debug, Clone, Default)]
 pub struct TryLog {
@@ -147,6 +166,13 @@ impl Info {
   /// The current try's upstream log record, if the try has one.
   pub fn try_log_mut(&mut self) -> Option<&mut TryLog> {
     self.try_log.as_deref_mut()
+  }
+
+  /// Drops the current try's upstream log record, whose box this worker keeps.
+  pub fn drop_try_log(&mut self) {
+    if let Some(record) = self.try_log.take() {
+      keep_try_log(record);
+    }
   }
 
   /// Trades what the info says of the current try's upstream with `other`.
@@ -1044,6 +1070,8 @@ impl StreamState {
     if !record.host {
       if log_type != AccessLogType::UpstreamEnd {
         self.info.try_log = Some(record);
+      } else {
+        keep_try_log(record);
       }
       return;
     }
@@ -1100,6 +1128,8 @@ impl StreamState {
     }
     if log_type != AccessLogType::UpstreamEnd {
       self.info.try_log = Some(record);
+    } else {
+      keep_try_log(record);
     }
   }
 

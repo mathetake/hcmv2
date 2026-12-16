@@ -53,6 +53,7 @@ pub mod response_flags;
 pub mod router;
 pub mod runtime;
 pub mod scheduler;
+pub mod spare;
 pub mod stats;
 pub mod stream;
 pub mod swap;
@@ -725,7 +726,7 @@ impl HcmFilter {
           cluster,
           options,
         } => {
-          let raw = connect_options(*options);
+          let raw = connect_options(connection::unboxed_connect_options(options));
           let result = envoy.upstream_connect(&cluster, &raw);
           let (retry_cluster, retry_options) = (cluster, from_connect_options(raw));
           match result {
@@ -739,7 +740,7 @@ impl HcmFilter {
                   vec![Action::UpstreamConnect {
                     id,
                     cluster: retry_cluster,
-                    options: Box::new(retry_options),
+                    options: connection::boxed_connect_options(retry_options),
                   }]
                 },
                 pooled => {
@@ -787,6 +788,9 @@ impl HcmFilter {
               }),
               Err(bytes) => {
                 envoy.upstream_write(e, &bytes, false);
+                if let Body::Owned(buffer) = bytes {
+                  spare::keep_buffer(buffer);
+                }
               },
             }
           }
@@ -833,7 +837,12 @@ impl HcmFilter {
             Err(bytes) if owned_write(&bytes) => give_owned(bytes, |b, release, ctx| unsafe {
               envoy.inject_write_data_owned(b, release, ctx, false)
             }),
-            Err(bytes) => envoy.inject_write_data(&bytes, false),
+            Err(bytes) => {
+              envoy.inject_write_data(&bytes, false);
+              if let Body::Owned(buffer) = bytes {
+                spare::keep_buffer(buffer);
+              }
+            },
           }
           vec![]
         },
@@ -1153,7 +1162,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
               vec![Action::UpstreamConnect {
                 id,
                 cluster,
-                options: Box::new(options),
+                options: connection::boxed_connect_options(options),
               }],
             );
           }

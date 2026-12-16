@@ -337,7 +337,8 @@ pub struct Http1Server {
   lent_kept: bool,
   eof: bool,
   state: ServerState,
-  pending: Queue<[Option<ServerEvent>; 2]>,
+  /// A read's events: a message's head, its body, and the end of it on its own.
+  pending: Queue<[Option<ServerEvent>; 3]>,
   next_id: StreamId,
   max_headers: usize,
   max_header_bytes: usize,
@@ -1055,8 +1056,9 @@ struct SentRequest {
   framing_header: Option<(&'static [u8], &'static [u8])>,
 }
 
-/// The events decoded from what an upstream connection read, which come one or two at a time.
-type ClientEvents = Queue<[Option<ClientEvent>; 2]>;
+/// The events decoded from what an upstream connection read: a response's head, its body, and the
+/// end of it on its own.
+type ClientEvents = Queue<[Option<ClientEvent>; 3]>;
 
 /// The upstream side: encodes requests and decodes their responses in order.
 pub struct Http1Client {
@@ -3199,6 +3201,30 @@ mod tests {
 
   fn drain_client(c: &mut Http1Client) -> Vec<ClientEvent> {
     std::iter::from_fn(|| c.poll()).collect()
+  }
+
+  #[test]
+  fn a_message_read_at_once_takes_no_allocation_for_its_events() {
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    c.dispatch(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false);
+    let mut events = 0;
+    while c.poll().is_some() {
+      assert!(!c.pending.spilled());
+      events += 1;
+    }
+    assert_eq!(events, 3);
+    let mut s = Http1Server::default();
+    s.dispatch(
+      b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nok",
+      false,
+    );
+    let mut events = 0;
+    while s.poll().is_some() {
+      assert!(!s.pending.spilled());
+      events += 1;
+    }
+    assert_eq!(events, 3);
   }
 
   #[test]

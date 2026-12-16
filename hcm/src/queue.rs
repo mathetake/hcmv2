@@ -76,6 +76,12 @@ impl<T, A: Array<Item = Option<T>>> Queue<A> {
     self.slots[self.head ..].iter().flatten()
   }
 
+  /// Whether the queue took an allocation for its items.
+  #[cfg(test)]
+  pub fn spilled(&self) -> bool {
+    self.slots.spilled()
+  }
+
   pub fn clear(&mut self) {
     self.slots.clear();
     self.head = 0;

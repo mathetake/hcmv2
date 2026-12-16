@@ -52,17 +52,6 @@ struct Stream {
   active: bool,
 }
 
-/// Drops what `b` holds now, and keeps its allocation.
-fn emptied<T>(b: Box<T>) -> Box<MaybeUninit<T>> {
-  let raw = Box::into_raw(b);
-  // SAFETY: `raw` is a live box's, whose value is dropped here once. A `MaybeUninit<T>` has the
-  // layout of a `T`, so the box frees it as it was allocated.
-  unsafe {
-    std::ptr::drop_in_place(raw);
-    Box::from_raw(raw.cast::<MaybeUninit<T>>())
-  }
-}
-
 /// How many allocations of ended streams a worker keeps for the streams that start next on its
 /// connections, as many as a burst of them on a connection may take.
 const SPARE_STREAMS: usize = 128;
@@ -769,7 +758,7 @@ impl Http2Connection {
         self.by_id.remove(&s.id);
       }
       let actions = s.connection.take_action_buffer();
-      keep_spare_stream((emptied(s), actions));
+      keep_spare_stream((crate::spare::emptied(s), actions));
     }
   }
 
@@ -1669,8 +1658,6 @@ impl ConnectionManager {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use std::sync::atomic::AtomicUsize;
-  use std::sync::atomic::Ordering::SeqCst;
 
   #[test]
   fn a_worker_keeps_no_more_spare_streams_than_it_may() {
@@ -1690,29 +1677,5 @@ mod tests {
       assert!(actions.capacity() > i);
     }
     assert!(spare_stream().is_none());
-  }
-
-  #[test]
-  fn an_emptied_box_drops_its_value_at_once_and_holds_the_next() {
-    struct Counted(Arc<AtomicUsize>, u64);
-    impl Drop for Counted {
-      fn drop(&mut self) {
-        self.0.fetch_add(1, SeqCst);
-      }
-    }
-    let drops = Arc::new(AtomicUsize::new(0));
-    let b = Box::new(Counted(drops.clone(), 1));
-    let at = std::ptr::from_ref(&*b) as usize;
-    let spare = emptied(b);
-    assert_eq!(drops.load(SeqCst), 1);
-    let b = Box::write(spare, Counted(drops.clone(), 2));
-    assert_eq!((std::ptr::from_ref(&*b) as usize, b.1), (at, 2));
-    drop(b);
-    assert_eq!(drops.load(SeqCst), 2);
-    // A spare that is never used frees its allocation and drops nothing more.
-    let spare = emptied(Box::new(Counted(drops.clone(), 3)));
-    assert_eq!(drops.load(SeqCst), 3);
-    drop(spare);
-    assert_eq!(drops.load(SeqCst), 3);
   }
 }

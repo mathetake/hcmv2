@@ -246,6 +246,25 @@ pub struct ConfiguredFilter {
 /// Identifies an attempt to get an upstream connection, and the connection it gets.
 pub type UpstreamId = u64;
 
+/// The boxes of connect options a worker keeps, as many as a burst of its streams may ask for.
+const SPARE_CONNECT_OPTIONS: usize = 64;
+
+thread_local! {
+  /// The boxes of connect options that were carried out, for the next ones.
+  static CONNECT_OPTIONS: crate::spare::Spares<ConnectOptions> =
+    const { crate::spare::Spares::new(SPARE_CONNECT_OPTIONS) };
+}
+
+/// `options` in a box, one of those this worker kept if there is one.
+pub fn boxed_connect_options(options: ConnectOptions) -> Box<ConnectOptions> {
+  CONNECT_OPTIONS.with(|s| s.boxed(options))
+}
+
+/// The options of `options`, whose box this worker keeps.
+pub fn unboxed_connect_options(options: Box<ConnectOptions>) -> ConnectOptions {
+  CONNECT_OPTIONS.with(|s| s.unboxed(options))
+}
+
 /// How an upstream connection is had: how the load balancer picks the host, as the router's load
 /// balancer context does, and from which connection pool.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1488,7 +1507,7 @@ impl Connection {
       if has_host {
         info.upstream_transport_failure_reason = Some(transport_failure_reason.to_string());
       } else {
-        info.try_log = None;
+        info.drop_try_log();
       }
       // A retry's cluster may be gone; the stream keeps the info of the cluster it had, unless the
       // retry picked another.
@@ -2348,7 +2367,7 @@ impl Connection {
         let flush_ms = self.shared.settings.router.upstream_log_flush_interval_ms;
         let logged = !upstream_logs(&self.shared, stream.upgrade_chain).is_empty();
         if logged {
-          stream.chain.state_mut().info.try_log = Some(Box::new(TryLog {
+          stream.chain.state_mut().info.try_log = Some(crate::stream::boxed_try_log(TryLog {
             start_ms: self.shared.env.now_millis(),
             start_ns: asked,
             tcp: stream.tunnel,
@@ -2358,7 +2377,7 @@ impl Connection {
         self.actions.push(Action::UpstreamConnect {
           id,
           cluster,
-          options: Box::new(ConnectOptions {
+          options: boxed_connect_options(ConnectOptions {
             hash_key: hash.key,
             retry,
             metadata_match: stream.routes.metadata_match(selected).map(<[u8]>::to_vec),
@@ -3323,11 +3342,11 @@ impl Connection {
       let retry_pending = stream.retry_pending;
       let is_headers = matches!(output, ChainOutput::RequestHeaders { .. });
       // A stream of a multiplexed connection queues its response for the connection's codec.
-      let mut buf = Vec::with_capacity(match output {
-        ChainOutput::RequestHeaders { .. } => 512,
-        ChainOutput::ResponseHeaders { .. } if !multiplexed => 512,
-        _ => 0,
-      });
+      let mut buf = match output {
+        ChainOutput::RequestHeaders { .. } => crate::spare::head_buffer(),
+        ChainOutput::ResponseHeaders { .. } if !multiplexed => crate::spare::head_buffer(),
+        _ => Vec::new(),
+      };
       let mut shadows = None;
       let mut shadow_write = None;
       let mut pieces: Option<(smallvec::SmallVec<[Body; 4]>, Vec<u8>)> = None;

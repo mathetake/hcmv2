@@ -1376,6 +1376,9 @@ fn typed<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Typed<'a>> {
   }
 }
 
+/// The most bytes of a number or an address as text: an IPv6 address with a zone and a port.
+const MOST_ADDRESS_TEXT: usize = 64;
+
 /// A piece's value: bytes, or a number or an address, which a line takes without a string of its
 /// own.
 enum Val<'a> {
@@ -1404,6 +1407,16 @@ impl<'a> Val<'a> {
       Val::Ip(ip) => {
         let _ = write!(out, "{ip}");
       },
+    }
+  }
+
+  /// Gives the value to `sink` as it is.
+  fn put(self, sink: &mut impl Sink<'a>) -> Option<()> {
+    match self {
+      Val::Bytes(b) => sink.bytes(b),
+      Val::Number(n) => sink.number(n),
+      Val::Socket(a) => sink.socket(a),
+      Val::Ip(ip) => sink.ip(ip),
     }
   }
 
@@ -1815,19 +1828,31 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
       pieces,
       max_length,
       accept_empty,
-    } => pieces.iter().find_map(|p| {
-      let v = value(p, ctx)?.into_cow();
-      if v.is_empty() && !accept_empty {
-        return None;
+    } => {
+      for p in pieces {
+        let v = match value(p, ctx) {
+          None => continue,
+          // A number or an address, never empty, goes as it is unless the limit may cut it.
+          Some(v @ (Val::Number(_) | Val::Socket(_) | Val::Ip(_)))
+            if max_length.is_none_or(|l| l >= MOST_ADDRESS_TEXT) =>
+          {
+            return v.put(sink);
+          },
+          Some(v) => v.into_cow(),
+        };
+        if v.is_empty() && !accept_empty {
+          continue;
+        }
+        return sink.bytes(match v {
+          Cow::Borrowed(v) => Cow::Borrowed(truncate(v, *max_length)),
+          Cow::Owned(mut v) => {
+            v.truncate(truncate(&v, *max_length).len());
+            Cow::Owned(v)
+          },
+        });
       }
-      Some(match v {
-        Cow::Borrowed(v) => Cow::Borrowed(truncate(v, *max_length)),
-        Cow::Owned(mut v) => {
-          v.truncate(truncate(&v, *max_length).len());
-          Cow::Owned(v)
-        },
-      })
-    }),
+      None
+    },
     Piece::Nothing => None,
   };
   sink.bytes(bytes?)
@@ -2626,6 +2651,13 @@ pub(crate) mod tests {
         r#"%COALESCE({"operators":["BYTES_RECEIVED"]}):4%|%COALESCE({"operators":["DOWNSTREAM_REMOTE_ADDRESS"]})%"#
       ),
       "1844|255.0.10.100:65535"
+    );
+    // A number or an address goes as it is, unless a limit shorter than its text may cut it.
+    assert_eq!(
+      format(
+        r#"%COALESCE({"operators":["BYTES_RECEIVED"]})%|%COALESCE({"operators":["RESPONSE_CODE"]}):64%|%COALESCE({"operators":["DOWNSTREAM_LOCAL_ADDRESS"]}):63%|%COALESCE({"operators":["DOWNSTREAM_LOCAL_ADDRESS"]}):9%|%COALESCE({"operators":["DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT"]}):100%"#
+      ),
+      "18446744073709551615|200|[fe80::1%3]:80|[fe80::1%|255.0.10.100"
     );
   }
 
