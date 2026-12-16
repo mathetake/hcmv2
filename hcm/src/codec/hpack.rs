@@ -759,90 +759,269 @@ const TREE: [[u16; 2]; 256] = {
   tree
 };
 
-const EMIT: u8 = 1;
-const FAIL: u8 = 2;
-/// A string may end here: what was read since the last byte is a run of fewer than eight ones,
-/// the start of the end-of-string code (Section 5.2).
-const ACCEPT: u8 = 4;
+/// The bits looked at at once.
+const PEEK_BITS: u32 = 12;
+/// The bits of an entry of [`PEEK`] that count the codes it completes, none if the code is longer.
+const COUNT: u32 = 3 << 11;
 
-/// Decodes four bits at a time: for each internal node and the next four bits, the node they lead
-/// to, the byte they complete if any, and flags. No code is shorter than five bits, so four bits
-/// complete at most one.
-const DECODE: [[(u8, u8, u8); 16]; 256] = {
-  let mut accept = [false; 256];
-  let mut node = 0usize;
-  let mut ones = 0;
-  while ones < 8 {
-    accept[node] = true;
-    let next = TREE[node][1];
-    if next >= LEAF {
-      break;
-    }
-    node = next as usize;
-    ones += 1;
-  }
-  let mut table = [[(0u8, 0u8, 0u8); 16]; 256];
-  let mut start = 0;
-  while start < 256 {
-    let mut nibble = 0;
-    while nibble < 16 {
-      let mut node = start;
-      let mut sym = 0u8;
-      let mut flags = 0u8;
-      let mut bit = 4;
-      while bit > 0 {
-        bit -= 1;
-        let next = TREE[node][(nibble >> bit) & 1];
-        if next == 0 || next == LEAF + 256 {
-          flags |= FAIL;
-          break;
-        }
-        if next >= LEAF {
-          sym = (next - LEAF) as u8;
-          flags |= EMIT;
-          node = 0;
-        } else {
-          node = next as usize;
-        }
+/// Decodes the next [`PEEK_BITS`] bits: the one or two codes they start with if they are whole,
+/// as `bits | first code's bits << 6 | count << 11 | first byte << 16 | second byte << 24`, so
+/// that the bits taken are the low six; or else, as the code is longer, the tree node the bits
+/// lead to, as `node << 16`. Codes are five bits or longer, so twelve bits complete at most two.
+const PEEK: [u32; 1 << PEEK_BITS] = {
+  let mut table = [0u32; 1 << PEEK_BITS];
+  let mut bits = 0;
+  while bits < 1 << PEEK_BITS {
+    let mut node = 0usize;
+    let mut used = 0;
+    let mut count = 0u32;
+    let mut syms = [0u32; 2];
+    let mut lens = [0u32; 2];
+    let mut start = 0;
+    while used < PEEK_BITS && count < 2 {
+      let next = TREE[node][(bits >> (PEEK_BITS - 1 - used)) & 1];
+      used += 1;
+      if next == LEAF + 256 {
+        break;
       }
-      if accept[node] {
-        flags |= ACCEPT;
+      if next >= LEAF {
+        syms[count as usize] = (next - LEAF) as u32;
+        lens[count as usize] = used - start;
+        start = used;
+        count += 1;
+        node = 0;
+      } else {
+        node = next as usize;
       }
-      table[start][nibble] = (node as u8, sym, flags);
-      nibble += 1;
     }
-    start += 1;
+    table[bits] = if count == 0 {
+      (node as u32) << 16
+    } else {
+      (lens[0] + lens[1]) | lens[0] << 6 | count << 11 | syms[0] << 16 | syms[1] << 24
+    };
+    bits += 1;
   }
   table
 };
 
-fn huffman_decode(coded: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
-  out.reserve(coded.len() * 8 / 5);
-  let mut node = 0usize;
-  let mut accept = true;
-  for &b in coded {
-    for nibble in [b >> 4, b & 0x0f] {
-      let (next, sym, flags) = DECODE[node][usize::from(nibble)];
-      if flags & FAIL != 0 {
-        return Err(HpackError);
-      }
-      if flags & EMIT != 0 {
-        out.push(sym);
-      }
-      node = usize::from(next);
-      accept = flags & ACCEPT != 0;
+/// The coded bits not yet decoded, from the most significant bit of `acc` on.
+struct Bits<'a> {
+  coded: &'a [u8],
+  /// The next byte of `coded` that `left` does not count.
+  next: usize,
+  acc: u64,
+  /// How many bits at the front of `acc` are of the bytes before `next`.
+  left: u32,
+}
+
+impl Bits<'_> {
+  /// Takes in the eight bytes at `next`, which must be there, leaving at least 56 bits counted
+  /// and all 64 bits of `acc` those that come next.
+  #[inline(always)]
+  fn refill(&mut self) {
+    let word: [u8; 8] = self.coded[self.next .. self.next + 8].try_into().unwrap();
+    self.acc |= u64::from_be_bytes(word) >> self.left;
+    self.next += ((63 - self.left) >> 3) as usize;
+    self.left |= 56;
+  }
+
+  /// Takes in what is left of the last bytes, one at a time, which leaves `acc` past them as it
+  /// is: a code that reaches past them fails or ends the string whatever bits it has there.
+  #[inline(always)]
+  fn refill_end(&mut self) {
+    while self.left <= 56 && self.next < self.coded.len() {
+      self.acc |= u64::from(self.coded[self.next]) << (56 - self.left);
+      self.next += 1;
+      self.left += 8;
     }
   }
-  if accept {
-    Ok(())
-  } else {
-    Err(HpackError)
+
+  /// The byte of the code at the front, longer than [`PEEK_BITS`], or 256 for the end-of-string
+  /// code, and its length, from the node `entry` of [`PEEK`] leads to.
+  #[cold]
+  fn long(&self, entry: u32) -> (u16, u32) {
+    let mut node = (entry >> 16) as usize;
+    let mut len = PEEK_BITS;
+    loop {
+      let next = TREE[node][((self.acc >> (63 - len)) & 1) as usize];
+      len += 1;
+      if next >= LEAF {
+        return (next - LEAF, len);
+      }
+      node = next as usize;
+    }
   }
+
+  #[inline(always)]
+  fn take(&mut self, bits: u32) {
+    self.acc <<= bits;
+    self.left -= bits;
+  }
+}
+
+fn huffman_decode(coded: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
+  // Each table entry writes two bytes, of which the second only counts if the entry completes
+  // two codes; there is room for both, as no code is shorter than five bits.
+  out.reserve(coded.len() * 8 / 5 + 2);
+  let start = out.len();
+  // SAFETY: `start` is the length, within the capacity.
+  let at = unsafe { out.as_mut_ptr().add(start) };
+  let mut len = 0;
+  let mut bits = Bits {
+    coded,
+    next: 0,
+    acc: 0,
+    left: 0,
+  };
+  'refill: while bits.next + 8 <= coded.len() {
+    bits.refill();
+    // A refill leaves at least 56 bits, two entries take at most 24 of them, and no code is longer
+    // than 30 bits. All of them are coded bits.
+    for _ in 0 .. 3 {
+      let entry = PEEK[(bits.acc >> (64 - PEEK_BITS)) as usize];
+      if entry & COUNT == 0 {
+        let (byte, code) = bits.long(entry);
+        if byte == 256 {
+          return Err(HpackError);
+        }
+        // SAFETY: `len` is at most the codes decoded so far, which is within the room reserved.
+        unsafe { at.add(len).write(byte as u8) };
+        len += 1;
+        bits.take(code);
+        continue 'refill;
+      }
+      // SAFETY: as above, with the room for the byte that does not count.
+      unsafe {
+        at.add(len)
+          .cast::<u16>()
+          .write_unaligned((entry >> 16) as u16)
+      };
+      len += ((entry & COUNT) >> 11) as usize;
+      // The low six bits of the entry are the bits it takes, and the shift takes only those.
+      bits.acc = bits.acc.wrapping_shl(entry);
+      bits.left -= entry & 0x3f;
+    }
+  }
+  let mut coded_left = bits.left + (coded.len() - bits.next) as u32 * 8;
+  while coded_left > 0 {
+    bits.refill_end();
+    let entry = PEEK[(bits.acc >> (64 - PEEK_BITS)) as usize];
+    let (taken, count, end_of_string) = if entry & COUNT == 0 {
+      let (byte, code) = bits.long(entry);
+      // SAFETY: as above.
+      unsafe { at.add(len).write(byte as u8) };
+      (code, 1, byte == 256)
+    } else {
+      // SAFETY: as above.
+      unsafe {
+        at.add(len)
+          .cast::<u16>()
+          .write_unaligned((entry >> 16) as u16)
+      };
+      let both = entry & 0x3f;
+      if both <= coded_left {
+        (both, ((entry & COUNT) >> 11) as usize, false)
+      } else {
+        ((entry >> 6) & 0x3f, 1, false)
+      }
+    };
+    if taken > coded_left {
+      // The bits left must be padding: fewer than eight ones, the start of the end-of-string code
+      // (Section 5.2).
+      if coded_left < 8 && bits.acc >> (64 - coded_left) == (1 << coded_left) - 1 {
+        break;
+      }
+      return Err(HpackError);
+    }
+    if end_of_string {
+      return Err(HpackError);
+    }
+    len += count;
+    coded_left -= taken;
+    bits.take(taken);
+  }
+  // SAFETY: the first `len` bytes after `start` were written above, within the room reserved.
+  unsafe { out.set_len(start + len) };
+  Ok(())
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// One bit at a time down the tree, the reference the decoder is checked against.
+  fn decode_bitwise(coded: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
+    let mut node = 0usize;
+    let mut depth = 0;
+    let mut ones = true;
+    for i in 0 .. coded.len() * 8 {
+      let b = usize::from((coded[i / 8] >> (7 - i % 8)) & 1);
+      ones &= b == 1;
+      depth += 1;
+      let next = TREE[node][b];
+      if next >= LEAF {
+        if next == LEAF + 256 {
+          return Err(HpackError);
+        }
+        out.push((next - LEAF) as u8);
+        node = 0;
+        depth = 0;
+        ones = true;
+      } else {
+        node = next as usize;
+      }
+    }
+    if depth < 8 && ones {
+      Ok(())
+    } else {
+      Err(HpackError)
+    }
+  }
+
+  #[test]
+  fn huffman_decoders_agree() {
+    // Every node has both children, which the decoder takes as given.
+    assert!(TREE.iter().flatten().all(|&next| next != 0));
+    let mut seed = 7u64;
+    let mut rnd = move || {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      seed
+    };
+    for round in 0 .. 100_000 {
+      let n = (rnd() % if rnd() % 8 == 0 { 300 } else { 40 }) as usize;
+      let coded: Vec<u8> = if round % 2 == 0 {
+        (0 .. n).map(|_| rnd() as u8).collect()
+      } else {
+        let s: Vec<u8> = (0 .. n)
+          .map(|_| {
+            if rnd() % 8 == 0 {
+              rnd() as u8
+            } else {
+              b'a' + (rnd() % 26) as u8
+            }
+          })
+          .collect();
+        let mut c = Vec::new();
+        huffman_encode(&s, &mut c);
+        if rnd() % 4 == 0 && !c.is_empty() {
+          let i = (rnd() as usize) % c.len();
+          c[i] ^= 1 << (rnd() % 8);
+        }
+        if rnd() % 8 == 0 {
+          c.push(rnd() as u8);
+        }
+        c
+      };
+      let (mut want, mut got) = (Vec::new(), Vec::new());
+      let result = decode_bitwise(&coded, &mut want);
+      assert_eq!(huffman_decode(&coded, &mut got), result, "{coded:02x?}");
+      if result.is_ok() {
+        assert_eq!(got, want, "{coded:02x?}");
+      }
+    }
+  }
 
   fn hex(s: &str) -> Vec<u8> {
     let s: String = s.split_whitespace().collect();
@@ -960,8 +1139,22 @@ mod tests {
     assert_eq!(huffman_decode(&hex("1fff"), &mut out), Err(HpackError));
     // Padding that is not all ones: '0' is 00000, then 000.
     assert_eq!(huffman_decode(&hex("00"), &mut out), Err(HpackError));
-    // The end-of-string code itself.
+    // The end-of-string code itself, and with a string that may end after it.
     assert_eq!(huffman_decode(&hex("ffff ffff"), &mut out), Err(HpackError));
+    assert_eq!(
+      huffman_decode(&hex("ffff fffc 07"), &mut out),
+      Err(HpackError)
+    );
+    // The end-of-string code within a long string, and eight ones of padding after one.
+    let mut coded = Vec::new();
+    huffman_encode(&b"a".repeat(16), &mut coded);
+    let long = coded.clone();
+    coded.extend_from_slice(&hex("ffff fffc"));
+    huffman_encode(&b"a".repeat(32), &mut coded);
+    assert_eq!(huffman_decode(&coded, &mut out), Err(HpackError));
+    let mut coded = long.repeat(2);
+    coded.push(0xff);
+    assert_eq!(huffman_decode(&coded, &mut out), Err(HpackError));
     out.clear();
     assert_eq!(huffman_decode(&hex("07"), &mut out), Ok(()));
     assert_eq!(out, b"0");
