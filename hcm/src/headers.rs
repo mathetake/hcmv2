@@ -362,6 +362,20 @@ impl HeaderMap {
       .map(|e| self.value_of(e))
   }
 
+  /// [`HeaderMap::get_nth`] and [`HeaderMap::count`], in one pass.
+  pub fn nth_and_count(&self, key: &[u8], index: usize) -> (Option<&[u8]>, usize) {
+    let tag = tag_of(key);
+    let mut nth = None;
+    let mut count = 0;
+    for e in self.entries.iter().filter(|e| self.matches(e, tag, key)) {
+      if count == index {
+        nth = Some(self.value_of(e));
+      }
+      count += 1;
+    }
+    (nth, count)
+  }
+
   pub fn get_all(&self, key: &[u8]) -> Vec<&[u8]> {
     let tag = tag_of(key);
     self
@@ -683,6 +697,26 @@ mod tests {
     assert_eq!(h.get(b"a"), Some(&b"v"[..]));
     h.add(b"", b"empty-name");
     assert_eq!(h.get(b""), Some(&b"empty-name"[..]));
+  }
+
+  #[test]
+  fn the_nth_value_and_the_count_come_in_one_pass() {
+    let mut h = HeaderMap::new();
+    assert_eq!(h.nth_and_count(b"x-foo", 0), (None, 0));
+    h.add(b"X-Foo", b"1");
+    h.add(b"x-bar", b"b");
+    h.add(b"x-foo", b"2");
+    h.add(b"x-fo", b"short");
+    for index in 0 .. 3 {
+      assert_eq!(
+        h.nth_and_count(b"X-FOO", index),
+        (h.get_nth(b"x-foo", index), h.count(b"x-foo")),
+        "{index}"
+      );
+    }
+    assert_eq!(h.nth_and_count(b"x-foo", 1), (Some(&b"2"[..]), 2));
+    assert_eq!(h.nth_and_count(b"x-foo", 2), (None, 2));
+    assert_eq!(h.nth_and_count(b"x-missing", 0), (None, 0));
   }
 
   #[test]

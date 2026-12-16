@@ -188,11 +188,12 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_header(
     let Some(map) = header_kind(header_type).and_then(|k| s.headers(k)) else {
       return (NULL_BUFFER, 0);
     };
-    let value = map
-      .get_nth(key, index)
-      .map(envoy_buffer)
-      .unwrap_or(NULL_BUFFER);
-    (value, map.count(key))
+    let (value, count) = if optional_size.is_null() {
+      (map.get_nth(key, index), 0)
+    } else {
+      map.nth_and_count(key, index)
+    };
+    (value.map(envoy_buffer).unwrap_or(NULL_BUFFER), count)
   });
   if !result.is_null() {
     *result = found;
@@ -3153,6 +3154,25 @@ mod tests {
         std::ptr::null_mut()
       ));
       assert!(out.ptr.is_null());
+      assert!(envoy_dynamic_module_v2_callback_http_get_header(
+        obj,
+        0,
+        buf(b"x-a"),
+        &mut out,
+        0,
+        std::ptr::null_mut()
+      ));
+      assert_eq!(to_vec(out), b"1");
+      size = 0;
+      assert!(!envoy_dynamic_module_v2_callback_http_get_header(
+        obj,
+        0,
+        buf(b"x-a"),
+        &mut out,
+        5,
+        &mut size
+      ));
+      assert_eq!(size, 2, "the count comes with an index past the values");
       // Response headers don't exist yet.
       assert!(!envoy_dynamic_module_v2_callback_http_get_header(
         obj,
