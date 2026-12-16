@@ -71,13 +71,17 @@ impl Drop for LentChunk {
   }
 }
 
+/// How many chunks a read has at most for [`Lent::find`] to look through each of them.
+const SCANNED: usize = 16;
+
 /// The read being handled, which pieces are lent from.
 struct Lent {
   source: ReadSource,
   /// Where each chunk started when the read was lent, and how long it was.
   chunks: SmallVec<[(usize, usize); 8]>,
   /// The chunks in the order of where they start, to find the one a piece is in, once a piece is
-  /// in neither the chunk the last one was in nor the one after.
+  /// in neither the chunk the last one was in nor the one after, of a read of more than
+  /// [`SCANNED`] chunks.
   by_address: std::cell::OnceCell<SmallVec<[(usize, usize); 8]>>,
   /// The chunk the last piece looked for is in: the next piece is mostly in it or the one after.
   hint: Cell<usize>,
@@ -113,6 +117,32 @@ impl Lent {
         }
       }
     }
+    let index = if self.chunks.len() <= SCANNED {
+      self.scan(at, end)
+    } else {
+      self.search(at, end)
+    }?;
+    self.hint.set(index);
+    Some(index)
+  }
+
+  /// [`Lent::find`] through each chunk, as a read of a few chunks is cheaper to look through than
+  /// to sort.
+  fn scan(&self, at: usize, end: usize) -> Option<usize> {
+    let mut ending = None;
+    for (index, &(start, len)) in self.chunks.iter().enumerate() {
+      if len > 0 && start <= at && end <= start + len {
+        if at < start + len {
+          return Some(index);
+        }
+        ending = Some(index);
+      }
+    }
+    ending
+  }
+
+  /// [`Lent::find`] through the chunks in the order of where they start.
+  fn search(&self, at: usize, end: usize) -> Option<usize> {
     let by_address = self.by_address.get_or_init(|| {
       let mut by_address: SmallVec<[(usize, usize); 8]> = self
         .chunks
@@ -127,10 +157,7 @@ impl Lent {
     let after = by_address.partition_point(|&(start, _)| start <= at);
     let &(_, index) = by_address.get(after.checked_sub(1)?)?;
     let (start, len) = self.chunks[index];
-    (end <= start + len).then(|| {
-      self.hint.set(index);
-      index
-    })
+    (end <= start + len).then_some(index)
   }
 
   fn read(&mut self) -> Rc<LentRead> {
@@ -836,7 +863,12 @@ pub(crate) mod tests {
       (0, 100),
     ]
     .iter()
-    .map(|&(a, b)| lent.find(at(a), at(b)))
+    .map(|&(a, b)| {
+      let found = lent.find(at(a), at(b));
+      assert_eq!(found, lent.search(at(a), at(b)), "{a}..{b}");
+      assert_eq!(found, lent.scan(at(a), at(b)), "{a}..{b}");
+      found
+    })
     .collect();
     assert_eq!(
       found,
@@ -855,6 +887,31 @@ pub(crate) mod tests {
         Some(1),
       ]
     );
+  }
+
+  #[test]
+  fn the_chunk_of_a_piece_is_found_among_more_chunks_than_are_scanned() {
+    let buf = [0u8; 400];
+    let at = |i: usize| buf.as_ptr() as usize + i;
+    // Chunks of ten bytes, from the last to the first, and an empty one between each.
+    let chunks: Vec<(*const u8, usize)> = (0 .. 20)
+      .rev()
+      .flat_map(|i| [(buf[i * 10 ..].as_ptr(), 10), (buf[i * 10 ..].as_ptr(), 0)])
+      .collect();
+    assert!(chunks.len() > SCANNED);
+    let lent = Lent::new(ReadSource::Downstream, &chunks);
+    let found: Vec<Option<usize>> = [
+      (0, 5),
+      (195, 200),
+      (10, 10),
+      (200, 200),
+      (55, 65),
+      (200, 201),
+    ]
+    .iter()
+    .map(|&(a, b)| lent.find(at(a), at(b)))
+    .collect();
+    assert_eq!(found, [Some(38), Some(0), Some(36), Some(0), None, None]);
   }
 
   #[test]
