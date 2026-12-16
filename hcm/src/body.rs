@@ -769,16 +769,22 @@ impl Body {
     }
   }
 
-  /// The body as its pieces, each a body of its own, without joining them.
-  pub fn into_parts(self) -> impl Iterator<Item = Body> {
-    let (one, many) = match self {
-      Body::Pieces(p) => (
-        None,
-        Some(p.into_inner().take_parts().into_iter().map(Body::Shared)),
-      ),
-      one => (Some(one), None),
-    };
-    one.into_iter().chain(many.into_iter().flatten())
+  /// Puts the body's pieces at the end of `parts`, none of them copied, and leaves the vector of
+  /// pieces that spilled to the worker.
+  pub fn put_parts(self, parts: &mut SmallVec<[Bytes; 8]>) {
+    match self {
+      Body::Pieces(p) => {
+        let mut mine = p.into_inner().take_parts();
+        reserve_parts(parts, mine.len());
+        parts.extend(mine.drain(..));
+        keep_parts(mine);
+      },
+      one if one.is_empty() => {},
+      one => {
+        reserve_parts(parts, 1);
+        parts.push(one.into_bytes());
+      },
+    }
   }
 
   /// A body of `parts`, in order, none of them copied.
@@ -1318,6 +1324,22 @@ pub(crate) mod tests {
   }
 
   #[test]
+  fn pieces_put_into_other_parts_leave_their_vector_to_the_worker() {
+    let mut nine = Body::default();
+    for i in 0 .. 9u8 {
+      nine.append(Body::from(Bytes::from(vec![i])));
+    }
+    let mut out = SmallVec::with_capacity(16);
+    nine.put_parts(&mut out);
+    assert_eq!(out.len(), 9);
+    assert_eq!(kept_parts(), 1);
+    let mut few = SmallVec::new();
+    Body::from_parts(out).put_parts(&mut few);
+    assert!(few.spilled(), "the parts take the vector kept");
+    assert_eq!((few.len(), kept_parts()), (9, 1));
+  }
+
+  #[test]
   fn a_moved_write_of_many_pieces_leaves_their_vector_to_the_worker() {
     let read = b"abcdefghij".to_vec();
     let ((before, after, given), _) = reading(ReadSource::Downstream, &[&read], || {
@@ -1615,7 +1637,8 @@ pub(crate) mod tests {
     assert_eq!(kept(), 1, "a dropped body's box");
     let next = two();
     assert_eq!(kept(), 0);
-    let parts: Vec<Body> = next.into_parts().collect();
+    let mut parts = SmallVec::new();
+    next.put_parts(&mut parts);
     assert_eq!(
       (parts.len(), kept()),
       (2, 1),
@@ -1680,15 +1703,19 @@ pub(crate) mod tests {
     more.append(body.clone());
     assert_eq!(more.parts().count(), 6);
     assert_eq!(more, b"abcdefabcdef");
-    let parts: Vec<Body> = more.into_parts().collect();
-    assert_eq!(parts.len(), 6);
-    assert!(parts.iter().all(|p| matches!(p, Body::Shared(_))));
+    let mut parts = smallvec::smallvec![Bytes::from_static(b"x")];
+    more.put_parts(&mut parts);
+    assert_eq!(parts.len(), 7);
+    assert_eq!(Body::from_parts(parts), b"xabcdefabcdef");
     assert_eq!(body.clone().into_vec(), b"abcdef");
     assert_eq!(body.clone().into_bytes(), &b"abcdef"[..]);
     body.make_mut().push(b'g');
     assert!(matches!(&body, Body::Owned(v) if v == b"abcdefg"));
-    let one: Vec<Body> = Body::from(b"z".to_vec()).into_parts().collect();
-    assert_eq!(one, [Body::from(b"z".to_vec())]);
+    let mut one = SmallVec::new();
+    Body::from(b"z".to_vec()).put_parts(&mut one);
+    Body::default().put_parts(&mut one);
+    Body::from(Bytes::new()).put_parts(&mut one);
+    assert_eq!(one.as_slice(), [Bytes::from_static(b"z")]);
     assert_eq!(Body::default().parts().count(), 0);
     assert_eq!(Body::from(Bytes::new()).parts().count(), 0);
   }

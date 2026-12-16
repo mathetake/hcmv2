@@ -209,7 +209,7 @@ impl Wire {
     for (end, piece) in self.pieces.drain(..) {
       parts.push(out.slice(at .. end));
       at = end;
-      parts.extend(piece.into_parts().map(Body::into_bytes));
+      piece.put_parts(&mut parts);
     }
     parts.push(out.slice(at ..));
     smallvec::smallvec![Body::from_parts(parts)]
