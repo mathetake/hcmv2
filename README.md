@@ -35,8 +35,9 @@ with response flags, byte counts and timings, as the HTTP connection manager and
 and router do: runtime fractions, weighted cluster weights, retry keys, access log filters, path
 settings and the reloadable features of the code it mirrors. Envoy serves runtime to dynamic modules
 only on its main thread, so HCM v2 reads the keys there and refreshes them as workers use them.
-Network filters have no timer ABI, so timers run on a thread of the module that wakes the filter through
-its scheduler, on the filter's worker thread.
+A connection's timers use its network filter's Envoy timer, on its worker thread. HTTP filters have no
+timer ABI, so the fault and ext_proc filters' timers run on a thread of the module that wakes the filter
+through its scheduler, on the filter's worker thread.
 [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) lists where it behaves differently from Envoy's HTTP
 connection manager.
 
