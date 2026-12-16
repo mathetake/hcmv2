@@ -399,7 +399,7 @@ pub fn encode_data(framing: Framing, data: &[u8], end_stream: bool, out: &mut Ve
     Framing::Chunked => {
       if !data.is_empty() {
         out.reserve(data.len() + 24);
-        out.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
+        let _ = write!(out, "{:x}\r\n", data.len());
         out.extend_from_slice(data);
         out.extend_from_slice(b"\r\n");
       }
@@ -423,13 +423,21 @@ pub fn frame_data(
 ) -> bool {
   match framing {
     Framing::Chunked => {
+      // The framing goes in buffers the worker keeps, which come back once written: the tail has
+      // room for the next chunk's size line, which then goes with this chunk's end.
+      let kept = |b: &mut Vec<u8>| {
+        if b.capacity() == 0 {
+          *b = crate::spare::head_buffer();
+        }
+      };
       if len > 0 {
+        kept(head);
         let _ = write!(head, "{len:x}\r\n");
-        // Room for the next chunk's size line, which then goes with this chunk's end.
-        tail.reserve(24);
+        kept(tail);
         tail.extend_from_slice(b"\r\n");
       }
       if end_stream {
+        kept(tail);
         tail.extend_from_slice(b"0\r\n\r\n");
       }
       true
@@ -786,6 +794,51 @@ mod tests {
       d.decode(&mut buf, false).map(|e| e.into_vec()),
       Ok(vec![data(b"y", false), data(b"", true)])
     );
+  }
+
+  #[test]
+  fn the_framing_of_a_chunk_goes_in_buffers_the_worker_keeps() {
+    use crate::spare::{keep_buffer, kept_buffers};
+    for _ in 0 .. 3 {
+      keep_buffer(Vec::with_capacity(crate::spare::HEAD_BUFFER));
+    }
+    let (mut head, mut tail) = (Vec::new(), Vec::new());
+    assert!(frame_data(
+      Framing::Chunked,
+      0x4000,
+      false,
+      &mut head,
+      &mut tail
+    ));
+    assert_eq!((&head[..], &tail[..]), (&b"4000\r\n"[..], &b"\r\n"[..]));
+    assert!(head.capacity() >= crate::spare::HEAD_BUFFER);
+    assert!(tail.capacity() >= crate::spare::HEAD_BUFFER);
+    assert_eq!(kept_buffers(), 1);
+
+    // The end of the body alone has no head.
+    let (mut head, mut tail) = (Vec::new(), Vec::new());
+    assert!(frame_data(Framing::Chunked, 0, true, &mut head, &mut tail));
+    assert_eq!((head.capacity(), &tail[..]), (0, &b"0\r\n\r\n"[..]));
+    assert_eq!(kept_buffers(), 0);
+
+    // What has room already takes no buffer.
+    let (mut head, mut tail) = (Vec::with_capacity(8), Vec::with_capacity(8));
+    assert!(frame_data(Framing::Chunked, 1, true, &mut head, &mut tail));
+    assert_eq!(
+      (&head[..], &tail[..]),
+      (&b"1\r\n"[..], &b"\r\n0\r\n\r\n"[..])
+    );
+    assert_eq!(head.capacity(), 8);
+    let (mut head, mut tail) = (Vec::new(), Vec::new());
+    assert!(frame_data(
+      Framing::Length(9),
+      9,
+      true,
+      &mut head,
+      &mut tail
+    ));
+    assert!(!frame_data(Framing::None, 9, true, &mut head, &mut tail));
+    assert_eq!((head.capacity(), tail.capacity()), (0, 0));
   }
 
   #[test]

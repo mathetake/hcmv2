@@ -643,11 +643,16 @@ impl Http2Connection {
         },
       }
     }
-    for index in std::mem::take(&mut self.reading) {
+    let mut reading = std::mem::take(&mut self.reading);
+    for &index in &reading {
       if let Some(s) = self.streams.get_mut(&index) {
         let actions = s.connection.end_read();
         self.settle(index, actions);
       }
+    }
+    if self.reading.is_empty() {
+      reading.clear();
+      self.reading = reading;
     }
     if !self.closed && self.codec.is_closed() {
       self.close(true);
