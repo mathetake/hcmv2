@@ -204,7 +204,7 @@ impl Wire {
     if self.pieces.is_empty() {
       return smallvec::smallvec![Body::Shared(out)];
     }
-    let mut parts = SmallVec::with_capacity(2 * self.pieces.len() + 1);
+    let mut parts = crate::body::parts_with_capacity(2 * self.pieces.len() + 1);
     let mut at = 0;
     for (end, piece) in self.pieces.drain(..) {
       parts.push(out.slice(at .. end));

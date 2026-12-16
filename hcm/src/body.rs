@@ -421,14 +421,14 @@ pub fn moved(
     let Some(last) = last else {
       return Err(body);
     };
-    let parts: SmallVec<[Bytes; 8]> = match body {
+    let mut parts: SmallVec<[Bytes; 8]> = match body {
       Body::Shared(b) => smallvec::smallvec![b],
-      Body::Pieces(p) => p.into_inner().parts,
+      Body::Pieces(p) => p.into_inner().take_parts(),
       Body::Owned(_) => unreachable!(),
     };
     let mut pieces = SmallVec::new();
     let mut owned = SmallVec::new();
-    for (part, place) in parts.into_iter().zip(&places) {
+    for (part, place) in parts.drain(..).zip(&places) {
       pieces.push(abi::envoy_dynamic_module_type_module_buffer {
         ptr: part.as_ptr() as *const _ as *mut _,
         length: part.len(),
@@ -437,6 +437,7 @@ pub fn moved(
         owned.push(part);
       }
     }
+    keep_parts(parts);
     // What refers to the chunks up to the last piece, other than this write, keeps them.
     for owner in lent.owners.iter_mut().take(last.0 + 1) {
       drop(owner.take());
@@ -452,7 +453,7 @@ pub fn moved(
     TAKES.with(|t| t.set(t.get() + 1));
     lent.take(take);
     let mut owned = owned.into_iter();
-    let mut parts = SmallVec::new();
+    let mut parts = parts_with_capacity(pieces.len());
     for (piece, place) in pieces.iter().zip(places) {
       let part = match place {
         None => owned.next(),
@@ -547,6 +548,65 @@ impl Spare for Pieces {
   }
 }
 
+/// The vectors of parts that spilled a worker keeps, as many as a burst of streams of many
+/// messages asks for.
+const SPARE_SPILLED_PARTS: usize = 64;
+
+/// The most parts a kept vector has room for, so that the vector of a long body does not stay.
+const MOST_PARTS: usize = 64;
+
+thread_local! {
+  /// The vectors of parts that spilled out of bodies that went, for the next bodies.
+  static SPILLED_PARTS: crate::spare::Shelf<Vec<Bytes>> =
+    const { crate::spare::Shelf::new(SPARE_SPILLED_PARTS) };
+}
+
+/// Room for `n` parts: inline for a few, or else in a vector the worker kept if there is one.
+pub(crate) fn parts_with_capacity(n: usize) -> SmallVec<[Bytes; 8]> {
+  if n <= 8 {
+    return SmallVec::new();
+  }
+  match SPILLED_PARTS.try_with(crate::spare::Shelf::take) {
+    Ok(Some(mut kept)) => {
+      kept.reserve(n);
+      SmallVec::from_vec(kept)
+    },
+    _ => SmallVec::with_capacity(n.next_power_of_two()),
+  }
+}
+
+/// Makes room for `more` parts, in a vector the worker kept if they spill.
+fn reserve_parts(parts: &mut SmallVec<[Bytes; 8]>, more: usize) {
+  let n = parts.len() + more;
+  if n <= parts.capacity() {
+    return;
+  }
+  if parts.spilled() {
+    parts.reserve(more);
+  } else {
+    let mut room = parts_with_capacity(n);
+    room.extend(parts.drain(..));
+    *parts = room;
+  }
+}
+
+/// Keeps the vector of parts that spilled, for the next parts that do, unless it is long.
+pub(crate) fn keep_parts(parts: SmallVec<[Bytes; 8]>) {
+  if !parts.spilled() || parts.capacity() > MOST_PARTS {
+    return;
+  }
+  let mut kept = parts.into_vec();
+  // The parts go before the vectors are borrowed, as their owners may go back to the worker too.
+  kept.clear();
+  let _ = SPILLED_PARTS.try_with(|s| s.keep(kept));
+}
+
+/// How many vectors of parts this worker keeps.
+#[cfg(test)]
+fn kept_parts() -> usize {
+  SPILLED_PARTS.with(crate::spare::Shelf::kept)
+}
+
 /// Two or more pieces, none of them empty.
 pub struct Pieces {
   /// As many as Envoy reads into at once inline.
@@ -576,7 +636,18 @@ impl Clone for Pieces {
   }
 }
 
+impl Drop for Pieces {
+  fn drop(&mut self) {
+    keep_parts(std::mem::take(&mut self.parts));
+  }
+}
+
 impl Pieces {
+  /// The parts, which the pieces give up.
+  fn take_parts(mut self) -> SmallVec<[Bytes; 8]> {
+    std::mem::take(&mut self.parts)
+  }
+
   fn join(&self) -> &[u8] {
     self.joined.get_or_init(|| {
       JOINS.with(|j| j.set(j.get() + 1));
@@ -588,8 +659,8 @@ impl Pieces {
     })
   }
 
-  fn into_vec(self) -> Vec<u8> {
-    match self.joined.into_inner() {
+  fn into_vec(mut self) -> Vec<u8> {
+    match self.joined.take() {
       Some(joined) => joined.into_vec(),
       None => {
         JOINS.with(|j| j.set(j.get() + 1));
@@ -703,7 +774,7 @@ impl Body {
     let (one, many) = match self {
       Body::Pieces(p) => (
         None,
-        Some(p.into_inner().parts.into_iter().map(Body::Shared)),
+        Some(p.into_inner().take_parts().into_iter().map(Body::Shared)),
       ),
       one => (Some(one), None),
     };
@@ -739,7 +810,8 @@ impl Body {
         left -= pieces.parts[whole].len();
         whole += 1;
       }
-      let mut front: SmallVec<[Bytes; 8]> = pieces.parts.drain(.. whole).collect();
+      let mut front = parts_with_capacity(whole + 1);
+      front.extend(pieces.parts.drain(.. whole));
       if left > 0 {
         front.push(pieces.parts[0].split_to(left));
       }
@@ -779,8 +851,22 @@ impl Body {
     };
     pieces.len += other.len();
     match other {
-      Body::Pieces(p) => pieces.parts.extend(p.into_inner().parts),
-      one => pieces.parts.push(one.into_bytes()),
+      Body::Pieces(p) => {
+        let mut parts = p.into_inner().take_parts();
+        if !pieces.parts.spilled() && parts.capacity() >= parts.len() + pieces.parts.len() {
+          // The parts that spilled have room for these before them.
+          parts.insert_many(0, pieces.parts.drain(..));
+          pieces.parts = parts;
+        } else {
+          reserve_parts(&mut pieces.parts, parts.len());
+          pieces.parts.extend(parts.drain(..));
+          keep_parts(parts);
+        }
+      },
+      one => {
+        reserve_parts(&mut pieces.parts, 1);
+        pieces.parts.push(one.into_bytes());
+      },
     }
     *self = Body::Pieces(pieces);
   }
@@ -1232,6 +1318,23 @@ pub(crate) mod tests {
   }
 
   #[test]
+  fn a_moved_write_of_many_pieces_leaves_their_vector_to_the_worker() {
+    let read = b"abcdefghij".to_vec();
+    let ((before, after, given), _) = reading(ReadSource::Downstream, &[&read], || {
+      let mut body = Body::default();
+      for i in 0 .. read.len() {
+        body.append(Body::lent(&read[i .. i + 1]));
+        body.append(Body::from(&b"|"[..]));
+      }
+      let before = kept_parts();
+      let moved = moved(body, handed_over).ok().unwrap();
+      let after = kept_parts();
+      (before, after, give(moved, true).0.len())
+    });
+    assert_eq!((after, given), (before + 1, 20));
+  }
+
+  #[test]
   fn only_a_long_piece_of_the_modules_needs_a_release() {
     let read = b"HEAD body".to_vec();
     for len in [ENVOY_COPIES_BELOW - 1, ENVOY_COPIES_BELOW] {
@@ -1361,6 +1464,75 @@ pub(crate) mod tests {
     assert!(matches!(body, Body::Owned(_)));
     assert_eq!(body, b"bcd");
     assert_eq!(read, &b"abc"[..]);
+  }
+
+  #[test]
+  fn parts_that_spill_take_the_vector_of_parts_that_went() {
+    let piece = |i: usize| Body::from(Bytes::from(vec![i as u8; 3]));
+    let pieces = |n: usize| {
+      let mut b = Body::default();
+      for i in 0 .. n {
+        b.append(piece(i));
+      }
+      b
+    };
+    let spilled = |b: &Body| match b {
+      Body::Pieces(p) => p.parts.spilled().then(|| p.parts.as_ptr()),
+      _ => None,
+    };
+    let a = pieces(9);
+    let at = spilled(&a).unwrap();
+    assert_eq!(kept_parts(), 0);
+    drop(a);
+    assert_eq!(kept_parts(), 1);
+    let mut b = pieces(8);
+    assert_eq!(
+      (spilled(&b), kept_parts()),
+      (None, 1),
+      "parts that fit take none"
+    );
+    b.append(piece(8));
+    assert_eq!((spilled(&b), kept_parts()), (Some(at), 0));
+    let expected: Vec<u8> = (0 .. 9u8).flat_map(|i| [i; 3]).collect();
+    assert_eq!(b.parts().flatten().copied().collect::<Vec<u8>>(), expected);
+    let mut c = pieces(2);
+    c.append(b);
+    assert_eq!(kept_parts(), 0, "the parts appended took the vector");
+    assert_eq!(c.len(), 33);
+    keep_parts(SmallVec::with_capacity(16));
+    let front = c.split_to(30);
+    assert_eq!((front.len(), c.len()), (30, 3));
+    assert!(spilled(&front).is_some());
+    assert_eq!(
+      kept_parts(),
+      1,
+      "the front took one, and the one part left leaves its own"
+    );
+    drop((c, front));
+    assert_eq!(kept_parts(), 2);
+    let (mut d, e) = (pieces(9), pieces(9));
+    assert_eq!(kept_parts(), 0);
+    d.append(e);
+    assert_eq!(d.len(), 54);
+    assert_eq!(d.parts().count(), 18);
+    assert_eq!(kept_parts(), 1, "the parts appended leave their vector");
+    drop(d);
+    assert_eq!(kept_parts(), 2);
+    assert_eq!(pieces(10).into_vec().len(), 30);
+    assert_eq!(kept_parts(), 2, "joined parts leave their vector");
+    drop(pieces(MOST_PARTS + 1));
+    assert_eq!(kept_parts(), 1, "the vector a long body grew is not kept");
+    drop(pieces(8));
+    assert_eq!(kept_parts(), 1, "nor parts inline");
+    for _ in 0 .. SPARE_SPILLED_PARTS + 1 {
+      keep_parts(SmallVec::with_capacity(9));
+    }
+    assert_eq!(kept_parts(), SPARE_SPILLED_PARTS, "no more are kept");
+    keep_parts(SmallVec::new());
+    let room = parts_with_capacity(9);
+    assert!(room.spilled() && room.capacity() >= 9);
+    assert_eq!(kept_parts(), SPARE_SPILLED_PARTS - 1);
+    assert!(!parts_with_capacity(8).spilled());
   }
 
   #[test]
