@@ -17809,6 +17809,56 @@ mod tests {
     }
 
     #[test]
+    fn a_backed_up_connection_pauses_its_many_streams_in_the_order_they_opened() {
+      let mut c = manager();
+      c.start();
+      let mut client = TestClient::new();
+      let ids: Vec<UpstreamId> = (1 ..= 24u64).map(|i| (i << 32) + 1).collect();
+      let mut responses = Vec::new();
+      for (i, id) in ids.iter().enumerate() {
+        responses.push(client.request(get(&format!("/{i}")), true));
+        exchange(&mut c, &mut client);
+        c.on_upstream_ready(*id);
+        deliver(c.on_upstream_data(*id, PARTIAL, false), &mut client);
+      }
+      let a = deliver(c.on_downstream_watermark(true), &mut client);
+      let disables: Vec<String> = ids.iter().map(|id| format!("UPDISABLE{id}")).collect();
+      assert_eq!(upstream_reads(&a), disables);
+      let a = deliver(c.on_downstream_watermark(false), &mut client);
+      let enables: Vec<String> = ids.iter().map(|id| format!("UPENABLE{id}")).collect();
+      assert_eq!(upstream_reads(&a), enables);
+    }
+
+    #[test]
+    fn the_tunnels_a_drain_ends_are_reset_the_newest_first() {
+      let mut c = drained_manager();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let mut client = TestClient::new();
+      let ids: Vec<UpstreamId> = (1 ..= 12u64).map(|i| (i << 32) + 1).collect();
+      let mut tunnels = Vec::new();
+      let mut a = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        for id in &ids {
+          tunnels.push(client.request(extended_connect("websocket"), false));
+          exchange(&mut c, &mut client);
+          let up = sent_upstream(&c.on_upstream_ready(*id), *id);
+          deliver(c.on_upstream_data(*id, &switched(&up), false), &mut client);
+        }
+        let proactive = timer(&c.on_drain(2000), 2000).unwrap();
+        let drain = timer(&c.on_timer(proactive), 10).unwrap();
+        a = c.on_timer(drain);
+      });
+      let closes: Vec<String> = text(&a)
+        .into_iter()
+        .filter(|t| t.starts_with("UPCLOSE"))
+        .collect();
+      let newest_first: Vec<String> = ids.iter().rev().map(|id| format!("UPCLOSE{id}")).collect();
+      assert_eq!(closes, newest_first, "{:?}", text(&a));
+    }
+
+    #[test]
     fn a_backed_up_connection_pauses_its_streams_and_the_streams_that_open_meanwhile() {
       let mut c = manager();
       c.start();

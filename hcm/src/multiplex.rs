@@ -22,7 +22,6 @@ use crate::request_headers::DownstreamConnection;
 use crate::stats::Stat;
 use crate::timers::Wake;
 use smallvec::SmallVec;
-use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
@@ -94,7 +93,7 @@ struct Hub {
   host: Option<Arc<UpstreamHost>>,
   local: Option<std::net::SocketAddr>,
   session: Http2Session,
-  users: Vec<UpstreamId>,
+  users: SmallVec<[UpstreamId; 8]>,
   /// The users that read disabled the connection.
   read_disabled: Vec<UpstreamId>,
 }
@@ -102,8 +101,9 @@ struct Hub {
 pub struct Http2Connection {
   shared: Arc<Shared>,
   codec: Http2Server,
-  /// The streams' connections by index, boxed, as they are large, for the map to move pointers.
-  streams: BTreeMap<u64, Box<Stream>>,
+  /// The streams' connections by index, boxed, as they are large, for the map to move pointers. A
+  /// map that keeps its table, as a tree allocates and frees nodes while streams come and go.
+  streams: IdMap<u64, Box<Stream>>,
   /// The streams by the codec's id.
   by_id: IdMap<StreamId, u64>,
   /// How many streams wait for their upstream connection, and how many are going.
@@ -162,7 +162,7 @@ impl Http2Connection {
     let mut c = Self {
       codec: Http2Server::new(&shared.settings.http2),
       shared,
-      streams: BTreeMap::new(),
+      streams: IdMap::default(),
       by_id: IdMap::default(),
       awaiting: 0,
       active: 0,
@@ -311,7 +311,7 @@ impl Http2Connection {
               host,
               local,
               session,
-              users: vec![id],
+              users: smallvec::smallvec![id],
               read_disabled: Vec::new(),
             },
           );
@@ -355,11 +355,11 @@ impl Http2Connection {
   }
 
   /// The streams on the shared connection `hub`, those that heard of an event before.
-  fn users_of(&self, hub: UpstreamId) -> Vec<UpstreamId> {
+  fn users_of(&self, hub: UpstreamId) -> SmallVec<[UpstreamId; 32]> {
     self
       .hubs
       .get(&hub)
-      .map(|h| h.users.clone())
+      .map(|h| h.users.iter().copied().collect())
       .unwrap_or_default()
   }
 
@@ -420,8 +420,7 @@ impl Http2Connection {
   /// hears of it, and the streams that open meanwhile hear of it as they open.
   pub fn on_downstream_watermark(&mut self, above: bool) -> Vec<Action> {
     self.downstream_above = above;
-    let indexes: Vec<u64> = self.streams.keys().copied().collect();
-    for index in indexes {
+    for index in self.indexes() {
       if let Some(s) = self.streams.get_mut(&index) {
         let actions = s.connection.on_downstream_watermark(above);
         self.settle(index, actions);
@@ -446,8 +445,7 @@ impl Http2Connection {
   }
 
   pub fn poll(&mut self) -> Vec<Action> {
-    let indexes: Vec<u64> = self.streams.keys().copied().collect();
-    for i in indexes {
+    for i in self.indexes() {
       if let Some(s) = self.streams.get_mut(&i) {
         let actions = s.connection.poll();
         self.settle(i, actions);
@@ -536,7 +534,7 @@ impl Http2Connection {
   pub fn on_close(&mut self) -> Vec<Action> {
     self.closed = true;
     // `resetAllStreams` takes the newest stream first.
-    for (_, mut s) in self.clear_streams().into_iter().rev() {
+    for (_, mut s) in self.clear_streams() {
       s.connection.on_downstream_connection_end();
       let actions = match self.abort_reason {
         Some(reason) => s.connection.on_local_close(reason),
@@ -765,11 +763,21 @@ impl Http2Connection {
     }
   }
 
-  fn clear_streams(&mut self) -> BTreeMap<u64, Box<Stream>> {
+  /// The streams, which the connection forgets, the newest first.
+  fn clear_streams(&mut self) -> Vec<(u64, Box<Stream>)> {
     self.by_id.clear();
     self.awaiting = 0;
     self.active = 0;
-    std::mem::take(&mut self.streams)
+    let mut streams: Vec<_> = self.streams.drain().collect();
+    streams.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+    streams
+  }
+
+  /// The indexes of the streams, the oldest first.
+  fn indexes(&self) -> SmallVec<[u64; 16]> {
+    let mut indexes: SmallVec<[u64; 16]> = self.streams.keys().copied().collect();
+    indexes.sort_unstable();
+    indexes
   }
 
   /// Takes what the stream at `index` did: its response goes to the codec, and a stream that
@@ -1162,13 +1170,13 @@ impl Http2Connection {
   /// `resetTunnelingStreams`: the upgraded and `CONNECT` streams, which a `GOAWAY` does not end,
   /// are reset, the newest first.
   fn reset_tunnels(&mut self) {
-    let tunnels: Vec<u64> = self
+    let mut tunnels: SmallVec<[u64; 8]> = self
       .streams
       .iter()
-      .rev()
       .filter(|(_, s)| s.connection.is_tunneling())
       .map(|(i, _)| *i)
       .collect();
+    tunnels.sort_unstable_by(|a, b| b.cmp(a));
     for index in tunnels {
       if let Some(s) = self.streams.get_mut(&index) {
         let actions = s.connection.reset_tunnel();
@@ -1247,7 +1255,7 @@ impl Http2Connection {
     }
     self.flush();
     self.actions.push(Action::Close { delayed });
-    for (_, mut s) in self.clear_streams().into_iter().rev() {
+    for (_, mut s) in self.clear_streams() {
       let actions = s.connection.on_connection_close();
       self.parked.extend(s.connection.take_all_parked());
       self.keep(None, actions);

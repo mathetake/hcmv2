@@ -445,6 +445,25 @@ enum Pooled {
   Mismatched,
 }
 
+/// The boxes of HTTP/2 sessions a worker keeps, as many as its pooled connections may take.
+const SPARE_SESSIONS: usize = 64;
+
+thread_local! {
+  /// The boxes of sessions that a pool gave back, for the sessions of the next idle connections.
+  static SESSION_BOXES: spare::Spares<codec::http2::Http2Session> =
+    const { spare::Spares::new(SPARE_SESSIONS) };
+}
+
+/// The state of an idle HTTP/2 connection the pool keeps, in a box this worker kept if there is
+/// one.
+fn parked_state(session: codec::http2::Http2Session) -> UpstreamState {
+  let mut session = Some(session);
+  let boxed = SESSION_BOXES
+    .try_with(|spares| spares.boxed(session.take().expect("boxed once")))
+    .unwrap_or_else(|_| Box::new(session.take().expect("boxed once")));
+  UpstreamState::Owned(boxed)
+}
+
 impl Pooled {
   fn of(state: Option<UpstreamState>, http2: bool) -> Pooled {
     let state = match state {
@@ -461,7 +480,14 @@ impl Pooled {
 
   fn session(self) -> Option<codec::http2::Http2Session> {
     match self {
-      Pooled::Resumed(s) => Some(*s),
+      Pooled::Resumed(s) => {
+        let mut s = Some(s);
+        Some(
+          SESSION_BOXES
+            .try_with(|spares| spares.unboxed(s.take().expect("unboxed once")))
+            .unwrap_or_else(|_| *s.take().expect("unboxed once")),
+        )
+      },
       _ => None,
     }
   }
@@ -813,8 +839,7 @@ impl HcmFilter {
         Action::UpstreamPark(id) => {
           let session = self.connection.take_parked(id);
           if let Some(e) = self.forget(id) {
-            let parked = session
-              .is_some_and(|s| envoy.upstream_set_state(e, UpstreamState::Owned(Box::new(s))));
+            let parked = session.is_some_and(|s| envoy.upstream_set_state(e, parked_state(s)));
             if parked {
               envoy.upstream_release(e);
             } else {
@@ -1101,12 +1126,13 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     if !std::mem::replace(&mut self.handshake_read, true) {
       self.read_handshake(envoy);
     }
-    let spans: SmallVec<[(*const u8, usize); 8]> = envoy
-      .get_read_buffer_chunks()
-      .0
-      .iter()
-      .map(|c| (c.as_slice().as_ptr(), c.as_slice().len()))
-      .collect();
+    let span = |c: &EnvoyBuffer| (c.as_slice().as_ptr(), c.as_slice().len());
+    let mut chunks = [EnvoyBuffer::default(); 8];
+    let spans: SmallVec<[(*const u8, usize); 8]> =
+      match envoy.get_read_buffer_chunks_into(&mut chunks) {
+        Some((n, _)) => chunks[.. n].iter().map(span).collect(),
+        None => envoy.get_read_buffer_chunks().0.iter().map(span).collect(),
+      };
     let total: usize = spans.iter().map(|s| s.1).sum();
     let lending = body::Lending::start(body::ReadSource::Downstream, &spans);
     let connection = &mut self.connection;
@@ -1663,6 +1689,19 @@ mod tests {
       )))
     };
     assert!(Pooled::of(http2(), true).session().is_some());
+    // The box of the session the pool gave back holds the next one it keeps.
+    let kept = SESSION_BOXES.with(spare::Spares::kept);
+    let Some(UpstreamState::Owned(state)) = Some(parked_state(codec::http2::Http2Session::idle()))
+    else {
+      unreachable!()
+    };
+    assert_eq!(
+      SESSION_BOXES.with(spare::Spares::kept),
+      kept.saturating_sub(1)
+    );
+    let session = Pooled::of(Some(UpstreamState::Owned(state)), true).session();
+    assert!(session.is_some());
+    assert_eq!(SESSION_BOXES.with(spare::Spares::kept), kept.max(1));
     assert!(matches!(Pooled::of(http2(), false), Pooled::Mismatched));
     assert!(matches!(Pooled::of(None, false), Pooled::Fresh));
     assert!(matches!(Pooled::of(None, true), Pooled::Fresh));

@@ -11,7 +11,7 @@ use crate::queue::Queue;
 use bytes::BytesMut;
 use envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint;
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -238,7 +238,7 @@ pub struct Http2Server {
   pseudo: Vec<u8>,
   cookies: Vec<u8>,
   closed: bool,
-  streams: BTreeMap<u32, Stream>,
+  streams: crate::id_map::IdMap<u32, Stream>,
   events: VecDeque<Http2Event>,
   /// What streams that were enabled again had deferred, which comes before the other events.
   resumed: VecDeque<Http2Event>,
@@ -292,7 +292,7 @@ impl Http2Server {
       pseudo: Vec::new(),
       cookies: Vec::new(),
       closed: false,
-      streams: BTreeMap::new(),
+      streams: Default::default(),
       events: VecDeque::new(),
       resumed: VecDeque::new(),
       last_stream: 0,
@@ -1066,13 +1066,18 @@ impl Http2Server {
   /// The connection is over: its open streams are reset, the newest first, as `resetAllStreams`
   /// takes them.
   fn close_streams(&mut self) {
-    for (id, s) in std::mem::take(&mut self.streams).into_iter().rev() {
-      if s.end.is_none() {
-        self.events.push_back(Http2Event::Reset {
-          stream: StreamId::from(id),
-          remote: true,
-        });
-      }
+    let mut open: SmallVec<[u32; 8]> = self
+      .streams
+      .drain()
+      .filter(|(_, s)| s.end.is_none())
+      .map(|(id, _)| id)
+      .collect();
+    open.sort_unstable_by(|a, b| b.cmp(a));
+    for id in open {
+      self.events.push_back(Http2Event::Reset {
+        stream: StreamId::from(id),
+        remote: true,
+      });
     }
   }
 
@@ -3106,6 +3111,29 @@ mod tests {
         Http2Event::Error { protocol: false }
       ]
     );
+  }
+
+  #[test]
+  fn the_streams_a_connection_ends_are_reset_the_newest_first() {
+    let mut r = Raw::new();
+    let ids: Vec<u32> = (0 .. 20).map(|i| 2 * i + 1).collect();
+    for &id in &ids {
+      r.request(id, GET, true);
+    }
+    r.server
+      .encode_headers(5, &map(&[(":status", "200")]), true);
+    r.events();
+    r.send(&frame(GOAWAY, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 2]));
+    let resets: Vec<u32> = r
+      .events()
+      .into_iter()
+      .filter_map(|e| match e {
+        Http2Event::Reset { stream, .. } => Some(stream as u32),
+        _ => None,
+      })
+      .collect();
+    let newest_first: Vec<u32> = ids.into_iter().rev().filter(|&id| id != 5).collect();
+    assert_eq!(resets, newest_first);
   }
 
   #[test]

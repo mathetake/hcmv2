@@ -44,7 +44,7 @@ use crate::headers::HeaderMap;
 use crate::queue::Queue;
 use smallvec::SmallVec;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -237,7 +237,7 @@ struct Core {
   closed: bool,
   /// The peer went away: no stream opens on the connection again.
   gone: bool,
-  streams: BTreeMap<u32, Stream>,
+  streams: crate::id_map::IdMap<u32, Stream>,
   next_id: u32,
   /// The streams the connection opened, on earlier tries included.
   opened: u32,
@@ -258,12 +258,54 @@ struct Core {
   /// The streams waiting for the connection's window, in turn.
   blocked: VecDeque<u32>,
   wire: Wire,
-  /// The event queues of streams that went, for the next streams.
-  spare_events: Vec<VecDeque<ClientEvent>>,
 }
 
-/// The event queues of streams that went a connection keeps.
-const SPARE_EVENTS: usize = 4;
+/// The event queues of streams that went a worker keeps, as many as the streams in flight on its
+/// connections may take.
+const SPARE_EVENTS: usize = 64;
+
+/// The most events a kept queue has room for, as many as a response of a few messages read at once
+/// queues, so that the queue of a long stream does not stay.
+const MOST_EVENTS: usize = 16;
+
+thread_local! {
+  /// The event queues of streams that went, for the next streams.
+  static EVENT_QUEUES: std::cell::RefCell<Vec<VecDeque<ClientEvent>>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An empty event queue, one this worker kept if there is one.
+fn event_queue() -> VecDeque<ClientEvent> {
+  EVENT_QUEUES
+    .try_with(|queues| queues.borrow_mut().pop())
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// Keeps the queue of a stream that went, for the next stream, unless it is long.
+fn keep_event_queue(mut events: VecDeque<ClientEvent>) {
+  if events.capacity() == 0 || events.capacity() > MOST_EVENTS {
+    return;
+  }
+  // The events go before the queues are borrowed, as their maps go back to the worker too.
+  events.clear();
+  let _ = EVENT_QUEUES.try_with(|queues| {
+    let mut queues = queues.borrow_mut();
+    if queues.capacity() == 0 {
+      queues.reserve_exact(SPARE_EVENTS);
+    }
+    if queues.len() < SPARE_EVENTS {
+      queues.push(events);
+    }
+  });
+}
+
+/// How many event queues this worker keeps.
+#[cfg(test)]
+fn kept_event_queues() -> usize {
+  EVENT_QUEUES.with_borrow(Vec::len)
+}
 
 impl Core {
   /// A connection, which begins with the preface and the client's `SETTINGS`, as `h2`'s client
@@ -279,7 +321,7 @@ impl Core {
       settled: false,
       closed: false,
       gone: false,
-      streams: BTreeMap::new(),
+      streams: Default::default(),
       next_id: 1,
       opened: 0,
       active: 0,
@@ -295,7 +337,6 @@ impl Core {
       peer_max_frame: MAX_FRAME,
       blocked: VecDeque::new(),
       wire: Wire::default(),
-      spare_events: Vec::new(),
     };
     core.wire.out.extend_from_slice(PREFACE);
     let params = [
@@ -357,7 +398,7 @@ impl Core {
         unacked: 0,
         content_left: head.then_some(0),
         head,
-        events: self.spare_events.pop().unwrap_or_default(),
+        events: event_queue(),
         failed: false,
         closed: false,
         frame_open: false,
@@ -455,11 +496,8 @@ impl Core {
     self.close_stream(id);
     self.waiting.retain(|w| *w != id);
     self.blocked.retain(|b| *b != id);
-    if let Some(mut s) = self.streams.remove(&id) {
-      if s.events.capacity() > 0 && self.spare_events.len() < SPARE_EVENTS {
-        s.events.clear();
-        self.spare_events.push(s.events);
-      }
+    if let Some(s) = self.streams.remove(&id) {
+      keep_event_queue(s.events);
     }
   }
 
@@ -712,7 +750,7 @@ impl Core {
   /// The connection is over: the streams whose responses have not ended fail with `error`.
   fn close_all(&mut self, error: CodecError) {
     self.closed = true;
-    let ids: Vec<u32> = self.streams.keys().copied().collect();
+    let ids: SmallVec<[u32; 8]> = self.streams.keys().copied().collect();
     for id in ids {
       self.fail_stream(id, error);
     }
@@ -1092,8 +1130,12 @@ impl Core {
     } else {
       CodecError::BadRequest("http2.protocol_error")
     };
-    let above: smallvec::SmallVec<[u32; 8]> =
-      self.streams.range(last + 1 ..).map(|(id, _)| *id).collect();
+    let above: SmallVec<[u32; 8]> = self
+      .streams
+      .keys()
+      .copied()
+      .filter(|&id| id > last)
+      .collect();
     for id in above {
       self.fail_stream(id, error);
     }
@@ -2583,32 +2625,41 @@ mod tests {
     events.push_back(ClientEvent::Error(CodecError::PrematureClose));
     let at = events.as_slices().0.as_ptr() as usize;
     core.release(first);
-    assert_eq!(core.spare_events.len(), 1);
-    let next = core
+    assert_eq!(kept_event_queues(), 1);
+    // A stream of another connection of the worker takes it.
+    let mut other = Core::new(&Http2Settings::default());
+    let next = other
       .start_stream(Pseudo::of(&h).unwrap(), &h, true)
       .unwrap();
-    let events = &core.streams[&next].events;
-    assert!(core.spare_events.is_empty() && events.is_empty());
+    let events = &other.streams[&next].events;
+    assert!(kept_event_queues() == 0 && events.is_empty());
     assert_eq!(events.as_slices().0.as_ptr() as usize, at);
-    // The queue goes back each time its stream goes, as long as few are kept.
-    core.release(next);
+    // The queue goes back each time its stream goes, as long as it is short and few are kept.
+    other.release(next);
     let empty = core
       .start_stream(Pseudo::of(&h).unwrap(), &h, true)
       .unwrap();
     core.release(empty);
-    assert_eq!(core.spare_events.len(), 1);
-    for _ in 0 .. SPARE_EVENTS + 1 {
-      core.spare_events.push(VecDeque::with_capacity(1));
+    assert_eq!(kept_event_queues(), 1);
+    let long = core
+      .start_stream(Pseudo::of(&h).unwrap(), &h, true)
+      .unwrap();
+    let events = &mut core.streams.get_mut(&long).unwrap().events;
+    for _ in 0 .. MOST_EVENTS + 1 {
+      events.push_back(ClientEvent::Error(CodecError::PrematureClose));
+    }
+    core.release(long);
+    assert_eq!(kept_event_queues(), 0, "a long queue is not kept");
+    for _ in 0 .. SPARE_EVENTS {
+      keep_event_queue(VecDeque::with_capacity(1));
     }
     let more = core
       .start_stream(Pseudo::of(&h).unwrap(), &h, true)
       .unwrap();
     core.release(more);
-    assert_eq!(
-      core.spare_events.len(),
-      SPARE_EVENTS + 1,
-      "no more are kept"
-    );
+    assert_eq!(kept_event_queues(), SPARE_EVENTS);
+    keep_event_queue(VecDeque::with_capacity(1));
+    assert_eq!(kept_event_queues(), SPARE_EVENTS, "no more are kept");
   }
 
   #[test]

@@ -1438,6 +1438,13 @@ trait Sink<'a> {
   fn number(&mut self, n: u64) -> Option<()>;
   fn socket(&mut self, a: SocketAddr) -> Option<()>;
   fn ip(&mut self, ip: IpAddr) -> Option<()>;
+
+  /// The text of a number or an address, cut at `max_length` bytes.
+  fn cut(&mut self, v: Val<'a>, max_length: Option<usize>) -> Option<()> {
+    let mut v = v.into_cow().into_owned();
+    v.truncate(truncate(&v, max_length).len());
+    self.bytes(Cow::Owned(v))
+  }
 }
 
 /// A line, which takes each value as it is put rather than as a [`Val`] of its own.
@@ -1459,6 +1466,15 @@ impl<'a> Sink<'a> for Vec<u8> {
 
   fn ip(&mut self, ip: IpAddr) -> Option<()> {
     Val::Ip(ip).write_to(self);
+    Some(())
+  }
+
+  /// Written where it goes and cut there, without a string of its own.
+  fn cut(&mut self, v: Val<'a>, max_length: Option<usize>) -> Option<()> {
+    let start = self.len();
+    v.write_to(self);
+    let cut = truncate(&self[start ..], max_length).len();
+    self.truncate(start + cut);
     Some(())
   }
 }
@@ -1783,9 +1799,10 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
         GrpcStatusFormat::SnakeString => GRPC_STATUS_NAMES.get(status as usize).map(|n| n.1),
         GrpcStatusFormat::Number => None,
       };
-      match name {
-        Some(n) => Some(Cow::Borrowed(n.as_bytes())),
-        None => owned(status.to_string()),
+      match (name, u64::try_from(status)) {
+        (Some(n), _) => Some(Cow::Borrowed(n.as_bytes())),
+        (None, Ok(n)) => return sink.number(n),
+        (None, Err(_)) => owned(status.to_string()),
       }
     },
     Piece::QueryParams {
@@ -1837,6 +1854,9 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
             if max_length.is_none_or(|l| l >= MOST_ADDRESS_TEXT) =>
           {
             return v.put(sink);
+          },
+          Some(v @ (Val::Number(_) | Val::Socket(_) | Val::Ip(_))) => {
+            return sink.cut(v, *max_length);
           },
           Some(v) => v.into_cow(),
         };
@@ -3233,6 +3253,13 @@ pub(crate) mod tests {
         r#"%COALESCE({"operators":[{"command":"COALESCE","param":"{\"operators\":[\"UPSTREAM_CLUSTER\"]}"},"RESPONSE_CODE"]})%"#
       ),
       "503"
+    );
+    // A number a limit cuts in a value of its own.
+    assert_eq!(
+      run(
+        r#"%COALESCE({"operators":[{"command":"COALESCE","param":"{\"operators\":[\"RESPONSE_CODE\"]}","max_length":2}]})%"#
+      ),
+      "50"
     );
   }
 
