@@ -1619,9 +1619,14 @@ pub(super) fn valid_name(name: &[u8]) -> bool {
 
 /// A header value as the `http` crate takes it: no control characters but tab.
 pub(super) fn valid_value(value: &[u8]) -> bool {
-  value
+  let valid = |b: u8| (b >= 0x20 && b != 0x7f) || b == b'\t';
+  // A chunk is checked whole rather than up to its first bad byte, which the compiler does with
+  // vector instructions, as values such as cookies are long.
+  let (chunks, rest) = value.as_chunks::<32>();
+  chunks
     .iter()
-    .all(|&b| (b >= 0x20 && b != 0x7f) || b == b'\t')
+    .all(|chunk| chunk.iter().fold(true, |ok, &b| ok & valid(b)))
+    && rest.iter().all(|&b| valid(b))
 }
 
 /// A method: a token.
@@ -1925,6 +1930,24 @@ impl TrailerSink {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_value_is_valid_without_control_characters_but_tab_wherever_they_are() {
+    assert!(valid_value(b""));
+    for len in [1, 31, 32, 33, 64, 100] {
+      let mut value: Vec<u8> = (0 .. len)
+        .map(|i| [b'a', b'\t', b' ', 0x80, 0xff][i % 5])
+        .collect();
+      assert!(valid_value(&value), "{len}");
+      for at in [0, len / 2, len - 1] {
+        for bad in [0x00, 0x1f, 0x7f, b'\n'] {
+          let good = std::mem::replace(&mut value[at], bad);
+          assert!(!valid_value(&value), "{len} {at} {bad}");
+          value[at] = good;
+        }
+      }
+    }
+  }
 
   /// A frame as the peer reads or writes it.
   #[derive(Debug, Clone, PartialEq, Eq)]
