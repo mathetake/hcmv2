@@ -146,7 +146,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "envoy-proxy-dynamic-modules-rust-sdk"
 version = "0.1.0"
-source = "git+https://github.com/mathetake/envoy?rev=314faed45ee7ad3d6cde0bb81f8d99651961d495#314faed45ee7ad3d6cde0bb81f8d99651961d495"
+source = "git+https://github.com/mathetake/envoy?rev=f6ccd54821045e832ddd8dba0c0ec2afeae59245#f6ccd54821045e832ddd8dba0c0ec2afeae59245"
 dependencies = [
  "smallvec",
  "strum",

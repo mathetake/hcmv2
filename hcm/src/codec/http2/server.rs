@@ -137,15 +137,38 @@ pub(super) struct Wire {
   pub(super) out: Vec<u8>,
   /// The bodies to write, each after the bytes of `out` up to where it is.
   pieces: Vec<(usize, Body)>,
+  /// Where the head of the last frame starts in `out`, and its stream, while it is a `DATA` frame
+  /// that only its data follows.
+  data: Option<(usize, u32)>,
 }
 
 impl Wire {
   pub(super) fn head(&mut self, len: usize, kind: u8, flags: u8, stream: u32) {
+    self.data = None;
     let [_, a, b, c] = (len as u32).to_be_bytes();
     let [d, e, f, g] = stream.to_be_bytes();
     self
       .out
       .extend_from_slice(&[a, b, c, kind, flags, d, e, f, g]);
+  }
+
+  /// The head of a `DATA` frame of `len` bytes on `stream`, which instead adds them to the frame
+  /// before it if that is the stream's, has not ended it, and only its data follows, as far as
+  /// frames of `max` bytes let it: where frames start means nothing to the peer.
+  pub(super) fn data(&mut self, len: usize, flags: u8, stream: u32, max: usize) {
+    if let Some((at, s)) = self.data.filter(|&(at, _)| self.out.len() == at + 9) {
+      let head = &mut self.out[at .. at + 9];
+      let before = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+      if s == stream && head[4] & END_STREAM == 0 && before + len <= max {
+        let [_, a, b, c] = ((before + len) as u32).to_be_bytes();
+        head[.. 3].copy_from_slice(&[a, b, c]);
+        head[4] |= flags;
+        return;
+      }
+    }
+    let at = self.out.len();
+    self.head(len, DATA, flags, stream);
+    self.data = Some((at, stream));
   }
 
   pub(super) fn piece(&mut self, piece: Body) {
@@ -157,6 +180,7 @@ impl Wire {
   /// What to write: the frames and the bodies in them go out as one write, which shares the
   /// bodies and the frames' heads in one buffer.
   pub(super) fn take(&mut self) -> Vec<Body> {
+    self.data = None;
     let out = std::mem::take(&mut self.out);
     if self.pieces.is_empty() {
       return if out.is_empty() {
@@ -1298,9 +1322,12 @@ impl Http2Server {
       s.send_window -= n as i64;
       self.send_window -= n as i64;
       let last = s.queue.is_empty() && matches!(s.end, Some(End::Data));
-      self
-        .wire
-        .head(n, DATA, if last { END_STREAM } else { 0 }, id);
+      self.wire.data(
+        n,
+        if last { END_STREAM } else { 0 },
+        id,
+        self.peer_max_frame,
+      );
       self.wire.piece(piece);
       if last {
         return self.end_written(id);
@@ -1309,7 +1336,7 @@ impl Http2Server {
     match s.end.take() {
       Some(End::Data) => {
         s.end = Some(End::Data);
-        self.wire.head(0, DATA, END_STREAM, id);
+        self.wire.data(0, END_STREAM, id, self.peer_max_frame);
         self.end_written(id);
       },
       Some(End::Trailers(t)) => {
@@ -1889,6 +1916,76 @@ mod tests {
       h.add(k.as_bytes(), v.as_bytes());
     }
     h
+  }
+
+  fn written(w: &mut Wire) -> Vec<F> {
+    frames(
+      &w.take()
+        .iter()
+        .flat_map(|b| b.to_vec())
+        .collect::<Vec<u8>>(),
+    )
+  }
+
+  fn data(flags: u8, stream: u32, payload: &[u8]) -> F {
+    F {
+      kind: DATA,
+      flags,
+      stream,
+      payload: payload.to_vec(),
+    }
+  }
+
+  #[test]
+  fn data_frames_of_a_stream_one_after_another_are_one_frame() {
+    let mut w = Wire::default();
+    w.data(3, 0, 1, 16_384);
+    w.piece(Body::from(&b"abc"[..]));
+    w.data(2, 0, 1, 16_384);
+    w.piece(Body::from(&b"de"[..]));
+    w.data(0, END_STREAM, 1, 16_384);
+    assert_eq!(written(&mut w), vec![data(END_STREAM, 1, b"abcde")]);
+  }
+
+  #[test]
+  fn data_frames_stay_apart_past_the_frame_size_across_streams_frames_ends_and_writes() {
+    let mut w = Wire::default();
+    w.data(3, 0, 1, 4);
+    w.piece(Body::from(&b"abc"[..]));
+    w.data(2, 0, 1, 4);
+    w.piece(Body::from(&b"de"[..]));
+    w.data(1, 0, 3, 4);
+    w.piece(Body::from(&b"f"[..]));
+    w.data(1, 0, 1, 4);
+    w.piece(Body::from(&b"g"[..]));
+    w.head(8, PING, ACK, 0);
+    w.out.extend_from_slice(&[0; 8]);
+    w.data(1, 0, 1, 4);
+    w.piece(Body::from(&b"h"[..]));
+    w.data(1, END_STREAM, 1, 4);
+    w.piece(Body::from(&b"i"[..]));
+    w.data(1, 0, 1, 4);
+    w.piece(Body::from(&b"j"[..]));
+    assert_eq!(
+      written(&mut w),
+      vec![
+        data(0, 1, b"abc"),
+        data(0, 1, b"de"),
+        data(0, 3, b"f"),
+        data(0, 1, b"g"),
+        F {
+          kind: PING,
+          flags: ACK,
+          stream: 0,
+          payload: vec![0; 8],
+        },
+        data(END_STREAM, 1, b"hi"),
+        data(0, 1, b"j"),
+      ]
+    );
+    w.data(1, 0, 1, 4);
+    w.piece(Body::from(&b"k"[..]));
+    assert_eq!(written(&mut w), vec![data(0, 1, b"k")]);
   }
 
   const GET: &[(&str, &str)] = &[

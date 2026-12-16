@@ -462,9 +462,12 @@ impl Core {
       s.send_window -= n as i64;
       self.send_window -= n as i64;
       let last = s.queue.is_empty() && matches!(s.end, Some(End::Data));
-      self
-        .wire
-        .head(n, DATA, if last { END_STREAM } else { 0 }, id);
+      self.wire.data(
+        n,
+        if last { END_STREAM } else { 0 },
+        id,
+        self.peer_max_frame,
+      );
       self.wire.piece(piece);
       if last {
         return self.end_written(id);
@@ -472,7 +475,7 @@ impl Core {
     }
     match s.end.take() {
       Some(End::Data) => {
-        self.wire.head(0, DATA, END_STREAM, id);
+        self.wire.data(0, END_STREAM, id, self.peer_max_frame);
         self.end_written(id);
       },
       Some(End::Trailers(t)) => {
