@@ -642,7 +642,7 @@ pub struct Connection {
   /// reads on.
   awaiting_connect: Option<(UpstreamId, bool)>,
   /// The sessions of HTTP/2 upstream connections that go back to the pool.
-  parked: Vec<(UpstreamId, Http2Session)>,
+  parked: smallvec::SmallVec<[(UpstreamId, Http2Session); 1]>,
   /// The session the connection that is getting ready resumes.
   resumed: Option<(UpstreamId, Http2Session)>,
   /// The connection had no stream when draining started.
@@ -815,7 +815,7 @@ impl Connection {
       draining: false,
       dispatching: false,
       awaiting_connect: None,
-      parked: Vec::new(),
+      parked: smallvec::SmallVec::new(),
       resumed: None,
       idle_since_drain_start: false,
       proactive_drain: false,
@@ -1338,7 +1338,7 @@ impl Connection {
     Some(self.parked.swap_remove(i).1)
   }
 
-  pub fn take_all_parked(&mut self) -> Vec<(UpstreamId, Http2Session)> {
+  pub fn take_all_parked(&mut self) -> smallvec::SmallVec<[(UpstreamId, Http2Session); 1]> {
     std::mem::take(&mut self.parked)
   }
 

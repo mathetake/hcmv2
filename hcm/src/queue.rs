@@ -61,6 +61,10 @@ impl<T, A: Array<Item = Option<T>>> Queue<A> {
     self.slots.get(self.head)?.as_ref()
   }
 
+  pub fn front_mut(&mut self) -> Option<&mut T> {
+    self.slots.get_mut(self.head)?.as_mut()
+  }
+
   pub fn back(&self) -> Option<&T> {
     self.iter().next_back()
   }
@@ -113,11 +117,13 @@ mod tests {
     assert!(q.is_empty());
     assert_eq!((q.pop_front(), q.front(), q.back()), (None, None, None));
     assert_eq!(q.back_mut(), None);
+    assert_eq!(q.front_mut(), None);
     q.push_back(1);
     q.extend([2, 3]);
     assert_eq!((q.len(), q.front(), q.back()), (3, Some(&1), Some(&3)));
     *q.back_mut().unwrap() = 4;
-    assert_eq!(q.pop_front(), Some(1));
+    *q.front_mut().unwrap() += 10;
+    assert_eq!(q.pop_front(), Some(11));
     assert_eq!(q.iter().copied().collect::<Vec<_>>(), [2, 4]);
     assert_eq!(format!("{q:?}"), "[2, 4]");
     assert_eq!(

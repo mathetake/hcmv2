@@ -1,6 +1,7 @@
 //! HPACK (RFC 7541), the header compression of HTTP/2: a decoder of what the peer sends and an
 //! encoder of what goes to it, each with its dynamic table.
 
+use bytes::BufMut;
 use std::collections::VecDeque;
 
 /// A header block the decoder cannot read, which is a `COMPRESSION_ERROR` of the connection.
@@ -243,30 +244,30 @@ fn read_string<'a>(
   Ok(scratch)
 }
 
-fn write_int(out: &mut Vec<u8>, value: usize, n: u32, first: u8) {
+fn write_int(out: &mut impl BufMut, value: usize, n: u32, first: u8) {
   let mask = (1usize << n) - 1;
   if value < mask {
-    out.push(first | value as u8);
+    out.put_u8(first | value as u8);
     return;
   }
-  out.push(first | mask as u8);
+  out.put_u8(first | mask as u8);
   let mut rest = value - mask;
   while rest >= 0x80 {
-    out.push((rest & 0x7f) as u8 | 0x80);
+    out.put_u8((rest & 0x7f) as u8 | 0x80);
     rest >>= 7;
   }
-  out.push(rest as u8);
+  out.put_u8(rest as u8);
 }
 
 /// Writes `s` as a string literal, Huffman coded when that is shorter.
-fn write_string(out: &mut Vec<u8>, s: &[u8]) {
+fn write_string(out: &mut impl BufMut, s: &[u8]) {
   let coded = huffman_len(s);
   if coded < s.len() {
     write_int(out, coded, 7, 0x80);
     huffman_encode(s, out);
   } else {
     write_int(out, s.len(), 7, 0);
-    out.extend_from_slice(s);
+    out.put_slice(s);
   }
 }
 
@@ -396,7 +397,7 @@ impl Encoder {
   }
 
   /// Starts a header block in `out`, with the table size updates it owes.
-  pub fn begin(&mut self, out: &mut Vec<u8>) {
+  pub fn begin(&mut self, out: &mut impl BufMut) {
     let Some((smallest, last)) = self.pending.take() else {
       return;
     };
@@ -409,7 +410,7 @@ impl Encoder {
   }
 
   /// Writes one header of the block `out` holds.
-  pub fn encode(&mut self, name: &[u8], value: &[u8], out: &mut Vec<u8>) {
+  pub fn encode(&mut self, name: &[u8], value: &[u8], out: &mut impl BufMut) {
     if let Some(i) = static_entry(name, value) {
       return write_int(out, i, 7, 0x80);
     }
@@ -431,7 +432,7 @@ impl Encoder {
     match named {
       Some(i) => write_int(out, i, n, first),
       None => {
-        out.push(first);
+        out.put_u8(first);
         write_string(out, name);
       },
     }
@@ -711,7 +712,7 @@ fn huffman_len(s: &[u8]) -> usize {
   bits.div_ceil(8)
 }
 
-fn huffman_encode(s: &[u8], out: &mut Vec<u8>) {
+fn huffman_encode(s: &[u8], out: &mut impl BufMut) {
   let mut acc = 0u64;
   let mut bits = 0u32;
   for &b in s {
@@ -720,12 +721,12 @@ fn huffman_encode(s: &[u8], out: &mut Vec<u8>) {
     bits += u32::from(len);
     while bits >= 8 {
       bits -= 8;
-      out.push((acc >> bits) as u8);
+      out.put_u8((acc >> bits) as u8);
     }
   }
   if bits > 0 {
     // The rest of the last byte is the start of the end-of-string code: all ones.
-    out.push(((acc << (8 - bits)) as u8) | (0xff >> bits));
+    out.put_u8(((acc << (8 - bits)) as u8) | (0xff >> bits));
   }
 }
 

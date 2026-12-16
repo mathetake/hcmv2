@@ -4,12 +4,27 @@ use super::http1::{ClientEvent, Http1Client};
 use super::http2::{Http2Client, Http2Session, Http2Settings};
 use crate::body::Body;
 use crate::headers::HeaderMap;
+use crate::spare::{Kept, Spare, Spares};
+
+/// The boxes of HTTP/2 clients a worker keeps.
+const SPARE_CLIENTS: usize = 64;
+
+thread_local! {
+  /// The boxes of the HTTP/2 clients of tries that ended, for the next tries.
+  static CLIENT_BOXES: Spares<Http2Client> = const { Spares::new(SPARE_CLIENTS) };
+}
+
+impl Spare for Http2Client {
+  fn spares() -> &'static std::thread::LocalKey<Spares<Self>> {
+    &CLIENT_BOXES
+  }
+}
 
 // Boxing the HTTP/1 codec would cost each try an allocation.
 #[allow(clippy::large_enum_variant)]
 pub enum UpstreamCodec {
   Http1(Http1Client),
-  Http2(Box<Http2Client>),
+  Http2(Kept<Http2Client>),
 }
 
 impl Default for UpstreamCodec {
@@ -20,7 +35,7 @@ impl Default for UpstreamCodec {
 
 impl UpstreamCodec {
   pub fn http2(settings: &Http2Settings) -> Self {
-    UpstreamCodec::Http2(Box::new(Http2Client::new(settings)))
+    UpstreamCodec::Http2(Kept::new(Http2Client::new(settings)))
   }
 
   pub fn is_http2(&self) -> bool {

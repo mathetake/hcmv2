@@ -3,8 +3,9 @@
 //! regular headers in insertion order.
 //!
 //! The bytes of every name and value live in one buffer, which the entries index, so a map costs
-//! two allocations to build or clone, however many headers it has. Replaced and removed bytes stay
-//! in the buffer as garbage until there is enough of it to compact.
+//! two allocations to build or clone, however many headers it has, and none once the worker kept
+//! those of maps that went. Replaced and removed bytes stay in the buffer as garbage until there is
+//! enough of it to compact.
 
 use smallvec::SmallVec;
 
@@ -34,12 +35,67 @@ fn tag_of(name: &[u8]) -> u32 {
 /// The headers a map holds without allocating for them.
 const INLINE_ENTRIES: usize = 6;
 
-#[derive(Clone, Default)]
+/// The most headers the entries a worker keeps have room for, so that one long map does not stay.
+const MOST_ENTRIES: usize = 64;
+
+/// The entries of maps a worker keeps.
+const SPARE_ENTRIES: usize = 32;
+
+thread_local! {
+  /// The entries of maps that went, for maps of more headers than are inline.
+  static ENTRIES: std::cell::RefCell<Vec<Vec<Entry>>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Empty entries with room for `n`, more than are inline: ones this worker kept if it has some.
+fn spilled_entries(n: usize) -> SmallVec<[Entry; INLINE_ENTRIES]> {
+  let mut entries = ENTRIES
+    .try_with(|e| e.borrow_mut().pop())
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+  entries.reserve(n.max(INLINE_ENTRIES + 1));
+  SmallVec::from_vec(entries)
+}
+
+#[derive(Default)]
 pub struct HeaderMap {
   data: Vec<u8>,
   entries: SmallVec<[Entry; INLINE_ENTRIES]>,
   /// The bytes of `data` that no entry uses.
   garbage: usize,
+}
+
+impl Clone for HeaderMap {
+  fn clone(&self) -> Self {
+    let mut map = HeaderMap::with_capacity(self.entries.len(), self.data.len());
+    map.data.extend_from_slice(&self.data);
+    map.entries.extend_from_slice(&self.entries);
+    map.garbage = self.garbage;
+    map
+  }
+}
+
+impl Drop for HeaderMap {
+  /// The worker keeps the map's buffer and spilled entries for the next maps.
+  fn drop(&mut self) {
+    if self.data.capacity() > 0 {
+      crate::spare::keep_buffer(std::mem::take(&mut self.data));
+    }
+    if self.entries.spilled() && self.entries.capacity() <= MOST_ENTRIES {
+      let mut entries = std::mem::take(&mut self.entries).into_vec();
+      entries.clear();
+      let _ = ENTRIES.try_with(|e| {
+        let mut e = e.borrow_mut();
+        if e.capacity() == 0 {
+          e.reserve_exact(SPARE_ENTRIES);
+        }
+        if e.len() < SPARE_ENTRIES {
+          e.push(entries);
+        }
+      });
+    }
+  }
 }
 
 /// The decimal digits of `n`, written at the end of `buf`.
@@ -104,9 +160,37 @@ impl HeaderMap {
   /// A map with room for `headers` headers of `bytes` bytes in all.
   pub fn with_capacity(headers: usize, bytes: usize) -> Self {
     Self {
-      data: Vec::with_capacity(bytes),
-      entries: SmallVec::with_capacity(headers),
+      data: if bytes > 0 {
+        crate::spare::buffer(bytes)
+      } else {
+        Vec::new()
+      },
+      entries: if headers > INLINE_ENTRIES {
+        spilled_entries(headers)
+      } else {
+        SmallVec::new()
+      },
       garbage: 0,
+    }
+  }
+
+  /// Room for `n` more bytes in the buffer, one the worker kept if the map has none yet.
+  #[inline]
+  fn room(&mut self, n: usize) {
+    if self.data.capacity() == 0 {
+      self.data = crate::spare::buffer(n);
+    } else {
+      self.data.reserve(n);
+    }
+  }
+
+  /// Room for one more header, in entries the worker kept once the inline ones are full.
+  #[inline]
+  fn room_for_entry(&mut self) {
+    if self.entries.len() == INLINE_ENTRIES && !self.entries.spilled() {
+      let mut entries = spilled_entries(INLINE_ENTRIES + 1);
+      entries.extend_from_slice(&self.entries);
+      self.entries = entries;
     }
   }
 
@@ -155,7 +239,7 @@ impl HeaderMap {
   /// Appends `key`, lower-cased, and `value` to the buffer.
   fn push_bytes(&mut self, key: &[u8], value: &[u8]) -> Entry {
     let start = self.data.len();
-    self.data.reserve(key.len() + value.len());
+    self.room(key.len() + value.len());
     self.data.extend(key.iter().map(u8::to_ascii_lowercase));
     crate::append::append(&mut self.data, value);
     Entry {
@@ -178,6 +262,7 @@ impl HeaderMap {
 
   pub fn add(&mut self, key: &[u8], value: &[u8]) {
     let entry = self.push_bytes(key, value);
+    self.room_for_entry();
     if key.first() == Some(&b':') {
       let at = self.pseudo_end();
       self.entries.insert(at, entry);
@@ -229,7 +314,7 @@ impl HeaderMap {
     if self.garbage < 256 || self.garbage * 2 < self.data.len() {
       return;
     }
-    let mut data = Vec::with_capacity(self.data.len() - self.garbage);
+    let mut data = crate::spare::buffer(self.data.len() - self.garbage);
     for e in &mut self.entries {
       let key = data.len();
       data.extend_from_slice(&self.data[e.key as usize .. (e.key + e.key_len()) as usize]);
@@ -238,7 +323,7 @@ impl HeaderMap {
       e.key = key as u32;
       e.value = value as u32;
     }
-    self.data = data;
+    crate::spare::keep_buffer(std::mem::replace(&mut self.data, data));
     self.garbage = 0;
   }
 
@@ -536,6 +621,64 @@ const INLINE_RESPONSE_HEADERS: &[&str] = &[
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::spare::kept_buffers;
+
+  fn kept_entries() -> usize {
+    ENTRIES.with_borrow(Vec::len)
+  }
+
+  fn numbered(n: u64) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for i in 0 .. n {
+      map.add_num(b"x-n", i);
+    }
+    map
+  }
+
+  #[test]
+  fn a_map_takes_the_buffer_and_entries_of_one_that_went() {
+    let map = numbered(8);
+    assert!(map.entries.spilled());
+    assert_eq!((kept_buffers(), kept_entries()), (0, 0));
+    drop(map);
+    assert_eq!((kept_buffers(), kept_entries()), (1, 1));
+    let next = numbered(8);
+    assert_eq!((kept_buffers(), kept_entries()), (0, 0), "built one by one");
+    let copy = next.clone();
+    assert_eq!(copy, next);
+    drop(next);
+    let sized = HeaderMap::with_capacity(16, 100);
+    assert_eq!(
+      (kept_buffers(), kept_entries()),
+      (0, 0),
+      "with room for them"
+    );
+    assert!(sized.entries.capacity() >= 16 && sized.data.capacity() >= 100);
+    drop((copy, sized));
+    assert_eq!((kept_buffers(), kept_entries()), (2, 2));
+    // A map of few headers keeps no entries; the entries a map of too many grew are not kept.
+    drop(numbered(INLINE_ENTRIES as u64));
+    assert_eq!((kept_buffers(), kept_entries()), (2, 2));
+    drop(numbered(MOST_ENTRIES as u64 + 1));
+    assert_eq!((kept_buffers(), kept_entries()), (2, 1));
+    // Nothing is taken for a map with nothing in it.
+    let empty = HeaderMap::with_capacity(0, 0);
+    assert_eq!((empty.data.capacity(), kept_buffers()), (0, 2));
+    assert_eq!(empty.clone().data.capacity(), 0);
+  }
+
+  #[test]
+  fn compacting_a_map_moves_its_bytes_to_a_kept_buffer_and_keeps_the_old_one() {
+    let mut map = HeaderMap::new();
+    map.add(b"a", &[b'x'; 300]);
+    map.add(b"b", b"y");
+    drop(numbered(1));
+    let was = kept_buffers();
+    map.remove(b"a");
+    assert_eq!(map.garbage, 0, "compacted");
+    assert_eq!(kept_buffers(), was, "one taken, one kept");
+    assert_eq!(map.get(b"b"), Some(&b"y"[..]));
+  }
 
   #[test]
   fn names_compare_without_case_and_only_whole() {

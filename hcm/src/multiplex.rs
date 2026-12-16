@@ -82,6 +82,9 @@ fn keep_spare_stream(spare: SpareStream) {
   });
 }
 
+/// The tries a stream's connects claimed, with the shared connections they start on.
+type Claimed = SmallVec<[(UpstreamId, UpstreamId); 2]>;
+
 /// An HTTP/2 upstream connection that the connection's streams share, as Envoy's pool has its
 /// streams share one. It carries the id of the stream that got it from the pool, and each stream
 /// on it goes by an id of its own.
@@ -539,7 +542,7 @@ impl Http2Connection {
         Some(reason) => s.connection.on_local_close(reason),
         None => s.connection.on_close(),
       };
-      self.parked.append(&mut s.connection.take_all_parked());
+      self.parked.extend(s.connection.take_all_parked());
       self.keep(None, actions);
     }
     for (_, token) in std::mem::take(&mut self.timers) {
@@ -779,7 +782,8 @@ impl Http2Connection {
 
   /// Writes what the shared connections have after streams left them: the resets of the streams.
   fn flush_dirty(&mut self) {
-    for hub in std::mem::take(&mut self.dirty) {
+    let mut dirty = std::mem::take(&mut self.dirty);
+    for hub in dirty.drain(..) {
       if let Some(h) = self.hubs.get(&hub) {
         let bytes = h.session.flush();
         if !bytes.is_empty() {
@@ -787,16 +791,14 @@ impl Http2Connection {
         }
       }
     }
+    if self.dirty.is_empty() {
+      self.dirty = dirty;
+    }
   }
 
   /// Takes the connects of HTTP/2 tries that a shared connection can serve out of `actions`, and
   /// remembers what the others ask for, to share the connection they get.
-  fn claim(
-    &mut self,
-    index: u64,
-    actions: Vec<Action>,
-    claimed: &mut Vec<(UpstreamId, UpstreamId)>,
-  ) -> Vec<Action> {
+  fn claim(&mut self, index: u64, actions: Vec<Action>, claimed: &mut Claimed) -> Vec<Action> {
     let stream = self.streams.get(&index);
     let shares = |id: &UpstreamId, options: &ConnectOptions| {
       options.shareable() && stream.is_some_and(|s| s.connection.try_http2(*id))
@@ -807,75 +809,71 @@ impl Http2Connection {
     {
       return actions;
     }
-    let mut kept = Vec::with_capacity(actions.len());
-    for a in actions {
-      if let Action::UpstreamConnect {
+    let mut actions = actions;
+    actions.retain_mut(|a| {
+      let Action::UpstreamConnect {
         id,
         cluster,
         options,
-      } = &a
+      } = a
+      else {
+        return true;
+      };
+      if !options.shareable()
+        || !self
+          .streams
+          .get(&index)
+          .is_some_and(|s| s.connection.try_http2(*id))
       {
-        if options.shareable()
-          && self
-            .streams
-            .get(&index)
-            .is_some_and(|s| s.connection.try_http2(*id))
-        {
-          let open: SmallVec<[(UpstreamId, usize, u64); 4]> = self
-            .hubs
-            .iter()
-            .filter(|(hub, h)| {
-              h.cluster == *cluster
-                && h.options == **options
-                && h.session.can_open()
-                && !crate::downstream::upstream_is_draining(**hub)
-            })
-            .map(|(hub, h)| (*hub, h.users.len(), h.host.as_ref().map_or(0, |h| h.id)))
-            .collect();
-          if !open.is_empty() {
-            // The router picks a host for each request; the stream shares a connection to it.
-            let hosts: SmallVec<[u64; 4]> = open.iter().map(|o| o.2).collect();
-            let picked = match crate::downstream::cluster_choose_host(cluster, options, &hosts) {
-              None => Ok(None),
-              Some(Ok(host)) => Ok(Some(host)),
-              Some(Err(address)) => Err(address),
-            };
-            match picked {
-              Ok(host) => {
-                let hub = open
-                  .iter()
-                  .filter(|o| host.is_none_or(|h| o.2 == h))
-                  .min_by_key(|o| o.1)
-                  .map(|o| o.0);
-                if let Some(hub) = hub {
-                  claimed.push((*id, hub));
-                  continue;
-                }
-              },
-              Err(address) => {
-                // A host no shared connection goes to: a connection of its own to that host.
-                self
-                  .asked
-                  .insert(*id, (cluster.clone(), (**options).clone()));
-                let mut options = options.clone();
-                options.override_host = Some((address, true));
-                kept.push(Action::UpstreamConnect {
-                  id: *id,
-                  cluster: cluster.clone(),
-                  options,
-                });
-                continue;
-              },
+        return true;
+      }
+      let open: SmallVec<[(UpstreamId, usize, u64); 4]> = self
+        .hubs
+        .iter()
+        .filter(|(hub, h)| {
+          h.cluster == *cluster
+            && h.options == **options
+            && h.session.can_open()
+            && !crate::downstream::upstream_is_draining(**hub)
+        })
+        .map(|(hub, h)| (*hub, h.users.len(), h.host.as_ref().map_or(0, |h| h.id)))
+        .collect();
+      if !open.is_empty() {
+        // The router picks a host for each request; the stream shares a connection to it.
+        let hosts: SmallVec<[u64; 4]> = open.iter().map(|o| o.2).collect();
+        let picked = match crate::downstream::cluster_choose_host(cluster, options, &hosts) {
+          None => Ok(None),
+          Some(Ok(host)) => Ok(Some(host)),
+          Some(Err(address)) => Err(address),
+        };
+        match picked {
+          Ok(host) => {
+            let hub = open
+              .iter()
+              .filter(|o| host.is_none_or(|h| o.2 == h))
+              .min_by_key(|o| o.1)
+              .map(|o| o.0);
+            if let Some(hub) = hub {
+              claimed.push((*id, hub));
+              return false;
             }
-          }
-          self
-            .asked
-            .insert(*id, (cluster.clone(), (**options).clone()));
+          },
+          Err(address) => {
+            // A host no shared connection goes to: a connection of its own to that host.
+            self
+              .asked
+              .insert(*id, (cluster.clone(), (**options).clone()));
+            options.override_host = Some((address, true));
+            return true;
+          },
         }
       }
-      kept.push(a);
-    }
-    kept
+      self
+        .asked
+        .insert(*id, (cluster.clone(), (**options).clone()));
+      true
+    });
+    actions
   }
 
   /// The stream `id` starts on the shared connection `hub`, as on a pooled connection that is
@@ -997,13 +995,13 @@ impl Http2Connection {
   fn settle_stream(&mut self, index: u64, actions: Vec<Action>) {
     // The stream can end before its parked sessions go to the pool.
     if let Some(s) = self.streams.get_mut(&index) {
-      self.parked.append(&mut s.connection.take_all_parked());
+      self.parked.extend(s.connection.take_all_parked());
     }
     let Some(id) = self.streams.get(&index).map(|s| s.id) else {
       self.keep(None, actions);
       return;
     };
-    let mut claimed = Vec::new();
+    let mut claimed = Claimed::new();
     let actions = self.claim(index, actions, &mut claimed);
     let closed = self.keep(Some(id), actions);
     let Some(s) = self.streams.get_mut(&index) else {
@@ -1040,7 +1038,7 @@ impl Http2Connection {
       self.codec.reset_with(id, code);
       if let Some(s) = self.streams.get_mut(&index) {
         let actions = s.connection.on_close();
-        self.parked.append(&mut s.connection.take_all_parked());
+        self.parked.extend(s.connection.take_all_parked());
         self.keep(None, actions);
       }
     }
@@ -1251,7 +1249,7 @@ impl Http2Connection {
     self.actions.push(Action::Close { delayed });
     for (_, mut s) in self.clear_streams().into_iter().rev() {
       let actions = s.connection.on_connection_close();
-      self.parked.append(&mut s.connection.take_all_parked());
+      self.parked.extend(s.connection.take_all_parked());
       self.keep(None, actions);
     }
     for (_, token) in std::mem::take(&mut self.timers) {

@@ -7,7 +7,8 @@ use crate::body::Body;
 use crate::codec::hpack::{Decoder, Encoder};
 use crate::codec::StreamId;
 use crate::headers::HeaderMap;
-use bytes::Bytes;
+use crate::queue::Queue;
+use bytes::BytesMut;
 use envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, VecDeque};
@@ -116,7 +117,7 @@ struct Stream {
   /// What the stream may still send.
   send_window: i64,
   /// The response's body waiting for the windows.
-  queue: VecDeque<Body>,
+  queue: Queue<[Option<Body>; 2]>,
   /// The response ended in the codec: once the queue goes, this goes.
   end: Option<End>,
   /// `setFlushTimeout`.
@@ -131,15 +132,30 @@ struct Stream {
   blocked: bool,
 }
 
+/// The room for frames a connection takes at first: once what was written of it is gone, the next
+/// frames go in it again.
+const WIRE_BUFFER: usize = 1024;
+
 /// The bytes going to the peer: frames, and body pieces as they are.
-#[derive(Default)]
 pub(super) struct Wire {
-  pub(super) out: Vec<u8>,
+  /// The frames since the last write, after those of the writes before, which share the buffer
+  /// until they go.
+  pub(super) out: BytesMut,
   /// The bodies to write, each after the bytes of `out` up to where it is.
   pieces: Vec<(usize, Body)>,
   /// Where the head of the last frame starts in `out`, and its stream, while it is a `DATA` frame
   /// that only its data follows.
   data: Option<(usize, u32)>,
+}
+
+impl Default for Wire {
+  fn default() -> Self {
+    Self {
+      out: BytesMut::with_capacity(WIRE_BUFFER),
+      pieces: Vec::new(),
+      data: None,
+    }
+  }
 }
 
 impl Wire {
@@ -181,15 +197,13 @@ impl Wire {
   /// bodies and the frames' heads in one buffer.
   pub(super) fn take(&mut self) -> SmallVec<[Body; 1]> {
     self.data = None;
-    let out = std::mem::take(&mut self.out);
-    if self.pieces.is_empty() {
-      return if out.is_empty() {
-        SmallVec::new()
-      } else {
-        smallvec::smallvec![Body::Owned(out)]
-      };
+    if self.out.is_empty() && self.pieces.is_empty() {
+      return SmallVec::new();
     }
-    let out = Bytes::from(out);
+    let out = self.out.split().freeze();
+    if self.pieces.is_empty() {
+      return smallvec::smallvec![Body::Shared(out)];
+    }
     let mut parts = SmallVec::with_capacity(2 * self.pieces.len() + 1);
     let mut at = 0;
     for (end, piece) in self.pieces.drain(..) {
@@ -204,10 +218,7 @@ impl Wire {
 
 /// The first `n` bytes of `body`, which keeps the rest; neither is copied.
 pub(super) fn split_front(body: &mut Body, n: usize) -> Body {
-  let mut bytes = std::mem::take(body).into_bytes();
-  let front = bytes.split_to(n);
-  *body = Body::Shared(bytes);
-  Body::Shared(front)
+  body.split_to(n)
 }
 
 pub struct Http2Server {
@@ -921,7 +932,7 @@ impl Http2Server {
         unreleased: 0,
         deferred: Vec::new(),
         send_window: self.peer_initial_window,
-        queue: VecDeque::new(),
+        queue: Queue::new(),
         end: None,
         flush_timeout_ms: 0,
         held: false,
@@ -1271,8 +1282,10 @@ impl Http2Server {
     let Some(s) = self.stream_mut(stream) else {
       return;
     };
-    s.queue
-      .extend(data.into().into_parts().filter(|p| !p.is_empty()));
+    let data = data.into();
+    if !data.is_empty() {
+      s.queue.push_back(data);
+    }
     if end_stream {
       s.end = Some(End::Data);
     }
@@ -1313,7 +1326,8 @@ impl Http2Server {
         }
         return;
       }
-      let n = (room as usize).min(front.len());
+      let first = front.parts().next().map_or(0, <[u8]>::len);
+      let n = (room as usize).min(first);
       let piece = if n == front.len() {
         s.queue.pop_front().unwrap_or_default()
       } else {
@@ -1418,7 +1432,7 @@ impl Http2Server {
       return;
     }
     // The block is cut into frames of the largest size the peer takes.
-    let block = self.wire.out.split_off(block_start);
+    let block = self.wire.out[block_start ..].to_vec();
     self.wire.out.truncate(start);
     let mut chunks = block.chunks(self.peer_max_frame).peekable();
     let mut kind = HEADERS;
@@ -1538,7 +1552,7 @@ fn status(headers: &HeaderMap) -> Option<&[u8]> {
 }
 
 /// A header name as HTTP/2 has it: a token, in lower case.
-fn valid_name(name: &[u8]) -> bool {
+pub(super) fn valid_name(name: &[u8]) -> bool {
   !name.is_empty()
     && name.iter().all(|&b| {
       b.is_ascii_lowercase()
@@ -1886,7 +1900,7 @@ mod tests {
     let mut w = Wire::default();
     w.head(payload.len(), kind, flags, stream);
     w.out.extend_from_slice(payload);
-    w.out
+    w.out.to_vec()
   }
 
   fn frames(mut b: &[u8]) -> Vec<F> {
@@ -3159,6 +3173,54 @@ mod tests {
     let wire: Vec<u8> = pieces.iter().flat_map(|p| p.iter().copied()).collect();
     let out = frames(&wire);
     assert_eq!(out.last().map(|f| f.flags), Some(END_STREAM));
+  }
+
+  #[test]
+  fn bodies_wait_for_the_window_as_they_are_without_an_allocation() {
+    let mut r = Raw::new();
+    r.send(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]));
+    r.request(1, GET, true);
+    r.out();
+    for _ in 0 .. 2 {
+      let mut body = Body::Shared(bytes::Bytes::from_static(b"ab"));
+      body.append(Body::Shared(bytes::Bytes::from_static(b"cd")));
+      r.server.encode_data_owned(1, body, false);
+    }
+    r.server.encode_data_owned(1, Body::default(), true);
+    let queue = &r.server.streams[&1].queue;
+    assert_eq!((queue.len(), queue.spilled()), (2, false));
+    assert!(queue.iter().all(|b| b.parts().count() == 2));
+  }
+
+  #[test]
+  fn the_frames_of_a_write_go_where_those_of_the_writes_before_were_once_they_are_gone() {
+    let mut w = Wire::default();
+    let start = w.out.as_ptr() as usize;
+    let room = start .. start + WIRE_BUFFER;
+    for i in 0 .. 3 * WIRE_BUFFER / 17 {
+      w.head(8, PING, 0, 0);
+      w.out.extend_from_slice(&(i as u64).to_be_bytes());
+      let out = w.take();
+      assert_eq!(out.len(), 1);
+      assert!(room.contains(&(out[0].as_ptr() as usize)), "write {i}");
+      assert_eq!(out[0][9 ..], (i as u64).to_be_bytes());
+    }
+    assert!(w.take().is_empty());
+  }
+
+  #[test]
+  fn the_frames_of_a_write_still_held_stay_as_they_are() {
+    let mut w = Wire::default();
+    w.head(8, PING, 0, 0);
+    w.out.extend_from_slice(&[7; 8]);
+    let held = w.take();
+    let before = held[0].to_vec();
+    for _ in 0 .. 3 * WIRE_BUFFER / 17 {
+      w.head(8, PING, 0, 0);
+      w.out.extend_from_slice(&[1; 8]);
+      drop(w.take());
+    }
+    assert_eq!(held[0].to_vec(), before);
   }
 
   #[test]

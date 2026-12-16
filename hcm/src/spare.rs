@@ -2,7 +2,8 @@
 //! would otherwise each take an allocation of their own.
 
 use std::cell::RefCell;
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
+use std::ops::{Deref, DerefMut};
 
 /// The capacity of a buffer for a message's head, which the buffers a worker keeps have at least.
 pub const HEAD_BUFFER: usize = 512;
@@ -20,19 +21,36 @@ thread_local! {
 
 /// An empty buffer of [`HEAD_BUFFER`] bytes or more, one this worker kept if there is one.
 pub fn head_buffer() -> Vec<u8> {
-  BUFFERS
-    .with_borrow_mut(Vec::pop)
-    .unwrap_or_else(|| Vec::with_capacity(HEAD_BUFFER))
+  buffer(HEAD_BUFFER)
 }
 
-/// Keeps the buffer of a write that was copied, for a head, if it is as long as one and not much
+/// An empty buffer of `n` bytes or more, and of [`HEAD_BUFFER`] bytes at least, so that the worker
+/// keeps it once it goes: one this worker kept if there is one.
+pub fn buffer(n: usize) -> Vec<u8> {
+  let mut buffer = BUFFERS
+    .try_with(|buffers| buffers.borrow_mut().pop())
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| Vec::with_capacity(n.max(HEAD_BUFFER)));
+  buffer.reserve(n);
+  buffer
+}
+
+/// How many buffers this worker keeps.
+#[cfg(test)]
+pub fn kept_buffers() -> usize {
+  BUFFERS.with_borrow(Vec::len)
+}
+
+/// Keeps a buffer that went, for a head or a header map, if it is as long as one and not much
 /// longer.
 pub fn keep_buffer(mut buffer: Vec<u8>) {
   if !(HEAD_BUFFER ..= MOST_BUFFER).contains(&buffer.capacity()) {
     return;
   }
   buffer.clear();
-  BUFFERS.with_borrow_mut(|buffers| {
+  let _ = BUFFERS.try_with(|buffers| {
+    let mut buffers = buffers.borrow_mut();
     if buffers.capacity() == 0 {
       buffers.reserve_exact(SPARE_BUFFERS);
     }
@@ -92,6 +110,12 @@ impl<T> Spares<T> {
     self.keep_empty(spare);
   }
 
+  /// How many boxes are kept.
+  #[cfg(test)]
+  pub fn kept(&self) -> usize {
+    self.boxes.borrow().len()
+  }
+
   fn keep_empty(&self, spare: Box<MaybeUninit<T>>) {
     let mut boxes = self.boxes.borrow_mut();
     if boxes.capacity() == 0 {
@@ -100,6 +124,62 @@ impl<T> Spares<T> {
     if boxes.len() < self.most {
       boxes.push(spare);
     }
+  }
+}
+
+/// A type whose boxes a worker keeps, in a thread local's spares.
+pub trait Spare: Sized + 'static {
+  fn spares() -> &'static std::thread::LocalKey<Spares<Self>>;
+}
+
+/// A value in a box that the worker keeps for the next value of its type once this one goes.
+pub struct Kept<T: Spare>(ManuallyDrop<Box<T>>);
+
+impl<T: Spare> Kept<T> {
+  pub fn new(value: T) -> Self {
+    let mut value = Some(value);
+    let b = T::spares()
+      .try_with(|spares| spares.boxed(value.take().expect("boxed once")))
+      .unwrap_or_else(|_| Box::new(value.take().expect("boxed once")));
+    Kept(ManuallyDrop::new(b))
+  }
+
+  /// The value, whose box is kept.
+  pub fn into_inner(self) -> T {
+    let mut this = ManuallyDrop::new(self);
+    // SAFETY: the box is taken once, from a value that is not dropped.
+    let mut b = Some(unsafe { ManuallyDrop::take(&mut this.0) });
+    T::spares()
+      .try_with(|spares| spares.unboxed(b.take().expect("unboxed once")))
+      .unwrap_or_else(|_| *b.take().expect("unboxed once"))
+  }
+}
+
+impl<T: Spare> Drop for Kept<T> {
+  fn drop(&mut self) {
+    // SAFETY: the box is taken once, as the value goes.
+    let b = unsafe { ManuallyDrop::take(&mut self.0) };
+    let _ = T::spares().try_with(|spares| spares.keep(b));
+  }
+}
+
+impl<T: Spare + Clone> Clone for Kept<T> {
+  fn clone(&self) -> Self {
+    Kept::new(T::clone(self))
+  }
+}
+
+impl<T: Spare> Deref for Kept<T> {
+  type Target = T;
+
+  fn deref(&self) -> &T {
+    &self.0
+  }
+}
+
+impl<T: Spare> DerefMut for Kept<T> {
+  fn deref_mut(&mut self) -> &mut T {
+    &mut self.0
   }
 }
 
@@ -156,6 +236,15 @@ mod tests {
     assert_eq!((at(&*b), b.1), (first_at, 2));
     drop(b);
     assert_eq!(drops.get(), 2);
+  }
+
+  #[test]
+  fn a_buffer_has_room_for_what_it_is_for_and_is_long_enough_to_keep() {
+    assert!(buffer(1).capacity() >= HEAD_BUFFER);
+    assert!(buffer(MOST_BUFFER * 2).capacity() >= MOST_BUFFER * 2);
+    keep_buffer(Vec::with_capacity(HEAD_BUFFER));
+    assert!(buffer(HEAD_BUFFER + 1).capacity() > HEAD_BUFFER);
+    assert_eq!(BUFFERS.with_borrow(Vec::len), 0, "the kept one, grown");
   }
 
   #[test]

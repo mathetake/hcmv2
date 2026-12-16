@@ -1,6 +1,7 @@
 //! A piece of a body: bytes of the module's own, or a slice of what a codec read, which is
 //! copied only if it is changed.
 
+use crate::spare::{Kept, Spare, Spares};
 use bytes::Bytes;
 use envoy_proxy_dynamic_modules_rust_sdk::abi;
 use envoy_proxy_dynamic_modules_rust_sdk::network::EnvoySlice;
@@ -68,6 +69,55 @@ impl Drop for LentChunk {
       }
     };
     drop(slice);
+    keep_read(&self.read);
+  }
+}
+
+/// The reads a worker keeps.
+const SPARE_READS: usize = 8;
+
+thread_local! {
+  /// The reads nothing refers to any more, for the next reads to lend pieces from.
+  static READS: RefCell<Vec<Rc<LentRead>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keeps `read` for the next read if nothing else refers to it.
+fn keep_read(read: &Rc<LentRead>) {
+  if Rc::strong_count(read) == 1 {
+    let _ = READS.try_with(|reads| {
+      let mut reads = reads.borrow_mut();
+      if reads.len() < SPARE_READS {
+        reads.push(read.clone());
+      }
+    });
+  }
+}
+
+/// A read of `chunks`, in one the worker kept if there is one.
+fn new_read(chunks: &[(usize, usize)]) -> Rc<LentRead> {
+  let slot = |&(start, len): &(usize, usize)| Slot {
+    start,
+    end: start + len,
+    owners: 0,
+    slice: None,
+  };
+  match READS
+    .try_with(|reads| reads.borrow_mut().pop())
+    .ok()
+    .flatten()
+  {
+    Some(mut read) => {
+      let r = Rc::get_mut(&mut read).expect("nothing else refers to a kept read");
+      let slots = r.slots.get_mut();
+      slots.clear();
+      slots.extend(chunks.iter().map(slot));
+      r.over.set(false);
+      read
+    },
+    None => Rc::new(LentRead {
+      slots: RefCell::new(chunks.iter().map(slot).collect()),
+      over: Cell::new(false),
+    }),
   }
 }
 
@@ -165,25 +215,7 @@ impl Lent {
 
   fn read(&mut self) -> Rc<LentRead> {
     let chunks = &self.chunks;
-    self
-      .read
-      .get_or_insert_with(|| {
-        Rc::new(LentRead {
-          slots: RefCell::new(
-            chunks
-              .iter()
-              .map(|&(start, len)| Slot {
-                start,
-                end: start + len,
-                owners: 0,
-                slice: None,
-              })
-              .collect(),
-          ),
-          over: Cell::new(false),
-        })
-      })
-      .clone()
+    self.read.get_or_insert_with(|| new_read(chunks)).clone()
   }
 
   /// An owner of what is left of a chunk, if anything is.
@@ -300,6 +332,8 @@ impl Lending {
       .filter_map(|s| s.slice.take())
       .collect();
     drop(unused);
+    drop(lent);
+    keep_read(&read);
   }
 }
 
@@ -389,7 +423,7 @@ pub fn moved(
     };
     let parts: SmallVec<[Bytes; 8]> = match body {
       Body::Shared(b) => smallvec::smallvec![b],
-      Body::Pieces(p) => p.parts,
+      Body::Pieces(p) => p.into_inner().parts,
       Body::Owned(_) => unreachable!(),
     };
     let mut pieces = SmallVec::new();
@@ -493,7 +527,24 @@ pub enum Body {
   Shared(Bytes),
   /// Pieces of what a codec read at once, as one body: they go on as they are, and are joined,
   /// once, only for what needs the bytes in one place.
-  Pieces(Box<Pieces>),
+  Pieces(PiecesBox),
+}
+
+/// The boxes of pieces a worker keeps.
+const SPARE_PIECES: usize = 64;
+
+thread_local! {
+  /// The boxes of pieces that went, for the next pieces.
+  static PIECE_BOXES: Spares<Pieces> = const { Spares::new(SPARE_PIECES) };
+}
+
+/// [`Pieces`] in a box that the worker keeps for the next pieces once they go.
+pub type PiecesBox = Kept<Pieces>;
+
+impl Spare for Pieces {
+  fn spares() -> &'static std::thread::LocalKey<Spares<Self>> {
+    &PIECE_BOXES
+  }
 }
 
 /// Two or more pieces, none of them empty.
@@ -598,7 +649,7 @@ impl Body {
     match self {
       Body::Owned(v) => v,
       Body::Shared(b) => b.to_vec(),
-      Body::Pieces(p) => p.into_vec(),
+      Body::Pieces(p) => p.into_inner().into_vec(),
     }
   }
 
@@ -607,7 +658,7 @@ impl Body {
     match self {
       Body::Owned(v) => Bytes::from(v),
       Body::Shared(b) => b,
-      Body::Pieces(p) => Bytes::from(p.into_vec()),
+      Body::Pieces(p) => Bytes::from(p.into_inner().into_vec()),
     }
   }
 
@@ -643,7 +694,10 @@ impl Body {
   /// The body as its pieces, each a body of its own, without joining them.
   pub fn into_parts(self) -> impl Iterator<Item = Body> {
     let (one, many) = match self {
-      Body::Pieces(p) => (None, Some(p.parts.into_iter().map(Body::Shared))),
+      Body::Pieces(p) => (
+        None,
+        Some(p.into_inner().parts.into_iter().map(Body::Shared)),
+      ),
       one => (Some(one), None),
     };
     one.into_iter().chain(many.into_iter().flatten())
@@ -655,12 +709,45 @@ impl Body {
     match parts.len() {
       0 => Body::default(),
       1 => Body::Shared(parts.swap_remove(0)),
-      _ => Body::Pieces(Box::new(Pieces {
+      _ => Body::Pieces(PiecesBox::new(Pieces {
         len: parts.iter().map(Bytes::len).sum(),
         parts,
         joined: std::cell::OnceCell::new(),
       })),
     }
+  }
+
+  /// The first `n` bytes, which the body keeps the rest of: neither is copied, and pieces stay
+  /// pieces.
+  pub fn split_to(&mut self, n: usize) -> Body {
+    if n == 0 {
+      return Body::default();
+    }
+    if n >= self.len() {
+      return std::mem::take(self);
+    }
+    if let Body::Pieces(pieces) = self {
+      let (mut whole, mut left) = (0, n);
+      while pieces.parts[whole].len() <= left {
+        left -= pieces.parts[whole].len();
+        whole += 1;
+      }
+      let mut front: SmallVec<[Bytes; 8]> = pieces.parts.drain(.. whole).collect();
+      if left > 0 {
+        front.push(pieces.parts[0].split_to(left));
+      }
+      pieces.len -= n;
+      pieces.joined = std::cell::OnceCell::new();
+      if pieces.parts.len() == 1 {
+        let last = pieces.parts.pop().unwrap_or_default();
+        *self = Body::Shared(last);
+      }
+      return Body::from_parts(front);
+    }
+    let mut bytes = std::mem::take(self).into_bytes();
+    let front = bytes.split_to(n);
+    *self = Body::Shared(bytes);
+    Body::Shared(front)
   }
 
   /// Adds `other` after the bytes, as a piece of its own rather than a copy.
@@ -677,7 +764,7 @@ impl Body {
         p.joined = std::cell::OnceCell::new();
         p
       },
-      first => Box::new(Pieces {
+      first => PiecesBox::new(Pieces {
         len: first.len(),
         parts: smallvec::smallvec![first.into_bytes()],
         joined: std::cell::OnceCell::new(),
@@ -685,7 +772,7 @@ impl Body {
     };
     pieces.len += other.len();
     match other {
-      Body::Pieces(p) => pieces.parts.extend(p.parts),
+      Body::Pieces(p) => pieces.parts.extend(p.into_inner().parts),
       one => pieces.parts.push(one.into_bytes()),
     }
     *self = Body::Pieces(pieces);
@@ -969,6 +1056,39 @@ pub(crate) mod tests {
   }
 
   #[test]
+  fn a_read_nothing_refers_to_holds_the_next_read() {
+    let data = b"abcdef".to_vec();
+    let chunks = [(data.as_ptr(), data.len())];
+    let mut connection = FakeConnection {
+      read: Some((
+        ReadSource::Downstream,
+        vec![(data.as_ptr() as usize, data.len())],
+      )),
+      ..Default::default()
+    };
+    let kept = || READS.with_borrow(Vec::len);
+    released();
+    crate::downstream::scoped(&mut connection, || {
+      lend(ReadSource::Downstream, &chunks, || ());
+      assert_eq!(kept(), 0, "a read nothing was lent from");
+      lend(ReadSource::Downstream, &chunks, || {
+        drop(Body::lent(&data[1 ..]));
+      });
+      assert_eq!(kept(), 1, "a read whose pieces went with it");
+      let piece = lend(ReadSource::Downstream, &chunks, || {
+        let piece = Body::lent(&data[2 ..]);
+        assert_eq!(kept(), 0, "the next read took it");
+        piece
+      });
+      assert_eq!((kept(), &piece[..]), (0, &b"cdef"[..]));
+      assert!(released().is_empty());
+      drop(piece);
+      assert_eq!(released(), [1]);
+      assert_eq!(kept(), 1, "a read whose last piece went after it");
+    });
+  }
+
+  #[test]
   fn a_piece_nothing_keeps_past_the_read_is_not_handed_over() {
     let data = b"data".to_vec();
     let chunks = [(data.as_ptr(), data.len())];
@@ -1234,6 +1354,115 @@ pub(crate) mod tests {
     assert!(matches!(body, Body::Owned(_)));
     assert_eq!(body, b"bcd");
     assert_eq!(read, &b"abc"[..]);
+  }
+
+  #[test]
+  fn a_body_splits_where_asked_without_a_copy() {
+    let (a, b, c) = (
+      Bytes::from_static(b"ab"),
+      Bytes::from_static(b"cde"),
+      Bytes::from_static(b"f"),
+    );
+    let pieces = || {
+      let mut body = Body::Shared(a.clone());
+      body.append(Body::Shared(b.clone()));
+      body.append(Body::Shared(c.clone()));
+      body
+    };
+    let before = joins();
+    let parts = |body: &Body| body.parts().map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let vecs = |v: &[&[u8]]| v.iter().map(|p| p.to_vec()).collect::<Vec<_>>();
+    for (n, front, rest) in [
+      (0, vec![], vec![&b"ab"[..], b"cde", b"f"]),
+      (1, vec![&b"a"[..]], vec![&b"b"[..], b"cde", b"f"]),
+      (2, vec![&b"ab"[..]], vec![&b"cde"[..], b"f"]),
+      (4, vec![&b"ab"[..], b"cd"], vec![&b"e"[..], b"f"]),
+      (5, vec![&b"ab"[..], b"cde"], vec![&b"f"[..]]),
+      (6, vec![&b"ab"[..], b"cde", b"f"], vec![]),
+      (9, vec![&b"ab"[..], b"cde", b"f"], vec![]),
+    ] {
+      let mut body = pieces();
+      let split = body.split_to(n);
+      assert_eq!(
+        (parts(&split), parts(&body)),
+        (vecs(&front), vecs(&rest)),
+        "at {n}"
+      );
+      assert_eq!(
+        (split.len(), body.len()),
+        (n.min(6), 6 - n.min(6)),
+        "at {n}"
+      );
+      assert!(!matches!(split, Body::Pieces(_)) || front.len() > 1);
+      assert!(!matches!(body, Body::Pieces(_)) || rest.len() > 1);
+    }
+    let mut body = pieces();
+    let front = body.split_to(3);
+    let at = |x: &Body| x.parts().map(<[u8]>::as_ptr).collect::<Vec<_>>();
+    assert_eq!(at(&front)[0], a.as_ptr());
+    assert_eq!(
+      (at(&front)[1], at(&body)[0]),
+      (b.as_ptr(), b[1 ..].as_ptr())
+    );
+    assert_eq!(joins(), before, "nothing joined");
+    let mut owned = Body::from(b"xyz".to_vec());
+    assert_eq!(
+      (owned.split_to(1), owned),
+      (Body::from(&b"x"[..]), Body::from(&b"yz"[..]))
+    );
+    let mut seen = pieces();
+    assert_eq!(&seen[..], b"abcdef");
+    let front = seen.split_to(1);
+    assert_eq!((&front[..], &seen[..]), (&b"a"[..], &b"bcdef"[..]));
+    let mut shared = Body::Shared(b.clone());
+    let front = shared.split_to(2);
+    assert_eq!(
+      (front.as_ptr(), shared.as_ptr()),
+      (b.as_ptr(), b[2 ..].as_ptr())
+    );
+  }
+
+  #[test]
+  fn the_box_of_pieces_that_went_holds_the_next_pieces() {
+    let two = || {
+      Body::from_parts(smallvec::smallvec![
+        Bytes::from_static(b"ab"),
+        Bytes::from_static(b"cd")
+      ])
+    };
+    let kept = || PIECE_BOXES.with(Spares::kept);
+    assert_eq!(kept(), 0);
+    drop(two());
+    assert_eq!(kept(), 1, "a dropped body's box");
+    let next = two();
+    assert_eq!(kept(), 0);
+    let parts: Vec<Body> = next.into_parts().collect();
+    assert_eq!(
+      (parts.len(), kept()),
+      (2, 1),
+      "the box of pieces taken apart"
+    );
+    let mut joined = two();
+    let copy = joined.clone();
+    assert_eq!(kept(), 0);
+    assert_eq!(
+      (copy.into_vec(), &joined[..]),
+      (b"abcd".to_vec(), &b"abcd"[..])
+    );
+    assert_eq!(kept(), 1, "the box of pieces copied out");
+    joined.append(Body::from(b"e".to_vec()));
+    assert_eq!(kept(), 1, "appended to in its box");
+    assert_eq!(joined.into_bytes(), &b"abcde"[..]);
+    assert_eq!(kept(), 2, "the box of pieces made one");
+    let mut more = two();
+    more.append(two());
+    assert_eq!((more.parts().count(), kept()), (4, 1));
+    let mut moved = Body::from(b"x".to_vec());
+    moved.append(Body::from(b"y".to_vec()));
+    assert_eq!(kept(), 0);
+    drop(moved);
+    drop(more);
+    assert_eq!(kept(), 2);
   }
 
   #[test]

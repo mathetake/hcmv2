@@ -5,6 +5,7 @@
 
 use super::server::{
   split_front,
+  valid_name,
   valid_value,
   Head,
   Wire,
@@ -40,6 +41,8 @@ use crate::codec::hpack::{Decoder, Encoder};
 use crate::codec::http1::ClientEvent;
 use crate::codec::CodecError;
 use crate::headers::HeaderMap;
+use crate::queue::Queue;
+use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
@@ -97,10 +100,40 @@ enum Recv {
 
 /// The request line of a request, as `h2` sends it.
 struct Pseudo {
-  method: Vec<u8>,
-  scheme: Vec<u8>,
-  authority: Option<Vec<u8>>,
-  path: Vec<u8>,
+  method: SmallVec<[u8; 8]>,
+  scheme: SmallVec<[u8; 8]>,
+  authority: Option<SmallVec<[u8; 32]>>,
+  path: SmallVec<[u8; 64]>,
+}
+
+/// Whether `name`, lower-cased, is one the `http` crate takes, without the copy it makes of a name
+/// it does not know.
+fn header_name(name: &[u8]) -> bool {
+  name.len() < 1 << 16 && valid_name(name)
+}
+
+/// Whether the URI parser takes `path` as it is: a path and query that starts with `/`, of bytes
+/// it needs no check of, and no fragment to cut.
+fn plain_path(path: &[u8]) -> bool {
+  path.first() == Some(&b'/')
+    && path.len() < 1 << 15
+    && path.iter().all(
+      |&b| matches!(b, 0x21 | 0x24 ..= 0x3B | 0x3D | 0x3F ..= 0x5F | 0x61 ..= 0x7A | 0x7C | 0x7E),
+    )
+}
+
+/// Whether the URI parser takes `authority` as it is: a host name or IPv4 address, and maybe a
+/// port.
+fn plain_authority(authority: &[u8]) -> bool {
+  let (host, port) = match authority.iter().position(|&b| b == b':') {
+    Some(i) => (&authority[.. i], Some(&authority[i + 1 ..])),
+    None => (authority, None),
+  };
+  !host.is_empty()
+    && host
+      .iter()
+      .all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    && port.is_none_or(|p| (1 ..= 5).contains(&p.len()) && p.iter().all(u8::is_ascii_digit))
 }
 
 impl Pseudo {
@@ -110,25 +143,48 @@ impl Pseudo {
     let method = http::Method::from_bytes(h.get(b":method")?).ok()?;
     let authority = h.get(b":authority").or_else(|| h.get(b"host"));
     let path = h.get(b":path").unwrap_or(b"/");
+    let scheme = h.get(b":scheme").unwrap_or(b"http");
+    // What the parser takes as it is goes as it is, without the copies the parser makes.
+    if plain_path(path)
+      && authority.is_none_or(|a| plain_authority(a) && matches!(scheme, b"http" | b"https"))
+    {
+      return Some(Self {
+        method: SmallVec::from_slice(method.as_str().as_bytes()),
+        scheme: SmallVec::from_slice(if authority.is_some() { scheme } else { b"http" }),
+        authority: authority.map(SmallVec::from_slice),
+        path: SmallVec::from_slice(path),
+      });
+    }
+    Self::parsed(method, authority, scheme, path)
+  }
+
+  /// [`Pseudo::of`] by the URI parser.
+  fn parsed(
+    method: http::Method,
+    authority: Option<&[u8]>,
+    scheme: &[u8],
+    path: &[u8],
+  ) -> Option<Self> {
     let mut uri = http::Uri::builder();
     if let Some(a) = authority {
-      uri = uri
-        .scheme(h.get(b":scheme").unwrap_or(b"http"))
-        .authority(a);
+      uri = uri.scheme(scheme).authority(a);
     }
     let uri = uri.path_and_query(path).build().ok()?;
-    let mut path = uri
-      .path_and_query()
-      .map_or(&b""[..], |p| p.as_str().as_bytes())
-      .to_vec();
+    let mut path: SmallVec<[u8; 64]> = SmallVec::from_slice(
+      uri
+        .path_and_query()
+        .map_or(&b""[..], |p| p.as_str().as_bytes()),
+    );
     if path.is_empty() && method != http::Method::OPTIONS && method != http::Method::CONNECT {
-      path = b"/".to_vec();
+      path = SmallVec::from_slice(b"/");
     }
     Some(Self {
-      method: method.as_str().as_bytes().to_vec(),
+      method: SmallVec::from_slice(method.as_str().as_bytes()),
       // A request without an authority goes as `h2` forwards an HTTP/1 one: over `http`.
-      scheme: uri.scheme_str().unwrap_or("http").as_bytes().to_vec(),
-      authority: uri.authority().map(|a| a.as_str().as_bytes().to_vec()),
+      scheme: SmallVec::from_slice(uri.scheme_str().unwrap_or("http").as_bytes()),
+      authority: uri
+        .authority()
+        .map(|a| SmallVec::from_slice(a.as_str().as_bytes())),
       path,
     })
   }
@@ -142,7 +198,7 @@ struct Stream {
   /// What the stream may still send.
   send_window: i64,
   /// The request's body waiting for the windows.
-  queue: VecDeque<Body>,
+  queue: Queue<[Option<Body>; 2]>,
   /// The request ended in the codec: once the queue goes, this goes.
   end: Option<End>,
   /// `END_STREAM` went, or the stream was reset: nothing more goes.
@@ -202,7 +258,12 @@ struct Core {
   /// The streams waiting for the connection's window, in turn.
   blocked: VecDeque<u32>,
   wire: Wire,
+  /// The event queues of streams that went, for the next streams.
+  spare_events: Vec<VecDeque<ClientEvent>>,
 }
+
+/// The event queues of streams that went a connection keeps.
+const SPARE_EVENTS: usize = 4;
 
 impl Core {
   /// A connection, which begins with the preface and the client's `SETTINGS`, as `h2`'s client
@@ -234,6 +295,7 @@ impl Core {
       peer_max_frame: MAX_FRAME,
       blocked: VecDeque::new(),
       wire: Wire::default(),
+      spare_events: Vec::new(),
     };
     core.wire.out.extend_from_slice(PREFACE);
     let params = [
@@ -279,14 +341,14 @@ impl Core {
     let id = self.next_id;
     self.next_id += 2;
     self.opened += 1;
-    let head = pseudo.method == b"HEAD";
+    let head = pseudo.method[..] == b"HEAD"[..];
     self.streams.insert(
       id,
       Stream {
         waiting: None,
         open: false,
         send_window: self.peer_initial_window,
-        queue: VecDeque::new(),
+        queue: Queue::new(),
         end: end_stream.then_some(End::Data),
         send_done: false,
         blocked: false,
@@ -295,7 +357,7 @@ impl Core {
         unacked: 0,
         content_left: head.then_some(0),
         head,
-        events: VecDeque::new(),
+        events: self.spare_events.pop().unwrap_or_default(),
         failed: false,
         closed: false,
         frame_open: false,
@@ -393,7 +455,12 @@ impl Core {
     self.close_stream(id);
     self.waiting.retain(|w| *w != id);
     self.blocked.retain(|b| *b != id);
-    self.streams.remove(&id);
+    if let Some(mut s) = self.streams.remove(&id) {
+      if s.events.capacity() > 0 && self.spare_events.len() < SPARE_EVENTS {
+        s.events.clear();
+        self.spare_events.push(s.events);
+      }
+    }
   }
 
   fn send_data(&mut self, id: u32, data: Body, end_stream: bool) {
@@ -453,7 +520,8 @@ impl Core {
         }
         return;
       }
-      let n = (room as usize).min(front.len());
+      let first = front.parts().next().map_or(0, <[u8]>::len);
+      let n = (room as usize).min(first);
       let piece = if n == front.len() {
         s.queue.pop_front().unwrap_or_default()
       } else {
@@ -559,7 +627,7 @@ impl Core {
         || k == b"host"
         || CONNECTION_HEADERS.contains(&k)
         || (k == b"te" && v != b"trailers")
-        || http::HeaderName::from_bytes(k).is_err()
+        || !header_name(k)
         || !valid_value(v)
       {
         continue;
@@ -572,7 +640,7 @@ impl Core {
       self.wire.out[start .. start + 3].copy_from_slice(&[a, b, c]);
       return;
     }
-    let block = self.wire.out.split_off(block_start);
+    let block = self.wire.out[block_start ..].to_vec();
     self.wire.out.truncate(start);
     let mut chunks = block.chunks(self.peer_max_frame).peekable();
     let mut kind = HEADERS;
@@ -1136,7 +1204,7 @@ impl Core {
       return self.fail(PROTOCOL_ERROR);
     }
     let end_stream = flags & END_STREAM != 0;
-    let mut status: Option<Vec<u8>> = None;
+    let mut status: Option<SmallVec<[u8; 4]>> = None;
     let mut headers = HeaderMap::new();
     let mut malformed = false;
     let mut regular = false;
@@ -1149,7 +1217,7 @@ impl Core {
         if regular || pseudo != b"status" || status.is_some() {
           malformed = true;
         } else {
-          status = Some(value.to_vec());
+          status = Some(SmallVec::from_slice(value));
           headers.add(b":status", value);
         }
         return;
@@ -1164,7 +1232,7 @@ impl Core {
       if CONNECTION_HEADERS.contains(&name)
         || name == b"transfer-encoding"
         || (name == b"te" && value != b"trailers")
-        || http::HeaderName::from_bytes(name).is_err()
+        || !header_name(name)
         || !valid_value(value)
       {
         malformed = true;
@@ -1208,7 +1276,13 @@ impl Core {
     }
   }
 
-  fn response(&mut self, id: u32, status: Option<Vec<u8>>, headers: HeaderMap, end: bool) {
+  fn response(
+    &mut self,
+    id: u32,
+    status: Option<SmallVec<[u8; 4]>>,
+    headers: HeaderMap,
+    end: bool,
+  ) {
     let code = status
       .as_deref()
       .filter(|s| s.len() == 3 && s.iter().all(u8::is_ascii_digit))
@@ -1270,7 +1344,9 @@ pub struct Http2Client {
   core: Option<Rc<RefCell<Core>>>,
   /// The stream, once its request started.
   id: u32,
-  held: Vec<Held>,
+  /// What the stream sent before the connection was ready: mostly its headers, and maybe all of
+  /// its body.
+  held: SmallVec<[Held; 2]>,
   started: bool,
   /// What failed before the stream could start.
   events: VecDeque<ClientEvent>,
@@ -1312,7 +1388,7 @@ impl Http2Client {
       settings: settings.clone(),
       core: None,
       id: 0,
-      held: Vec::new(),
+      held: SmallVec::new(),
       started: false,
       events: VecDeque::new(),
       failed: false,
@@ -1553,7 +1629,7 @@ mod tests {
     let mut w = Wire::default();
     w.head(payload.len(), kind, flags, stream);
     w.out.extend_from_slice(payload);
-    w.out
+    w.out.to_vec()
   }
 
   fn settings(params: &[(u16, u32)]) -> Vec<u8> {
@@ -1873,10 +1949,46 @@ mod tests {
   }
 
   #[test]
+  fn a_request_body_in_pieces_goes_in_frames_without_joining_them() {
+    let (mut c, _) = started("POST", false, &[]);
+    let (a, b) = (
+      bytes::Bytes::from(vec![b'a'; 10_000]),
+      bytes::Bytes::from(vec![b'b'; 10_000]),
+    );
+    let mut body = Body::Shared(a.clone());
+    body.append(Body::Shared(b.clone()));
+    let joins = crate::body::joins();
+    let out = c.encode_request_body(body, true);
+    assert_eq!(crate::body::joins(), joins, "nothing joined the pieces");
+    assert!(shares(&out, &a) && shares(&out, &b));
+    let data: Vec<(u8, usize)> = frames(&out.into_vec())
+      .into_iter()
+      .map(|(kind, flags, _, payload)| (kind | flags, payload.len()))
+      .collect();
+    assert_eq!(data, [(DATA, 10_000), (DATA | END_STREAM, 10_000)]);
+    let (mut c, _) = started("POST", false, &[]);
+    let (a, b) = (
+      bytes::Bytes::from(vec![b'a'; 20_000]),
+      bytes::Bytes::from(vec![b'b'; 10]),
+    );
+    let mut body = Body::Shared(a.clone());
+    body.append(Body::Shared(b.clone()));
+    let joins = crate::body::joins();
+    let out = c.encode_request_body(body, true);
+    assert_eq!(crate::body::joins(), joins, "nothing joined the pieces");
+    assert!(shares(&out, &a[.. 16_384]) && shares(&out, &a[16_384 ..]) && shares(&out, &b));
+    let data: Vec<(u8, usize)> = frames(&out.into_vec())
+      .into_iter()
+      .map(|(kind, flags, _, payload)| (kind | flags, payload.len()))
+      .collect();
+    assert_eq!(data, [(DATA, 16_384), (DATA | END_STREAM, 3_626)]);
+  }
+
+  #[test]
   fn an_empty_end_of_a_request_body_is_a_frame_of_its_own() {
     let (mut c, _) = started("POST", false, &[]);
     let out = c.encode_request_body(Body::default(), true);
-    assert!(matches!(out, Body::Owned(_)));
+    assert_eq!(out.parts().count(), 1);
     assert_eq!(frames(&out.into_vec()), [(DATA, END_STREAM, 1, Vec::new())]);
     assert!(c.take_output().is_empty());
   }
@@ -2349,6 +2461,154 @@ mod tests {
         ))]
       );
     }
+  }
+
+  type Fields = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Vec<u8>);
+
+  fn fields(p: Option<Pseudo>) -> Option<Fields> {
+    p.map(|p| {
+      (
+        p.method.to_vec(),
+        p.scheme.to_vec(),
+        p.authority.map(|a| a.to_vec()),
+        p.path.to_vec(),
+      )
+    })
+  }
+
+  /// [`Pseudo::of`] and what the URI parser makes of the same request line.
+  fn both(
+    method: &[u8],
+    scheme: &[u8],
+    authority: Option<&[u8]>,
+    path: &[u8],
+  ) -> [Option<Fields>; 2] {
+    let mut h = HeaderMap::new();
+    h.add(b":method", method);
+    h.add(b":scheme", scheme);
+    if let Some(a) = authority {
+      h.add(b":authority", a);
+    }
+    h.add(b":path", path);
+    let parsed = http::Method::from_bytes(method)
+      .ok()
+      .and_then(|m| Pseudo::parsed(m, authority, scheme, path));
+    [fields(Pseudo::of(&h)), fields(parsed)]
+  }
+
+  #[test]
+  fn a_request_line_the_parser_takes_as_it_is_goes_as_the_parser_would_send_it() {
+    let mut plain = 0;
+    for b in 0 ..= 255u8 {
+      for path in [
+        vec![b'/', b],
+        vec![b'/', b'a', b'?', b],
+        vec![b'/', b'x', b, b'y'],
+      ] {
+        let [of, parsed] = both(b"GET", b"https", Some(b"example.com:8443"), &path);
+        assert_eq!(of, parsed, "path {path:?}");
+        plain += usize::from(plain_path(&path));
+        assert!(!plain_path(&path) || of.as_ref().is_some_and(|f| f.3 == path));
+      }
+      for authority in [
+        vec![b],
+        vec![b'a', b],
+        vec![b'a', b':', b],
+        vec![b, b'.', b'c', b':', b'1'],
+      ] {
+        for scheme in [&b"http"[..], b"https", b"ftp", b"HTTP", b"h t", b""] {
+          let [of, parsed] = both(b"POST", scheme, Some(&authority), b"/p");
+          assert_eq!(of, parsed, "authority {authority:?} over {scheme:?}");
+        }
+      }
+    }
+    assert!(plain > 3 * 70, "most paths of a byte are plain: {plain}");
+    for (method, scheme, authority, path) in [
+      (&b"GET"[..], &b"http"[..], None, &b"/a/b?c=d&e"[..]),
+      (b"GET", b"https", None, b"/x"),
+      (b"OPTIONS", b"http", Some(&b"h"[..]), b"*"),
+      (b"CONNECT", b"http", Some(b"h:443"), b""),
+      (b"GET", b"http", Some(b"h"), b""),
+      (b"GET", b"http", Some(b"h:65535"), b"/a#frag"),
+      (b"GET", b"http", Some(b"h:123456"), b"/"),
+      (b"GET", b"http", Some(b"[::1]:80"), b"/"),
+      (b"GET", b"http", Some(b"user@h"), b"/"),
+      (b"GET", b"http", Some(b"h:"), b"/"),
+      (b"get", b"http", Some(b"h"), b"/{\"json\"}"),
+      (b"BREW", b"http", Some(b"h"), b"/pot"),
+      (b"G T", b"http", Some(b"h"), b"/"),
+    ] {
+      let [of, parsed] = both(method, scheme, authority, path);
+      assert_eq!(of, parsed, "{method:?} {scheme:?} {authority:?} {path:?}");
+    }
+    let long = [&b"/"[..], &[b'a'; 1 << 15]].concat();
+    let [of, parsed] = both(b"GET", b"http", Some(b"h"), &long);
+    assert!(!plain_path(&long) && of == parsed);
+  }
+
+  #[test]
+  fn a_header_name_is_taken_as_the_http_crate_takes_it() {
+    for b in 0 ..= 255u8 {
+      for name in [
+        vec![b.to_ascii_lowercase()],
+        vec![b'x', b.to_ascii_lowercase(), b'y'],
+      ] {
+        assert_eq!(
+          header_name(&name),
+          http::HeaderName::from_bytes(&name).is_ok(),
+          "{name:?}"
+        );
+      }
+    }
+    for len in [0, (1 << 16) - 1, 1 << 16] {
+      let name = vec![b'a'; len];
+      assert_eq!(
+        header_name(&name),
+        http::HeaderName::from_bytes(&name).is_ok(),
+        "{len}"
+      );
+    }
+  }
+
+  #[test]
+  fn a_stream_takes_the_event_queue_of_one_that_went() {
+    let mut core = Core::new(&Http2Settings::default());
+    let mut h = HeaderMap::new();
+    h.add(b":method", b"GET");
+    h.add(b":path", b"/");
+    let first = core
+      .start_stream(Pseudo::of(&h).unwrap(), &h, true)
+      .unwrap();
+    let events = &mut core.streams.get_mut(&first).unwrap().events;
+    events.push_back(ClientEvent::Error(CodecError::PrematureClose));
+    let at = events.as_slices().0.as_ptr() as usize;
+    core.release(first);
+    assert_eq!(core.spare_events.len(), 1);
+    let next = core
+      .start_stream(Pseudo::of(&h).unwrap(), &h, true)
+      .unwrap();
+    let events = &core.streams[&next].events;
+    assert!(core.spare_events.is_empty() && events.is_empty());
+    assert_eq!(events.as_slices().0.as_ptr() as usize, at);
+    // The queue goes back each time its stream goes, as long as few are kept.
+    core.release(next);
+    let empty = core
+      .start_stream(Pseudo::of(&h).unwrap(), &h, true)
+      .unwrap();
+    core.release(empty);
+    assert_eq!(core.spare_events.len(), 1);
+    for _ in 0 .. SPARE_EVENTS + 1 {
+      core.spare_events.push(VecDeque::with_capacity(1));
+    }
+    let more = core
+      .start_stream(Pseudo::of(&h).unwrap(), &h, true)
+      .unwrap();
+    core.release(more);
+    assert_eq!(
+      core.spare_events.len(),
+      SPARE_EVENTS + 1,
+      "no more are kept"
+    );
   }
 
   #[test]

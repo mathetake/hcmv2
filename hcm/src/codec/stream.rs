@@ -24,8 +24,9 @@ pub enum StreamOutput {
   Trailers(HeaderMap),
 }
 
-/// What a stream sends downstream, which is one or two pieces at a time.
-pub type StreamOutputs = SmallVec<[StreamOutput; 2]>;
+/// What a stream sends downstream at a time: mostly its headers, its body, and its trailers or
+/// the end of its body.
+pub type StreamOutputs = SmallVec<[StreamOutput; 3]>;
 
 /// One stream of a multiplexed connection.
 #[derive(Debug, Default)]
@@ -44,21 +45,23 @@ impl StreamCodec {
     std::mem::take(&mut self.output)
   }
 
-  /// Queues `output`. The end of a body joins the piece before it that waits, as one frame goes
-  /// for them.
+  /// Queues `output`. A piece of the body joins the piece before it that waits, as its frames go
+  /// one after the other for them: neither is copied.
   fn push_output(&mut self, output: StreamOutput) {
-    if let StreamOutput::Data {
-      data,
-      end_stream: true,
-    } = &output
-    {
-      if let Some(StreamOutput::Data { end_stream, .. }) = self.output.last_mut() {
-        if data.is_empty() && !*end_stream {
-          *end_stream = true;
-          return;
-        }
-      }
-    }
+    let output = match (output, self.output.last_mut()) {
+      (
+        StreamOutput::Data { data, end_stream },
+        Some(StreamOutput::Data {
+          data: before,
+          end_stream: ended @ false,
+        }),
+      ) => {
+        before.append(data);
+        *ended = end_stream;
+        return;
+      },
+      (output, _) => output,
+    };
     self.output.push(output);
   }
 }
@@ -322,7 +325,33 @@ mod tests {
   }
 
   #[test]
-  fn the_end_of_a_body_joins_the_piece_before_it() {
+  fn a_body_in_pieces_goes_with_its_headers_and_trailers_as_three_outputs_of_its_pieces() {
+    let mut s = StreamCodec::default();
+    s.push_output(StreamOutput::Headers {
+      headers: HeaderMap::new(),
+      end_stream: false,
+    });
+    for piece in [&b"a"[..], b"b", b"c"] {
+      s.push_output(StreamOutput::Data {
+        data: Body::Shared(bytes::Bytes::from_static(piece)),
+        end_stream: false,
+      });
+    }
+    s.push_output(StreamOutput::Trailers(HeaderMap::new()));
+    let out = s.take_output();
+    assert_eq!((out.len(), out.spilled()), (3, false));
+    let StreamOutput::Data {
+      data,
+      end_stream: false,
+    } = &out[1]
+    else {
+      panic!("{out:?}");
+    };
+    assert_eq!(data.parts().collect::<Vec<_>>(), [b"a", b"b", b"c"]);
+  }
+
+  #[test]
+  fn a_piece_of_a_body_joins_the_piece_before_it_that_waits() {
     let mut c = DownstreamCodec::Stream(StreamCodec::default());
     let mut out = Vec::new();
     let h = HeaderMap::new();
@@ -352,8 +381,7 @@ mod tests {
         data(b"", true),
         data(b"x", true),
         data(b"", true),
-        data(b"y", false),
-        data(b"z", true),
+        data(b"yz", true),
         data(b"", true),
       ]
     );
