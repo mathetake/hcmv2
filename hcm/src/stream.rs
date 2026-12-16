@@ -86,7 +86,7 @@ pub struct Info {
 }
 
 /// The boxes of try log records a worker keeps, as many as a burst of its tries may take.
-const SPARE_TRY_LOGS: usize = 64;
+const SPARE_TRY_LOGS: usize = 128;
 
 thread_local! {
   /// The boxes of tries' log records that were written, for the next tries'.

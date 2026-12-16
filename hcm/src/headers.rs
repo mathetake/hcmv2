@@ -39,7 +39,7 @@ const INLINE_ENTRIES: usize = 6;
 const MOST_ENTRIES: usize = 64;
 
 /// The entries of maps a worker keeps.
-const SPARE_ENTRIES: usize = 32;
+const SPARE_ENTRIES: usize = 128;
 
 thread_local! {
   /// The entries of maps that went, for maps of more headers than are inline.

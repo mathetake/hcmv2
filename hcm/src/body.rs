@@ -74,7 +74,7 @@ impl Drop for LentChunk {
 }
 
 /// The reads a worker keeps.
-const SPARE_READS: usize = 8;
+const SPARE_READS: usize = 32;
 
 thread_local! {
   /// The reads nothing refers to any more, for the next reads to lend pieces from.
@@ -531,7 +531,7 @@ pub enum Body {
 }
 
 /// The boxes of pieces a worker keeps.
-const SPARE_PIECES: usize = 64;
+const SPARE_PIECES: usize = 256;
 
 thread_local! {
   /// The boxes of pieces that went, for the next pieces.
@@ -659,6 +659,13 @@ impl Body {
       Body::Owned(v) => Bytes::from(v),
       Body::Shared(b) => b,
       Body::Pieces(p) => Bytes::from(p.into_inner().into_vec()),
+    }
+  }
+
+  /// Drops the bytes, whose buffer the worker keeps for a head or a map if they are owned.
+  pub fn recycle(self) {
+    if let Body::Owned(bytes) = self {
+      crate::spare::keep_buffer(bytes);
     }
   }
 

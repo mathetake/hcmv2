@@ -89,7 +89,7 @@ impl Connection {
       self.actions.push(Action::UpstreamConnect {
         id,
         cluster: cluster.as_str().into(),
-        options: Box::default(),
+        options: Default::default(),
       });
       let grpc = crate::router::is_grpc_request(&headers);
       let chain = self.stream.as_ref().and_then(|s| s.upgrade_chain);

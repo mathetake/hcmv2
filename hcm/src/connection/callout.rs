@@ -129,7 +129,7 @@ impl Connection {
     self.actions.push(Action::UpstreamConnect {
       id,
       cluster: request.cluster.as_str().into(),
-      options: Box::default(),
+      options: Default::default(),
     });
     self.callouts.push(Callout {
       id,

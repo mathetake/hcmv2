@@ -11,12 +11,27 @@ pub const HEAD_BUFFER: usize = 512;
 /// The most capacity of a buffer a worker keeps, so that one long write does not stay.
 const MOST_BUFFER: usize = 4096;
 
-/// The buffers a worker keeps.
-const SPARE_BUFFERS: usize = 32;
+/// The most bytes the buffers a worker keeps hold in all: enough for each of a hundred or so
+/// streams at once to have its maps' buffers back.
+const SPARE_BUFFER_BYTES: usize = 256 * 1024;
+
+/// The most buffers a worker keeps, all as short as kept ones may be.
+const SPARE_BUFFERS: usize = SPARE_BUFFER_BYTES / HEAD_BUFFER;
+
+struct Buffers {
+  kept: Vec<Vec<u8>>,
+  /// The capacity of those in all.
+  bytes: usize,
+}
 
 thread_local! {
   /// The buffers of writes that were copied, for the heads of the next messages.
-  static BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+  static BUFFERS: RefCell<Buffers> = const {
+    RefCell::new(Buffers {
+      kept: Vec::new(),
+      bytes: 0,
+    })
+  };
 }
 
 /// An empty buffer of [`HEAD_BUFFER`] bytes or more, one this worker kept if there is one.
@@ -27,8 +42,15 @@ pub fn head_buffer() -> Vec<u8> {
 /// An empty buffer of `n` bytes or more, and of [`HEAD_BUFFER`] bytes at least, so that the worker
 /// keeps it once it goes: one this worker kept if there is one.
 pub fn buffer(n: usize) -> Vec<u8> {
+  #[cfg(test)]
+  OUT.with(|out| out.set(out.get() + 1));
   let mut buffer = BUFFERS
-    .try_with(|buffers| buffers.borrow_mut().pop())
+    .try_with(|buffers| {
+      let mut buffers = buffers.borrow_mut();
+      let buffer = buffers.kept.pop()?;
+      buffers.bytes -= buffer.capacity();
+      Some(buffer)
+    })
     .ok()
     .flatten()
     .unwrap_or_else(|| Vec::with_capacity(n.max(HEAD_BUFFER)));
@@ -36,28 +58,83 @@ pub fn buffer(n: usize) -> Vec<u8> {
   buffer
 }
 
+#[cfg(test)]
+thread_local! {
+  /// The buffers this thread gave out less those given back to it, kept or not.
+  static OUT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// The buffers this thread gave out less those given back to it: what neither the worker kept nor
+/// was asked to keep went without coming back.
+#[cfg(test)]
+pub fn buffers_out() -> isize {
+  OUT.get()
+}
+
 /// How many buffers this worker keeps.
 #[cfg(test)]
 pub fn kept_buffers() -> usize {
-  BUFFERS.with_borrow(Vec::len)
+  BUFFERS.with_borrow(|buffers| buffers.kept.len())
 }
 
 /// Keeps a buffer that went, for a head or a header map, if it is as long as one and not much
 /// longer.
 pub fn keep_buffer(mut buffer: Vec<u8>) {
-  if !(HEAD_BUFFER ..= MOST_BUFFER).contains(&buffer.capacity()) {
+  #[cfg(test)]
+  OUT.with(|out| out.set(out.get() - 1));
+  let capacity = buffer.capacity();
+  if !(HEAD_BUFFER ..= MOST_BUFFER).contains(&capacity) {
     return;
   }
   buffer.clear();
   let _ = BUFFERS.try_with(|buffers| {
     let mut buffers = buffers.borrow_mut();
-    if buffers.capacity() == 0 {
-      buffers.reserve_exact(SPARE_BUFFERS);
+    if buffers.bytes + capacity > SPARE_BUFFER_BYTES {
+      return;
     }
-    if buffers.len() < SPARE_BUFFERS {
-      buffers.push(buffer);
+    if buffers.kept.capacity() == 0 {
+      buffers.kept.reserve_exact(SPARE_BUFFERS);
     }
+    buffers.bytes += capacity;
+    buffers.kept.push(buffer);
   });
+}
+
+/// A buffer that the worker keeps once it goes, unless what it holds was taken.
+#[derive(Default)]
+pub struct Buffer(Vec<u8>);
+
+impl Buffer {
+  /// A buffer for a message's head, one this worker kept if there is one.
+  pub fn head() -> Self {
+    Buffer(head_buffer())
+  }
+
+  /// What the buffer holds, which then goes with it.
+  pub fn take(&mut self) -> Vec<u8> {
+    std::mem::take(&mut self.0)
+  }
+}
+
+impl Drop for Buffer {
+  fn drop(&mut self) {
+    if self.0.capacity() > 0 {
+      keep_buffer(self.take());
+    }
+  }
+}
+
+impl Deref for Buffer {
+  type Target = Vec<u8>;
+  fn deref(&self) -> &Vec<u8> {
+    &self.0
+  }
+}
+
+impl DerefMut for Buffer {
+  fn deref_mut(&mut self) -> &mut Vec<u8> {
+    &mut self.0
+  }
 }
 
 /// Drops what `b` holds now, and keeps its allocation.
@@ -169,6 +246,26 @@ impl<T: Spare + Clone> Clone for Kept<T> {
   }
 }
 
+impl<T: Spare + std::fmt::Debug> std::fmt::Debug for Kept<T> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    (**self).fmt(f)
+  }
+}
+
+impl<T: Spare + Default> Default for Kept<T> {
+  fn default() -> Self {
+    Kept::new(T::default())
+  }
+}
+
+impl<T: Spare + PartialEq> PartialEq for Kept<T> {
+  fn eq(&self, other: &Self) -> bool {
+    **self == **other
+  }
+}
+
+impl<T: Spare + Eq> Eq for Kept<T> {}
+
 impl<T: Spare> Deref for Kept<T> {
   type Target = T;
 
@@ -244,7 +341,7 @@ mod tests {
     assert!(buffer(MOST_BUFFER * 2).capacity() >= MOST_BUFFER * 2);
     keep_buffer(Vec::with_capacity(HEAD_BUFFER));
     assert!(buffer(HEAD_BUFFER + 1).capacity() > HEAD_BUFFER);
-    assert_eq!(BUFFERS.with_borrow(Vec::len), 0, "the kept one, grown");
+    assert_eq!(kept_buffers(), 0, "the kept one, grown");
   }
 
   #[test]
@@ -269,8 +366,25 @@ mod tests {
     for _ in 0 .. SPARE_BUFFERS + 2 {
       keep_buffer(Vec::with_capacity(HEAD_BUFFER));
     }
-    assert_eq!(BUFFERS.with_borrow(Vec::len), SPARE_BUFFERS);
-    assert_eq!(BUFFERS.with_borrow(Vec::capacity), SPARE_BUFFERS);
+    assert_eq!(kept_buffers(), SPARE_BUFFERS);
+    assert_eq!(BUFFERS.with_borrow(|b| b.kept.capacity()), SPARE_BUFFERS);
+    keep_buffer(Vec::with_capacity(HEAD_BUFFER));
+    assert_eq!(
+      kept_buffers(),
+      SPARE_BUFFERS,
+      "no more than the bytes they may hold"
+    );
+    let taken: Vec<_> = (0 .. MOST_BUFFER / HEAD_BUFFER)
+      .map(|_| head_buffer())
+      .collect();
+    keep_buffer(Vec::with_capacity(MOST_BUFFER));
+    assert_eq!(
+      kept_buffers(),
+      SPARE_BUFFERS - taken.len() + 1,
+      "the room the taken left"
+    );
+    keep_buffer(Vec::with_capacity(HEAD_BUFFER));
+    assert_eq!(kept_buffers(), SPARE_BUFFERS - taken.len() + 1);
   }
 
   #[test]

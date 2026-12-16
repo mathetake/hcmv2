@@ -45,6 +45,7 @@ use crate::router::{
   Timeouts,
 };
 use crate::scheduler::{FilterEvent, FilterEvents};
+use crate::spare::Kept;
 use crate::stats::{Stat, Stats};
 use crate::stream::{Info, LocalReplyRequest, StreamState, TryLog, UpstreamTry};
 use crate::timers::Wake;
@@ -247,22 +248,28 @@ pub struct ConfiguredFilter {
 pub type UpstreamId = u64;
 
 /// The boxes of connect options a worker keeps, as many as a burst of its streams may ask for.
-const SPARE_CONNECT_OPTIONS: usize = 64;
+const SPARE_CONNECT_OPTIONS: usize = 128;
 
 thread_local! {
-  /// The boxes of connect options that were carried out, for the next ones.
+  /// The boxes of connect options that were carried out or dropped, for the next ones.
   static CONNECT_OPTIONS: crate::spare::Spares<ConnectOptions> =
     const { crate::spare::Spares::new(SPARE_CONNECT_OPTIONS) };
 }
 
+impl crate::spare::Spare for ConnectOptions {
+  fn spares() -> &'static std::thread::LocalKey<crate::spare::Spares<Self>> {
+    &CONNECT_OPTIONS
+  }
+}
+
 /// `options` in a box, one of those this worker kept if there is one.
-pub fn boxed_connect_options(options: ConnectOptions) -> Box<ConnectOptions> {
-  CONNECT_OPTIONS.with(|s| s.boxed(options))
+pub fn boxed_connect_options(options: ConnectOptions) -> Kept<ConnectOptions> {
+  Kept::new(options)
 }
 
 /// The options of `options`, whose box this worker keeps.
-pub fn unboxed_connect_options(options: Box<ConnectOptions>) -> ConnectOptions {
-  CONNECT_OPTIONS.with(|s| s.unboxed(options))
+pub fn unboxed_connect_options(options: Kept<ConnectOptions>) -> ConnectOptions {
+  options.into_inner()
 }
 
 /// How an upstream connection is had: how the load balancer picks the host, as the router's load
@@ -309,7 +316,7 @@ pub enum Action {
   UpstreamConnect {
     id: UpstreamId,
     cluster: Arc<str>,
-    options: Box<ConnectOptions>,
+    options: Kept<ConnectOptions>,
   },
   /// Bytes for the ready upstream connection.
   Upstream { id: UpstreamId, bytes: Body },
@@ -2241,6 +2248,7 @@ impl Connection {
           && (spare >= bytes.len() || (!after_shared && b.len() < MERGE_LIMIT))
         {
           b.extend_from_slice(&bytes);
+          bytes.recycle();
           self.downstream_tail_body = after_shared;
           return;
         }
@@ -2415,7 +2423,10 @@ impl Connection {
         }
       },
       Upstream::Connecting { buffered, rest, .. } => match (bytes, is_body) {
-        (Body::Owned(bytes), false) if rest.is_empty() => buffered.extend_from_slice(&bytes),
+        (Body::Owned(bytes), false) if rest.is_empty() => {
+          buffered.extend_from_slice(&bytes);
+          crate::spare::keep_buffer(bytes);
+        },
         (bytes, _) if !bytes.is_empty() => rest.push((bytes, is_body)),
         _ => {},
       },
@@ -2445,6 +2456,7 @@ impl Connection {
           && (spare >= bytes.len() || (!after_body && b.len() < MERGE_LIMIT))
         {
           b.extend_from_slice(&bytes);
+          bytes.recycle();
           self.upstream_tail_body = after_body;
           return;
         }
@@ -3342,10 +3354,12 @@ impl Connection {
       let retry_pending = stream.retry_pending;
       let is_headers = matches!(output, ChainOutput::RequestHeaders { .. });
       // A stream of a multiplexed connection queues its response for the connection's codec.
+      // What the head was written into goes back to the worker if nothing took it, as a request
+      // to an HTTP/2 cluster or a reply does not.
       let mut buf = match output {
-        ChainOutput::RequestHeaders { .. } => crate::spare::head_buffer(),
-        ChainOutput::ResponseHeaders { .. } if !multiplexed => crate::spare::head_buffer(),
-        _ => Vec::new(),
+        ChainOutput::RequestHeaders { .. } => crate::spare::Buffer::head(),
+        ChainOutput::ResponseHeaders { .. } if !multiplexed => crate::spare::Buffer::head(),
+        _ => crate::spare::Buffer::default(),
       };
       let mut shadows = None;
       let mut shadow_write = None;
@@ -3697,7 +3711,12 @@ impl Connection {
           match s.held.as_mut().filter(|_| !is_headers) {
             Some(held) => held.extend_from_slice(&buf),
             None => {
-              self.send_upstream(buf);
+              let bytes = if buf.is_empty() {
+                Vec::new()
+              } else {
+                buf.take()
+              };
+              self.send_upstream(bytes);
               if let Some((body, tail)) = pieces.take() {
                 for piece in body {
                   self.send_upstream_body(piece);
@@ -3732,7 +3751,9 @@ impl Connection {
           self.on_request_complete();
         }
       } else {
-        self.send_downstream(buf);
+        if !buf.is_empty() {
+          self.send_downstream(buf.take());
+        }
         if let Some((body, tail)) = pieces {
           for piece in body {
             self.push_downstream(piece);
@@ -5888,6 +5909,26 @@ mod tests {
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::Mutex;
 
+  #[test]
+  fn connect_options_that_are_carried_out_or_dropped_leave_their_box_for_the_next() {
+    let kept = || CONNECT_OPTIONS.with(|s| s.kept());
+    let before = kept();
+    let connect = |id| Action::UpstreamConnect {
+      id,
+      cluster: "backend".into(),
+      options: boxed_connect_options(ConnectOptions::default()),
+    };
+    // A stream that shares a connection drops the connect it asked for.
+    drop(connect(1));
+    assert_eq!(kept(), before + 1);
+    let Action::UpstreamConnect { options, .. } = connect(2) else {
+      unreachable!()
+    };
+    assert_eq!(kept(), before);
+    assert_eq!(unboxed_connect_options(options), ConnectOptions::default());
+    assert_eq!(kept(), before + 1);
+  }
+
   struct FixedEnvironment {
     millis: AtomicU64,
     /// The monotonic clock, which only the test moves.
@@ -6403,6 +6444,37 @@ mod tests {
 
   fn connection(behavior: Behavior) -> (Connection, Arc<Mutex<Vec<String>>>) {
     connection_with_routes(behavior, route_to("backend"))
+  }
+
+  #[test]
+  fn bytes_that_join_the_write_before_them_leave_their_buffer_to_the_worker() {
+    let (mut c, _) = connection(Behavior::Pass);
+    let bytes = |capacity, b: &[u8]| {
+      let mut v = Vec::with_capacity(capacity);
+      v.extend_from_slice(b);
+      v
+    };
+    let kept = crate::spare::kept_buffers();
+    c.push_downstream(Body::Owned(bytes(4096, b"a")));
+    c.push_downstream(Body::Owned(bytes(crate::spare::HEAD_BUFFER, b"b")));
+    assert_eq!(crate::spare::kept_buffers(), kept + 1);
+    c.push_upstream(1, Body::Owned(bytes(4096, b"c")), false);
+    c.push_upstream(
+      1,
+      Body::Owned(bytes(crate::spare::HEAD_BUFFER, b"d")),
+      false,
+    );
+    assert_eq!(crate::spare::kept_buffers(), kept + 2);
+    assert_eq!(text(&c.take_actions()), ["DOWN:ab", "UP1:cd"]);
+    c.upstream = Upstream::Connecting {
+      id: 2,
+      buffered: bytes(4096, b"e"),
+      rest: Vec::new(),
+      asked: 0,
+    };
+    c.send_upstream(bytes(crate::spare::HEAD_BUFFER, b"f"));
+    assert_eq!(crate::spare::kept_buffers(), kept + 3);
+    assert!(matches!(&c.upstream, Upstream::Connecting { buffered, .. } if buffered == b"ef"));
   }
 
   #[test]
@@ -20014,6 +20086,46 @@ content-length: 10
       );
       // The connection goes back to the pool with its session.
       assert_eq!(t.last().map(String::as_str), Some("PARK1"));
+    }
+
+    #[test]
+    fn every_buffer_a_request_to_an_http2_cluster_takes_comes_back() {
+      let before = crate::spare::buffers_out();
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = http2_backend();
+      let mut actions = crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n", false)
+      });
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready(1));
+      let mut server = Http2Server::new(&Http2Settings::default());
+      server.dispatch(&upstream_bytes(&a, 1), false);
+      actions.extend(a);
+      assert_eq!(events(&mut server).len(), 1);
+      server.encode_headers(1, &headers(&[(":status", "200")]), true);
+      let read = server.take_output();
+      actions.extend(crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(1, &read, false)
+      }));
+      assert!(
+        text(&actions)
+          .iter()
+          .any(|t| t.starts_with("DOWN:HTTP/1.1 200 OK")),
+        "{:?}",
+        text(&actions)
+      );
+      // Envoy copies the writes of the module's own bytes, whose buffers go back to the worker.
+      for action in actions {
+        if let Action::Downstream(Body::Owned(bytes))
+        | Action::Upstream {
+          bytes: Body::Owned(bytes),
+          ..
+        } = action
+        {
+          crate::spare::keep_buffer(bytes);
+        }
+      }
+      drop((c, server, read));
+      assert_eq!(crate::spare::buffers_out(), before);
     }
 
     #[test]
