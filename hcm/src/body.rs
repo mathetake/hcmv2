@@ -123,7 +123,10 @@ fn new_read(chunks: &[(usize, usize)]) -> Rc<LentRead> {
 
 /// How many chunks a read has at most for [`Lent::find`] to look through them rather than sort
 /// them.
-const SCANNED: usize = 64;
+const SCANNED: usize = 8;
+
+/// How many chunks from the last one a piece was in [`Lent::find`] looks in first.
+const NEAR: usize = 4;
 
 /// The read being handled, which pieces are lent from.
 struct Lent {
@@ -133,7 +136,9 @@ struct Lent {
   /// The chunks in the order of where they start, to find the one a piece is in, once a piece is
   /// in neither the chunk the last one was in nor the one after, of a read of more than
   /// [`SCANNED`] chunks.
-  by_address: std::cell::OnceCell<SmallVec<[(usize, usize); 8]>>,
+  by_address: RefCell<SmallVec<[(usize, usize); 8]>>,
+  /// `by_address` has the chunks of this read.
+  sorted: Cell<bool>,
   /// The chunk the last piece looked for is in: the next piece is mostly in it or the one after.
   hint: Cell<usize>,
   /// Where the first chunk in memory starts and the last ends, outside of which, as the module's
@@ -155,7 +160,8 @@ impl Lent {
     Lent {
       source: ReadSource::Downstream,
       chunks: SmallVec::new(),
-      by_address: std::cell::OnceCell::new(),
+      by_address: RefCell::new(SmallVec::new()),
+      sorted: Cell::new(false),
       hint: Cell::new(0),
       span: (usize::MAX, 0),
       read: None,
@@ -180,7 +186,7 @@ impl Lent {
     self
       .chunks
       .extend(chunks.iter().map(|&(p, n)| (p as usize, n)));
-    self.by_address.take();
+    self.sorted.set(false);
     self.hint.set(0);
     self.span = chunks
       .iter()
@@ -196,14 +202,19 @@ impl Lent {
 
   /// The chunk the bytes from `at` to `end` are in, if they are in one.
   fn find(&self, at: usize, end: usize) -> Option<usize> {
+    // Pieces mostly come in the order of the chunks, a few chunks on from the last one, or from
+    // the first chunk again.
+    let chunks = &self.chunks[..];
+    let inside = |index: usize| {
+      chunks
+        .get(index)
+        .is_some_and(|&(start, len)| at >= start && at < start + len && end <= start + len)
+    };
     let hint = self.hint.get();
-    for index in [hint, hint + 1] {
-      if let Some(&(start, len)) = self.chunks.get(index) {
-        if at >= start && at < start + len && end <= start + len {
-          self.hint.set(index);
-          return Some(index);
-        }
-      }
+    let near = (hint .. hint + NEAR).find(|&index| inside(index));
+    if let Some(index) = near.or_else(|| inside(0).then_some(0)) {
+      self.hint.set(index);
+      return Some(index);
     }
     if at < self.span.0 || end > self.span.1 {
       return None;
@@ -236,17 +247,19 @@ impl Lent {
 
   /// [`Lent::find`] through the chunks in the order of where they start.
   fn search(&self, at: usize, end: usize) -> Option<usize> {
-    let by_address = self.by_address.get_or_init(|| {
-      let mut by_address: SmallVec<[(usize, usize); 8]> = self
-        .chunks
-        .iter()
-        .enumerate()
-        .filter(|(_, &(_, n))| n > 0)
-        .map(|(i, &(p, _))| (p, i))
-        .collect();
+    let mut by_address = self.by_address.borrow_mut();
+    if !self.sorted.replace(true) {
+      by_address.clear();
+      by_address.extend(
+        self
+          .chunks
+          .iter()
+          .enumerate()
+          .filter(|(_, &(_, n))| n > 0)
+          .map(|(i, &(p, _))| (p, i)),
+      );
       by_address.sort_unstable();
-      by_address
-    });
+    }
     let after = by_address.partition_point(|&(start, _)| start <= at);
     let &(_, index) = by_address.get(after.checked_sub(1)?)?;
     let (start, len) = self.chunks[index];
@@ -1185,6 +1198,51 @@ pub(crate) mod tests {
     );
     let empty = Lent::new(ReadSource::Downstream, &[(buf.as_ptr(), 0)]);
     assert_eq!(empty.find(at(0), at(0)), None);
+  }
+
+  #[test]
+  fn pieces_are_found_near_the_last_one_from_the_first_chunk_again_and_anywhere() {
+    let buf = [0u8; 200];
+    let at = |i: usize| buf.as_ptr() as usize + i;
+    let chunks: Vec<(*const u8, usize)> =
+      (0 .. 12).map(|i| (buf[i * 10 ..].as_ptr(), 10)).collect();
+    let few = &chunks[.. 3];
+    for chunks in [&chunks[..], few] {
+      let lent = Lent::new(ReadSource::Downstream, chunks);
+      let n = chunks.len();
+      for chunk in [0, 3, 3, 7, 0, 11, 2, 10, 1, 9, 5, 4, 8, 6, 0] {
+        let (a, b) = (at(chunk * 10 + 2), at(chunk * 10 + 9));
+        let expected = (chunk < n).then_some(chunk);
+        assert_eq!(lent.find(a, b), expected, "chunk {chunk} of {n}");
+      }
+      assert_eq!(lent.find(at(n * 10 - 5), at(n * 10 + 5)), None);
+      assert_eq!(lent.find(at(150), at(155)), None);
+    }
+  }
+
+  #[test]
+  fn a_read_lent_in_place_of_another_finds_pieces_in_its_own_chunks() {
+    let buf = [0u8; 800];
+    let at = |i: usize| buf.as_ptr() as usize + i;
+    let chunks = |from: usize| -> Vec<(*const u8, usize)> {
+      (0 .. 2 * SCANNED)
+        .rev()
+        .map(|i| (buf[from + i * 10 ..].as_ptr(), 10))
+        .collect()
+    };
+    let (first, second) = (chunks(0), chunks(400));
+    let mut lent = Lent::new(ReadSource::Downstream, &first);
+    let last = first.len() - 1;
+    assert_eq!(lent.find(at(5), at(8)), Some(last));
+    assert_eq!(lent.find(at(15), at(18)), Some(last - 1));
+    lent.lend(ReadSource::Downstream, &second);
+    assert_eq!(lent.find(at(5), at(8)), None);
+    assert_eq!(lent.find(at(15), at(18)), None);
+    assert_eq!(lent.find(at(405), at(408)), Some(last));
+    assert_eq!(lent.find(at(425), at(428)), Some(last - 2));
+    lent.lend(ReadSource::Downstream, &first);
+    assert_eq!(lent.find(at(425), at(428)), None);
+    assert_eq!(lent.find(at(25), at(28)), Some(last - 2));
   }
 
   #[test]
