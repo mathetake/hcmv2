@@ -121,8 +121,8 @@ fn new_read(chunks: &[(usize, usize)]) -> Rc<LentRead> {
   }
 }
 
-/// How many chunks a read has at most for [`Lent::find`] to look through them rather than sort
-/// them.
+/// How many chunks a read has at most for [`Lent::find`] to look through them each time rather
+/// than sort them.
 const SCANNED: usize = 8;
 
 /// How many chunks from the last one a piece was in [`Lent::find`] looks in first.
@@ -133,12 +133,17 @@ struct Lent {
   source: ReadSource,
   /// Where each chunk started when the read was lent, and how long it was.
   chunks: SmallVec<[(usize, usize); 8]>,
-  /// The chunks in the order of where they start, to find the one a piece is in, once a piece is
-  /// in neither the chunk the last one was in nor the one after, of a read of more than
-  /// [`SCANNED`] chunks.
+  /// The chunks in the order of where they start, to find the one a piece is in, once a second
+  /// piece is in none of the chunks near the last one, of a read of more than [`SCANNED`] chunks.
   by_address: RefCell<SmallVec<[(usize, usize); 8]>>,
   /// `by_address` has the chunks of this read.
   sorted: Cell<bool>,
+  /// The chunks of this read were looked through once: the first piece not near the last one, of a
+  /// read of more chunks than are scanned, is looked for that way rather than after a sort.
+  scanned: Cell<bool>,
+  /// Memory between chunks a piece was not in, where none of the pieces after it is: the heads of
+  /// frames, which the module writes in one buffer, mostly lie there.
+  gap: Cell<(usize, usize)>,
   /// The chunk the last piece looked for is in: the next piece is mostly in it or the one after.
   hint: Cell<usize>,
   /// Where the first chunk in memory starts and the last ends, outside of which, as the module's
@@ -162,6 +167,8 @@ impl Lent {
       chunks: SmallVec::new(),
       by_address: RefCell::new(SmallVec::new()),
       sorted: Cell::new(false),
+      scanned: Cell::new(false),
+      gap: Cell::new((usize::MAX, 0)),
       hint: Cell::new(0),
       span: (usize::MAX, 0),
       read: None,
@@ -187,6 +194,8 @@ impl Lent {
       .chunks
       .extend(chunks.iter().map(|&(p, n)| (p as usize, n)));
     self.sorted.set(false);
+    self.scanned.set(false);
+    self.gap.set((usize::MAX, 0));
     self.hint.set(0);
     self.span = chunks
       .iter()
@@ -219,7 +228,11 @@ impl Lent {
     if at < self.span.0 || end > self.span.1 {
       return None;
     }
-    let index = if self.chunks.len() <= SCANNED {
+    let (low, high) = self.gap.get();
+    if at >= low && end <= high {
+      return None;
+    }
+    let index = if self.chunks.len() <= SCANNED || !self.scanned.replace(true) {
       self.scan(at, end)
     } else {
       self.search(at, end)
@@ -229,18 +242,34 @@ impl Lent {
   }
 
   /// [`Lent::find`] through each chunk from the last one a piece was in, as pieces mostly come in
-  /// the order of the chunks and a read of a few chunks is cheaper to look through than to sort.
+  /// the order of the chunks and a read of a few chunks, or one looked through once, is cheaper to
+  /// look through than to sort.
   fn scan(&self, at: usize, end: usize) -> Option<usize> {
     let hint = self.hint.get().min(self.chunks.len());
     let mut ending = None;
+    // The memory around the piece that no chunk is in, unless a chunk overlaps it.
+    let (mut low, mut high, mut clear) = (0, usize::MAX, true);
     for index in (hint .. self.chunks.len()).chain(0 .. hint) {
       let (start, len) = self.chunks[index];
-      if len > 0 && start <= at && end <= start + len {
+      if len == 0 {
+        continue;
+      }
+      if start <= at && end <= start + len {
         if at < start + len {
           return Some(index);
         }
         ending = Some(index);
       }
+      if start + len <= at {
+        low = low.max(start + len);
+      } else if start >= end {
+        high = high.min(start);
+      } else {
+        clear = false;
+      }
+    }
+    if ending.is_none() && clear {
+      self.gap.set((low, high));
     }
     ending
   }
@@ -261,9 +290,22 @@ impl Lent {
       by_address.sort_unstable();
     }
     let after = by_address.partition_point(|&(start, _)| start <= at);
-    let &(_, index) = by_address.get(after.checked_sub(1)?)?;
-    let (start, len) = self.chunks[index];
-    (end <= start + len).then_some(index)
+    let below = after.checked_sub(1).map(|i| by_address[i].1);
+    if let Some(index) = below {
+      let (start, len) = self.chunks[index];
+      if end <= start + len {
+        return Some(index);
+      }
+    }
+    // Chunks do not overlap, so the gap is between the chunks either side of the piece.
+    let low = below.map_or(0, |i| self.chunks[i].0 + self.chunks[i].1);
+    let high = by_address
+      .get(after)
+      .map_or(usize::MAX, |&(start, _)| start);
+    if low <= at && end <= high {
+      self.gap.set((low, high));
+    }
+    None
   }
 
   fn read(&mut self) -> Rc<LentRead> {
@@ -480,8 +522,9 @@ pub fn moved(
     let Some(read) = lent.read.clone() else {
       return Err(body);
     };
-    // The chunk each piece lies in, if any, and the last of them, if they are in order.
-    let mut places: SmallVec<[Option<usize>; 16]> = SmallVec::new();
+    // The chunk each piece lies in, if any, and the last of them, if they are in order. The room
+    // for them is made at once, as a write of a large body has many pieces.
+    let mut places: SmallVec<[Option<usize>; 16]> = SmallVec::with_capacity(body.parts().len());
     let mut last: Option<(usize, usize)> = None;
     let mut ordered = true;
     {
@@ -516,8 +559,8 @@ pub fn moved(
       Body::Pieces(p) => &mut p.parts,
       Body::Owned(_) => unreachable!(),
     };
-    let mut pieces = SmallVec::new();
-    let mut owned = SmallVec::new();
+    let mut pieces = SmallVec::with_capacity(places.len());
+    let mut owned = SmallVec::with_capacity(places.iter().filter(|p| p.is_none()).count());
     for (part, place) in parts.drain(..).zip(&places) {
       pieces.push(abi::envoy_dynamic_module_type_module_buffer {
         ptr: part.as_ptr() as *const _ as *mut _,
@@ -790,7 +833,17 @@ impl<'a> Iterator for Parts<'a> {
       Parts::Many(many) => many.next().map(|b| &b[..]),
     }
   }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    let n = match self {
+      Parts::One(one) => one.is_some() as usize,
+      Parts::Many(many) => many.len(),
+    };
+    (n, Some(n))
+  }
 }
+
+impl ExactSizeIterator for Parts<'_> {}
 
 impl Body {
   /// A piece of what a codec read, shared with what Envoy read if Envoy lent it, or else copied.
@@ -932,6 +985,29 @@ impl Body {
     let front = bytes.split_to(n);
     *self = Body::Shared(bytes);
     Body::Shared(front)
+  }
+
+  /// Hands the first `k` parts, but never the last, to `each` in order, and keeps the rest: none
+  /// is copied, and the parts left move once rather than after each part.
+  pub fn split_parts_to(&mut self, k: usize, mut each: impl FnMut(Bytes)) {
+    let Body::Pieces(pieces) = self else {
+      return;
+    };
+    let k = k.min(pieces.parts.len() - 1);
+    if k == 0 {
+      return;
+    }
+    let mut n = 0;
+    for part in pieces.parts.drain(.. k) {
+      n += part.len();
+      each(part);
+    }
+    pieces.len -= n;
+    pieces.joined = std::cell::OnceCell::new();
+    if pieces.parts.len() == 1 {
+      let last = pieces.parts.pop().unwrap_or_default();
+      *self = Body::Shared(last);
+    }
   }
 
   /// Adds `other` after the bytes, as a piece of its own rather than a copy.
@@ -1257,6 +1333,47 @@ pub(crate) mod tests {
     lent.lend(ReadSource::Downstream, &first);
     assert_eq!(lent.find(at(425), at(428)), None);
     assert_eq!(lent.find(at(25), at(28)), Some(last - 2));
+  }
+
+  #[test]
+  fn memory_between_chunks_that_a_piece_was_not_in_is_not_looked_through_again() {
+    let buf = [0u8; 400];
+    let at = |i: usize| buf.as_ptr() as usize + i;
+    // Chunks of ten bytes with ten between them.
+    let chunks = |n: usize| -> Vec<(*const u8, usize)> {
+      (0 .. n).map(|i| (buf[i * 20 ..].as_ptr(), 10)).collect()
+    };
+    let (few, many) = (chunks(4), chunks(12));
+    assert!(many.len() > SCANNED);
+    for chunks in [&few[..], &many[..]] {
+      let n = chunks.len();
+      let lent = Lent::new(ReadSource::Downstream, chunks);
+      assert_eq!(lent.find(at(42), at(45)), Some(2));
+      assert_eq!(lent.find(at(52), at(55)), None);
+      assert_eq!(lent.gap.get(), (at(50), at(60)), "of {n}");
+      assert!(!lent.sorted.get(), "the chunks of {n} looked through once");
+      assert_eq!(lent.find(at(50), at(60)), None);
+      assert!(!lent.sorted.get(), "the gap of {n} not looked through");
+      assert_eq!(lent.find(at(8), at(12)), None, "over a chunk's end");
+      assert_eq!(lent.gap.get(), (at(50), at(60)), "of {n}");
+      assert_eq!(lent.sorted.get(), n > SCANNED, "of {n}");
+      assert_eq!(lent.find(at(32), at(35)), None);
+      assert_eq!(lent.gap.get(), (at(30), at(40)), "of {n}");
+      assert_eq!(lent.find(at(49), at(50)), Some(2));
+      assert_eq!(lent.find(at(60), at(70)), Some(3));
+      assert_eq!(lent.find(at(30), at(40)), None);
+      assert_eq!(lent.find(at(35), at(41)), None);
+      assert_eq!(lent.find(at(40), at(42)), Some(2));
+    }
+    // A read lent after it may have a chunk where the gap of the read before was.
+    let mut lent = Lent::new(ReadSource::Downstream, &many);
+    assert_eq!(lent.find(at(52), at(55)), None);
+    let shifted: Vec<(*const u8, usize)> = (0 .. 12)
+      .rev()
+      .map(|i| (buf[i * 20 + 10 ..].as_ptr(), 10))
+      .collect();
+    lent.lend(ReadSource::Downstream, &shifted);
+    assert_eq!(lent.find(at(52), at(55)), Some(9));
   }
 
   #[test]
@@ -1865,6 +1982,76 @@ pub(crate) mod tests {
       (front.as_ptr(), shared.as_ptr()),
       (b.as_ptr(), b[2 ..].as_ptr())
     );
+  }
+
+  #[test]
+  fn a_body_tells_how_many_parts_it_has() {
+    let mut pieces = Body::Shared(Bytes::from_static(b"ab"));
+    pieces.append(Body::from(vec![1]));
+    pieces.append(Body::from(vec![2]));
+    for (body, n) in [
+      (Body::default(), 0),
+      (Body::Shared(Bytes::new()), 0),
+      (Body::from(vec![1]), 1),
+      (Body::Shared(Bytes::from_static(b"a")), 1),
+      (pieces, 3),
+    ] {
+      let mut parts = body.parts();
+      assert_eq!((parts.len(), parts.size_hint()), (n, (n, Some(n))));
+      parts.next();
+      assert_eq!(parts.len(), n.saturating_sub(1));
+    }
+  }
+
+  #[test]
+  fn the_first_parts_of_a_body_but_the_last_go_without_a_copy() {
+    let parts: Vec<Bytes> = (0 .. 12u8)
+      .map(|i| Bytes::from(vec![i; i as usize + 1]))
+      .collect();
+    let pieces = |n: usize| {
+      let mut body = Body::default();
+      for p in &parts[.. n] {
+        body.append(Body::Shared(p.clone()));
+      }
+      body
+    };
+    let before = joins();
+    let left = |body: &Body| body.parts().map(<[u8]>::as_ptr).collect::<Vec<_>>();
+    let at = |r: std::ops::Range<usize>| parts[r].iter().map(|p| p.as_ptr()).collect::<Vec<_>>();
+    for (n, k, taken) in [
+      (3, 0, 0),
+      (3, 1, 1),
+      (3, 2, 2),
+      (3, 3, 2),
+      (3, 9, 2),
+      (12, 10, 10),
+    ] {
+      let mut body = pieces(n);
+      assert_eq!(&body[..], &parts[.. n].concat()[..], "joined before");
+      let mut got = Vec::new();
+      body.split_parts_to(k, |p| got.push(p.as_ptr()));
+      assert_eq!(got, at(0 .. taken), "{k} of {n}");
+      assert_eq!(left(&body), at(taken .. n), "{k} of {n}");
+      let len: usize = parts[taken .. n].iter().map(Bytes::len).sum();
+      assert_eq!(body.len(), len, "{k} of {n}");
+      assert_eq!(matches!(body, Body::Pieces(_)), n - taken > 1, "{k} of {n}");
+      let rest: Vec<u8> = parts[taken .. n].iter().flat_map(|p| p.to_vec()).collect();
+      assert_eq!(&body[..], &rest[..], "{k} of {n}");
+    }
+    assert_eq!(
+      joins(),
+      before + 6 + 2,
+      "joined again only if parts went and pieces are left"
+    );
+    for mut one in [
+      Body::Shared(parts[3].clone()),
+      Body::from(vec![1, 2]),
+      Body::default(),
+    ] {
+      let before = one.clone();
+      one.split_parts_to(1, |_| panic!("one part stays"));
+      assert_eq!(one, before);
+    }
   }
 
   #[test]

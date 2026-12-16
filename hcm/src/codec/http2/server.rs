@@ -1360,6 +1360,39 @@ impl Http2Server {
         }
         return;
       }
+      // The parts of a body in pieces that each fit go as frames of their own at once, rather
+      // than each split off the front of those left.
+      let mut budget = s.send_window.min(self.send_window);
+      let max = self.peer_max_frame;
+      let fit = match front {
+        Body::Pieces(_) => front
+          .parts()
+          .take_while(|part| {
+            let fits = part.len() <= max && part.len() as i64 <= budget;
+            budget -= if fits { part.len() as i64 } else { 0 };
+            fits
+          })
+          .count(),
+        _ => 0,
+      };
+      if fit > 1 {
+        let (wire, watermarks, window) =
+          (&mut self.wire, &mut self.watermarks, &mut self.send_window);
+        let limit = self.stream_limit;
+        front.split_parts_to(fit, |part| {
+          let n = part.len();
+          s.send_window -= n as i64;
+          *window -= n as i64;
+          s.queued -= n;
+          if s.above && s.queued <= limit / 2 {
+            s.above = false;
+            watermarks.push((StreamId::from(id), false));
+          }
+          wire.data(n, 0, id, max);
+          wire.piece(Body::Shared(part));
+        });
+        continue;
+      }
       let first = front.parts().next().map_or(0, <[u8]>::len);
       let n = (room as usize).min(first);
       let piece = if n == front.len() {
@@ -3353,6 +3386,94 @@ mod tests {
       .collect();
     assert_eq!(data, [10_000, 16_384, 20_000 - 16_384]);
     assert_eq!(out.last().map(|f| f.flags), Some(END_STREAM));
+  }
+
+  #[test]
+  fn a_body_in_many_pieces_goes_out_as_the_windows_and_the_frame_size_let_it() {
+    let mut r = Raw::small();
+    // The connection's window is larger than a stream's.
+    r.send(&frame(WINDOW_UPDATE, 0, 0, &34_465u32.to_be_bytes()));
+    let mut parts = Vec::new();
+    let mut respond = |r: &mut Raw, id: u32, sizes: &[usize]| {
+      r.request(id, GET, true);
+      r.server
+        .encode_headers(StreamId::from(id), &map(&[(":status", "200")]), false);
+      let mut body = Body::default();
+      for &n in sizes {
+        let part = bytes::Bytes::from(vec![b'a' + parts.len() as u8; n]);
+        parts.push((id, part.clone()));
+        body.append(Body::Shared(part));
+      }
+      let joins = crate::body::joins();
+      r.server.encode_data_owned(StreamId::from(id), body, true);
+      assert_eq!(crate::body::joins(), joins);
+    };
+    respond(
+      &mut r,
+      1,
+      &[100, 200, 16_000, 16_000, 16_000, 17_000, 4_700],
+    );
+    // The body is over the stream's limit until more than half of it is gone.
+    assert_eq!(r.server.take_watermarks().to_vec(), [(1, true), (1, false)]);
+    respond(&mut r, 3, &[16_000; 4]);
+    assert!(r.server.take_watermarks().is_empty());
+    let mut wire = Vec::new();
+    let mut data = |pieces: SmallVec<[Body; 1]>| -> Vec<(u32, usize, u8)> {
+      let shared: usize = pieces
+        .iter()
+        .flat_map(|p| p.parts())
+        .filter(|s| {
+          parts
+            .iter()
+            .any(|(_, p)| p.as_ptr_range().contains(&s.as_ptr()))
+        })
+        .map(<[u8]>::len)
+        .sum();
+      let bytes: Vec<u8> = pieces.iter().flat_map(|p| p.iter().copied()).collect();
+      wire.extend_from_slice(&bytes);
+      let data: Vec<(u32, usize, u8)> = frames(&bytes)
+        .iter()
+        .filter(|f| f.kind == DATA)
+        .map(|f| (f.stream, f.payload.len(), f.flags))
+        .collect();
+      assert_eq!(shared, data.iter().map(|d| d.1).sum::<usize>(), "no copies");
+      data
+    };
+    // The first pieces go in frames as large as they can be, the next one is split to fill a frame
+    // and the windows: the stream's, then the connection's.
+    assert_eq!(
+      data(r.server.take_pieces()),
+      [
+        (1, 16_300, 0),
+        (1, 16_000, 0),
+        (1, 16_000, 0),
+        (1, 16_384, 0),
+        (1, 851, 0),
+        (3, 16_000, 0),
+        (3, 16_000, 0),
+        (3, 2_465, 0),
+      ]
+    );
+    r.send(&frame(WINDOW_UPDATE, 0, 1, &10_000u32.to_be_bytes()));
+    r.send(&frame(WINDOW_UPDATE, 0, 0, &10_000u32.to_be_bytes()));
+    assert_eq!(
+      data(r.server.take_pieces()),
+      [(1, 4_465, END_STREAM), (3, 5_535, 0)]
+    );
+    // All of the first body went, and as much of the second as the windows let go.
+    for (id, len) in [(1, 70_000), (3, 40_000)] {
+      let sent: Vec<u8> = frames(&wire)
+        .iter()
+        .filter(|f| f.kind == DATA && f.stream == id)
+        .flat_map(|f| f.payload.clone())
+        .collect();
+      let body: Vec<u8> = parts
+        .iter()
+        .filter(|(i, _)| *i == id)
+        .flat_map(|(_, p)| p.to_vec())
+        .collect();
+      assert_eq!(sent, body[.. len], "stream {id}");
+    }
   }
 
   #[test]
