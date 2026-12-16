@@ -42,25 +42,40 @@ connection manager.
 
 ## Performance
 
-`testing/compat/tests/bench.rs` drives the same traffic through Envoy's HTTP connection manager (v1) and HCM v2 in one
-Envoy with a single worker, over HTTP/1.1 and HTTP/2, and compares requests per second and Envoy's CPU per request:
+`testing/compat/tests/bench.rs` puts the same load on Envoy's HTTP connection manager (v1) and HCM v2:
+two listeners of one Envoy with a single worker thread, proxying to the same local backend over
+HTTP/1.1 (HTTP/2 for gRPC). Each case keeps a fixed number of client connections busy; after a
+warm-up, the sides take turns running for 3 seconds, and each keeps its best of 2 rounds. The tables
+give v2's requests per second over v1's, from one run on an AMD EPYC 9R14. Runs vary by a few percent.
 
 ```
+cargo build --release --workspace
 HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compat --test bench -- --ignored --nocapture
 ```
 
-Build the module first with `cargo build --release -p hcm_v2`; the benchmark does not build it. Building it with `--features profile` and running with `HCM_PPROF=<file>[,<seconds>[,<thread>]]` writes where the Envoy worker spent its time, in Envoy and in the module. `BENCH_ONLY`,
-`BENCH_SIDE`, `ENVOY_WORKERS`, `BENCH_SPLIT` (user and system CPU), `ENVOY_STRACE` and `ENVOY_STRACE_RAW` narrow or explain a run.
+| Request | HTTP/1.1, 16 connections | HTTP/2, 4 connections x 8 streams |
+|---|---|---|
+| GET, 2-byte response | 1.30x | 1.22x |
+| 30 extra headers | 1.30x | 1.21x |
+| 8 KB cookie | 1.41x | 1.19x |
+| 4 KiB response | 1.31x | 1.18x |
+| 64 KiB response | 1.19x | 1.08x |
+| 1 MiB response | 1.06x | 1.01x |
+| 1 KiB request body | 1.29x | 1.23x |
+| 64 KiB request body | 1.12x | 1.14x |
+| 1 MiB request body | 1.02x | 1.07x |
 
-v2 handles 1.0x to 1.6x the requests per second of v1 in every shape but large request bodies: small requests, many
-headers, large cookies, bodies and responses up to 64 KiB, new connections and many streams on one HTTP/2 connection.
-Request bodies of 64 KiB or more are at 0.8x to 1.0x: the module copies the bytes in and out of Envoy where Envoy's own
-codecs move buffers. Numbers vary by
-about 10% between runs.
-
-`cargo test --release -p hcm_v2 --lib -- --ignored --nocapture perf::` measures the cost of the connection manager
-alone, with allocations per request. `PERF_PROFILE=1` prints a `pprof` profile and `PERF_TRACE=1` the places that
-allocate.
+| Other loads | v2 / v1 |
+|---|---|
+| HTTP/1.1, 1 connection | 1.36x |
+| HTTP/1.1, 64 connections | 1.36x |
+| HTTP/1.1, a new connection per request | 1.13x |
+| HTTP/2, 1 connection, 1 stream | 1.30x |
+| HTTP/2, 1 connection, 100 streams | 1.13x |
+| gRPC unary | 1.28x |
+| gRPC client streaming, 10 messages | 1.24x |
+| gRPC server streaming, 10 messages | 1.25x |
+| gRPC bidirectional streaming, 10 messages each way | 1.21x |
 
 ## Configuration
 
