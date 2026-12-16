@@ -515,7 +515,7 @@ impl Format {
     let mut out = Vec::with_capacity(self.length.0.load(Relaxed).min(8192));
     for p in &self.pieces {
       match value(p, ctx) {
-        Some(v) => out.extend_from_slice(&v),
+        Some(v) => v.write_to(&mut out),
         None if !self.omit_empty_values => out.push(b'-'),
         None => {},
       }
@@ -1341,7 +1341,7 @@ fn typed<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Typed<'a>> {
       }
     }),
     _ => {
-      let v = value(p, ctx)?;
+      let v = value(p, ctx)?.into_cow();
       Some(
         if is_number(p) {
           Typed::Number(v)
@@ -1353,10 +1353,78 @@ fn typed<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Typed<'a>> {
   }
 }
 
-fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
+/// A piece's value: bytes, or a number or an address, which a line takes without a string of its
+/// own.
+enum Val<'a> {
+  Bytes(Cow<'a, [u8]>),
+  Number(u64),
+  Socket(SocketAddr),
+  Ip(IpAddr),
+}
+
+impl<'a> Val<'a> {
+  /// Puts the value at the end of `out`, as `Display` writes a number or an address.
+  fn write_to(&self, out: &mut Vec<u8>) {
+    use std::io::Write;
+    match self {
+      Val::Bytes(b) => out.extend_from_slice(b),
+      Val::Number(n) => push_number(out, *n),
+      Val::Socket(SocketAddr::V4(a)) => {
+        push_ipv4(out, a.ip());
+        out.push(b':');
+        push_number(out, u64::from(a.port()));
+      },
+      Val::Ip(IpAddr::V4(ip)) => push_ipv4(out, ip),
+      Val::Socket(a) => {
+        let _ = write!(out, "{a}");
+      },
+      Val::Ip(ip) => {
+        let _ = write!(out, "{ip}");
+      },
+    }
+  }
+
+  fn into_cow(self) -> Cow<'a, [u8]> {
+    match self {
+      Val::Bytes(b) => b,
+      v => {
+        let mut out = Vec::new();
+        v.write_to(&mut out);
+        Cow::Owned(out)
+      },
+    }
+  }
+}
+
+/// Puts `n` in decimal at the end of `out`.
+fn push_number(out: &mut Vec<u8>, mut n: u64) {
+  let mut digits = [0u8; 20];
+  let mut at = digits.len();
+  loop {
+    at -= 1;
+    digits[at] = b'0' + (n % 10) as u8;
+    n /= 10;
+    if n == 0 {
+      break;
+    }
+  }
+  out.extend_from_slice(&digits[at ..]);
+}
+
+fn push_ipv4(out: &mut Vec<u8>, ip: &std::net::Ipv4Addr) {
+  for (i, octet) in ip.octets().into_iter().enumerate() {
+    if i > 0 {
+      out.push(b'.');
+    }
+    push_number(out, u64::from(octet));
+  }
+}
+
+fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
   let info = &ctx.info;
   let owned = |s: String| Some(Cow::Owned(s.into_bytes()));
-  match p {
+  let number = |n: u64| Some(Val::Number(n));
+  let bytes: Option<Cow<'a, [u8]>> = match p {
     Piece::DynamicMetadata {
       namespace,
       path,
@@ -1412,7 +1480,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
     Piece::HeadersBytes(source) => {
       let size: usize =
         headers(ctx, *source).map_or(0, |m| m.iter().map(|(k, v)| k.len() + v.len()).sum());
-      owned(size.to_string())
+      return number(size as u64);
     },
     Piece::LocalReplyBody => Some(Cow::Borrowed(ctx.local_reply_body)),
     Piece::QueryParam { key, max_length } => {
@@ -1449,11 +1517,11 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
     },
     Piece::Protocol if info.no_protocol => None,
     Piece::Protocol => Some(Cow::Borrowed(info.protocol().as_bytes())),
-    Piece::ResponseCode => owned(info.response_code.unwrap_or(0).to_string()),
+    Piece::ResponseCode => return number(u64::from(info.response_code.unwrap_or(0))),
     Piece::ResponseCodeDetails { allow_whitespaces } => {
       let d = info.response_code_details?;
-      if *allow_whitespaces {
-        return Some(Cow::Borrowed(d.as_bytes()));
+      if *allow_whitespaces || !d.bytes().any(|c| c.is_ascii_whitespace() || c == 0x0b) {
+        return Some(Val::Bytes(Cow::Borrowed(d.as_bytes())));
       }
       Some(Cow::Owned(
         d.bytes()
@@ -1479,7 +1547,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       .cluster
       .filter(|c| !c.is_empty())
       .map(|c| Cow::Borrowed(c.as_bytes())),
-    Piece::AttemptCount => owned(info.attempt_count.unwrap_or(0).to_string()),
+    Piece::AttemptCount => return number(u64::from(info.attempt_count.unwrap_or(0))),
     Piece::Address(which, part) => {
       let a = match which {
         Address::Remote => info.remote,
@@ -1492,7 +1560,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
             Some(a) => Some(a),
             // An address that is not an IP one, such as a pipe, has no port.
             None if *part == AddressPart::WithPort => {
-              return Some(Cow::Borrowed(host.address.as_bytes()))
+              return Some(Val::Bytes(Cow::Borrowed(host.address.as_bytes())))
             },
             None => None,
           }
@@ -1504,32 +1572,34 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
           .and_then(UpstreamHost::socket_address),
         Address::UpstreamLocal => info.upstream_local,
       }?;
-      owned(match part {
-        AddressPart::WithPort => a.to_string(),
-        AddressPart::WithoutPort(None) => a.ip().to_string(),
-        AddressPart::WithoutPort(Some(len)) => masked(a.ip(), *len),
-        AddressPart::Port => a.port().to_string(),
-      })
+      return Some(match part {
+        AddressPart::WithPort => Val::Socket(a),
+        AddressPart::WithoutPort(None) => Val::Ip(a.ip()),
+        AddressPart::WithoutPort(Some(len)) => {
+          Val::Bytes(Cow::Owned(masked(a.ip(), *len).into_bytes()))
+        },
+        AddressPart::Port => Val::Number(u64::from(a.port())),
+      });
     },
     Piece::UpstreamHost(part) => {
       let host = info.upstream_host?;
       // The router records a host as attempted once the try has a connection to it.
       let attempted = info.upstream_ready;
       let name = match part {
-        HostPart::Name => host.name().to_string(),
-        HostPart::NameWithoutPort => strip_port(host.name()).to_string(),
-        HostPart::Attempted if attempted => host.address.clone(),
+        HostPart::Name => host.name(),
+        HostPart::NameWithoutPort => strip_port(host.name()),
+        HostPart::Attempted if attempted => &host.address,
         HostPart::AttemptedWithoutPort if attempted => match host.socket_address() {
-          Some(a) => a.ip().to_string(),
-          None => host.address.clone(),
+          Some(a) => return Some(Val::Ip(a.ip())),
+          None => &host.address,
         },
-        HostPart::NamesAttempted if attempted => host.name().to_string(),
-        HostPart::NamesAttemptedWithoutPort if attempted => strip_port(host.name()).to_string(),
+        HostPart::NamesAttempted if attempted => host.name(),
+        HostPart::NamesAttemptedWithoutPort if attempted => strip_port(host.name()),
         _ => return None,
       };
-      (!name.is_empty()).then(|| Cow::Owned(name.into_bytes()))
+      (!name.is_empty()).then_some(Cow::Borrowed(name.as_bytes()))
     },
-    Piece::ConnectionId => owned(info.connection_id.to_string()),
+    Piece::ConnectionId => return number(info.connection_id),
     Piece::Tls(field) => {
       let c = info.certificates?;
       let value = match field {
@@ -1553,7 +1623,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       }
       let valid = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
       if sni.bytes().all(valid) {
-        return Some(Cow::Borrowed(sni.as_bytes()));
+        return Some(Val::Bytes(Cow::Borrowed(sni.as_bytes())));
       }
       let mut v = b"invalid:".to_vec();
       v.extend(sni.bytes().map(|c| if valid(c) { c } else { b'_' }));
@@ -1573,9 +1643,9 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       let ms = if *emit { info.now_ms } else { info.start_ms };
       owned(format.format(ms, *local))
     },
-    Piece::BytesReceived => owned(info.bytes_received.to_string()),
-    Piece::BytesSent => owned(info.bytes_sent.to_string()),
-    Piece::Duration => owned(info.duration_ms().to_string()),
+    Piece::BytesReceived => return number(info.bytes_received),
+    Piece::BytesSent => return number(info.bytes_sent),
+    Piece::Duration => return number(info.duration_ms()),
     Piece::SinceStart(m) => {
       let t = &info.timing;
       let at = match m {
@@ -1583,19 +1653,19 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
         Milestone::LastUpstreamTx => t.last_upstream_tx,
         Milestone::FirstUpstreamRx => t.first_upstream_rx,
       };
-      owned(t.since_start(at)?.to_string())
+      return number(t.since_start(at)?);
     },
     Piece::ResponseTxDuration => {
       let t = &info.timing;
       let (Some(from), Some(to)) = (t.first_upstream_rx, t.last_downstream_tx) else {
         return None;
       };
-      owned((to.saturating_sub(from) / 1_000_000).to_string())
+      return number(to.saturating_sub(from) / 1_000_000);
     },
-    Piece::ResponseFlags { long } => owned(match info.response_flags {
-      Some(flags) => flags.format(*long),
-      None => "-".to_string(),
-    }),
+    Piece::ResponseFlags { long } => match info.response_flags {
+      Some(flags) if !flags.is_empty() => owned(flags.format(*long)),
+      _ => Some(Cow::Borrowed(&b"-"[..])),
+    },
     Piece::UpstreamTransportFailureReason => {
       let reason = info
         .upstream_transport_failure_reason
@@ -1636,27 +1706,27 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       precision,
     } => {
       let (begin, end) = (begin.at(&info.timing)?, end.at(&info.timing)?);
-      owned((end.checked_sub(begin)? / precision.0).to_string())
+      return number(end.checked_sub(begin)? / precision.0);
     },
     Piece::UpstreamProtocol if !info.upstream_ready || info.upstream_tcp => None,
     Piece::UpstreamProtocol if info.upstream_http2 => Some(Cow::Borrowed(b"HTTP/2")),
     Piece::UpstreamProtocol => Some(Cow::Borrowed(b"HTTP/1.1")),
     Piece::RouteResolutionTime if info.route_resolutions == 0 => None,
-    Piece::RouteResolutionTime => owned((info.route_resolution_ns / 1_000).to_string()),
-    Piece::RouteResolutionCount => owned(info.route_resolutions.to_string()),
+    Piece::RouteResolutionTime => return number(info.route_resolution_ns / 1_000),
+    Piece::RouteResolutionCount => return number(u64::from(info.route_resolutions)),
     Piece::DetectedCloseType { upstream: true } if !info.upstream_info => None,
     Piece::DetectedCloseType { .. } => Some(Cow::Borrowed(b"Normal")),
     Piece::Unset => None,
     Piece::Retransmitted => Some(Cow::Borrowed(b"0")),
     Piece::ConnectionPoolReadyDuration => {
-      owned((info.timing.connection_pool_callback_latency? / 1_000_000).to_string())
+      return number(info.timing.connection_pool_callback_latency? / 1_000_000);
     },
     Piece::Coalesce {
       pieces,
       max_length,
       accept_empty,
     } => pieces.iter().find_map(|p| {
-      let v = value(p, ctx)?;
+      let v = value(p, ctx)?.into_cow();
       if v.is_empty() && !accept_empty {
         return None;
       }
@@ -1666,7 +1736,8 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Cow<'a, [u8]>> {
       })
     }),
     Piece::Nothing => None,
-  }
+  };
+  bytes.map(Val::Bytes)
 }
 
 /// `Grpc::Utility::grpcStatusToString` and `absl::StatusCodeToString` of each well known status.
@@ -2423,6 +2494,46 @@ pub(crate) mod tests {
     );
     assert_eq!(format(info()), "-|-|-|-|-|-|-|-|-|-");
     assert!(err("%DOWNSTREAM_PEER_CERT(x)%").contains("DOWNSTREAM_PEER_CERT"));
+  }
+
+  #[test]
+  fn numbers_and_addresses_are_written_as_their_strings_are() {
+    let info = StreamInfo {
+      bytes_received: u64::MAX,
+      bytes_sent: 0,
+      connection_id: 1_000_000,
+      response_code: Some(200),
+      response_code_details: Some("via_upstream"),
+      remote: Some("255.0.10.100:65535".parse().unwrap()),
+      local: Some("[fe80::1%3]:80".parse().unwrap()),
+      ..info()
+    };
+    let ctx = Context {
+      info,
+      ..Context::default()
+    };
+    let format =
+      |f: &str| String::from_utf8(Format::parse(f, false).unwrap().format(&ctx)).unwrap();
+    assert_eq!(
+      format(
+        "%BYTES_RECEIVED% %BYTES_SENT% %CONNECTION_ID% %RESPONSE_CODE% %RESPONSE_CODE_DETAILS%"
+      ),
+      "18446744073709551615 0 1000000 200 via_upstream"
+    );
+    assert_eq!(
+      format(
+        "%DOWNSTREAM_REMOTE_ADDRESS% %DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% \
+         %DOWNSTREAM_REMOTE_PORT% %DOWNSTREAM_LOCAL_ADDRESS% \
+         %DOWNSTREAM_LOCAL_ADDRESS_WITHOUT_PORT%"
+      ),
+      "255.0.10.100:65535 255.0.10.100 65535 [fe80::1%3]:80 fe80::1"
+    );
+    assert_eq!(
+      format(
+        r#"%COALESCE({"operators":["BYTES_RECEIVED"]}):4%|%COALESCE({"operators":["DOWNSTREAM_REMOTE_ADDRESS"]})%"#
+      ),
+      "1844|255.0.10.100:65535"
+    );
   }
 
   #[test]

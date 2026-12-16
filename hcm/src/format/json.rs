@@ -88,7 +88,7 @@ fn emit(node: &Node, ctx: &Context, omit: bool, out: &mut Vec<u8>) -> bool {
       out.push(b'"');
       for p in pieces {
         match value(p, ctx) {
-          Some(v) => sanitize(&v, out),
+          Some(v) => sanitize(&v.into_cow(), out),
           None if !omit => out.push(b'-'),
           None => {},
         }
