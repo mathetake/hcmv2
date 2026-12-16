@@ -1146,7 +1146,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     &mut self,
     envoy: &mut ENF,
     connection_id: u64,
-    data: Vec<EnvoyBuffer>,
+    data: &[EnvoyBuffer],
     end_stream: bool,
   ) {
     if let Some(id) = self.local_id(connection_id) {
