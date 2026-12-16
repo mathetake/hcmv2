@@ -18123,6 +18123,86 @@ mod tests {
       );
     }
 
+    /// The router takes its watermark callbacks off a mirror before it sends it the frame that
+    /// ends the request, so a body that goes over the high watermark of the mirror's HTTP/2 stream
+    /// in that frame only counts.
+    #[test]
+    fn a_mirrors_body_backed_up_by_the_frame_that_ends_it_only_counts() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let limit = crate::codec::http2::Http2Settings::default().initial_stream_window_size as usize;
+      let mirror: UpstreamId = (1 << 32) + 2;
+      let backed_up = |end: bool| {
+        let settings = Settings {
+          http2: crate::codec::http2::Http2Settings {
+            initial_stream_window_size: 1 << 25,
+            initial_connection_window_size: 1 << 25,
+            ..Default::default()
+          },
+          stats: Stats::indexed(),
+          ..http2_settings()
+        };
+        let rc = routes_with(|a| {
+          a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+            p.cluster = "mirror".to_string()
+          })];
+        });
+        let (mut c, _) = manager_with(vec![Behavior::Pass], rc, settings);
+        let mut d = crate::downstream::tests::FakeConnection {
+          http2_clusters: vec!["mirror".to_string()],
+          ..Default::default()
+        };
+        let flow = crate::downstream::scoped(&mut d, || {
+          c.start();
+          let mut client = TestClient::new();
+          let post = http::Request::builder()
+            .method("POST")
+            .uri("http://h/")
+            .body(())
+            .unwrap();
+          let (_f, mut body) = client.request(post, false);
+          let a = exchange(&mut c, &mut client);
+          assert_eq!(
+            text(&a),
+            [
+              format!("CONNECT{S1}:backend"),
+              format!("CONNECT{mirror}:mirror")
+            ]
+          );
+          c.on_upstream_ready(S1);
+          c.on_upstream_ready(mirror);
+          // All but the initial window of the mirror's stream waits, a byte over its limit.
+          body
+            .send_data(Bytes::from(vec![b'a'; limit + 65_536]), end)
+            .unwrap();
+          let mut flow = Vec::new();
+          for _ in 0 .. 64 {
+            let a = exchange(&mut c, &mut client);
+            if a.is_empty() {
+              break;
+            }
+            flow.extend(a.iter().filter_map(|a| match a {
+              Action::RouterStat(RouterStat::Cluster { cluster, stat }) => {
+                Some(format!("{cluster}:{stat:?}"))
+              },
+              _ => None,
+            }));
+          }
+          flow
+        });
+        let stats = tally(&mut d);
+        let paused = stats
+          .get("downstream_flow_control_paused_reading_total")
+          .copied();
+        let resumed = stats
+          .get("downstream_flow_control_resumed_reading_total")
+          .copied();
+        (flow, paused, resumed)
+      };
+      let backup = vec!["mirror:FlowControlBackedUp".to_string()];
+      assert_eq!(backed_up(false), (backup.clone(), Some(1), None));
+      assert_eq!(backed_up(true), (backup, None, None));
+    }
+
     #[test]
     fn the_tunnels_a_drain_ends_are_reset_the_newest_first() {
       let mut c = drained_manager();
@@ -20009,6 +20089,121 @@ mod tests {
       assert_eq!(stats["downstream_flow_control_resumed_reading_total"], 1);
     }
 
+    fn mirrored() -> Connection {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+      });
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      c.on_downstream_data(POST, false);
+      c.on_upstream_ready(1);
+      c.on_upstream_ready(2);
+      c
+    }
+
+    /// A mirror's backed up upstream counts on the mirror's cluster, and stops reads from the
+    /// downstream through the stream's sidestream watermark callbacks while its request streams.
+    #[test]
+    fn a_backed_up_mirror_pauses_the_downstream_while_its_request_streams() {
+      let mut c = mirrored();
+      assert_eq!(
+        flow(&c.on_upstream_watermark(2, true)),
+        ["mirror:FlowControlBackedUp", "DISABLE"]
+      );
+      assert_eq!(
+        flow(&c.on_upstream_watermark(2, false)),
+        ["mirror:FlowControlDrained", "ENABLE"]
+      );
+      assert_eq!(flow(&c.on_upstream_watermark(2, false)), NONE);
+      assert_eq!(
+        flow(&c.on_upstream_watermark(1, true)),
+        ["backend:FlowControlBackedUp", "DISABLE"],
+        "the try's backups are its own"
+      );
+      assert_eq!(
+        flow(&c.on_upstream_watermark(2, true)),
+        ["mirror:FlowControlBackedUp", "DISABLE"]
+      );
+      assert_eq!(
+        flow(&c.on_upstream_watermark(2, false)),
+        ["mirror:FlowControlDrained", "ENABLE"]
+      );
+    }
+
+    /// The router takes its watermark callbacks off a mirror whose request is complete: the
+    /// downstream goes on, and later backups only count.
+    #[test]
+    fn a_mirror_whose_request_ends_lets_go_of_the_downstream() {
+      let mut c = mirrored();
+      c.on_upstream_watermark(2, true);
+      c.on_upstream_watermark(2, true);
+      assert_eq!(
+        flow(&c.on_downstream_data(b"world", false)),
+        ["ENABLE", "ENABLE"]
+      );
+      assert_eq!(
+        flow(&c.on_upstream_watermark(2, false)),
+        ["mirror:FlowControlDrained"]
+      );
+      assert_eq!(
+        flow(&c.on_upstream_watermark(2, true)),
+        ["mirror:FlowControlBackedUp"]
+      );
+      let a = c.on_upstream_data(2, OK, false);
+      assert!(text(&a).contains(&"RELEASE2".to_string()), "{:?}", text(&a));
+      assert_eq!(
+        flow(&a),
+        ["mirror:FlowControlDrained", "mirror:FlowControlDrained"],
+        "the mirror's end undoes its backups"
+      );
+    }
+
+    #[test]
+    fn a_header_only_mirror_counts_its_backups_only() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      let rc = routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string()
+        })];
+      });
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      c.on_downstream_data(GET, false);
+      c.on_upstream_ready(2);
+      assert_eq!(
+        flow(&c.on_upstream_watermark(2, true)),
+        ["mirror:FlowControlBackedUp"]
+      );
+      assert_eq!(
+        flow(&c.on_upstream_watermark(2, false)),
+        ["mirror:FlowControlDrained"]
+      );
+    }
+
+    /// `UpstreamRequest::cleanUp` of a mirror cut short while its request streams undoes its
+    /// backups, which still reach the downstream.
+    #[test]
+    fn a_backed_up_mirror_that_closes_resumes_the_downstream() {
+      let mut c = mirrored();
+      c.on_upstream_watermark(2, true);
+      assert_eq!(
+        flow(&c.on_upstream_close(2)),
+        ["ENABLE", "mirror:FlowControlDrained"]
+      );
+      assert_eq!(flow(&c.on_upstream_watermark(2, false)), NONE);
+      assert_eq!(flow(&c.on_downstream_data(b"world", false)), NONE);
+    }
+
+    #[test]
+    fn a_backed_up_mirror_cancelled_with_its_stream_resumes_the_downstream() {
+      let mut c = mirrored();
+      c.on_upstream_watermark(2, true);
+      let a = c.on_upstream_data(1, OK, false);
+      assert!(text(&a).contains(&"UPCLOSE2".to_string()), "{:?}", text(&a));
+      assert_eq!(flow(&a), ["ENABLE", "mirror:FlowControlDrained"]);
+    }
+
     const LONG_POST: &[u8] = b"POST / HTTP/1.1
 host: h
 content-length: 10
@@ -20409,6 +20604,42 @@ content-length: 10
       let read = server.take_output();
       let a = crate::downstream::scoped(&mut d, || c.on_upstream_data(1, &read, false));
       assert_eq!(backups(&a), ["backend:FlowControlDrained", "ENABLE"]);
+    }
+
+    /// A mirror's request body the HTTP/2 upstream's windows hold back stops reads from the client
+    /// as a try's does, until the request ends.
+    #[test]
+    fn a_mirrors_request_body_backed_up_on_its_windows_stops_reads_while_it_streams() {
+      let limit = Http2Settings::default().initial_stream_window_size as usize;
+      let mirror = |end: bool| {
+        let (mut c, mut d) = mirrored_to_http2();
+        let length = limit + 1 + usize::from(!end);
+        let head = format!("POST / HTTP/1.1\r\nhost: h\r\ncontent-length: {length}\r\n\r\n");
+        let a = crate::downstream::scoped(&mut d, || c.on_downstream_data(head.as_bytes(), false));
+        assert_eq!(text(&a), ["CONNECT1:backend", "CONNECT2:mirror"]);
+        crate::downstream::scoped(&mut d, || c.on_upstream_ready(1));
+        let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready(2));
+        let mut server = Http2Server::new(&Http2Settings::default());
+        server.dispatch(&upstream_bytes(&a, 2), false);
+        let body = vec![b'a'; limit + 1];
+        let a = crate::downstream::scoped(&mut d, || c.on_downstream_data(&body, false));
+        (c, d, server, backups(&a))
+      };
+      let (mut c, mut d, mut server, backed_up) = mirror(false);
+      assert_eq!(backed_up, ["mirror:FlowControlBackedUp", "DISABLE"]);
+      let read = server.take_output();
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_data(2, &read, false));
+      assert_eq!(backups(&a), ["mirror:FlowControlDrained", "ENABLE"]);
+
+      let (mut c, mut d, mut server, backed_up) = mirror(true);
+      assert_eq!(
+        backed_up,
+        ["mirror:FlowControlBackedUp", "DISABLE", "ENABLE"],
+        "the end of an HTTP/1 request comes after its body"
+      );
+      let read = server.take_output();
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_data(2, &read, false));
+      assert_eq!(backups(&a), ["mirror:FlowControlDrained"]);
     }
 
     #[test]

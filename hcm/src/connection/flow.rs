@@ -198,7 +198,11 @@ impl Connection {
   /// low one: reads from the downstream stop or go on, `disableDataFromDownstreamForFlowControl`
   /// and `enableDataFromDownstreamForFlowControl`.
   pub fn on_upstream_watermark(&mut self, id: UpstreamId, above: bool) -> Vec<Action> {
-    self.upstream_backup(id, above);
+    if self.is_shadow(id) {
+      self.on_shadow_watermark(id, above);
+    } else {
+      self.upstream_backup(id, above);
+    }
     self.take_actions()
   }
 
@@ -232,7 +236,7 @@ impl Connection {
 
   /// `onDecoderFilterAboveWriteBufferHighWatermark` and
   /// `onDecoderFilterBelowWriteBufferLowWatermark`.
-  fn downstream_read_disable(&mut self, disable: bool) {
+  pub(super) fn downstream_read_disable(&mut self, disable: bool) {
     if !self.closed {
       self.actions.push(Action::DownstreamReadDisable(disable));
     }
@@ -276,7 +280,7 @@ impl Connection {
     }
   }
 
-  fn flow_stat(&mut self, cluster: Arc<str>, stat: ClusterStat) {
+  pub(super) fn flow_stat(&mut self, cluster: Arc<str>, stat: ClusterStat) {
     self
       .actions
       .push(Action::RouterStat(RouterStat::Cluster { cluster, stat }));

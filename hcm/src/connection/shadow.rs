@@ -3,7 +3,7 @@
 //! is read and dropped.
 
 use super::router_stats::AsyncStats;
-use super::{Action, Connection, OutlierResult, Timer, UpstreamFailure, UpstreamId};
+use super::{Action, ClusterStat, Connection, OutlierResult, Timer, UpstreamFailure, UpstreamId};
 use crate::body::Body;
 use crate::codec::http1::ClientEvent;
 use crate::codec::upstream::UpstreamCodec;
@@ -13,6 +13,7 @@ use crate::headers::HeaderMap;
 use crate::response_flags::ResponseFlag;
 use crate::stream::TryLog;
 use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
+use smallvec::SmallVec;
 use std::net::SocketAddr;
 
 pub(super) struct Shadow {
@@ -30,6 +31,9 @@ pub(super) struct Shadow {
   request_done_ms: Option<u64>,
   stats: AsyncStats,
   log: Option<Box<ShadowLog>>,
+  /// The backups of the upstream connection, `downstream_data_disabled_` of the async client's
+  /// router: while the request streams, each stops reads from the downstream.
+  backed_up: u32,
 }
 
 /// What the router's upstream request of a shadow stream logs. The async client's stream has no
@@ -128,6 +132,7 @@ impl Connection {
         request_done_ms: None,
         stats: AsyncStats::new(cluster, grpc, true),
         log,
+        backed_up: 0,
       });
       if end_stream {
         self.shadow_request_done(id);
@@ -155,9 +160,16 @@ impl Connection {
 
   fn shadow_write(&mut self, end: bool, mut encode: impl FnMut(&mut UpstreamCodec, &mut Vec<u8>)) {
     let mut done = Vec::new();
+    let mut watermarks = SmallVec::<[(UpstreamId, bool); 2]>::new();
     for s in self.shadows.iter_mut().filter(|s| !s.request_done) {
       let mut bytes = Vec::new();
       encode(&mut s.client, &mut bytes);
+      watermarks.extend(
+        s.client
+          .take_send_watermarks()
+          .into_iter()
+          .map(|w| (s.id, w)),
+      );
       match s.pending.as_mut() {
         Some(pending) => pending.extend_from_slice(&bytes),
         None if bytes.is_empty() => {},
@@ -176,8 +188,12 @@ impl Connection {
         done.push(s.id);
       }
     }
+    // The router takes its watermark callbacks off the streams before it sends their last frame.
     for id in done {
       self.shadow_request_done(id);
+    }
+    for (id, above) in watermarks {
+      self.on_shadow_watermark(id, above);
     }
   }
 
@@ -191,9 +207,13 @@ impl Connection {
     if let Some(l) = s.log.as_mut().filter(|l| l.ready) {
       l.timing.last_upstream_tx = Some(self.shared.env.monotonic_nanos());
     }
-    let ms = s.timeout_ms;
+    let (ms, backed_up) = (s.timeout_ms, s.backed_up);
     if ms > 0 {
       self.arm(Timer::Shadow(id), ms);
+    }
+    // The router takes its watermark callbacks off the stream as its request ends.
+    for _ in 0 .. backed_up {
+      self.downstream_read_disable(false);
     }
   }
 
@@ -221,6 +241,34 @@ impl Connection {
 
   pub(super) fn is_shadow(&self, id: UpstreamId) -> bool {
     self.shadows.iter().any(|s| s.id == id)
+  }
+
+  /// The shadow's upstream connection went over its write buffer's high watermark, or back under
+  /// its low one: the async client's router counts the backup, and while the request streams, the
+  /// stream's sidestream watermark callbacks stop or let go on reads from the downstream.
+  pub(super) fn on_shadow_watermark(&mut self, id: UpstreamId, above: bool) {
+    let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) else {
+      return;
+    };
+    if above {
+      s.backed_up += 1;
+    } else if s.backed_up > 0 {
+      s.backed_up -= 1;
+    } else {
+      return;
+    }
+    let (cluster, streaming) = (s.stats.cluster_name(), !s.request_done);
+    self.flow_stat(
+      cluster,
+      if above {
+        ClusterStat::FlowControlBackedUp
+      } else {
+        ClusterStat::FlowControlDrained
+      },
+    );
+    if streaming {
+      self.downstream_read_disable(above);
+    }
   }
 
   /// The shadow `id` goes over HTTP/2.
@@ -338,8 +386,12 @@ impl Connection {
     if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
       s.client.dispatch(data, end_stream);
       let bytes = s.client.take_output();
+      let watermarks = s.client.take_send_watermarks();
       if !bytes.is_empty() {
         self.actions.push(Action::Upstream { id, bytes });
+      }
+      for above in watermarks {
+        self.on_shadow_watermark(id, above);
       }
     }
     self.read_shadow(id);
@@ -514,6 +566,14 @@ impl Connection {
     };
     self.log_shadow(id, AccessLogType::UpstreamEnd);
     let mut s = self.shadows.swap_remove(i);
+    // `UpstreamRequest::cleanUp` undoes the backups, which reach the downstream while the request
+    // streams.
+    for _ in 0 .. s.backed_up {
+      if !s.request_done {
+        self.downstream_read_disable(false);
+      }
+      self.flow_stat(s.stats.cluster_name(), ClusterStat::FlowControlDrained);
+    }
     self.disarm(Timer::Shadow(id));
     self.disarm(Timer::UpstreamLog(id));
     match connection {

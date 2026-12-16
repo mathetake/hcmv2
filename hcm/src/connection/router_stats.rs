@@ -426,6 +426,10 @@ impl AsyncStats {
     &self.cluster
   }
 
+  pub(super) fn cluster_name(&self) -> Arc<str> {
+    self.cluster.clone()
+  }
+
   pub(super) fn new(cluster: impl Into<Arc<str>>, grpc: bool, internal: bool) -> Self {
     Self {
       cluster: cluster.into(),
