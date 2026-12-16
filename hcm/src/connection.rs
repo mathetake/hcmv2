@@ -232,7 +232,9 @@ pub struct Shared {
   pub filters: Vec<ConfiguredFilter>,
   /// The filters that upgrade configs have for their types instead of `filters`.
   pub upgrade_filters: Vec<(String, Vec<ConfiguredFilter>)>,
-  pub env: Box<dyn Environment>,
+  pub env: Arc<dyn Environment>,
+  /// The clocks and random numbers of `env`, which every connection shares.
+  pub numbers: std::sync::OnceLock<[crate::stream::Numbers; 3]>,
 }
 
 /// An entry of `http_filters`.
@@ -254,6 +256,21 @@ thread_local! {
   /// The boxes of connect options that were carried out or dropped, for the next ones.
   static CONNECT_OPTIONS: crate::spare::Spares<ConnectOptions> =
     const { crate::spare::Spares::new(SPARE_CONNECT_OPTIONS) };
+}
+
+/// The boxes of HTTP/1 connections a worker keeps, as many as a burst of new connections takes.
+const SPARE_CONNECTIONS: usize = 32;
+
+thread_local! {
+  /// The boxes of HTTP/1 connections that went, or that HTTP/2 took over, for the next ones.
+  static CONNECTION_BOXES: crate::spare::Spares<Connection> =
+    const { crate::spare::Spares::new(SPARE_CONNECTIONS) };
+}
+
+impl crate::spare::Spare for Connection {
+  fn spares() -> &'static std::thread::LocalKey<crate::spare::Spares<Self>> {
+    &CONNECTION_BOXES
+  }
 }
 
 impl crate::spare::Spare for ConnectOptions {
@@ -722,20 +739,18 @@ impl ActiveStream {
 
 /// The clock, the monotonic clock and the random numbers that a connection's streams read.
 pub fn numbers_of(shared: &Arc<Shared>) -> [crate::stream::Numbers; 3] {
-  [
-    Arc::new({
-      let shared = shared.clone();
-      move || shared.env.now_millis()
-    }),
-    Arc::new({
-      let shared = shared.clone();
-      move || shared.env.monotonic_nanos()
-    }),
-    Arc::new({
-      let shared = shared.clone();
-      move || shared.env.random()
-    }),
-  ]
+  shared
+    .numbers
+    .get_or_init(|| {
+      let env = [shared.env.clone(), shared.env.clone(), shared.env.clone()];
+      let [now, monotonic, random] = env;
+      [
+        Arc::new(move || now.now_millis()),
+        Arc::new(move || monotonic.monotonic_nanos()),
+        Arc::new(move || random.random()),
+      ]
+    })
+    .clone()
 }
 
 impl Connection {
@@ -6563,12 +6578,27 @@ mod tests {
         })
         .collect(),
       upgrade_filters: Vec::new(),
-      env: Box::new(FixedEnvironment {
+      numbers: Default::default(),
+      env: Arc::new(FixedEnvironment {
         millis: AtomicU64::new(100),
         mono: mono.clone(),
       }),
     });
     (shared, log, mono)
+  }
+
+  #[test]
+  fn the_connections_of_a_config_share_its_clocks_and_random_numbers() {
+    let (shared, _, mono) = shared_with_chain(vec![], route_to("backend"), test_settings());
+    let (a, b) = (numbers_of(&shared), numbers_of(&shared));
+    for (a, b) in a.iter().zip(&b) {
+      assert!(Arc::ptr_eq(a, b));
+    }
+    mono.store(7, Ordering::SeqCst);
+    assert_eq!(a[1](), 7_000_000);
+    assert_eq!(a[2](), shared.env.random());
+    let now = a[0]();
+    assert!(shared.env.now_millis() > now, "the same advancing clock");
   }
 
   fn route_to(cluster: &str) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
@@ -11135,7 +11165,8 @@ mod tests {
         routes: Routes::new(RouteTable::with_filter_configs(&rc, &new_config).unwrap()),
         filters: vec![filter("a", false), filter("b", true)],
         upgrade_filters: Vec::new(),
-        env: Box::new(FixedEnvironment {
+        numbers: Default::default(),
+        env: Arc::new(FixedEnvironment {
           millis: AtomicU64::new(100),
           mono: Arc::new(AtomicU64::new(0)),
         }),
@@ -11241,7 +11272,8 @@ mod tests {
         routes: Routes::new(RouteTable::new(&routes).unwrap()),
         filters: vec![filter("main", Behavior::Pass)],
         upgrade_filters: vec![("WebSocket".into(), vec![filter("ws", Behavior::Annotate)])],
-        env: Box::new(FixedEnvironment {
+        numbers: Default::default(),
+        env: Arc::new(FixedEnvironment {
           millis: AtomicU64::new(100),
           mono: Arc::new(AtomicU64::new(0)),
         }),
@@ -13040,7 +13072,8 @@ mod tests {
           factory: Box::new(Rescope),
         }],
         upgrade_filters: Vec::new(),
-        env: Box::new(FixedEnvironment {
+        numbers: Default::default(),
+        env: Arc::new(FixedEnvironment {
           millis: AtomicU64::new(100),
           mono: Arc::new(AtomicU64::new(0)),
         }),
@@ -17806,6 +17839,26 @@ mod tests {
         (403, true),
         "CONNECT is not an allowed upgrade"
       );
+    }
+
+    #[test]
+    fn the_boxes_of_connections_that_went_hold_the_next_ones() {
+      use crate::spare::{Spare, Spares};
+      let http1 = || Connection::spares().with(Spares::kept);
+      let http2 = || crate::multiplex::Http2Connection::spares().with(Spares::kept);
+      for round in 0 .. 2 {
+        let mut c = manager();
+        assert_eq!((http1(), http2()), (0, round), "{round}");
+        c.start();
+        exchange(&mut c, &mut TestClient::new());
+        assert_eq!(
+          (http1(), http2()),
+          (1, 0),
+          "HTTP/2 took over the HTTP/1 connection"
+        );
+        drop(c);
+        assert_eq!((http1(), http2()), (1, 1));
+      }
     }
 
     #[test]

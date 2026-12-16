@@ -204,6 +204,49 @@ impl<T> Spares<T> {
   }
 }
 
+/// Up to `most` emptied values of `T`, such as maps that keep their room, for a thread local.
+pub struct Shelf<T> {
+  kept: RefCell<Vec<T>>,
+  most: usize,
+}
+
+impl<T> Shelf<T> {
+  pub const fn new(most: usize) -> Self {
+    Self {
+      kept: RefCell::new(Vec::new()),
+      most,
+    }
+  }
+
+  /// A kept value, if there is one.
+  pub fn take(&self) -> Option<T> {
+    self.kept.borrow_mut().pop()
+  }
+
+  /// Keeps `value`, which its owner emptied, unless as many are kept.
+  pub fn keep(&self, value: T) {
+    let left = {
+      let mut kept = self.kept.borrow_mut();
+      if kept.capacity() == 0 {
+        kept.reserve_exact(self.most);
+      }
+      if kept.len() < self.most {
+        kept.push(value);
+        None
+      } else {
+        Some(value)
+      }
+    };
+    drop(left);
+  }
+
+  /// How many values are kept.
+  #[cfg(test)]
+  pub fn kept(&self) -> usize {
+    self.kept.borrow().len()
+  }
+}
+
 /// A type whose boxes a worker keeps, in a thread local's spares.
 pub trait Spare: Sized + 'static {
   fn spares() -> &'static std::thread::LocalKey<Spares<Self>>;
@@ -282,6 +325,19 @@ impl<T: Spare> DerefMut for Kept<T> {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn a_shelf_gives_back_what_it_kept_up_to_its_most() {
+    let shelf = super::Shelf::<Vec<u8>>::new(2);
+    assert_eq!(shelf.take(), None);
+    shelf.keep(Vec::with_capacity(10));
+    shelf.keep(Vec::with_capacity(20));
+    shelf.keep(Vec::with_capacity(30));
+    assert_eq!(shelf.kept(), 2);
+    assert_eq!(shelf.take().map(|v| v.capacity()), Some(20));
+    assert_eq!(shelf.take().map(|v| v.capacity()), Some(10));
+    assert_eq!(shelf.take(), None);
+  }
+
   use super::*;
   use std::rc::Rc;
 

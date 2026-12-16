@@ -315,7 +315,8 @@ impl HcmConfig {
         },
         filters,
         upgrade_filters,
-        env: Box::new(SystemEnvironment),
+        env: Arc::new(SystemEnvironment),
+        numbers: Default::default(),
       }),
       delayed_close_timeout: config.delayed_close_timeout,
       add_proxy_protocol_connection_state: config.add_proxy_protocol_connection_state,
@@ -387,9 +388,11 @@ fn configured_filters(
 
 impl HcmConfig {
   fn filter(&self) -> HcmFilter {
+    let mut connection = multiplex::ConnectionManager::new(self.shared.clone());
+    connection.recycle_actions(action_buffer());
     HcmFilter {
-      connection: multiplex::ConnectionManager::new(self.shared.clone()),
-      spare_actions: Vec::new(),
+      connection,
+      spare_actions: action_buffer(),
       delayed_close_timeout: self.delayed_close_timeout,
       add_proxy_protocol_connection_state: self.add_proxy_protocol_connection_state,
       upstreams: id_map::IdMap::default(),
@@ -493,6 +496,42 @@ impl Pooled {
   }
 }
 
+/// The upstream maps and action buffers a worker keeps, as many as a burst of new connections
+/// takes.
+const SPARE_FILTER_PARTS: usize = 64;
+
+/// The most a kept map or action buffer has room for, so that those of a busy connection do not
+/// stay.
+const MOST_FILTER_ENTRIES: usize = 64;
+
+thread_local! {
+  /// The upstream maps of connections that went, for the next connections.
+  static UPSTREAM_MAPS: spare::Shelf<[id_map::IdMap<u64, u64>; 2]> =
+    const { spare::Shelf::new(SPARE_FILTER_PARTS) };
+  /// The action buffers of connections that went, two for each, for the next connections.
+  static ACTION_BUFFERS: spare::Shelf<Vec<Action>> =
+    const { spare::Shelf::new(2 * SPARE_FILTER_PARTS) };
+}
+
+/// An empty action buffer, one this worker kept if there is one.
+fn action_buffer() -> Vec<Action> {
+  ACTION_BUFFERS
+    .try_with(spare::Shelf::take)
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// Keeps the action buffer of a connection that went, for the next connection, unless it is long.
+fn keep_action_buffer(mut actions: Vec<Action>) {
+  if actions.capacity() == 0 || actions.capacity() > MOST_FILTER_ENTRIES {
+    return;
+  }
+  // The actions go before the buffers are borrowed, as what they hold goes back to the worker too.
+  actions.clear();
+  let _ = ACTION_BUFFERS.try_with(|s| s.keep(actions));
+}
+
 struct HcmFilter {
   connection: multiplex::ConnectionManager,
   /// A buffer of actions that were carried out, for the connection's next ones.
@@ -523,6 +562,26 @@ struct HcmFilter {
   started: bool,
   /// Envoy told the connection it drains before it was passed to HCM v2.
   drain_pending: bool,
+}
+
+impl Drop for HcmFilter {
+  fn drop(&mut self) {
+    keep_action_buffer(std::mem::take(&mut self.spare_actions));
+    keep_action_buffer(self.connection.take_action_buffer());
+    let maps = [
+      std::mem::take(&mut self.upstreams),
+      std::mem::take(&mut self.by_envoy),
+    ];
+    if maps
+      .iter()
+      .all(|m| m.capacity() > 0 && m.capacity() <= MOST_FILTER_ENTRIES)
+    {
+      let [mut upstreams, mut by_envoy] = maps;
+      upstreams.clear();
+      by_envoy.clear();
+      let _ = UPSTREAM_MAPS.try_with(|s| s.keep([upstreams, by_envoy]));
+    }
+  }
 }
 
 impl HcmFilter {
@@ -578,6 +637,11 @@ impl HcmFilter {
   }
 
   fn add_upstream(&mut self, id: UpstreamId, e: u64) {
+    if self.upstreams.capacity() == 0 {
+      if let Ok(Some([upstreams, by_envoy])) = UPSTREAM_MAPS.try_with(spare::Shelf::take) {
+        (self.upstreams, self.by_envoy) = (upstreams, by_envoy);
+      }
+    }
     self.upstreams.insert(id, e);
     self.by_envoy.insert(e, id);
   }
@@ -1081,6 +1145,17 @@ fn certificates<ENF: EnvoyNetworkFilter>(envoy: &ENF) -> request_headers::Certif
   }
 }
 
+/// An IP address and port, which Envoy gives as `ip:port` or `[ip]:port`; none for a pipe.
+fn socket_address(text: &[u8]) -> Option<std::net::SocketAddr> {
+  std::str::from_utf8(text).ok()?.parse().ok()
+}
+
+/// An IP address and its port, apart.
+fn ip_port(ip: &[u8], port: u32) -> Option<std::net::SocketAddr> {
+  let ip = std::str::from_utf8(ip).ok()?.parse().ok()?;
+  Some(std::net::SocketAddr::new(ip, u16::try_from(port).ok()?))
+}
+
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   fn on_new_connection(&mut self, envoy: &mut ENF) -> DataStatus {
     envoy.set_delayed_close_timeout(self.delayed_close_timeout);
@@ -1090,21 +1165,15 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     self.connection.set_buffer_limit(envoy.get_buffer_limit());
     let waker = self.waker(envoy);
     self.connection.set_waker(waker);
-    let address = |(ip, port): (String, u32)| {
-      let ip = ip.parse::<std::net::IpAddr>().ok()?;
-      Some(std::net::SocketAddr::new(ip, u16::try_from(port).ok()?))
-    };
-    let direct_remote = envoy
-      .get_direct_remote_address()
-      .and_then(|(ip, port)| address((String::from_utf8_lossy(ip.as_slice()).into_owned(), port)));
-    let direct_local = envoy
-      .get_direct_local_address()
-      .and_then(|(ip, port)| address((String::from_utf8_lossy(ip.as_slice()).into_owned(), port)));
+    use abi::envoy_dynamic_module_type_attribute_id::{DestinationAddress, SourceAddress};
+    let address = |id| socket_address(envoy.get_attribute_string(id)?.as_slice());
+    let direct =
+      |a: Option<(EnvoyBuffer, u32)>| a.and_then(|(ip, port)| ip_port(ip.as_slice(), port));
     self.connection.set_downstream(DownstreamConnection {
-      remote: address(envoy.get_remote_address()),
-      direct_remote,
-      local: address(envoy.get_local_address()),
-      direct_local,
+      remote: address(SourceAddress),
+      direct_remote: direct(envoy.get_direct_remote_address()),
+      local: address(DestinationAddress),
+      direct_local: direct(envoy.get_direct_local_address()),
       local_address_restored: envoy.is_local_address_restored(),
       ssl: envoy.is_ssl(),
       id: envoy.get_connection_id(),
@@ -1723,6 +1792,59 @@ mod tests {
       ));
     }
     assert!(Pooled::of(None, true).session().is_none());
+  }
+
+  #[test]
+  fn a_connection_takes_the_maps_and_action_buffers_of_one_that_went() {
+    let kept_maps = || UPSTREAM_MAPS.with(spare::Shelf::kept);
+    let kept_buffers = || ACTION_BUFFERS.with(spare::Shelf::kept);
+    let c = HcmConfig::new(&hcm(vec![]), &Default::default()).unwrap();
+    let mut f = c.filter();
+    f.add_upstream(1, 10);
+    f.upstreams.reserve(32);
+    f.by_envoy.reserve(32);
+    f.spare_actions.reserve(4);
+    f.connection.recycle_actions(Vec::with_capacity(4));
+    drop(f);
+    assert_eq!((kept_maps(), kept_buffers()), (1, 2));
+    let mut g = c.filter();
+    assert_eq!(kept_buffers(), 0, "a connection takes two buffers");
+    assert!(g.spare_actions.capacity() >= 4);
+    assert_eq!(g.connection.take_action_buffer().capacity(), 4);
+    assert_eq!(kept_maps(), 1, "nor maps before it has an upstream");
+    g.add_upstream(2, 20);
+    assert_eq!(kept_maps(), 0);
+    assert!(g.upstreams.capacity() >= 32 && g.by_envoy.capacity() >= 32);
+    assert_eq!((g.local_id(10), g.local_id(20)), (None, Some(2)));
+    assert_eq!(g.envoy_id(1), None, "the maps come empty");
+    for i in 0 .. MOST_FILTER_ENTRIES as u64 {
+      g.add_upstream(100 + i, 100 + i);
+    }
+    g.spare_actions = Vec::with_capacity(MOST_FILTER_ENTRIES + 1);
+    drop(g);
+    assert_eq!(
+      (kept_maps(), kept_buffers()),
+      (0, 0),
+      "large maps and buffers are not kept"
+    );
+    drop(c.filter());
+    assert_eq!((kept_maps(), kept_buffers()), (0, 0), "nor empty ones");
+  }
+
+  #[test]
+  fn addresses_are_read_without_a_copy() {
+    let addr = |s: &str| Some(s.parse::<std::net::SocketAddr>().unwrap());
+    assert_eq!(socket_address(b"10.0.0.1:80"), addr("10.0.0.1:80"));
+    assert_eq!(socket_address(b"[::1]:8080"), addr("[::1]:8080"));
+    assert_eq!(socket_address(b"/run/envoy.sock"), None);
+    assert_eq!(socket_address(b"10.0.0.1"), None);
+    assert_eq!(socket_address(b"\xff:80"), None);
+    assert_eq!(socket_address(b""), None);
+    assert_eq!(ip_port(b"10.0.0.1", 80), addr("10.0.0.1:80"));
+    assert_eq!(ip_port(b"::1", 8080), addr("[::1]:8080"));
+    assert_eq!(ip_port(b"10.0.0.1", 65536), None);
+    assert_eq!(ip_port(b"\xff", 80), None);
+    assert_eq!(ip_port(b"", 80), None);
   }
 
   #[test]

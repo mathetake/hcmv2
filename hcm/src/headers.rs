@@ -499,10 +499,17 @@ impl HeaderMap {
   /// Returns whether any comma-separated token of any `key` value equals `token`,
   /// case-insensitively.
   pub fn has_token(&self, key: &[u8], token: &[u8]) -> bool {
-    self.get_all(key).into_iter().any(|v| {
-      v.split(|b| *b == b',')
-        .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
-    })
+    let tag = tag_of(key);
+    self
+      .entries
+      .iter()
+      .filter(|e| self.matches(e, tag, key))
+      .any(|e| {
+        self
+          .value_of(e)
+          .split(|b| *b == b',')
+          .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
+      })
   }
 }
 

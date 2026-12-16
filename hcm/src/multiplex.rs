@@ -19,6 +19,7 @@ use crate::connection::{
 use crate::format::UpstreamHost;
 use crate::id_map::IdMap;
 use crate::request_headers::DownstreamConnection;
+use crate::spare::Kept;
 use crate::stats::Stat;
 use crate::timers::Wake;
 use smallvec::SmallVec;
@@ -1366,6 +1367,13 @@ impl Http2Connection {
       self.actions = actions;
     }
   }
+
+  /// The buffer of actions, empty, for another connection once this one is done.
+  pub fn take_action_buffer(&mut self) -> Vec<Action> {
+    let mut actions = std::mem::take(&mut self.actions);
+    actions.clear();
+    actions
+  }
 }
 
 fn index_of(id: u64) -> u64 {
@@ -1383,8 +1391,23 @@ pub enum CodecType {
 }
 
 enum Protocol {
-  Http1(Box<Connection>),
-  Http2(Box<Http2Connection>),
+  Http1(Kept<Connection>),
+  Http2(Kept<Http2Connection>),
+}
+
+/// The boxes of HTTP/2 connections a worker keeps, as many as a burst of new connections takes.
+const SPARE_HTTP2_CONNECTIONS: usize = 32;
+
+thread_local! {
+  /// The boxes of HTTP/2 connections that went, for the next ones.
+  static HTTP2_CONNECTION_BOXES: crate::spare::Spares<Http2Connection> =
+    const { crate::spare::Spares::new(SPARE_HTTP2_CONNECTIONS) };
+}
+
+impl crate::spare::Spare for Http2Connection {
+  fn spares() -> &'static std::thread::LocalKey<crate::spare::Spares<Self>> {
+    &HTTP2_CONNECTION_BOXES
+  }
 }
 
 /// A downstream connection, which speaks the protocol `codec_type` picks with its first bytes.
@@ -1406,7 +1429,7 @@ macro_rules! each {
 impl ConnectionManager {
   pub fn new(shared: Arc<Shared>) -> Self {
     Self {
-      protocol: Protocol::Http1(Box::new(Connection::new(shared.clone()))),
+      protocol: Protocol::Http1(Kept::new(Connection::new(shared.clone()))),
       shared,
       picked: false,
     }
@@ -1422,6 +1445,11 @@ impl ConnectionManager {
   /// [`Connection::recycle_actions`].
   pub fn recycle_actions(&mut self, actions: Vec<Action>) {
     each!(self, c => c.recycle_actions(actions))
+  }
+
+  /// The buffer of actions, empty, for another connection once this one is done.
+  pub fn take_action_buffer(&mut self) -> Vec<Action> {
+    each!(self, c => c.take_action_buffer())
   }
 
   pub fn set_waker(&mut self, waker: Arc<dyn Wake>) {
@@ -1521,7 +1549,7 @@ impl ConnectionManager {
     if let (true, Protocol::Http1(c)) = (http2, &mut self.protocol) {
       if !c.is_closed() {
         let handed_over = c.hand_over();
-        self.protocol = Protocol::Http2(Box::new(Http2Connection::new(
+        self.protocol = Protocol::Http2(Kept::new(Http2Connection::new(
           self.shared.clone(),
           handed_over,
         )));

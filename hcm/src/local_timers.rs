@@ -3,16 +3,32 @@
 //! canceled, so most never reach Envoy.
 
 use crate::id_map::IdMap;
+use smallvec::SmallVec;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::time::Instant;
 
+type Live = IdMap<u64, Instant>;
+type Heap = BinaryHeap<Reverse<(Instant, u64)>>;
+
+/// The timer stores a worker keeps, as many as a burst of its connections may ask for.
+const SPARE_STORES: usize = 64;
+
+/// The most timers a kept store has room for, so that the store of a busy connection does not stay.
+const MOST_TIMERS: usize = 64;
+
+thread_local! {
+  /// The timer stores of connections that went, for the next connections.
+  static STORES: crate::spare::Shelf<(Live, Heap)> =
+    const { crate::spare::Shelf::new(SPARE_STORES) };
+}
+
 #[derive(Default)]
 pub struct LocalTimers {
   /// The deadline of each live timer.
-  live: IdMap<u64, Instant>,
+  live: Live,
   /// The deadlines, with those of canceled timers until they come up or the heap is rebuilt.
-  heap: BinaryHeap<Reverse<(Instant, u64)>>,
+  heap: Heap,
   /// The deadline Envoy's timer is set to.
   armed: Option<Instant>,
 }
@@ -21,6 +37,11 @@ impl LocalTimers {
   /// Starts the timer `token` for `at`. Returns the deadline Envoy's timer must be set to, if this
   /// deadline is the earliest.
   pub fn set(&mut self, token: u64, at: Instant) -> Option<Instant> {
+    if self.heap.capacity() == 0 {
+      if let Ok(Some((live, heap))) = STORES.try_with(crate::spare::Shelf::take) {
+        (self.live, self.heap) = (live, heap);
+      }
+    }
     self.live.insert(token, at);
     self.heap.push(Reverse((at, token)));
     match self.armed {
@@ -50,9 +71,9 @@ impl LocalTimers {
   }
 
   /// Envoy's timer fired: the tokens whose deadlines have come, which end.
-  pub fn due(&mut self, now: Instant) -> Vec<u64> {
+  pub fn due(&mut self, now: Instant) -> SmallVec<[u64; 8]> {
     self.armed = None;
-    let mut due = Vec::new();
+    let mut due = SmallVec::new();
     while let Some(&Reverse((at, token))) = self.heap.peek() {
       if self.live.get(&token) != Some(&at) {
         self.heap.pop();
@@ -77,6 +98,28 @@ impl LocalTimers {
     }
     None
   }
+}
+
+impl Drop for LocalTimers {
+  fn drop(&mut self) {
+    let (live, heap) = (
+      std::mem::take(&mut self.live),
+      std::mem::take(&mut self.heap),
+    );
+    if heap.capacity() == 0 || heap.capacity() > MOST_TIMERS || live.capacity() > MOST_TIMERS {
+      return;
+    }
+    let (mut live, mut heap) = (live, heap);
+    live.clear();
+    heap.clear();
+    let _ = STORES.try_with(|s| s.keep((live, heap)));
+  }
+}
+
+/// How many timer stores this worker keeps.
+#[cfg(test)]
+fn kept_stores() -> usize {
+  STORES.with(crate::spare::Shelf::kept)
 }
 
 #[cfg(test)]
@@ -108,10 +151,10 @@ mod tests {
     t.set(2, at(base, 20));
     t.cancel(1);
     assert!(!t.is_live(1));
-    assert_eq!(t.due(at(base, 15)), Vec::<u64>::new());
+    assert_eq!(t.due(at(base, 15)).as_slice(), [0u64; 0]);
     assert_eq!(t.earliest(), Some(at(base, 20)));
     assert_eq!(t.set(3, at(base, 30)), Some(at(base, 30)));
-    assert_eq!(t.due(at(base, 40)), [2, 3]);
+    assert_eq!(t.due(at(base, 40)).as_slice(), [2, 3]);
     assert_eq!(t.earliest(), None);
   }
 
@@ -121,9 +164,47 @@ mod tests {
     let mut t = LocalTimers::default();
     t.set(1, at(base, 10));
     t.set(1, at(base, 50));
-    assert_eq!(t.due(at(base, 20)), Vec::<u64>::new());
-    assert_eq!(t.due(at(base, 60)), [1]);
-    assert_eq!(t.due(at(base, 70)), Vec::<u64>::new());
+    assert_eq!(t.due(at(base, 20)).as_slice(), [0u64; 0]);
+    assert_eq!(t.due(at(base, 60)).as_slice(), [1]);
+    assert_eq!(t.due(at(base, 70)).as_slice(), [0u64; 0]);
+  }
+
+  #[test]
+  fn a_connection_takes_the_timer_store_of_one_that_went() {
+    let base = Instant::now();
+    let mut t = LocalTimers::default();
+    t.set(1, at(base, 10));
+    t.set(2, at(base, 20));
+    t.live.reserve(32);
+    let heap = t.heap.as_slice().as_ptr();
+    let before = kept_stores();
+    drop(t);
+    assert_eq!(kept_stores(), before + 1);
+    let mut next = LocalTimers::default();
+    assert_eq!(kept_stores(), before + 1, "an idle connection takes none");
+    next.set(3, at(base, 30));
+    assert_eq!(kept_stores(), before);
+    assert_eq!(next.heap.as_slice().as_ptr(), heap);
+    assert!(next.live.capacity() >= 32);
+    assert!(
+      !next.is_live(1) && !next.is_live(2),
+      "the store comes empty"
+    );
+    assert_eq!(next.due(at(base, 40)).as_slice(), [3]);
+    for token in 0 .. MOST_TIMERS as u64 + 1 {
+      next.set(token, at(base, 50));
+    }
+    drop(next);
+    assert_eq!(kept_stores(), before, "a large store is not kept");
+    drop(LocalTimers::default());
+    assert_eq!(kept_stores(), before, "nor an empty one");
+    for _ in 0 .. SPARE_STORES + 1 {
+      let mut t = LocalTimers::default();
+      t.live.reserve(1);
+      t.heap.reserve(1);
+      drop(t);
+    }
+    assert_eq!(kept_stores(), SPARE_STORES, "no more are kept");
   }
 
   #[test]

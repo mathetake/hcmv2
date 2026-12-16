@@ -162,14 +162,28 @@ fn request_or_response_framing(
 fn sanitize_connection_header(headers: &mut HeaderMap) -> bool {
   const MAX_NOMINATED_HEADERS: usize = 10;
   const MAX_TE_VALUE_SIZE: usize = 256;
+  // Most requests nominate only headers that stay, which takes no copy of the header.
+  let (mut count, mut plain) = (0, true);
+  for value in headers.get_all_inline(b"connection") {
+    for token in value.split(|b| *b == b',').filter(|t| !t.is_empty()) {
+      count += 1;
+      let token = token.trim_ascii();
+      plain &= [&b"close"[..], b"http2-settings", b"keep-alive", b"upgrade"]
+        .iter()
+        .any(|kept| token.eq_ignore_ascii_case(kept));
+    }
+  }
+  if count >= MAX_NOMINATED_HEADERS {
+    return false;
+  }
+  if plain {
+    return true;
+  }
   let value = headers.get_all(b"connection").join(&b","[..]);
   let tokens: Vec<&[u8]> = value
     .split(|b| *b == b',')
     .filter(|t| !t.is_empty())
     .collect();
-  if tokens.len() >= MAX_NOMINATED_HEADERS {
-    return false;
-  }
   let mut removed: Vec<Vec<u8>> = Vec::new();
   for token in &tokens {
     let token = token.trim_ascii();
@@ -2935,6 +2949,21 @@ mod tests {
       b"GET / HTTP/1.1\r\nhost: h\r\nconnection: upgrade, x-a\r\nupgrade: ws\r\nx-a: 1\r\n\r\n",
     );
     assert_eq!(h.get(b"x-a"), Some(&b"1"[..]), "upgrades are not sanitized");
+
+    let h = request_headers(
+      b"GET / HTTP/1.1\r\nhost: h\r\nconnection: Close ,  KEEP-ALIVE\r\nx-a: 1\r\n\r\n",
+    );
+    assert_eq!(h.get(b"connection"), Some(&b"Close ,  KEEP-ALIVE"[..]));
+    assert_eq!(h.get(b"x-a"), Some(&b"1"[..]));
+
+    let h = request_headers(
+      b"GET / HTTP/1.1\r\nhost: h\r\nconnection: close\r\nconnection: x-a\r\nx-a: 1\r\n\r\n",
+    );
+    assert!(
+      !h.contains(b"x-a"),
+      "a later connection header nominates too"
+    );
+    assert_eq!(h.get_all(b"connection"), [&b"close"[..]]);
   }
 
   #[test]
@@ -2947,6 +2976,8 @@ mod tests {
       b"GET / HTTP/1.1\r\nconnection: x-forwarded-host\r\n\r\n",
       b"GET / HTTP/1.1\r\nconnection: :path\r\n\r\n",
       b"GET / HTTP/1.1\r\nconnection: a,b,c,d,e,f,g,h,i,j\r\n\r\n",
+      b"GET / HTTP/1.1\r\nconnection: close,close,close,close,close\r\nconnection: \
+        keep-alive,keep-alive,keep-alive,keep-alive,keep-alive\r\n\r\n",
       too_large_te.as_bytes(),
     ];
     for input in cases {
