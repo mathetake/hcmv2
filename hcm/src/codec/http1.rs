@@ -1486,20 +1486,25 @@ impl Http1Client {
         },
         ClientState::Body(decoder) => {
           // A piece of a body only its length frames, when more of it is to come, goes on as it is.
-          if self.buf.is_empty()
-            && !self.eof
-            && !self.lent.is_empty()
-            && decoder.take_within(self.lent.len())
-          {
-            let data = Body::lent(std::mem::take(&mut self.lent));
-            push_merged(
-              &mut self.pending,
-              ClientEvent::Data {
-                data,
-                end_stream: false,
-              },
-            );
-            return true;
+          if self.buf.is_empty() && !self.eof {
+            if self.lent.is_empty() {
+              // Nothing to decode, and nothing ends.
+              return false;
+            }
+            if decoder.take_within(self.lent.len()) {
+              let data = Body::lent(std::mem::take(&mut self.lent));
+              match self.pending.back_mut() {
+                Some(ClientEvent::Data {
+                  data: before,
+                  end_stream: false,
+                }) => before.append(data),
+                _ => self.pending.push_back(ClientEvent::Data {
+                  data,
+                  end_stream: false,
+                }),
+              }
+              return true;
+            }
           }
           let decoded = if self.buf.is_empty() {
             decoder
@@ -2672,6 +2677,65 @@ mod tests {
       ]]
     );
     assert!(!c.reusable());
+  }
+
+  #[test]
+  fn empty_reads_in_a_response_body_change_nothing_of_what_comes_up() {
+    use crate::body::ReadSource::Upstream;
+    let kinds = |events: &[ClientEvent]| -> Vec<String> {
+      events
+        .iter()
+        .map(|e| match e {
+          ClientEvent::Headers { .. } => "headers".to_string(),
+          ClientEvent::Data { data, end_stream } => format!("data({},{end_stream})", data.len()),
+          other => format!("{other:?}"),
+        })
+        .collect()
+    };
+    let run = |length: usize, last: &[u8], end: bool, empty: bool| {
+      let mut c = Http1Client::default();
+      request(
+        &mut c,
+        &[(":method", "GET"), (":path", "/"), (":authority", "h")],
+        true,
+      );
+      let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\nabcd").into_bytes();
+      let efgh = b"efgh".to_vec();
+      let reads: [&[u8]; 3] = [&head, &efgh, last];
+      let ((first, rest), _) = lending_reads(Upstream(3), &reads, || {
+        c.dispatch(&head, false);
+        if empty {
+          c.dispatch(&[], false);
+        }
+        c.dispatch(&efgh, false);
+        let first = drain_client(&mut c);
+        if empty {
+          c.dispatch(&[], false);
+        }
+        c.dispatch(last, end);
+        (kinds(&first), kinds(&drain_client(&mut c)))
+      });
+      (first, rest, c.reusable())
+    };
+    for (length, last, end) in [
+      (12, &b"ijkl"[..], false),
+      (12, &b"ij"[..], false),
+      (12, &b""[..], true),
+      (20, &b"ijkl"[..], true),
+      (20, &b"ijkl"[..], false),
+    ] {
+      let with = run(length, last, end, true);
+      assert_eq!(
+        with.0,
+        ["headers", "data(8,false)"],
+        "{length} {last:?} {end}"
+      );
+      assert_eq!(
+        with,
+        run(length, last, end, false),
+        "{length} {last:?} {end}"
+      );
+    }
   }
 
   #[test]

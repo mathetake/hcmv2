@@ -68,8 +68,8 @@ struct Hub {
 pub struct Http2Connection {
   shared: Arc<Shared>,
   codec: Http2Server,
-  /// The streams' connections by index.
-  streams: BTreeMap<u64, Stream>,
+  /// The streams' connections by index, boxed, as they are large, for the map to move pointers.
+  streams: BTreeMap<u64, Box<Stream>>,
   /// The streams by the codec's id.
   by_id: IdMap<StreamId, u64>,
   /// How many streams wait for their upstream connection, and how many are going.
@@ -638,12 +638,12 @@ impl Http2Connection {
     self.by_id.insert(id, index);
     self.streams.insert(
       index,
-      Stream {
+      Box::new(Stream {
         connection,
         id,
         awaiting: false,
         active: false,
-      },
+      }),
     );
     self.disarm(Timer::Idle);
     self.requests += 1;
@@ -720,7 +720,7 @@ impl Http2Connection {
     }
   }
 
-  fn clear_streams(&mut self) -> BTreeMap<u64, Stream> {
+  fn clear_streams(&mut self) -> BTreeMap<u64, Box<Stream>> {
     self.by_id.clear();
     self.awaiting = 0;
     self.active = 0;

@@ -76,8 +76,9 @@ struct Lent {
   source: ReadSource,
   /// Where each chunk started when the read was lent, and how long it was.
   chunks: SmallVec<[(usize, usize); 8]>,
-  /// The chunks in the order of where they start, to find the one a piece is in.
-  by_address: SmallVec<[(usize, usize); 8]>,
+  /// The chunks in the order of where they start, to find the one a piece is in, once a piece is
+  /// in neither the chunk the last one was in nor the one after.
+  by_address: std::cell::OnceCell<SmallVec<[(usize, usize); 8]>>,
   /// The chunk the last piece looked for is in: the next piece is mostly in it or the one after.
   hint: Cell<usize>,
   /// The chunks, once a piece of one is lent.
@@ -90,19 +91,10 @@ struct Lent {
 
 impl Lent {
   fn new(source: ReadSource, chunks: &[(*const u8, usize)]) -> Lent {
-    let chunks: SmallVec<[(usize, usize); 8]> =
-      chunks.iter().map(|&(p, n)| (p as usize, n)).collect();
-    let mut by_address: SmallVec<[(usize, usize); 8]> = chunks
-      .iter()
-      .enumerate()
-      .filter(|(_, &(_, n))| n > 0)
-      .map(|(i, &(p, _))| (p, i))
-      .collect();
-    by_address.sort_unstable();
     Lent {
       source,
-      chunks,
-      by_address,
+      chunks: chunks.iter().map(|&(p, n)| (p as usize, n)).collect(),
+      by_address: std::cell::OnceCell::new(),
       hint: Cell::new(0),
       read: None,
       owners: SmallVec::new(),
@@ -121,8 +113,19 @@ impl Lent {
         }
       }
     }
-    let after = self.by_address.partition_point(|&(start, _)| start <= at);
-    let &(_, index) = self.by_address.get(after.checked_sub(1)?)?;
+    let by_address = self.by_address.get_or_init(|| {
+      let mut by_address: SmallVec<[(usize, usize); 8]> = self
+        .chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, &(_, n))| n > 0)
+        .map(|(i, &(p, _))| (p, i))
+        .collect();
+      by_address.sort_unstable();
+      by_address
+    });
+    let after = by_address.partition_point(|&(start, _)| start <= at);
+    let &(_, index) = by_address.get(after.checked_sub(1)?)?;
     let (start, len) = self.chunks[index];
     (end <= start + len).then(|| {
       self.hint.set(index);
