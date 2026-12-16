@@ -47,6 +47,7 @@ pub mod path;
 mod profile;
 pub mod proxy_protocol;
 pub mod proxy_status;
+pub mod queue;
 pub mod request_headers;
 pub mod response_flags;
 pub mod router;
@@ -152,7 +153,7 @@ fn give_owned(
   bytes: Body,
   give: impl FnOnce(
     &[abi::envoy_dynamic_module_type_module_buffer],
-    unsafe extern "C" fn(*mut c_void),
+    Option<unsafe extern "C" fn(*mut c_void)>,
     *mut c_void,
   ) -> bool,
 ) {
@@ -160,17 +161,23 @@ fn give_owned(
     // SAFETY: `ctx` is the `Box<Body>` that `give_owned` leaked, released once.
     drop(unsafe { Box::from_raw(ctx as *mut Body) });
   }
+  let pieces = |bytes: &Body| -> SmallVec<[abi::envoy_dynamic_module_type_module_buffer; 16]> {
+    bytes
+      .parts()
+      .map(|p| abi::envoy_dynamic_module_type_module_buffer {
+        ptr: p.as_ptr() as *const _ as *mut _,
+        length: p.len(),
+      })
+      .collect()
+  };
+  if bytes.parts().all(|p| p.len() < body::ENVOY_COPIES_BELOW) {
+    give(&pieces(&bytes), None, std::ptr::null_mut());
+    return;
+  }
   let owned = Box::into_raw(Box::new(bytes));
   // SAFETY: the bytes stay where they are until `release` drops them: neither a vector nor a
   // `Bytes` moves its heap buffer when it moves.
-  let pieces: SmallVec<[abi::envoy_dynamic_module_type_module_buffer; 16]> = unsafe { &*owned }
-    .parts()
-    .map(|p| abi::envoy_dynamic_module_type_module_buffer {
-      ptr: p.as_ptr() as *const _ as *mut _,
-      length: p.len(),
-    })
-    .collect();
-  if !give(&pieces, release, owned.cast()) {
+  if !give(&pieces(unsafe { &*owned }), Some(release), owned.cast()) {
     // SAFETY: Envoy did not take the box, so it is still ours.
     drop(unsafe { Box::from_raw(owned) });
   }
@@ -421,8 +428,11 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
 }
 
 /// What an upstream connection that carried HTTP/1 requests keeps in the TCP connection pool for
-/// its next owner, as an HTTP/2 one keeps its `Http2Session`. It takes no allocation to box.
+/// its next owner, as an HTTP/2 one keeps its `Http2Session`.
 struct Http1Session;
+
+/// The `Http1Session` of every such connection, which takes no allocation to attach.
+static HTTP1_SESSION: &(dyn std::any::Any + Send + Sync) = &Http1Session;
 
 /// What a pooled connection kept for the try that gets it.
 enum Pooled {
@@ -435,17 +445,13 @@ enum Pooled {
 }
 
 impl Pooled {
-  fn of(state: Option<Box<dyn std::any::Any>>, http2: bool) -> Pooled {
-    let Some(state) = state else {
-      return Pooled::Fresh;
+  fn of(state: Option<UpstreamState>, http2: bool) -> Pooled {
+    let state = match state {
+      None => return Pooled::Fresh,
+      Some(UpstreamState::Static(s)) if s.is::<Http1Session>() && !http2 => return Pooled::Fresh,
+      Some(UpstreamState::Static(_)) => return Pooled::Mismatched,
+      Some(UpstreamState::Owned(s)) => s,
     };
-    if state.is::<Http1Session>() {
-      return if http2 {
-        Pooled::Mismatched
-      } else {
-        Pooled::Fresh
-      };
-    }
     match state.downcast::<codec::http2::Http2Session>() {
       Ok(s) if http2 => Pooled::Resumed(s),
       _ => Pooled::Mismatched,
@@ -795,7 +801,7 @@ impl HcmFilter {
         Action::UpstreamRelease(id) => {
           if let Some(e) = self.forget(id) {
             // The mark keeps an HTTP/2 try from taking the connection for a fresh one.
-            envoy.upstream_set_state(e, Box::new(Http1Session));
+            envoy.upstream_set_state(e, UpstreamState::Static(&HTTP1_SESSION));
             envoy.upstream_release(e);
           }
           vec![]
@@ -803,7 +809,8 @@ impl HcmFilter {
         Action::UpstreamPark(id) => {
           let session = self.connection.take_parked(id);
           if let Some(e) = self.forget(id) {
-            let parked = session.is_some_and(|s| envoy.upstream_set_state(e, Box::new(s)));
+            let parked = session
+              .is_some_and(|s| envoy.upstream_set_state(e, UpstreamState::Owned(Box::new(s))));
             if parked {
               envoy.upstream_release(e);
             } else {
@@ -1384,8 +1391,11 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     &self,
     name: &str,
     downstream: downstream::HttpProtocol,
-  ) -> Option<Vec<downstream::HttpProtocol>> {
-    self.0.get_cluster_upstream_http_protocols(name, downstream)
+  ) -> Option<downstream::HttpProtocols> {
+    self
+      .0
+      .get_cluster_upstream_http_protocols(name, downstream)
+      .map(|p| SmallVec::from_slice(&p))
   }
 
   fn worker_index(&self) -> u32 {
@@ -1608,20 +1618,62 @@ mod tests {
   }
 
   #[test]
+  fn an_owned_write_needs_a_release_only_for_a_long_piece() {
+    for (len, took) in [
+      (body::ENVOY_COPIES_BELOW - 1, true),
+      (body::ENVOY_COPIES_BELOW, true),
+      (body::ENVOY_COPIES_BELOW, false),
+    ] {
+      let long = len >= body::ENVOY_COPIES_BELOW;
+      let piece = bytes::Bytes::from(vec![b'x'; len]);
+      let mut bytes = Body::from(bytes::Bytes::from_static(b"head"));
+      bytes.append(Body::from(piece.clone()));
+      let mut given = Vec::new();
+      give_owned(bytes, |pieces, release, ctx| {
+        given.extend(pieces.iter().map(|p| (p.ptr as usize, p.length)));
+        assert_eq!((release.is_some(), !ctx.is_null()), (long, long));
+        if let Some(release) = release.filter(|_| took) {
+          // SAFETY: Envoy releases what it took, once.
+          unsafe { release(ctx) };
+        }
+        took
+      });
+      assert_eq!(given, [(given[0].0, 4), (piece.as_ptr() as usize, len)]);
+      // Released, refused or copied, the write keeps nothing of it.
+      assert!(piece.is_unique(), "{len} {took}");
+    }
+  }
+
+  #[test]
   fn pooled_connections() {
-    use std::any::Any;
-    let http1 = || Some(Box::new(Http1Session) as Box<dyn Any>);
-    let http2 = || Some(Box::new(codec::http2::Http2Session::idle()) as Box<dyn Any>);
+    static OTHER: &(dyn std::any::Any + Send + Sync) = &7u8;
+    let http1 = || Some(UpstreamState::Static(&HTTP1_SESSION));
+    let http2 = || {
+      Some(UpstreamState::Owned(Box::new(
+        codec::http2::Http2Session::idle(),
+      )))
+    };
     assert!(Pooled::of(http2(), true).session().is_some());
     assert!(matches!(Pooled::of(http2(), false), Pooled::Mismatched));
     assert!(matches!(Pooled::of(None, false), Pooled::Fresh));
     assert!(matches!(Pooled::of(None, true), Pooled::Fresh));
     assert!(matches!(Pooled::of(http1(), false), Pooled::Fresh));
     assert!(matches!(Pooled::of(http1(), true), Pooled::Mismatched));
+    let owned = |state| Some(UpstreamState::Owned(state));
     assert!(matches!(
-      Pooled::of(Some(Box::new(7u8)), false),
+      Pooled::of(owned(Box::new(7u8)), false),
       Pooled::Mismatched
     ));
+    assert!(matches!(
+      Pooled::of(owned(Box::new(Http1Session)), false),
+      Pooled::Mismatched
+    ));
+    for http2 in [false, true] {
+      assert!(matches!(
+        Pooled::of(Some(UpstreamState::Static(&OTHER)), http2),
+        Pooled::Mismatched
+      ));
+    }
     assert!(Pooled::of(None, true).session().is_none());
   }
 

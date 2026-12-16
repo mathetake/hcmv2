@@ -23,6 +23,7 @@ use crate::stats::Stat;
 use crate::timers::Wake;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 /// The upstream ids and timer tokens of a stream start at its index shifted by this.
@@ -49,6 +50,47 @@ struct Stream {
   /// What `refresh` last counted of the stream.
   awaiting: bool,
   active: bool,
+}
+
+/// Drops what `b` holds now, and keeps its allocation.
+fn emptied<T>(b: Box<T>) -> Box<MaybeUninit<T>> {
+  let raw = Box::into_raw(b);
+  // SAFETY: `raw` is a live box's, whose value is dropped here once. A `MaybeUninit<T>` has the
+  // layout of a `T`, so the box frees it as it was allocated.
+  unsafe {
+    std::ptr::drop_in_place(raw);
+    Box::from_raw(raw.cast::<MaybeUninit<T>>())
+  }
+}
+
+/// How many allocations of ended streams a worker keeps for the streams that start next on its
+/// connections, as many as a burst of them on a connection may take.
+const SPARE_STREAMS: usize = 128;
+
+/// The allocation of a stream that ended, with its buffer of actions.
+type SpareStream = (Box<MaybeUninit<Stream>>, Vec<Action>);
+
+thread_local! {
+  /// The allocations of streams that ended on this worker, for those that start next.
+  static SPARE_STREAMS_POOL: std::cell::RefCell<Vec<SpareStream>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The allocation of a stream that ended on this worker, if one is kept.
+fn spare_stream() -> Option<SpareStream> {
+  SPARE_STREAMS_POOL.with_borrow_mut(Vec::pop)
+}
+
+/// Keeps the allocation of a stream that ended, unless the worker keeps as many as it may.
+fn keep_spare_stream(spare: SpareStream) {
+  SPARE_STREAMS_POOL.with_borrow_mut(|pool| {
+    if pool.capacity() == 0 {
+      pool.reserve_exact(SPARE_STREAMS);
+    }
+    if pool.len() < SPARE_STREAMS {
+      pool.push(spare);
+    }
+  });
 }
 
 /// An HTTP/2 upstream connection that the connection's streams share, as Envoy's pool has its
@@ -637,17 +679,23 @@ impl Http2Connection {
     if self.draining {
       connection.set_connection_draining();
     }
-    connection.recycle_actions(std::mem::take(&mut self.spare));
+    let (spare, actions) = spare_stream().unzip();
+    match actions.filter(|a| a.capacity() > 0) {
+      Some(actions) => connection.recycle_actions(actions),
+      None => connection.recycle_actions(std::mem::take(&mut self.spare)),
+    }
     self.by_id.insert(id, index);
-    self.streams.insert(
-      index,
-      Box::new(Stream {
-        connection,
-        id,
-        awaiting: false,
-        active: false,
-      }),
-    );
+    let stream = Stream {
+      connection,
+      id,
+      awaiting: false,
+      active: false,
+    };
+    let stream = match spare {
+      Some(spare) => Box::write(spare, stream),
+      None => Box::new(stream),
+    };
+    self.streams.insert(index, stream);
     self.disarm(Timer::Idle);
     self.requests += 1;
     let max = self.shared.settings.max_requests_per_connection;
@@ -714,12 +762,14 @@ impl Http2Connection {
   }
 
   fn remove_stream(&mut self, index: u64) {
-    if let Some(s) = self.streams.remove(&index) {
+    if let Some(mut s) = self.streams.remove(&index) {
       self.awaiting -= usize::from(s.awaiting);
       self.active -= usize::from(s.active);
       if self.by_id.get(&s.id) == Some(&index) {
         self.by_id.remove(&s.id);
       }
+      let actions = s.connection.take_action_buffer();
+      keep_spare_stream((emptied(s), actions));
     }
   }
 
@@ -1613,5 +1663,56 @@ impl ConnectionManager {
 
   pub fn on_close(&mut self) -> Vec<Action> {
     each!(self, c => c.on_close())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::sync::atomic::AtomicUsize;
+  use std::sync::atomic::Ordering::SeqCst;
+
+  #[test]
+  fn a_worker_keeps_no_more_spare_streams_than_it_may() {
+    assert!(spare_stream().is_none());
+    let mut kept = Vec::new();
+    for _ in 0 .. SPARE_STREAMS + 3 {
+      let spare: Box<MaybeUninit<Stream>> = Box::new_uninit();
+      kept.push(std::ptr::from_ref(&*spare) as usize);
+      keep_spare_stream((spare, Vec::with_capacity(kept.len())));
+    }
+    let capacity = SPARE_STREAMS_POOL.with_borrow(Vec::capacity);
+    assert_eq!(capacity, SPARE_STREAMS);
+    // The last kept goes first, with its buffer of actions.
+    for (i, at) in kept[.. SPARE_STREAMS].iter().enumerate().rev() {
+      let (spare, actions) = spare_stream().unwrap();
+      assert_eq!(std::ptr::from_ref(&*spare) as usize, *at);
+      assert!(actions.capacity() > i);
+    }
+    assert!(spare_stream().is_none());
+  }
+
+  #[test]
+  fn an_emptied_box_drops_its_value_at_once_and_holds_the_next() {
+    struct Counted(Arc<AtomicUsize>, u64);
+    impl Drop for Counted {
+      fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+      }
+    }
+    let drops = Arc::new(AtomicUsize::new(0));
+    let b = Box::new(Counted(drops.clone(), 1));
+    let at = std::ptr::from_ref(&*b) as usize;
+    let spare = emptied(b);
+    assert_eq!(drops.load(SeqCst), 1);
+    let b = Box::write(spare, Counted(drops.clone(), 2));
+    assert_eq!((std::ptr::from_ref(&*b) as usize, b.1), (at, 2));
+    drop(b);
+    assert_eq!(drops.load(SeqCst), 2);
+    // A spare that is never used frees its allocation and drops nothing more.
+    let spare = emptied(Box::new(Counted(drops.clone(), 3)));
+    assert_eq!(drops.load(SeqCst), 3);
+    drop(spare);
+    assert_eq!(drops.load(SeqCst), 3);
   }
 }

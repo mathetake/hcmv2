@@ -210,7 +210,7 @@ struct Route {
   request_body_buffer_limit: Option<u64>,
   per_request_buffer_limit: Option<u64>,
   filter_configs: PerFilterConfigs,
-  name: String,
+  name: Arc<str>,
   /// `stat_prefix`, which names the route's stats; empty for none.
   stat_prefix: String,
   metadata: Metadata,
@@ -610,6 +610,11 @@ impl Selected {
   /// The cluster the request is forwarded to, if the route forwards it.
   pub fn cluster(&self) -> Option<&str> {
     self.cluster.as_deref()
+  }
+
+  /// [`Selected::cluster`], shared.
+  pub fn shared_cluster(&self) -> Option<Arc<str>> {
+    self.cluster.clone()
   }
 }
 
@@ -1304,8 +1309,15 @@ impl RouteTable {
 
   /// The route's `name`; empty for the virtual host's TLS redirect.
   pub fn route_name(&self, s: &Selected) -> &str {
-    s.route
-      .map_or("", |r| self.vhosts[s.vhost].routes[r].name.as_str())
+    s.route.map_or("", |r| &self.vhosts[s.vhost].routes[r].name)
+  }
+
+  /// [`RouteTable::route_name`], shared.
+  pub fn shared_route_name(&self, s: &Selected) -> Arc<str> {
+    s.route.map_or_else(
+      || "".into(),
+      |r| self.vhosts[s.vhost].routes[r].name.clone(),
+    )
   }
 
   /// The reply status when the route's cluster does not exist.
@@ -2226,7 +2238,7 @@ impl Route {
         .as_ref()
         .map(|v| u64::from(v.value)),
       filter_configs: PerFilterConfigs::new(&r.typed_per_filter_config, new_config)?,
-      name: r.name.clone(),
+      name: r.name.as_str().into(),
       stat_prefix: r.stat_prefix.clone(),
       metadata: r.metadata.clone().unwrap_or_default(),
       dynamic_metadata: m

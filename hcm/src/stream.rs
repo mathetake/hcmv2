@@ -103,8 +103,8 @@ pub struct TryLog {
   pub response_trailers: Option<HeaderMap>,
   pub details: Option<&'static str>,
   /// The route's name and cluster when the upstream request was made.
-  pub route_name: Option<String>,
-  pub cluster: Option<String>,
+  pub route_name: Option<Arc<str>>,
+  pub cluster: Option<Arc<str>>,
   /// The try goes over a TCP connection pool, which has no HTTP protocol.
   pub tcp: bool,
 }
@@ -981,6 +981,15 @@ impl StreamState {
 
   /// What the stream's info says as of now, with its route as last picked: a cleared route cache
   /// is not picked again for it, as Envoy's `StreamInfo::route` is not.
+  /// The route name and cluster of [`StreamState::route_info`], shared.
+  pub fn shared_route_names(&self) -> (Option<Arc<str>>, Option<Arc<str>>) {
+    let (Some(t), Some(s)) = (&self.route.table, &self.route.selected) else {
+      return (None, None);
+    };
+    let cluster = s.shared_cluster().filter(|_| !self.info.cluster_not_found);
+    (Some(t.shared_route_name(s)), cluster)
+  }
+
   pub fn route_info(&self) -> StreamInfo<'_> {
     let view = self.info.view();
     let mut info = match (&self.route.table, &self.route.selected) {
@@ -1856,6 +1865,10 @@ mod tests {
     };
     let names = |s: &StreamState| {
       let info = s.route_info();
+      // The shared names are the info's.
+      let (route, cluster) = s.shared_route_names();
+      assert_eq!(route.as_deref(), info.route_name);
+      assert_eq!(cluster.as_deref(), info.cluster);
       (
         info.virtual_host_name.map(str::to_string),
         info.route_name.map(str::to_string),
@@ -1863,6 +1876,11 @@ mod tests {
     };
     let mut s = stream(b"a", b"/x");
     assert_eq!(names(&s), (Some("vh".to_string()), Some("r".to_string())));
+    assert_eq!(s.shared_route_names().1.as_deref(), Some("c"));
+    s.info.cluster_not_found = true;
+    assert_eq!(names(&s), (Some("vh".to_string()), Some("r".to_string())));
+    assert_eq!(s.shared_route_names().1, None);
+    s.info.cluster_not_found = false;
     s.request_headers.as_mut().unwrap().set(b":path", b"/y");
     s.clear_route_cache();
     assert!(s.route().is_none());

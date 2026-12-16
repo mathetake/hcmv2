@@ -5,6 +5,8 @@ use super::http2::{Http2Client, Http2Session, Http2Settings};
 use crate::body::Body;
 use crate::headers::HeaderMap;
 
+// Boxing the HTTP/1 codec would cost each try an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum UpstreamCodec {
   Http1(Http1Client),
   Http2(Box<Http2Client>),

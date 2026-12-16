@@ -6,7 +6,7 @@ use crate::access_log::AccessLog;
 use crate::body::Body;
 use crate::codec::http1::{ClientEvent, Http1Client, Http1Server, Http1Settings};
 use crate::codec::http2::{Http2Session, Http2Settings, StreamEnd};
-use crate::codec::stream::{DownstreamCodec, StreamCodec, StreamOutput};
+use crate::codec::stream::{DownstreamCodec, StreamCodec};
 use crate::codec::upstream::UpstreamCodec;
 use crate::codec::{
   reason_phrase,
@@ -944,10 +944,10 @@ impl Connection {
   }
 
   /// What the stream this multiplexed connection serves sends downstream.
-  pub fn take_stream_output(&mut self) -> Vec<StreamOutput> {
+  pub fn take_stream_output(&mut self) -> crate::codec::stream::StreamOutputs {
     match &mut self.codec {
       DownstreamCodec::Stream(s) => s.take_output(),
-      DownstreamCodec::Http1(_) => Vec::new(),
+      DownstreamCodec::Http1(_) => Default::default(),
     }
   }
 
@@ -1211,9 +1211,7 @@ impl Connection {
         info.upstream_transport_failure_reason = None;
         let state = s.chain.state_mut();
         if state.info.try_log.is_some() {
-          let route = state.route_info();
-          let route_name = route.route_name.map(str::to_owned);
-          let cluster = route.cluster.map(str::to_owned);
+          let (route_name, cluster) = state.shared_route_names();
           if let Some(r) = state.info.try_log_mut() {
             r.host = true;
             r.route_name = route_name;
@@ -2181,6 +2179,13 @@ impl Connection {
       actions.clear();
       self.actions = actions;
     }
+  }
+
+  /// The buffer of actions, empty, for another connection once this one is done.
+  pub fn take_action_buffer(&mut self) -> Vec<Action> {
+    let mut actions = std::mem::take(&mut self.actions);
+    actions.clear();
+    actions
   }
 
   fn take_actions(&mut self) -> Vec<Action> {

@@ -433,6 +433,10 @@ pub fn moved(
   })
 }
 
+/// Envoy copies a piece of the module's shorter than this rather than refer to it, so a write
+/// whose pieces of the module's are all shorter needs no release.
+pub const ENVOY_COPIES_BELOW: usize = 512;
+
 impl Moved {
   /// Gives the write to Envoy: `give` is called with its pieces, a release function for those
   /// Envoy does not move, if there are any, and its argument, and says whether Envoy took them.
@@ -453,10 +457,16 @@ impl Moved {
       owned,
       last,
     } = self;
-    let owned = (!owned.is_empty()).then(|| Box::into_raw(Box::new(owned)));
+    // Pieces that Envoy copies need only last the call.
+    let mut copied = Some(owned);
+    let owned = copied
+      .take_if(|o| o.iter().any(|p| p.len() >= ENVOY_COPIES_BELOW))
+      .map(|o| Box::into_raw(Box::new(o)));
     let release_fn = owned.map(|_| release as unsafe extern "C" fn(*mut std::ffi::c_void));
     let ctx = owned.map_or(std::ptr::null_mut(), |o| o.cast());
-    if !give(&pieces, release_fn, ctx) {
+    let taken = give(&pieces, release_fn, ctx);
+    drop(copied);
+    if !taken {
       if let Some(owned) = owned {
         // SAFETY: Envoy did not take the box, so it is still ours.
         drop(unsafe { Box::from_raw(owned) });
@@ -1088,9 +1098,27 @@ pub(crate) mod tests {
         (second.as_ptr() as usize, b"more".to_vec()),
       ]
     );
-    assert!(released);
+    // Envoy copies the module's short piece, which needs no release.
+    assert!(!released);
     assert_eq!(taken, 0);
     assert_eq!(takes(), takes_before);
+  }
+
+  #[test]
+  fn only_a_long_piece_of_the_modules_needs_a_release() {
+    let read = b"HEAD body".to_vec();
+    for len in [ENVOY_COPIES_BELOW - 1, ENVOY_COPIES_BELOW] {
+      let own = Bytes::from(vec![b'o'; len]);
+      let ((given, released), _) = reading(ReadSource::Downstream, &[&read], || {
+        let mut body = Body::lent(&read[5 ..]);
+        body.append(Body::from(own.clone()));
+        give(moved(body, handed_over).ok().unwrap(), true)
+      });
+      assert_eq!(given[1].0, own.as_ptr() as usize);
+      assert_eq!(released, len >= ENVOY_COPIES_BELOW, "{len}");
+      // Released or copied, the write keeps nothing of it.
+      assert!(own.is_unique(), "{len}");
+    }
   }
 
   #[test]
@@ -1179,9 +1207,10 @@ pub(crate) mod tests {
   #[test]
   fn a_write_envoy_refuses_moves_nothing() {
     let read = b"abcdef".to_vec();
+    let own = Bytes::from(vec![b'o'; ENVOY_COPIES_BELOW]);
     let ((given, released), taken) = reading(ReadSource::Downstream, &[&read], || {
       let mut body = Body::lent(&read[.. 3]);
-      body.append(Body::from(&b"own"[..]));
+      body.append(Body::from(own.clone()));
       let given = give(moved(body, handed_over).ok().unwrap(), false);
       // The read is as it was.
       let again = Body::lent(&read[.. 3]);
@@ -1190,6 +1219,7 @@ pub(crate) mod tests {
     });
     assert_eq!(given.len(), 2);
     assert!(released);
+    assert!(own.is_unique());
     assert_eq!(taken, 0);
   }
 

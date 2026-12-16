@@ -9,6 +9,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::abi::{
 };
 pub use envoy_proxy_dynamic_modules_rust_sdk::network::ClusterUpstreamHttpProtocolOptions;
 use envoy_proxy_dynamic_modules_rust_sdk::network::EnvoySlice;
+use smallvec::SmallVec;
 
 pub type UpstreamHttpOptions = ClusterUpstreamHttpProtocolOptions;
 use std::cell::Cell;
@@ -25,6 +26,9 @@ pub enum RetryLease {
 
 pub type HttpProtocol =
   envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_http_protocol;
+
+/// The versions of HTTP a cluster picks for a request, most preferred first.
+pub type HttpProtocols = SmallVec<[HttpProtocol; 4]>;
 
 pub trait DownstreamConnection {
   /// `get_filter_state_bytes` of the connection's filter state.
@@ -46,7 +50,7 @@ pub trait DownstreamConnection {
     &self,
     name: &str,
     downstream: HttpProtocol,
-  ) -> Option<Vec<HttpProtocol>>;
+  ) -> Option<HttpProtocols>;
   /// What the cluster's `upstream_http_protocol_options` ask the router to do for each request.
   fn cluster_upstream_http_protocol_options(&self, name: &str) -> Option<UpstreamHttpOptions>;
   /// Takes one unit of the cluster's retries resource, which its circuit breaker limits, held until
@@ -187,7 +191,7 @@ pub fn cluster_host_count(name: &str, priority: u32) -> Option<(usize, usize, us
 pub fn cluster_upstream_http_protocols(
   name: &str,
   downstream: HttpProtocol,
-) -> Option<Vec<HttpProtocol>> {
+) -> Option<HttpProtocols> {
   with_connection(|c| c.cluster_upstream_http_protocols(name, downstream)).flatten()
 }
 
@@ -367,14 +371,14 @@ pub(crate) mod tests {
       &self,
       name: &str,
       downstream: HttpProtocol,
-    ) -> Option<Vec<HttpProtocol>> {
+    ) -> Option<HttpProtocols> {
       if !self.cluster_exists(name) {
         return None;
       }
       if self.downstream_protocol_clusters.iter().any(|c| c == name) {
-        return Some(vec![downstream]);
+        return Some(smallvec::smallvec![downstream]);
       }
-      Some(vec![
+      Some(smallvec::smallvec![
         if self.http2_clusters.iter().any(|c| c == name) {
           HttpProtocol::Http2
         } else {

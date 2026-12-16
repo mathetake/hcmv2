@@ -6,7 +6,8 @@ use super::http1::Http1Server;
 use super::{ServerCodec, ServerEvent, StreamId};
 use crate::body::Body;
 use crate::headers::HeaderMap;
-use std::collections::VecDeque;
+use crate::queue::Queue;
+use smallvec::SmallVec;
 
 /// What a stream of a multiplexed connection sends downstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,11 +24,14 @@ pub enum StreamOutput {
   Trailers(HeaderMap),
 }
 
+/// What a stream sends downstream, which is one or two pieces at a time.
+pub type StreamOutputs = SmallVec<[StreamOutput; 2]>;
+
 /// One stream of a multiplexed connection.
 #[derive(Debug, Default)]
 pub struct StreamCodec {
-  events: VecDeque<ServerEvent>,
-  output: Vec<StreamOutput>,
+  events: Queue<[Option<ServerEvent>; 2]>,
+  output: StreamOutputs,
   request_complete: bool,
 }
 
@@ -36,8 +40,26 @@ impl StreamCodec {
     self.events.push_back(event);
   }
 
-  pub fn take_output(&mut self) -> Vec<StreamOutput> {
+  pub fn take_output(&mut self) -> StreamOutputs {
     std::mem::take(&mut self.output)
+  }
+
+  /// Queues `output`. The end of a body joins the piece before it that waits, as one frame goes
+  /// for them.
+  fn push_output(&mut self, output: StreamOutput) {
+    if let StreamOutput::Data {
+      data,
+      end_stream: true,
+    } = &output
+    {
+      if let Some(StreamOutput::Data { end_stream, .. }) = self.output.last_mut() {
+        if data.is_empty() && !*end_stream {
+          *end_stream = true;
+          return;
+        }
+      }
+    }
+    self.output.push(output);
   }
 }
 
@@ -133,7 +155,7 @@ impl DownstreamCodec {
   pub fn encode_informational(&mut self, headers: &HeaderMap, out: &mut Vec<u8>) {
     match self {
       DownstreamCodec::Http1(c) => c.encode_informational(headers, out),
-      DownstreamCodec::Stream(s) => s.output.push(StreamOutput::Informational(headers.clone())),
+      DownstreamCodec::Stream(s) => s.push_output(StreamOutput::Informational(headers.clone())),
     }
   }
 
@@ -146,7 +168,7 @@ impl DownstreamCodec {
   ) {
     match self {
       DownstreamCodec::Http1(c) => c.encode_headers(stream, headers, end_stream, out),
-      DownstreamCodec::Stream(s) => s.output.push(StreamOutput::Headers {
+      DownstreamCodec::Stream(s) => s.push_output(StreamOutput::Headers {
         headers: headers.clone(),
         end_stream,
       }),
@@ -162,7 +184,7 @@ impl DownstreamCodec {
   ) {
     match self {
       DownstreamCodec::Http1(c) => c.encode_data_owned(data, end_stream, out),
-      DownstreamCodec::Stream(s) => s.output.push(StreamOutput::Data {
+      DownstreamCodec::Stream(s) => s.push_output(StreamOutput::Data {
         data: data.into(),
         end_stream,
       }),
@@ -185,7 +207,7 @@ impl DownstreamCodec {
         .then_some(data)
         .filter(|d| !d.is_empty()),
       DownstreamCodec::Stream(s) => {
-        s.output.push(StreamOutput::Data { data, end_stream });
+        s.push_output(StreamOutput::Data { data, end_stream });
         None
       },
     }
@@ -200,7 +222,7 @@ impl DownstreamCodec {
   ) {
     match self {
       DownstreamCodec::Http1(c) => c.encode_data(stream, data, end_stream, out),
-      DownstreamCodec::Stream(s) => s.output.push(StreamOutput::Data {
+      DownstreamCodec::Stream(s) => s.push_output(StreamOutput::Data {
         data: data.into(),
         end_stream,
       }),
@@ -210,7 +232,7 @@ impl DownstreamCodec {
   pub fn encode_trailers(&mut self, stream: StreamId, trailers: &HeaderMap, out: &mut Vec<u8>) {
     match self {
       DownstreamCodec::Http1(c) => c.encode_trailers(stream, trailers, out),
-      DownstreamCodec::Stream(s) => s.output.push(StreamOutput::Trailers(trailers.clone())),
+      DownstreamCodec::Stream(s) => s.push_output(StreamOutput::Trailers(trailers.clone())),
     }
   }
 }
@@ -282,7 +304,7 @@ mod tests {
       unreachable!()
     };
     assert_eq!(
-      s.take_output(),
+      s.take_output().into_vec(),
       vec![
         StreamOutput::Informational(h.clone()),
         StreamOutput::Headers {
@@ -297,5 +319,43 @@ mod tests {
       ]
     );
     assert!(s.take_output().is_empty());
+  }
+
+  #[test]
+  fn the_end_of_a_body_joins_the_piece_before_it() {
+    let mut c = DownstreamCodec::Stream(StreamCodec::default());
+    let mut out = Vec::new();
+    let h = HeaderMap::new();
+    let data = |d: &[u8], end_stream| StreamOutput::Data {
+      data: d.to_vec().into(),
+      end_stream,
+    };
+    c.encode_headers(1, &h, false, &mut out);
+    c.encode_data(1, b"", true, &mut out);
+    c.encode_data(1, b"x", false, &mut out);
+    c.encode_data(1, b"", true, &mut out);
+    c.encode_data(1, b"", true, &mut out);
+    c.encode_data(1, b"y", false, &mut out);
+    c.encode_data(1, b"z", true, &mut out);
+    c.encode_data(1, b"", false, &mut out);
+    c.encode_data(1, b"", true, &mut out);
+    let DownstreamCodec::Stream(s) = &mut c else {
+      unreachable!()
+    };
+    assert_eq!(
+      s.take_output().into_vec(),
+      vec![
+        StreamOutput::Headers {
+          headers: h,
+          end_stream: false
+        },
+        data(b"", true),
+        data(b"x", true),
+        data(b"", true),
+        data(b"y", false),
+        data(b"z", true),
+        data(b"", true),
+      ]
+    );
   }
 }

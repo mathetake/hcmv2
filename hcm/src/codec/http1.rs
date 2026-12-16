@@ -14,6 +14,7 @@ use super::{
 };
 use crate::body::Body;
 use crate::headers::HeaderMap;
+use crate::queue::Queue;
 use crate::router::matcher::StringMatcher;
 use crate::upgrade;
 use bytes::Bytes;
@@ -336,7 +337,7 @@ pub struct Http1Server {
   lent_kept: bool,
   eof: bool,
   state: ServerState,
-  pending: VecDeque<ServerEvent>,
+  pending: Queue<[Option<ServerEvent>; 2]>,
   next_id: StreamId,
   max_headers: usize,
   max_header_bytes: usize,
@@ -376,7 +377,7 @@ impl Http1Server {
       lent_kept: false,
       eof: false,
       state: ServerState::Head,
-      pending: VecDeque::new(),
+      pending: Queue::new(),
       next_id: 1,
       max_headers,
       max_header_bytes,
@@ -1054,6 +1055,9 @@ struct SentRequest {
   framing_header: Option<(&'static [u8], &'static [u8])>,
 }
 
+/// The events decoded from what an upstream connection read, which come one or two at a time.
+type ClientEvents = Queue<[Option<ClientEvent>; 2]>;
+
 /// The upstream side: encodes requests and decodes their responses in order.
 pub struct Http1Client {
   buf: Vec<u8>,
@@ -1062,8 +1066,8 @@ pub struct Http1Client {
   lent: &'static [u8],
   eof: bool,
   state: ClientState,
-  pending: VecDeque<ClientEvent>,
-  sent: VecDeque<SentRequest>,
+  pending: ClientEvents,
+  sent: Queue<[Option<SentRequest>; 1]>,
   websocket_nonce: Option<[u64; 2]>,
   request_framing: Framing,
   max_headers: usize,
@@ -1081,8 +1085,8 @@ impl Default for Http1Client {
       lent: &[],
       eof: false,
       state: ClientState::Head,
-      pending: VecDeque::new(),
-      sent: VecDeque::new(),
+      pending: Queue::new(),
+      sent: Queue::new(),
       websocket_nonce: None,
       request_framing: Framing::None,
       max_headers: DEFAULT_MAX_HEADERS,
@@ -1095,7 +1099,7 @@ impl Default for Http1Client {
 
 /// `event`, with the body pieces right after it that were decoded with it: a body read at once goes
 /// on as one, as Envoy's HTTP/1 codec passes on what a read has of a body, with its end on its own.
-fn merge_data(mut event: ClientEvent, next: &mut VecDeque<ClientEvent>) -> ClientEvent {
+fn merge_data(mut event: ClientEvent, next: &mut ClientEvents) -> ClientEvent {
   if let ClientEvent::Data { data, end_stream } = &mut event {
     while !*end_stream {
       let Some(ClientEvent::Data { data: more, .. }) = next.front() else {
@@ -1120,7 +1124,7 @@ fn merge_data(mut event: ClientEvent, next: &mut VecDeque<ClientEvent>) -> Clien
 
 /// Queues `event`; a body piece joins the piece before it that waits, as [`merge_data`] joins them,
 /// so that the queue does not grow by a piece for each chunk of a read.
-fn push_merged(pending: &mut VecDeque<ClientEvent>, event: ClientEvent) {
+fn push_merged(pending: &mut ClientEvents, event: ClientEvent) {
   let event = match event {
     ClientEvent::Data {
       data: more,
@@ -2625,7 +2629,7 @@ mod tests {
       data: d.to_vec().into(),
       end_stream,
     };
-    let mut q = VecDeque::new();
+    let mut q = ClientEvents::new();
     push_merged(&mut q, data(b"ab", false));
     push_merged(&mut q, data(b"cd", false));
     // An empty piece, as an end on its own is, waits as it is.
