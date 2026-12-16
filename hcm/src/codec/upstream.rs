@@ -239,4 +239,13 @@ impl UpstreamCodec {
       UpstreamCodec::Http2(c) => c.poll(),
     }
   }
+
+  /// What the HTTP/2 stream's request body waiting for the windows went over or back under: `true`
+  /// for the high watermark, `false` for the low one.
+  pub fn take_send_watermarks(&mut self) -> smallvec::SmallVec<[bool; 2]> {
+    match self {
+      UpstreamCodec::Http1(_) => smallvec::SmallVec::new(),
+      UpstreamCodec::Http2(c) => c.take_send_watermarks(),
+    }
+  }
 }

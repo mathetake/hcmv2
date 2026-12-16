@@ -199,6 +199,13 @@ struct Stream {
   send_window: i64,
   /// The request's body waiting for the windows.
   queue: Queue<[Option<Body>; 2]>,
+  /// The bytes of `queue`.
+  queued: usize,
+  /// `queued` went over the high watermark and not yet back to the low one.
+  above: bool,
+  /// What `queued` went over or back under since the stream's client last took it: `true` for
+  /// the high watermark, `false` for the low one.
+  watermarks: SmallVec<[bool; 2]>,
   /// The request ended in the codec: once the queue goes, this goes.
   end: Option<End>,
   /// `END_STREAM` went, or the stream was reset: nothing more goes.
@@ -258,6 +265,11 @@ struct Core {
   /// The streams waiting for the connection's window, in turn.
   blocked: VecDeque<u32>,
   wire: Wire,
+  /// The high watermark of a stream's body waiting for the windows, which Envoy's codec sets
+  /// `pending_send_data_`'s to the initial stream window, or 0 for none.
+  stream_limit: usize,
+  /// The watermarks the streams' clients have yet to take.
+  watermarked: usize,
 }
 
 /// The event queues of streams that went a worker keeps, as many as the streams in flight on its
@@ -337,6 +349,8 @@ impl Core {
       peer_max_frame: MAX_FRAME,
       blocked: VecDeque::new(),
       wire: Wire::default(),
+      stream_limit: settings.initial_stream_window_size as usize,
+      watermarked: 0,
     };
     core.wire.out.extend_from_slice(PREFACE);
     let params = [
@@ -390,6 +404,9 @@ impl Core {
         open: false,
         send_window: self.peer_initial_window,
         queue: Queue::new(),
+        queued: 0,
+        above: false,
+        watermarks: SmallVec::new(),
         end: end_stream.then_some(End::Data),
         send_done: false,
         blocked: false,
@@ -453,6 +470,10 @@ impl Core {
     }
     s.send_done = true;
     s.queue.clear();
+    s.queued = 0;
+    s.above = false;
+    self.watermarked -= s.watermarks.len();
+    s.watermarks.clear();
     s.end = None;
     if s.open {
       self.active -= 1;
@@ -509,7 +530,15 @@ impl Core {
       return;
     }
     if !data.is_empty() {
+      s.queued += data.len();
       s.queue.push_back(data);
+    }
+    // As Envoy's codec moves the data into the stream's pending data before it writes what the
+    // windows let it, the watermark is checked before the body goes.
+    if self.stream_limit > 0 && !s.above && s.queued > self.stream_limit {
+      s.above = true;
+      s.watermarks.push(true);
+      self.watermarked += 1;
     }
     if end_stream {
       s.end = Some(End::Data);
@@ -567,6 +596,12 @@ impl Core {
       };
       s.send_window -= n as i64;
       self.send_window -= n as i64;
+      s.queued -= n;
+      if s.above && s.queued <= self.stream_limit / 2 {
+        s.above = false;
+        s.watermarks.push(false);
+        self.watermarked += 1;
+      }
       let last = s.queue.is_empty() && matches!(s.end, Some(End::Data));
       self.wire.data(
         n,
@@ -1634,6 +1669,24 @@ impl Http2Client {
     core.streams.get_mut(&self.id)?.events.pop_front()
   }
 
+  /// What the stream's body waiting for the windows went over or back under since this was last
+  /// called, in order: `true` for the high watermark, `false` for the low one.
+  pub fn take_send_watermarks(&mut self) -> SmallVec<[bool; 2]> {
+    let Some(core) = self.core.as_ref() else {
+      return SmallVec::new();
+    };
+    let mut core = core.borrow_mut();
+    let core = &mut *core;
+    if core.watermarked == 0 {
+      return SmallVec::new();
+    }
+    let Some(s) = core.streams.get_mut(&self.id) else {
+      return SmallVec::new();
+    };
+    core.watermarked -= s.watermarks.len();
+    std::mem::take(&mut s.watermarks)
+  }
+
   pub fn is_idle(&self) -> bool {
     self.events.is_empty()
       && self.core.as_ref().is_none_or(|core| {
@@ -1961,6 +2014,73 @@ mod tests {
       frames(&c.take_output().into_vec()),
       [(DATA, END_STREAM, 1, b"uvwxy".to_vec())]
     );
+  }
+
+  /// A client whose streams' body waiting for the windows has a high watermark of `limit`, with
+  /// its request on a connection whose peer gives each stream a window of 4.
+  fn watermarked(limit: u32) -> Http2Client {
+    let mut c = Http2Client::new(&Http2Settings {
+      initial_stream_window_size: limit,
+      ..Default::default()
+    });
+    c.encode_request_headers(&request("POST"), false, &mut Vec::new());
+    c.start();
+    c.dispatch(&settings(&[(0x4, 4)]), false);
+    c.take_output();
+    c
+  }
+
+  /// A request body waiting for the windows goes over the high watermark once more than the
+  /// initial stream window waits, and back under the low one once half of that is left, as the
+  /// pending data of a stream of Envoy's codec does.
+  #[test]
+  fn a_request_body_backed_up_on_the_windows_goes_over_the_high_watermark_until_half_goes() {
+    let mut c = watermarked(16);
+    let mut out = Vec::new();
+    c.encode_request_data(&[b'a'; 16], false, &mut out);
+    assert!(c.take_send_watermarks().is_empty(), "12 bytes wait");
+    c.encode_request_data(b"bcde", false, &mut out);
+    assert!(c.take_send_watermarks().is_empty(), "16 bytes wait");
+    c.encode_request_data(b"f", false, &mut out);
+    assert_eq!(c.take_send_watermarks().into_vec(), [true], "17 bytes wait");
+    assert!(c.take_send_watermarks().is_empty(), "taken");
+    c.dispatch(&u32_frame(WINDOW_UPDATE, 1, 8), false);
+    assert!(c.take_send_watermarks().is_empty(), "9 bytes wait");
+    c.dispatch(&u32_frame(WINDOW_UPDATE, 1, 1), false);
+    assert_eq!(c.take_send_watermarks().into_vec(), [false], "8 bytes wait");
+  }
+
+  /// A body over the high watermark that the windows let go at once goes over it and back.
+  #[test]
+  fn a_request_body_over_the_high_watermark_that_goes_at_once_goes_over_it_and_back() {
+    let mut c = watermarked(16);
+    c.dispatch(&u32_frame(WINDOW_UPDATE, 1, 100), false);
+    c.encode_request_data(&[b'a'; 17], false, &mut Vec::new());
+    assert_eq!(c.take_send_watermarks().into_vec(), [true, false]);
+  }
+
+  #[test]
+  fn a_request_body_with_no_high_watermark_never_goes_over_it() {
+    let mut c = watermarked(0);
+    c.encode_request_data(&[b'a'; 4096], false, &mut Vec::new());
+    assert!(c.take_send_watermarks().is_empty());
+  }
+
+  /// The watermarks of a stream go to its own client, and those of a reset stream are dropped.
+  #[test]
+  fn a_streams_watermarks_go_to_its_client_until_it_is_reset() {
+    let mut first = watermarked(16);
+    let mut second = Http2Client::new(&Http2Settings::default());
+    second.encode_request_headers(&request("POST"), false, &mut Vec::new());
+    second.resume(first.session().unwrap());
+    second.encode_request_data(&[b'b'; 21], false, &mut Vec::new());
+    assert!(first.take_send_watermarks().is_empty());
+    assert_eq!(second.take_send_watermarks().into_vec(), [true]);
+    first.encode_request_data(&[b'a'; 21], false, &mut Vec::new());
+    first.dispatch(&u32_frame(RST_STREAM, 1, 8), false);
+    second.dispatch(&u32_frame(WINDOW_UPDATE, 3, 100), false);
+    assert!(first.take_send_watermarks().is_empty());
+    assert_eq!(second.take_send_watermarks().into_vec(), [false]);
   }
 
   /// Whether one of the pieces of `out` is `piece` itself, not a copy of it.

@@ -2244,6 +2244,9 @@ impl Connection {
       self.send_chunk();
     }
     self.start_callouts();
+    if self.client.is_http2() {
+      self.take_send_backups();
+    }
     self.end_flows();
     std::mem::take(&mut self.actions)
   }
@@ -20356,6 +20359,56 @@ content-length: 10
 
     fn events(server: &mut Http2Server) -> Vec<Http2Event> {
       std::iter::from_fn(|| server.poll()).collect()
+    }
+
+    /// The downstream read disables the actions carry out, and the backup stats they charge.
+    fn backups(actions: &[Action]) -> Vec<String> {
+      actions
+        .iter()
+        .filter_map(|a| match a {
+          Action::DownstreamReadDisable(true) => Some("DISABLE".to_string()),
+          Action::DownstreamReadDisable(false) => Some("ENABLE".to_string()),
+          Action::RouterStat(RouterStat::Cluster { cluster, stat })
+            if matches!(
+              stat,
+              ClusterStat::FlowControlBackedUp | ClusterStat::FlowControlDrained
+            ) =>
+          {
+            Some(format!("{cluster}:{stat:?}"))
+          },
+          _ => None,
+        })
+        .collect()
+    }
+
+    /// A request body the HTTP/2 upstream's windows hold back stops reads from the client once
+    /// more than the initial stream window waits, and lets them go on once half of that is left,
+    /// as the pending data of a stream of Envoy's codec does.
+    #[test]
+    fn a_request_body_backed_up_on_the_upstreams_windows_stops_reads_until_half_of_it_goes() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = http2_backend();
+      let limit = Http2Settings::default().initial_stream_window_size as usize;
+      let head = format!(
+        "POST / HTTP/1.1\r\nhost: h\r\ncontent-length: {}\r\n\r\n",
+        limit + 1
+      );
+      let a = crate::downstream::scoped(&mut d, || c.on_downstream_data(head.as_bytes(), false));
+      assert_eq!(text(&a), ["CONNECT1:backend"]);
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready(1));
+      let mut server = Http2Server::new(&Http2Settings::default());
+      server.dispatch(&upstream_bytes(&a, 1), false);
+      let body = vec![b'a'; limit + 1];
+      let a = crate::downstream::scoped(&mut d, || c.on_downstream_data(&body, false));
+      assert_eq!(
+        backups(&a),
+        ["backend:FlowControlBackedUp", "DISABLE"],
+        "all but the default window waits"
+      );
+      // The server's settings and window let all but a byte go.
+      let read = server.take_output();
+      let a = crate::downstream::scoped(&mut d, || c.on_upstream_data(1, &read, false));
+      assert_eq!(backups(&a), ["backend:FlowControlDrained", "ENABLE"]);
     }
 
     #[test]

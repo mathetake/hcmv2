@@ -198,6 +198,23 @@ impl Connection {
   /// low one: reads from the downstream stop or go on, `disableDataFromDownstreamForFlowControl`
   /// and `enableDataFromDownstreamForFlowControl`.
   pub fn on_upstream_watermark(&mut self, id: UpstreamId, above: bool) -> Vec<Action> {
+    self.upstream_backup(id, above);
+    self.take_actions()
+  }
+
+  /// The request body of the try's HTTP/2 stream waiting for the upstream's windows went over its
+  /// high watermark, or back to its low one, which the stream's callbacks hear of as they do of
+  /// the connection's.
+  pub(super) fn take_send_backups(&mut self) {
+    let Some(id) = self.upstream.id() else {
+      return;
+    };
+    for above in self.client.take_send_watermarks() {
+      self.upstream_backup(id, above);
+    }
+  }
+
+  fn upstream_backup(&mut self, id: UpstreamId, above: bool) {
     if let Some(f) = self.flows.iter_mut().find(|f| f.id == id) {
       if above {
         f.backed_up += 1;
@@ -211,7 +228,6 @@ impl Connection {
         self.downstream_read_disable(false);
       }
     }
-    self.take_actions()
   }
 
   /// `onDecoderFilterAboveWriteBufferHighWatermark` and

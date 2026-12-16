@@ -14,10 +14,10 @@ from that branch to run the module.
 ## Status
 
 Early. It speaks HTTP/1.1, and HTTP/1.0 with `accept_http_10`, parsed with `httparse` and following
-`http_protocol_options`, and HTTP/2 with the `h2` crate, following `http2_protocol_options`, when
+`http_protocol_options`, and HTTP/2 with its own codec, following `http2_protocol_options`, when
 `codec_type` is `HTTP2` or, under `AUTO`, the client opens with the HTTP/2 connection preface. It is the last filter of its filter chain
 and sends requests upstream over connections it takes from, and returns to, the cluster's TCP
-connection pool, through the network filter upstream ABI: over HTTP/1.1, or HTTP/2 with `h2` when the
+connection pool, through the network filter upstream ABI: over HTTP/1.1, or HTTP/2 when the
 cluster asks for HTTP/2 alone, an HTTP/2 connection keeping its session in the pool for the next request. It routes with an inline `route_config`, one from RDS, or
 `scoped_routes` with the scopes listed inline, as Envoy's router does: virtual hosts with their match trees and virtual clusters, route matches including URI templates, redirects, direct responses, weighted clusters,
 header changes with Envoy's substitution formats, host and path rewrites, the route and per-try timeouts with their headers, and
