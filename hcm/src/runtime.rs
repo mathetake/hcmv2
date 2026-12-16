@@ -433,15 +433,13 @@ impl Snapshot {
 mod source {
   use super::{Reader, Snapshot};
   use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_module_buffer as Buffer;
-  use std::sync::{Arc, LazyLock, OnceLock};
-  use std::time::Instant;
+  use std::sync::{Arc, LazyLock};
 
   static SNAPSHOT: LazyLock<Snapshot> = LazyLock::new(Snapshot::default);
   const ENVOY: Reader = (envoy_boolean, envoy_integer);
 
   fn now_ms() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    crate::clock::monotonic().as_millis() as u64
   }
 
   fn buffer(key: &str) -> Buffer {

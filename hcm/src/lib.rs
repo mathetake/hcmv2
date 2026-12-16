@@ -21,6 +21,7 @@ macro_rules! envoy_callback {
 pub mod access_log;
 pub mod any;
 pub mod body;
+pub mod clock;
 pub mod codec;
 pub mod config;
 pub mod config_env;
@@ -702,6 +703,7 @@ impl HcmFilter {
 
   /// Carries out the actions, and the actions that carrying them out leads to, in order.
   fn run<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, actions: Vec<Action>) {
+    let _clock = clock::Event::hold();
     let mut queue = VecDeque::from(actions);
     while let Some(action) = queue.pop_front() {
       let follow_up = match action {
@@ -1461,6 +1463,7 @@ fn scoped<ENF: EnvoyNetworkFilter, R>(
   upstreams: &id_map::IdMap<UpstreamId, u64>,
   f: impl FnOnce() -> R,
 ) -> R {
+  let _clock = clock::Event::hold();
   downstream::scoped(&mut Downstream(envoy, upstreams), f)
 }
 

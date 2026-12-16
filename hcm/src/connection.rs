@@ -89,17 +89,15 @@ pub struct SystemEnvironment;
 
 impl Environment for SystemEnvironment {
   fn now_millis(&self) -> u64 {
-    std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .map_or(0, |d| d.as_millis() as u64)
+    crate::clock::wall_millis()
   }
 
   fn monotonic_millis(&self) -> u64 {
-    monotonic().as_millis() as u64
+    crate::clock::monotonic().as_millis() as u64
   }
 
   fn monotonic_nanos(&self) -> u64 {
-    monotonic().as_nanos() as u64
+    crate::clock::monotonic().as_nanos() as u64
   }
 
   fn http_date(&self) -> String {
@@ -142,10 +140,6 @@ fn random_bytes<const N: usize>() -> [u8; N] {
   })
 }
 
-fn monotonic() -> std::time::Duration {
-  static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-  START.get_or_init(std::time::Instant::now).elapsed()
-}
 
 #[derive(Clone)]
 pub struct Settings {
