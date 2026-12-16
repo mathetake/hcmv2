@@ -78,6 +78,8 @@ struct Lent {
   chunks: SmallVec<[(usize, usize); 8]>,
   /// The chunks in the order of where they start, to find the one a piece is in.
   by_address: SmallVec<[(usize, usize); 8]>,
+  /// The chunk the last piece looked for is in: the next piece is mostly in it or the one after.
+  hint: Cell<usize>,
   /// The chunks, once a piece of one is lent.
   read: Option<Rc<LentRead>>,
   /// An owner of each chunk a piece is lent from, which the pieces after it share.
@@ -87,12 +89,45 @@ struct Lent {
 }
 
 impl Lent {
+  fn new(source: ReadSource, chunks: &[(*const u8, usize)]) -> Lent {
+    let chunks: SmallVec<[(usize, usize); 8]> =
+      chunks.iter().map(|&(p, n)| (p as usize, n)).collect();
+    let mut by_address: SmallVec<[(usize, usize); 8]> = chunks
+      .iter()
+      .enumerate()
+      .filter(|(_, &(_, n))| n > 0)
+      .map(|(i, &(p, _))| (p, i))
+      .collect();
+    by_address.sort_unstable();
+    Lent {
+      source,
+      chunks,
+      by_address,
+      hint: Cell::new(0),
+      read: None,
+      owners: SmallVec::new(),
+      taken: false,
+    }
+  }
+
   /// The chunk the bytes from `at` to `end` are in, if they are in one.
   fn find(&self, at: usize, end: usize) -> Option<usize> {
+    let hint = self.hint.get();
+    for index in [hint, hint + 1] {
+      if let Some(&(start, len)) = self.chunks.get(index) {
+        if at >= start && at < start + len && end <= start + len {
+          self.hint.set(index);
+          return Some(index);
+        }
+      }
+    }
     let after = self.by_address.partition_point(|&(start, _)| start <= at);
     let &(_, index) = self.by_address.get(after.checked_sub(1)?)?;
     let (start, len) = self.chunks[index];
-    (end <= start + len).then_some(index)
+    (end <= start + len).then(|| {
+      self.hint.set(index);
+      index
+    })
   }
 
   fn read(&mut self) -> Rc<LentRead> {
@@ -187,23 +222,7 @@ pub struct Lending(Option<Option<Lent>>);
 impl Lending {
   /// Lends `chunks`, which Envoy read from `source`.
   pub fn start(source: ReadSource, chunks: &[(*const u8, usize)]) -> Lending {
-    let chunks: SmallVec<[(usize, usize); 8]> =
-      chunks.iter().map(|&(p, n)| (p as usize, n)).collect();
-    let mut by_address: SmallVec<[(usize, usize); 8]> = chunks
-      .iter()
-      .enumerate()
-      .filter(|(_, &(_, n))| n > 0)
-      .map(|(i, &(p, _))| (p, i))
-      .collect();
-    by_address.sort_unstable();
-    let lent = Lent {
-      source,
-      chunks,
-      by_address,
-      read: None,
-      owners: SmallVec::new(),
-      taken: false,
-    };
+    let lent = Lent::new(source, chunks);
     Lending(Some(LENT.with(|l| l.borrow_mut().replace(lent))))
   }
 
@@ -785,6 +804,54 @@ pub(crate) mod tests {
     assert_eq!(parts, [a.as_ptr(), b.as_ptr()]);
     assert_eq!(joins(), before);
     assert_eq!(&two[..], b"abcd");
+  }
+
+  #[test]
+  fn the_chunk_of_a_piece_is_found_wherever_the_one_before_was() {
+    let buf = [0u8; 400];
+    let at = |i: usize| buf.as_ptr() as usize + i;
+    // Chunks out of the order of where they are, two next to each other, and an empty one.
+    let chunks = [
+      (buf[200 ..].as_ptr(), 100),
+      (buf.as_ptr(), 100),
+      (buf[100 ..].as_ptr(), 100),
+      (buf[300 ..].as_ptr(), 0),
+    ];
+    let lent = Lent::new(ReadSource::Downstream, &chunks);
+    let found: Vec<Option<usize>> = [
+      (200, 250),
+      (250, 300),
+      (0, 50),
+      (100, 150),
+      (150, 200),
+      (40, 60),
+      (90, 110),
+      (100, 100),
+      (300, 300),
+      (199, 201),
+      (350, 360),
+      (0, 100),
+    ]
+    .iter()
+    .map(|&(a, b)| lent.find(at(a), at(b)))
+    .collect();
+    assert_eq!(
+      found,
+      [
+        Some(0),
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(2),
+        Some(1),
+        None,
+        Some(2),
+        Some(0),
+        None,
+        None,
+        Some(1),
+      ]
+    );
   }
 
   #[test]
