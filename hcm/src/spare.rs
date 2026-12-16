@@ -276,6 +276,22 @@ impl<T: Spare> Kept<T> {
     Kept(ManuallyDrop::new(b))
   }
 
+  /// A value that `init` writes in place, in a kept box.
+  ///
+  /// # Safety
+  ///
+  /// `init` writes the whole value through the pointer it is given.
+  pub unsafe fn new_in_place(init: impl FnOnce(*mut T)) -> Self {
+    let mut spare = T::spares()
+      .try_with(Spares::take_empty)
+      .ok()
+      .flatten()
+      .unwrap_or_else(Box::new_uninit);
+    init(spare.as_mut_ptr());
+    // SAFETY: `init` wrote the value, as the caller promises.
+    Kept(ManuallyDrop::new(unsafe { spare.assume_init() }))
+  }
+
   /// The value, whose box is kept.
   pub fn into_inner(self) -> T {
     let mut this = ManuallyDrop::new(self);

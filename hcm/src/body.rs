@@ -504,9 +504,16 @@ pub fn moved(
     let Some(last) = last else {
       return Err(body);
     };
-    let mut parts: SmallVec<[Bytes; 8]> = match body {
-      Body::Shared(b) => smallvec::smallvec![b],
-      Body::Pieces(p) => p.into_inner().take_parts(),
+    // The parts are taken where they are, as the pieces are large; their box goes back to the
+    // worker with the body.
+    let mut body = body;
+    let mut one = SmallVec::new();
+    let parts: &mut SmallVec<[Bytes; 8]> = match &mut body {
+      Body::Shared(b) => {
+        one.push(std::mem::take(b));
+        &mut one
+      },
+      Body::Pieces(p) => &mut p.parts,
       Body::Owned(_) => unreachable!(),
     };
     let mut pieces = SmallVec::new();
@@ -520,7 +527,7 @@ pub fn moved(
         owned.push(part);
       }
     }
-    keep_parts(parts);
+    drop(body);
     // What refers to the chunks up to the last piece, other than this write, keeps them.
     for owner in lent.owners.iter_mut().take(last.0 + 1) {
       drop(owner.take());
@@ -721,14 +728,25 @@ impl Clone for Pieces {
 
 impl Drop for Pieces {
   fn drop(&mut self) {
-    keep_parts(std::mem::take(&mut self.parts));
+    if self.parts.spilled() {
+      keep_parts(std::mem::take(&mut self.parts));
+    }
   }
 }
 
 impl Pieces {
-  /// The parts, which the pieces give up.
-  fn take_parts(mut self) -> SmallVec<[Bytes; 8]> {
-    std::mem::take(&mut self.parts)
+  /// `first` as the first of pieces, in a box the worker kept, where they are written in place:
+  /// pieces moved into the box would be copied whole.
+  fn boxed(first: Bytes) -> PiecesBox {
+    // SAFETY: each field is written once, through a pointer to the box's value.
+    unsafe {
+      PiecesBox::new_in_place(|p| {
+        std::ptr::addr_of_mut!((*p).len).write(first.len());
+        std::ptr::addr_of_mut!((*p).joined).write(std::cell::OnceCell::new());
+        std::ptr::addr_of_mut!((*p).parts).write(SmallVec::new());
+        (*p).parts.push(first);
+      })
+    }
   }
 
   fn join(&self) -> &[u8] {
@@ -856,11 +874,9 @@ impl Body {
   /// pieces that spilled to the worker.
   pub fn put_parts(self, parts: &mut SmallVec<[Bytes; 8]>) {
     match self {
-      Body::Pieces(p) => {
-        let mut mine = p.into_inner().take_parts();
-        reserve_parts(parts, mine.len());
-        parts.extend(mine.drain(..));
-        keep_parts(mine);
+      Body::Pieces(mut p) => {
+        reserve_parts(parts, p.parts.len());
+        parts.extend(p.parts.drain(..));
       },
       one if one.is_empty() => {},
       one => {
@@ -932,24 +948,22 @@ impl Body {
         p.joined = std::cell::OnceCell::new();
         p
       },
-      first => PiecesBox::new(Pieces {
-        len: first.len(),
-        parts: smallvec::smallvec![first.into_bytes()],
-        joined: std::cell::OnceCell::new(),
-      }),
+      first => Pieces::boxed(first.into_bytes()),
     };
     pieces.len += other.len();
     match other {
-      Body::Pieces(p) => {
-        let mut parts = p.into_inner().take_parts();
+      Body::Pieces(mut theirs) => {
+        let parts = &mut theirs.parts;
         if !pieces.parts.spilled() && parts.capacity() >= parts.len() + pieces.parts.len() {
-          // The parts that spilled have room for these before them.
+          // The parts that spilled have room for these before them, and their box takes the
+          // place of this one.
           parts.insert_many(0, pieces.parts.drain(..));
-          pieces.parts = parts;
+          theirs.len = pieces.len;
+          theirs.joined = std::cell::OnceCell::new();
+          std::mem::swap(&mut pieces, &mut theirs);
         } else {
           reserve_parts(&mut pieces.parts, parts.len());
           pieces.parts.extend(parts.drain(..));
-          keep_parts(parts);
         }
       },
       one => {
@@ -1512,6 +1526,45 @@ pub(crate) mod tests {
     assert!(!released);
     assert_eq!(taken, 0);
     assert_eq!(takes(), takes_before);
+  }
+
+  #[test]
+  fn pieces_are_written_in_a_box_the_worker_kept_and_give_it_back() {
+    let boxes = || PIECE_BOXES.with(Spares::kept);
+    let piece = |i: u8| Body::from(Bytes::from(vec![i; 2]));
+    let two = || {
+      let mut b = piece(0);
+      b.append(piece(1));
+      b
+    };
+    drop((two(), two()));
+    let kept = boxes();
+    assert!(kept >= 2);
+    let b = two();
+    assert_eq!(boxes(), kept - 1);
+    assert_eq!((b.len(), b.parts().count()), (4, 2));
+    assert_eq!(
+      b.parts().flatten().copied().collect::<Vec<u8>>(),
+      [0, 0, 1, 1]
+    );
+    let mut nine = piece(2);
+    for i in 3 .. 11 {
+      nine.append(piece(i));
+    }
+    assert_eq!(boxes(), kept - 2);
+    assert_eq!(nine.len(), 18, "joined before they are appended");
+    assert_eq!(&nine[.. 2], [2, 2]);
+    let mut b = b;
+    // The nine pieces' vector has room for these two before them, and their box takes the place
+    // of the one these two were in.
+    b.append(nine);
+    assert_eq!(boxes(), kept - 1);
+    assert_eq!(b.len(), 22);
+    let expected: Vec<u8> = (0 .. 11u8).flat_map(|i| [i; 2]).collect();
+    assert_eq!(b.parts().flatten().copied().collect::<Vec<u8>>(), expected);
+    assert_eq!(&b[..], expected);
+    drop(b);
+    assert_eq!(boxes(), kept);
   }
 
   #[test]
