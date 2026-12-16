@@ -38,36 +38,38 @@ fn bit(tag: u32) -> u64 {
   1 << (tag.wrapping_mul(0x9E37_79B9) >> 26)
 }
 
-/// The headers a map holds without allocating for them.
-const INLINE_ENTRIES: usize = 6;
+/// The headers the entries a map takes have room for at least, as most maps have about as many.
+const LEAST_ENTRIES: usize = 8;
 
 /// The most headers the entries a worker keeps have room for, so that one long map does not stay.
 const MOST_ENTRIES: usize = 64;
 
-/// The entries of maps a worker keeps.
-const SPARE_ENTRIES: usize = 128;
+/// The entries of maps a worker keeps, as many as the maps of a burst of streams take.
+const SPARE_ENTRIES: usize = 512;
 
 thread_local! {
-  /// The entries of maps that went, for maps of more headers than are inline.
+  /// The entries of maps that went, for the next maps.
   static ENTRIES: std::cell::RefCell<Vec<Vec<Entry>>> =
     const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Empty entries with room for `n`, more than are inline: ones this worker kept if it has some.
-fn spilled_entries(n: usize) -> SmallVec<[Entry; INLINE_ENTRIES]> {
+/// Empty entries with room for `n`: ones this worker kept if it has some.
+fn kept_entries_for(n: usize) -> Vec<Entry> {
   let mut entries = ENTRIES
     .try_with(|e| e.borrow_mut().pop())
     .ok()
     .flatten()
     .unwrap_or_default();
-  entries.reserve(n.max(INLINE_ENTRIES + 1));
-  SmallVec::from_vec(entries)
+  entries.reserve(n.max(LEAST_ENTRIES));
+  entries
 }
 
+/// Headers in insertion order. The map is small, as what holds it moves: its entries, like its
+/// bytes, are in a vector the worker keeps for the next map once it goes.
 #[derive(Default)]
 pub struct HeaderMap {
   data: Vec<u8>,
-  entries: SmallVec<[Entry; INLINE_ENTRIES]>,
+  entries: Vec<Entry>,
   /// The bytes of `data` that no entry uses.
   garbage: usize,
   /// The bits of the names the map has, and may have had, so that a lookup of a name it does not
@@ -92,8 +94,8 @@ impl Drop for HeaderMap {
     if self.data.capacity() > 0 {
       crate::spare::keep_buffer(std::mem::take(&mut self.data));
     }
-    if self.entries.spilled() && self.entries.capacity() <= MOST_ENTRIES {
-      let mut entries = std::mem::take(&mut self.entries).into_vec();
+    if self.entries.capacity() > 0 && self.entries.capacity() <= MOST_ENTRIES {
+      let mut entries = std::mem::take(&mut self.entries);
       entries.clear();
       let _ = ENTRIES.try_with(|e| {
         let mut e = e.borrow_mut();
@@ -162,7 +164,7 @@ impl HeaderMap {
   pub const fn new() -> Self {
     Self {
       data: Vec::new(),
-      entries: SmallVec::new_const(),
+      entries: Vec::new(),
       garbage: 0,
       present: 0,
     }
@@ -176,10 +178,10 @@ impl HeaderMap {
       } else {
         Vec::new()
       },
-      entries: if headers > INLINE_ENTRIES {
-        spilled_entries(headers)
+      entries: if headers > 0 {
+        kept_entries_for(headers)
       } else {
-        SmallVec::new()
+        Vec::new()
       },
       garbage: 0,
       present: 0,
@@ -196,13 +198,11 @@ impl HeaderMap {
     }
   }
 
-  /// Room for one more header, in entries the worker kept once the inline ones are full.
+  /// Room for one more header, in entries the worker kept if the map has none yet.
   #[inline]
   fn room_for_entry(&mut self) {
-    if self.entries.len() == INLINE_ENTRIES && !self.entries.spilled() {
-      let mut entries = spilled_entries(INLINE_ENTRIES + 1);
-      entries.extend_from_slice(&self.entries);
-      self.entries = entries;
+    if self.entries.capacity() == 0 {
+      self.entries = kept_entries_for(LEAST_ENTRIES);
     }
   }
 
@@ -682,7 +682,7 @@ mod tests {
   #[test]
   fn a_map_takes_the_buffer_and_entries_of_one_that_went() {
     let map = numbered(8);
-    assert!(map.entries.spilled());
+    assert!(map.entries.capacity() >= LEAST_ENTRIES);
     assert_eq!((kept_buffers(), kept_entries()), (0, 0));
     drop(map);
     assert_eq!((kept_buffers(), kept_entries()), (1, 1));
@@ -700,8 +700,12 @@ mod tests {
     assert!(sized.entries.capacity() >= 16 && sized.data.capacity() >= 100);
     drop((copy, sized));
     assert_eq!((kept_buffers(), kept_entries()), (2, 2));
-    // A map of few headers keeps no entries; the entries a map of too many grew are not kept.
-    drop(numbered(INLINE_ENTRIES as u64));
+    // A map of one header takes kept entries too, and gives them back; the entries a map of too
+    // many grew are not kept.
+    let one = numbered(1);
+    assert_eq!((kept_buffers(), kept_entries()), (1, 1));
+    assert!(one.entries.capacity() >= LEAST_ENTRIES);
+    drop(one);
     assert_eq!((kept_buffers(), kept_entries()), (2, 2));
     drop(numbered(MOST_ENTRIES as u64 + 1));
     assert_eq!((kept_buffers(), kept_entries()), (2, 1));
