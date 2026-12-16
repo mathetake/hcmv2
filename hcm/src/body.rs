@@ -136,6 +136,9 @@ struct Lent {
   by_address: std::cell::OnceCell<SmallVec<[(usize, usize); 8]>>,
   /// The chunk the last piece looked for is in: the next piece is mostly in it or the one after.
   hint: Cell<usize>,
+  /// Where the first chunk in memory starts and the last ends, outside of which, as the module's
+  /// own bytes and the heads of frames mostly are, no piece needs looking for.
+  span: (usize, usize),
   /// The chunks, once a piece of one is lent.
   read: Option<Rc<LentRead>>,
   /// An owner of each chunk a piece is lent from, which the pieces after it share.
@@ -151,6 +154,12 @@ impl Lent {
       chunks: chunks.iter().map(|&(p, n)| (p as usize, n)).collect(),
       by_address: std::cell::OnceCell::new(),
       hint: Cell::new(0),
+      span: chunks
+        .iter()
+        .filter(|&&(_, n)| n > 0)
+        .fold((usize::MAX, 0), |(lo, hi), &(p, n)| {
+          (lo.min(p as usize), hi.max(p as usize + n))
+        }),
       read: None,
       owners: SmallVec::new(),
       taken: false,
@@ -167,6 +176,9 @@ impl Lent {
           return Some(index);
         }
       }
+    }
+    if at < self.span.0 || end > self.span.1 {
+      return None;
     }
     let index = if self.chunks.len() <= SCANNED {
       self.scan(at, end)
@@ -1086,6 +1098,35 @@ pub(crate) mod tests {
         Some(1),
       ]
     );
+  }
+
+  #[test]
+  fn a_piece_outside_where_the_chunks_lie_is_in_none() {
+    let buf = [0u8; 400];
+    let at = |i: usize| buf.as_ptr() as usize + i;
+    let few = [(buf[100 ..].as_ptr(), 50), (buf[250 ..].as_ptr(), 50)];
+    let many: Vec<(*const u8, usize)> = (10 .. 30)
+      .flat_map(|i| [(buf[i * 10 ..].as_ptr(), 10); 4])
+      .collect();
+    assert!(many.len() > SCANNED);
+    for chunks in [&few[..], &many[..]] {
+      let lent = Lent::new(ReadSource::Downstream, chunks);
+      assert_eq!(lent.span, (at(100), at(300)));
+      for (a, b) in [(0, 10), (90, 101), (299, 301), (300, 310), (390, 400)] {
+        assert_eq!(lent.find(at(a), at(b)), None, "{a}..{b}");
+      }
+      assert_eq!(lent.find(at(100), at(105)), Some(0));
+    }
+    let lent = Lent::new(ReadSource::Downstream, &few);
+    assert_eq!(lent.find(at(160), at(170)), None, "between the chunks");
+    assert_eq!(lent.find(at(299), at(300)), Some(1));
+    assert_eq!(
+      lent.find(at(300), at(300)),
+      Some(1),
+      "where the last chunk ends"
+    );
+    let empty = Lent::new(ReadSource::Downstream, &[(buf.as_ptr(), 0)]);
+    assert_eq!(empty.find(at(0), at(0)), None);
   }
 
   #[test]
