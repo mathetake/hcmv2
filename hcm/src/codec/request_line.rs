@@ -43,7 +43,7 @@ const METHODS: &[&[u8]] = &[
 pub fn method_is_valid(method: &[u8]) -> bool {
   METHODS.contains(&method)
     && (method != b"QUERY"
-      || crate::runtime::feature("envoy.reloadable_features.http1_allow_query_method"))
+      || crate::runtime_feature!("envoy.reloadable_features.http1_allow_query_method"))
 }
 
 /// `isUrlValid`, which matches http-parser's URL characters.

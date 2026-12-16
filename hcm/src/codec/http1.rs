@@ -18,7 +18,6 @@ use crate::router::matcher::StringMatcher;
 use crate::upgrade;
 use bytes::Bytes;
 use std::collections::VecDeque;
-use std::io::Write;
 
 pub const DEFAULT_MAX_HEADERS: usize = 100;
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 60 * 1024;
@@ -235,9 +234,10 @@ fn write_request_head(
   out: &mut Vec<u8>,
 ) {
   let method = headers.get(b":method").unwrap_or(b"GET");
-  out.extend_from_slice(method);
+  crate::append::append(out, method);
   out.push(b' ');
-  out.extend_from_slice(
+  crate::append::append(
+    out,
     if method == b"CONNECT" {
       headers.get(b":authority").unwrap_or_default()
     } else {
@@ -258,6 +258,16 @@ fn write_request_head(
   if let Some((k, v)) = framing_header {
     write_header(out, k, v);
   }
+  out.extend_from_slice(b"\r\n");
+}
+
+/// `HTTP/1.1 200 OK\r\n`, or with `HTTP/1.0`.
+fn write_status_line(http10: bool, status: u32, out: &mut Vec<u8>) {
+  out.extend_from_slice(if http10 { b"HTTP/1.0 " } else { b"HTTP/1.1 " });
+  let mut digits = [0u8; 20];
+  crate::append::append(out, crate::headers::digits(u64::from(status), &mut digits));
+  out.push(b' ');
+  crate::append::append(out, reason_phrase(status).as_bytes());
   out.extend_from_slice(b"\r\n");
 }
 
@@ -392,14 +402,7 @@ impl Http1Server {
 
   /// `encode1xxHeaders`: an informational response before the response of the active stream.
   pub fn encode_informational(&self, headers: &HeaderMap, out: &mut Vec<u8>) {
-    let status = status_of(headers);
-    let version = if self.http10() { "1.0" } else { "1.1" };
-    let _ = write!(
-      out,
-      "HTTP/{version} {} {}\r\n",
-      status,
-      reason_phrase(status)
-    );
+    write_status_line(self.http10(), status_of(headers), out);
     for (k, v) in headers.iter() {
       if !k.starts_with(b":") {
         body::write_header(out, k, v, self.settings.proper_case_header_keys);
@@ -941,7 +944,6 @@ impl ServerCodec for Http1Server {
       body::write_header(out, k, v, proper_case);
     };
     let status = status_of(headers);
-    let version = if http10 { "1.0" } else { "1.1" };
     if http10 && !headers.contains(b"content-length") {
       // `setShouldDrainConnectionUponCompletion`: without a length, an HTTP/1.0 response may end
       // with the connection.
@@ -949,12 +951,7 @@ impl ServerCodec for Http1Server {
         a.keep_alive = false;
       }
     }
-    let _ = write!(
-      out,
-      "HTTP/{version} {} {}\r\n",
-      status,
-      reason_phrase(status)
-    );
+    write_status_line(http10, status, out);
     for (k, v) in headers.iter() {
       if !k.starts_with(b":") {
         write_header(out, k, v);
@@ -1169,7 +1166,7 @@ impl Http1Client {
     let nonce = self.websocket_nonce.take();
     let websocket_key = (upgrade::is_websocket(headers)
       && !headers.contains(b"sec-websocket-key")
-      && crate::runtime::feature("envoy.reloadable_features.http1_synthesize_websocket_key"))
+      && crate::runtime_feature!("envoy.reloadable_features.http1_synthesize_websocket_key"))
     .then(|| upgrade::generate_key(nonce.unwrap_or_default()));
     let bodiless = matches!(method, b"GET" | b"HEAD" | b"DELETE" | b"TRACE" | b"CONNECT");
     let (framing, framing_header): (_, Option<(&'static [u8], &'static [u8])>) =
@@ -1547,6 +1544,21 @@ impl Http1Client {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn status_lines_name_the_version_code_and_reason() {
+    for (http10, status, line) in [
+      (false, 200, &b"HTTP/1.1 200 OK\r\n"[..]),
+      (true, 404, b"HTTP/1.0 404 Not Found\r\n"),
+      (false, 799, b"HTTP/1.1 799 Unknown\r\n"),
+      (false, 0, b"HTTP/1.1 0 Unknown\r\n"),
+      (false, 1_000_000, b"HTTP/1.1 1000000 Unknown\r\n"),
+    ] {
+      let mut out = b"x".to_vec();
+      write_status_line(http10, status, &mut out);
+      assert_eq!(out[1 ..], *line, "{status}");
+    }
+  }
 
   fn drain(s: &mut Http1Server) -> Vec<ServerEvent> {
     std::iter::from_fn(|| s.poll()).collect()

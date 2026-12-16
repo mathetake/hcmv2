@@ -3111,7 +3111,7 @@ impl Connection {
       return;
     }
     if let Some((selected, _)) = stream.forwarded.as_ref().filter(|_| {
-      crate::runtime::feature("envoy.reloadable_features.response_headers_to_remove_on_1xx")
+      crate::runtime_feature!("envoy.reloadable_features.response_headers_to_remove_on_1xx")
     }) {
       stream
         .routes
@@ -3387,7 +3387,7 @@ impl Connection {
             || upgrade::is_connect(h)
             || (!end_stream
               && upgrade::is_upgrade(h)
-              && crate::runtime::feature(
+              && crate::runtime_feature!(
                 "envoy.reloadable_features.http_pause_generic_upgrade_request_body",
               ))
           {
@@ -4166,7 +4166,7 @@ impl Connection {
     if !self.stream_begun {
       self.close_with(
         !self.idle_since_drain_start
-          || !crate::runtime::feature(
+          || !crate::runtime_feature!(
             "envoy.reloadable_features.http1_skip_delayed_close_on_idle_drain",
           ),
       );
@@ -4515,7 +4515,7 @@ impl Connection {
       .and_then(|s| s.chain.state().request_headers.as_ref())
       .is_some_and(router::is_grpc_request);
     let deadline_exceeded = grpc
-      && crate::runtime::feature(
+      && crate::runtime_feature!(
         "envoy.reloadable_features.grpc_timeout_returns_deadline_exceeded",
       );
     self.upstream_timeout_reply(
@@ -4604,7 +4604,7 @@ impl Connection {
     }
     if stream.websocket
       && status >= 400
-      && crate::runtime::feature(
+      && crate::runtime_feature!(
         "envoy.reloadable_features.strip_upgrade_header_on_failed_websocket_upgrades",
       )
     {
@@ -5685,7 +5685,7 @@ fn upstream_reset_reply(
     format!("|{transport_failure_reason}")
   };
   let show_transport_failure = !transport_failure_reason.is_empty()
-    && !crate::runtime::feature(
+    && !crate::runtime_feature!(
       "envoy.reloadable_features.hide_transport_failure_reason_in_response_body",
     );
   router_reply(

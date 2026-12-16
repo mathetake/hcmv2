@@ -343,7 +343,7 @@ fn verify_oct(key: &[u8], alg: &str, sig: &[u8], data: &[u8]) -> bool {
 pub fn verify(jwt: &Jwt, jwks: &Jwks) -> Status {
   let data = format!("{}.{}", jwt.header_base64url, jwt.payload_base64url);
   let data = data.as_bytes();
-  let by_x5t = crate::runtime::feature("envoy.reloadable_features.jwt_authn_select_key_by_x5t");
+  let by_x5t = crate::runtime_feature!("envoy.reloadable_features.jwt_authn_select_key_by_x5t");
   let mut matched = false;
   for k in &jwks.0 {
     if !jwt.kid.is_empty() && !k.kid.is_empty() && k.kid != jwt.kid {

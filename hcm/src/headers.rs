@@ -43,7 +43,7 @@ pub struct HeaderMap {
 }
 
 /// The decimal digits of `n`, written at the end of `buf`.
-fn digits(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+pub(crate) fn digits(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
   let mut at = buf.len();
   loop {
     at -= 1;
@@ -155,8 +155,9 @@ impl HeaderMap {
   /// Appends `key`, lower-cased, and `value` to the buffer.
   fn push_bytes(&mut self, key: &[u8], value: &[u8]) -> Entry {
     let start = self.data.len();
+    self.data.reserve(key.len() + value.len());
     self.data.extend(key.iter().map(u8::to_ascii_lowercase));
-    self.data.extend_from_slice(value);
+    crate::append::append(&mut self.data, value);
     Entry {
       key: start as u32,
       tag: tag_of(key),

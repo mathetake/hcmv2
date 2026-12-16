@@ -45,7 +45,7 @@ fn split_query(path: &[u8]) -> (&[u8], &[u8]) {
 }
 
 pub fn reject_fragments() -> bool {
-  crate::runtime::feature("envoy.reloadable_features.http_reject_path_with_fragment")
+  crate::runtime_feature!("envoy.reloadable_features.http_reject_path_with_fragment")
 }
 
 pub fn normalize_path(h: &mut HeaderMap, s: &PathSettings) -> PathAction {

@@ -402,7 +402,7 @@ fn or_default(key: &str, default: &str) -> String {
 
 /// The value of an action, a format with the runtime feature that makes it one.
 fn descriptor_value(value: &str) -> Result<Value, String> {
-  if crate::runtime::feature(
+  if crate::runtime_feature!(
     "envoy.reloadable_features.enable_formatter_for_ratelimit_action_descriptor_value",
   ) {
     Ok(Value::Format(Format::parse(value, true)?))

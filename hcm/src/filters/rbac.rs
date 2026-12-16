@@ -332,7 +332,7 @@ impl Request<'_> {
   fn path(&self) -> Option<String> {
     let path = String::from_utf8_lossy(self.headers.get(b":path")?);
     let path = &path[.. path.find(['?', '#']).unwrap_or(path.len())];
-    if !(self.ignore_path_parameters && crate::runtime::feature(RESPECT_IGNORE_PATH_PARAMETERS)) {
+    if !(self.ignore_path_parameters && crate::runtime_feature!(RESPECT_IGNORE_PATH_PARAMETERS)) {
       return Some(path.to_string());
     }
     Some(

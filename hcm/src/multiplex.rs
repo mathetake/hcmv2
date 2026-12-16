@@ -1472,7 +1472,7 @@ impl ConnectionManager {
     if overload.go_away.is_none() && overload.go_away_and_close.is_none() {
       return None;
     }
-    if crate::runtime::feature("envoy.reloadable_features.http2_fix_goaway_loadshed_point") {
+    if crate::runtime_feature!("envoy.reloadable_features.http2_fix_goaway_loadshed_point") {
       if sheds(&overload.go_away_and_close) {
         return Some(match &mut self.protocol {
           Protocol::Http1(c) => c.go_away_and_close(data),

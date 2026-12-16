@@ -2675,7 +2675,7 @@ pub(crate) fn port_start(host: &str) -> Option<usize> {
 /// `PathUtil::removePathParameters`: drops each segment's `;parameters`, or everything from the
 /// first `;` without `strip_path_parameters_per_segment`.
 fn remove_path_parameters(path: &str) -> String {
-  if !crate::runtime::feature("envoy.reloadable_features.strip_path_parameters_per_segment") {
+  if !crate::runtime_feature!("envoy.reloadable_features.strip_path_parameters_per_segment") {
     return path.split(';').next().unwrap_or("").to_string();
   }
   let mut out = String::with_capacity(path.len());

@@ -4,7 +4,7 @@
 //! created, read on the main thread, and read again there through the configuration's scheduler at
 //! most once a second while workers read them. Without Envoy, every key has its default.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The reloadable features HCM v2 reads, with their defaults.
@@ -110,11 +110,61 @@ pub const INTEGERS: &[&str] = &[
   crate::tracing::GLOBAL_ENABLED,
 ];
 
-/// `Runtime::runtimeFeatureEnabled` for one of `FEATURES`.
-pub fn feature(key: &str) -> bool {
-  let default = FEATURES.iter().find(|(k, _)| *k == key).map(|(_, d)| *d);
-  debug_assert!(default.is_some(), "{key} is not in FEATURES");
-  boolean(key, default.unwrap_or(false))
+/// `Runtime::runtimeFeatureEnabled` for one of `FEATURES`, which the call site finds once.
+#[macro_export]
+macro_rules! runtime_feature {
+  ($key:expr $(,)?) => {{
+    static SITE: $crate::runtime::Site = $crate::runtime::Site::new();
+    $crate::runtime::feature_at(&SITE, $key)
+  }};
+}
+
+/// What a call site of [`runtime_feature!`] found for its key: the key's default and the cell
+/// that keeps the key's value.
+pub struct Site {
+  cell: AtomicPtr<Cell>,
+  /// 0 until the default is found, then 1 for false and 2 for true.
+  default: AtomicU8,
+}
+
+impl Site {
+  #[allow(clippy::new_without_default)]
+  pub const fn new() -> Site {
+    Site {
+      cell: AtomicPtr::new(std::ptr::null_mut()),
+      default: AtomicU8::new(0),
+    }
+  }
+
+  fn default(&self, key: &str) -> bool {
+    match self.default.load(Ordering::Relaxed) {
+      0 => {
+        let default = FEATURES.iter().find(|(k, _)| *k == key).map(|(_, d)| *d);
+        debug_assert!(default.is_some(), "{key} is not in FEATURES");
+        let default = default.unwrap_or(false);
+        self.default.store(1 + u8::from(default), Ordering::Relaxed);
+        default
+      },
+      d => d == 2,
+    }
+  }
+
+  fn cell(&self) -> Option<&'static Cell> {
+    // SAFETY: a site keeps only cells of a snapshot that lives for the program, which never frees
+    // them.
+    unsafe { self.cell.load(Ordering::Acquire).as_ref() }
+  }
+
+  fn keep(&self, cell: &'static Cell) {
+    self
+      .cell
+      .store(cell as *const Cell as *mut Cell, Ordering::Release);
+  }
+}
+
+/// [`runtime_feature!`] at `site`.
+pub fn feature_at(site: &Site, key: &str) -> bool {
+  source::boolean_at(site, key, site.default(key))
 }
 
 /// Reads `key` as a boolean, on the main thread, for worker threads.
@@ -393,6 +443,29 @@ impl Snapshot {
     }
   }
 
+  /// [`Snapshot::boolean`], with the key's cell kept at `site` once it is declared.
+  fn boolean_at(
+    &'static self,
+    read: &Reader,
+    site: &Site,
+    key: &str,
+    default: bool,
+    now_ms: u64,
+  ) -> bool {
+    let cell = match site.cell() {
+      Some(cell) => cell,
+      None => match self.booleans.get(key) {
+        Some(cell) => {
+          site.keep(cell);
+          cell
+        },
+        None => return (read.0)(key, default),
+      },
+    };
+    self.wake_if_stale(now_ms);
+    cell.load().map_or(default, |v| v != 0)
+  }
+
   fn integer(&self, read: &Reader, key: &str, default: u64, now_ms: u64) -> u64 {
     match self.integers.get(key) {
       Some(cell) => {
@@ -470,6 +543,11 @@ mod source {
     SNAPSHOT.boolean(&ENVOY, key, default, now_ms())
   }
 
+  pub fn boolean_at(site: &super::Site, key: &str, default: bool) -> bool {
+    let snapshot: &'static Snapshot = &SNAPSHOT;
+    snapshot.boolean_at(&ENVOY, site, key, default, now_ms())
+  }
+
   pub fn integer(key: &str, default: u64) -> u64 {
     SNAPSHOT.integer(&ENVOY, key, default, now_ms())
   }
@@ -494,6 +572,10 @@ mod source {
 #[cfg(test)]
 mod source {
   pub use super::tests::{boolean, integer};
+
+  pub fn boolean_at(_: &super::Site, key: &str, default: bool) -> bool {
+    boolean(key, default)
+  }
 
   pub fn declare_boolean(_: &str) {}
   pub fn declare_integer(_: &str) {}
@@ -667,10 +749,12 @@ pub(crate) mod tests {
 
   #[test]
   fn features_have_their_listed_defaults() {
-    assert!(feature(
+    assert!(crate::runtime_feature!(
       "envoy.reloadable_features.http_reject_path_with_fragment"
     ));
-    assert!(!feature("envoy.reloadable_features.strict_chunk_parsing"));
+    assert!(!crate::runtime_feature!(
+      "envoy.reloadable_features.strict_chunk_parsing"
+    ));
     let mut keys: Vec<_> = FEATURES.iter().map(|(k, _)| *k).collect();
     keys.sort_unstable();
     keys.dedup();
@@ -680,7 +764,45 @@ pub(crate) mod tests {
   #[test]
   #[should_panic(expected = "is not in FEATURES")]
   fn unlisted_features_are_a_bug() {
-    feature("envoy.reloadable_features.unlisted");
+    crate::runtime_feature!("envoy.reloadable_features.unlisted");
+  }
+
+  #[test]
+  fn a_site_keeps_its_default_and_follows_runtime() {
+    let site = Site::new();
+    let key = "envoy.reloadable_features.strict_chunk_parsing";
+    for _ in 0 .. 2 {
+      assert!(!feature_at(&site, key));
+      with_values(&[(key, Value::Bool(true))], || {
+        assert!(feature_at(&site, key))
+      });
+    }
+    assert_eq!(site.default.load(Ordering::Relaxed), 1);
+  }
+
+  #[test]
+  fn a_site_keeps_the_cell_of_a_declared_key() {
+    let snapshot: &'static Snapshot = Box::leak(Box::default());
+    let site = Site::new();
+    with_values(&[("b", Value::Bool(false))], || {
+      assert!(
+        !snapshot.boolean_at(&TEST_READER, &site, "b", true, 0),
+        "an undeclared key is read as it is asked for"
+      );
+    });
+    assert!(site.cell().is_none());
+    assert!(snapshot.boolean_at(&TEST_READER, &site, "b", true, 0));
+    with_values(&[("b", Value::Bool(false))], || {
+      snapshot.declare_boolean(&TEST_READER, "b", 0);
+    });
+    assert!(!snapshot.boolean_at(&TEST_READER, &site, "b", true, 1));
+    assert!(site.cell().is_some_and(|c| &*c.key == "b"));
+    snapshot.refresh(&TEST_READER, 2);
+    assert!(
+      snapshot.boolean_at(&TEST_READER, &site, "b", true, 3),
+      "the kept cell has what a refresh read"
+    );
+    assert!(!snapshot.boolean_at(&TEST_READER, &site, "b", false, 3));
   }
 
   #[test]

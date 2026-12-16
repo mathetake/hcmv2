@@ -515,7 +515,7 @@ impl Format {
     let mut out = Vec::with_capacity(self.length.0.load(Relaxed).min(8192));
     for p in &self.pieces {
       if let Piece::Literal(s) = p {
-        out.extend_from_slice(s);
+        crate::append::append(&mut out, s);
       } else if put(p, ctx, &mut out).is_none() && !self.omit_empty_values {
         out.push(b'-');
       }
@@ -1026,7 +1026,7 @@ fn coalesce(config: &str, max_length: Option<usize>) -> Result<Piece, String> {
   Ok(Piece::Coalesce {
     pieces,
     max_length,
-    accept_empty: crate::runtime::feature(
+    accept_empty: crate::runtime_feature!(
       "envoy.reloadable_features.coalesce_formatter_accept_empty_values",
     ),
   })
@@ -1407,7 +1407,7 @@ trait Sink<'a> {
 /// A line, which takes each value as it is put rather than as a [`Val`] of its own.
 impl<'a> Sink<'a> for Vec<u8> {
   fn bytes(&mut self, b: Cow<'a, [u8]>) -> Option<()> {
-    self.extend_from_slice(&b);
+    crate::append::append(self, &b);
     Some(())
   }
 
@@ -1461,7 +1461,7 @@ fn push_number(out: &mut Vec<u8>, mut n: u64) {
       break;
     }
   }
-  out.extend_from_slice(&digits[at ..]);
+  crate::append::append(out, &digits[at ..]);
 }
 
 fn push_ipv4(out: &mut Vec<u8>, ip: &std::net::Ipv4Addr) {

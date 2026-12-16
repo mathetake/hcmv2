@@ -95,7 +95,7 @@ impl TokenBucket {
   /// `RateLimitTokenBucket::consume` without sharing. A cost of 0 only checks that a token is
   /// there. With `overdraft`, the bucket lends up to its size.
   fn consume(&self, now: f64, cost: u64, overdraft: bool) -> bool {
-    let check_only = cost == 0 && crate::runtime::feature(ZERO_COST_PROBE);
+    let check_only = cost == 0 && crate::runtime_feature!(ZERO_COST_PROBE);
     if check_only {
       return overdraft || self.remaining(now) >= 1.0;
     }
@@ -263,7 +263,7 @@ struct Limiter {
 /// The cost of a request to a descriptor's bucket: a formatted cost of 0 costs a token.
 fn request_cost(d: &Descriptor) -> u64 {
   match d.hits_addend.unwrap_or(1) {
-    0 if d.hits_addend_formatted && crate::runtime::feature(ZERO_COST_PROBE) => 1,
+    0 if d.hits_addend_formatted && crate::runtime_feature!(ZERO_COST_PROBE) => 1,
     cost => cost,
   }
 }
@@ -377,7 +377,7 @@ impl Limiter {
       .filter_map(|d| Some((self.bucket(d)?, d)))
       .collect();
     matched.sort_by(|a, b| a.0.fill_rate.total_cmp(&b.0.fill_rate));
-    let no_short_circuit = crate::runtime::feature(
+    let no_short_circuit = crate::runtime_feature!(
       "envoy.reloadable_features.local_ratelimit_shadow_mode_no_short_circuit",
     );
     let mut failed_shadow = None;

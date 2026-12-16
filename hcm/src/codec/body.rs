@@ -80,7 +80,7 @@ impl BodyDecoder {
       state,
       keep_trailers,
       strict_chunks: framing == Framing::Chunked
-        && crate::runtime::feature("envoy.reloadable_features.strict_chunk_parsing"),
+        && crate::runtime_feature!("envoy.reloadable_features.strict_chunk_parsing"),
       error: None,
       dispatch_on_close: false,
       end_with_data: false,
@@ -489,10 +489,10 @@ pub fn write_header(out: &mut Vec<u8>, key: &[u8], value: &[u8], proper_case: bo
       capitalize = !c.is_ascii_alphanumeric();
     }
   } else {
-    out.extend_from_slice(key);
+    crate::append::append(out, key);
   }
   out.extend_from_slice(b": ");
-  out.extend_from_slice(value);
+  crate::append::append(out, value);
   out.extend_from_slice(b"\r\n");
 }
 

@@ -551,7 +551,7 @@ impl HttpFilter for Filter {
       return HeadersStatus::Continue;
     };
     if let Some(s) = &c.sanitizer {
-      if crate::runtime::feature(
+      if crate::runtime_feature!(
         "envoy.reloadable_features.jwt_authn_sanitize_payload_headers_filter_wide",
       ) {
         s.sanitize(h);

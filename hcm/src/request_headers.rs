@@ -696,7 +696,7 @@ pub(crate) fn url_encode(s: impl AsRef<[u8]>) -> String {
 /// Whether a `keep-alive` response header set after the router stays, as the router removes the
 /// upstream's instead of the connection manager removing every one.
 pub fn preserve_downstream_keep_alive() -> bool {
-  crate::runtime::feature("envoy.reloadable_features.preserve_downstream_keepalive")
+  crate::runtime_feature!("envoy.reloadable_features.preserve_downstream_keepalive")
 }
 
 /// `ConnectionManagerUtility::mutateResponseHeaders` for an HTTP/1 response.
@@ -773,7 +773,7 @@ fn clean_internal_headers(h: &mut HeaderMap, edge: bool, internal_only: &[Vec<u8
     b"x-envoy-hedge-on-per-try-timeout",
   ];
   let duration =
-    crate::runtime::feature("envoy.reloadable_features.sanitize_upstream_stream_duration_header");
+    crate::runtime_feature!("envoy.reloadable_features.sanitize_upstream_stream_duration_header");
   let is = |k: &[u8], names: &[&[u8]]| names.iter().any(|n| k.eq_ignore_ascii_case(n));
   // One pass: the names above all begin `x-envoy-`, which few headers do.
   h.remove_if(|k| {
