@@ -387,6 +387,17 @@ impl HeaderMap {
       .collect()
   }
 
+  /// [`HeaderMap::get_all`], without allocating for the first two.
+  pub fn get_all_inline(&self, key: &[u8]) -> SmallVec<[&[u8]; 2]> {
+    let tag = tag_of(key);
+    self
+      .entries
+      .iter()
+      .filter(|e| self.matches(e, tag, key))
+      .map(|e| self.value_of(e))
+      .collect()
+  }
+
   pub fn count(&self, key: &[u8]) -> usize {
     let tag = tag_of(key);
     self
@@ -718,6 +729,11 @@ mod tests {
     assert_eq!(h.nth_and_count(b"x-foo", 1), (Some(&b"2"[..]), 2));
     assert_eq!(h.nth_and_count(b"x-foo", 2), (None, 2));
     assert_eq!(h.nth_and_count(b"x-missing", 0), (None, 0));
+    h.add(b"x-foo", b"3");
+    for key in [&b"x-foo"[..], b"X-Bar", b"x-missing"] {
+      assert_eq!(h.get_all_inline(key).as_slice(), h.get_all(key).as_slice());
+    }
+    assert!(h.get_all_inline(b"x-foo").spilled(), "a third value spills");
   }
 
   #[test]

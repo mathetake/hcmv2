@@ -37,7 +37,7 @@ pub(super) struct Shadow {
 struct ShadowLog {
   headers: HeaderMap,
   record: TryLog,
-  host: Option<UpstreamHost>,
+  host: Option<std::sync::Arc<UpstreamHost>>,
   local: Option<SocketAddr>,
   ready: bool,
   timing: Timing,
@@ -88,7 +88,7 @@ impl Connection {
       let id = self.next_upstream_id;
       self.actions.push(Action::UpstreamConnect {
         id,
-        cluster: cluster.clone(),
+        cluster: cluster.as_str().into(),
         options: Box::default(),
       });
       let grpc = crate::router::is_grpc_request(&headers);
@@ -232,7 +232,11 @@ impl Connection {
   }
 
   /// The load balancer picked `host` for the shadow's connection, if `id` is a shadow's.
-  pub(super) fn on_shadow_host(&mut self, id: UpstreamId, host: &UpstreamHost) -> bool {
+  pub(super) fn on_shadow_host(
+    &mut self,
+    id: UpstreamId,
+    host: &std::sync::Arc<UpstreamHost>,
+  ) -> bool {
     let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) else {
       return false;
     };
@@ -381,7 +385,7 @@ impl Connection {
       now_ns,
       upstream_transport_failure_reason: l.transport_failure_reason.as_deref(),
       log_type,
-      upstream_host: l.host.as_ref(),
+      upstream_host: l.host.as_deref(),
       upstream_ready: l.ready,
       upstream_local: l.local,
       upstream_info: true,

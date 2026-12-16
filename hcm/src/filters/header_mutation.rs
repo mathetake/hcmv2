@@ -109,12 +109,12 @@ impl Mutations {
       return;
     };
     let mut params = QueryParams::parse_and_decode(&path);
+    let current: &HeaderMap = headers;
     for q in &self.query {
       match q {
         QueryMutation::Append { key, value, action } => {
-          let current = headers.clone();
           let ctx = Context {
-            request_headers: Some(&current),
+            request_headers: Some(current),
             ..*base
           };
           let present = params.0.contains_key(key);

@@ -8,6 +8,7 @@ mod ignored;
 pub mod internal_redirect;
 pub(crate) mod match_tree;
 use match_tree::Data;
+use std::borrow::Cow;
 pub mod matcher;
 pub mod mirror;
 pub mod mutation;
@@ -698,6 +699,20 @@ pub struct StatNames {
   pub exclude_code_stats: bool,
 }
 
+impl StatNames {
+  /// The names in an `Arc`, which for the names of a request with none is the worker's one.
+  pub fn shared(self) -> Arc<StatNames> {
+    thread_local! {
+      static NONE: Arc<StatNames> = Arc::default();
+    }
+    if self == StatNames::default() {
+      NONE.with(Arc::clone)
+    } else {
+      Arc::new(self)
+    }
+  }
+}
+
 impl RouteTable {
   /// A table whose `typed_per_filter_config` values are created by the filters HCM v2 runs.
   pub fn new(rc: &RouteConfiguration) -> Result<Self, String> {
@@ -809,13 +824,21 @@ impl RouteTable {
     if self.exact.is_empty() && self.suffixes.is_empty() && self.prefixes.is_empty() {
       return self.default;
     }
-    let mut host = String::from_utf8_lossy(headers.get(&self.host_header)?).to_ascii_lowercase();
+    let raw = headers.get(&self.host_header)?;
+    let lowered;
+    let mut host = match std::str::from_utf8(raw) {
+      Ok(host) if !host.bytes().any(|b| b.is_ascii_uppercase()) => host,
+      _ => {
+        lowered = String::from_utf8_lossy(raw).to_ascii_lowercase();
+        lowered.as_str()
+      },
+    };
     if self.ignore_port {
-      if let Some(i) = port_start(&host) {
-        host.truncate(i);
+      if let Some(i) = port_start(host) {
+        host = &host[.. i];
       }
     }
-    if let Some(&i) = self.exact.get(&host) {
+    if let Some(&i) = self.exact.get(host) {
       return Some(i);
     }
     for (suffix, i) in &self.suffixes {
@@ -1337,7 +1360,6 @@ impl RouteTable {
         }
         *virtual_cluster = vh.virtual_cluster(headers).map(str::to_string);
         let mut stat_names = StatNames {
-          virtual_host: vh.name.clone(),
           virtual_cluster: match virtual_cluster {
             Some(name) => name.clone(),
             None if !vh.virtual_clusters.is_empty() => "other".to_string(),
@@ -1346,6 +1368,10 @@ impl RouteTable {
           route: route.stat_prefix.clone(),
           ..StatNames::default()
         };
+        // Only the virtual cluster's and the route's stats go under the virtual host's name.
+        if !stat_names.virtual_cluster.is_empty() || !stat_names.route.is_empty() {
+          stat_names.virtual_host = vh.name.clone();
+        }
         if let Some(reply) = check_strict_headers(headers, settings) {
           return reply;
         }
@@ -1372,7 +1398,7 @@ impl RouteTable {
           timeouts,
           retry,
           buffer_limit,
-          stat_names: Arc::new(stat_names),
+          stat_names: stat_names.shared(),
         };
       },
       RouteActionKind::DirectResponse(d) => {
@@ -1521,8 +1547,16 @@ impl RouteTable {
       );
     }
 
-    let path = String::from_utf8_lossy(h.get(b":path").unwrap_or_default()).into_owned();
+    let rewrites = f.path_format.is_some()
+      || f.path_rewrite.is_some()
+      || f.prefix_rewrite.is_some()
+      || f.regex_rewrite.is_some();
+    let path = match rewrites {
+      true => String::from_utf8_lossy(h.get(b":path").unwrap_or_default()).into_owned(),
+      false => String::new(),
+    };
     let new_path = match &f.path_format {
+      _ if !rewrites => None,
       Some(format) => {
         let new = format.format(&Context {
           request_headers: Some(h),
@@ -2264,7 +2298,10 @@ impl Route {
     } else {
       request_path
         .folded
-        .get_or_init(|| path.to_ascii_lowercase())
+        .get_or_init(|| match path.bytes().any(|b| b.is_ascii_uppercase()) {
+          true => Cow::Owned(path.to_ascii_lowercase()),
+          false => Cow::Borrowed(path),
+        })
     };
     let path_matches = match &self.path {
       PathMatcher::Prefix(p) => folded.starts_with(p.as_str()),
@@ -2674,9 +2711,12 @@ pub(crate) fn port_start(host: &str) -> Option<usize> {
 
 /// `PathUtil::removePathParameters`: drops each segment's `;parameters`, or everything from the
 /// first `;` without `strip_path_parameters_per_segment`.
-fn remove_path_parameters(path: &str) -> String {
+fn remove_path_parameters(path: &str) -> Cow<'_, str> {
+  let Some(first) = path.find(';') else {
+    return Cow::Borrowed(path);
+  };
   if !crate::runtime_feature!("envoy.reloadable_features.strip_path_parameters_per_segment") {
-    return path.split(';').next().unwrap_or("").to_string();
+    return Cow::Borrowed(&path[.. first]);
   }
   let mut out = String::with_capacity(path.len());
   for (i, segment) in path.split('/').enumerate() {
@@ -2685,7 +2725,7 @@ fn remove_path_parameters(path: &str) -> String {
     }
     out.push_str(segment.split(';').next().unwrap_or(""));
   }
-  out
+  Cow::Owned(out)
 }
 
 fn strip_query(path: &str) -> &str {
@@ -2702,7 +2742,7 @@ struct RequestPath<'a> {
   /// ignored.
   path: Option<&'a str>,
   /// `path` in lower case, once a route needs it.
-  folded: &'a std::cell::OnceCell<String>,
+  folded: &'a std::cell::OnceCell<Cow<'a, str>>,
 }
 
 #[cfg(test)]

@@ -213,7 +213,7 @@ impl Connection {
     if self.flows.is_empty() {
       return;
     }
-    let ended: Vec<UpstreamId> = self
+    let ended: smallvec::SmallVec<[UpstreamId; 2]> = self
       .actions
       .iter()
       .filter_map(|a| match a {

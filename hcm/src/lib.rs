@@ -381,6 +381,7 @@ impl HcmConfig {
   fn filter(&self) -> HcmFilter {
     HcmFilter {
       connection: multiplex::ConnectionManager::new(self.shared.clone()),
+      spare_actions: Vec::new(),
       delayed_close_timeout: self.delayed_close_timeout,
       add_proxy_protocol_connection_state: self.add_proxy_protocol_connection_state,
       upstreams: id_map::IdMap::default(),
@@ -419,12 +420,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
   }
 }
 
-/// What an upstream connection keeps in the TCP connection pool for its next owner.
-enum UpstreamSession {
-  /// The connection carried HTTP/1 requests.
-  Http1,
-  Http2(Box<codec::http2::Http2Session>),
-}
+/// What an upstream connection that carried HTTP/1 requests keeps in the TCP connection pool for
+/// its next owner, as an HTTP/2 one keeps its `Http2Session`. It takes no allocation to box.
+struct Http1Session;
 
 /// What a pooled connection kept for the try that gets it.
 enum Pooled {
@@ -438,14 +436,19 @@ enum Pooled {
 
 impl Pooled {
   fn of(state: Option<Box<dyn std::any::Any>>, http2: bool) -> Pooled {
-    match state.map(|s| s.downcast::<UpstreamSession>()) {
-      None => Pooled::Fresh,
-      Some(Ok(s)) => match (*s, http2) {
-        (UpstreamSession::Http2(s), true) => Pooled::Resumed(s),
-        (UpstreamSession::Http1, false) => Pooled::Fresh,
-        _ => Pooled::Mismatched,
-      },
-      Some(Err(_)) => Pooled::Mismatched,
+    let Some(state) = state else {
+      return Pooled::Fresh;
+    };
+    if state.is::<Http1Session>() {
+      return if http2 {
+        Pooled::Mismatched
+      } else {
+        Pooled::Fresh
+      };
+    }
+    match state.downcast::<codec::http2::Http2Session>() {
+      Ok(s) if http2 => Pooled::Resumed(s),
+      _ => Pooled::Mismatched,
     }
   }
 
@@ -459,6 +462,8 @@ impl Pooled {
 
 struct HcmFilter {
   connection: multiplex::ConnectionManager,
+  /// A buffer of actions that were carried out, for the connection's next ones.
+  spare_actions: Vec<Action>,
   delayed_close_timeout: Duration,
   add_proxy_protocol_connection_state: bool,
   /// The connection's upstream IDs and the Envoy IDs of their connections.
@@ -467,7 +472,7 @@ struct HcmFilter {
   by_envoy: id_map::IdMap<u64, UpstreamId>,
   /// The pending connects, which connect again if the pool gives a connection of the other HTTP
   /// version.
-  pending_connects: Vec<(UpstreamId, String, ConnectOptions)>,
+  pending_connects: Vec<(UpstreamId, Arc<str>, ConnectOptions)>,
   /// The upstream connection whose failure or close hook runs, which outlier results can still go
   /// to.
   ended: Option<(UpstreamId, u64)>,
@@ -673,11 +678,7 @@ impl HcmFilter {
     connection_id: u64,
   ) {
     if let Some(host) = envoy.upstream_host(connection_id) {
-      let host = UpstreamHost {
-        address: String::from_utf8_lossy(host.address.as_slice()).into_owned(),
-        hostname: String::from_utf8_lossy(host.hostname.as_slice()).into_owned(),
-        id: host.id,
-      };
+      let host = shared_host(host.id, host.address.as_slice(), host.hostname.as_slice());
       self.connection.on_upstream_host(id, host);
     }
   }
@@ -705,6 +706,11 @@ impl HcmFilter {
   /// Carries out the actions, and the actions that carrying them out leads to, in order.
   fn run<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, actions: Vec<Action>) {
     let _clock = clock::Event::hold();
+    // The buffers of actions go around: the connection takes the spare for what carrying these
+    // out leads to, and their buffer is the next spare.
+    self
+      .connection
+      .recycle_actions(std::mem::take(&mut self.spare_actions));
     let mut queue = VecDeque::from(actions);
     while let Some(action) = queue.pop_front() {
       let follow_up = match action {
@@ -789,7 +795,7 @@ impl HcmFilter {
         Action::UpstreamRelease(id) => {
           if let Some(e) = self.forget(id) {
             // The mark keeps an HTTP/2 try from taking the connection for a fresh one.
-            envoy.upstream_set_state(e, Box::new(UpstreamSession::Http1));
+            envoy.upstream_set_state(e, Box::new(Http1Session));
             envoy.upstream_release(e);
           }
           vec![]
@@ -797,9 +803,7 @@ impl HcmFilter {
         Action::UpstreamPark(id) => {
           let session = self.connection.take_parked(id);
           if let Some(e) = self.forget(id) {
-            let parked = session.is_some_and(|s| {
-              envoy.upstream_set_state(e, Box::new(UpstreamSession::Http2(Box::new(s))))
-            });
+            let parked = session.is_some_and(|s| envoy.upstream_set_state(e, Box::new(s)));
             if parked {
               envoy.upstream_release(e);
             } else {
@@ -891,16 +895,51 @@ impl HcmFilter {
           vec![]
         },
       };
-      crate::follow_up(&mut queue, follow_up);
+      let spent = crate::follow_up(&mut queue, follow_up);
+      self.connection.recycle_actions(spent);
     }
+    self.spare_actions = Vec::from(queue);
   }
 }
 
 /// Queues what carrying out an action led to after the actions queued before it, which the module
 /// asked for first: a connection Envoy's pool gives at once can resume streams, whose writes then
 /// go after the writes they had asked for.
-pub(crate) fn follow_up(queue: &mut VecDeque<Action>, actions: Vec<Action>) {
-  queue.extend(actions);
+pub(crate) fn follow_up(queue: &mut VecDeque<Action>, mut actions: Vec<Action>) -> Vec<Action> {
+  queue.extend(actions.drain(..));
+  actions
+}
+
+/// The hosts this worker reported last, which the requests of a pooled connection share.
+const SHARED_HOSTS: usize = 4;
+
+/// The host `id` with `address` and `hostname`, shared with the last report of the same host on
+/// this worker.
+fn shared_host(id: u64, address: &[u8], hostname: &[u8]) -> Arc<UpstreamHost> {
+  type Recent = std::cell::RefCell<(SmallVec<[Arc<UpstreamHost>; SHARED_HOSTS]>, usize)>;
+  thread_local! {
+    static RECENT: Recent = const { std::cell::RefCell::new((SmallVec::new_const(), 0)) };
+  }
+  RECENT.with_borrow_mut(|(hosts, next)| {
+    let same = |h: &&Arc<UpstreamHost>| {
+      h.id == id && h.address.as_bytes() == address && h.hostname.as_bytes() == hostname
+    };
+    if let Some(h) = hosts.iter().find(same) {
+      return h.clone();
+    }
+    let host = Arc::new(UpstreamHost {
+      address: String::from_utf8_lossy(address).into_owned(),
+      hostname: String::from_utf8_lossy(hostname).into_owned(),
+      id,
+    });
+    if hosts.len() < SHARED_HOSTS {
+      hosts.push(host.clone());
+    } else {
+      hosts[*next] = host.clone();
+      *next = (*next + 1) % SHARED_HOSTS;
+    }
+    host
+  })
 }
 
 fn cluster_stat(stat: ClusterStat) -> abi::envoy_dynamic_module_type_network_filter_cluster_stat {
@@ -1300,7 +1339,7 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     high_priority: bool,
   ) -> Option<downstream::RetryLease> {
     let retry = self.0.cluster_retry_acquire(name, high_priority)?;
-    Some(Box::new(retry))
+    Some(downstream::RetryLease::Envoy(retry))
   }
 
   fn cluster_choose_host(
@@ -1333,7 +1372,7 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     high_priority: bool,
   ) -> Option<downstream::RetryLease> {
     let request = self.0.cluster_request_acquire(name, high_priority)?;
-    Some(Box::new(request))
+    Some(downstream::RetryLease::Envoy(request))
   }
 
   fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)> {
@@ -1571,12 +1610,8 @@ mod tests {
   #[test]
   fn pooled_connections() {
     use std::any::Any;
-    let http1 = || Some(Box::new(UpstreamSession::Http1) as Box<dyn Any>);
-    let http2 = || {
-      Some(Box::new(UpstreamSession::Http2(Box::new(
-        codec::http2::Http2Session::idle(),
-      ))) as Box<dyn Any>)
-    };
+    let http1 = || Some(Box::new(Http1Session) as Box<dyn Any>);
+    let http2 = || Some(Box::new(codec::http2::Http2Session::idle()) as Box<dyn Any>);
     assert!(Pooled::of(http2(), true).session().is_some());
     assert!(matches!(Pooled::of(http2(), false), Pooled::Mismatched));
     assert!(matches!(Pooled::of(None, false), Pooled::Fresh));
@@ -1670,6 +1705,29 @@ mod tests {
     .err()
     .unwrap();
     assert!(e.contains("no implementation for type URL"), "{e}");
+  }
+
+  #[test]
+  fn a_host_reported_again_is_shared_until_others_push_it_out() {
+    let a = shared_host(1, b"10.0.0.1:80", b"");
+    assert!(Arc::ptr_eq(&a, &shared_host(1, b"10.0.0.1:80", b"")));
+    // Another address, hostname or id is another host.
+    let b = shared_host(1, b"10.0.0.2:80", b"");
+    assert!(!Arc::ptr_eq(&a, &b));
+    assert_eq!((b.id, b.address.as_str()), (1, "10.0.0.2:80"));
+    let c = shared_host(1, b"10.0.0.1:80", b"h");
+    assert_eq!(c.hostname, "h");
+    assert!(!Arc::ptr_eq(&a, &c));
+    assert!(!Arc::ptr_eq(&a, &shared_host(2, b"10.0.0.1:80", b"")));
+    assert!(Arc::ptr_eq(&a, &shared_host(1, b"10.0.0.1:80", b"")));
+    // Bytes that are not UTF-8 never match the host made of them.
+    let d = shared_host(3, b"\xff", b"");
+    assert_eq!(d.address, "\u{fffd}");
+    assert!(!Arc::ptr_eq(&d, &shared_host(3, b"\xff", b"")));
+    for i in 0 .. SHARED_HOSTS {
+      shared_host(100 + i as u64, b"x", b"");
+    }
+    assert!(!Arc::ptr_eq(&a, &shared_host(1, b"10.0.0.1:80", b"")));
   }
 }
 

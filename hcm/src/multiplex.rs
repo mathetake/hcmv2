@@ -55,9 +55,9 @@ struct Stream {
 /// streams share one. It carries the id of the stream that got it from the pool, and each stream
 /// on it goes by an id of its own.
 struct Hub {
-  cluster: String,
+  cluster: Arc<str>,
   options: ConnectOptions,
-  host: Option<UpstreamHost>,
+  host: Option<Arc<UpstreamHost>>,
   local: Option<std::net::SocketAddr>,
   session: Http2Session,
   users: Vec<UpstreamId>,
@@ -85,16 +85,19 @@ pub struct Http2Connection {
   hubs: IdMap<UpstreamId, Hub>,
   user_hub: IdMap<UpstreamId, UpstreamId>,
   /// What the HTTP/2 tries that await a connection asked for, and its host once it is known.
-  asked: IdMap<UpstreamId, (String, ConnectOptions)>,
-  hosts: IdMap<UpstreamId, UpstreamHost>,
+  asked: IdMap<UpstreamId, (Arc<str>, ConnectOptions)>,
+  hosts: IdMap<UpstreamId, Arc<UpstreamHost>>,
   locals: IdMap<UpstreamId, std::net::SocketAddr>,
   /// Hubs whose connection has bytes to write after a stream left it.
   dirty: Vec<UpstreamId>,
   next_index: u64,
   actions: Vec<Action>,
+  /// A buffer of a stream's actions that were kept, for the next stream's actions.
+  spare: Vec<Action>,
   downstream: DownstreamConnection,
   buffer_limit: u32,
-  waker: Option<Arc<dyn Wake>>,
+  /// The filter events of every stream, which wake the worker as the connection handed over set.
+  events: Arc<crate::scheduler::FilterEvents>,
   began: Option<u64>,
   timers: Vec<(Timer, u64)>,
   next_token: u64,
@@ -117,7 +120,7 @@ pub struct Http2Connection {
 
 impl Http2Connection {
   /// The connection `handed_over` turns into, which the stats already count.
-  pub fn new(shared: Arc<Shared>, handed_over: HandOver, waker: Option<Arc<dyn Wake>>) -> Self {
+  pub fn new(shared: Arc<Shared>, handed_over: HandOver) -> Self {
     let stats = &shared.settings.stats;
     stats.inc(Stat::DownstreamCxHttp2Total);
     stats.inc(Stat::DownstreamCxHttp2Active);
@@ -140,9 +143,10 @@ impl Http2Connection {
       dirty: Vec::new(),
       next_index: 1,
       actions: handed_over.actions,
+      spare: Vec::new(),
       downstream: handed_over.downstream,
       buffer_limit: handed_over.buffer_limit,
-      waker,
+      events: handed_over.events,
       began: handed_over.began,
       timers: Vec::new(),
       next_token: handed_over.next_token,
@@ -171,10 +175,7 @@ impl Http2Connection {
   }
 
   pub fn set_waker(&mut self, waker: Arc<dyn Wake>) {
-    for s in self.streams.values_mut() {
-      s.connection.set_waker(waker.clone());
-    }
-    self.waker = Some(waker);
+    self.events.set_waker(waker);
   }
 
   pub fn set_buffer_limit(&mut self, limit: u32) {
@@ -222,7 +223,8 @@ impl Http2Connection {
     self.take_actions()
   }
 
-  pub fn on_upstream_host(&mut self, id: UpstreamId, host: UpstreamHost) {
+  pub fn on_upstream_host(&mut self, id: UpstreamId, host: impl Into<Arc<UpstreamHost>>) {
+    let host = host.into();
     if self.asked.contains_key(&id) {
       self.hosts.insert(id, host.clone());
     }
@@ -396,11 +398,13 @@ impl Http2Connection {
   }
 
   pub fn on_filter_events(&mut self) -> Vec<Action> {
-    let indexes: Vec<u64> = self.streams.keys().copied().collect();
-    for i in indexes {
-      if let Some(s) = self.streams.get_mut(&i) {
-        let actions = s.connection.on_filter_events();
-        self.settle(i, actions);
+    for event in self.events.take() {
+      let Some(index) = self.index_of_stream(event.0) else {
+        continue;
+      };
+      if let Some(s) = self.streams.get_mut(&index) {
+        let actions = s.connection.on_filter_event(event);
+        self.settle(index, actions);
       }
     }
     self.pump();
@@ -625,16 +629,15 @@ impl Http2Connection {
       self.numbers.clone(),
       index << INDEX_SHIFT,
       self.began,
+      self.events.clone(),
     );
     connection.set_downstream(self.downstream.clone());
     connection.set_buffer_limit(self.buffer_limit);
     connection.set_downstream_above(self.downstream_above);
-    if let Some(w) = &self.waker {
-      connection.set_waker(w.clone());
-    }
     if self.draining {
       connection.set_connection_draining();
     }
+    connection.recycle_actions(std::mem::take(&mut self.spare));
     self.by_id.insert(id, index);
     self.streams.insert(
       index,
@@ -755,9 +758,13 @@ impl Http2Connection {
     actions: Vec<Action>,
     claimed: &mut Vec<(UpstreamId, UpstreamId)>,
   ) -> Vec<Action> {
+    let stream = self.streams.get(&index);
+    let shares = |id: &UpstreamId, options: &ConnectOptions| {
+      options.shareable() && stream.is_some_and(|s| s.connection.try_http2(*id))
+    };
     if !actions
       .iter()
-      .any(|a| matches!(a, Action::UpstreamConnect { .. }))
+      .any(|a| matches!(a, Action::UpstreamConnect { id, options, .. } if shares(id, options)))
     {
       return actions;
     }
@@ -963,6 +970,8 @@ impl Http2Connection {
     let Some(s) = self.streams.get_mut(&index) else {
       return;
     };
+    s.connection
+      .recycle_actions(std::mem::take(&mut self.spare));
     self
       .codec
       .set_flush_timeout(id, s.connection.flush_timeout_ms());
@@ -1018,9 +1027,9 @@ impl Http2Connection {
 
   /// Keeps what a stream's connection did, except what is the codec's to do, which a read disable
   /// of the codec's `stream` is. Returns whether the stream's connection closed.
-  fn keep(&mut self, stream: Option<StreamId>, actions: Vec<Action>) -> bool {
+  fn keep(&mut self, stream: Option<StreamId>, mut actions: Vec<Action>) -> bool {
     let mut closed = false;
-    for a in actions {
+    for a in actions.drain(..) {
       match a {
         Action::Downstream(_) => {},
         Action::Close { .. } => closed = true,
@@ -1031,6 +1040,9 @@ impl Http2Connection {
         },
         a => self.push_action(a),
       }
+    }
+    if actions.capacity() > self.spare.capacity() {
+      self.spare = actions;
     }
     closed
   }
@@ -1301,6 +1313,14 @@ impl Http2Connection {
   fn take_actions(&mut self) -> Vec<Action> {
     std::mem::take(&mut self.actions)
   }
+
+  /// [`Connection::recycle_actions`].
+  pub fn recycle_actions(&mut self, mut actions: Vec<Action>) {
+    if self.actions.capacity() == 0 {
+      actions.clear();
+      self.actions = actions;
+    }
+  }
 }
 
 fn index_of(id: u64) -> u64 {
@@ -1326,7 +1346,6 @@ enum Protocol {
 pub struct ConnectionManager {
   protocol: Protocol,
   shared: Arc<Shared>,
-  waker: Option<Arc<dyn Wake>>,
   picked: bool,
 }
 
@@ -1344,7 +1363,6 @@ impl ConnectionManager {
     Self {
       protocol: Protocol::Http1(Box::new(Connection::new(shared.clone()))),
       shared,
-      waker: None,
       picked: false,
     }
   }
@@ -1356,8 +1374,12 @@ impl ConnectionManager {
     }
   }
 
+  /// [`Connection::recycle_actions`].
+  pub fn recycle_actions(&mut self, actions: Vec<Action>) {
+    each!(self, c => c.recycle_actions(actions))
+  }
+
   pub fn set_waker(&mut self, waker: Arc<dyn Wake>) {
-    self.waker = Some(waker.clone());
     each!(self, c => c.set_waker(waker))
   }
 
@@ -1392,9 +1414,9 @@ impl ConnectionManager {
       || overload.codec_creation.is_some();
     if reads.len() <= 1 || checked {
       let last = reads.len().saturating_sub(1);
-      let mut actions = Vec::new();
-      for i in 0 ..= last {
-        let read = reads.get(i).copied().unwrap_or_default();
+      let first = reads.first().copied().unwrap_or_default();
+      let mut actions = self.on_downstream_data(first, end_stream && last == 0);
+      for (i, read) in reads.iter().enumerate().skip(1) {
         actions.extend(self.on_downstream_data(read, end_stream && i == last));
       }
       return actions;
@@ -1457,7 +1479,6 @@ impl ConnectionManager {
         self.protocol = Protocol::Http2(Box::new(Http2Connection::new(
           self.shared.clone(),
           handed_over,
-          self.waker.clone(),
         )));
       }
     }
@@ -1498,7 +1519,8 @@ impl ConnectionManager {
     None
   }
 
-  pub fn on_upstream_host(&mut self, id: UpstreamId, host: UpstreamHost) {
+  pub fn on_upstream_host(&mut self, id: UpstreamId, host: impl Into<Arc<UpstreamHost>>) {
+    let host = host.into();
     each!(self, c => c.on_upstream_host(id, host))
   }
 

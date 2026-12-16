@@ -3064,7 +3064,7 @@ mod tests {
     })
     .join()
     .unwrap();
-    assert_eq!(events.take(), [(5, 0, 9)]);
+    assert_eq!(events.take()[..], [(5, 0, 9)]);
     let obj = f.obj();
     unsafe {
       assert!(envoy_dynamic_module_v2_callback_http_filter_scheduler_new(obj).is_null());

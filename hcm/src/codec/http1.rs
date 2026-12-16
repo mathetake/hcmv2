@@ -125,8 +125,8 @@ fn request_or_response_framing(
   headers: &HeaderMap,
   allow_chunked_length: bool,
 ) -> Result<Option<Framing>, CodecError> {
-  let te = headers.get_all(b"transfer-encoding");
-  let cl = headers.get_all(b"content-length");
+  let te = headers.get_all_inline(b"transfer-encoding");
+  let cl = headers.get_all_inline(b"content-length");
   if !te.is_empty() {
     let chunked = te.len() == 1 && te[0].trim_ascii().eq_ignore_ascii_case(b"chunked");
     if !cl.is_empty() && !(allow_chunked_length && chunked) {

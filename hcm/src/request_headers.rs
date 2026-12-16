@@ -336,12 +336,12 @@ pub struct RequestOrigin {
 
 /// `ConnectionManagerUtility::mutateRequestHeaders`. An original IP detection extension that
 /// rejects the request gives the status of the reply, with the headers changed only up to it.
-pub fn mutate_request_headers(
+pub fn mutate_request_headers<Id: AsRef<[u8]>>(
   h: &mut HeaderMap,
   conn: &DownstreamConnection,
   settings: &HeaderSettings,
   internal_only_headers: &[Vec<u8>],
-  request_id: impl FnOnce() -> String,
+  request_id: impl FnOnce() -> Id,
 ) -> Result<RequestOrigin, u32> {
   let upgrade = upgrade::is_upgrade(h);
   if !upgrade {
@@ -488,7 +488,7 @@ pub fn mutate_request_headers(
   if settings.generate_request_id {
     let missing = h.get(b"x-request-id").is_none_or(|v| v.is_empty());
     if missing || (edge && !settings.preserve_external_request_id) {
-      h.set_in_place(b"x-request-id", request_id().as_bytes());
+      h.set_in_place(b"x-request-id", request_id().as_ref());
     } else if edge {
       crate::tracing::set_trace_reason(
         h,

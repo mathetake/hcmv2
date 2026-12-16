@@ -414,7 +414,7 @@ impl MetadataMatcher {
 
   /// The value at the path, or `None` without one.
   pub fn lookup<'m>(&self, metadata: &'m Metadata) -> Option<&'m Value> {
-    let path: Vec<_> = self
+    let path: smallvec::SmallVec<[_; 4]> = self
       .path
       .iter()
       .map(|k| Step::Key(Cow::Borrowed(k.as_str())))

@@ -421,10 +421,79 @@ fn a_writer_keeps_every_line_in_order_through_bursts_and_quiet() {
     for i in 0 .. 500 {
       let line = format!("{burst}-{i}\n").into_bytes();
       want.extend_from_slice(&line);
-      w.lines.send(line).unwrap();
+      w.lines.send((line, spare_sender())).unwrap();
     }
     // A quiet time longer than the writer's interval, after which it has to wake again.
     std::thread::sleep(std::time::Duration::from_millis(40));
     assert_eq!(*out.lock().unwrap(), want);
+  }
+}
+
+#[test]
+fn a_written_line_gives_its_buffer_back_to_its_thread() {
+  struct Shared(Arc<Mutex<Vec<u8>>>);
+  impl Write for Shared {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+      self.0.lock().unwrap().extend_from_slice(b);
+      Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+  let out = Arc::new(Mutex::new(Vec::new()));
+  let sink = Sink::Writer(Writer::spawn(Shared(out.clone())));
+  let written = |len: usize| {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while out.lock().unwrap().len() < len {
+      assert!(std::time::Instant::now() < deadline);
+      std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+  };
+  let mut line = spare_line();
+  assert_eq!(line.capacity(), 0);
+  line.extend_from_slice(b"one\n");
+  let at = line.as_ptr();
+  sink.write(line);
+  written(4);
+  let back = spare_line();
+  assert_eq!((back.as_ptr(), back.len()), (at, 0));
+  // None is left, so the next is new; a big one comes back smaller.
+  assert_eq!(spare_line().capacity(), 0);
+  let mut big = back;
+  big.resize(SPARE_CAPACITY + 1, b'x');
+  assert!(big.capacity() > SPARE_CAPACITY);
+  sink.write(big);
+  written(4 + SPARE_CAPACITY + 1);
+  let big = spare_line();
+  assert_eq!((big.len(), big.capacity()), (0, SPARE_CAPACITY));
+  // Another thread has its own buffers.
+  let mut line = spare_line();
+  line.extend_from_slice(b"two\n");
+  sink.write(line);
+  written(4 + SPARE_CAPACITY + 1 + 4);
+  assert_eq!(
+    std::thread::spawn(|| spare_line().capacity())
+      .join()
+      .unwrap(),
+    0
+  );
+  assert!(spare_line().capacity() >= 4);
+  assert_eq!(spare_line().capacity(), 0);
+}
+
+#[test]
+fn a_thread_keeps_no_more_spare_lines_than_it_may() {
+  // The lines of a burst that waited for a slow writer, which gives them back all at once.
+  let lines: Vec<_> = (0 .. SPARE_LINES + 10).map(|_| spare_line()).collect();
+  assert_eq!(LINES.get(), SPARE_LINES + 10);
+  let back = spare_sender();
+  for line in lines {
+    back.send(line).unwrap();
+  }
+  // Each line taken drops one more while there are too many.
+  for i in 1 ..= 20 {
+    back.send(spare_line()).unwrap();
+    assert_eq!(LINES.get(), SPARE_LINES + 10 - i.min(10));
   }
 }

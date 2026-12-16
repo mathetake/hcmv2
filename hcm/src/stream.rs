@@ -50,7 +50,7 @@ pub struct Info {
   /// The virtual cluster the router picked, unless it is the catch-all.
   pub virtual_cluster: Option<String>,
   pub response_code: Option<u32>,
-  pub response_code_details: Option<String>,
+  pub response_code_details: Option<std::borrow::Cow<'static, str>>,
   /// Filters' custom flags, comma-separated.
   pub custom_flags: String,
   /// `shouldDrainConnectionUponCompletion`, which a filter set.
@@ -260,7 +260,12 @@ impl Info {
   }
 
   pub fn set_details(&mut self, details: &str) {
-    self.response_code_details = Some(details.to_string());
+    self.response_code_details = Some(details.to_string().into());
+  }
+
+  /// [`Info::set_details`] with details that need no copy.
+  pub fn set_static_details(&mut self, details: &'static str) {
+    self.response_code_details = Some(details.into());
   }
 
   /// `addCustomFlag`.
@@ -453,7 +458,7 @@ pub struct StreamState {
   pub events: Weak<FilterEvents>,
   pub stream_id: StreamId,
   /// The configured names of the stream's filters, by chain position.
-  pub filter_names: Vec<Arc<str>>,
+  pub filter_names: smallvec::SmallVec<[Arc<str>; 4]>,
   pub info: Info,
   pub local_reply_config: Option<Arc<LocalReplyConfig>>,
   /// The host a filter asked the first try to go to, and whether only that host will do.

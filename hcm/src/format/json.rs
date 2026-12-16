@@ -32,11 +32,16 @@ impl JsonFormat {
 
   pub fn format(&self, ctx: &Context) -> Vec<u8> {
     let mut out = Vec::new();
-    if !emit_object(&self.root, ctx, self.omit_empty_values, &mut out) {
+    self.format_into(ctx, &mut out);
+    out
+  }
+
+  /// [`JsonFormat::format`], appended to `out`.
+  pub fn format_into(&self, ctx: &Context, out: &mut Vec<u8>) {
+    if !emit_object(&self.root, ctx, self.omit_empty_values, out) {
       out.extend_from_slice(b"{}");
     }
     out.push(b'\n');
-    out
   }
 }
 

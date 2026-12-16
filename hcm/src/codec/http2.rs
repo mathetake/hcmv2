@@ -1350,7 +1350,7 @@ mod tests {
     let (mut p, mut body, _request) =
       waiting_response(false, 50, |s| s.encode_data(1, b"0123456789", true));
     assert_eq!(p.server.take_flush_timers(), (vec![], vec![]));
-    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Held)]);
+    assert_eq!(p.server.take_stream_ends()[..], [(1, StreamEnd::Held)]);
     assert_eq!(p.server.take_counts().tx_reset, 1);
     let (data, end) = read(&mut p, &mut body, true);
     assert!(b"0123".starts_with(&data), "{data:?}");
@@ -1371,7 +1371,7 @@ mod tests {
       out.ends_with(&[0, 0, 4, RST_STREAM, 0, 0, 0, 0, 1, 0, 0, 0, 0]),
       "{out:?}"
     );
-    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Written)]);
+    assert_eq!(p.server.take_stream_ends()[..], [(1, StreamEnd::Written)]);
     assert_eq!(p.server.take_counts().tx_reset, 1);
     p.io.pipe().input.extend(out);
     p.shuttle();
@@ -1387,19 +1387,23 @@ mod tests {
   fn streams_learn_what_became_of_their_end() {
     let (mut p, mut body, _request) =
       waiting_response(true, 50, |s| s.encode_data(1, b"0123456789", true));
-    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Held)]);
+    assert_eq!(p.server.take_stream_ends()[..], [(1, StreamEnd::Held)]);
     let _ = read(&mut p, &mut body, false);
-    assert_eq!(p.server.take_stream_ends(), [], "the window is not opened");
+    assert_eq!(
+      p.server.take_stream_ends()[..],
+      [],
+      "the window is not opened"
+    );
     let _ = body.flow_control().release_capacity(4);
     p.shuttle();
     let _ = read(&mut p, &mut body, true);
-    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Written)]);
+    assert_eq!(p.server.take_stream_ends()[..], [(1, StreamEnd::Written)]);
 
     let (mut p, _body, _request) =
       waiting_response(true, 50, |s| s.encode_data(1, b"0123456789", true));
     p.server.take_stream_ends();
     p.server.flush_timeout(1);
-    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Reset)]);
+    assert_eq!(p.server.take_stream_ends()[..], [(1, StreamEnd::Reset)]);
 
     let mut p = Peer::new();
     let _kept = p.request(get("http://h/"), true);
@@ -1407,7 +1411,7 @@ mod tests {
     p.server
       .encode_headers(1, &headers(&[(":status", "204")]), true);
     p.shuttle();
-    assert_eq!(p.server.take_stream_ends(), [(1, StreamEnd::Written)]);
+    assert_eq!(p.server.take_stream_ends()[..], [(1, StreamEnd::Written)]);
   }
 
   #[test]
@@ -1427,7 +1431,7 @@ mod tests {
       }]
     ));
     assert_eq!(p.server.take_flush_timers(), (vec![], vec![1]));
-    assert_eq!(p.server.take_stream_ends(), []);
+    assert_eq!(p.server.take_stream_ends()[..], []);
     assert_eq!(p.server.take_counts().rx_reset, 1);
     assert!(p.server.ending() == 0);
   }

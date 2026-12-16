@@ -510,18 +510,34 @@ impl Format {
     self.pieces.iter().all(|p| matches!(p, Piece::Literal(_)))
   }
 
+  /// [`Format::format`], borrowing the text of a format without commands.
+  pub fn format_cow(&self, ctx: &Context) -> Cow<'_, [u8]> {
+    match self.pieces.as_slice() {
+      [] => Cow::Borrowed(&[]),
+      [Piece::Literal(s)] => Cow::Borrowed(s),
+      _ => Cow::Owned(self.format(ctx)),
+    }
+  }
+
   pub fn format(&self, ctx: &Context) -> Vec<u8> {
+    let mut out = Vec::new();
+    self.format_into(ctx, &mut out);
+    out
+  }
+
+  /// [`Format::format`], appended to `out`.
+  pub fn format_into(&self, ctx: &Context, out: &mut Vec<u8>) {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut out = Vec::with_capacity(self.length.0.load(Relaxed).min(8192));
+    out.reserve(self.length.0.load(Relaxed).min(8192));
+    let start = out.len();
     for p in &self.pieces {
       if let Piece::Literal(s) = p {
-        crate::append::append(&mut out, s);
-      } else if put(p, ctx, &mut out).is_none() && !self.omit_empty_values {
+        crate::append::append(out, s);
+      } else if put(p, ctx, out).is_none() && !self.omit_empty_values {
         out.push(b'-');
       }
     }
-    self.length.0.store(out.len(), Relaxed);
-    out
+    self.length.0.store(out.len() - start, Relaxed);
   }
 }
 
@@ -556,9 +572,16 @@ impl Formatter {
   }
 
   pub fn format(&self, ctx: &Context) -> Vec<u8> {
+    let mut out = Vec::new();
+    self.format_into(ctx, &mut out);
+    out
+  }
+
+  /// [`Formatter::format`], appended to `out`.
+  pub fn format_into(&self, ctx: &Context, out: &mut Vec<u8>) {
     match self {
-      Self::Text(f) => f.format(ctx),
-      Self::Json(f) => f.format(ctx),
+      Self::Text(f) => f.format_into(ctx, out),
+      Self::Json(f) => f.format_into(ctx, out),
     }
   }
 }
@@ -1232,7 +1255,7 @@ fn metadata_value<'a>(
       metadata.filter_metadata.get(namespace)?.clone(),
     )))
   } else {
-    let path: Vec<_> = path
+    let path: smallvec::SmallVec<[Step; 4]> = path
       .iter()
       .map(|k| Step::Key(Cow::Borrowed(k.as_str())))
       .collect();
@@ -1490,6 +1513,14 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
       max_length,
     } => {
       let v = metadata_value(info.dynamic_metadata?, namespace, path, *max_length)?;
+      // A string is no longer than the maximum length already.
+      if let Cow::Borrowed(Value {
+        kind: Some(Kind::StringValue(s)),
+        ..
+      }) = v
+      {
+        return sink.bytes(Cow::Borrowed(s.as_bytes()));
+      }
       let mut out = Vec::new();
       match &v.kind {
         Some(Kind::StringValue(s)) => out.extend_from_slice(s.as_bytes()),
@@ -1791,7 +1822,10 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
       }
       Some(match v {
         Cow::Borrowed(v) => Cow::Borrowed(truncate(v, *max_length)),
-        Cow::Owned(v) => Cow::Owned(truncate(&v, *max_length).to_vec()),
+        Cow::Owned(mut v) => {
+          v.truncate(truncate(&v, *max_length).len());
+          Cow::Owned(v)
+        },
       })
     }),
     Piece::Nothing => None,
@@ -2663,6 +2697,23 @@ pub(crate) mod tests {
     assert_eq!(f.format(&ctx), b"ab0");
     assert!(Format::parse("plain", true).unwrap().is_literal());
     assert!(!Format::parse("%PROTOCOL%", true).unwrap().is_literal());
+  }
+
+  #[test]
+  fn a_format_without_commands_lends_its_text() {
+    let ctx = Context::default();
+    let plain = Format::parse("rc", true).unwrap();
+    assert!(matches!(plain.format_cow(&ctx), Cow::Borrowed(b"rc")));
+    let empty = Format::parse("", true).unwrap();
+    assert!(matches!(empty.format_cow(&ctx), Cow::Borrowed(b"")));
+    let escaped = Format::parse("100%%", true).unwrap();
+    assert_eq!(&*escaped.format_cow(&ctx), b"100%");
+    for command in ["%RESPONSE_CODE%", "a%RESPONSE_CODE%", "%ROUTE_NAME%"] {
+      let f = Format::parse(command, true).unwrap();
+      let value = f.format_cow(&ctx);
+      assert!(matches!(value, Cow::Owned(_)), "{command}");
+      assert_eq!(*value, *f.format(&ctx), "{command}");
+    }
   }
 
   #[test]

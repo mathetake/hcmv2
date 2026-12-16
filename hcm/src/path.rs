@@ -49,6 +49,28 @@ pub fn reject_fragments() -> bool {
 }
 
 pub fn normalize_path(h: &mut HeaderMap, s: &PathSettings) -> PathAction {
+  match h.get(b":path") {
+    Some(path) if !is_normal(path, s) => normalize_copy(h, s),
+    _ => PathAction::Continue,
+  }
+}
+
+/// Whether normalizing `full` leaves it as it is: an absolute path of characters that need no
+/// escaping, which `%` and `\` do, with no segment starting with a dot, no fragment and, where
+/// slashes merge, no empty segment.
+fn is_normal(full: &[u8], s: &PathSettings) -> bool {
+  let (path, query) = split_query(full);
+  path.first() == Some(&b'/')
+    && !query.contains(&b'#')
+    && path
+      .iter()
+      .all(|&c| path_char_flags(c) & (ESCAPE_BIT | INVALID_BIT) == 0)
+    && !path
+      .windows(2)
+      .any(|w| w == b"/." || (s.merge_slashes && w == b"//"))
+}
+
+fn normalize_copy(h: &mut HeaderMap, s: &PathSettings) -> PathAction {
   let Some(original) = h.get(b":path").map(<[u8]>::to_vec) else {
     return PathAction::Continue;
   };
@@ -425,6 +447,77 @@ fn strip_trailing_host_dot(h: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_normal_path_is_one_normalizing_leaves_as_it_is() {
+    let settings = [
+      PathSettings::default(),
+      PathSettings {
+        normalize_path: true,
+        ..Default::default()
+      },
+      PathSettings {
+        normalize_path: true,
+        merge_slashes: true,
+        escaped_slashes: EscapedSlashes::UnescapeAndRedirect,
+        ..Default::default()
+      },
+      PathSettings {
+        merge_slashes: true,
+        escaped_slashes: EscapedSlashes::Reject,
+        ..Default::default()
+      },
+    ];
+    let alphabet = b"/.a%2f;?#\\~\x80 ";
+    let mut paths: Vec<Vec<u8>> = vec![Vec::new()];
+    let mut last = paths.clone();
+    for _ in 0 .. 4 {
+      last = last
+        .iter()
+        .flat_map(|p| alphabet.iter().map(move |c| [p.as_slice(), &[*c]].concat()))
+        .collect();
+      paths.extend(last.iter().cloned());
+    }
+    let mut normal = 0;
+    for s in &settings {
+      for p in &paths {
+        let mut h = HeaderMap::new();
+        h.add(b":path", p);
+        let action = normalize_copy(&mut h, s);
+        if is_normal(p, s) {
+          normal += 1;
+          assert_eq!(
+            action,
+            PathAction::Continue,
+            "{:?} {s:?}",
+            String::from_utf8_lossy(p)
+          );
+          assert_eq!(h.get(b":path"), Some(&p[..]), "{s:?}");
+        }
+      }
+    }
+    assert!(normal > 1000, "{normal}");
+    for p in ["/", "/a/b.html?x=/./&y=..", "/api/v1;k=v/x~y", "/a.b.c/d."] {
+      assert!(is_normal(p.as_bytes(), &settings[2]), "{p}");
+    }
+    for p in [
+      "",
+      "a/b",
+      "/a/../b",
+      "/a/./b",
+      "/.well-known",
+      "/a//b",
+      "/a%2Fb",
+      "/a#f",
+      "/a?b#c",
+      "/a\\b",
+      "/a b",
+      "/\u{e9}",
+    ] {
+      assert!(!is_normal(p.as_bytes(), &settings[2]), "{p}");
+    }
+    assert!(is_normal(b"/a//b", &settings[1]));
+  }
 
   fn canon(p: &str) -> Option<String> {
     canonical_path(p.as_bytes()).map(|v| String::from_utf8(v).unwrap())

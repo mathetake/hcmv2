@@ -14,8 +14,14 @@ pub type UpstreamHttpOptions = ClusterUpstreamHttpProtocolOptions;
 use std::cell::Cell;
 use std::ptr::NonNull;
 
-/// What a cluster's retries resource is held by, which gives it back when dropped.
-pub type RetryLease = Box<dyn std::any::Any + Send>;
+/// What a unit of a cluster's retries or requests resource is held by, which gives it back when
+/// dropped.
+#[derive(Debug)]
+pub enum RetryLease {
+  Envoy(#[allow(dead_code)] envoy_proxy_dynamic_modules_rust_sdk::network::ClusterRetry),
+  #[cfg(test)]
+  Test(#[allow(dead_code)] Box<dyn std::any::Any + Send>),
+}
 
 pub type HttpProtocol =
   envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_http_protocol;
@@ -204,6 +210,14 @@ pub(crate) mod tests {
   use super::*;
   use std::collections::HashMap;
 
+  /// Leases from Envoy only exist in Envoy.
+  #[no_mangle]
+  extern "C" fn envoy_dynamic_module_callback_network_filter_cluster_retry_release(
+    _: *mut std::ffi::c_void,
+  ) {
+    unreachable!();
+  }
+
   /// A connection's filter state of strings, and of typed objects as their serialization.
   #[derive(Default)]
   pub(crate) struct FakeConnection {
@@ -307,7 +321,7 @@ pub(crate) mod tests {
         }
       }
       self.retries_held.fetch_add(1, Ordering::SeqCst);
-      Some(Box::new(Held(self.retries_held.clone())))
+      Some(RetryLease::Test(Box::new(Held(self.retries_held.clone()))))
     }
 
     fn cluster_choose_host(
@@ -342,7 +356,7 @@ pub(crate) mod tests {
         }
       }
       self.requests_held.fetch_add(1, Ordering::SeqCst);
-      Some(Box::new(Held(self.requests_held.clone())))
+      Some(RetryLease::Test(Box::new(Held(self.requests_held.clone()))))
     }
 
     fn cluster_host_count(&self, name: &str, priority: u32) -> Option<(usize, usize, usize)> {

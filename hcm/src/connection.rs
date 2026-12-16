@@ -44,7 +44,7 @@ use crate::router::{
   StreamDuration,
   Timeouts,
 };
-use crate::scheduler::FilterEvents;
+use crate::scheduler::{FilterEvent, FilterEvents};
 use crate::stats::{Stat, Stats};
 use crate::stream::{Info, LocalReplyRequest, StreamState, TryLog, UpstreamTry};
 use crate::timers::Wake;
@@ -79,11 +79,14 @@ pub trait Environment: Send + Sync {
   fn monotonic_nanos(&self) -> u64 {
     self.monotonic_millis().saturating_mul(1_000_000)
   }
-  fn http_date(&self) -> String;
-  fn request_id(&self) -> String;
+  fn http_date(&self) -> Text;
+  fn request_id(&self) -> Text;
   /// A random value for each stream, as Envoy's stream ID.
   fn random(&self) -> u64;
 }
+
+/// A short text, such as a date or a request ID, which needs no allocation.
+pub type Text = smallvec::SmallVec<[u8; 40]>;
 
 pub struct SystemEnvironment;
 
@@ -100,14 +103,17 @@ impl Environment for SystemEnvironment {
     crate::clock::monotonic().as_nanos() as u64
   }
 
-  fn http_date(&self) -> String {
-    http_date(self.now_millis() / 1000)
+  fn http_date(&self) -> Text {
+    cached_http_date(self.now_millis() / 1000)
   }
 
-  fn request_id(&self) -> String {
+  fn request_id(&self) -> Text {
+    let mut id = [0; uuid::fmt::Hyphenated::LENGTH];
     uuid::Builder::from_random_bytes(random_bytes())
       .into_uuid()
-      .to_string()
+      .hyphenated()
+      .encode_lower(&mut id);
+    Text::from_slice(&id)
   }
 
   fn random(&self) -> u64 {
@@ -283,7 +289,7 @@ pub enum Action {
   /// [`Connection::on_upstream_pending`] or [`Connection::on_upstream_failure`].
   UpstreamConnect {
     id: UpstreamId,
-    cluster: String,
+    cluster: Arc<str>,
     options: Box<ConnectOptions>,
   },
   /// Bytes for the ready upstream connection.
@@ -531,6 +537,8 @@ pub struct HandOver {
   pub next_token: u64,
   /// What stops the timers.
   pub actions: Vec<Action>,
+  /// The filter events of the connection's streams.
+  pub events: Arc<FilterEvents>,
 }
 
 /// What a stream of a multiplexed connection asks of the connection.
@@ -577,10 +585,10 @@ pub struct Connection {
   buffer_limit: u32,
   events: Arc<FilterEvents>,
   /// The armed timers and their tokens.
-  timers: Vec<(Timer, u64)>,
+  timers: smallvec::SmallVec<[(Timer, u64); 4]>,
   next_timer_token: u64,
   /// The deadlines of the moving timers on the monotonic clock, and when their armed timers fire.
-  deadlines: Vec<(Timer, Option<u64>, u64)>,
+  deadlines: smallvec::SmallVec<[(Timer, Option<u64>, u64); MOVING.len()]>,
   /// The current stream started with its first byte, before its headers, as Envoy's HTTP/1 codec
   /// makes the stream on message begin; its timers run from then.
   stream_begun: bool,
@@ -662,7 +670,7 @@ pub struct Connection {
   /// The downstream connection's write buffer is over its high watermark.
   downstream_above: bool,
   /// The flow control of the tries' upstream connections.
-  flows: Vec<flow::Flow>,
+  flows: smallvec::SmallVec<[flow::Flow; 1]>,
   /// The read disables of the request watermarks the filters and their buffers raised.
   filter_read_disables: u32,
   /// The response watermarks the filters and their buffers raised,
@@ -713,21 +721,29 @@ impl Connection {
     codec.set_underscore_action(shared.settings.headers_with_underscores);
     codec.set_settings(shared.settings.http1.clone());
     let numbers = numbers_of(&shared);
-    Self::with_codec(shared, DownstreamCodec::Http1(codec), numbers)
+    Self::with_codec(
+      shared,
+      DownstreamCodec::Http1(codec),
+      numbers,
+      Arc::default(),
+    )
   }
 
   /// One stream of a multiplexed connection, which opened at `began` (monotonic nanoseconds). Its
   /// upstream ids and timer tokens start after `id_base`.
+  /// A stream of a multiplexed connection, whose filter events go to the connection's `events`.
   pub fn multiplexed(
     shared: Arc<Shared>,
     numbers: [crate::stream::Numbers; 3],
     id_base: u64,
     began: Option<u64>,
+    events: Arc<FilterEvents>,
   ) -> Self {
     let mut c = Self::with_codec(
       shared,
       DownstreamCodec::Stream(StreamCodec::default()),
       numbers,
+      events,
     );
     c.next_upstream_id = id_base;
     c.next_timer_token = id_base;
@@ -740,6 +756,7 @@ impl Connection {
     shared: Arc<Shared>,
     codec: DownstreamCodec,
     numbers: [crate::stream::Numbers; 3],
+    events: Arc<FilterEvents>,
   ) -> Self {
     Self {
       numbers,
@@ -762,10 +779,10 @@ impl Connection {
       closing: false,
       downstream: DownstreamConnection::default(),
       buffer_limit: DEFAULT_BUFFER_LIMIT,
-      events: Arc::default(),
-      timers: Vec::new(),
+      events,
+      timers: smallvec::SmallVec::new(),
       next_timer_token: 0,
-      deadlines: Vec::new(),
+      deadlines: smallvec::SmallVec::new(),
       stream_begun: false,
       began: None,
       stream_began_ms: 0,
@@ -804,7 +821,7 @@ impl Connection {
       downstream_above: false,
       filter_read_disables: 0,
       encoder_filter_aboves: 0,
-      flows: Vec::new(),
+      flows: smallvec::SmallVec::new(),
     }
   }
 
@@ -841,18 +858,34 @@ impl Connection {
 
   /// Runs the filter events committed since the last call.
   pub fn on_filter_events(&mut self) -> Vec<Action> {
-    for (stream, filter, event_id) in self.events.take() {
-      if self.closed {
-        break;
-      }
-      if let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) {
-        let out = s.chain.on_scheduled(filter, event_id);
-        self.apply(out);
-        self.maybe_finish();
-      }
+    for event in self.events.take() {
+      self.run_filter_event(event);
     }
     self.pump();
     self.take_actions()
+  }
+
+  /// Runs a filter event of this stream, which the multiplexed connection it is of took.
+  pub fn on_filter_event(&mut self, event: FilterEvent) -> Vec<Action> {
+    self.run_filter_event(event);
+    self.pump();
+    self.take_actions()
+  }
+
+  fn run_filter_event(&mut self, (stream, filter, event_id): FilterEvent) {
+    if self.closed {
+      return;
+    }
+    if let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) {
+      let out = s.chain.on_scheduled(filter, event_id);
+      self.apply(out);
+      self.maybe_finish();
+    }
+  }
+
+  /// The filter events of the connection, which its multiplexed streams share.
+  pub fn filter_events(&self) -> &Arc<FilterEvents> {
+    &self.events
   }
 
   /// The connection's buffer limit, which each stream's filters start with; 0 for none.
@@ -989,6 +1022,7 @@ impl Connection {
       proactive_drain,
       next_token: self.next_timer_token,
       actions: self.take_actions(),
+      events: self.events.clone(),
     }
   }
 
@@ -1147,7 +1181,8 @@ impl Connection {
   }
 
   /// The load balancer picked `host` for the upstream connection `id`.
-  pub fn on_upstream_host(&mut self, id: UpstreamId, host: UpstreamHost) {
+  pub fn on_upstream_host(&mut self, id: UpstreamId, host: impl Into<Arc<UpstreamHost>>) {
+    let host = host.into();
     if self.on_shadow_host(id, &host) {
       return;
     }
@@ -1159,7 +1194,7 @@ impl Connection {
       if let Some(retry) = s.retry.as_mut() {
         retry.on_host_attempted(host.id);
       }
-      s.chain.state_mut().info.upstream_host = Some(Arc::new(host));
+      s.chain.state_mut().info.upstream_host = Some(host);
     }
   }
 
@@ -1797,7 +1832,7 @@ impl Connection {
           }
           let info = &mut stream.chain.state_mut().info;
           info.response_code = status_code(&headers);
-          info.set_details(
+          info.set_static_details(
             if handshake_failed {
               "websocket_handshake_unsuccessful"
             } else {
@@ -2139,6 +2174,15 @@ impl Connection {
     }
   }
 
+  /// Takes back a buffer of actions that were carried out, for the next actions, if the connection
+  /// has none.
+  pub fn recycle_actions(&mut self, mut actions: Vec<Action>) {
+    if self.actions.capacity() == 0 {
+      actions.clear();
+      self.actions = actions;
+    }
+  }
+
   fn take_actions(&mut self) -> Vec<Action> {
     if !self.joining {
       self.send_chunk();
@@ -2308,7 +2352,7 @@ impl Connection {
         }
         self.actions.push(Action::UpstreamConnect {
           id,
-          cluster: cluster.to_string(),
+          cluster,
           options: Box::new(ConnectOptions {
             hash_key: hash.key,
             retry,
@@ -2758,7 +2802,7 @@ impl Connection {
     } else {
       (&[], None)
     };
-    let (names, filters) = configured
+    let (names, filters): (_, crate::filter_chain::Filters) = configured
       .iter()
       .filter(|f| !state.filter_disabled(&f.name).unwrap_or(f.disabled))
       .map(|f| (f.name.clone(), f.factory.create()))
@@ -2801,7 +2845,7 @@ impl Connection {
       tunnel_half_closed: false,
       informational: false,
       outlier_timeouts: Vec::new(),
-      stat_names: Arc::default(),
+      stat_names: StatNames::default().shared(),
       canary: false,
       grpc_deferred: false,
     }
@@ -3139,7 +3183,7 @@ impl Connection {
   /// `ActiveStream::encodeHeaders` and `mutateResponseHeaders`.
   fn finalize_response_headers(&self, h: &mut HeaderMap, request: Option<&HeaderMap>) {
     if !h.contains(b"date") {
-      h.add(b"date", self.shared.env.http_date().as_bytes());
+      h.add(b"date", &self.shared.env.http_date());
     }
     let server = self.shared.settings.server_name.as_bytes();
     match self.shared.settings.server_header {
@@ -3273,8 +3317,10 @@ impl Connection {
       let request_was_complete = stream.request_sent;
       let retry_pending = stream.retry_pending;
       let is_headers = matches!(output, ChainOutput::RequestHeaders { .. });
+      // A stream of a multiplexed connection queues its response for the connection's codec.
       let mut buf = Vec::with_capacity(match output {
-        ChainOutput::RequestHeaders { .. } | ChainOutput::ResponseHeaders { .. } => 512,
+        ChainOutput::RequestHeaders { .. } => 512,
+        ChainOutput::ResponseHeaders { .. } if !multiplexed => 512,
         _ => 0,
       });
       let mut shadows = None;
@@ -3288,7 +3334,6 @@ impl Connection {
           if let Some(table) = &state.route.table {
             stream.routes = table.clone();
           }
-          let info = state.info.clone();
           let h = state.request_headers.get_or_insert_with(HeaderMap::new);
           let mut virtual_cluster = None;
           let stats = &self.shared.settings.stats;
@@ -3297,7 +3342,7 @@ impl Connection {
             selected.as_ref(),
             h,
             &self.shared.settings.router,
-            &info.view(),
+            &state.info.view(),
             &mut virtual_cluster,
           );
           state.info.virtual_cluster = virtual_cluster;
@@ -3617,7 +3662,7 @@ impl Connection {
           return;
         },
         ChainOutput::Recreate { response, body } => {
-          self.recreate_from_filter(response, body);
+          self.recreate_from_filter(response.map(|r| *r), body);
           return;
         },
         ChainOutput::Watermark { .. } => continue,
@@ -3727,13 +3772,14 @@ impl Connection {
 
   /// Only the current try has per-try timers: a kept try's ended with its per-try timeout.
   fn disarm_per_try_timers(&mut self) {
-    let (timers, others) = std::mem::take(&mut self.timers)
-      .into_iter()
-      .partition(|(t, _)| matches!(t, Timer::PerTry(_) | Timer::PerTryIdle(_)));
-    self.timers = others;
-    for (_, token) in timers {
-      self.actions.push(Action::CancelTimer(token));
-    }
+    let actions = &mut self.actions;
+    self.timers.retain(|(t, token)| {
+      let per_try = matches!(t, Timer::PerTry(_) | Timer::PerTryIdle(_));
+      if per_try {
+        actions.push(Action::CancelTimer(*token));
+      }
+      !per_try
+    });
   }
 
   fn disarm_try_timers(&mut self, id: UpstreamId) {
@@ -5741,11 +5787,39 @@ fn failure_reply(
   upstream_reset_reply(503, reason, transport_failure_reason, retried, false)
 }
 
+/// The length of an IMF-fixdate, such as `Thu, 01 Jan 1970 00:00:00 GMT`.
+const HTTP_DATE_LEN: usize = 29;
+
 /// Formats seconds since the epoch as an IMF-fixdate (RFC 9110).
+#[cfg(test)]
 pub fn http_date(secs: u64) -> String {
-  const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-  const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+  let mut date = [0; HTTP_DATE_LEN];
+  write_http_date(secs, &mut date);
+  String::from_utf8(date.to_vec()).unwrap()
+}
+
+/// The date of the second `secs`, which a worker formats once for each second, as Envoy's
+/// `TlsCachingDateProviderImpl`.
+fn cached_http_date(secs: u64) -> Text {
+  thread_local! {
+    static CACHED: std::cell::Cell<(u64, [u8; HTTP_DATE_LEN])> =
+      const { std::cell::Cell::new((u64::MAX, [0; HTTP_DATE_LEN])) };
+  }
+  CACHED.with(|c| {
+    let (at, mut date) = c.get();
+    if at != secs {
+      write_http_date(secs, &mut date);
+      c.set((secs, date));
+    }
+    Text::from_slice(&date)
+  })
+}
+
+/// Writes seconds since the epoch as an IMF-fixdate (RFC 9110), for years up to 9999.
+fn write_http_date(secs: u64, out: &mut [u8; HTTP_DATE_LEN]) {
+  const DAYS: [&[u8; 3]; 7] = [b"Thu", b"Fri", b"Sat", b"Sun", b"Mon", b"Tue", b"Wed"];
+  const MONTHS: [&[u8; 3]; 12] = [
+    b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
   ];
   let days = secs / 86400;
   let rem = secs % 86400;
@@ -5758,17 +5832,20 @@ pub fn http_date(secs: u64) -> String {
   let mp = (5 * doy + 2) / 153;
   let day = doy - (153 * mp + 2) / 5 + 1;
   let month = if mp < 10 { mp + 3 } else { mp - 9 };
-  let year = yoe + era * 400 + i64::from(month <= 2);
-  format!(
-    "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
-    DAYS[(days % 7) as usize],
-    day,
-    MONTHS[(month - 1) as usize],
-    year,
-    rem / 3600,
-    rem % 3600 / 60,
-    rem % 60
-  )
+  let year = (yoe + era * 400 + i64::from(month <= 2)).clamp(0, 9999) as u64;
+  let two = |n: u64| [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8];
+  let [d0, d1] = two(day as u64);
+  let [y0, y1] = two(year / 100);
+  let [y2, y3] = two(year % 100);
+  let [h0, h1] = two(rem / 3600);
+  let [m0, m1] = two(rem % 3600 / 60);
+  let [s0, s1] = two(rem % 60);
+  let [w0, w1, w2] = *DAYS[(days % 7) as usize];
+  let [n0, n1, n2] = *MONTHS[(month - 1) as usize];
+  *out = [
+    w0, w1, w2, b',', b' ', d0, d1, b' ', n0, n1, n2, b' ', y0, y1, y2, y3, b' ', h0, h1, b':', m0,
+    m1, b':', s0, s1, b' ', b'G', b'M', b'T',
+  ];
 }
 
 #[cfg(test)]
@@ -5802,12 +5879,12 @@ mod tests {
       self.mono.load(Ordering::Relaxed)
     }
 
-    fn http_date(&self) -> String {
-      "DATE".to_string()
+    fn http_date(&self) -> Text {
+      Text::from_slice(b"DATE")
     }
 
-    fn request_id(&self) -> String {
-      "RID".to_string()
+    fn request_id(&self) -> Text {
+      Text::from_slice(b"RID")
     }
 
     fn random(&self) -> u64 {
@@ -6302,6 +6379,30 @@ mod tests {
 
   fn connection(behavior: Behavior) -> (Connection, Arc<Mutex<Vec<String>>>) {
     connection_with_routes(behavior, route_to("backend"))
+  }
+
+  #[test]
+  fn a_connection_reuses_a_buffer_of_actions_it_is_given_back() {
+    let (mut c, _) = connection(Behavior::Pass);
+    let mut spent = Vec::with_capacity(8);
+    spent.push(Action::RouterStat(RouterStat::Cluster {
+      cluster: "c".into(),
+      stat: ClusterStat::RetrySuccess,
+    }));
+    let buffer = spent.as_ptr();
+    c.recycle_actions(spent);
+    assert!(
+      c.actions.is_empty(),
+      "the spent actions are not carried out again"
+    );
+    assert_eq!(c.actions.as_ptr(), buffer);
+    // A connection with a buffer keeps its own.
+    c.recycle_actions(Vec::with_capacity(16));
+    assert_eq!((c.actions.as_ptr(), c.actions.capacity()), (buffer, 8));
+    c.actions.push(Action::DownstreamReadDisable(true));
+    let taken = c.take_actions();
+    assert_eq!(taken.as_ptr(), buffer);
+    assert_eq!(c.actions.capacity(), 0);
   }
 
   fn connection_with_routes(
@@ -10098,13 +10199,30 @@ mod tests {
     assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
     assert_eq!(http_date(951_782_400), "Tue, 29 Feb 2000 00:00:00 GMT");
     assert_eq!(http_date(1_796_947_011), "Thu, 10 Dec 2026 23:56:51 GMT");
+    assert_eq!(http_date(253_402_300_799), "Fri, 31 Dec 9999 23:59:59 GMT");
+    assert_eq!(http_date(86_399), "Thu, 01 Jan 1970 23:59:59 GMT");
+  }
+
+  #[test]
+  fn the_date_of_a_second_is_formatted_once_and_follows_the_clock() {
+    let date = |secs| String::from_utf8(cached_http_date(secs).to_vec()).unwrap();
+    assert_eq!(date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+    assert_eq!(date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+    assert_eq!(date(1), "Thu, 01 Jan 1970 00:00:01 GMT");
+    // A clock that goes back is followed too.
+    assert_eq!(date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+    assert!(!cached_http_date(u64::MAX / 2).spilled());
+    let now = SystemEnvironment.now_millis() / 1000;
+    let system = SystemEnvironment.http_date();
+    assert!(system == cached_http_date(now) || system == cached_http_date(now + 1));
   }
 
   #[test]
   fn system_environment() {
     let env = SystemEnvironment;
     assert!(env.now_millis() > 0);
-    assert!(env.http_date().ends_with(" GMT"));
+    assert!(env.http_date().ends_with(b" GMT"));
+    assert_eq!(env.http_date().len(), HTTP_DATE_LEN);
     assert_eq!(env.request_id().len(), 36);
   }
 
@@ -17037,6 +17155,37 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_event_runs_on_its_own_stream_of_the_connection() {
+      let (mut c, log) = manager_with(vec![Behavior::Async], route_to("backend"), http2_settings());
+      let wakes = Arc::new(Wakes::default());
+      c.set_waker(wakes.clone());
+      c.start();
+      let mut client = TestClient::new();
+      exchange(&mut c, &mut client);
+      let _first_response = client.request(get("/a"), true);
+      let _second_response = client.request(get("/b"), true);
+      assert_eq!(text(&exchange(&mut c, &mut client)), Vec::<String>::new());
+      let first = take_scheduler();
+      let second = take_scheduler();
+      std::thread::spawn(move || second.commit(1)).join().unwrap();
+      assert_eq!(*wakes.0.lock().unwrap(), [crate::scheduler::FILTER_EVENTS]);
+      assert_eq!(
+        text(&c.on_filter_events()),
+        [format!("CONNECT{S2}:backend")]
+      );
+      first.commit(7);
+      first.commit(1);
+      assert_eq!(
+        text(&c.on_filter_events()),
+        [format!("CONNECT{S1}:backend")]
+      );
+      assert_eq!(text(&c.on_filter_events()), Vec::<String>::new());
+      let log = log.lock().unwrap();
+      let scheduled: Vec<_> = log.iter().filter(|l| l.starts_with("scheduled")).collect();
+      assert_eq!(scheduled, ["scheduled(1)", "scheduled(7)", "scheduled(1)"]);
+    }
+
+    #[test]
     fn an_extended_connect_goes_upstream_as_an_http1_upgrade() {
       let mut c = websocket_over_http2(true);
       c.start();
@@ -19863,8 +20012,10 @@ content-length: 10
         })
       });
       assert!(
-        a.iter().any(|a| matches!(a, Action::Upstream { id: 1, bytes }
-          if bytes.parts().any(|p| std::ptr::eq(p.as_ptr(), read.as_ptr()) && p.len() == read.len()))),
+        a.iter()
+          .any(|a| matches!(a, Action::Upstream { id: 1, bytes }
+          if bytes.parts().any(|p| std::ptr::eq(p.as_ptr(), read.as_ptr())
+            && p.len() == read.len()))),
         "{:?}",
         text(&a)
       );
@@ -20454,13 +20605,17 @@ content-length: 10
     let env = SystemEnvironment;
     let values: std::collections::HashSet<u64> = (0 .. 5000).map(|_| env.random()).collect();
     assert_eq!(values.len(), 5000);
-    let ids: std::collections::HashSet<String> = (0 .. 500).map(|_| env.request_id()).collect();
+    let ids: std::collections::HashSet<Text> = (0 .. 500).map(|_| env.request_id()).collect();
     assert_eq!(ids.len(), 500);
     for id in ids {
+      let id = String::from_utf8(id.to_vec()).unwrap();
       let b = id.as_bytes();
       assert_eq!(b.len(), 36, "{id}");
       assert_eq!(b[14], b'4', "{id}");
       assert!(matches!(b[19], b'8' | b'9' | b'a' | b'b'), "{id}");
+      assert!(id
+        .bytes()
+        .all(|c| c == b'-' || c.is_ascii_digit() || (b'a' ..= b'f').contains(&c)));
     }
     assert_eq!(random_bytes::<1>().len(), 1);
     assert_eq!(random_bytes::<1024>().len(), 1024);

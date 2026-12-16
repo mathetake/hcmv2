@@ -16,10 +16,11 @@ use envoy_types::pb::envoy::extensions::access_loggers::stream::v3::{
 };
 use filter::Filter;
 use prost::{Message, Name};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// `DEFAULT_FORMAT` of `HttpFormatterContext`.
@@ -84,8 +85,43 @@ impl AccessLog {
     {
       return;
     }
-    self.sink.write(self.formatter.format(ctx));
+    let mut line = spare_line();
+    self.formatter.format_into(ctx, &mut line);
+    self.sink.write(line);
   }
+}
+
+/// The most buffers of lines a thread keeps for its next lines.
+const SPARE_LINES: usize = 1024;
+
+/// The most a line's buffer keeps when it goes back to its thread.
+const SPARE_CAPACITY: usize = 16 * 1024;
+
+thread_local! {
+  /// The buffers of this thread's lines that the writers wrote, for its next lines.
+  static SPARE: (Sender<Vec<u8>>, Receiver<Vec<u8>>) = channel();
+  /// The buffers of this thread's lines that are not dropped: being formatted, written or spare.
+  static LINES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// An empty buffer for a line: one of an earlier line, unless there is none. A thread whose lines
+/// waited for a slow disk keeps fewer buffers once they are written.
+fn spare_line() -> Vec<u8> {
+  SPARE.with(|(_, spare)| {
+    let line = spare.try_recv().ok();
+    if LINES.get() > SPARE_LINES && spare.try_recv().is_ok() {
+      LINES.set(LINES.get() - 1);
+    }
+    line.unwrap_or_else(|| {
+      LINES.set(LINES.get() + 1);
+      Vec::new()
+    })
+  })
+}
+
+/// Where the writer gives back a line's buffer once it took the line.
+fn spare_sender() -> Sender<Vec<u8>> {
+  SPARE.with(|(back, _)| back.clone())
 }
 
 /// Checks an `access_log` entry without opening anything.
@@ -166,7 +202,7 @@ impl Sink {
   fn write(&self, line: Vec<u8>) {
     match self {
       Self::Writer(w) => {
-        let _ = w.lines.send(line);
+        let _ = w.lines.send((line, spare_sender()));
       },
       #[cfg(test)]
       Self::Memory(m) => m.lock().unwrap().extend_from_slice(&line),
@@ -177,31 +213,39 @@ impl Sink {
 /// How long a writer lets lines gather while they keep coming.
 const COALESCE: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// A line, and where its buffer goes back to once the writer took it.
+type Line = (Vec<u8>, Sender<Vec<u8>>);
+
 struct Writer {
-  lines: Sender<Vec<u8>>,
+  lines: Sender<Line>,
 }
 
 impl Writer {
   fn spawn(mut out: impl Write + Send + 'static) -> Arc<Self> {
-    let (lines, rx) = channel::<Vec<u8>>();
+    let (lines, rx) = channel::<Line>();
     let _ = std::thread::Builder::new()
       .name("hcm_v2_access_log".to_string())
       .spawn(move || {
+        let mut buf = Vec::new();
         // Asleep until a line comes, which wakes the thread once. While lines keep coming it wakes
         // by itself, so that a stream's line does not cost a wake-up and a write of its own, as
         // Envoy's file flush thread keeps them for its interval.
-        while let Ok(mut buf) = rx.recv() {
+        while let Ok(first) = rx.recv() {
+          let mut next = Some(first);
           loop {
-            while let Ok(more) = rx.try_recv() {
-              buf.extend_from_slice(&more);
+            while let Some((mut line, back)) = next.take().or_else(|| rx.try_recv().ok()) {
+              buf.extend_from_slice(&line);
+              line.clear();
+              line.shrink_to(SPARE_CAPACITY);
+              let _ = back.send(line);
             }
             let _ = out.write_all(&buf);
             let _ = out.flush();
             buf.clear();
             std::thread::sleep(COALESCE);
-            match rx.try_recv() {
-              Ok(line) => buf = line,
-              Err(_) => break,
+            next = rx.try_recv().ok();
+            if next.is_none() {
+              break;
             }
           }
         }

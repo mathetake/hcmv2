@@ -236,6 +236,7 @@ fn virtual_host_without_default() {
   rc.ignore_port_in_host_matching = true;
   let t = RouteTable::new(&rc).unwrap();
   assert_eq!(vhost_of(&t, "a.com:8080"), Some(0));
+  assert_eq!(vhost_of(&t, "A.Com:8080"), Some(0));
   assert_eq!(vhost_of(&t, "a.com:"), Some(0));
   assert_eq!(vhost_of(&t, "[::1]:443"), Some(0));
   assert_eq!(vhost_of(&t, "[::1]"), Some(0));
@@ -318,6 +319,8 @@ fn path_matchers() {
   assert_eq!(cluster("/sep/x").as_deref(), Some("sep"));
   assert_eq!(cluster("/sepx"), None);
   assert_eq!(cluster("/case/X").as_deref(), Some("caseless"));
+  assert_eq!(cluster("/case/x").as_deref(), Some("caseless"));
+  assert_eq!(cluster("/CASE").as_deref(), Some("caseless"));
   assert_eq!(cluster("/pq").as_deref(), Some("prefix"));
   // A prefix is matched against the path without its query.
   assert_eq!(cluster("/x?/p"), None);
@@ -391,6 +394,11 @@ fn path_parameters_can_be_ignored() {
   let t = RouteTable::new(&rc).unwrap();
   assert!(t.route(&req("h", "/a;x=1/b;y?q;z"), 0).is_some());
   assert_eq!(remove_path_parameters("/a;b/c;d;e/"), "/a/c/");
+  assert!(matches!(
+    remove_path_parameters("/a/c"),
+    std::borrow::Cow::Borrowed("/a/c")
+  ));
+  assert_eq!(remove_path_parameters(";"), "");
   let legacy = [(
     "envoy.reloadable_features.strip_path_parameters_per_segment",
     crate::runtime::tests::Value::Bool(false),
@@ -3982,11 +3990,15 @@ fn forwarded_requests_name_their_stats() {
     (n.virtual_cluster.as_str(), n.route.as_str()),
     ("other", "")
   );
+  // Without a virtual cluster or a route stat prefix, no stat goes under the virtual host, and
+  // requests share the worker's empty names.
   let (n, _) = names("plain", "GET", "/", &[], &defaults);
-  assert_eq!(
-    (n.virtual_host.as_str(), n.virtual_cluster.as_str()),
-    ("plain", "")
-  );
+  assert_eq!(n, StatNames::default());
+  let shared = || match decide_with(&t, &mut req("plain", "/"), &defaults) {
+    Decision::Forward { stat_names, .. } => stat_names,
+    d => panic!("not forwarded: {d:?}"),
+  };
+  assert!(std::sync::Arc::ptr_eq(&shared(), &shared()));
 
   let internal = [
     ("x-envoy-internal", "true"),

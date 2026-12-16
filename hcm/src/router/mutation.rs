@@ -8,6 +8,11 @@ use envoy_types::pb::envoy::config::common::mutation_rules::v3::header_mutation:
 use envoy_types::pb::envoy::config::common::mutation_rules::v3::HeaderMutation;
 use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
 use envoy_types::pb::envoy::config::core::v3::{HeaderValue, HeaderValueOption};
+use smallvec::SmallVec;
+use std::borrow::Cow;
+
+/// The formatted values of one level's headers to add, before they change the map.
+type Values<'a> = SmallVec<[(&'a Vec<u8>, Cow<'a, [u8]>); 4]>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppendAction {
@@ -183,15 +188,15 @@ impl HeaderToAdd {
     {
       return;
     }
-    let current = headers.clone();
+    let current: &HeaderMap = headers;
     let mut ctx = *base;
     match kind {
-      HeaderKind::RequestHeaders => ctx.request_headers = Some(&current),
-      HeaderKind::ResponseHeaders => ctx.response_headers = Some(&current),
-      HeaderKind::ResponseTrailers => ctx.response_trailers = Some(&current),
+      HeaderKind::RequestHeaders => ctx.request_headers = Some(current),
+      HeaderKind::ResponseHeaders => ctx.response_headers = Some(current),
+      HeaderKind::ResponseTrailers => ctx.response_trailers = Some(current),
       HeaderKind::RequestTrailers => {},
     }
-    let value = self.value.format(&ctx);
+    let value = self.value.format_cow(&ctx);
     if value.is_empty() && !self.keep_empty_value {
       return;
     }
@@ -250,29 +255,29 @@ impl HeaderMutations {
     for name in &self.remove {
       headers.remove(name);
     }
-    let current = headers.clone();
+    let current: &HeaderMap = headers;
     let ctx = Context {
-      request_headers: Some(request.unwrap_or(&current)),
-      response_headers: request.map(|_| &current).filter(|_| formats_target),
+      request_headers: Some(request.unwrap_or(current)),
+      response_headers: request.map(|_| current).filter(|_| formats_target),
       info: *info,
       ..Context::default()
     };
-    let mut overwrite = Vec::new();
-    let mut append = Vec::new();
+    let mut overwrite: Values = SmallVec::new();
+    let mut append: Values = SmallVec::new();
     for h in &self.add {
-      let value = h.value.format(&ctx);
+      let value = h.value.format_cow(&ctx);
       if value.is_empty() && !h.keep_empty_value {
         continue;
       }
       match h.action {
         AppendAction::AppendIfExistsOrAdd => append.push((&h.key, value)),
         AppendAction::AddIfAbsent => {
-          if !headers.contains(&h.key) {
+          if !current.contains(&h.key) {
             append.push((&h.key, value));
           }
         },
         AppendAction::OverwriteIfExists => {
-          if headers.contains(&h.key) {
+          if current.contains(&h.key) {
             overwrite.push((&h.key, value));
           }
         },

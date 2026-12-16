@@ -24,8 +24,44 @@ use crate::filter::{
 use crate::headers::HeaderMap;
 use crate::stream::{BodyKind, Direction, HeaderKind, LocalReplyRequest, Resume, StreamState};
 
-/// What a chain call produced.
-pub type Outputs = Vec<ChainOutput>;
+/// What a chain call produced, most often one output, which it holds without allocating.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Outputs(smallvec::SmallVec<[ChainOutput; 2]>);
+
+impl Outputs {
+  pub fn new() -> Self {
+    Self::default()
+  }
+}
+
+impl std::ops::Deref for Outputs {
+  type Target = smallvec::SmallVec<[ChainOutput; 2]>;
+
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
+impl std::ops::DerefMut for Outputs {
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.0
+  }
+}
+
+impl IntoIterator for Outputs {
+  type Item = ChainOutput;
+  type IntoIter = smallvec::IntoIter<[ChainOutput; 2]>;
+
+  fn into_iter(self) -> Self::IntoIter {
+    self.0.into_iter()
+  }
+}
+
+impl PartialEq<Vec<ChainOutput>> for Outputs {
+  fn eq(&self, other: &Vec<ChainOutput>) -> bool {
+    self.0.as_slice() == other.as_slice()
+  }
+}
 
 /// What reached the end of the chain, for the connection to send on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +87,7 @@ pub enum ChainOutput {
   /// A filter recreated the stream, with the response headers to log and the request body
   /// filters buffered.
   Recreate {
-    response: Option<HeaderMap>,
+    response: Option<Box<HeaderMap>>,
     body: Vec<u8>,
   },
   /// A buffer a filter streams in `direction` went over the limit, or drained to half of it after.
@@ -162,9 +198,12 @@ impl DirState {
   }
 }
 
+/// A stream's filters, held without allocating for the first few.
+pub type Filters = smallvec::SmallVec<[Box<dyn HttpFilter>; 4]>;
+
 pub struct FilterChain {
   state: StreamState,
-  filters: Vec<Box<dyn HttpFilter>>,
+  filters: Filters,
   decode: DirState,
   encode: DirState,
   local_reply_status: Option<u32>,
@@ -176,11 +215,12 @@ pub struct FilterChain {
   /// A filter sent its own response headers, and whether its response has ended since.
   own_response: Option<bool>,
   /// The watermarks of the filters' buffers, for the next output.
-  watermarks: Outputs,
+  watermarks: Vec<ChainOutput>,
 }
 
 impl FilterChain {
-  pub fn new(state: StreamState, filters: Vec<Box<dyn HttpFilter>>) -> Self {
+  pub fn new(state: StreamState, filters: impl Into<Filters>) -> Self {
+    let filters = filters.into();
     let n = filters.len();
     Self {
       state,
@@ -265,7 +305,7 @@ impl FilterChain {
 
   /// Runs pending continue requests and local replies that filters made outside of a chain call.
   pub fn poll(&mut self) -> Outputs {
-    let mut out = Vec::new();
+    let mut out = Outputs::new();
     if !self.reset {
       self.settle(Flow::Continue, &mut out);
     }
@@ -275,7 +315,7 @@ impl FilterChain {
   /// Runs the `on_scheduled` hook of the filter at `filter` for an event committed to one of its
   /// schedulers, and whatever it asks for.
   pub fn on_scheduled(&mut self, filter: usize, event_id: u64) -> Outputs {
-    let mut out = Vec::new();
+    let mut out = Outputs::new();
     if self.reset || self.state.completed || filter >= self.filters.len() {
       return out;
     }
@@ -299,7 +339,7 @@ impl FilterChain {
     filter: usize,
     hook: impl FnOnce(&mut dyn HttpFilter, &mut dyn FilterCallbacks),
   ) -> Outputs {
-    let mut out = Vec::new();
+    let mut out = Outputs::new();
     if self.reset || self.state.completed || filter >= self.filters.len() {
       return out;
     }
@@ -331,7 +371,7 @@ impl FilterChain {
   }
 
   fn run(&mut self, dir: Direction, frame: Frame) -> Outputs {
-    let mut out = Vec::new();
+    let mut out = Outputs::new();
     if self.reset || self.dir(dir).aborted || self.dir(dir).end_emitted {
       return out;
     }
@@ -364,7 +404,10 @@ impl FilterChain {
           .filter_map(|h| h.data.take())
           .flat_map(|(data, _)| data.into_vec())
           .collect();
-        out.push(ChainOutput::Recreate { response, body });
+        out.push(ChainOutput::Recreate {
+          response: response.map(Box::new),
+          body,
+        });
         return;
       }
       if flow == Flow::Abort || self.state.local_reply.is_some() {
@@ -868,7 +911,7 @@ impl FilterChain {
   }
 
   fn flush_watermarks(&mut self, out: &mut Outputs) {
-    out.append(&mut self.watermarks);
+    out.extend(self.watermarks.drain(..));
     let raised = self.state.filter_watermarks.drain(..);
     out.extend(raised.map(|(direction, above)| ChainOutput::Watermark { direction, above }));
   }
@@ -1466,7 +1509,7 @@ mod tests {
       ..Default::default()
     };
     let names = ["a", "b", "c", "d"];
-    let filters = scripts
+    let filters: Filters = scripts
       .into_iter()
       .enumerate()
       .map(|(i, script)| {

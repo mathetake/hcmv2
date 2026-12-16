@@ -179,14 +179,14 @@ impl Wire {
 
   /// What to write: the frames and the bodies in them go out as one write, which shares the
   /// bodies and the frames' heads in one buffer.
-  pub(super) fn take(&mut self) -> Vec<Body> {
+  pub(super) fn take(&mut self) -> SmallVec<[Body; 1]> {
     self.data = None;
     let out = std::mem::take(&mut self.out);
     if self.pieces.is_empty() {
       return if out.is_empty() {
-        Vec::new()
+        SmallVec::new()
       } else {
-        vec![Body::Owned(out)]
+        smallvec::smallvec![Body::Owned(out)]
       };
     }
     let out = Bytes::from(out);
@@ -198,7 +198,7 @@ impl Wire {
       parts.extend(piece.into_parts().map(Body::into_bytes));
     }
     parts.push(out.slice(at ..));
-    vec![Body::from_parts(parts)]
+    smallvec::smallvec![Body::from_parts(parts)]
   }
 }
 
@@ -261,7 +261,7 @@ pub struct Http2Server {
   /// The flush timers to start, with their timeouts, and to stop, since they were last taken.
   flush_timers: (Vec<(StreamId, u64)>, Vec<StreamId>),
   /// What became of the ends of streams, since it was last taken.
-  stream_ends: Vec<(StreamId, StreamEnd)>,
+  stream_ends: SmallVec<[(StreamId, StreamEnd); 4]>,
 }
 
 impl Http2Server {
@@ -301,7 +301,7 @@ impl Http2Server {
       received_frames: false,
       received_ping_ack: false,
       flush_timers: Default::default(),
-      stream_ends: Vec::new(),
+      stream_ends: SmallVec::new(),
     };
     server.recv_window = server.initial_connection_window;
     let mut params: SmallVec<[(u16, u32); 6]> = SmallVec::new();
@@ -1109,7 +1109,7 @@ impl Http2Server {
   /// became of their end. One held back gets a flush timer, as Envoy's codec's `onLocalEndStream`
   /// does with pending data, unless its request is still going: Envoy's codec then resets it at its
   /// next write, as the connection manager asked.
-  pub fn take_pieces(&mut self) -> Vec<Body> {
+  pub fn take_pieces(&mut self) -> SmallVec<[Body; 1]> {
     for id in std::mem::take(&mut self.unwritten_ends) {
       let Some(s) = self
         .streams
@@ -1154,7 +1154,7 @@ impl Http2Server {
   }
 
   /// What became of the ends of streams whose response ended, since this was last called.
-  pub fn take_stream_ends(&mut self) -> Vec<(StreamId, StreamEnd)> {
+  pub fn take_stream_ends(&mut self) -> SmallVec<[(StreamId, StreamEnd); 4]> {
     std::mem::take(&mut self.stream_ends)
   }
 
@@ -2836,7 +2836,7 @@ mod tests {
     assert_eq!(out.len(), 2);
     assert_eq!((out[1].kind, out[1].flags), (DATA, 0));
     assert_eq!(out[1].payload, b"0123456789");
-    assert_eq!(r.server.take_stream_ends(), [(1, StreamEnd::Held)]);
+    assert_eq!(r.server.take_stream_ends()[..], [(1, StreamEnd::Held)]);
     assert_eq!(r.server.take_flush_timers(), (vec![(1, 50)], vec![]));
     assert!(!r.server.has_stream(1));
     r.send(&frame(WINDOW_UPDATE, 0, 1, &[0, 0, 0, 10]));
@@ -2847,7 +2847,7 @@ mod tests {
     let out = r.out();
     assert_eq!((out[0].kind, out[0].flags), (DATA, END_STREAM));
     assert_eq!(out[0].payload, b"klmno");
-    assert_eq!(r.server.take_stream_ends(), [(1, StreamEnd::Written)]);
+    assert_eq!(r.server.take_stream_ends()[..], [(1, StreamEnd::Written)]);
     assert_eq!(r.server.take_flush_timers(), (vec![], vec![1]));
     assert_eq!(r.server.ending(), 0);
   }
@@ -2998,7 +2998,7 @@ mod tests {
     let out = r.out();
     assert_eq!(out[0].flags, END_STREAM | END_HEADERS);
     assert_eq!(rst(&out, 1), Some(NO_ERROR));
-    assert_eq!(r.server.take_stream_ends(), [(1, StreamEnd::Written)]);
+    assert_eq!(r.server.take_stream_ends()[..], [(1, StreamEnd::Written)]);
     // What comes on the stream after is dropped.
     r.send(&frame(DATA, END_STREAM, 1, b"late"));
     assert!(r.events().is_empty());
@@ -3016,7 +3016,7 @@ mod tests {
     r.server.encode_data_owned(1, b"ab".to_vec(), true);
     let out = r.out();
     assert_eq!(rst(&out, 1), Some(INTERNAL_ERROR));
-    assert_eq!(r.server.take_stream_ends(), [(1, StreamEnd::Held)]);
+    assert_eq!(r.server.take_stream_ends()[..], [(1, StreamEnd::Held)]);
     assert_eq!(r.server.ending(), 0);
   }
 
@@ -3034,7 +3034,7 @@ mod tests {
     r.server.take_stream_ends();
     r.server.flush_timeout(1);
     assert_eq!(rst(&r.out(), 1), Some(INTERNAL_ERROR));
-    assert_eq!(r.server.take_stream_ends(), [(1, StreamEnd::Reset)]);
+    assert_eq!(r.server.take_stream_ends()[..], [(1, StreamEnd::Reset)]);
     assert_eq!(r.server.take_counts().tx_flush_timeout, 1);
     // Not twice.
     r.server.flush_timeout(1);

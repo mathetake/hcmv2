@@ -128,7 +128,7 @@ impl Connection {
     let id = self.next_upstream_id;
     self.actions.push(Action::UpstreamConnect {
       id,
-      cluster: request.cluster.clone(),
+      cluster: request.cluster.as_str().into(),
       options: Box::default(),
     });
     self.callouts.push(Callout {
