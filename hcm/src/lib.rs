@@ -83,7 +83,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use timers::{TimerService, Wake};
+use timers::Wake;
 
 declare_network_filter_init_functions!(init, new_network_filter_config);
 
@@ -191,8 +191,6 @@ fn take_read<ENF: EnvoyNetworkFilter>(
 fn owned_write(bytes: &Body) -> bool {
   !matches!(bytes, Body::Owned(_)) || bytes.len() >= OWNED_WRITE
 }
-
-const TIMERS_DUE: u64 = u64::MAX - 1;
 
 struct HcmConfig {
   shared: Arc<Shared>,
@@ -696,12 +694,10 @@ impl HcmFilter {
     }
   }
 
-  /// Sets the timer service's timer for the connection to `at`.
+  /// Sets the filter's Envoy timer to `at`.
   fn arm_timer<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, at: Instant) {
-    let waker = self.waker(envoy);
-    let after = at.saturating_duration_since(Instant::now());
-    let handle = TimerService::global().schedule(after, waker, TIMERS_DUE);
-    self.timers.armed(handle, at);
+    envoy.enable_timer(at.saturating_duration_since(Instant::now()));
+    self.timers.armed(at);
   }
 
   /// Carries out the actions, and the actions that carrying them out leads to, in order.
@@ -847,10 +843,7 @@ impl HcmFilter {
         },
         Action::SetTimer { token, ms } => {
           let at = Instant::now() + Duration::from_millis(ms);
-          if let Some((at, replaced)) = self.timers.set(token, at) {
-            if let Some(handle) = replaced {
-              TimerService::global().cancel(handle);
-            }
+          if let Some(at) = self.timers.set(token, at) {
             self.arm_timer(envoy, at);
           }
           vec![]
@@ -1239,26 +1232,16 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
         self.connection.on_filter_events()
       });
       self.run(envoy, actions);
-      return;
-    }
-    if event_id == TIMERS_DUE {
-      for token in self.timers.due(Instant::now()) {
-        let actions = scoped(envoy, &self.upstreams, || self.connection.on_timer(token));
-        self.run(envoy, actions);
-      }
-      if let Some(at) = self.timers.earliest() {
-        self.arm_timer(envoy, at);
-      }
     }
   }
-}
 
-impl Drop for HcmFilter {
-  /// The SDK drops the filter without `on_destroy`, after the close event ended the connection:
-  /// the timer service's timer for it goes here, rather than firing for nothing later.
-  fn drop(&mut self) {
-    if let Some(handle) = self.timers.take_armed() {
-      TimerService::global().cancel(handle);
+  fn on_timer(&mut self, envoy: &mut ENF) {
+    for token in self.timers.due(Instant::now()) {
+      let actions = scoped(envoy, &self.upstreams, || self.connection.on_timer(token));
+      self.run(envoy, actions);
+    }
+    if let Some(at) = self.timers.earliest() {
+      self.arm_timer(envoy, at);
     }
   }
 }
@@ -1601,23 +1584,6 @@ mod tests {
       Pooled::Mismatched
     ));
     assert!(Pooled::of(None, true).session().is_none());
-  }
-
-  #[test]
-  fn a_dropped_filter_cancels_its_timer() {
-    struct Nothing;
-    impl Wake for Nothing {
-      fn wake(&self, _event_id: u64) {}
-    }
-    let c = HcmConfig::new(&hcm(vec![]), &Default::default()).unwrap();
-    let mut filter = c.filter();
-    let waker: Arc<dyn Wake> = Arc::new(Nothing);
-    let after = Duration::from_secs(60);
-    let handle = TimerService::global().schedule(after, waker.clone(), TIMERS_DUE);
-    filter.timers.armed(handle, Instant::now() + after);
-    assert_eq!(Arc::strong_count(&waker), 2);
-    drop(filter);
-    assert_eq!(Arc::strong_count(&waker), 1);
   }
 
   #[test]

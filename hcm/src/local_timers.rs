@@ -1,6 +1,6 @@
-//! A connection's timers, kept on its own: the timer service, which is shared and locked, holds
-//! one timer per connection, for its earliest deadline, and sets it only when a new deadline comes
-//! before it. Most timers end canceled, so most never reach the service.
+//! A connection's timers, kept on its own: the network filter's one Envoy timer is set for the
+//! earliest deadline, and set again only when a new deadline comes before it. Most timers end
+//! canceled, so most never reach Envoy.
 
 use crate::id_map::IdMap;
 use std::cmp::Reverse;
@@ -13,25 +13,25 @@ pub struct LocalTimers {
   live: IdMap<u64, Instant>,
   /// The deadlines, with those of canceled timers until they come up or the heap is rebuilt.
   heap: BinaryHeap<Reverse<(Instant, u64)>>,
-  /// The service's timer for this connection: its handle and deadline.
-  armed: Option<(u64, Instant)>,
+  /// The deadline Envoy's timer is set to.
+  armed: Option<Instant>,
 }
 
 impl LocalTimers {
-  /// Starts the timer `token` for `at`. Returns the deadline the service's timer must be set to,
-  /// and the handle of the one it replaces, if this deadline is the earliest.
-  pub fn set(&mut self, token: u64, at: Instant) -> Option<(Instant, Option<u64>)> {
+  /// Starts the timer `token` for `at`. Returns the deadline Envoy's timer must be set to, if this
+  /// deadline is the earliest.
+  pub fn set(&mut self, token: u64, at: Instant) -> Option<Instant> {
     self.live.insert(token, at);
     self.heap.push(Reverse((at, token)));
     match self.armed {
-      Some((_, armed)) if armed <= at => None,
-      _ => Some((at, self.armed.take().map(|(handle, _)| handle))),
+      Some(armed) if armed <= at => None,
+      _ => Some(at),
     }
   }
 
-  /// Records the service's timer for the deadline `at`.
-  pub fn armed(&mut self, handle: u64, at: Instant) {
-    self.armed = Some((handle, at));
+  /// Records that Envoy's timer is set to `at`.
+  pub fn armed(&mut self, at: Instant) {
+    self.armed = Some(at);
   }
 
   pub fn cancel(&mut self, token: u64) {
@@ -49,7 +49,7 @@ impl LocalTimers {
     self.live.contains_key(&token)
   }
 
-  /// The service's timer fired: the tokens whose deadlines have come, which end.
+  /// Envoy's timer fired: the tokens whose deadlines have come, which end.
   pub fn due(&mut self, now: Instant) -> Vec<u64> {
     self.armed = None;
     let mut due = Vec::new();
@@ -67,7 +67,7 @@ impl LocalTimers {
     due
   }
 
-  /// The deadline the service's timer is to be set to after it fired, if any timer is going.
+  /// The deadline Envoy's timer is to be set to after it fired, if any timer is going.
   pub fn earliest(&mut self) -> Option<Instant> {
     while let Some(&Reverse((at, token))) = self.heap.peek() {
       if self.live.get(&token) == Some(&at) {
@@ -76,13 +76,6 @@ impl LocalTimers {
       self.heap.pop();
     }
     None
-  }
-
-  /// The handle of the service's timer, which goes with the connection.
-  pub fn take_armed(&mut self) -> Option<u64> {
-    self.live.clear();
-    self.heap.clear();
-    self.armed.take().map(|(handle, _)| handle)
   }
 }
 
@@ -96,14 +89,14 @@ mod tests {
   }
 
   #[test]
-  fn only_an_earlier_deadline_sets_the_service_timer() {
+  fn only_an_earlier_deadline_sets_the_envoy_timer() {
     let base = Instant::now();
     let mut t = LocalTimers::default();
-    assert_eq!(t.set(1, at(base, 100)), Some((at(base, 100), None)));
-    t.armed(7, at(base, 100));
+    assert_eq!(t.set(1, at(base, 100)), Some(at(base, 100)));
+    t.armed(at(base, 100));
     assert_eq!(t.set(2, at(base, 200)), None);
     assert_eq!(t.set(3, at(base, 100)), None);
-    assert_eq!(t.set(4, at(base, 50)), Some((at(base, 50), Some(7))));
+    assert_eq!(t.set(4, at(base, 50)), Some(at(base, 50)));
   }
 
   #[test]
@@ -111,13 +104,13 @@ mod tests {
     let base = Instant::now();
     let mut t = LocalTimers::default();
     t.set(1, at(base, 10));
-    t.armed(1, at(base, 10));
+    t.armed(at(base, 10));
     t.set(2, at(base, 20));
     t.cancel(1);
     assert!(!t.is_live(1));
     assert_eq!(t.due(at(base, 15)), Vec::<u64>::new());
     assert_eq!(t.earliest(), Some(at(base, 20)));
-    assert_eq!(t.set(3, at(base, 30)), Some((at(base, 30), None)));
+    assert_eq!(t.set(3, at(base, 30)), Some(at(base, 30)));
     assert_eq!(t.due(at(base, 40)), [2, 3]);
     assert_eq!(t.earliest(), None);
   }
@@ -142,16 +135,5 @@ mod tests {
       t.cancel(token);
     }
     assert!(t.heap.len() < 200, "{}", t.heap.len());
-  }
-
-  #[test]
-  fn taking_the_service_timer_ends_every_timer() {
-    let base = Instant::now();
-    let mut t = LocalTimers::default();
-    t.set(1, at(base, 10));
-    t.armed(9, at(base, 10));
-    assert_eq!(t.take_armed(), Some(9));
-    assert!(!t.is_live(1));
-    assert_eq!(t.earliest(), None);
   }
 }

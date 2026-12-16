@@ -1,6 +1,7 @@
-//! Timers for network filters, which have no timer ABI. One thread for the module sleeps until the
-//! earliest deadline, then wakes the timer's filter through the filter's scheduler, so the timer
-//! fires on the filter's worker thread.
+//! Timers for the HTTP filters that delay a stream or time out a call, which have no timer ABI.
+//! One thread for the module sleeps until the earliest deadline, then wakes the timer's filter
+//! through the filter's scheduler, so the timer fires on the filter's worker thread. The
+//! connections' own timers are the network filters' Envoy timers instead.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
