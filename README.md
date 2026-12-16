@@ -57,27 +57,27 @@ HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compa
 
 | Request | HTTP/1.1, 16 connections | HTTP/2, 4 connections x 8 streams |
 |---|---|---|
-| GET, 2-byte response | 1.50x | 1.51x |
-| 30 extra headers | 1.48x | 1.49x |
-| 8 KB cookie | 1.52x | 1.47x |
-| 4 KiB response | 1.42x | 1.29x |
-| 64 KiB response | 1.32x | 1.27x |
-| 1 MiB response | 1.08x | 1.11x |
-| 1 KiB request body | 1.46x | 1.39x |
-| 64 KiB request body | 1.24x | 1.31x |
-| 1 MiB request body | 1.08x | 1.13x |
+| GET, 2-byte response | 1.53x | 1.50x |
+| 30 extra headers | 1.49x | 1.53x |
+| 8 KB cookie | 1.59x | 1.49x |
+| 4 KiB response | 1.48x | 1.50x |
+| 64 KiB response | 1.33x | 1.30x |
+| 1 MiB response | 1.10x | 1.09x |
+| 1 KiB request body | 1.46x | 1.41x |
+| 64 KiB request body | 1.28x | 1.35x |
+| 1 MiB request body | 1.08x | 1.12x |
 
 | Other loads | v2 / v1 |
 |---|---|
-| HTTP/1.1, 1 connection | 1.47x |
-| HTTP/1.1, 64 connections | 1.48x |
-| HTTP/1.1, a new connection per request | 1.12x |
-| HTTP/2, 1 connection, 1 stream | 1.41x |
-| HTTP/2, 1 connection, 100 streams | 1.37x |
-| gRPC unary | 1.69x |
-| gRPC client streaming, 10 messages | 1.66x |
-| gRPC server streaming, 10 messages | 1.75x |
-| gRPC bidirectional streaming, 10 messages each way | 1.68x |
+| HTTP/1.1, 1 connection | 1.49x |
+| HTTP/1.1, 64 connections | 1.57x |
+| HTTP/1.1, a new connection per request | 1.31x |
+| HTTP/2, 1 connection, 1 stream | 1.45x |
+| HTTP/2, 1 connection, 100 streams | 1.42x |
+| gRPC unary | 1.73x |
+| gRPC client streaming, 10 messages | 1.70x |
+| gRPC server streaming, 10 messages | 1.71x |
+| gRPC bidirectional streaming, 10 messages each way | 1.72x |
 
 `many_workers` runs Envoy in a cgroup of its own with a worker for each of its 8 CPUs, and the load in
 another cgroup on 32 other CPUs, with 32 connections per worker (Envoy's exact connection balance).
@@ -89,12 +89,12 @@ v1 and v2 share the one Envoy, so they have the same workers and CPUs.
 
 | Request, 8 workers | HTTP/1.1, 256 connections | HTTP/2, 32 connections x 8 streams |
 |---|---|---|
-| GET, 2-byte response | 1.46x | 1.41x |
-| 4 KiB response | 1.44x | 1.40x |
-| 64 KiB response | 1.30x | 1.28x |
-| 64 KiB request body | 1.35x | 1.34x |
-| A new connection per request | 1.27x | - |
-| gRPC unary | - | 1.59x |
+| GET, 2-byte response | 1.48x | 1.44x |
+| 4 KiB response | 1.45x | 1.42x |
+| 64 KiB response | 1.29x | 1.27x |
+| 64 KiB request body | 1.34x | 1.32x |
+| A new connection per request | 1.29x | - |
+| gRPC unary | - | 1.62x |
 
 ## Configuration
 
