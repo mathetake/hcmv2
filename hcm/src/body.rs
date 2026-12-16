@@ -71,8 +71,9 @@ impl Drop for LentChunk {
   }
 }
 
-/// How many chunks a read has at most for [`Lent::find`] to look through each of them.
-const SCANNED: usize = 16;
+/// How many chunks a read has at most for [`Lent::find`] to look through them rather than sort
+/// them.
+const SCANNED: usize = 64;
 
 /// The read being handled, which pieces are lent from.
 struct Lent {
@@ -126,11 +127,13 @@ impl Lent {
     Some(index)
   }
 
-  /// [`Lent::find`] through each chunk, as a read of a few chunks is cheaper to look through than
-  /// to sort.
+  /// [`Lent::find`] through each chunk from the last one a piece was in, as pieces mostly come in
+  /// the order of the chunks and a read of a few chunks is cheaper to look through than to sort.
   fn scan(&self, at: usize, end: usize) -> Option<usize> {
+    let hint = self.hint.get().min(self.chunks.len());
     let mut ending = None;
-    for (index, &(start, len)) in self.chunks.iter().enumerate() {
+    for index in (hint .. self.chunks.len()).chain(0 .. hint) {
+      let (start, len) = self.chunks[index];
       if len > 0 && start <= at && end <= start + len {
         if at < start + len {
           return Some(index);
@@ -894,7 +897,7 @@ pub(crate) mod tests {
     let buf = [0u8; 400];
     let at = |i: usize| buf.as_ptr() as usize + i;
     // Chunks of ten bytes, from the last to the first, and an empty one between each.
-    let chunks: Vec<(*const u8, usize)> = (0 .. 20)
+    let chunks: Vec<(*const u8, usize)> = (0 .. 40)
       .rev()
       .flat_map(|i| [(buf[i * 10 ..].as_ptr(), 10), (buf[i * 10 ..].as_ptr(), 0)])
       .collect();
@@ -902,16 +905,16 @@ pub(crate) mod tests {
     let lent = Lent::new(ReadSource::Downstream, &chunks);
     let found: Vec<Option<usize>> = [
       (0, 5),
-      (195, 200),
+      (395, 400),
       (10, 10),
-      (200, 200),
+      (400, 400),
       (55, 65),
-      (200, 201),
+      (400, 401),
     ]
     .iter()
     .map(|&(a, b)| lent.find(at(a), at(b)))
     .collect();
-    assert_eq!(found, [Some(38), Some(0), Some(36), Some(0), None, None]);
+    assert_eq!(found, [Some(78), Some(0), Some(76), Some(0), None, None]);
   }
 
   #[test]
