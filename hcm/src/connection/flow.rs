@@ -3,7 +3,7 @@
 //! while the downstream connection's write buffer is over its high watermark, and reads from the
 //! downstream stop while an upstream connection's write buffer is.
 
-use super::{Action, ClusterStat, Connection, RouterStat, UpstreamId};
+use super::{Action, ClusterStat, Connection, RouterStat, Upstream, UpstreamId};
 use crate::codec::stream::EndedTries;
 use crate::stats::Stat;
 use crate::stream::Direction;
@@ -27,7 +27,100 @@ pub(super) struct Flow {
   done: bool,
 }
 
+/// The request body a try's upstream request holds until its connection is ready, or until the
+/// upstream accepts its upgrade: the upstream filter manager's buffered request data, whose high
+/// watermark is the stream's buffer limit.
+#[derive(Default)]
+pub(super) struct HeldRequest {
+  id: UpstreamId,
+  bytes: u64,
+  /// The connection pool has the try wait for its connection. Until it says so, the connection
+  /// may be one it has at hand, which the router gets before it sends any of the body.
+  pending: bool,
+  /// The cluster charged for the backup of a body over the limit.
+  backed_up: Option<Arc<str>>,
+}
+
 impl Connection {
+  /// The try's upstream request holds `len` more bytes of the request body if its connection is
+  /// not ready or it waits for the upstream to accept an upgrade.
+  pub(super) fn hold_request_body(&mut self, len: u64) {
+    let Some(stream) = self.stream.as_ref() else {
+      return;
+    };
+    let id = match self.upstream {
+      Upstream::Connecting { id, .. } => id,
+      Upstream::Ready { id } if stream.held.is_some() => id,
+      _ => return,
+    };
+    self.held_request_of(id).bytes += len;
+    self.back_up_held_request();
+  }
+
+  /// The connection pool has the try `id` wait for its connection: the body sent to it so far is
+  /// held.
+  pub(super) fn hold_request_pending(&mut self, id: UpstreamId) {
+    self.held_request_of(id).pending = true;
+    self.back_up_held_request();
+  }
+
+  fn held_request_of(&mut self, id: UpstreamId) -> &mut HeldRequest {
+    if self.held_request.id != id {
+      self.release_request_body();
+      self.held_request.id = id;
+    }
+    &mut self.held_request
+  }
+
+  /// Over the limit, the held body's backup stops reads from the downstream,
+  /// `disableDataFromDownstreamForFlowControl`.
+  fn back_up_held_request(&mut self) {
+    let Some(stream) = self.stream.as_ref() else {
+      return;
+    };
+    let h = &self.held_request;
+    let held = h.pending || matches!(self.upstream, Upstream::Ready { .. });
+    let limit = stream.upstream_buffer_limit;
+    if !held || h.backed_up.is_some() || limit == 0 || h.bytes <= limit {
+      return;
+    }
+    let Some((_, cluster)) = stream.forwarded.as_ref() else {
+      return;
+    };
+    let cluster = cluster.clone();
+    self.held_request.backed_up = Some(cluster.clone());
+    self.flow_stat(cluster, ClusterStat::FlowControlBackedUp);
+    self.downstream_read_disable(true);
+  }
+
+  /// The upstream request let go of the request body it held, `requestDataDrained`, or is gone,
+  /// `UpstreamRequest::cleanUp`: the reads its backup stopped go on.
+  fn release_request_body(&mut self) {
+    if let Some(cluster) = std::mem::take(&mut self.held_request).backed_up {
+      self.flow_stat(cluster, ClusterStat::FlowControlDrained);
+      self.downstream_read_disable(false);
+    }
+  }
+
+  /// Lets go of the request body held for a try whose connection is ready with no upgrade to wait
+  /// for, or that is gone.
+  pub(super) fn settle_held_request(&mut self) {
+    if self.held_request.bytes == 0 {
+      return;
+    }
+    let id = self.held_request.id;
+    let holding = match self.upstream {
+      Upstream::Connecting { id: current, .. } => current == id,
+      Upstream::Ready { id: current } => {
+        current == id && self.stream.as_ref().is_some_and(|s| s.held.is_some())
+      },
+      Upstream::None => false,
+    };
+    if !holding {
+      self.release_request_body();
+    }
+  }
+
   /// The try on `id` is ready, `addDownstreamWatermarkCallbacks`: it hears of the downstream
   /// connection's backup that is going on.
   pub(super) fn flow_begin(&mut self, id: UpstreamId) {

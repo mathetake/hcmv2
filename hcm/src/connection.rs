@@ -528,6 +528,9 @@ struct ActiveStream {
   kept_body: Option<Body>,
   kept_frames: bool,
   buffer_limit: u64,
+  /// The stream's buffer limit as the router leaves it, the high watermark of the request body
+  /// its upstream request holds; 0 for none.
+  upstream_buffer_limit: u64,
   /// The router's `attempt_count_`.
   attempt: u32,
   /// A retry waits for its backoff; the request has no upstream meanwhile.
@@ -717,6 +720,7 @@ pub struct Connection {
   send_above: bool,
   /// The flow control of the tries' upstream connections.
   flows: smallvec::SmallVec<[flow::Flow; 1]>,
+  held_request: flow::HeldRequest,
   /// The read disables of the request watermarks the filters and their buffers raised.
   filter_read_disables: u32,
   /// The response watermarks the filters and their buffers raised,
@@ -867,6 +871,7 @@ impl Connection {
       filter_read_disables: 0,
       encoder_filter_aboves: 0,
       flows: smallvec::SmallVec::new(),
+      held_request: flow::HeldRequest::default(),
     }
   }
 
@@ -1464,6 +1469,7 @@ impl Connection {
   pub fn on_upstream_pending(&mut self, id: UpstreamId) -> Vec<Action> {
     if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       self.begin_try(id);
+      self.hold_request_pending(id);
     }
     self.connect_began(id);
     self.take_actions()
@@ -2247,6 +2253,7 @@ impl Connection {
     if self.client.is_http2() {
       self.take_send_backups();
     }
+    self.settle_held_request();
     self.end_flows();
     std::mem::take(&mut self.actions)
   }
@@ -2894,6 +2901,7 @@ impl Connection {
       kept_body: None,
       kept_frames: false,
       buffer_limit: 0,
+      upstream_buffer_limit: 0,
       attempt: 1,
       retry_pending: false,
       timeout_retry: false,
@@ -3391,6 +3399,7 @@ impl Connection {
       };
       let mut shadows = None;
       let mut shadow_write = None;
+      let mut body_len = 0;
       let mut pieces: Option<(smallvec::SmallVec<[Body; 4]>, Vec<u8>)> = None;
       let upstream = match output {
         ChainOutput::RequestHeaders { end_stream } => {
@@ -3475,11 +3484,13 @@ impl Connection {
               stream.kept_body =
                 (redirects || retry.as_ref().is_some_and(|r| r.enabled())).then(Body::default);
               stream.retry = retry;
-              stream.buffer_limit =
-                buffer_limit.unwrap_or(match stream.chain.state().buffer_limit {
-                  0 => u64::MAX,
-                  limit => limit,
-                });
+              let limit = stream.chain.state().buffer_limit;
+              stream.buffer_limit = buffer_limit.unwrap_or(match limit {
+                0 => u64::MAX,
+                limit => limit,
+              });
+              // The router raises the stream's buffer limit to the route's.
+              stream.upstream_buffer_limit = buffer_limit.map_or(limit, |route| route.max(limit));
             },
           }
           let requests = shadow_requests(&stream.routes, stream);
@@ -3566,6 +3577,7 @@ impl Connection {
           }
           if !retry_pending {
             let len = data.len() as u64;
+            body_len = len;
             if stream.held.is_some() {
               self
                 .client
@@ -3754,6 +3766,7 @@ impl Connection {
             },
           }
           self.half_close_tunnel();
+          self.hold_request_body(body_len);
         }
         if let Some((requests, end_stream, timeout_ms)) = shadows {
           self.start_shadows(requests, end_stream, timeout_ms);
@@ -5185,6 +5198,7 @@ impl Connection {
       self.send_upstream_body(piece);
     }
     self.send_upstream(tail);
+    self.hold_request_body(body_len);
     if !held {
       if let Some(r) = self
         .stream
@@ -20202,6 +20216,184 @@ mod tests {
       let a = c.on_upstream_data(1, OK, false);
       assert!(text(&a).contains(&"UPCLOSE2".to_string()), "{:?}", text(&a));
       assert_eq!(flow(&a), ["ENABLE", "mirror:FlowControlDrained"]);
+    }
+
+    const BODY_POST: &[u8] = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 20\r\n\r\n";
+
+    /// A connection with a buffer limit of `limit` bytes and a request whose body waits for its
+    /// connection.
+    fn connecting(
+      rc: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,
+      limit: u32,
+    ) -> Connection {
+      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
+      c.set_buffer_limit(limit);
+      assert_eq!(
+        text(&c.on_downstream_data(BODY_POST, false)),
+        ["CONNECT1:backend"]
+      );
+      c.on_upstream_pending(1);
+      c
+    }
+
+    /// The upstream request holds the body that comes before its connection is ready, as the
+    /// upstream filter manager buffers it: over the stream's buffer limit, its backup stops reads
+    /// from the downstream until the connection takes the body.
+    #[test]
+    fn a_request_body_waiting_for_its_connection_over_the_limit_stops_reads_until_it_goes() {
+      let mut c = connecting(route_to("backend"), 8);
+      assert_eq!(flow(&c.on_downstream_data(b"12345678", false)), NONE);
+      assert_eq!(
+        flow(&c.on_downstream_data(b"9", false)),
+        ["backend:FlowControlBackedUp", "DISABLE"]
+      );
+      assert_eq!(flow(&c.on_downstream_data(b"ab", false)), NONE);
+      let a = c.on_upstream_ready(1);
+      assert_eq!(flow(&a), ["backend:FlowControlDrained", "ENABLE"]);
+      assert!(text(&a)[0].ends_with("123456789ab"), "{:?}", text(&a));
+      assert_eq!(
+        flow(&c.on_downstream_data(b"cdefghijk", false)),
+        NONE,
+        "the connection takes the rest at once"
+      );
+    }
+
+    /// The router gets a connection the pool has at hand before it sends any of the body, so a
+    /// body that a filter lets go with the headers it stopped is held only once the pool has the
+    /// try wait.
+    #[test]
+    fn a_body_that_comes_with_its_headers_is_held_once_the_pool_has_the_try_wait() {
+      let continued = || {
+        let (mut c, _) = connection_with_routes(Behavior::Async, route_to("backend"));
+        c.set_buffer_limit(8);
+        let a = c.on_downstream_data(&[BODY_POST, b"123456789"].concat(), false);
+        assert!(
+          text(&a).contains(&"CONNECT1:backend".to_string()),
+          "{:?}",
+          text(&a)
+        );
+        assert!(
+          !flow(&a).iter().any(|f| f.starts_with("backend:")),
+          "not held yet: {:?}",
+          flow(&a)
+        );
+        c
+      };
+      let mut c = continued();
+      assert_eq!(flow(&c.on_upstream_ready(1)), NONE);
+
+      let mut c = continued();
+      assert_eq!(
+        flow(&c.on_upstream_pending(1)),
+        ["backend:FlowControlBackedUp", "DISABLE"]
+      );
+      assert_eq!(
+        flow(&c.on_upstream_ready(1)),
+        ["backend:FlowControlDrained", "ENABLE"]
+      );
+    }
+
+    #[test]
+    fn a_request_body_held_for_a_connection_that_fails_lets_reads_go_on() {
+      let mut c = connecting(route_to("backend"), 8);
+      c.on_downstream_data(b"123456789", false);
+      let a = c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+      let t = text(&a);
+      assert!(
+        t[0].starts_with("DOWN:HTTP/1.1 503 ") && t.contains(&"CLOSE_DELAYED".to_string()),
+        "{t:?}"
+      );
+      assert_eq!(
+        flow(&a),
+        ["backend:FlowControlDrained"],
+        "the closing downstream counts the resume only"
+      );
+    }
+
+    /// The router raises the stream's buffer limit to the route's, but never lowers it, and with
+    /// neither the held body has no limit.
+    #[test]
+    fn the_held_body_s_limit_is_the_route_s_when_it_is_higher() {
+      let mut c = connecting(buffer_limited(16), 8);
+      assert_eq!(
+        flow(&c.on_downstream_data(b"123456789abcdefg", false)),
+        NONE
+      );
+      assert_eq!(
+        flow(&c.on_downstream_data(b"h", false)),
+        ["backend:FlowControlBackedUp", "DISABLE"]
+      );
+
+      let mut c = connecting(buffer_limited(4), 8);
+      assert_eq!(flow(&c.on_downstream_data(b"12345678", false)), NONE);
+      assert_eq!(
+        flow(&c.on_downstream_data(b"9", false)),
+        ["backend:FlowControlBackedUp", "DISABLE"]
+      );
+
+      let mut c = connecting(route_to("backend"), 0);
+      assert_eq!(flow(&c.on_downstream_data(&[b'x'; 20], false)), NONE);
+      let mut c = connecting(buffer_limited(4), 0);
+      assert_eq!(
+        flow(&c.on_downstream_data(b"12345", false)),
+        ["backend:FlowControlBackedUp", "DISABLE"]
+      );
+    }
+
+    /// A retry's upstream request holds the body the router replays to it, as it holds what comes
+    /// after.
+    #[test]
+    fn a_retry_holds_the_body_it_replays() {
+      let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+      c.set_buffer_limit(8);
+      c.on_downstream_data(BODY_POST, false);
+      c.on_upstream_ready(1);
+      c.on_downstream_data(b"123456", false);
+      let a = c.on_upstream_data(1, UNAVAILABLE, false);
+      let [Action::SetTimer { token, .. }] = timers(&a)[..] else {
+        panic!("no backoff: {:?}", text(&a));
+      };
+      assert_eq!(text(&c.on_timer(token)), ["CONNECT2:backend"]);
+      c.on_upstream_pending(2);
+      assert_eq!(
+        flow(&c.on_downstream_data(b"abc", false)),
+        ["backend:FlowControlBackedUp", "DISABLE"]
+      );
+    }
+
+    /// What comes after an upgrade request waits for the upstream to accept it, held as a body
+    /// is: over the buffer limit, reads from the downstream stop until then.
+    #[test]
+    fn what_waits_for_an_upgrade_over_the_limit_stops_reads_until_it_is_accepted() {
+      let settings = Settings {
+        upgrades: vec![crate::upgrade::UpgradeConfig {
+          upgrade_type: "websocket".to_string(),
+          enabled: true,
+        }],
+        ..test_settings()
+      };
+      let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
+      c.set_buffer_limit(8);
+      c.on_downstream_data(
+        b"GET /ws HTTP/1.1\r\nhost: h\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\
+          sec-websocket-key: k\r\n\r\n",
+        false,
+      );
+      c.on_upstream_ready(1);
+      assert_eq!(flow(&c.on_downstream_data(b"12345678", false)), NONE);
+      assert_eq!(
+        flow(&c.on_downstream_data(b"9", false)),
+        ["backend:FlowControlBackedUp", "DISABLE"]
+      );
+      let switched =
+        b"HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n";
+      let a = c.on_upstream_data(1, switched, false);
+      assert_eq!(flow(&a), ["backend:FlowControlDrained", "ENABLE"]);
+      assert!(
+        text(&a).contains(&"UP1:123456789".to_string()),
+        "{:?}",
+        text(&a)
+      );
     }
 
     const LONG_POST: &[u8] = b"POST / HTTP/1.1
