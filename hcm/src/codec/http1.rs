@@ -740,14 +740,52 @@ impl Http1Server {
             Err(e) => return self.fail(e),
           }
         },
-        ServerState::Body(..) => match self.decode_body() {
-          Ok(true) => {},
-          Ok(false) => return None,
-          Err(e) => return self.fail(e),
+        ServerState::Body(..) => {
+          if let Some((stream, data)) = self.body_piece() {
+            return Some(ServerEvent::Data {
+              stream,
+              data,
+              end_stream: false,
+              more: false,
+            });
+          }
+          match self.decode_body() {
+            Ok(true) => {},
+            Ok(false) => return None,
+            Err(e) => return self.fail(e),
+          }
         },
         ServerState::WaitResponse(_) | ServerState::Closed => return None,
       }
     }
+  }
+
+  /// The next piece of a body as it is, what is lent or the first of `kept`, when only the body's
+  /// length frames it and more of it is to come: what decoding it would give, without its events.
+  fn body_piece(&mut self) -> Option<(StreamId, Body)> {
+    let ServerState::Body(id, decoder) = &mut self.state else {
+      return None;
+    };
+    if self.eof || !self.buf.is_empty() || !self.pending.is_empty() {
+      return None;
+    }
+    let len = match (self.lent.len(), self.kept.front()) {
+      (0, Some(first)) => first.len(),
+      (n, _) => n,
+    };
+    if len == 0 || !decoder.take_within(len) {
+      return None;
+    }
+    let piece = if self.lent.is_empty() {
+      Body::Shared(self.kept.pop_front()?)
+    } else if self.lent_kept {
+      self.lent_kept = false;
+      let first = self.kept.pop_front()?;
+      Body::Shared(first.slice_ref(std::mem::take(&mut self.lent)))
+    } else {
+      Body::lent(std::mem::take(&mut self.lent))
+    };
+    Some((*id, piece))
   }
 
   /// Decodes what it can of the body, and returns whether that got anywhere.
@@ -854,6 +892,10 @@ impl ServerCodec for Http1Server {
     } = &mut event
     {
       while !*end_stream {
+        if let Some((_, more)) = self.body_piece() {
+          data.append(more);
+          continue;
+        }
         if self.pending.is_empty() {
           match self.decode_body() {
             Ok(true) => continue,
@@ -1443,6 +1485,22 @@ impl Http1Client {
           true
         },
         ClientState::Body(decoder) => {
+          // A piece of a body only its length frames, when more of it is to come, goes on as it is.
+          if self.buf.is_empty()
+            && !self.eof
+            && !self.lent.is_empty()
+            && decoder.take_within(self.lent.len())
+          {
+            let data = Body::lent(std::mem::take(&mut self.lent));
+            push_merged(
+              &mut self.pending,
+              ClientEvent::Data {
+                data,
+                end_stream: false,
+              },
+            );
+            return true;
+          }
           let decoded = if self.buf.is_empty() {
             decoder
               .decode_lent(self.lent, None, self.eof)
@@ -2132,6 +2190,35 @@ mod tests {
   }
 
   #[test]
+  fn a_request_body_cut_short_by_a_close_in_a_read_of_pieces_fails_after_what_came() {
+    use crate::body::ReadSource::Downstream;
+    let head = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 20\r\n\r\nabcd".to_vec();
+    let (efgh, ijkl) = (b"efgh".to_vec(), b"ijkl".to_vec());
+    let reads: [&[u8]; 3] = [&head, &efgh, &ijkl];
+    let mut s = Http1Server::default();
+    let (events, _) = lending_reads(Downstream, &reads, || {
+      s.dispatch(&head, false);
+      s.dispatch(&efgh, false);
+      s.dispatch(&ijkl, true);
+      let events = drain(&mut s);
+      s.settle();
+      events
+    });
+    let kinds = server_kinds(&events);
+    assert_eq!(kinds[.. 2], ["headers(1)", "data(12,false)"], "{kinds:?}");
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+    assert!(kinds[2].starts_with("Error"), "{kinds:?}");
+    assert_eq!(
+      request_pieces(&events, &reads),
+      [vec![
+        ("abcd".to_string(), Some(0)),
+        ("efgh".to_string(), Some(1)),
+        ("ijkl".to_string(), Some(2))
+      ]]
+    );
+  }
+
+  #[test]
   fn a_request_body_read_at_once_comes_up_as_one_in_the_pieces_it_was_read_in() {
     use crate::body::ReadSource::Downstream;
     let decode = |reads: &[&[u8]], trailers: bool| {
@@ -2545,6 +2632,46 @@ mod tests {
     assert_eq!(got[1], "ef:true");
     assert_eq!(got[2], "gh:false");
     assert_eq!(got[4], "ij:false");
+  }
+
+  #[test]
+  fn a_response_body_cut_short_by_a_close_in_a_read_of_pieces_fails_after_what_came() {
+    use crate::body::ReadSource::Upstream;
+    let mut c = Http1Client::default();
+    request(
+      &mut c,
+      &[(":method", "GET"), (":path", "/"), (":authority", "h")],
+      true,
+    );
+    let head = b"HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\nabcd".to_vec();
+    let (efgh, ijkl) = (b"efgh".to_vec(), b"ijkl".to_vec());
+    let reads: [&[u8]; 3] = [&head, &efgh, &ijkl];
+    let (events, _) = lending_reads(Upstream(3), &reads, || {
+      c.dispatch(&head, false);
+      c.dispatch(&efgh, false);
+      c.dispatch(&ijkl, true);
+      drain_client(&mut c)
+    });
+    let kinds: Vec<String> = events
+      .iter()
+      .map(|e| match e {
+        ClientEvent::Headers { .. } => "headers".to_string(),
+        ClientEvent::Data { data, end_stream } => format!("data({},{end_stream})", data.len()),
+        other => format!("{other:?}"),
+      })
+      .collect();
+    assert_eq!(kinds[.. 2], ["headers", "data(12,false)"], "{kinds:?}");
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+    assert!(kinds[2].starts_with("Error"), "{kinds:?}");
+    assert_eq!(
+      response_pieces(&events, &reads),
+      [vec![
+        ("abcd".to_string(), Some(0)),
+        ("efgh".to_string(), Some(1)),
+        ("ijkl".to_string(), Some(2))
+      ]]
+    );
+    assert!(!c.reusable());
   }
 
   #[test]

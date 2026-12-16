@@ -121,6 +121,18 @@ impl BodyDecoder {
     matches!(self.state, State::Done)
   }
 
+  /// Takes `len` bytes of a body only its length frames, when more than them are to come: all a
+  /// decode of them would do, which then has nothing else to say of them.
+  pub fn take_within(&mut self, len: usize) -> bool {
+    match &mut self.state {
+      State::Length(remaining) if self.error.is_none() && *remaining > len as u64 => {
+        *remaining -= len as u64;
+        true
+      },
+      _ => false,
+    }
+  }
+
   /// Decodes as much of `buf` as possible, removing consumed bytes. `eof` reports that the peer
   /// closed its side, which ends an `UntilClose` body and truncates any other. As in Envoy's codec,
   /// a malformed body drops the bytes decoded with it, and a premature close returns them first and
