@@ -406,6 +406,7 @@ impl HcmConfig {
       drain_ms: self.shared.settings.timeouts.drain_ms,
       started: false,
       drain_pending: false,
+      upstream_local: LastAddress::default(),
     }
   }
 }
@@ -562,6 +563,9 @@ struct HcmFilter {
   started: bool,
   /// Envoy told the connection it drains before it was passed to HCM v2.
   drain_pending: bool,
+  /// The last upstream local address Envoy gave: the connections the pool gives again have the
+  /// same.
+  upstream_local: LastAddress,
 }
 
 impl Drop for HcmFilter {
@@ -788,7 +792,7 @@ impl HcmFilter {
   ) {
     let address = envoy
       .upstream_local_address(connection_id)
-      .and_then(|a| std::str::from_utf8(a.as_slice()).ok()?.parse().ok());
+      .and_then(|text| self.upstream_local.parse(text.as_slice()));
     if let Some(address) = address {
       self.connection.on_upstream_local_address(id, address);
     }
@@ -1011,7 +1015,10 @@ impl HcmFilter {
 /// asked for first: a connection Envoy's pool gives at once can resume streams, whose writes then
 /// go after the writes they had asked for.
 pub(crate) fn follow_up(queue: &mut VecDeque<Action>, mut actions: Vec<Action>) -> Vec<Action> {
-  queue.extend(actions.drain(..));
+  // Most actions lead to none.
+  if !actions.is_empty() {
+    queue.extend(actions.drain(..));
+  }
   actions
 }
 
@@ -1148,6 +1155,21 @@ fn certificates<ENF: EnvoyNetworkFilter>(envoy: &ENF) -> request_headers::Certif
 /// An IP address and port, which Envoy gives as `ip:port` or `[ip]:port`; none for a pipe.
 fn socket_address(text: &[u8]) -> Option<std::net::SocketAddr> {
   std::str::from_utf8(text).ok()?.parse().ok()
+}
+
+/// The text of the last address parsed, and what it parsed to, for the next text, which is mostly
+/// the same.
+#[derive(Default)]
+struct LastAddress(SmallVec<[u8; 48]>, Option<std::net::SocketAddr>);
+
+impl LastAddress {
+  /// [`socket_address`] of `text`.
+  fn parse(&mut self, text: &[u8]) -> Option<std::net::SocketAddr> {
+    if self.0.is_empty() || self.0.as_slice() != text {
+      *self = LastAddress(SmallVec::from_slice(text), socket_address(text));
+    }
+    self.1
+  }
 }
 
 /// An IP address and its port, apart.
@@ -1829,6 +1851,21 @@ mod tests {
     );
     drop(c.filter());
     assert_eq!((kept_maps(), kept_buffers()), (0, 0), "nor empty ones");
+  }
+
+  #[test]
+  fn the_last_address_parsed_is_reused_only_for_the_same_text() {
+    let addr = |s: &str| Some(s.parse::<std::net::SocketAddr>().unwrap());
+    let mut last = LastAddress::default();
+    assert_eq!(last.parse(b"127.0.0.1:1000"), addr("127.0.0.1:1000"));
+    assert_eq!(last.parse(b"127.0.0.1:1000"), addr("127.0.0.1:1000"));
+    assert_eq!(last.parse(b"127.0.0.1:2000"), addr("127.0.0.1:2000"));
+    assert_eq!(last.parse(b"[::1]:3"), addr("[::1]:3"));
+    assert_eq!(last.parse(b"/tmp/pipe"), None);
+    assert_eq!(last.parse(b"/tmp/pipe"), None);
+    assert_eq!(last.parse(b""), None);
+    assert_eq!(last.parse(b"\xff"), None);
+    assert_eq!(last.parse(b"127.0.0.1:2000"), addr("127.0.0.1:2000"));
   }
 
   #[test]

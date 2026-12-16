@@ -144,7 +144,7 @@ fn decide_in_virtual_cluster(
     selected.as_ref(),
     h,
     settings,
-    &StreamInfo::default(),
+    StreamInfo::default(),
     &mut virtual_cluster,
   );
   (decision, virtual_cluster)
@@ -1331,7 +1331,7 @@ fn direct_responses() {
       Some(&s),
       &mut no_path,
       &RouterSettings::default(),
-      &StreamInfo::default(),
+      StreamInfo::default(),
       &mut None,
     )),
     vec![("x-route".to_string(), "1".to_string())]

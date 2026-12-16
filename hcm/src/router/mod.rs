@@ -1275,12 +1275,16 @@ impl RouteTable {
   /// `info` with the route's virtual host, name and cluster, as the HCM sets them when it picks
   /// the route.
   pub fn route_info<'a>(&'a self, s: &'a Selected, info: &StreamInfo<'a>) -> StreamInfo<'a> {
-    StreamInfo {
-      virtual_host_name: Some(&self.vhosts[s.vhost].name),
-      route_name: Some(self.route_name(s)),
-      cluster: s.cluster.as_deref(),
-      ..*info
-    }
+    let mut info = *info;
+    self.add_route_info(s, &mut info);
+    info
+  }
+
+  /// Gives `info` the virtual host, the route and the cluster that `s` picked.
+  pub fn add_route_info<'a>(&'a self, s: &'a Selected, info: &mut StreamInfo<'a>) {
+    info.virtual_host_name = Some(&self.vhosts[s.vhost].name);
+    info.route_name = Some(self.route_name(s));
+    info.cluster = s.cluster.as_deref();
   }
 
   /// The `rate_limits` of the route and its virtual host, for a route that forwards.
@@ -1330,12 +1334,12 @@ impl RouteTable {
   /// What the router does with the request, as the router filter's `decodeHeaders` does. For a
   /// forwarded request, also changes its headers as the route says. Sets `virtual_cluster` once
   /// the route's cluster exists, as `decodeHeaders` sets the stream's virtual cluster name.
-  pub fn decide(
-    &self,
-    selected: Option<&Selected>,
+  pub fn decide<'a>(
+    &'a self,
+    selected: Option<&'a Selected>,
     headers: &mut HeaderMap,
     settings: &RouterSettings,
-    info: &StreamInfo,
+    mut info: StreamInfo<'a>,
     virtual_cluster: &mut Option<String>,
   ) -> Decision {
     let Some(s) = selected else {
@@ -1394,10 +1398,8 @@ impl RouteTable {
         stat_names.internal = headers.get(b"x-envoy-internal") == Some(&b"true"[..]);
         stat_names.exclude_code_stats =
           settings.suppress_grpc_request_failure_code_stats && is_grpc_request(headers);
-        let info = StreamInfo {
-          attempt_count: Some(1),
-          ..*info
-        };
+        info.attempt_count = Some(1);
+        self.add_route_info(s, &mut info);
         let (timeouts, retry) =
           self.finalize_request_headers(s, route, f, headers, settings, &info);
         let buffer_limit = route
@@ -1419,7 +1421,7 @@ impl RouteTable {
             request_headers: Some(headers),
             response_headers: Some(&HeaderMap::new()),
             local_reply_body: &d.body,
-            info: self.route_info(s, info),
+            info: self.route_info(s, &info),
             ..Context::default()
           }),
           None => d.body.clone(),
@@ -1442,10 +1444,8 @@ impl RouteTable {
         headers.set_in_place(b":path", new_path.as_bytes());
       }
     }
-    let info = StreamInfo {
-      response_code_details: Some("direct_response"),
-      ..self.route_info(s, info)
-    };
+    self.add_route_info(s, &mut info);
+    info.response_code_details = Some("direct_response");
     let mut response = HeaderMap::new();
     if (status == 201 || (300 .. 400).contains(&status)) && headers.contains(b":path") {
       // `Http::Utility::newUriWithFormatter`: a formatted path takes the place of the
@@ -1485,7 +1485,8 @@ impl RouteTable {
     }
   }
 
-  /// `RouteEntryImplBase::finalizeRequestHeaders`, after the router's `finalTimeout`.
+  /// `RouteEntryImplBase::finalizeRequestHeaders`, after the router's `finalTimeout`. `info` has
+  /// the route's.
   fn finalize_request_headers(
     &self,
     s: &Selected,
@@ -1496,7 +1497,6 @@ impl RouteTable {
     info: &StreamInfo,
   ) -> (Timeouts, Option<RetryState>) {
     let vh = &self.vhosts[s.vhost];
-    let info = &self.route_info(s, info);
     let per_try_timeout_ms = f.per_try_timeout_ms.or(vh.per_try_timeout_ms).unwrap_or(0);
     let mut hedge_on_per_try_timeout = f
       .hedge_on_per_try_timeout

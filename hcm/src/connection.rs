@@ -497,6 +497,20 @@ struct Hedge {
   parked: bool,
 }
 
+/// The most boxes of ended streams a worker keeps for the next ones.
+const SPARE_ACTIVE_STREAMS: usize = 128;
+
+thread_local! {
+  static ACTIVE_STREAM_BOXES: crate::spare::Spares<ActiveStream> =
+    const { crate::spare::Spares::new(SPARE_ACTIVE_STREAMS) };
+}
+
+impl crate::spare::Spare for ActiveStream {
+  fn spares() -> &'static std::thread::LocalKey<crate::spare::Spares<Self>> {
+    &ACTIVE_STREAM_BOXES
+  }
+}
+
 struct ActiveStream {
   id: StreamId,
   /// The route table the stream started with, `snapped_route_config_`.
@@ -622,7 +636,8 @@ pub struct Connection {
   frame_open: bool,
   /// The same for the last write to the downstream.
   downstream_tail_body: bool,
-  stream: Option<ActiveStream>,
+  /// Boxed, as it is large and changes hands as the stream's events are handled.
+  stream: Option<Kept<ActiveStream>>,
   actions: Vec<Action>,
   closed: bool,
   /// Set by an error reply: the response says `connection: close` and the connection closes after.
@@ -926,7 +941,7 @@ impl Connection {
     if self.closed {
       return;
     }
-    if let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) {
+    if let Some(s) = self.stream.as_deref_mut().filter(|s| s.id == stream) {
       let out = s.chain.on_scheduled(filter, event_id);
       self.apply(out);
       self.maybe_finish();
@@ -1007,6 +1022,11 @@ impl Connection {
     }
   }
 
+  /// Whether [`Connection::take_stream_output`] has anything to take.
+  pub fn has_stream_output(&self) -> bool {
+    matches!(&self.codec, DownstreamCodec::Stream(s) if s.has_output())
+  }
+
   pub fn take_connection_request(&mut self) -> Option<ConnectionRequest> {
     self.connection_request.take()
   }
@@ -1049,7 +1069,7 @@ impl Connection {
   /// `onDownstreamConnectionEnd`: the downstream connection closes with the stream in it.
   pub fn on_downstream_connection_end(&mut self) {
     let now = self.shared.env.monotonic_nanos();
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       let timing = &mut s.chain.state_mut().info.timing;
       timing.downstream_connection_end.get_or_insert(now);
     }
@@ -1097,7 +1117,7 @@ impl Connection {
 
   /// `is_tunneling_`: the stream's response made it an upgrade or a `CONNECT` tunnel.
   pub fn is_tunneling(&self) -> bool {
-    self.stream.as_ref().is_some_and(|s| {
+    self.stream.as_deref().is_some_and(|s| {
       let state = s.chain.state();
       state.info.timing.first_downstream_tx.is_some()
         && state
@@ -1117,7 +1137,7 @@ impl Connection {
     if !self.is_tunneling() {
       return;
     }
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       s.chain.state_mut().info.set_details("on_drain_deadline");
     }
     self.shared.settings.stats.inc(Stat::DownstreamRqTxReset);
@@ -1186,7 +1206,7 @@ impl Connection {
   /// The peer reset the stream this multiplexed connection serves, or, not `remote`, the codec did
   /// as the peer broke the protocol on it; `onResetStream`.
   pub fn on_stream_reset(&mut self, remote: bool) -> Vec<Action> {
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       let info = &mut s.chain.state_mut().info;
       info.set_flag(
         if remote {
@@ -1246,7 +1266,7 @@ impl Connection {
       return;
     }
     self.begin_try(id);
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       if let Some(retry) = s.retry.as_mut() {
         retry.on_host_attempted(host.id);
       }
@@ -1257,7 +1277,7 @@ impl Connection {
   /// The connect `id` has a host: the router's upstream request for it replaces the upstream info
   /// of the try before, which a try without a host keeps.
   fn begin_try(&mut self, id: UpstreamId) {
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       if s.upstream_try != Some(id) {
         s.upstream_try = Some(id);
         let info = &mut s.chain.state_mut().info;
@@ -1286,7 +1306,7 @@ impl Connection {
     if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       return;
     }
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       s.chain.state_mut().info.upstream_local = Some(address);
     }
   }
@@ -1294,7 +1314,7 @@ impl Connection {
   /// `auto_host_rewrite` once the connection is ready, as `UpstreamRequest::onPoolReady` does:
   /// the request head waiting for the connection is encoded again.
   fn auto_host_rewrite(&mut self, buffered: &mut Vec<u8>) {
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     let Some((selected, _)) = stream.forwarded.as_ref() else {
@@ -1400,7 +1420,7 @@ impl Connection {
       } = std::mem::replace(&mut self.upstream, Upstream::Ready { id })
       {
         let now = self.shared.env.monotonic_nanos();
-        if let Some(s) = self.stream.as_mut() {
+        if let Some(s) = self.stream.as_deref_mut() {
           let info = &mut s.chain.state_mut().info;
           info.upstream_ready = true;
           info.upstream_http2 = self.client.is_http2();
@@ -1418,7 +1438,7 @@ impl Connection {
           Some((_, session)) => self.client.resume(session),
           None => self.client.start(),
         };
-        if let Some(s) = self.stream.as_mut() {
+        if let Some(s) = self.stream.as_deref_mut() {
           s.upstream_request_started |=
             !buffered.is_empty() || !started.is_empty() || !rest.is_empty();
         }
@@ -1429,7 +1449,7 @@ impl Connection {
           self.send_upstream_piece(piece, is_body);
         }
         // `UpstreamCodecFilter::decodeHeaders` times a tunnel's head, which can be no bytes.
-        if self.stream.as_ref().is_some_and(|s| s.tunnel) {
+        if self.stream.as_deref().is_some_and(|s| s.tunnel) {
           self.upstream_written();
         }
         self.half_close_tunnel();
@@ -1449,7 +1469,7 @@ impl Connection {
       if duration_ms > 0 {
         self.arm(Timer::UpstreamDuration(id), duration_ms);
       }
-      if self.stream.as_ref().is_some_and(|s| s.request_sent) {
+      if self.stream.as_deref().is_some_and(|s| s.request_sent) {
         self.start_per_try_timer();
       }
       if !self.client.is_idle() {
@@ -1526,7 +1546,7 @@ impl Connection {
     if has_host {
       self.begin_try(id);
       let now = self.shared.env.monotonic_nanos();
-      if let Some(s) = self.stream.as_mut() {
+      if let Some(s) = self.stream.as_deref_mut() {
         let timing = &mut s.chain.state_mut().info.timing;
         timing.connection_pool_callback_latency = Some(now.saturating_sub(asked));
       }
@@ -1541,7 +1561,7 @@ impl Connection {
     self.client = UpstreamCodec::default();
     let missing = failure == UpstreamFailure::ClusterNotFound;
     let mut failure = failure;
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       let (retry, cluster_changed) = (s.is_retry(), s.cluster_changed);
       let info = &mut s.chain.state_mut().info;
       if has_host {
@@ -1582,7 +1602,7 @@ impl Connection {
       self.charge_code_in(kept, None, 503, false);
     }
     self.stop_router_timers();
-    if let Some(stream) = self.stream.as_mut() {
+    if let Some(stream) = self.stream.as_deref_mut() {
       stream.upstream_response_done = true;
       if !stream.chain.response_started() {
         let cluster_not_found_status = stream
@@ -1734,7 +1754,7 @@ impl Connection {
           _ => {},
         }
       }
-      if let Some(s) = self.stream.as_mut() {
+      if let Some(s) = self.stream.as_deref_mut() {
         let t = &mut s.chain.state_mut().info.timing;
         match &event {
           ClientEvent::Headers { end_stream, .. } => {
@@ -1776,7 +1796,7 @@ impl Connection {
           handshake_failed = true;
         }
       }
-      let try_id = self.stream.as_ref().and_then(|s| s.upstream_try);
+      let try_id = self.stream.as_deref().and_then(|s| s.upstream_try);
       if let (ClientEvent::Headers { .. } | ClientEvent::Informational(_), Some(id)) =
         (&event, try_id)
       {
@@ -1842,7 +1862,7 @@ impl Connection {
         },
         // `CodecBridge::decode1xxHeaders` gives the router only the first.
         ClientEvent::Informational(headers)
-          if !self.stream.as_ref().is_some_and(|s| s.informational) =>
+          if !self.stream.as_deref().is_some_and(|s| s.informational) =>
         {
           let canary = headers.get(b"x-envoy-upstream-canary") == Some(&b"true"[..]);
           self.charge_code(try_id, status_code(headers).unwrap_or_default(), canary);
@@ -1864,7 +1884,7 @@ impl Connection {
         self.flow_done(id);
       }
 
-      let Some(stream) = self.stream.as_mut() else {
+      let Some(stream) = self.stream.as_deref_mut() else {
         break;
       };
       let out = match event {
@@ -2029,7 +2049,7 @@ impl Connection {
 
   /// Runs filter work that happened outside of a data event (asynchronous continues).
   pub fn poll(&mut self) -> Vec<Action> {
-    if let Some(stream) = self.stream.as_mut() {
+    if let Some(stream) = self.stream.as_deref_mut() {
       let out = stream.chain.poll();
       self.apply(out);
       self.maybe_finish();
@@ -2218,7 +2238,7 @@ impl Connection {
 
   /// Charges the responses the stream's filters charged to clusters.
   fn charge_filter_responses(&mut self) {
-    let Some(s) = self.stream.as_mut() else {
+    let Some(s) = self.stream.as_deref_mut() else {
       return;
     };
     for (cluster, status) in std::mem::take(&mut s.chain.state_mut().charged_responses) {
@@ -2369,7 +2389,7 @@ impl Connection {
     }
     match &mut self.upstream {
       Upstream::None => {
-        let Some(stream) = self.stream.as_mut() else {
+        let Some(stream) = self.stream.as_deref_mut() else {
           return;
         };
         let Some((selected, cluster)) = stream.forwarded.as_ref() else {
@@ -2536,7 +2556,7 @@ impl Connection {
   /// whole.
   fn upstream_written(&mut self) {
     let now = self.shared.env.monotonic_nanos();
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       let request_sent = s.request_sent;
       let t = &mut s.chain.state_mut().info.timing;
       t.first_upstream_tx.get_or_insert(now);
@@ -2633,7 +2653,7 @@ impl Connection {
   /// `resetAllStreams` as the connection goes away and closes at a load shed point: with
   /// `forced_goaway`, or once it `went_away` before, as the overload error closes it.
   pub fn reset_going_away(&mut self, went_away: bool) {
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       let info = &mut s.chain.state_mut().info;
       if went_away {
         info.set_flag(ResponseFlag::OverloadManager);
@@ -2664,7 +2684,7 @@ impl Connection {
       self.count_stream();
     }
     let request_done = self.last_byte_received();
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       let started = s.chain.response_started();
       let info = &mut s.chain.state_mut().info;
       if started {
@@ -2683,7 +2703,7 @@ impl Connection {
       self.closed = true;
       self.actions.push(Action::Close { delayed });
     }
-    if let Some(s) = self.stream.as_ref().filter(|_| self.is_multiplexed()) {
+    if let Some(s) = self.stream.as_deref().filter(|_| self.is_multiplexed()) {
       use crate::codec::http2::ResetCode;
       let state = s.chain.state();
       let flags = &state.info.response_flags;
@@ -2734,7 +2754,7 @@ impl Connection {
         } => {
           self.touch_stream();
           let now = self.shared.env.monotonic_nanos();
-          if let Some(s) = self.stream.as_mut() {
+          if let Some(s) = self.stream.as_deref_mut() {
             let info = &mut s.chain.state_mut().info;
             info.bytes_received += data.len() as u64;
             if end_stream {
@@ -2747,7 +2767,7 @@ impl Connection {
         ServerEvent::Trailers { trailers, .. } => {
           self.touch_stream();
           let now = self.shared.env.monotonic_nanos();
-          if let Some(s) = self.stream.as_mut() {
+          if let Some(s) = self.stream.as_deref_mut() {
             let info = &mut s.chain.state_mut().info;
             info.timing.last_downstream_rx.get_or_insert(now);
             s.chain.state_mut().request_trailers = Some(trailers);
@@ -2779,7 +2799,7 @@ impl Connection {
     end_stream: bool,
     remote: Option<SocketAddr>,
     routes: router::Snapshot,
-  ) -> ActiveStream {
+  ) -> Kept<ActiveStream> {
     self.new_stream_with(id, request_headers, route, end_stream, remote, routes, true)
   }
 
@@ -2802,7 +2822,7 @@ impl Connection {
     remote: Option<SocketAddr>,
     routes: router::Snapshot,
     filters: bool,
-  ) -> ActiveStream {
+  ) -> Kept<ActiveStream> {
     let remote = remote.or(self.downstream.remote);
     let is_head = request_headers
       .as_ref()
@@ -2881,13 +2901,11 @@ impl Connection {
       .map(|f| (f.name.clone(), f.factory.create()))
       .unzip();
     state.filter_names = names;
-    let mut chain = FilterChain::new(state, filters);
-    chain.set_head_request(is_head);
-    chain.set_grpc_request(is_grpc);
-    ActiveStream {
+    // The stream is large: it is built as it goes in its box, and set up there.
+    let mut stream = Kept::new(ActiveStream {
       id,
       routes: routes.table,
-      chain,
+      chain: FilterChain::new(state, filters),
       sent_upstream: false,
       request_sent: false,
       upstream_response_done: false,
@@ -2922,7 +2940,10 @@ impl Connection {
       stat_names: StatNames::default().shared(),
       canary: false,
       grpc_deferred: false,
-    }
+    });
+    stream.chain.set_head_request(is_head);
+    stream.chain.set_grpc_request(is_grpc);
+    stream
   }
 
   /// `createUpgradeFilterChain`: an upgrade that its route or the connection manager allows gets
@@ -3214,7 +3235,7 @@ impl Connection {
   /// `onUpstream1xxHeaders`: the router retries no more, and with `proxy_100_continue`, the first
   /// informational response reaches the client.
   fn informational_response(&mut self, mut headers: HeaderMap) {
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     if std::mem::replace(&mut stream.informational, true) {
@@ -3222,7 +3243,7 @@ impl Connection {
     }
     stream.retry = None;
     self.reset_other_tries();
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     if !self.shared.settings.proxy_100_continue {
@@ -3321,7 +3342,7 @@ impl Connection {
       }
       return false;
     }
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       s.chain.state_mut().info.set_details("forced_goaway");
     }
     if self.is_multiplexed() {
@@ -3384,7 +3405,7 @@ impl Connection {
       }
       let multiplexed = self.is_multiplexed();
       let downstream_protocol = self.downstream_protocol();
-      let Some(stream) = self.stream.as_mut() else {
+      let Some(stream) = self.stream.as_deref_mut() else {
         return;
       };
       let id = stream.id;
@@ -3419,7 +3440,7 @@ impl Connection {
             selected.as_ref(),
             h,
             &self.shared.settings.router,
-            &state.info.view(),
+            state.info.view(),
             &mut virtual_cluster,
           );
           state.info.virtual_cluster = virtual_cluster;
@@ -3682,7 +3703,7 @@ impl Connection {
           }
           self.codec.encode_headers(id, &h, end_stream, &mut buf);
           let now = self.shared.env.monotonic_nanos();
-          let Some(stream) = self.stream.as_mut() else {
+          let Some(stream) = self.stream.as_deref_mut() else {
             return;
           };
           let state = stream.chain.state_mut();
@@ -3749,7 +3770,11 @@ impl Connection {
       };
       if upstream {
         // Nothing more goes upstream once the upstream response is over or failed.
-        if let Some(s) = self.stream.as_mut().filter(|s| !s.upstream_response_done) {
+        if let Some(s) = self
+          .stream
+          .as_deref_mut()
+          .filter(|s| !s.upstream_response_done)
+        {
           match s.held.as_mut().filter(|_| !is_headers) {
             Some(held) => held.extend_from_slice(&buf),
             None => {
@@ -3778,15 +3803,15 @@ impl Connection {
           Some((data, end_stream, None)) => self.shadow_data(&data, end_stream),
           None => {},
         }
-        if is_headers && self.stream.as_ref().is_some_and(|s| s.websocket) {
+        if is_headers && self.stream.as_deref().is_some_and(|s| s.websocket) {
           // A WebSocket handshake is timed from its headers, as its request never ends.
           self.start_per_try_timer();
-          let global_ms = self.stream.as_ref().map_or(0, |s| s.timeouts.global_ms);
+          let global_ms = self.stream.as_deref().map_or(0, |s| s.timeouts.global_ms);
           if global_ms > 0 {
             self.arm(Timer::Route, global_ms);
           }
         }
-        if !request_was_complete && self.stream.as_ref().is_some_and(|s| s.request_sent) {
+        if !request_was_complete && self.stream.as_deref().is_some_and(|s| s.request_sent) {
           if matches!(self.upstream, Upstream::Ready { .. }) {
             // The end of a body with a length has no bytes of its own.
             self.upstream_written();
@@ -3811,10 +3836,10 @@ impl Connection {
   /// the per-try timeout once the request also has its upstream connection.
   fn on_request_complete(&mut self) {
     let now = self.shared.env.now_millis();
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       s.request_complete_ms = Some(now);
     }
-    let Some(s) = self.stream.as_ref() else {
+    let Some(s) = self.stream.as_deref() else {
       return;
     };
     if s.forwarded.is_none() || s.upstream_response_done {
@@ -3830,7 +3855,7 @@ impl Connection {
   }
 
   fn start_per_try_timer(&mut self) {
-    let Some(s) = self.stream.as_ref() else {
+    let Some(s) = self.stream.as_deref() else {
       return;
     };
     if s.forwarded.is_none() || s.upstream_response_done {
@@ -3850,7 +3875,7 @@ impl Connection {
 
   /// `resetPerTryIdleTimer`, for a read from the upstream that does not end the response.
   fn restart_per_try_idle_timer(&mut self) {
-    let (Some(s), Some(id)) = (self.stream.as_ref(), self.upstream.id()) else {
+    let (Some(s), Some(id)) = (self.stream.as_deref(), self.upstream.id()) else {
       return;
     };
     if self.is_armed(Timer::PerTryIdle(id)) {
@@ -4207,7 +4232,7 @@ impl Connection {
         self.shared.routes.snapshot().into(),
       ));
     }
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     stream.upstream_response_done = true;
@@ -4395,7 +4420,7 @@ impl Connection {
 
   /// A timeout of the try on `id`, which outlier detection gets once.
   fn outlier_timeout(&mut self, id: UpstreamId) {
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     if stream.outlier_timeouts.contains(&id) {
@@ -4436,7 +4461,7 @@ impl Connection {
   /// left, whatever the policy retries on.
   fn hedge(&mut self) {
     let random = self.shared.env.random();
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     if stream.chain.response_started() || !matches!(self.upstream, Upstream::Ready { .. }) {
@@ -4448,7 +4473,7 @@ impl Connection {
     let status = retry.should_retry(true, random);
     let status = self.gate_retry(status);
     self.charge_no_retry(&status);
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     match status {
@@ -4513,7 +4538,7 @@ impl Connection {
     let h = &mut self.hedges[i];
     std::mem::swap(&mut self.upstream, &mut h.upstream);
     std::mem::swap(&mut self.client, &mut h.client);
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       std::mem::swap(&mut s.upstream_try, &mut h.upstream_try);
       s.chain.state_mut().info.swap_upstream_try(&mut h.info);
     }
@@ -4522,7 +4547,7 @@ impl Connection {
   /// Other tries may still answer: kept ones, the current one while a kept one's event is handled,
   /// or a retry that waits for its backoff.
   fn others_pending(&self) -> bool {
-    self.stream.as_ref().is_some_and(|s| s.retry_pending)
+    self.stream.as_deref().is_some_and(|s| s.retry_pending)
       || self
         .hedges
         .iter()
@@ -4558,7 +4583,7 @@ impl Connection {
         self.disarm_try_timers(id);
         self.actions.push(Action::UpstreamClose(id));
       }
-      if let Some(s) = self.stream.as_mut() {
+      if let Some(s) = self.stream.as_deref_mut() {
         log_hedge(&self.shared, s, &mut h, remote);
       }
     }
@@ -4567,7 +4592,7 @@ impl Connection {
   /// `UpstreamRequest::upstreamLog` of the current try. Once a try logs its end, it logs no more.
   fn log_try(&mut self, log_type: AccessLogType) {
     let remote = self.downstream.remote;
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       log_try_of(&self.shared, s, log_type, remote);
     }
   }
@@ -4679,7 +4704,7 @@ impl Connection {
     self.stop_router_timers();
     self.finish_upstream(false);
     self.close_hedges();
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     stream.upstream_response_done = true;
@@ -4702,7 +4727,7 @@ impl Connection {
   /// but an error fails: the router's upstream filters reply with the response's status and
   /// headers and no body, so `headers` become that reply and this returns true.
   fn upgrade_response(&mut self, headers: &mut HeaderMap) -> bool {
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return false;
     };
     if stream.held.is_none() || stream.chain.response_started() {
@@ -4771,7 +4796,7 @@ impl Connection {
   fn retry_on_headers(&mut self, headers: &HeaderMap, end_stream: bool) -> HeadersRetry {
     let random = self.shared.env.random();
     let env = &self.shared.env;
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return HeadersRetry::No;
     };
     if stream.chain.response_started() {
@@ -4791,7 +4816,7 @@ impl Connection {
     let status = retry.should_retry_headers(headers, now_secs, random);
     let status = self.gate_retry(status);
     self.charge_no_retry(&status);
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return HeadersRetry::No;
     };
     let backoff_ms = match status {
@@ -4819,7 +4844,7 @@ impl Connection {
   /// `setupRedirect` and `convertRequestHeadersForInternalRedirect`: follows the upstream's
   /// redirect with a new stream, if the route's policy allows it.
   fn internal_redirect(&mut self, response: &HeaderMap, end_stream: bool) -> bool {
-    let Some(stream) = self.stream.as_ref() else {
+    let Some(stream) = self.stream.as_deref() else {
       return false;
     };
     let Some((selected, _)) = stream.forwarded.clone() else {
@@ -4896,7 +4921,7 @@ impl Connection {
     };
     headers.set_in_place(b":path", path);
     // `clearRouteCache`: the stream keeps the target's route even if the redirect then fails.
-    let Some((target, target_routes)) = self.stream.as_mut().and_then(|s| {
+    let Some((target, target_routes)) = self.stream.as_deref_mut().and_then(|s| {
       let state = s.chain.state_mut();
       Some((state.reroute(&headers)?, state.route.table.clone()?))
     }) else {
@@ -4926,7 +4951,7 @@ impl Connection {
       .as_mut()
       .and_then(|s| s.chain.state_mut().request_headers.replace(headers.clone()));
     self.log_try(AccessLogType::UpstreamEnd);
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       s.chain.state_mut().request_headers = original;
     }
     self.finish_upstream(reusable);
@@ -4943,7 +4968,7 @@ impl Connection {
   /// A filter's `recreateStream`: the stream starts over with the request's headers and the
   /// request body that filters, or else the router, buffered.
   fn recreate_from_filter(&mut self, response: Option<HeaderMap>, body: Vec<u8>) {
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     let headers = stream
@@ -5011,7 +5036,7 @@ impl Connection {
     self.start_stream_with(old.id, headers, body.is_empty(), true);
     self.inherited = None;
     if !body.is_empty() {
-      if let Some(s) = self.stream.as_mut() {
+      if let Some(s) = self.stream.as_deref_mut() {
         s.chain.state_mut().info.bytes_received += body.len() as u64;
         let out = s.chain.decode_data(body, true);
         self.apply(out);
@@ -5027,7 +5052,7 @@ impl Connection {
   /// policy says so.
   fn retry_on_reset(&mut self, reason: ResetReason, timeout_retry: bool) -> bool {
     let random = self.shared.env.random();
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return false;
     };
     if self.focused.is_some() {
@@ -5044,7 +5069,7 @@ impl Connection {
     let status = retry.should_retry(would_retry, random);
     let status = self.gate_retry(status);
     self.charge_no_retry(&status);
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return false;
     };
     let backoff_ms = match status {
@@ -5067,7 +5092,7 @@ impl Connection {
   }
 
   fn schedule_retry(&mut self, backoff_ms: u64, timeout_retry: bool) {
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       s.retry_pending = true;
       s.timeout_retry = timeout_retry;
     }
@@ -5078,7 +5103,7 @@ impl Connection {
   /// `doRetry`: sends the request again, with what the router kept of it, on a new connection.
   fn do_retry(&mut self) {
     let now = self.shared.env.now_millis();
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     if !std::mem::take(&mut stream.retry_pending) {
@@ -5117,7 +5142,7 @@ impl Connection {
       .is_some_and(|r| r.backoff_ratelimited());
     self.charge_do_retry(ratelimited);
     let downstream_protocol = self.downstream_protocol();
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     let elapsed = stream
@@ -5218,7 +5243,7 @@ impl Connection {
   /// The request body outgrew the retry buffer while a retry waited: the router replies 507.
   fn retry_buffer_overflow(&mut self) {
     self.disarm(Timer::Retry);
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     stream.retry_pending = false;
@@ -5235,7 +5260,7 @@ impl Connection {
   }
 
   fn maybe_finish(&mut self) {
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     if stream.chain.is_reset() {
@@ -5315,7 +5340,7 @@ impl Connection {
       StreamEnd::Written if request_open && dispatching => {},
       StreamEnd::Written => {
         let now = self.shared.env.monotonic_nanos();
-        if let Some(s) = self.stream.as_mut() {
+        if let Some(s) = self.stream.as_deref_mut() {
           s.chain.state_mut().info.timing.last_downstream_tx = Some(now);
         }
       },
@@ -5373,7 +5398,7 @@ impl Connection {
 
   /// `access_log_flush_timer_` fired: the stream is logged, unless its headers are not in yet.
   fn on_access_log_flush(&mut self) {
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       log_state(
         &self.shared,
         s.chain.state_mut(),
@@ -5403,7 +5428,7 @@ impl Connection {
       ));
       self.count_stream();
     }
-    if let Some(s) = self.stream.as_mut() {
+    if let Some(s) = self.stream.as_deref_mut() {
       let info = &mut s.chain.state_mut().info;
       info.set_flag(ResponseFlag::DownstreamProtocolError);
       info.set_details(e.details());
@@ -5451,7 +5476,7 @@ impl Connection {
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     details: &str,
   ) {
-    let Some(stream) = self.stream.as_mut() else {
+    let Some(stream) = self.stream.as_deref_mut() else {
       return;
     };
     if stream.chain.response_started() {
@@ -5610,12 +5635,12 @@ fn shadow_requests(routes: &RouteTable, stream: &ActiveStream) -> Vec<(String, H
   let Some(h) = state.request_headers.as_ref() else {
     return Vec::new();
   };
-  if upgrade::is_upgrade(h) || h.get(b":method") == Some(b"CONNECT") {
+  let policies = routes.mirror_policies(selected);
+  if policies.is_empty() || upgrade::is_upgrade(h) || h.get(b":method") == Some(b"CONNECT") {
     return Vec::new();
   }
   let info = routes.route_info(selected, &state.info.view());
-  routes
-    .mirror_policies(selected)
+  policies
     .iter()
     .filter(|p| p.sampled(state.route.random))
     .filter_map(|p| p.request(h, &info))

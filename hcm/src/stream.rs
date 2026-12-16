@@ -1017,15 +1017,12 @@ impl StreamState {
   }
 
   pub fn route_info(&self) -> StreamInfo<'_> {
-    let view = self.info.view();
-    let mut info = match (&self.route.table, &self.route.selected) {
-      (Some(t), Some(s)) => t.route_info(s, &view),
-      (Some(t), None) => StreamInfo {
-        virtual_host_name: self.route.vhost.map(|v| t.virtual_host_name(v)),
-        ..view
-      },
-      _ => view,
-    };
+    let mut info = self.info.view();
+    match (&self.route.table, &self.route.selected) {
+      (Some(t), Some(s)) => t.add_route_info(s, &mut info),
+      (Some(t), None) => info.virtual_host_name = self.route.vhost.map(|v| t.virtual_host_name(v)),
+      _ => {},
+    }
     if self.info.cluster_not_found {
       info.cluster = None;
     }

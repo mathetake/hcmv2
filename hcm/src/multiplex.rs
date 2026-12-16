@@ -657,35 +657,36 @@ impl Http2Connection {
   fn start_stream(&mut self, id: StreamId, headers: crate::headers::HeaderMap, end_stream: bool) {
     let index = self.next_index;
     self.next_index += 1;
-    let mut connection = Connection::multiplexed(
-      self.shared.clone(),
-      self.numbers.clone(),
-      index << INDEX_SHIFT,
-      self.began,
-      self.events.clone(),
-    );
+    let (spare, actions) = spare_stream().unzip();
+    // The stream is large: it is built as it goes in its box, and set up there.
+    let stream = Stream {
+      connection: Connection::multiplexed(
+        self.shared.clone(),
+        self.numbers.clone(),
+        index << INDEX_SHIFT,
+        self.began,
+        self.events.clone(),
+      ),
+      id,
+      awaiting: false,
+      active: false,
+    };
+    let mut stream = match spare {
+      Some(spare) => Box::write(spare, stream),
+      None => Box::new(stream),
+    };
+    let connection = &mut stream.connection;
     connection.set_downstream(self.downstream.clone());
     connection.set_buffer_limit(self.buffer_limit);
     connection.set_downstream_above(self.downstream_above);
     if self.draining {
       connection.set_connection_draining();
     }
-    let (spare, actions) = spare_stream().unzip();
     match actions.filter(|a| a.capacity() > 0) {
       Some(actions) => connection.recycle_actions(actions),
       None => connection.recycle_actions(std::mem::take(&mut self.spare)),
     }
     self.by_id.insert(id, index);
-    let stream = Stream {
-      connection,
-      id,
-      awaiting: false,
-      active: false,
-    };
-    let stream = match spare {
-      Some(spare) => Box::write(spare, stream),
-      None => Box::new(stream),
-    };
     self.streams.insert(index, stream);
     self.disarm(Timer::Idle);
     self.requests += 1;
@@ -1021,25 +1022,28 @@ impl Http2Connection {
     self
       .codec
       .set_flush_timeout(id, s.connection.flush_timeout_ms());
-    let (outputs, ended) = s.connection.take_stream_output();
     let mut watermarked = Vec::new();
-    for (i, output) in outputs.into_iter().enumerate() {
-      match output {
-        StreamOutput::Informational(h) => self.codec.encode_informational(id, &h),
-        StreamOutput::Headers {
-          headers,
-          end_stream,
-        } => self.codec.encode_headers(id, &headers, end_stream),
-        StreamOutput::Data { data, end_stream } => {
-          self.codec.encode_data_owned(id, data, end_stream)
-        },
-        StreamOutput::Trailers(t) => self.codec.encode_trailers(id, &t),
-      }
-      // Envoy's codec raises the watermark as it takes the output, which the tries that ended only
-      // after it was queued still hear of.
-      for (_, above) in self.codec.take_watermarks() {
-        if let Some(s) = self.streams.get_mut(&index) {
-          watermarked.extend(s.connection.on_send_watermark(above, &ended, i));
+    // Most settles have nothing to send, and the outputs are large to move.
+    if s.connection.has_stream_output() {
+      let (outputs, ended) = s.connection.take_stream_output();
+      for (i, output) in outputs.into_iter().enumerate() {
+        match output {
+          StreamOutput::Informational(h) => self.codec.encode_informational(id, &h),
+          StreamOutput::Headers {
+            headers,
+            end_stream,
+          } => self.codec.encode_headers(id, &headers, end_stream),
+          StreamOutput::Data { data, end_stream } => {
+            self.codec.encode_data_owned(id, data, end_stream)
+          },
+          StreamOutput::Trailers(t) => self.codec.encode_trailers(id, &t),
+        }
+        // Envoy's codec raises the watermark as it takes the output, which the tries that ended
+        // only after it was queued still hear of.
+        for (_, above) in self.codec.take_watermarks() {
+          if let Some(s) = self.streams.get_mut(&index) {
+            watermarked.extend(s.connection.on_send_watermark(above, &ended, i));
+          }
         }
       }
     }

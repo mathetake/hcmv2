@@ -145,25 +145,53 @@ struct Lent {
   owners: SmallVec<[Option<Bytes>; 8]>,
   /// Envoy handed the chunks over.
   taken: bool,
+  /// A read is being lent.
+  active: bool,
 }
 
 impl Lent {
-  fn new(source: ReadSource, chunks: &[(*const u8, usize)]) -> Lent {
+  /// No read being lent.
+  fn idle() -> Lent {
     Lent {
-      source,
-      chunks: chunks.iter().map(|&(p, n)| (p as usize, n)).collect(),
+      source: ReadSource::Downstream,
+      chunks: SmallVec::new(),
       by_address: std::cell::OnceCell::new(),
       hint: Cell::new(0),
-      span: chunks
-        .iter()
-        .filter(|&&(_, n)| n > 0)
-        .fold((usize::MAX, 0), |(lo, hi), &(p, n)| {
-          (lo.min(p as usize), hi.max(p as usize + n))
-        }),
+      span: (usize::MAX, 0),
       read: None,
       owners: SmallVec::new(),
       taken: false,
+      active: false,
     }
+  }
+
+  #[cfg(test)]
+  fn new(source: ReadSource, chunks: &[(*const u8, usize)]) -> Lent {
+    let mut lent = Lent::idle();
+    lent.lend(source, chunks);
+    lent
+  }
+
+  /// Lends `chunks`, which Envoy read from `source`, in place of what was lent before, whose room
+  /// it keeps.
+  fn lend(&mut self, source: ReadSource, chunks: &[(*const u8, usize)]) {
+    self.source = source;
+    self.chunks.clear();
+    self
+      .chunks
+      .extend(chunks.iter().map(|&(p, n)| (p as usize, n)));
+    self.by_address.take();
+    self.hint.set(0);
+    self.span = chunks
+      .iter()
+      .filter(|&&(_, n)| n > 0)
+      .fold((usize::MAX, 0), |(lo, hi), &(p, n)| {
+        (lo.min(p as usize), hi.max(p as usize + n))
+      });
+    self.read = None;
+    self.owners.clear();
+    self.taken = false;
+    self.active = true;
   }
 
   /// The chunk the bytes from `at` to `end` are in, if they are in one.
@@ -261,25 +289,34 @@ impl Lent {
     if std::mem::replace(&mut self.taken, true) {
       return;
     }
-    let Some(read) = &self.read else {
-      return;
-    };
-    SLICES.with(|s| {
-      let mut slices = s.borrow_mut();
-      take(self.source, &mut slices);
-      let mut slots = read.slots.borrow_mut();
-      for slice in slices.drain(..) {
-        let at = slice.as_slice().as_ptr() as usize;
-        if let Some(slot) = slots.iter_mut().find(|s| s.start == at && s.start < s.end) {
-          slot.slice = Some(slice);
-        }
-      }
-    });
+    if let Some(read) = &self.read {
+      hand_over(self.source, read, take);
+    }
   }
 }
 
+/// Has Envoy hand over what is left of `read`, which it read from `source`.
+fn hand_over(
+  source: ReadSource,
+  read: &LentRead,
+  take: impl FnOnce(ReadSource, &mut Vec<EnvoySlice>),
+) {
+  SLICES.with(|s| {
+    let mut slices = s.borrow_mut();
+    take(source, &mut slices);
+    let mut slots = read.slots.borrow_mut();
+    for slice in slices.drain(..) {
+      let at = slice.as_slice().as_ptr() as usize;
+      if let Some(slot) = slots.iter_mut().find(|s| s.start == at && s.start < s.end) {
+        slot.slice = Some(slice);
+      }
+    }
+  });
+}
+
 thread_local! {
-  static LENT: RefCell<Option<Lent>> = const { RefCell::new(None) };
+  /// The read being lent, which stays between reads for its room.
+  static LENT: RefCell<Lent> = RefCell::new(Lent::idle());
   /// Where Envoy hands chunks over, kept for its room.
   static SLICES: RefCell<Vec<EnvoySlice>> = const { RefCell::new(Vec::new()) };
   /// How many writes had Envoy hand a read over rather than move pieces out of it.
@@ -294,13 +331,25 @@ pub fn takes() -> u64 {
 /// A read lent while it is handled: [`Body::lent`] shares its bytes rather than copying them, a
 /// write can have Envoy move them out of the read, and those still kept when it ends have Envoy
 /// hand them over.
-pub struct Lending(Option<Option<Lent>>);
+pub struct Lending {
+  /// The read being lent when this one started, if any, which is lent again after it.
+  outer: Option<Box<Lent>>,
+  /// The read was not ended yet.
+  live: bool,
+}
 
 impl Lending {
   /// Lends `chunks`, which Envoy read from `source`.
   pub fn start(source: ReadSource, chunks: &[(*const u8, usize)]) -> Lending {
-    let lent = Lent::new(source, chunks);
-    Lending(Some(LENT.with(|l| l.borrow_mut().replace(lent))))
+    LENT.with(|l| {
+      let mut l = l.borrow_mut();
+      // The lent read is large, so it is set up in place: only a read within another moves it.
+      let outer = l
+        .active
+        .then(|| Box::new(std::mem::replace(&mut *l, Lent::idle())));
+      l.lend(source, chunks);
+      Lending { outer, live: true }
+    })
   }
 
   /// Ends the read: `take` has Envoy hand over its chunks if anything keeps a piece of them.
@@ -309,14 +358,22 @@ impl Lending {
   }
 
   fn end(&mut self, take: impl FnOnce(ReadSource, &mut Vec<EnvoySlice>)) {
-    let Some(before) = self.0.take() else {
+    if !std::mem::replace(&mut self.live, false) {
       return;
-    };
-    let Some(mut lent) = LENT.with(|l| std::mem::replace(&mut *l.borrow_mut(), before)) else {
-      return;
-    };
-    drop(std::mem::take(&mut lent.owners));
-    let Some(read) = lent.read.clone() else {
+    }
+    let outer = self.outer.take();
+    // What is lent goes back to the read around this one, if any, before Envoy is called.
+    let (source, read, taken) = LENT.with(|l| {
+      let mut l = l.borrow_mut();
+      l.owners.clear();
+      let ended = (l.source, l.read.take(), l.taken);
+      match outer {
+        Some(outer) => *l = *outer,
+        None => l.active = false,
+      }
+      ended
+    });
+    let Some(read) = read else {
       return;
     };
     let kept = read
@@ -325,7 +382,9 @@ impl Lending {
       .iter()
       .any(|s| s.owners > 0 && s.slice.is_none());
     if kept {
-      lent.take(take);
+      if !taken {
+        hand_over(source, &read, take);
+      }
       assert!(
         read
           .slots
@@ -344,7 +403,6 @@ impl Lending {
       .filter_map(|s| s.slice.take())
       .collect();
     drop(unused);
-    drop(lent);
     keep_read(&read);
   }
 }
@@ -365,7 +423,7 @@ pub fn lend<R>(source: ReadSource, chunks: &[(*const u8, usize)], f: impl FnOnce
 
 /// Whether Envoy lends what is being read.
 pub fn lending() -> bool {
-  LENT.with(|l| l.borrow().is_some())
+  LENT.with(|l| l.borrow().active)
 }
 
 /// `bytes` shared with what Envoy lent, if they are a piece of one chunk of it.
@@ -374,7 +432,7 @@ pub fn borrow(bytes: &[u8]) -> Option<Bytes> {
   let end = at + bytes.len();
   LENT.with(|l| {
     let mut l = l.borrow_mut();
-    let lent = l.as_mut()?;
+    let lent = Some(&mut *l).filter(|l| l.active)?;
     let index = lent.find(at, end)?;
     let owner = lent.owner(index)?;
     let base = owner.as_ptr() as usize;
@@ -403,7 +461,7 @@ pub fn moved(
   }
   LENT.with(|l| {
     let mut l = l.borrow_mut();
-    let Some(lent) = l.as_mut().filter(|l| !l.taken) else {
+    let Some(lent) = Some(&mut *l).filter(|l| l.active && !l.taken) else {
       return Err(body);
     };
     let Some(read) = lent.read.clone() else {
@@ -522,7 +580,7 @@ impl Moved {
     }
     LENT.with(|l| {
       let l = l.borrow();
-      let Some(read) = l.as_ref().and_then(|l| l.read.as_ref()) else {
+      let Some(read) = l.read.as_ref().filter(|_| l.active) else {
         return;
       };
       let mut slots = read.slots.borrow_mut();
@@ -1226,6 +1284,40 @@ pub(crate) mod tests {
       assert_eq!(released(), [1]);
       assert_eq!(kept(), 1, "a read whose last piece went after it");
     });
+  }
+
+  #[test]
+  fn a_read_within_a_read_lends_its_own_chunks_then_the_outer_ones_again() {
+    let outer = b"outer".to_vec();
+    let inner = b"inner".to_vec();
+    let outer_chunks = [(outer.as_ptr(), outer.len())];
+    let inner_chunks = [(inner.as_ptr(), inner.len())];
+    let shared =
+      |body: &Body, bytes: &[u8]| matches!(body, Body::Shared(b) if b.as_ptr() == bytes.as_ptr());
+    let mut connection = FakeConnection::default();
+    crate::downstream::scoped(&mut connection, || {
+      lend(ReadSource::Downstream, &outer_chunks, || {
+        let before = Body::lent(&outer[1 ..]);
+        assert!(shared(&before, &outer[1 ..]));
+        lend(ReadSource::Upstream(7), &inner_chunks, || {
+          assert!(shared(&Body::lent(&inner[1 ..]), &inner[1 ..]));
+          assert!(
+            matches!(Body::lent(&outer[2 ..]), Body::Owned(_)),
+            "only the inner read is lent"
+          );
+        });
+        assert!(lending());
+        assert!(shared(&Body::lent(&outer[2 ..]), &outer[2 ..]));
+        assert!(matches!(Body::lent(&inner[1 ..]), Body::Owned(_)));
+        assert_eq!(before, b"uter");
+      });
+      assert!(!lending());
+      lend(ReadSource::Downstream, &inner_chunks, || {
+        assert!(shared(&Body::lent(&inner[3 ..]), &inner[3 ..]));
+      });
+    });
+    assert!(!lending());
+    assert_eq!(connection.reads_taken, 0);
   }
 
   #[test]

@@ -49,6 +49,11 @@ impl StreamCodec {
     self.events.push_back(event);
   }
 
+  /// Whether there is output or an ended try to take.
+  pub fn has_output(&self) -> bool {
+    !self.output.is_empty() || !self.ended.is_empty()
+  }
+
   pub fn take_output(&mut self) -> StreamOutputs {
     std::mem::take(&mut self.output)
   }

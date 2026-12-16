@@ -148,6 +148,14 @@ pub fn emptied<T>(b: Box<T>) -> Box<MaybeUninit<T>> {
   }
 }
 
+/// The value of `b`, and its box, which holds nothing.
+fn unbox<T>(b: Box<T>) -> (T, Box<MaybeUninit<T>>) {
+  let raw = Box::into_raw(b);
+  // SAFETY: the value is read out of the live box once, and the box, which then holds nothing,
+  // frees it as a `MaybeUninit<T>`, of the same layout.
+  unsafe { (raw.read(), Box::from_raw(raw.cast::<MaybeUninit<T>>())) }
+}
+
 /// Up to `most` empty boxes for values of `T`, for a thread local.
 pub struct Spares<T> {
   boxes: RefCell<Vec<Box<MaybeUninit<T>>>>,
@@ -164,18 +172,20 @@ impl<T> Spares<T> {
 
   /// `value` in a kept box, or a new one if none is kept.
   pub fn boxed(&self, value: T) -> Box<T> {
-    match self.boxes.borrow_mut().pop() {
+    match self.take_empty() {
       Some(spare) => Box::write(spare, value),
       None => Box::new(value),
     }
   }
 
+  /// A kept box, if there is one.
+  pub fn take_empty(&self) -> Option<Box<MaybeUninit<T>>> {
+    self.boxes.borrow_mut().pop()
+  }
+
   /// The value of `b`, whose box is kept.
   pub fn unboxed(&self, b: Box<T>) -> T {
-    let raw = Box::into_raw(b);
-    // SAFETY: the value is read out of the live box once, and the box, which then holds nothing,
-    // frees it as a `MaybeUninit<T>`, of the same layout, if it is not kept.
-    let (value, spare) = unsafe { (raw.read(), Box::from_raw(raw.cast::<MaybeUninit<T>>())) };
+    let (value, spare) = unbox(b);
     self.keep_empty(spare);
     value
   }
@@ -193,7 +203,7 @@ impl<T> Spares<T> {
     self.boxes.borrow().len()
   }
 
-  fn keep_empty(&self, spare: Box<MaybeUninit<T>>) {
+  pub fn keep_empty(&self, spare: Box<MaybeUninit<T>>) {
     let mut boxes = self.boxes.borrow_mut();
     if boxes.capacity() == 0 {
       boxes.reserve_exact(self.most);
@@ -256,11 +266,13 @@ pub trait Spare: Sized + 'static {
 pub struct Kept<T: Spare>(ManuallyDrop<Box<T>>);
 
 impl<T: Spare> Kept<T> {
+  // The value is moved once, into its box: values of these types are large.
   pub fn new(value: T) -> Self {
-    let mut value = Some(value);
-    let b = T::spares()
-      .try_with(|spares| spares.boxed(value.take().expect("boxed once")))
-      .unwrap_or_else(|_| Box::new(value.take().expect("boxed once")));
+    let spare = T::spares().try_with(Spares::take_empty).ok().flatten();
+    let b = match spare {
+      Some(spare) => Box::write(spare, value),
+      None => Box::new(value),
+    };
     Kept(ManuallyDrop::new(b))
   }
 
@@ -268,10 +280,10 @@ impl<T: Spare> Kept<T> {
   pub fn into_inner(self) -> T {
     let mut this = ManuallyDrop::new(self);
     // SAFETY: the box is taken once, from a value that is not dropped.
-    let mut b = Some(unsafe { ManuallyDrop::take(&mut this.0) });
-    T::spares()
-      .try_with(|spares| spares.unboxed(b.take().expect("unboxed once")))
-      .unwrap_or_else(|_| *b.take().expect("unboxed once"))
+    let (value, spare) = unbox(unsafe { ManuallyDrop::take(&mut this.0) });
+    // Without the thread local, the box goes with the closure.
+    let _ = T::spares().try_with(|spares| spares.keep_empty(spare));
+    value
   }
 }
 
