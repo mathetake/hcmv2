@@ -8916,11 +8916,7 @@ mod tests {
   }
 
   fn host_id(id: u64) -> UpstreamHost {
-    UpstreamHost {
-      address: format!("10.0.0.{id}:80"),
-      hostname: String::new(),
-      id,
-    }
+    UpstreamHost::new(format!("10.0.0.{id}:80"), String::new(), id)
   }
 
   #[test]
@@ -9323,11 +9319,7 @@ mod tests {
     assert_eq!(t, ["CONNECT1:backend"]);
     c.on_upstream_host(
       1,
-      UpstreamHost {
-        address: "10.0.0.1:80".to_string(),
-        hostname: "backend.local".to_string(),
-        id: 0,
-      },
+      UpstreamHost::new("10.0.0.1:80".to_string(), "backend.local".to_string(), 0),
     );
     let t = text(&c.on_upstream_ready(1));
     assert_eq!(t.len(), 1, "{t:?}");
@@ -9347,11 +9339,7 @@ mod tests {
     c.on_downstream_data(GET, false);
     c.on_upstream_host(
       1,
-      UpstreamHost {
-        address: "10.0.0.1:80".to_string(),
-        hostname: String::new(),
-        id: 0,
-      },
+      UpstreamHost::new("10.0.0.1:80".to_string(), String::new(), 0),
     );
     let t = text(&c.on_upstream_ready(1));
     assert!(
@@ -14668,11 +14656,7 @@ mod tests {
     }
 
     fn host(address: &str, hostname: &str) -> UpstreamHost {
-      UpstreamHost {
-        address: address.to_string(),
-        hostname: hostname.to_string(),
-        id: 0,
-      }
+      UpstreamHost::new(address.to_string(), hostname.to_string(), 0)
     }
 
     #[test]
@@ -17672,11 +17656,8 @@ mod tests {
 
     #[test]
     fn each_stream_shares_the_connection_to_the_host_the_load_balancer_picks_for_it() {
-      let host = |id: u64| crate::format::UpstreamHost {
-        address: format!("10.0.0.{id}:80"),
-        hostname: String::new(),
-        id,
-      };
+      let host =
+        |id: u64| crate::format::UpstreamHost::new(format!("10.0.0.{id}:80"), String::new(), id);
       let mut c = manager();
       let mut d = crate::downstream::tests::FakeConnection {
         http2_clusters: vec!["backend".to_string()],

@@ -90,15 +90,31 @@ pub struct StreamInfo<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpstreamHost {
   /// The address as Envoy formats it, such as `10.0.0.1:80`.
-  pub address: String,
+  address: String,
   pub hostname: String,
   /// Identifies the host among the hosts that exist.
   pub id: u64,
+  /// `address` as an IP address and port, if it is one, read once as formats ask for it often.
+  socket: Option<SocketAddr>,
 }
 
 impl UpstreamHost {
-  fn socket_address(&self) -> Option<SocketAddr> {
-    self.address.parse().ok()
+  pub fn new(address: String, hostname: String, id: u64) -> Self {
+    let socket = address.parse().ok();
+    Self {
+      address,
+      hostname,
+      id,
+      socket,
+    }
+  }
+
+  pub fn address(&self) -> &str {
+    &self.address
+  }
+
+  pub fn socket_address(&self) -> Option<SocketAddr> {
+    self.socket
   }
 
   /// `hostname()`, else the address.
@@ -2538,11 +2554,7 @@ pub(crate) mod tests {
                %UPSTREAM_REMOTE_PORT% %UPSTREAM_LOCAL_ADDRESS% \
                %UPSTREAM_LOCAL_ADDRESS_WITHOUT_PORT% %UPSTREAM_LOCAL_PORT%";
     assert_eq!(run(all, StreamInfo::default()), "- - - - - - - - - - - - -");
-    let host = UpstreamHost {
-      address: "10.0.0.1:80".to_string(),
-      hostname: "backend:8080".to_string(),
-      id: 0,
-    };
+    let host = UpstreamHost::new("10.0.0.1:80".to_string(), "backend:8080".to_string(), 0);
     let picked = StreamInfo {
       upstream_host: Some(&host),
       ..StreamInfo::default()
@@ -2562,11 +2574,7 @@ pub(crate) mod tests {
        10.0.0.0/24 80 10.0.0.2:5000 10.0.0.2 5000"
     );
     // A pipe has no port, and no IP to strip one from.
-    let pipe = UpstreamHost {
-      address: "/tmp/sock".to_string(),
-      hostname: String::new(),
-      id: 0,
-    };
+    let pipe = UpstreamHost::new("/tmp/sock".to_string(), String::new(), 0);
     let piped = StreamInfo {
       upstream_host: Some(&pipe),
       upstream_ready: true,

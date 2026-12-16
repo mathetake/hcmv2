@@ -1039,16 +1039,16 @@ fn shared_host(id: u64, address: &[u8], hostname: &[u8]) -> Arc<UpstreamHost> {
   }
   RECENT.with_borrow_mut(|(hosts, next)| {
     let same = |h: &&Arc<UpstreamHost>| {
-      h.id == id && h.address.as_bytes() == address && h.hostname.as_bytes() == hostname
+      h.id == id && h.address().as_bytes() == address && h.hostname.as_bytes() == hostname
     };
     if let Some(h) = hosts.iter().find(same) {
       return h.clone();
     }
-    let host = Arc::new(UpstreamHost {
-      address: String::from_utf8_lossy(address).into_owned(),
-      hostname: String::from_utf8_lossy(hostname).into_owned(),
+    let host = Arc::new(UpstreamHost::new(
+      String::from_utf8_lossy(address).into_owned(),
+      String::from_utf8_lossy(hostname).into_owned(),
       id,
-    });
+    ));
     if hosts.len() < SHARED_HOSTS {
       hosts.push(host.clone());
     } else {
@@ -2006,7 +2006,7 @@ mod tests {
     // Another address, hostname or id is another host.
     let b = shared_host(1, b"10.0.0.2:80", b"");
     assert!(!Arc::ptr_eq(&a, &b));
-    assert_eq!((b.id, b.address.as_str()), (1, "10.0.0.2:80"));
+    assert_eq!((b.id, b.address()), (1, "10.0.0.2:80"));
     let c = shared_host(1, b"10.0.0.1:80", b"h");
     assert_eq!(c.hostname, "h");
     assert!(!Arc::ptr_eq(&a, &c));
@@ -2014,7 +2014,7 @@ mod tests {
     assert!(Arc::ptr_eq(&a, &shared_host(1, b"10.0.0.1:80", b"")));
     // Bytes that are not UTF-8 never match the host made of them.
     let d = shared_host(3, b"\xff", b"");
-    assert_eq!(d.address, "\u{fffd}");
+    assert_eq!(d.address(), "\u{fffd}");
     assert!(!Arc::ptr_eq(&d, &shared_host(3, b"\xff", b"")));
     for i in 0 .. SHARED_HOSTS {
       shared_host(100 + i as u64, b"x", b"");

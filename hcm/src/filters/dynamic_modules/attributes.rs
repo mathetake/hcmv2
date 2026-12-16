@@ -87,7 +87,7 @@ pub fn string(cb: &dyn FilterCallbacks, id: Id) -> Option<Vec<u8>> {
         Id::ConnectionRequestedServerName => {
           (!info.requested_server_name.is_empty()).then(|| text(info.requested_server_name))?
         },
-        Id::UpstreamAddress => info.upstream_host.and_then(|h| text(&h.address)),
+        Id::UpstreamAddress => info.upstream_host.and_then(|h| text(h.address())),
         Id::UpstreamLocalAddress => info.upstream_local.map(|a| a.to_string().into_bytes()),
         Id::UpstreamTransportFailureReason => info
           .upstream_transport_failure_reason
@@ -150,7 +150,7 @@ pub fn int(cb: &dyn FilterCallbacks, id: Id) -> Option<u64> {
     Id::SourcePort => port(info.remote),
     Id::DestinationPort => port(info.local),
     Id::ConnectionId => Some(info.connection_id),
-    Id::UpstreamPort => port(info.upstream_host.and_then(|h| h.address.parse().ok())),
+    Id::UpstreamPort => port(info.upstream_host.and_then(|h| h.socket_address())),
     Id::UpstreamRequestAttemptCount => Some(info.attempt_count.map_or(0, u64::from)),
     _ => None,
   }
@@ -305,10 +305,11 @@ mod tests {
   fn stream_attributes_come_from_its_info() {
     let flags: &'static ResponseFlags = Box::leak(Box::default());
     let mut cb = with_request(&[]);
-    let upstream: &'static UpstreamHost = Box::leak(Box::new(UpstreamHost {
-      address: "10.0.0.1:8080".into(),
-      ..UpstreamHost::default()
-    }));
+    let upstream: &'static UpstreamHost = Box::leak(Box::new(UpstreamHost::new(
+      "10.0.0.1:8080".into(),
+      String::new(),
+      0,
+    )));
     cb.info = Some(StreamInfo {
       http10: true,
       remote: Some("1.2.3.4:5".parse().unwrap()),

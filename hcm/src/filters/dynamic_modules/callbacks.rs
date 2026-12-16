@@ -1516,7 +1516,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_stream_send_trail
 fn attempted_host(cb: &dyn FilterCallbacks) -> Option<Vec<u8>> {
   let info = cb.stream_info()?;
   let host = info.upstream_host.filter(|_| info.upstream_ready)?;
-  Some(host.address.clone().into_bytes())
+  Some(host.address().as_bytes().to_vec())
 }
 
 /// The router has made an upstream request, which gives the stream its upstream info.
@@ -4018,11 +4018,11 @@ mod tests {
       (None, 0, false, None, 0, 0, false)
     );
     f.cb.state.info.attempt_count = Some(1);
-    f.cb.state.info.upstream_host = Some(std::sync::Arc::new(crate::format::UpstreamHost {
-      address: "10.0.0.1:80".into(),
-      hostname: String::new(),
-      id: 1,
-    }));
+    f.cb.state.info.upstream_host = Some(std::sync::Arc::new(crate::format::UpstreamHost::new(
+      "10.0.0.1:80".into(),
+      String::new(),
+      1,
+    )));
     assert_eq!(
       read(&mut f, &mut text, &mut hosts),
       (None, 0, true, None, 0, 0, true)
