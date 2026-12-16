@@ -1015,10 +1015,15 @@ impl HcmFilter {
 /// asked for first: a connection Envoy's pool gives at once can resume streams, whose writes then
 /// go after the writes they had asked for.
 pub(crate) fn follow_up(queue: &mut VecDeque<Action>, mut actions: Vec<Action>) -> Vec<Action> {
-  // Most actions lead to none.
-  if !actions.is_empty() {
-    queue.extend(actions.drain(..));
+  // Most actions lead to none, and the rest mostly come after the last queued one, which takes
+  // their buffer instead of copying them.
+  if actions.is_empty() {
+    return actions;
   }
+  if queue.is_empty() {
+    return Vec::from(std::mem::replace(queue, VecDeque::from(actions)));
+  }
+  queue.extend(actions.drain(..));
   actions
 }
 
@@ -1851,6 +1856,34 @@ mod tests {
     );
     drop(c.filter());
     assert_eq!((kept_maps(), kept_buffers()), (0, 0), "nor empty ones");
+  }
+
+  #[test]
+  fn follow_ups_go_after_the_queued_actions_in_order() {
+    use crate::connection::Action::{DownstreamReadDisable as Disable, Upstream};
+    let up = |id: u64| Upstream {
+      id,
+      bytes: vec![id as u8].into(),
+    };
+    let mut queue = VecDeque::with_capacity(8);
+    let spent = follow_up(&mut queue, Vec::with_capacity(3));
+    assert!(spent.is_empty());
+    assert_eq!(spent.capacity(), 3);
+    assert!(queue.is_empty());
+    // An empty queue takes the buffer of the follow ups and gives back its own.
+    let spent = follow_up(&mut queue, vec![up(1), Disable(true)]);
+    assert!(spent.is_empty());
+    assert!(spent.capacity() >= 8);
+    assert_eq!(queue, [up(1), Disable(true)]);
+    assert_eq!(queue.pop_front(), Some(up(1)));
+    let spent = follow_up(&mut queue, vec![up(2), up(3)]);
+    assert!(spent.is_empty());
+    assert_eq!(spent.capacity(), 2);
+    assert_eq!(queue, [Disable(true), up(2), up(3)]);
+    while queue.pop_front().is_some() {}
+    let spent = follow_up(&mut queue, vec![Disable(false)]);
+    assert_eq!(queue, [Disable(false)]);
+    assert!(spent.is_empty());
   }
 
   #[test]

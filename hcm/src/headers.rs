@@ -32,6 +32,12 @@ fn tag_of(name: &[u8]) -> u32 {
   (name.len() as u32) << 8 | u32::from(name.first().map_or(0, u8::to_ascii_lowercase))
 }
 
+/// The bit of [`HeaderMap`]'s `present` for names with `tag`.
+#[inline]
+fn bit(tag: u32) -> u64 {
+  1 << (tag.wrapping_mul(0x9E37_79B9) >> 26)
+}
+
 /// The headers a map holds without allocating for them.
 const INLINE_ENTRIES: usize = 6;
 
@@ -64,6 +70,9 @@ pub struct HeaderMap {
   entries: SmallVec<[Entry; INLINE_ENTRIES]>,
   /// The bytes of `data` that no entry uses.
   garbage: usize,
+  /// The bits of the names the map has, and may have had, so that a lookup of a name it does not
+  /// have mostly skips the scan.
+  present: u64,
 }
 
 impl Clone for HeaderMap {
@@ -72,6 +81,7 @@ impl Clone for HeaderMap {
     map.data.extend_from_slice(&self.data);
     map.entries.extend_from_slice(&self.entries);
     map.garbage = self.garbage;
+    map.present = self.present;
     map
   }
 }
@@ -154,6 +164,7 @@ impl HeaderMap {
       data: Vec::new(),
       entries: SmallVec::new_const(),
       garbage: 0,
+      present: 0,
     }
   }
 
@@ -171,6 +182,7 @@ impl HeaderMap {
         SmallVec::new()
       },
       garbage: 0,
+      present: 0,
     }
   }
 
@@ -263,7 +275,10 @@ impl HeaderMap {
   pub fn add(&mut self, key: &[u8], value: &[u8]) {
     let entry = self.push_bytes(key, value);
     self.room_for_entry();
-    if key.first() == Some(&b':') {
+    self.present |= bit(entry.tag);
+    // Pseudo-headers mostly come before the others, which they otherwise go ahead of.
+    let pseudo = |e: &Entry| e.tag & 0xff == u32::from(b':');
+    if key.first() == Some(&b':') && !self.entries.last().is_none_or(pseudo) {
       let at = self.pseudo_end();
       self.entries.insert(at, entry);
     } else {
@@ -411,28 +426,46 @@ impl HeaderMap {
   pub fn remove_if(&mut self, mut f: impl FnMut(&[u8]) -> bool) {
     let (data, garbage) = (&self.data, &mut self.garbage);
     let before = self.entries.len();
+    let mut present = 0;
     self.entries.retain(|e| {
       let key = &data[e.key as usize .. (e.key + e.key_len()) as usize];
       let drop = f(key);
       if drop {
         *garbage += (e.key_len() + e.value_len) as usize;
+      } else {
+        present |= bit(e.tag);
       }
       !drop
     });
+    self.present = present;
     if before != self.entries.len() {
       self.compact_if_needed();
     }
   }
 
+  /// The entries a lookup of names with `tag` scans: none when no name the map has shares its
+  /// bit.
+  #[inline]
+  fn scanned(&self, tag: u32) -> &[Entry] {
+    if self.present & bit(tag) == 0 {
+      &[]
+    } else {
+      &self.entries
+    }
+  }
+
   fn position(&self, key: &[u8]) -> Option<usize> {
     let tag = tag_of(key);
-    self.entries.iter().position(|e| self.matches(e, tag, key))
+    self
+      .scanned(tag)
+      .iter()
+      .position(|e| self.matches(e, tag, key))
   }
 
   pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
     let tag = tag_of(key);
     self
-      .entries
+      .scanned(tag)
       .iter()
       .find(|e| self.matches(e, tag, key))
       .map(|e| self.value_of(e))
@@ -441,7 +474,7 @@ impl HeaderMap {
   pub fn get_nth(&self, key: &[u8], index: usize) -> Option<&[u8]> {
     let tag = tag_of(key);
     self
-      .entries
+      .scanned(tag)
       .iter()
       .filter(|e| self.matches(e, tag, key))
       .nth(index)
@@ -453,7 +486,11 @@ impl HeaderMap {
     let tag = tag_of(key);
     let mut nth = None;
     let mut count = 0;
-    for e in self.entries.iter().filter(|e| self.matches(e, tag, key)) {
+    for e in self
+      .scanned(tag)
+      .iter()
+      .filter(|e| self.matches(e, tag, key))
+    {
       if count == index {
         nth = Some(self.value_of(e));
       }
@@ -465,7 +502,7 @@ impl HeaderMap {
   pub fn get_all(&self, key: &[u8]) -> Vec<&[u8]> {
     let tag = tag_of(key);
     self
-      .entries
+      .scanned(tag)
       .iter()
       .filter(|e| self.matches(e, tag, key))
       .map(|e| self.value_of(e))
@@ -476,7 +513,7 @@ impl HeaderMap {
   pub fn get_all_inline(&self, key: &[u8]) -> SmallVec<[&[u8]; 2]> {
     let tag = tag_of(key);
     self
-      .entries
+      .scanned(tag)
       .iter()
       .filter(|e| self.matches(e, tag, key))
       .map(|e| self.value_of(e))
@@ -486,7 +523,7 @@ impl HeaderMap {
   pub fn count(&self, key: &[u8]) -> usize {
     let tag = tag_of(key);
     self
-      .entries
+      .scanned(tag)
       .iter()
       .filter(|e| self.matches(e, tag, key))
       .count()
@@ -501,7 +538,7 @@ impl HeaderMap {
   pub fn has_token(&self, key: &[u8], token: &[u8]) -> bool {
     let tag = tag_of(key);
     self
-      .entries
+      .scanned(tag)
       .iter()
       .filter(|e| self.matches(e, tag, key))
       .any(|e| {
@@ -766,6 +803,18 @@ mod tests {
     h.add(b":path", b"/");
     let keys: Vec<&[u8]> = h.iter().map(|(k, _)| k).collect();
     assert_eq!(keys, vec![&b":method"[..], b":path", b"host", b"x"]);
+    let mut h = HeaderMap::new();
+    h.add(b":method", b"GET");
+    h.add(b":path", b"/");
+    h.add(b"host", b"a");
+    h.add(b":scheme", b"http");
+    h.add(b"x", b"1");
+    let keys: Vec<&[u8]> = h.iter().map(|(k, _)| k).collect();
+    assert_eq!(
+      keys,
+      vec![&b":method"[..], b":path", b":scheme", b"host", b"x"]
+    );
+    assert_eq!(h.get(b":scheme"), Some(&b"http"[..]));
   }
 
   #[test]
@@ -899,6 +948,98 @@ mod tests {
     assert!(h.remove(b"X-Foo"));
     assert!(!h.remove(b"x-foo"));
     assert!(h.is_empty());
+  }
+
+  #[test]
+  fn lookups_find_what_a_scan_finds_as_names_come_and_go() {
+    let names: Vec<Vec<u8>> = (0 .. 120u32)
+      .map(|i| {
+        let mut n = vec![b"axXc:-"[(i % 6) as usize]];
+        n.extend(std::iter::repeat_n(b'a' + (i % 7) as u8, (i % 23) as usize));
+        if i % 5 == 0 {
+          n.make_ascii_uppercase();
+        }
+        n
+      })
+      .collect();
+    let mut model: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut h = HeaderMap::new();
+    let mut seed = 7u64;
+    for step in 0 .. 3000u32 {
+      seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+      let name = &names[(seed >> 33) as usize % names.len()];
+      let lower = name.to_ascii_lowercase();
+      let value = step.to_string().into_bytes();
+      match (seed >> 20) % 8 {
+        0 ..= 2 => {
+          h.add(name, &value);
+          model.push((lower.clone(), value));
+        },
+        3 => {
+          h.remove(name);
+          model.retain(|(k, _)| *k != lower);
+        },
+        4 => {
+          let first = lower.first().copied();
+          h.remove_if(|k| k.first().copied() == first);
+          model.retain(|(k, _)| k.first().copied() != first);
+        },
+        5 => h = h.clone(),
+        6 if model.len() > 12 => {
+          h.remove_if(|_| true);
+          model.clear();
+          assert_eq!(h.present, 0);
+        },
+        _ => {},
+      }
+      for n in &names {
+        let l = n.to_ascii_lowercase();
+        let all: Vec<&[u8]> = model
+          .iter()
+          .filter(|(k, _)| *k == l)
+          .map(|(_, v)| &v[..])
+          .collect();
+        assert_eq!(h.get(n), all.first().copied(), "step {step}");
+        assert_eq!(h.get_all(n), all);
+        assert_eq!(h.get_all_inline(n).to_vec(), all);
+        assert_eq!(h.count(n), all.len());
+        assert_eq!(h.contains(n), !all.is_empty());
+        assert_eq!(h.get_nth(n, 1), all.get(1).copied());
+        assert_eq!(h.nth_and_count(n, 0), (all.first().copied(), all.len()));
+      }
+    }
+  }
+
+  #[test]
+  fn names_a_map_has_not_had_are_not_scanned_for() {
+    let mut h = HeaderMap::new();
+    assert!(h.scanned(tag_of(b"x-foo")).is_empty());
+    h.add(b"x-foo", b"1");
+    assert_eq!(h.scanned(tag_of(b"X-FOO")).len(), 1);
+    let absent = [
+      &b"x-envoy-internal"[..],
+      b"te",
+      b"via",
+      b"x-request-id",
+      b"authorization",
+    ];
+    assert!(absent
+      .iter()
+      .all(|n| bit(tag_of(n)) != bit(tag_of(b"x-foo"))));
+    for n in absent {
+      assert!(h.scanned(tag_of(n)).is_empty());
+    }
+    h.add(b"te", b"trailers");
+    assert!(h.remove(b"x-foo"));
+    assert!(h.scanned(tag_of(b"x-foo")).is_empty());
+    assert_eq!(h.scanned(tag_of(b"te")).len(), 1);
+    h.add(b"x-foo", b"1");
+    h.add(b"x-bar", b"2");
+    let copy = h.clone();
+    assert_eq!(copy.present, h.present);
+    assert_eq!(copy.get(b"x-bar"), Some(&b"2"[..]));
   }
 
   #[test]

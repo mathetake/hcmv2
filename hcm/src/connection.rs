@@ -1907,8 +1907,9 @@ impl Connection {
           for cookie in &stream.set_cookies {
             headers.add(b"set-cookie", cookie);
           }
+          let code = status_code(&headers);
           let info = &mut stream.chain.state_mut().info;
-          info.response_code = status_code(&headers);
+          info.response_code = code;
           info.set_static_details(
             if handshake_failed {
               "websocket_handshake_unsuccessful"
@@ -1922,12 +1923,10 @@ impl Connection {
           if let Some((selected, _)) = &stream.forwarded {
             let state = stream.chain.state();
             let request = state.request_headers.as_ref().unwrap_or(&NO_HEADERS);
-            let view = state.info.view();
-            let info = StreamInfo {
-              response_code: status_code(&headers),
-              response_code_details: Some("via_upstream"),
-              ..stream.routes.route_info(selected, &view)
-            };
+            let mut info = state.info.view();
+            stream.routes.add_route_info(selected, &mut info);
+            info.response_code = code;
+            info.response_code_details = Some("via_upstream");
             stream
               .routes
               .finalize_response_headers(selected, &mut headers, request, &info);
@@ -5618,7 +5617,12 @@ fn grpc_to_http_status(value: &[u8]) -> u32 {
 }
 
 fn status_code(h: &HeaderMap) -> Option<u32> {
-  std::str::from_utf8(h.get(b":status")?).ok()?.parse().ok()
+  match *h.get(b":status")? {
+    [a @ b'0' ..= b'9', b @ b'0' ..= b'9', c @ b'0' ..= b'9'] => {
+      Some(u32::from(a - b'0') * 100 + u32::from(b - b'0') * 10 + u32::from(c - b'0'))
+    },
+    ref v => std::str::from_utf8(v).ok()?.parse().ok(),
+  }
 }
 
 fn router_reply(status: u32, body: String, details: String) -> LocalReplyRequest {
@@ -5977,6 +5981,27 @@ mod tests {
   use crate::stream::Direction;
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::Mutex;
+
+  #[test]
+  fn status_codes_are_read_as_decimal_numbers() {
+    let code = |v: &[u8]| {
+      let mut h = HeaderMap::new();
+      h.add(b":status", v);
+      status_code(&h)
+    };
+    assert_eq!(code(b"200"), Some(200));
+    assert_eq!(code(b"099"), Some(99));
+    assert_eq!(code(b"999"), Some(999));
+    assert_eq!(code(b"1000"), Some(1000));
+    assert_eq!(code(b"20"), Some(20));
+    assert_eq!(code(b"+20"), Some(20));
+    assert_eq!(code(b"2:0"), None);
+    assert_eq!(code(b"/00"), None);
+    assert_eq!(code(b" 200"), None);
+    assert_eq!(code(b""), None);
+    assert_eq!(code(b"\xff00"), None);
+    assert_eq!(status_code(&HeaderMap::new()), None);
+  }
 
   #[test]
   fn connect_options_that_are_carried_out_or_dropped_leave_their_box_for_the_next() {
