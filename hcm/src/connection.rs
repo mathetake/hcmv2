@@ -921,6 +921,11 @@ impl Connection {
     self.events.set_waker(waker);
   }
 
+  /// Whether a filter has a scheduler that the network filter has no waker for yet.
+  pub fn wants_waker(&self) -> bool {
+    self.events.wants_waker()
+  }
+
   /// Runs the filter events committed since the last call.
   pub fn on_filter_events(&mut self) -> Vec<Action> {
     for event in self.events.take() {
@@ -9968,6 +9973,32 @@ mod tests {
       text(&c.on_upstream_data(1, UNAVAILABLE, false)),
       vec!["RELEASE1"]
     );
+  }
+
+  #[test]
+  fn the_waker_is_wanted_once_a_filter_has_a_scheduler_and_wakes_for_what_came_before() {
+    let (mut c, _) = connection(Behavior::Pass);
+    c.on_downstream_data(GET, false);
+    assert!(!c.wants_waker(), "no filter has a scheduler");
+    let (mut c, log) = connection(Behavior::Async);
+    assert!(!c.wants_waker());
+    c.on_downstream_data(GET, false);
+    assert!(c.wants_waker());
+    let scheduler = take_scheduler();
+    std::thread::spawn(move || scheduler.commit(1))
+      .join()
+      .unwrap();
+    let wakes = Arc::new(Wakes::default());
+    c.set_waker(wakes.clone());
+    assert!(!c.wants_waker());
+    assert_eq!(*wakes.0.lock().unwrap(), [crate::scheduler::FILTER_EVENTS]);
+    let a = c.on_filter_events();
+    assert!(
+      a.iter()
+        .any(|a| matches!(a, Action::UpstreamConnect { .. })),
+      "{a:?}"
+    );
+    assert!(log.lock().unwrap().contains(&"scheduled(1)".to_string()));
   }
 
   #[test]

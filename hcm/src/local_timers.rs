@@ -14,7 +14,8 @@ type Heap = BinaryHeap<Reverse<(Instant, u64)>>;
 /// The timer stores a worker keeps, as many as a burst of its connections may ask for.
 const SPARE_STORES: usize = 64;
 
-/// The most timers a kept store has room for, so that the store of a busy connection does not stay.
+/// The most live timers a kept store has room for, so that the store of a busy connection does not
+/// stay. Its heap may have room for twice as many, as it keeps canceled ones too.
 const MOST_TIMERS: usize = 64;
 
 thread_local! {
@@ -57,11 +58,10 @@ impl LocalTimers {
 
   pub fn cancel(&mut self, token: u64) {
     if self.live.remove(&token).is_some() && self.heap.len() > 64 + 2 * self.live.len() {
-      self.heap = self
-        .live
-        .iter()
-        .map(|(token, at)| Reverse((*at, *token)))
-        .collect();
+      let live = &self.live;
+      self
+        .heap
+        .retain(|Reverse((at, token))| live.get(token) == Some(at));
     }
   }
 
@@ -106,7 +106,7 @@ impl Drop for LocalTimers {
       std::mem::take(&mut self.live),
       std::mem::take(&mut self.heap),
     );
-    if heap.capacity() == 0 || heap.capacity() > MOST_TIMERS || live.capacity() > MOST_TIMERS {
+    if heap.capacity() == 0 || heap.capacity() > 2 * MOST_TIMERS || live.capacity() > MOST_TIMERS {
       return;
     }
     let (mut live, mut heap) = (live, heap);
@@ -216,5 +216,43 @@ mod tests {
       t.cancel(token);
     }
     assert!(t.heap.len() < 200, "{}", t.heap.len());
+  }
+
+  #[test]
+  fn the_heap_keeps_its_room_when_it_drops_canceled_timers() {
+    let base = Instant::now();
+    let mut t = LocalTimers::default();
+    t.set(0, at(base, 5000));
+    let mut rebuilt = 0;
+    for token in 1 .. 1000 {
+      t.set(token, at(base, 1000 + token));
+      let (len, room) = (t.heap.len(), t.heap.capacity());
+      t.cancel(token);
+      if t.heap.len() < len {
+        rebuilt += 1;
+        assert_eq!(
+          t.heap.capacity(),
+          room,
+          "the rebuilt heap allocates nothing"
+        );
+      }
+    }
+    assert!(rebuilt > 1, "{rebuilt}");
+    assert_eq!(t.earliest(), Some(at(base, 5000)));
+    assert_eq!(t.due(at(base, 5000)).as_slice(), [0]);
+    drop(t);
+    let mut t = LocalTimers::default();
+    t.set(0, at(base, 1000));
+    let before = kept_stores();
+    for token in 1 .. 200 {
+      t.set(token, at(base, 1000 + token));
+      t.cancel(token);
+    }
+    drop(t);
+    assert_eq!(
+      kept_stores(),
+      before + 1,
+      "the store of a connection with a few timers is kept"
+    );
   }
 }

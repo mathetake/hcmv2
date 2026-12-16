@@ -213,6 +213,10 @@ impl Http2Connection {
     self.events.set_waker(waker);
   }
 
+  pub fn wants_waker(&self) -> bool {
+    self.events.wants_waker()
+  }
+
   pub fn set_buffer_limit(&mut self, limit: u32) {
     self.buffer_limit = limit;
   }
@@ -1486,6 +1490,13 @@ impl ConnectionManager {
 
   pub fn set_waker(&mut self, waker: Arc<dyn Wake>) {
     each!(self, c => c.set_waker(waker))
+  }
+
+  pub fn wants_waker(&self) -> bool {
+    match &self.protocol {
+      Protocol::Http1(c) => c.wants_waker(),
+      Protocol::Http2(c) => c.wants_waker(),
+    }
   }
 
   pub fn set_buffer_limit(&mut self, limit: u32) {

@@ -5,7 +5,7 @@ use crate::codec::StreamId;
 use crate::timers::Wake;
 use smallvec::SmallVec;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// The event of the network filter's scheduler that runs the pending filter events.
@@ -20,6 +20,9 @@ pub type FilterEvent = (StreamId, usize, u64);
 pub struct FilterEvents {
   head: AtomicPtr<Node>,
   waker: OnceLock<Arc<dyn Wake>>,
+  /// Whether a filter has a scheduler: the network filter's own scheduler, the waker, is made only
+  /// then, as most connections have no filter that asks for one.
+  wanted: AtomicBool,
 }
 
 struct Node {
@@ -28,9 +31,23 @@ struct Node {
 }
 
 impl FilterEvents {
-  /// Sets what wakes the worker thread with [`FILTER_EVENTS`], once.
+  /// Sets what wakes the worker thread with [`FILTER_EVENTS`], once, and wakes it for the events
+  /// committed before.
   pub fn set_waker(&self, waker: Arc<dyn Wake>) {
-    let _ = self.waker.set(waker);
+    if self.waker.set(waker).is_ok() {
+      // A push that saw no waker comes before this load sees its event: either it wakes, or this.
+      fence(Ordering::SeqCst);
+      if !self.head.load(Ordering::Relaxed).is_null() {
+        if let Some(waker) = self.waker.get() {
+          waker.wake(FILTER_EVENTS);
+        }
+      }
+    }
+  }
+
+  /// Whether a filter has a scheduler and nothing wakes the worker thread for it yet.
+  pub fn wants_waker(&self) -> bool {
+    self.wanted.load(Ordering::Relaxed) && self.waker.get().is_none()
   }
 
   /// The events committed since the last call, in the order they were.
@@ -68,6 +85,7 @@ impl FilterEvents {
     }
     // One wake runs every event pending by then.
     if head.is_null() {
+      fence(Ordering::SeqCst);
       if let Some(waker) = self.waker.get() {
         waker.wake(FILTER_EVENTS);
       }
@@ -92,6 +110,9 @@ pub struct FilterScheduler {
 
 impl FilterScheduler {
   pub fn new(events: Weak<FilterEvents>, stream: StreamId, filter: usize) -> Self {
+    if let Some(events) = events.upgrade() {
+      events.wanted.store(true, Ordering::Relaxed);
+    }
     Self {
       events,
       stream,
@@ -140,6 +161,24 @@ mod tests {
     assert_eq!(events.take()[..], []);
     s.commit(9);
     assert_eq!(*wakes.0.lock().unwrap(), [FILTER_EVENTS, FILTER_EVENTS]);
+  }
+
+  #[test]
+  fn a_waker_set_once_a_filter_has_a_scheduler_wakes_for_what_it_committed() {
+    let events = Arc::new(FilterEvents::default());
+    assert!(!events.wants_waker(), "no filter has a scheduler");
+    let s = FilterScheduler::new(Arc::downgrade(&events), 1, 0);
+    assert!(events.wants_waker());
+    s.commit(1);
+    let wakes = Arc::new(Wakes::default());
+    events.set_waker(wakes.clone());
+    assert!(!events.wants_waker(), "the waker is there");
+    assert_eq!(*wakes.0.lock().unwrap(), [FILTER_EVENTS]);
+    assert_eq!(events.take()[..], [(1, 0, 1)]);
+    let idle = FilterEvents::default();
+    let none = Arc::new(Wakes::default());
+    idle.set_waker(none.clone());
+    assert_eq!(*none.0.lock().unwrap(), [0u64; 0], "nothing to wake for");
   }
 
   #[test]

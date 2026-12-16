@@ -549,7 +549,8 @@ struct HcmFilter {
   /// The upstream connection whose failure or close hook runs, which outlier results can still go
   /// to.
   ended: Option<(UpstreamId, u64)>,
-  /// The filter's scheduler, which timers fire through.
+  /// The filter's scheduler, which filter events wake it through, made once a filter has a
+  /// scheduler.
   waker: Option<Arc<dyn Wake>>,
   /// The connection's timers, of which the timer service holds the earliest.
   timers: local_timers::LocalTimers,
@@ -1008,6 +1009,10 @@ impl HcmFilter {
       self.connection.recycle_actions(spent);
     }
     self.spare_actions = Vec::from(queue);
+    if self.waker.is_none() && self.connection.wants_waker() {
+      let waker = self.waker(envoy);
+      self.connection.set_waker(waker);
+    }
   }
 }
 
@@ -1190,8 +1195,6 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       envoy.add_proxy_protocol_connection_state();
     }
     self.connection.set_buffer_limit(envoy.get_buffer_limit());
-    let waker = self.waker(envoy);
-    self.connection.set_waker(waker);
     use abi::envoy_dynamic_module_type_attribute_id::{DestinationAddress, SourceAddress};
     let address = |id| socket_address(envoy.get_attribute_string(id)?.as_slice());
     let direct =
