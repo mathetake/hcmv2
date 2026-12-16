@@ -377,9 +377,9 @@ fn configured_filters(
   Ok(filters)
 }
 
-impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
-  fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
-    Box::new(HcmFilter {
+impl HcmConfig {
+  fn filter(&self) -> HcmFilter {
+    HcmFilter {
       connection: multiplex::ConnectionManager::new(self.shared.clone()),
       delayed_close_timeout: self.delayed_close_timeout,
       add_proxy_protocol_connection_state: self.add_proxy_protocol_connection_state,
@@ -394,7 +394,13 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
       drain_ms: self.shared.settings.timeouts.drain_ms,
       started: false,
       drain_pending: false,
-    })
+    }
+  }
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
+  fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+    Box::new(self.filter())
   }
 
   fn on_route_configuration(&self, name: &str, route_configuration: &[u8], version: &str) -> bool {
@@ -1245,9 +1251,12 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       }
     }
   }
+}
 
-  fn on_destroy(&mut self, envoy: &mut ENF) {
-    scoped(envoy, &self.upstreams, || self.connection.on_close());
+impl Drop for HcmFilter {
+  /// The SDK drops the filter without `on_destroy`, after the close event ended the connection:
+  /// the timer service's timer for it goes here, rather than firing for nothing later.
+  fn drop(&mut self) {
     if let Some(handle) = self.timers.take_armed() {
       TimerService::global().cancel(handle);
     }
@@ -1592,6 +1601,23 @@ mod tests {
       Pooled::Mismatched
     ));
     assert!(Pooled::of(None, true).session().is_none());
+  }
+
+  #[test]
+  fn a_dropped_filter_cancels_its_timer() {
+    struct Nothing;
+    impl Wake for Nothing {
+      fn wake(&self, _event_id: u64) {}
+    }
+    let c = HcmConfig::new(&hcm(vec![]), &Default::default()).unwrap();
+    let mut filter = c.filter();
+    let waker: Arc<dyn Wake> = Arc::new(Nothing);
+    let after = Duration::from_secs(60);
+    let handle = TimerService::global().schedule(after, waker.clone(), TIMERS_DUE);
+    filter.timers.armed(handle, Instant::now() + after);
+    assert_eq!(Arc::strong_count(&waker), 2);
+    drop(filter);
+    assert_eq!(Arc::strong_count(&waker), 1);
   }
 
   #[test]

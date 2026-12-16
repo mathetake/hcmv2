@@ -34,14 +34,33 @@ pub struct TimerService {
   /// How often the thread was told of an earlier deadline.
   #[cfg(test)]
   notified: std::sync::atomic::AtomicU64,
+  /// How often the thread woke from waiting.
+  #[cfg(test)]
+  wakes: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
 struct State {
-  /// Deadlines and handles; a canceled timer's entry stays until its deadline or a rebuild.
+  /// Deadlines and handles; a canceled timer's entry stays until it is the earliest, its deadline,
+  /// or a rebuild.
   heap: BinaryHeap<Reverse<(Instant, u64)>>,
   timers: HashMap<u64, (Instant, Arc<dyn Wake>, u64)>,
   next_handle: u64,
+  /// When the thread wakes by itself at the latest: `None` while it waits to be told only.
+  wakes_at: Option<Instant>,
+}
+
+impl State {
+  /// Drops the canceled entries at the top of the heap, so that the thread sleeps until a live
+  /// timer's deadline rather than waking for each canceled one.
+  fn prune(&mut self) {
+    while let Some(&Reverse((_, handle))) = self.heap.peek() {
+      if self.timers.contains_key(&handle) {
+        break;
+      }
+      self.heap.pop();
+    }
+  }
 }
 
 impl TimerService {
@@ -57,6 +76,8 @@ impl TimerService {
       changed: Condvar::new(),
       #[cfg(test)]
       notified: std::sync::atomic::AtomicU64::new(0),
+      #[cfg(test)]
+      wakes: std::sync::atomic::AtomicU64::new(0),
     });
     let runner = service.clone();
     std::thread::Builder::new()
@@ -72,8 +93,11 @@ impl TimerService {
     let mut st = self.state.lock().unwrap();
     st.next_handle += 1;
     let handle = st.next_handle;
-    // The thread sleeps until the earliest deadline, so only an earlier one needs to wake it.
-    let earlier = st.heap.peek().is_none_or(|&Reverse((first, _))| at < first);
+    // Only a deadline before the thread wakes by itself needs to wake it.
+    let earlier = st.wakes_at.is_none_or(|w| at < w);
+    if earlier {
+      st.wakes_at = Some(at);
+    }
     st.heap.push(Reverse((at, handle)));
     st.timers.insert(handle, (at, waker, event_id));
     drop(st);
@@ -92,6 +116,7 @@ impl TimerService {
     let removed = {
       let mut st = self.state.lock().unwrap();
       let removed = st.timers.remove(&handle);
+      st.prune();
       if st.heap.len() > 1024 && st.heap.len() > 2 * st.timers.len() {
         st.heap = st
           .timers
@@ -125,6 +150,8 @@ impl TimerService {
         }
       }
       if !due.is_empty() {
+        // The thread looks at the heap again before it waits.
+        st.wakes_at = Some(now);
         drop(st);
         for (waker, event_id) in due {
           waker.wake(event_id);
@@ -132,8 +159,15 @@ impl TimerService {
         st = self.state.lock().unwrap();
         continue;
       }
-      st = match st.heap.peek() {
-        Some(&Reverse((at, _))) => {
+      st.prune();
+      // With no timers left, the thread still wakes when it would have, rather than waiting to be
+      // told of each timer that comes after.
+      st.wakes_at = match st.heap.peek() {
+        Some(&Reverse((at, _))) => Some(at),
+        None => st.wakes_at.filter(|&w| w > now),
+      };
+      st = match st.wakes_at {
+        Some(at) => {
           self
             .changed
             .wait_timeout(st, at.saturating_duration_since(now))
@@ -142,6 +176,10 @@ impl TimerService {
         },
         None => self.changed.wait(st).unwrap(),
       };
+      #[cfg(test)]
+      self
+        .wakes
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
   }
 }
@@ -217,6 +255,56 @@ mod tests {
     service.schedule(Duration::from_millis(10), w, 2);
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
     assert!(start.elapsed() < Duration::from_secs(5));
+  }
+
+  #[test]
+  fn a_canceled_timer_leaves_the_heap_once_it_is_the_earliest() {
+    let service = TimerService::start();
+    let (w, _rx) = waker();
+    let first = service.schedule(Duration::from_secs(60), w.clone(), 1);
+    let second = service.schedule(Duration::from_secs(120), w.clone(), 2);
+    service.schedule(Duration::from_secs(180), w.clone(), 3);
+    service.cancel(second);
+    assert_eq!(service.pending(), (2, 3));
+    service.cancel(first);
+    assert_eq!(service.pending(), (1, 1));
+    service.cancel(first);
+    assert_eq!(service.pending(), (1, 1));
+  }
+
+  #[test]
+  fn the_thread_does_not_wake_for_each_canceled_timer() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let service = TimerService::start();
+    let (w, rx) = waker();
+    let handles: Vec<u64> = (0 .. 100)
+      .map(|i| service.schedule(Duration::from_millis(30 + i), w.clone(), i))
+      .collect();
+    service.schedule(Duration::from_secs(60), w.clone(), 100);
+    for h in handles {
+      service.cancel(h);
+    }
+    let before = service.wakes.load(Relaxed);
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+      service.wakes.load(Relaxed) - before <= 2,
+      "{}",
+      service.wakes.load(Relaxed) - before
+    );
+    assert!(rx.try_recv().is_err());
+  }
+
+  #[test]
+  fn timers_that_come_and_go_tell_the_thread_once() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let service = TimerService::start();
+    let (w, _rx) = waker();
+    std::thread::sleep(Duration::from_millis(20));
+    for i in 0 .. 100 {
+      let h = service.schedule(Duration::from_secs(60 + i), w.clone(), i);
+      service.cancel(h);
+    }
+    assert_eq!(service.notified.load(Relaxed), 1);
   }
 
   #[test]
