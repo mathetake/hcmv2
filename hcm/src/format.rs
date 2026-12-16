@@ -514,10 +514,10 @@ impl Format {
     use std::sync::atomic::Ordering::Relaxed;
     let mut out = Vec::with_capacity(self.length.0.load(Relaxed).min(8192));
     for p in &self.pieces {
-      match value(p, ctx) {
-        Some(v) => v.write_to(&mut out),
-        None if !self.omit_empty_values => out.push(b'-'),
-        None => {},
+      if let Piece::Literal(s) = p {
+        out.extend_from_slice(s);
+      } else if put(p, ctx, &mut out).is_none() && !self.omit_empty_values {
+        out.push(b'-');
       }
     }
     self.length.0.store(out.len(), Relaxed);
@@ -1396,6 +1396,59 @@ impl<'a> Val<'a> {
   }
 }
 
+/// Where [`put`] puts a piece's value. Each method gives `Some`, for the piece has a value.
+trait Sink<'a> {
+  fn bytes(&mut self, b: Cow<'a, [u8]>) -> Option<()>;
+  fn number(&mut self, n: u64) -> Option<()>;
+  fn socket(&mut self, a: SocketAddr) -> Option<()>;
+  fn ip(&mut self, ip: IpAddr) -> Option<()>;
+}
+
+/// A line, which takes each value as it is put rather than as a [`Val`] of its own.
+impl<'a> Sink<'a> for Vec<u8> {
+  fn bytes(&mut self, b: Cow<'a, [u8]>) -> Option<()> {
+    self.extend_from_slice(&b);
+    Some(())
+  }
+
+  fn number(&mut self, n: u64) -> Option<()> {
+    push_number(self, n);
+    Some(())
+  }
+
+  fn socket(&mut self, a: SocketAddr) -> Option<()> {
+    Val::Socket(a).write_to(self);
+    Some(())
+  }
+
+  fn ip(&mut self, ip: IpAddr) -> Option<()> {
+    Val::Ip(ip).write_to(self);
+    Some(())
+  }
+}
+
+impl<'a> Sink<'a> for Option<Val<'a>> {
+  fn bytes(&mut self, b: Cow<'a, [u8]>) -> Option<()> {
+    *self = Some(Val::Bytes(b));
+    Some(())
+  }
+
+  fn number(&mut self, n: u64) -> Option<()> {
+    *self = Some(Val::Number(n));
+    Some(())
+  }
+
+  fn socket(&mut self, a: SocketAddr) -> Option<()> {
+    *self = Some(Val::Socket(a));
+    Some(())
+  }
+
+  fn ip(&mut self, ip: IpAddr) -> Option<()> {
+    *self = Some(Val::Ip(ip));
+    Some(())
+  }
+}
+
 /// Puts `n` in decimal at the end of `out`.
 fn push_number(out: &mut Vec<u8>, mut n: u64) {
   let mut digits = [0u8; 20];
@@ -1421,9 +1474,15 @@ fn push_ipv4(out: &mut Vec<u8>, ip: &std::net::Ipv4Addr) {
 }
 
 fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
+  let mut v = None;
+  put(p, ctx, &mut v)?;
+  v
+}
+
+/// Puts a piece's value in `sink`, if it has one.
+fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<()> {
   let info = &ctx.info;
   let owned = |s: String| Some(Cow::Owned(s.into_bytes()));
-  let number = |n: u64| Some(Val::Number(n));
   let bytes: Option<Cow<'a, [u8]>> = match p {
     Piece::DynamicMetadata {
       namespace,
@@ -1480,7 +1539,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
     Piece::HeadersBytes(source) => {
       let size: usize =
         headers(ctx, *source).map_or(0, |m| m.iter().map(|(k, v)| k.len() + v.len()).sum());
-      return number(size as u64);
+      return sink.number(size as u64);
     },
     Piece::LocalReplyBody => Some(Cow::Borrowed(ctx.local_reply_body)),
     Piece::QueryParam { key, max_length } => {
@@ -1517,11 +1576,11 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
     },
     Piece::Protocol if info.no_protocol => None,
     Piece::Protocol => Some(Cow::Borrowed(info.protocol().as_bytes())),
-    Piece::ResponseCode => return number(u64::from(info.response_code.unwrap_or(0))),
+    Piece::ResponseCode => return sink.number(u64::from(info.response_code.unwrap_or(0))),
     Piece::ResponseCodeDetails { allow_whitespaces } => {
       let d = info.response_code_details?;
       if *allow_whitespaces || !d.bytes().any(|c| c.is_ascii_whitespace() || c == 0x0b) {
-        return Some(Val::Bytes(Cow::Borrowed(d.as_bytes())));
+        return sink.bytes(Cow::Borrowed(d.as_bytes()));
       }
       Some(Cow::Owned(
         d.bytes()
@@ -1547,7 +1606,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
       .cluster
       .filter(|c| !c.is_empty())
       .map(|c| Cow::Borrowed(c.as_bytes())),
-    Piece::AttemptCount => return number(u64::from(info.attempt_count.unwrap_or(0))),
+    Piece::AttemptCount => return sink.number(u64::from(info.attempt_count.unwrap_or(0))),
     Piece::Address(which, part) => {
       let a = match which {
         Address::Remote => info.remote,
@@ -1560,7 +1619,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
             Some(a) => Some(a),
             // An address that is not an IP one, such as a pipe, has no port.
             None if *part == AddressPart::WithPort => {
-              return Some(Val::Bytes(Cow::Borrowed(host.address.as_bytes())))
+              return sink.bytes(Cow::Borrowed(host.address.as_bytes()))
             },
             None => None,
           }
@@ -1572,14 +1631,14 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
           .and_then(UpstreamHost::socket_address),
         Address::UpstreamLocal => info.upstream_local,
       }?;
-      return Some(match part {
-        AddressPart::WithPort => Val::Socket(a),
-        AddressPart::WithoutPort(None) => Val::Ip(a.ip()),
+      return match part {
+        AddressPart::WithPort => sink.socket(a),
+        AddressPart::WithoutPort(None) => sink.ip(a.ip()),
         AddressPart::WithoutPort(Some(len)) => {
-          Val::Bytes(Cow::Owned(masked(a.ip(), *len).into_bytes()))
+          sink.bytes(Cow::Owned(masked(a.ip(), *len).into_bytes()))
         },
-        AddressPart::Port => Val::Number(u64::from(a.port())),
-      });
+        AddressPart::Port => sink.number(u64::from(a.port())),
+      };
     },
     Piece::UpstreamHost(part) => {
       let host = info.upstream_host?;
@@ -1590,7 +1649,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
         HostPart::NameWithoutPort => strip_port(host.name()),
         HostPart::Attempted if attempted => &host.address,
         HostPart::AttemptedWithoutPort if attempted => match host.socket_address() {
-          Some(a) => return Some(Val::Ip(a.ip())),
+          Some(a) => return sink.ip(a.ip()),
           None => &host.address,
         },
         HostPart::NamesAttempted if attempted => host.name(),
@@ -1599,7 +1658,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
       };
       (!name.is_empty()).then_some(Cow::Borrowed(name.as_bytes()))
     },
-    Piece::ConnectionId => return number(info.connection_id),
+    Piece::ConnectionId => return sink.number(info.connection_id),
     Piece::Tls(field) => {
       let c = info.certificates?;
       let value = match field {
@@ -1623,7 +1682,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
       }
       let valid = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
       if sni.bytes().all(valid) {
-        return Some(Val::Bytes(Cow::Borrowed(sni.as_bytes())));
+        return sink.bytes(Cow::Borrowed(sni.as_bytes()));
       }
       let mut v = b"invalid:".to_vec();
       v.extend(sni.bytes().map(|c| if valid(c) { c } else { b'_' }));
@@ -1643,9 +1702,9 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
       let ms = if *emit { info.now_ms } else { info.start_ms };
       owned(format.format(ms, *local))
     },
-    Piece::BytesReceived => return number(info.bytes_received),
-    Piece::BytesSent => return number(info.bytes_sent),
-    Piece::Duration => return number(info.duration_ms()),
+    Piece::BytesReceived => return sink.number(info.bytes_received),
+    Piece::BytesSent => return sink.number(info.bytes_sent),
+    Piece::Duration => return sink.number(info.duration_ms()),
     Piece::SinceStart(m) => {
       let t = &info.timing;
       let at = match m {
@@ -1653,14 +1712,14 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
         Milestone::LastUpstreamTx => t.last_upstream_tx,
         Milestone::FirstUpstreamRx => t.first_upstream_rx,
       };
-      return number(t.since_start(at)?);
+      return sink.number(t.since_start(at)?);
     },
     Piece::ResponseTxDuration => {
       let t = &info.timing;
       let (Some(from), Some(to)) = (t.first_upstream_rx, t.last_downstream_tx) else {
         return None;
       };
-      return number(to.saturating_sub(from) / 1_000_000);
+      return sink.number(to.saturating_sub(from) / 1_000_000);
     },
     Piece::ResponseFlags { long } => match info.response_flags {
       Some(flags) if !flags.is_empty() => owned(flags.format(*long)),
@@ -1706,20 +1765,20 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
       precision,
     } => {
       let (begin, end) = (begin.at(&info.timing)?, end.at(&info.timing)?);
-      return number(end.checked_sub(begin)? / precision.0);
+      return sink.number(end.checked_sub(begin)? / precision.0);
     },
     Piece::UpstreamProtocol if !info.upstream_ready || info.upstream_tcp => None,
     Piece::UpstreamProtocol if info.upstream_http2 => Some(Cow::Borrowed(b"HTTP/2")),
     Piece::UpstreamProtocol => Some(Cow::Borrowed(b"HTTP/1.1")),
     Piece::RouteResolutionTime if info.route_resolutions == 0 => None,
-    Piece::RouteResolutionTime => return number(info.route_resolution_ns / 1_000),
-    Piece::RouteResolutionCount => return number(u64::from(info.route_resolutions)),
+    Piece::RouteResolutionTime => return sink.number(info.route_resolution_ns / 1_000),
+    Piece::RouteResolutionCount => return sink.number(u64::from(info.route_resolutions)),
     Piece::DetectedCloseType { upstream: true } if !info.upstream_info => None,
     Piece::DetectedCloseType { .. } => Some(Cow::Borrowed(b"Normal")),
     Piece::Unset => None,
     Piece::Retransmitted => Some(Cow::Borrowed(b"0")),
     Piece::ConnectionPoolReadyDuration => {
-      return number(info.timing.connection_pool_callback_latency? / 1_000_000);
+      return sink.number(info.timing.connection_pool_callback_latency? / 1_000_000);
     },
     Piece::Coalesce {
       pieces,
@@ -1737,7 +1796,7 @@ fn value<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Val<'a>> {
     }),
     Piece::Nothing => None,
   };
-  bytes.map(Val::Bytes)
+  sink.bytes(bytes?)
 }
 
 /// `Grpc::Utility::grpcStatusToString` and `absl::StatusCodeToString` of each well known status.
