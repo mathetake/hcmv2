@@ -17,17 +17,54 @@ use crate::router::matcher::StringMatcher;
 use crate::router::RouteConfig;
 use crate::runtime::Fraction;
 use envoy_types::pb::envoy::extensions::filters::http::cors::v3::{Cors, CorsPolicy};
+use envoy_types::pb::envoy::r#type::matcher::v3::StringMatcher as StringMatcherProto;
 use prost::Message;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub const TYPE_URL: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors";
 pub const ROUTE_TYPE_URL: &str =
   "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy";
 
+/// `allow_origin_string_match`: an origin is allowed when any of the matchers matches it, or
+/// matches `*`.
+#[derive(Debug, Default)]
+struct Origins {
+  /// Whether a matcher matches `*`, which allows every origin.
+  any: bool,
+  /// The origins that matchers match exactly, which are most of a long list: one lookup finds
+  /// an origin among them.
+  exact: HashSet<Box<[u8]>>,
+  rest: Vec<StringMatcher>,
+}
+
+impl Origins {
+  fn new(matchers: &[StringMatcherProto]) -> Result<Self, String> {
+    let mut origins = Self::default();
+    for m in matchers {
+      let m = StringMatcher::new(m)?;
+      origins.any |= m.matches(b"*");
+      match m {
+        StringMatcher::Exact(origin, false) => drop(origins.exact.insert(origin.as_bytes().into())),
+        m => origins.rest.push(m),
+      }
+    }
+    Ok(origins)
+  }
+
+  fn is_empty(&self) -> bool {
+    self.exact.is_empty() && self.rest.is_empty()
+  }
+
+  fn allow(&self, origin: &[u8]) -> bool {
+    self.any || self.exact.contains(origin) || self.rest.iter().any(|m| m.matches(origin))
+  }
+}
+
 /// `Router::CorsPolicy`.
 #[derive(Debug)]
 struct Policy {
-  allow_origins: Vec<StringMatcher>,
+  allow_origins: Origins,
   allow_methods: String,
   allow_headers: String,
   expose_headers: String,
@@ -42,11 +79,7 @@ struct Policy {
 impl Policy {
   fn new(p: &CorsPolicy) -> Result<Self, String> {
     Ok(Self {
-      allow_origins: p
-        .allow_origin_string_match
-        .iter()
-        .map(StringMatcher::new)
-        .collect::<Result<_, _>>()?,
+      allow_origins: Origins::new(&p.allow_origin_string_match)?,
       allow_methods: p.allow_methods.clone(),
       allow_headers: p.allow_headers.clone(),
       expose_headers: p.expose_headers.clone(),
@@ -142,10 +175,8 @@ impl Filter {
   }
 
   fn origin_allowed(&self, origin: &[u8]) -> bool {
-    let origins = self
-      .first(|p| Some(&p.allow_origins).filter(|o| !o.is_empty()))
-      .map_or(&[][..], Vec::as_slice);
-    origins.iter().any(|m| m.matches(b"*") || m.matches(origin))
+    let origins = self.first(|p| Some(&p.allow_origins).filter(|o| !o.is_empty()));
+    origins.is_some_and(|origins| origins.allow(origin))
   }
 }
 
@@ -545,6 +576,58 @@ mod tests {
       f.on_request_headers(&mut cb, true),
       HeadersStatus::StopIteration
     );
+  }
+
+  #[test]
+  fn an_origin_is_allowed_as_by_each_matcher_in_turn() {
+    use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+    let matcher = |pattern: MatchPattern, ignore_case: bool| {
+      with(|m: &mut Matcher| {
+        m.match_pattern = Some(pattern);
+        m.ignore_case = ignore_case;
+      })
+    };
+    let lists = [
+      vec![],
+      vec![exact("https://a"), exact("https://b")],
+      vec![exact("https://a"), exact("*")],
+      vec![matcher(MatchPattern::Exact("https://A".to_string()), true)],
+      vec![
+        exact("https://a"),
+        matcher(MatchPattern::Prefix("https://p.".to_string()), false),
+        matcher(MatchPattern::Suffix(".example".to_string()), false),
+      ],
+      vec![matcher(MatchPattern::Prefix(String::new()), false)],
+      vec![matcher(MatchPattern::Contains("*".to_string()), false)],
+      (0 .. 300)
+        .map(|i| exact(&format!("https://o{i}")))
+        .collect(),
+    ];
+    let origins = [
+      "https://a",
+      "https://A",
+      "https://b",
+      "https://c",
+      "https://p.x",
+      "https://x.example",
+      "https://o299",
+      "https://o300",
+      "*",
+      "",
+    ];
+    for (i, list) in lists.iter().enumerate() {
+      let each: Vec<StringMatcher> = list
+        .iter()
+        .map(|m| StringMatcher::new(m).unwrap())
+        .collect();
+      let all = Origins::new(list).unwrap();
+      assert_eq!(all.is_empty(), list.is_empty(), "list {i}");
+      for origin in origins {
+        let origin = origin.as_bytes();
+        let expected = each.iter().any(|m| m.matches(b"*") || m.matches(origin));
+        assert_eq!(all.allow(origin), expected, "list {i}, {origin:?}");
+      }
+    }
   }
 
   #[test]
