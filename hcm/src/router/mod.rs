@@ -2689,14 +2689,10 @@ pub(crate) fn port_start(host: &str) -> Option<usize> {
   (!host[i ..].contains(']')).then_some(i)
 }
 
-/// `PathUtil::removePathParameters`: drops each segment's `;parameters`, or everything from the
-/// first `;` without `strip_path_parameters_per_segment`.
+/// `PathUtil::removePathParameters`: drops each segment's `;parameters`.
 fn remove_path_parameters(path: &str) -> Cow<'_, str> {
-  let Some(first) = path.find(';') else {
+  if !path.contains(';') {
     return Cow::Borrowed(path);
-  };
-  if !crate::runtime_feature!("envoy.reloadable_features.strip_path_parameters_per_segment") {
-    return Cow::Borrowed(&path[.. first]);
   }
   let mut out = String::with_capacity(path.len());
   for (i, segment) in path.split('/').enumerate() {

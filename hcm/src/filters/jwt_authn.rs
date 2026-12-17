@@ -551,11 +551,7 @@ impl HttpFilter for Filter {
       return HeadersStatus::Continue;
     };
     if let Some(s) = &c.sanitizer {
-      if crate::runtime_feature!(
-        "envoy.reloadable_features.jwt_authn_sanitize_payload_headers_filter_wide",
-      ) {
-        s.sanitize(h);
-      }
+      s.sanitize(h);
     }
     if c.bypass_cors_preflight && is_cors_preflight(h) {
       c.stats.cors_preflight_bypassed.inc();

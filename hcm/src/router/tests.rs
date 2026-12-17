@@ -399,16 +399,6 @@ fn path_parameters_can_be_ignored() {
     std::borrow::Cow::Borrowed("/a/c")
   ));
   assert_eq!(remove_path_parameters(";"), "");
-  let legacy = [(
-    "envoy.reloadable_features.strip_path_parameters_per_segment",
-    crate::runtime::tests::Value::Bool(false),
-  )];
-  crate::runtime::tests::with_values(&legacy, || {
-    assert_eq!(remove_path_parameters("/a;b/c;d;e/"), "/a");
-    assert_eq!(remove_path_parameters("/a/c"), "/a/c");
-    assert!(t.route(&req("h", "/a/b;y"), 0).is_some());
-    assert!(t.route(&req("h", "/a;x=1/b"), 0).is_none());
-  });
 }
 
 #[test]
@@ -745,18 +735,6 @@ fn header_and_query_matches() {
     "only the first value counts"
   );
   assert_eq!(cluster("/?gone=1&k=v", &[("x-a", "b")]), "rest");
-  let legacy = [(
-    "envoy.reloadable_features.enable_new_query_param_present_match_behavior",
-    crate::runtime::tests::Value::Bool(false),
-  )];
-  crate::runtime::tests::with_values(&legacy, || {
-    assert_eq!(
-      cluster("/?k=val", &[("x-a", "b")]),
-      "rest",
-      "any present_match needs the parameter"
-    );
-    assert_eq!(cluster("/?k=val&gone", &[("x-a", "b")]), "query");
-  });
 }
 
 #[test]

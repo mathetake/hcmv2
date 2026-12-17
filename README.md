@@ -33,7 +33,8 @@ requests with trailers-only gRPC local replies, rewriting local replies as `loca
 says, and writes access logs, and the router's upstream logs of each try, to files, stdout or stderr
 with response flags, byte counts and timings, as the HTTP connection manager and router do. It reads Envoy's runtime where the HTTP connection manager
 and router do: runtime fractions, weighted cluster weights, retry keys, access log filters, path
-settings and the reloadable features of the code it mirrors. Envoy serves runtime to dynamic modules
+settings and the reloadable features of the code it mirrors that are off by default; it does not
+have the older behavior that turning off one that is on by default brings back. Envoy serves runtime to dynamic modules
 only on its main thread, so HCM v2 reads the keys there and refreshes them as workers use them.
 A connection's timers use its network filter's Envoy timer, on its worker thread. HTTP filters have no
 timer ABI, so the fault and ext_proc filters' timers run on a thread of the module that wakes the filter

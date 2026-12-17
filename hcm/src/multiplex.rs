@@ -1161,37 +1161,22 @@ impl Http2Connection {
     }
   }
 
-  /// The codec's own `goAway` at `http2_server_go_away_on_dispatch` before
-  /// `http2_fix_goaway_loadshed_point`, once.
-  pub fn codec_go_away_on_dispatch(&mut self) {
-    if !std::mem::replace(&mut self.go_away_sent, true) {
-      self.codec.go_away_now();
-    }
-  }
-
-  pub fn went_away(&self) -> bool {
-    self.go_away_sent
-  }
-
   /// `http2_server_go_away_and_close_on_dispatch`: `sendGoAwayAndClose`, then
-  /// `handleCodecOverloadError`, without dispatching `data`. Before
-  /// `http2_fix_goaway_loadshed_point`, the codec's `goAway` came first, and the overload error.
-  pub fn go_away_and_close(&mut self, data: &[u8], in_codec: bool) -> Vec<Action> {
+  /// `handleCodecOverloadError`, without dispatching `data`.
+  pub fn go_away_and_close(&mut self, data: &[u8]) -> Vec<Action> {
     self
       .shared
       .settings
       .stats
       .add(Stat::DownstreamCxRxBytesTotal, data.len() as u64);
     if !self.closed {
-      let went_away = std::mem::replace(&mut self.go_away_sent, true) && !in_codec;
-      if in_codec {
-        self.codec.go_away_now();
-      } else if !went_away {
+      let went_away = std::mem::replace(&mut self.go_away_sent, true);
+      if !went_away {
         self.codec.shutdown_notice();
         self.codec.go_away_now();
       }
       for s in self.streams.values_mut() {
-        s.connection.reset_going_away(went_away || in_codec);
+        s.connection.reset_going_away(went_away);
       }
       self.close(true);
     }
@@ -1606,36 +1591,21 @@ impl ConnectionManager {
   }
 
   /// The HCM's `onData` checks the go away load shed points before each dispatch, of either
-  /// codec; before `http2_fix_goaway_loadshed_point`, the HTTP/2 codec checked them itself, and
-  /// closing was an overload error. Returns the actions when the connection closed.
+  /// codec. Returns the actions when the connection closed.
   fn shed_on_dispatch(&mut self, data: &[u8]) -> Option<Vec<Action>> {
     use crate::overload::sheds;
     let overload = &self.shared.settings.overload;
     if overload.go_away.is_none() && overload.go_away_and_close.is_none() {
       return None;
     }
-    if crate::runtime_feature!("envoy.reloadable_features.http2_fix_goaway_loadshed_point") {
-      if sheds(&overload.go_away_and_close) {
-        return Some(match &mut self.protocol {
-          Protocol::Http1(c) => c.go_away_and_close(data),
-          Protocol::Http2(c) => c.go_away_and_close(data, false),
-        });
-      }
-      if sheds(&overload.go_away) {
-        each!(self, c => c.go_away_on_dispatch());
-      }
-    } else if let Protocol::Http2(c) = &mut self.protocol {
-      if sheds(&overload.go_away_and_close) {
-        self
-          .shared
-          .settings
-          .stats
-          .inc(Stat::DownstreamRqOverloadClose);
-        return Some(c.go_away_and_close(data, true));
-      }
-      if !c.went_away() && sheds(&overload.go_away) {
-        c.codec_go_away_on_dispatch();
-      }
+    if sheds(&overload.go_away_and_close) {
+      return Some(match &mut self.protocol {
+        Protocol::Http1(c) => c.go_away_and_close(data),
+        Protocol::Http2(c) => c.go_away_and_close(data),
+      });
+    }
+    if sheds(&overload.go_away) {
+      each!(self, c => c.go_away_on_dispatch());
     }
     None
   }

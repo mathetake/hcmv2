@@ -47,8 +47,6 @@ const COMMON_NAMESPACE: &str = "envoy.common";
 const ACCESS_LOG_HINT: &str = "access_log_hint";
 const ALLOWED: &str = "allowed";
 const DENIED: &str = "denied";
-const RESPECT_IGNORE_PATH_PARAMETERS: &str =
-  "envoy.reloadable_features.rbac_respect_ignore_path_parameters";
 
 /// What the matchers of a request read.
 struct Request<'a> {
@@ -325,7 +323,7 @@ impl Request<'_> {
   fn path(&self) -> Option<String> {
     let path = String::from_utf8_lossy(self.headers.get(b":path")?);
     let path = &path[.. path.find(['?', '#']).unwrap_or(path.len())];
-    if !(self.ignore_path_parameters && crate::runtime_feature!(RESPECT_IGNORE_PATH_PARAMETERS)) {
+    if !self.ignore_path_parameters {
       return Some(path.to_string());
     }
     Some(
@@ -1282,13 +1280,6 @@ mod tests {
     assert!(!matches(path("/a/b"), &cb));
     cb.ignore_path_parameters = true;
     assert!(matches(path("/a/b"), &cb));
-    use crate::runtime::tests::{with_values, Value as RuntimeValue};
-    with_values(
-      &[(RESPECT_IGNORE_PATH_PARAMETERS, RuntimeValue::Bool(false))],
-      || {
-        assert!(matches(path("/a;x=1/b"), &cb));
-      },
-    );
     let mut no_path = stream(&[]);
     no_path.request_headers.as_mut().unwrap().remove(b":path");
     assert!(!matches(path(""), &no_path));

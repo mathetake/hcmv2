@@ -347,12 +347,10 @@ enum Piece {
   Unset,
   /// `BYTES_RETRANSMITTED` and `PACKETS_RETRANSMITTED`, which only QUIC counts.
   Retransmitted,
-  /// The first of the pieces that has a value.
+  /// The first of the pieces that has a value, which an empty one is.
   Coalesce {
     pieces: Vec<Piece>,
     max_length: Option<usize>,
-    /// An empty value counts as one.
-    accept_empty: bool,
   },
   /// The dynamic metadata of a namespace, or the value at a path of keys in it.
   DynamicMetadata {
@@ -1061,13 +1059,7 @@ fn coalesce(config: &str, max_length: Option<usize>) -> Result<Piece, String> {
         .map_err(|e| format!("COALESCE: failed to parse operator at index {i}: {e}"))
     })
     .collect::<Result<_, _>>()?;
-  Ok(Piece::Coalesce {
-    pieces,
-    max_length,
-    accept_empty: crate::runtime_feature!(
-      "envoy.reloadable_features.coalesce_formatter_accept_empty_values",
-    ),
-  })
+  Ok(Piece::Coalesce { pieces, max_length })
 }
 
 /// `CoalesceFormatter::parseOperatorEntry`: a command's name, or an object with its `command`, and
@@ -1350,33 +1342,22 @@ fn typed<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Typed<'a>> {
       max_length,
     } => metadata_value(ctx.info.dynamic_metadata?, namespace, path, *max_length)
       .map(|v| Typed::Value(v.into_owned())),
-    Piece::Coalesce {
-      pieces,
-      max_length,
-      accept_empty,
-    } => pieces.iter().find_map(|p| {
-      let empty = |s: &[u8]| s.is_empty() && !accept_empty;
-      match typed(p, ctx)? {
-        Typed::Value(Value {
-          kind: None | Some(Kind::NullValue(_)),
-          ..
-        }) => None,
-        Typed::Value(Value {
-          kind: Some(Kind::StringValue(mut s)),
-          ..
-        }) => {
-          if empty(s.as_bytes()) {
-            return None;
-          }
-          if let Some(l) = max_length.filter(|l| *l < s.len()) {
-            s.truncate(s.floor_char_boundary(l));
-          }
-          Some(Typed::Value(metadata::value(Kind::StringValue(s))))
-        },
-        Typed::Str(s) if empty(&s) => None,
-        Typed::Str(s) => Some(Typed::Str(Cow::Owned(truncate(&s, *max_length).to_vec()))),
-        t => Some(t),
-      }
+    Piece::Coalesce { pieces, max_length } => pieces.iter().find_map(|p| match typed(p, ctx)? {
+      Typed::Value(Value {
+        kind: None | Some(Kind::NullValue(_)),
+        ..
+      }) => None,
+      Typed::Value(Value {
+        kind: Some(Kind::StringValue(mut s)),
+        ..
+      }) => {
+        if let Some(l) = max_length.filter(|l| *l < s.len()) {
+          s.truncate(s.floor_char_boundary(l));
+        }
+        Some(Typed::Value(metadata::value(Kind::StringValue(s))))
+      },
+      Typed::Str(s) => Some(Typed::Str(Cow::Owned(truncate(&s, *max_length).to_vec()))),
+      t => Some(t),
     }),
     _ => {
       let v = value(p, ctx)?.into_cow();
@@ -1856,11 +1837,7 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
     Piece::ConnectionPoolReadyDuration => {
       return sink.number(info.timing.connection_pool_callback_latency? / 1_000_000);
     },
-    Piece::Coalesce {
-      pieces,
-      max_length,
-      accept_empty,
-    } => {
+    Piece::Coalesce { pieces, max_length } => {
       for p in pieces {
         let v = match value(p, ctx) {
           None => continue,
@@ -1875,9 +1852,6 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
           },
           Some(v) => v.into_cow(),
         };
-        if v.is_empty() && !accept_empty {
-          continue;
-        }
         return sink.bytes(match v {
           Cow::Borrowed(v) => Cow::Borrowed(truncate(v, *max_length)),
           Cow::Owned(mut v) => {
@@ -3268,33 +3242,6 @@ pub(crate) mod tests {
       ),
       "50"
     );
-  }
-
-  #[test]
-  fn coalesce_can_leave_out_empty_values() {
-    let Ok(Piece::Coalesce { pieces, .. }) = parse_command(
-      "COALESCE",
-      r#"{"operators":[{"command":"REQ","param":"x-empty"},"ROUTE_NAME"]}"#,
-      None,
-    ) else {
-      panic!("no coalesce");
-    };
-    let format = Format {
-      pieces: vec![Piece::Coalesce {
-        pieces,
-        max_length: None,
-        accept_empty: false,
-      }],
-      omit_empty_values: false,
-      length: LengthHint::default(),
-    };
-    let req = headers(&[("x-empty", "")]);
-    let ctx = Context {
-      request_headers: Some(&req),
-      info: info(),
-      ..Context::default()
-    };
-    assert_eq!(format.format(&ctx), b"r1");
   }
 
   #[test]

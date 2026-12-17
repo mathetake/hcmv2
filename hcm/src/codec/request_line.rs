@@ -42,8 +42,6 @@ const METHODS: &[&[u8]] = &[
 
 pub fn method_is_valid(method: &[u8]) -> bool {
   METHODS.contains(&method)
-    && (method != b"QUERY"
-      || crate::runtime_feature!("envoy.reloadable_features.http1_allow_query_method"))
 }
 
 /// `isUrlValid`, which matches http-parser's URL characters.
@@ -273,13 +271,6 @@ mod tests {
   fn methods() {
     assert!(method_is_valid(b"GET") && method_is_valid(b"QUERY") && method_is_valid(b"MSEARCH"));
     assert!(!method_is_valid(b"get") && !method_is_valid(b"FOO") && !method_is_valid(b""));
-    let no_query = [(
-      "envoy.reloadable_features.http1_allow_query_method",
-      crate::runtime::tests::Value::Bool(false),
-    )];
-    crate::runtime::tests::with_values(&no_query, || {
-      assert!(!method_is_valid(b"QUERY") && method_is_valid(b"GET"));
-    });
   }
 
   #[test]

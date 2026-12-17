@@ -693,12 +693,6 @@ pub(crate) fn url_encode(s: impl AsRef<[u8]>) -> String {
   out
 }
 
-/// Whether a `keep-alive` response header set after the router stays, as the router removes the
-/// upstream's instead of the connection manager removing every one.
-pub fn preserve_downstream_keep_alive() -> bool {
-  crate::runtime_feature!("envoy.reloadable_features.preserve_downstream_keepalive")
-}
-
 /// `ConnectionManagerUtility::mutateResponseHeaders` for an HTTP/1 response.
 pub fn mutate_response_headers(
   h: &mut HeaderMap,
@@ -715,9 +709,6 @@ pub fn mutate_response_headers(
     h.remove(b"upgrade");
   }
   h.remove(b"transfer-encoding");
-  if !preserve_downstream_keep_alive() {
-    h.remove(b"keep-alive");
-  }
   h.remove(b"proxy-connection");
   if let Some(request) = request {
     if settings.always_set_request_id_in_response || request.contains(b"x-envoy-force-trace") {
@@ -772,8 +763,6 @@ fn clean_internal_headers(h: &mut HeaderMap, edge: bool, internal_only: &[Vec<u8
     b"x-envoy-original-url",
     b"x-envoy-hedge-on-per-try-timeout",
   ];
-  let duration =
-    crate::runtime_feature!("envoy.reloadable_features.sanitize_upstream_stream_duration_header");
   let is = |k: &[u8], names: &[&[u8]]| names.iter().any(|n| k.eq_ignore_ascii_case(n));
   // One pass: the names above all begin `x-envoy-`, which few headers do.
   h.remove_if(|k| {
@@ -781,7 +770,7 @@ fn clean_internal_headers(h: &mut HeaderMap, edge: bool, internal_only: &[Vec<u8
     (envoy
       && ((edge && is(k, &EDGE))
         || is(k, &ALWAYS)
-        || (duration && k.eq_ignore_ascii_case(b"x-envoy-upstream-stream-duration-ms"))))
+        || k.eq_ignore_ascii_case(b"x-envoy-upstream-stream-duration-ms")))
       || internal_only.iter().any(|n| k.eq_ignore_ascii_case(n))
   });
 }
@@ -1090,23 +1079,10 @@ mod tests {
   }
 
   #[test]
-  fn the_upstream_stream_duration_is_sanitized_unless_runtime_disables_it() {
-    let duration = || headers(&[("x-envoy-upstream-stream-duration-ms", "5")]);
-    let mut h = duration();
+  fn the_upstream_stream_duration_is_sanitized() {
+    let mut h = headers(&[("x-envoy-upstream-stream-duration-ms", "5")]);
     run(&mut h, &conn("10.1.1.1:5"), &HeaderSettings::default());
     assert!(!h.contains(b"x-envoy-upstream-stream-duration-ms"));
-    let keep = [(
-      "envoy.reloadable_features.sanitize_upstream_stream_duration_header",
-      crate::runtime::tests::Value::Bool(false),
-    )];
-    crate::runtime::tests::with_values(&keep, || {
-      let mut h = duration();
-      run(&mut h, &conn("10.1.1.1:5"), &HeaderSettings::default());
-      assert_eq!(
-        h.get(b"x-envoy-upstream-stream-duration-ms"),
-        Some(&b"5"[..])
-      );
-    });
   }
 
   #[test]

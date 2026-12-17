@@ -1184,10 +1184,8 @@ impl Http1Client {
     let connect = method == b"CONNECT";
     let upgrade = upgrade::is_upgrade(headers);
     let nonce = self.websocket_nonce.take();
-    let websocket_key = (upgrade::is_websocket(headers)
-      && !headers.contains(b"sec-websocket-key")
-      && crate::runtime_feature!("envoy.reloadable_features.http1_synthesize_websocket_key"))
-    .then(|| upgrade::generate_key(nonce.unwrap_or_default()));
+    let websocket_key = (upgrade::is_websocket(headers) && !headers.contains(b"sec-websocket-key"))
+      .then(|| upgrade::generate_key(nonce.unwrap_or_default()));
     let bodiless = matches!(method, b"GET" | b"HEAD" | b"DELETE" | b"TRACE" | b"CONNECT");
     let (framing, framing_header): (_, Option<(&'static [u8], &'static [u8])>) =
       if let Some(cl) = headers.get(b"content-length") {
@@ -4013,22 +4011,6 @@ mod tests {
         ),
         "POST / HTTP/1.1\r\nconnection: upgrade\r\nupgrade: foo\r\ncontent-length: 2\r\n\r\n"
       );
-    }
-
-    #[test]
-    fn websocket_requests_without_a_key_get_none_if_runtime_disables_it() {
-      let off = [(
-        "envoy.reloadable_features.http1_synthesize_websocket_key",
-        crate::runtime::tests::Value::Bool(false),
-      )];
-      crate::runtime::tests::with_values(&off, || {
-        let mut c = Http1Client::default();
-        c.set_websocket_nonce([0, 0]);
-        assert_eq!(
-          ws_request(&mut c, &[]),
-          "GET /ws HTTP/1.1\r\nhost: h\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n"
-        );
-      });
     }
 
     #[test]

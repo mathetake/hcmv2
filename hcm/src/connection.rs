@@ -1922,9 +1922,8 @@ impl Connection {
               "via_upstream"
             },
           );
-          if request_headers::preserve_downstream_keep_alive() {
-            headers.remove(b"keep-alive");
-          }
+          // The router removes the upstream's `keep-alive`; one a filter sets later stays.
+          headers.remove(b"keep-alive");
           if let Some((selected, _)) = &stream.forwarded {
             let state = stream.chain.state();
             let request = state.request_headers.as_ref().unwrap_or(&NO_HEADERS);
@@ -3253,9 +3252,7 @@ impl Connection {
     if !self.shared.settings.proxy_100_continue {
       return;
     }
-    if let Some((selected, _)) = stream.forwarded.as_ref().filter(|_| {
-      crate::runtime_feature!("envoy.reloadable_features.response_headers_to_remove_on_1xx")
-    }) {
+    if let Some((selected, _)) = stream.forwarded.as_ref() {
       stream
         .routes
         .remove_response_headers(selected, &mut headers);
@@ -3532,14 +3529,7 @@ impl Connection {
           // `acceptHeadersFromRouter`: the request body waits for the upstream to accept an
           // upgrade.
           stream.websocket = upgrade::is_websocket(h);
-          if stream.websocket
-            || upgrade::is_connect(h)
-            || (!end_stream
-              && upgrade::is_upgrade(h)
-              && crate::runtime_feature!(
-                "envoy.reloadable_features.http_pause_generic_upgrade_request_body",
-              ))
-          {
+          if stream.websocket || upgrade::is_connect(h) || (!end_stream && upgrade::is_upgrade(h)) {
             stream.held = Some(Vec::new());
           }
           let tunnel = tunnel_head(
@@ -4334,12 +4324,7 @@ impl Connection {
   fn on_drain_timeout(&mut self) {
     self.closing = true;
     if !self.stream_begun {
-      self.close_with(
-        !self.idle_since_drain_start
-          || !crate::runtime_feature!(
-            "envoy.reloadable_features.http1_skip_delayed_close_on_idle_drain",
-          ),
-      );
+      self.close_with(!self.idle_since_drain_start);
     } else if self.proactive_drain {
       self.reset_tunnel_for_drain();
     }
@@ -4927,8 +4912,8 @@ impl Connection {
     headers.set_in_place(b":authority", url.host_and_port);
     let path = url.path_and_query;
     let path = match path.iter().position(|c| *c == b'#') {
-      Some(i) if crate::path::reject_fragments() => &path[.. i],
-      _ => path,
+      Some(i) => &path[.. i],
+      None => path,
     };
     headers.set_in_place(b":path", path);
     // `clearRouteCache`: the stream keeps the target's route even if the redirect then fails.
@@ -5860,24 +5845,15 @@ fn upstream_reset_reply(
   } else {
     format!("|{transport_failure_reason}")
   };
-  let show_transport_failure = !transport_failure_reason.is_empty()
-    && !crate::runtime_feature!(
-      "envoy.reloadable_features.hide_transport_failure_reason_in_response_body",
-    );
   router_reply(
     status,
     format!(
-      "upstream connect error or disconnect/reset before headers. {}reset reason: {reason}{}",
+      "upstream connect error or disconnect/reset before headers. {}reset reason: {reason}",
       if retried {
         "retried and the latest "
       } else {
         ""
       },
-      if show_transport_failure {
-        format!(", transport failure reason: {transport_failure_reason}")
-      } else {
-        String::new()
-      }
     ),
     format!(
       "upstream_reset_{}_response_started{{{reason}{transport_details}}}",
@@ -7554,21 +7530,12 @@ mod tests {
         ));
       },
     )];
-    let (mut c, _) = connection_with_routes(Behavior::Pass, rc.clone());
+    let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
     let t = added(&mut c);
     assert!(
       t[0].contains("\r\nkeep-alive: timeout=9\r\n") && !t[0].contains("timeout=5"),
       "the route's stays: {t:?}"
     );
-    let legacy = [(
-      "envoy.reloadable_features.preserve_downstream_keepalive",
-      crate::runtime::tests::Value::Bool(false),
-    )];
-    crate::runtime::tests::with_values(&legacy, || {
-      let (mut c, _) = connection_with_routes(Behavior::Pass, rc);
-      let t = added(&mut c);
-      assert!(!t[0].contains("keep-alive"), "{t:?}");
-    });
   }
 
   #[test]
@@ -7858,31 +7825,6 @@ mod tests {
     let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false));
     assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
     assert!(c.codec.keep_alive());
-
-    let legacy = [
-      (
-        "envoy.reloadable_features.response_headers_to_remove_on_1xx",
-        crate::runtime::tests::Value::Bool(false),
-      ),
-      (
-        "envoy.reloadable_features.preserve_downstream_keepalive",
-        crate::runtime::tests::Value::Bool(false),
-      ),
-    ];
-    crate::runtime::tests::with_values(&legacy, || {
-      let mut rc = route_to("backend");
-      rc.response_headers_to_remove = vec!["x-internal".to_string()];
-      let mut c = proxying_100_continue(rc);
-      send(&mut c, GET, 1);
-      assert_eq!(
-        text(&c.on_upstream_data(
-          1,
-          b"HTTP/1.1 100 Continue\r\nx-internal: 1\r\nkeep-alive: timeout=1\r\n\r\n",
-          false,
-        )),
-        vec!["DOWN:HTTP/1.1 100 Continue\r\nx-internal: 1\r\n\r\n"]
-      );
-    });
   }
 
   #[test]
@@ -8042,42 +7984,18 @@ mod tests {
   }
 
   #[test]
-  fn upstream_failures_show_their_transport_failure_reason_only_if_runtime_allows() {
-    let body = || {
-      String::from_utf8(
-        failure_reply(
-          UpstreamFailure::RemoteConnectionFailure,
-          "refused",
-          404,
-          true,
-        )
-        .body,
-      )
-      .unwrap()
-    };
+  fn upstream_failures_keep_their_transport_failure_reason_out_of_the_body() {
+    let reply = failure_reply(
+      UpstreamFailure::RemoteConnectionFailure,
+      "refused",
+      404,
+      true,
+    );
     assert_eq!(
-      body(),
+      String::from_utf8(reply.body).unwrap(),
       "upstream connect error or disconnect/reset before headers. retried and the latest reset \
        reason: remote connection failure"
     );
-    let show = [(
-      "envoy.reloadable_features.hide_transport_failure_reason_in_response_body",
-      crate::runtime::tests::Value::Bool(false),
-    )];
-    crate::runtime::tests::with_values(&show, || {
-      assert_eq!(
-        body(),
-        "upstream connect error or disconnect/reset before headers. retried and the latest reset \
-         reason: remote connection failure, transport failure reason: refused"
-      );
-      let empty = failure_reply(UpstreamFailure::Timeout, "", 404, false);
-      assert!(
-        String::from_utf8(empty.body)
-          .unwrap()
-          .ends_with("reason: connection timeout"),
-        "an empty reason shows nothing"
-      );
-    });
   }
 
   #[test]
@@ -10549,19 +10467,6 @@ mod tests {
     let a = fire(&mut c, &clock, 1300, 3);
     assert_eq!((text(&a), timers(&a)), (vec![], vec![set(4, 500)]));
     assert_eq!(text(&fire(&mut c, &clock, 1800, 4)), ["CLOSE"]);
-
-    let delay = [(
-      "envoy.reloadable_features.http1_skip_delayed_close_on_idle_drain",
-      crate::runtime::tests::Value::Bool(false),
-    )];
-    crate::runtime::tests::with_values(&delay, || {
-      let (mut c, clock) = timed(t, route_to("backend"));
-      c.start();
-      send(&mut c, GET, 1);
-      c.on_upstream_data(1, OK, false);
-      fire(&mut c, &clock, 1000, 1);
-      assert_eq!(text(&fire(&mut c, &clock, 1500, 3)), ["CLOSE_DELAYED"]);
-    });
   }
 
   #[test]
@@ -12069,41 +11974,6 @@ mod tests {
     }
 
     #[test]
-    fn a_generic_upgrade_sends_its_body_right_away_if_runtime_does_not_pause_it() {
-      let settings = Settings {
-        upgrades: vec![UpgradeConfig {
-          upgrade_type: "foo".to_string(),
-          enabled: true,
-        }],
-        ..test_settings()
-      };
-      let no_pause = [(
-        "envoy.reloadable_features.http_pause_generic_upgrade_request_body",
-        crate::runtime::tests::Value::Bool(false),
-      )];
-      crate::runtime::tests::with_values(&no_pause, || {
-        let (mut c, _) = connection_with_settings(Behavior::Pass, route_to("backend"), settings);
-        c.on_downstream_data(
-          b"GET / HTTP/1.1\r\nhost: h\r\nconnection: upgrade\r\nupgrade: foo\r\n\r\nearly",
-          false,
-        );
-        let up = text(&c.on_upstream_ready(1));
-        assert!(up.concat().ends_with("\r\n\r\nearly"), "{up:?}");
-        assert_eq!(
-          text(&c.on_upstream_data(
-            1,
-            b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: foo\r\n\r\nhi",
-            false
-          )),
-          vec![
-            "DOWN:HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: \
-             foo\r\ndate: DATE\r\nserver: envoy\r\n\r\nhi"
-          ]
-        );
-      });
-    }
-
-    #[test]
     fn websocket_timeouts_run_until_the_switch() {
       let (mut c, _) = upgrading(per_try(1000));
       let a = c.on_downstream_data(WS, false);
@@ -13372,31 +13242,6 @@ mod tests {
           "complete"
         ]
       );
-    }
-
-    #[test]
-    fn a_redirect_loses_its_fragment_to_normalization_if_paths_can_have_fragments() {
-      let keep_fragments = [(
-        "envoy.reloadable_features.http_reject_path_with_fragment",
-        crate::runtime::tests::Value::Bool(false),
-      )];
-      crate::runtime::tests::with_values(&keep_fragments, || {
-        let (mut c, _) = redirecting(|_| {});
-        send(&mut c, b"GET /first#x HTTP/1.1\r\nhost: h\r\n\r\n", 1);
-        assert_eq!(
-          text(&c.on_upstream_data(1, FOUND, false)),
-          vec!["UPCLOSE1", "CONNECT2:backend"]
-        );
-        let up = text(&c.on_upstream_ready(2));
-        assert!(
-          up[0].starts_with("UP2:GET /next?q=1 HTTP/1.1\r\n"),
-          "{up:?}"
-        );
-        assert!(
-          up[0].contains("\r\nx-envoy-original-url: http://h/first\r\n"),
-          "the fragment of the first request is stripped: {up:?}"
-        );
-      });
     }
 
     #[test]
@@ -17187,28 +17032,6 @@ mod tests {
         [format!("0 OM {GO_AWAY_AND_CLOSE_DETAILS}")]
       );
     }
-
-    #[test]
-    fn the_go_away_points_are_the_http2_codec_s_alone_before_the_fix() {
-      let legacy = [(
-        "envoy.reloadable_features.http2_fix_goaway_loadshed_point",
-        crate::runtime::tests::Value::Bool(false),
-      )];
-      crate::runtime::tests::with_values(&legacy, || {
-        let close = shedding(true);
-        let (mut m, _) = logged_manager(Overload {
-          go_away_and_close: Some(close.clone()),
-          go_away: Some(shedding(true)),
-          ..Overload::default()
-        });
-        m.start();
-        assert_eq!(
-          text(&m.on_downstream_data(GET, false)),
-          ["CONNECT1:backend"]
-        );
-        assert_eq!(close.checked(), 0);
-      });
-    }
   }
 
   mod http2 {
@@ -19253,69 +19076,6 @@ mod tests {
       assert_eq!(e.reason(), Some(h2::Reason::REFUSED_STREAM));
       assert_eq!(charged(&d, Stat::DownstreamRqTotal), 1);
       assert!(super::access_logs::lines(&sink).is_empty());
-    }
-
-    #[test]
-    fn before_the_fix_the_codec_goes_away_and_closing_is_an_overload_error() {
-      let legacy = [(
-        "envoy.reloadable_features.http2_fix_goaway_loadshed_point",
-        crate::runtime::tests::Value::Bool(false),
-      )];
-      crate::runtime::tests::with_values(&legacy, || {
-        let (mut c, sink) = shed_manager(crate::overload::Overload {
-          go_away_and_close: Some(shedding_from(1)),
-          ..Default::default()
-        });
-        let mut d = crate::downstream::tests::FakeConnection::default();
-        let mut client = TestClient::new();
-        let mut a = Vec::new();
-        crate::downstream::scoped(&mut d, || {
-          c.start();
-          let _f1 = client.request(get("/1"), true);
-          exchange(&mut c, &mut client);
-          let _f2 = client.request(get("/2"), true);
-          a = c.on_downstream_data(&client.output(), false);
-          a.extend(c.on_close_event(true));
-        });
-        assert_eq!(go_aways(&wire(&a)), [1]);
-        assert!(text(&a).contains(&"CLOSE_DELAYED".to_string()));
-        assert_eq!(charged(&d, Stat::DownstreamRqOverloadClose), 1);
-        assert_eq!(
-          super::access_logs::lines(&sink),
-          [format!("0 OM {}", super::super::GO_AWAY_AND_CLOSE_DETAILS)]
-        );
-      });
-    }
-
-    #[test]
-    fn before_the_fix_the_go_away_point_sends_the_codec_s_goaway_once() {
-      let legacy = [(
-        "envoy.reloadable_features.http2_fix_goaway_loadshed_point",
-        crate::runtime::tests::Value::Bool(false),
-      )];
-      crate::runtime::tests::with_values(&legacy, || {
-        let point = shedding_from(1);
-        let (mut c, _) = shed_manager(crate::overload::Overload {
-          go_away: Some(point.clone()),
-          ..Default::default()
-        });
-        let mut d = crate::downstream::tests::FakeConnection::default();
-        let mut client = TestClient::new();
-        let mut a = Vec::new();
-        crate::downstream::scoped(&mut d, || {
-          c.start();
-          let _f1 = client.request(get("/1"), true);
-          exchange(&mut c, &mut client);
-          let _f2 = client.request(get("/2"), true);
-          a = c.on_downstream_data(&client.output(), false);
-          let _f3 = client.request(get("/3"), true);
-          a.extend(c.on_downstream_data(&client.output(), false));
-        });
-        assert_eq!(go_aways(&wire(&a)), [1]);
-        assert!(timer(&a, 10).is_none(), "no drain sequence");
-        assert_eq!(connects(&a), 0, "streams after the GOAWAY are refused");
-        assert_eq!(point.checked(), 2);
-      });
     }
 
     #[test]

@@ -294,12 +294,6 @@ fn remove_param(h: &mut HeaderMap, name: &[u8]) {
   let Some(path) = h.get(b":path").map(<[u8]>::to_vec) else {
     return;
   };
-  if !crate::runtime_feature!("envoy.reloadable_features.jwt_authn_remove_query_param_in_place") {
-    let mut params = QueryParams::parse_and_decode(&path);
-    params.remove(name);
-    h.set_in_place(b":path", &params.replace_query_string(&path));
-    return;
-  }
   let Some(q) = path.iter().position(|&c| c == b'?') else {
     return;
   };
@@ -1022,12 +1016,7 @@ impl Verifier {
         let Some(status) = Authenticator::run(auth, node, tokens, ctx) else {
           return;
         };
-        if status != Status::Ok
-          && status != Status::JwtMissed
-          && crate::runtime_feature!(
-            "envoy.reloadable_features.jwt_authn_add_verification_status_header",
-          )
-        {
+        if status != Status::Ok && status != Status::JwtMissed {
           if let Some(h) = ctx.headers() {
             h.set(header, b"false");
           }

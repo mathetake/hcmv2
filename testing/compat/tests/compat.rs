@@ -4131,6 +4131,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(http2_cases());
   cases.extend(upstream_http2_cases());
   cases.extend(runtime_cases("runtime_default"));
+  cases.extend(default_feature_cases());
   cases.extend(vec![
     (
       "get",
@@ -4596,19 +4597,32 @@ fn runtime_cases(prefix: &'static str) -> Vec<Case> {
   vec![
     (name("route_fraction"), vec![req("/fraction", runtime)]),
     (name("weighted_clusters"), vec![req("/weights", runtime)]),
-    (name("fragment"), vec![get("/a#frag")]),
-    (name("transport_failure_reason"), vec![get("/dead")]),
+    (name("stray_chunk_data"), vec![get("/stray-chunk")]),
+    (name("unnormalized_path"), vec![get("/x/../y")]),
+    (name("escaped_slashes"), vec![get("/a%2Fb")]),
+  ]
+}
+
+/// What reloadable features that are on by default turn on. HCM v2 does not have what they turn
+/// off, so they run only with the defaults.
+fn default_feature_cases() -> Vec<Case> {
+  vec![
+    ("runtime_default_fragment", vec![get("/a#frag")]),
     (
-      name("query_method"),
+      "runtime_default_transport_failure_reason",
+      vec![get("/dead")],
+    ),
+    (
+      "runtime_default_query_method",
       vec![Step::new(
         b"QUERY /q HTTP/1.1\r\nHost: example.com\r\ncontent-type: text/plain\r\ncontent-length: \
           0\r\n\r\n",
       )],
     ),
-    (name("stray_chunk_data"), vec![get("/stray-chunk")]),
-    (name("upstream_keep_alive"), vec![get("/keep-alive")]),
-    (name("unnormalized_path"), vec![get("/x/../y")]),
-    (name("escaped_slashes"), vec![get("/a%2Fb")]),
+    (
+      "runtime_default_upstream_keep_alive",
+      vec![get("/keep-alive")],
+    ),
   ]
 }
 
@@ -4616,11 +4630,7 @@ fn runtime_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   vec![(
     Additions {
       runtime: "{compat.route: 100, compat.weights.dead: 0, compat.weights.backend: 1, \
-                envoy.reloadable_features.http_reject_path_with_fragment: false, \
-                envoy.reloadable_features.hide_transport_failure_reason_in_response_body: false, \
-                envoy.reloadable_features.http1_allow_query_method: false, \
                 envoy.reloadable_features.strict_chunk_parsing: true, \
-                envoy.reloadable_features.preserve_downstream_keepalive: false, \
                 http_connection_manager.normalize_path: 100, \
                 http_connection_manager.path_with_escaped_slashes_action: 2}",
       ..Additions::default()

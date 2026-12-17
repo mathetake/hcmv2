@@ -509,21 +509,6 @@ fn tokens_are_in_the_bearer_header_or_the_access_token_by_default() {
 }
 
 #[test]
-fn the_legacy_param_removal_reencodes_the_query() {
-  let legacy = [(
-    "envoy.reloadable_features.jwt_authn_remove_query_param_in_place",
-    crate::runtime::tests::Value::Bool(false),
-  )];
-  let mut h = Harness::new(config(|_| {}));
-  let path = format!("/p?b=%7E&access_token={}&a=1", good());
-  crate::runtime::tests::with_values(&legacy, || {
-    let (reply, headers) = h.request(&[(":path", &path)]);
-    assert!(reply.is_none());
-    assert_eq!(headers.get(b":path"), Some(&b"/p?a=1&b=~"[..]));
-  });
-}
-
-#[test]
 fn verified_claims_are_forwarded() {
   let mut h = Harness::new(config(|c| {
     c.providers.insert(

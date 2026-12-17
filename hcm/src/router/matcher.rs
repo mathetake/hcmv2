@@ -307,13 +307,7 @@ impl QueryParameterMatcher {
       .find(|(k, _)| k.as_ref() == self.name)
       .map(|(_, v)| v.as_ref());
     match (&self.kind, value) {
-      (QueryMatch::Present(present), v) => {
-        v.is_some()
-          == (*present
-            || !crate::runtime_feature!(
-              "envoy.reloadable_features.enable_new_query_param_present_match_behavior",
-            ))
-      },
+      (QueryMatch::Present(present), v) => v.is_some() == *present,
       (QueryMatch::Value(_), None) => false,
       (QueryMatch::Value(m), Some(v)) => m.as_ref().is_none_or(|m| m.matches(v.as_bytes())),
     }

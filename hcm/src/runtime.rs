@@ -7,94 +7,19 @@
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-/// The reloadable features HCM v2 reads, with their defaults.
+/// The reloadable features HCM v2 reads, with their defaults: those that turn on a behavior Envoy
+/// does not have by default. A feature that is on by default guards the behavior Envoy had before
+/// it, which HCM v2 does not implement.
 pub const FEATURES: &[(&str, bool)] = &[
-  (
-    "envoy.reloadable_features.coalesce_formatter_accept_empty_values",
-    true,
-  ),
   (
     "envoy.reloadable_features.enable_formatter_for_ratelimit_action_descriptor_value",
     false,
   ),
   (
-    "envoy.reloadable_features.enable_new_query_param_present_match_behavior",
-    true,
-  ),
-  (
     "envoy.reloadable_features.grpc_timeout_returns_deadline_exceeded",
     false,
   ),
-  (
-    "envoy.reloadable_features.hide_transport_failure_reason_in_response_body",
-    true,
-  ),
-  ("envoy.reloadable_features.http1_allow_query_method", true),
-  (
-    "envoy.reloadable_features.http1_skip_delayed_close_on_idle_drain",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.http1_synthesize_websocket_key",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.http2_fix_goaway_loadshed_point",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.http_pause_generic_upgrade_request_body",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.http_reject_path_with_fragment",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.jwt_authn_add_verification_status_header",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.jwt_authn_remove_query_param_in_place",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.jwt_authn_sanitize_payload_headers_filter_wide",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.jwt_authn_select_key_by_x5t",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.local_ratelimit_shadow_mode_no_short_circuit",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.local_ratelimit_zero_cost_probe",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.preserve_downstream_keepalive",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.rbac_respect_ignore_path_parameters",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.response_headers_to_remove_on_1xx",
-    true,
-  ),
-  (
-    "envoy.reloadable_features.sanitize_upstream_stream_duration_header",
-    true,
-  ),
   ("envoy.reloadable_features.strict_chunk_parsing", false),
-  (
-    "envoy.reloadable_features.strip_path_parameters_per_segment",
-    true,
-  ),
   (
     "envoy.reloadable_features.strip_upgrade_header_on_failed_websocket_upgrades",
     false,
@@ -749,9 +674,6 @@ pub(crate) mod tests {
 
   #[test]
   fn features_have_their_listed_defaults() {
-    assert!(crate::runtime_feature!(
-      "envoy.reloadable_features.http_reject_path_with_fragment"
-    ));
     assert!(!crate::runtime_feature!(
       "envoy.reloadable_features.strict_chunk_parsing"
     ));
@@ -759,6 +681,13 @@ pub(crate) mod tests {
     keys.sort_unstable();
     keys.dedup();
     assert_eq!(keys.len(), FEATURES.len());
+  }
+
+  #[test]
+  fn no_listed_feature_guards_a_legacy_behavior() {
+    for (key, default) in FEATURES {
+      assert!(!default, "{key} is on by default: drop what it turns off");
+    }
   }
 
   #[test]

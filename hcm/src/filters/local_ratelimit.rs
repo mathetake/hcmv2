@@ -50,8 +50,6 @@ struct TokenBucket {
   empty_at: AtomicU64,
 }
 
-const ZERO_COST_PROBE: &str = "envoy.reloadable_features.local_ratelimit_zero_cost_probe";
-
 impl TokenBucket {
   fn new(max_tokens: u32, tokens_per_fill: u32, fill_interval_ms: u64, shadow_mode: bool) -> Self {
     Self {
@@ -94,8 +92,7 @@ impl TokenBucket {
   /// `RateLimitTokenBucket::consume` without sharing. A cost of 0 only checks that a token is
   /// there. With `overdraft`, the bucket lends up to its size.
   fn consume(&self, now: f64, cost: u64, overdraft: bool) -> bool {
-    let check_only = cost == 0 && crate::runtime_feature!(ZERO_COST_PROBE);
-    if check_only {
+    if cost == 0 {
       return overdraft || self.remaining(now) >= 1.0;
     }
     let tokens = cost as f64;
@@ -262,7 +259,7 @@ struct Limiter {
 /// The cost of a request to a descriptor's bucket: a formatted cost of 0 costs a token.
 fn request_cost(d: &Descriptor) -> u64 {
   match d.hits_addend.unwrap_or(1) {
-    0 if d.hits_addend_formatted && crate::runtime_feature!(ZERO_COST_PROBE) => 1,
+    0 if d.hits_addend_formatted => 1,
     cost => cost,
   }
 }
@@ -376,9 +373,6 @@ impl Limiter {
       .filter_map(|d| Some((self.bucket(d)?, d)))
       .collect();
     matched.sort_by(|a, b| a.0.fill_rate.total_cmp(&b.0.fill_rate));
-    let no_short_circuit = crate::runtime_feature!(
-      "envoy.reloadable_features.local_ratelimit_shadow_mode_no_short_circuit",
-    );
     let mut failed_shadow = None;
     for (bucket, d) in &matched {
       if let (true, Some(n)) = (d.is_negative_hits, d.hits_addend) {
@@ -389,7 +383,7 @@ impl Limiter {
           bucket: Some(bucket.clone()),
           x_ratelimit_option: d.x_ratelimit_option,
         };
-        if no_short_circuit && bucket.shadow_mode {
+        if bucket.shadow_mode {
           failed_shadow.get_or_insert(decision);
           continue;
         }
@@ -1132,13 +1126,6 @@ mod tests {
     assert_eq!(b.remaining(0.0), 3.0);
     b.refill(0.0, 1);
     assert_eq!(b.remaining(0.0), 3.0);
-
-    use crate::runtime::tests::{with_values, Value};
-    with_values(&[(ZERO_COST_PROBE, Value::Bool(false))], || {
-      assert!(!b.consume(0.0, 0, false));
-      assert!(!b.consume(0.0, 0, true));
-    });
-    assert_eq!(b.remaining(0.0), 3.0);
   }
 
   #[test]
@@ -1333,27 +1320,6 @@ mod tests {
       .unwrap()
       .contains(b"x-would-limit"));
     assert_eq!(limit_header(&cb).as_deref(), Some("1"));
-
-    use crate::runtime::tests::{with_values, Value};
-    let short_circuit = [(
-      "envoy.reloadable_features.local_ratelimit_shadow_mode_no_short_circuit",
-      Value::Bool(false),
-    )];
-    let f = factory(|c| {
-      c.token_bucket = None;
-      c.descriptors = vec![
-        descriptor(&[("user", "a")], 0, true),
-        descriptor(&[("tier", "gold")], 1, false),
-      ];
-      c.rate_limits = vec![limit(&["user"], |_| {}), limit(&["tier"], |_| {})];
-    });
-    with_values(&short_circuit, || {
-      for _ in 0 .. 2 {
-        let (status, cb) = request(&*f, stream_with(&[("x-user", "a"), ("x-tier", "gold")]));
-        assert_eq!(status, HeadersStatus::Continue);
-        assert!(cb.replies.is_empty());
-      }
-    });
   }
 
   #[test]
