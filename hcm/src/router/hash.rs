@@ -1,6 +1,6 @@
 //! The route's `hash_policy`, as `Http::HashPolicyImpl` evaluates it for the load balancer.
 
-use super::matcher::{cookies, query_params};
+use super::matcher::{cookies, query_pairs, query_params, QueryPairs};
 use super::substitution;
 use crate::filter_state::FilterState;
 use crate::headers::HeaderMap;
@@ -81,8 +81,9 @@ impl HashPolicy {
   /// terminal method has a hash.
   pub fn generate(&self, headers: &HeaderMap, input: &HashInput) -> Hash {
     let mut out = Hash::default();
+    let mut read = Read::default();
     for (method, terminal) in &self.methods {
-      if let Some(new) = method.evaluate(headers, input, &mut out.set_cookies) {
+      if let Some(new) = method.evaluate(headers, input, &mut read, &mut out.set_cookies) {
         let old = out.key.map_or(0, |h| h.rotate_left(1));
         out.key = Some(old ^ new);
       }
@@ -94,19 +95,30 @@ impl HashPolicy {
   }
 }
 
+/// The request's cookies and query parameters, read once for the methods of a policy that hash
+/// one of them.
+#[derive(Default)]
+struct Read<'a> {
+  cookies: Option<Vec<(&'a [u8], &'a [u8])>>,
+  /// `None` within for a path that is not UTF-8, which is then read for each method.
+  query: Option<Option<QueryPairs<'a>>>,
+}
+
 impl Method {
-  fn evaluate(
+  fn evaluate<'a>(
     &self,
-    headers: &HeaderMap,
+    headers: &'a HeaderMap,
     input: &HashInput,
+    read: &mut Read<'a>,
     set_cookies: &mut Vec<Vec<u8>>,
   ) -> Option<u64> {
     match self {
       Method::Header { name, rewrite } => {
-        let values = headers.get_all(name);
-        if values.is_empty() {
-          return None;
+        let first = headers.get(name)?;
+        if rewrite.is_none() && headers.get_nth(name, 1).is_none() {
+          return Some(xxh64(first, 0));
         }
+        let values = headers.get_all(name);
         let mut values: Vec<Vec<u8>> = match rewrite {
           Some((re, sub)) => values
             .iter()
@@ -127,10 +139,12 @@ impl Method {
         ttl_s,
         attributes,
       } => {
-        let existing = cookies(headers)
-          .into_iter()
+        let existing = read
+          .cookies
+          .get_or_insert_with(|| cookies(headers))
+          .iter()
           .find(|(k, _)| *k == name.as_bytes())
-          .map(|(_, v)| v)
+          .map(|(_, v)| *v)
           .unwrap_or_default();
         if !existing.is_empty() {
           return Some(xxh64(existing, 0));
@@ -146,10 +160,19 @@ impl Method {
         .map(|a| xxh64(a.ip().to_string().as_bytes(), 0)),
       Method::QueryParameter(name) => {
         let path = headers.get(b":path").unwrap_or_default();
-        query_params(path)
-          .into_iter()
-          .find(|(k, _)| k == name)
-          .map(|(_, v)| xxh64(v.as_bytes(), 0))
+        let pairs = read
+          .query
+          .get_or_insert_with(|| std::str::from_utf8(path).ok().map(query_pairs));
+        match pairs {
+          Some(pairs) => pairs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| xxh64(v.as_bytes(), 0)),
+          None => query_params(path)
+            .into_iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| xxh64(v.as_bytes(), 0)),
+        }
       },
       Method::FilterState(key) => input.filter_state?.hash(key),
     }
@@ -511,6 +534,59 @@ mod tests {
     assert_eq!(hash("/?user"), Some(xxh64(b"", 0)));
     assert_eq!(hash("/?users=1"), None);
     assert_eq!(hash("/user=1"), None);
+  }
+
+  #[test]
+  fn methods_of_one_policy_hash_as_each_alone() {
+    let query = |name: &str| {
+      PolicySpecifier::QueryParameter(crate::with(|q: &mut QueryParameter| {
+        q.name = name.to_string()
+      }))
+    };
+    let specifiers = [
+      cookie("a", None, ""),
+      query("q"),
+      header("x-one"),
+      cookie("b", None, ""),
+      query("missing"),
+      header("x-two"),
+      cookie("missing", None, ""),
+      query("r"),
+      header("x-missing"),
+    ];
+    let mut h = headers(&[
+      (":path", "/p?q=1&r=2&q=3"),
+      ("cookie", "a=1; b=\"2\""),
+      ("x-one", "v"),
+      ("x-two", "b"),
+      ("x-two", "a"),
+      ("cookie", "b=3"),
+    ]);
+    let input = HashInput::default();
+    for path in [&b"/p?q=1&r=2&q=3"[..], b"/p?q=\xff&r=2"] {
+      h.set_in_place(b":path", path);
+      let all: Vec<_> = specifiers
+        .iter()
+        .map(|s| policy(s.clone(), false))
+        .collect();
+      let each = specifiers
+        .iter()
+        .filter_map(|s| generate(&[policy(s.clone(), false)], &h, &input).key)
+        .fold(None, |key: Option<u64>, new| {
+          Some(key.map_or(0, |k| k.rotate_left(1)) ^ new)
+        });
+      assert!(each.is_some());
+      assert_eq!(generate(&all, &h, &input).key, each);
+    }
+    // One value of a header hashes as it is, and more than one sorted and chained.
+    assert_eq!(
+      generate(&[policy(header("x-one"), false)], &h, &input).key,
+      Some(xxh64(b"v", 0))
+    );
+    assert_eq!(
+      generate(&[policy(header("x-two"), false)], &h, &input).key,
+      Some(xxh64(b"b", xxh64(b"a", 0)))
+    );
   }
 
   #[test]
