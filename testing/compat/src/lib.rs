@@ -1227,6 +1227,11 @@ pub struct Additions<'a> {
   pub workers: usize,
   /// A cgroup v2 directory that Envoy is moved into as it starts.
   pub cgroup: Option<&'a Path>,
+  /// A `route_config` for both HCMs in place of the cases' own, as YAML that starts with a
+  /// `route_config:` line.
+  pub routes: &'a str,
+  /// More `http_filters` of both HCMs, just before the router, each a YAML block sequence item.
+  pub filters: &'a str,
 }
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
@@ -3384,17 +3389,23 @@ fn hcm_yaml(
 ) -> String {
   // Each listener has its own cluster with outlier detection, whose ejections the other's requests
   // do not see.
-  let mut route_config = ROUTE_CONFIG
-    .replace("RECORDER_MODULE", recorder)
-    .replace("OUTLIER_CLUSTER", &format!("outlier_{stat_prefix}"));
   let Additions {
     common,
     hcm,
     upgrades,
     rds,
     scoped,
+    routes,
+    filters,
     ..
   } = additions;
+  let mut route_config = if routes.is_empty() {
+    ROUTE_CONFIG
+      .replace("RECORDER_MODULE", recorder)
+      .replace("OUTLIER_CLUSTER", &format!("outlier_{stat_prefix}"))
+  } else {
+    routes.to_string()
+  };
   if rds {
     let path = format!("{access_log}.rds.yaml");
     let body = route_config.strip_prefix("route_config:\n").unwrap();
@@ -3966,6 +3977,7 @@ http_filters:
       header_delay: {{}}
       percentage: {{numerator: 100}}
     filter_metadata: {{level: filter}}
+{filters}
 - name: envoy.filters.http.router
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

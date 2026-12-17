@@ -11,6 +11,10 @@
 //! of `BENCH_CPUS` (such as `8-15`, or `all`): whether the scheduler puts Envoy and its peers on
 //! one cache or on two otherwise decides how fast the bytes between them are copied, run by run.
 //!
+//! `odd_configs` runs the same comparison under configurations that make each request cost more,
+//! such as a thousand routes, ten thousand virtual hosts or a hundred routes of twenty header
+//! matchers each: `... --test bench odd_configs -- --ignored --nocapture`.
+//!
 //! `many_workers` runs Envoy with a worker for each of its CPUs and many connections, on CPUs
 //! apart from the load's with `bench-cgroup.sh`:
 //! `./bench-cgroup.sh 8-15 16-47 env HCM_PROFILE=release ENVOY_BIN=<envoy> cargo test --release
@@ -77,9 +81,10 @@ struct Case {
 
 fn h1_request(s: &Shape, close: bool) -> Vec<u8> {
   let mut r = format!(
-    "{} {} HTTP/1.1\r\nhost: bench.example.com\r\nuser-agent: bench\r\naccept: */*\r\n",
+    "{} {} HTTP/1.1\r\nhost: {}\r\nuser-agent: bench\r\naccept: */*\r\n",
     if s.body > 0 { "POST" } else { "GET" },
-    s.path
+    s.path,
+    s.host
   );
   for (n, v) in &s.headers {
     r += &format!("{n}: {v}\r\n");
@@ -241,6 +246,394 @@ fn many_worker_cases(workers: usize) -> Vec<Case> {
     grpc("/grpc/1", 1),
   ));
   cases
+}
+
+/// A configuration under which a request costs more than under the cases' own: what takes the
+/// place of the routes, the HTTP filters before the router, and the request that crosses them.
+struct Setting {
+  name: &'static str,
+  routes: String,
+  filters: String,
+  shape: Shape,
+}
+
+/// The route to the backend that most settings end with.
+const TO_BACKEND: &str = "route: {cluster: backend}";
+
+/// A `route_config` of these fields and virtual hosts, each YAML 2 spaces in.
+fn route_config(fields: &str, vhosts: &str) -> String {
+  format!("route_config:\n{fields}  virtual_hosts:\n{vhosts}")
+}
+
+/// A `route_config` of one virtual host for every domain, with these fields and routes, each YAML
+/// 4 spaces in.
+fn one_vhost(fields: &str, routes: &str) -> String {
+  route_config(
+    "",
+    &format!("  - name: bench\n    domains: [\"*\"]\n{fields}    routes:\n{routes}"),
+  )
+}
+
+/// `n` lines, the `i`th of which is `line(i)`.
+fn lines(n: usize, line: impl Fn(usize) -> String) -> String {
+  (0 .. n).map(|i| line(i) + "\n").collect()
+}
+
+fn setting(name: &'static str, routes: String, shape: Shape) -> Setting {
+  Setting {
+    name,
+    routes,
+    filters: String::new(),
+    shape,
+  }
+}
+
+fn on_host(host: &'static str, s: Shape) -> Shape {
+  Shape { host, ..s }
+}
+
+/// A header matcher of each kind in turn, all of which `x-m-<j>: value-<j>` satisfies.
+fn header_matcher(j: usize) -> String {
+  let name = format!("x-m-{j}");
+  match j % 8 {
+    0 => format!("{{name: {name}, string_match: {{exact: value-{j}}}}}"),
+    1 => format!("{{name: {name}, string_match: {{prefix: value-}}}}"),
+    2 => format!("{{name: {name}, string_match: {{suffix: \"-{j}\"}}}}"),
+    3 => format!("{{name: {name}, string_match: {{contains: alue}}}}"),
+    4 => format!("{{name: {name}, string_match: {{safe_regex: {{regex: \"value-[0-9]+\"}}}}}}"),
+    5 => format!("{{name: {name}, present_match: true}}"),
+    6 => format!("{{name: {name}, string_match: {{exact: VALUE-{j}, ignore_case: true}}}}"),
+    _ => format!("{{name: {name}, string_match: {{exact: other}}, invert_match: true}}"),
+  }
+}
+
+/// Header changes with Envoy's formats, `n` added and a few removed, as the fields of a route
+/// configuration, virtual host or route `indent` spaces in. `level` keeps their names apart.
+fn header_mutations(indent: usize, level: &str, n: usize) -> String {
+  let pad = " ".repeat(indent);
+  let values = [
+    "%REQ(user-agent)%",
+    "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%",
+    "%PROTOCOL%",
+    "literal",
+    "%REQ(:authority)%-%REQ(:method)%",
+  ];
+  let adds = |kind: &str| {
+    lines(n, |i| {
+      format!(
+        "{pad}- {{header: {{key: x-{level}-{kind}-{i}, value: \"{}\"}}}}",
+        values[i % values.len()]
+      )
+    })
+  };
+  format!(
+    "{pad}request_headers_to_add:\n{}{pad}request_headers_to_remove: [x-gone-{level}-a, \
+     x-gone-{level}-b, accept]\n{pad}response_headers_to_add:\n{}{pad}response_headers_to_remove: \
+     [x-gone-{level}-a, x-gone-{level}-b]\n",
+    adds("rq"),
+    adds("rs")
+  )
+}
+
+fn settings() -> Vec<Setting> {
+  let get = |path: &str| shape(path, vec![], 0);
+  let mut out = vec![
+    // Envoy's HTTP connection manager tries a virtual host's routes in order, as HCM v2 does: the
+    // request takes the last of them.
+    setting(
+      "prefixes_1000",
+      one_vhost(
+        "",
+        &lines(1000, |i| {
+          format!("    - {{match: {{prefix: \"/r{i:04}/\"}}, {TO_BACKEND}}}")
+        }),
+      ),
+      get("/r0999/x"),
+    ),
+    setting(
+      "paths_1000",
+      one_vhost(
+        "",
+        &lines(1000, |i| {
+          format!("    - {{match: {{path: \"/p{i:04}\"}}, {TO_BACKEND}}}")
+        }),
+      ),
+      get("/p0999"),
+    ),
+    setting(
+      "regexes_200",
+      one_vhost(
+        "",
+        &lines(200, |i| {
+          format!(
+            "    - {{match: {{safe_regex: {{regex: \"/x{i:04}/[a-z]+/[0-9]+\"}}}}, {TO_BACKEND}}}"
+          )
+        }),
+      ),
+      get("/x0199/abc/123"),
+    ),
+    setting(
+      "uri_templates_200",
+      one_vhost(
+        "",
+        &lines(200, |i| {
+          format!(
+            "    - {{match: {{path_match_policy: {{name: \
+             envoy.path.match.uri_template.uri_template_matcher, typed_config: {{\"@type\": \
+             type.googleapis.com/envoy.extensions.path.match.uri_template.v3.\
+             UriTemplateMatchConfig, path_template: \"/t{i:04}/{{a}}/{{b=**}}\"}}}}}}, \
+             {TO_BACKEND}}}"
+          )
+        }),
+      ),
+      get("/t0199/abc/d/e"),
+    ),
+    // Every route but the last fails on the last of its 20 header matchers.
+    setting(
+      "header_matches_100x20",
+      one_vhost(
+        "",
+        &lines(100, |r| {
+          let mut matchers: Vec<String> = (0 .. 19).map(header_matcher).collect();
+          matchers.push(format!(
+            "{{name: x-route, string_match: {{exact: route-{r}}}}}"
+          ));
+          format!(
+            "    - {{match: {{prefix: \"/\", headers: [{}]}}, {TO_BACKEND}}}",
+            matchers.join(", ")
+          )
+        }),
+      ),
+      shape(
+        "/2",
+        (0 .. 19)
+          .map(|j| (format!("x-m-{j}"), format!("value-{j}")))
+          .chain([("x-route".to_string(), "route-99".to_string())])
+          .collect(),
+        0,
+      ),
+    ),
+    // Likewise, on the last of 10 query parameters.
+    setting(
+      "query_matches_100x10",
+      one_vhost(
+        "",
+        &lines(100, |r| {
+          let mut matchers: Vec<String> = (0 .. 9)
+            .map(|j| format!("{{name: p{j}, string_match: {{exact: v{j}}}}}"))
+            .collect();
+          matchers.push(format!("{{name: route, string_match: {{exact: \"{r}\"}}}}"));
+          format!(
+            "    - {{match: {{prefix: \"/\", query_parameters: [{}]}}, {TO_BACKEND}}}",
+            matchers.join(", ")
+          )
+        }),
+      ),
+      get(&format!(
+        "/2?{}&route=99",
+        (0 .. 9)
+          .map(|j| format!("p{j}=v{j}"))
+          .collect::<Vec<_>>()
+          .join("&")
+      )),
+    ),
+    setting(
+      "vhosts_10000",
+      route_config(
+        "",
+        &lines(10000, |i| {
+          format!(
+            "  - {{name: v{i}, domains: [\"h{i:04}.example.com\"], routes: [{{match: {{prefix: \
+             \"/\"}}, {TO_BACKEND}}}]}}"
+          )
+        }),
+      ),
+      on_host("h9999.example.com", get("/2")),
+    ),
+    // Suffix wildcards of 96 lengths, as the names of tenants are.
+    setting(
+      "wildcard_vhosts_2000",
+      route_config(
+        "",
+        &lines(2000, |i| {
+          format!(
+            "  - {{name: v{i}, domains: [\"*.{}w{i}.example.com\"], routes: [{{match: {{prefix: \
+             \"/\"}}, {TO_BACKEND}}}]}}",
+            "t".repeat(i % 24)
+          )
+        }),
+      ),
+      on_host("api.tttttttw1999.example.com", get("/2")),
+    ),
+    // A virtual host's match tree: an exact match of a header's value among 10000.
+    setting(
+      "matcher_tree_10000",
+      route_config(
+        "",
+        &format!(
+          "  - name: bench\n    domains: [\"*\"]\n    matcher:\n      matcher_tree:\n        \
+           input:\n          name: tenant\n          typed_config:\n            \"@type\": \
+           type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput\n            \
+           header_name: x-tenant\n        exact_match_map:\n          map:\n{}",
+          lines(10000, |i| {
+            format!(
+              "            t{i}: {{action: {{name: route, typed_config: {{\"@type\": \
+               type.googleapis.com/envoy.config.route.v3.Route, match: {{prefix: \"/\"}}, \
+               {TO_BACKEND}}}}}}}"
+            )
+          })
+        ),
+      ),
+      shape("/2", vec![("x-tenant".into(), "t9999".into())], 0),
+    ),
+    // 20 headers added to the request and the response by each of the route configuration, the
+    // virtual host and the route.
+    setting(
+      "header_mutations_3x20",
+      route_config(
+        &header_mutations(2, "rc", 20),
+        &format!(
+          "  - name: bench\n    domains: [\"*\"]\n{}    routes:\n    - match: {{prefix: \
+           \"/\"}}\n      {TO_BACKEND}\n{}",
+          header_mutations(4, "vh", 20),
+          header_mutations(6, "r", 20)
+        ),
+      ),
+      get("/2"),
+    ),
+    setting(
+      "weighted_clusters_100",
+      one_vhost(
+        "",
+        &format!(
+          "    - match: {{prefix: \"/\"}}\n      route:\n        weighted_clusters:\n          \
+           clusters:\n{}",
+          lines(100, |i| {
+            format!(
+              "          - {{name: backend, weight: {}, request_headers_to_add: [{{header: {{key: \
+               x-weighted, value: \"{i}\"}}}}]}}",
+              1 + i % 7
+            )
+          })
+        ),
+      ),
+      get("/2"),
+    ),
+    // The request is of the last of the virtual clusters, which are tried in order.
+    setting(
+      "virtual_clusters_200",
+      one_vhost(
+        &format!(
+          "    virtual_clusters:\n{}",
+          lines(200, |i| {
+            format!(
+              "    - {{name: vc{i}, headers: [{{name: \":path\", string_match: {{safe_regex: \
+               {{regex: \"/vc{i:03}/.*\"}}}}}}, {{name: \":method\", string_match: {{exact: \
+               GET}}}}]}}"
+            )
+          })
+        ),
+        &format!("    - {{match: {{prefix: \"/\"}}, {TO_BACKEND}}}\n"),
+      ),
+      get("/vc199/x"),
+    ),
+    // A route that rewrites the path and the host, hashes the request, and has a retry policy,
+    // timeouts and its own header changes.
+    setting(
+      "route_features",
+      one_vhost(
+        "",
+        concat!(
+          "    - match: {safe_regex: {regex: \"/api/v[0-9]+/.*\"}}\n",
+          "      route:\n",
+          "        cluster: backend\n",
+          "        regex_rewrite: {pattern: {regex: \"^/api/v[0-9]+/(.*)$\"}, substitution: \
+           \"/\\\\1\"}\n",
+          "        host_rewrite_literal: upstream.example.com\n",
+          "        append_x_forwarded_host: true\n",
+          "        timeout: 5s\n",
+          "        idle_timeout: 10s\n",
+          "        retry_policy: {retry_on: \"5xx,reset,connect-failure\", num_retries: 3, \
+           per_try_timeout: 2s, retriable_status_codes: [502, 503]}\n",
+          "        hash_policy:\n",
+          "        - {header: {header_name: x-user}}\n",
+          "        - {cookie: {name: session}}\n",
+          "        - {connection_properties: {source_ip: true}}\n",
+          "        - {query_parameter: {name: tenant}}\n",
+          "      request_headers_to_add: [{header: {key: x-route, value: \"%REQ(:path)%\"}}]\n",
+          "      response_headers_to_add: [{header: {key: x-served-by, value: \
+           \"%UPSTREAM_HOST%\"}}]\n",
+        ),
+      ),
+      shape(
+        "/api/v1/2?tenant=a",
+        vec![
+          ("x-user".into(), "alice".into()),
+          ("cookie".into(), "session=0123456789abcdef".into()),
+        ],
+        0,
+      ),
+    ),
+    // Each request goes to the backend twice.
+    setting(
+      "mirrored",
+      one_vhost(
+        "",
+        "    - match: {prefix: \"/\"}\n      route: {cluster: backend, request_mirror_policies: \
+         [{cluster: backend}]}\n",
+      ),
+      get("/2"),
+    ),
+    // No upstream at all.
+    setting(
+      "direct_response",
+      one_vhost(
+        "",
+        "    - match: {prefix: \"/\"}\n      direct_response: {status: 200, body: {inline_string: \
+         ok}}\n",
+      ),
+      get("/2"),
+    ),
+  ];
+  let plain = || {
+    one_vhost(
+      "",
+      &format!("    - {{match: {{prefix: \"/\"}}, {TO_BACKEND}}}\n"),
+    )
+  };
+  // Only the last of the 500 policies allows the request.
+  out.push(Setting {
+    name: "rbac_500_policies",
+    routes: plain(),
+    filters: format!(
+      "- name: bench_rbac\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC\n    rules:\n      action: \
+       ALLOW\n      policies:\n{}",
+      lines(500, |i| {
+        format!(
+          "        p{i:03}: {{permissions: [{{and_rules: {{rules: [{{header: {{name: \":method\", \
+           string_match: {{exact: GET}}}}}}, {{url_path: {{path: {{prefix: \"/\"}}}}}}]}}}}], \
+           principals: [{{header: {{name: x-user, string_match: {{exact: user-{i}}}}}}}]}}"
+        )
+      })
+    ),
+    shape: shape("/2", vec![("x-user".into(), "user-499".into())], 0),
+  });
+  out.push(Setting {
+    name: "header_mutation_filters_20",
+    routes: plain(),
+    filters: lines(20, |i| {
+      format!(
+        "- name: bench_mutation_{i}\n  typed_config:\n    \"@type\": \
+         type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation\n    \
+         mutations:\n      request_mutations:\n      - append: {{header: {{key: x-filter-{i}, \
+         value: \"%REQ(:path)%\"}}}}\n      response_mutations:\n      - append: {{header: {{key: \
+         x-filter-resp-{i}, value: \"%RESPONSE_CODE%\"}}}}"
+      )
+    }),
+    shape: get("/2"),
+  });
+  out
 }
 
 struct Result {
@@ -610,7 +1003,47 @@ fn v1_against_v2() {
   pin();
   let backend = Backend::minimal();
   let envoy = Envoy::start(&envoy_bin, &module_dir(), &backend);
+  print_header();
   compare(&envoy, cases());
+}
+
+/// Like `v1_against_v2`, under configurations that make a request cost more: long lists of routes
+/// and of what a route matches, many virtual hosts, match trees, header changes at every level,
+/// and filters with much to do. Each of `settings` runs in an Envoy of its own, over HTTP/1.1 and
+/// HTTP/2.
+#[test]
+#[ignore]
+fn odd_configs() {
+  let Some(envoy_bin) = std::env::var_os("ENVOY_BIN").map(PathBuf::from) else {
+    eprintln!("skipped: set ENVOY_BIN to an optimized Envoy binary");
+    return;
+  };
+  pin();
+  let backend = Backend::minimal();
+  print_header();
+  for s in settings() {
+    let case = |name: String, conns, proto| Case {
+      name,
+      conns,
+      proto,
+      shape: s.shape.clone(),
+      threads: 4,
+    };
+    let cases = vec![
+      case(format!("h1_{}", s.name), 16, Proto::H1 { close: false }),
+      case(format!("h2_{}", s.name), 4, Proto::H2 { streams: 8 }),
+    ];
+    if !cases.iter().any(|c| kept(&c.name)) {
+      continue;
+    }
+    let additions = Additions {
+      routes: &s.routes,
+      filters: &s.filters,
+      ..Default::default()
+    };
+    let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
+    compare(&envoy, cases);
+  }
 }
 
 /// `BENCH_CGROUP` from `bench-cgroup.sh`, with this process moved into its `load` group, in which
@@ -663,15 +1096,14 @@ fn many_workers() {
     ..Default::default()
   };
   let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
+  print_header();
   compare(&envoy, many_worker_cases(workers));
 }
 
-/// Runs both sides of each case and prints a row for each.
-fn compare(envoy: &Envoy, cases: Vec<Case>) {
-  let secs = env_number("BENCH_SECS", 3) as u64;
-  let rounds = env_number("BENCH_ROUNDS", 2);
+/// The names of the columns of `compare`'s rows.
+fn print_header() {
   println!(
-    "{:<22} {:>6} | {:>9} {:>9} {:>7} | {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8}",
+    "{:<30} {:>6} | {:>9} {:>9} {:>7} | {:>8} {:>8} | {:>8} {:>8} | {:>8} {:>8}",
     "case",
     "conns",
     "v1 req/s",
@@ -684,8 +1116,18 @@ fn compare(envoy: &Envoy, cases: Vec<Case>) {
     "v1 p99",
     "v2 p99"
   );
-  let only = std::env::var("BENCH_ONLY").unwrap_or_default();
-  for case in cases.into_iter().filter(|c| c.name.contains(&only)) {
+}
+
+/// Whether `BENCH_ONLY` keeps the case of this name.
+fn kept(name: &str) -> bool {
+  name.contains(&std::env::var("BENCH_ONLY").unwrap_or_default())
+}
+
+/// Runs both sides of each case and prints a row for each.
+fn compare(envoy: &Envoy, cases: Vec<Case>) {
+  let secs = env_number("BENCH_SECS", 3) as u64;
+  let rounds = env_number("BENCH_ROUNDS", 2);
+  for case in cases.into_iter().filter(|c| kept(&c.name)) {
     let (mut v1, mut v2): (Option<Result>, Option<Result>) = (None, None);
     let side = std::env::var("BENCH_SIDE").unwrap_or_default();
     // The first seconds of load after a pause run much faster than the rest, which the best
@@ -740,7 +1182,7 @@ fn compare(envoy: &Envoy, cases: Vec<Case>) {
     let (a, b) = (v1.unwrap(), v2.unwrap());
     let (ra, rb) = (a.requests as f64 / a.secs, b.requests as f64 / b.secs);
     println!(
-      "{:<22} {:>6} | {:>9.0} {:>9.0} {:>6.2}x | {:>6.1}us {:>6.1}us | {:>6}us {:>6}us | {:>6}us \
+      "{:<30} {:>6} | {:>9.0} {:>9.0} {:>6.2}x | {:>6.1}us {:>6.1}us | {:>6}us {:>6}us | {:>6}us \
        {:>6}us",
       case.name,
       case.conns,
