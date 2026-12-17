@@ -2,6 +2,7 @@
 
 use crate::headers::HeaderMap;
 use crate::router::{parse_ms, port_start};
+use std::borrow::Cow;
 
 /// `path_with_escaped_slashes_action`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,51 +57,60 @@ pub fn normalize_path(h: &mut HeaderMap, s: &PathSettings) -> PathAction {
 /// slashes merge, no empty segment.
 fn is_normal(full: &[u8], s: &PathSettings) -> bool {
   let (path, query) = split_query(full);
-  path.first() == Some(&b'/')
-    && !query.contains(&b'#')
-    && path
-      .iter()
-      .all(|&c| path_char_flags(c) & (ESCAPE_BIT | INVALID_BIT) == 0)
-    && !path
-      .windows(2)
-      .any(|w| w == b"/." || (s.merge_slashes && w == b"//"))
+  if path.first() != Some(&b'/') || query.contains(&b'#') {
+    return false;
+  }
+  // One pass: the flags of every character, and whether one follows a slash that makes a
+  // segment to normalize. A path that is not normal is told a piece at a time.
+  let (mut flags, mut after_slash, mut segments) = (0, false, false);
+  for piece in path.chunks(64) {
+    for &c in piece {
+      flags |= path_char_flags(c);
+      segments |= after_slash && (c == b'.' || (c == b'/' && s.merge_slashes));
+      after_slash = c == b'/';
+    }
+    if flags & (ESCAPE_BIT | INVALID_BIT) != 0 || segments {
+      return false;
+    }
+  }
+  true
 }
 
 fn normalize_copy(h: &mut HeaderMap, s: &PathSettings) -> PathAction {
-  let Some(original) = h.get(b":path").map(<[u8]>::to_vec) else {
+  let Some(original) = h.get(b":path") else {
     return PathAction::Continue;
   };
-  let mut path = original;
-  if path.contains(&b'#') {
+  if original.contains(&b'#') {
     return PathAction::Reject;
   }
+  // Each step makes a path of its own only if it changes the path, and a request that a step
+  // rejects keeps the path as the steps before left it.
+  let mut path = Cow::Borrowed(original);
   let mut action = PathAction::Continue;
   if s.escaped_slashes != EscapedSlashes::KeepUnchanged {
     if let Some(unescaped) = unescape_slashes(&path) {
-      path = unescaped;
+      path = Cow::Owned(unescaped);
       match s.escaped_slashes {
-        EscapedSlashes::Reject => {
-          h.set_in_place(b":path", &path);
-          return PathAction::Reject;
-        },
+        EscapedSlashes::Reject => action = PathAction::Reject,
         EscapedSlashes::UnescapeAndRedirect => action = PathAction::Redirect,
         _ => {},
       }
     }
   }
-  if s.normalize_path {
+  if action != PathAction::Reject && s.normalize_path {
     match canonical_path(&path) {
-      Some(p) => path = p,
-      None => {
-        h.set_in_place(b":path", &path);
-        return PathAction::Reject;
-      },
+      Some(p) => path = Cow::Owned(p),
+      None => action = PathAction::Reject,
     }
   }
-  if s.merge_slashes {
-    path = merge_slashes(&path);
+  if action != PathAction::Reject && s.merge_slashes {
+    if let Some(merged) = merge_slashes(&path) {
+      path = Cow::Owned(merged);
+    }
   }
-  h.set_in_place(b":path", &path);
+  if let Cow::Owned(path) = path {
+    h.set_in_place(b":path", &path);
+  }
   action
 }
 
@@ -108,6 +118,9 @@ fn normalize_copy(h: &mut HeaderMap, s: &PathSettings) -> PathAction {
 /// `None` when there are none.
 fn unescape_slashes(full: &[u8]) -> Option<Vec<u8>> {
   let (path, query) = split_query(full);
+  if !path.contains(&b'%') {
+    return None;
+  }
   let mut out = Vec::with_capacity(full.len());
   let mut i = 0;
   while i < path.len() {
@@ -134,32 +147,34 @@ fn unescape_slashes(full: &[u8]) -> Option<Vec<u8>> {
   Some(out)
 }
 
-/// `PathUtil::mergeSlashes`.
-fn merge_slashes(full: &[u8]) -> Vec<u8> {
+/// `PathUtil::mergeSlashes`. `None` when no slash follows another.
+fn merge_slashes(full: &[u8]) -> Option<Vec<u8>> {
   let (path, query) = split_query(full);
-  if !path.windows(2).any(|w| w == b"//") {
-    return full.to_vec();
+  if !path.windows(2).any(|w| w[0] == b'/' && w[1] == b'/') {
+    return None;
   }
   let mut out = Vec::with_capacity(full.len());
-  if path.starts_with(b"/") {
-    out.push(b'/');
-  }
-  let segments: Vec<&[u8]> = path
-    .split(|c| *c == b'/')
-    .filter(|s| !s.is_empty())
-    .collect();
-  out.extend_from_slice(&segments.join(&b'/'));
-  if path.ends_with(b"/") {
-    out.push(b'/');
+  if path.iter().all(|&c| c == b'/') {
+    // Envoy joins the segments, here none, between the path's first and last slash.
+    out.extend_from_slice(b"//");
+  } else {
+    // A slash after a slash is left out, which is the segments that are not empty joined.
+    let mut after_slash = false;
+    for &c in path {
+      if !(after_slash && c == b'/') {
+        out.push(c);
+      }
+      after_slash = c == b'/';
+    }
   }
   out.extend_from_slice(query);
-  out
+  Some(out)
 }
 
 /// `PathUtil::stripParametersFromDotSegments`, on by default before canonicalization.
-fn strip_parameters_from_dot_segments(path: &[u8]) -> Vec<u8> {
-  if !path.windows(2).any(|w| w == b".;") {
-    return path.to_vec();
+fn strip_parameters_from_dot_segments(path: &[u8]) -> Cow<'_, [u8]> {
+  if !path.windows(2).any(|w| w[0] == b'.' && w[1] == b';') {
+    return Cow::Borrowed(path);
   }
   let segments: Vec<&[u8]> = path
     .split(|c| *c == b'/')
@@ -173,7 +188,7 @@ fn strip_parameters_from_dot_segments(path: &[u8]) -> Vec<u8> {
       }
     })
     .collect();
-  segments.join(&b'/')
+  Cow::Owned(segments.join(&b'/'))
 }
 
 /// `PathUtil::canonicalPath`: the path, without the query, canonicalized as googleurl's
@@ -183,10 +198,14 @@ pub fn canonical_path(full: &[u8]) -> Option<Vec<u8>> {
     .iter()
     .position(|c| *c == b'?' || *c == b'#')
     .unwrap_or(full.len());
-  let mut stripped = strip_parameters_from_dot_segments(&full[.. end]);
-  stripped.extend_from_slice(&full[end ..]);
-  let (path, query) = split_query(&stripped);
-  let mut out = canonicalize(path)?;
+  let stripped = strip_parameters_from_dot_segments(&full[.. end]);
+  // What follows is the query, after a fragment, if any, that is canonicalized with the path.
+  let (fragment, query) = split_query(&full[end ..]);
+  let mut out = if fragment.is_empty() {
+    canonicalize(&stripped)?
+  } else {
+    canonicalize(&[&stripped[..], fragment].concat())?
+  };
   out.extend_from_slice(query);
   Some(out)
 }
@@ -200,15 +219,26 @@ const INVALID_BIT: u8 = 8;
 const INVALID: u8 = INVALID_BIT | SPECIAL;
 
 /// googleurl's `kPathCharLookup`.
+#[inline]
 fn path_char_flags(c: u8) -> u8 {
-  match c {
-    0 => INVALID,
-    b'!' | b'$' | b'&' ..= b',' | b'/' | b':' | b';' | b'=' | b'@' | b'[' | b']' => PASS,
-    b'-' | b'0' ..= b'9' | b'A' ..= b'Z' | b'_' | b'a' ..= b'z' | b'~' => UNESCAPE,
-    b'.' => SPECIAL,
-    _ => ESCAPE,
-  }
+  PATH_CHAR_FLAGS[usize::from(c)]
 }
+
+static PATH_CHAR_FLAGS: [u8; 256] = {
+  let mut flags = [0; 256];
+  let mut c = 0;
+  while c < 256 {
+    flags[c] = match c as u8 {
+      0 => INVALID,
+      b'!' | b'$' | b'&' ..= b',' | b'/' | b':' | b';' | b'=' | b'@' | b'[' | b']' => PASS,
+      b'-' | b'0' ..= b'9' | b'A' ..= b'Z' | b'_' | b'a' ..= b'z' | b'~' => UNESCAPE,
+      b'.' => SPECIAL,
+      _ => ESCAPE,
+    };
+    c += 1;
+  }
+  flags
+};
 
 fn hex_value(c: u8) -> Option<u8> {
   (c as char).to_digit(16).map(|d| d as u8)
@@ -322,13 +352,18 @@ fn canonicalize(s: &[u8]) -> Option<Vec<u8>> {
   let mut success = true;
   let mut i = 0;
   while i < s.len() {
+    // The characters up to the next special one pass as they are.
+    let run = s[i ..]
+      .iter()
+      .position(|&c| path_char_flags(c) & SPECIAL != 0)
+      .unwrap_or(s.len() - i);
+    out.extend_from_slice(&s[i .. i + run]);
+    i += run;
+    if i == s.len() {
+      break;
+    }
     let c = s[i];
     let flags = path_char_flags(c);
-    if flags & SPECIAL == 0 {
-      out.push(c);
-      i += 1;
-      continue;
-    }
     let dots = dot_len(s, i);
     if dots > 0 {
       if out.last() == Some(&b'/') {
@@ -509,6 +544,53 @@ mod tests {
       assert!(!is_normal(p.as_bytes(), &settings[2]), "{p}");
     }
     assert!(is_normal(b"/a//b", &settings[1]));
+  }
+
+  #[test]
+  fn long_paths_normalize_as_short_ones() {
+    let s = PathSettings {
+      normalize_path: true,
+      merge_slashes: true,
+      ..Default::default()
+    };
+    let normalized = |p: &[u8]| {
+      let mut h = HeaderMap::new();
+      h.add(b":path", p);
+      assert_eq!(normalize_path(&mut h, &s), PathAction::Continue);
+      h.get(b":path").unwrap().to_vec()
+    };
+    // What makes a path not normal is found wherever it is in the path: at the end of a piece
+    // the check reads, at the start of the next, and across the two.
+    for at in 55 .. 140 {
+      let plain = [&b"/"[..], &b"a".repeat(at)].concat();
+      assert!(is_normal(&plain, &s));
+      assert_eq!(normalized(&plain), plain);
+      for (odd, to) in [
+        (&b"/./b"[..], &b"/b"[..]),
+        (b"//b", b"/b"),
+        (b"/c/../b", b"/b"),
+        (b"%41/b", b"A/b"),
+        (b"\\b", b"/b"),
+        (b" b", b"%20b"),
+      ] {
+        let path = [&plain[..], odd, b"/tail?q=//./"].concat();
+        assert!(!is_normal(&path, &s), "{at}");
+        assert_eq!(
+          normalized(&path),
+          [&plain[..], to, b"/tail?q=//./"].concat(),
+          "{at} {:?}",
+          String::from_utf8_lossy(odd)
+        );
+      }
+    }
+    // Envoy joins the segments between a first and a last slash, which are both kept when there
+    // is no segment.
+    assert_eq!(merge_slashes(b"///?a//b"), Some(b"//?a//b".to_vec()));
+    assert_eq!(
+      merge_slashes(b"//a///b//?a//b"),
+      Some(b"/a/b/?a//b".to_vec())
+    );
+    assert_eq!(merge_slashes(b"/a/b/?a//b"), None);
   }
 
   fn canon(p: &str) -> Option<String> {

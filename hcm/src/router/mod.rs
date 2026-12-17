@@ -2717,7 +2717,9 @@ fn remove_path_parameters(path: &str) -> Cow<'_, str> {
 }
 
 fn strip_query(path: &str) -> &str {
-  &path[.. path.find(['?', '#']).unwrap_or(path.len())]
+  // Both are ASCII, so the bytes are searched, which a search for characters is slower than.
+  let end = path.bytes().position(|b| b == b'?' || b == b'#');
+  &path[.. end.unwrap_or(path.len())]
 }
 
 /// A request's path, worked out once for all the routes that try it.
