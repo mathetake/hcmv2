@@ -4309,6 +4309,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(flush_timeout_cases())
     .chain(many_routes_cases())
     .chain(many_policies_cases())
+    .chain(many_rules_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -5205,6 +5206,69 @@ fn many_policies_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           with("/users", "x-mode: cert-0\r\nx-user: user-1\r\n"),
           with("/users", "x-mode: cert-1\r\nx-team: team-1\r\n"),
           with("/users", "x-mode: none\r\n"),
+        ],
+      ),
+    ],
+  )]
+}
+
+/// The services of [`many_rules_cases`], each with four rules of the JWT filter.
+const RULED: usize = 500;
+
+/// A JWT filter of thousands of rules, in an order that makes several of them match the same
+/// requests: the first rule that matches a request says whether it needs a token, which none of
+/// the requests has.
+fn many_rules_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let mut rules = String::new();
+  for k in 0 .. RULED {
+    let needs = "requires: {provider_name: p}";
+    rules += &format!(
+      "    - {{match: {{path: /jwt-{k}/open}}}}\n    - {{match: {{safe_regex: {{regex: \
+       \"/jwt-{k}/re/[0-9]+\"}}}}}}\n    - {{match: {{prefix: /jwt-{k}/, headers: [{{name: \
+       x-tenant, string_match: {{exact: t{k}}}}}]}}}}\n    - {{match: {{prefix: /jwt-{k}/}}, \
+       {needs}}}\n"
+    );
+  }
+  let filters = format!(
+    "- name: jwt_many\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication\n    \
+     providers:\n      p:\n        issuer: https://issuer.example.com\n        local_jwks: \
+     {{inline_string: \
+     '{{\"keys\":[{{\"kty\":\"oct\",\"alg\":\"HS256\",\"k\":\"Y29tcGF0LXNlY3JldA\"}}]}}'}}\n    \
+     rules:\n{rules}    - {{match: {{prefix: /jwt-}}, requires: {{provider_name: p}}}}"
+  );
+  let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  let last = RULED - 1;
+  vec![(
+    Additions {
+      filters: filters.leak(),
+      ..Additions::default()
+    },
+    vec![
+      (
+        "many_rules_of_a_path",
+        vec![
+          get("/jwt-0/open"),
+          get(&format!("/jwt-{last}/open")),
+          get(&format!("/jwt-{last}/open?q=1")),
+          get(&format!("/jwt-{last}/open/more")),
+          get("/jwt-37/re/123"),
+          get("/jwt-37/re/abc"),
+          get(&format!("/jwt-{RULED}/open")),
+          get("/other"),
+        ],
+      ),
+      (
+        "many_rules_in_their_order",
+        vec![
+          with("/jwt-7/x", "x-tenant: t7\r\n"),
+          with("/jwt-7/x", "x-tenant: t8\r\n"),
+          with("/jwt-7/x", "x-tenant: t8\r\nx-tenant: t7\r\n"),
+          with("/jwt-70/x", "x-tenant: t7\r\n"),
+          with(
+            &format!("/jwt-{last}/re/1/2"),
+            &format!("x-tenant: t{last}\r\n"),
+          ),
         ],
       ),
     ],

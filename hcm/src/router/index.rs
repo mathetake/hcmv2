@@ -293,10 +293,10 @@ fn first(mut found: Found<'_>, mut matches: impl FnMut(&usize) -> bool) -> Optio
 }
 
 /// Whether a header must be the text or only start with it, the header's name and the text.
-type Text<'a> = (bool, &'a [u8], &'a [u8]);
+pub(crate) type Text<'a> = (bool, &'a [u8], &'a [u8]);
 
 /// The texts of which a request must have each for all the matchers to match it.
-fn texts(matchers: &[HeaderMatcher]) -> Vec<Text<'_>> {
+pub(crate) fn texts(matchers: &[HeaderMatcher]) -> Vec<Text<'_>> {
   let exact = matchers.iter().filter_map(HeaderMatcher::exact);
   let starts = matchers.iter().filter_map(HeaderMatcher::start);
   exact
@@ -305,11 +305,11 @@ fn texts(matchers: &[HeaderMatcher]) -> Vec<Text<'_>> {
     .collect()
 }
 
-/// An index of what headers alone pick, such as a virtual host's virtual clusters: each is a
-/// list of header matchers that must all match, and the first of them that does is picked. As
-/// with routes, each is kept under one thing that a request must have for it to match: a value
-/// of a header, or the text that one starts with.
-pub(super) struct HeadersIndex {
+/// An index of what headers pick, such as a virtual host's virtual clusters: each is a list of
+/// header matchers that must all match, and the first of them that does is picked. As with
+/// routes, each is kept under one thing that a request must have for it to match: a value of a
+/// header, or the text that one starts with.
+pub(crate) struct HeadersIndex {
   headers: Vec<Texts>,
   /// Those kept under nothing, which every request is tried against.
   rest: Routes,
@@ -326,12 +326,22 @@ impl HeadersIndex {
   /// The index of `all`, when they are enough, and enough of them have such a thing, for one to
   /// be worth it.
   pub(super) fn new(all: &[&[HeaderMatcher]]) -> Option<Self> {
+    Self::of(
+      &all
+        .iter()
+        .map(|matchers| texts(matchers))
+        .collect::<Vec<_>>(),
+    )
+  }
+
+  /// [`HeadersIndex::new`], of the texts of which a request must have each to be picked.
+  pub(crate) fn of(all: &[Vec<Text<'_>>]) -> Option<Self> {
     if all.len() < MIN_ROUTES {
       return None;
     }
     let mut shared: HashMap<Text, usize> = HashMap::new();
-    for matchers in all {
-      let mut texts = texts(matchers);
+    for texts in all {
+      let mut texts = texts.clone();
       texts.sort_unstable();
       texts.dedup();
       for text in texts {
@@ -342,9 +352,9 @@ impl HeadersIndex {
     let choose = |allowed: &dyn Fn(&[u8]) -> bool| -> Vec<Option<Text>> {
       all
         .iter()
-        .map(|matchers| {
-          texts(matchers)
-            .into_iter()
+        .map(|texts| {
+          let texts = texts.iter().copied();
+          texts
             .filter(|(_, name, _)| allowed(name))
             .min_by_key(|text| (shared[text], !text.0))
         })
@@ -384,7 +394,7 @@ impl HeadersIndex {
   }
 
   /// The first that `matches`, of those that the request's headers leave, in their order.
-  pub(super) fn find(
+  pub(crate) fn find(
     &self,
     headers: &HeaderMap,
     matches: impl FnMut(&usize) -> bool,

@@ -6,6 +6,7 @@ mod cluster_specifier;
 pub mod hash;
 mod ignored;
 mod index;
+pub(crate) use index::{texts as header_texts, HeadersIndex, Text as HeaderText};
 pub mod internal_redirect;
 pub(crate) mod match_tree;
 use match_tree::Data;

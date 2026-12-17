@@ -27,7 +27,7 @@ use crate::router::matcher::{
   QueryParameterMatcher,
   StringMatcher,
 };
-use crate::router::RouteConfig;
+use crate::router::{header_texts, HeaderText, HeadersIndex, RouteConfig};
 use envoy_types::pb::envoy::config::core::v3::http_uri::HttpUpstreamType;
 use envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier;
 use envoy_types::pb::envoy::config::route::v3::RouteMatch;
@@ -131,6 +131,24 @@ impl RuleMatcher {
     })
   }
 
+  /// Texts of which a request must have each for the rule to match it: its headers', and the one
+  /// that its path starts with.
+  fn texts(&self) -> Vec<HeaderText<'_>> {
+    let start = match &self.path {
+      PathMatch::Path(StringMatcher::Exact(p, false) | StringMatcher::Prefix(p, false))
+      | PathMatch::SeparatedPrefix(StringMatcher::Prefix(p, false), _) => p.as_str(),
+      PathMatch::Path(StringMatcher::Regex(re)) => re.literal_prefix(),
+      // A template matches the path with what is not UTF-8 in it replaced.
+      PathMatch::Template(t) if t.literal_prefix().is_ascii() => t.literal_prefix(),
+      _ => "",
+    };
+    let mut texts = header_texts(&self.headers);
+    if !start.is_empty() {
+      texts.push((false, b":path", start.as_bytes()));
+    }
+    texts
+  }
+
   /// `Matcher::matches`.
   fn matches(&self, h: &HeaderMap) -> bool {
     let base = || {
@@ -164,6 +182,8 @@ struct Config {
   /// Every provider's payload and claim headers.
   sanitizer: Option<Extractor>,
   rules: Vec<(RuleMatcher, Option<Arc<Verifier>>)>,
+  /// Which of the rules a request's headers leave, when they are many.
+  index: Option<HeadersIndex>,
   filter_state: Option<(String, HashMap<String, Arc<Verifier>>)>,
   by_name: BTreeMap<String, Arc<Verifier>>,
   bypass_cors_preflight: bool,
@@ -370,6 +390,7 @@ pub fn new_factory(
       jwks_fetch_failed: counter("jwks_fetch_failed"),
     },
     sanitizer,
+    index: HeadersIndex::of(&rules.iter().map(|(m, _)| m.texts()).collect::<Vec<_>>()),
     rules,
     filter_state,
     by_name: requirements,
@@ -496,8 +517,13 @@ impl Filter {
   /// `FilterConfig::findVerifier`.
   fn find_verifier(&self, cb: &dyn FilterCallbacks, h: &HeaderMap) -> Option<Arc<Verifier>> {
     let c = &self.config;
-    if let Some((_, verifier)) = c.rules.iter().find(|(m, _)| m.matches(h)) {
-      return verifier.clone();
+    let matches = |rule: &usize| c.rules[*rule].0.matches(h);
+    let rule = match &c.index {
+      Some(index) => index.find(h, matches),
+      None => (0 .. c.rules.len()).find(matches),
+    };
+    if let Some(rule) = rule {
+      return c.rules[rule].1.clone();
     }
     let (name, verifiers) = c.filter_state.as_ref()?;
     if verifiers.is_empty() {

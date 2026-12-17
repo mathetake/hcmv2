@@ -1730,3 +1730,168 @@ fn a_cache_duration_under_a_second_keeps_nothing() {
     assert_eq!(cb.continued, 1);
   }
 }
+
+/// The same numbers every run.
+struct Random(u64);
+
+impl Random {
+  fn below(&mut self, n: usize) -> usize {
+    self.0 ^= self.0 << 13;
+    self.0 ^= self.0 >> 7;
+    self.0 ^= self.0 << 17;
+    (self.0 % n as u64) as usize
+  }
+}
+
+fn header_is(name: &str, value: &str) -> route::HeaderMatcher {
+  use envoy_types::pb::envoy::r#type::matcher::v3::StringMatcher as StringMatcherProto;
+  use route::header_matcher::HeaderMatchSpecifier;
+  with(|m: &mut route::HeaderMatcher| {
+    m.name = name.to_string();
+    m.header_match_specifier = Some(HeaderMatchSpecifier::StringMatch(with(
+      |s: &mut StringMatcherProto| s.match_pattern = Some(MatchPattern::Exact(value.to_string())),
+    )));
+  })
+}
+
+/// The match of one of thousands of rules of every kind, many of which match the same requests.
+fn any_rule(r: &mut Random) -> RouteMatch {
+  use envoy_types::pb::envoy::r#type::matcher::v3::RegexMatcher;
+  use envoy_types::pb::google::protobuf::BoolValue;
+  let (service, item) = (r.below(500), r.below(6));
+  let regex = |re: String| PathSpecifier::SafeRegex(with(|m: &mut RegexMatcher| m.regex = re));
+  let template =
+    |t: &str| PathSpecifier::PathMatchPolicy(crate::router::uri_template::tests::matcher_config(t));
+  let path = match r.below(24) {
+    0 ..= 5 => PathSpecifier::Prefix(format!("/svc-{service}/")),
+    6 ..= 9 => PathSpecifier::Path(format!("/svc-{service}/item/{item}")),
+    10 ..= 12 => PathSpecifier::PathSeparatedPrefix(format!("/svc-{service}/sep{item}")),
+    13 ..= 15 => regex(format!("/svc-{service}/re/[0-9]+/x{item}")),
+    16 => regex(["/(svc-1|svc-2)/.*", r".*\.jpg", "(?i)/svc-9/.*"][r.below(3)].to_string()),
+    17 ..= 19 => template(&format!("/svc-{service}/t/{{id}}/x{item}")),
+    20 => PathSpecifier::ConnectMatcher(Default::default()),
+    21 => PathSpecifier::Prefix(format!("/SVC-{service}/")),
+    _ => PathSpecifier::Prefix(["/", "/svc-", "/svc-1"][r.below(3)].to_string()),
+  };
+  // A rule that most paths match has a tenant to match, or it would hide the rules after it.
+  let every = matches!(&path, PathSpecifier::Prefix(p) if p.len() < 7)
+    || matches!(
+      &path,
+      PathSpecifier::ConnectMatcher(_) | PathSpecifier::SafeRegex(_)
+    );
+  with(|m: &mut RouteMatch| {
+    m.path_specifier = Some(path);
+    if r.below(10) == 0 {
+      m.case_sensitive = Some(with(|v: &mut BoolValue| v.value = false));
+    }
+    if every || r.below(4) == 0 {
+      m.headers
+        .push(header_is("x-tenant", &format!("t{}", r.below(30))));
+    }
+    if r.below(8) == 0 {
+      m.headers
+        .push(header_is(":method", ["GET", "POST"][r.below(2)]));
+    }
+    if r.below(10) == 0 {
+      m.query_parameters
+        .push(with(|q: &mut route::QueryParameterMatcher| {
+          q.name = "v".to_string();
+          q.query_parameter_match_specifier =
+            Some(route::query_parameter_matcher::QueryParameterMatchSpecifier::PresentMatch(true));
+        }));
+    }
+  })
+}
+
+fn any_request(r: &mut Random) -> HeaderMap {
+  let (service, item) = (r.below(505), r.below(7));
+  let svc = if r.below(8) == 0 { "/SVC-" } else { "/svc-" };
+  let mut path = match r.below(9) {
+    0 => format!("{svc}{service}/"),
+    1 | 2 => format!("{svc}{service}/item/{item}"),
+    3 => format!(
+      "{svc}{service}/sep{item}{}",
+      ["", "/", "/x", "x"][r.below(4)]
+    ),
+    4 => format!("{svc}{service}/re/{}/x{item}", r.below(1000)),
+    5 => format!("{svc}{service}/t/{}/x{item}", ["id", "A"][r.below(2)]),
+    6 => format!("{svc}{service}/a/b.jpg"),
+    7 => ["/", "/svc-", "/other"][r.below(3)].to_string(),
+    _ => format!("{svc}{service}/unknown"),
+  };
+  if r.below(3) == 0 {
+    path += ["?v=1", "?q", "#v", "?"][r.below(4)];
+  }
+  let mut h = HeaderMap::new();
+  let method = ["GET", "GET", "GET", "POST", "CONNECT"][r.below(5)];
+  h.add(b":method", method.as_bytes());
+  if method != "CONNECT" || r.below(2) == 0 {
+    h.add(b":path", path.as_bytes());
+  }
+  for _ in 0 .. r.below(3) {
+    h.add(b"x-tenant", format!("t{}", r.below(32)).as_bytes());
+  }
+  h
+}
+
+/// The rules' matchers and their index.
+fn indexed(rules: &[RouteMatch]) -> (Vec<RuleMatcher>, HeadersIndex) {
+  let rules: Vec<RuleMatcher> = rules.iter().map(|m| RuleMatcher::new(m).unwrap()).collect();
+  let index = HeadersIndex::of(&rules.iter().map(RuleMatcher::texts).collect::<Vec<_>>());
+  (rules, index.unwrap())
+}
+
+#[test]
+fn thousands_of_rules_match_as_one_by_one() {
+  use std::collections::HashSet;
+  for seed in [1, 41191] {
+    let mut r = Random(seed);
+    let protos: Vec<RouteMatch> = (0 .. 4000).map(|_| any_rule(&mut r)).collect();
+    let (rules, index) = indexed(&protos);
+    let (mut found, mut none, mut tries, mut one_by_one) = (HashSet::new(), 0, 0, 0);
+    for n in 0 .. 6000 {
+      let h = any_request(&mut r);
+      let expected = rules.iter().position(|m| m.matches(&h));
+      let mut tried = 0;
+      let picked = index.find(&h, |rule| {
+        tried += 1;
+        rules[*rule].matches(&h)
+      });
+      assert_eq!(picked, expected, "request {n} of seed {seed}: {h:?}");
+      match expected {
+        Some(rule) => drop(found.insert(rule)),
+        None => none += 1,
+      }
+      tries += tried;
+      one_by_one += expected.map_or(rules.len(), |rule| rule + 1);
+    }
+    // The requests reach far into the rules, some reach none, and the index spares most of
+    // those before the one that is found.
+    assert!(found.len() > 200, "{} rules", found.len());
+    assert!(found.iter().any(|rule| *rule > 1000));
+    assert!(none > 10, "{none} without a rule");
+    assert!(tries * 2 < one_by_one, "{tries} of {one_by_one}");
+  }
+}
+
+#[test]
+fn a_request_is_tried_against_few_of_many_rules() {
+  let protos: Vec<RouteMatch> = (0 .. 3000)
+    .map(|i| route_match(|m| m.path_specifier = Some(PathSpecifier::Prefix(format!("/api/v{i}/")))))
+    .collect();
+  let (rules, index) = indexed(&protos);
+  let tried = |path: &str| {
+    let mut h = HeaderMap::new();
+    h.add(b":path", path.as_bytes());
+    let mut tried = 0;
+    let found = index.find(&h, |rule| {
+      tried += 1;
+      rules[*rule].matches(&h)
+    });
+    (found, tried)
+  };
+  assert_eq!(tried("/api/v2999/x?q=1"), (Some(2999), 1));
+  assert_eq!(tried("/api/v7/"), (Some(7), 1));
+  assert_eq!(tried("/api/v7"), (None, 0));
+  assert_eq!(tried("/other"), (None, 0));
+}
