@@ -185,15 +185,4 @@ ENVOY_BIN=/path/to/envoy-static cargo test -p hcm_v2_compat
 
 `COMPAT_CASE=<name>` runs one case and `COMPAT_VERBOSE=1` prints what each side saw. Runs of
 `COMPAT_CHUNK` cases (4) each get an Envoy of their own, and `COMPAT_JOBS` of them (half the
-CPUs, at most 48) run at once. A case that differs is run again once the others are done: it
-fails if it differs then too, and is only named if it does not.
-
-### Iterating
-
-```sh
-# The compat suite against a cached Envoy binary, rebuilt only when the fork's C++ changes.
-ENVOY_BIN=$(testing/compat/envoy-bin.sh) cargo test -p hcm_v2_compat
-
-# The fork's test against this checkout, with nothing pushed and no pin bumped.
-bazel test -c opt --override_repository=hcm_v2=$HOME/hcmv2 //test/extensions/dynamic_modules/hcm_v2:integration_test
-```
+CPUs, at most 48) run at once.
