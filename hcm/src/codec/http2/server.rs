@@ -1631,41 +1631,55 @@ fn status(headers: &HeaderMap) -> Option<&[u8]> {
 
 /// A header name as HTTP/2 has it: a token, in lower case.
 pub(super) fn valid_name(name: &[u8]) -> bool {
+  // Every byte is looked up, whatever the ones before it are: nearly all names are valid, and
+  // this takes no branch for a byte.
   !name.is_empty()
-    && name.iter().all(|&b| {
-      b.is_ascii_lowercase()
-        || b.is_ascii_digit()
-        || matches!(
-          b,
-          b'!'
-            | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-        )
-    })
+    && name
+      .iter()
+      .fold(true, |ok, &b| ok & NAME_BYTES[usize::from(b)])
 }
+
+/// The bytes of a token in lower case.
+static NAME_BYTES: [bool; 256] = {
+  let mut bytes = [false; 256];
+  let mut b = 0;
+  while b < 256 {
+    bytes[b] = matches!(
+      b as u8,
+      b'a' ..= b'z'
+        | b'0' ..= b'9'
+        | b'!'
+        | b'#'
+        | b'$'
+        | b'%'
+        | b'&'
+        | b'\''
+        | b'*'
+        | b'+'
+        | b'-'
+        | b'.'
+        | b'^'
+        | b'_'
+        | b'`'
+        | b'|'
+        | b'~'
+    );
+    b += 1;
+  }
+  bytes
+};
 
 /// A header value as the `http` crate takes it: no control characters but tab.
 pub(super) fn valid_value(value: &[u8]) -> bool {
   let valid = |b: u8| (b >= 0x20 && b != 0x7f) || b == b'\t';
   // A chunk is checked whole rather than up to its first bad byte, which the compiler does with
-  // vector instructions, as values such as cookies are long.
+  // vector instructions, as values such as cookies are long; so is what is left, which is the
+  // whole of a short value.
   let (chunks, rest) = value.as_chunks::<32>();
   chunks
     .iter()
     .all(|chunk| chunk.iter().fold(true, |ok, &b| ok & valid(b)))
-    && rest.iter().all(|&b| valid(b))
+    && rest.iter().fold(true, |ok, &b| ok & valid(b))
 }
 
 /// A method: a token.
@@ -3698,6 +3712,22 @@ mod tests {
     };
     assert_eq!(pieces(&first), [("hel".to_string(), false, true)]);
     assert_eq!(pieces(&second), [("loworld".to_string(), true, false)]);
+  }
+
+  #[test]
+  fn a_name_is_a_token_in_lower_case() {
+    let token =
+      |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b);
+    for b in 0 ..= 255u8 {
+      assert_eq!(valid_name(&[b]), token(b), "{b:#x}");
+      // Wherever the byte is in a name.
+      for name in [&[b, b'a'][..], &[b'a', b], &[b'x', b'-', b, b'-', b'y']] {
+        assert_eq!(valid_name(name), token(b), "{b:#x}");
+      }
+    }
+    assert!(!valid_name(b""));
+    assert!(valid_name(b"x-custom-header-12"));
+    assert!(!valid_name(b"X-Custom"));
   }
 
   #[test]
