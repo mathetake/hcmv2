@@ -256,6 +256,8 @@ struct Setting {
   filters: String,
   /// Top-level fields of the connection manager.
   hcm: String,
+  /// `scoped_routes` in place of the route configuration, which a `ROUTES` line takes.
+  scoped: String,
   shape: Shape,
 }
 
@@ -287,6 +289,7 @@ fn setting(name: &'static str, routes: String, shape: Shape) -> Setting {
     routes,
     filters: String::new(),
     hcm: String::new(),
+    scoped: String::new(),
     shape,
   }
 }
@@ -607,6 +610,7 @@ fn settings() -> Vec<Setting> {
   // Only the last of the 500 policies allows the request.
   out.push(Setting {
     name: "rbac_500_policies",
+    scoped: String::new(),
     routes: plain(),
     filters: format!(
       "- name: bench_rbac\n  typed_config:\n    \"@type\": \
@@ -625,6 +629,7 @@ fn settings() -> Vec<Setting> {
   });
   out.push(Setting {
     name: "header_mutation_filters_20",
+    scoped: String::new(),
     routes: plain(),
     filters: lines(20, |i| {
       format!(
@@ -642,6 +647,7 @@ fn settings() -> Vec<Setting> {
   // it alone asks for no token.
   out.push(Setting {
     name: "jwt_rules_200",
+    scoped: String::new(),
     routes: plain(),
     filters: format!(
       "- name: bench_jwt\n  typed_config:\n    \"@type\": \
@@ -796,6 +802,7 @@ fn settings() -> Vec<Setting> {
   // 50 header mutations before the request is routed.
   out.push(Setting {
     name: "early_mutations_50",
+    scoped: String::new(),
     routes: plain(),
     filters: String::new(),
     hcm: format!(
@@ -818,6 +825,7 @@ fn settings() -> Vec<Setting> {
   // An `x-forwarded-for` of 10 addresses, each looked up among 100 trusted ranges.
   out.push(Setting {
     name: "xff_trusted_cidrs_100",
+    scoped: String::new(),
     routes: plain(),
     filters: String::new(),
     hcm: format!(
@@ -843,6 +851,7 @@ fn settings() -> Vec<Setting> {
   // A direct response that the last of 100 local reply mappers rewrites.
   out.push(Setting {
     name: "local_reply_mappers_100",
+    scoped: String::new(),
     routes: one_vhost(
       "",
       "    - {match: {prefix: \"/\"}, direct_response: {status: 200, body: {inline_string: ok}}}\n",
@@ -859,6 +868,84 @@ fn settings() -> Vec<Setting> {
     ),
     shape: shape("/2", vec![("x-reply".into(), "r99".into())], 0),
   });
+  // Scoped routes: 1000 scopes by a header's value, of which the request is in the last.
+  out.push(Setting {
+    name: "scopes_1000",
+    scoped: format!(
+      "scoped_routes:\n  name: scopes\n  scope_key_builder:\n    fragments:\n    - \
+       header_value_extractor: {{name: x-scope, index: 0}}\n  \
+       scoped_route_configurations_list:\n    scoped_route_configurations:\n{}    - name: \
+       main\n      key: {{fragments: [{{string_key: scope-main}}]}}\n      \
+       route_configuration:\nROUTES",
+      lines(999, |i| {
+        format!(
+          "    - name: s{i}\n      key: {{fragments: [{{string_key: scope-{i}}}]}}\n      \
+           route_configuration:\n        virtual_hosts:\n        - name: v{i}\n          \
+           domains: [\"*\"]\n          routes:\n          - {{match: {{prefix: \"/\"}}, \
+           direct_response: {{status: 200}}}}"
+        )
+      })
+    ),
+    routes: plain(),
+    filters: String::new(),
+    hcm: String::new(),
+    shape: shape("/2", vec![("x-scope".into(), "scope-main".into())], 0),
+  });
+  // The local rate limit filter with 100 descriptors, of which the request's is the last. No
+  // bucket runs out.
+  out.push(setting(
+    "local_rate_limit_descriptors_100",
+    one_vhost(
+      "",
+      &format!(
+        "    - match: {{prefix: \"/\"}}\n      {TO_BACKEND}\n      typed_per_filter_config:\n        \
+         local_ratelimit:\n          \"@type\": type.googleapis.com/envoy.extensions.filters.http.\
+         local_ratelimit.v3.LocalRateLimit\n          stat_prefix: bench_rl\n          \
+         token_bucket: {{max_tokens: 1000000000, fill_interval: 1s}}\n          filter_enabled: \
+         {{default_value: {{numerator: 100}}}}\n          filter_enforced: {{default_value: \
+         {{numerator: 100}}}}\n          rate_limits:\n          - actions:\n            - \
+         request_headers: {{header_name: x-user, descriptor_key: user}}\n          \
+         descriptors:\n{}",
+        lines(100, |i| {
+          format!(
+            "          - entries: [{{key: user, value: u{i}}}]\n            token_bucket: \
+             {{max_tokens: 1000000000, fill_interval: 1s}}"
+          )
+        })
+      ),
+    ),
+    shape("/2", vec![("x-user".into(), "u99".into())], 0),
+  ));
+  // A path of about 3 kB that the connection manager normalizes: dot segments and slashes to
+  // merge in each of its 150 parts.
+  out.push(setting(
+    "long_path_to_normalize",
+    plain(),
+    shape(
+      &(0 .. 150)
+        .map(|i| format!("/s{i}/./x/..//t{i}"))
+        .collect::<String>(),
+      vec![],
+      0,
+    ),
+  ));
+  // 90 request headers, near the most a request may have by default.
+  out.push(setting(
+    "request_headers_90",
+    plain(),
+    shape(
+      "/2",
+      (0 .. 90)
+        .map(|i| {
+          (
+            format!("x-custom-header-{i}"),
+            format!("some-value-{i}-0123456789"),
+          )
+        })
+        .collect(),
+      0,
+    ),
+  ));
   out
 }
 
@@ -1266,6 +1353,7 @@ fn odd_configs() {
       routes: &s.routes,
       filters: &s.filters,
       hcm: &s.hcm,
+      scoped: &s.scoped,
       ..Default::default()
     };
     let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
