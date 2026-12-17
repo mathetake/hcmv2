@@ -3770,6 +3770,438 @@ mod tests {
     assert_eq!(path_of(b""), Some(&b""[..]));
   }
 
+  /// One of `of`.
+  fn one<T: Copy>(rnd: &mut impl FnMut() -> u64, of: &[T]) -> T {
+    of[(rnd() % of.len() as u64) as usize]
+  }
+
+  /// A header block at random: mostly a request's, well formed or nearly.
+  fn any_block(rnd: &mut impl FnMut() -> u64, raw: &mut Raw) -> Vec<u8> {
+    let long = "v".repeat((rnd() % 70_000) as usize);
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    if !rnd().is_multiple_of(8) {
+      let methods = [
+        "GET", "POST", "CONNECT", "HEAD", "OPTIONS", "get", "", "G T",
+      ];
+      pairs.push((":method", one(rnd, &methods)));
+    }
+    if !rnd().is_multiple_of(8) {
+      pairs.push((":scheme", one(rnd, &["http", "https", "", "ht tp"])));
+    }
+    if !rnd().is_multiple_of(8) {
+      let authorities = ["h", "h:80", "[::1]:80", "", "a b", "u@h", "h:"];
+      pairs.push((":authority", one(rnd, &authorities)));
+    }
+    if !rnd().is_multiple_of(8) {
+      let paths = [
+        "/", "/a?b=c", "*", "", "/a#f", "/\u{e9}", "a", "/ a", "/a/../b",
+      ];
+      pairs.push((":path", one(rnd, &paths)));
+    }
+    if rnd().is_multiple_of(8) {
+      pairs.push((":protocol", one(rnd, &["websocket", "bytestream", ""])));
+    }
+    if rnd().is_multiple_of(16) {
+      pairs.push(one(
+        rnd,
+        &[(":status", "200"), (":unknown", "x"), (":", "")],
+      ));
+    }
+    for _ in 0 .. rnd() % 6 {
+      pairs.push(one(
+        rnd,
+        &[
+          ("content-length", "5"),
+          ("content-length", "0"),
+          ("content-length", "abc"),
+          ("content-length", "99999999999999999999"),
+          ("content-length", "5, 5"),
+          ("te", "trailers"),
+          ("te", "gzip"),
+          ("connection", "close"),
+          ("upgrade", "websocket"),
+          ("transfer-encoding", "chunked"),
+          ("host", "other"),
+          ("cookie", "a=b"),
+          ("cookie", "c=d"),
+          ("x-a", "b"),
+          ("X-Upper", "b"),
+          ("x a", "b"),
+          ("x-nl", "a\nb"),
+          ("", "b"),
+          ("x-empty", ""),
+          ("expect", "100-continue"),
+        ],
+      ));
+    }
+    if rnd().is_multiple_of(16) {
+      pairs.push(("x-long", &long));
+    }
+    // Pseudo-headers after the others, and one twice, now and then.
+    if rnd().is_multiple_of(10) {
+      pairs.reverse();
+    }
+    if rnd().is_multiple_of(10) && !pairs.is_empty() {
+      pairs.push(one(rnd, &pairs));
+    }
+    let mut block = raw.block(&pairs);
+    // A block that does not decode, or decodes as something else.
+    if rnd().is_multiple_of(10) && !block.is_empty() {
+      let at = (rnd() % block.len() as u64) as usize;
+      block[at] ^= 1 << (rnd() % 8);
+    }
+    block
+  }
+
+  /// A frame at random, of a kind, on a stream and with a payload that mostly make sense.
+  fn any_frame(rnd: &mut impl FnMut() -> u64, raw: &mut Raw) -> Vec<u8> {
+    let numbers = [
+      0u32,
+      1,
+      2,
+      100,
+      16_383,
+      16_384,
+      65_535,
+      65_536,
+      0x7fff_ffff,
+      0x8000_0000,
+      0xffff_ffff,
+    ];
+    let stream = one(
+      rnd,
+      &[0u32, 1, 1, 1, 3, 3, 5, 7, 2, 0x7fff_ffff, 0x8000_0001],
+    );
+    let kinds = [
+      DATA,
+      DATA,
+      HEADERS,
+      HEADERS,
+      HEADERS,
+      HEADERS,
+      PRIORITY,
+      RST_STREAM,
+      SETTINGS,
+      PUSH_PROMISE,
+      PING,
+      GOAWAY,
+      WINDOW_UPDATE,
+      CONTINUATION,
+      10,
+      0xff,
+    ];
+    let kind = one(rnd, &kinds);
+    let flags = [
+      0,
+      END_STREAM,
+      END_HEADERS,
+      END_HEADERS,
+      END_HEADERS | END_STREAM,
+      END_HEADERS | END_STREAM,
+      END_HEADERS | PADDED,
+      END_HEADERS | PRIORITY_FLAG,
+      0xff,
+      rnd() as u8,
+    ];
+    let flags = one(rnd, &flags);
+    let mut payload = Vec::new();
+    let padded = flags & PADDED != 0 && matches!(kind, DATA | HEADERS | PUSH_PROMISE);
+    let padding = if padded { rnd() as u8 % 32 } else { 0 };
+    if padded {
+      payload.push(padding);
+    }
+    if kind == HEADERS && flags & PRIORITY_FLAG != 0 {
+      payload.extend(one(rnd, &numbers).to_be_bytes());
+      payload.push(rnd() as u8);
+    }
+    match kind {
+      DATA => payload.extend(vec![b'd'; (rnd() % 3000) as usize]),
+      HEADERS | CONTINUATION => payload.extend(any_block(rnd, raw)),
+      PUSH_PROMISE => {
+        payload.extend(one(rnd, &numbers).to_be_bytes());
+        payload.extend(any_block(rnd, raw));
+      },
+      PRIORITY => {
+        payload.extend(one(rnd, &[stream, 0, 1, 0x8000_0001]).to_be_bytes());
+        payload.push(rnd() as u8);
+      },
+      RST_STREAM | WINDOW_UPDATE => payload.extend(one(rnd, &numbers).to_be_bytes()),
+      SETTINGS => {
+        for _ in 0 .. rnd() % 4 {
+          payload.extend((rnd() as u16 % 9).to_be_bytes());
+          payload.extend(one(rnd, &numbers).to_be_bytes());
+        }
+      },
+      PING => payload.extend(rnd().to_be_bytes()),
+      GOAWAY => {
+        payload.extend(one(rnd, &numbers).to_be_bytes());
+        payload.extend(one(rnd, &numbers).to_be_bytes());
+        payload.extend_from_slice(b"debug");
+      },
+      _ => payload.extend(vec![0; (rnd() % 20) as usize]),
+    }
+    payload.extend(vec![0; usize::from(padding)]);
+    // A payload that is not as long as its kind's, and a length that is not the payload's.
+    if rnd().is_multiple_of(12) {
+      payload.truncate((rnd() % (payload.len() as u64 + 1)) as usize);
+    }
+    if rnd().is_multiple_of(24) {
+      payload.push(rnd() as u8);
+    }
+    let len = if rnd().is_multiple_of(40) {
+      one(rnd, &[0, 1, 9, 16_384, 16_385, 0xff_ffff])
+    } else {
+      payload.len()
+    };
+    let mut frame = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, kind, flags];
+    frame.extend(stream.to_be_bytes());
+    frame.extend(payload);
+    frame
+  }
+
+  /// What a client has going, as far as it knows.
+  struct Client {
+    /// The stream of its next request.
+    next: u32,
+    /// The streams whose request has not ended.
+    open: Vec<u32>,
+  }
+
+  /// A frame that a client may well send next.
+  fn fair_frame(rnd: &mut impl FnMut() -> u64, raw: &mut Raw, client: &mut Client) -> Vec<u8> {
+    let open = (!client.open.is_empty()).then(|| (rnd() % client.open.len() as u64) as usize);
+    match (rnd() % 12, open) {
+      (5 ..= 7, Some(i)) => {
+        let stream = client.open[i];
+        let end = rnd().is_multiple_of(3);
+        if end {
+          client.open.swap_remove(i);
+        }
+        if end && rnd().is_multiple_of(4) {
+          let block = raw.block(&[("x-trailer", "1")]);
+          return frame(HEADERS, END_HEADERS | END_STREAM, stream, &block);
+        }
+        let data = vec![b'd'; one(rnd, &[0, 1, 10, 100, 100, 1000, 5000, 16_384])];
+        frame(DATA, if end { END_STREAM } else { 0 }, stream, &data)
+      },
+      (8, _) => {
+        let stream = open.map_or(0, |i| client.open[i]);
+        let by = one(rnd, &[1u32, 1000, 65_535]);
+        frame(WINDOW_UPDATE, 0, one(rnd, &[0, stream]), &by.to_be_bytes())
+      },
+      (9, _) => frame(PING, one(rnd, &[0, ACK]), 0, &rnd().to_be_bytes()),
+      (10, _) => {
+        let mut payload = Vec::new();
+        for _ in 0 .. rnd() % 3 {
+          let (id, value) = one(
+            rnd,
+            &[
+              (1u16, 0u32),
+              (1, 4096),
+              (2, 0),
+              (3, 100),
+              (4, 0),
+              (4, 65_535),
+              (4, 1 << 20),
+              (5, 16_384),
+              (5, 65_536),
+              (6, 100),
+            ],
+          );
+          payload.extend(id.to_be_bytes());
+          payload.extend(value.to_be_bytes());
+        }
+        frame(SETTINGS, 0, 0, &payload)
+      },
+      (11, Some(i)) => {
+        let stream = client.open.swap_remove(i);
+        frame(RST_STREAM, 0, stream, &one(rnd, &[0u32, 8]).to_be_bytes())
+      },
+      (11, None) => frame(PRIORITY, 0, client.next, &[0, 0, 0, 0, 16]),
+      _ => {
+        let stream = client.next;
+        client.next += 2;
+        let end = rnd().is_multiple_of(2);
+        if !end {
+          client.open.push(stream);
+        }
+        let mut pairs = vec![
+          (":method", one(rnd, &["GET", "POST", "HEAD", "PUT"])),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (
+            ":path",
+            one(rnd, &["/", "/a?b=c", "/a/long/path/of/segments"]),
+          ),
+        ];
+        for _ in 0 .. rnd() % 4 {
+          pairs.push(one(
+            rnd,
+            &[
+              ("x-a", "b"),
+              ("cookie", "a=b"),
+              ("cookie", "c=d"),
+              ("te", "trailers"),
+              ("accept", "*/*"),
+              ("content-type", "application/grpc"),
+            ],
+          ));
+        }
+        if !end && rnd().is_multiple_of(4) {
+          pairs.push(("content-length", one(rnd, &["0", "5", "5000"])));
+        }
+        let block = raw.block(&pairs);
+        let end = if end { END_STREAM } else { 0 };
+        // In a `HEADERS` frame and a `CONTINUATION` frame now and then.
+        if rnd().is_multiple_of(6) {
+          let at = (rnd() % block.len() as u64) as usize;
+          let mut two = frame(HEADERS, end, stream, &block[.. at]);
+          two.extend(frame(CONTINUATION, END_HEADERS, stream, &block[at ..]));
+          return two;
+        }
+        frame(HEADERS, END_HEADERS | end, stream, &block)
+      },
+    }
+  }
+
+  /// Connections of frames at random, most of them what a client sends or nearly, with what a
+  /// connection manager does to their streams in between: the codec fails or resets what it must,
+  /// and what it writes is frames.
+  #[test]
+  fn frames_at_random_are_read_or_refused() {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = move || {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      seed
+    };
+    let rnd = &mut rnd;
+    let headers = |pairs: &[(&str, &str)]| {
+      let mut h = HeaderMap::new();
+      for (k, v) in pairs {
+        h.add(k.as_bytes(), v.as_bytes());
+      }
+      h
+    };
+    let responses = [
+      headers(&[(":status", "200"), ("x-a", "b")]),
+      headers(&[
+        (":status", "101"),
+        ("connection", "upgrade"),
+        ("upgrade", "websocket"),
+      ]),
+      headers(&[(":status", "204"), ("content-length", "0")]),
+      headers(&[("x-no-status", "1")]),
+    ];
+    let informational = headers(&[(":status", "100")]);
+    let trailers = [headers(&[("grpc-status", "0")]), HeaderMap::new()];
+    let (mut requests, mut bodies, mut errors, mut resets) = (0, 0, 0, 0);
+    for round in 0 .. 10_000 {
+      let mut raw = Raw::with(&Http2Settings {
+        max_concurrent_streams: one(rnd, &[1, 2, 1024, 1024, 1024, 1024]),
+        initial_stream_window_size: one(rnd, &[100, 65_535, 65_535, 16 << 20, 16 << 20, 16 << 20]),
+        initial_connection_window_size: one(rnd, &[1000, 65_535, 24 << 20, 24 << 20, 24 << 20]),
+        hpack_table_size: one(rnd, &[0, 100, 4096, 4096]),
+        max_header_list_size: one(rnd, &[100, 60 * 1024, 60 * 1024]),
+        allow_connect: round % 3 == 0,
+        keepalive: None,
+      });
+      let mut client = Client {
+        next: 1,
+        open: Vec::new(),
+      };
+      let mut streams: Vec<StreamId> = vec![1];
+      for _ in 0 .. 1 + rnd() % 40 {
+        let mut bytes = Vec::new();
+        for _ in 0 .. 1 + rnd() % 3 {
+          // One frame in forty is one no client sends.
+          let hostile = rnd().is_multiple_of(40);
+          bytes.extend(
+            if hostile {
+              any_frame(rnd, &mut raw)
+            } else {
+              fair_frame(rnd, &mut raw, &mut client)
+            },
+          );
+        }
+        if rnd().is_multiple_of(100) {
+          let at = (rnd() % bytes.len() as u64) as usize;
+          bytes[at] = rnd() as u8;
+        }
+        // In the pieces a connection reads them in.
+        let mut rest = &bytes[..];
+        while !rest.is_empty() {
+          let n = if rnd().is_multiple_of(4) {
+            1 + (rnd() % rest.len() as u64) as usize
+          } else {
+            rest.len()
+          };
+          raw.server.dispatch(&rest[.. n], false);
+          rest = &rest[n ..];
+        }
+        for event in raw.events() {
+          match event {
+            Http2Event::Headers { stream, .. } => {
+              requests += 1;
+              streams.push(stream);
+            },
+            Http2Event::Data { .. } => bodies += 1,
+            Http2Event::Reset { .. } => resets += 1,
+            Http2Event::Error { .. } => errors += 1,
+            Http2Event::Trailers { .. } => {},
+          }
+        }
+        // What a connection manager does, to a stream that may be gone by now.
+        let stream = one(rnd, &streams);
+        let body = vec![b'r'; one(rnd, &[0, 1, 100, 20_000, 100_000])];
+        match rnd() % 16 {
+          0 => raw.server.encode_headers(
+            stream,
+            one(rnd, &responses.each_ref()),
+            rnd().is_multiple_of(2),
+          ),
+          1 => raw
+            .server
+            .encode_data(stream, &body, rnd().is_multiple_of(2)),
+          2 => raw
+            .server
+            .encode_trailers(stream, one(rnd, &trailers.each_ref())),
+          3 => {
+            raw.server.encode_headers(stream, &responses[0], false);
+            raw
+              .server
+              .encode_data(stream, &body, rnd().is_multiple_of(2));
+          },
+          4 => raw.server.reset(stream),
+          5 => raw.server.read_disable(stream, rnd().is_multiple_of(2)),
+          6 => raw.server.flush_timeout(stream),
+          7 => raw.server.set_flush_timeout(stream, rnd() % 1000),
+          8 => raw.server.ping(rnd()),
+          9 => raw.server.encode_informational(stream, &informational),
+          10 if rnd().is_multiple_of(8) => raw.server.shutdown_notice(),
+          11 if rnd().is_multiple_of(8) => raw.server.go_away_now(),
+          _ => {},
+        }
+        // What the codec wrote is whole frames.
+        frames(&raw.server.take_output());
+        raw.server.take_stream_ends();
+        raw.server.take_flush_timers();
+        raw.server.take_watermarks();
+        raw.server.take_counts();
+        raw.server.take_received();
+      }
+      raw.server.dispatch(&[], rnd().is_multiple_of(2));
+      raw.events();
+      frames(&raw.server.take_output());
+    }
+    // Requests were read whole, and connections failed.
+    assert!(
+      requests > 20_000 && bodies > 5000 && errors > 1000 && resets > 1000,
+      "{requests} {bodies} {errors} {resets}"
+    );
+  }
+
   #[test]
   fn the_end_of_the_input_resets_the_open_streams() {
     let mut r = Raw::new();

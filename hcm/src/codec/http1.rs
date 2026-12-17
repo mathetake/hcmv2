@@ -4392,4 +4392,470 @@ mod tests {
       }
     }
   }
+
+  /// One of `of`.
+  fn one<T: Copy>(rnd: &mut impl FnMut() -> u64, of: &[T]) -> T {
+    of[(rnd() % of.len() as u64) as usize]
+  }
+
+  /// Headers and a body after a first line as a peer sends them.
+  fn fair_rest(rnd: &mut impl FnMut() -> u64, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"Host: h\r\n");
+    for _ in 0 .. rnd() % 4 {
+      let others = [
+        "Connection: keep-alive",
+        "X-A: b",
+        "Cookie: a=b",
+        "Cookie: c=d",
+        "TE: trailers",
+        "Accept: */*",
+        "X-Empty:",
+        "x_under: 1",
+      ];
+      out.extend_from_slice(one(rnd, &others).as_bytes());
+      out.extend_from_slice(b"\r\n");
+    }
+    if rnd().is_multiple_of(16) {
+      out.extend_from_slice(b"Connection: close\r\n");
+    }
+    match rnd() % 4 {
+      0 => {
+        let length = one(rnd, &[0usize, 1, 5, 100, 5000]);
+        out.extend_from_slice(format!("Content-Length: {length}\r\n\r\n").as_bytes());
+        out.extend(vec![b'b'; length]);
+      },
+      1 => {
+        out.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+        for _ in 0 .. rnd() % 4 {
+          let n = one(rnd, &[1usize, 5, 16, 100, 5000]);
+          out.extend_from_slice(format!("{n:x}{}\r\n", one(rnd, &["", "", ";a=b"])).as_bytes());
+          out.extend(vec![b'c'; n]);
+          out.extend_from_slice(b"\r\n");
+        }
+        let last = one(
+          rnd,
+          &["0\r\n\r\n", "0\r\n\r\n", "0\r\nX-Trailer: 1\r\n\r\n"],
+        );
+        out.extend_from_slice(last.as_bytes());
+      },
+      _ => out.extend_from_slice(b"\r\n"),
+    }
+  }
+
+  /// Headers and a body after a first line, at random: nearly what a peer sends.
+  fn any_rest(rnd: &mut impl FnMut() -> u64, eol: &str, out: &mut Vec<u8>) {
+    let mut headers: Vec<String> = Vec::new();
+    if !rnd().is_multiple_of(8) {
+      let host = one(rnd, &["h", "h", "h:80", "", "a b", "[::1]"]);
+      headers.push(format!("Host: {host}"));
+    }
+    let length = one(rnd, &[0usize, 1, 5, 100, 5000]);
+    let framing = rnd() % 8;
+    if matches!(framing, 1 | 3) {
+      headers.push(format!("Content-Length: {length}"));
+    }
+    if matches!(framing, 2 | 3) {
+      let codings = [
+        "chunked",
+        "chunked",
+        "chunked",
+        "Chunked",
+        "gzip, chunked",
+        "gzip",
+        "chunked, chunked",
+        "identity",
+      ];
+      headers.push(format!("Transfer-Encoding: {}", one(rnd, &codings)));
+    }
+    if framing == 4 {
+      let lengths = [
+        "-1",
+        "abc",
+        "5, 5",
+        "5,6",
+        "99999999999999999999",
+        "+5",
+        " 5 ",
+        "0x5",
+        "",
+      ];
+      headers.push(format!("Content-Length: {}", one(rnd, &lengths)));
+    }
+    for _ in 0 .. rnd() % 5 {
+      let others = [
+        "Connection: close",
+        "Connection: keep-alive",
+        "Connection: upgrade",
+        "Connection: te, x-a",
+        "Upgrade: websocket",
+        "Upgrade: h2c",
+        "Expect: 100-continue",
+        "Expect: other",
+        "X-A: b",
+        "x_under: 1",
+        "X-Fold: a\r\n b",
+        "No-Colon",
+        ": no-name",
+        "X-Nul: a\0b",
+        "X Space: 1",
+        "TE: trailers",
+        "Proxy-Connection: keep-alive",
+        "Content-Length: 5",
+        "Transfer-Encoding: chunked",
+        "Host: other",
+        "HTTP2-Settings: AAMAAABkAAQAAP__",
+        "Cookie: a=b",
+        "Cookie: c=d",
+        "X-Empty:",
+        "X-Tab:\tv\t",
+        "Sec-WebSocket-Accept: x",
+        "Keep-Alive: timeout=5",
+      ];
+      headers.push(one(rnd, &others).to_string());
+    }
+    if rnd().is_multiple_of(40) {
+      let long = "v".repeat(one(rnd, &[1000, 61_000, 100_000]));
+      headers.push(format!("X-Long: {long}"));
+    }
+    if rnd().is_multiple_of(40) {
+      for i in 0 .. one(rnd, &[95, 99, 100, 101, 200]) {
+        headers.push(format!("X-{i}: 1"));
+      }
+    }
+    for h in headers {
+      out.extend_from_slice(h.as_bytes());
+      out.extend_from_slice(eol.as_bytes());
+    }
+    out.extend_from_slice(eol.as_bytes());
+    if matches!(framing, 1 | 4 | 5) {
+      // A byte less or more than the length, now and then.
+      let off = one(rnd, &[0usize, 0, 0, 0, 0, 0, 1, 2]);
+      out.extend(vec![
+        b'b';
+        (length + off).saturating_sub(one(rnd, &[0, 0, 0, 1]))
+      ]);
+    }
+    if matches!(framing, 2 | 3) {
+      for _ in 0 .. rnd() % 4 {
+        let n = one(rnd, &[1usize, 5, 16, 100, 5000]);
+        let extension = one(rnd, &["", "", "", ";a=b", " ; x", ";\"q\""]);
+        out.extend_from_slice(format!("{n:x}{extension}\r\n").as_bytes());
+        out.extend(vec![b'c'; n]);
+        out.extend_from_slice(one(rnd, &["\r\n", "\r\n", "\r\n", "\r\n", "\n", ""]).as_bytes());
+      }
+      let last = [
+        "0\r\n\r\n",
+        "0\r\n\r\n",
+        "0\r\n\r\n",
+        "0\r\nX-Trailer: 1\r\n\r\n",
+        "0\r\nX-Trailer: 1\r\nNo-Colon\r\n\r\n",
+        "0;x\r\n\r\n",
+        "zz\r\n",
+        "FFFFFFFFFFFFFFFFF\r\n",
+        "-1\r\n",
+        "\r\n",
+        "0\r\n",
+        "",
+      ];
+      out.extend_from_slice(one(rnd, &last).as_bytes());
+    }
+  }
+
+  /// What a peer wrote, with a byte changed or its end missing now and then.
+  fn damaged(rnd: &mut impl FnMut() -> u64, mut bytes: Vec<u8>) -> Vec<u8> {
+    if rnd().is_multiple_of(8) && !bytes.is_empty() {
+      let at = (rnd() % bytes.len() as u64) as usize;
+      let any = rnd() as u8;
+      bytes[at] = one(rnd, &[0, b'\r', b'\n', b' ', b':', b'0', 0xff, any]);
+    }
+    if rnd().is_multiple_of(16) {
+      bytes.truncate((rnd() % (bytes.len() as u64 + 1)) as usize);
+    }
+    bytes
+  }
+
+  /// The settings at random.
+  fn any_settings(rnd: &mut impl FnMut() -> u64) -> Http1Settings {
+    Http1Settings {
+      accept_http_10: rnd().is_multiple_of(2),
+      default_host_for_http_10: one(rnd, &[&b""[..], b"default"]).to_vec(),
+      enable_trailers: rnd().is_multiple_of(2),
+      allow_absolute_url: !rnd().is_multiple_of(4),
+      allow_chunked_length: rnd().is_multiple_of(2),
+      allow_custom_methods: rnd().is_multiple_of(2),
+      proper_case_header_keys: rnd().is_multiple_of(4),
+      preserve_header_key_case: one(rnd, &[None, None, Some(false), Some(true)]),
+      stream_error_on_invalid_http_message: rnd().is_multiple_of(2),
+      ignore_upgrades: Vec::new(),
+    }
+  }
+
+  fn map(pairs: &[(&str, &str)]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for (k, v) in pairs {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    h
+  }
+
+  /// Connections of requests at random, most of them what a client sends or nearly, in the pieces
+  /// a connection reads, with the responses a connection manager writes: the codec reads them or
+  /// fails.
+  #[test]
+  fn requests_at_random_are_read_or_refused() {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = move || {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      seed
+    };
+    let rnd = &mut rnd;
+    let responses = [
+      map(&[(":status", "200"), ("content-length", "4")]),
+      map(&[(":status", "200"), ("content-length", "4")]),
+      map(&[(":status", "200"), ("content-length", "4")]),
+      map(&[(":status", "200")]),
+      map(&[(":status", "200")]),
+      map(&[(":status", "200")]),
+      map(&[(":status", "204")]),
+      map(&[(":status", "304"), ("content-length", "4")]),
+      map(&[
+        (":status", "101"),
+        ("connection", "upgrade"),
+        ("upgrade", "websocket"),
+      ]),
+      map(&[(":status", "400"), ("connection", "close")]),
+      map(&[("x-no-status", "1")]),
+    ];
+    let trailers = map(&[("x-trailer", "1")]);
+    let (mut requests, mut bodies, mut ends, mut errors) = (0, 0, 0, 0);
+    for _ in 0 .. 20_000 {
+      let mut s = Http1Server::new(
+        one(rnd, &[100, 100, 100, 5]),
+        one(rnd, &[60 << 10, 60 << 10, 300]),
+      );
+      s.set_settings(any_settings(rnd));
+      s.set_underscore_action(one(
+        rnd,
+        &[
+          UnderscoreAction::Allow,
+          UnderscoreAction::Reject,
+          UnderscoreAction::Drop,
+        ],
+      ));
+      let mut bytes = Vec::new();
+      for _ in 0 .. 1 + rnd() % 4 {
+        let methods = [
+          "GET", "GET", "GET", "POST", "POST", "HEAD", "PUT", "CONNECT", "OPTIONS", "get", "G ET",
+          "", "QUERY", "PRI",
+        ];
+        let targets = [
+          "/",
+          "/",
+          "/",
+          "/a?b=c",
+          "*",
+          "http://h/p",
+          "http://h",
+          "h:443",
+          "",
+          "/ a",
+          "/\u{e9}",
+          "//",
+          "/a#f",
+        ];
+        let versions = [
+          "HTTP/1.1", "HTTP/1.1", "HTTP/1.1", "HTTP/1.1", "HTTP/1.0", "HTTP/2.0", "HTTP/1.2",
+          "HTP/1.1", "http/1.1", "",
+        ];
+        // One request in six is one no client sends.
+        if !rnd().is_multiple_of(6) {
+          let method = one(rnd, &["GET", "GET", "POST", "HEAD", "PUT"]);
+          let target = one(rnd, &["/", "/a?b=c", "http://h/p"]);
+          let version = one(rnd, &["HTTP/1.1", "HTTP/1.1", "HTTP/1.1", "HTTP/1.0"]);
+          bytes.extend_from_slice(format!("{method} {target} {version}\r\n").as_bytes());
+          fair_rest(rnd, &mut bytes);
+          continue;
+        }
+        let eol = one(rnd, &["\r\n", "\r\n", "\r\n", "\r\n", "\r\n", "\n", "\r"]);
+        let mut request = format!(
+          "{} {} {}{eol}",
+          one(rnd, &methods),
+          one(rnd, &targets),
+          one(rnd, &versions)
+        )
+        .into_bytes();
+        any_rest(rnd, eol, &mut request);
+        bytes.extend(damaged(rnd, request));
+      }
+      let mut rest = &bytes[..];
+      let mut out = Vec::new();
+      let mut active = None;
+      let mut last = false;
+      while !last {
+        let n = if rnd().is_multiple_of(3) {
+          (rnd() % (rest.len() as u64 + 1)) as usize
+        } else {
+          rest.len()
+        };
+        last = n == rest.len();
+        s.dispatch(&rest[.. n], last && rnd().is_multiple_of(2));
+        rest = &rest[n ..];
+        while let Some(event) = s.poll() {
+          match event {
+            ServerEvent::Headers { stream, .. } => {
+              requests += 1;
+              active = Some(stream);
+            },
+            ServerEvent::Data { end_stream, .. } => {
+              bodies += 1;
+              ends += usize::from(end_stream);
+            },
+            ServerEvent::Trailers { .. } => ends += 1,
+            ServerEvent::Error(_) => errors += 1,
+          }
+          // The response, before or after the request ends.
+          let Some(stream) = active.filter(|_| rnd().is_multiple_of(3) || s.request_complete())
+          else {
+            continue;
+          };
+          if rnd().is_multiple_of(8) {
+            s.encode_informational(&map(&[(":status", "100")]), &mut out);
+          }
+          let end = rnd().is_multiple_of(3);
+          s.encode_headers(stream, one(rnd, &responses.each_ref()), end, &mut out);
+          if !end {
+            let end = !rnd().is_multiple_of(4);
+            s.encode_data(stream, b"body", end, &mut out);
+            if !end {
+              s.encode_trailers(stream, &trailers, &mut out);
+            }
+          }
+          if s.request_complete() || rnd().is_multiple_of(4) {
+            s.on_stream_complete(stream);
+            active = None;
+          }
+          out.clear();
+        }
+        s.settle();
+      }
+    }
+    // Requests were read whole, one after another, and connections failed.
+    assert!(
+      requests > 20_000 && bodies > 5000 && ends > 3000 && errors > 3000,
+      "{requests} {bodies} {ends} {errors}"
+    );
+  }
+
+  /// Connections of responses at random, most of them what a server sends or nearly, to the
+  /// requests a router writes: the codec reads them or fails.
+  #[test]
+  fn responses_at_random_are_read_or_refused() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move || {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      seed
+    };
+    let rnd = &mut rnd;
+    let get = [(":method", "GET"), (":path", "/"), (":authority", "h")];
+    let requests = [
+      map(&get),
+      map(&get),
+      map(&[(":method", "HEAD"), (":path", "/"), (":authority", "h")]),
+      map(&[(":method", "POST"), (":path", "/"), (":authority", "h")]),
+      map(&[(":method", "CONNECT"), (":authority", "h:443")]),
+      map(
+        &[
+          &get[..],
+          &[("connection", "upgrade"), ("upgrade", "websocket")],
+        ]
+        .concat(),
+      ),
+    ];
+    let (mut responses, mut bodies, mut ends, mut errors, mut reused) = (0, 0, 0, 0, 0);
+    for _ in 0 .. 20_000 {
+      let mut c = Http1Client::default();
+      c.set_enable_trailers(rnd().is_multiple_of(2));
+      let mut out = Vec::new();
+      for _ in 0 .. 1 + rnd() % 3 {
+        let end = rnd().is_multiple_of(2);
+        c.encode_request_headers(one(rnd, &requests.each_ref()), end, &mut out);
+        if !end {
+          c.encode_request_data(b"body", true, &mut out);
+        }
+        let versions = [
+          "HTTP/1.1", "HTTP/1.1", "HTTP/1.1", "HTTP/1.1", "HTTP/1.0", "HTTP/2.0", "HTP/1.1", "",
+        ];
+        let statuses = [
+          "200", "200", "200", "204", "304", "100", "101", "102", "103", "199", "404", "500", "99",
+          "1000", "abc", "", "600",
+        ];
+        let eol = one(rnd, &["\r\n", "\r\n", "\r\n", "\r\n", "\r\n", "\n", "\r"]);
+        let mut bytes = Vec::new();
+        // Informational responses first, now and then.
+        for _ in 0 .. one(rnd, &[0, 0, 0, 0, 1, 2]) {
+          let status = one(rnd, &["100", "102", "103", "104", "199"]);
+          bytes.extend_from_slice(format!("HTTP/1.1 {status} Early{eol}{eol}").as_bytes());
+        }
+        // One response in six is one no server sends.
+        if !rnd().is_multiple_of(6) {
+          let status = one(rnd, &["200 OK", "200 OK", "404 Not Found", "500 "]);
+          let version = one(rnd, &["HTTP/1.1", "HTTP/1.1", "HTTP/1.1", "HTTP/1.0"]);
+          bytes.extend_from_slice(format!("{version} {status}\r\n").as_bytes());
+          fair_rest(rnd, &mut bytes);
+        } else {
+          let mut response = format!(
+            "{} {} {}{eol}",
+            one(rnd, &versions),
+            one(rnd, &statuses),
+            one(rnd, &["OK", "OK", "", "Not Found", "a\tb"])
+          )
+          .into_bytes();
+          any_rest(rnd, eol, &mut response);
+          bytes.extend(damaged(rnd, response));
+        }
+        let mut rest = &bytes[..];
+        let mut last = false;
+        while !last {
+          let n = if rnd().is_multiple_of(3) {
+            (rnd() % (rest.len() as u64 + 1)) as usize
+          } else {
+            rest.len()
+          };
+          last = n == rest.len();
+          c.dispatch(&rest[.. n], last && rnd().is_multiple_of(4));
+          rest = &rest[n ..];
+          while let Some(event) = c.poll() {
+            match event {
+              ClientEvent::Headers { end_stream, .. } => {
+                responses += 1;
+                ends += usize::from(end_stream);
+              },
+              ClientEvent::Data { end_stream, .. } => {
+                bodies += 1;
+                ends += usize::from(end_stream);
+              },
+              ClientEvent::Trailers(_) => ends += 1,
+              ClientEvent::Informational(_) => {},
+              ClientEvent::Error(_) => errors += 1,
+            }
+          }
+        }
+        // The next request goes on the connection only if the codec says it may.
+        c.upgraded();
+        if !c.reusable() {
+          break;
+        }
+        reused += 1;
+        out.clear();
+      }
+    }
+    assert!(
+      responses > 10_000 && bodies > 3000 && ends > 5000 && errors > 3000 && reused > 2000,
+      "{responses} {bodies} {ends} {errors} {reused}"
+    );
+  }
 }
