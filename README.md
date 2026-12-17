@@ -67,6 +67,28 @@ HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compa
 | gRPC server streaming, 10 messages | 1.71x |
 | gRPC bidirectional streaming, 10 messages each way | 1.72x |
 
+`odd_configs` sends the GET through larger configurations, from one run on an Intel i9-14900HX.
+
+| Configuration | HTTP/1.1, 16 connections | HTTP/2, 4 connections x 8 streams |
+|---|---|---|
+| 1000 prefix routes | 1.94x | 2.06x |
+| 1000 exact path routes | 1.96x | 2.15x |
+| 200 regex routes | 1.91x | 1.99x |
+| 200 URI template routes | 1.97x | 2.12x |
+| 100 routes of 20 header matchers | 3.83x | 4.11x |
+| 100 routes of 10 query parameter matchers | 3.44x | 3.68x |
+| 10000 virtual hosts | 1.49x | 1.59x |
+| 2000 wildcard domains | 1.45x | 1.58x |
+| Matcher tree of 10000 paths | 1.47x | 1.52x |
+| 20 headers added at each of 3 levels | 1.55x | 1.37x |
+| 100 weighted clusters | 1.58x | 1.60x |
+| 200 virtual clusters | 1.54x | 1.64x |
+| Route with every per-route feature | 1.49x | 1.46x |
+| Mirrored request | 1.66x | 1.58x |
+| Direct response | 1.51x | 1.69x |
+| 500 RBAC policies | 1.56x | 1.58x |
+| 20 header mutation filters | 1.35x | 1.32x |
+
 `many_workers` runs Envoy in a cgroup of its own with a worker for each of its 8 CPUs, and the load in
 another cgroup on 32 other CPUs, with 32 connections per worker (Envoy's exact connection balance).
 v1 and v2 share the one Envoy, so they have the same workers and CPUs.
