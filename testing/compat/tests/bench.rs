@@ -254,6 +254,8 @@ struct Setting {
   name: &'static str,
   routes: String,
   filters: String,
+  /// Top-level fields of the connection manager.
+  hcm: String,
   shape: Shape,
 }
 
@@ -284,6 +286,7 @@ fn setting(name: &'static str, routes: String, shape: Shape) -> Setting {
     name,
     routes,
     filters: String::new(),
+    hcm: String::new(),
     shape,
   }
 }
@@ -617,6 +620,7 @@ fn settings() -> Vec<Setting> {
         )
       })
     ),
+    hcm: String::new(),
     shape: shape("/2", vec![("x-user".into(), "user-499".into())], 0),
   });
   out.push(Setting {
@@ -631,7 +635,229 @@ fn settings() -> Vec<Setting> {
          x-filter-resp-{i}, value: \"%RESPONSE_CODE%\"}}}}"
       )
     }),
+    hcm: String::new(),
     shape: get("/2"),
+  });
+  // The request is of the last of the JWT filter's rules, which are tried in order and of which
+  // it alone asks for no token.
+  out.push(Setting {
+    name: "jwt_rules_200",
+    routes: plain(),
+    filters: format!(
+      "- name: bench_jwt\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication\n    \
+       providers:\n      p:\n        issuer: bench\n        local_jwks: {{inline_string: \
+       '{{\"keys\":[{{\"kty\":\"oct\",\"alg\":\"HS256\",\"k\":\"Y29tcGF0LXNlY3JldA\"}}]}}'}}\n    \
+       rules:\n{}    - match: {{prefix: /2}}",
+      lines(199, |i| {
+        format!("    - {{match: {{prefix: /jwt-{i:03}/}}, requires: {{provider_name: p}}}}")
+      })
+    ),
+    hcm: String::new(),
+    shape: get("/2"),
+  });
+  // The request's origin is the last of the origins that the virtual host's CORS policy allows.
+  out.push(setting(
+    "cors_origins_200",
+    one_vhost(
+      &format!(
+        "    typed_per_filter_config:\n      cors:\n        \"@type\": \
+         type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy\n        \
+         allow_methods: GET\n        allow_origin_string_match:\n{}",
+        lines(200, |i| format!(
+          "        - {{exact: \"https://o{i:03}.example\"}}"
+        ))
+      ),
+      &format!("    - {{match: {{prefix: \"/\"}}, {TO_BACKEND}}}\n"),
+    ),
+    shape(
+      "/2",
+      vec![("origin".into(), "https://o199.example".into())],
+      0,
+    ),
+  ));
+  // 100 headers to remove from the request and from the response, of which the request has 10
+  // among its 30.
+  out.push(setting(
+    "headers_to_remove_100",
+    one_vhost(
+      "",
+      &format!(
+        "    - match: {{prefix: \"/\"}}\n      {TO_BACKEND}\n      request_headers_to_remove: \
+         [{0}]\n      response_headers_to_remove: [{0}]\n",
+        (0 .. 100)
+          .map(|i| format!("x-custom-header-{}", 20 + i))
+          .collect::<Vec<_>>()
+          .join(", ")
+      ),
+    ),
+    shape("/2", many_headers(), 0),
+  ));
+  // A retry policy that reads the response's status and headers against long lists, and retries
+  // nothing.
+  out.push(setting(
+    "retry_policy_lists",
+    one_vhost(
+      "",
+      &format!(
+        "    - match: {{prefix: \"/\"}}\n      route:\n        cluster: backend\n        \
+         retry_policy:\n          retry_on: \
+         \"5xx,gateway-error,reset,connect-failure,retriable-4xx,refused-stream,\
+         retriable-status-codes,retriable-headers\"\n          num_retries: 3\n          \
+         per_try_timeout: 5s\n          retriable_status_codes: [{}]\n          \
+         retriable_headers:\n{}          retriable_request_headers:\n{}",
+        (0 .. 50)
+          .map(|i| (400 + i).to_string())
+          .collect::<Vec<_>>()
+          .join(", "),
+        lines(20, |i| {
+          format!("          - {{name: x-retry-{i}, string_match: {{exact: \"yes\"}}}}")
+        }),
+        lines(20, |i| {
+          format!("          - {{name: x-may-retry-{i}, present_match: true}}")
+        }),
+      ),
+    ),
+    get("/2"),
+  ));
+  // 20 hash policies, each of a header, a cookie or a query parameter of the request.
+  out.push(setting(
+    "hash_policies_20",
+    one_vhost(
+      "",
+      &format!(
+        "    - match: {{prefix: \"/\"}}\n      route:\n        cluster: backend\n        \
+         hash_policy:\n{}",
+        lines(20, |i| {
+          match i % 3 {
+            0 => format!("        - {{header: {{header_name: x-custom-header-{i}}}}}"),
+            1 => format!("        - {{cookie: {{name: c{i}}}}}"),
+            _ => format!("        - {{query_parameter: {{name: q{i}}}}}"),
+          }
+        })
+      ),
+    ),
+    shape(
+      "/2?q2=a&q5=b&q8=c&q11=d&q14=e&q17=f",
+      many_headers()
+        .into_iter()
+        .chain([(
+          "cookie".to_string(),
+          "c1=a; c4=b; c7=c; c10=d; c13=e; c16=f; c19=g".to_string(),
+        )])
+        .collect(),
+      0,
+    ),
+  ));
+  // Every route but the last fails on a cookie, of the request's 10.
+  out.push(setting(
+    "cookie_matches_100",
+    one_vhost(
+      "",
+      &lines(100, |r| {
+        format!(
+          "    - {{match: {{prefix: \"/\", cookies: [{{name: session, string_match: {{exact: \
+           s{r}}}}}]}}, {TO_BACKEND}}}"
+        )
+      }),
+    ),
+    shape(
+      "/2",
+      vec![(
+        "cookie".into(),
+        "a=1; b=2; c=3; d=4; e=5; f=6; g=7; h=8; i=9; session=s99".into(),
+      )],
+      0,
+    ),
+  ));
+  // A virtual host's match tree: a list of 200 predicates on a header, of which the last
+  // matches.
+  out.push(setting(
+    "matcher_list_200",
+    route_config(
+      "",
+      &format!(
+        "  - name: bench\n    domains: [\"*\"]\n    matcher:\n      matcher_list:\n        \
+         matchers:\n{}",
+        lines(200, |i| {
+          format!(
+            "        - predicate: {{single_predicate: {{input: {{name: tenant, typed_config: \
+             {{\"@type\": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, \
+             header_name: x-tenant}}}}, value_match: {{exact: t{i}}}}}}}\n          on_match: \
+             {{action: {{name: route, typed_config: {{\"@type\": \
+             type.googleapis.com/envoy.config.route.v3.Route, match: {{prefix: \"/\"}}, \
+             {TO_BACKEND}}}}}}}"
+          )
+        })
+      ),
+    ),
+    shape("/2", vec![("x-tenant".into(), "t199".into())], 0),
+  ));
+  // 50 header mutations before the request is routed.
+  out.push(Setting {
+    name: "early_mutations_50",
+    routes: plain(),
+    filters: String::new(),
+    hcm: format!(
+      "early_header_mutation_extensions:\n- name: early\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.\
+       HeaderMutation\n    mutations:\n{}",
+      lines(50, |i| {
+        match i % 5 {
+          0 | 1 => format!(
+            "    - append: {{header: {{key: x-early-{i}, value: \"%REQ(:path)%\"}}, \
+             append_action: OVERWRITE_IF_EXISTS_OR_ADD}}"
+          ),
+          2 | 3 => format!("    - remove: x-custom-header-{i}"),
+          _ => format!("    - remove_on_match: {{key_matcher: {{prefix: x-strip-{i}-}}}}"),
+        }
+      })
+    ),
+    shape: shape("/2", many_headers(), 0),
+  });
+  // An `x-forwarded-for` of 10 addresses, each looked up among 100 trusted ranges.
+  out.push(Setting {
+    name: "xff_trusted_cidrs_100",
+    routes: plain(),
+    filters: String::new(),
+    hcm: format!(
+      "original_ip_detection_extensions:\n- name: xff\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.http.original_ip_detection.xff.v3.XffConfig\n    \
+       xff_trusted_cidrs:\n      cidrs:\n      - {{address_prefix: 127.0.0.0, prefix_len: 8}}\n{}",
+      lines(99, |i| format!(
+        "      - {{address_prefix: 10.{i}.0.0, prefix_len: 16}}"
+      ))
+    ),
+    shape: shape(
+      "/2",
+      vec![(
+        "x-forwarded-for".into(),
+        (0 .. 10)
+          .map(|i| format!("10.{}.0.{i}", 98 - i))
+          .collect::<Vec<_>>()
+          .join(", "),
+      )],
+      0,
+    ),
+  });
+  // A direct response that the last of 100 local reply mappers rewrites.
+  out.push(Setting {
+    name: "local_reply_mappers_100",
+    routes: one_vhost(
+      "",
+      "    - {match: {prefix: \"/\"}, direct_response: {status: 200, body: {inline_string: ok}}}\n",
+    ),
+    filters: String::new(),
+    hcm: format!(
+      "local_reply_config:\n  mappers:\n{}",
+      lines(100, |i| {
+        format!(
+          "  - filter: {{header_filter: {{header: {{name: x-reply, string_match: {{exact: \
+           r{i}}}}}}}}}\n    body: {{inline_string: \"reply {i}\"}}"
+        )
+      })
+    ),
+    shape: shape("/2", vec![("x-reply".into(), "r99".into())], 0),
   });
   out
 }
@@ -1039,6 +1265,7 @@ fn odd_configs() {
     let additions = Additions {
       routes: &s.routes,
       filters: &s.filters,
+      hcm: &s.hcm,
       ..Default::default()
     };
     let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
