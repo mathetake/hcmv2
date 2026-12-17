@@ -48,6 +48,10 @@ pub(super) const MAX_FRAME: usize = 16_384;
 pub(super) const MAX_WINDOW: i64 = (1 << 31) - 1;
 /// The window every connection and stream starts with.
 pub(super) const DEFAULT_WINDOW: i64 = 65_535;
+/// Of how many of the streams that the peer closed last it is kept how they closed.
+const GONE: usize = 32;
+/// How many runs of stream ids that the peer passed over are kept.
+const SKIPPED: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Head {
@@ -256,6 +260,16 @@ pub struct Http2Server {
   last_stream: u32,
   /// The largest stream id the peer used: those above are idle.
   highest_seen: u32,
+  /// The streams that the peer closed last, each as its id and a bit below it that is set when a
+  /// reset closed it and not the end of its request. A `DATA` or `HEADERS` frame for one of them
+  /// is the peer's error, where one for a stream that only this side closed is what the peer sent
+  /// before it learned, and is dropped.
+  gone: [u32; GONE],
+  /// Where the next of `gone` goes.
+  gone_next: usize,
+  /// The runs of stream ids that the peer passed over as it opened one above them, the first and
+  /// the last of each: a stream may not be opened with one of them.
+  skipped: Vec<(u32, u32)>,
   /// Whether new streams are refused, after the last `GOAWAY`.
   refusing: bool,
   /// `http2_server_reset_stream_on_begin_headers`: a new stream is refused while it sheds load.
@@ -313,6 +327,9 @@ impl Http2Server {
       resumed: VecDeque::new(),
       last_stream: 0,
       highest_seen: 0,
+      gone: [0; GONE],
+      gone_next: 0,
+      skipped: Vec::new(),
       refusing: false,
       refuse_point: None,
       peer_gone: false,
@@ -483,7 +500,12 @@ impl Http2Server {
         Ok(false)
       },
       Some(_) => Err(STREAM_CLOSED),
-      None => Ok(false),
+      None => match self.how_gone(id) {
+        // The peer ended the stream and sends on it still.
+        Some(false) => return self.fail(STREAM_CLOSED),
+        Some(true) => Err(STREAM_CLOSED),
+        None => Ok(false),
+      },
     };
     let deliver = match verdict {
       Ok(deliver) => deliver,
@@ -788,6 +810,7 @@ impl Http2Server {
     let Some(s) = self.streams.remove(&id) else {
       return;
     };
+    self.note_gone(id, s.recv_open);
     self.counts.rx_reset += 1;
     if s.timed {
       self.flush_timers.1.push(StreamId::from(id));
@@ -859,12 +882,55 @@ impl Http2Server {
           self.stream_error(id, STREAM_CLOSED);
         }
       },
-      // A closed stream: what the peer sent before it learned is dropped.
-      None if id <= self.highest_seen => {
-        self.skip_block(block);
+      None if id <= self.highest_seen => match self.how_gone(id) {
+        // The peer ended the stream and sends on it still.
+        Some(false) => self.fail(STREAM_CLOSED),
+        Some(true) => {
+          if self.skip_block(block) {
+            self.write_rst(id, STREAM_CLOSED);
+          }
+        },
+        // A stream the peer never opened, below one it did.
+        None if id.is_multiple_of(2) || self.skipped.iter().any(|&(a, b)| a <= id && id <= b) => {
+          self.fail(PROTOCOL_ERROR)
+        },
+        // A stream this side closed: what the peer sent before it learned is dropped.
+        None => {
+          self.skip_block(block);
+        },
       },
       None => self.request(id, end_stream, block),
     }
+  }
+
+  /// Keeps that the peer closed `id`, with a reset or with the end of its request.
+  fn note_gone(&mut self, id: u32, reset: bool) {
+    self.gone[self.gone_next] = id << 1 | u32::from(reset);
+    self.gone_next = (self.gone_next + 1) % GONE;
+  }
+
+  /// Whether a reset closed `id`, if the peer closed it and it is among the last it closed. A
+  /// stream the peer reset is forgotten with this: the first frame for it is answered with a
+  /// reset and those after it are dropped, so that the peer cannot have a reset for each.
+  fn how_gone(&mut self, id: u32) -> Option<bool> {
+    let gone = self
+      .gone
+      .iter_mut()
+      .find(|gone| **gone != 0 && **gone >> 1 == id)?;
+    let reset = *gone & 1 == 1;
+    if reset {
+      *gone = 0;
+    }
+    Some(reset)
+  }
+
+  /// Takes `id` out of the streams, and keeps that the peer closed it if it ended its request.
+  fn remove(&mut self, id: u32) -> Option<Stream> {
+    let s = self.streams.remove(&id)?;
+    if !s.recv_open {
+      self.note_gone(id, false);
+    }
+    Some(s)
   }
 
   /// Reads a block only for the table; whether it read.
@@ -879,6 +945,13 @@ impl Http2Server {
   fn request(&mut self, id: u32, end_stream: bool, block: &[u8]) {
     if id.is_multiple_of(2) {
       return self.fail(PROTOCOL_ERROR);
+    }
+    let next = self.highest_seen + if self.highest_seen == 0 { 1 } else { 2 };
+    if id > next {
+      if self.skipped.len() == SKIPPED {
+        self.skipped.remove(0);
+      }
+      self.skipped.push((next, id - 2));
     }
     self.highest_seen = id;
     let mut pseudo = std::mem::take(&mut self.pseudo);
@@ -1013,7 +1086,7 @@ impl Http2Server {
   /// A stream error: the codec resets the stream with `code`.
   fn stream_error(&mut self, id: u32, code: u32) {
     self.write_rst(id, code);
-    let Some(s) = self.streams.remove(&id) else {
+    let Some(s) = self.remove(id) else {
       return;
     };
     self.release(None, s.unreleased);
@@ -1157,7 +1230,7 @@ impl Http2Server {
       s.held = true;
       self.stream_ends.push((StreamId::from(id), StreamEnd::Held));
       if s.recv_open {
-        if let Some(s) = self.streams.remove(&id) {
+        if let Some(s) = self.remove(id) {
           self.release(None, s.unreleased);
         }
         self.write_rst(id, INTERNAL_ERROR);
@@ -1215,7 +1288,7 @@ impl Http2Server {
     if !self.streams.get(&id).is_some_and(|s| s.end.is_some()) {
       return;
     }
-    if let Some(s) = self.streams.remove(&id) {
+    if let Some(s) = self.remove(id) {
       self.release(None, s.unreleased);
     }
     self.counts.tx_flush_timeout += 1;
@@ -1459,7 +1532,7 @@ impl Http2Server {
   /// `END_STREAM` went out on `id`: the stream is over unless its request goes on, which a reset
   /// then ends, as `h2` and Envoy's codec do.
   fn end_written(&mut self, id: u32) {
-    let Some(s) = self.streams.remove(&id) else {
+    let Some(s) = self.remove(id) else {
       return;
     };
     self
@@ -1562,7 +1635,7 @@ impl Http2Server {
       return;
     }
     let id = stream as u32;
-    if let Some(s) = self.streams.remove(&id) {
+    if let Some(s) = self.remove(id) {
       self.release(None, s.unreleased);
     }
     self.write_rst(
@@ -2431,6 +2504,165 @@ mod tests {
     }
     r.send(&frame(DATA, 0, 9, &[b'a'; 1000]));
     assert_eq!(goaway(&r.out()), Some(FLOW_CONTROL_ERROR));
+  }
+
+  /// A request on `stream` that the peer ended and that was answered: the stream is closed.
+  fn answered(r: &mut Raw, stream: u32) {
+    r.request(stream, GET, true);
+    r.server
+      .encode_headers(StreamId::from(stream), &map(&[(":status", "200")]), true);
+    r.events();
+    r.out();
+    assert!(!r.server.has_stream(StreamId::from(stream)));
+  }
+
+  #[test]
+  fn data_or_headers_for_a_stream_the_peer_ended_end_the_connection() {
+    for headers in [false, true] {
+      let mut r = Raw::new();
+      answered(&mut r, 1);
+      let late = if headers {
+        r.headers(1, GET, true)
+      } else {
+        frame(DATA, END_STREAM, 1, b"late")
+      };
+      r.send(&late);
+      assert_eq!(goaway(&r.out()), Some(STREAM_CLOSED), "{headers}");
+      assert!(r.server.is_closed());
+    }
+    // So do they for a stream that this side reset after the peer ended its request.
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.server.reset(1);
+    r.events();
+    r.out();
+    r.send(&frame(DATA, 0, 1, b"late"));
+    assert_eq!(goaway(&r.out()), Some(STREAM_CLOSED));
+  }
+
+  #[test]
+  fn data_or_headers_for_a_stream_the_peer_reset_get_a_reset() {
+    let request: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "http"),
+      (":authority", "h"),
+      (":path", "/"),
+      ("x-new", "kept in the table"),
+    ];
+    for headers in [false, true] {
+      let mut r = Raw::new();
+      r.request(1, POST, false);
+      r.send(&frame(RST_STREAM, 0, 1, &8u32.to_be_bytes()));
+      r.events();
+      r.out();
+      for answered in [true, false] {
+        let late = if headers {
+          r.headers(1, request, true)
+        } else {
+          frame(DATA, END_STREAM, 1, b"late")
+        };
+        r.send(&late);
+        let out = r.out();
+        // One reset answers the first, and the rest is dropped.
+        assert_eq!(rst(&out, 1), answered.then_some(STREAM_CLOSED), "{headers}");
+        assert_eq!(goaway(&out), None);
+        assert!(r.events().is_empty());
+      }
+      // The block of a `HEADERS` frame was read for the table, which the next request leans on.
+      r.request(3, request, true);
+      let events = r.events();
+      let [Http2Event::Headers { headers, .. }] = &events[..] else {
+        panic!("{events:?}");
+      };
+      assert_eq!(headers.get(b"x-new"), Some(&b"kept in the table"[..]));
+      // What the peer may send for a closed stream is taken still.
+      r.send(&frame(WINDOW_UPDATE, 0, 1, &1u32.to_be_bytes()));
+      r.send(&frame(RST_STREAM, 0, 1, &8u32.to_be_bytes()));
+      r.send(&frame(PRIORITY, 0, 1, &[0, 0, 0, 0, 15]));
+      assert!(r.out().is_empty());
+      assert!(!r.server.is_closed());
+    }
+  }
+
+  #[test]
+  fn what_comes_for_a_stream_only_this_side_closed_is_dropped() {
+    // A reset of this side, the end of a response before its request's, and a stream refused.
+    let mut r = Raw::with(&Http2Settings {
+      max_concurrent_streams: 2,
+      ..Default::default()
+    });
+    r.request(1, POST, false);
+    r.server.reset(1);
+    r.request(3, POST, false);
+    r.server
+      .encode_headers(3, &map(&[(":status", "200")]), true);
+    r.request(5, POST, false);
+    r.request(7, POST, false);
+    r.request(9, POST, false);
+    assert_eq!(rst(&r.out(), 9), Some(REFUSED_STREAM));
+    r.events();
+    for stream in [1, 3, 9] {
+      r.send(&frame(DATA, 0, stream, b"late"));
+      let trailers = r.headers(stream, &[("x-t", "1")], true);
+      r.send(&trailers);
+      assert!(r.out().is_empty(), "stream {stream}");
+      assert!(r.events().is_empty(), "stream {stream}");
+    }
+    assert!(!r.server.is_closed());
+  }
+
+  #[test]
+  fn a_stream_id_the_peer_passed_over_opens_no_stream() {
+    let mut r = Raw::new();
+    r.request(5, GET, true);
+    r.events();
+    r.out();
+    let late = r.headers(3, GET, true);
+    r.send(&late);
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    assert!(r.server.is_closed());
+    // Nor does an even one below what the peer opened.
+    let mut r = Raw::new();
+    r.request(5, GET, true);
+    r.out();
+    let late = r.headers(2, GET, true);
+    r.send(&late);
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    // The first id a peer may open is 1, and the ids between two runs were opened.
+    let mut r = Raw::new();
+    r.request(3, GET, true);
+    r.request(5, GET, true);
+    r.request(11, GET, true);
+    assert_eq!(r.server.skipped, [(1, 1), (7, 9)]);
+    // Of more runs than are kept, the first are forgotten, and their ids are dropped as before.
+    let mut r = Raw::new();
+    for run in 0 .. SKIPPED as u32 + 1 {
+      r.request(3 + 4 * run, GET, true);
+    }
+    r.events();
+    r.out();
+    assert_eq!(r.server.skipped.len(), SKIPPED);
+    let late = r.headers(1, GET, true);
+    r.send(&late);
+    assert!(r.out().is_empty());
+    assert!(r.events().is_empty());
+    let late = r.headers(5, GET, true);
+    r.send(&late);
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+  }
+
+  #[test]
+  fn how_a_stream_closed_is_kept_for_the_last_of_them() {
+    let mut r = Raw::new();
+    for stream in 0 .. GONE as u32 + 1 {
+      answered(&mut r, 1 + 2 * stream);
+    }
+    // The first is forgotten, and what comes for it is dropped.
+    r.send(&frame(DATA, END_STREAM, 1, b"late"));
+    assert!(r.out().is_empty());
+    assert!(!r.server.is_closed());
+    r.send(&frame(DATA, END_STREAM, 3, b"late"));
+    assert_eq!(goaway(&r.out()), Some(STREAM_CLOSED));
   }
 
   #[test]
