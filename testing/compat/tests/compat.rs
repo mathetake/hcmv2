@@ -4308,6 +4308,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(keepalive_cases())
     .chain(flush_timeout_cases())
     .chain(many_routes_cases())
+    .chain(many_policies_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -5066,6 +5067,129 @@ fn many_routes_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           on("p7.h7.example.com"),
           on("h5.example.com:8080"),
           on("unknown.example.org"),
+        ],
+      ),
+    ],
+  )]
+}
+
+/// The policies of [`many_policies`] that each allow a user.
+const USERS: usize = 1500;
+
+/// A route whose RBAC rules are thousands of policies, each of a value of its own and in an order
+/// that makes several of them match the same requests. The shadow rules are the same policies:
+/// they name the first of them that matches in the dynamic metadata, which the access log has.
+fn many_policies() -> String {
+  let mut policies = String::new();
+  let mut add = |name: String, permission: &str, principal: &str| {
+    policies += &format!(
+      "                {name}: {{permissions: [{permission}], principals: [{principal}]}}\n"
+    );
+  };
+  let header = |name: &str, value: &str| {
+    format!("{{header: {{name: \"{name}\", string_match: {{exact: \"{value}\"}}}}}}")
+  };
+  let any = "{any: true}";
+  for i in 0 .. 100 {
+    add(
+      format!("a-team-{i:04}"),
+      any,
+      &header("x-team", &format!("team-{i}")),
+    );
+  }
+  for i in 0 .. 1000 {
+    // The client certificate's URI SAN, one of its DNS SANs, and names it does not have.
+    let name = match i {
+      777 => "spiffe://example.com/client".to_string(),
+      900 => "alt.example.com".to_string(),
+      _ => format!("spiffe://example.com/sa-{i}"),
+    };
+    add(
+      format!("m-cert-{i:04}"),
+      &header("x-mode", &format!("cert-{}", i % 2)),
+      &format!("{{authenticated: {{principal_name: {{exact: \"{name}\"}}}}}}"),
+    );
+  }
+  for i in 0 .. 300 {
+    add(
+      format!("p-path-{i:04}"),
+      &format!("{{url_path: {{path: {{exact: /users/{i}}}}}}}"),
+      &header("x-role", "admin"),
+    );
+  }
+  let get_users = format!(
+    "{{and_rules: {{rules: [{}, {{url_path: {{path: {{prefix: /users}}}}}}]}}}}",
+    header(":method", "GET")
+  );
+  for i in 0 .. USERS {
+    add(
+      format!("u-{i:04}"),
+      &get_users,
+      &header("x-user", &format!("user-{i}")),
+    );
+  }
+  add("z-post".to_string(), &header(":method", "POST"), any);
+  format!(
+    "route_config:\n  virtual_hosts:\n  - name: policies\n    domains: [\"*\"]\n    routes:\n    - \
+     match: {{prefix: /}}\n      direct_response: {{status: 200, body: {{inline_string: \
+     allowed}}}}\n      typed_per_filter_config:\n        rbac:\n          \"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute\n          rbac:\n            \
+     rules:\n              action: ALLOW\n              policies:\n{policies}            \
+     shadow_rules:\n              action: ALLOW\n              policies:\n{policies}"
+  )
+}
+
+/// Requests that tell the policies of [`many_policies`] apart: the first of the policies that
+/// match a request allows it, however many policies there are.
+fn many_policies_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  let post = |headers: &str| {
+    Step::new(
+      format!("POST /users HTTP/1.1\r\nHost: example.com\r\ncontent-length: 0\r\n{headers}\r\n")
+        .as_bytes(),
+    )
+  };
+  vec![(
+    Additions {
+      routes: many_policies().leak(),
+      mtls: true,
+      ..Additions::default()
+    },
+    vec![
+      (
+        "many_policies_users",
+        vec![
+          with("/users", "x-user: user-0\r\n"),
+          with("/users", &format!("x-user: user-{}\r\n", USERS - 1)),
+          with("/users", &format!("x-user: user-{USERS}\r\n")),
+          with("/users", "x-user: user-900\r\nx-user: user-30\r\n"),
+          with("/users", "x-user: user-900,user-30\r\n"),
+          with("/other", "x-user: user-30\r\n"),
+          with("/users", ""),
+          post("x-user: user-30\r\n"),
+        ],
+      ),
+      (
+        "many_policies_in_their_order",
+        vec![
+          with("/users", "x-user: user-5\r\nx-team: team-99\r\n"),
+          with("/users", "x-user: user-5\r\nx-team: team-100\r\n"),
+          with("/users/7", "x-user: user-5\r\nx-role: admin\r\n"),
+          with("/users/7?q=1", "x-role: admin\r\n"),
+          with("/users/299", "x-role: admin\r\n"),
+          with("/users/7/more", "x-role: admin\r\n"),
+          with("/users/7", "x-role: user\r\n"),
+          post("x-role: admin\r\n"),
+        ],
+      ),
+      (
+        "many_policies_of_certificates",
+        vec![
+          with("/users", "x-mode: cert-1\r\n"),
+          with("/users", "x-mode: cert-0\r\n"),
+          with("/users", "x-mode: cert-0\r\nx-user: user-1\r\n"),
+          with("/users", "x-mode: cert-1\r\nx-team: team-1\r\n"),
+          with("/users", "x-mode: none\r\n"),
         ],
       ),
     ],

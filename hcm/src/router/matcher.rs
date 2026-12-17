@@ -248,7 +248,7 @@ impl HeaderMatcher {
 impl HeaderMatcher {
   /// The header's name and the value that one of its values must be for this to match, if
   /// there is such a value.
-  pub(super) fn exact(&self) -> Option<(&[u8], &[u8])> {
+  pub(crate) fn exact(&self) -> Option<(&[u8], &[u8])> {
     match &self.kind {
       HeaderMatch::String(StringMatcher::Exact(value, false))
         if !self.invert && !self.treat_missing_as_empty =>

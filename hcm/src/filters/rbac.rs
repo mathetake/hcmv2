@@ -34,9 +34,13 @@ use envoy_types::pb::envoy::r#type::matcher::v3::PathMatcher;
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::Value;
 use prost::Message;
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+
+mod index;
 
 pub const TYPE_URL: &str = "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC";
 pub const ROUTE_TYPE_URL: &str =
@@ -56,6 +60,8 @@ struct Request<'a> {
   dynamic_metadata: &'a Metadata,
   filter_state: Option<&'a FilterState>,
   ignore_path_parameters: bool,
+  /// What `path` gave: every policy may read it.
+  path: OnceCell<Option<Cow<'a, str>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -320,19 +326,26 @@ fn sourced_metadata(
 impl Request<'_> {
   /// The path without its query and fragment, and without path parameters if the route
   /// configuration ignores them.
-  fn path(&self) -> Option<String> {
-    let path = String::from_utf8_lossy(self.headers.get(b":path")?);
-    let path = &path[.. path.find(['?', '#']).unwrap_or(path.len())];
-    if !self.ignore_path_parameters {
-      return Some(path.to_string());
-    }
-    Some(
-      path
-        .split('/')
-        .map(|segment| segment.split(';').next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("/"),
-    )
+  fn path(&self) -> Option<&str> {
+    let path = self.path.get_or_init(|| {
+      let mut path = String::from_utf8_lossy(self.headers.get(b":path")?);
+      let end = path.find(['?', '#']).unwrap_or(path.len());
+      match &mut path {
+        Cow::Borrowed(p) => *p = &p[.. end],
+        Cow::Owned(p) => p.truncate(end),
+      }
+      if !self.ignore_path_parameters || !path.contains(';') {
+        return Some(path);
+      }
+      Some(Cow::Owned(
+        path
+          .split('/')
+          .map(|segment| segment.split(';').next().unwrap_or(""))
+          .collect::<Vec<_>>()
+          .join("/"),
+      ))
+    });
+    path.as_deref()
   }
 
   fn address(&self, address: Address) -> Option<SocketAddr> {
@@ -407,6 +420,7 @@ struct Engine {
   action: Action,
   /// By name, as Envoy's ordered map has them.
   policies: Vec<(String, Policy)>,
+  index: Option<index::Index>,
 }
 
 impl Engine {
@@ -439,17 +453,23 @@ impl Engine {
       })
       .collect::<Result<Vec<_>, String>>()?;
     policies.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(Self { action, policies })
+    let index = index::Index::new(&policies);
+    Ok(Self {
+      action,
+      policies,
+      index,
+    })
   }
 
   /// `handleAction`: whether the request is allowed, and the policy that matched. The log
   /// action sets `log` to whether one did.
   fn allows<'a>(&'a self, r: &Request, log: &mut Option<bool>) -> (bool, Option<&'a str>) {
-    let matched = self
-      .policies
-      .iter()
-      .find(|(_, p)| p.matches(r))
-      .map(|(name, _)| name.as_str());
+    let matches = |i: usize| self.policies[i].1.matches(r);
+    let matched = match &self.index {
+      Some(index) => index.find(r, matches),
+      None => (0 .. self.policies.len()).find(|i| matches(*i)),
+    };
+    let matched = matched.map(|i| self.policies[i].0.as_str());
     let allowed = match self.action {
       Action::Allow => matched.is_some(),
       Action::Deny => matched.is_none(),
@@ -682,6 +702,7 @@ impl HttpFilter for Filter {
         dynamic_metadata: cb.dynamic_metadata().unwrap_or(crate::metadata::empty()),
         filter_state: cb.filter_state(),
         ignore_path_parameters: cb.ignores_path_parameters(),
+        path: OnceCell::new(),
       };
       let shadow = decide(rules.shadow.as_ref(), &r, &mut None);
       let enforced = decide(rules.enforced.as_ref(), &r, &mut log);
@@ -1205,6 +1226,7 @@ mod tests {
       dynamic_metadata: &cb.dynamic_metadata,
       filter_state: Some(&cb.filter_state),
       ignore_path_parameters: cb.ignore_path_parameters,
+      path: OnceCell::new(),
     };
     m.unwrap().matches(&r)
   }
