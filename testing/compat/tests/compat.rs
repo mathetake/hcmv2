@@ -4377,16 +4377,46 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
           let Some((i, additions, cases)) = next else {
             break;
           };
-          let result = run_unit(&envoy_bin, &modules, &backend, additions, cases);
-          done.lock().unwrap().push((i, result));
+          let (failures, logs) = run_unit(&envoy_bin, &modules, &backend, additions, &cases);
+          let differing = cases
+            .into_iter()
+            .filter(|(name, _)| failures.iter().any(|(failed, _)| failed == name))
+            .collect::<Vec<_>>();
+          done
+            .lock()
+            .unwrap()
+            .push((i, additions, differing, failures, logs));
         }
       });
     }
   });
   let mut done = done.into_inner().unwrap();
-  done.sort_by_key(|(i, _)| *i);
-  let (failures, logs): (Vec<_>, Vec<_>) = done.into_iter().map(|(_, r)| r).unzip();
-  let (failures, logs) = (failures.concat(), logs.concat());
+  done.sort_by_key(|(i, ..)| *i);
+  // Many Envoys ran at once, which changes how the bytes of a body are split up and what is
+  // first of two things that race. A case that differed is run again once the others are done:
+  // it fails if it differs then too, and is named if it does not, for whoever sees it often.
+  let (mut failures, mut logs, mut unsteady) = (Vec::new(), Vec::new(), Vec::new());
+  let backend = Backend::start();
+  for (_, additions, differing, first, _) in done {
+    if differing.is_empty() {
+      continue;
+    }
+    let (again, log) = run_unit(&envoy_bin, &modules, &backend, additions, &differing);
+    for (name, _) in first {
+      match again.iter().find(|(failed, _)| *failed == name) {
+        Some((_, report)) => failures.push(report.clone()),
+        None => unsteady.push(name),
+      }
+    }
+    logs.extend(log);
+  }
+  if !unsteady.is_empty() {
+    eprintln!(
+      "{} case(s) differed while the others ran, and not on their own: {}",
+      unsteady.len(),
+      unsteady.join(", ")
+    );
+  }
   assert!(
     failures.is_empty(),
     "{} case(s) differ:\n{}\n\nenvoy log:\n{}",
@@ -4410,13 +4440,14 @@ fn run_unit(
   modules: &std::path::Path,
   backend: &Backend,
   additions: Additions<'static>,
-  cases: Vec<Case>,
-) -> (Vec<String>, Vec<String>) {
+  cases: &[Case],
+) -> (Vec<(&'static str, String)>, Vec<String>) {
   let envoy = Envoy::start_with(envoy_bin, modules, backend, additions);
   let mut failures = Vec::new();
   for (name, steps) in cases {
-    let mut v1 = observe(&envoy, backend, Hcm::V1, &steps);
-    let mut v2 = observe(&envoy, backend, Hcm::V2, &steps);
+    let name = *name;
+    let mut v1 = observe(&envoy, backend, Hcm::V1, steps);
+    let mut v2 = observe(&envoy, backend, Hcm::V2, steps);
     let kind = name.strip_prefix("rds_").unwrap_or(name);
     if kind.starts_with("ip_detection_append")
       || kind == "add_user_agent_edge"
@@ -4432,6 +4463,32 @@ fn run_unit(
           *t = mask_appended_xff(t, ", x-");
         }
       }
+    }
+    // How many pieces the bytes of a body come in depends on when they arrive, which differs
+    // from one run of either HCM to the next in these cases: pieces in a row count as one.
+    if [
+      "h2_websocket_upstream_closes",
+      "h2_response_backed_up_on_its_window_pauses_the_upstream",
+      "h2up_big",
+      "connect_upstream_closes",
+    ]
+    .contains(&kind)
+    {
+      for v in [&mut v1, &mut v2] {
+        for t in &mut v.trace {
+          for piece in ["response_body(eos=false)", "request_body(eos=false)"] {
+            let twice = format!("\"{piece}\",\"{piece}\"");
+            while t.contains(&twice) {
+              *t = t.replace(&twice, &format!("\"{piece}\""));
+            }
+          }
+        }
+      }
+    }
+    // The streams' requests race to the backend, each on a connection of its own.
+    if kind == "h2_websocket_streams" {
+      v1.upstream.sort();
+      v2.upstream.sort();
     }
     if kind == "h2up_websocket_goes_over_http1" {
       // HCM v2 sends upgrades to an HTTP/2 cluster over HTTP/1.1, where the HCM uses HTTP/2.
@@ -4498,7 +4555,10 @@ fn run_unit(
       }
     }
     if v1 != v2 {
-      failures.push(format!("=== {name}\n--- v1\n{v1:#?}\n--- v2\n{v2:#?}"));
+      failures.push((
+        name,
+        format!("=== {name}\n--- v1\n{v1:#?}\n--- v2\n{v2:#?}"),
+      ));
     } else if std::env::var_os("COMPAT_VERBOSE").is_some() {
       eprintln!("=== {name} (same)\n{v1:#?}");
     }

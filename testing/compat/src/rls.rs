@@ -136,19 +136,18 @@ pub(crate) fn should_rate_limit(framed: &[u8]) -> (String, Answer) {
       .encode_to_vec(),
     )
   } else {
-    if has("slow") {
-      std::thread::sleep(std::time::Duration::from_millis(500));
+    let message = with(|a: &mut RateLimitResponse| {
+      a.overall_code = Code::Ok as i32;
+      a.statuses = vec![status(Code::Ok, Some((10, Unit::Minute, "", 0)), 9, 30)];
+      a.response_headers_to_add = vec![header("x-rls", "ok")];
+      a.request_headers_to_add = vec![header("x-rls-req", "r"), header("x-rls-req", "r2")];
+      a.dynamic_metadata = metadata("ok");
+    })
+    .encode_to_vec();
+    match has("slow") {
+      true => Answer::Late(std::time::Duration::from_millis(500), message),
+      false => Answer::Message(message),
     }
-    Answer::Message(
-      with(|a: &mut RateLimitResponse| {
-        a.overall_code = Code::Ok as i32;
-        a.statuses = vec![status(Code::Ok, Some((10, Unit::Minute, "", 0)), 9, 30)];
-        a.response_headers_to_add = vec![header("x-rls", "ok")];
-        a.request_headers_to_add = vec![header("x-rls-req", "r"), header("x-rls-req", "r2")];
-        a.dynamic_metadata = metadata("ok");
-      })
-      .encode_to_vec(),
-    )
   };
   (description, answer)
 }

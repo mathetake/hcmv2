@@ -282,8 +282,11 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         raw.extend_from_slice(description.as_bytes());
         log.lock().unwrap().push(raw);
         let grpc = ("content-type", "application/grpc");
+        if let Answer::Late(after, _) = &answer {
+          std::thread::sleep(*after);
+        }
         match answer {
-          Answer::Message(m) => {
+          Answer::Message(m) | Answer::Late(_, m) => {
             if let Ok(mut send) = respond.send_response(response(200, &[grpc]), false) {
               let _ = send.send_data(framed(&m), false);
               let mut t = http::HeaderMap::new();

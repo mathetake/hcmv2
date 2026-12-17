@@ -31,6 +31,9 @@ pub(crate) const CHECK: &str = "/envoy.service.auth.v3.Authorization/Check";
 pub(crate) enum Answer {
   /// 200 with this message and `grpc-status: 0`.
   Message(Vec<u8>),
+  /// `Message`, this long after the request is logged: Envoy may have given up by then, and
+  /// which case's requests the request is among must not depend on that.
+  Late(std::time::Duration, Vec<u8>),
   /// 200 with this `grpc-status` and nothing else.
   Status(u32),
   Http(u16),
@@ -191,10 +194,12 @@ pub(crate) fn check(framed: &[u8]) -> (String, Answer) {
     Answer::Message(ok(|o| o.headers = vec![set("x-authz-up", "a\nb")]).encode_to_vec())
   } else if has("bad") {
     Answer::Message(vec![0xff, 0xff])
+  } else if has("slow") {
+    Answer::Late(
+      std::time::Duration::from_secs(1),
+      response(&http.path).encode_to_vec(),
+    )
   } else {
-    if has("slow") {
-      std::thread::sleep(std::time::Duration::from_secs(1));
-    }
     Answer::Message(response(&http.path).encode_to_vec())
   };
   (lines.join("\r\n"), answer)
