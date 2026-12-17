@@ -84,18 +84,6 @@ v1 and v2 share the one Envoy, so they have the same workers and CPUs.
 | A new connection per request | 1.29x | - |
 | gRPC unary | - | 1.62x |
 
-### Many routes
-
-Routes match in their order, and Envoy's router tries the routes of a virtual host one after
-another until one matches. HCM v2 indexes the routes of a virtual host that has 8 or more
-(`hcm/src/router/index.rs`), as [envoyproxy/envoy#41191](https://github.com/envoyproxy/envoy/issues/41191)
-asks for: each route is kept under one thing a request must have to match it, which is its exact
-path, the text its prefix, regex or URI template starts with, or the value of a header or query
-parameter it matches exactly, whichever fewest of the other routes share. A request is tried only
-against the routes its own path, headers and query lead to, in the routes' order, so the route it
-gets is the one that trying every route would give it, and no configuration is needed. With a
-thousand routes a request costs what it costs with a few.
-
 ## Configuration
 
 The configuration is Envoy's `HttpConnectionManager`, unchanged: move the HTTP connection manager's
@@ -202,29 +190,10 @@ fails if it differs then too, and is only named if it does not.
 
 ### Iterating
 
-Building Envoy is the slow part, and a change to HCM v2 does not need it.
+```sh
+# The compat suite against a cached Envoy binary, rebuilt only when the fork's C++ changes.
+ENVOY_BIN=$(testing/compat/envoy-bin.sh) cargo test -p hcm_v2_compat
 
-- The compat suite takes about a minute, against an Envoy binary that changes only when the
-  fork's C++ does. `testing/compat/envoy-bin.sh` prints the path of one built from the fork's
-  checkout (`~/envoy`, or `ENVOY_SRC`). It keeps the binary by the trees of the directories Envoy
-  is built from, so it builds with Bazel only when one of them changed, and not when the fork
-  only bumps HCM v2:
-
-  ```sh
-  ENVOY_BIN=$(testing/compat/envoy-bin.sh) cargo test -p hcm_v2_compat
-  ```
-
-- New behavior is tested here, in the unit tests and the compat suite, where a case is a few
-  lines and is compared with the HTTP connection manager. The fork's
-  `//test/extensions/dynamic_modules/hcm_v2:integration_test` shows that HCM v2 linked into Envoy
-  statically works under Envoy's own test framework; it does not need a case for each behavior.
-- The fork's test runs against a checkout of this repository, with nothing pushed and no pin
-  bumped. This repository's `BUILD.bazel` is what Envoy's build uses of it:
-
-  ```sh
-  bazel test -c opt --override_repository=hcm_v2=$HOME/hcmv2 //test/extensions/dynamic_modules/hcm_v2:integration_test
-  ```
-
-  Once Envoy is built, the first such run takes a few minutes (2.5 on a 16-core Ryzen 9 9955HX)
-  and a run after a change here half a minute. The pin in the fork's `MODULE.bazel` is bumped once
-  for a batch of commits.
+# The fork's test against this checkout, with nothing pushed and no pin bumped.
+bazel test -c opt --override_repository=hcm_v2=$HOME/hcmv2 //test/extensions/dynamic_modules/hcm_v2:integration_test
+```
