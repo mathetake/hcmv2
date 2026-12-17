@@ -96,20 +96,61 @@ fn static_entry(name: &[u8], value: &[u8]) -> Option<usize> {
 
 /// The index of the first static entry named `name`, if there is one.
 fn static_name(name: &[u8]) -> Option<usize> {
-  if name.first() == Some(&b':') {
-    return Some(match name {
-      b":authority" => 1,
-      b":method" => 2,
-      b":path" => 4,
-      b":scheme" => 6,
-      b":status" => 8,
-      _ => return None,
-    });
-  }
-  STATIC[14 ..]
-    .iter()
-    .position(|(n, _)| *n == name)
-    .map(|i| i + 15)
+  Some(match name {
+    b":authority" => 1,
+    b":method" => 2,
+    b":path" => 4,
+    b":scheme" => 6,
+    b":status" => 8,
+    b"accept-charset" => 15,
+    b"accept-encoding" => 16,
+    b"accept-language" => 17,
+    b"accept-ranges" => 18,
+    b"accept" => 19,
+    b"access-control-allow-origin" => 20,
+    b"age" => 21,
+    b"allow" => 22,
+    b"authorization" => 23,
+    b"cache-control" => 24,
+    b"content-disposition" => 25,
+    b"content-encoding" => 26,
+    b"content-language" => 27,
+    b"content-length" => 28,
+    b"content-location" => 29,
+    b"content-range" => 30,
+    b"content-type" => 31,
+    b"cookie" => 32,
+    b"date" => 33,
+    b"etag" => 34,
+    b"expect" => 35,
+    b"expires" => 36,
+    b"from" => 37,
+    b"host" => 38,
+    b"if-match" => 39,
+    b"if-modified-since" => 40,
+    b"if-none-match" => 41,
+    b"if-range" => 42,
+    b"if-unmodified-since" => 43,
+    b"last-modified" => 44,
+    b"link" => 45,
+    b"location" => 46,
+    b"max-forwards" => 47,
+    b"proxy-authenticate" => 48,
+    b"proxy-authorization" => 49,
+    b"range" => 50,
+    b"referer" => 51,
+    b"refresh" => 52,
+    b"retry-after" => 53,
+    b"server" => 54,
+    b"set-cookie" => 55,
+    b"strict-transport-security" => 56,
+    b"transfer-encoding" => 57,
+    b"user-agent" => 58,
+    b"vary" => 59,
+    b"via" => 60,
+    b"www-authenticate" => 61,
+    _ => return None,
+  })
 }
 
 /// An entry of a dynamic table: its name and value in one allocation.
@@ -364,9 +405,66 @@ fn indexing(name: &[u8], value: &[u8], max: usize) -> Indexing {
   }
 }
 
+/// A tag of `s` by which it is told from most others without reading them: of its length and
+/// its first and last eight bytes, so of all of it if it is no longer than those.
+#[inline]
+fn tag(s: &[u8]) -> u32 {
+  let n = s.len();
+  let (first, last) = if n >= 8 {
+    (
+      u64::from_le_bytes(s[.. 8].try_into().unwrap()),
+      u64::from_le_bytes(s[n - 8 ..].try_into().unwrap()),
+    )
+  } else if n >= 4 {
+    (
+      u64::from(u32::from_le_bytes(s[.. 4].try_into().unwrap())),
+      u64::from(u32::from_le_bytes(s[n - 4 ..].try_into().unwrap())),
+    )
+  } else if n > 0 {
+    (
+      u64::from(s[0]) | u64::from(s[n / 2]) << 8,
+      u64::from(s[n - 1]),
+    )
+  } else {
+    (0, 0)
+  };
+  let mixed = (first ^ last.rotate_left(29) ^ (n as u64) << 56).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+  (mixed >> 32) as u32
+}
+
+/// The first index of `tags` that holds `tag` and that `is` takes.
+#[inline]
+fn find(tags: &[u32], tag: u32, mut is: impl FnMut(usize) -> bool) -> Option<usize> {
+  let (chunks, rest) = tags.as_chunks::<16>();
+  for (c, chunk) in chunks.iter().enumerate() {
+    // A chunk is compared whole, which the compiler does with vector instructions, and most
+    // chunks do not hold the tag.
+    if !chunk.iter().fold(false, |any, &t| any | (t == tag)) {
+      continue;
+    }
+    for (i, &t) in chunk.iter().enumerate() {
+      if t == tag && is(c * 16 + i) {
+        return Some(c * 16 + i);
+      }
+    }
+  }
+  let from = chunks.len() * 16;
+  for (i, &t) in rest.iter().enumerate() {
+    if t == tag && is(from + i) {
+      return Some(from + i);
+    }
+  }
+  None
+}
+
 /// What writes the header blocks the peer reads.
 pub struct Encoder {
   table: Table,
+  /// The [`tag`] of each entry's name, in the table's order: a header is looked for among these,
+  /// and only an entry whose tag is the header's is read.
+  names: Vec<u32>,
+  /// A tag of each entry's name and value, likewise.
+  fields: Vec<u32>,
   /// The table sizes the next block must announce: the smallest since the last block, and the
   /// last.
   pending: Option<(usize, usize)>,
@@ -379,6 +477,8 @@ impl Default for Encoder {
   fn default() -> Self {
     Self {
       table: Table::new(ENCODER_TABLE),
+      names: Vec::new(),
+      fields: Vec::new(),
       pending: None,
     }
   }
@@ -407,6 +507,14 @@ impl Encoder {
     }
     write_int(out, last, 5, 0x20);
     self.table.resize(last);
+    self.follow();
+  }
+
+  /// Leaves the tags of the entries the table still has, which are its newest.
+  fn follow(&mut self) {
+    let entries = self.table.entries.len();
+    self.names.truncate(entries);
+    self.fields.truncate(entries);
   }
 
   /// Writes one header of the block `out` holds.
@@ -414,15 +522,17 @@ impl Encoder {
     if let Some(i) = static_entry(name, value) {
       return write_int(out, i, 7, 0x80);
     }
-    let mut named = static_name(name);
-    for (i, e) in self.table.entries.iter().enumerate() {
-      if e.name() == name {
-        if e.value() == value {
-          return write_int(out, 62 + i, 7, 0x80);
-        }
-        named = named.or(Some(62 + i));
-      }
+    let entries = &self.table.entries;
+    let name_tag = tag(name);
+    let field_tag = name_tag ^ tag(value).rotate_left(16);
+    let field = find(&self.fields, field_tag, |i| {
+      entries[i].name() == name && entries[i].value() == value
+    });
+    if let Some(i) = field {
+      return write_int(out, 62 + i, 7, 0x80);
     }
+    let named = static_name(name)
+      .or_else(|| find(&self.names, name_tag, |i| entries[i].name() == name).map(|i| 62 + i));
     let how = indexing(name, value, self.table.max);
     let (n, first) = match how {
       Indexing::Index => (6, 0x40),
@@ -439,6 +549,9 @@ impl Encoder {
     write_string(out, value);
     if how == Indexing::Index {
       self.table.insert(Entry::new(name, value));
+      self.names.insert(0, name_tag);
+      self.fields.insert(0, field_tag);
+      self.follow();
     }
   }
 }
@@ -1224,6 +1337,147 @@ mod tests {
     let second = round_trip(&mut e, &mut d, &headers);
     assert!(second < first - 20, "{second} vs {first}");
     assert_eq!(e.table.size, d.table.size);
+  }
+
+  #[test]
+  fn a_static_name_is_the_first_entry_of_that_name() {
+    for (name, _) in STATIC {
+      let first = STATIC.iter().position(|(n, _)| n == &name).unwrap() + 1;
+      assert_eq!(static_name(name), Some(first), "{}", name.escape_ascii());
+      // Not what starts with it or what it starts with.
+      assert_eq!(static_name(&name[.. name.len() - 1]), None);
+      assert_eq!(static_name(&[name, b"e"].concat()), None);
+    }
+    for name in [&b""[..], b"x-custom", b":protocol", b"Server"] {
+      assert_eq!(static_name(name), None);
+    }
+  }
+
+  /// What the encoder writes for a header: by a search of the whole of each table.
+  fn by_search(e: &Encoder, name: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(i) = STATIC
+      .iter()
+      .position(|&(n, v)| n == name && v == value && !v.is_empty())
+    {
+      write_int(&mut out, i + 1, 7, 0x80);
+      return out;
+    }
+    let mut named = STATIC.iter().position(|(n, _)| *n == name).map(|i| i + 1);
+    for (i, entry) in e.table.entries.iter().enumerate() {
+      if entry.name() == name {
+        if entry.value() == value {
+          write_int(&mut out, 62 + i, 7, 0x80);
+          return out;
+        }
+        named = named.or(Some(62 + i));
+      }
+    }
+    let (n, first) = match indexing(name, value, e.table.max) {
+      Indexing::Index => (6, 0x40),
+      Indexing::Not => (4, 0),
+      Indexing::Never => (4, 0x10),
+    };
+    match named {
+      Some(i) => write_int(&mut out, i, n, first),
+      None => {
+        out.push(first);
+        write_string(&mut out, name);
+      },
+    }
+    write_string(&mut out, value);
+    out
+  }
+
+  #[test]
+  fn the_encoder_finds_in_its_table_what_a_search_of_it_does() {
+    let mut seed = 11u64;
+    let mut rnd = move || {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      seed
+    };
+    // Names and values of which many have one length, or differ only past their first and last
+    // bytes, so that their tags are the same.
+    let mut names: Vec<String> = [
+      ":status",
+      "content-type",
+      "server",
+      "date",
+      "content-length",
+      "set-cookie",
+      "x",
+      "xy",
+      "x-a",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut values: Vec<String> = ["", "200", "404", "envoy", "text/plain", "0", "ab"]
+      .map(String::from)
+      .to_vec();
+    for i in 0 .. 30 {
+      names.push(format!("x-tenant-{i}"));
+      names.push(format!("x-prefix-{i:04}-suffix-x"));
+      values.push(format!("value-{i}"));
+      values.push(format!("the-start-{i:04}-and-the-end"));
+      values.push("v".repeat(i * 9));
+    }
+    let mut e = Encoder::default();
+    let mut d = Decoder::new(4096);
+    let (mut indexed, mut named, mut evicted) = (0, 0, 0);
+    for _ in 0 .. 3000 {
+      if rnd() % 50 == 0 {
+        e.set_limit([0, 64, 100, 300, 1000, 4096, 1 << 20][(rnd() % 7) as usize]);
+      }
+      let mut block = Vec::new();
+      e.begin(&mut block);
+      let mut headers = Vec::new();
+      for _ in 0 .. rnd() % 12 {
+        // Half are of a few that repeat, so that the table has them.
+        let (name, value) = if rnd() % 2 == 0 {
+          let i = (rnd() % 40) as usize;
+          (i * 5 % names.len(), i * 7 % values.len())
+        } else {
+          (
+            (rnd() % names.len() as u64) as usize,
+            (rnd() % values.len() as u64) as usize,
+          )
+        };
+        let (name, value) = (&names[name], &values[value]);
+        let expected = by_search(&e, name.as_bytes(), value.as_bytes());
+        let (from, entries) = (block.len(), e.table.entries.len());
+        e.encode(name.as_bytes(), value.as_bytes(), &mut block);
+        assert_eq!(block[from ..], expected, "{name}: {value}");
+        indexed += usize::from(expected[0] >= 0x80 + 62);
+        named += usize::from((0x40 + 62 .. 0x80).contains(&expected[0]));
+        evicted += usize::from(e.table.entries.len() < entries);
+        headers.push((name.clone(), value.clone()));
+        // The tags are those of the entries.
+        assert_eq!(e.names.len(), e.table.entries.len());
+        assert_eq!(e.fields.len(), e.table.entries.len());
+        for (i, entry) in e.table.entries.iter().enumerate() {
+          assert_eq!(e.names[i], tag(entry.name()));
+          assert_eq!(
+            e.fields[i],
+            tag(entry.name()) ^ tag(entry.value()).rotate_left(16)
+          );
+        }
+      }
+      assert_eq!(decoded(&mut d, &block), headers);
+      assert_eq!(e.table.size, d.table.size);
+    }
+    // Each way a header is written came up, and entries went.
+    assert!(
+      indexed > 500 && named > 500 && evicted > 100,
+      "{indexed} {named} {evicted}"
+    );
+    // Names with one tag are told apart.
+    assert_eq!(
+      tag(b"x-prefix-0001-suffix-x"),
+      tag(b"x-prefix-0002-suffix-x")
+    );
+    assert_ne!(tag(b"x-tenant-1"), tag(b"x-tenant-2"));
   }
 
   #[test]
