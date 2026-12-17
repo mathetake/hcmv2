@@ -963,6 +963,7 @@ impl Http2Server {
       pseudo: &mut pseudo,
       cookies: &mut cookies,
       spans: [None; 5],
+      order: SmallVec::new(),
       regular: false,
       malformed: false,
       size: 0,
@@ -1898,6 +1899,8 @@ struct RequestSink<'a> {
   cookies: &'a mut Vec<u8>,
   /// Where each pseudo-header's value is in `pseudo`.
   spans: [Option<(usize, usize)>; 5],
+  /// The pseudo-headers in the order they came, which they keep in `headers`.
+  order: SmallVec<[usize; 5]>,
   /// A regular header came, so the pseudo-headers are in `headers`.
   regular: bool,
   malformed: bool,
@@ -1931,6 +1934,7 @@ impl RequestSink<'_> {
         return;
       }
       self.spans[slot] = Some((self.pseudo.len(), value.len()));
+      self.order.push(slot);
       self.pseudo.extend_from_slice(value);
       return;
     }
@@ -1975,7 +1979,8 @@ impl RequestSink<'_> {
     self.spans[slot].map(|(at, len)| &self.pseudo[at .. at + len])
   }
 
-  /// Checks the pseudo-headers as `h2` does, and puts them first in `headers`.
+  /// Checks the pseudo-headers as `h2` does, and puts them first in `headers`, in the order they
+  /// came, as Envoy's codec has them.
   fn pseudo_headers(&mut self) {
     let Some(method) = self.span(METHOD) else {
       self.malformed = true;
@@ -2005,26 +2010,21 @@ impl RequestSink<'_> {
     let pseudo = std::mem::take(self.pseudo);
     let get = |slot: usize| self.spans[slot].map(|(at, len)| &pseudo[at .. at + len]);
     let headers = &mut self.headers;
-    headers.add(
-      b":method",
-      if upgrade {
-        b"GET"
-      } else {
-        method_of(&pseudo, self.spans[METHOD])
-      },
-    );
-    if let Some(s) = get(SCHEME) {
-      headers.add(b":scheme", s);
-    }
-    if let Some(a) = get(AUTHORITY) {
-      headers.add(b":authority", a);
-    }
-    if let Some(p) = get(PROTOCOL).filter(|_| !upgrade) {
-      headers.add(b":protocol", p);
-    }
-    if let Some(p) = get(PATH).and_then(path_of) {
-      if upgrade || !connect || p != b"/" {
-        headers.add(b":path", p);
+    for &slot in &self.order {
+      let Some(value) = get(slot) else {
+        continue;
+      };
+      match slot {
+        METHOD => headers.add(b":method", if upgrade { b"GET" } else { value }),
+        SCHEME => headers.add(b":scheme", value),
+        AUTHORITY => headers.add(b":authority", value),
+        PROTOCOL if !upgrade => headers.add(b":protocol", value),
+        PATH => {
+          if let Some(p) = path_of(value).filter(|p| upgrade || !connect || *p != b"/") {
+            headers.add(b":path", p);
+          }
+        },
+        _ => {},
       }
     }
     *self.pseudo = pseudo;
@@ -2052,10 +2052,6 @@ impl RequestSink<'_> {
       content_length: self.content_length,
     }
   }
-}
-
-fn method_of(pseudo: &[u8], span: Option<(usize, usize)>) -> &[u8] {
-  span.map_or(&[][..], |(at, len)| &pseudo[at .. at + len])
 }
 
 fn parse_u64(v: &[u8]) -> Option<u64> {
@@ -2858,7 +2854,7 @@ mod tests {
   }
 
   #[test]
-  fn requests_come_up_with_their_pseudo_headers_first() {
+  fn requests_come_up_with_their_pseudo_headers_first_in_the_order_they_came() {
     let mut r = Raw::new();
     r.request(
       1,
@@ -2893,10 +2889,10 @@ mod tests {
       })
       .collect();
     let want: Vec<(String, String)> = [
-      (":method", "GET"),
-      (":scheme", "https"),
-      (":authority", "h"),
       (":path", "/a?b"),
+      (":authority", "h"),
+      (":scheme", "https"),
+      (":method", "GET"),
       ("x", "1"),
       ("te", "trailers"),
       ("cookie", "a=1; b=2"),
@@ -2994,9 +2990,9 @@ mod tests {
         ]),
         s(&[
           (":method", "CONNECT"),
+          (":protocol", "bytestream"),
           (":scheme", "http"),
-          (":authority", "h"),
-          (":protocol", "bytestream")
+          (":authority", "h")
         ]),
       ]
     );
