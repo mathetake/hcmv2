@@ -10,8 +10,9 @@
 use smallvec::SmallVec;
 
 #[derive(Clone, Copy, Debug)]
-/// A header in the buffer. Its `tag` is the length of the name, then the name's first byte, so
-/// that a lookup passes over most names without reading them.
+/// A header in the buffer. Its `tag` is the length of the name, then whether it is a
+/// pseudo-header and a mix of three of its bytes, so that a lookup passes over most names
+/// without reading them.
 struct Entry {
   key: u32,
   tag: u32,
@@ -25,11 +26,24 @@ impl Entry {
   }
 }
 
-/// The `tag` of a name, which is stored lower-cased.
+/// The bit of a `tag` that pseudo-headers have.
+const PSEUDO: u32 = 0x80;
+
+/// The `tag` of a name in any case. The first, middle and last bytes of the name go into it:
+/// names of one length that a configuration numbers, such as `x-tenant-1` and `x-tenant-2`, or
+/// that share a prefix, mostly differ in one of them, and a lookup among them then reads no name
+/// but its own.
 #[inline]
 fn tag_of(name: &[u8]) -> u32 {
   debug_assert!(name.len() < 1 << 24);
-  (name.len() as u32) << 8 | u32::from(name.first().map_or(0, u8::to_ascii_lowercase))
+  let Some((&first, &last)) = name.first().zip(name.last()) else {
+    return 0;
+  };
+  // A letter's two cases differ in this bit alone, and the names compared are in either case.
+  let fold = |b: u8| b | 0x20;
+  let mix = fold(first) ^ fold(last).rotate_left(3) ^ fold(name[name.len() / 2]).rotate_left(5);
+  let pseudo = if first == b':' { PSEUDO } else { 0 };
+  (name.len() as u32) << 8 | pseudo | u32::from(mix & 0x7f)
 }
 
 /// The bit of [`HeaderMap`]'s `present` for names with `tag`.
@@ -244,7 +258,7 @@ impl HeaderMap {
     self
       .entries
       .iter()
-      .position(|e| e.tag & 0xff != u32::from(b':'))
+      .position(|e| e.tag & PSEUDO == 0)
       .unwrap_or(self.entries.len())
   }
 
@@ -277,7 +291,7 @@ impl HeaderMap {
     self.room_for_entry();
     self.present |= bit(entry.tag);
     // Pseudo-headers mostly come before the others, which they otherwise go ahead of.
-    let pseudo = |e: &Entry| e.tag & 0xff == u32::from(b':');
+    let pseudo = |e: &Entry| e.tag & PSEUDO != 0;
     if key.first() == Some(&b':') && !self.entries.last().is_none_or(pseudo) {
       let at = self.pseudo_end();
       self.entries.insert(at, entry);
@@ -507,6 +521,17 @@ impl HeaderMap {
       .filter(|e| self.matches(e, tag, key))
       .map(|e| self.value_of(e))
       .collect()
+  }
+
+  /// The values of the headers `key` names, in order, without a vector of them: what looks at
+  /// each value once, as a route's header matchers do for every request, allocates nothing.
+  pub fn values<'a>(&'a self, key: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+    let tag = tag_of(key);
+    self
+      .scanned(tag)
+      .iter()
+      .filter(move |e| self.matches(e, tag, key))
+      .map(|e| self.value_of(e))
   }
 
   /// [`HeaderMap::get_all`], without allocating for the first two.
@@ -935,6 +960,7 @@ mod tests {
     h.add(b"x-foo", b"3");
     for key in [&b"x-foo"[..], b"X-Bar", b"x-missing"] {
       assert_eq!(h.get_all_inline(key).as_slice(), h.get_all(key).as_slice());
+      assert_eq!(h.values(key).collect::<Vec<_>>(), h.get_all(key));
     }
     assert!(h.get_all_inline(b"x-foo").spilled(), "a third value spills");
   }
@@ -1014,6 +1040,29 @@ mod tests {
         assert_eq!(h.nth_and_count(n, 0), (all.first().copied(), all.len()));
       }
     }
+  }
+
+  #[test]
+  fn tags_tell_numbered_names_apart_in_any_case() {
+    for name in [&b"x-tenant-7"[..], b":path", b"a", b"te", b"Content-Length"] {
+      assert_eq!(tag_of(name), tag_of(&name.to_ascii_uppercase()));
+      assert_eq!(tag_of(name), tag_of(&name.to_ascii_lowercase()));
+      assert_eq!(tag_of(name) >> 8, name.len() as u32);
+      assert_eq!(tag_of(name) & PSEUDO != 0, name[0] == b':');
+    }
+    assert_eq!(tag_of(b""), 0);
+    let tags: std::collections::BTreeSet<u32> = (0 .. 10)
+      .map(|i| tag_of(format!("x-m-{i}").as_bytes()))
+      .collect();
+    assert_eq!(tags.len(), 10);
+    // A regular header is not taken for a pseudo-header, whatever its bytes mix to.
+    let mut h = HeaderMap::new();
+    h.add(b"x-first", b"1");
+    h.add(b":path", b"/");
+    h.add(b"\xff\xff\xff", b"2");
+    h.add(b":method", b"GET");
+    let names: Vec<&[u8]> = h.iter().map(|(n, _)| n).collect();
+    assert_eq!(names[.. 2], [&b":path"[..], b":method"]);
   }
 
   #[test]

@@ -870,10 +870,72 @@ fn header_matcher_variants() {
 }
 
 #[test]
+fn a_regex_is_ruled_out_by_the_text_its_matches_start_with() {
+  let re = |pattern: &str| {
+    full_regex(&with(|m: &mut RegexMatcher| m.regex = pattern.to_string())).unwrap()
+  };
+  // What a pattern's prefix rules out, the pattern does not match either.
+  for (pattern, inputs) in [
+    (
+      "/vc012/.*",
+      &["/vc012/x", "/vc013/x", "/vc012", "", "/"][..],
+    ),
+    ("value-[0-9]+", &["value-12", "value-", "valu", "other-1"]),
+    ("ab*", &["a", "abbb", "b", ""]),
+    ("ab?c", &["ac", "abc", "bc"]),
+    ("ab+", &["ab", "abb", "a"]),
+    ("ab{0,2}c", &["ac", "abbc", "abbbc"]),
+    ("a|b", &["a", "b", "c"]),
+    ("abc|abd", &["abc", "abd", "ab"]),
+    ("(?i)abc", &["ABC", "abc", "abd"]),
+    ("ab(?i)c", &["abC", "ABC"]),
+    ("(?:ab)c", &["abc", "ab"]),
+    ("a.c", &["abc", "a.c", "ac"]),
+    ("a\\.c", &["a.c", "abc"]),
+    ("", &["", "a"]),
+    ("plain", &["plain", "plai", "plainer"]),
+    ("é+", &["é", "éé", "e"]),
+  ] {
+    let (full, plain) = (
+      re(pattern),
+      Regex::new(&format!("^(?:{pattern})$")).unwrap(),
+    );
+    for input in inputs {
+      assert_eq!(
+        full.is_match(input),
+        plain.is_match(input),
+        "{pattern}: {input}"
+      );
+      assert_eq!(
+        full.is_match_bytes(input.as_bytes()),
+        plain.is_match(input),
+        "{pattern}: {input}"
+      );
+    }
+  }
+  // Bytes that are not UTF-8 match as their lossy text does.
+  assert!(re("ab.*").is_match_bytes(b"ab\xff"));
+  assert!(!re("ab.*").is_match_bytes(b"a\xffb"));
+  assert!(StringMatcher::Regex(re("/vc1/.*")).matches(b"/vc1/x"));
+  assert!(!StringMatcher::Regex(re("/vc1/.*")).matches(b"/vc2/x"));
+}
+
+#[test]
 fn query_parameter_parsing() {
-  let q = |p: &str| query_params(p.as_bytes());
+  let q = |p: &str| {
+    let params = matcher::query_params(p.as_bytes());
+    let pairs: Vec<(String, String)> = query_pairs(p)
+      .iter()
+      .map(|(k, v)| (k.to_string(), v.to_string()))
+      .collect();
+    assert_eq!(params, pairs, "{p}");
+    params
+  };
   assert!(q("/a").is_empty());
   assert!(q("/a?").is_empty());
+  assert_eq!(q("/a?&"), vec![(String::new(), String::new())]);
+  assert_eq!(q("/a?x=1&"), vec![("x".into(), "1".into())]);
+  assert_eq!(q("/a?x=1&&").len(), 2);
   assert_eq!(
     q("/a?x=1&y"),
     vec![("x".into(), "1".into()), ("y".into(), String::new())]

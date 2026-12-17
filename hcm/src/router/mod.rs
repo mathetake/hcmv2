@@ -55,7 +55,7 @@ use matcher::{
   cookies,
   full_regex,
   headers_match,
-  query_params,
+  query_pairs,
   CookieMatcher,
   FilterStateMatcher,
   HeaderMatcher,
@@ -78,10 +78,10 @@ const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 pub struct RouteTable {
   vhosts: Vec<VirtualHost>,
   exact: HashMap<String, usize>,
-  /// `*suffix` domains, longest first.
-  suffixes: Vec<(String, usize)>,
-  /// `prefix*` domains, longest first.
-  prefixes: Vec<(String, usize)>,
+  /// `*suffix` domains.
+  suffixes: Wildcards,
+  /// `prefix*` domains.
+  prefixes: Wildcards,
   default: Option<usize>,
   ignore_port: bool,
   ignore_path_parameters: bool,
@@ -96,6 +96,39 @@ pub struct RouteTable {
   mirrors: Vec<mirror::MirrorPolicy>,
   /// `internal_only_headers`, lowercased.
   internal_only_headers: Vec<Vec<u8>>,
+}
+
+/// The wildcard domains of one kind, by the length of what they have besides the `*`, longest
+/// first: `findWildcardVirtualHost` looks a host up once for each length, however many domains
+/// there are.
+#[derive(Default)]
+struct Wildcards(Vec<(usize, Domains)>);
+
+/// Virtual hosts by the text of their domains.
+type Domains = HashMap<Box<[u8]>, usize>;
+
+impl Wildcards {
+  /// Adds a domain's text for a virtual host, unless the text is there already.
+  fn insert(&mut self, text: &str, vhost: usize) -> bool {
+    let at = match self.0.binary_search_by(|(len, _)| text.len().cmp(len)) {
+      Ok(at) => at,
+      Err(at) => {
+        self.0.insert(at, (text.len(), HashMap::new()));
+        at
+      },
+    };
+    self.0[at].1.insert(text.as_bytes().into(), vhost).is_none()
+  }
+
+  /// The virtual host of the longest domain whose text is the `part` of that length of `host`,
+  /// which is longer than the text.
+  fn find<'a>(&self, host: &'a [u8], part: impl Fn(usize) -> &'a [u8]) -> Option<usize> {
+    self
+      .0
+      .iter()
+      .filter(|(len, _)| *len < host.len())
+      .find_map(|(len, domains)| domains.get(part(*len)).copied())
+  }
 }
 
 /// The route table, which RDS updates replace; a stream keeps the table it started with.
@@ -251,7 +284,7 @@ pub struct ConnectionMatch {
 enum PathMatcher {
   Prefix(String),
   Path(String),
-  Regex(Regex),
+  Regex(matcher::FullRegex),
   SeparatedPrefix(String),
   Template(Box<uri_template::PathTemplate>),
   /// `connect_matcher`: `CONNECT` requests, and `CONNECT-UDP` upgrades.
@@ -740,8 +773,8 @@ impl RouteTable {
     let mut table = Self {
       vhosts: Vec::new(),
       exact: HashMap::new(),
-      suffixes: Vec::new(),
-      prefixes: Vec::new(),
+      suffixes: Wildcards::default(),
+      prefixes: Wildcards::default(),
       default: None,
       ignore_port: rc.ignore_port_in_host_matching,
       host_header: if rc.vhost_header.is_empty() {
@@ -786,12 +819,6 @@ impl RouteTable {
       table.vhosts.iter().flat_map(|v| &v.routes).any(
         |r| matches!(&r.action, RouteActionKind::Forward(f) if f.max_stream_duration.is_some()),
       );
-    table
-      .suffixes
-      .sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
-    table
-      .prefixes
-      .sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
     Ok(table)
   }
 
@@ -810,15 +837,13 @@ impl RouteTable {
       }
       self.default = Some(index);
     } else if let Some(suffix) = domain.strip_prefix('*') {
-      if self.suffixes.iter().any(|(s, _)| s == suffix) {
+      if !self.suffixes.insert(suffix, index) {
         return duplicate();
       }
-      self.suffixes.push((suffix.to_string(), index));
     } else if let Some(prefix) = domain.strip_suffix('*') {
-      if self.prefixes.iter().any(|(p, _)| p == prefix) {
+      if !self.prefixes.insert(prefix, index) {
         return duplicate();
       }
-      self.prefixes.push((prefix.to_string(), index));
     } else if self.exact.insert(domain.to_string(), index).is_some() {
       return duplicate();
     }
@@ -826,7 +851,7 @@ impl RouteTable {
   }
 
   fn virtual_host(&self, headers: &HeaderMap) -> Option<usize> {
-    if self.exact.is_empty() && self.suffixes.is_empty() && self.prefixes.is_empty() {
+    if self.exact.is_empty() && self.suffixes.0.is_empty() && self.prefixes.0.is_empty() {
       return self.default;
     }
     let raw = headers.get(&self.host_header)?;
@@ -846,17 +871,12 @@ impl RouteTable {
     if let Some(&i) = self.exact.get(host) {
       return Some(i);
     }
-    for (suffix, i) in &self.suffixes {
-      if host.len() > suffix.len() && host.ends_with(suffix.as_str()) {
-        return Some(*i);
-      }
-    }
-    for (prefix, i) in &self.prefixes {
-      if host.len() > prefix.len() && host.starts_with(prefix.as_str()) {
-        return Some(*i);
-      }
-    }
-    self.default
+    let host = host.as_bytes();
+    self
+      .suffixes
+      .find(host, |len| &host[host.len() - len ..])
+      .or_else(|| self.prefixes.find(host, |len| &host[.. len]))
+      .or(self.default)
   }
 
   /// The route of a request with these headers. `random` picks among weighted clusters and
@@ -929,12 +949,14 @@ impl RouteTable {
       Some(p) if self.ignore_path_parameters => Some(remove_path_parameters(p)),
       _ => None,
     };
-    let folded = std::cell::OnceCell::new();
+    let (folded, query, cookies) = Default::default();
     let request_path = RequestPath {
       full: full.as_deref(),
       stripped,
       path: params_removed.as_deref().or(stripped),
       folded: &folded,
+      query: &query,
+      cookies: &cookies,
     };
     let matches =
       |i: &usize| vh.routes[*i].matches(headers, &request_path, random, connection, stream);
@@ -2281,10 +2303,10 @@ impl Route {
     })
   }
 
-  fn matches(
+  fn matches<'a>(
     &self,
-    headers: &HeaderMap,
-    request_path: &RequestPath,
+    headers: &'a HeaderMap,
+    request_path: &RequestPath<'a, '_>,
     random: u64,
     connection: ConnectionMatch,
     stream: StreamMatch,
@@ -2345,14 +2367,14 @@ impl Route {
       return false;
     }
     if !self.query_parameters.is_empty() {
-      let params = query_params(full_path.as_bytes());
-      if !self.query_parameters.iter().all(|m| m.matches(&params)) {
+      let params = request_path.query.get_or_init(|| query_pairs(full_path));
+      if !self.query_parameters.iter().all(|m| m.matches(params)) {
         return false;
       }
     }
     if !self.cookies.is_empty() {
-      let cookies = cookies(headers);
-      if !self.cookies.iter().all(|m| m.matches(&cookies)) {
+      let cookies = request_path.cookies.get_or_init(|| cookies(headers));
+      if !self.cookies.iter().all(|m| m.matches(cookies)) {
         return false;
       }
     }
@@ -2745,7 +2767,7 @@ fn strip_query(path: &str) -> &str {
 }
 
 /// A request's path, worked out once for all the routes that try it.
-struct RequestPath<'a> {
+struct RequestPath<'a, 'c> {
   /// With its query.
   full: Option<&'a str>,
   /// Without its query.
@@ -2754,7 +2776,11 @@ struct RequestPath<'a> {
   /// ignored.
   path: Option<&'a str>,
   /// `path` in lower case, once a route needs it.
-  folded: &'a std::cell::OnceCell<Cow<'a, str>>,
+  folded: &'c std::cell::OnceCell<Cow<'a, str>>,
+  /// The query parameters of `full`, once a route matches them.
+  query: &'c std::cell::OnceCell<matcher::QueryPairs<'a>>,
+  /// The request's cookies, once a route matches them.
+  cookies: &'c std::cell::OnceCell<Vec<(&'a [u8], &'a [u8])>>,
 }
 
 #[cfg(test)]

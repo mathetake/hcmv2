@@ -295,30 +295,31 @@ impl Filter {
       }
       routes
     });
-    let levels: Vec<&Mutations> = std::iter::once(&self.config.mutations)
-      .chain(routes.iter().filter_map(|r| r.downcast_ref::<Mutations>()))
-      .filter(|m| !m.is_empty(kind))
-      .collect();
-    if levels.is_empty() {
+    let levels = || {
+      std::iter::once(&self.config.mutations)
+        .chain(routes.iter().filter_map(|r| r.downcast_ref::<Mutations>()))
+        .filter(|m| !m.is_empty(kind))
+    };
+    if levels().next().is_none() {
       return;
     }
-    let Some(mut target) = cb.headers(kind).cloned() else {
+    // The headers leave the stream while the levels change them, as nothing else of the stream
+    // is theirs to change meanwhile: no copy of them, or of the others the formats read.
+    let Some(mut target) = cb.headers_mut(kind).map(std::mem::take) else {
       return;
     };
     {
-      let other = |k: HeaderKind| cb.headers(k).filter(|_| k != kind).cloned();
-      let request = other(HeaderKind::RequestHeaders);
-      let response = match kind {
-        HeaderKind::ResponseTrailers => other(HeaderKind::ResponseHeaders),
-        _ => None,
-      };
+      let other = |k: HeaderKind| cb.headers(k).filter(|_| k != kind);
       let base = Context {
-        request_headers: request.as_ref(),
-        response_headers: response.as_ref(),
+        request_headers: other(HeaderKind::RequestHeaders),
+        response_headers: match kind {
+          HeaderKind::ResponseTrailers => other(HeaderKind::ResponseHeaders),
+          _ => None,
+        },
         info: cb.stream_info().unwrap_or_default(),
         ..Context::default()
       };
-      for m in levels {
+      for m in levels() {
         m.mutate(&mut target, kind, &base);
       }
     }

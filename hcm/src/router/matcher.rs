@@ -30,8 +30,62 @@ use regex::Regex;
 use std::borrow::Cow;
 
 /// A regex that must match the whole input, as RE2's `FullMatch`.
-pub fn full_regex(m: &RegexMatcher) -> Result<Regex, String> {
-  Regex::new(&format!("^(?:{})$", m.regex)).map_err(|e| format!("invalid regex '{}': {e}", m.regex))
+pub fn full_regex(m: &RegexMatcher) -> Result<FullRegex, String> {
+  let re = Regex::new(&format!("^(?:{})$", m.regex))
+    .map_err(|e| format!("invalid regex '{}': {e}", m.regex))?;
+  Ok(FullRegex {
+    prefix: literal_prefix(&m.regex).into(),
+    re,
+  })
+}
+
+/// A regex that matches whole inputs, with the text all of them start with. A list of routes or
+/// virtual clusters often has a regex each, of which a request matches one: the others are ruled
+/// out by their first characters, without running them.
+#[derive(Debug, Clone)]
+pub struct FullRegex {
+  prefix: Box<str>,
+  re: Regex,
+}
+
+impl FullRegex {
+  pub fn is_match(&self, input: &str) -> bool {
+    input.starts_with(&*self.prefix) && self.re.is_match(input)
+  }
+
+  /// `is_match` for bytes, which match as their lossy UTF-8 does.
+  pub fn is_match_bytes(&self, input: &[u8]) -> bool {
+    input.starts_with(self.prefix.as_bytes()) && self.re.is_match(&String::from_utf8_lossy(input))
+  }
+}
+
+impl std::ops::Deref for FullRegex {
+  type Target = Regex;
+
+  fn deref(&self) -> &Regex {
+    &self.re
+  }
+}
+
+/// The text that every match of the whole of `pattern` starts with: its characters up to the
+/// first that could mean something to the regex syntax, for patterns without an alternation,
+/// whose branches may start otherwise, and without flags, which change what a character matches.
+/// It is empty when in doubt.
+fn literal_prefix(pattern: &str) -> &str {
+  let flags = pattern
+    .match_indices("(?")
+    .any(|(at, _)| !pattern[at + 2 ..].starts_with([':', 'P', '<']));
+  if flags || pattern.contains('|') {
+    return "";
+  }
+  let literal = |c: char| c.is_ascii_alphanumeric() || "/-_=:,;%@!<>'\" ".contains(c);
+  let end = pattern.find(|c| !literal(c)).unwrap_or(pattern.len());
+  // A repetition is of the character before it, which a match may then lack.
+  if pattern[end ..].starts_with(['*', '?', '+', '{']) {
+    &pattern[.. end.saturating_sub(1)]
+  } else {
+    &pattern[.. end]
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -40,7 +94,7 @@ pub enum StringMatcher {
   Prefix(String, bool),
   Suffix(String, bool),
   Contains(String, bool),
-  Regex(Regex),
+  Regex(FullRegex),
 }
 
 impl StringMatcher {
@@ -69,21 +123,32 @@ impl StringMatcher {
     })
   }
 
+  /// Matches the value's bytes as they are, as Envoy does, without a copy of them: a route's
+  /// matchers run for every request that reaches the route.
   pub fn matches(&self, value: &[u8]) -> bool {
-    let value = String::from_utf8_lossy(value);
-    let folded = |ic: bool| {
-      if ic {
-        value.to_ascii_lowercase()
-      } else {
-        value.to_string()
-      }
-    };
     match self {
-      Self::Exact(s, ic) => folded(*ic) == *s,
-      Self::Prefix(s, ic) => folded(*ic).starts_with(s.as_str()),
-      Self::Suffix(s, ic) => folded(*ic).ends_with(s.as_str()),
-      Self::Contains(s, ic) => folded(*ic).contains(s.as_str()),
-      Self::Regex(r) => r.is_match(&value),
+      Self::Exact(s, false) => value == s.as_bytes(),
+      Self::Exact(s, true) => value.eq_ignore_ascii_case(s.as_bytes()),
+      Self::Prefix(s, false) => value.starts_with(s.as_bytes()),
+      Self::Prefix(s, true) => value
+        .get(.. s.len())
+        .is_some_and(|v| v.eq_ignore_ascii_case(s.as_bytes())),
+      Self::Suffix(s, false) => value.ends_with(s.as_bytes()),
+      Self::Suffix(s, true) => value
+        .len()
+        .checked_sub(s.len())
+        .is_some_and(|at| value[at ..].eq_ignore_ascii_case(s.as_bytes())),
+      Self::Contains(s, false) => match std::str::from_utf8(value) {
+        Ok(v) => v.contains(s.as_str()),
+        Err(_) => s.is_empty() || value.windows(s.len()).any(|w| w == s.as_bytes()),
+      },
+      Self::Contains(s, true) => {
+        s.is_empty()
+          || value
+            .windows(s.len())
+            .any(|w| w.eq_ignore_ascii_case(s.as_bytes()))
+      },
+      Self::Regex(r) => r.is_match_bytes(value),
     }
   }
 }
@@ -163,8 +228,8 @@ impl HeaderMatcher {
   /// `HeaderUtility::HeaderDataBaseImpl::matchesHeaders`: each value of a repeated header is
   /// matched on its own (`match_headers_individually`).
   pub fn matches(&self, headers: &HeaderMap) -> bool {
-    let values = headers.get_all(&self.name);
-    if values.is_empty() {
+    let mut values = headers.values(&self.name);
+    let Some(first) = values.next() else {
       if !self.treat_missing_as_empty {
         return match self.kind {
           HeaderMatch::Present(present) => self.invert == present,
@@ -172,8 +237,8 @@ impl HeaderMatcher {
         };
       }
       return self.specific(b"") != self.invert;
-    }
-    let any = values.iter().any(|v| self.specific(v));
+    };
+    let any = self.specific(first) || values.any(|v| self.specific(v));
     any != self.invert
   }
 
@@ -222,8 +287,11 @@ impl QueryParameterMatcher {
   }
 
   /// Matches the parameter's first value.
-  pub fn matches(&self, params: &[(String, String)]) -> bool {
-    let value = params.iter().find(|(k, _)| *k == self.name).map(|(_, v)| v);
+  pub fn matches<K: AsRef<str>, V: AsRef<str>>(&self, params: &[(K, V)]) -> bool {
+    let value = params
+      .iter()
+      .find(|(k, _)| k.as_ref() == self.name)
+      .map(|(_, v)| v.as_ref());
     match (&self.kind, value) {
       (QueryMatch::Present(present), v) => {
         v.is_some()
@@ -293,22 +361,32 @@ pub fn cookies(headers: &HeaderMap) -> Vec<(&[u8], &[u8])> {
 /// them: everything after the first `?`, fragment included, not decoded. An empty parameter
 /// between two `&` counts; a trailing `&` does not.
 pub fn query_params(path: &[u8]) -> Vec<(String, String)> {
-  let path = String::from_utf8_lossy(path);
-  let Some((_, query)) = path.split_once('?') else {
-    return Vec::new();
-  };
-  let mut pieces: Vec<&str> = query.split('&').collect();
-  if pieces.last() == Some(&"") {
-    pieces.pop();
-  }
-  pieces
+  query_pairs(&String::from_utf8_lossy(path))
     .into_iter()
-    .map(|p| match p.split_once('=') {
-      Some((k, v)) => (k.to_string(), v.to_string()),
-      None => (p.to_string(), String::new()),
-    })
+    .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect()
 }
+
+/// [`query_params`] as parts of `path`, without a copy of any: a virtual host's routes match the
+/// one list.
+pub fn query_pairs(path: &str) -> QueryPairs<'_> {
+  let Some((_, query)) = path.split_once('?') else {
+    return QueryPairs::new();
+  };
+  // A trailing `&` ends the last parameter; it does not start an empty one.
+  let query = match query.strip_suffix('&') {
+    Some(query) => query,
+    None if query.is_empty() => return QueryPairs::new(),
+    None => query,
+  };
+  query
+    .split('&')
+    .map(|p| p.split_once('=').unwrap_or((p, "")))
+    .collect()
+}
+
+/// A request's query parameters, in the path they are from.
+pub type QueryPairs<'a> = smallvec::SmallVec<[(&'a str, &'a str); 8]>;
 
 /// `Matchers::ValueMatcher`, matching a metadata value; `None` is a value that is not set.
 #[derive(Debug, Clone)]

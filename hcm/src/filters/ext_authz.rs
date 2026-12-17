@@ -54,7 +54,6 @@ use envoy_types::pb::envoy::service::auth::v3 as auth;
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{Struct, Timestamp};
 use prost::Message;
-use regex::Regex;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -552,8 +551,8 @@ pub(super) struct MutationRules {
   disallow_system: bool,
   disallow_all: bool,
   disallow_is_error: bool,
-  allow: Option<Regex>,
-  disallow: Option<Regex>,
+  allow: Option<crate::router::matcher::FullRegex>,
+  disallow: Option<crate::router::matcher::FullRegex>,
 }
 
 impl MutationRules {
