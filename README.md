@@ -71,33 +71,37 @@ HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compa
 
 | Configuration | HTTP/1.1, 16 connections | HTTP/2, 4 connections x 8 streams |
 |---|---|---|
-| 1000 prefix routes | 1.87x | 2.04x |
-| 1000 exact path routes | 1.97x | 2.13x |
-| 200 regex routes | 1.82x | 1.96x |
-| 200 URI template routes | 1.96x | 2.00x |
-| 100 routes of 20 header matchers | 3.74x | 4.06x |
-| 100 routes of 10 query parameter matchers | 3.42x | 3.82x |
-| 100 routes of a cookie matcher | 1.51x | 1.57x |
-| 10000 virtual hosts | 1.47x | 1.49x |
-| 2000 wildcard domains | 1.50x | 1.55x |
-| Matcher tree of 10000 paths | 1.52x | 1.54x |
-| Matcher list of 200 header predicates | 1.71x | 1.75x |
-| 20 headers added at each of 3 levels | 1.54x | 1.42x |
-| 100 headers to remove | 1.54x | 1.51x |
-| 100 weighted clusters | 1.54x | 1.50x |
-| 200 virtual clusters | 1.79x | 1.87x |
-| 20 hash policies | 1.39x | 1.38x |
-| Retry policy with long lists | 1.49x | 1.53x |
-| Route with every per-route feature | 1.53x | 1.47x |
-| Mirrored request | 1.68x | 1.57x |
-| Direct response | 1.49x | 1.67x |
-| 100 local reply mappers | 1.50x | 1.64x |
-| 50 early header mutations | 1.63x | 1.58x |
-| 100 trusted `x-forwarded-for` ranges | 1.99x | 2.12x |
-| 500 RBAC policies | 4.07x | 4.37x |
-| 200 JWT rules | 1.61x | 1.69x |
-| 200 CORS origins | 1.59x | 1.67x |
-| 20 header mutation filters | 1.40x | 1.41x |
+| 1000 prefix routes | 1.95x | 2.15x |
+| 1000 exact path routes | 2.07x | 2.12x |
+| 200 regex routes | 1.87x | 2.03x |
+| 200 URI template routes | 1.96x | 2.13x |
+| 100 routes of 20 header matchers | 3.89x | 4.12x |
+| 100 routes of 10 query parameter matchers | 3.54x | 3.87x |
+| 100 routes of a cookie matcher | 1.54x | 1.59x |
+| 10000 virtual hosts | 1.55x | 1.64x |
+| 2000 wildcard domains | 1.52x | 1.61x |
+| 1000 route scopes | 1.43x | 1.54x |
+| Matcher tree of 10000 paths | 1.56x | 1.65x |
+| Matcher list of 200 header predicates | 1.74x | 1.82x |
+| 20 headers added at each of 3 levels | 1.73x | 1.68x |
+| 100 headers to remove | 1.56x | 1.53x |
+| 100 weighted clusters | 1.50x | 1.69x |
+| 200 virtual clusters | 1.77x | 1.86x |
+| 20 hash policies | 1.60x | 1.61x |
+| Retry policy with long lists | 1.53x | 1.50x |
+| Route with every per-route feature | 1.52x | 1.43x |
+| Mirrored request | 1.64x | 1.60x |
+| Direct response | 1.58x | 1.79x |
+| 100 local reply mappers | 1.52x | 1.65x |
+| 50 early header mutations | 1.69x | 1.66x |
+| 100 trusted `x-forwarded-for` ranges | 2.01x | 2.13x |
+| 500 RBAC policies | 3.98x | 4.46x |
+| 200 JWT rules | 1.65x | 1.76x |
+| 200 CORS origins | 1.59x | 1.72x |
+| 20 header mutation filters | 1.41x | 1.46x |
+| Local rate limit of 100 descriptors | 1.53x | 1.57x |
+| 2.5 kB path to normalize | 1.57x | 1.52x |
+| 90 request headers | 1.79x | 1.73x |
 
 `many_workers` runs Envoy in a cgroup of its own with a worker for each of its 8 CPUs, and the load in
 another cgroup on 32 other CPUs, with 32 connections per worker (Envoy's exact connection balance).
