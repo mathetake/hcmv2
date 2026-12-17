@@ -1117,6 +1117,10 @@ pub struct Http1Client {
   sent: Queue<[Option<SentRequest>; 1]>,
   websocket_nonce: Option<[u64; 2]>,
   request_framing: Framing,
+  /// What the head of the request promised of its body and is not written: the bytes of its
+  /// length, or one for the end of its chunks. The connection carries no other request while
+  /// there is any, as the upstream would read it as the rest of this one.
+  request_owed: u64,
   max_headers: usize,
   enable_trailers: bool,
   /// Whether the last response let the connection carry another request.
@@ -1136,6 +1140,7 @@ impl Default for Http1Client {
       sent: Queue::new(),
       websocket_nonce: None,
       request_framing: Framing::None,
+      request_owed: 0,
       max_headers: DEFAULT_MAX_HEADERS,
       enable_trailers: false,
       keep_alive: false,
@@ -1233,6 +1238,11 @@ impl Http1Client {
         (Framing::Chunked, Some((b"transfer-encoding", b"chunked")))
       };
     self.request_framing = framing;
+    self.request_owed = match framing {
+      Framing::Length(n) => n,
+      Framing::Chunked => 1,
+      _ => 0,
+    };
     write_request_head(headers, websocket_key.as_deref(), framing_header, out);
     self.sent.push_back(SentRequest {
       head: method == b"HEAD",
@@ -1249,6 +1259,7 @@ impl Http1Client {
   pub fn encode_tunnel(&mut self, head: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(head);
     self.request_framing = Framing::UntilClose;
+    self.request_owed = 0;
     self.keep_alive = false;
     let mut headers = HeaderMap::new();
     headers.add(b":status", b"200");
@@ -1270,7 +1281,17 @@ impl Http1Client {
     );
   }
 
+  /// `len` bytes of the request's body are written, with its end if `end_stream`.
+  fn request_written(&mut self, len: usize, end_stream: bool) {
+    match self.request_framing {
+      Framing::Length(_) => self.request_owed = self.request_owed.saturating_sub(len as u64),
+      Framing::Chunked if end_stream => self.request_owed = 0,
+      _ => {},
+    }
+  }
+
   pub fn encode_request_data(&mut self, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
+    self.request_written(data.len(), end_stream);
     body::encode_data(self.request_framing, data, end_stream, out);
   }
 
@@ -1280,21 +1301,24 @@ impl Http1Client {
   }
 
   pub fn encode_request_data_owned(&mut self, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {
+    self.request_written(data.len(), end_stream);
     body::encode_data_owned(self.request_framing, data, end_stream, out);
   }
 
   /// [`body::frame_data`] of a request body piece.
   pub fn frame_request_data(
-    &self,
+    &mut self,
     len: usize,
     end_stream: bool,
     head: &mut Vec<u8>,
     tail: &mut Vec<u8>,
   ) -> bool {
+    self.request_written(len, end_stream);
     body::frame_data(self.request_framing, len, end_stream, head, tail)
   }
 
   pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {
+    self.request_written(0, true);
     body::encode_trailers(self.request_framing, trailers, self.enable_trailers, out);
   }
 
@@ -1368,9 +1392,9 @@ impl Http1Client {
   }
 
   /// Whether the connection can carry another request: the last response allowed it and ended by
-  /// its own framing, and nothing else was read.
+  /// its own framing, nothing else was read, and the last request was written whole.
   pub fn reusable(&self) -> bool {
-    self.keep_alive && self.is_idle() && !self.eof && self.sent.is_empty()
+    self.keep_alive && self.is_idle() && !self.eof && self.sent.is_empty() && self.request_owed == 0
   }
 
   /// Ends the connection's decoding with `e`, which is the next event.
@@ -3598,6 +3622,56 @@ mod tests {
         );
         assert!(c.reusable(), "{status} {headers:?}");
       }
+    }
+  }
+
+  /// A connection carries another request only once the body its last request's head promised
+  /// is all written.
+  #[test]
+  fn a_connection_whose_request_is_not_whole_is_not_reused() {
+    let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+    let post = [(":path", "/"), (":method", "POST")];
+    let with_length = [(":path", "/"), (":method", "POST"), ("content-length", "4")];
+    type Headers<'a> = &'a [(&'a str, &'a str)];
+    type Pieces<'a> = &'a [(&'a [u8], bool)];
+    // (the request's headers, whether they end it, the pieces of its body, whether trailers
+    // follow, whether the connection is reusable)
+    let cases: [(Headers, bool, Pieces, bool, bool); 8] = [
+      (&with_length, true, &[], false, false),
+      (&with_length, false, &[(b"bo", false)], false, false),
+      (
+        &with_length,
+        false,
+        &[(b"bo", false), (b"dy", true)],
+        false,
+        true,
+      ),
+      (&with_length, false, &[(b"body", false)], false, true),
+      (&post, false, &[(b"bo", false)], false, false),
+      (&post, false, &[(b"bo", false), (b"", true)], false, true),
+      (&post, false, &[(b"bo", false)], true, true),
+      (&post, true, &[], false, true),
+    ];
+    for (i, (headers, end, pieces, trailers, reusable)) in cases.into_iter().enumerate() {
+      let mut c = Http1Client::default();
+      request(&mut c, headers, end);
+      let mut out = Vec::new();
+      for (j, (piece, end)) in pieces.iter().enumerate() {
+        // Each way a piece is written counts it.
+        match j % 3 {
+          0 => c.encode_request_data(piece, *end, &mut out),
+          1 => c.encode_request_data_owned(piece.to_vec(), *end, &mut out),
+          _ => {
+            c.frame_request_data(piece.len(), *end, &mut out, &mut Vec::new());
+          },
+        }
+      }
+      if trailers {
+        c.encode_request_trailers(&HeaderMap::new(), &mut out);
+      }
+      c.dispatch(ok, false);
+      assert_eq!(drain_client(&mut c).len(), 1, "case {i}");
+      assert_eq!(c.reusable(), reusable, "case {i}");
     }
   }
 

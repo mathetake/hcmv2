@@ -111,7 +111,7 @@ impl UpstreamCodec {
   /// The framing of a chunk of `len` bytes of the request body, which goes around its pieces:
   /// before them into `out`, and after them into `tail`. Only for a body that goes in chunks.
   pub fn frame_request_chunk(
-    &self,
+    &mut self,
     len: usize,
     end_stream: bool,
     out: &mut Vec<u8>,

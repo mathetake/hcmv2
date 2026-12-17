@@ -868,6 +868,16 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     (
+      "recreate_without_the_body_nothing_kept",
+      vec![
+        Step::new(
+          b"POST / HTTP/1.1\r\nHost: example.com\r\nx-control: response:recreate\r\ncontent-length: \
+          2\r\n\r\nab",
+        ),
+        req("/", host),
+      ],
+    ),
+    (
       "recreate_replays_the_body_a_filter_buffered",
       vec![Step::new(
         b"POST / HTTP/1.1\r\nHost: example.com\r\nx-body: buffer\r\nx-control: \
