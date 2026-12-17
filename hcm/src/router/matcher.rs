@@ -31,6 +31,7 @@ use std::borrow::Cow;
 
 /// A regex that must match the whole input, as RE2's `FullMatch`.
 pub fn full_regex(m: &RegexMatcher) -> Result<FullRegex, String> {
+  crate::deprecated::regex_matcher(m)?;
   let re = Regex::new(&format!("^(?:{})$", m.regex))
     .map_err(|e| format!("invalid regex '{}': {e}", m.regex))?;
   Ok(FullRegex {
@@ -178,8 +179,6 @@ enum HeaderMatch {
   Present(bool),
   String(StringMatcher),
   Range(i64, i64),
-  /// The deprecated `exact_match: ""`, which matches any value.
-  Any,
 }
 
 /// `Http::HeaderUtility::HeaderData`.
@@ -191,34 +190,21 @@ pub struct HeaderMatcher {
   treat_missing_as_empty: bool,
 }
 
+/// The `string_match` of a header matcher for exactly `value`, for tests.
+#[cfg(test)]
+pub(crate) fn exact_header(value: &str) -> HeaderMatchSpecifier {
+  HeaderMatchSpecifier::StringMatch(crate::with(|m: &mut StringMatcherProto| {
+    m.match_pattern = Some(MatchPattern::Exact(value.to_string()))
+  }))
+}
+
 impl HeaderMatcher {
   pub fn new(m: &HeaderMatcherProto) -> Result<Self, String> {
-    let s = |p: MatchPattern| {
-      let mut proto = StringMatcherProto::default();
-      proto.match_pattern = Some(p);
-      StringMatcher::new(&proto)
-    };
-    #[allow(deprecated)]
+    crate::deprecated::header_matcher(m)?;
     let kind = match &m.header_match_specifier {
       None => HeaderMatch::Present(true),
       Some(HeaderMatchSpecifier::PresentMatch(p)) => HeaderMatch::Present(*p),
       Some(HeaderMatchSpecifier::StringMatch(sm)) => HeaderMatch::String(StringMatcher::new(sm)?),
-      Some(HeaderMatchSpecifier::ExactMatch(v)) if v.is_empty() => HeaderMatch::Any,
-      Some(HeaderMatchSpecifier::ExactMatch(v)) => {
-        HeaderMatch::String(s(MatchPattern::Exact(v.clone()))?)
-      },
-      Some(HeaderMatchSpecifier::PrefixMatch(v)) => {
-        HeaderMatch::String(s(MatchPattern::Prefix(v.clone()))?)
-      },
-      Some(HeaderMatchSpecifier::SuffixMatch(v)) => {
-        HeaderMatch::String(s(MatchPattern::Suffix(v.clone()))?)
-      },
-      Some(HeaderMatchSpecifier::ContainsMatch(v)) => {
-        HeaderMatch::String(s(MatchPattern::Contains(v.clone()))?)
-      },
-      Some(HeaderMatchSpecifier::SafeRegexMatch(r)) => {
-        HeaderMatch::String(StringMatcher::Regex(full_regex(r)?))
-      },
       Some(HeaderMatchSpecifier::RangeMatch(r)) => HeaderMatch::Range(r.start, r.end),
       Some(_) => return Err("this header match is not supported".to_string()),
     };
@@ -250,7 +236,6 @@ impl HeaderMatcher {
   fn specific(&self, value: &[u8]) -> bool {
     match &self.kind {
       HeaderMatch::Present(present) => *present,
-      HeaderMatch::Any => true,
       HeaderMatch::String(m) => m.matches(value),
       HeaderMatch::Range(start, end) => std::str::from_utf8(value)
         .ok()

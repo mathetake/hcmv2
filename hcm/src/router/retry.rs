@@ -692,12 +692,11 @@ mod tests {
   }
 
   #[test]
-  #[allow(deprecated)]
   fn retries_on_retriable_headers() {
     let mut p = policy("retriable-headers");
     p.retriable_headers = vec![HeaderMatcher::new(&with(|m: &mut HeaderMatcherProto| {
       m.name = "x-upstream".to_string();
-      m.header_match_specifier = Some(HeaderMatchSpecifier::ExactMatch("retry".to_string()));
+      m.header_match_specifier = Some(crate::router::matcher::exact_header("retry"));
     }))
     .unwrap()];
     let s = RetryState::new(

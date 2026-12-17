@@ -210,7 +210,6 @@ mod tests {
     RuntimeUInt32,
     TypedExtensionConfig,
   };
-  use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecifier;
   use envoy_types::pb::envoy::config::route::v3::HeaderMatcher as HeaderMatcherProto;
   use envoy_types::pb::envoy::r#type::matcher::v3::metadata_matcher::{path_segment, PathSegment};
   use envoy_types::pb::envoy::r#type::matcher::v3::MetadataMatcher;
@@ -232,10 +231,7 @@ mod tests {
   fn header(name: &str, exact: &str) -> AccessLogFilter {
     let mut m = HeaderMatcherProto::default();
     m.name = name.to_string();
-    #[allow(deprecated)]
-    {
-      m.header_match_specifier = Some(HeaderMatchSpecifier::ExactMatch(exact.to_string()));
-    }
+    m.header_match_specifier = Some(crate::router::matcher::exact_header(exact));
     let mut h = HeaderFilter::default();
     h.header = Some(m);
     filter(FilterSpecifier::HeaderFilter(h))
@@ -288,10 +284,7 @@ mod tests {
 
   fn text(format: &str) -> SubstitutionFormatString {
     let mut f = SubstitutionFormatString::default();
-    #[allow(deprecated)]
-    {
-      f.format = Some(FormatCase::TextFormat(format.to_string()));
-    }
+    f.format = Some(FormatCase::TextFormatSource(inline(format)));
     f
   }
 

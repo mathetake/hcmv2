@@ -1240,11 +1240,6 @@ impl FilterCallbacks for StreamCallbacks<'_> {
         .as_ref()
         .is_some_and(|t| t.ignores_path_parameters())
   }
-
-  fn route_rate_limits(&self) -> Option<crate::router::RouteRateLimits<'_>> {
-    let route = &self.state.route;
-    route.table.as_ref()?.rate_limits(route.selected.as_ref()?)
-  }
 }
 
 /// The response headers and body of a local reply, as `Http::Utility::prepareLocalReply` builds

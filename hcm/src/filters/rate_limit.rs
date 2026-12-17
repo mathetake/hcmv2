@@ -411,7 +411,6 @@ fn descriptor_value(value: &str) -> Result<Value, String> {
   }
 }
 
-#[allow(deprecated)]
 fn action(
   a: &envoy_types::pb::envoy::config::route::v3::rate_limit::Action,
 ) -> Result<Action, String> {
@@ -419,6 +418,7 @@ fn action(
   let Some(specifier) = &a.action_specifier else {
     return Err(invalid(ACTION, "ActionSpecifier", "value is required"));
   };
+  crate::deprecated::rate_limit_action(specifier)?;
   Ok(match specifier {
     ActionSpecifier::SourceCluster(_) => Action::SourceCluster,
     ActionSpecifier::DestinationCluster(_) => Action::DestinationCluster,
@@ -522,21 +522,6 @@ fn action(
             .collect::<Result<_, _>>()?,
           h.expect_match.as_ref().is_none_or(|v| v.value),
         ),
-      }
-    },
-    ActionSpecifier::DynamicMetadata(d) => {
-      const M: &str = "RateLimit_Action_DynamicMetaData";
-      min_len(M, "DescriptorKey", &d.descriptor_key)
-        .map_err(|e| embedded(ACTION, "DynamicMetadata", e))?;
-      let (namespace, path) = metadata_key(M, d.metadata_key.as_ref())
-        .map_err(|e| embedded(ACTION, "DynamicMetadata", e))?;
-      Action::Metadata {
-        key: d.descriptor_key.clone(),
-        namespace,
-        path,
-        default: d.default_value.clone(),
-        route: false,
-        skip_if_absent: false,
       }
     },
     ActionSpecifier::Metadata(m) => {
@@ -790,104 +775,6 @@ fn hits_addend(v: &[u8]) -> Option<u64> {
   (0.0 ..= MAX_HITS_ADDEND).contains(&n).then_some(n as u64)
 }
 
-/// `RateLimitPolicyEntryImpl`: a rate limit of a route or virtual host.
-#[derive(Debug)]
-struct RoutePolicy {
-  stage: u32,
-  disable_key: String,
-  apply_on_stream_done: bool,
-  actions: Vec<Action>,
-  x_ratelimit_option: XRateLimitOption,
-  limit: Option<Override>,
-}
-
-fn disable_key_runtime(key: &str) -> String {
-  format!("ratelimit.{key}.http_filter_enabled")
-}
-
-/// `RateLimitPolicyImpl`: the rate limits of a route or virtual host.
-#[derive(Debug, Default)]
-pub struct RoutePolicies(Vec<RoutePolicy>);
-
-impl RoutePolicies {
-  /// The rate limits; this declares the runtime keys of their `disable_key`s, so it must be called
-  /// on the main thread.
-  pub fn new(c: &[RateLimit]) -> Result<Self, String> {
-    let policies = c
-      .iter()
-      .map(|r| {
-        validate(r)?;
-        Ok(RoutePolicy {
-          stage: r.stage.map_or(0, |s| s.value),
-          disable_key: r.disable_key.clone(),
-          apply_on_stream_done: r.apply_on_stream_done,
-          actions: actions(r)?,
-          x_ratelimit_option: XRateLimitOption::try_from(r.x_ratelimit_option).unwrap_or_default(),
-          limit: Override::new(r),
-        })
-      })
-      .collect::<Result<Vec<_>, String>>()?;
-    for p in policies.iter().filter(|p| !p.disable_key.is_empty()) {
-      crate::runtime::declare_integer(&disable_key_runtime(&p.disable_key));
-    }
-    Ok(Self(policies))
-  }
-
-  pub fn is_empty(&self) -> bool {
-    self.0.is_empty()
-  }
-
-  /// Adds the descriptors of the rate limits of `stage` without a `disable_key`, as the local
-  /// rate limit filter takes them.
-  pub fn populate_local(&self, r: &Request, stage: u32, out: &mut Vec<Descriptor>) {
-    for p in self
-      .0
-      .iter()
-      .filter(|p| p.stage == stage && p.disable_key.is_empty())
-    {
-      if let Some(entries) = entries(&p.actions, r) {
-        out.push(Descriptor {
-          entries,
-          x_ratelimit_option: p.x_ratelimit_option,
-          ..Default::default()
-        });
-      }
-    }
-  }
-
-  /// Adds the descriptors of the rate limits of `stage` that apply on the request, or once the
-  /// stream is done, as the global rate limit filter takes them: those with a `disable_key` only
-  /// while `ratelimit.<disable_key>.http_filter_enabled` enables them, which `random` decides.
-  pub fn populate_global(
-    &self,
-    r: &Request,
-    stage: u32,
-    on_stream_done: bool,
-    random: &mut dyn FnMut() -> u64,
-    out: &mut Vec<Descriptor>,
-  ) {
-    for p in self.0.iter().filter(|p| p.stage == stage) {
-      if !p.disable_key.is_empty()
-        && !crate::runtime::percent_enabled(&disable_key_runtime(&p.disable_key), 100, &mut *random)
-      {
-        continue;
-      }
-      if p.apply_on_stream_done != on_stream_done {
-        continue;
-      }
-      let limit = p.limit.as_ref().and_then(|l| l.limit(r));
-      if let Some(entries) = entries(&p.actions, r) {
-        out.push(Descriptor {
-          entries,
-          limit,
-          x_ratelimit_option: p.x_ratelimit_option,
-          ..Default::default()
-        });
-      }
-    }
-  }
-}
-
 /// The entries of the actions, without those of empty keys, unless one fails.
 fn entries(actions: &[Action], r: &Request) -> Option<Vec<(String, Vec<u8>)>> {
   let mut out = Vec::new();
@@ -1062,30 +949,6 @@ mod tests {
         .populate(&self.request(), on_stream_done)
     }
 
-    /// The entries and `x_ratelimit_option` of the descriptors of a route's rate limits.
-    fn populate_local(
-      &self,
-      limits: &[RateLimit],
-      stage: u32,
-    ) -> Vec<(Vec<(String, String)>, XRateLimitOption)> {
-      let mut out = Vec::new();
-      RoutePolicies::new(limits)
-        .unwrap()
-        .populate_local(&self.request(), stage, &mut out);
-      out
-        .into_iter()
-        .map(|d| {
-          assert_eq!(d.hits_addend, None);
-          let entries = d
-            .entries
-            .into_iter()
-            .map(|(k, v)| (k, String::from_utf8(v).unwrap()))
-            .collect();
-          (entries, d.x_ratelimit_option)
-        })
-        .collect()
-    }
-
     /// The entries of the descriptors of one rate limit with `actions`.
     fn entries(&self, actions: Vec<ActionSpecifier>) -> Option<Vec<(String, String)>> {
       let d = self.populate(&[rate_limit(actions)], false);
@@ -1250,13 +1113,6 @@ mod tests {
         m.skip_if_absent = skip;
       }))
     };
-    #[allow(deprecated)]
-    let dynamic_meta = |path: &str| {
-      ActionSpecifier::DynamicMetadata(with(|m: &mut action::DynamicMetaData| {
-        m.descriptor_key = "d".to_string();
-        m.metadata_key = metadata_key("ns", &[path]);
-      }))
-    };
     assert_eq!(
       s.entries(vec![
         meta("user", Source::Dynamic, "", false),
@@ -1264,21 +1120,18 @@ mod tests {
         meta("n", Source::Dynamic, "dflt", false),
         meta("empty", Source::Dynamic, "dflt", false),
         meta("none", Source::Dynamic, "", true),
-        dynamic_meta("user"),
       ]),
       e(&[
         ("user", "u1"),
         ("user", "r1"),
         ("n", "dflt"),
         ("empty", "dflt"),
-        ("d", "u1"),
       ])
     );
     assert_eq!(
       s.entries(vec![meta("none", Source::Dynamic, "", false)]),
       None
     );
-    assert_eq!(s.entries(vec![dynamic_meta("none")]), None);
     assert_eq!(
       stream(&[]).entries(vec![meta("user", Source::RouteEntry, "", false)]),
       None
@@ -1496,97 +1349,6 @@ mod tests {
   }
 
   #[test]
-  #[allow(deprecated)]
-  fn route_rate_limits_take_stages_disable_keys_and_limits() {
-    let s = stream(&[("x-user", "a")]);
-    let staged = |stage: u32, actions| {
-      with(|r: &mut RateLimit| {
-        *r = rate_limit(actions);
-        r.stage = Some(with(|v: &mut UInt32Value| v.value = stage));
-      })
-    };
-    let limits = [
-      with(|r: &mut RateLimit| {
-        *r = rate_limit(vec![
-          request_headers("x-user", "user", false),
-          request_headers("x-absent", "absent", true),
-          generic_key("v", "", ""),
-        ]);
-        r.limit = Some(static_limit());
-        r.hits_addend = Some(with(|h: &mut HitsAddend| {
-          h.number = Some(with(|v: &mut UInt64Value| v.value = 3))
-        }));
-        r.x_ratelimit_option = XRateLimitOption::Off as i32;
-      }),
-      staged(1, vec![generic_key("one", "", "")]),
-      with(|r: &mut RateLimit| {
-        *r = staged(1, vec![generic_key("disabled", "", "")]);
-        r.disable_key = "k".to_string();
-      }),
-      rate_limit(vec![request_headers("x-absent", "absent", false)]),
-      with(|r: &mut RateLimit| {
-        *r = rate_limit(vec![generic_key("dynamic", "", "")]);
-        r.limit = Some(dynamic_limit(metadata_key("ns", &["a"])));
-      }),
-    ];
-    let pairs = |p: &[(&str, &str)]| {
-      p.iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect::<Vec<_>>()
-    };
-    assert_eq!(
-      s.populate_local(&limits, 0),
-      [
-        (
-          pairs(&[("user", "a"), ("generic_key", "v")]),
-          XRateLimitOption::Off
-        ),
-        (
-          pairs(&[("generic_key", "dynamic")]),
-          XRateLimitOption::Unspecified
-        ),
-      ]
-    );
-    assert_eq!(
-      s.populate_local(&limits, 1),
-      [(
-        pairs(&[("generic_key", "one")]),
-        XRateLimitOption::Unspecified
-      )]
-    );
-    assert_eq!(s.populate_local(&limits, 10), []);
-    assert!(RoutePolicies::new(&[]).unwrap().is_empty());
-    assert!(!RoutePolicies::new(&limits).unwrap().is_empty());
-
-    let error = |r: RateLimit| {
-      RoutePolicies::new(&[rate_limit(vec![generic_key("v", "", "")]), r])
-        .err()
-        .unwrap()
-    };
-    assert_eq!(
-      error(staged(11, vec![generic_key("v", "", "")])),
-      "RateLimitValidationError.Stage: value must be less than or equal to 10"
-    );
-    assert_eq!(
-      error(rate_limit(vec![])),
-      "RateLimitValidationError.Actions: value must contain at least 1 item(s)"
-    );
-    assert!(error(with(|r: &mut RateLimit| {
-      *r = rate_limit(vec![generic_key("v", "", "")]);
-      r.limit = Some(Default::default());
-    }))
-    .contains("OverrideSpecifier: value is required"));
-    assert!(error(rate_limit(vec![request_headers("", "k", false)]))
-      .contains("RateLimitValidationError.Actions[0]: embedded message failed validation"));
-    assert_eq!(
-      error(rate_limit(vec![ActionSpecifier::Extension(
-        Default::default()
-      )])),
-      "rate limit action extension '' is not supported"
-    );
-  }
-
-  #[test]
   fn invalid_rate_limits_are_rejected() {
     let error = |r: RateLimit| Policies::new(&[rate_limit(vec![]), r]).err().unwrap();
     let (i, e) = error(rate_limit(vec![]));
@@ -1685,9 +1447,6 @@ mod tests {
       meta(&|m| m.source = Source::ClusterEntry as i32),
       "rate limit metadata action source CLUSTER_ENTRY is not supported"
     );
-    #[allow(deprecated)]
-    let dynamic = one(ActionSpecifier::DynamicMetadata(Default::default()));
-    assert!(dynamic.contains("DynamicMetaDataValidationError.DescriptorKey"));
     assert_eq!(
       one(ActionSpecifier::Extension(with(
         |t: &mut envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig| {
@@ -1818,7 +1577,6 @@ mod tests {
     use envoy_types::pb::google::protobuf::Struct;
     let limits = [limited(dynamic_limit(metadata_key("ns", &["a", "b"])))];
     let policies = Policies::with_limits(&limits).unwrap();
-    let routes = RoutePolicies::new(&limits).unwrap();
     let limit_of = |value: Option<Kind>| {
       let mut s = stream(&[]);
       if let Some(v) = value {
@@ -1829,11 +1587,7 @@ mod tests {
         metadata::set(&mut m, "ns", "a", Kind::StructValue(inner));
         s.dynamic_metadata = Some(m);
       }
-      let filter = policies.populate(&s.request(), false)[0].limit;
-      let mut out = Vec::new();
-      routes.populate_global(&s.request(), 0, false, &mut || 0, &mut out);
-      assert_eq!(out[0].limit, filter);
-      filter
+      policies.populate(&s.request(), false)[0].limit
     };
     let fields = |pairs: Vec<(&str, Kind)>| {
       Some(Kind::StructValue(with(|st: &mut Struct| {
@@ -1886,75 +1640,5 @@ mod tests {
       ])),
       None
     );
-  }
-
-  #[test]
-  #[allow(deprecated)]
-  fn global_route_rate_limits_take_disable_keys_from_runtime_and_stream_done_ones_apart() {
-    use crate::runtime::tests::{with_values, Value as RuntimeValue};
-    let s = stream(&[]);
-    let keyed = |value: &str, key: &str| {
-      with(|r: &mut RateLimit| {
-        *r = rate_limit(vec![generic_key(value, "", "")]);
-        r.disable_key = key.to_string();
-      })
-    };
-    let limits = [
-      keyed("plain", ""),
-      keyed("keyed", "k"),
-      with(|r: &mut RateLimit| {
-        *r = limited(static_of(3, 1));
-        r.apply_on_stream_done = true;
-        r.x_ratelimit_option = XRateLimitOption::DraftVersion03 as i32;
-      }),
-      with(|r: &mut RateLimit| {
-        *r = rate_limit(vec![generic_key("staged", "", "")]);
-        r.stage = Some(with(|v: &mut UInt32Value| v.value = 2));
-      }),
-    ];
-    let policies = RoutePolicies::new(&limits).unwrap();
-    let values = |stage: u32, on_stream_done: bool, random: u64| {
-      let mut out = Vec::new();
-      policies.populate_global(
-        &s.request(),
-        stage,
-        on_stream_done,
-        &mut || random,
-        &mut out,
-      );
-      out
-        .iter()
-        .map(|d| String::from_utf8(d.entries[0].1.clone()).unwrap())
-        .collect::<Vec<_>>()
-    };
-    assert_eq!(values(0, false, 0), ["plain", "keyed"]);
-    assert_eq!(values(2, false, 0), ["staged"]);
-    let done = {
-      let mut out = Vec::new();
-      policies.populate_global(&s.request(), 0, true, &mut || 0, &mut out);
-      out
-    };
-    assert_eq!(done.len(), 1);
-    assert_eq!(
-      done[0].limit,
-      Some(Limit {
-        requests_per_unit: 3,
-        unit: 1
-      })
-    );
-    assert_eq!(done[0].x_ratelimit_option, XRateLimitOption::DraftVersion03);
-    let key = "ratelimit.k.http_filter_enabled";
-    with_values(&[(key, RuntimeValue::Int(0))], || {
-      assert_eq!(values(0, false, 0), ["plain"]);
-    });
-    with_values(&[(key, RuntimeValue::Int(30))], || {
-      assert_eq!(values(0, false, 29), ["plain", "keyed"]);
-      assert_eq!(values(0, false, 30), ["plain"]);
-      assert_eq!(values(0, false, 130), ["plain"]);
-    });
-    // The local filter leaves out every rate limit with a disable key.
-    let mut out = Vec::new();
-    policies.populate_local(&s.request(), 0, &mut out);
-    assert_eq!(out.len(), 2);
   }
 }

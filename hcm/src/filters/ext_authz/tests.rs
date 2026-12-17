@@ -217,20 +217,6 @@ fn needs_a_service() {
 }
 
 #[test]
-fn rejects_both_kinds_of_allowed_headers() {
-  #[allow(deprecated)]
-  let e = error(|c| {
-    c.allowed_headers = exacts(&["x-a"]);
-    with_service(c, |s| {
-      s.authorization_request = Some(with(|r: &mut AuthorizationRequest| {
-        r.allowed_headers = exacts(&["x-b"]);
-      }))
-    });
-  });
-  assert_eq!(e, "Invalid duplicate configuration for allowed_headers.");
-}
-
-#[test]
 fn added_request_headers_cannot_be_host_or_pseudo_headers() {
   for name in ["host", "Host", ":path"] {
     let e = error(|c| {

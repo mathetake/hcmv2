@@ -569,10 +569,9 @@ impl Formatter {
     if !config.formatters.is_empty() {
       return Err("formatter extensions are not supported yet".to_string());
     }
+    crate::deprecated::substitution_format(config)?;
     let omit = config.omit_empty_values;
-    #[allow(deprecated)]
     match &config.format {
-      Some(FormatCase::TextFormat(f)) => Ok(Self::Text(Format::parse(f, omit)?)),
       Some(FormatCase::JsonFormat(f)) => Ok(Self::Json(json::JsonFormat::new(f, omit)?)),
       Some(FormatCase::TextFormatSource(source)) => {
         let f = String::from_utf8(crate::data_source::read(source, true, 0)?)

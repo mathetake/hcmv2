@@ -53,25 +53,13 @@ impl HeaderMutations {
       let Some(header) = &option.header else {
         return Err("header value option without a header".to_string());
       };
-      #[allow(deprecated)]
-      let action = match &option.append {
-        Some(append) => {
-          if option.append_action != HeaderAppendAction::AppendIfExistsOrAdd as i32 {
-            return Err("Both append and append_action are set and it's not allowed".to_string());
-          }
-          if append.value {
-            AppendAction::AppendIfExistsOrAdd
-          } else {
-            AppendAction::OverwriteIfExistsOrAdd
-          }
-        },
-        None => match HeaderAppendAction::try_from(option.append_action) {
-          Ok(HeaderAppendAction::AppendIfExistsOrAdd) => AppendAction::AppendIfExistsOrAdd,
-          Ok(HeaderAppendAction::AddIfAbsent) => AppendAction::AddIfAbsent,
-          Ok(HeaderAppendAction::OverwriteIfExistsOrAdd) => AppendAction::OverwriteIfExistsOrAdd,
-          Ok(HeaderAppendAction::OverwriteIfExists) => AppendAction::OverwriteIfExists,
-          _ => return Err(format!("unknown append_action {}", option.append_action)),
-        },
+      crate::deprecated::header_value_option(option)?;
+      let action = match HeaderAppendAction::try_from(option.append_action) {
+        Ok(HeaderAppendAction::AppendIfExistsOrAdd) => AppendAction::AppendIfExistsOrAdd,
+        Ok(HeaderAppendAction::AddIfAbsent) => AppendAction::AddIfAbsent,
+        Ok(HeaderAppendAction::OverwriteIfExistsOrAdd) => AppendAction::OverwriteIfExistsOrAdd,
+        Ok(HeaderAppendAction::OverwriteIfExists) => AppendAction::OverwriteIfExists,
+        _ => return Err(format!("unknown append_action {}", option.append_action)),
       };
       if check && !modifiable(&header.key) {
         return Err(":-prefixed or host headers may not be modified".to_string());
@@ -302,7 +290,6 @@ mod tests {
   use super::*;
   use crate::with;
   use envoy_types::pb::envoy::config::core::v3::HeaderValue;
-  use envoy_types::pb::google::protobuf::BoolValue;
 
   fn option(key: &str, value: &str, action: HeaderAppendAction) -> HeaderValueOption {
     with(|o: &mut HeaderValueOption| {
@@ -444,26 +431,21 @@ mod tests {
   }
 
   #[test]
-  #[allow(deprecated)]
-  fn deprecated_append_and_raw_value() {
-    let mut append = option("x-a", "2", HeaderAppendAction::AppendIfExistsOrAdd);
-    append.append = Some(with(|b: &mut BoolValue| b.value = true));
-    let mut replace = option("x-b", "ignored", HeaderAppendAction::AppendIfExistsOrAdd);
-    replace.append = Some(BoolValue::default());
+  fn the_raw_value_is_not_read() {
+    let mut replace = option("x-b", "ignored", HeaderAppendAction::OverwriteIfExistsOrAdd);
     replace.header.as_mut().unwrap().raw_value = b"raw".to_vec();
-    let m = HeaderMutations::new(&[append, replace], &[]).unwrap();
+    let m = HeaderMutations::new(&[replace], &[]).unwrap();
     let mut h = map(&[("x-a", "1"), ("x-b", "old")]);
     m.apply_to_request(&mut h, &StreamInfo::default());
     assert_eq!(
       entries(&h),
-      pairs(&[("x-a", "1"), ("x-b", "ignored"), ("x-a", "2")]),
+      pairs(&[("x-a", "1"), ("x-b", "ignored")]),
       "the router reads value only"
     );
     assert!(HeaderMutations::new(&[], &[]).unwrap().is_empty());
   }
 
   #[test]
-  #[allow(deprecated)]
   fn config_errors() {
     use HeaderAppendAction::AppendIfExistsOrAdd as Add;
     assert_eq!(
@@ -492,9 +474,6 @@ mod tests {
       );
     }
     assert!(err(&[HeaderValueOption::default()], &[]).contains("without a header"));
-    let mut both = option("x", "v", HeaderAppendAction::AddIfAbsent);
-    both.append = Some(BoolValue::default());
-    assert!(err(&[both], &[]).contains("Both append and append_action are set"));
     let mut unknown = option("x", "v", Add);
     unknown.append_action = 42;
     assert!(err(&[unknown], &[]).contains("unknown append_action 42"));

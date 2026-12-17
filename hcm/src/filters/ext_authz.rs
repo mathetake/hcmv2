@@ -387,8 +387,10 @@ fn http_status(s: &Option<HttpStatus>) -> u32 {
 }
 
 /// `GrpcClientImpl::onSuccess`: what the gRPC service's answer says, with header values from
-/// `raw_value` if `raw` and it has one.
-#[allow(deprecated)]
+/// `raw_value` if `raw` and it has one. An OK response, a denial or an error response that sets a
+/// deprecated field is not followed in part: the first is a failed check, the others are the
+/// denial and the error without what the response gives them. The headers an OK response adds to
+/// the request replace those of their names.
 fn grpc_response(c: auth::CheckResponse, raw: bool) -> Response {
   use auth::check_response::HttpResponse;
   let value = |h: &Option<HeaderValue>| {
@@ -402,38 +404,28 @@ fn grpc_response(c: auth::CheckResponse, raw: bool) -> Response {
   };
   let copy = |r: &mut Response, headers: &[HeaderValueOption]| {
     for o in headers {
-      let header = value(&o.header);
-      if o.append.is_some_and(|a| a.value) {
-        r.headers_to_append.push(header);
-      } else {
-        r.headers_to_set.push(header);
-      }
+      r.headers_to_set.push(value(&o.header));
     }
-  };
-  let ok_metadata = match &c.http_response {
-    Some(HttpResponse::OkResponse(ok)) => ok.dynamic_metadata.clone(),
-    _ => None,
   };
   let mut r = Response::default();
   match (c.status.as_ref().map_or(0, |s| s.code), c.http_response) {
     (0, response) => {
       if let Some(HttpResponse::OkResponse(ok)) = response {
+        if crate::deprecated::ok_http_response(&ok) {
+          return Response::error();
+        }
         copy(&mut r, &ok.headers);
         for o in &ok.response_headers_to_add {
-          let list = match o.append {
-            Some(a) if a.value => &mut r.response_headers_to_add,
-            Some(_) => &mut r.response_headers_to_set,
-            None => match HeaderAppendAction::try_from(o.append_action) {
-              Ok(HeaderAppendAction::AppendIfExistsOrAdd) => &mut r.response_headers_to_add,
-              Ok(HeaderAppendAction::AddIfAbsent) => &mut r.response_headers_to_add_if_absent,
-              Ok(HeaderAppendAction::OverwriteIfExists) => {
-                &mut r.response_headers_to_overwrite_if_exists
-              },
-              Ok(HeaderAppendAction::OverwriteIfExistsOrAdd) => &mut r.response_headers_to_set,
-              _ => {
-                r.saw_invalid_append_actions = true;
-                continue;
-              },
+          let list = match HeaderAppendAction::try_from(o.append_action) {
+            Ok(HeaderAppendAction::AppendIfExistsOrAdd) => &mut r.response_headers_to_add,
+            Ok(HeaderAppendAction::AddIfAbsent) => &mut r.response_headers_to_add_if_absent,
+            Ok(HeaderAppendAction::OverwriteIfExists) => {
+              &mut r.response_headers_to_overwrite_if_exists
+            },
+            Ok(HeaderAppendAction::OverwriteIfExistsOrAdd) => &mut r.response_headers_to_set,
+            _ => {
+              r.saw_invalid_append_actions = true;
+              continue;
             },
           };
           list.push(value(&o.header));
@@ -453,24 +445,28 @@ fn grpc_response(c: auth::CheckResponse, raw: bool) -> Response {
     },
     (_, Some(HttpResponse::ErrorResponse(e))) => {
       r.status = Status::Error;
-      copy(&mut r, &e.headers);
-      r.status_code = http_status(&e.status);
-      r.body = e.body.into_bytes();
+      if !crate::deprecated::denied_http_response(&e) {
+        copy(&mut r, &e.headers);
+        r.status_code = http_status(&e.status);
+        r.body = e.body.into_bytes();
+      }
     },
     (_, response) => {
       r.status = Status::Denied;
       r.status_code = 403;
       if let Some(HttpResponse::DeniedResponse(d)) = response {
-        copy(&mut r, &d.headers);
-        r.status_code = match http_status(&d.status) {
-          0 => 403,
-          s => s,
-        };
-        r.body = d.body.into_bytes();
+        if !crate::deprecated::denied_http_response(&d) {
+          copy(&mut r, &d.headers);
+          r.status_code = match http_status(&d.status) {
+            0 => 403,
+            s => s,
+          };
+          r.body = d.body.into_bytes();
+        }
       }
     },
   }
-  r.dynamic_metadata = ok_metadata.or(c.dynamic_metadata).unwrap_or_default();
+  r.dynamic_metadata = c.dynamic_metadata.unwrap_or_default();
   r
 }
 
@@ -504,8 +500,6 @@ struct Response {
   status: Status,
   headers_to_set: Headers,
   headers_to_add: Headers,
-  /// Appended to the request headers that exist.
-  headers_to_append: Headers,
   response_headers_to_add: Headers,
   response_headers_to_set: Headers,
   response_headers_to_add_if_absent: Headers,
@@ -532,7 +526,6 @@ impl Response {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
   Set,
-  Append,
   Remove,
 }
 
@@ -598,7 +591,7 @@ impl MutationRules {
     {
       return false;
     }
-    if name.starts_with(b":") && (op == Operation::Append || self.disallow_system) {
+    if name.starts_with(b":") && self.disallow_system {
       return false;
     }
     self.allow_envoy || !name.starts_with(b"x-envoy")
@@ -820,6 +813,7 @@ fn validate(c: &ExtAuthz) -> Result<(), String> {
 impl Config {
   fn new(ctx: &FactoryContext, bytes: &[u8]) -> Result<Self, String> {
     let c = ExtAuthz::decode(bytes).map_err(|e| e.to_string())?;
+    crate::deprecated::ext_authz(&c)?;
     validate(&c).map_err(pgv)?;
     let wrap = |field: &str, e: String| {
       if e.contains("ValidationError.") {
@@ -830,37 +824,18 @@ impl Config {
     };
     let (client, allowed_headers) = match &c.services {
       Some(proto::ext_authz::Services::HttpService(service)) => {
-        #[allow(deprecated)]
-        let request_allowed = service
-          .authorization_request
-          .as_ref()
-          .and_then(|r| r.allowed_headers.as_ref());
-        if c.allowed_headers.is_some() && request_allowed.is_some() {
-          return Err("Invalid duplicate configuration for allowed_headers.".to_string());
-        }
-        let allowed_headers = match request_allowed {
-          Some(list) => key_matcher(
-            "AuthorizationRequest",
-            "AllowedHeaders",
-            Some(list),
-            REQUEST,
-          )
-          .map_err(|e| embedded("HttpService", "AuthorizationRequest", e))
-          .map_err(|e| wrap("HttpService", e))?,
-          None => key_matcher(
-            "ExtAuthz",
-            "AllowedHeaders",
-            c.allowed_headers.as_ref(),
-            REQUEST,
-          )
-          .map_err(pgv)?,
-        };
+        let allowed_headers = key_matcher(
+          "ExtAuthz",
+          "AllowedHeaders",
+          c.allowed_headers.as_ref(),
+          REQUEST,
+        )
+        .map_err(pgv)?;
         let client = HttpClient::new(service).map_err(|e| wrap("HttpService", e))?;
         (Service::Http(Arc::new(client)), Some(allowed_headers))
       },
       Some(proto::ext_authz::Services::GrpcService(service)) => {
-        #[allow(deprecated)]
-        if c.transport_api_version == ApiVersion::V2 as i32 {
+        if crate::deprecated::is_api_v2(c.transport_api_version) {
           return Err(
             "V2 xDS transport protocol version is deprecated in ext_authz. The v2 xDS major \
              version has been removed and is no longer supported. See the advice in \
@@ -1518,9 +1493,6 @@ impl Filter {
     for (k, v) in &r.headers_to_add {
       mutations.push((Operation::Set, k, v, false));
     }
-    for (k, v) in &r.headers_to_append {
-      mutations.push((Operation::Append, k, v, false));
-    }
     for (op, k, v, set) in mutations {
       match config.check_mutation(op, k, v) {
         Check::Ok => {
@@ -1528,13 +1500,6 @@ impl Filter {
           let Some(h) = cb.headers_mut(HeaderKind::RequestHeaders) else {
             continue;
           };
-          if op == Operation::Append {
-            if h.contains(&key) && !v.is_empty() {
-              let delimiter: &[u8] = if key == b"cookie" { b"; " } else { b"," };
-              h.append_value(&key, v, delimiter);
-            }
-            continue;
-          }
           if set {
             h.remove(&key);
           }
@@ -1671,11 +1636,9 @@ impl Filter {
       && r
         .headers_to_set
         .iter()
-        .chain(&r.headers_to_append)
         .any(|(k, v)| !name_is_valid(k) || !value_is_valid(v))
     {
       r.headers_to_set.clear();
-      r.headers_to_append.clear();
       r.body.clear();
       r.status_code = 0;
     }
@@ -1691,9 +1654,8 @@ impl Filter {
     }
     cb.set_response_flag(ResponseFlag::UnauthorizedExternalService);
     let lower = |h: Headers| h.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v));
-    let mut headers: Headers = lower(r.headers_to_set).collect();
+    let headers: Headers = lower(r.headers_to_set).collect();
     let remove_headers = headers.iter().map(|(k, _)| k.clone()).collect();
-    headers.extend(lower(r.headers_to_append));
     cb.send_local_reply(LocalReply {
       status: match r.status_code {
         0 => config.status_on_error,

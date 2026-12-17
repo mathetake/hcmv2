@@ -2,7 +2,6 @@
 
 pub mod filter;
 
-use crate::format::json::JsonFormat;
 use crate::format::{Context, Format, Formatter};
 use envoy_types::pb::envoy::config::accesslog::v3::access_log::ConfigType;
 use envoy_types::pb::envoy::config::accesslog::v3::AccessLog as AccessLogConfig;
@@ -138,14 +137,8 @@ pub fn parse(config: &AccessLogConfig) -> Result<(Option<Filter>, Formatter, Des
       if c.path.is_empty() {
         return Err("FileAccessLog path must not be empty".to_string());
       }
-      #[allow(deprecated)]
+      crate::deprecated::file_access_log(&c)?;
       let formatter = match &c.access_log_format {
-        Some(AccessLogFormat::Format(f)) if !f.is_empty() => {
-          Formatter::Text(Format::parse(f, false)?)
-        },
-        Some(AccessLogFormat::JsonFormat(s) | AccessLogFormat::TypedJsonFormat(s)) => {
-          Formatter::Json(JsonFormat::new(s, false)?)
-        },
         Some(AccessLogFormat::LogFormat(f)) => Formatter::new(f)?,
         _ => default()?,
       };

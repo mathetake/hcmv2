@@ -9948,12 +9948,9 @@ mod tests {
 
   fn buffer_limited(limit: u32) -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
     let mut rc = retry_routes("5xx", |_| {});
-    #[allow(deprecated)]
-    {
-      rc.virtual_hosts[0].routes[0].per_request_buffer_limit_bytes = Some(crate::with(
-        |v: &mut envoy_types::pb::google::protobuf::UInt32Value| v.value = limit,
-      ));
-    }
+    rc.virtual_hosts[0].routes[0].request_body_buffer_limit = Some(crate::with(
+      |v: &mut envoy_types::pb::google::protobuf::UInt64Value| v.value = limit.into(),
+    ));
     rc
   }
 
@@ -14437,10 +14434,18 @@ mod tests {
     pub(super) fn config_with(filter: Option<AccessLogFilter>, format: &str) -> AccessLogConfig {
       let file = crate::with(|f: &mut FileAccessLog| {
         f.path = "unused".to_string();
-        #[allow(deprecated)]
-        {
-          f.access_log_format = Some(AccessLogFormat::Format(format.to_string()));
-        }
+        use envoy_types::pb::envoy::config::core::v3 as core;
+        f.access_log_format = Some(AccessLogFormat::LogFormat(crate::with(
+          |s: &mut core::SubstitutionFormatString| {
+            s.format = Some(core::substitution_format_string::Format::TextFormatSource(
+              crate::with(|d: &mut core::DataSource| {
+                d.specifier = Some(core::data_source::Specifier::InlineString(
+                  format.to_string(),
+                ));
+              }),
+            ));
+          },
+        )));
       });
       crate::with(|c: &mut AccessLogConfig| {
         c.name = "log".to_string();
@@ -20476,10 +20481,9 @@ mod tests {
           p.cluster = "mirror".to_string()
         })];
       });
-      #[allow(deprecated)]
       if let Some(limit) = route {
-        rc.virtual_hosts[0].routes[0].per_request_buffer_limit_bytes = Some(crate::with(
-          |v: &mut envoy_types::pb::google::protobuf::UInt32Value| v.value = limit,
+        rc.virtual_hosts[0].routes[0].request_body_buffer_limit = Some(crate::with(
+          |v: &mut envoy_types::pb::google::protobuf::UInt64Value| v.value = limit.into(),
         ));
       }
       let (mut c, _) = connection_with_routes(Behavior::Pass, rc);

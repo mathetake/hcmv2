@@ -9,8 +9,10 @@ use envoy_types::pb::envoy::config::accesslog::v3::{
   LogTypeFilter,
   ResponseFlagFilter,
 };
+use envoy_types::pb::envoy::config::core::v3::data_source::Specifier;
 use envoy_types::pb::envoy::config::core::v3::{
   substitution_format_string,
+  DataSource,
   SubstitutionFormatString,
 };
 use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
@@ -41,11 +43,18 @@ fn file(path: &str, format: Option<AccessLogFormat>) -> Any {
 }
 
 fn text(format: &str) -> SubstitutionFormatString {
-  #[allow(deprecated)]
   crate::with(|s: &mut SubstitutionFormatString| {
-    s.format = Some(substitution_format_string::Format::TextFormat(
-      format.to_string(),
+    s.format = Some(substitution_format_string::Format::TextFormatSource(
+      crate::with(|d: &mut DataSource| {
+        d.specifier = Some(Specifier::InlineString(format.to_string()))
+      }),
     ))
+  })
+}
+
+fn json_format(fields: &[(&str, &str)]) -> SubstitutionFormatString {
+  crate::with(|s: &mut SubstitutionFormatString| {
+    s.format = Some(substitution_format_string::Format::JsonFormat(json(fields)))
   })
 }
 
@@ -114,35 +123,21 @@ fn formats() {
     "[2024-03-05T06:07:08.009Z] \"GET /p HTTP/1.1\" 503 UH 3 19 42 - \"-\" \"curl\" \"rid\" \
      \"example.com\" \"-\"\n"
   );
-  #[allow(deprecated)]
   let cases = [
-    (AccessLogFormat::Format(String::new()), None),
     (
-      AccessLogFormat::Format("%RESPONSE_FLAGS_LONG% %ACCESS_LOG_TYPE%".to_string()),
-      Some("NoHealthyUpstream DownstreamEnd"),
+      text("%RESPONSE_FLAGS_LONG% %ACCESS_LOG_TYPE%"),
+      "NoHealthyUpstream DownstreamEnd",
     ),
     (
-      AccessLogFormat::JsonFormat(json(&[
-        ("code", "%RESPONSE_CODE%"),
-        ("up", "%UPSTREAM_HOST%"),
-      ])),
-      Some("{\"code\":503,\"up\":null}\n"),
+      json_format(&[("code", "%RESPONSE_CODE%"), ("up", "%UPSTREAM_HOST%")]),
+      "{\"code\":503,\"up\":null}\n",
     ),
-    (
-      AccessLogFormat::TypedJsonFormat(json(&[("bytes", "%BYTES_SENT%")])),
-      Some("{\"bytes\":19}\n"),
-    ),
-    (
-      AccessLogFormat::LogFormat(text("%DURATION%|%REQUEST_DURATION%\n")),
-      Some("42|-\n"),
-    ),
+    (text("%DURATION%|%REQUEST_DURATION%\n"), "42|-\n"),
   ];
   for (format, want) in cases {
+    let format = AccessLogFormat::LogFormat(format);
     let got = run(&config(file("p", Some(format.clone())), None), &ctx);
-    match want {
-      Some(want) => assert_eq!(got, want, "{format:?}"),
-      None => assert!(got.starts_with("[2024-03-05T06:07:08.009Z] \"GET"), "{got}"),
-    }
+    assert_eq!(got, want, "{format:?}");
   }
   let stdout = crate::with(|s: &mut StdoutAccessLog| {
     s.access_log_format = Some(stdout_access_log::AccessLogFormat::LogFormat(text(
@@ -262,8 +257,7 @@ fn errors() {
         "invalid type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog"
       )
   );
-  #[allow(deprecated)]
-  let bad = AccessLogFormat::Format("%NOPE%".to_string());
+  let bad = AccessLogFormat::LogFormat(text("%NOPE%"));
   assert_eq!(
     parse(&config(file("p", Some(bad)), None)).unwrap_err(),
     "Not supported field in StreamInfo: NOPE"

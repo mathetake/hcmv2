@@ -28,6 +28,7 @@ pub mod config;
 pub mod config_env;
 pub mod connection;
 pub mod data_source;
+pub mod deprecated;
 pub mod downstream;
 pub mod filter;
 pub mod filter_chain;

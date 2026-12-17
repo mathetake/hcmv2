@@ -38,8 +38,12 @@ only on its main thread, so HCM v2 reads the keys there and refreshes them as wo
 A connection's timers use its network filter's Envoy timer, on its worker thread. HTTP filters have no
 timer ABI, so the fault and ext_proc filters' timers run on a thread of the module that wakes the filter
 through its scheduler, on the filter's worker thread.
-[KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) lists where it behaves differently from Envoy's HTTP
-connection manager.
+HCM v2 supports none of the deprecated fields of Envoy's API: a configuration that sets one the
+HTTP connection manager still acts on, such as a route's `rate_limits` or `max_grpc_timeout`, a
+header matcher's `exact_match` or `append` of a header to add, is rejected with an error that names
+the field.
+[KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) lists them, and where else it behaves differently
+from Envoy's HTTP connection manager.
 
 ## Performance
 

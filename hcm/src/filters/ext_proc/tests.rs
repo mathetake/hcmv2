@@ -76,11 +76,13 @@ fn header_value(key: &str, value: &str) -> HeaderValue {
   })
 }
 
-#[allow(deprecated)]
+/// A header to set, with the deprecated `append` if any.
 fn set(key: &str, value: &str, append: Option<bool>) -> HeaderValueOption {
   with(|o: &mut HeaderValueOption| {
     o.header = Some(header_value(key, value));
-    o.append = append.map(|v| with(|b: &mut BoolValue| b.value = v));
+    if let Some(append) = append {
+      crate::deprecated::testing::append(o, append);
+    }
   })
 }
 
@@ -713,8 +715,8 @@ fn a_headers_response_mutates_the_headers_and_continues() {
       c.header_mutation = Some(mutation(
         vec![
           set("x-a", "new", None),
-          set("X-B", "more", Some(true)),
-          set("x-c", "3", Some(true)),
+          set("X-B", "more", None),
+          set("x-c", "3", None),
           with(|o: &mut HeaderValueOption| o.header = None),
         ],
         &["x-gone", "x-b-not-there"],
@@ -727,7 +729,6 @@ fn a_headers_response_mutates_the_headers_and_continues() {
       (":method", "GET"),
       (":path", "/a"),
       (":authority", "host"),
-      ("x-b", "2"),
       ("x-a", "new"),
       ("x-b", "more"),
       ("x-c", "3"),
@@ -1045,7 +1046,6 @@ fn routing_and_system_headers_are_ignored_by_default() {
         set(":scheme", "https", None),
         set("x-envoy-foo", "1", None),
         set(":path", "/b", None),
-        set(":path", "/c", Some(true)),
       ],
       &[":path", "host"],
     ),
@@ -1061,7 +1061,7 @@ fn routing_and_system_headers_are_ignored_by_default() {
   );
   assert!(cb.replies.is_empty());
   assert_eq!(cb.continued_decoding, 1);
-  assert_eq!(t.count("rejected_header_mutations"), 8);
+  assert_eq!(t.count("rejected_header_mutations"), 7);
 }
 
 #[test]
@@ -1405,11 +1405,7 @@ fn an_immediate_response_replies_in_the_stream_s_place() {
     i.details = "not\tallowed here".to_string();
     i.grpc_status = Some(with(|g: &mut GrpcStatus| g.status = 999));
     i.headers = Some(mutation(
-      vec![
-        set("x-a", "1", None),
-        set("x-a", "2", Some(true)),
-        set("x-envoy-z", "1", None),
-      ],
+      vec![set("x-a", "1", None), set("x-envoy-z", "1", None)],
       &["x-r"],
     ));
   });
@@ -1420,10 +1416,7 @@ fn an_immediate_response_replies_in_the_stream_s_place() {
     cb.replies,
     [LocalReply {
       status: 403,
-      headers: vec![
-        (b"x-a".to_vec(), b"1".to_vec()),
-        (b"x-a".to_vec(), b"2".to_vec())
-      ],
+      headers: vec![(b"x-a".to_vec(), b"1".to_vec())],
       body: b"no".to_vec(),
       details: "not_allowed_here".to_string(),
       grpc_status: Some(999),
@@ -2723,72 +2716,51 @@ fn mutations_lower_case_names_before_checking_them() {
 }
 
 #[test]
-fn append_is_read_from_its_value() {
-  let mut t = T::new(|_| {});
-  let mut cb = get_request();
-  cb.request_headers.as_mut().unwrap().add(b"accept", b"a");
-  let cb = applied(
-    &mut t,
-    cb,
-    mutation(
-      vec![
-        set("x-a", "2", Some(false)),
-        set(":x", "1", Some(true)),
-        set("accept", "b", Some(true)),
-      ],
-      &[],
-    ),
-  );
-  let h = cb.request_headers.as_ref().unwrap();
-  assert_eq!(h.get_all(b"x-a"), [&b"2"[..]]);
-  assert_eq!(h.get(b":x"), Some(&b"1"[..]), "a new header is set");
-  assert_eq!(h.get_all(b"accept"), [&b"a,b"[..]], "inline");
-  assert_eq!(t.count("rejected_header_mutations"), 0);
+fn a_mutation_that_sets_the_deprecated_append_fails_as_a_whole() {
+  for append in [true, false] {
+    let mut t = T::new(|c| c.status_on_error = status(503));
+    let (cb, _) = failed_mutation(
+      &mut t,
+      mutation(
+        vec![set("x-z", "1", None), set("x-a", "2", Some(append))],
+        &["x-a"],
+      ),
+    );
+    assert_eq!(cb.replies.len(), 1);
+    assert_eq!(cb.replies[0].status, 503);
+    assert_eq!(
+      cb.replies[0].details,
+      "header_mutation_set_uses_deprecated_append"
+    );
+    assert_eq!(
+      pairs(cb.request_headers.as_ref()),
+      owned(&[
+        (":method", "GET"),
+        (":path", "/a"),
+        (":authority", "host"),
+        ("x-a", "1")
+      ]),
+      "nothing of it is applied"
+    );
+    assert_eq!(t.count("rejected_header_mutations"), 1);
+  }
 
-  let mut t = T::new(|c| c.processing_mode = mode(|m| m.response_trailer_mode = SEND));
+  // Of an immediate response, the reply goes without the headers of such a mutation.
+  let mut t = T::new(|_| {});
   let mut f = t.filter();
   let mut cb = get_request();
   t.request_headers(&mut f, &mut cb, true);
-  t.respond(&mut f, &mut cb, request_headers(|_| {}));
-  cb.response_headers = Some(headers(&[
-    (":status", "200"),
-    ("access-control-allow-origin", "a"),
-  ]));
-  t.response_headers(&mut f, &mut cb, false);
-  t.respond(
-    &mut f,
-    &mut cb,
-    response_headers(|c| {
-      c.header_mutation = Some(mutation(
-        vec![set("access-control-allow-origin", "b", Some(true))],
-        &[],
-      ))
-    }),
-  );
-  assert_eq!(
-    cb.response_headers
-      .as_ref()
-      .unwrap()
-      .get_all(b"access-control-allow-origin"),
-    [&b"a,b"[..]]
-  );
-  cb.response_trailers = Some(headers(&[("grpc-message", "a")]));
-  t.run(|| f.on_response_trailers(&mut cb));
-  t.respond(
-    &mut f,
-    &mut cb,
-    trailers_response(
-      ENC,
-      Some(mutation(vec![set("grpc-message", "b", Some(true))], &[])),
-    ),
-  );
-  assert_eq!(
-    cb.response_trailers
-      .as_ref()
-      .unwrap()
-      .get_all(b"grpc-message"),
-    [&b"a,b"[..]]
-  );
+  let r = immediate(|i| {
+    i.status = status(403);
+    i.headers = Some(mutation(
+      vec![set("x-a", "1", None), set("x-a", "2", Some(true))],
+      &["x-r"],
+    ));
+  });
+  t.run(|| f.on_http_stream_data(&mut cb, 1, &grpc::frame(&r.encode_to_vec()), false));
+  assert_eq!(cb.replies.len(), 1);
+  assert_eq!(cb.replies[0].status, 403);
+  assert!(cb.replies[0].headers.is_empty());
 }
 
 #[test]

@@ -383,7 +383,6 @@ fn check_service(s: &GrpcService) -> Result<(), String> {
 }
 
 /// Validates the configuration as its constraints and `verifyFilterConfig` say.
-#[allow(deprecated)]
 fn validate(c: &ExternalProcessor) -> Result<(), String> {
   const M: &str = "ExternalProcessor";
   if let Some(s) = &c.grpc_service {
@@ -596,7 +595,6 @@ fn merge_header_value(metadata: &mut Vec<HeaderValue>, header: &HeaderValue) {
 }
 
 impl PerRoute {
-  #[allow(deprecated)]
   fn new(bytes: &[u8]) -> Result<Self, String> {
     const M: &str = "ExtProcPerRoute";
     let c = ExtProcPerRoute::decode(bytes).map_err(|e| e.to_string())?;
@@ -1270,8 +1268,9 @@ impl Filter {
       .collect();
   }
 
-  /// `MutationUtils::applyHeaderMutations`.
-  #[allow(deprecated)]
+  /// `MutationUtils::applyHeaderMutations`, but for the deprecated `append` of a header to set,
+  /// the way a processor asks for a value to be added to those the header has: a mutation that
+  /// sets it fails as a whole, rather than replace what it meant to keep.
   fn apply_mutation(
     &self,
     h: &mut HeaderMap,
@@ -1281,6 +1280,14 @@ impl Filter {
     skip_content_length: bool,
   ) -> Result<(), Failure> {
     let rejected = &self.config.stats.rejected_header_mutations;
+    if m
+      .set_headers
+      .iter()
+      .any(|s| crate::deprecated::header_value_option(s).is_err())
+    {
+      rejected.inc();
+      return Err(Failure::Error("header_mutation_set_uses_deprecated_append"));
+    }
     if m.remove_headers.len() > MAX_HEADERS_COUNT || m.set_headers.len() > MAX_HEADERS_COUNT {
       rejected.inc();
       return Err(Failure::Error(
@@ -1326,22 +1333,14 @@ impl Filter {
       }
       let key = hv.key.to_ascii_lowercase();
       let key = key.as_bytes();
-      let append = s.append.as_ref().is_some_and(|v| v.value);
-      let op = if append && h.contains(key) {
-        Operation::Append
-      } else {
-        Operation::Set
-      };
       let check = if replacing && key == b":method" {
         Check::Ok
       } else {
-        self.config.rules.check(op, key, value)
+        self.config.rules.check(Operation::Set, key, value)
       };
       match check {
         Check::Ok => {
-          if !append {
-            h.remove(key);
-          }
+          h.remove(key);
           match kind {
             HeaderKind::RequestHeaders => h.add_request_header(key, value),
             HeaderKind::ResponseHeaders => h.add_response_header(key, value),

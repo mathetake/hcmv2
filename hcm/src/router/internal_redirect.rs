@@ -2,7 +2,6 @@
 //! redirect predicates (`source/extensions/internal_redirect/`).
 
 use envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig;
-use envoy_types::pb::envoy::config::route::v3::route_action::InternalRedirectAction;
 use envoy_types::pb::envoy::config::route::v3::RouteAction;
 use envoy_types::pb::envoy::extensions::internal_redirect::allow_listed_routes::v3 as allow_listed;
 use prost::Message;
@@ -41,21 +40,10 @@ pub struct RedirectState {
 }
 
 impl InternalRedirectPolicy {
-  /// `buildInternalRedirectPolicy`: the route's policy, or one from the deprecated
-  /// `internal_redirect_action` and `max_internal_redirects`.
-  #[allow(deprecated)]
+  /// `buildInternalRedirectPolicy`: the route's policy.
   pub fn new(ra: &RouteAction) -> Result<Option<Self>, String> {
     let Some(p) = &ra.internal_redirect_policy else {
-      if ra.internal_redirect_action != InternalRedirectAction::HandleInternalRedirect as i32 {
-        return Ok(None);
-      }
-      return Ok(Some(Self {
-        codes: vec![302],
-        max_internal_redirects: ra.max_internal_redirects.as_ref().map_or(1, |v| v.value),
-        allow_cross_scheme_redirect: false,
-        response_headers_to_copy: Vec::new(),
-        predicates: Vec::new(),
-      }));
+      return Ok(None);
     };
     let codes = if p.redirect_response_codes.is_empty() {
       vec![302]
@@ -144,7 +132,7 @@ mod tests {
   use super::*;
   use crate::with;
   use envoy_types::pb::envoy::config::route::v3::InternalRedirectPolicy as Proto;
-  use envoy_types::pb::google::protobuf::{Any, UInt32Value};
+  use envoy_types::pb::google::protobuf::Any;
 
   fn predicate(type_url: &str, value: Vec<u8>) -> TypedExtensionConfig {
     with(|c: &mut TypedExtensionConfig| {
@@ -163,20 +151,10 @@ mod tests {
   }
 
   #[test]
-  #[allow(deprecated)]
-  fn policies_come_from_the_route_or_its_deprecated_fields() {
+  fn policies_come_from_the_route() {
     assert!(InternalRedirectPolicy::new(&RouteAction::default())
       .unwrap()
       .is_none());
-    let p = InternalRedirectPolicy::new(&with(|ra: &mut RouteAction| {
-      ra.internal_redirect_action = InternalRedirectAction::HandleInternalRedirect as i32;
-      ra.max_internal_redirects = Some(with(|v: &mut UInt32Value| v.value = 3));
-    }))
-    .unwrap()
-    .unwrap();
-    assert!(p.redirects(302) && !p.redirects(301));
-    assert_eq!(p.max_internal_redirects, 3);
-
     let p = policy(|_| {}).unwrap().unwrap();
     assert!(p.redirects(302) && !p.redirects(303));
     assert_eq!(p.max_internal_redirects, 1);

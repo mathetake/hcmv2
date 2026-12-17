@@ -694,9 +694,9 @@ fn header_and_query_matches() {
         )];
       }),
       route_with(prefix("/"), to("not-b"), |m| {
-        #[allow(deprecated)]
-        let spec = HeaderMatchSpecifier::ExactMatch("b".to_string());
-        m.headers = vec![hm("x-a", Some(spec), |m| m.invert_match = true)];
+        m.headers = vec![hm("x-a", Some(exact_header("b")), |m| {
+          m.invert_match = true
+        })];
       }),
       route_with(prefix("/"), to("query"), |m| {
         m.query_parameters = vec![
@@ -775,30 +775,18 @@ fn header_matcher_variants() {
     h
   };
   let none = HeaderMap::new();
-  #[allow(deprecated)]
-  {
-    let any = matcher(
-      Some(HeaderMatchSpecifier::ExactMatch(String::new())),
-      |_| {},
-    );
-    assert!(any.matches(&with_value("whatever")));
-    assert!(!any.matches(&none));
-    let prefix = matcher(
-      Some(HeaderMatchSpecifier::PrefixMatch("ab".to_string())),
-      |_| {},
-    );
-    assert!(prefix.matches(&with_value("abc")) && !prefix.matches(&with_value("ABc")));
-    let suffix = matcher(
-      Some(HeaderMatchSpecifier::SuffixMatch("bc".to_string())),
-      |_| {},
-    );
-    assert!(suffix.matches(&with_value("abc")));
-    let contains = matcher(
-      Some(HeaderMatchSpecifier::ContainsMatch("b".to_string())),
-      |_| {},
-    );
-    assert!(contains.matches(&with_value("abc")) && !contains.matches(&with_value("ac")));
-  }
+  let prefix = matcher(Some(prefix_header("ab")), |_| {});
+  assert!(prefix.matches(&with_value("abc")) && !prefix.matches(&with_value("ABc")));
+  let suffix = matcher(
+    Some(string_header(MatchPattern::Suffix("bc".to_string()))),
+    |_| {},
+  );
+  assert!(suffix.matches(&with_value("abc")));
+  let contains = matcher(
+    Some(string_header(MatchPattern::Contains("b".to_string()))),
+    |_| {},
+  );
+  assert!(contains.matches(&with_value("abc")) && !contains.matches(&with_value("ac")));
   let present = matcher(None, |_| {});
   assert!(present.matches(&with_value("")) && !present.matches(&none));
   let inverted_present = matcher(Some(HeaderMatchSpecifier::PresentMatch(true)), |m| {
@@ -818,11 +806,10 @@ fn header_matcher_variants() {
     m.treat_missing_header_as_empty = true
   });
   assert!(present_missing_as_empty.matches(&none));
-  #[allow(deprecated)]
   let regex = matcher(
-    Some(HeaderMatchSpecifier::SafeRegexMatch(with(
+    Some(string_header(MatchPattern::SafeRegex(with(
       |r: &mut RegexMatcher| r.regex = "[a-c]+".to_string(),
-    ))),
+    )))),
     |_| {},
   );
   assert!(regex.matches(&with_value("abc")) && !regex.matches(&with_value("abcd")));
@@ -1426,10 +1413,11 @@ fn source(s: DataSpecifier) -> Option<DataSource> {
 
 #[test]
 fn direct_response_body_formats() {
-  #[allow(deprecated)]
   let text = |f: &str, content_type: &str| {
     Some(with(|s: &mut SubstitutionFormatString| {
-      s.format = Some(FormatCase::TextFormat(f.to_string()));
+      s.format = Some(FormatCase::TextFormatSource(
+        source(DataSpecifier::InlineString(f.to_string())).unwrap(),
+      ));
       s.content_type = content_type.to_string();
     }))
   };
@@ -1752,48 +1740,7 @@ fn timeouts() {
 }
 
 #[test]
-fn grpc_timeouts() {
-  #[allow(deprecated)]
-  let t = one_route(route(
-    prefix("/"),
-    forward(|a| {
-      a.max_grpc_timeout = ms(10_000);
-      a.grpc_timeout_offset = ms(100);
-    }),
-  ));
-  let run = |timeout: Option<&str>, content_type: &str| {
-    let mut h = req("a", "/");
-    h.add(b"content-type", content_type.as_bytes());
-    if let Some(t) = timeout {
-      h.add(b"grpc-timeout", t.as_bytes());
-    }
-    decide(&t, &mut h);
-    (
-      get(&h, "x-envoy-expected-rq-timeout-ms"),
-      get(&h, "grpc-timeout"),
-    )
-  };
-  assert_eq!(
-    run(Some("2S"), "application/grpc"),
-    (Some("1900".into()), Some("1900m".into()))
-  );
-  assert_eq!(
-    run(Some("1H"), "application/grpc"),
-    (Some("10000".into()), Some("10000m".into()))
-  );
-  assert_eq!(
-    run(None, "application/grpc"),
-    (Some("10000".into()), Some("10000m".into()))
-  );
-  assert_eq!(
-    run(Some("50m"), "application/grpc"),
-    (Some("50".into()), Some("50m".into()))
-  );
-  assert_eq!(
-    run(Some("2S"), "application/json"),
-    (Some("15000".into()), Some("2S".into()))
-  );
-
+fn grpc_timeout_values() {
   let mut h = HeaderMap::new();
   for (value, expected) in [
     ("1H", Some(3_600_000)),
@@ -3195,32 +3142,26 @@ fn retry_headers_are_read_then_removed() {
 }
 
 #[test]
-#[allow(deprecated)]
 fn request_body_buffer_limits() {
-  let limits =
-    |vh_new: Option<u64>, vh_old: Option<u32>, r_new: Option<u64>, r_old: Option<u32>| {
-      let mut r = route(prefix("/"), to("c"));
-      r.request_body_buffer_limit = r_new.map(|v| with(|w: &mut UInt64Value| w.value = v));
-      r.per_request_buffer_limit_bytes = r_old.map(|v| with(|w: &mut UInt32Value| w.value = v));
-      let mut vh = vhost("vh", &["*"], vec![r]);
-      vh.request_body_buffer_limit = vh_new.map(|v| with(|w: &mut UInt64Value| w.value = v));
-      vh.per_request_buffer_limit_bytes = vh_old.map(|v| with(|w: &mut UInt32Value| w.value = v));
-      let t = table(vec![vh]);
-      let mut h = req("a", "/");
-      let selected = t.route(&h, 0).unwrap();
-      let limit = forwarded(decide(&t, &mut h)).1;
-      assert_eq!(t.request_body_buffer_limit(&selected), limit);
-      limit
-    };
-  assert_eq!(limits(None, None, None, None), None);
-  assert_eq!(limits(None, Some(4), None, None), Some(4));
-  assert_eq!(limits(None, Some(4), None, Some(3)), Some(3));
-  assert_eq!(limits(Some(2), Some(4), None, Some(3)), Some(2));
-  assert_eq!(limits(Some(2), Some(4), Some(1), Some(3)), Some(1));
+  let limits = |vh_limit: Option<u64>, route_limit: Option<u64>| {
+    let mut r = route(prefix("/"), to("c"));
+    r.request_body_buffer_limit = route_limit.map(|v| with(|w: &mut UInt64Value| w.value = v));
+    let mut vh = vhost("vh", &["*"], vec![r]);
+    vh.request_body_buffer_limit = vh_limit.map(|v| with(|w: &mut UInt64Value| w.value = v));
+    let t = table(vec![vh]);
+    let mut h = req("a", "/");
+    let selected = t.route(&h, 0).unwrap();
+    let limit = forwarded(decide(&t, &mut h)).1;
+    assert_eq!(t.request_body_buffer_limit(&selected), limit);
+    limit
+  };
+  assert_eq!(limits(None, None), None);
+  assert_eq!(limits(Some(2), None), Some(2));
+  assert_eq!(limits(None, Some(1)), Some(1));
+  assert_eq!(limits(Some(2), Some(1)), Some(1));
 }
 
 #[test]
-#[allow(deprecated)]
 fn only_a_route_that_forwards_has_a_buffer_limit() {
   let mut r = route(
     prefix("/"),
@@ -3228,7 +3169,7 @@ fn only_a_route_that_forwards_has_a_buffer_limit() {
   );
   r.request_body_buffer_limit = Some(with(|w: &mut UInt64Value| w.value = 9));
   let mut vh = vhost("vh", &["*"], vec![r]);
-  vh.per_request_buffer_limit_bytes = Some(with(|w: &mut UInt32Value| w.value = 4));
+  vh.request_body_buffer_limit = Some(with(|w: &mut UInt64Value| w.value = 4));
   let t = table(vec![vh]);
   let selected = t.route(&req("a", "/"), 0).unwrap();
   assert_eq!(t.request_body_buffer_limit(&selected), None);
@@ -3491,13 +3432,11 @@ fn grpc_timeout_headers_set_the_stream_duration() {
 }
 
 #[test]
-#[allow(deprecated)]
 fn a_max_stream_duration_turns_off_the_route_timeouts() {
   let t = one_route(route(
     prefix("/"),
     forward(|a| {
       a.timeout = ms(3000);
-      a.max_grpc_timeout = ms(1000);
       a.max_stream_duration = Some(Default::default());
     }),
   ));
@@ -3505,7 +3444,7 @@ fn a_max_stream_duration_turns_off_the_route_timeouts() {
   let Decision::Forward { timeouts, .. } = decide(&t, &mut h) else {
     panic!()
   };
-  assert_eq!((timeouts.global_ms, timeouts.grpc_timeout), (0, false));
+  assert_eq!(timeouts.global_ms, 0);
   assert_eq!(get(&h, "x-envoy-expected-rq-timeout-ms"), None);
   assert_eq!(get(&h, "grpc-timeout").as_deref(), Some("5S"));
 }
@@ -4178,74 +4117,4 @@ fn snapshots_outlive_replaced_tables() {
   assert_eq!(cluster(&before), "old");
   assert_eq!(cluster(&after), "new");
   assert!(!Arc::ptr_eq(&before, &after));
-}
-
-#[test]
-#[allow(deprecated)]
-fn rate_limits_of_routes_and_virtual_hosts() {
-  use envoy_types::pb::envoy::config::route::v3::rate_limit::action::{
-    ActionSpecifier,
-    GenericKey,
-  };
-  use envoy_types::pb::envoy::config::route::v3::rate_limit::Action as RateLimitAction;
-  use envoy_types::pb::envoy::config::route::v3::RateLimit;
-  let rate_limit = |value: &str| {
-    with(|r: &mut RateLimit| {
-      r.actions = vec![with(|a: &mut RateLimitAction| {
-        a.action_specifier = Some(ActionSpecifier::GenericKey(with(|g: &mut GenericKey| {
-          g.descriptor_value = value.to_string()
-        })))
-      })]
-    })
-  };
-  let mut vh = vhost(
-    "vh",
-    &["*"],
-    vec![
-      route(
-        prefix("/included"),
-        forward(|a| {
-          a.rate_limits = vec![rate_limit("route")];
-          a.include_vh_rate_limits = Some(with(|b: &mut BoolValue| b.value = true));
-        }),
-      ),
-      route(prefix("/plain"), to("c")),
-      route(
-        prefix("/direct"),
-        Action::DirectResponse(with(|d: &mut DirectResponseAction| d.status = 200)),
-      ),
-    ],
-  );
-  vh.rate_limits = vec![rate_limit("vh")];
-  let t = table(vec![vh.clone()]);
-  let limits = |path: &str| {
-    let s = t.route(&req("a", path), 0).unwrap();
-    t.rate_limits(&s).map(|r| {
-      (
-        r.route.is_empty(),
-        r.virtual_host.is_empty(),
-        r.include_virtual_host,
-      )
-    })
-  };
-  assert_eq!(limits("/included"), Some((false, false, true)));
-  assert_eq!(limits("/plain"), Some((true, false, false)));
-  assert_eq!(limits("/direct"), None);
-
-  let error = |vh: VirtualHostProto| RouteTable::new(&config(vec![vh])).err().unwrap();
-  let mut invalid = vh.clone();
-  invalid.rate_limits = vec![RateLimit::default()];
-  assert!(
-    error(invalid).contains("RateLimitValidationError.Actions"),
-    "virtual host"
-  );
-  let mut invalid = vh;
-  invalid.routes[1] = route(
-    prefix("/plain"),
-    forward(|a| a.rate_limits = vec![RateLimit::default()]),
-  );
-  assert!(
-    error(invalid).contains("RateLimitValidationError.Actions"),
-    "route"
-  );
 }

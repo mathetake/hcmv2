@@ -38,7 +38,6 @@ fn mirror_fields(policies: &[RequestMirrorPolicy]) -> [(&'static str, bool); 2] 
 }
 
 /// The ignored fields, as `level.field`, each named once.
-#[allow(deprecated)]
 pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
   let mut out: Vec<String> = Vec::new();
   let mut note = |level: &str, fields: &[(&str, bool)]| {
@@ -61,7 +60,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
     note(
       "virtual_host",
       &[
-        ("cors", set(&vh.cors)),
         (
           "retry_policy_typed_config",
           set(&vh.retry_policy_typed_config),
@@ -85,7 +83,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
               "retry_policy_typed_config",
               set(&a.retry_policy_typed_config),
             ),
-            ("cors", set(&a.cors)),
             (
               "upgrade_configs.connect_config (CONNECT-UDP)",
               a.upgrade_configs.iter().any(|u| {
@@ -122,7 +119,6 @@ mod tests {
   use envoy_types::pb::google::protobuf::{Any, Duration};
 
   #[test]
-  #[allow(deprecated)]
   fn names_each_ignored_field_once() {
     let per_try_only = with(|p: &mut RetryPolicy| p.per_try_timeout = Some(Duration::default()));
     let with_retries = with(|p: &mut RetryPolicy| {
@@ -159,12 +155,10 @@ mod tests {
             p.retry_priority = Some(Default::default());
           }));
           vh.include_is_timeout_retry_header = true;
-          vh.per_request_buffer_limit_bytes = Some(Default::default());
           vh.routes = vec![forward(&per_try_only), forward(&with_retries)];
         }),
         with(|vh: &mut VirtualHost| {
           vh.hedge_policy = Some(HedgePolicy::default());
-          vh.cors = Some(Default::default());
         }),
       ];
       rc.route_specifiers = vec![Default::default()];
@@ -179,7 +173,6 @@ mod tests {
         "route_config.request_mirror_policies.stat_prefix",
         "virtual_host.retry_policy.retry_priority",
         "route.route.retry_policy.retry_host_predicate (omit_host_metadata)",
-        "virtual_host.cors",
       ]
     );
     assert!(ignored_fields(&RouteConfiguration::default()).is_empty());

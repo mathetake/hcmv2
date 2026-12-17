@@ -71,19 +71,14 @@ impl Config {
     )
   }
 
-  /// `DynamicModuleFilterPerRoute`, whose `filter_name` falls back to `per_route_config_name`.
-  #[allow(deprecated)]
+  /// `DynamicModuleFilterPerRoute`.
   fn parse_per_route(bytes: &[u8]) -> Result<Self, String> {
     let proto = DynamicModuleFilterPerRoute::decode(bytes)
       .map_err(|e| format!("invalid DynamicModuleFilterPerRoute: {e}"))?;
-    let filter_name = if proto.filter_name.is_empty() {
-      proto.per_route_config_name
-    } else {
-      proto.filter_name
-    };
+    crate::deprecated::dynamic_module_per_route(&proto)?;
     Self::new(
       proto.dynamic_module_config,
-      filter_name,
+      proto.filter_name,
       proto.filter_config.as_ref(),
     )
   }
@@ -801,14 +796,12 @@ mod tests {
   }
 
   #[test]
-  #[allow(deprecated)]
   fn per_route_config_fields() {
     let per_route = |f: &dyn Fn(&mut DynamicModuleFilterPerRoute)| {
       Config::parse_per_route(&with(f).encode_to_vec())
     };
     let c = per_route(&|f| {
       f.dynamic_module_config = module_config("m");
-      f.per_route_config_name = "old".to_string();
       f.filter_name = "new".to_string();
       f.filter_config =
         string_any(with(|s: &mut StringValue| s.value = "cfg".to_string()).encode_to_vec());
@@ -822,14 +815,10 @@ mod tests {
       ),
       ("m", "new", &b"cfg"[..])
     );
-    let c = per_route(&|f| {
-      f.dynamic_module_config = module_config("m");
-      f.per_route_config_name = "old".to_string();
-    })
-    .unwrap();
+    let c = per_route(&|f| f.dynamic_module_config = module_config("m")).unwrap();
     assert_eq!(
       (c.filter_name.as_str(), &c.filter_config[..]),
-      ("old", &b""[..])
+      ("", &b""[..])
     );
     assert_eq!(
       per_route(&|_| {}).err().unwrap(),

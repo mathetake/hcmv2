@@ -21,7 +21,6 @@ use envoy_types::pb::envoy::config::route::v3::rate_limit::XRateLimitOption;
 use envoy_types::pb::envoy::extensions::common::ratelimit::v3::{
   LocalRateLimitDescriptor,
   RateLimitsOverrideOption,
-  VhRateLimitsOptions,
   XRateLimitHeadersRfcVersion,
 };
 use envoy_types::pb::envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit;
@@ -470,9 +469,6 @@ struct Config {
   limiter: Limiter,
   rate_limits: Policies,
   has_descriptors: bool,
-  /// `stage` of the route's and virtual host's rate limits it takes, without `rate_limits`.
-  stage: u32,
-  vh_rate_limits: VhRateLimitsOptions,
   filter_enabled: Option<Fraction>,
   filter_enforced: Option<Fraction>,
   request_headers_when_not_enforced: HeaderMutations,
@@ -532,8 +528,8 @@ fn validate_descriptor(d: &LocalRateLimitDescriptor) -> Result<(), String> {
 }
 
 impl Config {
-  #[allow(deprecated)]
   fn new(c: &LocalRateLimit, per_route: bool) -> Result<Self, String> {
+    crate::deprecated::local_rate_limit(c)?;
     if c.stat_prefix.is_empty() {
       return Err(invalid(
         "StatPrefix",
@@ -566,8 +562,6 @@ impl Config {
       "EnableXRatelimitHeaders",
       XRateLimitHeadersRfcVersion::try_from(c.enable_x_ratelimit_headers).is_ok(),
     )?;
-    let vh_rate_limits = VhRateLimitsOptions::try_from(c.vh_rate_limits);
-    defined("VhRateLimits", vh_rate_limits.is_ok())?;
     let override_option = RateLimitsOverrideOption::try_from(c.rate_limits_override_option);
     defined("RateLimitsOverrideOption", override_option.is_ok())?;
     if c.max_dynamic_descriptors.is_some_and(|m| m.value < 1) {
@@ -582,9 +576,6 @@ impl Config {
     };
     for (i, d) in c.descriptors.iter().enumerate() {
       validate_descriptor(d).map_err(|e| embedded(&format!("Descriptors[{i}]"), &e))?;
-    }
-    if c.stage > 10 {
-      return Err(invalid("Stage", "value must be less than or equal to 10"));
     }
 
     for (unsupported, field) in [
@@ -626,8 +617,6 @@ impl Config {
       limiter,
       rate_limits,
       has_descriptors: !c.descriptors.is_empty(),
-      stage: c.stage,
-      vh_rate_limits: vh_rate_limits.unwrap_or_default(),
       filter_enabled: c.filter_enabled.as_ref().map(Fraction::new),
       filter_enforced: c.filter_enforced.as_ref().map(Fraction::new),
       request_headers_when_not_enforced,
@@ -696,25 +685,19 @@ fn now(cb: &dyn FilterCallbacks) -> f64 {
   cb.stream_info().map_or(0, |i| i.now_ns) as f64 / 1e9
 }
 
-/// The rate limits that make a stream's descriptors.
-enum RateLimits<'a> {
-  /// The configuration's own, on the request or once the stream is done.
-  Own(&'a Policies, bool),
-  /// `populateDescriptors`: those of the route and its virtual host, of a stage, as the option
-  /// for the virtual host's says.
-  Route(u32, VhRateLimitsOptions),
-}
-
-/// The descriptors of the rate limits for the stream.
-fn descriptors(cb: &mut dyn FilterCallbacks, rate_limits: RateLimits) -> Vec<Descriptor> {
-  if matches!(rate_limits, RateLimits::Own(p, _) if p.is_empty()) {
+/// The descriptors of the rate limits for the stream, on the request or once it is done.
+fn descriptors(
+  cb: &mut dyn FilterCallbacks,
+  rate_limits: &Policies,
+  on_stream_done: bool,
+) -> Vec<Descriptor> {
+  if rate_limits.is_empty() {
     return Vec::new();
   }
   let cluster = cb.cluster_name().map(str::to_string);
   let Some(headers) = cb.headers(HeaderKind::RequestHeaders) else {
     return Vec::new();
   };
-  let on_stream_done = matches!(rate_limits, RateLimits::Own(_, true));
   let request = Request {
     headers,
     response_headers: if on_stream_done {
@@ -726,25 +709,7 @@ fn descriptors(cb: &mut dyn FilterCallbacks, rate_limits: RateLimits) -> Vec<Des
     cluster: cluster.as_deref(),
     route_metadata: cb.route_metadata(),
   };
-  let (stage, option) = match rate_limits {
-    RateLimits::Own(p, on_stream_done) => return p.populate(&request, on_stream_done),
-    RateLimits::Route(stage, option) => (stage, option),
-  };
-  let mut out = Vec::new();
-  let Some(route) = cb.route_rate_limits() else {
-    return out;
-  };
-  route.route.populate_local(&request, stage, &mut out);
-  let include = match option {
-    _ if route.include_virtual_host => true,
-    VhRateLimitsOptions::Override => route.route.is_empty(),
-    VhRateLimitsOptions::Include => true,
-    _ => false,
-  };
-  if include {
-    route.virtual_host.populate_local(&request, stage, &mut out);
-  }
-  out
+  rate_limits.populate(&request, on_stream_done)
 }
 
 impl Filter {
@@ -777,10 +742,7 @@ impl Filter {
     let config = self.used();
     let descriptors = match config.has_descriptors {
       false => Vec::new(),
-      true if config.rate_limits.is_empty() => {
-        descriptors(cb, RateLimits::Route(config.stage, config.vh_rate_limits))
-      },
-      true => descriptors(cb, RateLimits::Own(&config.rate_limits, false)),
+      true => descriptors(cb, &config.rate_limits, false),
     };
     config.limiter.request_allowed(&descriptors, now)
   }
@@ -791,7 +753,7 @@ impl Filter {
   fn request_allowed_by_configs(&self, cb: &mut dyn FilterCallbacks, now: f64) -> Decision {
     let mut result: Option<Decision> = None;
     for config in self.applied() {
-      let descriptors = descriptors(cb, RateLimits::Own(&config.rate_limits, false));
+      let descriptors = descriptors(cb, &config.rate_limits, false);
       let level = config.limiter.request_allowed(&descriptors, now);
       let shadow = level.bucket.as_ref().is_some_and(|b| b.shadow_mode);
       if !level.allowed && !shadow {
@@ -810,7 +772,7 @@ impl Filter {
     if self.option != RateLimitsOverrideOption::Unspecified {
       for config in self.applied() {
         if config.rate_limits.on_stream_done() {
-          let descriptors = descriptors(cb, RateLimits::Own(&config.rate_limits, true));
+          let descriptors = descriptors(cb, &config.rate_limits, true);
           config.limiter.consume_descriptors(&descriptors, now);
         }
       }
@@ -818,7 +780,7 @@ impl Filter {
     }
     let config = self.used();
     if config.has_descriptors && config.rate_limits.on_stream_done() {
-      let descriptors = descriptors(cb, RateLimits::Own(&config.rate_limits, true));
+      let descriptors = descriptors(cb, &config.rate_limits, true);
       config.limiter.consume_descriptors(&descriptors, now);
     }
   }
@@ -949,7 +911,6 @@ impl HttpFilter for Filter {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::filters::rate_limit::RoutePolicies;
   use crate::filters::testing::FakeCallbacks;
   use crate::with;
   use envoy_types::pb::envoy::config::core::v3::{
@@ -1541,127 +1502,18 @@ mod tests {
     );
   }
 
-  fn route_policies(rate_limits: Vec<RateLimit>) -> RoutePolicies {
-    RoutePolicies::new(&rate_limits).unwrap()
-  }
-
   #[test]
-  #[allow(deprecated)]
-  fn descriptors_without_rate_limits_take_those_of_the_route_and_virtual_host() {
-    let stage =
-      |s: u32| move |r: &mut RateLimit| r.stage = Some(with(|v: &mut UInt32Value| v.value = s));
-    let route = || {
-      route_policies(vec![
-        limit(&["user"], |r| {
-          r.x_ratelimit_option = XRateLimitOption::DraftVersion03 as i32
-        }),
-        limit(&["tier"], stage(1)),
-        limit(&["tier"], |r| r.disable_key = "off".to_string()),
-        limit(&["user", "missing"], |_| {}),
-      ])
-    };
-    let virtual_host = || route_policies(vec![limit(&["tier"], |_| {})]);
-    let populate = |rate_limits, stage: u32, option| {
-      let mut cb = stream_with(&[("x-user", "a"), ("x-tier", "gold")]);
-      cb.rate_limits = rate_limits;
-      descriptors(&mut cb, RateLimits::Route(stage, option))
-        .into_iter()
-        .map(|d| {
-          let entries = d
-            .entries
-            .into_iter()
-            .map(|(k, v)| format!("{k}={}", String::from_utf8_lossy(&v)))
-            .collect::<Vec<_>>();
-          (entries.join(","), d.x_ratelimit_option)
-        })
-        .collect::<Vec<_>>()
-    };
-    use VhRateLimitsOptions::{Ignore, Include, Override};
-    use XRateLimitOption::{DraftVersion03 as Draft, Unspecified as Unset};
-    let user = || ("user=a".to_string(), Draft);
-    let tier = |option| ("tier=gold".to_string(), option);
-
-    // Not for a route that does not forward.
-    assert_eq!(populate(None, 0, Include), []);
-    // The route's rate limits of the stage without a disable key, and the virtual host's only as
-    // the option says.
-    let both = || Some((route(), virtual_host(), false));
-    assert_eq!(populate(both(), 0, Override), [user()]);
-    assert_eq!(populate(both(), 0, Include), [user(), tier(Unset)]);
-    assert_eq!(populate(both(), 0, Ignore), [user()]);
-    assert_eq!(populate(both(), 1, Override), [tier(Unset)]);
-    assert_eq!(populate(both(), 2, Include), []);
-    // The route's `include_vh_rate_limits` includes them whatever the option.
-    let included = || Some((route(), virtual_host(), true));
-    assert_eq!(populate(included(), 0, Ignore), [user(), tier(Unset)]);
-    assert_eq!(populate(included(), 0, Override), [user(), tier(Unset)]);
-    // A route without rate limits takes its virtual host's but for `IGNORE`.
-    let vh_only = || Some((RoutePolicies::default(), virtual_host(), false));
-    assert_eq!(populate(vh_only(), 0, Override), [tier(Unset)]);
-    assert_eq!(populate(vh_only(), 0, Include), [tier(Unset)]);
-    assert_eq!(populate(vh_only(), 0, Ignore), []);
-  }
-
-  #[test]
-  #[allow(deprecated)]
-  fn the_route_s_descriptors_decide_without_the_filter_s_rate_limits() {
-    let make = |option: RateLimitsOverrideOption| {
-      factory(|c| {
-        c.token_bucket = bucket(5, 1, 1000);
-        c.descriptors = vec![descriptor(&[("user", "a")], 1, false)];
-        c.always_consume_default_token_bucket = Some(with(|b: &mut BoolValue| b.value = false));
-        c.rate_limits_override_option = option as i32;
-      })
-    };
-    let stream = || {
-      let mut cb = stream_with(&[("x-user", "a")]);
-      cb.rate_limits = Some((
-        route_policies(vec![limit(&["user"], |r| {
-          r.x_ratelimit_option = XRateLimitOption::DraftVersion03 as i32
-        })]),
-        RoutePolicies::default(),
-        false,
-      ));
-      cb
-    };
-    let f = make(RateLimitsOverrideOption::Unspecified);
-    let (status, cb) = request(&*f, stream());
-    assert_eq!(status, HeadersStatus::Continue);
-    assert_eq!(limit_header(&cb).as_deref(), Some("1"));
-    let (status, cb) = request(&*f, stream());
-    assert_eq!(status, HeadersStatus::StopIteration);
-    assert_eq!(limit_header(&cb).as_deref(), Some("1"));
-    // Without the route's, the default bucket decides.
-    assert_eq!(
-      request(&*f, stream_with(&[("x-user", "a")])).0,
-      HeadersStatus::Continue
-    );
-    // The override option ignores the route's completely.
-    let f = make(RateLimitsOverrideOption::AllLevels);
-    for _ in 0 .. 5 {
+  fn descriptors_match_nothing_without_rate_limits() {
+    let f = factory(|c| {
+      c.token_bucket = bucket(2, 1, 1000);
+      c.descriptors = vec![descriptor(&[("user", "a")], 1, false)];
+      c.always_consume_default_token_bucket = Some(with(|b: &mut BoolValue| b.value = false));
+    });
+    let stream = || stream_with(&[("x-user", "a")]);
+    // The default bucket decides: nothing gives the stream a descriptor.
+    for _ in 0 .. 2 {
       assert_eq!(request(&*f, stream()).0, HeadersStatus::Continue);
     }
-    assert_eq!(request(&*f, stream()).0, HeadersStatus::StopIteration);
-
-    // The stage and the option for the virtual host's are the configuration's.
-    let f = factory(|c| {
-      c.token_bucket = bucket(5, 1, 1000);
-      c.descriptors = vec![descriptor(&[("tier", "gold")], 1, false)];
-      c.always_consume_default_token_bucket = Some(with(|b: &mut BoolValue| b.value = false));
-      c.stage = 1;
-      c.vh_rate_limits = VhRateLimitsOptions::Include as i32;
-    });
-    let stream = || {
-      let staged = |r: &mut RateLimit| r.stage = Some(with(|v: &mut UInt32Value| v.value = 1));
-      let mut cb = stream_with(&[("x-user", "a"), ("x-tier", "gold")]);
-      cb.rate_limits = Some((
-        route_policies(vec![limit(&["user"], staged)]),
-        route_policies(vec![limit(&["tier"], staged)]),
-        false,
-      ));
-      cb
-    };
-    assert_eq!(request(&*f, stream()).0, HeadersStatus::Continue);
     assert_eq!(request(&*f, stream()).0, HeadersStatus::StopIteration);
   }
 
@@ -2012,7 +1864,6 @@ mod tests {
   }
 
   #[test]
-  #[allow(deprecated)]
   fn invalid_configurations_are_rejected() {
     let error =
       |f: &dyn Fn(&mut LocalRateLimit)| new_factory(&config(f).encode_to_vec()).err().unwrap();
@@ -2029,9 +1880,6 @@ mod tests {
     );
     assert!(new_factory(&config(|c| c.token_bucket = bucket(0, 1, 49)).encode_to_vec()).is_ok());
     assert!(error(&|c| c.enable_x_ratelimit_headers = 7).contains("defined enum values"));
-    #[allow(deprecated)]
-    let vh = error(&|c| c.vh_rate_limits = 7);
-    assert!(vh.contains("defined enum values"));
     assert!(error(&|c| c.rate_limits_override_option = 7).contains("defined enum values"));
     assert!(
       error(&|c| c.max_dynamic_descriptors = Some(UInt32Value::default()))
@@ -2072,19 +1920,6 @@ mod tests {
        failed validation | caused by RateLimit_OverrideValidationError.OverrideSpecifier: value \
        is required)"
     );
-    assert_eq!(
-      error(&|c| c.stage = 11),
-      "Proto constraint validation failed (LocalRateLimitValidationError.Stage: value must be \
-       less than or equal to 10)"
-    );
-    assert!(new_factory(
-      &config(|c| {
-        c.stage = 10;
-        c.descriptors = vec![descriptor(&[("k", "v")], 1, false)];
-      })
-      .encode_to_vec()
-    )
-    .is_ok());
     let with_descriptors = |descriptors: Vec<LocalRateLimitDescriptor>| {
       error(&move |c| {
         c.descriptors = descriptors.clone();

@@ -45,7 +45,7 @@ use envoy_types::pb::envoy::service::ext_proc::v3::{
   TrailersResponse,
 };
 use envoy_types::pb::google::protobuf::value::Kind;
-use envoy_types::pb::google::protobuf::{BoolValue, Duration, Struct, Value};
+use envoy_types::pb::google::protobuf::{Duration, Struct, Value};
 use prost::Message;
 
 pub(crate) const PROCESS: &str = "/envoy.service.ext_proc.v3.ExternalProcessor/Process";
@@ -73,16 +73,12 @@ fn with<T: Default>(f: impl FnOnce(&mut T)) -> T {
   t
 }
 
-fn set(key: &str, value: &str, append: Option<bool>) -> HeaderValueOption {
+fn set(key: &str, value: &str) -> HeaderValueOption {
   with(|o: &mut HeaderValueOption| {
     o.header = Some(with(|h: &mut HeaderValue| {
       h.key = key.to_string();
       h.raw_value = value.as_bytes().to_vec();
     }));
-    #[allow(deprecated)]
-    {
-      o.append = append.map(|a| with(|b: &mut BoolValue| b.value = a));
-    }
   })
 }
 
@@ -152,10 +148,9 @@ fn immediate(code: i32, grpc: bool) -> Action {
         i.status = Some(with(|s: &mut HttpStatus| s.code = code));
         i.headers = mutation(
           vec![
-            set("x-ep", "deny", None),
-            set("x-ep-app", "1", Some(true)),
-            set("x-ep-app", "2", Some(true)),
-            set("x-ep-value-only", "", None),
+            set("x-ep", "deny"),
+            set("x-ep-app", "1"),
+            set("x-ep-value-only", ""),
           ],
           &["x-not-there"],
         );
@@ -357,37 +352,34 @@ impl Session {
           return vec![immediate(403, has("grpc"))];
         }
         let response = if has("invalid") && !has("resp-invalid") {
-          common(|c| c.header_mutation = mutation(vec![set("x-ep-bad", "a\nb", None)], &[]))
+          common(|c| c.header_mutation = mutation(vec![set("x-ep-bad", "a\nb")], &[]))
         } else if has("clear") {
           common(|c| {
-            c.header_mutation = mutation(vec![set(":path", "/ep/cleared", None)], &[]);
+            c.header_mutation = mutation(vec![set(":path", "/ep/cleared")], &[]);
             c.clear_route_cache = true;
           })
         } else if has("body-replace") {
           common(|c| {
             c.status = ResponseStatus::ContinueAndReplace as i32;
-            c.header_mutation = mutation(vec![set(":method", "POST", None)], &[]);
+            c.header_mutation = mutation(vec![set(":method", "POST")], &[]);
             c.body_mutation = new_body("a new body");
           })
         } else if has("replace") {
           common(|c| {
             c.status = ResponseStatus::ContinueAndReplace as i32;
-            c.header_mutation = mutation(
-              vec![set("x-ep-replaced", "1", None), set(":method", "PUT", None)],
-              &[],
-            );
+            c.header_mutation =
+              mutation(vec![set("x-ep-replaced", "1"), set(":method", "PUT")], &[]);
           })
         } else if has("mutate") {
           common(|c| {
             c.header_mutation = mutation(
               vec![
-                set("x-ep-set", "1", None),
-                set("x-in", "replaced", Some(false)),
-                set("x-ep-app", "a", Some(true)),
-                set("x-ep-app", "b", Some(true)),
-                set("x-ep-value-only", "", None),
-                set(":authority", "other.example.com", None),
-                set("x-envoy-ep", "1", None),
+                set("x-ep-set", "1"),
+                set("x-in", "replaced"),
+                set("x-ep-app", "a"),
+                set("x-ep-value-only", ""),
+                set(":authority", "other.example.com"),
+                set("x-envoy-ep", "1"),
               ],
               &["x-remove-me", ":path", "x-envoy-original-path"],
             );
@@ -433,11 +425,11 @@ impl Session {
           return vec![Action::Close(13, "late")];
         }
         let response = if has("resp-invalid") {
-          common(|c| c.header_mutation = mutation(vec![set("x-ep-bad", "a\rb", None)], &[]))
+          common(|c| c.header_mutation = mutation(vec![set("x-ep-bad", "a\rb")], &[]))
         } else if has("mutate") {
           common(|c| {
             c.header_mutation = mutation(
-              vec![set("x-ep-resp", "1", None), set(":status", "201", None)],
+              vec![set("x-ep-resp", "1"), set(":status", "201")],
               &["x-backend"],
             );
           })
@@ -450,10 +442,7 @@ impl Session {
       },
       Some(Request::RequestTrailers(_)) | Some(Request::ResponseTrailers(_)) => {
         let header_mutation = if has("trailers") {
-          mutation(
-            vec![set("x-t", "2", None), set("x-ep-t", "1", None)],
-            &["x-gone"],
-          )
+          mutation(vec![set("x-t", "2"), set("x-ep-t", "1")], &["x-gone"])
         } else {
           None
         };
@@ -482,25 +471,20 @@ impl Session {
           common(|c| c.body_mutation = new_body("changed unseen"))
         } else if has("body-new") {
           common(|c| {
-            c.header_mutation = mutation(
-              vec![
-                set("content-length", "8", None),
-                set("x-ep-body", "1", None),
-              ],
-              &[],
-            );
+            c.header_mutation =
+              mutation(vec![set("content-length", "8"), set("x-ep-body", "1")], &[]);
             c.body_mutation = new_body("mutated!");
           })
         } else if has("stream-upper") {
           common(|c| {
-            c.header_mutation = mutation(vec![set("x-ep-ignored", "1", None)], &[]);
+            c.header_mutation = mutation(vec![set("x-ep-ignored", "1")], &[]);
             c.body_mutation = new_body(&String::from_utf8_lossy(&b.body).to_uppercase());
           })
         } else if has("body-mismatch") {
           common(|c| c.body_mutation = new_body("too long for it"))
         } else if has("body-empty") {
           common(|c| {
-            c.header_mutation = mutation(vec![set("content-length", "0", None)], &[]);
+            c.header_mutation = mutation(vec![set("content-length", "0")], &[]);
             c.body_mutation = Some(with(|m: &mut BodyMutation| {
               m.mutation = Some(Mutation::ClearBody(true))
             }));
@@ -520,10 +504,7 @@ impl Session {
         } else if has("resp-body") {
           common(|c| {
             c.header_mutation = mutation(
-              vec![
-                set("content-length", "12", None),
-                set("x-ep-rbody", "1", None),
-              ],
+              vec![set("content-length", "12"), set("x-ep-rbody", "1")],
               &[],
             );
             c.body_mutation = new_body("new response");

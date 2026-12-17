@@ -738,7 +738,8 @@ mod tests {
   use envoy_types::pb::envoy::extensions::filters::common::fault::v3::fault_delay::HeaderDelay;
   use envoy_types::pb::envoy::extensions::filters::common::fault::v3::FaultRateLimit;
   use envoy_types::pb::envoy::extensions::filters::http::fault::v3::fault_abort::HeaderAbort;
-  use envoy_types::pb::envoy::r#type::matcher::v3::RegexMatcher;
+  use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+  use envoy_types::pb::envoy::r#type::matcher::v3::{RegexMatcher, StringMatcher};
   use envoy_types::pb::google::protobuf::{Duration as ProtoDuration, UInt32Value};
 
   fn percent(numerator: u32) -> Option<FractionalPercent> {
@@ -1567,7 +1568,6 @@ mod tests {
   }
 
   #[test]
-  #[allow(deprecated)]
   fn invalid_configurations_are_rejected() {
     #[track_caller]
     fn err(f: fn(&mut HttpFault), headers: Vec<HeaderValueOption>) -> String {
@@ -1659,8 +1659,12 @@ mod tests {
     assert!(err(
       |c| c.headers = vec![with(|m: &mut HeaderMatcherProto| {
         m.name = "x".to_string();
-        m.header_match_specifier = Some(HeaderMatchSpecifier::SafeRegexMatch(with(
-          |r: &mut RegexMatcher| r.regex = "(".to_string(),
+        m.header_match_specifier = Some(HeaderMatchSpecifier::StringMatch(with(
+          |s: &mut StringMatcher| {
+            s.match_pattern = Some(MatchPattern::SafeRegex(with(|r: &mut RegexMatcher| {
+              r.regex = "(".to_string()
+            })));
+          },
         )));
       })],
       Vec::new()

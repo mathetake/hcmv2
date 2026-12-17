@@ -62,8 +62,6 @@ struct Request<'a> {
 
 #[derive(Debug, Clone, Copy)]
 enum Address {
-  /// The connection's, which honors the PROXY protocol but not `x-forwarded-for`.
-  Connection,
   Local,
   DirectRemote,
   Remote,
@@ -172,9 +170,9 @@ fn set<T>(
 }
 
 impl Matcher {
-  #[allow(deprecated)]
   fn permission(p: &Permission) -> Result<Self, String> {
     const M: &str = "Permission";
+    crate::deprecated::rbac_permission(p)?;
     Ok(match &p.rule {
       None => return Err(invalid(M, "Rule", "value is required")),
       Some(Rule::AndRules(s)) => {
@@ -215,7 +213,6 @@ impl Matcher {
         }
         Self::PortRange(r.start, r.end)
       },
-      Some(Rule::Metadata(m)) => Self::Metadata(MetadataMatcher::new(m)?, MetadataSource::Dynamic),
       Some(Rule::SourcedMetadata(s)) => sourced_metadata(M, s)?,
       Some(Rule::RequestedServerName(s)) => Self::ServerName(StringMatcher::new(s)?),
       Some(Rule::Matcher(e)) => {
@@ -233,7 +230,7 @@ impl Matcher {
 
   fn principal(p: &Principal) -> Result<Self, String> {
     const M: &str = "Principal";
-    #[allow(deprecated)]
+    crate::deprecated::rbac_principal(p)?;
     Ok(match &p.identifier {
       None => return Err(invalid(M, "Identifier", "value is required")),
       Some(Identifier::AndIds(s)) => Self::And(set((M, "AndIds", "Ids"), &s.ids, Self::principal)?),
@@ -251,14 +248,10 @@ impl Matcher {
           .map(StringMatcher::new)
           .transpose()?,
       ),
-      Some(Identifier::SourceIp(c)) => cidr(M, "SourceIp", c, Address::Connection)?,
       Some(Identifier::DirectRemoteIp(c)) => cidr(M, "DirectRemoteIp", c, Address::DirectRemote)?,
       Some(Identifier::RemoteIp(c)) => cidr(M, "RemoteIp", c, Address::Remote)?,
       Some(Identifier::Header(h)) => Self::Header(HeaderMatcher::new(h)?),
       Some(Identifier::UrlPath(p)) => path(M, p)?,
-      Some(Identifier::Metadata(m)) => {
-        Self::Metadata(MetadataMatcher::new(m)?, MetadataSource::Dynamic)
-      },
       Some(Identifier::SourcedMetadata(s)) => sourced_metadata(M, s)?,
       Some(Identifier::FilterState(f)) => Self::FilterState(FilterStateMatcher::new(f)?),
       Some(Identifier::Custom(e)) => {
@@ -346,7 +339,6 @@ impl Request<'_> {
 
   fn address(&self, address: Address) -> Option<SocketAddr> {
     match address {
-      Address::Connection => self.info.connection_remote,
       Address::Local => self.info.local,
       Address::DirectRemote => self.info.direct_remote,
       Address::Remote => self.info.remote,
@@ -1257,7 +1249,6 @@ mod tests {
   }
 
   #[test]
-  #[allow(deprecated)]
   fn permissions_match_the_request() {
     let p = |rule: Rule| Matcher::permission(&perm(rule));
     let mut cb = stream(&[("x-a", "1")]);
@@ -1330,26 +1321,20 @@ mod tests {
 
     // Metadata, dynamic or of the route.
     cb.dynamic_metadata = metadata("ns", "k", "v");
-    assert!(matches(
-      p(Rule::Metadata(metadata_matcher("ns", "k", "v"))),
-      &cb
-    ));
-    assert!(!matches(
-      p(Rule::Metadata(metadata_matcher("ns", "k", "w"))),
-      &cb
-    ));
-    let sourced = |source: MetadataSource| {
+    let sourced = |value: &str, source: MetadataSource| {
       p(Rule::SourcedMetadata(with(|s: &mut SourcedMetadata| {
-        s.metadata_matcher = Some(metadata_matcher("ns", "k", "r"));
+        s.metadata_matcher = Some(metadata_matcher("ns", "k", value));
         s.metadata_source = source as i32;
       })))
     };
-    assert!(!matches(sourced(MetadataSource::Route), &cb));
-    assert!(!matches(sourced(MetadataSource::Dynamic), &cb));
+    assert!(matches(sourced("v", MetadataSource::Dynamic), &cb));
+    assert!(!matches(sourced("w", MetadataSource::Dynamic), &cb));
+    assert!(!matches(sourced("r", MetadataSource::Route), &cb));
+    assert!(!matches(sourced("r", MetadataSource::Dynamic), &cb));
     cb.route_metadata = Some(metadata("ns", "k", "r"));
-    assert!(matches(sourced(MetadataSource::Route), &cb));
+    assert!(matches(sourced("r", MetadataSource::Route), &cb));
     cb.dynamic_metadata = metadata("ns", "k", "r");
-    assert!(matches(sourced(MetadataSource::Dynamic), &cb));
+    assert!(matches(sourced("r", MetadataSource::Dynamic), &cb));
 
     cb.requested_server_name = "sni.example".to_string();
     assert!(matches(
@@ -1360,7 +1345,6 @@ mod tests {
   }
 
   #[test]
-  #[allow(deprecated)]
   fn principals_match_the_downstream() {
     let p = |id: Identifier| Matcher::principal(&princ(id));
     let mut cb = stream(&[("x-a", "1")]);
@@ -1383,16 +1367,9 @@ mod tests {
 
     // Each address its own.
     let ip = |f: fn(CidrRangeProto) -> Identifier| p(f(cidr("10.0.0.1", 32)));
-    for f in [
-      Identifier::SourceIp,
-      Identifier::DirectRemoteIp,
-      Identifier::RemoteIp,
-    ] {
+    for f in [Identifier::DirectRemoteIp, Identifier::RemoteIp] {
       assert!(!matches(ip(f), &cb));
     }
-    cb.connection_remote = Some("10.0.0.1:1".parse().unwrap());
-    assert!(matches(ip(Identifier::SourceIp), &cb));
-    assert!(!matches(ip(Identifier::DirectRemoteIp), &cb));
     cb.direct_remote = Some("10.0.0.1:1".parse().unwrap());
     assert!(matches(ip(Identifier::DirectRemoteIp), &cb));
     assert!(!matches(ip(Identifier::RemoteIp), &cb));
@@ -1436,7 +1413,6 @@ mod tests {
   }
 
   #[test]
-  #[allow(deprecated)]
   fn invalid_configurations_are_rejected() {
     let with_policy =
       |p: PolicyProto| error(move |c| c.rules = Some(rules(Action::Allow, vec![("p", p.clone())])));

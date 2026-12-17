@@ -1369,7 +1369,7 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route:
         cluster: backend
         retry_policy: {retry_on: 5xx}
-      per_request_buffer_limit_bytes: 4
+      request_body_buffer_limit: 4
     - match: {prefix: "/r/per-try/"}
       route:
         cluster: backend
@@ -1862,128 +1862,21 @@ const ROUTE_CONFIG: &str = r#"route_config:
           enable_x_ratelimit_headers: DRAFT_VERSION_03
   - name: ratelimit_route
     domains: ["ratelimit-route.example.com"]
-    rate_limits:
-    - actions:
-      - request_headers: {header_name: x-tier, descriptor_key: tier}
     routes:
-    - match: {prefix: "/rlr/override"}
-      route:
-        cluster: backend
-        rate_limits:
-        - actions:
-          - request_headers: {header_name: x-user, descriptor_key: user}
-          x_ratelimit_option: DRAFT_VERSION_03
+    - match: {prefix: "/rlr/option"}
+      route: {cluster: backend}
       typed_per_filter_config:
         local_ratelimit:
           "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
-          stat_prefix: compat_rlr_override
+          stat_prefix: compat_rlr_option
           token_bucket: {max_tokens: 2, fill_interval: 3600s}
           filter_enabled: {default_value: {numerator: 100}}
           filter_enforced: {default_value: {numerator: 100}}
           always_consume_default_token_bucket: false
-          descriptors:
-          - entries: [{key: user, value: a}]
-            token_bucket: {max_tokens: 1, fill_interval: 3600s}
-          - entries: [{key: tier, value: gold}]
-            token_bucket: {max_tokens: 1, fill_interval: 3600s}
-    - match: {prefix: "/rlr/include"}
-      route:
-        cluster: backend
-        rate_limits:
-        - actions:
-          - request_headers: {header_name: x-user, descriptor_key: user}
-      typed_per_filter_config:
-        local_ratelimit:
-          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
-          stat_prefix: compat_rlr_include
-          token_bucket: {max_tokens: 2, fill_interval: 3600s}
-          filter_enabled: {default_value: {numerator: 100}}
-          filter_enforced: {default_value: {numerator: 100}}
-          always_consume_default_token_bucket: false
-          vh_rate_limits: INCLUDE
-          descriptors:
-          - entries: [{key: user, value: a}]
-            token_bucket: {max_tokens: 1, fill_interval: 3600s}
-          - entries: [{key: tier, value: gold}]
-            token_bucket: {max_tokens: 1, fill_interval: 3600s}
-    - match: {prefix: "/rlr/vh_only"}
-      route:
-        cluster: backend
-      typed_per_filter_config:
-        local_ratelimit:
-          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
-          stat_prefix: compat_rlr_vh_only
-          token_bucket: {max_tokens: 2, fill_interval: 3600s}
-          filter_enabled: {default_value: {numerator: 100}}
-          filter_enforced: {default_value: {numerator: 100}}
-          always_consume_default_token_bucket: false
-          descriptors:
-          - entries: [{key: user, value: a}]
-            token_bucket: {max_tokens: 1, fill_interval: 3600s}
-          - entries: [{key: tier, value: gold}]
-            token_bucket: {max_tokens: 1, fill_interval: 3600s}
-    - match: {prefix: "/rlr/ignore"}
-      route:
-        cluster: backend
-      typed_per_filter_config:
-        local_ratelimit:
-          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
-          stat_prefix: compat_rlr_ignore
-          token_bucket: {max_tokens: 2, fill_interval: 3600s}
-          filter_enabled: {default_value: {numerator: 100}}
-          filter_enforced: {default_value: {numerator: 100}}
-          always_consume_default_token_bucket: false
-          vh_rate_limits: IGNORE
-          descriptors:
-          - entries: [{key: user, value: a}]
-            token_bucket: {max_tokens: 1, fill_interval: 3600s}
-          - entries: [{key: tier, value: gold}]
-            token_bucket: {max_tokens: 1, fill_interval: 3600s}
-    - match: {prefix: "/rlr/vh_included"}
-      route:
-        cluster: backend
-        rate_limits:
-        - actions:
-          - request_headers: {header_name: x-user, descriptor_key: user}
-        include_vh_rate_limits: true
-      typed_per_filter_config:
-        local_ratelimit:
-          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
-          stat_prefix: compat_rlr_vh_included
-          token_bucket: {max_tokens: 2, fill_interval: 3600s}
-          filter_enabled: {default_value: {numerator: 100}}
-          filter_enforced: {default_value: {numerator: 100}}
-          always_consume_default_token_bucket: false
-          vh_rate_limits: IGNORE
-          descriptors:
-          - entries: [{key: user, value: a}]
-            token_bucket: {max_tokens: 1, fill_interval: 3600s}
-          - entries: [{key: tier, value: gold}]
-            token_bucket: {max_tokens: 1, fill_interval: 3600s}
-    - match: {prefix: "/rlr/stage"}
-      route:
-        cluster: backend
-        rate_limits:
-        - stage: 1
-          actions:
-          - request_headers: {header_name: x-user, descriptor_key: user}
-          limit: {dynamic_metadata: {metadata_key: {key: ns, path: [{key: limit}]}}}
-        - actions:
-          - request_headers: {header_name: x-tier, descriptor_key: tier}
-        - stage: 1
-          disable_key: "off"
-          actions:
-          - request_headers: {header_name: x-tier, descriptor_key: tier}
-      typed_per_filter_config:
-        local_ratelimit:
-          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
-          stat_prefix: compat_rlr_stage
-          token_bucket: {max_tokens: 2, fill_interval: 3600s}
-          filter_enabled: {default_value: {numerator: 100}}
-          filter_enforced: {default_value: {numerator: 100}}
-          always_consume_default_token_bucket: false
-          stage: 1
-          enable_x_ratelimit_headers: DRAFT_VERSION_03
+          rate_limits:
+          - actions:
+            - request_headers: {header_name: x-user, descriptor_key: user}
+            x_ratelimit_option: DRAFT_VERSION_03
           descriptors:
           - entries: [{key: user, value: a}]
             token_bucket: {max_tokens: 1, fill_interval: 3600s}
@@ -2231,73 +2124,53 @@ const ROUTE_CONFIG: &str = r#"route_config:
           config: {}
   - name: rls
     domains: ["rls.example.com"]
-    rate_limits:
-    - actions: [{generic_key: {descriptor_value: vhost}}]
+    typed_per_filter_config:
+      rls:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
+        rate_limits:
+        - actions: [{generic_key: {descriptor_value: vhost}}]
     routes:
     - match: {prefix: "/gr/filter"}
       route: {cluster: backend}
       typed_per_filter_config:
+        rls:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          disabled: true
         rls_filter:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
     - match: {prefix: "/gr/fast"}
-      route:
-        cluster: backend
-        rate_limits:
-        - actions: [{request_headers: {header_name: ":path", descriptor_key: path}}]
-      typed_per_filter_config:
-        rls_fast:
-          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
-          config: {}
-    - match: {prefix: "/gr/vh/"}
-      route:
-        cluster: backend
-        include_vh_rate_limits: true
-        rate_limits:
-        - actions: [{request_headers: {header_name: ":path", descriptor_key: path}}]
-        - stage: 1
-          actions: [{generic_key: {descriptor_value: staged}}]
+      route: {cluster: backend}
       typed_per_filter_config:
         rls:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
-          config: {}
-    - match: {prefix: "/gr/include/"}
-      route:
-        cluster: backend
-        rate_limits:
-        - actions: [{request_headers: {header_name: ":path", descriptor_key: path}}]
+          disabled: true
+        rls_fast:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
+          rate_limits:
+          - actions: [{request_headers: {header_name: ":path", descriptor_key: path}}]
+    - match: {prefix: "/gr/vh/"}
+      route: {cluster: backend}
       typed_per_filter_config:
         rls:
           "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
-          vh_rate_limits: INCLUDE
+          rate_limits_override_option: ALL_LEVELS
+          rate_limits:
+          - actions: [{request_headers: {header_name: ":path", descriptor_key: path}}]
     - match: {prefix: "/gr/ignore"}
       route: {cluster: backend}
       typed_per_filter_config:
         rls:
           "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
-          vh_rate_limits: IGNORE
+          domain: ignored
     - match: {prefix: "/gr/vhost"}
       route: {cluster: backend}
       typed_per_filter_config:
         rls:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
-    - match: {prefix: "/gr/keyed/"}
-      route:
-        cluster: backend
-        rate_limits:
-        - disable_key: gr_keyed
-          actions: [{request_headers: {header_name: ":path", descriptor_key: path}}]
-        - actions: [{generic_key: {descriptor_value: keyed}}]
-      typed_per_filter_config:
-        rls:
-          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
-          config: {}
     - match: {prefix: "/gr/per-route/"}
-      route:
-        cluster: backend
-        rate_limits:
-        - actions: [{generic_key: {descriptor_value: route-policy}}]
+      route: {cluster: backend}
       typed_per_filter_config:
         rls:
           "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
@@ -2307,16 +2180,14 @@ const ROUTE_CONFIG: &str = r#"route_config:
             - {request_headers: {header_name: ":path", descriptor_key: path}}
             - {generic_key: {descriptor_value: per-route}}
     - match: {prefix: "/gr/"}
-      route:
-        cluster: backend
-        rate_limits:
-        - actions:
-          - {request_headers: {header_name: ":path", descriptor_key: path}}
-          - {generic_key: {descriptor_value: route}}
+      route: {cluster: backend}
       typed_per_filter_config:
         rls:
-          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
-          config: {}
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
+          rate_limits:
+          - actions:
+            - {request_headers: {header_name: ":path", descriptor_key: path}}
+            - {generic_key: {descriptor_value: route}}
   - name: h2m
     domains: ["h2m.example.com"]
     routes:
@@ -2677,7 +2548,8 @@ const ROUTE_CONFIG: &str = r#"route_config:
         status: 201
         body: {inline_string: "text"}
         body_format:
-          text_format: "%LOCAL_REPLY_BODY%|%REQ(x-in)%|%RESPONSE_CODE%|%RESPONSE_CODE_DETAILS%|%ROUTE_NAME%"
+          text_format_source:
+            inline_string: "%LOCAL_REPLY_BODY%|%REQ(x-in)%|%RESPONSE_CODE%|%RESPONSE_CODE_DETAILS%|%ROUTE_NAME%"
           content_type: text/x-body
     - match: {prefix: "/f/body-json"}
       name: body-json
@@ -2690,7 +2562,7 @@ const ROUTE_CONFIG: &str = r#"route_config:
       name: body-empty
       direct_response:
         status: 200
-        body_format: {text_format: "[%LOCAL_REPLY_BODY%]"}
+        body_format: {text_format_source: {inline_string: "[%LOCAL_REPLY_BODY%]"}}
     - match: {prefix: "/f/rewrite"}
       name: rewrite
       route:
@@ -2735,7 +2607,7 @@ const ROUTE_CONFIG: &str = r#"route_config:
     - match: {prefix: "/ir/limited/"}
       name: limited
       route: {cluster: backend, internal_redirect_policy: {}}
-      per_request_buffer_limit_bytes: 4
+      request_body_buffer_limit: 4
     - match: {prefix: "/ir/max/"}
       name: max
       route: {cluster: backend, internal_redirect_policy: {}}
@@ -3032,7 +2904,7 @@ const ROUTE_CONFIG: &str = r#"route_config:
         recorder:
           "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilterPerRoute
           dynamic_module_config: {name: RECORDER_MODULE}
-          per_route_config_name: route
+          filter_name: route
           filter_config: {"@type": type.googleapis.com/google.protobuf.StringValue, value: r}
     - match: {prefix: "/weighted"}
       route:

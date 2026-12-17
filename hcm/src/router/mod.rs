@@ -19,7 +19,6 @@ pub mod scoped;
 pub(crate) mod uri_template;
 
 use crate::filter_state::FilterState;
-use crate::filters::rate_limit::RoutePolicies;
 use crate::format::{Context, Format, Formatter, StreamInfo};
 use crate::headers::HeaderMap;
 use cluster_specifier::ClusterPlugin;
@@ -218,14 +217,12 @@ struct VirtualHost {
   attempt_count_in_response: bool,
   timeout_retry_header: bool,
   request_body_buffer_limit: Option<u64>,
-  per_request_buffer_limit: Option<u64>,
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
   filter_configs: PerFilterConfigs,
   mirrors: Vec<mirror::MirrorPolicy>,
   /// `virtual_clusters`: names and the headers that pick them.
   virtual_clusters: Vec<(String, Vec<HeaderMatcher>)>,
-  rate_limits: RoutePolicies,
 }
 
 struct Route {
@@ -244,7 +241,6 @@ struct Route {
   request_mutations: HeaderMutations,
   response_mutations: HeaderMutations,
   request_body_buffer_limit: Option<u64>,
-  per_request_buffer_limit: Option<u64>,
   filter_configs: PerFilterConfigs,
   name: Arc<str>,
   /// `stat_prefix`, which names the route's stats; empty for none.
@@ -332,8 +328,6 @@ struct Forward {
   per_try_idle_timeout_ms: Option<u64>,
   retry_policy: Option<RetryPolicy>,
   hedge_on_per_try_timeout: Option<bool>,
-  max_grpc_timeout_ms: Option<u64>,
-  grpc_timeout_offset_ms: Option<u64>,
   /// `idle_timeout`, which takes the place of the stream idle timeout; 0 turns it off.
   idle_timeout_ms: Option<u64>,
   /// `flush_timeout`, which takes the place of the stream flush timeout.
@@ -351,16 +345,6 @@ struct Forward {
   metadata_match: Option<Vec<u8>>,
   /// `priority: HIGH`.
   high_priority: bool,
-  rate_limits: RoutePolicies,
-  include_vh_rate_limits: bool,
-}
-
-/// The `rate_limits` of a route and its virtual host.
-pub struct RouteRateLimits<'a> {
-  pub route: &'a RoutePolicies,
-  pub virtual_host: &'a RoutePolicies,
-  /// `include_vh_rate_limits` of the route.
-  pub include_virtual_host: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -670,8 +654,6 @@ pub struct Timeouts {
   pub hedge_on_per_try_timeout: bool,
   /// A timeout replies 204 instead of 504, for `x-envoy-upstream-rq-timeout-alt-response`.
   pub alt_response: bool,
-  /// The upstream learns the timeout from `grpc-timeout` too, for `max_grpc_timeout`.
-  pub grpc_timeout: bool,
   /// How long each try's upstream stream may last, from `x-envoy-upstream-stream-duration-ms`,
   /// once it has a connection; 0 for no limit.
   pub upstream_stream_duration_ms: Option<u64>,
@@ -1123,8 +1105,6 @@ impl RouteTable {
     route
       .request_body_buffer_limit
       .or(vh.request_body_buffer_limit)
-      .or(route.per_request_buffer_limit)
-      .or(vh.per_request_buffer_limit)
   }
 
   /// The route's `tracing` sampling and `decorator`; the TLS redirect has neither.
@@ -1319,16 +1299,6 @@ impl RouteTable {
     info.cluster = s.cluster.as_deref();
   }
 
-  /// The `rate_limits` of the route and its virtual host, for a route that forwards.
-  pub fn rate_limits(&self, s: &Selected) -> Option<RouteRateLimits<'_>> {
-    let (_, f) = self.forward(s)?;
-    Some(RouteRateLimits {
-      route: &f.rate_limits,
-      virtual_host: &self.vhosts[s.vhost].rate_limits,
-      include_virtual_host: f.include_vh_rate_limits,
-    })
-  }
-
   /// The route's `metadata`; none for the virtual host's TLS redirect, as Envoy's
   /// `SslRedirectRoute` has.
   pub fn route_metadata(&self, s: &Selected) -> &Metadata {
@@ -1436,9 +1406,7 @@ impl RouteTable {
           self.finalize_request_headers(s, route, f, headers, settings, &info);
         let buffer_limit = route
           .request_body_buffer_limit
-          .or(vh.request_body_buffer_limit)
-          .or(route.per_request_buffer_limit)
-          .or(vh.per_request_buffer_limit);
+          .or(vh.request_body_buffer_limit);
         return Decision::Forward {
           cluster,
           timeouts,
@@ -1658,9 +1626,6 @@ impl RouteTable {
         .unwrap_or(0),
       hedge_on_per_try_timeout,
       alt_response,
-      grpc_timeout: is_grpc_request(h)
-        && f.max_stream_duration.is_none()
-        && f.max_grpc_timeout_ms.is_some(),
       upstream_stream_duration_ms,
     };
     (timeouts, retry)
@@ -1788,9 +1753,6 @@ fn set_timeout_headers(
   if !settings.suppress_envoy_headers {
     h.set_in_place_num(b"x-envoy-expected-rq-timeout-ms", expected);
   }
-  if t.grpc_timeout {
-    h.set_in_place(b"grpc-timeout", grpc_timeout_value(expected).as_bytes());
-  }
 }
 
 /// The router's `FilterUtility::finalTimeout` and `setTimeoutHeaders` for a first try: the
@@ -1803,24 +1765,11 @@ fn final_timeout(
   h: &mut HeaderMap,
   settings: &RouterSettings,
 ) -> (u64, u64) {
-  let grpc = is_grpc_request(h);
-  // A route with `max_stream_duration` uses it instead of the route and gRPC timeouts.
-  let new_timeouts = f.max_stream_duration.is_some();
-  let mut global = match f.max_grpc_timeout_ms {
-    _ if new_timeouts => 0,
-    Some(max) if grpc => {
-      let mut timeout = grpc_timeout_ms(h).unwrap_or(0);
-      if let Some(offset) = f.grpc_timeout_offset_ms {
-        if offset < timeout {
-          timeout -= offset;
-        }
-      }
-      if max != 0 && (timeout == 0 || timeout > max) {
-        timeout = max;
-      }
-      timeout
-    },
-    _ => f.timeout_ms,
+  // A route with `max_stream_duration` uses it instead of the route timeout.
+  let mut global = if f.max_stream_duration.is_some() {
+    0
+  } else {
+    f.timeout_ms
   };
   let mut per_try = per_try_timeout_ms;
   const UPSTREAM: &[u8] = b"x-envoy-upstream-rq-timeout-ms";
@@ -1849,7 +1798,6 @@ fn final_timeout(
     global_ms: global,
     per_try_ms: per_try,
     hedge_on_per_try_timeout,
-    grpc_timeout: grpc && !new_timeouts && f.max_grpc_timeout_ms.is_some(),
     ..Default::default()
   };
   set_timeout_headers(&timeouts, 0, h, settings);
@@ -2024,7 +1972,6 @@ fn rewrite_path(
 }
 
 impl VirtualHost {
-  #[allow(deprecated)]
   fn new(
     vh: &VirtualHostProto,
     new_config: NewRouteConfig,
@@ -2032,6 +1979,7 @@ impl VirtualHost {
     plugins: &Plugins,
     ignore_path_parameters: bool,
   ) -> Result<Self, String> {
+    crate::deprecated::virtual_host(vh)?;
     if vh.matcher.is_some() && !vh.routes.is_empty() {
       return Err("cannot set both matcher and routes on virtual host".to_string());
     }
@@ -2072,10 +2020,6 @@ impl VirtualHost {
       attempt_count_in_response: vh.include_attempt_count_in_response,
       timeout_retry_header: vh.include_is_timeout_retry_header,
       request_body_buffer_limit: vh.request_body_buffer_limit.as_ref().map(|v| v.value),
-      per_request_buffer_limit: vh
-        .per_request_buffer_limit_bytes
-        .as_ref()
-        .map(|v| u64::from(v.value)),
       request_mutations: HeaderMutations::new(
         &vh.request_headers_to_add,
         &vh.request_headers_to_remove,
@@ -2104,7 +2048,6 @@ impl VirtualHost {
           Ok((c.name.clone(), headers))
         })
         .collect::<Result<_, String>>()?,
-      rate_limits: RoutePolicies::new(&vh.rate_limits)?,
     })
   }
 
@@ -2138,13 +2081,13 @@ pub(crate) fn millis(d: &envoy_types::pb::google::protobuf::Duration) -> u64 {
 }
 
 impl Route {
-  #[allow(deprecated)]
   fn new(
     r: &RouteProto,
     new_config: NewRouteConfig,
     max_body: u64,
     plugins: &Plugins,
   ) -> Result<Self, String> {
+    crate::deprecated::route(r)?;
     let m = r.r#match.as_ref().ok_or("match is required")?;
     let case_sensitive = m.case_sensitive.as_ref().is_none_or(|v| v.value);
     let fold = |s: &str| {
@@ -2270,10 +2213,6 @@ impl Route {
         &r.response_headers_to_remove,
       )?,
       request_body_buffer_limit: r.request_body_buffer_limit.as_ref().map(|v| v.value),
-      per_request_buffer_limit: r
-        .per_request_buffer_limit_bytes
-        .as_ref()
-        .map(|v| u64::from(v.value)),
       filter_configs: PerFilterConfigs::new(&r.typed_per_filter_config, new_config)?,
       name: r.name.as_str().into(),
       stat_prefix: r.stat_prefix.clone(),
@@ -2430,13 +2369,13 @@ fn plugin_cluster(
 }
 
 impl Forward {
-  #[allow(deprecated)]
   fn new(
     ra: &RouteAction,
     path: &PathMatcher,
     new_config: NewRouteConfig,
     plugins: &Plugins,
   ) -> Result<Self, String> {
+    crate::deprecated::route_action(ra)?;
     let route_metadata = lb_metadata(&ra.metadata_match);
     let clusters = match &ra.cluster_specifier {
       Some(ClusterSpecifier::Cluster(c)) => Clusters::Name(c.as_str().into()),
@@ -2617,8 +2556,6 @@ impl Forward {
         .map(|p| p.per_try_idle_timeout.as_ref().map_or(0, millis)),
       retry_policy: ra.retry_policy.as_ref().map(RetryPolicy::new).transpose()?,
       hedge_on_per_try_timeout: ra.hedge_policy.as_ref().map(|p| p.hedge_on_per_try_timeout),
-      max_grpc_timeout_ms: ra.max_grpc_timeout.as_ref().map(millis),
-      grpc_timeout_offset_ms: ra.grpc_timeout_offset.as_ref().map(millis),
       idle_timeout_ms: ra.idle_timeout.as_ref().map(millis),
       flush_timeout_ms: ra.flush_timeout.as_ref().map(millis),
       max_stream_duration: ra.max_stream_duration.as_ref().map(|d| MaxStreamDuration {
@@ -2640,8 +2577,6 @@ impl Forward {
       hash_policy: hash::HashPolicy::new(&ra.hash_policy)?,
       metadata_match: route_metadata.map(Message::encode_to_vec),
       high_priority: ra.priority == RoutingPriority::High as i32,
-      rate_limits: RoutePolicies::new(&ra.rate_limits)?,
-      include_vh_rate_limits: ra.include_vh_rate_limits.is_some_and(|v| v.value),
     })
   }
 }
@@ -2711,6 +2646,7 @@ impl Redirect {
 /// syntax.
 pub(crate) fn substitution(r: &RegexMatchAndSubstitute) -> Result<(Regex, String), String> {
   let pattern = r.pattern.as_ref().ok_or("regex rewrite has no pattern")?;
+  crate::deprecated::regex_matcher(pattern)?;
   let re =
     Regex::new(&pattern.regex).map_err(|e| format!("invalid regex '{}': {e}", pattern.regex))?;
   let mut sub = String::new();

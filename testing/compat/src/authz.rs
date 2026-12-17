@@ -22,7 +22,7 @@ use envoy_types::pb::envoy::config::core::v3::{
 use envoy_types::pb::envoy::r#type::v3::HttpStatus;
 use envoy_types::pb::envoy::service::auth::v3 as auth;
 use envoy_types::pb::google::protobuf::value::Kind;
-use envoy_types::pb::google::protobuf::{BoolValue, Struct, Value};
+use envoy_types::pb::google::protobuf::{Struct, Value};
 use envoy_types::pb::google::rpc::Status;
 use prost::Message;
 
@@ -212,14 +212,6 @@ fn header(k: &str, v: &str) -> Option<HeaderValue> {
   }))
 }
 
-#[allow(deprecated)]
-fn appended(k: &str, v: &str, append: bool) -> HeaderValueOption {
-  with(|o: &mut HeaderValueOption| {
-    o.header = header(k, v);
-    o.append = Some(with(|b: &mut BoolValue| b.value = append));
-  })
-}
-
 fn set(k: &str, v: &str) -> HeaderValueOption {
   with(|o: &mut HeaderValueOption| o.header = header(k, v))
 }
@@ -255,7 +247,6 @@ fn ok(f: impl FnOnce(&mut auth::OkHttpResponse)) -> auth::CheckResponse {
   with(|r: &mut auth::CheckResponse| r.http_response = Some(HttpResponse::OkResponse(with(f))))
 }
 
-#[allow(deprecated)]
 fn response(path: &str) -> auth::CheckResponse {
   use auth::check_response::HttpResponse;
   let has = |s: &str| path.contains(s);
@@ -267,10 +258,7 @@ fn response(path: &str) -> auth::CheckResponse {
       r.http_response = Some(HttpResponse::DeniedResponse(with(
         |d: &mut auth::DeniedHttpResponse| {
           d.status = http_status(401);
-          d.headers = vec![
-            set("x-authz-reason", "denied"),
-            appended("x-authz-more", "m", true),
-          ];
+          d.headers = vec![set("x-authz-reason", "denied"), set("x-authz-more", "m")];
           d.body = "not allowed".to_string();
         },
       )));
@@ -315,13 +303,7 @@ fn response(path: &str) -> auth::CheckResponse {
     with(|r: &mut auth::CheckResponse| {
       r.status = status(0);
       r.http_response = ok(|o| {
-        o.headers = vec![
-          set("x-authz-up", "up"),
-          appended("x-authz-append", "a", true),
-          appended("x-authz-absent", "a", true),
-          appended("cookie", "c=2", true),
-          appended("x-authz-set", "s", false),
-        ];
+        o.headers = vec![set("x-authz-up", "up"), set("x-authz-set", "s")];
         o.headers_to_remove = vec!["x-strip".to_string()];
         o.response_headers_to_add = vec![
           action(
@@ -341,9 +323,7 @@ fn response(path: &str) -> auth::CheckResponse {
             HeaderAppendAction::OverwriteIfExists as i32,
           ),
           action("x-r-absent", "1", HeaderAppendAction::AddIfAbsent as i32),
-          appended("x-r-appended", "1", true),
         ];
-        o.dynamic_metadata = strings(&[("x-authz-meta", "g")]);
       })
       .http_response;
       r.dynamic_metadata = strings(&[("x-authz-meta", "outer")]);

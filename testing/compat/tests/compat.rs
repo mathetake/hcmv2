@@ -2322,11 +2322,9 @@ fn global_ratelimit_cases() -> Vec<Case> {
         get("/gr/ok", "x-rls-req: old\r\n"),
         post("/gr/ok", "hello"),
         get("/gr/vh/ok", ""),
-        get("/gr/include/ok", ""),
         get("/gr/vhost", ""),
         get("/gr/ignore", ""),
         get("/gr/per-route/ok", ""),
-        get("/gr/keyed/ok", ""),
       ],
     ),
     (
@@ -3008,13 +3006,10 @@ fn global_ratelimit_runtime_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   vec![
     (
       Additions {
-        runtime: "{ratelimit.http_filter_enforcing: 0, ratelimit.gr_keyed.http_filter_enabled: 0}",
+        runtime: "{ratelimit.http_filter_enforcing: 0}",
         ..Additions::default()
       },
-      vec![(
-        "global_ratelimit_runtime_unenforced",
-        vec![get("/gr/over"), get("/gr/keyed/ok")],
-      )],
+      vec![("global_ratelimit_runtime_unenforced", vec![get("/gr/over")])],
     ),
     (
       Additions {
@@ -3109,38 +3104,12 @@ fn local_ratelimit_cases() -> Vec<Case> {
       ],
     ),
     (
-      "local_ratelimit_route_rate_limits",
+      "local_ratelimit_x_ratelimit_option_of_a_rate_limit",
       vec![
-        route("/rlr/override", "x-user: a\r\nx-tier: gold\r\n"),
-        route("/rlr/override", "x-user: a\r\nx-tier: gold\r\n"),
-        route("/rlr/override", "x-user: b\r\nx-tier: gold\r\n"),
-        route("/rlr/override", "x-user: b\r\nx-tier: gold\r\n"),
-        route("/rlr/include", "x-user: b\r\nx-tier: gold\r\n"),
-        route("/rlr/include", "x-user: b\r\nx-tier: gold\r\n"),
-        route("/rlr/include", "x-user: a\r\n"),
-        route("/rlr/include", "x-user: a\r\n"),
-      ],
-    ),
-    (
-      "local_ratelimit_virtual_host_rate_limits",
-      vec![
-        route("/rlr/vh_only", "x-user: a\r\nx-tier: gold\r\n"),
-        route("/rlr/vh_only", "x-user: a\r\nx-tier: gold\r\n"),
-        route("/rlr/ignore", "x-user: a\r\nx-tier: gold\r\n"),
-        route("/rlr/ignore", "x-user: a\r\nx-tier: gold\r\n"),
-        route("/rlr/ignore", "x-user: a\r\nx-tier: gold\r\n"),
-        route("/rlr/vh_included", "x-user: b\r\nx-tier: gold\r\n"),
-        route("/rlr/vh_included", "x-user: b\r\nx-tier: gold\r\n"),
-      ],
-    ),
-    (
-      "local_ratelimit_route_rate_limit_stages",
-      vec![
-        route("/rlr/stage", "x-user: b\r\nx-tier: gold\r\n"),
-        route("/rlr/stage", "x-user: b\r\nx-tier: gold\r\n"),
-        route("/rlr/stage", "x-user: a\r\nx-tier: gold\r\n"),
-        route("/rlr/stage", "x-user: a\r\nx-tier: gold\r\n"),
-        route("/rlr/stage", "x-tier: gold\r\n"),
+        route("/rlr/option", "x-user: a\r\nx-tier: gold\r\n"),
+        route("/rlr/option", "x-user: a\r\nx-tier: gold\r\n"),
+        route("/rlr/option", "x-user: b\r\nx-tier: gold\r\n"),
+        route("/rlr/option", "x-user: b\r\nx-tier: gold\r\n"),
       ],
     ),
   ]
@@ -6260,7 +6229,8 @@ fn hcm_v2_with_filters_needs_load_globally() {
 
 const LOCAL_REPLY_MAPPERS: &str = r#"local_reply_config:
   body_format:
-    text_format: "%LOCAL_REPLY_BODY% (%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%)\n"
+    text_format_source:
+      inline_string: "%LOCAL_REPLY_BODY% (%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%)\n"
   mappers:
   - filter:
       and_filter:

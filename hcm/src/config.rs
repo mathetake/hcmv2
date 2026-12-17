@@ -251,6 +251,7 @@ impl Config {
     let hcm = HttpConnectionManager::decode(bytes).map_err(|e| {
       format!("invalid hcm_v2 configuration: not a serialized HttpConnectionManager: {e}")
     })?;
+    crate::deprecated::http_connection_manager(&hcm)?;
     let codec_type = match CodecType::try_from(hcm.codec_type) {
       Ok(CodecType::Auto) => crate::multiplex::CodecType::Auto,
       Ok(CodecType::Http1) => crate::multiplex::CodecType::Http1,
@@ -589,8 +590,7 @@ fn header_settings(hcm: &HttpConnectionManager) -> Result<HeaderSettings, String
   })
 }
 
-/// When streams are logged besides at their end: `access_log_options`, or the deprecated fields it
-/// replaces.
+/// When streams are logged besides at their end: `access_log_options`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AccessLogFlush {
   pub on_new_request: bool,
@@ -599,41 +599,18 @@ pub struct AccessLogFlush {
   pub interval_ms: u64,
 }
 
-#[allow(deprecated)]
 fn access_log_flush(hcm: &HttpConnectionManager) -> Result<AccessLogFlush, String> {
-  let (on_new_request, on_tunnel_established, interval) = match &hcm.access_log_options {
-    Some(o) => {
-      if hcm.flush_access_log_on_new_request {
-        return Err(
-          "Only one of flush_access_log_on_new_request or access_log_options can be specified."
-            .to_string(),
-        );
-      }
-      if hcm.access_log_flush_interval.is_some() {
-        return Err(
-          "Only one of access_log_flush_interval or access_log_options can be specified."
-            .to_string(),
-        );
-      }
-      (
-        o.flush_access_log_on_new_request,
-        o.flush_log_on_tunnel_successfully_established,
-        o.access_log_flush_interval.as_ref(),
-      )
-    },
-    None => (
-      hcm.flush_access_log_on_new_request,
-      false,
-      hcm.access_log_flush_interval.as_ref(),
-    ),
+  let Some(o) = &hcm.access_log_options else {
+    return Ok(AccessLogFlush::default());
   };
+  let interval = o.access_log_flush_interval.as_ref();
   let interval_ms = interval.map_or(0, millis);
   if interval.is_some() && interval_ms == 0 {
     return Err("access_log_flush_interval must be at least 1ms".to_string());
   }
   Ok(AccessLogFlush {
-    on_new_request,
-    on_tunnel_established,
+    on_new_request: o.flush_access_log_on_new_request,
+    on_tunnel_established: o.flush_log_on_tunnel_successfully_established,
     interval_ms,
   })
 }
@@ -1051,10 +1028,6 @@ fn unsupported_http1_fields(hcm: &HttpConnectionManager) -> Vec<&'static str> {
   ) {
     fields.push("http_protocol_options.header_key_format.stateful_formatter");
   }
-  #[allow(deprecated)]
-  if o.use_balsa_parser.as_ref().is_some_and(|v| !v.value) {
-    fields.push("http_protocol_options.use_balsa_parser");
-  }
   fields
 }
 
@@ -1309,11 +1282,6 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   hcm.http1_safe_max_connection_duration = false;
   hcm.early_header_mutation_extensions.clear();
   hcm.access_log_options = None;
-  #[allow(deprecated)]
-  {
-    hcm.access_log_flush_interval = None;
-    hcm.flush_access_log_on_new_request = false;
-  }
   // Of the request ID extensions, HCM v2 has the UUID one.
   if hcm.request_id_extension.as_ref().is_none_or(|r| {
     r.typed_config
@@ -1871,19 +1839,12 @@ mod tests {
         TypedExtensionConfig::default(),
       ));
       o.override_stream_error_on_invalid_http_message = Some(BoolValue::default());
-      #[allow(deprecated)]
-      {
-        o.use_balsa_parser = Some(BoolValue::default());
-      }
     }));
     let c = parse(&hcm).unwrap();
     assert!(!c.http1.proper_case_header_keys);
     assert_eq!(
       c.unsupported,
-      [
-        "http_protocol_options.header_key_format.stateful_formatter",
-        "http_protocol_options.use_balsa_parser",
-      ]
+      ["http_protocol_options.header_key_format.stateful_formatter"]
     );
 
     hcm.http_protocol_options = Some(with(|o: &mut Http1ProtocolOptions| {
@@ -2408,7 +2369,6 @@ mod tests {
   }
 
   #[test]
-  #[allow(deprecated)]
   fn access_log_options() {
     let duration = |seconds, nanos| {
       Some(with(
@@ -2435,39 +2395,31 @@ mod tests {
     );
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
 
-    hcm.flush_access_log_on_new_request = true;
+    let interval = |d| {
+      let mut hcm = base();
+      hcm.access_log_options = Some(with(|o: &mut HcmAccessLogOptions| {
+        o.access_log_flush_interval = d;
+      }));
+      parse(&hcm).map(|c| c.access_log_flush)
+    };
     assert_eq!(
-      parse(&hcm).unwrap_err(),
-      "Only one of flush_access_log_on_new_request or access_log_options can be specified."
-    );
-    hcm.flush_access_log_on_new_request = false;
-    hcm.access_log_flush_interval = duration(1, 0);
-    assert_eq!(
-      parse(&hcm).unwrap_err(),
-      "Only one of access_log_flush_interval or access_log_options can be specified."
-    );
-
-    hcm.access_log_options = None;
-    hcm.flush_access_log_on_new_request = true;
-    let c = parse(&hcm).unwrap();
-    assert_eq!(
-      c.access_log_flush,
+      interval(duration(0, 1_000_000)).unwrap(),
       AccessLogFlush {
-        on_new_request: true,
+        on_new_request: false,
         on_tunnel_established: false,
-        interval_ms: 1000,
+        interval_ms: 1,
       }
     );
-    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
-    hcm.access_log_flush_interval = duration(0, 1_000_000);
-    assert_eq!(parse(&hcm).unwrap().access_log_flush.interval_ms, 1);
     for short in [duration(0, 999_999), duration(-1, 0)] {
-      hcm.access_log_flush_interval = short;
       assert_eq!(
-        parse(&hcm).unwrap_err(),
+        interval(short).unwrap_err(),
         "access_log_flush_interval must be at least 1ms"
       );
     }
+    assert_eq!(
+      parse(&base()).unwrap().access_log_flush,
+      AccessLogFlush::default()
+    );
   }
 
   #[test]

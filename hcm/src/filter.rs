@@ -213,11 +213,6 @@ pub trait FilterCallbacks {
   fn ignores_path_parameters(&self) -> bool {
     false
   }
-  /// The `rate_limits` of the stream's route and its virtual host, as last picked, if the route
-  /// forwards.
-  fn route_rate_limits(&self) -> Option<crate::router::RouteRateLimits<'_>> {
-    None
-  }
   /// What the stream's info says as of now, with its route as last picked.
   fn stream_info(&self) -> Option<StreamInfo<'_>> {
     None

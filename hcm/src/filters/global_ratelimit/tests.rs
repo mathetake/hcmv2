@@ -1,7 +1,6 @@
 use super::*;
 use crate::filter::HttpCalloutError;
 use crate::filter_state::{LifeSpan, Object};
-use crate::filters::rate_limit::RoutePolicies;
 use crate::filters::testing::FakeCallbacks;
 use crate::runtime::tests::{with_values, Value as RuntimeValue};
 use crate::with;
@@ -210,14 +209,12 @@ fn upstream_response(f: &mut dyn HttpFilter, cb: &mut FakeCallbacks) -> Vec<(Str
 }
 
 #[test]
-#[allow(deprecated)]
 fn validates_proto_constraints() {
   assert_eq!(
     error(|c| c.domain.clear()),
     "Proto constraint validation failed (RateLimitValidationError.Domain: value length must be at \
      least 1 characters)"
   );
-  assert!(error(|c| c.stage = 11).contains("Stage: value must be less than or equal to 10"));
   assert!(error(|c| c.request_type = "bad".to_string()).contains(
     "RateLimitValidationError.RequestType: value must be in list [internal external both ]"
   ));
@@ -265,7 +262,7 @@ fn validates_proto_constraints() {
      RateLimitServiceConfigValidationError.TransportApiVersion: value must be one of the defined \
      enum values)"
   );
-  assert!(version(ApiVersion::V2 as i32).starts_with(
+  assert!(version(crate::deprecated::testing::API_V2).starts_with(
     "V2 xDS transport protocol version is deprecated in the rate limit filter's \
      rate_limit_service."
   ));
@@ -326,16 +323,7 @@ fn validates_proto_constraints() {
 }
 
 #[test]
-#[allow(deprecated)]
 fn route_configs_validate_their_enums_and_rate_limits() {
-  assert!(route_config(|c| c.vh_rate_limits = 3)
-    .err()
-    .unwrap()
-    .contains("RateLimitPerRouteValidationError.VhRateLimits: value must be one of the defined"));
-  assert!(route_config(|c| c.override_option = 4)
-    .err()
-    .unwrap()
-    .contains("RateLimitPerRouteValidationError.OverrideOption: value must be one of the defined"));
   assert!(route_config(|c| c.rate_limits_override_option = 9)
     .err()
     .unwrap()
@@ -672,60 +660,11 @@ fn route_configs_pick_the_domain_and_rate_limits() {
 }
 
 #[test]
-#[allow(deprecated)]
-fn route_rate_limits_apply_without_configured_ones() {
-  let staged = |value: &str, stage: u32| {
-    with(|r: &mut Limit| {
-      *r = generic(value);
-      r.stage = Some(with(|v: &mut UInt32Value| v.value = stage));
-    })
-  };
-  let done = with(|r: &mut Limit| {
-    *r = generic("done");
-    r.apply_on_stream_done = true;
-  });
-  let ask = |stage: u32,
-             route: &[Limit],
-             include_vh: bool,
-             vh: Option<VhRateLimitsOptions>|
-   -> Vec<String> {
-    let mut f = filter(|c| c.stage = stage);
-    let mut cb = stream();
-    cb.rate_limits = Some((
-      RoutePolicies::new(route).unwrap(),
-      RoutePolicies::new(&[generic("vhost")]).unwrap(),
-      include_vh,
-    ));
-    cb.routes = vh
-      .map(|o| route_config(|c| c.vh_rate_limits = o as i32).unwrap())
-      .into_iter()
-      .collect();
-    f.on_request_headers(&mut cb, true);
-    if cb.callouts.is_empty() {
-      return Vec::new();
-    }
-    entries(&sent(&cb, 1))
-      .iter()
-      .map(|e| e[0].1.clone())
-      .collect()
-  };
-  let route = [generic("route"), staged("one", 1), done.clone()];
-  use VhRateLimitsOptions::{Ignore, Include, Override};
-  assert_eq!(ask(0, &route, false, None), ["route"]);
-  assert_eq!(ask(1, &route, false, None), ["one"]);
-  assert_eq!(ask(0, &route, false, Some(Override)), ["route"]);
-  assert_eq!(ask(0, &route, false, Some(Include)), ["route", "vhost"]);
-  assert_eq!(ask(0, &route, false, Some(Ignore)), ["route"]);
-  assert_eq!(ask(0, &route, true, Some(Ignore)), ["route", "vhost"]);
-  assert_eq!(ask(0, &[], false, None), ["vhost"]);
-  assert_eq!(ask(0, &[], false, Some(Ignore)), Vec::<String>::new());
-  // Stream-done rate limits are not asked about on the request; they make the route's
-  // policy non-empty all the same.
-  assert_eq!(ask(0, &[done], false, None), Vec::<String>::new());
-  // A filter without route rate limits sends nothing.
+fn a_filter_without_rate_limits_sends_nothing() {
   let mut f = filter(|_| {});
   let mut cb = stream();
   assert_eq!(f.on_request_headers(&mut cb, true), HeadersStatus::Continue);
+  assert!(cb.callouts.is_empty());
 }
 
 fn over_limit_filter(f: impl FnOnce(&mut RateLimit)) -> (Box<dyn HttpFilter>, FakeCallbacks) {

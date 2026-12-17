@@ -30,7 +30,6 @@ use envoy_types::pb::envoy::service::ratelimit::v3::rate_limit_response::{Code, 
 use envoy_types::pb::envoy::service::ratelimit::v3::RateLimitResponse;
 use prost::Message;
 use proto::rate_limit::XRateLimitHeadersRfcVersion;
-use proto::rate_limit_per_route::{OverrideOptions, VhRateLimitsOptions};
 use proto::{RateLimit, RateLimitPerRoute};
 use std::sync::Arc;
 
@@ -126,7 +125,6 @@ fn rate_limits(
 }
 
 /// Validates the configuration as its constraints say, and returns its rate limit service.
-#[allow(deprecated)]
 fn validate(c: &RateLimit) -> Result<GrpcClient, String> {
   const M: &str = "RateLimit";
   if c.domain.is_empty() {
@@ -134,13 +132,6 @@ fn validate(c: &RateLimit) -> Result<GrpcClient, String> {
       M,
       "Domain",
       "value length must be at least 1 characters",
-    ));
-  }
-  if c.stage > 10 {
-    return Err(invalid(
-      M,
-      "Stage",
-      "value must be less than or equal to 10",
     ));
   }
   if !["internal", "external", "both", ""].contains(&c.request_type.as_str()) {
@@ -205,7 +196,6 @@ enum RequestType {
 #[derive(Debug)]
 struct Config {
   domain: String,
-  stage: u32,
   request_type: RequestType,
   failure_mode_deny: bool,
   x_ratelimit_headers: bool,
@@ -225,9 +215,9 @@ struct Config {
 }
 
 impl Config {
-  #[allow(deprecated)]
   fn new(bytes: &[u8]) -> Result<Self, String> {
     let c = RateLimit::decode(bytes).map_err(|e| e.to_string())?;
+    crate::deprecated::rate_limit_filter(&c)?;
     let mut client = validate(&c).map_err(pgv)?;
     let response_headers = HeaderMutations::new(&c.response_headers_to_add, &[])?;
     let rate_limits = rate_limits("RateLimit", &c.rate_limits)?;
@@ -240,8 +230,7 @@ impl Config {
         ))
       })?;
     let service = c.rate_limit_service.as_ref();
-    #[allow(deprecated)]
-    if service.is_some_and(|s| s.transport_api_version == ApiVersion::V2 as i32) {
+    if service.is_some_and(|s| crate::deprecated::is_api_v2(s.transport_api_version)) {
       return Err(
         "V2 xDS transport protocol version is deprecated in the rate limit filter's \
          rate_limit_service. The v2 xDS major version has been removed and is no longer \
@@ -266,7 +255,6 @@ impl Config {
     }
     Ok(Self {
       domain: c.domain,
-      stage: c.stage,
       request_type: match c.request_type.as_str() {
         "internal" => RequestType::Internal,
         "external" => RequestType::External,
@@ -326,29 +314,15 @@ fn random() -> u64 {
 /// `FilterConfigPerRoute`.
 #[derive(Debug)]
 struct PerRoute {
-  vh_rate_limits: VhRateLimitsOptions,
   override_option: RateLimitsOverrideOption,
   domain: String,
   rate_limits: Policies,
 }
 
-#[allow(deprecated)]
 pub fn new_route_config(bytes: &[u8]) -> Result<RouteConfig, String> {
   const M: &str = "RateLimitPerRoute";
   let c = RateLimitPerRoute::decode(bytes).map_err(|e| e.to_string())?;
-  let vh_rate_limits = VhRateLimitsOptions::try_from(c.vh_rate_limits).map_err(|_| {
-    pgv(invalid(
-      M,
-      "VhRateLimits",
-      "value must be one of the defined enum values",
-    ))
-  })?;
-  defined(
-    M,
-    "OverrideOption",
-    OverrideOptions::try_from(c.override_option).is_ok(),
-  )
-  .map_err(pgv)?;
+  crate::deprecated::rate_limit_per_route(&c)?;
   let rate_limits = rate_limits(M, &c.rate_limits)?;
   let override_option =
     RateLimitsOverrideOption::try_from(c.rate_limits_override_option).map_err(|_| {
@@ -359,7 +333,6 @@ pub fn new_route_config(bytes: &[u8]) -> Result<RouteConfig, String> {
       ))
     })?;
   Ok(Arc::new(PerRoute {
-    vh_rate_limits,
     override_option,
     domain: c.domain,
     rate_limits,
@@ -688,6 +661,8 @@ impl Filter {
       cluster: Some(&cluster),
       route_metadata: cb.route_metadata(),
     };
+    // Without rate limits of its own or of the route's configurations the filter has no
+    // descriptors: those of the route and its virtual host are deprecated.
     let mut out = Vec::new();
     let mut populated = false;
     let levels = if all_levels { per_route.len() } else { 1 };
@@ -699,32 +674,6 @@ impl Filter {
     }
     if (!populated || all_levels) && !config.rate_limits.is_empty() {
       out.extend(config.rate_limits.populate(&request, false));
-      populated = true;
-    }
-    if populated {
-      return Some((domain, out));
-    }
-    let Some(limits) = cb.route_rate_limits() else {
-      return Some((domain, out));
-    };
-    let mut random = random;
-    limits
-      .route
-      .populate_global(&request, config.stage, false, &mut random, &mut out);
-    let vh = match per_route.first() {
-      _ if limits.include_virtual_host => VhRateLimitsOptions::Include,
-      Some(r) => r.vh_rate_limits,
-      None => VhRateLimitsOptions::Override,
-    };
-    let include = match vh {
-      VhRateLimitsOptions::Include => true,
-      VhRateLimitsOptions::Ignore => false,
-      _ => limits.route.is_empty(),
-    };
-    if include {
-      limits
-        .virtual_host
-        .populate_global(&request, config.stage, false, &mut random, &mut out);
     }
     Some((domain, out))
   }

@@ -17,9 +17,7 @@ use crate::filter::{
   StreamInfo,
 };
 use crate::filter_state::FilterState;
-use crate::filters::rate_limit::RoutePolicies;
 use crate::request_headers::Certificates;
-use crate::router::RouteRateLimits;
 use envoy_types::pb::envoy::config::core::v3::Metadata;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -73,8 +71,6 @@ pub struct FakeCallbacks {
   pub http2: bool,
   pub flags: Vec<ResponseFlag>,
   pub health_check: bool,
-  /// The `rate_limits` of the route, of its virtual host, and `include_vh_rate_limits`.
-  pub rate_limits: Option<(RoutePolicies, RoutePolicies, bool)>,
   pub remote: Option<SocketAddr>,
   pub direct_remote: Option<SocketAddr>,
   pub connection_remote: Option<SocketAddr>,
@@ -273,15 +269,6 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn ignores_path_parameters(&self) -> bool {
     self.ignore_path_parameters
-  }
-
-  fn route_rate_limits(&self) -> Option<RouteRateLimits<'_>> {
-    let (route, virtual_host, include_virtual_host) = self.rate_limits.as_ref()?;
-    Some(RouteRateLimits {
-      route,
-      virtual_host,
-      include_virtual_host: *include_virtual_host,
-    })
   }
 
   fn set_response_flag(&mut self, flag: ResponseFlag) {

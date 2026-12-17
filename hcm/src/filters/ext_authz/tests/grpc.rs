@@ -96,11 +96,9 @@ fn option(k: &str, v: &str, f: impl FnOnce(&mut HeaderValueOption)) -> HeaderVal
   })
 }
 
-#[allow(deprecated)]
+/// A header with the deprecated `append`.
 fn appended(k: &str, v: &str, append: bool) -> HeaderValueOption {
-  option(k, v, |o| {
-    o.append = Some(with(|b: &mut BoolValue| b.value = append))
-  })
+  option(k, v, |o| crate::deprecated::testing::append(o, append))
 }
 
 fn http_status(code: StatusCode) -> Option<HttpStatus> {
@@ -493,22 +491,15 @@ fn ok_answers_change_the_request() {
   let mut cb = get();
   let h = cb.request_headers.as_mut().unwrap();
   h.add(b"x-set", b"old");
-  h.add(b"x-append", b"old");
-  h.add(b"cookie", b"a=1");
-  h.add(b"x-empty", b"");
+  h.add(b"x-kept", b"old");
   h.add(b"x-gone", b"1");
   grpc_check(
     &mut f,
     &mut cb,
     ok(|o| {
       o.headers = vec![
-        appended("X-Set", "new", false),
+        option("X-Set", "new", |_| {}),
         option("x-plain", "p", |_| {}),
-        appended("x-append", "more", true),
-        appended("x-append", "", true),
-        appended("cookie", "b=2", true),
-        appended("x-empty", "e", true),
-        appended("x-missing", "m", true),
       ];
       o.headers_to_remove = vec!["x-gone".to_string(), "host".to_string()];
     }),
@@ -520,9 +511,7 @@ fn ok_answers_change_the_request() {
       (":method", "GET"),
       (":path", "/a?b"),
       (":authority", "host"),
-      ("x-append", "old,more"),
-      ("cookie", "a=1; b=2"),
-      ("x-empty", "e"),
+      ("x-kept", "old"),
       ("x-set", "new"),
       ("x-plain", "p"),
     ])
@@ -539,8 +528,12 @@ fn ok_answers_change_the_response() {
     &mut cb,
     ok(|o| {
       o.response_headers_to_add = vec![
-        appended("x-add", "1", true),
-        appended("x-set", "1", false),
+        option("x-add", "1", |_| {}),
+        option(
+          "x-set",
+          "1",
+          action(HeaderAppendAction::OverwriteIfExistsOrAdd),
+        ),
         option("x-add", "2", |_| {}),
         option("x-absent", "1", action(HeaderAppendAction::AddIfAbsent)),
         option("x-there", "new", action(HeaderAppendAction::AddIfAbsent)),
@@ -600,50 +593,87 @@ fn invalid_append_actions_are_rejected_when_validated() {
 }
 
 #[test]
-fn appends_follow_the_mutation_rules() {
-  let mut f = grpc_filter(|c| {
-    c.decoder_header_mutation_rules = rules(|_| {});
-  });
+fn answers_that_set_a_deprecated_field_are_not_followed() {
+  let meta = || {
+    let mut s = Struct::default();
+    s.fields
+      .insert("k".to_string(), metadata::value(Kind::BoolValue(true)));
+    s
+  };
+  // An OK response is a failed check, whichever of its deprecated fields it sets.
+  let answers: [fn(&mut OkHttpResponse); 3] = [
+    |o| o.headers = vec![option("x-a", "1", |_| {}), appended("x-b", "2", true)],
+    |o| o.response_headers_to_add = vec![appended("x-a", "1", false)],
+    |o| o.headers = vec![option("x-a", "1", |_| {})],
+  ];
+  for (i, answer) in answers.into_iter().enumerate() {
+    let mut f = grpc_filter(|_| {});
+    let mut cb = get();
+    let mut r = ok(answer);
+    if i == 2 {
+      let Some(HttpResponse::OkResponse(o)) = &mut r.http_response else {
+        panic!()
+      };
+      crate::deprecated::testing::ok_dynamic_metadata(o, meta());
+    }
+    r.dynamic_metadata = Some(meta());
+    grpc_check(&mut f, &mut cb, r);
+    assert_eq!(
+      cb.replies,
+      vec![LocalReply {
+        status: 403,
+        details: ERROR.to_string(),
+        ..LocalReply::default()
+      }],
+      "{i}"
+    );
+    assert_eq!(cb.flags, [ResponseFlag::UnauthorizedExternalService]);
+    assert!(!request_headers(&cb).iter().any(|(k, _)| k == "x-a"), "{i}");
+    assert!(cb.dynamic_metadata.filter_metadata.is_empty(), "{i}");
+  }
+  // As any failed check, it lets the request go as it is in failure mode.
+  let mut f = grpc_filter(|c| c.failure_mode_allow = true);
   let mut cb = get();
   grpc_check(
     &mut f,
     &mut cb,
-    ok(|o| {
-      o.headers = vec![
-        appended(":path", "x", true),
-        appended("x-envoy-a", "x", true),
-        appended(":authority", "x", true),
-      ];
-    }),
+    ok(|o| o.headers = vec![option("x-a", "1", |_| {}), appended("x-b", "2", true)]),
   );
-  assert_eq!(
-    request_headers(&cb),
-    expect(&[
-      (":method", "GET"),
-      (":path", "/a?b"),
-      (":authority", "host")
-    ])
-  );
-  // A disallowed append fails when that is an error.
-  let mut f = grpc_filter(|c| {
-    c.decoder_header_mutation_rules = rules(|r| r.disallow_is_error = Some(yes()));
-  });
-  let mut cb = get();
-  grpc_check(
-    &mut f,
-    &mut cb,
-    ok(|o| o.headers = vec![appended(":path", "x", true)]),
-  );
-  assert_eq!(cb.replies, vec![invalid_mutation()]);
-  // Without rules, a pseudo-header takes an append.
-  let mut f = grpc_filter(|_| {});
-  let mut cb = get();
-  grpc_check(
-    &mut f,
-    &mut cb,
-    ok(|o| o.headers = vec![appended(":path", "x", true)]),
-  );
-  assert!(request_headers(&cb).contains(&(":path".to_string(), "/a?b,x".to_string())));
+  assert_eq!((cb.continued, cb.replies.len()), (1, 0));
+  assert!(!request_headers(&cb).iter().any(|(k, _)| k == "x-a"));
+  // A denial stays a denial, and an error an error, without what the response gives them.
+  for (code, kind, details) in [
+    (
+      7,
+      HttpResponse::DeniedResponse as fn(DeniedHttpResponse) -> HttpResponse,
+      DENIED,
+    ),
+    (13, HttpResponse::ErrorResponse, ERROR),
+  ] {
+    let mut f = grpc_filter(|c| c.failure_mode_allow = code == 7);
+    let mut cb = get();
+    grpc_check(
+      &mut f,
+      &mut cb,
+      with(|r: &mut CheckResponse| {
+        r.status = status(code);
+        r.http_response = Some(kind(with(|d: &mut DeniedHttpResponse| {
+          d.status = http_status(StatusCode::Unauthorized);
+          d.headers = vec![option("x-a", "1", |_| {}), appended("x-b", "2", false)];
+          d.body = "no".to_string();
+        })));
+      }),
+    );
+    assert_eq!(
+      cb.replies,
+      vec![LocalReply {
+        status: 403,
+        details: details.to_string(),
+        ..LocalReply::default()
+      }],
+      "{code}"
+    );
+  }
 }
 
 #[test]
@@ -785,10 +815,7 @@ fn denials_answer_with_the_service_s_reply() {
       r.http_response = Some(HttpResponse::DeniedResponse(with(
         |d: &mut DeniedHttpResponse| {
           d.status = http_status(StatusCode::Unauthorized);
-          d.headers = vec![
-            appended("X-Set", "1", false),
-            appended("x-append", "2", true),
-          ];
+          d.headers = vec![option("X-Set", "1", |_| {})];
           d.body = "no".to_string();
         },
       )));
@@ -835,10 +862,7 @@ fn error_answers_fail_with_the_service_s_reply() {
     &mut cb,
     error(&mut |d| {
       d.status = http_status(StatusCode::ServiceUnavailable);
-      d.headers = vec![
-        appended("X-Set", "1", false),
-        appended("x-append", "2", true),
-      ];
+      d.headers = vec![option("X-Set", "1", |_| {})];
       d.body = "down".to_string();
     }),
   );
@@ -847,10 +871,7 @@ fn error_answers_fail_with_the_service_s_reply() {
     vec![LocalReply {
       status: 503,
       body: b"down".to_vec(),
-      headers: vec![
-        (b"x-set".to_vec(), b"1".to_vec()),
-        (b"x-append".to_vec(), b"2".to_vec()),
-      ],
+      headers: vec![(b"x-set".to_vec(), b"1".to_vec())],
       remove_headers: vec![b"x-set".to_vec()],
       details: ERROR.to_string(),
       grpc_status: None,
@@ -864,8 +885,8 @@ fn error_answers_fail_with_the_service_s_reply() {
   assert_eq!(cb.replies[0].status, 403);
   // Invalid headers make it the plain error reply when validated.
   for header in [
-    appended("x-bad", "a\rb", false),
-    appended("bad header", "1", true),
+    option("x-bad", "a\rb", |_| {}),
+    option("bad header", "1", |_| {}),
   ] {
     let mut f = grpc_filter(|c| c.validate_mutations = true);
     let mut cb = get();
@@ -874,7 +895,7 @@ fn error_answers_fail_with_the_service_s_reply() {
       &mut cb,
       error(&mut |d| {
         d.status = http_status(StatusCode::ServiceUnavailable);
-        d.headers = vec![appended("x-good", "1", false), header.clone()];
+        d.headers = vec![option("x-good", "1", |_| {}), header.clone()];
         d.body = "down".to_string();
       }),
     );
@@ -961,8 +982,7 @@ fn other_streams_and_answers_after_the_end_are_ignored() {
 }
 
 #[test]
-#[allow(deprecated)]
-fn dynamic_metadata_comes_from_the_ok_answer_first() {
+fn dynamic_metadata_comes_from_the_answer() {
   let meta = |k: &str| {
     let mut s = Struct::default();
     s.fields
@@ -988,12 +1008,13 @@ fn dynamic_metadata_comes_from_the_ok_answer_first() {
     )),
     ["ext_authz_duration", "outer"]
   );
-  let mut r = ok(|o| o.dynamic_metadata = Some(meta("inner")));
+  let mut r = ok(|_| {});
   r.dynamic_metadata = Some(meta("outer"));
-  assert_eq!(keys(r), ["ext_authz_duration", "inner"]);
-  let mut r = ok(|o| o.dynamic_metadata = Some(meta("inner")));
+  assert_eq!(keys(r), ["ext_authz_duration", "outer"]);
+  let mut r = ok(|_| {});
+  r.dynamic_metadata = Some(meta("outer"));
   r.status = status(7);
-  assert_eq!(keys(r), ["inner"]);
+  assert_eq!(keys(r), ["outer"]);
 }
 
 #[test]
@@ -1032,7 +1053,7 @@ fn shadow_mode_records_grpc_decisions() {
     with(|r: &mut CheckResponse| {
       r.status = status(7);
       r.http_response = Some(HttpResponse::DeniedResponse(with(
-        |d: &mut DeniedHttpResponse| d.headers = vec![appended("x-a", "1", false)],
+        |d: &mut DeniedHttpResponse| d.headers = vec![option("x-a", "1", |_| {})],
       )));
     }),
   );
