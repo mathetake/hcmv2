@@ -2128,6 +2128,17 @@ fn rbac_cases() -> Vec<Case> {
       ],
     ),
     (
+      "rbac_uri_template",
+      vec![
+        get("/rbac/template/7/items/9", ""),
+        get("/rbac/template/7/items/9?q=1", ""),
+        get("/rbac/template/7/items", ""),
+        get("/rbac/template/7/items/9/more", ""),
+        get("/rbac/template/7;p=1/items/9", ""),
+        get("/rbac/template//items/9", ""),
+      ],
+    ),
+    (
       "rbac_log_off_and_direct",
       vec![
         get("/rbac/log", ""),

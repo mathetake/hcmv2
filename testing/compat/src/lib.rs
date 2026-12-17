@@ -1929,6 +1929,23 @@ const ROUTE_CONFIG: &str = r#"route_config:
                 none:
                   permissions: [{header: {name: x-shadow, present_match: true}}]
                   principals: [{authenticated: {}}]
+    - match: {prefix: "/rbac/template"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+          rbac:
+            rules:
+              action: ALLOW
+              policies:
+                by-template:
+                  permissions:
+                  - uri_template:
+                      name: envoy.path.match.uri_template.uri_template_matcher
+                      typed_config:
+                        "@type": type.googleapis.com/envoy.extensions.path.match.uri_template.v3.UriTemplateMatchConfig
+                        path_template: "/rbac/template/{id}/items/*"
+                  principals: [{any: true}]
     - match: {prefix: "/rbac/log"}
       route: {cluster: backend}
       typed_per_filter_config:

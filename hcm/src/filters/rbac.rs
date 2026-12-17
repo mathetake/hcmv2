@@ -16,6 +16,7 @@ use crate::headers::HeaderMap;
 use crate::metrics::Counter;
 use crate::request_headers::CidrRange;
 use crate::router::matcher::{FilterStateMatcher, HeaderMatcher, MetadataMatcher, StringMatcher};
+use crate::router::uri_template::PathTemplate;
 use crate::router::RouteConfig;
 use envoy_types::pb::envoy::config::core::v3::{CidrRange as CidrRangeProto, Metadata};
 use envoy_types::pb::envoy::config::rbac::v3::permission::Rule;
@@ -80,6 +81,8 @@ enum Matcher {
   Any,
   Header(HeaderMatcher),
   Path(StringMatcher),
+  /// `uri_template`: the template that the path, without its query and fragment, must match.
+  Template(Box<PathTemplate>),
   Ip(CidrRange, Address),
   Port(u32),
   /// `[start, end)`.
@@ -225,9 +228,7 @@ impl Matcher {
           e.name
         ))
       },
-      Some(Rule::UriTemplate(_)) => {
-        return Err("RBAC permission uri_template is not supported".to_string())
-      },
+      Some(Rule::UriTemplate(t)) => Self::Template(Box::new(PathTemplate::new(t)?)),
       Some(_) => return Err("this RBAC permission is not supported".to_string()),
     })
   }
@@ -273,6 +274,10 @@ impl Matcher {
       Self::Any => true,
       Self::Header(h) => h.matches(r.headers),
       Self::Path(m) => r.path().is_some_and(|p| m.matches(p.as_bytes())),
+      Self::Template(t) => {
+        let path = String::from_utf8_lossy(r.headers.get(b":path").unwrap_or_default());
+        t.matches(&path[.. path.find(['?', '#']).unwrap_or(path.len())])
+      },
       Self::Ip(range, address) => r.address(*address).is_some_and(|a| range.contains(a.ip())),
       Self::Port(port) => r.info.local.is_some_and(|a| u32::from(a.port()) == *port),
       Self::PortRange(start, end) => r
@@ -1305,6 +1310,20 @@ mod tests {
     let mut no_path = stream(&[]);
     no_path.request_headers.as_mut().unwrap().remove(b":path");
     assert!(!matches(path(""), &no_path));
+
+    // A template matches the path without its query and fragment, with its parameters whatever
+    // the route configuration says.
+    let template = |t: &str| {
+      p(Rule::UriTemplate(
+        crate::router::uri_template::tests::matcher_config(t),
+      ))
+    };
+    assert!(matches(template("/{first}/b"), &cb));
+    assert!(matches(template("/a;x=1/*"), &cb));
+    assert!(!matches(template("/a/*"), &cb));
+    assert!(!matches(template("/{first}"), &cb));
+    assert!(matches(template("/{first=**}"), &cb));
+    assert!(!matches(template("/{first=**}"), &no_path));
     let mut fragment = stream(&[]);
     fragment.request_headers.as_mut().unwrap().remove(b":path");
     fragment
@@ -1495,9 +1514,13 @@ mod tests {
       "RBAC permission matcher 'm' is not supported"
     );
     assert_eq!(
-      with_permission(Some(Rule::UriTemplate(Default::default()))),
-      "RBAC permission uri_template is not supported"
+      with_permission(Some(Rule::UriTemplate(with(
+        |t: &mut TypedExtensionConfig| { t.name = "t".to_string() }
+      )))),
+      "Didn't find a registered implementation for 't' with type URL: ''"
     );
+    let template = crate::router::uri_template::tests::matcher_config("/a/{b");
+    assert!(with_permission(Some(Rule::UriTemplate(template))).contains("/a/{b is invalid"));
     assert!(
       with_principal(None).ends_with("PrincipalValidationError.Identifier: value is required")
     );

@@ -42,6 +42,7 @@ enum Segment {
 }
 
 /// A `path_match_policy`'s `path_template`.
+#[derive(Debug)]
 pub struct PathTemplate {
   template: String,
   /// `None` when RE2 would not compile the template's regex, so that nothing matches.
