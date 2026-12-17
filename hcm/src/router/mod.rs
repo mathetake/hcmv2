@@ -223,6 +223,8 @@ struct VirtualHost {
   mirrors: Vec<mirror::MirrorPolicy>,
   /// `virtual_clusters`: names and the headers that pick them.
   virtual_clusters: Vec<(String, Vec<HeaderMatcher>)>,
+  /// Which of them a request's headers leave, when they are many.
+  virtual_cluster_index: Option<index::HeadersIndex>,
 }
 
 struct Route {
@@ -1997,6 +1999,29 @@ impl VirtualHost {
         None
       },
     };
+    let virtual_clusters: Vec<(String, Vec<HeaderMatcher>)> = vh
+      .virtual_clusters
+      .iter()
+      .map(|c| {
+        if c.name.is_empty() {
+          return Err("virtual cluster has no name".to_string());
+        }
+        if c.headers.is_empty() {
+          return Err("virtual clusters must define 'headers'".to_string());
+        }
+        let headers = c
+          .headers
+          .iter()
+          .map(HeaderMatcher::new)
+          .collect::<Result<_, _>>()?;
+        Ok((c.name.clone(), headers))
+      })
+      .collect::<Result<_, String>>()?;
+    let matchers: Vec<&[HeaderMatcher]> = virtual_clusters
+      .iter()
+      .map(|(_, matchers)| matchers.as_slice())
+      .collect();
+    let virtual_cluster_index = index::HeadersIndex::new(&matchers);
     Ok(Self {
       name: vh.name.clone(),
       index: match matcher {
@@ -2030,34 +2055,20 @@ impl VirtualHost {
       )?,
       filter_configs: PerFilterConfigs::new(&vh.typed_per_filter_config, new_config)?,
       mirrors: mirrors(&vh.request_mirror_policies)?,
-      virtual_clusters: vh
-        .virtual_clusters
-        .iter()
-        .map(|c| {
-          if c.name.is_empty() {
-            return Err("virtual cluster has no name".to_string());
-          }
-          if c.headers.is_empty() {
-            return Err("virtual clusters must define 'headers'".to_string());
-          }
-          let headers = c
-            .headers
-            .iter()
-            .map(HeaderMatcher::new)
-            .collect::<Result<_, _>>()?;
-          Ok((c.name.clone(), headers))
-        })
-        .collect::<Result<_, String>>()?,
+      virtual_clusters,
+      virtual_cluster_index,
     })
   }
 
   /// `virtualCluster`: the first virtual cluster whose headers all match; none for the catch-all.
   fn virtual_cluster(&self, headers: &HeaderMap) -> Option<&str> {
-    self
-      .virtual_clusters
-      .iter()
-      .find(|(_, matchers)| matchers.iter().all(|m| m.matches(headers)))
-      .map(|(name, _)| name.as_str())
+    let all = &self.virtual_clusters;
+    let matches = |i: &usize| all[*i].1.iter().all(|m| m.matches(headers));
+    let found = match &self.virtual_cluster_index {
+      Some(index) => index.find(headers, matches),
+      None => (0 .. all.len()).find(matches),
+    };
+    found.map(|i| all[i].0.as_str())
   }
 
   /// `require_tls` redirects a request whose `x-forwarded-proto` is not https; `EXTERNAL_ONLY`

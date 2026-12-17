@@ -4894,7 +4894,8 @@ const HOSTS: usize = 1500;
 /// A route configuration of thousands of routes in one virtual host, of every kind of match and
 /// in an order that makes many of them match the same requests, and of thousands of virtual
 /// hosts besides it. A direct response's body, or a header of the request to the backend, names
-/// the route.
+/// the route. The virtual host has two virtual clusters for the forwarded requests of each
+/// service, which the access log names.
 fn many_routes() -> String {
   let mut routes = String::new();
   let mut add = |i: usize, matcher: String, forward: bool| {
@@ -4931,6 +4932,15 @@ fn many_routes() -> String {
     }
   }
   add(SERVICES * 10, "prefix: /".to_string(), false);
+  let mut clusters = String::new();
+  for k in 0 .. SERVICES {
+    let get = "{name: \":method\", string_match: {exact: GET}}";
+    clusters += &format!(
+      "    - {{name: vc-re-{k}, headers: [{get}, {{name: \":path\", string_match: {{safe_regex: \
+       {{regex: \"/svc-{k}/fwd/[a-z]+\"}}}}}}]}}\n    - {{name: vc-fwd-{k}, headers: [{{name: \
+       \":path\", string_match: {{prefix: /svc-{k}/fwd/}}}}]}}\n"
+    );
+  }
   let mut hosts = String::new();
   for i in 0 .. HOSTS {
     hosts += &format!(
@@ -4941,7 +4951,7 @@ fn many_routes() -> String {
   }
   format!(
     "route_config:\n  virtual_hosts:\n  - name: many\n    domains: [\"*\"]\n    \
-     routes:\n{routes}{hosts}"
+     virtual_clusters:\n{clusters}    routes:\n{routes}{hosts}"
   )
 }
 
@@ -5010,6 +5020,11 @@ fn many_routes_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           get("/svc-250/fwd/x"),
           get(&format!("/svc-{last}/fwd/")),
           get("/svc-250/fwd"),
+          get("/svc-250/fwd/x1"),
+          get(&format!("/svc-{last}/fwd/abc?q=1")),
+          Step::new(
+            b"POST /svc-0/fwd/x HTTP/1.1\r\nHost: example.com\r\ncontent-length: 0\r\n\r\n",
+          ),
         ],
       ),
       (

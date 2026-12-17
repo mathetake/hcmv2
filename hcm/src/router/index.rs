@@ -12,7 +12,7 @@
 //! header are told apart by the header, and a thousand paths that all need the same header by
 //! their paths.
 
-use super::matcher::query_pairs;
+use super::matcher::{query_pairs, HeaderMatcher};
 use super::{PathMatcher, RequestPath, Route};
 use crate::headers::HeaderMap;
 use smallvec::SmallVec;
@@ -272,18 +272,132 @@ impl RouteIndex {
         found.extend(value.and_then(|(_, v)| parameter.values.get(*v).map(Vec::as_slice)));
       }
     }
-    loop {
-      let next = found.iter().filter_map(|l| l.first()).min().copied()?;
-      if matches(&(next as usize)) {
-        return Some(next as usize);
-      }
-      // A header that has a value twice gives its routes twice.
-      for list in &mut found {
-        if list.first() == Some(&next) {
-          *list = &list[1 ..];
-        }
+    first(found, matches)
+  }
+}
+
+/// The first of `found` that `matches`, in their order.
+fn first(mut found: Found<'_>, mut matches: impl FnMut(&usize) -> bool) -> Option<usize> {
+  loop {
+    let next = found.iter().filter_map(|l| l.first()).min().copied()?;
+    if matches(&(next as usize)) {
+      return Some(next as usize);
+    }
+    // A header that has a value twice gives its routes twice.
+    for list in &mut found {
+      if list.first() == Some(&next) {
+        *list = &list[1 ..];
       }
     }
+  }
+}
+
+/// Whether a header must be the text or only start with it, the header's name and the text.
+type Text<'a> = (bool, &'a [u8], &'a [u8]);
+
+/// The texts of which a request must have each for all the matchers to match it.
+fn texts(matchers: &[HeaderMatcher]) -> Vec<Text<'_>> {
+  let exact = matchers.iter().filter_map(HeaderMatcher::exact);
+  let starts = matchers.iter().filter_map(HeaderMatcher::start);
+  exact
+    .map(|(name, value)| (true, name, value))
+    .chain(starts.map(|(name, text)| (false, name, text)))
+    .collect()
+}
+
+/// An index of what headers alone pick, such as a virtual host's virtual clusters: each is a
+/// list of header matchers that must all match, and the first of them that does is picked. As
+/// with routes, each is kept under one thing that a request must have for it to match: a value
+/// of a header, or the text that one starts with.
+pub(super) struct HeadersIndex {
+  headers: Vec<Texts>,
+  /// Those kept under nothing, which every request is tried against.
+  rest: Routes,
+}
+
+/// What a header of a name must be, or start with.
+struct Texts {
+  name: Box<[u8]>,
+  values: Values<Box<[u8]>>,
+  starts: Trie,
+}
+
+impl HeadersIndex {
+  /// The index of `all`, when they are enough, and enough of them have such a thing, for one to
+  /// be worth it.
+  pub(super) fn new(all: &[&[HeaderMatcher]]) -> Option<Self> {
+    if all.len() < MIN_ROUTES {
+      return None;
+    }
+    let mut shared: HashMap<Text, usize> = HashMap::new();
+    for matchers in all {
+      let mut texts = texts(matchers);
+      texts.sort_unstable();
+      texts.dedup();
+      for text in texts {
+        *shared.entry(text).or_default() += 1;
+      }
+    }
+    // Each takes the text that fewest of them have, of the names that `allowed` leaves it.
+    let choose = |allowed: &dyn Fn(&[u8]) -> bool| -> Vec<Option<Text>> {
+      all
+        .iter()
+        .map(|matchers| {
+          texts(matchers)
+            .into_iter()
+            .filter(|(_, name, _)| allowed(name))
+            .min_by_key(|text| (shared[text], !text.0))
+        })
+        .collect()
+    };
+    let mut names: HashMap<&[u8], usize> = HashMap::new();
+    for (_, name, _) in choose(&|_| true).into_iter().flatten() {
+      *names.entry(name).or_default() += 1;
+    }
+    let mut names: Vec<(&[u8], usize)> = names.into_iter().collect();
+    names.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    names.truncate(MAX_NAMES);
+
+    let mut index = Self {
+      headers: names
+        .iter()
+        .map(|(name, _)| Texts {
+          name: (*name).into(),
+          values: HashMap::new(),
+          starts: Trie::default(),
+        })
+        .collect(),
+      rest: Vec::new(),
+    };
+    let chosen = choose(&|name| names.iter().any(|(n, _)| *n == name));
+    for (i, text) in chosen.into_iter().enumerate() {
+      let i = i as u32;
+      let header =
+        text.and_then(|t| Some((index.headers.iter_mut().find(|h| *h.name == *t.1)?, t)));
+      match header {
+        Some((header, (true, _, value))) => header.values.entry(value.into()).or_default().push(i),
+        Some((header, (false, _, text))) => header.starts.insert(text, i),
+        None => index.rest.push(i),
+      }
+    }
+    (index.rest.len() < all.len()).then_some(index)
+  }
+
+  /// The first that `matches`, of those that the request's headers leave, in their order.
+  pub(super) fn find(
+    &self,
+    headers: &HeaderMap,
+    matches: impl FnMut(&usize) -> bool,
+  ) -> Option<usize> {
+    let mut found = Found::new();
+    found.push(&self.rest);
+    for header in &self.headers {
+      for value in headers.values(&header.name) {
+        found.extend(header.values.get(value).map(Vec::as_slice));
+        header.starts.walk(value, &mut found);
+      }
+    }
+    first(found, matches)
   }
 }
 

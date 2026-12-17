@@ -607,3 +607,179 @@ fn a_trie_gives_the_routes_of_the_texts_a_path_starts_with() {
     assert_eq!(found, expected, "{path}");
   }
 }
+
+fn header_regex(name: &str, re: &str) -> HeaderMatcherProto {
+  let re = with(|r: &mut RegexMatcher| r.regex = re.to_string());
+  header(
+    name,
+    HeaderMatchSpecifier::StringMatch(string(MatchPattern::SafeRegex(re), false)),
+  )
+}
+
+fn header_starts(name: &str, text: &str, ignore_case: bool) -> HeaderMatcherProto {
+  header(
+    name,
+    HeaderMatchSpecifier::StringMatch(string(MatchPattern::Prefix(text.to_string()), ignore_case)),
+  )
+}
+
+/// The headers of one of thousands of virtual clusters of every kind, many of which match the
+/// same requests.
+fn any_virtual_cluster(r: &mut Random) -> Vec<HeaderMatcherProto> {
+  let (service, item) = (r.below(SERVICES), r.below(8));
+  let one = |r: &mut Random, kind: usize| match kind {
+    0 ..= 4 => header_starts(":path", &format!("/svc-{service}/"), false),
+    5 | 6 => header_starts(":path", &format!("/svc-{service}/item/{item}"), false),
+    7 => header_starts(":path", &format!("/SVC-{service}/"), true),
+    8 ..= 11 => header_regex(":path", &format!("/svc-{service}/re/[0-9]+/x{item}")),
+    12 => header_regex(
+      ":path",
+      r.of(&[
+        r".*\.jpg",
+        "/(svc-1|svc-2)/.*",
+        "(?i)/svc-9/.*",
+        "/svc-1?0/v.*",
+      ]),
+    ),
+    13 | 14 => header_is(":path", &format!("/svc-{service}/item/{item}")),
+    15 | 16 => header_is(":method", r.of(&["GET", "POST"])),
+    17 | 18 => header_is("x-tenant", &format!("t{}", r.below(40))),
+    19 => header(
+      r.of(&["x-flag", "x-user"]),
+      HeaderMatchSpecifier::PresentMatch(r.one_in(2)),
+    ),
+    20 => with(|m: &mut HeaderMatcherProto| {
+      *m = header_is("x-region", r.of(&["r0", "r1", ""]));
+      m.invert_match = r.one_in(2);
+      m.treat_missing_header_as_empty = r.one_in(2);
+    }),
+    21 => header_starts("x-user", r.of(&["u1", "u", ""]), false),
+    _ => header_starts(":path", r.of(&["/", "/svc-", "/svc-1"]), false),
+  };
+  let kinds: Vec<usize> = (0 .. 1 + r.below(3)).map(|_| r.below(24)).collect();
+  let mut all: Vec<_> = kinds.iter().map(|kind| one(r, *kind)).collect();
+  // One that most requests match has a tenant to match, or it would hide those after it.
+  if kinds.iter().all(|kind| *kind == 12 || *kind >= 15) {
+    all.push(header_is("x-tenant", &format!("t{}", r.below(40))));
+  }
+  all
+}
+
+/// The matchers of the virtual clusters, and their index.
+fn virtual_clusters(all: &[Vec<HeaderMatcherProto>]) -> (Vec<Vec<HeaderMatcher>>, HeadersIndex) {
+  let all: Vec<Vec<HeaderMatcher>> = all
+    .iter()
+    .map(|c| c.iter().map(|m| HeaderMatcher::new(m).unwrap()).collect())
+    .collect();
+  let index = HeadersIndex::new(&all.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
+  (all, index)
+}
+
+/// The virtual cluster that the index finds, and how many it tried.
+fn picked(
+  all: &[Vec<HeaderMatcher>],
+  index: &HeadersIndex,
+  h: &HeaderMap,
+) -> (Option<usize>, usize) {
+  let mut tried = 0;
+  let found = index.find(h, |i| {
+    tried += 1;
+    all[*i].iter().all(|m| m.matches(h))
+  });
+  (found, tried)
+}
+
+#[test]
+fn thousands_of_virtual_clusters_match_as_one_by_one() {
+  for seed in [1, 41191] {
+    let mut r = Random(seed);
+    let protos: Vec<_> = (0 .. 5000).map(|_| any_virtual_cluster(&mut r)).collect();
+    let (all, index) = virtual_clusters(&protos);
+    let (mut found, mut none, mut tries, mut one_by_one) = (HashSet::new(), 0, 0, 0);
+    for n in 0 .. 8000 {
+      let h = any_request(&mut r);
+      let expected = all.iter().position(|c| c.iter().all(|m| m.matches(&h)));
+      let (picked, tried) = picked(&all, &index, &h);
+      assert_eq!(picked, expected, "request {n} of seed {seed}: {h:?}");
+      match expected {
+        Some(c) => drop(found.insert(c)),
+        None => none += 1,
+      }
+      tries += tried;
+      one_by_one += expected.map_or(all.len(), |c| c + 1);
+    }
+    // The requests reach far into the virtual clusters, some reach none, and the index spares
+    // most of those before the one that is found.
+    assert!(found.len() > 200, "{} virtual clusters", found.len());
+    assert!(found.iter().any(|c| *c > 1000));
+    assert!(none > 10, "{none} without a virtual cluster");
+    assert!(tries * 2 < one_by_one, "{tries} of {one_by_one}");
+  }
+}
+
+#[test]
+fn a_request_is_tried_against_few_of_ten_thousand_virtual_clusters() {
+  // Every one is of GET requests, and each of a path of its own: the path tells them apart.
+  let protos: Vec<_> = (0 .. 10_000)
+    .map(|i| {
+      let path = match i % 3 {
+        0 => header_regex(":path", &format!("/vc{i}/.*")),
+        1 => header_starts(":path", &format!("/vc{i}/"), false),
+        _ => header_is(":path", &format!("/vc{i}/x")),
+      };
+      vec![header_is(":method", "GET"), path]
+    })
+    .collect();
+  let (all, index) = virtual_clusters(&protos);
+  for i in [0, 1, 2, 4999, 9999] {
+    let h = get(&format!("/vc{i}/x"));
+    assert_eq!(picked(&all, &index, &h), (Some(i), 1));
+  }
+  assert_eq!(picked(&all, &index, &get("/vc10000/x")), (None, 0));
+  let post = request("POST", Some("/vc7/x"));
+  assert_eq!(picked(&all, &index, &post), (None, 1));
+  // A text that another starts with: both are tried, in their order.
+  assert_eq!(picked(&all, &index, &get("/vc1/")), (Some(1), 1));
+  assert_eq!(picked(&all, &index, &get("/vc10/x")), (Some(10), 1));
+}
+
+#[test]
+fn the_first_of_the_virtual_clusters_that_match_is_found() {
+  let protos: Vec<_> = (0 .. 40)
+    .map(|i| match i {
+      10 => vec![header_starts(":path", "/a/b", false)],
+      20 => vec![header(":path", HeaderMatchSpecifier::PresentMatch(true))],
+      30 => vec![header_starts(":path", "/a", false)],
+      _ if i % 2 == 0 => vec![header_is("x-tenant", &format!("t{i}"))],
+      _ => vec![header("x-none", HeaderMatchSpecifier::PresentMatch(true))],
+    })
+    .collect();
+  let (all, index) = virtual_clusters(&protos);
+  // Those without a text before it are tried first.
+  assert_eq!(picked(&all, &index, &get("/a/b/c")), (Some(10), 6));
+  assert_eq!(picked(&all, &index, &get("/a/c")), (Some(20), 11));
+  assert_eq!(picked(&all, &index, &get("/x")), (Some(20), 11));
+  let mut twice = get("/x");
+  twice.add(b"x-tenant", b"t8");
+  twice.add(b"x-tenant", b"t8");
+  twice.add(b"x-tenant", b"t4");
+  assert_eq!(picked(&all, &index, &twice), (Some(4), 3));
+}
+
+#[test]
+fn few_virtual_clusters_or_those_without_texts_have_no_index() {
+  let of = |n: usize, f: fn(usize) -> HeaderMatcherProto| {
+    let all: Vec<Vec<HeaderMatcher>> = (0 .. n)
+      .map(|i| vec![HeaderMatcher::new(&f(i)).unwrap()])
+      .collect();
+    HeadersIndex::new(&all.iter().map(Vec::as_slice).collect::<Vec<_>>()).is_some()
+  };
+  let tenant = |i: usize| header_is("x-tenant", &format!("t{i}"));
+  assert!(!of(MIN_ROUTES - 1, tenant));
+  assert!(of(MIN_ROUTES, tenant));
+  assert!(!of(100, |_| header(
+    "x-flag",
+    HeaderMatchSpecifier::PresentMatch(true)
+  )));
+  assert!(!of(100, |_| header_regex(":path", ".*/x")));
+}

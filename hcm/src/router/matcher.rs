@@ -246,6 +246,20 @@ impl HeaderMatcher {
 }
 
 impl HeaderMatcher {
+  /// The header's name and the text that one of its values must start with for this to match,
+  /// if there is such a text and the value need not be all of it.
+  pub(super) fn start(&self) -> Option<(&[u8], &[u8])> {
+    if self.invert || self.treat_missing_as_empty {
+      return None;
+    }
+    let text = match &self.kind {
+      HeaderMatch::String(StringMatcher::Prefix(text, false)) => text.as_str(),
+      HeaderMatch::String(StringMatcher::Regex(re)) => re.literal_prefix(),
+      _ => return None,
+    };
+    (!text.is_empty()).then_some((&self.name, text.as_bytes()))
+  }
+
   /// The header's name and the value that one of its values must be for this to match, if
   /// there is such a value.
   pub(crate) fn exact(&self) -> Option<(&[u8], &[u8])> {
