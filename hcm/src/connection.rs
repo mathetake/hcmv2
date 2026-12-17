@@ -513,6 +513,9 @@ impl crate::spare::Spare for ActiveStream {
 
 struct ActiveStream {
   id: StreamId,
+  /// Which of the connection's streams this is, the one a filter recreates and the one that
+  /// replaces it apart.
+  serial: u64,
   /// The route table the stream started with, `snapped_route_config_`.
   routes: Arc<RouteTable>,
   chain: FilterChain,
@@ -612,6 +615,8 @@ pub enum ConnectionRequest {
 
 pub struct Connection {
   shared: Arc<Shared>,
+  /// How many streams the connection made.
+  streams_made: std::cell::Cell<u64>,
   /// What each stream's info reads time and randomness through.
   numbers: [crate::stream::Numbers; 3],
   codec: DownstreamCodec,
@@ -824,6 +829,7 @@ impl Connection {
     Self {
       numbers,
       shared,
+      streams_made: std::cell::Cell::new(0),
       codec,
       connection_request: None,
       reset_code: Default::default(),
@@ -2905,8 +2911,10 @@ impl Connection {
       .unzip();
     state.filter_names = names;
     // The stream is large: it is built as it goes in its box, and set up there.
+    self.streams_made.set(self.streams_made.get() + 1);
     let mut stream = Kept::new(ActiveStream {
       id,
+      serial: self.streams_made.get(),
       routes: routes.table,
       chain: FilterChain::new(state, filters),
       sent_upstream: false,
@@ -3371,7 +3379,13 @@ impl Connection {
     if self.go_away() {
       return;
     }
+    let serial = self.stream.as_deref().map(|s| s.serial);
     for output in outputs {
+      // What a stream's filters put out is the stream's alone: once the stream is gone, as when
+      // a reply ended it or a filter recreated it, the rest is not for the stream after it.
+      if self.stream.as_deref().map(|s| s.serial) != serial {
+        return;
+      }
       if let ChainOutput::Watermark { direction, above } = output {
         self.on_filter_watermark(direction, above);
         continue;
@@ -5029,10 +5043,13 @@ impl Connection {
     self.disarm(Timer::StreamDuration);
     self.duration_timer = false;
     self.begin_stream(true);
+    let serial = self.streams_made.get() + 1;
     self.start_stream_with(old.id, headers, body.is_empty(), true);
     self.inherited = None;
     if !body.is_empty() {
-      if let Some(s) = self.stream.as_deref_mut() {
+      // A stream that was answered at once is gone, and the next request may have begun: the
+      // body is the recreated stream's only.
+      if let Some(s) = self.stream.as_deref_mut().filter(|s| s.serial == serial) {
         s.chain.state_mut().info.bytes_received += body.len() as u64;
         let out = s.chain.decode_data(body, true);
         self.apply(out);
@@ -22241,6 +22258,46 @@ content-length: 10
     );
     let t = text(&c.on_upstream_ready(3));
     assert!(t[0].starts_with("UP3:GET /3 HTTP/1.1\r\n"), "{t:?}");
+  }
+
+  /// The body that a recreated stream replays is its own: when the stream is answered at once,
+  /// as by a direct response, the body does not go to the request the client sent after it.
+  #[test]
+  fn a_recreated_streams_body_does_not_go_to_the_next_request() {
+    use envoy_types::pb::envoy::config::route::v3::{route, DirectResponseAction};
+    let mut routes = route_to("backend");
+    let mut direct = routes.virtual_hosts[0].routes[0].clone();
+    direct.r#match.as_mut().unwrap().path_specifier = Some(
+      envoy_types::pb::envoy::config::route::v3::route_match::PathSpecifier::Path(
+        "/direct".to_string(),
+      ),
+    );
+    direct.action = Some(route::Action::DirectResponse(crate::with(
+      |d: &mut DirectResponseAction| d.status = 200,
+    )));
+    routes.virtual_hosts[0].routes.insert(0, direct);
+    let (mut c, ..) = connection_with_chain(
+      vec![Behavior::Buffer, Behavior::Control],
+      routes,
+      test_settings(),
+    );
+    let t = text(&c.on_downstream_data(
+      b"POST /direct HTTP/1.1\r\nhost: h\r\nx-recreate: response\r\ncontent-length: 5\r\n\r\nfirst\
+        POST /next HTTP/1.1\r\nhost: h\r\ncontent-length: 6\r\n\r\nsecond",
+      false,
+    ));
+    assert!(
+      t.iter().any(|l| l.starts_with("DOWN:HTTP/1.1 200 OK")),
+      "{t:?}"
+    );
+    assert_eq!(
+      t.last().map(String::as_str),
+      Some("CONNECT1:backend"),
+      "{t:?}"
+    );
+    let t = text(&c.on_upstream_ready(1));
+    assert!(t[0].starts_with("UP1:POST /next HTTP/1.1\r\n"), "{t:?}");
+    assert!(t.concat().ends_with("\r\n\r\nsecond"), "{t:?}");
   }
 
   /// Whole connections at random.
