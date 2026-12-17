@@ -85,6 +85,8 @@ impl MirrorPolicy {
       },
     };
     let mut h = headers.clone();
+    // The router's copy of the headers does not keep the keys they came with.
+    h.set_key_case(None);
     self.mutations.apply(&mut h, info);
     if let Some(host) = &self.host_rewrite {
       h.set_in_place(b":authority", host);

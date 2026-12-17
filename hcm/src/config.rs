@@ -959,8 +959,58 @@ fn http1_settings(hcm: &HttpConnectionManager) -> Result<Http1Settings, String> 
         .and_then(|f| f.header_format.as_ref()),
       Some(http1::header_key_format::HeaderFormat::ProperCaseWords(_))
     ),
+    preserve_header_key_case: match o
+      .header_key_format
+      .as_ref()
+      .and_then(|f| f.header_format.as_ref())
+    {
+      Some(http1::header_key_format::HeaderFormat::StatefulFormatter(f)) => {
+        stateful_formatter(f)
+          .map_err(|e| format!("http_protocol_options.header_key_format.stateful_formatter: {e}"))?
+      },
+      _ => None,
+    },
     ignore_upgrades,
   })
+}
+
+/// The type of the dynamic modules header formatter, which HCM v2 does not have.
+const MODULE_FORMATTER: &str = "type.googleapis.com/envoy.extensions.http.header_formatters.\
+                                dynamic_modules.v3.DynamicModuleHeaderFormatter";
+
+/// What a `stateful_formatter` asks for. Envoy's `preserve_case` formatter keeps the keys a
+/// request's headers came with: `Some`, with whether the keys that did not come with the request
+/// go out in proper case. Its `forward_reason_phrase` says nothing of a request.
+fn stateful_formatter(
+  f: &envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig,
+) -> Result<Option<bool>, String> {
+  use envoy_types::pb::envoy::extensions::http::header_formatters::preserve_case::v3::{
+    preserve_case_formatter_config::FormatterTypeOnEnvoyHeaders,
+    PreserveCaseFormatterConfig,
+  };
+  let type_url = f.typed_config.as_ref().map_or("", |a| a.type_url.as_str());
+  if type_url == MODULE_FORMATTER {
+    return Ok(None);
+  }
+  if type_url != PreserveCaseFormatterConfig::type_url() {
+    return Err(format!(
+      "Didn't find a registered implementation for '{}' with type URL: '{}'",
+      f.name,
+      type_url
+        .strip_prefix("type.googleapis.com/")
+        .unwrap_or(type_url)
+    ));
+  }
+  let value = f.typed_config.as_ref().map_or(&[][..], |a| &a.value[..]);
+  let c = PreserveCaseFormatterConfig::decode(value).map_err(|e| format!("{}: {e}", f.name))?;
+  match FormatterTypeOnEnvoyHeaders::try_from(c.formatter_type_on_envoy_headers) {
+    Ok(t) => Ok(Some(t == FormatterTypeOnEnvoyHeaders::ProperCase)),
+    Err(_) => Err(
+      "PreserveCaseFormatterConfigValidationError.FormatterTypeOnEnvoyHeaders: value must be one \
+       of the defined enum values"
+        .to_string(),
+    ),
+  }
 }
 
 fn forward_client_cert(details: i32) -> ForwardClientCert {
@@ -1020,13 +1070,14 @@ fn unsupported_http1_fields(hcm: &HttpConnectionManager) -> Vec<&'static str> {
     return Vec::new();
   };
   let mut fields = Vec::new();
-  if matches!(
-    o.header_key_format
-      .as_ref()
-      .and_then(|f| f.header_format.as_ref()),
-    Some(http1::header_key_format::HeaderFormat::StatefulFormatter(_))
-  ) {
-    fields.push("http_protocol_options.header_key_format.stateful_formatter");
+  if let Some(http1::header_key_format::HeaderFormat::StatefulFormatter(f)) = o
+    .header_key_format
+    .as_ref()
+    .and_then(|f| f.header_format.as_ref())
+  {
+    if f.typed_config.as_ref().map(|a| a.type_url.as_str()) == Some(MODULE_FORMATTER) {
+      fields.push("http_protocol_options.header_key_format.stateful_formatter");
+    }
   }
   fields
 }
@@ -1795,6 +1846,7 @@ mod tests {
         allow_chunked_length: true,
         allow_custom_methods: true,
         proper_case_header_keys: true,
+        preserve_header_key_case: None,
         stream_error_on_invalid_http_message: false,
         ignore_upgrades: Vec::new(),
       }
@@ -1834,17 +1886,61 @@ mod tests {
         .stream_error_on_invalid_http_message
     );
 
-    hcm.http_protocol_options = Some(with(|o: &mut Http1ProtocolOptions| {
-      o.header_key_format = format(http1::header_key_format::HeaderFormat::StatefulFormatter(
-        TypedExtensionConfig::default(),
-      ));
-      o.override_stream_error_on_invalid_http_message = Some(BoolValue::default());
-    }));
-    let c = parse(&hcm).unwrap();
+    // The `preserve_case` formatter keeps the keys of a request's headers; the dynamic modules
+    // formatter is ignored and named, and any other is no formatter.
+    use envoy_types::pb::envoy::extensions::http::header_formatters::preserve_case::v3 as preserve;
+    use preserve::PreserveCaseFormatterConfig;
+    let stateful = |type_url: &str, value: Vec<u8>| {
+      let mut hcm = hcm.clone();
+      hcm.http_protocol_options = Some(with(|o: &mut Http1ProtocolOptions| {
+        o.header_key_format = format(http1::header_key_format::HeaderFormat::StatefulFormatter(
+          with(|t: &mut TypedExtensionConfig| {
+            t.name = "f".to_string();
+            t.typed_config = Some(with(|a: &mut envoy_types::pb::google::protobuf::Any| {
+              a.type_url = type_url.to_string();
+              a.value = value.clone();
+            }));
+          }),
+        ));
+        o.override_stream_error_on_invalid_http_message = Some(BoolValue::default());
+      }));
+      parse(&hcm)
+    };
+    let preserve = |c: PreserveCaseFormatterConfig| {
+      stateful(&PreserveCaseFormatterConfig::type_url(), c.encode_to_vec())
+    };
+    let c = preserve(PreserveCaseFormatterConfig::default()).unwrap();
     assert!(!c.http1.proper_case_header_keys);
+    assert_eq!(c.http1.preserve_header_key_case, Some(false));
+    assert!(c.unsupported.is_empty());
+    let c = preserve(with(|c: &mut PreserveCaseFormatterConfig| {
+      c.forward_reason_phrase = true;
+      c.formatter_type_on_envoy_headers = 1;
+    }))
+    .unwrap();
+    assert_eq!(c.http1.preserve_header_key_case, Some(true));
+    assert_eq!(
+      preserve(with(|c: &mut PreserveCaseFormatterConfig| {
+        c.formatter_type_on_envoy_headers = 2
+      }))
+      .err()
+      .unwrap(),
+      "http_protocol_options.header_key_format.stateful_formatter: \
+       PreserveCaseFormatterConfigValidationError.FormatterTypeOnEnvoyHeaders: value must be one \
+       of the defined enum values"
+    );
+    let c = stateful(MODULE_FORMATTER, Vec::new()).unwrap();
+    assert_eq!(c.http1.preserve_header_key_case, None);
     assert_eq!(
       c.unsupported,
       ["http_protocol_options.header_key_format.stateful_formatter"]
+    );
+    assert_eq!(
+      stateful("type.googleapis.com/x.Y", Vec::new())
+        .err()
+        .unwrap(),
+      "http_protocol_options.header_key_format.stateful_formatter: Didn't find a registered \
+       implementation for 'f' with type URL: 'x.Y'"
     );
 
     hcm.http_protocol_options = Some(with(|o: &mut Http1ProtocolOptions| {

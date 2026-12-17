@@ -40,6 +40,11 @@ pub struct Http1Settings {
   pub allow_custom_methods: bool,
   /// Write header keys in proper case (`header_key_format.proper_case_words`).
   pub proper_case_header_keys: bool,
+  /// Keep the keys a request's headers came with, for an HTTP/1 upstream to get them so
+  /// (`header_key_format.stateful_formatter` with the `preserve_case` formatter). With
+  /// `Some(true)` the keys that did not come with the request go out in proper case
+  /// (`formatter_type_on_envoy_headers`).
+  pub preserve_header_key_case: Option<bool>,
   /// `stream_error_on_invalid_http_message`: a `400` local reply leaves the connection open.
   pub stream_error_on_invalid_http_message: bool,
   /// `ignore_http_11_upgrade`: the upgrade protocols that are dropped from requests.
@@ -56,6 +61,7 @@ impl Default for Http1Settings {
       allow_chunked_length: false,
       allow_custom_methods: false,
       proper_case_header_keys: false,
+      preserve_header_key_case: None,
       stream_error_on_invalid_http_message: false,
       ignore_upgrades: Vec::new(),
     }
@@ -238,16 +244,25 @@ fn parse_content_length(v: &[u8]) -> Option<u64> {
   std::str::from_utf8(v).ok()?.parse().ok()
 }
 
-fn write_header(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
-  body::write_header(out, key, value, false);
-}
-
+/// Writes the head of a request to an upstream. The keys go out as they are, or as the request
+/// came with them if its headers kept that, those the codec adds included, as Envoy's codec
+/// formats every key with the formatter of the request's headers.
 fn write_request_head(
   headers: &HeaderMap,
   websocket_key: Option<&str>,
   framing_header: Option<(&[u8], &[u8])>,
   out: &mut Vec<u8>,
 ) {
+  let case = headers.key_case();
+  let write_header = |out: &mut Vec<u8>, key: &[u8], value: &[u8]| match case {
+    None => body::write_header(out, key, value, false),
+    Some(case) => {
+      case.write(key, out);
+      out.extend_from_slice(b": ");
+      crate::append::append(out, value);
+      out.extend_from_slice(b"\r\n");
+    },
+  };
   let method = headers.get(b":method").unwrap_or(b"GET");
   crate::append::append(out, method);
   out.push(b' ');
@@ -612,6 +627,10 @@ impl Http1Server {
     }
 
     let mut wire = HeaderMap::with_capacity(req.headers.len(), consumed);
+    let mut case = self
+      .settings
+      .preserve_header_key_case
+      .map(crate::headers::KeyCase::new);
     for h in req.headers.iter() {
       if self.underscores != UnderscoreAction::Allow && h.name.contains('_') {
         if self.underscores == UnderscoreAction::Reject {
@@ -621,6 +640,9 @@ impl Http1Server {
       }
       if wire.len() == self.max_headers {
         return Err(CodecError::HeadersTooLarge("http1.too_many_headers"));
+      }
+      if let Some(case) = &mut case {
+        case.remember(h.name.as_bytes());
       }
       wire.add(h.name.as_bytes(), h.value);
     }
@@ -655,6 +677,7 @@ impl Http1Server {
     for (k, v) in wire.iter() {
       headers.add_request_header(if k == b"host" { b":authority" } else { k }, v);
     }
+    headers.set_key_case(case);
     upgrade::strip_h2c(&mut headers);
     upgrade::ignore(&mut headers, &self.settings.ignore_upgrades);
     let upgrade = upgrade::is_upgrade(&headers) || is_connect;
@@ -1894,6 +1917,98 @@ mod tests {
     s.encode_trailers(1, &t, &mut out);
     // Envoy's codec formats no trailer.
     assert_eq!(out, b"0\r\nx-t: 1\r\n\r\n");
+  }
+
+  #[test]
+  fn the_keys_a_request_came_with_go_upstream() {
+    let request: &[u8] = b"POST /p HTTP/1.1\r\nHost: h\r\nX-Foo: 1\r\nx-bar: 2\r\nX-Bar: \
+                           3\r\nUser-Agent: u\r\nSec-WebSocket-Version: 13\r\nContent-Length: \
+                           0\r\n\r\n";
+    let upstream = |settings: &Http1Settings, end_stream: bool, change: &dyn Fn(&mut HeaderMap)| {
+      let (_, events) = with(settings, request);
+      let Some(ServerEvent::Headers { mut headers, .. }) = events.into_iter().next() else {
+        panic!();
+      };
+      // The names of the map are in lower case, as without the kept keys.
+      assert!(keys(&headers).contains(&"x-foo=1".to_string()));
+      change(&mut headers);
+      let mut out = Vec::new();
+      Http1Client::default().encode_request_headers(&headers, end_stream, &mut out);
+      String::from_utf8(out).unwrap()
+    };
+    // Without the formatter, the keys go out in lower case.
+    assert_eq!(
+      upstream(&Http1Settings::default(), true, &|_| {}),
+      "POST /p HTTP/1.1\r\nhost: h\r\nx-foo: 1\r\nx-bar: 2\r\nx-bar: 3\r\nuser-agent: \
+       u\r\nsec-websocket-version: 13\r\ncontent-length: 0\r\n\r\n"
+    );
+    // With it they go out as the first of each name came, and those that did not come as they
+    // are.
+    let preserve = Http1Settings {
+      preserve_header_key_case: Some(false),
+      ..Default::default()
+    };
+    assert_eq!(
+      upstream(&preserve, true, &|h| {
+        h.add(b"x-added", b"a");
+        h.remove(b"x-foo");
+        h.add(b"x-foo", b"again");
+      }),
+      "POST /p HTTP/1.1\r\nHost: h\r\nx-bar: 2\r\nx-bar: 3\r\nUser-Agent: \
+       u\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nx-added: a\r\nX-Foo: again\r\n\r\n"
+    );
+    // The headers the codec adds are formatted too: those for the framing and the WebSocket key.
+    let proper = Http1Settings {
+      preserve_header_key_case: Some(true),
+      ..Default::default()
+    };
+    assert_eq!(
+      upstream(&proper, false, &|h| {
+        h.remove(b"content-length");
+        h.add(b"x-added", b"a");
+      }),
+      "POST /p HTTP/1.1\r\nHost: h\r\nX-Foo: 1\r\nx-bar: 2\r\nx-bar: 3\r\nUser-Agent: \
+       u\r\nSec-WebSocket-Version: 13\r\nX-Added: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    assert_eq!(
+      upstream(&proper, true, &|h| {
+        h.remove(b"content-length");
+      }),
+      "POST /p HTTP/1.1\r\nHost: h\r\nX-Foo: 1\r\nx-bar: 2\r\nx-bar: 3\r\nUser-Agent: \
+       u\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n"
+    );
+    let websocket = upstream(&proper, false, &|h| {
+      h.set_in_place(b":method", b"GET");
+      h.remove(b"content-length");
+      h.add(b"upgrade", b"websocket");
+      h.add(b"connection", b"upgrade");
+    });
+    assert!(websocket.contains("\r\nSec-Websocket-Key: "), "{websocket}");
+    assert!(websocket.contains("\r\nUpgrade: websocket\r\nConnection: upgrade\r\n"));
+  }
+
+  #[test]
+  fn a_dropped_key_is_not_kept() {
+    let mut s = Http1Server::default();
+    s.set_settings(Http1Settings {
+      preserve_header_key_case: Some(false),
+      ..Default::default()
+    });
+    s.set_underscore_action(UnderscoreAction::Drop);
+    s.dispatch(
+      b"GET / HTTP/1.1\r\nHost: h\r\nX_Under: 1\r\nX-Kept: 2\r\n\r\n",
+      false,
+    );
+    let Some(ServerEvent::Headers { mut headers, .. }) = drain(&mut s).into_iter().next() else {
+      panic!();
+    };
+    headers.add(b"x_under", b"added");
+    let mut out = Vec::new();
+    Http1Client::default().encode_request_headers(&headers, true, &mut out);
+    assert_eq!(
+      String::from_utf8(out).unwrap(),
+      "GET / HTTP/1.1\r\nHost: h\r\nX-Kept: 2\r\nx_under: added\r\n\r\n"
+    );
   }
 
   #[test]

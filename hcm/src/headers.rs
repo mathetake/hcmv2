@@ -89,6 +89,75 @@ pub struct HeaderMap {
   /// The bits of the names the map has, and may have had, so that a lookup of a name it does not
   /// have mostly skips the scan.
   present: u64,
+  /// The keys the headers came with, when they are to go out as they came.
+  case: Option<Box<KeyCase>>,
+}
+
+/// The keys a request's headers came with, which an HTTP/1 upstream then gets them with:
+/// `header_key_format.stateful_formatter` with Envoy's `preserve_case` formatter. The map's own
+/// names stay in lower case.
+#[derive(Clone, Debug, Default)]
+pub struct KeyCase {
+  /// The keys as they came, one after another: the first of each name.
+  bytes: Vec<u8>,
+  /// The tag of each key and where it starts in `bytes`.
+  keys: Vec<(u32, u32)>,
+  /// `formatter_type_on_envoy_headers: PROPER_CASE`: a key that did not come with the request
+  /// goes out in proper case, not as it is.
+  proper_case: bool,
+}
+
+impl KeyCase {
+  pub fn new(proper_case: bool) -> Self {
+    Self {
+      proper_case,
+      ..Self::default()
+    }
+  }
+
+  /// The key that came for the name of `key`.
+  fn find(&self, key: &[u8]) -> Option<&[u8]> {
+    let tag = tag_of(key);
+    self
+      .keys
+      .iter()
+      .filter(|(t, _)| *t == tag)
+      .map(|(_, start)| &self.bytes[*start as usize ..][.. key.len()])
+      .find(|k| k.eq_ignore_ascii_case(key))
+  }
+
+  /// `processKey`: keeps `key` unless one of its name came before, in whatever case.
+  pub fn remember(&mut self, key: &[u8]) {
+    if self.find(key).is_none() {
+      self.keys.push((tag_of(key), self.bytes.len() as u32));
+      self.bytes.extend_from_slice(key);
+    }
+  }
+
+  /// `format`: writes `key` as it came, or else as Envoy's own headers are to go out.
+  pub fn write(&self, key: &[u8], out: &mut Vec<u8>) {
+    match self.find(key) {
+      Some(came) => out.extend_from_slice(came),
+      None if self.proper_case => write_proper_case(key, out),
+      None => out.extend_from_slice(key),
+    }
+  }
+}
+
+/// Writes `key` in proper case (`ProperCaseHeaderKeyFormatter`): the first letter and every
+/// letter after a character that is neither a letter nor a digit is upper case.
+pub fn write_proper_case(key: &[u8], out: &mut Vec<u8>) {
+  let mut capitalize = true;
+  for &c in key {
+    out.push(
+      if capitalize {
+        c.to_ascii_uppercase()
+      } else {
+        c
+      },
+    );
+    capitalize = !c.is_ascii_alphanumeric();
+  }
 }
 
 impl Clone for HeaderMap {
@@ -98,6 +167,7 @@ impl Clone for HeaderMap {
     map.entries.extend_from_slice(&self.entries);
     map.garbage = self.garbage;
     map.present = self.present;
+    map.case = self.case.clone();
     map
   }
 }
@@ -181,6 +251,7 @@ impl HeaderMap {
       entries: Vec::new(),
       garbage: 0,
       present: 0,
+      case: None,
     }
   }
 
@@ -199,6 +270,7 @@ impl HeaderMap {
       },
       garbage: 0,
       present: 0,
+      case: None,
     }
   }
 
@@ -218,6 +290,16 @@ impl HeaderMap {
     if self.entries.capacity() == 0 {
       self.entries = kept_entries_for(LEAST_ENTRIES);
     }
+  }
+
+  /// The keys the headers came with, when they are to go out as they came.
+  pub fn key_case(&self) -> Option<&KeyCase> {
+    self.case.as_deref()
+  }
+
+  /// Sets, or with `None` forgets, the keys the headers came with.
+  pub fn set_key_case(&mut self, case: Option<KeyCase>) {
+    self.case = case.map(Box::new);
   }
 
   pub fn len(&self) -> usize {
@@ -689,6 +771,50 @@ const INLINE_RESPONSE_HEADERS: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
+
+  #[test]
+  fn key_case_keeps_the_first_key_of_each_name() {
+    let mut case = KeyCase::new(false);
+    for key in ["Host", "X-Foo", "x-foo", "x-bar", "X-Bar", "X-FOO", "X-Fop"] {
+      case.remember(key.as_bytes());
+    }
+    let written = |case: &KeyCase, key: &str| {
+      let mut out = Vec::new();
+      case.write(key.as_bytes(), &mut out);
+      String::from_utf8(out).unwrap()
+    };
+    assert_eq!(written(&case, "host"), "Host");
+    assert_eq!(written(&case, "x-foo"), "X-Foo");
+    // The first of a name came in lower case, so the name goes out so.
+    assert_eq!(written(&case, "x-bar"), "x-bar");
+    assert_eq!(written(&case, "x-fop"), "X-Fop");
+    // A key that did not come goes out as it is, or in proper case if asked.
+    assert_eq!(written(&case, "x-envoy-added"), "x-envoy-added");
+    let mut proper = KeyCase::new(true);
+    proper.remember(b"X-fOO");
+    assert_eq!(written(&proper, "x-foo"), "X-fOO");
+    assert_eq!(written(&proper, "x-envoy-added_by1x"), "X-Envoy-Added_By1x");
+  }
+
+  #[test]
+  fn a_copy_of_a_map_keeps_the_keys_it_came_with() {
+    let mut h = HeaderMap::new();
+    h.add(b"X-Foo", b"1");
+    assert!(h.key_case().is_none());
+    let mut case = KeyCase::new(false);
+    case.remember(b"X-Foo");
+    h.set_key_case(Some(case));
+    let copy = h.clone();
+    assert_eq!(copy, h);
+    let mut out = Vec::new();
+    copy.key_case().unwrap().write(b"x-foo", &mut out);
+    assert_eq!(out, b"X-Foo");
+    // The names of the map itself stay in lower case.
+    assert_eq!(copy.iter().next(), Some((&b"x-foo"[..], &b"1"[..])));
+    h.set_key_case(None);
+    assert!(h.key_case().is_none());
+  }
+
   use super::*;
   use crate::spare::kept_buffers;
 

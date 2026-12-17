@@ -480,17 +480,7 @@ pub fn encode_trailers(framing: Framing, trailers: &HeaderMap, enabled: bool, ou
 /// upper case.
 pub fn write_header(out: &mut Vec<u8>, key: &[u8], value: &[u8], proper_case: bool) {
   if proper_case {
-    let mut capitalize = true;
-    for &c in key {
-      out.push(
-        if capitalize {
-          c.to_ascii_uppercase()
-        } else {
-          c
-        },
-      );
-      capitalize = !c.is_ascii_alphanumeric();
-    }
+    crate::headers::write_proper_case(key, out);
   } else {
     crate::append::append(out, key);
   }

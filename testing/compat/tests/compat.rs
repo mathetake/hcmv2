@@ -6168,6 +6168,14 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ),
       ],
     ),
+    (preserve_case(""), preserve_case_cases("preserve_case")),
+    (
+      preserve_case(
+        "\n        forward_reason_phrase: true\n        formatter_type_on_envoy_headers: \
+         PROPER_CASE",
+      ),
+      preserve_case_cases("preserve_case_proper"),
+    ),
     (
       Additions {
         hcm: "http_protocol_options: {allow_absolute_url: false}",
@@ -6353,6 +6361,94 @@ request_id_extension:
           vec![websocket("/ws", ""), raw("ping")],
         ),
       ],
+    ),
+  ]
+}
+
+/// The connection manager with the formatter that keeps the keys of a request's headers.
+fn preserve_case(options: &str) -> Additions<'static> {
+  let hcm = format!(
+    "http_protocol_options:\n  accept_http_10: true\n  default_host_for_http_10: \
+     other.example.com\n  header_key_format:\n    stateful_formatter:\n      name: \
+     preserve_case\n      typed_config:\n        \"@type\": \
+     type.googleapis.com/envoy.extensions.http.header_formatters.preserve_case.v3.\
+     PreserveCaseFormatterConfig{options}"
+  );
+  Additions {
+    hcm: Box::leak(hcm.into_boxed_str()),
+    ..Additions::default()
+  }
+}
+
+/// Requests whose headers come in mixed case, for what the upstreams then get.
+fn preserve_case_cases(name: &str) -> Vec<Case> {
+  let named = |case: &str| -> &'static str { Box::leak(format!("{name}_{case}").into_boxed_str()) };
+  let mixed = "X-Foo: 1\r\nx-bar: 2\r\nX-Bar: 3\r\nUser-AGENT: u\r\nACCEPT: */*\r\nX_Under: 4\r\n";
+  let with = |path: &str, host: &str| req(path, &format!("Host: {host}\r\n{mixed}"));
+  vec![
+    (
+      named("get"),
+      vec![
+        with("/echo", "example.com"),
+        with("/repeated", "example.com"),
+      ],
+    ),
+    (
+      named("chunked_body"),
+      vec![Step::new(
+        format!(
+          "POST /echo HTTP/1.1\r\nHOST: example.com\r\nTransfer-Encoding: \
+           chunked\r\n{mixed}\r\n2\r\nhi\r\n0\r\n\r\n"
+        )
+        .as_bytes(),
+      )],
+    ),
+    (
+      named("body_with_a_length"),
+      vec![Step::new(
+        format!("POST /echo HTTP/1.1\r\nhost: example.com\r\nCONTENT-LENGTH: 2\r\n{mixed}\r\nhi")
+          .as_bytes(),
+      )],
+    ),
+    (
+      named("no_body_without_a_length"),
+      vec![Step::new(
+        format!("POST /echo HTTP/1.1\r\nHost: example.com\r\n{mixed}\r\n").as_bytes(),
+      )],
+    ),
+    (
+      // Named as the mirror cases are, for what differs in a mirror's `x-forwarded-for`.
+      Box::leak(format!("mirrored_{name}").into_boxed_str()),
+      vec![req(
+        "/m/two/x",
+        &format!("Host: mirrors.example.com\r\nX-Drop: 1\r\n{mixed}"),
+      )],
+    ),
+    (
+      named("retried"),
+      vec![with("/r/policy/fail-first", "retries.example.com")],
+    ),
+    (
+      named("redirected"),
+      vec![with("/ir/found", "redirects.example.com")],
+    ),
+    (
+      named("websocket"),
+      vec![upgrade("/ws", "websocket", mixed, ""), raw("ping")],
+    ),
+    (
+      named("absolute_url"),
+      vec![with("http://Other.example.com:8080/echo?b", "example.com")],
+    ),
+    (
+      named("http10_without_a_host"),
+      vec![Step::new(
+        format!("GET /echo HTTP/1.0\r\n{mixed}\r\n").as_bytes(),
+      )],
+    ),
+    (
+      named("to_http2"),
+      vec![with("/h2/echo", "grpc-web.example.com")],
     ),
   ]
 }
