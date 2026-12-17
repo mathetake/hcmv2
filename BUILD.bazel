@@ -1,0 +1,35 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library")
+
+licenses(["notice"])  # Apache 2
+
+# What Envoy's build needs of this repository, for the test of HCM v2 in the Envoy fork
+# (//test/extensions/dynamic_modules/hcm_v2), which names this repository `hcm_v2`. Everything
+# else here is built with Cargo. The crates come from Envoy's `@envoy_rust_crate_index`.
+
+exports_files(["hcm/src/lib.rs"])
+
+# Built by //test/extensions/dynamic_modules/hcm_v2:hcm_v2_static, which can see the SDK.
+filegroup(
+    name = "hcm_srcs",
+    srcs = glob(["hcm/src/**/*.rs"]),
+    visibility = ["//visibility:public"],
+)
+
+rust_library(
+    name = "recorder",
+    testonly = True,
+    srcs = glob(["testing/filters/recorder/src/**/*.rs"]),
+    crate_name = "hcm_v2_recorder",
+    edition = "2021",
+    deps = ["@envoy_rust_crate_index//:serde_json"],
+)
+
+# The recorder test filter built against the v2 ABI.
+rust_shared_library(
+    name = "hcm_v2_recorder_v2",
+    testonly = True,
+    srcs = ["testing/filters/recorder_v2/src/lib.rs"],
+    edition = "2021",
+    visibility = ["//visibility:public"],
+    deps = [":recorder"],
+)

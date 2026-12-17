@@ -1,0 +1,2 @@
+# Marks this directory as a Bazel repository, so that Envoy's build can use a local checkout of
+# it in place of the pinned archive: `--override_repository=hcm_v2=/path/to/hcmv2`.

@@ -210,4 +210,34 @@ ENVOY_BIN=/path/to/envoy-static cargo test -p hcm_v2_compat
 
 `COMPAT_CASE=<name>` runs one case and `COMPAT_VERBOSE=1` prints what each side saw. Runs of
 `COMPAT_CHUNK` cases (4) each get an Envoy of their own, and `COMPAT_JOBS` of them (half the
-CPUs, at most 48) run at once.
+CPUs, at most 48) run at once. A case that differs is run again once the others are done: it
+fails if it differs then too, and is only named if it does not.
+
+### Iterating
+
+Building Envoy is the slow part, and a change to HCM v2 does not need it.
+
+- The compat suite takes about a minute, against an Envoy binary that changes only when the
+  fork's C++ does. `testing/compat/envoy-bin.sh` prints the path of one built from the fork's
+  checkout (`~/envoy`, or `ENVOY_SRC`). It keeps the binary by the trees of the directories Envoy
+  is built from, so it builds with Bazel only when one of them changed, and not when the fork
+  only bumps HCM v2:
+
+  ```sh
+  ENVOY_BIN=$(testing/compat/envoy-bin.sh) cargo test -p hcm_v2_compat
+  ```
+
+- New behavior is tested here, in the unit tests and the compat suite, where a case is a few
+  lines and is compared with the HTTP connection manager. The fork's
+  `//test/extensions/dynamic_modules/hcm_v2:integration_test` shows that HCM v2 linked into Envoy
+  statically works under Envoy's own test framework; it does not need a case for each behavior.
+- The fork's test runs against a checkout of this repository, with nothing pushed and no pin
+  bumped. This repository's `BUILD.bazel` is what Envoy's build uses of it:
+
+  ```sh
+  bazel test -c opt --override_repository=hcm_v2=$HOME/hcmv2 //test/extensions/dynamic_modules/hcm_v2:integration_test
+  ```
+
+  Once Envoy is built, the first such run takes a few minutes (2.5 on a 16-core Ryzen 9 9955HX)
+  and a run after a change here half a minute. The pin in the fork's `MODULE.bazel` is bumped once
+  for a batch of commits.
