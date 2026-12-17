@@ -396,9 +396,7 @@ impl Http2Server {
   fn read_preface<'a>(&mut self, n: usize, input: &'a [u8]) -> &'a [u8] {
     let k = (PREFACE.len() - n).min(input.len());
     if input[.. k] != PREFACE[n .. n + k] {
-      self.close_streams();
-      self.closed = true;
-      self.events.push_back(Http2Event::Error { protocol: true });
+      self.broken();
       return &[];
     }
     self.read = if n + k == PREFACE.len() {
@@ -1079,7 +1077,13 @@ impl Http2Server {
       .out
       .extend_from_slice(&self.last_stream.to_be_bytes());
     self.wire.out.extend_from_slice(&code.to_be_bytes());
-    self.close_streams();
+    self.broken();
+  }
+
+  /// The peer broke the protocol and the connection is over. The streams get no event each: the
+  /// connection's error ends them all, as `resetAllStreams` does after a codec error.
+  fn broken(&mut self) {
+    self.streams.clear();
     self.closed = true;
     self.events.push_back(Http2Event::Error { protocol: true });
   }

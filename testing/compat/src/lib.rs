@@ -4546,8 +4546,7 @@ pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
     .first()
     .is_some_and(|s| s.send.starts_with(H2_PREFACE))
   {
-    // Envoy's codec and HCM v2's frame their settings differently.
-    format!("{end} after PINGs {}", h2_pings(&buf))
+    format!("{end} after {}", h2_frames(&buf))
   } else if buf.is_empty() {
     end
   } else {
@@ -4561,17 +4560,51 @@ pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-/// How many `PING` frames, not acks, the HTTP/2 frames in `bytes` have.
-fn h2_pings(mut bytes: &[u8]) -> usize {
+/// What the HTTP/2 frames in `bytes` are, but for their settings and window updates, which
+/// Envoy's codec and HCM v2's frame differently: how many `PING`s that are no acks, each `GOAWAY`
+/// and `RST_STREAM` with its error code, and for each stream with a response whether its
+/// `HEADERS` came, how many bytes of `DATA`, and whether it ended.
+fn h2_frames(mut bytes: &[u8]) -> String {
   let mut pings = 0;
+  let mut rest = String::new();
+  let mut streams: Vec<(u32, usize, usize, bool)> = Vec::new();
   while bytes.len() >= 9 {
     let len = u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]) as usize;
-    if bytes[3] == 6 && bytes[4] & 1 == 0 {
-      pings += 1;
+    let (kind, flags) = (bytes[3], bytes[4]);
+    let stream = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) & 0x7fff_ffff;
+    let payload = &bytes[9 .. (9 + len).min(bytes.len())];
+    let code = |at: usize| {
+      payload
+        .get(at .. at + 4)
+        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+    };
+    match kind {
+      0 | 1 => {
+        let at = match streams.iter().position(|s| s.0 == stream) {
+          Some(at) => at,
+          None => {
+            streams.push((stream, 0, 0, false));
+            streams.len() - 1
+          },
+        };
+        streams[at].1 += usize::from(kind == 1);
+        streams[at].2 += if kind == 0 { len } else { 0 };
+        streams[at].3 |= flags & 1 != 0;
+      },
+      3 => rest.push_str(&format!(" RST_STREAM({stream}, {:?})", code(0))),
+      6 if flags & 1 == 0 => pings += 1,
+      7 => rest.push_str(&format!(" GOAWAY({:?})", code(4))),
+      _ => {},
     }
     bytes = &bytes[(9 + len).min(bytes.len()) ..];
   }
-  pings
+  for (stream, heads, data, end) in streams {
+    rest.push_str(&format!(
+      " stream {stream}: {heads} HEADERS, {data} of DATA{}",
+      if end { ", ended" } else { "" }
+    ));
+  }
+  format!("PINGs {pings}{rest}")
 }
 
 fn more(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Result<bool, String> {

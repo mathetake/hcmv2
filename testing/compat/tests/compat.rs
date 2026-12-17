@@ -4320,6 +4320,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(timeout_cases());
   cases.extend(grpc_cases());
   cases.extend(http2_cases());
+  cases.extend(http2_frame_cases());
   cases.extend(upstream_http2_cases());
   cases.extend(runtime_cases("runtime_default"));
   cases.extend(default_feature_cases());
@@ -5568,6 +5569,84 @@ fn many_rules_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ),
     ],
   )]
+}
+
+/// An HTTP/2 frame.
+fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+  let mut frame = (payload.len() as u32).to_be_bytes()[1 ..].to_vec();
+  frame.extend([kind, flags]);
+  frame.extend(stream.to_be_bytes());
+  frame.extend(payload);
+  frame
+}
+
+/// The connection preface of an HTTP/2 client and its empty settings.
+fn h2_hello() -> Vec<u8> {
+  let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+  hello.extend(h2_frame(4, 0, 0, &[]));
+  hello
+}
+
+/// A `HEADERS` frame with all of a request for `/echo`, a `POST` whose body follows or a `GET`.
+fn h2_request(stream: u32, post: bool) -> Vec<u8> {
+  // Nothing of it is kept in the table.
+  let mut block = vec![if post { 0x83 } else { 0x82 }, 0x86, 0x04, 0x05];
+  block.extend(b"/echo");
+  block.extend([0x01, 0x0b]);
+  block.extend(b"example.com");
+  h2_frame(1, if post { 0x4 } else { 0x5 }, stream, &block)
+}
+
+/// Frames that break HTTP/2, which the client of the other HTTP/2 cases cannot send.
+fn http2_frame_cases() -> Vec<Case> {
+  // The client reads nothing until it has waited, and then until the connection closes or is
+  // quiet. Envoy closes a connection whose client broke the protocol after its delay.
+  let soon = |frames: Vec<u8>| {
+    vec![Step::new(&frames)
+      .responses(0)
+      .wait(Duration::from_millis(100))]
+  };
+  let late = |frames: Vec<u8>| {
+    vec![Step::new(&frames)
+      .responses(0)
+      .wait(Duration::from_millis(1500))]
+  };
+  let with = |frames: &[&[u8]]| {
+    let mut all = h2_hello();
+    all.extend(frames.concat());
+    all
+  };
+  let (post_1, post_3, post_5) = (
+    h2_request(1, true),
+    h2_request(3, true),
+    h2_request(5, true),
+  );
+  let get_1 = h2_request(1, false);
+  let data_on_the_connection = h2_frame(0, 0, 0, b"a");
+  let short_ping = h2_frame(6, 0, 0, &[0; 7]);
+  vec![
+    ("h2_protocol_error", late(with(&[&data_on_the_connection]))),
+    (
+      "h2_protocol_error_keeps_the_connection_for_the_delay",
+      soon(with(&[&data_on_the_connection])),
+    ),
+    (
+      "h2_protocol_error_with_a_request_going",
+      late(with(&[&post_1, &data_on_the_connection])),
+    ),
+    (
+      "h2_protocol_error_with_requests_going",
+      late(with(&[&post_1, &post_3, &post_5, &data_on_the_connection])),
+    ),
+    (
+      "h2_protocol_error_after_a_response",
+      late(with(&[&get_1, &post_3, &short_ping])),
+    ),
+    (
+      "h2_frame_of_a_wrong_size_with_a_request_going",
+      late(with(&[&post_1, &short_ping])),
+    ),
+  ]
 }
 
 fn keepalive_cases() -> Vec<(Additions<'static>, Vec<Case>)> {

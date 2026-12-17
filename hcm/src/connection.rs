@@ -1232,6 +1232,20 @@ impl Connection {
     self.on_close()
   }
 
+  /// The multiplexed connection this one is a stream of ends on what its codec read;
+  /// `resetAllStreams` after `handleCodecError`: the stream is reset with a protocol error for its
+  /// flag and `details`.
+  pub fn on_codec_error(&mut self, details: &str) -> Vec<Action> {
+    self.on_downstream_connection_end();
+    if let Some(s) = self.stream.as_deref_mut() {
+      let info = &mut s.chain.state_mut().info;
+      info.set_flag(ResponseFlag::DownstreamProtocolError);
+      info.set_details(details);
+    }
+    self.closed = true;
+    self.on_close()
+  }
+
   pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
     self.on_downstream_reads(&[data], end_stream)
   }
@@ -18837,7 +18851,7 @@ mod tests {
         c.start();
         c.on_downstream_data(GET, false)
       });
-      assert_eq!(text(&a).last().map(String::as_str), Some("CLOSE"));
+      assert_eq!(text(&a).last().map(String::as_str), Some("CLOSE_DELAYED"));
       assert!(c.is_closed());
       let names: Vec<_> = d
         .metrics

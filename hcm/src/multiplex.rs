@@ -631,16 +631,16 @@ impl Http2Connection {
             }
           }
         },
-        Http2Event::Error { protocol } => {
-          if protocol {
-            self
-              .shared
-              .settings
-              .stats
-              .inc(Stat::DownstreamCxProtocolError);
-          }
-          self.close(false);
+        Http2Event::Error { protocol: true } => {
+          self
+            .shared
+            .settings
+            .stats
+            .inc(Stat::DownstreamCxProtocolError);
+          // What Envoy's codec says of a frame its callbacks refuse.
+          self.codec_error("codec_error:The_user_callback_function_failed");
         },
+        Http2Event::Error { protocol: false } => self.close(false),
       }
     }
     let mut reading = std::mem::take(&mut self.reading);
@@ -654,7 +654,9 @@ impl Http2Connection {
       reading.clear();
       self.reading = reading;
     }
-    if !self.closed && self.codec.is_closed() {
+    // A codec that closed with events still to handle, behind a stream that waits for its
+    // upstream connection, closes the connection once they are handled.
+    if !self.closed && self.codec.is_closed() && self.awaiting == 0 {
       self.close(true);
     }
     if !self.closed && self.closing && self.active_streams() == 0 {
@@ -1276,6 +1278,30 @@ impl Http2Connection {
       self.parked.extend(s.connection.take_all_parked());
       self.keep(None, actions);
     }
+    for (_, token) in std::mem::take(&mut self.timers) {
+      self.actions.push(Action::CancelTimer(token));
+    }
+  }
+
+  /// `handleCodecError`: the connection closes once what is written is flushed, and its streams
+  /// end, the newest first, with a protocol error for their flag and `details` for what the
+  /// codec gave none of its own.
+  fn codec_error(&mut self, details: &'static str) {
+    if std::mem::replace(&mut self.closed, true) {
+      return;
+    }
+    self.flush();
+    if self.active_streams() > 0 {
+      let stats = &self.shared.settings.stats;
+      stats.inc(Stat::DownstreamCxDestroyLocalActiveRq);
+      stats.inc(Stat::DownstreamCxDestroyActiveRq);
+    }
+    for (_, mut s) in self.clear_streams() {
+      let actions = s.connection.on_codec_error(details);
+      self.parked.extend(s.connection.take_all_parked());
+      self.keep(None, actions);
+    }
+    self.actions.push(Action::Close { delayed: true });
     for (_, token) in std::mem::take(&mut self.timers) {
       self.actions.push(Action::CancelTimer(token));
     }
