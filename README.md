@@ -13,38 +13,21 @@ from that branch to run the module.
 
 ## Status
 
-Early. It speaks HTTP/1.1, and HTTP/1.0 with `accept_http_10`, parsed with `httparse` and following
-`http_protocol_options`, and HTTP/2 with its own codec, following `http2_protocol_options`, when
-`codec_type` is `HTTP2` or, under `AUTO`, the client opens with the HTTP/2 connection preface. It is the last filter of its filter chain
-and sends requests upstream over connections it takes from, and returns to, the cluster's TCP
-connection pool, through the network filter upstream ABI: over HTTP/1.1, or HTTP/2 when the
-cluster asks for HTTP/2 alone, an HTTP/2 connection keeping its session in the pool for the next request. It routes with an inline `route_config`, one from RDS, or
-`scoped_routes` with the scopes listed inline, as Envoy's router does: virtual hosts with their match trees and virtual clusters, route matches including URI templates, redirects, direct responses, weighted clusters,
-header changes with Envoy's substitution formats, host and path rewrites, the route and per-try timeouts with their headers, and
-retries with their backoff, request body buffer and headers, hedged retries, internal redirects, request
-mirroring, and upgrades such as WebSocket where `upgrade_configs` allow them, over HTTP/1.1 or as
-HTTP/2 extended `CONNECT`s with `allow_connect`. It also normalizes paths, adjusts
-request and response headers (`x-forwarded-for`, `x-request-id`, `via`, internal headers and so on),
-finds the client's address with the XFF and custom header original IP detection extensions,
-enforces the stream, request and connection timeouts, draining idle connections and those of
-draining listeners or a server that fails its health check, sheds requests and keep-alive as the
-overload manager asks, and answers gRPC
-requests with trailers-only gRPC local replies, rewriting local replies as `local_reply_config`
-says, and writes access logs, and the router's upstream logs of each try, to files, stdout or stderr
-with response flags, byte counts and timings, as the HTTP connection manager and router do. It reads Envoy's runtime where the HTTP connection manager
-and router do: runtime fractions, weighted cluster weights, retry keys, access log filters, path
-settings and the reloadable features of the code it mirrors that are off by default; it does not
-have the older behavior that turning off one that is on by default brings back. Envoy serves runtime to dynamic modules
-only on its main thread, so HCM v2 reads the keys there and refreshes them as workers use them.
-A connection's timers use its network filter's Envoy timer, on its worker thread. HTTP filters have no
-timer ABI, so the fault and ext_proc filters' timers run on a thread of the module that wakes the filter
-through its scheduler, on the filter's worker thread.
-HCM v2 supports none of the deprecated fields of Envoy's API: a configuration that sets one the
-HTTP connection manager still acts on, such as a route's `rate_limits` or `max_grpc_timeout`, a
-header matcher's `exact_match` or `append` of a header to add, is rejected with an error that names
-the field.
-[KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) lists them, and where else it behaves differently
-from Envoy's HTTP connection manager.
+Early. What works:
+
+- **Downstream**: HTTP/1.1, HTTP/1.0 with `accept_http_10`, and HTTP/2, each with its own codec.
+- **Upstream**: HTTP/1.1 or HTTP/2, over connections of the cluster's TCP connection pool.
+- **Routing**: an inline `route_config`, RDS or `scoped_routes`, with what Envoy's router does
+  with a route: matching, redirects, direct responses, weighted clusters, header changes,
+  rewrites, timeouts, retries and hedging, internal redirects, mirroring and upgrades.
+- **The connection manager's own work**: path normalization, the headers it adds and removes,
+  original IP detection, timeouts, draining, overload actions, local replies, access logs and
+  runtime.
+- **HTTP filters**: the router, ports of [Envoy's filters](#http-filters) and dynamic modules.
+
+It supports none of the deprecated fields of Envoy's API: a configuration that sets one is
+rejected with an error that names the field. [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) lists
+where it behaves differently from Envoy's HTTP connection manager.
 
 ## Performance
 
