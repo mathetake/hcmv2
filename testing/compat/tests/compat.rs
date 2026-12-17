@@ -161,6 +161,10 @@ fn get(path: &str) -> Step {
   Step::new(format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes())
 }
 
+fn head(path: &str) -> Step {
+  Step::new(format!("HEAD {path} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes())
+}
+
 fn req(path: &str, headers: &str) -> Step {
   Step::new(format!("GET {path} HTTP/1.1\r\n{headers}\r\n").as_bytes())
 }
@@ -4269,6 +4273,39 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
       vec![get("/partial-head"), get("/")],
     ),
     ("upstream_bad_chunk", vec![get("/bad-chunk")]),
+    ("upstream_bad_length", vec![get("/bad-length"), get("/")]),
+    ("upstream_two_lengths", vec![get("/two-lengths"), get("/")]),
+    (
+      "upstream_length_and_chunked",
+      vec![get("/length-and-chunked"), get("/")],
+    ),
+    ("upstream_coded", vec![get("/coded"), get("/")]),
+    (
+      "upstream_bad_length_to_head",
+      vec![head("/bad-length"), get("/")],
+    ),
+    (
+      "upstream_two_lengths_to_head",
+      vec![head("/two-lengths"), get("/")],
+    ),
+    (
+      "upstream_length_and_chunked_to_head",
+      vec![head("/length-and-chunked"), get("/")],
+    ),
+    ("upstream_coded_to_head", vec![head("/coded"), get("/")]),
+    (
+      "upstream_bad_length_of_304",
+      vec![get("/bad-length-304"), get("/")],
+    ),
+    (
+      "upstream_two_lengths_of_304",
+      vec![get("/two-lengths-304"), get("/")],
+    ),
+    (
+      "upstream_length_and_chunked_of_304",
+      vec![get("/length-and-chunked-304"), get("/")],
+    ),
+    ("upstream_coded_304", vec![get("/coded-304"), get("/")]),
     ("upstream_connection_close", vec![get("/close"), get("/")]),
     ("upstream_until_close", vec![get("/until-close"), get("/")]),
     ("upstream_extra_bytes", vec![get("/extra"), get("/")]),

@@ -236,6 +236,18 @@ fn sanitize_connection_header(headers: &mut HeaderMap) -> bool {
   true
 }
 
+/// Whether the `content-length` headers all say the same, without `transfer-encoding`.
+fn one_length(headers: &HeaderMap) -> bool {
+  let lengths = headers.get_all_inline(b"content-length");
+  // Headers of one name may have come joined with commas.
+  let mut each = lengths
+    .iter()
+    .flat_map(|l| l.split(|b| *b == b','))
+    .map(<[u8]>::trim_ascii);
+  let first = each.next();
+  !headers.contains(b"transfer-encoding") && each.all(|l| Some(l) == first)
+}
+
 fn parse_content_length(v: &[u8]) -> Option<u64> {
   let v = v.trim_ascii();
   if v.is_empty() || !v.iter().all(u8::is_ascii_digit) {
@@ -1496,14 +1508,18 @@ impl Http1Client {
             );
             return true;
           }
-          let framing = if is_head || status == 204 || status == 304 {
-            Framing::None
-          } else {
-            match request_or_response_framing(&headers, false) {
-              Ok(Some(f)) => f,
-              Ok(None) => Framing::UntilClose,
-              Err(e) => return self.fail(e),
-            }
+          let framing = match request_or_response_framing(&headers, false) {
+            // No body follows, but Envoy's codec reads the headers that frame one all the same,
+            Ok(_) if is_head || status == 204 || status == 304 => Framing::None,
+            // but for the length of a 304, which it does not read as a number.
+            Err(CodecError::BadRequest("http1.invalid_content_length"))
+              if status == 304 && one_length(&headers) =>
+            {
+              Framing::None
+            },
+            Ok(Some(f)) => f,
+            Ok(None) => Framing::UntilClose,
+            Err(e) => return self.fail(e),
           };
           self.keep_alive = framing != Framing::UntilClose
             && if http11 {
@@ -3533,6 +3549,59 @@ mod tests {
         end_stream: true
       }]
     );
+  }
+
+  /// A response without a body is refused for the headers that would frame one, as Envoy's codec
+  /// refuses it: any but a 304 whose length is not a number.
+  #[test]
+  fn a_response_without_a_body_is_refused_for_its_framing_headers() {
+    let two = "content-length: 1\r\ncontent-length: 2\r\n";
+    let both = "content-length: 1\r\ntransfer-encoding: chunked\r\n";
+    for (method, status, headers, refused) in [
+      ("HEAD", "200 OK", "content-length: -1\r\n", true),
+      ("HEAD", "200 OK", "content-length: abc\r\n", true),
+      ("HEAD", "200 OK", two, true),
+      ("HEAD", "200 OK", both, true),
+      ("HEAD", "200 OK", "transfer-encoding: gzip\r\n", true),
+      ("GET", "304 Not Modified", two, true),
+      ("GET", "304 Not Modified", both, true),
+      (
+        "GET",
+        "304 Not Modified",
+        "transfer-encoding: gzip\r\n",
+        true,
+      ),
+      ("GET", "304 Not Modified", "content-length: -1\r\n", false),
+      ("GET", "304 Not Modified", "content-length: 10\r\n", false),
+      ("HEAD", "200 OK", "content-length: 10\r\n", false),
+      ("HEAD", "200 OK", "transfer-encoding: chunked\r\n", false),
+    ] {
+      let mut c = Http1Client::default();
+      request(&mut c, &[(":path", "/"), (":method", method)], true);
+      c.dispatch(
+        format!("HTTP/1.1 {status}\r\n{headers}\r\n").as_bytes(),
+        false,
+      );
+      let events = drain_client(&mut c);
+      if refused {
+        assert!(
+          matches!(events[..], [ClientEvent::Error(_)]),
+          "{status} {headers:?}"
+        );
+      } else {
+        assert!(
+          matches!(
+            events[..],
+            [ClientEvent::Headers {
+              end_stream: true,
+              ..
+            }]
+          ),
+          "{status} {headers:?}"
+        );
+        assert!(c.reusable(), "{status} {headers:?}");
+      }
+    }
   }
 
   #[test]
