@@ -49,6 +49,9 @@ const CERTS: &[(&str, &str)] = &[
 ///   `content-length` that is not a number, with two that differ, with two that are equal, with one
 ///   and `transfer-encoding: chunked`, and with `transfer-encoding: gzip`. With `-304` after it,
 ///   each is a 304 with the same headers.
+/// - `/status/<status>`: a response whose status line has `<status>` for its code, as it is.
+///   `/status-lf/<status>` ends its lines with a line feed alone, and `/status-bare/<status>` has
+///   no headers and closes.
 /// - `/close`: 200 with `connection: close`, then closes.
 /// - `/extra`: 200 followed by bytes that are not a response.
 /// - `/repeated`: 200 with repeated headers, some of which Envoy keeps inline.
@@ -450,6 +453,21 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       std::thread::sleep(std::time::Duration::from_secs(1));
     }
     let response: Vec<u8> = match path.as_str() {
+      status if status.starts_with("/status/") => format!(
+        "HTTP/1.1 {} Odd\r\ncontent-length: 2\r\n\r\nok",
+        &status["/status/".len() ..]
+      )
+      .into_bytes(),
+      status if status.starts_with("/status-bare/") => {
+        let status = &status["/status-bare/".len() ..];
+        let _ = conn.write_all(format!("HTTP/1.1 {status} Odd\r\n\r\n").as_bytes());
+        return;
+      },
+      status if status.starts_with("/status-lf/") => format!(
+        "HTTP/1.1 {} Odd\ncontent-length: 2\n\nok",
+        &status["/status-lf/".len() ..]
+      )
+      .into_bytes(),
       "/echo" => {
         let mut r =
           format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).into_bytes();

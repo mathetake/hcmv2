@@ -4324,6 +4324,24 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
       vec![get("/partial-head"), get("/")],
     ),
     ("upstream_bad_chunk", vec![get("/bad-chunk")]),
+    ("upstream_status_001", vec![get("/status/001"), get("/")]),
+    ("upstream_status_99", vec![get("/status/99"), get("/")]),
+    (
+      "upstream_status_200_alone",
+      vec![get("/status-bare/200"), get("/")],
+    ),
+    (
+      "upstream_status_200_with_line_feeds",
+      vec![get("/status-lf/200"), get("/")],
+    ),
+    (
+      "upstream_status_001_with_line_feeds",
+      vec![get("/status-lf/001"), get("/")],
+    ),
+    ("upstream_status_600", vec![get("/status/600"), get("/")]),
+    ("upstream_status_999", vec![get("/status/999"), get("/")]),
+    ("upstream_status_0", vec![get("/status/0"), get("/")]),
+    ("upstream_status_2xx", vec![get("/status/2xx"), get("/")]),
     ("upstream_bad_length", vec![get("/bad-length"), get("/")]),
     ("upstream_two_lengths", vec![get("/two-lengths"), get("/")]),
     (
