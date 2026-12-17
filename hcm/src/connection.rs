@@ -22306,7 +22306,7 @@ content-length: 10
     use crate::codec::random::{any_rest, damaged, fair_rest, one};
     use envoy_types::pb::envoy::config::route::v3::*;
     use envoy_types::pb::google::protobuf::UInt32Value;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
 
     /// Routes of many kinds, told apart by how the path starts.
     fn routes() -> RouteConfiguration {
@@ -22555,9 +22555,12 @@ content-length: 10
       UntilClose,
     }
 
-    /// A client that reads what a connection writes to it, to say what no client can read.
+    /// A peer that reads what a connection writes to it, to say what no peer can read: a client
+    /// that reads responses, or an upstream that reads requests.
     #[derive(Default)]
     struct Reader {
+      /// It reads requests, as an upstream does.
+      requests: bool,
       /// What is not read yet.
       bytes: Vec<u8>,
       /// The methods of the requests that are not answered yet, `None` for a request that no
@@ -22566,7 +22569,8 @@ content-length: 10
       rest: Rest,
       /// Nothing more is read: the connection was upgraded, or answered what no client sends.
       done: bool,
-      responses: usize,
+      /// The responses to what a client sends, or the requests, that were read.
+      messages: usize,
     }
 
     impl Reader {
@@ -22581,7 +22585,7 @@ content-length: 10
             Rest::Head => {
               let Some(end) = find(&self.bytes, b"\r\n\r\n") else {
                 let n = self.bytes.len().min(9);
-                if self.bytes[.. n] != b"HTTP/1.1 "[.. n] {
+                if !self.requests && self.bytes[.. n] != b"HTTP/1.1 "[.. n] {
                   return Err(format!(
                     "not a response: {:?}",
                     String::from_utf8_lossy(&self.bytes[.. self.bytes.len().min(60)])
@@ -22593,11 +22597,34 @@ content-length: 10
               self.bytes.drain(.. end + 4);
               let mut lines = head.split("\r\n");
               let first = lines.next().unwrap_or_default();
-              let status: u32 = first
-                .strip_prefix("http/1.1 ")
-                .and_then(|r| r.get(.. 3))
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| format!("not a status line: {first:?}"))?;
+              let (mut status, mut tunnel) = (0u32, false);
+              if self.requests {
+                let parts: Vec<&str> = first.split(' ').collect();
+                let whole =
+                  |part: &&str| !part.is_empty() && part.bytes().all(|b| b > b' ' && b < 0x7f);
+                if parts.len() != 3
+                  || !parts.iter().all(whole)
+                  || !parts[0].bytes().all(|b| b.is_ascii_alphabetic())
+                  || parts[2] != "http/1.1"
+                {
+                  return Err(format!("not a request line: {first:?}"));
+                }
+                if self.messages > 0 {
+                  return Err(format!(
+                    "another request, {first:?}, on a connection in use"
+                  ));
+                }
+                tunnel = parts[0] == "connect";
+              } else {
+                // A status below 100 goes on as the upstream sent it, in fewer digits, as Envoy
+                // sends it on.
+                status = first
+                  .strip_prefix("http/1.1 ")
+                  .and_then(|r| r.split(' ').next())
+                  .filter(|code| code.len() <= 3)
+                  .and_then(|code| code.parse().ok())
+                  .ok_or_else(|| format!("not a status line: {first:?}"))?;
+              }
               let (mut length, mut chunked) = (None, false);
               for line in lines {
                 let (name, value) = line
@@ -22620,11 +22647,26 @@ content-length: 10
                     }
                   },
                   "transfer-encoding" => chunked = value.trim() == "chunked",
+                  "upgrade" => tunnel |= self.requests,
                   _ => {},
                 }
               }
               if length.is_some() && chunked {
                 return Err("a length and chunks".to_string());
+              }
+              if self.requests {
+                self.messages += 1;
+                // What follows a request to upgrade or to connect is not read.
+                self.done = tunnel;
+                self.rest = if chunked {
+                  Rest::ChunkSize
+                } else {
+                  length.map_or(Rest::Head, Rest::Length)
+                };
+                if self.done {
+                  return Ok(());
+                }
+                continue;
               }
               if status == 101 {
                 self.done = true;
@@ -22640,7 +22682,7 @@ content-length: 10
                 self.done = true;
                 return Ok(());
               };
-              self.responses += 1;
+              self.messages += 1;
               self.rest = if method == "HEAD" || status == 204 || status == 304 {
                 Rest::Head
               } else if chunked {
@@ -22740,6 +22782,10 @@ content-length: 10
       downstream_writes: usize,
       /// The client, reading what is written to it.
       client: Reader,
+      /// The upstreams, each reading what is written to it, and the requests those that are gone
+      /// read.
+      upstreams: HashMap<UpstreamId, Reader>,
+      requests: usize,
       /// What happened, for when something is wrong.
       trace: Vec<String>,
     }
@@ -22766,10 +22812,24 @@ content-length: 10
                 self.ready.contains(id),
                 "connection {id} is given back but not ready"
               );
+              // The next request on it is not to be read as the rest of this one.
+              let whole = self.upstreams.remove(id).is_none_or(|upstream| {
+                self.requests += upstream.messages;
+                upstream.done || (matches!(upstream.rest, Rest::Head) && upstream.bytes.is_empty())
+              });
+              assert!(
+                whole,
+                "connection {id} is given back with part of a request, after\n{}",
+                self.trace.join("\n")
+              );
               self.releases += 1;
               self.ready.retain(|c| c != id);
             },
             Action::UpstreamClose(id) => {
+              self.requests += self
+                .upstreams
+                .remove(id)
+                .map_or(0, |upstream| upstream.messages);
               self.connecting.retain(|c| c != id);
               self.ready.retain(|c| c != id);
             },
@@ -22779,6 +22839,15 @@ content-length: 10
                 "connection {id} is written to but not ready"
               );
               self.upstream_writes += 1;
+              if let Action::Upstream { bytes, .. } = a {
+                let upstream = self.upstreams.entry(*id).or_insert_with(|| Reader {
+                  requests: true,
+                  ..Default::default()
+                });
+                if let Err(e) = upstream.read(bytes) {
+                  panic!("to upstream {id}: {e}, after\n{}", self.trace.join("\n"));
+                }
+              }
             },
             Action::SetTimer { token, .. } => self.timers.push(*token),
             Action::CancelTimer(token) => self.timers.retain(|t| t != token),
@@ -22805,7 +22874,14 @@ content-length: 10
     /// close, timers that fire, drains and the client going away. Each is served or closed.
     #[test]
     fn connections_at_random_are_served_or_closed() {
-      let mut seed = 0x2545_F491_4F6C_DD1Du64;
+      // More connections, from another seed, for a run that looks for what is not found yet.
+      let number = |name: &str, default: u64| {
+        std::env::var(name)
+          .ok()
+          .and_then(|v| v.parse().ok())
+          .unwrap_or(default)
+      };
+      let mut seed = number("RANDOM_SEED", 0x2545_F491_4F6C_DD1D) | 1;
       let mut rnd = move || {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -22832,9 +22908,9 @@ content-length: 10
         UpstreamFailure::RemoteConnectionFailure,
         UpstreamFailure::Timeout,
       ];
-      let (mut connects, mut releases, mut responses) = (0, 0, 0);
+      let (mut connects, mut releases, mut requests, mut responses) = (0, 0, 0, 0);
       let (mut upstream_writes, mut downstream_writes, mut closed) = (0, 0, 0);
-      for _ in 0 .. 3000 {
+      for _ in 0 .. number("RANDOM_CONNECTIONS", 3000) {
         let chain: Vec<Behavior> = (0 .. rnd() % 3).map(|_| one(rnd, &behaviors)).collect();
         let mut settings = if rnd().is_multiple_of(2) {
           test_settings()
@@ -22963,7 +23039,8 @@ content-length: 10
           world.ready,
           world.trace.join("\n")
         );
-        responses += world.client.responses;
+        responses += world.client.messages;
+        requests += world.requests;
         connects += world.connects;
         releases += world.releases;
         upstream_writes += world.upstream_writes;
@@ -22974,11 +23051,13 @@ content-length: 10
       assert!(
         connects > 3000
           && releases > 700
+          && requests > 1500
           && responses > 3000
           && upstream_writes > 3000
           && downstream_writes > 4000
           && closed > 1500,
-        "{connects} {releases} {responses} {upstream_writes} {downstream_writes} {closed}"
+        "{connects} {releases} {requests} {responses} {upstream_writes} {downstream_writes} \
+         {closed}"
       );
     }
   }
