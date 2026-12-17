@@ -132,6 +132,25 @@ impl Backend {
     }
   }
 
+  /// A backend for the conformance suites of others, which serves what Http11Probe asks of a
+  /// server: `/echo` returns the request's headers, a line each, `/cookie` its cookies, a line
+  /// each, and any other path the body of a `POST`, or else `OK`.
+  pub fn plain() -> Self {
+    let listener = bind_unique();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+      for conn in listener.incoming().flatten() {
+        std::thread::spawn(move || serve_plain(conn));
+      }
+    });
+    Self {
+      port,
+      tcp_port: bind_unique().local_addr().unwrap().port(),
+      h2_port: bind_unique().local_addr().unwrap().port(),
+      requests: Arc::new(Mutex::new(Vec::new())),
+    }
+  }
+
   pub fn start() -> Self {
     let listener = bind_unique();
     let port = listener.local_addr().unwrap().port();
@@ -207,6 +226,54 @@ fn hedge_response(behavior: &str, first_attempt: bool) -> &'static [u8] {
       FIRST
     },
     (_, false) => LATER,
+  }
+}
+
+/// [`Backend::plain`]'s connections.
+fn serve_plain(mut conn: TcpStream) {
+  let _ = conn.set_nodelay(true);
+  let mut buf = Vec::new();
+  while let Some((raw, path, body, close)) = read_request(&mut conn, &mut buf) {
+    let mut headers = [httparse::EMPTY_HEADER; 128];
+    let mut req = httparse::Request::new(&mut headers);
+    let _ = req.parse(&raw);
+    let method = req.method.unwrap_or("");
+    let value = |h: &httparse::Header| String::from_utf8_lossy(h.value).into_owned();
+    let text = match path.split('?').next().unwrap_or("") {
+      "/echo" => req
+        .headers
+        .iter()
+        .map(|h| format!("{}: {}\n", h.name, value(h)))
+        .collect::<String>()
+        .into_bytes(),
+      "/cookie" => req
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("cookie"))
+        .flat_map(|h| {
+          value(h)
+            .split(';')
+            .map(|pair| pair.trim_start().to_string())
+            .collect::<Vec<_>>()
+        })
+        .filter(|pair| pair.find('=').is_some_and(|at| at > 0))
+        .map(|pair| pair + "\n")
+        .collect::<String>()
+        .into_bytes(),
+      _ if method == "POST" => body,
+      _ => b"OK".to_vec(),
+    };
+    let mut response = format!(
+      "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n",
+      text.len()
+    )
+    .into_bytes();
+    if method != "HEAD" {
+      response.extend_from_slice(&text);
+    }
+    if conn.write_all(&response).is_err() || close {
+      return;
+    }
   }
 }
 
@@ -836,7 +903,7 @@ fn read_request(
   buf: &mut Vec<u8>,
 ) -> Option<(Vec<u8>, String, Vec<u8>, bool)> {
   let (head_len, path, length, chunked, close) = loop {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut headers = [httparse::EMPTY_HEADER; 128];
     let mut req = httparse::Request::new(&mut headers);
     if let Ok(httparse::Status::Complete(n)) = req.parse(buf) {
       let header = |name: &str| {
@@ -871,14 +938,27 @@ fn read_request(
         }
         fill(conn, buf)?;
       };
+      if size == 0 {
+        // The trailers, up to the empty line that ends them.
+        loop {
+          let line = loop {
+            if let Some(n) = buf[end ..].windows(2).position(|w| w == b"\r\n") {
+              break n;
+            }
+            fill(conn, buf)?;
+          };
+          end += line + 2;
+          if line == 0 {
+            break;
+          }
+        }
+        break;
+      }
       while buf.len() < end + size + 2 {
         fill(conn, buf)?;
       }
       body.extend_from_slice(&buf[end .. end + size]);
       end += size + 2;
-      if size == 0 {
-        break;
-      }
     }
   } else if let Some(length) = length {
     while buf.len() < end + length {
@@ -1325,6 +1405,9 @@ pub struct Additions<'a> {
   pub routes: &'a str,
   /// More `http_filters` of both HCMs, just before the router, each a YAML block sequence item.
   pub filters: &'a str,
+  /// Whether both HCMs have their route configuration and the router and nothing else, with every
+  /// setting at its default, in place of what the cases need.
+  pub plain: bool,
 }
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
@@ -3379,8 +3462,27 @@ fn hcm_yaml(
     scoped,
     routes,
     filters,
+    plain,
     ..
   } = additions;
+  if plain {
+    let yaml = format!(
+      r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+stat_prefix: {stat_prefix}
+{hcm}
+{routes}
+http_filters:
+- name: envoy.filters.http.router
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"#
+    );
+    let pad = " ".repeat(indent);
+    return yaml
+      .lines()
+      .map(|l| format!("{pad}{l}"))
+      .collect::<Vec<_>>()
+      .join("\n");
+  }
   let mut route_config = if routes.is_empty() {
     ROUTE_CONFIG
       .replace("RECORDER_MODULE", recorder)
