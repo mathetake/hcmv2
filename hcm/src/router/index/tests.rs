@@ -1,0 +1,609 @@
+//! The index finds the route that trying every route finds, among thousands of them.
+
+use super::super::*;
+use super::*;
+use crate::with;
+use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecifier;
+use envoy_types::pb::envoy::config::route::v3::{
+  query_parameter_matcher,
+  HeaderMatcher as HeaderMatcherProto,
+  QueryParameterMatcher as QueryParameterMatcherProto,
+  RouteMatch,
+};
+use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+use envoy_types::pb::envoy::r#type::matcher::v3::{
+  RegexMatcher,
+  StringMatcher as StringMatcherProto,
+};
+use envoy_types::pb::google::protobuf::BoolValue;
+use query_parameter_matcher::QueryParameterMatchSpecifier;
+use std::collections::HashSet;
+
+/// The same numbers every run.
+struct Random(u64);
+
+impl Random {
+  fn next(&mut self) -> u64 {
+    self.0 ^= self.0 << 13;
+    self.0 ^= self.0 >> 7;
+    self.0 ^= self.0 << 17;
+    self.0
+  }
+
+  fn below(&mut self, n: usize) -> usize {
+    (self.next() % n as u64) as usize
+  }
+
+  fn one_in(&mut self, n: usize) -> bool {
+    self.below(n) == 0
+  }
+
+  fn of<'a>(&mut self, choices: &[&'a str]) -> &'a str {
+    choices[self.below(choices.len())]
+  }
+}
+
+fn regex(re: &str) -> PathSpecifier {
+  PathSpecifier::SafeRegex(with(|r: &mut RegexMatcher| r.regex = re.to_string()))
+}
+
+fn template(t: &str) -> PathSpecifier {
+  PathSpecifier::PathMatchPolicy(uri_template::tests::matcher_config(t))
+}
+
+fn string(pattern: MatchPattern, ignore_case: bool) -> StringMatcherProto {
+  with(|m: &mut StringMatcherProto| {
+    m.match_pattern = Some(pattern);
+    m.ignore_case = ignore_case;
+  })
+}
+
+fn exact(value: &str) -> StringMatcherProto {
+  string(MatchPattern::Exact(value.to_string()), false)
+}
+
+fn header(name: &str, spec: HeaderMatchSpecifier) -> HeaderMatcherProto {
+  with(|m: &mut HeaderMatcherProto| {
+    m.name = name.to_string();
+    m.header_match_specifier = Some(spec);
+  })
+}
+
+fn header_is(name: &str, value: &str) -> HeaderMatcherProto {
+  header(name, HeaderMatchSpecifier::StringMatch(exact(value)))
+}
+
+fn query_is(name: &str, value: &str) -> QueryParameterMatcherProto {
+  with(|m: &mut QueryParameterMatcherProto| {
+    m.name = name.to_string();
+    m.query_parameter_match_specifier =
+      Some(QueryParameterMatchSpecifier::StringMatch(exact(value)));
+  })
+}
+
+/// A route to the cluster `name`.
+fn route(name: &str, path: PathSpecifier, m: impl FnOnce(&mut RouteMatch)) -> RouteProto {
+  with(|r: &mut RouteProto| {
+    r.r#match = Some(with(|rm: &mut RouteMatch| {
+      rm.path_specifier = Some(path);
+      m(rm);
+    }));
+    r.action = Some(Action::Route(with(|a: &mut RouteAction| {
+      a.cluster_specifier = Some(ClusterSpecifier::Cluster(name.to_string()));
+    })));
+  })
+}
+
+fn caseless(m: &mut RouteMatch) {
+  m.case_sensitive = Some(with(|v: &mut BoolValue| v.value = false));
+}
+
+fn config(routes: Vec<RouteProto>, f: impl FnOnce(&mut RouteConfiguration)) -> RouteConfiguration {
+  with(|rc: &mut RouteConfiguration| {
+    rc.virtual_hosts = vec![with(|v: &mut VirtualHostProto| {
+      v.name = "vh".to_string();
+      v.domains = vec!["*".to_string()];
+      v.routes = routes;
+    })];
+    f(rc);
+  })
+}
+
+/// The routes' table as it is, with its index, and as it was without one, which tries the routes
+/// one after another.
+fn tables(rc: &RouteConfiguration) -> (RouteTable, RouteTable) {
+  let indexed = RouteTable::new(rc).unwrap();
+  assert!(indexed.vhosts[0].index.is_some());
+  let mut one_by_one = RouteTable::new(rc).unwrap();
+  one_by_one.vhosts[0].index = None;
+  (indexed, one_by_one)
+}
+
+fn request(method: &str, path: Option<&str>) -> HeaderMap {
+  let mut h = HeaderMap::new();
+  h.add(b":authority", b"example.com");
+  if let Some(path) = path {
+    h.add(b":path", path.as_bytes());
+  }
+  h.add(b":method", method.as_bytes());
+  h.add(b":scheme", b"http");
+  h.add(b"x-forwarded-proto", b"http");
+  h
+}
+
+fn get(path: &str) -> HeaderMap {
+  request("GET", Some(path))
+}
+
+fn cluster(t: &RouteTable, h: &HeaderMap) -> Option<String> {
+  t.route(h, 0).and_then(|s| s.cluster().map(str::to_string))
+}
+
+/// The routes that the index leaves to try for a request of a path without a query, in the order
+/// it gives them.
+fn left(t: &RouteTable, h: &HeaderMap) -> Vec<usize> {
+  let path = h.get(b":path").map(String::from_utf8_lossy);
+  let (folded, query, cookies) = Default::default();
+  let request_path = RequestPath {
+    full: path.as_deref(),
+    stripped: path.as_deref(),
+    path: path.as_deref(),
+    folded: &folded,
+    query: &query,
+    cookies: &cookies,
+  };
+  let mut left = Vec::new();
+  let index = t.vhosts[0].index.as_ref().unwrap();
+  index.find(h, &request_path, |i| {
+    left.push(*i);
+    false
+  });
+  left
+}
+
+const SERVICES: usize = 1000;
+
+/// One of thousands of routes of every kind of match, many of which match the same requests.
+fn any_route(r: &mut Random, i: usize) -> RouteProto {
+  let (service, item) = (r.below(SERVICES), r.below(8));
+  let mixed = r.one_in(5);
+  let svc = if mixed { "/SVC-" } else { "/svc-" };
+  let path = match r.below(40) {
+    0 ..= 9 => PathSpecifier::Prefix(format!("{svc}{service}/")),
+    10 ..= 13 => PathSpecifier::Prefix(format!("{svc}{service}/v{item}")),
+    14 ..= 21 => PathSpecifier::Path(format!("{svc}{service}/item/{item}")),
+    22 ..= 25 => PathSpecifier::PathSeparatedPrefix(format!("{svc}{service}/sep{item}")),
+    26 ..= 29 => regex(&format!("/svc-{service}/re/[0-9]+/x{item}")),
+    30 => regex(&format!("/svc-{service}/v{item}.*")),
+    31 => regex(r.of(&[
+      r".*\.jpg",
+      "/(svc-1|svc-2)/.*",
+      "/svc-7/re/1|/svc-8/item/2",
+      "(?i)/svc-9/.*",
+      "/svc-1?0/v.*",
+      "/[a-z]+-11/item/[0-3]",
+    ])),
+    32 ..= 35 => template(&format!("/svc-{service}/t/{{id}}/x{item}")),
+    36 => template(&format!("/svc-{service}/t/{{id=*}}/**")),
+    37 | 38 => PathSpecifier::Prefix(r.of(&["/", "/svc-", "/s", "/svc-1", "/SVC-2"]).to_string()),
+    _ => PathSpecifier::ConnectMatcher(Default::default()),
+  };
+  let tenant = format!("t{}", r.below(40));
+  let mut headers = Vec::new();
+  // A route that every path matches has a header to match, or it would hide the routes after it.
+  let every = matches!(&path, PathSpecifier::Prefix(p) if p.len() < 7)
+    || matches!(&path, PathSpecifier::ConnectMatcher(_));
+  if every || r.one_in(3) {
+    headers.push(header_is("x-tenant", &tenant));
+  }
+  if !every && r.one_in(12) {
+    headers.push(with(|m: &mut HeaderMatcherProto| {
+      *m = header_is("x-tenant", &tenant);
+      m.invert_match = true;
+    }));
+  }
+  if !every && r.one_in(12) {
+    headers.push(with(|m: &mut HeaderMatcherProto| {
+      *m = header_is("x-tenant", r.of(&["", "t1"]));
+      m.treat_missing_header_as_empty = true;
+    }));
+  }
+  if r.one_in(12) {
+    headers.push(header(
+      "x-tenant",
+      HeaderMatchSpecifier::StringMatch(string(MatchPattern::Exact("T3".to_string()), true)),
+    ));
+  }
+  if r.one_in(10) {
+    headers.push(header(
+      "x-flag",
+      HeaderMatchSpecifier::PresentMatch(r.one_in(2)),
+    ));
+  }
+  if r.one_in(10) {
+    headers.push(header(
+      "x-user",
+      HeaderMatchSpecifier::StringMatch(string(MatchPattern::Prefix("u1".to_string()), false)),
+    ));
+  }
+  if r.one_in(6) {
+    headers.push(header_is("x-region", r.of(&["r0", "r1", "r2", ""])));
+  }
+  if r.one_in(15) {
+    headers.push(header_is(":method", r.of(&["GET", "POST"])));
+  }
+  let mut query = Vec::new();
+  if r.one_in(6) {
+    query.push(query_is("v", r.of(&["0", "1", "2", "a b", ""])));
+  }
+  if r.one_in(15) {
+    query.push(with(|m: &mut QueryParameterMatcherProto| {
+      m.name = "q".to_string();
+      m.query_parameter_match_specifier = Some(QueryParameterMatchSpecifier::PresentMatch(true));
+    }));
+  }
+  let grpc = r.one_in(25);
+  route(&format!("c{i}"), path, |m| {
+    if mixed {
+      caseless(m);
+    }
+    m.headers = headers;
+    m.query_parameters = query;
+    if grpc {
+      m.grpc = Some(Default::default());
+    }
+  })
+}
+
+/// A request that some of the routes of [`any_route`] may match.
+fn any_request(r: &mut Random) -> HeaderMap {
+  let (service, item) = (r.below(SERVICES + 5), r.below(9));
+  let svc = if r.one_in(6) { "/SVC-" } else { "/svc-" };
+  let mut path = match r.below(12) {
+    0 => format!("{svc}{service}/"),
+    1 => format!("{svc}{service}/v{item}/more"),
+    2 | 3 => format!("{svc}{service}/item/{item}"),
+    4 => format!("{svc}{service}/sep{item}{}", r.of(&["", "/", "/x", "x"])),
+    5 => format!("{svc}{service}/re/{}/x{item}", r.below(1000)),
+    6 => format!("{svc}{service}/t/{}/x{item}", r.of(&["id", "a;b=c", "A"])),
+    7 => format!("{svc}{service}/t/id/x/y.jpg"),
+    8 => format!("{svc}{service}"),
+    9 => r
+      .of(&["/", "/s", "/svc-", "/other", "/svc-7/re/1", "/Svc-9/x"])
+      .to_string(),
+    10 => format!("{svc}{service}/item/{item};p=1"),
+    _ => format!("{svc}{service}/unknown/{item}"),
+  };
+  if r.one_in(3) {
+    path += r.of(&[
+      "?v=0", "?v=1", "?v=2&v=0", "?q", "?q=1&v=1", "?v=a%20b", "?v=", "?x=1", "#v=1", "?",
+    ]);
+  }
+  let mut h = match r.below(30) {
+    0 => request("CONNECT", None),
+    1 => request("CONNECT", Some(&path)),
+    2 => request("POST", Some(&path)),
+    _ => request("GET", Some(&path)),
+  };
+  for _ in 0 .. r.below(3) {
+    let tenant = format!("t{}", r.below(42));
+    h.add(b"x-tenant", r.of(&[&tenant, "", "T3", "t3"]).as_bytes());
+  }
+  if r.one_in(4) {
+    h.add(b"x-flag", b"1");
+  }
+  if r.one_in(4) {
+    h.add(b"x-user", r.of(&["u1", "u12", "u2"]).as_bytes());
+  }
+  if r.one_in(2) {
+    h.add(b"x-region", r.of(&["r0", "r1", "r2", "r3", ""]).as_bytes());
+  }
+  if r.one_in(10) {
+    h.add(b"content-type", b"application/grpc");
+  }
+  h
+}
+
+/// Thousands of routes of every kind give each of thousands of requests the route that trying
+/// them one after another gives it.
+fn the_index_finds_what_trying_every_route_finds(seed: u64, ignore_path_parameters: bool) {
+  let mut r = Random(seed);
+  let mut routes: Vec<RouteProto> = (0 .. 4999).map(|i| any_route(&mut r, i)).collect();
+  routes.push(route(
+    "rest",
+    PathSpecifier::Prefix("/svc-".to_string()),
+    |_| {},
+  ));
+  let rc = config(routes, |rc| {
+    rc.ignore_path_parameters_in_path_matching = ignore_path_parameters
+  });
+  let (indexed, one_by_one) = tables(&rc);
+  let (mut found, mut none) = (HashSet::new(), 0);
+  for n in 0 .. 8000 {
+    let h = any_request(&mut r);
+    let random = r.next();
+    let expected = one_by_one.route(&h, random);
+    assert_eq!(
+      indexed.route(&h, random),
+      expected,
+      "request {n} of seed {seed}: {h:?}"
+    );
+    match expected.and_then(|s| s.route) {
+      Some(route) => drop(found.insert(route)),
+      None => none += 1,
+    }
+  }
+  // The requests reach far into the routes, and some reach none.
+  assert!(found.len() > 400, "{} routes", found.len());
+  assert!(found.contains(&4999));
+  assert!(none > 10, "{none} without a route");
+}
+
+#[test]
+fn thousands_of_routes_of_every_kind_match_as_one_by_one() {
+  for seed in [1, 41191] {
+    the_index_finds_what_trying_every_route_finds(seed, false);
+  }
+}
+
+#[test]
+fn thousands_of_routes_match_as_one_by_one_without_path_parameters() {
+  the_index_finds_what_trying_every_route_finds(7, true);
+}
+
+/// Ten thousand routes that differ in one thing each, which the index tells apart by it: a
+/// request is tried against the routes of its own key and the ones every request is left.
+#[test]
+fn a_request_is_tried_against_few_of_ten_thousand_routes() {
+  const ROUTES: usize = 10_000;
+  let last = ROUTES - 1;
+  let tables_of = |route: &dyn Fn(usize) -> RouteProto| {
+    let mut routes: Vec<RouteProto> = (0 .. last).map(route).collect();
+    routes.push(self::route(
+      "fallback",
+      PathSpecifier::Prefix("/".to_string()),
+      |_| {},
+    ));
+    tables(&config(routes, |_| {}))
+  };
+  let check = |(indexed, one_by_one): &(RouteTable, RouteTable), h: &HeaderMap, expected: &str| {
+    assert_eq!(cluster(indexed, h).as_deref(), Some(expected), "{h:?}");
+    assert_eq!(cluster(one_by_one, h).as_deref(), Some(expected), "{h:?}");
+  };
+  let name = |i: usize| format!("c{i}");
+
+  // Prefixes, some of which other prefixes start with: `/p1/` is not what `/p10/` starts with.
+  let t = tables_of(&|i| route(&name(i), PathSpecifier::Prefix(format!("/p{i}/")), |_| {}));
+  for i in [0, 1, 10, 4242, last - 1] {
+    let h = get(&format!("/p{i}/x"));
+    check(&t, &h, &name(i));
+    assert_eq!(left(&t.0, &h), [i, last]);
+  }
+  check(&t, &get("/p1"), "fallback");
+  assert_eq!(left(&t.0, &get("/p1")), [last]);
+  assert_eq!(left(&t.0, &get("/q")), [last]);
+
+  // Paths.
+  let t = tables_of(&|i| route(&name(i), PathSpecifier::Path(format!("/p{i}")), |_| {}));
+  for i in [0, 1, 10, 4242, last - 1] {
+    let h = get(&format!("/p{i}"));
+    check(&t, &h, &name(i));
+    assert_eq!(left(&t.0, &h), [i, last]);
+  }
+  check(&t, &get("/p1/"), "fallback");
+  assert_eq!(left(&t.0, &get("/p1/")), [last]);
+
+  // Regexes, by the text they start with.
+  let t = tables_of(&|i| route(&name(i), regex(&format!("/p{i}/[0-9]+")), |_| {}));
+  for i in [0, 1, 10, 4242, last - 1] {
+    let h = get(&format!("/p{i}/123"));
+    check(&t, &h, &name(i));
+    assert_eq!(left(&t.0, &h), [i, last]);
+  }
+  check(&t, &get("/p1/x"), "fallback");
+  assert_eq!(left(&t.0, &get("/p1/x")), [1, last]);
+
+  // Templates, likewise.
+  let t = tables_of(&|i| route(&name(i), template(&format!("/p{i}/{{id}}")), |_| {}));
+  for i in [0, 1, 10, 4242, last - 1] {
+    let h = get(&format!("/p{i}/123"));
+    check(&t, &h, &name(i));
+    assert_eq!(left(&t.0, &h), [i, last]);
+  }
+
+  // Routes of `/` that a header tells apart, which the index keeps under the header's values
+  // and not under `/`, which they share.
+  let t = tables_of(&|i| {
+    route(&name(i), PathSpecifier::Prefix("/".to_string()), |m| {
+      m.headers = vec![header_is(":method", "GET"), header_is("x-tenant", &name(i))];
+    })
+  });
+  for i in [0, 1, 10, 4242, last - 1] {
+    let mut h = get("/any");
+    h.add(b"x-tenant", name(i).as_bytes());
+    check(&t, &h, &name(i));
+    assert_eq!(left(&t.0, &h), [i, last]);
+  }
+  check(&t, &get("/any"), "fallback");
+  assert_eq!(left(&t.0, &get("/any")), [last]);
+  // Any of a header's values may be the route's, and the first route of them is the request's.
+  let mut h = get("/any");
+  for tenant in ["c77", "unknown", "c5", "c77"] {
+    h.add(b"x-tenant", tenant.as_bytes());
+  }
+  check(&t, &h, "c5");
+  assert_eq!(left(&t.0, &h), [5, 77, last]);
+
+  // Routes of one path that a query parameter tells apart, by its first value.
+  let t = tables_of(&|i| {
+    route(&name(i), PathSpecifier::Path("/search".to_string()), |m| {
+      m.query_parameters = vec![query_is("tenant", &name(i))];
+    })
+  });
+  for i in [0, 1, 10, 4242, last - 1] {
+    let h = get(&format!("/search?a=b&tenant=c{i}&tenant=c3"));
+    check(&t, &h, &name(i));
+  }
+  check(&t, &get("/search?tenant=unknown"), "fallback");
+  check(&t, &get("/search"), "fallback");
+}
+
+/// The order of the routes decides between the routes that match, whatever each is kept under.
+#[test]
+fn the_first_of_the_routes_that_match_is_found() {
+  let fill = |routes: &mut Vec<RouteProto>| {
+    for i in 0 .. 10 {
+      routes.push(route(
+        "filler",
+        PathSpecifier::Path(format!("/filler/{i}")),
+        |_| {},
+      ));
+    }
+  };
+  // The routes of the issue: a prefix, a regex, and paths that the first two also match.
+  let mut routes = vec![
+    route("foo", PathSpecifier::Prefix("/foo".to_string()), |_| {}),
+    route("regex", regex("/(.+)"), |_| {}),
+    route(
+      "baz",
+      PathSpecifier::Path("/foo/bar/baz".to_string()),
+      |_| {},
+    ),
+    route("bar", PathSpecifier::Path("/bar".to_string()), |_| {}),
+  ];
+  fill(&mut routes);
+  let (indexed, one_by_one) = tables(&config(routes, |_| {}));
+  for (path, expected) in [
+    ("/foo/bar/baz", Some("foo")),
+    ("/bar", Some("regex")),
+    ("/foo", Some("foo")),
+    ("/filler/3", Some("regex")),
+    ("/", None),
+  ] {
+    assert_eq!(cluster(&indexed, &get(path)).as_deref(), expected, "{path}");
+    assert_eq!(
+      cluster(&one_by_one, &get(path)).as_deref(),
+      expected,
+      "{path}"
+    );
+  }
+
+  // A path first, then what also matches it: a header's route, a prefix that ignores case, and
+  // the rest.
+  let mut routes = vec![
+    route("path", PathSpecifier::Path("/a/b".to_string()), |m| {
+      m.query_parameters = vec![query_is("v", "1")];
+    }),
+    route("header", PathSpecifier::Prefix("/".to_string()), |m| {
+      m.headers = vec![header_is("x-h", "1")];
+    }),
+    route(
+      "caseless",
+      PathSpecifier::Prefix("/A/".to_string()),
+      caseless,
+    ),
+    route(
+      "separated",
+      PathSpecifier::PathSeparatedPrefix("/a".to_string()),
+      |_| {},
+    ),
+    route(
+      "connect",
+      PathSpecifier::ConnectMatcher(Default::default()),
+      |_| {},
+    ),
+    route("rest", PathSpecifier::Prefix("/".to_string()), |_| {}),
+  ];
+  fill(&mut routes);
+  let (indexed, one_by_one) = tables(&config(routes, |_| {}));
+  let with_header = |path: &str| {
+    let mut h = get(path);
+    h.add(b"x-h", b"1");
+    h
+  };
+  for (h, expected) in [
+    (get("/a/b?v=1"), "path"),
+    (with_header("/a/b?v=1"), "path"),
+    (with_header("/a/b?v=2"), "header"),
+    (get("/a/b?v=2"), "caseless"),
+    (get("/A/B"), "caseless"),
+    (get("/a"), "separated"),
+    (get("/ab"), "rest"),
+    (get("/A"), "rest"),
+    (request("CONNECT", Some("/a")), "separated"),
+    (request("CONNECT", Some("/x")), "connect"),
+    (request("CONNECT", None), "connect"),
+    (with_header("/x"), "header"),
+    (get("/filler/3"), "rest"),
+  ] {
+    assert_eq!(cluster(&indexed, &h).as_deref(), Some(expected), "{h:?}");
+    assert_eq!(cluster(&one_by_one, &h).as_deref(), Some(expected), "{h:?}");
+  }
+}
+
+/// A few routes are tried one after another, without an index.
+#[test]
+fn few_routes_have_no_index() {
+  let routes = |n: usize| {
+    (0 .. n)
+      .map(|i| route("c", PathSpecifier::Path(format!("/{i}")), |_| {}))
+      .collect()
+  };
+  let table = |n: usize| RouteTable::new(&config(routes(n), |_| {})).unwrap();
+  assert!(table(MIN_ROUTES - 1).vhosts[0].index.is_none());
+  assert!(table(MIN_ROUTES).vhosts[0].index.is_some());
+}
+
+/// Routes are kept under at most [`MAX_NAMES`] header names, those that most routes have, and
+/// the routes of the other names are kept under their paths.
+#[test]
+fn a_request_is_looked_up_for_a_few_header_names() {
+  let mut routes = Vec::new();
+  for i in 0 .. 200 {
+    // Each name tells ten routes apart, and the first names tell ten more.
+    let name = format!("x-h{}", i % 20 % (MAX_NAMES + 6));
+    routes.push(route(
+      &format!("c{i}"),
+      PathSpecifier::Prefix("/".to_string()),
+      |m| {
+        m.headers = vec![header_is(&name, &format!("v{i}"))];
+      },
+    ));
+  }
+  let (indexed, one_by_one) = tables(&config(routes, |_| {}));
+  let index = indexed.vhosts[0].index.as_ref().unwrap();
+  assert_eq!(index.headers.len(), MAX_NAMES);
+  for i in 0 .. 200 {
+    let mut h = get("/");
+    h.add(
+      format!("x-h{}", i % 20 % (MAX_NAMES + 6)).as_bytes(),
+      format!("v{i}").as_bytes(),
+    );
+    assert_eq!(cluster(&indexed, &h), Some(format!("c{i}")));
+    assert_eq!(cluster(&one_by_one, &h), Some(format!("c{i}")));
+  }
+}
+
+#[test]
+fn a_trie_gives_the_routes_of_the_texts_a_path_starts_with() {
+  let mut trie = Trie::default();
+  assert!(trie.is_empty());
+  let texts = [
+    "/abc", "/ab", "", "/abd", "/", "/abc", "/abcdef", "/x/y", "/abc/",
+  ];
+  for (i, text) in texts.iter().enumerate() {
+    trie.insert(text.as_bytes(), i as u32);
+  }
+  for path in [
+    "", "/", "/a", "/ab", "/abc", "/abcd", "/abcdef", "/abcdefg", "/abd/", "/x", "/x/y",
+  ] {
+    let mut found = Found::new();
+    trie.walk(path.as_bytes(), &mut found);
+    let mut found: Vec<u32> = found.concat();
+    found.sort_unstable();
+    let expected: Vec<u32> = (0 .. texts.len() as u32)
+      .filter(|i| path.starts_with(texts[*i as usize]))
+      .collect();
+    assert_eq!(found, expected, "{path}");
+  }
+}

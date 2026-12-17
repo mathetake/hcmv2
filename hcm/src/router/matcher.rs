@@ -53,6 +53,11 @@ impl FullRegex {
     input.starts_with(&*self.prefix) && self.re.is_match(input)
   }
 
+  /// The text that every input that matches starts with.
+  pub fn literal_prefix(&self) -> &str {
+    &self.prefix
+  }
+
   /// `is_match` for bytes, which match as their lossy UTF-8 does.
   pub fn is_match_bytes(&self, input: &[u8]) -> bool {
     input.starts_with(self.prefix.as_bytes()) && self.re.is_match(&String::from_utf8_lossy(input))
@@ -71,7 +76,7 @@ impl std::ops::Deref for FullRegex {
 /// first that could mean something to the regex syntax, for patterns without an alternation,
 /// whose branches may start otherwise, and without flags, which change what a character matches.
 /// It is empty when in doubt.
-fn literal_prefix(pattern: &str) -> &str {
+pub(super) fn literal_prefix(pattern: &str) -> &str {
   let flags = pattern
     .match_indices("(?")
     .any(|(at, _)| !pattern[at + 2 ..].starts_with([':', 'P', '<']));
@@ -255,6 +260,21 @@ impl HeaderMatcher {
   }
 }
 
+impl HeaderMatcher {
+  /// The header's name and the value that one of its values must be for this to match, if
+  /// there is such a value.
+  pub(super) fn exact(&self) -> Option<(&[u8], &[u8])> {
+    match &self.kind {
+      HeaderMatch::String(StringMatcher::Exact(value, false))
+        if !self.invert && !self.treat_missing_as_empty =>
+      {
+        Some((&self.name, value.as_bytes()))
+      },
+      _ => None,
+    }
+  }
+}
+
 pub fn headers_match(matchers: &[HeaderMatcher], headers: &HeaderMap) -> bool {
   matchers.iter().all(|m| m.matches(headers))
 }
@@ -284,6 +304,15 @@ impl QueryParameterMatcher {
       name: m.name.clone(),
       kind,
     })
+  }
+
+  /// The parameter's name and the value that its first value must be for this to match, if
+  /// there is such a value.
+  pub(super) fn exact(&self) -> Option<(&str, &str)> {
+    match &self.kind {
+      QueryMatch::Value(Some(StringMatcher::Exact(value, false))) => Some((&self.name, value)),
+      _ => None,
+    }
   }
 
   /// Matches the parameter's first value.

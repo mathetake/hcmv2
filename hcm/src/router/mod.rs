@@ -5,6 +5,7 @@
 mod cluster_specifier;
 pub mod hash;
 mod ignored;
+mod index;
 pub mod internal_redirect;
 pub(crate) mod match_tree;
 use match_tree::Data;
@@ -204,6 +205,8 @@ struct VirtualHost {
   routes: Vec<Route>,
   /// `matcher`, whose actions are indexes into `routes`.
   matcher: Option<match_tree::MatchTree>,
+  /// The routes by what requests must have to match them, when there are many and no `matcher`.
+  index: Option<index::RouteIndex>,
   require_tls: TlsRequirementType,
   /// The virtual host's retry policy's `per_try_timeout`, for routes without a retry policy.
   per_try_timeout_ms: Option<u64>,
@@ -808,8 +811,14 @@ impl RouteTable {
     for vh in &rc.virtual_hosts {
       let index = table.vhosts.len();
       table.vhosts.push(
-        VirtualHost::new(vh, new_config, max_body, &plugins)
-          .map_err(|e| format!("virtual host '{}': {e}", vh.name))?,
+        VirtualHost::new(
+          vh,
+          new_config,
+          max_body,
+          &plugins,
+          table.ignore_path_parameters,
+        )
+        .map_err(|e| format!("virtual host '{}': {e}", vh.name))?,
       );
       for domain in &vh.domains {
         table.add_domain(&domain.to_ascii_lowercase(), index, &vh.name)?;
@@ -967,8 +976,8 @@ impl RouteTable {
           RouteActionKind::Forward(f) if matches!(f.clusters, Clusters::Plugin(ClusterPlugin::Null))
         )
     };
-    let route = match &vh.matcher {
-      Some(m) => m
+    let route = match (&vh.matcher, &vh.index) {
+      (Some(m), _) => m
         .actions(Data {
           headers,
           filter_state: stream.filter_state,
@@ -976,7 +985,8 @@ impl RouteTable {
         .iter()
         .copied()
         .find(matches)?,
-      None => (0 .. vh.routes.len()).find(matches)?,
+      (None, Some(index)) => index.find(headers, &request_path, matches)?,
+      (None, None) => (0 .. vh.routes.len()).find(matches)?,
     };
     let (weighted, cluster) = match &vh.routes[route].action {
       RouteActionKind::Forward(f) => match &f.clusters {
@@ -2020,6 +2030,7 @@ impl VirtualHost {
     new_config: NewRouteConfig,
     max_body: u64,
     plugins: &Plugins,
+    ignore_path_parameters: bool,
   ) -> Result<Self, String> {
     if vh.matcher.is_some() && !vh.routes.is_empty() {
       return Err("cannot set both matcher and routes on virtual host".to_string());
@@ -2040,6 +2051,10 @@ impl VirtualHost {
     };
     Ok(Self {
       name: vh.name.clone(),
+      index: match matcher {
+        Some(_) => None,
+        None => index::RouteIndex::new(&routes, ignore_path_parameters),
+      },
       routes,
       matcher,
       require_tls: TlsRequirementType::try_from(vh.require_tls).unwrap_or(TlsRequirementType::None),
@@ -2330,12 +2345,7 @@ impl Route {
     let folded: &str = if self.case_sensitive {
       path
     } else {
-      request_path
-        .folded
-        .get_or_init(|| match path.bytes().any(|b| b.is_ascii_uppercase()) {
-          true => Cow::Owned(path.to_ascii_lowercase()),
-          false => Cow::Borrowed(path),
-        })
+      request_path.lower(path)
     };
     let path_matches = match &self.path {
       PathMatcher::Prefix(p) => folded.starts_with(p.as_str()),
@@ -2781,6 +2791,18 @@ struct RequestPath<'a, 'c> {
   query: &'c std::cell::OnceCell<matcher::QueryPairs<'a>>,
   /// The request's cookies, once a route matches them.
   cookies: &'c std::cell::OnceCell<Vec<(&'a [u8], &'a [u8])>>,
+}
+
+impl<'a> RequestPath<'a, '_> {
+  /// `path`, which is the request's, in lower case.
+  fn lower(&self, path: &'a str) -> &str {
+    self
+      .folded
+      .get_or_init(|| match path.bytes().any(|b| b.is_ascii_uppercase()) {
+        true => Cow::Owned(path.to_ascii_lowercase()),
+        false => Cow::Borrowed(path),
+      })
+  }
 }
 
 #[cfg(test)]

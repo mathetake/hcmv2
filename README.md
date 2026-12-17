@@ -96,6 +96,18 @@ v1 and v2 share the one Envoy, so they have the same workers and CPUs.
 | A new connection per request | 1.29x | - |
 | gRPC unary | - | 1.62x |
 
+### Many routes
+
+Routes match in their order, and Envoy's router tries the routes of a virtual host one after
+another until one matches. HCM v2 indexes the routes of a virtual host that has 8 or more
+(`hcm/src/router/index.rs`), as [envoyproxy/envoy#41191](https://github.com/envoyproxy/envoy/issues/41191)
+asks for: each route is kept under one thing a request must have to match it, which is its exact
+path, the text its prefix, regex or URI template starts with, or the value of a header or query
+parameter it matches exactly, whichever fewest of the other routes share. A request is tried only
+against the routes its own path, headers and query lead to, in the routes' order, so the route it
+gets is the one that trying every route would give it, and no configuration is needed. With a
+thousand routes a request costs what it costs with a few.
+
 ## Configuration
 
 The configuration is Envoy's `HttpConnectionManager`, unchanged: move the HTTP connection manager's

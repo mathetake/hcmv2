@@ -46,6 +46,8 @@ pub struct PathTemplate {
   template: String,
   /// `None` when RE2 would not compile the template's regex, so that nothing matches.
   regex: Option<Regex>,
+  /// The text that every path that matches starts with.
+  prefix: Box<str>,
 }
 
 impl PathTemplate {
@@ -57,8 +59,18 @@ impl PathTemplate {
     }
     let regex = to_regex(&template)
       .map_err(|e| format!("path_match_policy.path_template {template} is invalid: {e}"))?;
+    let prefix = super::matcher::literal_prefix(&regex).into();
     let regex = compile(&regex);
-    Ok(Self { template, regex })
+    Ok(Self {
+      template,
+      regex,
+      prefix,
+    })
+  }
+
+  /// The text that every path that matches starts with.
+  pub fn literal_prefix(&self) -> &str {
+    &self.prefix
   }
 
   /// Whether `path`, without its query and fragment, matches.

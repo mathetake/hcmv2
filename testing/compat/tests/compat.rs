@@ -4337,6 +4337,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(tracing_cases())
     .chain(keepalive_cases())
     .chain(flush_timeout_cases())
+    .chain(many_routes_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -4902,6 +4903,194 @@ fn drain_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ],
     ),
   ]
+}
+
+/// The services of [`many_routes`], each with ten routes.
+const SERVICES: usize = 400;
+
+/// The virtual hosts of [`many_routes`] besides the one of the services, each with three domains.
+const HOSTS: usize = 1500;
+
+/// A route configuration of thousands of routes in one virtual host, of every kind of match and
+/// in an order that makes many of them match the same requests, and of thousands of virtual
+/// hosts besides it. A direct response's body, or a header of the request to the backend, names
+/// the route.
+fn many_routes() -> String {
+  let mut routes = String::new();
+  let mut add = |i: usize, matcher: String, forward: bool| {
+    let action = match forward {
+      true => format!(
+        "route: {{cluster: backend}}, request_headers_to_add: [{{header: {{key: x-route, value: \
+         r{i}}}}}]"
+      ),
+      false => format!("direct_response: {{status: 200, body: {{inline_string: r{i}}}}}"),
+    };
+    routes += &format!("    - {{match: {{{matcher}}}, {action}}}\n");
+  };
+  for k in 0 .. SERVICES {
+    let svc = format!("/svc-{k}");
+    let matchers = [
+      format!("path: {svc}/item"),
+      format!("path_separated_prefix: {svc}/sep"),
+      format!("safe_regex: {{regex: \"{svc}/re/[0-9]+\"}}"),
+      format!(
+        "path_match_policy: {{name: envoy.path.match.uri_template.uri_template_matcher, \
+         typed_config: {{\"@type\": \
+         type.googleapis.com/envoy.extensions.path.match.uri_template.v3.UriTemplateMatchConfig, \
+         path_template: \"{svc}/t/{{id}}\"}}}}"
+      ),
+      format!("prefix: {svc}/CI/, case_sensitive: false"),
+      format!("prefix: {svc}/fwd/"),
+      format!("prefix: {svc}/, headers: [{{name: x-tenant, string_match: {{exact: t{k}}}}}]"),
+      format!("prefix: {svc}/, query_parameters: [{{name: v, string_match: {{exact: \"1\"}}}}]"),
+      format!("prefix: {svc}/"),
+      format!("prefix: /, headers: [{{name: x-any, string_match: {{exact: a{k}}}}}]"),
+    ];
+    for (j, matcher) in matchers.into_iter().enumerate() {
+      add(k * 10 + j, matcher, j == 5);
+    }
+  }
+  add(SERVICES * 10, "prefix: /".to_string(), false);
+  let mut hosts = String::new();
+  for i in 0 .. HOSTS {
+    hosts += &format!(
+      "  - name: host-{i}\n    domains: [\"h{i}.example.com\", \"*.s{i}.example.com\", \
+       \"p{i}.*\"]\n    routes:\n    - {{match: {{prefix: /}}, direct_response: {{status: 200, \
+       body: {{inline_string: host-{i}}}}}}}\n"
+    );
+  }
+  format!(
+    "route_config:\n  virtual_hosts:\n  - name: many\n    domains: [\"*\"]\n    \
+     routes:\n{routes}{hosts}"
+  )
+}
+
+/// Requests that tell the routes of [`many_routes`] apart: the first of the routes that match a
+/// request answers it, however many routes there are and wherever it is among them.
+fn many_routes_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let host = "Host: example.com\r\n";
+  let with = |path: &str, headers: &str| req(path, &format!("{host}{headers}"));
+  let on = |authority: &str| req("/svc-3/item", &format!("Host: {authority}\r\n"));
+  let last = SERVICES - 1;
+  vec![(
+    Additions {
+      routes: many_routes().leak(),
+      ..Additions::default()
+    },
+    vec![
+      (
+        "many_routes_paths",
+        vec![
+          get("/svc-0/item"),
+          get(&format!("/svc-{last}/item")),
+          get("/svc-37/item/more"),
+          get("/svc-37/item?v=1"),
+          get("/svc-37/Item"),
+          get(&format!("/svc-{SERVICES}/item")),
+          get("/svc-37"),
+          get("/"),
+        ],
+      ),
+      (
+        "many_routes_separated_prefixes",
+        vec![
+          get(&format!("/svc-{last}/sep")),
+          get("/svc-1/sep/more"),
+          get("/svc-1/sepmore"),
+          get("/svc-10/sep"),
+          get("/svc-100/sep/"),
+        ],
+      ),
+      (
+        "many_routes_regexes_and_templates",
+        vec![
+          get("/svc-123/re/456"),
+          get("/svc-123/re/abc"),
+          get("/svc-123/re/"),
+          get(&format!("/svc-{last}/re/0")),
+          get("/svc-123/t/abc"),
+          get("/svc-123/t/a/b"),
+          get(&format!("/svc-{last}/t/x")),
+          get("/svc-12/t/abc"),
+        ],
+      ),
+      (
+        "many_routes_ignoring_case",
+        vec![
+          get("/svc-5/CI/x"),
+          get("/SVC-5/ci/x"),
+          get("/Svc-399/Ci/"),
+          get("/SVC-5/other"),
+          get("/SVC-5/item"),
+        ],
+      ),
+      (
+        "many_routes_forwarded",
+        vec![
+          get("/svc-250/fwd/x"),
+          get(&format!("/svc-{last}/fwd/")),
+          get("/svc-250/fwd"),
+        ],
+      ),
+      (
+        "many_routes_headers",
+        vec![
+          with("/svc-7/other", "x-tenant: t7\r\n"),
+          with("/svc-7/other", "x-tenant: t8\r\n"),
+          with("/svc-7/other", "x-tenant: t8\r\nx-tenant: t7\r\n"),
+          with("/svc-7/other", "x-tenant: t8,t7\r\n"),
+          with("/svc-7/item", "x-tenant: t7\r\n"),
+          with(&format!("/svc-{last}/x"), &format!("X-Tenant: t{last}\r\n")),
+          with("/nothing", "x-any: a300\r\n"),
+          with("/nothing", "x-any: zzz\r\nx-any: a12\r\nx-any: a5\r\n"),
+          with("/svc-9/x", "x-any: a2\r\n"),
+          with("/svc-9/x", "x-any: a20\r\n"),
+          with("/nothing", "x-any: A300\r\n"),
+        ],
+      ),
+      (
+        "many_routes_query_parameters",
+        vec![
+          get("/svc-7/other?v=1"),
+          get("/svc-7/other?v=2"),
+          get("/svc-7/other?a=b&v=1&v=2"),
+          get("/svc-7/other?v=2&v=1"),
+          get("/svc-7/other?v"),
+          get(&format!("/svc-{last}/?v=1&v=2")),
+          with("/svc-7/other?v=1", "x-tenant: t7\r\n"),
+          get("/search?v=1"),
+        ],
+      ),
+      (
+        "many_routes_h2",
+        vec![Step::h2(vec![
+          H2Request::get(&format!("/svc-{last}/item")),
+          H2Request::get("/svc-123/re/456"),
+          H2Request::get("/svc-250/fwd/x"),
+          H2Request::get("/svc-7/other").header("x-tenant", "t7"),
+          H2Request::get("/svc-7/other?v=1"),
+          H2Request::get("/nothing").header("x-any", "a300"),
+          H2Request::get("/nothing"),
+        ])],
+      ),
+      (
+        "many_virtual_hosts",
+        vec![
+          on("h0.example.com"),
+          on(&format!("h{}.example.com", HOSTS - 1)),
+          on("H7.Example.com"),
+          on("a.s12.example.com"),
+          on("a.b.s12.example.com"),
+          on("s12.example.com"),
+          on("p77.org"),
+          on("p77.s12.example.com"),
+          on("p7.h7.example.com"),
+          on("h5.example.com:8080"),
+          on("unknown.example.org"),
+        ],
+      ),
+    ],
+  )]
 }
 
 fn keepalive_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
