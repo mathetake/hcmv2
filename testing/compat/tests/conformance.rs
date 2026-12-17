@@ -3,7 +3,8 @@
 //!
 //! `H2SPEC` is the h2spec binary and `HTTP11PROBE` that of Http11Probe's command line. A test
 //! fails when HCM v2 fails what the HTTP connection manager passes, but for the names in
-//! `CONFORMANCE_ALLOW`, which commas part.
+//! `CONFORMANCE_ALLOW`, which commas part. `CONFORMANCE_ONLY` names the sections of h2spec or the
+//! tests of Http11Probe to run in place of all, with commas between them too.
 
 use hcm_v2_compat::{module_dir, Additions, Backend, Envoy, Hcm};
 use std::collections::BTreeMap;
@@ -32,6 +33,16 @@ fn start(tool: &str, hcm: &str) -> Option<(Envoy, Backend, PathBuf)> {
   };
   let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
   Some((envoy, backend, tool))
+}
+
+/// What `CONFORMANCE_ONLY` names.
+fn only() -> Vec<String> {
+  std::env::var("CONFORMANCE_ONLY")
+    .unwrap_or_default()
+    .split(',')
+    .filter(|name| !name.is_empty())
+    .map(|name| name.trim().to_string())
+    .collect()
 }
 
 /// A file of this name in a directory of this process's own.
@@ -155,6 +166,7 @@ fn h2spec() {
     if std::env::var_os("H2SPEC_STRICT").is_some() {
       command.arg("--strict");
     }
+    command.args(only());
     let output = command.output().unwrap();
     if std::env::var_os("CONFORMANCE_VERBOSE").is_some() {
       println!("--- {name}\n{}", String::from_utf8_lossy(&output.stdout));
@@ -181,6 +193,10 @@ fn probe_report(json: &str) -> BTreeMap<String, Option<String>> {
     };
     let get = |name: &str| fields.get(name).cloned().unwrap_or_else(|| "-".to_string());
     let verdict = get("verdict");
+    // What `CONFORMANCE_ONLY` leaves out.
+    if verdict == "Skip" {
+      return;
+    }
     let said = (verdict != "Pass").then(|| {
       format!(
         "{verdict} (got {}, {}; wants {}{})",
@@ -230,6 +246,7 @@ fn http11probe() {
   let run = |hcm: Hcm, name: &str| {
     let report = scratch(&format!("http11probe-{name}.json"));
     let output = Command::new(&tool)
+      .args(only().iter().flat_map(|test| ["--test", test]))
       .args([
         "--host",
         "127.0.0.1",

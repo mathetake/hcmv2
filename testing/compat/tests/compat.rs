@@ -1746,10 +1746,6 @@ fn request_check_cases() -> Vec<(&'static str, Vec<Step>)> {
     ),
     ("empty_host", vec![req("/", "Host:\r\n")]),
     ("path_with_fragment", vec![req("/a#b", host)]),
-    (
-      "repeated_host",
-      vec![req("/", "Host: example.com\r\nHost: other.example.com\r\n")],
-    ),
     ("repeated_response_headers", vec![req("/repeated", host)]),
     (
       "repeated_headers",
@@ -1778,10 +1774,6 @@ fn request_check_cases() -> Vec<(&'static str, Vec<Step>)> {
     ),
     ("path_normalization_rejects_nul", vec![req("/a%00", host)]),
     ("invalid_authority", vec![req("/", "Host: a/b\r\n")]),
-    (
-      "authority_with_user_info",
-      vec![req("/", "Host: user@a.com\r\n")],
-    ),
     (
       "custom_method",
       vec![Step::new(b"FOO / HTTP/1.1\r\nHost: example.com\r\n\r\n")],

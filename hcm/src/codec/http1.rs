@@ -701,9 +701,15 @@ impl Http1Server {
     {
       headers.add(b":authority", &self.settings.default_host_for_http_10);
     }
-    if !headers
-      .get(b":authority")
-      .is_none_or(request_line::authority_is_valid)
+    // RFC 9112 asks for a 400 to a request with more than one `Host` line and to one whose `Host`
+    // is no host and port, as one with userinfo is none. Envoy's codec joins the lines and takes
+    // the userinfo, and the upstream reads the result as it will.
+    let hosts = wire.get_all(b"host");
+    if hosts.len() > 1
+      || hosts.iter().any(|host| host.contains(&b'@'))
+      || !headers
+        .get(b":authority")
+        .is_none_or(request_line::authority_is_valid)
     {
       return Err(CodecError::BadRequest("http.invalid_authority"));
     }
@@ -2064,9 +2070,11 @@ mod tests {
   #[test]
   fn repeated_inline_headers_are_joined() {
     assert_eq!(
-      decode(b"GET / HTTP/1.1\r\nHost: a\r\nx-a: 1\r\nhost: b\r\nUser-Agent: u\r\nx-a: 2\r\nuser-agent: v\r\n\r\n"),
+      decode(
+        b"GET / HTTP/1.1\r\nHost: a\r\nx-a: 1\r\nUser-Agent: u\r\nx-a: 2\r\nuser-agent: v\r\n\r\n"
+      ),
       Ok(vec![
-        ":authority=a,b".to_string(),
+        ":authority=a".to_string(),
         ":path=/".to_string(),
         ":method=GET".to_string(),
         "x-a=1".to_string(),
@@ -2153,6 +2161,27 @@ mod tests {
       (b"GET / HTTPS/1.1\r\n\r\n", BadRequest("http1.codec_error")),
       (
         b"GET / HTTP/1.1\r\nhost: a/b\r\n\r\n",
+        BadRequest("http.invalid_authority"),
+      ),
+      // More than one `Host`, the same one too, and one with userinfo.
+      (
+        b"GET / HTTP/1.1\r\nhost: a\r\nHost: b\r\n\r\n",
+        BadRequest("http.invalid_authority"),
+      ),
+      (
+        b"GET / HTTP/1.1\r\nhost: a\r\nhost: a\r\n\r\n",
+        BadRequest("http.invalid_authority"),
+      ),
+      (
+        b"GET http://b/ HTTP/1.1\r\nhost: a\r\nhost: a\r\n\r\n",
+        BadRequest("http.invalid_authority"),
+      ),
+      (
+        b"GET / HTTP/1.1\r\nhost: user@a\r\n\r\n",
+        BadRequest("http.invalid_authority"),
+      ),
+      (
+        b"GET / HTTP/1.1\r\nhost: user:pw@a:80\r\n\r\n",
         BadRequest("http.invalid_authority"),
       ),
     ] {
