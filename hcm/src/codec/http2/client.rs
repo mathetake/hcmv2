@@ -3124,6 +3124,7 @@ mod tests {
         ),
         allow_connect: false,
         keepalive: None,
+        ..Default::default()
       };
       let mut peer = Peer::new();
       let mut out = Vec::new();

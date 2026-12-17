@@ -53,6 +53,12 @@ pub struct Http2Settings {
   pub max_header_list_size: u32,
   pub allow_connect: bool,
   pub keepalive: Option<Keepalive>,
+  /// `max_consecutive_inbound_frames_with_empty_payload`.
+  pub max_empty_frames: u32,
+  /// `max_inbound_priority_frames_per_stream`.
+  pub max_priority_frames_per_stream: u32,
+  /// `max_inbound_window_update_frames_per_data_frame_sent`.
+  pub max_window_updates_per_data_frame: u32,
 }
 
 /// `connection_keepalive`: a `PING` goes every `interval_ms`, if set, plus up to `jitter_ms` at
@@ -74,6 +80,9 @@ impl Default for Http2Settings {
       max_header_list_size: 60 * 1024,
       allow_connect: false,
       keepalive: None,
+      max_empty_frames: 1,
+      max_priority_frames_per_stream: 100,
+      max_window_updates_per_data_frame: 10,
     }
   }
 }
@@ -102,6 +111,33 @@ pub enum Http2Event {
   /// The connection failed, and is going away. A `protocol` error is the peer breaking HTTP/2;
   /// otherwise the peer closed the connection or went away with an error.
   Error { protocol: bool },
+  /// The peer sent more frames of a kind than Envoy's codec takes, and the connection is over
+  /// with no word to the peer. `stream` is the stream the last of the frames came on, if it is
+  /// open.
+  Flood {
+    flood: Flood,
+    stream: Option<StreamId>,
+  },
+}
+
+/// The limits of Envoy's `ProtocolConstraints` on what a peer sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flood {
+  /// Frames of headers or data with no payload and no end of their stream, one after another.
+  EmptyFrames,
+  PriorityFrames,
+  WindowUpdateFrames,
+}
+
+impl Flood {
+  /// The details of the streams the connection ends with: what Envoy's codec says of the flood.
+  pub fn details(self) -> &'static str {
+    match self {
+      Flood::EmptyFrames => "codec_error:Too_many_consecutive_frames_with_an_empty_payload",
+      Flood::PriorityFrames => "codec_error:Too_many_PRIORITY_frames",
+      Flood::WindowUpdateFrames => "codec_error:Too_many_WINDOW_UPDATE_frames",
+    }
+  }
 }
 
 /// Bytes written to the connection and not read yet, as the chunks they came in, so that more of
@@ -295,6 +331,9 @@ pub struct Http2Counts {
   pub stream_refused_errors: u64,
   pub goaway_sent: u64,
   pub tx_flush_timeout: u64,
+  pub inbound_empty_frames_flood: u64,
+  pub inbound_priority_frames_flood: u64,
+  pub inbound_window_update_frames_flood: u64,
 }
 
 

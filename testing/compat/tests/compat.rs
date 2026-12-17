@@ -4602,6 +4602,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(overload_cases())
     .chain(tracing_cases())
     .chain(keepalive_cases())
+    .chain(flood_cases())
     .chain(flush_timeout_cases())
     .chain(many_routes_cases())
     .chain(many_policies_cases())
@@ -5645,6 +5646,166 @@ fn http2_frame_cases() -> Vec<Case> {
     (
       "h2_frame_of_a_wrong_size_with_a_request_going",
       late(with(&[&post_1, &short_ping])),
+    ),
+  ]
+}
+
+/// More frames of a kind than Envoy's codec takes from a client: its flood limits.
+fn flood_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let soon = |frames: Vec<u8>| {
+    vec![Step::new(&frames)
+      .responses(0)
+      .wait(Duration::from_millis(200))]
+  };
+  // Envoy closes the connection after its delay.
+  let late = |frames: Vec<u8>| {
+    vec![Step::new(&frames)
+      .responses(0)
+      .wait(Duration::from_millis(1500))]
+  };
+  let with = |frames: &[&[u8]]| {
+    let mut all = h2_hello();
+    all.extend(frames.concat());
+    all
+  };
+  // A response first, then the frames on the same connection.
+  let after = |first: Vec<u8>, frames: &[&[u8]]| {
+    vec![
+      Step::new(&first)
+        .responses(0)
+        .wait(Duration::from_millis(300)),
+      Step::new(&frames.concat())
+        .responses(0)
+        .wait(Duration::from_millis(1500)),
+    ]
+  };
+  let priority = |n: usize| h2_frame(2, 0, 9, &[0, 0, 0, 0, 15]).repeat(n);
+  let update = |n: usize| h2_frame(8, 0, 0, &[0, 0, 0, 1]).repeat(n);
+  let (post_1, get_1, get_3) = (
+    h2_request(1, true),
+    h2_request(1, false),
+    h2_request(3, false),
+  );
+  let end_1 = h2_frame(0, 1, 1, b"hi");
+  let empty_1 = h2_frame(0, 0, 1, &[]);
+  let echoed = with(&[&post_1, &end_1]);
+  vec![
+    (
+      Additions::default(),
+      vec![
+        // A hundred `PRIORITY` frames for the connection and for each stream that is open.
+        (
+          "h2_priority_frames_at_the_limit",
+          soon(with(&[&priority(100), &get_1])),
+        ),
+        (
+          "h2_priority_frames_over_the_limit",
+          late(with(&[&priority(101), &get_1])),
+        ),
+        (
+          "h2_priority_frames_at_the_limit_with_a_request_going",
+          soon(with(&[&post_1, &priority(200), &end_1])),
+        ),
+        (
+          "h2_priority_frames_over_the_limit_with_a_request_going",
+          late(with(&[&post_1, &priority(201), &end_1])),
+        ),
+        // Five `WINDOW_UPDATE` frames, two more for each stream that is open, and twenty more
+        // for each `DATA` frame written, of which the response here is two to Envoy's codec.
+        (
+          "h2_window_updates_at_the_limit",
+          soon(with(&[&update(5), &get_1])),
+        ),
+        (
+          "h2_window_updates_over_the_limit",
+          late(with(&[&update(6), &get_1])),
+        ),
+        (
+          "h2_window_updates_at_the_limit_with_a_request_going",
+          soon(with(&[&post_1, &update(7), &end_1])),
+        ),
+        (
+          "h2_window_updates_over_the_limit_with_a_request_going",
+          late(with(&[&post_1, &update(8), &end_1])),
+        ),
+        (
+          "h2_window_updates_at_the_limit_after_a_body",
+          after(echoed.clone(), &[&update(45), &get_3]),
+        ),
+        (
+          "h2_window_updates_over_the_limit_after_a_body",
+          after(echoed.clone(), &[&update(46), &get_3]),
+        ),
+        // A stream that closes takes the two it allowed off those counted.
+        (
+          "h2_window_updates_at_the_limit_after_a_stream_closed",
+          after(with(&[&update(5), &get_1]), &[&update(2), &get_3]),
+        ),
+        (
+          "h2_window_updates_over_the_limit_after_a_stream_closed",
+          after(with(&[&update(5), &get_1]), &[&update(3), &get_3]),
+        ),
+      ],
+    ),
+    // The second of two frames with no payload, one after the other. Envoy passes the first to
+    // the filters as an empty body and HCM v2 does not, so these have no filter to tell.
+    (
+      Additions {
+        routes: "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    \
+                 routes:\n    - match: {prefix: \"/\"}\n      route: {cluster: backend}",
+        plain: true,
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_frames_with_no_payload_one_after_another",
+          late(with(&[&post_1, &empty_1, &empty_1, &end_1])),
+        ),
+        (
+          "h2_a_frame_with_no_payload",
+          soon(with(&[&post_1, &empty_1, &end_1])),
+        ),
+        (
+          "h2_frames_with_no_payload_with_a_ping_between",
+          late(with(&[
+            &post_1,
+            &empty_1,
+            &h2_frame(6, 0, 0, &[0; 8]),
+            &empty_1,
+            &end_1,
+          ])),
+        ),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "http2_protocol_options:\n  max_consecutive_inbound_frames_with_empty_payload: 0\n  \
+              max_inbound_priority_frames_per_stream: 2\n  \
+              max_inbound_window_update_frames_per_data_frame_sent: 1",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_frame_with_no_payload_when_none_is_allowed",
+          late(with(&[&post_1, &empty_1, &end_1])),
+        ),
+        (
+          "h2_priority_frames_at_the_limit_set",
+          soon(with(&[&priority(2), &get_1])),
+        ),
+        (
+          "h2_priority_frames_over_the_limit_set",
+          late(with(&[&priority(3), &get_1])),
+        ),
+        (
+          "h2_window_updates_at_the_limit_set",
+          after(echoed.clone(), &[&update(9), &get_3]),
+        ),
+        (
+          "h2_window_updates_over_the_limit_set",
+          after(echoed, &[&update(10), &get_3]),
+        ),
+      ],
     ),
   ]
 }

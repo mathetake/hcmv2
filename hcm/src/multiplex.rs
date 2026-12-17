@@ -2,7 +2,7 @@
 //! stream as it serves an HTTP/1 connection, with what is about the connection done here.
 
 use crate::body::Body;
-use crate::codec::http2::{Http2Event, Http2Server, Http2Session};
+use crate::codec::http2::{Flood, Http2Event, Http2Server, Http2Session};
 use crate::codec::stream::StreamOutput;
 use crate::codec::{ServerEvent, StreamId};
 use crate::connection::{
@@ -641,6 +641,18 @@ impl Http2Connection {
           self.codec_error("codec_error:The_user_callback_function_failed");
         },
         Http2Event::Error { protocol: false } => self.close(false),
+        // A flood is no `downstream_cx_protocol_error` to Envoy's connection manager.
+        Http2Event::Flood { flood, stream } => {
+          if let Some(s) = stream
+            .filter(|_| flood == Flood::EmptyFrames)
+            .and_then(|stream| self.index_of_stream(stream))
+            .and_then(|i| self.streams.get_mut(&i))
+          {
+            s.connection
+              .set_codec_details("http2.inbound_empty_frames_flood");
+          }
+          self.codec_error(flood.details());
+        },
       }
     }
     let mut reading = std::mem::take(&mut self.reading);
@@ -1379,6 +1391,18 @@ impl Http2Connection {
       (Stat::Http2StreamRefusedErrors, counts.stream_refused_errors),
       (Stat::Http2GoawaySent, counts.goaway_sent),
       (Stat::Http2TxFlushTimeout, counts.tx_flush_timeout),
+      (
+        Stat::Http2InboundEmptyFramesFlood,
+        counts.inbound_empty_frames_flood,
+      ),
+      (
+        Stat::Http2InboundPriorityFramesFlood,
+        counts.inbound_priority_frames_flood,
+      ),
+      (
+        Stat::Http2InboundWindowUpdateFramesFlood,
+        counts.inbound_window_update_frames_flood,
+      ),
     ] {
       if n > 0 {
         stats.add(stat, n);

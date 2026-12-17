@@ -922,6 +922,21 @@ fn http2_settings(
     s.initial_connection_window_size = v.value;
   }
   s.allow_connect = o.allow_connect;
+  if let Some(v) = &o.max_consecutive_inbound_frames_with_empty_payload {
+    s.max_empty_frames = v.value;
+  }
+  if let Some(v) = &o.max_inbound_priority_frames_per_stream {
+    s.max_priority_frames_per_stream = v.value;
+  }
+  if let Some(v) = &o.max_inbound_window_update_frames_per_data_frame_sent {
+    const NAME: &str = "max_inbound_window_update_frames_per_data_frame_sent";
+    if v.value < 1 {
+      return Err(format!(
+        "http2_protocol_options.{NAME}: value must be greater than or equal to 1"
+      ));
+    }
+    s.max_window_updates_per_data_frame = v.value;
+  }
   Ok(s)
 }
 
@@ -1317,6 +1332,9 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     o.initial_connection_window_size = None;
     o.allow_connect = false;
     o.connection_keepalive = None;
+    o.max_consecutive_inbound_frames_with_empty_payload = None;
+    o.max_inbound_priority_frames_per_stream = None;
+    o.max_inbound_window_update_frames_per_data_frame_sent = None;
     if *o == Default::default() {
       hcm.http2_protocol_options = None;
     }
@@ -2343,6 +2361,53 @@ mod tests {
       })),
       "http2_protocol_options.connection_keepalive.interval_jitter: value must be inside range \
        [0, 100]"
+    );
+  }
+
+  #[test]
+  fn http2_flood_limits_are_envoys_unless_set() {
+    use envoy_types::pb::envoy::config::core::v3::Http2ProtocolOptions;
+    use envoy_types::pb::google::protobuf::UInt32Value;
+    let limits = |o: Http2ProtocolOptions| {
+      let mut hcm = base();
+      hcm.http2_protocol_options = Some(o);
+      parse(&hcm).map(|c| {
+        assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+        let s = c.http2;
+        (
+          s.max_empty_frames,
+          s.max_priority_frames_per_stream,
+          s.max_window_updates_per_data_frame,
+        )
+      })
+    };
+    let n = |value: u32| Some(with(|v: &mut UInt32Value| v.value = value));
+    assert_eq!(limits(Default::default()).unwrap(), (1, 100, 10));
+    assert_eq!(
+      limits(with(|o: &mut Http2ProtocolOptions| {
+        o.max_consecutive_inbound_frames_with_empty_payload = n(0);
+        o.max_inbound_priority_frames_per_stream = n(7);
+        o.max_inbound_window_update_frames_per_data_frame_sent = n(3);
+      }))
+      .unwrap(),
+      (0, 7, 3)
+    );
+    assert_eq!(
+      limits(with(|o: &mut Http2ProtocolOptions| {
+        o.max_inbound_window_update_frames_per_data_frame_sent = n(0);
+      }))
+      .unwrap_err(),
+      "http2_protocol_options.max_inbound_window_update_frames_per_data_frame_sent: value must be \
+       greater than or equal to 1"
+    );
+    // The limits on what waits to be written are not kept.
+    let mut hcm = base();
+    hcm.http2_protocol_options = Some(with(|o: &mut Http2ProtocolOptions| {
+      o.max_outbound_frames = n(5);
+    }));
+    assert_eq!(
+      parse(&hcm).unwrap().unsupported,
+      vec!["http2_protocol_options"]
     );
   }
 

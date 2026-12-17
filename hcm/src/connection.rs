@@ -733,6 +733,9 @@ pub struct Connection {
   /// The stream is over but for its codec stream, as Envoy's zombie streams are, until the codec
   /// writes its end or resets it.
   awaiting_codec: bool,
+  /// The details the codec gave the stream this multiplexed connection serves, which it ends
+  /// with when its connection ends on what the codec read.
+  codec_details: Option<&'static str>,
   /// The downstream connection's write buffer is over its high watermark.
   downstream_above: bool,
   /// The stream's response body waiting for the HTTP/2 client's windows is over its high
@@ -887,6 +890,7 @@ impl Connection {
       local_close_reason: None,
       codec_end: None,
       awaiting_codec: false,
+      codec_details: None,
       downstream_above: false,
       send_above: false,
       filter_read_disables: 0,
@@ -1232,11 +1236,18 @@ impl Connection {
     self.on_close()
   }
 
+  /// The details the codec gives the stream this multiplexed connection serves, which it ends
+  /// with whatever its connection ends on; `StreamImpl::setDetails`.
+  pub fn set_codec_details(&mut self, details: &'static str) {
+    self.codec_details = Some(details);
+  }
+
   /// The multiplexed connection this one is a stream of ends on what its codec read;
   /// `resetAllStreams` after `handleCodecError`: the stream is reset with a protocol error for its
-  /// flag and `details`.
+  /// flag, and with `details` unless the codec gave it its own.
   pub fn on_codec_error(&mut self, details: &str) -> Vec<Action> {
     self.on_downstream_connection_end();
+    let details = self.codec_details.unwrap_or(details);
     if let Some(s) = self.stream.as_deref_mut() {
       let info = &mut s.chain.state_mut().info;
       info.set_flag(ResponseFlag::DownstreamProtocolError);

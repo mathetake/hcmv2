@@ -2,7 +2,15 @@
 //! A request body goes up as the very bytes Envoy read, and a response body goes down as the very
 //! bytes it is given, with the frames written around them.
 
-use super::{Http2Counts, Http2Event, Http2Settings, ResetCode, StreamEnd, CONNECTION_HEADERS};
+use super::{
+  Flood,
+  Http2Counts,
+  Http2Event,
+  Http2Settings,
+  ResetCode,
+  StreamEnd,
+  CONNECTION_HEADERS,
+};
 use crate::body::Body;
 use crate::codec::hpack::{Decoder, Encoder};
 use crate::codec::StreamId;
@@ -155,6 +163,8 @@ pub(super) struct Wire {
   /// Where the head of the last frame starts in `out`, and its stream, while it is a `DATA` frame
   /// that only its data follows.
   data: Option<(usize, u32)>,
+  /// How many `DATA` frames were asked for, each of which Envoy's codec writes as a frame.
+  pub(super) data_frames: u64,
 }
 
 impl Default for Wire {
@@ -163,6 +173,7 @@ impl Default for Wire {
       out: BytesMut::with_capacity(WIRE_BUFFER),
       pieces: Vec::new(),
       data: None,
+      data_frames: 0,
     }
   }
 }
@@ -186,6 +197,7 @@ impl Wire {
   /// before it if that is the stream's, has not ended it, and only its data follows, as far as
   /// frames of `max` bytes let it: where frames start means nothing to the peer.
   pub(super) fn data(&mut self, len: usize, flags: u8, stream: u32, max: usize) {
+    self.data_frames += 1;
     if let Some((at, s)) = self.data.filter(|&(at, _)| self.out.len() == at + 9) {
       let head = &mut self.out[at .. at + 9];
       let before = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
@@ -205,6 +217,13 @@ impl Wire {
     if !piece.is_empty() {
       self.pieces.push((self.out.len(), piece));
     }
+  }
+
+  /// Drops what is not written yet.
+  fn clear(&mut self) {
+    self.out.clear();
+    self.pieces.clear();
+    self.data = None;
   }
 
   /// What to write: the frames and the bodies in them go out as one write, which shares the
@@ -270,6 +289,15 @@ pub struct Http2Server {
   /// The runs of stream ids that the peer passed over as it opened one above them, the first and
   /// the last of each: a stream may not be opened with one of them.
   skipped: Vec<(u32, u32)>,
+  /// Envoy's `ProtocolConstraints` on what the peer sends: how many frames of headers or data with
+  /// no payload and no end of their stream came one after another, and how many `PRIORITY` and
+  /// `WINDOW_UPDATE` frames came, less what each stream that closed takes off them.
+  empty_frames: u32,
+  priority_frames: u64,
+  window_update_frames: u64,
+  max_empty_frames: u32,
+  max_priority_frames_per_stream: u64,
+  max_window_updates_per_data_frame: u64,
   /// Whether new streams are refused, after the last `GOAWAY`.
   refusing: bool,
   /// `http2_server_reset_stream_on_begin_headers`: a new stream is refused while it sheds load.
@@ -330,6 +358,12 @@ impl Http2Server {
       gone: [0; GONE],
       gone_next: 0,
       skipped: Vec::new(),
+      empty_frames: 0,
+      priority_frames: 0,
+      window_update_frames: 0,
+      max_empty_frames: settings.max_empty_frames,
+      max_priority_frames_per_stream: u64::from(settings.max_priority_frames_per_stream),
+      max_window_updates_per_data_frame: u64::from(settings.max_window_updates_per_data_frame),
       refusing: false,
       refuse_point: None,
       peer_gone: false,
@@ -538,7 +572,8 @@ impl Http2Server {
     if d.left == 0 {
       self.read = Read::Head;
     }
-    if !deliver {
+    self.count_payload(id, n == 0, end_stream);
+    if !deliver || self.closed {
       return;
     }
     let Some(s) = self.streams.get_mut(&id) else {
@@ -657,6 +692,22 @@ impl Http2Server {
   }
 
   fn frame(&mut self, head: Head, payload: &[u8]) {
+    match head.kind {
+      HEADERS => self.count_payload(head.stream, head.len == 0, head.flags & END_STREAM != 0),
+      CONTINUATION => self.count_payload(head.stream, head.len == 0, false),
+      PRIORITY => {
+        self.priority_frames += 1;
+        self.check_flood(head.stream);
+      },
+      WINDOW_UPDATE => {
+        self.window_update_frames += 1;
+        self.check_flood(head.stream);
+      },
+      _ => {},
+    }
+    if self.closed {
+      return;
+    }
     match head.kind {
       HEADERS => self.headers_frame(head, payload),
       CONTINUATION => self.continuation_frame(head, payload),
@@ -809,6 +860,7 @@ impl Http2Server {
       return;
     };
     self.note_gone(id, s.recv_open);
+    self.uncount_stream();
     self.counts.rx_reset += 1;
     if s.timed {
       self.flush_timers.1.push(StreamId::from(id));
@@ -928,7 +980,60 @@ impl Http2Server {
     if !s.recv_open {
       self.note_gone(id, false);
     }
+    self.uncount_stream();
     Some(s)
+  }
+
+  /// `ProtocolConstraints::trackInboundFrame` of a frame of headers or data.
+  fn count_payload(&mut self, stream: u32, empty: bool, end_stream: bool) {
+    if empty && !end_stream {
+      self.empty_frames += 1;
+    } else {
+      self.empty_frames = 0;
+    }
+    self.check_flood(stream);
+  }
+
+  /// `ProtocolConstraints::decrementActiveStreamCount`: a stream that closes takes what it
+  /// allowed off the counts.
+  fn uncount_stream(&mut self) {
+    self.priority_frames = self
+      .priority_frames
+      .saturating_sub(self.max_priority_frames_per_stream);
+    self.window_update_frames = self.window_update_frames.saturating_sub(2);
+  }
+
+  /// `ProtocolConstraints::checkInboundFrameLimits`, after a frame on `stream` was counted: a
+  /// peer over one of them gets no word, and the connection is over.
+  fn check_flood(&mut self, stream: u32) {
+    if self.closed {
+      return;
+    }
+    let active = self.streams.len() as u64;
+    let flood = if self.empty_frames > self.max_empty_frames {
+      self.counts.inbound_empty_frames_flood += 1;
+      Flood::EmptyFrames
+    } else if self.priority_frames > self.max_priority_frames_per_stream * (1 + active) {
+      self.counts.inbound_priority_frames_flood += 1;
+      Flood::PriorityFrames
+    } else if self.window_update_frames
+      > 5 + 2 * (active + self.max_window_updates_per_data_frame * self.wire.data_frames)
+    {
+      self.counts.inbound_window_update_frames_flood += 1;
+      Flood::WindowUpdateFrames
+    } else {
+      return;
+    };
+    let stream = self
+      .streams
+      .contains_key(&stream)
+      .then_some(StreamId::from(stream));
+    self.streams.clear();
+    self.closed = true;
+    // Envoy's codec writes what it has for the peer once it has read all there is to read, and
+    // after a flood it writes nothing.
+    self.wire.clear();
+    self.events.push_back(Http2Event::Flood { flood, stream });
   }
 
   /// Reads a block only for the table; whether it read.
@@ -1492,6 +1597,9 @@ impl Http2Server {
         self.watermarks.push((StreamId::from(id), false));
       }
       let last = s.queue.is_empty() && matches!(s.end, Some(End::Data));
+      // Envoy's codec is given the end of most bodies apart from their data, and writes a frame
+      // for it, which counts for what a peer may send.
+      self.wire.data_frames += u64::from(last && n > 0);
       self.wire.data(
         n,
         if last { END_STREAM } else { 0 },
@@ -2663,6 +2771,184 @@ mod tests {
     assert!(!r.server.is_closed());
     r.send(&frame(DATA, END_STREAM, 3, b"late"));
     assert_eq!(goaway(&r.out()), Some(STREAM_CLOSED));
+  }
+
+  /// The flood the connection ended on, with no `GOAWAY`.
+  fn flood(r: &mut Raw) -> Option<(Flood, Option<StreamId>)> {
+    let out = r.out();
+    let events = r.events();
+    let flood = events.iter().find_map(|e| match e {
+      Http2Event::Flood { flood, stream } => Some((*flood, *stream)),
+      _ => None,
+    });
+    assert_eq!(flood.is_some(), r.server.is_closed());
+    if flood.is_some() {
+      assert_eq!(goaway(&out), None);
+      assert!(events
+        .iter()
+        .all(|e| !matches!(e, Http2Event::Error { .. })));
+    }
+    flood
+  }
+
+  #[test]
+  fn frames_with_no_payload_one_after_another_are_a_flood() {
+    // Two `DATA` frames with no data, on a stream that is open.
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.send(&frame(DATA, 0, 1, &[]));
+    assert_eq!(flood(&mut r), None);
+    r.send(&frame(DATA, 0, 1, &[]));
+    assert_eq!(flood(&mut r), Some((Flood::EmptyFrames, Some(1))));
+    assert_eq!(r.server.take_counts().inbound_empty_frames_flood, 1);
+    // What comes after is not read.
+    r.send(&frame(PING, 0, 0, &[0; 8]));
+    assert!(r.out().is_empty());
+
+    // A frame with a payload, or one that ends its stream, between them starts the count again,
+    // and frames that are neither headers nor data do not.
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.request(3, POST, false);
+    for _ in 0 .. 5 {
+      r.send(&frame(DATA, 0, 1, &[]));
+      r.send(&frame(PING, 0, 0, &[0; 8]));
+      r.send(&frame(DATA, 0, 3, b"a"));
+    }
+    r.send(&frame(DATA, 0, 1, &[]));
+    r.send(&frame(DATA, END_STREAM, 3, &[]));
+    r.send(&frame(DATA, 0, 1, &[]));
+    assert_eq!(flood(&mut r), None);
+    r.send(&frame(PING, 0, 0, &[0; 8]));
+    r.send(&frame(DATA, 0, 1, &[]));
+    assert_eq!(flood(&mut r), Some((Flood::EmptyFrames, Some(1))));
+
+    // A `DATA` frame that is all padding has no data, and a `HEADERS` frame and its
+    // `CONTINUATION` with nothing in them are two frames with no payload, of a stream that is
+    // not open yet.
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.send(&frame(DATA, PADDED, 1, &[3, 0, 0, 0]));
+    r.send(&frame(DATA, PADDED, 1, &[0]));
+    assert_eq!(flood(&mut r), Some((Flood::EmptyFrames, Some(1))));
+    let mut r = Raw::new();
+    r.send(&frame(HEADERS, 0, 1, &[]));
+    assert_eq!(flood(&mut r), None);
+    r.send(&frame(CONTINUATION, 0, 1, &[]));
+    assert_eq!(flood(&mut r), Some((Flood::EmptyFrames, None)));
+
+    // The limit is the configuration's.
+    let mut r = Raw::with(&Http2Settings {
+      max_empty_frames: 3,
+      ..Default::default()
+    });
+    r.request(1, POST, false);
+    for _ in 0 .. 3 {
+      r.send(&frame(DATA, 0, 1, &[]));
+    }
+    assert_eq!(flood(&mut r), None);
+    r.send(&frame(DATA, 0, 1, &[]));
+    assert_eq!(flood(&mut r), Some((Flood::EmptyFrames, Some(1))));
+  }
+
+  #[test]
+  fn priority_frames_are_a_flood_beyond_a_hundred_for_the_connection_and_each_open_stream() {
+    let priority = |stream: u32| frame(PRIORITY, 0, stream, &[0, 0, 0, 0, 15]);
+    let mut r = Raw::new();
+    for _ in 0 .. 100 {
+      r.send(&priority(1));
+    }
+    assert_eq!(flood(&mut r), None);
+    r.send(&priority(1));
+    assert_eq!(flood(&mut r), Some((Flood::PriorityFrames, None)));
+    assert_eq!(r.server.take_counts().inbound_priority_frames_flood, 1);
+
+    // Each open stream allows a hundred more, and takes a hundred off the count as it closes.
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.request(3, POST, false);
+    for _ in 0 .. 300 {
+      r.send(&priority(5));
+    }
+    assert_eq!(flood(&mut r), None);
+    r.send(&frame(RST_STREAM, 0, 3, &8u32.to_be_bytes()));
+    r.send(&priority(5));
+    assert_eq!(flood(&mut r), Some((Flood::PriorityFrames, None)));
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    for _ in 0 .. 150 {
+      r.send(&priority(5));
+    }
+    r.send(&frame(RST_STREAM, 0, 1, &8u32.to_be_bytes()));
+    for _ in 0 .. 50 {
+      r.send(&priority(5));
+    }
+    assert_eq!(flood(&mut r), None);
+    r.send(&priority(5));
+    assert_eq!(flood(&mut r), Some((Flood::PriorityFrames, None)));
+  }
+
+  #[test]
+  fn window_updates_are_a_flood_beyond_what_the_streams_and_the_data_sent_allow() {
+    let update = |stream: u32| frame(WINDOW_UPDATE, 0, stream, &1u32.to_be_bytes());
+    let mut r = Raw::new();
+    for _ in 0 .. 5 {
+      r.send(&update(0));
+    }
+    assert_eq!(flood(&mut r), None);
+    r.send(&update(0));
+    assert_eq!(flood(&mut r), Some((Flood::WindowUpdateFrames, None)));
+    assert_eq!(r.server.take_counts().inbound_window_update_frames_flood, 1);
+
+    // Each open stream allows two more, and takes two off the count as it closes.
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.request(3, POST, false);
+    for _ in 0 .. 9 {
+      r.send(&update(1));
+    }
+    assert_eq!(flood(&mut r), None);
+    r.send(&frame(RST_STREAM, 0, 3, &8u32.to_be_bytes()));
+    // Seven came that count still, and seven are allowed.
+    assert_eq!(flood(&mut r), None);
+    r.send(&update(1));
+    assert_eq!(flood(&mut r), Some((Flood::WindowUpdateFrames, Some(1))));
+
+    // Each `DATA` frame that Envoy's codec would have written allows twenty more: a body in two
+    // pieces is two frames to it, and so is a body and its end apart.
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), false);
+    r.server.encode_data(1, b"a", false);
+    r.server.encode_data(1, b"b", false);
+    r.server.encode_data(1, b"", true);
+    r.out();
+    for _ in 0 .. 5 + 2 * 10 * 3 {
+      r.send(&update(0));
+    }
+    assert_eq!(flood(&mut r), None);
+    r.send(&update(0));
+    assert_eq!(flood(&mut r), Some((Flood::WindowUpdateFrames, None)));
+
+    // The limit is the configuration's.
+    let mut r = Raw::with(&Http2Settings {
+      max_window_updates_per_data_frame: 1,
+      ..Default::default()
+    });
+    r.request(1, GET, true);
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), false);
+    // A body that ends with its data counts as its data and its end, which Envoy's codec is
+    // mostly given apart.
+    r.server.encode_data(1, b"a", true);
+    r.out();
+    for _ in 0 .. 9 {
+      r.send(&update(0));
+    }
+    assert_eq!(flood(&mut r), None);
+    r.send(&update(0));
+    assert_eq!(flood(&mut r), Some((Flood::WindowUpdateFrames, None)));
   }
 
   #[test]
@@ -4334,6 +4620,9 @@ mod tests {
         max_header_list_size: one(rnd, &[100, 60 * 1024, 60 * 1024]),
         allow_connect: round % 3 == 0,
         keepalive: None,
+        max_empty_frames: one(rnd, &[1, 1, 100]),
+        max_priority_frames_per_stream: one(rnd, &[2, 100, 100]),
+        max_window_updates_per_data_frame: one(rnd, &[1, 10, 10]),
       });
       let mut client = Client {
         next: 1,
@@ -4376,7 +4665,7 @@ mod tests {
             },
             Http2Event::Data { .. } => bodies += 1,
             Http2Event::Reset { .. } => resets += 1,
-            Http2Event::Error { .. } => errors += 1,
+            Http2Event::Error { .. } | Http2Event::Flood { .. } => errors += 1,
             Http2Event::Trailers { .. } => {},
           }
         }

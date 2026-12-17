@@ -110,6 +110,9 @@ stats! {
   Counter Http2GoawaySent "http2.goaway_sent",
   Counter Http2KeepaliveTimeout "http2.keepalive_timeout",
   Counter Http2TxFlushTimeout "http2.tx_flush_timeout",
+  Counter Http2InboundEmptyFramesFlood "http2.inbound_empty_frames_flood",
+  Counter Http2InboundPriorityFramesFlood "http2.inbound_priority_frames_flood",
+  Counter Http2InboundWindowUpdateFramesFlood "http2.inbound_window_update_frames_flood",
 }
 
 /// The network filter's IDs of the stats, by [`Stat`]. A stat Envoy did not define is not kept.
