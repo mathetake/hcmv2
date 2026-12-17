@@ -133,41 +133,45 @@ does not act on yet are named in a warning when the configuration loads.
 
 ## HTTP filters
 
-HTTP filters implement HCM v2's filter API (`hcm/src/filter.rs`): the hooks of Envoy's HTTP filters,
-called with the callbacks a filter uses on its stream. `hcm/src/filters` maps the type URL of a
-filter's `typed_config` to its implementation. The router is HCM v2 itself. Of Envoy's own
-filters, the buffer filter (`envoy.filters.http.buffer`), the CORS filter
-(`envoy.filters.http.cors`), the CSRF filter (`envoy.filters.http.csrf`), the external authorization filter with an HTTP or Envoy gRPC
-authorization service (`envoy.filters.http.ext_authz`), the external processing filter with an
-Envoy gRPC processor, for headers, trailers, and buffered, partially buffered, streamed and full-duplex bodies (`envoy.filters.http.ext_proc`), the fault injection
-filter (`envoy.filters.http.fault`), the gRPC-Web filter (`envoy.filters.http.grpc_web`), the header mutation filter (`envoy.filters.http.header_mutation`), the header to metadata filter
-(`envoy.filters.http.header_to_metadata`), the health check filter
-(`envoy.filters.http.health_check`), the JWT authentication filter
-(`envoy.filters.http.jwt_authn`), the local rate limit filter
-(`envoy.filters.http.local_ratelimit`), the rate limit filter with an Envoy gRPC rate limit service
-(`envoy.filters.http.ratelimit`) and the RBAC filter (`envoy.filters.http.rbac`) are ported.
+HTTP filters implement HCM v2's own filter API (`hcm/src/filter.rs`), which has the hooks of
+Envoy's HTTP filters. They are configured as in Envoy: `http_filters` names a filter by the type
+URL of its `typed_config`, and routes configure, enable and disable filters by name with
+`typed_per_filter_config`. The router is HCM v2 itself.
+
+These filters of Envoy are ported (`hcm/src/filters`):
+
+| Filter | Name | Supports |
+|---|---|---|
+| Buffer | `envoy.filters.http.buffer` | |
+| CORS | `envoy.filters.http.cors` | |
+| CSRF | `envoy.filters.http.csrf` | |
+| External authorization | `envoy.filters.http.ext_authz` | An HTTP or Envoy gRPC service |
+| External processing | `envoy.filters.http.ext_proc` | An Envoy gRPC processor, every body mode |
+| Fault injection | `envoy.filters.http.fault` | |
+| gRPC-Web | `envoy.filters.http.grpc_web` | |
+| Header mutation | `envoy.filters.http.header_mutation` | |
+| Header to metadata | `envoy.filters.http.header_to_metadata` | |
+| Health check | `envoy.filters.http.health_check` | |
+| JWT authentication | `envoy.filters.http.jwt_authn` | |
+| Local rate limit | `envoy.filters.http.local_ratelimit` | |
+| Rate limit | `envoy.filters.http.ratelimit` | An Envoy gRPC rate limit service |
+| RBAC | `envoy.filters.http.rbac` | |
 
 ### Dynamic modules
 
-The dynamic modules filter (`hcm/src/filters/dynamic_modules`), configured with Envoy's
-`DynamicModuleFilter`, runs HTTP filters built as dynamic modules against the v2 ABI: Envoy's
-dynamic-module HTTP filter ABI (`abi.h`) with every `envoy_dynamic_module_` symbol renamed to
-`envoy_dynamic_module_v2_`. A module exports the `envoy_dynamic_module_v2_on_*` hooks and imports the
-`envoy_dynamic_module_v2_callback_*` callbacks, which the filter defines on top of the filter API.
-So far they cover headers, bodies, per-route configurations, buffer limits, dynamic and route
-metadata, filter state, attributes, the stream's timing, custom flags, clearing the route cache, refreshing the route's cluster, the
-upstream override host, the upstream hosts tried, the downstream peer, the route's cluster hosts, the worker index, local replies,
-responses a filter streams itself, HTTP callouts and HTTP streams, metrics, stream resets, recreating the stream, go aways, draining the connection, continuing a stopped stream, the scheduler that
-runs a filter again from another thread, the configuration's scheduler, load shed points, upstream socket options, and logging. Every
-callback of Envoy's HTTP filter ABI is defined but the deprecated `callback_log`, which `callback_log_v2` replaces; those for tracing, secrets and requests from the configuration act as they do
-when Envoy has none to give, and the process-wide ones, such as runtime and the function and shared data registries, go to
-Envoy's own. Routes configure, enable and disable filters by name with `typed_per_filter_config`.
+Envoy's `DynamicModuleFilter` runs HTTP filters built as dynamic modules against the **v2 ABI**:
+Envoy's dynamic-module HTTP filter ABI (`abi.h`) with every `envoy_dynamic_module_` symbol renamed
+to `envoy_dynamic_module_v2_`. HCM v2 loads the modules itself and defines the callbacks they
+import (`hcm/src/filters/dynamic_modules`).
 
-Modules are found the way Envoy finds dynamic modules: `lib<name>.so` in
-`ENVOY_DYNAMIC_MODULES_SEARCH_PATH`, then the dynamic linker's search path.
-
-The callbacks must be visible to the modules, so HCM v2 must either be linked into Envoy as a static
-module, or be loaded with `load_globally: true`.
+- Every callback of Envoy's HTTP filter ABI is defined, except the deprecated `callback_log`,
+  which `callback_log_v2` replaces. Those for tracing and secrets act as they do when Envoy has
+  none to give; [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md#dynamic-module-http-filters) has the
+  rest of what differs.
+- Modules are found the way Envoy finds them: `lib<name>.so` in
+  `ENVOY_DYNAMIC_MODULES_SEARCH_PATH`, then the dynamic linker's search path.
+- The callbacks must be visible to the modules, so HCM v2 must be linked into Envoy as a static
+  module or loaded with `load_globally: true`.
 
 ## Building and testing
 
