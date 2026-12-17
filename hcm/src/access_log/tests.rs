@@ -84,7 +84,8 @@ fn run(log: &AccessLogConfig, ctx: &Context) -> String {
 fn context<'a>(request: &'a HeaderMap, flags: &'a ResponseFlags) -> Context<'a> {
   Context {
     request_headers: Some(request),
-    info: StreamInfo {
+    // A context borrows its stream's values, which a test has nowhere to keep.
+    info: Box::leak(Box::new(StreamInfo {
       start_ms: 1_709_618_828_009,
       response_code: Some(503),
       response_flags: Some(flags),
@@ -97,8 +98,18 @@ fn context<'a>(request: &'a HeaderMap, flags: &'a ResponseFlags) -> Context<'a> 
       },
       log_type: AccessLogType::DownstreamEnd,
       ..StreamInfo::default()
-    },
+    })),
     ..Context::default()
+  }
+}
+
+/// `ctx` of a stream that `change` changed.
+fn with_info<'a>(ctx: &Context<'a>, change: impl FnOnce(&mut StreamInfo<'a>)) -> Context<'a> {
+  let mut info = *ctx.info;
+  change(&mut info);
+  Context {
+    info: Box::leak(Box::new(info)),
+    ..*ctx
   }
 }
 
@@ -211,19 +222,17 @@ fn filters() {
   assert_eq!(run(&log_types(vec![0], false), &context(&h, &flags)), "");
   let traceable = log(FilterSpecifier::TraceableFilter(Default::default()));
   assert_eq!(run(&traceable, &context(&h, &flags)), "");
-  let mut traced = context(&h, &flags);
   for (reason, logged) in [
     (Reason::ServiceForced, "x"),
     (Reason::Sampling, ""),
     (Reason::ClientForced, ""),
   ] {
-    traced.info.trace_reason = reason;
+    let traced = with_info(&context(&h, &flags), |info| info.trace_reason = reason);
     assert_eq!(run(&traceable, &traced), logged, "{reason:?}");
   }
   let not_health_check = log(FilterSpecifier::NotHealthCheckFilter(Default::default()));
   assert_eq!(run(&not_health_check, &context(&h, &flags)), "x");
-  let mut health_check = context(&h, &flags);
-  health_check.info.health_check = true;
+  let health_check = with_info(&context(&h, &flags), |info| info.health_check = true);
   assert_eq!(run(&not_health_check, &health_check), "");
   assert_eq!(
     parse(&response_flags(&["URX", "XX"])).unwrap_err(),
@@ -326,8 +335,9 @@ fn metadata_filters() {
   let h = request();
   let flags = ResponseFlags::default();
   let metadata = crate::format::tests::sample_metadata();
-  let mut ctx = context(&h, &flags);
-  ctx.info.dynamic_metadata = Some(&metadata);
+  let ctx = with_info(&context(&h, &flags), |info| {
+    info.dynamic_metadata = Some(&metadata)
+  });
   let matcher = |path: &[&str], exact: &str, invert: bool| {
     crate::with(|m: &mut MetadataMatcher| {
       m.filter = "ns".into();
@@ -380,7 +390,7 @@ fn metadata_filters() {
   for (i, (m, if_missing, want)) in cases.into_iter().enumerate() {
     assert_eq!(run(&log(m, if_missing), &ctx), want, "case {i}");
   }
-  ctx.info.dynamic_metadata = None;
+  let ctx = with_info(&ctx, |info| info.dynamic_metadata = None);
   assert_eq!(
     run(
       &log(Some(matcher(&["s"], "hello", false)), Some(false)),

@@ -1421,7 +1421,7 @@ impl RouteTable {
             request_headers: Some(headers),
             response_headers: Some(&HeaderMap::new()),
             local_reply_body: &d.body,
-            info: self.route_info(s, &info),
+            info: &self.route_info(s, &info),
             ..Context::default()
           }),
           None => d.body.clone(),
@@ -1453,7 +1453,7 @@ impl RouteTable {
       let formatted = redirect.and_then(|r| {
         let ctx = Context {
           request_headers: Some(headers),
-          info,
+          info: &info,
           ..Context::default()
         };
         let path = r.path_format.as_ref()?.format(&ctx);
@@ -1546,7 +1546,7 @@ impl RouteTable {
       },
       HostRewrite::Format(f) => Some(f.format(&Context {
         request_headers: Some(h),
-        info: *info,
+        info,
         ..Context::default()
       })),
     };
@@ -1572,7 +1572,7 @@ impl RouteTable {
       Some(format) => {
         let new = format.format(&Context {
           request_headers: Some(h),
-          info: *info,
+          info,
           ..Context::default()
         });
         (!new.is_empty()).then(|| {

@@ -142,7 +142,7 @@ impl LocalReplyConfig {
         response_headers: Some(response),
         response_trailers: Some(&trailers),
         local_reply_body: b"",
-        info,
+        info: &info,
       };
       if !m.filter.evaluate(&ctx, random) {
         continue;
@@ -169,7 +169,7 @@ impl LocalReplyConfig {
         response_headers: Some(response),
         response_trailers: Some(&trailers),
         local_reply_body: body,
-        info,
+        info: &info,
       };
       *body = f.format(&ctx);
     }

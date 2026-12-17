@@ -217,13 +217,31 @@ impl Timing {
 }
 
 /// The HTTP parts a format can refer to, as Envoy's `Formatter::Context`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Context<'a> {
   pub request_headers: Option<&'a HeaderMap>,
   pub response_headers: Option<&'a HeaderMap>,
   pub response_trailers: Option<&'a HeaderMap>,
   pub local_reply_body: &'a [u8],
-  pub info: StreamInfo<'a>,
+  /// Borrowed: a context is made for every value that is formatted, and the stream's values are
+  /// many.
+  pub info: &'a StreamInfo<'a>,
+}
+
+impl Default for Context<'_> {
+  fn default() -> Self {
+    thread_local! {
+      /// A stream that nothing is known of, for the formats that read no stream.
+      static NONE: &'static StreamInfo<'static> = Box::leak(Box::default());
+    }
+    Self {
+      request_headers: None,
+      response_headers: None,
+      response_trailers: None,
+      local_reply_body: &[],
+      info: NONE.with(|none| *none),
+    }
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2172,7 +2190,7 @@ pub(crate) mod tests {
     let mut flags = ResponseFlags::default();
     let run = |format: &str, info: StreamInfo| {
       String::from_utf8(Format::parse(format, false).unwrap().format(&Context {
-        info,
+        info: &info,
         ..Context::default()
       }))
       .unwrap()
@@ -2248,7 +2266,7 @@ pub(crate) mod tests {
       response_headers: Some(&resp),
       response_trailers: None,
       local_reply_body: b"body",
-      info: info(),
+      info: &info(),
     };
     String::from_utf8(Format::parse(format, false).unwrap().format(&ctx)).unwrap()
   }
@@ -2289,7 +2307,7 @@ pub(crate) mod tests {
     let m = sample_metadata();
     let run = |format: &str, m: Option<&Metadata>| {
       let ctx = Context {
-        info: StreamInfo {
+        info: &StreamInfo {
           dynamic_metadata: m,
           ..info()
         },
@@ -2346,7 +2364,7 @@ pub(crate) mod tests {
     let state = sample_filter_state();
     let run = |format: &str, state: Option<&FilterState>| {
       let ctx = Context {
-        info: StreamInfo {
+        info: &StreamInfo {
           filter_state: state,
           ..info()
         },
@@ -2455,7 +2473,7 @@ pub(crate) mod tests {
       Format::parse("%VIRTUAL_CLUSTER_NAME%", false)
         .unwrap()
         .format(&Context {
-          info: StreamInfo {
+          info: &StreamInfo {
             virtual_cluster_name: name,
             ..info()
           },
@@ -2470,7 +2488,7 @@ pub(crate) mod tests {
       response_headers: None,
       response_trailers: None,
       local_reply_body: b"",
-      info: StreamInfo {
+      info: &StreamInfo {
         http10: true,
         ..info()
       },
@@ -2486,7 +2504,7 @@ pub(crate) mod tests {
       b"[]"
     );
     let flagged = Context {
-      info: StreamInfo {
+      info: &StreamInfo {
         custom_flags: "A,B",
         ..info()
       },
@@ -2515,7 +2533,7 @@ pub(crate) mod tests {
   fn upstream_hosts() {
     let run = |format: &str, info: StreamInfo| {
       String::from_utf8(Format::parse(format, false).unwrap().format(&Context {
-        info,
+        info: &info,
         ..Context::default()
       }))
       .unwrap()
@@ -2579,7 +2597,7 @@ pub(crate) mod tests {
     };
     let format = |info: StreamInfo| {
       let ctx = Context {
-        info,
+        info: &info,
         ..Context::default()
       };
       let f = Format::parse(
@@ -2628,7 +2646,7 @@ pub(crate) mod tests {
       ..info()
     };
     let ctx = Context {
-      info,
+      info: &info,
       ..Context::default()
     };
     let format =
@@ -2810,7 +2828,7 @@ pub(crate) mod tests {
       response_headers: resp.as_ref(),
       response_trailers: trail.as_ref(),
       local_reply_body: b"",
-      info,
+      info: &info,
     };
     String::from_utf8(Format::parse(format, false).unwrap().format(&ctx)).unwrap()
   }

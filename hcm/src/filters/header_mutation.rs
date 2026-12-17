@@ -316,7 +316,7 @@ impl Filter {
           HeaderKind::ResponseTrailers => other(HeaderKind::ResponseHeaders),
           _ => None,
         },
-        info: cb.stream_info().unwrap_or_default(),
+        info: &cb.stream_info().unwrap_or_default(),
         ..Context::default()
       };
       for m in levels() {

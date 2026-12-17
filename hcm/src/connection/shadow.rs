@@ -500,7 +500,7 @@ impl Connection {
       response_headers: r.response_headers.as_ref(),
       response_trailers: r.response_trailers.as_ref(),
       local_reply_body: &[],
-      info,
+      info: &info,
     };
     for log in super::upstream_logs(&self.shared, l.chain) {
       log.log(&ctx, &mut || env.random());

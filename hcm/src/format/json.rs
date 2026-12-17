@@ -308,7 +308,7 @@ mod tests {
     let ctx = Context {
       request_headers: Some(&req),
       local_reply_body: b"upstream failed",
-      info,
+      info: &info,
       ..Default::default()
     };
     String::from_utf8(JsonFormat::new(format, omit).unwrap().format(&ctx)).unwrap()
@@ -330,7 +330,7 @@ mod tests {
     ]);
     let run = |omit| {
       let ctx = Context {
-        info: StreamInfo {
+        info: &StreamInfo {
           dynamic_metadata: Some(&m),
           ..Default::default()
         },
@@ -370,7 +370,7 @@ mod tests {
       ("flag_plain", s("%FILTER_STATE(b:PLAIN)%")),
     ]);
     let ctx = Context {
-      info: StreamInfo {
+      info: &StreamInfo {
         filter_state: Some(&state),
         ..Default::default()
       },
@@ -405,7 +405,7 @@ mod tests {
     };
     let ctx = Context {
       request_headers: Some(&req),
-      info,
+      info: &info,
       ..Default::default()
     };
     let f = obj(&[
@@ -431,7 +431,7 @@ mod tests {
   #[test]
   fn route_resolutions_and_pool_ready_durations_are_numbers() {
     let ctx = Context {
-      info: StreamInfo {
+      info: &StreamInfo {
         route_resolutions: 2,
         route_resolution_ns: 7_000,
         timing: crate::format::Timing {
@@ -466,7 +466,7 @@ mod tests {
     req.add(b"x-id", b"abcdef");
     let ctx = Context {
       request_headers: Some(&req),
-      info: StreamInfo {
+      info: &StreamInfo {
         response_code: Some(503),
         dynamic_metadata: Some(&m),
         ..Default::default()

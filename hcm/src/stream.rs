@@ -1044,7 +1044,7 @@ impl StreamState {
       response_headers: self.response_headers.as_ref(),
       response_trailers: self.response_trailers.as_ref(),
       local_reply_body: &[],
-      info,
+      info: &info,
     };
     for log in logs {
       log.log(&ctx, random);
@@ -1118,7 +1118,7 @@ impl StreamState {
       response_headers: record.response_headers.as_ref(),
       response_trailers: record.response_trailers.as_ref(),
       local_reply_body: &[],
-      info,
+      info: &info,
     };
     for log in logs {
       log.log(&ctx, random);

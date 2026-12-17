@@ -142,7 +142,7 @@ impl HeaderMutationRules {
 
   pub fn apply(&self, headers: &mut HeaderMap, info: &StreamInfo) {
     let base = Context {
-      info: *info,
+      info,
       ..Context::default()
     };
     self.evaluate(headers, HeaderKind::RequestHeaders, &base);
@@ -247,7 +247,7 @@ impl HeaderMutations {
     let ctx = Context {
       request_headers: Some(request.unwrap_or(current)),
       response_headers: request.map(|_| current).filter(|_| formats_target),
-      info: *info,
+      info,
       ..Context::default()
     };
     let mut overwrite: Values = SmallVec::new();

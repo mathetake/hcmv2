@@ -126,7 +126,7 @@ impl Request<'_> {
   fn context(&self) -> Context<'_> {
     Context {
       request_headers: Some(self.headers),
-      info: self.info,
+      info: &self.info,
       ..Default::default()
     }
   }
