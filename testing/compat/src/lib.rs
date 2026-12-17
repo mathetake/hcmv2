@@ -49,6 +49,10 @@ const CERTS: &[(&str, &str)] = &[
 ///   `content-length` that is not a number, with two that differ, with two that are equal, with one
 ///   and `transfer-encoding: chunked`, and with `transfer-encoding: gzip`. With `-304` after it,
 ///   each is a 304 with the same headers.
+/// - `/chunks/<hex>`: a chunked response whose body is the bytes that `<hex>` encodes, as they are.
+/// - `/head-of/<n>`: a response whose head is `n` bytes, and `/headers/<n>` one of `n` headers.
+/// - `/trailers-of/<n>`: a chunked response whose trailers are `n` bytes with the line that ends
+///   them, and `/trailers/<n>` one of `n` trailers.
 /// - `/status/<status>`: a response whose status line has `<status>` for its code, as it is.
 ///   `/status-lf/<status>` ends its lines with a line feed alone, and `/status-bare/<status>` has
 ///   no headers and closes.
@@ -452,7 +456,46 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
     if path.starts_with("/slow") {
       std::thread::sleep(std::time::Duration::from_secs(1));
     }
+    let number = |prefix: &str| -> Option<usize> { path.strip_prefix(prefix)?.parse().ok() };
     let response: Vec<u8> = match path.as_str() {
+      _ if number("/head-of/").is_some() => {
+        let rest = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nx-pad: \r\n\r\n".len();
+        let pad = "a".repeat(number("/head-of/").unwrap_or(0).saturating_sub(rest));
+        format!("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nx-pad: {pad}\r\n\r\nok").into_bytes()
+      },
+      _ if number("/headers/").is_some() => {
+        let more = "x-more: 1\r\n".repeat(number("/headers/").unwrap_or(1).saturating_sub(1));
+        format!("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n{more}\r\nok").into_bytes()
+      },
+      _ if number("/trailers-of/").is_some() => {
+        let pad = "a".repeat(
+          number("/trailers-of/")
+            .unwrap_or(0)
+            .saturating_sub("x-t: \r\n\r\n".len()),
+        );
+        format!(
+          "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nx-t: \
+           {pad}\r\n\r\n"
+        )
+        .into_bytes()
+      },
+      _ if number("/trailers/").is_some() => {
+        let trailers = "x-t: 1\r\n".repeat(number("/trailers/").unwrap_or(0));
+        format!(
+          "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n{trailers}\r\n"
+        )
+        .into_bytes()
+      },
+      chunks if chunks.starts_with("/chunks/") => {
+        let hex = &chunks.as_bytes()["/chunks/".len() ..];
+        let mut r = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+        r.extend(
+          hex
+            .chunks_exact(2)
+            .filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()),
+        );
+        r
+      },
       status if status.starts_with("/status/") => format!(
         "HTTP/1.1 {} Odd\r\ncontent-length: 2\r\n\r\nok",
         &status["/status/".len() ..]

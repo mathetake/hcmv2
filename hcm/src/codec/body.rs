@@ -6,7 +6,8 @@ use crate::headers::HeaderMap;
 use smallvec::SmallVec;
 use std::io::Write;
 
-const MAX_TRAILERS: usize = 100;
+/// How many trailers are read without a list of their own.
+const STACK_TRAILERS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Framing {
@@ -32,7 +33,10 @@ pub enum BodyEvent {
 
 #[derive(Debug)]
 enum ChunkState {
-  Size,
+  /// In the digits of a chunk's size, with the size so far and whether a digit came.
+  Size(u64, bool),
+  /// In the rest of the line of a chunk's size, with the size and whether its `\r` came.
+  SizeEnd(u64, bool),
   Data(u64),
   /// After a chunk's data, with whether its `\r` came, which only strict parsing checks.
   DataEnd(bool),
@@ -64,6 +68,11 @@ pub struct BodyDecoder {
   dispatch_on_close: bool,
   /// The last bytes carry the end of the body, as a TCP upstream's do.
   end_with_data: bool,
+  /// The most bytes the trailers may take, with the line that ends them: what the head of a
+  /// message may take.
+  max_trailer_bytes: usize,
+  /// The most trailers there may be when they are kept: as many as a head may have headers.
+  max_trailers: usize,
 }
 
 impl BodyDecoder {
@@ -73,7 +82,7 @@ impl BodyDecoder {
     let state = match framing {
       Framing::None | Framing::Length(0) => return None,
       Framing::Length(n) => State::Length(n),
-      Framing::Chunked => State::Chunked(ChunkState::Size),
+      Framing::Chunked => State::Chunked(ChunkState::Size(0, false)),
       Framing::UntilClose => State::UntilClose,
     };
     Some(Self {
@@ -84,7 +93,17 @@ impl BodyDecoder {
       error: None,
       dispatch_on_close: false,
       end_with_data: false,
+      max_trailer_bytes: usize::MAX,
+      max_trailers: usize::MAX,
     })
+  }
+
+  /// The trailers may take `bytes` at most and, when they are kept, be `count` at most, as
+  /// Envoy's codec bounds them by what it allows a head.
+  pub fn bounded(mut self, bytes: usize, count: usize) -> Self {
+    self.max_trailer_bytes = bytes;
+    self.max_trailers = count;
+    self
   }
 
   /// A TCP upstream's bytes, which end with the connection, as `TcpUpstream::onUpstreamData` hands
@@ -92,6 +111,8 @@ impl BodyDecoder {
   pub fn tcp() -> Self {
     Self {
       end_with_data: true,
+      max_trailer_bytes: usize::MAX,
+      max_trailers: usize::MAX,
       ..Self::new(Framing::UntilClose, false).unwrap()
     }
   }
@@ -105,6 +126,8 @@ impl BodyDecoder {
       error: None,
       dispatch_on_close: true,
       end_with_data: false,
+      max_trailer_bytes: usize::MAX,
+      max_trailers: usize::MAX,
     }
   }
 
@@ -204,17 +227,70 @@ impl BodyDecoder {
           break;
         },
         State::Chunked(chunk) => match chunk {
-          ChunkState::Size => match httparse::parse_chunk_size(rest) {
-            Ok(httparse::Status::Complete((n, 0))) => {
-              consumed += n;
-              *chunk = ChunkState::Trailers;
-            },
-            Ok(httparse::Status::Complete((n, size))) => {
-              consumed += n;
-              *chunk = ChunkState::Data(size);
-            },
-            Ok(httparse::Status::Partial) => break,
-            Err(_) => return Err(CodecError::BadRequest(CODEC_ERROR)),
+          // As Envoy's parser reads the line of a chunk's size, a byte at a time: the size is
+          // hexadecimal digits, one at least, that a space, a tab, `;` or the line's end follows.
+          ChunkState::Size(size, any) => {
+            let digits = rest
+              .iter()
+              .position(|b| !b.is_ascii_hexdigit())
+              .unwrap_or(rest.len());
+            for &b in &rest[.. digits] {
+              let digit = (b as char).to_digit(16).unwrap_or_default() as u64;
+              *size = size
+                .checked_mul(16)
+                .map(|size| size + digit)
+                .ok_or(CodecError::BadRequest(CODEC_ERROR))?;
+            }
+            *any |= digits > 0;
+            consumed += digits;
+            match rest.get(digits) {
+              None => break,
+              Some(b'\t' | b'\n' | b'\r' | b' ' | b';') if *any => {
+                *chunk = ChunkState::SizeEnd(*size, false);
+              },
+              Some(_) => return Err(CodecError::BadRequest(CODEC_ERROR)),
+            }
+          },
+          // What the rest of the line has is not read, an extension or not, but that the line
+          // ends with `\r\n`: a `\r` or a `\n` on its own is refused.
+          ChunkState::SizeEnd(size, saw_cr) => {
+            let size = *size;
+            let ended = if *saw_cr {
+              match rest.first() {
+                None => break,
+                Some(b'\n') => {
+                  consumed += 1;
+                  *chunk = match size {
+                    0 => ChunkState::Trailers,
+                    size => ChunkState::Data(size),
+                  };
+                  true
+                },
+                Some(_) => false,
+              }
+            } else {
+              match rest.iter().position(|&b| b == b'\r' || b == b'\n') {
+                None => {
+                  consumed += rest.len();
+                  break;
+                },
+                Some(at) if rest[at] == b'\r' => {
+                  consumed += at + 1;
+                  *saw_cr = true;
+                  true
+                },
+                Some(_) => false,
+              }
+            };
+            if !ended {
+              if size != 0 || ranges.is_empty() {
+                return Err(CodecError::BadRequest(CODEC_ERROR));
+              }
+              // Envoy's codec hands the body over once it read the size of the last chunk: what
+              // is wrong after that comes after the body.
+              self.error = Some(CodecError::BadRequest(CODEC_ERROR));
+              break;
+            }
           },
           ChunkState::Data(remaining) => {
             if rest.is_empty() {
@@ -236,7 +312,7 @@ impl BodyDecoder {
             },
             Some(b'\n') if *saw_cr => {
               consumed += 1;
-              *chunk = ChunkState::Size;
+              *chunk = ChunkState::Size(0, false);
             },
             Some(_) => return Err(CodecError::BadRequest(CODEC_ERROR)),
           },
@@ -244,7 +320,7 @@ impl BodyDecoder {
           ChunkState::DataEnd(_) => match rest.iter().position(|&b| b == b'\n') {
             Some(i) => {
               consumed += i + 1;
-              *chunk = ChunkState::Size;
+              *chunk = ChunkState::Size(0, false);
             },
             None => {
               consumed += rest.len();
@@ -252,8 +328,25 @@ impl BodyDecoder {
             },
           },
           ChunkState::Trailers => {
-            let mut raw = [httparse::EMPTY_HEADER; MAX_TRAILERS];
-            match httparse::parse_headers(rest, &mut raw) {
+            let mut stack = [httparse::EMPTY_HEADER; STACK_TRAILERS];
+            let mut heap;
+            let mut parsed = httparse::parse_headers(rest, &mut stack);
+            if parsed == Err(httparse::Error::TooManyHeaders) {
+              let lines = rest.iter().filter(|&&b| b == b'\n').count();
+              heap = vec![httparse::EMPTY_HEADER; lines];
+              parsed = httparse::parse_headers(rest, &mut heap);
+            }
+            // As Envoy's parser, which reads the trailers to their end before it reads each: they
+            // are too many bytes before they are too many, and those that are not kept are not
+            // counted.
+            let too_large = CodecError::HeadersTooLarge("http1.headers_too_large");
+            let error = match parsed {
+              Ok(httparse::Status::Complete((n, _))) if n > self.max_trailer_bytes => too_large,
+              Ok(httparse::Status::Complete((_, parsed)))
+                if self.keep_trailers && parsed.len() > self.max_trailers =>
+              {
+                CodecError::HeadersTooLarge("http1.too_many_headers")
+              },
               Ok(httparse::Status::Complete((n, parsed))) => {
                 consumed += n;
                 if self.keep_trailers && !parsed.is_empty() {
@@ -264,10 +357,18 @@ impl BodyDecoder {
                   trailers = Some(map);
                 }
                 self.state = State::Done;
+                continue;
               },
+              Ok(httparse::Status::Partial) if rest.len() > self.max_trailer_bytes => too_large,
               Ok(httparse::Status::Partial) => break,
-              Err(_) => return Err(CodecError::BadRequest(CODEC_ERROR)),
+              Err(_) => CodecError::BadRequest(CODEC_ERROR),
+            };
+            if ranges.is_empty() {
+              return Err(error);
             }
+            // As with the line of the last chunk, the body before the trailers comes first.
+            self.error = Some(error);
+            break;
           },
         },
       }
@@ -691,6 +792,180 @@ mod tests {
     assert_eq!(got, b"0123456789");
     assert!(ended);
     assert!(buf.is_empty());
+  }
+
+  /// What a decoder makes of `input`, read at once or a byte at a time: the body, whether it
+  /// ended, and the error, if any.
+  fn read(mut d: BodyDecoder, input: &[u8], at_once: bool) -> (Vec<u8>, bool, Option<CodecError>) {
+    let (mut body, mut ended) = (Vec::new(), false);
+    let mut buf = Vec::new();
+    let pieces: Vec<&[u8]> = if at_once {
+      vec![input]
+    } else {
+      input.chunks(1).collect()
+    };
+    for piece in pieces {
+      buf.extend_from_slice(piece);
+      // A decode that got somewhere is followed by another, as the codecs decode.
+      loop {
+        match d.decode(&mut buf, false) {
+          Ok(events) if events.is_empty() => break,
+          Ok(events) => {
+            for e in events.into_vec() {
+              if let BodyEvent::Data { data, end_stream } = e {
+                body.extend_from_slice(&data);
+                ended |= end_stream;
+              }
+            }
+          },
+          Err(e) => return (body, ended, Some(e)),
+        }
+        if ended {
+          break;
+        }
+      }
+    }
+    (body, ended, None)
+  }
+
+  /// The line of a chunk's size is read as Envoy's parser reads it.
+  #[test]
+  fn the_line_of_a_chunk_size() {
+    let bad = Some(CodecError::BadRequest(CODEC_ERROR));
+    // (the body as it is sent, what is read of it, whether it ended, the error)
+    type Case<'a> = (&'a [u8], &'a [u8], bool, Option<CodecError>);
+    let cases: [Case; 22] = [
+      (b"5\r\nhello\r\n0\r\n\r\n", b"hello", true, None),
+      (b"A\r\nhelloworld\r\n00\r\n\r\n", b"helloworld", true, None),
+      // An extension is not read, whatever it has, nor what follows a space or a tab.
+      (
+        b"5;x=\"a\\\"b\";y\r\nhello\r\n0;z\r\n\r\n",
+        b"hello",
+        true,
+        None,
+      ),
+      (b"5;\r\nhello\r\n0\r\n\r\n", b"hello", true, None),
+      (b"5 \t;x\r\nhello\r\n0\r\n\r\n", b"hello", true, None),
+      (b"5 12312\r\nhello\r\n0\r\n\r\n", b"hello", true, None),
+      // As many digits as there are, while the size fits.
+      (
+        b"00000000000000005\r\nhello\r\n0\r\n\r\n",
+        b"hello",
+        true,
+        None,
+      ),
+      (b"FFFFFFFFFFFFFFFF0\r\nhello\r\n0\r\n\r\n", b"", false, bad),
+      // A size has a digit at least, and nothing before it.
+      (b"\r\n0\r\n\r\n", b"", false, bad),
+      (b";x\r\n0\r\n\r\n", b"", false, bad),
+      (b" 5\r\nhello\r\n0\r\n\r\n", b"", false, bad),
+      (b"0x5\r\nhello\r\n0\r\n\r\n", b"", false, bad),
+      (b"+5\r\nhello\r\n0\r\n\r\n", b"", false, bad),
+      (b"-1\r\nhello\r\n0\r\n\r\n", b"", false, bad),
+      (b"1_0\r\nhello\r\n0\r\n\r\n", b"", false, bad),
+      // The line ends with `\r\n`: neither ends it alone, in an extension or without one.
+      (b"5\nhello\r\n0\r\n\r\n", b"", false, bad),
+      (b"5;x\nABCDE\r\n0\r\n\r\n", b"", false, bad),
+      (b"5\rhello\r\n0\r\n\r\n", b"", false, bad),
+      (b"5;a\rX\r\nhello\r\n0\r\n\r\n", b"", false, bad),
+      (b"5;a\r\r\nhello\r\n0\r\n\r\n", b"", false, bad),
+      // After a chunk too, where what is before the line feed that ends the chunk is skipped.
+      (b"5\r\nhello0\r\n\r\n", b"", false, bad),
+      (b"5\r\nhello!!\r\n0\r\n\r\n", b"hello", true, None),
+    ];
+    for (i, (input, body, ended, error)) in cases.into_iter().enumerate() {
+      for at_once in [true, false] {
+        let d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+        let (got, got_ended, got_error) = read(d, input, at_once);
+        assert_eq!(
+          (got_ended, &got_error),
+          (ended, &error),
+          "case {i} {at_once}"
+        );
+        // A body that came in the read that the error came in is dropped with it.
+        if at_once || error.is_none() {
+          assert_eq!(got, body, "case {i} {at_once}");
+        }
+      }
+    }
+  }
+
+  /// Envoy's codec hands the body over once it read the size of the last chunk, so what is wrong
+  /// after it, in that line or in the trailers, comes after the body.
+  #[test]
+  fn the_body_comes_before_what_is_wrong_after_the_size_of_the_last_chunk() {
+    let bad = Some(CodecError::BadRequest(CODEC_ERROR));
+    for input in [
+      &b"5\r\nhello\r\n0\n\r\n"[..],
+      b"5\r\nhello\r\n0;x\n\r\n",
+      b"5\r\nhello\r\n0\r\nbad\r\n\r\n",
+      b"5\r\nhello\r\n0\r\nx y: 1\r\n\r\n",
+    ] {
+      for at_once in [true, false] {
+        let d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+        assert_eq!(read(d, input, at_once), (b"hello".to_vec(), false, bad));
+      }
+    }
+    // What is wrong before that size takes the body read with it.
+    let d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    assert_eq!(
+      read(d, b"5\r\nhello\r\nzz\r\n", true),
+      (Vec::new(), false, bad)
+    );
+  }
+
+  /// Trailers take the bytes a head may take at most, and those that are kept are as many as a
+  /// head may have headers at most. Those that are not kept are not counted.
+  #[test]
+  fn trailers_are_bounded() {
+    let too_large = Some(CodecError::HeadersTooLarge("http1.headers_too_large"));
+    let too_many = Some(CodecError::HeadersTooLarge("http1.too_many_headers"));
+    let with = |trailers: &str| format!("2\r\nok\r\n0\r\n{trailers}\r\n").into_bytes();
+    let padded = |n: usize| {
+      with(&format!(
+        "x-t: {}\r\n",
+        "a".repeat(n - "x-t: \r\n\r\n".len())
+      ))
+    };
+    let ok = (b"ok".to_vec(), true, None);
+    for keep in [true, false] {
+      for at_once in [true, false] {
+        let d = || {
+          BodyDecoder::new(Framing::Chunked, keep)
+            .unwrap()
+            .bounded(64, 3)
+        };
+        assert_eq!(read(d(), &padded(64), at_once), ok, "{keep} {at_once}");
+        assert_eq!(
+          read(d(), &padded(65), at_once),
+          (b"ok".to_vec(), false, too_large),
+          "{keep} {at_once}"
+        );
+        // Trailers that never end are refused once they are too many bytes.
+        let endless = with(&"x-t: 1\r\n".repeat(20));
+        let endless = &endless[.. endless.len() - 2];
+        assert_eq!(read(d(), endless, at_once).2, too_large);
+        assert_eq!(read(d(), &with(&"a: 1\r\n".repeat(3)), at_once), ok);
+        let four = read(d(), &with(&"a: 1\r\n".repeat(4)), at_once);
+        if keep {
+          assert_eq!(four, (b"ok".to_vec(), false, too_many));
+        } else {
+          assert_eq!(four, ok);
+        }
+      }
+    }
+    // More trailers than are read without a list of their own.
+    let many = with(&"a: 1\r\n".repeat(STACK_TRAILERS + 50));
+    let d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+    assert_eq!(read(d, &many, true), ok);
+    let d = BodyDecoder::new(Framing::Chunked, true)
+      .unwrap()
+      .bounded(usize::MAX, STACK_TRAILERS + 50);
+    assert_eq!(read(d, &many, true), ok);
+    let d = BodyDecoder::new(Framing::Chunked, true)
+      .unwrap()
+      .bounded(usize::MAX, STACK_TRAILERS + 49);
+    assert_eq!(read(d, &many, true), (b"ok".to_vec(), false, too_many));
   }
 
   #[test]

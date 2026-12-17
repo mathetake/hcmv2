@@ -4126,8 +4126,182 @@ fn upstream_http2_cases() -> Vec<Case> {
   ]
 }
 
+/// Chunked bodies whose lines are not as they should be, each in a request and in the response of
+/// an upstream.
+fn chunk_cases() -> Vec<(&'static str, Vec<Step>)> {
+  let long_extension = format!("5;{}\r\nhello\r\n0\r\n\r\n", "a".repeat(70_000));
+  let bodies: [(&str, &str, &[u8]); 22] = [
+    (
+      "request_trailer_without_a_colon",
+      "upstream_trailer_without_a_colon",
+      b"5\r\nhello\r\n0\r\nbad\r\n\r\n",
+    ),
+    (
+      "request_trailer_with_a_space_in_its_name",
+      "upstream_trailer_with_a_space_in_its_name",
+      b"5\r\nhello\r\n0\r\nx y: 1\r\n\r\n",
+    ),
+    (
+      "request_last_chunk_extension_with_a_line_feed",
+      "upstream_last_chunk_extension_with_a_line_feed",
+      b"5\r\nhello\r\n0;x\n\r\n",
+    ),
+    (
+      "request_chunk_size_bad_after_a_chunk",
+      "upstream_chunk_size_bad_after_a_chunk",
+      b"5\r\nhello\r\nzz\r\n",
+    ),
+    (
+      "request_chunk_extension_with_a_line_feed",
+      "upstream_chunk_extension_with_a_line_feed",
+      b"5;x\nABCDE\r\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_size_ends_with_a_line_feed",
+      "upstream_chunk_size_ends_with_a_line_feed",
+      b"5\nhello\r\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_without_its_end",
+      "upstream_chunk_without_its_end",
+      b"5\r\nhello0\r\n\r\n",
+    ),
+    (
+      "request_chunk_with_more_than_its_size",
+      "upstream_chunk_with_more_than_its_size",
+      b"5\r\nhello!!\r\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_ends_with_a_line_feed",
+      "upstream_chunk_ends_with_a_line_feed",
+      b"5\r\nhello\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_size_empty",
+      "upstream_chunk_size_empty",
+      b"\r\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_size_of_an_extension_alone",
+      "upstream_chunk_size_of_an_extension_alone",
+      b";x\r\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_size_then_words",
+      "upstream_chunk_size_then_words",
+      b"5 12312\r\nhello\r\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_size_with_many_zeros",
+      "upstream_chunk_size_with_many_zeros",
+      b"00000000000000005\r\nhello\r\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_size_after_a_space",
+      "upstream_chunk_size_after_a_space",
+      b" 5\r\nhello\r\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_size_too_large",
+      "upstream_chunk_size_too_large",
+      b"FFFFFFFFFFFFFFFF0\r\nhello\r\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_extension_with_a_carriage_return",
+      "upstream_chunk_extension_with_a_carriage_return",
+      b"5;a\rX\r\nhello\r\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_extension_quoted",
+      "upstream_chunk_extension_quoted",
+      b"5\t;x=\"a\\\"b\";y\r\nhello\r\n0\r\n\r\n",
+    ),
+    (
+      "request_chunk_extension_empty",
+      "upstream_chunk_extension_empty",
+      b"5;\r\nhello\r\n0;\r\n\r\n",
+    ),
+    (
+      "request_chunk_extension_long",
+      "upstream_chunk_extension_long",
+      long_extension.as_bytes(),
+    ),
+    (
+      "request_last_chunk_ends_with_a_line_feed",
+      "upstream_last_chunk_ends_with_a_line_feed",
+      b"5\r\nhello\r\n0\n\r\n",
+    ),
+    (
+      "request_chunked_body_ends_with_a_line_feed",
+      "upstream_chunked_body_ends_with_a_line_feed",
+      b"5\r\nhello\r\n0\r\n\n",
+    ),
+    (
+      "request_chunk_size_in_upper_case",
+      "upstream_chunk_size_in_upper_case",
+      b"A\r\nhelloworld\r\n00\r\n\r\n",
+    ),
+  ];
+  let mut cases = Vec::new();
+  // Trailers at the most bytes that a head may have and a byte past it, and more of them than a
+  // head may have headers.
+  let trailers_of = |n: usize| {
+    let pad = "a".repeat(n - "x-t: \r\n\r\n".len());
+    let post = format!(
+      "POST /echo HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: \
+       chunked\r\n\r\n5\r\nhello\r\n0\r\nx-t: {pad}\r\n\r\n"
+    );
+    vec![Step::new(post.as_bytes()), get("/")]
+  };
+  cases.push(("request_trailers_of_the_most_bytes", trailers_of(60 * 1024)));
+  cases.push((
+    "request_trailers_of_too_many_bytes",
+    trailers_of(60 * 1024 + 1),
+  ));
+  let many = format!(
+    "POST /echo HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: \
+     chunked\r\n\r\n5\r\nhello\r\n0\r\n{}\r\n",
+    "x-t: 1\r\n".repeat(120)
+  );
+  cases.push((
+    "request_more_trailers_than_headers_may_be",
+    vec![Step::new(many.as_bytes()), get("/")],
+  ));
+  for (name, path) in [
+    ("upstream_head_of_the_most_bytes", "/head-of/81920"),
+    ("upstream_head_of_too_many_bytes", "/head-of/81921"),
+    ("upstream_head_of_60_kib", "/head-of/61440"),
+    ("upstream_head_of_60_kib_and_a_byte", "/head-of/61441"),
+    ("upstream_headers_of_the_most", "/headers/100"),
+    ("upstream_headers_too_many", "/headers/101"),
+    ("upstream_trailers_of_the_most_bytes", "/trailers-of/81920"),
+    ("upstream_trailers_of_too_many_bytes", "/trailers-of/81921"),
+    ("upstream_trailers_of_60_kib", "/trailers-of/61440"),
+    (
+      "upstream_trailers_of_60_kib_and_a_byte",
+      "/trailers-of/61441",
+    ),
+    (
+      "upstream_more_trailers_than_headers_may_be",
+      "/trailers/120",
+    ),
+  ] {
+    cases.push((name, vec![get(path), get("/")]));
+  }
+  for (request, upstream, body) in bodies {
+    let mut post =
+      b"POST /echo HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    post.extend_from_slice(body);
+    cases.push((request, vec![Step::new(&post), get("/")]));
+    let hex: String = body.iter().map(|b| format!("{b:02x}")).collect();
+    cases.push((upstream, vec![get(&format!("/chunks/{hex}")), get("/")]));
+  }
+  cases
+}
+
 fn cases() -> Vec<(&'static str, Vec<Step>)> {
   let mut cases = routing_cases();
+  cases.extend(chunk_cases());
   cases.extend(body_cases());
   cases.extend(buffer_limit_cases());
   cases.extend(upgrade_cases());

@@ -22,6 +22,9 @@ use std::collections::VecDeque;
 
 pub const DEFAULT_MAX_HEADERS: usize = 100;
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 60 * 1024;
+/// The most bytes the head of a response may take, and its trailers: Envoy's
+/// `MAX_RESPONSE_HEADERS_KB` of an HTTP/1 client codec.
+const MAX_RESPONSE_HEADER_BYTES: usize = 80 * 1024;
 
 /// `Http1Settings`: the HCM's `http_protocol_options`, as the downstream codec applies them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -721,6 +724,7 @@ impl Http1Server {
       Some(BodyDecoder::raw())
     } else {
       BodyDecoder::new(framing, self.settings.enable_trailers)
+        .map(|d| d.bounded(self.max_header_bytes, self.max_headers))
     };
     self.pending.push_back(ServerEvent::Headers {
       stream: id,
@@ -1443,14 +1447,16 @@ impl Http1Client {
             &self.buf
           };
           let consumed = match resp.parse(input) {
-            Ok(httparse::Status::Complete(n)) => n,
-            Ok(httparse::Status::Partial) => {
+            Ok(httparse::Status::Complete(n)) if n <= MAX_RESPONSE_HEADER_BYTES => n,
+            Ok(httparse::Status::Partial) if input.len() <= MAX_RESPONSE_HEADER_BYTES => {
               if self.eof {
                 // Envoy's codec reports a close in a response head as a protocol error.
                 return self.fail(CodecError::BadRequest("upstream.codec_error"));
               }
               return false;
             },
+            // A head of more bytes than a response's may take.
+            Ok(_) => return self.fail(CodecError::BadRequest("upstream.codec_error")),
             Err(_) => return self.fail(CodecError::BadRequest("upstream.codec_error")),
           };
           let status = u32::from(resp.code.unwrap_or(0));
@@ -1538,7 +1544,8 @@ impl Http1Client {
             } else {
               headers.has_token(b"connection", b"keep-alive")
             };
-          let decoder = BodyDecoder::new(framing, self.enable_trailers);
+          let decoder = BodyDecoder::new(framing, self.enable_trailers)
+            .map(|d| d.bounded(MAX_RESPONSE_HEADER_BYTES, self.max_headers));
           self.pending.push_back(ClientEvent::Headers {
             headers,
             end_stream: decoder.is_none(),
