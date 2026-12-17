@@ -4495,14 +4495,20 @@ fn read_chunked(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Vec<u8>, Stri
       }
     };
     if size == 0 {
-      // No trailers are expected; the last chunk ends with an empty line.
-      while buf.len() < 2 {
-        if !more(conn, buf)? {
+      // Trailers, if any, then an empty line. They are kept after the body as they came.
+      loop {
+        if let Some(end) = buf.windows(2).position(|w| w == b"\r\n") {
+          let line: Vec<u8> = buf.drain(.. end + 2).collect();
+          if end == 0 {
+            return Ok(body);
+          }
+          body.extend_from_slice(b"<trailer ");
+          body.extend_from_slice(&line[.. end]);
+          body.push(b'>');
+        } else if !more(conn, buf)? {
           return Err("<closed in last chunk>".to_string());
         }
       }
-      buf.drain(.. 2);
-      return Ok(body);
     }
     while buf.len() < size + 2 {
       if !more(conn, buf)? {

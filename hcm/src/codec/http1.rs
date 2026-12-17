@@ -1019,7 +1019,6 @@ impl ServerCodec for Http1Server {
       self.response_framing,
       trailers,
       self.settings.enable_trailers,
-      self.settings.proper_case_header_keys,
       out,
     );
   }
@@ -1264,13 +1263,7 @@ impl Http1Client {
   }
 
   pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {
-    body::encode_trailers(
-      self.request_framing,
-      trailers,
-      self.enable_trailers,
-      false,
-      out,
-    );
+    body::encode_trailers(self.request_framing, trailers, self.enable_trailers, out);
   }
 
   pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
@@ -1899,7 +1892,8 @@ mod tests {
     t.add(b"x-t", b"1");
     let mut out = Vec::new();
     s.encode_trailers(1, &t, &mut out);
-    assert_eq!(out, b"0\r\nX-T: 1\r\n\r\n");
+    // Envoy's codec formats no trailer.
+    assert_eq!(out, b"0\r\nx-t: 1\r\n\r\n");
   }
 
   #[test]

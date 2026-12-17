@@ -6432,6 +6432,10 @@ fn http1_option_cases() -> Vec<Case> {
       )],
     ),
     ("proper_case", vec![get("/repeated"), get("/chunked")]),
+    (
+      "proper_case_not_of_trailers",
+      vec![req("/h2/trailers", "Host: grpc-web.example.com\r\n")],
+    ),
   ]
 }
 

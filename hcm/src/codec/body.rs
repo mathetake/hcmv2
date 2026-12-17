@@ -459,14 +459,9 @@ pub fn encode_data_owned(framing: Framing, data: Vec<u8>, end_stream: bool, out:
 
 /// Encodes trailers, which end the message. They are only representable with chunked framing.
 /// Unless `enabled`, they end the body without being sent, as Envoy does without
-/// `enable_trailers`.
-pub fn encode_trailers(
-  framing: Framing,
-  trailers: &HeaderMap,
-  enabled: bool,
-  proper_case: bool,
-  out: &mut Vec<u8>,
-) {
+/// `enable_trailers`. Their keys are written as they are, whatever the format of header keys:
+/// Envoy's codec formats no trailer.
+pub fn encode_trailers(framing: Framing, trailers: &HeaderMap, enabled: bool, out: &mut Vec<u8>) {
   if !enabled {
     return encode_data(framing, &[], true, out);
   }
@@ -475,7 +470,7 @@ pub fn encode_trailers(
   }
   out.extend_from_slice(b"0\r\n");
   for (k, v) in trailers.iter() {
-    write_header(out, k, v, proper_case);
+    write_header(out, k, v, false);
   }
   out.extend_from_slice(b"\r\n");
 }
@@ -851,16 +846,16 @@ mod tests {
     let mut out = Vec::new();
     let mut t = HeaderMap::new();
     t.add(b"a", b"b");
-    encode_trailers(Framing::Chunked, &t, true, false, &mut out);
+    encode_trailers(Framing::Chunked, &t, true, &mut out);
     assert_eq!(out, b"0\r\na: b\r\n\r\n");
 
     let mut out = Vec::new();
-    encode_trailers(Framing::Chunked, &t, false, false, &mut out);
+    encode_trailers(Framing::Chunked, &t, false, &mut out);
     assert_eq!(out, b"0\r\n\r\n");
 
     let mut out = Vec::new();
-    encode_trailers(Framing::Length(1), &t, true, false, &mut out);
-    encode_trailers(Framing::Length(1), &t, false, false, &mut out);
+    encode_trailers(Framing::Length(1), &t, true, &mut out);
+    encode_trailers(Framing::Length(1), &t, false, &mut out);
     encode_data(Framing::None, b"x", true, &mut out);
     assert!(out.is_empty());
     encode_data(Framing::Length(1), b"x", true, &mut out);
