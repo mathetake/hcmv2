@@ -2107,15 +2107,9 @@ fn log_level(level: u32) -> Option<abi::envoy_dynamic_module_type_log_level> {
     .copied()
 }
 
-/// # Safety
-/// `message` points at `message.length` readable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_log(level: u32, message: ModuleBuffer) {
-  if let Some(level) = log_level(level) {
-    abi::envoy_dynamic_module_callback_log(level, message);
-  }
-}
-
+/// The log callback. The ABI's deprecated `callback_log`, which reports no source location, is not
+/// defined.
+///
 /// # Safety
 /// `message` and `source_file` point at as many readable bytes as their lengths.
 #[no_mangle]
@@ -3422,14 +3416,12 @@ mod tests {
   fn log_callbacks_forward_valid_levels_only() {
     let before = envoy_stubs::LOGGED.load(std::sync::atomic::Ordering::SeqCst);
     unsafe {
-      envoy_dynamic_module_v2_callback_log(2, buf(b"a"));
-      envoy_dynamic_module_v2_callback_log(99, buf(b"b"));
       envoy_dynamic_module_v2_callback_log_v2(4, buf(b"c"), buf(b"f.rs"), 1);
       envoy_dynamic_module_v2_callback_log_v2(99, buf(b"d"), buf(b"f.rs"), 1);
     }
     assert_eq!(
       envoy_stubs::LOGGED.load(std::sync::atomic::Ordering::SeqCst) - before,
-      2
+      1
     );
     assert!(envoy_dynamic_module_v2_callback_log_enabled(3));
     assert!(!envoy_dynamic_module_v2_callback_log_enabled(1));
@@ -5590,14 +5582,6 @@ mod envoy_stubs {
   use std::sync::atomic::{AtomicUsize, Ordering};
 
   pub static LOGGED: AtomicUsize = AtomicUsize::new(0);
-
-  #[no_mangle]
-  extern "C" fn envoy_dynamic_module_callback_log(
-    _level: abi::envoy_dynamic_module_type_log_level,
-    _message: ModuleBuffer,
-  ) {
-    LOGGED.fetch_add(1, Ordering::SeqCst);
-  }
 
   #[no_mangle]
   extern "C" fn envoy_dynamic_module_callback_log_v2(
