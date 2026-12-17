@@ -34,16 +34,16 @@ const PSEUDO: u32 = 0x80;
 /// that share a prefix, mostly differ in one of them, and a lookup among them then reads no name
 /// but its own.
 #[inline]
-fn tag_of(name: &[u8]) -> u32 {
+const fn tag_of(name: &[u8]) -> u32 {
   debug_assert!(name.len() < 1 << 24);
-  let Some((&first, &last)) = name.first().zip(name.last()) else {
+  if name.is_empty() {
     return 0;
-  };
+  }
+  let (first, middle, last) = (name[0], name[name.len() / 2], name[name.len() - 1]);
   // A letter's two cases differ in this bit alone, and the names compared are in either case.
-  let fold = |b: u8| b | 0x20;
-  let mix = fold(first) ^ fold(last).rotate_left(3) ^ fold(name[name.len() / 2]).rotate_left(5);
+  let mix = (first | 0x20) ^ (last | 0x20).rotate_left(3) ^ (middle | 0x20).rotate_left(5);
   let pseudo = if first == b':' { PSEUDO } else { 0 };
-  (name.len() as u32) << 8 | pseudo | u32::from(mix & 0x7f)
+  (name.len() as u32) << 8 | pseudo | (mix & 0x7f) as u32
 }
 
 /// The bit of [`HeaderMap`]'s `present` for names with `tag`.
@@ -313,7 +313,10 @@ impl HeaderMap {
   /// Whether `e` is the header `key` names, in any case.
   #[inline]
   fn matches(&self, e: &Entry, tag: u32, key: &[u8]) -> bool {
-    e.tag == tag && self.key_of(e).eq_ignore_ascii_case(key)
+    e.tag == tag && {
+      let name = self.key_of(e);
+      name == key || name.eq_ignore_ascii_case(key)
+    }
   }
 
   fn key_of(&self, e: &Entry) -> &[u8] {
@@ -348,7 +351,9 @@ impl HeaderMap {
   fn push_bytes(&mut self, key: &[u8], value: &[u8]) -> Entry {
     let start = self.data.len();
     self.room(key.len() + value.len());
-    self.data.extend(key.iter().map(u8::to_ascii_lowercase));
+    // The name is copied, then lower-cased where it is, several bytes at a time.
+    crate::append::append(&mut self.data, key);
+    self.data[start ..].make_ascii_lowercase();
     crate::append::append(&mut self.data, value);
     Entry {
       key: start as u32,
@@ -475,7 +480,7 @@ impl HeaderMap {
 
   /// Adds a request header, joining repeated values of headers Envoy keeps inline.
   pub fn add_request_header(&mut self, key: &[u8], value: &[u8]) {
-    if is_inline(INLINE_REQUEST_HEADERS, key) {
+    if INLINE_REQUEST.has(key) {
       self.add_inline(key, value);
     } else {
       self.add(key, value);
@@ -484,7 +489,7 @@ impl HeaderMap {
 
   /// Adds a response header, joining repeated values of headers Envoy keeps inline.
   pub fn add_response_header(&mut self, key: &[u8], value: &[u8]) {
-    if is_inline(INLINE_RESPONSE_HEADERS, key) {
+    if INLINE_RESPONSE.has(key) {
       self.add_inline(key, value);
     } else {
       self.add(key, value);
@@ -662,6 +667,42 @@ fn is_inline(list: &[&str], key: &[u8]) -> bool {
     .binary_search_by(|n| n.bytes().cmp(key.iter().map(u8::to_ascii_lowercase)))
     .is_ok()
 }
+
+/// A sorted list of names with the bits of their tags, by which a key that is none of them is
+/// mostly told without a search.
+struct Names {
+  names: &'static [&'static str],
+  tags: [u64; 4],
+}
+
+impl Names {
+  const fn new(names: &'static [&'static str]) -> Self {
+    let mut tags = [0; 4];
+    let mut i = 0;
+    while i < names.len() {
+      let slot = Self::slot(names[i].as_bytes());
+      tags[slot >> 6] |= 1 << (slot & 63);
+      i += 1;
+    }
+    Self { names, tags }
+  }
+
+  /// One of 256 bits for the tag of `key`.
+  #[inline]
+  const fn slot(key: &[u8]) -> usize {
+    (tag_of(key).wrapping_mul(0x9E37_79B9) >> 24) as usize
+  }
+
+  /// Whether `key`, in any case, is one of the names.
+  #[inline]
+  fn has(&self, key: &[u8]) -> bool {
+    let slot = Self::slot(key);
+    self.tags[slot >> 6] & (1 << (slot & 63)) != 0 && is_inline(self.names, key)
+  }
+}
+
+static INLINE_REQUEST: Names = Names::new(INLINE_REQUEST_HEADERS);
+static INLINE_RESPONSE: Names = Names::new(INLINE_RESPONSE_HEADERS);
 
 /// The request headers Envoy keeps inline: its built-in ones and those its extensions register
 /// with `RegisterCustomInlineHeader`. Sorted.
