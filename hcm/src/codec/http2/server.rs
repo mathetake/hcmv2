@@ -1732,27 +1732,62 @@ fn valid_authority(s: &[u8]) -> bool {
 fn path_of(p: &[u8]) -> Option<&[u8]> {
   let mut end = p.len();
   let mut query = false;
-  let mut high = false;
+  let mut high = 0;
   for (i, &b) in p.iter().enumerate() {
-    match b {
-      b'#' => {
+    let kind = PATH_BYTES[usize::from(b)];
+    // Most bytes are plain, or high ones to check once the path's end is known.
+    if kind <= HIGH {
+      high |= kind;
+      continue;
+    }
+    match kind {
+      FRAGMENT => {
         end = i;
         break;
       },
-      b'?' if !query => query = true,
-      0x7f ..= 0xff => high = true,
-      0x21 | 0x24 ..= 0x3b | 0x3d | 0x40 ..= 0x5f | 0x61 ..= 0x7a | 0x7c | 0x7e => {},
-      b'"' | b'{' | b'}' if !query => {},
-      b'?' | 0x3c | 0x3e | 0x60 | 0x7b | 0x7d | b'"' if query => {},
+      QUERY => query = true,
+      IN_QUERY if query => {},
       _ => return None,
     }
   }
   let p = &p[.. end];
-  if high && std::str::from_utf8(p).is_err() {
+  if high != 0 && std::str::from_utf8(p).is_err() {
     return None;
   }
   Some(p)
 }
+
+/// A byte the `http` crate takes anywhere in a path and query.
+const PLAIN: u8 = 0;
+/// A byte of a UTF-8 sequence, or `0x7f`.
+const HIGH: u8 = 1;
+/// `?`, which starts the query and is taken within it.
+const QUERY: u8 = 2;
+/// A byte that is taken only within the query.
+const IN_QUERY: u8 = 3;
+/// `#`, which ends the path and query.
+const FRAGMENT: u8 = 4;
+/// A byte that is not taken.
+const NOT_TAKEN: u8 = 5;
+
+/// What each byte is to [`path_of`].
+static PATH_BYTES: [u8; 256] = {
+  let mut kinds = [NOT_TAKEN; 256];
+  let mut b = 0;
+  while b < 256 {
+    kinds[b] = match b as u8 {
+      b'#' => FRAGMENT,
+      b'?' => QUERY,
+      0x7f ..= 0xff => HIGH,
+      0x21 | 0x24 ..= 0x3b | 0x3d | 0x40 ..= 0x5f | 0x61 ..= 0x7a | 0x7c | 0x7e => PLAIN,
+      b'"' | b'{' | b'}' => PLAIN,
+      0x3c | 0x3e | 0x60 => IN_QUERY,
+      _ => NOT_TAKEN,
+    };
+    b += 1;
+  }
+  kinds
+};
 
 const METHOD: usize = 0;
 const SCHEME: usize = 1;
@@ -3663,6 +3698,46 @@ mod tests {
     };
     assert_eq!(pieces(&first), [("hel".to_string(), false, true)]);
     assert_eq!(pieces(&second), [("loworld".to_string(), true, false)]);
+  }
+
+  #[test]
+  fn a_path_is_taken_as_each_of_its_bytes_is() {
+    // What a byte is to the `http` crate before the query and within it.
+    let taken = |b: u8, query: bool| match b {
+      0x7f ..= 0xff => true,
+      0x21 | 0x24 ..= 0x3b | 0x3d | 0x40 ..= 0x5f | 0x61 ..= 0x7a | 0x7c | 0x7e => true,
+      b'"' | b'{' | b'}' => true,
+      b'?' => true,
+      0x3c | 0x3e | 0x60 => query,
+      _ => false,
+    };
+    for b in 0 ..= 255u8 {
+      for query in [false, true] {
+        let mut path = if query {
+          b"/p?q".to_vec()
+        } else {
+          b"/p".to_vec()
+        };
+        path.push(b);
+        path.extend_from_slice(b"z?y");
+        let expected = if b == b'#' {
+          Some(&path[.. path.len() - 4])
+        } else if taken(b, query) && std::str::from_utf8(&path).is_ok() {
+          Some(&path[..])
+        } else {
+          None
+        };
+        assert_eq!(path_of(&path), expected, "{b:#x} {query}");
+      }
+    }
+    // High bytes are taken as UTF-8, up to a fragment.
+    assert_eq!(
+      path_of("/caf\u{e9}?\u{e9}".as_bytes()),
+      Some("/caf\u{e9}?\u{e9}".as_bytes())
+    );
+    assert_eq!(path_of(b"/a#\xff"), Some(&b"/a"[..]));
+    assert_eq!(path_of(b"/a\xff#"), None);
+    assert_eq!(path_of(b""), Some(&b""[..]));
   }
 
   #[test]
