@@ -45,9 +45,10 @@ const CERTS: &[(&str, &str)] = &[
 /// - `/truncated`: half of a response body, then closes.
 /// - `/partial-head`: part of a response head, then closes.
 /// - `/bad-chunk`: a response with a malformed chunk, then closes.
-/// - `/bad-length`, `/two-lengths`, `/length-and-chunked`, `/coded`: 200 with a `content-length`
-///   that is not a number, with two that differ, with one and `transfer-encoding: chunked`, and
-///   with `transfer-encoding: gzip`. With `-304` after it, each is a 304 with the same headers.
+/// - `/bad-length`, `/two-lengths`, `/equal-lengths`, `/length-and-chunked`, `/coded`: 200 with a
+///   `content-length` that is not a number, with two that differ, with two that are equal, with one
+///   and `transfer-encoding: chunked`, and with `transfer-encoding: gzip`. With `-304` after it,
+///   each is a 304 with the same headers.
 /// - `/close`: 200 with `connection: close`, then closes.
 /// - `/extra`: 200 followed by bytes that are not a response.
 /// - `/repeated`: 200 with repeated headers, some of which Envoy keeps inline.
@@ -517,16 +518,19 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       "/extra" => b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokjunk".to_vec(),
       "/bad-length"
       | "/two-lengths"
+      | "/equal-lengths"
       | "/length-and-chunked"
       | "/coded"
       | "/bad-length-304"
       | "/two-lengths-304"
+      | "/equal-lengths-304"
       | "/length-and-chunked-304"
       | "/coded-304" => {
         let not_modified = path.ends_with("-304");
         let (headers, body) = match path.trim_end_matches("-304") {
           "/bad-length" => ("content-length: -1\r\n", ""),
           "/two-lengths" => ("content-length: 1\r\ncontent-length: 2\r\n", "ok"),
+          "/equal-lengths" => ("content-length: 2\r\ncontent-length: 2\r\n", "ok"),
           "/length-and-chunked" => (
             "content-length: 2\r\ntransfer-encoding: chunked\r\n",
             "2\r\nok\r\n0\r\n\r\n",

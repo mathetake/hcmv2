@@ -148,19 +148,15 @@ fn request_or_response_framing(
     }
     return Ok(Some(Framing::Chunked));
   }
-  if !cl.is_empty() {
-    let mut length = None;
-    for v in cl {
-      let parsed =
-        parse_content_length(v).ok_or(CodecError::BadRequest("http1.invalid_content_length"))?;
-      if length.is_some_and(|l| l != parsed) {
-        return Err(CodecError::BadRequest("http1.invalid_content_length"));
-      }
-      length = Some(parsed);
-    }
-    return Ok(length.map(Framing::Length));
+  // Envoy's codec refuses a message with more than one length, the same one twice too, and one
+  // whose length is not a number, as its parser's own errors.
+  match cl[..] {
+    [] => Ok(None),
+    [one] => parse_content_length(one)
+      .map(|n| Some(Framing::Length(n)))
+      .ok_or(CodecError::BadRequest("http1.codec_error")),
+    _ => Err(CodecError::BadRequest("http1.codec_error")),
   }
-  Ok(None)
 }
 
 /// `Http::Utility::sanitizeConnectionHeader`: removes the headers that `connection` nominates,
@@ -236,16 +232,11 @@ fn sanitize_connection_header(headers: &mut HeaderMap) -> bool {
   true
 }
 
-/// Whether the `content-length` headers all say the same, without `transfer-encoding`.
+/// Whether there is one `content-length` header, and no `transfer-encoding`.
 fn one_length(headers: &HeaderMap) -> bool {
-  let lengths = headers.get_all_inline(b"content-length");
   // Headers of one name may have come joined with commas.
-  let mut each = lengths
-    .iter()
-    .flat_map(|l| l.split(|b| *b == b','))
-    .map(<[u8]>::trim_ascii);
-  let first = each.next();
-  !headers.contains(b"transfer-encoding") && each.all(|l| Some(l) == first)
+  let lengths = headers.get_all_inline(b"content-length");
+  !headers.contains(b"transfer-encoding") && lengths.len() == 1 && !lengths[0].contains(&b',')
 }
 
 fn parse_content_length(v: &[u8]) -> Option<u64> {
@@ -1511,12 +1502,8 @@ impl Http1Client {
           let framing = match request_or_response_framing(&headers, false) {
             // No body follows, but Envoy's codec reads the headers that frame one all the same,
             Ok(_) if is_head || status == 204 || status == 304 => Framing::None,
-            // but for the length of a 304, which it does not read as a number.
-            Err(CodecError::BadRequest("http1.invalid_content_length"))
-              if status == 304 && one_length(&headers) =>
-            {
-              Framing::None
-            },
+            // but for the one length of a 304, which it does not read as a number.
+            Err(_) if status == 304 && one_length(&headers) => Framing::None,
             Ok(Some(f)) => f,
             Ok(None) => Framing::UntilClose,
             Err(e) => return self.fail(e),
@@ -3060,6 +3047,12 @@ mod tests {
         b"POST / HTTP/1.1\r\ncontent-length: 1\r\ncontent-length: 2\r\n\r\n",
         400,
       ),
+      // The same length twice is refused too, as Envoy's codec refuses it.
+      (
+        b"POST / HTTP/1.1\r\ncontent-length: 2\r\ncontent-length: 2\r\n\r\nab",
+        400,
+      ),
+      (b"POST / HTTP/1.1\r\ncontent-length: 2, 2\r\n\r\nab", 400),
       (
         b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
         400,
@@ -3556,8 +3549,12 @@ mod tests {
   #[test]
   fn a_response_without_a_body_is_refused_for_its_framing_headers() {
     let two = "content-length: 1\r\ncontent-length: 2\r\n";
+    let twice = "content-length: 2\r\ncontent-length: 2\r\n";
     let both = "content-length: 1\r\ntransfer-encoding: chunked\r\n";
     for (method, status, headers, refused) in [
+      ("GET", "200 OK", twice, true),
+      ("HEAD", "200 OK", twice, true),
+      ("GET", "304 Not Modified", twice, true),
       ("HEAD", "200 OK", "content-length: -1\r\n", true),
       ("HEAD", "200 OK", "content-length: abc\r\n", true),
       ("HEAD", "200 OK", two, true),
@@ -4006,7 +4003,7 @@ mod tests {
         ),
         (
           b"CONNECT a.com:80 HTTP/1.1\r\nContent-Length: x\r\n\r\n",
-          CodecError::BadRequest("http1.invalid_content_length"),
+          CodecError::BadRequest("http1.codec_error"),
         ),
         (
           b"CONNECT a.com:80 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",

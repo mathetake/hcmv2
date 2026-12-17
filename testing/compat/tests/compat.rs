@@ -4262,6 +4262,47 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
         Step::new(b"zz\r\n"),
       ],
     ),
+    (
+      "request_two_equal_lengths",
+      vec![
+        Step::new(
+          b"POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\nContent-Length: \
+            2\r\n\r\nab",
+        ),
+        get("/"),
+      ],
+    ),
+    (
+      "request_two_lengths",
+      vec![Step::new(
+        b"POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\nContent-Length: \
+          3\r\n\r\nabc",
+      )],
+    ),
+    (
+      "request_bad_length",
+      vec![Step::new(
+        b"POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: abc\r\n\r\nab",
+      )],
+    ),
+    (
+      "connect_with_a_bad_length",
+      vec![Step::new(
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: x\r\n\r\n",
+      )],
+    ),
+    (
+      "connect_with_a_length",
+      vec![Step::new(
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 1\r\n\r\nx",
+      )],
+    ),
+    (
+      "request_joined_lengths",
+      vec![Step::new(
+        b"POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2, 2\r\n\r\nab",
+      )],
+    ),
     ("upstream_reset", vec![get("/reset"), get("/")]),
     (
       "upstream_malformed_response",
@@ -4275,6 +4316,18 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
     ("upstream_bad_chunk", vec![get("/bad-chunk")]),
     ("upstream_bad_length", vec![get("/bad-length"), get("/")]),
     ("upstream_two_lengths", vec![get("/two-lengths"), get("/")]),
+    (
+      "upstream_equal_lengths",
+      vec![get("/equal-lengths"), get("/")],
+    ),
+    (
+      "upstream_equal_lengths_to_head",
+      vec![head("/equal-lengths"), get("/")],
+    ),
+    (
+      "upstream_equal_lengths_of_304",
+      vec![get("/equal-lengths-304"), get("/")],
+    ),
     (
       "upstream_length_and_chunked",
       vec![get("/length-and-chunked"), get("/")],
