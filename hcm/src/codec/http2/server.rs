@@ -2018,6 +2018,7 @@ impl TrailerSink {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::codec::random::one;
 
   #[test]
   fn a_value_is_valid_without_control_characters_but_tab_wherever_they_are() {
@@ -3768,11 +3769,6 @@ mod tests {
     assert_eq!(path_of(b"/a#\xff"), Some(&b"/a"[..]));
     assert_eq!(path_of(b"/a\xff#"), None);
     assert_eq!(path_of(b""), Some(&b""[..]));
-  }
-
-  /// One of `of`.
-  fn one<T: Copy>(rnd: &mut impl FnMut() -> u64, of: &[T]) -> T {
-    of[(rnd() % of.len() as u64) as usize]
   }
 
   /// A header block at random: mostly a request's, well formed or nearly.

@@ -1717,6 +1717,7 @@ impl Drop for Http2Client {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::codec::random::one;
 
   const BAD: ClientEvent = ClientEvent::Error(CodecError::BadRequest("http2.protocol_error"));
 
@@ -2833,11 +2834,6 @@ mod tests {
       assert_eq!(events(&mut c), [BAD]);
       assert!(kinds(&c.take_output().into_vec()).contains(&(GOAWAY, 0)));
     }
-  }
-
-  /// One of `of`.
-  fn one<T: Copy>(rnd: &mut impl FnMut() -> u64, of: &[T]) -> T {
-    of[(rnd() % of.len() as u64) as usize]
   }
 
   /// How far a server is with a stream's response.

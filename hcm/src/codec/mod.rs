@@ -6,6 +6,8 @@ pub mod body;
 mod hpack;
 pub mod http1;
 pub mod http2;
+#[cfg(test)]
+pub(crate) mod random;
 pub(crate) mod request_line;
 pub mod stream;
 pub mod upstream;
