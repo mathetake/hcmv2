@@ -884,6 +884,12 @@ impl Http1Server {
 
 impl ServerCodec for Http1Server {
   fn dispatch(&mut self, data: &[u8], end_stream: bool) {
+    if !self.kept.is_empty()
+      && matches!(self.state, ServerState::Head | ServerState::WaitResponse(_))
+    {
+      // What was kept of the reads past the body they came for came before `data`.
+      self.unkeep();
+    }
     if matches!(self.state, ServerState::Head) && !self.lent.is_empty() && !data.is_empty() {
       // A read in pieces: the head in what came before is read now, so that the body after it is
       // kept as it was read rather than copied.
@@ -2670,6 +2676,37 @@ mod tests {
     let events = drain(&mut s);
     s.settle();
     assert_eq!(request_path(&events), "/2");
+  }
+
+  /// A request that came while the body before it was not read is read before what comes after
+  /// it, as the client sent them.
+  #[test]
+  fn what_is_kept_is_read_before_what_comes_after_it() {
+    let mut s = Http1Server::default();
+    // The read goes away with the body in it not read, as while the connection waits for its
+    // upstream.
+    s.dispatch(
+      b"POST /1 HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nbody",
+      false,
+    );
+    assert!(matches!(
+      s.poll(),
+      Some(ServerEvent::Headers { stream: 1, .. })
+    ));
+    s.settle();
+    s.dispatch(b"GET /2 HTTP/1.1\r\nhost: h\r\n\r\n", false);
+    s.settle();
+    // The body is read, and more comes before the response ends.
+    drain(&mut s);
+    s.dispatch(b"GET /3 HTTP/1.1\r\n", false);
+    s.settle();
+    s.on_stream_complete(1);
+    let events = drain(&mut s);
+    s.settle();
+    assert_eq!(request_path(&events), "/2");
+    s.on_stream_complete(2);
+    s.dispatch(b"host: h\r\n\r\n", false);
+    assert_eq!(request_path(&drain(&mut s)), "/3");
   }
 
   #[test]

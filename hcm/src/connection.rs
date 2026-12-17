@@ -22208,4 +22208,35 @@ content-length: 10
       );
     }
   }
+
+  /// A request that the client sent while the upstream was not ready for the body before it is
+  /// served before what the client sends after it.
+  #[test]
+  fn a_pipelined_request_is_read_before_what_comes_after_it() {
+    let (mut c, _log) = connection(Behavior::Pass);
+    c.on_downstream_data(
+      b"POST /1 HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\nbody",
+      false,
+    );
+    c.on_downstream_data(b"GET /2 HTTP/1.1\r\nhost: h\r\n\r\n", false);
+    c.on_upstream_ready(1);
+    c.on_downstream_data(b"GET /3 HTTP/1.1\r\n", false);
+    let t = text(&c.on_upstream_data(1, OK, false));
+    assert_eq!(
+      t.last().map(String::as_str),
+      Some("CONNECT2:backend"),
+      "{t:?}"
+    );
+    let t = text(&c.on_upstream_ready(2));
+    assert!(t[0].starts_with("UP2:GET /2 HTTP/1.1\r\n"), "{t:?}");
+    c.on_downstream_data(b"host: h\r\n\r\n", false);
+    let t = text(&c.on_upstream_data(2, OK, false));
+    assert_eq!(
+      t.last().map(String::as_str),
+      Some("CONNECT3:backend"),
+      "{t:?}"
+    );
+    let t = text(&c.on_upstream_ready(3));
+    assert!(t[0].starts_with("UP3:GET /3 HTTP/1.1\r\n"), "{t:?}");
+  }
 }
