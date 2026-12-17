@@ -29,6 +29,7 @@ use envoy_types::pb::xds::r#type::matcher::v3::matcher::{
 use envoy_types::pb::xds::r#type::matcher::v3::string_matcher::MatchPattern as XdsPattern;
 use envoy_types::pb::xds::r#type::matcher::v3::{Matcher, StringMatcher as XdsStringMatcher};
 use prost::{Message, Name};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Adds a route of an action to the virtual host and returns its index.
@@ -54,6 +55,7 @@ pub struct Data<'a> {
   pub filter_state: Option<&'a FilterState>,
 }
 
+#[derive(PartialEq)]
 enum Input {
   /// `HttpRequestHeaderMatchInput`, by the lowercased header name.
   Header(Vec<u8>),
@@ -63,10 +65,10 @@ enum Input {
 
 impl Input {
   /// `DataInput::get`: the header's values joined, or the filter state object's serialization.
-  fn value(&self, data: Data) -> Option<Vec<u8>> {
+  fn value<'a>(&'a self, data: Data<'a>) -> Option<Cow<'a, [u8]>> {
     match self {
       Input::Header(name) => input_value(data.headers, name),
-      Input::FilterState(key) => data.filter_state?.serialized(key),
+      Input::FilterState(key) => data.filter_state?.serialized(key).map(Cow::Owned),
     }
   }
 }
@@ -180,16 +182,32 @@ impl MatchTree {
     let on_no_match = || resolve(self.on_no_match.as_ref(), data);
     match &self.kind {
       Kind::Any => on_no_match(),
-      Kind::List(matchers) => matchers
-        .iter()
-        .filter(|(p, _)| p.matches(data))
-        .find_map(|(_, o)| resolve(Some(o), data))
-        .or_else(on_no_match),
+      Kind::List(matchers) => {
+        // A predicate that reads the input that the one before it read takes what that one got:
+        // a list is often of one header.
+        let mut last: Option<(&Input, Option<Cow<[u8]>>)> = None;
+        for (p, on_match) in matchers {
+          let matches = match p {
+            Predicate::Single(input, m) => {
+              if !last.as_ref().is_some_and(|(read, _)| *read == input) {
+                last = Some((input, input.value(data)));
+              }
+              let value = last.as_ref().and_then(|(_, value)| value.as_deref());
+              value.is_some_and(|value| m.matches(value))
+            },
+            _ => p.matches(data),
+          };
+          if let Some(found) = matches.then(|| resolve(Some(on_match), data)).flatten() {
+            return Some(found);
+          }
+        }
+        on_no_match()
+      },
       Kind::Exact(input, children) => {
         let Some(value) = input.value(data) else {
           return on_no_match();
         };
-        resolve(children.get(&value), data).or_else(on_no_match)
+        resolve(children.get(&*value), data).or_else(on_no_match)
       },
       Kind::Prefix(input, children) => {
         let Some(value) = input.value(data) else {
@@ -330,12 +348,20 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
 }
 
 /// `HeaderUtility::getAllOfHeaderAsString`: the values of a repeated header, joined by commas.
-fn input_value(headers: &HeaderMap, name: &[u8]) -> Option<Vec<u8>> {
-  let values = headers.get_all(name);
-  if values.is_empty() {
-    return None;
+/// A header that is not repeated is read where it is: a list of predicates reads its input for
+/// each of them.
+fn input_value<'a>(headers: &'a HeaderMap, name: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+  let mut values = headers.values(name);
+  let first = values.next()?;
+  let Some(second) = values.next() else {
+    return Some(Cow::Borrowed(first));
+  };
+  let mut joined = [first, second].join(&b","[..]);
+  for value in values {
+    joined.push(b',');
+    joined.extend_from_slice(value);
   }
-  Some(values.join(&b","[..]))
+  Some(Cow::Owned(joined))
 }
 
 impl Predicate {
@@ -643,6 +669,27 @@ pub(crate) mod tests {
     let joined = list(vec![(exact("x-a", "1,2"), route("j"))], None);
     assert_eq!(picks(&joined, &[("x-a", "1"), ("x-a", "2")]), names(&["j"]));
     assert_eq!(picks(&joined, &[("x-a", "1")]), None);
+    // Predicates of one input and of another, in turn.
+    let mixed = list(
+      vec![
+        (exact("x-a", "1"), route("a1")),
+        (exact("x-a", "2"), route("a2")),
+        (exact("x-b", "2"), route("b2")),
+        (exact("x-b", "1"), route("b1")),
+        (exact("x-a", "3"), route("a3")),
+      ],
+      None,
+    );
+    assert_eq!(picks(&mixed, &[("x-a", "2"), ("x-b", "2")]), names(&["a2"]));
+    assert_eq!(picks(&mixed, &[("x-a", "3"), ("x-b", "1")]), names(&["b1"]));
+    assert_eq!(picks(&mixed, &[("x-a", "3"), ("x-b", "3")]), names(&["a3"]));
+    assert_eq!(picks(&mixed, &[("x-b", "2")]), names(&["b2"]));
+    assert_eq!(picks(&mixed, &[("x-a", "3")]), names(&["a3"]));
+    assert_eq!(picks(&mixed, &[("x-a", "4"), ("x-b", "4")]), None);
+    let three = list(vec![(exact("x-a", "1,2,3"), route("t"))], None);
+    let values = [("x-a", "1"), ("x-b", "0"), ("x-a", "2"), ("x-a", "3")];
+    assert_eq!(picks(&three, &values), names(&["t"]));
+    assert_eq!(picks(&three, &values[.. 3]), None);
   }
 
   #[test]
