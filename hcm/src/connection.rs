@@ -6043,7 +6043,7 @@ mod tests {
     static RANDOM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
   }
 
-  #[derive(Clone, Copy, Default, PartialEq, Eq)]
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
   enum Behavior {
     #[default]
     Pass,
@@ -6444,7 +6444,10 @@ mod tests {
           cb.watermark(Direction::Encode, true);
         },
         Behavior::Control => {
-          let request = cb.headers_mut(HeaderKind::RequestHeaders).unwrap();
+          // A reply to a request that never had its headers has none.
+          let Some(request) = cb.headers_mut(HeaderKind::RequestHeaders) else {
+            return HeadersStatus::Continue;
+          };
           if request.get(b"x-recreate") == Some(&b"response"[..]) {
             request.remove(b"x-recreate");
             let mut logged = HeaderMap::new();
@@ -22238,5 +22241,688 @@ content-length: 10
     );
     let t = text(&c.on_upstream_ready(3));
     assert!(t[0].starts_with("UP3:GET /3 HTTP/1.1\r\n"), "{t:?}");
+  }
+
+  /// Whole connections at random.
+  mod at_random {
+    use super::*;
+    use crate::codec::random::{any_rest, damaged, fair_rest, one};
+    use envoy_types::pb::envoy::config::route::v3::*;
+    use envoy_types::pb::google::protobuf::UInt32Value;
+    use std::collections::VecDeque;
+
+    /// Routes of many kinds, told apart by how the path starts.
+    fn routes() -> RouteConfiguration {
+      use route::Action as A;
+      let prefix = |p: &str, action: A| {
+        crate::with(|r: &mut Route| {
+          r.r#match = Some(crate::with(|m: &mut RouteMatch| {
+            m.path_specifier = Some(route_match::PathSpecifier::Prefix(p.to_string()));
+          }));
+          r.action = Some(action);
+        })
+      };
+      let to = |f: &dyn Fn(&mut RouteAction)| {
+        A::Route(crate::with(|a: &mut RouteAction| {
+          a.cluster_specifier = Some(route_action::ClusterSpecifier::Cluster(
+            "backend".to_string(),
+          ));
+          f(a);
+        }))
+      };
+      crate::with(|rc: &mut RouteConfiguration| {
+        rc.virtual_hosts = vec![crate::with(|vh: &mut VirtualHost| {
+          vh.domains = vec!["*".to_string()];
+          vh.include_request_attempt_count = true;
+          vh.include_attempt_count_in_response = true;
+          vh.routes = vec![
+            prefix(
+              "/retry",
+              to(&|a| {
+                a.retry_policy = Some(crate::with(|p: &mut RetryPolicy| {
+                  p.retry_on = "5xx,reset,connect-failure,refused-stream,retriable-4xx,\
+                                gateway-error"
+                    .to_string();
+                  p.num_retries = Some(crate::with(|n: &mut UInt32Value| n.value = 2));
+                  p.per_try_timeout = duration(50);
+                }));
+              }),
+            ),
+            prefix(
+              "/redirect",
+              A::Redirect(crate::with(|r: &mut RedirectAction| {
+                r.host_redirect = "other".to_string();
+              })),
+            ),
+            prefix(
+              "/direct",
+              A::DirectResponse(crate::with(|d: &mut DirectResponseAction| d.status = 200)),
+            ),
+            prefix(
+              "/rewrite",
+              to(&|a| {
+                a.prefix_rewrite = "/new".to_string();
+                a.timeout = duration(0);
+                a.idle_timeout = duration(20);
+              }),
+            ),
+            prefix(
+              "/mirror",
+              to(&|a| {
+                a.request_mirror_policies =
+                  vec![crate::with(|p: &mut route_action::RequestMirrorPolicy| {
+                    p.cluster = "shadow".to_string();
+                  })];
+              }),
+            ),
+            prefix(
+              "/follow",
+              to(&|a| a.internal_redirect_policy = Some(Default::default())),
+            ),
+            prefix("/quick", to(&|a| a.timeout = duration(5))),
+            prefix("/", to(&|_| {})),
+          ];
+        })];
+      })
+    }
+
+    /// A request at random to one of the routes: mostly one a client sends, with headers the
+    /// connection manager, the router and the test filters act on. Its method comes with one a
+    /// client sends.
+    fn any_request(rnd: &mut impl FnMut() -> u64) -> (Vec<u8>, Option<&'static str>) {
+      let paths = [
+        "/",
+        "/",
+        "/retry",
+        "/retry",
+        "/redirect",
+        "/direct",
+        "/rewrite/a",
+        "/mirror",
+        "/follow",
+        "/quick",
+        "/a/../b//c",
+        "/%2e%2e/x",
+        "/q?a=b&c",
+      ];
+      let path = one(rnd, &paths);
+      if rnd().is_multiple_of(8) {
+        // One no client sends.
+        let eol = one(rnd, &["\r\n", "\r\n", "\n"]);
+        let method = one(rnd, &["GET", "POST", "CONNECT", "get", "G ET", ""]);
+        let version = one(rnd, &["HTTP/1.1", "HTTP/1.1", "HTTP/1.0", "HTTP/2.0", ""]);
+        let mut request = format!("{method} {path} {version}{eol}").into_bytes();
+        any_rest(rnd, eol, &mut request);
+        return (damaged(rnd, request), None);
+      }
+      let method = one(
+        rnd,
+        &[
+          "GET", "GET", "GET", "POST", "POST", "HEAD", "PUT", "OPTIONS",
+        ],
+      );
+      let mut request = format!("{method} {path} HTTP/1.1\r\n").into_bytes();
+      for _ in 0 .. rnd() % 4 {
+        let headers = [
+          "x-envoy-retry-on: 5xx,reset",
+          "x-envoy-max-retries: 3",
+          "x-envoy-max-retries: abc",
+          "x-envoy-upstream-rq-timeout-ms: 5",
+          "x-envoy-upstream-rq-timeout-ms: 0",
+          "x-envoy-upstream-rq-timeout-ms: x",
+          "x-envoy-upstream-rq-per-try-timeout-ms: 2",
+          "x-envoy-hedge-on-per-try-timeout: true",
+          "x-envoy-retry-grpc-on: unavailable",
+          "x-envoy-retriable-status-codes: 404,418",
+          "x-envoy-retriable-header-names: x-retry",
+          "x-envoy-upstream-stream-duration-ms: 3",
+          "x-envoy-expected-rq-timeout-ms: 9",
+          "x-envoy-attempt-count: 7",
+          "x-envoy-original-path: /o",
+          "x-envoy-force-trace: 1",
+          "x-envoy-internal: true",
+          "x-client-trace-id: t",
+          "x-forwarded-for: 1.2.3.4, garbage",
+          "x-forwarded-proto: https",
+          "x-request-id: not-a-uuid",
+          "grpc-timeout: 1S",
+          "grpc-timeout: 99999999999H",
+          "content-type: application/grpc",
+          "te: trailers",
+          "expect: 100-continue",
+          "connection: close",
+          "connection: upgrade\r\nupgrade: websocket",
+          "range: bytes=0-1",
+          "cookie: a=b; c=d",
+          "x-deny: 1",
+          "x-health-check: 1",
+          "x-recreate: request",
+          "x-recreate: response",
+          "x-drain: 1",
+          "x-reset: 1",
+          "x-go-away: graceful",
+          "x-go-away: now",
+          "x-go-away: complete",
+          "x-hold: 1",
+          "x-raise: 1",
+          "x-raise: keep",
+          "x-raise-resp: 1",
+          "x-override: 10.0.0.9:80",
+          "x-strict: 1",
+          "x-callout: /check",
+          "x-callout: missing",
+          "x-callout-timeout: 5",
+          "x-stream: /s",
+          "x-stream-timeout: 5",
+          "x-stream-open: send",
+          "x-stream-open: hold",
+          "x-stream-late: 1",
+          "x-stream-reset: start",
+          "x-stream-reset: headers",
+          "x-stream-details: 1",
+        ];
+        request.extend_from_slice(one(rnd, &headers).as_bytes());
+        request.extend_from_slice(b"\r\n");
+      }
+      fair_rest(rnd, &mut request);
+      (request, Some(method))
+    }
+
+    /// A response at random: mostly one an upstream sends, with headers the router acts on.
+    fn any_response(rnd: &mut impl FnMut() -> u64) -> Vec<u8> {
+      if rnd().is_multiple_of(10) {
+        // One no upstream sends.
+        let eol = one(rnd, &["\r\n", "\r\n", "\n"]);
+        let version = one(rnd, &["HTTP/1.1", "HTTP/1.1", "HTTP/1.0", "HTTP/2.0", ""]);
+        let status = one(rnd, &["200", "100", "101", "99", "1000", "abc", ""]);
+        let mut response = format!("{version} {status} OK{eol}").into_bytes();
+        any_rest(rnd, eol, &mut response);
+        return damaged(rnd, response);
+      }
+      let statuses = [
+        "200 OK",
+        "200 OK",
+        "200 OK",
+        "200 OK",
+        "204 No Content",
+        "304 Not Modified",
+        "404 Not Found",
+        "500 Internal Server Error",
+        "503 Service Unavailable",
+        "503 Service Unavailable",
+        "302 Found\r\nlocation: http://h/direct",
+        "302 Found\r\nlocation: /relative",
+        "302 Found\r\nlocation: http://h/follow",
+        "100 Continue\r\n\r\nHTTP/1.1 200 OK",
+        "101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket",
+      ];
+      let mut response = format!("HTTP/1.1 {}\r\n", one(rnd, &statuses)).into_bytes();
+      for _ in 0 .. rnd() % 3 {
+        let headers = [
+          "x-envoy-immediate-health-check-fail: 1",
+          "x-envoy-degraded: 1",
+          "x-envoy-upstream-service-time: 3",
+          "x-envoy-ratelimited: 1",
+          "x-envoy-overloaded: true",
+          "x-retry: 1",
+          "connection: close",
+          "keep-alive: timeout=5",
+          "grpc-status: 14",
+          "set-cookie: a=b",
+          "retry-after: 1",
+        ];
+        response.extend_from_slice(one(rnd, &headers).as_bytes());
+        response.extend_from_slice(b"\r\n");
+      }
+      // Mostly with a length, so that the connection can carry another.
+      if rnd().is_multiple_of(6) {
+        fair_rest(rnd, &mut response);
+      } else {
+        let length = one(rnd, &[0usize, 0, 3, 100, 5000]);
+        response.extend_from_slice(format!("content-length: {length}\r\n\r\n").as_bytes());
+        response.extend(vec![b'r'; length]);
+      }
+      response
+    }
+
+    /// What of a response a client is still to read.
+    #[derive(Default)]
+    enum Rest {
+      #[default]
+      Head,
+      Length(usize),
+      ChunkSize,
+      Chunk(usize),
+      ChunkEnd,
+      Trailers,
+      UntilClose,
+    }
+
+    /// A client that reads what a connection writes to it, to say what no client can read.
+    #[derive(Default)]
+    struct Reader {
+      /// What is not read yet.
+      bytes: Vec<u8>,
+      /// The methods of the requests that are not answered yet, `None` for a request that no
+      /// client sends, whose answer and what follows it are not read.
+      methods: VecDeque<Option<&'static str>>,
+      rest: Rest,
+      /// Nothing more is read: the connection was upgraded, or answered what no client sends.
+      done: bool,
+      responses: usize,
+    }
+
+    impl Reader {
+      fn read(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.done {
+          return Ok(());
+        }
+        self.bytes.extend_from_slice(bytes);
+        let find = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).position(|w| w == what);
+        loop {
+          match self.rest {
+            Rest::Head => {
+              let Some(end) = find(&self.bytes, b"\r\n\r\n") else {
+                let n = self.bytes.len().min(9);
+                if self.bytes[.. n] != b"HTTP/1.1 "[.. n] {
+                  return Err(format!(
+                    "not a response: {:?}",
+                    String::from_utf8_lossy(&self.bytes[.. self.bytes.len().min(60)])
+                  ));
+                }
+                return Ok(());
+              };
+              let head = String::from_utf8_lossy(&self.bytes[.. end]).to_ascii_lowercase();
+              self.bytes.drain(.. end + 4);
+              let mut lines = head.split("\r\n");
+              let first = lines.next().unwrap_or_default();
+              let status: u32 = first
+                .strip_prefix("http/1.1 ")
+                .and_then(|r| r.get(.. 3))
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("not a status line: {first:?}"))?;
+              let (mut length, mut chunked) = (None, false);
+              for line in lines {
+                let (name, value) = line
+                  .split_once(':')
+                  .ok_or_else(|| format!("not a header: {line:?}"))?;
+                if name.is_empty() || name.bytes().any(|b| b <= b' ' || b >= 0x7f) {
+                  return Err(format!("not a header name: {line:?}"));
+                }
+                if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+                  return Err(format!("not a header value: {line:?}"));
+                }
+                match name {
+                  "content-length" => {
+                    let n = value
+                      .trim()
+                      .parse::<usize>()
+                      .map_err(|_| format!("not a length: {line:?}"))?;
+                    if length.replace(n).is_some() {
+                      return Err("two lengths".to_string());
+                    }
+                  },
+                  "transfer-encoding" => chunked = value.trim() == "chunked",
+                  _ => {},
+                }
+              }
+              if length.is_some() && chunked {
+                return Err("a length and chunks".to_string());
+              }
+              if status == 101 {
+                self.done = true;
+                return Ok(());
+              }
+              if status < 200 {
+                continue;
+              }
+              let Some(method) = self.methods.pop_front() else {
+                return Err(format!("a response {status} to no request"));
+              };
+              let Some(method) = method else {
+                self.done = true;
+                return Ok(());
+              };
+              self.responses += 1;
+              self.rest = if method == "HEAD" || status == 204 || status == 304 {
+                Rest::Head
+              } else if chunked {
+                Rest::ChunkSize
+              } else {
+                length.map_or(Rest::UntilClose, Rest::Length)
+              };
+            },
+            Rest::Length(n) | Rest::Chunk(n) => {
+              let chunk = matches!(self.rest, Rest::Chunk(_));
+              let take = n.min(self.bytes.len());
+              self.bytes.drain(.. take);
+              self.rest = match (n - take, chunk) {
+                (0, false) => Rest::Head,
+                (0, true) => Rest::ChunkEnd,
+                (left, false) => Rest::Length(left),
+                (left, true) => Rest::Chunk(left),
+              };
+              if take < n {
+                return Ok(());
+              }
+            },
+            Rest::ChunkSize => {
+              let Some(end) = find(&self.bytes, b"\r\n") else {
+                return Ok(());
+              };
+              let line = String::from_utf8_lossy(&self.bytes[.. end]).into_owned();
+              self.bytes.drain(.. end + 2);
+              let size = usize::from_str_radix(line.split(';').next().unwrap_or_default(), 16)
+                .map_err(|_| format!("not a chunk size: {line:?}"))?;
+              self.rest = if size == 0 {
+                Rest::Trailers
+              } else {
+                Rest::Chunk(size)
+              };
+            },
+            Rest::ChunkEnd => {
+              if self.bytes.len() < 2 {
+                return Ok(());
+              }
+              if &self.bytes[.. 2] != b"\r\n" {
+                return Err("a chunk that does not end".to_string());
+              }
+              self.bytes.drain(.. 2);
+              self.rest = Rest::ChunkSize;
+            },
+            Rest::Trailers => {
+              let Some(end) = find(&self.bytes, b"\r\n") else {
+                return Ok(());
+              };
+              if end > 0 && !self.bytes[.. end].contains(&b':') {
+                return Err("not a trailer".to_string());
+              }
+              self.bytes.drain(.. end + 2);
+              if end == 0 {
+                self.rest = Rest::Head;
+              }
+            },
+            Rest::UntilClose => {
+              self.bytes.clear();
+              return Ok(());
+            },
+          }
+        }
+      }
+    }
+
+    /// `text` with each long run of one character as the character and how many there were.
+    fn brief(text: &str) -> String {
+      let mut out = String::new();
+      let mut chars = text.chars().peekable();
+      while let Some(c) = chars.next() {
+        let mut run = 1;
+        while chars.next_if_eq(&c).is_some() {
+          run += 1;
+        }
+        if run > 8 {
+          out += &format!("{c}*{run}");
+        } else {
+          out.extend(std::iter::repeat_n(c, run));
+        }
+      }
+      out
+    }
+
+    /// What Envoy has for a connection, as its actions left it.
+    #[derive(Default)]
+    struct World {
+      connecting: Vec<UpstreamId>,
+      ready: Vec<UpstreamId>,
+      timers: Vec<u64>,
+      /// The connection asked to be closed.
+      closing: bool,
+      connects: usize,
+      releases: usize,
+      upstream_writes: usize,
+      downstream_writes: usize,
+      /// The client, reading what is written to it.
+      client: Reader,
+      /// What happened, for when something is wrong.
+      trace: Vec<String>,
+    }
+
+    impl World {
+      fn apply(&mut self, event: String, actions: &[Action]) {
+        if !event.is_empty() {
+          self
+            .trace
+            .push(brief(&format!("{event} -> {:?}", text(actions))));
+        }
+        for a in actions {
+          match a {
+            Action::UpstreamConnect { id, .. } => {
+              assert!(
+                !self.connecting.contains(id) && !self.ready.contains(id),
+                "connection {id} is asked for twice"
+              );
+              self.connects += 1;
+              self.connecting.push(*id);
+            },
+            Action::UpstreamRelease(id) | Action::UpstreamPark(id) => {
+              assert!(
+                self.ready.contains(id),
+                "connection {id} is given back but not ready"
+              );
+              self.releases += 1;
+              self.ready.retain(|c| c != id);
+            },
+            Action::UpstreamClose(id) => {
+              self.connecting.retain(|c| c != id);
+              self.ready.retain(|c| c != id);
+            },
+            Action::Upstream { id, .. } | Action::UpstreamHalfClose(id) => {
+              assert!(
+                self.ready.contains(id),
+                "connection {id} is written to but not ready"
+              );
+              self.upstream_writes += 1;
+            },
+            Action::SetTimer { token, .. } => self.timers.push(*token),
+            Action::CancelTimer(token) => self.timers.retain(|t| t != token),
+            Action::Close { .. } | Action::Abort { .. } => self.closing = true,
+            Action::Downstream(b) => {
+              self.downstream_writes += 1;
+              if let Err(e) = self.client.read(b) {
+                panic!("{e}, after\n{}", self.trace.join("\n"));
+              }
+            },
+            _ => {},
+          }
+        }
+      }
+    }
+
+    /// Takes one of `of` out at random.
+    fn take<T>(rnd: &mut impl FnMut() -> u64, of: &mut Vec<T>) -> Option<T> {
+      (!of.is_empty()).then(|| of.swap_remove((rnd() % of.len() as u64) as usize))
+    }
+
+    /// Connections of requests at random through filters and routes of many kinds, with what
+    /// Envoy tells a connection in any order: upstream connections that come, fail, answer and
+    /// close, timers that fire, drains and the client going away. Each is served or closed.
+    #[test]
+    fn connections_at_random_are_served_or_closed() {
+      let mut seed = 0x2545_F491_4F6C_DD1Du64;
+      let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+      };
+      let rnd = &mut rnd;
+      let behaviors = [
+        Behavior::Pass,
+        Behavior::Annotate,
+        Behavior::Deny,
+        Behavior::Buffer,
+        Behavior::Steer,
+        Behavior::Control,
+        Behavior::Callout,
+        Behavior::Stream,
+        Behavior::Watermark,
+      ];
+      let failures = [
+        UpstreamFailure::ClusterNotFound,
+        UpstreamFailure::NoHealthyUpstream,
+        UpstreamFailure::Overflow,
+        UpstreamFailure::LocalConnectionFailure,
+        UpstreamFailure::RemoteConnectionFailure,
+        UpstreamFailure::Timeout,
+      ];
+      let (mut connects, mut releases, mut responses) = (0, 0, 0);
+      let (mut upstream_writes, mut downstream_writes, mut closed) = (0, 0, 0);
+      for _ in 0 .. 3000 {
+        let chain: Vec<Behavior> = (0 .. rnd() % 3).map(|_| one(rnd, &behaviors)).collect();
+        let mut settings = if rnd().is_multiple_of(2) {
+          test_settings()
+        } else {
+          Settings::default()
+        };
+        settings.proxy_100_continue = rnd().is_multiple_of(2);
+        settings.max_requests_per_connection = one(rnd, &[0, 0, 0, 2]);
+        settings.path.normalize_path = rnd().is_multiple_of(2);
+        settings.path.merge_slashes = rnd().is_multiple_of(2);
+        let (mut c, _log, mono) = connection_with_chain(chain.clone(), routes(), settings);
+        let mut world = World::default();
+        world.apply(format!("start {chain:?}"), &c.start());
+        // What of the client's requests is not read yet.
+        let mut incoming: Vec<u8> = Vec::new();
+        for _ in 0 .. rnd() % 120 {
+          if c.is_closed() {
+            break;
+          }
+          let nothing = || (String::new(), Vec::new());
+          let (event, actions) = match rnd() % 16 {
+            0 ..= 4 if !world.closing => {
+              if incoming.is_empty() {
+                let (request, method) = any_request(rnd);
+                world.client.methods.push_back(method);
+                incoming = request;
+              }
+              let n = if rnd().is_multiple_of(3) {
+                (rnd() % (incoming.len() as u64 + 1)) as usize
+              } else {
+                incoming.len()
+              };
+              let read: Vec<u8> = incoming.drain(.. n).collect();
+              let mut actions = c.on_downstream_data(&read, false);
+              actions.extend(c.end_read());
+              (
+                format!("read {:?}", String::from_utf8_lossy(&read)),
+                actions,
+              )
+            },
+            5 | 6 => match take(rnd, &mut world.connecting) {
+              Some(id) => {
+                if rnd().is_multiple_of(2) {
+                  c.on_upstream_host(
+                    id,
+                    UpstreamHost::new("10.0.0.1:80".into(), "h".into(), rnd() % 3),
+                  );
+                }
+                match rnd() % 8 {
+                  0 => {
+                    let failure = one(rnd, &failures);
+                    (
+                      format!("upstream {id} {failure:?}"),
+                      c.on_upstream_failure(id, failure, "reason"),
+                    )
+                  },
+                  1 => {
+                    world.connecting.push(id);
+                    (format!("upstream {id} pending"), c.on_upstream_pending(id))
+                  },
+                  _ => {
+                    world.ready.push(id);
+                    (format!("upstream {id} ready"), c.on_upstream_ready(id))
+                  },
+                }
+              },
+              None => nothing(),
+            },
+            7 ..= 10 => match take(rnd, &mut world.ready) {
+              Some(id) => {
+                let response = any_response(rnd);
+                let end = rnd().is_multiple_of(8);
+                let cut = if rnd().is_multiple_of(3) {
+                  (rnd() % (response.len() as u64 + 1)) as usize
+                } else {
+                  response.len()
+                };
+                let mut actions = c.on_upstream_data(id, &response[.. cut], false);
+                actions.extend(c.on_upstream_data(id, &response[cut ..], end));
+                world.ready.push(id);
+                (
+                  format!(
+                    "upstream {id} data {:?} at {cut} end {end}",
+                    String::from_utf8_lossy(&response)
+                  ),
+                  actions,
+                )
+              },
+              None => nothing(),
+            },
+            11 => match take(rnd, &mut world.ready) {
+              Some(id) => (format!("upstream {id} closed"), c.on_upstream_close(id)),
+              None => nothing(),
+            },
+            12 => match take(rnd, &mut world.timers) {
+              Some(token) => {
+                mono.fetch_add(rnd() % 100, Ordering::SeqCst);
+                (format!("timer {token}"), c.on_timer(token))
+              },
+              None => nothing(),
+            },
+            13 => match rnd() % 4 {
+              0 => ("poll".to_string(), c.poll()),
+              1 => ("drain".to_string(), c.on_drain(rnd() % 100)),
+              2 => ("filter events".to_string(), c.on_filter_events()),
+              _ => ("end of read".to_string(), c.end_read()),
+            },
+            14 if !world.closing && rnd().is_multiple_of(4) => {
+              ("client's end".to_string(), c.on_downstream_data(&[], true))
+            },
+            _ => nothing(),
+          };
+          world.apply(event, &actions);
+          // Envoy closes the connection it was asked to, at once or after more comes.
+          if world.closing && rnd().is_multiple_of(2) {
+            break;
+          }
+        }
+        closed += usize::from(world.closing);
+        // The connection closes, as it asked to or as the client did, and leaves nothing.
+        world.apply("closed".to_string(), &c.on_close_event(world.closing));
+        assert!(
+          world.connecting.is_empty() && world.ready.is_empty(),
+          "upstream connections {:?} and {:?} are left, after\n{}",
+          world.connecting,
+          world.ready,
+          world.trace.join("\n")
+        );
+        responses += world.client.responses;
+        connects += world.connects;
+        releases += world.releases;
+        upstream_writes += world.upstream_writes;
+        downstream_writes += world.downstream_writes;
+      }
+      // Requests went upstream and their responses to the client, and connections were reused
+      // and closed.
+      assert!(
+        connects > 3000
+          && releases > 700
+          && responses > 3000
+          && upstream_writes > 3000
+          && downstream_writes > 4000
+          && closed > 1500,
+        "{connects} {releases} {responses} {upstream_writes} {downstream_writes} {closed}"
+      );
+    }
   }
 }
