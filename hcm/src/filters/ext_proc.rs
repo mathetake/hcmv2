@@ -59,7 +59,8 @@ use envoy_types::pb::envoy::service::ext_proc::v3::{
   ProtocolConfiguration,
   TrailersResponse,
 };
-use envoy_types::pb::google::protobuf::Duration as ProtoDuration;
+use envoy_types::pb::google::protobuf::value::Kind;
+use envoy_types::pb::google::protobuf::{Duration as ProtoDuration, Struct};
 use prost::Message;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -329,8 +330,29 @@ struct Config {
   max_streamed_body_chunk_size: Option<u32>,
   allowed_override_modes: Vec<i64>,
   status_on_error: u32,
+  /// `request_attributes` and `response_attributes`: each expression once, with its text.
+  attributes: [Vec<(String, crate::cel::Program)>; 2],
   stats: Stats,
   timers: Arc<dyn Timers>,
+}
+
+/// The key of the attributes in a `ProcessingRequest`.
+const FILTER_NAME: &str = "envoy.filters.http.ext_proc";
+
+/// `ExpressionManager::initExpressions`.
+fn attributes(expressions: &[String]) -> Result<Vec<(String, crate::cel::Program)>, String> {
+  let mut out: Vec<(String, crate::cel::Program)> = Vec::new();
+  for text in expressions {
+    if out.iter().any(|(known, _)| known == text) {
+      continue;
+    }
+    let tree = crate::cel::parser::parse(text)
+      .map_err(|e| format!("Unable to parse descriptor expression: {e}"))?;
+    let program = crate::cel::Program::new(&tree, crate::cel::Options::default())
+      .map_err(|e| format!("failed to create an expression: {e}"))?;
+    out.push((text.clone(), program));
+  }
+  Ok(out)
 }
 
 /// The PGV constraints of a `message_timeout` or `max_message_timeout`.
@@ -476,9 +498,6 @@ fn verify(c: &ExternalProcessor) -> Result<(), String> {
   if c.http_service.is_some() {
     return unsupported("http_service");
   }
-  if !c.request_attributes.is_empty() || !c.response_attributes.is_empty() {
-    return unsupported("request_attributes and response_attributes");
-  }
   if c.observability_mode {
     return unsupported("observability_mode");
   }
@@ -548,6 +567,10 @@ impl Config {
         .map(|m| Mode::new(m).key())
         .collect(),
       status_on_error: error_code(&c.status_on_error),
+      attributes: [
+        attributes(&c.request_attributes)?,
+        attributes(&c.response_attributes)?,
+      ],
       stats: Stats::new(ctx, &c.stat_prefix),
       timers: TimerService::global().clone(),
     })
@@ -768,6 +791,8 @@ struct DirState {
   /// `watermark_requested_`: the kept chunks raised this direction's watermark.
   watermark_requested: bool,
   last_response: bool,
+  /// `attributes_sent_`: a message of the direction took the direction's attributes.
+  attributes_sent: bool,
   /// The message timer, as (handle, event ID).
   timer: Option<(u64, u64)>,
   new_timeout_received: bool,
@@ -1094,6 +1119,42 @@ impl Filter {
       cb.http_stream_send_data(side.id, &grpc::frame(&request.encode_to_vec()), false);
     }
     self.config.stats.stream_msgs_sent.inc();
+  }
+
+  /// `addAttributes`: what the direction's expressions are of the stream, for the first message
+  /// of the direction. An expression that fails has no value.
+  fn attributes(&mut self, cb: &dyn FilterCallbacks, d: usize) -> Option<Struct> {
+    use crate::cel::value::Value;
+    let config = self.config.clone();
+    let expressions = &config.attributes[d];
+    if expressions.is_empty() || std::mem::replace(&mut self.dirs[d].attributes_sent, true) {
+      return None;
+    }
+    let info = cb.stream_info().unwrap_or_default();
+    // A request's attributes are read without a response.
+    let response = |kind| cb.headers(kind).filter(|_| d == ENC);
+    let ctx = crate::format::Context {
+      request_headers: cb.headers(HeaderKind::RequestHeaders),
+      response_headers: response(HeaderKind::ResponseHeaders),
+      response_trailers: response(HeaderKind::ResponseTrailers),
+      local_reply_body: &[],
+      info: &info,
+    };
+    let mut out = Struct::default();
+    for (text, program) in expressions {
+      let value = program.evaluate(&ctx);
+      let kind = match &value {
+        Value::Bool(b) => Kind::BoolValue(*b),
+        Value::Int(i) => Kind::NumberValue(*i as f64),
+        Value::Uint(u) => Kind::NumberValue(*u as f64),
+        value => match crate::cel::export::print(value) {
+          Some(text) => Kind::StringValue(String::from_utf8_lossy(&text).into_owned()),
+          None => continue,
+        },
+      };
+      out.fields.insert(text.clone(), metadata::value(kind));
+    }
+    Some(out)
   }
 
   /// `addDynamicMetadata`: the forwarding namespaces of the stream's dynamic metadata.
@@ -1423,7 +1484,10 @@ impl Filter {
       h.headers = Some(self.headers_proto(cb.headers(kind_of(d, false))));
       h.end_of_stream = end_stream;
     });
+    let attributes = self.attributes(cb, d);
     let request = crate::with(|r: &mut ProcessingRequest| {
+      r.attributes
+        .extend(attributes.map(|a| (FILTER_NAME.to_string(), a)));
       r.metadata_context = Some(self.metadata_context(cb));
       r.request = Some(
         if d == DEC {
@@ -1685,7 +1749,10 @@ impl Filter {
       b.body = body;
       b.end_of_stream = end_stream;
     });
+    let attributes = self.attributes(cb, d);
     crate::with(|r: &mut ProcessingRequest| {
+      r.attributes
+        .extend(attributes.map(|a| (FILTER_NAME.to_string(), a)));
       r.metadata_context = Some(self.metadata_context(cb));
       r.request = Some(
         if d == DEC {
@@ -1776,7 +1843,10 @@ impl Filter {
     let trailers = crate::with(|t: &mut HttpTrailers| {
       t.trailers = Some(self.headers_proto(cb.headers(kind_of(d, true))));
     });
+    let attributes = self.attributes(cb, d);
     let request = crate::with(|r: &mut ProcessingRequest| {
+      r.attributes
+        .extend(attributes.map(|a| (FILTER_NAME.to_string(), a)));
       r.metadata_context = Some(self.metadata_context(cb));
       r.request = Some(
         if d == DEC {

@@ -5476,6 +5476,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(cel_string_cases())
     .chain(cel_format_cases())
     .chain(formatter_cases())
+    .chain(ext_proc_attribute_cases())
     .chain(cel_matcher_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -12894,6 +12895,143 @@ fn cel_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ),
     ],
   )]
+}
+
+/// The attributes an external processor is sent: what each expression is of the stream, with the
+/// first message of the request and with the first of the response.
+fn ext_proc_attribute_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const REQUEST: &[&str] = &[
+    "request.path",
+    "request.method",
+    "request.host",
+    "request.headers['x-n']",
+    "request.headers",
+    "request.size",
+    "request.total_size > 0",
+    "request.time > timestamp(0)",
+    "request.protocol",
+    "request.path",
+    "size(request.path)",
+    "1.5",
+    "2u",
+    "-3",
+    "null",
+    "true",
+    "1 / 0",
+    "b'bytes'",
+    "[1, 2]",
+    "duration('90s')",
+    "timestamp('2024-03-05T06:07:08.009Z')",
+    "xds.route_name",
+    "xds.cluster_name",
+    "response.code",
+    "response.headers['content-length']",
+    "metadata.filter_metadata['recorder']['tag']",
+    "metadata",
+    "connection.mtls",
+    "source.address != ''",
+  ];
+  const RESPONSE: &[&str] = &[
+    "response.code",
+    "response.code_details",
+    "response.flags",
+    "response.headers['x-up']",
+    "response.headers['content-length']",
+    "response.trailers['grpc-status']",
+    "has(response.trailers)",
+    "request.path",
+    "request.headers['x-n']",
+    "upstream.request_attempt_count",
+    "xds.cluster_name",
+  ];
+  let list = |expressions: &[&str]| {
+    let quoted: Vec<String> = expressions.iter().map(|e| format!("{e:?}")).collect();
+    format!("[{}]", quoted.join(", "))
+  };
+  let filter = |mode: &str| {
+    format!(
+      "- name: ep_attributes\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor\n    \
+       grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}\n    message_timeout: 0.3s\n    \
+       processing_mode: {mode}\n    request_attributes: {}\n    response_attributes: {}\n",
+      list(REQUEST),
+      list(RESPONSE)
+    )
+  };
+  let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  let post = |path: &str, headers: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\nHost: example.com\r\n{headers}content-length: 5\r\n\r\nhello"
+      )
+      .as_bytes(),
+    )
+  };
+  let cases = |name: &str| -> Vec<Case> {
+    let name = |what: &str| -> &'static str { format!("ext_proc_attributes_{name}_{what}").leak() };
+    vec![
+      (
+        name("of_a_request"),
+        vec![with(
+          "/z/s200/20?x=1",
+          "x-n: 5\r\nx-metadata: logged\r\nx-z: x-up: a|x-up: b\r\n",
+        )],
+      ),
+      (
+        name("of_a_request_with_a_body"),
+        vec![post("/z/s503/20", "")],
+      ),
+      (
+        name("of_a_response_with_trailers"),
+        vec![with(
+          "/z/trailers/20",
+          "content-type: application/grpc\r\nte: trailers\r\n",
+        )],
+      ),
+      (
+        name("without_a_route"),
+        vec![req("/", "Host: noroute.example.com\r\n")],
+      ),
+      (
+        name("over_http2"),
+        vec![Step::h2(vec![
+          H2Request::get("/z/s200/20").header("x-n", "7")
+        ])],
+      ),
+    ]
+  };
+  vec![
+    (
+      Additions {
+        filters: filter("{}").leak(),
+        ..Additions::default()
+      },
+      cases("with_headers"),
+    ),
+    // Without the headers, the first message of a direction is of its body or its trailers.
+    (
+      Additions {
+        filters: filter(
+          "{request_header_mode: SKIP, response_header_mode: SKIP, request_body_mode: BUFFERED, \
+           response_body_mode: BUFFERED, request_trailer_mode: SEND, response_trailer_mode: SEND}",
+        )
+        .leak(),
+        ..Additions::default()
+      },
+      cases("with_bodies"),
+    ),
+    (
+      Additions {
+        filters: filter(
+          "{request_body_mode: STREAMED, response_body_mode: STREAMED, response_trailer_mode: \
+           SEND}",
+        )
+        .leak(),
+        ..Additions::default()
+      },
+      cases("with_streamed_bodies"),
+    ),
+  ]
 }
 
 /// The commands of a format that Envoy Gateway's access logs use: `%METADATA()%` of the route

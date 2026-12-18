@@ -375,16 +375,8 @@ fn what_is_not_ported_yet_is_rejected() {
   };
   for (f, what) in [
     (
-      Box::new(|c: &mut ExternalProcessor| c.request_attributes = vec!["request.path".into()])
+      Box::new(|c: &mut ExternalProcessor| c.observability_mode = true)
         as Box<dyn FnOnce(&mut ExternalProcessor)>,
-      "request_attributes and response_attributes",
-    ),
-    (
-      Box::new(|c: &mut ExternalProcessor| c.response_attributes = vec!["response.code".into()]),
-      "request_attributes and response_attributes",
-    ),
-    (
-      Box::new(|c: &mut ExternalProcessor| c.observability_mode = true),
       "observability_mode",
     ),
     (
@@ -698,6 +690,89 @@ fn request_headers_go_to_the_service_on_a_new_stream() {
   assert_eq!(
     t.counts(),
     counts(&[("streams_started", 1), ("stream_msgs_sent", 1)])
+  );
+}
+
+#[test]
+fn attributes_go_with_the_first_message_of_a_direction() {
+  let attributes = |m: &ProcessingRequest| -> Vec<(String, String)> {
+    assert!(m.attributes.len() <= 1, "{m:?}");
+    let Some(s) = m.attributes.get("envoy.filters.http.ext_proc") else {
+      return Vec::new();
+    };
+    let mut fields: Vec<_> = s
+      .fields
+      .iter()
+      .map(|(k, v)| (k.clone(), format!("{:?}", v.kind.as_ref().unwrap())))
+      .collect();
+    fields.sort();
+    fields
+  };
+  let mut t = T::new(|c| {
+    c.request_attributes = [
+      "request.path",
+      "request.path",
+      "size(request.path)",
+      "2u",
+      "1.5",
+      "true",
+      "null",
+      "1 / 0",
+      "response.headers['x-r']",
+      "request.headers",
+    ]
+    .map(String::from)
+    .to_vec();
+    c.response_attributes = ["response.headers['x-r']", "request.path == '/a'"]
+      .map(String::from)
+      .to_vec();
+    c.processing_mode = mode(|m| {
+      m.request_trailer_mode = HeaderSendMode::Send as i32;
+      m.response_trailer_mode = HeaderSendMode::Send as i32;
+    });
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  t.request_headers(&mut f, &mut cb, false);
+  let messages = sent(&cb);
+  assert_eq!(
+    attributes(&messages[0]),
+    owned(&[
+      ("1.5", "StringValue(\"1.5\")"),
+      ("2u", "NumberValue(2.0)"),
+      ("null", "StringValue(\"NULL\")"),
+      ("request.headers", "StringValue(\"CelMap value\")"),
+      ("request.path", "StringValue(\"/a\")"),
+      ("size(request.path)", "NumberValue(2.0)"),
+      ("true", "BoolValue(true)"),
+    ])
+  );
+  // Only the first message of the request has them; the response's go with its first.
+  t.respond(&mut f, &mut cb, request_headers(|_| {}));
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  t.run(|| f.on_request_trailers(&mut cb));
+  t.respond(&mut f, &mut cb, trailers_response(DEC, None));
+  t.response_headers(&mut f, &mut cb, false);
+  t.respond(&mut f, &mut cb, response_headers(|_| {}));
+  cb.response_trailers = Some(headers(&[("x-t", "1")]));
+  t.run(|| f.on_response_trailers(&mut cb));
+  let messages = sent(&cb);
+  assert_eq!(messages.len(), 4);
+  assert_eq!(attributes(&messages[1]), []);
+  assert_eq!(
+    attributes(&messages[2]),
+    owned(&[
+      ("request.path == '/a'", "BoolValue(true)"),
+      ("response.headers['x-r']", "StringValue(\"1\")"),
+    ])
+  );
+  assert_eq!(attributes(&messages[3]), []);
+
+  assert!(error(|c| c.request_attributes = vec!["1 +".to_string()])
+    .starts_with("Unable to parse descriptor expression: "));
+  assert_eq!(
+    error(|c| c.response_attributes = vec!["nope(1)".to_string()]),
+    "failed to create an expression: No overload found in reference resolve step for nope"
   );
 }
 

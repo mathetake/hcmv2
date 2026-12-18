@@ -262,10 +262,15 @@ fn describe(r: &ProcessingRequest) -> Vec<String> {
       typed.join(", ")
     ));
   }
-  let mut attributes: Vec<&String> = r.attributes.keys().collect();
+  let mut attributes: Vec<String> = r
+    .attributes
+    .iter()
+    .map(|(k, v)| format!("{k}={}", structure(v)))
+    .collect();
   attributes.sort();
   lines.push(format!(
-    "attributes {attributes:?} observability={}",
+    "attributes [{}] observability={}",
+    attributes.join(", "),
     r.observability_mode
   ));
   if let Some(p) = &r.protocol_config {
