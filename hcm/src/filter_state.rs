@@ -6,7 +6,11 @@ use crate::downstream::with_connection;
 use envoy_types::pb::google::protobuf::Value;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// HCM v2's own objects that live as long as the downstream connection, which every stream of
+/// the connection shares.
+pub type ConnectionObjects = Arc<Mutex<HashMap<String, Arc<dyn std::any::Any + Send + Sync>>>>;
 
 /// `FilterState::LifeSpan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,6 +81,8 @@ impl Object {
 #[derive(Clone, Default)]
 pub struct FilterState {
   entries: HashMap<String, (Object, LifeSpan)>,
+  /// The connection's objects of HCM v2's own filters.
+  connection: Option<ConnectionObjects>,
 }
 
 impl std::fmt::Debug for FilterState {
@@ -118,7 +124,37 @@ impl FilterState {
       .into_iter()
       .partition(|(_, (_, life_span))| *life_span == LifeSpan::Request);
     self.entries = left;
-    FilterState { entries: kept }
+    FilterState {
+      entries: kept,
+      connection: self.connection.clone(),
+    }
+  }
+
+  /// Shares the connection's objects with the stream.
+  pub fn set_connection_objects(&mut self, objects: ConnectionObjects) {
+    self.connection = Some(objects);
+  }
+
+  /// The object of HCM v2's own filters under `key` that lives as long as the connection, made
+  /// by `make` if there is none yet. Without a connection, as in a test, `make` makes one for
+  /// each call.
+  pub fn connection_internal<T: Send + Sync + 'static>(
+    &self,
+    key: &str,
+    make: impl FnOnce() -> T,
+  ) -> Option<Arc<T>> {
+    let Some(objects) = &self.connection else {
+      return Some(Arc::new(make()));
+    };
+    let mut objects = objects.lock().unwrap_or_else(|e| e.into_inner());
+    match objects.get(key) {
+      Some(o) => o.clone().downcast().ok(),
+      None => {
+        let o = Arc::new(make());
+        objects.insert(key.to_string(), o.clone());
+        Some(o)
+      },
+    }
   }
 
   /// The stream's own object under `key`.

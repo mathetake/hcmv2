@@ -461,6 +461,9 @@ struct Config {
   stats: Stats,
   status: u32,
   limiter: Limiter,
+  /// With `local_rate_limit_per_downstream_connection`, what each connection's limiter is made
+  /// of instead.
+  per_connection: Option<(LocalRateLimit, u64)>,
   rate_limits: Policies,
   has_descriptors: bool,
   filter_enabled: Option<Fraction>,
@@ -572,26 +575,19 @@ impl Config {
       validate_descriptor(d).map_err(|e| embedded(&format!("Descriptors[{i}]"), &e))?;
     }
 
-    for (unsupported, field) in [
-      (
-        c.local_cluster_rate_limit.is_some(),
-        "local_cluster_rate_limit",
-      ),
-      (
-        c.local_rate_limit_per_downstream_connection,
-        "local_rate_limit_per_downstream_connection",
-      ),
-    ] {
-      if unsupported {
-        return Err(format!("local rate limit: {field} is not supported"));
-      }
-    }
-
     let request_headers_when_not_enforced =
       HeaderMutations::new(&c.request_headers_to_add_when_not_enforced, &[])?;
     let response_headers = HeaderMutations::new(&c.response_headers_to_add, &[])?;
     if per_route && c.token_bucket.is_none() {
       return Err("local rate limit token bucket must be set for per filter configs".to_string());
+    }
+    let per_connection = c.local_rate_limit_per_downstream_connection;
+    if per_connection && override_option.is_ok_and(|o| o != RateLimitsOverrideOption::Unspecified) {
+      return Err(
+        "rate_limits_override_option is set and local_rate_limit_per_downstream_connection is set \
+         to true"
+          .to_string(),
+      );
     }
     let rate_limits = Policies::new(&c.rate_limits).map_err(|(i, e)| {
       if e.contains("ValidationError.") {
@@ -600,6 +596,16 @@ impl Config {
         e
       }
     })?;
+    if c.local_cluster_rate_limit.is_some() {
+      if per_connection {
+        return Err(
+          "local_cluster_rate_limit is set and local_rate_limit_per_downstream_connection is set \
+           to true"
+            .to_string(),
+        );
+      }
+      return Err("local rate limit: local_cluster_rate_limit is not supported".to_string());
+    }
     let limiter = Limiter::new(c, fill_interval_ms)?;
     let status = match c.status.as_ref().map_or(0, |s| s.code) {
       code if code >= 400 => code as u32,
@@ -609,6 +615,7 @@ impl Config {
       stats: Stats::new(&c.stat_prefix),
       status,
       limiter,
+      per_connection: per_connection.then(|| (c.clone(), fill_interval_ms)),
       rate_limits,
       has_descriptors: !c.descriptors.is_empty(),
       filter_enabled: c.filter_enabled.as_ref().map(Fraction::new),
@@ -706,6 +713,20 @@ fn descriptors(
   rate_limits.populate(&request, on_stream_done)
 }
 
+/// `PerConnectionRateLimiter::key()`, which every local rate limit filter of the connection shares.
+const PER_CONNECTION: &str = "per_connection_local_rate_limiter";
+
+/// `getPerConnectionRateLimiter`: the connection's limiter, made of the configuration of the first
+/// request to ask for one, when `config` limits per connection.
+fn per_connection_limiter(cb: &mut dyn FilterCallbacks, config: &Config) -> Option<Arc<Limiter>> {
+  let (proto, fill_interval_ms) = config.per_connection.as_ref()?;
+  let make = || Limiter::new(proto, *fill_interval_ms).expect("validated with the configuration");
+  match cb.filter_state_mut() {
+    Some(fs) => fs.connection_internal(PER_CONNECTION, make),
+    None => Some(Arc::new(make())),
+  }
+}
+
 impl Filter {
   /// The stream's configurations, most specific first; the first is the one used.
   fn configs(&self) -> impl Iterator<Item = &Config> {
@@ -738,7 +759,10 @@ impl Filter {
       false => Vec::new(),
       true => descriptors(cb, &config.rate_limits, false),
     };
-    config.limiter.request_allowed(&descriptors, now)
+    match per_connection_limiter(cb, config) {
+      Some(limiter) => limiter.request_allowed(&descriptors, now),
+      None => config.limiter.request_allowed(&descriptors, now),
+    }
   }
 
   /// `requestAllowedByConfigs`: the applied configurations, the most specific first, match their
@@ -775,7 +799,10 @@ impl Filter {
     let config = self.used();
     if config.has_descriptors && config.rate_limits.on_stream_done() {
       let descriptors = descriptors(cb, &config.rate_limits, true);
-      config.limiter.consume_descriptors(&descriptors, now);
+      match per_connection_limiter(cb, config) {
+        Some(limiter) => limiter.consume_descriptors(&descriptors, now),
+        None => config.limiter.consume_descriptors(&descriptors, now),
+      }
     }
   }
 
@@ -992,6 +1019,52 @@ mod tests {
     f.on_response_headers(&mut cb, true);
     f.on_stream_complete(&mut cb);
     (status, cb)
+  }
+
+  /// A stream of the connection whose objects are `objects`.
+  fn stream_of(objects: &crate::filter_state::ConnectionObjects) -> FakeCallbacks {
+    let mut cb = stream(0);
+    cb.filter_state.set_connection_objects(objects.clone());
+    cb
+  }
+
+  #[test]
+  fn each_connection_has_its_own_bucket_when_asked() {
+    let f = factory(|c| {
+      c.token_bucket = bucket(1, 1, 3_600_000);
+      c.local_rate_limit_per_downstream_connection = true;
+    });
+    let (first, second) = (Default::default(), Default::default());
+    assert_eq!(request(&*f, stream_of(&first)).0, HeadersStatus::Continue);
+    assert_eq!(
+      request(&*f, stream_of(&first)).0,
+      HeadersStatus::StopIteration
+    );
+    assert_eq!(request(&*f, stream_of(&second)).0, HeadersStatus::Continue);
+    assert_eq!(
+      request(&*f, stream_of(&second)).0,
+      HeadersStatus::StopIteration
+    );
+    // Another filter's configuration of the connection's first request's bucket: the connection
+    // has one, made of the configuration that asked for it first.
+    let other = factory(|c| {
+      c.token_bucket = bucket(5, 1, 3_600_000);
+      c.local_rate_limit_per_downstream_connection = true;
+    });
+    assert_eq!(
+      request(&*other, stream_of(&first)).0,
+      HeadersStatus::StopIteration
+    );
+    // Without it, connections share the filter's bucket.
+    let shared = factory(|c| c.token_bucket = bucket(1, 1, 3_600_000));
+    assert_eq!(
+      request(&*shared, stream_of(&first)).0,
+      HeadersStatus::Continue
+    );
+    assert_eq!(
+      request(&*shared, stream_of(&second)).0,
+      HeadersStatus::StopIteration
+    );
   }
 
   /// A rate limit whose descriptor has an entry for each of `keys`, from the request header
@@ -1863,8 +1936,20 @@ mod tests {
       error(&|c| c.response_headers_to_add = vec![header(":status", "1")]).contains(":-prefixed")
     );
     assert_eq!(
-      error(&|c| c.local_rate_limit_per_downstream_connection = true),
-      "local rate limit: local_rate_limit_per_downstream_connection is not supported"
+      error(&|c| {
+        c.local_rate_limit_per_downstream_connection = true;
+        c.rate_limits_override_option = RateLimitsOverrideOption::AllLevels as i32;
+      }),
+      "rate_limits_override_option is set and local_rate_limit_per_downstream_connection is set \
+       to true"
+    );
+    assert_eq!(
+      error(&|c| {
+        c.local_rate_limit_per_downstream_connection = true;
+        c.local_cluster_rate_limit = Some(Default::default());
+      }),
+      "local_cluster_rate_limit is set and local_rate_limit_per_downstream_connection is set to \
+       true"
     );
     assert!(
       error(&|c| c.descriptors = vec![Default::default()]).contains(

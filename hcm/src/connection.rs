@@ -639,6 +639,8 @@ pub enum ConnectionRequest {
 
 pub struct Connection {
   shared: Arc<Shared>,
+  /// The objects of HCM v2's own filters that live as long as the connection.
+  objects: crate::filter_state::ConnectionObjects,
   /// How many streams the connection made.
   streams_made: std::cell::Cell<u64>,
   /// What each stream's info reads time and randomness through.
@@ -862,6 +864,7 @@ impl Connection {
     Self {
       numbers,
       shared,
+      objects: Default::default(),
       streams_made: std::cell::Cell::new(0),
       codec,
       connection_request: None,
@@ -3074,6 +3077,10 @@ impl Connection {
       local_reply_config: self.shared.settings.local_reply.clone(),
       ..Default::default()
     };
+    state
+      .info
+      .filter_state
+      .set_connection_objects(self.objects.clone());
     if let Some(inherited) = self.inherited.clone() {
       state.info.start_ms = inherited.start_ms;
       state.info.timing = inherited.timing;

@@ -4179,7 +4179,17 @@ fn local_ratelimit_cases() -> Vec<Case> {
       &format!("Host: ratelimit-route.example.com\r\n{extra}"),
     )
   };
+  let connection = |path: &str| req(path, "Host: ratelimit-connection.example.com\r\n");
   vec![
+    // Each connection has a bucket of its own: the second case's is full.
+    (
+      "local_ratelimit_per_connection",
+      vec![connection("/a"), connection("/b"), connection("/c")],
+    ),
+    (
+      "local_ratelimit_per_connection_again",
+      vec![connection("/d"), connection("/e"), connection("/f")],
+    ),
     (
       "local_ratelimit_filter_level",
       vec![

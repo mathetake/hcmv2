@@ -2953,6 +2953,15 @@ const ROUTE_CONFIG: &str = r#"route_config:
           config: {}
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: rl_per_connection
+    domains: ["ratelimit-connection.example.com"]
+    typed_per_filter_config:
+      rl_conn:
+        "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+        config: {}
+    routes:
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: typed_struct
     domains: ["typed-struct.example.com"]
     typed_per_filter_config:
@@ -4690,6 +4699,16 @@ http_filters:
     enable_retry_after_header: true
     response_headers_to_add:
     - header: {{key: x-rl, value: "%REQ(:path)%"}}
+- name: rl_conn
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+    stat_prefix: compat_rl_conn
+    token_bucket: {{max_tokens: 2, fill_interval: 3600s}}
+    filter_enabled: {{default_value: {{numerator: 100}}}}
+    filter_enforced: {{default_value: {{numerator: 100}}}}
+    enable_x_ratelimit_headers: DRAFT_VERSION_03
+    local_rate_limit_per_downstream_connection: true
 - name: rl_all
   disabled: true
   typed_config:
