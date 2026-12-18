@@ -971,6 +971,8 @@ impl RouteTable {
           headers,
           filter_state: stream.filter_state,
           network: None,
+          response: None,
+          request_missing: false,
         })?
         .iter()
         .copied()
@@ -2396,6 +2398,8 @@ fn plugin_cluster(
         headers,
         filter_state,
         network: None,
+        response: None,
+        request_missing: false,
       })
       .into(),
     ),
@@ -2673,6 +2677,52 @@ impl Redirect {
       Some(_) => return Err("this redirect path rewrite is not supported yet".to_string()),
     }
     Ok(redirect)
+  }
+}
+
+/// A `RedirectAction` that is no route's, as the custom response filter's redirect policy has
+/// one: where it sends a request, which is `Http::Utility::newUriWithFormatter`.
+pub struct RedirectUri(Redirect);
+
+impl RedirectUri {
+  /// `createRedirectConfig`: a redirect without a route has no matched path to rewrite.
+  pub fn new(r: &RedirectAction) -> Result<Self, String> {
+    match &r.path_rewrite_specifier {
+      Some(PathRewriteSpecifier::RegexRewrite(_)) => {
+        return Err("regex_rewrite is not supported for Custom Response".to_string())
+      },
+      Some(PathRewriteSpecifier::PrefixRewrite(_)) => {
+        return Err("prefix_rewrite is not supported for Custom Response".to_string())
+      },
+      _ => {},
+    }
+    let redirect = Redirect::new(r, &PathMatcher::Prefix(String::new()))?;
+    if let Some(path) = redirect.path.as_ref().filter(|p| p.contains('#')) {
+      return Err(format!(
+        "#fragment is not supported for custom response. Specified path_redirect is {path}"
+      ));
+    }
+    Ok(Self(redirect))
+  }
+
+  /// The URI a request with `headers` is redirected to.
+  pub fn uri(&self, headers: &HeaderMap, info: &StreamInfo) -> Vec<u8> {
+    let formatted = self.0.path_format.as_ref().and_then(|format| {
+      let path = format.format(&Context {
+        request_headers: Some(headers),
+        info,
+        ..Context::default()
+      });
+      (!path.is_empty()).then(|| {
+        let path = String::from_utf8_lossy(&path).into_owned();
+        Redirect {
+          path_has_query: path.contains('?'),
+          path: Some(path),
+          ..self.0.clone()
+        }
+      })
+    });
+    new_uri(Some(formatted.as_ref().unwrap_or(&self.0)), headers)
   }
 }
 

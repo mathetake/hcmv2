@@ -420,8 +420,23 @@ pub enum HeaderKind {
   ResponseTrailers,
 }
 
+/// `HeaderParser::evaluateHeaders` as the `modify_headers` of a `sendLocalReply`: mutations of
+/// the reply's headers, which are evaluated on them once the route's are added.
+#[derive(Debug, Clone)]
+pub struct ReplyMutations(pub std::sync::Arc<crate::router::mutation::HeaderMutations>);
+
+impl PartialEq for ReplyMutations {
+  fn eq(&self, other: &Self) -> bool {
+    std::sync::Arc::ptr_eq(&self.0, &other.0)
+  }
+}
+
+impl Eq for ReplyMutations {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalReplyRequest {
+  /// Evaluated on the reply's headers after `headers` are added.
+  pub mutations: Option<ReplyMutations>,
   pub status: u32,
   pub headers: Vec<(Vec<u8>, Vec<u8>)>,
   pub body: Vec<u8>,
@@ -1055,6 +1070,24 @@ impl StreamState {
     self.route.selected.clone()
   }
 
+  /// The `modify_headers` of a local reply that evaluates a `HeaderParser` with the stream info
+  /// alone: the values are formatted with the request's headers and not the reply's.
+  pub fn apply_reply_mutations(
+    &mut self,
+    h: &mut HeaderMap,
+    mutations: Option<&ReplyMutations>,
+    details: &str,
+  ) {
+    let Some(ReplyMutations(mutations)) = mutations else {
+      return;
+    };
+    self.route();
+    let mut info = self.route_info();
+    info.response_code_details = Some(details);
+    let request = self.request_headers.as_ref().unwrap_or(&NO_HEADERS);
+    mutations.apply_to_local_reply(h, request, &info);
+  }
+
   /// `finalizeLocalReplyHeaders`: a local reply gets the response header changes of a route
   /// that forwards. A redirect or direct response adds its own.
   pub fn apply_route_response_headers(&mut self, h: &mut HeaderMap, details: &str) {
@@ -1592,6 +1625,7 @@ mod tests {
 
   fn reply(status: u32) -> LocalReplyRequest {
     LocalReplyRequest {
+      mutations: None,
       remove_headers: Vec::new(),
       status,
       headers: vec![],

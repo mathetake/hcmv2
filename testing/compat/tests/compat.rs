@@ -5466,6 +5466,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(many_policies_cases())
     .chain(many_rules_cases())
     .chain(compressor_cases())
+    .chain(custom_response_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -6483,6 +6484,499 @@ fn many_rules_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ),
     ],
   )]
+}
+
+/// The parts of a custom response filter's match tree, as YAML flow mappings.
+mod custom_response {
+  const TYPES: &str = "type.googleapis.com/envoy.type.matcher.v3";
+  const POLICIES: &str = "type.googleapis.com/envoy.extensions.http.custom_response";
+  pub const FILTER: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.custom_response.v3.CustomResponse";
+
+  fn input(kind: &str, rest: &str) -> String {
+    format!("{{name: i, typed_config: {{\"@type\": {TYPES}.{kind}{rest}}}}}")
+  }
+
+  /// The response's status code.
+  pub fn status() -> String {
+    input("HttpResponseStatusCodeMatchInput", "")
+  }
+
+  /// The class of the response's status code, `1xx` to `5xx`.
+  pub fn class() -> String {
+    input("HttpResponseStatusCodeClassMatchInput", "")
+  }
+
+  pub fn response_header(name: &str) -> String {
+    input(
+      "HttpResponseHeaderMatchInput",
+      &format!(", header_name: {name}"),
+    )
+  }
+
+  pub fn request_header(name: &str) -> String {
+    input(
+      "HttpRequestHeaderMatchInput",
+      &format!(", header_name: {name}"),
+    )
+  }
+
+  /// A predicate: what `input` reads is `value`.
+  pub fn is(input: &str, value: &str) -> String {
+    format!("{{single_predicate: {{input: {input}, value_match: {{exact: \"{value}\"}}}}}}")
+  }
+
+  pub fn all(predicates: &[String]) -> String {
+    format!(
+      "{{and_matcher: {{predicate: [{}]}}}}",
+      predicates.join(", ")
+    )
+  }
+
+  /// A local response policy with `fields`.
+  pub fn local(fields: &str) -> String {
+    format!(
+      "{{action: {{name: local, typed_config: {{\"@type\": \
+       {POLICIES}.local_response_policy.v3.LocalResponsePolicy, {fields}}}}}}}"
+    )
+  }
+
+  /// A redirect policy with `fields`.
+  pub fn redirect(fields: &str) -> String {
+    format!(
+      "{{action: {{name: redirect, typed_config: {{\"@type\": \
+       {POLICIES}.redirect_policy.v3.RedirectPolicy, {fields}}}}}}}"
+    )
+  }
+
+  /// A matcher of the predicates and what each leads to, in their order.
+  pub fn matcher(list: &[(String, String)]) -> String {
+    let matchers: Vec<String> = list
+      .iter()
+      .map(|(predicate, on_match)| format!("{{predicate: {predicate}, on_match: {on_match}}}"))
+      .collect();
+    format!("{{matcher_list: {{matchers: [{}]}}}}", matchers.join(", "))
+  }
+
+  /// The filter with `matcher`, as an item of `http_filters`.
+  pub fn filter(matcher: &str) -> String {
+    format!(
+      "- name: envoy.filters.http.custom_response\n  typed_config:\n    \"@type\": {FILTER}\n    \
+       custom_response_matcher: {matcher}\n"
+    )
+  }
+
+  /// A level's configuration with `matcher`, as a `typed_per_filter_config`.
+  pub fn per_route(matcher: &str) -> String {
+    format!(
+      "{{envoy.filters.http.custom_response: {{\"@type\": {FILTER}, custom_response_matcher: \
+       {matcher}}}}}"
+    )
+  }
+}
+
+/// The custom response filter: which responses its match tree picks, of the upstream's and of
+/// the local replies, and what the local response policy makes of them.
+fn custom_response_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  use custom_response::{
+    all,
+    class,
+    is,
+    local,
+    matcher,
+    per_route,
+    redirect,
+    request_header,
+    response_header,
+    status,
+  };
+  let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  // A response of the backend with `headers`.
+  let z =
+    |path: &str, request: &str, headers: &str| with(path, &format!("{request}x-z: {headers}\r\n"));
+  let filter_matcher = matcher(&[
+    (
+      is(&status(), "503"),
+      local("body: {inline_string: \"custom 503\\n\"}"),
+    ),
+    (
+      all(&[is(&class(), "4xx"), is(&request_header("x-custom"), "yes")]),
+      local(
+        "body: {inline_string: policy body}, body_format: {json_format: {code: \
+         \"%RESPONSE_CODE%\", details: \"%RESPONSE_CODE_DETAILS%\", body: \"%LOCAL_REPLY_BODY%\", \
+         up: \"%RESP(x-up)%\", flags: \"%RESPONSE_FLAGS%\", path: \"%REQ(:path)%\"}}, \
+         status_code: 499, response_code_details: custom_details, response_headers_to_add: \
+         [{header: {key: content-type, value: application/json}}, {header: {key: x-code, value: \
+         \"%RESPONSE_CODE%\"}}, {header: {key: x-details, value: \"%RESPONSE_CODE_DETAILS%\"}}, \
+         {header: {key: x-req, value: \"%REQ(x-custom)%\"}}, {header: {key: x-resp, value: \
+         \"%RESP(x-up)%\"}}, {header: {key: x-vh, value: over}, append_action: \
+         OVERWRITE_IF_EXISTS_OR_ADD}]",
+      ),
+    ),
+    (
+      is(&response_header("x-up"), "teapot"),
+      local(
+        "body_format: {text_format_source: {inline_string: \"[%LOCAL_REPLY_BODY%] %RESPONSE_CODE% \
+         %REQ(:path)% %RESP(x-up)%\\n\"}}, preserve_response_code_details: true",
+      ),
+    ),
+    (is(&class(), "3xx"), local("status_code: 299")),
+    (
+      is(&response_header("x-up"), "a,b"),
+      local("body: {inline_string: \"joined\\n\"}, status_code: 200"),
+    ),
+  ]);
+  let levels = |code: &str, text: &str| {
+    per_route(&matcher(&[(
+      is(&status(), code),
+      local(&format!("body: {{inline_string: \"{text}\\n\"}}")),
+    )]))
+  };
+  let routes = format!(
+    "route_config:\n  validate_clusters: false\n  virtual_hosts:\n  - name: levels\n    domains: \
+     [\"levels.example.com\"]\n    typed_per_filter_config: {}\n    routes:\n    - match: \
+     {{prefix: /, headers: [{{name: x-r, string_match: {{exact: route}}}}]}}\n      route: \
+     {{cluster: backend}}\n      typed_per_filter_config: {}\n    - match: {{prefix: /}}\n      \
+     route: {{cluster: backend}}\n  - name: strict\n    domains: [\"strict.example.com\"]\n    \
+     routes:\n    - match: {{path: /only}}\n      route: {{cluster: backend}}\n  - name: all\n    \
+     domains: [\"*\"]\n    response_headers_to_add: [{{header: {{key: x-vh, value: all}}}}]\n    \
+     routes:\n    - match: {{prefix: /direct/503}}\n      direct_response: {{status: 503, body: \
+     {{inline_string: direct body}}}}\n    - match: {{prefix: /direct/teapot}}\n      \
+     direct_response: {{status: 418, body: {{inline_string: direct teapot}}}}\n      \
+     response_headers_to_add: [{{header: {{key: x-up, value: teapot}}}}]\n    - match: {{prefix: \
+     /nowhere}}\n      route: {{cluster: missing}}\n    - match: {{prefix: /dead}}\n      route: \
+     {{cluster: dead}}\n    - match: {{prefix: /}}\n      route: {{cluster: backend}}\n",
+    // The virtual host answers a 404 and a 503 of its own, and the route a 503.
+    per_route(&matcher(&[
+      (
+        is(&status(), "404"),
+        local("body: {inline_string: \"virtual host 404\\n\"}"),
+      ),
+      (
+        is(&status(), "503"),
+        local("body: {inline_string: \"virtual host 503\\n\"}"),
+      ),
+    ])),
+    levels("503", "route 503"),
+  );
+  let local_cases: Vec<Case> = vec![
+    (
+      "custom_response_of_a_status",
+      vec![
+        with("/z/s503/20", ""),
+        with("/z/s200/20", ""),
+        with("/z/s500/20", ""),
+        with("/z/s503/0", ""),
+        with("/z/s503-chunked/20", ""),
+        with("/z/s503-chunked-gap/3000", ""),
+      ],
+    ),
+    (
+      "custom_response_of_a_class_and_a_request_header",
+      vec![
+        with("/z/s404/20", "x-custom: yes\r\n"),
+        with("/z/s404/20", ""),
+        with("/z/s404/20", "x-custom: no\r\n"),
+        z("/z/s429/20", "x-custom: yes\r\n", "x-up: there"),
+        with("/z/s500/20", "x-custom: yes\r\n"),
+      ],
+    ),
+    (
+      "custom_response_of_a_response_header",
+      vec![
+        z("/z/s200/20", "", "x-up: teapot"),
+        z("/z/s418/20", "", "x-up: teapot"),
+        z("/z/s200/20", "", "x-up: kettle"),
+        z("/z/s200/20", "", "x-up: a|x-up: b"),
+        // The status comes first in the tree.
+        z("/z/s503/20", "", "x-up: teapot"),
+      ],
+    ),
+    (
+      "custom_response_without_a_body",
+      vec![with("/z/s302/20", ""), with("/z/s304/0", "")],
+    ),
+    (
+      "custom_response_of_local_replies",
+      vec![
+        with("/nowhere", ""),
+        with("/dead", ""),
+        with("/direct/503", ""),
+        with("/direct/teapot", ""),
+        req("/other", "Host: strict.example.com\r\nx-custom: yes\r\n"),
+        req("/other", "Host: strict.example.com\r\n"),
+      ],
+    ),
+    (
+      "custom_response_to_a_head_request",
+      vec![
+        Step::new(b"HEAD /z/s503/20 HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+        Step::new(b"HEAD /z/s404/20 HTTP/1.1\r\nHost: example.com\r\nx-custom: yes\r\n\r\n"),
+        Step::new(b"HEAD /nowhere HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+      ],
+    ),
+    (
+      "custom_response_to_a_grpc_request",
+      vec![
+        with("/z/s503/20", "content-type: application/grpc\r\n"),
+        with(
+          "/z/s404/20",
+          "content-type: application/grpc\r\nx-custom: yes\r\n",
+        ),
+      ],
+    ),
+    (
+      "custom_response_to_a_request_with_a_body",
+      vec![
+        Step::new(
+          b"POST /z/s503/20 HTTP/1.1\r\nHost: example.com\r\ncontent-length: 5\r\n\r\nhello",
+        ),
+        Step::new(
+          b"POST /z/s404/20 HTTP/1.1\r\nHost: example.com\r\nx-custom: yes\r\ntransfer-encoding: \
+            chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        ),
+      ],
+    ),
+    (
+      "custom_response_of_every_level",
+      vec![
+        req("/z/s503/20", "Host: levels.example.com\r\nx-r: route\r\n"),
+        req("/z/s404/20", "Host: levels.example.com\r\nx-r: route\r\n"),
+        req("/z/s503/20", "Host: levels.example.com\r\n"),
+        req("/z/s404/20", "Host: levels.example.com\r\n"),
+        req(
+          "/z/s429/20",
+          "Host: levels.example.com\r\nx-custom: yes\r\n",
+        ),
+        req("/z/s200/20", "Host: levels.example.com\r\n"),
+      ],
+    ),
+    (
+      "custom_response_http2",
+      vec![
+        Step::h2(vec![H2Request::get("/z/s503/20")]),
+        Step::h2(vec![H2Request::get("/z/s404/20").header("x-custom", "yes")]),
+        Step::h2(vec![
+          H2Request::get("/z/s200/20").header("x-z", "x-up: teapot")
+        ]),
+        Step::h2(vec![H2Request::get("/z/s302/20")]),
+        Step::h2(vec![H2Request::get("/z/s503-trailers/300")]),
+        Step::h2(vec![H2Request::get("/z/s200/20")]),
+        Step::h2(vec![H2Request::get("/nowhere")]),
+      ],
+    ),
+    (
+      "custom_response_several_on_a_connection",
+      vec![
+        with("/z/s503/20", ""),
+        with("/z/s200/20", ""),
+        with("/z/s404/20", "x-custom: yes\r\n"),
+        with("/z/s503-chunked/200", ""),
+        with("/z/s200/20", ""),
+      ],
+    ),
+  ];
+  let locals = Additions {
+    filters: custom_response::filter(&filter_matcher).leak(),
+    routes: routes.clone().leak(),
+    ..Additions::default()
+  };
+  // The connection manager's own rewriting of local replies takes the policy's too.
+  let mapped = Additions {
+    filters: custom_response::filter(&filter_matcher).leak(),
+    routes: routes.leak(),
+    hcm: "local_reply_config:\n  mappers:\n  - filter: {status_code_filter: {comparison: {op: EQ, \
+          value: {default_value: 503, runtime_key: none}}}}\n    status_code: 510\n    body: \
+          {inline_string: mapped}\n  body_format: {text_format_source: {inline_string: \
+          \"<%LOCAL_REPLY_BODY%> %RESPONSE_CODE%\\n\"}}\n",
+    ..Additions::default()
+  };
+  let mapped_cases: Vec<Case> = vec![(
+    "custom_response_that_the_local_reply_config_rewrites",
+    vec![
+      with("/z/s503/20", ""),
+      with("/z/s404/20", "x-custom: yes\r\n"),
+      z("/z/s200/20", "", "x-up: teapot"),
+      with("/direct/teapot", ""),
+      with("/nowhere", ""),
+      with("/z/s200/20", ""),
+    ],
+  )];
+  // A tree that reads the request's headers first cannot tell without them.
+  let request_first = Additions {
+    filters: custom_response::filter(&matcher(&[
+      (
+        is(&request_header("x-custom"), "yes"),
+        local("body: {inline_string: \"by the request\\n\"}"),
+      ),
+      (
+        is(&status(), "400"),
+        local("body: {inline_string: \"custom 400\\n\"}"),
+      ),
+    ]))
+    .leak(),
+    ..Additions::default()
+  };
+  let request_first_cases: Vec<Case> = vec![
+    (
+      "custom_response_cannot_tell_without_request_headers",
+      vec![Step::new(
+        b"GET / HTTP/1.1\r\nHost: example.com\r\nbad header\r\n\r\n",
+      )],
+    ),
+    (
+      "custom_response_of_a_status_after_a_request_header",
+      vec![
+        with("/z/s400/20", ""),
+        with("/z/s400/20", "x-custom: yes\r\n"),
+        with("/z/s200/20", "x-custom: yes\r\n"),
+        with("/z/s200/20", ""),
+      ],
+    ),
+  ];
+
+  // Redirect policies, behind a fault filter that answers before the request gets to them.
+  let mutations = "response_headers_to_add: [{header: {key: x-redirected, value: \
+                   \"%RESPONSE_CODE%|%REQ(:path)%|%REQ(:authority)%\"}}], request_headers_to_add: \
+                   [{header: {key: x-from, value: \"%REQ(:path)%|%REQ(:method)%\"}}]";
+  let to = |fields: &str| redirect(&format!("{fields}, {mutations}"));
+  let redirects = matcher(&[
+    (
+      is(&status(), "503"),
+      to("uri: \"http://fallback.example.com/z/s200/30\""),
+    ),
+    (
+      is(&status(), "404"),
+      to(
+        "redirect_action: {host_redirect: fallback.example.com, path_redirect: \
+         \"/z/s202/10?q=1\"}, status_code: 299",
+      ),
+    ),
+    (
+      is(&status(), "500"),
+      to("redirect_action: {path_rewrite: \"/z/s201/5/%REQ(x-n)%\", strip_query: true}"),
+    ),
+    (
+      is(&status(), "502"),
+      to("uri: \"http://strict.example.com/missing\""),
+    ),
+    (
+      is(&status(), "501"),
+      to("uri: \"http://example.com/direct/teapot\""),
+    ),
+    (
+      is(&status(), "429"),
+      to("uri: \"https://fallback.example.com:8443/z/s200/8?a=b#fragment\""),
+    ),
+    (
+      is(&response_header("x-up"), "again"),
+      to("uri: \"http://example.com/z/s503/5\""),
+    ),
+    (
+      is(&status(), "418"),
+      to("redirect_action: {port_redirect: 8080, https_redirect: true}"),
+    ),
+  ]);
+  let redirect_routes =
+    "route_config:\n  validate_clusters: false\n  virtual_hosts:\n  - name: fallback\n    \
+     domains: [\"fallback.example.com\", \"fallback.example.com:*\"]\n    \
+     response_headers_to_add: [{header: {key: x-fallback, value: \"1\"}}]\n    routes:\n    - \
+     match: {prefix: /}\n      name: fallback\n      route: {cluster: backend}\n  - name: \
+     strict\n    domains: [\"strict.example.com\"]\n    routes:\n    - match: {path: /only}\n      \
+     route: {cluster: backend}\n  - name: all\n    domains: [\"*\"]\n    routes:\n    - match: \
+     {prefix: /direct/teapot}\n      direct_response: {status: 418, body: {inline_string: direct \
+     teapot}}\n    - match: {prefix: /direct/503}\n      direct_response: {status: 503, body: \
+     {inline_string: direct body}}\n    - match: {prefix: /}\n      name: all\n      route: \
+     {cluster: backend}\n";
+  let redirected = Additions {
+    filters: format!(
+      "- name: envoy.filters.http.fault\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault\n    abort: \
+       {{header_abort: {{}}, percentage: {{numerator: 100}}}}\n{}",
+      custom_response::filter(&redirects)
+    )
+    .leak(),
+    routes: redirect_routes,
+    ..Additions::default()
+  };
+  let redirect_cases: Vec<Case> = vec![
+    (
+      "custom_response_redirect_to_a_uri",
+      vec![
+        with("/z/s503/20", ""),
+        with("/z/s200/20", ""),
+        with("/z/s503/20?q=kept", "x-extra: 1\r\n"),
+        with("/z/s429/20", ""),
+      ],
+    ),
+    (
+      "custom_response_redirect_action",
+      vec![
+        with("/z/s404/20?q=0", ""),
+        with("/z/s500/20?q=0", "x-n: 7\r\n"),
+        with("/z/s500/20?q=0", ""),
+        with("/z/s418/20?q=0", ""),
+      ],
+    ),
+    (
+      "custom_response_redirect_without_a_route",
+      vec![with("/z/s502/20", ""), with("/z/s200/20", "")],
+    ),
+    (
+      "custom_response_redirect_to_a_direct_response",
+      vec![with("/z/s501/20", "")],
+    ),
+    (
+      "custom_response_redirect_is_not_matched_again",
+      vec![z("/z/s200/20", "", "x-up: again")],
+    ),
+    (
+      "custom_response_redirect_of_local_replies",
+      vec![
+        with("/direct/503", ""),
+        // The fault filter answers before the request gets to the custom response filter.
+        with("/z/s200/20", "x-envoy-fault-abort-request: 503\r\n"),
+        with("/z/s200/20", "x-envoy-fault-abort-request: 404\r\n"),
+      ],
+    ),
+    (
+      "custom_response_redirect_of_a_request_with_a_body",
+      vec![
+        Step::new(
+          b"POST /z/s503/20 HTTP/1.1\r\nHost: example.com\r\ncontent-length: 5\r\n\r\nhello",
+        ),
+        Step::new(
+          b"POST /z/s404/20 HTTP/1.1\r\nHost: example.com\r\ntransfer-encoding: \
+            chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        ),
+      ],
+    ),
+    (
+      "custom_response_redirect_http2",
+      vec![
+        Step::h2(vec![H2Request::get("/z/s503/20")]),
+        Step::h2(vec![H2Request::get("/z/s404/20")]),
+        Step::h2(vec![H2Request::get("/z/s502/20")]),
+        Step::h2(vec![H2Request::get("/z/s200/20")]),
+      ],
+    ),
+    (
+      "custom_response_redirect_several_on_a_connection",
+      vec![
+        with("/z/s503/20", ""),
+        with("/z/s200/20", ""),
+        with("/z/s404/20", ""),
+        with("/z/s502/20", ""),
+        with("/z/s503-chunked/200", ""),
+      ],
+    ),
+  ];
+  vec![
+    (locals, local_cases),
+    (mapped, mapped_cases),
+    (request_first, request_first_cases),
+    (redirected, redirect_cases),
+  ]
 }
 
 /// Envoy's zlib and HCM v2's do not write the same bytes for the same body, so how many bytes a

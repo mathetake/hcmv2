@@ -1,8 +1,9 @@
 //! An xDS match tree on request headers and filter state, as `source/common/matcher` evaluates
 //! it: a virtual host's `matcher`, whose actions are routes (`RouteMatchAction` and
 //! `RouteListMatchAction`), the matcher cluster specifier plugin's, whose actions name clusters,
-//! or the RBAC filter's, whose actions allow or deny and whose inputs may be the connection's
-//! addresses and the stream's dynamic metadata as well.
+//! the RBAC filter's, whose actions allow or deny and whose inputs may be the connection's
+//! addresses and the stream's dynamic metadata as well, or the custom response filter's, whose
+//! actions are responses and whose inputs may be the response's headers and status.
 
 use super::matcher::{StringMatcher, ValueMatcher};
 use crate::filter_state::FilterState;
@@ -28,6 +29,11 @@ use envoy_types::pb::envoy::extensions::matching::input_matchers::metadata::v3 a
 use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
 use envoy_types::pb::envoy::r#type::matcher::v3::{
   HttpRequestHeaderMatchInput,
+  HttpRequestTrailerMatchInput,
+  HttpResponseHeaderMatchInput,
+  HttpResponseStatusCodeClassMatchInput,
+  HttpResponseStatusCodeMatchInput,
+  HttpResponseTrailerMatchInput,
   RegexMatcher,
   StringMatcher as StringMatcherProto,
 };
@@ -71,6 +77,10 @@ pub enum Inputs {
   /// with its headers: of those HCM v2 takes request headers, filter state, the connection's
   /// addresses and server name, and dynamic metadata.
   Rbac,
+  /// Any HTTP input, for a tree that is asked once the response's headers are there: HCM v2
+  /// takes what it takes of a connection's, the response's headers and status, and trailers,
+  /// which are never there by then.
+  Response,
 }
 
 /// What a tree's inputs read: `HttpMatchingData`.
@@ -80,6 +90,11 @@ pub struct Data<'a> {
   pub filter_state: Option<&'a FilterState>,
   /// What the network and metadata inputs read, for a tree that may have them.
   pub network: Option<&'a Network<'a>>,
+  /// The response's headers, for a tree that may read them.
+  pub response: Option<&'a HeaderMap>,
+  /// The stream has no request headers, and `headers` are none: an input that reads them cannot
+  /// tell, which is not the same as a header that is not there.
+  pub request_missing: bool,
 }
 
 /// The connection and the dynamic metadata of a stream, as `HttpMatchingData` has them: the
@@ -115,6 +130,23 @@ enum Input {
   /// `DynamicMetadataInput`: the namespace and the keys of the path in it. Its value is no
   /// string, so only a metadata matcher matches it.
   DynamicMetadata(String, Vec<String>),
+  /// `HttpResponseHeaderMatchInput`, by the lowercased header name.
+  ResponseHeader(Vec<u8>),
+  /// `HttpResponseStatusCodeMatchInput`: the status as a number.
+  StatusCode,
+  /// `HttpResponseStatusCodeClassMatchInput`: `1xx` to `5xx`.
+  StatusCodeClass,
+  /// `HttpRequestTrailerMatchInput` and `HttpResponseTrailerMatchInput`, of trailers that are
+  /// not there yet when the tree is asked.
+  Trailer,
+}
+
+/// `Utility::getResponseStatusOrNullopt`.
+pub fn status(response: &HeaderMap) -> Option<u64> {
+  std::str::from_utf8(response.get(b":status")?)
+    .ok()?
+    .parse()
+    .ok()
 }
 
 impl Network<'_> {
@@ -140,7 +172,33 @@ impl Input {
       Input::ServerName => Some(data.network?.server_name)
         .filter(|name| !name.is_empty())
         .map(|name| Cow::Borrowed(name.as_bytes())),
-      Input::DynamicMetadata(..) => None,
+      Input::DynamicMetadata(..) | Input::Trailer => None,
+      Input::ResponseHeader(name) => input_value(data.response?, name),
+      Input::StatusCode => owned(status(data.response?)?.to_string()),
+      Input::StatusCodeClass => {
+        let class: &[u8] = match status(data.response?)? {
+          100 ..= 199 => b"1xx",
+          200 ..= 299 => b"2xx",
+          300 ..= 399 => b"3xx",
+          400 ..= 499 => b"4xx",
+          500 ..= 599 => b"5xx",
+          _ => return None,
+        };
+        Some(Cow::Borrowed(class))
+      },
+    }
+  }
+
+  /// `DataAvailability::NotAvailable`: what the input reads is not there to be read, so a
+  /// matcher of it can say neither yes nor no.
+  fn unavailable(&self, data: Data) -> bool {
+    match self {
+      Input::Header(_) => data.request_missing,
+      Input::ResponseHeader(_) | Input::StatusCode | Input::StatusCodeClass => {
+        data.response.is_none()
+      },
+      Input::Trailer => true,
+      _ => false,
     }
   }
 
@@ -273,6 +331,12 @@ impl MatchTree {
 
   /// The indexes of the action the request matches, if any.
   pub fn actions(&self, data: Data) -> Option<&[usize]> {
+    self.find(data).ok().flatten()
+  }
+
+  /// `MatchTree::match`: the action that matches, none, or the tree's inability to tell for want
+  /// of what one of its inputs reads, which ends the match without an action.
+  fn find(&self, data: Data) -> Result<Option<&[usize]>, UnableToMatch> {
     let on_no_match = || resolve(self.on_no_match.as_ref(), data);
     match &self.kind {
       Kind::Any => on_no_match(),
@@ -282,6 +346,7 @@ impl MatchTree {
         let mut last: Option<(&Input, Option<Cow<[u8]>>)> = None;
         for (p, on_match) in matchers {
           let matches = match p {
+            Predicate::Single(input, _) if input.unavailable(data) => return Err(UnableToMatch),
             Predicate::Single(input, m) => {
               if !last.as_ref().is_some_and(|(read, _)| *read == input) {
                 last = Some((input, input.value(data)));
@@ -289,39 +354,56 @@ impl MatchTree {
               let value = last.as_ref().and_then(|(_, value)| value.as_deref());
               value.is_some_and(|value| m.matches(value))
             },
-            _ => p.matches(data),
+            _ => p.decide(data)?,
           };
-          if let Some(found) = matches.then(|| resolve(Some(on_match), data)).flatten() {
-            return Some(found);
+          if !matches {
+            continue;
+          }
+          if let Some(found) = resolve(Some(on_match), data)? {
+            return Ok(Some(found));
           }
         }
         on_no_match()
+      },
+      Kind::Exact(input, _) | Kind::Prefix(input, _) if input.unavailable(data) => {
+        Err(UnableToMatch)
       },
       Kind::Exact(input, children) => {
         let Some(value) = input.value(data) else {
           return on_no_match();
         };
-        resolve(children.get(&*value), data).or_else(on_no_match)
+        match resolve(children.get(&*value), data)? {
+          Some(found) => Ok(Some(found)),
+          None => on_no_match(),
+        }
       },
       Kind::Prefix(input, children) => {
         let Some(value) = input.value(data) else {
           return on_no_match();
         };
-        children
-          .iter()
-          .filter(|(k, _)| value.starts_with(k))
-          .find_map(|(_, o)| resolve(Some(o), data))
-          .or_else(on_no_match)
+        for (_, on_match) in children.iter().filter(|(k, _)| value.starts_with(k)) {
+          if let Some(found) = resolve(Some(on_match), data)? {
+            return Ok(Some(found));
+          }
+        }
+        on_no_match()
       },
     }
   }
 }
 
+/// `MatchState::UnableToMatch`: an input read what is not there to be read.
+struct UnableToMatch;
+
 /// `handleRecursionAndSkips`, without the skips of `keep_matching`, which no tree here may have.
-fn resolve<'a>(on_match: Option<&'a OnMatch>, data: Data) -> Option<&'a [usize]> {
-  match &on_match?.then {
-    Then::Tree(tree) => tree.actions(data),
-    Then::Actions(actions) => Some(actions),
+fn resolve<'a>(
+  on_match: Option<&'a OnMatch>,
+  data: Data,
+) -> Result<Option<&'a [usize]>, UnableToMatch> {
+  match on_match.map(|o| &o.then) {
+    Some(Then::Tree(tree)) => tree.find(data),
+    Some(Then::Actions(actions)) => Ok(Some(actions)),
+    None => Ok(None),
   }
 }
 
@@ -348,7 +430,7 @@ impl OnMatch {
         Inputs::Rbac => {
           format!("requirement violation while creating RBAC match tree: {violation}")
         },
-        Inputs::Http | Inputs::Connection => {
+        Inputs::Http | Inputs::Connection | Inputs::Response => {
           format!("requirement violation while creating match tree: {violation}")
         },
       });
@@ -442,10 +524,15 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
   if matches!(inputs, Inputs::Rbac) {
     return rbac_input(input, type_url);
   }
-  if let (Inputs::Connection, Some(found)) = (inputs, network_input(type_url)) {
+  if matches!(inputs, Inputs::Response) {
+    if let Some(found) = response_input(input, type_url)? {
+      return Ok(found);
+    }
+  }
+  if let (Inputs::Connection | Inputs::Response, Some(found)) = (inputs, network_input(type_url)) {
     return Ok(found);
   }
-  if matches!(inputs, Inputs::Http | Inputs::Connection) {
+  if matches!(inputs, Inputs::Http | Inputs::Connection | Inputs::Response) {
     return Err(format!("match tree input {type_url} is not supported yet"));
   }
   if DYNAMIC_MODULE_INPUTS.contains(&type_url) {
@@ -456,6 +543,34 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
   Err(format!(
     "requirement violation while creating route match tree: INVALID_ARGUMENT: Route table can \
      only match on request headers, saw {type_url}"
+  ))
+}
+
+/// An input of the response: a header, the status code or its class, or a trailer.
+fn response_input(input: &TypedExtensionConfig, type_url: &str) -> Result<Option<Input>, String> {
+  let (_, value) = typed_value(input);
+  Ok(Some(
+    if type_url == HttpResponseHeaderMatchInput::type_url() {
+      let h = HttpResponseHeaderMatchInput::decode(value)
+        .map_err(|e| format!("input '{}': {e}", input.name))?;
+      let name = &h.header_name;
+      if name.is_empty() || name.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+        return Err(format!(
+          "HttpResponseHeaderMatchInput header_name '{name}' is invalid"
+        ));
+      }
+      Input::ResponseHeader(name.to_ascii_lowercase().into_bytes())
+    } else if type_url == HttpResponseStatusCodeMatchInput::type_url() {
+      Input::StatusCode
+    } else if type_url == HttpResponseStatusCodeClassMatchInput::type_url() {
+      Input::StatusCodeClass
+    } else if type_url == HttpRequestTrailerMatchInput::type_url()
+      || type_url == HttpResponseTrailerMatchInput::type_url()
+    {
+      Input::Trailer
+    } else {
+      return Ok(None);
+    },
   ))
 }
 
@@ -551,6 +666,43 @@ impl Predicate {
       Some(MatchType::NotMatcher(p)) => Self::Not(Box::new(Predicate::new(p, inputs)?)),
       Some(_) | None => return Err("predicate has no match_type".to_string()),
     })
+  }
+
+  /// `FieldMatcher::match`: whether the predicate matches, unless it cannot tell.
+  fn decide(&self, data: Data) -> Result<bool, UnableToMatch> {
+    match self {
+      Self::Single(input, _) | Self::Ip(input, ..) | Self::Metadata(input, ..)
+        if input.unavailable(data) =>
+      {
+        Err(UnableToMatch)
+      },
+      // One that matches is enough, whatever the others cannot tell.
+      Self::Or(list) => {
+        let mut unable = false;
+        for p in list {
+          match p.decide(data) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {},
+            Err(UnableToMatch) => unable = true,
+          }
+        }
+        if unable {
+          Err(UnableToMatch)
+        } else {
+          Ok(false)
+        }
+      },
+      Self::And(list) => {
+        for p in list {
+          if !p.decide(data)? {
+            return Ok(false);
+          }
+        }
+        Ok(true)
+      },
+      Self::Not(p) => Ok(!p.decide(data)?),
+      _ => Ok(self.matches(data)),
+    }
   }
 
   fn matches(&self, data: Data) -> bool {
@@ -839,6 +991,8 @@ pub(crate) mod tests {
         headers: &h,
         filter_state: None,
         network: None,
+        response: None,
+        request_missing: false,
       })
       .map(|r| r.iter().map(|i| names[*i].clone()).collect())
   }
@@ -869,6 +1023,8 @@ pub(crate) mod tests {
           headers: &h,
           filter_state: state,
           network: None,
+          response: None,
+          request_missing: false,
         })
         .map(|r| names[r[0]].clone())
     };
@@ -996,7 +1152,10 @@ pub(crate) mod tests {
   }
 
   /// A predicate of an input other than a header.
-  fn single(input: TypedExtensionConfig, matcher: single_predicate::Matcher) -> PredicateProto {
+  pub(crate) fn single(
+    input: TypedExtensionConfig,
+    matcher: single_predicate::Matcher,
+  ) -> PredicateProto {
     with(|p: &mut PredicateProto| {
       p.match_type = Some(MatchType::SinglePredicate(with(
         |s: &mut SinglePredicate| {
@@ -1007,11 +1166,11 @@ pub(crate) mod tests {
     })
   }
 
-  fn input<M: Message + Name>(m: &M) -> TypedExtensionConfig {
+  pub(crate) fn input<M: Message + Name>(m: &M) -> TypedExtensionConfig {
     typed("i", M::type_url(), m.encode_to_vec())
   }
 
-  fn is(value: &str) -> single_predicate::Matcher {
+  pub(crate) fn is(value: &str) -> single_predicate::Matcher {
     single_predicate::Matcher::ValueMatch(with(|m: &mut XdsStringMatcher| {
       m.match_pattern = Some(XdsPattern::Exact(value.to_string()))
     }))
@@ -1087,6 +1246,8 @@ pub(crate) mod tests {
         headers: &h,
         filter_state: None,
         network: Some(network),
+        response: None,
+        request_missing: false,
       })
       .is_some()
   }
@@ -1163,6 +1324,8 @@ pub(crate) mod tests {
       headers: &h,
       filter_state: None,
       network,
+      response: None,
+      request_missing: false,
     };
     assert!(tree.actions(data(Some(&n))).is_some());
     assert!(tree.actions(data(Some(&unknown))).is_none());
@@ -1522,5 +1685,255 @@ pub(crate) mod tests {
       )))
     });
     assert!(err(list(vec![(exact("a", "1"), bad)], None)).starts_with("action 'r': "));
+  }
+
+  pub(crate) fn headers(list: &[(&str, &str)]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for (k, v) in list {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    h
+  }
+
+  /// What a tree that may read the response picks for a response to a request, either of which
+  /// may not be there.
+  fn response_picks(
+    m: &Matcher,
+    request: Option<&[(&str, &str)]>,
+    response: Option<&[(&str, &str)]>,
+  ) -> Option<Vec<String>> {
+    let (tree, names) = build_as(m, Inputs::Response).unwrap();
+    let (request, response) = (request.map(headers), response.map(headers));
+    let none = HeaderMap::new();
+    tree
+      .actions(Data {
+        headers: request.as_ref().unwrap_or(&none),
+        filter_state: None,
+        network: None,
+        response: response.as_ref(),
+        request_missing: request.is_none(),
+      })
+      .map(|a| a.iter().map(|i| names[*i].clone()).collect())
+  }
+
+  pub(crate) fn status_is(code: &str) -> PredicateProto {
+    single(
+      input(&HttpResponseStatusCodeMatchInput::default()),
+      is(code),
+    )
+  }
+
+  fn class_is(class: &str) -> PredicateProto {
+    single(
+      input(&HttpResponseStatusCodeClassMatchInput::default()),
+      is(class),
+    )
+  }
+
+  pub(crate) fn response_header(name: &str) -> TypedExtensionConfig {
+    input(&with(|h: &mut HttpResponseHeaderMatchInput| {
+      h.header_name = name.to_string()
+    }))
+  }
+
+  #[test]
+  fn response_inputs() {
+    let m = list(
+      vec![
+        (status_is("503"), route("unavailable")),
+        (class_is("4xx"), route("client")),
+        (single(response_header("X-Up"), is("a,b")), route("joined")),
+        (exact("x-req", "1"), route("request")),
+        (class_is("1xx"), route("informational")),
+        (class_is("2xx"), route("ok")),
+      ],
+      Some(route("default")),
+    );
+    let picks = |request: &[(&str, &str)], response: &[(&str, &str)]| {
+      response_picks(&m, Some(request), Some(response))
+    };
+    assert_eq!(picks(&[], &[(":status", "503")]), names(&["unavailable"]));
+    assert_eq!(picks(&[], &[(":status", "404")]), names(&["client"]));
+    assert_eq!(picks(&[], &[(":status", "499")]), names(&["client"]));
+    // A header that is repeated reads as its values joined.
+    assert_eq!(
+      picks(&[], &[(":status", "500"), ("x-up", "a"), ("x-up", "b")]),
+      names(&["joined"])
+    );
+    assert_eq!(
+      picks(&[("x-req", "1")], &[(":status", "500"), ("x-up", "a")]),
+      names(&["request"])
+    );
+    assert_eq!(picks(&[], &[(":status", "199")]), names(&["informational"]));
+    assert_eq!(picks(&[], &[(":status", "200")]), names(&["ok"]));
+    assert_eq!(picks(&[], &[(":status", "500")]), names(&["default"]));
+    // A status that is no number, or none of a class, reads as nothing, which matches nothing.
+    for status in ["abc", "600", "99", ""] {
+      assert_eq!(picks(&[], &[(":status", status)]), names(&["default"]));
+    }
+    assert_eq!(picks(&[], &[]), names(&["default"]));
+
+    // Only a tree that is asked with the response may read it.
+    for inputs in [
+      Inputs::RouteTable,
+      Inputs::Http,
+      Inputs::Connection,
+      Inputs::Rbac,
+    ] {
+      for p in [
+        status_is("503"),
+        class_is("5xx"),
+        single(response_header("a"), is("1")),
+      ] {
+        assert!(build_as(&list(vec![(p, route("r"))], None), inputs).is_err());
+      }
+    }
+    // Such a tree reads the connection too.
+    let m = list(
+      vec![(
+        single(input(&DestinationPortInput::default()), is("80")),
+        route("r"),
+      )],
+      None,
+    );
+    assert!(build_as(&m, Inputs::Response).is_ok());
+    let m = list(
+      vec![(single(response_header("a\nb"), is("1")), route("r"))],
+      None,
+    );
+    assert_eq!(
+      build_as(&m, Inputs::Response).err().unwrap(),
+      "HttpResponseHeaderMatchInput header_name 'a\nb' is invalid"
+    );
+  }
+
+  /// A tree whose input reads what is not there to be read can say neither yes nor no, and
+  /// picks nothing, its `on_no_match` included.
+  #[test]
+  fn inputs_that_cannot_be_read() {
+    let bad_request: &[(&str, &str)] = &[(":status", "400")];
+    let m = list(
+      vec![
+        (exact("a", "1"), route("request")),
+        (status_is("400"), route("status")),
+      ],
+      Some(route("default")),
+    );
+    assert_eq!(response_picks(&m, None, Some(bad_request)), None);
+    assert_eq!(
+      response_picks(&m, Some(&[]), Some(bad_request)),
+      names(&["status"])
+    );
+    assert_eq!(
+      response_picks(&m, Some(&[("a", "1")]), Some(bad_request)),
+      names(&["request"])
+    );
+    // What was matched before the input that cannot be read stands.
+    let m = list(
+      vec![
+        (status_is("400"), route("status")),
+        (exact("a", "1"), route("request")),
+      ],
+      Some(route("default")),
+    );
+    assert_eq!(
+      response_picks(&m, None, Some(bad_request)),
+      names(&["status"])
+    );
+    assert_eq!(response_picks(&m, None, Some(&[(":status", "500")])), None);
+    // The response's inputs cannot be read without the response.
+    assert_eq!(response_picks(&m, Some(&[("a", "1")]), None), None);
+
+    // One predicate that matches is enough for an `or_matcher`; without one, a predicate that
+    // cannot tell leaves it unable to.
+    let either = |a: PredicateProto, b: PredicateProto| {
+      list(
+        vec![(combine(true, vec![a, b]), route("either"))],
+        Some(route("default")),
+      )
+    };
+    for m in [
+      either(exact("a", "1"), status_is("400")),
+      either(status_is("400"), exact("a", "1")),
+    ] {
+      assert_eq!(
+        response_picks(&m, None, Some(bad_request)),
+        names(&["either"])
+      );
+      assert_eq!(response_picks(&m, None, Some(&[(":status", "500")])), None);
+    }
+    // An `and_matcher` stops at the first predicate that does not match or cannot tell.
+    let both = |a: PredicateProto, b: PredicateProto| {
+      list(
+        vec![(combine(false, vec![a, b]), route("both"))],
+        Some(route("default")),
+      )
+    };
+    let m = both(status_is("400"), exact("a", "1"));
+    assert_eq!(response_picks(&m, None, Some(bad_request)), None);
+    assert_eq!(
+      response_picks(&m, None, Some(&[(":status", "500")])),
+      names(&["default"])
+    );
+    let m = both(exact("a", "1"), status_is("400"));
+    assert_eq!(response_picks(&m, None, Some(&[(":status", "500")])), None);
+    // What cannot be told cannot be negated.
+    let m = list(
+      vec![(not(exact("a", "1")), route("not"))],
+      Some(route("default")),
+    );
+    assert_eq!(response_picks(&m, None, Some(bad_request)), None);
+    assert_eq!(
+      response_picks(&m, Some(&[]), Some(bad_request)),
+      names(&["not"])
+    );
+
+    // Trailers are never there when the tree is asked.
+    for trailer in [
+      input(&HttpRequestTrailerMatchInput::default()),
+      input(&HttpResponseTrailerMatchInput::default()),
+    ] {
+      let m = list(
+        vec![(single(trailer.clone(), is("1")), route("trailer"))],
+        Some(route("default")),
+      );
+      assert_eq!(response_picks(&m, Some(&[]), Some(bad_request)), None);
+      let m = either(single(trailer, is("1")), status_is("400"));
+      assert_eq!(
+        response_picks(&m, Some(&[]), Some(bad_request)),
+        names(&["either"])
+      );
+    }
+
+    // A map's input, and a tree that a match leads to.
+    let m = tree(
+      "a",
+      false,
+      vec![("1", route("one"))],
+      Some(route("default")),
+    );
+    assert_eq!(
+      response_picks(&m, Some(&[]), Some(bad_request)),
+      names(&["default"])
+    );
+    assert_eq!(response_picks(&m, None, Some(bad_request)), None);
+    let m = tree("a", true, vec![("1", route("one"))], Some(route("default")));
+    assert_eq!(response_picks(&m, None, Some(bad_request)), None);
+    let inner = list(
+      vec![(exact("a", "1"), route("inner"))],
+      Some(route("inner default")),
+    );
+    let m = list(
+      vec![
+        (status_is("400"), nested(inner)),
+        (status_is("400"), route("next")),
+      ],
+      Some(route("default")),
+    );
+    assert_eq!(response_picks(&m, None, Some(bad_request)), None);
+    assert_eq!(
+      response_picks(&m, Some(&[]), Some(bad_request)),
+      names(&["inner default"])
+    );
   }
 }

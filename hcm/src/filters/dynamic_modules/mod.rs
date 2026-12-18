@@ -516,6 +516,7 @@ impl HttpFilter for ModuleFilter {
     cb: &mut dyn FilterCallbacks,
     code: u32,
     details: &str,
+    _body: &[u8],
     reset_imminent: bool,
   ) -> LocalReplyStatus {
     let Some(hook) = self.hooks().local_reply else {

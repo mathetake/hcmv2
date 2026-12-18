@@ -657,6 +657,7 @@ impl Connection {
       grpc,
       &mut (),
       |_, _| {},
+      |_, _| {},
       |_, _, _, _| b"text/plain".to_vec(),
     );
     if c.is_head || grpc.is_some() {

@@ -130,6 +130,8 @@ pub(crate) mod tests {
       headers,
       filter_state: None,
       network: None,
+      response: None,
+      request_missing: false,
     }
   }
 
@@ -208,6 +210,8 @@ pub(crate) mod tests {
         headers: &h,
         filter_state: state,
         network: None,
+        response: None,
+        request_missing: false,
       })
     };
     assert_eq!(cluster(None), "");

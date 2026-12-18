@@ -5728,6 +5728,7 @@ impl Connection {
       .chain
       .state_mut()
       .request_local_reply(LocalReplyRequest {
+        mutations: None,
         remove_headers: Vec::new(),
         status,
         headers,
@@ -6128,6 +6129,7 @@ fn router_reply_with(
   details: &str,
 ) -> LocalReplyRequest {
   LocalReplyRequest {
+    mutations: None,
     remove_headers: Vec::new(),
     status,
     headers,
@@ -6839,6 +6841,7 @@ mod tests {
       _cb: &mut dyn FilterCallbacks,
       code: u32,
       _: &str,
+      _: &[u8],
       _: bool,
     ) -> LocalReplyStatus {
       self.log(&format!("local_reply({code})"));
@@ -11441,6 +11444,7 @@ mod tests {
         _: &mut dyn FilterCallbacks,
         code: u32,
         _: &str,
+        _: &[u8],
         _: bool,
       ) -> LocalReplyStatus {
         self

@@ -133,6 +133,17 @@ impl FilterState {
     self.entries.insert(key.to_string(), entry);
   }
 
+  /// `set_internal` for as long as the request lives: a stream that is recreated leaves the
+  /// object to the one that takes its place.
+  pub fn set_internal_for_request(
+    &mut self,
+    key: &str,
+    object: Arc<dyn std::any::Any + Send + Sync>,
+  ) {
+    let entry = (Object::Internal(object), LifeSpan::Request);
+    self.entries.insert(key.to_string(), entry);
+  }
+
   /// `getDataReadOnly<T>`: the object under `key`, if it is one of HCM v2's own of this type.
   pub fn internal<T: 'static>(&self, key: &str) -> Option<&T> {
     match self.get(key)? {
@@ -196,9 +207,13 @@ mod tests {
     assert!(s.set("chain", Object::Bytes(b"1".to_vec()), LifeSpan::FilterChain));
     assert!(s.set("request", Object::Bytes(b"2".to_vec()), LifeSpan::Request));
     s.set_internal("internal", Arc::new(3u8));
+    s.set_internal_for_request("left", Arc::new(4u8));
     let mut next = s.take_for_recreated_stream();
     assert_eq!(next.bytes("request"), Some(b"2".to_vec()));
     assert!(next.get("chain").is_none() && next.get("internal").is_none());
+    // An object of a filter's own that is the request's is left to the stream that follows.
+    assert_eq!(next.internal::<u8>("left"), Some(&4));
+    assert!(s.get("left").is_none());
     // What the first stream keeps goes with it.
     assert_eq!(s.bytes("chain"), Some(b"1".to_vec()));
     assert_eq!(s.internal::<u8>("internal"), Some(&3));

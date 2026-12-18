@@ -513,6 +513,8 @@ pub fn mutate_request_headers<Id: AsRef<[u8]>>(
           server_name: &conn.requested_server_name,
           dynamic_metadata: crate::metadata::empty(),
         }),
+        response: None,
+        request_missing: false,
       })
     })
     .unwrap_or((settings.forward_client_cert, settings.client_cert_details));

@@ -6,6 +6,7 @@ pub mod buffer;
 pub mod compressor;
 pub mod cors;
 pub mod csrf;
+pub mod custom_response;
 pub mod dynamic_modules;
 pub mod ext_authz;
 pub mod ext_proc;
@@ -96,6 +97,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (compressor::TYPE_URL, compressor::new_factory),
   (cors::TYPE_URL, cors::new_factory),
   (csrf::TYPE_URL, csrf::new_factory),
+  (custom_response::TYPE_URL, custom_response::new_factory),
   (ext_authz::TYPE_URL, ext_authz::new_factory),
   (ext_proc::TYPE_URL, ext_proc::new_factory),
   (fault::TYPE_URL, fault::new_factory),
@@ -132,6 +134,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   (compressor::ROUTE_TYPE_URL, compressor::new_route_config),
   (cors::ROUTE_TYPE_URL, cors::new_route_config),
   (csrf::ROUTE_TYPE_URL, csrf::new_route_config),
+  (custom_response::TYPE_URL, custom_response::new_route_config),
   (jwt_authn::ROUTE_TYPE_URL, jwt_authn::new_route_config),
   (ext_authz::ROUTE_TYPE_URL, ext_authz::new_route_config),
   (ext_proc::ROUTE_TYPE_URL, ext_proc::new_route_config),

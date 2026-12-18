@@ -109,6 +109,14 @@ pub struct FakeCallbacks {
   pub continued: usize,
   /// The cluster of the route, if it forwards.
   pub cluster: Option<String>,
+  /// The request has no route.
+  pub no_route: bool,
+  /// The response code details the stream's info shows.
+  pub response_code_details: Option<String>,
+  /// The streams the filter recreated, by the response headers it gave for each.
+  pub recreated: Vec<Option<HeaderMap>>,
+  /// The mutations of the replies in `replies` that have some, by the index of the reply.
+  pub reply_mutations: Vec<(usize, std::sync::Arc<crate::filter::HeaderMutations>)>,
   /// The monotonic clock of the stream's info, in nanoseconds.
   pub now_ns: u64,
   /// The wall clock of the stream's info, in milliseconds since the epoch.
@@ -241,6 +249,19 @@ impl FilterCallbacks for FakeCallbacks {
     self.replies.push(reply);
   }
 
+  fn send_local_reply_with(
+    &mut self,
+    reply: LocalReply,
+    mutations: std::sync::Arc<crate::filter::HeaderMutations>,
+  ) {
+    self.reply_mutations.push((self.replies.len(), mutations));
+    self.replies.push(reply);
+  }
+
+  fn has_route(&mut self) -> bool {
+    !self.no_route
+  }
+
   fn continue_decoding(&mut self) {
     self.continued += 1;
     self.continued_decoding += 1;
@@ -312,6 +333,7 @@ impl FilterCallbacks for FakeCallbacks {
       response_flags: Some(&self.response_flags),
       upstream_host: self.upstream_host.as_ref(),
       timing: self.timing,
+      response_code_details: self.response_code_details.as_deref(),
       ..StreamInfo::default()
     })
   }
@@ -369,6 +391,11 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn clear_route_cache(&mut self) {
     self.cleared_route_cache += 1;
+  }
+
+  fn recreate_stream(&mut self, response: Option<HeaderMap>) -> bool {
+    self.recreated.push(response);
+    true
   }
 
   fn active_span(&self) -> Option<&crate::tracing::Span> {

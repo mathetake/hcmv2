@@ -11,6 +11,7 @@ pub use crate::format::StreamInfo;
 pub use crate::headers::HeaderMap;
 pub use crate::metadata::Metadata;
 pub use crate::response_flags::ResponseFlag;
+pub use crate::router::mutation::HeaderMutations;
 pub use crate::router::RouteConfig;
 pub use crate::scheduler::FilterScheduler;
 pub use crate::stream::{BodyKind, Direction, HeaderKind, ResponseFrame, Resume};
@@ -174,6 +175,15 @@ pub trait FilterCallbacks {
   /// Ends the stream with a local reply once the hook returns. Only the first reply counts, and
   /// none is sent from `on_local_reply` or after the stream completed.
   fn send_local_reply(&mut self, reply: LocalReply);
+  /// `send_local_reply` with mutations of the reply's headers that are evaluated once the reply
+  /// has the route's, as a `HeaderParser` in the `modify_headers` of Envoy's `sendLocalReply`.
+  fn send_local_reply_with(
+    &mut self,
+    reply: LocalReply,
+    _mutations: std::sync::Arc<HeaderMutations>,
+  ) {
+    self.send_local_reply(reply);
+  }
   /// Sends a part of the filter's own response. Every encoder filter runs on it, this one's
   /// included, as on a local reply, and the upstream's response, if any, is dropped.
   fn send_response(&mut self, _frame: ResponseFrame) {}
@@ -204,6 +214,11 @@ pub trait FilterCallbacks {
   /// Makes the router pick the route again from the request headers as they are then. The route
   /// is first picked when the request headers arrive, before any filter runs.
   fn clear_route_cache(&mut self) {}
+  /// Whether the request has a route, which is picked now if the route cache was cleared, as
+  /// `route()` picks it.
+  fn has_route(&mut self) -> bool {
+    false
+  }
   /// Makes the router pick the cluster of the route again, as `refreshRouteCluster` does: a
   /// cluster header is read again, and another weighted cluster than those picked is picked.
   fn refresh_route_cluster(&mut self) {}
@@ -373,12 +388,14 @@ pub trait HttpFilter {
     TrailersStatus::Continue
   }
 
-  /// Called on every filter before a local reply is sent.
+  /// Called on every filter before a local reply is sent, with the body it was asked to have,
+  /// which is `LocalReplyData::body_`.
   fn on_local_reply(
     &mut self,
     _cb: &mut dyn FilterCallbacks,
     _code: u32,
     _details: &str,
+    _body: &[u8],
     _reset_imminent: bool,
   ) -> LocalReplyStatus {
     LocalReplyStatus::Continue

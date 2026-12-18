@@ -22,7 +22,15 @@ use crate::filter::{
   TrailersStatus,
 };
 use crate::headers::HeaderMap;
-use crate::stream::{BodyKind, Direction, HeaderKind, LocalReplyRequest, Resume, StreamState};
+use crate::stream::{
+  BodyKind,
+  Direction,
+  HeaderKind,
+  LocalReplyRequest,
+  ReplyMutations,
+  Resume,
+  StreamState,
+};
 
 /// What a chain call produced, most often one output, which it holds without allocating.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -483,6 +491,7 @@ impl FilterChain {
     };
     // The filter manager sends the reply, so every encoder filter sees it.
     self.state.request_local_reply(LocalReplyRequest {
+      mutations: None,
       remove_headers: Vec::new(),
       status,
       headers: Vec::new(),
@@ -976,7 +985,7 @@ impl FilterChain {
         state: &mut self.state,
         index,
       };
-      reset |= f.on_local_reply(cb, reply.status, &reply.details, false)
+      reset |= f.on_local_reply(cb, reply.status, &reply.details, &reply.body, false)
         == LocalReplyStatus::ContinueAndResetStream;
     }
     self.state.in_local_reply_hook = false;
@@ -993,6 +1002,7 @@ impl FilterChain {
       grpc,
       &mut self.state,
       |state, h| state.apply_route_response_headers(h, &reply.details),
+      |state, h| state.apply_reply_mutations(h, reply.mutations.as_ref(), &reply.details),
       |state, h, code, body| state.rewrite_local_reply(h, code, body, &reply.details),
     );
     let headers_only = self.is_grpc_request || body.is_empty() || self.is_head_request;
@@ -1028,6 +1038,20 @@ impl FilterChain {
 struct StreamCallbacks<'a> {
   state: &'a mut StreamState,
   index: usize,
+}
+
+impl StreamCallbacks<'_> {
+  fn request_local_reply(&mut self, reply: LocalReply, mutations: Option<ReplyMutations>) {
+    self.state.request_local_reply(LocalReplyRequest {
+      mutations,
+      status: reply.status,
+      headers: reply.headers,
+      body: reply.body,
+      details: reply.details,
+      grpc_status: reply.grpc_status,
+      remove_headers: reply.remove_headers,
+    });
+  }
 }
 
 impl FilterCallbacks for StreamCallbacks<'_> {
@@ -1076,14 +1100,15 @@ impl FilterCallbacks for StreamCallbacks<'_> {
   }
 
   fn send_local_reply(&mut self, reply: LocalReply) {
-    self.state.request_local_reply(LocalReplyRequest {
-      status: reply.status,
-      headers: reply.headers,
-      body: reply.body,
-      details: reply.details,
-      grpc_status: reply.grpc_status,
-      remove_headers: reply.remove_headers,
-    });
+    self.request_local_reply(reply, None);
+  }
+
+  fn send_local_reply_with(
+    &mut self,
+    reply: LocalReply,
+    mutations: std::sync::Arc<crate::router::mutation::HeaderMutations>,
+  ) {
+    self.request_local_reply(reply, Some(ReplyMutations(mutations)));
   }
 
   fn continue_decoding(&mut self) {
@@ -1112,6 +1137,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn clear_route_cache(&mut self) {
     self.state.clear_route_cache();
+  }
+
+  fn has_route(&mut self) -> bool {
+    self.state.route().is_some()
   }
 
   fn refresh_route_cluster(&mut self) {
@@ -1283,6 +1312,7 @@ pub fn local_reply_headers<S>(
   grpc: Option<bool>,
   state: &mut S,
   route: impl FnOnce(&mut S, &mut HeaderMap),
+  mutate: impl FnOnce(&mut S, &mut HeaderMap),
   rewrite: impl FnOnce(&mut S, &mut HeaderMap, &mut u32, &mut Vec<u8>) -> Vec<u8>,
 ) -> (HeaderMap, Vec<u8>) {
   let mut h = HeaderMap::new();
@@ -1294,6 +1324,7 @@ pub fn local_reply_headers<S>(
   for (k, v) in &reply.headers {
     h.add(k, v);
   }
+  mutate(state, &mut h);
   let mut code = reply.status;
   let mut body = reply.body.clone();
   let content_type_before = h.get(b"content-type").map(<[u8]>::to_vec);
@@ -1505,6 +1536,7 @@ mod tests {
       cb: &mut dyn FilterCallbacks,
       code: u32,
       details: &str,
+      _body: &[u8],
       reset: bool,
     ) -> LocalReplyStatus {
       self.record(format!("local_reply({code},{details},{reset})"));
@@ -3209,6 +3241,7 @@ mod tests {
     c.encode_headers(false);
     take(&log);
     c.state_mut().request_local_reply(LocalReplyRequest {
+      mutations: None,
       remove_headers: Vec::new(),
       status: 502,
       headers: vec![],
@@ -3235,12 +3268,57 @@ mod tests {
   ) -> HeaderMap {
     let rewrite =
       |_: &mut (), _: &mut HeaderMap, _: &mut u32, _: &mut Vec<u8>| b"text/plain".to_vec();
-    local_reply_headers(reply, grpc, &mut (), |_, h| route(h), rewrite).0
+    local_reply_headers(reply, grpc, &mut (), |_, h| route(h), |_, _| {}, rewrite).0
+  }
+
+  #[test]
+  fn local_reply_mutations_follow_the_route_s_and_the_reply_s_own_headers() {
+    let reply = LocalReplyRequest {
+      mutations: None,
+      remove_headers: Vec::new(),
+      status: 503,
+      headers: vec![(b"x-own".to_vec(), b"1".to_vec())],
+      body: b"body".to_vec(),
+      details: String::new(),
+      grpc_status: None,
+    };
+    // The local reply configuration rewrites the reply as the mutations left it, and a content
+    // type that they set stays.
+    let rewrite = |_: &mut (), h: &mut HeaderMap, _: &mut u32, _: &mut Vec<u8>| {
+      assert!(h.contains(b"x-mutated"));
+      b"text/plain".to_vec()
+    };
+    let (h, body) = local_reply_headers(
+      &reply,
+      None,
+      &mut (),
+      |_, h| h.add(b"x-route", b"1"),
+      |_, h| {
+        assert!(h.contains(b"x-route") && h.contains(b"x-own"));
+        h.add(b"x-mutated", b"1");
+        h.add(b"content-type", b"application/json");
+      },
+      rewrite,
+    );
+    assert_eq!(body, b"body");
+    let expected: Vec<(String, String)> = [
+      (":status", "503"),
+      ("x-route", "1"),
+      ("x-own", "1"),
+      ("x-mutated", "1"),
+      ("content-type", "application/json"),
+      ("content-length", "4"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(entries(&h), expected);
   }
 
   #[test]
   fn local_reply_headers_follow_prepare_local_reply() {
     let mut reply = LocalReplyRequest {
+      mutations: None,
       remove_headers: Vec::new(),
       status: 200,
       headers: vec![
@@ -3263,6 +3341,7 @@ mod tests {
   #[test]
   fn local_reply_headers_are_removed_before_the_filters_are_added() {
     let reply = LocalReplyRequest {
+      mutations: None,
       remove_headers: vec![
         b":status".to_vec(),
         b"x-route".to_vec(),
@@ -3291,6 +3370,7 @@ mod tests {
 
   fn grpc_reply(status: u32, body: &[u8]) -> LocalReplyRequest {
     LocalReplyRequest {
+      mutations: None,
       remove_headers: Vec::new(),
       status,
       headers: vec![],
@@ -3349,7 +3429,7 @@ mod tests {
         }
         content_type.to_vec()
       };
-      local_reply_headers(reply, grpc, &mut (), |_, _| {}, rewrite)
+      local_reply_headers(reply, grpc, &mut (), |_, _| {}, |_, _| {}, rewrite)
     };
     let mut reply = grpc_reply(404, b"");
     reply.headers = vec![(b"content-type".to_vec(), b"text/html".to_vec())];

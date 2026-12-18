@@ -555,6 +555,8 @@ impl Tree {
       headers: r.headers,
       filter_state: r.filter_state,
       network: Some(&network),
+      response: None,
+      request_missing: false,
     });
     let Some((name, action)) = matched.and_then(|a| a.first()).map(|i| &self.actions[*i]) else {
       return (false, None);
