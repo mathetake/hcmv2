@@ -132,8 +132,9 @@ pub struct TryLog {
   pub response_headers: Option<HeaderMap>,
   pub response_trailers: Option<HeaderMap>,
   pub details: Option<&'static str>,
-  /// The route's name and cluster when the upstream request was made.
+  /// The route's name, metadata and cluster when the upstream request was made.
   pub route_name: Option<Arc<str>>,
+  pub route_metadata: Option<Arc<crate::metadata::Metadata>>,
   pub cluster: Option<Arc<str>>,
   /// The try goes over a TCP connection pool, which has no HTTP protocol.
   pub tcp: bool,
@@ -189,6 +190,7 @@ impl Clone for TryLog {
       response_trailers: self.response_trailers.clone(),
       details: self.details,
       route_name: self.route_name.clone(),
+      route_metadata: self.route_metadata.clone(),
       cluster: self.cluster.clone(),
       tcp: self.tcp,
     }
@@ -1134,6 +1136,17 @@ impl StreamState {
 
   /// What the stream's info says as of now, with its route as last picked: a cleared route cache
   /// is not picked again for it, as Envoy's `StreamInfo::route` is not.
+  /// The metadata of the route of [`StreamState::route_info`], shared.
+  pub fn shared_route_metadata(&self) -> Option<Arc<crate::metadata::Metadata>> {
+    let (Some(t), Some(s)) = (&self.route.table, &self.route.selected) else {
+      return None;
+    };
+    Some(
+      t.shared_route_metadata(s)
+        .unwrap_or_else(|| Arc::new(crate::metadata::Metadata::default())),
+    )
+  }
+
   /// The route name and cluster of [`StreamState::route_info`], shared.
   pub fn shared_route_names(&self) -> (Option<Arc<str>>, Option<Arc<str>>) {
     let (Some(t), Some(s)) = (&self.route.table, &self.route.selected) else {
@@ -1147,7 +1160,10 @@ impl StreamState {
     let mut info = self.info.view();
     match (&self.route.table, &self.route.selected) {
       (Some(t), Some(s)) => t.add_route_info(s, &mut info),
-      (Some(t), None) => info.virtual_host_name = self.route.vhost.map(|v| t.virtual_host_name(v)),
+      (Some(t), None) => {
+        info.virtual_host_name = self.route.vhost.map(|v| t.virtual_host_name(v));
+        info.virtual_host_metadata = self.route.vhost.map(|v| t.virtual_host_metadata(v));
+      },
       _ => {},
     }
     if self.info.cluster_not_found {
@@ -1265,7 +1281,9 @@ impl StreamState {
     info.no_protocol = !self.info.upstream_ready || record.tcp;
     info.remote = remote;
     info.virtual_host_name = None;
+    info.virtual_host_metadata = None;
     info.route_name = record.route_name.as_deref();
+    info.route_metadata = record.route_metadata.as_deref();
     info.cluster = record.cluster.as_deref();
     info.attempt_count = None;
     info.response_code = record.response_code;

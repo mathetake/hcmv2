@@ -3479,6 +3479,12 @@ const ROUTE_CONFIG: &str = r#"route_config:
       direct_response:
         status: 200
         body_format: {text_format_source: {inline_string: "[%LOCAL_REPLY_BODY%]"}}
+    - match: {prefix: "/f/body-bytes"}
+      name: body-bytes
+      direct_response:
+        status: 200
+        body: {inline_string: "in"}
+        body_format: {text_format_source: {inline_bytes: "//5bJUxPQ0FMX1JFUExZX0JPRFklXQDDKCVSRVNQT05TRV9DT0RFJYlQTkc="}, content_type: image/png}
     - match: {prefix: "/f/rewrite"}
       name: rewrite
       route:

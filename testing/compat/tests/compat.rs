@@ -1603,6 +1603,11 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       "direct_response_body_format_without_a_body",
       vec![req("/f/body-empty", "Host: formats.example.com\r\n")],
     ),
+    // A format need not be text: Envoy Gateway serves an image so.
+    (
+      "direct_response_body_format_of_bytes",
+      vec![req("/f/body-bytes", "Host: formats.example.com\r\n")],
+    ),
     (
       "direct_response_body_format_grpc",
       vec![Step::new(
@@ -5469,6 +5474,8 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(custom_response_cases())
     .chain(cel_cases())
     .chain(cel_string_cases())
+    .chain(cel_format_cases())
+    .chain(formatter_cases())
     .chain(cel_matcher_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -12880,6 +12887,338 @@ fn cel_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ),
       (
         "cel_with_metadata_and_filter_state",
+        vec![with(
+          "/z/s200/20",
+          "x-metadata: logged\r\nx-filter-state: v\r\n",
+        )],
+      ),
+    ],
+  )]
+}
+
+/// The commands of a format that Envoy Gateway's access logs use: `%METADATA()%` of the route
+/// and of its virtual host, and those that `formatters` add.
+fn formatter_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const ROUTES: &str = r#"route_config:
+  virtual_hosts:
+  - name: other
+    domains: ["noroute.example.com"]
+    metadata: {filter_metadata: {ns: {k: only a virtual host}}}
+    routes:
+    - match: {prefix: "/only"}
+      route: {cluster: backend}
+  - name: with-metadata
+    domains: ["*"]
+    metadata:
+      filter_metadata:
+        envoy-gateway: {resources: [{kind: Gateway, name: gw, namespace: default, sectionName: http}]}
+        other: {n: 1.5, b: true, s: "a text"}
+    routes:
+    - match: {prefix: "/z"}
+      name: with-metadata
+      metadata:
+        filter_metadata:
+          envoy-gateway: {resources: [{kind: HTTPRoute, name: route-1, namespace: default}]}
+          ns: {k: of the route}
+      route: {cluster: backend}
+    - match: {prefix: "/plain"}
+      name: plain
+      route: {cluster: backend}
+    - match: {prefix: "/direct"}
+      metadata: {filter_metadata: {ns: {k: direct}}}
+      direct_response: {status: 200, body: {inline_string: "direct"}}
+    - match: {prefix: "/redirect"}
+      metadata: {filter_metadata: {ns: {k: redirect}}}
+      redirect: {path_redirect: "/elsewhere"}"#;
+  const FORMATTER: &str = "type.googleapis.com/envoy.extensions.formatter";
+  let file = |format: &str| {
+    format!(
+      "- name: more\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog\n    path: \
+       ACCESS_LOG.more.log\n    log_format: {format}\n"
+    )
+  };
+  let text = |line: &str, formatters: &str| {
+    let line = format!("{line}\n");
+    file(&format!(
+      "{{{formatters}text_format_source: {{inline_string: {line:?}}}}}"
+    ))
+  };
+  let without_query = format!(
+    "formatters: [{{name: envoy.formatter.req_without_query, typed_config: {{\"@type\": \
+     {FORMATTER}.req_without_query.v3.ReqWithoutQuery}}}}], "
+  );
+  let metadata = format!(
+    "formatters: [{{name: envoy.formatter.metadata, typed_config: {{\"@type\": \
+     {FORMATTER}.metadata.v3.Metadata}}}}], "
+  );
+  let cel = |config: &str| {
+    format!(
+      "formatters: [{{name: envoy.formatter.cel, typed_config: {{\"@type\": \
+       {FORMATTER}.cel.v3.Cel{config}}}}}], "
+    )
+  };
+  let loggers = [
+    text(
+      "M [%METADATA(ROUTE:envoy-gateway)%] [%METADATA(ROUTE:envoy-gateway:resources)%] \
+       [%METADATA(ROUTE:envoy-gateway:resources):10%] [%METADATA(ROUTE:ns:k)%] \
+       [%METADATA(ROUTE:ns:k):4%] [%METADATA(ROUTE:nope)%] [%METADATA(ROUTE:ns:nope)%]",
+      "",
+    ),
+    text(
+      "V [%METADATA(VIRTUAL_HOST:envoy-gateway:resources)%] [%METADATA(VIRTUAL_HOST:other:n)%] \
+       [%METADATA(VIRTUAL_HOST:other)%] [%METADATA(VIRTUAL_HOST:ns:k)%] \
+       [%METADATA(VIRTUAL_HOST:nope)%]",
+      "",
+    ),
+    text(
+      "D [%METADATA(DYNAMIC:recorder:tag)%] [%METADATA(DYNAMIC:recorder)%] \
+       [%DYNAMIC_METADATA(recorder:tag)%] [%METADATA(ROUTE:ns:k)%]",
+      &metadata,
+    ),
+    text(
+      "X [%CEL(xds.route_metadata)%] \
+       [%CEL(xds.route_metadata.filter_metadata['envoy-gateway'].resources[0].name)%] \
+       [%CEL(xds.virtual_host_metadata)%] \
+       [%CEL(xds.virtual_host_metadata.filter_metadata.other.n)%] \
+       [%CEL(has(xds.route_metadata))%] [%CEL(has(xds.virtual_host_metadata))%] \
+       [%CEL(xds.route_metadata.filter_metadata.ns.k)%]",
+      "",
+    ),
+    file(
+      "{json_format: {r: \"%METADATA(ROUTE:envoy-gateway:resources)%\", k: \
+       \"%METADATA(ROUTE:ns:k):4%\", v: \"%METADATA(VIRTUAL_HOST:other)%\", n: \
+       \"%METADATA(VIRTUAL_HOST:other:n)%\", d: \"%METADATA(DYNAMIC:recorder:tag)%\", c: \
+       \"%TYPED_CEL(xds.route_metadata)%\", vc: \"%TYPED_CEL(xds.virtual_host_metadata)%\", m: \
+       \"a %METADATA(ROUTE:ns:k)% b\"}}",
+    ),
+    text(
+      "Q [%REQ_WITHOUT_QUERY(:PATH)%] [%REQ_WITHOUT_QUERY(X-ENVOY-ORIGINAL-PATH?:PATH)%] \
+       [%REQ_WITHOUT_QUERY(:PATH):3%] [%REQ_WITHOUT_QUERY(x-nope)%] [%REQ_WITHOUT_QUERY(x-q)%] \
+       [%REQ_WITHOUT_QUERY(x-nope?x-q)%] [%REQ_WITHOUT_QUERY(X-Multi)%]",
+      &without_query,
+    ),
+    file(&format!(
+      "{{{without_query}json_format: {{p: \"%REQ_WITHOUT_QUERY(:PATH)%\", s: \
+       \"%REQ_WITHOUT_QUERY(:PATH):2%\", n: \"%REQ_WITHOUT_QUERY(x-nope)%\", m: \"a \
+       %REQ_WITHOUT_QUERY(:PATH)% b\"}}}}"
+    )),
+    text(
+      "C [%CEL(string(response.code) + '!')%] [%CEL(request.path)%]",
+      &cel(", cel_config: {enable_string_conversion: true, enable_string_concat: true}"),
+    ),
+    text(
+      "E [%CEL(response.code)%] [%TYPED_CEL(request.path):3%]",
+      &cel(""),
+    ),
+  ]
+  .concat();
+  let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  vec![(
+    Additions {
+      routes: ROUTES,
+      access_logs: loggers.leak(),
+      ..Additions::default()
+    },
+    vec![
+      (
+        "formatters_of_a_route_with_metadata",
+        vec![with(
+          "/z/s200/20?x=1&y=2",
+          "x-metadata: logged\r\nx-q: ?q\r\nx-multi: /a?b\r\nx-multi: /c\r\n",
+        )],
+      ),
+      (
+        "formatters_of_a_route_without_metadata",
+        vec![with("/plain?x", "")],
+      ),
+      (
+        "formatters_of_a_direct_response",
+        vec![with("/direct#fragment", "")],
+      ),
+      ("formatters_of_a_redirect", vec![with("/redirect?", "")]),
+      (
+        "formatters_of_a_virtual_host_without_a_route",
+        vec![req("/?q", "Host: noroute.example.com\r\n")],
+      ),
+      (
+        "formatters_over_http2",
+        vec![Step::h2(vec![
+          H2Request::get("/z/s503/20?x=1").header("x-q", "?q")
+        ])],
+      ),
+    ],
+  )]
+}
+
+/// The `%CEL()%` and `%TYPED_CEL()%` commands of a format: what each kind of value is as text
+/// and as a typed value.
+fn cel_format_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const EXPRESSIONS: &[&str] = &[
+    "1",
+    "-1",
+    "1u",
+    "18446744073709551615u",
+    "9223372036854775807",
+    "1.5",
+    "1.0",
+    "0.1 + 0.2",
+    "1e21",
+    "1.0 / 3.0",
+    "1e-7",
+    "0.0001",
+    "0.00001",
+    "100000.0",
+    "999999.5",
+    "1234567.0",
+    "-0.0",
+    "123.456",
+    "true",
+    "false",
+    "null",
+    "'text'",
+    "''",
+    "'a longer text'",
+    "b'bytes'",
+    "b'a longer value of bytes'",
+    "'\\u00e9t\\u00e9'",
+    "duration('1.5s')",
+    "duration('0s')",
+    "duration('3661.5s')",
+    "duration('1h')",
+    "duration('90s')",
+    "duration('-90s')",
+    "duration('100h')",
+    "duration('1ms')",
+    "duration('1500us')",
+    "duration('1001ns')",
+    "duration('1ns')",
+    "duration('1.000000001s')",
+    "timestamp('2024-03-05T06:07:08.009Z')",
+    "timestamp('2024-03-05T06:07:08Z')",
+    "timestamp('2024-03-05T06:07:08.123456789Z')",
+    "timestamp('2024-03-05T06:07:08.123456Z')",
+    "timestamp(0)",
+    "timestamp('0001-01-01T00:00:00Z')",
+    "timestamp('9999-12-31T23:59:59Z')",
+    "[1, 2]",
+    "[]",
+    "[1, 'a', true, null, 1.5, b'x', 2u]",
+    "{'a': 1}",
+    "{}",
+    "{1: 'a', 2u: 'b'}",
+    "{true: 1}",
+    "{'a': [1, {'b': null}], 'c': {}}",
+    "{'b': 1, 'a': 2, 'c': 3}",
+    "[duration('1s'), timestamp(0)]",
+    "[type(1)]",
+    "type(1)",
+    "int",
+    "1 / 0",
+    "nope",
+    "[1][5]",
+    "request.headers['nope']",
+    "request.path",
+    "request.url_path",
+    "request.method",
+    "request.host",
+    "request.scheme",
+    "request.query",
+    "request.referer",
+    "request.useragent",
+    "request.protocol",
+    "request.size",
+    "request.total_size > 0",
+    "request.headers['x-multi']",
+    "request.headers['x-empty']",
+    "request.headers['x-utf']",
+    "request",
+    "request.time > timestamp(0)",
+    "request.duration >= duration('0s')",
+    "response",
+    "response.code",
+    "response.code_details",
+    "response.flags",
+    "response.grpc_status",
+    "response.size",
+    "response.headers['x-up']",
+    "response.headers['content-length']",
+    "response.trailers",
+    "response.trailers['grpc-status']",
+    "connection.mtls",
+    "connection.requested_server_name",
+    "connection.id > 0u",
+    "source.address != ''",
+    "source.port > 0",
+    "upstream.transport_failure_reason",
+    "upstream.request_attempt_count",
+    "xds.route_name",
+    "xds.cluster_name",
+    "xds.virtual_host_name",
+    "metadata",
+    "metadata.filter_metadata",
+    "metadata.filter_metadata['recorder']",
+    "metadata.filter_metadata['recorder']['tag']",
+    "metadata.filter_metadata['nope']",
+    "filter_state",
+    "filter_state['recorder.fs']",
+    "size(request.path) % 4",
+    "request.path.startsWith('/z') ? 'yes' : 'no'",
+  ];
+  let mut loggers = String::new();
+  for (i, expression) in EXPRESSIONS.iter().enumerate() {
+    let file = "  typed_config:\n    \"@type\": \
+                type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog\n    \
+                path: ACCESS_LOG.more.log\n    log_format: ";
+    let text =
+      format!("T{i} [%CEL({expression})%] [%CEL({expression}):5%] [%TYPED_CEL({expression})%]\n");
+    loggers +=
+      &format!("- name: text\n{file}{{text_format_source: {{inline_string: {text:?}}}}}\n");
+    let command = |command: &str, after: &str| format!("%{command}({expression}){after}%");
+    loggers += &format!(
+      "- name: json\n{file}{{json_format: {{i: J{i}, v: {:?}, s: {:?}, c: {:?}, t: {:?}, m: \
+       {:?}}}}}\n",
+      command("TYPED_CEL", ""),
+      command("CEL", ""),
+      command("TYPED_CEL", ":5"),
+      command("CEL", ":5"),
+      format!("a {} b", command("TYPED_CEL", "")),
+    );
+  }
+  let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  vec![(
+    Additions {
+      access_logs: loggers.leak(),
+      ..Additions::default()
+    },
+    vec![
+      (
+        "cel_format_of_a_response_of_the_upstream",
+        vec![with(
+          "/z/s503/20?a=b",
+          "user-agent: curl\r\nreferer: https://from/\r\nx-multi: a\r\nx-multi: \
+           b\r\nx-empty:\r\nx-utf: \u{e9}\r\nx-z: x-up: a|x-up: b\r\n",
+        )],
+      ),
+      (
+        "cel_format_of_a_request_without_a_route",
+        vec![req("/", "Host: noroute.example.com\r\n")],
+      ),
+      (
+        "cel_format_of_a_response_with_trailers",
+        vec![with(
+          "/z/trailers/20",
+          "content-type: application/grpc\r\nte: trailers\r\n",
+        )],
+      ),
+      (
+        "cel_format_of_an_http2_request",
+        vec![Step::h2(vec![
+          H2Request::get("/z/s200/20").header("x-multi", "a")
+        ])],
+      ),
+      (
+        "cel_format_with_metadata_and_filter_state",
         vec![with(
           "/z/s200/20",
           "x-metadata: logged\r\nx-filter-state: v\r\n",

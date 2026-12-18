@@ -628,7 +628,7 @@ mod tests {
     extension.formatters = vec![TypedExtensionConfig::default()];
     let mut m = mapper(status(Op::Eq, 404));
     m.body_format_override = Some(extension);
-    assert_eq!(error(m), "formatter extensions are not supported yet");
+    assert_eq!(error(m), "Formatter not found: ");
     let mut m = mapper(status(Op::Eq, 404));
     let mut env = DataSource::default();
     env.specifier = Some(Specifier::EnvironmentVariable(

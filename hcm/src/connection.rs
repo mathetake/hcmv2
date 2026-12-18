@@ -1387,9 +1387,11 @@ impl Connection {
         let state = s.chain.state_mut();
         if state.info.try_log.is_some() {
           let (route_name, cluster) = state.shared_route_names();
+          let route_metadata = state.shared_route_metadata();
           if let Some(r) = state.info.try_log_mut() {
             r.host = true;
             r.route_name = route_name;
+            r.route_metadata = route_metadata;
             r.cluster = cluster;
           }
         }

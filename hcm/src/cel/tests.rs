@@ -967,7 +967,7 @@ fn an_attribute_that_is_not_there_to_read_is_refused() {
     "upstream.num_endpoints",
     "upstream.server_name",
     "xds.node",
-    "xds.route_metadata",
+    "xds.listener_metadata",
     "xds.cluster_metadata",
     "xds.upstream_host_metadata",
     "xds.filter_chain_name",

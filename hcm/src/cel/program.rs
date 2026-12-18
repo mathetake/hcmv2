@@ -702,7 +702,7 @@ fn simple_atod(text: &str) -> Option<f64> {
 
 /// A double as `string()` writes one, which is as `std::to_chars` does in its general format:
 /// the fewest digits that read back as the same double, in the notation `%g` would pick.
-fn format_double(v: f64) -> std::string::String {
+pub(super) fn format_double(v: f64) -> std::string::String {
   if v.is_nan() {
     // A NaN says its sign, and which NaN it is unless it is the plain quiet one.
     const QUIET: u64 = 1 << 51;

@@ -1,7 +1,7 @@
 //! Envoy's `JsonFormatterImpl` and `OmitEmptyJsonFormatterImpl`: a `json_format` struct whose
 //! string values may be format strings.
 
-use super::{parse, typed, value, Context, Piece, Typed};
+use super::{parse, typed, value, Commands, Context, Piece, Typed};
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{Struct, Value};
 
@@ -24,9 +24,14 @@ pub struct JsonFormat {
 
 impl JsonFormat {
   pub fn new(format: &Struct, omit_empty_values: bool) -> Result<Self, String> {
+    Self::with(format, omit_empty_values, &Commands::default())
+  }
+
+  /// [`JsonFormat::new`] with the commands that the format's `formatters` add.
+  pub(super) fn with(format: &Struct, omit: bool, commands: &Commands) -> Result<Self, String> {
     Ok(Self {
-      root: object(format)?,
-      omit_empty_values,
+      root: object(format, commands)?,
+      omit_empty_values: omit,
     })
   }
 
@@ -45,7 +50,7 @@ impl JsonFormat {
   }
 }
 
-fn object(s: &Struct) -> Result<Vec<(Vec<u8>, Node)>, String> {
+fn object(s: &Struct, commands: &Commands) -> Result<Vec<(Vec<u8>, Node)>, String> {
   let mut fields: Vec<_> = s.fields.iter().collect();
   fields.sort_by(|a, b| a.0.cmp(b.0));
   fields
@@ -54,24 +59,27 @@ fn object(s: &Struct) -> Result<Vec<(Vec<u8>, Node)>, String> {
       let mut key = Vec::new();
       quote(k.as_bytes(), &mut key);
       key.push(b':');
-      Ok((key, node(v)?))
+      Ok((key, node(v, commands)?))
     })
     .collect()
 }
 
-fn node(v: &Value) -> Result<Node, String> {
+fn node(v: &Value, commands: &Commands) -> Result<Node, String> {
   Ok(match &v.kind {
     None | Some(Kind::NullValue(_)) => Node::Null,
     Some(Kind::NumberValue(n)) => Node::Constant(serialize_double(*n).into_bytes()),
-    Some(Kind::StringValue(s)) if s.contains('%') => Node::Template(parse(s)?),
+    Some(Kind::StringValue(s)) if s.contains('%') => Node::Template(parse(s.as_bytes(), commands)?),
     Some(Kind::StringValue(s)) => {
       let mut out = Vec::new();
       quote(s.as_bytes(), &mut out);
       Node::Constant(out)
     },
     Some(Kind::BoolValue(b)) => Node::Constant(b.to_string().into_bytes()),
-    Some(Kind::StructValue(s)) => Node::Object(object(s)?),
-    Some(Kind::ListValue(l)) => Node::List(l.values.iter().map(node).collect::<Result<_, _>>()?),
+    Some(Kind::StructValue(s)) => Node::Object(object(s, commands)?),
+    Some(Kind::ListValue(l)) => {
+      let nodes = l.values.iter().map(|v| node(v, commands));
+      Node::List(nodes.collect::<Result<_, _>>()?)
+    },
     Some(_) => Node::Null,
   })
 }
@@ -312,6 +320,40 @@ mod tests {
       ..Default::default()
     };
     String::from_utf8(JsonFormat::new(format, omit).unwrap().format(&ctx)).unwrap()
+  }
+
+  #[test]
+  fn cel_values_keep_their_types() {
+    let f = obj(&[
+      ("int", s("%TYPED_CEL(1 + 1)%")),
+      ("text", s("%CEL(1 + 1)%")),
+      ("list", s("%TYPED_CEL([1, 'a', true, null])%")),
+      ("map", s("%TYPED_CEL({'b': 1, 'a': [2u], 3: 1.5})%")),
+      ("bytes", s("%TYPED_CEL(b'ab')%")),
+      ("short", s("%TYPED_CEL('abcdef'):3%")),
+      ("path", s("%TYPED_CEL(request.path)%")),
+      ("error", s("%TYPED_CEL(1 / 0)%")),
+      ("set", s("%TYPED_CEL(request)%")),
+      ("key", s("%TYPED_CEL({true: 1})%")),
+      ("type", s("%TYPED_CEL([type(1)])%")),
+      ("null", s("%TYPED_CEL(null)%")),
+      ("mixed", s("n=%TYPED_CEL(1)%")),
+      ("duration", s("%TYPED_CEL(duration('1.5s'))%")),
+      (
+        "time",
+        s("%TYPED_CEL(timestamp('2024-03-05T06:07:08.009Z'))%"),
+      ),
+    ]);
+    assert_eq!(
+      run(&f, false),
+      concat!(
+        r#"{"bytes":"YWI=","duration":"1.500s","error":null,"int":2,"key":null,"#,
+        r#""list":[1,"a",true,null],"map":{"3":1.5,"a":[2],"b":1},"mixed":"n=1","#,
+        r#""null":null,"path":"/p?q=1","set":null,"short":"abc","text":"2","#,
+        r#""time":"2024-03-05T06:07:08.009Z","type":null}"#,
+        "\n"
+      )
+    );
   }
 
   #[test]

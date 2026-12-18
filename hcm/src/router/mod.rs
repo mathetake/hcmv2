@@ -202,6 +202,7 @@ impl Routes {
 
 struct VirtualHost {
   name: String,
+  metadata: Metadata,
   routes: Vec<Route>,
   /// `matcher`, whose actions are indexes into `routes`.
   matcher: Option<match_tree::MatchTree>,
@@ -248,7 +249,7 @@ struct Route {
   name: Arc<str>,
   /// `stat_prefix`, which names the route's stats; empty for none.
   stat_prefix: String,
-  metadata: Metadata,
+  metadata: Arc<Metadata>,
   dynamic_metadata: Vec<MetadataMatcher>,
   filter_state: Vec<FilterStateMatcher>,
   /// `tracing`, whose sampling takes the place of the HCM's.
@@ -1311,8 +1312,21 @@ impl RouteTable {
   /// Gives `info` the virtual host, the route and the cluster that `s` picked.
   pub fn add_route_info<'a>(&'a self, s: &'a Selected, info: &mut StreamInfo<'a>) {
     info.virtual_host_name = Some(&self.vhosts[s.vhost].name);
+    info.virtual_host_metadata = Some(&self.vhosts[s.vhost].metadata);
     info.route_name = Some(self.route_name(s));
+    info.route_metadata = Some(self.route_metadata(s));
     info.cluster = s.cluster.as_deref();
+  }
+
+  /// The `metadata` of a virtual host.
+  pub fn virtual_host_metadata(&self, vhost: usize) -> &Metadata {
+    &self.vhosts[vhost].metadata
+  }
+
+  /// [`RouteTable::route_metadata`], shared; none for the virtual host's TLS redirect.
+  pub fn shared_route_metadata(&self, s: &Selected) -> Option<Arc<Metadata>> {
+    s.route
+      .map(|r| self.vhosts[s.vhost].routes[r].metadata.clone())
   }
 
   /// The route's `metadata`; none for the virtual host's TLS redirect, as Envoy's
@@ -2042,6 +2056,7 @@ impl VirtualHost {
     let virtual_cluster_index = index::HeadersIndex::new(&matchers);
     Ok(Self {
       name: vh.name.clone(),
+      metadata: vh.metadata.clone().unwrap_or_default(),
       index: match matcher {
         Some(_) => None,
         None => index::RouteIndex::new(&routes, ignore_path_parameters),
@@ -2245,7 +2260,7 @@ impl Route {
       filter_configs: PerFilterConfigs::new(&r.typed_per_filter_config, new_config)?,
       name: r.name.as_str().into(),
       stat_prefix: r.stat_prefix.clone(),
-      metadata: r.metadata.clone().unwrap_or_default(),
+      metadata: Arc::new(r.metadata.clone().unwrap_or_default()),
       dynamic_metadata: m
         .dynamic_metadata
         .iter()

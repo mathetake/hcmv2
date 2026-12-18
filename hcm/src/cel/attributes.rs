@@ -71,8 +71,6 @@ impl Root {
         key,
         "node"
           | "cluster_metadata"
-          | "route_metadata"
-          | "virtual_host_metadata"
           | "upstream_host_metadata"
           | "upstream_host_locality_metadata"
           | "filter_chain_name"
@@ -269,6 +267,8 @@ impl<'a> Attributes<'a> for Context<'a> {
         "cluster_name" => info.cluster.map(Value::str),
         "route_name" => info.route_name.map(Value::str),
         "virtual_host_name" => info.virtual_host_name.map(Value::str),
+        "route_metadata" => info.route_metadata.map(Value::Metadata),
+        "virtual_host_metadata" => info.virtual_host_metadata.map(Value::Metadata),
         _ => None,
       },
       Root::UpstreamFilterState => None,

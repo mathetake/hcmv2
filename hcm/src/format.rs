@@ -7,7 +7,7 @@ use crate::metadata::{self, Metadata, Step};
 use crate::request_headers::{url_encode, Certificates};
 use crate::response_flags::ResponseFlags;
 use envoy_types::pb::envoy::config::core::v3::substitution_format_string::Format as FormatCase;
-use envoy_types::pb::envoy::config::core::v3::SubstitutionFormatString;
+use envoy_types::pb::envoy::config::core::v3::{SubstitutionFormatString, TypedExtensionConfig};
 use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::Value;
@@ -79,6 +79,9 @@ pub struct StreamInfo<'a> {
   pub upstream_tcp: bool,
   pub upstream_local: Option<SocketAddr>,
   pub dynamic_metadata: Option<&'a Metadata>,
+  /// The `metadata` of the stream's route, and of the virtual host the route is of.
+  pub route_metadata: Option<&'a Metadata>,
+  pub virtual_host_metadata: Option<&'a Metadata>,
   pub filter_state: Option<&'a FilterState>,
   pub virtual_cluster_name: Option<&'a str>,
   /// `routeResolutionCount` and `routeResolutionTime`, in nanoseconds.
@@ -288,15 +291,69 @@ enum AddressPart {
   Port,
 }
 
+/// Whose metadata a command gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataSource {
+  /// The stream's dynamic metadata.
+  Dynamic,
+  Route,
+  VirtualHost,
+}
+
+impl MetadataSource {
+  fn of<'a>(self, info: &StreamInfo<'a>) -> Option<&'a Metadata> {
+    match self {
+      Self::Dynamic => info.dynamic_metadata,
+      Self::Route => info.route_metadata,
+      Self::VirtualHost => info.virtual_host_metadata,
+    }
+  }
+}
+
+/// `%CEL(expression)%` or `%TYPED_CEL(expression)%`.
+#[derive(Clone)]
+struct CelPiece {
+  text: String,
+  program: std::sync::Arc<crate::cel::Program>,
+  max_length: Option<usize>,
+  /// Whether a typed format gets the value with its type, rather than its text.
+  typed: bool,
+}
+
+impl PartialEq for CelPiece {
+  fn eq(&self, other: &Self) -> bool {
+    (&self.text, self.max_length, self.typed) == (&other.text, other.max_length, other.typed)
+  }
+}
+
+impl Eq for CelPiece {}
+
+impl std::fmt::Debug for CelPiece {
+  fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    write!(
+      f,
+      "Cel({:?}, {:?}, {})",
+      self.text, self.max_length, self.typed
+    )
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Piece {
   Literal(Vec<u8>),
+  Cel(CelPiece),
   Header {
     source: Source,
     main: Vec<u8>,
     alternative: Vec<u8>,
     max_length: Option<usize>,
     multi: bool,
+  },
+  /// A request header up to its `?`.
+  ReqWithoutQuery {
+    main: Vec<u8>,
+    alternative: Vec<u8>,
+    max_length: Option<usize>,
   },
   HeadersBytes(Source),
   LocalReplyBody,
@@ -372,8 +429,9 @@ enum Piece {
     pieces: Vec<Piece>,
     max_length: Option<usize>,
   },
-  /// The dynamic metadata of a namespace, or the value at a path of keys in it.
-  DynamicMetadata {
+  /// The metadata of a namespace, or the value at a path of keys in it.
+  Metadata {
+    source: MetadataSource,
     namespace: String,
     path: Vec<String>,
     max_length: Option<usize>,
@@ -529,8 +587,19 @@ pub struct Format {
 impl Format {
   /// `FormatterImpl::create`. Without `omit_empty_values`, a command with no value gives `-`.
   pub fn parse(format: &str, omit_empty_values: bool) -> Result<Self, String> {
+    Self::parse_bytes(format.as_bytes(), omit_empty_values)
+  }
+
+  /// [`Format::parse`] of a format that need not be text: what is between its commands is
+  /// given as it is, whatever bytes it is.
+  pub fn parse_bytes(format: &[u8], omit_empty_values: bool) -> Result<Self, String> {
+    Self::parse_with(format, omit_empty_values, &Commands::default())
+  }
+
+  /// [`Format::parse_bytes`] with the commands that the format's `formatters` add.
+  fn parse_with(format: &[u8], omit_empty_values: bool, c: &Commands) -> Result<Self, String> {
     Ok(Self {
-      pieces: parse(format)?,
+      pieces: parse(format, c)?,
       omit_empty_values,
       length: LengthHint::default(),
     })
@@ -585,19 +654,62 @@ pub enum Formatter {
   Json(json::JsonFormat),
 }
 
+/// What the `formatters` of a format add to its commands.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Commands {
+  /// `envoy.formatter.req_without_query`: `%REQ_WITHOUT_QUERY(header)%`.
+  req_without_query: bool,
+  /// `envoy.formatter.cel` with a `cel_config`, which `%CEL()%` and `%TYPED_CEL()%` then follow.
+  cel: Option<crate::cel::Options>,
+}
+
+impl Commands {
+  /// `SubstitutionFormatStringUtils::parseFormatters`.
+  fn new(formatters: &[TypedExtensionConfig]) -> Result<Self, String> {
+    use envoy_types::pb::envoy::extensions::formatter::cel::v3::Cel;
+    use envoy_types::pb::envoy::extensions::formatter::metadata::v3::Metadata;
+    use envoy_types::pb::envoy::extensions::formatter::req_without_query::v3::ReqWithoutQuery;
+    use prost::{Message, Name};
+    let mut commands = Self::default();
+    for formatter in formatters {
+      let any = formatter.typed_config.as_ref();
+      let type_url = any.map_or("", |a| a.type_url.as_str());
+      let value = any.map_or(&[][..], |a| a.value.as_slice());
+      if type_url == ReqWithoutQuery::type_url() {
+        commands.req_without_query = true;
+      } else if type_url == Metadata::type_url() {
+        // `%METADATA()%` is a command without it.
+      } else if type_url == Cel::type_url() {
+        let cel = Cel::decode(value).map_err(|e| format!("formatter '{}': {e}", formatter.name))?;
+        // Without a `cel_config` it changes nothing, and the first that has one is followed.
+        if let (Some(config), None) = (&cel.cel_config, commands.cel) {
+          commands.cel = Some(crate::cel::Options::new(Some(config))?);
+        }
+      } else if type_url.is_empty() {
+        return Err(format!("Formatter not found: {}", formatter.name));
+      } else {
+        return Err(format!(
+          "formatter '{}' of type '{type_url}' is not supported yet",
+          formatter.name
+        ));
+      }
+    }
+    Ok(commands)
+  }
+}
+
 impl Formatter {
   pub fn new(config: &SubstitutionFormatString) -> Result<Self, String> {
-    if !config.formatters.is_empty() {
-      return Err("formatter extensions are not supported yet".to_string());
-    }
+    let commands = Commands::new(&config.formatters)?;
     crate::deprecated::substitution_format(config)?;
     let omit = config.omit_empty_values;
     match &config.format {
-      Some(FormatCase::JsonFormat(f)) => Ok(Self::Json(json::JsonFormat::new(f, omit)?)),
+      Some(FormatCase::JsonFormat(f)) => {
+        Ok(Self::Json(json::JsonFormat::with(f, omit, &commands)?))
+      },
       Some(FormatCase::TextFormatSource(source)) => {
-        let f = String::from_utf8(crate::data_source::read(source, true, 0)?)
-          .map_err(|_| "text_format_source is not UTF-8".to_string())?;
-        Ok(Self::Text(Format::parse(&f, omit)?))
+        let f = crate::data_source::read(source, true, 0)?;
+        Ok(Self::Text(Format::parse_with(&f, omit, &commands)?))
       },
       _ => Err("SubstitutionFormatString has no format".to_string()),
     }
@@ -622,16 +734,17 @@ impl Formatter {
   }
 }
 
-fn command_regex() -> &'static Regex {
-  static RE: OnceLock<Regex> = OnceLock::new();
-  RE.get_or_init(|| Regex::new(r"^%([A-Z0-9_]+)(?:\((.*?)\))?(?::([0-9]+))?%").unwrap())
+fn command_regex() -> &'static regex::bytes::Regex {
+  static RE: OnceLock<regex::bytes::Regex> = OnceLock::new();
+  RE.get_or_init(|| {
+    regex::bytes::Regex::new(r"^%([A-Z0-9_]+)(?:\((.*?)\))?(?::([0-9]+))?%").unwrap()
+  })
 }
 
 /// `SubstitutionFormatParser::parse`.
-fn parse(format: &str) -> Result<Vec<Piece>, String> {
+fn parse(bytes: &[u8], commands: &Commands) -> Result<Vec<Piece>, String> {
   let mut pieces = Vec::new();
   let mut literal = Vec::new();
-  let bytes = format.as_bytes();
   let mut pos = 0;
   while pos < bytes.len() {
     if bytes[pos] != b'%' {
@@ -648,21 +761,25 @@ fn parse(format: &str) -> Result<Vec<Piece>, String> {
       pieces.push(Piece::Literal(std::mem::take(&mut literal)));
     }
     let invalid = || {
+      let format = String::from_utf8_lossy(bytes);
       format!("Incorrect configuration: {format}. Couldn't find valid command at position {pos}")
     };
     let caps = command_regex()
-      .captures(&format[pos ..])
+      .captures(&bytes[pos ..])
       .ok_or_else(invalid)?;
+    // A command, its argument and its length are text: the pattern matches nothing else.
+    let text = |group: usize| {
+      let found = caps.get(group).map_or(&b""[..], |m| m.as_bytes());
+      std::str::from_utf8(found).map_err(|_| invalid())
+    };
     let max_length = match caps.get(3) {
-      Some(m) => Some(m.as_str().parse::<usize>().map_err(|_| invalid())?),
+      Some(_) => Some(text(3)?.parse::<usize>().map_err(|_| invalid())?),
       None => None,
     };
-    let command = &caps[1];
-    let argument = caps.get(2).map_or("", |m| m.as_str());
-    pieces.push(parse_command(command, argument, max_length)?);
+    pieces.push(parse_command(text(1)?, text(2)?, max_length, commands)?);
     pos += caps[0].len();
   }
-  if !literal.is_empty() || format.is_empty() {
+  if !literal.is_empty() || bytes.is_empty() {
     pieces.push(Piece::Literal(literal));
   }
   Ok(pieces)
@@ -760,7 +877,12 @@ const UNSUPPORTED: &[&str] = &[
   "UPSTREAM_PEER_CERT_V_END",
 ];
 
-fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, String> {
+fn parse_command(
+  command: &str,
+  arg: &str,
+  len: Option<usize>,
+  commands: &Commands,
+) -> Result<Piece, String> {
   use Syntax::*;
   let header = |source, multi| -> Result<Piece, String> {
     verify(ParamsRequiredLength, command, arg, len)?;
@@ -806,7 +928,36 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
     "DYNAMIC_METADATA" => {
       verify(ParamsRequiredLength, command, arg, len)?;
       let mut parts = arg.split(':');
-      Ok(Piece::DynamicMetadata {
+      Ok(Piece::Metadata {
+        source: MetadataSource::Dynamic,
+        namespace: parts.next().unwrap_or_default().to_string(),
+        path: parts.map(str::to_string).collect(),
+        max_length: len,
+      })
+    },
+    // `ReqWithoutQueryCommandParser`, of a format that names its formatter.
+    "REQ_WITHOUT_QUERY" if commands.req_without_query => {
+      let (main, alternative) = header_pair(arg)?;
+      Ok(Piece::ReqWithoutQuery {
+        main,
+        alternative,
+        max_length: len,
+      })
+    },
+    // `MetadataFormatterCommandParser`: whose metadata, then as `DYNAMIC_METADATA`.
+    "METADATA" => {
+      let mut parts = arg.split(':');
+      let source = match parts.next().unwrap_or_default() {
+        "DYNAMIC" => MetadataSource::Dynamic,
+        "ROUTE" => MetadataSource::Route,
+        "VIRTUAL_HOST" => MetadataSource::VirtualHost,
+        kind @ ("CLUSTER" | "UPSTREAM_HOST" | "LISTENER" | "LISTENER_FILTER_CHAIN") => {
+          return Err(format!("%METADATA({kind})% is not supported yet"))
+        },
+        kind => return Err(format!("{kind} is not supported type of metadata")),
+      };
+      Ok(Piece::Metadata {
+        source,
         namespace: parts.next().unwrap_or_default().to_string(),
         path: parts.map(str::to_string).collect(),
         max_length: len,
@@ -1063,6 +1214,19 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
       });
       Ok(Piece::Constant(value))
     },
+    // `CELFormatterCommandParser`.
+    "CEL" | "TYPED_CEL" => {
+      let tree =
+        crate::cel::parser::parse(arg).map_err(|e| format!("Not able to parse expression: {e}"))?;
+      let program = crate::cel::Program::new(&tree, commands.cel.unwrap_or_default())
+        .map_err(|e| format!("failed to create an expression: {e}"))?;
+      Ok(Piece::Cel(CelPiece {
+        text: arg.to_string(),
+        program: std::sync::Arc::new(program),
+        max_length: len,
+        typed: command == "TYPED_CEL",
+      }))
+    },
     _ if UNSUPPORTED.contains(&command) => Err(format!("command %{command}% is not supported yet")),
     _ => Err(format!("Not supported field in StreamInfo: {command}")),
   }
@@ -1125,7 +1289,7 @@ fn coalesced_operator(entry: &serde_json::Value) -> Result<Piece, String> {
       )
     },
   };
-  match parse_command(command, param, max_length) {
+  match parse_command(command, param, max_length, &Commands::default()) {
     Err(e) if e.starts_with("Not supported field in StreamInfo") => {
       Err(format!("unknown command: '{command}'"))
     },
@@ -1377,12 +1541,28 @@ fn typed<'a>(p: &'a Piece, ctx: &Context<'a>) -> Option<Typed<'a>> {
       serialization,
       max_length,
     } => typed_filter_state(ctx, key, serialization, *max_length).map(Typed::Value),
-    Piece::DynamicMetadata {
+    Piece::Metadata {
+      source,
       namespace,
       path,
       max_length,
-    } => metadata_value(ctx.info.dynamic_metadata?, namespace, path, *max_length)
+    } => metadata_value(source.of(ctx.info)?, namespace, path, *max_length)
       .map(|v| Typed::Value(v.into_owned())),
+    Piece::Cel(cel) if cel.typed => {
+      let value = cel.program.evaluate(ctx);
+      let mut value = crate::cel::export::export(&value, ctx)?;
+      match &mut value.kind {
+        // A value that is null is no value.
+        None | Some(Kind::NullValue(_)) => return None,
+        Some(Kind::StringValue(s)) => {
+          if let Some(l) = cel.max_length.filter(|l| *l < s.len()) {
+            s.truncate(s.floor_char_boundary(l));
+          }
+        },
+        _ => {},
+      }
+      Some(Typed::Value(value))
+    },
     Piece::Coalesce { pieces, max_length } => pieces.iter().find_map(|p| match typed(p, ctx)? {
       Typed::Value(Value {
         kind: None | Some(Kind::NullValue(_)),
@@ -1573,12 +1753,13 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
   let info = &ctx.info;
   let owned = |s: String| Some(Cow::Owned(s.into_bytes()));
   let bytes: Option<Cow<'a, [u8]>> = match p {
-    Piece::DynamicMetadata {
+    Piece::Metadata {
+      source,
       namespace,
       path,
       max_length,
     } => {
-      let v = metadata_value(info.dynamic_metadata?, namespace, path, *max_length)?;
+      let v = metadata_value(source.of(info)?, namespace, path, *max_length)?;
       // A string is no longer than the maximum length already.
       if let Cow::Borrowed(Value {
         kind: Some(Kind::StringValue(s)),
@@ -1612,6 +1793,11 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
       Some(Cow::Owned(out))
     },
     Piece::Literal(s) | Piece::Constant(s) => Some(Cow::Borrowed(s)),
+    Piece::Cel(cel) => {
+      let mut out = crate::cel::export::print(&cel.program.evaluate(ctx))?;
+      out.truncate(cel.max_length.unwrap_or(usize::MAX));
+      Some(Cow::Owned(out))
+    },
     Piece::Header {
       source,
       main,
@@ -1633,6 +1819,20 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
       } else {
         Some(Cow::Borrowed(truncate(map.get(name)?, *max_length)))
       }
+    },
+    Piece::ReqWithoutQuery {
+      main,
+      alternative,
+      max_length,
+    } => {
+      let map = ctx.request_headers?;
+      let value = match map.get(main) {
+        Some(value) => value,
+        None if !alternative.is_empty() => map.get(alternative)?,
+        None => return None,
+      };
+      let path = value.split(|b| *b == b'?').next().unwrap_or_default();
+      Some(Cow::Borrowed(truncate(path, *max_length)))
     },
     Piece::HeadersBytes(source) => {
       let size: usize =
@@ -2217,6 +2417,223 @@ pub(crate) mod tests {
       response_code_details: Some("upstream reset before response"),
       ..StreamInfo::default()
     }
+  }
+
+  #[test]
+  fn cel_commands() {
+    let info = info();
+    let request = headers(&[(":path", "/p?q=1"), (":method", "GET"), ("x-n", "5")]);
+    let ctx = Context {
+      info: &info,
+      request_headers: Some(&request),
+      ..Context::default()
+    };
+    let run =
+      |format: &str| String::from_utf8(Format::parse(format, false).unwrap().format(&ctx)).unwrap();
+    assert_eq!(
+      run(
+        "%CEL(request.path)%|%CEL(request.path):2%|%CEL(response.code)%|%CEL(1 / \
+         0)%|%TYPED_CEL([1])%|%CEL(size(request.path) % 4)%|%CEL(int(request.headers['x-n']) + \
+         1)%|%CEL(request.headers['nope'])%|%CEL(xds.route_name)%|%CEL(1.5)%|%CEL(null)%|%\
+         CEL(duration('90s'))%"
+      ),
+      "/p?q=1|/p|503|-|CelList value|2|6|-|r1|1.5|NULL|1m30s"
+    );
+    let omitted = Format::parse("[%CEL(1 / 0)%]", true).unwrap();
+    assert_eq!(omitted.format(&ctx), b"[]");
+    let err = |format: &str| Format::parse(format, false).unwrap_err();
+    for format in ["%CEL%", "%CEL()%", "%CEL(1 +)%", "%TYPED_CEL(a b)%"] {
+      let e = err(format);
+      assert!(e.starts_with("Not able to parse expression: "), "{e}");
+    }
+    assert_eq!(
+      err("%CEL(nope(1))%"),
+      "failed to create an expression: No overload found in reference resolve step for nope"
+    );
+    assert_eq!(
+      err("%CEL(xds.node)%"),
+      "failed to create an expression: the attribute xds.node is not supported yet"
+    );
+    assert_eq!(
+      Format::parse("%CEL(1)%", false),
+      Format::parse("%CEL(1)%", false)
+    );
+    assert_ne!(
+      Format::parse("%CEL(1)%", false),
+      Format::parse("%TYPED_CEL(1)%", false)
+    );
+  }
+
+  #[test]
+  fn metadata_of_the_route_and_of_its_virtual_host() {
+    let dynamic = sample_metadata();
+    let of = |text: &str| {
+      let mut m = Metadata::default();
+      metadata::set(&mut m, "ns", "s", Kind::StringValue(text.to_string()));
+      m
+    };
+    let (route, vhost) = (of("of the route"), of("of the virtual host"));
+    let mut info = info();
+    info.dynamic_metadata = Some(&dynamic);
+    let run = |format: &str, info: &StreamInfo| {
+      let ctx = Context {
+        info,
+        ..Context::default()
+      };
+      String::from_utf8(Format::parse(format, false).unwrap().format(&ctx)).unwrap()
+    };
+    let format = "%METADATA(DYNAMIC:ns:s)%|%METADATA(ROUTE:ns:s)%|%METADATA(ROUTE:ns:s):6%|%\
+                  METADATA(VIRTUAL_HOST:ns)%|%METADATA(ROUTE:nope)%|%CEL(xds.route_metadata.\
+                  filter_metadata['ns']['s'])%|%CEL(xds.virtual_host_metadata.filter_metadata.ns.\
+                  s)%";
+    assert_eq!(run(format, &info), "hello|-|-|-|-|-|-");
+    info.route_metadata = Some(&route);
+    info.virtual_host_metadata = Some(&vhost);
+    assert_eq!(
+      run(format, &info),
+      "hello|of the route|of the|{\"s\":\"of the virtual host\"}|-|of the route|of the virtual \
+       host"
+    );
+    let err = |format: &str| Format::parse(format, false).unwrap_err();
+    assert_eq!(
+      err("%METADATA(NOPE:ns)%"),
+      "NOPE is not supported type of metadata"
+    );
+    assert_eq!(err("%METADATA%"), " is not supported type of metadata");
+    for kind in [
+      "CLUSTER",
+      "UPSTREAM_HOST",
+      "LISTENER",
+      "LISTENER_FILTER_CHAIN",
+    ] {
+      assert_eq!(
+        err(&format!("%METADATA({kind}:ns)%")),
+        format!("%METADATA({kind})% is not supported yet")
+      );
+    }
+  }
+
+  #[test]
+  fn formatters_add_commands() {
+    use envoy_types::pb::google::protobuf::Any;
+    let config = |format: &str, formatters: &[(&str, Vec<u8>)]| {
+      crate::with(|f: &mut SubstitutionFormatString| {
+        f.format = Some(FormatCase::TextFormatSource(crate::with(
+          |d: &mut envoy_types::pb::envoy::config::core::v3::DataSource| {
+            use envoy_types::pb::envoy::config::core::v3::data_source::Specifier;
+            d.specifier = Some(Specifier::InlineString(format.to_string()));
+          },
+        )));
+        f.formatters = formatters
+          .iter()
+          .map(|(type_url, value)| {
+            crate::with(|e: &mut TypedExtensionConfig| {
+              e.name = "f".to_string();
+              e.typed_config = Some(crate::with(|a: &mut Any| {
+                a.type_url = type_url.to_string();
+                a.value = value.clone();
+              }));
+            })
+          })
+          .collect();
+      })
+    };
+    const PREFIX: &str = "type.googleapis.com/envoy.extensions.formatter";
+    let without_query = format!("{PREFIX}.req_without_query.v3.ReqWithoutQuery");
+    let metadata = format!("{PREFIX}.metadata.v3.Metadata");
+    let cel = format!("{PREFIX}.cel.v3.Cel");
+    let request = headers(&[(":path", "/p?q=1#f"), ("x-plain", "plain"), ("x-q", "?q")]);
+    let info = info();
+    let ctx = Context {
+      info: &info,
+      request_headers: Some(&request),
+      ..Context::default()
+    };
+    let run = |format: &str, formatters: &[(&str, Vec<u8>)]| {
+      Formatter::new(&config(format, formatters))
+        .map(|f| String::from_utf8(f.format(&ctx)).unwrap())
+    };
+    // The command is one only of a format that names its formatter.
+    let format = "%REQ_WITHOUT_QUERY(:PATH)%|%REQ_WITHOUT_QUERY(X-NOPE?:PATH):1%|%\
+                  REQ_WITHOUT_QUERY(x-plain)%|%REQ_WITHOUT_QUERY(x-q)%|%REQ_WITHOUT_QUERY(x-nope)%";
+    assert_eq!(
+      run(format, &[(&without_query, vec![])]).unwrap(),
+      "/p|/|plain||-"
+    );
+    assert_eq!(
+      run(format, &[]).unwrap_err(),
+      "Not supported field in StreamInfo: REQ_WITHOUT_QUERY"
+    );
+    assert_eq!(
+      run(format, &[(&metadata, vec![])]).unwrap_err(),
+      "Not supported field in StreamInfo: REQ_WITHOUT_QUERY"
+    );
+    assert_eq!(
+      run("%METADATA(ROUTE:ns)%", &[(&metadata, vec![])]).unwrap(),
+      "-"
+    );
+    // A CEL formatter's `cel_config` is that of the format's expressions.
+    use envoy_types::pb::envoy::config::core::v3::CelExpressionConfig;
+    use envoy_types::pb::envoy::extensions::formatter::cel::v3::Cel;
+    use prost::Message;
+    let conversions = crate::with(|c: &mut Cel| {
+      c.cel_config = Some(crate::with(|c: &mut CelExpressionConfig| {
+        c.enable_string_conversion = true;
+      }));
+    })
+    .encode_to_vec();
+    assert_eq!(
+      run("%CEL(string(1))%", &[(&cel, conversions)]).unwrap(),
+      "1"
+    );
+    for formatters in [&[][..], &[(cel.as_str(), vec![])][..]] {
+      assert_eq!(
+        run("%CEL(string(1))%", formatters).unwrap_err(),
+        "failed to create an expression: No overload found in reference resolve step for string"
+      );
+    }
+    assert_eq!(
+      run("x", &[("type.googleapis.com/x.Y", vec![])]).unwrap_err(),
+      "formatter 'f' of type 'type.googleapis.com/x.Y' is not supported yet"
+    );
+  }
+
+  #[test]
+  fn a_format_need_not_be_text() {
+    let info = info();
+    let ctx = Context {
+      info: &info,
+      ..Context::default()
+    };
+    let run = |format: &[u8]| Format::parse_bytes(format, false).map(|f| f.format(&ctx));
+    assert_eq!(
+      run(b"\xff\xfe%RESPONSE_CODE%\x00\xc3(%%\x89").unwrap(),
+      b"\xff\xfe503\x00\xc3(%\x89"
+    );
+    assert_eq!(run(b"\xff").unwrap(), b"\xff");
+    assert_eq!(run(b"").unwrap(), b"");
+    // A command is text, and so is what it is given.
+    assert_eq!(
+      run(b"\xff%REQ(\xff)%").unwrap_err(),
+      "Incorrect configuration: \u{fffd}%REQ(\u{fffd})%. Couldn't find valid command at position 1"
+    );
+    assert_eq!(
+      run(b"\xff%\xff").unwrap_err(),
+      "Incorrect configuration: \u{fffd}%\u{fffd}. Couldn't find valid command at position 1"
+    );
+    // A source of a format is read as the bytes it is.
+    let source = |bytes: &[u8]| {
+      use envoy_types::pb::envoy::config::core::v3::data_source::Specifier;
+      crate::with(|f: &mut SubstitutionFormatString| {
+        f.format = Some(FormatCase::TextFormatSource(crate::with(
+          |d: &mut envoy_types::pb::envoy::config::core::v3::DataSource| {
+            d.specifier = Some(Specifier::InlineBytes(bytes.to_vec()));
+          },
+        )));
+      })
+    };
+    let formatter = Formatter::new(&source(b"\x89PNG\r\n\x1a\n%RESPONSE_CODE%")).unwrap();
+    assert_eq!(formatter.format(&ctx), b"\x89PNG\r\n\x1a\n503");
   }
 
   #[test]

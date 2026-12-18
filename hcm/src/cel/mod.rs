@@ -5,6 +5,7 @@
 
 pub mod ast;
 pub mod attributes;
+pub mod export;
 pub mod parser;
 pub mod program;
 mod time;

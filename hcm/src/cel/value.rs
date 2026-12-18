@@ -351,7 +351,7 @@ impl<'a> Map<'a> {
   }
 
   /// The keys, of a map that can list them.
-  fn keys(&self) -> Option<Vec<Value<'a>>> {
+  pub(super) fn keys(&self) -> Option<Vec<Value<'a>>> {
     Some(match self {
       Self::Entries(entries) => entries.iter().map(|(k, _)| k.clone()).collect(),
       Self::Attributes(_) => return None,
