@@ -294,6 +294,9 @@ pub struct HeaderSettings {
   pub client_cert_details: ClientCertDetails,
   pub forward_client_cert_matcher: Option<ForwardClientCertMatcher>,
   pub user_agent: Option<UserAgent>,
+  /// The node's IP address as Envoy writes it, empty if its address is not an IP address, and
+  /// none where Envoy gave no node.
+  pub node_address: Option<Box<str>>,
   /// `forward_proto_config`: the restored local ports that name the scheme.
   pub https_destination_ports: Vec<u32>,
   pub http_destination_ports: Vec<u32>,
@@ -319,6 +322,7 @@ impl Default for HeaderSettings {
       client_cert_details: ClientCertDetails::default(),
       forward_client_cert_matcher: None,
       user_agent: None,
+      node_address: None,
       https_destination_ports: Vec::new(),
       http_destination_ports: Vec::new(),
     }
@@ -376,7 +380,7 @@ pub fn mutate_request_headers<Id: AsRef<[u8]>>(
       remote = peer;
     }
     if !settings.skip_xff_append {
-      append_xff(h, conn);
+      append_xff(h, conn, settings);
     }
     if settings.xff_num_trusted_hops == 0 || !h.contains(b"x-forwarded-proto") {
       h.set_in_place(b"x-forwarded-proto", forwarded_scheme(conn, settings));
@@ -403,7 +407,7 @@ pub fn mutate_request_headers<Id: AsRef<[u8]>>(
         return Err(status);
       }
       if !found.skip_xff_append {
-        append_xff(h, conn);
+        append_xff(h, conn, settings);
       }
       if found.address.is_some() {
         remote = found.address;
@@ -791,21 +795,28 @@ fn clean_internal_headers(h: &mut HeaderMap, edge: bool, internal_only: &[Vec<u8
   });
 }
 
-/// `ConnectionManagerUtility::appendXff`: the peer's address, or for a loopback peer the local
-/// address. Envoy appends its node address there, which a module cannot learn.
-fn append_xff(h: &mut HeaderMap, conn: &DownstreamConnection) {
+/// `ConnectionManagerUtility::appendXff`: the peer's address, or for a loopback peer the node's.
+fn append_xff(h: &mut HeaderMap, conn: &DownstreamConnection, settings: &HeaderSettings) {
   let Some(peer) = conn.remote else {
     return;
   };
-  let ip = if is_loopback(peer.ip()) {
-    match conn.local {
-      Some(local) => local.ip(),
-      None => return,
-    }
-  } else {
-    peer.ip()
-  };
-  with_display(&ip, |v| h.append_value(b"x-forwarded-for", v, b","));
+  if is_loopback(peer.ip()) {
+    return append_node_xff(h, settings, conn.local);
+  }
+  with_display(&peer.ip(), |v| h.append_value(b"x-forwarded-for", v, b","));
+}
+
+/// `Utility::appendXff` with the address of the local info: the node's address, or nothing if it
+/// is not an IP address. Where Envoy gave no node, it is the address that the connection came to.
+pub fn append_node_xff(h: &mut HeaderMap, settings: &HeaderSettings, local: Option<SocketAddr>) {
+  match (&settings.node_address, local) {
+    (Some(node), _) if node.is_empty() => {},
+    (Some(node), _) => h.append_value(b"x-forwarded-for", node.as_bytes(), b","),
+    (None, Some(local)) => {
+      with_display(&local.ip(), |v| h.append_value(b"x-forwarded-for", v, b","));
+    },
+    (None, None) => {},
+  }
 }
 
 /// Calls `f` with what `value` displays as, which is kept off the heap if it is short.
@@ -1347,10 +1358,30 @@ mod tests {
       "not an edge request"
     );
 
-    // A loopback peer is replaced by the local address; an internal peer is internal.
+    // A loopback peer is replaced by the node's address, by none if that is no IP address, and
+    // where Envoy gave no node by the local address; an internal peer is internal.
+    for (node_address, expected) in [
+      (Some("192.168.7.7"), "9.9.9.9,192.168.7.7"),
+      (Some("fd00::7"), "9.9.9.9,fd00::7"),
+      (Some(""), "9.9.9.9"),
+      (None, "9.9.9.9,10.0.0.1"),
+    ] {
+      let settings = HeaderSettings {
+        node_address: node_address.map(Into::into),
+        ..settings.clone()
+      };
+      for peer in ["127.0.0.1:5", "[::1]:5"] {
+        let mut h = headers(&[("x-forwarded-for", "9.9.9.9")]);
+        run(&mut h, &conn(peer), &settings);
+        assert_eq!(h.get(b"x-forwarded-for"), Some(expected.as_bytes()));
+      }
+      // Another peer is appended itself.
+      let mut h = headers(&[("x-forwarded-for", "9.9.9.9")]);
+      run(&mut h, &conn("127.0.0.2:5"), &settings);
+      assert_eq!(h.get(b"x-forwarded-for"), Some(&b"9.9.9.9,127.0.0.2"[..]));
+    }
     let mut h = headers(&[("x-forwarded-for", "9.9.9.9")]);
     let origin = run(&mut h, &conn("127.0.0.1:5"), &settings);
-    assert_eq!(h.get(b"x-forwarded-for"), Some(&b"9.9.9.9,10.0.0.1"[..]));
     assert!(
       origin.edge,
       "a request with XFF is not checked for internal"

@@ -10,6 +10,7 @@ use crate::codec::upstream::UpstreamCodec;
 use crate::downstream::HttpProtocol;
 use crate::format::{Context, StreamInfo, Timing, UpstreamHost};
 use crate::headers::HeaderMap;
+use crate::request_headers::append_node_xff;
 use crate::response_flags::ResponseFlag;
 use crate::stream::TryLog;
 use crate::tracing::AsyncSpan;
@@ -100,12 +101,11 @@ impl Connection {
         .and_then(|s| s.chain.state().tracing.as_ref()?.span.as_ref())
         .and_then(|active| AsyncSpan::start(active, "mirror", trace_sampled, &mut headers))
         .map(Box::new);
-      // `AsyncStreamImpl::sendHeaders` marks the request internal and appends the node's address,
-      // which a module cannot learn, to `x-forwarded-for`.
+      // `AsyncStreamImpl::sendHeaders` marks the request internal and appends the node's address
+      // to `x-forwarded-for`.
       headers.set_in_place(b"x-envoy-internal", b"true");
-      if let Some(local) = self.downstream.local {
-        headers.append_value(b"x-forwarded-for", local.ip().to_string().as_bytes(), b",");
-      }
+      let header_settings = &self.shared.settings.headers;
+      append_node_xff(&mut headers, header_settings, self.downstream.local);
       if timeout_ms > 0 && !self.shared.settings.router.suppress_envoy_headers {
         headers.set_in_place(
           b"x-envoy-expected-rq-timeout-ms",

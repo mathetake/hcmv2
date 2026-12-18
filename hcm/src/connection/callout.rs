@@ -23,6 +23,7 @@ use crate::downstream::HttpProtocol;
 use crate::filter::{FilterCallbacks, HttpCalloutResult, HttpFilter};
 use crate::filter_chain::local_reply_headers;
 use crate::headers::HeaderMap;
+use crate::request_headers::append_node_xff;
 use crate::response_flags::ResponseFlag;
 use crate::router::{ResetReason, RetryPolicy, RetryState, RetryStatus, Timeouts};
 use crate::stream::{CalloutRequest, HttpStreamOp, LocalReplyRequest};
@@ -164,8 +165,9 @@ impl Connection {
     if !request.skip_internal {
       headers.set_in_place(b"x-envoy-internal", b"true");
     }
-    if let Some(local) = self.downstream.local.filter(|_| !request.skip_xff) {
-      headers.append_value(b"x-forwarded-for", local.ip().to_string().as_bytes(), b",");
+    if !request.skip_xff {
+      let header_settings = &self.shared.settings.headers;
+      append_node_xff(&mut headers, header_settings, self.downstream.local);
     }
     // `finalTimeout`, then `RetryStateImpl::create`: the request's headers add to the policy, and
     // do not go on.

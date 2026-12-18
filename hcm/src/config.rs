@@ -67,6 +67,9 @@ pub const ROUTER_TYPE_URL: &str =
 pub struct LocalNode {
   pub id: String,
   pub cluster: String,
+  /// Its IP address as Envoy writes it, empty if its address is not an IP address, and none
+  /// where Envoy gave no node.
+  pub address: Option<Box<str>>,
 }
 
 /// `rds`: the route configuration that a config source serves.
@@ -314,6 +317,7 @@ impl Config {
       .collect();
     let common = hcm.common_http_protocol_options.unwrap_or_default();
     let mut headers = header_settings(&hcm)?;
+    headers.node_address = node.address.clone();
     if hcm.add_user_agent.as_ref().is_some_and(|v| v.value) {
       headers.user_agent = Some(UserAgent {
         cluster: node.cluster.clone(),
@@ -573,6 +577,7 @@ fn header_settings(hcm: &HttpConnectionManager) -> Result<HeaderSettings, String
       .transpose()
       .map_err(|e| format!("forward_client_cert_matcher: {e}"))?,
     user_agent: None,
+    node_address: None,
     https_destination_ports: hcm
       .forward_proto_config
       .as_ref()
@@ -3052,8 +3057,10 @@ mod tests {
     let node = LocalNode {
       id: "node-1".to_string(),
       cluster: "cluster-1".to_string(),
+      address: Some("10.9.8.7".into()),
     };
     let c = Config::parse(&hcm.encode_to_vec(), &node).unwrap();
+    assert_eq!(c.headers.node_address.as_deref(), Some("10.9.8.7"));
     assert_eq!(c.proxy_status.unwrap().proxy_name, "node-1");
   }
 
@@ -3064,6 +3071,7 @@ mod tests {
     let node = LocalNode {
       id: "node-1".to_string(),
       cluster: "cluster-1".to_string(),
+      address: None,
     };
     let mut hcm = base();
     assert_eq!(
@@ -3431,6 +3439,7 @@ mod tests {
         client_cert_details: ClientCertDetails::default(),
         forward_client_cert_matcher: None,
         user_agent: None,
+        node_address: None,
         https_destination_ports: vec![443, 8443],
         http_destination_ports: vec![80],
       }

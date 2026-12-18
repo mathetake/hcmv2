@@ -114,7 +114,11 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
   };
   // SAFETY: Envoy creates network filter configurations on the main thread.
   let node = unsafe { get_local_node() }
-    .map(|(id, cluster)| config::LocalNode { id, cluster })
+    .map(|node| config::LocalNode {
+      id: node.id,
+      cluster: node.cluster,
+      address: Some(node.address.into_boxed_str()),
+    })
     .unwrap_or_default();
   filters::rate_limit::set_local_cluster(&node.cluster);
   match config_env::scoped(&mut env, || HcmConfig::new(config, &node)) {

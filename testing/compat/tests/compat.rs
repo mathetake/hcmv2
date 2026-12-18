@@ -5700,21 +5700,6 @@ fn run_unit(
         mask_trace_ids(v);
       }
     }
-    if kind.starts_with("ip_detection_append")
-      || kind == "add_user_agent_edge"
-      || kind.contains("edge_external_request_id")
-    {
-      // The HCM appends the node's address for a loopback peer, where HCM v2 appends the
-      // listener's.
-      for v in [&mut v1, &mut v2] {
-        for r in &mut v.upstream {
-          *r = mask_appended_xff(r, "\r\n");
-        }
-        for t in &mut v.trace {
-          *t = mask_appended_xff(t, ", x-");
-        }
-      }
-    }
     if kind.starts_with("compressor") {
       for v in [&mut v1, &mut v2] {
         mask_compressed_sizes(v);
@@ -5771,43 +5756,10 @@ fn run_unit(
         v.access_log.sort();
       }
     }
-    if [
-      "mirror",
-      "callout",
-      "stream",
-      "ext_authz_grpc",
-      "global_ratelimit",
-      "ext_proc",
-      "jwt_authn_remote",
-    ]
-    .iter()
-    .any(|p| kind.starts_with(p))
-    {
+    if kind.starts_with("mirror") {
+      // A mirror request and the request it mirrors race to the backend.
       for v in [&mut v1, &mut v2] {
-        // A mirror request and the request it mirrors race to the backend. The HCM appends the
-        // node's address to the `x-forwarded-for` of mirrors, callouts and streams (and gRPC
-        // authorization checks and JWKS fetches), where HCM v2
-        // appends the listener's.
-        if kind.starts_with("mirror") {
-          v.upstream.sort();
-        }
-        for r in v
-          .upstream
-          .iter_mut()
-          .filter(|r| r.contains("\r\nx-envoy-internal: true\r\n"))
-        {
-          *r = r
-            .split("\r\n")
-            .map(|l| {
-              if l.starts_with("x-forwarded-for:") {
-                "x-forwarded-for: *"
-              } else {
-                l
-              }
-            })
-            .collect::<Vec<_>>()
-            .join("\r\n");
-        }
+        v.upstream.sort();
       }
     }
     if v1 != v2 {
@@ -5831,30 +5783,6 @@ fn run_unit(
   (failures, logs)
 }
 
-/// Cases that need connection-wide settings of their own, each group run with its
-/// `common_http_protocol_options` entries added.
-/// `s` with the last address of each `x-forwarded-for` value, which ends at `end`, masked.
-fn mask_appended_xff(s: &str, end: &str) -> String {
-  const KEY: &str = "x-forwarded-for: ";
-  let mut out = String::new();
-  let mut rest = s;
-  while let Some(i) = rest.find(KEY) {
-    let (before, after) = rest.split_at(i + KEY.len());
-    out.push_str(before);
-    let len = after.find(end).unwrap_or(after.len());
-    match after[.. len].rsplit_once(',') {
-      Some((kept, _)) => out.push_str(&format!("{kept},*")),
-      None => out.push('*'),
-    }
-    rest = &after[len ..];
-  }
-  out.push_str(rest);
-  out
-}
-
-/// `original_ip_detection_extensions`. The client connects from 127.0.0.1, and only 10.0.0.0/8 is
-/// internal.
-/// Cases whose behavior Envoy's runtime changes, run with and without runtime values.
 fn proxy_status_cases(prefix: &'static str) -> Vec<Case> {
   let name = |n: &str| -> &'static str { format!("{prefix}_{n}").leak() };
   vec![
@@ -5911,6 +5839,7 @@ fn default_feature_cases() -> Vec<Case> {
   ]
 }
 
+/// Cases whose behavior Envoy's runtime changes, run with and without runtime values.
 fn runtime_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   vec![(
     Additions {
@@ -5924,6 +5853,8 @@ fn runtime_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   )]
 }
 
+/// `original_ip_detection_extensions`. The client connects from 127.0.0.1, and only 10.0.0.0/8 is
+/// internal.
 fn ip_detection_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let host = "Host: example.com\r\n";
   vec![
@@ -10644,6 +10575,8 @@ forward_client_cert_matcher:
         "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig
         forward_client_cert_details: ALWAYS_FORWARD_ONLY"#;
 
+/// Cases that need connection-wide settings of their own, each group run with its
+/// `common_http_protocol_options` entries added.
 fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let common = |common| Additions {
     common,
