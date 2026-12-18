@@ -2060,15 +2060,22 @@ impl Connection {
             }
           }
           stream.chain.state_mut().response_headers = Some(headers);
+          if end_stream {
+            log_completed_try(&self.shared, stream, self.downstream.remote);
+          }
           stream.chain.encode_headers(end_stream)
         },
         ClientEvent::Data { data, end_stream } => {
           stream.upstream_response_done |= end_stream;
+          if end_stream {
+            log_completed_try(&self.shared, stream, self.downstream.remote);
+          }
           stream.chain.encode_data(data, end_stream)
         },
         ClientEvent::Trailers(trailers) => {
           stream.upstream_response_done = true;
           stream.chain.state_mut().response_trailers = Some(trailers);
+          log_completed_try(&self.shared, stream, self.downstream.remote);
           stream.chain.encode_trailers()
         },
         ClientEvent::Informational(headers) => {
@@ -5813,6 +5820,15 @@ fn log_try_of(
       &mut || shared.env.random(),
       shared.settings.tracing.as_ref(),
     );
+  }
+}
+
+/// `onUpstreamComplete`: the upstream request of a try whose response is complete is let go of,
+/// and logs its end before the filters get the last of the response, with the request's headers
+/// as they are then. A tunnel's stays until the stream ends.
+fn log_completed_try(shared: &Shared, stream: &mut ActiveStream, remote: Option<SocketAddr>) {
+  if !stream.tunnel {
+    log_try_of(shared, stream, AccessLogType::UpstreamEnd, remote);
   }
 }
 
