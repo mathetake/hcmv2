@@ -249,6 +249,23 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
           },
           Poll::Ready(None) if r.session.is_some() => {
             r.recv = None;
+            if r.session.as_ref().is_some_and(|s| s.lingers()) {
+              let wait = Action::Wait(Duration::from_millis(100));
+              act(r, wait, &mut server, &io, &mut conn);
+              // The stream is gone if the client reset it or closed its connection.
+              let open = read(&io, &mut conn, Duration::from_millis(5));
+              let _ = server.poll_closed(&mut cx());
+              let reset = !open
+                || r
+                  .send
+                  .as_mut()
+                  .is_some_and(|s| matches!(s.poll_reset(&mut cx()), Poll::Ready(_)));
+              let outcome = if reset { "reset" } else { "lingered" };
+              log
+                .lock()
+                .unwrap()
+                .push(format!("ext_proc stream {outcome}").into_bytes());
+            }
             act(r, Action::Close(0, ""), &mut server, &io, &mut conn);
             sending.extend(r.send.take());
           },

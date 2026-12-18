@@ -525,6 +525,14 @@ pub enum HttpStreamOp {
     filter: usize,
     stream_id: u64,
   },
+  /// The connection keeps the stream once the filter is gone, see
+  /// [`crate::filter::FilterCallbacks::detach_http_stream`].
+  Detach {
+    filter: usize,
+    stream_id: u64,
+    close_after_ms: u64,
+    closed: Option<crate::metrics::Counter>,
+  },
 }
 
 #[derive(Debug, Default)]
@@ -828,6 +836,32 @@ impl StreamState {
         .http_stream_ops
         .push(HttpStreamOp::Reset { filter, stream_id });
     }
+  }
+
+  /// The stream is over for the filter at once, and the connection keeps it.
+  pub fn detach_http_stream(
+    &mut self,
+    filter: usize,
+    stream_id: u64,
+    close_after_ms: u64,
+    closed: Option<crate::metrics::Counter>,
+  ) -> bool {
+    if !self.end_http_stream(filter, stream_id) {
+      return false;
+    }
+    self.http_stream_ops.push(HttpStreamOp::Detach {
+      filter,
+      stream_id,
+      close_after_ms,
+      closed,
+    });
+    true
+  }
+
+  /// What the filters asked of their streams in their last hooks, which goes before the streams
+  /// are reset or handed to the connection: Envoy does each at once.
+  pub fn take_http_stream_ops(&mut self) -> Vec<HttpStreamOp> {
+    std::mem::take(&mut self.http_stream_ops)
   }
 
   /// Forgets the HTTP stream, returning whether its filter had yet to hear its end.

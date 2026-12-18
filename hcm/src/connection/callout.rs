@@ -70,6 +70,10 @@ pub(super) struct Callout {
   gone: bool,
   stats: AsyncStats,
   span: Option<Box<CalloutSpanState>>,
+  /// The HTTP stream is the connection's.
+  detached: bool,
+  /// The counter the close of a stream that is the connection's adds one to.
+  closed: Option<crate::metrics::Counter>,
 }
 
 /// The retries of the async client's router: `retry_state_`, and the request as far as it went,
@@ -102,6 +106,21 @@ struct CalloutSpanState {
   ext_authz: bool,
   /// The request ended with a whole response, the upstream's or its router's.
   complete: bool,
+}
+
+/// The async client's request starts its span, a child of the stream's, and puts the span's
+/// context into its headers.
+fn callout_span(
+  state: Option<&crate::stream::StreamState>,
+  request: &mut CalloutRequest,
+) -> Option<Box<CalloutSpanState>> {
+  let s = request.span.as_ref()?;
+  let active = state?.tracing.as_ref()?.span.as_ref()?;
+  Some(Box::new(CalloutSpanState {
+    span: AsyncSpan::start(active, &s.name, s.sampled, &mut request.headers)?,
+    ext_authz: s.ext_authz,
+    complete: false,
+  }))
 }
 
 impl Connection {
@@ -143,23 +162,39 @@ impl Connection {
     }
   }
 
-  fn start_callout(&mut self, stream: StreamId, request: CalloutRequest) {
+  /// What the filters of a stream that is over asked for in its last hooks: Envoy sends it, then
+  /// resets what the stream's filters do not hand over.
+  pub(super) fn start_last_callouts(&mut self, stream: &mut super::ActiveStream) {
+    let state = stream.chain.state_mut();
+    let requests = std::mem::take(&mut state.callouts);
+    let ops = state.take_http_stream_ops();
+    Self::charge_refused_callouts(&mut self.actions, state);
+    for mut request in requests {
+      let span = callout_span(Some(stream.chain.state()), &mut request);
+      self.send_callout(stream.id, request, span);
+    }
+    for op in ops {
+      self.http_stream_op(stream.id, op);
+    }
+  }
+
+  fn start_callout(&mut self, stream: StreamId, mut request: CalloutRequest) {
+    let state = self
+      .stream
+      .as_ref()
+      .filter(|s| s.id == stream)
+      .map(|s| s.chain.state());
+    let span = callout_span(state, &mut request);
+    self.send_callout(stream, request, span);
+  }
+
+  fn send_callout(
+    &mut self,
+    stream: StreamId,
+    request: CalloutRequest,
+    span: Option<Box<CalloutSpanState>>,
+  ) {
     let mut headers = request.headers;
-    // The async client's request starts its span and puts the span's context into its headers.
-    let span = request.span.as_ref().and_then(|s| {
-      let state = self
-        .stream
-        .as_ref()
-        .filter(|s| s.id == stream)?
-        .chain
-        .state();
-      let active = state.tracing.as_ref()?.span.as_ref()?;
-      Some(Box::new(CalloutSpanState {
-        span: AsyncSpan::start(active, &s.name, s.sampled, &mut headers)?,
-        ext_authz: s.ext_authz,
-        complete: false,
-      }))
-    });
     // `AsyncStreamImpl::sendHeaders`, then the router, which the async client's configuration lets
     // add its headers.
     if !request.skip_internal {
@@ -239,6 +274,8 @@ impl Connection {
       gone: false,
       stats: AsyncStats::new(request.cluster, is_grpc, !request.skip_internal),
       span,
+      detached: false,
+      closed: None,
     });
     if end_stream {
       self.callout_request_done(id);
@@ -261,7 +298,7 @@ impl Connection {
     }
   }
 
-  fn http_stream_op(&mut self, stream: StreamId, op: HttpStreamOp) {
+  pub(super) fn http_stream_op(&mut self, stream: StreamId, op: HttpStreamOp) {
     match op {
       HttpStreamOp::Data {
         filter,
@@ -287,6 +324,51 @@ impl Connection {
           f.on_http_stream_reset(cb, stream_id)
         });
       },
+      HttpStreamOp::Detach {
+        filter,
+        stream_id,
+        close_after_ms,
+        closed,
+      } => {
+        let Some(c) = self
+          .callouts
+          .iter_mut()
+          .find(|c| c.stream == stream && c.filter == filter && c.callout_id == stream_id)
+        else {
+          return;
+        };
+        (c.detached, c.closed) = (true, closed);
+        let id = c.id;
+        self.arm(Timer::DetachedStream(id), close_after_ms);
+      },
+    }
+  }
+
+  /// The downstream connection is gone, and the HTTP streams handed over with it, where Envoy
+  /// keeps them until their timers.
+  pub(super) fn close_detached_streams(&mut self) {
+    let ids: Vec<UpstreamId> = self
+      .callouts
+      .iter()
+      .filter(|c| c.detached)
+      .map(|c| c.id)
+      .collect();
+    for id in ids {
+      self.end_callout(id, false);
+    }
+  }
+
+  /// `DeferredDeletableStream::closeStreamOnTimer`: `close`, which ends the request and resets the
+  /// stream, of a stream whose filter is gone.
+  pub(super) fn close_detached_stream(&mut self, id: UpstreamId) {
+    let Some(c) = self.callouts.iter().find(|c| c.id == id) else {
+      return;
+    };
+    let (stream, filter, stream_id, closed) = (c.stream, c.filter, c.callout_id, c.closed);
+    self.http_stream_write(stream, filter, stream_id, &[], true, None);
+    self.end_callout(id, false);
+    if let Some(closed) = closed {
+      closed.inc();
     }
   }
 
@@ -363,12 +445,13 @@ impl Connection {
     }
   }
 
-  /// The stream's filters are gone, and their callouts with them, without results.
+  /// The stream's filters are gone, and their callouts with them, without results, but for the
+  /// HTTP streams they handed over.
   pub(super) fn cancel_callouts(&mut self, stream: StreamId) {
     let ids: Vec<UpstreamId> = self
       .callouts
       .iter()
-      .filter(|c| c.stream == stream)
+      .filter(|c| c.stream == stream && !c.detached)
       .map(|c| c.id)
       .collect();
     for id in ids {
@@ -1138,6 +1221,7 @@ impl Connection {
     self.disarm(Timer::Callout(id));
     self.disarm(Timer::CalloutPerTry(id));
     self.disarm(Timer::CalloutRetry(id));
+    self.disarm(Timer::DetachedStream(id));
     if let Some(sp) = c.span.take() {
       if let Some(status) = sp
         .span

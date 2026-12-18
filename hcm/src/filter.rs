@@ -349,6 +349,19 @@ pub trait FilterCallbacks {
   }
   /// Resets one of this filter's HTTP streams, whose `on_http_stream_reset` follows.
   fn reset_http_stream(&mut self, _stream_id: u64) {}
+  /// Hands one of this filter's HTTP streams to the connection, as ext_proc's
+  /// `ThreadLocalStreamManager::deferredErase` does: none of its events come to the filter any
+  /// more, and the stream goes on, until its response ends or `close_after_ms` passes, when its
+  /// request is ended and the stream reset, and `closed`, if given, is added one to. False if the
+  /// stream is not this filter's or is over.
+  fn detach_http_stream(
+    &mut self,
+    _stream_id: u64,
+    _close_after_ms: u64,
+    _closed: Option<crate::metrics::Counter>,
+  ) -> bool {
+    false
+  }
   /// The response code details of one of this filter's HTTP streams, as its async stream's stream
   /// info has them: `via_upstream` once the upstream's response started, else the router's.
   fn http_stream_details(&self, _stream_id: u64) -> Option<String> {

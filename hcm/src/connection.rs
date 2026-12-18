@@ -437,6 +437,8 @@ enum Timer {
   CalloutPerTry(UpstreamId),
   /// The backoff of a filter's callout before its next try.
   CalloutRetry(UpstreamId),
+  /// How long the connection keeps an HTTP stream its filter handed over.
+  DetachedStream(UpstreamId),
   /// The `max_stream_duration_timer_` of the try on the upstream connection, from its connection
   /// on.
   UpstreamDuration(UpstreamId),
@@ -2312,6 +2314,7 @@ impl Connection {
     self.finish_upstream(false);
     self.close_hedges();
     self.close_shadows();
+    self.close_detached_streams();
     self.destroy();
     self.take_actions()
   }
@@ -4267,6 +4270,7 @@ impl Connection {
           Timer::Callout(id) => self.on_callout_timeout(id),
           Timer::CalloutPerTry(id) => self.on_callout_per_try_timeout(id),
           Timer::CalloutRetry(id) => self.retry_callout(id),
+          Timer::DetachedStream(id) => self.close_detached_stream(id),
           Timer::UpstreamDuration(id) => {
             let focused = self.focus(id);
             if self.upstream.id() == Some(id) {
@@ -5689,6 +5693,7 @@ impl Connection {
     };
     stream.chain.state_mut().info.timing.end.get_or_insert(now);
     stream.chain.complete();
+    self.start_last_callouts(stream);
     self.cancel_callouts(stream.id);
   }
 
@@ -6518,7 +6523,9 @@ mod tests {
     /// and trailers; with `x-stream-open: hold` it stays open. With `x-stream-late` the filter
     /// ends the request with `late` once the response starts. `x-stream-reset` resets the stream
     /// at its `start` or on its `headers`. The stream's completion continues the request, its
-    /// reset replies with a 403.
+    /// reset replies with a 403. With `x-stream-detach: <ms>` the request goes on at once, the
+    /// filter sends `r` on the response headers, and hands the stream to the connection for `ms`
+    /// as the request completes.
     Stream,
     /// Holds bodies with `StopIterationAndWatermark` until they end, and the request's end too
     /// with `x-hold`. With `x-raise` it raises the request watermark itself on the request headers
@@ -6552,6 +6559,8 @@ mod tests {
     lowered: bool,
     /// It stops the request's trailers.
     hold_trailers: bool,
+    /// The stream it hands over as the request completes, and for how long.
+    detach: Option<(u64, u64)>,
   }
 
   impl TestFilter {
@@ -6691,6 +6700,9 @@ mod tests {
           let path = headers.get(b"x-stream").unwrap_or_default().to_vec();
           let open = headers.get(b"x-stream-open").map(<[u8]>::to_vec);
           let reset_at_start = headers.get(b"x-stream-reset") == Some(b"start");
+          let detach = headers
+            .get(b"x-stream-detach")
+            .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok());
           let timeout_ms = headers
             .get(b"x-stream-timeout")
             .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
@@ -6734,6 +6746,10 @@ mod tests {
             cb.reset_http_stream(id);
             let after = cb.http_stream_send_data(id, b"c", true);
             self.log(&format!("sent_after_reset({after})"));
+          }
+          if let Some(ms) = detach {
+            self.detach = Some((id, ms));
+            return HeadersStatus::Continue;
           }
           return HeadersStatus::StopIteration;
         },
@@ -6951,6 +6967,9 @@ mod tests {
       end_stream: bool,
     ) -> HeadersStatus {
       self.log(&format!("resp_headers({end_stream})"));
+      if let Some((id, _)) = self.detach {
+        cb.http_stream_send_data(id, b"r", false);
+      }
       match self.behavior {
         Behavior::Annotate => cb
           .headers_mut(HeaderKind::ResponseHeaders)
@@ -7016,6 +7035,12 @@ mod tests {
 
     fn on_stream_complete(&mut self, cb: &mut dyn FilterCallbacks) {
       self.log("complete");
+      if let Some((id, ms)) = self.detach {
+        let kept = cb.detach_http_stream(id, ms, None);
+        let again = cb.detach_http_stream(id, ms, None);
+        let sent = cb.http_stream_send_data(id, b"x", false);
+        self.log(&format!("stream_detached({kept}, {again}, {sent})"));
+      }
       let headers = cb.headers(HeaderKind::RequestHeaders);
       if self.behavior == Behavior::Control
         && headers.is_some_and(|h| h.get(b"x-go-away") == Some(&b"complete"[..]))
@@ -7038,6 +7063,7 @@ mod tests {
         log: self.log.clone(),
         lowered: false,
         hold_trailers: false,
+        detach: None,
       })
     }
   }
@@ -13371,6 +13397,69 @@ mod tests {
           "stream_complete(1, false)",
         ]
       );
+    }
+
+    #[test]
+    fn a_stream_its_filter_hands_over_outlives_the_request_until_its_timer() {
+      let (mut c, log, actions) = streaming("x-stream-open: hold\r\nx-stream-detach: 300\r\n");
+      assert_eq!(text(&actions), vec!["CONNECT1:backend", "CONNECT2:auth"]);
+      c.on_upstream_ready(1);
+      let actions = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false);
+      // The response is out and the request complete, but the stream's connection is not let go.
+      let t = text(&actions);
+      assert!(
+        t.iter().any(|t| t.starts_with("DOWN:HTTP/1.1 200 OK")),
+        "{t:?}"
+      );
+      assert!(!t.iter().any(|t| t.ends_with("2")), "{t:?}");
+      let token = timer(&actions, 300).unwrap();
+      // What the filter sent goes once the connection is ready, what it sent in the hooks of the
+      // response that completed the request included.
+      assert_eq!(
+        text(&c.on_upstream_ready(2)),
+        vec![
+          "UP2:POST /s HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: true\r\ntransfer-encoding: \
+           chunked\r\n\r\n1\r\nr\r\n"
+        ]
+      );
+      // The timer ends the request and closes the stream.
+      assert_eq!(text(&c.on_timer(token)), vec!["UP2:0\r\n\r\n", "UPCLOSE2"]);
+      assert_eq!(
+        logged(&log),
+        vec!["stream(Ok(1))", "stream_detached(true, false, false)"]
+      );
+    }
+
+    #[test]
+    fn a_stream_handed_over_ends_with_its_response_and_tells_no_one() {
+      let (mut c, log, _) = streaming("x-stream-open: hold\r\nx-stream-detach: 300\r\n");
+      c.on_upstream_ready(1);
+      let actions = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false);
+      let token = timer(&actions, 300).unwrap();
+      c.on_upstream_ready(2);
+      // The response ends the stream, whose request did not end, so its connection closes.
+      let actions = c.on_upstream_data(2, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false);
+      assert_eq!(text(&actions), vec!["UPCLOSE2"]);
+      assert!(
+        timers(&actions)
+          .iter()
+          .any(|a| matches!(a, Action::CancelTimer(t) if *t == token)),
+        "{actions:?}"
+      );
+      assert!(text(&c.on_timer(token)).is_empty());
+      assert_eq!(
+        logged(&log),
+        vec!["stream(Ok(1))", "stream_detached(true, false, false)"]
+      );
+    }
+
+    #[test]
+    fn a_stream_handed_over_ends_with_the_downstream_connection() {
+      let (mut c, ..) = streaming("x-stream-open: hold\r\nx-stream-detach: 300\r\n");
+      c.on_upstream_ready(1);
+      c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false);
+      let t = text(&c.on_close_event(false));
+      assert!(t.contains(&"UPCLOSE2".to_string()), "{t:?}");
     }
 
     #[test]

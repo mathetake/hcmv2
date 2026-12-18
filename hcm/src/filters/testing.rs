@@ -167,6 +167,9 @@ pub struct FakeCallbacks {
   /// The IDs of the callouts that started HTTP streams, and whether their requests ended.
   pub streams: Vec<(u64, bool)>,
   pub reset_streams: Vec<u64>,
+  /// The HTTP streams handed to the connection, with how long it keeps them and the counter
+  /// their close adds to.
+  pub detached_streams: Vec<(u64, u64, Option<crate::metrics::Counter>)>,
   /// What was sent on HTTP streams, as (ID, data, end of stream).
   pub stream_data: Vec<(u64, Vec<u8>, bool)>,
   /// The response code details of HTTP streams, by ID.
@@ -440,6 +443,18 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn reset_http_stream(&mut self, stream_id: u64) {
     self.reset_streams.push(stream_id);
+  }
+
+  fn detach_http_stream(
+    &mut self,
+    stream_id: u64,
+    close_after_ms: u64,
+    closed: Option<crate::metrics::Counter>,
+  ) -> bool {
+    self
+      .detached_streams
+      .push((stream_id, close_after_ms, closed));
+    true
   }
 
   fn http_stream_send_data(&mut self, stream_id: u64, data: &[u8], end_stream: bool) -> bool {

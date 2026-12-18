@@ -2721,6 +2721,12 @@ fn ext_proc_cases() -> Vec<Case> {
         grpc("/ep/fail-grpc"),
       ],
     ),
+    // The processor closes its stream a while after the filter half-closes it, which the request's
+    // end does not cut short.
+    (
+      "ext_proc_waits_for_the_processor_to_close",
+      vec![get("/ep/linger", "").wait(Duration::from_millis(300))],
+    ),
     (
       "ext_proc_errors",
       vec![
@@ -5530,6 +5536,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(cel_format_cases())
     .chain(formatter_cases())
     .chain(ext_proc_attribute_cases())
+    .chain(ext_proc_observability_cases())
     .chain(callout_retry_cases())
     .chain(bandwidth_limit_cases())
     .chain(fault_rate_limit_cases())
@@ -5728,7 +5735,7 @@ fn run_unit(
       }
     }
     // The streams' requests race to the backend, each on a connection of its own.
-    if kind == "h2_websocket_streams" {
+    if kind == "h2_websocket_streams" || kind.starts_with("ext_proc_observability") {
       v1.upstream.sort();
       v2.upstream.sort();
     }
@@ -14319,6 +14326,122 @@ fn ext_proc_attribute_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       },
       cases("with_streamed_bodies"),
     ),
+  ]
+}
+
+/// An external processor in observability mode, which is sent all that its processing mode asks
+/// for, is not waited for, and whose answers do nothing. The messages race the requests to the
+/// backend, so the backend's log is sorted.
+fn ext_proc_observability_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let filter = |rest: &str| {
+    format!(
+      "- name: ep_observe\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor\n    \
+       grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}\n    observability_mode: true\n    \
+       stat_prefix: observe\n{rest}"
+    )
+  };
+  let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  let post = |path: &str, headers: &str, body: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\nHost: example.com\r\n{headers}content-length: {}\r\n\r\n{body}",
+        body.len()
+      )
+      .as_bytes(),
+    )
+  };
+  let chunked = |path: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\nHost: example.com\r\ntransfer-encoding: \
+         chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\nx-t: 1\r\n\r\n"
+      )
+      .as_bytes(),
+    )
+  };
+  let everything = Additions {
+    filters: filter(
+      "    processing_mode: {request_body_mode: STREAMED, response_body_mode: STREAMED, \
+       request_trailer_mode: SEND, response_trailer_mode: SEND}\n",
+    )
+    .leak(),
+    ..Additions::default()
+  };
+  let everything_cases: Vec<Case> = vec![
+    (
+      "ext_proc_observability_a_request",
+      vec![with("/z/s200/20", "x-n: 5\r\n")],
+    ),
+    (
+      "ext_proc_observability_bodies",
+      vec![
+        post("/z/s200/20", "", "hello"),
+        chunked("/z/chunked/40"),
+        with(
+          "/z/trailers/30",
+          "content-type: application/grpc\r\nte: trailers\r\n",
+        ),
+      ],
+    ),
+    // What the processor answers changes nothing, an immediate response or a failure included.
+    (
+      "ext_proc_observability_answers_are_ignored",
+      vec![
+        with("/z/s200/20?mutate", "x-in: 1\r\n"),
+        with("/z/s200/20?immediate", ""),
+        with("/z/s200/20?body-new", ""),
+      ],
+    ),
+    (
+      "ext_proc_observability_a_local_reply",
+      vec![req("/", "Host: noroute.example.com\r\n")],
+    ),
+    (
+      "ext_proc_observability_over_http2",
+      vec![Step::h2(vec![H2Request {
+        method: "POST".to_string(),
+        body: b"hello".to_vec(),
+        trailers: vec![("x-t".to_string(), "1".to_string())],
+        ..H2Request::get("/z/trailers/20").header("x-n", "7")
+      }])],
+    ),
+  ];
+  // The modes that are not streamed send no body, and the stream is closed once its timeout
+  // passes after the request.
+  let skipping = Additions {
+    filters: filter(
+      "    deferred_close_timeout: 0.1s\n    processing_mode: {request_header_mode: SKIP, \
+       request_body_mode: BUFFERED, response_body_mode: BUFFERED_PARTIAL}\n",
+    )
+    .leak(),
+    ..Additions::default()
+  };
+  let skipping_cases: Vec<Case> = vec![
+    (
+      "ext_proc_observability_skips_buffered_bodies",
+      vec![post("/z/s200/20", "", "hello")],
+    ),
+    (
+      "ext_proc_observability_closes_the_stream_after_its_timeout",
+      vec![with("/z/s200/20", "").wait(Duration::from_millis(400))],
+    ),
+  ];
+  // A stream that cannot open fails the request as it does without observability.
+  let missing = Additions {
+    filters: "- name: ep_observe\n  typed_config:\n    \"@type\": \
+              type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor\n    \
+              grpc_service: {envoy_grpc: {cluster_name: missing}}\n    observability_mode: true\n",
+    ..Additions::default()
+  };
+  let missing_cases: Vec<Case> = vec![(
+    "ext_proc_observability_without_its_cluster",
+    vec![with("/z/s200/20", "")],
+  )];
+  vec![
+    (everything, everything_cases),
+    (skipping, skipping_cases),
+    (missing, missing_cases),
   ]
 }
 

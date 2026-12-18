@@ -73,6 +73,11 @@ pub const ROUTE_TYPE_URL: &str =
 
 const PROCESS_PATH: &str = "/envoy.service.ext_proc.v3.ExternalProcessor/Process";
 const DEFAULT_MESSAGE_TIMEOUT_MS: u64 = 200;
+/// `DEFAULT_DEFERRED_CLOSE_TIMEOUT_MS`.
+const DEFAULT_DEFERRED_CLOSE_TIMEOUT_MS: u64 = 5000;
+/// `RemoteCloseTimeout`, with its default.
+const REMOTE_CLOSE_TIMEOUT: &str = "envoy.filters.http.ext_proc.remote_close_timeout_milliseconds";
+const DEFAULT_REMOTE_CLOSE_TIMEOUT_MS: u64 = 1000;
 /// The connection manager's default header limits, which filters cannot read.
 const MAX_HEADERS_COUNT: usize = 100;
 const MAX_HEADERS_BYTES: usize = 60 * 1024;
@@ -332,6 +337,13 @@ struct Config {
   status_on_error: u32,
   /// `request_attributes` and `response_attributes`: each expression once, with its text.
   attributes: [Vec<(String, crate::cel::Program)>; 2],
+  /// The messages go to the processor, which is not waited for and whose answers are ignored.
+  observability_mode: bool,
+  /// How long the stream to the processor stays open after the filter goes, in observability
+  /// mode.
+  deferred_close_timeout_ms: u64,
+  /// How long a stream the filter half-closed waits for the processor to close it.
+  remote_close_timeout_ms: u64,
   stats: Stats,
   timers: Arc<dyn Timers>,
 }
@@ -498,9 +510,6 @@ fn verify(c: &ExternalProcessor) -> Result<(), String> {
   if c.http_service.is_some() {
     return unsupported("http_service");
   }
-  if c.observability_mode {
-    return unsupported("observability_mode");
-  }
   if c.processing_request_modifier.is_some() {
     return unsupported("processing_request_modifier");
   }
@@ -571,6 +580,15 @@ impl Config {
         attributes(&c.request_attributes)?,
         attributes(&c.response_attributes)?,
       ],
+      observability_mode: c.observability_mode,
+      deferred_close_timeout_ms: c
+        .deferred_close_timeout
+        .as_ref()
+        .map_or(DEFAULT_DEFERRED_CLOSE_TIMEOUT_MS, millis),
+      remote_close_timeout_ms: crate::runtime::integer(
+        REMOTE_CLOSE_TIMEOUT,
+        DEFAULT_REMOTE_CLOSE_TIMEOUT_MS,
+      ),
       stats: Stats::new(ctx, &c.stat_prefix),
       timers: TimerService::global().clone(),
     })
@@ -1106,9 +1124,10 @@ impl Filter {
     }
   }
 
-  /// `sendRequest`, with the protocol configuration on the stream's first message.
+  /// `sendRequest`, with the protocol configuration on the stream's first message but in
+  /// observability mode.
   fn send(&mut self, cb: &mut dyn FilterCallbacks, mut request: ProcessingRequest) {
-    if !std::mem::replace(&mut self.protocol_config_sent, true) {
+    if !self.config.observability_mode && !std::mem::replace(&mut self.protocol_config_sent, true) {
       request.protocol_config = Some(crate::with(|p: &mut ProtocolConfiguration| {
         p.request_body_mode = self.dirs[DEC].body_mode;
         p.response_body_mode = self.dirs[ENC].body_mode;
@@ -1275,12 +1294,15 @@ impl Filter {
     }
   }
 
-  /// `closeStreamMaybeGraceful`: the request ends, and the service's close is not waited for.
+  /// `closeStreamMaybeGraceful`, then `halfCloseAndDeleteOnRemoteClose`: the request ends, and
+  /// the stream goes on without the filter until the service closes it or the remote close
+  /// timeout passes.
   fn close_stream_gracefully(&mut self, cb: &mut dyn FilterCallbacks) {
     self.processing_complete = true;
     if let Some(mut side) = self.side.take() {
       side.span.close();
       cb.http_stream_send_data(side.id, &[], true);
+      cb.detach_http_stream(side.id, self.config.remote_close_timeout_ms, None);
       self.config.stats.streams_closed.inc();
     }
   }
@@ -1480,12 +1502,26 @@ impl Filter {
     }
     self.dirs[d].headers_held = true;
     self.dirs[d].no_body = end_stream;
+    let request = self.headers_request(cb, d, end_stream);
+    self.start_call(cb, d, Waiting::Headers);
+    self.send(cb, request);
+    self.dirs[d].paused = true;
+    HeadersStatus::StopIteration
+  }
+
+  /// `buildHeaderRequest`.
+  fn headers_request(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    d: usize,
+    end_stream: bool,
+  ) -> ProcessingRequest {
     let headers = crate::with(|h: &mut HttpHeaders| {
       h.headers = Some(self.headers_proto(cb.headers(kind_of(d, false))));
       h.end_of_stream = end_stream;
     });
     let attributes = self.attributes(cb, d);
-    let request = crate::with(|r: &mut ProcessingRequest| {
+    crate::with(|r: &mut ProcessingRequest| {
       r.attributes
         .extend(attributes.map(|a| (FILTER_NAME.to_string(), a)));
       r.metadata_context = Some(self.metadata_context(cb));
@@ -1496,17 +1532,60 @@ impl Filter {
           Request::ResponseHeaders(headers)
         },
       );
-    });
-    self.start_call(cb, d, Waiting::Headers);
+    })
+  }
+
+  /// `sendHeadersInObservabilityMode`: the headers go, and the filter chain goes on.
+  fn observe_headers(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    d: usize,
+    end_stream: bool,
+  ) -> HeadersStatus {
+    match self.open_stream(cb) {
+      Open::Error => return HeadersStatus::StopIteration,
+      Open::Ignore => return HeadersStatus::Continue,
+      Open::Ok => {},
+    }
+    let mut request = self.headers_request(cb, d, end_stream);
+    request.observability_mode = true;
     self.send(cb, request);
-    self.dirs[d].paused = true;
-    HeadersStatus::StopIteration
+    HeadersStatus::Continue
+  }
+
+  /// `sendDataInObservabilityMode`: a streamed body goes as it comes; the other modes but none
+  /// send nothing.
+  fn observe_data(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    d: usize,
+    end_stream: bool,
+  ) -> DataStatus {
+    if self.dirs[d].body_mode != STREAMED {
+      return DataStatus::Continue;
+    }
+    match self.open_stream(cb) {
+      Open::Error => return DataStatus::StopIterationNoBuffer,
+      Open::Ignore => return DataStatus::Continue,
+      Open::Ok => {},
+    }
+    let body = cb
+      .body_mut(received_kind(d))
+      .map(|b| b.clone())
+      .unwrap_or_default();
+    let mut request = self.body_request(cb, d, body, end_stream);
+    request.observability_mode = true;
+    self.send(cb, request);
+    DataStatus::Continue
   }
 
   /// `onData`, for the body modes this port supports.
   fn on_data(&mut self, cb: &mut dyn FilterCallbacks, d: usize, end_stream: bool) -> DataStatus {
     if end_stream || cb.body_mut(received_kind(d)).is_some_and(|b| !b.is_empty()) {
       self.dirs[d].body_received = true;
+    }
+    if self.config.observability_mode {
+      return self.observe_data(cb, d, end_stream);
     }
     if end_stream {
       self.dirs[d].complete_body_available = true;
@@ -1789,6 +1868,15 @@ impl Filter {
     if self.processing_complete {
       return TrailersStatus::Continue;
     }
+    if self.dirs[d].send_trailers && self.config.observability_mode {
+      match self.open_stream(cb) {
+        Open::Error => return TrailersStatus::StopIteration,
+        Open::Ignore => return TrailersStatus::Continue,
+        Open::Ok => {},
+      }
+      self.send_trailers(cb, d, true);
+      return TrailersStatus::Continue;
+    }
     let s = &mut self.dirs[d];
     let body_delivered = std::mem::replace(&mut s.complete_body_available, true);
     s.trailers_held = true;
@@ -1830,13 +1918,13 @@ impl Filter {
       Open::Ignore => return TrailersStatus::Continue,
       Open::Ok => {},
     }
-    self.send_trailers(cb, d);
+    self.send_trailers(cb, d, false);
     self.dirs[d].paused = true;
     TrailersStatus::StopIteration
   }
 
   /// `sendTrailers`, at most once per direction.
-  fn send_trailers(&mut self, cb: &mut dyn FilterCallbacks, d: usize) {
+  fn send_trailers(&mut self, cb: &mut dyn FilterCallbacks, d: usize, observability_mode: bool) {
     if std::mem::replace(&mut self.dirs[d].trailers_sent, true) {
       return;
     }
@@ -1845,6 +1933,7 @@ impl Filter {
     });
     let attributes = self.attributes(cb, d);
     let request = crate::with(|r: &mut ProcessingRequest| {
+      r.observability_mode = observability_mode;
       r.attributes
         .extend(attributes.map(|a| (FILTER_NAME.to_string(), a)));
       r.metadata_context = Some(self.metadata_context(cb));
@@ -1856,11 +1945,13 @@ impl Filter {
         },
       );
     });
-    let waiting = match self.dirs[d].waiting {
-      Waiting::Idle => Waiting::Trailers,
-      w => w,
-    };
-    self.start_call(cb, d, waiting);
+    if !observability_mode {
+      let waiting = match self.dirs[d].waiting {
+        Waiting::Idle => Waiting::Trailers,
+        w => w,
+      };
+      self.start_call(cb, d, waiting);
+    }
     self.send(cb, request);
   }
 
@@ -2018,7 +2109,7 @@ impl Filter {
   fn trailers_and_cleanup(&mut self, cb: &mut dyn FilterCallbacks, d: usize) {
     let s = &mut self.dirs[d];
     if s.send_trailers && s.trailers_held {
-      self.send_trailers(cb, d);
+      self.send_trailers(cb, d, false);
       self.clear_watermark(cb, d);
       return;
     }
@@ -2049,7 +2140,7 @@ impl Filter {
     let s = &mut self.dirs[d];
     s.headers_held = false;
     if s.send_trailers && s.trailers_held && s.chunks.is_empty() {
-      self.send_trailers(cb, d);
+      self.send_trailers(cb, d, false);
     } else if should_continue || (s.trailers_held && s.chunks.is_empty()) {
       self.continue_if_necessary(cb, d);
     }
@@ -2291,14 +2382,14 @@ impl Filter {
       }
     }
     if self.dirs[DEC].trailers_held {
-      self.send_trailers(cb, DEC);
+      self.send_trailers(cb, DEC, false);
     }
     true
   }
 
   /// `onReceiveMessage`.
   fn on_receive_message(&mut self, cb: &mut dyn FilterCallbacks, r: ProcessingResponse) {
-    if self.processing_complete {
+    if self.config.observability_mode || self.processing_complete {
       return;
     }
     if let Some(t) = &r.override_message_timeout {
@@ -2525,6 +2616,9 @@ impl HttpFilter for Filter {
     end_stream: bool,
   ) -> HeadersStatus {
     self.merge_per_route(cb);
+    if self.dirs[DEC].send_headers && self.config.observability_mode {
+      return self.observe_headers(cb, DEC, end_stream);
+    }
     if end_stream {
       self.dirs[DEC].complete_body_available = true;
     }
@@ -2551,6 +2645,9 @@ impl HttpFilter for Filter {
     end_stream: bool,
   ) -> HeadersStatus {
     self.merge_per_route(cb);
+    if self.dirs[ENC].send_headers && self.config.observability_mode {
+      return self.observe_headers(cb, ENC, end_stream);
+    }
     if end_stream {
       self.dirs[ENC].complete_body_available = true;
     }
@@ -2666,7 +2763,17 @@ impl HttpFilter for Filter {
     self.processing_complete = true;
     self.cancel_timer(DEC);
     self.cancel_timer(ENC);
-    self.close_stream_gracefully(cb);
+    if !self.config.observability_mode {
+      self.close_stream_gracefully(cb);
+      return;
+    }
+    // `deferredCloseStream`: what was sent may not be at the processor yet, so the stream stays
+    // open for a while once the filter is gone.
+    if let Some(mut side) = self.side.take() {
+      side.span.close();
+      let closed = Some(self.config.stats.streams_closed);
+      cb.detach_http_stream(side.id, self.config.deferred_close_timeout_ms, closed);
+    }
   }
 }
 

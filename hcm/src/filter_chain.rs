@@ -1259,6 +1259,17 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     self.state.reset_http_stream(self.index, stream_id);
   }
 
+  fn detach_http_stream(
+    &mut self,
+    stream_id: u64,
+    close_after_ms: u64,
+    closed: Option<crate::metrics::Counter>,
+  ) -> bool {
+    self
+      .state
+      .detach_http_stream(self.index, stream_id, close_after_ms, closed)
+  }
+
   fn http_stream_details(&self, stream_id: u64) -> Option<String> {
     self
       .state

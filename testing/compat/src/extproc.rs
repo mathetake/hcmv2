@@ -21,7 +21,8 @@
 //! - for full-duplex bodies, on paths with `duplex`: each chunk in upper case as a streamed
 //!   response, in two halves for `split`, and as a body response that is not streamed for `normal`;
 //!
-//! and CONTINUE otherwise. A stream the client ends gets `grpc-status: 0`. With `flaky-<how>-<n>`
+//! and CONTINUE otherwise. A stream the client ends gets `grpc-status: 0`, 100 ms later on paths
+//! with `linger`, which log whether the client reset the stream meanwhile. With `flaky-<how>-<n>`
 //! in the path, the first `n` streams of a request, which share its `x-request-id`, get instead
 //! `grpc-status: <s>` for `g<s>`, the HTTP status `<s>` for `h<s>` or a reset for `drop`.
 
@@ -287,6 +288,11 @@ fn describe(r: &ProcessingRequest) -> Vec<String> {
 }
 
 impl Session {
+  /// The stream's close waits a while after its client ends it.
+  pub(crate) fn lingers(&self) -> bool {
+    self.path.contains("linger")
+  }
+
   /// Takes what the client sent: for each whole message, its description and the answers.
   pub(crate) fn feed(&mut self, data: &[u8]) -> Vec<(String, Vec<Action>)> {
     self.buf.extend_from_slice(data);

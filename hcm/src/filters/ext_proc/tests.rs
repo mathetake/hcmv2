@@ -375,12 +375,8 @@ fn what_is_not_ported_yet_is_rejected() {
   };
   for (f, what) in [
     (
-      Box::new(|c: &mut ExternalProcessor| c.observability_mode = true)
+      Box::new(move |c: &mut ExternalProcessor| c.processing_request_modifier = ext())
         as Box<dyn FnOnce(&mut ExternalProcessor)>,
-      "observability_mode",
-    ),
-    (
-      Box::new(move |c: &mut ExternalProcessor| c.processing_request_modifier = ext()),
       "processing_request_modifier",
     ),
     (
@@ -881,12 +877,158 @@ fn the_stream_closes_after_the_last_response_it_owes() {
   assert!(half_closed(&cb));
   assert!(cb.reset_streams.is_empty());
   assert_eq!(t.count("streams_closed"), 1);
+  // The stream waits for the service's close without the filter, for a second at most.
+  assert_eq!(cb.detached_streams, [(1, 1000, None)]);
   // The service's close is not waited for, and its later messages go nowhere.
   t.run(|| f.on_http_stream_trailers(&mut cb, 1, &headers(&[("grpc-status", "13")])));
   t.run(|| f.on_stream_complete(&mut cb));
   assert!(cb.replies.is_empty());
   assert_eq!(t.count("streams_failed"), 0);
   assert_eq!(t.count("streams_closed"), 1);
+}
+
+#[test]
+fn observability_mode_sends_everything_and_waits_for_nothing() {
+  let mut t = T::new(|c| {
+    c.observability_mode = true;
+    c.processing_mode = mode(|m| {
+      m.request_body_mode = STREAMED;
+      m.response_body_mode = STREAMED;
+      m.request_trailer_mode = SEND;
+      m.response_trailer_mode = SEND;
+    });
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, false),
+    HeadersStatus::Continue
+  );
+  cb.received = Some(b"abc".to_vec());
+  assert_eq!(
+    t.run(|| f.on_request_body(&mut cb, false)),
+    DataStatus::Continue
+  );
+  cb.request_trailers = Some(headers(&[("x-t", "1")]));
+  assert_eq!(
+    t.run(|| f.on_request_trailers(&mut cb)),
+    TrailersStatus::Continue
+  );
+  // The answers are ignored: nothing changes and nothing is counted.
+  t.respond(
+    &mut f,
+    &mut cb,
+    request_headers(|c| c.header_mutation = Some(mutation(vec![set("x-a", "2", None)], &[]))),
+  );
+  assert_eq!(
+    cb.request_headers.as_ref().unwrap().get(b"x-a"),
+    Some(&b"1"[..])
+  );
+  assert_eq!(
+    t.response_headers(&mut f, &mut cb, false),
+    HeadersStatus::Continue
+  );
+  cb.received = Some(b"def".to_vec());
+  assert_eq!(
+    t.run(|| f.on_response_body(&mut cb, true)),
+    DataStatus::Continue
+  );
+  let messages = sent(&cb);
+  let kinds: Vec<_> = messages
+    .iter()
+    .map(|m| match &m.request {
+      Some(Request::RequestHeaders(h)) => format!("request_headers {}", h.end_of_stream),
+      Some(Request::RequestBody(b)) => format!(
+        "request_body {:?} {}",
+        String::from_utf8_lossy(&b.body),
+        b.end_of_stream
+      ),
+      Some(Request::RequestTrailers(_)) => "request_trailers".to_string(),
+      Some(Request::ResponseHeaders(h)) => format!("response_headers {}", h.end_of_stream),
+      Some(Request::ResponseBody(b)) => format!(
+        "response_body {:?} {}",
+        String::from_utf8_lossy(&b.body),
+        b.end_of_stream
+      ),
+      r => format!("{r:?}"),
+    })
+    .collect();
+  assert_eq!(
+    kinds,
+    [
+      "request_headers false",
+      "request_body \"abc\" false",
+      "request_trailers",
+      "response_headers false",
+      "response_body \"def\" true",
+    ]
+  );
+  for m in &messages {
+    assert!(m.observability_mode, "{m:?}");
+    assert!(m.protocol_config.is_none(), "{m:?}");
+  }
+  assert_eq!(sent_headers(&messages[2]), owned(&[("x-t", "1")]));
+  // No message is waited for.
+  assert_eq!(t.scheduled(), []);
+  assert_eq!(cb.continued_decoding + cb.continued_encoding, 0);
+  assert_eq!(
+    t.counts(),
+    counts(&[("streams_started", 1), ("stream_msgs_sent", 5)])
+  );
+  // The stream stays open, and the connection closes it once the filter is gone.
+  t.run(|| f.on_stream_complete(&mut cb));
+  assert!(!half_closed(&cb));
+  assert!(cb.reset_streams.is_empty());
+  assert_eq!(cb.detached_streams.len(), 1);
+  let (id, ms, closed) = cb.detached_streams[0];
+  assert_eq!((id, ms), (1, 5000));
+  assert_eq!(closed, Some(t.config.stats.streams_closed));
+  assert_eq!(t.count("streams_closed"), 0);
+}
+
+#[test]
+fn observability_mode_skips_what_its_modes_skip() {
+  let mut t = T::new(|c| {
+    c.observability_mode = true;
+    c.deferred_close_timeout = Some(with(|d: &mut ProtoDuration| d.nanos = 250_000_000));
+    c.processing_mode = mode(|m| {
+      m.request_header_mode = SKIP;
+      m.request_body_mode = BUFFERED;
+    });
+  });
+  let mut f = t.filter();
+  let mut cb = get_request();
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, false),
+    HeadersStatus::Continue
+  );
+  // A buffered body is not observed, and not held either.
+  cb.received = Some(b"abc".to_vec());
+  assert_eq!(
+    t.run(|| f.on_request_body(&mut cb, true)),
+    DataStatus::Continue
+  );
+  assert!(cb.streams.is_empty());
+  t.response_headers(&mut f, &mut cb, true);
+  assert_eq!(sent(&cb).len(), 1);
+  t.run(|| f.on_stream_complete(&mut cb));
+  assert_eq!(cb.detached_streams[0].1, 250);
+}
+
+#[test]
+fn observability_mode_still_fails_a_stream_that_cannot_open() {
+  let mut t = T::new(|c| c.observability_mode = true);
+  let mut f = t.filter();
+  let mut cb = get_request();
+  cb.callout_error = Some(HttpCalloutError::ClusterNotFound);
+  assert_eq!(
+    t.request_headers(&mut f, &mut cb, true),
+    HeadersStatus::StopIteration
+  );
+  assert_eq!(cb.replies.len(), 1);
+  // A stream that never opened has nothing to hand over.
+  t.run(|| f.on_stream_complete(&mut cb));
+  assert!(cb.detached_streams.is_empty());
 }
 
 #[test]
