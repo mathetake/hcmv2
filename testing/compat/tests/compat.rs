@@ -5519,6 +5519,8 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(bandwidth_limit_cases())
     .chain(fault_rate_limit_cases())
     .chain(cel_matcher_cases())
+    .chain(match_upstream_cases())
+    .chain(retry_priority_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -13265,6 +13267,229 @@ fn bandwidth_limit_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
 /// The fault filter's `response_rate_limit`. Its bucket is the stream's own, of a second's worth
 /// of the limit, and starts with 50 ms worth: a delay of a second fills it, so that what goes at
 /// once and what goes a fill interval later does not depend on timing.
+/// `scheme_header_transformation.match_upstream`: the router sets `:scheme` to that of the host it
+/// picks first, which the access log and an HTTP/2 upstream show.
+fn match_upstream_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const CLUSTERS: &[&str] = &["tls", "tls_h2", "h2", "dead", "empty", "tiers"];
+  let mut routes = "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    \
+                    include_request_attempt_count: true\n    routes:\n"
+    .to_string();
+  for cluster in CLUSTERS {
+    routes += &format!(
+      "    - match: {{prefix: \"/\", headers: [{{name: x-to, string_match: {{exact: \
+       {cluster}}}}}]}}\n      route:\n        cluster: {cluster}\n        retry_policy:\n          \
+       retry_on: connect-failure\n          num_retries: 2\n          retry_priority:\n            \
+       name: envoy.retry_priorities.previous_priorities\n            typed_config:\n              \
+       \"@type\": type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.v3.\
+       PreviousPrioritiesConfig\n              update_frequency: 1\n"
+    );
+  }
+  routes += "    - match: {prefix: \"/redirect\"}\n      redirect: {https_redirect: true}\n";
+  routes += "    - match: {prefix: \"/\"}\n      route: {cluster: backend}\n";
+  let routes: &'static str = routes.leak();
+  const LOG: &str =
+    "- name: scheme\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog\n    path: \
+     ACCESS_LOG.more.log\n    log_format: {text_format_source: {inline_string: \
+     \"scheme=%REQ(:SCHEME)% xfp=%REQ(X-FORWARDED-PROTO)% %RESPONSE_CODE% %RESPONSE_FLAGS% \
+     %UPSTREAM_CLUSTER%\\n\"}}\n";
+  let to = |cluster: &str, more: &str| {
+    req(
+      "/z/x/3",
+      &format!("Host: example.com\r\nx-to: {cluster}\r\n{more}"),
+    )
+  };
+  let h2_to = |cluster: &str| Step::h2(vec![H2Request::get("/z/x/3").header("x-to", cluster)]);
+  const HTTPS: &str = "x-forwarded-proto: https\r\n";
+  let cases = || -> Vec<Case> {
+    vec![
+      // A host that takes no TLS: `https` becomes `http`.
+      ("match_upstream_plain_http1", vec![to("backend", HTTPS)]),
+      (
+        "match_upstream_plain_http1_as_it_is",
+        vec![to("backend", "")],
+      ),
+      ("match_upstream_plain_http2", vec![to("h2", HTTPS)]),
+      // A host that takes TLS: `http` becomes `https`.
+      ("match_upstream_tls_http1", vec![to("tls", "")]),
+      ("match_upstream_tls_http1_as_it_is", vec![to("tls", HTTPS)]),
+      ("match_upstream_tls_http2", vec![to("tls_h2", "")]),
+      (
+        "match_upstream_on_a_reused_connection",
+        vec![
+          to("tls_h2", ""),
+          to("tls_h2", HTTPS),
+          to("tls", ""),
+          to("tls", ""),
+        ],
+      ),
+      // The host is picked, and its connection fails.
+      ("match_upstream_connect_failure", vec![to("dead", HTTPS)]),
+      // No host is picked: the scheme stays.
+      ("match_upstream_without_a_host", vec![to("empty", HTTPS)]),
+      // The retry goes to a host of the other priority, and the scheme is the first host's.
+      ("match_upstream_and_a_retry", vec![to("tiers", HTTPS)]),
+      // What is done before the router has the scheme the request came with.
+      (
+        "match_upstream_after_a_redirect_of_the_route",
+        vec![req("/redirect", "Host: example.com\r\n")],
+      ),
+      (
+        "match_upstream_from_http2",
+        vec![h2_to("tls"), h2_to("tls_h2"), h2_to("h2"), h2_to("backend")],
+      ),
+      (
+        "match_upstream_from_http2_with_a_retry",
+        vec![h2_to("tiers")],
+      ),
+    ]
+  };
+  let renamed = |suffix: &str| -> Vec<Case> {
+    cases()
+      .into_iter()
+      .map(|(name, steps)| (&*format!("{name}{suffix}").leak(), steps))
+      .collect()
+  };
+  let additions = |hcm: &'static str| Additions {
+    hcm,
+    routes,
+    access_logs: LOG,
+    tls_upstreams: true,
+    ..Additions::default()
+  };
+  vec![
+    (
+      additions("scheme_header_transformation: {match_upstream: true}"),
+      cases(),
+    ),
+    // The scheme to overwrite with wins over the upstream's.
+    (
+      additions("scheme_header_transformation: {scheme_to_overwrite: https, match_upstream: true}"),
+      renamed("_overwritten"),
+    ),
+    // Without it, the scheme is the request's.
+    (additions(""), renamed("_off")),
+  ]
+}
+
+/// `retry_policy.retry_priority`: the previous priorities one has the retries of a request go to
+/// the priorities it has not tried.
+fn retry_priority_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const ROUTES: &[(&str, &str, &str, u32)] = &[
+    ("one", "tiers", "connect-failure", 1),
+    ("two", "tiers", "connect-failure", 2),
+    ("many", "tiers", "connect-failure", 100),
+    ("dead", "tiers_dead", "connect-failure", 1),
+    ("dead-two", "tiers_dead", "connect-failure", 2),
+    ("status", "tiers", "connect-failure,5xx", 1),
+  ];
+  let mut routes = "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    \
+                    include_request_attempt_count: true\n    include_attempt_count_in_response: \
+                    true\n    routes:\n"
+    .to_string();
+  for (name, cluster, retry_on, frequency) in ROUTES {
+    routes += &format!(
+      "    - match: {{prefix: \"/{name}/\"}}\n      route:\n        cluster: {cluster}\n        \
+       prefix_rewrite: \"/\"\n        retry_policy:\n          retry_on: {retry_on}\n          \
+       num_retries: 4\n          retry_priority:\n            name: \
+       envoy.retry_priorities.previous_priorities\n            typed_config:\n              \
+       \"@type\": \
+       type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.v3.\
+       PreviousPrioritiesConfig\n              update_frequency: {frequency}\n"
+    );
+  }
+  // An HTTP/2 upstream whose first priority resets a request's first try, and whose second
+  // refuses connections: with the retry priority the retry goes there first.
+  for (name, priority) in [
+    (
+      "h2",
+      "retry_priority: {name: envoy.retry_priorities.previous_priorities, typed_config: \
+       {\"@type\": \
+       type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.v3.\
+       PreviousPrioritiesConfig, update_frequency: 1}}",
+    ),
+    ("h2none", "retry_host_predicate: []"),
+  ] {
+    routes += &format!(
+      "    - match: {{prefix: \"/{name}/\"}}\n      route:\n        cluster: tiers_h2\n        \
+       prefix_rewrite: \"/\"\n        retry_policy:\n          retry_on: \
+       reset,connect-failure\n          num_retries: 4\n          {priority}\n"
+    );
+  }
+  // The same without the retry priority: every try goes to the first priority.
+  routes += "    - match: {prefix: \"/none/\"}\n      route:\n        cluster: tiers\n        \
+             prefix_rewrite: \"/\"\n        retry_policy: {retry_on: connect-failure, \
+             num_retries: 2}\n";
+  // The retries the request asks for with its headers have no retry priority.
+  routes +=
+    "    - match: {prefix: \"/headers/\"}\n      route: {cluster: tiers, prefix_rewrite: \"/\"}\n";
+  let get = |path: &str| req(path, "Host: example.com\r\n");
+  let h2 = |paths: &[&str]| Step::h2(paths.iter().map(|p| H2Request::get(p)).collect());
+  vec![(
+    Additions {
+      routes: routes.leak(),
+      ..Additions::default()
+    },
+    vec![
+      ("retry_priority_next_priority", vec![get("/one/z/x/3")]),
+      ("retry_priority_every_other_try", vec![get("/two/z/x/3")]),
+      ("retry_priority_never_updated", vec![get("/many/z/x/3")]),
+      ("retry_priority_all_tried", vec![get("/dead/z/x/3")]),
+      (
+        "retry_priority_all_tried_in_pairs",
+        vec![get("/dead-two/z/x/3")],
+      ),
+      (
+        "retry_priority_after_a_response",
+        vec![get("/status/z/x/3?s503")],
+      ),
+      ("retry_priority_without_one", vec![get("/none/z/x/3")]),
+      (
+        "retry_priority_for_retries_by_header",
+        vec![req(
+          "/headers/z/x/3",
+          "Host: example.com\r\nx-envoy-retry-on: connect-failure\r\nx-envoy-max-retries: 3\r\n",
+        )],
+      ),
+      (
+        "retry_priority_of_each_request",
+        vec![get("/one/z/x/3"), get("/one/z/x/4"), get("/two/z/x/5")],
+      ),
+      (
+        "retry_priority_from_http2",
+        vec![
+          h2(&["/one/z/x/3"]),
+          h2(&["/two/z/x/4"]),
+          h2(&["/dead/z/x/5"]),
+          h2(&["/none/z/x/6"]),
+          h2(&["/one/z/x/7"]),
+        ],
+      ),
+      // The try that is reset goes to the first priority, the next to the second, which refuses
+      // it, and the one after that to the first again, once every priority was tried.
+      ("retry_priority_to_http2", vec![get("/h2/reset")]),
+      (
+        "retry_priority_to_http2_without_one",
+        vec![get("/h2none/reset")],
+      ),
+      // The second stream's first try is on the connection the first stream asked for, and its
+      // retry priority is told of that connection's host.
+      (
+        "retry_priority_on_a_shared_connection",
+        vec![h2(&["/h2/ok", "/h2/reset"])],
+      ),
+      (
+        "retry_priority_on_a_shared_connection_without_one",
+        vec![h2(&["/h2none/ok", "/h2none/reset"])],
+      ),
+      (
+        "retry_priority_on_a_connection_that_is_open",
+        vec![get("/h2/ok"), get("/h2/reset"), get("/h2/reset")],
+      ),
+    ],
+  )]
+}
+
 fn fault_rate_limit_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   const TYPE: &str = "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault";
   const DELAY: &str = "delay: {fixed_delay: 1.2s, percentage: {numerator: 100}}";

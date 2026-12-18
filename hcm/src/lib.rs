@@ -416,6 +416,7 @@ impl HcmConfig {
       spare_actions: action_buffer(),
       delayed_close_timeout: self.delayed_close_timeout,
       add_proxy_protocol_connection_state: self.add_proxy_protocol_connection_state,
+      match_upstream_scheme: self.shared.settings.headers.match_upstream_scheme,
       upstreams: id_map::IdMap::default(),
       by_envoy: id_map::IdMap::default(),
       pending_connects: Vec::new(),
@@ -560,6 +561,8 @@ struct HcmFilter {
   spare_actions: Vec<Action>,
   delayed_close_timeout: Duration,
   add_proxy_protocol_connection_state: bool,
+  /// `scheme_header_transformation.match_upstream`: the hosts are asked whether they take TLS.
+  match_upstream_scheme: bool,
   /// The connection's upstream IDs and the Envoy IDs of their connections.
   upstreams: id_map::IdMap<UpstreamId, u64>,
   /// The same by the Envoy IDs.
@@ -919,9 +922,16 @@ impl HcmFilter {
     id: UpstreamId,
     connection_id: u64,
   ) {
-    let host = envoy
-      .upstream_host(connection_id)
-      .map(|host| shared_host(host.id, host.address.as_slice(), host.hostname.as_slice()));
+    // Whether the host takes TLS is asked only where the scheme is to match it.
+    let tls = self.match_upstream_scheme && envoy.upstream_is_tls(connection_id);
+    let host = envoy.upstream_host(connection_id).map(|host| {
+      shared_host(
+        host.id,
+        host.address.as_slice(),
+        host.hostname.as_slice(),
+        tls,
+      )
+    });
     if let Some(host) = host {
       // The try of the host starts, which its span starts with.
       scoped(envoy, &self.upstreams, || {
@@ -1182,23 +1192,29 @@ const SHARED_HOSTS: usize = 4;
 
 /// The host `id` with `address` and `hostname`, shared with the last report of the same host on
 /// this worker.
-fn shared_host(id: u64, address: &[u8], hostname: &[u8]) -> Arc<UpstreamHost> {
+fn shared_host(id: u64, address: &[u8], hostname: &[u8], tls: bool) -> Arc<UpstreamHost> {
   type Recent = std::cell::RefCell<(SmallVec<[Arc<UpstreamHost>; SHARED_HOSTS]>, usize)>;
   thread_local! {
     static RECENT: Recent = const { std::cell::RefCell::new((SmallVec::new_const(), 0)) };
   }
   RECENT.with_borrow_mut(|(hosts, next)| {
     let same = |h: &&Arc<UpstreamHost>| {
-      h.id == id && h.address().as_bytes() == address && h.hostname.as_bytes() == hostname
+      h.id == id
+        && h.tls == tls
+        && h.address().as_bytes() == address
+        && h.hostname.as_bytes() == hostname
     };
     if let Some(h) = hosts.iter().find(same) {
       return h.clone();
     }
-    let host = Arc::new(UpstreamHost::new(
-      String::from_utf8_lossy(address).into_owned(),
-      String::from_utf8_lossy(hostname).into_owned(),
-      id,
-    ));
+    let host = Arc::new(
+      UpstreamHost::new(
+        String::from_utf8_lossy(address).into_owned(),
+        String::from_utf8_lossy(hostname).into_owned(),
+        id,
+      )
+      .with_tls(tls),
+    );
     if hosts.len() < SHARED_HOSTS {
       hosts.push(host.clone());
     } else {
@@ -1747,6 +1763,20 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
       .is_some_and(|&e| self.0.upstream_is_draining(e))
   }
 
+  fn new_retry_priority(&mut self, config: &[u8], max_retries: u32) -> Option<u64> {
+    self.0.new_retry_priority(config, max_retries)
+  }
+
+  fn retry_priority_host_attempted(&mut self, priority: u64, id: UpstreamId) {
+    if let Some(&e) = self.1.get(&id) {
+      self.0.retry_priority_on_host_attempted(priority, e);
+    }
+  }
+
+  fn delete_retry_priority(&mut self, priority: u64) {
+    self.0.delete_retry_priority(priority);
+  }
+
   fn acquire_cluster_request(
     &mut self,
     name: &str,
@@ -1911,6 +1941,7 @@ fn connect_options(options: connection::ConnectOptions) -> UpstreamConnectOption
     alpn: options.alpn,
     server_name: options.server_name,
     verify_san: options.verify_san,
+    retry_priority_id: options.retry_priority,
   }
 }
 
@@ -1933,6 +1964,7 @@ fn from_connect_options(options: UpstreamConnectOptions) -> connection::ConnectO
     alpn: options.alpn,
     server_name: options.server_name,
     verify_san: options.verify_san,
+    retry_priority: options.retry_priority_id,
   }
 }
 
@@ -2248,25 +2280,43 @@ mod tests {
 
   #[test]
   fn a_host_reported_again_is_shared_until_others_push_it_out() {
-    let a = shared_host(1, b"10.0.0.1:80", b"");
-    assert!(Arc::ptr_eq(&a, &shared_host(1, b"10.0.0.1:80", b"")));
+    let a = shared_host(1, b"10.0.0.1:80", b"", false);
+    assert!(Arc::ptr_eq(&a, &shared_host(1, b"10.0.0.1:80", b"", false)));
     // Another address, hostname or id is another host.
-    let b = shared_host(1, b"10.0.0.2:80", b"");
+    let b = shared_host(1, b"10.0.0.2:80", b"", false);
     assert!(!Arc::ptr_eq(&a, &b));
     assert_eq!((b.id, b.address()), (1, "10.0.0.2:80"));
-    let c = shared_host(1, b"10.0.0.1:80", b"h");
+    let c = shared_host(1, b"10.0.0.1:80", b"h", false);
     assert_eq!(c.hostname, "h");
     assert!(!Arc::ptr_eq(&a, &c));
-    assert!(!Arc::ptr_eq(&a, &shared_host(2, b"10.0.0.1:80", b"")));
-    assert!(Arc::ptr_eq(&a, &shared_host(1, b"10.0.0.1:80", b"")));
+    assert!(!Arc::ptr_eq(
+      &a,
+      &shared_host(2, b"10.0.0.1:80", b"", false)
+    ));
+    assert!(Arc::ptr_eq(&a, &shared_host(1, b"10.0.0.1:80", b"", false)));
     // Bytes that are not UTF-8 never match the host made of them.
-    let d = shared_host(3, b"\xff", b"");
+    let d = shared_host(3, b"\xff", b"", false);
     assert_eq!(d.address(), "\u{fffd}");
-    assert!(!Arc::ptr_eq(&d, &shared_host(3, b"\xff", b"")));
+    assert!(!Arc::ptr_eq(&d, &shared_host(3, b"\xff", b"", false)));
     for i in 0 .. SHARED_HOSTS {
-      shared_host(100 + i as u64, b"x", b"");
+      shared_host(100 + i as u64, b"x", b"", false);
     }
-    assert!(!Arc::ptr_eq(&a, &shared_host(1, b"10.0.0.1:80", b"")));
+    assert!(!Arc::ptr_eq(
+      &a,
+      &shared_host(1, b"10.0.0.1:80", b"", false)
+    ));
+    // The host that takes TLS is another host than the one that does not.
+    let plain = shared_host(1, b"10.0.0.1:80", b"", false);
+    let tls = shared_host(1, b"10.0.0.1:80", b"", true);
+    assert!(tls.tls && !plain.tls);
+    assert!(Arc::ptr_eq(
+      &tls,
+      &shared_host(1, b"10.0.0.1:80", b"", true)
+    ));
+    assert!(Arc::ptr_eq(
+      &plain,
+      &shared_host(1, b"10.0.0.1:80", b"", false)
+    ));
   }
 }
 

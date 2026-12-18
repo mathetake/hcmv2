@@ -15,6 +15,7 @@ use envoy_types::pb::envoy::config::route::v3::{
   HeaderMatcher as HeaderMatcherProto,
   RetryPolicy as RetryPolicyProto,
 };
+use std::sync::Arc;
 
 const RETRY_ON_5XX: u32 = 1 << 0;
 const RETRY_ON_GATEWAY_ERROR: u32 = 1 << 1;
@@ -120,6 +121,8 @@ pub struct RetryPolicy {
   reset_headers: Vec<ResetHeader>,
   reset_max_interval_ms: u64,
   refresh_cluster: bool,
+  /// The serialized `retry_priority`, which Envoy makes each request's retry priority of.
+  retry_priority: Option<Arc<[u8]>>,
 }
 
 /// A `rate_limited_retry_back_off` reset header: its lower-cased name, and whether it is a Unix
@@ -145,8 +148,43 @@ impl Default for RetryPolicy {
       reset_headers: Vec::new(),
       reset_max_interval_ms: RESET_MAX_INTERVAL_MS,
       refresh_cluster: false,
+      retry_priority: None,
     }
   }
+}
+
+/// `retry_priority`, serialized for Envoy to make the retry priority of each request of: the one
+/// extension Envoy has is the previous priorities one.
+fn retry_priority(p: &RetryPolicyProto) -> Result<Option<Arc<[u8]>>, String> {
+  use envoy_types::pb::envoy::config::route::v3::retry_policy::retry_priority::ConfigType;
+  use envoy_types::pb::envoy::extensions::retry::priority::previous_priorities::v3 as previous;
+  let Some(priority) = p.retry_priority.as_ref().filter(|r| !r.name.is_empty()) else {
+    return Ok(None);
+  };
+  let (type_name, value) = match &priority.config_type {
+    Some(ConfigType::TypedConfig(any)) => (crate::any::extension_type(any), &any.value[..]),
+    _ => (String::new(), &[][..]),
+  };
+  // `getAndCheckFactory`: by the type of the config, or else by the name.
+  let known = match type_name.as_str() {
+    "" => priority.name == "envoy.retry_priorities.previous_priorities",
+    t => t == "envoy.extensions.retry.priority.previous_priorities.v3.PreviousPrioritiesConfig",
+  };
+  if !known {
+    return Err(format!(
+      "Didn't find a registered implementation for '{}' with type URL: '{type_name}'",
+      priority.name
+    ));
+  }
+  let config = <previous::PreviousPrioritiesConfig as prost::Message>::decode(value)
+    .map_err(|e| format!("retry_priority: {e}"))?;
+  if config.update_frequency <= 0 {
+    return Err(
+      "PreviousPrioritiesConfigValidationError.UpdateFrequency: value must be greater than 0"
+        .to_string(),
+    );
+  }
+  Ok(Some(prost::Message::encode_to_vec(priority).into()))
 }
 
 impl RetryPolicy {
@@ -226,6 +264,7 @@ impl RetryPolicy {
       reset_headers,
       reset_max_interval_ms,
       refresh_cluster: p.refresh_cluster_on_retry,
+      retry_priority: retry_priority(p)?,
     })
   }
 }
@@ -427,6 +466,9 @@ pub struct RetryState {
   refresh_cluster: bool,
   /// The last retry backs off as a reset header of the response says, `DoRetryType::Ratelimited`.
   ratelimited: bool,
+  /// The policy's serialized `retry_priority` and its `num_retries`, which the request's retry
+  /// priority is made of.
+  retry_priority: Option<(Arc<[u8]>, u32)>,
 }
 
 /// How a retry's load balancer picks the host, as the router's load balancer context does on
@@ -517,7 +559,20 @@ impl RetryState {
       reset_max_interval_ms: policy.reset_max_interval_ms,
       refresh_cluster: policy.refresh_cluster,
       ratelimited: false,
+      retry_priority: policy
+        .retry_priority
+        .clone()
+        .map(|config| (config, policy.num_retries)),
     })
+  }
+
+  /// What `RetryPolicyImpl::retryPriority` makes the request's retry priority of: the serialized
+  /// `retry_priority` and the policy's retries.
+  pub fn retry_priority(&self) -> Option<(&[u8], u32)> {
+    self
+      .retry_priority
+      .as_ref()
+      .map(|(config, retries)| (&config[..], *retries))
   }
 
   /// A try went to `host`, `onHostAttempted`.
@@ -719,6 +774,69 @@ mod tests {
 
   fn status(code: &str) -> HeaderMap {
     headers(&[(":status", code)])
+  }
+
+  #[test]
+  fn retry_priority_is_the_previous_priorities_one() {
+    use envoy_types::pb::envoy::config::route::v3::retry_policy::retry_priority::ConfigType;
+    use envoy_types::pb::envoy::config::route::v3::retry_policy::RetryPriority;
+    use envoy_types::pb::envoy::extensions::retry::priority::previous_priorities::v3 as previous;
+    const TYPE: &str = "type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.\
+                        v3.PreviousPrioritiesConfig";
+    let with_priority = |name: &str, config: Option<(&str, i32)>| {
+      with(|p: &mut RetryPolicyProto| {
+        p.retry_on = "5xx".to_string();
+        p.num_retries = Some(with(|n: &mut UInt32Value| n.value = 4));
+        p.retry_priority = Some(with(|r: &mut RetryPriority| {
+          r.name = name.to_string();
+          r.config_type = config.map(|(type_url, frequency)| {
+            ConfigType::TypedConfig(with(|a: &mut Any| {
+              a.type_url = type_url.to_string();
+              a.value = prost::Message::encode_to_vec(&with(
+                |c: &mut previous::PreviousPrioritiesConfig| c.update_frequency = frequency,
+              ));
+            }))
+          });
+        }));
+      })
+    };
+    // The request's retry priority is made of the policy's, as it is, and its retries.
+    let proto = with_priority("p", Some((TYPE, 2)));
+    let policy = RetryPolicy::new(&proto).unwrap();
+    let made = RetryState::new(&policy, &headers(&[("x-envoy-max-retries", "9")])).unwrap();
+    let (config, retries) = made.retry_priority().unwrap();
+    assert_eq!(retries, 4);
+    assert_eq!(
+      <RetryPriority as prost::Message>::decode(config).unwrap(),
+      proto.retry_priority.clone().unwrap()
+    );
+    // One without a name is none, as is none.
+    let none = RetryPolicy::new(&with_priority("", Some((TYPE, 0)))).unwrap();
+    assert!(RetryState::new(&none, &headers(&[]))
+      .unwrap()
+      .retry_priority()
+      .is_none());
+    assert!(state("5xx", &[]).retry_priority().is_none());
+    // Envoy has no other extension, and looks one without a config up by its name.
+    assert_eq!(
+      RetryPolicy::new(&with_priority("p", Some(("type.googleapis.com/x.Y", 1)))).unwrap_err(),
+      "Didn't find a registered implementation for 'p' with type URL: 'x.Y'"
+    );
+    assert_eq!(
+      RetryPolicy::new(&with_priority("p", None)).unwrap_err(),
+      "Didn't find a registered implementation for 'p' with type URL: ''"
+    );
+    // The config's `update_frequency` must be positive, which no config's is.
+    for bad in [
+      with_priority("p", Some((TYPE, 0))),
+      with_priority("p", Some((TYPE, -1))),
+      with_priority("envoy.retry_priorities.previous_priorities", None),
+    ] {
+      assert_eq!(
+        RetryPolicy::new(&bad).unwrap_err(),
+        "PreviousPrioritiesConfigValidationError.UpdateFrequency: value must be greater than 0"
+      );
+    }
   }
 
   #[test]

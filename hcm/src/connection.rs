@@ -316,12 +316,18 @@ pub struct ConnectOptions {
   /// against, which the cluster's `auto_sni` and `auto_san_validation` take from the request.
   pub server_name: Option<String>,
   pub verify_san: Option<String>,
+  /// The retry priority of the request, which determines the priority load the load balancer
+  /// picks the host of a retry with.
+  pub retry_priority: Option<u64>,
 }
 
 impl ConnectOptions {
   /// Streams of one HTTP/2 connection can share an upstream connection got with these options.
   pub fn shareable(&self) -> bool {
-    self.retry == RetryHostSelection::default() && self.override_host.is_none() && !self.half_close
+    self.retry == RetryHostSelection::default()
+      && self.override_host.is_none()
+      && !self.half_close
+      && self.retry_priority.is_none()
   }
 }
 
@@ -548,6 +554,10 @@ struct ActiveStream {
   timeouts: Timeouts,
   /// The request's retries, until the router gives up on retrying, `retry_state_`.
   retry: Option<RetryState>,
+  /// The retry priority of the request's retries, which Envoy keeps, `retry_priority_`.
+  retry_priority: Option<crate::downstream::RetryPriority>,
+  /// The router set `:scheme` to that of the request's host, as `match_upstream` has it do once.
+  scheme_matched: bool,
   /// The cluster's retries resource, held while a retry is in progress.
   retry_lease: Option<crate::downstream::RetryLease>,
   /// The cluster's requests resource, held while the request's try is on an upstream connection.
@@ -1361,6 +1371,17 @@ impl Connection {
 
   /// The load balancer picked `host` for the upstream connection `id`.
   pub fn on_upstream_host(&mut self, id: UpstreamId, host: impl Into<Arc<UpstreamHost>>) {
+    self.on_upstream_host_of(id, host, id);
+  }
+
+  /// [`Connection::on_upstream_host`] for the try `id` that is on the upstream connection
+  /// `carrier`, which another try asked for.
+  pub fn on_upstream_host_of(
+    &mut self,
+    id: UpstreamId,
+    host: impl Into<Arc<UpstreamHost>>,
+    carrier: UpstreamId,
+  ) {
     let host = host.into();
     if self.on_shadow_host(id, &host) || self.on_callout_host(id, &host) {
       return;
@@ -1372,6 +1393,21 @@ impl Connection {
     if let Some(s) = self.stream.as_deref_mut() {
       if let Some(retry) = s.retry.as_mut() {
         retry.on_host_attempted(host.id);
+      }
+      if let Some(priority) = &s.retry_priority {
+        priority.on_host_attempted(carrier);
+      }
+      // `setUpstreamScheme`, which the router does once, with the host it picks first.
+      if self.shared.settings.headers.match_upstream_scheme
+        && !std::mem::replace(&mut s.scheme_matched, true)
+      {
+        let scheme: &[u8] = if host.tls { b"https" } else { b"http" };
+        if let Some(h) = s.chain.state_mut().request_headers.as_mut() {
+          if h.get(b":scheme") != Some(scheme) {
+            h.set_in_place(b":scheme", scheme);
+            s.head_stale = true;
+          }
+        }
       }
       s.chain.state_mut().info.upstream_host = Some(host);
     }
@@ -2578,6 +2614,12 @@ impl Connection {
           _ => RetryHostSelection::default(),
         };
         let override_host = override_host.filter(|_| !stream.is_retry());
+        // `Filter::determinePriorityLoad` asks the retry state on retries only.
+        let retry_priority = stream
+          .retry_priority
+          .as_ref()
+          .filter(|_| stream.is_retry())
+          .map(crate::downstream::RetryPriority::id);
         let state = stream.chain.state();
         let (server_name, verify_san) = request_tls_names(
           &cluster,
@@ -2616,6 +2658,7 @@ impl Connection {
             },
             server_name,
             verify_san,
+            retry_priority,
           }),
         });
         let dispatching = self.awaiting_connect.map_or(self.dispatching, |(_, d)| d);
@@ -3075,6 +3118,8 @@ impl Connection {
       forwarded: None,
       upstream_try: None,
       head_stale: false,
+      retry_priority: None,
+      scheme_matched: false,
       timeout_retry_header_added: false,
       cluster_changed: false,
       refreshed_from: None,
@@ -3726,6 +3771,12 @@ impl Connection {
               }
               stream.kept_body =
                 (redirects || retry.as_ref().is_some_and(|r| r.enabled())).then(Body::default);
+              stream.retry_priority = retry
+                .as_ref()
+                .and_then(RetryState::retry_priority)
+                .and_then(|(config, retries)| {
+                  crate::downstream::RetryPriority::new(config, retries)
+                });
               stream.retry = retry;
               let limit = stream.chain.state().buffer_limit;
               stream.buffer_limit = buffer_limit.unwrap_or(match limit {
@@ -7220,6 +7271,9 @@ mod tests {
               retry.retry_count
             );
           }
+          if let Some(priority) = options.retry_priority {
+            s += &format!(" priority{priority}");
+          }
           s
         },
         Action::Upstream { id, bytes } => format!("UP{id}:{}", String::from_utf8_lossy(bytes)),
@@ -9333,6 +9387,132 @@ mod tests {
     let a = c.on_upstream_data(2, UNAVAILABLE, false);
     assert_eq!(timers(&a), [Action::SetTimer { token: 3, ms: 0 }]);
     assert_eq!(text(&c.on_timer(3)), ["CONNECT3:backend skip[7, 8] x3"]);
+  }
+
+  fn retry_priority_routes() -> envoy_types::pb::envoy::config::route::v3::RouteConfiguration {
+    use envoy_types::pb::envoy::config::route::v3::retry_policy::retry_priority::ConfigType;
+    use envoy_types::pb::envoy::config::route::v3::retry_policy::RetryPriority;
+    use envoy_types::pb::envoy::extensions::retry::priority::previous_priorities::v3 as previous;
+    use envoy_types::pb::google::protobuf::{Any, UInt32Value};
+    retry_routes("connect-failure,5xx", |p| {
+      p.retry_priority = Some(crate::with(|r: &mut RetryPriority| {
+        r.name = "envoy.retry_priorities.previous_priorities".to_string();
+        r.config_type = Some(ConfigType::TypedConfig(crate::with(|a: &mut Any| {
+          a.type_url = "type.googleapis.com/envoy.extensions.retry.priority.previous_priorities.\
+                        v3.PreviousPrioritiesConfig"
+            .to_string();
+          a.value = prost::Message::encode_to_vec(&crate::with(
+            |c: &mut previous::PreviousPrioritiesConfig| c.update_frequency = 2,
+          ));
+        })));
+      }));
+      p.num_retries = Some(crate::with(|n: &mut UInt32Value| n.value = 3));
+    })
+  }
+
+  #[test]
+  fn retries_pick_their_hosts_by_the_retry_priority() {
+    use envoy_types::pb::envoy::config::route::v3::retry_policy::RetryPriority;
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_priority_routes());
+    let mut envoy = crate::downstream::tests::FakeConnection::default();
+    crate::downstream::scoped(&mut envoy, || {
+      // The host of the first try is picked as ever, and the retry priority is told of it.
+      assert_eq!(
+        text(&c.on_downstream_data(GET, false)),
+        ["CONNECT1:backend"]
+      );
+      c.on_upstream_host(1, host_id(7));
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+      assert_eq!(text(&c.on_timer(2)), ["CONNECT2:backend priority1"]);
+    });
+    // Envoy made it of the policy's `retry_priority` and retries.
+    let [(1, config, 3)] = &envoy.retry_priorities[..] else {
+      panic!("{:?}", envoy.retry_priorities);
+    };
+    let config = <RetryPriority as prost::Message>::decode(&config[..]).unwrap();
+    assert_eq!(config.name, "envoy.retry_priorities.previous_priorities");
+    crate::downstream::scoped(&mut envoy, || {
+      // A try on a connection that another try asked for tells of the host by that connection.
+      c.on_upstream_host_of(2, host_id(8), 9);
+      c.on_upstream_ready(2);
+      let a = c.on_upstream_data(2, UNAVAILABLE, false);
+      assert_eq!(timers(&a), [Action::SetTimer { token: 3, ms: 0 }]);
+      assert_eq!(text(&c.on_timer(3)), ["CONNECT3:backend priority1"]);
+      c.on_upstream_host(3, host_id(7));
+      c.on_upstream_ready(3);
+    });
+    assert_eq!(envoy.retry_priority_hosts, [(1, 1), (1, 9), (1, 3)]);
+    assert_eq!(envoy.retry_priorities.len(), 1);
+    // The retry priority goes with the request.
+    crate::downstream::scoped(&mut envoy, || c.on_upstream_data(3, OK, false));
+    assert!(envoy.retry_priorities.is_empty());
+    // The next request has its own.
+    crate::downstream::scoped(&mut envoy, || {
+      assert_eq!(
+        text(&c.on_downstream_data(GET, false)),
+        ["CONNECT4:backend"]
+      );
+    });
+    assert_eq!(envoy.retry_priorities.len(), 1);
+    assert_eq!(envoy.retry_priorities[0].0, 2);
+
+    // Without a retry priority from Envoy, the retries are as they are without the policy's.
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_priority_routes());
+    let mut envoy = crate::downstream::tests::FakeConnection {
+      no_retry_priority: true,
+      ..Default::default()
+    };
+    crate::downstream::scoped(&mut envoy, || {
+      c.on_downstream_data(GET, false);
+      c.on_upstream_host(1, host_id(7));
+      c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+      assert_eq!(text(&c.on_timer(2)), ["CONNECT2:backend"]);
+    });
+    assert!(envoy.retry_priority_hosts.is_empty());
+  }
+
+  #[test]
+  fn the_scheme_matches_the_host_that_the_request_goes_to_first() {
+    let scheme = |c: &Connection| {
+      let h = c.stream.as_ref().unwrap().chain.state();
+      h.request_headers
+        .as_ref()
+        .and_then(|h| h.get(b":scheme"))
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+    };
+    let matching = || {
+      let mut settings = test_settings();
+      settings.headers.match_upstream_scheme = true;
+      let routes = retry_routes("connect-failure", |_| {});
+      connection_with_settings(Behavior::Pass, routes, settings).0
+    };
+    // The host takes TLS: the request that came over `http` goes on as `https`.
+    let mut c = matching();
+    c.on_downstream_data(GET, false);
+    assert_eq!(scheme(&c).as_deref(), Some("http"));
+    c.on_upstream_host(1, host_id(7).with_tls(true));
+    assert_eq!(scheme(&c).as_deref(), Some("https"));
+    // A retry leaves it, whatever its host takes.
+    c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+    assert_eq!(text(&c.on_timer(2)), ["CONNECT2:backend"]);
+    c.on_upstream_host(2, host_id(8));
+    assert_eq!(scheme(&c).as_deref(), Some("https"));
+
+    // The host takes none: `https` becomes `http`.
+    let mut c = matching();
+    c.on_downstream_data(
+      b"GET / HTTP/1.1\r\nhost: h\r\nx-forwarded-proto: https\r\n\r\n",
+      false,
+    );
+    c.on_upstream_host(1, host_id(7));
+    assert_eq!(scheme(&c).as_deref(), Some("http"));
+
+    // Without the setting, the scheme is the request's.
+    let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+    c.on_downstream_data(GET, false);
+    c.on_upstream_host(1, host_id(7).with_tls(true));
+    assert_eq!(scheme(&c).as_deref(), Some("http"));
   }
 
   #[test]

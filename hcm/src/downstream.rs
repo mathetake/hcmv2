@@ -69,6 +69,12 @@ pub trait DownstreamConnection {
   ) -> Option<Result<u64, String>>;
   /// The pool started draining the upstream connection `id`, so no new streams go on it.
   fn upstream_is_draining(&self, id: crate::connection::UpstreamId) -> bool;
+  /// Has Envoy make a request's retry priority of a serialized `RetryPolicy.RetryPriority` and
+  /// the policy's retries. `None` if Envoy cannot make it.
+  fn new_retry_priority(&mut self, config: &[u8], max_retries: u32) -> Option<u64>;
+  /// Tells the retry priority that its request goes to the host of the upstream connection `id`.
+  fn retry_priority_host_attempted(&mut self, priority: u64, id: crate::connection::UpstreamId);
+  fn delete_retry_priority(&mut self, priority: u64);
   /// The index of the worker thread the connection runs on.
   fn worker_index(&self) -> u32;
   /// Envoy asks the connection to drain and close now, as the HCM's `shouldDrainClose`.
@@ -178,6 +184,38 @@ pub fn cluster_choose_host(
   with_connection(|c| c.cluster_choose_host(name, options, hosts)).flatten()
 }
 
+/// A request's retry priority, `RetryStateImpl::retry_priority_`, which Envoy keeps: it is told of
+/// the hosts the request goes to, and determines the priority load that the load balancer picks
+/// the host of a retry with. Envoy deletes it when this drops, or with the connection.
+#[derive(Debug)]
+pub struct RetryPriority(u64);
+
+impl RetryPriority {
+  /// The retry priority of a serialized `RetryPolicy.RetryPriority` and the policy's retries.
+  /// None without a connection, or if Envoy cannot make it.
+  pub fn new(config: &[u8], max_retries: u32) -> Option<Self> {
+    with_connection(|c| c.new_retry_priority(config, max_retries))
+      .flatten()
+      .map(Self)
+  }
+
+  /// What a connect names it with.
+  pub fn id(&self) -> u64 {
+    self.0
+  }
+
+  /// `onHostAttempted`: the request goes to the host of the upstream connection `id`.
+  pub fn on_host_attempted(&self, id: crate::connection::UpstreamId) {
+    with_connection(|c| c.retry_priority_host_attempted(self.0, id));
+  }
+}
+
+impl Drop for RetryPriority {
+  fn drop(&mut self) {
+    with_connection(|c| c.delete_retry_priority(self.0));
+  }
+}
+
 /// Whether the pool drains the upstream connection `id`. Without a connection, none drains.
 pub fn upstream_is_draining(id: crate::connection::UpstreamId) -> bool {
   with_connection(|c| c.upstream_is_draining(id)).unwrap_or(false)
@@ -250,6 +288,13 @@ pub(crate) mod tests {
     pub open_request_breakers: Vec<String>,
     /// The upstream connections that the pool drains.
     pub draining_upstreams: Vec<crate::connection::UpstreamId>,
+    /// The retry priorities that were made, with their configs and retries, and that live.
+    pub retry_priorities: Vec<(u64, Vec<u8>, u32)>,
+    /// The hosts retry priorities were told of, by the upstream connections.
+    pub retry_priority_hosts: Vec<(u64, crate::connection::UpstreamId)>,
+    /// Envoy cannot make a retry priority.
+    pub no_retry_priority: bool,
+    pub retry_priorities_made: u64,
     /// The hosts each cluster's load balancer picks in turn, by id and address.
     pub chosen_hosts: HashMap<String, std::collections::VecDeque<(u64, String)>>,
     /// The requests held now, which the leases give back.
@@ -534,6 +579,26 @@ pub(crate) mod tests {
 
     fn upstream_is_draining(&self, id: crate::connection::UpstreamId) -> bool {
       self.draining_upstreams.contains(&id)
+    }
+
+    fn new_retry_priority(&mut self, config: &[u8], max_retries: u32) -> Option<u64> {
+      if self.no_retry_priority {
+        return None;
+      }
+      self.retry_priorities_made += 1;
+      let id = self.retry_priorities_made;
+      self
+        .retry_priorities
+        .push((id, config.to_vec(), max_retries));
+      Some(id)
+    }
+
+    fn retry_priority_host_attempted(&mut self, priority: u64, id: crate::connection::UpstreamId) {
+      self.retry_priority_hosts.push((priority, id));
+    }
+
+    fn delete_retry_priority(&mut self, priority: u64) {
+      self.retry_priorities.retain(|(id, ..)| *id != priority);
     }
 
     fn acquire_cluster_request(&mut self, name: &str, _high_priority: bool) -> Option<RetryLease> {

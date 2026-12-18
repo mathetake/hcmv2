@@ -10,14 +10,13 @@ fn set<T: Default + PartialEq>(v: &T) -> bool {
 }
 
 /// The retry policy fields HCM v2 does not act on.
-fn retry_fields(p: &Option<RetryPolicy>) -> [(&'static str, bool); 3] {
+fn retry_fields(p: &Option<RetryPolicy>) -> [(&'static str, bool); 2] {
   let p = p.clone().unwrap_or_default();
   let omit_host_metadata = p.retry_host_predicate.iter().any(|h| {
     matches!(&h.config_type, Some(ConfigType::TypedConfig(c)) if crate::any::extension_type(c)
         == "envoy.extensions.retry.host.omit_host_metadata.v3.OmitHostMetadataConfig")
   });
   [
-    ("retry_priority", set(&p.retry_priority)),
     (
       "retry_host_predicate (omit_host_metadata)",
       omit_host_metadata,
@@ -146,7 +145,7 @@ mod tests {
       rc.virtual_hosts = vec![
         with(|vh: &mut VirtualHost| {
           vh.retry_policy = Some(with(|p: &mut RetryPolicy| {
-            p.retry_priority = Some(Default::default());
+            p.retry_options_predicates = vec![Default::default()];
           }));
           vh.include_is_timeout_retry_header = true;
           vh.routes = vec![forward(&per_try_only), forward(&with_retries)];
@@ -165,7 +164,7 @@ mod tests {
       vec![
         "route_config.route_specifiers",
         "route_config.request_mirror_policies.stat_prefix",
-        "virtual_host.retry_policy.retry_priority",
+        "virtual_host.retry_policy.retry_options_predicates",
         "route.route.retry_policy.retry_host_predicate (omit_host_metadata)",
       ]
     );

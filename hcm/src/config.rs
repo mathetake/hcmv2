@@ -543,6 +543,12 @@ fn header_settings(hcm: &HttpConnectionManager) -> Result<HeaderSettings, String
     },
     _ => None,
   };
+  // "match_upstream and scheme_to_overwrite both set, using scheme_to_overwrite".
+  let match_upstream_scheme = scheme_to_set.is_none()
+    && hcm
+      .scheme_header_transformation
+      .as_ref()
+      .is_some_and(|t| t.match_upstream);
   let use_remote_address = hcm.use_remote_address.as_ref().is_some_and(|v| v.value);
   Ok(HeaderSettings {
     use_remote_address,
@@ -552,6 +558,7 @@ fn header_settings(hcm: &HttpConnectionManager) -> Result<HeaderSettings, String
     via: hcm.via.clone(),
     internal_addresses,
     scheme_to_set,
+    match_upstream_scheme,
     append_x_forwarded_port: hcm.append_x_forwarded_port,
     generate_request_id: hcm.generate_request_id.as_ref().is_none_or(|v| v.value),
     preserve_external_request_id: hcm.preserve_external_request_id,
@@ -1318,7 +1325,6 @@ const FIELDS: &[(u32, &str)] = &[
   (45, "path_with_escaped_slashes_action"),
   (46, "original_ip_detection_extensions"),
   (47, "strip_trailing_host_dot"),
-  (48, "scheme_header_transformation"),
   (49, "proxy_status_config"),
   (50, "typed_header_validation_config"),
   (51, "append_x_forwarded_port"),
@@ -1356,13 +1362,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
   {
     hcm.internal_address_config = None;
   }
-  if hcm
-    .scheme_header_transformation
-    .as_ref()
-    .is_some_and(|t| !t.match_upstream)
-  {
-    hcm.scheme_header_transformation = None;
-  }
+  hcm.scheme_header_transformation = None;
   hcm.upgrade_configs.clear();
   hcm.append_x_forwarded_port = false;
   hcm.local_reply_config = None;
@@ -2868,20 +2868,13 @@ mod tests {
       o.max_response_headers_kb = u32_value(1);
     }));
     hcm.internal_address_config = Some(with(|c: &mut InternalAddressConfig| c.unix_sockets = true));
-    hcm.scheme_header_transformation = Some(with(|t: &mut SchemeHeaderTransformation| {
-      t.match_upstream = true
-    }));
     hcm.append_local_overload = true;
     hcm.record_route_resolution_stats = true;
     hcm.path_normalization_options = Some(Default::default());
     hcm.http3_protocol_options = Some(Default::default());
     assert_eq!(
       parse(&hcm).unwrap().unsupported,
-      vec![
-        "internal_address_config",
-        "common_http_protocol_options",
-        "scheme_header_transformation"
-      ]
+      vec!["internal_address_config", "common_http_protocol_options"]
     );
   }
 
@@ -3428,6 +3421,7 @@ mod tests {
           cidr_ranges: vec![CidrRange::new("10.0.0.0", 8).unwrap()],
         }),
         scheme_to_set: Some("https".to_string()),
+        match_upstream_scheme: false,
         append_x_forwarded_port: true,
         generate_request_id: true,
         preserve_external_request_id: true,
@@ -3502,6 +3496,22 @@ mod tests {
       }
     );
 
+    // `match_upstream` is read unless the scheme is overwritten.
+    let mut matched = hcm.clone();
+    matched.scheme_header_transformation = Some(with(|t: &mut SchemeHeaderTransformation| {
+      t.match_upstream = true;
+    }));
+    let c = parse(&matched).unwrap();
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    assert!(c.headers.match_upstream_scheme);
+    assert_eq!(c.headers.scheme_to_set, None);
+    matched.scheme_header_transformation = Some(with(|t: &mut SchemeHeaderTransformation| {
+      t.transformation = Some(Transformation::SchemeToOverwrite("http".to_string()));
+      t.match_upstream = true;
+    }));
+    let c = parse(&matched).unwrap();
+    assert!(!c.headers.match_upstream_scheme);
+    assert_eq!(c.headers.scheme_to_set.as_deref(), Some("http"));
     let mut bad = hcm.clone();
     bad.scheme_header_transformation = Some(with(|t: &mut SchemeHeaderTransformation| {
       t.transformation = Some(Transformation::SchemeToOverwrite("ftp".to_string()));

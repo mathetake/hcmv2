@@ -101,6 +101,9 @@ pub struct UpstreamHost {
   pub id: u64,
   /// `address` as an IP address and port, if it is one, read once as formats ask for it often.
   socket: Option<SocketAddr>,
+  /// Whether connections to the host are over TLS, which is asked of Envoy only for
+  /// `scheme_header_transformation.match_upstream`.
+  pub tls: bool,
 }
 
 impl UpstreamHost {
@@ -111,7 +114,13 @@ impl UpstreamHost {
       hostname,
       id,
       socket,
+      tls: false,
     }
+  }
+
+  pub fn with_tls(mut self, tls: bool) -> Self {
+    self.tls = tls;
+    self
   }
 
   pub fn address(&self) -> &str {

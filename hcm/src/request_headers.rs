@@ -281,6 +281,9 @@ pub struct HeaderSettings {
   pub internal_addresses: Option<InternalAddresses>,
   /// `scheme_header_transformation.scheme_to_overwrite`.
   pub scheme_to_set: Option<String>,
+  /// `scheme_header_transformation.match_upstream`, which `scheme_to_overwrite` turns off: the
+  /// router sets `:scheme` to that of the upstream host.
+  pub match_upstream_scheme: bool,
   pub append_x_forwarded_port: bool,
   pub generate_request_id: bool,
   pub preserve_external_request_id: bool,
@@ -306,6 +309,7 @@ impl Default for HeaderSettings {
       via: String::new(),
       internal_addresses: None,
       scheme_to_set: None,
+      match_upstream_scheme: false,
       append_x_forwarded_port: false,
       generate_request_id: true,
       preserve_external_request_id: false,
@@ -1430,6 +1434,7 @@ mod tests {
     let mut h = headers(&[(":scheme", "http")]);
     let set = HeaderSettings {
       scheme_to_set: Some("https".to_string()),
+      match_upstream_scheme: false,
       ..Default::default()
     };
     run(&mut h, &conn("1.2.3.4:5"), &set);

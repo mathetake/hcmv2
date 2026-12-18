@@ -1151,7 +1151,7 @@ impl Http2Connection {
       return;
     };
     if let Some(host) = host.filter(|h| told != Some(h.id)) {
-      s.connection.on_upstream_host(id, host);
+      s.connection.on_upstream_host_of(id, host, hub);
     }
     if let Some(local) = local {
       s.connection.on_upstream_local_address(id, local);
@@ -1172,7 +1172,7 @@ impl Http2Connection {
       return;
     };
     if let Some(host) = host {
-      s.connection.on_upstream_host(id, host);
+      s.connection.on_upstream_host_of(id, host, on);
     }
     let actions = s.connection.on_upstream_pending(id);
     self.settle_stream(index, actions);

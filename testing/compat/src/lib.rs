@@ -1727,6 +1727,9 @@ pub struct Additions<'a> {
   /// Whether both HCMs have their route configuration and the router and nothing else, with every
   /// setting at its default, in place of what the cases need.
   pub plain: bool,
+  /// Whether there are the clusters `tls` and `tls_h2`, whose hosts take TLS: listeners that
+  /// terminate it and pass the bytes on to the HTTP/1.1 and the HTTP/2 backend.
+  pub tls_upstreams: bool,
 }
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
@@ -5041,6 +5044,13 @@ http_filters:
     .join("\n")
 }
 
+/// What makes a cluster's upstream connections HTTP/2, as YAML 4 spaces in.
+const HTTP2_CLUSTER: &str = r#"    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: {http2_protocol_options: {}}
+"#;
+
 fn config_yaml(
   dir: &Path,
   v1: u16,
@@ -5055,12 +5065,55 @@ fn config_yaml(
   let (mut v1_listen, mut v2_listen) = (v1, v2);
   let (mut server_tls, mut tls_clients, mut tls_client_clusters) =
     (String::new(), String::new(), String::new());
+  let cert = |name: &str| {
+    let path = dir.join(name);
+    std::fs::write(&path, CERTS.iter().find(|(n, _)| *n == name).unwrap().1).unwrap();
+    path.display().to_string()
+  };
+  let (mut tls_fronts, mut tls_clusters) = (String::new(), String::new());
+  if additions.tls_upstreams {
+    let (server, server_key) = (cert("server.pem"), cert("server.key"));
+    for (name, to, http2) in [("tls", "backend", ""), ("tls_h2", "h2", HTTP2_CLUSTER)] {
+      let port = free_port();
+      tls_fronts.push_str(&format!(
+        r#"  - name: {name}_front
+    address: {{socket_address: {{address: 127.0.0.1, port_value: {port}}}}}
+    filter_chains:
+    - transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          common_tls_context:
+            tls_certificates:
+            - certificate_chain: {{filename: {server}}}
+              private_key: {{filename: {server_key}}}
+      filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: {name}_front
+          cluster: {to}
+"#
+      ));
+      tls_clusters.push_str(&format!(
+        r#"  - name: {name}
+    type: STATIC
+{http2}    load_assignment:
+      cluster_name: {name}
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {port}}}}}
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+"#
+      ));
+    }
+  }
+  let (tls_fronts, tls_clusters) = (tls_fronts.trim_end(), tls_clusters.trim_end());
   if additions.mtls {
-    let cert = |name: &str| {
-      let path = dir.join(name);
-      std::fs::write(&path, CERTS.iter().find(|(n, _)| *n == name).unwrap().1).unwrap();
-      path.display().to_string()
-    };
     let (ca, server, server_key) = (cert("ca.pem"), cert("server.pem"), cert("server.key"));
     let (client, client_key) = (cert("client.pem"), cert("client.key"));
     server_tls = format!(
@@ -5187,8 +5240,10 @@ static_resources:
           filter_config:
 {v2_hcm}
 {tls_clients}
+{tls_fronts}
   clusters:
 {tls_client_clusters}
+{tls_clusters}
 {outlier_clusters}
   - name: backend
     type: STATIC
@@ -5328,6 +5383,32 @@ static_resources:
   - name: empty
     type: STATIC
     load_assignment: {{cluster_name: empty}}
+  - name: tiers
+    type: STATIC
+    load_assignment:
+      cluster_name: tiers
+      endpoints:
+      - priority: 0
+        lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: 1}}}}
+      - priority: 1
+        lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: tiers_dead
+    type: STATIC
+    load_assignment:
+      cluster_name: tiers_dead
+      endpoints:
+      - priority: 0
+        lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: 1}}}}
+      - priority: 1
+        lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.2, port_value: 1}}}}
   - name: tcp_echo
     type: STATIC
     load_assignment:
@@ -5361,6 +5442,19 @@ static_resources:
       - lb_endpoints:
         - endpoint:
             address: {{socket_address: {{address: 127.0.0.1, port_value: {h2}}}}}
+  - name: tiers_h2
+    type: STATIC
+{HTTP2_CLUSTER}    load_assignment:
+      cluster_name: tiers_h2
+      endpoints:
+      - priority: 0
+        lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {h2}}}}}
+      - priority: 1
+        lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: 1}}}}
   - name: h2dead
     type: STATIC
     typed_extension_protocol_options:
