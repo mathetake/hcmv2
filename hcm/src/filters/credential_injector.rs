@@ -91,7 +91,7 @@ pub fn new_factory(
   }
   let Some(secret) = crate::secret::subscribe(secret_config) else {
     return Err(format!(
-      "credential injector: no generic secret '{}'",
+      "credential injector: cannot subscribe to the generic secret '{}'",
       secret_config.name
     ));
   };
@@ -434,13 +434,13 @@ mod tests {
     });
     assert_eq!(
       rejected(config(unknown, |_| {})),
-      "credential injector: no generic secret 'unknown'"
+      "credential injector: cannot subscribe to the generic secret 'unknown'"
     );
     assert_eq!(
       new_factory(&CTX, &config(generic(|_| {}), |_| {}))
         .err()
         .unwrap(),
-      "credential injector: no generic secret 'token'"
+      "credential injector: cannot subscribe to the generic secret 'token'"
     );
   }
 

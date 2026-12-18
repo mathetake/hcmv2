@@ -5538,6 +5538,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(retry_priority_cases())
     .chain(alternate_protocols_cache_cases())
     .chain(credential_injector_cases())
+    .chain(module_secret_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -13572,6 +13573,146 @@ fn alternate_protocols_cache_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ..Additions::default()
       },
       cases("_by_route"),
+    ),
+  ]
+}
+
+/// The generic secrets of a dynamic module filter: a recorder named `secrets` subscribes to them
+/// when its configuration is created, and reads them for a request with `x-secrets`.
+fn module_secret_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const SECRETS: &str = concat!(
+    "  - name: token\n    generic_secret: {secret: {inline_string: \"static value\"}}\n",
+    "  - name: token_bytes\n    generic_secret: {secret: {inline_bytes: \"YSBiIGM=\"}}\n",
+    "  - name: token_empty\n    generic_secret: {secret: {inline_string: \"\"}}\n",
+    "  - name: token_parts\n    generic_secret: {secrets: {a: {inline_string: \"one\"}}}",
+  );
+  const OVER_SDS: &str =
+    r#"{"path_config_source": {"path": "SDS_FILE"}, "resourceApiVersion": "V3"}"#;
+  // The recorder that subscribes to the secret that each of `lines` names.
+  let filter = |lines: &[String]| {
+    let config = format!("TRACE_FILE\n{}", lines.join("\n"));
+    format!(
+      "- name: secrets\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter\n    \
+       dynamic_module_config: {{name: RECORDER_MODULE}}\n    filter_name: secrets\n    \
+       filter_config:\n      \"@type\": type.googleapis.com/google.protobuf.StringValue\n      \
+       value: {config:?}\n"
+    )
+  };
+  let additions = |lines: &[String]| Additions {
+    filters: filter(lines).leak(),
+    secrets: SECRETS,
+    ..Additions::default()
+  };
+  let named =
+    |names: &[&str]| -> Vec<String> { names.iter().map(|name| format!("secret {name}")).collect() };
+  let read = |path: &str| {
+    req(
+      path,
+      "Host: example.com\r\nx-secrets: 1\r\nx-config-events: 1\r\n",
+    )
+  };
+  let h2 = |path: &str| {
+    let request = H2Request::get(path)
+      .header("x-secrets", "1")
+      .header("x-config-events", "1");
+    Step::h2(vec![request])
+  };
+  let over_sds = format!("secret dynamic {OVER_SDS}");
+  vec![
+    (
+      additions(&named(&[
+        "token",
+        "token_bytes",
+        "token_empty",
+        "token_parts",
+      ])),
+      vec![
+        ("module_reads_its_static_secrets", vec![read("/z/x/3")]),
+        (
+          "module_reads_its_static_secrets_over_http2",
+          vec![h2("/z/x/3")],
+        ),
+        (
+          "module_reads_its_static_secrets_before_a_direct_response",
+          vec![req("/direct", "Host: example.com\r\nx-secrets: 1\r\n")],
+        ),
+      ],
+    ),
+    (
+      // A static secret that there is none of, a name of none, and what is no config source:
+      // the module is told so and goes on with the secrets it has.
+      additions(&[
+        "secret unknown".to_string(),
+        "secret token".to_string(),
+        "secret token {".to_string(),
+        r#"secret token {"unknown_field": 1}"#.to_string(),
+        r#"secret token {"ads": 1}"#.to_string(),
+        r#"secret token {"ads": {}, "self": {}}"#.to_string(),
+        r#"secret token {"resource_api_version": "V9"}"#.to_string(),
+        r#"secret token {"initialFetchTimeout": "1"}"#.to_string(),
+        "secret token_bytes".to_string(),
+      ]),
+      vec![
+        (
+          "module_is_told_of_the_secrets_it_cannot_subscribe_to",
+          vec![read("/z/x/3")],
+        ),
+        (
+          "module_is_told_of_the_secrets_it_cannot_subscribe_to_over_http2",
+          vec![h2("/z/x/3")],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        sds: Sds::Secret("first"),
+        ..additions(&["secret token".to_string(), over_sds.clone()])
+      },
+      vec![
+        (
+          "module_follows_its_secret",
+          vec![
+            read("/z/x/3"),
+            Step::secret("second\n"),
+            read("/z/x/3"),
+            read("/z/x/4"),
+            Step::secret(""),
+            read("/z/x/3"),
+            Step::secret("third"),
+            read("/z/x/3"),
+          ],
+        ),
+        (
+          "module_follows_its_secret_over_http2",
+          vec![h2("/z/x/3"), Step::secret("fourth"), h2("/z/x/3")],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        sds: Sds::Empty,
+        ..additions(std::slice::from_ref(&over_sds))
+      },
+      vec![(
+        "module_reads_a_secret_that_comes_late",
+        vec![read("/z/x/3"), Step::secret("late"), read("/z/x/3")],
+      )],
+    ),
+    (
+      // Two subscriptions to one secret, with the config source in the two spellings of JSON.
+      Additions {
+        sds: Sds::Secret("shared"),
+        ..additions(&[
+          over_sds.clone(),
+          r#"secret dynamic {"pathConfigSource": {"path": "SDS_FILE"}, "resource_api_version": 2}"#
+            .to_string(),
+        ])
+      },
+      vec![(
+        "module_subscribes_twice_to_a_secret",
+        vec![read("/z/x/3"), Step::secret("both"), read("/z/x/3")],
+      )],
     ),
   ]
 }

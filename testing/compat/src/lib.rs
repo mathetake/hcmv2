@@ -1749,7 +1749,9 @@ pub struct Additions<'a> {
   pub tls_upstreams: bool,
   /// The static `secrets` of the bootstrap, each a YAML block sequence item.
   pub secrets: &'a str,
-  /// The file that each listener has of its own for SDS, whose path `SDS_PATH` in `filters` is.
+  /// The file that each listener has of its own for SDS, whose path `SDS_PATH` in `filters` is
+  /// as a YAML string, and `SDS_FILE` as it is. `RECORDER_MODULE` and `TRACE_FILE` in `filters`
+  /// are the listener's recorder module and the path of its trace file.
   pub sds: Sds<'a>,
 }
 
@@ -4316,7 +4318,11 @@ fn hcm_yaml(
     Sds::Empty => std::fs::write(&sds_path, sds_file(None)).unwrap(),
     Sds::Secret(value) => std::fs::write(&sds_path, sds_file(Some(value))).unwrap(),
   }
-  let filters = &filters.replace("SDS_PATH", &format!("{sds_path:?}"));
+  let filters = &filters
+    .replace("SDS_PATH", &format!("{sds_path:?}"))
+    .replace("SDS_FILE", &sds_path)
+    .replace("RECORDER_MODULE", recorder)
+    .replace("TRACE_FILE", trace);
   if plain {
     let yaml = format!(
       r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager

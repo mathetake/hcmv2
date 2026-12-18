@@ -23,14 +23,17 @@ use crate::filter::{
 use crate::filter_state::{FilterState, LifeSpan, ModuleObject, Object};
 use crate::metadata::{self, Metadata, Step};
 use crate::metrics;
+use crate::secret::GenericSecret;
 use envoy_proxy_dynamic_modules_rust_sdk::{abi, envoy_log_error};
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{Any, Struct};
 use prost::Message;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::os::raw::c_char;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 /// `envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest`.
 const CANNOT_CREATE_REQUEST: u32 = 4;
@@ -2485,34 +2488,123 @@ pub extern "C" fn envoy_dynamic_module_v2_callback_http_child_span_finish(span: 
   }
 }
 
-// A network filter cannot subscribe to secrets, so subscribing fails as for a secret that does not
-// exist, and no secret can be read.
+thread_local! {
+  /// The value of each secret that a module last read on this thread, which stays where it is
+  /// until the module reads the secret again here after Envoy changed it: as the string of
+  /// Envoy's thread local secret, which stays until an update replaces it.
+  static SECRET_VALUES: RefCell<Vec<(Weak<GenericSecret>, Arc<crate::secret::Value>)>> =
+    const { RefCell::new(Vec::new()) };
+}
 
+/// Gives the module the value of `secret`, which is empty until Envoy has the secret.
+fn secret_value(secret: &Arc<GenericSecret>, result: *mut EnvoyBuffer) -> bool {
+  // SAFETY: the module passes a valid output pointer or null.
+  let Some(out) = (unsafe { result.as_mut() }) else {
+    return false;
+  };
+  let value = secret.get();
+  *out = envoy_buffer(&value.secret);
+  SECRET_VALUES.with(|kept| {
+    let mut kept = kept.borrow_mut();
+    match kept
+      .iter_mut()
+      .find(|(of, _)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(secret)))
+    {
+      Some((_, last)) => *last = value,
+      None => {
+        // The secrets of the configurations that went are forgotten as new ones come.
+        kept.retain(|(of, _)| of.strong_count() > 0);
+        kept.push((Arc::downgrade(secret), value));
+      },
+    }
+  });
+  true
+}
+
+/// `subscribeGenericSecret`: subscribes to the generic secret `name`, which is a static secret of
+/// the bootstrap without `sds_config_source`, and else one that comes from the `ConfigSource` that
+/// it is the JSON of. The ID is 0 when Envoy cannot subscribe, and after the module's
+/// configuration is created.
+///
+/// # Safety
+/// Called by a module with a configuration's Envoy pointer and valid buffers.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_generic_secret_subscribe(
-  _config_envoy_ptr: *mut c_void,
-  _name: ModuleBuffer,
-  _sds_config_source: ModuleBuffer,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_generic_secret_subscribe(
+  config_envoy_ptr: *mut c_void,
+  name: ModuleBuffer,
+  sds_config_source: ModuleBuffer,
 ) -> usize {
-  0
+  use envoy_types::pb::envoy::extensions::transport_sockets::tls::v3::SdsSecretConfig;
+  // SAFETY: the pointer is the `ConfigSlot` that the configuration gave the module.
+  let Some(slot) = (config_envoy_ptr as *const ConfigSlot).as_ref() else {
+    return 0;
+  };
+  let name = text(name);
+  if slot.secrets_frozen.load(Ordering::Acquire) || name.is_empty() {
+    return 0;
+  }
+  let source = bytes(sds_config_source);
+  let sds_config = match source.is_empty() {
+    true => None,
+    false => match super::config_source::from_json(source) {
+      Some(source) => Some(source),
+      None => return 0,
+    },
+  };
+  let config = crate::with(|c: &mut SdsSecretConfig| {
+    c.name = name.into_owned();
+    c.sds_config = sds_config;
+  });
+  let Some(secret) = crate::secret::subscribe(&config) else {
+    return 0;
+  };
+  let mut secrets = slot.secrets.lock().unwrap_or_else(|e| e.into_inner());
+  secrets.push(secret);
+  secrets.len()
 }
 
+/// The value of the secret `id` of a configuration, which is empty until Envoy has the secret.
+///
+/// # Safety
+/// Called by a module with a configuration's Envoy pointer and a valid output pointer or null.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_get_generic_secret(
-  _config_envoy_ptr: *mut c_void,
-  _id: usize,
-  _result: *mut EnvoyBuffer,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_config_get_generic_secret(
+  config_envoy_ptr: *mut c_void,
+  id: usize,
+  result: *mut EnvoyBuffer,
 ) -> bool {
-  false
+  // SAFETY: the pointer is the `ConfigSlot` that the configuration gave the module.
+  let Some(slot) = (config_envoy_ptr as *const ConfigSlot).as_ref() else {
+    return false;
+  };
+  let secrets = slot.secrets.lock().unwrap_or_else(|e| e.into_inner());
+  let Some(secret) = secrets.get(id.wrapping_sub(1)).cloned() else {
+    return false;
+  };
+  drop(secrets);
+  secret_value(&secret, result)
 }
 
+/// The value of the secret `id` of the filter's configuration, which is empty until Envoy has the
+/// secret.
+///
+/// # Safety
+/// Called by a module with a filter's Envoy pointer and a valid output pointer or null.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_filter_get_generic_secret(
-  _filter_envoy_ptr: *mut c_void,
-  _id: usize,
-  _result: *mut EnvoyBuffer,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_get_generic_secret(
+  filter_envoy_ptr: *mut c_void,
+  id: usize,
+  result: *mut EnvoyBuffer,
 ) -> bool {
-  false
+  // SAFETY: the pointer is the `FilterSlot` that the filter gave the module.
+  let Some(slot) = (filter_envoy_ptr as *const FilterSlot).as_ref() else {
+    return false;
+  };
+  let secrets = slot.secrets.as_ref();
+  match secrets.and_then(|s| s.get(id.wrapping_sub(1))) {
+    Some(secret) => secret_value(secret, result),
+    None => false,
+  }
 }
 
 // A configuration has no upstream connections of its own, which belong to downstream connections,
@@ -4026,7 +4118,7 @@ mod tests {
       ]
     );
     let f = Fixture {
-      slot: Box::new(FilterSlot::new(config.metrics.freeze())),
+      slot: Box::new(FilterSlot::new(config.metrics.freeze(), None)),
       cb: TestCallbacks::default(),
     };
     let obj = f.obj();
@@ -5430,7 +5522,7 @@ mod tests {
   }
 
   #[test]
-  fn spans_secrets_and_requests_from_the_configuration_act_as_unavailable() {
+  fn secrets_not_subscribed_to_and_requests_from_the_configuration_act_as_unavailable() {
     let f = Fixture::new();
     let obj = f.obj();
     let config = ConfigSlot::default();
@@ -5438,20 +5530,15 @@ mod tests {
     let mut out = NULL_BUFFER;
     let mut id = u64::MAX;
     let null = std::ptr::null_mut();
-    assert_eq!(
-      envoy_dynamic_module_v2_callback_http_filter_config_generic_secret_subscribe(
-        config_ptr,
-        buf(b"s"),
-        buf(b"{}"),
-      ),
-      0
-    );
-    assert!(
-      !envoy_dynamic_module_v2_callback_http_filter_config_get_generic_secret(
-        config_ptr, 1, &mut out
-      )
-    );
-    assert!(!envoy_dynamic_module_v2_callback_http_filter_get_generic_secret(obj, 1, &mut out));
+    // A configuration that subscribed to no secret has none to read.
+    unsafe {
+      assert!(
+        !envoy_dynamic_module_v2_callback_http_filter_config_get_generic_secret(
+          config_ptr, 1, &mut out
+        )
+      );
+      assert!(!envoy_dynamic_module_v2_callback_http_filter_get_generic_secret(obj, 1, &mut out));
+    }
     assert_eq!(
       envoy_dynamic_module_v2_callback_http_filter_config_http_callout(
         config_ptr,
@@ -5495,6 +5582,141 @@ mod tests {
         0
       )
     );
+  }
+
+  #[test]
+  fn a_configuration_subscribes_to_generic_secrets_while_it_is_created() {
+    use crate::config_env::tests::FakeConfigEnv;
+    use envoy_types::pb::envoy::config::core::v3::data_source::Specifier;
+    use envoy_types::pb::envoy::config::core::v3::DataSource;
+    use envoy_types::pb::envoy::extensions::transport_sockets::tls::v3::GenericSecret as Proto;
+    let config = ConfigSlot::default();
+    let config_ptr = &config as *const ConfigSlot as *mut c_void;
+    let subscribe = |name: &[u8], source: &[u8]| unsafe {
+      envoy_dynamic_module_v2_callback_http_filter_config_generic_secret_subscribe(
+        config_ptr,
+        buf(name),
+        buf(source),
+      )
+    };
+    let read = |id: usize| unsafe {
+      let mut out = NULL_BUFFER;
+      envoy_dynamic_module_v2_callback_http_filter_config_get_generic_secret(
+        config_ptr, id, &mut out,
+      )
+      .then(|| std::slice::from_raw_parts(out.ptr as *const u8, out.length).to_vec())
+    };
+    let secret = |value: &[u8]| {
+      crate::with(|s: &mut Proto| {
+        s.secret = Some(crate::with(|d: &mut DataSource| {
+          d.specifier = Some(Specifier::InlineBytes(value.to_vec()))
+        }));
+      })
+      .encode_to_vec()
+    };
+    // Outside of the creation of the network filter's configuration, nothing is subscribed to.
+    assert_eq!(subscribe(b"token", b""), 0);
+    let mut env = FakeConfigEnv::default();
+    crate::config_env::scoped(&mut env, || {
+      // A static secret, and one from a config source.
+      assert_eq!(subscribe(b"token", b""), 1);
+      assert_eq!(subscribe(b"dynamic", br#"{"ads": {}}"#), 2);
+      // What Envoy does not have, what has no name, and what is no config source.
+      assert_eq!(subscribe(b"unknown", b""), 0);
+      assert_eq!(subscribe(b"", b""), 0);
+      assert_eq!(subscribe(b"dynamic", b"{"), 0);
+      assert_eq!(subscribe(b"dynamic", br#"{"unknown": 1}"#), 0);
+      assert_eq!(subscribe(b"other", b""), 3);
+    });
+    let names: Vec<&str> = env.secrets.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["token", "dynamic", "other"]);
+
+    // A secret is empty until Envoy has it, and then as Envoy last updated it.
+    assert_eq!(read(1), Some(Vec::new()));
+    assert!(env.secrets[0].1.update(&secret(b"one")));
+    assert!(env.secrets[1].1.update(&secret(b"two")));
+    assert_eq!(read(1), Some(b"one".to_vec()));
+    assert_eq!(read(2), Some(b"two".to_vec()));
+    assert_eq!(read(3), Some(Vec::new()));
+    assert_eq!(read(0), None);
+    assert_eq!(read(4), None);
+    assert!(!unsafe {
+      envoy_dynamic_module_v2_callback_http_filter_config_get_generic_secret(
+        config_ptr,
+        1,
+        std::ptr::null_mut(),
+      )
+    });
+
+    // What a module read of a secret stays where it is while it reads other secrets, and goes
+    // when it reads the secret again after a change.
+    let mut first = NULL_BUFFER;
+    unsafe {
+      envoy_dynamic_module_v2_callback_http_filter_config_get_generic_secret(
+        config_ptr, 1, &mut first,
+      );
+    }
+    let kept = || SECRET_VALUES.with(|kept| kept.borrow().len());
+    assert_eq!(kept(), 3);
+    for i in 0 .. 20 {
+      assert!(env.secrets[1].1.update(&secret(format!("v{i}").as_bytes())));
+      assert_eq!(read(2), Some(format!("v{i}").into_bytes()));
+    }
+    assert_eq!(kept(), 3);
+    let still = unsafe { std::slice::from_raw_parts(first.ptr as *const u8, first.length) };
+    assert_eq!(still, b"one");
+    assert!(env.secrets[1].1.update(&secret(b"two")));
+
+    // The filters of the configuration read the same secrets.
+    let secrets = config.secrets.lock().unwrap();
+    let slot = FilterSlot::new(
+      Default::default(),
+      Some(super::super::Secrets::from(&secrets[..])),
+    );
+    drop(secrets);
+    let obj = &slot as *const FilterSlot as *mut c_void;
+    let read = |id: usize| unsafe {
+      let mut out = NULL_BUFFER;
+      envoy_dynamic_module_v2_callback_http_filter_get_generic_secret(obj, id, &mut out)
+        .then(|| std::slice::from_raw_parts(out.ptr as *const u8, out.length).to_vec())
+    };
+    assert_eq!(read(2), Some(b"two".to_vec()));
+    assert_eq!(read(3), Some(Vec::new()));
+    assert_eq!(read(0), None);
+    assert_eq!(read(4), None);
+    assert!(!unsafe {
+      envoy_dynamic_module_v2_callback_http_filter_get_generic_secret(obj, 2, std::ptr::null_mut())
+    });
+
+    // Once the module's configuration is created, it subscribes to no more.
+    config.secrets_frozen.store(true, Ordering::Release);
+    let mut env = FakeConfigEnv::default();
+    crate::config_env::scoped(&mut env, || assert_eq!(subscribe(b"token", b""), 0));
+    assert!(env.secrets.is_empty());
+  }
+
+  #[test]
+  fn the_values_of_the_secrets_of_configurations_that_went_are_forgotten() {
+    let read = |secret: &Arc<GenericSecret>| {
+      let mut out = NULL_BUFFER;
+      assert!(secret_value(secret, &mut out));
+    };
+    let kept = || SECRET_VALUES.with(|kept| kept.borrow().len());
+    let (a, b) = (
+      Arc::<GenericSecret>::default(),
+      Arc::<GenericSecret>::default(),
+    );
+    read(&a);
+    read(&b);
+    read(&a);
+    assert_eq!(kept(), 2);
+    drop(a);
+    read(&b);
+    assert_eq!(kept(), 2);
+    let c = Arc::<GenericSecret>::default();
+    read(&c);
+    assert_eq!(kept(), 2);
+    assert!(!secret_value(&c, std::ptr::null_mut()));
   }
 
   #[test]

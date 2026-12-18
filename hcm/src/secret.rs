@@ -59,7 +59,8 @@ impl GenericSecret {
 
 /// Subscribes to the generic secret that `config` names, while the network filter's
 /// configuration is created: `secretsProvider` of Envoy's filters, which waits for a secret that
-/// comes over SDS.
+/// comes over SDS. There is none when Envoy cannot subscribe, such as to a static secret that
+/// the bootstrap does not have.
 pub fn subscribe(config: &tls::SdsSecretConfig) -> Option<Arc<GenericSecret>> {
   crate::config_env::generic_secret(&config.encode_to_vec())
 }

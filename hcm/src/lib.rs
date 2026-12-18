@@ -1931,8 +1931,9 @@ impl<EC: EnvoyNetworkFilterConfig> config_env::ConfigEnv for NetworkConfig<'_, E
   }
 
   fn generic_secret(&mut self, sds_secret_config: &[u8]) -> Option<Arc<secret::GenericSecret>> {
-    let id = self.config.subscribe_generic_secret(sds_secret_config)?;
+    let (id, now) = self.config.subscribe_generic_secret(sds_secret_config)?;
     let secret = Arc::new(secret::GenericSecret::default());
+    secret.update(&now);
     self.secrets.push((id, secret.clone()));
     Some(secret)
   }

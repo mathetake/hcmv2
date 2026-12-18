@@ -218,6 +218,9 @@ pub struct Callbacks {
   pub config_scheduler_delete: unsafe extern "C" fn(*mut c_void),
   pub config_get_load_shed_point: unsafe extern "C" fn(*mut c_void, Buffer) -> *mut c_void,
   pub load_shed_point_should_shed_load: unsafe extern "C" fn(*mut c_void) -> bool,
+  pub config_generic_secret_subscribe: unsafe extern "C" fn(*mut c_void, Buffer, Buffer) -> usize,
+  pub config_get_generic_secret: GetSecretFn,
+  pub get_generic_secret: GetSecretFn,
   pub get_active_span: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
   pub span_set_tag: unsafe extern "C" fn(*mut c_void, Buffer, Buffer),
   pub span_set_tag_batch: unsafe extern "C" fn(*mut c_void, *const Header, usize),
@@ -487,10 +490,15 @@ fn shown(body: &Option<Vec<u8>>) -> String {
     .map_or("-".to_string(), |b| String::from_utf8_lossy(b).into_owned())
 }
 
+/// Reads the generic secret of an ID through a configuration's or a filter's Envoy pointer.
+pub type GetSecretFn = unsafe extern "C" fn(*mut c_void, usize, *mut Buffer) -> bool;
+
 pub struct Config {
   name: String,
   trace_path: String,
   metrics: Metrics,
+  /// The generic secrets the configuration asked for, with the IDs it got.
+  secrets: Arc<Vec<(String, usize)>>,
   /// The configuration's Envoy pointer, which metrics are updated through with `x-config-stats`.
   envoy: *mut c_void,
   scheduler: *mut c_void,
@@ -535,6 +543,8 @@ pub struct Recorder {
   /// The configuration's Envoy pointer and events.
   config_envoy: *mut c_void,
   config_events: Arc<Mutex<Vec<String>>>,
+  /// The generic secrets the configuration asked for, with the IDs it got.
+  secrets: Arc<Vec<(String, usize)>>,
 }
 
 /// # Safety
@@ -567,15 +577,37 @@ pub unsafe fn config_new(
   (cb.config_scheduler_commit)(scheduler, 1);
   let point =
     (cb.config_get_load_shed_point)(envoy, Buffer::of(b"envoy.load_shed_points.recorder"));
-  let events = vec![format!(
+  let mut events = vec![format!(
     "load_shed_point={} shed={}",
     if point.is_null() { "none" } else { "some" },
     (cb.load_shed_point_should_shed_load)(point)
   )];
+  // The configuration is the path of the trace file, and then a line `secret <name>` for each
+  // static generic secret to subscribe to and `secret <name> <config source>` for each that comes
+  // from the config source of that JSON.
+  let config = String::from_utf8_lossy(config).into_owned();
+  let mut lines = config.lines();
+  let trace_path = lines.next().unwrap_or_default().to_string();
+  let mut secrets = Vec::new();
+  for line in lines {
+    let Some(secret) = line.trim().strip_prefix("secret ") else {
+      continue;
+    };
+    let (secret_name, source) = secret.split_once(' ').unwrap_or((secret, ""));
+    let id = (cb.config_generic_secret_subscribe)(
+      envoy,
+      Buffer::of(secret_name.as_bytes()),
+      Buffer::of(source.as_bytes()),
+    );
+    let now = read_secret(cb.config_get_generic_secret, envoy, id);
+    events.push(format!("secret {secret_name} id={id} now={now}"));
+    secrets.push((secret_name.to_string(), id));
+  }
   Box::into_raw(Box::new(Config {
     name,
-    trace_path: String::from_utf8_lossy(config).into_owned(),
+    trace_path,
     metrics,
+    secrets: Arc::new(secrets),
     envoy,
     scheduler,
     events: Arc::new(Mutex::new(events)),
@@ -589,6 +621,18 @@ pub unsafe fn config_new(
 pub unsafe fn config_scheduled(config: *mut c_void, event_id: u64) {
   let config = &*(config as *const Config);
   lock(&config.events).push(format!("config_scheduled({event_id})"));
+}
+
+/// The generic secret `id` as `get` gives it for `envoy`, or `none` if it gives none.
+///
+/// # Safety
+/// `envoy` is the Envoy pointer that `get` takes.
+unsafe fn read_secret(get: GetSecretFn, envoy: *mut c_void, id: usize) -> String {
+  let mut value = Buffer::NULL;
+  match get(envoy, id, &mut value) {
+    true => format!("{:?}", String::from_utf8_lossy(value.bytes())),
+    false => "none".to_string(),
+  }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -638,6 +682,7 @@ pub unsafe fn filter_new(config: *mut c_void) -> *mut c_void {
     stream: Stream::default(),
     config_envoy: config.envoy,
     config_events: config.events.clone(),
+    secrets: config.secrets.clone(),
   })) as *mut c_void
 }
 
@@ -733,6 +778,9 @@ impl Recorder {
     }
     if request_header(cb, envoy, b"x-socket-option").is_some() {
       self.socket_option(cb, envoy);
+    }
+    if request_header(cb, envoy, b"x-secrets").is_some() {
+      self.read_secrets(cb, envoy);
     }
     if let Some(ops) = request_header(cb, envoy, b"x-span") {
       self.use_span(cb, envoy, &ops);
@@ -1173,6 +1221,28 @@ impl Recorder {
     self
       .events
       .push(format!("config_stats [{}]", results.join(", ")));
+  }
+
+  /// `x-secrets`: records the generic secrets that the configuration asked for as the filter and
+  /// the configuration read them, and those of the IDs after the last and of 0, which there are
+  /// none of.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  pub unsafe fn read_secrets(&mut self, cb: &Callbacks, envoy: *mut c_void) {
+    let ids = self.secrets.iter().map(|(_, id)| *id);
+    let ids: Vec<usize> = ids.chain([self.secrets.len() + 1, 0]).collect();
+    let read = |get: GetSecretFn, envoy: *mut c_void| {
+      let values: Vec<String> = ids
+        .iter()
+        .map(|&id| format!("{id}={}", read_secret(get, envoy, id)))
+        .collect();
+      values.join(", ")
+    };
+    let by_filter = read(cb.get_generic_secret, envoy);
+    let by_config = read(cb.config_get_generic_secret, self.config_envoy);
+    self.events.push(format!("secrets [{by_filter}]"));
+    self.events.push(format!("config_secrets [{by_config}]"));
   }
 
   /// `x-span`: records whether the stream has a span, and does to it what the header's value
@@ -2061,6 +2131,16 @@ macro_rules! export_recorder {
         fn config_get_load_shed_point(envoy: *mut c_void, name: Buffer) -> *mut c_void;
         #[link_name = concat!($prefix, "callback_load_shed_point_should_shed_load")]
         fn load_shed_point_should_shed_load(point: *mut c_void) -> bool;
+        #[link_name = concat!($prefix, "callback_http_filter_config_generic_secret_subscribe")]
+        fn config_generic_secret_subscribe(
+          envoy: *mut c_void,
+          name: Buffer,
+          sds_config_source: Buffer,
+        ) -> usize;
+        #[link_name = concat!($prefix, "callback_http_filter_config_get_generic_secret")]
+        fn config_get_generic_secret(envoy: *mut c_void, id: usize, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_filter_get_generic_secret")]
+        fn get_generic_secret(envoy: *mut c_void, id: usize, result: *mut Buffer) -> bool;
         #[link_name = concat!($prefix, "callback_http_get_active_span")]
         fn get_active_span(envoy: *mut c_void) -> *mut c_void;
         #[link_name = concat!($prefix, "callback_http_span_set_tag")]
@@ -2267,6 +2347,9 @@ macro_rules! export_recorder {
         config_scheduler_delete,
         config_get_load_shed_point,
         load_shed_point_should_shed_load,
+        config_generic_secret_subscribe,
+        config_get_generic_secret,
+        get_generic_secret,
         get_active_span,
         span_set_tag,
         span_set_tag_batch,
@@ -2555,6 +2638,8 @@ mod tests {
     (b"x-socket-option", b"1"),
     (b"x-span", b"1"),
   ];
+  const SECRETS_AND_EVENTS: [(&[u8], &[u8]); 2] =
+    [(b"x-secrets", b"1"), (b"x-config-events", b"1")];
   const SPAN: [(&[u8], &[u8]); 1] = [(
     b"x-span",
     b"tag,operation,log,ids,baggage,child,unsample,disable,sampled",
@@ -2601,6 +2686,7 @@ mod tests {
       23 => &STATS_BOGUS,
       24 => &CONFIG,
       25 => &SPAN,
+      26 => &SECRETS_AND_EVENTS,
       _ => &DENY,
     }
   }
@@ -2850,6 +2936,9 @@ mod tests {
     config_scheduler_delete,
     config_get_load_shed_point,
     load_shed_point_should_shed_load,
+    config_generic_secret_subscribe,
+    config_get_generic_secret,
+    get_generic_secret,
     get_active_span,
     span_set_tag,
     span_set_tag_batch,
@@ -3247,6 +3336,63 @@ mod tests {
 
   unsafe extern "C" fn load_shed_point_should_shed_load(point: *mut c_void) -> bool {
     point == host(44)
+  }
+
+  thread_local! {
+    /// The generic secrets the recorder subscribed to, by their IDs less one.
+    static SECRETS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+  }
+
+  /// Has the secrets whose names do not start with `missing`: a static one is its name
+  /// backwards, and one from a config source is empty.
+  unsafe extern "C" fn config_generic_secret_subscribe(
+    _: *mut c_void,
+    name: Buffer,
+    source: Buffer,
+  ) -> usize {
+    let (name, source) = (text(name), text(source));
+    call(format!("subscribe {name} {source:?}"));
+    if name.starts_with("missing") {
+      return 0;
+    }
+    let value: Vec<u8> = match source.is_empty() {
+      true => name.bytes().rev().collect(),
+      false => Vec::new(),
+    };
+    SECRETS.with(|secrets| {
+      let mut secrets = secrets.borrow_mut();
+      secrets.push(value);
+      secrets.len()
+    })
+  }
+
+  unsafe extern "C" fn get_secret(id: usize, result: *mut Buffer) -> bool {
+    SECRETS.with(|secrets| {
+      let secrets = secrets.borrow();
+      let Some(secret) = secrets.get(id.wrapping_sub(1)) else {
+        return false;
+      };
+      *result = Buffer::of(secret);
+      true
+    })
+  }
+
+  unsafe extern "C" fn config_get_generic_secret(
+    envoy: *mut c_void,
+    id: usize,
+    result: *mut Buffer,
+  ) -> bool {
+    assert_eq!(envoy, host(0));
+    get_secret(id, result)
+  }
+
+  unsafe extern "C" fn get_generic_secret(
+    envoy: *mut c_void,
+    id: usize,
+    result: *mut Buffer,
+  ) -> bool {
+    assert_eq!(envoy, host(26));
+    get_secret(id, result)
   }
 
   thread_local! {
@@ -3948,6 +4094,7 @@ mod tests {
       stream: Stream::default(),
       config_envoy: std::ptr::null_mut(),
       config_events: Arc::default(),
+      secrets: Arc::default(),
     }
   }
 
@@ -4326,6 +4473,44 @@ mod tests {
       assert!(recorder(f)
         .events
         .contains(&"stats [0, 0, 0, 0, -, 1]".to_string()));
+      filter_destroy(f);
+      config_destroy(&CB, c);
+    }
+  }
+
+  #[test]
+  fn the_configuration_subscribes_to_the_secrets_it_names_and_the_filter_reads_them() {
+    take_calls();
+    SECRETS.with(|secrets| secrets.borrow_mut().clear());
+    unsafe {
+      let config = b"/tmp/x\nsecret token\n secret missing\nsecret sds {\"ads\": {}}\nother";
+      let c = config_new(&CB, host(0), b"m", config);
+      let calls = take_calls();
+      for expected in [
+        "subscribe token \"\"",
+        "subscribe missing \"\"",
+        "subscribe sds \"{\\\"ads\\\": {}}\"",
+      ] {
+        assert!(
+          calls.contains(&expected.to_string()),
+          "{expected} in {calls:?}"
+        );
+      }
+      let f = filter_new(c);
+      assert_eq!(recorder(f).trace_path, "/tmp/x");
+      recorder(f).request_headers(&CB, host(26), true);
+      let events = &recorder(f).events;
+      for expected in [
+        "config_events [load_shed_point=some shed=true, secret token id=1 now=\"nekot\", secret \
+         missing id=0 now=none, secret sds id=2 now=\"\"]",
+        "secrets [1=\"nekot\", 0=none, 2=\"\", 4=none, 0=none]",
+        "config_secrets [1=\"nekot\", 0=none, 2=\"\", 4=none, 0=none]",
+      ] {
+        assert!(
+          events.contains(&expected.to_string()),
+          "{expected} in {events:?}"
+        );
+      }
       filter_destroy(f);
       config_destroy(&CB, c);
     }

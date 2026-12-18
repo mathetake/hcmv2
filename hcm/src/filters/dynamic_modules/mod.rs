@@ -7,6 +7,7 @@
 
 mod attributes;
 pub mod callbacks;
+mod config_source;
 pub mod loader;
 mod timing;
 
@@ -25,6 +26,7 @@ use crate::filter::{
   TrailersStatus,
 };
 use crate::metrics;
+use crate::secret::GenericSecret;
 use crate::spare::Kept;
 use envoy_proxy_dynamic_modules_rust_sdk::{abi, envoy_log_warn};
 use envoy_types::pb::envoy::extensions::dynamic_modules::v3::DynamicModuleConfig;
@@ -37,6 +39,7 @@ use prost::Message;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 pub const TYPE_URL: &str =
@@ -200,6 +203,9 @@ pub struct FilterSlot {
   scratch: RefCell<Vec<Vec<u8>>>,
   /// The metrics of the filter's configuration.
   pub metrics: Arc<metrics::Ids>,
+  /// The generic secrets that the filter's configuration subscribed to, if any, by their IDs
+  /// less one.
+  pub secrets: Option<Secrets>,
   /// The socket options the module set, newest last.
   pub socket_options: RefCell<Vec<SocketOption>>,
   /// Whether the module sent a local reply or a response of its own, whose frames its response
@@ -232,11 +238,12 @@ impl crate::spare::Spare for FilterSlot {
 }
 
 impl FilterSlot {
-  pub fn new(metrics: Arc<metrics::Ids>) -> Self {
+  pub fn new(metrics: Arc<metrics::Ids>, secrets: Option<Secrets>) -> Self {
     Self {
       callbacks: Cell::new(None),
       scratch: RefCell::new(Vec::new()),
       metrics,
+      secrets,
       socket_options: RefCell::new(Vec::new()),
       sent_local_reply: Cell::new(false),
     }
@@ -288,7 +295,15 @@ pub struct ConfigSlot {
   pub target: Arc<config_env::Target>,
   /// The load shed points the module got, which live as long as the configuration.
   pub load_shed_points: Mutex<Vec<Box<LoadShedPoint>>>,
+  /// The generic secrets the module subscribed to, by their IDs less one.
+  pub secrets: Mutex<Vec<Arc<GenericSecret>>>,
+  /// `secret_subscription_frozen_`: the module's configuration is created, and subscribes to no
+  /// more secrets.
+  pub secrets_frozen: AtomicBool,
 }
+
+/// The generic secrets of a configuration as its filters read them.
+pub type Secrets = Arc<[Arc<GenericSecret>]>;
 
 pub type LoadShedPoint = Box<dyn envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint>;
 
@@ -297,6 +312,7 @@ struct ModuleConfig {
   hooks: HttpFilterHooks,
   config_slot: NonNull<ConfigSlot>,
   metrics: Arc<metrics::Ids>,
+  secrets: Option<Secrets>,
   in_module_config: abi::envoy_dynamic_module_type_http_filter_config_module_ptr,
   // Dropped last, after the module's config is destroyed.
   module: LoadedModule,
@@ -356,10 +372,14 @@ impl Factory {
       ));
     }
     let slot = unsafe { &*config_slot };
+    slot.secrets_frozen.store(true, Ordering::Release);
+    let secrets = slot.secrets.lock().unwrap_or_else(|e| e.into_inner());
+    let secrets = (!secrets.is_empty()).then(|| Secrets::from(&secrets[..]));
     let config = Arc::new(ModuleConfig {
       hooks,
       config_slot: NonNull::new(config_slot).unwrap(),
       metrics: slot.metrics.freeze(),
+      secrets,
       in_module_config,
       module,
     });
@@ -371,7 +391,10 @@ impl Factory {
 
 impl HttpFilterFactory for Factory {
   fn create(&self) -> Box<dyn HttpFilter> {
-    let slot = Kept::new(FilterSlot::new(self.0.metrics.clone()));
+    let slot = Kept::new(FilterSlot::new(
+      self.0.metrics.clone(),
+      self.0.secrets.clone(),
+    ));
     let module_filter = unsafe {
       (self.0.hooks.filter_new)(
         self.0.in_module_config,
@@ -1069,6 +1092,7 @@ mod tests {
       hooks,
       config_slot: NonNull::new(Box::into_raw(Box::default())).unwrap(),
       metrics: Default::default(),
+      secrets: None,
       in_module_config: std::ptr::null(),
       module: LoadedModule::this_process(),
     });
