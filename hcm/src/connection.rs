@@ -24290,8 +24290,22 @@ content-length: 10
       let (mut connects, mut parks, mut requests, mut closed) = (0, 0, 0, 0);
       for _ in 0 .. number("RANDOM_CONNECTIONS", 1500) {
         let chain: Vec<Behavior> = (0 .. rnd() % 3).map(|_| one(rnd, &behaviors)).collect();
+        // The connection manager's timeouts, for one connection in three.
+        let timeouts = if rnd().is_multiple_of(3) {
+          TimeoutSettings {
+            request_headers_ms: one(rnd, &[0, 5]),
+            request_ms: one(rnd, &[0, 50]),
+            stream_idle_ms: one(rnd, &[0, 30]),
+            idle_ms: one(rnd, &[0, 200]),
+            drain_ms: 10,
+            ..TimeoutSettings::none()
+          }
+        } else {
+          TimeoutSettings::none()
+        };
         let settings = Settings {
           codec_type: CodecType::Http2,
+          timeouts,
           ..test_settings()
         };
         let (shared, _log, mono) = shared_with_chain(chain.clone(), routes(), settings);
@@ -24315,6 +24329,20 @@ content-length: 10
         let mut world = Http2World::default();
         // The responses awaited, and the requests whose bodies go on.
         let (mut awaited, mut bodies) = (Vec::new(), Vec::new());
+        // What the client wrote that the connection has not read: a read ends anywhere now
+        // and then, in a frame's head or in a header, and the rest comes with a later one.
+        let mut unread: Vec<u8> = Vec::new();
+        let mut read =
+          |rnd: &mut dyn FnMut() -> u64, c: &mut ConnectionManager, client: &mut TestClient| {
+            unread.extend(client.output());
+            let n = if rnd().is_multiple_of(4) {
+              (rnd() % (unread.len() as u64 + 1)) as usize
+            } else {
+              unread.len()
+            };
+            let bytes: Vec<u8> = unread.drain(.. n).collect();
+            c.on_downstream_data(&bytes, false)
+          };
         crate::downstream::scoped(&mut d, || {
           let started = c.start();
           world.apply(format!("start {chain:?}"), started, &mut c, &mut client);
@@ -24340,7 +24368,7 @@ content-length: 10
                 }
                 (
                   format!("request {path} end {end}"),
-                  c.on_downstream_data(&client.output(), false),
+                  read(rnd, &mut c, &mut client),
                 )
               },
               4 => match take(rnd, &mut bodies) {
@@ -24354,10 +24382,7 @@ content-length: 10
                       bodies.push(body);
                     },
                   }
-                  (
-                    format!("body {what}"),
-                    c.on_downstream_data(&client.output(), false),
-                  )
+                  (format!("body {what}"), read(rnd, &mut c, &mut client))
                 },
                 None => nothing(),
               },
@@ -24365,10 +24390,7 @@ content-length: 10
               5 if rnd().is_multiple_of(3) => match take(rnd, &mut awaited) {
                 Some(response) => {
                   drop(response);
-                  (
-                    "given up".to_string(),
-                    c.on_downstream_data(&client.output(), false),
-                  )
+                  ("given up".to_string(), read(rnd, &mut c, &mut client))
                 },
                 None => nothing(),
               },
@@ -24499,6 +24521,7 @@ content-length: 10
                 3 if !world.closing => {
                   ("client's end".to_string(), c.on_downstream_data(&[], true))
                 },
+                4 ..= 7 => ("read".to_string(), read(rnd, &mut c, &mut client)),
                 _ => nothing(),
               },
               _ => nothing(),

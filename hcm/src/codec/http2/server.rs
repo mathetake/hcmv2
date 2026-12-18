@@ -5895,10 +5895,77 @@ mod tests {
     next: u32,
     /// The streams whose request has not ended.
     open: Vec<u32>,
+    /// The stream whose header block it has not ended, and the rest of the block.
+    block: Option<(u32, Vec<u8>)>,
+  }
+
+  /// A header block of `stream` as a client may frame it: in a `HEADERS` frame, with padding
+  /// or a priority now and then, and in `CONTINUATION` frames after it now and then, the last
+  /// of which it may keep for later.
+  fn block_frames(
+    rnd: &mut impl FnMut() -> u64,
+    client: &mut Client,
+    stream: u32,
+    end_stream: u8,
+    block: &[u8],
+  ) -> Vec<u8> {
+    let at = if rnd().is_multiple_of(5) {
+      (rnd() % (block.len() as u64 + 1)) as usize
+    } else {
+      block.len()
+    };
+    let mut flags = end_stream;
+    let mut payload = Vec::new();
+    let pad = if rnd().is_multiple_of(8) {
+      flags |= PADDED;
+      let pad = (rnd() % 4) as u8;
+      payload.push(pad);
+      pad
+    } else {
+      0
+    };
+    if rnd().is_multiple_of(8) {
+      flags |= PRIORITY_FLAG;
+      payload.extend([0, 0, 0, 0, 16]);
+    }
+    payload.extend_from_slice(&block[.. at]);
+    payload.extend(std::iter::repeat_n(0, usize::from(pad)));
+    if at == block.len() && !rnd().is_multiple_of(16) {
+      return frame(HEADERS, flags | END_HEADERS, stream, &payload);
+    }
+    let mut frames = frame(HEADERS, flags, stream, &payload);
+    client.block = Some((stream, block[at ..].to_vec()));
+    // The rest at once, more often than not.
+    while client.block.is_some() && !rnd().is_multiple_of(3) {
+      frames.extend(continuation(rnd, client));
+    }
+    frames
+  }
+
+  /// A `CONTINUATION` frame with some of the block the client has not ended, or all of it.
+  fn continuation(rnd: &mut impl FnMut() -> u64, client: &mut Client) -> Vec<u8> {
+    let Some((stream, rest)) = client.block.take() else {
+      return Vec::new();
+    };
+    let n = if rnd().is_multiple_of(2) {
+      rest.len()
+    } else {
+      (rnd() % (rest.len() as u64 + 1)) as usize
+    };
+    if n == rest.len() && !rnd().is_multiple_of(8) {
+      return frame(CONTINUATION, END_HEADERS, stream, &rest);
+    }
+    let out = frame(CONTINUATION, 0, stream, &rest[.. n]);
+    client.block = Some((stream, rest[n ..].to_vec()));
+    out
   }
 
   /// A frame that a client may well send next.
   fn fair_frame(rnd: &mut impl FnMut() -> u64, raw: &mut Raw, client: &mut Client) -> Vec<u8> {
+    // A block that is open goes on, but for the client that forgets it now and then.
+    if client.block.is_some() && !rnd().is_multiple_of(12) {
+      return continuation(rnd, client);
+    }
     let open = (!client.open.is_empty()).then(|| (rnd() % client.open.len() as u64) as usize);
     match (rnd() % 12, open) {
       (5 ..= 7, Some(i)) => {
@@ -5908,8 +5975,8 @@ mod tests {
           client.open.swap_remove(i);
         }
         if end && rnd().is_multiple_of(4) {
-          let block = raw.block(&[("x-trailer", "1")]);
-          return frame(HEADERS, END_HEADERS | END_STREAM, stream, &block);
+          let block = raw.block(&[("x-trailer", "1"), ("x-more", "of them")]);
+          return block_frames(rnd, client, stream, END_STREAM, &block);
         }
         let data = vec![b'd'; one(rnd, &[0, 1, 10, 100, 100, 1000, 5000, 16_384])];
         frame(DATA, if end { END_STREAM } else { 0 }, stream, &data)
@@ -5982,14 +6049,7 @@ mod tests {
         }
         let block = raw.block(&pairs);
         let end = if end { END_STREAM } else { 0 };
-        // In a `HEADERS` frame and a `CONTINUATION` frame now and then.
-        if rnd().is_multiple_of(6) {
-          let at = (rnd() % block.len() as u64) as usize;
-          let mut two = frame(HEADERS, end, stream, &block[.. at]);
-          two.extend(frame(CONTINUATION, END_HEADERS, stream, &block[at ..]));
-          return two;
-        }
-        frame(HEADERS, END_HEADERS | end, stream, &block)
+        block_frames(rnd, client, stream, end, &block)
       },
     }
   }
@@ -6027,6 +6087,7 @@ mod tests {
     let informational = headers(&[(":status", "100")]);
     let trailers = [headers(&[("grpc-status", "0")]), HeaderMap::new()];
     let (mut requests, mut bodies, mut errors, mut resets) = (0, 0, 0, 0);
+    let (mut begun, mut trailers_read) = (0, 0);
     for round in 0 .. 10_000 {
       let mut raw = Raw::with(&Http2Settings {
         max_concurrent_streams: one(rnd, &[1, 2, 1024, 1024, 1024, 1024]),
@@ -6056,6 +6117,7 @@ mod tests {
       let mut client = Client {
         next: 1,
         open: Vec::new(),
+        block: None,
       };
       let mut streams: Vec<StreamId> = vec![1];
       for _ in 0 .. 1 + rnd() % 40 {
@@ -6092,13 +6154,18 @@ mod tests {
               requests += 1;
               streams.push(stream);
             },
+            // A stream whose headers are still coming can be answered, or reset.
+            Http2Event::Begin { stream } => {
+              begun += 1;
+              streams.push(stream);
+            },
             Http2Event::Data { .. } => bodies += 1,
             Http2Event::Reset { .. } => resets += 1,
             Http2Event::Error { .. } | Http2Event::Flood { .. } | Http2Event::Unreadable { .. } => {
               errors += 1
             },
-            Http2Event::Trailers { .. } | Http2Event::Details { .. } | Http2Event::Begin { .. } => {
-            },
+            Http2Event::Trailers { .. } => trailers_read += 1,
+            Http2Event::Details { .. } => {},
           }
         }
         // What a connection manager does, to a stream that may be gone by now.
@@ -6146,8 +6213,13 @@ mod tests {
     }
     // Requests were read whole, and connections failed.
     assert!(
-      requests > 20_000 && bodies > 5000 && errors > 1000 && resets > 1000,
+      requests > 20_000 && bodies > 4000 && errors > 1000 && resets > 1000,
       "{requests} {bodies} {errors} {resets}"
+    );
+    // Streams began before their headers were all in, and trailers were read.
+    assert!(
+      begun > 5000 && trailers_read > 300,
+      "{begun} {trailers_read}"
     );
   }
 
