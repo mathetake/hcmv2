@@ -50,7 +50,17 @@ pub struct Http2Settings {
   pub initial_stream_window_size: u32,
   pub initial_connection_window_size: u32,
   pub hpack_table_size: u32,
+  /// `max_request_headers_kb`, in bytes: what the names and values of a request's headers, or of
+  /// its trailers, may come to.
   pub max_header_list_size: u32,
+  /// `max_headers_count`: how many headers a request may have, and how many trailers.
+  pub max_headers_count: u32,
+  /// `headers_with_underscores_action`.
+  pub underscores: super::UnderscoreAction,
+  /// `override_stream_error_on_invalid_http_message`, or else the connection manager's
+  /// `stream_error_on_invalid_http_message`: a request that is not valid HTTP has its stream
+  /// reset, where it otherwise ends the connection.
+  pub stream_error_on_invalid_http_message: bool,
   pub allow_connect: bool,
   pub keepalive: Option<Keepalive>,
   /// `max_consecutive_inbound_frames_with_empty_payload`.
@@ -83,6 +93,9 @@ impl Default for Http2Settings {
       initial_connection_window_size: 24 * 1024 * 1024,
       hpack_table_size: 4096,
       max_header_list_size: 60 * 1024,
+      max_headers_count: 100,
+      underscores: super::UnderscoreAction::Allow,
+      stream_error_on_invalid_http_message: false,
       allow_connect: false,
       keepalive: None,
       max_empty_frames: 1,
@@ -113,8 +126,18 @@ pub enum Http2Event {
     trailers: HeaderMap,
   },
   /// The peer reset `stream`, or, not `remote`, the codec did as the peer broke the protocol on
-  /// it.
+  /// it. Envoy's codec takes its own reset for the peer's where the reset says no protocol error,
+  /// which is `remote` too.
   Reset { stream: StreamId, remote: bool },
+  /// What the codec says of `stream`, which it ends with whatever ends it, as
+  /// `StreamImpl::setDetails` has it. A `new` stream had none of its headers passed on, and the
+  /// connection manager has it without them, as Envoy's has a stream from the first frame of its
+  /// headers; a reset of the stream or an error of the connection follows.
+  Details {
+    stream: StreamId,
+    new: bool,
+    details: Option<&'static str>,
+  },
   /// The connection failed, and is going away. A `protocol` error is the peer breaking HTTP/2;
   /// otherwise the peer closed the connection or went away with an error.
   Error { protocol: bool },
@@ -347,6 +370,11 @@ pub struct Http2Counts {
   pub inbound_empty_frames_flood: u64,
   pub inbound_priority_frames_flood: u64,
   pub inbound_window_update_frames_flood: u64,
+  pub rx_messaging_error: u64,
+  pub header_overflow: u64,
+  pub header_list_size_too_large: u64,
+  pub dropped_headers_with_underscores: u64,
+  pub requests_rejected_with_underscores_in_headers: u64,
 }
 
 

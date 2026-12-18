@@ -388,13 +388,7 @@ impl Config {
       path: path_settings(&hcm)?,
       max_request_headers_kb: hcm.max_request_headers_kb.as_ref().map_or(60, |v| v.value),
       max_request_headers_count: common.max_headers_count.as_ref().map_or(100, |v| v.value),
-      headers_with_underscores: match HeadersWithUnderscoresAction::try_from(
-        common.headers_with_underscores_action,
-      ) {
-        Ok(HeadersWithUnderscoresAction::RejectRequest) => UnderscoreAction::Reject,
-        Ok(HeadersWithUnderscoresAction::DropHeader) => UnderscoreAction::Drop,
-        _ => UnderscoreAction::Allow,
-      },
+      headers_with_underscores: underscore_action(common.headers_with_underscores_action),
       max_requests_per_connection: common
         .max_requests_per_connection
         .as_ref()
@@ -863,21 +857,43 @@ fn strict_check_headers(router: &Router) -> Result<Vec<StrictHeader>, String> {
   Ok(headers)
 }
 
-/// `Http1::parseHttp1Settings` for the downstream codec.
+/// `headers_with_underscores_action`, for either codec.
+fn underscore_action(action: i32) -> UnderscoreAction {
+  match HeadersWithUnderscoresAction::try_from(action) {
+    Ok(HeadersWithUnderscoresAction::RejectRequest) => UnderscoreAction::Reject,
+    Ok(HeadersWithUnderscoresAction::DropHeader) => UnderscoreAction::Drop,
+    _ => UnderscoreAction::Allow,
+  }
+}
+
 /// `Http2::Utility::initializeAndValidateOptions`, for what the codec applies.
 fn http2_settings(
   hcm: &HttpConnectionManager,
 ) -> Result<crate::codec::http2::Http2Settings, String> {
+  let common = hcm.common_http_protocol_options.as_ref();
   let mut s = crate::codec::http2::Http2Settings {
     max_header_list_size: hcm
       .max_request_headers_kb
       .as_ref()
       .map_or(60 * 1024, |v| v.value.saturating_mul(1024)),
+    max_headers_count: common
+      .and_then(|c| c.max_headers_count.as_ref())
+      .map_or(100, |v| v.value),
+    underscores: underscore_action(common.map_or(0, |c| c.headers_with_underscores_action)),
+    // `Http2::Utility::initializeAndValidateOptions`: the connection manager's own setting is
+    // the default of the codec's.
+    stream_error_on_invalid_http_message: hcm
+      .stream_error_on_invalid_http_message
+      .as_ref()
+      .is_some_and(|v| v.value),
     ..Default::default()
   };
   let Some(o) = &hcm.http2_protocol_options else {
     return Ok(s);
   };
+  if let Some(v) = &o.override_stream_error_on_invalid_http_message {
+    s.stream_error_on_invalid_http_message = v.value;
+  }
   if let Some(k) = &o.connection_keepalive {
     const NAME: &str = "http2_protocol_options.connection_keepalive";
     let at_least_1ms = |name: &str, d: &envoy_types::pb::google::protobuf::Duration| {
@@ -960,6 +976,7 @@ fn http2_settings(
   Ok(s)
 }
 
+/// `Http1::parseHttp1Settings` for the downstream codec.
 fn http1_settings(hcm: &HttpConnectionManager) -> Result<Http1Settings, String> {
   let stream_error = hcm
     .stream_error_on_invalid_http_message

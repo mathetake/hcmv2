@@ -116,6 +116,11 @@ stats! {
   Counter Http2InboundWindowUpdateFramesFlood "http2.inbound_window_update_frames_flood",
   Counter Http2OutboundFlood "http2.outbound_flood",
   Counter Http2OutboundControlFlood "http2.outbound_control_flood",
+  Counter Http2RxMessagingError "http2.rx_messaging_error",
+  Counter Http2HeaderOverflow "http2.header_overflow",
+  Counter Http2HeaderListSizeTooLarge "http2.header_list_size_too_large",
+  Counter Http2DroppedHeadersWithUnderscores "http2.dropped_headers_with_underscores",
+  Counter Http2RequestsRejectedWithUnderscoresInHeaders "http2.requests_rejected_with_underscores_in_headers",
 }
 
 /// The network filter's IDs of the stats, by [`Stat`]. A stat Envoy did not define is not kept.

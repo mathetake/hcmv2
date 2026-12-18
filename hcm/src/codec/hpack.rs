@@ -267,14 +267,19 @@ fn read_int(block: &[u8], at: &mut usize, n: u32) -> Result<usize, HpackError> {
 }
 
 /// Reads a string literal (Section 5.2) at `*at`, moving past it: in place, or decoded into
-/// `scratch` if it is Huffman coded.
+/// `scratch` if it is Huffman coded. One that takes more than `max` bytes in the block is an
+/// error.
 fn read_string<'a>(
   block: &'a [u8],
   at: &mut usize,
   scratch: &'a mut Vec<u8>,
+  max: usize,
 ) -> Result<&'a [u8], HpackError> {
   let huffman = block.get(*at).ok_or(HpackError)? & 0x80 != 0;
   let len = read_int(block, at, 7)?;
+  if len > max {
+    return Err(HpackError);
+  }
   let raw = block.get(*at .. *at + len).ok_or(HpackError)?;
   *at += len;
   if !huffman {
@@ -317,6 +322,8 @@ pub struct Decoder {
   table: Table,
   /// The largest table size the peer may pick: what our `SETTINGS_HEADER_TABLE_SIZE` says.
   limit: usize,
+  /// The most bytes a name or a value may take in a block.
+  max_string: usize,
   name: Vec<u8>,
   value: Vec<u8>,
 }
@@ -326,9 +333,16 @@ impl Decoder {
     Self {
       table: Table::new(limit),
       limit,
+      max_string: usize::MAX,
       name: Vec::new(),
       value: Vec::new(),
     }
+  }
+
+  /// Makes a name or a value that takes more than `max` bytes in a block an error of the block,
+  /// as nghttp2's `max_nv` does.
+  pub fn set_max_string(&mut self, max: usize) {
+    self.max_string = max;
   }
 
   /// Reads the header block `block`, giving each header to `f` in order. The table follows the
@@ -339,6 +353,7 @@ impl Decoder {
     mut f: impl FnMut(&[u8], &[u8]),
   ) -> Result<(), HpackError> {
     let mut at = 0;
+    let max = self.max_string;
     // A table size update comes only before the first header of a block.
     let mut headers = false;
     while at < block.len() {
@@ -352,11 +367,11 @@ impl Decoder {
         let index = read_int(block, &mut at, 6)?;
         let entry = {
           let name = if index == 0 {
-            read_string(block, &mut at, &mut self.name)?
+            read_string(block, &mut at, &mut self.name, max)?
           } else {
             self.table.get(index)?.0
           };
-          let value = read_string(block, &mut at, &mut self.value)?;
+          let value = read_string(block, &mut at, &mut self.value, max)?;
           Entry::new(name, value)
         };
         f(entry.name(), entry.value());
@@ -371,11 +386,11 @@ impl Decoder {
       } else {
         let index = read_int(block, &mut at, 4)?;
         let name = if index == 0 {
-          read_string(block, &mut at, &mut self.name)?
+          read_string(block, &mut at, &mut self.name, max)?
         } else {
           self.table.get(index)?.0
         };
-        let value = read_string(block, &mut at, &mut self.value)?;
+        let value = read_string(block, &mut at, &mut self.value, max)?;
         f(name, value);
         headers = true;
       }

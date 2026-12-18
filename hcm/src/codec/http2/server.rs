@@ -13,7 +13,7 @@ use super::{
 };
 use crate::body::Body;
 use crate::codec::hpack::{Decoder, Encoder};
-use crate::codec::StreamId;
+use crate::codec::{StreamId, UnderscoreAction};
 use crate::headers::HeaderMap;
 use crate::queue::Queue;
 use bytes::BytesMut;
@@ -121,6 +121,12 @@ struct Stream {
   unacked: usize,
   /// What is left of the request's `content-length`.
   content_left: Option<u64>,
+  /// The bytes of the request's body so far.
+  received: u64,
+  /// How many `cookie` headers the request had, which Envoy's codec counts with its trailers.
+  cookies: u32,
+  /// The request had a `host` header, which nghttp2 takes no second of.
+  host: bool,
   /// While the stream is read disabled, what it takes is not given back.
   read_disabled: u32,
   unreleased: usize,
@@ -292,6 +298,10 @@ pub struct Http2Server {
   initial_stream_window: i64,
   initial_connection_window: i64,
   max_header_list_size: usize,
+  max_headers_count: usize,
+  underscores: UnderscoreAction,
+  /// A request that is not valid HTTP has its stream reset, and otherwise ends the connection.
+  stream_error: bool,
   allow_connect: bool,
   read: Read,
   /// The start of a frame header or payload that came in pieces.
@@ -374,6 +384,9 @@ impl Http2Server {
       initial_connection_window: i64::from(settings.initial_connection_window_size)
         .max(DEFAULT_WINDOW),
       max_header_list_size: settings.max_header_list_size as usize,
+      max_headers_count: settings.max_headers_count as usize,
+      underscores: settings.underscores,
+      stream_error: settings.stream_error_on_invalid_http_message,
       allow_connect: settings.allow_connect,
       read: Read::Preface(0),
       buf: Vec::new(),
@@ -418,6 +431,7 @@ impl Http2Server {
     };
     server.recv_window = server.initial_connection_window;
     server.wire.flood_at = u64::from(settings.max_outbound_frames);
+    server.decoder.set_max_string(MAX_STRING);
     let mut params: SmallVec<[(u16, u32); 6]> = SmallVec::new();
     if settings.hpack_table_size != 4096 {
       params.push((0x1, settings.hpack_table_size));
@@ -625,6 +639,7 @@ impl Http2Server {
       }
       s.content_left = Some(left - n);
     }
+    s.received += n as u64;
     if n == 0 && end_stream {
       s.recv_open = false;
       self.events.push_back(Http2Event::Data {
@@ -1102,61 +1117,65 @@ impl Http2Server {
       spans: [None; 5],
       order: SmallVec::new(),
       regular: false,
-      malformed: false,
-      size: 0,
+      refusal: None,
+      limits: Limits::new(
+        self.max_header_list_size,
+        self.max_headers_count,
+        self.underscores,
+      ),
+      cookie_count: 0,
       content_length: None,
+      host: false,
       upgrade: None,
       allow_connect: self.allow_connect,
     };
     let decoded = self.decoder.decode(block, |n, v| sink.field(n, v));
-    let request = sink.finish();
+    let request = sink.finish(end_stream);
     self.pseudo = pseudo;
     self.cookies = cookies;
-    if decoded.is_err() {
+    // nghttp2 refuses a stream before it reads its headers, and reads them for the table only.
+    let admitted = self.admit(id);
+    // An error in the block ends the connection wherever in the block it is, unless a field
+    // before it already did.
+    if decoded.is_err() && !self.ends_connection(request.refusal) {
+      if admitted {
+        self.events.push_back(Http2Event::Details {
+          stream: StreamId::from(id),
+          new: true,
+          details: None,
+        });
+      }
       return self.fail(COMPRESSION_ERROR);
     }
-    let oversize = request.size >= self.max_header_list_size;
-    if oversize {
-      // As `h2` answers headers too large to take.
-      let mut block = Vec::new();
-      self.encoder.begin(&mut block);
-      self.encoder.encode(b":status", b"431", &mut block);
-      self
-        .wire
-        .head(block.len(), HEADERS, END_STREAM | END_HEADERS, id);
-      self.wire.out.extend_from_slice(&block);
-      return self.write_rst(id, PROTOCOL_ERROR);
+    if !admitted {
+      return;
     }
-    let content_length = match request.content_length {
-      Some(Ok(n)) => Some(n),
-      Some(Err(())) => return self.write_rst(id, PROTOCOL_ERROR),
-      None => None,
-    };
-    if request.malformed || (end_stream && content_length.is_some_and(|n| n > 0)) {
-      return self.write_rst(id, PROTOCOL_ERROR);
-    }
-    if self.streams.len() >= self.max_concurrent_streams {
-      return self.write_rst(id, REFUSED_STREAM);
-    }
-    if self.refusing && id > self.last_stream {
-      return self.write_rst(id, REFUSED_STREAM);
-    }
-    self.last_stream = self.last_stream.max(id);
-    if crate::overload::sheds(&self.refuse_point) {
-      return self.write_rst(id, REFUSED_STREAM);
+    self.counts.dropped_headers_with_underscores += request.dropped;
+    if let Some(refusal) = request.refusal {
+      return self.refuse(id, true, refusal, request.underscored);
     }
     self.events.push_back(Http2Event::Headers {
       stream: StreamId::from(id),
       headers: request.headers,
       end_stream,
     });
+    if request.underscored {
+      self.events.push_back(Http2Event::Details {
+        stream: StreamId::from(id),
+        new: false,
+        details: Some(UNDERSCORE),
+      });
+    }
     self.streams.insert(
       id,
       Stream {
         recv_open: !end_stream,
         recv_window: self.initial_stream_window,
         unacked: 0,
-        content_left: content_length,
+        content_left: request.content_length,
+        received: 0,
+        cookies: request.cookies,
+        host: request.host,
         read_disabled: 0,
         unreleased: 0,
         deferred: Vec::new(),
@@ -1174,31 +1193,137 @@ impl Http2Server {
     );
   }
 
+  /// Whether the stream `id` begins: one over what the connection takes is refused, as nghttp2
+  /// and Envoy's codec refuse it before any of its headers.
+  fn admit(&mut self, id: u32) -> bool {
+    if self.streams.len() >= self.max_concurrent_streams || (self.refusing && id > self.last_stream)
+    {
+      self.write_rst(id, REFUSED_STREAM);
+      return false;
+    }
+    self.last_stream = self.last_stream.max(id);
+    if crate::overload::sheds(&self.refuse_point) {
+      self.write_rst(id, REFUSED_STREAM);
+      return false;
+    }
+    true
+  }
+
+  /// Whether `refusal` ends the connection with nothing more read of what the peer sent.
+  fn ends_connection(&self, refusal: Option<Refusal>) -> bool {
+    !self.stream_error && refusal == Some(Refusal::Field)
+  }
+
+  /// Ends the stream `id` for a header block the codec does not take, as nghttp2 and Envoy's
+  /// codec do. A `new` stream is one the block is the request of. `underscored`: a header before
+  /// what the block is refused for was dropped for its underscore, which the stream's details
+  /// stay.
+  fn refuse(&mut self, id: u32, new: bool, refusal: Refusal, underscored: bool) {
+    let stream = StreamId::from(id);
+    self.events.push_back(Http2Event::Details {
+      stream,
+      new,
+      details: Some(
+        if underscored {
+          UNDERSCORE
+        } else {
+          refusal.details()
+        },
+      ),
+    });
+    let (code, remote) = match refusal {
+      Refusal::Field | Refusal::Message => {
+        self.counts.rx_messaging_error += 1;
+        if !self.stream_error {
+          // Envoy's codec fails nghttp2's callback, after which it writes nothing, not what
+          // nghttp2 had for the peer either.
+          self.streams.clear();
+          self.closed = true;
+          self.wire.clear();
+          self.events.push_back(Http2Event::Error { protocol: true });
+          return;
+        }
+        (PROTOCOL_ERROR, false)
+      },
+      Refusal::Underscore => {
+        self.counts.requests_rejected_with_underscores_in_headers += 1;
+        (INTERNAL_ERROR, true)
+      },
+      Refusal::TooLarge => {
+        self.counts.header_list_size_too_large += 1;
+        (INTERNAL_ERROR, true)
+      },
+      Refusal::TooMany => {
+        self.counts.header_overflow += 1;
+        (INTERNAL_ERROR, true)
+      },
+    };
+    if new {
+      self.write_rst(id, code);
+      self.events.push_back(Http2Event::Reset { stream, remote });
+    } else {
+      self.reset_stream(id, code, remote);
+    }
+  }
+
   fn trailers(&mut self, id: u32, end_stream: bool, block: &[u8]) {
+    let Some(s) = self.streams.get_mut(&id) else {
+      return;
+    };
+    if s.end.is_some() {
+      // The stream is over for this side, which reads the block for the table alone.
+      s.recv_open &= !end_stream;
+      self.skip_block(block);
+      return;
+    }
     let mut sink = TrailerSink {
       headers: HeaderMap::with_capacity(4, block.len() * 2),
-      malformed: false,
-      size: 0,
+      cookies: Vec::new(),
+      refusal: None,
+      limits: Limits::new(
+        self.max_header_list_size,
+        self.max_headers_count,
+        self.underscores,
+      ),
+      cookie_count: s.cookies as usize,
+      host: s.host,
+      content_length: s.content_left.map(|left| left + s.received),
     };
-    if self.decoder.decode(block, |n, v| sink.field(n, v)).is_err() {
+    let had_content_length = sink.content_length.is_some();
+    let decoded = self.decoder.decode(block, |n, v| sink.field(n, v));
+    if decoded.is_err() && !self.ends_connection(sink.refusal) {
       return self.fail(COMPRESSION_ERROR);
     }
     let Some(s) = self.streams.get_mut(&id) else {
       return;
     };
-    if s.end.is_some() {
-      s.recv_open &= !end_stream;
-      return;
-    }
-    if !end_stream
-      || sink.malformed
-      || sink.size >= self.max_header_list_size
-      || s.content_left.is_some_and(|n| n > 0)
-    {
-      return self.stream_error(id, PROTOCOL_ERROR);
+    self.counts.trailers += 1;
+    self.counts.dropped_headers_with_underscores += sink.limits.dropped;
+    // `nghttp2_http_on_trailer_headers` and `nghttp2_http_on_remote_end_stream`: trailers end
+    // their stream, whose body is as long as its `content-length`, the trailers' own if the
+    // request had none.
+    let refusal = sink.refusal.or_else(|| {
+      let short = match sink.content_length {
+        Some(_) if had_content_length => s.content_left.is_some_and(|left| left > 0),
+        Some(n) => n != s.received,
+        None => false,
+      };
+      (!end_stream || short).then_some(Refusal::Message)
+    });
+    if let Some(refusal) = refusal {
+      return self.refuse(id, false, refusal, sink.limits.underscored);
     }
     s.recv_open = false;
-    self.counts.trailers += 1;
+    if sink.limits.underscored {
+      self.events.push_back(Http2Event::Details {
+        stream: StreamId::from(id),
+        new: false,
+        details: Some(UNDERSCORE),
+      });
+    }
+    if !sink.cookies.is_empty() {
+      sink.headers.add(b"cookie", &sink.cookies);
+    }
     self.events.push_back(Http2Event::Trailers {
       stream: StreamId::from(id),
       trailers: sink.headers,
@@ -1229,6 +1354,12 @@ impl Http2Server {
 
   /// A stream error: the codec resets the stream with `code`.
   fn stream_error(&mut self, id: u32, code: u32) {
+    self.reset_stream(id, code, false);
+  }
+
+  /// The codec resets the stream with `code`. `remote`: Envoy's codec takes the reset for the
+  /// peer's own, as it does one that says no protocol error.
+  fn reset_stream(&mut self, id: u32, code: u32, remote: bool) {
     self.write_rst(id, code);
     let Some(s) = self.remove(id) else {
       return;
@@ -1244,7 +1375,7 @@ impl Http2Server {
     } else {
       self.events.push_back(Http2Event::Reset {
         stream: StreamId::from(id),
-        remote: false,
+        remote,
       });
     }
     self.maybe_gone();
@@ -1916,126 +2047,175 @@ pub(super) fn valid_value(value: &[u8]) -> bool {
     && rest.iter().fold(true, |ok, &b| ok & valid(b))
 }
 
-/// A method: a token.
+/// A method as nghttp2 takes one: a token.
 fn valid_method(m: &[u8]) -> bool {
   !m.is_empty()
     && m
       .iter()
-      .all(|&b| b.is_ascii_uppercase() || valid_name(&[b]))
+      .all(|&b| b.is_ascii_uppercase() || NAME_BYTES[usize::from(b)])
 }
 
-/// A scheme as the `http` crate takes one.
+/// A scheme as nghttp2 takes one: a letter, then letters, digits, `+`, `-` and `.`.
 fn valid_scheme(s: &[u8]) -> bool {
-  !s.is_empty()
-    && s.len() <= 64
+  s.first().is_some_and(u8::is_ascii_alphabetic)
     && s
       .iter()
       .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-/// An authority as the `http` crate takes one.
+/// The bytes nghttp2 takes in `:authority` and in `host`, which leave out `@`.
 fn valid_authority(s: &[u8]) -> bool {
-  if s.is_empty() {
-    return false;
-  }
-  let (mut colons, mut open, mut close, mut percent, mut at) = (0, false, false, false, None);
-  for (i, &b) in s.iter().enumerate() {
-    match b {
-      b'%' => percent = true,
-      b':' => {
-        colons += 1;
-        if colons > 8 {
-          return false;
-        }
-      },
-      b'[' => {
-        if percent || open {
-          return false;
-        }
-        open = true;
-      },
-      b']' => {
-        if !open || close {
-          return false;
-        }
-        close = true;
-        colons = 0;
-        percent = false;
-      },
-      b'@' => {
-        at = Some(i);
-        colons = 0;
-        percent = false;
-      },
-      b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b'-' | b'.' | b';' | b'='
-      | b'_' | b'~' => {},
-      _ if b.is_ascii_alphanumeric() => {},
-      _ => return false,
-    }
-  }
-  open == close && colons <= 1 && at != Some(s.len() - 1) && !percent
+  s.iter().all(|&b| {
+    b.is_ascii_alphanumeric()
+      || matches!(
+        b,
+        b'!'
+          | b'$'
+          | b'%'
+          | b'&'
+          | b'\''
+          | b'('
+          | b')'
+          | b'*'
+          | b'+'
+          | b','
+          | b'-'
+          | b'.'
+          | b':'
+          | b';'
+          | b'='
+          | b'['
+          | b']'
+          | b'_'
+          | b'~'
+      )
+  })
 }
 
-/// The path and query of `:path` as the `http` crate takes them, without a fragment.
-fn path_of(p: &[u8]) -> Option<&[u8]> {
-  let mut end = p.len();
-  let mut query = false;
-  let mut high = 0;
-  for (i, &b) in p.iter().enumerate() {
-    let kind = PATH_BYTES[usize::from(b)];
-    // Most bytes are plain, or high ones to check once the path's end is known.
-    if kind <= HIGH {
-      high |= kind;
-      continue;
-    }
-    match kind {
-      FRAGMENT => {
-        end = i;
-        break;
-      },
-      QUERY => query = true,
-      IN_QUERY if query => {},
-      _ => return None,
-    }
-  }
-  let p = &p[.. end];
-  if high != 0 && std::str::from_utf8(p).is_err() {
-    return None;
-  }
-  Some(p)
+/// The bytes nghttp2 takes in `:path`: all but spaces and control characters.
+fn valid_path(p: &[u8]) -> bool {
+  p.iter().all(|&b| b > 0x20 && b != 0x7f)
 }
 
-/// A byte the `http` crate takes anywhere in a path and query.
-const PLAIN: u8 = 0;
-/// A byte of a UTF-8 sequence, or `0x7f`.
-const HIGH: u8 = 1;
-/// `?`, which starts the query and is taken within it.
-const QUERY: u8 = 2;
-/// A byte that is taken only within the query.
-const IN_QUERY: u8 = 3;
-/// `#`, which ends the path and query.
-const FRAGMENT: u8 = 4;
-/// A byte that is not taken.
-const NOT_TAKEN: u8 = 5;
+/// A name or a value that takes more bytes than this in a block is an error of the block:
+/// nghttp2's `NGHTTP2_HD_MAX_NV`.
+const MAX_STRING: usize = 65536;
 
-/// What each byte is to [`path_of`].
-static PATH_BYTES: [u8; 256] = {
-  let mut kinds = [NOT_TAKEN; 256];
-  let mut b = 0;
-  while b < 256 {
-    kinds[b] = match b as u8 {
-      b'#' => FRAGMENT,
-      b'?' => QUERY,
-      0x7f ..= 0xff => HIGH,
-      0x21 | 0x24 ..= 0x3b | 0x3d | 0x40 ..= 0x5f | 0x61 ..= 0x7a | 0x7c | 0x7e => PLAIN,
-      b'"' | b'{' | b'}' => PLAIN,
-      0x3c | 0x3e | 0x60 => IN_QUERY,
-      _ => NOT_TAKEN,
-    };
-    b += 1;
+/// What Envoy's codec says of a stream that had a header with an underscore in its name, where
+/// `headers_with_underscores_action` allows none.
+const UNDERSCORE: &str = "http2.unexpected_underscore";
+
+/// Why the codec does not take a header block it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+  /// A field that HTTP/2 does not allow: nghttp2's `NGHTTP2_ERR_HTTP_HEADER`.
+  Field,
+  /// The block is no request, or no trailers: nghttp2's `NGHTTP2_ERR_HTTP_MESSAGING`.
+  Message,
+  /// A name with an underscore, which `headers_with_underscores_action` rejects.
+  Underscore,
+  /// More bytes of names and values than `max_request_headers_kb`.
+  TooLarge,
+  /// More headers than `max_headers_count`.
+  TooMany,
+}
+
+impl Refusal {
+  /// What Envoy's codec says of the stream.
+  fn details(self) -> &'static str {
+    match self {
+      Refusal::Field => "http2.invalid.header.field",
+      Refusal::Message => "http2.violation.of.messaging.rule",
+      Refusal::Underscore => UNDERSCORE,
+      Refusal::TooLarge => "http2.header_list_size_too_large",
+      Refusal::TooMany => "http2.too_many_headers",
+    }
   }
-  kinds
-};
+}
+
+/// What Envoy's codec limits in a header block, `checkHeaderLimits`, and how far the block is
+/// toward it.
+struct Limits {
+  max_bytes: usize,
+  max_count: usize,
+  underscores: UnderscoreAction,
+  /// The bytes of the names and values taken, the cookies' apart.
+  bytes: usize,
+  /// How many headers were taken, the cookies apart; one that joined another is none.
+  count: usize,
+  /// A name had an underscore where none is allowed.
+  underscored: bool,
+  /// How many headers were dropped for one.
+  dropped: u64,
+}
+
+impl Limits {
+  fn new(max_bytes: usize, max_count: usize, underscores: UnderscoreAction) -> Self {
+    Self {
+      max_bytes,
+      max_count,
+      underscores,
+      bytes: 0,
+      count: 0,
+      underscored: false,
+      dropped: 0,
+    }
+  }
+
+  /// `checkHeaderNameForUnderscores`: whether the header `name` is taken.
+  fn underscore(&mut self, name: &[u8]) -> Result<bool, Refusal> {
+    if self.underscores == UnderscoreAction::Allow || !name.contains(&b'_') {
+      return Ok(true);
+    }
+    self.underscored = true;
+    if self.underscores == UnderscoreAction::Reject {
+      return Err(Refusal::Underscore);
+    }
+    self.dropped += 1;
+    Ok(false)
+  }
+
+  /// `checkHeaderLimits`, with the cookies that were joined, which count each and for their
+  /// values alone.
+  fn check(&self, cookies: usize, cookie_bytes: usize) -> Result<(), Refusal> {
+    if self.bytes + cookie_bytes > self.max_bytes {
+      return Err(Refusal::TooLarge);
+    }
+    if self.count + cookies > self.max_count {
+      return Err(Refusal::TooMany);
+    }
+    Ok(())
+  }
+}
+
+/// What nghttp2's `http_request_on_header` makes of a header that is no pseudo-header, of a
+/// request or of its trailers, once its name and its value are valid. `host` and
+/// `content_length` are what the stream has of them.
+fn check_regular(
+  name: &[u8],
+  value: &[u8],
+  host: &mut bool,
+  content_length: &mut Option<u64>,
+) -> Result<(), Refusal> {
+  match name {
+    b"host" => {
+      if *host || value.is_empty() {
+        return Err(Refusal::Field);
+      }
+      *host = true;
+    },
+    b"content-length" => {
+      if content_length.is_some() {
+        return Err(Refusal::Field);
+      }
+      *content_length = Some(parse_u64(value).ok_or(Refusal::Field)?);
+    },
+    b"te" if !value.eq_ignore_ascii_case(b"trailers") => return Err(Refusal::Field),
+    _ if CONNECTION_HEADERS.contains(&name) => return Err(Refusal::Field),
+    _ => {},
+  }
+  Ok(())
+}
 
 const METHOD: usize = 0;
 const SCHEME: usize = 1;
@@ -2046,13 +2226,18 @@ const PROTOCOL: usize = 4;
 /// What a request's header block came to.
 struct Request {
   headers: HeaderMap,
-  malformed: bool,
-  size: usize,
-  content_length: Option<Result<u64, ()>>,
+  refusal: Option<Refusal>,
+  underscored: bool,
+  dropped: u64,
+  content_length: Option<u64>,
+  cookies: u32,
+  host: bool,
 }
 
 /// Builds a request's headers as its block is read: the pseudo-headers in the order the
 /// connection manager expects, then the rest as they came, with the cookies joined at the end.
+/// Each field is checked as nghttp2 checks it and then as Envoy's codec does, and what the first
+/// of them the block is refused for is kept: nothing after it counts.
 struct RequestSink<'a> {
   headers: HeaderMap,
   pseudo: &'a mut Vec<u8>,
@@ -2063,9 +2248,12 @@ struct RequestSink<'a> {
   order: SmallVec<[usize; 5]>,
   /// A regular header came, so the pseudo-headers are in `headers`.
   regular: bool,
-  malformed: bool,
-  size: usize,
-  content_length: Option<Result<u64, ()>>,
+  refusal: Option<Refusal>,
+  limits: Limits,
+  cookie_count: usize,
+  content_length: Option<u64>,
+  /// A `host` header came.
+  host: bool,
   /// The protocol an extended `CONNECT` upgrades to.
   upgrade: Option<(usize, usize)>,
   allow_connect: bool,
@@ -2073,97 +2261,87 @@ struct RequestSink<'a> {
 
 impl RequestSink<'_> {
   fn field(&mut self, name: &[u8], value: &[u8]) {
-    self.size += name.len() + value.len() + 32;
-    if self.malformed {
-      return;
+    if self.refusal.is_none() {
+      self.refusal = self.take(name, value).err();
     }
+  }
+
+  fn take(&mut self, name: &[u8], value: &[u8]) -> Result<(), Refusal> {
     if name.first() == Some(&b':') {
-      let slot = match name {
-        b":method" => METHOD,
-        b":scheme" => SCHEME,
-        b":authority" => AUTHORITY,
-        b":path" => PATH,
-        b":protocol" => PROTOCOL,
-        _ => {
-          self.malformed = true;
-          return;
-        },
+      // `nghttp2_http_on_header`: its value, and that it comes once, with a value, before the
+      // regular headers.
+      let (slot, valid) = match name {
+        b":method" => (METHOD, valid_method(value)),
+        b":scheme" => (SCHEME, valid_scheme(value)),
+        b":authority" => (AUTHORITY, valid_authority(value)),
+        b":path" => (PATH, valid_path(value)),
+        b":protocol" => (
+          PROTOCOL,
+          self.allow_connect && valid_value(value) && value.iter().any(|b| !b" \t".contains(b)),
+        ),
+        _ => return Err(Refusal::Field),
       };
-      if self.regular || self.spans[slot].is_some() {
-        self.malformed = true;
-        return;
+      if !valid || self.regular || self.spans[slot].is_some() || value.is_empty() {
+        return Err(Refusal::Field);
       }
       self.spans[slot] = Some((self.pseudo.len(), value.len()));
       self.order.push(slot);
       self.pseudo.extend_from_slice(value);
-      return;
+      self.limits.count += 1;
+      self.limits.bytes += name.len() + value.len();
+      return self.limits.check(self.cookie_count, self.cookies.len());
+    }
+    let valid = if name == b"host" {
+      valid_authority(value)
+    } else {
+      valid_value(value)
+    };
+    if !valid_name(name) || !valid {
+      return Err(Refusal::Field);
     }
     if !self.regular {
       self.regular = true;
-      self.pseudo_headers();
-      if self.malformed {
-        return;
+      self.place_pseudo();
+    }
+    check_regular(name, value, &mut self.host, &mut self.content_length)?;
+    if name == b"host" {
+      if self.spans[AUTHORITY].is_some() {
+        // Envoy's codec drops a `host` beside `:authority`, and counts it still.
+        self.limits.count += 1;
+        self.limits.bytes += name.len() + value.len();
+      } else {
+        self.headers.add(b":authority", value);
+        self.limits.count += 1;
+        self.limits.bytes += b":authority".len() + value.len();
       }
+    } else if !self.limits.underscore(name)? {
+      return Ok(());
+    } else if name == b"cookie" {
+      if !self.cookies.is_empty() {
+        self.cookies.extend_from_slice(b"; ");
+      }
+      self.cookies.extend_from_slice(value);
+      self.cookie_count += 1;
+    } else {
+      let before = self.headers.len();
+      self.limits.bytes += self.headers.add_request_header_sized(name, value);
+      self.limits.count += self.headers.len() - before;
     }
-    if CONNECTION_HEADERS.contains(&name)
-      || (name == b"te" && value != b"trailers")
-      || !valid_name(name)
-      || !valid_value(value)
-    {
-      self.malformed = true;
-      return;
-    }
-    match name {
-      b"cookie" => {
-        if !self.cookies.is_empty() {
-          self.cookies.extend_from_slice(b"; ");
-        }
-        self.cookies.extend_from_slice(value);
-      },
-      b"host" if self.spans[AUTHORITY].is_none() => self.headers.add(b":authority", value),
-      _ => {
-        if name == b"content-length" {
-          let n = parse_u64(value);
-          self.content_length = match (self.content_length, n) {
-            (None, Some(n)) => Some(Ok(n)),
-            (Some(Ok(a)), Some(b)) if a == b => Some(Ok(a)),
-            _ => Some(Err(())),
-          };
-        }
-        self.headers.add(name, value);
-      },
-    }
+    self.limits.check(self.cookie_count, self.cookies.len())
   }
 
   fn span(&self, slot: usize) -> Option<&[u8]> {
     self.spans[slot].map(|(at, len)| &self.pseudo[at .. at + len])
   }
 
-  /// Checks the pseudo-headers as `h2` does, and puts them first in `headers`, in the order they
-  /// came, as Envoy's codec has them.
-  fn pseudo_headers(&mut self) {
-    let Some(method) = self.span(METHOD) else {
-      self.malformed = true;
-      return;
-    };
-    let connect = method == b"CONNECT";
-    let protocol = self.span(PROTOCOL);
-    let ok = valid_method(method)
-      && (protocol.is_none() || (connect && self.allow_connect))
-      && match self.span(SCHEME) {
-        Some(s) => !(connect && protocol.is_none()) && valid_scheme(s),
-        None => connect && protocol.is_none(),
-      }
-      && self.span(AUTHORITY).is_none_or(valid_authority)
-      && match self.span(PATH) {
-        Some(p) => !(connect && protocol.is_none()) && !p.is_empty() && path_of(p).is_some(),
-        None => connect && protocol.is_none(),
-      };
-    if !ok {
-      self.malformed = true;
-      return;
-    }
-    let upgrade = protocol.filter(|p| *p != b"bytestream").is_some();
+  /// Puts the pseudo-headers first in `headers`, in the order they came, as Envoy's codec has
+  /// them.
+  fn place_pseudo(&mut self) {
+    let connect = self.span(METHOD) == Some(b"CONNECT");
+    let upgrade = self
+      .span(PROTOCOL)
+      .filter(|p| *p != b"bytestream")
+      .is_some();
     if upgrade {
       self.upgrade = self.spans[PROTOCOL];
     }
@@ -2179,22 +2357,49 @@ impl RequestSink<'_> {
         SCHEME => headers.add(b":scheme", value),
         AUTHORITY => headers.add(b":authority", value),
         PROTOCOL if !upgrade => headers.add(b":protocol", value),
-        PATH => {
-          if let Some(p) = path_of(value).filter(|p| upgrade || !connect || *p != b"/") {
-            headers.add(b":path", p);
-          }
-        },
+        PATH if upgrade || !connect || value != b"/" => headers.add(b":path", value),
         _ => {},
       }
     }
     *self.pseudo = pseudo;
   }
 
-  fn finish(mut self) -> Request {
-    if !self.regular && !self.malformed {
-      self.pseudo_headers();
+  /// `nghttp2_http_on_request_headers`: whether the block is a request.
+  fn is_request(&self) -> bool {
+    let has = |slot: usize| self.spans[slot].is_some();
+    let method = self.span(METHOD);
+    let connect = method == Some(b"CONNECT");
+    if connect && !has(PROTOCOL) {
+      return !has(SCHEME) && !has(PATH) && has(AUTHORITY);
     }
-    if !self.malformed {
+    let http = self
+      .span(SCHEME)
+      .is_some_and(|s| s.eq_ignore_ascii_case(b"http") || s.eq_ignore_ascii_case(b"https"));
+    let path = self.span(PATH).unwrap_or_default();
+    has(METHOD)
+      && has(SCHEME)
+      && has(PATH)
+      && (has(AUTHORITY) || self.host)
+      && (!has(PROTOCOL) || (connect && has(AUTHORITY)))
+      && (!http || path.first() == Some(&b'/') || (method == Some(b"OPTIONS") && path == b"*"))
+  }
+
+  fn finish(mut self, end_stream: bool) -> Request {
+    if self.refusal.is_none() {
+      let connect = self.span(METHOD) == Some(b"CONNECT") && self.spans[PROTOCOL].is_none();
+      if connect {
+        // nghttp2 holds a `CONNECT` to no `content-length`.
+        self.content_length = None;
+      }
+      // `nghttp2_http_on_remote_end_stream`: a request that ends with its headers has no body.
+      if !self.is_request() || (end_stream && self.content_length.is_some_and(|n| n > 0)) {
+        self.refusal = Some(Refusal::Message);
+      }
+    }
+    if self.refusal.is_none() {
+      if !self.regular {
+        self.place_pseudo();
+      }
       if !self.cookies.is_empty() {
         self.headers.add(b"cookie", self.cookies);
       }
@@ -2207,9 +2412,12 @@ impl RequestSink<'_> {
     }
     Request {
       headers: self.headers,
-      malformed: self.malformed,
-      size: self.size,
+      refusal: self.refusal,
+      underscored: self.limits.underscored,
+      dropped: self.limits.dropped,
       content_length: self.content_length,
+      cookies: self.cookie_count as u32,
+      host: self.host,
     }
   }
 }
@@ -2221,26 +2429,53 @@ fn parse_u64(v: &[u8]) -> Option<u64> {
   Some(v.iter().fold(0u64, |n, d| n * 10 + u64::from(d - b'0')))
 }
 
-/// Builds the trailers of a request as their block is read.
+/// Builds the trailers of a request as their block is read, each field checked as a request's
+/// headers are.
 struct TrailerSink {
   headers: HeaderMap,
-  malformed: bool,
-  size: usize,
+  cookies: Vec<u8>,
+  refusal: Option<Refusal>,
+  limits: Limits,
+  /// The `cookie` headers of the request and of its trailers: Envoy's codec counts both.
+  cookie_count: usize,
+  /// The request had a `host` header, or the trailers have one.
+  host: bool,
+  /// The request's `content-length`, or the trailers'.
+  content_length: Option<u64>,
 }
 
 impl TrailerSink {
   fn field(&mut self, name: &[u8], value: &[u8]) {
-    self.size += name.len() + value.len() + 32;
-    if name.first() == Some(&b':')
-      || CONNECTION_HEADERS.contains(&name)
-      || (name == b"te" && value != b"trailers")
-      || !valid_name(name)
-      || !valid_value(value)
-    {
-      self.malformed = true;
-      return;
+    if self.refusal.is_none() {
+      self.refusal = self.take(name, value).err();
     }
-    self.headers.add(name, value);
+  }
+
+  fn take(&mut self, name: &[u8], value: &[u8]) -> Result<(), Refusal> {
+    let valid = if name == b"host" {
+      valid_authority(value)
+    } else {
+      valid_value(value)
+    };
+    if !valid_name(name) || !valid {
+      return Err(Refusal::Field);
+    }
+    check_regular(name, value, &mut self.host, &mut self.content_length)?;
+    if !self.limits.underscore(name)? {
+      return Ok(());
+    }
+    if name == b"cookie" {
+      if !self.cookies.is_empty() {
+        self.cookies.extend_from_slice(b"; ");
+      }
+      self.cookies.extend_from_slice(value);
+      self.cookie_count += 1;
+    } else {
+      self.headers.add(name, value);
+      self.limits.count += 1;
+      self.limits.bytes += name.len() + value.len();
+    }
+    self.limits.check(self.cookie_count, self.cookies.len())
   }
 }
 
@@ -2394,6 +2629,32 @@ mod tests {
     (":authority", "h"),
     (":path", "/"),
   ];
+
+  const FIELD: &str = "http2.invalid.header.field";
+  const MESSAGE: &str = "http2.violation.of.messaging.rule";
+
+  /// A codec that resets the stream of a request that is not valid HTTP.
+  fn lenient() -> Raw {
+    Raw::with(&Http2Settings {
+      stream_error_on_invalid_http_message: true,
+      ..Default::default()
+    })
+  }
+
+  /// What the codec says of a header block it refuses: the details, then the stream's reset.
+  fn refused(stream: u32, new: bool, details: &'static str, remote: bool) -> [Http2Event; 2] {
+    [
+      Http2Event::Details {
+        stream: StreamId::from(stream),
+        new,
+        details: Some(details),
+      },
+      Http2Event::Reset {
+        stream: StreamId::from(stream),
+        remote,
+      },
+    ]
+  }
 
   /// A client that writes raw frames.
   struct Raw {
@@ -3065,27 +3326,54 @@ mod tests {
       }]
     );
     // None at all.
-    let mut r = Raw::new();
+    let mut r = lenient();
     r.request(1, &cl("3"), true);
     assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
-    assert!(r.events().is_empty());
+    assert_eq!(r.events(), refused(1, true, MESSAGE, false));
     // Trailers before all of it.
-    let mut r = Raw::new();
+    let mut r = lenient();
     r.request(1, &cl("3"), false);
     r.send(&frame(DATA, 0, 1, b"ab"));
+    r.events();
     r.request(1, &[("x-t", "1")], true);
     assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
-    // Two that differ.
-    let mut h = cl("3");
-    h.push(("content-length", "4"));
-    let mut r = Raw::new();
-    r.request(1, &h, false);
-    assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
-    assert!(r.events().is_empty());
+    assert_eq!(r.events(), refused(1, false, MESSAGE, false));
+    // Two, which nghttp2 takes neither the same nor different.
+    for second in ["3", "4"] {
+      let mut h = cl("3");
+      h.push(("content-length", second));
+      let mut r = lenient();
+      r.request(1, &h, false);
+      assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
+      assert_eq!(r.events(), refused(1, true, FIELD, false));
+    }
     // Not a number.
-    let mut r = Raw::new();
-    r.request(1, &cl("x"), false);
+    for bad in ["x", "", "+3", "3,3", "99999999999999999999"] {
+      let mut r = lenient();
+      r.request(1, &cl(bad), false);
+      assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR), "{bad}");
+      assert_eq!(r.events(), refused(1, true, FIELD, false), "{bad}");
+    }
+    // The trailers' own, of a request that had none.
+    for (length, ok) in [("2", true), ("3", false)] {
+      let mut r = lenient();
+      r.request(1, POST, false);
+      r.send(&frame(DATA, 0, 1, b"ab"));
+      r.events();
+      r.request(1, &[("content-length", length)], true);
+      assert_eq!(rst(&r.out(), 1).is_none(), ok, "{length}");
+      if !ok {
+        assert_eq!(r.events(), refused(1, false, MESSAGE, false));
+      }
+    }
+    // A second in the trailers.
+    let mut r = lenient();
+    r.request(1, &cl("2"), false);
+    r.send(&frame(DATA, 0, 1, b"ab"));
+    r.events();
+    r.request(1, &[("content-length", "2")], true);
     assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
+    assert_eq!(r.events(), refused(1, false, FIELD, false));
     // All of it.
     let mut r = Raw::new();
     r.request(1, &cl("3"), false);
@@ -3096,98 +3384,382 @@ mod tests {
   }
 
   #[test]
-  fn malformed_requests_are_reset_without_a_word() {
-    let cases: &[&[(&str, &str)]] = &[
-      &[(":scheme", "http"), (":path", "/")],
-      &[(":method", "GET"), (":scheme", "http"), (":path", "")],
-      &[(":method", "GET"), (":path", "/")],
-      &[(":method", "GET"), (":scheme", "http")],
-      &[
-        (":method", "GET"),
-        (":scheme", "http"),
-        (":path", "/"),
-        (":status", "200"),
-      ],
-      &[
-        (":method", "GET"),
-        (":scheme", "http"),
-        (":path", "/"),
-        (":method", "GET"),
-      ],
-      &[
-        (":method", "GET"),
-        (":scheme", "http"),
-        ("a", "b"),
-        (":path", "/"),
-      ],
-      &[
-        (":method", "GET"),
-        (":scheme", "http"),
-        (":path", "/"),
-        ("A", "b"),
-      ],
-      &[
-        (":method", "GET"),
-        (":scheme", "http"),
-        (":path", "/"),
-        ("connection", "close"),
-      ],
-      &[
-        (":method", "GET"),
-        (":scheme", "http"),
-        (":path", "/"),
-        ("te", "gzip"),
-      ],
-      &[
-        (":method", "GET"),
-        (":scheme", "http"),
-        (":path", "/"),
-        ("a", "b\nc"),
-      ],
-      &[(":method", "GET"), (":scheme", "http"), (":path", "/a b")],
-      &[(":method", "GET"), (":scheme", "ht tp"), (":path", "/")],
-      &[
-        (":method", "GET"),
-        (":scheme", "http"),
-        (":authority", "a/b"),
-        (":path", "/"),
-      ],
-      &[(":method", "G T"), (":scheme", "http"), (":path", "/")],
-      &[
-        (":method", "CONNECT"),
-        (":authority", "h:1"),
-        (":path", "/"),
-      ],
-      &[
-        (":method", "CONNECT"),
-        (":scheme", "http"),
-        (":authority", "h:1"),
-      ],
-      &[
-        (":method", "CONNECT"),
-        (":protocol", "websocket"),
-        (":scheme", "http"),
-        (":path", "/"),
-      ],
-      &[
-        (":method", "GET"),
-        (":protocol", "websocket"),
-        (":scheme", "http"),
-        (":path", "/"),
-      ],
+  fn a_request_that_is_not_http_ends_its_connection_or_its_stream() {
+    let cases: &[(&[(&str, &str)], &str)] = &[
+      (
+        &[(":scheme", "http"), (":authority", "h"), (":path", "/")],
+        MESSAGE,
+      ),
+      (
+        &[(":method", "GET"), (":authority", "h"), (":path", "/")],
+        MESSAGE,
+      ),
+      (
+        &[(":method", "GET"), (":scheme", "http"), (":authority", "h")],
+        MESSAGE,
+      ),
+      (
+        &[(":method", "GET"), (":scheme", "http"), (":path", "/")],
+        MESSAGE,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "a"),
+        ],
+        MESSAGE,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "HTTPS"),
+          (":authority", "h"),
+          (":path", "*"),
+        ],
+        MESSAGE,
+      ),
+      (
+        &[
+          (":method", "CONNECT"),
+          (":authority", "h:1"),
+          (":path", "/"),
+        ],
+        MESSAGE,
+      ),
+      (
+        &[
+          (":method", "CONNECT"),
+          (":scheme", "http"),
+          (":authority", "h:1"),
+        ],
+        MESSAGE,
+      ),
+      (&[(":method", "CONNECT")], MESSAGE),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", ""),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", ""),
+          (":path", "/"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+          (":status", "200"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+          (":method", "GET"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          ("a", "b"),
+          (":path", "/"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+          ("A", "b"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+          ("a b", "c"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+          ("connection", "close"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+          ("upgrade", "x"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+          ("te", "gzip"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+          ("a", "b\nc"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+          ("host", "h"),
+          ("host", "h"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+          ("host", "a@h"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/a b"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "ht tp"),
+          (":authority", "h"),
+          (":path", "/"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "GET"),
+          (":scheme", "http"),
+          (":authority", "a/b"),
+          (":path", "/"),
+        ],
+        FIELD,
+      ),
+      (
+        &[
+          (":method", "G T"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+        ],
+        FIELD,
+      ),
+      // No peer is told that `:protocol` is taken.
+      (
+        &[
+          (":method", "CONNECT"),
+          (":protocol", "websocket"),
+          (":scheme", "http"),
+          (":authority", "h"),
+          (":path", "/"),
+        ],
+        FIELD,
+      ),
     ];
-    for (i, case) in cases.iter().enumerate() {
+    for (i, (case, details)) in cases.iter().enumerate() {
+      // Its connection, of which the peer is told nothing: Envoy's codec writes no `GOAWAY`.
       let mut r = Raw::new();
       r.request(1, case, true);
+      assert!(r.out().is_empty(), "case {i}");
+      assert_eq!(
+        r.events(),
+        [
+          Http2Event::Details {
+            stream: 1,
+            new: true,
+            details: Some(details)
+          },
+          Http2Event::Error { protocol: true },
+        ],
+        "case {i}"
+      );
+      assert!(r.server.is_closed(), "case {i}");
+      assert_eq!(r.server.take_counts().rx_messaging_error, 1, "case {i}");
+      // Its stream, if the configuration says so, and the connection goes on.
+      let mut r = lenient();
+      r.request(1, case, true);
       assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR), "case {i}");
-      assert!(r.events().is_empty(), "case {i}");
-      // The connection goes on.
+      assert_eq!(r.events(), refused(1, true, details, false), "case {i}");
+      assert_eq!(r.server.take_counts().rx_messaging_error, 1, "case {i}");
       r.request(3, GET, true);
       assert!(
         matches!(r.events()[..], [Http2Event::Headers { stream: 3, .. }]),
         "case {i}"
       );
     }
+  }
+
+  #[test]
+  fn a_request_is_taken_as_nghttp2_takes_one() {
+    let cases: &[&[(&str, &str)]] = &[
+      &[
+        (":method", "get"),
+        (":scheme", "http"),
+        (":authority", "h"),
+        (":path", "/"),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "ftp"),
+        (":authority", "h"),
+        (":path", "a"),
+      ],
+      &[
+        (":method", "OPTIONS"),
+        (":scheme", "http"),
+        (":authority", "h"),
+        (":path", "*"),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":authority", "h"),
+        (":path", "/a#b\u{e9}"),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":authority", "h"),
+        (":path", "/"),
+        ("te", "Trailers"),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":authority", "h"),
+        (":path", "/"),
+        ("a", " b\tc\u{e9} "),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":authority", "h"),
+        (":path", "/"),
+        ("a", ""),
+      ],
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        ("host", "h"),
+      ],
+      &[
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":authority", "h"),
+        (":path", "/"),
+        ("content-length", "0"),
+      ],
+      // A `CONNECT` is held to no `content-length`.
+      &[
+        (":method", "CONNECT"),
+        (":authority", "h:1"),
+        ("content-length", "3"),
+      ],
+    ];
+    for (i, case) in cases.iter().enumerate() {
+      let mut r = Raw::new();
+      r.request(1, case, true);
+      assert!(
+        matches!(r.events()[..], [Http2Event::Headers { stream: 1, .. }]),
+        "case {i}"
+      );
+    }
+  }
+
+  #[test]
+  fn what_a_block_is_refused_for_first_is_what_ends_it() {
+    let settings = Http2Settings {
+      max_headers_count: 5,
+      ..Default::default()
+    };
+    // A header too many, then a field that is not HTTP: the stream's own error.
+    let mut r = Raw::with(&settings);
+    let mut h = GET.to_vec();
+    h.extend([("a", "1"), ("b", "2"), ("C", "3")]);
+    r.request(1, &h, true);
+    assert_eq!(rst(&r.out(), 1), Some(INTERNAL_ERROR));
+    assert_eq!(r.events(), refused(1, true, "http2.too_many_headers", true));
+    // The field first: the connection's.
+    let mut r = Raw::with(&settings);
+    let mut h = GET.to_vec();
+    h.extend([("C", "3"), ("a", "1"), ("b", "2")]);
+    r.request(1, &h, true);
+    assert!(r.out().is_empty());
+    assert!(r.server.is_closed());
+    // A header too many of a request that is none: the header's.
+    let mut r = Raw::with(&settings);
+    r.request(
+      1,
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":authority", "h"),
+        ("a", "1"),
+        ("b", "2"),
+        ("c", "3"),
+      ],
+      true,
+    );
+    assert_eq!(rst(&r.out(), 1), Some(INTERNAL_ERROR));
   }
 
   #[test]
@@ -3226,7 +3798,7 @@ mod tests {
       })
       .collect();
     let want: Vec<(String, String)> = [
-      (":path", "/a?b"),
+      (":path", "/a?b#frag"),
       (":authority", "h"),
       (":scheme", "https"),
       (":method", "GET"),
@@ -3410,38 +3982,288 @@ mod tests {
   }
 
   #[test]
-  fn headers_too_large_are_answered_with_431() {
-    let mut r = Raw::with(&Http2Settings {
+  fn headers_over_a_limit_reset_their_stream() {
+    let settings = Http2Settings {
       max_header_list_size: 1000,
+      max_headers_count: 6,
+      ..Default::default()
+    };
+    // The bytes of the names and the values: `GET`'s are 43.
+    let own = GET.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+    for (extra, ok) in [(1000, true), (1001, false)] {
+      let mut r = Raw::with(&settings);
+      let big = "a".repeat(extra - own - 1);
+      let mut h = GET.to_vec();
+      h.push(("x", &big));
+      r.request(1, &h, true);
+      assert_eq!(rst(&r.out(), 1), (!ok).then_some(INTERNAL_ERROR), "{extra}");
+      let events = r.events();
+      if ok {
+        assert!(matches!(events[..], [Http2Event::Headers { .. }]));
+        continue;
+      }
+      assert_eq!(
+        events,
+        refused(1, true, "http2.header_list_size_too_large", true)
+      );
+      assert_eq!(r.server.take_counts().header_list_size_too_large, 1);
+      // The connection goes on.
+      r.request(3, GET, true);
+      assert!(matches!(r.events()[..], [Http2Event::Headers { .. }]));
+    }
+    // How many there are, the pseudo-headers too.
+    for (extra, ok) in [(2, true), (3, false)] {
+      let mut r = Raw::with(&settings);
+      let mut h = GET.to_vec();
+      h.extend([("a", "1"), ("b", "2"), ("c", "3")].iter().take(extra));
+      r.request(1, &h, true);
+      assert_eq!(rst(&r.out(), 1), (!ok).then_some(INTERNAL_ERROR), "{extra}");
+      if !ok {
+        assert_eq!(r.events(), refused(1, true, "http2.too_many_headers", true));
+        assert_eq!(r.server.take_counts().header_overflow, 1);
+      }
+    }
+    // A cookie counts though it joins the others, for its value alone, and one of a header
+    // Envoy keeps a single value of counts once.
+    for (pairs, ok) in [
+      (&[("cookie", "a"), ("cookie", "b")][..], true),
+      (
+        &[("cookie", "a"), ("cookie", "b"), ("cookie", "c")][..],
+        false,
+      ),
+      (
+        &[
+          ("accept", "a"),
+          ("accept", "b"),
+          ("accept", "c"),
+          ("x", "1"),
+        ][..],
+        true,
+      ),
+      (&[("x", "a"), ("x", "b"), ("x", "c")][..], false),
+    ] {
+      let mut r = Raw::with(&settings);
+      let mut h = GET.to_vec();
+      h.extend(pairs);
+      r.request(1, &h, true);
+      assert_eq!(
+        rst(&r.out(), 1),
+        (!ok).then_some(INTERNAL_ERROR),
+        "{pairs:?}"
+      );
+    }
+    let mut r = Raw::with(&settings);
+    let big = "a".repeat(1000 - own);
+    let mut h = GET.to_vec();
+    h.push(("cookie", &big));
+    r.request(1, &h, true);
+    assert_eq!(rst(&r.out(), 1), None);
+    // A `host` beside `:authority` is dropped, and counts.
+    let mut r = Raw::with(&settings);
+    let mut h = GET.to_vec();
+    h.extend([("host", "other"), ("a", "1")]);
+    r.request(1, &h, true);
+    let events = r.events();
+    let [Http2Event::Headers { headers, .. }] = &events[..] else {
+      panic!("{events:?}");
+    };
+    assert_eq!(headers.get(b":authority"), Some(&b"h"[..]));
+    assert_eq!(headers.get(b"host"), None);
+    let mut h = GET.to_vec();
+    h.extend([("host", "other"), ("a", "1"), ("b", "2")]);
+    r.request(3, &h, true);
+    assert_eq!(rst(&r.out(), 3), Some(INTERNAL_ERROR));
+    // Trailers have the limits to themselves, but for the request's cookies.
+    for (request, trailers, ok) in [
+      (&[][..], 6, true),
+      (&[][..], 7, false),
+      (&[("cookie", "a")][..], 5, false),
+    ] {
+      let mut r = Raw::with(&settings);
+      let mut h = POST.to_vec();
+      h.extend(request);
+      r.request(1, &h, false);
+      r.events();
+      let names = ["a", "b", "c", "d", "e", "f"];
+      let mut t: Vec<(&str, &str)> = names.iter().take(trailers).map(|n| (*n, "1")).collect();
+      if trailers > names.len() || !request.is_empty() {
+        t.push(("cookie", "z"));
+      }
+      r.request(1, &t, true);
+      assert_eq!(
+        rst(&r.out(), 1),
+        (!ok).then_some(INTERNAL_ERROR),
+        "{trailers}"
+      );
+      if !ok {
+        assert_eq!(
+          r.events(),
+          refused(1, false, "http2.too_many_headers", true)
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn a_name_with_an_underscore_is_dropped_or_ends_its_stream_if_the_configuration_says_so() {
+    let with = |underscores| {
+      Raw::with(&Http2Settings {
+        underscores,
+        ..Default::default()
+      })
+    };
+    let mut h = GET.to_vec();
+    h.extend([("x_a", "1"), ("x-b", "2"), ("x_c", "3")]);
+    let trailers = [("t_a", "1"), ("t-b", "2")];
+    // Allowed.
+    let mut r = with(UnderscoreAction::Allow);
+    r.request(1, &h, true);
+    let events = r.events();
+    let [Http2Event::Headers { headers, .. }] = &events[..] else {
+      panic!("{events:?}");
+    };
+    assert_eq!(headers.get(b"x_a"), Some(&b"1"[..]));
+    // Dropped, of which the stream keeps the details.
+    let mut r = with(UnderscoreAction::Drop);
+    r.request(1, &h, false);
+    let events = r.events();
+    let [Http2Event::Headers { headers, .. }, details] = &events[..] else {
+      panic!("{events:?}");
+    };
+    assert_eq!(headers.get(b"x_a"), None);
+    assert_eq!(headers.get(b"x_c"), None);
+    assert_eq!(headers.get(b"x-b"), Some(&b"2"[..]));
+    assert_eq!(
+      *details,
+      Http2Event::Details {
+        stream: 1,
+        new: false,
+        details: Some(UNDERSCORE)
+      }
+    );
+    assert_eq!(r.server.take_counts().dropped_headers_with_underscores, 2);
+    r.request(1, &trailers, true);
+    assert_eq!(
+      r.events(),
+      [
+        Http2Event::Details {
+          stream: 1,
+          new: false,
+          details: Some(UNDERSCORE)
+        },
+        Http2Event::Trailers {
+          stream: 1,
+          trailers: map(&[("t-b", "2")])
+        },
+      ]
+    );
+    assert_eq!(r.server.take_counts().dropped_headers_with_underscores, 1);
+    // One that is dropped counts toward no limit.
+    let mut r = Raw::with(&Http2Settings {
+      underscores: UnderscoreAction::Drop,
+      max_headers_count: 5,
       ..Default::default()
     });
-    let big = "a".repeat(1000);
-    let mut h = GET.to_vec();
-    h.push(("x", &big));
     r.request(1, &h, true);
-    let out = r.out();
-    assert_eq!(out[0].kind, HEADERS);
-    assert_eq!(out[0].flags, END_STREAM | END_HEADERS);
-    let mut d = Decoder::new(4096);
-    let mut status = Vec::new();
-    d.decode(&out[0].payload, |_, v| status = v.to_vec())
-      .unwrap();
-    assert_eq!(status, b"431");
-    assert_eq!(rst(&out, 1), Some(PROTOCOL_ERROR));
-    assert!(r.events().is_empty());
+    assert_eq!(rst(&r.out(), 1), None);
+    // The stream ends.
+    let mut r = with(UnderscoreAction::Reject);
+    r.request(1, &h, true);
+    assert_eq!(rst(&r.out(), 1), Some(INTERNAL_ERROR));
+    assert_eq!(r.events(), refused(1, true, UNDERSCORE, true));
+    assert_eq!(
+      r.server
+        .take_counts()
+        .requests_rejected_with_underscores_in_headers,
+      1
+    );
+    r.request(3, POST, false);
+    r.events();
+    r.request(3, &trailers, true);
+    assert_eq!(rst(&r.out(), 3), Some(INTERNAL_ERROR));
+    assert_eq!(r.events(), refused(3, false, UNDERSCORE, true));
+  }
+
+  #[test]
+  fn a_name_or_a_value_longer_than_nghttp2_takes_ends_the_connection() {
+    let settings = Http2Settings {
+      max_header_list_size: 1 << 20,
+      ..Default::default()
+    };
+    let value = |n: usize| {
+      let mut r = Raw::with(&settings);
+      // Of a byte that Huffman coding makes longer: it is the bytes in the block that count.
+      let big = "~".repeat(n);
+      let mut h = GET.to_vec();
+      h.push(("x", &big));
+      let block = r.block(&h);
+      assert!(block.len() > n);
+      let mut frames = Vec::new();
+      for (i, piece) in block.chunks(16_384).enumerate() {
+        let last = (i + 1) * 16_384 >= block.len();
+        frames.extend(frame(
+          if i == 0 { HEADERS } else { CONTINUATION },
+          if last { END_HEADERS } else { 0 } | if i == 0 { END_STREAM } else { 0 },
+          1,
+          piece,
+        ));
+      }
+      r.send(&frames);
+      r
+    };
+    let mut r = value(65_536);
+    assert_eq!(goaway(&r.out()), None);
+    assert!(matches!(r.events()[..], [Http2Event::Headers { .. }]));
+    // The stream is the connection manager's, with none of its headers.
+    let mut r = value(65_537);
+    assert_eq!(goaway(&r.out()), Some(COMPRESSION_ERROR));
+    assert_eq!(
+      r.events()[0],
+      Http2Event::Details {
+        stream: 1,
+        new: true,
+        details: None
+      }
+    );
   }
 
   #[test]
   fn trailers_must_end_the_stream_without_pseudo_headers() {
-    for (trailers, end) in [
-      (&[("x-t", "1")][..], false),
-      (&[(":path", "/")][..], true),
-      (&[("connection", "x")][..], true),
+    for (trailers, end, details) in [
+      (&[("x-t", "1")][..], false, MESSAGE),
+      (&[(":path", "/")][..], true, FIELD),
+      (&[("connection", "x")][..], true, FIELD),
+      (&[("X", "x")][..], true, FIELD),
     ] {
+      // The connection ends, with not a word for the peer.
       let mut r = Raw::new();
       r.request(1, POST, false);
+      r.events();
+      r.request(1, trailers, end);
+      assert!(r.out().is_empty(), "{trailers:?}");
+      assert_eq!(
+        r.events(),
+        [
+          Http2Event::Details {
+            stream: 1,
+            new: false,
+            details: Some(details)
+          },
+          Http2Event::Error { protocol: true },
+        ],
+        "{trailers:?}"
+      );
+      // Or the stream.
+      let mut r = lenient();
+      r.request(1, POST, false);
+      r.events();
       r.request(1, trailers, end);
       assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR), "{trailers:?}");
+      assert_eq!(
+        r.events(),
+        refused(1, false, details, false),
+        "{trailers:?}"
+      );
     }
     let mut r = Raw::new();
     r.request(1, POST, false);
@@ -4297,43 +5119,30 @@ mod tests {
   }
 
   #[test]
-  fn a_path_is_taken_as_each_of_its_bytes_is() {
-    // What a byte is to the `http` crate before the query and within it.
-    let taken = |b: u8, query: bool| match b {
-      0x7f ..= 0xff => true,
-      0x21 | 0x24 ..= 0x3b | 0x3d | 0x40 ..= 0x5f | 0x61 ..= 0x7a | 0x7c | 0x7e => true,
-      b'"' | b'{' | b'}' => true,
-      b'?' => true,
-      0x3c | 0x3e | 0x60 => query,
-      _ => false,
-    };
+  fn a_pseudo_header_is_taken_as_nghttp2_takes_its_bytes() {
+    // `nghttp2_check_path`: all but spaces and control characters, a fragment's `#` too.
     for b in 0 ..= 255u8 {
-      for query in [false, true] {
-        let mut path = if query {
-          b"/p?q".to_vec()
-        } else {
-          b"/p".to_vec()
-        };
-        path.push(b);
-        path.extend_from_slice(b"z?y");
-        let expected = if b == b'#' {
-          Some(&path[.. path.len() - 4])
-        } else if taken(b, query) && std::str::from_utf8(&path).is_ok() {
-          Some(&path[..])
-        } else {
-          None
-        };
-        assert_eq!(path_of(&path), expected, "{b:#x} {query}");
-      }
+      assert_eq!(valid_path(&[b'/', b]), b > 0x20 && b != 0x7f, "{b:#x}");
     }
-    // High bytes are taken as UTF-8, up to a fragment.
-    assert_eq!(
-      path_of("/caf\u{e9}?\u{e9}".as_bytes()),
-      Some("/caf\u{e9}?\u{e9}".as_bytes())
-    );
-    assert_eq!(path_of(b"/a#\xff"), Some(&b"/a"[..]));
-    assert_eq!(path_of(b"/a\xff#"), None);
-    assert_eq!(path_of(b""), Some(&b""[..]));
+    assert!(valid_path(b""));
+    // `nghttp2_check_authority`, which leaves `@` and `/` out.
+    for b in 0 ..= 255u8 {
+      let taken = b.is_ascii_alphanumeric() || b"!$%&'()*+,-.:;=[]_~".contains(&b);
+      assert_eq!(valid_authority(&[b'a', b]), taken, "{b:#x}");
+    }
+    // `nghttp2_check_method`: a token, of either case.
+    for b in 0 ..= 255u8 {
+      let taken = b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+      assert_eq!(valid_method(&[b'G', b]), taken, "{b:#x}");
+    }
+    assert!(!valid_method(b""));
+    // RFC 3986's scheme.
+    for scheme in [&b"http"[..], b"HTTPS", b"a+b-c.1"] {
+      assert!(valid_scheme(scheme));
+    }
+    for scheme in [&b""[..], b"1http", b"ht tp", b"http:", b"+a"] {
+      assert!(!valid_scheme(scheme));
+    }
   }
 
   /// A header block at random: mostly a request's, well formed or nearly.
@@ -4665,6 +5474,17 @@ mod tests {
         initial_connection_window_size: one(rnd, &[1000, 65_535, 24 << 20, 24 << 20, 24 << 20]),
         hpack_table_size: one(rnd, &[0, 100, 4096, 4096]),
         max_header_list_size: one(rnd, &[100, 60 * 1024, 60 * 1024]),
+        max_headers_count: one(rnd, &[3, 100, 100]),
+        underscores: one(
+          rnd,
+          &[
+            UnderscoreAction::Allow,
+            UnderscoreAction::Allow,
+            UnderscoreAction::Drop,
+            UnderscoreAction::Reject,
+          ],
+        ),
+        stream_error_on_invalid_http_message: round % 2 == 0,
         allow_connect: round % 3 == 0,
         keepalive: None,
         max_empty_frames: one(rnd, &[1, 1, 100]),
@@ -4715,7 +5535,7 @@ mod tests {
             Http2Event::Data { .. } => bodies += 1,
             Http2Event::Reset { .. } => resets += 1,
             Http2Event::Error { .. } | Http2Event::Flood { .. } => errors += 1,
-            Http2Event::Trailers { .. } => {},
+            Http2Event::Trailers { .. } | Http2Event::Details { .. } => {},
           }
         }
         // What a connection manager does, to a stream that may be gone by now.

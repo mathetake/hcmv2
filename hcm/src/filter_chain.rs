@@ -356,6 +356,12 @@ impl FilterChain {
     out
   }
 
+  /// The stream has no request headers and gets no response: Envoy makes no filter chain for it,
+  /// so no filter learns that it completes.
+  pub fn without_filters(&mut self) {
+    self.state.completed = true;
+  }
+
   /// Calls every filter's stream-complete hook once.
   pub fn complete(&mut self) {
     if self.state.completed {

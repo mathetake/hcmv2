@@ -747,6 +747,27 @@ impl Http2Connection {
             }
           }
         },
+        Http2Event::Details {
+          stream,
+          new,
+          details,
+        } => {
+          if new {
+            self.begin_stream(stream);
+          }
+          let index = self.index_of_stream(stream);
+          if let Some(s) = index.and_then(|i| self.streams.get_mut(&i)) {
+            if new {
+              s.connection.on_stream_begin();
+            }
+            if let Some(details) = details {
+              s.connection.set_codec_details(details);
+            }
+          }
+          if let Some(index) = index.filter(|_| new) {
+            self.refresh(index);
+          }
+        },
         Http2Event::Error { protocol: true } => {
           self
             .shared
@@ -801,6 +822,20 @@ impl Http2Connection {
   }
 
   fn start_stream(&mut self, id: StreamId, headers: crate::headers::HeaderMap, end_stream: bool) {
+    self.begin_stream(id);
+    self.stream_event(
+      id,
+      ServerEvent::Headers {
+        stream: id,
+        headers,
+        end_stream,
+      },
+    );
+  }
+
+  /// `newStream`: the connection manager has the stream `id`, which Envoy's has from the first
+  /// frame of its headers.
+  fn begin_stream(&mut self, id: StreamId) {
     let index = self.next_index;
     self.next_index += 1;
     let (spare, actions) = spare_stream().unzip();
@@ -845,14 +880,6 @@ impl Http2Connection {
         .inc(Stat::DownstreamCxMaxRequestsReached);
       self.start_drain();
     }
-    self.stream_event(
-      id,
-      ServerEvent::Headers {
-        stream: id,
-        headers,
-        end_stream,
-      },
-    );
   }
 
   fn stream_event(&mut self, id: StreamId, event: ServerEvent) {
@@ -1723,6 +1750,20 @@ impl Http2Connection {
       (
         Stat::Http2InboundWindowUpdateFramesFlood,
         counts.inbound_window_update_frames_flood,
+      ),
+      (Stat::Http2RxMessagingError, counts.rx_messaging_error),
+      (Stat::Http2HeaderOverflow, counts.header_overflow),
+      (
+        Stat::Http2HeaderListSizeTooLarge,
+        counts.header_list_size_too_large,
+      ),
+      (
+        Stat::Http2DroppedHeadersWithUnderscores,
+        counts.dropped_headers_with_underscores,
+      ),
+      (
+        Stat::Http2RequestsRejectedWithUnderscoresInHeaders,
+        counts.requests_rejected_with_underscores_in_headers,
       ),
     ] {
       if n > 0 {

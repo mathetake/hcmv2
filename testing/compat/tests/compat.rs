@@ -4640,6 +4640,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(flood_cases())
     .chain(outbound_flood_cases())
     .chain(premature_reset_cases())
+    .chain(http2_header_cases())
     .chain(flush_timeout_cases())
     .chain(many_routes_cases())
     .chain(many_policies_cases())
@@ -5642,6 +5643,648 @@ fn h2_get(stream: u32, path: &str) -> Vec<u8> {
   block.extend([0x01, 0x0b]);
   block.extend(b"example.com");
   h2_frame(1, 0x5, stream, &block)
+}
+
+/// A string of a header block, as it is.
+fn h2_string(s: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(s.len() + 4);
+  if s.len() < 127 {
+    out.push(s.len() as u8);
+  } else {
+    out.push(127);
+    let mut n = s.len() - 127;
+    while n >= 128 {
+      out.push((n % 128) as u8 | 0x80);
+      n /= 128;
+    }
+    out.push(n as u8);
+  }
+  out.extend(s);
+  out
+}
+
+/// The fields of a header block, none of them kept in the table.
+fn h2_block(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+  let mut block = Vec::new();
+  for (name, value) in fields {
+    block.push(0x00);
+    block.extend(h2_string(name));
+    block.extend(h2_string(value));
+  }
+  block
+}
+
+/// A header block as a `HEADERS` frame and the `CONTINUATION` frames it takes.
+fn h2_headers(stream: u32, end_stream: bool, block: &[u8]) -> Vec<u8> {
+  let mut pieces = block.chunks(16384).peekable();
+  let mut frames = Vec::new();
+  let mut first = true;
+  while let Some(piece) = pieces.next() {
+    let end_headers = if pieces.peek().is_none() { 0x4 } else { 0 };
+    if first {
+      frames.extend(h2_frame(
+        1,
+        end_headers | u8::from(end_stream),
+        stream,
+        piece,
+      ));
+    } else {
+      frames.extend(h2_frame(9, end_headers, stream, piece));
+    }
+    first = false;
+  }
+  frames
+}
+
+/// A request for `/echo` with `fields` after its pseudo-headers, a `POST` whose body follows or a
+/// `GET`.
+fn h2_request_with(stream: u32, post: bool, fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+  let mut block = vec![if post { 0x83 } else { 0x82 }, 0x86, 0x04, 0x05];
+  block.extend(b"/echo");
+  block.extend([0x01, 0x0b]);
+  block.extend(b"example.com");
+  block.extend(h2_block(fields));
+  h2_headers(stream, !post, &block)
+}
+
+/// What an HTTP/2 client's headers can be that Envoy's codec does not take as they are, and what
+/// it takes that another codec may not.
+fn http2_header_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  // A connection that stays is looked at before it idles out, and one that Envoy closes after
+  // its delay.
+  let soon = |frames: Vec<u8>| {
+    vec![Step::new(&frames)
+      .responses(0)
+      .wait(Duration::from_millis(300))]
+  };
+  let late = |frames: Vec<u8>| {
+    vec![Step::new(&frames)
+      .responses(0)
+      .wait(Duration::from_millis(1500))]
+  };
+  let with = |frames: &[&[u8]]| {
+    let mut all = h2_hello();
+    all.extend(frames.concat());
+    all
+  };
+  let name = |n: String| -> &'static str { Box::leak(n.into_boxed_str()) };
+  type Fields = Vec<(Vec<u8>, Vec<u8>)>;
+  let field = |n: &[u8], v: &[u8]| (n.to_vec(), v.to_vec());
+  let many = |n: usize| -> Fields {
+    (0 .. n)
+      .map(|i| (format!("x-h{i}").into_bytes(), b"v".to_vec()))
+      .collect()
+  };
+  let cookies = |n: usize| -> Fields {
+    (0 .. n)
+      .map(|i| (b"cookie".to_vec(), format!("c{i}=v").into_bytes()))
+      .collect()
+  };
+  let block = |fields: &Fields| -> Vec<u8> {
+    let fields: Vec<(&[u8], &[u8])> = fields.iter().map(|(n, v)| (&n[..], &v[..])).collect();
+    h2_block(&fields)
+  };
+  // A `GET` for `/echo` with `fields` after its pseudo-headers, whose names and values are 52
+  // bytes.
+  let get = |stream: u32, fields: &Fields| {
+    let fields: Vec<(&[u8], &[u8])> = fields.iter().map(|(n, v)| (&n[..], &v[..])).collect();
+    h2_request_with(stream, false, &fields)
+  };
+  // A request of the pseudo-headers given, without `:authority` if it is empty.
+  let request =
+    |method: &[u8], scheme: &[u8], path: &[u8], authority: &[u8], more: &[(&[u8], &[u8])]| {
+      let mut f: Vec<(&[u8], &[u8])> =
+        vec![(b":method", method), (b":scheme", scheme), (b":path", path)];
+      if !authority.is_empty() {
+        f.push((b":authority", authority));
+      }
+      f.extend_from_slice(more);
+      h2_headers(1, true, &h2_block(&f))
+    };
+  let echo = |more: &[(&[u8], &[u8])]| request(b"GET", b"http", b"/echo", b"example.com", more);
+  let trailers = |end_stream: bool, fields: &Fields| h2_headers(1, end_stream, &block(fields));
+  let post_1 = h2_request(1, true);
+  let get_1 = h2_request(1, false);
+  let get_3 = h2_request(3, false);
+  let data = h2_frame(0, 0, 1, b"hi");
+  let upper = |stream: u32| h2_request_with(stream, false, &[(b"X-Up", b"1")]);
+  let no_path = |stream: u32| h2_headers(stream, true, &[0x82, 0x86, 0x01, 0x01, b'h']);
+  let bad_trailers = trailers(true, &vec![field(b"X-T", b"1")]);
+  let open_trailers = trailers(false, &vec![field(b"x-t", b"1")]);
+
+  // What is no HTTP ends the connection, of which the client is told nothing.
+  let mut defaults: Vec<Case> = vec![
+    ("h2_invalid_header", late(with(&[&upper(1)]))),
+    (
+      "h2_invalid_header_with_a_request_going",
+      late(with(&[&post_1, &upper(3)])),
+    ),
+    (
+      "h2_invalid_header_after_a_response",
+      vec![
+        Step::new(&with(&[&get_1]))
+          .responses(0)
+          .wait(Duration::from_millis(300)),
+        Step::new(&upper(3))
+          .responses(0)
+          .wait(Duration::from_millis(1500)),
+      ],
+    ),
+    ("h2_request_without_a_path", late(with(&[&no_path(1)]))),
+    (
+      "h2_request_without_a_path_with_a_request_going",
+      late(with(&[&post_1, &no_path(3)])),
+    ),
+    (
+      "h2_invalid_trailer",
+      late(with(&[&post_1, &data, &bad_trailers])),
+    ),
+    (
+      "h2_trailers_that_do_not_end_the_stream",
+      late(with(&[&post_1, &data, &open_trailers])),
+    ),
+  ];
+  // The first thing a block is refused for is what ends it.
+  let mut count_then_invalid = many(97);
+  count_then_invalid.push(field(b"X-Up", b"1"));
+  let mut invalid_then_count = vec![field(b"X-Up", b"1")];
+  invalid_then_count.extend(many(97));
+  let mut no_path_many = vec![0x82, 0x86, 0x01, 0x01, b'h'];
+  no_path_many.extend(block(&many(98)));
+  defaults.extend([
+    (
+      "h2_too_many_headers_then_an_invalid_one",
+      soon(with(&[&get(1, &count_then_invalid), &get_3])),
+    ),
+    (
+      "h2_invalid_header_then_too_many",
+      late(with(&[&get(1, &invalid_then_count), &get_3])),
+    ),
+    (
+      "h2_too_many_headers_of_a_request_without_a_path",
+      soon(with(&[&h2_headers(1, true, &no_path_many), &get_3])),
+    ),
+    (
+      "h2_thousands_of_headers",
+      soon(with(&[&get(1, &many(5000)), &get_3])),
+    ),
+    // A name or a value that takes more than 64 KiB of a block is an error of the block.
+    (
+      "h2_header_value_longer_than_a_block_takes",
+      late(with(&[
+        &get(1, &vec![field(b"x-big", &[b'a'; 130_000])]),
+        &get_3,
+      ])),
+    ),
+  ]);
+  // The limits: 100 headers, the pseudo-headers and each cookie among them, and 60 KiB of names
+  // and values, of which a cookie's name is none.
+  let limit = |ok: bool, fields: Fields| {
+    if ok {
+      soon(with(&[&get(1, &fields)]))
+    } else {
+      soon(with(&[&get(1, &fields), &get_3]))
+    }
+  };
+  let trailer_limit = |ok: bool, fields: Fields| {
+    if ok {
+      soon(with(&[&post_1, &data, &trailers(true, &fields)]))
+    } else {
+      soon(with(&[&post_1, &data, &trailers(true, &fields), &get_3]))
+    }
+  };
+  let mut cookies_and_headers = cookies(50);
+  cookies_and_headers.extend(many(47));
+  defaults.extend([
+    ("h2_headers_at_the_limit", limit(true, many(96))),
+    ("h2_headers_over_the_limit", limit(false, many(97))),
+    (
+      "h2_header_bytes_at_the_limit",
+      limit(true, vec![field(b"x-big", &[b'a'; 61_383])]),
+    ),
+    (
+      "h2_header_bytes_over_the_limit",
+      limit(false, vec![field(b"x-big", &[b'a'; 61_384])]),
+    ),
+    ("h2_cookies_at_the_limit", limit(true, cookies(96))),
+    ("h2_cookies_over_the_limit", limit(false, cookies(97))),
+    (
+      "h2_cookies_and_headers_over_the_limit",
+      limit(false, cookies_and_headers),
+    ),
+    (
+      "h2_cookie_bytes_at_the_limit",
+      limit(true, vec![field(b"cookie", &[b'a'; 61_388])]),
+    ),
+    (
+      "h2_cookie_bytes_over_the_limit",
+      limit(false, vec![field(b"cookie", &[b'a'; 61_389])]),
+    ),
+    ("h2_trailers_at_the_limit", trailer_limit(true, many(100))),
+    (
+      "h2_trailers_over_the_limit",
+      trailer_limit(false, many(101)),
+    ),
+    (
+      "h2_trailer_bytes_at_the_limit",
+      trailer_limit(true, vec![field(b"x-big", &[b'a'; 61_435])]),
+    ),
+    (
+      "h2_trailer_bytes_over_the_limit",
+      trailer_limit(false, vec![field(b"x-big", &[b'a'; 61_436])]),
+    ),
+  ]);
+  // What Envoy's codec takes.
+  let taken: Vec<(&str, Vec<u8>)> = vec![
+    (
+      "host_without_authority",
+      request(b"GET", b"http", b"/echo", b"", &[(b"host", b"example.com")]),
+    ),
+    ("host_beside_authority", echo(&[(b"host", b"example.com")])),
+    (
+      "host_that_differs_from_authority",
+      echo(&[(b"host", b"other.com")]),
+    ),
+    ("empty_value", echo(&[(b"x-e", b"")])),
+    ("te_of_another_case", echo(&[(b"te", b"Trailers")])),
+    (
+      "options_for_a_star",
+      request(b"OPTIONS", b"http", b"*", b"example.com", &[]),
+    ),
+    (
+      "scheme_that_is_not_http",
+      request(b"GET", b"ftp", b"/echo", b"example.com", &[]),
+    ),
+    (
+      "scheme_in_upper_case",
+      request(b"GET", b"HTTP", b"/echo", b"example.com", &[]),
+    ),
+    (
+      "method_in_lower_case",
+      request(b"get", b"http", b"/echo", b"example.com", &[]),
+    ),
+    (
+      "path_with_high_bytes",
+      request(b"GET", b"http", b"/echo\xc3\xa9", b"example.com", &[]),
+    ),
+    (
+      "path_with_a_fragment",
+      request(b"GET", b"http", b"/echo#frag", b"example.com", &[]),
+    ),
+    ("value_with_high_bytes", echo(&[(b"x-v", b"\xc3\xa9")])),
+    ("value_with_a_tab", echo(&[(b"x-v", b"a\tb")])),
+    ("value_within_spaces", echo(&[(b"x-v", b" a ")])),
+    ("content_length_of_zero", echo(&[(b"content-length", b"0")])),
+    (
+      "headers_envoy_keeps_one_value_of",
+      echo(&[
+        (b"cache-control", b"a"),
+        (b"x-o", b"1"),
+        (b"cache-control", b"b"),
+        (b"x-o", b"2"),
+      ]),
+    ),
+    ("header_with_an_underscore", echo(&[(b"x_u", b"1")])),
+    (
+      "connect",
+      h2_headers(
+        1,
+        true,
+        &h2_block(&[(b":method", b"CONNECT"), (b":authority", b"example.com:80")]),
+      ),
+    ),
+  ];
+  defaults.extend(
+    taken
+      .into_iter()
+      .map(|(n, frames)| (name(format!("h2_takes_{n}")), soon(with(&[&frames])))),
+  );
+
+  // What is no HTTP ends its stream alone where the configuration says so, and the request
+  // after it is served.
+  let refused: Vec<(&str, Vec<u8>)> = vec![
+    ("upper_case_name", upper(1)),
+    ("empty_name", echo(&[(b"", b"v")])),
+    ("name_with_high_bytes", echo(&[(b"x-\xc3\xa9", b"1")])),
+    ("name_with_a_colon", echo(&[(b"x:y", b"1")])),
+    ("value_with_a_delete", echo(&[(b"x-v", b"a\x7fb")])),
+    ("value_with_a_carriage_return", echo(&[(b"x-v", b"a\rb")])),
+    (
+      "te_of_more_than_trailers",
+      echo(&[(b"te", b"trailers, deflate")]),
+    ),
+    ("keep_alive", echo(&[(b"keep-alive", b"timeout=5")])),
+    (
+      "proxy_connection",
+      echo(&[(b"proxy-connection", b"keep-alive")]),
+    ),
+    (
+      "transfer_encoding",
+      echo(&[(b"transfer-encoding", b"chunked")]),
+    ),
+    ("upgrade", echo(&[(b"upgrade", b"h2c")])),
+    ("connection", echo(&[(b"connection", b"close")])),
+    (
+      "content_length_twice",
+      echo(&[(b"content-length", b"0"), (b"content-length", b"0")]),
+    ),
+    (
+      "content_lengths_that_differ",
+      echo(&[(b"content-length", b"0"), (b"content-length", b"1")]),
+    ),
+    (
+      "content_length_with_a_sign",
+      echo(&[(b"content-length", b"+0")]),
+    ),
+    ("content_length_list", echo(&[(b"content-length", b"0, 0")])),
+    (
+      "content_length_without_a_body",
+      echo(&[(b"content-length", b"3")]),
+    ),
+    ("host_twice", echo(&[(b"host", b"a"), (b"host", b"a")])),
+    ("host_with_userinfo", echo(&[(b"host", b"u@example.com")])),
+    ("status", echo(&[(b":status", b"200")])),
+    ("protocol", echo(&[(b":protocol", b"websocket")])),
+    (
+      "pseudo_header_after_a_header",
+      echo(&[(b"x", b"1"), (b":path", b"/b")]),
+    ),
+    (
+      "path_twice",
+      request(b"GET", b"http", b"/echo", b"h", &[(b":path", b"/echo")]),
+    ),
+    (
+      "authority_twice",
+      request(b"GET", b"http", b"/echo", b"h", &[(b":authority", b"h")]),
+    ),
+    (
+      "path_without_a_slash",
+      request(b"GET", b"http", b"echo", b"example.com", &[]),
+    ),
+    (
+      "star_path_of_a_get",
+      request(b"GET", b"http", b"*", b"example.com", &[]),
+    ),
+    (
+      "path_with_a_space",
+      request(b"GET", b"http", b"/a b", b"example.com", &[]),
+    ),
+    (
+      "scheme_with_a_space",
+      request(b"GET", b"ht tp", b"/echo", b"example.com", &[]),
+    ),
+    (
+      "method_with_a_space",
+      request(b"G T", b"http", b"/echo", b"example.com", &[]),
+    ),
+    (
+      "empty_method",
+      request(b"", b"http", b"/echo", b"example.com", &[]),
+    ),
+    (
+      "authority_with_a_space",
+      request(b"GET", b"http", b"/echo", b"exa mple", &[]),
+    ),
+    (
+      "authority_with_userinfo",
+      request(b"GET", b"http", b"/echo", b"user@example.com", &[]),
+    ),
+    ("no_path", no_path(1)),
+    ("no_authority", h2_headers(1, true, &[0x82, 0x86, 0x84])),
+    (
+      "connect_with_a_path",
+      request(b"CONNECT", b"http", b"/", b"example.com:80", &[]),
+    ),
+  ];
+  let mut stream_errors: Vec<Case> = refused
+    .into_iter()
+    .map(|(n, frames)| {
+      (
+        name(format!("h2_stream_error_for_{n}")),
+        soon(with(&[&frames, &get_3])),
+      )
+    })
+    .collect();
+  stream_errors.extend([
+    (
+      "h2_stream_error_with_a_request_going",
+      soon(with(&[&post_1, &upper(3), &h2_request(5, false)])),
+    ),
+    (
+      "h2_stream_error_for_an_invalid_trailer",
+      soon(with(&[&post_1, &data, &bad_trailers, &get_3])),
+    ),
+    (
+      "h2_stream_error_for_trailers_that_do_not_end_the_stream",
+      soon(with(&[&post_1, &data, &open_trailers, &get_3])),
+    ),
+    (
+      "h2_stream_error_for_a_host_trailer_after_a_host",
+      soon(with(&[
+        &h2_request_with(1, true, &[(b"host", b"example.com")]),
+        &data,
+        &trailers(true, &vec![field(b"host", b"example.com")]),
+        &get_3,
+      ])),
+    ),
+    (
+      "h2_stream_error_for_a_content_length_trailer_that_is_wrong",
+      soon(with(&[
+        &post_1,
+        &data,
+        &trailers(true, &vec![field(b"content-length", b"3")]),
+        &get_3,
+      ])),
+    ),
+    // A limit is no matter of HTTP.
+    (
+      "h2_stream_error_leaves_the_limits_as_they_are",
+      soon(with(&[&get(1, &many(97)), &get_3])),
+    ),
+  ]);
+
+  // Headers with an underscore in their names.
+  let mut dropped_many = many(96);
+  dropped_many.extend((0 .. 5).map(|i| (format!("x_u{i}").into_bytes(), b"v".to_vec())));
+  let mut dropped_over = many(97);
+  dropped_over.push(field(b"x_u", b"v"));
+  let underscore_then_invalid = vec![field(b"x_u", b"v"), field(b"X-Up", b"1")];
+  let invalid_then_underscore = vec![field(b"X-Up", b"1"), field(b"x_u", b"v")];
+  let mut count_then_underscore = many(97);
+  count_then_underscore.push(field(b"x_u", b"v"));
+  let mut underscore_no_path = vec![0x82, 0x86, 0x01, 0x01, b'h'];
+  underscore_no_path.extend(h2_block(&[(b"x_u", b"v")]));
+  let post_with_underscore = h2_request_with(1, true, &[(b"x_u", b"1")]);
+  let underscore_trailers = trailers(true, &vec![field(b"x_t", b"1"), field(b"x-t", b"2")]);
+
+  vec![
+    (Additions::default(), defaults),
+    (
+      Additions {
+        hcm: "stream_error_on_invalid_http_message: true",
+        ..Additions::default()
+      },
+      stream_errors,
+    ),
+    (
+      Additions {
+        hcm: "http2_protocol_options: {override_stream_error_on_invalid_http_message: true}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_stream_error_of_the_codec_s_own_option",
+          soon(with(&[&upper(1), &get_3])),
+        ),
+        (
+          "h2_stream_error_of_the_codec_s_own_option_without_a_path",
+          soon(with(&[&no_path(1), &get_3])),
+        ),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "stream_error_on_invalid_http_message: true\nhttp2_protocol_options: \
+              {override_stream_error_on_invalid_http_message: false}",
+        ..Additions::default()
+      },
+      vec![(
+        "h2_stream_error_the_codec_s_own_option_turns_off",
+        late(with(&[&upper(1), &get_3])),
+      )],
+    ),
+    (
+      Additions {
+        common: ", max_headers_count: 6",
+        hcm: "max_request_headers_kb: 1",
+        ..Additions::default()
+      },
+      vec![
+        ("h2_headers_at_the_limit_set", limit(true, many(2))),
+        ("h2_headers_over_the_limit_set", limit(false, many(3))),
+        (
+          "h2_header_bytes_at_the_limit_set",
+          limit(true, vec![field(b"x-big", &[b'a'; 967])]),
+        ),
+        (
+          "h2_header_bytes_over_the_limit_set",
+          limit(false, vec![field(b"x-big", &[b'a'; 968])]),
+        ),
+        (
+          "h2_trailers_over_the_limit_set",
+          trailer_limit(false, many(7)),
+        ),
+        // The request's cookies count with its trailers.
+        (
+          "h2_trailers_over_the_limit_set_with_the_request_s_cookie",
+          soon(with(&[
+            &h2_request_with(1, true, &[(b"cookie", b"a=b")]),
+            &data,
+            &trailers(true, &many(6)),
+            &get_3,
+          ])),
+        ),
+      ],
+    ),
+    (
+      Additions {
+        common: ", headers_with_underscores_action: DROP_HEADER",
+        ..Additions::default()
+      },
+      vec![
+        // One that is dropped counts toward no limit.
+        (
+          "h2_drops_headers_with_underscores",
+          soon(with(&[&get(1, &dropped_many)])),
+        ),
+        (
+          "h2_drops_a_header_with_an_underscore_however_long",
+          soon(with(&[&get(1, &vec![field(b"x_big", &[b'a'; 62_000])])])),
+        ),
+        (
+          "h2_drops_a_header_with_an_underscore_after_too_many",
+          soon(with(&[&get(1, &dropped_over), &get_3])),
+        ),
+        (
+          "h2_drops_a_header_with_an_underscore_before_an_invalid_one",
+          late(with(&[&get(1, &underscore_then_invalid), &get_3])),
+        ),
+        (
+          "h2_drops_no_authority_with_an_underscore",
+          soon(with(&[&request(
+            b"GET",
+            b"http",
+            b"/echo",
+            b"a_b.example.com",
+            &[],
+          )])),
+        ),
+        (
+          "h2_drops_trailers_with_underscores",
+          soon(with(&[&post_1, &data, &underscore_trailers])),
+        ),
+        // The stream keeps what the codec said of it.
+        (
+          "h2_drops_a_header_with_an_underscore_of_a_request_the_client_resets",
+          vec![
+            Step::new(&with(&[&post_with_underscore]))
+              .responses(0)
+              .wait(Duration::from_millis(200)),
+            Step::new(&h2_frame(3, 0, 1, &8u32.to_be_bytes()))
+              .responses(0)
+              .wait(Duration::from_millis(300)),
+          ],
+        ),
+        (
+          "h2_drops_a_header_with_an_underscore_of_a_request_the_client_leaves",
+          soon(with(&[&post_with_underscore])),
+        ),
+      ],
+    ),
+    (
+      Additions {
+        common: ", headers_with_underscores_action: REJECT_REQUEST",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_rejects_a_header_with_an_underscore",
+          soon(with(&[
+            &h2_request_with(1, false, &[(b"x_u", b"1")]),
+            &get_3,
+          ])),
+        ),
+        (
+          "h2_rejects_a_header_with_an_underscore_with_a_request_going",
+          soon(with(&[
+            &post_1,
+            &h2_request_with(3, false, &[(b"x_u", b"1")]),
+            &h2_request(5, false),
+          ])),
+        ),
+        (
+          "h2_rejects_a_header_with_an_underscore_before_an_invalid_one",
+          soon(with(&[&get(1, &underscore_then_invalid), &get_3])),
+        ),
+        (
+          "h2_rejects_no_header_with_an_underscore_after_an_invalid_one",
+          late(with(&[&get(1, &invalid_then_underscore), &get_3])),
+        ),
+        (
+          "h2_rejects_no_header_with_an_underscore_after_too_many",
+          soon(with(&[&get(1, &count_then_underscore), &get_3])),
+        ),
+        (
+          "h2_rejects_a_header_with_an_underscore_of_a_request_without_a_path",
+          soon(with(&[&h2_headers(1, true, &underscore_no_path), &get_3])),
+        ),
+        (
+          "h2_rejects_a_trailer_with_an_underscore",
+          soon(with(&[&post_1, &data, &underscore_trailers, &get_3])),
+        ),
+      ],
+    ),
+  ]
 }
 
 /// Frames that break HTTP/2, which the client of the other HTTP/2 cases cannot send.

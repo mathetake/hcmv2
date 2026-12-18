@@ -487,6 +487,30 @@ impl HeaderMap {
     }
   }
 
+  /// [`HeaderMap::add_request_header`], telling what Envoy's `HeaderMapImpl::byteSize` grows by
+  /// for it: the name and the value, or what the value adds to the one it joins.
+  pub fn add_request_header_sized(&mut self, key: &[u8], value: &[u8]) -> usize {
+    if !INLINE_REQUEST.has(key) {
+      self.add(key, value);
+      return key.len() + value.len();
+    }
+    match self.position(key) {
+      Some(_) if value.is_empty() => 0,
+      Some(pos) if self.entries[pos].value_len == 0 => {
+        self.replace_value(pos, value);
+        value.len()
+      },
+      Some(pos) => {
+        self.extend_value(pos, b",", value);
+        value.len() + 1
+      },
+      None => {
+        self.add(key, value);
+        key.len() + value.len()
+      },
+    }
+  }
+
   /// Adds a response header, joining repeated values of headers Envoy keeps inline.
   pub fn add_response_header(&mut self, key: &[u8], value: &[u8]) {
     if INLINE_RESPONSE.has(key) {

@@ -1237,16 +1237,35 @@ impl Connection {
           ResponseFlag::DownstreamProtocolError
         },
       );
-      info.set_details("http2.remote_reset");
+      info.set_details(self.codec_details.unwrap_or("http2.remote_reset"));
     }
     self.closed = true;
     self.on_close()
   }
 
+  /// The codec passes on none of the headers of the stream this multiplexed connection serves:
+  /// the connection manager has the stream without them, as Envoy's has a stream from the first
+  /// frame of its headers; `newStream`.
+  pub fn on_stream_begin(&mut self) {
+    if self.stream.is_none() {
+      let mut stream = self.new_stream(
+        0,
+        None,
+        false,
+        false,
+        None,
+        self.shared.routes.snapshot().into(),
+      );
+      stream.chain.without_filters();
+      self.stream = Some(stream);
+      self.count_stream();
+    }
+  }
+
   /// The details the codec gives the stream this multiplexed connection serves, which it ends
-  /// with whatever its connection ends on; `StreamImpl::setDetails`.
+  /// with whatever ends it; `StreamImpl::setDetails`, which keeps the first it is given.
   pub fn set_codec_details(&mut self, details: &'static str) {
-    self.codec_details = Some(details);
+    self.codec_details.get_or_insert(details);
   }
 
   /// The multiplexed connection this one is a stream of ends on what its codec read;
@@ -19080,6 +19099,202 @@ mod tests {
       assert_eq!(stats.get("http2.tx_reset"), Some(&1));
       assert_eq!(stats.get("downstream_rq_rx_reset"), Some(&2), "{stats:?}");
       assert_eq!(stats.get("http2.goaway_sent"), None);
+    }
+
+    /// A connection manager that logs each stream's response code, flags, path and details, and
+    /// what it logged.
+    fn logging(
+      http2: crate::codec::http2::Http2Settings,
+    ) -> (ConnectionManager, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = super::access_logs::config_with(
+        None,
+        "%RESPONSE_CODE% %RESPONSE_FLAGS% %REQ(:PATH)% %RESPONSE_CODE_DETAILS%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let (c, _) = manager_with(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        Settings {
+          stats: Stats::indexed(),
+          access_logs: vec![Arc::new(log)],
+          http2,
+          ..http2_settings()
+        },
+      );
+      (c, sink)
+    }
+
+    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+      let mut f = (payload.len() as u32).to_be_bytes()[1 ..].to_vec();
+      f.extend([kind, flags]);
+      f.extend(stream.to_be_bytes());
+      f.extend(payload);
+      f
+    }
+
+    /// The frames of a client that begins, and then a `GET` for `/` on the stream 1 with
+    /// `fields` after its pseudo-headers, each a name and a value of under 127 bytes.
+    fn hello_and_get(fields: &[(&str, &str)]) -> Vec<u8> {
+      hello_and_request(fields, true)
+    }
+
+    /// `hello_and_get`, of a request that ends with its headers or goes on.
+    fn hello_and_request(fields: &[(&str, &str)], end_stream: bool) -> Vec<u8> {
+      let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+      bytes.extend(frame(4, 0, 0, &[]));
+      let mut block = vec![0x82, 0x86, 0x84, 0x01, 0x01, b'h'];
+      for (name, value) in fields {
+        block.extend([0x00, name.len() as u8]);
+        block.extend(name.as_bytes());
+        block.push(value.len() as u8);
+        block.extend(value.as_bytes());
+      }
+      bytes.extend(frame(1, 0x4 | u8::from(end_stream), 1, &block));
+      bytes
+    }
+
+    /// What the frames `out` has are: each one's type, stream and, of a `RST_STREAM` or a
+    /// `GOAWAY`, its error code.
+    fn frames_of(actions: &[Action]) -> Vec<(u8, u32, Option<u32>)> {
+      let mut out = Vec::new();
+      for a in actions {
+        if let Action::Downstream(b) = a {
+          out.extend_from_slice(b);
+        }
+      }
+      let mut frames = Vec::new();
+      let mut rest = &out[..];
+      while rest.len() >= 9 {
+        let len = u32::from_be_bytes([0, rest[0], rest[1], rest[2]]) as usize;
+        let stream = u32::from_be_bytes([rest[5], rest[6], rest[7], rest[8]]);
+        let payload = &rest[9 .. 9 + len];
+        let code = match rest[3] {
+          3 => Some(u32::from_be_bytes(payload[.. 4].try_into().unwrap())),
+          7 => Some(u32::from_be_bytes(payload[4 .. 8].try_into().unwrap())),
+          _ => None,
+        };
+        frames.push((rest[3], stream, code));
+        rest = &rest[9 + len ..];
+      }
+      frames
+    }
+
+    #[test]
+    fn a_request_the_codec_refuses_for_a_limit_is_a_stream_without_headers_that_the_client_reset() {
+      let (mut c, sink) = logging(crate::codec::http2::Http2Settings {
+        max_headers_count: 4,
+        ..Default::default()
+      });
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let a = crate::downstream::scoped(&mut d, || {
+        c.start();
+        c.on_downstream_data(&hello_and_get(&[("x-a", "1")]), false)
+      });
+      // An internal error for the client, and the connection goes on.
+      assert!(
+        frames_of(&a).contains(&(3, 1, Some(2))),
+        "{:?}",
+        frames_of(&a)
+      );
+      assert!(!c.is_closed());
+      assert_eq!(
+        super::access_logs::lines(&sink),
+        ["0 DR - http2.too_many_headers"]
+      );
+      let stats = tally(&mut d);
+      for (name, n) in [
+        ("downstream_rq_total", 1),
+        ("downstream_rq_http2_total", 1),
+        ("downstream_rq_rx_reset", 1),
+        ("http2.header_overflow", 1),
+        ("http2.tx_reset", 1),
+      ] {
+        assert_eq!(stats.get(name), Some(&n), "{name} {stats:?}");
+      }
+      assert_eq!(stats.get("downstream_rq_active"), None, "{stats:?}");
+      assert_eq!(stats.get("downstream_cx_protocol_error"), None);
+    }
+
+    #[test]
+    fn a_request_that_is_not_http_ends_the_connection_with_not_a_word_or_its_stream() {
+      // The connection, which Envoy closes after its delay with nothing written.
+      let (mut c, sink) = logging(Default::default());
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let a = crate::downstream::scoped(&mut d, || {
+        c.start();
+        c.on_downstream_data(&hello_and_get(&[("X-A", "1")]), false)
+      });
+      assert!(
+        frames_of(&a).iter().all(|f| f.0 == 4),
+        "{:?}",
+        frames_of(&a)
+      );
+      assert_eq!(text(&a).last().map(String::as_str), Some("CLOSE_DELAYED"));
+      assert!(c.is_closed());
+      assert_eq!(
+        super::access_logs::lines(&sink),
+        ["0 DPE - http2.invalid.header.field"]
+      );
+      let stats = tally(&mut d);
+      for name in [
+        "downstream_rq_total",
+        "downstream_rq_rx_reset",
+        "downstream_cx_protocol_error",
+        "downstream_cx_destroy_active_rq",
+        "http2.rx_messaging_error",
+      ] {
+        assert_eq!(stats.get(name), Some(&1), "{name} {stats:?}");
+      }
+      // Its stream, where the configuration says so.
+      let (mut c, sink) = logging(crate::codec::http2::Http2Settings {
+        stream_error_on_invalid_http_message: true,
+        ..Default::default()
+      });
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let a = crate::downstream::scoped(&mut d, || {
+        c.start();
+        c.on_downstream_data(&hello_and_get(&[("X-A", "1")]), false)
+      });
+      assert!(
+        frames_of(&a).contains(&(3, 1, Some(1))),
+        "{:?}",
+        frames_of(&a)
+      );
+      assert!(!c.is_closed());
+      assert_eq!(
+        super::access_logs::lines(&sink),
+        ["0 DPE - http2.invalid.header.field"]
+      );
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("http2.rx_messaging_error"), Some(&1), "{stats:?}");
+      assert_eq!(stats.get("downstream_cx_protocol_error"), None, "{stats:?}");
+    }
+
+    #[test]
+    fn a_stream_keeps_what_the_codec_said_of_a_header_it_dropped() {
+      let (mut c, sink) = logging(crate::codec::http2::Http2Settings {
+        underscores: crate::codec::UnderscoreAction::Drop,
+        ..Default::default()
+      });
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        // A request that goes on, which the client resets.
+        let a = c.on_downstream_data(&hello_and_request(&[("x_a", "1")], false), false);
+        pending(&mut c, a);
+        c.on_downstream_data(&frame(3, 0, 1, &8u32.to_be_bytes()), false);
+      });
+      assert_eq!(
+        super::access_logs::lines(&sink),
+        ["0 DR / http2.unexpected_underscore"]
+      );
+      let stats = tally(&mut d);
+      assert_eq!(
+        stats.get("http2.dropped_headers_with_underscores"),
+        Some(&1),
+        "{stats:?}"
+      );
     }
 
     #[test]
