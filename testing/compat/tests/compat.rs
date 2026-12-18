@@ -3,7 +3,7 @@
 //! built first: `cargo build --workspace && ENVOY_BIN=... cargo test -p hcm_v2_compat`.
 
 use hcm_v2_compat::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5546,6 +5546,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(alternate_protocols_cache_cases())
     .chain(credential_injector_cases())
     .chain(oauth2_cases())
+    .chain(geoip_cases())
     .chain(module_secret_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -13937,6 +13938,149 @@ mod oauth2 {
       .as_secs()
       + 3600
   }
+}
+
+/// The directory with the MaxMind databases of the geoip cases.
+fn geoip_databases() -> &'static Path {
+  static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+  DIR.get_or_init(|| {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("geoip");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, bytes) in [
+      ("city.mmdb", hcm_v2_mmdb::city(6)),
+      ("city4.mmdb", hcm_v2_mmdb::city_with_records(4, 28)),
+      ("anon.mmdb", hcm_v2_mmdb::anonymous(6)),
+      ("isp.mmdb", hcm_v2_mmdb::isp(6)),
+      ("asn.mmdb", hcm_v2_mmdb::asn(4)),
+      ("country.mmdb", hcm_v2_mmdb::country(6)),
+    ] {
+      // Moved into place, so that another run never reads a file half written.
+      let partial = dir.join(format!("{file}.{}", std::process::id()));
+      std::fs::write(&partial, bytes).unwrap();
+      std::fs::rename(&partial, dir.join(file)).unwrap();
+    }
+    dir
+  })
+}
+
+fn geoip_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const TYPE: &str = "type.googleapis.com/envoy.extensions.filters.http.geoip.v3.Geoip";
+  const MAXMIND: &str =
+    "type.googleapis.com/envoy.extensions.geoip_providers.maxmind.v3.MaxMindConfig";
+  let dir = geoip_databases().display();
+  // The geoip filter with `source` of the address, the databases `dbs` and the field keys `keys`.
+  let filter = |source: &str, dbs: &[(&str, &str)], keys: &str| {
+    let dbs: String = dbs
+      .iter()
+      .map(|(field, file)| format!("{field}: \"{dir}/{file}\", "))
+      .collect();
+    Additions {
+      filters: format!(
+        "- {{name: envoy.filters.http.geoip, typed_config: {{\"@type\": {TYPE}, {source}provider: \
+         {{name: envoy.geoip_providers.maxmind, typed_config: {{\"@type\": {MAXMIND}, \
+         {dbs}common_provider_config: {{geo_field_keys: {{{keys}}}}}}}}}}}}}\n"
+      )
+      .leak(),
+      ..Additions::default()
+    }
+  };
+  let from = |ip: &str| format!("Host: example.com\r\nx-real-client-ip: {ip}\r\n");
+  let get = |headers: &str| req("/z/x/3", headers);
+  vec![
+    (
+      // As Envoy Gateway configures it.
+      filter(
+        "custom_header_config: {header_name: x-real-client-ip}, ",
+        &[("city_db_path", "city.mmdb"), ("anon_db_path", "anon.mmdb")],
+        "anon_hosting: x-geo-anon-hosting, anon_proxy: x-geo-anon-proxy, anon_vpn: \
+         x-geo-anon-vpn, city: x-geo-city, country: x-geo-country",
+      ),
+      vec![
+        ("geoip_finds_a_city", vec![get(&from("81.2.69.142"))]),
+        (
+          "geoip_finds_an_anonymous_network",
+          vec![get(&from("1.2.3.4"))],
+        ),
+        ("geoip_finds_an_ipv6_city", vec![get(&from("2001:218::9"))]),
+        (
+          "geoip_removes_what_the_client_sent",
+          vec![get(&format!(
+            "{}x-geo-country: FR\r\nX-Geo-Anon-Vpn: false\r\nx-geo-other: kept\r\n",
+            from("10.1.2.3")
+          ))],
+        ),
+        (
+          "geoip_takes_the_first_address_of_the_header",
+          vec![get(&format!(
+            "{}x-real-client-ip: 1.2.3.4\r\n",
+            from("81.2.69.142")
+          ))],
+        ),
+        (
+          "geoip_falls_back_to_the_connection_address",
+          vec![
+            get("Host: example.com\r\n"),
+            get(&from("81.2.69.142:443")),
+            get(&from("not an address")),
+          ],
+        ),
+        (
+          "geoip_over_http2",
+          vec![Step::h2(vec![H2Request::get("/z/x/3")
+            .header("x-real-client-ip", "81.2.69.142")
+            .header("x-geo-city", "Paris")])],
+        ),
+      ],
+    ),
+    (
+      // Every database, with the address from x-forwarded-for.
+      filter(
+        "xff_config: {xff_num_trusted_hops: 1}, ",
+        &[
+          ("city_db_path", "city.mmdb"),
+          ("country_db_path", "country.mmdb"),
+          ("asn_db_path", "asn.mmdb"),
+          ("isp_db_path", "isp.mmdb"),
+          ("anon_db_path", "anon.mmdb"),
+        ],
+        "country: x-geo-country, country_name: x-geo-country-name, city: x-geo-city, region: \
+         x-geo-region, asn: x-geo-asn, asn_org: x-geo-asn-org, anon: x-geo-anon, anon_tor: \
+         x-geo-anon-tor, isp: x-geo-isp, apple_private_relay: x-geo-relay, city_geoname_id: \
+         x-geo-city-id, latitude: x-geo-lat, longitude: x-geo-lon, time_zone: x-geo-tz, \
+         postal_code: x-geo-postal, region_name: x-geo-region-name, region_geoname_id: \
+         x-geo-region-id, subregion_geoname_id: x-geo-subregion-id, country_geoname_id: \
+         x-geo-country-id, continent_geoname_id: x-geo-continent-id, metro_code: x-geo-metro",
+      ),
+      vec![
+        (
+          "geoip_looks_up_in_every_database",
+          vec![
+            get("Host: example.com\r\nx-forwarded-for: 81.2.69.142, 10.0.0.1\r\n"),
+            get("Host: example.com\r\nx-forwarded-for: 1.128.0.1, 10.0.0.1\r\n"),
+            get("Host: example.com\r\nx-forwarded-for: 17.0.0.1, 10.0.0.1\r\n"),
+            get("Host: example.com\r\nx-forwarded-for: 71.160.223.45, 10.0.0.1\r\n"),
+            get("Host: example.com\r\nx-forwarded-for: 2001:218::1, 10.0.0.1\r\n"),
+          ],
+        ),
+        (
+          "geoip_with_too_few_forwarded_addresses",
+          vec![get("Host: example.com\r\nx-forwarded-for: 81.2.69.142\r\n")],
+        ),
+      ],
+    ),
+    (
+      // An IPv4 database of 28-bit records, asked about an IPv6 address.
+      filter(
+        "custom_header_config: {header_name: x-real-client-ip}, ",
+        &[("city_db_path", "city4.mmdb"), ("isp_db_path", "isp.mmdb")],
+        "city: x-geo-city, isp: x-geo-isp",
+      ),
+      vec![(
+        "geoip_with_an_ipv4_database",
+        vec![get(&from("81.2.69.1")), get(&from("2001:218::1"))],
+      )],
+    ),
+  ]
 }
 
 fn oauth2_cases() -> Vec<(Additions<'static>, Vec<Case>)> {

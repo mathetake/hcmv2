@@ -839,7 +839,7 @@ fn set_forwarded_port(h: &mut HeaderMap, conn: &DownstreamConnection) {
 
 /// `Utility::getLastAddressFromXFF`: the address `num_to_skip` entries from the end of
 /// `x-forwarded-for`, and whether it is the header's only address.
-fn last_address_from_xff(h: &HeaderMap, num_to_skip: u32) -> (Option<IpAddr>, bool) {
+pub(crate) fn last_address_from_xff(h: &HeaderMap, num_to_skip: u32) -> (Option<IpAddr>, bool) {
   let Some(xff) = h.get(b"x-forwarded-for") else {
     return (None, false);
   };

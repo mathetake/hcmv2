@@ -183,6 +183,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | Fault injection | `envoy.filters.http.fault` | |
 | gRPC stats | `envoy.filters.http.grpc_stats` | |
 | gRPC-Web | `envoy.filters.http.grpc_web` | |
+| Geoip | `envoy.filters.http.geoip` | The MaxMind provider; files are read once |
 | Header mutation | `envoy.filters.http.header_mutation` | |
 | Header to metadata | `envoy.filters.http.header_to_metadata` | |
 | Health check | `envoy.filters.http.health_check` | |

@@ -14,6 +14,7 @@ pub mod dynamic_modules;
 pub mod ext_authz;
 pub mod ext_proc;
 pub mod fault;
+pub mod geoip;
 pub mod global_ratelimit;
 mod grpc;
 pub mod grpc_stats;
@@ -114,6 +115,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (ext_authz::TYPE_URL, ext_authz::new_factory),
   (ext_proc::TYPE_URL, ext_proc::new_factory),
   (fault::TYPE_URL, fault::new_factory),
+  (geoip::TYPE_URL, geoip::new_factory),
   (global_ratelimit::TYPE_URL, global_ratelimit::new_factory),
   (grpc_stats::TYPE_URL, |_, c| grpc_stats::new_factory(c)),
   (grpc_web::TYPE_URL, |_, c| grpc_web::new_factory(c)),

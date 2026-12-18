@@ -28,6 +28,7 @@ use envoy_types::pb::envoy::extensions::filters::http::ratelimit::v3::{
 };
 use envoy_types::pb::envoy::extensions::filters::http::router::v3::Router;
 use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3 as hcm;
+use envoy_types::pb::envoy::extensions::geoip_providers::common::v3::CommonGeoipProviderConfig;
 use envoy_types::pb::envoy::r#type::matcher::v3::regex_matcher::EngineType;
 use envoy_types::pb::envoy::r#type::matcher::v3::RegexMatcher;
 use envoy_types::pb::envoy::service::auth::v3::{DeniedHttpResponse, OkHttpResponse};
@@ -261,6 +262,14 @@ pub fn rbac_principal(p: &Principal) -> Result<(), String> {
 /// The compressor filter's own `content_length`, `content_type`, `disable_on_etag_header`,
 /// `remove_accept_encoding_header` and `runtime_enabled`, which `response_direction_config`
 /// replaces, and the `content_type` of a direction, which `content_type_matcher` replaces.
+/// A geolocation provider's `geo_headers_to_add`, which `geo_field_keys` replaces.
+pub fn geoip_provider(c: &CommonGeoipProviderConfig) -> Result<(), String> {
+  reject(&[(
+    "envoy.extensions.geoip_providers.common.v3.CommonGeoipProviderConfig.geo_headers_to_add",
+    c.geo_headers_to_add.is_some(),
+  )])
+}
+
 pub fn compressor(c: &Compressor) -> Result<(), String> {
   const M: &str = "envoy.extensions.filters.http.compressor.v3.Compressor";
   let request = c.request_direction_config.as_ref();

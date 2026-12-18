@@ -35,6 +35,7 @@ pprof = { workspace = true, optional = true }
 profile = ["dep:pprof"]
 
 [dev-dependencies]
+hcm_v2_mmdb = { path = "../testing/mmdb" }
 h2 = { workspace = true }
 zstd-safe = { workspace = true, features = ["zdict_builder"] }
 pprof = { workspace = true }

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "hcm",
   "testing/compat",
+  "testing/mmdb",
   "testing/filters/recorder",
   "testing/filters/recorder_v1",
   "testing/filters/recorder_v2",

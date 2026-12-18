@@ -6265,6 +6265,15 @@ pub fn normalize_request(raw: &[u8]) -> String {
       .strip_prefix("x-envoy-attempt-count:")
       .is_some_and(|v| v.trim() != "1")
   });
+  // The geoip filter of Envoy sets the headers it finds in the order of a hash map.
+  let geo: Vec<usize> = (0 .. lines.len())
+    .filter(|i| lines[*i].to_ascii_lowercase().starts_with("x-geo-"))
+    .collect();
+  let mut sorted: Vec<&str> = geo.iter().map(|i| lines[*i]).collect();
+  sorted.sort_unstable();
+  for (i, line) in geo.into_iter().zip(sorted) {
+    lines[i] = line;
+  }
   lines
     .into_iter()
     .map(|line| {

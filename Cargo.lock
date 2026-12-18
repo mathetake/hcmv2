@@ -371,6 +371,7 @@ dependencies = [
  "envoy-proxy-dynamic-modules-rust-sdk",
  "envoy-types",
  "h2",
+ "hcm_v2_mmdb",
  "http",
  "httparse",
  "libc",
@@ -396,6 +397,7 @@ dependencies = [
  "bytes",
  "envoy-types",
  "h2",
+ "hcm_v2_mmdb",
  "http",
  "httparse",
  "libc",
@@ -406,6 +408,10 @@ dependencies = [
  "zlib-rs",
  "zstd-safe",
 ]
+
+[[package]]
+name = "hcm_v2_mmdb"
+version = "0.1.0"
 
 [[package]]
 name = "hcm_v2_recorder"

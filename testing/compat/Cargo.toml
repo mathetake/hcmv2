@@ -22,3 +22,4 @@ serde_json = { workspace = true }
 zlib-rs = { workspace = true }
 brotli = { workspace = true }
 zstd-safe = { workspace = true, features = ["zdict_builder"] }
+hcm_v2_mmdb = { path = "../mmdb" }
