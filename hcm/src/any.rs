@@ -7,11 +7,11 @@ use prost::Message;
 
 /// `xds.type.v3.TypedStruct` and `udpa.type.v1.TypedStruct`, which share their wire format.
 #[derive(Clone, PartialEq, Message)]
-struct TypedStruct {
+pub(crate) struct TypedStruct {
   #[prost(string, tag = "1")]
-  type_url: String,
+  pub type_url: String,
   #[prost(message, optional, tag = "2")]
-  value: Option<Struct>,
+  pub value: Option<Struct>,
 }
 
 /// The value of a `StringValue` or `BytesValue`, the JSON of a `Struct` or of a `TypedStruct`'s
@@ -53,7 +53,7 @@ pub fn extension_type(any: &Any) -> String {
   }
 }
 
-fn struct_json(s: &Struct) -> Vec<u8> {
+pub(crate) fn struct_json(s: &Struct) -> Vec<u8> {
   serde_json::to_vec(&struct_value(s)).unwrap_or_default()
 }
 

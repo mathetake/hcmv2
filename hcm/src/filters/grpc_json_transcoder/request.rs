@@ -249,6 +249,10 @@ pub struct ProtoWriter {
   invalid_depth: usize,
   proto3: bool,
   case_insensitive_enums: bool,
+  /// Unknown fields are errors, as without `ignore_unknown_fields`.
+  pub strict: bool,
+  /// Whether an unknown field was found while `strict`.
+  pub unknown_field: bool,
   pub status: Option<String>,
   pub done: bool,
   pub output: Vec<u8>,
@@ -265,6 +269,8 @@ impl ProtoWriter {
       invalid_depth: 0,
       proto3,
       case_insensitive_enums,
+      strict: false,
+      unknown_field: false,
       status: None,
       done: false,
       output: Vec::new(),
@@ -360,7 +366,13 @@ impl ProtoWriter {
       self.invalid_name("Proto fields must have a name.");
       return None;
     }
-    self.pool.messages[ty].find_field(name).cloned()
+    let field = self.pool.messages[ty].find_field(name).cloned();
+    if field.is_none() && self.strict {
+      self.unknown_field = true;
+      // `ProtoWriter::Lookup` without `ignore_unknown_fields`.
+      self.invalid_name("Cannot find field.");
+    }
+    field
   }
 
   /// `ProtoWriter::ValidOneof`.

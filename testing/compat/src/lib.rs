@@ -2953,6 +2953,31 @@ const ROUTE_CONFIG: &str = r#"route_config:
           config: {}
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: typed_struct
+    domains: ["typed-struct.example.com"]
+    typed_per_filter_config:
+      ts_mutation:
+        "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+        config:
+          "@type": type.googleapis.com/udpa.type.v1.TypedStruct
+          type_url: type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute
+          value:
+            mutations:
+              response_mutations:
+              - append: {header: {key: x-ts-vhost, value: "%RESP(:status)%"}}
+    routes:
+    - match: {prefix: "/direct"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ts_mutation:
+          "@type": type.googleapis.com/xds.type.v3.TypedStruct
+          type_url: type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute
+          value:
+            mutations:
+              request_mutations:
+              - append: {header: {key: x-ts-route, value: route}}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: transcoder
     domains: ["transcoder.example.com"]
     typed_per_filter_config:
@@ -4637,6 +4662,17 @@ http_filters:
       request_trailers_mutations:
       - append: {{header: {{key: x-rt, value: "%REQ(x-q)%"}}}}
       - remove: x-t-gone
+- name: ts_mutation
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/xds.type.v3.TypedStruct
+    type_url: type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+    value:
+      mutations:
+        request_mutations:
+        - append: {{header: {{key: x-ts, value: "%REQ(:path)%"}}}}
+        response_mutations:
+        - append: {{header: {{key: x-ts-resp, value: filter}}, append_action: OVERWRITE_IF_EXISTS_OR_ADD}}
 - name: hm_specific
   disabled: true
   typed_config:

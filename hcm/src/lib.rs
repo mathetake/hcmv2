@@ -62,6 +62,7 @@ pub mod stream;
 pub mod swap;
 pub mod timers;
 pub mod tracing;
+pub mod typed_struct;
 pub mod upgrade;
 
 use body::Body;
@@ -521,7 +522,8 @@ impl config_env::ConfigEnv for RouteEnv<'_> {
 fn route_table(bytes: &[u8]) -> Result<router::RouteTable, String> {
   use envoy_types::pb::envoy::config::route::v3::RouteConfiguration;
   use prost::Message;
-  let rc = RouteConfiguration::decode(bytes).map_err(|e| e.to_string())?;
+  let bytes = typed_struct::expand("envoy.config.route.v3.RouteConfiguration", bytes)?;
+  let rc = RouteConfiguration::decode(&bytes[..]).map_err(|e| e.to_string())?;
   let table = router::RouteTable::new(&rc)?;
   let ignored = router::ignored_fields(&rc);
   if !ignored.is_empty() {

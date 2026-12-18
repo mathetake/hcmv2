@@ -1,10 +1,10 @@
 //! `envoy.filters.http.grpc_json_transcoder`: JSON over HTTP made gRPC by the methods' HTTP rules
 //! in a descriptor set, and gRPC responses made JSON.
 
-mod descriptor;
-mod json;
+pub(crate) mod descriptor;
+pub(crate) mod json;
 mod path;
-mod request;
+pub(crate) mod request;
 mod response;
 #[cfg(test)]
 mod tests;

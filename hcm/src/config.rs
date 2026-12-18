@@ -251,7 +251,11 @@ pub struct HttpFilter {
 
 impl Config {
   pub fn parse(bytes: &[u8], node: &LocalNode) -> Result<Self, String> {
-    let hcm = HttpConnectionManager::decode(bytes).map_err(|e| {
+    let bytes = crate::typed_struct::expand(
+      "envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+      bytes,
+    )?;
+    let hcm = HttpConnectionManager::decode(&bytes[..]).map_err(|e| {
       format!("invalid hcm_v2 configuration: not a serialized HttpConnectionManager: {e}")
     })?;
     crate::deprecated::http_connection_manager(&hcm)?;

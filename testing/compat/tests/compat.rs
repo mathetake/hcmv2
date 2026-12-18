@@ -4283,6 +4283,13 @@ fn header_mutation_cases() -> Vec<Case> {
       )],
     ),
     (
+      "header_mutation_in_typed_structs",
+      vec![
+        req("/a", "Host: typed-struct.example.com\r\n"),
+        req("/direct", "Host: typed-struct.example.com\r\n"),
+      ],
+    ),
+    (
       "header_mutation_levels",
       vec![
         req("/other", host),
