@@ -9,13 +9,14 @@
 //! first, `/big` 200000 bytes, `/stream-id` the ID of its stream, `/204` a 204, `/grpc` the
 //! request body as a gRPC response with trailers and `/grpc-trailers-only` a gRPC status; anything
 //! else gets 200 with `x-backend: 1` and body `ok`. [`authz::CHECK`] goes to [`authz::check`],
-//! [`rls::SHOULD_RATE_LIMIT`] to [`rls::should_rate_limit`] and [`extproc::PROCESS`] streams to an
-//! [`extproc::Session`], which answers each message as it comes.
+//! [`rls::SHOULD_RATE_LIMIT`] to [`rls::should_rate_limit`], [`extproc::PROCESS`] streams to an
+//! [`extproc::Session`], which answers each message as it comes, and
+//! [`als::STREAM_ACCESS_LOGS`] streams to an [`als::Stream`], which logs each message.
 
 use crate::authz::{self, Answer};
 use crate::extproc::{self, Action};
 use crate::h2client::{cx, MemIo};
-use crate::rls;
+use crate::{als, rls};
 use bytes::Bytes;
 use h2::server::{Connection, SendResponse};
 use h2::{Reason, RecvStream, SendStream};
@@ -35,6 +36,7 @@ struct Request {
   body: Vec<u8>,
   stream: u32,
   session: Option<extproc::Session>,
+  als: Option<als::Stream>,
   send: Option<SendStream<Bytes>>,
   closed: bool,
 }
@@ -206,6 +208,10 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             log.lock().unwrap().push(std::mem::take(&mut raw));
             extproc::Session::default()
           });
+          let als = (path == als::STREAM_ACCESS_LOGS).then(|| {
+            log.lock().unwrap().push(std::mem::take(&mut raw));
+            als::Stream::default()
+          });
           requests.push(Request {
             recv: (!recv.is_end_stream()).then_some(recv),
             respond: Some(respond),
@@ -215,6 +221,7 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             body: Vec::new(),
             stream,
             session,
+            als,
             send: None,
             closed: false,
           });
@@ -231,6 +238,14 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         match recv.poll_data(&mut cx()) {
           Poll::Ready(Some(Ok(d))) => {
             let _ = recv.flow_control().release_capacity(d.len());
+            if let Some(als) = r.als.as_mut() {
+              let lines = als.feed(&d);
+              log
+                .lock()
+                .unwrap()
+                .extend(lines.into_iter().map(String::into_bytes));
+              continue;
+            }
             let Some(session) = r.session.as_mut() else {
               r.body.extend_from_slice(&d);
               continue;

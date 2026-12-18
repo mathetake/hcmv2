@@ -32,6 +32,8 @@ const FILTER_STATS: &str = "compat_";
 fn filter_stats(envoy: &Envoy) -> std::collections::BTreeMap<String, i64> {
   let mut stats = envoy.stats(FILTER_STATS);
   stats.extend(envoy.stats("stateful_session."));
+  // The gRPC access loggers' stats, which the listeners share.
+  stats.extend(envoy.stats("access_logs."));
   stats
 }
 
@@ -173,6 +175,10 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
   {
     std::thread::sleep(Duration::from_millis(10));
   }
+  // Access logs go to the access log service once their streams complete.
+  while backend.als_expected() && backend.als_entries() < expected && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(10));
+  }
   std::thread::sleep(Duration::from_millis(50));
   // The connection's stats change when Envoy destroys it, just after the client closes it.
   let active = |s: &std::collections::BTreeMap<String, i64>| {
@@ -197,11 +203,17 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
   }
   Observation {
     client,
-    upstream: backend
-      .take_requests()
-      .iter()
-      .map(|r| normalize_request(r))
-      .collect(),
+    upstream: {
+      // An access log stream opens and sends its entries as they come, which races the requests
+      // to the backend: its lines are kept in their order, after the requests.
+      let (mut requests, als): (Vec<String>, Vec<String>) = backend
+        .take_requests()
+        .iter()
+        .map(|r| normalize_request(r))
+        .partition(|r| !r.starts_with("als ") && !r.contains(" /envoy.service.accesslog."));
+      requests.extend(als);
+      requests
+    },
     spans: backend.take_traces(hcm),
     trace: envoy.take_traces(hcm),
     access_log: envoy.take_access_logs(hcm),
@@ -5547,6 +5559,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(credential_injector_cases())
     .chain(oauth2_cases())
     .chain(geoip_cases())
+    .chain(grpc_access_log_cases())
     .chain(module_secret_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -5691,6 +5704,7 @@ fn run_unit(
   cases: &[Case],
 ) -> (Vec<(&'static str, String)>, Vec<String>) {
   backend.expect_spans(additions.hcm.contains("envoy.tracers.zipkin"));
+  backend.expect_als(additions.access_logs.contains("HttpGrpcAccessLogConfig"));
   let envoy = Envoy::start_with(envoy_bin, modules, backend, additions);
   let mut failures = Vec::new();
   for (name, steps) in cases {
@@ -13961,6 +13975,93 @@ fn geoip_databases() -> &'static Path {
     }
     dir
   })
+}
+
+fn grpc_access_log_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  // An `http_grpc` access log to the backend's access log service, which sends each entry at
+  // once, with `more` fields of its `common_config`, and `headers` as fields of its own.
+  let als = |more: &str, headers: &str| Additions {
+    access_logs: format!(
+      "- name: envoy.access_loggers.http_grpc\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig\n    \
+       common_config: {{log_name: als, transport_api_version: V3, grpc_service: {{envoy_grpc: \
+       {{cluster_name: h2}}}}, buffer_size_bytes: 1{more}}}\n{headers}"
+    )
+    .leak(),
+    workers: 1,
+    ..Additions::default()
+  };
+  let host = "Host: example.com\r\n";
+  vec![
+    (
+      // As Envoy Gateway configures it.
+      als(
+        "",
+        "    additional_request_headers_to_log: [x-client-ip-address, x-a]\n    \
+         additional_response_headers_to_log: [cache-control, x-backend]\n    \
+         additional_response_trailers_to_log: [expires, x-t]\n",
+      ),
+      vec![
+        (
+          "als_logs_a_request",
+          vec![req(
+            "/z/x/3",
+            &format!(
+              "{host}user-agent: ua\r\nreferer: r\r\nx-client-ip-address: 10.0.0.1\r\nx-a: \
+               1\r\nx-a: 2\r\n"
+            ),
+          )],
+        ),
+        (
+          "als_logs_requests_of_a_connection",
+          vec![req("/z/x/3", host), req("/z/x/4?q=1", host)],
+        ),
+        (
+          "als_logs_response_headers",
+          vec![req(
+            "/z/x/10",
+            &format!("{host}x-z: cache-control: max-age=1|x-backend: b\r\n"),
+          )],
+        ),
+        (
+          "als_logs_response_trailers",
+          vec![req(
+            "/trailers",
+            "Host: h2up.example.com\r\nte: trailers\r\n",
+          )],
+        ),
+        ("als_logs_a_direct_response", vec![req("/direct", host)]),
+        (
+          "als_logs_a_request_without_a_route",
+          vec![req("/", "Host: noroute.example.com\r\n")],
+        ),
+        (
+          "als_logs_an_http2_request",
+          vec![Step::h2(vec![H2Request::get("/z/x/3").header("x-a", "h2")])],
+        ),
+        (
+          "als_logs_a_post",
+          vec![Step::new(
+            b"POST /z/x/3 HTTP/1.1\r\nHost: example.com\r\ncontent-length: 5\r\n\r\nhello",
+          )],
+        ),
+      ],
+    ),
+    (
+      als(
+        ", custom_tags: [{tag: lit, literal: {value: v}}, {tag: hdr, request_header: {name: \
+         x-tag, default_value: d}}, {tag: fmt, value: \"%RESPONSE_CODE%\"}]",
+        "",
+      ),
+      vec![(
+        "als_logs_custom_tags",
+        vec![
+          req("/z/x/3", &format!("{host}x-tag: t\r\n")),
+          req("/z/x/3", host),
+        ],
+      )],
+    ),
+  ]
 }
 
 fn geoip_cases() -> Vec<(Additions<'static>, Vec<Case>)> {

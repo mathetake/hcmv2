@@ -111,8 +111,13 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
       events_scheduler.commit(FILTER_CONFIG_EVENT)
     })),
     secrets: Vec::new(),
+    threads: None,
   };
   // SAFETY: Envoy creates network filter configurations on the main thread.
+  if let Some(node) = unsafe { get_local_node_proto() } {
+    access_log::http_grpc::set_local_node(node);
+  }
+  // SAFETY: as above.
   let node = unsafe { get_local_node() }
     .map(|node| config::LocalNode {
       id: node.id,
@@ -259,6 +264,16 @@ struct RouteSecret {
 }
 
 impl HcmConfig {
+  /// The batches of the gRPC access loggers, whose streams and timers are the configuration's.
+  fn grpc_loggers(&self) -> impl Iterator<Item = &Arc<access_log::grpc::Logger>> {
+    let s = &self.shared.settings;
+    s.access_logs
+      .iter()
+      .chain(&s.upstream_logs)
+      .chain(s.upgrade_upstream_logs.iter().flatten())
+      .filter_map(|l| l.grpc_logger())
+  }
+
   fn new(bytes: &[u8], node: &config::LocalNode) -> Result<Self, String> {
     #[cfg(feature = "profile")]
     profile::start();
@@ -495,6 +510,11 @@ impl config_env::ConfigEnv for RouteEnv<'_> {
     });
     Some(secret)
   }
+
+  /// Route configurations have no access logs.
+  fn threads(&mut self) -> Option<Arc<dyn access_log::grpc::Threads>> {
+    None
+  }
 }
 
 /// The route table of a serialized `RouteConfiguration` from RDS.
@@ -573,6 +593,22 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
 
   fn on_generic_secret(&self, subscription_id: u64, secret: &[u8]) {
     self.update_secret(subscription_id, secret);
+  }
+
+  fn on_config_grpc_stream_message(&self, stream_id: u64, message: &[u8]) {
+    let _ = self
+      .grpc_loggers()
+      .any(|l| l.on_stream_message(stream_id, message));
+  }
+
+  fn on_config_grpc_stream_close(&self, stream_id: u64, grpc_status: u64, _message: &[u8]) {
+    let _ = self
+      .grpc_loggers()
+      .any(|l| l.on_stream_close(stream_id, grpc_status));
+  }
+
+  fn on_config_timer(&self, timer_id: u64) {
+    let _ = self.grpc_loggers().any(|l| l.on_timer(timer_id));
   }
 
   fn on_config_scheduled(&self, event_id: u64) {
@@ -2000,6 +2036,48 @@ struct NetworkConfig<'a, EC> {
   events: Arc<config_env::ConfigEvents>,
   /// The generic secrets subscribed to so far, by the IDs of their subscriptions.
   secrets: Vec<(u64, Arc<secret::GenericSecret>)>,
+  threads: Option<Arc<dyn access_log::grpc::Threads>>,
+}
+
+/// The configuration's gRPC streams and timers of each thread, as the SDK reaches them.
+struct SdkThreads<T>(T);
+
+impl<T: EnvoyNetworkFilterConfigThreads> access_log::grpc::Threads for SdkThreads<T> {
+  fn start_grpc_stream(
+    &self,
+    grpc_service: &[u8],
+    service: &str,
+    method: &str,
+    retry_policy: &[u8],
+  ) -> Option<u64> {
+    self
+      .0
+      .start_grpc_stream(grpc_service, service, method, retry_policy)
+  }
+
+  fn send_grpc_stream_message(&self, stream_id: u64, message: &[u8], end_stream: bool) -> bool {
+    self
+      .0
+      .send_grpc_stream_message(stream_id, message, end_stream)
+  }
+
+  fn grpc_stream_above_high_watermark(&self, stream_id: u64) -> bool {
+    self
+      .0
+      .grpc_stream_is_above_write_buffer_high_watermark(stream_id)
+  }
+
+  fn new_timer(&self) -> Option<u64> {
+    self.0.new_timer()
+  }
+
+  fn enable_timer(&self, timer_id: u64, delay: Duration) {
+    self.0.enable_timer(timer_id, delay)
+  }
+
+  fn increment_counter(&self, id: usize, value: u64) {
+    self.0.increment_counter(EnvoyCounterId(id), value)
+  }
 }
 
 impl<EC: EnvoyNetworkFilterConfig> config_env::ConfigEnv for NetworkConfig<'_, EC> {
@@ -2051,6 +2129,13 @@ impl<EC: EnvoyNetworkFilterConfig> config_env::ConfigEnv for NetworkConfig<'_, E
 
   fn events(&self) -> Option<Arc<config_env::ConfigEvents>> {
     Some(self.events.clone())
+  }
+
+  fn threads(&mut self) -> Option<Arc<dyn access_log::grpc::Threads>> {
+    let threads = self
+      .threads
+      .get_or_insert_with(|| Arc::new(SdkThreads(self.config.threads())));
+    Some(threads.clone())
   }
 
   fn generic_secret(&mut self, sds_secret_config: &[u8]) -> Option<Arc<secret::GenericSecret>> {

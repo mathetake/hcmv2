@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+mod als;
 mod authz;
 pub mod coding;
 mod extproc;
@@ -116,6 +117,8 @@ pub struct Backend {
   spans: SpanReports,
   /// Whether the listeners report spans, which arrive after their requests are done.
   spans_expected: std::sync::atomic::AtomicBool,
+  /// Whether the listeners send access logs to the access log service.
+  als_expected: std::sync::atomic::AtomicBool,
 }
 
 /// The reports of spans, each with the path it was posted to.
@@ -148,6 +151,7 @@ impl Backend {
       requests: Arc::new(Mutex::new(Vec::new())),
       spans: Arc::default(),
       spans_expected: false.into(),
+      als_expected: false.into(),
     }
   }
 
@@ -170,6 +174,7 @@ impl Backend {
       requests: Arc::new(Mutex::new(Vec::new())),
       spans: Arc::default(),
       spans_expected: false.into(),
+      als_expected: false.into(),
     }
   }
 
@@ -220,11 +225,35 @@ impl Backend {
       requests,
       spans,
       spans_expected: false.into(),
+      als_expected: false.into(),
     }
   }
 
   pub fn take_requests(&self) -> Vec<Vec<u8>> {
     std::mem::take(&mut *self.requests.lock().unwrap())
+  }
+
+  /// Says whether the listeners of the Envoy that runs now send access logs to the access log
+  /// service.
+  pub fn expect_als(&self, expected: bool) {
+    self
+      .als_expected
+      .store(expected, std::sync::atomic::Ordering::Relaxed);
+  }
+
+  pub fn als_expected(&self) -> bool {
+    self.als_expected.load(std::sync::atomic::Ordering::Relaxed)
+  }
+
+  /// How many entries of access logs came to the access log service.
+  pub fn als_entries(&self) -> usize {
+    self
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|r| r.starts_with(b"als entry"))
+      .count()
   }
 
   /// Says whether the listeners of the Envoy that runs now report spans.

@@ -18,6 +18,18 @@ use std::sync::OnceLock;
 
 pub mod json;
 
+/// `MessageUtil::sanitizeUtf8String`: each byte that starts an invalid sequence becomes `!`.
+pub fn sanitize_utf8(value: &[u8]) -> Vec<u8> {
+  let mut out = value.to_vec();
+  let mut pos = 0;
+  while let Err(e) = std::str::from_utf8(&out[pos ..]) {
+    pos += e.valid_up_to();
+    out[pos] = b'!';
+    pos += 1;
+  }
+  out
+}
+
 /// What the stream knows when a format is evaluated, as Envoy's `StreamInfo`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamInfo<'a> {

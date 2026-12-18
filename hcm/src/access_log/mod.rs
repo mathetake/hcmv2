@@ -1,12 +1,15 @@
-//! The connection manager's access logs: the file, stdout and stderr loggers.
+//! The connection manager's access logs: the file, stdout and stderr loggers, and the gRPC ones.
 
 pub mod filter;
+pub mod grpc;
+pub mod http_grpc;
 
 use crate::format::{Context, Format, Formatter};
 use envoy_types::pb::envoy::config::accesslog::v3::access_log::ConfigType;
 use envoy_types::pb::envoy::config::accesslog::v3::AccessLog as AccessLogConfig;
 use envoy_types::pb::envoy::extensions::access_loggers::file::v3::file_access_log::AccessLogFormat;
 use envoy_types::pb::envoy::extensions::access_loggers::file::v3::FileAccessLog;
+use envoy_types::pb::envoy::extensions::access_loggers::grpc::v3::HttpGrpcAccessLogConfig;
 use envoy_types::pb::envoy::extensions::access_loggers::stream::v3::{
   stderr_access_log,
   stdout_access_log,
@@ -38,11 +41,22 @@ pub enum Destination {
   Stderr,
 }
 
+/// What a logger writes, and where.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Output {
+  Text(Formatter, Destination),
+  HttpGrpc(Box<HttpGrpcAccessLogConfig>),
+}
+
 /// An entry of `access_log`.
 pub struct AccessLog {
   filter: Option<Filter>,
-  formatter: Formatter,
-  sink: Sink,
+  output: Written,
+}
+
+enum Written {
+  Text(Formatter, Sink),
+  HttpGrpc(http_grpc::HttpGrpc),
 }
 
 impl std::fmt::Debug for AccessLog {
@@ -54,25 +68,44 @@ impl std::fmt::Debug for AccessLog {
 }
 
 impl AccessLog {
-  /// Checks the configuration and opens where the logger writes.
+  /// Checks the configuration and opens where the logger writes, with the configuration's
+  /// threads for a gRPC logger.
   pub fn new(config: &AccessLogConfig) -> Result<Self, String> {
-    let (filter, formatter, destination) = parse(config)?;
-    Ok(Self {
-      filter,
-      formatter,
-      sink: Sink::open(&destination)?,
-    })
+    let (filter, output) = parse(config)?;
+    let output = match output {
+      Output::Text(formatter, destination) => Written::Text(formatter, Sink::open(&destination)?),
+      Output::HttpGrpc(c) => {
+        let Some(threads) = crate::config_env::threads() else {
+          return Err(format!(
+            "access log '{}' needs the threads of the network filter's configuration",
+            config.name
+          ));
+        };
+        Written::HttpGrpc(http_grpc::HttpGrpc::new(&c, threads)?)
+      },
+    };
+    Ok(Self { filter, output })
   }
 
   /// A logger that writes to `sink`, for tests.
   #[cfg(test)]
   pub fn with_sink(config: &AccessLogConfig, sink: Arc<Mutex<Vec<u8>>>) -> Result<Self, String> {
-    let (filter, formatter, _) = parse(config)?;
+    let (filter, output) = parse(config)?;
+    let Output::Text(formatter, _) = output else {
+      return Err("not a text logger".to_string());
+    };
     Ok(Self {
       filter,
-      formatter,
-      sink: Sink::Memory(sink),
+      output: Written::Text(formatter, Sink::Memory(sink)),
     })
+  }
+
+  /// The batches of a gRPC logger.
+  pub fn grpc_logger(&self) -> Option<&Arc<grpc::Logger>> {
+    match &self.output {
+      Written::HttpGrpc(l) => Some(l.logger()),
+      Written::Text(..) => None,
+    }
   }
 
   /// `AccessLog::InstanceSharedPtr::log`: writes the line if the filter lets it through.
@@ -84,9 +117,14 @@ impl AccessLog {
     {
       return;
     }
-    let mut line = spare_line();
-    self.formatter.format_into(ctx, &mut line);
-    self.sink.write(line);
+    match &self.output {
+      Written::Text(formatter, sink) => {
+        let mut line = spare_line();
+        formatter.format_into(ctx, &mut line);
+        sink.write(line);
+      },
+      Written::HttpGrpc(l) => l.log(ctx),
+    }
   }
 }
 
@@ -124,14 +162,14 @@ fn spare_sender() -> Sender<Vec<u8>> {
 }
 
 /// Checks an `access_log` entry without opening anything.
-pub fn parse(config: &AccessLogConfig) -> Result<(Option<Filter>, Formatter, Destination), String> {
+pub fn parse(config: &AccessLogConfig) -> Result<(Option<Filter>, Output), String> {
   let filter = config.filter.as_ref().map(Filter::new).transpose()?;
   let Some(ConfigType::TypedConfig(any)) = &config.config_type else {
     return Err(format!("access log '{}' has no typed_config", config.name));
   };
   let decode_error = |e: prost::DecodeError| format!("invalid {}: {e}", any.type_url);
   let default = || Format::parse(DEFAULT_FORMAT, false).map(Formatter::Text);
-  let (formatter, destination) = match any.type_url.as_str() {
+  let output = match any.type_url.as_str() {
     t if t == FileAccessLog::type_url() => {
       let c = FileAccessLog::decode(&any.value[..]).map_err(decode_error)?;
       if c.path.is_empty() {
@@ -142,7 +180,7 @@ pub fn parse(config: &AccessLogConfig) -> Result<(Option<Filter>, Formatter, Des
         Some(AccessLogFormat::LogFormat(f)) => Formatter::new(f)?,
         _ => default()?,
       };
-      (formatter, Destination::File(PathBuf::from(c.path)))
+      Output::Text(formatter, Destination::File(PathBuf::from(c.path)))
     },
     t if t == StdoutAccessLog::type_url() => {
       let c = StdoutAccessLog::decode(&any.value[..]).map_err(decode_error)?;
@@ -150,7 +188,7 @@ pub fn parse(config: &AccessLogConfig) -> Result<(Option<Filter>, Formatter, Des
         Some(stdout_access_log::AccessLogFormat::LogFormat(f)) => Formatter::new(f)?,
         _ => default()?,
       };
-      (formatter, Destination::Stdout)
+      Output::Text(formatter, Destination::Stdout)
     },
     t if t == StderrAccessLog::type_url() => {
       let c = StderrAccessLog::decode(&any.value[..]).map_err(decode_error)?;
@@ -158,7 +196,12 @@ pub fn parse(config: &AccessLogConfig) -> Result<(Option<Filter>, Formatter, Des
         Some(stderr_access_log::AccessLogFormat::LogFormat(f)) => Formatter::new(f)?,
         _ => default()?,
       };
-      (formatter, Destination::Stderr)
+      Output::Text(formatter, Destination::Stderr)
+    },
+    t if t == HttpGrpcAccessLogConfig::type_url() => {
+      let c = HttpGrpcAccessLogConfig::decode(&any.value[..]).map_err(decode_error)?;
+      http_grpc::check(&c)?;
+      Output::HttpGrpc(Box::new(c))
     },
     t => {
       return Err(format!(
@@ -167,7 +210,7 @@ pub fn parse(config: &AccessLogConfig) -> Result<(Option<Filter>, Formatter, Des
       ))
     },
   };
-  Ok((filter, formatter, destination))
+  Ok((filter, output))
 }
 
 /// Lines go to a thread that writes them, so that a stream never waits for the disk.

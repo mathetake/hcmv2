@@ -1,6 +1,7 @@
 //! The configuration of the network filter that runs HCM v2, as filters reach it: while Envoy
 //! creates it, and through the events it runs on the main thread.
 
+use crate::access_log::grpc::Threads;
 use crate::metrics::{Kind, Update};
 use crate::secret::GenericSecret;
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_metrics_result;
@@ -24,6 +25,8 @@ pub trait ConfigEnv {
   fn events(&self) -> Option<Arc<ConfigEvents>>;
   /// Subscribes to the generic secret of a serialized `SdsSecretConfig`.
   fn generic_secret(&mut self, sds_secret_config: &[u8]) -> Option<Arc<GenericSecret>>;
+  /// The gRPC streams and timers of the configuration on each thread, the same each time.
+  fn threads(&mut self) -> Option<Arc<dyn Threads>>;
 }
 
 thread_local! {
@@ -77,6 +80,10 @@ pub fn load_shed_point(name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>> {
 
 pub fn events() -> Option<Arc<ConfigEvents>> {
   with(|e| e.events()).flatten()
+}
+
+pub fn threads() -> Option<Arc<dyn Threads>> {
+  with(|e| e.threads()).flatten()
 }
 
 pub fn generic_secret(sds_secret_config: &[u8]) -> Option<Arc<GenericSecret>> {
@@ -155,6 +162,7 @@ pub(crate) mod tests {
     /// The generic secrets subscribed to, by the names of their `SdsSecretConfig`s; a name that
     /// starts with `unknown` is of no secret.
     pub secrets: Vec<(String, Arc<GenericSecret>)>,
+    pub threads: Option<Arc<crate::access_log::grpc::testing::FakeThreads>>,
   }
 
   impl ConfigEnv for FakeConfigEnv {
@@ -192,6 +200,11 @@ pub(crate) mod tests {
       let secret = Arc::new(GenericSecret::default());
       self.secrets.push((config.name, secret.clone()));
       Some(secret)
+    }
+
+    fn threads(&mut self) -> Option<Arc<dyn Threads>> {
+      let threads = self.threads.get_or_insert_with(Default::default).clone();
+      Some(threads)
     }
   }
 

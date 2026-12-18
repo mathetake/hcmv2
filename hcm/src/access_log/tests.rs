@@ -161,19 +161,24 @@ fn formats() {
       None
     ))
     .unwrap()
-    .2,
-    Destination::Stdout
+    .1,
+    Output::Text(
+      Formatter::Text(Format::parse("%RESPONSE_CODE%", false).unwrap()),
+      Destination::Stdout
+    )
   );
   let stderr = StderrAccessLog::default();
-  let (_, formatter, destination) = parse(&config(
+  let (_, output) = parse(&config(
     any(StderrAccessLog::type_url(), stderr.encode_to_vec()),
     None,
   ))
   .unwrap();
-  assert_eq!(destination, Destination::Stderr);
   assert_eq!(
-    formatter,
-    Formatter::Text(Format::parse(DEFAULT_FORMAT, false).unwrap())
+    output,
+    Output::Text(
+      Formatter::Text(Format::parse(DEFAULT_FORMAT, false).unwrap()),
+      Destination::Stderr
+    )
   );
 }
 
@@ -293,7 +298,10 @@ fn files_get_whole_lines_and_are_shared_by_path() {
   };
   std::fs::write(&path, "before\n").unwrap();
   let (a, b) = (log("a %RESPONSE_CODE%\n"), log("b\n"));
-  assert!(matches!((&a.sink, &b.sink), (Sink::Writer(x), Sink::Writer(y)) if Arc::ptr_eq(x, y)));
+  assert!(matches!(
+    (&a.output, &b.output),
+    (Written::Text(_, Sink::Writer(x)), Written::Text(_, Sink::Writer(y))) if Arc::ptr_eq(x, y)
+  ));
   let h = request();
   let flags = ResponseFlags::default();
   for _ in 0 .. 100 {
@@ -316,7 +324,7 @@ fn files_get_whole_lines_and_are_shared_by_path() {
   assert_eq!(lines.iter().filter(|l| **l == "b").count(), 100);
   drop((a, b));
   let c = log("c\n");
-  assert!(matches!(&c.sink, Sink::Writer(_)));
+  assert!(matches!(&c.output, Written::Text(_, Sink::Writer(_))));
   let _ = std::fs::remove_dir_all(&dir);
 }
 

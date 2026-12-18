@@ -204,7 +204,7 @@ impl SpanTags {
 }
 
 /// `CustomTagUtility::createCustomTag`.
-fn custom_tag(tag: &CustomTagProto) -> Result<CustomTag, String> {
+pub(crate) fn custom_tag(tag: &CustomTagProto) -> Result<CustomTag, String> {
   if tag.tag.is_empty() {
     return Err("custom_tags: tag: value length must be at least 1 characters".to_string());
   }
@@ -759,34 +759,45 @@ fn modify_span(span: &Span, f: &Finish, upstream: bool) {
 
 /// `CustomTag::applySpan`.
 fn apply_custom_tag(span: &Span, tag: &CustomTag, f: &Finish) {
-  let value: std::borrow::Cow<[u8]> = match &tag.source {
-    TagSource::Literal(v) => v.as_bytes().into(),
-    TagSource::RequestHeader { name, default } => f
-      .request_headers
-      .and_then(|h| h.get(name))
-      .unwrap_or(default.as_bytes())
-      .into(),
-    TagSource::Metadata {
-      kind,
-      namespace,
-      path,
-      default,
-    } => {
-      let metadata = match kind {
-        MetadataKind::Request => f.info.dynamic_metadata,
-        MetadataKind::Route => f.route_metadata,
-        // Envoy keeps the metadata of clusters and of their hosts.
-        MetadataKind::Cluster | MetadataKind::Host => None,
-      };
-      match metadata.and_then(|m| metadata_text(m, namespace, path)) {
-        Some(v) => v.into_bytes().into(),
-        None => default.as_bytes().into(),
-      }
-    },
-    TagSource::Format(format) => format.format(&f.ctx()).into(),
-  };
+  let value = tag.value(&f.ctx(), f.route_metadata);
   if !value.is_empty() {
     span.typed_tag(&tag.name, &value, tag.value_type);
+  }
+}
+
+impl CustomTag {
+  /// `CustomTag::value`, of a stream whose route has `route_metadata`.
+  pub(crate) fn value<'a>(
+    &'a self,
+    ctx: &Context<'a>,
+    route_metadata: Option<&'a Metadata>,
+  ) -> std::borrow::Cow<'a, [u8]> {
+    match &self.source {
+      TagSource::Literal(v) => v.as_bytes().into(),
+      TagSource::RequestHeader { name, default } => ctx
+        .request_headers
+        .and_then(|h| h.get(name))
+        .unwrap_or(default.as_bytes())
+        .into(),
+      TagSource::Metadata {
+        kind,
+        namespace,
+        path,
+        default,
+      } => {
+        let metadata = match kind {
+          MetadataKind::Request => ctx.info.dynamic_metadata,
+          MetadataKind::Route => route_metadata,
+          // Envoy keeps the metadata of clusters and of their hosts.
+          MetadataKind::Cluster | MetadataKind::Host => None,
+        };
+        match metadata.and_then(|m| metadata_text(m, namespace, path)) {
+          Some(v) => v.into_bytes().into(),
+          None => default.as_bytes().into(),
+        }
+      },
+      TagSource::Format(format) => format.format(ctx).into(),
+    }
   }
 }
 
