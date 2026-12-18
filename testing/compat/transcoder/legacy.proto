@@ -1,0 +1,16 @@
+// proto2 messages of the transcoder's compat cases.
+
+syntax = "proto2";
+
+package hcmv2.test;
+
+message Legacy {
+  required int64 id = 1;
+  optional string name = 2;
+  required Inner inner = 3;
+  repeated Inner items = 4;
+}
+
+message Inner {
+  required string v = 1;
+}

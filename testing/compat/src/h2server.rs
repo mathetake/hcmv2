@@ -370,6 +370,28 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         }
         continue;
       }
+      if r.path.starts_with(crate::transcoder::PREFIX) {
+        let a = crate::transcoder::answer(&raw, &r.body);
+        raw.extend_from_slice(&r.body);
+        log.lock().unwrap().push(raw);
+        let headers: Vec<(&str, &str)> = a.headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let end = a.data.is_empty() && a.trailers.is_none();
+        if let Ok(mut send) = respond.send_response(response(a.status, &headers), end) {
+          let last = a.data.len();
+          for (i, d) in a.data.into_iter().enumerate() {
+            let _ = send.send_data(Bytes::from(d), i + 1 == last && a.trailers.is_none());
+          }
+          if let Some(trailers) = a.trailers {
+            let mut t = http::HeaderMap::new();
+            for (k, v) in trailers {
+              t.insert(k, http::HeaderValue::from_str(&v).unwrap());
+            }
+            let _ = send.send_trailers(t);
+          }
+          sending.push(send);
+        }
+        continue;
+      }
       raw.extend_from_slice(&r.body);
       log.lock().unwrap().push(raw);
       let path = if r.retry { "/" } else { r.path.as_str() };

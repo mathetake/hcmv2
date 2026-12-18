@@ -17,6 +17,7 @@ pub mod fault;
 pub mod geoip;
 pub mod global_ratelimit;
 mod grpc;
+pub mod grpc_json_transcoder;
 pub mod grpc_stats;
 pub mod grpc_web;
 pub mod header_mutation;
@@ -119,6 +120,10 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (geoip::TYPE_URL, geoip::new_factory),
   (global_ratelimit::TYPE_URL, global_ratelimit::new_factory),
   (grpc_stats::TYPE_URL, |_, c| grpc_stats::new_factory(c)),
+  (
+    grpc_json_transcoder::TYPE_URL,
+    grpc_json_transcoder::new_factory,
+  ),
   (grpc_web::TYPE_URL, |_, c| grpc_web::new_factory(c)),
   (header_mutation::TYPE_URL, |_, c| {
     header_mutation::new_factory(c)
@@ -164,6 +169,10 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   (
     global_ratelimit::ROUTE_TYPE_URL,
     global_ratelimit::new_route_config,
+  ),
+  (
+    grpc_json_transcoder::TYPE_URL,
+    grpc_json_transcoder::new_route_config,
   ),
   (
     header_mutation::ROUTE_TYPE_URL,

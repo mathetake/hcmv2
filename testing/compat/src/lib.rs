@@ -21,6 +21,7 @@ mod h2client;
 mod h2min;
 mod h2server;
 mod rls;
+mod transcoder;
 pub use h2client::{H2Client, H2Request};
 
 /// A test CA, and the certificates it issued to the proxy and its client.
@@ -1855,6 +1856,9 @@ fn sds_file(value: Option<&str>) -> String {
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
 /// a request took.
+/// The descriptor set of `hcmv2.test.Library`, the gRPC-JSON transcoder's service.
+const TRANSCODER_DESCRIPTOR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/transcoder/library.pb");
+
 const ROUTE_CONFIG: &str = r#"route_config:
   validate_clusters: false
   internal_only_headers: [X-Internal-Only]
@@ -2947,6 +2951,78 @@ const ROUTE_CONFIG: &str = r#"route_config:
         ss_cookie:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
+  - name: transcoder
+    domains: ["transcoder.example.com"]
+    typed_per_filter_config:
+      transcoder:
+        "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+        config: {}
+    routes:
+    - match: {prefix: "/hcmv2.test.Library/"}
+      route: {cluster: h2}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
+  - name: transcoder_opts
+    domains: ["transcoder-opts.example.com"]
+    typed_per_filter_config:
+      transcoder:
+        "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+        config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_json_transcoder.v3.GrpcJsonTranscoder
+          proto_descriptor: TRANSCODER_DESCRIPTOR
+          services: [hcmv2.test.Library]
+          print_options:
+            add_whitespace: true
+            always_print_primitive_fields: true
+            always_print_enums_as_ints: true
+            preserve_proto_field_names: true
+            stream_newline_delimited: true
+          match_incoming_request_route: true
+          ignored_query_parameters: [api_key]
+          auto_mapping: true
+          convert_grpc_status: true
+          url_unescape_spec: ALL_CHARACTERS
+          query_param_unescape_plus: true
+          match_unregistered_custom_verb: true
+          request_validation_options:
+            reject_unknown_method: true
+            reject_unknown_query_parameters: true
+            reject_binding_body_field_collisions: true
+          case_insensitive_enum_parsing: true
+          max_request_body_size: 64
+          max_response_body_size: 64
+    routes:
+    - match: {prefix: "/"}
+      route: {cluster: h2}
+  - name: transcoder_sse
+    domains: ["transcoder-sse.example.com"]
+    typed_per_filter_config:
+      transcoder:
+        "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+        config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_json_transcoder.v3.GrpcJsonTranscoder
+          proto_descriptor: TRANSCODER_DESCRIPTOR
+          services: [hcmv2.test.Library]
+          print_options: {stream_sse_style_delimited: true}
+          capture_unknown_query_parameters: true
+          ignore_unknown_query_parameters: true
+    routes:
+    - match: {prefix: "/hcmv2.test.Library/"}
+      route: {cluster: h2}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
+  - name: transcoder_off
+    domains: ["transcoder-off.example.com"]
+    typed_per_filter_config:
+      transcoder:
+        "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+        config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_json_transcoder.v3.GrpcJsonTranscoder
+          proto_descriptor: TRANSCODER_DESCRIPTOR
+          ignore_unknown_query_parameters: true
+    routes:
     - match: {prefix: "/"}
       route: {cluster: backend}
   - name: grpc_web
@@ -4417,6 +4493,7 @@ http_filters:
   let mut route_config = if routes.is_empty() {
     ROUTE_CONFIG
       .replace("RECORDER_MODULE", recorder)
+      .replace("TRANSCODER_DESCRIPTOR", TRANSCODER_DESCRIPTOR)
       .replace("OUTLIER_CLUSTER", &format!("outlier_{stat_prefix}"))
   } else {
     routes.to_string()
@@ -4450,6 +4527,7 @@ http_filters:
   let access_logs = access_logs.replace("ACCESS_LOG", access_log);
   let access_log_format = ACCESS_LOG_FORMAT;
   let upstream_log_format = UPSTREAM_LOG_FORMAT;
+  let transcoder_descriptor = TRANSCODER_DESCRIPTOR;
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
 stat_prefix: {stat_prefix}
@@ -5121,6 +5199,13 @@ http_filters:
   disabled: true
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb
+- name: transcoder
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_json_transcoder.v3.GrpcJsonTranscoder
+    proto_descriptor: {transcoder_descriptor}
+    services: [hcmv2.test.Library]
+    convert_grpc_status: true
 - name: gs_all
   disabled: true
   typed_config:

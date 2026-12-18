@@ -76,6 +76,20 @@ impl Gauge {
     self.update(Update::Decrease(1));
   }
 
+  /// Adds `value`, on the downstream connection.
+  pub fn add(&self, value: u64) {
+    if value > 0 {
+      self.update(Update::Increase(value));
+    }
+  }
+
+  /// Subtracts `value`, on the downstream connection.
+  pub fn sub(&self, value: u64) {
+    if value > 0 {
+      self.update(Update::Decrease(value));
+    }
+  }
+
   /// Sets the gauge, on the downstream connection.
   pub fn set(&self, value: u64) {
     self.update(Update::Set(value));

@@ -1,0 +1,180 @@
+// The service the compat suite transcodes JSON to and from. Its backend answers by the request's
+// `x-answer` header; see `src/transcoder.rs`.
+syntax = "proto3";
+
+package hcmv2.test;
+
+import "google/api/annotations.proto";
+import "google/api/httpbody.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+import "legacy.proto";
+
+service Library {
+  rpc GetShelf(Shelf) returns (Shelf) {
+    option (google.api.http) = {get: "/shelves/{id}"};
+  }
+  rpc CreateShelf(Shelf) returns (Shelf) {
+    option (google.api.http) = {post: "/shelves" body: "*"};
+  }
+  rpc UpdateBook(UpdateBookRequest) returns (UpdateBookRequest) {
+    option (google.api.http) = {
+      patch: "/shelves/{shelf}/books/{book.id}"
+      body: "book"
+      additional_bindings {put: "/v2/shelves/{shelf}/books/{book.id}" body: "*"}
+    };
+  }
+  rpc Echo(Everything) returns (Everything) {
+    option (google.api.http) = {
+      post: "/echo"
+      body: "*"
+      additional_bindings {get: "/echo"}
+      additional_bindings {post: "/echo/nested/{s}" body: "nested"}
+    };
+  }
+  rpc Clear(Shelf) returns (Shelf) {
+    option (google.api.http) = {post: "/shelves/{id}:clear"};
+  }
+  rpc GetFile(File) returns (File) {
+    option (google.api.http) = {get: "/files/{path=**}"};
+  }
+  rpc GetPage(Page) returns (Page) {
+    option (google.api.http) = {get: "/v1/{name=projects/*/pages/*}"};
+  }
+  rpc ListBooks(Shelf) returns (stream Shelf) {
+    option (google.api.http) = {get: "/shelves/{id}/books"};
+  }
+  rpc AddBooks(stream Shelf) returns (Shelf) {
+    option (google.api.http) = {post: "/shelves:batch" body: "*"};
+  }
+  rpc Chat(stream Shelf) returns (stream Shelf) {
+    option (google.api.http) = {post: "/chat" body: "*"};
+  }
+  rpc Upload(UploadRequest) returns (google.api.HttpBody) {
+    option (google.api.http) = {post: "/upload/{name}" body: "body"};
+  }
+  rpc RawEcho(google.api.HttpBody) returns (google.api.HttpBody) {
+    option (google.api.http) = {post: "/raw" body: "*"};
+  }
+  rpc UploadStream(stream UploadRequest) returns (Shelf) {
+    option (google.api.http) = {post: "/upload-stream/{name}" body: "body"};
+  }
+  rpc Download(Shelf) returns (stream google.api.HttpBody) {
+    option (google.api.http) = {get: "/download/{id}"};
+  }
+  rpc Wrapped(Shelf) returns (WrappedBody) {
+    option (google.api.http) = {get: "/wrapped/{id}" response_body: "body"};
+  }
+  rpc Custom(Shelf) returns (Shelf) {
+    option (google.api.http) = {custom: {kind: "PURGE" path: "/shelves/{id}"}};
+  }
+  rpc Unmapped(Shelf) returns (Shelf);
+  rpc Legacy(hcmv2.test.Legacy) returns (hcmv2.test.Legacy) {
+    option (google.api.http) = {
+      post: "/legacy"
+      body: "*"
+    };
+  }
+}
+
+enum Genre {
+  GENRE_UNSPECIFIED = 0;
+  FICTION = 1;
+  HISTORY = 2;
+}
+
+message Shelf {
+  int64 id = 1;
+  string theme = 2;
+  repeated Book books = 3;
+  Genre genre = 4;
+}
+
+message Book {
+  int64 id = 1;
+  string title = 2;
+  string author_name = 3;
+}
+
+message UpdateBookRequest {
+  int64 shelf = 1;
+  Book book = 2;
+  google.protobuf.FieldMask mask = 3;
+}
+
+message File {
+  string path = 1;
+}
+
+message Page {
+  string name = 1;
+  int32 page_size = 2;
+}
+
+message UploadRequest {
+  string name = 1;
+  google.api.HttpBody body = 2;
+}
+
+message WrappedBody {
+  google.api.HttpBody body = 1;
+  string note = 2;
+}
+
+message Everything {
+  double d = 1;
+  float f = 2;
+  int64 i64 = 3;
+  uint64 u64 = 4;
+  int32 i32 = 5;
+  fixed64 fx64 = 6;
+  fixed32 fx32 = 7;
+  bool b = 8;
+  string s = 9;
+  bytes by = 12;
+  uint32 u32 = 13;
+  Genre e = 14;
+  sfixed32 sfx32 = 15;
+  sfixed64 sfx64 = 16;
+  sint32 si32 = 17;
+  sint64 si64 = 18;
+  Everything nested = 19;
+  repeated int32 ri32 = 20;
+  repeated string rs = 21;
+  repeated Everything rn = 22;
+  repeated Genre re = 23;
+  map<string, int32> m = 24;
+  map<int64, Everything> mn = 25;
+  map<bool, string> mb = 26;
+  oneof choice {
+    string os = 27;
+    int32 oi = 28;
+    Book ob = 29;
+  }
+  optional int32 opt = 30;
+  google.protobuf.Timestamp ts = 31;
+  google.protobuf.Duration du = 32;
+  google.protobuf.FieldMask fm = 33;
+  google.protobuf.Struct st = 34;
+  google.protobuf.Value v = 35;
+  google.protobuf.ListValue lv = 36;
+  google.protobuf.Any any = 37;
+  google.protobuf.Int32Value w32 = 38;
+  google.protobuf.StringValue ws = 39;
+  google.protobuf.BoolValue wb = 40;
+  google.protobuf.BytesValue wby = 41;
+  google.protobuf.DoubleValue wd = 42;
+  google.protobuf.UInt64Value wu64 = 43;
+  string snake_case_name = 44;
+  string json_named = 45 [json_name = "customName"];
+  repeated google.protobuf.Value rv = 46;
+  map<string, google.protobuf.Value> mv = 47;
+  google.protobuf.Empty empty = 48;
+  repeated double rd = 49;
+  repeated bytes rby = 50;
+}

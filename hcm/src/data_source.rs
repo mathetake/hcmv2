@@ -21,7 +21,7 @@ pub fn read(source: &DataSource, allow_empty: bool, max_size: u64) -> Result<Vec
   Ok(data)
 }
 
-fn read_file(path: &str, allow_empty: bool, max_size: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_file(path: &str, allow_empty: bool, max_size: u64) -> Result<Vec<u8>, String> {
   if max_size > 0 {
     let meta = std::fs::metadata(path).map_err(|_| format!("file {path} does not exist"))?;
     if meta.len() > max_size {

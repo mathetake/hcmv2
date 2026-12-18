@@ -73,7 +73,8 @@ fn status(h: &HeaderMap) -> u32 {
 }
 
 /// `Grpc::Common::isGrpcResponseHeaders`.
-fn is_grpc_response(h: &HeaderMap, end_stream: bool) -> bool {
+/// `Grpc::Common::isGrpcResponseHeaders`.
+pub(crate) fn is_grpc_response(h: &HeaderMap, end_stream: bool) -> bool {
   if end_stream {
     return h.contains(b"grpc-status");
   }

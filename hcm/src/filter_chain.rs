@@ -1038,7 +1038,7 @@ impl FilterChain {
     );
     let headers_only = self.is_grpc_request || body.is_empty() || self.is_head_request;
     self.state.response_headers = Some(headers);
-    self.state.response_trailers = None;
+    // Upstream trailers already in stay for the access log, as Envoy's response trailers map does.
     self
       .state
       .continue_requests

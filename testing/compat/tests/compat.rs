@@ -3621,6 +3621,245 @@ fn jwt_authn_cases() -> Vec<Case> {
   ]
 }
 
+/// `envoy.filters.http.grpc_json_transcoder` with `hcmv2.test.Library`, whose backend answers by
+/// `x-answer` (`src/transcoder.rs`).
+fn transcoder_cases() -> Vec<Case> {
+  let req = |host: &str, method: &str, path: &str, headers: &str, body: &str| {
+    Step::new(
+      format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{headers}content-length: {}\r\n\r\n{body}",
+        body.len()
+      )
+      .as_bytes(),
+    )
+  };
+  let answer = |how: &str| format!("x-answer: {how}\r\n");
+  let hex = |b: &[u8]| b.iter().map(|c| format!("{c:02x}")).collect::<String>();
+  let frame = |m: &[u8]| {
+    let mut f = vec![0];
+    f.extend_from_slice(&(m.len() as u32).to_be_bytes());
+    f.extend_from_slice(m);
+    f
+  };
+  let t = "transcoder.example.com";
+  let opts = "transcoder-opts.example.com";
+  let sse = "transcoder-sse.example.com";
+  let off = "transcoder-off.example.com";
+  let json = "content-type: application/json\r\n";
+  let everything = r#"{"d":1.5,"f":0.1,"i64":"-9007199254740993","u64":"18446744073709551615",
+    "i32":-7,"fx64":"5","fx32":6,"b":true,"s":"h\u00e9llo <\u0001> \ud83d\ude00 'q'","by":"aGk_",
+    "u32":4294967295,"e":"HISTORY","sfx32":-1,"sfx64":"-2","si32":-3,"si64":"-4",
+    "nested":{"nested":{"s":"deep"}},"ri32":[1,-2],"rs":["a","b"],"rn":[{"i32":1},{}],
+    "re":["FICTION",2],"m":{"a":1,"b":0},"mn":{"-5":{"s":"x"}},"mb":{"false":"n"},"ob":{"id":1},
+    "opt":0,"ts":"2024-02-29T12:00:00.123456Z","du":"3.5s","fm":"aB.cD,e",
+    "st":{"k":[1,"x",null,true,{"n":{}}]},"v":{"a":[]},"lv":[1,"2"],
+    "any":{"@type":"type.googleapis.com/hcmv2.test.Book","id":"3"},"w32":5,"ws":"s","wb":false,
+    "wby":"AA==","wd":-0.0,"wu64":"7","snakeCaseName":"sc","customName":"cn","rv":[1,null],
+    "mv":{"k":"v"},"empty":{},"rd":[1e300,"Infinity","-Infinity","NaN",0.5,1e-7],
+    "rby":["","/w=="]}"#;
+  let chunked = |host: &str, path: &str, parts: &[&str]| {
+    let mut s =
+      format!("POST {path} HTTP/1.1\r\nHost: {host}\r\ntransfer-encoding: chunked\r\n\r\n");
+    for p in parts {
+      s += &format!("{:x}\r\n{p}\r\n", p.len());
+    }
+    s += "0\r\n\r\n";
+    s
+  };
+  let deep = format!(
+    "{}{}",
+    r#"{"nested":"#.repeat(101),
+    "{}".to_string() + &"}".repeat(101)
+  );
+  let h2 = |method: &str, path: &str, body: &str| H2Request {
+    method: method.to_string(),
+    authority: t.to_string(),
+    body: body.as_bytes().to_vec(),
+    ..H2Request::get(path)
+  };
+  vec![
+    (
+      "transcoder_unary",
+      vec![
+        req(t, "GET", "/shelves/12?theme=a%20b&books.title=t&genre=FICTION", "", ""),
+        req(t, "POST", "/shelves", json, r#"{"id":"3","theme":"x","books":[{"id":1,"authorName":"a"}]}"#),
+        req(t, "PATCH", "/shelves/3/books/4", "", r#"{"title":"x","id":9}"#),
+        req(t, "PUT", "/v2/shelves/3/books/4", "", r#"{"book":{"title":"y"},"mask":"title,authorName"}"#),
+        req(t, "POST", "/shelves/5:clear", "", ""),
+        req(t, "GET", "/files/a/b%2Fc/d", "", ""),
+        req(t, "GET", "/v1/projects/p1/pages/x%20y?pageSize=3&page_size=4", "", ""),
+        req(t, "PURGE", "/shelves/9", "", ""),
+        req(t, "POST", "/echo/nested/abc", "", r#"{"i32":5}"#),
+        req(t, "GET", "/echo?s=q&ri32=1&ri32=2&e=HISTORY&b=true&d=1e3&nested.s=n&by=_w&ts=1970-01-01T00:00:00Z", "", ""),
+        req(t, "GET", "/shelves/12?id=13", "", ""),
+        req(t, "GET", "/shelves/12/", "", ""),
+        req(t, "POST", "/echo", json, "  "),
+      ],
+    ),
+    (
+      "transcoder_everything",
+      vec![
+        req(t, "POST", "/echo", json, everything),
+        req(t, "POST", "/echo", json, "{s:'single', 'i32':+1, rs:['a',], ri32:[01],}"),
+        req(t, "POST", "/echo", json, r#"{"i64":1e3,"u64":"18446744073709551616"}"#),
+        req(t, "POST", "/echo", json, r#"{"i32":1.0,"f":3.5e38,"rs":"one","b":"true"}"#),
+        req(t, "POST", "/echo", json, r#"{"ts":"2024-02-30T00:00:00Z"}"#),
+        req(t, "POST", "/echo", json, r#"{"du":"1"}"#),
+        req(t, "POST", "/echo", json, r#"{"any":{"id":1}}"#),
+        req(t, "POST", "/echo", json, r#"{"any":{"@type":"type.googleapis.com/google.protobuf.Duration","value":"2s"}}"#),
+        req(t, "POST", "/echo", json, r#"{"m":{"a":1,"a":2}}"#),
+      ],
+    ),
+    (
+      "transcoder_bad_json",
+      vec![
+        req(t, "POST", "/echo", json, r#"{"i32":"x"}"#),
+        req(t, "POST", "/echo", json, r#"{"nested":{"rn":[{"u32":-1}]}}"#),
+        req(t, "POST", "/echo", json, r#"{"os":"a","oi":1}"#),
+        req(t, "POST", "/echo", json, r#"{"i32": 1,, }"#),
+        req(t, "POST", "/echo", json, r#"{"s": "abc"#),
+        req(t, "POST", "/echo", json, r#"{"s":"\ud800"}"#),
+        req(t, "POST", "/echo", json, r#"[1,2]"#),
+        req(t, "POST", "/echo", json, r#"{"a":1} x"#),
+        req(t, "POST", "/echo", json, &deep),
+        Step::new(b"POST /echo HTTP/1.1\r\nHost: transcoder.example.com\r\ncontent-length: 9\r\n\r\n{\"s\":\"\xff\"}"),
+      ],
+    ),
+    (
+      "transcoder_required",
+      vec![
+        req(t, "POST", "/legacy", json, r#"{"id":1,"inner":{"v":"a"},"items":[{"v":"b"}]}"#),
+        req(t, "POST", "/legacy", json, r#"{"inner":{"v":"a"}}"#),
+        req(t, "POST", "/legacy", json, r#"{"id":1,"inner":{}}"#),
+        req(t, "POST", "/legacy", json, r#"{"id":1,"inner":{"v":"a"},"items":[{}]}"#),
+        req(t, "POST", "/legacy", json, r#"{"id":null,"inner":{"v":"a"}}"#),
+        req(t, "POST", "/legacy", json, r#"{"id":1,"inner":null}"#),
+        req(t, "POST", "/legacy", json, r#"{"id":"x","inner":{"v":"a"}}"#),
+        req(t, "POST", "/legacy?id=2", json, r#"{"inner":{"v":"a"}}"#),
+        req(t, "POST", "/legacy?inner.v=q", json, r#"{"id":3}"#),
+      ],
+    ),
+    (
+      "transcoder_passthrough",
+      vec![
+        req(t, "GET", "/nothing", "", ""),
+        req(t, "GET", "/shelves/1?nope=1", "", ""),
+        req(t, "DELETE", "/shelves/1", "", ""),
+        req(t, "POST", "/hcmv2.test.Library/GetShelf", "content-type: application/grpc\r\n", ""),
+        req(off, "GET", "/shelves/1", "", ""),
+      ],
+    ),
+    (
+      "transcoder_chunked",
+      vec![
+        Step::new(chunked(t, "/echo", &["{\"s\":\"a", "bc\",\"i3", "2\":1", "2,\"by\":\"\u{e9}", "\"}"]).as_bytes()),
+        Step::new(chunked(t, "/echo", &["{\"s\":\"\\u00", "e9\"}"]).as_bytes()),
+        Step::new(chunked(t, "/shelves:batch", &["[{\"id\":1},", "{\"id\":2}", ",{\"id\":3}]"]).as_bytes()),
+        Step::new(chunked(t, "/shelves:batch", &["[", "]"]).as_bytes()),
+        Step::new(chunked(t, "/shelves:batch", &[r#"{"id":1}"#]).as_bytes()),
+        Step::new(chunked(t, "/shelves:batch", &["[{\"id\":\"x\"}]"]).as_bytes()),
+        Step::new(chunked(t, "/chat", &["[{\"id\":1}", ",{\"theme\":\"t\"}]"]).as_bytes()),
+      ],
+    ),
+    (
+      "transcoder_responses",
+      vec![
+        req(t, "GET", "/shelves/1/books", &answer("repeat-3"), ""),
+        req(t, "GET", "/shelves/1/books", &answer("empty"), ""),
+        req(t, "GET", "/shelves/1/books", &answer("split"), ""),
+        req(t, "GET", "/shelves/1", &answer("split"), ""),
+        req(t, "GET", "/shelves/1", &answer("repeat-2"), ""),
+        req(t, "GET", "/shelves/1", &answer("empty"), ""),
+        req(t, "GET", "/shelves/1", &answer("no-status"), ""),
+        req(t, "GET", "/shelves/1", &answer(&format!("raw-{}", hex(&frame(b"\x08\x01\x12")))), ""),
+        req(t, "GET", "/shelves/1", &answer(&format!("raw-{}", hex(&frame(b"\x20\x09")))), ""),
+        req(t, "GET", "/shelves/1", &answer("raw-0100000000"), ""),
+        req(t, "GET", "/shelves/1", &answer("raw-000000"), ""),
+        req(t, "GET", "/shelves/1", &answer("http-503"), ""),
+      ],
+    ),
+    (
+      "transcoder_status",
+      vec![
+        req(t, "GET", "/shelves/1", &answer("trailers-only-5"), ""),
+        req(t, "GET", "/shelves/1", &answer("status-7"), ""),
+        req(t, "GET", "/shelves/1", &answer("echo-status-3"), ""),
+        req(t, "GET", "/shelves/1", &answer("details"), ""),
+        req(t, "GET", "/shelves/1", &answer("trailers-only-99"), ""),
+        req(t, "GET", "/shelves/1", &answer("trailers-only-x"), ""),
+        req(t, "GET", "/shelves/1/books", &answer("trailers-only-14"), ""),
+        req(t, "GET", "/shelves/1/books", &answer("status-13"), ""),
+        req(t, "GET", "/shelves/1/books", &answer("echo-status-13"), ""),
+      ],
+    ),
+    (
+      "transcoder_http_body",
+      vec![
+        req(t, "POST", "/upload/n1?body.content_type=x", "content-type: text/plain\r\n", "raw ~ text"),
+        req(t, "POST", "/upload/n1", "", ""),
+        req(t, "POST", "/raw?content_type=y", "content-type: image/png\r\n", "\x01\x02"),
+        req(t, "POST", "/upload-stream/s1", "content-type: a/b\r\n", "abc"),
+        req(t, "GET", "/download/1", &answer(&format!("raw-{}", hex(&frame(b"\x0a\x03a/b\x12\x02hi")))), ""),
+        req(t, "GET", "/download/1", &answer(&format!("repeat-2\r\nx-unused: {}", 1)), ""),
+        req(t, "GET", "/wrapped/1", &answer(&format!("raw-{}", hex(&frame(b"\x0a\x08\x0a\x01c\x12\x03xyz\x12\x01n")))), ""),
+        req(t, "GET", "/wrapped/1", &answer("raw-0000000003ffffff"), ""),
+      ],
+    ),
+    (
+      "transcoder_options",
+      vec![
+        req(opts, "GET", "/shelves/12?api_key=k", "", ""),
+        req(opts, "GET", "/shelves/12?genre=fiction", "", ""),
+        req(opts, "GET", "/shelves/12?genre=Fiction-x", "", ""),
+        req(opts, "GET", "/shelves/12?nope=1", "", ""),
+        req(opts, "GET", "/nothing", "", ""),
+        req(opts, "POST", "/hcmv2.test.Library/Unmapped", json, r#"{"id":4}"#),
+        req(opts, "POST", "/shelves/5:other", "", ""),
+        req(opts, "GET", "/files/a%2Fb+c?path=z", "", ""),
+        req(opts, "GET", "/echo?s=a+b", "", ""),
+        req(opts, "PATCH", "/shelves/3/books/4", "", r#"{"id":5}"#),
+        req(opts, "PATCH", "/shelves/3/books/4", "", r#"{"id":4}"#),
+        req(opts, "GET", "/shelves/1/books", &answer("repeat-2"), ""),
+        req(opts, "GET", "/shelves/1", &answer("trailers-only-5"), ""),
+        req(opts, "POST", "/shelves", json, &format!(r#"{{"theme":"{}"}}"#, "x".repeat(80))),
+        req(opts, "GET", "/shelves/1", &answer("repeat-12"), ""),
+      ],
+    ),
+    (
+      "transcoder_sse",
+      vec![
+        req(sse, "GET", "/shelves/1/books?extra=1", &answer("repeat-2"), ""),
+        req(sse, "GET", "/shelves/1/books", &answer("empty"), ""),
+        req(sse, "POST", "/upload/n?a=1&a=2", "", "data"),
+        req(sse, "POST", "/upload/n?b.c=3", "", "data"),
+        req(sse, "GET", "/shelves/1", &answer("trailers-only-5"), ""),
+      ],
+    ),
+    (
+      "transcoder_h2",
+      // One request a step: the streams of a step finish in any order.
+      [
+        h2("GET", "/shelves/7?theme=h2", ""),
+        h2("POST", "/echo", everything),
+        h2("GET", "/shelves/1/books", "").header("x-answer", "repeat-2"),
+        h2("GET", "/shelves/1", "").header("x-answer", "status-5"),
+        h2("POST", "/echo", r#"{"i32":"x"}"#),
+        H2Request {
+          trailers: vec![("x-tr".to_string(), "1".to_string())],
+          ..h2("POST", "/shelves:batch", r#"[{"id":1}]"#)
+        },
+        H2Request {
+          trailers: vec![("x-tr".to_string(), "1".to_string())],
+          ..h2("POST", "/upload/t", "body")
+        },
+      ]
+      .into_iter()
+      .map(|r| Step::h2(vec![r]))
+      .collect(),
+    ),
+  ]
+}
+
 fn grpc_web_cases() -> Vec<Case> {
   use base64::Engine as _;
   let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
@@ -5242,6 +5481,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(stateful_session_cases());
   cases.extend(jwt_authn_cases());
   cases.extend(grpc_web_cases());
+  cases.extend(transcoder_cases());
   cases.extend(grpc_stats_cases());
   cases.extend(ext_proc_cases());
   cases.extend(rbac_cases());
@@ -5641,10 +5881,15 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
       continue;
     }
     let (again, log) = run_unit(&envoy_bin, &modules, &backend, additions, &differing);
-    for (name, _) in first {
+    for (name, first_report) in first {
       match again.iter().find(|(failed, _)| *failed == name) {
         Some((_, report)) => failures.push(report.clone()),
-        None => unsteady.push(name),
+        None => {
+          if std::env::var_os("COMPAT_SHOW_UNSTEADY").is_some() {
+            eprintln!("{first_report}");
+          }
+          unsteady.push(name)
+        },
       }
     }
     logs.extend(log);

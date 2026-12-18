@@ -182,6 +182,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | External processing | `envoy.filters.http.ext_proc` | An Envoy gRPC processor, every body mode |
 | Fault injection | `envoy.filters.http.fault` | |
 | gRPC stats | `envoy.filters.http.grpc_stats` | |
+| gRPC-JSON transcoder | `envoy.filters.http.grpc_json_transcoder` | |
 | gRPC-Web | `envoy.filters.http.grpc_web` | |
 | Geoip | `envoy.filters.http.geoip` | The MaxMind provider; files are read once |
 | Header mutation | `envoy.filters.http.header_mutation` | |
