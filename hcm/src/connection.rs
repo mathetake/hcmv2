@@ -2936,9 +2936,7 @@ impl Connection {
         },
         ServerEvent::Error(e) => self.protocol_error(e),
       }
-      if self.last_byte_received() && !self.trailers_held() {
-        self.disarm(Timer::Request);
-      }
+      self.settle_request_timeout();
       self.maybe_finish();
     }
     if !self.closed && self.stream.is_none() && self.codec.saw_end_stream() && self.codec.is_idle()
@@ -3576,6 +3574,12 @@ impl Connection {
   }
 
   fn apply(&mut self, outputs: crate::filter_chain::Outputs) {
+    self.apply_outputs(outputs);
+    // The request is decoded before its timer stops.
+    self.settle_request_timeout();
+  }
+
+  fn apply_outputs(&mut self, outputs: crate::filter_chain::Outputs) {
     self.charge_filter_responses();
     if self.go_away() {
       return;
@@ -3610,9 +3614,6 @@ impl Connection {
           | ChainOutput::RequestTrailers
       ) {
         self.touch_stream();
-      }
-      if matches!(output, ChainOutput::RequestTrailers) {
-        self.disarm(Timer::Request);
       }
       if matches!(output, ChainOutput::ResponseHeaders { .. }) {
         self.disarm(Timer::Request);
@@ -4417,14 +4418,19 @@ impl Connection {
   }
 
   /// `hasLastDownstreamByteReceived`.
-  /// Whether the request has trailers that a filter holds back. The request timeout runs until
-  /// the trailers have passed the filters, where it stops with the last data once that is in,
-  /// whoever holds it.
-  fn trailers_held(&self) -> bool {
-    self
+  /// Stops the request timeout once the whole request is read and its end has got as far through
+  /// the filters as Envoy's filter manager has it get.
+  fn settle_request_timeout(&mut self) {
+    if self.shared.settings.timeouts.request_ms == 0 {
+      return;
+    }
+    let awaited = self
       .stream
       .as_ref()
-      .is_some_and(|s| s.chain.state().request_trailers.is_some() && !s.chain.request_ended())
+      .is_some_and(|s| s.chain.request_end_awaited());
+    if !awaited && self.last_byte_received() {
+      self.disarm(Timer::Request);
+    }
   }
 
   fn last_byte_received(&self) -> bool {
@@ -6441,7 +6447,7 @@ mod tests {
     Buffer,
     /// Stops the request headers and keeps a scheduler in `SCHEDULERS`; event 1 continues the
     /// request and event 2 replies with a 429. With `x-hold-trailers` it stops the request's
-    /// trailers instead of its headers.
+    /// trailers instead of its headers, and with `x-stop-all` every frame from the headers on.
     Async,
     /// Sends the request to the host of `x-override`, strictly with `x-strict`, and sets the
     /// `zone` key of the request's `envoy.lb` metadata.
@@ -6546,10 +6552,14 @@ mod tests {
         Behavior::Buffer if !end_stream => return HeadersStatus::StopIteration,
         Behavior::Async => {
           let hold_trailers = headers.contains(b"x-hold-trailers");
+          let stop_all = headers.contains(b"x-stop-all");
           SCHEDULERS.with(|s| s.borrow_mut().push(cb.new_scheduler().unwrap()));
           if hold_trailers {
             self.hold_trailers = true;
             return HeadersStatus::Continue;
+          }
+          if stop_all {
+            return HeadersStatus::StopAllIterationAndBuffer;
           }
           return HeadersStatus::StopIteration;
         },
@@ -11290,6 +11300,54 @@ mod tests {
       timers(&a),
       [set(1, 500), set(2, 15000), Action::CancelTimer(1)]
     );
+  }
+
+  #[test]
+  fn the_request_timeout_runs_while_a_filter_holds_the_end_of_the_request() {
+    let t = TimeoutSettings {
+      request_ms: 500,
+      ..TimeoutSettings::none()
+    };
+    let with = |behavior: Behavior, request: &[u8]| {
+      let settings = Settings {
+        timeouts: t,
+        ..test_settings()
+      };
+      let (mut c, _, clock) = connection_with_clock(behavior, route_to("backend"), settings);
+      let a = c.on_downstream_data(request, false);
+      (c, clock, a)
+    };
+    let held = |request: &[u8]| with(Behavior::Async, request);
+    // Headers that end the request stop the timeout once they have passed the filters.
+    let (mut c, clock, a) = held(GET);
+    assert_eq!(timers(&a), [set(1, 500)]);
+    drop(take_scheduler());
+    assert_eq!(
+      text(&fire(&mut c, &clock, 500, 1)),
+      [reply("504 Gateway Timeout", "request timeout", false)],
+      "the request was complete"
+    );
+    let (mut c, ..) = held(GET);
+    take_scheduler().commit(1);
+    let a = c.on_filter_events();
+    assert_eq!(timers(&a), [set(2, 15000), Action::CancelTimer(1)], "{a:?}");
+
+    // Data that ends it stops the timeout once the filters have it, though one holds it.
+    const POST: &[u8] = b"POST / HTTP/1.1\r\nhost: h\r\nx-hold: 1\r\ncontent-length: 4\r\n\r\nab";
+    let (mut c, _, a) = with(Behavior::Watermark, POST);
+    assert_eq!(timers(&a), [set(1, 500)]);
+    c.on_upstream_pending(1);
+    let a = c.on_downstream_data(b"cd", false);
+    assert_eq!(timers(&a), [Action::CancelTimer(1)], "{a:?}");
+
+    // A filter that stopped every frame keeps the data from its own hook, and the timeout on.
+    const STOPPED: &[u8] =
+      b"POST / HTTP/1.1\r\nhost: h\r\nx-stop-all: 1\r\ncontent-length: 2\r\n\r\nab";
+    let (mut c, _, a) = held(STOPPED);
+    assert_eq!(timers(&a), [set(1, 500)]);
+    take_scheduler().commit(1);
+    let a = c.on_filter_events();
+    assert!(a.contains(&Action::CancelTimer(1)), "{a:?}");
   }
 
   #[test]

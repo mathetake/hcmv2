@@ -266,6 +266,21 @@ impl FilterChain {
     self.decode.end_emitted || self.decode.aborted
   }
 
+  /// Whether the end of the request, once read, has yet to get where Envoy's filter manager stops
+  /// the request timeout (`disarmRequestTimeout`). Headers that end the request stop it when they
+  /// have passed every filter, as trailers do. Data that ends it stops it once the filters have
+  /// it, whichever holds it, unless a filter that stopped all iteration keeps it from its own
+  /// hook. A response that has begun stops it too.
+  pub fn request_end_awaited(&self) -> bool {
+    if self.encode.started || self.decode.end_emitted || self.decode.aborted {
+      return false;
+    }
+    self.state.request_trailers.is_some()
+      || self.decode.held.iter().any(|h| {
+        h.headers == Some(true) || (h.stop_all && h.data.as_ref().is_some_and(|(_, end)| *end))
+      })
+  }
+
   pub fn response_started(&self) -> bool {
     self.encode.headers_emitted
   }

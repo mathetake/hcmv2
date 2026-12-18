@@ -2466,6 +2466,24 @@ fn fault_cases() -> Vec<Case> {
         get("/fault/dry_run", ""),
       ],
     ),
+    // The request timeout, of a second, runs until the end of the request has got through the
+    // filters: for a request without a body that is when its headers have passed them all, and
+    // for one with a body when the filters have the last of it.
+    (
+      "request_timeout_while_a_filter_holds_the_request",
+      vec![
+        get("/fault/filter", "x-envoy-fault-delay-request: 1500\r\n"),
+        Step::new(
+          b"POST /fault/filter HTTP/1.1\r\nHost: fault.example.com\r\nx-envoy-fault-delay-request: \
+            1500\r\ncontent-length: 5\r\n\r\nhello",
+        ),
+        Step::h2(vec![{
+          let mut r = H2Request::get("/fault/filter");
+          r.authority = "fault.example.com".to_string();
+          r.header("x-envoy-fault-delay-request", "1500")
+        }]),
+      ],
+    ),
     (
       "fault_route_delays",
       vec![
@@ -5499,6 +5517,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(ext_proc_attribute_cases())
     .chain(callout_retry_cases())
     .chain(bandwidth_limit_cases())
+    .chain(fault_rate_limit_cases())
     .chain(cel_matcher_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -13241,6 +13260,141 @@ fn bandwidth_limit_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ],
     ),
   ]
+}
+
+/// The fault filter's `response_rate_limit`. Its bucket is the stream's own, of a second's worth
+/// of the limit, and starts with 50 ms worth: a delay of a second fills it, so that what goes at
+/// once and what goes a fill interval later does not depend on timing.
+fn fault_rate_limit_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const TYPE: &str = "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault";
+  const DELAY: &str = "delay: {fixed_delay: 1.2s, percentage: {numerator: 100}}";
+  const ALL: &str = "percentage: {numerator: 100}";
+  let fixed = format!("response_rate_limit: {{fixed_limit: {{limit_kbps: 1}}, {ALL}}}");
+  let from_header = format!("response_rate_limit: {{header_limit: {{}}, {ALL}}}");
+  let routes: Vec<(&str, String)> = vec![
+    ("limited", format!("{DELAY}, {fixed}")),
+    ("header", format!("{DELAY}, {from_header}")),
+    (
+      "fast",
+      format!("response_rate_limit: {{fixed_limit: {{limit_kbps: 1000}}, {ALL}}}"),
+    ),
+    (
+      "never",
+      "response_rate_limit: {fixed_limit: {limit_kbps: 1}, percentage: {numerator: 0}}".to_string(),
+    ),
+    ("most", format!("{fixed}, max_active_faults: 0")),
+    (
+      "aborted",
+      format!("{fixed}, abort: {{http_status: 503, {ALL}}}"),
+    ),
+    (
+      "runtime",
+      format!("{fixed}, response_rate_limit_percent_runtime: fault.rl"),
+    ),
+  ];
+  let mut config = "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    \
+                    routes:\n"
+    .to_string();
+  for (name, settings) in &routes {
+    config += &format!(
+      "    - match: {{prefix: \"/{name}/\"}}\n      route: {{cluster: backend, prefix_rewrite: \
+       \"/\"}}\n      typed_per_filter_config:\n        fault_rl: {{\"@type\": {TYPE}, \
+       {settings}}}\n"
+    );
+  }
+  // A response of the router's own.
+  config += &format!(
+    "    - match: {{prefix: \"/direct/\"}}\n      direct_response: {{status: 200, body: \
+     {{inline_string: \"{}\"}}}}\n      typed_per_filter_config:\n        fault_rl: {{\"@type\": \
+     {TYPE}, {DELAY}, {fixed}}}\n",
+    "abcdefghij".repeat(106)
+  );
+  config += "    - match: {prefix: \"/\"}\n      route: {cluster: backend}\n";
+  let filters = format!("- name: fault_rl\n  typed_config:\n    \"@type\": {TYPE}\n");
+  let get = |path: &str, extra: &str| req(path, &format!("Host: example.com\r\n{extra}"));
+  // A delayed request has a body: the request timeout, shorter than the delay, runs for a
+  // request without one until the delay is over.
+  let post = |path: &str, extra: &str| {
+    Step::new(
+      format!("POST {path} HTTP/1.1\r\nHost: example.com\r\n{extra}content-length: 2\r\n\r\nhi")
+        .as_bytes(),
+    )
+  };
+  let h2 = |r: H2Request| Step::h2(vec![r]);
+  let h2_post = |path: &str| {
+    let mut r = H2Request::get(path);
+    r.method = "POST".to_string();
+    r.body = b"hi".to_vec();
+    h2(r)
+  };
+  let rate = "x-envoy-fault-throughput-response";
+  let cases: Vec<Case> = vec![
+    // The first kilobyte goes at once and the rest a fill interval later.
+    (
+      "fault_response_rate_limit",
+      vec![post("/limited/z/x/1060", "")],
+    ),
+    (
+      "fault_response_rate_limit_over_http2",
+      vec![h2_post("/limited/z/x/1060")],
+    ),
+    (
+      "fault_response_rate_limit_chunked",
+      vec![post("/limited/z/chunked/1060", "")],
+    ),
+    // The trailers wait for the data.
+    (
+      "fault_response_rate_limit_with_trailers",
+      vec![h2_post("/limited/z/trailers/1060")],
+    ),
+    (
+      "fault_response_rate_limit_of_the_request",
+      vec![post("/header/z/x/1060", &format!("{rate}: 1\r\n"))],
+    ),
+    (
+      "fault_response_rate_limit_the_request_does_not_ask_for",
+      vec![
+        post("/header/z/x/1060", ""),
+        post("/header/z/x/1060", &format!("{rate}: 0\r\n")),
+        post(
+          "/header/z/x/1060",
+          &format!("{rate}: 1\r\n{rate}-percentage: 0\r\n"),
+        ),
+      ],
+    ),
+    // Under the limit, and with no body to limit.
+    (
+      "fault_response_rate_limit_not_reached",
+      vec![
+        get("/fast/z/x/20000", ""),
+        get("/fast/z/x/0", ""),
+        head("/fast/z/x/100"),
+        h2(H2Request::get("/fast/z/trailers/100")),
+      ],
+    ),
+    (
+      "fault_response_rate_limit_off",
+      vec![
+        get("/never/z/x/1060", ""),
+        get("/most/z/x/1060", ""),
+        get("/runtime/z/x/1060", ""),
+      ],
+    ),
+    // The filter's own reply and the router's are limited too.
+    (
+      "fault_response_rate_limit_of_local_replies",
+      vec![get("/aborted/z/x/1060", ""), post("/direct/x", "")],
+    ),
+  ];
+  vec![(
+    Additions {
+      filters: filters.leak(),
+      routes: config.leak(),
+      runtime: "{fault.rl: 0}",
+      ..Additions::default()
+    },
+    cases,
+  )]
 }
 
 /// The attributes an external processor is sent: what each expression is of the stream, with the

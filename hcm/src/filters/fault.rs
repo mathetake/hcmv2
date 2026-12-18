@@ -1,9 +1,12 @@
-//! Envoy's fault injection filter (`envoy.filters.http.fault`): delays and aborts requests by the
-//! most specific configuration of the route, or the filter's.
+//! Envoy's fault injection filter (`envoy.filters.http.fault`): delays and aborts requests and
+//! limits the rate of responses by the most specific configuration of the route, or the filter's.
 
+use super::stream_rate_limiter::{Clock, StreamRateLimiter, TokenBucket, DEFAULT_FILL_INTERVAL};
 use super::FactoryContext;
 use crate::filter::{
+  BodyKind,
   DataStatus,
+  Direction,
   FilterCallbacks,
   HeaderKind,
   HeadersStatus,
@@ -22,7 +25,8 @@ use crate::timers::{TimerService, Timers};
 use crate::{runtime, with};
 use envoy_types::pb::envoy::config::core::v3::HeaderValueOption;
 use envoy_types::pb::envoy::extensions::filters::common::fault::v3::fault_delay::FaultDelaySecifier;
-use envoy_types::pb::envoy::extensions::filters::common::fault::v3::FaultDelay;
+use envoy_types::pb::envoy::extensions::filters::common::fault::v3::fault_rate_limit::LimitType;
+use envoy_types::pb::envoy::extensions::filters::common::fault::v3::{FaultDelay, FaultRateLimit};
 use envoy_types::pb::envoy::extensions::filters::http::fault::v3::fault_abort::ErrorType;
 use envoy_types::pb::envoy::extensions::filters::http::fault::v3::{FaultAbort, HttpFault};
 use envoy_types::pb::envoy::r#type::v3::FractionalPercent;
@@ -44,12 +48,15 @@ const DELAY_DURATION_KEY: &str = "fault.http.delay.fixed_duration_ms";
 const ABORT_HTTP_STATUS_KEY: &str = "fault.http.abort.http_status";
 const ABORT_GRPC_STATUS_KEY: &str = "fault.http.abort.grpc_status";
 const MAX_ACTIVE_FAULTS_KEY: &str = "fault.http.max_active_faults";
+const RESPONSE_RATE_LIMIT_PERCENT_KEY: &str = "fault.http.rate_limit.response_percent";
 
 const ABORT_REQUEST: &[u8] = b"x-envoy-fault-abort-request";
 const ABORT_REQUEST_PERCENTAGE: &[u8] = b"x-envoy-fault-abort-request-percentage";
 const ABORT_GRPC_REQUEST: &[u8] = b"x-envoy-fault-abort-grpc-request";
 const DELAY_REQUEST: &[u8] = b"x-envoy-fault-delay-request";
 const DELAY_REQUEST_PERCENTAGE: &[u8] = b"x-envoy-fault-delay-request-percentage";
+const THROUGHPUT_RESPONSE: &[u8] = b"x-envoy-fault-throughput-response";
+const THROUGHPUT_RESPONSE_PERCENTAGE: &[u8] = b"x-envoy-fault-throughput-response-percentage";
 const DOWNSTREAM_SERVICE_CLUSTER: &[u8] = b"x-envoy-downstream-service-cluster";
 const DOWNSTREAM_SERVICE_NODE: &[u8] = b"x-envoy-downstream-service-node";
 
@@ -68,6 +75,8 @@ struct AbortHeaders {
 
 /// The event of the delay timer.
 const DELAY_ELAPSED: u64 = 1;
+/// The event of the response limiter's token timer.
+const RESPONSE_TOKENS: u64 = 2;
 
 /// A validation error as Envoy reports it.
 fn pgv(e: String) -> String {
@@ -246,6 +255,53 @@ impl Delay {
   }
 }
 
+/// `FaultRateLimitConfig`: the rate responses are limited to.
+#[derive(Debug)]
+struct RateLimit {
+  /// The fixed limit in KiB a second, or `None` for the header's.
+  fixed_kbps: Option<u64>,
+  percentage: Percentage,
+}
+
+impl RateLimit {
+  fn new(r: &FaultRateLimit) -> Result<Self, String> {
+    let fixed_kbps = match &r.limit_type {
+      Some(LimitType::FixedLimit(f)) => {
+        if f.limit_kbps < 1 {
+          return Err(embedded(
+            "FaultRateLimit",
+            "FixedLimit",
+            invalid(
+              "FaultRateLimit_FixedLimit",
+              "LimitKbps",
+              "value must be greater than or equal to 1",
+            ),
+          ));
+        }
+        Some(f.limit_kbps)
+      },
+      Some(LimitType::HeaderLimit(_)) => None,
+      _ => return Err(invalid("FaultRateLimit", "LimitType", "value is required")),
+    };
+    let header = fixed_kbps
+      .is_none()
+      .then_some(THROUGHPUT_RESPONSE_PERCENTAGE);
+    Ok(Self {
+      fixed_kbps,
+      percentage: Percentage::new(r.percentage.as_ref(), header),
+    })
+  }
+
+  /// The limit of a request with the headers `h`, which a header's value of 0 does not set.
+  fn kbps(&self, h: &HeaderMap) -> Option<u64> {
+    self.fixed_kbps.or_else(|| {
+      h.get(THROUGHPUT_RESPONSE)
+        .and_then(simple_atoi_u64)
+        .filter(|v| *v != 0)
+    })
+  }
+}
+
 /// `FaultSettings`: the filter's or a route's.
 #[derive(Debug)]
 struct Settings {
@@ -256,9 +312,11 @@ struct Settings {
   abort_http_status_runtime: String,
   abort_grpc_status_runtime: String,
   max_active_faults_runtime: String,
+  response_rate_limit_percent_runtime: String,
   filter_metadata: Struct,
   abort: Option<Abort>,
   delay: Option<Delay>,
+  response_rate_limit: Option<RateLimit>,
   upstream_cluster: String,
   downstream_nodes: HashSet<String>,
   max_active_faults: Option<u32>,
@@ -271,9 +329,12 @@ fn or_default(value: &str, default: &str) -> String {
 impl Settings {
   /// Declares the runtime keys, so it must be called on the main thread.
   fn new(c: &HttpFault, abort_headers: &[HeaderValueOption]) -> Result<Self, String> {
-    if c.response_rate_limit.is_some() {
-      return Err("response_rate_limit is not supported".to_string());
-    }
+    let response_rate_limit = c
+      .response_rate_limit
+      .as_ref()
+      .map(RateLimit::new)
+      .transpose()
+      .map_err(|e| embedded("HTTPFault", "ResponseRateLimit", e))?;
     let delay = c
       .delay
       .as_ref()
@@ -305,9 +366,14 @@ impl Settings {
       abort_http_status_runtime: or_default(&c.abort_http_status_runtime, ABORT_HTTP_STATUS_KEY),
       abort_grpc_status_runtime: or_default(&c.abort_grpc_status_runtime, ABORT_GRPC_STATUS_KEY),
       max_active_faults_runtime: or_default(&c.max_active_faults_runtime, MAX_ACTIVE_FAULTS_KEY),
+      response_rate_limit_percent_runtime: or_default(
+        &c.response_rate_limit_percent_runtime,
+        RESPONSE_RATE_LIMIT_PERCENT_KEY,
+      ),
       filter_metadata: c.filter_metadata.clone().unwrap_or_default(),
       abort,
       delay,
+      response_rate_limit,
       upstream_cluster: c.upstream_cluster.clone(),
       downstream_nodes: c.downstream_nodes.iter().cloned().collect(),
       max_active_faults: c.max_active_faults.map(|v| v.value),
@@ -319,6 +385,7 @@ impl Settings {
       &s.abort_http_status_runtime,
       &s.abort_grpc_status_runtime,
       &s.max_active_faults_runtime,
+      &s.response_rate_limit_percent_runtime,
     ] {
       runtime::declare_integer(key);
     }
@@ -349,6 +416,7 @@ struct Stats {
   aborts_injected: Counter,
   delays_injected: Counter,
   faults_overflow: Counter,
+  response_rl_injected: Counter,
   active_faults: Gauge,
 }
 
@@ -356,12 +424,12 @@ impl Stats {
   /// `<stat_prefix>fault.<stat>`.
   fn new(ctx: &FactoryContext) -> Self {
     let counter = |name: &str| ctx.counter(&format!("fault.{name}"));
-    counter("response_rl_injected");
     Self {
       aborts_dry_run: counter("aborts_dry_run"),
       aborts_injected: counter("aborts_injected"),
       delays_injected: counter("delays_injected"),
       faults_overflow: counter("faults_overflow"),
+      response_rl_injected: counter("response_rl_injected"),
       active_faults: ctx.gauge("fault.active_faults"),
     }
   }
@@ -383,6 +451,7 @@ struct Config {
   stats: Stats,
   active: Arc<AtomicU64>,
   timers: Arc<dyn Timers>,
+  clock: Clock,
   random: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -404,6 +473,7 @@ pub fn new_factory(
     stats: Stats::new(ctx),
     active: active_faults(&format!("http.{}.fault.active_faults", ctx.stat_prefix)),
     timers: TimerService::global().clone(),
+    clock: Arc::new(crate::clock::monotonic),
     random: Arc::new(|| uuid::Uuid::new_v4().as_u64_pair().0),
   }))))
 }
@@ -448,6 +518,8 @@ struct Filter {
   downstream_cluster: Option<DownstreamCluster>,
   /// The pending delay timer.
   timer: Option<u64>,
+  /// What limits the rate of the response.
+  response_limiter: Option<StreamRateLimiter>,
   /// Whether the stream counts in `active_faults`, once whatever its faults are.
   fault_active: bool,
 }
@@ -462,6 +534,7 @@ impl Filter {
       route: None,
       downstream_cluster: None,
       timer: None,
+      response_limiter: None,
       fault_active: false,
     }
   }
@@ -476,6 +549,41 @@ impl Filter {
 
   fn random(&self) -> u64 {
     (self.config.random)()
+  }
+
+  /// `maybeSetupResponseRateLimit`.
+  fn maybe_setup_response_rate_limit(&mut self, cb: &mut dyn FilterCallbacks, h: &HeaderMap) {
+    let s = self.settings();
+    let Some(limit) = s.response_rate_limit.as_ref() else {
+      return;
+    };
+    // No key of the downstream cluster takes this one's place, as in Envoy.
+    let key = &s.response_rate_limit_percent_runtime;
+    if !runtime::fraction_enabled(key, limit.percentage.of(h), self.random()) {
+      return;
+    }
+    let Some(kbps) = limit.kbps(h) else {
+      return;
+    };
+    let config = self.config.clone();
+    // The stream's own bucket, of a second's worth of the limit.
+    let bucket = TokenBucket::shared(kbps, DEFAULT_FILL_INTERVAL, (config.clock)());
+    let Some(limiter) = StreamRateLimiter::new(
+      cb,
+      Direction::Encode,
+      RESPONSE_TOKENS,
+      bucket,
+      DEFAULT_FILL_INTERVAL,
+      config.clock.clone(),
+      config.timers.clone(),
+    ) else {
+      return;
+    };
+    if !self.try_inc_active_faults() {
+      return;
+    }
+    self.record(|s| &s.response_rl_injected);
+    self.response_limiter = Some(limiter);
   }
 
   fn delay_ms(&self, h: &HeaderMap) -> Option<u64> {
@@ -664,7 +772,11 @@ impl Filter {
       }
       self.on_abort_dry_run(cb, status);
     }
-    self.dec_active_faults();
+    // With a response rate limit configured, whether or not it limits this response, the fault
+    // counts as active until the stream is over.
+    if self.settings().response_rate_limit.is_none() {
+      self.dec_active_faults();
+    }
     cb.continue_decoding();
   }
 
@@ -689,6 +801,7 @@ impl HttpFilter for Filter {
       let name = String::from_utf8_lossy(name);
       self.downstream_cluster = Some(DownstreamCluster::new(&name));
     }
+    self.maybe_setup_response_rate_limit(cb, &h);
     if self.maybe_setup_delay(cb, &h) || self.maybe_do_abort(cb, &h) {
       return HeadersStatus::StopIteration;
     }
@@ -711,14 +824,50 @@ impl HttpFilter for Filter {
     }
   }
 
+  fn on_response_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
+    let Some(limiter) = &mut self.response_limiter else {
+      return DataStatus::Continue;
+    };
+    let data = cb
+      .body_mut(BodyKind::ReceivedResponse)
+      .map(std::mem::take)
+      .unwrap_or_default();
+    limiter.write_data(cb, data, end_stream, false);
+    DataStatus::StopIterationNoBuffer
+  }
+
+  fn on_response_trailers(&mut self, _: &mut dyn FilterCallbacks) -> TrailersStatus {
+    let held = self
+      .response_limiter
+      .as_mut()
+      .is_some_and(|limiter| limiter.on_trailers());
+    if held {
+      TrailersStatus::StopIteration
+    } else {
+      TrailersStatus::Continue
+    }
+  }
+
   fn on_scheduled(&mut self, cb: &mut dyn FilterCallbacks, event_id: u64) {
     if event_id == DELAY_ELAPSED && self.timer.take().is_some() {
       self.post_delay_injection(cb);
+    }
+    if let Some(limiter) = self
+      .response_limiter
+      .as_mut()
+      .filter(|l| l.expects(event_id))
+    {
+      if limiter.on_timer(cb).continue_iteration {
+        cb.continue_encoding();
+      }
     }
   }
 
   fn on_stream_complete(&mut self, _: &mut dyn FilterCallbacks) {
     self.cancel_timer();
+    if let Some(limiter) = &mut self.response_limiter {
+      limiter.destroy();
+    }
     self.dec_active_faults();
   }
 }
@@ -787,6 +936,8 @@ mod tests {
   struct Harness {
     config: Arc<Config>,
     timers: Arc<FakeTimers>,
+    /// The clock, in milliseconds.
+    now: Arc<AtomicU64>,
   }
 
   fn harness_with(
@@ -796,15 +947,22 @@ mod tests {
     abort_headers: Vec<HeaderValueOption>,
   ) -> Harness {
     let timers = Arc::new(FakeTimers::default());
+    let now = Arc::new(AtomicU64::new(0));
+    let clock = now.clone();
     let config = Arc::new(Config {
       name: ctx.filter_name.to_string(),
       settings: settings(&encode(f, abort_headers)).unwrap(),
       stats: Stats::new(ctx),
       active: Arc::new(AtomicU64::new(0)),
       timers: timers.clone(),
+      clock: Arc::new(move || Duration::from_millis(clock.load(Ordering::Relaxed))),
       random: Arc::new(move || random),
     });
-    Harness { config, timers }
+    Harness {
+      config,
+      timers,
+      now,
+    }
   }
 
   fn harness(f: impl FnOnce(&mut HttpFault)) -> Harness {
@@ -820,6 +978,263 @@ mod tests {
     fn filter(&self) -> Filter {
       Filter::new(self.config.clone())
     }
+
+    fn advance(&self, ms: u64) {
+      self.now.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    fn active(&self) -> u64 {
+      self.config.active.load(Ordering::Relaxed)
+    }
+  }
+
+  fn fixed_limit(kbps: u64, numerator: u32) -> Option<FaultRateLimit> {
+    use envoy_types::pb::envoy::extensions::filters::common::fault::v3::fault_rate_limit as rl;
+    type FixedLimit = rl::FixedLimit;
+    Some(with(|r: &mut FaultRateLimit| {
+      r.limit_type = Some(LimitType::FixedLimit(with(|f: &mut FixedLimit| {
+        f.limit_kbps = kbps
+      })));
+      r.percentage = percent(numerator);
+    }))
+  }
+
+  fn header_limit(numerator: u32) -> Option<FaultRateLimit> {
+    Some(with(|r: &mut FaultRateLimit| {
+      r.limit_type = Some(LimitType::HeaderLimit(Default::default()));
+      r.percentage = percent(numerator);
+    }))
+  }
+
+  fn response_body(f: &mut Filter, cb: &mut FakeCallbacks, n: usize, end: bool) -> DataStatus {
+    cb.received = Some(vec![b'a'; n]);
+    f.on_response_body(cb, end)
+  }
+
+  /// What the filter let on of the response since the last call: the bytes and whether they
+  /// ended the stream.
+  fn injected(cb: &mut FakeCallbacks) -> Vec<(usize, bool)> {
+    std::mem::take(&mut cb.injected)
+      .into_iter()
+      .map(|(direction, resume)| match resume {
+        crate::stream::Resume::Data(data, end) if direction == Direction::Encode => {
+          (data.len(), end)
+        },
+        other => panic!("{other:?}"),
+      })
+      .collect()
+  }
+
+  #[test]
+  fn responses_are_limited_to_the_rate() {
+    let h = harness(|c| c.response_rate_limit = fixed_limit(1, 100));
+    let mut f = h.filter();
+    let mut cb = stream(&[]);
+    assert_eq!(f.on_request_headers(&mut cb, true), HeadersStatus::Continue);
+    assert!(f.fault_active);
+    assert_eq!(h.active(), 1);
+    assert!(cb.flags.is_empty());
+    assert_eq!(f.on_request_body(&mut cb, true), DataStatus::Continue);
+    // The stream's bucket starts with a fill interval's worth and fills to a second's.
+    h.advance(5000);
+    assert_eq!(
+      response_body(&mut f, &mut cb, 1100, false),
+      DataStatus::StopIterationNoBuffer
+    );
+    assert!(cb.received.as_ref().unwrap().is_empty());
+    assert!(injected(&mut cb).is_empty(), "the timer lets the data on");
+    f.on_scheduled(&mut cb, RESPONSE_TOKENS);
+    assert_eq!(injected(&mut cb), [(1024, false)]);
+    assert_eq!(
+      *h.timers.scheduled.lock().unwrap(),
+      [(Duration::from_millis(50), RESPONSE_TOKENS)]
+    );
+    assert_eq!(
+      response_body(&mut f, &mut cb, 30, true),
+      DataStatus::StopIterationNoBuffer
+    );
+    h.advance(50);
+    f.on_scheduled(&mut cb, RESPONSE_TOKENS);
+    assert_eq!(injected(&mut cb), [(51, false)]);
+    h.advance(50);
+    f.on_scheduled(&mut cb, RESPONSE_TOKENS);
+    assert_eq!(injected(&mut cb), [(51, false)]);
+    h.advance(50);
+    f.on_scheduled(&mut cb, RESPONSE_TOKENS);
+    assert_eq!(injected(&mut cb), [(4, true)]);
+    assert_eq!(h.timers.scheduled.lock().unwrap().len(), 3);
+    assert_eq!(cb.continued_encoding, 0);
+    f.on_scheduled(&mut cb, RESPONSE_TOKENS);
+    assert!(injected(&mut cb).is_empty(), "the timer is not enabled");
+    f.on_stream_complete(&mut cb);
+    assert!(!f.fault_active);
+    assert_eq!(h.active(), 0);
+    assert!(h.timers.canceled.lock().unwrap().is_empty());
+
+    // A stream that ends with data held stops the timer.
+    let mut f = h.filter();
+    let mut cb = stream(&[]);
+    f.on_request_headers(&mut cb, true);
+    response_body(&mut f, &mut cb, 500, true);
+    f.on_scheduled(&mut cb, RESPONSE_TOKENS);
+    assert_eq!(injected(&mut cb), [(51, false)]);
+    f.on_stream_complete(&mut cb);
+    assert_eq!(*h.timers.canceled.lock().unwrap(), [4]);
+  }
+
+  #[test]
+  fn response_trailers_wait_for_the_limited_data() {
+    let h = harness(|c| c.response_rate_limit = fixed_limit(1, 100));
+    let mut f = h.filter();
+    let mut cb = stream(&[]);
+    f.on_request_headers(&mut cb, true);
+    response_body(&mut f, &mut cb, 60, false);
+    assert_eq!(
+      f.on_response_trailers(&mut cb),
+      TrailersStatus::StopIteration
+    );
+    f.on_scheduled(&mut cb, RESPONSE_TOKENS);
+    assert_eq!(injected(&mut cb), [(51, false)]);
+    assert_eq!(cb.continued_encoding, 0);
+    h.advance(50);
+    f.on_scheduled(&mut cb, RESPONSE_TOKENS);
+    assert_eq!(
+      injected(&mut cb),
+      [(9, false)],
+      "the trailers end the stream"
+    );
+    assert_eq!(cb.continued_encoding, 1);
+
+    // Trailers that find nothing held go on.
+    let mut f = h.filter();
+    let mut cb = stream(&[]);
+    f.on_request_headers(&mut cb, true);
+    response_body(&mut f, &mut cb, 20, false);
+    f.on_scheduled(&mut cb, RESPONSE_TOKENS);
+    assert_eq!(injected(&mut cb), [(20, false)]);
+    assert_eq!(f.on_response_trailers(&mut cb), TrailersStatus::Continue);
+    assert_eq!(cb.continued_encoding, 0);
+  }
+
+  #[test]
+  fn response_rate_limits_take_the_request_s_rate_and_percentage() {
+    let h = harness(|c| c.response_rate_limit = header_limit(100));
+    for (headers, tokens) in [
+      (vec![("x-envoy-fault-throughput-response", "2")], Some(102)),
+      (vec![], None),
+      (vec![("x-envoy-fault-throughput-response", "0")], None),
+      (vec![("x-envoy-fault-throughput-response", "x")], None),
+      (
+        vec![
+          ("x-envoy-fault-throughput-response", "2"),
+          ("x-envoy-fault-throughput-response-percentage", "0"),
+        ],
+        None,
+      ),
+      (
+        vec![
+          ("x-envoy-fault-throughput-response", "1"),
+          ("x-envoy-fault-throughput-response-percentage", "100"),
+        ],
+        Some(51),
+      ),
+    ] {
+      let mut f = h.filter();
+      let mut cb = stream(&headers);
+      assert_eq!(f.on_request_headers(&mut cb, true), HeadersStatus::Continue);
+      assert_eq!(f.fault_active, tokens.is_some(), "{headers:?}");
+      let status = response_body(&mut f, &mut cb, 5000, true);
+      match tokens {
+        Some(n) => {
+          assert_eq!(status, DataStatus::StopIterationNoBuffer);
+          f.on_scheduled(&mut cb, RESPONSE_TOKENS);
+          assert_eq!(injected(&mut cb), [(n, false)], "{headers:?}");
+        },
+        None => {
+          assert_eq!(status, DataStatus::Continue, "{headers:?}");
+          assert_eq!(cb.received.as_ref().unwrap().len(), 5000);
+          assert_eq!(f.on_response_trailers(&mut cb), TrailersStatus::Continue);
+        },
+      }
+      f.on_stream_complete(&mut cb);
+    }
+    assert_eq!(h.active(), 0);
+
+    // A fixed limit does not read the headers.
+    let h = harness(|c| c.response_rate_limit = fixed_limit(1, 100));
+    let mut f = h.filter();
+    let mut cb = stream(&[
+      ("x-envoy-fault-throughput-response", "9"),
+      ("x-envoy-fault-throughput-response-percentage", "0"),
+    ]);
+    f.on_request_headers(&mut cb, true);
+    assert!(f.fault_active);
+
+    // The percentage and its runtime key decide.
+    let h = harness(|c| c.response_rate_limit = fixed_limit(1, 0));
+    let mut f = h.filter();
+    f.on_request_headers(&mut stream(&[]), true);
+    assert!(!f.fault_active);
+    let values = [(RESPONSE_RATE_LIMIT_PERCENT_KEY, RuntimeValue::Int(100))];
+    with_values(&values, || {
+      let mut f = h.filter();
+      f.on_request_headers(&mut stream(&[]), true);
+      assert!(f.fault_active);
+    });
+    let h = harness(|c| {
+      c.response_rate_limit = fixed_limit(1, 100);
+      c.response_rate_limit_percent_runtime = "rl.key".to_string();
+    });
+    with_values(&[("rl.key", RuntimeValue::Int(0))], || {
+      let mut f = h.filter();
+      f.on_request_headers(&mut stream(&[]), true);
+      assert!(!f.fault_active);
+    });
+  }
+
+  #[test]
+  fn a_response_rate_limit_counts_as_an_active_fault() {
+    let h = harness(|c| {
+      c.response_rate_limit = fixed_limit(1, 100);
+      c.max_active_faults = Some(with(|v: &mut UInt32Value| v.value = 1));
+    });
+    let mut first = h.filter();
+    let mut cb = stream(&[]);
+    first.on_request_headers(&mut cb, true);
+    assert_eq!(h.active(), 1);
+    // One over the most is not limited.
+    let mut second = h.filter();
+    let mut cb2 = stream(&[]);
+    second.on_request_headers(&mut cb2, true);
+    assert!(!second.fault_active);
+    assert_eq!(
+      response_body(&mut second, &mut cb2, 5000, true),
+      DataStatus::Continue
+    );
+    first.on_stream_complete(&mut cb);
+    assert_eq!(h.active(), 0);
+
+    // With a limit configured, a delay's fault stays active until the stream is over, whether
+    // or not the response is limited.
+    let h = harness(|c| {
+      c.delay = fixed_delay(30, 100);
+      c.response_rate_limit = fixed_limit(1, 0);
+    });
+    let mut f = h.filter();
+    let mut cb = stream(&[]);
+    assert_eq!(
+      f.on_request_headers(&mut cb, true),
+      HeadersStatus::StopIteration
+    );
+    f.on_scheduled(&mut cb, DELAY_ELAPSED);
+    assert_eq!(cb.continued, 1);
+    assert!(f.fault_active);
+    assert_eq!(
+      response_body(&mut f, &mut cb, 5000, true),
+      DataStatus::Continue
+    );
+    f.on_stream_complete(&mut cb);
+    assert_eq!(h.active(), 0);
   }
 
   fn stream(headers: &[(&str, &str)]) -> FakeCallbacks {
@@ -1474,14 +1889,14 @@ mod tests {
     assert_eq!(
       names,
       [
-        (
-          MetricKind::Counter,
-          "http.ingress.fault.response_rl_injected"
-        ),
         (MetricKind::Counter, "http.ingress.fault.aborts_dry_run"),
         (MetricKind::Counter, "http.ingress.fault.aborts_injected"),
         (MetricKind::Counter, "http.ingress.fault.delays_injected"),
         (MetricKind::Counter, "http.ingress.fault.faults_overflow"),
+        (
+          MetricKind::Counter,
+          "http.ingress.fault.response_rl_injected"
+        ),
         (MetricKind::Gauge, "http.ingress.fault.active_faults"),
       ]
     );
@@ -1654,8 +2069,22 @@ mod tests {
         |c| c.response_rate_limit = Some(FaultRateLimit::default()),
         Vec::new()
       ),
-      "response_rate_limit is not supported"
+      "Proto constraint validation failed (HTTPFaultValidationError.ResponseRateLimit: embedded \
+       message failed validation | caused by FaultRateLimitValidationError.LimitType: value is \
+       required)"
     );
+    assert_eq!(
+      err(|c| c.response_rate_limit = fixed_limit(0, 100), Vec::new()),
+      "Proto constraint validation failed (HTTPFaultValidationError.ResponseRateLimit: embedded \
+       message failed validation | caused by FaultRateLimitValidationError.FixedLimit: embedded \
+       message failed validation | caused by FaultRateLimit_FixedLimitValidationError.LimitKbps: \
+       value must be greater than or equal to 1)"
+    );
+    assert!(settings(&encode(
+      |c| c.response_rate_limit = header_limit(100),
+      Vec::new()
+    ))
+    .is_ok());
     assert!(err(
       |c| c.headers = vec![with(|m: &mut HeaderMatcherProto| {
         m.name = "x".to_string();
