@@ -834,6 +834,39 @@ impl HcmFilter {
           envoy.upstream_increment_host_stat(e, host_stat(stat));
         }
       },
+      RouterStat::Grpc { names, web, stat } => {
+        use abi::{
+          envoy_dynamic_module_type_network_filter_cluster_grpc_protocol as Protocol,
+          envoy_dynamic_module_type_network_filter_cluster_grpc_stat as Kind,
+        };
+        use filter::GrpcStat;
+        let (kind, status, value): (Kind, &[u8], u64) = match &stat {
+          GrpcStat::Status(status) => (Kind::Status, status, 0),
+          GrpcStat::Completed { success: true } => (Kind::Success, b"", 0),
+          GrpcStat::Completed { success: false } => (Kind::Failure, b"", 0),
+          GrpcStat::RequestMessages(n) => (Kind::RequestMessageCount, b"", *n),
+          GrpcStat::ResponseMessages(n) => (Kind::ResponseMessageCount, b"", *n),
+          GrpcStat::UpstreamTime(ms) => (Kind::UpstreamRqTime, b"", *ms),
+        };
+        let (service, method) = names
+          .method
+          .as_ref()
+          .map_or((&b""[..], &b""[..]), |(s, m)| (s, m));
+        envoy.cluster_charge_grpc_stat(
+          &names.cluster,
+          if web {
+            Protocol::GrpcWeb
+          } else {
+            Protocol::Grpc
+          },
+          service,
+          method,
+          names.configured,
+          kind,
+          status,
+          value,
+        );
+      },
     }
   }
 

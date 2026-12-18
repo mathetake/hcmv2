@@ -497,6 +497,13 @@ pub struct StreamState {
   /// The responses filters charged to clusters, as (cluster, status), whose stats the connection
   /// charges.
   pub charged_responses: Vec<(String, u32)>,
+  /// The gRPC stats filters charged to clusters, and whether each is of gRPC-Web, which the
+  /// connection charges.
+  pub charged_grpc: Vec<(
+    Arc<crate::filter::GrpcStatNames>,
+    bool,
+    crate::filter::GrpcStat,
+  )>,
   /// The last callout ID of each filter, by filter index.
   pub callout_ids: Vec<u64>,
   /// What filters asked of their HTTP streams; the connection acts on it once the hook returns.

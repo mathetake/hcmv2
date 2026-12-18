@@ -1,11 +1,14 @@
 //! Envoy's gRPC-Web filter (`envoy.filters.http.grpc_web`): turns gRPC-Web requests into gRPC
 //! ones, decoding base64 text, and their responses back, the trailers going into the body as a
-//! last frame. A response that is not gRPC becomes headers whose `grpc-message` is its body.
+//! last frame. A response that is not gRPC becomes headers whose `grpc-message` is its body. The
+//! statuses of the responses are counted in the stats of the route's cluster.
 
 use crate::filter::{
   BodyKind,
   DataStatus,
   FilterCallbacks,
+  GrpcStat,
+  GrpcStatNames,
   HeaderKind,
   HeaderMap,
   HeadersStatus,
@@ -54,6 +57,9 @@ struct Filter {
   /// The response is not gRPC, so its body is held for the `grpc-message`.
   transform: bool,
   frames: Frames,
+  /// What names the stats of the request, if its path names a service and a method and its
+  /// route a cluster.
+  names: Option<std::sync::Arc<GrpcStatNames>>,
 }
 
 fn is_text(v: &[u8]) -> bool {
@@ -100,6 +106,18 @@ fn bad_request(cb: &mut dyn FilterCallbacks, details: &str) {
 }
 
 impl Filter {
+  /// Charges the `grpc-status` of the response's headers or trailers, if they have one, to the
+  /// gRPC-Web stats of the cluster.
+  fn charge(&self, cb: &mut dyn FilterCallbacks, kind: HeaderKind) {
+    let Some(names) = &self.names else {
+      return;
+    };
+    let status = cb.headers(kind).and_then(|h| h.get(b"grpc-status"));
+    if let Some(status) = status.map(<[u8]>::to_vec) {
+      cb.charge_cluster_grpc_stat(names, true, GrpcStat::Status(status));
+    }
+  }
+
   /// Gives the held response headers the `grpc-message` made of the body, up to its limit, and
   /// the `grpc-status` of their `:status`, dropping the body.
   fn set_message(&mut self, cb: &mut dyn FilterCallbacks, chunk: bool) {
@@ -148,6 +166,17 @@ impl HttpFilter for Filter {
     if !h.contains(b"grpc-accept-encoding") {
       h.set_in_place(b"grpc-accept-encoding", b"identity");
     }
+    let method = h
+      .get(b":path")
+      .and_then(super::grpc_stats::service_and_method)
+      .map(|(service, method)| (service.to_vec(), method.to_vec()));
+    if let (Some(method), Some(cluster)) = (method, cb.cluster_name()) {
+      self.names = Some(std::sync::Arc::new(GrpcStatNames {
+        cluster: cluster.to_string(),
+        method: Some(method),
+        configured: false,
+      }));
+    }
     HeadersStatus::Continue
   }
 
@@ -193,6 +222,7 @@ impl HttpFilter for Filter {
     if !self.grpc_web {
       return HeadersStatus::Continue;
     }
+    self.charge(cb, HeaderKind::ResponseHeaders);
     let Some(h) = cb.headers_mut(HeaderKind::ResponseHeaders) else {
       return HeadersStatus::Continue;
     };
@@ -252,6 +282,7 @@ impl HttpFilter for Filter {
     if !self.grpc_web {
       return TrailersStatus::Continue;
     }
+    self.charge(cb, HeaderKind::ResponseTrailers);
     if self.transform {
       self.set_message(cb, false);
       return TrailersStatus::Continue;

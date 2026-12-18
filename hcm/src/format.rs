@@ -1308,6 +1308,14 @@ fn filter_state_value(
   }
 }
 
+/// The message of the stream's object under `key`, if it has one of its own.
+fn filter_state_message<'a>(ctx: &Context<'a>, key: &str) -> Option<(&'a [u8], &'a Value)> {
+  match ctx.info.filter_state?.get(key)? {
+    Object::Message { json, value, .. } => Some((json, value)),
+    _ => None,
+  }
+}
+
 /// Whether the stream's object under `key` serializes to a `BoolValue`.
 fn is_bool_filter_state(ctx: &Context, key: &str) -> bool {
   ctx
@@ -1328,6 +1336,9 @@ fn typed_filter_state(
   let mut v = filter_state_value(ctx, key, serialization)?;
   match serialization {
     FilterStateSerialization::Plain => v.truncate(max_length.unwrap_or(usize::MAX)),
+    _ if filter_state_message(ctx, key).is_some() => {
+      return filter_state_message(ctx, key).map(|(_, value)| value.clone())
+    },
     _ if is_bool_filter_state(ctx, key) => {
       return Some(metadata::value(Kind::BoolValue(v == b"true")))
     },
@@ -1578,8 +1589,9 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
       max_length,
     } => {
       let v = filter_state_value(ctx, key, serialization)?;
-      let mut out = match serialization {
-        FilterStateSerialization::Typed if !is_bool_filter_state(ctx, key) => {
+      let mut out = match (serialization, filter_state_message(ctx, key)) {
+        (FilterStateSerialization::Typed, Some((json, _))) => json.to_vec(),
+        (FilterStateSerialization::Typed, None) if !is_bool_filter_state(ctx, key) => {
           proto_json_string(&v).into_bytes()
         },
         _ => v,

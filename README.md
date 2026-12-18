@@ -174,6 +174,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | External authorization | `envoy.filters.http.ext_authz` | An HTTP or Envoy gRPC service |
 | External processing | `envoy.filters.http.ext_proc` | An Envoy gRPC processor, every body mode |
 | Fault injection | `envoy.filters.http.fault` | |
+| gRPC stats | `envoy.filters.http.grpc_stats` | |
 | gRPC-Web | `envoy.filters.http.grpc_web` | |
 | Header mutation | `envoy.filters.http.header_mutation` | |
 | Header to metadata | `envoy.filters.http.header_to_metadata` | |

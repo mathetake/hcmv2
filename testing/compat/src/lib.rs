@@ -2521,6 +2521,38 @@ const ROUTE_CONFIG: &str = r#"route_config:
           abort: {http_status: 503, percentage: {numerator: 100}, response_body: "injected ~"}
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: grpc_stats
+    domains: ["grpc-stats.example.com"]
+    routes:
+    - match: {safe_regex: {regex: "/all[^/]*/.*"}}
+      route:
+        cluster: h2
+        regex_rewrite: {pattern: {regex: "^/[^/]*/"}, substitution: "/"}
+      typed_per_filter_config:
+        gs_all: {"@type": type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {}}
+    - match: {safe_regex: {regex: "/web[^/]*/.*"}}
+      route:
+        cluster: h2
+        regex_rewrite: {pattern: {regex: "^/[^/]*/"}, substitution: "/"}
+      typed_per_filter_config:
+        grpc_web: {"@type": type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {}}
+        gs_all: {"@type": type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {}}
+    - match: {prefix: "/list.S/"}
+      route: {cluster: h2, prefix_rewrite: "/"}
+      typed_per_filter_config:
+        gs_list: {"@type": type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {}}
+    - match: {prefix: "/none.S/"}
+      route: {cluster: h2, prefix_rewrite: "/"}
+      typed_per_filter_config:
+        gs_none: {"@type": type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {}}
+    - match: {prefix: "/direct.S/"}
+      direct_response: {status: 200, body: {inline_string: "direct"}}
+      typed_per_filter_config:
+        gs_all: {"@type": type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {}}
+    - match: {prefix: "/missing.S/"}
+      route: {cluster: nonexistent}
+      typed_per_filter_config:
+        gs_all: {"@type": type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {}}
   - name: fault
     domains: ["fault.example.com"]
     routes:
@@ -3791,16 +3823,19 @@ const ACCESS_LOG_FORMAT: &str = concat!(
    ep=%DYNAMIC_METADATA(ep)% jwt=%DYNAMIC_METADATA(envoy.filters.http.jwt_authn)% \
    ba=%DYNAMIC_METADATA(ba)% fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.fs):4% \
    %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% %FILTER_STATE(recorder.obj)% \
-   cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% \
-   %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% \
-   q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% up=%UPSTREAM_PROTOCOL% \
-   cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% \
-   cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)% \
-   rrc=%ROUTE_RESOLUTION_COUNT% rrt=%ROUTE_RESOLUTION_TIME_US% \
-   prd=%UPSTREAM_CONNECTION_POOL_READY_DURATION% ct=%DOWNSTREAM_DETECTED_CLOSE_TYPE% \
-   %UPSTREAM_DETECTED_CLOSE_TYPE% %DOWNSTREAM_LOCAL_CLOSE_REASON% \
-   %DOWNSTREAM_TRANSPORT_FAILURE_REASON% %UPSTREAM_LOCAL_CLOSE_REASON% %ROUNDTRIP_DURATION% \
-   %BYTES_RETRANSMITTED% %PACKETS_RETRANSMITTED% ",
+   gs=%FILTER_STATE(envoy.filters.http.grpc_stats)% \
+   %FILTER_STATE(envoy.filters.http.grpc_stats:PLAIN)% \
+   %FILTER_STATE(envoy.filters.http.grpc_stats):20% cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% \
+   ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% \
+   %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% \
+   up=%UPSTREAM_PROTOCOL% cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% \
+   cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% \
+   cdu=%COMMON_DURATION(US_CX_BEG:US_RX_BODY_BEG:ns)% rrc=%ROUTE_RESOLUTION_COUNT% \
+   rrt=%ROUTE_RESOLUTION_TIME_US% prd=%UPSTREAM_CONNECTION_POOL_READY_DURATION% \
+   ct=%DOWNSTREAM_DETECTED_CLOSE_TYPE% %UPSTREAM_DETECTED_CLOSE_TYPE% \
+   %DOWNSTREAM_LOCAL_CLOSE_REASON% %DOWNSTREAM_TRANSPORT_FAILURE_REASON% \
+   %UPSTREAM_LOCAL_CLOSE_REASON% %ROUNDTRIP_DURATION% %BYTES_RETRANSMITTED% \
+   %PACKETS_RETRANSMITTED% ",
   r#"co=%COALESCE({"operators":[{"command":"REQ","param":"x-missing"},{"command":"RESP","param":"content-type","max_length":4},"RESPONSE_CODE"]}):3%"#,
   "\n"
 );
@@ -3942,6 +3977,8 @@ access_log:
         fs: "%FILTER_STATE(recorder.fs:PLAIN):2%"
         fs_typed: "%FILTER_STATE(recorder.fs):2%"
         flag: "%FILTER_STATE(envoy.bool)%"
+        gs: "%FILTER_STATE(envoy.filters.http.grpc_stats)%"
+        gs_plain: "%FILTER_STATE(envoy.filters.http.grpc_stats:PLAIN)%"
         grpc: "%GRPC_STATUS_NUMBER%"
         co: '%COALESCE({{"operators":[{{"command":"DYNAMIC_METADATA","param":"recorder:tag"}},"UPSTREAM_CLUSTER","RESPONSE_CODE"]}})%'
         up: "%UPSTREAM_PROTOCOL%"
@@ -4555,6 +4592,27 @@ http_filters:
   disabled: true
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb
+- name: gs_all
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_stats.v3.FilterConfig
+    emit_filter_state: true
+    stats_for_all_methods: true
+- name: gs_list
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_stats.v3.FilterConfig
+    replace_dots_in_grpc_service_name: true
+    individual_method_stats_allowlist:
+      services:
+      - name: list.S
+        method_names: [grpc, echo]
+- name: gs_none
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_stats.v3.FilterConfig
+    emit_filter_state: true
+    enable_upstream_stats: true
 - name: fault
   disabled: true
   typed_config:

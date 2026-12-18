@@ -98,6 +98,10 @@ pub struct FakeCallbacks {
   pub callout_error: Option<HttpCalloutError>,
   /// The responses charged to clusters, as (cluster, status).
   pub charged: Vec<(String, u32)>,
+  /// The gRPC stats charged to clusters, and whether each is of gRPC-Web.
+  pub grpc_charged: Vec<(crate::filter::GrpcStatNames, bool, crate::filter::GrpcStat)>,
+  /// The timings the stream's info shows.
+  pub timing: crate::format::Timing,
   pub cleared_route_cache: usize,
   /// The IDs of the callouts that started HTTP streams, and whether their requests ended.
   pub streams: Vec<(u64, bool)>,
@@ -256,6 +260,7 @@ impl FilterCallbacks for FakeCallbacks {
       health_check: self.health_check,
       response_flags: Some(&self.response_flags),
       upstream_host: self.upstream_host.as_ref(),
+      timing: self.timing,
       ..StreamInfo::default()
     })
   }
@@ -294,6 +299,15 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn charge_cluster_response_code(&mut self, cluster: &str, status: u32) {
     self.charged.push((cluster.to_string(), status));
+  }
+
+  fn charge_cluster_grpc_stat(
+    &mut self,
+    names: &std::sync::Arc<crate::filter::GrpcStatNames>,
+    web: bool,
+    stat: crate::filter::GrpcStat,
+  ) {
+    self.grpc_charged.push(((**names).clone(), web, stat));
   }
 
   fn clear_route_cache(&mut self) {

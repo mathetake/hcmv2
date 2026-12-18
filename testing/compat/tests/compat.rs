@@ -69,6 +69,9 @@ fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i
       || leaf.starts_with("upstream_internal_redirect_")
       || leaf.starts_with("upstream_flow_control_")
       || leaf == "retry_or_shadow_abandoned"
+      // The stats of the gRPC stats and gRPC-Web filters.
+      || name.contains(".grpc.")
+      || name.contains(".grpc-web.")
   });
   stats.extend(envoy.stats("vhost."));
   // Which library Envoy's codec uses means nothing to HCM v2's.
@@ -3616,6 +3619,168 @@ fn grpc_web_cases() -> Vec<Case> {
   ]
 }
 
+fn grpc_stats_cases() -> Vec<Case> {
+  let frame = |flags: u8, data: &[u8]| {
+    let mut f = vec![flags];
+    f.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    f.extend_from_slice(data);
+    f
+  };
+  let frames = |messages: &[(u8, &[u8])]| -> Vec<u8> {
+    messages
+      .iter()
+      .flat_map(|(flags, data)| frame(*flags, data))
+      .collect()
+  };
+  let post = |path: &str, headers: &[(&str, &str)], body: Vec<u8>| {
+    let mut r = H2Request {
+      method: "POST".to_string(),
+      authority: "grpc-stats.example.com".to_string(),
+      body,
+      ..H2Request::get(path)
+    };
+    for (name, value) in headers {
+      r = r.header(name, value);
+    }
+    Step::h2(vec![r])
+  };
+  let grpc = |path: &str, body: Vec<u8>| post(path, &[("content-type", "application/grpc")], body);
+  let h1 = |path: &str, headers: &str, body: &[u8]| {
+    let mut s = format!(
+      "POST {path} HTTP/1.1\r\nHost: grpc-stats.example.com\r\n{headers}content-length: {}\r\n\r\n",
+      body.len()
+    )
+    .into_bytes();
+    s.extend_from_slice(body);
+    Step::new(&s)
+  };
+  let unary = [
+    ("connect-protocol-version", "1"),
+    ("content-type", "application/json"),
+  ];
+  let streaming = [("content-type", "application/connect+proto")];
+  let long = vec![b'x'; 20000];
+  let two = frames(&[(0, b"hello"), (1, b"")]);
+  vec![
+    (
+      "grpc_stats_h2",
+      vec![
+        grpc("/all.h2/grpc", two.clone()),
+        grpc("/all.h2/grpc", frames(&[(0, &long), (0, b"z"), (0, b"")])),
+        grpc("/all.h2/grpc", Vec::new()),
+        grpc("/all.h2/grpc-trailers-only", frame(0, b"a")),
+        post(
+          "/all.h2/grpc?query=1",
+          &[("content-type", "application/grpc+proto")],
+          frame(0, b"a"),
+        ),
+        // A frame that the body ends in the middle of still counts.
+        grpc("/all.h2/grpc", vec![0, 0, 0, 0, 9, b'x']),
+      ],
+    ),
+    (
+      "grpc_stats_h1",
+      vec![
+        h1("/all.h1/grpc", "content-type: application/grpc\r\n", &two),
+        h1(
+          "/all.h1/grpc-trailers-only",
+          "content-type: application/grpc\r\n",
+          &frame(0, b"a"),
+        ),
+        // The frames come in pieces that end inside them.
+        Step::new(
+          b"POST /all.h1/grpc HTTP/1.1\r\nHost: grpc-stats.example.com\r\n\
+            content-type: application/grpc\r\ntransfer-encoding: chunked\r\n\r\n\
+            3\r\n\x00\x00\x00\r\n4\r\n\x00\x02hi\r\n2\r\n\x00\x00\r\n3\r\n\x00\x00\x00\r\n0\r\n\r\n",
+        ),
+      ],
+    ),
+    (
+      "grpc_stats_responses_that_are_not_grpc",
+      vec![
+        grpc("/all.other/echo", frame(0, b"a")),
+        grpc("/all.other/204", frame(0, b"a")),
+        grpc("/all.other/trailers", frame(0, b"a")),
+        grpc("/all.other/reset", frame(0, b"a")),
+      ],
+    ),
+    (
+      "grpc_stats_connect_unary",
+      vec![
+        post("/all.unary/echo", &unary, b"{}".to_vec()),
+        post("/all.unary/echo", &unary, Vec::new()),
+        post("/all.unary/204", &unary, b"{}".to_vec()),
+        post("/all.unary/trailers", &unary, b"{}".to_vec()),
+        post("/all.unary/grpc", &unary, frame(0, b"a")),
+      ],
+    ),
+    (
+      "grpc_stats_connect_streaming",
+      vec![
+        post(
+          "/all.streaming/echo",
+          &streaming,
+          frames(&[(0, b"a"), (1, b"b"), (2, b"{}")]),
+        ),
+        post(
+          "/all.streaming/echo",
+          &streaming,
+          frames(&[(0, b"a"), (2, br#"{"error":{"code":"internal","message":"no"}}"#)]),
+        ),
+        post(
+          "/all.streaming/echo",
+          &streaming,
+          frames(&[(2, br#"{"metadata":{"a":["b"]}}"#), (0, b"late")]),
+        ),
+        post("/all.streaming/echo", &streaming, frames(&[(0, b"a")])),
+        post("/all.streaming/echo", &streaming, frames(&[(2, b"{")])),
+        post("/all.streaming/echo", &streaming, frames(&[(3, b"[]")])),
+        post("/all.streaming/echo", &streaming, frames(&[(2, b"")])),
+        post("/all.streaming/echo", &streaming, vec![2, 0, 0, 0, 9, b'{']),
+        post("/all.streaming/204", &streaming, frames(&[(0, b"a")])),
+        post("/all.streaming/grpc", &streaming, frames(&[(0, b"a"), (2, b"{}")])),
+      ],
+    ),
+    (
+      "grpc_stats_listed_methods",
+      vec![
+        grpc("/list.S/grpc", two.clone()),
+        grpc("/list.S/echo", frame(0, b"a")),
+        grpc("/list.S/grpc-trailers-only", frame(0, b"a")),
+        grpc("/none.S/grpc", two.clone()),
+        grpc("/none.S/grpc-trailers-only", Vec::new()),
+      ],
+    ),
+    (
+      "grpc_stats_requests_without_stats",
+      vec![
+        grpc("/all.none/", frame(0, b"a")),
+        grpc("/all.none/grpc/more", frame(0, b"a")),
+        post("/all.none/grpc", &[("content-type", "text/plain")], frame(0, b"a")),
+        post("/all.none/grpc", &[("content-type", "application/grpc-web")], frame(0, b"a")),
+        grpc("/direct.S/grpc", frame(0, b"a")),
+        grpc("/missing.S/grpc", frame(0, b"a")),
+      ],
+    ),
+    (
+      "grpc_stats_after_grpc_web",
+      vec![
+        post(
+          "/web.S/grpc",
+          &[("content-type", "application/grpc-web")],
+          two.clone(),
+        ),
+        post(
+          "/web.S/grpc-trailers-only",
+          &[("content-type", "application/grpc-web+proto")],
+          Vec::new(),
+        ),
+        post("/web.S/echo", &[("content-type", "application/grpc-web")], frame(0, b"a")),
+      ],
+    ),
+  ]
+}
+
 fn global_ratelimit_runtime_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let get = |path: &str| req(path, "Host: rls.example.com\r\n");
   vec![
@@ -4947,6 +5112,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(stateful_session_cases());
   cases.extend(jwt_authn_cases());
   cases.extend(grpc_web_cases());
+  cases.extend(grpc_stats_cases());
   cases.extend(ext_proc_cases());
   cases.extend(rbac_cases());
   cases.extend(rbac_matcher_cases());

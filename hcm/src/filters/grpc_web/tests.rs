@@ -646,3 +646,59 @@ fn grpc_messages_stop_at_16384_bytes() {
   let m = s.cb.response_headers.as_ref().unwrap().get(b"grpc-message");
   assert_eq!(m.map(<[u8]>::len), Some(16384));
 }
+
+#[test]
+fn the_statuses_of_responses_are_charged_to_the_cluster() {
+  let charged = |s: &mut Stream| -> Vec<String> {
+    std::mem::take(&mut s.cb.grpc_charged)
+      .into_iter()
+      .map(|(names, web, stat)| {
+        assert!(web && !names.configured);
+        let (service, method) = names.method.unwrap();
+        format!(
+          "{}.{}.{}: {stat:?}",
+          names.cluster,
+          String::from_utf8_lossy(&service),
+          String::from_utf8_lossy(&method)
+        )
+      })
+      .collect()
+  };
+  let request = |path: &str, cluster: Option<&str>| {
+    let mut filter = new_factory(&[]).unwrap().create();
+    let mut cb =
+      FakeCallbacks::with_request(&[(":path", path), ("content-type", "application/grpc-web")]);
+    cb.cluster = cluster.map(str::to_string);
+    cb.can_buffer = true;
+    filter.on_request_headers(&mut cb, false);
+    Stream { filter, cb }
+  };
+  let ok = &[(":status", "200"), ("content-type", "application/grpc")];
+
+  // The status comes in the trailers, or in the headers of a response that is only headers.
+  let mut s = request("/pkg.S/M?a=b", Some("backend"));
+  s.respond(ok, false);
+  assert!(charged(&mut s).is_empty());
+  s.trailers(&[("grpc-status", "7")]);
+  assert_eq!(charged(&mut s), [r#"backend.pkg.S.M: Status([55])"#]);
+  let mut s = request("/pkg.S/M", Some("backend"));
+  s.respond(&[(":status", "200"), ("grpc-status", "0")], true);
+  assert_eq!(charged(&mut s), [r#"backend.pkg.S.M: Status([48])"#]);
+
+  // Not without a status, a cluster, or a service and a method.
+  let mut s = request("/pkg.S/M", Some("backend"));
+  s.respond(ok, false);
+  s.trailers(&[("x", "y")]);
+  assert!(charged(&mut s).is_empty());
+  for (path, cluster) in [("/pkg.S/M", None), ("/pkg.S", Some("backend"))] {
+    let mut s = request(path, cluster);
+    s.respond(&[(":status", "200"), ("grpc-status", "0")], true);
+    assert!(charged(&mut s).is_empty(), "{path}");
+  }
+
+  // Nor for a request that is not gRPC-Web.
+  let mut s = Stream::new(&[(":path", "/pkg.S/M"), ("content-type", "application/grpc")]);
+  s.cb.cluster = Some("backend".to_string());
+  s.respond(&[(":status", "200"), ("grpc-status", "0")], true);
+  assert!(charged(&mut s).is_empty());
+}

@@ -15,6 +15,36 @@ pub use crate::router::RouteConfig;
 pub use crate::scheduler::FilterScheduler;
 pub use crate::stream::{BodyKind, Direction, HeaderKind, ResponseFrame, Resume};
 
+/// What names the gRPC stats a filter charges for a request: the cluster whose stats they are,
+/// and the service and the method of the request, without which the stats are those of all of the
+/// cluster's requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrpcStatNames {
+  pub cluster: String,
+  /// The service and the method.
+  pub method: Option<(Vec<u8>, Vec<u8>)>,
+  /// Whether the service and the method are named by the configuration and not by the request.
+  /// Envoy keeps the names of the configuration for good, as its filter does those of
+  /// `individual_method_stats_allowlist`, which makes them the same stats as that filter's.
+  pub configured: bool,
+}
+
+/// One of the gRPC stats of a cluster, as `Grpc::Context` charges them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrpcStat {
+  /// A response with this `grpc-status`: the counter the status names, `success` for `0` and
+  /// `failure` for another, and `total`.
+  Status(Vec<u8>),
+  /// A response without a `grpc-status`: `success` or `failure`, and `total`.
+  Completed { success: bool },
+  /// `request_message_count`.
+  RequestMessages(u64),
+  /// `response_message_count`.
+  ResponseMessages(u64),
+  /// The milliseconds of `upstream_rq_time`.
+  UpstreamTime(u64),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadersStatus {
   Continue,
@@ -157,6 +187,15 @@ pub trait FilterCallbacks {
   fn set_health_check(&mut self) {}
   /// `chargeResponseStat` of an internal request's response `status` in the stats of `cluster`.
   fn charge_cluster_response_code(&mut self, _cluster: &str, _status: u32) {}
+  /// Charges one of the gRPC stats of the cluster of `names`, under `grpc-web.` if `web` and
+  /// under `grpc.` if not. A cluster that Envoy does not have is charged nothing.
+  fn charge_cluster_grpc_stat(
+    &mut self,
+    _names: &std::sync::Arc<GrpcStatNames>,
+    _web: bool,
+    _stat: GrpcStat,
+  ) {
+  }
   /// The cluster the request is routed to, if its route forwards it.
   fn cluster_name(&mut self) -> Option<&str> {
     None

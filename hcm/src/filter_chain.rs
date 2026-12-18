@@ -1221,6 +1221,15 @@ impl FilterCallbacks for StreamCallbacks<'_> {
       .push((cluster.to_string(), status));
   }
 
+  fn charge_cluster_grpc_stat(
+    &mut self,
+    names: &std::sync::Arc<crate::filter::GrpcStatNames>,
+    web: bool,
+    stat: crate::filter::GrpcStat,
+  ) {
+    self.state.charged_grpc.push((names.clone(), web, stat));
+  }
+
   fn set_response_flag(&mut self, flag: crate::response_flags::ResponseFlag) {
     self.state.info.set_flag(flag);
   }

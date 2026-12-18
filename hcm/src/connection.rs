@@ -2327,7 +2327,13 @@ impl Connection {
     let Some(s) = self.stream.as_deref_mut() else {
       return;
     };
-    for (cluster, status) in std::mem::take(&mut s.chain.state_mut().charged_responses) {
+    let state = s.chain.state_mut();
+    for (names, web, stat) in state.charged_grpc.drain(..) {
+      self
+        .actions
+        .push(Action::RouterStat(RouterStat::Grpc { names, web, stat }));
+    }
+    for (cluster, status) in std::mem::take(&mut state.charged_responses) {
       router_stats::AsyncStats::new(cluster, false, true).code(
         &mut self.actions,
         None,
@@ -15062,6 +15068,13 @@ mod tests {
           _ => None,
         })
         .map(|s| match s {
+          RouterStat::Grpc { names, web, stat } => {
+            format!(
+              "{}:grpc{}:{stat:?}",
+              names.cluster,
+              if *web { "-web" } else { "" }
+            )
+          },
           RouterStat::Code {
             cluster,
             id,

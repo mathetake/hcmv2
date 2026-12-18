@@ -3,6 +3,7 @@
 //! reaches through [`crate::downstream::DownstreamConnection`].
 
 use crate::downstream::with_connection;
+use envoy_types::pb::google::protobuf::Value;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -47,6 +48,14 @@ pub enum Object {
   Typed(Vec<u8>),
   /// A module's object, which cannot be serialized.
   Module(Arc<ModuleObject>),
+  /// An object with a message of its own: what `serializeAsString` gives, and what
+  /// `serializeAsProto` gives as the JSON of a text format, which names fields in camel case,
+  /// and as the value of a typed format, which names them as the message does.
+  Message {
+    plain: Vec<u8>,
+    json: Vec<u8>,
+    value: Value,
+  },
 }
 
 impl Object {
@@ -54,6 +63,7 @@ impl Object {
   pub fn serialized(&self) -> Option<&[u8]> {
     match self {
       Self::Bytes(b) | Self::HashableBytes(b) | Self::Typed(b) => Some(b),
+      Self::Message { plain, .. } => Some(plain),
       Self::Bool(true) => Some(b"true"),
       Self::Bool(false) => Some(b"false"),
       Self::Module(_) => None,
@@ -85,7 +95,7 @@ impl FilterState {
         Object::Bytes(b) => c.set_filter_state_bytes(key, &b),
         Object::HashableBytes(b) | Object::Typed(b) => c.set_filter_state_typed(key, &b),
         Object::Bool(b) => c.set_filter_state_typed(key, if b { b"true" } else { b"false" }),
-        Object::Module(_) => false,
+        Object::Module(_) | Object::Message { .. } => false,
       })
       .unwrap_or(false);
     }
