@@ -7983,6 +7983,26 @@ fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ],
     ),
     (
+      mtls(XFCC_MATCHER_CONNECTION),
+      vec![
+        ("mtls_xfcc_connection_source", vec![with_mode("source")]),
+        (
+          "mtls_xfcc_connection_other_source",
+          vec![with_mode("other-source")],
+        ),
+        (
+          "mtls_xfcc_connection_forwarded",
+          vec![req(
+            "/",
+            "Host: example.com\r\nx-xfcc: forwarded\r\nx-forwarded-for: \
+             10.1.2.3\r\nx-forwarded-client-cert: By=spoofed\r\n",
+          )],
+        ),
+        ("mtls_xfcc_connection_inputs", vec![with_mode("connection")]),
+        ("mtls_xfcc_connection_no_match", vec![with_mode("none")]),
+      ],
+    ),
+    (
       mtls(XFCC_MATCHER_TREE),
       vec![
         ("mtls_xfcc_tree_sanitize", vec![with_mode("sanitize")]),
@@ -8029,6 +8049,22 @@ forward_client_cert_matcher:
             "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig
             forward_client_cert_details: SANITIZE_SET
             set_current_client_cert_details: {dns: true, format: JSON}"#;
+
+/// A matcher that reads the connection: its addresses as they are before `x-forwarded-for` gives
+/// the request another, its ports and its server name.
+const XFCC_MATCHER_CONNECTION: &str = r#"forward_client_cert_details: SANITIZE_SET
+set_current_client_cert_details: {subject: true}
+forward_client_cert_matcher:
+  matcher_list:
+    matchers:
+    - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: x-xfcc}}, value_match: {exact: "source"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceIPInput}}, custom_match: {name: ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.ip.v3.Ip, stat_prefix: compat_xfcc_ip, cidr_ranges: [{address_prefix: "127.0.0.0", prefix_len: 8}]}}}}]}}
+      on_match: {action: {name: xfcc, typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig, forward_client_cert_details: APPEND_FORWARD, set_current_client_cert_details: {uri: true}}}}
+    - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: x-xfcc}}, value_match: {exact: "other-source"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceIPInput}}, custom_match: {name: ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.ip.v3.Ip, stat_prefix: compat_xfcc_ip, cidr_ranges: [{address_prefix: "10.0.0.0", prefix_len: 8}]}}}}]}}
+      on_match: {action: {name: xfcc, typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig, forward_client_cert_details: FORWARD_ONLY}}}
+    - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: x-xfcc}}, value_match: {exact: "forwarded"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceIPInput}}, value_match: {exact: "10.1.2.3"}}}]}}
+      on_match: {action: {name: xfcc, typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig, forward_client_cert_details: FORWARD_ONLY}}}
+    - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: x-xfcc}}, value_match: {exact: "connection"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DirectSourceIPInput}}, value_match: {exact: "127.0.0.1"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DestinationIPInput}}, value_match: {exact: "127.0.0.1"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DestinationPortInput}}, value_match: {safe_regex: {google_re2: {}, regex: "^[0-9]+$"}}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourcePortInput}}, value_match: {safe_regex: {google_re2: {}, regex: "^[0-9]+$"}}}}, {not_matcher: {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourcePortInput}}, value_match: {exact: "0"}}}}, {not_matcher: {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput}}, value_match: {safe_regex: {google_re2: {}, regex: ".+"}}}}}]}}
+      on_match: {action: {name: xfcc, typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig, forward_client_cert_details: FORWARD_ONLY}}}"#;
 
 const XFCC_MATCHER_TREE: &str = r#"forward_client_cert_details: FORWARD_ONLY
 forward_client_cert_matcher:

@@ -1098,7 +1098,7 @@ fn forward_client_cert(details: i32) -> ForwardClientCert {
 /// `createForwardClientCertMatcher`, whose actions are `ForwardClientCertConfig`s.
 fn forward_client_cert_matcher(m: &XdsMatcher) -> Result<ForwardClientCertMatcher, String> {
   let mut actions = Vec::new();
-  let tree = MatchTree::with_actions(m, Inputs::Http, &mut |a| {
+  let tree = MatchTree::with_actions(m, Inputs::Connection, &mut |a| {
     let (type_url, value) = typed_value(a);
     if type_url != ForwardClientCertConfig::type_url() {
       return Err(unknown_extension(a));

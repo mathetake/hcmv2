@@ -6,7 +6,7 @@
 
 use crate::filter_state::FilterState;
 use crate::headers::HeaderMap;
-use crate::router::match_tree::{Data, MatchTree};
+use crate::router::match_tree::{Data, MatchTree, Network};
 use crate::upgrade;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -497,6 +497,8 @@ pub fn mutate_request_headers<Id: AsRef<[u8]>>(
       );
     }
   }
+  // The stream still has the connection's addresses: the one this found for the request is the
+  // stream's only once the headers are mutated.
   let (mode, details) = settings
     .forward_client_cert_matcher
     .as_ref()
@@ -504,7 +506,13 @@ pub fn mutate_request_headers<Id: AsRef<[u8]>>(
       m.config(Data {
         headers: h,
         filter_state: Some(&FilterState::default()),
-        network: None,
+        network: Some(&Network {
+          local: conn.local,
+          remote: conn.remote,
+          direct_remote: conn.direct_remote,
+          server_name: &conn.requested_server_name,
+          dynamic_metadata: crate::metadata::empty(),
+        }),
       })
     })
     .unwrap_or((settings.forward_client_cert, settings.client_cert_details));

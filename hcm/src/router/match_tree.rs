@@ -65,6 +65,8 @@ pub enum Inputs {
   RouteTable,
   /// Any HTTP input, of which HCM v2 takes request headers and filter state.
   Http,
+  /// Any HTTP input, where HCM v2 also takes the connection's addresses and server name.
+  Connection,
   /// The RBAC filter's, which its `ActionValidationVisitor` limits to the inputs a request has
   /// with its headers: of those HCM v2 takes request headers, filter state, the connection's
   /// addresses and server name, and dynamic metadata.
@@ -175,7 +177,6 @@ enum Kind {
 }
 
 struct OnMatch {
-  keep_matching: bool,
   then: Then,
 }
 
@@ -316,14 +317,12 @@ impl MatchTree {
   }
 }
 
-/// `handleRecursionAndSkips`: `keep_matching` skips a match.
+/// `handleRecursionAndSkips`, without the skips of `keep_matching`, which no tree here may have.
 fn resolve<'a>(on_match: Option<&'a OnMatch>, data: Data) -> Option<&'a [usize]> {
-  let on_match = on_match?;
-  let routes = match &on_match.then {
-    Then::Tree(tree) => tree.actions(data)?,
-    Then::Actions(actions) => actions,
-  };
-  (!on_match.keep_matching).then_some(routes)
+  match &on_match?.then {
+    Then::Tree(tree) => tree.actions(data),
+    Then::Actions(actions) => Some(actions),
+  }
 }
 
 fn sorted(map: &MatchMap) -> Result<Vec<(&String, &OnMatchProto)>, String> {
@@ -337,17 +336,22 @@ fn sorted(map: &MatchMap) -> Result<Vec<(&String, &OnMatchProto)>, String> {
 
 impl OnMatch {
   fn new(o: &OnMatchProto, inputs: Inputs, add: &mut AddAction) -> Result<Self, String> {
-    // `validateOnMatch`, of the trees whose violations Envoy looks at.
-    let kind = match inputs {
-      Inputs::RouteTable => Some("route"),
-      Inputs::Rbac => Some("RBAC"),
-      Inputs::Http => None,
-    };
-    if let Some(kind) = kind.filter(|_| o.keep_matching) {
-      return Err(format!(
-        "requirement violation while creating {kind} match tree: INVALID_ARGUMENT: keep_matching \
-         is not supported in this context"
-      ));
+    // `validateOnMatch`. Envoy reports the violation for a route table and the RBAC filter's
+    // tree. For the others it does not, and leaves this `on_match` and those after it without an
+    // action instead, so that the tree no longer does what it says; HCM v2 rejects it there too.
+    if o.keep_matching {
+      let violation = "INVALID_ARGUMENT: keep_matching is not supported in this context";
+      return Err(match inputs {
+        Inputs::RouteTable => {
+          format!("requirement violation while creating route match tree: {violation}")
+        },
+        Inputs::Rbac => {
+          format!("requirement violation while creating RBAC match tree: {violation}")
+        },
+        Inputs::Http | Inputs::Connection => {
+          format!("requirement violation while creating match tree: {violation}")
+        },
+      });
     }
     let then = match &o.on_match {
       Some(on_match::OnMatch::Matcher(m)) => {
@@ -356,10 +360,7 @@ impl OnMatch {
       Some(on_match::OnMatch::Action(a)) => Then::Actions(add(a)?),
       Some(_) | None => return Err("on_match has neither a matcher nor an action".to_string()),
     };
-    Ok(Self {
-      keep_matching: o.keep_matching,
-      then,
-    })
+    Ok(Self { then })
   }
 }
 
@@ -441,7 +442,10 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
   if matches!(inputs, Inputs::Rbac) {
     return rbac_input(input, type_url);
   }
-  if matches!(inputs, Inputs::Http) {
+  if let (Inputs::Connection, Some(found)) = (inputs, network_input(type_url)) {
+    return Ok(found);
+  }
+  if matches!(inputs, Inputs::Http | Inputs::Connection) {
     return Err(format!("match tree input {type_url} is not supported yet"));
   }
   if DYNAMIC_MODULE_INPUTS.contains(&type_url) {
@@ -455,9 +459,8 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
   ))
 }
 
-/// A network input or a `DynamicMetadataInput`, the inputs HCM v2 takes of those the RBAC
-/// filter's `ActionValidationVisitor` allows besides request headers and filter state.
-fn rbac_input(input: &TypedExtensionConfig, type_url: &str) -> Result<Input, String> {
+/// An input of the connection: one of its addresses, a port of one, or its server name.
+fn network_input(type_url: &str) -> Option<Input> {
   let network = [
     (DestinationIpInput::type_url(), Input::Ip(Address::Local)),
     (
@@ -472,7 +475,16 @@ fn rbac_input(input: &TypedExtensionConfig, type_url: &str) -> Result<Input, Str
     ),
     (ServerNameInput::type_url(), Input::ServerName),
   ];
-  if let Some((_, found)) = network.into_iter().find(|(url, _)| url == type_url) {
+  network
+    .into_iter()
+    .find(|(url, _)| url == type_url)
+    .map(|(_, found)| found)
+}
+
+/// A network input or a `DynamicMetadataInput`, the inputs HCM v2 takes of those the RBAC
+/// filter's `ActionValidationVisitor` allows besides request headers and filter state.
+fn rbac_input(input: &TypedExtensionConfig, type_url: &str) -> Result<Input, String> {
+  if let Some(found) = network_input(type_url) {
     return Ok(found);
   }
   if type_url != DynamicMetadataInput::type_url() {
@@ -925,41 +937,58 @@ pub(crate) mod tests {
   }
 
   #[test]
-  fn keep_matching_and_nested_matchers() {
-    // A tree whose violations Envoy does not look at may skip a match.
-    let picks = |m: &Matcher, headers: &[(&str, &str)]| picks_as(m, Inputs::Http, headers);
+  fn nested_matchers() {
     let m = list(
       vec![
-        (exact("x-a", "1"), skipped(route("skipped"))),
         (
           exact("x-a", "1"),
           nested(list(vec![(exact("x-b", "1"), route("nested"))], None)),
-        ),
-        (
-          exact("x-a", "1"),
-          skipped(nested(list(vec![(exact("x-c", "1"), route("c"))], None))),
         ),
         (exact("x-a", "1"), route("last")),
       ],
       None,
     );
     assert_eq!(picks(&m, &[("x-a", "1"), ("x-b", "1")]), names(&["nested"]));
-    assert_eq!(picks(&m, &[("x-a", "1"), ("x-c", "1")]), names(&["last"]));
     assert_eq!(picks(&m, &[("x-a", "1")]), names(&["last"]));
     assert_eq!(picks(&m, &[]), None);
-    let all_skipped = list(
-      vec![(exact("x-a", "1"), skipped(route("a")))],
-      Some(skipped(route("b"))),
-    );
-    assert_eq!(picks(&all_skipped, &[("x-a", "1")]), None);
-    // A route table and the RBAC filter's tree may not, as Envoy has it.
-    for (inputs, kind) in [(Inputs::RouteTable, "route"), (Inputs::Rbac, "RBAC")] {
-      for m in [&m, &all_skipped] {
+  }
+
+  #[test]
+  fn keep_matching_is_rejected() {
+    let trees = [
+      list(vec![(exact("x-a", "1"), skipped(route("a")))], None),
+      list(
+        vec![(exact("x-a", "1"), route("a"))],
+        Some(skipped(route("b"))),
+      ),
+      list(
+        vec![(
+          exact("x-a", "1"),
+          skipped(nested(list(vec![(exact("x-c", "1"), route("c"))], None))),
+        )],
+        None,
+      ),
+      list(
+        vec![(
+          exact("x-a", "1"),
+          nested(list(vec![(exact("x-c", "1"), skipped(route("c")))], None)),
+        )],
+        None,
+      ),
+      tree("x-a", false, vec![("1", skipped(route("a")))], None),
+    ];
+    for (inputs, kind) in [
+      (Inputs::RouteTable, "route match tree"),
+      (Inputs::Rbac, "RBAC match tree"),
+      (Inputs::Http, "match tree"),
+      (Inputs::Connection, "match tree"),
+    ] {
+      for m in &trees {
         assert_eq!(
           build_as(m, inputs).err().unwrap(),
           format!(
-            "requirement violation while creating {kind} match tree: INVALID_ARGUMENT: \
-             keep_matching is not supported in this context"
+            "requirement violation while creating {kind}: INVALID_ARGUMENT: keep_matching is not \
+             supported in this context"
           )
         );
       }
@@ -1117,17 +1146,39 @@ pub(crate) mod tests {
       assert!(rbac_matches(not(single(i, is(""))), &[], &unknown));
     }
 
-    // Only the RBAC filter's tree takes them.
+    // Not every tree takes them.
+    let m = list(
+      vec![(
+        single(input(&SourceIpInput::default()), is("192.0.2.7")),
+        route("r"),
+      )],
+      None,
+    );
     for inputs in [Inputs::RouteTable, Inputs::Http] {
-      let m = list(
-        vec![(
-          single(input(&SourceIpInput::default()), is("1")),
-          route("r"),
-        )],
-        None,
-      );
       assert!(build_as(&m, inputs).is_err());
     }
+    let (tree, _) = build_as(&m, Inputs::Connection).unwrap();
+    let h = HeaderMap::new();
+    let data = |network| Data {
+      headers: &h,
+      filter_state: None,
+      network,
+    };
+    assert!(tree.actions(data(Some(&n))).is_some());
+    assert!(tree.actions(data(Some(&unknown))).is_none());
+    assert!(tree.actions(data(None)).is_none());
+    // Dynamic metadata is the RBAC filter's alone.
+    let m = list(
+      vec![(single(dynamic_metadata("f", &["a"]), is("x")), route("r"))],
+      None,
+    );
+    assert_eq!(
+      build_as(&m, Inputs::Connection).err().unwrap(),
+      format!(
+        "match tree input {} is not supported yet",
+        DynamicMetadataInput::type_url()
+      )
+    );
   }
 
   #[test]
