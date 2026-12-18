@@ -115,6 +115,26 @@ fn changes(
     .collect()
 }
 
+/// The changes of the filters' stats. Both listeners' filters set the same gauges of the bandwidth
+/// limit filter to the size of what they last saw, so these are shown as they are rather than by
+/// how they changed.
+fn filter_changes(
+  before: &std::collections::BTreeMap<String, i64>,
+  after: &std::collections::BTreeMap<String, i64>,
+) -> Vec<String> {
+  let set = |name: &str| name.ends_with("_incoming_size") || name.ends_with("_allowed_size");
+  let mut all = changes(before, after);
+  all.retain(|change| !set(change.split(' ').next().unwrap_or_default()));
+  all.extend(
+    after
+      .iter()
+      .filter(|(name, _)| set(name))
+      .map(|(name, value)| format!("{name} ={value}")),
+  );
+  all.sort();
+  all
+}
+
 fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observation {
   backend.take_requests();
   backend.take_traces(hcm);
@@ -172,7 +192,7 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
     access_log: envoy.take_access_logs(hcm),
     stats: changes(&stats, &envoy.stats(RECORDER_STATS)),
     router_stats: changes(&router_before, &router_stats(envoy, hcm)),
-    filter_stats: changes(&filter_before, &filter_stats(envoy)),
+    filter_stats: filter_changes(&filter_before, &filter_stats(envoy)),
     hcm_stats: kept
       .iter()
       .filter_map(|name| {
@@ -5478,6 +5498,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(formatter_cases())
     .chain(ext_proc_attribute_cases())
     .chain(callout_retry_cases())
+    .chain(bandwidth_limit_cases())
     .chain(cel_matcher_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -12984,6 +13005,240 @@ fn callout_retry_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ..Additions::default()
       },
       cases("ext_proc_retry", &["g14", "g13", "g4", "h503", "drop"]),
+    ),
+  ]
+}
+
+/// The bandwidth limit filter. Each limited request has a route of its own, so a token bucket of
+/// its own, which a fill interval of a second starts full: the first 1024 bytes of a body go at
+/// once and the rest a second later, however late a timer fires.
+fn bandwidth_limit_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const TYPE: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.bandwidth_limit.v3.BandwidthLimit";
+  const SLOW: &str = "limit_kbps: 1, fill_interval: 1s";
+  const TRAILERS: &str = "enable_response_trailers: true, response_trailer_prefix: X-Eg";
+  let both = format!("enable_mode: REQUEST_AND_RESPONSE, {SLOW}");
+  let request = format!("enable_mode: REQUEST, {SLOW}");
+  let response = format!("enable_mode: RESPONSE, {SLOW}");
+  let with_trailers = format!("enable_mode: REQUEST_AND_RESPONSE, {SLOW}, {TRAILERS}");
+  let off = "runtime_enabled: {default_value: false, runtime_key: bw.off}";
+  let on = "runtime_enabled: {default_value: false, runtime_key: bw.on}";
+  // The routes, by the first segment of their paths: the filter they configure and what they
+  // configure it with.
+  let routes: Vec<(&str, &str, String)> = vec![
+    ("response", "bw", response.clone()),
+    ("response-h2", "bw", response.clone()),
+    ("response-chunked", "bw", response.clone()),
+    ("request", "bw", request.clone()),
+    ("request-h2", "bw", request.clone()),
+    // Its second fill comes well before the request times out, and its third well after. Its
+    // bucket is full only some time after Envoy starts.
+    (
+      "request-trailers",
+      "bw",
+      "enable_mode: REQUEST, limit_kbps: 1, fill_interval: 0.7s".to_string(),
+    ),
+    ("both", "bw", both.clone()),
+    ("headers-only", "bw", both.clone()),
+    (
+      "fast",
+      "bw",
+      "enable_mode: REQUEST_AND_RESPONSE, limit_kbps: 10".to_string(),
+    ),
+    ("trailers", "bw", with_trailers.clone()),
+    ("trailers-both", "bw", with_trailers.clone()),
+    ("trailers-chunked", "bw", with_trailers.clone()),
+    ("trailers-length", "bw", with_trailers.clone()),
+    (
+      "own-trailers",
+      "bw",
+      format!("{response}, enable_response_trailers: true"),
+    ),
+    ("plain-trailers", "bw", both.clone()),
+    (
+      "idle-trailers",
+      "bw",
+      format!("enable_mode: RESPONSE, limit_kbps: 100, {TRAILERS}"),
+    ),
+    ("eg", "bw_off", format!("{response}, {TRAILERS}")),
+    ("off", "bw", format!("enable_mode: DISABLED, {SLOW}")),
+    ("runtime-off", "bw", format!("{both}, {off}")),
+    ("runtime-on", "bw", format!("{response}, {on}")),
+  ];
+  let mut config = "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    \
+                    include_request_attempt_count: true\n    routes:\n"
+    .to_string();
+  for (name, filter, settings) in &routes {
+    config += &format!(
+      "    - match: {{prefix: \"/{name}/\"}}\n      route: {{cluster: backend, prefix_rewrite: \
+       \"/\"}}\n      typed_per_filter_config:\n        {filter}: {{\"@type\": {TYPE}, \
+       stat_prefix: compat_bwr, {settings}}}\n"
+    );
+  }
+  // A route that retries, for what the stream's buffer limit means to the router.
+  config += "    - match: {prefix: \"/retried/\"}\n      route: {cluster: backend, \
+             prefix_rewrite: \"/\", retry_policy: {retry_on: 5xx, num_retries: 1}}\n";
+  config += "    - match: {prefix: \"/\"}\n      route: {cluster: backend}\n";
+  let filters = format!(
+    "- name: bw\n  typed_config:\n    \"@type\": {TYPE}\n    stat_prefix: compat_bw\n    \
+     enable_mode: REQUEST_AND_RESPONSE\n    limit_kbps: 100\n- name: bw_off\n  disabled: true\n  \
+     typed_config:\n    \"@type\": {TYPE}\n    stat_prefix: compat_bw_off\n"
+  );
+  let get = |path: &str| req(path, "Host: example.com\r\n");
+  let post = |path: &str, n: usize| {
+    let body = "abcdefghij".repeat(n / 10);
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\nHost: example.com\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+      )
+      .as_bytes(),
+    )
+  };
+  let h2 = |r: H2Request| Step::h2(vec![r]);
+  let h2_post = |path: &str, n: usize, trailers: bool| {
+    let mut r = H2Request::get(path);
+    r.method = "POST".to_string();
+    r.body = "abcdefghij".repeat(n / 10).into_bytes();
+    if trailers {
+      r.trailers = vec![("x-rt".to_string(), "1".to_string())];
+    }
+    h2(r)
+  };
+  let cases: Vec<Case> = vec![
+    // The filter's own configuration, whose limit nothing here comes near.
+    (
+      "bandwidth_limit_of_the_filter",
+      vec![get("/z/x/2000"), post("/echo", 300), get("/z/x/0")],
+    ),
+    ("bandwidth_limit_response", vec![get("/response/z/x/1500")]),
+    (
+      "bandwidth_limit_response_over_http2",
+      vec![h2(H2Request::get("/response-h2/z/x/1500"))],
+    ),
+    (
+      "bandwidth_limit_response_chunked",
+      vec![get("/response-chunked/z/chunked/1500")],
+    ),
+    ("bandwidth_limit_request", vec![post("/request/echo", 1500)]),
+    (
+      "bandwidth_limit_request_over_http2",
+      vec![h2_post("/request-h2/echo", 1500, false)],
+    ),
+    // The request's trailers wait for its data, and the request times out meanwhile: the
+    // timeout runs until the trailers have passed the filters.
+    (
+      "bandwidth_limit_request_with_trailers",
+      vec![
+        get("/z/x/0").wait(Duration::from_millis(400)),
+        h2_post("/request-trailers/echo", 2600, true),
+      ],
+    ),
+    // The request leaves the bucket short of full, which it is again when the response comes:
+    // a bucket that was full does not note when it was drawn from.
+    (
+      "bandwidth_limit_request_and_response",
+      vec![post("/both/z/x/1500", 1000)],
+    ),
+    // Under the limit: nothing waits.
+    (
+      "bandwidth_limit_not_reached",
+      vec![post("/fast/z/x/20", 20), h2_post("/fast/z/x/20", 20, true)],
+    ),
+    (
+      "bandwidth_limit_response_trailers",
+      vec![h2(H2Request::get("/trailers/z/x/1500"))],
+    ),
+    (
+      "bandwidth_limit_request_and_response_trailers",
+      vec![h2_post("/trailers-both/z/x/1500", 1000, false)],
+    ),
+    (
+      "bandwidth_limit_response_trailers_over_http1",
+      vec![
+        get("/trailers-chunked/z/chunked/1500"),
+        get("/trailers-length/z/x/1500"),
+      ],
+    ),
+    // A response with trailers of its own gets the filter's in them.
+    (
+      "bandwidth_limit_trailers_of_the_response",
+      vec![h2(H2Request::get("/own-trailers/z/trailers/1500"))],
+    ),
+    (
+      "bandwidth_limit_trailers_without_the_filter_s",
+      vec![h2(H2Request::get("/plain-trailers/z/trailers/1500"))],
+    ),
+    // Trailers with no delay to tell of.
+    (
+      "bandwidth_limit_trailers_of_a_response_in_time",
+      vec![
+        h2(H2Request::get("/idle-trailers/z/x/100")),
+        h2(H2Request::get("/idle-trailers/z/x/0")),
+        h2(H2Request::get("/idle-trailers/z/trailers/100")),
+        get("/idle-trailers/z/x/100"),
+      ],
+    ),
+    (
+      "bandwidth_limit_of_a_route_for_a_disabled_filter",
+      vec![h2(H2Request::get("/eg/z/x/1500"))],
+    ),
+    (
+      "bandwidth_limit_disabled",
+      vec![
+        post("/off/z/x/1500", 1500),
+        post("/runtime-off/z/x/1500", 1500),
+      ],
+    ),
+    (
+      "bandwidth_limit_enabled_by_the_runtime",
+      vec![get("/runtime-on/z/x/1500")],
+    ),
+    (
+      "bandwidth_limit_headers_only",
+      vec![get("/headers-only/z/x/0"), head("/headers-only/z/x/100")],
+    ),
+  ];
+  let (filters, config): (&'static str, &'static str) = (filters.leak(), config.leak());
+  vec![
+    (
+      Additions {
+        filters,
+        routes: config,
+        runtime: "{bw.on: true}",
+        ..Additions::default()
+      },
+      cases,
+    ),
+    // What the filter holds of a response over the stream's buffer limit stops the upstream
+    // from being read.
+    (
+      Additions {
+        filters,
+        routes: config,
+        listener: "per_connection_buffer_limit_bytes: 256",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "bandwidth_limit_over_the_buffer_limit",
+          vec![get("/response/z/x/1500")],
+        ),
+        (
+          "bandwidth_limit_over_the_buffer_limit_over_http2",
+          vec![h2(H2Request::get("/trailers/z/x/1500"))],
+        ),
+        // The limit of an HTTP/1 stream is the listener's, and that of an HTTP/2 stream its
+        // window: a request body over it is not kept for a retry.
+        (
+          "buffer_limit_of_the_listener_for_retries",
+          vec![
+            post("/retried/z/s503/10", 200),
+            post("/retried/z/s503/10", 300),
+            h2_post("/retried/z/s503/10", 300, false),
+          ],
+        ),
+      ],
     ),
   ]
 }

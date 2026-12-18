@@ -2936,7 +2936,7 @@ impl Connection {
         },
         ServerEvent::Error(e) => self.protocol_error(e),
       }
-      if self.last_byte_received() {
+      if self.last_byte_received() && !self.trailers_held() {
         self.disarm(Timer::Request);
       }
       self.maybe_finish();
@@ -3610,6 +3610,9 @@ impl Connection {
           | ChainOutput::RequestTrailers
       ) {
         self.touch_stream();
+      }
+      if matches!(output, ChainOutput::RequestTrailers) {
+        self.disarm(Timer::Request);
       }
       if matches!(output, ChainOutput::ResponseHeaders { .. }) {
         self.disarm(Timer::Request);
@@ -4414,6 +4417,16 @@ impl Connection {
   }
 
   /// `hasLastDownstreamByteReceived`.
+  /// Whether the request has trailers that a filter holds back. The request timeout runs until
+  /// the trailers have passed the filters, where it stops with the last data once that is in,
+  /// whoever holds it.
+  fn trailers_held(&self) -> bool {
+    self
+      .stream
+      .as_ref()
+      .is_some_and(|s| s.chain.state().request_trailers.is_some() && !s.chain.request_ended())
+  }
+
   fn last_byte_received(&self) -> bool {
     self
       .stream
@@ -6427,7 +6440,8 @@ mod tests {
     /// Buffers whole bodies, as Envoy's buffer filter does.
     Buffer,
     /// Stops the request headers and keeps a scheduler in `SCHEDULERS`; event 1 continues the
-    /// request and event 2 replies with a 429.
+    /// request and event 2 replies with a 429. With `x-hold-trailers` it stops the request's
+    /// trailers instead of its headers.
     Async,
     /// Sends the request to the host of `x-override`, strictly with `x-strict`, and sets the
     /// `zone` key of the request's `envoy.lb` metadata.
@@ -6479,6 +6493,8 @@ mod tests {
     log: Arc<Mutex<Vec<String>>>,
     /// The response watermark it raised is lowered.
     lowered: bool,
+    /// It stops the request's trailers.
+    hold_trailers: bool,
   }
 
   impl TestFilter {
@@ -6529,7 +6545,12 @@ mod tests {
         },
         Behavior::Buffer if !end_stream => return HeadersStatus::StopIteration,
         Behavior::Async => {
+          let hold_trailers = headers.contains(b"x-hold-trailers");
           SCHEDULERS.with(|s| s.borrow_mut().push(cb.new_scheduler().unwrap()));
+          if hold_trailers {
+            self.hold_trailers = true;
+            return HeadersStatus::Continue;
+          }
           return HeadersStatus::StopIteration;
         },
         Behavior::Callout if headers.contains(b"x-callout") => {
@@ -6700,6 +6721,19 @@ mod tests {
         _ => {},
       }
       HeadersStatus::Continue
+    }
+
+    fn on_request_trailers(
+      &mut self,
+      _: &mut dyn FilterCallbacks,
+    ) -> crate::filter::TrailersStatus {
+      use crate::filter::TrailersStatus;
+      if self.hold_trailers {
+        self.log("req_trailers");
+        TrailersStatus::StopIteration
+      } else {
+        TrailersStatus::Continue
+      }
     }
 
     fn on_scheduled(&mut self, cb: &mut dyn FilterCallbacks, event_id: u64) {
@@ -6942,6 +6976,7 @@ mod tests {
         behavior: self.behavior,
         log: self.log.clone(),
         lowered: false,
+        hold_trailers: false,
       })
     }
   }
@@ -11255,6 +11290,48 @@ mod tests {
       timers(&a),
       [set(1, 500), set(2, 15000), Action::CancelTimer(1)]
     );
+  }
+
+  #[test]
+  fn the_request_timeout_runs_while_a_filter_holds_the_trailers() {
+    const POST: &[u8] = b"POST / HTTP/1.1\r\nhost: h\r\nx-hold-trailers: 1\r\ntransfer-encoding: \
+                          chunked\r\n\r\n2\r\nab\r\n0\r\nx-t: 1\r\n\r\n";
+    let t = TimeoutSettings {
+      request_ms: 500,
+      ..TimeoutSettings::none()
+    };
+    let settings = || {
+      let mut settings = Settings {
+        timeouts: t,
+        ..test_settings()
+      };
+      settings.http1.enable_trailers = true;
+      settings
+    };
+    // The whole request is in, and its timeout goes on: the trailers have not passed the filters.
+    let (mut c, _, clock) = connection_with_clock(Behavior::Async, route_to("backend"), settings());
+    let a = c.on_downstream_data(POST, false);
+    assert_eq!(timers(&a), [set(1, 500)]);
+    drop(take_scheduler());
+    c.on_upstream_ready(1);
+    // The request is complete, so the reply is the gateway's.
+    assert_eq!(
+      text(&fire(&mut c, &clock, 500, 1)),
+      [
+        "UPCLOSE1".to_string(),
+        reply("504 Gateway Timeout", "request timeout", false)
+      ]
+    );
+    // Once the filter lets the trailers on, the timeout stops.
+    let (mut c, ..) = connection_with_clock(Behavior::Async, route_to("backend"), settings());
+    c.on_downstream_data(POST, false);
+    c.on_upstream_ready(1);
+    let scheduler = take_scheduler();
+    scheduler.commit(1);
+    let a = c.on_filter_events();
+    assert!(a.contains(&Action::CancelTimer(1)), "{a:?}");
+    // The upstream's codec drops the trailers, as Envoy's does without `enable_trailers`.
+    assert_eq!(text(&a), ["UP1:0\r\n\r\n"]);
   }
 
   fn max_duration_route(
@@ -19169,6 +19246,7 @@ mod tests {
         ..http2_settings()
       };
       let (mut c, _) = manager_with(vec![Behavior::Watermark], route_to("backend"), settings);
+      // The limit of a stream is its initial window, not the connection's limit.
       c.set_buffer_limit(40000);
       let mut d = crate::downstream::tests::FakeConnection::default();
       crate::downstream::scoped(&mut d, || {
@@ -19188,7 +19266,7 @@ mod tests {
         exchange(&mut c, &mut client);
         c.on_upstream_ready(S2);
         send1
-          .send_data(Bytes::from(vec![b'a'; 50000]), false)
+          .send_data(Bytes::from(vec![b'a'; 80000]), false)
           .unwrap();
         send2
           .send_data(Bytes::from(vec![b'b'; 35000]), false)
@@ -19202,9 +19280,9 @@ mod tests {
         for send in [&mut send1, &mut send2] {
           send.reserve_capacity(65535);
         }
-        // The three 16384-byte frames that went over the limit were taken before the pause, of
-        // which the window gets the first two back, as it opens once half of it was taken.
-        assert_eq!(send1.capacity(), 65535 - (50000 - 2 * 16384));
+        // A window of data, which is the limit, was taken before the pause, and the window got
+        // it back, as it opens once half of it was taken. What went over the limit it keeps.
+        assert_eq!(send1.capacity(), 65535 - (80000 - 65535));
         assert_eq!(send2.capacity(), 65535 - (35000 - 2 * 16384));
         // The end waits for the stream to read on, which the filter waits for the end to let.
         send1.send_data(Bytes::from_static(b"!"), true).unwrap();

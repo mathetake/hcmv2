@@ -213,6 +213,13 @@ pub trait FilterCallbacks {
   /// returns: `data` goes to the filters after this one, after the headers it holds back, which
   /// then do not end the stream. A filter drops data after the end of the stream it saw.
   fn inject_data(&mut self, _direction: Direction, _data: Vec<u8>, _end_stream: bool) {}
+  /// `addDecodedTrailers`/`addEncodedTrailers`: gives the message in `direction` trailers, empty
+  /// at first, from the body hook that got the end of its stream. The data then does not end the
+  /// stream for the filters after this one, and the trailers follow it as trailers of the message
+  /// do. False if the message has trailers or another hook is running.
+  fn add_trailers(&mut self, _direction: Direction) -> bool {
+    false
+  }
   /// Makes the router pick the route again from the request headers as they are then. The route
   /// is first picked when the request headers arrive, before any filter runs.
   fn clear_route_cache(&mut self) {}

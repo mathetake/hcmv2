@@ -689,6 +689,12 @@ fn render(cb: &Callbacks, envoy: *mut c_void, header_type: u32) -> String {
       let v = match k.as_ref() {
         "x-request-id" => masked_request_id(&String::from_utf8_lossy(v)).into(),
         "x-envoy-upstream-service-time" | "date" => "*".into(),
+        // How long the bandwidth limit filter saw a body take, not how long it held it.
+        _ if k.ends_with("bandwidth-request-delay-ms")
+          || k.ends_with("bandwidth-response-delay-ms") =>
+        {
+          "*".into()
+        },
         _ => String::from_utf8_lossy(v),
       };
       format!("{k}: {v}")

@@ -627,6 +627,7 @@ impl FilterChain {
   ) -> (DataStatus, Body) {
     self.state.current_body = Some(data);
     self.state.received_buffered = self.releasing;
+    self.state.ending_body = end_stream;
     let cb = &mut StreamCallbacks {
       state: &mut self.state,
       index: idx,
@@ -636,6 +637,7 @@ impl FilterChain {
       Direction::Encode => self.filters[idx].on_response_body(cb, end_stream),
     };
     let data = self.state.current_body.take().unwrap_or_default();
+    self.state.ending_body = false;
     (status, data)
   }
 
@@ -734,6 +736,9 @@ impl FilterChain {
           self.enter_hook(dir, pos, true);
           let (status, data) = self.call_body(dir, idx, data, eos);
           let started = self.leave_hook(dir, pos);
+          // Trailers the hook added end the stream in place of its data.
+          let trailers_added = std::mem::take(&mut self.state.trailers_added);
+          let eos = eos && !trailers_added;
           let had_held = had_held || started.is_some();
           if let Some(body) = started {
             // Envoy's `addDecodedData` from a module streams.
@@ -748,18 +753,27 @@ impl FilterChain {
           match status {
             DataStatus::Continue if had_held => {
               // Envoy buffers the chunk before it continues, so the buffer is checked first.
-              self.dir_mut(dir).held[pos].append_data(data, eos);
+              let held = &mut self.dir_mut(dir).held[pos];
+              held.append_data(data, eos);
+              held.trailers |= trailers_added;
               self.check_buffer(dir, pos);
               if self.local_reply_pending() {
                 return Flow::Abort;
               }
               return self.release(dir, pos, out);
             },
+            DataStatus::Continue if trailers_added => {
+              if self.deliver(dir, pos + 1, Frame::Data(data, false), out) == Flow::Abort {
+                return Flow::Abort;
+              }
+              return self.deliver(dir, pos + 1, Frame::Trailers, out);
+            },
             DataStatus::Continue => Frame::Data(data, eos),
             DataStatus::StopIterationAndBuffer | DataStatus::StopIterationAndWatermark => {
               let d = self.dir_mut(dir);
               d.streaming = status == DataStatus::StopIterationAndWatermark;
               d.held[pos].append_data(data, eos);
+              d.held[pos].trailers |= trailers_added;
               self.check_buffer(dir, pos);
               return if self.local_reply_pending() {
                 Flow::Abort
@@ -768,9 +782,11 @@ impl FilterChain {
               };
             },
             DataStatus::StopIterationNoBuffer => {
+              let held = &mut self.dir_mut(dir).held[pos];
               if eos {
-                self.dir_mut(dir).held[pos].append_data(Body::default(), true);
+                held.append_data(Body::default(), true);
               }
+              held.trailers |= trailers_added;
               return Flow::Continue;
             },
           }
@@ -1133,6 +1149,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn watermark(&mut self, direction: Direction, above: bool) {
     self.state.filter_watermarks.push((direction, above));
+  }
+
+  fn add_trailers(&mut self, direction: Direction) -> bool {
+    self.state.add_trailers(direction)
   }
 
   fn clear_route_cache(&mut self) {
@@ -2047,6 +2067,119 @@ mod tests {
     take(&log);
     assert_eq!(c.on_scheduled(0, 1), vec![data("X", true)]);
     assert_eq!(take(&log), ["a:scheduled(1)", "b:req_body(X,true)"]);
+  }
+
+  /// A hook that adds trailers to the response from the body hook that ends it.
+  fn adds_trailers() -> Option<Hook> {
+    hook(|cb, name, end_stream| match name {
+      "resp_body" => {
+        assert_eq!(cb.add_trailers(Direction::Encode), end_stream);
+        assert!(!cb.add_trailers(Direction::Encode));
+        assert!(!cb.add_trailers(Direction::Decode));
+      },
+      "scheduled" => {
+        cb.inject_data(Direction::Encode, b"R".to_vec(), false);
+        cb.continue_encoding();
+      },
+      _ => assert!(!cb.add_trailers(Direction::Encode)),
+    })
+  }
+
+  #[test]
+  fn trailers_a_body_hook_adds_follow_its_data() {
+    let (mut c, log) = chain(vec![
+      Script::default(),
+      Script {
+        hook: adds_trailers(),
+        ..Default::default()
+      },
+    ]);
+    c.decode_headers(true);
+    c.encode_headers(false);
+    assert_eq!(
+      c.encode_data(b"r".to_vec(), false),
+      vec![ChainOutput::ResponseData {
+        data: b"r".to_vec().into(),
+        end_stream: false
+      }]
+    );
+    take(&log);
+    // The data does not end the stream for the filters after: the trailers do.
+    assert_eq!(
+      c.encode_data(b"s".to_vec(), true),
+      vec![
+        ChainOutput::ResponseData {
+          data: b"s".to_vec().into(),
+          end_stream: false
+        },
+        ChainOutput::ResponseTrailers
+      ]
+    );
+    assert_eq!(
+      take(&log),
+      [
+        "b:resp_body(s,true)",
+        "a:resp_body(s,false)",
+        "a:resp_trailers"
+      ]
+    );
+    assert!(c.state().response_trailers.is_some());
+    assert!(c.response_ended());
+  }
+
+  #[test]
+  fn trailers_a_body_hook_adds_wait_with_what_it_holds() {
+    for status in [
+      DataStatus::StopIterationNoBuffer,
+      DataStatus::StopIterationAndBuffer,
+    ] {
+      let (mut c, log) = chain(vec![
+        Script::default(),
+        Script {
+          response_body: vec![status],
+          hook: adds_trailers(),
+          ..Default::default()
+        },
+      ]);
+      c.decode_headers(true);
+      c.encode_headers(false);
+      assert_eq!(c.encode_data(b"s".to_vec(), true), vec![]);
+      take(&log);
+      let held = if status == DataStatus::StopIterationAndBuffer {
+        vec![ChainOutput::ResponseData {
+          data: b"s".to_vec().into(),
+          end_stream: false,
+        }]
+      } else {
+        vec![]
+      };
+      let mut expected = vec![ChainOutput::ResponseData {
+        data: b"R".to_vec().into(),
+        end_stream: false,
+      }];
+      expected.extend(held);
+      expected.push(ChainOutput::ResponseTrailers);
+      assert_eq!(c.on_scheduled(1, 1), expected, "{status:?}");
+      assert_eq!(take(&log).last().unwrap(), "a:resp_trailers");
+    }
+  }
+
+  #[test]
+  fn a_message_with_trailers_takes_none_from_a_body_hook() {
+    let (mut c, _) = chain(vec![Script {
+      hook: hook(|cb, name, _| {
+        if name == "resp_body" {
+          assert!(!cb.add_trailers(Direction::Encode));
+        }
+      }),
+      ..Default::default()
+    }]);
+    c.decode_headers(true);
+    c.encode_headers(false);
+    // Not the last data of the message.
+    c.encode_data(b"r".to_vec(), false);
+    c.state_mut().response_trailers = Some(HeaderMap::new());
+    assert_eq!(c.encode_trailers(), vec![ChainOutput::ResponseTrailers]);
   }
 
   #[test]

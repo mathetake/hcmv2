@@ -76,9 +76,33 @@ impl Gauge {
     self.update(Update::Decrease(1));
   }
 
+  /// Sets the gauge, on the downstream connection.
+  pub fn set(&self, value: u64) {
+    self.update(Update::Set(value));
+  }
+
   fn update(&self, update: Update) {
     if let Some(id) = self.0 {
       crate::downstream::with_connection(|c| c.update_metric(id, update));
+    }
+  }
+}
+
+/// A histogram of a filter ported from Envoy, which Envoy names in the server's stats scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Histogram(Option<usize>);
+
+impl Histogram {
+  /// Defines the histogram while Envoy creates the network filter's configuration; a histogram
+  /// Envoy did not define records nothing.
+  pub fn define(name: &str) -> Self {
+    Self(config_env::define_root_metric(Kind::Histogram, name).ok())
+  }
+
+  /// Records `value`, on the downstream connection.
+  pub fn record(&self, value: u64) {
+    if let Some(id) = self.0 {
+      crate::downstream::with_connection(|c| c.update_metric(id, Update::Record(value)));
     }
   }
 }

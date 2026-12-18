@@ -1,6 +1,7 @@
 //! The HTTP filters HCM v2 can run, by the type URL of their `typed_config`.
 
 pub mod api_key_auth;
+pub mod bandwidth_limit;
 pub mod basic_auth;
 pub mod buffer;
 pub mod compressor;
@@ -23,6 +24,7 @@ pub mod local_ratelimit;
 pub mod rate_limit;
 pub mod rbac;
 pub mod stateful_session;
+pub mod stream_rate_limiter;
 #[cfg(test)]
 mod testing;
 
@@ -91,6 +93,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
     dynamic_modules::new_factory(c)
   }),
   (api_key_auth::TYPE_URL, api_key_auth::new_factory),
+  (bandwidth_limit::TYPE_URL, bandwidth_limit::new_factory),
   (basic_auth::TYPE_URL, basic_auth::new_factory),
   (stateful_session::TYPE_URL, stateful_session::new_factory),
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
@@ -125,6 +128,10 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
     dynamic_modules::new_route_config,
   ),
   (api_key_auth::ROUTE_TYPE_URL, api_key_auth::new_route_config),
+  (
+    bandwidth_limit::ROUTE_TYPE_URL,
+    bandwidth_limit::new_route_config,
+  ),
   (basic_auth::ROUTE_TYPE_URL, basic_auth::new_route_config),
   (
     stateful_session::ROUTE_TYPE_URL,

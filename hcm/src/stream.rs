@@ -543,6 +543,10 @@ pub struct StreamState {
   pub received_buffered: bool,
   /// The running hook may start a buffered body.
   pub can_buffer: bool,
+  /// The running hook is a body hook that got the end of the stream.
+  pub ending_body: bool,
+  /// The running body hook gave the message trailers.
+  pub trailers_added: bool,
   /// While a filter handles an event of its own, what it buffers in each direction, decoding
   /// first, and whether it may start a buffered body there.
   pub event_bodies: Option<[(Option<Body>, bool); 2]>,
@@ -639,6 +643,23 @@ pub(crate) fn is_ip_authority(host: &str) -> bool {
 }
 
 impl StreamState {
+  /// `addDecodedTrailers`/`addEncodedTrailers` from the running hook.
+  pub fn add_trailers(&mut self, direction: Direction) -> bool {
+    if self.hook_direction != Some(direction) || !self.ending_body {
+      return false;
+    }
+    let trailers = match direction {
+      Direction::Decode => &mut self.request_trailers,
+      Direction::Encode => &mut self.response_trailers,
+    };
+    if trailers.is_some() {
+      return false;
+    }
+    *trailers = Some(HeaderMap::new());
+    self.trailers_added = true;
+    true
+  }
+
   pub fn headers(&self, kind: HeaderKind) -> Option<&HeaderMap> {
     match kind {
       HeaderKind::RequestHeaders => self.request_headers.as_ref(),

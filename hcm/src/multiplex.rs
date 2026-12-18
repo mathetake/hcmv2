@@ -902,7 +902,9 @@ impl Http2Connection {
     };
     let connection = &mut stream.connection;
     connection.set_downstream(self.downstream.clone());
-    connection.set_buffer_limit(self.buffer_limit);
+    // An HTTP/2 stream's buffer limit is its initial window, as that of Envoy's codec is, and not
+    // the connection's.
+    connection.set_buffer_limit(self.shared.settings.http2.initial_stream_window_size);
     connection.set_downstream_above(self.downstream_above);
     if self.draining {
       connection.set_connection_draining();

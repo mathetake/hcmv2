@@ -411,6 +411,12 @@ fn advance(e: &mut Exchange, hold: bool) {
 fn shown(name: &str, v: &http::HeaderValue) -> String {
   match name {
     "date" | "x-envoy-upstream-service-time" => "*".to_string(),
+    // How long the bandwidth limit filter saw a body take, not how long it held it.
+    _ if name.ends_with("bandwidth-request-delay-ms")
+      || name.ends_with("bandwidth-response-delay-ms") =>
+    {
+      "*".to_string()
+    },
     "x-request-id" => crate::masked_request_id(&String::from_utf8_lossy(v.as_bytes())),
     _ => String::from_utf8_lossy(v.as_bytes()).into_owned(),
   }

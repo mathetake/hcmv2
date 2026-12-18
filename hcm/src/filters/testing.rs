@@ -175,6 +175,8 @@ pub struct FakeCallbacks {
   pub continued_encoding: usize,
   /// What the filter injected, in order.
   pub injected: Vec<(Direction, Resume)>,
+  /// The running hook is a body hook that got the end of the stream, which may add trailers.
+  pub ending_body: bool,
 }
 
 impl FakeCallbacks {
@@ -272,6 +274,18 @@ impl FilterCallbacks for FakeCallbacks {
   fn continue_encoding(&mut self) {
     self.continued += 1;
     self.continued_encoding += 1;
+  }
+
+  fn add_trailers(&mut self, direction: Direction) -> bool {
+    let trailers = match direction {
+      Direction::Decode => &mut self.request_trailers,
+      Direction::Encode => &mut self.response_trailers,
+    };
+    if trailers.is_some() || !self.ending_body {
+      return false;
+    }
+    *trailers = Some(HeaderMap::new());
+    true
   }
 
   fn inject_headers(&mut self, direction: Direction, end_stream: bool) {
