@@ -37,6 +37,39 @@ pub struct HeaderMutations {
   remove: Vec<Vec<u8>>,
 }
 
+/// The constraints of a `HeaderValue`: a key, and neither a key nor a value that is longer than
+/// 16 KiB or has a NUL or a line break.
+fn valid_header(key: &str, value: &str) -> Result<(), String> {
+  let invalid = |field: &str, reason: &str| {
+    Err(format!(
+      "Proto constraint validation failed (HeaderValueValidationError.{field}: {reason})"
+    ))
+  };
+  let bad = |text: &str| text.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'));
+  if key.is_empty() {
+    return invalid("Key", "value length must be at least 1 characters");
+  }
+  if key.len() > 16384 {
+    return invalid("Key", "value length must be at most 16384 bytes");
+  }
+  if bad(key) {
+    return invalid(
+      "Key",
+      "value does not match regex pattern \"^[^\\x00\\n\\r]*$\"",
+    );
+  }
+  if value.len() > 16384 {
+    return invalid("Value", "value length must be at most 16384 bytes");
+  }
+  if bad(value) {
+    return invalid(
+      "Value",
+      "value does not match regex pattern \"^[^\\x00\\n\\r]*$\"",
+    );
+  }
+  Ok(())
+}
+
 /// `HeaderUtility::isModifiableHeader`.
 fn modifiable(name: &str) -> bool {
   !name.starts_with(':') && !name.eq_ignore_ascii_case("host")
@@ -54,6 +87,7 @@ impl HeaderMutations {
         return Err("header value option without a header".to_string());
       };
       crate::deprecated::header_value_option(option)?;
+      valid_header(&header.key, &header.value)?;
       let action = match HeaderAppendAction::try_from(option.append_action) {
         Ok(HeaderAppendAction::AppendIfExistsOrAdd) => AppendAction::AppendIfExistsOrAdd,
         Ok(HeaderAppendAction::AddIfAbsent) => AppendAction::AddIfAbsent,
@@ -290,6 +324,40 @@ mod tests {
   use super::*;
   use crate::with;
   use envoy_types::pb::envoy::config::core::v3::HeaderValue;
+
+  #[test]
+  fn headers_to_add_are_validated_as_header_values() {
+    let add = |key: &str, value: &str| {
+      let option = option(key, value, HeaderAppendAction::AppendIfExistsOrAdd);
+      HeaderMutations::new(&[option], &[]).map(|_| ())
+    };
+    let err = |key: &str, value: &str| add(key, value).err().unwrap();
+    let failed = |reason: &str| {
+      format!("Proto constraint validation failed (HeaderValueValidationError.{reason})")
+    };
+    assert_eq!(
+      err("", "v"),
+      failed("Key: value length must be at least 1 characters")
+    );
+    let pattern = "value does not match regex pattern \"^[^\\x00\\n\\r]*$\"";
+    for key in ["a\nb", "a\rb", "a\0b"] {
+      assert_eq!(err(key, "v"), failed(&format!("Key: {pattern}")));
+    }
+    for value in ["a\nb", "a\rb", "a\0b"] {
+      assert_eq!(err("k", value), failed(&format!("Value: {pattern}")));
+    }
+    let long = "x".repeat(16385);
+    assert_eq!(
+      err(&long, "v"),
+      failed("Key: value length must be at most 16384 bytes")
+    );
+    assert_eq!(
+      err("k", &long),
+      failed("Value: value length must be at most 16384 bytes")
+    );
+    assert!(add(&long[1 ..], &long[1 ..]).is_ok());
+    assert!(add("k", "").is_ok());
+  }
 
   fn option(key: &str, value: &str, action: HeaderAppendAction) -> HeaderValueOption {
     with(|o: &mut HeaderValueOption| {
