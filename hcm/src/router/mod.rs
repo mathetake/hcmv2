@@ -966,6 +966,7 @@ impl RouteTable {
         .actions(Data {
           headers,
           filter_state: stream.filter_state,
+          network: None,
         })?
         .iter()
         .copied()
@@ -2374,6 +2375,7 @@ fn plugin_cluster(
       m.cluster(Data {
         headers,
         filter_state,
+        network: None,
       })
       .into(),
     ),

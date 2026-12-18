@@ -2141,6 +2141,134 @@ const ROUTE_CONFIG: &str = r#"route_config:
                 log-post:
                   permissions: [{header: {name: ":method", string_match: {exact: POST}}}]
                   principals: [{any: true}]
+    - match: {prefix: "/rbac/m/list"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+          rbac:
+            rules_stat_prefix: tree.
+            matcher:
+              matcher_list:
+                matchers:
+                - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: ":method"}}, value_match: {exact: "GET"}}}, {single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-user"}}, value_match: {exact: "alice"}}}]}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "allow alice", action: ALLOW}}}
+                - predicate: {single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-user"}}, value_match: {exact: "bob"}}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "deny bob", action: DENY}}}
+                - predicate: {single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-user"}}, value_match: {exact: "carol"}}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "log-carol", action: LOG}}}
+                - predicate: {single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-user"}}, value_match: {exact: "dave"}}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "dave", action: ALLOW}}}
+                - predicate: {or_matcher: {predicate: [{single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceIPInput}}, custom_match: {name: ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.ip.v3.Ip, stat_prefix: compat_ip, cidr_ranges: [{address_prefix: "10.0.0.0", prefix_len: 8}]}}}}, {single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-client"}}, custom_match: {name: ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.ip.v3.Ip, stat_prefix: compat_ip, cidr_ranges: [{address_prefix: "192.0.2.0", prefix_len: 24}]}}}}, {single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-client"}}, custom_match: {name: ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.ip.v3.Ip, stat_prefix: compat_ip, cidr_ranges: [{address_prefix: "2001:db8::", prefix_len: 32}]}}}}]}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "by-ip", action: ALLOW}}}
+              on_no_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "default", action: DENY}}}
+    - match: {prefix: "/rbac/m/net"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+          rbac:
+            matcher:
+              matcher_list:
+                matchers:
+                - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-net"}}, value_match: {exact: "1"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceIPInput}}, custom_match: {name: ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.ip.v3.Ip, stat_prefix: compat_ip, cidr_ranges: [{address_prefix: "127.0.0.0", prefix_len: 8}]}}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DirectSourceIPInput}}, value_match: {exact: "127.0.0.1"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DestinationIPInput}}, value_match: {exact: "127.0.0.1"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourcePortInput}}, value_match: {safe_regex: {google_re2: {}, regex: "^[0-9]+$"}}}}, {not_matcher: {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DestinationPortInput}}, value_match: {exact: "1"}}}}, {not_matcher: {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput}}, value_match: {safe_regex: {google_re2: {}, regex: ".+"}}}}}]}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "net", action: ALLOW}}}
+                - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-net"}}, value_match: {exact: "2"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceIPInput}}, value_match: {exact: "10.1.2.3"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourcePortInput}}, value_match: {exact: "0"}}}]}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "forwarded", action: ALLOW}}}
+    - match: {prefix: "/rbac/m/meta"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        h2m_claims:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+          rbac:
+            matcher:
+              matcher_list:
+                matchers:
+                - predicate: {or_matcher: {predicate: [{single_predicate: {input: {name: d, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DynamicMetadataInput, filter: compat.claims, path: [{key: jwt}, {key: scope}]}}, custom_match: {name: m, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.metadata.v3.Metadata, value: {list_match: {one_of: {string_match: {exact: read}}}}}}}}, {single_predicate: {input: {name: d, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DynamicMetadataInput, filter: compat.claims, path: [{key: jwt}, {key: scp}]}}, custom_match: {name: m, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.metadata.v3.Metadata, value: {list_match: {one_of: {string_match: {exact: read}}}}}}}}]}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "scope-read", action: ALLOW}}}
+                - predicate: {single_predicate: {input: {name: d, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DynamicMetadataInput, filter: compat.claims, path: [{key: jwt}, {key: nested}, {key: role}]}}, custom_match: {name: m, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.metadata.v3.Metadata, value: {string_match: {exact: admin}}}}}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "admin", action: ALLOW}}}
+                - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-inv"}}, value_match: {exact: "1"}}}, {single_predicate: {input: {name: d, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DynamicMetadataInput, filter: compat.claims, path: [{key: jwt}, {key: sub}]}}, custom_match: {name: m, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.metadata.v3.Metadata, value: {present_match: true}, invert: true}}}}]}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "inverted", action: ALLOW}}}
+                - predicate: {single_predicate: {input: {name: d, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DynamicMetadataInput, filter: compat.claims, path: [{key: jwt}, {key: sub}]}}, value_match: {exact: "alice"}}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "string-of-metadata", action: ALLOW}}}
+                - predicate: {single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-user"}}, custom_match: {name: m, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.metadata.v3.Metadata, value: {present_match: true}}}}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "metadata-of-string", action: ALLOW}}}
+                - predicate: {single_predicate: {input: {name: d, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DynamicMetadataInput, filter: compat.claims, path: [{key: jwt}, {key: sub}]}}, custom_match: {name: ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.input_matchers.ip.v3.Ip, stat_prefix: compat_ip, cidr_ranges: [{address_prefix: "0.0.0.0", prefix_len: 0}]}}}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "ip-of-metadata", action: ALLOW}}}
+              on_no_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "default", action: DENY}}}
+    - match: {prefix: "/rbac/m/shadow"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+          rbac:
+            shadow_rules_stat_prefix: sh.
+            rules:
+              action: DENY
+              policies:
+                deny-eve:
+                  permissions: [{any: true}]
+                  principals: [{header: {name: x-user, string_match: {exact: eve}}}]
+            shadow_matcher:
+              matcher_list:
+                matchers:
+                - predicate: {single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-user"}}, value_match: {exact: "bob"}}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "shadow-deny", action: DENY}}}
+                - predicate: {single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-user"}}, value_match: {exact: "carol"}}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "shadow-log", action: LOG}}}
+              on_no_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "shadow-default", action: ALLOW}}}
+    - match: {prefix: "/rbac/m/both"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+          rbac:
+            rules: {action: ALLOW}
+            matcher:
+              on_no_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "open", action: ALLOW}}}
+    - match: {prefix: "/rbac/m/empty"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+          rbac:
+            matcher: {}
+    - match: {prefix: "/rbac/m/tree"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+          rbac:
+            matcher:
+              matcher_tree:
+                input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-user"}}
+                exact_match_map:
+                  map:
+                    alice: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "tree-alice", action: ALLOW}}}
+                    bob:
+                      matcher:
+                        matcher_list:
+                          matchers:
+                          - predicate: {single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: ":method"}}, value_match: {exact: "POST"}}}
+                            on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "bob-post", action: ALLOW}}}
+              on_no_match:
+                matcher:
+                  matcher_tree:
+                    input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: ":path"}}
+                    prefix_match_map:
+                      map:
+                        "/rbac/m/tree/open": {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "open", action: ALLOW}}}
+                        "/rbac/m/tree/open/not": {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "closed", action: DENY}}}
+    - match: {prefix: "/rbac/m/filter"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac_tree:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
     - match: {prefix: "/rbac/off"}
       route: {cluster: backend}
       typed_per_filter_config:
@@ -2957,6 +3085,33 @@ const ROUTE_CONFIG: &str = r#"route_config:
                           match: {prefix: "/"}
                           name: tenant-b
                           direct_response: {status: 200, body: {inline_string: tenant b}}
+            by-ip:
+              matcher:
+                matcher_list:
+                  matchers:
+                  - predicate:
+                      single_predicate:
+                        input:
+                          name: client
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                            header_name: x-client
+                        custom_match:
+                          name: ip
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.matching.input_matchers.ip.v3.Ip
+                            stat_prefix: compat_route_ip.
+                            cidr_ranges:
+                            - {address_prefix: "192.0.2.0", prefix_len: 24}
+                            - {address_prefix: "2001:db8::", prefix_len: 32}
+                    on_match:
+                      action:
+                        name: route
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.config.route.v3.Route
+                          match: {prefix: "/"}
+                          name: by-ip
+                          direct_response: {status: 200, body: {inline_string: by ip}}
       on_no_match:
         action:
           name: route
@@ -3654,6 +3809,35 @@ http_filters:
     token_bucket: {{max_tokens: 1, fill_interval: 3600s}}
     filter_enabled: {{default_value: {{numerator: 100}}}}
     filter_enforced: {{default_value: {{numerator: 100}}}}
+- name: h2m_claims
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.header_to_metadata.v3.Config
+    request_rules:
+    - header: x-claims
+      remove: true
+      on_header_present: {{key: jwt, metadata_namespace: compat.claims, type: PROTOBUF_VALUE, encode: BASE64}}
+- name: rbac_tree
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+    rules_stat_prefix: ftree.
+    shadow_rules_stat_prefix: fshadow.
+    track_per_rule_stats: true
+    matcher:
+      matcher_list:
+        matchers:
+        - predicate: {{single_predicate: {{input: {{name: h, typed_config: {{"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-user"}}}}, value_match: {{exact: "alice"}}}}}}
+          on_match: {{action: {{name: a, typed_config: {{"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "alice", action: ALLOW}}}}}}
+        - predicate: {{single_predicate: {{input: {{name: h, typed_config: {{"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-user"}}}}, value_match: {{exact: "bob"}}}}}}
+          on_match: {{action: {{name: a, typed_config: {{"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "bob", action: DENY}}}}}}
+      on_no_match: {{action: {{name: a, typed_config: {{"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "others", action: DENY}}}}}}
+    shadow_matcher:
+      matcher_list:
+        matchers:
+        - predicate: {{single_predicate: {{input: {{name: h, typed_config: {{"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: ":method"}}}}, value_match: {{exact: "POST"}}}}}}
+          on_match: {{action: {{name: a, typed_config: {{"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "posts", action: DENY}}}}}}
+      on_no_match: {{action: {{name: a, typed_config: {{"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "rest", action: ALLOW}}}}}}
 - name: rbac
   disabled: true
   typed_config:

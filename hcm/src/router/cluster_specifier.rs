@@ -129,6 +129,7 @@ pub(crate) mod tests {
     Data {
       headers,
       filter_state: None,
+      network: None,
     }
   }
 
@@ -206,6 +207,7 @@ pub(crate) mod tests {
       m.cluster(Data {
         headers: &h,
         filter_state: state,
+        network: None,
       })
     };
     assert_eq!(cluster(None), "");

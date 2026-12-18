@@ -247,8 +247,8 @@ fn any_policy(random: &mut Random) -> PolicyProto {
   )
 }
 
-fn engine(policies: impl IntoIterator<Item = PolicyProto>) -> Engine {
-  Engine::new(&with(|r: &mut RbacRules| {
+fn engine(policies: impl IntoIterator<Item = PolicyProto>) -> PolicyEngine {
+  PolicyEngine::new(&with(|r: &mut RbacRules| {
     r.policies = policies
       .into_iter()
       .enumerate()
@@ -307,7 +307,7 @@ fn request(cb: &FakeCallbacks) -> Request<'_> {
 }
 
 /// The policy that the engine finds, and how many policies it tried.
-fn found(engine: &Engine, cb: &FakeCallbacks) -> (Option<usize>, usize) {
+fn found(engine: &PolicyEngine, cb: &FakeCallbacks) -> (Option<usize>, usize) {
   let r = request(cb);
   let tried = Cell::new(0);
   let matches = |i: usize| {
@@ -318,7 +318,7 @@ fn found(engine: &Engine, cb: &FakeCallbacks) -> (Option<usize>, usize) {
   (found, tried.get())
 }
 
-fn one_by_one(engine: &Engine, cb: &FakeCallbacks) -> Option<usize> {
+fn one_by_one(engine: &PolicyEngine, cb: &FakeCallbacks) -> Option<usize> {
   let r = request(cb);
   engine.policies.iter().position(|(_, p)| p.matches(&r))
 }

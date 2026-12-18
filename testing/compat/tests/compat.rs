@@ -1471,6 +1471,28 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       vec![req("/x", "Host: matcher.example.com\r\nx-tenant: c\r\n")],
     ),
     (
+      "matcher_by_ip",
+      vec![
+        req(
+          "/x",
+          "Host: matcher.example.com\r\nx-tenant: by-ip\r\nx-client: 192.0.2.7\r\n",
+        ),
+        req(
+          "/x",
+          "Host: matcher.example.com\r\nx-tenant: by-ip\r\nx-client: 2001:db8::7\r\n",
+        ),
+        req(
+          "/x",
+          "Host: matcher.example.com\r\nx-tenant: by-ip\r\nx-client: 192.0.3.7\r\n",
+        ),
+        req(
+          "/public",
+          "Host: matcher.example.com\r\nx-tenant: by-ip\r\nx-client: no address\r\n",
+        ),
+        req("/x", "Host: matcher.example.com\r\nx-tenant: by-ip\r\n"),
+      ],
+    ),
+    (
       "matcher_repeated_header",
       vec![req(
         "/x",
@@ -2158,6 +2180,166 @@ fn rbac_cases() -> Vec<Case> {
         post("/rbac/off"),
         post("/rbac/direct"),
         get("/rbac/direct", ""),
+      ],
+    ),
+  ]
+}
+
+/// The RBAC filter's match trees, `matcher` and `shadow_matcher`: lists of rules as a control
+/// plane writes them, the inputs of the connection and of dynamic metadata, maps and trees in
+/// trees.
+fn rbac_matcher_cases() -> Vec<Case> {
+  use base64::Engine as _;
+  use envoy_types::pb::google::protobuf::value::Kind;
+  use envoy_types::pb::google::protobuf::{ListValue, Struct, Value};
+  use prost::Message as _;
+  let get = |path: &str, extra: &str| req(path, &format!("Host: rbac.example.com\r\n{extra}"));
+  let post = |path: &str, extra: &str| {
+    Step::new(
+      format!("POST {path} HTTP/1.1\r\nHost: rbac.example.com\r\n{extra}content-length: 0\r\n\r\n")
+        .as_bytes(),
+    )
+  };
+  let value = |kind: Kind| {
+    let mut v = Value::default();
+    v.kind = Some(kind);
+    v
+  };
+  let string = |s: &str| value(Kind::StringValue(s.to_string()));
+  let list = |items: &[&str]| {
+    let mut l = ListValue::default();
+    l.values = items.iter().map(|s| string(s)).collect();
+    value(Kind::ListValue(l))
+  };
+  let object = |fields: Vec<(&str, Value)>| {
+    let mut s = Struct::default();
+    s.fields = fields
+      .into_iter()
+      .map(|(k, v)| (k.to_string(), v))
+      .collect();
+    value(Kind::StructValue(s))
+  };
+  // What the filter before the RBAC filter makes the `jwt` of the `compat.claims` metadata.
+  let claims = |v: Value| {
+    format!(
+      "x-claims: {}\r\n",
+      base64::engine::general_purpose::STANDARD.encode(v.encode_to_vec())
+    )
+  };
+  let meta = |extra: &str| get("/rbac/m/meta", extra);
+  vec![
+    (
+      "rbac_matcher_list",
+      vec![
+        get("/rbac/m/list", "x-user: alice\r\n"),
+        post("/rbac/m/list", "x-user: alice\r\n"),
+        get("/rbac/m/list", "x-user: bob\r\n"),
+        get("/rbac/m/list", "x-user: carol\r\n"),
+        get("/rbac/m/list", "x-user: dave\r\n"),
+        get("/rbac/m/list", ""),
+      ],
+    ),
+    (
+      "rbac_matcher_list_by_ip",
+      vec![
+        get("/rbac/m/list", "x-forwarded-for: 10.1.2.3\r\n"),
+        get("/rbac/m/list", "x-forwarded-for: 11.1.2.3\r\n"),
+        get("/rbac/m/list", "x-client: 192.0.2.7\r\n"),
+        get("/rbac/m/list", "x-client: 192.0.3.7\r\n"),
+        get("/rbac/m/list", "x-client: 2001:db8::1\r\n"),
+        get("/rbac/m/list", "x-client: [2001:db8::1]\r\n"),
+        get("/rbac/m/list", "x-client: 192.0.2.7:80\r\n"),
+        get(
+          "/rbac/m/list",
+          "x-client: 192.0.2.7\r\nx-client: 192.0.2.8\r\n",
+        ),
+        get("/rbac/m/list", "x-client: nothing\r\n"),
+        get("/rbac/m/list", "x-client: ::ffff:192.0.2.7\r\n"),
+      ],
+    ),
+    (
+      "rbac_matcher_network_inputs",
+      vec![
+        get("/rbac/m/net", "x-net: 1\r\n"),
+        get("/rbac/m/net", ""),
+        get("/rbac/m/net", "x-net: 1\r\nx-forwarded-for: 10.1.2.3\r\n"),
+        get("/rbac/m/net", "x-net: 2\r\nx-forwarded-for: 10.1.2.3\r\n"),
+        get("/rbac/m/net", "x-net: 2\r\n"),
+      ],
+    ),
+    (
+      "rbac_matcher_metadata",
+      vec![
+        meta(&claims(object(vec![("scope", list(&["write", "read"]))]))),
+        meta(&claims(object(vec![("scp", list(&["read"]))]))),
+        meta(&claims(object(vec![("scope", list(&["write"]))]))),
+        meta(&claims(object(vec![("scope", string("read"))]))),
+        meta(&claims(object(vec![(
+          "nested",
+          object(vec![("role", string("admin"))]),
+        )]))),
+        meta(&claims(object(vec![("nested", string("admin"))]))),
+        meta(&claims(object(vec![("sub", string("alice"))]))),
+      ],
+    ),
+    (
+      "rbac_matcher_metadata_inverted",
+      vec![
+        meta("x-inv: 1\r\n"),
+        meta(&format!(
+          "x-inv: 1\r\n{}",
+          claims(object(vec![("sub", string("alice"))]))
+        )),
+        meta(&format!(
+          "x-inv: 1\r\n{}",
+          claims(object(vec![("iss", string("x"))]))
+        )),
+        meta(""),
+        meta("x-user: alice\r\n"),
+        meta(&claims(string("not an object"))),
+      ],
+    ),
+    (
+      "rbac_shadow_matcher",
+      vec![
+        get("/rbac/m/shadow", ""),
+        get("/rbac/m/shadow", "x-user: bob\r\n"),
+        get("/rbac/m/shadow", "x-user: carol\r\n"),
+        get("/rbac/m/shadow", "x-user: eve\r\n"),
+      ],
+    ),
+    (
+      "rbac_matcher_without_rules_to_match",
+      vec![
+        get("/rbac/m/both", ""),
+        get("/rbac/m/empty", ""),
+        post("/rbac/m/empty", "x-user: alice\r\n"),
+      ],
+    ),
+    (
+      "rbac_matcher_trees",
+      vec![
+        get("/rbac/m/tree", "x-user: alice\r\n"),
+        get("/rbac/m/tree", "x-user: bob\r\n"),
+        post("/rbac/m/tree", "x-user: bob\r\n"),
+        get("/rbac/m/tree", "x-user: carol\r\n"),
+        get("/rbac/m/tree/open", ""),
+        get("/rbac/m/tree/open/not", ""),
+        get(
+          "/rbac/m/tree/open/not",
+          "x-user: alice\r\nx-user: alice\r\n",
+        ),
+        get("/rbac/m/tree", ""),
+      ],
+    ),
+    (
+      "rbac_filter_matcher",
+      vec![
+        get("/rbac/m/filter", "x-user: alice\r\n"),
+        post("/rbac/m/filter", "x-user: alice\r\n"),
+        get("/rbac/m/filter", "x-user: bob\r\n"),
+        get("/rbac/m/filter", ""),
+        post("/rbac/m/filter", ""),
       ],
     ),
   ]
@@ -4354,6 +4536,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(grpc_web_cases());
   cases.extend(ext_proc_cases());
   cases.extend(rbac_cases());
+  cases.extend(rbac_matcher_cases());
   cases.extend(fault_cases());
   cases.extend(ext_authz_cases());
   cases.extend(stream_cases());

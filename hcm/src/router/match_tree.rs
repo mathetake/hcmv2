@@ -1,12 +1,30 @@
 //! An xDS match tree on request headers and filter state, as `source/common/matcher` evaluates
 //! it: a virtual host's `matcher`, whose actions are routes (`RouteMatchAction` and
-//! `RouteListMatchAction`), or the matcher cluster specifier plugin's, whose actions name clusters.
+//! `RouteListMatchAction`), the matcher cluster specifier plugin's, whose actions name clusters,
+//! or the RBAC filter's, whose actions allow or deny and whose inputs may be the connection's
+//! addresses and the stream's dynamic metadata as well.
 
-use super::matcher::StringMatcher;
+use super::matcher::{StringMatcher, ValueMatcher};
 use crate::filter_state::FilterState;
 use crate::headers::HeaderMap;
+use crate::metadata::Step;
+use crate::metrics::Counter;
+use crate::request_headers::CidrRange;
+use envoy_types::pb::envoy::config::core::v3::Metadata;
 use envoy_types::pb::envoy::config::route::v3::{Route as RouteProto, RouteList};
-use envoy_types::pb::envoy::extensions::matching::common_inputs::network::v3::FilterStateInput;
+use envoy_types::pb::envoy::extensions::matching::common_inputs::network::v3::{
+  dynamic_metadata_input,
+  DestinationIpInput,
+  DestinationPortInput,
+  DirectSourceIpInput,
+  DynamicMetadataInput,
+  FilterStateInput,
+  ServerNameInput,
+  SourceIpInput,
+  SourcePortInput,
+};
+use envoy_types::pb::envoy::extensions::matching::input_matchers::ip::v3::Ip;
+use envoy_types::pb::envoy::extensions::matching::input_matchers::metadata::v3 as metadata_matcher;
 use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
 use envoy_types::pb::envoy::r#type::matcher::v3::{
   HttpRequestHeaderMatchInput,
@@ -31,6 +49,7 @@ use envoy_types::pb::xds::r#type::matcher::v3::{Matcher, StringMatcher as XdsStr
 use prost::{Message, Name};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 
 /// Adds a route of an action to the virtual host and returns its index.
 pub type AddRoute<'a> = dyn FnMut(&RouteProto) -> Result<usize, String> + 'a;
@@ -46,6 +65,10 @@ pub enum Inputs {
   RouteTable,
   /// Any HTTP input, of which HCM v2 takes request headers and filter state.
   Http,
+  /// The RBAC filter's, which its `ActionValidationVisitor` limits to the inputs a request has
+  /// with its headers: of those HCM v2 takes request headers, filter state, the connection's
+  /// addresses and server name, and dynamic metadata.
+  Rbac,
 }
 
 /// What a tree's inputs read: `HttpMatchingData`.
@@ -53,6 +76,26 @@ pub enum Inputs {
 pub struct Data<'a> {
   pub headers: &'a HeaderMap,
   pub filter_state: Option<&'a FilterState>,
+  /// What the network and metadata inputs read, for a tree that may have them.
+  pub network: Option<&'a Network<'a>>,
+}
+
+/// The connection and the dynamic metadata of a stream, as `HttpMatchingData` has them: the
+/// addresses are the stream's, which the connection manager may have set from the request.
+#[derive(Clone, Copy)]
+pub struct Network<'a> {
+  pub local: Option<SocketAddr>,
+  pub remote: Option<SocketAddr>,
+  pub direct_remote: Option<SocketAddr>,
+  pub server_name: &'a str,
+  pub dynamic_metadata: &'a Metadata,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Address {
+  Local,
+  Remote,
+  DirectRemote,
 }
 
 #[derive(PartialEq)]
@@ -61,15 +104,59 @@ enum Input {
   Header(Vec<u8>),
   /// `FilterStateInput`, by key.
   FilterState(String),
+  /// `DestinationIPInput`, `SourceIPInput` and `DirectSourceIPInput`.
+  Ip(Address),
+  /// `DestinationPortInput` and `SourcePortInput`.
+  Port(Address),
+  /// `ServerNameInput`.
+  ServerName,
+  /// `DynamicMetadataInput`: the namespace and the keys of the path in it. Its value is no
+  /// string, so only a metadata matcher matches it.
+  DynamicMetadata(String, Vec<String>),
+}
+
+impl Network<'_> {
+  fn address(&self, address: Address) -> Option<SocketAddr> {
+    match address {
+      Address::Local => self.local,
+      Address::Remote => self.remote,
+      Address::DirectRemote => self.direct_remote,
+    }
+  }
 }
 
 impl Input {
-  /// `DataInput::get`: the header's values joined, or the filter state object's serialization.
+  /// `DataInput::get`: the header's values joined, the filter state object's serialization, or a
+  /// part of an address as a string. An address that is not an IP address is no data.
   fn value<'a>(&'a self, data: Data<'a>) -> Option<Cow<'a, [u8]>> {
+    let owned = |s: String| Some(Cow::Owned(s.into_bytes()));
     match self {
       Input::Header(name) => input_value(data.headers, name),
       Input::FilterState(key) => data.filter_state?.serialized(key).map(Cow::Owned),
+      Input::Ip(a) => owned(data.network?.address(*a)?.ip().to_string()),
+      Input::Port(a) => owned(data.network?.address(*a)?.port().to_string()),
+      Input::ServerName => Some(data.network?.server_name)
+        .filter(|name| !name.is_empty())
+        .map(|name| Cow::Borrowed(name.as_bytes())),
+      Input::DynamicMetadata(..) => None,
     }
+  }
+
+  /// The address an IP matcher reads: the connection's as it is, and any other string parsed
+  /// as `parseInternetAddressNoThrow` parses it. A string that is no address is counted in
+  /// `failed`, unless it is empty.
+  fn ip(&self, data: Data, failed: &Counter) -> Option<IpAddr> {
+    if let Input::Ip(a) = self {
+      return Some(data.network?.address(*a)?.ip());
+    }
+    let value = self.value(data).filter(|v| !v.is_empty())?;
+    let ip = std::str::from_utf8(&value)
+      .ok()
+      .and_then(|s| s.parse().ok());
+    if ip.is_none() {
+      failed.inc();
+    }
+    ip
   }
 }
 
@@ -99,6 +186,12 @@ enum Then {
 
 enum Predicate {
   Single(Input, StringMatcher),
+  /// `envoy.matching.matchers.ip`: the input is an address in one of the ranges. The counter is
+  /// the matcher's `ip_parsing_failed`.
+  Ip(Input, Vec<CidrRange>, Counter),
+  /// `envoy.matching.matchers.metadata_matcher`: the value a `DynamicMetadataInput` reads
+  /// matches, or does not if the matcher inverts.
+  Metadata(Input, ValueMatcher, bool),
   Or(Vec<Predicate>),
   And(Vec<Predicate>),
   Not(Box<Predicate>),
@@ -244,6 +337,18 @@ fn sorted(map: &MatchMap) -> Result<Vec<(&String, &OnMatchProto)>, String> {
 
 impl OnMatch {
   fn new(o: &OnMatchProto, inputs: Inputs, add: &mut AddAction) -> Result<Self, String> {
+    // `validateOnMatch`, of the trees whose violations Envoy looks at.
+    let kind = match inputs {
+      Inputs::RouteTable => Some("route"),
+      Inputs::Rbac => Some("RBAC"),
+      Inputs::Http => None,
+    };
+    if let Some(kind) = kind.filter(|_| o.keep_matching) {
+      return Err(format!(
+        "requirement violation while creating {kind} match tree: INVALID_ARGUMENT: keep_matching \
+         is not supported in this context"
+      ));
+    }
     let then = match &o.on_match {
       Some(on_match::OnMatch::Matcher(m)) => {
         Then::Tree(Box::new(MatchTree::with_actions(m, inputs, add)?))
@@ -333,6 +438,9 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
       h.header_name.to_ascii_lowercase().into_bytes(),
     ));
   }
+  if matches!(inputs, Inputs::Rbac) {
+    return rbac_input(input, type_url);
+  }
   if matches!(inputs, Inputs::Http) {
     return Err(format!("match tree input {type_url} is not supported yet"));
   }
@@ -342,9 +450,54 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
     ));
   }
   Err(format!(
-    "requirement violation while creating route match tree: Route table can only match on request \
-     headers, saw {type_url}"
+    "requirement violation while creating route match tree: INVALID_ARGUMENT: Route table can \
+     only match on request headers, saw {type_url}"
   ))
+}
+
+/// A network input or a `DynamicMetadataInput`, the inputs HCM v2 takes of those the RBAC
+/// filter's `ActionValidationVisitor` allows besides request headers and filter state.
+fn rbac_input(input: &TypedExtensionConfig, type_url: &str) -> Result<Input, String> {
+  let network = [
+    (DestinationIpInput::type_url(), Input::Ip(Address::Local)),
+    (
+      DestinationPortInput::type_url(),
+      Input::Port(Address::Local),
+    ),
+    (SourceIpInput::type_url(), Input::Ip(Address::Remote)),
+    (SourcePortInput::type_url(), Input::Port(Address::Remote)),
+    (
+      DirectSourceIpInput::type_url(),
+      Input::Ip(Address::DirectRemote),
+    ),
+    (ServerNameInput::type_url(), Input::ServerName),
+  ];
+  if let Some((_, found)) = network.into_iter().find(|(url, _)| url == type_url) {
+    return Ok(found);
+  }
+  if type_url != DynamicMetadataInput::type_url() {
+    return Err(format!(
+      "RBAC match tree input {type_url} is not supported yet"
+    ));
+  }
+  let (_, value) = typed_value(input);
+  let d =
+    DynamicMetadataInput::decode(value).map_err(|e| format!("input '{}': {e}", input.name))?;
+  if d.filter.is_empty() {
+    return Err("DynamicMetadataInput has no filter".to_string());
+  }
+  if d.path.is_empty() {
+    return Err("DynamicMetadataInput has no path".to_string());
+  }
+  let path = d
+    .path
+    .into_iter()
+    .map(|segment| match segment.segment {
+      Some(dynamic_metadata_input::path_segment::Segment::Key(key)) if !key.is_empty() => Ok(key),
+      _ => Err("DynamicMetadataInput path segment has no key".to_string()),
+    })
+    .collect::<Result<_, _>>()?;
+  Ok(Input::DynamicMetadata(d.filter, path))
 }
 
 /// `HeaderUtility::getAllOfHeaderAsString`: the values of a repeated header, joined by commas.
@@ -391,6 +544,25 @@ impl Predicate {
   fn matches(&self, data: Data) -> bool {
     match self {
       Self::Single(input, m) => input.value(data).is_some_and(|v| m.matches(&v)),
+      Self::Ip(input, ranges, failed) => input
+        .ip(data, failed)
+        .is_some_and(|ip| ranges.iter().any(|r| r.contains(ip))),
+      Self::Metadata(Input::DynamicMetadata(filter, path), m, invert) => {
+        let Some(network) = data.network else {
+          return false;
+        };
+        let path: smallvec::SmallVec<[_; 4]> = path
+          .iter()
+          .map(|key| Step::Key(Cow::Borrowed(key.as_str())))
+          .collect();
+        m.matches(crate::metadata::lookup(
+          network.dynamic_metadata,
+          filter,
+          &path,
+        )) ^ invert
+      },
+      // What another input reads is no metadata value.
+      Self::Metadata(..) => false,
       Self::Or(list) => list.iter().any(|p| p.matches(data)),
       Self::And(list) => list.iter().all(|p| p.matches(data)),
       Self::Not(p) => !p.matches(data),
@@ -407,12 +579,55 @@ fn single(s: &SinglePredicate, inputs: Inputs) -> Result<Predicate, String> {
     Some(single_predicate::Matcher::ValueMatch(m)) => {
       Ok(Predicate::Single(input, string_matcher(m)?))
     },
-    Some(single_predicate::Matcher::CustomMatch(c)) => Err(format!(
-      "single_predicate custom_match '{}' is not supported yet",
-      c.name
-    )),
+    Some(single_predicate::Matcher::CustomMatch(c)) => custom_match(input, c),
     Some(_) | None => Err("single_predicate has no matcher".to_string()),
   }
+}
+
+/// The IP matcher and the metadata matcher, the input matchers HCM v2 has of Envoy's.
+fn custom_match(input: Input, c: &TypedExtensionConfig) -> Result<Predicate, String> {
+  let (type_url, value) = typed_value(c);
+  let decode_error = |e: prost::DecodeError| format!("matcher '{}': {e}", c.name);
+  if type_url == Ip::type_url() {
+    let ip = Ip::decode(value).map_err(decode_error)?;
+    if ip.cidr_ranges.is_empty() {
+      return Err("IP matcher has no cidr_ranges".to_string());
+    }
+    if ip.stat_prefix.is_empty() {
+      return Err("IP matcher has no stat_prefix".to_string());
+    }
+    let ranges = ip
+      .cidr_ranges
+      .iter()
+      .map(|r| {
+        CidrRange::new(
+          &r.address_prefix,
+          r.prefix_len.as_ref().map_or(0, |l| l.value),
+        )
+      })
+      .collect::<Result<_, _>>()?;
+    // `statPrefixJoin`.
+    let dot = if ip.stat_prefix.ends_with('.') {
+      ""
+    } else {
+      "."
+    };
+    let failed = Counter::define(&format!("{}{dot}ip_parsing_failed", ip.stat_prefix));
+    return Ok(Predicate::Ip(input, ranges, failed));
+  }
+  if type_url == metadata_matcher::Metadata::type_url() {
+    let m = metadata_matcher::Metadata::decode(value).map_err(decode_error)?;
+    let value = m.value.as_ref().ok_or("metadata matcher has no value")?;
+    return Ok(Predicate::Metadata(
+      input,
+      ValueMatcher::new(value)?,
+      m.invert,
+    ));
+  }
+  Err(format!(
+    "single_predicate custom_match '{}' is not supported yet",
+    c.name
+  ))
 }
 
 /// An `xds.type.matcher.v3.StringMatcher`, which Envoy matches as its own `StringMatcher`.
@@ -439,7 +654,11 @@ fn string_matcher(m: &XdsStringMatcher) -> Result<StringMatcher, String> {
 pub(crate) mod tests {
   use super::*;
   use crate::with;
-  use envoy_types::pb::google::protobuf::Any;
+  use envoy_types::pb::envoy::config::core::v3::CidrRange as CidrRangeProto;
+  use envoy_types::pb::envoy::r#type::matcher::v3::value_matcher::MatchPattern as ValuePattern;
+  use envoy_types::pb::envoy::r#type::matcher::v3::ValueMatcher as ValueMatcherProto;
+  use envoy_types::pb::google::protobuf::value::Kind;
+  use envoy_types::pb::google::protobuf::{Any, Struct, UInt32Value, Value};
   use envoy_types::pb::xds::r#type::matcher::v3::matcher::matcher_list::predicate::PredicateList;
   use envoy_types::pb::xds::r#type::matcher::v3::matcher::matcher_list::FieldMatcher;
   use envoy_types::pb::xds::r#type::matcher::v3::matcher::{MatcherList, MatcherTree};
@@ -578,16 +797,27 @@ pub(crate) mod tests {
 
   /// The tree and the names of its routes, by index.
   fn build(m: &Matcher) -> Result<(MatchTree, Vec<String>), String> {
+    build_as(m, Inputs::RouteTable)
+  }
+
+  /// A tree of routes that takes the inputs of `inputs`.
+  fn build_as(m: &Matcher, inputs: Inputs) -> Result<(MatchTree, Vec<String>), String> {
     let mut names = Vec::new();
-    let tree = MatchTree::new(m, &mut |r| {
-      names.push(r.name.clone());
-      Ok(names.len() - 1)
+    let tree = MatchTree::with_actions(m, inputs, &mut |a| {
+      route_action(a, &mut |r| {
+        names.push(r.name.clone());
+        Ok(names.len() - 1)
+      })
     })?;
     Ok((tree, names))
   }
 
   fn picks(m: &Matcher, headers: &[(&str, &str)]) -> Option<Vec<String>> {
-    let (tree, names) = build(m).unwrap();
+    picks_as(m, Inputs::RouteTable, headers)
+  }
+
+  fn picks_as(m: &Matcher, inputs: Inputs, headers: &[(&str, &str)]) -> Option<Vec<String>> {
+    let (tree, names) = build_as(m, inputs).unwrap();
     let mut h = HeaderMap::new();
     for (k, v) in headers {
       h.add(k.as_bytes(), v.as_bytes());
@@ -596,6 +826,7 @@ pub(crate) mod tests {
       .actions(Data {
         headers: &h,
         filter_state: None,
+        network: None,
       })
       .map(|r| r.iter().map(|i| names[*i].clone()).collect())
   }
@@ -625,6 +856,7 @@ pub(crate) mod tests {
         .actions(Data {
           headers: &h,
           filter_state: state,
+          network: None,
         })
         .map(|r| names[r[0]].clone())
     };
@@ -694,6 +926,8 @@ pub(crate) mod tests {
 
   #[test]
   fn keep_matching_and_nested_matchers() {
+    // A tree whose violations Envoy does not look at may skip a match.
+    let picks = |m: &Matcher, headers: &[(&str, &str)]| picks_as(m, Inputs::Http, headers);
     let m = list(
       vec![
         (exact("x-a", "1"), skipped(route("skipped"))),
@@ -718,6 +952,369 @@ pub(crate) mod tests {
       Some(skipped(route("b"))),
     );
     assert_eq!(picks(&all_skipped, &[("x-a", "1")]), None);
+    // A route table and the RBAC filter's tree may not, as Envoy has it.
+    for (inputs, kind) in [(Inputs::RouteTable, "route"), (Inputs::Rbac, "RBAC")] {
+      for m in [&m, &all_skipped] {
+        assert_eq!(
+          build_as(m, inputs).err().unwrap(),
+          format!(
+            "requirement violation while creating {kind} match tree: INVALID_ARGUMENT: \
+             keep_matching is not supported in this context"
+          )
+        );
+      }
+    }
+  }
+
+  /// A predicate of an input other than a header.
+  fn single(input: TypedExtensionConfig, matcher: single_predicate::Matcher) -> PredicateProto {
+    with(|p: &mut PredicateProto| {
+      p.match_type = Some(MatchType::SinglePredicate(with(
+        |s: &mut SinglePredicate| {
+          s.input = Some(input);
+          s.matcher = Some(matcher);
+        },
+      )))
+    })
+  }
+
+  fn input<M: Message + Name>(m: &M) -> TypedExtensionConfig {
+    typed("i", M::type_url(), m.encode_to_vec())
+  }
+
+  fn is(value: &str) -> single_predicate::Matcher {
+    single_predicate::Matcher::ValueMatch(with(|m: &mut XdsStringMatcher| {
+      m.match_pattern = Some(XdsPattern::Exact(value.to_string()))
+    }))
+  }
+
+  fn in_ranges(ranges: &[(&str, u32)]) -> single_predicate::Matcher {
+    let ip = with(|ip: &mut Ip| {
+      ip.stat_prefix = "ip".to_string();
+      ip.cidr_ranges = ranges
+        .iter()
+        .map(|(prefix, len)| {
+          with(|r: &mut CidrRangeProto| {
+            r.address_prefix = prefix.to_string();
+            r.prefix_len = Some(with(|l: &mut UInt32Value| l.value = *len));
+          })
+        })
+        .collect();
+    });
+    single_predicate::Matcher::CustomMatch(input(&ip))
+  }
+
+  fn metadata_is(value: &str, invert: bool) -> single_predicate::Matcher {
+    let m = with(|m: &mut metadata_matcher::Metadata| {
+      m.value = Some(with(|v: &mut ValueMatcherProto| {
+        v.match_pattern = Some(ValuePattern::StringMatch(with(
+          |s: &mut StringMatcherProto| {
+            s.match_pattern = Some(MatchPattern::Exact(value.to_string()))
+          },
+        )))
+      }));
+      m.invert = invert;
+    });
+    single_predicate::Matcher::CustomMatch(input(&m))
+  }
+
+  fn dynamic_metadata(filter: &str, path: &[&str]) -> TypedExtensionConfig {
+    input(&with(|d: &mut DynamicMetadataInput| {
+      d.filter = filter.to_string();
+      d.path = path
+        .iter()
+        .map(|key| {
+          with(|s: &mut dynamic_metadata_input::PathSegment| {
+            s.segment = Some(dynamic_metadata_input::path_segment::Segment::Key(
+              key.to_string(),
+            ))
+          })
+        })
+        .collect();
+    }))
+  }
+
+  /// The metadata `{filter: {key: {inner: value}}}`.
+  fn nested_metadata(filter: &str, key: &str, inner: &str, value: &str) -> Metadata {
+    let string = with(|v: &mut Value| v.kind = Some(Kind::StringValue(value.to_string())));
+    let object =
+      |key: &str, v: Value| with(|s: &mut Struct| drop(s.fields.insert(key.to_string(), v)));
+    let inner = with(|v: &mut Value| v.kind = Some(Kind::StructValue(object(inner, string))));
+    with(|m: &mut Metadata| {
+      m.filter_metadata
+        .insert(filter.to_string(), object(key, inner));
+    })
+  }
+
+  /// Whether the RBAC filter's tree of the one predicate matches the connection.
+  fn rbac_matches(p: PredicateProto, headers: &[(&str, &str)], network: &Network) -> bool {
+    let (tree, _) = build_as(&list(vec![(p, route("r"))], None), Inputs::Rbac).unwrap();
+    let mut h = HeaderMap::new();
+    for (k, v) in headers {
+      h.add(k.as_bytes(), v.as_bytes());
+    }
+    tree
+      .actions(Data {
+        headers: &h,
+        filter_state: None,
+        network: Some(network),
+      })
+      .is_some()
+  }
+
+  fn network<'a>(server_name: &'a str, dynamic_metadata: &'a Metadata) -> Network<'a> {
+    Network {
+      local: Some("10.0.0.1:443".parse().unwrap()),
+      remote: Some("192.0.2.7:5000".parse().unwrap()),
+      direct_remote: Some("[2001:db8::9]:6000".parse().unwrap()),
+      server_name,
+      dynamic_metadata,
+    }
+  }
+
+  #[test]
+  fn network_inputs() {
+    let none = Metadata::default();
+    let n = network("sni.example", &none);
+    let matches =
+      |i: TypedExtensionConfig, value: &str| rbac_matches(single(i, is(value)), &[], &n);
+    assert!(matches(input(&DestinationIpInput::default()), "10.0.0.1"));
+    assert!(!matches(input(&DestinationIpInput::default()), "192.0.2.7"));
+    assert!(matches(input(&DestinationPortInput::default()), "443"));
+    assert!(matches(input(&SourceIpInput::default()), "192.0.2.7"));
+    assert!(matches(input(&SourcePortInput::default()), "5000"));
+    assert!(matches(
+      input(&DirectSourceIpInput::default()),
+      "2001:db8::9"
+    ));
+    assert!(!matches(
+      input(&DirectSourceIpInput::default()),
+      "192.0.2.7"
+    ));
+    assert!(matches(input(&ServerNameInput::default()), "sni.example"));
+    assert!(!matches(
+      input(&ServerNameInput::default()),
+      "other.example"
+    ));
+
+    // An address the connection has not, and a server name it did not ask for, are no data.
+    let unknown = Network {
+      local: None,
+      remote: None,
+      direct_remote: None,
+      server_name: "",
+      dynamic_metadata: &none,
+    };
+    for i in [
+      input(&DestinationIpInput::default()),
+      input(&DestinationPortInput::default()),
+      input(&SourceIpInput::default()),
+      input(&SourcePortInput::default()),
+      input(&DirectSourceIpInput::default()),
+      input(&ServerNameInput::default()),
+    ] {
+      assert!(!rbac_matches(single(i.clone(), is("")), &[], &unknown));
+      assert!(rbac_matches(not(single(i, is(""))), &[], &unknown));
+    }
+
+    // Only the RBAC filter's tree takes them.
+    for inputs in [Inputs::RouteTable, Inputs::Http] {
+      let m = list(
+        vec![(
+          single(input(&SourceIpInput::default()), is("1")),
+          route("r"),
+        )],
+        None,
+      );
+      assert!(build_as(&m, inputs).is_err());
+    }
+  }
+
+  #[test]
+  fn ip_matchers() {
+    let none = Metadata::default();
+    let n = network("", &none);
+    let source = |ranges: &[(&str, u32)]| {
+      rbac_matches(
+        single(input(&SourceIpInput::default()), in_ranges(ranges)),
+        &[],
+        &n,
+      )
+    };
+    assert!(source(&[("192.0.2.0", 24)]));
+    assert!(source(&[("10.0.0.0", 8), ("192.0.2.7", 32)]));
+    assert!(!source(&[("10.0.0.0", 8)]));
+    assert!(!source(&[("2001:db8::", 32)]));
+    assert!(rbac_matches(
+      single(
+        input(&DirectSourceIpInput::default()),
+        in_ranges(&[("2001:db8::", 32)])
+      ),
+      &[],
+      &n
+    ));
+
+    // Any other string is parsed, and one that is no address matches nothing.
+    let by_header = |value: Option<&str>| {
+      let p = single(
+        header("x-client"),
+        in_ranges(&[("192.0.2.0", 24), ("2001:db8::", 32)]),
+      );
+      let headers: Vec<_> = value.iter().map(|v| ("x-client", *v)).collect();
+      rbac_matches(p, &headers, &n)
+    };
+    assert!(by_header(Some("192.0.2.9")));
+    assert!(by_header(Some("2001:db8::1")));
+    for no in [
+      "192.0.3.9",
+      "::ffff:192.0.2.9",
+      "192.0.2.9:80",
+      "[2001:db8::1]",
+      "192.0.2.9,192.0.2.10",
+      " 192.0.2.9",
+      "nothing",
+      "",
+    ] {
+      assert!(!by_header(Some(no)), "{no}");
+    }
+    assert!(!by_header(None));
+    assert!(!rbac_matches(
+      single(
+        input(&SourcePortInput::default()),
+        in_ranges(&[("0.0.0.0", 0)])
+      ),
+      &[],
+      &n
+    ));
+    // The value of dynamic metadata is no string.
+    let m = nested_metadata("f", "a", "b", "192.0.2.9");
+    assert!(!rbac_matches(
+      single(
+        dynamic_metadata("f", &["a", "b"]),
+        in_ranges(&[("0.0.0.0", 0)])
+      ),
+      &[],
+      &network("", &m)
+    ));
+
+    // A route table has the matcher too.
+    let m = list(
+      vec![(
+        single(header("x-client"), in_ranges(&[("192.0.2.0", 24)])),
+        route("r"),
+      )],
+      None,
+    );
+    assert_eq!(picks(&m, &[("x-client", "192.0.2.9")]), names(&["r"]));
+    assert_eq!(picks(&m, &[("x-client", "192.0.3.9")]), None);
+
+    let err = |m: single_predicate::Matcher| {
+      let m = list(vec![(single(header("a"), m), route("r"))], None);
+      build_as(&m, Inputs::Rbac).err().unwrap()
+    };
+    assert_eq!(err(in_ranges(&[])), "IP matcher has no cidr_ranges");
+    assert_eq!(
+      err(single_predicate::Matcher::CustomMatch(input(&with(
+        |ip: &mut Ip| ip.cidr_ranges = vec![Default::default()]
+      )))),
+      "IP matcher has no stat_prefix"
+    );
+    assert!(err(in_ranges(&[("nothing", 8)])).contains("nothing"));
+  }
+
+  #[test]
+  fn metadata_matchers() {
+    let m = nested_metadata("f", "a", "b", "x");
+    let n = network("", &m);
+    let matches = |path: &[&str], value: &str, invert: bool| {
+      rbac_matches(
+        single(dynamic_metadata("f", path), metadata_is(value, invert)),
+        &[],
+        &n,
+      )
+    };
+    assert!(matches(&["a", "b"], "x", false));
+    assert!(!matches(&["a", "b"], "y", false));
+    assert!(!matches(&["a"], "x", false));
+    assert!(!matches(&["a", "b", "c"], "x", false));
+    assert!(!matches(&["a", "c"], "x", false));
+    // A matcher that inverts matches what is not there.
+    assert!(!matches(&["a", "b"], "x", true));
+    assert!(matches(&["a", "b"], "y", true));
+    assert!(matches(&["a", "c"], "x", true));
+    assert!(rbac_matches(
+      single(dynamic_metadata("g", &["a"]), metadata_is("x", true)),
+      &[],
+      &n
+    ));
+
+    // The metadata's value is no string, and a string is no metadata.
+    assert!(!rbac_matches(
+      single(dynamic_metadata("f", &["a", "b"]), is("x")),
+      &[],
+      &n
+    ));
+    assert!(rbac_matches(
+      not(single(dynamic_metadata("f", &["a", "b"]), is("x"))),
+      &[],
+      &n
+    ));
+    for invert in [false, true] {
+      assert!(!rbac_matches(
+        single(header("x-a"), metadata_is("x", invert)),
+        &[("x-a", "x")],
+        &n
+      ));
+      assert!(!rbac_matches(
+        single(
+          input(&SourceIpInput::default()),
+          metadata_is("192.0.2.7", invert)
+        ),
+        &[],
+        &n
+      ));
+    }
+
+    let err = |i: TypedExtensionConfig, m: single_predicate::Matcher| {
+      let m = list(vec![(single(i, m), route("r"))], None);
+      build_as(&m, Inputs::Rbac).err().unwrap()
+    };
+    assert_eq!(
+      err(dynamic_metadata("", &["a"]), is("x")),
+      "DynamicMetadataInput has no filter"
+    );
+    assert_eq!(
+      err(dynamic_metadata("f", &[]), is("x")),
+      "DynamicMetadataInput has no path"
+    );
+    assert_eq!(
+      err(dynamic_metadata("f", &["a", ""]), is("x")),
+      "DynamicMetadataInput path segment has no key"
+    );
+    assert_eq!(
+      err(
+        dynamic_metadata("f", &["a"]),
+        single_predicate::Matcher::CustomMatch(input(&metadata_matcher::Metadata::default()))
+      ),
+      "metadata matcher has no value"
+    );
+    // The inputs Envoy's RBAC filter has that HCM v2 has not.
+    let cel = typed(
+      "c",
+      "type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput".to_string(),
+      vec![],
+    );
+    assert_eq!(
+      err(cel, is("x")),
+      "RBAC match tree input type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput \
+       is not supported yet"
+    );
+    // Dynamic metadata is an input of the RBAC filter's tree only.
+    let m = list(
+      vec![(single(dynamic_metadata("f", &["a"]), is("x")), route("r"))],
+      None,
+    );
+    assert!(build_as(&m, Inputs::RouteTable).is_err());
   }
 
   #[test]
@@ -817,8 +1414,8 @@ pub(crate) mod tests {
     }
     assert_eq!(
       err(list(vec![(query, route("r"))], None)),
-      "requirement violation while creating route match tree: Route table can only match on \
-       request headers, saw \
+      "requirement violation while creating route match tree: INVALID_ARGUMENT: Route table can \
+       only match on request headers, saw \
        type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput"
     );
     let mut state = exact("a", "1");

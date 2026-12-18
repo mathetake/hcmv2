@@ -504,6 +504,7 @@ pub fn mutate_request_headers<Id: AsRef<[u8]>>(
       m.config(Data {
         headers: h,
         filter_state: Some(&FilterState::default()),
+        network: None,
       })
     })
     .unwrap_or((settings.forward_client_cert, settings.client_cert_details));

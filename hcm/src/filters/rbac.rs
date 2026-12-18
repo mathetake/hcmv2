@@ -1,5 +1,6 @@
-//! Envoy's RBAC filter (`envoy.filters.http.rbac`): the policies of `rules` decide whether a
-//! request may go on, and those of `shadow_rules` only count and record what they would decide.
+//! Envoy's RBAC filter (`envoy.filters.http.rbac`): the policies of `rules`, or the match tree
+//! of `matcher`, decide whether a request may go on, and those of `shadow_rules` or
+//! `shadow_matcher` only count and record what they would decide.
 
 use super::FactoryContext;
 use crate::filter::{
@@ -15,6 +16,7 @@ use crate::format::StreamInfo;
 use crate::headers::HeaderMap;
 use crate::metrics::Counter;
 use crate::request_headers::CidrRange;
+use crate::router::match_tree::{self, MatchTree};
 use crate::router::matcher::{FilterStateMatcher, HeaderMatcher, MetadataMatcher, StringMatcher};
 use crate::router::uri_template::PathTemplate;
 use crate::router::RouteConfig;
@@ -23,6 +25,7 @@ use envoy_types::pb::envoy::config::rbac::v3::permission::Rule;
 use envoy_types::pb::envoy::config::rbac::v3::principal::Identifier;
 use envoy_types::pb::envoy::config::rbac::v3::rbac::Action;
 use envoy_types::pb::envoy::config::rbac::v3::{
+  Action as MatchAction,
   MetadataSource,
   Permission,
   Policy as PolicyProto,
@@ -34,7 +37,8 @@ use envoy_types::pb::envoy::r#type::matcher::v3::path_matcher::Rule as PathRule;
 use envoy_types::pb::envoy::r#type::matcher::v3::PathMatcher;
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::Value;
-use prost::Message;
+use envoy_types::pb::xds::r#type::matcher::v3::Matcher as MatcherProto;
+use prost::{Message, Name};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -421,14 +425,14 @@ impl Policy {
 
 /// `RoleBasedAccessControlEngineImpl`.
 #[derive(Debug)]
-struct Engine {
+struct PolicyEngine {
   action: Action,
   /// By name, as Envoy's ordered map has them.
   policies: Vec<(String, Policy)>,
   index: Option<index::Index>,
 }
 
-impl Engine {
+impl PolicyEngine {
   fn new(rules: &RbacRules) -> Result<Self, String> {
     const M: &str = "RBAC";
     let Ok(action) = Action::try_from(rules.action) else {
@@ -487,6 +491,105 @@ impl Engine {
   }
 }
 
+/// `RoleBasedAccessControlMatcherEngineImpl`: a match tree whose actions allow, deny or log.
+struct Tree {
+  tree: MatchTree,
+  /// The name and the action of each action of the tree.
+  actions: Vec<(String, Action)>,
+  /// One of them logs, so every match says whether it does.
+  logs: bool,
+}
+
+impl std::fmt::Debug for Tree {
+  fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    f.debug_struct("Tree")
+      .field("actions", &self.actions)
+      .finish_non_exhaustive()
+  }
+}
+
+impl Tree {
+  fn new(m: &MatcherProto) -> Result<Self, String> {
+    let mut actions = Vec::new();
+    let tree = MatchTree::with_actions(m, match_tree::Inputs::Rbac, &mut |a| {
+      let (type_url, value) = match_tree::typed_value(a);
+      if type_url != MatchAction::type_url() {
+        return Err(match_tree::unknown_extension(a));
+      }
+      let action = MatchAction::decode(value).map_err(|e| format!("action '{}': {e}", a.name))?;
+      if action.name.is_empty() {
+        return Err(invalid(
+          "Action",
+          "Name",
+          "value length must be at least 1 characters",
+        ));
+      }
+      let Ok(kind) = Action::try_from(action.action) else {
+        return Err(format!(
+          "RBAC action '{}' has the unknown action {}",
+          action.name, action.action
+        ));
+      };
+      actions.push((action.name, kind));
+      Ok(vec![actions.len() - 1])
+    })?;
+    let logs = actions.iter().any(|(_, a)| *a == Action::Log);
+    Ok(Self {
+      tree,
+      actions,
+      logs,
+    })
+  }
+
+  /// `handleAction`: the action the request matches allows it unless it denies, and a request
+  /// that matches none is denied.
+  fn allows<'a>(&'a self, r: &Request, log: &mut Option<bool>) -> (bool, Option<&'a str>) {
+    let network = match_tree::Network {
+      local: r.info.local,
+      remote: r.info.remote,
+      direct_remote: r.info.direct_remote,
+      server_name: r.info.requested_server_name,
+      dynamic_metadata: r.dynamic_metadata,
+    };
+    let matched = self.tree.actions(match_tree::Data {
+      headers: r.headers,
+      filter_state: r.filter_state,
+      network: Some(&network),
+    });
+    let Some((name, action)) = matched.and_then(|a| a.first()).map(|i| &self.actions[*i]) else {
+      return (false, None);
+    };
+    if self.logs {
+      *log = Some(*action == Action::Log);
+    }
+    (*action != Action::Deny, Some(name))
+  }
+}
+
+/// What decides: the policies of `rules`, or the tree of `matcher`.
+#[derive(Debug)]
+enum Engine {
+  Policies(PolicyEngine),
+  Tree(Tree),
+}
+
+impl Engine {
+  fn allows<'a>(&'a self, r: &Request, log: &mut Option<bool>) -> (bool, Option<&'a str>) {
+    match self {
+      Self::Policies(p) => p.allows(r, log),
+      Self::Tree(t) => t.allows(r, log),
+    }
+  }
+
+  /// The names a decision of the engine may have.
+  fn names(&self) -> Vec<&str> {
+    match self {
+      Self::Policies(p) => p.policies.iter().map(|(name, _)| name.as_str()).collect(),
+      Self::Tree(t) => t.actions.iter().map(|(name, _)| name.as_str()).collect(),
+    }
+  }
+}
+
 /// The engines and options of a configuration: the filter's, or a route's.
 #[derive(Debug)]
 struct Rules {
@@ -499,13 +602,19 @@ struct Rules {
   per_rule_stats: bool,
 }
 
-fn engine(rules: Option<&RbacRules>, matcher: bool, field: &str) -> Result<Option<Engine>, String> {
-  if matcher {
-    return Err(format!("RBAC {field} is not supported"));
+/// `createEngine` and `createShadowEngine`: the matcher's engine if there is a matcher, whose
+/// rules are then not read.
+fn engine(
+  rules: Option<&RbacRules>,
+  matcher: Option<&MatcherProto>,
+  field: &str,
+) -> Result<Option<Engine>, String> {
+  if let Some(m) = matcher {
+    return Tree::new(m).map(|t| Some(Engine::Tree(t)));
   }
   rules
     .map(|r| {
-      Engine::new(r).map_err(|e| {
+      PolicyEngine::new(r).map(Engine::Policies).map_err(|e| {
         if e.contains("ValidationError.") {
           embedded("RBAC", &field_name(field), e)
         } else {
@@ -541,10 +650,10 @@ impl Rules {
     let fields =
       |prefix: &str, mode: &str| (!route || !prefix.is_empty()).then(|| fields(prefix, mode));
     Ok(Self {
-      enforced: engine(c.rules.as_ref(), c.matcher.is_some(), "rules")?,
+      enforced: engine(c.rules.as_ref(), c.matcher.as_ref(), "rules")?,
       shadow: engine(
         c.shadow_rules.as_ref(),
-        c.shadow_matcher.is_some(),
+        c.shadow_matcher.as_ref(),
         "shadow_rules",
       )?,
       enforced_fields: fields(&c.rules_stat_prefix, "enforced"),
@@ -582,20 +691,18 @@ fn group(prefix: &str) -> String {
 }
 
 impl Stats {
-  fn new(ctx: &FactoryContext, c: &Rbac) -> Self {
+  fn new(ctx: &FactoryContext, c: &Rbac, engines: &Rules) -> Self {
     let rules = group(&c.rules_stat_prefix);
     let shadow = group(&c.shadow_rules_stat_prefix);
-    let policies = |group: &str, rules: Option<&RbacRules>, (allowed, denied): (&str, &str)| {
-      let names = rules
-        .filter(|_| c.track_per_rule_stats)
-        .map(|r| r.policies.keys());
+    let policies = |group: &str, engine: Option<&Engine>, (allowed, denied): (&str, &str)| {
+      let names = engine.filter(|_| c.track_per_rule_stats).map(Engine::names);
       names
         .into_iter()
         .flatten()
         .map(|name| {
           let counter = |leaf: &str| ctx.counter(&format!("{group}.policy.{name}.{leaf}"));
           (
-            name.clone(),
+            name.to_string(),
             PolicyCounters {
               allowed: counter(allowed),
               denied: counter(denied),
@@ -609,10 +716,10 @@ impl Stats {
       denied: ctx.counter(&format!("{rules}.denied")),
       shadow_allowed: ctx.counter(&format!("{shadow}.shadow_allowed")),
       shadow_denied: ctx.counter(&format!("{shadow}.shadow_denied")),
-      policies: policies(&rules, c.rules.as_ref(), ("allowed", "denied")),
+      policies: policies(&rules, engines.enforced.as_ref(), ("allowed", "denied")),
       shadow_policies: policies(
         &shadow,
-        c.shadow_rules.as_ref(),
+        engines.shadow.as_ref(),
         ("shadow_allowed", "shadow_denied"),
       ),
     }
@@ -631,7 +738,7 @@ pub fn new_factory(
   let c = Rbac::decode(config).map_err(|e| e.to_string())?;
   let rules = Rules::new(&c, false).map_err(pgv)?;
   Ok(Box::new(Factory(Arc::new(Config {
-    stats: Stats::new(ctx, &c),
+    stats: Stats::new(ctx, &c, &rules),
     rules,
   }))))
 }
@@ -821,6 +928,7 @@ mod tests {
   use crate::filter_state::{LifeSpan, Object};
   use crate::filters::testing::FakeCallbacks;
   use crate::request_headers::Certificates;
+  use crate::router::match_tree::tests::{exact as header_is, list, typed};
   use crate::with;
   use envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig;
   use envoy_types::pb::envoy::config::rbac::v3::principal::Authenticated;
@@ -840,6 +948,7 @@ mod tests {
   };
   use envoy_types::pb::envoy::r#type::v3::Int32Range;
   use envoy_types::pb::google::protobuf::{Struct, UInt32Value};
+  use envoy_types::pb::xds::r#type::matcher::v3::matcher::{on_match, OnMatch as OnMatchProto};
 
   fn exact(s: &str) -> StringMatcherProto {
     with(|m: &mut StringMatcherProto| m.match_pattern = Some(MatchPattern::Exact(s.to_string())))
@@ -1103,6 +1212,270 @@ mod tests {
       string(&cb, "shadow_engine_result").as_deref(),
       Some("allowed")
     );
+  }
+
+  fn acts(action: envoy_types::pb::xds::core::v3::TypedExtensionConfig) -> OnMatchProto {
+    with(|o: &mut OnMatchProto| o.on_match = Some(on_match::OnMatch::Action(action)))
+  }
+
+  /// What a tree does on a match: the RBAC action of the name.
+  fn does(name: &str, action: Action) -> OnMatchProto {
+    let a = with(|a: &mut MatchAction| {
+      a.name = name.to_string();
+      a.action = action as i32;
+    });
+    acts(typed("a", MatchAction::type_url(), a.encode_to_vec()))
+  }
+
+  #[test]
+  fn a_matcher_decides_by_the_action_it_matches() {
+    let hint = |cb: &FakeCallbacks| field(cb, COMMON_NAMESPACE, ACCESS_LOG_HINT);
+    let f = factory(|c| {
+      c.matcher = Some(list(
+        vec![
+          (
+            header_is("x-user", "alice"),
+            does("allow alice", Action::Allow),
+          ),
+          (header_is("x-user", "bob"), does("deny bob", Action::Deny)),
+          (header_is("x-user", "alice"), does("late", Action::Deny)),
+        ],
+        Some(does("others", Action::Deny)),
+      ));
+      c.rules_stat_prefix = "t.".to_string();
+      // Rules beside a matcher are not read.
+      c.rules = Some(rules(Action::Deny, vec![("r", with_header("x-user"))]));
+    });
+    let (status, cb) = run(&*f, stream(&[("x-user", "alice")]));
+    assert_eq!(status, HeadersStatus::Continue);
+    assert!(cb.replies.is_empty());
+    assert_eq!(
+      string(&cb, "t.enforced_effective_policy_id").as_deref(),
+      Some("allow alice")
+    );
+    assert_eq!(
+      string(&cb, "t.enforced_engine_result").as_deref(),
+      Some("allowed")
+    );
+    // No action logs, so nothing hints the access log.
+    assert_eq!(hint(&cb), None);
+    for (user, policy, detail) in [
+      (Some("bob"), "deny bob", "deny_bob"),
+      (Some("carol"), "others", "others"),
+      (None, "others", "others"),
+    ] {
+      let headers: Vec<_> = user.iter().map(|u| ("x-user", *u)).collect();
+      let (status, cb) = run(&*f, stream(&headers));
+      assert_eq!(status, HeadersStatus::StopIteration);
+      assert_eq!(
+        details(&cb),
+        [(
+          403,
+          "RBAC: access denied".to_string(),
+          format!("rbac_access_denied_matched_policy[{detail}]")
+        )]
+      );
+      assert_eq!(
+        string(&cb, "t.enforced_effective_policy_id").as_deref(),
+        Some(policy)
+      );
+      assert_eq!(
+        string(&cb, "t.enforced_engine_result").as_deref(),
+        Some("denied")
+      );
+    }
+
+    // A request no action matches is denied, by no policy.
+    let allow_alice = || {
+      list(
+        vec![(header_is("x-user", "alice"), does("a", Action::Allow))],
+        None,
+      )
+    };
+    for m in [allow_alice(), Default::default()] {
+      let f = factory(|c| c.matcher = Some(m));
+      let (status, cb) = run(&*f, stream(&[]));
+      assert_eq!(status, HeadersStatus::StopIteration);
+      assert_eq!(details(&cb)[0].2, "rbac_access_denied_matched_policy[none]");
+      assert_eq!(string(&cb, "enforced_effective_policy_id"), None);
+      assert_eq!(
+        string(&cb, "enforced_engine_result").as_deref(),
+        Some("denied")
+      );
+      assert_eq!(hint(&cb), None);
+    }
+
+    // With an action that logs, each match says whether the access log is hinted.
+    let f = factory(|c| {
+      c.matcher = Some(list(
+        vec![
+          (header_is("x-user", "alice"), does("a", Action::Allow)),
+          (header_is("x-user", "bob"), does("b", Action::Deny)),
+        ],
+        Some(does("l", Action::Log)),
+      ))
+    });
+    let (status, cb) = run(&*f, stream(&[]));
+    assert_eq!(status, HeadersStatus::Continue);
+    assert_eq!(hint(&cb), Some(Kind::BoolValue(true)));
+    assert_eq!(
+      string(&cb, "enforced_effective_policy_id").as_deref(),
+      Some("l")
+    );
+    assert_eq!(
+      string(&cb, "enforced_engine_result").as_deref(),
+      Some("allowed")
+    );
+    let (status, cb) = run(&*f, stream(&[("x-user", "alice")]));
+    assert_eq!(status, HeadersStatus::Continue);
+    assert_eq!(hint(&cb), Some(Kind::BoolValue(false)));
+    let (status, cb) = run(&*f, stream(&[("x-user", "bob")]));
+    assert_eq!(status, HeadersStatus::StopIteration);
+    assert_eq!(hint(&cb), Some(Kind::BoolValue(false)));
+  }
+
+  #[test]
+  fn a_shadow_matcher_only_records_what_it_decides() {
+    let f = factory(|c| {
+      c.shadow_matcher = Some(list(
+        vec![
+          (header_is("x-user", "bob"), does("s-deny", Action::Deny)),
+          (header_is("x-user", "carol"), does("s-log", Action::Log)),
+        ],
+        None,
+      ));
+      c.shadow_rules_stat_prefix = "sp.".to_string();
+      // Shadow rules beside a shadow matcher are not read.
+      c.shadow_rules = Some(rules(Action::Allow, vec![("r", with_header("x-user"))]));
+    });
+    for (user, policy, result) in [
+      (Some("bob"), Some("s-deny"), "denied"),
+      (Some("carol"), Some("s-log"), "allowed"),
+      (Some("dave"), None, "denied"),
+      (None, None, "denied"),
+    ] {
+      let headers: Vec<_> = user.iter().map(|u| ("x-user", *u)).collect();
+      let (status, cb) = run(&*f, stream(&headers));
+      assert_eq!(status, HeadersStatus::Continue);
+      assert!(cb.replies.is_empty());
+      assert_eq!(
+        string(&cb, "sp.shadow_effective_policy_id").as_deref(),
+        policy
+      );
+      assert_eq!(
+        string(&cb, "sp.shadow_engine_result").as_deref(),
+        Some(result)
+      );
+      assert_eq!(string(&cb, "enforced_engine_result"), None);
+      // A shadow engine gives the access log no hint.
+      assert_eq!(field(&cb, COMMON_NAMESPACE, ACCESS_LOG_HINT), None);
+    }
+
+    // Beside rules, which still decide.
+    let f = factory(|c| {
+      c.rules = Some(rules(Action::Deny, vec![("e", with_header("x-e"))]));
+      c.shadow_matcher = Some(list(
+        vec![(header_is("x-e", "1"), does("s", Action::Allow))],
+        None,
+      ));
+    });
+    let (status, cb) = run(&*f, stream(&[("x-e", "1")]));
+    assert_eq!(status, HeadersStatus::StopIteration);
+    assert_eq!(
+      string(&cb, "shadow_effective_policy_id").as_deref(),
+      Some("s")
+    );
+    assert_eq!(
+      string(&cb, "shadow_engine_result").as_deref(),
+      Some("allowed")
+    );
+    assert_eq!(
+      string(&cb, "enforced_engine_result").as_deref(),
+      Some("denied")
+    );
+  }
+
+  #[test]
+  fn a_matcher_reads_the_connection_and_the_dynamic_metadata() {
+    use envoy_types::pb::envoy::extensions::matching::common_inputs::network::v3 as inputs;
+    use envoy_types::pb::envoy::extensions::matching::input_matchers::ip::v3::Ip;
+    use envoy_types::pb::envoy::extensions::matching::input_matchers::metadata::v3 as matchers;
+    use envoy_types::pb::xds::r#type::matcher::v3::matcher::matcher_list::predicate::{
+      single_predicate,
+      MatchType,
+    };
+    let with_input = |input, matcher| {
+      let mut p = header_is("unused", "unused");
+      if let Some(MatchType::SinglePredicate(s)) = &mut p.match_type {
+        s.input = Some(input);
+        s.matcher = Some(single_predicate::Matcher::CustomMatch(matcher));
+      }
+      p
+    };
+    let ip = with(|ip: &mut Ip| {
+      ip.stat_prefix = "ip".to_string();
+      ip.cidr_ranges = vec![cidr("10.0.0.0", 8)];
+    });
+    let source = with_input(
+      typed("i", inputs::SourceIpInput::type_url(), vec![]),
+      typed("m", Ip::type_url(), ip.encode_to_vec()),
+    );
+    let claim = with(|d: &mut inputs::DynamicMetadataInput| {
+      d.filter = "claims".to_string();
+      d.path = vec![with(
+        |s: &mut inputs::dynamic_metadata_input::PathSegment| {
+          s.segment = Some(inputs::dynamic_metadata_input::path_segment::Segment::Key(
+            "role".to_string(),
+          ))
+        },
+      )];
+    });
+    let admin = with(|m: &mut matchers::Metadata| {
+      m.value = Some(with(|v: &mut ValueMatcher| {
+        v.match_pattern = Some(ValuePattern::StringMatch(exact("admin")))
+      }))
+    });
+    let role = with_input(
+      typed(
+        "i",
+        inputs::DynamicMetadataInput::type_url(),
+        claim.encode_to_vec(),
+      ),
+      typed("m", matchers::Metadata::type_url(), admin.encode_to_vec()),
+    );
+    let f = factory(|c| {
+      c.matcher = Some(list(
+        vec![
+          (source, does("by-ip", Action::Allow)),
+          (role, does("by-role", Action::Allow)),
+        ],
+        None,
+      ))
+    });
+    let policy = |cb: FakeCallbacks| {
+      let (status, cb) = run(&*f, cb);
+      let allowed = status == HeadersStatus::Continue;
+      assert_eq!(
+        string(&cb, "enforced_engine_result").as_deref(),
+        Some(if allowed { "allowed" } else { "denied" })
+      );
+      string(&cb, "enforced_effective_policy_id")
+    };
+    assert_eq!(policy(stream(&[])), None);
+    let mut cb = stream(&[]);
+    cb.remote = Some("10.1.2.3:80".parse().unwrap());
+    assert_eq!(policy(cb).as_deref(), Some("by-ip"));
+    // The address a trusted `x-forwarded-for` gave, not the peer's.
+    let mut cb = stream(&[]);
+    cb.direct_remote = Some("10.1.2.3:80".parse().unwrap());
+    cb.remote = Some("192.0.2.1:80".parse().unwrap());
+    assert_eq!(policy(cb), None);
+    let mut cb = stream(&[]);
+    cb.dynamic_metadata = metadata("claims", "role", "admin");
+    assert_eq!(policy(cb).as_deref(), Some("by-role"));
+    let mut cb = stream(&[]);
+    cb.dynamic_metadata = metadata("claims", "role", "user");
+    assert_eq!(policy(cb), None);
   }
 
   #[test]
@@ -1560,13 +1933,48 @@ mod tests {
       error(|c| c.shadow_rules = Some(with(|r: &mut RbacRules| r.action = 9)))
         .starts_with("RBACValidationError.ShadowRules: embedded")
     );
+    // Of a matcher: its actions, and what the tree may not have.
+    let with_matcher = |on_match: OnMatchProto| {
+      let m = list(vec![(header_is("x-a", "1"), on_match)], None);
+      let shadow = m.clone();
+      let e = error(move |c| c.matcher = Some(m));
+      assert_eq!(e, error(move |c| c.shadow_matcher = Some(shadow)));
+      e
+    };
     assert_eq!(
-      error(|c| c.matcher = Some(Default::default())),
-      "RBAC rules is not supported"
+      with_matcher(does("", Action::Allow)),
+      "ActionValidationError.Name: value length must be at least 1 characters"
+    );
+    let mut unknown = with(|a: &mut MatchAction| a.name = "a".to_string());
+    unknown.action = 9;
+    assert_eq!(
+      with_matcher(acts(typed(
+        "a",
+        MatchAction::type_url(),
+        unknown.encode_to_vec()
+      ))),
+      "RBAC action 'a' has the unknown action 9"
     );
     assert_eq!(
-      error(|c| c.shadow_matcher = Some(Default::default())),
-      "RBAC shadow_rules is not supported"
+      with_matcher(acts(typed(
+        "skip",
+        "type.googleapis.com/envoy.extensions.filters.common.matcher.action.v3.SkipFilter"
+          .to_string(),
+        vec![]
+      ))),
+      "Didn't find a registered implementation for 'skip' with type URL: \
+       'envoy.extensions.filters.common.matcher.action.v3.SkipFilter'"
+    );
+    assert!(
+      with_matcher(acts(typed("a", MatchAction::type_url(), vec![0xff])))
+        .starts_with("action 'a': ")
+    );
+    let mut skipped = does("a", Action::Allow);
+    skipped.keep_matching = true;
+    assert_eq!(
+      with_matcher(skipped),
+      "requirement violation while creating RBAC match tree: INVALID_ARGUMENT: keep_matching is \
+       not supported in this context"
     );
     assert_eq!(
       error(|c| {
