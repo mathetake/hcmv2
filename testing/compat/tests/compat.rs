@@ -72,6 +72,9 @@ fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i
       // The stats of the gRPC stats and gRPC-Web filters.
       || name.contains(".grpc.")
       || name.contains(".grpc-web.")
+      // Those the external authorization and rate limit filters keep by cluster.
+      || name.contains(".ext_authz.")
+      || name.contains(".ratelimit.")
   });
   stats.extend(envoy.stats("vhost."));
   // Which library Envoy's codec uses means nothing to HCM v2's.

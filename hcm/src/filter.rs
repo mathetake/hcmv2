@@ -187,6 +187,10 @@ pub trait FilterCallbacks {
   fn set_health_check(&mut self) {}
   /// `chargeResponseStat` of an internal request's response `status` in the stats of `cluster`.
   fn charge_cluster_response_code(&mut self, _cluster: &str, _status: u32) {}
+  /// Adds one to the counter `name` of `cluster`'s stats, `cluster.<cluster>.<name>`, which is
+  /// made when it is first charged: `name` must be one of a bounded number. A cluster that Envoy
+  /// does not have is charged nothing.
+  fn charge_cluster_counter(&mut self, _cluster: &str, _name: &std::sync::Arc<str>) {}
   /// Charges one of the gRPC stats of the cluster of `names`, under `grpc-web.` if `web` and
   /// under `grpc.` if not. A cluster that Envoy does not have is charged nothing.
   fn charge_cluster_grpc_stat(

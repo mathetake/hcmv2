@@ -497,6 +497,8 @@ pub struct StreamState {
   /// The responses filters charged to clusters, as (cluster, status), whose stats the connection
   /// charges.
   pub charged_responses: Vec<(String, u32)>,
+  /// The counters filters charged to clusters, as (cluster, name), which the connection charges.
+  pub charged_counters: Vec<(Arc<str>, Arc<str>)>,
   /// The gRPC stats filters charged to clusters, and whether each is of gRPC-Web, which the
   /// connection charges.
   pub charged_grpc: Vec<(

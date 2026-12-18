@@ -624,20 +624,28 @@ struct Stats {
   ignored_dynamic_metadata: Counter,
   shadow_denied: Counter,
   shadow_error: Counter,
+  cluster: ClusterStats,
+}
+
+/// The names of the counters in the stats of a request's cluster:
+/// `cluster.<cluster>.ext_authz.[<filter stat_prefix>.]<stat>`.
+#[derive(Debug)]
+struct ClusterStats {
+  ok: Arc<str>,
+  denied: Arc<str>,
+  error: Arc<str>,
+  invalid: Arc<str>,
+  failure_mode_allowed: Arc<str>,
 }
 
 impl Stats {
   /// `<stat_prefix>ext_authz.[<filter stat_prefix>.]<stat>`.
   fn new(ctx: &FactoryContext, prefix: &str) -> Self {
-    let counter = |name: &str| {
-      ctx.counter(
-        &if prefix.is_empty() {
-          format!("ext_authz.{name}")
-        } else {
-          format!("ext_authz.{prefix}.{name}")
-        },
-      )
+    let named = |name: &str| match prefix.is_empty() {
+      true => format!("ext_authz.{name}"),
+      false => format!("ext_authz.{prefix}.{name}"),
     };
+    let counter = |name: &str| ctx.counter(&named(name));
     for name in [
       "filter_state_name_collision",
       "omitted_response_headers",
@@ -656,6 +664,13 @@ impl Stats {
       ignored_dynamic_metadata: counter("ignored_dynamic_metadata"),
       shadow_denied: counter("shadow_denied"),
       shadow_error: counter("shadow_error"),
+      cluster: ClusterStats {
+        ok: named("ok").into(),
+        denied: named("denied").into(),
+        error: named("error").into(),
+        invalid: named("invalid").into(),
+        failure_mode_allowed: named("failure_mode_allowed").into(),
+      },
     }
   }
 }
@@ -1412,8 +1427,16 @@ impl Filter {
     }
   }
 
+  /// Adds to a counter of the stats of the request's cluster.
+  fn charge_cluster(&self, cb: &mut dyn FilterCallbacks, name: &Arc<str>) {
+    if let Some(cluster) = &self.cluster {
+      cb.charge_cluster_counter(cluster, name);
+    }
+  }
+
   /// `rejectResponse`.
   fn reject(&self, cb: &mut dyn FilterCallbacks) {
+    self.charge_cluster(cb, &self.config.stats.cluster.invalid);
     self.config.stats.invalid.inc();
     cb.set_response_flag(ResponseFlag::UnauthorizedExternalService);
     cb.send_local_reply(LocalReply {
@@ -1546,6 +1569,7 @@ impl Filter {
     if !self.modify_query_parameters(cb, &r) {
       return self.reject(cb);
     }
+    self.charge_cluster(cb, &config.stats.cluster.ok);
     if config.shadow_mode {
       self.set_shadow_decision(cb, &r);
     }
@@ -1588,6 +1612,7 @@ impl Filter {
   fn deny(&mut self, cb: &mut dyn FilterCallbacks, mut r: Response) {
     let config = self.config.clone();
     config.stats.denied.inc();
+    self.charge_cluster(cb, &config.stats.cluster.denied);
     if let Some(cluster) = self
       .cluster
       .as_deref()
@@ -1626,6 +1651,7 @@ impl Filter {
 
   fn fail(&mut self, cb: &mut dyn FilterCallbacks, mut r: Response) {
     let config = self.config.clone();
+    self.charge_cluster(cb, &config.stats.cluster.error);
     config.stats.error.inc();
     if config.shadow_mode {
       self.set_shadow_decision(cb, &r);
@@ -1645,6 +1671,7 @@ impl Filter {
     self.truncate(&mut r.body);
     if config.failure_mode_allow {
       config.stats.failure_mode_allowed.inc();
+      self.charge_cluster(cb, &config.stats.cluster.failure_mode_allowed);
       if config.failure_mode_allow_header_add {
         if let Some(h) = cb.headers_mut(HeaderKind::RequestHeaders) {
           h.add_request_header(FAILURE_MODE_ALLOWED, b"true");

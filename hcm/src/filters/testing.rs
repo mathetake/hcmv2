@@ -100,6 +100,8 @@ pub struct FakeCallbacks {
   pub charged: Vec<(String, u32)>,
   /// The gRPC stats charged to clusters, and whether each is of gRPC-Web.
   pub grpc_charged: Vec<(crate::filter::GrpcStatNames, bool, crate::filter::GrpcStat)>,
+  /// The counters charged to clusters, as (cluster, name).
+  pub counters_charged: Vec<(String, String)>,
   /// The timings the stream's info shows.
   pub timing: crate::format::Timing,
   pub cleared_route_cache: usize,
@@ -299,6 +301,12 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn charge_cluster_response_code(&mut self, cluster: &str, status: u32) {
     self.charged.push((cluster.to_string(), status));
+  }
+
+  fn charge_cluster_counter(&mut self, cluster: &str, name: &std::sync::Arc<str>) {
+    self
+      .counters_charged
+      .push((cluster.to_string(), name.to_string()));
   }
 
   fn charge_cluster_grpc_stat(

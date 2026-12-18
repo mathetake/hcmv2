@@ -1195,6 +1195,64 @@ fn denials_pass_all_but_the_authority_by_default() {
 }
 
 #[test]
+fn checks_are_counted_in_the_stats_of_the_requests_cluster() {
+  let counted = |f: &dyn Fn(&mut ExtAuthz), cluster: bool, result: HttpCalloutResult| {
+    let mut filter = filter(f);
+    let mut cb = get();
+    if !cluster {
+      cb.cluster = None;
+    }
+    check(&mut filter, &mut cb, result);
+    cb.counters_charged
+      .iter()
+      .map(|(cluster, name)| format!("{cluster}:{name}"))
+      .collect::<Vec<_>>()
+  };
+  let ok = || answer(&[(":status", "200")], "");
+  let denied = || answer(&[(":status", "403")], "");
+  assert_eq!(counted(&|_| {}, true, ok()), ["backend:ext_authz.ok"]);
+  assert_eq!(
+    counted(&|_| {}, true, denied()),
+    ["backend:ext_authz.denied"]
+  );
+  assert_eq!(
+    counted(&|_| {}, true, HttpCalloutResult::Reset),
+    ["backend:ext_authz.error"]
+  );
+  assert_eq!(
+    counted(
+      &|c| c.failure_mode_allow = true,
+      true,
+      HttpCalloutResult::Reset
+    ),
+    [
+      "backend:ext_authz.error",
+      "backend:ext_authz.failure_mode_allowed"
+    ]
+  );
+  // The filter's prefix names them too.
+  assert_eq!(
+    counted(&|c| c.stat_prefix = "waf".to_string(), true, denied()),
+    ["backend:ext_authz.waf.denied"]
+  );
+  // An answer that is rejected.
+  let mut h = HeaderMap::new();
+  h.add(b":status", b"403");
+  h.add(b"x-bad", b"\x01");
+  let invalid = HttpCalloutResult::Success {
+    headers: h,
+    body: Vec::new(),
+  };
+  assert_eq!(
+    counted(&|c| c.validate_mutations = true, true, invalid),
+    ["backend:ext_authz.denied", "backend:ext_authz.invalid"]
+  );
+  // A request that is not routed to a cluster has none to count in.
+  assert!(counted(&|_| {}, false, ok()).is_empty());
+  assert!(counted(&|_| {}, false, denied()).is_empty());
+}
+
+#[test]
 fn validated_denials_reject_invalid_headers() {
   let mut f = filter(|c| c.validate_mutations = true);
   let mut cb = get();

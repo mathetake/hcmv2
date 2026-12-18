@@ -834,6 +834,9 @@ impl HcmFilter {
           envoy.upstream_increment_host_stat(e, host_stat(stat));
         }
       },
+      RouterStat::Counter { cluster, name } => {
+        envoy.cluster_increment_counter(&cluster, &name, 1);
+      },
       RouterStat::Grpc { names, web, stat } => {
         use abi::{
           envoy_dynamic_module_type_network_filter_cluster_grpc_protocol as Protocol,

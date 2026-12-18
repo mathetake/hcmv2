@@ -2333,6 +2333,11 @@ impl Connection {
         .actions
         .push(Action::RouterStat(RouterStat::Grpc { names, web, stat }));
     }
+    for (cluster, name) in state.charged_counters.drain(..) {
+      self
+        .actions
+        .push(Action::RouterStat(RouterStat::Counter { cluster, name }));
+    }
     for (cluster, status) in std::mem::take(&mut state.charged_responses) {
       router_stats::AsyncStats::new(cluster, false, true).code(
         &mut self.actions,
@@ -6266,6 +6271,7 @@ mod tests {
         },
         Behavior::Deny if headers.contains(b"x-deny") => {
           if headers.contains(b"x-deny-charge") {
+            cb.charge_cluster_counter("auth", &"ext_authz.denied".into());
             cb.charge_cluster_response_code("auth", 401);
           }
           cb.send_local_reply(LocalReply {
@@ -15043,13 +15049,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filters_charge_response_codes_of_internal_requests() {
+    fn filters_charge_counters_and_response_codes_of_internal_requests() {
       let (mut c, _) = connection(Behavior::Deny);
       let a = c.on_downstream_data(
         b"GET / HTTP/1.1\r\nhost: h\r\nx-deny: 1\r\nx-deny-charge: 1\r\n\r\n",
         false,
       );
-      assert_eq!(charged(&a), ["auth:401"]);
+      assert_eq!(charged(&a), ["auth:ext_authz.denied", "auth:401"]);
       let names = a.iter().find_map(|a| match a {
         Action::RouterStat(RouterStat::Code { names, .. }) => Some(names.clone()),
         _ => None,
@@ -15068,6 +15074,7 @@ mod tests {
           _ => None,
         })
         .map(|s| match s {
+          RouterStat::Counter { cluster, name } => format!("{cluster}:{name}"),
           RouterStat::Grpc { names, web, stat } => {
             format!(
               "{}:grpc{}:{stat:?}",

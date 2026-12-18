@@ -212,6 +212,36 @@ struct Config {
   metadata_namespace: String,
   override_option: RateLimitsOverrideOption,
   client: GrpcClient,
+  cluster_stats: ClusterStats,
+}
+
+/// `Filters::Common::RateLimit::StatNames`: the names of the counters in the stats of a request's
+/// cluster, `cluster.<cluster>.ratelimit.[<stat_prefix>.]<stat>`.
+#[derive(Debug)]
+struct ClusterStats {
+  ok: Arc<str>,
+  error: Arc<str>,
+  failure_mode_allowed: Arc<str>,
+  over_limit: Arc<str>,
+  shadow_over_limit: Arc<str>,
+}
+
+impl ClusterStats {
+  fn new(prefix: &str) -> Self {
+    let named = |name: &str| -> Arc<str> {
+      match prefix.is_empty() {
+        true => format!("ratelimit.{name}").into(),
+        false => format!("ratelimit.{prefix}.{name}").into(),
+      }
+    };
+    Self {
+      ok: named("ok"),
+      error: named("error"),
+      failure_mode_allowed: named("failure_mode_allowed"),
+      over_limit: named("over_limit"),
+      shadow_over_limit: named("shadow_over_limit"),
+    }
+  }
 }
 
 impl Config {
@@ -253,6 +283,7 @@ impl Config {
     if c.filter_enforced.is_none() {
       runtime::declare_integer(ENFORCING);
     }
+    let cluster_stats = ClusterStats::new(&c.stat_prefix);
     Ok(Self {
       domain: c.domain,
       request_type: match c.request_type.as_str() {
@@ -282,6 +313,7 @@ impl Config {
       },
       override_option,
       client,
+      cluster_stats,
     })
   }
 
@@ -689,6 +721,18 @@ impl Filter {
         crate::metadata::merge(m, &config.metadata_namespace, s);
       }
     }
+    let stats = &config.cluster_stats;
+    if let Some(cluster) = &self.cluster {
+      if answer.statuses.iter().any(|s| s.shadow_over_limit) {
+        cb.charge_cluster_counter(cluster, &stats.shadow_over_limit);
+      }
+      let status = match (answer.error, answer.over_limit) {
+        (true, _) => &stats.error,
+        (false, true) => &stats.over_limit,
+        (false, false) => &stats.ok,
+      };
+      cb.charge_cluster_counter(cluster, status);
+    }
     if answer.over_limit {
       if let Some(cluster) = &self.cluster {
         cb.charge_cluster_response_code(cluster, config.rate_limited_status);
@@ -721,6 +765,9 @@ impl Filter {
       cb.send_local_reply(reply);
     } else if answer.error {
       if config.failure_mode_allow() {
+        if let Some(cluster) = &self.cluster {
+          cb.charge_cluster_counter(cluster, &stats.failure_mode_allowed);
+        }
         if !self.initiating_call {
           self.continue_decoding(cb, None);
         }

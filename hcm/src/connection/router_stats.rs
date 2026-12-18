@@ -47,6 +47,8 @@ pub enum RouterStat {
   },
   /// A counter of the host of the upstream connection.
   Host { id: UpstreamId, stat: HostStat },
+  /// A counter of a cluster by its name in the cluster's stats, which a filter charges.
+  Counter { cluster: Arc<str>, name: Arc<str> },
   /// One of the gRPC stats of a cluster that a filter charges, of gRPC-Web if `web`.
   Grpc {
     names: Arc<crate::filter::GrpcStatNames>,

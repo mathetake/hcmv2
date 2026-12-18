@@ -807,6 +807,66 @@ fn answers_of_an_unknown_code_go_on() {
 }
 
 #[test]
+fn answers_are_counted_in_the_stats_of_the_requests_cluster() {
+  let counted = |f: &dyn Fn(&mut RateLimit), r: Option<RateLimitResponse>| {
+    let (mut filter, mut cb) = over_limit_filter(f);
+    match r {
+      Some(r) => answer(&mut *filter, &mut cb, 1, &r),
+      None => {
+        let unavailable = map(&[(":status", "200"), ("grpc-status", "14")]);
+        filter.on_http_stream_headers(&mut cb, 1, &unavailable, true);
+      },
+    }
+    cb.counters_charged
+      .iter()
+      .map(|(cluster, name)| format!("{cluster}:{name}"))
+      .collect::<Vec<_>>()
+  };
+  let plain = |code: Code| Some(response(code, |_| {}));
+  assert_eq!(counted(&|_| {}, plain(Code::Ok)), ["backend:ratelimit.ok"]);
+  assert_eq!(
+    counted(&|_| {}, plain(Code::Unknown)),
+    ["backend:ratelimit.ok"]
+  );
+  assert_eq!(
+    counted(&|_| {}, plain(Code::OverLimit)),
+    ["backend:ratelimit.over_limit"]
+  );
+  // A limit that is only watched.
+  let shadow = response(Code::Ok, |r| {
+    let mut status = descriptor_status(Code::Ok, 0, None, 7);
+    status.shadow_over_limit = true;
+    r.statuses = vec![descriptor_status(Code::Ok, 0, None, 7), status];
+  });
+  assert_eq!(
+    counted(&|_| {}, Some(shadow)),
+    [
+      "backend:ratelimit.shadow_over_limit",
+      "backend:ratelimit.ok"
+    ]
+  );
+  assert_eq!(
+    counted(&|_| {}, None),
+    [
+      "backend:ratelimit.error",
+      "backend:ratelimit.failure_mode_allowed"
+    ]
+  );
+  assert_eq!(
+    counted(&|c| c.failure_mode_deny = true, None),
+    ["backend:ratelimit.error"]
+  );
+  // The filter's prefix names them too.
+  assert_eq!(
+    counted(
+      &|c| c.stat_prefix = "waf".to_string(),
+      plain(Code::OverLimit)
+    ),
+    ["backend:ratelimit.waf.over_limit"]
+  );
+}
+
+#[test]
 fn answers_over_the_limit_go_on_unless_enforced() {
   let check = |f: &dyn Fn(&mut RateLimit), expected: &[(&str, &str)]| {
     let (mut filter, mut cb) = over_limit_filter(f);
