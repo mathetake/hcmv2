@@ -1828,6 +1828,10 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     self.0.should_drain_close(ramp_factor)
   }
 
+  fn health_check_failed(&mut self) -> bool {
+    self.0.is_health_check_failed()
+  }
+
   fn bytes_sent(&mut self) -> Option<u64> {
     Some(self.0.bytes_sent())
   }

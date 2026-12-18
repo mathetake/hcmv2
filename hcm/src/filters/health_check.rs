@@ -226,6 +226,16 @@ impl Filter {
     let mut details = "health_check_ok";
     let mut degraded = false;
     stats.request_total.inc();
+    if crate::downstream::health_check_failed() {
+      cb.set_response_flag(ResponseFlag::FailedLocalHealthCheck);
+      stats.failed.inc();
+      cb.send_local_reply(LocalReply {
+        status: 503,
+        details: "health_check_failed".to_string(),
+        ..LocalReply::default()
+      });
+      return;
+    }
     if let Some(cache) = &config.cache {
       (status, degraded) = cache.response();
       details = "health_check_cached";
@@ -288,8 +298,13 @@ impl HttpFilter for Filter {
     if matched {
       self.health_check_request = true;
       cb.set_health_check();
+      // Not passing health checks through, the filter always answers them. It also does when
+      // the server fails its health checks, and when the cache has a response.
       let config = &self.config;
-      if !config.pass_through || config.cache.as_ref().is_some_and(|c| c.fresh(now_ns(cb))) {
+      if !config.pass_through
+        || crate::downstream::health_check_failed()
+        || config.cache.as_ref().is_some_and(|c| c.fresh(now_ns(cb)))
+      {
         self.handling = true;
       }
     }
@@ -328,24 +343,31 @@ impl HttpFilter for Filter {
     cb: &mut dyn FilterCallbacks,
     _end_stream: bool,
   ) -> HeadersStatus {
-    if !self.health_check_request {
+    // What the response of any request says while the server fails its health checks.
+    let failed = crate::downstream::health_check_failed();
+    if !self.health_check_request && !failed {
       return HeadersStatus::Continue;
     }
     let now = now_ns(cb);
     let Some(h) = cb.headers_mut(HeaderKind::ResponseHeaders) else {
       return HeadersStatus::Continue;
     };
-    if let Some(cache) = &self.config.cache {
-      let status = std::str::from_utf8(h.get(b":status").unwrap_or_default())
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-      cache.set(now, status, h.contains(b"x-envoy-degraded"));
+    if self.health_check_request {
+      if let Some(cache) = &self.config.cache {
+        let status = std::str::from_utf8(h.get(b":status").unwrap_or_default())
+          .ok()
+          .and_then(|s| s.parse().ok())
+          .unwrap_or(0);
+        cache.set(now, status, h.contains(b"x-envoy-degraded"));
+      }
+      h.set_in_place(
+        b"x-envoy-upstream-healthchecked-cluster",
+        self.config.local_cluster.as_bytes(),
+      );
     }
-    h.set_in_place(
-      b"x-envoy-upstream-healthchecked-cluster",
-      self.config.local_cluster.as_bytes(),
-    );
+    if failed {
+      h.set_in_place(b"x-envoy-immediate-health-check-fail", b"true");
+    }
     HeadersStatus::Continue
   }
 }
@@ -571,6 +593,71 @@ mod tests {
     assert!(cb.replies.is_empty());
     assert_eq!(checked_cluster(&cb), Some(&b"front"[..]));
     assert!(h.counted().is_empty());
+  }
+
+  #[test]
+  fn a_server_that_fails_its_health_checks_answers_them_with_503() {
+    let immediate = |cb: &FakeCallbacks| {
+      let h = cb.response_headers.as_ref().unwrap();
+      h.get(b"x-envoy-immediate-health-check-fail")
+        .map(<[u8]>::to_vec)
+    };
+    // Whether health checks pass through, a cache has a response, or clusters are healthy.
+    for config in [
+      config(false, |_| {}),
+      config(true, |_| {}),
+      config(true, |c| c.cache_time = cache_ms(100)),
+      config(false, |c| {
+        c.cluster_min_healthy_percentages
+          .insert("missing".to_string(), Default::default());
+      }),
+    ] {
+      let mut h = Harness::new(config);
+      h.conn.health_check_failed = true;
+      let mut cb = get("/healthz");
+      h.run(|f| {
+        assert_eq!(
+          f.on_request_headers(&mut cb, false),
+          HeadersStatus::StopIteration
+        );
+        assert!(cb.replies.is_empty(), "the request has not ended");
+        assert_eq!(
+          f.on_request_body(&mut cb, true),
+          DataStatus::StopIterationNoBuffer
+        );
+        respond(f, &mut cb, "503", false);
+      });
+      let [r] = &cb.replies[..] else {
+        panic!("{:?}", cb.replies.len());
+      };
+      assert_eq!((r.status, r.details.as_str()), (503, "health_check_failed"));
+      assert!(r.headers.is_empty() && r.body.is_empty());
+      assert_eq!(cb.flags, [ResponseFlag::FailedLocalHealthCheck]);
+      assert_eq!(h.counted(), ["request_total", "failed"]);
+      // Its response names the cluster and says so, and a cache does not keep it.
+      assert_eq!(checked_cluster(&cb), Some(&b"front"[..]));
+      assert_eq!(immediate(&cb), Some(b"true".to_vec()));
+
+      // The response of another request says so too, and that is all.
+      let mut cb = get("/other");
+      h.run(|f| {
+        assert_eq!(f.on_request_headers(&mut cb, true), HeadersStatus::Continue);
+        respond(f, &mut cb, "200", false);
+      });
+      assert!(cb.replies.is_empty() && !cb.health_check);
+      assert_eq!(checked_cluster(&cb), Some(&b"spoofed"[..]));
+      assert_eq!(immediate(&cb), Some(b"true".to_vec()));
+      assert!(h.counted().is_empty());
+
+      // Once the server passes its health checks again, neither does.
+      h.conn.health_check_failed = false;
+      let mut cb = get("/other");
+      h.run(|f| {
+        assert_eq!(f.on_request_headers(&mut cb, true), HeadersStatus::Continue);
+        respond(f, &mut cb, "200", false);
+      });
+      assert_eq!(immediate(&cb), None);
+    }
   }
 
   #[test]

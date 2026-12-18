@@ -6071,14 +6071,39 @@ fn drain_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ),
         ("health_check_failed_h2", vec![h2("/")]),
         ("health_check_failed_h2_streams", vec![h2("/1"), h2("/2")]),
+        (
+          "health_check_failed_answers_a_health_check",
+          vec![req("/hc/ok", "Host: ep.example.com\r\n")],
+        ),
+        (
+          "health_check_failed_answers_a_health_check_that_passes_through",
+          vec![req("/hc/pass", "Host: ep.example.com\r\n")],
+        ),
+        (
+          "health_check_failed_marks_other_responses",
+          vec![req("/hc/hdr", "Host: ep.example.com\r\n")],
+        ),
+        (
+          "health_check_failed_answers_a_health_check_over_http2",
+          vec![Step::h2(vec![H2Request {
+            authority: "ep.example.com".to_string(),
+            ..H2Request::get("/hc/ok")
+          }])],
+        ),
       ],
     ),
     (
+      // The connections of this listener stay, so each request of a case is answered.
       failed("drain_type: MODIFY_ONLY"),
-      vec![(
+      std::iter::once((
         "health_check_failed_modify_only_listener",
         vec![get("/1"), get("/2")],
-      )],
+      ))
+      .chain(health_check_cases().into_iter().map(|(name, steps)| {
+        let name: &'static str = format!("failed_{name}").leak();
+        (name, steps)
+      }))
+      .collect(),
     ),
     (
       Additions {

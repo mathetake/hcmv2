@@ -79,6 +79,8 @@ pub trait DownstreamConnection {
   fn worker_index(&self) -> u32;
   /// Envoy asks the connection to drain and close now, as the HCM's `shouldDrainClose`.
   fn should_drain_close(&mut self, ramp_factor: f64) -> bool;
+  /// The server fails its health checks, as after `POST /healthcheck/fail`.
+  fn health_check_failed(&mut self) -> bool;
   /// The state of the overload manager's action `name`, from 0 to 1.
   fn overload_action_state(&mut self, name: &str) -> f64;
   /// Updates the network filter's metric `id`.
@@ -251,6 +253,11 @@ pub fn should_drain_close(ramp_factor: f64) -> bool {
   with_connection(|c| c.should_drain_close(ramp_factor)).unwrap_or(false)
 }
 
+/// The server fails its health checks. Without a connection, it does not.
+pub fn health_check_failed() -> bool {
+  with_connection(|c| c.health_check_failed()).unwrap_or(false)
+}
+
 /// The state of the overload manager's action `name`. Without a connection, it is inactive.
 pub fn overload_action_state(name: &str) -> f64 {
   with_connection(|c| c.overload_action_state(name)).unwrap_or(0.0)
@@ -319,6 +326,8 @@ pub(crate) mod tests {
     pub drain_close: bool,
     /// How many times `should_drain_close` was asked.
     pub drain_close_asks: u32,
+    /// What `health_check_failed` gives.
+    pub health_check_failed: bool,
     /// The states of the overload actions; the others are inactive.
     pub overload_actions: HashMap<String, f64>,
     /// The read Envoy hands over, from where, by the addresses and lengths of its chunks.
@@ -648,6 +657,10 @@ pub(crate) mod tests {
       assert_eq!(ramp_factor, crate::connection::DRAIN_CLOSE_RAMP_FACTOR);
       self.drain_close_asks += 1;
       self.drain_close
+    }
+
+    fn health_check_failed(&mut self) -> bool {
+      self.health_check_failed
     }
 
     fn overload_action_state(&mut self, name: &str) -> f64 {
