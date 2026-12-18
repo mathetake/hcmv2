@@ -3110,10 +3110,12 @@ impl Connection {
         },
       );
     }
+    // `FilterManager::requestHeadersInitialized`: local replies are gRPC's only for a POST, as
+    // gRPC over HTTP/2 requires.
     let is_grpc = state
       .request_headers
       .as_ref()
-      .is_some_and(router::is_grpc_request);
+      .is_some_and(|h| router::is_grpc_request(h) && h.get(b":method") == Some(b"POST".as_slice()));
     let (configured, upgrade_chain): (&[ConfiguredFilter], _) = if filters {
       self.chain_filters(&mut state)
     } else {
@@ -11719,6 +11721,15 @@ mod tests {
     let (mut c, _) = connection(Behavior::Deny);
     let req =
       String::from_utf8_lossy(GRPC_DENY).replace("application/grpc", "application/grpc-web");
+    let t = text(&c.on_downstream_data(req.as_bytes(), false));
+    assert!(t[0].starts_with("DOWN:HTTP/1.1 403 Forbidden\r\n"), "{t:?}");
+    assert!(t[0].ends_with("\r\n\r\ndenied"), "{t:?}");
+  }
+
+  #[test]
+  fn a_grpc_request_that_is_not_a_post_gets_an_http_reply() {
+    let (mut c, _) = connection(Behavior::Deny);
+    let req = String::from_utf8_lossy(GRPC_DENY).replace("POST ", "GET ");
     let t = text(&c.on_downstream_data(req.as_bytes(), false));
     assert!(t[0].starts_with("DOWN:HTTP/1.1 403 Forbidden\r\n"), "{t:?}");
     assert!(t[0].ends_with("\r\n\r\ndenied"), "{t:?}");
