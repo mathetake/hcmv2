@@ -450,6 +450,10 @@ enum HeadersRetry {
   CouldNot,
 }
 
+/// The runtime key of the seconds in which a stream that ends with no response ended early.
+pub const PREMATURE_RESET_MIN_STREAM_LIFETIME_SECONDS: &str =
+  "overload.premature_reset_min_stream_lifetime_seconds";
+
 /// Why an upstream connection could not be had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamFailure {
@@ -736,6 +740,8 @@ pub struct Connection {
   /// The details the codec gave the stream this multiplexed connection serves, which it ends
   /// with when its connection ends on what the codec read.
   codec_details: Option<&'static str>,
+  /// Whether the stream that ended last did so early and with no response.
+  premature_end: bool,
   /// The downstream connection's write buffer is over its high watermark.
   downstream_above: bool,
   /// The stream's response body waiting for the HTTP/2 client's windows is over its high
@@ -891,6 +897,7 @@ impl Connection {
       codec_end: None,
       awaiting_codec: false,
       codec_details: None,
+      premature_end: false,
       downstream_above: false,
       send_above: false,
       filter_read_disables: 0,
@@ -1246,15 +1253,33 @@ impl Connection {
   /// `resetAllStreams` after `handleCodecError`: the stream is reset with a protocol error for its
   /// flag, and with `details` unless the codec gave it its own.
   pub fn on_codec_error(&mut self, details: &str) -> Vec<Action> {
+    self.on_connection_termination(Some(ResponseFlag::DownstreamProtocolError), details)
+  }
+
+  /// The multiplexed connection this one is a stream of closes its streams, `resetAllStreams`:
+  /// the stream is reset with `flag`, and with `details` unless the codec gave it its own.
+  pub fn on_connection_termination(
+    &mut self,
+    flag: Option<ResponseFlag>,
+    details: &str,
+  ) -> Vec<Action> {
     self.on_downstream_connection_end();
     let details = self.codec_details.unwrap_or(details);
     if let Some(s) = self.stream.as_deref_mut() {
       let info = &mut s.chain.state_mut().info;
-      info.set_flag(ResponseFlag::DownstreamProtocolError);
+      if let Some(flag) = flag {
+        info.set_flag(flag);
+      }
       info.set_details(details);
     }
     self.closed = true;
     self.on_close()
+  }
+
+  /// Whether the stream that ended last did so early and with no response, `isPrematureRstStream`,
+  /// which is told once.
+  pub fn take_premature_end(&mut self) -> bool {
+    std::mem::take(&mut self.premature_end)
   }
 
   pub fn on_downstream_data(&mut self, data: &[u8], end_stream: bool) -> Vec<Action> {
@@ -5415,6 +5440,13 @@ impl Connection {
     self.uncount_stream();
     self.end_filter_backpressure();
     let now = self.shared.env.monotonic_nanos();
+    // `isPrematureRstStream`: a stream that ends with no response, in its first seconds. One
+    // that a filter recreates is not looked at.
+    let info = &stream.chain.state().info;
+    self.premature_end = !self.recreating && info.response_code.is_none() && {
+      let lifetime = now.saturating_sub(info.timing.start) / 1_000_000_000;
+      lifetime <= crate::runtime::integer(PREMATURE_RESET_MIN_STREAM_LIFETIME_SECONDS, 1)
+    };
     stream.chain.state_mut().info.timing.end.get_or_insert(now);
     stream.chain.complete();
     self.cancel_callouts(stream.id);
@@ -19506,6 +19538,163 @@ mod tests {
       assert_eq!(
         String::from_utf8(sink.lock().unwrap().clone()).unwrap(),
         "0 DC downstream_local_disconnect(http2_ping_timeout)\n"
+      );
+    }
+
+    /// An HTTP/2 manager that logs each stream's response code, flags and details, with its
+    /// clock, whose streams go to `backend` except those of `/direct`, which get a response.
+    fn logging_manager() -> (ConnectionManager, Arc<Mutex<Vec<u8>>>, Arc<AtomicU64>) {
+      use envoy_types::pb::envoy::config::route::v3::{
+        route,
+        route_match,
+        DirectResponseAction,
+        Route,
+        RouteMatch,
+      };
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = super::access_logs::config_with(
+        None,
+        "%RESPONSE_CODE% %RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let settings = Settings {
+        stats: Stats::indexed(),
+        access_logs: vec![Arc::new(log)],
+        ..http2_settings()
+      };
+      let mut routes = route_to("backend");
+      routes.virtual_hosts[0].routes.insert(
+        0,
+        crate::with(|r: &mut Route| {
+          r.r#match = Some(crate::with(|m: &mut RouteMatch| {
+            m.path_specifier = Some(route_match::PathSpecifier::Prefix("/direct".to_string()));
+          }));
+          r.action = Some(route::Action::DirectResponse(crate::with(
+            |d: &mut DirectResponseAction| d.status = 200,
+          )));
+        }),
+      );
+      let (shared, _, mono) = shared_with_chain(vec![Behavior::Pass], routes, settings);
+      let mut c = ConnectionManager::new(shared);
+      c.start();
+      (c, sink, mono)
+    }
+
+    /// Sends a request and resets it at once, and returns what the connection did.
+    fn reset_at_once(c: &mut ConnectionManager, client: &mut TestClient) -> Vec<Action> {
+      let (_, mut body) = client.request(get("/"), false);
+      let a = exchange(c, client);
+      let mut a = pending(c, a);
+      body.send_reset(h2::Reason::CANCEL);
+      a.extend(exchange(c, client));
+      a
+    }
+
+    fn aborted(actions: &[Action]) -> Option<&'static str> {
+      actions.iter().find_map(|a| match a {
+        Action::Abort { reason } => Some(*reason),
+        _ => None,
+      })
+    }
+
+    #[test]
+    fn a_connection_whose_streams_are_reset_early_too_often_is_reset() {
+      use crate::runtime::tests::{with_values, Value};
+      let (mut c, sink, _) = logging_manager();
+      let mut client = TestClient::new();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let limit = [(
+        crate::multiplex::PREMATURE_RESET_TOTAL_STREAM_COUNT,
+        Value::Int(6),
+      )];
+      with_values(&limit, || {
+        crate::downstream::scoped(&mut d, || {
+          // A stream that goes on, and ends with the connection.
+          let _kept = client.request(get("/kept"), false);
+          let a = exchange(&mut c, &mut client);
+          pending(&mut c, a);
+          // Half of the limit is too many, before as many streams ended.
+          for _ in 0 .. 2 {
+            let a = reset_at_once(&mut c, &mut client);
+            assert_eq!(aborted(&a), None, "{:?}", text(&a));
+          }
+          let a = reset_at_once(&mut c, &mut client);
+          assert_eq!(aborted(&a), Some("too_many_premature_resets"));
+          assert!(written(&a).is_empty(), "nothing is written");
+          assert!(c.is_closed());
+          c.on_close_event(true);
+        })
+      });
+      let stats = tally(&mut d);
+      for (stat, n) in [
+        ("downstream_rq_too_many_premature_resets", 1),
+        // Envoy's codec finds the connection closed as it dispatches.
+        ("downstream_cx_protocol_error", 1),
+        ("downstream_cx_destroy_local", 1),
+        ("downstream_cx_destroy_local_active_rq", 1),
+        ("downstream_cx_destroy_active_rq", 1),
+        ("downstream_rq_rx_reset", 4),
+      ] {
+        assert_eq!(stats.get(stat), Some(&n), "{stat}: {stats:?}");
+      }
+      assert_eq!(
+        String::from_utf8(sink.lock().unwrap().clone()).unwrap(),
+        "0 DR http2.remote_reset\n".repeat(3) + "0 - too_many_premature_resets\n"
+      );
+    }
+
+    #[test]
+    fn streams_that_got_a_response_or_lived_long_are_not_reset_early() {
+      use crate::runtime::tests::{with_values, Value};
+      let (mut c, _, mono) = logging_manager();
+      let mut client = TestClient::new();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let limit = [(
+        crate::multiplex::PREMATURE_RESET_TOTAL_STREAM_COUNT,
+        Value::Int(6),
+      )];
+      with_values(&limit, || {
+        crate::downstream::scoped(&mut d, || {
+          // Streams that are reset after their response.
+          for _ in 0 .. 8 {
+            let (mut f, mut body) = client.request(get("/direct"), false);
+            let a = exchange(&mut c, &mut client);
+            assert_eq!(response(&mut f).0, 200);
+            body.send_reset(h2::Reason::CANCEL);
+            let a = [a, exchange(&mut c, &mut client)].concat();
+            assert_eq!(aborted(&a), None, "{:?}", text(&a));
+          }
+          // And streams that are reset with none, once they lived two seconds: a second and a
+          // part of one is no more than a second.
+          for _ in 0 .. 8 {
+            let (_, mut body) = client.request(get("/"), false);
+            let a = exchange(&mut c, &mut client);
+            pending(&mut c, a);
+            mono.fetch_add(2_000, Ordering::SeqCst);
+            body.send_reset(h2::Reason::CANCEL);
+            let a = exchange(&mut c, &mut client);
+            assert_eq!(aborted(&a), None, "{:?}", text(&a));
+          }
+          // Sixteen streams ended: half of them reset early is too many.
+          for i in 0 .. 16 {
+            let (_, mut body) = client.request(get("/"), false);
+            let a = exchange(&mut c, &mut client);
+            pending(&mut c, a);
+            mono.fetch_add(1_900, Ordering::SeqCst);
+            body.send_reset(h2::Reason::CANCEL);
+            let a = exchange(&mut c, &mut client);
+            assert_eq!(
+              aborted(&a),
+              (i == 15).then_some("too_many_premature_resets"),
+              "after {i}"
+            );
+          }
+        })
+      });
+      let stats = tally(&mut d);
+      assert_eq!(
+        stats.get("downstream_rq_too_many_premature_resets"),
+        Some(&1)
       );
     }
 

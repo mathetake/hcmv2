@@ -30,6 +30,8 @@ pub const FEATURES: &[(&str, bool)] = &[
 pub const INTEGERS: &[&str] = &[
   "upstream.base_retry_backoff_ms",
   "upstream.use_retry",
+  crate::multiplex::PREMATURE_RESET_TOTAL_STREAM_COUNT,
+  crate::connection::PREMATURE_RESET_MIN_STREAM_LIFETIME_SECONDS,
   crate::tracing::CLIENT_ENABLED,
   crate::tracing::RANDOM_SAMPLING,
   crate::tracing::GLOBAL_ENABLED,

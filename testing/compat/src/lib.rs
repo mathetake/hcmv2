@@ -61,6 +61,7 @@ const CERTS: &[(&str, &str)] = &[
 /// - `/repeated`: 200 with repeated headers, some of which Envoy keeps inline.
 /// - `/decorated/respond-op`: 200 with an `x-envoy-decorator-operation` of its own.
 /// - `/slow...`: 200 after a second.
+/// - `/never...`: nothing, and a close after three seconds.
 /// - `/slow-body...`: the head and part of a chunked body, the rest after a second.
 /// - `/two-chunks`: the head and a 3-byte chunk, then after 200ms another and the end.
 /// - `/r/...`: for retries, depending on what the path contains, when the request says it is the
@@ -519,6 +520,10 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       std::thread::sleep(std::time::Duration::from_secs(1));
       let _ = conn.write_all(b"1\r\nb\r\n0\r\n\r\n");
       continue;
+    }
+    if path.starts_with("/never") {
+      std::thread::sleep(std::time::Duration::from_secs(3));
+      return;
     }
     if path.starts_with("/slow") {
       std::thread::sleep(std::time::Duration::from_secs(1));

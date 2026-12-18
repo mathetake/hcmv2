@@ -82,6 +82,9 @@ fn keep_spare_stream(spare: SpareStream) {
   });
 }
 
+/// The runtime key of the streams of a connection among which half that ended early close it.
+pub const PREMATURE_RESET_TOTAL_STREAM_COUNT: &str = "overload.premature_reset_total_stream_count";
+
 /// The tries a stream's connects claimed, with the shared connections they start on, or with
 /// the tries whose connections they wait for.
 type Claimed = SmallVec<[(UpstreamId, UpstreamId, bool); 2]>;
@@ -124,6 +127,14 @@ pub struct Http2Connection {
   /// How many streams wait for their upstream connection, and how many are going.
   awaiting: usize,
   active: usize,
+  /// How many streams ended, and how many of them early and with no response;
+  /// `closed_non_internally_destroyed_requests_` and `number_premature_stream_resets_`.
+  ended: u64,
+  premature: u64,
+  /// What the codec read is being handled, as in a dispatch of Envoy's codec.
+  in_event: bool,
+  /// The bytes written that `downstream_cx_tx_bytes_total` does not count yet.
+  tx_held: u64,
   /// The streams whose request body pieces wait to go upstream as one chunk when the read is
   /// over.
   reading: SmallVec<[u64; 4]>,
@@ -183,6 +194,10 @@ impl Http2Connection {
       by_id: IdMap::default(),
       awaiting: 0,
       active: 0,
+      ended: 0,
+      premature: 0,
+      in_event: false,
+      tx_held: 0,
       reading: SmallVec::new(),
       parked: Vec::new(),
       numbers,
@@ -660,13 +675,24 @@ impl Http2Connection {
     }
   }
 
+  /// Drops what the codec read for a connection that closed, as Envoy's codec reads no frame more
+  /// for a connection that closed while it dispatched what was read.
+  fn drop_events(&mut self) {
+    while self.codec.poll().is_some() {}
+  }
+
   /// Handles the codec's events until it has none, or a stream waits for its upstream connection
   /// to begin, which Envoy's codec would have made before it decoded more.
   fn pump(&mut self) {
     while self.awaiting == 0 {
+      if self.closed {
+        self.drop_events();
+        break;
+      }
       let Some(event) = self.codec.poll() else {
         break;
       };
+      self.in_event = true;
       match event {
         Http2Event::Headers {
           stream,
@@ -721,6 +747,7 @@ impl Http2Connection {
           self.codec_error(flood.details());
         },
       }
+      self.in_event = false;
     }
     let mut reading = std::mem::take(&mut self.reading);
     for &index in &reading {
@@ -847,6 +874,8 @@ impl Http2Connection {
     if let Some(mut s) = self.streams.remove(&index) {
       self.awaiting -= usize::from(s.awaiting);
       self.active -= usize::from(s.active);
+      self.ended += 1;
+      self.premature += u64::from(s.connection.take_premature_end());
       if self.by_id.get(&s.id) == Some(&index) {
         self.by_id.remove(&s.id);
       }
@@ -1231,6 +1260,7 @@ impl Http2Connection {
       Some(ConnectionRequest::Close) => self.close(true),
       None => {},
     }
+    self.check_premature_resets();
     if !self.closed && self.active_streams() == 0 {
       self.arm_idle();
     }
@@ -1406,6 +1436,46 @@ impl Http2Connection {
     }
   }
 
+  /// `maybeDrainDueToPrematureResets`: a connection of whose streams too many ended early and
+  /// with no response, as those a client resets as soon as it opens them do, is closed at once.
+  /// Half the streams is too many, among a number of streams that the runtime gives, and so is
+  /// half that number before as many ended.
+  fn check_premature_resets(&mut self) {
+    if self.closed || self.premature == 0 {
+      return;
+    }
+    let limit = crate::runtime::integer(PREMATURE_RESET_TOTAL_STREAM_COUNT, 500);
+    if self.premature * 2 < limit.max(self.ended) {
+      return;
+    }
+    self.closed = true;
+    let stats = &self.shared.settings.stats;
+    stats.inc(Stat::DownstreamRqTooManyPrematureResets);
+    // Envoy's codec finds the connection closed after the frame that ended the stream, "Connection
+    // was closed while dispatching frames", which is a protocol error to its connection manager.
+    if self.in_event {
+      stats.inc(Stat::DownstreamCxProtocolError);
+    }
+    if self.active_streams() > 0 {
+      stats.inc(Stat::DownstreamCxDestroyLocalActiveRq);
+      stats.inc(Stat::DownstreamCxDestroyActiveRq);
+    }
+    const DETAILS: &str = "too_many_premature_resets";
+    for (_, mut s) in self.clear_streams() {
+      let actions = s.connection.on_connection_termination(None, DETAILS);
+      self.parked.extend(s.connection.take_all_parked());
+      self.keep(None, actions);
+    }
+    // Envoy resets the connection with what it was to write, which it wrote nothing of yet.
+    let _ = self.codec.take_pieces();
+    self.tx_held = 0;
+    self.charge_codec();
+    self.actions.push(Action::Abort { reason: DETAILS });
+    for (_, token) in std::mem::take(&mut self.timers) {
+      self.actions.push(Action::CancelTimer(token));
+    }
+  }
+
   /// Closes the downstream connection, ending its streams.
   fn close(&mut self, delayed: bool) {
     if std::mem::replace(&mut self.closed, true) {
@@ -1459,13 +1529,17 @@ impl Http2Connection {
     for stream in stop {
       self.disarm(Timer::Flush(stream));
     }
-    let written: usize = pieces.iter().map(|p| p.len()).sum();
-    if written > 0 {
+    // Envoy's codec writes what it has once it has dispatched all that was read, of which a
+    // stream that waits for its upstream connection holds the rest back here: what is written
+    // meanwhile counts once the rest is handled, and never if the connection is reset first.
+    self.tx_held += pieces.iter().map(|p| p.len() as u64).sum::<u64>();
+    if self.tx_held > 0 && (self.awaiting == 0 || self.closed) {
+      let written = std::mem::take(&mut self.tx_held);
       self
         .shared
         .settings
         .stats
-        .add(Stat::DownstreamCxTxBytesTotal, written as u64);
+        .add(Stat::DownstreamCxTxBytesTotal, written);
     }
     // The frames go into the write before them when they are small, the bodies as they are.
     for piece in pieces {

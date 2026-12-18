@@ -80,6 +80,7 @@ stats! {
   Counter DownstreamRqWsOnNonWsRoute "downstream_rq_ws_on_non_ws_route",
   Counter DownstreamRqResponseBeforeRqComplete "downstream_rq_response_before_rq_complete",
   Counter DownstreamRqRxReset "downstream_rq_rx_reset",
+  Counter DownstreamRqTooManyPrematureResets "downstream_rq_too_many_premature_resets",
   Counter DownstreamRqTxReset "downstream_rq_tx_reset",
   Counter DownstreamFlowControlPausedReadingTotal "downstream_flow_control_paused_reading_total",
   Counter DownstreamFlowControlResumedReadingTotal "downstream_flow_control_resumed_reading_total",

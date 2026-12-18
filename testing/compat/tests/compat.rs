@@ -4638,6 +4638,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(tracing_cases())
     .chain(keepalive_cases())
     .chain(flood_cases())
+    .chain(premature_reset_cases())
     .chain(flush_timeout_cases())
     .chain(many_routes_cases())
     .chain(many_policies_cases())
@@ -5633,6 +5634,15 @@ fn h2_request(stream: u32, post: bool) -> Vec<u8> {
   h2_frame(1, if post { 0x4 } else { 0x5 }, stream, &block)
 }
 
+/// A `HEADERS` frame with all of a `GET` request for `path`.
+fn h2_get(stream: u32, path: &str) -> Vec<u8> {
+  let mut block = vec![0x82, 0x86, 0x04, path.len() as u8];
+  block.extend(path.as_bytes());
+  block.extend([0x01, 0x0b]);
+  block.extend(b"example.com");
+  h2_frame(1, 0x5, stream, &block)
+}
+
 /// Frames that break HTTP/2, which the client of the other HTTP/2 cases cannot send.
 fn http2_frame_cases() -> Vec<Case> {
   // The client reads nothing until it has waited, and then until the connection closes or is
@@ -5681,6 +5691,120 @@ fn http2_frame_cases() -> Vec<Case> {
     (
       "h2_frame_of_a_wrong_size_with_a_request_going",
       late(with(&[&post_1, &short_ping])),
+    ),
+  ]
+}
+
+/// Streams that a client resets as soon as it opens them, of which Envoy's connection manager
+/// takes so many before it resets the connection.
+fn premature_reset_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let with = |frames: &[&[u8]]| {
+    let mut all = h2_hello();
+    all.extend(frames.concat());
+    all
+  };
+  // `n` requests from the stream `from` on, each reset after it.
+  let resets = |from: u32, n: u32| {
+    let mut frames = Vec::new();
+    for i in 0 .. n {
+      let stream = from + 2 * i;
+      frames.extend(h2_request(stream, true));
+      frames.extend(h2_frame(3, 0, stream, &8u32.to_be_bytes()));
+    }
+    frames
+  };
+  let step = |frames: Vec<u8>, ms: u64| {
+    Step::new(&frames)
+      .responses(0)
+      .wait(Duration::from_millis(ms))
+  };
+  let late = |frames: Vec<u8>| vec![step(frames, 1500)];
+  // Twelve requests that are answered, one after another, then `n` that are reset and one more.
+  let after_twelve = |n: u32| {
+    let mut steps: Vec<Step> = (0 .. 12)
+      .map(|i| {
+        let mut frames = if i == 0 { h2_hello() } else { Vec::new() };
+        frames.extend(h2_request(1 + 2 * i, false));
+        step(frames, 100)
+      })
+      .collect();
+    let mut frames = resets(25, n);
+    frames.extend(h2_request(25 + 2 * n, false));
+    steps.push(step(frames, 1500));
+    steps
+  };
+  // Two requests that get no response and are reset after `ms`, then one more.
+  let lived = |ms: u64| {
+    vec![
+      step(with(&[&h2_get(1, "/never"), &h2_get(3, "/never")]), ms),
+      step(
+        [
+          h2_frame(3, 0, 1, &8u32.to_be_bytes()),
+          h2_frame(3, 0, 3, &8u32.to_be_bytes()),
+          h2_request(5, false),
+        ]
+        .concat(),
+        500,
+      ),
+    ]
+  };
+  let plain = Additions {
+    routes:
+      "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    routes:\n    - \
+       match: {prefix: \"/\"}\n      route: {cluster: backend}",
+    plain: true,
+    ..Additions::default()
+  };
+  vec![
+    // Half of five hundred streams by default, before as many ended.
+    (
+      plain,
+      vec![
+        (
+          "h2_resets_under_the_limit",
+          late(with(&[&resets(1, 249), &h2_request(499, false)])),
+        ),
+        ("h2_resets_at_the_limit", late(with(&[&resets(1, 250)]))),
+        (
+          "h2_resets_at_the_limit_and_more",
+          late(with(&[&resets(1, 250), &h2_request(501, false)])),
+        ),
+      ],
+    ),
+    (
+      Additions {
+        runtime: "{overload.premature_reset_total_stream_count: 10}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_resets_under_the_limit_set",
+          late(with(&[&resets(1, 4), &h2_request(9, false)])),
+        ),
+        ("h2_resets_at_the_limit_set", late(with(&[&resets(1, 5)]))),
+        (
+          "h2_resets_at_the_limit_set_and_more",
+          late(with(&[&resets(1, 5), &h2_request(11, false)])),
+        ),
+        (
+          "h2_resets_at_the_limit_set_with_a_request_going",
+          late(with(&[&h2_request(1, true), &resets(3, 5)])),
+        ),
+        // Once as many streams as the limit ended, half of all that ended.
+        ("h2_resets_under_half_of_the_streams", after_twelve(11)),
+        ("h2_resets_of_half_of_the_streams", after_twelve(12)),
+      ],
+    ),
+    // A stream that lived longer than a second, in whole seconds, is not one reset early.
+    (
+      Additions {
+        runtime: "{overload.premature_reset_total_stream_count: 4}",
+        ..Additions::default()
+      },
+      vec![
+        ("h2_resets_of_streams_that_lived_a_second", lived(1100)),
+        ("h2_resets_of_streams_that_lived_two_seconds", lived(2100)),
+      ],
     ),
   ]
 }
