@@ -744,6 +744,9 @@ pub struct Connection {
   /// The details the codec gave the stream this multiplexed connection serves, which it ends
   /// with when its connection ends on what the codec read.
   codec_details: Option<&'static str>,
+  /// The details of the error the HTTP/1 codec refused the request with, which the stream
+  /// ends with whatever replies to it.
+  refused_details: Option<&'static str>,
   /// Whether the stream that ended last did so early and with no response.
   premature_end: bool,
   /// The downstream connection's write buffer is over its high watermark.
@@ -902,6 +905,7 @@ impl Connection {
       codec_end: None,
       awaiting_codec: false,
       codec_details: None,
+      refused_details: None,
       premature_end: false,
       downstream_above: false,
       send_above: false,
@@ -5506,6 +5510,11 @@ impl Connection {
         self.start_drain();
       }
     }
+    // `onResetStream`: a stream that ends for what the codec refused has the details the codec
+    // gave its encoder, whatever a filter's reply to it said since.
+    if let Some(details) = self.refused_details.take() {
+      stream.chain.state_mut().info.set_static_details(details);
+    }
     self.log_stream(&mut stream);
     let reusable = stream.request_sent && stream.upstream_response_done && self.client.reusable();
     let id = stream.id;
@@ -5674,6 +5683,7 @@ impl Connection {
       info.set_flag(ResponseFlag::DownstreamProtocolError);
       info.set_details(e.details());
     }
+    self.refused_details = Some(e.details());
     // `handleCodecError` closes the connection with a stream whose response started still in it.
     if self
       .stream
