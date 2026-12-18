@@ -475,6 +475,9 @@ pub enum UpstreamFailure {
   LocalConnectionFailure,
   RemoteConnectionFailure,
   Timeout,
+  /// The request waited in the pool's pending queue past the cluster's `pending_rq_timeout`,
+  /// which says nothing of the host.
+  PendingTimeout,
 }
 
 enum Upstream {
@@ -1722,7 +1725,7 @@ impl Connection {
       let reason = match failure {
         UpstreamFailure::Overflow => "overflow",
         UpstreamFailure::LocalConnectionFailure => "local connection failure",
-        UpstreamFailure::Timeout => "connection timeout",
+        UpstreamFailure::Timeout | UpstreamFailure::PendingTimeout => "connection timeout",
         _ => "remote connection failure",
       };
       if let Some(r) = self
@@ -1746,6 +1749,11 @@ impl Connection {
       } else {
         info.drop_try_log();
       }
+      // `UpstreamRequest::onPoolFailure` keeps a wait in the pool's queue from the host: only the
+      // retry, which heard of the host as it was picked, learns it.
+      if failure == UpstreamFailure::PendingTimeout {
+        info.upstream_host = None;
+      }
       // A retry's cluster may be gone; the stream keeps the info of the cluster it had, unless the
       // retry picked another.
       if missing && retry {
@@ -1759,13 +1767,17 @@ impl Connection {
       UpstreamFailure::Overflow => Some(ResetReason::Overflow),
       UpstreamFailure::LocalConnectionFailure => Some(ResetReason::LocalConnectionFailure),
       UpstreamFailure::RemoteConnectionFailure => Some(ResetReason::RemoteConnectionFailure),
-      UpstreamFailure::Timeout => Some(ResetReason::ConnectionTimeout),
+      UpstreamFailure::Timeout | UpstreamFailure::PendingTimeout => {
+        Some(ResetReason::ConnectionTimeout)
+      },
     };
     if let Some(reason) = reason {
       if self.retry_on_reset(reason, false) {
         return;
       }
-      self.charge_abort(has_host.then_some(id), 503);
+      // The router does not charge the host for a wait in its pool's queue.
+      let charged = has_host && failure != UpstreamFailure::PendingTimeout;
+      self.charge_abort(charged.then_some(id), 503);
       if self.others_pending() {
         return;
       }
@@ -1798,7 +1810,8 @@ impl Connection {
           UpstreamFailure::Overflow => ResponseFlag::UpstreamOverflow,
           UpstreamFailure::LocalConnectionFailure
           | UpstreamFailure::RemoteConnectionFailure
-          | UpstreamFailure::Timeout => ResponseFlag::UpstreamConnectionFailure,
+          | UpstreamFailure::Timeout
+          | UpstreamFailure::PendingTimeout => ResponseFlag::UpstreamConnectionFailure,
         });
         let mut reply = failure_reply(
           failure,
@@ -6319,7 +6332,7 @@ fn failure_reply(
     UpstreamFailure::Overflow => "overflow",
     UpstreamFailure::LocalConnectionFailure => "local connection failure",
     UpstreamFailure::RemoteConnectionFailure => "remote connection failure",
-    UpstreamFailure::Timeout => "connection timeout",
+    UpstreamFailure::Timeout | UpstreamFailure::PendingTimeout => "connection timeout",
   };
   upstream_reset_reply(503, reason, transport_failure_reason, retried, false)
 }
@@ -15386,6 +15399,24 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_in_the_pool_queue_leaves_the_try_without_a_host() {
+      for (failure, expected) in [
+        (
+          UpstreamFailure::Timeout,
+          "10.0.0.1:80 backend.local:8080 backend.local - - - - - -",
+        ),
+        (UpstreamFailure::PendingTimeout, "- - - - - - - - -"),
+      ] {
+        let (mut c, sink) = logging_hosts(route_to("backend"));
+        c.on_downstream_data(GET, false);
+        c.on_upstream_host(1, host("10.0.0.1:80", "backend.local:8080"));
+        c.on_upstream_pending(1);
+        c.on_upstream_failure(1, failure, "");
+        assert_eq!(lines(&sink), [expected], "{failure:?}");
+      }
+    }
+
+    #[test]
     fn upstream_hosts() {
       let (mut c, sink) = logging_hosts(route_to("backend"));
       c.on_downstream_data(GET, false);
@@ -20968,7 +20999,7 @@ mod tests {
     fn counting_connection() -> (crate::downstream::tests::FakeConnection, Arc<AtomicU64>) {
       let sent = Arc::new(AtomicU64::new(0));
       let d = crate::downstream::tests::FakeConnection {
-        bytes_sent: Some(sent.clone()),
+        sent: Some(sent.clone()),
         ..Default::default()
       };
       (d, sent)

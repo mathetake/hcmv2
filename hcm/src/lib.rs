@@ -115,15 +115,15 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
     threads: None,
   };
   // SAFETY: Envoy creates network filter configurations on the main thread.
-  if let Some(node) = unsafe { get_local_node_proto() } {
+  if let Some(node) = unsafe { get_local_info_node_proto() } {
     access_log::http_grpc::set_local_node(node);
   }
   // SAFETY: as above.
-  let node = unsafe { get_local_node() }
-    .map(|node| config::LocalNode {
-      id: node.id,
-      cluster: node.cluster,
-      address: Some(node.address.into_boxed_str()),
+  let node = unsafe { get_local_info_node_address() }
+    .map(|address| config::LocalNode {
+      id: unsafe { get_local_info_node_name() }.unwrap_or_default(),
+      cluster: unsafe { get_local_info_node_cluster_name() }.unwrap_or_default(),
+      address: Some(address.into_boxed_str()),
     })
     .unwrap_or_default();
   filters::rate_limit::set_local_cluster(&node.cluster);
@@ -574,6 +574,9 @@ impl HcmConfig {
       ended: None,
       waker: None,
       timers: Default::default(),
+      handed: 0,
+      timer: None,
+      closed: false,
       handshake_read: false,
       read_disabled: 0,
       drain_ms: self.shared.settings.timeouts.drain_ms,
@@ -749,6 +752,13 @@ struct HcmFilter {
   waker: Option<Arc<dyn Wake>>,
   /// The connection's timers, of which the timer service holds the earliest.
   timers: local_timers::LocalTimers,
+  /// How many bytes the filter handed the connection to write.
+  handed: u64,
+  /// The Envoy timer that fires at the earliest of `timers`, made when first armed and dropped
+  /// when the connection closes.
+  timer: Option<Box<dyn EnvoyNetworkFilterTimer>>,
+  /// The connection closed: its timer is not armed again.
+  closed: bool,
   /// Whether the connection's TLS handshake, done by its first data, was read.
   handshake_read: bool,
   /// The read disables of the downstream connection.
@@ -796,7 +806,9 @@ impl HcmFilter {
       return;
     }
     let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-    let actions = scoped(envoy, &self.upstreams, || self.connection.on_drain(ms));
+    let actions = scoped(envoy, &self.upstreams, self.handed, || {
+      self.connection.on_drain(ms)
+    });
     self.run(envoy, actions);
   }
 
@@ -812,7 +824,7 @@ impl HcmFilter {
     let total: usize = spans.iter().map(|s| s.1).sum();
     let lending = body::Lending::start(body::ReadSource::Downstream, spans);
     let connection = &mut self.connection;
-    let actions = scoped(envoy, &self.upstreams, || {
+    let actions = scoped(envoy, &self.upstreams, self.handed, || {
       // SAFETY: Envoy's read buffer holds these bytes until `drain_read_buffer`, which comes after
       // the connection has read them all, or until the writes that move them out of it, which
       // nothing refers to then, or Envoy hands them over where they are.
@@ -871,7 +883,7 @@ impl HcmFilter {
     let spans: SmallVec<[_; N]> = data.iter().map(span).collect();
     let lending = body::Lending::start(body::ReadSource::Upstream(connection_id), &spans);
     let connection = &mut self.connection;
-    let actions = scoped(envoy, &self.upstreams, || {
+    let actions = scoped(envoy, &self.upstreams, self.handed, || {
       // SAFETY: Envoy holds the chunks until the hook returns, or until the writes that move them
       // out, which nothing refers to then, or hands them over where they are.
       let reads: SmallVec<[&[u8]; N]> = spans
@@ -1105,7 +1117,7 @@ impl HcmFilter {
     });
     if let Some(host) = host {
       // The try of the host starts, which its span starts with.
-      scoped(envoy, &self.upstreams, || {
+      scoped(envoy, &self.upstreams, self.handed, || {
         self.connection.on_upstream_host(id, host)
       });
     }
@@ -1127,8 +1139,16 @@ impl HcmFilter {
 
   /// Sets the filter's Envoy timer to `at`.
   fn arm_timer<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, at: Instant) {
-    envoy.enable_timer(at.saturating_duration_since(Instant::now()));
-    self.timers.armed(at);
+    if self.closed {
+      return;
+    }
+    if self.timer.is_none() {
+      self.timer = envoy.new_timer();
+    }
+    if let Some(timer) = &self.timer {
+      timer.enable(at.saturating_duration_since(Instant::now()));
+      self.timers.armed(at);
+    }
   }
 
   /// Carries out the actions, and the actions that carrying them out leads to, in order.
@@ -1167,7 +1187,7 @@ impl HcmFilter {
                 pooled => {
                   self.report_upstream_local_address(envoy, id, e);
                   let session = pooled.session();
-                  scoped(envoy, &self.upstreams, || {
+                  scoped(envoy, &self.upstreams, self.handed, || {
                     self.connection.on_upstream_ready_with(id, session)
                   })
                 },
@@ -1179,23 +1199,29 @@ impl HcmFilter {
                 .pending_connects
                 .push((id, retry_cluster, retry_options));
               self.report_upstream_host(envoy, id, e);
-              scoped(envoy, &self.upstreams, || {
+              scoped(envoy, &self.upstreams, self.handed, || {
                 self.connection.on_upstream_pending(id)
               })
             },
-            UpstreamConnectResult::ClusterNotFound => scoped(envoy, &self.upstreams, || {
-              self
-                .connection
-                .on_upstream_failure(id, UpstreamFailure::ClusterNotFound, "")
-            }),
-            UpstreamConnectResult::NoHealthyUpstream => scoped(envoy, &self.upstreams, || {
-              self
-                .connection
-                .on_upstream_failure(id, UpstreamFailure::NoHealthyUpstream, "")
-            }),
-            UpstreamConnectResult::Failed(reason) => scoped(envoy, &self.upstreams, || {
-              self.connection.on_upstream_failure(id, failure(reason), "")
-            }),
+            UpstreamConnectResult::ClusterNotFound => {
+              scoped(envoy, &self.upstreams, self.handed, || {
+                self
+                  .connection
+                  .on_upstream_failure(id, UpstreamFailure::ClusterNotFound, "")
+              })
+            },
+            UpstreamConnectResult::NoHealthyUpstream => {
+              scoped(envoy, &self.upstreams, self.handed, || {
+                self
+                  .connection
+                  .on_upstream_failure(id, UpstreamFailure::NoHealthyUpstream, "")
+              })
+            },
+            UpstreamConnectResult::Failed(reason) => {
+              scoped(envoy, &self.upstreams, self.handed, || {
+                self.connection.on_upstream_failure(id, failure(reason), "")
+              })
+            },
           }
         },
         Action::Upstream { id, bytes } => {
@@ -1250,6 +1276,7 @@ impl HcmFilter {
           vec![]
         },
         Action::Downstream(bytes) => {
+          self.handed += bytes.len() as u64;
           match body::moved(bytes, |source, slices| take_read(envoy, source, slices)) {
             Ok(moved) => moved.give(|b, release, ctx| unsafe {
               envoy.inject_write_data_moved(b, release, ctx, false)
@@ -1460,6 +1487,7 @@ fn failure(reason: FailureReason) -> UpstreamFailure {
     FailureReason::LocalConnectionFailure => UpstreamFailure::LocalConnectionFailure,
     FailureReason::RemoteConnectionFailure => UpstreamFailure::RemoteConnectionFailure,
     FailureReason::Timeout => UpstreamFailure::Timeout,
+    FailureReason::PendingTimeout => UpstreamFailure::PendingTimeout,
   }
 }
 
@@ -1544,7 +1572,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
         == Some(2),
       ..Default::default()
     });
-    let actions = scoped(envoy, &self.upstreams, || self.connection.start());
+    let actions = scoped(envoy, &self.upstreams, self.handed, || {
+      self.connection.start()
+    });
     self.run(envoy, actions);
     self.started = true;
     if self.drain_pending {
@@ -1579,10 +1609,12 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   ) {
     use abi::envoy_dynamic_module_type_network_connection_event::*;
     if matches!(event, RemoteClose | LocalClose) {
-      let actions = scoped(envoy, &self.upstreams, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, || {
         self.connection.on_close_event(event == LocalClose)
       });
       self.run(envoy, actions);
+      self.closed = true;
+      self.timer = None;
     }
   }
 
@@ -1612,7 +1644,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
         pooled => pooled.session(),
       };
       self.report_upstream_local_address(envoy, id, connection_id);
-      let actions = scoped(envoy, &self.upstreams, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, || {
         self.connection.on_upstream_ready_with(id, session)
       });
       self.run(envoy, actions);
@@ -1630,7 +1662,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       self.forget(id);
       self.ended = Some((id, connection_id));
       let transport = String::from_utf8_lossy(transport_failure_reason.as_slice()).into_owned();
-      let actions = scoped(envoy, &self.upstreams, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, || {
         self
           .connection
           .on_upstream_failure(id, failure(reason), &transport)
@@ -1657,14 +1689,14 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   }
 
   fn on_above_write_buffer_high_watermark(&mut self, envoy: &mut ENF) {
-    let actions = scoped(envoy, &self.upstreams, || {
+    let actions = scoped(envoy, &self.upstreams, self.handed, || {
       self.connection.on_downstream_watermark(true)
     });
     self.run(envoy, actions);
   }
 
   fn on_below_write_buffer_low_watermark(&mut self, envoy: &mut ENF) {
-    let actions = scoped(envoy, &self.upstreams, || {
+    let actions = scoped(envoy, &self.upstreams, self.handed, || {
       self.connection.on_downstream_watermark(false)
     });
     self.run(envoy, actions);
@@ -1680,7 +1712,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
 
   fn on_upstream_above_write_buffer_high_watermark(&mut self, envoy: &mut ENF, connection_id: u64) {
     if let Some(id) = self.local_id(connection_id) {
-      let actions = scoped(envoy, &self.upstreams, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, || {
         self.connection.on_upstream_watermark(id, true)
       });
       self.run(envoy, actions);
@@ -1689,7 +1721,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
 
   fn on_upstream_below_write_buffer_low_watermark(&mut self, envoy: &mut ENF, connection_id: u64) {
     if let Some(id) = self.local_id(connection_id) {
-      let actions = scoped(envoy, &self.upstreams, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, || {
         self.connection.on_upstream_watermark(id, false)
       });
       self.run(envoy, actions);
@@ -1705,7 +1737,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     if let Some(id) = self.local_id(connection_id) {
       self.forget(id);
       self.ended = Some((id, connection_id));
-      let actions = scoped(envoy, &self.upstreams, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, || {
         self.connection.on_upstream_close(id)
       });
       self.run(envoy, actions);
@@ -1715,16 +1747,18 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
 
   fn on_scheduled(&mut self, envoy: &mut ENF, event_id: u64) {
     if event_id == FILTER_EVENTS {
-      let actions = scoped(envoy, &self.upstreams, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, || {
         self.connection.on_filter_events()
       });
       self.run(envoy, actions);
     }
   }
 
-  fn on_timer(&mut self, envoy: &mut ENF) {
+  fn on_timer_fired(&mut self, envoy: &mut ENF, _timer: &dyn EnvoyNetworkFilterTimer) {
     for token in self.timers.due(Instant::now()) {
-      let actions = scoped(envoy, &self.upstreams, || self.connection.on_timer(token));
+      let actions = scoped(envoy, &self.upstreams, self.handed, || {
+        self.connection.on_timer(token)
+      });
       self.run(envoy, actions);
     }
     if let Some(at) = self.timers.earliest() {
@@ -1733,8 +1767,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
   }
 }
 
-/// The downstream connection, through the network filter.
-struct Downstream<'a, ENF>(&'a mut ENF, &'a id_map::IdMap<UpstreamId, u64>);
+/// The downstream connection, through the network filter, with how many bytes the filter handed
+/// it to write.
+struct Downstream<'a, ENF>(&'a mut ENF, &'a id_map::IdMap<UpstreamId, u64>, u64);
 
 /// The headers of a request as the tracer's callbacks take them.
 fn trace_headers(h: &headers::HeaderMap) -> SmallVec<[(&[u8], &[u8]); 32]> {
@@ -1985,8 +2020,9 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     self.0.is_health_check_failed()
   }
 
-  fn bytes_sent(&mut self) -> Option<u64> {
-    Some(self.0.bytes_sent())
+  fn sent(&mut self) -> Option<u64> {
+    let held = self.0.get_connection_write_buffer_length()?;
+    Some(self.2.saturating_sub(held))
   }
 
   fn overload_action_state(&mut self, name: &str) -> f64 {
@@ -2153,10 +2189,11 @@ impl<EC: EnvoyNetworkFilterConfig> config_env::ConfigEnv for NetworkConfig<'_, E
 fn scoped<ENF: EnvoyNetworkFilter, R>(
   envoy: &mut ENF,
   upstreams: &id_map::IdMap<UpstreamId, u64>,
+  handed: u64,
   f: impl FnOnce() -> R,
 ) -> R {
   let _clock = clock::Event::hold();
-  downstream::scoped(&mut Downstream(envoy, upstreams), f)
+  downstream::scoped(&mut Downstream(envoy, upstreams, handed), f)
 }
 
 /// The SDK's form of `options`.

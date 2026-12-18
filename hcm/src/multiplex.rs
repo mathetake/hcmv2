@@ -183,10 +183,8 @@ pub struct Http2Connection {
   /// What the client sent is being handled, of which a stream that waits for its upstream
   /// connection may hold the rest back: Envoy's codec is still dispatching it.
   in_read: bool,
-  /// All the bytes written for the client, and how many of them were written when the connection
-  /// began to count those it writes to its socket.
+  /// All the bytes written for the client.
   written: u64,
-  sent_from: Option<u64>,
   /// The writes that the connection may not have written to its socket yet, oldest first: where
   /// each ends among all the bytes written, how many frames it is as Envoy's codec counts them,
   /// and how many of those answer the client's frames.
@@ -249,7 +247,6 @@ impl Http2Connection {
       abort_reason: None,
       in_read: false,
       written: 0,
-      sent_from: None,
       unsent: Default::default(),
       unsent_frames: (0, 0),
     };
@@ -1584,11 +1581,6 @@ impl Http2Connection {
   /// Keeps the frames of a write of `len` bytes as waiting for the connection to write them to
   /// its socket.
   fn note_unsent(&mut self, len: u64) {
-    if self.sent_from.is_none() {
-      // The connection counts what it writes to its socket from the first time it is asked.
-      let counting = crate::downstream::with_connection(|c| c.bytes_sent()).flatten();
-      self.sent_from = counting.map(|_| self.written);
-    }
     self.written += len;
     let (frames, control) = self.codec.take_frames();
     if frames == 0 {
@@ -1622,12 +1614,9 @@ impl Http2Connection {
     if self.closed || (!over(self.unsent_frames) && self.unsent.len() < UNSENT_WRITES) {
       return;
     }
-    // What the connection has written since does not wait, which is all of it where nothing
-    // counts what the connection writes.
-    let sent = crate::downstream::with_connection(|c| c.bytes_sent())
-      .flatten()
-      .zip(self.sent_from)
-      .map(|(sent, from)| from.saturating_add(sent));
+    // What the connection has written to its socket does not wait, which is all of it where the
+    // connection does not tell what it holds.
+    let sent = crate::downstream::with_connection(|c| c.sent()).flatten();
     while let Some(&(end, frames, control)) = self.unsent.front() {
       if sent.is_some_and(|sent| end > sent) {
         break;

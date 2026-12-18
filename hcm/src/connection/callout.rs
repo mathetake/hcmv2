@@ -776,7 +776,9 @@ impl Connection {
       UpstreamFailure::Overflow => Some(ResetReason::Overflow),
       UpstreamFailure::LocalConnectionFailure => Some(ResetReason::LocalConnectionFailure),
       UpstreamFailure::RemoteConnectionFailure => Some(ResetReason::RemoteConnectionFailure),
-      UpstreamFailure::Timeout => Some(ResetReason::ConnectionTimeout),
+      UpstreamFailure::Timeout | UpstreamFailure::PendingTimeout => {
+        Some(ResetReason::ConnectionTimeout)
+      },
     };
     if let Some(reason) = reason {
       self.outlier_failure(id, failure);
