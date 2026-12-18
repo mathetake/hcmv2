@@ -6440,14 +6440,18 @@ fn http2_header_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       "h2_thousands_of_headers",
       soon(with(&[&get(1, &many(5000)), &get_3])),
     ),
-    // A name or a value that takes more than 64 KiB of a block is an error of the block.
-    (
-      "h2_header_value_longer_than_a_block_takes",
-      late(with(&[
-        &get(1, &vec![field(b"x-big", &[b'a'; 130_000])]),
-        &get_3,
-      ])),
-    ),
+    // A name or a value that takes more than 64 KiB of a block is an error of the block. Its
+    // first frame goes whole, and the rest once the connection has ended: how much of one write
+    // a proxy reads before it ends the connection is a matter of timing.
+    ("h2_header_value_longer_than_a_block_takes", {
+      let frames = with(&[&get(1, &vec![field(b"x-big", &[b'a'; 130_000])]), &get_3]);
+      let step = |frames: &[u8], ms: u64| {
+        Step::new(frames)
+          .responses(0)
+          .wait(Duration::from_millis(ms))
+      };
+      vec![step(&frames[.. 20000], 200), step(&frames[20000 ..], 1300)]
+    }),
   ]);
   // The limits: 100 headers, the pseudo-headers and each cookie among them, and 60 KiB of names
   // and values, of which a cookie's name is none.
@@ -6940,6 +6944,9 @@ fn http2_block_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     h2_headers(stream, true, &b)
   };
   let value = |stream: u32, n: usize| whole(stream, &h2_block(&[(b"x-big", &vec![b'a'; n][..])]));
+  // The first frame, whole, and some of the next, then the rest once a proxy has acted on the
+  // start.
+  let in_two = |frames: Vec<u8>| vec![step(&frames[.. 20000], 200), step(&frames[20000 ..], 1300)];
   // A request in a HEADERS frame and `n` CONTINUATION frames, a byte of a value in each.
   let split = |stream: u32, n: usize| {
     let mut first = pseudo.clone();
@@ -7115,24 +7122,27 @@ fn http2_block_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       )],
     ),
     // A name or a value longer than nghttp2 takes ends the connection once its length is read.
+    // The frame with the length is in a first write, and the rest goes once the connection has
+    // ended: how much of one write a proxy reads before it ends the connection is a matter of
+    // timing.
     (
       "h2_block_value_of_65536_bytes",
       vec![step(&with(&[&value(1, 65_536), &get_3]), 300)],
     ),
     (
       "h2_block_value_of_65537_bytes",
-      vec![step(&with(&[&value(1, 65_537), &get_3]), 1500)],
+      in_two(with(&[&value(1, 65_537), &get_3])),
     ),
     (
       "h2_block_value_of_300000_bytes",
-      vec![step(&with(&[&value(1, 300_000), &get_3]), 1500)],
+      in_two(with(&[&value(1, 300_000), &get_3])),
     ),
     (
       "h2_block_name_of_70000_bytes",
-      vec![step(
-        &with(&[&whole(1, &h2_block(&[(&[b'a'; 70_000][..], b"v")])), &get_3]),
-        1500,
-      )],
+      in_two(with(&[
+        &whole(1, &h2_block(&[(&[b'a'; 70_000][..], b"v")])),
+        &get_3,
+      ])),
     ),
     // nghttp2 reads 512 CONTINUATION frames of a block.
     (
@@ -7391,11 +7401,11 @@ fn outbound_flood_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       vec![
         (
           "h2_frames_of_a_response_over_the_limit",
-          then(h2_get(1, "/big"), late),
+          then(h2_get(1, "/medium"), late),
         ),
         (
           "h2_frames_of_a_response_over_the_limit_with_a_request_going",
-          then([post_1, h2_get(3, "/big")].concat(), late),
+          then([post_1, h2_get(3, "/medium")].concat(), late),
         ),
         (
           "h2_frames_of_a_response_under_the_limit",
@@ -9035,13 +9045,14 @@ fn http2_table_size_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         named("after_two_acks_with_a_stream"),
         then(with(&[&ack, &h2_request(3, true), &ack])),
       ),
+      // One request a write, as the responses to two come in either order.
       (
         named("after_ack_update_0_then_100"),
-        then(with(&[
-          &ack,
-          &get(3, &[0x20, 0x3f, 0x45], keep),
-          &get(5, &[], &[0xbe]),
-        ])),
+        vec![
+          step(&first),
+          step(&with(&[&ack, &get(3, &[0x20, 0x3f, 0x45], keep)])),
+          step(&get(5, &[], &[0xbe])),
+        ],
       ),
     ]
   };

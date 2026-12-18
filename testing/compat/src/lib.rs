@@ -603,6 +603,12 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         r.resize(r.len() + 131072, b'x');
         r
       },
+      // A body of several HTTP/2 frames in a response small enough to come in one read.
+      "/medium" => {
+        let mut r = b"HTTP/1.1 200 OK\r\ncontent-length: 60000\r\n\r\n".to_vec();
+        r.resize(r.len() + 60000, b'x');
+        r
+      },
       "/jwks" => {
         let jwks = br#"{"keys":[{"kty":"oct","alg":"HS256","k":"Y29tcGF0LXNlY3JldA"}]}"#;
         let mut r =
@@ -762,7 +768,11 @@ fn serve_upgrade(
     return;
   }
   if has("close") {
+    // The switch, the bytes after it and the close, each on its own: how many reads they come
+    // in is otherwise a matter of timing.
+    std::thread::sleep(Duration::from_millis(30));
     let _ = conn.write_all(b"bye");
+    std::thread::sleep(Duration::from_millis(30));
     return;
   }
   echo(conn, buf, log);
