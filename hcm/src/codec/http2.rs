@@ -80,6 +80,9 @@ pub struct Http2Settings {
   /// once, and how many more each second.
   pub stream_reset_burst: u64,
   pub stream_reset_rate: u64,
+  /// `max_header_field_size_kb`, in bytes: the most a header's name, or its value, may take in a
+  /// block. nghttp2's own limit unless set.
+  pub max_header_field: usize,
 }
 
 /// `connection_keepalive`: a `PING` goes every `interval_ms`, if set, plus up to `jitter_ms` at
@@ -112,6 +115,7 @@ impl Default for Http2Settings {
       plain_strings: false,
       stream_reset_burst: 1000,
       stream_reset_rate: 33,
+      max_header_field: 65536,
     }
   }
 }

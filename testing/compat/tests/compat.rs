@@ -4655,6 +4655,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(http2_table_size_cases())
     .chain(http2_reset_rate_cases())
     .chain(http2_stream_limit_cases())
+    .chain(http2_header_field_cases())
     .chain(flush_timeout_cases())
     .chain(many_routes_cases())
     .chain(many_policies_cases())
@@ -8585,6 +8586,55 @@ fn http2_reset_rate_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         "h2_reset_rate_burst_0",
         vec![step(&first), step(&resets(1, 1)), step(&h2_get(3, "/echo"))],
       )],
+    ),
+  ]
+}
+
+/// The longest name and the longest value nghttp2 takes in a header block, which
+/// `max_header_field_size_kb` sets.
+fn http2_header_field_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let ms = Duration::from_millis;
+  let step = |bytes: &[u8]| Step::new(bytes).responses(0).wait(ms(250));
+  let first = [&h2_hello()[..], &h2_get(1, "/echo")[..]].concat();
+  // A request the proxy answers itself, with a header of `name` and `value` bytes.
+  let sized = |name: usize, value: usize| {
+    let mut block = vec![0x82, 0x86, 0x04, 0x07];
+    block.extend(b"/direct");
+    block.extend([0x01, 0x0b]);
+    block.extend(b"example.com");
+    let n = [&b"x-"[..], &vec![b'n'; name - 2]].concat();
+    block.extend(h2_block(&[(&n, &vec![b'v'; value])]));
+    h2_headers(3, true, &block)
+  };
+  let then = |bytes: Vec<u8>| vec![step(&first), step(&bytes), step(&h2_get(5, "/echo"))];
+  vec![
+    (
+      Additions {
+        hcm: "max_request_headers_kb: 600",
+        ..Additions::default()
+      },
+      vec![
+        ("h2_header_field_value_65536", then(sized(3, 65_536))),
+        ("h2_header_field_value_65537", then(sized(3, 65_537))),
+        ("h2_header_field_name_65536", then(sized(65_536, 3))),
+        ("h2_header_field_name_65537", then(sized(65_537, 3))),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "max_request_headers_kb: 600\nhttp2_protocol_options: {max_header_field_size_kb: 128}",
+        ..Additions::default()
+      },
+      vec![
+        ("h2_header_field_128_value_131072", then(sized(3, 131_072))),
+        ("h2_header_field_128_value_131073", then(sized(3, 131_073))),
+        ("h2_header_field_128_name_131072", then(sized(131_072, 3))),
+        ("h2_header_field_128_name_131073", then(sized(131_073, 3))),
+        (
+          "h2_header_field_128_both_65536",
+          then(sized(65_536, 65_536)),
+        ),
+      ],
     ),
   ]
 }

@@ -901,6 +901,19 @@ fn http2_settings(
   if let Some(v) = &o.stream_reset_rate {
     s.stream_reset_rate = v.value;
   }
+  if let Some(v) = &o.max_header_field_size_kb {
+    if !(64 ..= 256).contains(&v.value) {
+      return Err(format!(
+        "http2_protocol_options.max_header_field_size_kb: value must be inside range [64, 256], \
+         not {}",
+        v.value
+      ));
+    }
+    if v.value > s.max_header_list_size / 1024 {
+      return Err("max_header_field_size_kb must not exceed max_request_headers_kb".to_string());
+    }
+    s.max_header_field = v.value as usize * 1024;
+  }
   if let Some(k) = &o.connection_keepalive {
     const NAME: &str = "http2_protocol_options.connection_keepalive";
     let at_least_1ms = |name: &str, d: &envoy_types::pb::google::protobuf::Duration| {
@@ -1385,6 +1398,7 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     o.enable_huffman_encoding = None;
     o.stream_reset_burst = None;
     o.stream_reset_rate = None;
+    o.max_header_field_size_kb = None;
     if *o == Default::default() {
       hcm.http2_protocol_options = None;
     }
@@ -2515,6 +2529,40 @@ mod tests {
       })),
       (0, 7)
     );
+  }
+
+  #[test]
+  fn the_size_of_an_http2_header_is_nghttp2s_unless_set() {
+    use envoy_types::pb::envoy::config::core::v3::Http2ProtocolOptions;
+    let n = |value: u32| Some(with(|v: &mut UInt32Value| v.value = value));
+    let field = |headers_kb: Option<u32>, field_kb: Option<u32>| {
+      let mut hcm = base();
+      hcm.max_request_headers_kb = headers_kb.and_then(n);
+      hcm.http2_protocol_options = Some(with(|o: &mut Http2ProtocolOptions| {
+        o.max_header_field_size_kb = field_kb.and_then(n)
+      }));
+      parse(&hcm).map(|c| {
+        assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+        c.http2.max_header_field
+      })
+    };
+    assert_eq!(field(None, None), Ok(65536));
+    assert_eq!(field(Some(600), None), Ok(65536));
+    assert_eq!(field(Some(64), Some(64)), Ok(65536));
+    assert_eq!(field(Some(600), Some(128)), Ok(128 * 1024));
+    assert_eq!(field(Some(256), Some(256)), Ok(256 * 1024));
+    // It is no more than the headers may take, which is 60 KiB unless set.
+    for (headers, size) in [(None, 64), (Some(127), 128)] {
+      assert_eq!(
+        field(headers, Some(size)).unwrap_err(),
+        "max_header_field_size_kb must not exceed max_request_headers_kb"
+      );
+    }
+    for size in [0, 63, 257] {
+      assert!(field(Some(600), Some(size))
+        .unwrap_err()
+        .contains("must be inside range [64, 256]"));
+    }
   }
 
   #[test]

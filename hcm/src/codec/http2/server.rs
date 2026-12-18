@@ -474,7 +474,7 @@ impl Http2Server {
     };
     server.recv_window = server.initial_connection_window;
     server.wire.flood_at = u64::from(settings.max_outbound_frames);
-    server.decoder.set_max_string(MAX_STRING);
+    server.decoder.set_max_string(settings.max_header_field);
     let mut params: SmallVec<[(u16, u32); 6]> = SmallVec::new();
     if settings.hpack_table_size != 4096 {
       params.push((0x1, settings.hpack_table_size));
@@ -2421,10 +2421,6 @@ fn valid_authority(s: &[u8]) -> bool {
 fn valid_path(p: &[u8]) -> bool {
   p.iter().all(|&b| b > 0x20 && b != 0x7f)
 }
-
-/// A name or a value that takes more bytes than this in a block is an error of the block:
-/// nghttp2's `NGHTTP2_HD_MAX_NV`.
-const MAX_STRING: usize = 65536;
 
 /// What Envoy's codec says of a stream that had a header with an underscore in its name, where
 /// `headers_with_underscores_action` allows none.
@@ -4639,8 +4635,8 @@ mod tests {
       max_header_list_size: 1 << 20,
       ..Default::default()
     };
-    let value = |n: usize| {
-      let mut r = Raw::with(&settings);
+    let sized = |settings: &Http2Settings, n: usize| {
+      let mut r = Raw::with(settings);
       // Of a byte that Huffman coding makes longer: it is the bytes in the block that count.
       let big = "~".repeat(n);
       let mut h = GET.to_vec();
@@ -4660,6 +4656,17 @@ mod tests {
       r.send(&frames);
       r
     };
+    let value = |n: usize| sized(&settings, n);
+    // `max_header_field_size_kb` is how long it may be.
+    let larger = Http2Settings {
+      max_header_field: 128 * 1024,
+      ..settings.clone()
+    };
+    assert_eq!(goaway(&sized(&larger, 131_072).out()), None);
+    assert_eq!(
+      goaway(&sized(&larger, 131_073).out()),
+      Some(COMPRESSION_ERROR)
+    );
     let mut r = value(65_536);
     assert_eq!(goaway(&r.out()), None);
     assert!(matches!(
@@ -6644,6 +6651,7 @@ mod tests {
         plain_strings: round % 5 == 0,
         stream_reset_burst: if round % 7 == 0 { 2 } else { 1000 },
         stream_reset_rate: if round % 2 == 0 { 0 } else { 33 },
+        max_header_field: one(rnd, &[40, 65536, 65536]),
       });
       let mut client = Client {
         next: 1,
