@@ -11,7 +11,7 @@ use crate::filter_state::FilterState;
 use crate::headers::HeaderMap;
 use crate::metadata::Step;
 use crate::metrics::Counter;
-use crate::request_headers::CidrRange;
+use crate::request_headers::{Certificates, CidrRange};
 use envoy_types::pb::envoy::config::core::v3::Metadata;
 use envoy_types::pb::envoy::config::route::v3::{Route as RouteProto, RouteList};
 use envoy_types::pb::envoy::extensions::matching::common_inputs::network::v3::{
@@ -24,6 +24,11 @@ use envoy_types::pb::envoy::extensions::matching::common_inputs::network::v3::{
   ServerNameInput,
   SourceIpInput,
   SourcePortInput,
+};
+use envoy_types::pb::envoy::extensions::matching::common_inputs::ssl::v3::{
+  DnsSanInput,
+  SubjectInput,
+  UriSanInput,
 };
 use envoy_types::pb::envoy::extensions::matching::input_matchers::ip::v3::Ip;
 use envoy_types::pb::envoy::extensions::matching::input_matchers::metadata::v3 as metadata_matcher;
@@ -86,11 +91,12 @@ pub enum Inputs {
   RouteTable,
   /// Any HTTP input, of which HCM v2 takes request headers and filter state.
   Http,
-  /// Any HTTP input, where HCM v2 also takes the connection's addresses and server name.
+  /// Any HTTP input, where HCM v2 also takes the connection's addresses, server name and
+  /// certificates.
   Connection,
   /// The RBAC filter's, which its `ActionValidationVisitor` limits to the inputs a request has
   /// with its headers: of those HCM v2 takes request headers, filter state, the connection's
-  /// addresses and server name, and dynamic metadata.
+  /// addresses, server name and certificates, and dynamic metadata.
   Rbac,
   /// Any HTTP input, for a tree that is asked once the response's headers are there: HCM v2
   /// takes what it takes of a connection's, the response's headers and status, and trailers,
@@ -123,6 +129,8 @@ pub struct Network<'a> {
   pub direct_remote: Option<SocketAddr>,
   pub server_name: &'a str,
   pub dynamic_metadata: &'a Metadata,
+  /// The connection's certificates, if it is a TLS connection.
+  pub certificates: Option<&'a Certificates>,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -144,6 +152,12 @@ enum Input {
   Port(Address),
   /// `ServerNameInput`.
   ServerName,
+  /// `UriSanInput`: the peer certificate's URI SANs, joined by commas.
+  UriSan,
+  /// `DnsSanInput`: the peer certificate's DNS SANs, joined by commas.
+  DnsSan,
+  /// `SubjectInput`: the peer certificate's subject.
+  Subject,
   /// `DynamicMetadataInput`: the namespace and the keys of the path in it. Its value is no
   /// string, so only a metadata matcher matches it.
   DynamicMetadata(String, Vec<String>),
@@ -191,6 +205,17 @@ impl Input {
       Input::ServerName => Some(data.network?.server_name)
         .filter(|name| !name.is_empty())
         .map(|name| Cow::Borrowed(name.as_bytes())),
+      Input::UriSan | Input::DnsSan => {
+        let c = data.network?.certificates?;
+        let sans = match self {
+          Input::UriSan => &c.peer_uri_sans,
+          _ => &c.peer_dns_sans,
+        };
+        (!sans.is_empty()).then(|| Cow::Owned(sans.join(",").into_bytes()))
+      },
+      Input::Subject => Some(&data.network?.certificates?.peer_subject)
+        .filter(|s| !s.is_empty())
+        .map(|s| Cow::Borrowed(s.as_bytes())),
       Input::DynamicMetadata(..) | Input::Trailer | Input::Cel => None,
       Input::ResponseHeader(name) => input_value(data.response?, name),
       Input::StatusCode => owned(status(data.response?)?.to_string()),
@@ -217,6 +242,10 @@ impl Input {
         data.response.is_none()
       },
       Input::Trailer => true,
+      // A connection that is not a TLS connection.
+      Input::UriSan | Input::DnsSan | Input::Subject => {
+        data.network.is_none_or(|n| n.certificates.is_none())
+      },
       _ => false,
     }
   }
@@ -621,6 +650,9 @@ fn network_input(type_url: &str) -> Option<Input> {
       Input::Ip(Address::DirectRemote),
     ),
     (ServerNameInput::type_url(), Input::ServerName),
+    (UriSanInput::type_url(), Input::UriSan),
+    (DnsSanInput::type_url(), Input::DnsSan),
+    (SubjectInput::type_url(), Input::Subject),
   ];
   network
     .into_iter()
@@ -1350,6 +1382,7 @@ pub(crate) mod tests {
       direct_remote: Some("[2001:db8::9]:6000".parse().unwrap()),
       server_name,
       dynamic_metadata,
+      certificates: None,
     }
   }
 
@@ -1385,6 +1418,7 @@ pub(crate) mod tests {
       direct_remote: None,
       server_name: "",
       dynamic_metadata: &none,
+      certificates: None,
     };
     for i in [
       input(&DestinationIpInput::default()),
@@ -1605,10 +1639,11 @@ pub(crate) mod tests {
       "metadata matcher has no value"
     );
     // The inputs Envoy's RBAC filter has that HCM v2 has not.
-    let san = "type.googleapis.com/envoy.extensions.matching.common_inputs.ssl.v3.UriSanInput";
+    let ns = "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.\
+              NetworkNamespaceInput";
     assert_eq!(
-      err(typed("san", san.to_string(), vec![]), is("x")),
-      format!("RBAC match tree input {san} is not supported yet")
+      err(typed("ns", ns.to_string(), vec![]), is("x")),
+      format!("RBAC match tree input {ns} is not supported yet")
     );
     // Dynamic metadata is an input of the RBAC filter's tree only.
     let m = list(
@@ -1616,6 +1651,47 @@ pub(crate) mod tests {
       None,
     );
     assert!(build_as(&m, Inputs::RouteTable).is_err());
+  }
+
+  #[test]
+  fn certificate_inputs() {
+    let none = Metadata::default();
+    let tls = Certificates {
+      peer_subject: "CN=client".to_string(),
+      peer_uri_sans: vec!["spiffe://a".to_string(), "spiffe://b".to_string()],
+      peer_dns_sans: vec!["a.example".to_string()],
+      ..Default::default()
+    };
+    let with = |certificates| Network {
+      certificates,
+      ..network("", &none)
+    };
+    let no_certificate = Certificates::default();
+    let (n, no_peer, plain) = (with(Some(&tls)), with(Some(&no_certificate)), with(None));
+    let matches = |i: TypedExtensionConfig, value: &str, network: &Network| {
+      rbac_matches(single(i, is(value)), &[], network)
+    };
+    assert!(matches(
+      input(&UriSanInput::default()),
+      "spiffe://a,spiffe://b",
+      &n
+    ));
+    assert!(matches(input(&DnsSanInput::default()), "a.example", &n));
+    assert!(matches(input(&SubjectInput::default()), "CN=client", &n));
+    // A TLS connection without a peer certificate has no data, which only an empty string
+    // matcher does not match.
+    for i in [
+      input(&UriSanInput::default()),
+      input(&DnsSanInput::default()),
+      input(&SubjectInput::default()),
+    ] {
+      assert!(!matches(i.clone(), "", &no_peer));
+      assert!(rbac_matches(not(single(i.clone(), is(""))), &[], &no_peer));
+      // On a connection that is not a TLS connection, the input is not available: neither the
+      // matcher nor its negation matches.
+      assert!(!matches(i.clone(), "", &plain));
+      assert!(!rbac_matches(not(single(i, is(""))), &[], &plain));
+    }
   }
 
   #[test]

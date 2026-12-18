@@ -520,6 +520,7 @@ pub fn mutate_request_headers<Id: AsRef<[u8]>>(
           direct_remote: conn.direct_remote,
           server_name: &conn.requested_server_name,
           dynamic_metadata: crate::metadata::empty(),
+          certificates: conn.certificates.as_deref(),
         }),
         response: None,
         request_missing: false,

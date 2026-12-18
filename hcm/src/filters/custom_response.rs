@@ -83,6 +83,7 @@ impl Config {
       direct_remote: info.direct_remote,
       server_name: info.requested_server_name,
       dynamic_metadata: cb.dynamic_metadata().unwrap_or(crate::metadata::empty()),
+      certificates: info.certificates,
     };
     let request = cb.headers(HeaderKind::RequestHeaders);
     let none = HeaderMap::new();

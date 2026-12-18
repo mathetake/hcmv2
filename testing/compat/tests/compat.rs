@@ -2374,6 +2374,14 @@ fn rbac_matcher_cases() -> Vec<Case> {
         get("/rbac/m/list", "x-client: ::ffff:192.0.2.7\r\n"),
       ],
     ),
+    // Without TLS, the certificate inputs are not available: the request matches none.
+    (
+      "rbac_matcher_certificate_inputs_without_tls",
+      ["uri", "dns", "subject", "not-uri", "empty-subject"]
+        .iter()
+        .map(|t| get("/rbac/m/tls", &format!("x-tls: {t}\r\n")))
+        .collect(),
+    ),
     (
       "rbac_matcher_network_inputs",
       vec![
@@ -10927,6 +10935,18 @@ fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ),
       vec![
         ("mtls_sanitize_set", vec![with_xfcc("By=spoofed")]),
+        (
+          "mtls_rbac_matcher_certificate_inputs",
+          ["uri", "dns", "subject", "not-uri", "empty-subject", "none"]
+            .iter()
+            .map(|t| {
+              req(
+                "/rbac/m/tls",
+                &format!("Host: rbac.example.com\r\nx-tls: {t}\r\n"),
+              )
+            })
+            .collect(),
+        ),
         (
           "mtls_tls_context_match",
           vec![req("/", "Host: tls.example.com\r\n")],

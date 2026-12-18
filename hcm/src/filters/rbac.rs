@@ -598,6 +598,7 @@ impl Tree {
       direct_remote: r.info.direct_remote,
       server_name: r.info.requested_server_name,
       dynamic_metadata: r.dynamic_metadata,
+      certificates: r.info.certificates,
     };
     let matched = self.tree.actions(match_tree::Data {
       headers: r.headers,

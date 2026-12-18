@@ -2646,6 +2646,26 @@ const ROUTE_CONFIG: &str = r#"route_config:
                   on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "net", action: ALLOW}}}
                 - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-net"}}, value_match: {exact: "2"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceIPInput}}, value_match: {exact: "10.1.2.3"}}}, {single_predicate: {input: {name: net, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourcePortInput}}, value_match: {exact: "0"}}}]}}
                   on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "forwarded", action: ALLOW}}}
+    - match: {prefix: "/rbac/m/tls"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rbac:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+          rbac:
+            matcher:
+              matcher_list:
+                matchers:
+                - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-tls"}}, value_match: {exact: "uri"}}}, {single_predicate: {input: {name: c, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.ssl.v3.UriSanInput}}, value_match: {exact: "spiffe://example.com/client"}}}]}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "uri", action: ALLOW}}}
+                - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-tls"}}, value_match: {exact: "dns"}}}, {single_predicate: {input: {name: c, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.ssl.v3.DnsSanInput}}, value_match: {exact: "client.example.com,alt.example.com"}}}]}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "dns", action: ALLOW}}}
+                - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-tls"}}, value_match: {exact: "subject"}}}, {single_predicate: {input: {name: c, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.ssl.v3.SubjectInput}}, value_match: {exact: "CN=client,O=hcmv2 compat"}}}]}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "subject", action: ALLOW}}}
+                - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-tls"}}, value_match: {exact: "not-uri"}}}, {not_matcher: {single_predicate: {input: {name: c, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.ssl.v3.UriSanInput}}, value_match: {exact: "spiffe://other"}}}}]}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "not-uri", action: ALLOW}}}
+                - predicate: {and_matcher: {predicate: [{single_predicate: {input: {name: h, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: "x-tls"}}, value_match: {exact: "empty-subject"}}}, {single_predicate: {input: {name: c, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.ssl.v3.SubjectInput}}, value_match: {exact: ""}}}]}}
+                  on_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "empty-subject", action: ALLOW}}}
+              on_no_match: {action: {name: a, typed_config: {"@type": type.googleapis.com/envoy.config.rbac.v3.Action, name: "default", action: DENY}}}
     - match: {prefix: "/rbac/m/meta"}
       route: {cluster: backend}
       typed_per_filter_config:
