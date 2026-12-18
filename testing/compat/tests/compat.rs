@@ -887,6 +887,26 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       ],
     ),
     (
+      "recreate_keeps_the_filter_state_of_the_request",
+      vec![
+        req(
+          "/",
+          &format!(
+            "{host}x-filter-state: kept\r\nx-filter-state-read: 1\r\nx-control: \
+             response:recreate\r\n"
+          ),
+        ),
+        req(
+          "/",
+          &format!(
+            "{host}x-filter-state: kept\r\nx-filter-state-read: 1\r\nx-control: \
+             request:recreate\r\n"
+          ),
+        ),
+        req("/", &format!("{host}x-filter-state-read: 1\r\n")),
+      ],
+    ),
+    (
       "recreate_before_the_request_ends",
       vec![Step::new(
         b"POST / HTTP/1.1\r\nHost: example.com\r\nx-control: request:recreate\r\ncontent-length: \

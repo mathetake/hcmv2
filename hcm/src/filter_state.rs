@@ -110,6 +110,17 @@ impl FilterState {
     true
   }
 
+  /// `recreateStream`: takes the entries the stream that takes this one's place starts with,
+  /// which are those of the request's life span. Those of the filter chain's stay, and go with
+  /// this stream.
+  pub fn take_for_recreated_stream(&mut self) -> FilterState {
+    let (kept, left) = std::mem::take(&mut self.entries)
+      .into_iter()
+      .partition(|(_, (_, life_span))| *life_span == LifeSpan::Request);
+    self.entries = left;
+    FilterState { entries: kept }
+  }
+
   /// The stream's own object under `key`.
   pub fn get(&self, key: &str) -> Option<&Object> {
     self.entries.get(key).map(|(o, _)| o)
@@ -178,6 +189,29 @@ mod tests {
   use super::*;
   use crate::downstream::tests::FakeConnection;
   use crate::downstream::{scoped, with_connection};
+
+  #[test]
+  fn a_recreated_stream_keeps_the_entries_of_the_request_s_life_span() {
+    let mut s = FilterState::default();
+    assert!(s.set("chain", Object::Bytes(b"1".to_vec()), LifeSpan::FilterChain));
+    assert!(s.set("request", Object::Bytes(b"2".to_vec()), LifeSpan::Request));
+    s.set_internal("internal", Arc::new(3u8));
+    let mut next = s.take_for_recreated_stream();
+    assert_eq!(next.bytes("request"), Some(b"2".to_vec()));
+    assert!(next.get("chain").is_none() && next.get("internal").is_none());
+    // What the first stream keeps goes with it.
+    assert_eq!(s.bytes("chain"), Some(b"1".to_vec()));
+    assert_eq!(s.internal::<u8>("internal"), Some(&3));
+    assert!(s.get("request").is_none());
+    // The entry is still of the request's life span, and a key that went is free.
+    assert!(!next.set(
+      "request",
+      Object::Bytes(b"4".to_vec()),
+      LifeSpan::FilterChain
+    ));
+    assert!(next.set("request", Object::Bytes(b"4".to_vec()), LifeSpan::Request));
+    assert!(next.set("chain", Object::Bytes(b"5".to_vec()), LifeSpan::Request));
+  }
 
   #[test]
   fn entries_keep_their_life_span() {

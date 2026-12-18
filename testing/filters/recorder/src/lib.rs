@@ -1089,12 +1089,11 @@ impl Recorder {
         },
         b"drain" => (cb.drain_connection_upon_completion)(envoy),
         b"recreate" => {
-          (cb.set_header)(
-            envoy,
-            REQUEST_HEADERS,
-            Buffer::of(b"x-control"),
-            Buffer::NULL,
-          );
+          // The stream that takes this one's place does not do the same, nor does it store what
+          // this one stored again: it shows what it was left.
+          for name in [&b"x-control"[..], b"x-filter-state"] {
+            (cb.set_header)(envoy, REQUEST_HEADERS, Buffer::of(name), Buffer::NULL);
+          }
           let mut logged = header_vector(&[(b":status", b"302"), (b"x-recreated", phase)]);
           let recreated = if phase == b"response" {
             (cb.recreate_stream)(envoy, logged.as_mut_ptr(), logged.len())

@@ -762,12 +762,13 @@ pub struct Connection {
 }
 
 /// `setFromForRecreateStream`: the start, the downstream timings and the bytes received, but not
-/// the trace reason.
-#[derive(Debug, Clone, Copy)]
+/// the trace reason. `recreateStream` also keeps the filter state of the request's life span.
+#[derive(Debug, Clone)]
 struct Inherited {
   start_ms: u64,
   timing: crate::format::Timing,
   bytes_received: u64,
+  filter_state: crate::filter_state::FilterState,
 }
 
 impl ActiveStream {
@@ -3012,10 +3013,11 @@ impl Connection {
       local_reply_config: self.shared.settings.local_reply.clone(),
       ..Default::default()
     };
-    if let Some(inherited) = self.inherited {
+    if let Some(inherited) = self.inherited.clone() {
       state.info.start_ms = inherited.start_ms;
       state.info.timing = inherited.timing;
       state.info.bytes_received = inherited.bytes_received;
+      state.info.filter_state = inherited.filter_state;
     }
     if route {
       state.set_routes(
@@ -5221,7 +5223,7 @@ impl Connection {
       self.charge_tracing(old.chain.state().info.trace_decision());
     }
     self.log_stream(&mut old);
-    let info = &old.chain.state().info;
+    let info = &mut old.chain.state_mut().info;
     let mut timing = info.timing;
     timing.reset_upstream();
     timing.end = None;
@@ -5229,6 +5231,7 @@ impl Connection {
       start_ms: info.start_ms,
       timing,
       bytes_received: info.bytes_received,
+      filter_state: info.filter_state.take_for_recreated_stream(),
     });
     self.cancel_streaming_shadows();
     self.stop_router_timers();
