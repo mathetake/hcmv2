@@ -205,13 +205,25 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
     client,
     upstream: {
       // An access log stream opens and sends its entries as they come, which races the requests
-      // to the backend: its lines are kept in their order, after the requests.
+      // to the backend: its lines are kept in their order, after the requests. The calls of the
+      // OpenTelemetry access logger come as its flush timer fires, so that only the first of each
+      // of their heads and resources is kept.
       let (mut requests, als): (Vec<String>, Vec<String>) = backend
         .take_requests()
         .iter()
         .map(|r| normalize_request(r))
-        .partition(|r| !r.starts_with("als ") && !r.contains(" /envoy.service.accesslog."));
-      requests.extend(als);
+        .partition(|r| {
+          !r.starts_with("als ")
+            && !r.starts_with("otel ")
+            && !r.contains(" /envoy.service.accesslog.")
+            && !r.contains(" /opentelemetry.proto.collector.")
+        });
+      for line in als {
+        let head = line.starts_with("otel resource") || line.contains(" /opentelemetry.");
+        if !head || !requests.contains(&line) {
+          requests.push(line);
+        }
+      }
       requests
     },
     spans: backend.take_traces(hcm),
@@ -5560,6 +5572,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(oauth2_cases())
     .chain(geoip_cases())
     .chain(grpc_access_log_cases())
+    .chain(open_telemetry_access_log_cases())
     .chain(module_secret_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -5704,7 +5717,12 @@ fn run_unit(
   cases: &[Case],
 ) -> (Vec<(&'static str, String)>, Vec<String>) {
   backend.expect_spans(additions.hcm.contains("envoy.tracers.zipkin"));
-  backend.expect_als(additions.access_logs.contains("HttpGrpcAccessLogConfig"));
+  backend.expect_als(
+    additions.access_logs.contains("HttpGrpcAccessLogConfig")
+      || additions
+        .access_logs
+        .contains("OpenTelemetryAccessLogConfig"),
+  );
   let envoy = Envoy::start_with(envoy_bin, modules, backend, additions);
   let mut failures = Vec::new();
   for (name, steps) in cases {
@@ -14081,6 +14099,70 @@ fn grpc_access_log_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           req("/z/x/3", &format!("{host}x-tag: t\r\n")),
           req("/z/x/3", host),
         ],
+      )],
+    ),
+  ]
+}
+
+fn open_telemetry_access_log_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  // An OpenTelemetry access log to the backend's collector, with `more` fields.
+  let otel = |more: &str| Additions {
+    access_logs: format!(
+      "- name: envoy.access_loggers.open_telemetry\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.access_loggers.open_telemetry.v3.\
+       OpenTelemetryAccessLogConfig\n    grpc_service: {{envoy_grpc: {{cluster_name: h2}}}}\n    \
+       log_name: otel\n    body: {{string_value: \"%REQ(:METHOD)% %REQ(:PATH)% %PROTOCOL% \
+       %RESPONSE_CODE% %RESPONSE_FLAGS% %UPSTREAM_CLUSTER% %REQ(x-missing)%\"}}\n    attributes: \
+       {{values: [{{key: code, value: {{string_value: \"%RESPONSE_CODE%\"}}}}, {{key: nested, \
+       value: {{kvlist_value: {{values: [{{key: ua, value: {{string_value: \
+       \"%REQ(USER-AGENT)%\"}}}}]}}}}}}, {{key: list, value: {{array_value: {{values: \
+       [{{string_value: a}}, {{string_value: \"%REQ(:AUTHORITY)%\"}}]}}}}}}]}}\n    \
+       resource_attributes: {{values: [{{key: cluster_name, value: {{string_value: \
+       cluster1}}}}]}}\n    custom_tags: [{{tag: lit, literal: {{value: v}}}}, {{tag: hdr, \
+       request_header: {{name: x-tag, default_value: d}}}}]\n{more}"
+    )
+    .leak(),
+    workers: 1,
+    ..Additions::default()
+  };
+  let host = "Host: example.com\r\n";
+  vec![
+    (
+      otel(""),
+      vec![
+        (
+          "otel_logs_a_request",
+          vec![req(
+            "/z/x/3",
+            &format!("{host}user-agent: ua\r\nx-tag: t\r\n"),
+          )],
+        ),
+        (
+          "otel_logs_requests_of_a_connection",
+          vec![req("/z/x/3", host), req("/z/x/4?q=1", host)],
+        ),
+        (
+          "otel_logs_a_request_without_a_route",
+          vec![req("/", "Host: noroute.example.com\r\n")],
+        ),
+        (
+          "otel_logs_an_http2_request",
+          vec![Step::h2(vec![
+            H2Request::get("/z/x/3").header("user-agent", "h2")
+          ])],
+        ),
+      ],
+    ),
+    (
+      otel(
+        "    max_formatted_value_length: 6\n    disable_builtin_labels: true\n    stat_prefix: p\n",
+      ),
+      vec![(
+        "otel_truncates_its_values",
+        vec![req(
+          "/z/x/3",
+          &format!("{host}user-agent: \u{e9}\u{e9}\u{e9}\u{e9}\r\n"),
+        )],
       )],
     ),
   ]

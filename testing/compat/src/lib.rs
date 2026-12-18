@@ -252,7 +252,7 @@ impl Backend {
       .lock()
       .unwrap()
       .iter()
-      .filter(|r| r.starts_with(b"als entry"))
+      .filter(|r| r.starts_with(b"als entry") || r.starts_with(b"otel record"))
       .count()
   }
 

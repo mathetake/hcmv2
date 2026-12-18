@@ -201,3 +201,128 @@ fn common(c: &AccessLogCommon) -> String {
     masked_request_id(&c.stream_id),
   )
 }
+
+pub(crate) const EXPORT_LOGS: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+
+/// `opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest`.
+mod otlp {
+  use envoy_types::pb::opentelemetry::proto::common::v1::{AnyValue, KeyValue};
+
+  #[derive(Clone, PartialEq, prost::Message)]
+  pub struct Request {
+    #[prost(message, repeated, tag = "1")]
+    pub resource_logs: Vec<ResourceLogs>,
+  }
+
+  #[derive(Clone, PartialEq, prost::Message)]
+  pub struct ResourceLogs {
+    #[prost(message, optional, tag = "1")]
+    pub resource: Option<Resource>,
+    #[prost(message, repeated, tag = "2")]
+    pub scope_logs: Vec<ScopeLogs>,
+    #[prost(string, tag = "3")]
+    pub schema_url: String,
+  }
+
+  #[derive(Clone, PartialEq, prost::Message)]
+  pub struct Resource {
+    #[prost(message, repeated, tag = "1")]
+    pub attributes: Vec<KeyValue>,
+  }
+
+  #[derive(Clone, PartialEq, prost::Message)]
+  pub struct ScopeLogs {
+    #[prost(message, repeated, tag = "2")]
+    pub log_records: Vec<LogRecord>,
+  }
+
+  #[derive(Clone, PartialEq, prost::Message)]
+  pub struct LogRecord {
+    #[prost(fixed64, tag = "1")]
+    pub time_unix_nano: u64,
+    #[prost(fixed64, tag = "11")]
+    pub observed_time_unix_nano: u64,
+    #[prost(int32, tag = "2")]
+    pub severity_number: i32,
+    #[prost(string, tag = "3")]
+    pub severity_text: String,
+    #[prost(message, optional, tag = "5")]
+    pub body: Option<AnyValue>,
+    #[prost(message, repeated, tag = "6")]
+    pub attributes: Vec<KeyValue>,
+    #[prost(fixed32, tag = "8")]
+    pub flags: u32,
+    #[prost(bytes = "vec", tag = "9")]
+    pub trace_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "10")]
+    pub span_id: Vec<u8>,
+  }
+}
+
+/// A value of OpenTelemetry's, as text.
+fn otel_value(v: &Option<envoy_types::pb::opentelemetry::proto::common::v1::AnyValue>) -> String {
+  use envoy_types::pb::opentelemetry::proto::common::v1::any_value::Value;
+  match v.as_ref().and_then(|v| v.value.as_ref()) {
+    Some(Value::StringValue(s)) => format!("{s:?}"),
+    Some(Value::KvlistValue(l)) => format!("{{{}}}", otel_attributes(&l.values, false)),
+    Some(Value::ArrayValue(a)) => format!(
+      "[{}]",
+      a.values
+        .iter()
+        .map(|v| otel_value(&Some(v.clone())))
+        .collect::<Vec<_>>()
+        .join(", ")
+    ),
+    Some(other) => format!("{other:?}"),
+    None => "none".to_string(),
+  }
+}
+
+/// Attributes as text, sorted by their keys if `sort`.
+fn otel_attributes(
+  kvs: &[envoy_types::pb::opentelemetry::proto::common::v1::KeyValue],
+  sort: bool,
+) -> String {
+  let mut kvs: Vec<String> = kvs
+    .iter()
+    .map(|kv| format!("{}={}", kv.key, otel_value(&kv.value)))
+    .collect();
+  if sort {
+    kvs.sort();
+  }
+  kvs.join(", ")
+}
+
+/// The lines of an `Export` call of the OpenTelemetry access logger: its resource, and each of its
+/// records, with the start time only present or not. A record's attributes are sorted, as Envoy
+/// adds the custom tags in the order of a map.
+pub(crate) fn export(framed: &[u8]) -> Vec<String> {
+  let Ok(r) = otlp::Request::decode(framed.get(5 ..).unwrap_or_default()) else {
+    return vec!["otel request that does not decode".to_string()];
+  };
+  let mut lines = Vec::new();
+  for logs in &r.resource_logs {
+    lines.push(format!(
+      "otel resource [{}] schema={:?} scopes={}",
+      otel_attributes(&logs.resource.clone().unwrap_or_default().attributes, false),
+      logs.schema_url,
+      logs.scope_logs.len()
+    ));
+    for record in logs.scope_logs.iter().flat_map(|s| &s.log_records) {
+      lines.push(format!(
+        "otel record time={} observed={} severity={} {:?} flags={} body={} attributes=[{}] \
+         trace={} span={}",
+        record.time_unix_nano > 0,
+        record.observed_time_unix_nano,
+        record.severity_number,
+        record.severity_text,
+        record.flags,
+        otel_value(&record.body),
+        otel_attributes(&record.attributes, true),
+        record.trace_id.len(),
+        record.span_id.len(),
+      ));
+    }
+  }
+  lines
+}

@@ -3,6 +3,7 @@
 pub mod filter;
 pub mod grpc;
 pub mod http_grpc;
+pub mod open_telemetry;
 
 use crate::format::{Context, Format, Formatter};
 use envoy_types::pb::envoy::config::accesslog::v3::access_log::ConfigType;
@@ -13,6 +14,7 @@ use envoy_types::pb::envoy::extensions::access_loggers::grpc::v3::{
   HttpGrpcAccessLogConfig,
   TcpGrpcAccessLogConfig,
 };
+use envoy_types::pb::envoy::extensions::access_loggers::open_telemetry::v3 as otel;
 use envoy_types::pb::envoy::extensions::access_loggers::stream::v3::{
   stderr_access_log,
   stdout_access_log,
@@ -20,6 +22,7 @@ use envoy_types::pb::envoy::extensions::access_loggers::stream::v3::{
   StdoutAccessLog,
 };
 use filter::Filter;
+use otel::OpenTelemetryAccessLogConfig;
 use prost::{Message, Name};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -50,6 +53,7 @@ pub enum Output {
   Text(Formatter, Destination),
   HttpGrpc(Box<HttpGrpcAccessLogConfig>),
   TcpGrpc(Box<TcpGrpcAccessLogConfig>),
+  OpenTelemetry(Box<OpenTelemetryAccessLogConfig>, open_telemetry::Newer),
 }
 
 /// An entry of `access_log`.
@@ -61,6 +65,7 @@ pub struct AccessLog {
 enum Written {
   Text(Formatter, Sink),
   Grpc(http_grpc::GrpcLog),
+  OpenTelemetry(open_telemetry::OpenTelemetry),
 }
 
 impl std::fmt::Debug for AccessLog {
@@ -78,18 +83,21 @@ impl AccessLog {
     let (filter, output) = parse(config)?;
     let output = match output {
       Output::Text(formatter, destination) => Written::Text(formatter, Sink::open(&destination)?),
-      Output::HttpGrpc(_) | Output::TcpGrpc(_) => {
+      Output::HttpGrpc(_) | Output::TcpGrpc(_) | Output::OpenTelemetry(..) => {
         let Some(threads) = crate::config_env::threads() else {
           return Err(format!(
             "access log '{}' needs the threads of the network filter's configuration",
             config.name
           ));
         };
-        Written::Grpc(match output {
-          Output::HttpGrpc(c) => http_grpc::GrpcLog::http(&c, threads)?,
-          Output::TcpGrpc(c) => http_grpc::GrpcLog::tcp(&c, threads)?,
+        match output {
+          Output::HttpGrpc(c) => Written::Grpc(http_grpc::GrpcLog::http(&c, threads)?),
+          Output::TcpGrpc(c) => Written::Grpc(http_grpc::GrpcLog::tcp(&c, threads)?),
+          Output::OpenTelemetry(c, newer) => {
+            Written::OpenTelemetry(open_telemetry::OpenTelemetry::new(&c, &newer, threads)?)
+          },
           Output::Text(..) => unreachable!(),
-        })
+        }
       },
     };
     Ok(Self { filter, output })
@@ -112,6 +120,7 @@ impl AccessLog {
   pub fn grpc_logger(&self) -> Option<&Arc<grpc::Logger>> {
     match &self.output {
       Written::Grpc(l) => Some(l.logger()),
+      Written::OpenTelemetry(l) => Some(l.logger()),
       Written::Text(..) => None,
     }
   }
@@ -132,6 +141,7 @@ impl AccessLog {
         sink.write(line);
       },
       Written::Grpc(l) => l.log(ctx),
+      Written::OpenTelemetry(l) => l.log(ctx),
     }
   }
 }
@@ -215,6 +225,12 @@ pub fn parse(config: &AccessLogConfig) -> Result<(Option<Filter>, Output), Strin
       let c = TcpGrpcAccessLogConfig::decode(&any.value[..]).map_err(decode_error)?;
       http_grpc::check_tcp(&c)?;
       Output::TcpGrpc(Box::new(c))
+    },
+    t if t == OpenTelemetryAccessLogConfig::type_url() => {
+      let c = OpenTelemetryAccessLogConfig::decode(&any.value[..]).map_err(decode_error)?;
+      let newer = open_telemetry::Newer::decode(&any.value[..]).map_err(decode_error)?;
+      open_telemetry::check(&c)?;
+      Output::OpenTelemetry(Box::new(c), newer)
     },
     t => {
       return Err(format!(

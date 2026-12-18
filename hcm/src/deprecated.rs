@@ -17,6 +17,7 @@ use envoy_types::pb::envoy::config::route::v3::rate_limit::action::ActionSpecifi
 use envoy_types::pb::envoy::config::route::v3::{HeaderMatcher, Route, RouteAction, VirtualHost};
 use envoy_types::pb::envoy::extensions::access_loggers::file::v3::file_access_log::AccessLogFormat;
 use envoy_types::pb::envoy::extensions::access_loggers::file::v3::FileAccessLog;
+use envoy_types::pb::envoy::extensions::access_loggers::open_telemetry::v3 as otel;
 use envoy_types::pb::envoy::extensions::filters::http::compressor::v3::Compressor;
 use envoy_types::pb::envoy::extensions::filters::http::dynamic_modules::v3 as modules;
 use envoy_types::pb::envoy::extensions::filters::http::ext_authz::v3::ext_authz::Services;
@@ -34,6 +35,7 @@ use envoy_types::pb::envoy::r#type::matcher::v3::RegexMatcher;
 use envoy_types::pb::envoy::service::auth::v3::{DeniedHttpResponse, OkHttpResponse};
 use envoy_types::pb::xds::r#type::v3::cel_expression::ExprSpecifier;
 use envoy_types::pb::xds::r#type::v3::CelExpression;
+use otel::OpenTelemetryAccessLogConfig;
 
 /// The router's `start_child_span`, which the HCM's `tracing.spawn_upstream_span` replaces.
 pub fn router(r: &Router) -> Result<(), String> {
@@ -199,6 +201,14 @@ pub fn file_access_log(c: &FileAccessLog) -> Result<(), String> {
   Err(unsupported(&format!(
     "envoy.extensions.access_loggers.file.v3.FileAccessLog.{field}"
   )))
+}
+
+/// The OpenTelemetry access log's `common_config`, which `grpc_service` and its own fields replace.
+pub fn open_telemetry_access_log(c: &OpenTelemetryAccessLogConfig) -> Result<(), String> {
+  reject(&[(
+    "envoy.extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig.common_config",
+    c.common_config.is_some(),
+  )])
 }
 
 /// The `dynamic_metadata` action, which `metadata` replaces.
@@ -801,5 +811,20 @@ mod tests {
 
     assert!(is_api_v2(testing::API_V2));
     assert!(!is_api_v2(ApiVersion::V3 as i32) && !is_api_v2(ApiVersion::Auto as i32));
+
+    assert_eq!(
+      open_telemetry_access_log(&with(|c: &mut OpenTelemetryAccessLogConfig| {
+        c.common_config = Some(Default::default())
+      })),
+      Err(
+        "envoy.extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig.\
+         common_config is deprecated and HCM v2 does not support it"
+          .to_string()
+      )
+    );
+    assert_eq!(
+      open_telemetry_access_log(&OpenTelemetryAccessLogConfig::default()),
+      Ok(())
+    );
   }
 }

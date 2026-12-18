@@ -313,6 +313,24 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         continue;
       };
       let mut raw = std::mem::take(&mut r.raw);
+      // An `Export` of the OpenTelemetry access logger: each record is logged on its own, as
+      // how they are batched depends on when the logger's flush timer fires.
+      if r.path == als::EXPORT_LOGS {
+        let lines = als::export(&r.body);
+        let mut log = log.lock().unwrap();
+        log.push(raw);
+        log.extend(lines.into_iter().map(String::into_bytes));
+        drop(log);
+        let grpc = ("content-type", "application/grpc");
+        if let Ok(mut send) = respond.send_response(response(200, &[grpc]), false) {
+          let _ = send.send_data(framed(&[]), false);
+          let mut t = http::HeaderMap::new();
+          t.insert("grpc-status", http::HeaderValue::from_static("0"));
+          let _ = send.send_trailers(t);
+          sending.push(send);
+        }
+        continue;
+      }
       let grpc_service = match r.path.as_str() {
         authz::CHECK => Some(authz::check as fn(&[u8]) -> (String, Answer)),
         rls::SHOULD_RATE_LIMIT => Some(rls::should_rate_limit as fn(&[u8]) -> (String, Answer)),

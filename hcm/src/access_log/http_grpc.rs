@@ -67,6 +67,11 @@ pub fn set_local_node(node: Vec<u8>) {
   let _ = LOCAL_NODE.set(node);
 }
 
+/// The server's node, serialized, once it is set.
+pub fn local_node() -> &'static [u8] {
+  LOCAL_NODE.get().map_or(&[][..], Vec::as_slice)
+}
+
 fn invalid(message: &str, field: &str, reason: &str) -> String {
   format!("{message}ValidationError.{field}: {reason}")
 }
@@ -185,11 +190,7 @@ impl CommonProperties {
 /// are field `entries_field` of its messages.
 fn settings(c: &CommonGrpcAccessLogConfig, entries_field: u32) -> Settings {
   let mut identifier = Vec::new();
-  put_bytes(
-    &mut identifier,
-    1,
-    LOCAL_NODE.get().map_or(&[][..], Vec::as_slice),
-  );
+  put_bytes(&mut identifier, 1, local_node());
   if !c.log_name.is_empty() {
     put_bytes(&mut identifier, 2, c.log_name.as_bytes());
   }

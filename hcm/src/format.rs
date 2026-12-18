@@ -618,7 +618,11 @@ impl Format {
   }
 
   /// [`Format::parse_bytes`] with the commands that the format's `formatters` add.
-  fn parse_with(format: &[u8], omit_empty_values: bool, c: &Commands) -> Result<Self, String> {
+  pub(crate) fn parse_with(
+    format: &[u8],
+    omit_empty_values: bool,
+    c: &Commands,
+  ) -> Result<Self, String> {
     Ok(Self {
       pieces: parse(format, c)?,
       omit_empty_values,
@@ -686,7 +690,7 @@ pub(crate) struct Commands {
 
 impl Commands {
   /// `SubstitutionFormatStringUtils::parseFormatters`.
-  fn new(formatters: &[TypedExtensionConfig]) -> Result<Self, String> {
+  pub(crate) fn new(formatters: &[TypedExtensionConfig]) -> Result<Self, String> {
     use envoy_types::pb::envoy::extensions::formatter::cel::v3::Cel;
     use envoy_types::pb::envoy::extensions::formatter::metadata::v3::Metadata;
     use envoy_types::pb::envoy::extensions::formatter::req_without_query::v3::ReqWithoutQuery;
