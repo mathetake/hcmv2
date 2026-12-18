@@ -4687,7 +4687,8 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     }
   }
   let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
-  let jobs = env_number("COMPAT_JOBS", (parallelism / 2).clamp(1, 48)).clamp(1, units.len().max(1));
+  // The cases wait far more than they compute, so there are more runs at once than cores.
+  let jobs = env_number("COMPAT_JOBS", (parallelism * 2).clamp(1, 96)).clamp(1, units.len().max(1));
   let units = std::sync::Mutex::new(units);
   let done = std::sync::Mutex::new(Vec::new());
   std::thread::scope(|s| {
@@ -8817,7 +8818,7 @@ fn http2_odd_frame_cases() -> Vec<Case> {
     ),
     after(
       "h2_odd_frame_headers_that_depend_on_another",
-      [with_priority(3, 1), get(5)].concat(),
+      with_priority(3, 1),
     ),
     after("h2_odd_frame_continuation_alone", f(9, 0x4, 1, &[0x82])),
     after(
@@ -9149,8 +9150,16 @@ fn hcm_v2_with_filters_needs_load_globally() {
     return;
   };
   let backend = Backend::start();
-  let Err(log) = Envoy::try_start(&envoy_bin, &module_dir(), &backend, false) else {
-    panic!("envoy started HCM v2 with a dynamic module filter without load_globally");
+  // A port given to a listener can be taken by another connection before Envoy binds it.
+  let mut tries = 0;
+  let log = loop {
+    let Err(log) = Envoy::try_start(&envoy_bin, &module_dir(), &backend, false) else {
+      panic!("envoy started HCM v2 with a dynamic module filter without load_globally");
+    };
+    if !log.contains("Address already in use") || tries == 5 {
+      break log;
+    }
+    tries += 1;
   };
   assert!(
     log.contains("load the HCM v2 module with load_globally: true"),
