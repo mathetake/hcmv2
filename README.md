@@ -173,7 +173,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | Bandwidth limit | `envoy.filters.http.bandwidth_limit` | |
 | Basic auth | `envoy.filters.http.basic_auth` | |
 | Buffer | `envoy.filters.http.buffer` | |
-| Compressor | `envoy.filters.http.compressor` | gzip and Brotli |
+| Compressor | `envoy.filters.http.compressor` | gzip, Brotli and Zstandard |
 | CORS | `envoy.filters.http.cors` | |
 | Credential injector | `envoy.filters.http.credential_injector` | A generic secret, static or over SDS |
 | CSRF | `envoy.filters.http.csrf` | |

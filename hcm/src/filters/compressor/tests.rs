@@ -1280,12 +1280,13 @@ fn a_configuration_that_envoy_rejects_is_rejected() {
   let e = error(gzip(|c| {
     let library = c.compressor_library.as_mut().unwrap();
     library.typed_config.as_mut().unwrap().type_url =
-      "type.googleapis.com/envoy.extensions.compression.zstd.compressor.v3.Zstd".to_string();
+      "type.googleapis.com/envoy.extensions.compression.qatzstd.compressor.v3alpha.Qatzstd"
+        .to_string();
   }));
   assert_eq!(
     e,
     "Didn't find a registered implementation for type: \
-     'envoy.extensions.compression.zstd.compressor.v3.Zstd'"
+     'envoy.extensions.compression.qatzstd.compressor.v3alpha.Qatzstd'"
   );
 }
 
@@ -1372,13 +1373,14 @@ fn a_route_s_configuration_that_envoy_rejects_is_rejected() {
         |o: &mut CompressorOverrides| {
           let mut library = gzip_config(|_| {});
           library.typed_config.as_mut().unwrap().type_url =
-            "type.googleapis.com/envoy.extensions.compression.zstd.compressor.v3.Zstd".to_string();
+            "type.googleapis.com/envoy.extensions.compression.qatzstd.compressor.v3alpha.Qatzstd"
+              .to_string();
           o.compressor_library = Some(library);
         },
       )));
     }),
     "Didn't find a registered implementation for per-route compressor type: \
-     'envoy.extensions.compression.zstd.compressor.v3.Zstd'"
+     'envoy.extensions.compression.qatzstd.compressor.v3alpha.Qatzstd'"
   );
 }
 

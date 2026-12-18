@@ -5714,6 +5714,7 @@ fn run_unit(
       "connect_upstream_closes",
     ]
     .contains(&kind)
+      || kind.starts_with("compressor_zstd_big")
     {
       for v in [&mut v1, &mut v2] {
         for t in &mut v.trace {
@@ -7886,11 +7887,173 @@ fn compressor_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ],
     ),
   ];
+  // Zstandard after the two others, as Envoy Gateway orders them, and for requests too.
+  const ZSTD: &str = "zstd.compressor.v3.Zstd";
+  let zstd = Additions {
+    filters: format!(
+      "{}{}{}",
+      compressor_filter("br", "brlib", BROTLI, ""),
+      compressor_filter("gz", "gzlib", GZIP, ""),
+      compressor_filter(
+        "zs",
+        "zslib",
+        ZSTD,
+        "    request_direction_config:\n      common_config:\n        min_content_length: 50\n"
+      ),
+    )
+    .leak(),
+    routes: compressor_routes(&[
+      ("zs-off", "{zs: {@PER_ROUTE, disabled: true}}"),
+      (
+        "gz-zs",
+        "{gz: {@PER_ROUTE, overrides: {compressor_library: {name: other, typed_config: \
+         {\"@type\": type.googleapis.com/envoy.extensions.compression.zstd.compressor.v3.Zstd, \
+         compression_level: 19, enable_checksum: true, strategy: BTULTRA2, chunk_size: 4096}}}}}",
+      ),
+    ])
+    .leak(),
+    ..Additions::default()
+  };
+  let zs = "accept-encoding: zstd\r\n";
+  let plain = "content-type: text/plain\r\n";
+  let zstd_cases: Vec<Case> = vec![
+    (
+      "compressor_zstd_an_accepted_encoding",
+      vec![
+        accepting("zstd"),
+        accepting("zstd, gzip, br"),
+        accepting("gzip;q=0.5, zstd"),
+        accepting("zstd;q=0.2, br"),
+        accepting("*"),
+        accepting("ZSTD"),
+        accepting("zstd;q=0, *"),
+        accepting("zstd;q=0"),
+      ],
+    ),
+    (
+      "compressor_zstd_bodies_of_every_size",
+      vec![
+        z("/z/plain/29", zs, text),
+        z("/z/plain/30", zs, text),
+        z("/z/plain/4096", zs, text),
+        z("/z/chunked-gap/5000", zs, text),
+        z("/z/trailers/1000", zs, text),
+        z("/z/chunked/0", zs, text),
+      ],
+    ),
+    // Bodies of more than one of Zstandard's blocks, and than a compressor writes out at a time.
+    (
+      "compressor_zstd_big_bodies",
+      vec![
+        z("/z/plain/300000", zs, text),
+        z("/z/chunked/300000", zs, text),
+        z("/z/plain/300000", &format!("{zs}x-r: gz-zs\r\n"), text),
+      ],
+    ),
+    (
+      "compressor_zstd_by_route",
+      vec![
+        z("/z/plain/200", &format!("{zs}x-r: zs-off\r\n"), text),
+        z(
+          "/z/plain/200",
+          "accept-encoding: zstd, gzip\r\nx-r: zs-off\r\n",
+          text,
+        ),
+        z(
+          "/z/plain/200",
+          "accept-encoding: gzip\r\nx-r: gz-zs\r\n",
+          text,
+        ),
+        z("/z/plain/200", &format!("{zs}x-r: gz-zs\r\n"), text),
+        z("/z/chunked-gap/5000", &format!("{zs}x-r: gz-zs\r\n"), text),
+      ],
+    ),
+    (
+      "compressor_zstd_requests",
+      vec![
+        sized(plain, &body),
+        sized(plain, &body[.. 49]),
+        chunked(plain, &[&body, "more of the body", &body], ""),
+        chunked(plain, &[&body], "x-trailer: 1\r\n"),
+        chunked(plain, &[], ""),
+      ],
+    ),
+    (
+      "compressor_zstd_big_requests",
+      vec![
+        sized(plain, &body.repeat(3000)),
+        chunked(plain, &[&body.repeat(1500), &body.repeat(1500)], ""),
+      ],
+    ),
+    (
+      "compressor_zstd_over_http2",
+      vec![
+        Step::h2(vec![h2z("/z/plain/200", "zstd")]),
+        Step::h2(vec![h2z("/z/trailers/300", "zstd")]),
+        Step::h2(vec![h2z("/z/plain/200", "zstd, gzip")]),
+        Step::h2(vec![h2_post(&body, &[])]),
+        Step::h2(vec![h2_post(&body, &[("x-trailer", "1")])]),
+      ],
+    ),
+    (
+      "compressor_zstd_big_bodies_over_http2",
+      vec![
+        Step::h2(vec![h2z("/z/chunked/300000", "zstd")]),
+        Step::h2(vec![h2_post(&body.repeat(3000), &[("x-trailer", "1")])]),
+      ],
+    ),
+  ];
+  // Zstandard with every setting and a dictionary, which the frames of the bodies name.
+  let dictionary = {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(coding::dictionary())
+  };
+  let zstd_dictionary = Additions {
+    filters: compressor_filter(
+      "zs",
+      "zslib",
+      &format!(
+        "{ZSTD}, compression_level: 7, enable_checksum: true, strategy: LAZY2, chunk_size: 65536, \
+         dictionary: {{inline_bytes: {dictionary}}}"
+      ),
+      "",
+    )
+    .leak(),
+    ..Additions::default()
+  };
+  let dictionary_cases: Vec<Case> = vec![
+    (
+      "compressor_zstd_with_a_dictionary",
+      vec![
+        accepting("zstd"),
+        z("/z/chunked-gap/5000", zs, text),
+        z("/z/trailers/1000", zs, text),
+        accepting("gzip"),
+      ],
+    ),
+    (
+      "compressor_zstd_with_a_dictionary_over_http2",
+      vec![Step::h2(vec![h2z("/z/plain/200", "zstd")])],
+    ),
+    (
+      "compressor_zstd_big_bodies_with_a_dictionary",
+      vec![
+        z("/z/plain/300000", zs, text),
+        z("/z/chunked/300000", zs, text),
+      ],
+    ),
+    (
+      "compressor_zstd_big_bodies_with_a_dictionary_over_http2",
+      vec![Step::h2(vec![h2z("/z/chunked/300000", "zstd")])],
+    ),
+  ];
   vec![
     (defaults, default_cases),
     (settings, setting_cases),
     (status, status_cases),
     (choosy, choosy_cases),
+    (zstd, zstd_cases),
+    (zstd_dictionary, dictionary_cases),
   ]
 }
 

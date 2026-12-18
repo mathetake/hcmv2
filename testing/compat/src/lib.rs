@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod authz;
-mod coding;
+pub mod coding;
 mod extproc;
 mod h2client;
 mod h2min;

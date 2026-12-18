@@ -933,6 +933,7 @@ fn settings() -> Vec<Setting> {
   for (name, library, encoding) in [
     ("compressor_gzip_8k", "gzip.compressor.v3.Gzip", "gzip"),
     ("compressor_brotli_8k", "brotli.compressor.v3.Brotli", "br"),
+    ("compressor_zstd_8k", "zstd.compressor.v3.Zstd", "zstd"),
   ] {
     out.push(Setting {
       name,

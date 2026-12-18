@@ -27,6 +27,7 @@ bytes = { workspace = true }
 smallvec = { workspace = true }
 zlib-rs = { workspace = true }
 brotli = { workspace = true }
+zstd-safe = { workspace = true }
 pprof = { workspace = true, optional = true }
 
 [features]
@@ -35,5 +36,6 @@ profile = ["dep:pprof"]
 
 [dev-dependencies]
 h2 = { workspace = true }
+zstd-safe = { workspace = true, features = ["zdict_builder"] }
 pprof = { workspace = true }
 tokio = { workspace = true }
