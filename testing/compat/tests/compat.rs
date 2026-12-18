@@ -12,6 +12,8 @@ struct Observation {
   upstream: Vec<String>,
   trace: Vec<String>,
   access_log: Vec<String>,
+  /// The traces reported to the Zipkin collector, each as the tree of its spans.
+  spans: Vec<String>,
   /// How the recorder's counters and gauges changed.
   stats: Vec<String>,
   /// How the HCM's counters and gauges changed, of those HCM v2 keeps.
@@ -63,6 +65,10 @@ fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i
   let mut stats = envoy.stats("cluster.");
   stats.retain(|name, _| {
     let leaf = name.rsplit('.').next().unwrap_or(name);
+    // The tracers report their spans to the collector when they like.
+    if name.starts_with("cluster.collector.") {
+      return false;
+    }
     (leaf.starts_with("upstream_rq_")
       && !leaf.starts_with("upstream_rq_pending_")
       && !POOL.contains(&leaf))
@@ -111,6 +117,7 @@ fn changes(
 
 fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observation {
   backend.take_requests();
+  backend.take_traces(hcm);
   envoy.take_traces(hcm);
   envoy.take_access_logs(hcm);
   let stats = envoy.stats(RECORDER_STATS);
@@ -142,6 +149,17 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
     std::thread::sleep(Duration::from_millis(10));
     hcm_after = hcm_stats(envoy, hcm);
   }
+  // Spans are reported once their streams are done, each in a request of its own.
+  if backend.spans_expected() {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (mut reports, mut since) = (backend.span_reports(), Instant::now());
+    while since.elapsed() < Duration::from_millis(150) && Instant::now() < deadline {
+      std::thread::sleep(Duration::from_millis(10));
+      if backend.span_reports() != reports {
+        (reports, since) = (backend.span_reports(), Instant::now());
+      }
+    }
+  }
   Observation {
     client,
     upstream: backend
@@ -149,6 +167,7 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
       .iter()
       .map(|r| normalize_request(r))
       .collect(),
+    spans: backend.take_traces(hcm),
     trace: envoy.take_traces(hcm),
     access_log: envoy.take_access_logs(hcm),
     stats: changes(&stats, &envoy.stats(RECORDER_STATS)),
@@ -5408,6 +5427,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(upstream_http2_reuse_cases())
     .chain(overload_cases())
     .chain(tracing_cases())
+    .chain(span_cases())
     .chain(keepalive_cases())
     .chain(flood_cases())
     .chain(outbound_flood_cases())
@@ -5522,6 +5542,42 @@ fn env_number(name: &str, default: usize) -> usize {
     .unwrap_or(default)
 }
 
+/// The IDs a tracer makes up differ from one request to the next: each is named by when it first
+/// shows, in the upstream requests and then in the access logs.
+fn mask_trace_ids(v: &mut Observation) {
+  let mut ids: Vec<String> = Vec::new();
+  let mut note = |id: &str| {
+    if id.len() >= 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !ids.iter().any(|i| i == id) {
+      ids.push(id.to_string());
+    }
+  };
+  for request in &v.upstream {
+    for line in request.split("\r\n") {
+      for name in ["x-b3-traceid: ", "x-b3-spanid: ", "x-b3-parentspanid: "] {
+        if let Some(id) = line.strip_prefix(name) {
+          note(id);
+        }
+      }
+    }
+  }
+  for line in &v.access_log {
+    for word in line.split(' ') {
+      for name in ["tid=", "sid="] {
+        if let Some(id) = word.strip_prefix(name) {
+          note(id);
+        }
+      }
+    }
+  }
+  for (n, id) in ids.iter().enumerate() {
+    let masked = format!("<id {}>", n + 1);
+    let texts = v.upstream.iter_mut().chain(&mut v.access_log);
+    for text in texts.chain(&mut v.trace) {
+      *text = text.replace(id, &masked);
+    }
+  }
+}
+
 /// Runs `cases` on an Envoy of their own, and returns how they differ and Envoy's complaints if
 /// they do.
 fn run_unit(
@@ -5531,12 +5587,17 @@ fn run_unit(
   additions: Additions<'static>,
   cases: &[Case],
 ) -> (Vec<(&'static str, String)>, Vec<String>) {
+  backend.expect_spans(additions.hcm.contains("envoy.tracers.zipkin"));
   let envoy = Envoy::start_with(envoy_bin, modules, backend, additions);
   let mut failures = Vec::new();
   for (name, steps) in cases {
     let name = *name;
     let mut v1 = observe(&envoy, backend, Hcm::V1, steps);
     let mut v2 = observe(&envoy, backend, Hcm::V2, steps);
+    if backend.spans_expected() {
+      mask_trace_ids(&mut v1);
+      mask_trace_ids(&mut v2);
+    }
     let kind = name.strip_prefix("rds_").unwrap_or(name);
     if kind.starts_with("ip_detection_append")
       || kind == "add_user_agent_edge"
@@ -7998,6 +8059,212 @@ fn flush_timeout_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         .h2_window(10)
         .h2_timeout(Duration::from_millis(500))],
       )],
+    ),
+  ]
+}
+
+/// A Zipkin tracer that reports to the backend's collector, each span as it ends.
+const ZIPKIN: &str = "  provider:
+    name: envoy.tracers.zipkin
+    typed_config:
+      \"@type\": type.googleapis.com/envoy.config.trace.v3.ZipkinConfig
+      collector_cluster: collector
+      collector_endpoint: /spans/STAT_PREFIX
+      collector_endpoint_version: HTTP_JSON
+";
+
+/// The spans reported to a tracer.
+fn span_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  fn spans(tracing: &str) -> Additions<'static> {
+    Additions {
+      hcm: format!("tracing:\n{ZIPKIN}{tracing}").leak(),
+      runtime: "{tracing.zipkin.min_flush_spans: 1}",
+      ..Additions::default()
+    }
+  }
+  let at = |path: &str, extra: &str| req(path, &format!("Host: tracing.example.com\r\n{extra}"));
+  let retried = |path: &str| req(path, "Host: retries.example.com\r\n");
+  let h2 = |path: &str, extra: &[(&str, &str)]| {
+    let mut r = H2Request {
+      authority: "tracing.example.com".to_string(),
+      ..H2Request::get(path)
+    };
+    for (k, v) in extra {
+      r = r.header(k, v);
+    }
+    Step::h2(vec![r])
+  };
+  let b3 = "x-b3-traceid: 00000000000000aa\r\nx-b3-spanid: 00000000000000bb\r\nx-b3-sampled: 1\r\n";
+  let cases = || -> Vec<Case> {
+    vec![
+      ("spans_of_a_request", vec![at("/", "")]),
+      (
+        "spans_of_requests_one_after_another",
+        vec![at("/1?q=1", "user-agent: compat\r\n"), at("/2", "")],
+      ),
+      (
+        "spans_with_a_client_trace_id",
+        vec![at("/", "x-client-trace-id: abc\r\n")],
+      ),
+      (
+        "spans_with_a_downstream_cluster",
+        vec![at(
+          "/",
+          "x-forwarded-for: 10.0.0.1\r\nx-envoy-downstream-service-cluster: front\r\n",
+        )],
+      ),
+      ("spans_under_a_trace_of_the_client", vec![at("/", b3)]),
+      (
+        "spans_the_client_does_not_sample",
+        vec![at(
+          "/",
+          "x-b3-traceid: 00000000000000aa\r\nx-b3-spanid: 00000000000000bb\r\nx-b3-sampled: 0\r\n",
+        )],
+      ),
+      (
+        "spans_decorated",
+        vec![at("/decorated", ""), at("/quiet", ""), at("/named", "")],
+      ),
+      (
+        "spans_named_by_the_client",
+        vec![at(
+          "/decorated",
+          "x-envoy-decorator-operation: client-op\r\n",
+        )],
+      ),
+      ("spans_of_a_direct_response", vec![at("/direct", "")]),
+      ("spans_not_sampled", vec![at("/unsampled", "")]),
+      (
+        "spans_whose_route_changes",
+        vec![at("/rerouted", "x-recorder: clear-route-cache\r\n")],
+      ),
+      (
+        "spans_tagged_by_their_route",
+        vec![at("/tagged", "x-tag: t\r\n")],
+      ),
+      (
+        "spans_of_a_long_path",
+        vec![at("/a/path/longer/than/the/tag?with=a&query=too", "")],
+      ),
+      (
+        "spans_without_a_route",
+        vec![req("/", "Host: noroute.example.com\r\n")],
+      ),
+      ("spans_of_an_upstream_error", vec![at("/status/503", "")]),
+      ("spans_of_an_upstream_reset", vec![at("/reset", "")]),
+      (
+        "spans_of_a_retry",
+        vec![retried("/r/policy/fail-first"), retried("/r/reset-first")],
+      ),
+      (
+        "spans_of_retries_that_fail",
+        vec![retried("/r/policy/always-503")],
+      ),
+      (
+        "spans_of_a_per_try_timeout",
+        vec![retried("/r/per-try/slow-first")],
+      ),
+      (
+        "spans_of_a_grpc_request",
+        vec![at(
+          "/r/grpc-first",
+          "content-type: application/grpc\r\ngrpc-timeout: 5S\r\n",
+        )],
+      ),
+      ("spans_of_response_trailers", vec![at("/trailers/1", "")]),
+      (
+        "spans_of_a_body",
+        vec![Step::new(
+          b"POST /echo HTTP/1.1\r\nHost: tracing.example.com\r\ncontent-length: 5\r\n\r\nhello",
+        )],
+      ),
+      ("spans_of_a_head_request", vec![head("/")]),
+      ("h2_spans_of_a_request", vec![h2("/", &[])]),
+      (
+        "h2_spans_tagged_by_their_route",
+        vec![h2("/tagged", &[("x-tag", "t")])],
+      ),
+      (
+        "spans_of_a_hedged_request",
+        vec![req("/slow-hedge", "Host: example.com\r\n")],
+      ),
+      (
+        "spans_of_an_http2_upstream",
+        vec![
+          req("/path?q=1", "Host: h2up.example.com\r\n"),
+          req("/status/503", "Host: h2up.example.com\r\n"),
+        ],
+      ),
+      (
+        "spans_of_a_websocket",
+        vec![websocket("/ws", ""), raw("ping"), raw("pong")],
+      ),
+      (
+        "spans_of_an_internal_redirect",
+        vec![req("/ir/found", "Host: redirects.example.com\r\n")],
+      ),
+      (
+        "spans_of_a_health_check",
+        vec![
+          req("/hc/ok", "Host: ep.example.com\r\n"),
+          req("/hc/pass", "Host: ep.example.com\r\n"),
+        ],
+      ),
+      (
+        "spans_of_a_client_that_leaves",
+        vec![
+          Step::new(b"GET /never HTTP/1.1\r\nHost: tracing.example.com\r\n\r\n")
+            .responses(0)
+            .wait(Duration::from_millis(200)),
+        ],
+      ),
+    ]
+  };
+  let named = |prefix: &'static str| -> Vec<Case> {
+    cases()
+      .into_iter()
+      .map(|(name, steps)| (&*format!("{prefix}{name}").leak(), steps))
+      .collect()
+  };
+  vec![
+    (spans(""), cases()),
+    (
+      spans(
+        "  verbose: true
+  max_path_tag_length: 12
+  spawn_upstream_span: true
+  operation: \"hcm %REQ(:path)%\"
+  upstream_operation: \"hcm-up %REQ(:method)%\"
+  custom_tags:
+  - {tag: shared, literal: {value: of-the-hcm}}
+  - {tag: hcm-header, request_header: {name: x-tag, default_value: no-header}}
+  - {tag: hcm-no-header, request_header: {name: x-none}}
+  - {tag: hcm-env, environment: {name: HCM_V2_NO_SUCH_VARIABLE, default_value: no-env}}
+  - {tag: hcm-value, value: \"%REQ(:method)% %RESPONSE_CODE% %UPSTREAM_CLUSTER%\"}
+  - {tag: hcm-no-value, value: \"%REQ(x-none)%\"}
+  - {tag: hcm-int, value_type: INT, literal: {value: \"7\"}}
+  - tag: hcm-metadata
+    metadata: {kind: {request: {}}, metadata_key: {key: none, path: [{key: k}]}, default_value: \
+         no-metadata}
+  - tag: hcm-cluster
+    metadata: {kind: {cluster: {}}, metadata_key: {key: none, path: [{key: k}]}, default_value: \
+         no-cluster}
+  - tag: hcm-host
+    metadata: {kind: {host: {}}, metadata_key: {key: none, path: [{key: k}]}, default_value: \
+         no-host}
+",
+      ),
+      named("verbose_"),
+    ),
+    (
+      spans("  spawn_upstream_span: true\n  no_context_propagation: true\n"),
+      vec![
+        ("spans_without_their_context_upstream", vec![at("/", "")]),
+        (
+          "spans_without_their_context_upstream_under_a_trace",
+          vec![at("/", b3)],
+        ),
+      ],
     ),
   ]
 }

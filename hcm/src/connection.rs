@@ -530,6 +530,10 @@ struct ActiveStream {
   forwarded: Option<(Selected, Arc<str>)>,
   /// The connect whose try has a host, [`Connection::begin_try`].
   upstream_try: Option<UpstreamId>,
+  /// The request's headers changed since its head was encoded for the try's connection.
+  head_stale: bool,
+  /// The retry gave the request its first `x-envoy-is-timeout-retry`.
+  timeout_retry_header_added: bool,
   /// The last retry picked a cluster of another name.
   cluster_changed: bool,
   /// The cluster that the last retry's refresh left, which the router keeps if the new one is
@@ -1384,7 +1388,23 @@ impl Connection {
             r.cluster = cluster;
           }
         }
+        trace_try(&self.shared, s, id, self.downstream.outbound);
       }
+    }
+  }
+
+  /// The trace context went into the request's headers once its try had a host, after its head
+  /// was encoded: the head that waits for the connection is encoded again.
+  fn rewrite_traced_head(&mut self, buffered: &mut Vec<u8>) {
+    let Some(stream) = self.stream.as_deref_mut() else {
+      return;
+    };
+    // A tunnel to a TCP upstream sends no head.
+    if !std::mem::take(&mut stream.head_stale) || stream.tunnel {
+      return;
+    }
+    if let Some(h) = stream.chain.state().request_headers.as_ref() {
+      self.client.rewrite_head(h, buffered);
     }
   }
 
@@ -1521,6 +1541,7 @@ impl Connection {
           info.timing.connection_pool_callback_latency = Some(now.saturating_sub(asked));
         }
         self.auto_host_rewrite(&mut buffered);
+        self.rewrite_traced_head(&mut buffered);
         if self.shared.settings.router.upstream_log_on_stream {
           self.log_try(AccessLogType::UpstreamPoolReady);
         }
@@ -1645,6 +1666,20 @@ impl Connection {
         UpstreamFailure::Overflow => ResponseFlag::UpstreamOverflow,
         _ => ResponseFlag::UpstreamConnectionFailure,
       });
+      // `UpstreamRequest::onPoolFailure` resets the request with the reason of the failure.
+      let reason = match failure {
+        UpstreamFailure::Overflow => "overflow",
+        UpstreamFailure::LocalConnectionFailure => "local connection failure",
+        UpstreamFailure::Timeout => "connection timeout",
+        _ => "remote connection failure",
+      };
+      if let Some(r) = self
+        .stream
+        .as_mut()
+        .and_then(|s| s.chain.state_mut().info.try_log_mut())
+      {
+        r.on_reset(reason);
+      }
     }
     self.upstream = Upstream::None;
     self.disarm(Timer::UpstreamLog(id));
@@ -1834,13 +1869,13 @@ impl Connection {
         .and_then(|s| s.chain.state_mut().info.try_log_mut())
       {
         match &event {
-          ClientEvent::Headers { headers, .. } => {
-            r.response_code = status_code(headers);
-            r.response_headers = Some(headers.clone());
-          },
+          ClientEvent::Headers { headers, .. } => r.on_response_headers(headers),
           ClientEvent::Data { data, .. } => r.bytes_received += data.len() as u64,
-          ClientEvent::Trailers(trailers) => r.response_trailers = Some(trailers.clone()),
-          ClientEvent::Error(e) => r.flags.set(reset_flag(*e, started, upgraded, http2)),
+          ClientEvent::Trailers(trailers) => r.on_response_trailers(trailers),
+          ClientEvent::Error(e) => {
+            r.flags.set(reset_flag(*e, started, upgraded, http2));
+            r.on_reset(reset_status(*e).1);
+          },
           _ => {},
         }
       }
@@ -2041,6 +2076,14 @@ impl Connection {
         },
         ClientEvent::Error(e) => {
           stream.upstream_response_done = true;
+          // `onUpstreamReset` lets go of the upstream request, which logs its end and finishes
+          // its span, before the router answers for it.
+          log_try_of(
+            &self.shared,
+            stream,
+            AccessLogType::UpstreamEnd,
+            self.downstream.remote,
+          );
           let mut reply = if stream.chain.response_started() {
             // Envoy's HTTP/1 codec reports any failure in a response body as a protocol error,
             // but a closed tunnel as the connection's termination.
@@ -2528,8 +2571,9 @@ impl Connection {
         let asked = self.shared.env.monotonic_nanos();
         let flush_ms = self.shared.settings.router.upstream_log_flush_interval_ms;
         let logged = !upstream_logs(&self.shared, stream.upgrade_chain).is_empty();
-        if logged {
+        if logged || spans_tries(&self.shared, stream) {
           stream.chain.state_mut().info.try_log = Some(crate::stream::boxed_try_log(TryLog {
+            logged,
             start_ms: self.shared.env.now_millis(),
             start_ns: asked,
             tcp: stream.tunnel,
@@ -3010,6 +3054,8 @@ impl Connection {
       upstream_response_done: false,
       forwarded: None,
       upstream_try: None,
+      head_stale: false,
+      timeout_retry_header_added: false,
       cluster_changed: false,
       refreshed_from: None,
       set_cookies: Vec::new(),
@@ -3253,11 +3299,39 @@ impl Connection {
     );
   }
 
-  /// `traceRequest`: the null tracer's span starts, and the route's decorator applies.
+  /// `traceRequest`: the tracer's span starts, and the route's decorator applies.
   fn start_tracing(&self, state: &mut StreamState) {
-    if self.shared.settings.tracing.is_some() {
-      state.tracing = Some(crate::tracing::StreamTracing::default());
-      self.decorate_request(state);
+    let Some(config) = &self.shared.settings.tracing else {
+      return;
+    };
+    let mut tracing = crate::tracing::StreamTracing::default();
+    if config.provider.is_some() {
+      let Some(h) = state.request_headers.as_mut() else {
+        return;
+      };
+      let span = crate::tracing::Span::start(
+        h,
+        self.span_kind(config),
+        state.info.trace_reason,
+        state.info.health_check,
+        state.info.start_ms * 1_000_000,
+      );
+      // Without a span, the request is not decorated either.
+      let Some(span) = span else {
+        return;
+      };
+      state.info.trace_ids = span.ids();
+      tracing.span = Some(span);
+    }
+    state.tracing = Some(tracing);
+    self.decorate_request(state);
+  }
+
+  /// What the tracer reads of the HCM's `tracing` when it starts a span.
+  fn span_kind(&self, config: &crate::tracing::TracingConfig) -> crate::tracing::SpanKind {
+    crate::tracing::SpanKind {
+      egress: self.downstream.outbound,
+      spawn_upstream_span: config.spawn_upstream_span,
     }
   }
 
@@ -3265,7 +3339,19 @@ impl Connection {
   fn refresh_tracing(&self, state: &mut StreamState) {
     if state.tracing.is_some() && state.request_headers.is_some() {
       self.decide_trace(state);
+      if let Some(span) = state.tracing.as_ref().and_then(|t| t.span.as_ref()) {
+        if span.use_local_decision() {
+          span.set_sampled(!state.info.health_check && state.info.trace_reason.traced());
+        }
+      }
       self.decorate_request(state);
+    }
+  }
+
+  /// `finalizeDownstreamSpan` of a stream that is complete.
+  fn finish_span(&self, stream: &mut ActiveStream) {
+    if let Some(config) = &self.shared.settings.tracing {
+      stream.chain.state_mut().finish_span(config);
     }
   }
 
@@ -3277,13 +3363,18 @@ impl Connection {
     let selected = state.route().cloned();
     let found = selected.zip(state.route.table.clone()).map(|(s, t)| {
       let (sampling, decorator) = t.tracing(&s);
-      (decorator.cloned(), sampling.is_some_and(|s| s.operation))
+      (
+        decorator.cloned(),
+        sampling.is_some_and(|s| s.operation),
+        t.span_tags(&s).cloned(),
+      )
     });
     let (Some(t), Some(h)) = (state.tracing.as_mut(), state.request_headers.as_mut()) else {
       return;
     };
     let (decorator, operation) = match found {
-      Some((decorator, route_operation)) => {
+      Some((decorator, route_operation, route_tags)) => {
+        t.route_tags = route_tags;
         (decorator, config.sampling.operation || route_operation)
       },
       None => (t.decorator.clone(), t.operation),
@@ -5043,14 +5134,22 @@ impl Connection {
     headers.set_in_place(b"x-envoy-original-url", &original_url);
     let reusable = end_stream && self.client.reusable();
     self.charge_cluster(ClusterStat::InternalRedirectSucceeded);
-    // The upstream request logs the request headers the redirect rewrote.
-    let original = self
-      .stream
-      .as_mut()
-      .and_then(|s| s.chain.state_mut().request_headers.replace(headers.clone()));
+    // The upstream request logs the request headers the redirect rewrote, and its span is
+    // finished once the stream has the redirect for its response.
+    let original = self.stream.as_mut().map(|s| {
+      let state = s.chain.state_mut();
+      (
+        state.request_headers.replace(headers.clone()),
+        state.info.response_code.replace(status),
+      )
+    });
     self.log_try(AccessLogType::UpstreamEnd);
-    if let Some(s) = self.stream.as_deref_mut() {
-      s.chain.state_mut().request_headers = original;
+    if let (Some(s), Some((request_headers, response_code))) =
+      (self.stream.as_deref_mut(), original)
+    {
+      let state = s.chain.state_mut();
+      state.request_headers = request_headers;
+      state.info.response_code = response_code;
     }
     self.finish_upstream(reusable);
     self.recreate_stream(headers, body, Some(response.clone()));
@@ -5263,7 +5362,7 @@ impl Connection {
       timeout_retry,
       elapsed_ms: elapsed,
     };
-    stream.routes.prepare_retry(
+    stream.timeout_retry_header_added = stream.routes.prepare_retry(
       &selected,
       h,
       &attempt,
@@ -5490,8 +5589,9 @@ impl Connection {
     self.cancel_callouts(stream.id);
   }
 
-  /// `ActiveStream::log(DownstreamEnd)`, when the stream is done.
+  /// `finalizeDownstreamSpan` and `ActiveStream::log(DownstreamEnd)`, when the stream is done.
   fn log_stream(&self, stream: &mut ActiveStream) {
+    self.finish_span(stream);
     if self.shared.settings.access_logs.is_empty() {
       return;
     }
@@ -5625,6 +5725,68 @@ impl Connection {
   }
 }
 
+/// The upstream requests of the stream have spans of their own, `spawn_upstream_span` of a
+/// stream whose span is not the null tracer's.
+fn spans_tries(shared: &Shared, stream: &ActiveStream) -> bool {
+  let config = shared.settings.tracing.as_ref();
+  config.is_some_and(|c| c.spawn_upstream_span)
+    && stream
+      .chain
+      .state()
+      .tracing
+      .as_ref()
+      .is_some_and(|t| t.span.is_some())
+}
+
+/// What the router's `UpstreamRequest` does with the stream's span when it is made, for the try
+/// on the connection `id`: its own span starts, and the trace context goes into the request's
+/// headers.
+fn trace_try(shared: &Shared, stream: &mut ActiveStream, id: UpstreamId, egress: bool) {
+  let Some(config) = &shared.settings.tracing else {
+    return;
+  };
+  let attempt = stream.attempt;
+  let state = stream.chain.state_mut();
+  let Some(active) = state.tracing.as_ref().and_then(|t| t.span.as_ref()) else {
+    return;
+  };
+  let mut child = None;
+  if config.spawn_upstream_span {
+    let cluster = state.shared_route_names().1;
+    child = active.spawn_child(
+      crate::tracing::SpanKind {
+        egress,
+        spawn_upstream_span: true,
+      },
+      &format!("router {} egress", cluster.as_deref().unwrap_or_default()),
+      shared.env.now_millis() * 1_000_000,
+    );
+    if let Some(child) = child.as_ref().filter(|_| attempt > 1) {
+      child.tag("retry.count", (attempt - 1).to_string());
+    }
+  }
+  let timeout_retry_header_added = std::mem::take(&mut stream.timeout_retry_header_added);
+  if !config.no_context_propagation {
+    if let Some(h) = state.request_headers.as_mut() {
+      let span = child.as_ref().unwrap_or(active);
+      if span.inject_context(h, Some(id)) {
+        stream.head_stale = true;
+        // The router adds the header once the upstream request is made, which is when the
+        // context goes into the headers.
+        let name = router::IS_TIMEOUT_RETRY;
+        let value = h.get(name).filter(|_| timeout_retry_header_added);
+        if let Some(value) = value.map(<[u8]>::to_vec) {
+          h.set(name, &value);
+        }
+      }
+    }
+  }
+  // Without a record the span ends here.
+  if let Some(r) = state.info.try_log_mut() {
+    r.span = child;
+  }
+}
+
 /// `ActiveStream::log`.
 fn log_try_of(
   shared: &Shared,
@@ -5633,9 +5795,15 @@ fn log_try_of(
   remote: Option<SocketAddr>,
 ) {
   let logs = upstream_logs(shared, stream.upgrade_chain);
-  if !logs.is_empty() {
-    let state = stream.chain.state_mut();
-    state.log_try(logs, log_type, remote, &mut || shared.env.random());
+  let state = stream.chain.state_mut();
+  if state.info.try_log.is_some() {
+    state.log_try(
+      logs,
+      log_type,
+      remote,
+      &mut || shared.env.random(),
+      shared.settings.tracing.as_ref(),
+    );
   }
 }
 
@@ -5742,7 +5910,7 @@ fn grpc_to_http_status(value: &[u8]) -> u32 {
   }
 }
 
-fn status_code(h: &HeaderMap) -> Option<u32> {
+pub(crate) fn status_code(h: &HeaderMap) -> Option<u32> {
   match *h.get(b":status")? {
     [a @ b'0' ..= b'9', b @ b'0' ..= b'9', c @ b'0' ..= b'9'] => {
       Some(u32::from(a - b'0') * 100 + u32::from(b - b'0') * 10 + u32::from(c - b'0'))
@@ -21587,6 +21755,7 @@ content-length: 10
 
   mod tracing {
     use super::*;
+    use crate::downstream::tests::{FakeConnection, FakeTracer};
     use envoy_types::pb::envoy::config::route::v3::{Decorator, RouteConfiguration};
 
     const ID: &str = "x-request-id: 12345678-1234-4234-1234-123456789012\r\n";
@@ -21701,6 +21870,349 @@ content-length: 10
         down.contains(&format!("{OPERATION}upstream-op\r\n")),
         "{down}"
       );
+    }
+
+    /// A connection whose HCM has a tracing provider, as `config` changes it.
+    fn spanned(
+      rc: RouteConfiguration,
+      config: impl FnOnce(&mut crate::tracing::TracingConfig),
+    ) -> Connection {
+      let mut tracing = crate::tracing::TracingConfig {
+        request_id_sampling: true,
+        provider: Some(Vec::new()),
+        ..Default::default()
+      };
+      config(&mut tracing);
+      let settings = Settings {
+        tracing: Some(tracing),
+        ..test_settings()
+      };
+      connection_with_settings(Behavior::Pass, rc, settings).0
+    }
+
+    fn with_tracer(tracer: FakeTracer) -> FakeConnection {
+      FakeConnection {
+        tracer: Some(tracer),
+        ..FakeConnection::default()
+      }
+    }
+
+    /// What the tracer was asked to do, without the times.
+    fn calls(d: &FakeConnection) -> Vec<String> {
+      let calls = &d.tracer.as_ref().unwrap().calls;
+      calls
+        .iter()
+        .map(|c| c.split(" at=").next().unwrap().to_string())
+        .collect()
+    }
+
+    fn host() -> crate::format::UpstreamHost {
+      crate::format::UpstreamHost::new("10.0.0.1:80".to_string(), String::new(), 7)
+    }
+
+    const REQUEST: &[u8] =
+      b"GET /p HTTP/1.1\r\nhost: h\r\nx-request-id: 12345678-1234-4234-1234-123456789012\r\n\r\n";
+
+    #[test]
+    fn a_stream_has_a_span_that_ends_with_it() {
+      let mut c = spanned(decorated(true), |_| {});
+      let mut d = with_tracer(FakeTracer {
+        start_changes: vec![(b"x-started".to_vec(), Some(b"1".to_vec()))],
+        inject_changes: vec![
+          (b"x-b3".to_vec(), Some(b"ctx".to_vec())),
+          (b"x-request-id".to_vec(), None),
+        ],
+        ..FakeTracer::default()
+      });
+      crate::downstream::scoped(&mut d, || {
+        assert_eq!(
+          text(&c.on_downstream_data(REQUEST, false)),
+          ["CONNECT1:backend"]
+        );
+        c.on_upstream_host(1, host());
+        let up = text(&c.on_upstream_ready(1)).concat();
+        assert!(up.contains("\r\nx-started: 1\r\n"), "{up}");
+        assert!(up.contains("\r\nx-b3: ctx\r\n"), "{up}");
+        assert!(!up.contains("x-request-id"), "{up}");
+        assert_eq!(up.matches("GET /p HTTP/1.1").count(), 1, "{up}");
+        c.on_upstream_data(1, OK, false);
+      });
+      assert_eq!(
+        calls(&d),
+        [
+          "start 1 /p Sampling",
+          "operation 1 op",
+          "inject 1 /p upstream=Some(1)",
+          "tag 1 http.url=http://h/p",
+          "tag 1 http.method=GET",
+          "tag 1 downstream_cluster=-",
+          "tag 1 user_agent=-",
+          "tag 1 http.protocol=HTTP/1.1",
+          "tag 1 request_size=0",
+          "tag 1 response_size=0",
+          "tag 1 component=proxy",
+          "tag 1 upstream_cluster=backend",
+          "tag 1 upstream_cluster.name=backend",
+          "tag 1 http.status_code=200",
+          "tag 1 response_flags=-",
+          "finish 1"
+        ]
+      );
+      assert!(d.tracer.unwrap().open.is_empty());
+    }
+
+    #[test]
+    fn upstream_requests_have_spans_of_their_own() {
+      let mut c = spanned(route_to("backend"), |t| t.spawn_upstream_span = true);
+      let mut d = with_tracer(FakeTracer {
+        inject_changes: vec![(b"x-b3".to_vec(), Some(b"ctx".to_vec()))],
+        ..FakeTracer::default()
+      });
+      crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(REQUEST, false);
+        c.on_upstream_host(1, host());
+        let up = text(&c.on_upstream_ready(1)).concat();
+        assert!(up.contains("\r\nx-b3: ctx\r\n"), "{up}");
+        c.on_upstream_data(
+          1,
+          b"HTTP/1.1 200 OK\r\ngrpc-status: 0\r\ncontent-length: 0\r\n\r\n",
+          false,
+        );
+      });
+      let calls = calls(&d);
+      assert_eq!(
+        calls[.. 14],
+        [
+          "start 1 /p spawn Sampling",
+          "child 2 of 1 \"router backend egress\" spawn",
+          "inject 2 /p upstream=Some(1)",
+          "tag 2 grpc.status_code=0",
+          "tag 2 http.protocol=HTTP/1.1",
+          "tag 2 upstream_address=10.0.0.1:80",
+          "tag 2 peer.address=10.0.0.1:80",
+          "tag 2 component=proxy",
+          "tag 2 upstream_cluster=backend",
+          "tag 2 upstream_cluster.name=backend",
+          "tag 2 http.status_code=200",
+          "tag 2 response_flags=-",
+          "finish 2",
+          "tag 1 guid:x-request-id=12345678-1234-9234-1234-123456789012",
+        ],
+        "{calls:#?}"
+      );
+      // The response's status is the stream's too.
+      assert_eq!(
+        calls[calls.len() - 2 ..],
+        ["tag 1 grpc.status_code=0", "finish 1"]
+      );
+      assert!(d.tracer.unwrap().open.is_empty());
+    }
+
+    #[test]
+    fn the_context_stays_out_of_requests_that_do_not_propagate_it() {
+      let mut c = spanned(route_to("backend"), |t| {
+        t.spawn_upstream_span = true;
+        t.no_context_propagation = true;
+      });
+      let mut d = with_tracer(FakeTracer {
+        inject_changes: vec![(b"x-b3".to_vec(), Some(b"ctx".to_vec()))],
+        ..FakeTracer::default()
+      });
+      crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(REQUEST, false);
+        c.on_upstream_host(1, host());
+        let up = text(&c.on_upstream_ready(1)).concat();
+        assert!(!up.contains("x-b3"), "{up}");
+        c.on_upstream_data(1, OK, false);
+      });
+      let calls = calls(&d);
+      assert!(calls.iter().any(|c| c.starts_with("child 2")), "{calls:?}");
+      assert!(!calls.iter().any(|c| c.starts_with("inject")), "{calls:?}");
+    }
+
+    #[test]
+    fn a_failed_try_and_its_retry_have_a_span_each() {
+      let rc = retry_routes("connect-failure", |_| {});
+      let mut c = spanned(rc, |t| t.spawn_upstream_span = true);
+      let mut d = with_tracer(FakeTracer::default());
+      crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(REQUEST, false);
+        c.on_upstream_host(1, host());
+        c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+        assert_eq!(text(&c.on_timer(2)), ["CONNECT2:backend"]);
+        c.on_upstream_host(2, host());
+        c.on_upstream_ready(2);
+        c.on_upstream_data(2, OK, false);
+      });
+      let calls = calls(&d);
+      let of = |span: &str| -> Vec<&str> {
+        calls
+          .iter()
+          .map(String::as_str)
+          .filter(|c| c.split(' ').nth(1) == Some(span))
+          .collect()
+      };
+      assert_eq!(
+        of("2"),
+        [
+          "child 2 of 1 \"router backend egress\" spawn",
+          "inject 2 /p upstream=Some(1)",
+          "tag 2 error=true",
+          "tag 2 error.reason=remote connection failure",
+          "tag 2 http.protocol=-",
+          "tag 2 upstream_address=10.0.0.1:80",
+          "tag 2 peer.address=10.0.0.1:80",
+          "tag 2 component=proxy",
+          "tag 2 upstream_cluster=backend",
+          "tag 2 upstream_cluster.name=backend",
+          "tag 2 http.status_code=0",
+          "tag 2 response_flags=UF",
+          "tag 2 error=true",
+          "finish 2"
+        ],
+        "{calls:#?}"
+      );
+      assert_eq!(
+        of("3")[.. 4],
+        [
+          "child 3 of 1 \"router backend egress\" spawn",
+          "tag 3 retry.count=1",
+          "inject 3 /p upstream=Some(2)",
+          "tag 3 http.protocol=HTTP/1.1",
+        ],
+        "{calls:#?}"
+      );
+      assert!(d.tracer.unwrap().open.is_empty());
+    }
+
+    #[test]
+    fn a_try_the_router_lets_go_of_is_canceled() {
+      let mut c = spanned(route_to("backend"), |t| t.spawn_upstream_span = true);
+      let mut d = with_tracer(FakeTracer::default());
+      crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(REQUEST, false);
+        c.on_upstream_host(1, host());
+        c.on_upstream_ready(1);
+        c.on_close_event(false);
+      });
+      let calls = calls(&d);
+      assert!(
+        calls.contains(&"tag 2 canceled=true".to_string()),
+        "{calls:#?}"
+      );
+      assert!(
+        !calls.contains(&"tag 2 error.reason".to_string()),
+        "{calls:#?}"
+      );
+      assert!(calls.contains(&"finish 2".to_string()), "{calls:#?}");
+      assert_eq!(calls.last().unwrap(), "finish 1", "{calls:#?}");
+      assert!(calls.contains(&"tag 1 http.status_code=0".to_string()));
+      assert!(d.tracer.unwrap().open.is_empty());
+    }
+
+    #[test]
+    fn an_upstream_reset_says_why_in_the_span_of_its_try() {
+      let mut c = spanned(route_to("backend"), |t| t.spawn_upstream_span = true);
+      let mut d = with_tracer(FakeTracer::default());
+      crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(REQUEST, false);
+        c.on_upstream_host(1, host());
+        c.on_upstream_ready(1);
+        c.on_upstream_close(1);
+      });
+      let calls = calls(&d);
+      let at = calls.iter().position(|c| c == "tag 2 error=true").unwrap();
+      assert_eq!(calls[at + 1], "tag 2 error.reason=connection termination");
+      assert!(
+        !calls.contains(&"tag 2 canceled=true".to_string()),
+        "{calls:#?}"
+      );
+      assert!(calls.contains(&"tag 1 http.status_code=503".to_string()));
+    }
+
+    #[test]
+    fn without_a_span_of_the_tracer_the_request_is_not_decorated() {
+      let mut c = spanned(decorated(true), |t| t.spawn_upstream_span = true);
+      let mut d = with_tracer(FakeTracer {
+        no_span: true,
+        ..FakeTracer::default()
+      });
+      let mut down = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(REQUEST, false);
+        c.on_upstream_host(1, host());
+        c.on_upstream_ready(1);
+        down = text(&c.on_upstream_data(1, DECORATED, false));
+      });
+      assert_eq!(calls(&d), ["start none"]);
+      assert!(down.concat().contains("upstream-op"), "{down:?}");
+    }
+
+    #[test]
+    fn a_route_change_refreshes_the_spans_sampling_and_tags() {
+      use envoy_types::pb::envoy::config::route::v3::Tracing;
+      use envoy_types::pb::envoy::r#type::tracing::v3::custom_tag::{Literal, Type};
+      use envoy_types::pb::envoy::r#type::tracing::v3::CustomTag;
+      let mut rc = route_to("backend");
+      rc.virtual_hosts[0].routes[0].tracing = Some(crate::with(|t: &mut Tracing| {
+        t.operation = "route %REQ(:method)%".to_string();
+        t.custom_tags = vec![crate::with(|c: &mut CustomTag| {
+          c.tag = "of".to_string();
+          c.r#type = Some(Type::Literal(crate::with(|l: &mut Literal| {
+            l.value = "route".to_string();
+          })));
+        })];
+      }));
+      let mut c = spanned(rc, |t| {
+        t.tags = crate::tracing::SpanTags::new(&[], "hcm", "").unwrap();
+      });
+      let mut d = with_tracer(FakeTracer::default());
+      crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(REQUEST, false);
+        c.on_upstream_host(1, host());
+        c.on_upstream_ready(1);
+        c.on_upstream_data(1, OK, false);
+      });
+      let calls = calls(&d);
+      let n = calls.len();
+      assert_eq!(
+        calls[n - 3 ..],
+        ["tag 1 of=route", "operation 1 route GET", "finish 1"],
+        "{calls:#?}"
+      );
+    }
+
+    #[test]
+    fn formats_read_the_ids_of_the_span() {
+      let format = crate::format::Format::parse("%TRACE_ID%/%SPAN_ID%", false).unwrap();
+      let mut c = spanned(route_to("backend"), |_| {});
+      let mut d = with_tracer(FakeTracer::default());
+      crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(REQUEST, false);
+        let state = c.stream.as_ref().unwrap().chain.state();
+        let info = state.route_info();
+        let ctx = crate::format::Context {
+          request_headers: None,
+          response_headers: None,
+          response_trailers: None,
+          local_reply_body: &[],
+          info: &info,
+        };
+        assert_eq!(format.format(&ctx), b"trace-of-1/span-1");
+      });
+      // Without a span, as with the null tracer, there are none.
+      let (mut c, _) = connection(Behavior::Pass);
+      c.on_downstream_data(REQUEST, false);
+      let state = c.stream.as_ref().unwrap().chain.state();
+      let info = state.route_info();
+      let ctx = crate::format::Context {
+        request_headers: None,
+        response_headers: None,
+        response_trailers: None,
+        local_reply_body: &[],
+        info: &info,
+      };
+      assert_eq!(format.format(&ctx), b"-/-");
     }
 
     #[test]

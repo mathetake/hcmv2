@@ -103,8 +103,16 @@ pub struct Backend {
   pub port: u16,
   pub tcp_port: u16,
   pub h2_port: u16,
+  /// Where a Zipkin tracer reports its spans, to `/spans/v1` or `/spans/v2` by its listener.
+  pub collector_port: u16,
   requests: Arc<Mutex<Vec<Vec<u8>>>>,
+  spans: SpanReports,
+  /// Whether the listeners report spans, which arrive after their requests are done.
+  spans_expected: std::sync::atomic::AtomicBool,
 }
+
+/// The reports of spans, each with the path it was posted to.
+type SpanReports = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 impl Backend {
   /// A backend that only answers, for load tests: `GET /<n>` returns `n` bytes, and a body sent
@@ -129,7 +137,10 @@ impl Backend {
       port,
       tcp_port: bind_unique().local_addr().unwrap().port(),
       h2_port,
+      collector_port: bind_unique().local_addr().unwrap().port(),
       requests: Arc::new(Mutex::new(Vec::new())),
+      spans: Arc::default(),
+      spans_expected: false.into(),
     }
   }
 
@@ -148,7 +159,10 @@ impl Backend {
       port,
       tcp_port: bind_unique().local_addr().unwrap().port(),
       h2_port: bind_unique().local_addr().unwrap().port(),
+      collector_port: bind_unique().local_addr().unwrap().port(),
       requests: Arc::new(Mutex::new(Vec::new())),
+      spans: Arc::default(),
+      spans_expected: false.into(),
     }
   }
 
@@ -181,17 +195,159 @@ impl Backend {
         std::thread::spawn(move || h2server::serve(conn, &log));
       }
     });
+    let collector = bind_unique();
+    let collector_port = collector.local_addr().unwrap().port();
+    let spans = SpanReports::default();
+    let reported = spans.clone();
+    std::thread::spawn(move || {
+      for conn in collector.incoming().flatten() {
+        let reported = reported.clone();
+        std::thread::spawn(move || collect_spans(conn, &reported));
+      }
+    });
     Self {
       port,
       tcp_port,
       h2_port,
+      collector_port,
       requests,
+      spans,
+      spans_expected: false.into(),
     }
   }
 
   pub fn take_requests(&self) -> Vec<Vec<u8>> {
     std::mem::take(&mut *self.requests.lock().unwrap())
   }
+
+  /// Says whether the listeners of the Envoy that runs now report spans.
+  pub fn expect_spans(&self, expected: bool) {
+    self
+      .spans_expected
+      .store(expected, std::sync::atomic::Ordering::Relaxed);
+  }
+
+  pub fn spans_expected(&self) -> bool {
+    self
+      .spans_expected
+      .load(std::sync::atomic::Ordering::Relaxed)
+  }
+
+  /// How many reports of spans came in.
+  pub fn span_reports(&self) -> usize {
+    self.spans.lock().unwrap().len()
+  }
+
+  /// The traces that `hcm` reported since the last call, each as the tree of its spans; see
+  /// [`traces`]. The reports of the other listener are dropped.
+  pub fn take_traces(&self, hcm: Hcm) -> Vec<String> {
+    let path = match hcm {
+      Hcm::V1 => "/spans/v1",
+      Hcm::V2 => "/spans/v2",
+    };
+    let reports = std::mem::take(&mut *self.spans.lock().unwrap());
+    traces(
+      reports
+        .iter()
+        .filter(|(to, _)| to == path)
+        .map(|(_, body)| body.as_slice()),
+    )
+  }
+}
+
+/// A Zipkin collector: keeps the spans posted to it.
+fn collect_spans(mut conn: TcpStream, spans: &SpanReports) {
+  let mut buf = Vec::new();
+  while let Some((_, path, body, close)) = read_request(&mut conn, &mut buf) {
+    spans.lock().unwrap().push((path, body));
+    if conn
+      .write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n")
+      .is_err()
+      || close
+    {
+      return;
+    }
+  }
+}
+
+/// The traces of Zipkin's JSON `reports`, each a line per span with the spans a span is the
+/// parent of under it, without what differs from one run to the next: the IDs, the times, and the
+/// port the listener is on. A span whose parent was not reported says so. The traces and the
+/// spans under a span are sorted, as they are reported in no order.
+pub fn traces<'a>(reports: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
+  use serde_json::Value;
+  let mut spans: Vec<Value> = Vec::new();
+  for report in reports {
+    match serde_json::from_slice::<Value>(report) {
+      Ok(Value::Array(reported)) => spans.extend(reported),
+      _ => spans.push(Value::String(format!(
+        "not spans: {}",
+        String::from_utf8_lossy(report)
+      ))),
+    }
+  }
+  let text = |span: &Value, key: &str| span.get(key).and_then(Value::as_str).map(str::to_string);
+  let ids: Vec<(Option<String>, Option<String>, Option<String>)> = spans
+    .iter()
+    .map(|s| (text(s, "traceId"), text(s, "id"), text(s, "parentId")))
+    .collect();
+  let line = |i: usize| {
+    let mut span = spans[i].clone();
+    if let Some(fields) = span.as_object_mut() {
+      for key in ["traceId", "id", "parentId", "timestamp", "duration"] {
+        fields.remove(key);
+      }
+      if let Some(endpoint) = fields
+        .get_mut("localEndpoint")
+        .and_then(Value::as_object_mut)
+      {
+        endpoint.remove("port");
+      }
+      if let Some(annotations) = fields.get_mut("annotations").and_then(Value::as_array_mut) {
+        for a in annotations {
+          if let Some(a) = a.as_object_mut() {
+            a.remove("timestamp");
+          }
+        }
+      }
+      if let Some(tags) = fields.get_mut("tags").and_then(Value::as_object_mut) {
+        if let Some(Value::String(id)) = tags.get_mut("guid:x-request-id") {
+          *id = masked_request_id(id);
+        }
+      }
+      let (_, _, parent) = &ids[i];
+      let known = |p: &String| ids.iter().any(|(_, id, _)| id.as_ref() == Some(p));
+      if parent.as_ref().is_some_and(|p| !known(p)) {
+        fields.insert("parent".to_string(), Value::String("not reported".into()));
+      }
+    }
+    span.to_string()
+  };
+  fn tree(
+    i: usize,
+    depth: usize,
+    ids: &[(Option<String>, Option<String>, Option<String>)],
+    line: &dyn Fn(usize) -> String,
+  ) -> String {
+    let mut under: Vec<String> = (0 .. ids.len())
+      .filter(|c| *c != i && ids[*c].0 == ids[i].0 && ids[*c].2.is_some() && ids[*c].2 == ids[i].1)
+      .map(|c| tree(c, depth + 1, ids, line))
+      .collect();
+    under.sort();
+    format!("{}{}\n{}", "  ".repeat(depth), line(i), under.concat())
+  }
+  let is_root = |i: usize| {
+    let (trace, _, parent) = &ids[i];
+    !parent.as_ref().is_some_and(|p| {
+      (0 .. ids.len()).any(|o| o != i && ids[o].0 == *trace && ids[o].1.as_ref() == Some(p))
+    })
+  };
+  let mut traces: Vec<String> = (0 .. spans.len())
+    .filter(|i| is_root(*i))
+    .map(|i| tree(i, 0, &ids, &line).trim_end().to_string())
+    .collect();
+  traces.sort();
+  traces
 }
 
 /// The responses of `/r/hedge/...`, for requests whose first try times out after 200ms.
@@ -1388,7 +1544,8 @@ impl Envoy {
 pub struct Additions<'a> {
   /// `common_http_protocol_options` entries, each starting with a comma.
   pub common: &'a str,
-  /// Top-level `HttpConnectionManager` fields, as YAML.
+  /// Top-level `HttpConnectionManager` fields, as YAML. `STAT_PREFIX` in them is the listener's
+  /// stat prefix, `v1` or `v2`.
   pub hcm: &'a str,
   /// The values of a static runtime layer, as a YAML flow mapping.
   pub runtime: &'a str,
@@ -1514,6 +1671,35 @@ const ROUTE_CONFIG: &str = r#"route_config:
     - match: {prefix: "/direct"}
       decorator: {operation: direct-op}
       direct_response: {status: 200}
+    - match: {prefix: "/tagged"}
+      metadata:
+        filter_metadata:
+          compat: {text: of-the-route, number: 1.5, flag: true, nested: {leaf: [1, two]}}
+      tracing:
+        operation: "route %REQ(:method)%"
+        upstream_operation: "to %UPSTREAM_CLUSTER%"
+        custom_tags:
+        - {tag: shared, literal: {value: of-the-route}}
+        - tag: route-text
+          metadata: {kind: {route: {}}, metadata_key: {key: compat, path: [{key: text}]}}
+        - tag: route-number
+          metadata: {kind: {route: {}}, metadata_key: {key: compat, path: [{key: number}]}}
+        - tag: route-flag
+          metadata: {kind: {route: {}}, metadata_key: {key: compat, path: [{key: flag}]}}
+        - tag: route-nested
+          metadata: {kind: {route: {}}, metadata_key: {key: compat, path: [{key: nested}]}}
+        - tag: route-leaf
+          metadata:
+            kind: {route: {}}
+            metadata_key: {key: compat, path: [{key: nested}, {key: leaf}]}
+        - tag: route-missing
+          metadata:
+            kind: {route: {}}
+            metadata_key: {key: compat, path: [{key: none}]}
+            default_value: no-such
+        - tag: route-nothing
+          metadata: {kind: {route: {}}, metadata_key: {key: other, path: [{key: none}]}}
+      route: {cluster: backend}
     - match: {prefix: "/rerouted", headers: [{name: x-recorder, present_match: true}]}
       decorator: {operation: rerouted-op}
       tracing: {overall_sampling: {numerator: 0}}
@@ -3826,7 +4012,7 @@ const ACCESS_LOG_FORMAT: &str = concat!(
    gs=%FILTER_STATE(envoy.filters.http.grpc_stats)% \
    %FILTER_STATE(envoy.filters.http.grpc_stats:PLAIN)% \
    %FILTER_STATE(envoy.filters.http.grpc_stats):20% cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% \
-   ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% \
+   ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% tid=%TRACE_ID% sid=%SPAN_ID% g=%GRPC_STATUS% \
    %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% q=%QUERY_PARAMS% %QUERY_PARAMS(DECODED):24% \
    up=%UPSTREAM_PROTOCOL% cd=%COMMON_DURATION(DS_RX_BEG:DS_TX_END)% \
    cdh=%COMMON_DURATION(DS_RX_HDR_END:DS_RX_END:us)% cdc=%COMMON_DURATION(DS_RX_BEG:DS_CX_END)% \
@@ -3925,6 +4111,8 @@ http_filters:
   let upgrades = upgrades
     .replace("RECORDER_MODULE", recorder)
     .replace("TRACE_PATH", &format!("{trace:?}"));
+  // `STAT_PREFIX` in the fields is the listener's, which tells what each reports apart.
+  let hcm = &hcm.replace("STAT_PREFIX", stat_prefix);
   let access_log_format = ACCESS_LOG_FORMAT;
   let upstream_log_format = UPSTREAM_LOG_FORMAT;
   let yaml = format!(
@@ -4657,6 +4845,7 @@ fn config_yaml(
   load_globally: bool,
   additions: Additions,
 ) -> String {
+  let collector = backend.collector_port;
   let (backend, tcp, h2) = (backend.port, backend.tcp_port, backend.h2_port);
   let (mut v1_listen, mut v2_listen) = (v1, v2);
   let (mut server_tls, mut tls_clients, mut tls_client_clusters) =
@@ -4804,6 +4993,14 @@ static_resources:
       - lb_endpoints:
         - endpoint:
             address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: collector
+    type: STATIC
+    load_assignment:
+      cluster_name: collector
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {collector}}}}}
   - name: proxied
     type: STATIC
     upstream_bind_config: {{source_address: {{address: 127.0.0.3, port_value: 0}}}}

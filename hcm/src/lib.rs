@@ -116,6 +116,13 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
   filters::rate_limit::set_local_cluster(&node.cluster);
   match config_env::scoped(&mut env, || HcmConfig::new(config, &node)) {
     Ok(mut c) => {
+      let provider = c.shared.settings.tracing.as_ref();
+      if let Some(provider) = provider.and_then(|t| t.provider.as_deref()) {
+        if !env.config.set_tracer(provider) {
+          envoy_log_error!("hcm_v2 cannot have the tracer of tracing.provider");
+          return None;
+        }
+      }
       if let Some((rds, stat_prefix)) = c.rds.take() {
         if !env.config.subscribe_route_configuration(
           &rds.config_source,
@@ -907,13 +914,18 @@ impl HcmFilter {
 
   fn report_upstream_host<ENF: EnvoyNetworkFilter>(
     &mut self,
-    envoy: &ENF,
+    envoy: &mut ENF,
     id: UpstreamId,
     connection_id: u64,
   ) {
-    if let Some(host) = envoy.upstream_host(connection_id) {
-      let host = shared_host(host.id, host.address.as_slice(), host.hostname.as_slice());
-      self.connection.on_upstream_host(id, host);
+    let host = envoy
+      .upstream_host(connection_id)
+      .map(|host| shared_host(host.id, host.address.as_slice(), host.hostname.as_slice()));
+    if let Some(host) = host {
+      // The try of the host starts, which its span starts with.
+      scoped(envoy, &self.upstreams, || {
+        self.connection.on_upstream_host(id, host)
+      });
     }
   }
 
@@ -1536,7 +1548,118 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
 /// The downstream connection, through the network filter.
 struct Downstream<'a, ENF>(&'a mut ENF, &'a id_map::IdMap<UpstreamId, u64>);
 
+/// The headers of a request as the tracer's callbacks take them.
+fn trace_headers(h: &headers::HeaderMap) -> SmallVec<[(&[u8], &[u8]); 32]> {
+  h.iter().collect()
+}
+
+impl<ENF: EnvoyNetworkFilter> tracing::Tracer for Downstream<'_, ENF> {
+  fn start_span(
+    &mut self,
+    headers: &headers::HeaderMap,
+    kind: tracing::SpanKind,
+    reason: tracing::Reason,
+    health_check: bool,
+    start_ns: u64,
+  ) -> Option<(u64, Vec<tracing::HeaderChange>)> {
+    use abi::envoy_dynamic_module_type_network_filter_trace_reason as TraceReason;
+    let trace_reason = match reason {
+      _ if health_check => TraceReason::HealthCheck,
+      tracing::Reason::NotTraceable => TraceReason::NotTraceable,
+      tracing::Reason::Sampling => TraceReason::Sampling,
+      tracing::Reason::ServiceForced => TraceReason::ServiceForced,
+      tracing::Reason::ClientForced => TraceReason::ClientForced,
+    };
+    let span = self.0.start_span(
+      &trace_headers(headers),
+      kind.egress,
+      kind.spawn_upstream_span,
+      !health_check && reason.traced(),
+      trace_reason,
+      start_ns,
+    )?;
+    Some((span, self.0.trace_context_changes()))
+  }
+
+  fn set_operation(&mut self, span: u64, operation: &str) {
+    self.0.span_set_operation(span, operation);
+  }
+
+  fn set_tag(&mut self, span: u64, name: &str, value: &[u8], value_type: tracing::TagType) {
+    use abi::envoy_dynamic_module_type_network_filter_span_tag_type as TagType;
+    let value_type = match value_type {
+      tracing::TagType::String => TagType::String,
+      tracing::TagType::Int => TagType::Int,
+      tracing::TagType::Double => TagType::Double,
+      tracing::TagType::Bool => TagType::Bool,
+    };
+    self.0.span_set_tag(span, name, value, value_type);
+  }
+
+  fn log(&mut self, span: u64, timestamp_ns: u64, event: &str) {
+    self.0.span_log(span, timestamp_ns, event);
+  }
+
+  fn set_sampled(&mut self, span: u64, sampled: bool) {
+    self.0.span_set_sampled(span, sampled);
+  }
+
+  fn use_local_decision(&mut self, span: u64) -> bool {
+    self.0.span_use_local_decision(span)
+  }
+
+  fn is_exported(&mut self, span: u64) -> bool {
+    self.0.span_is_exported(span)
+  }
+
+  fn spawn_child(
+    &mut self,
+    span: u64,
+    kind: tracing::SpanKind,
+    name: &str,
+    start_ns: u64,
+  ) -> Option<u64> {
+    self
+      .0
+      .span_spawn_child(span, kind.egress, kind.spawn_upstream_span, name, start_ns)
+  }
+
+  fn inject_context(
+    &mut self,
+    span: u64,
+    headers: &headers::HeaderMap,
+    upstream: Option<UpstreamId>,
+  ) -> Vec<tracing::HeaderChange> {
+    let connection_id = upstream
+      .and_then(|id| self.1.get(&id).copied())
+      .unwrap_or(0);
+    if !self
+      .0
+      .span_inject_context(span, &trace_headers(headers), connection_id)
+    {
+      return Vec::new();
+    }
+    self.0.trace_context_changes()
+  }
+
+  fn trace_id(&mut self, span: u64) -> Option<String> {
+    self.0.span_trace_id(span)
+  }
+
+  fn span_id(&mut self, span: u64) -> Option<String> {
+    self.0.span_span_id(span)
+  }
+
+  fn finish(&mut self, span: u64) {
+    self.0.span_finish(span);
+  }
+}
+
 impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_, ENF> {
+  fn tracer(&mut self) -> Option<&mut dyn tracing::Tracer> {
+    Some(self)
+  }
+
   fn filter_state_bytes(&self, key: &str) -> Option<Vec<u8>> {
     let value = self.0.get_filter_state_bytes(key.as_bytes())?;
     Some(value.as_slice().to_vec())

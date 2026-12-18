@@ -120,6 +120,7 @@ impl Connection {
         Box::new(ShadowLog {
           headers: headers.clone(),
           record: TryLog {
+            logged: true,
             start_ms: self.shared.env.now_millis(),
             start_ns: now,
             ..TryLog::default()

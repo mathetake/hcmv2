@@ -1243,6 +1243,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
 
   fn set_health_check(&mut self) {
     self.state.info.health_check = true;
+    // The health check filter's `activeSpan().setSampled(false)`.
+    if let Some(span) = self.state.tracing.as_ref().and_then(|t| t.span.as_ref()) {
+      span.set_sampled(false);
+    }
   }
 
   fn route_metadata(&self) -> Option<&Metadata> {

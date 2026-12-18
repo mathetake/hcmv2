@@ -25,6 +25,8 @@ pub struct StreamInfo<'a> {
   pub start_ms: u64,
   /// Why the stream is traced, or not, as `shouldTraceRequest` decides.
   pub trace_reason: crate::tracing::Reason,
+  /// The IDs of the stream's span, where the context has the span.
+  pub trace_ids: Option<&'a crate::tracing::TraceIds>,
   /// A filter took the stream for a health check.
   pub health_check: bool,
   /// `%PROTOCOL%` is `HTTP/1.0` rather than `HTTP/1.1`.
@@ -382,6 +384,9 @@ enum Piece {
     serialization: FilterStateSerialization,
     max_length: Option<usize>,
   },
+  /// `%TRACE_ID%` and `%SPAN_ID%` of the stream's span.
+  TraceId,
+  SpanId,
   /// A command HCM v2 knows no value for.
   Nothing,
 }
@@ -1040,8 +1045,15 @@ fn parse_command(command: &str, arg: &str, len: Option<usize>) -> Result<Piece, 
     },
     // The HCM never sets the stream's connection termination details.
     "CONNECTION_TERMINATION_DETAILS" => only(Piece::Nothing),
-    // The active span is the null tracer's, whose IDs are empty.
-    "TRACE_ID" | "SPAN_ID" => only(Piece::Nothing),
+    // Without a tracer the active span is the null tracer's, whose IDs are empty.
+    "TRACE_ID" => {
+      crate::tracing::want_ids();
+      only(Piece::TraceId)
+    },
+    "SPAN_ID" => {
+      crate::tracing::want_ids();
+      only(Piece::SpanId)
+    },
     "ENVIRONMENT" => {
       verify(ParamsRequiredLength, command, arg, len)?;
       let value = std::env::var_os(arg).map_or(b"-".to_vec(), |v| {
@@ -1140,7 +1152,7 @@ fn header_pair(arg: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
 }
 
 /// `HeaderUtility::headerNameIsValid`.
-fn header_name_is_valid(name: &str) -> bool {
+pub(crate) fn header_name_is_valid(name: &str) -> bool {
   let name = match name.strip_prefix(':') {
     Some("") => return false,
     Some(rest) => rest,
@@ -1628,6 +1640,16 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
       return sink.number(size as u64);
     },
     Piece::LocalReplyBody => Some(Cow::Borrowed(ctx.local_reply_body)),
+    Piece::TraceId => ctx
+      .info
+      .trace_ids
+      .filter(|ids| !ids.trace.is_empty())
+      .map(|ids| Cow::Borrowed(ids.trace.as_bytes())),
+    Piece::SpanId => ctx
+      .info
+      .trace_ids
+      .filter(|ids| !ids.span.is_empty())
+      .map(|ids| Cow::Borrowed(ids.span.as_bytes())),
     Piece::QueryParam { key, max_length } => {
       let path = ctx.request_headers?.get(b":path")?;
       let (_, v) = crate::router::matcher::query_params(path)

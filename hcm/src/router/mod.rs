@@ -253,6 +253,8 @@ struct Route {
   filter_state: Vec<FilterStateMatcher>,
   /// `tracing`, whose sampling takes the place of the HCM's.
   tracing: Option<crate::tracing::Sampling>,
+  /// The custom tags and operations of `tracing`.
+  span_tags: Option<Arc<crate::tracing::SpanTags>>,
   decorator: Option<crate::tracing::Decorator>,
 }
 
@@ -739,6 +741,8 @@ impl StatNames {
   }
 }
 
+pub const IS_TIMEOUT_RETRY: &[u8] = b"x-envoy-is-timeout-retry";
+
 impl RouteTable {
   /// A table whose `typed_per_filter_config` values are created by the filters HCM v2 runs.
   pub fn new(rc: &RouteConfiguration) -> Result<Self, String> {
@@ -1123,6 +1127,11 @@ impl RouteTable {
       Some(route) => (route.tracing.as_ref(), route.decorator.as_ref()),
       None => (None, None),
     }
+  }
+
+  /// The custom tags and operations of the route's `tracing`, if it has one.
+  pub fn span_tags(&self, s: &Selected) -> Option<&Arc<crate::tracing::SpanTags>> {
+    self.vhosts[s.vhost].routes[s.route?].span_tags.as_ref()
   }
 
   /// The route's `idle_timeout`, which takes the place of the stream idle timeout.
@@ -1635,7 +1644,9 @@ impl RouteTable {
     (timeouts, retry)
   }
 
-  /// The router's `continueDoRetry`: readies the request headers for another try.
+  /// The router's `continueDoRetry`: readies the request headers for another try. Says whether
+  /// the request had no `x-envoy-is-timeout-retry` and has one now: the router adds it once the
+  /// try's upstream request is made, after what that put into the headers.
   pub fn prepare_retry(
     &self,
     s: &Selected,
@@ -1643,14 +1654,15 @@ impl RouteTable {
     attempt: &Attempt,
     timeouts: &Timeouts,
     settings: &RouterSettings,
-  ) {
+  ) -> bool {
     let vh = &self.vhosts[s.vhost];
     if vh.attempt_count_in_request {
       h.set_in_place_num(ATTEMPT_COUNT, attempt.count);
     }
+    let added = vh.timeout_retry_header && !h.contains(IS_TIMEOUT_RETRY);
     if vh.timeout_retry_header {
       h.set_in_place(
-        b"x-envoy-is-timeout-retry",
+        IS_TIMEOUT_RETRY,
         if attempt.timeout_retry {
           b"true"
         } else {
@@ -1659,6 +1671,7 @@ impl RouteTable {
       );
     }
     set_timeout_headers(timeouts, attempt.elapsed_ms, h, settings);
+    added
   }
 
   /// Changes response headers as the route says, as `finalizeResponseHeaders` does, with `info`
@@ -2257,6 +2270,13 @@ impl Route {
           operation: !t.operation.is_empty(),
         }
       }),
+      span_tags: match &r.tracing {
+        Some(t) => Some(Arc::new(
+          crate::tracing::SpanTags::new(&t.custom_tags, &t.operation, &t.upstream_operation)
+            .map_err(|e| format!("tracing: {e}"))?,
+        )),
+        None => None,
+      },
       decorator: match &r.decorator {
         Some(d) if d.operation.is_empty() => {
           return Err("decorator: operation must not be empty".to_string())

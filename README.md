@@ -21,8 +21,8 @@ Early. What works:
   with a route: matching, redirects, direct responses, weighted clusters, header changes,
   rewrites, timeouts, retries and hedging, internal redirects, mirroring and upgrades.
 - **The connection manager's own work**: path normalization, the headers it adds and removes,
-  original IP detection, timeouts, draining, overload actions, local replies, access logs and
-  runtime.
+  original IP detection, timeouts, draining, overload actions, local replies, access logs,
+  tracing and runtime.
 - **HTTP filters**: the router, ports of [Envoy's filters](#http-filters) and dynamic modules.
 
 It supports none of the deprecated fields of Envoy's API: a configuration that sets one is

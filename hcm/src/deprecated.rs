@@ -25,10 +25,19 @@ use envoy_types::pb::envoy::extensions::filters::http::ratelimit::v3::{
   RateLimit,
   RateLimitPerRoute,
 };
+use envoy_types::pb::envoy::extensions::filters::http::router::v3::Router;
 use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3 as hcm;
 use envoy_types::pb::envoy::r#type::matcher::v3::regex_matcher::EngineType;
 use envoy_types::pb::envoy::r#type::matcher::v3::RegexMatcher;
 use envoy_types::pb::envoy::service::auth::v3::{DeniedHttpResponse, OkHttpResponse};
+
+/// The router's `start_child_span`, which the HCM's `tracing.spawn_upstream_span` replaces.
+pub fn router(r: &Router) -> Result<(), String> {
+  reject(&[(
+    "envoy.extensions.filters.http.router.v3.Router.start_child_span",
+    r.start_child_span,
+  )])
+}
 
 /// The error of a configuration that sets the deprecated `field`, named as in Envoy's API.
 pub fn unsupported(field: &str) -> String {

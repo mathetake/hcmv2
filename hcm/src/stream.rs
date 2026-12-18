@@ -78,8 +78,11 @@ pub struct Info {
   /// The stream's dynamic metadata, which filters set.
   pub dynamic_metadata: Metadata,
   pub filter_state: FilterState,
-  /// What the router's upstream logs say of the current try, while it has upstream logs.
+  /// What the router's upstream logs say of the current try, while it has upstream logs or a
+  /// span.
   pub try_log: Option<Box<TryLog>>,
+  /// The IDs of the stream's span, where a format reads them.
+  pub trace_ids: Option<Box<crate::tracing::TraceIds>>,
   pub trace_reason: crate::tracing::Reason,
   /// A filter took the stream for a health check, as `StreamInfo::healthCheck` says.
   pub health_check: bool,
@@ -104,9 +107,16 @@ fn keep_try_log(log: Box<TryLog>) {
   TRY_LOGS.with(|s| s.keep(log));
 }
 
-/// What `UpstreamRequest::stream_info_` holds of a try for the router's upstream logs.
-#[derive(Debug, Clone, Default)]
+/// What `UpstreamRequest::stream_info_` holds of a try for the router's upstream logs, and the
+/// upstream request's span.
+#[derive(Debug, Default)]
 pub struct TryLog {
+  /// `UpstreamRequest::span_`, where the upstream requests have spans of their own.
+  pub span: Option<crate::tracing::Span>,
+  /// The router has upstream logs, which read the response's headers and trailers.
+  pub logged: bool,
+  /// The upstream reset the try, or its connection failed.
+  pub reset: bool,
   /// The load balancer picked a host for the try, as it did before the router's upstream request
   /// for it was made; a try without one is not logged.
   pub host: bool,
@@ -126,6 +136,62 @@ pub struct TryLog {
   pub cluster: Option<Arc<str>>,
   /// The try goes over a TCP connection pool, which has no HTTP protocol.
   pub tcp: bool,
+}
+
+impl TryLog {
+  /// `UpstreamRequest::onResetStream` for a reset that says why.
+  pub fn on_reset(&mut self, reason: &str) {
+    self.reset = true;
+    if let Some(span) = &self.span {
+      span.tag("error", "true");
+      span.tag("error.reason", reason);
+    }
+  }
+
+  /// `UpstreamRequest::decodeHeaders` of the response's headers.
+  pub fn on_response_headers(&mut self, headers: &HeaderMap) {
+    self.response_code = crate::connection::status_code(headers);
+    if let Some(span) = &self.span {
+      crate::tracing::grpc_response_tags(span, Some(headers));
+    }
+    if self.logged {
+      self.response_headers = Some(headers.clone());
+    }
+  }
+
+  /// `UpstreamRequest::decodeTrailers`.
+  pub fn on_response_trailers(&mut self, trailers: &HeaderMap) {
+    if let Some(span) = &self.span {
+      crate::tracing::grpc_response_tags(span, Some(trailers));
+    }
+    if self.logged {
+      self.response_trailers = Some(trailers.clone());
+    }
+  }
+}
+
+/// A copy of a try's record is of the same try, whose span stays with the record it started in.
+impl Clone for TryLog {
+  fn clone(&self) -> Self {
+    Self {
+      span: None,
+      logged: self.logged,
+      reset: self.reset,
+      host: self.host,
+      start_ms: self.start_ms,
+      start_ns: self.start_ns,
+      response_code: self.response_code,
+      flags: self.flags.clone(),
+      bytes_sent: self.bytes_sent,
+      bytes_received: self.bytes_received,
+      response_headers: self.response_headers.clone(),
+      response_trailers: self.response_trailers.clone(),
+      details: self.details,
+      route_name: self.route_name.clone(),
+      cluster: self.cluster.clone(),
+      tcp: self.tcp,
+    }
+  }
 }
 
 /// What the stream's info says of a try's upstream, kept aside while another try is the router's
@@ -224,6 +290,7 @@ impl Info {
     StreamInfo {
       start_ms: self.start_ms,
       trace_reason: self.trace_decision(),
+      trace_ids: self.trace_ids.as_deref(),
       health_check: self.health_check,
       now_ms: self.clock.as_ref().map_or(self.start_ms, |c| c()),
       remote: self.remote,
@@ -1038,6 +1105,36 @@ impl StreamState {
     info
   }
 
+  /// What a span of the stream is finished with, `info` being the stream's.
+  fn finish<'a>(
+    &'a self,
+    config: &'a crate::tracing::TracingConfig,
+    info: &'a StreamInfo<'a>,
+  ) -> crate::tracing::Finish<'a> {
+    crate::tracing::Finish {
+      config,
+      route: self.tracing.as_ref().and_then(|t| t.route_tags.as_deref()),
+      request_headers: self.request_headers.as_ref(),
+      response_headers: self.response_headers.as_ref(),
+      response_trailers: self.response_trailers.as_ref(),
+      info,
+      route_metadata: match (&self.route.table, &self.route.selected) {
+        (Some(t), Some(s)) => Some(t.route_metadata(s)),
+        _ => None,
+      },
+    }
+  }
+
+  /// `finalizeDownstreamSpan`, once the stream is complete.
+  pub fn finish_span(&mut self, config: &crate::tracing::TracingConfig) {
+    let Some(span) = self.tracing.as_mut().and_then(|t| t.span.take()) else {
+      return;
+    };
+    self.route();
+    let info = self.route_info();
+    crate::tracing::finalize_downstream(span, &self.finish(config, &info));
+  }
+
   /// Writes the stream's access logs, as of its end.
   pub fn log(
     &mut self,
@@ -1063,16 +1160,28 @@ impl StreamState {
   /// `UpstreamRequest::upstreamLog`: writes the router's upstream logs of the current try, as its
   /// upstream request's info has it. `remote` is the connection's remote address, which the
   /// upstream request takes rather than the stream's.
+  ///
+  /// At its end, the upstream request's span is finished, with `tracing` of the HCM.
   pub fn log_try(
     &mut self,
     logs: &[Arc<AccessLog>],
     log_type: AccessLogType,
     remote: Option<SocketAddr>,
     random: &mut dyn FnMut() -> u64,
+    tracing: Option<&crate::tracing::TracingConfig>,
   ) {
-    let Some(record) = self.info.try_log.take() else {
+    let Some(mut record) = self.info.try_log.take() else {
       return;
     };
+    let ends = log_type == AccessLogType::UpstreamEnd;
+    if logs.is_empty() && !(ends && record.span.is_some()) {
+      if ends {
+        keep_try_log(record);
+      } else {
+        self.info.try_log = Some(record);
+      }
+      return;
+    }
     if !record.host {
       if log_type != AccessLogType::UpstreamEnd {
         self.info.try_log = Some(record);
@@ -1121,6 +1230,7 @@ impl StreamState {
     info.dynamic_metadata = None;
     info.filter_state = None;
     info.virtual_cluster_name = None;
+    info.trace_ids = None;
     info.log_type = log_type;
     let ctx = Context {
       request_headers: self.request_headers.as_ref(),
@@ -1131,6 +1241,16 @@ impl StreamState {
     };
     for log in logs {
       log.log(&ctx, random);
+    }
+    if let Some((span, config)) = record.span.take().filter(|_| ends).zip(tracing) {
+      // `UpstreamRequest::resetStream`: the router lets go of a request that is not done.
+      let t = &self.info.timing;
+      if !record.reset && !(t.last_upstream_tx.is_some() && t.last_upstream_rx.is_some()) {
+        span.tag("canceled", "true");
+      }
+      // `modifySpan` reads the stream, and not its upstream request.
+      let stream = self.route_info();
+      crate::tracing::finalize_upstream(span, &self.finish(config, &stream), &info);
     }
     if log_type != AccessLogType::UpstreamEnd {
       self.info.try_log = Some(record);

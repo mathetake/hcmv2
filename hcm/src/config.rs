@@ -420,13 +420,6 @@ impl Config {
       append_local_overload: hcm.append_local_overload,
       unsupported: unsupported_http1_fields(&hcm)
         .into_iter()
-        .chain(
-          hcm
-            .tracing
-            .as_ref()
-            .and_then(|t| t.provider.as_ref())
-            .map(|_| "tracing.provider"),
-        )
         .chain(unsupported_fields(hcm))
         .chain(unsupported_router_fields(router))
         .chain(upgrade_routers.then_some("upgrade_configs.filters (router)"))
@@ -636,10 +629,10 @@ fn request_id_options(hcm: &HttpConnectionManager) -> Result<(bool, bool), Strin
   ))
 }
 
-/// `tracing`, as `ConnectionManagerTracingConfig` reads it. Without a span, nothing else of it
-/// has an effect, and spans are not reported to its `provider`.
+/// `tracing`, as `ConnectionManagerTracingConfig` reads it. Without a `provider` there is the
+/// null tracer, and only the sampling and the decorators have an effect.
 fn tracing(hcm: &HttpConnectionManager) -> Result<Option<crate::tracing::TracingConfig>, String> {
-  use crate::tracing::{Fraction, Sampling, TracingConfig};
+  use crate::tracing::{Fraction, Sampling, SpanTags, TracingConfig};
   let Some(t) = &hcm.tracing else {
     return Ok(None);
   };
@@ -668,6 +661,16 @@ fn tracing(hcm: &HttpConnectionManager) -> Result<Option<crate::tracing::Tracing
       operation: !t.operation.is_empty(),
     },
     request_id_sampling: request_id_options(hcm)?.1,
+    provider: t.provider.as_ref().map(Message::encode_to_vec),
+    verbose: t.verbose,
+    max_path_tag_length: t
+      .max_path_tag_length
+      .as_ref()
+      .map_or(crate::tracing::DEFAULT_MAX_PATH_TAG_LENGTH, |v| v.value),
+    spawn_upstream_span: t.spawn_upstream_span.as_ref().is_some_and(|v| v.value),
+    no_context_propagation: t.no_context_propagation,
+    tags: SpanTags::new(&t.custom_tags, &t.operation, &t.upstream_operation)
+      .map_err(|e| format!("tracing.{e}"))?,
   }))
 }
 
@@ -827,6 +830,7 @@ fn http_filters(list: &[HttpFilterProto]) -> Result<(Vec<HttpFilter>, Router), S
           f.name
         )
       })?;
+      crate::deprecated::router(&router)?;
       saw_router = true;
       continue;
     }
@@ -2627,6 +2631,7 @@ mod tests {
           operation: false,
         },
         request_id_sampling: true,
+        ..TracingConfig::default()
       })
     );
     let percent = |value| Some(with(|p: &mut Percent| p.value = value));
@@ -2686,6 +2691,169 @@ mod tests {
   }
 
   #[test]
+  fn tracing_takes_its_provider_and_what_its_spans_are_given() {
+    use crate::tracing::{CustomTag, MetadataKind, TagSource, TagType, TracingConfig};
+    use envoy_types::pb::envoy::config::trace::v3::tracing::Http;
+    use envoy_types::pb::envoy::r#type::metadata::v3::metadata_key::path_segment::Segment;
+    use envoy_types::pb::envoy::r#type::metadata::v3::metadata_key::PathSegment;
+    use envoy_types::pb::envoy::r#type::metadata::v3::metadata_kind::{Kind, Route};
+    use envoy_types::pb::envoy::r#type::metadata::v3::{MetadataKey, MetadataKind as KindProto};
+    use envoy_types::pb::envoy::r#type::tracing::v3::custom_tag::{
+      Environment,
+      Header,
+      Literal,
+      Metadata,
+      Type,
+      ValueType,
+    };
+    use envoy_types::pb::envoy::r#type::tracing::v3::CustomTag as TagProto;
+    let tag = |name: &str, value_type: ValueType, t: Type| {
+      with(|c: &mut TagProto| {
+        c.tag = name.to_string();
+        c.value_type = value_type as i32;
+        c.r#type = Some(t);
+      })
+    };
+    let literal = |v: &str| Type::Literal(with(|l: &mut Literal| l.value = v.to_string()));
+    let mut hcm = base();
+    let provider = with(|p: &mut Http| p.name = "envoy.tracers.zipkin".to_string());
+    hcm.tracing = Some(with(|t: &mut Tracing| {
+      t.provider = Some(provider.clone());
+      t.verbose = true;
+      t.max_path_tag_length = u32_value(7);
+      t.spawn_upstream_span = Some(with(|b: &mut BoolValue| b.value = true));
+      t.no_context_propagation = true;
+      t.operation = "%REQ(:method)%".to_string();
+      t.upstream_operation = "to %UPSTREAM_CLUSTER%".to_string();
+      t.custom_tags = vec![
+        tag("a", ValueType::Unspecified, literal("one")),
+        tag("a", ValueType::String, literal("two")),
+        tag("n", ValueType::Int, literal("3")),
+        tag(
+          "e",
+          ValueType::Bool,
+          Type::Environment(with(|e: &mut Environment| {
+            e.name = "HCM_V2_NO_SUCH_VARIABLE".to_string();
+            e.default_value = "unset".to_string();
+          })),
+        ),
+        tag(
+          "h",
+          ValueType::Double,
+          Type::RequestHeader(with(|h: &mut Header| {
+            h.name = "X-Tag".to_string();
+            h.default_value = "none".to_string();
+          })),
+        ),
+        tag(
+          "m",
+          ValueType::String,
+          Type::Metadata(with(|m: &mut Metadata| {
+            m.kind = Some(with(|k: &mut KindProto| {
+              k.kind = Some(Kind::Route(Route::default()));
+            }));
+            m.metadata_key = Some(with(|k: &mut MetadataKey| {
+              k.key = "ns".to_string();
+              k.path = vec![with(|p: &mut PathSegment| {
+                p.segment = Some(Segment::Key("k".to_string()));
+              })];
+            }));
+            m.default_value = "d".to_string();
+          })),
+        ),
+        tag("v", ValueType::String, Type::Value("%REQ(x)%".to_string())),
+      ];
+    }));
+    let c = parse(&hcm).unwrap();
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+    let t = c.tracing.unwrap();
+    assert_eq!(t.provider, Some(provider.encode_to_vec()));
+    assert!(t.verbose && t.spawn_upstream_span && t.no_context_propagation);
+    assert_eq!(t.max_path_tag_length, 7);
+    assert!(t.tags.operation.is_some() && t.tags.upstream_operation.is_some());
+    let parsed = |name: &str, value_type, v: &str| CustomTag {
+      name: name.to_string(),
+      value_type,
+      source: TagSource::Literal(v.to_string()),
+    };
+    assert_eq!(
+      t.tags.custom[.. 5],
+      [
+        // The first tag of a name stays.
+        parsed("a", TagType::String, "one"),
+        parsed("n", TagType::Int, "3"),
+        parsed("e", TagType::Bool, "unset"),
+        CustomTag {
+          name: "h".to_string(),
+          value_type: TagType::Double,
+          source: TagSource::RequestHeader {
+            name: b"x-tag".to_vec(),
+            default: "none".to_string(),
+          },
+        },
+        CustomTag {
+          name: "m".to_string(),
+          value_type: TagType::String,
+          source: TagSource::Metadata {
+            kind: MetadataKind::Route,
+            namespace: "ns".to_string(),
+            path: vec!["k".to_string()],
+            default: "d".to_string(),
+          },
+        },
+      ]
+    );
+    assert!(matches!(t.tags.custom[5].source, TagSource::Format(_)));
+    assert_eq!(t.tags.custom.len(), 6);
+
+    // Without any of it, the spans are the null tracer's.
+    hcm.tracing = Some(Tracing::default());
+    let t = parse(&hcm).unwrap().tracing.unwrap();
+    assert_eq!(
+      (t.provider, t.verbose, t.max_path_tag_length),
+      (None, false, 256)
+    );
+    assert_eq!(t.tags, TracingConfig::default().tags);
+
+    for (tracing, error) in [
+      (
+        with(|t: &mut Tracing| t.custom_tags = vec![TagProto::default()]),
+        "tracing.custom_tags: tag: value length must be at least 1 characters",
+      ),
+      (
+        with(|t: &mut Tracing| {
+          t.custom_tags = vec![with(|c: &mut TagProto| c.tag = "t".to_string())];
+        }),
+        "tracing.custom_tags: t: type is required",
+      ),
+      (
+        with(|t: &mut Tracing| t.custom_tags = vec![tag("t", ValueType::String, literal(""))]),
+        "tracing.custom_tags: t: literal: value length must be at least 1 characters",
+      ),
+    ] {
+      hcm.tracing = Some(tracing);
+      assert_eq!(parse(&hcm).unwrap_err(), error);
+    }
+  }
+
+  #[test]
+  fn the_routers_start_child_span_is_rejected() {
+    let mut h = base();
+    h.http_filters = vec![router_with(with(|r: &mut Router| {
+      #[allow(deprecated)]
+      {
+        r.start_child_span = true;
+      }
+    }))];
+    assert_eq!(
+      parse(&h).unwrap_err(),
+      crate::deprecated::unsupported(
+        "envoy.extensions.filters.http.router.v3.Router.start_child_span"
+      )
+    );
+  }
+
+  #[test]
   fn no_filters_means_the_router_alone() {
     let mut hcm = base();
     hcm.http_filters.clear();
@@ -2695,9 +2863,6 @@ mod tests {
   #[test]
   fn unsupported_fields_are_reported() {
     let mut hcm = base();
-    hcm.tracing = Some(with(|t: &mut Tracing| {
-      t.provider = Some(Default::default())
-    }));
     hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
       o.max_headers_count = u32_value(7);
       o.max_response_headers_kb = u32_value(1);
@@ -2713,7 +2878,6 @@ mod tests {
     assert_eq!(
       parse(&hcm).unwrap().unsupported,
       vec![
-        "tracing.provider",
         "internal_address_config",
         "common_http_protocol_options",
         "scheme_header_transformation"

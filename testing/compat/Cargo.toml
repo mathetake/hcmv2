@@ -18,3 +18,4 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"] }
 envoy-types = { workspace = true }
 libc = { workspace = true }
 prost = { workspace = true }
+serde_json = { workspace = true }

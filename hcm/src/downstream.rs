@@ -93,6 +93,10 @@ pub trait DownstreamConnection {
   fn bytes_sent(&mut self) -> Option<u64> {
     None
   }
+  /// Envoy's tracer of the HCM's `tracing.provider`, where the HCM has one.
+  fn tracer(&mut self) -> Option<&mut dyn crate::tracing::Tracer> {
+    None
+  }
 }
 
 /// The value of a socket option.
@@ -263,6 +267,8 @@ pub(crate) mod tests {
     pub bytes_sent: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// The metrics updated, by the network filter's IDs.
     pub metrics: Vec<(usize, Update)>,
+    /// The tracer, if the connection has one.
+    pub tracer: Option<FakeTracer>,
     pub upstream_socket_options: Vec<(i64, i64, State, SocketValue)>,
     /// What `should_drain_close` gives.
     pub drain_close: bool,
@@ -276,7 +282,159 @@ pub(crate) mod tests {
     pub reads_taken: u32,
   }
 
+  /// A tracer that keeps what it is asked to do. Its spans are numbered from 1 on.
+  #[derive(Default)]
+  pub struct FakeTracer {
+    /// What was done, as `start <id> ...`, `tag <id> <name>=<value>` and so on.
+    pub calls: Vec<String>,
+    pub spans: u64,
+    /// The spans that were started and not finished.
+    pub open: Vec<u64>,
+    /// What starting a span and injecting its context change of the request's headers.
+    pub start_changes: Vec<crate::tracing::HeaderChange>,
+    pub inject_changes: Vec<crate::tracing::HeaderChange>,
+    /// The tracer starts no span.
+    pub no_span: bool,
+    /// The spans follow the decision of their trace context, and not the local one.
+    pub remote_decision: bool,
+    /// The spans are not reported.
+    pub not_exported: bool,
+  }
+
+  impl FakeTracer {
+    fn header(h: &crate::headers::HeaderMap, key: &[u8]) -> String {
+      String::from_utf8_lossy(h.get(key).unwrap_or(b"-")).into_owned()
+    }
+
+    fn new_span(&mut self) -> u64 {
+      self.spans += 1;
+      self.open.push(self.spans);
+      self.spans
+    }
+  }
+
+  impl crate::tracing::Tracer for FakeTracer {
+    fn start_span(
+      &mut self,
+      headers: &crate::headers::HeaderMap,
+      kind: crate::tracing::SpanKind,
+      reason: crate::tracing::Reason,
+      health_check: bool,
+      start_ns: u64,
+    ) -> Option<(u64, Vec<crate::tracing::HeaderChange>)> {
+      if self.no_span {
+        self.calls.push("start none".to_string());
+        return None;
+      }
+      let id = self.new_span();
+      self.calls.push(format!(
+        "start {id} {} {}{}{}{reason:?} at={start_ns}",
+        Self::header(headers, b":path"),
+        if kind.egress { "egress " } else { "" },
+        if kind.spawn_upstream_span {
+          "spawn "
+        } else {
+          ""
+        },
+        if health_check { "health-check " } else { "" },
+      ));
+      Some((id, self.start_changes.clone()))
+    }
+
+    fn set_operation(&mut self, span: u64, operation: &str) {
+      self.calls.push(format!("operation {span} {operation}"));
+    }
+
+    fn set_tag(
+      &mut self,
+      span: u64,
+      name: &str,
+      value: &[u8],
+      value_type: crate::tracing::TagType,
+    ) {
+      let value = String::from_utf8_lossy(value);
+      self.calls.push(match value_type {
+        crate::tracing::TagType::String => format!("tag {span} {name}={value}"),
+        t => format!("tag {span} {name}={value} ({t:?})"),
+      });
+    }
+
+    fn log(&mut self, span: u64, timestamp_ns: u64, event: &str) {
+      self
+        .calls
+        .push(format!("log {span} {event} at={timestamp_ns}"));
+    }
+
+    fn set_sampled(&mut self, span: u64, sampled: bool) {
+      self.calls.push(format!("sampled {span} {sampled}"));
+    }
+
+    fn use_local_decision(&mut self, _span: u64) -> bool {
+      !self.remote_decision
+    }
+
+    fn is_exported(&mut self, _span: u64) -> bool {
+      !self.not_exported
+    }
+
+    fn spawn_child(
+      &mut self,
+      span: u64,
+      kind: crate::tracing::SpanKind,
+      name: &str,
+      start_ns: u64,
+    ) -> Option<u64> {
+      if self.no_span {
+        return None;
+      }
+      let id = self.new_span();
+      self.calls.push(format!(
+        "child {id} of {span} {name:?}{}{} at={start_ns}",
+        if kind.egress { " egress" } else { "" },
+        if kind.spawn_upstream_span {
+          " spawn"
+        } else {
+          ""
+        },
+      ));
+      Some(id)
+    }
+
+    fn inject_context(
+      &mut self,
+      span: u64,
+      headers: &crate::headers::HeaderMap,
+      upstream: Option<crate::connection::UpstreamId>,
+    ) -> Vec<crate::tracing::HeaderChange> {
+      self.calls.push(format!(
+        "inject {span} {} upstream={upstream:?}",
+        Self::header(headers, b":path")
+      ));
+      self.inject_changes.clone()
+    }
+
+    fn trace_id(&mut self, span: u64) -> Option<String> {
+      Some(format!("trace-of-{span}"))
+    }
+
+    fn span_id(&mut self, span: u64) -> Option<String> {
+      Some(format!("span-{span}"))
+    }
+
+    fn finish(&mut self, span: u64) {
+      self.open.retain(|s| *s != span);
+      self.calls.push(format!("finish {span}"));
+    }
+  }
+
   impl DownstreamConnection for FakeConnection {
+    fn tracer(&mut self) -> Option<&mut dyn crate::tracing::Tracer> {
+      self
+        .tracer
+        .as_mut()
+        .map(|t| t as &mut dyn crate::tracing::Tracer)
+    }
+
     fn filter_state_bytes(&self, key: &str) -> Option<Vec<u8>> {
       self.bytes.get(key).cloned()
     }
