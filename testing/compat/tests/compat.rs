@@ -5445,6 +5445,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(many_routes_cases())
     .chain(many_policies_cases())
     .chain(many_rules_cases())
+    .chain(compressor_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -5619,6 +5620,11 @@ fn run_unit(
         for t in &mut v.trace {
           *t = mask_appended_xff(t, ", x-");
         }
+      }
+    }
+    if kind.starts_with("compressor") {
+      for v in [&mut v1, &mut v2] {
+        mask_compressed_sizes(v);
       }
     }
     // How many pieces the bytes of a body come in depends on when they arrive, which differs
@@ -6457,6 +6463,893 @@ fn many_rules_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ),
     ],
   )]
+}
+
+/// Envoy's zlib and HCM v2's do not write the same bytes for the same body, so how many bytes a
+/// compressed body takes is left out of what is compared.
+fn mask_compressed_sizes(v: &mut Observation) {
+  for line in &mut v.access_log {
+    // The bytes received and sent come after the code and flags, and in an upstream log after
+    // its type too.
+    let at = if line.starts_with("up ") { 4 } else { 3 };
+    let mut fields: Vec<&str> = line.split(' ').collect();
+    if fields.len() > at + 1 {
+      (fields[at], fields[at + 1]) = ("N", "N");
+      *line = fields.join(" ");
+    }
+  }
+  for stat in &mut v.hcm_stats {
+    if let Some((name, _)) = stat.split_once(' ') {
+      if name.ends_with("total_compressed_bytes") {
+        *stat = format!("{name} changed");
+      }
+    }
+  }
+}
+
+/// A compressor filter, named `name` with a library named `library` of the kind `kind`, and the
+/// rest of its configuration as YAML 4 spaces in.
+fn compressor_filter(name: &str, library: &str, kind: &str, rest: &str) -> String {
+  format!(
+    "- name: {name}\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor\n    \
+     compressor_library:\n      name: {library}\n      typed_config: {{\"@type\": \
+     type.googleapis.com/envoy.extensions.compression.{kind}}}\n{rest}"
+  )
+}
+
+/// Routes to the backend that `x-r` picks by the name of each of `routes`, whose per-filter
+/// configurations of compressor filters are YAML flow mappings by filter name, and a direct
+/// response of text for `x-r: direct`. Other requests take a route without any.
+fn compressor_routes(routes: &[(&str, &str)]) -> String {
+  const PER_ROUTE: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.compressor.v3.CompressorPerRoute";
+  let mut yaml =
+    "route_config:\n  virtual_hosts:\n  - name: z\n    domains: [\"*\"]\n    routes:\n".to_string();
+  for (name, per_filter) in routes {
+    let per_filter = per_filter.replace("@PER_ROUTE", &format!("\"@type\": {PER_ROUTE}"));
+    yaml += &format!(
+      "    - match: {{prefix: /, headers: [{{name: x-r, string_match: {{exact: \
+       \"{name}\"}}}}]}}\n      route: {{cluster: backend}}\n      typed_per_filter_config: \
+       {per_filter}\n"
+    );
+  }
+  yaml += &format!(
+    "    - match: {{prefix: /, headers: [{{name: x-r, string_match: {{exact: direct}}}}]}}\n      \
+     direct_response: {{status: 200, body: {{inline_string: \"{}\"}}}}\n    - match: {{prefix: \
+     /}}\n      route: {{cluster: backend}}\n",
+    "direct response text ".repeat(4)
+  );
+  yaml
+}
+
+/// The compressor filter: which responses and requests it compresses, with which of the
+/// encodings its filters offer, and what it does to their headers.
+fn compressor_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const GZIP: &str = "gzip.compressor.v3.Gzip";
+  const BROTLI: &str = "brotli.compressor.v3.Brotli";
+  // A response of the backend with `headers`, to a request with `request` headers.
+  let z = |path: &str, request: &str, headers: &str| {
+    req(
+      path,
+      &format!("Host: example.com\r\n{request}x-z: {headers}\r\n"),
+    )
+  };
+  let text = "content-type: text/plain";
+  // A request that accepts `accept`, for a response of text.
+  let accepting = |accept: &str| {
+    z(
+      "/z/plain/200",
+      &format!("accept-encoding: {accept}\r\n"),
+      text,
+    )
+  };
+  let gzip = "accept-encoding: gzip\r\n";
+  let post = |path: &str, headers: &str, body: &str| {
+    Step::new(
+      format!("POST {path} HTTP/1.1\r\nHost: example.com\r\n{headers}\r\n{body}").as_bytes(),
+    )
+  };
+  let body = "a request body that is long enough to be compressed, twice: ".repeat(2);
+  // An HTTP/2 request that accepts `accept`, for a response of text.
+  let h2z = |path: &str, accept: &str| {
+    H2Request::get(path)
+      .header("accept-encoding", accept)
+      .header("x-z", text)
+  };
+  let h2_post = |body: &str, trailers: &[(&str, &str)]| H2Request {
+    method: "POST".to_string(),
+    body: body.as_bytes().to_vec(),
+    trailers: trailers
+      .iter()
+      .map(|(k, v)| (k.to_string(), v.to_string()))
+      .collect(),
+    ..H2Request::get("/").header("content-type", "text/plain")
+  };
+  let sized = |headers: &str, body: &str| {
+    post(
+      "/",
+      &format!("{headers}content-length: {}\r\n", body.len()),
+      body,
+    )
+  };
+  let chunked = |headers: &str, chunks: &[&str], trailers: &str| {
+    let mut coded = String::new();
+    for chunk in chunks {
+      coded += &format!("{:x}\r\n{chunk}\r\n", chunk.len());
+    }
+    post(
+      "/",
+      &format!("{headers}transfer-encoding: chunked\r\n"),
+      &format!("{coded}0\r\n{trailers}\r\n"),
+    )
+  };
+
+  // Two filters with their defaults, which settle on one encoding between them.
+  let defaults = Additions {
+    filters: format!(
+      "{}{}",
+      compressor_filter("gz", "gzlib", GZIP, ""),
+      compressor_filter("br", "brlib", BROTLI, "")
+    )
+    .leak(),
+    routes: compressor_routes(&[
+      (
+        "off",
+        "{gz: {@PER_ROUTE, disabled: true}, br: {@PER_ROUTE, disabled: true}}",
+      ),
+      ("gz-off", "{gz: {@PER_ROUTE, disabled: true}}"),
+      ("br-off", "{br: {@PER_ROUTE, disabled: true}}"),
+      (
+        "gz-br",
+        "{gz: {@PER_ROUTE, overrides: {compressor_library: {name: other, typed_config: \
+         {\"@type\": \
+         type.googleapis.com/envoy.extensions.compression.brotli.compressor.v3.Brotli, quality: \
+         9}}}}}",
+      ),
+      (
+        "strip",
+        "{gz: {@PER_ROUTE, overrides: {response_direction_config: {remove_accept_encoding_header: \
+         true}}}}",
+      ),
+    ])
+    .leak(),
+    ..Additions::default()
+  };
+  let default_cases: Vec<Case> = vec![
+    (
+      "compressor_an_accepted_encoding",
+      vec![
+        accepting("gzip"),
+        accepting("br"),
+        accepting("gzip, br"),
+        accepting("br, gzip"),
+      ],
+    ),
+    (
+      "compressor_the_most_wanted_encoding",
+      vec![
+        accepting("gzip;q=0.5, br;q=0.9"),
+        accepting("gzip;q=0.9, br;q=0.5"),
+        accepting("deflate, gzip;q=0.2, identity;q=0.1"),
+        accepting("identity;q=0.5, gzip;q=0.2"),
+        accepting("identity, gzip"),
+        accepting("gzip, identity"),
+        accepting("gzip;q=1.5, br;q=2"),
+      ],
+    ),
+    (
+      "compressor_a_wildcard",
+      vec![
+        accepting("*"),
+        accepting("*;q=0.5, br;q=0.1"),
+        accepting("gzip;q=0, *"),
+        accepting("gzip;q=0, br;q=0, *"),
+        accepting("*;q=0"),
+        accepting("identity;q=0, *;q=0.5"),
+      ],
+    ),
+    (
+      "compressor_an_encoding_no_filter_offers",
+      vec![
+        accepting("deflate"),
+        accepting("zstd, compress"),
+        accepting("GZIP"),
+        accepting("identity"),
+        accepting("gzip;q=0"),
+        accepting("gzip;q=0, br;q=0"),
+        z("/z/plain/200", "", text),
+        z("/z/plain/200", "accept-encoding:\r\n", text),
+      ],
+    ),
+    (
+      "compressor_odd_accept_encodings",
+      vec![
+        accepting(" gzip ; q=0.8 , br ; q = 0.9"),
+        accepting("gzip;level=5"),
+        accepting("gzip;Q=0.1, br;q=0.2"),
+        accepting("gzip;q=abc, br;q=0.1"),
+        accepting("gzip;q=, br"),
+        accepting("gzip;q=1;x=2"),
+        accepting(",gzip,,"),
+        accepting("gzip;q=0.001, br;q=1e-9"),
+        accepting("gzip;q=-1, br;q=0.1"),
+        accepting("br;q=+0.5, gzip;q=.6"),
+        accepting("gzip;q=inf, br;q=nan"),
+      ],
+    ),
+    (
+      "compressor_repeated_accept_encoding_headers",
+      vec![
+        z(
+          "/z/plain/200",
+          "accept-encoding: deflate\r\naccept-encoding: br\r\n",
+          text,
+        ),
+        z(
+          "/z/plain/200",
+          "accept-encoding: gzip;q=0\r\naccept-encoding: gzip\r\n",
+          text,
+        ),
+      ],
+    ),
+    (
+      "compressor_content_types",
+      vec![
+        z("/z/plain/200", gzip, ""),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: application/json; charset=utf-8",
+        ),
+        z("/z/plain/200", gzip, "content-type: TEXT/HTML"),
+        z("/z/plain/200", gzip, "content-type:  text/css  ;x"),
+        z("/z/plain/200", gzip, "content-type: image/png"),
+        z("/z/plain/200", gzip, "content-type: text/plainer"),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: application/grpc-web+proto",
+        ),
+        z("/z/plain/200", gzip, "content-type: application/grpc"),
+      ],
+    ),
+    (
+      "compressor_lengths",
+      vec![
+        z("/z/plain/29", gzip, text),
+        z("/z/plain/30", gzip, text),
+        z("/z/plain/0", gzip, text),
+        z("/z/plain/5000", gzip, text),
+        z("/z/plain/100000", "accept-encoding: br\r\n", text),
+        z("/z/plain/100000", gzip, text),
+      ],
+    ),
+    (
+      "compressor_bodies_without_a_length",
+      vec![
+        z("/z/chunked/200", gzip, text),
+        z("/z/chunked/10", gzip, text),
+        z("/z/chunked/1", "accept-encoding: br\r\n", text),
+        z("/z/chunked/0", gzip, text),
+        z("/z/chunked-gap/3000", gzip, text),
+        z("/z/chunked-gap/3000", "accept-encoding: br\r\n", text),
+      ],
+    ),
+    (
+      "compressor_bodies_with_trailers",
+      vec![
+        z("/z/trailers/200", gzip, text),
+        z("/z/trailers/200", "accept-encoding: br\r\n", text),
+        z("/z/trailers/0", gzip, text),
+        z("/z/trailers-gap/3000", gzip, text),
+      ],
+    ),
+    (
+      "compressor_responses_without_a_body",
+      vec![
+        Step::new(
+          format!("HEAD /z/plain/200 HTTP/1.1\r\nHost: example.com\r\n{gzip}x-z: {text}\r\n\r\n")
+            .as_bytes(),
+        ),
+        z("/z/s204/0", gzip, text),
+        z("/z/s304/0", gzip, "content-type: text/plain|etag: \"e\""),
+      ],
+    ),
+    (
+      "compressor_etags",
+      vec![
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|etag: \"strong\"",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|etag: W/\"weak\"",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|etag: w/\"weak\"",
+        ),
+        z("/z/plain/200", gzip, "content-type: text/plain|etag: W"),
+        z(
+          "/z/plain/200",
+          "",
+          "content-type: text/plain|etag: \"strong\"",
+        ),
+        z(
+          "/z/plain/200",
+          "accept-encoding: deflate\r\n",
+          "content-type: text/plain|etag: \"strong\"",
+        ),
+      ],
+    ),
+    (
+      "compressor_cache_control",
+      vec![
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|cache-control: no-transform",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|cache-control: public,  No-Transform ",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|cache-control: no-transformer, max-age=1",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|cache-control: max-age=1|cache-control: no-transform",
+        ),
+      ],
+    ),
+    (
+      "compressor_responses_that_are_encoded_already",
+      vec![
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|content-encoding: identity",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|content-encoding: deflate",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|content-encoding:",
+        ),
+      ],
+    ),
+    (
+      "compressor_vary",
+      vec![
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|vary: Origin",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|vary: Accept-Encoding",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|vary: Origin , Accept-Encoding",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|vary: accept-encoding",
+        ),
+        z("/z/plain/200", gzip, "content-type: text/plain|vary: *"),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|vary: Origin|vary: X",
+        ),
+        z("/z/plain/200", "", "content-type: text/plain|vary: Origin"),
+        z("/z/plain/200", "accept-encoding: identity\r\n", text),
+        z("/z/plain/200", gzip, "content-type: image/png|vary: Origin"),
+        z("/z/plain/10", gzip, text),
+        z(
+          "/z/chunked/200",
+          gzip,
+          "content-type: text/plain|vary: Origin",
+        ),
+      ],
+    ),
+    (
+      "compressor_statuses",
+      vec![
+        z("/z/s404/200", gzip, text),
+        z("/z/s500/200", gzip, text),
+        z("/z/s206/200", gzip, text),
+      ],
+    ),
+    (
+      "compressor_a_route_that_disables_it",
+      vec![
+        z("/z/plain/200", &format!("{gzip}x-r: off\r\n"), text),
+        z(
+          "/z/plain/200",
+          "accept-encoding: gzip, br\r\nx-r: gz-off\r\n",
+          text,
+        ),
+        z(
+          "/z/plain/200",
+          "accept-encoding: br;q=0.1, gzip\r\nx-r: gz-off\r\n",
+          text,
+        ),
+        z(
+          "/z/plain/200",
+          "accept-encoding: br, gzip\r\nx-r: br-off\r\n",
+          text,
+        ),
+        z(
+          "/z/plain/200",
+          "accept-encoding: gzip\r\nx-r: br-off\r\n",
+          text,
+        ),
+      ],
+    ),
+    (
+      "compressor_a_route_with_its_own_library",
+      vec![
+        z(
+          "/z/plain/200",
+          "accept-encoding: gzip\r\nx-r: gz-br\r\n",
+          text,
+        ),
+        z(
+          "/z/plain/200",
+          "accept-encoding: br\r\nx-r: gz-br\r\n",
+          text,
+        ),
+        z(
+          "/z/plain/200",
+          "accept-encoding: gzip, br\r\nx-r: gz-br\r\n",
+          text,
+        ),
+        z(
+          "/z/chunked/200",
+          "accept-encoding: *\r\nx-r: gz-br\r\n",
+          text,
+        ),
+      ],
+    ),
+    (
+      "compressor_a_route_that_removes_accept_encoding",
+      vec![
+        z(
+          "/z/plain/200",
+          "accept-encoding: gzip\r\nx-r: strip\r\n",
+          text,
+        ),
+        z(
+          "/z/plain/200",
+          "accept-encoding: br\r\nx-r: strip\r\n",
+          text,
+        ),
+        z("/z/plain/200", "x-r: strip\r\n", text),
+      ],
+    ),
+    (
+      "compressor_a_direct_response",
+      vec![
+        req("/", &format!("Host: example.com\r\n{gzip}x-r: direct\r\n")),
+        req(
+          "/",
+          "Host: example.com\r\naccept-encoding: br\r\nx-r: direct\r\n",
+        ),
+        req("/", "Host: example.com\r\nx-r: direct\r\n"),
+      ],
+    ),
+    (
+      "compressor_requests_are_left_alone",
+      vec![
+        sized("content-type: text/plain\r\n", &body),
+        chunked("content-type: text/plain\r\n", &[&body], ""),
+      ],
+    ),
+    (
+      "compressor_informational_responses",
+      vec![
+        req("/continue", &format!("Host: example.com\r\n{gzip}")),
+        req("/early-hints", &format!("Host: example.com\r\n{gzip}")),
+      ],
+    ),
+    (
+      "compressor_http2",
+      vec![
+        Step::h2(vec![h2z("/z/plain/200", "gzip")]),
+        Step::h2(vec![h2z("/z/plain/200", "br")]),
+        Step::h2(vec![h2z("/z/trailers/300", "gzip")]),
+        Step::h2(vec![h2z("/z/trailers/300", "br")]),
+        Step::h2(vec![h2z("/z/chunked-gap/3000", "br;q=0.1, gzip")]),
+        Step::h2(vec![h2z("/z/chunked/0", "gzip")]),
+        Step::h2(vec![h2z("/z/trailers/0", "gzip")]),
+        Step::h2(vec![h2z("/z/plain/10", "gzip")]),
+        Step::h2(vec![h2z("/z/plain/200", "deflate")]),
+      ],
+    ),
+    (
+      "compressor_several_responses_on_a_connection",
+      vec![
+        accepting("gzip"),
+        z("/z/chunked/200", "accept-encoding: br\r\n", text),
+        z("/z/plain/200", "", text),
+        accepting("gzip"),
+      ],
+    ),
+  ];
+
+  // One filter with every setting of both directions.
+  let settings = Additions {
+    filters: compressor_filter(
+      "gz",
+      "set",
+      GZIP,
+      "        memory_level: 9\n        window_bits: 15\n        compression_level: \
+       BEST_COMPRESSION\n        compression_strategy: FILTERED\n        chunk_size: 8192\n    \
+       request_direction_config:\n      common_config:\n        min_content_length: 50\n    \
+       response_direction_config:\n      common_config:\n        min_content_length: 100\n        \
+       content_type_matcher:\n        - prefix: text/\n        - {exact: Application/JSON, \
+       ignore_case: true}\n        - safe_regex: {regex: \"image/svg.*\"}\n      \
+       disable_on_etag_header: true\n      remove_accept_encoding_header: true\n      \
+       uncompressible_response_codes: [404, 206]\n",
+    )
+    .replace(
+      "typed_config: {\"@type\": \
+       type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip}",
+      "typed_config:\n        \"@type\": \
+       type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip",
+    )
+    .leak(),
+    routes: compressor_routes(&[
+      ("off", "{gz: {@PER_ROUTE, disabled: true}}"),
+      (
+        "keep",
+        "{gz: {@PER_ROUTE, overrides: {response_direction_config: {remove_accept_encoding_header: \
+         false}}}}",
+      ),
+      (
+        "on",
+        "{gz: {@PER_ROUTE, overrides: {response_direction_config: {}}}}",
+      ),
+      ("none", "{gz: {@PER_ROUTE, overrides: {}}}"),
+    ])
+    .leak(),
+    ..Additions::default()
+  };
+  let plain = "content-type: text/plain\r\n";
+  let setting_cases: Vec<Case> = vec![
+    (
+      "compressor_settings_of_responses",
+      vec![
+        z("/z/plain/200", gzip, text),
+        z("/z/plain/99", gzip, text),
+        z("/z/plain/100", gzip, text),
+        z("/z/plain/200", gzip, "content-type: text/anything"),
+        z("/z/plain/200", gzip, "content-type: application/json"),
+        z("/z/plain/200", gzip, "content-type: image/svg+xml"),
+        z("/z/plain/200", gzip, "content-type: application/javascript"),
+        z("/z/plain/200", gzip, ""),
+        z("/z/plain/60000", gzip, text),
+      ],
+    ),
+    (
+      "compressor_settings_of_etags_and_statuses",
+      vec![
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|etag: \"strong\"",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|etag: W/\"weak\"",
+        ),
+        z("/z/s404/200", gzip, text),
+        z("/z/s206/200", gzip, text),
+        z("/z/s500/200", gzip, text),
+        z("/z/chunked-s404/200", gzip, text),
+      ],
+    ),
+    (
+      "compressor_settings_remove_accept_encoding",
+      vec![
+        accepting("gzip, br"),
+        accepting("identity"),
+        z(
+          "/z/plain/200",
+          "accept-encoding: gzip\r\naccept-encoding: br\r\n",
+          text,
+        ),
+        z("/z/plain/200", &format!("{gzip}x-r: keep\r\n"), text),
+        z("/z/plain/200", &format!("{gzip}x-r: off\r\n"), text),
+        z("/z/plain/200", &format!("{gzip}x-r: on\r\n"), text),
+        z("/z/plain/200", &format!("{gzip}x-r: none\r\n"), text),
+      ],
+    ),
+    (
+      "compressor_requests_with_a_length",
+      vec![
+        sized(plain, &body),
+        sized(plain, &body[.. 49]),
+        sized(plain, &body[.. 50]),
+        sized("", &body),
+        sized("content-type: application/json; charset=utf-8\r\n", &body),
+        sized("content-type: image/png\r\n", &body),
+        sized(
+          "content-type: text/plain\r\ncontent-encoding: identity\r\n",
+          &body,
+        ),
+        sized("content-type: text/plain\r\nx-r: off\r\n", &body),
+        get("/"),
+      ],
+    ),
+    (
+      "compressor_requests_without_a_length",
+      vec![
+        chunked(plain, &[&body], ""),
+        chunked(plain, &["a", "b"], ""),
+        chunked(plain, &[&body, "more of the body", &body], ""),
+        chunked(plain, &[], ""),
+        chunked("content-type: image/png\r\n", &[&body], ""),
+      ],
+    ),
+    (
+      "compressor_requests_with_trailers",
+      vec![
+        chunked(plain, &[&body], "x-t: 1\r\n"),
+        chunked(plain, &[&body, &body], "x-t: 1\r\n"),
+        chunked(plain, &[], "x-t: 1\r\n"),
+        chunked("content-type: image/png\r\n", &[&body], "x-t: 1\r\n"),
+      ],
+    ),
+    (
+      "compressor_http2_requests",
+      vec![
+        Step::h2(vec![h2_post(&body, &[])]),
+        Step::h2(vec![h2_post(&body, &[("x-t", "1")])]),
+        Step::h2(vec![h2_post("", &[("x-t", "1")])]),
+        Step::h2(vec![h2_post(&body[.. 10], &[])]),
+      ],
+    ),
+    (
+      "compressor_both_directions",
+      vec![
+        Step::new(
+          format!(
+            "POST /z/plain/300 HTTP/1.1\r\nHost: example.com\r\n{gzip}{plain}x-z: \
+             {text}\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+          )
+          .as_bytes(),
+        ),
+        Step::new(
+          format!(
+            "POST /echo HTTP/1.1\r\nHost: example.com\r\n{plain}content-length: 20\r\n\r\n{}",
+            &body[.. 20]
+          )
+          .as_bytes(),
+        ),
+      ],
+    ),
+  ];
+
+  // A filter that says in a header what it did, and weakens the ETags of what it compresses.
+  let status = Additions {
+    filters: compressor_filter(
+      "gz",
+      "st",
+      GZIP,
+      "    response_direction_config:\n      status_header_enabled: true\n      \
+       weaken_etag_on_compress: true\n      disable_on_etag_header: true\n      \
+       uncompressible_response_codes: [404]\n",
+    )
+    .leak(),
+    routes: compressor_routes(&[
+      ("off", "{gz: {@PER_ROUTE, disabled: true}}"),
+      (
+        "br",
+        "{gz: {@PER_ROUTE, overrides: {compressor_library: {name: other, typed_config: \
+         {\"@type\": \
+         type.googleapis.com/envoy.extensions.compression.brotli.compressor.v3.Brotli}}}}}",
+      ),
+    ])
+    .leak(),
+    ..Additions::default()
+  };
+  let status_cases: Vec<Case> = vec![
+    (
+      "compressor_status_header_of_what_is_compressed",
+      vec![
+        z("/z/plain/200", gzip, text),
+        z("/z/chunked/200", gzip, text),
+        z("/z/trailers/200", gzip, text),
+        z("/z/plain/200", "accept-encoding: *\r\n", text),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|vary: Origin",
+        ),
+      ],
+    ),
+    (
+      "compressor_status_header_of_what_is_not",
+      vec![
+        z("/z/plain/10", gzip, text),
+        z("/z/plain/200", gzip, "content-type: image/png"),
+        z("/z/s404/200", gzip, text),
+        z("/z/plain/10", gzip, "content-type: image/png"),
+        z("/z/s404/10", gzip, "content-type: image/png"),
+        z("/z/plain/200", "", text),
+        z("/z/plain/200", "accept-encoding: br\r\n", text),
+        z("/z/plain/200", "accept-encoding: identity\r\n", text),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|cache-control: no-transform",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|content-encoding: deflate",
+        ),
+        z("/z/chunked/0", gzip, text),
+        z("/z/plain/200", &format!("{gzip}x-r: off\r\n"), text),
+        Step::new(
+          format!("HEAD /z/plain/200 HTTP/1.1\r\nHost: example.com\r\n{gzip}x-z: {text}\r\n\r\n")
+            .as_bytes(),
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|x-envoy-compression-status: mine",
+        ),
+      ],
+    ),
+    (
+      "compressor_weakened_etags",
+      vec![
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|etag: \"strong\"",
+        ),
+        z(
+          "/z/plain/200",
+          gzip,
+          "content-type: text/plain|etag: W/\"weak\"",
+        ),
+        z("/z/plain/200", gzip, "content-type: text/plain|etag:"),
+        z(
+          "/z/plain/200",
+          "",
+          "content-type: text/plain|etag: \"strong\"",
+        ),
+        z(
+          "/z/chunked/200",
+          gzip,
+          "content-type: text/plain|etag: \"strong\"",
+        ),
+      ],
+    ),
+    (
+      "compressor_status_header_with_a_route_s_library",
+      vec![
+        z("/z/plain/200", &format!("{gzip}x-r: br\r\n"), text),
+        z("/z/plain/200", "accept-encoding: br\r\nx-r: br\r\n", text),
+        z("/z/chunked/200", "accept-encoding: br\r\nx-r: br\r\n", text),
+        z("/z/plain/10", "accept-encoding: br\r\nx-r: br\r\n", text),
+      ],
+    ),
+  ];
+
+  // A filter that is off but for the routes that turn it on, before one that goes first among
+  // the encodings a request wants as much.
+  let disabled =
+    "      common_config:\n        enabled: {default_value: false, runtime_key: z.enabled}\n";
+  let choosy = Additions {
+    filters: format!(
+      "{}{}{}",
+      compressor_filter(
+        "gz",
+        "gzlib",
+        GZIP,
+        &format!(
+          "    request_direction_config:\n{disabled}    response_direction_config:\n{disabled}"
+        )
+      ),
+      compressor_filter("br", "brlib", BROTLI, "    choose_first: true\n"),
+      compressor_filter(
+        "gz2",
+        "gzlib2",
+        GZIP,
+        "    response_direction_config:\n      common_config:\n        content_type_matcher: \
+         [{exact: text/css}]\n"
+      ),
+    )
+    .leak(),
+    routes: compressor_routes(&[
+      (
+        "on",
+        "{gz: {@PER_ROUTE, overrides: {response_direction_config: {}}}}",
+      ),
+      ("br-off", "{br: {@PER_ROUTE, disabled: true}}"),
+    ])
+    .leak(),
+    ..Additions::default()
+  };
+  let css = "content-type: text/css";
+  let choosy_cases: Vec<Case> = vec![
+    (
+      "compressor_a_filter_that_goes_first",
+      vec![
+        accepting("gzip, br"),
+        accepting("br, gzip"),
+        accepting("gzip;q=0.9, br;q=0.8"),
+        accepting("gzip;q=0.5, br;q=0.5"),
+        accepting("gzip"),
+        accepting("*"),
+      ],
+    ),
+    (
+      "compressor_a_filter_that_is_off",
+      vec![
+        accepting("gzip"),
+        z("/z/plain/200", &format!("{gzip}x-r: on\r\n"), text),
+        z(
+          "/z/plain/200",
+          "accept-encoding: gzip, br\r\nx-r: on\r\n",
+          text,
+        ),
+        z(
+          "/z/plain/200",
+          "accept-encoding: gzip, br\r\nx-r: br-off\r\n",
+          text,
+        ),
+        sized(plain, &body),
+      ],
+    ),
+    (
+      "compressor_filters_of_the_same_encoding",
+      vec![
+        z("/z/plain/200", gzip, css),
+        z("/z/plain/200", "accept-encoding: gzip, br\r\n", css),
+        z(
+          "/z/plain/200",
+          "accept-encoding: gzip;q=0.9, br;q=0.1\r\n",
+          css,
+        ),
+        z("/z/plain/200", &format!("{gzip}x-r: on\r\n"), css),
+        z("/z/plain/200", "accept-encoding: deflate\r\n", css),
+        z("/z/plain/200", "", css),
+      ],
+    ),
+  ];
+  vec![
+    (defaults, default_cases),
+    (settings, setting_cases),
+    (status, status_cases),
+    (choosy, choosy_cases),
+  ]
 }
 
 /// An HTTP/2 frame.

@@ -3,6 +3,7 @@
 pub mod api_key_auth;
 pub mod basic_auth;
 pub mod buffer;
+pub mod compressor;
 pub mod cors;
 pub mod csrf;
 pub mod dynamic_modules;
@@ -92,6 +93,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (basic_auth::TYPE_URL, basic_auth::new_factory),
   (stateful_session::TYPE_URL, stateful_session::new_factory),
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
+  (compressor::TYPE_URL, compressor::new_factory),
   (cors::TYPE_URL, cors::new_factory),
   (csrf::TYPE_URL, csrf::new_factory),
   (ext_authz::TYPE_URL, ext_authz::new_factory),
@@ -127,6 +129,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
     stateful_session::new_route_config,
   ),
   (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
+  (compressor::ROUTE_TYPE_URL, compressor::new_route_config),
   (cors::ROUTE_TYPE_URL, cors::new_route_config),
   (csrf::ROUTE_TYPE_URL, csrf::new_route_config),
   (jwt_authn::ROUTE_TYPE_URL, jwt_authn::new_route_config),

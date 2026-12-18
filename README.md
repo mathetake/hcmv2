@@ -169,6 +169,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | API key auth | `envoy.filters.http.api_key_auth` | |
 | Basic auth | `envoy.filters.http.basic_auth` | |
 | Buffer | `envoy.filters.http.buffer` | |
+| Compressor | `envoy.filters.http.compressor` | gzip and Brotli |
 | CORS | `envoy.filters.http.cors` | |
 | CSRF | `envoy.filters.http.csrf` | |
 | External authorization | `envoy.filters.http.ext_authz` | An HTTP or Envoy gRPC service |
@@ -193,8 +194,8 @@ to `envoy_dynamic_module_v2_`. HCM v2 loads the modules itself and defines the c
 import (`hcm/src/filters/dynamic_modules`).
 
 - Every callback of Envoy's HTTP filter ABI is defined, except the deprecated `callback_log`,
-  which `callback_log_v2` replaces. Those for tracing and secrets act as they do when Envoy has
-  none to give; [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md#dynamic-module-http-filters) has the
+  which `callback_log_v2` replaces. Those for secrets act as they do when Envoy has none to
+  give; [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md#dynamic-module-http-filters) has the
   rest of what differs.
 - Modules are found the way Envoy finds them: `lib<name>.so` in
   `ENVOY_DYNAMIC_MODULES_SEARCH_PATH`, then the dynamic linker's search path.

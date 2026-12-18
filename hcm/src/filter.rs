@@ -439,4 +439,10 @@ pub trait HttpFilter {
 /// Creates a configured filter for each stream. Shared by all worker threads.
 pub trait HttpFilterFactory: Send + Sync {
   fn create(&self) -> Box<dyn HttpFilter>;
+
+  /// Creates the filter of a stream whose filter state is `state`, as a filter that sets
+  /// something up in `setDecoderFilterCallbacks` needs.
+  fn create_in(&self, _state: &mut FilterState) -> Box<dyn HttpFilter> {
+    self.create()
+  }
 }

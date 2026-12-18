@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod authz;
+mod coding;
 mod extproc;
 mod h2client;
 mod h2min;
@@ -60,6 +61,10 @@ const CERTS: &[(&str, &str)] = &[
 /// - `/extra`: 200 followed by bytes that are not a response.
 /// - `/repeated`: 200 with repeated headers, some of which Envoy keeps inline.
 /// - `/decorated/respond-op`: 200 with an `x-envoy-decorator-operation` of its own.
+/// - `/z/<how>/<n>`: a response with a body of `n` bytes of text and the headers the request's
+///   `x-z` names, separated by `|`. `<how>` is a list separated by `-`: `chunked` sends the body in
+///   two chunks instead of with a `content-length`, `trailers` likewise with a trailer after them,
+///   `gap` 200ms apart, and `s<code>` sets the status.
 /// - `/slow...`: 200 after a second.
 /// - `/never...`: nothing, and a close after three seconds.
 /// - `/slow-body...`: the head and part of a chunked body, the rest after a second.
@@ -539,7 +544,17 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
     let upgrade = header_value(&raw, "upgrade");
     let key = header_value(&raw, "sec-websocket-key");
     let connect = raw.starts_with(b"CONNECT ");
-    log.lock().unwrap().push(raw);
+    let coded = header_value(&raw, "content-encoding").and_then(|e| coding::decoded(&e, &body));
+    match coded {
+      // A compressed body is recorded as what it decodes to, with the head it came after.
+      Some(decoded) => {
+        let head = raw.windows(4).position(|w| w == b"\r\n\r\n");
+        let mut entry = raw[.. head.map_or(raw.len(), |n| n + 4)].to_vec();
+        entry.extend_from_slice(decoded.as_bytes());
+        log.lock().unwrap().push(entry);
+      },
+      None => log.lock().unwrap().push(raw.clone()),
+    }
     if connect {
       return serve_connect(conn, buf, &path, log);
     }
@@ -661,6 +676,61 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         )
       };
       if conn.write_all(response.as_bytes()).is_err() || close {
+        return;
+      }
+      continue;
+    }
+    if let Some((how, n)) = path.strip_prefix("/z/").and_then(|z| z.split_once('/')) {
+      let how: Vec<&str> = how.split('-').collect();
+      let has = |flag: &str| how.contains(&flag);
+      let status = how
+        .iter()
+        .find_map(|f| f.strip_prefix('s')?.parse::<u16>().ok());
+      let text: Vec<u8> = b"the quick brown fox jumps over the lazy dog. "
+        .iter()
+        .copied()
+        .cycle()
+        .take(n.parse().unwrap_or(0))
+        .collect();
+      let mut response = format!("HTTP/1.1 {} Z\r\n", status.unwrap_or(200));
+      for header in header_value(&raw, "x-z").unwrap_or_default().split('|') {
+        if !header.is_empty() {
+          response += &format!("{header}\r\n");
+        }
+      }
+      let streamed = has("chunked") || has("trailers");
+      if !streamed {
+        response += &format!("content-length: {}\r\n\r\n", text.len());
+        let mut response = response.into_bytes();
+        if !head {
+          response.extend_from_slice(&text);
+        }
+        if conn.write_all(&response).is_err() || close {
+          return;
+        }
+        continue;
+      }
+      response += "transfer-encoding: chunked\r\n\r\n";
+      let mut response = response.into_bytes();
+      let (first, second) = text.split_at(text.len() / 2);
+      let chunk = |part: &[u8]| match part.is_empty() {
+        true => Vec::new(),
+        false => [format!("{:x}\r\n", part.len()).as_bytes(), part, b"\r\n"].concat(),
+      };
+      if !head {
+        response.extend(chunk(first));
+        if has("gap") {
+          let _ = conn.write_all(&response);
+          response.clear();
+          std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        response.extend(chunk(second));
+        response.extend_from_slice(match has("trailers") {
+          true => b"0\r\nx-trailer: t\r\n\r\n",
+          false => b"0\r\n\r\n",
+        });
+      }
+      if conn.write_all(&response).is_err() || close {
         return;
       }
       continue;
@@ -5548,12 +5618,14 @@ fn read_response(
         );
         let mut length = None;
         let mut chunked = false;
+        let mut encoding = None;
         for h in resp.headers.iter() {
           let name = h.name.to_ascii_lowercase();
           let value = String::from_utf8_lossy(h.value).to_string();
           match name.as_str() {
             "content-length" => length = value.parse::<usize>().ok(),
             "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+            "content-encoding" => encoding = Some(value.clone()),
             _ => {},
           }
           let shown = match name.as_str() {
@@ -5591,7 +5663,11 @@ fn read_response(
           while more(conn, buf)? {}
           std::mem::take(buf)
         };
-        rendered.push_str(&String::from_utf8_lossy(&body));
+        // Compressors differ in the bytes they write, but not in what those decode to.
+        match encoding.and_then(|e| coding::decoded(&e, &body)) {
+          Some(decoded) if !body.is_empty() => rendered.push_str(&decoded),
+          _ => rendered.push_str(&String::from_utf8_lossy(&body)),
+        }
         return Ok(interim + &rendered);
       },
       Ok(httparse::Status::Partial) => {

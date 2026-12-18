@@ -25,6 +25,8 @@ ring = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
 smallvec = { workspace = true }
+zlib-rs = { workspace = true }
+brotli = { workspace = true }
 pprof = { workspace = true, optional = true }
 
 [features]

@@ -17,6 +17,7 @@ use envoy_types::pb::envoy::config::route::v3::rate_limit::action::ActionSpecifi
 use envoy_types::pb::envoy::config::route::v3::{HeaderMatcher, Route, RouteAction, VirtualHost};
 use envoy_types::pb::envoy::extensions::access_loggers::file::v3::file_access_log::AccessLogFormat;
 use envoy_types::pb::envoy::extensions::access_loggers::file::v3::FileAccessLog;
+use envoy_types::pb::envoy::extensions::filters::http::compressor::v3::Compressor;
 use envoy_types::pb::envoy::extensions::filters::http::dynamic_modules::v3 as modules;
 use envoy_types::pb::envoy::extensions::filters::http::ext_authz::v3::ext_authz::Services;
 use envoy_types::pb::envoy::extensions::filters::http::ext_authz::v3::ExtAuthz;
@@ -240,6 +241,39 @@ pub fn rbac_principal(p: &Principal) -> Result<(), String> {
     (
       "envoy.config.rbac.v3.Principal.metadata",
       matches!(p.identifier, Some(Identifier::Metadata(_))),
+    ),
+  ])
+}
+
+/// The compressor filter's own `content_length`, `content_type`, `disable_on_etag_header`,
+/// `remove_accept_encoding_header` and `runtime_enabled`, which `response_direction_config`
+/// replaces, and the `content_type` of a direction, which `content_type_matcher` replaces.
+pub fn compressor(c: &Compressor) -> Result<(), String> {
+  const M: &str = "envoy.extensions.filters.http.compressor.v3.Compressor";
+  let request = c.request_direction_config.as_ref();
+  let response = c.response_direction_config.as_ref();
+  let content_types = [
+    request.and_then(|r| r.common_config.as_ref()),
+    response.and_then(|r| r.common_config.as_ref()),
+  ];
+  reject(&[
+    (&format!("{M}.content_length"), c.content_length.is_some()),
+    (&format!("{M}.content_type"), !c.content_type.is_empty()),
+    (
+      &format!("{M}.disable_on_etag_header"),
+      c.disable_on_etag_header,
+    ),
+    (
+      &format!("{M}.remove_accept_encoding_header"),
+      c.remove_accept_encoding_header,
+    ),
+    (&format!("{M}.runtime_enabled"), c.runtime_enabled.is_some()),
+    (
+      &format!("{M}.CommonDirectionConfig.content_type"),
+      content_types
+        .iter()
+        .flatten()
+        .any(|c| !c.content_type.is_empty()),
     ),
   ])
 }

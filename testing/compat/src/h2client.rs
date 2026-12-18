@@ -378,7 +378,15 @@ fn advance(e: &mut Exchange, hold: bool) {
         },
         Poll::Ready(None) => match body.poll_trailers(&mut cx()) {
           Poll::Ready(Ok(t)) => {
-            let mut done = format!("{rendered}{}", String::from_utf8_lossy(data));
+            // Compressors differ in the bytes they write, but not in what those decode to.
+            let encoding = rendered
+              .lines()
+              .find_map(|line| line.strip_prefix("content-encoding: "));
+            let body = match encoding.and_then(|e| crate::coding::decoded(e, data)) {
+              Some(decoded) if !data.is_empty() => decoded,
+              _ => String::from_utf8_lossy(data).into_owned(),
+            };
+            let mut done = format!("{rendered}{body}");
             for (k, v) in t.iter().flatten() {
               done.push_str(&format!("\r\ntrailer {k}: {}", shown(k.as_str(), v)));
             }

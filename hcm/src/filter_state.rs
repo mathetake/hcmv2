@@ -48,6 +48,8 @@ pub enum Object {
   Typed(Vec<u8>),
   /// A module's object, which cannot be serialized.
   Module(Arc<ModuleObject>),
+  /// An object of one of HCM v2's own filters, which cannot be serialized either.
+  Internal(Arc<dyn std::any::Any + Send + Sync>),
   /// An object with a message of its own: what `serializeAsString` gives, and what
   /// `serializeAsProto` gives as the JSON of a text format, which names fields in camel case,
   /// and as the value of a typed format, which names them as the message does.
@@ -66,7 +68,7 @@ impl Object {
       Self::Message { plain, .. } => Some(plain),
       Self::Bool(true) => Some(b"true"),
       Self::Bool(false) => Some(b"false"),
-      Self::Module(_) => None,
+      Self::Module(_) | Self::Internal(_) => None,
     }
   }
 }
@@ -95,7 +97,7 @@ impl FilterState {
         Object::Bytes(b) => c.set_filter_state_bytes(key, &b),
         Object::HashableBytes(b) | Object::Typed(b) => c.set_filter_state_typed(key, &b),
         Object::Bool(b) => c.set_filter_state_typed(key, if b { b"true" } else { b"false" }),
-        Object::Module(_) | Object::Message { .. } => false,
+        Object::Module(_) | Object::Internal(_) | Object::Message { .. } => false,
       })
       .unwrap_or(false);
     }
@@ -111,6 +113,21 @@ impl FilterState {
   /// The stream's own object under `key`.
   pub fn get(&self, key: &str) -> Option<&Object> {
     self.entries.get(key).map(|(o, _)| o)
+  }
+
+  /// Stores an object of one of HCM v2's own filters under `key`, for as long as the filter
+  /// chain lives.
+  pub fn set_internal(&mut self, key: &str, object: Arc<dyn std::any::Any + Send + Sync>) {
+    let entry = (Object::Internal(object), LifeSpan::FilterChain);
+    self.entries.insert(key.to_string(), entry);
+  }
+
+  /// `getDataReadOnly<T>`: the object under `key`, if it is one of HCM v2's own of this type.
+  pub fn internal<T: 'static>(&self, key: &str) -> Option<&T> {
+    match self.get(key)? {
+      Object::Internal(o) => o.downcast_ref(),
+      _ => None,
+    }
   }
 
   /// `getDataReadOnly<StringAccessor>`: the bytes of a string object under `key`, the stream's or

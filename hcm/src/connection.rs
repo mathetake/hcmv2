@@ -3036,11 +3036,14 @@ impl Connection {
     } else {
       (&[], None)
     };
-    let (names, filters): (_, crate::filter_chain::Filters) = configured
-      .iter()
-      .filter(|f| !state.filter_disabled(&f.name).unwrap_or(f.disabled))
-      .map(|f| (f.name.clone(), f.factory.create()))
-      .unzip();
+    let mut filters = crate::filter_chain::Filters::new();
+    let mut names = smallvec::SmallVec::new();
+    for f in configured {
+      if !state.filter_disabled(&f.name).unwrap_or(f.disabled) {
+        names.push(f.name.clone());
+        filters.push(f.factory.create_in(&mut state.info.filter_state));
+      }
+    }
     state.filter_names = names;
     // The stream is large: it is built as it goes in its box, and set up there.
     self.streams_made.set(self.streams_made.get() + 1);

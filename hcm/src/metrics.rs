@@ -44,8 +44,13 @@ impl Counter {
 
   /// Adds one, on the downstream connection.
   pub fn inc(&self) {
+    self.add(1);
+  }
+
+  /// Adds `n`, on the downstream connection.
+  pub fn add(&self, n: u64) {
     if let Some(id) = self.0 {
-      crate::downstream::with_connection(|c| c.update_metric(id, Update::Increment(1)));
+      crate::downstream::with_connection(|c| c.update_metric(id, Update::Increment(n)));
     }
   }
 }
