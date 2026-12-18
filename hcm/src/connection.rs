@@ -5501,6 +5501,23 @@ impl Connection {
         s.chain.state_mut(),
         AccessLogType::DownstreamPeriodic,
       );
+    } else if self.stream_begun {
+      // The stream's headers are still coming: it is logged as it is, without them, as Envoy
+      // logs the stream its codec made with the request's first byte.
+      let mut stream = self.new_stream(
+        0,
+        None,
+        false,
+        false,
+        None,
+        self.shared.routes.snapshot().into(),
+      );
+      stream.chain.without_filters();
+      log_state(
+        &self.shared,
+        stream.chain.state_mut(),
+        AccessLogType::DownstreamPeriodic,
+      );
     }
     self.arm(
       Timer::AccessLogFlush,
@@ -14489,10 +14506,10 @@ mod tests {
         [Action::SetTimer {
           token: first + 1,
           ms: 100
-        }],
-        "no stream to log before its headers"
+        }]
       );
-      assert_eq!(lines(&sink), Vec::<String>::new());
+      // Before its headers are in, the stream is logged without them.
+      assert_eq!(lines(&sink), ["DownstreamPeriodic 0 -"]);
       c.on_downstream_data(b"host: h\r\n\r\n", false);
       assert_eq!(lines(&sink), ["DownstreamStart 0 /p"]);
       let next = flush_timer(&c.on_timer(first + 1)).unwrap();

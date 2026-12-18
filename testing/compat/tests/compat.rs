@@ -4648,6 +4648,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(premature_reset_cases())
     .chain(http2_header_cases())
     .chain(http2_block_cases())
+    .chain(periodic_log_cases())
     .chain(flush_timeout_cases())
     .chain(many_routes_cases())
     .chain(many_policies_cases())
@@ -8150,6 +8151,56 @@ request_id_extension:
           vec![websocket("/ws", ""), raw("ping")],
         ),
       ],
+    ),
+  ]
+}
+
+/// Streams that last longer than the interval at which they are logged.
+fn periodic_log_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let ms = Duration::from_millis;
+  let mut open = h2_hello();
+  let mut block = vec![0x82, 0x86, 0x04, 0x05];
+  block.extend(b"/echo");
+  block.extend([0x01, 0x0b]);
+  block.extend(b"example.com");
+  open.extend(h2_frame(1, 0x1, 1, &block));
+  vec![
+    (
+      Additions {
+        hcm: "access_log_options: {access_log_flush_interval: 0.25s}",
+        ..Additions::default()
+      },
+      vec![
+        // A stream is logged before its headers are all in.
+        (
+          "periodic_access_log_before_the_request_headers",
+          vec![
+            Step::new(b"GET /echo HTTP/1.1\r\nHost: example.com\r\n")
+              .responses(0)
+              .wait(ms(370)),
+            Step::new(b"\r\n"),
+          ],
+        ),
+        (
+          "h2_periodic_access_log_before_the_request_headers",
+          vec![
+            Step::new(&open).responses(0).wait(ms(370)),
+            Step::new(&h2_frame(9, 0x4, 1, &h2_block(&[(b"x-a", b"1")])))
+              .responses(0)
+              .wait(ms(150)),
+          ],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "access_log_options: {access_log_flush_interval: 0.4s}",
+        ..Additions::default()
+      },
+      vec![(
+        "periodic_access_log",
+        vec![req("/slow-no-timeout", "Host: example.com\r\n")],
+      )],
     ),
   ]
 }
