@@ -4115,6 +4115,41 @@ fn upstream_http2_cases() -> Vec<Case> {
     ),
     ("h2up_from_h2_reset", h2(vec![get("/reset")])),
     ("h2up_from_h2_early_hints", h2(vec![get("/103")])),
+    // Streams that come while the first's connection is made wait for it, as in Envoy's pool,
+    // and go upstream on it in their order.
+    (
+      "h2up_from_h2_burst",
+      h2((1 ..= 6).map(|i| get(&format!("/{i}"))).collect()),
+    ),
+    (
+      "h2up_from_h2_burst_of_posts",
+      h2(
+        (1 ..= 4)
+          .map(|i| H2Request {
+            method: "POST".to_string(),
+            body: format!("body {i}").into_bytes(),
+            trailers: vec![("x-t".to_string(), i.to_string())],
+            ..get("/echo")
+          })
+          .collect(),
+      ),
+    ),
+    (
+      "h2up_from_h2_burst_with_a_reset",
+      h2(vec![
+        H2Request {
+          reset: true,
+          ..get("/1")
+        },
+        get("/2"),
+        get("/3"),
+      ]),
+    ),
+    // And fail with it.
+    (
+      "h2up_from_h2_burst_to_a_dead_host",
+      h2((1 ..= 3).map(|i| get(&format!("/dead/{i}"))).collect()),
+    ),
   ]
 }
 

@@ -466,6 +466,17 @@ impl TestClient {
     }
   }
 
+  /// [`TestClient::request`], or nothing from a connection that takes no more requests.
+  pub fn try_request(
+    &mut self,
+    request: http::Request<()>,
+    end_stream: bool,
+  ) -> Option<(h2::client::ResponseFuture, SendStream<Bytes>)> {
+    let r = self.send.as_mut()?.send_request(request, end_stream).ok();
+    self.drive();
+    r
+  }
+
   pub fn request(
     &mut self,
     request: http::Request<()>,

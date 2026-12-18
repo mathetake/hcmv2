@@ -1520,6 +1520,8 @@ const ROUTE_CONFIG: &str = r#"route_config:
     domains: ["h2up.example.com"]
     include_request_attempt_count: true
     routes:
+    - match: {prefix: "/dead/"}
+      route: {cluster: h2dead}
     - match: {prefix: "/retry/"}
       route: {cluster: h2, retry_policy: {retry_on: refused-stream, num_retries: 1}}
     - match: {prefix: "/"}
@@ -4384,6 +4386,18 @@ static_resources:
       - lb_endpoints:
         - endpoint:
             address: {{socket_address: {{address: 127.0.0.1, port_value: {h2}}}}}
+  - name: h2dead
+    type: STATIC
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: {{http2_protocol_options: {{}}}}
+    load_assignment:
+      cluster_name: h2dead
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: 1}}}}
 {runtime}{overload}"#,
     runtime = if additions.runtime.is_empty() {
       String::new()

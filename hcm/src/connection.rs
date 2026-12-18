@@ -17531,6 +17531,267 @@ mod tests {
       assert_eq!(response(f2.as_mut().unwrap()).0, 200);
     }
 
+    /// The paths of the requests an upstream HTTP/2 server got, by their streams.
+    fn requests_of(server: &mut crate::codec::http2::Http2Server) -> Vec<(u64, String)> {
+      let mut requests = Vec::new();
+      while let Some(e) = server.poll() {
+        if let crate::codec::http2::Http2Event::Headers {
+          stream, headers, ..
+        } = e
+        {
+          let path = String::from_utf8_lossy(headers.get(b":path").unwrap_or_default());
+          requests.push((stream, path.into_owned()));
+        }
+      }
+      requests
+    }
+
+    #[test]
+    fn streams_wait_for_the_http2_upstream_connection_that_is_being_made() {
+      use crate::codec::http2::{Http2Server, Http2Settings};
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        ..Default::default()
+      };
+      let mut client = TestClient::new();
+      let mut server = Http2Server::new(&Http2Settings::default());
+      let mut responses = Vec::new();
+      let mut last = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        responses.push(client.request(get("/1"), true).0);
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          [format!("CONNECT{S1}:backend")]
+        );
+        assert_eq!(text(&c.on_upstream_pending(S1)), Vec::<String>::new());
+        // Envoy's pool makes one connection for the streams that come while it is made.
+        responses.push(client.request(get("/2"), true).0);
+        responses.push(client.request(get("/3"), true).0);
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          Vec::<String>::new(),
+          "the streams wait for the first's connection"
+        );
+        for a in c.on_upstream_ready(S1) {
+          if let Action::Upstream { id, bytes } = a {
+            assert_eq!(id, S1, "on the connection's id");
+            server.dispatch(&bytes, false);
+          }
+        }
+        assert_eq!(
+          requests_of(&mut server),
+          [
+            (1, "/1".to_string()),
+            (3, "/2".to_string()),
+            (5, "/3".to_string())
+          ],
+          "the requests go in the order they came"
+        );
+        let mut status = HeaderMap::new();
+        status.add(b":status", b"200");
+        for stream in [1, 3, 5] {
+          server.encode_headers(stream, &status, true);
+          last = deliver(
+            c.on_upstream_data(S1, &server.take_output(), false),
+            &mut client,
+          );
+        }
+      });
+      assert_eq!(text(&last).last(), Some(&format!("PARK{S1}")));
+      for f in &mut responses {
+        assert_eq!(response(f).0, 200);
+      }
+    }
+
+    #[test]
+    fn streams_that_waited_for_a_connection_fail_as_the_first_does() {
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        ..Default::default()
+      };
+      let mut client = TestClient::new();
+      let mut responses = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        responses.push(client.request(get("/1"), true).0);
+        exchange(&mut c, &mut client);
+        c.on_upstream_pending(S1);
+        responses.push(client.request(get("/2"), true).0);
+        responses.push(client.request(get("/3"), true).0);
+        exchange(&mut c, &mut client);
+        let failed = c.on_upstream_failure(S1, UpstreamFailure::RemoteConnectionFailure, "");
+        let outliers: Vec<UpstreamId> = failed
+          .iter()
+          .filter_map(|a| match a {
+            Action::Outlier { id, .. } => Some(*id),
+            _ => None,
+          })
+          .collect();
+        assert_eq!(
+          outliers,
+          [S1, S1, S1],
+          "each tells of the host of the connection"
+        );
+        let rest = deliver(failed, &mut client);
+        assert_eq!(
+          text(&rest),
+          Vec::<String>::new(),
+          "there is nothing to close"
+        );
+        // The next stream finds no connection being made.
+        responses.push(client.request(get("/4"), true).0);
+        let next: UpstreamId = (4 << 32) + 1;
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          [format!("CONNECT{next}:backend")]
+        );
+      });
+      for f in &mut responses[.. 3] {
+        assert_eq!(response(f).0, 503);
+      }
+    }
+
+    #[test]
+    fn a_stream_that_waited_asks_for_a_connection_when_the_first_gives_its_up() {
+      use crate::codec::http2::{Http2Server, Http2Settings};
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        ..Default::default()
+      };
+      let mut client = TestClient::new();
+      let mut server = Http2Server::new(&Http2Settings::default());
+      let mut responses = Vec::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        let (_, mut first) = client.request(get("/1"), false);
+        exchange(&mut c, &mut client);
+        c.on_upstream_pending(S1);
+        responses.push(client.request(get("/2"), true).0);
+        responses.push(client.request(get("/3"), true).0);
+        exchange(&mut c, &mut client);
+        // The client gives the first stream up: its connect goes with it, and the oldest of
+        // those that waited asks for a connection, which the other waits for.
+        first.send_reset(h2::Reason::CANCEL);
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          [format!("UPCLOSE{S1}"), format!("CONNECT{S2}:backend")]
+        );
+        assert_eq!(text(&c.on_upstream_pending(S2)), Vec::<String>::new());
+        for a in c.on_upstream_ready(S2) {
+          if let Action::Upstream { id, bytes } = a {
+            assert_eq!(id, S2);
+            server.dispatch(&bytes, false);
+          }
+        }
+        assert_eq!(
+          requests_of(&mut server),
+          [(1, "/2".to_string()), (3, "/3".to_string())]
+        );
+        let mut status = HeaderMap::new();
+        status.add(b":status", b"200");
+        for stream in [1, 3] {
+          server.encode_headers(stream, &status, true);
+          deliver(
+            c.on_upstream_data(S2, &server.take_output(), false),
+            &mut client,
+          );
+        }
+      });
+      for f in &mut responses {
+        assert_eq!(response(f).0, 200);
+      }
+    }
+
+    #[test]
+    fn a_stream_that_waited_and_is_given_up_leaves_the_connection_to_the_others() {
+      use crate::codec::http2::{Http2Server, Http2Settings};
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        ..Default::default()
+      };
+      let mut client = TestClient::new();
+      let mut server = Http2Server::new(&Http2Settings::default());
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        let _f1 = client.request(get("/1"), true).0;
+        exchange(&mut c, &mut client);
+        c.on_upstream_pending(S1);
+        let (_, mut second) = client.request(get("/2"), false);
+        let _f3 = client.request(get("/3"), true).0;
+        exchange(&mut c, &mut client);
+        second.send_reset(h2::Reason::CANCEL);
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          Vec::<String>::new(),
+          "it had no connection to close"
+        );
+        for a in c.on_upstream_ready(S1) {
+          if let Action::Upstream { bytes, .. } = a {
+            server.dispatch(&bytes, false);
+          }
+        }
+        assert_eq!(
+          requests_of(&mut server),
+          [(1, "/1".to_string()), (3, "/3".to_string())]
+        );
+      });
+    }
+
+    #[test]
+    fn a_stream_waits_for_the_connection_being_made_to_the_host_picked_for_it() {
+      let host =
+        |id: u64| crate::format::UpstreamHost::new(format!("10.0.0.{id}:80"), String::new(), id);
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        ..Default::default()
+      };
+      d.chosen_hosts.insert(
+        "backend".to_string(),
+        [
+          (2, "10.0.0.2:80".to_string()),
+          (1, "10.0.0.1:80".to_string()),
+        ]
+        .into(),
+      );
+      let mut client = TestClient::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        let _f1 = client.request(get("/1"), true).0;
+        exchange(&mut c, &mut client);
+        c.on_upstream_host(S1, host(1));
+        c.on_upstream_pending(S1);
+        // The load balancer picks host 2, which no connection is being made to.
+        let _f2 = client.request(get("/2"), true).0;
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          [format!("CONNECT{S2}:backend override=10.0.0.2:80!")]
+        );
+        c.on_upstream_host(S2, host(2));
+        c.on_upstream_pending(S2);
+        // And then host 1, whose connection the third stream waits for.
+        let _f3 = client.request(get("/3"), true).0;
+        assert_eq!(text(&exchange(&mut c, &mut client)), Vec::<String>::new());
+        let ready = text(&c.on_upstream_ready(S1));
+        let prefix = format!("UP{S1}:");
+        assert!(ready.iter().all(|t| t.starts_with(&prefix)), "{ready:?}");
+        let ready = ready.concat();
+        // The paths as HPACK has them, behind their length.
+        let has = |path: &str| ready.contains(&format!("\u{2}{path}"));
+        assert!(has("/1") && has("/3") && !has("/2"), "{ready:?}");
+      });
+    }
+
     #[test]
     fn a_shared_http2_upstream_connection_that_the_pool_drains_takes_no_new_streams() {
       let mut c = manager();
@@ -23083,6 +23344,431 @@ content-length: 10
           && closed > 1500,
         "{connects} {releases} {requests} {responses} {upstream_writes} {downstream_writes} \
          {closed}"
+      );
+    }
+
+    /// An upstream of an HTTP/2 connection's streams: one that reads requests over HTTP/1.1, or
+    /// an HTTP/2 server with the streams it has not answered, each with whether its response
+    /// began.
+    enum Peer {
+      Http1(Reader),
+      Http2(Box<crate::codec::http2::Http2Server>, Vec<(u64, bool)>),
+    }
+
+    use crate::multiplex::ConnectionManager;
+
+    /// What Envoy has for an HTTP/2 connection, as its actions left it.
+    #[derive(Default)]
+    struct Http2World {
+      connecting: Vec<UpstreamId>,
+      ready: Vec<UpstreamId>,
+      peers: HashMap<UpstreamId, Peer>,
+      timers: Vec<u64>,
+      /// The connection asked to be closed.
+      closing: bool,
+      connects: usize,
+      parks: usize,
+      /// The requests the HTTP/2 upstreams read.
+      requests: usize,
+      /// What happened, for when something is wrong.
+      trace: Vec<String>,
+    }
+
+    impl Http2World {
+      fn apply(
+        &mut self,
+        event: String,
+        actions: Vec<Action>,
+        c: &mut ConnectionManager,
+        client: &mut crate::codec::http2::TestClient,
+      ) {
+        use crate::codec::http2::Http2Event;
+        if !event.is_empty() {
+          let did: Vec<String> = text(&actions)
+            .into_iter()
+            .map(|t| t.chars().take(60).collect())
+            .collect();
+          self.trace.push(brief(&format!("{event} -> {did:?}")));
+        }
+        let after = |trace: &[String]| trace.join("\n");
+        for a in actions {
+          match a {
+            Action::UpstreamConnect { id, .. } => {
+              assert!(
+                !self.connecting.contains(&id) && !self.ready.contains(&id),
+                "connection {id} is asked for twice, after\n{}",
+                after(&self.trace)
+              );
+              self.connects += 1;
+              self.connecting.push(id);
+            },
+            Action::UpstreamRelease(id) | Action::UpstreamPark(id) => {
+              assert!(
+                self.ready.contains(&id),
+                "connection {id} is given back but not ready, after\n{}",
+                after(&self.trace)
+              );
+              if let Some(Peer::Http2(_, streams)) = self.peers.remove(&id) {
+                assert!(
+                  streams.is_empty(),
+                  "connection {id} is given back with the streams {streams:?}, after\n{}",
+                  after(&self.trace)
+                );
+              }
+              c.take_parked(id);
+              self.parks += 1;
+              self.ready.retain(|c| *c != id);
+            },
+            Action::UpstreamClose(id) => {
+              self.peers.remove(&id);
+              self.connecting.retain(|c| *c != id);
+              self.ready.retain(|c| *c != id);
+            },
+            Action::Upstream { id, bytes } => {
+              assert!(
+                self.ready.contains(&id),
+                "connection {id} is written to but not ready, after\n{}",
+                after(&self.trace)
+              );
+              match self.peers.get_mut(&id) {
+                Some(Peer::Http2(server, streams)) => {
+                  server.dispatch(&bytes, false);
+                  while let Some(e) = server.poll() {
+                    match e {
+                      Http2Event::Headers { stream, .. } => {
+                        streams.push((stream, false));
+                        self.requests += 1;
+                      },
+                      Http2Event::Reset { stream, .. } => streams.retain(|s| s.0 != stream),
+                      Http2Event::Error { .. } | Http2Event::Flood { .. } => panic!(
+                        "upstream {id} cannot read what is written to it: {e:?}, after\n{}",
+                        after(&self.trace)
+                      ),
+                      _ => {},
+                    }
+                  }
+                },
+                Some(Peer::Http1(reader)) => {
+                  if let Err(e) = reader.read(&bytes) {
+                    panic!("to upstream {id}: {e}, after\n{}", after(&self.trace));
+                  }
+                },
+                None => {},
+              }
+            },
+            Action::UpstreamHalfClose(id) => assert!(
+              self.ready.contains(&id),
+              "connection {id} is ended but not ready, after\n{}",
+              after(&self.trace)
+            ),
+            Action::SetTimer { token, .. } => self.timers.push(token),
+            Action::CancelTimer(token) => self.timers.retain(|t| *t != token),
+            Action::Close { .. } | Action::Abort { .. } => self.closing = true,
+            Action::Downstream(b) => client.input(&b),
+            _ => {},
+          }
+        }
+      }
+    }
+
+    /// Streams at random on HTTP/2 connections, through filters and routes of many kinds to a
+    /// cluster that takes HTTP/2, with what Envoy tells a connection in any order: upstream
+    /// connections that come while others are made, fail, answer and close, timers that fire,
+    /// drains and the client going away. The streams share the upstream connections, each of
+    /// which reads what is written to it, and none is left when the connection is over.
+    #[test]
+    fn http2_streams_at_random_share_their_upstreams_or_end() {
+      use crate::codec::http2::{Http2Server, Http2Settings, TestClient};
+      use crate::multiplex::CodecType;
+      use bytes::Bytes;
+      let number = |name: &str, default: u64| {
+        std::env::var(name)
+          .ok()
+          .and_then(|v| v.parse().ok())
+          .unwrap_or(default)
+      };
+      let mut seed = number("RANDOM_SEED", 0x9E37_79B9_7F4A_7C15) | 1;
+      let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+      };
+      let rnd = &mut rnd;
+      let behaviors = [
+        Behavior::Pass,
+        Behavior::Annotate,
+        Behavior::Deny,
+        Behavior::Buffer,
+        Behavior::Steer,
+        Behavior::Control,
+        Behavior::Callout,
+        Behavior::Stream,
+        Behavior::Watermark,
+      ];
+      let failures = [
+        UpstreamFailure::ClusterNotFound,
+        UpstreamFailure::NoHealthyUpstream,
+        UpstreamFailure::Overflow,
+        UpstreamFailure::LocalConnectionFailure,
+        UpstreamFailure::RemoteConnectionFailure,
+        UpstreamFailure::Timeout,
+      ];
+      let paths = [
+        "/",
+        "/",
+        "/",
+        "/",
+        "/retry",
+        "/retry",
+        "/direct",
+        "/rewrite/a",
+        "/mirror",
+        "/quick",
+      ];
+      let (mut connects, mut parks, mut requests, mut closed) = (0, 0, 0, 0);
+      for _ in 0 .. number("RANDOM_CONNECTIONS", 1500) {
+        let chain: Vec<Behavior> = (0 .. rnd() % 3).map(|_| one(rnd, &behaviors)).collect();
+        let settings = Settings {
+          codec_type: CodecType::Http2,
+          ..test_settings()
+        };
+        let (shared, _log, mono) = shared_with_chain(chain.clone(), routes(), settings);
+        let mut c = ConnectionManager::new(shared);
+        let mut d = crate::downstream::tests::FakeConnection {
+          http2_clusters: vec!["backend".to_string()],
+          ..Default::default()
+        };
+        // The hosts the load balancer picks for the first streams that could share a
+        // connection, of two; it picks none for the rest, which share any.
+        d.chosen_hosts.insert(
+          "backend".to_string(),
+          (0 .. rnd() % 8)
+            .map(|_| {
+              let id = 1 + rnd() % 2;
+              (id, format!("10.0.0.{id}:80"))
+            })
+            .collect(),
+        );
+        let mut client = TestClient::new();
+        let mut world = Http2World::default();
+        // The responses awaited, and the requests whose bodies go on.
+        let (mut awaited, mut bodies) = (Vec::new(), Vec::new());
+        crate::downstream::scoped(&mut d, || {
+          let started = c.start();
+          world.apply(format!("start {chain:?}"), started, &mut c, &mut client);
+          for _ in 0 .. rnd() % 150 {
+            if c.is_closed() {
+              break;
+            }
+            let nothing = || (String::new(), Vec::new());
+            let (event, actions) = match rnd() % 16 {
+              0 ..= 3 if !world.closing => {
+                let path = one(rnd, &paths);
+                let end = !rnd().is_multiple_of(3);
+                let request = http::Request::builder()
+                  .method(if end { "GET" } else { "POST" })
+                  .uri(format!("http://h{path}"))
+                  .body(())
+                  .unwrap();
+                if let Some((response, body)) = client.try_request(request, end) {
+                  awaited.push(response);
+                  if !end {
+                    bodies.push(body);
+                  }
+                }
+                (
+                  format!("request {path} end {end}"),
+                  c.on_downstream_data(&client.output(), false),
+                )
+              },
+              4 => match take(rnd, &mut bodies) {
+                Some(mut body) => {
+                  let what = one(rnd, &["reset", "end", "more", "more"]);
+                  match what {
+                    "reset" => body.send_reset(h2::Reason::CANCEL),
+                    "end" => drop(body.send_data(Bytes::from_static(b"the end"), true)),
+                    _ => {
+                      let _ = body.send_data(Bytes::from_static(b"more"), false);
+                      bodies.push(body);
+                    },
+                  }
+                  (
+                    format!("body {what}"),
+                    c.on_downstream_data(&client.output(), false),
+                  )
+                },
+                None => nothing(),
+              },
+              // The client gives a request up.
+              5 if rnd().is_multiple_of(3) => match take(rnd, &mut awaited) {
+                Some(response) => {
+                  drop(response);
+                  (
+                    "given up".to_string(),
+                    c.on_downstream_data(&client.output(), false),
+                  )
+                },
+                None => nothing(),
+              },
+              6 | 7 => match take(rnd, &mut world.connecting) {
+                Some(id) => {
+                  if !rnd().is_multiple_of(4) {
+                    let host = 1 + rnd() % 2;
+                    c.on_upstream_host(
+                      id,
+                      UpstreamHost::new(format!("10.0.0.{host}:80"), "h".into(), host),
+                    );
+                  }
+                  match rnd() % 8 {
+                    0 => {
+                      let failure = one(rnd, &failures);
+                      (
+                        format!("upstream {id} {failure:?}"),
+                        c.on_upstream_failure(id, failure, "reason"),
+                      )
+                    },
+                    1 | 2 => {
+                      world.connecting.push(id);
+                      (format!("upstream {id} pending"), c.on_upstream_pending(id))
+                    },
+                    _ => {
+                      let peer = if c.upstream_http2(id) {
+                        let server = Http2Server::new(&Http2Settings::default());
+                        Peer::Http2(Box::new(server), Vec::new())
+                      } else {
+                        Peer::Http1(Reader {
+                          requests: true,
+                          ..Default::default()
+                        })
+                      };
+                      world.peers.insert(id, peer);
+                      world.ready.push(id);
+                      (format!("upstream {id} ready"), c.on_upstream_ready(id))
+                    },
+                  }
+                },
+                None => nothing(),
+              },
+              8 ..= 11 => match take(rnd, &mut world.ready) {
+                Some(id) => {
+                  world.ready.push(id);
+                  match world.peers.get_mut(&id) {
+                    Some(Peer::Http2(server, streams)) => {
+                      let mut did = "nothing".to_string();
+                      if !streams.is_empty() {
+                        let i = (rnd() % streams.len() as u64) as usize;
+                        let (stream, began) = streams[i];
+                        let mut over = true;
+                        match rnd() % 8 {
+                          0 => {
+                            did = format!("reset {stream}");
+                            server.reset(stream);
+                          },
+                          _ if !began => {
+                            let status = one(rnd, &["200", "200", "200", "404", "500", "503"]);
+                            over = rnd().is_multiple_of(2);
+                            did = format!("{status} on {stream} end {over}");
+                            let mut headers = HeaderMap::new();
+                            headers.add(b":status", status.as_bytes());
+                            server.encode_headers(stream, &headers, over);
+                          },
+                          1 => {
+                            did = format!("trailers on {stream}");
+                            let mut trailers = HeaderMap::new();
+                            trailers.add(b"x-t", b"1");
+                            server.encode_trailers(stream, &trailers);
+                          },
+                          _ => {
+                            over = rnd().is_multiple_of(3);
+                            did = format!("data on {stream} end {over}");
+                            server.encode_data(stream, b"hello", over);
+                          },
+                        }
+                        if over {
+                          streams.swap_remove(i);
+                        } else {
+                          streams[i].1 = true;
+                        }
+                      }
+                      let out = server.take_output();
+                      let cut = if rnd().is_multiple_of(3) {
+                        (rnd() % (out.len() as u64 + 1)) as usize
+                      } else {
+                        out.len()
+                      };
+                      let mut actions = c.on_upstream_data(id, &out[.. cut], false);
+                      actions.extend(c.on_upstream_data(id, &out[cut ..], false));
+                      (format!("upstream {id} {did} at {cut}"), actions)
+                    },
+                    Some(Peer::Http1(_)) => {
+                      let response = any_response(rnd);
+                      let end = rnd().is_multiple_of(8);
+                      (
+                        format!(
+                          "upstream {id} data {:?} end {end}",
+                          String::from_utf8_lossy(&response)
+                        ),
+                        c.on_upstream_data(id, &response, end),
+                      )
+                    },
+                    None => nothing(),
+                  }
+                },
+                None => nothing(),
+              },
+              12 => match take(rnd, &mut world.ready) {
+                Some(id) => {
+                  world.peers.remove(&id);
+                  (format!("upstream {id} closed"), c.on_upstream_close(id))
+                },
+                None => nothing(),
+              },
+              13 => match take(rnd, &mut world.timers) {
+                Some(token) => {
+                  mono.fetch_add(rnd() % 100, Ordering::SeqCst);
+                  (format!("timer {token}"), c.on_timer(token))
+                },
+                None => nothing(),
+              },
+              14 => match rnd() % 12 {
+                0 => ("poll".to_string(), c.poll()),
+                1 => ("drain".to_string(), c.on_drain(rnd() % 100)),
+                2 => ("filter events".to_string(), c.on_filter_events()),
+                3 if !world.closing => {
+                  ("client's end".to_string(), c.on_downstream_data(&[], true))
+                },
+                _ => nothing(),
+              },
+              _ => nothing(),
+            };
+            world.apply(event, actions, &mut c, &mut client);
+            // Envoy closes the connection it was asked to, at once or after more comes.
+            if world.closing && rnd().is_multiple_of(2) {
+              break;
+            }
+          }
+          // The connection closes, as it asked to or as the client did, and leaves nothing.
+          let over = c.on_close_event(world.closing);
+          world.apply("closed".to_string(), over, &mut c, &mut client);
+        });
+        assert!(
+          world.connecting.is_empty() && world.ready.is_empty(),
+          "upstream connections {:?} and {:?} are left, after\n{}",
+          world.connecting,
+          world.ready,
+          world.trace.join("\n")
+        );
+        closed += usize::from(world.closing);
+        connects += world.connects;
+        parks += world.parks;
+        requests += world.requests;
+      }
+      // Connections were made and given back, more requests went upstream than connections were
+      // made for, and connections closed.
+      assert!(
+        connects > 4000 && parks > 300 && requests > connects && closed > 200,
+        "{connects} {parks} {requests} {closed}"
       );
     }
   }

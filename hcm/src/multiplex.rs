@@ -82,8 +82,22 @@ fn keep_spare_stream(spare: SpareStream) {
   });
 }
 
-/// The tries a stream's connects claimed, with the shared connections they start on.
-type Claimed = SmallVec<[(UpstreamId, UpstreamId); 2]>;
+/// The tries a stream's connects claimed, with the shared connections they start on, or with
+/// the tries whose connections they wait for.
+type Claimed = SmallVec<[(UpstreamId, UpstreamId, bool); 2]>;
+
+/// A try that waits for the connection another stream's try asked for, as the streams of Envoy's
+/// pool wait for the connection it makes for the first of them.
+struct Waiter {
+  id: UpstreamId,
+  /// The try whose connection it waits for.
+  on: UpstreamId,
+  /// What it would have asked for, and asks for if that try gives its connection up.
+  cluster: Arc<str>,
+  options: ConnectOptions,
+  /// The host it was told the connection goes to, by its id.
+  host: Option<u64>,
+}
 
 /// An HTTP/2 upstream connection that the connection's streams share, as Envoy's pool has its
 /// streams share one. It carries the id of the stream that got it from the pool, and each stream
@@ -123,6 +137,8 @@ pub struct Http2Connection {
   asked: IdMap<UpstreamId, (Arc<str>, ConnectOptions)>,
   hosts: IdMap<UpstreamId, Arc<UpstreamHost>>,
   locals: IdMap<UpstreamId, std::net::SocketAddr>,
+  /// The tries that wait for a connection one of those asked for, the oldest first.
+  waiting: Vec<Waiter>,
   /// Hubs whose connection has bytes to write after a stream left it.
   dirty: Vec<UpstreamId>,
   next_index: u64,
@@ -172,6 +188,7 @@ impl Http2Connection {
       numbers,
       hubs: IdMap::default(),
       user_hub: IdMap::default(),
+      waiting: Vec::new(),
       asked: IdMap::default(),
       hosts: IdMap::default(),
       locals: IdMap::default(),
@@ -324,9 +341,50 @@ impl Http2Connection {
         }
       }
       self.settle(index, actions);
+      self.admit(id);
       self.pump();
+    } else {
+      self.asked.remove(&id);
+      self.orphaned(id);
     }
     self.take_actions()
+  }
+
+  /// The connection the try `on` asked for is ready: the tries that waited for it start on it,
+  /// the oldest first, as the pending streams of Envoy's pool do, and those it has no room for
+  /// get another.
+  fn admit(&mut self, on: UpstreamId) {
+    while let Some(i) = self.waiting.iter().position(|w| w.on == on) {
+      if !self.hubs.get(&on).is_some_and(|h| h.session.can_open()) {
+        break;
+      }
+      let waiter = self.waiting.remove(i);
+      let index = index_of(waiter.id);
+      self.attach(index, waiter.id, on, waiter.host);
+      self.refresh(index);
+    }
+    self.flush_dirty();
+    self.orphaned(on);
+  }
+
+  /// The tries that wait for the connection of the try `on` get none from it: the oldest asks
+  /// for one itself, and the others wait for that one.
+  fn orphaned(&mut self, on: UpstreamId) {
+    let Some(i) = self.waiting.iter().position(|w| w.on == on) else {
+      return;
+    };
+    let first = self.waiting.remove(i);
+    for w in self.waiting.iter_mut().filter(|w| w.on == on) {
+      w.on = first.id;
+    }
+    self
+      .asked
+      .insert(first.id, (first.cluster.clone(), first.options.clone()));
+    self.actions.push(Action::UpstreamConnect {
+      id: first.id,
+      cluster: first.cluster,
+      options: crate::connection::boxed_connect_options(first.options),
+    });
   }
 
   pub fn upstream_http2(&self, id: UpstreamId) -> bool {
@@ -354,9 +412,18 @@ impl Http2Connection {
     self.asked.remove(&id);
     self.hosts.remove(&id);
     self.locals.remove(&id);
-    self.on_stream(index_of(id), |c| {
+    self.run_stream(index_of(id), |c| {
       c.on_upstream_failure(id, failure, transport)
-    })
+    });
+    // The tries that waited for the connection fail as the first did, the oldest first, as the
+    // pending streams of Envoy's pool do.
+    while let Some(waiter) = self.waiting.iter().find(|w| w.on == id).map(|w| w.id) {
+      self.run_stream(index_of(waiter), |c| {
+        c.on_upstream_failure(waiter, failure, transport)
+      });
+      self.waiting.retain(|w| w.id != waiter);
+    }
+    self.take_actions()
   }
 
   /// The streams on the shared connection `hub`, those that heard of an event before.
@@ -796,6 +863,7 @@ impl Http2Connection {
   /// The streams, which the connection forgets, the newest first.
   fn clear_streams(&mut self) -> Vec<(u64, Box<Stream>)> {
     self.by_id.clear();
+    self.waiting.clear();
     self.awaiting = 0;
     self.active = 0;
     let mut streams: Vec<_> = self.streams.drain().collect();
@@ -865,7 +933,10 @@ impl Http2Connection {
       {
         return true;
       }
-      let open: SmallVec<[(UpstreamId, usize, u64); 4]> = self
+      // The connections that can take a stream, and the tries whose connections are still being
+      // made, which a stream waits for as it does in Envoy's pool.
+      let host_of = |host: Option<&Arc<UpstreamHost>>| host.map_or(0, |h| h.id);
+      let open: SmallVec<[(UpstreamId, usize, u64, bool); 4]> = self
         .hubs
         .iter()
         .filter(|(hub, h)| {
@@ -874,7 +945,14 @@ impl Http2Connection {
             && h.session.can_open()
             && !crate::downstream::upstream_is_draining(**hub)
         })
-        .map(|(hub, h)| (*hub, h.users.len(), h.host.as_ref().map_or(0, |h| h.id)))
+        .map(|(hub, h)| (*hub, h.users.len(), host_of(h.host.as_ref()), true))
+        .chain(
+          self
+            .asked
+            .iter()
+            .filter(|(asker, (c, o))| *asker != id && c == cluster && *o == **options)
+            .map(|(asker, _)| (*asker, 0, host_of(self.hosts.get(asker)), false)),
+        )
         .collect();
       if !open.is_empty() {
         // The router picks a host for each request; the stream shares a connection to it.
@@ -886,13 +964,25 @@ impl Http2Connection {
         };
         match picked {
           Ok(host) => {
-            let hub = open
-              .iter()
-              .filter(|o| host.is_none_or(|h| o.2 == h))
-              .min_by_key(|o| o.1)
-              .map(|o| o.0);
-            if let Some(hub) = hub {
-              claimed.push((*id, hub));
+            let to = |ready: bool| {
+              open
+                .iter()
+                .filter(move |o| o.3 == ready && host.is_none_or(|h| o.2 == h))
+            };
+            if let Some(hub) = to(true).min_by_key(|o| o.1).map(|o| o.0) {
+              claimed.push((*id, hub, true));
+              return false;
+            }
+            // The oldest of the tries a connection is being made for.
+            if let Some(on) = to(false).map(|o| o.0).min() {
+              self.waiting.push(Waiter {
+                id: *id,
+                on,
+                cluster: cluster.clone(),
+                options: (**options).clone(),
+                host: None,
+              });
+              claimed.push((*id, on, false));
               return false;
             }
           },
@@ -916,7 +1006,7 @@ impl Http2Connection {
 
   /// The stream `id` starts on the shared connection `hub`, as on a pooled connection that is
   /// ready at once.
-  fn attach(&mut self, index: u64, id: UpstreamId, hub: UpstreamId) {
+  fn attach(&mut self, index: u64, id: UpstreamId, hub: UpstreamId, told: Option<u64>) {
     if !self.streams.contains_key(&index) {
       return;
     }
@@ -929,13 +1019,31 @@ impl Http2Connection {
     let Some(s) = self.streams.get_mut(&index) else {
       return;
     };
-    if let Some(host) = host {
+    if let Some(host) = host.filter(|h| told != Some(h.id)) {
       s.connection.on_upstream_host(id, host);
     }
     if let Some(local) = local {
       s.connection.on_upstream_local_address(id, local);
     }
     let actions = s.connection.on_upstream_ready_with(id, Some(session));
+    self.settle_stream(index, actions);
+  }
+
+  /// The try `id` of the stream at `index` waits for the connection the try `on` asked for, as
+  /// a stream that is pending in the pool that makes it.
+  fn pend(&mut self, index: u64, id: UpstreamId, on: UpstreamId) {
+    let host = self.hosts.get(&on).cloned();
+    let Some(w) = self.waiting.iter_mut().find(|w| w.id == id) else {
+      return;
+    };
+    w.host = host.as_ref().map(|h| h.id);
+    let Some(s) = self.streams.get_mut(&index) else {
+      return;
+    };
+    if let Some(host) = host {
+      s.connection.on_upstream_host(id, host);
+    }
+    let actions = s.connection.on_upstream_pending(id);
     self.settle_stream(index, actions);
   }
 
@@ -955,12 +1063,28 @@ impl Http2Connection {
       _ => return self.actions.push(a),
     };
     let Some(&hub) = self.user_hub.get(&id) else {
-      if let Action::UpstreamClose(id) = &a {
-        self.asked.remove(id);
-        self.hosts.remove(id);
-        self.locals.remove(id);
-      }
-      return self.actions.push(a);
+      // A try that waits for another's connection has none of its own: what it tells of the
+      // host is told of that connection, and there is nothing to close.
+      let on = self.waiting.iter().find(|w| w.id == id).map(|w| w.on);
+      return match (a, on) {
+        (Action::UpstreamClose(_), Some(_)) => self.waiting.retain(|w| w.id != id),
+        (Action::Outlier { result, status, .. }, Some(on)) => self.actions.push(Action::Outlier {
+          id: on,
+          result,
+          status,
+        }),
+        (Action::HostUnhealthy(_), Some(on)) => self.actions.push(Action::HostUnhealthy(on)),
+        (a @ Action::UpstreamClose(_), None) => {
+          let asked = self.asked.remove(&id).is_some();
+          self.hosts.remove(&id);
+          self.locals.remove(&id);
+          self.actions.push(a);
+          if asked {
+            self.orphaned(id);
+          }
+        },
+        (a, _) => self.actions.push(a),
+      };
     };
     match a {
       Action::Upstream { bytes, .. } => self.actions.push(Action::Upstream { id: hub, bytes }),
@@ -1110,8 +1234,12 @@ impl Http2Connection {
     if !self.closed && self.active_streams() == 0 {
       self.arm_idle();
     }
-    for (stream, hub) in claimed {
-      self.attach(index, stream, hub);
+    for (stream, to, ready) in claimed {
+      if ready {
+        self.attach(index, stream, to, None);
+      } else {
+        self.pend(index, stream, to);
+      }
     }
   }
 
