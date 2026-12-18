@@ -894,6 +894,7 @@ fn http2_settings(
   if let Some(v) = &o.override_stream_error_on_invalid_http_message {
     s.stream_error_on_invalid_http_message = v.value;
   }
+  s.plain_strings = o.enable_huffman_encoding.as_ref().is_some_and(|v| !v.value);
   if let Some(k) = &o.connection_keepalive {
     const NAME: &str = "http2_protocol_options.connection_keepalive";
     let at_least_1ms = |name: &str, d: &envoy_types::pb::google::protobuf::Duration| {
@@ -1374,6 +1375,8 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     o.max_inbound_window_update_frames_per_data_frame_sent = None;
     o.max_outbound_frames = None;
     o.max_outbound_control_frames = None;
+    o.override_stream_error_on_invalid_http_message = None;
+    o.enable_huffman_encoding = None;
     if *o == Default::default() {
       hcm.http2_protocol_options = None;
     }
@@ -2439,6 +2442,37 @@ mod tests {
       "http2_protocol_options.max_inbound_window_update_frames_per_data_frame_sent: value must be \
        greater than or equal to 1"
     );
+  }
+
+  #[test]
+  fn http2_stream_errors_and_huffman_coding_are_as_the_codec_options_say() {
+    use envoy_types::pb::envoy::config::core::v3::Http2ProtocolOptions;
+    let b = |value: bool| Some(with(|v: &mut BoolValue| v.value = value));
+    let settings = |stream_error: Option<bool>, o: Http2ProtocolOptions| {
+      let mut hcm = base();
+      hcm.stream_error_on_invalid_http_message = stream_error.and_then(b);
+      hcm.http2_protocol_options = Some(o);
+      let c = parse(&hcm).unwrap();
+      assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+      (
+        c.http2.stream_error_on_invalid_http_message,
+        c.http2.plain_strings,
+      )
+    };
+    assert_eq!(settings(None, Default::default()), (false, false));
+    assert_eq!(settings(Some(true), Default::default()), (true, false));
+    // The codec's own setting wins over the connection manager's.
+    let own = |value: bool| {
+      with(|o: &mut Http2ProtocolOptions| {
+        o.override_stream_error_on_invalid_http_message = b(value);
+      })
+    };
+    assert_eq!(settings(Some(true), own(false)), (false, false));
+    assert_eq!(settings(None, own(true)), (true, false));
+    let huffman =
+      |value: bool| with(|o: &mut Http2ProtocolOptions| o.enable_huffman_encoding = b(value));
+    assert_eq!(settings(None, huffman(true)), (false, false));
+    assert_eq!(settings(None, huffman(false)), (false, true));
   }
 
   #[test]

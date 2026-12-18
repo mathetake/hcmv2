@@ -74,6 +74,8 @@ pub struct Http2Settings {
   /// How many of them may be answers to the client: `PING` and `SETTINGS` acknowledgements and
   /// `RST_STREAM` frames.
   pub max_outbound_control_frames: u32,
+  /// `enable_huffman_encoding` is off: header names and values are written as they are.
+  pub plain_strings: bool,
 }
 
 /// `connection_keepalive`: a `PING` goes every `interval_ms`, if set, plus up to `jitter_ms` at
@@ -103,6 +105,7 @@ impl Default for Http2Settings {
       max_window_updates_per_data_frame: 10,
       max_outbound_frames: 10000,
       max_outbound_control_frames: 1000,
+      plain_strings: false,
     }
   }
 }

@@ -320,9 +320,9 @@ fn write_int(out: &mut impl BufMut, value: usize, n: u32, first: u8) {
   out.put_u8(rest as u8);
 }
 
-/// Writes `s` as a string literal, Huffman coded when that is shorter.
-fn write_string(out: &mut impl BufMut, s: &[u8]) {
-  let coded = huffman_len(s);
+/// Writes `s` as a string literal, Huffman coded when that is shorter, if `huffman`.
+fn write_string(out: &mut impl BufMut, s: &[u8], huffman: bool) {
+  let coded = if huffman { huffman_len(s) } else { s.len() };
   if coded < s.len() {
     write_int(out, coded, 7, 0x80);
     huffman_encode(s, out);
@@ -335,8 +335,12 @@ fn write_string(out: &mut impl BufMut, s: &[u8]) {
 /// What reads the peer's header blocks.
 pub struct Decoder {
   table: Table,
-  /// The largest table size the peer may pick: what our `SETTINGS_HEADER_TABLE_SIZE` says.
+  /// The largest table size the peer may pick: what the `SETTINGS_HEADER_TABLE_SIZE` it last
+  /// acknowledged says.
   limit: usize,
+  /// The peer's next block must begin by picking a table size, as the table it had is larger
+  /// than the limit it acknowledged.
+  owed: bool,
   /// The most bytes a name or a value may take in a block.
   max_string: usize,
   name: Vec<u8>,
@@ -348,9 +352,22 @@ impl Decoder {
     Self {
       table: Table::new(limit),
       limit,
+      owed: false,
       max_string: usize::MAX,
       name: Vec::new(),
       value: Vec::new(),
+    }
+  }
+
+  /// The peer acknowledged a `SETTINGS_HEADER_TABLE_SIZE` of `limit`, which is from then on the
+  /// largest table it may pick. As `nghttp2_hd_inflate_change_table_size` has it, a table larger
+  /// than that is that large at once, and the peer's next block must begin by picking a size; a
+  /// smaller one stays as it is until the peer picks another.
+  pub fn set_limit(&mut self, limit: usize) {
+    self.limit = limit;
+    if self.table.max > limit {
+      self.owed = true;
+      self.table.resize(limit);
     }
   }
 
@@ -411,6 +428,9 @@ impl Decoder {
   ) -> Result<(), Unread> {
     let max = self.max_string;
     let b = block[*at];
+    if self.owed && b & 0xe0 != 0x20 {
+      return Err(Unread::Bad);
+    }
     if b & 0x80 != 0 {
       let index = read_int(block, at, 7)?;
       let (name, value) = self.table.get(index)?;
@@ -436,6 +456,7 @@ impl Decoder {
         return Err(Unread::Bad);
       }
       self.table.resize(size);
+      self.owed = false;
     } else {
       let index = read_int(block, at, 4)?;
       let name = if index == 0 {
@@ -566,26 +587,50 @@ pub struct Encoder {
   /// The table sizes the next block must announce: the smallest since the last block, and the
   /// last.
   pending: Option<(usize, usize)>,
+  /// Strings are written as they are, never Huffman coded.
+  plain: bool,
+  /// The largest dynamic table the encoder keeps, however large the peer allows.
+  cap: usize,
+  /// The peer's `SETTINGS_HEADER_TABLE_SIZE`.
+  limit: usize,
 }
 
-/// The largest dynamic table the encoder keeps, however large the peer allows.
-const ENCODER_TABLE: usize = 4096;
+/// The dynamic table both sides start with, and the largest the encoder keeps unless told
+/// another.
+const DEFAULT_TABLE: usize = 4096;
 
 impl Default for Encoder {
   fn default() -> Self {
     Self {
-      table: Table::new(ENCODER_TABLE),
+      table: Table::new(DEFAULT_TABLE),
       names: Vec::new(),
       fields: Vec::new(),
       pending: None,
+      plain: false,
+      cap: DEFAULT_TABLE,
+      limit: DEFAULT_TABLE,
     }
   }
 }
 
 impl Encoder {
+  /// Whether strings are Huffman coded when that is shorter, which they are unless this says
+  /// not: `enable_huffman_encoding`.
+  pub fn set_huffman(&mut self, huffman: bool) {
+    self.plain = !huffman;
+  }
+
+  /// The largest dynamic table the encoder keeps, however large the peer allows, as
+  /// `nghttp2_option_set_max_deflate_dynamic_table_size` sets it: `hpack_table_size`.
+  pub fn set_cap(&mut self, cap: usize) {
+    self.cap = cap;
+    self.set_limit(self.limit);
+  }
+
   /// The peer's `SETTINGS_HEADER_TABLE_SIZE`.
   pub fn set_limit(&mut self, limit: usize) {
-    let size = limit.min(ENCODER_TABLE);
+    self.limit = limit;
+    let size = limit.min(self.cap);
     let current = self.pending.map_or(self.table.max, |(_, last)| last);
     if size == current {
       return;
@@ -641,10 +686,10 @@ impl Encoder {
       Some(i) => write_int(out, i, n, first),
       None => {
         out.put_u8(first);
-        write_string(out, name);
+        write_string(out, name, !self.plain);
       },
     }
-    write_string(out, value);
+    write_string(out, value, !self.plain);
     if how == Indexing::Index {
       self.table.insert(Entry::new(name, value));
       self.names.insert(0, name_tag);
@@ -1604,11 +1649,162 @@ mod tests {
       Some(i) => write_int(&mut out, i, n, first),
       None => {
         out.push(first);
-        write_string(&mut out, name);
+        write_string(&mut out, name, true);
       },
     }
-    write_string(&mut out, value);
+    write_string(&mut out, value, true);
     out
+  }
+
+  #[test]
+  fn a_limit_the_peer_acknowledges_is_the_limit_of_its_table_from_then_on() {
+    let keep: &[u8] = &[0x40, 0x03, b'x', b'-', b'a', 0x01, b'1'];
+    let read = |d: &mut Decoder, block: &[u8]| {
+      let mut fields = Vec::new();
+      d.decode(block, |n, v| fields.push((n.to_vec(), v.to_vec())))
+        .map(|()| fields.len())
+    };
+    // Until then the table is as large as it was, and no larger a size can be picked.
+    let mut d = Decoder::new(4096);
+    assert_eq!(read(&mut d, keep), Ok(1));
+    assert_eq!(read(&mut d, &[0xbe]), Ok(1));
+    assert_eq!(read(&mut d, &[0x3f, 0xe1, 0xff, 0x03]), Err(HpackError));
+
+    // A smaller limit empties the table of what does not fit, and the next block must begin by
+    // picking a size, no larger than the limit.
+    for (block, read_as) in [
+      (&[0x20][..], Ok(0)),
+      (&[0x20, 0x82], Ok(1)),
+      (&[0x20, 0x20, 0x3f, 0x13, 0x82], Ok(1)),
+      (&[0x3f, 0x13], Ok(0)),
+      (&[0x3f, 0x14], Err(HpackError)),
+      (&[0x82], Err(HpackError)),
+      (&[0xbe], Err(HpackError)),
+      (&[0x20, 0xbe], Err(HpackError)),
+      (keep, Err(HpackError)),
+    ] {
+      let mut d = Decoder::new(4096);
+      assert_eq!(read(&mut d, keep), Ok(1));
+      d.set_limit(50);
+      assert_eq!(read(&mut d, block), read_as, "{block:x?}");
+      if read_as.is_ok() {
+        // The size is picked once.
+        assert_eq!(read(&mut d, &[0x82]), Ok(1));
+      }
+    }
+    // What fits is kept.
+    let mut d = Decoder::new(4096);
+    assert_eq!(read(&mut d, keep), Ok(1));
+    d.set_limit(50);
+    assert_eq!(read(&mut d, &[0x3f, 0x13, 0xbe]), Ok(1));
+    let mut d = Decoder::new(4096);
+    assert_eq!(read(&mut d, keep), Ok(1));
+    d.set_limit(30);
+    assert_eq!(read(&mut d, &[0x3e, 0xbe]), Err(HpackError));
+
+    // A size that comes in pieces is still the size that was owed.
+    let mut d = Decoder::new(4096);
+    d.set_limit(50);
+    let mut headers = false;
+    assert_eq!(d.decode_part(&[0x3f], &mut headers, |_, _| {}), Ok(0));
+    assert_eq!(
+      d.decode_part(&[0x3f, 0x13, 0x82], &mut headers, |_, _| {}),
+      Ok(3)
+    );
+    assert!(headers);
+
+    // A larger limit leaves the table as it is, and a size up to it can be picked.
+    let mut d = Decoder::new(4096);
+    assert_eq!(read(&mut d, keep), Ok(1));
+    d.set_limit(65536);
+    assert_eq!(d.table.max, 4096);
+    assert_eq!(read(&mut d, &[0xbe]), Ok(1));
+    assert_eq!(read(&mut d, &[0x3f, 0xe1, 0xff, 0x03, 0xbe]), Ok(1));
+    assert_eq!(d.table.max, 65536);
+    assert_eq!(read(&mut d, &[0x3f, 0xe2, 0xff, 0x03]), Err(HpackError));
+  }
+
+  #[test]
+  fn the_encoder_keeps_no_larger_a_table_than_it_is_told() {
+    // Each block is the two headers, and is read back as them.
+    let headers: &[(&[u8], &[u8])] = &[(b"x-custom", b"some value"), (b"server", b"envoy")];
+    let blocks = |e: &mut Encoder, d: &mut Decoder| -> Vec<usize> {
+      (0 .. 2)
+        .map(|_| {
+          let mut out = Vec::new();
+          e.begin(&mut out);
+          for (name, value) in headers {
+            e.encode(name, value, &mut out);
+          }
+          let mut read = Vec::new();
+          d.decode(&out, |n, v| read.push((n.to_vec(), v.to_vec())))
+            .unwrap();
+          let read: Vec<(&[u8], &[u8])> = read.iter().map(|(n, v)| (&n[..], &v[..])).collect();
+          assert_eq!(read, headers);
+          out.len()
+        })
+        .collect()
+    };
+    // With a table, the second block is two indexes.
+    let mut e = Encoder::default();
+    let sizes = blocks(&mut e, &mut Decoder::new(4096));
+    assert_eq!(sizes[1], 2);
+    // With none, it starts by saying so, and each block has the headers in full.
+    let mut e = Encoder::default();
+    e.set_cap(0);
+    let sizes = blocks(&mut e, &mut Decoder::new(4096));
+    assert_eq!(sizes[0], sizes[1] + 1);
+    assert!(sizes[1] > 10);
+    // What the peer allows later does not raise it.
+    e.set_limit(65536);
+    let sizes = blocks(&mut e, &mut Decoder::new(4096));
+    assert_eq!(sizes[0], sizes[1]);
+    assert!(sizes[1] > 10);
+    // A larger one is used as far as the peer allows.
+    let mut e = Encoder::default();
+    e.set_cap(65536);
+    assert_eq!(e.table.max, 4096);
+    let mut d = Decoder::new(65536);
+    e.set_limit(65536);
+    let sizes = blocks(&mut e, &mut d);
+    assert_eq!(e.table.max, 65536);
+    assert_eq!(sizes[1], 2);
+    e.set_limit(100);
+    blocks(&mut e, &mut d);
+    assert_eq!(e.table.max, 100);
+  }
+
+  #[test]
+  fn strings_are_written_as_they_are_if_huffman_coding_is_off() {
+    let headers: &[(&[u8], &[u8])] = &[
+      (b"x-custom", b"a value that is shorter coded"),
+      (b"etag", b"v"),
+    ];
+    let block = |huffman: bool| {
+      let mut e = Encoder::default();
+      e.set_huffman(huffman);
+      let mut out = Vec::new();
+      e.begin(&mut out);
+      for (name, value) in headers {
+        e.encode(name, value, &mut out);
+      }
+      out
+    };
+    let (coded, plain) = (block(true), block(false));
+    assert!(coded.len() < plain.len());
+    // The strings are in the block as they are.
+    let has = |block: &[u8], s: &[u8]| block.windows(s.len()).any(|w| w == s);
+    assert!(has(&plain, b"x-custom") && has(&plain, b"a value that is shorter coded"));
+    assert!(!has(&coded, b"x-custom"));
+    // Both are the same headers to who reads them.
+    for block in [coded, plain] {
+      let mut read = Vec::new();
+      Decoder::new(4096)
+        .decode(&block, |n, v| read.push((n.to_vec(), v.to_vec())))
+        .unwrap();
+      let read: Vec<(&[u8], &[u8])> = read.iter().map(|(n, v)| (&n[..], &v[..])).collect();
+      assert_eq!(read, headers);
+    }
   }
 
   #[test]

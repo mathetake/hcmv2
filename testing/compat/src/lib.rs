@@ -4449,6 +4449,8 @@ pub struct Step {
   pub awake: bool,
   /// The window the HTTP/2 client gives each stream, which it never opens again.
   pub h2_window: Option<u32>,
+  /// The client's view of the frames it was sent tells how the headers of each stream are coded.
+  pub coding: bool,
 }
 
 impl Step {
@@ -4463,7 +4465,14 @@ impl Step {
       h2_timeout: IO_TIMEOUT,
       awake: false,
       h2_window: None,
+      coding: false,
     }
+  }
+
+  /// The client's view tells how the response headers of each HTTP/2 stream are coded.
+  pub fn coding(mut self) -> Self {
+    self.coding = true;
+    self
   }
 
   /// HTTP/2 requests with prior knowledge, each on its own stream at once.
@@ -4565,7 +4574,10 @@ pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
     .first()
     .is_some_and(|s| s.send.starts_with(H2_PREFACE))
   {
-    format!("{end} after {}", h2_frames(&buf))
+    format!(
+      "{end} after {}",
+      h2_frames(&buf, steps.iter().any(|s| s.coding))
+    )
   } else if buf.is_empty() {
     end
   } else {
@@ -4582,12 +4594,14 @@ const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// What the HTTP/2 frames in `bytes` are, but for their settings and window updates, which
 /// Envoy's codec and HCM v2's frame differently: how many `PING`s that are no acks, each `GOAWAY`
 /// and `RST_STREAM` with its error code, and for each stream with a response whether its
-/// `HEADERS` came, how many bytes of `DATA`, and whether it ended.
-fn h2_frames(mut bytes: &[u8]) -> String {
+/// `HEADERS` came, how many bytes of `DATA`, and whether it ended. With `coding`, also how its
+/// `HEADERS` have the value of `server: envoy`, if they have it and not its place in the HPACK
+/// table: as it is, or Huffman coded.
+fn h2_frames(mut bytes: &[u8], coding: bool) -> String {
   let mut pings = 0;
   let mut acks = 0;
   let mut rest = String::new();
-  let mut streams: Vec<(u32, usize, usize, bool)> = Vec::new();
+  let mut streams: Vec<(u32, usize, usize, bool, &str)> = Vec::new();
   while bytes.len() >= 9 {
     let len = u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]) as usize;
     let (kind, flags) = (bytes[3], bytes[4]);
@@ -4603,13 +4617,21 @@ fn h2_frames(mut bytes: &[u8]) -> String {
         let at = match streams.iter().position(|s| s.0 == stream) {
           Some(at) => at,
           None => {
-            streams.push((stream, 0, 0, false));
+            streams.push((stream, 0, 0, false, ""));
             streams.len() - 1
           },
         };
         streams[at].1 += usize::from(kind == 1);
         streams[at].2 += if kind == 0 { len } else { 0 };
         streams[at].3 |= flags & 1 != 0;
+        if kind == 1 && coding {
+          let has = |s: &[u8]| payload.windows(s.len()).any(|w| w == s);
+          if has(b"\x05envoy") {
+            streams[at].4 = " with `server` as it is";
+          } else if has(b"\x84\x2d\x5d\xcf\xeb") {
+            streams[at].4 = " with `server` Huffman coded";
+          }
+        }
       },
       3 => rest.push_str(&format!(" RST_STREAM({stream}, {:?})", code(0))),
       6 if flags & 1 == 0 => pings += 1,
@@ -4619,9 +4641,9 @@ fn h2_frames(mut bytes: &[u8]) -> String {
     }
     bytes = &bytes[(9 + len).min(bytes.len()) ..];
   }
-  for (stream, heads, data, end) in streams {
+  for (stream, heads, data, end, server) in streams {
     rest.push_str(&format!(
-      " stream {stream}: {heads} HEADERS, {data} of DATA{}",
+      " stream {stream}: {heads} HEADERS{server}, {data} of DATA{}",
       if end { ", ended" } else { "" }
     ));
   }

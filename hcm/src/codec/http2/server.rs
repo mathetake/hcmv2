@@ -312,6 +312,10 @@ pub struct Http2Server {
   /// once they are in.
   begin_pending: bool,
   decoder: Decoder,
+  /// `hpack_table_size`: the `SETTINGS_HEADER_TABLE_SIZE` the client was sent.
+  table_size: usize,
+  /// The client acknowledged the `SETTINGS` it was sent.
+  settings_acked: bool,
   encoder: Encoder,
   /// Scratch for the pseudo-headers and cookies of a request.
   pseudo: Vec<u8>,
@@ -395,8 +399,20 @@ impl Http2Server {
       buf: Vec::new(),
       block: None,
       begin_pending: false,
-      decoder: Decoder::new(settings.hpack_table_size as usize),
-      encoder: Encoder::default(),
+      // The table is the size both sides start with until the client acknowledges another.
+      decoder: Decoder::new(4096),
+      table_size: settings.hpack_table_size as usize,
+      settings_acked: false,
+      encoder: {
+        let mut encoder = Encoder::default();
+        encoder.set_huffman(!settings.plain_strings);
+        // Envoy's nghttp2 starts the encoder that does no Huffman coding
+        // (`nghttp2_hd_deflate_init3`) with a table of the usual size, whatever it is told.
+        if !settings.plain_strings {
+          encoder.set_cap(settings.hpack_table_size as usize);
+        }
+        encoder
+      },
       pseudo: Vec::new(),
       cookies: Vec::new(),
       closed: false,
@@ -849,8 +865,14 @@ impl Http2Server {
     }
     if head.flags & ACK != 0 {
       if !payload.is_empty() {
-        self.fail(FRAME_SIZE_ERROR);
+        return self.fail(FRAME_SIZE_ERROR);
       }
+      // nghttp2 takes an acknowledgement for each `SETTINGS` it sent, which is one, and Envoy's
+      // codec ends the connection at another before nghttp2 has a `GOAWAY` for it.
+      if std::mem::replace(&mut self.settings_acked, true) {
+        return self.unreadable("codec_error:The_user_callback_function_failed");
+      }
+      self.decoder.set_limit(self.table_size);
       return;
     }
     if !payload.len().is_multiple_of(6) {
@@ -4663,6 +4685,65 @@ mod tests {
   }
 
   #[test]
+  fn response_headers_are_not_huffman_coded_if_the_configuration_says_so() {
+    let headers = map(&[
+      (":status", "200"),
+      ("x-custom", "a value that is shorter coded"),
+    ]);
+    let written = |plain_strings: bool| {
+      let mut r = Raw::with(&Http2Settings {
+        plain_strings,
+        ..Default::default()
+      });
+      r.request(1, GET, true);
+      r.events();
+      r.out();
+      r.server.encode_headers(1, &headers, true);
+      r.server.take_output()
+    };
+    let has = |out: &[u8], s: &[u8]| out.windows(s.len()).any(|w| w == s);
+    assert!(!has(&written(false), b"a value that is shorter coded"));
+    assert!(has(&written(true), b"a value that is shorter coded"));
+    assert!(has(&written(true), b"x-custom"));
+  }
+
+  #[test]
+  fn the_table_response_headers_are_coded_with_is_no_larger_than_the_configuration_says() {
+    let headers = map(&[(":status", "200"), ("x-custom", "some value")]);
+    // The sizes of what two responses in a row take.
+    let written = |hpack_table_size: u32, plain_strings: bool| {
+      let mut r = Raw::with(&Http2Settings {
+        hpack_table_size,
+        plain_strings,
+        ..Default::default()
+      });
+      // The client keeps no larger a table than the server's settings say.
+      r.encoder.set_limit(hpack_table_size as usize);
+      r.request(1, GET, true);
+      r.request(3, GET, true);
+      assert_eq!(r.events().len(), 2);
+      r.out();
+      [1, 3].map(|stream| {
+        r.server.encode_headers(stream, &headers, true);
+        r.server.take_output().len()
+      })
+    };
+    // With a table, the second has the header's place in it.
+    let [first, second] = written(4096, false);
+    assert!(second < first);
+    let [first, second] = written(65536, false);
+    assert!(second < first);
+    // With none, which the first says, it has the header again.
+    let [first, second] = written(0, false);
+    assert_eq!(first, second + 1);
+    let [first, second] = written(30, false);
+    assert_eq!(first, second + 1);
+    // Envoy's nghttp2 gives the encoder that does no Huffman coding the usual table.
+    let [first, second] = written(0, true);
+    assert!(second < first);
+  }
+
+  #[test]
   fn a_field_that_comes_a_byte_a_frame_is_the_field() {
     // A name that is long to decode, and a value a byte of which comes in each frame.
     let name = "x-".to_string() + &"a".repeat(100_000);
@@ -4878,6 +4959,61 @@ mod tests {
       assert_eq!(goaway(&r.out()), Some(*want), "case {i}");
       assert!(r.server.is_closed(), "case {i}");
     }
+  }
+
+  #[test]
+  fn the_table_request_headers_are_read_with_is_the_usual_one_until_the_client_acknowledges_another(
+  ) {
+    let with_x: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "http"),
+      (":authority", "h"),
+      (":path", "/"),
+      ("x-a", "1"),
+    ];
+    let ack = frame(SETTINGS, ACK, 0, &[]);
+    let headers = |r: &mut Raw| {
+      r.events()
+        .iter()
+        .filter(|e| matches!(e, Http2Event::Headers { .. }))
+        .count()
+    };
+    let start = || {
+      let mut r = Raw::with(&Http2Settings {
+        hpack_table_size: 0,
+        ..Default::default()
+      });
+      // The client has a header from its table before it knows of the server's settings.
+      r.request(1, with_x, true);
+      r.request(3, with_x, true);
+      assert_eq!(headers(&mut r), 2);
+      r.out();
+      r
+    };
+    // Once it acknowledges them, its next block begins with the size of its table.
+    let mut r = start();
+    r.send(&ack);
+    r.request(5, with_x, true);
+    assert_eq!(headers(&mut r), 0);
+    assert_eq!(goaway(&r.out()), Some(COMPRESSION_ERROR));
+    let mut r = start();
+    r.send(&ack);
+    r.encoder.set_limit(0);
+    r.request(5, with_x, true);
+    r.request(7, with_x, true);
+    assert_eq!(headers(&mut r), 2);
+    assert_eq!(goaway(&r.out()), None);
+
+    // A second acknowledgement is of nothing: Envoy's codec ends the connection with no word.
+    r.send(&ack);
+    assert_eq!(
+      r.events(),
+      [Http2Event::Unreadable {
+        details: "codec_error:The_user_callback_function_failed"
+      }]
+    );
+    assert!(r.out().is_empty());
+    assert!(r.server.is_closed());
   }
 
   #[test]
@@ -6113,6 +6249,7 @@ mod tests {
         max_window_updates_per_data_frame: one(rnd, &[1, 10, 10]),
         max_outbound_frames: one(rnd, &[3, 10000, 10000]),
         max_outbound_control_frames: one(rnd, &[2, 1000, 1000]),
+        plain_strings: round % 5 == 0,
       });
       let mut client = Client {
         next: 1,

@@ -4650,6 +4650,8 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(http2_block_cases())
     .chain(periodic_log_cases())
     .chain(unfinished_headers_timer_cases())
+    .chain(http2_encoder_cases())
+    .chain(http2_table_size_cases())
     .chain(flush_timeout_cases())
     .chain(many_routes_cases())
     .chain(many_policies_cases())
@@ -8267,6 +8269,163 @@ fn periodic_log_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         vec![req("/slow-no-timeout", "Host: example.com\r\n")],
       )],
     ),
+  ]
+}
+
+/// How the response headers of an HTTP/2 connection are coded: the client's view of a stream
+/// says how its headers have the value of `server`, unless they have its place in the table.
+fn http2_encoder_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let ms = Duration::from_millis;
+  let two = || {
+    vec![
+      Step::new(&[&h2_hello()[..], &h2_get(1, "/echo")[..]].concat())
+        .responses(0)
+        .wait(ms(200))
+        .coding(),
+      Step::new(&h2_get(3, "/echo")).responses(0).wait(ms(200)),
+    ]
+  };
+  let options = |hcm: &'static str| Additions {
+    hcm,
+    ..Additions::default()
+  };
+  vec![
+    (
+      Additions::default(),
+      vec![("h2_response_headers_are_huffman_coded", two())],
+    ),
+    (
+      options("http2_protocol_options: {enable_huffman_encoding: false}"),
+      vec![("h2_response_headers_without_huffman_coding", two())],
+    ),
+    // `hpack_table_size` is also the largest table the headers of responses are coded with.
+    (
+      options("http2_protocol_options: {hpack_table_size: 0}"),
+      vec![("h2_response_headers_without_a_table", two())],
+    ),
+    (
+      options("http2_protocol_options: {hpack_table_size: 20}"),
+      vec![("h2_response_headers_with_a_table_too_small_for_them", two())],
+    ),
+    (
+      options("http2_protocol_options: {hpack_table_size: 65536}"),
+      vec![("h2_response_headers_with_a_large_table", two())],
+    ),
+    // Envoy's nghttp2 gives the table its usual size if the headers are not Huffman coded.
+    (
+      options("http2_protocol_options: {enable_huffman_encoding: false, hpack_table_size: 0}"),
+      vec![(
+        "h2_response_headers_without_huffman_coding_nor_a_table",
+        two(),
+      )],
+    ),
+  ]
+}
+
+/// The table the request headers of an HTTP/2 connection are read with, which is the usual one
+/// until the client acknowledges the settings, and what a second acknowledgement does.
+fn http2_table_size_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let ms = Duration::from_millis;
+  let get = |stream: u32, before: &[u8], after: &[u8]| {
+    let mut block = before.to_vec();
+    block.extend([0x82, 0x86, 0x04, 0x05]);
+    block.extend(b"/echo");
+    block.extend([0x01, 0x0b]);
+    block.extend(b"example.com");
+    block.extend(after);
+    h2_frame(1, 0x5, stream, &block)
+  };
+  let keep: &[u8] = &[0x40, 0x03, b'x', b'-', b'a', 0x01, b'1'];
+  let first = [&h2_hello()[..], &get(1, &[], keep)[..]].concat();
+  let ack = h2_frame(4, 1, 0, &[]);
+  let step = |bytes: &[u8]| Step::new(bytes).responses(0).wait(ms(200));
+  let then = |bytes: Vec<u8>| vec![step(&first), step(&bytes)];
+  let with = |parts: &[&[u8]]| parts.concat();
+  let big: &[u8] = &[0x3f, 0xe1, 0xff, 0x03];
+  let cases = |prefix: &str| -> Vec<Case> {
+    let named = |n: &str| -> &'static str {
+      Box::leak(format!("h2_hpack_table_{prefix}_{n}").into_boxed_str())
+    };
+    vec![
+      (named("before_ack_reference"), then(get(3, &[], &[0xbe]))),
+      (named("before_ack_update_0"), then(get(3, &[0x20], &[]))),
+      (
+        named("before_ack_update_100"),
+        then(get(3, &[0x3f, 0x45], &[])),
+      ),
+      (named("before_ack_update_big"), then(get(3, big, &[]))),
+      (
+        named("after_ack_no_update"),
+        then(with(&[&ack, &get(3, &[], &[])])),
+      ),
+      (
+        named("after_ack_reference"),
+        then(with(&[&ack, &get(3, &[], &[0xbe])])),
+      ),
+      (
+        named("after_ack_update_0"),
+        then(with(&[&ack, &get(3, &[0x20], &[])])),
+      ),
+      (
+        named("after_ack_update_0_reference"),
+        then(with(&[&ack, &get(3, &[0x20], &[0xbe])])),
+      ),
+      (
+        named("after_ack_update_100"),
+        then(with(&[&ack, &get(3, &[0x3f, 0x45], &[])])),
+      ),
+      (
+        named("after_ack_update_100_reference"),
+        then(with(&[&ack, &get(3, &[0x3f, 0x45], &[0xbe])])),
+      ),
+      (
+        named("after_ack_update_big"),
+        then(with(&[&ack, &get(3, big, &[])])),
+      ),
+      (
+        named("after_two_acks"),
+        then(with(&[&ack, &ack, &get(3, &[0x20], &[])])),
+      ),
+      (
+        named("after_ack_then_another"),
+        vec![
+          step(&first),
+          step(&with(&[&ack, &get(3, &[0x20], &[])])),
+          step(&with(&[&ack, &get(5, &[], &[])])),
+        ],
+      ),
+      (
+        named("after_two_acks_with_a_stream"),
+        then(with(&[&ack, &h2_request(3, true), &ack])),
+      ),
+      (
+        named("after_ack_update_0_then_100"),
+        then(with(&[
+          &ack,
+          &get(3, &[0x20, 0x3f, 0x45], keep),
+          &get(5, &[], &[0xbe]),
+        ])),
+      ),
+    ]
+  };
+  let options = |hcm: &'static str| Additions {
+    hcm,
+    ..Additions::default()
+  };
+  vec![
+    (
+      options("http2_protocol_options: {hpack_table_size: 0}"),
+      cases("of_0"),
+    ),
+    (
+      options("http2_protocol_options: {hpack_table_size: 50}"),
+      cases("of_50"),
+    ),
+    (
+      options("http2_protocol_options: {hpack_table_size: 65536}"),
+      cases("of_64k"),
+    ),
+    (Additions::default(), cases("unset")),
   ]
 }
 
