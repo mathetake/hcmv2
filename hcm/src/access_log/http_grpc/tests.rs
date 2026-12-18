@@ -403,3 +403,65 @@ fn custom_tags_and_filter_state_objects_are_logged() {
   assert!(BoolValue::decode(&b.value[..]).unwrap().value);
   assert!(!c.filter_state_objects.contains_key("x"));
 }
+
+#[test]
+fn a_tcp_logger_sends_tcp_entries_on_its_own_logger() {
+  let tcp = with(|c: &mut TcpGrpcAccessLogConfig| {
+    c.common_config = Some(common(|c| {
+      c.buffer_size_bytes = Some(with(|v: &mut UInt32Value| v.value = 1))
+    }))
+  });
+  assert_eq!(
+    check_tcp(&TcpGrpcAccessLogConfig::default()).unwrap_err(),
+    "TcpGrpcAccessLogConfigValidationError.CommonConfig: value is required"
+  );
+  let config = with(|l: &mut AccessLogConfig| {
+    l.name = "envoy.access_loggers.tcp_grpc".to_string();
+    l.config_type = Some(ConfigType::TypedConfig(with(|a: &mut Any| {
+      a.type_url = TcpGrpcAccessLogConfig::type_url();
+      a.value = tcp.encode_to_vec();
+    })));
+  });
+  let http = http_grpc(|c| c.common_config = tcp.common_config.clone());
+  let mut env = FakeConfigEnv::default();
+  let (tcp_log, http_log) = crate::config_env::scoped(&mut env, || {
+    (
+      AccessLog::new(&config).unwrap(),
+      AccessLog::new(&access_log(&http)).unwrap(),
+    )
+  });
+  let threads = env.threads.take().unwrap();
+  // The same `common_config` makes a logger of each type, as Envoy's cache keys them by both.
+  assert!(!Arc::ptr_eq(
+    tcp_log.grpc_logger().unwrap(),
+    http_log.grpc_logger().unwrap()
+  ));
+  let info = StreamInfo {
+    bytes_received: 3,
+    bytes_sent: 19,
+    route_name: Some("r1"),
+    ..StreamInfo::default()
+  };
+  let ctx = Context {
+    info: &info,
+    ..Context::default()
+  };
+  tcp_log.log(&ctx, &mut || 0);
+  let sent: Vec<_> = threads
+    .take()
+    .into_iter()
+    .filter_map(|c| match c {
+      Did::Send(_, m, _) => Some(m),
+      _ => None,
+    })
+    .collect();
+  let message = StreamAccessLogsMessage::decode(&sent[0][..]).unwrap();
+  assert_eq!(message.identifier.unwrap().log_name, "als");
+  let Some(LogEntries::TcpLogs(logs)) = message.log_entries else {
+    panic!("not TCP entries");
+  };
+  let e = &logs.log_entry[0];
+  let p = e.connection_properties.as_ref().unwrap();
+  assert_eq!((p.received_bytes, p.sent_bytes), (3, 19));
+  assert_eq!(e.common_properties.as_ref().unwrap().route_name, "r1");
+}

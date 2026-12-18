@@ -14048,6 +14048,28 @@ fn grpc_access_log_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ],
     ),
     (
+      // A TCP logger beside an HTTP one of the same `common_config`, as Envoy Gateway configures
+      // them.
+      Additions {
+        access_logs: format!(
+          "{}- name: envoy.access_loggers.tcp_grpc\n  typed_config:\n    \"@type\": \
+           type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.TcpGrpcAccessLogConfig\n    \
+           common_config: {{log_name: als, transport_api_version: V3, grpc_service: {{envoy_grpc: \
+           {{cluster_name: h2}}}}, buffer_size_bytes: 1}}\n",
+          als("", "").access_logs
+        )
+        .leak(),
+        workers: 1,
+        ..Additions::default()
+      },
+      vec![(
+        "als_logs_tcp_entries",
+        vec![Step::new(
+          b"POST /z/x/3 HTTP/1.1\r\nHost: example.com\r\ncontent-length: 5\r\n\r\nhello",
+        )],
+      )],
+    ),
+    (
       als(
         ", custom_tags: [{tag: lit, literal: {value: v}}, {tag: hdr, request_header: {name: \
          x-tag, default_value: d}}, {tag: fmt, value: \"%RESPONSE_CODE%\"}]",

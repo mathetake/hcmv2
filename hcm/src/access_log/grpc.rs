@@ -84,6 +84,7 @@ pub struct Logger {
   call: Call,
   flush_interval: Duration,
   max_buffer_bytes: u64,
+  checked: bool,
   stats: Stats,
 }
 
@@ -124,6 +125,9 @@ pub struct Settings {
   pub call: Call,
   pub flush_interval: Duration,
   pub max_buffer_bytes: u64,
+  /// Whether an entry is dropped while the buffer is full, and counted in `logs_written` or
+  /// `logs_dropped`: `log` of an HTTP entry checks `canLogMore`, and that of a TCP entry does not.
+  pub checked: bool,
   pub stats: Stats,
 }
 
@@ -160,6 +164,7 @@ impl Logger {
       call: s.call,
       flush_interval: s.flush_interval,
       max_buffer_bytes: s.max_buffer_bytes,
+      checked: s.checked,
       stats: s.stats,
     }
   }
@@ -199,7 +204,7 @@ impl Logger {
   /// `GrpcAccessLogger::log`: adds a serialized entry to this thread's batch.
   pub fn log(self: &Arc<Self>, entry: Vec<u8>) {
     self.with_batch(|b| {
-      if !self.can_log_more(b) {
+      if self.checked && !self.can_log_more(b) {
         return;
       }
       b.approximate_bytes += entry.len() as u64;

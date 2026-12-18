@@ -57,6 +57,15 @@ fn describe(message: &[u8]) -> Vec<String> {
   }
   match m.log_entries {
     Some(LogEntries::HttpLogs(h)) => lines.extend(h.log_entry.iter().map(entry)),
+    Some(LogEntries::TcpLogs(t)) => lines.extend(t.log_entry.iter().map(|e| {
+      let p = e.connection_properties.unwrap_or_default();
+      format!(
+        "als entry tcp received={} sent={}{}",
+        p.received_bytes,
+        p.sent_bytes,
+        common(&e.common_properties.clone().unwrap_or_default())
+      )
+    })),
     Some(_) => lines.push("als other entries".to_string()),
     None => lines.push("als message without entries".to_string()),
   }

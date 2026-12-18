@@ -1,5 +1,6 @@
-//! `envoy.access_loggers.http_grpc`: each stream's `HTTPAccessLogEntry`, as `HttpGrpcAccessLog`
-//! fills it in, goes to the `StreamAccessLogs` stream of the access log service.
+//! `envoy.access_loggers.http_grpc` and `envoy.access_loggers.tcp_grpc`: each stream's
+//! `HTTPAccessLogEntry`, as `HttpGrpcAccessLog` fills it in, or `TCPAccessLogEntry`, as
+//! `TcpGrpcAccessLog` does, goes to the `StreamAccessLogs` stream of the access log service.
 
 use super::grpc::{put_bytes, Call, Logger, Settings, Stats, Threads};
 use crate::format::{sanitize_utf8, Context};
@@ -29,15 +30,18 @@ use envoy_types::pb::envoy::data::accesslog::v3::tls_properties::{
 };
 use envoy_types::pb::envoy::data::accesslog::v3::{
   AccessLogCommon,
+  ConnectionProperties,
   HttpAccessLogEntry,
   HttpRequestProperties,
   HttpResponseProperties,
   ResponseFlags,
+  TcpAccessLogEntry,
   TlsProperties,
 };
 use envoy_types::pb::envoy::extensions::access_loggers::grpc::v3::{
   CommonGrpcAccessLogConfig,
   HttpGrpcAccessLogConfig,
+  TcpGrpcAccessLogConfig,
 };
 use envoy_types::pb::google::protobuf::{
   Any,
@@ -177,8 +181,9 @@ impl CommonProperties {
   }
 }
 
-/// The settings of a logger of `CommonGrpcAccessLogConfig`, `GrpcAccessLoggerImpl`'s.
-fn settings(c: &CommonGrpcAccessLogConfig) -> Settings {
+/// The settings of a logger of `CommonGrpcAccessLogConfig`, `GrpcAccessLoggerImpl`'s, whose entries
+/// are field `entries_field` of its messages.
+fn settings(c: &CommonGrpcAccessLogConfig, entries_field: u32) -> Settings {
   let mut identifier = Vec::new();
   put_bytes(
     &mut identifier,
@@ -203,8 +208,7 @@ fn settings(c: &CommonGrpcAccessLogConfig) -> Settings {
       .unwrap_or_default(),
     call: Call::Streaming {
       identifier,
-      // `http_logs`.
-      entries_field: 2,
+      entries_field,
     },
     flush_interval: c
       .buffer_flush_interval
@@ -213,43 +217,61 @@ fn settings(c: &CommonGrpcAccessLogConfig) -> Settings {
         Duration::from_millis(crate::router::millis(d))
       }),
     max_buffer_bytes: c.buffer_size_bytes.map_or(16384, |v| u64::from(v.value)),
+    // `http_logs`.
+    checked: entries_field == 2,
     stats: Stats::define(STATS_PREFIX),
   }
 }
 
-/// `HttpGrpcAccessLog`.
-pub struct HttpGrpc {
+/// `HttpGrpcAccessLog` or `TcpGrpcAccessLog`.
+pub struct GrpcLog {
   logger: Arc<Logger>,
   common: CommonProperties,
-  request_headers: Vec<Vec<u8>>,
-  response_headers: Vec<Vec<u8>>,
-  response_trailers: Vec<Vec<u8>>,
+  entry: Entry,
 }
 
-impl std::fmt::Debug for HttpGrpc {
+/// What a log's entries are.
+enum Entry {
+  /// `HTTPAccessLogEntry`, with the headers and trailers it names.
+  Http {
+    request_headers: Vec<Vec<u8>>,
+    response_headers: Vec<Vec<u8>>,
+    response_trailers: Vec<Vec<u8>>,
+  },
+  /// `TCPAccessLogEntry`.
+  Tcp,
+}
+
+impl std::fmt::Debug for GrpcLog {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("HttpGrpc").finish_non_exhaustive()
+    f.debug_struct("GrpcLog").finish_non_exhaustive()
   }
 }
 
-/// Checks an `HttpGrpcAccessLogConfig`.
-pub fn check(c: &HttpGrpcAccessLogConfig) -> Result<(), String> {
-  let Some(common) = &c.common_config else {
-    return Err(invalid(
-      "HttpGrpcAccessLogConfig",
-      "CommonConfig",
-      "value is required",
-    ));
+/// Checks the `common_config` of a `message`.
+fn check_config(message: &str, common: Option<&CommonGrpcAccessLogConfig>) -> Result<(), String> {
+  let Some(common) = common else {
+    return Err(invalid(message, "CommonConfig", "value is required"));
   };
   check_common(common).map_err(|e| {
     if e.contains("ValidationError.") {
-      embedded("HttpGrpcAccessLogConfig", "CommonConfig", e)
+      embedded(message, "CommonConfig", e)
     } else {
       e
     }
   })?;
   CommonProperties::new(common)?;
   Ok(())
+}
+
+/// Checks an `HttpGrpcAccessLogConfig`.
+pub fn check(c: &HttpGrpcAccessLogConfig) -> Result<(), String> {
+  check_config("HttpGrpcAccessLogConfig", c.common_config.as_ref())
+}
+
+/// Checks a `TcpGrpcAccessLogConfig`.
+pub fn check_tcp(c: &TcpGrpcAccessLogConfig) -> Result<(), String> {
+  check_config("TcpGrpcAccessLogConfig", c.common_config.as_ref())
 }
 
 fn lower(names: &[String]) -> Vec<Vec<u8>> {
@@ -259,17 +281,39 @@ fn lower(names: &[String]) -> Vec<Vec<u8>> {
     .collect()
 }
 
-impl HttpGrpc {
-  pub fn new(c: &HttpGrpcAccessLogConfig, threads: Arc<dyn Threads>) -> Result<Self, String> {
+impl GrpcLog {
+  pub fn http(c: &HttpGrpcAccessLogConfig, threads: Arc<dyn Threads>) -> Result<Self, String> {
     check(c)?;
-    let common = c.common_config.clone().unwrap_or_default();
-    let key = [b"http_grpc:".as_slice(), &common.encode_to_vec()].concat();
-    Ok(Self {
-      logger: Logger::shared(threads, key, || settings(&common)),
-      common: CommonProperties::new(&common)?,
+    let entry = Entry::Http {
       request_headers: lower(&c.additional_request_headers_to_log),
       response_headers: lower(&c.additional_response_headers_to_log),
       response_trailers: lower(&c.additional_response_trailers_to_log),
+    };
+    Self::new(c.common_config.as_ref(), entry, threads)
+  }
+
+  pub fn tcp(c: &TcpGrpcAccessLogConfig, threads: Arc<dyn Threads>) -> Result<Self, String> {
+    check_tcp(c)?;
+    Self::new(c.common_config.as_ref(), Entry::Tcp, threads)
+  }
+
+  fn new(
+    common: Option<&CommonGrpcAccessLogConfig>,
+    entry: Entry,
+    threads: Arc<dyn Threads>,
+  ) -> Result<Self, String> {
+    let common = common.cloned().unwrap_or_default();
+    // `GrpcAccessLoggerCacheImpl` keys its loggers by their configuration and type, and their
+    // entries are `http_logs` or `tcp_logs`.
+    let (kind, entries_field) = match entry {
+      Entry::Http { .. } => ("http", 2),
+      Entry::Tcp => ("tcp", 3),
+    };
+    let key = [kind.as_bytes(), b":", &common.encode_to_vec()].concat();
+    Ok(Self {
+      logger: Logger::shared(threads, key, || settings(&common, entries_field)),
+      common: CommonProperties::new(&common)?,
+      entry,
     })
   }
 
@@ -277,12 +321,35 @@ impl HttpGrpc {
     &self.logger
   }
 
-  /// `HttpGrpcAccessLog::emitLog`.
+  /// `HttpGrpcAccessLog::emitLog` or `TcpGrpcAccessLog::emitLog`.
   pub fn log(&self, ctx: &Context) {
-    self.logger.log(self.entry(ctx).encode_to_vec());
+    let entry = match &self.entry {
+      Entry::Http {
+        request_headers,
+        response_headers,
+        response_trailers,
+      } => self
+        .http_entry(ctx, request_headers, response_headers, response_trailers)
+        .encode_to_vec(),
+      Entry::Tcp => with(|e: &mut TcpAccessLogEntry| {
+        e.common_properties = Some(common_properties(&self.common, ctx));
+        e.connection_properties = Some(with(|p: &mut ConnectionProperties| {
+          p.received_bytes = ctx.info.bytes_received;
+          p.sent_bytes = ctx.info.bytes_sent;
+        }));
+      })
+      .encode_to_vec(),
+    };
+    self.logger.log(entry);
   }
 
-  fn entry(&self, ctx: &Context) -> HttpAccessLogEntry {
+  fn http_entry(
+    &self,
+    ctx: &Context,
+    request_header_names: &[Vec<u8>],
+    response_header_names: &[Vec<u8>],
+    response_trailer_names: &[Vec<u8>],
+  ) -> HttpAccessLogEntry {
     let info = ctx.info;
     let empty = HeaderMap::default();
     let request_headers = ctx.request_headers.unwrap_or(&empty);
@@ -316,7 +383,7 @@ impl HttpGrpc {
       if let Some(m) = request_headers.get(b":method") {
         r.request_method = RequestMethod::from_str_name(&text(m)).map_or(0, |m| m as i32);
       }
-      r.request_headers = logged(request_headers, &self.request_headers);
+      r.request_headers = logged(request_headers, request_header_names);
     });
     let response_headers = ctx.response_headers.unwrap_or(&empty);
     let response_trailers = ctx.response_trailers.unwrap_or(&empty);
@@ -327,8 +394,8 @@ impl HttpGrpc {
       r.response_code_details = info.response_code_details.unwrap_or("").to_string();
       r.response_headers_bytes = byte_size(response_headers);
       r.response_body_bytes = info.bytes_sent;
-      r.response_headers = logged(response_headers, &self.response_headers);
-      r.response_trailers = logged(response_trailers, &self.response_trailers);
+      r.response_headers = logged(response_headers, response_header_names);
+      r.response_trailers = logged(response_trailers, response_trailer_names);
     });
     with(|e: &mut HttpAccessLogEntry| {
       e.common_properties = Some(common_properties(&self.common, ctx));

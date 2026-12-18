@@ -9,7 +9,10 @@ use envoy_types::pb::envoy::config::accesslog::v3::access_log::ConfigType;
 use envoy_types::pb::envoy::config::accesslog::v3::AccessLog as AccessLogConfig;
 use envoy_types::pb::envoy::extensions::access_loggers::file::v3::file_access_log::AccessLogFormat;
 use envoy_types::pb::envoy::extensions::access_loggers::file::v3::FileAccessLog;
-use envoy_types::pb::envoy::extensions::access_loggers::grpc::v3::HttpGrpcAccessLogConfig;
+use envoy_types::pb::envoy::extensions::access_loggers::grpc::v3::{
+  HttpGrpcAccessLogConfig,
+  TcpGrpcAccessLogConfig,
+};
 use envoy_types::pb::envoy::extensions::access_loggers::stream::v3::{
   stderr_access_log,
   stdout_access_log,
@@ -46,6 +49,7 @@ pub enum Destination {
 pub enum Output {
   Text(Formatter, Destination),
   HttpGrpc(Box<HttpGrpcAccessLogConfig>),
+  TcpGrpc(Box<TcpGrpcAccessLogConfig>),
 }
 
 /// An entry of `access_log`.
@@ -56,7 +60,7 @@ pub struct AccessLog {
 
 enum Written {
   Text(Formatter, Sink),
-  HttpGrpc(http_grpc::HttpGrpc),
+  Grpc(http_grpc::GrpcLog),
 }
 
 impl std::fmt::Debug for AccessLog {
@@ -74,14 +78,18 @@ impl AccessLog {
     let (filter, output) = parse(config)?;
     let output = match output {
       Output::Text(formatter, destination) => Written::Text(formatter, Sink::open(&destination)?),
-      Output::HttpGrpc(c) => {
+      Output::HttpGrpc(_) | Output::TcpGrpc(_) => {
         let Some(threads) = crate::config_env::threads() else {
           return Err(format!(
             "access log '{}' needs the threads of the network filter's configuration",
             config.name
           ));
         };
-        Written::HttpGrpc(http_grpc::HttpGrpc::new(&c, threads)?)
+        Written::Grpc(match output {
+          Output::HttpGrpc(c) => http_grpc::GrpcLog::http(&c, threads)?,
+          Output::TcpGrpc(c) => http_grpc::GrpcLog::tcp(&c, threads)?,
+          Output::Text(..) => unreachable!(),
+        })
       },
     };
     Ok(Self { filter, output })
@@ -103,7 +111,7 @@ impl AccessLog {
   /// The batches of a gRPC logger.
   pub fn grpc_logger(&self) -> Option<&Arc<grpc::Logger>> {
     match &self.output {
-      Written::HttpGrpc(l) => Some(l.logger()),
+      Written::Grpc(l) => Some(l.logger()),
       Written::Text(..) => None,
     }
   }
@@ -123,7 +131,7 @@ impl AccessLog {
         formatter.format_into(ctx, &mut line);
         sink.write(line);
       },
-      Written::HttpGrpc(l) => l.log(ctx),
+      Written::Grpc(l) => l.log(ctx),
     }
   }
 }
@@ -202,6 +210,11 @@ pub fn parse(config: &AccessLogConfig) -> Result<(Option<Filter>, Output), Strin
       let c = HttpGrpcAccessLogConfig::decode(&any.value[..]).map_err(decode_error)?;
       http_grpc::check(&c)?;
       Output::HttpGrpc(Box::new(c))
+    },
+    t if t == TcpGrpcAccessLogConfig::type_url() => {
+      let c = TcpGrpcAccessLogConfig::decode(&any.value[..]).map_err(decode_error)?;
+      http_grpc::check_tcp(&c)?;
+      Output::TcpGrpc(Box::new(c))
     },
     t => {
       return Err(format!(

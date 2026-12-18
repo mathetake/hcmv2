@@ -13,6 +13,14 @@ const STATS: Stats = Stats {
 };
 
 fn streaming(threads: &Arc<FakeThreads>, max_buffer_bytes: u64) -> Arc<Logger> {
+  streaming_checked(threads, max_buffer_bytes, true)
+}
+
+fn streaming_checked(
+  threads: &Arc<FakeThreads>,
+  max_buffer_bytes: u64,
+  checked: bool,
+) -> Arc<Logger> {
   Arc::new(Logger::new(
     threads.clone(),
     Settings {
@@ -27,6 +35,7 @@ fn streaming(threads: &Arc<FakeThreads>, max_buffer_bytes: u64) -> Arc<Logger> {
       },
       flush_interval: Duration::from_millis(1000),
       max_buffer_bytes,
+      checked,
       stats: STATS,
     },
   ))
@@ -219,6 +228,32 @@ fn entries_are_dropped_while_a_full_batch_cannot_go() {
 }
 
 #[test]
+fn tcp_entries_are_kept_while_a_full_batch_cannot_go() {
+  let threads = Arc::new(FakeThreads::default());
+  let logger = streaming_checked(&threads, 1, false);
+  threads.above.store(true, Relaxed);
+  logger.log(entry("a"));
+  logger.log(entry("b"));
+  threads.above.store(false, Relaxed);
+  logger.log(entry("c"));
+  let calls = threads.take();
+  // Each flush fails until the stream takes the three in one message, and no entry counts as
+  // written or dropped.
+  let counts: Vec<_> = calls
+    .iter()
+    .filter(|c| matches!(c, Did::Count(..)))
+    .collect();
+  assert_eq!(
+    counts,
+    [&Did::Count(4, 1), &Did::Count(4, 2), &Did::Count(3, 3)]
+  );
+  assert_eq!(
+    calls.iter().filter(|c| matches!(c, Did::Send(..))).count(),
+    1
+  );
+}
+
+#[test]
 fn a_buffer_of_0_bytes_sends_each_entry() {
   let threads = Arc::new(FakeThreads::default());
   let logger = streaming(&threads, 0);
@@ -246,6 +281,7 @@ fn unary(threads: &Arc<FakeThreads>) -> Arc<Logger> {
       },
       flush_interval: Duration::from_millis(1000),
       max_buffer_bytes: 1,
+      checked: true,
       stats: Stats::default(),
     },
   ))
@@ -311,6 +347,7 @@ fn loggers_of_a_key_are_shared_by_the_configuration() {
     },
     flush_interval: Duration::from_millis(1),
     max_buffer_bytes: 1,
+    checked: true,
     stats: Stats::default(),
   };
   let a = Logger::shared(threads.clone(), b"k".to_vec(), settings);
