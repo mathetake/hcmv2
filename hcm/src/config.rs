@@ -895,6 +895,12 @@ fn http2_settings(
     s.stream_error_on_invalid_http_message = v.value;
   }
   s.plain_strings = o.enable_huffman_encoding.as_ref().is_some_and(|v| !v.value);
+  if let Some(v) = &o.stream_reset_burst {
+    s.stream_reset_burst = v.value;
+  }
+  if let Some(v) = &o.stream_reset_rate {
+    s.stream_reset_rate = v.value;
+  }
   if let Some(k) = &o.connection_keepalive {
     const NAME: &str = "http2_protocol_options.connection_keepalive";
     let at_least_1ms = |name: &str, d: &envoy_types::pb::google::protobuf::Duration| {
@@ -1377,6 +1383,8 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     o.max_outbound_control_frames = None;
     o.override_stream_error_on_invalid_http_message = None;
     o.enable_huffman_encoding = None;
+    o.stream_reset_burst = None;
+    o.stream_reset_rate = None;
     if *o == Default::default() {
       hcm.http2_protocol_options = None;
     }
@@ -2473,6 +2481,40 @@ mod tests {
       |value: bool| with(|o: &mut Http2ProtocolOptions| o.enable_huffman_encoding = b(value));
     assert_eq!(settings(None, huffman(true)), (false, false));
     assert_eq!(settings(None, huffman(false)), (false, true));
+  }
+
+  #[test]
+  fn the_http2_limit_on_resets_is_nghttp2s_unless_set() {
+    use envoy_types::pb::envoy::config::core::v3::Http2ProtocolOptions;
+    use envoy_types::pb::google::protobuf::UInt64Value;
+    let n = |value: u64| Some(with(|v: &mut UInt64Value| v.value = value));
+    let limit = |o: Http2ProtocolOptions| {
+      let mut hcm = base();
+      hcm.http2_protocol_options = Some(o);
+      let c = parse(&hcm).unwrap();
+      assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+      (c.http2.stream_reset_burst, c.http2.stream_reset_rate)
+    };
+    assert_eq!(limit(Default::default()), (1000, 33));
+    assert_eq!(
+      limit(with(
+        |o: &mut Http2ProtocolOptions| o.stream_reset_burst = n(5)
+      )),
+      (5, 33)
+    );
+    assert_eq!(
+      limit(with(
+        |o: &mut Http2ProtocolOptions| o.stream_reset_rate = n(0)
+      )),
+      (1000, 0)
+    );
+    assert_eq!(
+      limit(with(|o: &mut Http2ProtocolOptions| {
+        o.stream_reset_burst = n(0);
+        o.stream_reset_rate = n(7);
+      })),
+      (0, 7)
+    );
   }
 
   #[test]

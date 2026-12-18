@@ -4362,6 +4362,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(grpc_cases());
   cases.extend(http2_cases());
   cases.extend(http2_frame_cases());
+  cases.extend(http2_odd_frame_cases());
   cases.extend(upstream_http2_cases());
   cases.extend(runtime_cases("runtime_default"));
   cases.extend(default_feature_cases());
@@ -4652,6 +4653,8 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(unfinished_headers_timer_cases())
     .chain(http2_encoder_cases())
     .chain(http2_table_size_cases())
+    .chain(http2_reset_rate_cases())
+    .chain(http2_stream_limit_cases())
     .chain(flush_timeout_cases())
     .chain(many_routes_cases())
     .chain(many_policies_cases())
@@ -8426,6 +8429,496 @@ fn http2_table_size_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       cases("of_64k"),
     ),
     (Additions::default(), cases("unset")),
+  ]
+}
+
+/// nghttp2's limit on the rate of `RST_STREAM` frames, which `stream_reset_burst` and
+/// `stream_reset_rate` set.
+fn http2_reset_rate_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let ms = Duration::from_millis;
+  let step = |bytes: &[u8]| Step::new(bytes).responses(0).wait(ms(250));
+  let first = [&h2_hello()[..], &h2_get(1, "/echo")[..]].concat();
+  let resets = |stream: u32, n: usize| h2_frame(3, 0, stream, &[0, 0, 0, 8]).repeat(n);
+  let options = |hcm: &'static str| Additions {
+    hcm,
+    ..Additions::default()
+  };
+  let open = |stream: u32| h2_request(stream, true);
+  vec![
+    (
+      Additions::default(),
+      vec![
+        (
+          "h2_reset_rate_default_1000",
+          vec![
+            step(&first),
+            step(&resets(1, 1000)),
+            step(&h2_get(3, "/echo")),
+          ],
+        ),
+        (
+          "h2_reset_rate_default_1001",
+          vec![
+            step(&first),
+            step(&resets(1, 1001)),
+            step(&h2_get(3, "/echo")),
+          ],
+        ),
+        (
+          "h2_reset_rate_default_1001_and_a_request",
+          vec![
+            step(&first),
+            step(&[&resets(1, 1001)[..], &h2_get(3, "/echo")[..]].concat()),
+          ],
+        ),
+        (
+          "h2_reset_rate_default_1001_with_a_stream",
+          vec![
+            step(&[&first[..], &open(3)[..]].concat()),
+            step(&resets(1, 1001)),
+          ],
+        ),
+      ],
+    ),
+    (
+      options("http2_protocol_options: {stream_reset_burst: 3, stream_reset_rate: 0}"),
+      vec![
+        (
+          "h2_reset_rate_burst_3_three",
+          vec![step(&first), step(&resets(1, 3)), step(&h2_get(3, "/echo"))],
+        ),
+        (
+          "h2_reset_rate_burst_3_four",
+          vec![step(&first), step(&resets(1, 4)), step(&h2_get(3, "/echo"))],
+        ),
+        (
+          "h2_reset_rate_burst_3_four_one_by_one",
+          vec![
+            step(&first),
+            step(&resets(1, 3)),
+            step(&resets(1, 1)),
+            step(&h2_get(3, "/echo")),
+          ],
+        ),
+        (
+          "h2_reset_rate_burst_3_five",
+          vec![step(&first), step(&resets(1, 5)), step(&h2_get(3, "/echo"))],
+        ),
+        (
+          "h2_reset_rate_burst_3_streams",
+          vec![
+            step(&h2_hello()),
+            step(&[&open(1)[..], &resets(1, 1)[..]].concat()),
+            step(&[&open(3)[..], &resets(3, 1)[..]].concat()),
+            step(&[&open(5)[..], &resets(5, 1)[..]].concat()),
+            step(&[&open(7)[..], &resets(7, 1)[..]].concat()),
+            step(&h2_get(9, "/echo")),
+          ],
+        ),
+        (
+          "h2_reset_rate_burst_3_four_with_a_stream",
+          vec![
+            step(&[&first[..], &open(3)[..]].concat()),
+            step(&resets(1, 4)),
+          ],
+        ),
+      ],
+    ),
+    (
+      options("http2_protocol_options: {stream_reset_burst: 2, stream_reset_rate: 1}"),
+      vec![(
+        "h2_reset_rate_refill",
+        vec![
+          step(&first),
+          step(&resets(1, 2)).wait(ms(1300)),
+          step(&resets(1, 1)),
+          step(&h2_get(3, "/echo")),
+        ],
+      )],
+    ),
+    (
+      Additions {
+        common: ", max_connection_duration: 0.2s",
+        hcm: "drain_timeout: 0.6s\nhttp2_protocol_options: {stream_reset_burst: 3, \
+              stream_reset_rate: 0}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_reset_rate_after_shutdown_notice",
+          vec![
+            step(&first).wait(ms(400)),
+            step(&resets(1, 5)).wait(ms(100)),
+            step(&h2_get(3, "/echo")).wait(ms(100)),
+          ],
+        ),
+        (
+          "h2_reset_rate_before_shutdown_notice",
+          vec![
+            step(&[&first[..], &resets(1, 5)[..]].concat()).wait(ms(100)),
+            step(&h2_get(3, "/echo")).wait(ms(100)),
+          ],
+        ),
+      ],
+    ),
+    (
+      Additions::default(),
+      vec![
+        (
+          "h2_reset_rate_even_stream",
+          vec![step(&first), step(&resets(2, 1)), step(&h2_get(3, "/echo"))],
+        ),
+        (
+          "h2_reset_rate_even_stream_below",
+          vec![
+            step(&first),
+            step(&h2_get(3, "/echo")),
+            step(&resets(2, 1)),
+            step(&h2_get(5, "/echo")),
+          ],
+        ),
+      ],
+    ),
+    (
+      options("http2_protocol_options: {stream_reset_burst: 0, stream_reset_rate: 0}"),
+      vec![(
+        "h2_reset_rate_burst_0",
+        vec![step(&first), step(&resets(1, 1)), step(&h2_get(3, "/echo"))],
+      )],
+    ),
+  ]
+}
+
+/// More streams than `max_concurrent_streams`, before and after the client acknowledged it.
+fn http2_stream_limit_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let ms = Duration::from_millis;
+  let step = |bytes: &[u8]| Step::new(bytes).responses(0).wait(ms(250));
+  let ack = h2_frame(4, 1, 0, &[]);
+  let open = |stream: u32| h2_request(stream, true);
+  vec![(
+    Additions {
+      hcm: "http2_protocol_options: {max_concurrent_streams: 1}",
+      ..Additions::default()
+    },
+    vec![
+      (
+        "h2_stream_limit_over_before_ack",
+        vec![
+          step(&[&h2_hello()[..], &open(1)[..]].concat()),
+          step(&h2_get(3, "/echo")),
+        ],
+      ),
+      (
+        "h2_stream_limit_over_after_ack",
+        vec![
+          step(&[&h2_hello()[..], &ack[..], &open(1)[..]].concat()),
+          step(&h2_get(3, "/echo")),
+        ],
+      ),
+      (
+        "h2_stream_limit_at_the_limit_after_ack",
+        vec![
+          step(&[&h2_hello()[..], &ack[..], &h2_get(1, "/echo")[..]].concat()),
+          step(&h2_get(3, "/echo")),
+        ],
+      ),
+      (
+        "h2_stream_limit_over_then_ack",
+        vec![
+          step(&[&h2_hello()[..], &open(1)[..]].concat()),
+          step(&[&h2_get(3, "/echo")[..], &ack[..], &h2_get(5, "/echo")[..]].concat()),
+        ],
+      ),
+    ],
+  )]
+}
+
+/// Frames that break HTTP/2, one kind of frame and one way after another, and the frames
+/// nghttp2 reads nothing of: what the client is told, and what the streams are logged with.
+fn http2_odd_frame_cases() -> Vec<Case> {
+  let ms = Duration::from_millis;
+  let step = |bytes: &[u8]| Step::new(bytes).responses(0).wait(ms(250));
+  let first = [&h2_hello()[..], &h2_get(1, "/echo")[..]].concat();
+  let open = [&first[..], &h2_request(3, true)[..]].concat();
+  let after =
+    |name: &'static str, frames: Vec<u8>| -> Case { (name, vec![step(&first), step(&frames)]) };
+  let during =
+    |name: &'static str, frames: Vec<u8>| -> Case { (name, vec![step(&open), step(&frames)]) };
+  let f = h2_frame;
+  let get = |stream: u32| h2_get(stream, "/echo");
+  let mut block = vec![0x82, 0x86, 0x04, 0x05];
+  block.extend(b"/echo");
+  block.extend([0x01, 0x0b]);
+  block.extend(b"example.com");
+  let with_priority = |stream: u32, on: u32| {
+    let mut p = on.to_be_bytes().to_vec();
+    p.push(0);
+    p.extend(&block);
+    f(1, 0x25, stream, &p)
+  };
+  let mut padded = vec![200u8];
+  padded.extend(&block);
+  let mut oversized = vec![0, 0x40, 0x01, 0, 0];
+  oversized.extend(3u32.to_be_bytes());
+  oversized.extend(vec![b'a'; 16385]);
+  vec![
+    after("h2_odd_frame_ping_on_a_stream", f(6, 0, 1, &[0; 8])),
+    after("h2_odd_frame_ping_long", f(6, 0, 0, &[0; 9])),
+    after("h2_odd_frame_settings_on_a_stream", f(4, 0, 1, &[])),
+    after(
+      "h2_odd_frame_settings_ack_with_payload",
+      f(4, 1, 0, &[0, 3, 0, 0, 0, 1]),
+    ),
+    after(
+      "h2_odd_frame_settings_bad_size",
+      f(4, 0, 0, &[0, 3, 0, 0, 0]),
+    ),
+    after(
+      "h2_odd_frame_settings_push_2",
+      f(4, 0, 0, &[0, 2, 0, 0, 0, 2]),
+    ),
+    after(
+      "h2_odd_frame_settings_push_1",
+      [f(4, 0, 0, &[0, 2, 0, 0, 0, 1]), get(3)].concat(),
+    ),
+    after(
+      "h2_odd_frame_settings_window_too_large",
+      f(4, 0, 0, &[0, 4, 0x80, 0, 0, 0]),
+    ),
+    after(
+      "h2_odd_frame_settings_frame_size_small",
+      f(4, 0, 0, &[0, 5, 0, 0, 0x3f, 0xff]),
+    ),
+    after(
+      "h2_odd_frame_settings_frame_size_large",
+      f(4, 0, 0, &[0, 5, 1, 0, 0, 0]),
+    ),
+    after(
+      "h2_odd_frame_settings_connect_2",
+      f(4, 0, 0, &[0, 8, 0, 0, 0, 2]),
+    ),
+    after(
+      "h2_odd_frame_settings_unknown",
+      [f(4, 0, 0, &[0, 0x99, 0, 0, 0, 2]), get(3)].concat(),
+    ),
+    after(
+      "h2_odd_frame_window_update_zero_connection",
+      f(8, 0, 0, &[0, 0, 0, 0]),
+    ),
+    after(
+      "h2_odd_frame_window_update_zero_closed_stream",
+      [f(8, 0, 1, &[0, 0, 0, 0]), get(3)].concat(),
+    ),
+    during(
+      "h2_odd_frame_window_update_zero_open_stream",
+      [f(8, 0, 3, &[0, 0, 0, 0]), get(5)].concat(),
+    ),
+    after("h2_odd_frame_window_update_idle", f(8, 0, 5, &[0, 0, 0, 1])),
+    after("h2_odd_frame_window_update_even", f(8, 0, 2, &[0, 0, 0, 1])),
+    after(
+      "h2_odd_frame_window_update_closed_stream",
+      [f(8, 0, 1, &[0, 0, 0, 1]), get(3)].concat(),
+    ),
+    after("h2_odd_frame_window_update_short", f(8, 0, 0, &[0, 0, 1])),
+    after("h2_odd_frame_rst_on_connection", f(3, 0, 0, &[0, 0, 0, 8])),
+    after("h2_odd_frame_rst_idle", f(3, 0, 5, &[0, 0, 0, 8])),
+    after("h2_odd_frame_rst_even", f(3, 0, 2, &[0, 0, 0, 8])),
+    after("h2_odd_frame_rst_short", f(3, 0, 1, &[0, 0, 8])),
+    after(
+      "h2_odd_frame_rst_closed",
+      [f(3, 0, 1, &[0, 0, 0, 8]), get(3)].concat(),
+    ),
+    after("h2_odd_frame_priority_short", f(2, 0, 1, &[0; 4])),
+    after(
+      "h2_odd_frame_priority_self",
+      [f(2, 0, 3, &[0, 0, 0, 3, 0]), get(5)].concat(),
+    ),
+    after(
+      "h2_odd_frame_priority_idle",
+      [f(2, 0, 7, &[0, 0, 0, 0, 0]), get(3)].concat(),
+    ),
+    after("h2_odd_frame_goaway_on_a_stream", f(7, 0, 1, &[0; 8])),
+    after("h2_odd_frame_goaway_short", f(7, 0, 0, &[0; 4])),
+    after(
+      "h2_odd_frame_goaway",
+      [f(7, 0, 0, &[0; 8]), get(3)].concat(),
+    ),
+    after(
+      "h2_odd_frame_goaway_with_an_error",
+      [f(7, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 2]), get(3)].concat(),
+    ),
+    during(
+      "h2_odd_frame_goaway_with_a_stream",
+      [f(7, 0, 0, &[0; 8]), f(0, 1, 3, b"hi")].concat(),
+    ),
+    after(
+      "h2_odd_frame_push_promise",
+      f(5, 0x4, 1, &[0, 0, 0, 2, 0x82]),
+    ),
+    after(
+      "h2_odd_frame_push_promise_idle",
+      f(5, 0x4, 3, &[0, 0, 0, 2, 0x82]),
+    ),
+    after("h2_odd_frame_headers_on_connection", f(1, 0x5, 0, &block)),
+    after("h2_odd_frame_headers_on_an_even_stream", get(2)),
+    after(
+      "h2_odd_frame_headers_that_depend_on_their_stream",
+      [with_priority(3, 3), get(5)].concat(),
+    ),
+    after(
+      "h2_odd_frame_headers_that_depend_on_another",
+      [with_priority(3, 1), get(5)].concat(),
+    ),
+    after("h2_odd_frame_continuation_alone", f(9, 0x4, 1, &[0x82])),
+    after(
+      "h2_odd_frame_continuation_alone_idle",
+      f(9, 0x4, 3, &[0x82]),
+    ),
+    after(
+      "h2_odd_frame_continuation_on_connection",
+      f(9, 0x4, 0, &[0x82]),
+    ),
+    after("h2_odd_frame_data_idle", f(0, 0, 5, b"a")),
+    after("h2_odd_frame_data_even", f(0, 0, 2, b"a")),
+    during(
+      "h2_odd_frame_data_padded_too_far",
+      [f(0, 0x8, 3, &[5, b'a']), get(5)].concat(),
+    ),
+    after(
+      "h2_odd_frame_headers_padded_too_far",
+      [f(1, 0xd, 3, &padded), get(5)].concat(),
+    ),
+    during("h2_odd_frame_frame_too_large", oversized.clone()),
+    (
+      "h2_odd_frame_goaway_then_a_request",
+      vec![step(&first), step(&f(7, 0, 0, &[0; 8])), step(&get(3))],
+    ),
+    (
+      "h2_odd_frame_goaway_with_an_error_then_a_request",
+      vec![
+        step(&first),
+        step(&f(7, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 2])),
+        step(&get(3)),
+      ],
+    ),
+    after(
+      "h2_odd_frame_goaway_odd_last",
+      [f(7, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]), get(3)].concat(),
+    ),
+    after(
+      "h2_odd_frame_goaway_last_grows",
+      [
+        f(7, 0, 0, &[0, 0, 0, 2, 0, 0, 0, 0]),
+        f(7, 0, 0, &[0, 0, 0, 4, 0, 0, 0, 0]),
+        get(3),
+      ]
+      .concat(),
+    ),
+    after(
+      "h2_odd_frame_goaway_last_stays",
+      [
+        f(7, 0, 0, &[0, 0, 0, 2, 0, 0, 0, 0]),
+        f(7, 0, 0, &[0, 0, 0, 2, 0, 0, 0, 0]),
+        get(3),
+      ]
+      .concat(),
+    ),
+    after(
+      "h2_odd_frame_headers_on_an_even_stream_below",
+      [get(3), get(2)].concat(),
+    ),
+    during("h2_odd_frame_settings_on_an_open_stream", f(4, 0, 3, &[])),
+    during("h2_odd_frame_ping_on_an_open_stream", f(6, 0, 3, &[0; 8])),
+    during("h2_odd_frame_goaway_on_an_open_stream", f(7, 0, 3, &[0; 8])),
+    during(
+      "h2_odd_frame_push_promise_on_an_open_stream",
+      f(5, 0x4, 3, &[0, 0, 0, 2, 0x82]),
+    ),
+    during(
+      "h2_odd_frame_rst_idle_with_a_stream",
+      f(3, 0, 7, &[0, 0, 0, 8]),
+    ),
+    during(
+      "h2_odd_frame_window_update_zero_connection_with_a_stream",
+      f(8, 0, 0, &[0; 4]),
+    ),
+    after(
+      "h2_odd_frame_priority_short_on_connection",
+      f(2, 0, 0, &[0; 4]),
+    ),
+    after("h2_odd_frame_push_promise_short", f(5, 0x4, 1, &[0, 0, 0])),
+    after(
+      "h2_odd_frame_headers_with_a_short_priority",
+      f(1, 0x25, 3, &[0, 0, 0, 0]),
+    ),
+    after(
+      "h2_odd_frame_headers_with_a_short_pad_and_priority",
+      f(1, 0x2d, 3, &[0, 0, 0, 0]),
+    ),
+    after(
+      "h2_odd_frame_headers_on_connection_with_priority",
+      f(1, 0x25, 0, &[0, 0, 0, 0, 0, 0x82]),
+    ),
+    after(
+      "h2_odd_frame_settings_33",
+      f(4, 0, 0, &[0, 0x99, 0, 0, 0, 2].repeat(33)),
+    ),
+    after(
+      "h2_odd_frame_settings_32",
+      [f(4, 0, 0, &[0, 0x99, 0, 0, 0, 2].repeat(32)), get(3)].concat(),
+    ),
+    after(
+      "h2_odd_frame_settings_push_2_then_1",
+      [f(4, 0, 0, &[0, 2, 0, 0, 0, 2, 0, 2, 0, 0, 0, 1]), get(3)].concat(),
+    ),
+    after(
+      "h2_odd_frame_settings_push_1_then_2",
+      [f(4, 0, 0, &[0, 2, 0, 0, 0, 1, 0, 2, 0, 0, 0, 2]), get(3)].concat(),
+    ),
+    after(
+      "h2_odd_frame_settings_no_priorities_2",
+      f(4, 0, 0, &[0, 9, 0, 0, 0, 2]),
+    ),
+    after(
+      "h2_odd_frame_settings_no_priorities_late",
+      [f(4, 0, 0, &[0, 9, 0, 0, 0, 1]), get(3)].concat(),
+    ),
+    after(
+      "h2_odd_frame_settings_no_priorities_late_0",
+      [f(4, 0, 0, &[0, 9, 0, 0, 0, 0]), get(3)].concat(),
+    ),
+    (
+      "h2_odd_frame_settings_no_priorities_first",
+      vec![
+        step(
+          &[
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec(),
+            f(4, 0, 0, &[0, 9, 0, 0, 0, 1]),
+            get(1),
+          ]
+          .concat(),
+        ),
+        step(&[f(4, 0, 0, &[0, 9, 0, 0, 0, 1]), get(3)].concat()),
+        step(&[f(4, 0, 0, &[0, 9, 0, 0, 0, 0]), get(5)].concat()),
+      ],
+    ),
+    during(
+      "h2_odd_frame_settings_window_overflows_a_stream",
+      [
+        f(8, 0, 3, &[0x7f, 0xff, 0, 0]),
+        f(4, 0, 0, &[0, 4, 0x7f, 0xff, 0xff, 0xff]),
+        get(5),
+      ]
+      .concat(),
+    ),
+    after(
+      "h2_odd_frame_unknown_frame",
+      [f(0xfa, 0, 0, b"x"), get(3)].concat(),
+    ),
+    after(
+      "h2_odd_frame_unknown_frame_on_a_stream",
+      [f(0xfa, 0, 9, b"x"), get(3)].concat(),
+    ),
   ]
 }
 

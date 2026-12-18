@@ -781,6 +781,23 @@ impl Http2Connection {
             .inc(Stat::DownstreamCxProtocolError);
           self.codec_error(details);
         },
+        Http2Event::Invalid { stream } => {
+          self
+            .shared
+            .settings
+            .stats
+            .inc(Stat::DownstreamCxProtocolError);
+          // `Http2ResponseCodeDetails::errorDetails`, which `onInvalidFrame` gives the stream of
+          // the frame.
+          if let Some(s) = stream
+            .and_then(|stream| self.index_of_stream(stream))
+            .and_then(|i| self.streams.get_mut(&i))
+          {
+            s.connection
+              .set_codec_details("http2.unknown.nghttp2.error");
+          }
+          self.codec_error("codec_error:The_user_callback_function_failed");
+        },
         Http2Event::Error { protocol: true } => {
           self
             .shared

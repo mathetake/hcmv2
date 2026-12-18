@@ -50,6 +50,10 @@ pub(super) const FRAME_SIZE_ERROR: u32 = 0x6;
 pub(super) const REFUSED_STREAM: u32 = 0x7;
 pub(super) const COMPRESSION_ERROR: u32 = 0x9;
 const CONNECT_ERROR: u32 = 0xa;
+const ENHANCE_YOUR_CALM: u32 = 0xb;
+
+/// The most parameters nghttp2 takes in a `SETTINGS` frame: `NGHTTP2_DEFAULT_MAX_SETTINGS`.
+const MAX_SETTINGS: usize = 32;
 
 /// The largest frame the codec takes: the default `SETTINGS_MAX_FRAME_SIZE`, which it keeps.
 pub(super) const MAX_FRAME: usize = 16_384;
@@ -316,6 +320,14 @@ pub struct Http2Server {
   table_size: usize,
   /// The client acknowledged the `SETTINGS` it was sent.
   settings_acked: bool,
+  /// The client's `SETTINGS_NO_RFC7540_PRIORITIES`, once it sent a `SETTINGS`.
+  no_priorities: Option<u32>,
+  /// The last stream the client's last `GOAWAY` named.
+  peer_last_stream: u32,
+  /// The client sent a `GOAWAY`.
+  peer_went_away: bool,
+  /// The `RST_STREAM` frames that are counted and not written yet.
+  unwritten_resets: u64,
   encoder: Encoder,
   /// Scratch for the pseudo-headers and cookies of a request.
   pseudo: Vec<u8>,
@@ -350,10 +362,15 @@ pub struct Http2Server {
   max_window_updates_per_data_frame: u64,
   /// Whether new streams are refused, after the last `GOAWAY`.
   refusing: bool,
+  /// A `GOAWAY` was written.
+  went_away: bool,
+  /// How many `RST_STREAM` frames the client may still send.
+  resets: RateLimit,
+  /// The client sent more `RST_STREAM` frames than that, when the last stream it had opened was
+  /// this one: what it sent with them is read still, and then the connection is over.
+  reset_flood: Option<u32>,
   /// `http2_server_reset_stream_on_begin_headers`: a new stream is refused while it sheds load.
   refuse_point: Option<Arc<dyn EnvoyLoadShedPoint>>,
-  /// The peer went away: the connection ends with its last stream.
-  peer_gone: bool,
   recv_window: i64,
   /// What was taken on the connection and not yet given back to the peer's window.
   unacked: usize,
@@ -403,6 +420,10 @@ impl Http2Server {
       decoder: Decoder::new(4096),
       table_size: settings.hpack_table_size as usize,
       settings_acked: false,
+      no_priorities: None,
+      peer_last_stream: 0x7fff_ffff,
+      peer_went_away: false,
+      unwritten_resets: 0,
       encoder: {
         let mut encoder = Encoder::default();
         encoder.set_huffman(!settings.plain_strings);
@@ -431,8 +452,10 @@ impl Http2Server {
       max_priority_frames_per_stream: u64::from(settings.max_priority_frames_per_stream),
       max_window_updates_per_data_frame: u64::from(settings.max_window_updates_per_data_frame),
       refusing: false,
+      went_away: false,
+      resets: RateLimit::new(settings.stream_reset_burst, settings.stream_reset_rate),
+      reset_flood: None,
       refuse_point: None,
-      peer_gone: false,
       recv_window: 0,
       unacked: 0,
       send_window: DEFAULT_WINDOW,
@@ -480,7 +503,13 @@ impl Http2Server {
 
   /// Feeds downstream bytes. `end_stream` reports that the downstream half-closed.
   pub fn dispatch(&mut self, data: &[u8], end_stream: bool) {
-    let mut input = data;
+    // `nghttp2_session_want_read`: nghttp2 reads no more from a client that went away once it
+    // has no stream left, and looks when it is given something to read.
+    let mut input = if self.peer_went_away && self.streams.is_empty() {
+      &[]
+    } else {
+      data
+    };
     while !input.is_empty() && !self.closed {
       input = match self.read {
         Read::Preface(n) => self.read_preface(n, input),
@@ -488,6 +517,11 @@ impl Http2Server {
         Read::Payload(head) => self.read_payload(head, input),
         Read::Data(_) => self.read_data(input),
       };
+    }
+    // nghttp2 has a `GOAWAY` for the client that sent too many `RST_STREAM` frames, and reads on;
+    // Envoy's codec ends the connection as it writes the `GOAWAY`, after all it was given is read.
+    if let Some(last_stream) = self.reset_flood.take() {
+      self.fail_from(last_stream, INTERNAL_ERROR);
     }
     if end_stream && !self.closed {
       self.close_streams();
@@ -550,6 +584,23 @@ impl Http2Server {
         return self.fail(PROTOCOL_ERROR);
       }
     }
+    // nghttp2 checks the size of a frame as it reads its head.
+    let ack = head.flags & ACK != 0;
+    let sized = match head.kind {
+      PRIORITY => head.len == 5,
+      RST_STREAM | WINDOW_UPDATE => head.len == 4,
+      SETTINGS => head.len.is_multiple_of(6) && !(ack && head.len > 0),
+      PUSH_PROMISE => head.len >= 4,
+      PING => head.len == 8,
+      GOAWAY => head.len >= 8,
+      _ => true,
+    };
+    if !sized {
+      return self.fail(FRAME_SIZE_ERROR);
+    }
+    if head.kind == SETTINGS && head.len / 6 > MAX_SETTINGS {
+      return self.fail(ENHANCE_YOUR_CALM);
+    }
     match head.kind {
       DATA => return self.data_head(head),
       HEADERS => {
@@ -558,8 +609,19 @@ impl Http2Server {
           return;
         }
         let fixed = fixed_len(head.flags);
-        if head.stream == 0 || head.len < fixed {
-          return self.fail(PROTOCOL_ERROR);
+        if head.len < fixed {
+          // Too short for its pad length, or for that and its priority, it breaks the protocol to
+          // nghttp2; too short for its priority alone, it is of a wrong size.
+          return self.fail(
+            if head.flags & PADDED != 0 {
+              PROTOCOL_ERROR
+            } else {
+              FRAME_SIZE_ERROR
+            },
+          );
+        }
+        if head.stream == 0 {
+          return self.invalid(0);
         }
         if fixed == 0 {
           self.begin_block(head, &[], available >= head.len);
@@ -831,22 +893,19 @@ impl Http2Server {
     match head.kind {
       HEADERS => self.headers_frame(head, payload),
       CONTINUATION => self.continuation_frame(head, payload),
+      // nghttp2 reads nothing of a priority. One of no stream is an error of the connection all
+      // the same, as RFC 9113 §6.3 has it.
       PRIORITY => {
         if head.stream == 0 {
           self.fail(PROTOCOL_ERROR);
-        } else if payload.len() != 5 {
-          self.stream_error(head.stream, FRAME_SIZE_ERROR);
         }
       },
-      RST_STREAM => self.rst_frame(head, payload),
+      RST_STREAM => self.rst_frame(head),
       SETTINGS => self.settings_frame(head, payload),
-      PUSH_PROMISE => self.fail(PROTOCOL_ERROR),
+      PUSH_PROMISE => self.invalid(head.stream),
       PING => {
         if head.stream != 0 {
-          return self.fail(PROTOCOL_ERROR);
-        }
-        if payload.len() != 8 {
-          return self.fail(FRAME_SIZE_ERROR);
+          return self.invalid(head.stream);
         }
         if head.flags & ACK == 0 {
           self.wire.head(8, PING, ACK, 0);
@@ -861,54 +920,75 @@ impl Http2Server {
 
   fn settings_frame(&mut self, head: Head, payload: &[u8]) {
     if head.stream != 0 {
-      return self.fail(PROTOCOL_ERROR);
+      return self.invalid(head.stream);
     }
     if head.flags & ACK != 0 {
-      if !payload.is_empty() {
-        return self.fail(FRAME_SIZE_ERROR);
-      }
-      // nghttp2 takes an acknowledgement for each `SETTINGS` it sent, which is one, and Envoy's
-      // codec ends the connection at another before nghttp2 has a `GOAWAY` for it.
+      // nghttp2 takes an acknowledgement for each `SETTINGS` it sent, which is one.
       if std::mem::replace(&mut self.settings_acked, true) {
-        return self.unreadable("codec_error:The_user_callback_function_failed");
+        return self.invalid(0);
       }
       self.decoder.set_limit(self.table_size);
       return;
     }
-    if !payload.len().is_multiple_of(6) {
-      return self.fail(FRAME_SIZE_ERROR);
+    // `inbound_frame_set_settings_entry`: of a parameter the frame has more than once, the last
+    // value is the one nghttp2 reads, where the first was; but of the table size, each one.
+    let entries = payload.as_chunks::<6>().0.iter().map(|p| {
+      (
+        u16::from_be_bytes([p[0], p[1]]),
+        u32::from_be_bytes([p[2], p[3], p[4], p[5]]),
+      )
+    });
+    let mut read: SmallVec<[(u16, u32); 8]> = SmallVec::new();
+    for (id, value) in entries {
+      match (id, read.iter_mut().find(|(i, _)| *i == id)) {
+        (0x1, _) => self.encoder.set_limit(value as usize),
+        (_, Some(entry)) => entry.1 = value,
+        (0x2 ..= 0x6 | 0x8 | 0x9, None) => read.push((id, value)),
+        _ => {},
+      }
     }
     let mut opened = false;
-    for p in payload.as_chunks::<6>().0 {
-      let id = u16::from_be_bytes([p[0], p[1]]);
-      let value = u32::from_be_bytes([p[2], p[3], p[4], p[5]]);
+    for (id, value) in read {
       match id {
-        0x1 => self.encoder.set_limit(value as usize),
-        0x2 if value > 1 => return self.fail(PROTOCOL_ERROR),
+        0x2 | 0x8 if value > 1 => return self.invalid(0),
         0x4 => {
           if i64::from(value) > MAX_WINDOW {
-            return self.fail(FLOW_CONTROL_ERROR);
+            return self.invalid(0);
           }
           let delta = i64::from(value) - self.peer_initial_window;
           self.peer_initial_window = i64::from(value);
-          for s in self.streams.values_mut() {
+          // `update_remote_initial_window_size_func`: a stream whose window this takes past the
+          // largest one is reset.
+          let mut over: SmallVec<[u32; 4]> = SmallVec::new();
+          for (id, s) in self.streams.iter_mut() {
             s.send_window += delta;
             if s.send_window > MAX_WINDOW {
-              return self.fail(FLOW_CONTROL_ERROR);
+              over.push(*id);
             }
+          }
+          over.sort_unstable();
+          for id in over {
+            self.reset_stream(id, FLOW_CONTROL_ERROR, true);
           }
           opened |= delta > 0;
         },
         0x5 => {
           if !(16_384 ..= 16_777_215).contains(&value) {
-            return self.fail(PROTOCOL_ERROR);
+            return self.invalid(0);
           }
           self.peer_max_frame = value as usize;
         },
-        0x8 if value > 1 => return self.fail(PROTOCOL_ERROR),
+        // `SETTINGS_NO_RFC7540_PRIORITIES`, which stays what the first `SETTINGS` made it.
+        0x9 => {
+          if value > 1 || self.no_priorities.is_some_and(|was| was != value) {
+            return self.invalid(0);
+          }
+          self.no_priorities = Some(value);
+        },
         _ => {},
       }
     }
+    self.no_priorities.get_or_insert(0);
     self.wire.head(0, SETTINGS, ACK, 0);
     if opened {
       let ids: SmallVec<[u32; 8]> = self
@@ -923,64 +1003,72 @@ impl Http2Server {
     }
   }
 
+  /// The client's `GOAWAY`, which Envoy's connection manager does nothing with.
   fn goaway_frame(&mut self, head: Head, payload: &[u8]) {
     if head.stream != 0 {
-      return self.fail(PROTOCOL_ERROR);
+      return self.invalid(head.stream);
     }
-    if payload.len() < 8 {
-      return self.fail(FRAME_SIZE_ERROR);
+    // `nghttp2_session_on_goaway_received`: the last stream it names is one of this side's, and
+    // no later than the one it named before.
+    let last = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff;
+    if !last.is_multiple_of(2) || last > self.peer_last_stream {
+      return self.invalid(0);
     }
-    let code = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    if code != NO_ERROR {
-      self.close_streams();
-      self.closed = true;
-      self.events.push_back(Http2Event::Error { protocol: false });
-      return;
-    }
-    self.peer_gone = true;
-    self.maybe_gone();
+    self.peer_last_stream = last;
+    self.peer_went_away = true;
   }
 
   fn window_update_frame(&mut self, head: Head, payload: &[u8]) {
-    if payload.len() != 4 {
-      return self.fail(FRAME_SIZE_ERROR);
-    }
     let increment =
       i64::from(u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff);
     let id = head.stream;
     if id == 0 {
       if increment == 0 {
-        return self.fail(PROTOCOL_ERROR);
+        return self.invalid(0);
       }
       self.send_window += increment;
       if self.send_window > MAX_WINDOW {
+        // RFC 9113 §6.9.1, where Envoy's codec ends the connection with no word.
         return self.fail(FLOW_CONTROL_ERROR);
       }
       return self.send_blocked();
     }
-    if id > self.highest_seen {
-      return self.fail(PROTOCOL_ERROR);
+    if self.idle(id) {
+      return self.invalid(id);
     }
     let Some(s) = self.streams.get_mut(&id) else {
       return;
     };
     if increment == 0 {
-      return self.stream_error(id, PROTOCOL_ERROR);
+      return self.invalid(id);
     }
     s.send_window += increment;
     if s.send_window > MAX_WINDOW {
+      // An error of the stream, as RFC 9113 §6.9.1 has it, where Envoy's codec ends the
+      // connection.
       return self.stream_error(id, FLOW_CONTROL_ERROR);
     }
     self.send_stream(id);
   }
 
-  fn rst_frame(&mut self, head: Head, payload: &[u8]) {
+  /// `session_detect_idle_stream`: whether no stream of this id was opened yet, which is so of
+  /// all the streams that would be this side's to open.
+  fn idle(&self, id: u32) -> bool {
+    id > self.highest_seen || id.is_multiple_of(2)
+  }
+
+  fn rst_frame(&mut self, head: Head) {
     let id = head.stream;
-    if id == 0 || id > self.highest_seen {
-      return self.fail(PROTOCOL_ERROR);
+    if id == 0 || self.idle(id) {
+      return self.invalid(id);
     }
-    if payload.len() != 4 {
-      return self.fail(FRAME_SIZE_ERROR);
+    // `session_update_stream_reset_ratelim`: each one counts, whether its stream is still there
+    // or not, until a `GOAWAY` is written.
+    if !self.went_away
+      && self.reset_flood.is_none()
+      && !self.resets.take(crate::clock::monotonic().as_secs())
+    {
+      self.reset_flood = Some(self.last_stream);
     }
     let Some(s) = self.streams.remove(&id) else {
       return;
@@ -996,7 +1084,6 @@ impl Http2Server {
       stream: StreamId::from(id),
       remote: true,
     });
-    self.maybe_gone();
   }
 
   /// A `HEADERS` frame is all in: what it has of its block, which began with its head.
@@ -1024,12 +1111,9 @@ impl Http2Server {
       pad = usize::from(p[0]);
       p = &p[1 ..];
     }
-    if head.flags & PRIORITY_FLAG != 0 {
-      let dependency = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff;
-      if dependency == head.stream {
-        return self.fail(PROTOCOL_ERROR);
-      }
-    }
+    // A new stream that depends on itself is an error to nghttp2.
+    let own = head.flags & PRIORITY_FLAG != 0
+      && u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff == head.stream;
     if pad > head.len - fixed.len() {
       return self.fail(PROTOCOL_ERROR);
     }
@@ -1061,8 +1145,10 @@ impl Http2Server {
         // The peer ended the stream and sends on it still.
         Some(false) => return self.fail(STREAM_CLOSED),
         Some(true) => To::Table(After::Reset(STREAM_CLOSED)),
+        // A stream that would be this side's to open.
+        None if id.is_multiple_of(2) => return self.invalid(id),
         // A stream the peer never opened, below one it did.
-        None if id.is_multiple_of(2) || self.skipped.iter().any(|&(a, b)| a <= id && id <= b) => {
+        None if self.skipped.iter().any(|&(a, b)| a <= id && id <= b) => {
           return self.fail(PROTOCOL_ERROR);
         },
         // A stream this side closed: what the peer sent before it learned is dropped.
@@ -1070,7 +1156,15 @@ impl Http2Server {
       },
       None => {
         if id.is_multiple_of(2) {
-          return self.fail(PROTOCOL_ERROR);
+          return self.invalid(id);
+        }
+        // `nghttp2_session_on_request_headers_received`: more streams than the settings the
+        // client acknowledged allow are an error of the connection, and so is a stream that
+        // depends on itself. Until the client acknowledges them, such a stream is refused.
+        let over = self.settings_acked && self.streams.len() >= self.max_concurrent_streams;
+        if over || (own && !(self.refusing && id > self.last_stream)) {
+          self.highest_seen = id;
+          return self.invalid(id);
         }
         let next = self.highest_seen + if self.highest_seen == 0 { 1 } else { 2 };
         if id > next {
@@ -1459,8 +1553,35 @@ impl Http2Server {
   fn unreadable(&mut self, details: &'static str) {
     self.streams.clear();
     self.closed = true;
-    self.wire.clear();
+    self.drop_unwritten();
     self.events.push_back(Http2Event::Unreadable { details });
+  }
+
+  /// nghttp2 hands the frame to Envoy's codec as an invalid one, and the codec ends the
+  /// connection before nghttp2 has a `GOAWAY` for it: the connection is over, with no word to
+  /// the peer. `stream` is the stream the frame names.
+  fn invalid(&mut self, stream: u32) {
+    if self.closed {
+      return;
+    }
+    let stream = self
+      .streams
+      .contains_key(&stream)
+      .then(|| StreamId::from(stream));
+    self.streams.clear();
+    self.closed = true;
+    self.drop_unwritten();
+    self.events.push_back(Http2Event::Invalid { stream });
+  }
+
+  /// Drops what is not written yet, as Envoy's codec does not write what nghttp2 has for the
+  /// client once reading the client's frames fails. A reset counts once it is written.
+  fn drop_unwritten(&mut self) {
+    self.wire.clear();
+    self.counts.tx_reset = self
+      .counts
+      .tx_reset
+      .saturating_sub(std::mem::take(&mut self.unwritten_resets));
   }
 
   /// The trailers' block ended with nothing it is refused for so far: whether they end the
@@ -1500,14 +1621,16 @@ impl Http2Server {
 
   /// A connection error: a `GOAWAY` with `code`, and the connection is over.
   fn fail(&mut self, code: u32) {
+    self.fail_from(self.last_stream, code);
+  }
+
+  /// [`Self::fail`], with `last_stream` for the last stream the `GOAWAY` names.
+  fn fail_from(&mut self, last_stream: u32, code: u32) {
     if self.closed {
       return;
     }
     self.wire.head(8, GOAWAY, 0, 0);
-    self
-      .wire
-      .out
-      .extend_from_slice(&self.last_stream.to_be_bytes());
+    self.wire.out.extend_from_slice(&last_stream.to_be_bytes());
     self.wire.out.extend_from_slice(&code.to_be_bytes());
     self.broken();
   }
@@ -1546,13 +1669,13 @@ impl Http2Server {
         remote,
       });
     }
-    self.maybe_gone();
   }
 
   fn write_rst(&mut self, id: u32, code: u32) {
     self.wire.head(4, RST_STREAM, 0, id);
     self.wire.out.extend_from_slice(&code.to_be_bytes());
     self.counts.tx_reset += 1;
+    self.unwritten_resets += 1;
     if code == REFUSED_STREAM {
       self.counts.stream_refused_errors += 1;
     }
@@ -1589,13 +1712,6 @@ impl Http2Server {
       let n = std::mem::take(&mut s.unacked);
       s.recv_window += n as i64;
       self.window_update(id, n as u32);
-    }
-  }
-
-  /// The peer went away and its last stream ended: so does the connection.
-  fn maybe_gone(&mut self) {
-    if self.peer_gone && self.streams.is_empty() && !self.closed {
-      self.closed = true;
     }
   }
 
@@ -1694,7 +1810,6 @@ impl Http2Server {
           self.release(None, s.unreleased);
         }
         self.write_rst(id, INTERNAL_ERROR);
-        self.maybe_gone();
       } else if s.flush_timeout_ms > 0 {
         s.timed = true;
         self
@@ -1703,6 +1818,7 @@ impl Http2Server {
           .push((StreamId::from(id), s.flush_timeout_ms));
       }
     }
+    self.unwritten_resets = 0;
     self.wire.take()
   }
 
@@ -1754,7 +1870,6 @@ impl Http2Server {
     self.counts.tx_flush_timeout += 1;
     self.write_rst(id, INTERNAL_ERROR);
     self.stream_ends.push((stream, StreamEnd::Reset));
-    self.maybe_gone();
   }
 
   /// What the `http2.*` stats count since they were last taken.
@@ -2005,7 +2120,6 @@ impl Http2Server {
       self.write_rst(id, NO_ERROR);
     }
     self.release(None, s.unreleased);
-    self.maybe_gone();
   }
 
   /// Writes a `HEADERS` frame, with `CONTINUATION` frames if the block needs them.
@@ -2106,7 +2220,6 @@ impl Http2Server {
         ResetCode::Protocol => PROTOCOL_ERROR,
       },
     );
-    self.maybe_gone();
   }
 
   /// Whether frames other than a `PING` ack, and whether a `PING` ack, were read since this was
@@ -2128,8 +2241,11 @@ impl Http2Server {
   }
 
   /// `shutdownNotice`: a `GOAWAY` with the largest stream id, so that the peer opens no more.
+  /// `nghttp2_submit_shutdown_notice` has none for a connection either side went away from.
   pub fn shutdown_notice(&mut self) {
-    self.go_away(0x7fff_ffff);
+    if !self.went_away && !self.peer_went_away {
+      self.go_away(0x7fff_ffff);
+    }
   }
 
   /// `goAway`: a `GOAWAY` with the last stream the peer opened, after which its new streams are
@@ -2152,6 +2268,47 @@ impl Http2Server {
       .out
       .extend_from_slice(&(last_stream & 0x7fff_ffff).to_be_bytes());
     self.wire.out.extend_from_slice(&NO_ERROR.to_be_bytes());
+    self.went_away = true;
+    true
+  }
+}
+
+/// nghttp2's `nghttp2_ratelim`: `burst` tokens to begin with and at most, and `rate` more each
+/// second.
+struct RateLimit {
+  tokens: u64,
+  burst: u64,
+  rate: u64,
+  /// The second the tokens were last added to.
+  at: u64,
+}
+
+impl RateLimit {
+  fn new(burst: u64, rate: u64) -> Self {
+    Self {
+      tokens: burst,
+      burst,
+      rate,
+      at: 0,
+    }
+  }
+
+  /// Takes a token at the second `now`, if there is one.
+  fn take(&mut self, now: u64) -> bool {
+    if now != self.at {
+      // A clock that went back is taken for a second gone by.
+      let seconds = now.checked_sub(self.at).unwrap_or(1);
+      self.at = now;
+      self.tokens = self
+        .rate
+        .checked_mul(seconds)
+        .and_then(|gain| self.tokens.checked_add(gain))
+        .map_or(self.burst, |tokens| tokens.min(self.burst));
+    }
+    if self.tokens == 0 {
+      return false;
+    }
+    self.tokens -= 1;
     true
   }
 }
@@ -2984,6 +3141,13 @@ mod tests {
       .map(code)
   }
 
+  /// Whether the connection ended as Envoy's codec ends it for a frame nghttp2 calls invalid:
+  /// with no word to the peer. `stream` is the stream of the frame, if it is open.
+  fn ended_invalid(r: &mut Raw, stream: Option<StreamId>) -> bool {
+    let told = r.events().last() == Some(&Http2Event::Invalid { stream });
+    told && r.out().is_empty() && r.server.is_closed()
+  }
+
   #[test]
   fn the_server_starts_with_its_settings_and_connection_window() {
     let mut s = Http2Server::new(&Http2Settings {
@@ -3281,7 +3445,7 @@ mod tests {
     r.out();
     let late = r.headers(2, GET, true);
     r.send(&late);
-    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    assert!(ended_invalid(&mut r, None));
     // The first id a peer may open is 1, and the ids between two runs were opened.
     let mut r = Raw::new();
     r.request(3, GET, true);
@@ -4232,7 +4396,17 @@ mod tests {
     let mut p = vec![0u8, 0, 0, 1, 16];
     p.extend_from_slice(&block);
     r.send(&frame(HEADERS, END_HEADERS | PRIORITY_FLAG, 1, &p));
-    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    assert!(ended_invalid(&mut r, None));
+    // One too short for its priority is of a wrong size, and for its pad length too it breaks
+    // the protocol.
+    for (flags, code) in [
+      (PRIORITY_FLAG, FRAME_SIZE_ERROR),
+      (PRIORITY_FLAG | PADDED, PROTOCOL_ERROR),
+    ] {
+      let mut r = Raw::new();
+      r.send(&frame(HEADERS, END_HEADERS | flags, 1, &[0; 4]));
+      assert_eq!(goaway(&r.out()), Some(code));
+    }
   }
 
   #[test]
@@ -4240,15 +4414,20 @@ mod tests {
     let mut r = Raw::new();
     r.send(&frame(HEADERS, END_HEADERS, 1, &[0xff, 0xff, 0xff, 0xff]));
     assert_eq!(goaway(&r.out()), Some(COMPRESSION_ERROR));
+    // nghttp2 has no `GOAWAY` for a stream that is not the peer's to open, nor for a promise.
     let mut r = Raw::new();
     r.request(2, GET, true);
-    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    assert!(ended_invalid(&mut r, None));
     let mut r = Raw::new();
     r.request(0, GET, true);
-    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    assert!(ended_invalid(&mut r, None));
     let mut r = Raw::new();
     r.send(&frame(PUSH_PROMISE, END_HEADERS, 1, &[0, 0, 0, 2]));
-    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    assert!(ended_invalid(&mut r, None));
+    let mut r = Raw::new();
+    r.request(1, GET, false);
+    r.send(&frame(PUSH_PROMISE, END_HEADERS, 1, &[0, 0, 0, 2]));
+    assert!(ended_invalid(&mut r, Some(1)));
   }
 
   #[test]
@@ -4922,43 +5101,234 @@ mod tests {
 
   #[test]
   fn settings_errors_end_the_connection() {
-    let cases: &[(Vec<u8>, u32)] = &[
-      (frame(SETTINGS, 0, 0, &[0, 2, 0, 0, 0, 2]), PROTOCOL_ERROR),
-      (
-        frame(SETTINGS, 0, 0, &[0, 5, 0, 0, 0x3f, 0xff]),
-        PROTOCOL_ERROR,
-      ),
-      (frame(SETTINGS, 0, 0, &[0, 5, 1, 0, 0, 0]), PROTOCOL_ERROR),
-      (
-        frame(SETTINGS, 0, 0, &[0, 4, 0x80, 0, 0, 0]),
-        FLOW_CONTROL_ERROR,
-      ),
+    // A frame of a wrong size gets a `GOAWAY`, whatever its stream, and so do a window past the
+    // largest and a priority of no stream.
+    let sizes: &[(Vec<u8>, u32)] = &[
       (frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0]), FRAME_SIZE_ERROR),
       (
         frame(SETTINGS, ACK, 0, &[0, 4, 0, 0, 0, 0]),
         FRAME_SIZE_ERROR,
       ),
-      (frame(SETTINGS, 0, 1, &[]), PROTOCOL_ERROR),
+      (
+        frame(SETTINGS, 0, 0, &[0, 0x99, 0, 0, 0, 0].repeat(33)),
+        ENHANCE_YOUR_CALM,
+      ),
       (frame(PING, 0, 0, &[0; 7]), FRAME_SIZE_ERROR),
-      (frame(PING, 0, 1, &[0; 8]), PROTOCOL_ERROR),
-      (frame(WINDOW_UPDATE, 0, 0, &[0, 0, 0, 0]), PROTOCOL_ERROR),
+      (frame(PING, 0, 1, &[0; 7]), FRAME_SIZE_ERROR),
+      (frame(WINDOW_UPDATE, 0, 0, &[0, 0, 1]), FRAME_SIZE_ERROR),
       (
         frame(WINDOW_UPDATE, 0, 0, &[0x7f, 0xff, 0xff, 0xff]),
         FLOW_CONTROL_ERROR,
       ),
-      (frame(WINDOW_UPDATE, 0, 0, &[0, 0, 1]), FRAME_SIZE_ERROR),
-      (frame(WINDOW_UPDATE, 0, 9, &[0, 0, 0, 1]), PROTOCOL_ERROR),
-      (frame(RST_STREAM, 0, 0, &[0, 0, 0, 0]), PROTOCOL_ERROR),
-      (frame(RST_STREAM, 0, 9, &[0, 0, 0, 0]), PROTOCOL_ERROR),
       (frame(PRIORITY, 0, 0, &[0; 5]), PROTOCOL_ERROR),
+      (frame(RST_STREAM, 0, 0, &[0, 0, 0]), FRAME_SIZE_ERROR),
+      (frame(PRIORITY, 0, 1, &[0; 4]), FRAME_SIZE_ERROR),
+      (frame(PRIORITY, 0, 0, &[0; 6]), FRAME_SIZE_ERROR),
+      (frame(PUSH_PROMISE, 0, 1, &[0; 3]), FRAME_SIZE_ERROR),
       (frame(GOAWAY, 0, 0, &[0; 4]), FRAME_SIZE_ERROR),
     ];
-    for (i, (bytes, want)) in cases.iter().enumerate() {
+    for (i, (bytes, want)) in sizes.iter().enumerate() {
       let mut r = Raw::new();
       r.send(bytes);
       assert_eq!(goaway(&r.out()), Some(*want), "case {i}");
       assert!(r.server.is_closed(), "case {i}");
     }
+    // One that is invalid to nghttp2 ends the connection with no word.
+    let invalid = [
+      frame(SETTINGS, 0, 0, &[0, 2, 0, 0, 0, 2]),
+      frame(SETTINGS, 0, 0, &[0, 5, 0, 0, 0x3f, 0xff]),
+      frame(SETTINGS, 0, 0, &[0, 5, 1, 0, 0, 0]),
+      frame(SETTINGS, 0, 0, &[0, 4, 0x80, 0, 0, 0]),
+      frame(SETTINGS, 0, 0, &[0, 8, 0, 0, 0, 2]),
+      frame(SETTINGS, 0, 0, &[0, 9, 0, 0, 0, 2]),
+      frame(SETTINGS, 0, 1, &[]),
+      frame(PING, 0, 1, &[0; 8]),
+      frame(WINDOW_UPDATE, 0, 0, &[0, 0, 0, 0]),
+      frame(WINDOW_UPDATE, 0, 29, &[0, 0, 0, 1]),
+      frame(WINDOW_UPDATE, 0, 2, &[0, 0, 0, 1]),
+      frame(RST_STREAM, 0, 0, &[0, 0, 0, 0]),
+      frame(RST_STREAM, 0, 29, &[0, 0, 0, 0]),
+      frame(RST_STREAM, 0, 2, &[0, 0, 0, 0]),
+      frame(GOAWAY, 0, 1, &[0; 8]),
+      frame(GOAWAY, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]),
+    ];
+    for (i, bytes) in invalid.iter().enumerate() {
+      let mut r = Raw::new();
+      r.request(21, GET, true);
+      r.request(23, GET, true);
+      r.send(bytes);
+      assert!(ended_invalid(&mut r, None), "case {i}");
+    }
+    // The stream such a frame names has the error to itself.
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.send(&frame(PING, 0, 1, &[0; 8]));
+    assert!(ended_invalid(&mut r, Some(1)));
+  }
+
+  #[test]
+  fn a_setting_is_what_the_last_of_its_values_in_a_frame_says() {
+    // Push is off by the last value: the first is not read.
+    let mut r = Raw::new();
+    r.send(&frame(
+      SETTINGS,
+      0,
+      0,
+      &[0, 2, 0, 0, 0, 2, 0, 2, 0, 0, 0, 1],
+    ));
+    assert!(!r.server.is_closed());
+    let mut r = Raw::new();
+    r.send(&frame(
+      SETTINGS,
+      0,
+      0,
+      &[0, 2, 0, 0, 0, 1, 0, 2, 0, 0, 0, 2],
+    ));
+    assert!(ended_invalid(&mut r, None));
+    // As many parameters as nghttp2 takes.
+    let mut r = Raw::new();
+    r.send(&frame(SETTINGS, 0, 0, &[0, 0x99, 0, 0, 0, 0].repeat(32)));
+    assert!(!r.server.is_closed());
+    // What the client says of RFC 7540's priorities, it says in its first `SETTINGS`.
+    let mut r = Raw::new();
+    r.send(&frame(SETTINGS, 0, 0, &[0, 9, 0, 0, 0, 0]));
+    assert!(!r.server.is_closed());
+    r.send(&frame(SETTINGS, 0, 0, &[0, 9, 0, 0, 0, 1]));
+    assert!(ended_invalid(&mut r, None));
+  }
+
+  #[test]
+  fn priorities_are_not_read() {
+    let mut r = Raw::new();
+    r.send(&frame(PRIORITY, 0, 9, &[0, 0, 0, 9, 0]));
+    r.send(&frame(PRIORITY, 0, 2, &[0, 0, 0, 0, 0]));
+    r.request(1, GET, true);
+    assert!(matches!(
+      r.events()[..],
+      [Http2Event::Headers { stream: 1, .. }]
+    ));
+    assert_eq!(goaway(&r.out()), None);
+  }
+
+  #[test]
+  fn a_window_a_setting_takes_past_the_largest_resets_its_stream() {
+    let mut r = Raw::new();
+    r.request(1, GET, false);
+    r.request(3, GET, false);
+    r.events();
+    r.out();
+    r.send(&frame(WINDOW_UPDATE, 0, 3, &[0x7f, 0xff, 0, 0]));
+    r.send(&frame(SETTINGS, 0, 0, &[0, 4, 0x7f, 0xff, 0xff, 0xff]));
+    assert_eq!(
+      r.events(),
+      [Http2Event::Reset {
+        stream: 3,
+        remote: true
+      }]
+    );
+    let out = r.out();
+    assert_eq!(rst(&out, 3), Some(FLOW_CONTROL_ERROR));
+    assert_eq!(rst(&out, 1), None);
+    assert!(!r.server.is_closed());
+  }
+
+  #[test]
+  fn more_streams_than_the_client_agreed_to_end_the_connection() {
+    let settings = Http2Settings {
+      max_concurrent_streams: 1,
+      ..Default::default()
+    };
+    // Until the client acknowledges the limit, a stream over it is refused.
+    let mut r = Raw::with(&settings);
+    r.request(1, GET, false);
+    r.request(3, GET, true);
+    assert_eq!(rst(&r.out(), 3), Some(REFUSED_STREAM));
+    assert!(!r.server.is_closed());
+    // Once it did, the stream is an error of the connection.
+    r.send(&frame(SETTINGS, ACK, 0, &[]));
+    r.request(5, GET, true);
+    assert!(ended_invalid(&mut r, None));
+  }
+
+  #[test]
+  fn a_reset_that_is_not_written_is_not_counted() {
+    let mut r = Raw::with(&Http2Settings {
+      max_concurrent_streams: 1,
+      ..Default::default()
+    });
+    r.request(1, GET, false);
+    r.request(3, GET, true);
+    r.out();
+    assert_eq!(r.server.take_counts().tx_reset, 1);
+    // The reset of the stream refused and the frame that ends the connection came together.
+    let mut bytes = r.headers(5, GET, true);
+    bytes.extend(frame(PING, 0, 1, &[0; 8]));
+    r.send(&bytes);
+    assert!(ended_invalid(&mut r, Some(1)));
+    assert_eq!(r.server.take_counts().tx_reset, 0);
+  }
+
+  #[test]
+  fn resets_faster_than_the_limit_end_the_connection() {
+    let mut r = Raw::with(&Http2Settings {
+      stream_reset_burst: 2,
+      stream_reset_rate: 0,
+      ..Default::default()
+    });
+    for id in [1, 3, 5, 7] {
+      r.request(id, GET, false);
+    }
+    r.events();
+    r.out();
+    // A reset of a stream that is gone counts as well.
+    r.send(&frame(RST_STREAM, 0, 1, &[0, 0, 0, 8]));
+    r.send(&frame(RST_STREAM, 0, 1, &[0, 0, 0, 8]));
+    assert!(!r.server.is_closed());
+    // The one over the limit: the frames that came with it are still read, and the `GOAWAY`
+    // names the last stream of before them.
+    let mut bytes = frame(RST_STREAM, 0, 3, &[0, 0, 0, 8]);
+    bytes.extend(r.headers(9, GET, true));
+    r.send(&bytes);
+    let out = r.out();
+    let away = out.iter().find(|f| f.kind == GOAWAY).unwrap();
+    assert_eq!(code(away), INTERNAL_ERROR);
+    assert_eq!(away.payload[.. 4], [0, 0, 0, 7]);
+    assert!(r.server.is_closed());
+    assert!(r
+      .events()
+      .iter()
+      .any(|e| matches!(e, Http2Event::Headers { stream: 9, .. })));
+    // None is over it once the codec went away.
+    let mut r = Raw::with(&Http2Settings {
+      stream_reset_burst: 0,
+      stream_reset_rate: 0,
+      ..Default::default()
+    });
+    r.request(1, GET, false);
+    r.server.shutdown_notice();
+    r.out();
+    r.send(&frame(RST_STREAM, 0, 1, &[0, 0, 0, 8]));
+    assert_eq!(goaway(&r.out()), None);
+    assert!(!r.server.is_closed());
+  }
+
+  #[test]
+  fn the_tokens_of_a_rate_limit_come_back_by_the_second() {
+    let mut limit = RateLimit::new(3, 2);
+    assert!((0 .. 3).all(|_| limit.take(10)));
+    assert!(!limit.take(10));
+    // Two more a second later, and no more than the burst however long after.
+    assert!(limit.take(11) && limit.take(11));
+    assert!(!limit.take(11));
+    assert!((0 .. 3).all(|_| limit.take(1000)));
+    assert!(!limit.take(1000));
+    // A clock that went back is a second gone by.
+    assert!(limit.take(999) && limit.take(999));
+    assert!(!limit.take(999));
+    // A rate too large to count is the burst.
+    let mut limit = RateLimit::new(2, u64::MAX);
+    assert!(limit.take(0) && limit.take(0) && !limit.take(0));
+    assert!(limit.take(5) && limit.take(5) && !limit.take(5));
   }
 
   #[test]
@@ -5006,14 +5376,7 @@ mod tests {
 
     // A second acknowledgement is of nothing: Envoy's codec ends the connection with no word.
     r.send(&ack);
-    assert_eq!(
-      r.events(),
-      [Http2Event::Unreadable {
-        details: "codec_error:The_user_callback_function_failed"
-      }]
-    );
-    assert!(r.out().is_empty());
-    assert!(r.server.is_closed());
+    assert!(ended_invalid(&mut r, None));
   }
 
   #[test]
@@ -5046,12 +5409,33 @@ mod tests {
   }
 
   #[test]
-  fn stream_window_errors_reset_only_the_stream() {
+  fn an_update_of_a_stream_window_by_nothing_ends_the_connection() {
+    // An error of the stream to nghttp2, which Envoy's codec ends the connection for.
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.request(3, GET, true);
+    r.events();
+    r.send(&frame(WINDOW_UPDATE, 0, 3, &[0, 0, 0, 0]));
+    assert!(ended_invalid(&mut r, Some(3)));
+    // An update of a stream that is gone is not read.
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.server
+      .encode_headers(1, &map(&[(":status", "200")]), true);
+    r.events();
+    r.out();
+    r.send(&frame(WINDOW_UPDATE, 0, 1, &[0, 0, 0, 0]));
+    assert!(r.events().is_empty() && r.out().is_empty());
+    assert!(!r.server.is_closed());
+  }
+
+  #[test]
+  fn a_stream_window_past_the_largest_resets_only_the_stream() {
     let mut r = Raw::new();
     r.request(1, GET, true);
     r.events();
-    r.send(&frame(WINDOW_UPDATE, 0, 1, &[0, 0, 0, 0]));
-    assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
+    r.send(&frame(WINDOW_UPDATE, 0, 1, &[0x7f, 0xff, 0xff, 0xff]));
+    assert_eq!(rst(&r.out(), 1), Some(FLOW_CONTROL_ERROR));
     assert_eq!(
       r.events(),
       [Http2Event::Reset {
@@ -5059,11 +5443,6 @@ mod tests {
         remote: false
       }]
     );
-    let mut r = Raw::new();
-    r.request(1, GET, true);
-    r.events();
-    r.send(&frame(WINDOW_UPDATE, 0, 1, &[0x7f, 0xff, 0xff, 0xff]));
-    assert_eq!(rst(&r.out(), 1), Some(FLOW_CONTROL_ERROR));
     assert!(!r.server.is_closed());
   }
 
@@ -5315,31 +5694,43 @@ mod tests {
   }
 
   #[test]
-  fn going_away_with_no_error_waits_for_the_streams() {
+  fn a_client_that_went_away_is_read_while_it_has_streams() {
+    // Envoy's connection manager does nothing for a client's `GOAWAY`, whatever its code.
+    for code in [0, 2] {
+      let mut r = Raw::new();
+      r.request(1, GET, true);
+      r.events();
+      r.out();
+      r.send(&frame(GOAWAY, 0, 0, &[0, 0, 0, 0, 0, 0, 0, code]));
+      assert!(r.events().is_empty());
+      assert!(!r.server.is_closed());
+      // nghttp2 reads on, a new stream too, as long as a stream is open.
+      r.request(3, GET, true);
+      assert!(matches!(
+        r.events()[..],
+        [Http2Event::Headers { stream: 3, .. }]
+      ));
+      for id in [1, 3] {
+        r.server
+          .encode_headers(id, &map(&[(":status", "200")]), true);
+      }
+      r.out();
+      assert!(!r.server.is_closed());
+      // With none open it reads no more.
+      r.request(5, GET, true);
+      assert!(r.events().is_empty());
+      // And nghttp2 has no notice of a shutdown for it.
+      r.server.shutdown_notice();
+      assert!(r.out().is_empty());
+    }
+    // The last stream a later `GOAWAY` names is no later than the one before.
     let mut r = Raw::new();
     r.request(1, GET, true);
-    r.events();
-    r.send(&frame(GOAWAY, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0]));
+    r.send(&frame(GOAWAY, 0, 0, &[0, 0, 0, 2, 0, 0, 0, 0]));
+    r.send(&frame(GOAWAY, 0, 0, &[0, 0, 0, 2, 0, 0, 0, 0]));
     assert!(!r.server.is_closed());
-    r.server
-      .encode_headers(1, &map(&[(":status", "200")]), true);
-    assert!(r.server.is_closed());
-    // An error ends it at once.
-    let mut r = Raw::new();
-    r.request(1, GET, true);
-    r.events();
-    r.send(&frame(GOAWAY, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 2]));
-    assert!(r.server.is_closed());
-    assert_eq!(
-      r.events(),
-      [
-        Http2Event::Reset {
-          stream: 1,
-          remote: true
-        },
-        Http2Event::Error { protocol: false }
-      ]
-    );
+    r.send(&frame(GOAWAY, 0, 0, &[0, 0, 0, 4, 0, 0, 0, 0]));
+    assert!(ended_invalid(&mut r, None));
   }
 
   #[test]
@@ -5352,7 +5743,8 @@ mod tests {
     r.server
       .encode_headers(5, &map(&[(":status", "200")]), true);
     r.events();
-    r.send(&frame(GOAWAY, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 2]));
+    // The client closed the connection.
+    r.server.dispatch(&[], true);
     let resets: Vec<u32> = r
       .events()
       .into_iter()
@@ -6250,6 +6642,8 @@ mod tests {
         max_outbound_frames: one(rnd, &[3, 10000, 10000]),
         max_outbound_control_frames: one(rnd, &[2, 1000, 1000]),
         plain_strings: round % 5 == 0,
+        stream_reset_burst: if round % 7 == 0 { 2 } else { 1000 },
+        stream_reset_rate: if round % 2 == 0 { 0 } else { 33 },
       });
       let mut client = Client {
         next: 1,
@@ -6298,9 +6692,10 @@ mod tests {
             },
             Http2Event::Data { .. } => bodies += 1,
             Http2Event::Reset { .. } => resets += 1,
-            Http2Event::Error { .. } | Http2Event::Flood { .. } | Http2Event::Unreadable { .. } => {
-              errors += 1
-            },
+            Http2Event::Error { .. }
+            | Http2Event::Flood { .. }
+            | Http2Event::Unreadable { .. }
+            | Http2Event::Invalid { .. } => errors += 1,
             Http2Event::Trailers { .. } => trailers_read += 1,
             Http2Event::Details { .. } => {},
           }

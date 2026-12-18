@@ -76,6 +76,10 @@ pub struct Http2Settings {
   pub max_outbound_control_frames: u32,
   /// `enable_huffman_encoding` is off: header names and values are written as they are.
   pub plain_strings: bool,
+  /// `stream_reset_burst` and `stream_reset_rate`: the `RST_STREAM` frames a client may send at
+  /// once, and how many more each second.
+  pub stream_reset_burst: u64,
+  pub stream_reset_rate: u64,
 }
 
 /// `connection_keepalive`: a `PING` goes every `interval_ms`, if set, plus up to `jitter_ms` at
@@ -106,6 +110,8 @@ impl Default for Http2Settings {
       max_outbound_frames: 10000,
       max_outbound_control_frames: 1000,
       plain_strings: false,
+      stream_reset_burst: 1000,
+      stream_reset_rate: 33,
     }
   }
 }
@@ -151,6 +157,10 @@ pub enum Http2Event {
   /// The peer broke HTTP/2 in a way nghttp2 gives up reading for, and the connection is over
   /// with no word to the peer. `details` is what Envoy's codec says of it.
   Unreadable { details: &'static str },
+  /// The peer sent a frame nghttp2 hands to Envoy's codec as invalid, which ends the connection
+  /// before nghttp2 has a `GOAWAY` for it: the connection is over with no word to the peer.
+  /// `stream` is the stream the frame names, if it is open.
+  Invalid { stream: Option<StreamId> },
   /// The peer sent more frames of a kind than Envoy's codec takes, and the connection is over
   /// with no word to the peer. `stream` is the stream the last of the frames came on, if it is
   /// open.
