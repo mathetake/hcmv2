@@ -746,7 +746,7 @@ impl Http2Server {
   }
 
   /// The length of a `DATA` frame's data is known: it must fit the request's `content-length`,
-  /// and an empty frame that ends the stream ends it now.
+  /// and a frame of no data is all there already.
   fn data_started(&mut self) {
     let Read::Data(d) = &mut self.read else {
       return;
@@ -775,12 +775,15 @@ impl Http2Server {
       s.content_left = Some(left - n);
     }
     s.received += n as u64;
-    if n == 0 && end_stream {
-      s.recv_open = false;
+    // A frame of no data is decoded like any other, as Envoy's codec does.
+    if n == 0 {
+      if end_stream {
+        s.recv_open = false;
+      }
       self.events.push_back(Http2Event::Data {
         stream: StreamId::from(id),
         data: Body::default(),
-        end_stream: true,
+        end_stream,
         more: false,
       });
     }
@@ -3684,6 +3687,28 @@ mod tests {
     }
     assert!(r.events().is_empty());
     assert_eq!(window_updates(&r.out(), 0), 48_000);
+  }
+
+  #[test]
+  fn a_data_frame_of_no_data_is_body_too() {
+    let empty = |end_stream: bool| Http2Event::Data {
+      stream: 1,
+      data: Body::default(),
+      end_stream,
+      more: false,
+    };
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.events();
+    r.send(&frame(DATA, 0, 1, b""));
+    assert_eq!(r.events(), [empty(false)]);
+    r.send(&frame(DATA, 0, 1, b"ab"));
+    assert_eq!(data_of(&r.events()).0, b"ab");
+    // With only padding in it too.
+    r.send(&frame(DATA, PADDED, 1, &[2, 0, 0]));
+    assert_eq!(r.events(), [empty(false)]);
+    r.send(&frame(DATA, END_STREAM, 1, b""));
+    assert_eq!(r.events(), [empty(true)]);
   }
 
   #[test]

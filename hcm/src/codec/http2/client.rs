@@ -930,7 +930,7 @@ impl Core {
   }
 
   /// The length of a `DATA` frame's data is known: it must fit the response's `content-length`,
-  /// and an empty frame that ends the stream ends it now.
+  /// and a frame of no data is all there already.
   fn data_started(&mut self) {
     let Read::Data(d) = &mut self.read else {
       return;
@@ -957,13 +957,16 @@ impl Core {
       }
       s.content_left = Some(left - n);
     }
-    if n == 0 && end_stream {
-      s.recv = Recv::Done;
+    // A frame of no data is decoded like any other, as Envoy's codec does.
+    if n == 0 {
       s.events.push_back(ClientEvent::Data {
         data: Body::default(),
-        end_stream: true,
+        end_stream,
       });
-      self.maybe_closed(id);
+      if end_stream {
+        s.recv = Recv::Done;
+        self.maybe_closed(id);
+      }
     }
   }
 
@@ -1881,8 +1884,15 @@ mod tests {
     let mut peer = Peer::new();
     let mut response = peer.headers(1, 0, &[(":status", "200"), ("x-r", "1")]);
     response.extend(frame(DATA, 0, 1, b"hello"));
+    // Frames of no data are frames too.
+    response.extend(frame(DATA, 0, 1, b""));
+    response.extend(frame(DATA, PADDED, 1, &[2, 0, 0]));
     response.extend(frame(DATA, PADDED, 1, &[2, b'!', 0, 0]));
     response.extend(peer.headers(1, END_STREAM, &[("grpc-status", "0")]));
+    let empty = || ClientEvent::Data {
+      data: Body::default(),
+      end_stream: false,
+    };
     for step in [1, 2, 7, 13, response.len()] {
       let (mut c, _) = started("GET", true, &[]);
       for piece in response.chunks(step) {
@@ -1903,6 +1913,8 @@ mod tests {
             data: b"hello".to_vec().into(),
             end_stream: false
           },
+          empty(),
+          empty(),
           ClientEvent::Data {
             data: b"!".to_vec().into(),
             end_stream: false

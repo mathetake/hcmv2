@@ -6384,8 +6384,31 @@ fn http2_header_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let bad_trailers = trailers(true, &vec![field(b"X-T", b"1")]);
   let open_trailers = trailers(false, &vec![field(b"x-t", b"1")]);
 
+  let empty = h2_frame(0, 0, 1, b"");
   // What is no HTTP ends the connection, of which the client is told nothing.
   let mut defaults: Vec<Case> = vec![
+    // Frames of no data are body too, for filters.
+    (
+      "h2_data_frames_with_nothing_in_them",
+      vec![Step::new(&with(&[
+        &post_1,
+        &empty,
+        &data,
+        &empty,
+        &empty,
+        &h2_frame(0, 1, 1, b""),
+      ]))
+      .responses(0)
+      .wait(Duration::from_millis(300))],
+    ),
+    (
+      "h2_only_data_frames_with_nothing_in_them",
+      vec![
+        Step::new(&with(&[&post_1, &empty, &h2_frame(0, 1, 1, b"")]))
+          .responses(0)
+          .wait(Duration::from_millis(300)),
+      ],
+    ),
     ("h2_invalid_header", late(with(&[&upper(1)]))),
     (
       "h2_invalid_header_with_a_request_going",
