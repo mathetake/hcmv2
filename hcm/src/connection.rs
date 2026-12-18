@@ -20173,6 +20173,44 @@ mod tests {
       assert!(!c.is_closed());
     }
 
+    #[test]
+    fn the_idle_timeout_waits_for_the_streams_to_end() {
+      let (mut c, _) = manager_with(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        Settings {
+          timeouts: TimeoutSettings {
+            idle_ms: 7,
+            drain_ms: 9,
+            ..TimeoutSettings::none()
+          },
+          ..http2_settings()
+        },
+      );
+      // Whether the idle timer is set after `a`, given whether it was before.
+      let mut set = None;
+      let mut idle = |a: &[Action]| {
+        for a in a {
+          match a {
+            Action::SetTimer { token, ms: 7 } => set = Some(*token),
+            Action::CancelTimer(token) if set == Some(*token) => set = None,
+            _ => {},
+          }
+        }
+        set.is_some()
+      };
+      // The connection has no stream as it begins.
+      assert!(idle(&c.start()));
+      // A request that goes on: no timer while it does.
+      let a = c.on_downstream_data(&hello_and_request(&[], false), false);
+      assert!(!idle(&pending(&mut c, a)));
+      assert!(!idle(&c.on_downstream_data(&frame(0, 0, 1, b"hi"), false)));
+      // The client resets it, and the connection is idle again.
+      assert!(idle(
+        &c.on_downstream_data(&frame(3, 0, 1, &[0, 0, 0, 8]), false)
+      ));
+    }
+
     fn flush_manager(
       stream_flush_ms: u64,
       routes: envoy_types::pb::envoy::config::route::v3::RouteConfiguration,

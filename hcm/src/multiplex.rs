@@ -1317,6 +1317,9 @@ impl Http2Connection {
       None => {},
     }
     self.check_premature_resets();
+    // The connection is idle once it has no stream, and the stream may have begun or ended
+    // with what it just did.
+    self.refresh(index);
     if !self.closed && self.active_streams() == 0 {
       self.arm_idle();
     }
