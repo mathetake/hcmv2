@@ -3,8 +3,14 @@
 use super::matcher::HeaderMatcher;
 use super::millis;
 use crate::headers::HeaderMap;
+use envoy_types::pb::envoy::config::core::v3::retry_policy::retry_host_predicate as core_predicate;
+use envoy_types::pb::envoy::config::core::v3::RetryPolicy as CoreRetryPolicy;
 use envoy_types::pb::envoy::config::route::v3::retry_policy::retry_host_predicate::ConfigType;
-use envoy_types::pb::envoy::config::route::v3::retry_policy::ResetHeaderFormat;
+use envoy_types::pb::envoy::config::route::v3::retry_policy::{
+  ResetHeaderFormat,
+  RetryBackOff,
+  RetryHostPredicate,
+};
 use envoy_types::pb::envoy::config::route::v3::{
   HeaderMatcher as HeaderMatcherProto,
   RetryPolicy as RetryPolicyProto,
@@ -221,6 +227,155 @@ impl RetryPolicy {
       reset_max_interval_ms,
       refresh_cluster: p.refresh_cluster_on_retry,
     })
+  }
+}
+
+/// A `config.core.v3.RetryPolicy`, with which a filter has the async client retry a request of
+/// its own: the route's retry policy that `convertCoreToRouteRetryPolicy` makes of it, and its
+/// per-try timeout in milliseconds, 0 for none.
+#[derive(Debug, Clone)]
+pub struct CalloutRetryPolicy(std::sync::Arc<(RetryPolicy, u64)>);
+
+impl PartialEq for CalloutRetryPolicy {
+  fn eq(&self, other: &Self) -> bool {
+    std::sync::Arc::ptr_eq(&self.0, &other.0)
+  }
+}
+
+impl Eq for CalloutRetryPolicy {}
+
+impl CalloutRetryPolicy {
+  /// Checks `p` as its proto constraints do, then reads it as the route's retry policy it
+  /// converts to.
+  pub fn new(p: &CoreRetryPolicy) -> Result<Self, String> {
+    Self::retrying_on(p, &p.retry_on)
+  }
+
+  /// `validateCoreRetryPolicy`, for a caller that refuses a `max_interval` under the
+  /// `base_interval` instead of taking half of it for the base.
+  pub fn check_intervals(p: &CoreRetryPolicy) -> Result<(), String> {
+    let Some(b) = &p.retry_back_off else {
+      return Ok(());
+    };
+    let base = b.base_interval.as_ref().map_or(0, millis);
+    if b.max_interval.as_ref().map_or(base * 10, millis) < base {
+      return Err("max_interval must be greater than or equal to the base_interval".to_string());
+    }
+    Ok(())
+  }
+
+  /// [`CalloutRetryPolicy::new`] with `retry_on` in place of the policy's own.
+  pub fn retrying_on(p: &CoreRetryPolicy, retry_on: &str) -> Result<Self, String> {
+    let invalid = |message: &str, field: &str, reason: &str| {
+      format!("{message}ValidationError.{field}: {reason}")
+    };
+    let positive = |d: &envoy_types::pb::google::protobuf::Duration| (d.seconds, d.nanos) > (0, 0);
+    let (mut base, mut max) = (1000, 10_000);
+    if let Some(b) = &p.retry_back_off {
+      let within = |cause: String| {
+        format!(
+          "RetryPolicyValidationError.RetryBackOff: embedded message failed validation | caused \
+           by {cause}"
+        )
+      };
+      let Some(interval) = &b.base_interval else {
+        return Err(within(invalid(
+          "BackoffStrategy",
+          "BaseInterval",
+          "value is required",
+        )));
+      };
+      if (interval.seconds, interval.nanos) < (0, 1_000_000) {
+        return Err(within(invalid(
+          "BackoffStrategy",
+          "BaseInterval",
+          "value must be greater than or equal to 1ms",
+        )));
+      }
+      if b.max_interval.as_ref().is_some_and(|m| !positive(m)) {
+        return Err(within(invalid(
+          "BackoffStrategy",
+          "MaxInterval",
+          "value must be greater than 0s",
+        )));
+      }
+      base = millis(interval);
+      max = b.max_interval.as_ref().map_or(base * 10, millis);
+      // `convertCoreToRouteRetryPolicy`, where a caller did not refuse the intervals first.
+      if max < base {
+        base = max / 2;
+      }
+    }
+    if let Some(i) = p
+      .retry_host_predicate
+      .iter()
+      .position(|h| h.name.is_empty())
+    {
+      return Err(format!(
+        "RetryPolicyValidationError.RetryHostPredicate[{i}]: embedded message failed validation | \
+         caused by {}",
+        invalid(
+          "RetryPolicy_RetryHostPredicate",
+          "Name",
+          "value length must be at least 1 characters"
+        )
+      ));
+    }
+    if p.per_try_timeout.as_ref().is_some_and(|t| !positive(t)) {
+      return Err(invalid(
+        "RetryPolicy",
+        "PerTryTimeout",
+        "value must be greater than 0s",
+      ));
+    }
+    let duration = |ms: u64| {
+      crate::with(|d: &mut envoy_types::pb::google::protobuf::Duration| {
+        d.seconds = (ms / 1000) as i64;
+        d.nanos = (ms % 1000) as i32 * 1_000_000;
+      })
+    };
+    let route = crate::with(|r: &mut RetryPolicyProto| {
+      r.retry_on = retry_on.to_string();
+      r.num_retries = Some(crate::with(
+        |n: &mut envoy_types::pb::google::protobuf::UInt32Value| {
+          n.value = p.num_retries.as_ref().map_or(1, |n| n.value);
+        },
+      ));
+      r.retry_back_off = Some(crate::with(|b: &mut RetryBackOff| {
+        b.base_interval = Some(duration(base));
+        b.max_interval = Some(duration(max));
+      }));
+      r.retry_host_predicate = p
+        .retry_host_predicate
+        .iter()
+        .map(|h| {
+          crate::with(|r: &mut RetryHostPredicate| {
+            r.name = h.name.clone();
+            r.config_type = match &h.config_type {
+              Some(core_predicate::ConfigType::TypedConfig(any)) => {
+                Some(ConfigType::TypedConfig(any.clone()))
+              },
+              _ => None,
+            };
+          })
+        })
+        .collect();
+      r.host_selection_retry_max_attempts = p.host_selection_retry_max_attempts;
+    });
+    let per_try_timeout_ms = p.per_try_timeout.as_ref().map_or(0, millis);
+    Ok(Self(std::sync::Arc::new((
+      RetryPolicy::new(&route)?,
+      per_try_timeout_ms,
+    ))))
+  }
+
+  pub fn policy(&self) -> &RetryPolicy {
+    &self.0 .0
+  }
+
+  /// `per_try_timeout` in milliseconds, 0 for none.
+  pub fn per_try_timeout_ms(&self) -> u64 {
+    self.0 .1
   }
 }
 
@@ -920,6 +1075,108 @@ mod tests {
       retry_with(&mut s, "503", &[("retry-after", "2")], 30),
       RetryStatus::Yes { backoff_ms: 5 }
     );
+  }
+
+  #[test]
+  fn a_callout_s_policy_is_read_as_the_route_policy_it_converts_to() {
+    use envoy_types::pb::envoy::config::core::v3::BackoffStrategy;
+    let intervals = |p: &CoreRetryPolicy| {
+      let policy = CalloutRetryPolicy::new(p).unwrap();
+      let mut s = RetryState::new(policy.policy(), &headers(&[])).unwrap();
+      (0 .. 5)
+        .map(|_| match s.should_retry(true, u64::MAX) {
+          RetryStatus::Yes { backoff_ms } => Some(backoff_ms),
+          _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    // One retry, a second apart at first and ten at most, unless the policy says otherwise.
+    let default = with(|p: &mut CoreRetryPolicy| p.retry_on = "5xx".to_string());
+    assert_eq!(
+      intervals(&default),
+      [Some(u64::MAX % 1000), None, None, None, None]
+    );
+    assert_eq!(
+      CalloutRetryPolicy::new(&default)
+        .unwrap()
+        .per_try_timeout_ms(),
+      0
+    );
+    let back_off = |base: i32, max: Option<i32>| {
+      with(|p: &mut CoreRetryPolicy| {
+        p.retry_on = "5xx".to_string();
+        p.num_retries = Some(with(|n: &mut UInt32Value| n.value = 4));
+        p.per_try_timeout = ms(250);
+        p.retry_back_off = Some(with(|b: &mut BackoffStrategy| {
+          b.base_interval = ms(base);
+          b.max_interval = max.and_then(ms);
+        }));
+      })
+    };
+    assert_eq!(
+      intervals(&back_off(10, None)),
+      [10, 30, 70, 100]
+        .map(|n| Some(u64::MAX % n))
+        .iter()
+        .copied()
+        .chain([None])
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(
+      CalloutRetryPolicy::new(&back_off(10, None))
+        .unwrap()
+        .per_try_timeout_ms(),
+      250
+    );
+    // A maximum under the base halves the base, where the caller did not refuse it first.
+    assert_eq!(intervals(&back_off(10, Some(8)))[0], Some(u64::MAX % 4));
+    assert!(CalloutRetryPolicy::check_intervals(&back_off(10, Some(8))).is_err());
+    assert!(CalloutRetryPolicy::check_intervals(&back_off(10, Some(10))).is_ok());
+    assert!(CalloutRetryPolicy::check_intervals(&back_off(10, None)).is_ok());
+    // The caller's `retry_on` can stand in for the policy's.
+    let none = CoreRetryPolicy::default();
+    assert!(RetryState::new(
+      CalloutRetryPolicy::new(&none).unwrap().policy(),
+      &headers(&[])
+    )
+    .is_none());
+    let reset = CalloutRetryPolicy::retrying_on(&none, "reset").unwrap();
+    assert!(RetryState::new(reset.policy(), &headers(&[])).is_some());
+
+    for (policy, error) in [
+      (
+        back_off(0, None),
+        "RetryPolicyValidationError.RetryBackOff: embedded message failed validation | caused by \
+         BackoffStrategyValidationError.BaseInterval: value must be greater than or equal to 1ms",
+      ),
+      (
+        with(|p: &mut CoreRetryPolicy| p.retry_back_off = Some(Default::default())),
+        "RetryPolicyValidationError.RetryBackOff: embedded message failed validation | caused by \
+         BackoffStrategyValidationError.BaseInterval: value is required",
+      ),
+      (
+        with(|p: &mut CoreRetryPolicy| {
+          p.retry_back_off = Some(with(|b: &mut BackoffStrategy| {
+            b.base_interval = ms(10);
+            b.max_interval = Some(Default::default());
+          }))
+        }),
+        "RetryPolicyValidationError.RetryBackOff: embedded message failed validation | caused by \
+         BackoffStrategyValidationError.MaxInterval: value must be greater than 0s",
+      ),
+      (
+        with(|p: &mut CoreRetryPolicy| p.per_try_timeout = Some(Default::default())),
+        "RetryPolicyValidationError.PerTryTimeout: value must be greater than 0s",
+      ),
+      (
+        with(|p: &mut CoreRetryPolicy| p.retry_host_predicate = vec![Default::default()]),
+        "RetryPolicyValidationError.RetryHostPredicate[0]: embedded message failed validation | \
+         caused by RetryPolicy_RetryHostPredicateValidationError.Name: value length must be at \
+         least 1 characters",
+      ),
+    ] {
+      assert_eq!(CalloutRetryPolicy::new(&policy).unwrap_err(), error);
+    }
   }
 
   #[test]

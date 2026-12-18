@@ -211,8 +211,17 @@ fn needs_a_service() {
      failed validation | caused by GrpcServiceValidationError.TargetSpecifier: value is required)"
   );
   assert_eq!(
-    error(|c| with_service(c, |s| s.retry_policy = Some(RetryPolicy::default()))),
-    "retry_policy is not supported"
+    error(|c| {
+      with_service(c, |s| {
+        s.retry_policy = Some(with(|r: &mut RetryPolicy| {
+          r.retry_back_off = Some(Default::default());
+        }))
+      })
+    }),
+    "Proto constraint validation failed (ExtAuthzValidationError.HttpService: embedded message \
+     failed validation | caused by HttpServiceValidationError.RetryPolicy: embedded message \
+     failed validation | caused by RetryPolicyValidationError.RetryBackOff: embedded message \
+     failed validation | caused by BackoffStrategyValidationError.BaseInterval: value is required)"
   );
 }
 

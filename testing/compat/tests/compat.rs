@@ -5477,6 +5477,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(cel_format_cases())
     .chain(formatter_cases())
     .chain(ext_proc_attribute_cases())
+    .chain(callout_retry_cases())
     .chain(cel_matcher_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -12895,6 +12896,96 @@ fn cel_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ),
     ],
   )]
+}
+
+/// The retries of the requests that filters send to their services, as the services' retry
+/// policies ask for them: the service fails the first tries of a request, then answers.
+fn callout_retry_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const POLICY: &str =
+    "{retry_on: \"5xx,reset,connect-failure,retriable-4xx,unavailable,internal\", num_retries: 2, \
+     retry_back_off: {base_interval: 0.01s, max_interval: 0.02s}, per_try_timeout: 0.25s}";
+  let authz_http = format!(
+    "- name: authz_retried\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz\n    stat_prefix: \
+     retried\n    transport_api_version: V3\n    allowed_headers: {{patterns: [{{exact: \
+     x-request-id}}, {{prefix: x-authz-}}]}}\n    with_request_body: {{max_request_bytes: 64}}\n    \
+     http_service:\n      server_uri: {{uri: \"http://authz\", cluster: backend, timeout: 2s}}\n      \
+     path_prefix: /authz\n      retry_policy: {POLICY}\n"
+  );
+  let authz_grpc = format!(
+    "- name: authz_retried\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz\n    stat_prefix: \
+     retried\n    transport_api_version: V3\n    with_request_body: {{max_request_bytes: 64}}\n    \
+     grpc_service:\n      envoy_grpc: {{cluster_name: h2}}\n      timeout: 2s\n      \
+     retry_policy: {POLICY}\n"
+  );
+  let ext_proc = format!(
+    "- name: ep_retried\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor\n    \
+     grpc_service:\n      envoy_grpc: {{cluster_name: h2}}\n      retry_policy: {POLICY}\n    \
+     message_timeout: 1s\n    processing_mode: {{request_body_mode: BUFFERED, \
+     response_header_mode: SKIP}}\n"
+  );
+  let get = |path: &str| req(path, "Host: example.com\r\nx-authz-in: 1\r\n");
+  let post = |path: &str| {
+    Step::new(
+      format!("POST {path} HTTP/1.1\r\nHost: example.com\r\ncontent-length: 5\r\n\r\nhello")
+        .as_bytes(),
+    )
+  };
+  let cases = |name: &str, hows: &[&str]| -> Vec<Case> {
+    let case = |what: String| -> &'static str { format!("{name}_{what}").leak() };
+    let mut cases: Vec<Case> = Vec::new();
+    for how in hows {
+      let label = how.replace('-', "_");
+      // One try fails, two do, and more do than the policy retries.
+      for n in 1 ..= 3 {
+        cases.push((
+          case(format!("{label}_{n}")),
+          vec![get(&format!("/flaky-{how}-{n}/a"))],
+        ));
+      }
+      cases.push((
+        case(format!("{label}_with_a_body")),
+        vec![post(&format!("/flaky-{how}-1/b"))],
+      ));
+      cases.push((
+        case(format!("{label}_over_http2")),
+        vec![Step::h2(vec![H2Request::get(&format!("/flaky-{how}-2/c"))])],
+      ));
+    }
+    cases.push((case("not_needed".to_string()), vec![get("/plain")]));
+    cases
+  };
+  vec![
+    (
+      Additions {
+        filters: authz_http.leak(),
+        ..Additions::default()
+      },
+      cases(
+        "ext_authz_http_retry",
+        &["503", "500", "409", "404", "drop", "wait"],
+      ),
+    ),
+    (
+      Additions {
+        filters: authz_grpc.leak(),
+        ..Additions::default()
+      },
+      cases(
+        "ext_authz_grpc_retry",
+        &["g14", "g13", "g4", "h503", "h429", "drop", "wait"],
+      ),
+    ),
+    (
+      Additions {
+        filters: ext_proc.leak(),
+        ..Additions::default()
+      },
+      cases("ext_proc_retry", &["g14", "g13", "g4", "h503", "drop"]),
+    ),
+  ]
 }
 
 /// The attributes an external processor is sent: what each expression is of the stream, with the

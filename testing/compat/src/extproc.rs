@@ -21,7 +21,9 @@
 //! - for full-duplex bodies, on paths with `duplex`: each chunk in upper case as a streamed
 //!   response, in two halves for `split`, and as a body response that is not streamed for `normal`;
 //!
-//! and CONTINUE otherwise. A stream the client ends gets `grpc-status: 0`.
+//! and CONTINUE otherwise. A stream the client ends gets `grpc-status: 0`. With `flaky-<how>-<n>`
+//! in the path, the first `n` streams of a request, which share its `x-request-id`, get instead
+//! `grpc-status: <s>` for `g<s>`, the HTTP status `<s>` for `h<s>` or a reset for `drop`.
 
 use crate::masked_request_id;
 use envoy_types::pb::envoy::config::core::v3::{HeaderMap, HeaderValue, HeaderValueOption};
@@ -65,6 +67,8 @@ pub(crate) enum Action {
 pub(crate) struct Session {
   buf: Vec<u8>,
   path: String,
+  /// What the stream gets for its request headers instead of an answer, on a flaky path.
+  flaky: Option<String>,
 }
 
 fn with<T: Default>(f: impl FnOnce(&mut T)) -> T {
@@ -302,13 +306,16 @@ impl Session {
       };
       if let Some(Request::RequestHeaders(h)) = &r.request {
         if self.path.is_empty() {
-          self.path = h
-            .headers
-            .iter()
-            .flat_map(|m| &m.headers)
-            .find(|h| h.key == ":path")
-            .map(|h| String::from_utf8_lossy(&h.raw_value).to_string())
-            .unwrap_or_default();
+          let header = |name: &str| {
+            h.headers
+              .iter()
+              .flat_map(|m| &m.headers)
+              .find(|h| h.key == name)
+              .map(|h| String::from_utf8_lossy(&h.raw_value).to_string())
+              .unwrap_or_default()
+          };
+          self.path = header(":path");
+          self.flaky = crate::flaky(&self.path, &header("x-request-id"));
         }
       }
       out.push((describe(&r).join("\r\n"), self.answer(&r)));
@@ -321,6 +328,18 @@ impl Session {
     let has = |s: &str| p.contains(s);
     match &r.request {
       Some(Request::RequestHeaders(_)) => {
+        if let Some(how) = self.flaky.as_deref() {
+          let number = |prefix: char| how.strip_prefix(prefix)?.parse::<u32>().ok();
+          if let Some(status) = number('g') {
+            return vec![Action::Close(status, "flaky")];
+          }
+          if let Some(status) = number('h') {
+            return vec![Action::Http(status as u16)];
+          }
+          if how == "drop" {
+            return vec![Action::Reset];
+          }
+        }
         if has("spurious") {
           return vec![message(|m| {
             m.response = Some(Response::ResponseHeaders(headers_response(None)))

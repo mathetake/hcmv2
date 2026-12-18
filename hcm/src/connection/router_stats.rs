@@ -567,6 +567,44 @@ impl AsyncStats {
     }
   }
 
+  /// The request is tried again, and what the last try's response said is forgotten.
+  pub(super) fn next_try(&mut self) {
+    self.canary = false;
+    self.grpc_deferred = false;
+    self.informational = false;
+  }
+
+  /// A stat of the request's cluster.
+  pub(super) fn cluster_stat(&self, out: &mut Vec<Action>, stat: ClusterStat) {
+    out.push(Action::RouterStat(RouterStat::Cluster {
+      cluster: self.cluster.clone(),
+      stat,
+    }));
+  }
+
+  /// The try that got a response with `status` is retried.
+  pub(super) fn retried(&self, out: &mut Vec<Action>, id: UpstreamId, status: u32) {
+    Self::host(out, id, HostStat::Error);
+    out.push(Action::RouterStat(RouterStat::RetriedCode {
+      cluster: self.cluster.clone(),
+      status,
+      exclude: false,
+    }));
+  }
+
+  /// The try that ended without a response is retried.
+  pub(super) fn retried_reset(&self, out: &mut Vec<Action>, id: UpstreamId) {
+    Self::host(out, id, HostStat::Error);
+  }
+
+  /// `onPerTryTimeout`.
+  pub(super) fn per_try_timeout(&self, out: &mut Vec<Action>, id: Option<UpstreamId>) {
+    self.cluster_stat(out, ClusterStat::PerTryTimeout);
+    if let Some(id) = id {
+      Self::host(out, id, HostStat::Timeout);
+    }
+  }
+
   /// `onUpstreamComplete`: the response ended, `ms` after the request did.
   pub(super) fn complete(&self, out: &mut Vec<Action>, id: UpstreamId, ms: u64) {
     out.push(Action::RouterStat(RouterStat::Time {

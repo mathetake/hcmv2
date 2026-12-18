@@ -210,6 +210,8 @@ struct HttpClient {
   client: KeyMatcher,
   client_on_success: KeyMatcher,
   to_metadata: KeyMatcher,
+  /// `retry_policy`.
+  retry: Option<crate::router::CalloutRetryPolicy>,
 }
 
 fn server_uri(uri: &HttpUri) -> Result<(), String> {
@@ -293,9 +295,18 @@ impl HttpClient {
     }
     let request = s.authorization_request.clone().unwrap_or_default();
     let headers_to_add = HeaderMutations::overwriting(&request.headers_to_add)?;
-    if s.retry_policy.is_some() {
-      return Err("retry_policy is not supported".to_string());
-    }
+    let retry = s
+      .retry_policy
+      .as_ref()
+      .map(crate::router::CalloutRetryPolicy::new)
+      .transpose()
+      .map_err(|e| {
+        if e.contains("ValidationError.") {
+          embedded("HttpService", "RetryPolicy", e)
+        } else {
+          e
+        }
+      })?;
     if !s.path_prefix.is_empty() && !s.path_override.is_empty() {
       return Err("Only one of path_prefix or path_override may be set, not both.".to_string());
     }
@@ -314,6 +325,7 @@ impl HttpClient {
       client,
       client_on_success,
       to_metadata,
+      retry,
     })
   }
 
@@ -1433,6 +1445,7 @@ impl Filter {
       skip_xff: true,
       skip_internal: false,
       span: None,
+      retry: client.retry.clone(),
     }
   }
 

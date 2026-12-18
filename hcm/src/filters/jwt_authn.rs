@@ -215,9 +215,19 @@ fn remote(r: &RemoteJwks) -> Result<Remote, String> {
     Some(_) => return Err(invalid("http_uri: timeout must be in [0s, 4294967296s)")),
     None => return Err(invalid("http_uri: timeout is required")),
   };
-  if r.retry_policy.is_some() {
-    return Err(invalid("retry_policy is not supported yet"));
-  }
+  // `JwksDataImpl` retries a fetch on what it says, whatever the policy's `retry_on`.
+  let retry = match &r.retry_policy {
+    Some(p) => {
+      let policy = crate::router::CalloutRetryPolicy::retrying_on(
+        p,
+        "5xx,gateway-error,connect-failure,reset",
+      )
+      .map_err(|e| invalid(&format!("retry_policy: {e}")))?;
+      crate::router::CalloutRetryPolicy::check_intervals(p)?;
+      Some(policy)
+    },
+    None => None,
+  };
   let cache_duration_ms = match &r.cache_duration {
     Some(d) if d.seconds >= 9_000_000_000 || (d.seconds, d.nanos) < (0, 1_000_000) => {
       return Err(invalid("cache_duration must be in [1ms, 9000000000s)"));
@@ -230,6 +240,7 @@ fn remote(r: &RemoteJwks) -> Result<Remote, String> {
     uri: http_uri.uri.clone(),
     timeout_ms: timeout.seconds as u64 * 1000 + timeout.nanos as u64 / 1_000_000,
     cache_duration_ms,
+    retry,
     fetched: crate::swap::Swap::new(None),
   })
 }

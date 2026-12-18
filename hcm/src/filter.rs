@@ -106,6 +106,8 @@ pub struct HttpCallout {
   /// `setParentSpan` with the stream's span: the request has a span of its own under it, if the
   /// stream has one. An HTTP stream has none, whatever this says.
   pub span: Option<CalloutSpan>,
+  /// `setRetryPolicy`: how the async client's router retries the request.
+  pub retry: Option<crate::router::CalloutRetryPolicy>,
 }
 
 /// The span of a callout, `child_span_` of the async client's request.

@@ -427,6 +427,10 @@ enum Timer {
   Shadow(UpstreamId),
   /// The route timeout of a filter's callout.
   Callout(UpstreamId),
+  /// The per-try timeout of a filter's callout.
+  CalloutPerTry(UpstreamId),
+  /// The backoff of a filter's callout before its next try.
+  CalloutRetry(UpstreamId),
   /// The `max_stream_duration_timer_` of the try on the upstream connection, from its connection
   /// on.
   UpstreamDuration(UpstreamId),
@@ -4206,6 +4210,8 @@ impl Connection {
           Timer::UpstreamLog(id) => self.on_upstream_log_flush(id),
           Timer::Shadow(id) => self.on_shadow_timeout(id),
           Timer::Callout(id) => self.on_callout_timeout(id),
+          Timer::CalloutPerTry(id) => self.on_callout_per_try_timeout(id),
+          Timer::CalloutRetry(id) => self.retry_callout(id),
           Timer::UpstreamDuration(id) => {
             let focused = self.focus(id);
             if self.upstream.id() == Some(id) {
@@ -6313,6 +6319,29 @@ mod tests {
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::Mutex;
 
+  /// The retry policy a test asks its callout to have, with `x-callout-retry: <retry_on>`, then
+  /// `;<retries>` and `;<per-try timeout in ms>` if it sets them.
+  fn test_retry_policy(h: &HeaderMap) -> Option<crate::router::CalloutRetryPolicy> {
+    use envoy_types::pb::envoy::config::core::v3::RetryPolicy;
+    use envoy_types::pb::google::protobuf::{Duration, UInt32Value};
+    let v = std::str::from_utf8(h.get(b"x-callout-retry")?).ok()?;
+    let mut parts = v.split(';');
+    let policy = crate::with(|p: &mut RetryPolicy| {
+      p.retry_on = parts.next().unwrap_or_default().to_string();
+      p.num_retries = parts
+        .next()
+        .and_then(|n| n.parse().ok())
+        .map(|n| crate::with(|v: &mut UInt32Value| v.value = n));
+      p.per_try_timeout = parts.next().and_then(|n| n.parse::<i64>().ok()).map(|ms| {
+        crate::with(|d: &mut Duration| {
+          d.seconds = ms / 1000;
+          d.nanos = (ms % 1000) as i32 * 1_000_000;
+        })
+      });
+    });
+    Some(crate::router::CalloutRetryPolicy::new(&policy).unwrap())
+  }
+
   #[test]
   fn status_codes_are_read_as_decimal_numbers() {
     let code = |v: &[u8]| {
@@ -6519,6 +6548,17 @@ mod tests {
           if headers.contains(b"x-callout-grpc") {
             callout_headers.push((b"content-type".to_vec(), b"application/grpc".to_vec()));
           }
+          // `x-callout-add: <name>=<value>` is a header of the callout.
+          for (name, value) in headers.iter() {
+            let Some((k, v)) = std::str::from_utf8(value)
+              .ok()
+              .filter(|_| name == b"x-callout-add")
+              .and_then(|v| v.split_once('='))
+            else {
+              continue;
+            };
+            callout_headers.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
+          }
           let deny = headers.contains(b"x-callout-deny");
           let skip_xff = headers.contains(b"x-callout-skip-xff");
           let skip_internal = headers.contains(b"x-callout-skip-internal");
@@ -6531,14 +6571,20 @@ mod tests {
                 .map(|sampled| sampled == b"true"),
               ext_authz: headers.contains(b"x-callout-authz"),
             });
+          let body = headers
+            .get(b"x-callout-body")
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
+          let retry = test_retry_policy(headers);
           let sent = cb.http_callout(crate::filter::HttpCallout {
             skip_xff,
             skip_internal,
             cluster: "auth".to_string(),
             headers: callout_headers,
-            body: Vec::new(),
+            body,
             timeout_ms,
             span,
+            retry,
           });
           self.log(&format!("callout({sent:?})"));
           if sent.is_ok() {
@@ -6568,11 +6614,13 @@ mod tests {
             .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
             .unwrap_or(0);
           let send = open.as_deref() == Some(b"send");
+          let retry = test_retry_policy(headers);
           let started = cb.start_http_stream(
             crate::filter::HttpCallout {
               skip_xff: false,
               skip_internal: false,
               span: None,
+              retry,
               cluster: "auth".to_string(),
               headers: vec![
                 (
@@ -6772,6 +6820,17 @@ mod tests {
 
     fn on_request_body(&mut self, cb: &mut dyn FilterCallbacks, end_stream: bool) -> DataStatus {
       self.log(&format!("req_body({end_stream})"));
+      // `x-stream-more: <n>` sends `n` more bytes on the filter's stream for each piece of the
+      // request's body.
+      let more = cb
+        .headers(HeaderKind::RequestHeaders)
+        .and_then(|h| h.get(b"x-stream-more"))
+        .and_then(|v| std::str::from_utf8(v).ok()?.parse::<usize>().ok());
+      if let (Behavior::Stream, Some(n)) = (self.behavior, more) {
+        let sent = cb.http_stream_send_data(1, &vec![b'm'; n], false);
+        self.log(&format!("more({sent})"));
+        return DataStatus::StopIterationNoBuffer;
+      }
       if self.behavior == Behavior::Buffer && !end_stream {
         return DataStatus::StopIterationAndBuffer;
       }
@@ -16242,6 +16301,221 @@ mod tests {
           "{failure:?}"
         );
       }
+    }
+
+    /// The token of the timer the actions set last.
+    fn last_timer(actions: &[Action]) -> u64 {
+      actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+          Action::SetTimer { token, .. } => Some(*token),
+          _ => None,
+        })
+        .unwrap()
+    }
+
+    const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n";
+
+    #[test]
+    fn a_callout_is_retried_as_its_policy_says() {
+      let (mut c, _) = calling_out("x-callout-retry: 5xx;2\r\n");
+      c.on_upstream_ready(1);
+      // The try is over, its connection goes back, and the next waits for its backoff.
+      let a = c.on_upstream_data(1, UNAVAILABLE, false);
+      assert_eq!(charged(&a), ["host1:Error", "auth:retry.503"]);
+      assert_eq!(text(&a), ["RELEASE1"]);
+      let a = c.on_timer(last_timer(&a));
+      assert_eq!(charged(&a), ["auth:Retry", "auth:RetryBackoffExponential"]);
+      assert_eq!(text(&a), ["CONNECT2:auth"]);
+      // The retry of a callout has the callout's body, empty as it is.
+      assert_eq!(
+        text(&c.on_upstream_ready(2)),
+        [
+          "UP2:GET /check HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: true\r\ntransfer-encoding: \
+           chunked\r\n\r\n0\r\n\r\n"
+        ]
+      );
+      let a = c.on_upstream_data(2, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false);
+      assert_eq!(
+        charged(&a),
+        [
+          "auth:RetrySuccess",
+          "auth:200@2",
+          "host2:Success",
+          "auth:time@2"
+        ]
+      );
+      assert!(text(&a).contains(&"RELEASE2".to_string()));
+    }
+
+    #[test]
+    fn a_callout_gives_up_after_its_retries() {
+      let (mut c, log) = connection(Behavior::Callout);
+      let request = "GET / HTTP/1.1\r\nhost: h\r\nx-callout: /check\r\nx-callout-retry: \
+                     5xx,connect-failure;1\r\n\r\n";
+      c.on_downstream_data(request.as_bytes(), false);
+      // A connection that cannot be had is retried too, and charges its host.
+      let a = c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "");
+      assert_eq!(charged(&a), ["host1:Error"]);
+      assert_eq!(outliers(&a), ["1:ConnectFailed:0"]);
+      assert_eq!(text(&a), Vec::<String>::new());
+      let a = c.on_timer(last_timer(&a));
+      assert_eq!(text(&a), ["CONNECT2:auth"]);
+      let a = c.on_upstream_failure(2, UpstreamFailure::RemoteConnectionFailure, "");
+      assert_eq!(
+        charged(&a),
+        ["auth:RetryLimitExceeded", "auth:503@2", "host2:Error"]
+      );
+      let done: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("callout_done"))
+        .cloned()
+        .collect();
+      assert_eq!(
+        done,
+        [
+          "callout_done(1, 503 upstream connect error or disconnect/reset before headers. retried \
+           and the latest reset reason: remote connection failure)"
+        ]
+      );
+    }
+
+    #[test]
+    fn a_callout_s_headers_ask_for_retries_and_do_not_go_on() {
+      let (mut c, _) = connection(Behavior::Callout);
+      let request = "GET / HTTP/1.1\r\nhost: h\r\nx-callout: /check\r\nx-callout-add: \
+                     x-envoy-retry-on=5xx\r\nx-callout-add: \
+                     x-envoy-max-retries=3\r\nx-callout-add: \
+                     x-envoy-upstream-rq-per-try-timeout-ms=40\r\nx-callout-add: \
+                     x-envoy-upstream-rq-timeout-ms=90\r\n\r\n";
+      c.on_downstream_data(request.as_bytes(), false);
+      let a = c.on_upstream_ready(1);
+      assert_eq!(
+        text(&a),
+        [
+          "UP1:GET /check HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: \
+           true\r\nx-envoy-expected-rq-timeout-ms: 40\r\n\r\n"
+        ]
+      );
+      // The per-try timeout starts with the connection, the request being whole.
+      let per_try = a
+        .iter()
+        .find_map(|a| match a {
+          Action::SetTimer { token, ms: 40 } => Some(*token),
+          _ => None,
+        })
+        .unwrap();
+      let a = c.on_timer(per_try);
+      assert_eq!(
+        charged(&a),
+        ["auth:PerTryTimeout", "host1:Timeout", "host1:Error"]
+      );
+      assert_eq!(outliers(&a), ["1:Timeout:504"]);
+      assert_eq!(text(&a), ["UPCLOSE1"]);
+    }
+
+    #[test]
+    fn a_callout_s_route_timeout_spans_its_retries() {
+      let (mut c, log) = connection(Behavior::Callout);
+      let request = "GET / HTTP/1.1\r\nhost: h\r\nx-callout: /check\r\nx-callout-timeout: \
+                     50\r\nx-callout-retry: 5xx;2\r\n\r\n";
+      let a = c.on_downstream_data(request.as_bytes(), false);
+      let first = last_timer(&a);
+      c.on_upstream_ready(1);
+      let a = c.on_upstream_data(1, UNAVAILABLE, false);
+      // The route timeout moves to the next try, with what is left of it, and ends the request
+      // while that try waits for its backoff: no try is there to charge.
+      assert!(a.contains(&Action::CancelTimer(first)), "{a:?}");
+      let timers: Vec<u64> = a
+        .iter()
+        .filter_map(|a| match a {
+          Action::SetTimer { token, .. } => Some(*token),
+          _ => None,
+        })
+        .collect();
+      assert_eq!(timers.len(), 2, "{a:?}");
+      let a = c.on_timer(timers[0]);
+      assert_eq!(charged(&a), Vec::<String>::new());
+      assert_eq!(outliers(&a), Vec::<String>::new());
+      assert!(a.contains(&Action::CancelTimer(timers[1])), "{a:?}");
+      let done: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("callout_done"))
+        .cloned()
+        .collect();
+      assert_eq!(done, ["callout_done(1, 504 upstream request timeout)"]);
+    }
+
+    #[test]
+    fn an_http_stream_is_retried_with_what_went_of_it() {
+      let (mut c, log) = connection(Behavior::Stream);
+      let request = "POST / HTTP/1.1\r\nhost: h\r\nx-stream: /s\r\nx-stream-open: \
+                     hold\r\nx-stream-more: 3\r\nx-callout-retry: \
+                     5xx,reset;2\r\ntransfer-encoding: chunked\r\n\r\n1\r\nx\r\n";
+      c.on_downstream_data(request.as_bytes(), false);
+      assert_eq!(
+        text(&c.on_upstream_ready(1)),
+        [
+          "UP1:POST /s HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: true\r\ntransfer-encoding: \
+           chunked\r\n\r\n3\r\nmmm\r\n"
+        ]
+      );
+      let a = c.on_upstream_close(1);
+      assert_eq!(charged(&a), ["host1:Error"]);
+      // What the filter sends while the next try waits goes with that try.
+      c.on_downstream_data(b"1\r\ny\r\n", false);
+      let a = c.on_timer(last_timer(&a));
+      assert_eq!(text(&a), ["CONNECT2:auth"]);
+      assert_eq!(
+        text(&c.on_upstream_ready(2)),
+        [
+          "UP2:POST /s HTTP/1.1\r\nhost: auth\r\nx-envoy-internal: true\r\ntransfer-encoding: \
+           chunked\r\n\r\n6\r\nmmmmmm\r\n"
+        ]
+      );
+      // Once the response starts, nothing of the request is kept, and a reset ends the stream.
+      c.on_upstream_data(
+        2,
+        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n",
+        false,
+      );
+      let a = c.on_upstream_close(2);
+      assert_eq!(charged(&a), Vec::<String>::new());
+      let log = log.lock().unwrap();
+      assert!(log.iter().any(|l| l.starts_with("stream_reset")), "{log:?}");
+    }
+
+    #[test]
+    fn an_http_stream_that_outgrows_the_retry_buffer_is_not_retried() {
+      let run = |waiting: bool| {
+        let (mut c, log) = connection(Behavior::Stream);
+        let request = "POST / HTTP/1.1\r\nhost: h\r\nx-stream: /s\r\nx-stream-open: \
+                       hold\r\nx-stream-more: 40000\r\nx-callout-retry: \
+                       5xx,reset;2\r\ntransfer-encoding: chunked\r\n\r\n1\r\nx\r\n";
+        c.on_downstream_data(request.as_bytes(), false);
+        c.on_upstream_ready(1);
+        if waiting {
+          c.on_upstream_close(1);
+        }
+        let a = c.on_downstream_data(b"1\r\ny\r\n", false);
+        let log = log.lock().unwrap().clone();
+        (c, a, log)
+      };
+      // With a try in flight, the request goes on without retries.
+      let (mut c, a, _) = run(false);
+      assert_eq!(charged(&a), ["auth:RetryOrShadowAbandoned"]);
+      assert_eq!(text(&a).len(), 1, "{:?}", text(&a));
+      let a = c.on_upstream_close(1);
+      assert_eq!(charged(&a), ["auth:503@1", "host1:Error"]);
+      // With none, the router answers for the upstream.
+      let (_, a, log) = run(true);
+      assert_eq!(charged(&a), ["auth:RetryOrShadowAbandoned"]);
+      assert!(log.iter().any(|l| l.contains("507")), "{log:?}");
     }
 
     #[test]

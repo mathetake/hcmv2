@@ -35,6 +35,8 @@ pub(crate) struct GrpcClient {
   skip_envoy_headers: bool,
   /// 0 for no limit.
   max_receive_message_length: u32,
+  /// The service's `retry_policy`, which every stream of the client has.
+  retry: Option<crate::router::CalloutRetryPolicy>,
 }
 
 impl GrpcClient {
@@ -61,10 +63,24 @@ impl GrpcClient {
         )
       ));
     }
-    if s.retry_policy.is_some() || target.retry_policy.is_some() {
-      return Err("retry_policy is not supported".to_string());
-    }
+    // The target's own `retry_policy` is of xDS streams only.
+    let retry = s
+      .retry_policy
+      .as_ref()
+      .map(crate::router::CalloutRetryPolicy::new)
+      .transpose()
+      .map_err(|e| {
+        if e.contains("ValidationError.") {
+          format!(
+            "GrpcServiceValidationError.RetryPolicy: embedded message failed validation | caused \
+             by {e}"
+          )
+        } else {
+          e
+        }
+      })?;
     Ok(Self {
+      retry,
       cluster: target.cluster_name.clone(),
       authority: if target.authority.is_empty() {
         target.cluster_name.clone()
@@ -207,6 +223,7 @@ impl GrpcClient {
       skip_xff: self.skip_envoy_headers,
       skip_internal: self.skip_envoy_headers,
       span: None,
+      retry: self.retry.clone(),
     }
   }
 
@@ -805,15 +822,22 @@ mod tests {
     assert!(GrpcClient::new(&empty, 200).unwrap_err().ends_with(
       "EnvoyGrpcValidationError.ClusterName: value length must be at least 1 characters"
     ));
-    for s in [
-      service(|s, _| s.retry_policy = Some(RetryPolicy::default())),
-      service(|_, t| t.retry_policy = Some(RetryPolicy::default())),
-    ] {
-      assert_eq!(
-        GrpcClient::new(&s, 200).unwrap_err(),
-        "retry_policy is not supported"
-      );
-    }
+    // The target's retry policy is of xDS streams; the service's is every stream's.
+    let target = service(|_, t| t.retry_policy = Some(RetryPolicy::default()));
+    assert!(GrpcClient::new(&target, 200).unwrap().retry.is_none());
+    let retried = service(|s, _| s.retry_policy = Some(RetryPolicy::default()));
+    assert!(GrpcClient::new(&retried, 200).unwrap().retry.is_some());
+    let bad = service(|s, _| {
+      s.retry_policy = Some(crate::with(|r: &mut RetryPolicy| {
+        r.retry_back_off = Some(Default::default());
+      }))
+    });
+    assert_eq!(
+      GrpcClient::new(&bad, 200).unwrap_err(),
+      "GrpcServiceValidationError.RetryPolicy: embedded message failed validation | caused by \
+       RetryPolicyValidationError.RetryBackOff: embedded message failed validation | caused by \
+       BackoffStrategyValidationError.BaseInterval: value is required"
+    );
     let host = service(|s, _| s.initial_metadata = vec![header("host", "x")]);
     assert!(GrpcClient::new(&host, 200).is_err());
   }

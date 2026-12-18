@@ -154,6 +154,8 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
   let mut sending = Vec::new();
   // The streams to reset once what they sent so far is written.
   let mut resetting: Vec<h2::SendStream<Bytes>> = Vec::new();
+  // The streams that get no answer, which stay open until their client resets them.
+  let mut unanswered = Vec::new();
   loop {
     for mut send in resetting.drain(..) {
       let _ = server.poll_closed(&mut cx());
@@ -310,6 +312,7 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             let _ = respond.send_response(response(s, &[]), true);
           },
           Answer::Reset => respond.send_reset(Reason::INTERNAL_ERROR),
+          Answer::Never => unanswered.push(respond),
           Answer::LateReset => {
             // The reset waits for the headers to be on the wire.
             resetting.extend(respond.send_response(response(200, &[grpc]), false));

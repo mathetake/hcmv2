@@ -7,7 +7,9 @@
 //! headers and a body, `error` code 13 with a 502, headers and a body, `query` an OK that changes
 //! the query, `invalid-append` an OK with an unknown append action, `bad-header` an OK with a
 //! header value that is not valid; anything else (after a second when it contains `slow`) gets an
-//! OK that changes the request and the response headers.
+//! OK that changes the request and the response headers. With `flaky-<how>-<n>`, the first `n`
+//! tries of a request, which share its ID, get instead `grpc-status: <s>` for `g<s>`, the HTTP
+//! status `<s>` for `h<s>`, a reset for `drop`, or no answer for `wait`.
 
 use crate::masked_request_id;
 use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
@@ -40,6 +42,8 @@ pub(crate) enum Answer {
   Reset,
   /// The response's headers, then a reset.
   LateReset,
+  /// Nothing, while other streams of the connection go on.
+  Never,
 }
 
 fn with<T: Default>(f: impl FnOnce(&mut T)) -> T {
@@ -186,7 +190,21 @@ pub(crate) fn check(framed: &[u8]) -> (String, Answer) {
       .map_or("none".to_string(), |t| format!("sni={}", t.sni))
   ));
   let has = |s: &str| http.path.contains(s);
-  let answer = if has("late-reset") {
+  let flaky = crate::flaky(&http.path, &http.id);
+  let number = |prefix: char| {
+    flaky
+      .as_deref()
+      .and_then(|how| how.strip_prefix(prefix)?.parse::<u32>().ok())
+  };
+  let answer = if let Some(status) = number('g') {
+    Answer::Status(status)
+  } else if let Some(status) = number('h') {
+    Answer::Http(status as u16)
+  } else if flaky.as_deref() == Some("drop") {
+    Answer::Reset
+  } else if flaky.as_deref() == Some("wait") {
+    Answer::Never
+  } else if has("late-reset") {
     Answer::LateReset
   } else if has("reset") {
     Answer::Reset

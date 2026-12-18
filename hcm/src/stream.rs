@@ -504,6 +504,7 @@ pub struct CalloutRequest {
   pub skip_internal: bool,
   /// A callout's span to start, if the stream has one.
   pub span: Option<crate::filter::CalloutSpan>,
+  pub retry: Option<crate::router::CalloutRetryPolicy>,
 }
 
 /// What a filter asked of one of its HTTP streams.
@@ -893,6 +894,7 @@ impl StreamState {
       skip_xff: callout.skip_xff,
       skip_internal: callout.skip_internal,
       span,
+      retry: callout.retry,
     });
     Ok(callout_id)
   }
@@ -1415,6 +1417,7 @@ mod tests {
       body: body.as_bytes().to_vec(),
       timeout_ms: 7,
       span: None,
+      retry: None,
     }
   }
 

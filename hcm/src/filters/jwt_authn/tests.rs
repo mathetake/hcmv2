@@ -10,7 +10,7 @@ use crate::filter_state::{LifeSpan, Object};
 use crate::filters::testing::FakeCallbacks;
 use crate::with;
 use envoy_types::pb::envoy::config::core::v3::data_source::Specifier;
-use envoy_types::pb::envoy::config::core::v3::{DataSource, HttpUri, RetryPolicy};
+use envoy_types::pb::envoy::config::core::v3::{BackoffStrategy, DataSource, HttpUri, RetryPolicy};
 use envoy_types::pb::envoy::config::route::v3 as route;
 use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{Duration, Empty};
@@ -1719,7 +1719,34 @@ fn remote_jwks_configs_are_checked() {
   assert_eq!(cache_duration(9_000_000_000, 0), bad_duration);
   assert_eq!(
     err(&|r| r.retry_policy = Some(RetryPolicy::default())),
-    message("retry_policy is not supported yet")
+    None
+  );
+  let back_off = |base_ms: i32, max_ms: i32| {
+    err(&|r| {
+      r.retry_policy = Some(with(|p: &mut RetryPolicy| {
+        p.retry_back_off = Some(with(|b: &mut BackoffStrategy| {
+          b.base_interval = Some(with(|d: &mut Duration| d.nanos = base_ms * 1_000_000));
+          b.max_interval =
+            (max_ms > 0).then(|| with(|d: &mut Duration| d.nanos = max_ms * 1_000_000));
+        }))
+      }))
+    })
+  };
+  assert_eq!(back_off(10, 0), None);
+  assert_eq!(back_off(10, 10), None);
+  assert_eq!(
+    back_off(10, 9),
+    Some(
+      "Provider 'p' max_interval must be greater than or equal to the base_interval".to_string()
+    )
+  );
+  assert_eq!(
+    back_off(0, 0),
+    message(
+      "retry_policy: RetryPolicyValidationError.RetryBackOff: embedded message failed validation \
+       | caused by BackoffStrategyValidationError.BaseInterval: value must be greater than or \
+       equal to 1ms"
+    )
   );
 }
 

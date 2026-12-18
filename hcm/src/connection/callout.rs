@@ -9,6 +9,7 @@ use super::{
   failure_reply,
   upstream_reset_reply,
   Action,
+  ClusterStat,
   Connection,
   OutlierResult,
   Timer,
@@ -23,11 +24,16 @@ use crate::filter::{FilterCallbacks, HttpCalloutResult, HttpFilter};
 use crate::filter_chain::local_reply_headers;
 use crate::headers::HeaderMap;
 use crate::response_flags::ResponseFlag;
+use crate::router::{ResetReason, RetryPolicy, RetryState, RetryStatus, Timeouts};
 use crate::stream::{CalloutRequest, HttpStreamOp, LocalReplyRequest};
 use crate::tracing::AsyncSpan;
 
 /// `AsyncClientImpl::kBufferLimitForResponse`: a longer response body fails the callout.
 const RESPONSE_BUFFER_LIMIT: usize = 32 * 1024 * 1024;
+
+/// `kDefaultDecoderBufferLimit`: how much of an HTTP stream's request the router keeps to send
+/// again. A callout's request is whole from the start, and kept whole.
+const STREAM_RETRY_BUFFER_LIMIT: usize = 1 << 16;
 
 pub(super) struct Callout {
   id: UpstreamId,
@@ -44,8 +50,13 @@ pub(super) struct Callout {
   held_trailers: Option<HeaderMap>,
   /// When the whole request went, from which the router measures the upstream service time.
   sent_ms: Option<u64>,
-  /// The route timeout, which starts once the whole request went; 0 for none.
-  timeout_ms: u64,
+  /// The route timeout, which starts once the whole request went, and the per-try timeout, which
+  /// starts once the try has a connection too; 0 for none.
+  timeouts: Timeouts,
+  /// What the router keeps to try the request again, while it may.
+  retry: Option<Box<CalloutRetry>>,
+  /// `is_retry_`: the request was tried again.
+  retried: bool,
   is_head: bool,
   is_grpc: bool,
   /// An HTTP stream, whose response goes to its filter as it comes.
@@ -58,6 +69,30 @@ pub(super) struct Callout {
   gone: bool,
   stats: AsyncStats,
   span: Option<Box<CalloutSpanState>>,
+}
+
+/// The retries of the async client's router: `retry_state_`, and the request as far as it went,
+/// `downstream_headers_`, the decoding buffer and `downstream_trailers_`.
+struct CalloutRetry {
+  state: RetryState,
+  headers: HeaderMap,
+  body: Vec<u8>,
+  trailers: Option<HeaderMap>,
+  /// A try ended and the next waits for its backoff, without a connection.
+  waiting: bool,
+  /// The cluster's retries resource, which the request holds from a retry on.
+  lease: Option<crate::downstream::RetryLease>,
+}
+
+impl Callout {
+  /// The try's connection is ready, so its host is known.
+  fn host(&self) -> Option<UpstreamId> {
+    (self.pending.is_none() && !self.waiting()).then_some(self.id)
+  }
+
+  fn waiting(&self) -> bool {
+    self.retry.as_ref().is_some_and(|r| r.waiting)
+  }
 }
 
 /// `child_span_` of a callout, the async client's request.
@@ -132,12 +167,15 @@ impl Connection {
     if let Some(local) = self.downstream.local.filter(|_| !request.skip_xff) {
       headers.append_value(b"x-forwarded-for", local.ip().to_string().as_bytes(), b",");
     }
-    if request.timeout_ms > 0 {
-      headers.set_in_place(
-        b"x-envoy-expected-rq-timeout-ms",
-        request.timeout_ms.to_string().as_bytes(),
-      );
-    }
+    // `finalTimeout`, then `RetryStateImpl::create`: the request's headers add to the policy, and
+    // do not go on.
+    let per_try_ms = request.retry.as_ref().map_or(0, |r| r.per_try_timeout_ms());
+    let timeouts = crate::router::async_timeouts(request.timeout_ms, per_try_ms, &mut headers);
+    let state = match request.retry.as_ref() {
+      Some(r) => RetryState::new(r.policy(), &headers),
+      None => RetryState::new(&RetryPolicy::default(), &headers),
+    };
+    crate::router::remove_consumed_headers(&mut headers);
     let end_stream = request.stream.unwrap_or(true);
     let is_grpc = crate::router::is_grpc_request(&headers);
     // The async client's stream is HTTP/1.1 unless the request is gRPC, which the cluster's
@@ -165,6 +203,17 @@ impl Connection {
       cluster: request.cluster.as_str().into(),
       options: Default::default(),
     });
+    let is_head = headers.get(b":method") == Some(b"HEAD");
+    let retry = state.map(|state| {
+      Box::new(CalloutRetry {
+        state,
+        headers,
+        body: request.body.clone(),
+        trailers: None,
+        waiting: false,
+        lease: None,
+      })
+    });
     self.callouts.push(Callout {
       id,
       stream,
@@ -176,8 +225,10 @@ impl Connection {
       held_body: request.body,
       held_trailers: None,
       sent_ms: None,
-      timeout_ms: request.timeout_ms,
-      is_head: headers.get(b":method") == Some(b"HEAD"),
+      timeouts,
+      retry,
+      retried: false,
+      is_head,
       is_grpc,
       streaming: request.stream.is_some(),
       started: false,
@@ -199,9 +250,12 @@ impl Connection {
       return;
     };
     c.sent_ms = Some(now);
-    let timeout_ms = c.timeout_ms;
-    if timeout_ms > 0 {
-      self.arm(Timer::Callout(id), timeout_ms);
+    let (timeouts, connected) = (c.timeouts, c.host().is_some());
+    if timeouts.global_ms > 0 {
+      self.arm(Timer::Callout(id), timeouts.global_ms);
+    }
+    if timeouts.per_try_ms > 0 && connected {
+      self.arm(Timer::CalloutPerTry(id), timeouts.per_try_ms);
     }
   }
 
@@ -257,7 +311,35 @@ impl Connection {
     }
     let id = c.id;
     let end = end_stream || trailers.is_some();
-    if c.pending.is_some() {
+    // `decodeData`: the router keeps what goes of the request while it may retry it, up to the
+    // async stream's buffer limit.
+    if let Some(r) = c.retry.as_mut() {
+      if r.body.len() + data.len() > STREAM_RETRY_BUFFER_LIMIT {
+        c.stats
+          .cluster_stat(&mut self.actions, ClusterStat::RetryOrShadowAbandoned);
+        let waiting = r.waiting;
+        c.retry = None;
+        if waiting {
+          // No try is left to carry the request.
+          let reply = super::router_reply(
+            507,
+            "exceeded request buffer limit while retrying upstream".to_string(),
+            "request_payload_exceeded_retry_buffer_limit".to_string(),
+          );
+          self.callout_reply(id, reply);
+          return;
+        }
+      } else {
+        r.body.extend_from_slice(data);
+        r.trailers.clone_from(&trailers);
+      }
+    }
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return;
+    };
+    if c.waiting() {
+      // The next try takes what the router kept.
+    } else if c.pending.is_some() {
       c.held_body.extend_from_slice(data);
       c.held_end |= end;
       c.held_trailers = trailers;
@@ -351,12 +433,245 @@ impl Connection {
     if let Some(t) = trailers {
       c.client.encode_request_trailers(&t, &mut bytes);
     }
+    let per_try_ms = c.timeouts.per_try_ms;
+    let complete = c.sent_ms.is_some();
     if !bytes.is_empty() {
       self.actions.push(Action::Upstream {
         id,
         bytes: bytes.into(),
       });
     }
+    if per_try_ms > 0 && complete {
+      self.arm(Timer::CalloutPerTry(id), per_try_ms);
+    }
+  }
+
+  /// `shouldRetry`'s circuit breaker: gives back what the last retry held and, for another, takes
+  /// the cluster's retries resource.
+  fn gate_callout_retry(c: &mut Callout, status: RetryStatus) -> RetryStatus {
+    let Some(r) = c.retry.as_mut() else {
+      return status;
+    };
+    r.lease = None;
+    if !matches!(status, RetryStatus::Yes { .. }) {
+      return status;
+    }
+    use crate::downstream::RetryBreaker;
+    match crate::downstream::acquire_cluster_retry(c.stats.cluster(), false) {
+      RetryBreaker::Closed(lease) => {
+        r.lease = lease;
+        status
+      },
+      RetryBreaker::Open => RetryStatus::Overflow,
+    }
+  }
+
+  /// What the router does with the retry state's answer: the backoff of a retry, or none with its
+  /// stats and the flag of the request's span.
+  fn callout_retry_backoff(&mut self, id: UpstreamId, status: RetryStatus) -> Option<u64> {
+    let c = self.callouts.iter_mut().find(|c| c.id == id)?;
+    let status = Self::gate_callout_retry(c, status);
+    let retried = c.retried;
+    let (stat, flag) = match status {
+      RetryStatus::Yes { backoff_ms } => return Some(backoff_ms),
+      RetryStatus::No if retried => (ClusterStat::RetrySuccess, None),
+      RetryStatus::LimitExceeded => (
+        ClusterStat::RetryLimitExceeded,
+        Some(ResponseFlag::UpstreamRetryLimitExceeded),
+      ),
+      RetryStatus::Overflow => (
+        ClusterStat::RetryOverflow,
+        Some(ResponseFlag::UpstreamOverflow),
+      ),
+      RetryStatus::No | RetryStatus::NoRuntime => return None,
+    };
+    c.stats.cluster_stat(&mut self.actions, stat);
+    if let Some((sp, flag)) = c.span.as_mut().zip(flag) {
+      sp.span.flags.set(flag);
+    }
+    None
+  }
+
+  /// `maybeRetryReset`: the try ended without a response for `reason`, and the router retries it
+  /// if its policy says so. `host` is the try's, if it had one.
+  fn retry_callout_on_reset(
+    &mut self,
+    id: UpstreamId,
+    reason: ResetReason,
+    host: Option<UpstreamId>,
+  ) -> bool {
+    let random = self.shared.env.random();
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return false;
+    };
+    if c.started {
+      return false;
+    }
+    let sent = c.pending.is_none();
+    let Some(r) = c.retry.as_mut() else {
+      return false;
+    };
+    let would_retry = r.state.would_retry_reset(reason, sent);
+    let status = r.state.should_retry(would_retry, random);
+    let Some(backoff_ms) = self.callout_retry_backoff(id, status) else {
+      return false;
+    };
+    if let Some((c, host)) = self.callouts.iter().find(|c| c.id == id).zip(host) {
+      c.stats.retried_reset(&mut self.actions, host);
+    }
+    self.schedule_callout_retry(id, backoff_ms, false);
+    true
+  }
+
+  /// `shouldRetryHeaders`: the router retries the try instead of taking its response, if its
+  /// policy says so.
+  fn retry_callout_on_headers(
+    &mut self,
+    id: UpstreamId,
+    headers: &HeaderMap,
+    end_stream: bool,
+  ) -> bool {
+    let random = self.shared.env.random();
+    let env = &self.shared.env;
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return false;
+    };
+    let Some(r) = c.retry.as_mut() else {
+      return false;
+    };
+    let now_secs = || env.now_millis() / 1000;
+    let status = r.state.should_retry_headers(headers, now_secs, random);
+    let Some(backoff_ms) = self.callout_retry_backoff(id, status) else {
+      return false;
+    };
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return false;
+    };
+    let code = super::status_code(headers).unwrap_or_default();
+    c.stats.retried(&mut self.actions, id, code);
+    let reusable = end_stream && c.sent_ms.is_some() && c.client.reusable();
+    self.schedule_callout_retry(id, backoff_ms, reusable);
+    true
+  }
+
+  /// The try on `id` is over and the next waits `backoff_ms`: its connection goes, and the
+  /// callout takes the ID of the connection of its next try.
+  fn schedule_callout_retry(&mut self, id: UpstreamId, backoff_ms: u64, reusable: bool) {
+    let now = self.shared.env.now_millis();
+    self.next_upstream_id += 1;
+    let next = self.next_upstream_id;
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return;
+    };
+    let gone = std::mem::replace(&mut c.gone, true);
+    let mut client = std::mem::take(&mut c.client);
+    c.id = next;
+    c.pending = None;
+    c.held_body = Vec::new();
+    c.held_trailers = None;
+    c.response = None;
+    c.body = Vec::new();
+    c.stats.next_try();
+    if let Some(r) = c.retry.as_mut() {
+      r.waiting = true;
+    }
+    // The route timeout runs on from when the request was complete.
+    let left = c
+      .sent_ms
+      .map(|sent| (sent + c.timeouts.global_ms).saturating_sub(now).max(1));
+    self.release_callout_connection(id, gone, reusable, &mut client);
+    self.disarm(Timer::CalloutPerTry(id));
+    if self.is_armed(Timer::Callout(id)) {
+      self.disarm(Timer::Callout(id));
+      self.arm(Timer::Callout(next), left.unwrap_or(1));
+    }
+    self.arm(Timer::CalloutRetry(next), backoff_ms);
+  }
+
+  /// `doRetry`: sends the request again as far as it went, on a new connection.
+  pub(super) fn retry_callout(&mut self, id: UpstreamId) {
+    let now = self.shared.env.now_millis();
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return;
+    };
+    let Some(r) = c.retry.as_mut() else {
+      return;
+    };
+    if !std::mem::take(&mut r.waiting) {
+      return;
+    }
+    c.retried = true;
+    let backoff = if r.state.backoff_ratelimited() {
+      ClusterStat::RetryBackoffRatelimited
+    } else {
+      ClusterStat::RetryBackoffExponential
+    };
+    c.stats.cluster_stat(&mut self.actions, ClusterStat::Retry);
+    c.stats.cluster_stat(&mut self.actions, backoff);
+    let elapsed = c.sent_ms.map_or(0, |sent| now.saturating_sub(sent));
+    crate::router::set_async_timeout_headers(&c.timeouts, elapsed, &mut r.headers);
+    let complete = c.sent_ms.is_some();
+    // A callout's request has a decoding buffer, its body, even when that is empty: its headers
+    // do not end a retry of it.
+    let headers_only = c.streaming && complete && r.body.is_empty() && r.trailers.is_none();
+    let protocol = if c.is_grpc {
+      HttpProtocol::Http2
+    } else {
+      HttpProtocol::Http11
+    };
+    let mut client = super::upstream_codec(c.stats.cluster(), protocol, &r.headers, false);
+    let mut bytes = Vec::new();
+    encode_upstream_headers(
+      &mut client,
+      &*self.shared.env,
+      &r.headers,
+      headers_only,
+      None,
+      &mut bytes,
+    );
+    c.client = client;
+    c.pending = Some(bytes);
+    c.held_body.clone_from(&r.body);
+    c.held_trailers.clone_from(&r.trailers);
+    c.held_end = complete && !headers_only;
+    c.gone = false;
+    self.actions.push(Action::UpstreamConnect {
+      id,
+      cluster: c.stats.cluster_name(),
+      options: Default::default(),
+    });
+  }
+
+  /// `onPerTryTimeout`: the try ends, and the router retries it or replies as for the route's
+  /// timeout.
+  pub(super) fn on_callout_per_try_timeout(&mut self, id: UpstreamId) {
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return;
+    };
+    if c.started {
+      return;
+    }
+    let host = c.host();
+    c.stats.per_try_timeout(&mut self.actions, host);
+    if host.is_some() {
+      self.outlier(id, OutlierResult::Timeout, 504);
+    }
+    if self.retry_callout_on_reset(id, ResetReason::LocalReset, host) {
+      return;
+    }
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return;
+    };
+    c.stats.abort(&mut self.actions, host, 504, false);
+    if let Some(sp) = c.span.as_mut() {
+      sp.span.flags.set(ResponseFlag::UpstreamRequestTimeout);
+    }
+    let reply = super::router_reply(
+      504,
+      "upstream request timeout".to_string(),
+      "upstream_per_try_timeout".to_string(),
+    );
+    self.callout_reply(id, reply);
   }
 
   /// The callout's connection could not be had: the router replies.
@@ -370,6 +685,23 @@ impl Connection {
       return;
     };
     c.gone = true;
+    // `onUpstreamReset`, for a failure with a host.
+    let reason = match failure {
+      UpstreamFailure::ClusterNotFound | UpstreamFailure::NoHealthyUpstream => None,
+      UpstreamFailure::Overflow => Some(ResetReason::Overflow),
+      UpstreamFailure::LocalConnectionFailure => Some(ResetReason::LocalConnectionFailure),
+      UpstreamFailure::RemoteConnectionFailure => Some(ResetReason::RemoteConnectionFailure),
+      UpstreamFailure::Timeout => Some(ResetReason::ConnectionTimeout),
+    };
+    if let Some(reason) = reason {
+      self.outlier_failure(id, failure);
+      if self.retry_callout_on_reset(id, reason, Some(id)) {
+        return;
+      }
+    }
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return;
+    };
     c.stats.failure(&mut self.actions, id, failure);
     if let Some(sp) = c.span.as_mut() {
       sp.span.flags.set(match failure {
@@ -379,8 +711,11 @@ impl Connection {
         _ => ResponseFlag::UpstreamConnectionFailure,
       });
     }
-    self.outlier_failure(id, failure);
-    let mut reply = failure_reply(failure, transport_failure_reason, 503, false);
+    let retried = c.retried;
+    if reason.is_none() {
+      self.outlier_failure(id, failure);
+    }
+    let mut reply = failure_reply(failure, transport_failure_reason, 503, retried);
     if matches!(failure, UpstreamFailure::Overflow) {
       reply
         .headers
@@ -414,8 +749,11 @@ impl Connection {
   /// The router's route timeout: a 504 before the response starts, a reset after.
   pub(super) fn on_callout_timeout(&mut self, id: UpstreamId) {
     if let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
-      let host = c.pending.is_none().then_some(id);
-      c.stats.timeout(&mut self.actions, host, c.started);
+      // No try is in flight while the next waits for its backoff.
+      if !c.waiting() {
+        let host = c.pending.is_none().then_some(id);
+        c.stats.timeout(&mut self.actions, host, c.started);
+      }
       if let Some(sp) = c.span.as_mut() {
         sp.span.flags.set(ResponseFlag::UpstreamRequestTimeout);
       }
@@ -423,7 +761,7 @@ impl Connection {
     if self
       .callouts
       .iter()
-      .any(|c| c.id == id && c.pending.is_none() && !c.started)
+      .any(|c| c.id == id && c.host().is_some() && !c.started)
     {
       self.outlier(id, OutlierResult::Timeout, 504);
     }
@@ -444,7 +782,20 @@ impl Connection {
       let Some(mut event) = c.client.poll() else {
         return;
       };
-      if let ClientEvent::Headers { headers, .. } = &mut event {
+      if let ClientEvent::Headers {
+        headers,
+        end_stream,
+      } = &mut event
+      {
+        let grpc = c.is_grpc;
+        self.outlier_response(id, headers, grpc);
+        if self.retry_callout_on_headers(id, headers, *end_stream) {
+          return;
+        }
+        self.disarm(Timer::CalloutPerTry(id));
+        let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+          return;
+        };
         c.started = true;
         if let Some(sent) = c.sent_ms {
           let elapsed = self.shared.env.now_millis().saturating_sub(sent);
@@ -453,12 +804,17 @@ impl Connection {
             elapsed.to_string().as_bytes(),
           );
         }
-        let grpc = c.is_grpc;
-        self.outlier_response(id, headers, grpc);
       }
       let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
         return;
       };
+      // `completeRetry`: the response is the request's, and nothing of the request is kept.
+      if matches!(
+        event,
+        ClientEvent::Headers { .. } | ClientEvent::Informational(_)
+      ) {
+        c.retry = None;
+      }
       match &event {
         ClientEvent::Headers {
           headers,
@@ -621,6 +977,18 @@ impl Connection {
   /// starts.
   fn callout_reset(&mut self, id: UpstreamId, e: CodecError) {
     let (status, reason) = super::reset_status(e);
+    let why = match e {
+      CodecError::PrematureClose => ResetReason::ConnectionTermination,
+      CodecError::RemoteReset => ResetReason::RemoteReset,
+      CodecError::RemoteRefusedStreamReset => ResetReason::RemoteRefusedStreamReset,
+      _ => ResetReason::ProtocolError,
+    };
+    if self.is_callout(id) {
+      self.outlier(id, OutlierResult::ConnectFailed, 0);
+      if self.retry_callout_on_reset(id, why, Some(id)) {
+        return;
+      }
+    }
     if let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
       c.stats
         .abort(&mut self.actions, Some(id), status, c.started);
@@ -630,14 +998,14 @@ impl Connection {
           .flags
           .set(super::reset_flag(e, c.started, false, http2));
       }
-      self.outlier(id, OutlierResult::ConnectFailed, 0);
     }
     if self.callouts.iter().any(|c| c.id == id && c.started) {
       let details = format!("upstream_reset_after_response_started{{{reason}}}");
       self.reset_started_callout(id, details.replace(char::is_whitespace, "_"));
       return;
     }
-    let reply = upstream_reset_reply(status, reason, "", false, false);
+    let retried = self.callouts.iter().any(|c| c.id == id && c.retried);
+    let reply = upstream_reset_reply(status, reason, "", retried, false);
     self.callout_reply(id, reply);
   }
 
@@ -766,6 +1134,8 @@ impl Connection {
     let i = self.callouts.iter().position(|c| c.id == id)?;
     let mut c = self.callouts.swap_remove(i);
     self.disarm(Timer::Callout(id));
+    self.disarm(Timer::CalloutPerTry(id));
+    self.disarm(Timer::CalloutRetry(id));
     if let Some(sp) = c.span.take() {
       if let Some(status) = sp
         .span
@@ -778,9 +1148,23 @@ impl Connection {
       let protocol = if c.is_grpc { "HTTP/2" } else { "HTTP/1.1" };
       sp.span.finish(protocol, c.stats.cluster());
     }
-    if c.gone {
-    } else if reusable && c.client.is_http2() {
-      self.park(id, &mut c.client);
+    let gone = c.gone;
+    self.release_callout_connection(id, gone, reusable, &mut c.client);
+    Some(c)
+  }
+
+  /// Lets go of a try's connection: unless `gone`, it is released if `reusable` and closed
+  /// otherwise.
+  fn release_callout_connection(
+    &mut self,
+    id: UpstreamId,
+    gone: bool,
+    reusable: bool,
+    client: &mut UpstreamCodec,
+  ) {
+    if gone {
+    } else if reusable && client.is_http2() {
+      self.park(id, client);
     } else {
       self.actions.push(
         if reusable {
@@ -790,6 +1174,5 @@ impl Connection {
         },
       );
     }
-    Some(c)
   }
 }

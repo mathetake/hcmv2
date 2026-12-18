@@ -68,7 +68,14 @@ use per_filter::PerFilterConfigs;
 pub use per_filter::{NewRouteConfig, RouteConfig};
 use prost::Message;
 use regex::Regex;
-pub use retry::{ResetReason, RetryHostSelection, RetryPolicy, RetryState, RetryStatus};
+pub use retry::{
+  CalloutRetryPolicy,
+  ResetReason,
+  RetryHostSelection,
+  RetryPolicy,
+  RetryState,
+  RetryStatus,
+};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -1800,11 +1807,60 @@ fn final_timeout(
   settings: &RouterSettings,
 ) -> (u64, u64) {
   // A route with `max_stream_duration` uses it instead of the route timeout.
-  let mut global = if f.max_stream_duration.is_some() {
+  let global = if f.max_stream_duration.is_some() {
     0
   } else {
     f.timeout_ms
   };
+  final_timeout_of(
+    global,
+    per_try_timeout_ms,
+    hedge_on_per_try_timeout,
+    h,
+    settings,
+  )
+}
+
+/// The timeouts of a request that a cluster's async client sends, whose route has `timeout_ms`
+/// for a timeout and `per_try_timeout_ms` from its retry policy, 0 for none: the request's headers
+/// override them as they do a route's, and the retry state can then be made of `h`, before
+/// [`remove_consumed_headers`].
+pub fn async_timeouts(timeout_ms: u64, per_try_timeout_ms: u64, h: &mut HeaderMap) -> Timeouts {
+  let (global_ms, per_try_ms) = final_timeout_of(
+    timeout_ms,
+    per_try_timeout_ms,
+    false,
+    h,
+    &RouterSettings::default(),
+  );
+  Timeouts {
+    global_ms,
+    per_try_ms,
+    ..Default::default()
+  }
+}
+
+/// `setTimeoutHeaders` for a retry of an async client's request, `elapsed_ms` after the request
+/// was complete.
+pub fn set_async_timeout_headers(t: &Timeouts, elapsed_ms: u64, h: &mut HeaderMap) {
+  set_timeout_headers(t, elapsed_ms, h, &RouterSettings::default());
+}
+
+/// The headers the router reads of a request and does not send on.
+pub fn remove_consumed_headers(h: &mut HeaderMap) {
+  for consumed in CONSUMED_HEADERS {
+    h.remove(consumed);
+  }
+}
+
+fn final_timeout_of(
+  timeout_ms: u64,
+  per_try_timeout_ms: u64,
+  hedge_on_per_try_timeout: bool,
+  h: &mut HeaderMap,
+  settings: &RouterSettings,
+) -> (u64, u64) {
+  let mut global = timeout_ms;
   let mut per_try = per_try_timeout_ms;
   const UPSTREAM: &[u8] = b"x-envoy-upstream-rq-timeout-ms";
   const EXPECTED: &[u8] = b"x-envoy-expected-rq-timeout-ms";

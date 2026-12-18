@@ -156,6 +156,8 @@ pub struct Remote {
   pub uri: String,
   pub timeout_ms: u64,
   pub cache_duration_ms: u64,
+  /// `retry_policy`, for each fetch.
+  pub retry: Option<crate::router::CalloutRetryPolicy>,
   pub fetched: crate::swap::Swap<Option<(Arc<Jwks>, u64)>>,
 }
 
@@ -190,6 +192,7 @@ impl Remote {
         name: "JWT Remote PubKey Fetch".to_string(),
         ..Default::default()
       }),
+      retry: self.retry.clone(),
       ..HttpCallout::default()
     }
   }
@@ -1139,6 +1142,7 @@ mod tests {
       uri: String::new(),
       timeout_ms: 0,
       cache_duration_ms: 100,
+      retry: None,
       fetched: crate::swap::Swap::new(None),
     };
     assert!(remote.cached(0).is_none());

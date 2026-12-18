@@ -89,6 +89,8 @@ const CERTS: &[(&str, &str)] = &[
 ///   `redirect` 302 to `/login`, `reset` a closed connection, and otherwise, after a second if
 ///   `slow`, 200 with `x-authz-up`, `x-authz-append`, `x-authz-client`, `x-authz-meta`,
 ///   `x-authz-body` of the request body, and `x-envoy-auth-headers-to-remove: x-strip, x-authz-in`.
+///   With `flaky-<how>-<n>`, the first `n` tries of a request, which share its `x-request-id`, get
+///   instead the status `how`, a closed connection for `drop`, or the answer 600ms late for `wait`.
 /// - `/ws...`, for a request that asks to upgrade, depending on the path: `reject` gets 403, `426`
 ///   426 with upgrade headers, `ok` 200 with a body, `close` 101 then `bye` and a close,
 ///   `bad-accept` 101 with a wrong `sec-websocket-accept`, `never` nothing for two seconds, and
@@ -353,6 +355,29 @@ pub fn traces<'a>(reports: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
     .collect();
   traces.sort();
   traces
+}
+
+/// What a service that fails at first does with a request: for a path with a `flaky-<how>-<n>`
+/// part, the first `n` requests with `key` get `how`, and the ones after them what the path gets
+/// otherwise. A key is what the tries of one request share and no other request has, its request
+/// ID.
+pub(crate) fn flaky(path: &str, key: &str) -> Option<String> {
+  static SEEN: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+  let part = path.split("flaky-").nth(1)?;
+  let part = part.split(['/', '?']).next()?;
+  let (how, n) = part.rsplit_once('-')?;
+  let n: u32 = n.parse().ok()?;
+  let mut seen = SEEN.lock().unwrap();
+  let key = format!("{key} {path}");
+  let count = match seen.iter_mut().find(|(k, _)| *k == key) {
+    Some((_, count)) => count,
+    None => {
+      seen.push((key, 0));
+      &mut seen.last_mut().unwrap().1
+    },
+  };
+  *count += 1;
+  (*count <= n).then(|| how.to_string())
 }
 
 /// The responses of `/r/hedge/...`, for requests whose first try times out after 200ms.
@@ -687,7 +712,14 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
     }
     if let Some(authz_path) = path.strip_prefix("/authz") {
       let has = |s: &str| authz_path.contains(s);
-      let response = if has("deny") {
+      let request_id = header_value(&raw, "x-request-id").unwrap_or_default();
+      let flaky = flaky(authz_path, &request_id);
+      let response = if let Some(how) = flaky.as_deref().filter(|how| *how != "wait") {
+        if how == "drop" {
+          return;
+        }
+        format!("HTTP/1.1 {how} Flaky\r\ncontent-length: 5\r\n\r\nflaky")
+      } else if has("deny") {
         "HTTP/1.1 403 Forbidden\r\nx-authz-reason: denied\r\nx-authz-meta: d\r\nwww-authenticate: \
          Basic\r\nx-other: o\r\ncontent-length: 11\r\n\r\nnot allowed"
           .to_string()
@@ -700,6 +732,9 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       } else {
         if has("slow") {
           std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        if flaky.is_some() {
+          std::thread::sleep(std::time::Duration::from_millis(600));
         }
         format!(
           "HTTP/1.1 200 OK\r\nx-authz-up: up\r\nx-authz-append: a\r\nx-authz-client: \
@@ -4915,7 +4950,12 @@ http_filters:
         payload_in_metadata: remote
       r_unavailable:
         issuer: https://remote.example.com
-        remote_jwks: {{http_uri: {{uri: "http://jwks.example.com/degraded", cluster: backend, timeout: 1s}}}}
+        remote_jwks:
+          http_uri: {{uri: "http://jwks.example.com/degraded", cluster: backend, timeout: 1s}}
+          retry_policy:
+            num_retries: 2
+            retry_back_off: {{base_interval: 0.01s, max_interval: 0.02s}}
+            per_try_timeout: 0.5s
       r_invalid:
         issuer: https://remote.example.com
         remote_jwks: {{http_uri: {{uri: "http://jwks.example.com/jwks/invalid", cluster: backend, timeout: 1s}}}}
