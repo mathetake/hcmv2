@@ -346,7 +346,9 @@ fn advance(e: &mut Exchange, hold: bool) {
         Poll::Ready(Ok(r)) => {
           let mut rendered = format!("HTTP/2 {}\r\n", r.status().as_u16());
           for (k, v) in r.headers() {
-            rendered.push_str(&format!("{k}: {}\r\n", shown(k.as_str(), v)));
+            if let Some(shown) = shown(k.as_str(), v) {
+              rendered.push_str(&format!("{k}: {shown}\r\n"));
+            }
           }
           rendered.push_str("\r\n");
           *e = Exchange::Body {
@@ -388,7 +390,9 @@ fn advance(e: &mut Exchange, hold: bool) {
             };
             let mut done = format!("{rendered}{body}");
             for (k, v) in t.iter().flatten() {
-              done.push_str(&format!("\r\ntrailer {k}: {}", shown(k.as_str(), v)));
+              if let Some(shown) = shown(k.as_str(), v) {
+                done.push_str(&format!("\r\ntrailer {k}: {shown}"));
+              }
             }
             *e = Exchange::Done(done);
           },
@@ -408,8 +412,10 @@ fn advance(e: &mut Exchange, hold: bool) {
   }
 }
 
-fn shown(name: &str, v: &http::HeaderValue) -> String {
-  match name {
+/// The header as it is shown, with what differs from run to run masked, if it is shown.
+fn shown(name: &str, v: &http::HeaderValue) -> Option<String> {
+  let value = String::from_utf8_lossy(v.as_bytes()).into_owned();
+  Some(match name {
     "date" | "x-envoy-upstream-service-time" => "*".to_string(),
     // How long the bandwidth limit filter saw a body take, not how long it held it.
     _ if name.ends_with("bandwidth-request-delay-ms")
@@ -417,9 +423,11 @@ fn shown(name: &str, v: &http::HeaderValue) -> String {
     {
       "*".to_string()
     },
-    "x-request-id" => crate::masked_request_id(&String::from_utf8_lossy(v.as_bytes())),
-    _ => String::from_utf8_lossy(v.as_bytes()).into_owned(),
-  }
+    "x-request-id" => crate::masked_request_id(&value),
+    "set-cookie" => crate::oauth2_cookie(&crate::generated_cookie(&value))?,
+    "location" => crate::oauth2_location(&value),
+    _ => value,
+  })
 }
 
 fn render_error(e: &h2::Error) -> String {

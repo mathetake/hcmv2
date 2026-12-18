@@ -5545,6 +5545,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(retry_priority_cases())
     .chain(alternate_protocols_cache_cases())
     .chain(credential_injector_cases())
+    .chain(oauth2_cases())
     .chain(module_secret_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -13840,6 +13841,398 @@ fn module_secret_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       vec![(
         "module_subscribes_twice_to_a_secret",
         vec![read("/z/x/3"), Step::secret("both"), read("/z/x/3")],
+      )],
+    ),
+  ]
+}
+
+/// The cookies and state of OAuth2 flows and sessions, signed and encrypted as the filter of
+/// [`oauth2_cases`] does with its HMAC secret.
+mod oauth2 {
+  use base64::Engine as _;
+
+  pub const HMAC_SECRET: &str = "the-hmac-secret";
+  pub const FLOW: &str = hcm_v2_compat::OAUTH2_FLOW_ID;
+  pub const VERIFIER: &str = "the-code-verifier";
+
+  fn base64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+  }
+
+  fn base64_url(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+  }
+
+  fn hmac(message: &[u8]) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, HMAC_SECRET.as_bytes());
+    base64(ring::hmac::sign(&key, message).as_ref())
+  }
+
+  /// `plaintext` encrypted with AES-256-GCM under the SHA-256 of the secret, with a zero
+  /// initialization vector.
+  pub fn encrypted(plaintext: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, HMAC_SECRET.as_bytes());
+    let key = ring::aead::LessSafeKey::new(
+      ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, digest.as_ref()).unwrap(),
+    );
+    let mut sealed = plaintext.as_bytes().to_vec();
+    key
+      .seal_in_place_append_tag(
+        ring::aead::Nonce::assume_unique_for_key([0; 12]),
+        ring::aead::Aad::empty(),
+        &mut sealed,
+      )
+      .unwrap();
+    let mut combined = vec![0; 12];
+    combined.extend_from_slice(&sealed);
+    format!("gcm.{}", base64_url(&combined))
+  }
+
+  /// The CSRF token of the flow [`FLOW`].
+  pub fn csrf_token() -> String {
+    format!("{FLOW}.{}", hmac(FLOW.as_bytes()))
+  }
+
+  /// The state of the flow [`FLOW`] that goes back to `url`.
+  pub fn state(url: &str) -> String {
+    base64_url(
+      format!(
+        r#"{{"url":"{url}","csrf_token":"{}","flow_id":"{FLOW}"}}"#,
+        csrf_token()
+      )
+      .as_bytes(),
+    )
+  }
+
+  /// The cookies that the redirect of the flow [`FLOW`] set.
+  pub fn flow_cookies() -> String {
+    format!(
+      "OauthNonce.{FLOW}={}; CodeVerifier.{FLOW}={}",
+      csrf_token(),
+      encrypted(VERIFIER)
+    )
+  }
+
+  /// The cookies of a session of `example.com` whose tokens expire at `expires`, the refresh
+  /// token one when it is not empty.
+  pub fn session(expires: u64, refresh: &str) -> String {
+    let (access, id) = ("the-access", "the-id");
+    let signed = hmac(format!("example.com\n{expires}\n{access}\n{id}\n{refresh}").as_bytes());
+    let mut cookies = format!(
+      "OauthHMAC={signed}; OauthExpires={expires}; BearerToken={}; IdToken={}",
+      encrypted(access),
+      encrypted(id)
+    );
+    if !refresh.is_empty() {
+      cookies.push_str(&format!("; RefreshToken={}", encrypted(refresh)));
+    }
+    cookies
+  }
+
+  /// A time an hour from now, in seconds since the epoch.
+  pub fn in_an_hour() -> u64 {
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_secs()
+      + 3600
+  }
+}
+
+fn oauth2_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  use oauth2::*;
+  const TYPE: &str = "type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2";
+  const PER_ROUTE: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2PerRoute";
+  const SECRETS: &str = concat!(
+    "  - name: oauth_client\n    generic_secret: {secret: {inline_string: \"the client \
+     secret\"}}\n",
+    "  - name: oauth_hmac\n    generic_secret: {secret: {inline_string: \"the-hmac-secret\"}}",
+  );
+  // An OAuth2 configuration whose token endpoint is `token_path` of the backend, with `fields`,
+  // each ending with a comma, and `credentials` among its credentials, each starting with one.
+  let config_with = |token_path: &str, fields: &str, credentials: &str| {
+    format!(
+      "{{token_endpoint: {{cluster: backend, uri: \"http://backend{token_path}\", timeout: 3s}}, \
+       authorization_endpoint: \"https://auth.example.com/oauth/authorize?prompt=login\", \
+       redirect_uri: \"%REQ(:scheme)%://%REQ(:authority)%/callback\", redirect_path_matcher: \
+       {{path: {{exact: /callback}}}}, signout_path: {{path: {{exact: /signout}}}}, credentials: \
+       {{client_id: the-client, token_secret: {{name: oauth_client}}, hmac_secret: {{name: \
+       oauth_hmac}}{credentials}}}, auth_scopes: [user, openid], resources: [\"https://api.example.com/a b\"], \
+       pass_through_matcher: [{{name: x-pass, string_match: {{exact: \"1\"}}}}], \
+       deny_redirect_matcher: [{{name: x-requested-with, string_match: {{exact: \
+       XMLHttpRequest}}}}], {fields}}}"
+    )
+  };
+  let config = |token_path: &str, fields: &str| config_with(token_path, fields, "");
+  let filter = |config: String| {
+    format!(
+      "- {{name: envoy.filters.http.oauth2, typed_config: {{\"@type\": {TYPE}, config: \
+       {config}}}}}\n"
+    )
+  };
+  let additions = |filters: String| Additions {
+    filters: filters.leak(),
+    secrets: SECRETS,
+    runtime: "{envoy.reloadable_features.oauth2_use_gcm_encryption: true, \
+              envoy.reloadable_features.oauth2_legacy_cbc_decrypt_compat: false}",
+    ..Additions::default()
+  };
+  // Envoy's filter puts the cookies it changes in an order that differs from run to run.
+  let host = &format!("Host: example.com\r\n{OAUTH2_COOKIE_ORDER}: 1\r\n");
+  let at = |path: &str, headers: &str| req(path, &format!("{host}{headers}"));
+  let with_cookies = |path: &str, cookies: &str| at(path, &format!("Cookie: {cookies}\r\n"));
+  let callback = |query: &str, cookies: &str| with_cookies(&format!("/callback?{query}"), cookies);
+  let original = "http://example.com/original?a=1&b=2";
+  let state = state(original);
+  let code = format!("code=the-code&state={state}");
+  let session = session(in_an_hour(), "");
+  let lasting = |fields: &str| config("/oauth/token", fields);
+  // The filter without a configuration of its own, and routes under `/app/` with `config`, as
+  // Envoy Gateway configures them.
+  let empty =
+    format!("- {{name: envoy.filters.http.oauth2, typed_config: {{\"@type\": {TYPE}}}}}\n");
+  let by_route = |config: &str| -> &'static str {
+    format!(
+      "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    routes:\n    - \
+       match: {{prefix: \"/app/\"}}\n      route: {{cluster: backend}}\n      \
+       typed_per_filter_config:\n        envoy.filters.http.oauth2: {{\"@type\": {PER_ROUTE}, \
+       config: {config}}}\n    - match: {{prefix: \"/\"}}\n      route: {{cluster: backend}}\n"
+    )
+    .leak()
+  };
+  vec![
+    (
+      additions(filter(lasting(
+        "forward_bearer_token: true, stat_prefix: o, ",
+      ))),
+      vec![
+        (
+          "oauth2_redirects_to_the_authorization_server",
+          vec![
+            get("/original?a=1&b=2"),
+            at("/x", "X-Forwarded-Proto: http\r\n"),
+            with_cookies("/x", "OauthHMAC=forged; OauthExpires=99999999999; other=1"),
+            at("/x", "X-Requested-With: XMLHttpRequest\r\n"),
+          ],
+        ),
+        (
+          "oauth2_passes_requests_through",
+          vec![
+            at(
+              "/x",
+              "X-Pass: 1\r\nCookie: OauthHMAC=x; a=b\r\nAuthorization: mine\r\n",
+            ),
+            at(
+              "/x",
+              "X-Pass: 1\r\nx-envoy-oauth-status: forged\r\nx-envoy-oauth-failure-reason: \
+               forged\r\n",
+            ),
+          ],
+        ),
+        (
+          "oauth2_session_goes_on_with_its_tokens",
+          vec![
+            with_cookies("/x", &format!("a=1; {session}; b=2")),
+            at(
+              "/x",
+              &format!("Cookie: {session}\r\nAuthorization: Basic mine\r\n"),
+            ),
+            with_cookies(
+              "/x",
+              &format!("{session}; OauthNonce.{FLOW}=1; CodeVerifier=2; c=3"),
+            ),
+          ],
+        ),
+        (
+          "oauth2_session_that_expired_or_is_of_another_host",
+          vec![
+            with_cookies("/x", &oauth2::session(1000, "")),
+            req(
+              "/x",
+              &format!(
+                "Host: other.example.com\r\n{OAUTH2_COOKIE_ORDER}: 1\r\nCookie: {session}\r\n"
+              ),
+            ),
+          ],
+        ),
+        (
+          "oauth2_session_over_http2",
+          vec![Step::h2(vec![
+            H2Request::get("/x")
+              .header("cookie", &session)
+              .header(OAUTH2_COOKIE_ORDER, "1"),
+            H2Request::get("/y"),
+          ])],
+        ),
+        (
+          "oauth2_takes_the_callback",
+          vec![callback(&code, &flow_cookies())],
+        ),
+        (
+          "oauth2_rejects_callbacks",
+          vec![
+            callback("error=access_denied&state=x", &flow_cookies()),
+            callback(&format!("error=denied&{code}"), &flow_cookies()),
+            callback("code=1", &flow_cookies()),
+            callback("code=1&state=bm90IGpzb24", &flow_cookies()),
+            callback("code=1&state=e30", &flow_cookies()),
+            callback(&code, &format!("OauthNonce.{FLOW}=forged")),
+            callback(&code, &format!("OauthNonce.{FLOW}={}", csrf_token())),
+            callback(
+              &code,
+              &format!(
+                "OauthNonce.{FLOW}={}; CodeVerifier.{FLOW}=plain",
+                csrf_token()
+              ),
+            ),
+            callback(
+              &format!("code=1&state={}", oauth2::state("not a url")),
+              &flow_cookies(),
+            ),
+            callback(
+              &format!(
+                "code=1&state={}",
+                oauth2::state("http://example.com/callback?x")
+              ),
+              &format!("{}; {session}", flow_cookies()),
+            ),
+          ],
+        ),
+        (
+          "oauth2_sends_a_session_on_the_callback_path_back",
+          vec![callback(&code, &format!("{session}; {}", flow_cookies()))],
+        ),
+        (
+          "oauth2_signs_out",
+          vec![
+            get("/signout"),
+            with_cookies(
+              "/signout?x=1",
+              &format!("{session}; OauthNonce.abc=1; CodeVerifier.{FLOW}=2; OauthNonceX=3"),
+            ),
+          ],
+        ),
+        (
+          "oauth2_without_a_host",
+          vec![Step::new(b"GET /x HTTP/1.0\r\n\r\n")],
+        ),
+      ],
+    ),
+    (
+      additions(filter(lasting(
+        "use_refresh_token: true, stat_prefix: o, forward_bearer_token: true, \
+         default_refresh_token_expires_in: 100s, ",
+      ))),
+      vec![
+        (
+          "oauth2_refreshes_the_tokens",
+          vec![
+            with_cookies("/x", &oauth2::session(1000, "the-refresh")),
+            with_cookies(
+              "/x",
+              &format!("a=1; {}", oauth2::session(1000, "the-refresh")),
+            ),
+          ],
+        ),
+        (
+          "oauth2_takes_the_callback_with_a_refresh_token",
+          vec![callback(&code, &flow_cookies())],
+        ),
+      ],
+    ),
+    (
+      additions(filter(config(
+        "/oauth/token-error",
+        "use_refresh_token: true, stat_prefix: o, allow_failed_matcher: [{name: x-allow, \
+         present_match: true}], ",
+      ))),
+      vec![(
+        "oauth2_token_endpoint_fails",
+        vec![
+          callback(&code, &flow_cookies()),
+          at(
+            "/callback?x",
+            &format!("X-Allow: 1\r\nCookie: {}\r\n", flow_cookies()),
+          ),
+          with_cookies("/x", &oauth2::session(1000, "the-refresh")),
+          at(
+            "/x",
+            &format!(
+              "X-Allow: 1\r\nCookie: {}; a=1\r\n",
+              oauth2::session(1000, "the-refresh")
+            ),
+          ),
+          at(
+            "/x",
+            "X-Allow: 1\r\nCookie: OauthHMAC=1; BearerToken=2; c=3\r\n",
+          ),
+        ],
+      )],
+    ),
+    (
+      additions(filter(config("/oauth/token-lasting", "stat_prefix: o, "))),
+      vec![(
+        "oauth2_token_response_without_an_expiration",
+        vec![callback(&code, &flow_cookies())],
+      )],
+    ),
+    (
+      additions(filter(config(
+        "/oauth/token-big",
+        "stat_prefix: o, token_cookie_chunking: {max_cookie_size: 1024, max_chunks: 2}, ",
+      ))),
+      vec![(
+        "oauth2_token_too_big_for_its_cookies",
+        vec![callback(&code, &flow_cookies())],
+      )],
+    ),
+    (
+      additions(filter(config_with(
+        "/oauth/token",
+        "stat_prefix: o, token_cookie_chunking: {max_cookie_size: 512}, \
+         disable_id_token_set_cookie: true, cookie_configs: {bearer_token_cookie_config: \
+         {same_site: LAX, path: /app, partitioned: true}, oauth_nonce_cookie_config: {same_site: \
+         STRICT}}, ",
+        ", cookie_domain: example.com, cookie_names: {bearer_token: __Secure-Bearer}",
+      ))),
+      vec![(
+        "oauth2_cookies_with_their_settings",
+        vec![
+          callback(&code, &flow_cookies()),
+          get("/original"),
+          with_cookies("/signout", "__Secure-Bearer_chunks=3; __Secure-Bearer_0=a"),
+        ],
+      )],
+    ),
+    (
+      Additions {
+        routes: by_route(&lasting("stat_prefix: compat_oauth, ")),
+        ..additions(empty.clone())
+      },
+      vec![(
+        "oauth2_by_route",
+        vec![
+          get("/app/x"),
+          with_cookies("/app/x", &session),
+          get("/other"),
+          callback(&code, &flow_cookies()),
+        ],
+      )],
+    ),
+    (
+      Additions {
+        routes: by_route(&lasting("stat_prefix: rds_oauth, ")),
+        rds: true,
+        ..additions(empty)
+      },
+      vec![(
+        "oauth2_by_route_over_rds",
+        vec![
+          get("/app/x"),
+          with_cookies("/app/x", &session),
+          get("/other"),
+        ],
       )],
     ),
   ]

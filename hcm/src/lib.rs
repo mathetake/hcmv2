@@ -144,6 +144,7 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
         }
       }
       c.secrets = std::mem::take(&mut env.secrets);
+      c.secret_handle = Some(Box::new(env.config.generic_secrets()));
       let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || scheduler.commit(RUNTIME_EVENT));
       runtime::on_stale(&wake);
       c.runtime_wake = Some(wake);
@@ -242,6 +243,19 @@ struct HcmConfig {
   rds: Option<(config::Rds, String)>,
   /// The generic secrets that the filters subscribed to, by the IDs of their subscriptions.
   secrets: Vec<(u64, Arc<secret::GenericSecret>)>,
+  /// Subscribes to the generic secrets of the route configurations that come over RDS.
+  secret_handle: Option<Box<dyn EnvoyNetworkFilterConfigSecrets>>,
+  /// The generic secrets that route configurations from RDS subscribed to.
+  route_secrets: std::sync::Mutex<Vec<RouteSecret>>,
+}
+
+/// A generic secret that a route configuration from RDS subscribed to, which the configurations
+/// that name the same secret share until none has it.
+struct RouteSecret {
+  id: u64,
+  /// The serialized `SdsSecretConfig`.
+  config: Vec<u8>,
+  secret: Arc<secret::GenericSecret>,
 }
 
 impl HcmConfig {
@@ -356,6 +370,8 @@ impl HcmConfig {
         .rds
         .map(|rds| (rds, format!("http.{}.", config.stat_prefix))),
       secrets: Vec::new(),
+      secret_handle: None,
+      route_secrets: Default::default(),
     })
   }
 }
@@ -364,7 +380,13 @@ impl HcmConfig {
   /// `RdsRouteConfigSubscription::onConfigUpdate`: streams that start afterwards route with the
   /// new configuration.
   fn update_routes(&self, name: &str, route_configuration: &[u8], version: &str) -> bool {
-    match route_table(route_configuration) {
+    let mut env = RouteEnv {
+      handle: self.secret_handle.as_deref(),
+      secrets: &self.route_secrets,
+      events: self.events.clone(),
+    };
+    let table = config_env::scoped(&mut env, || route_table(route_configuration));
+    let accepted = match table {
       Ok(table) => {
         envoy_log_debug!("hcm_v2 loads route configuration '{name}' version '{version}'");
         self.shared.routes.replace(table);
@@ -374,7 +396,104 @@ impl HcmConfig {
         envoy_log_warn!("hcm_v2 rejects route configuration '{name}' version '{version}': {e}");
         false
       },
+    };
+    self.release_route_secrets();
+    accepted
+  }
+
+  /// Ends the subscriptions of the generic secrets that no route configuration has any longer.
+  fn release_route_secrets(&self) {
+    let mut secrets = self.route_secrets.lock().unwrap_or_else(|e| e.into_inner());
+    secrets.retain(|s| {
+      let used = Arc::strong_count(&s.secret) > 1;
+      if !used {
+        if let Some(handle) = &self.secret_handle {
+          handle.unsubscribe(s.id);
+        }
+      }
+      used
+    });
+  }
+
+  /// Takes the generic secret of the subscription `id` as Envoy has it now.
+  fn update_secret(&self, id: u64, secret: &[u8]) {
+    if let Some(s) = self.subscribed_secret(id) {
+      if !s.update(secret) {
+        envoy_log_warn!("hcm_v2 cannot read the generic secret of subscription {id}");
+      }
     }
+  }
+
+  /// The generic secret of the subscription `id`.
+  fn subscribed_secret(&self, id: u64) -> Option<Arc<secret::GenericSecret>> {
+    if let Some((_, s)) = self.secrets.iter().find(|(i, _)| *i == id) {
+      return Some(s.clone());
+    }
+    let secrets = self.route_secrets.lock().unwrap_or_else(|e| e.into_inner());
+    secrets
+      .iter()
+      .find(|s| s.id == id)
+      .map(|s| s.secret.clone())
+  }
+}
+
+/// What the route configurations from RDS reach of the configuration once Envoy created it: they
+/// define no stats, and subscribe to the generic secrets they name with the handle the
+/// configuration kept, sharing the subscription of a secret one subscribed to before.
+struct RouteEnv<'a> {
+  handle: Option<&'a dyn EnvoyNetworkFilterConfigSecrets>,
+  secrets: &'a std::sync::Mutex<Vec<RouteSecret>>,
+  events: Option<Arc<config_env::ConfigEvents>>,
+}
+
+impl config_env::ConfigEnv for RouteEnv<'_> {
+  fn define_metric(
+    &mut self,
+    _kind: metrics::Kind,
+    _name: &str,
+  ) -> Result<usize, abi::envoy_dynamic_module_type_metrics_result> {
+    Err(abi::envoy_dynamic_module_type_metrics_result::Frozen)
+  }
+
+  fn define_root_metric(
+    &mut self,
+    _kind: metrics::Kind,
+    _name: &str,
+  ) -> Result<usize, abi::envoy_dynamic_module_type_metrics_result> {
+    Err(abi::envoy_dynamic_module_type_metrics_result::Frozen)
+  }
+
+  fn update_metric(
+    &mut self,
+    _id: usize,
+    _update: metrics::Update,
+  ) -> abi::envoy_dynamic_module_type_metrics_result {
+    abi::envoy_dynamic_module_type_metrics_result::MetricNotFound
+  }
+
+  fn load_shed_point(&mut self, _name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>> {
+    None
+  }
+
+  fn events(&self) -> Option<Arc<config_env::ConfigEvents>> {
+    self.events.clone()
+  }
+
+  fn generic_secret(&mut self, sds_secret_config: &[u8]) -> Option<Arc<secret::GenericSecret>> {
+    let lock = || self.secrets.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = lock().iter().find(|s| s.config == sds_secret_config) {
+      return Some(s.secret.clone());
+    }
+    // Not locked while Envoy subscribes, which may tell the configuration of the secret.
+    let (id, now) = self.handle?.subscribe(sds_secret_config)?;
+    let secret = Arc::new(secret::GenericSecret::default());
+    secret.update(&now);
+    lock().push(RouteSecret {
+      id,
+      config: sds_secret_config.to_vec(),
+      secret: secret.clone(),
+    });
+    Some(secret)
   }
 }
 
@@ -453,11 +572,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
   }
 
   fn on_generic_secret(&self, subscription_id: u64, secret: &[u8]) {
-    if let Some((_, s)) = self.secrets.iter().find(|(id, _)| *id == subscription_id) {
-      if !s.update(secret) {
-        envoy_log_warn!("hcm_v2 cannot read the generic secret of subscription {subscription_id}");
-      }
-    }
+    self.update_secret(subscription_id, secret);
   }
 
   fn on_config_scheduled(&self, event_id: u64) {
@@ -2293,6 +2408,151 @@ mod tests {
       &[b"x-new".to_vec()]
     );
     assert!(empty.internal_only_headers().is_empty());
+  }
+
+  /// The generic secrets `token`, `hmac` and `other`, with the subscription IDs 1, 2 and 3 and
+  /// their names as their values: a handle that records what it is asked.
+  #[derive(Clone, Default)]
+  struct FakeSecrets(Arc<std::sync::Mutex<Vec<String>>>);
+
+  impl EnvoyNetworkFilterConfigSecrets for FakeSecrets {
+    fn subscribe(&self, sds_secret_config: &[u8]) -> Option<(u64, Vec<u8>)> {
+      use envoy_types::pb::envoy::config::core::v3::data_source::Specifier;
+      use envoy_types::pb::envoy::config::core::v3::DataSource;
+      use envoy_types::pb::envoy::extensions::transport_sockets::tls::v3 as tls;
+      let name = tls::SdsSecretConfig::decode(sds_secret_config)
+        .unwrap()
+        .name;
+      let mut log = self.0.lock().unwrap();
+      log.push(format!("subscribe {name}"));
+      let secret = with(|s: &mut tls::GenericSecret| {
+        s.secret = Some(with(|d: &mut DataSource| {
+          d.specifier = Some(Specifier::InlineString(name.clone()))
+        }))
+      });
+      let id = match name.as_str() {
+        "token" => 1,
+        "hmac" => 2,
+        "other" => 3,
+        _ => return None,
+      };
+      Some((id, secret.encode_to_vec()))
+    }
+
+    fn unsubscribe(&self, subscription_id: u64) {
+      self
+        .0
+        .lock()
+        .unwrap()
+        .push(format!("unsubscribe {subscription_id}"));
+    }
+  }
+
+  /// A route configuration whose one route has an OAuth2 configuration with the token secret
+  /// `token`.
+  fn oauth2_routes(token: &str) -> Vec<u8> {
+    use envoy_types::pb::envoy::config::core::v3::http_uri::HttpUpstreamType;
+    use envoy_types::pb::envoy::config::core::v3::HttpUri;
+    use envoy_types::pb::envoy::extensions::filters::http::oauth2::v3 as oauth2;
+    use envoy_types::pb::envoy::extensions::transport_sockets::tls::v3::SdsSecretConfig;
+    use envoy_types::pb::envoy::r#type::matcher::v3::path_matcher::Rule;
+    use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
+    use envoy_types::pb::envoy::r#type::matcher::v3::{PathMatcher, StringMatcher};
+    use oauth2::o_auth2_credentials::TokenFormation;
+    use oauth2::{OAuth2Config, OAuth2Credentials, OAuth2PerRoute};
+    let path = |p: &str| {
+      Some(with(|m: &mut PathMatcher| {
+        m.rule = Some(Rule::Path(with(|s: &mut StringMatcher| {
+          s.match_pattern = Some(MatchPattern::Exact(p.to_string()))
+        })))
+      }))
+    };
+    let sds = |name: &str| with(|s: &mut SdsSecretConfig| s.name = name.to_string());
+    let oauth = with(|o: &mut OAuth2PerRoute| {
+      o.config = Some(with(|c: &mut OAuth2Config| {
+        c.token_endpoint = Some(with(|u: &mut HttpUri| {
+          u.uri = "https://auth/token".to_string();
+          u.http_upstream_type = Some(HttpUpstreamType::Cluster("auth".to_string()));
+          u.timeout = Some(Default::default());
+        }));
+        c.authorization_endpoint = "https://auth/authorize".to_string();
+        c.redirect_uri = "https://app/callback".to_string();
+        c.redirect_path_matcher = path("/callback");
+        c.signout_path = path("/signout");
+        c.credentials = Some(with(|cr: &mut OAuth2Credentials| {
+          cr.client_id = "client".to_string();
+          cr.token_secret = Some(sds(token));
+          cr.token_formation = Some(TokenFormation::HmacSecret(sds("hmac")));
+        }));
+      }));
+    });
+    let route = with(|r: &mut Route| {
+      r.r#match = Some(with(|m: &mut RouteMatch| {
+        m.path_specifier = Some(PathSpecifier::Prefix("/".to_string()));
+      }));
+      r.action = Some(Action::Route(with(|a: &mut RouteAction| {
+        a.cluster_specifier = Some(ClusterSpecifier::Cluster("backend".to_string()));
+      })));
+      r.typed_per_filter_config.insert(
+        "oauth".to_string(),
+        with(|a: &mut Any| {
+          a.type_url = filters::oauth2::ROUTE_TYPE_URL.to_string();
+          a.value = oauth.encode_to_vec();
+        }),
+      );
+    });
+    with(|rc: &mut RouteConfiguration| {
+      rc.virtual_hosts = vec![with(|vh: &mut VirtualHost| {
+        vh.domains = vec!["*".to_string()];
+        vh.routes = vec![route];
+      })];
+    })
+    .encode_to_vec()
+  }
+
+  fn sds(name: &str) -> Vec<u8> {
+    use envoy_types::pb::envoy::extensions::transport_sockets::tls::v3::SdsSecretConfig;
+    with(|s: &mut SdsSecretConfig| s.name = name.to_string()).encode_to_vec()
+  }
+
+  #[test]
+  fn route_configurations_from_rds_subscribe_to_their_secrets() {
+    let mut c = HcmConfig::new(&hcm(vec![]), &Default::default()).unwrap();
+    let secrets = FakeSecrets::default();
+    c.secret_handle = Some(Box::new(secrets.clone()));
+    let log = || std::mem::take(&mut *secrets.0.lock().unwrap());
+    let value = |id: u64| c.subscribed_secret(id).map(|s| s.get().secret.clone());
+
+    assert!(c.update_routes("routes", &oauth2_routes("token"), "1"));
+    assert_eq!(log(), ["subscribe token", "subscribe hmac"]);
+    assert_eq!(value(1).unwrap(), b"token");
+    assert_eq!(value(2).unwrap(), b"hmac");
+    // Envoy tells the configuration of a secret it gets.
+    let updated = FakeSecrets::default().subscribe(&sds("other")).unwrap().1;
+    c.update_secret(2, &updated);
+    assert_eq!(value(2).unwrap(), b"other");
+
+    // The next configuration shares the subscriptions of the secrets it names, and the ones it
+    // no longer names end.
+    assert!(c.update_routes("routes", &oauth2_routes("other"), "2"));
+    assert_eq!(log(), ["subscribe other", "unsubscribe 1"]);
+    assert!(value(1).is_none());
+    assert_eq!(value(2).unwrap(), b"other");
+
+    // A configuration that cannot subscribe is rejected, and keeps nothing it subscribed to.
+    assert!(!c.update_routes("routes", &oauth2_routes("missing"), "3"));
+    assert_eq!(log(), ["subscribe missing"]);
+    assert!(c.update_routes("routes", &hcm_routes(), "4"));
+    assert_eq!(log(), ["unsubscribe 2", "unsubscribe 3"]);
+    assert!(value(2).is_none());
+  }
+
+  fn hcm_routes() -> Vec<u8> {
+    let config = HttpConnectionManager::decode(&hcm(vec![])[..]).unwrap();
+    match config.route_specifier {
+      Some(RouteSpecifier::RouteConfig(rc)) => rc.encode_to_vec(),
+      _ => unreachable!(),
+    }
   }
 
   #[test]

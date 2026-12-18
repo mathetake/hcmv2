@@ -710,6 +710,50 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       }
       continue;
     }
+    // `/oauth/token` is an OAuth2 token endpoint, whose tokens `-...` after it in the path names:
+    // `-error` gets a 500, `-text` a body that is not JSON, `-lasting` tokens without an
+    // expiration, and `-big` an access token too big for the cookies it may take.
+    if let Some(token_path) = path.strip_prefix("/oauth/token") {
+      let has = |s: &str| token_path.contains(s);
+      let (status, body) = if has("error") {
+        (
+          "500 Internal Server Error",
+          "token endpoint down".to_string(),
+        )
+      } else if has("text") {
+        ("200 OK", "access_token=not-json".to_string())
+      } else if has("lasting") {
+        ("200 OK", r#"{"access_token":"lasting-access"}"#.to_string())
+      } else if has("big") {
+        (
+          "200 OK",
+          format!(
+            r#"{{"access_token":"{}","expires_in":600}}"#,
+            "b".repeat(6000)
+          ),
+        )
+      } else {
+        let grant = if String::from_utf8_lossy(&body).contains("grant_type=refresh_token") {
+          "refreshed"
+        } else {
+          "granted"
+        };
+        (
+          "200 OK",
+          format!(
+            r#"{{"access_token":"{grant}-access","id_token":"{grant}-id","refresh_token":"{grant}-refresh","expires_in":600,"token_type":"Bearer"}}"#
+          ),
+        )
+      };
+      let response = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+      );
+      if conn.write_all(response.as_bytes()).is_err() || close {
+        return;
+      }
+      continue;
+    }
     if let Some(authz_path) = path.strip_prefix("/authz") {
       let has = |s: &str| authz_path.contains(s);
       let request_id = header_value(&raw, "x-request-id").unwrap_or_default();
@@ -5890,7 +5934,11 @@ fn read_response(
             "date" | "x-envoy-upstream-service-time" => "*".to_string(),
             "x-request-id" => masked_request_id(&value),
             // A cookie a hash policy generates hashes the connection's addresses.
-            "set-cookie" => generated_cookie(&value),
+            "set-cookie" => match oauth2_cookie(&generated_cookie(&value)) {
+              Some(cookie) => cookie,
+              None => continue,
+            },
+            "location" => oauth2_location(&value),
             _ => value,
           };
           rendered.push_str(&format!("{}: {shown}\r\n", h.name));
@@ -6015,23 +6063,70 @@ fn mask_durations(line: &str) -> String {
   out
 }
 
-/// [`generated_cookie`] for the `set-cookie` headers in a recorder line, where quotes are escaped.
+/// [`generated_cookie`], [`oauth2_cookie`] and [`oauth2_location`] for the headers in a recorder
+/// line, where quotes are escaped and headers are separated by `, `.
 fn mask_traced_cookies(line: &str) -> String {
+  // Where the header whose value starts at `from` ends: at the `, ` before the next header, or at
+  // the `]` that ends the headers.
+  let value_end = |text: &str, from: usize| {
+    let mut i = from;
+    while i < text.len() {
+      let rest = &text[i ..];
+      if rest.starts_with(']') {
+        return i;
+      }
+      if let Some(next) = rest.strip_prefix(", ") {
+        let name = next.find(": ").map(|n| &next[.. n]).filter(|n| {
+          !n.is_empty()
+            && n
+              .bytes()
+              .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b':')
+        });
+        if name.is_some() {
+          return i;
+        }
+      }
+      i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    text.len()
+  };
   let mut out = String::new();
   let mut rest = line;
-  while let Some(i) = rest.find("set-cookie: ") {
+  loop {
+    let found = ["set-cookie: ", "location: "]
+      .iter()
+      .filter_map(|name| Some((rest.find(name)?, *name)))
+      .min();
+    let Some((i, name)) = found else { break };
     let (head, tail) = rest.split_at(i);
-    out.push_str(head);
-    let end = tail.find(", ").unwrap_or(tail.len());
-    let unescaped = tail[.. end].replace("\\\"", "\"");
-    out.push_str(&generated_cookie(&unescaped).replace('"', "\\\""));
+    let end = value_end(tail, name.len());
+    let value = tail[name.len() .. end].replace("\\\"", "\"");
+    let masked = match name {
+      "location: " => Some(oauth2_location(&value)),
+      _ => oauth2_cookie(&generated_cookie(&value)),
+    };
     rest = &tail[end ..];
+    match masked {
+      Some(masked) => {
+        out.push_str(head);
+        out.push_str(name);
+        out.push_str(&masked.replace('"', "\\\""));
+      },
+      // The header is left out with the separator before it, or after it if it is the first.
+      None => match head.strip_suffix(", ") {
+        Some(head) => out.push_str(head),
+        None => {
+          out.push_str(head);
+          rest = rest.strip_prefix(", ").unwrap_or(rest);
+        },
+      },
+    }
   }
   out.push_str(rest);
   out
 }
 
-fn generated_cookie(value: &str) -> String {
+pub(crate) fn generated_cookie(value: &str) -> String {
   match value.split_once("=\"") {
     Some((name, rest))
       if rest.len() > 17
@@ -6042,6 +6137,98 @@ fn generated_cookie(value: &str) -> String {
     },
     _ => value.to_string(),
   }
+}
+
+/// A request header that has [`normalize_request`] sort the cookies of the request, which the
+/// OAuth2 filter of Envoy puts in an order that differs from run to run.
+pub const OAUTH2_COOKIE_ORDER: &str = "x-cookies-in-any-order";
+
+/// The ID of the OAuth2 flows that the cases start themselves, which [`oauth2_cookie`] shows.
+pub const OAUTH2_FLOW_ID: &str = "0123456789abcdef";
+
+/// An OAuth2 filter's `set-cookie` with what differs from run to run masked: the ID of a flow it
+/// starts, what it encrypts or signs, and when its tokens expire. `None` for the nonce and code
+/// verifier cookies without a flow ID, which Envoy still sets for filters of older versions and
+/// HCM v2 does not.
+pub(crate) fn oauth2_cookie(value: &str) -> Option<String> {
+  let Some((name, rest)) = value.split_once('=') else {
+    return Some(value.to_string());
+  };
+  if name == "OauthNonce" || name == "CodeVerifier" {
+    return None;
+  }
+  let (cookie, attributes) = rest.split_at(rest.find(';').unwrap_or(rest.len()));
+  let flow = |base: &str| {
+    name
+      .strip_prefix(base)
+      .and_then(|n| n.strip_prefix('.'))
+      .filter(|id| id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+      .filter(|id| *id != OAUTH2_FLOW_ID)
+      .map(|_| format!("{base}.*"))
+  };
+  let token_chunk = |base: &str| {
+    name
+      .strip_prefix(base)
+      .and_then(|n| n.strip_prefix('_'))
+      .is_some_and(|i| i.bytes().all(|c| c.is_ascii_digit()))
+  };
+  let masked_name = flow("OauthNonce").or_else(|| flow("CodeVerifier"));
+  let cookie = if cookie == "deleted" {
+    cookie
+  } else if masked_name.is_some()
+    || cookie.starts_with("gcm.")
+    || name == "OauthHMAC"
+    || name == "OauthExpires"
+    || ["BearerToken", "IdToken", "RefreshToken", "__Secure-Bearer"]
+      .iter()
+      .any(|base| token_chunk(base))
+  {
+    "*"
+  } else {
+    cookie
+  };
+  Some(format!(
+    "{}={cookie}{attributes}",
+    masked_name.as_deref().unwrap_or(name)
+  ))
+}
+
+/// The `location` of an OAuth2 filter's redirect to its authorization server with what differs
+/// from run to run masked: the code challenge, and the CSRF token and flow ID of the state, which
+/// is shown as the JSON it encodes.
+pub(crate) fn oauth2_location(value: &str) -> String {
+  let Some((url, query)) = value.split_once('?') else {
+    return value.to_string();
+  };
+  if !query.contains("code_challenge=") {
+    return value.to_string();
+  }
+  let params: Vec<String> = query
+    .split('&')
+    .map(|param| match param.split_once('=') {
+      Some(("code_challenge", _)) => "code_challenge=*".to_string(),
+      Some(("state", state)) => {
+        use base64::Engine;
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+          .decode(state)
+          .ok()
+          .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok());
+        match decoded {
+          Some(serde_json::Value::Object(mut fields)) => {
+            for key in ["csrf_token", "flow_id"] {
+              if let Some(v) = fields.get_mut(key) {
+                *v = serde_json::Value::String("*".to_string());
+              }
+            }
+            format!("state={}", serde_json::Value::Object(fields))
+          },
+          _ => param.to_string(),
+        }
+      },
+      _ => param.to_string(),
+    })
+    .collect();
+  format!("{url}?{}", params.join("&"))
 }
 
 /// A request ID, which differs from run to run, with only the trace reason a UUID carries: `*` and
@@ -6064,6 +6251,13 @@ pub fn normalize_request(raw: &[u8]) -> String {
       .unwrap_or(lines.len());
     lines[1 .. end].sort_unstable();
   }
+  // The OAuth2 filter of Envoy rebuilds the cookies of a request in the order of a hash map; the
+  // cases that mark their requests have them sorted.
+  let sorted_cookies = text.split("\r\n").any(|line| {
+    line
+      .to_ascii_lowercase()
+      .starts_with(&format!("{OAUTH2_COOKIE_ORDER}:"))
+  });
   // A retry's timeout is what is left of the route timeout, which depends on timing.
   let retry = text.split("\r\n").any(|line| {
     line
@@ -6085,6 +6279,10 @@ pub fn normalize_request(raw: &[u8]) -> String {
       } else if lower.starts_with("sec-websocket-key:") && !line.ends_with(CLIENT_WEBSOCKET_KEY) {
         // A key Envoy generated.
         format!("{}: *", &line[.. "sec-websocket-key".len()])
+      } else if sorted_cookies && lower.starts_with("cookie:") {
+        let mut cookies: Vec<&str> = line["cookie:".len() ..].trim().split("; ").collect();
+        cookies.sort_unstable();
+        format!("{}: {}", &line[.. "cookie".len()], cookies.join("; "))
       } else if retry && lower.starts_with("x-envoy-expected-rq-timeout-ms:") {
         format!("{}: *", &line[.. "x-envoy-expected-rq-timeout-ms".len()])
       } else {

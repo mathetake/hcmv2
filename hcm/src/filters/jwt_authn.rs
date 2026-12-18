@@ -2,7 +2,7 @@
 //! that the providers of their requirement verify.
 
 mod jwks;
-mod jwt;
+pub(crate) mod jwt;
 #[cfg(test)]
 mod tests;
 mod verifier;
