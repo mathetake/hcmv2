@@ -133,14 +133,14 @@ pub struct Network<'a> {
   pub certificates: Option<&'a Certificates>,
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 enum Address {
   Local,
   Remote,
   DirectRemote,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Debug)]
 enum Input {
   /// `HttpRequestHeaderMatchInput`, by the lowercased header name.
   Header(Vec<u8>),
@@ -172,6 +172,29 @@ enum Input {
   Trailer,
   /// `HttpAttributesCelMatchInput`: the stream's attributes, which only a CEL matcher reads.
   Cel,
+}
+
+/// An HTTP input on its own, as a rate limit action takes one: what it reads of a request, which
+/// has no response yet.
+#[derive(Debug)]
+pub struct RequestInput(Input);
+
+impl RequestInput {
+  /// The input of `config`, of those a tree of the connection's inputs takes.
+  pub fn new(config: &TypedExtensionConfig) -> Result<Self, String> {
+    if typed_value(config).0.is_empty() {
+      return Err(unknown_extension(config));
+    }
+    data_input(config, Inputs::Connection).map(Self)
+  }
+
+  /// `DataInputGetResult::stringData`: the input's value, if it is available and a string.
+  pub fn value<'a>(&'a self, data: Data<'a>) -> Option<Cow<'a, [u8]>> {
+    if self.0.unavailable(data) {
+      return None;
+    }
+    self.0.value(data)
+  }
 }
 
 /// `Utility::getResponseStatusOrNullopt`.

@@ -3353,6 +3353,39 @@ const ROUTE_CONFIG: &str = r#"route_config:
         rls:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+    - match: {prefix: "/gr/ext"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rls:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
+          rate_limits:
+          - actions:
+            - {generic_key: {descriptor_value: "0"}}
+            - extension: {name: e, typed_config: {"@type": type.googleapis.com/envoy.extensions.rate_limit_descriptors.expr.v3.Descriptor, descriptor_key: call, text: "request.method + ' ' + request.path"}}
+          - actions:
+            - {generic_key: {descriptor_value: "1"}}
+            - extension: {name: e, typed_config: {"@type": type.googleapis.com/envoy.extensions.rate_limit_descriptors.expr.v3.Descriptor, descriptor_key: size, text: "size(request.headers)"}}
+          - actions:
+            - {generic_key: {descriptor_value: "2"}}
+            - extension: {name: e, typed_config: {"@type": type.googleapis.com/envoy.extensions.rate_limit_descriptors.expr.v3.Descriptor, descriptor_key: missing, skip_if_error: true, text: "request.headers['x-none']"}}
+          - actions:
+            - {generic_key: {descriptor_value: "3"}}
+            - extension: {name: user, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: x-user}}
+          - actions:
+            - {generic_key: {descriptor_value: "4"}}
+            - extension: {name: source, typed_config: {"@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceIPInput}}
+          - actions:
+            - {generic_key: {descriptor_value: "5"}}
+            - extension: {name: e, typed_config: {"@type": type.googleapis.com/envoy.extensions.rate_limit_descriptors.expr.v3.Descriptor, descriptor_key: dropped, text: "request.headers['x-none']"}}
+          - actions:
+            - {generic_key: {descriptor_value: "6"}}
+            - extension: {name: empty, typed_config: {"@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput, header_name: x-empty}}
+          - actions:
+            - {generic_key: {descriptor_value: "7"}}
+            - extension: {name: e, typed_config: {"@type": type.googleapis.com/envoy.extensions.rate_limit_descriptors.expr.v3.Descriptor, descriptor_key: bytes, text: "b'\\x01z'"}}
+          - actions:
+            - {generic_key: {descriptor_value: "8"}}
+            - extension: {name: e, typed_config: {"@type": type.googleapis.com/envoy.extensions.rate_limit_descriptors.expr.v3.Descriptor, descriptor_key: dbl, text: "2.5 * 2.0"}}
     - match: {prefix: "/gr/done"}
       route: {cluster: backend}
       typed_per_filter_config:

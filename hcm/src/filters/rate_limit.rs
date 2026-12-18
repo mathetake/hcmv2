@@ -203,6 +203,18 @@ enum Action {
     default: String,
     condition: Condition,
   },
+  /// The `envoy.rate_limit_descriptors.expr` extension: the printed value of a CEL expression of
+  /// the request.
+  Expr {
+    key: String,
+    program: crate::cel::Program,
+    skip_if_error: bool,
+  },
+  /// `MatchInputRateLimitDescriptor`: an extension that is an HTTP input, under its name.
+  Input {
+    key: String,
+    input: crate::router::match_tree::RequestInput,
+  },
 }
 
 /// The outcome of an action: `None` fails the descriptor, `Some(None)` adds no entry.
@@ -306,8 +318,77 @@ impl Action {
           None
         }
       },
+      // The expression reads the request's headers and the stream, never the response.
+      Action::Expr {
+        key,
+        program,
+        skip_if_error,
+      } => match crate::cel::export::print(&program.evaluate(&r.context())) {
+        Some(v) => entry(key, v),
+        None => skip_if_error.then_some(None),
+      },
+      Action::Input { key, input } => {
+        let info = &r.info;
+        let network = crate::router::match_tree::Network {
+          local: info.local,
+          remote: info.remote,
+          direct_remote: info.direct_remote,
+          server_name: info.requested_server_name,
+          dynamic_metadata: info.dynamic_metadata.unwrap_or(metadata::empty()),
+          certificates: info.certificates,
+        };
+        let v = input.value(crate::router::match_tree::Data {
+          headers: r.headers,
+          filter_state: info.filter_state,
+          network: Some(&network),
+          response: None,
+          request_missing: false,
+          stream: Some(info),
+        })?;
+        match v.is_empty() {
+          true => Some(None),
+          false => entry(key, v.into_owned()),
+        }
+      },
     }
   }
+}
+
+/// `ExprDescriptorFactory::createDescriptorProducerFromProto`.
+fn expr_action(
+  e: &envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig,
+) -> Result<Action, String> {
+  use envoy_types::pb::envoy::extensions::rate_limit_descriptors::expr::v3 as expr_v3;
+  use expr_v3::descriptor::ExprSpecifier;
+  use expr_v3::Descriptor as ExprDescriptor;
+  use prost::Message;
+  const M: &str = "Descriptor";
+  let d = ExprDescriptor::decode(e.typed_config.as_ref().map_or(&[][..], |a| &a.value[..]))
+    .map_err(|e| e.to_string())?;
+  min_len(M, "DescriptorKey", &d.descriptor_key)?;
+  let program = match d.expr_specifier.as_ref() {
+    Some(ExprSpecifier::Text(text)) => {
+      min_len(M, "Text", text.as_str())?;
+      let tree = crate::cel::parser::parse(text.as_str())
+        .map_err(|e| format!("Unable to parse descriptor expression: {e}"))?;
+      crate::cel::Program::new(&tree, crate::cel::Options::default())
+    },
+    Some(ExprSpecifier::Parsed(parsed)) => Message::decode(&parsed.encode_to_vec()[..])
+      .map_err(|_| "Failed to convert to cel::expr expression.".to_string())
+      .and_then(|e| crate::cel::ast::Expr::from_proto(&e))
+      .and_then(|e| crate::cel::Program::new(&e, crate::cel::Options::default())),
+    _ => {
+      return Err(
+        "Rate limit descriptor extension failed: expression specifier is not set".to_string(),
+      )
+    },
+  }
+  .map_err(|e| format!("failed to create an expression: {e}"))?;
+  Ok(Action::Expr {
+    key: d.descriptor_key,
+    program,
+    skip_if_error: d.skip_if_error,
+  })
 }
 
 #[derive(Debug)]
@@ -557,10 +638,21 @@ fn action(
       }
     },
     ActionSpecifier::Extension(e) => {
-      return Err(format!(
-        "rate limit action extension '{}' is not supported",
-        e.name
-      ))
+      let type_url = e.typed_config.as_ref().map_or("", |a| a.type_url.as_str());
+      if type_url
+        == "type.googleapis.com/envoy.extensions.rate_limit_descriptors.expr.v3.Descriptor"
+      {
+        expr_action(e)?
+      } else {
+        // Without a descriptor extension of its type, the extension is an HTTP input.
+        let mut input = envoy_types::pb::xds::core::v3::TypedExtensionConfig::default();
+        input.name.clone_from(&e.name);
+        input.typed_config.clone_from(&e.typed_config);
+        Action::Input {
+          key: e.name.clone(),
+          input: crate::router::match_tree::RequestInput::new(&input)?,
+        }
+      }
     },
     ActionSpecifier::QueryParameterValueMatch(q) => {
       const M: &str = "RateLimit_Action_QueryParameterValueMatch";
@@ -969,6 +1061,88 @@ mod tests {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect(),
     )
+  }
+
+  use envoy_types::pb::envoy::extensions::rate_limit_descriptors::expr::v3 as expr_v3;
+  use expr_v3::descriptor::ExprSpecifier;
+  use expr_v3::Descriptor as ExprDescriptor;
+
+  /// An `extension` action named `name` of `config`.
+  fn extension<M: prost::Name + prost::Message>(
+    name: &str,
+    config: &M,
+  ) -> envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig {
+    with(
+      |t: &mut envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig| {
+        t.name = name.to_string();
+        t.typed_config = Some(with(|a: &mut envoy_types::pb::google::protobuf::Any| {
+          a.type_url = M::type_url();
+          a.value = config.encode_to_vec();
+        }));
+      },
+    )
+  }
+
+  fn expr(key: &str, text: &str, skip_if_error: bool) -> ActionSpecifier {
+    ActionSpecifier::Extension(extension(
+      "expr",
+      &with(|d: &mut ExprDescriptor| {
+        d.descriptor_key = key.to_string();
+        d.skip_if_error = skip_if_error;
+        d.expr_specifier = Some(ExprSpecifier::Text(text.to_string()));
+      }),
+    ))
+  }
+
+  #[test]
+  fn expressions_and_inputs_are_actions() {
+    let s = stream(&[(":path", "/a"), ("x-user", "u1")]);
+    assert_eq!(
+      s.entries(vec![
+        expr("user", "request.headers['x-user']", false),
+        expr("n", "1 + 2", false),
+        expr("ok", "request.path == '/a'", false),
+      ]),
+      e(&[("user", "u1"), ("n", "3"), ("ok", "true")])
+    );
+    // An error drops the descriptor, or with skip_if_error, the entry.
+    assert_eq!(
+      s.entries(vec![expr("user", "request.headers['x-none']", false)]),
+      None
+    );
+    assert_eq!(
+      s.entries(vec![
+        expr("missing", "request.headers['x-none']", true),
+        expr("user", "request.headers['x-user']", false),
+      ]),
+      e(&[("user", "u1")])
+    );
+    // The response is not there for the expression, even once the stream is done.
+    let mut done = stream(&[(":path", "/a")]);
+    done.response = Some(headers(&[(":status", "200")]));
+    let mut limit = rate_limit(vec![expr("status", "response.code", true)]);
+    limit.apply_on_stream_done = true;
+    let d = done.populate(&[limit], true);
+    assert_eq!(d.len(), 1);
+    assert!(d[0].entries.is_empty());
+
+    // An HTTP input under the extension's name: an empty value adds no entry, and no value drops
+    // the descriptor.
+    use envoy_types::pb::envoy::extensions::matching::common_inputs::network::v3::SourceIpInput;
+    use envoy_types::pb::envoy::r#type::matcher::v3::HttpRequestHeaderMatchInput;
+    let header = |name: &str| {
+      ActionSpecifier::Extension(extension(
+        "h",
+        &with(|h: &mut HttpRequestHeaderMatchInput| h.header_name = name.to_string()),
+      ))
+    };
+    let ip = ActionSpecifier::Extension(extension("ip", &SourceIpInput::default()));
+    let s = stream(&[(":path", "/a"), ("x-user", "u1"), ("x-empty", "")]);
+    assert_eq!(
+      s.entries(vec![header("x-user"), header("x-empty"), ip]),
+      e(&[("h", "u1"), ("ip", "10.1.2.3")])
+    );
+    assert_eq!(s.entries(vec![header("x-none")]), None);
   }
 
   #[test]
@@ -1453,8 +1627,23 @@ mod tests {
           t.name = "custom".to_string()
         }
       ))),
-      "rate limit action extension 'custom' is not supported"
+      "Didn't find a registered implementation for 'custom' with type URL: ''"
     );
+    let expr =
+      |f: &dyn Fn(&mut ExprDescriptor)| one(ActionSpecifier::Extension(extension("e", &with(f))));
+    assert_eq!(
+      expr(&|d| d.descriptor_key = "k".to_string()),
+      "Rate limit descriptor extension failed: expression specifier is not set"
+    );
+    assert!(
+      expr(&|d| d.expr_specifier = Some(ExprSpecifier::Text("x".to_string())))
+        .contains("DescriptorKey: value length must be at least 1")
+    );
+    assert!(expr(&|d| {
+      d.descriptor_key = "k".to_string();
+      d.expr_specifier = Some(ExprSpecifier::Text("1 +".to_string()));
+    })
+    .starts_with("Unable to parse descriptor expression: "));
 
     let limit = |f: &dyn Fn(&mut RateLimit)| {
       error(with(|r: &mut RateLimit| {
