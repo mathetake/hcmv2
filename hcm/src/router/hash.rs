@@ -180,7 +180,7 @@ impl Method {
 }
 
 /// `Http::Utility::makeSetCookieValue` with `httponly`.
-fn set_cookie(
+pub(crate) fn set_cookie(
   name: &str,
   value: &str,
   path: &str,

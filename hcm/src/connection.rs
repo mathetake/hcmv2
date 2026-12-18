@@ -9274,14 +9274,17 @@ mod tests {
   }
 
   #[test]
-  fn override_hosts_that_are_not_addresses_are_refused() {
+  fn override_hosts_need_not_be_addresses() {
     let (mut c, log) = connection(Behavior::Steer);
     let t = text(&c.on_downstream_data(
       b"GET / HTTP/1.1\r\nhost: example.com\r\nx-override: backend:80\r\n\r\n",
       false,
     ));
-    assert_eq!(t, ["CONNECT1:backend request_meta[\"zone\"]"]);
-    assert!(log.lock().unwrap().contains(&"override(false)".to_string()));
+    assert_eq!(
+      t,
+      ["CONNECT1:backend request_meta[\"zone\"] override=backend:80"]
+    );
+    assert!(log.lock().unwrap().contains(&"override(true)".to_string()));
   }
 
   #[test]

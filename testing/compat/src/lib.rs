@@ -690,6 +690,10 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       "/decorated/respond-op" => b"HTTP/1.1 200 OK\r\nx-envoy-decorator-operation: upstream-op\r\n\
         content-length: 2\r\n\r\nok"
         .to_vec(),
+      "/token" => b"HTTP/1.1 200 OK\r\nx-token: abc\r\ncontent-length: 2\r\n\r\nok".to_vec(),
+      "/tokens" => {
+        b"HTTP/1.1 200 OK\r\nx-token: abc\r\nx-token: def\r\ncontent-length: 2\r\n\r\nok".to_vec()
+      },
       _ => b"HTTP/1.1 200 OK\r\nx-backend: 1\r\ncontent-length: 2\r\n\r\nok".to_vec(),
     };
     let response = if head {
@@ -2376,6 +2380,108 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route: {cluster: backend}
       typed_per_filter_config:
         ak:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
+  - name: stateful_session
+    domains: ["ss.example.com"]
+    routes:
+    - match: {prefix: "/ss/two/cookie"}
+      route: {cluster: sticky}
+      typed_per_filter_config:
+        ss_cookie:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ss/two/timed"}
+      route: {cluster: sticky}
+      typed_per_filter_config:
+        ss_timed:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ss/two/header"}
+      route: {cluster: sticky}
+      typed_per_filter_config:
+        ss_header:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ss/two/strict"}
+      route: {cluster: sticky}
+      typed_per_filter_config:
+        ss_strict:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ss/two/envelope/"}
+      route: {cluster: sticky, prefix_rewrite: "/"}
+      typed_per_filter_config:
+        ss_envelope:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ss/cookie/repeated"}
+      route: {cluster: backend, prefix_rewrite: "/repeated"}
+      typed_per_filter_config:
+        ss_cookie:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ss/cookie"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ss_cookie:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ss/header"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ss_header:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ss/strict"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ss_strict:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ss/envelope/"}
+      route: {cluster: backend, prefix_rewrite: "/"}
+      typed_per_filter_config:
+        ss_envelope:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ss/none"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ss_none:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ss/off"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ss_header:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.stateful_session.v3.StatefulSessionPerRoute
+          disabled: true
+    - match: {prefix: "/ss/route"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ss_header:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.stateful_session.v3.StatefulSessionPerRoute
+          stateful_session:
+            stat_prefix: compat_ss_route
+            strict: true
+            session_state:
+              name: envoy.http.stateful_session.header
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.http.stateful_session.header.v3.HeaderBasedSessionState
+                name: x-route
+    - match: {prefix: "/ss/direct"}
+      direct_response: {status: 200, body: {inline_string: direct}}
+      typed_per_filter_config:
+        ss_strict:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ssx"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ss_cookie:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
     - match: {prefix: "/"}
@@ -4280,6 +4386,65 @@ http_filters:
   disabled: true
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth
+- name: ss_cookie
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.stateful_session.v3.StatefulSession
+    stat_prefix: cookie
+    session_state:
+      name: envoy.http.stateful_session.cookie
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.http.stateful_session.cookie.v3.CookieBasedSessionState
+        cookie:
+          name: session
+          path: /ss
+          attributes: [{{name: SameSite, value: Lax}}, {{name: Secure}}]
+- name: ss_timed
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.stateful_session.v3.StatefulSession
+    stat_prefix: timed
+    session_state:
+      name: envoy.http.stateful_session.cookie
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.http.stateful_session.cookie.v3.CookieBasedSessionState
+        cookie: {{name: timed, ttl: 3600s}}
+- name: ss_header
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.stateful_session.v3.StatefulSession
+    stat_prefix: header
+    session_state:
+      name: envoy.http.stateful_session.header
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.http.stateful_session.header.v3.HeaderBasedSessionState
+        name: X-Session
+- name: ss_strict
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.stateful_session.v3.StatefulSession
+    stat_prefix: strict
+    strict: true
+    session_state:
+      name: envoy.http.stateful_session.header
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.http.stateful_session.header.v3.HeaderBasedSessionState
+        name: x-session
+- name: ss_envelope
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.stateful_session.v3.StatefulSession
+    stat_prefix: envelope
+    session_state:
+      name: envoy.http.stateful_session.envelope
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.http.stateful_session.envelope.v3.EnvelopeSessionState
+        header: {{name: X-Token}}
+- name: ss_none
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.stateful_session.v3.StatefulSession
+    stat_prefix: none
 - name: jwt
   disabled: true
   typed_config:
@@ -4589,6 +4754,16 @@ static_resources:
       - lb_endpoints:
         - endpoint:
             address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: sticky
+    type: STATIC
+    load_assignment:
+      cluster_name: sticky
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: 1}}}}
   - name: hashed
     type: STATIC
     lb_policy: RING_HASH
@@ -4843,8 +5018,50 @@ pub struct ClientView {
   pub end: String,
 }
 
+/// What a step sends, with the backend's address where a case marked it: `@HOST@` is the address,
+/// `@LP(..)@` what is in it after a byte with its length, and `@B64(..)@` the base64 of what is in
+/// it. The marks nest.
+pub fn with_backend(send: &[u8], backend: u16) -> Vec<u8> {
+  use base64::Engine;
+  let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+  let mut out = send.to_vec();
+  while let Some(at) = find(&out, b"@HOST@") {
+    out.splice(at .. at + 6, format!("127.0.0.1:{backend}").into_bytes());
+  }
+  // The first mark to end is one with no mark in it.
+  while let Some(end) = find(&out, b")@") {
+    let Some((start, base64)) = [(&b"@LP("[..], false), (&b"@B64("[..], true)]
+      .into_iter()
+      .filter_map(|(mark, base64)| {
+        let at = out[.. end].windows(mark.len()).rposition(|w| w == mark)?;
+        Some((at, at + mark.len(), base64))
+      })
+      .max()
+      .map(|(at, inner, base64)| ((at, inner), base64))
+    else {
+      break;
+    };
+    let inner = &out[start.1 .. end];
+    let with = if base64 {
+      base64::engine::general_purpose::STANDARD
+        .encode(inner)
+        .into_bytes()
+    } else {
+      [&[inner.len() as u8][..], inner].concat()
+    };
+    out.splice(start.0 .. end + 2, with);
+  }
+  out
+}
+
 /// Runs the steps on a new connection to `port`.
 pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
+  run_client_with(port, steps, None)
+}
+
+/// Runs the steps on a new connection to `port`; with `backend`, what they send names it as
+/// `with_backend` says.
+pub fn run_client_with(port: u16, steps: &[Step], backend: Option<u16>) -> ClientView {
   let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
   if steps.first().is_some_and(|s| !s.h2.is_empty()) {
     let mut client = H2Client::with_window(conn, steps[0].h2_window);
@@ -4864,7 +5081,11 @@ pub fn run_client(port: u16, steps: &[Step]) -> ClientView {
   let mut buf = Vec::new();
   let mut responses = Vec::new();
   'steps: for step in steps {
-    if conn.write_all(&step.send).is_err() {
+    let send = match backend {
+      Some(port) if step.send.contains(&b'@') => &with_backend(&step.send, port),
+      _ => &step.send,
+    };
+    if conn.write_all(send).is_err() {
       responses.push("<write failed>".to_string());
       break;
     }

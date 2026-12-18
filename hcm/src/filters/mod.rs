@@ -19,6 +19,7 @@ pub mod jwt_authn;
 pub mod local_ratelimit;
 pub mod rate_limit;
 pub mod rbac;
+pub mod stateful_session;
 #[cfg(test)]
 mod testing;
 
@@ -88,6 +89,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   }),
   (api_key_auth::TYPE_URL, api_key_auth::new_factory),
   (basic_auth::TYPE_URL, basic_auth::new_factory),
+  (stateful_session::TYPE_URL, stateful_session::new_factory),
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
   (cors::TYPE_URL, cors::new_factory),
   (csrf::TYPE_URL, csrf::new_factory),
@@ -118,6 +120,10 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   ),
   (api_key_auth::ROUTE_TYPE_URL, api_key_auth::new_route_config),
   (basic_auth::ROUTE_TYPE_URL, basic_auth::new_route_config),
+  (
+    stateful_session::ROUTE_TYPE_URL,
+    stateful_session::new_route_config,
+  ),
   (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
   (cors::ROUTE_TYPE_URL, cors::new_route_config),
   (csrf::ROUTE_TYPE_URL, csrf::new_route_config),

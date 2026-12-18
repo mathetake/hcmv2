@@ -182,6 +182,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | Local rate limit | `envoy.filters.http.local_ratelimit` | |
 | Rate limit | `envoy.filters.http.ratelimit` | An Envoy gRPC rate limit service |
 | RBAC | `envoy.filters.http.rbac` | |
+| Stateful session | `envoy.filters.http.stateful_session` | Cookie, header and envelope session states |
 
 ### Dynamic modules
 

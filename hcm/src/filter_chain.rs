@@ -1145,7 +1145,8 @@ impl FilterCallbacks for StreamCallbacks<'_> {
   }
 
   fn set_upstream_override_host(&mut self, host: &str, strict: bool) -> bool {
-    self.state.set_upstream_override_host(host, strict)
+    self.state.set_upstream_override_host(host, strict);
+    true
   }
 
   fn dynamic_metadata(&self) -> Option<&Metadata> {

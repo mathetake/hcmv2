@@ -701,9 +701,11 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_set_upstream_over
   let Ok(host) = std::str::from_utf8(bytes(host)) else {
     return false;
   };
-  with_callbacks(filter_envoy_ptr, false, |cb| {
-    cb.set_upstream_override_host(host, strict)
-  })
+  // The ABI takes only an IP address with an optional port.
+  crate::stream::is_ip_authority(host)
+    && with_callbacks(filter_envoy_ptr, false, |cb| {
+      cb.set_upstream_override_host(host, strict)
+    })
 }
 
 const METADATA_DYNAMIC: u32 = 0;
@@ -2792,7 +2794,8 @@ mod tests {
     }
 
     fn set_upstream_override_host(&mut self, host: &str, strict: bool) -> bool {
-      self.state.set_upstream_override_host(host, strict)
+      self.state.set_upstream_override_host(host, strict);
+      true
     }
 
     fn add_custom_flag(&mut self, flag: &str) {

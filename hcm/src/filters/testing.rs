@@ -70,6 +70,12 @@ pub struct FakeCallbacks {
   pub bytes_received: u64,
   pub http2: bool,
   pub flags: Vec<ResponseFlag>,
+  /// The flags the stream's info shows.
+  pub response_flags: crate::response_flags::ResponseFlags,
+  /// The host the request went to, as the stream's info shows it.
+  pub upstream_host: Option<crate::format::UpstreamHost>,
+  /// The override host the filter set, and whether strictly.
+  pub override_host: Option<(String, bool)>,
   pub health_check: bool,
   pub remote: Option<SocketAddr>,
   pub direct_remote: Option<SocketAddr>,
@@ -220,6 +226,11 @@ impl FilterCallbacks for FakeCallbacks {
     self.routes.clone()
   }
 
+  fn set_upstream_override_host(&mut self, host: &str, strict: bool) -> bool {
+    self.override_host = Some((host.to_string(), strict));
+    true
+  }
+
   fn send_response(&mut self, frame: ResponseFrame) {
     self.sent.push(frame);
   }
@@ -243,6 +254,8 @@ impl FilterCallbacks for FakeCallbacks {
       certificates: self.certificates.as_ref(),
       dynamic_metadata: Some(&self.dynamic_metadata),
       health_check: self.health_check,
+      response_flags: Some(&self.response_flags),
+      upstream_host: self.upstream_host.as_ref(),
       ..StreamInfo::default()
     })
   }

@@ -190,9 +190,9 @@ pub trait FilterCallbacks {
   fn route_configs(&mut self) -> Vec<RouteConfig> {
     Vec::new()
   }
-  /// Makes the request's first try go to `host`, an IP address with an optional port, before the
-  /// load balancer picks one; with `strict`, to no other host. Returns false if `host` is not an
-  /// IP address.
+  /// Makes the request's first try go to `host`, the address of a host of the cluster, before
+  /// the load balancer picks one; with `strict`, to no other host. Returns false if there is no
+  /// stream to set it on.
   fn set_upstream_override_host(&mut self, _host: &str, _strict: bool) -> bool {
     false
   }

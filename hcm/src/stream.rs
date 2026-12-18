@@ -524,7 +524,7 @@ fn has_hosts(cluster: &str) -> bool {
 
 /// Whether `host` is an IP address with an optional port, as `Http::Utility::parseAuthority`
 /// says: a port that does not parse is part of the host.
-fn is_ip_authority(host: &str) -> bool {
+pub(crate) fn is_ip_authority(host: &str) -> bool {
   let host = match host.rsplit_once(':') {
     Some((h, port))
       if !host.ends_with(']')
@@ -1164,14 +1164,10 @@ impl StreamState {
     );
   }
 
-  /// `setUpstreamOverrideHost`, for an IP address with an optional port, as
-  /// `Http::Utility::parseAuthority` finds one.
-  pub fn set_upstream_override_host(&mut self, host: &str, strict: bool) -> bool {
-    if !is_ip_authority(host) {
-      return false;
-    }
+  /// `setUpstreamOverrideHost`. A host that is none of the cluster's is not found, whatever it
+  /// is.
+  pub fn set_upstream_override_host(&mut self, host: &str, strict: bool) {
     self.upstream_override_host = Some((host.to_string(), strict));
-    true
   }
 
   pub fn request_continue(&mut self, direction: Direction, filter_index: usize) {
@@ -1438,13 +1434,11 @@ mod tests {
       assert!(!is_ip_authority(host), "{host}");
     }
     let mut state = StreamState::default();
-    assert!(!state.set_upstream_override_host("backend:80", true));
-    assert_eq!(state.upstream_override_host, None);
-    assert!(state.set_upstream_override_host("10.0.0.1:80", true));
-    assert!(state.set_upstream_override_host("10.0.0.2:80", false));
+    state.set_upstream_override_host("10.0.0.1:80", true);
+    state.set_upstream_override_host("backend:80", false);
     assert_eq!(
       state.upstream_override_host,
-      Some(("10.0.0.2:80".to_string(), false))
+      Some(("backend:80".to_string(), false))
     );
   }
 

@@ -25,6 +25,14 @@ struct Observation {
 /// The stat prefix of the filters whose stats are named by their own.
 const FILTER_STATS: &str = "compat_";
 
+/// The stats of filters that are not under a connection manager's prefix: those named by a
+/// filter's own prefix, and those of a route's stateful sessions.
+fn filter_stats(envoy: &Envoy) -> std::collections::BTreeMap<String, i64> {
+  let mut stats = envoy.stats(FILTER_STATS);
+  stats.extend(envoy.stats("stateful_session."));
+  stats
+}
+
 /// The recorder's counters and gauges, in the namespace of modules' metrics.
 const RECORDER_STATS: &str = "dynamicmodulescustom.recorder.";
 
@@ -103,8 +111,8 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
   let kept: Vec<String> = hcm_stats(envoy, Hcm::V2).into_keys().collect();
   let hcm_before = hcm_stats(envoy, hcm);
   let router_before = router_stats(envoy, hcm);
-  let filter_before = envoy.stats(FILTER_STATS);
-  let client = run_client(envoy.port(hcm), steps);
+  let filter_before = filter_stats(envoy);
+  let client = run_client_with(envoy.port(hcm), steps, Some(backend.port));
   // Streams are traced when they complete, which can be just after the client has the response.
   let expected = client
     .responses
@@ -139,7 +147,7 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
     access_log: envoy.take_access_logs(hcm),
     stats: changes(&stats, &envoy.stats(RECORDER_STATS)),
     router_stats: changes(&router_before, &router_stats(envoy, hcm)),
-    filter_stats: changes(&filter_before, &envoy.stats(FILTER_STATS)),
+    filter_stats: changes(&filter_before, &filter_stats(envoy)),
     hcm_stats: kept
       .iter()
       .filter_map(|name| {
@@ -3072,6 +3080,177 @@ fn api_key_auth_cases() -> Vec<Case> {
   ]
 }
 
+/// The stateful session filter: the host a cookie, a header or an envelope names, what a
+/// response tells the client, and what a route has in place of the filter's.
+fn stateful_session_cases() -> Vec<Case> {
+  let get = |path: &str, extra: &str| req(path, &format!("Host: ss.example.com\r\n{extra}"));
+  // The cookie of a host, and the header of one: of the backend, of the host of the cluster
+  // `sticky` that refuses connections, and of a host of no cluster.
+  let cookie = |host: &str, more: &str| format!("@B64(\n@LP({host})@{more})@");
+  let header = |host: &str| format!("@B64({host})@");
+  let (live, dead, gone) = ("@HOST@", "127.0.0.1:1", "127.0.0.9:9");
+  let with_cookie =
+    |path: &str, value: &str| get(path, &format!("cookie: a=b; session={value}\r\n"));
+  let with_header = |path: &str, value: &str| get(path, &format!("x-session: {value}\r\n"));
+  let with_token = |path: &str, value: &str| get(path, &format!("x-token: {value}\r\n"));
+  vec![
+    (
+      "stateful_session_cookie",
+      vec![
+        get("/ss/cookie", ""),
+        with_cookie("/ss/cookie", &cookie(live, "")),
+        with_cookie("/ss/cookie", &format!("\"{}\"", cookie(live, ""))),
+        with_cookie("/ss/cookie", &cookie(gone, "")),
+        with_cookie("/ss/cookie", &cookie("", "")),
+        with_cookie("/ss/cookie", "!!!!"),
+        with_cookie("/ss/cookie", ""),
+        get("/ss/cookie/repeated", ""),
+        with_cookie("/ss/cookie/repeated", &cookie(live, "")),
+      ],
+    ),
+    (
+      "stateful_session_cookie_formats",
+      vec![
+        // The address itself, which is how the cookie was once written.
+        with_cookie("/ss/cookie", &header(live)),
+        with_cookie("/ss/cookie", &header("backend")),
+        with_cookie("/ss/cookie", &header("10.0.0.1:80")),
+        // A cookie that expired, one that has not, and one with a field of a later version.
+        with_cookie("/ss/cookie", &cookie(live, "\x10\x01")),
+        with_cookie("/ss/cookie", &cookie(live, "\x10\x7f\x7f\x7f\x7f\x7f")),
+        with_cookie("/ss/cookie", &cookie(live, "\x18\x01")),
+        with_cookie("/ss/cookie", &cookie(live, "\x18")),
+      ],
+    ),
+    (
+      "stateful_session_cookie_path",
+      vec![
+        with_cookie("/ssx", &cookie(live, "")),
+        get("/ssx", ""),
+        with_cookie("/ss/cookie?q", &cookie(live, "")),
+      ],
+    ),
+    (
+      "stateful_session_cookie_pins_a_host",
+      vec![
+        with_cookie("/ss/two/cookie", &cookie(live, "")),
+        with_cookie("/ss/two/cookie", &cookie(live, "")),
+        with_cookie("/ss/two/cookie", &cookie(live, "")),
+        with_cookie("/ss/two/cookie", &cookie(dead, "")),
+        with_cookie("/ss/two/cookie", &cookie(dead, "")),
+        get(
+          "/ss/two/timed",
+          &format!("cookie: timed={}\r\n", cookie(live, "")),
+        ),
+      ],
+    ),
+    (
+      "stateful_session_header",
+      vec![
+        get("/ss/header", ""),
+        with_header("/ss/header", &header(live)),
+        with_header("/ss/header", &header(gone)),
+        with_header("/ss/header", &header("backend")),
+        with_header("/ss/header", "!!!!"),
+        with_header("/ss/header", ""),
+        get(
+          "/ss/header",
+          &format!(
+            "x-session: {}\r\nx-session: {}\r\n",
+            header(live),
+            header(gone)
+          ),
+        ),
+        get(
+          "/ss/header",
+          &format!(
+            "x-session: {}\r\nx-session: {}\r\n",
+            header(gone),
+            header(live)
+          ),
+        ),
+      ],
+    ),
+    (
+      "stateful_session_header_pins_a_host",
+      vec![
+        with_header("/ss/two/header", &header(live)),
+        with_header("/ss/two/header", &header(live)),
+        with_header("/ss/two/header", &header(live)),
+        with_header("/ss/two/header", &header(dead)),
+        with_header("/ss/two/header", &header(dead)),
+      ],
+    ),
+    (
+      "stateful_session_strict",
+      vec![
+        get("/ss/strict", ""),
+        with_header("/ss/strict", &header(live)),
+        with_header("/ss/strict", &header(gone)),
+        with_header("/ss/strict", &header("backend")),
+        with_header("/ss/strict", "!!!!"),
+        with_header("/ss/two/strict", &header(live)),
+        with_header("/ss/two/strict", &header(dead)),
+        with_header("/ss/two/strict", &header(gone)),
+        with_header("/ss/direct", &header(gone)),
+      ],
+    ),
+    (
+      "stateful_session_envelope",
+      vec![
+        get("/ss/envelope/token", ""),
+        with_token(
+          "/ss/envelope/token",
+          &format!("{};UV:{}", header(live), header("xyz")),
+        ),
+        with_token(
+          "/ss/envelope/token",
+          &format!(
+            ";;{};x;UV:{};UV:{}",
+            header(gone),
+            header("one"),
+            header("two")
+          ),
+        ),
+        with_token("/ss/envelope/token", &format!("!!!!;UV:{}", header("xyz"))),
+        // An envelope without the upstream's value is left as it is.
+        with_token("/ss/envelope/token", &header(live)),
+        with_token("/ss/envelope/token", &format!("{};UV:!!!!", header(live))),
+        with_token(
+          "/ss/envelope/token",
+          &format!("{};uv:{}", header(live), header("xyz")),
+        ),
+        // A response without the header, or with two, is left as it is.
+        with_token(
+          "/ss/envelope/other",
+          &format!("{};UV:{}", header(live), header("xyz")),
+        ),
+        get("/ss/envelope/tokens", ""),
+        with_token(
+          "/ss/two/envelope/token",
+          &format!("{};UV:{}", header(live), header("xyz")),
+        ),
+        with_token(
+          "/ss/two/envelope/token",
+          &format!("{};UV:{}", header(dead), header("xyz")),
+        ),
+      ],
+    ),
+    (
+      "stateful_session_route",
+      vec![
+        with_header("/ss/off", &header(gone)),
+        get("/ss/off", ""),
+        get("/ss/route", &format!("x-route: {}\r\n", header(live))),
+        get("/ss/route", &format!("x-route: {}\r\n", header(gone))),
+        get("/ss/route", &format!("x-session: {}\r\n", header(gone))),
+        get("/ss/none", &format!("x-session: {}\r\n", header(gone))),
+        get("/other", &format!("x-session: {}\r\n", header(gone))),
+      ],
+    ),
+  ]
+}
+
 fn csrf_cases() -> Vec<Case> {
   let send = |method: &str, path: &str, extra: &str| {
     Step::new(
@@ -4765,6 +4944,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(csrf_cases());
   cases.extend(basic_auth_cases());
   cases.extend(api_key_auth_cases());
+  cases.extend(stateful_session_cases());
   cases.extend(jwt_authn_cases());
   cases.extend(grpc_web_cases());
   cases.extend(ext_proc_cases());
