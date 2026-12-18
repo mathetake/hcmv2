@@ -929,6 +929,29 @@ fn settings() -> Vec<Setting> {
       0,
     ),
   ));
+  // Responses of text that a compressor filter compresses, with each of its libraries.
+  for (name, library, encoding) in [
+    ("compressor_gzip_8k", "gzip.compressor.v3.Gzip", "gzip"),
+    ("compressor_brotli_8k", "brotli.compressor.v3.Brotli", "br"),
+  ] {
+    out.push(Setting {
+      name,
+      scoped: String::new(),
+      routes: plain(),
+      filters: format!(
+        "- name: bench_compressor\n  typed_config:\n    \"@type\": \
+         type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor\n    \
+         compressor_library:\n      name: lib\n      typed_config: {{\"@type\": \
+         type.googleapis.com/envoy.extensions.compression.{library}}}\n"
+      ),
+      hcm: String::new(),
+      shape: shape(
+        "/text/8192",
+        vec![("accept-encoding".into(), encoding.into())],
+        0,
+      ),
+    });
+  }
   // 90 request headers, near the most a request may have by default.
   out.push(setting(
     "request_headers_90",
@@ -969,6 +992,32 @@ fn read_response(conn: &mut TcpStream, buf: &mut Vec<u8>) -> bool {
     }
   };
   let head = String::from_utf8_lossy(&buf[.. head_end]).to_ascii_lowercase();
+  assert!(head.starts_with("http/1.1 200"), "{head}");
+  // A compressed body has no length: it is chunks up to an empty one.
+  if head.contains("transfer-encoding: chunked") {
+    let mut at = head_end;
+    loop {
+      match httparse::parse_chunk_size(&buf[at ..]) {
+        Ok(httparse::Status::Complete((n, size))) => {
+          let end = at + n + size as usize + 2;
+          if buf.len() >= end {
+            at = end;
+            if size == 0 {
+              buf.drain(.. at);
+              return true;
+            }
+            continue;
+          }
+        },
+        Ok(httparse::Status::Partial) => {},
+        Err(_) => panic!("bad chunk after {head}"),
+      }
+      match conn.read(&mut chunk) {
+        Ok(0) | Err(_) => return false,
+        Ok(n) => buf.extend_from_slice(&chunk[.. n]),
+      }
+    }
+  }
   let len: usize = head
     .lines()
     .find_map(|l| l.strip_prefix("content-length:"))

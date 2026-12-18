@@ -100,6 +100,8 @@ HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compa
 | 200 CORS origins | 1.59x | 1.72x |
 | 20 header mutation filters | 1.41x | 1.46x |
 | Local rate limit of 100 descriptors | 1.53x | 1.57x |
+| 8 kB of JSON compressed with gzip | 1.30x | 1.22x |
+| 8 kB of JSON compressed with Brotli | 1.18x | 1.10x |
 | 2.5 kB path to normalize | 1.57x | 1.52x |
 | 90 request headers | 1.79x | 1.73x |
 

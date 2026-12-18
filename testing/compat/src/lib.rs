@@ -439,6 +439,31 @@ fn serve_plain(mut conn: TcpStream) {
   }
 }
 
+/// Text like the JSON of an API's response: records whose fields repeat and whose values do not.
+fn filler_text() -> &'static [u8] {
+  static TEXT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+  TEXT.get_or_init(|| {
+    let mut text = String::new();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    for id in 0 .. 1024 {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      text += &format!(
+        "{{\"id\": {id}, \"name\": \"item-{:x}\", \"price\": {}.{:02}, \"tags\": [\"t{}\", \
+         \"t{}\"], \"available\": {}}},\n",
+        seed & 0xffff_ffff,
+        (seed >> 32) % 1000,
+        (seed >> 42) % 100,
+        (seed >> 12) % 16,
+        (seed >> 20) % 16,
+        seed & 1 == 0
+      );
+    }
+    text.into_bytes()
+  })
+}
+
 fn serve_minimal(mut conn: TcpStream) {
   let _ = conn.set_nodelay(true);
   let mut buf = Vec::new();
@@ -454,10 +479,13 @@ fn serve_minimal(mut conn: TcpStream) {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
     let _ = req.parse(&buf[.. end]);
-    let size: usize = req
-      .path
+    // `/text/<size>` asks for a body of text, as a compressor would be given.
+    let text = req.path.and_then(|p| p.strip_prefix("/text/"));
+    let size: usize = text
+      .or(req.path)
       .and_then(|p| p.trim_start_matches('/').parse().ok())
       .unwrap_or(2);
+    let text = text.is_some();
     let body_len: usize = req
       .headers
       .iter()
@@ -513,7 +541,12 @@ fn serve_minimal(mut conn: TcpStream) {
     };
     buf.drain(.. consumed);
     let mut out = format!("HTTP/1.1 200 OK\r\ncontent-length: {size}\r\n\r\n").into_bytes();
-    out.resize(out.len() + size, b'x');
+    if text {
+      let filler = filler_text();
+      out.extend(filler.iter().cycle().take(size));
+    } else {
+      out.resize(out.len() + size, b'x');
+    }
     if conn.write_all(&out).is_err() {
       return;
     }
