@@ -16,15 +16,24 @@ use std::fmt::Write;
 pub(crate) const STREAM_ACCESS_LOGS: &str =
   "/envoy.service.accesslog.v3.AccessLogService/StreamAccessLogs";
 
-/// The messages of a stream, as they come.
-#[derive(Default)]
+/// The messages of a stream, as they come, after the stream's request. The request waits for the
+/// first message, so the lines of streams that start together do not interleave in an order that
+/// depends on whether their connection was ready.
 pub(crate) struct Stream {
+  request: Option<Vec<u8>>,
   buf: Vec<u8>,
 }
 
 impl Stream {
-  /// The lines of the messages that `data` completes.
-  pub(crate) fn feed(&mut self, data: &[u8]) -> Vec<String> {
+  pub(crate) fn new(request: Vec<u8>) -> Self {
+    Self {
+      request: Some(request),
+      buf: Vec::new(),
+    }
+  }
+
+  /// The lines of the messages that `data` completes, after the request if they are the first.
+  pub(crate) fn feed(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
     self.buf.extend_from_slice(data);
     let mut lines = Vec::new();
     while self.buf.len() >= 5 {
@@ -33,9 +42,15 @@ impl Stream {
         break;
       }
       let message: Vec<u8> = self.buf.drain(.. 5 + len).skip(5).collect();
-      lines.extend(describe(&message));
+      lines.extend(self.request.take());
+      lines.extend(describe(&message).into_iter().map(String::into_bytes));
     }
     lines
+  }
+
+  /// The request, if no message followed it.
+  pub(crate) fn end(&mut self) -> Option<Vec<u8>> {
+    self.request.take()
   }
 }
 

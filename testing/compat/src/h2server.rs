@@ -208,10 +208,8 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             log.lock().unwrap().push(std::mem::take(&mut raw));
             extproc::Session::default()
           });
-          let als = (path == als::STREAM_ACCESS_LOGS).then(|| {
-            log.lock().unwrap().push(std::mem::take(&mut raw));
-            als::Stream::default()
-          });
+          let als =
+            (path == als::STREAM_ACCESS_LOGS).then(|| als::Stream::new(std::mem::take(&mut raw)));
           requests.push(Request {
             recv: (!recv.is_end_stream()).then_some(recv),
             respond: Some(respond),
@@ -239,11 +237,7 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
           Poll::Ready(Some(Ok(d))) => {
             let _ = recv.flow_control().release_capacity(d.len());
             if let Some(als) = r.als.as_mut() {
-              let lines = als.feed(&d);
-              log
-                .lock()
-                .unwrap()
-                .extend(lines.into_iter().map(String::into_bytes));
+              log.lock().unwrap().extend(als.feed(&d));
               continue;
             }
             let Some(session) = r.session.as_mut() else {
@@ -258,6 +252,10 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             }
           },
           Poll::Ready(Some(Err(_))) => {
+            log
+              .lock()
+              .unwrap()
+              .extend(r.als.as_mut().and_then(als::Stream::end));
             r.recv = None;
             r.respond = None;
             r.send = None;
@@ -285,6 +283,13 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             sending.extend(r.send.take());
           },
           Poll::Ready(None) => match recv.poll_trailers(&mut cx()) {
+            _ if r.als.is_some() => {
+              log
+                .lock()
+                .unwrap()
+                .extend(r.als.as_mut().and_then(als::Stream::end));
+              r.recv = None;
+            },
             Poll::Ready(Ok(t)) => {
               let mut trailers = Vec::new();
               for (k, v) in t.iter().flatten() {
