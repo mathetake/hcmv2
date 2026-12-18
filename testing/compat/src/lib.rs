@@ -3286,6 +3286,14 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route:
         cluster: backend
         request_mirror_policies: [{cluster: h2}]
+    - match: {prefix: "/m/traced/"}
+      route:
+        cluster: backend
+        request_mirror_policies: [{cluster: backend, trace_sampled: true}]
+    - match: {prefix: "/m/untraced/"}
+      route:
+        cluster: backend
+        request_mirror_policies: [{cluster: backend, trace_sampled: false}]
     - match: {prefix: "/"}
       route: {cluster: backend}
       request_headers_to_add: [{header: {key: x-route, value: mirrored}}]

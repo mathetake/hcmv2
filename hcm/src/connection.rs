@@ -58,8 +58,8 @@ mod callout;
 mod flow;
 mod router_stats;
 mod shadow;
-
 pub use router_stats::{ClusterStat, HostStat, RouteStat, RouterStat};
+use shadow::ShadowRequest;
 
 /// The HCM's `DrainCloseRampFactor`: a response drains the connection with a probability that
 /// grows over this part of the drain time.
@@ -5925,7 +5925,7 @@ fn router_reply(status: u32, body: String, details: String) -> LocalReplyRequest
 
 /// The shadows of the request the router forwards, with its random value for sampling, as the
 /// router's `decodeHeaders` starts them. Upgrades and `CONNECT` are not mirrored.
-fn shadow_requests(routes: &RouteTable, stream: &ActiveStream) -> Vec<(String, HeaderMap)> {
+fn shadow_requests(routes: &RouteTable, stream: &ActiveStream) -> Vec<ShadowRequest> {
   let Some((selected, _)) = &stream.forwarded else {
     return Vec::new();
   };
@@ -5941,7 +5941,14 @@ fn shadow_requests(routes: &RouteTable, stream: &ActiveStream) -> Vec<(String, H
   policies
     .iter()
     .filter(|p| p.sampled(state.route.random))
-    .filter_map(|p| p.request(h, &info))
+    .filter_map(|p| {
+      let (cluster, headers) = p.request(h, &info)?;
+      Some(ShadowRequest {
+        cluster,
+        headers,
+        trace_sampled: p.trace_sampled(),
+      })
+    })
     .collect()
 }
 
@@ -21912,6 +21919,153 @@ content-length: 10
 
     const REQUEST: &[u8] =
       b"GET /p HTTP/1.1\r\nhost: h\r\nx-request-id: 12345678-1234-4234-1234-123456789012\r\n\r\n";
+
+    /// Routes whose requests are mirrored to `mirror`, with `trace_sampled` for the policy.
+    fn mirrored(trace_sampled: Option<bool>) -> RouteConfiguration {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      routes_with(|a| {
+        a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+          p.cluster = "mirror".to_string();
+          p.trace_sampled = trace_sampled.map(|value| {
+            crate::with(|b: &mut envoy_types::pb::google::protobuf::BoolValue| b.value = value)
+          });
+        })];
+      })
+    }
+
+    /// The tracer's calls for the span `id`.
+    fn calls_of(d: &FakeConnection, id: u64) -> Vec<String> {
+      let of = [format!(" {id} "), format!("child {id} of ")];
+      calls(d)
+        .into_iter()
+        .filter(|c| of.iter().any(|of| c.contains(of.as_str())) || c.ends_with(&format!(" {id}")))
+        .collect()
+    }
+
+    #[test]
+    fn a_mirror_has_a_span_under_the_stream_s() {
+      let mut c = spanned(mirrored(Some(false)), |_| {});
+      let mut d = with_tracer(FakeTracer {
+        inject_changes: vec![(b"x-b3".to_vec(), Some(b"ctx".to_vec()))],
+        ..FakeTracer::default()
+      });
+      crate::downstream::scoped(&mut d, || {
+        assert_eq!(
+          text(&c.on_downstream_data(REQUEST, false)),
+          ["CONNECT1:backend", "CONNECT2:mirror"]
+        );
+        c.on_upstream_host(2, host());
+        let up = text(&c.on_upstream_ready(2)).concat();
+        assert!(
+          up.contains("\r\nx-b3: ctx\r\nx-envoy-internal: true\r\n"),
+          "the context goes in before the async client's own headers: {up}"
+        );
+        c.on_upstream_data(
+          2,
+          b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n",
+          false,
+        );
+      });
+      assert_eq!(
+        calls_of(&d, 2),
+        [
+          "child 2 of 1 \"mirror\" egress",
+          "sampled 2 false",
+          "inject 2 /p upstream=None",
+          "tag 2 http.protocol=HTTP/1.1",
+          "tag 2 upstream_address=10.0.0.1:80",
+          "tag 2 peer.address=10.0.0.1:80",
+          "tag 2 component=proxy",
+          "tag 2 upstream_cluster=mirror",
+          "tag 2 upstream_cluster.name=mirror",
+          "tag 2 http.status_code=500",
+          "tag 2 response_flags=-",
+          "tag 2 error=true",
+          "finish 2",
+        ]
+      );
+    }
+
+    #[test]
+    fn a_mirror_that_fails_ends_its_span_as_the_async_client_s_router_answers() {
+      let ends = |fail: &dyn Fn(&mut Connection)| {
+        let mut c = spanned(mirrored(None), |_| {});
+        let mut d = with_tracer(FakeTracer::default());
+        crate::downstream::scoped(&mut d, || {
+          c.on_downstream_data(REQUEST, false);
+          fail(&mut c);
+        });
+        let calls = calls_of(&d, 2);
+        assert_eq!(
+          calls[.. 2],
+          [
+            "child 2 of 1 \"mirror\" egress",
+            "inject 2 /p upstream=None"
+          ],
+          "the stream's own decision stands"
+        );
+        calls
+          .into_iter()
+          .filter(|c| {
+            ["status_code", "flags", "error", "canceled", "finish"]
+              .iter()
+              .any(|t| c.contains(t))
+          })
+          .map(|c| c.split_once(' ').unwrap().1.to_string())
+          .collect::<Vec<_>>()
+          .join(", ")
+      };
+      assert_eq!(
+        ends(&|c| {
+          c.on_upstream_host(2, host());
+          c.on_upstream_failure(2, UpstreamFailure::RemoteConnectionFailure, "refused");
+        }),
+        "2 http.status_code=503, 2 response_flags=UF, 2 error=true, 2"
+      );
+      assert_eq!(
+        ends(&|c| {
+          c.on_upstream_failure(2, UpstreamFailure::NoHealthyUpstream, "");
+        }),
+        "2 http.status_code=503, 2 response_flags=UH, 2 error=true, 2"
+      );
+      assert_eq!(
+        ends(&|c| {
+          c.on_upstream_failure(2, UpstreamFailure::Overflow, "");
+        }),
+        "2 http.status_code=503, 2 response_flags=UO, 2 error=true, 2"
+      );
+      assert_eq!(
+        ends(&|c| {
+          c.on_upstream_failure(2, UpstreamFailure::ClusterNotFound, "");
+        }),
+        "",
+        "without the cluster there is no request, and its span is not reported"
+      );
+      // A reset before the response is answered with a 503, one after it resets the request.
+      assert_eq!(
+        ends(&|c| {
+          c.on_upstream_ready(2);
+          c.on_upstream_close(2);
+        }),
+        "2 http.status_code=503, 2 response_flags=UC, 2 error=true, 2"
+      );
+      assert_eq!(
+        ends(&|c| {
+          c.on_upstream_ready(2);
+          c.on_upstream_data(2, b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n", false);
+          c.on_upstream_close(2);
+        }),
+        "2 error.reason=Reset, 2 http.status_code=200, 2 response_flags=UPE, 2"
+      );
+      // The downstream connection takes its mirrors with it.
+      assert_eq!(
+        ends(&|c| {
+          c.on_upstream_ready(2);
+          c.on_close();
+        }),
+        "2 canceled=true, 2 http.status_code=0, 2 response_flags=-, 2 error=true, 2"
+      );
+    }
 
     #[test]
     fn a_stream_has_a_span_that_ends_with_it() {

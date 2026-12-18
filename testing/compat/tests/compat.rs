@@ -5594,11 +5594,18 @@ fn run_unit(
     let name = *name;
     let mut v1 = observe(&envoy, backend, Hcm::V1, steps);
     let mut v2 = observe(&envoy, backend, Hcm::V2, steps);
-    if backend.spans_expected() {
-      mask_trace_ids(&mut v1);
-      mask_trace_ids(&mut v2);
-    }
     let kind = name.strip_prefix("rds_").unwrap_or(name);
+    let kind = kind.strip_prefix("verbose_").unwrap_or(kind);
+    if backend.spans_expected() {
+      for v in [&mut v1, &mut v2] {
+        // A mirror request and the request it mirrors race to the backend, and the IDs are
+        // numbered as they are met.
+        if kind.starts_with("mirror") {
+          v.upstream.sort();
+        }
+        mask_trace_ids(v);
+      }
+    }
     if kind.starts_with("ip_detection_append")
       || kind == "add_user_agent_edge"
       || kind.contains("edge_external_request_id")
@@ -8209,6 +8216,40 @@ fn span_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           req("/hc/ok", "Host: ep.example.com\r\n"),
           req("/hc/pass", "Host: ep.example.com\r\n"),
         ],
+      ),
+      (
+        "mirror_spans",
+        vec![
+          req("/m/", "Host: mirrors.example.com\r\n"),
+          Step::new(
+            b"POST /m/ HTTP/1.1\r\nHost: mirrors.example.com\r\ncontent-length: 4\r\n\r\nbody",
+          ),
+        ],
+      ),
+      (
+        "mirror_spans_of_mirrors_that_fail",
+        vec![
+          req("/m/two/", "Host: mirrors.example.com\r\n"),
+          req(
+            "/m/header/",
+            "Host: mirrors.example.com\r\nx-mirror-to: nope\r\n",
+          ),
+        ],
+      ),
+      (
+        "mirror_spans_sampled_as_the_policies_say",
+        vec![
+          req("/m/untraced/", "Host: mirrors.example.com\r\n"),
+          req(
+            "/m/traced/",
+            "Host: mirrors.example.com\r\nx-b3-sampled: 0\r\n",
+          ),
+          req("/m/", "Host: mirrors.example.com\r\nx-b3-sampled: 0\r\n"),
+        ],
+      ),
+      (
+        "mirror_spans_to_http2",
+        vec![req("/m/h2/", "Host: mirrors.example.com\r\n")],
       ),
       (
         "spans_of_a_client_that_leaves",

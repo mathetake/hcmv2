@@ -433,6 +433,11 @@ impl Span {
 
   /// `Span::finishSpan`: the span is reported, if it is sampled.
   pub fn finish(self) {}
+
+  /// Lets go of the span without finishing it: it is never reported.
+  pub fn abandon(self) {
+    std::mem::forget(self);
+  }
 }
 
 impl Drop for Span {
@@ -519,7 +524,7 @@ pub fn finalize_downstream(span: Span, f: &Finish) {
   }
   span.tag("request_size", info.bytes_received.to_string());
   span.tag("response_size", info.bytes_sent.to_string());
-  common_tags(&span, f, info, false);
+  common_tags(&span, Some(f), info, false);
   grpc_response_tags(&span, f.response_headers);
   grpc_response_tags(&span, f.response_trailers);
   span.finish();
@@ -532,7 +537,19 @@ pub fn finalize_upstream(span: Span, f: &Finish, info: &StreamInfo) {
     span.tag("upstream_address", host.address());
     span.tag("peer.address", host.address());
   }
-  common_tags(&span, f, info, true);
+  common_tags(&span, Some(f), info, true);
+  span.finish();
+}
+
+/// `finalizeUpstreamSpan` of a request of the async client, whose stream speaks `protocol` and
+/// has the egress tracing configuration, which gives a span nothing of its own.
+pub fn finalize_async(span: Span, protocol: &str, info: &StreamInfo) {
+  span.tag("http.protocol", protocol);
+  if let Some(host) = info.upstream_host {
+    span.tag("upstream_address", host.address());
+    span.tag("peer.address", host.address());
+  }
+  common_tags(&span, None, info, true);
   span.finish();
 }
 
@@ -557,7 +574,7 @@ pub fn grpc_response_tags(span: &Span, h: Option<&HeaderMap>) {
 }
 
 /// `HttpTracerUtility::setCommonTags`.
-fn common_tags(span: &Span, f: &Finish, info: &StreamInfo, upstream: bool) {
+fn common_tags(span: &Span, f: Option<&Finish>, info: &StreamInfo, upstream: bool) {
   span.tag("component", "proxy");
   if let Some(cluster) = info.cluster.filter(|c| !c.is_empty()) {
     span.tag("upstream_cluster", cluster);
@@ -571,13 +588,15 @@ fn common_tags(span: &Span, f: &Finish, info: &StreamInfo, upstream: bool) {
     Some(flags) => span.tag("response_flags", flags.format(false)),
     None => span.tag("response_flags", "-"),
   }
-  if f.config.verbose {
+  if f.is_some_and(|f| f.config.verbose) {
     annotate_verbose(span, info);
   }
   if info.response_code.is_none_or(|c| (500 .. 600).contains(&c)) {
     span.tag("error", "true");
   }
-  modify_span(span, f, upstream);
+  if let Some(f) = f {
+    modify_span(span, f, upstream);
+  }
 }
 
 /// `annotateVerbose`.

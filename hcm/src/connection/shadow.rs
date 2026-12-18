@@ -10,8 +10,9 @@ use crate::codec::upstream::UpstreamCodec;
 use crate::downstream::HttpProtocol;
 use crate::format::{Context, StreamInfo, Timing, UpstreamHost};
 use crate::headers::HeaderMap;
-use crate::response_flags::ResponseFlag;
+use crate::response_flags::{ResponseFlag, ResponseFlags};
 use crate::stream::TryLog;
+use crate::tracing::{Span, SpanKind};
 use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
 use smallvec::SmallVec;
 use std::net::SocketAddr;
@@ -42,6 +43,24 @@ pub(super) struct Shadow {
   held_pending: bool,
   /// The held body is over its limit, a backup.
   held_above: bool,
+  span: Option<Box<ShadowSpan>>,
+}
+
+/// A shadow to start: the request of a mirror policy for its cluster.
+pub(super) struct ShadowRequest {
+  pub cluster: String,
+  pub headers: HeaderMap,
+  /// The policy's `trace_sampled`.
+  pub trace_sampled: Option<bool>,
+}
+
+/// `child_span_` of the async client's request, a child of the stream's span, and what the info
+/// of the request's stream has for it when it is finished.
+struct ShadowSpan {
+  span: Span,
+  host: Option<std::sync::Arc<UpstreamHost>>,
+  response_code: Option<u32>,
+  flags: ResponseFlags,
 }
 
 /// What the router's upstream request of a shadow stream logs. The async client's stream has no
@@ -58,6 +77,18 @@ struct ShadowLog {
   chain: Option<usize>,
 }
 
+impl ShadowSpan {
+  /// The router of the async client's stream ends the request for a failure of its upstream
+  /// request: with a reply of `status` if no response started, and with a reset otherwise.
+  fn answer_or_reset(&mut self, started: bool, status: u32) {
+    if started {
+      self.span.tag("error.reason", "Reset");
+    } else {
+      self.response_code = Some(status);
+    }
+  }
+}
+
 impl Shadow {
   /// The held body went over its limit once the pool has the shadow wait.
   fn backs_up_held(&mut self) -> bool {
@@ -71,11 +102,44 @@ impl Connection {
   /// `streamingShadow` for each of `requests`, which mirror the request the router is forwarding.
   pub(super) fn start_shadows(
     &mut self,
-    requests: Vec<(String, HeaderMap)>,
+    requests: Vec<ShadowRequest>,
     end_stream: bool,
     timeout_ms: u64,
   ) {
-    for (cluster, mut headers) in requests {
+    for ShadowRequest {
+      cluster,
+      mut headers,
+      trace_sampled,
+    } in requests
+    {
+      // The async client's request has a span under the stream's, sampled as the policy says,
+      // and starts by putting the span's context into its headers.
+      let span = self
+        .stream
+        .as_ref()
+        .and_then(|s| s.chain.state().tracing.as_ref()?.span.as_ref())
+        .and_then(|active| {
+          active.spawn_child(
+            SpanKind {
+              egress: true,
+              spawn_upstream_span: false,
+            },
+            "mirror",
+            self.shared.env.now_millis() * 1_000_000,
+          )
+        })
+        .map(|span| {
+          if let Some(sampled) = trace_sampled {
+            span.set_sampled(sampled);
+          }
+          span.inject_context(&mut headers, None);
+          Box::new(ShadowSpan {
+            span,
+            host: None,
+            response_code: None,
+            flags: ResponseFlags::default(),
+          })
+        });
       // `AsyncStreamImpl::sendHeaders` marks the request internal and appends the node's address,
       // which a module cannot learn, to `x-forwarded-for`.
       headers.set_in_place(b"x-envoy-internal", b"true");
@@ -156,6 +220,7 @@ impl Connection {
         held_limit,
         held_pending: false,
         held_above: false,
+        span,
       });
       if end_stream {
         self.shadow_request_done(id);
@@ -261,7 +326,7 @@ impl Connection {
       .map(|s| s.id)
       .collect();
     for id in cancelled {
-      self.end_shadow(id, Some(false));
+      self.cancel_shadow(id);
     }
   }
 
@@ -269,8 +334,17 @@ impl Connection {
   pub(super) fn close_shadows(&mut self) {
     let ids: Vec<UpstreamId> = self.shadows.iter().map(|s| s.id).collect();
     for id in ids {
-      self.end_shadow(id, Some(false));
+      self.cancel_shadow(id);
     }
+  }
+
+  /// `AsyncRequestSharedImpl::cancel`.
+  fn cancel_shadow(&mut self, id: UpstreamId) {
+    let span = self.shadows.iter().find(|s| s.id == id);
+    if let Some(sp) = span.and_then(|s| s.span.as_ref()) {
+      sp.span.tag("canceled", "true");
+    }
+    self.end_shadow(id, Some(false));
   }
 
   pub(super) fn is_shadow(&self, id: UpstreamId) -> bool {
@@ -325,6 +399,9 @@ impl Connection {
     if let Some(l) = s.log.as_mut() {
       l.record.host = true;
       l.host = Some(host.clone());
+    }
+    if let Some(sp) = s.span.as_mut() {
+      sp.host = Some(host.clone());
     }
     true
   }
@@ -405,6 +482,25 @@ impl Connection {
         failure,
         UpstreamFailure::ClusterNotFound | UpstreamFailure::NoHealthyUpstream
       );
+      // The router of the async client's stream answers for the failure, and the request ends
+      // with that. Without the cluster there is no request, and so no span.
+      match failure {
+        UpstreamFailure::ClusterNotFound => {
+          if let Some(sp) = s.span.take() {
+            sp.span.abandon();
+          }
+        },
+        _ => {
+          if let Some(sp) = s.span.as_mut() {
+            sp.response_code = Some(503);
+            sp.flags.set(match failure {
+              UpstreamFailure::NoHealthyUpstream => ResponseFlag::NoHealthyUpstream,
+              UpstreamFailure::Overflow => ResponseFlag::UpstreamOverflow,
+              _ => ResponseFlag::UpstreamConnectionFailure,
+            });
+          }
+        },
+      }
       if let Some(l) = s.log.as_mut().filter(|_| has_host) {
         l.record.host = true;
         if failure == UpstreamFailure::Overflow {
@@ -513,6 +609,10 @@ impl Connection {
       let host = s.pending.is_none().then_some(id);
       let started = s.started;
       s.stats.timeout(&mut self.actions, host, started);
+      if let Some(sp) = s.span.as_mut() {
+        sp.flags.set(ResponseFlag::UpstreamRequestTimeout);
+        sp.answer_or_reset(started, 504);
+      }
       if host.is_some() && !started {
         self.outlier(id, OutlierResult::Timeout, 504);
       }
@@ -529,6 +629,21 @@ impl Connection {
       let grpc = s.stats.grpc;
       let started = s.started;
       s.started |= matches!(event, ClientEvent::Headers { .. });
+      if let Some(sp) = s.span.as_mut() {
+        match &event {
+          ClientEvent::Headers { headers, .. } => sp.response_code = super::status_code(headers),
+          ClientEvent::Error(e) => {
+            let flag = super::reset_flag(*e, started, false, false);
+            sp.flags.set(flag);
+            let status = match flag {
+              ResponseFlag::UpstreamProtocolError => 502,
+              _ => 503,
+            };
+            sp.answer_or_reset(started, status);
+          },
+          _ => {},
+        }
+      }
       if let Some(l) = s.log.as_mut() {
         let now = self.shared.env.monotonic_nanos();
         let t = &mut l.timing;
@@ -617,6 +732,18 @@ impl Connection {
     };
     self.log_shadow(id, AccessLogType::UpstreamEnd);
     let mut s = self.shadows.swap_remove(i);
+    if let Some(sp) = s.span.take() {
+      let info = StreamInfo {
+        cluster: Some(s.stats.cluster()),
+        response_code: sp.response_code,
+        response_flags: Some(&sp.flags),
+        upstream_host: sp.host.as_deref(),
+        ..StreamInfo::default()
+      };
+      // A gRPC request makes the async client's stream an HTTP/2 one.
+      let protocol = if s.stats.grpc { "HTTP/2" } else { "HTTP/1.1" };
+      crate::tracing::finalize_async(sp.span, protocol, &info);
+    }
     // `UpstreamRequest::cleanUp` undoes the backups, which reach the downstream while the request
     // streams.
     for _ in 0 .. s.backed_up {

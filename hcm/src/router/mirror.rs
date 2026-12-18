@@ -23,6 +23,8 @@ pub struct MirrorPolicy {
   host_suffix: bool,
   host_rewrite: Option<Vec<u8>>,
   mutations: HeaderMutationRules,
+  /// Whether the shadow's span is sampled; the request's own decision stands if not set.
+  trace_sampled: Option<bool>,
 }
 
 impl MirrorPolicy {
@@ -67,12 +69,17 @@ impl MirrorPolicy {
       host_rewrite: (!p.host_rewrite_literal.is_empty())
         .then(|| p.host_rewrite_literal.clone().into_bytes()),
       mutations,
+      trace_sampled: p.trace_sampled.as_ref().map(|sampled| sampled.value),
     })
   }
 
   /// `FilterUtility::shouldShadow`, with the stream's random value.
   pub fn sampled(&self, random: u64) -> bool {
     crate::runtime::fraction_enabled(&self.runtime_key, self.fraction, random)
+  }
+
+  pub fn trace_sampled(&self) -> Option<bool> {
+    self.trace_sampled
   }
 
   /// The cluster and headers of the shadow of a request with `headers`, as the router finalized

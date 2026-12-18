@@ -26,15 +26,9 @@ fn retry_fields(p: &Option<RetryPolicy>) -> [(&'static str, bool); 3] {
   ]
 }
 
-/// The mirror policy fields HCM v2 does not act on, as it has no stats or tracing.
-fn mirror_fields(policies: &[RequestMirrorPolicy]) -> [(&'static str, bool); 2] {
-  [
-    ("stat_prefix", policies.iter().any(|p| set(&p.stat_prefix))),
-    (
-      "trace_sampled",
-      policies.iter().any(|p| set(&p.trace_sampled)),
-    ),
-  ]
+/// The mirror policy fields HCM v2 does not act on, as it has no stats of mirror policies.
+fn mirror_fields(policies: &[RequestMirrorPolicy]) -> [(&'static str, bool); 1] {
+  [("stat_prefix", policies.iter().any(|p| set(&p.stat_prefix)))]
 }
 
 /// The ignored fields, as `level.field`, each named once.
