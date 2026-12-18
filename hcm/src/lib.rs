@@ -55,6 +55,7 @@ pub mod response_flags;
 pub mod router;
 pub mod runtime;
 pub mod scheduler;
+pub mod secret;
 pub mod spare;
 pub mod stats;
 pub mod stream;
@@ -109,6 +110,7 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
     events: Arc::new(config_env::ConfigEvents::new(move || {
       events_scheduler.commit(FILTER_CONFIG_EVENT)
     })),
+    secrets: Vec::new(),
   };
   // SAFETY: Envoy creates network filter configurations on the main thread.
   let node = unsafe { get_local_node() }
@@ -137,6 +139,7 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
           return None;
         }
       }
+      c.secrets = std::mem::take(&mut env.secrets);
       let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || scheduler.commit(RUNTIME_EVENT));
       runtime::on_stale(&wake);
       c.runtime_wake = Some(wake);
@@ -233,6 +236,8 @@ struct HcmConfig {
   runtime_wake: Option<Arc<dyn Fn() + Send + Sync>>,
   /// The RDS subscription to make, and the stat prefix of its stats.
   rds: Option<(config::Rds, String)>,
+  /// The generic secrets that the filters subscribed to, by the IDs of their subscriptions.
+  secrets: Vec<(u64, Arc<secret::GenericSecret>)>,
 }
 
 impl HcmConfig {
@@ -346,6 +351,7 @@ impl HcmConfig {
       rds: config
         .rds
         .map(|rds| (rds, format!("http.{}.", config.stat_prefix))),
+      secrets: Vec::new(),
     })
   }
 }
@@ -440,6 +446,14 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
 
   fn on_route_configuration(&self, name: &str, route_configuration: &[u8], version: &str) -> bool {
     self.update_routes(name, route_configuration, version)
+  }
+
+  fn on_generic_secret(&self, subscription_id: u64, secret: &[u8]) {
+    if let Some((_, s)) = self.secrets.iter().find(|(id, _)| *id == subscription_id) {
+      if !s.update(secret) {
+        envoy_log_warn!("hcm_v2 cannot read the generic secret of subscription {subscription_id}");
+      }
+    }
   }
 
   fn on_config_scheduled(&self, event_id: u64) {
@@ -1861,6 +1875,8 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
 struct NetworkConfig<'a, EC> {
   config: &'a mut EC,
   events: Arc<config_env::ConfigEvents>,
+  /// The generic secrets subscribed to so far, by the IDs of their subscriptions.
+  secrets: Vec<(u64, Arc<secret::GenericSecret>)>,
 }
 
 impl<EC: EnvoyNetworkFilterConfig> config_env::ConfigEnv for NetworkConfig<'_, EC> {
@@ -1912,6 +1928,13 @@ impl<EC: EnvoyNetworkFilterConfig> config_env::ConfigEnv for NetworkConfig<'_, E
 
   fn events(&self) -> Option<Arc<config_env::ConfigEvents>> {
     Some(self.events.clone())
+  }
+
+  fn generic_secret(&mut self, sds_secret_config: &[u8]) -> Option<Arc<secret::GenericSecret>> {
+    let id = self.config.subscribe_generic_secret(sds_secret_config)?;
+    let secret = Arc::new(secret::GenericSecret::default());
+    self.secrets.push((id, secret.clone()));
+    Some(secret)
   }
 }
 

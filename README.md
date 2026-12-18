@@ -175,6 +175,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | Buffer | `envoy.filters.http.buffer` | |
 | Compressor | `envoy.filters.http.compressor` | gzip and Brotli |
 | CORS | `envoy.filters.http.cors` | |
+| Credential injector | `envoy.filters.http.credential_injector` | A generic secret, static or over SDS |
 | CSRF | `envoy.filters.http.csrf` | |
 | Custom response | `envoy.filters.http.custom_response` | The local response and redirect policies |
 | External authorization | `envoy.filters.http.ext_authz` | An HTTP or Envoy gRPC service |

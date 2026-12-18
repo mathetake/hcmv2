@@ -1663,6 +1663,23 @@ impl Envoy {
     std::fs::read_to_string(self.access_log_path(hcm, "log")).map_or(0, |t| t.lines().count())
   }
 
+  /// Has the generic secret `dynamic` of the listener's SDS file be `value`, and waits for Envoy
+  /// to take it.
+  pub fn set_secret(&self, hcm: Hcm, value: &str) {
+    const UPDATES: &str = "sds.dynamic.update_success";
+    let updates = || self.stats(UPDATES).get(UPDATES).copied().unwrap_or(0);
+    let before = updates();
+    // Envoy watches for a file that is moved to the path.
+    let path = self.access_log_path(hcm, "sds.yaml");
+    let new = self.access_log_path(hcm, "sds.yaml.new");
+    std::fs::write(&new, sds_file(Some(value))).unwrap();
+    std::fs::rename(&new, &path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while updates() == before && Instant::now() < deadline {
+      std::thread::sleep(Duration::from_millis(10));
+    }
+  }
+
   fn access_log_path(&self, hcm: Hcm, ext: &str) -> PathBuf {
     self.dir.join(match hcm {
       Hcm::V1 => format!("v1.access.{ext}"),
@@ -1730,6 +1747,35 @@ pub struct Additions<'a> {
   /// Whether there are the clusters `tls` and `tls_h2`, whose hosts take TLS: listeners that
   /// terminate it and pass the bytes on to the HTTP/1.1 and the HTTP/2 backend.
   pub tls_upstreams: bool,
+  /// The static `secrets` of the bootstrap, each a YAML block sequence item.
+  pub secrets: &'a str,
+  /// The file that each listener has of its own for SDS, whose path `SDS_PATH` in `filters` is.
+  pub sds: Sds<'a>,
+}
+
+/// A listener's file for SDS at first; [`Envoy::set_secret`] writes it later.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Sds<'a> {
+  /// There is no file.
+  #[default]
+  None,
+  /// The file has no secret.
+  Empty,
+  /// The file has the generic secret `dynamic` with this value.
+  Secret(&'a str),
+}
+
+/// The file that a listener's filters fetch the generic secret `dynamic` from over SDS, with
+/// `value` as the secret.
+fn sds_file(value: Option<&str>) -> String {
+  let Some(value) = value else {
+    return "resources: []\n".to_string();
+  };
+  format!(
+    "resources:\n- \"@type\": \
+     type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret\n  name: dynamic\n  \
+     generic_secret:\n    secret: {{inline_string: {value:?}}}\n"
+  )
 }
 
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
@@ -4261,8 +4307,16 @@ fn hcm_yaml(
     filters,
     access_logs,
     plain,
+    sds,
     ..
   } = additions;
+  let sds_path = format!("{access_log}.sds.yaml");
+  match sds {
+    Sds::None => {},
+    Sds::Empty => std::fs::write(&sds_path, sds_file(None)).unwrap(),
+    Sds::Secret(value) => std::fs::write(&sds_path, sds_file(Some(value))).unwrap(),
+  }
+  let filters = &filters.replace("SDS_PATH", &format!("{sds_path:?}"));
   if plain {
     let yaml = format!(
       r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
@@ -5165,6 +5219,10 @@ fn config_yaml(
   }
   let tls_clients = tls_clients.trim_end();
   let tls_client_clusters = tls_client_clusters.trim_end();
+  let secrets = match additions.secrets {
+    "" => String::new(),
+    items => format!("  secrets:\n{items}\n"),
+  };
   let outlier_clusters: String = ["v1", "v2"]
     .iter()
     .map(|name| {
@@ -5241,7 +5299,7 @@ static_resources:
 {v2_hcm}
 {tls_clients}
 {tls_fronts}
-  clusters:
+{secrets}  clusters:
 {tls_client_clusters}
 {tls_clusters}
 {outlier_clusters}
@@ -5515,6 +5573,9 @@ pub struct Step {
   pub h2_window: Option<u32>,
   /// The client's view of the frames it was sent tells how the headers of each stream are coded.
   pub coding: bool,
+  /// Instead of anything the client does: the value that the generic secret `dynamic` of the
+  /// listener gets, before the steps after this one run on a connection of their own.
+  pub secret: Option<String>,
 }
 
 impl Step {
@@ -5530,6 +5591,16 @@ impl Step {
       awake: false,
       h2_window: None,
       coding: false,
+      secret: None,
+    }
+  }
+
+  /// The generic secret `dynamic` of the listener becomes `value`, and the steps after this one
+  /// run on a connection of their own.
+  pub fn secret(value: &str) -> Self {
+    Self {
+      secret: Some(value.to_string()),
+      ..Self::new(b"")
     }
   }
 
@@ -5575,7 +5646,7 @@ impl Step {
 }
 
 /// What the client saw on one connection.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct ClientView {
   pub responses: Vec<String>,
   /// Bytes after the last expected response, or how the connection ended.

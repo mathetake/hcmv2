@@ -145,7 +145,22 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
   let hcm_before = hcm_stats(envoy, hcm);
   let router_before = router_stats(envoy, hcm);
   let filter_before = filter_stats(envoy);
-  let client = run_client_with(envoy.port(hcm), steps, Some(backend.port));
+  // A step that changes the listener's secret ends the connection of the steps before it.
+  let mut client = ClientView::default();
+  for steps in steps.split_inclusive(|s| s.secret.is_some()) {
+    let (steps, secret) = match steps.split_last() {
+      Some((last, before)) if last.secret.is_some() => (before, last.secret.as_deref()),
+      _ => (steps, None),
+    };
+    if !steps.is_empty() {
+      let view = run_client_with(envoy.port(hcm), steps, Some(backend.port));
+      client.responses.extend(view.responses);
+      client.end = view.end;
+    }
+    if let Some(value) = secret {
+      envoy.set_secret(hcm, value);
+    }
+  }
   // Streams are traced when they complete, which can be just after the client has the response.
   let expected = client
     .responses
@@ -5522,6 +5537,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(match_upstream_cases())
     .chain(retry_priority_cases())
     .chain(alternate_protocols_cache_cases())
+    .chain(credential_injector_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -13556,6 +13572,221 @@ fn alternate_protocols_cache_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ..Additions::default()
       },
       cases("_by_route"),
+    ),
+  ]
+}
+
+fn credential_injector_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const NAME: &str = "envoy.filters.http.credential_injector";
+  const TYPE: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector";
+  const GENERIC: &str =
+    "type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic";
+  const SECRETS: &str = concat!(
+    "  - name: token\n    generic_secret: {secret: {inline_string: \"Bearer static\"}}\n",
+    "  - name: token_lines\n    generic_secret: {secret: {inline_string: \"abc\\r\\n\\n\"}}\n",
+    "  - name: token_empty\n    generic_secret: {secret: {inline_string: \"\"}}\n",
+    "  - name: token_parts\n    generic_secret: {secrets: {a: {inline_string: \"one\"}}}\n",
+    "  - name: token_bytes\n    generic_secret: {secret: {inline_bytes: \"YSBiIGM=\"}}",
+  );
+  const OVER_SDS: &str =
+    "{name: dynamic, sds_config: {path_config_source: {path: SDS_PATH}, resource_api_version: V3}}";
+  const ALLOWED: &str = "allow_request_without_credential: true, ";
+  // A filter named `name` with `fields` of the filter and `config` of its configuration, each
+  // ending with a comma, and `generic` of its credential.
+  let filter = |name: &str, fields: &str, config: &str, generic: &str| {
+    format!(
+      "- {{name: {name}, {fields}typed_config: {{\"@type\": {TYPE}, {config}credential: {{name: \
+       envoy.http.injected_credentials.generic, typed_config: {{\"@type\": {GENERIC}, \
+       {generic}}}}}}}}}\n"
+    )
+  };
+  let get = |path: &str, extra: &str| req(path, &format!("Host: example.com\r\n{extra}"));
+  let h2 = |request: H2Request| Step::h2(vec![request]);
+  let additions = |filters: String| Additions {
+    filters: filters.leak(),
+    secrets: SECRETS,
+    ..Additions::default()
+  };
+  let by_route = format!(
+    "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    routes:\n    - \
+     match: {{prefix: \"/on/\"}}\n      route: {{cluster: backend, prefix_rewrite: \"/\"}}\n      \
+     typed_per_filter_config:\n        {NAME}: {{\"@type\": \
+     type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {{}}}}\n    - match: \
+     {{prefix: \"/\"}}\n      route: {{cluster: backend}}\n"
+  );
+  vec![
+    (
+      additions(filter(NAME, "", "", "credential: {name: token}")),
+      vec![
+        (
+          "credential_injector_injects",
+          vec![get("/z/x/3", ""), get("/z/x/4", "")],
+        ),
+        (
+          "credential_injector_keeps_the_credential_of_a_request",
+          vec![
+            get("/z/x/3", "Authorization: mine\r\n"),
+            get("/z/x/3", "authorization:\r\n"),
+            get("/z/x/3", "Authorization: one\r\nAuthorization: two\r\n"),
+          ],
+        ),
+        (
+          "credential_injector_over_http2",
+          vec![
+            h2(H2Request::get("/z/x/3")),
+            h2(H2Request::get("/z/x/3").header("authorization", "mine")),
+          ],
+        ),
+        (
+          "credential_injector_before_a_reply_of_the_router",
+          vec![get("/never", "x-envoy-upstream-rq-timeout-ms: 50\r\n")],
+        ),
+      ],
+    ),
+    (
+      additions(filter(
+        NAME,
+        "",
+        "overwrite: true, ",
+        "credential: {name: token_lines}, header: X-Credential, header_value_prefix: \"Basic \"",
+      )),
+      vec![
+        (
+          "credential_injector_overwrites",
+          vec![
+            get("/z/x/3", ""),
+            get("/z/x/3", "X-Credential: mine\r\n"),
+            get(
+              "/z/x/3",
+              "x-credential: one\r\nX-CREDENTIAL: two\r\nAuthorization: mine\r\n",
+            ),
+          ],
+        ),
+        (
+          "credential_injector_overwrites_over_http2",
+          vec![h2(H2Request::get("/z/x/3").header("x-credential", "mine"))],
+        ),
+      ],
+    ),
+    (
+      additions(
+        [
+          filter(NAME, "", "", "credential: {name: token_empty}"),
+          filter(
+            "second",
+            "",
+            "",
+            "credential: {name: token}, header: x-second",
+          ),
+        ]
+        .concat(),
+      ),
+      vec![
+        (
+          "credential_injector_without_a_credential",
+          vec![
+            get("/z/x/3", ""),
+            head("/z/x/3"),
+            get("/z/x/3", "Authorization: mine\r\n"),
+          ],
+        ),
+        (
+          "credential_injector_without_a_credential_over_http2",
+          vec![
+            h2(H2Request::get("/z/x/3")),
+            h2(H2Request::get("/z/x/3").header("authorization", "mine")),
+          ],
+        ),
+      ],
+    ),
+    (
+      additions(
+        [
+          filter(NAME, "", ALLOWED, "credential: {name: token_empty}"),
+          filter(
+            "parts",
+            "",
+            ALLOWED,
+            "credential: {name: token_parts}, header: x-parts",
+          ),
+          filter(
+            "bytes",
+            "",
+            "",
+            "credential: {name: token_bytes}, header: x-bytes",
+          ),
+        ]
+        .concat(),
+      ),
+      vec![(
+        "credential_injector_allows_a_request_without_a_credential",
+        vec![
+          get("/z/x/3", ""),
+          get("/z/x/3", "Authorization: mine\r\nx-parts: mine\r\n"),
+        ],
+      )],
+    ),
+    (
+      additions(filter(NAME, "", "", "credential: {name: token_parts}")),
+      vec![(
+        "credential_injector_of_a_secret_of_parts",
+        vec![get("/z/x/3", "")],
+      )],
+    ),
+    (
+      Additions {
+        sds: Sds::Secret("first"),
+        ..additions(filter(NAME, "", "", &format!("credential: {OVER_SDS}")))
+      },
+      vec![
+        (
+          "credential_injector_follows_its_secret",
+          vec![
+            get("/z/x/3", ""),
+            Step::secret("second\n"),
+            get("/z/x/3", ""),
+            get("/z/x/4", ""),
+            Step::secret(""),
+            get("/z/x/3", ""),
+            Step::secret("third"),
+            get("/z/x/3", ""),
+          ],
+        ),
+        (
+          "credential_injector_follows_its_secret_over_http2",
+          vec![
+            h2(H2Request::get("/z/x/3")),
+            Step::secret("fourth"),
+            h2(H2Request::get("/z/x/3")),
+          ],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        sds: Sds::Empty,
+        ..additions(filter(NAME, "", "", &format!("credential: {OVER_SDS}")))
+      },
+      vec![(
+        "credential_injector_of_a_secret_that_comes_late",
+        vec![get("/z/x/3", ""), Step::secret("late"), get("/z/x/3", "")],
+      )],
+    ),
+    (
+      Additions {
+        routes: by_route.leak(),
+        ..additions(filter(
+          NAME,
+          "disabled: true, ",
+          "",
+          "credential: {name: token}",
+        ))
+      },
+      vec![(
+        "credential_injector_by_route",
+        vec![get("/on/z/x/3", ""), get("/z/x/3", "")],
+      )],
     ),
   ]
 }

@@ -2,6 +2,7 @@
 //! creates it, and through the events it runs on the main thread.
 
 use crate::metrics::{Kind, Update};
+use crate::secret::GenericSecret;
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_metrics_result;
 use envoy_proxy_dynamic_modules_rust_sdk::EnvoyLoadShedPoint;
 use std::cell::Cell;
@@ -21,6 +22,8 @@ pub trait ConfigEnv {
   fn load_shed_point(&mut self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>>;
   /// Where the configuration's events go.
   fn events(&self) -> Option<Arc<ConfigEvents>>;
+  /// Subscribes to the generic secret of a serialized `SdsSecretConfig`.
+  fn generic_secret(&mut self, sds_secret_config: &[u8]) -> Option<Arc<GenericSecret>>;
 }
 
 thread_local! {
@@ -74,6 +77,10 @@ pub fn load_shed_point(name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>> {
 
 pub fn events() -> Option<Arc<ConfigEvents>> {
   with(|e| e.events()).flatten()
+}
+
+pub fn generic_secret(sds_secret_config: &[u8]) -> Option<Arc<GenericSecret>> {
+  with(|e| e.generic_secret(sds_secret_config)).flatten()
 }
 
 /// What runs a scheduled event.
@@ -145,6 +152,9 @@ pub(crate) mod tests {
     /// The load shed points, and whether each sheds load.
     pub load_shed_points: Vec<(String, bool)>,
     pub events: Option<Arc<ConfigEvents>>,
+    /// The generic secrets subscribed to, by the names of their `SdsSecretConfig`s; a name that
+    /// starts with `unknown` is of no secret.
+    pub secrets: Vec<(String, Arc<GenericSecret>)>,
   }
 
   impl ConfigEnv for FakeConfigEnv {
@@ -170,6 +180,18 @@ pub(crate) mod tests {
 
     fn events(&self) -> Option<Arc<ConfigEvents>> {
       self.events.clone()
+    }
+
+    fn generic_secret(&mut self, sds_secret_config: &[u8]) -> Option<Arc<GenericSecret>> {
+      use envoy_types::pb::envoy::extensions::transport_sockets::tls::v3::SdsSecretConfig;
+      use prost::Message;
+      let config = SdsSecretConfig::decode(sds_secret_config).ok()?;
+      if config.name.starts_with("unknown") {
+        return None;
+      }
+      let secret = Arc::new(GenericSecret::default());
+      self.secrets.push((config.name, secret.clone()));
+      Some(secret)
     }
   }
 
