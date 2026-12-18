@@ -1,5 +1,6 @@
 //! The HTTP filters HCM v2 can run, by the type URL of their `typed_config`.
 
+pub mod alternate_protocols_cache;
 pub mod api_key_auth;
 pub mod bandwidth_limit;
 pub mod basic_auth;
@@ -91,6 +92,9 @@ type NewRouteConfig = fn(&[u8]) -> Result<RouteConfig, String>;
 const FILTERS: &[(&str, NewFactory)] = &[
   (dynamic_modules::TYPE_URL, |_, c| {
     dynamic_modules::new_factory(c)
+  }),
+  (alternate_protocols_cache::TYPE_URL, |_, c| {
+    alternate_protocols_cache::new_factory(c)
   }),
   (api_key_auth::TYPE_URL, api_key_auth::new_factory),
   (bandwidth_limit::TYPE_URL, bandwidth_limit::new_factory),

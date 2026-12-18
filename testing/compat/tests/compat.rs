@@ -5521,6 +5521,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(cel_matcher_cases())
     .chain(match_upstream_cases())
     .chain(retry_priority_cases())
+    .chain(alternate_protocols_cache_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -13488,6 +13489,75 @@ fn retry_priority_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ),
     ],
   )]
+}
+
+/// The alternate protocols cache filter, which changes nothing of a request or its response: as
+/// a filter of every request, and as Envoy Gateway has it, disabled but for the routes that
+/// enable it.
+fn alternate_protocols_cache_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const NAME: &str = "envoy.filters.http.alternate_protocols_cache";
+  const TYPE: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.alternate_protocols_cache.v3.FilterConfig";
+  const ALT_SVC: &str = "x-z: alt-svc: h3=\":443\"; ma=86400|alt-svc: h2=\":8443\"\r\n";
+  let routes = format!(
+    "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    routes:\n    - \
+     match: {{prefix: \"/on/\"}}\n      route: {{cluster: backend, prefix_rewrite: \"/\"}}\n      \
+     typed_per_filter_config:\n        {NAME}: {{\"@type\": \
+     type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {{}}}}\n    - match: \
+     {{prefix: \"/h2/\"}}\n      route: {{cluster: h2, prefix_rewrite: \"/\"}}\n      \
+     typed_per_filter_config:\n        {NAME}: {{\"@type\": \
+     type.googleapis.com/envoy.config.route.v3.FilterConfig, config: {{}}}}\n    - match: \
+     {{prefix: \"/\"}}\n      route: {{cluster: backend}}\n"
+  );
+  let get = |path: &str, extra: &str| req(path, &format!("Host: example.com\r\n{extra}"));
+  let cases = |suffix: &str| -> Vec<Case> {
+    let named = |name: &str| -> &'static str { format!("{name}{suffix}").leak() };
+    vec![
+      (
+        named("alternate_protocols_cache_with_alt_svc"),
+        vec![get("/on/z/x/3", ALT_SVC), get("/z/x/3", ALT_SVC)],
+      ),
+      (
+        named("alternate_protocols_cache_without_alt_svc"),
+        vec![get("/on/z/x/3", ""), get("/on/z/chunked-trailers/5", "")],
+      ),
+      (
+        named("alternate_protocols_cache_over_http2"),
+        vec![
+          Step::h2(vec![
+            H2Request::get("/on/z/x/3").header("x-z", "alt-svc: h3=\":443\"")
+          ]),
+          Step::h2(vec![H2Request::get("/z/x/4")]),
+          get("/h2/ok", ""),
+        ],
+      ),
+      (
+        named("alternate_protocols_cache_of_a_reply_of_the_router"),
+        vec![get("/on/never", "x-envoy-upstream-rq-timeout-ms: 50\r\n")],
+      ),
+    ]
+  };
+  vec![
+    (
+      Additions {
+        filters: format!("- name: {NAME}\n  typed_config:\n    \"@type\": {TYPE}\n").leak(),
+        routes: routes.clone().leak(),
+        ..Additions::default()
+      },
+      cases(""),
+    ),
+    (
+      Additions {
+        filters: format!(
+          "- name: {NAME}\n  disabled: true\n  typed_config:\n    \"@type\": {TYPE}\n"
+        )
+        .leak(),
+        routes: routes.leak(),
+        ..Additions::default()
+      },
+      cases("_by_route"),
+    ),
+  ]
 }
 
 fn fault_rate_limit_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
