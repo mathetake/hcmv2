@@ -129,10 +129,14 @@ pub enum Http2Event {
   /// it. Envoy's codec takes its own reset for the peer's where the reset says no protocol error,
   /// which is `remote` too.
   Reset { stream: StreamId, remote: bool },
+  /// The peer began `stream`, whose headers are still coming: the connection manager has it from
+  /// here, as Envoy's has a stream from the head of its first frame, `newStream`. A stream whose
+  /// headers come at once has no such event before them.
+  Begin { stream: StreamId },
   /// What the codec says of `stream`, which it ends with whatever ends it, as
-  /// `StreamImpl::setDetails` has it. A `new` stream had none of its headers passed on, and the
-  /// connection manager has it without them, as Envoy's has a stream from the first frame of its
-  /// headers; a reset of the stream or an error of the connection follows.
+  /// `StreamImpl::setDetails` has it. A `new` stream is one the connection manager has not heard
+  /// of: none of its headers are passed on and it has the stream without them, and a reset of
+  /// the stream or an error of the connection follows.
   Details {
     stream: StreamId,
     new: bool,
@@ -141,6 +145,9 @@ pub enum Http2Event {
   /// The connection failed, and is going away. A `protocol` error is the peer breaking HTTP/2;
   /// otherwise the peer closed the connection or went away with an error.
   Error { protocol: bool },
+  /// The peer broke HTTP/2 in a way nghttp2 gives up reading for, and the connection is over
+  /// with no word to the peer. `details` is what Envoy's codec says of it.
+  Unreadable { details: &'static str },
   /// The peer sent more frames of a kind than Envoy's codec takes, and the connection is over
   /// with no word to the peer. `stream` is the stream the last of the frames came on, if it is
   /// open.

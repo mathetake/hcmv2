@@ -1228,6 +1228,7 @@ impl Connection {
   /// The peer reset the stream this multiplexed connection serves, or, not `remote`, the codec did
   /// as the peer broke the protocol on it; `onResetStream`.
   pub fn on_stream_reset(&mut self, remote: bool) -> Vec<Action> {
+    self.headerless();
     if let Some(s) = self.stream.as_deref_mut() {
       let info = &mut s.chain.state_mut().info;
       info.set_flag(
@@ -1243,11 +1244,19 @@ impl Connection {
     self.on_close()
   }
 
-  /// The codec passes on none of the headers of the stream this multiplexed connection serves:
-  /// the connection manager has the stream without them, as Envoy's has a stream from the first
-  /// frame of its headers; `newStream`.
-  pub fn on_stream_begin(&mut self) {
-    if self.stream.is_none() {
+  /// The stream this multiplexed connection serves began, with its headers still to come:
+  /// `newStream`, at which its timers start and it counts.
+  pub fn on_stream_begin(&mut self) -> Vec<Action> {
+    if self.stream.is_none() && !self.stream_begun {
+      self.begin_stream(false);
+    }
+    self.take_actions()
+  }
+
+  /// The stream began and ends with none of its headers: it is a stream without them, as
+  /// Envoy's is, of which no filter hears.
+  fn headerless(&mut self) {
+    if self.stream.is_none() && self.stream_begun {
       let mut stream = self.new_stream(
         0,
         None,
@@ -1282,6 +1291,7 @@ impl Connection {
     flag: Option<ResponseFlag>,
     details: &str,
   ) -> Vec<Action> {
+    self.headerless();
     self.on_downstream_connection_end();
     let details = self.codec_details.unwrap_or(details);
     if let Some(s) = self.stream.as_deref_mut() {
@@ -2172,16 +2182,11 @@ impl Connection {
     let remote = !self.closed;
     self.closed = true;
     if remote && self.stream.is_none() && self.stream_begun {
-      // Envoy's HTTP/1 codec makes the stream with the request's first byte.
-      self.stream = Some(self.new_stream(
-        0,
-        None,
-        false,
-        false,
-        None,
-        self.shared.routes.snapshot().into(),
-      ));
-      self.count_stream();
+      // A stream that began ends with its connection before its headers were all in: Envoy's
+      // HTTP/1 codec makes the stream with the request's first byte, its HTTP/2 codec with
+      // the head of its first frame, and its filters come with the headers.
+      self.headerless();
+      self.on_downstream_connection_end();
     }
     if !self.is_multiplexed() {
       self.on_downstream_connection_end();
@@ -19214,6 +19219,165 @@ mod tests {
       }
       assert_eq!(stats.get("downstream_rq_active"), None, "{stats:?}");
       assert_eq!(stats.get("downstream_cx_protocol_error"), None);
+    }
+
+    /// `logging`, with a request headers timeout of 5 ms.
+    fn logging_with_a_headers_timeout() -> (ConnectionManager, Arc<Mutex<Vec<u8>>>) {
+      let sink = Arc::new(Mutex::new(Vec::new()));
+      let config = super::access_logs::config_with(
+        None,
+        "%RESPONSE_CODE% %RESPONSE_FLAGS% %REQ(:PATH)% %RESPONSE_CODE_DETAILS%\n",
+      );
+      let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
+      let (c, _) = manager_with(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        Settings {
+          stats: Stats::indexed(),
+          access_logs: vec![Arc::new(log)],
+          timeouts: TimeoutSettings {
+            request_headers_ms: 5,
+            ..TimeoutSettings::none()
+          },
+          ..http2_settings()
+        },
+      );
+      (c, sink)
+    }
+
+    /// The frames of a client that begins, and then the first frame of a `GET` on the stream 1
+    /// whose header block goes on.
+    fn hello_and_open_block() -> Vec<u8> {
+      let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+      bytes.extend(frame(4, 0, 0, &[]));
+      bytes.extend(frame(1, 0x1, 1, &[0x82, 0x86, 0x84, 0x01, 0x01, b'h']));
+      bytes
+    }
+
+    #[test]
+    fn a_stream_begins_with_its_first_frame_and_its_headers_have_their_timeout() {
+      let (mut c, sink) = logging_with_a_headers_timeout();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let (answer, later) = crate::downstream::scoped(&mut d, || {
+        c.start();
+        let a = c.on_downstream_data(&hello_and_open_block(), false);
+        // The stream counts, with none of its headers, and its headers are timed.
+        let timer = a
+          .iter()
+          .find_map(|a| match a {
+            Action::SetTimer { token, ms: 5 } => Some(*token),
+            _ => None,
+          })
+          .expect("the request headers timer");
+        let answer = c.on_timer(timer);
+        // What is left of the block is read, and the next request is served.
+        let mut more = frame(9, 0x4, 1, &[0x00, 0x01, b'a', 0x01, b'1']);
+        more.extend(frame(1, 0x5, 3, &[0x82, 0x86, 0x84, 0x01, 0x01, b'h']));
+        (answer, c.on_downstream_data(&more, false))
+      });
+      // A 408 with its body, then a reset that says the request need not go on.
+      let frames = frames_of(&answer);
+      assert_eq!(
+        frames,
+        [(1, 1, None), (0, 1, None), (3, 1, Some(0))],
+        "{frames:?}"
+      );
+      assert!(!c.is_closed());
+      assert!(
+        text(&later).iter().any(|a| a.starts_with("CONNECT")),
+        "{:?}",
+        text(&later)
+      );
+      assert_eq!(
+        super::access_logs::lines(&sink),
+        ["408 - - request_header_timeout"]
+      );
+      let stats = tally(&mut d);
+      for (name, n) in [
+        ("downstream_rq_total", 2),
+        ("downstream_rq_4xx", 1),
+        ("downstream_rq_header_timeout", 1),
+      ] {
+        assert_eq!(stats.get(name), Some(&n), "{name} {stats:?}");
+      }
+    }
+
+    #[test]
+    fn a_stream_whose_headers_never_all_came_ends_with_its_connection() {
+      // The client leaves.
+      let (mut c, sink) = logging(Default::default());
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        c.on_downstream_data(&hello_and_open_block(), false);
+        c.on_close_event(false)
+      });
+      assert_eq!(
+        super::access_logs::lines(&sink),
+        ["0 DC - downstream_remote_disconnect"]
+      );
+      let stats = tally(&mut d);
+      for name in [
+        "downstream_rq_total",
+        "downstream_rq_rx_reset",
+        "downstream_cx_destroy_remote_active_rq",
+        "downstream_cx_destroy_active_rq",
+      ] {
+        assert_eq!(stats.get(name), Some(&1), "{name} {stats:?}");
+      }
+      // Another frame comes where the block was to go on.
+      let (mut c, sink) = logging(Default::default());
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let a = crate::downstream::scoped(&mut d, || {
+        c.start();
+        let mut bytes = hello_and_open_block();
+        bytes.extend(frame(6, 0, 0, &[0; 8]));
+        c.on_downstream_data(&bytes, false)
+      });
+      assert!(
+        frames_of(&a).contains(&(7, 0, Some(1))),
+        "{:?}",
+        frames_of(&a)
+      );
+      assert_eq!(
+        super::access_logs::lines(&sink),
+        ["0 DPE - codec_error:The_user_callback_function_failed"]
+      );
+      // More frames than nghttp2 reads of one block: not a word to the client.
+      let (mut c, sink) = logging(Default::default());
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let a = crate::downstream::scoped(&mut d, || {
+        c.start();
+        // A value of 513 bytes, one in each frame.
+        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        bytes.extend(frame(4, 0, 0, &[]));
+        let mut block = vec![0x82, 0x86, 0x84, 0x01, 0x01, b'h'];
+        block.extend([0x00, 0x01, b'a', 0x7f, 0x82, 0x03]);
+        bytes.extend(frame(1, 0x1, 1, &block));
+        for _ in 0 .. 513 {
+          bytes.extend(frame(9, 0, 1, b"a"));
+        }
+        c.on_downstream_data(&bytes, false)
+      });
+      assert!(
+        frames_of(&a).iter().all(|f| f.0 == 4),
+        "{:?}",
+        frames_of(&a)
+      );
+      assert!(c.is_closed());
+      assert_eq!(
+        super::access_logs::lines(&sink),
+        ["0 DPE - codec_error:Too_many_CONTINUATION_frames_following_a_HEADER_frame"]
+      );
+      let stats = tally(&mut d);
+      for name in [
+        "downstream_rq_total",
+        "downstream_rq_rx_reset",
+        "downstream_cx_protocol_error",
+        "downstream_cx_destroy_active_rq",
+      ] {
+        assert_eq!(stats.get(name), Some(&1), "{name} {stats:?}");
+      }
     }
 
     #[test]

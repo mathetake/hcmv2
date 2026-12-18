@@ -1839,6 +1839,12 @@ fn timeout_cases() -> Vec<(&'static str, Vec<Step>)> {
       vec![Step::new(b"GET / HTTP/1.1\r\nHost: example.com\r\n")],
     ),
     (
+      "request_cut_off_before_its_headers_end",
+      vec![Step::new(b"GET /echo HTTP/1.1\r\nHost: example.com\r\n")
+        .responses(0)
+        .wait(ms(100))],
+    ),
+    (
       "request_timeout",
       vec![Step::new(
         b"POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 10\r\n\r\nhello",
@@ -4641,6 +4647,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(outbound_flood_cases())
     .chain(premature_reset_cases())
     .chain(http2_header_cases())
+    .chain(http2_block_cases())
     .chain(flush_timeout_cases())
     .chain(many_routes_cases())
     .chain(many_policies_cases())
@@ -6281,6 +6288,327 @@ fn http2_header_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         (
           "h2_rejects_a_trailer_with_an_underscore",
           soon(with(&[&post_1, &data, &underscore_trailers, &get_3])),
+        ),
+      ],
+    ),
+  ]
+}
+
+/// Header blocks that come in pieces: a stream is Envoy's from the head of its `HEADERS` frame,
+/// and nghttp2 reads each header as it comes.
+fn http2_block_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let with = |frames: &[&[u8]]| {
+    let mut all = h2_hello();
+    all.extend(frames.concat());
+    all
+  };
+  let step = |bytes: &[u8], ms: u64| {
+    Step::new(bytes)
+      .responses(0)
+      .wait(Duration::from_millis(ms))
+  };
+  // The pseudo-headers of a GET for /echo.
+  let mut pseudo = vec![0x82, 0x86, 0x04, 0x05];
+  pseudo.extend(b"/echo");
+  pseudo.extend([0x01, 0x0b]);
+  pseudo.extend(b"example.com");
+  // A HEADERS frame that ends its stream and not its block, and a CONTINUATION frame.
+  let open = |stream: u32, block: &[u8]| h2_frame(1, 0x1, stream, block);
+  let cont =
+    |stream: u32, end: bool, block: &[u8]| h2_frame(9, if end { 0x4 } else { 0 }, stream, block);
+  let post_1 = h2_request(1, true);
+  let get_3 = h2_request(3, false);
+  let get_5 = h2_request(5, false);
+  let data = h2_frame(0, 0, 1, b"hi");
+  let ok = h2_block(&[(b"x-a", b"1")]);
+  let bad = h2_block(&[(b"X-A", b"1")]);
+  let many: Vec<u8> = (0 .. 101)
+    .flat_map(|i| h2_block(&[(format!("x-h{i}").as_bytes(), b"v")]))
+    .collect();
+  // 300 headers of a thousand bytes each.
+  let large: Vec<u8> = (0 .. 300)
+    .flat_map(|i| h2_block(&[(format!("x-h{i}").as_bytes(), &[b'a'; 1000][..])]))
+    .collect();
+  let whole = |stream: u32, rest: &[u8]| {
+    let mut b = pseudo.clone();
+    b.extend_from_slice(rest);
+    h2_headers(stream, true, &b)
+  };
+  let value = |stream: u32, n: usize| whole(stream, &h2_block(&[(b"x-big", &vec![b'a'; n][..])]));
+  // A request in a HEADERS frame and `n` CONTINUATION frames, a byte of a value in each.
+  let split = |stream: u32, n: usize| {
+    let mut first = pseudo.clone();
+    first.extend([0x00, 0x03]);
+    first.extend(b"x-s");
+    let coded = h2_string(&vec![b'a'; n]);
+    first.extend(coded[.. coded.len() - n].to_vec());
+    let mut frames = open(stream, &first);
+    for i in 0 .. n {
+      frames.extend(cont(stream, i + 1 == n, b"a"));
+    }
+    frames
+  };
+  let full = whole(1, &ok);
+  let cut = full.len() - 3;
+  // A HEADERS frame with a priority, which comes before its block.
+  let mut priority = vec![0, 0, 0, 0, 16];
+  priority.extend(&pseudo);
+  let prioritized = h2_frame(1, 0x25, 1, &priority);
+  let trailers = h2_frame(1, 0x1, 1, &ok);
+  let rest_and_get = |rest: &[u8]| [rest, &get_3[..]].concat();
+  let defaults: Vec<Case> = vec![
+    // The stream begins with its first frame: the request headers timeout answers it, and
+    // what is left of its block is read for the next request's sake.
+    (
+      "h2_block_left_open_times_out",
+      vec![
+        step(&with(&[&open(1, &pseudo)]), 800),
+        step(&rest_and_get(&cont(1, true, &ok)), 300),
+      ],
+    ),
+    (
+      "h2_block_in_two_frames",
+      vec![
+        step(&with(&[&open(1, &pseudo)]), 100),
+        step(&cont(1, true, &ok), 300),
+      ],
+    ),
+    (
+      "h2_block_left_open_then_close",
+      vec![step(&with(&[&open(1, &pseudo)]), 100)],
+    ),
+    (
+      "h2_headers_frame_cut_times_out",
+      vec![
+        step(&with(&[&full[.. cut]]), 800),
+        step(&rest_and_get(&full[cut ..]), 300),
+      ],
+    ),
+    (
+      "h2_headers_frame_cut_then_close",
+      vec![step(&with(&[&full[.. cut]]), 100)],
+    ),
+    (
+      "h2_headers_frame_head_alone_times_out",
+      vec![
+        step(&with(&[&full[.. 9]]), 800),
+        step(&rest_and_get(&full[9 ..]), 300),
+      ],
+    ),
+    (
+      "h2_headers_frame_head_alone_then_close",
+      vec![step(&with(&[&full[.. 9]]), 100)],
+    ),
+    // The stream begins once the priority is in, not before.
+    (
+      "h2_headers_frame_cut_in_its_priority",
+      vec![
+        step(&with(&[&prioritized[.. 12]]), 800),
+        step(&prioritized[12 ..], 300),
+      ],
+    ),
+    (
+      "h2_headers_frame_cut_after_its_priority_times_out",
+      vec![
+        step(&with(&[&prioritized[.. 15]]), 800),
+        step(&rest_and_get(&prioritized[15 ..]), 300),
+      ],
+    ),
+    // A header that is not HTTP ends the connection as it comes.
+    (
+      "h2_block_invalid_header_in_first_frame",
+      vec![step(
+        &with(&[&open(1, &[&pseudo[..], &bad[..]].concat())]),
+        1500,
+      )],
+    ),
+    (
+      "h2_block_invalid_header_in_first_frame_with_a_request_going",
+      vec![step(
+        &with(&[&post_1, &open(3, &[&pseudo[..], &bad[..]].concat())]),
+        1500,
+      )],
+    ),
+    (
+      "h2_block_invalid_header_in_continuation",
+      vec![
+        step(&with(&[&open(1, &pseudo)]), 100),
+        step(&cont(1, false, &bad), 1500),
+      ],
+    ),
+    // A header over a limit resets the stream as it comes, and the rest is not looked at.
+    (
+      "h2_block_over_a_limit_in_first_frame",
+      vec![
+        step(&with(&[&open(1, &[&pseudo[..], &many[..]].concat())]), 200),
+        step(&rest_and_get(&cont(1, true, &ok)), 300),
+      ],
+    ),
+    (
+      "h2_block_over_a_limit_then_invalid_header",
+      vec![
+        step(&with(&[&open(1, &[&pseudo[..], &many[..]].concat())]), 200),
+        step(&rest_and_get(&cont(1, true, &bad)), 300),
+      ],
+    ),
+    (
+      "h2_block_far_over_the_limit",
+      vec![step(&with(&[&whole(1, &large), &get_3]), 300)],
+    ),
+    (
+      "h2_block_far_over_the_limit_with_a_request_going",
+      vec![step(&with(&[&post_1, &whole(3, &large), &get_5]), 300)],
+    ),
+    // Another frame while the block is open.
+    (
+      "h2_block_left_open_then_ping",
+      vec![step(
+        &with(&[&open(1, &pseudo), &h2_frame(6, 0, 0, &[0; 8])]),
+        1500,
+      )],
+    ),
+    (
+      "h2_block_left_open_then_ping_with_a_request_going",
+      vec![step(
+        &with(&[&post_1, &open(3, &pseudo), &h2_frame(6, 0, 0, &[0; 8])]),
+        1500,
+      )],
+    ),
+    // Frames with nothing in them count against the stream their block began.
+    (
+      "h2_block_in_empty_continuation_frames",
+      vec![step(
+        &with(&[
+          &open(1, &pseudo),
+          &cont(1, false, &[]),
+          &cont(1, false, &[]),
+          &cont(1, true, &[]),
+        ]),
+        1500,
+      )],
+    ),
+    // Trailers have no timeout of their own.
+    (
+      "h2_trailers_left_open",
+      vec![
+        step(&with(&[&post_1, &data, &trailers]), 800),
+        step(&cont(1, true, &ok), 300),
+      ],
+    ),
+    (
+      "h2_trailers_in_two_frames",
+      vec![
+        step(&with(&[&post_1, &data, &trailers]), 100),
+        step(&cont(1, true, &ok), 300),
+      ],
+    ),
+    (
+      "h2_trailers_invalid_header_in_first_frame",
+      vec![step(
+        &with(&[&post_1, &data, &h2_frame(1, 0x1, 1, &bad)]),
+        1500,
+      )],
+    ),
+    // A name or a value longer than nghttp2 takes ends the connection once its length is read.
+    (
+      "h2_block_value_of_65536_bytes",
+      vec![step(&with(&[&value(1, 65_536), &get_3]), 300)],
+    ),
+    (
+      "h2_block_value_of_65537_bytes",
+      vec![step(&with(&[&value(1, 65_537), &get_3]), 1500)],
+    ),
+    (
+      "h2_block_value_of_300000_bytes",
+      vec![step(&with(&[&value(1, 300_000), &get_3]), 1500)],
+    ),
+    (
+      "h2_block_name_of_70000_bytes",
+      vec![step(
+        &with(&[&whole(1, &h2_block(&[(&[b'a'; 70_000][..], b"v")])), &get_3]),
+        1500,
+      )],
+    ),
+    // nghttp2 reads 512 CONTINUATION frames of a block.
+    (
+      "h2_block_in_300_continuation_frames",
+      vec![step(&with(&[&split(1, 300)]), 300)],
+    ),
+    (
+      "h2_block_in_512_continuation_frames",
+      vec![step(&with(&[&split(1, 512)]), 300)],
+    ),
+    (
+      "h2_block_in_513_continuation_frames",
+      vec![step(&with(&[&split(1, 513), &get_3]), 1500)],
+    ),
+    (
+      "h2_block_in_600_continuation_frames_with_a_request_going",
+      vec![step(&with(&[&post_1, &split(3, 600), &get_5]), 1500)],
+    ),
+  ];
+  vec![
+    (Additions::default(), defaults),
+    (
+      Additions {
+        hcm: "stream_error_on_invalid_http_message: true",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_stream_error_block_invalid_header_in_first_frame",
+          vec![
+            step(&with(&[&open(1, &[&pseudo[..], &bad[..]].concat())]), 200),
+            step(&rest_and_get(&cont(1, true, &ok)), 300),
+          ],
+        ),
+        (
+          "h2_stream_error_block_invalid_header_in_both_frames",
+          vec![
+            step(&with(&[&open(1, &[&pseudo[..], &bad[..]].concat())]), 200),
+            step(&rest_and_get(&cont(1, true, &bad)), 300),
+          ],
+        ),
+        (
+          "h2_stream_error_trailers_invalid_header_in_first_frame",
+          vec![
+            step(&with(&[&post_1, &data, &h2_frame(1, 0x1, 1, &bad)]), 200),
+            step(&rest_and_get(&cont(1, true, &ok)), 300),
+          ],
+        ),
+      ],
+    ),
+    // A stream over what the connection takes is refused at its first frame.
+    (
+      Additions {
+        hcm: "http2_protocol_options: {max_concurrent_streams: 1}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_block_of_a_refused_stream",
+          vec![
+            step(&with(&[&post_1, &open(3, &pseudo)]), 200),
+            step(
+              &[&cont(3, true, &ok)[..], &h2_frame(0, 1, 1, b"hi")[..]].concat(),
+              300,
+            ),
+            step(&get_5, 300),
+          ],
+        ),
+        (
+          "h2_block_of_a_refused_stream_with_an_invalid_header",
+          vec![
+            step(
+              &with(&[&post_1, &open(3, &[&pseudo[..], &bad[..]].concat())]),
+              200,
+            ),
+            step(
+              &[&cont(3, true, &ok)[..], &h2_frame(0, 1, 1, b"hi")[..]].concat(),
+              300,
+            ),
+            step(&get_5, 300),
+          ],
         ),
       ],
     ),

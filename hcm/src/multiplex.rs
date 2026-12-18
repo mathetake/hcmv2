@@ -153,6 +153,8 @@ pub struct Http2Connection {
   /// Hubs whose connection has bytes to write after a stream left it.
   dirty: Vec<UpstreamId>,
   next_index: u64,
+  /// The stream the codec said began, whose headers were still to come.
+  begun: Option<StreamId>,
   actions: Vec<Action>,
   /// A buffer of a stream's actions that were kept, for the next stream's actions.
   spare: Vec<Action>,
@@ -226,6 +228,7 @@ impl Http2Connection {
       locals: IdMap::default(),
       dirty: Vec::new(),
       next_index: 1,
+      begun: None,
       actions: handed_over.actions,
       spare: Vec::new(),
       downstream: handed_over.downstream,
@@ -747,6 +750,11 @@ impl Http2Connection {
             }
           }
         },
+        Http2Event::Begin { stream } => {
+          self.begun = Some(stream);
+          self.begin_stream(stream);
+          self.stream_begins(stream);
+        },
         Http2Event::Details {
           stream,
           new,
@@ -754,19 +762,24 @@ impl Http2Connection {
         } => {
           if new {
             self.begin_stream(stream);
+            self.stream_begins(stream);
           }
-          let index = self.index_of_stream(stream);
-          if let Some(s) = index.and_then(|i| self.streams.get_mut(&i)) {
-            if new {
-              s.connection.on_stream_begin();
-            }
-            if let Some(details) = details {
+          if let Some(details) = details {
+            if let Some(s) = self
+              .index_of_stream(stream)
+              .and_then(|i| self.streams.get_mut(&i))
+            {
               s.connection.set_codec_details(details);
             }
           }
-          if let Some(index) = index.filter(|_| new) {
-            self.refresh(index);
-          }
+        },
+        Http2Event::Unreadable { details } => {
+          self
+            .shared
+            .settings
+            .stats
+            .inc(Stat::DownstreamCxProtocolError);
+          self.codec_error(details);
         },
         Http2Event::Error { protocol: true } => {
           self
@@ -822,7 +835,10 @@ impl Http2Connection {
   }
 
   fn start_stream(&mut self, id: StreamId, headers: crate::headers::HeaderMap, end_stream: bool) {
-    self.begin_stream(id);
+    // The stream began before its headers were all in, or begins with them.
+    if self.begun.take() != Some(id) {
+      self.begin_stream(id);
+    }
     self.stream_event(
       id,
       ServerEvent::Headers {
@@ -831,6 +847,17 @@ impl Http2Connection {
         end_stream,
       },
     );
+  }
+
+  /// The stream `id` began with none of its headers in hand: its timers start, and it counts.
+  fn stream_begins(&mut self, id: StreamId) {
+    let Some(index) = self.index_of_stream(id) else {
+      return;
+    };
+    if let Some(s) = self.streams.get_mut(&index) {
+      let actions = s.connection.on_stream_begin();
+      self.settle(index, actions);
+    }
   }
 
   /// `newStream`: the connection manager has the stream `id`, which Envoy's has from the first

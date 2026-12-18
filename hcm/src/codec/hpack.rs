@@ -241,10 +241,25 @@ impl Table {
   }
 }
 
+/// Why a field of a block was not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unread {
+  /// The bytes end within it.
+  Short,
+  /// It is not one.
+  Bad,
+}
+
+impl From<HpackError> for Unread {
+  fn from(_: HpackError) -> Self {
+    Unread::Bad
+  }
+}
+
 /// Reads an integer with an `n`-bit prefix (Section 5.1) at `*at`, moving past it.
-fn read_int(block: &[u8], at: &mut usize, n: u32) -> Result<usize, HpackError> {
+fn read_int(block: &[u8], at: &mut usize, n: u32) -> Result<usize, Unread> {
   let mask = (1usize << n) - 1;
-  let first = *block.get(*at).ok_or(HpackError)? as usize & mask;
+  let first = *block.get(*at).ok_or(Unread::Short)? as usize & mask;
   *at += 1;
   if first < mask {
     return Ok(first);
@@ -252,11 +267,11 @@ fn read_int(block: &[u8], at: &mut usize, n: u32) -> Result<usize, HpackError> {
   let mut value = mask;
   let mut shift = 0;
   loop {
-    let b = *block.get(*at).ok_or(HpackError)?;
+    let b = *block.get(*at).ok_or(Unread::Short)?;
     *at += 1;
     // Nothing this codec reads comes near 2^28; more is a peer trying to overflow.
     if shift > 21 {
-      return Err(HpackError);
+      return Err(Unread::Bad);
     }
     value += usize::from(b & 0x7f) << shift;
     shift += 7;
@@ -268,19 +283,19 @@ fn read_int(block: &[u8], at: &mut usize, n: u32) -> Result<usize, HpackError> {
 
 /// Reads a string literal (Section 5.2) at `*at`, moving past it: in place, or decoded into
 /// `scratch` if it is Huffman coded. One that takes more than `max` bytes in the block is an
-/// error.
+/// error, which shows before all of it has come.
 fn read_string<'a>(
   block: &'a [u8],
   at: &mut usize,
   scratch: &'a mut Vec<u8>,
   max: usize,
-) -> Result<&'a [u8], HpackError> {
-  let huffman = block.get(*at).ok_or(HpackError)? & 0x80 != 0;
+) -> Result<&'a [u8], Unread> {
+  let huffman = block.get(*at).ok_or(Unread::Short)? & 0x80 != 0;
   let len = read_int(block, at, 7)?;
   if len > max {
-    return Err(HpackError);
+    return Err(Unread::Bad);
   }
-  let raw = block.get(*at .. *at + len).ok_or(HpackError)?;
+  let raw = block.get(*at .. *at + len).ok_or(Unread::Short)?;
   *at += len;
   if !huffman {
     return Ok(raw);
@@ -353,50 +368,118 @@ impl Decoder {
     mut f: impl FnMut(&[u8], &[u8]),
   ) -> Result<(), HpackError> {
     let mut at = 0;
-    let max = self.max_string;
-    // A table size update comes only before the first header of a block.
     let mut headers = false;
     while at < block.len() {
-      let b = block[at];
-      if b & 0x80 != 0 {
-        let index = read_int(block, &mut at, 7)?;
-        let (name, value) = self.table.get(index)?;
-        f(name, value);
-        headers = true;
-      } else if b & 0x40 != 0 {
-        let index = read_int(block, &mut at, 6)?;
-        let entry = {
-          let name = if index == 0 {
-            read_string(block, &mut at, &mut self.name, max)?
-          } else {
-            self.table.get(index)?.0
-          };
-          let value = read_string(block, &mut at, &mut self.value, max)?;
-          Entry::new(name, value)
-        };
-        f(entry.name(), entry.value());
-        self.table.insert(entry);
-        headers = true;
-      } else if b & 0x20 != 0 {
-        let size = read_int(block, &mut at, 5)?;
-        if headers || size > self.limit {
-          return Err(HpackError);
-        }
-        self.table.resize(size);
-      } else {
-        let index = read_int(block, &mut at, 4)?;
-        let name = if index == 0 {
-          read_string(block, &mut at, &mut self.name, max)?
-        } else {
-          self.table.get(index)?.0
-        };
-        let value = read_string(block, &mut at, &mut self.value, max)?;
-        f(name, value);
-        headers = true;
-      }
+      self
+        .field(block, &mut at, &mut headers, &mut f)
+        .map_err(|_| HpackError)?;
     }
     Ok(())
   }
+
+  /// Reads the fields that are whole in `bytes`, which go on from where the bytes of the block
+  /// read before them ended, and tells how many bytes they are: the rest is the start of a field
+  /// whose end has not come. `headers` is whether the block had a header yet, which it keeps
+  /// between the calls for one block.
+  pub fn decode_part(
+    &mut self,
+    bytes: &[u8],
+    headers: &mut bool,
+    mut f: impl FnMut(&[u8], &[u8]),
+  ) -> Result<usize, HpackError> {
+    let mut at = 0;
+    while at < bytes.len() {
+      let mut next = at;
+      match self.field(bytes, &mut next, headers, &mut f) {
+        Ok(()) => at = next,
+        Err(Unread::Short) => break,
+        Err(Unread::Bad) => return Err(HpackError),
+      }
+    }
+    Ok(at)
+  }
+
+  /// Reads the field at `*at`, moving past it. The table changes only once all of the field is
+  /// read. A table size update comes only before the first header of a block.
+  #[inline(always)]
+  fn field(
+    &mut self,
+    block: &[u8],
+    at: &mut usize,
+    headers: &mut bool,
+    f: &mut impl FnMut(&[u8], &[u8]),
+  ) -> Result<(), Unread> {
+    let max = self.max_string;
+    let b = block[*at];
+    if b & 0x80 != 0 {
+      let index = read_int(block, at, 7)?;
+      let (name, value) = self.table.get(index)?;
+      f(name, value);
+      *headers = true;
+    } else if b & 0x40 != 0 {
+      let index = read_int(block, at, 6)?;
+      let entry = {
+        let name = if index == 0 {
+          read_string(block, at, &mut self.name, max)?
+        } else {
+          self.table.get(index)?.0
+        };
+        let value = read_string(block, at, &mut self.value, max)?;
+        Entry::new(name, value)
+      };
+      f(entry.name(), entry.value());
+      self.table.insert(entry);
+      *headers = true;
+    } else if b & 0x20 != 0 {
+      let size = read_int(block, at, 5)?;
+      if *headers || size > self.limit {
+        return Err(Unread::Bad);
+      }
+      self.table.resize(size);
+    } else {
+      let index = read_int(block, at, 4)?;
+      let name = if index == 0 {
+        read_string(block, at, &mut self.name, max)?
+      } else {
+        self.table.get(index)?.0
+      };
+      let value = read_string(block, at, &mut self.value, max)?;
+      f(name, value);
+      *headers = true;
+    }
+    Ok(())
+  }
+}
+
+/// How many bytes the field that `bytes` begins with takes at least, by the lengths it has read
+/// of it so far, and at any rate more than `bytes`: all the field takes, once its lengths are
+/// all in `bytes`. Its strings are not read, so a field that comes a few bytes at a time need
+/// not be read again for each of them.
+pub fn field_needs(bytes: &[u8]) -> usize {
+  let more = bytes.len() + 1;
+  let Some(&b) = bytes.first() else {
+    return more;
+  };
+  let (prefix, strings) = match b {
+    0x80 ..= 0xff => (7, false),
+    0x40 ..= 0x7f => (6, true),
+    0x20 ..= 0x3f => (5, false),
+    _ => (4, true),
+  };
+  let mut at = 0;
+  let Ok(index) = read_int(bytes, &mut at, prefix) else {
+    return more;
+  };
+  if !strings {
+    return at.max(more);
+  }
+  for _ in 0 .. if index == 0 { 2 } else { 1 } {
+    let Ok(len) = read_int(bytes, &mut at, 7) else {
+      return more.max(at + 1);
+    };
+    at = at.saturating_add(len);
+  }
+  at.max(more)
 }
 
 /// How the encoder writes a header that is not in a table.
@@ -987,7 +1070,16 @@ impl Bits<'_> {
   }
 }
 
+#[cfg(test)]
+thread_local! {
+  /// How many bytes this thread decoded from their Huffman code, for the tests of how often a
+  /// string is read.
+  pub static HUFFMAN_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn huffman_decode(coded: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
+  #[cfg(test)]
+  HUFFMAN_DECODED.with(|n| n.set(n.get() + coded.len()));
   // Each table entry writes two bytes, of which the second only counts if the entry completes
   // two codes; there is room for both, as no code is shorter than five bits.
   out.reserve(coded.len() * 8 / 5 + 2);
@@ -1352,6 +1444,121 @@ mod tests {
     let second = round_trip(&mut e, &mut d, &headers);
     assert!(second < first - 20, "{second} vs {first}");
     assert_eq!(e.table.size, d.table.size);
+  }
+
+  #[test]
+  fn a_block_read_in_pieces_is_the_block() {
+    let headers = [
+      (":method", "GET"),
+      (":path", "/a/long/path?with=a&query=string"),
+      ("x-custom", "value"),
+      ("cookie", "a=b"),
+      ("x-custom", "value"),
+      ("x-big", &"z~".repeat(200)),
+      ("x-empty", ""),
+    ];
+    // Twice, the second with what the first left in the table.
+    let mut e = Encoder::default();
+    let mut blocks = Vec::new();
+    for _ in 0 .. 2 {
+      let mut block = Vec::new();
+      e.begin(&mut block);
+      for (n, v) in &headers {
+        e.encode(n.as_bytes(), v.as_bytes(), &mut block);
+      }
+      blocks.push(block);
+    }
+    for cut in 1 .. blocks[0].len().max(blocks[1].len()) {
+      let mut d = Decoder::new(4096);
+      for block in &blocks {
+        let mut got = Vec::new();
+        let mut started = false;
+        // What is left of a piece goes before the next.
+        let mut rest: Vec<u8> = Vec::new();
+        for piece in block.chunks(cut) {
+          rest.extend_from_slice(piece);
+          let n = d
+            .decode_part(&rest, &mut started, |n, v| {
+              got.push((
+                String::from_utf8(n.to_vec()).unwrap(),
+                String::from_utf8(v.to_vec()).unwrap(),
+              ));
+            })
+            .unwrap();
+          rest.drain(.. n);
+        }
+        assert!(rest.is_empty(), "{cut}");
+        assert_eq!(got, pairs(&headers), "{cut}");
+      }
+      assert_eq!(d.table.size, e.table.size);
+    }
+  }
+
+  #[test]
+  fn what_an_unfinished_field_needs_is_read_off_its_lengths() {
+    // A literal with a new name of 3 bytes and a value of 200: a byte for what it is, one
+    // for the name's length, two for the value's.
+    let mut field = vec![0x00, 0x03];
+    field.extend(b"x-a");
+    field.extend([0x7f, 0x49]);
+    field.extend([b'v'; 200]);
+    let all = field.len();
+    assert_eq!(all, 1 + 1 + 3 + 2 + 200);
+    for have in 0 .. all {
+      let needs = field_needs(&field[.. have]);
+      assert!(needs > have && needs <= all, "{have}: {needs}");
+      // All of it, once the lengths are in.
+      if have >= 7 {
+        assert_eq!(needs, all, "{have}");
+      }
+    }
+    // Before the value's length shows, what the name takes and a byte.
+    assert_eq!(field_needs(&field[.. 2]), 6);
+    // A name from a table, with an index that takes two bytes.
+    let mut field = vec![0x0f, 0x2f, 0x05];
+    field.extend(b"hello");
+    assert_eq!(field_needs(&field[.. 1]), 2);
+    assert_eq!(field_needs(&field[.. 2]), 3);
+    assert_eq!(field_needs(&field[.. 3]), 8);
+    // A field that is all there needs more only for the next: what decodes it says so first.
+    assert_eq!(field_needs(&[0x82]), 2);
+    assert_eq!(field_needs(&[]), 1);
+    // Lengths that are no lengths ask for another byte, at which the block fails.
+    assert_eq!(field_needs(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), 8);
+  }
+
+  #[test]
+  fn a_piece_of_a_block_fails_as_soon_as_it_shows_the_block_is_bad() {
+    let mut d = Decoder::new(4096);
+    d.set_max_string(100);
+    let read =
+      |d: &mut Decoder, bytes: &[u8], started: &mut bool| d.decode_part(bytes, started, |_, _| {});
+    // The start of a name, and of one that is too long whatever comes.
+    assert_eq!(read(&mut d, &[0x00, 100, b'a'], &mut false), Ok(0));
+    assert_eq!(
+      read(&mut d, &[0x00, 101, b'a'], &mut false),
+      Err(HpackError)
+    );
+    assert_eq!(
+      read(&mut d, &[0x00, 1, b'a', 101], &mut false),
+      Err(HpackError)
+    );
+    // An index of nothing, after a header that is read.
+    let mut started = false;
+    assert_eq!(
+      read(&mut d, &[0x82, 0xff, 0x00], &mut started),
+      Err(HpackError)
+    );
+    assert!(started);
+    // A table size update is the block's first, in whatever piece.
+    assert_eq!(read(&mut d, &[0x20], &mut false), Ok(1));
+    assert_eq!(read(&mut d, &[0x20], &mut true), Err(HpackError));
+    // An integer that never ends is short until it is too long.
+    assert_eq!(read(&mut d, &[0xff, 0x80, 0x80], &mut false), Ok(0));
+    assert_eq!(
+      read(&mut d, &[0xff, 0x80, 0x80, 0x80, 0x80, 0x80], &mut false),
+      Err(HpackError)
+    );
   }
 
   #[test]
