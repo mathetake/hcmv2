@@ -2841,6 +2841,118 @@ fn health_check_cases() -> Vec<Case> {
   ]
 }
 
+/// The basic auth filter: the users of the filter and of a route, credentials that are none, the
+/// realm of the challenge, and what a request that passes gets.
+fn basic_auth_cases() -> Vec<Case> {
+  let get = |path: &str, extra: &str| req(path, &format!("Host: ba.example.com\r\n{extra}"));
+  let with = |credential: &str| get("/ba/x", &format!("authorization: {credential}\r\n"));
+  vec![
+    (
+      "basic_auth_users",
+      vec![
+        with("Basic YWxpY2U6c2VjcmV0"),
+        with("Basic YWxpY2U6d3Jvbmc="),
+        with("Basic Ym9iOg=="),
+        with("Basic ZGF2ZTp4"),
+        with("Basic Y29sb25zOmI6Yw=="),
+        get("/ba/x", ""),
+      ],
+    ),
+    (
+      "basic_auth_scheme_and_padding",
+      vec![
+        with("basic YWxpY2U6c2VjcmV0"),
+        with("BASIC Ym9iOg"),
+        with("Basic Ym9iOg="),
+        with("Basic Ym9iOg==="),
+        with("Basic  YWxpY2U6c2VjcmV0"),
+        with("Basic YWxpY2U6c2VjcmV0 "),
+        with("Basic\tYWxpY2U6c2VjcmV0"),
+      ],
+    ),
+    (
+      "basic_auth_no_basic_credential",
+      vec![
+        with("Bearer YWxpY2U6c2VjcmV0"),
+        with("Basic"),
+        with("Basic "),
+        with("Basic !!!!"),
+        with("Basic YWxpY2U="),
+        with("YWxpY2U6c2VjcmV0"),
+        get("/ba/x", "authorization:\r\n"),
+      ],
+    ),
+    (
+      "basic_auth_first_header_counts",
+      vec![
+        get(
+          "/ba/x",
+          "authorization: Basic YWxpY2U6c2VjcmV0\r\nauthorization: Bearer x\r\n",
+        ),
+        get(
+          "/ba/x",
+          "authorization: Bearer x\r\nauthorization: Basic YWxpY2U6c2VjcmV0\r\n",
+        ),
+      ],
+    ),
+    (
+      "basic_auth_username_header",
+      vec![
+        get(
+          "/ba/x",
+          "x-user: spoofed\r\nauthorization: Basic YWxpY2U6c2VjcmV0\r\nx-user: again\r\n",
+        ),
+        get(
+          "/ba/x",
+          "x-user: spoofed\r\nauthorization: Basic YWxpY2U6d3Jvbmc=\r\n",
+        ),
+        get("/ba/direct", "authorization: Basic YWxpY2U6c2VjcmV0\r\n"),
+        get("/ba/direct", ""),
+      ],
+    ),
+    (
+      "basic_auth_realm_of_the_request",
+      vec![
+        get("/ba/a%22b?c=\"d\"&e=\\f", ""),
+        get(&format!("/ba/{}", "x".repeat(300)), ""),
+        get("/ba/x", "x-forwarded-proto: https\r\n"),
+        Step::new(b"HEAD /ba/x HTTP/1.1\r\nHost: ba.example.com\r\n\r\n"),
+        get(
+          "/ba/x",
+          "content-type: application/grpc\r\nte: trailers\r\n",
+        ),
+      ],
+    ),
+    (
+      "basic_auth_route_users",
+      vec![
+        get("/ba/route", "authorization: Basic Y2Fyb2w6cHc=\r\n"),
+        get("/ba/route", "authorization: Basic YWxpY2U6c2VjcmV0\r\n"),
+        get("/ba/route", ""),
+        get("/ba/nobody", "authorization: Basic YWxpY2U6c2VjcmV0\r\n"),
+        get("/ba/nobody", ""),
+        get("/other", ""),
+      ],
+    ),
+    (
+      "basic_auth_allow_missing",
+      vec![
+        get("/ba/realm", ""),
+        get("/ba/realm", "authorization: Basic YWxpY2U6d3Jvbmc=\r\n"),
+        get("/ba/realm", "x-credential: Bearer x\r\n"),
+        get("/ba/realm", "x-credential: Basic YWxpY2U6c2VjcmV0\r\n"),
+        get("/ba/realm", "x-credential: Basic YWxpY2U6d3Jvbmc=\r\n"),
+        get("/ba/realm", "x-credential: Basic !\r\n"),
+        get("/ba/realm/route", "x-credential: Basic Y2Fyb2w6cHc=\r\n"),
+        get(
+          "/ba/realm/route",
+          "x-credential: Basic YWxpY2U6c2VjcmV0\r\n",
+        ),
+      ],
+    ),
+  ]
+}
+
 fn csrf_cases() -> Vec<Case> {
   let send = |method: &str, path: &str, extra: &str| {
     Step::new(
@@ -4532,6 +4644,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(header_to_metadata_cases());
   cases.extend(health_check_cases());
   cases.extend(csrf_cases());
+  cases.extend(basic_auth_cases());
   cases.extend(jwt_authn_cases());
   cases.extend(grpc_web_cases());
   cases.extend(ext_proc_cases());

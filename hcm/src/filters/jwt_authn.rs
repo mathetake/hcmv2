@@ -18,7 +18,7 @@ use crate::filter::{
   LocalReply,
   TrailersStatus,
 };
-use crate::filters::FactoryContext;
+use crate::filters::{original_uri, FactoryContext};
 use crate::headers::HeaderMap;
 use crate::router::matcher::{
   headers_match,
@@ -464,22 +464,6 @@ fn details(message: &str) -> String {
     })
     .collect();
   format!("jwt_authn_access_denied{{{message}}}")
-}
-
-/// `Http::Utility::buildOriginalUri`, with the path cut at 256 bytes.
-fn original_uri(h: &HeaderMap) -> Vec<u8> {
-  let Some(path) = h.get(b":path") else {
-    return Vec::new();
-  };
-  let path = h.get(b"x-envoy-original-path").unwrap_or(path);
-  let path = &path[.. path.len().min(256)];
-  [
-    h.get(b"x-forwarded-proto").unwrap_or_default(),
-    b"://",
-    h.get(b":authority").unwrap_or_default(),
-    path,
-  ]
-  .concat()
 }
 
 impl Filter {

@@ -2282,6 +2282,48 @@ const ROUTE_CONFIG: &str = r#"route_config:
           config: {}
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: basic_auth
+    domains: ["ba.example.com"]
+    routes:
+    - match: {prefix: "/ba/route"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ba:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuthPerRoute
+          users: {inline_string: "carol:{SHA}GpHWL3ymc5liWkNopqtdSjuqYHM="}
+          realm: route
+    - match: {prefix: "/ba/nobody"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ba:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuthPerRoute
+          users: {inline_string: ""}
+    - match: {prefix: "/ba/realm/route"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ba_realm:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuthPerRoute
+          users: {inline_string: "carol:{SHA}GpHWL3ymc5liWkNopqtdSjuqYHM="}
+    - match: {prefix: "/ba/realm"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ba_realm:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ba/direct"}
+      direct_response: {status: 200, body: {inline_string: direct}}
+      typed_per_filter_config:
+        ba:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ba/"}
+      route: {cluster: backend, prefix_rewrite: "/rewritten/"}
+      typed_per_filter_config:
+        ba:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: grpc_web
     domains: ["grpc-web.example.com"]
     typed_per_filter_config:
@@ -3575,7 +3617,7 @@ const ACCESS_LOG_FORMAT: &str = concat!(
    rl=%DYNAMIC_METADATA(envoy.filters.http.ratelimit)% %FILTER_STATE(ea_shadow.shadow:PLAIN)% \
    h2m=%DYNAMIC_METADATA(envoy.filters.http.header_to_metadata)% %DYNAMIC_METADATA(h2m)% \
    ep=%DYNAMIC_METADATA(ep)% jwt=%DYNAMIC_METADATA(envoy.filters.http.jwt_authn)% \
-   fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.fs):4% \
+   ba=%DYNAMIC_METADATA(ba)% fs=%FILTER_STATE(recorder.fs:PLAIN)% %FILTER_STATE(recorder.fs):4% \
    %FILTER_STATE(recorder.conn:PLAIN)% %FILTER_STATE(envoy.bool)% %FILTER_STATE(recorder.obj)% \
    cf=%CUSTOM_FLAGS% vc=%VIRTUAL_CLUSTER_NAME% ra=%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT% \
    %TRACE_ID% %SPAN_ID% g=%GRPC_STATUS% %GRPC_STATUS(SNAKE_STRING)% %GRPC_STATUS_NUMBER% \
@@ -4139,6 +4181,27 @@ http_filters:
     "@type": type.googleapis.com/envoy.extensions.filters.http.csrf.v3.CsrfPolicy
     filter_enabled: {{default_value: {{numerator: 0}}}}
     shadow_enabled: {{default_value: {{numerator: 100}}}}
+- name: ba
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuth
+    users:
+      inline_string: |-
+        alice:{{SHA}}5en6G6MezRroT3XKqkdPOmY/BfQ=
+
+        # nobody:{{SHA}}5en6G6MezRroT3XKqkdPOmY/BfQ=
+        bob:{{SHA}}2jmj7l5rSw0yVb/vlWAYkK/YBwk=
+        colons:{{SHA}}Jd0Lt3GPigtAKr++DiQLPn0y8fY=
+    forward_username_header: X-User
+    emit_dynamic_metadata: true
+- name: ba_realm
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuth
+    users: {{inline_string: "alice:{{SHA}}5en6G6MezRroT3XKqkdPOmY/BfQ="}}
+    authentication_header: X-Credential
+    allow_missing: true
+    realm: 'the "compat" \realm'
 - name: jwt
   disabled: true
   typed_config:

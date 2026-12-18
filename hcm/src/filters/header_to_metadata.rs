@@ -2,6 +2,7 @@
 //! dynamic metadata from request and response headers and cookies.
 
 use crate::filter::{FilterCallbacks, HeaderKind, HeadersStatus, HttpFilter, HttpFilterFactory};
+use crate::filters::decode_without_padding;
 use crate::headers::HeaderMap;
 use crate::metrics::Counter;
 use crate::router::matcher::cookies;
@@ -414,18 +415,6 @@ impl Config {
       Direction::Response => &s.response_metadata_added,
     });
   }
-}
-
-/// `Base64::decodeWithoutPadding`: up to two trailing `=` dropped, then standard base64 without
-/// padding whose unused bits are 0. Nothing for an empty result.
-fn decode_without_padding(v: &[u8]) -> Option<Vec<u8>> {
-  use base64::Engine;
-  let v = v.strip_suffix(b"=").unwrap_or(v);
-  let v = v.strip_suffix(b"=").unwrap_or(v);
-  base64::engine::general_purpose::STANDARD_NO_PAD
-    .decode(v)
-    .ok()
-    .filter(|d| !d.is_empty())
 }
 
 /// `absl::SimpleAtod` of the value trimmed of whitespace.

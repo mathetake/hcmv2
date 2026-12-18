@@ -1,5 +1,6 @@
 //! The HTTP filters HCM v2 can run, by the type URL of their `typed_config`.
 
+pub mod basic_auth;
 pub mod buffer;
 pub mod cors;
 pub mod csrf;
@@ -49,6 +50,34 @@ impl FactoryContext<'_> {
   }
 }
 
+/// `Http::Utility::buildOriginalUri`, with the path cut at 256 bytes.
+pub(crate) fn original_uri(h: &crate::headers::HeaderMap) -> Vec<u8> {
+  let Some(path) = h.get(b":path") else {
+    return Vec::new();
+  };
+  let path = h.get(b"x-envoy-original-path").unwrap_or(path);
+  let path = &path[.. path.len().min(256)];
+  [
+    h.get(b"x-forwarded-proto").unwrap_or_default(),
+    b"://",
+    h.get(b":authority").unwrap_or_default(),
+    path,
+  ]
+  .concat()
+}
+
+/// `Base64::decodeWithoutPadding`: up to two trailing `=` dropped, then standard base64 without
+/// padding whose unused bits are 0. Nothing for an empty result.
+pub(crate) fn decode_without_padding(v: &[u8]) -> Option<Vec<u8>> {
+  use base64::Engine;
+  let v = v.strip_suffix(b"=").unwrap_or(v);
+  let v = v.strip_suffix(b"=").unwrap_or(v);
+  base64::engine::general_purpose::STANDARD_NO_PAD
+    .decode(v)
+    .ok()
+    .filter(|d| !d.is_empty())
+}
+
 type NewFactory = fn(&FactoryContext, &[u8]) -> Result<Box<dyn HttpFilterFactory>, String>;
 type NewRouteConfig = fn(&[u8]) -> Result<RouteConfig, String>;
 
@@ -56,6 +85,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (dynamic_modules::TYPE_URL, |_, c| {
     dynamic_modules::new_factory(c)
   }),
+  (basic_auth::TYPE_URL, basic_auth::new_factory),
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
   (cors::TYPE_URL, cors::new_factory),
   (csrf::TYPE_URL, csrf::new_factory),
@@ -84,6 +114,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
     dynamic_modules::ROUTE_TYPE_URL,
     dynamic_modules::new_route_config,
   ),
+  (basic_auth::ROUTE_TYPE_URL, basic_auth::new_route_config),
   (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
   (cors::ROUTE_TYPE_URL, cors::new_route_config),
   (csrf::ROUTE_TYPE_URL, csrf::new_route_config),
