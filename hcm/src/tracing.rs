@@ -317,6 +317,11 @@ pub trait Tracer {
   fn log(&mut self, span: u64, timestamp_ns: u64, event: &str);
   fn set_sampled(&mut self, span: u64, sampled: bool);
   fn use_local_decision(&mut self, span: u64) -> bool;
+  /// `Span::disableLocalDecision`: the span keeps the decision it is given from now on.
+  fn disable_local_decision(&mut self, span: u64);
+  /// `Span::getBaggage`, if the span's baggage has a value for `key`.
+  fn baggage(&mut self, span: u64, key: &str) -> Option<String>;
+  fn set_baggage(&mut self, span: u64, key: &str, value: &str);
   /// `exportedSpan`: the span is reported, so its tags are worth setting.
   fn is_exported(&mut self, span: u64) -> bool;
   fn spawn_child(&mut self, span: u64, kind: SpanKind, name: &str, start_ns: u64) -> Option<u64>;
@@ -395,6 +400,39 @@ impl Span {
 
   pub fn is_exported(&self) -> bool {
     with_tracer(|t| t.is_exported(self.0)).unwrap_or(false)
+  }
+
+  pub fn disable_local_decision(&self) {
+    with_tracer(|t| t.disable_local_decision(self.0));
+  }
+
+  pub fn baggage(&self, key: &str) -> Option<String> {
+    with_tracer(|t| t.baggage(self.0, key)).flatten()
+  }
+
+  pub fn set_baggage(&self, key: &str, value: &str) {
+    with_tracer(|t| t.set_baggage(self.0, key, value));
+  }
+
+  /// What Envoy knows the span by, for a holder that is not this crate's: a dynamic module.
+  pub fn id(&self) -> u64 {
+    self.0
+  }
+
+  /// Gives the span to a holder that knows it by its ID, which is to finish it with
+  /// [`Span::of`].
+  pub fn into_id(self) -> u64 {
+    std::mem::ManuallyDrop::new(self).0
+  }
+
+  /// The span that `id` is of, which is finished when dropped.
+  pub fn of(id: u64) -> Span {
+    Span(id)
+  }
+
+  /// The span that `id` is of, for a caller that does not finish it.
+  pub fn borrowed(id: u64) -> std::mem::ManuallyDrop<Span> {
+    std::mem::ManuallyDrop::new(Span(id))
   }
 
   /// `Span::spawnChild`, as the router does for an upstream request.

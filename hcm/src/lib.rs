@@ -1608,6 +1608,18 @@ impl<ENF: EnvoyNetworkFilter> tracing::Tracer for Downstream<'_, ENF> {
     self.0.span_use_local_decision(span)
   }
 
+  fn disable_local_decision(&mut self, span: u64) {
+    self.0.span_disable_local_decision(span);
+  }
+
+  fn baggage(&mut self, span: u64, key: &str) -> Option<String> {
+    self.0.span_baggage(span, key)
+  }
+
+  fn set_baggage(&mut self, span: u64, key: &str, value: &str) {
+    self.0.span_set_baggage(span, key, value);
+  }
+
   fn is_exported(&mut self, span: u64) -> bool {
     self.0.span_is_exported(span)
   }

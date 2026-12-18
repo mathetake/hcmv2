@@ -45,7 +45,12 @@ impl crate::timers::Timers for FakeTimers {
 
 /// Gives the stream of `cb` a span of the tracer of the connection being driven.
 pub fn start_span(cb: &mut FakeCallbacks) {
-  cb.span = crate::tracing::Span::start(
+  start_span_of(&mut cb.span);
+}
+
+/// Starts a span of the tracer of the connection being driven, for a stream to have as its own.
+pub fn start_span_of(span: &mut Option<crate::tracing::Span>) {
+  *span = crate::tracing::Span::start(
     &mut HeaderMap::new(),
     crate::tracing::SpanKind::default(),
     crate::tracing::Reason::Sampling,

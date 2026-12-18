@@ -299,6 +299,8 @@ pub(crate) mod tests {
     pub remote_decision: bool,
     /// The spans are not reported.
     pub not_exported: bool,
+    /// The baggage the spans were given, as (span, key, value).
+    pub baggage: Vec<(u64, String, String)>,
   }
 
   impl FakeTracer {
@@ -371,6 +373,27 @@ pub(crate) mod tests {
 
     fn use_local_decision(&mut self, _span: u64) -> bool {
       !self.remote_decision
+    }
+
+    fn disable_local_decision(&mut self, span: u64) {
+      self.remote_decision = true;
+      self.calls.push(format!("disable-local-decision {span}"));
+    }
+
+    fn baggage(&mut self, span: u64, key: &str) -> Option<String> {
+      let found = self
+        .baggage
+        .iter()
+        .rev()
+        .find(|(s, k, _)| (*s, k.as_str()) == (span, key));
+      found.map(|(_, _, v)| v.clone())
+    }
+
+    fn set_baggage(&mut self, span: u64, key: &str, value: &str) {
+      self.calls.push(format!("baggage {span} {key}={value}"));
+      self
+        .baggage
+        .push((span, key.to_string(), value.to_string()));
     }
 
     fn is_exported(&mut self, _span: u64) -> bool {

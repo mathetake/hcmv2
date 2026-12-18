@@ -2264,111 +2264,224 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_get_shared_data(
   crate::envoy_callback!("get_shared_data", F).is_some_and(|f| f(key, data_ptr_out))
 }
 
-// HCM v2 does not trace, so a stream has no active span, as in Envoy when tracing is off, and the
-// span callbacks, which act only on spans it gives, do nothing.
+// A span is known to a module by a pointer, which here is the ID that Envoy knows it by: the
+// stream's span, which the stream finishes, or a child span the module started and is to finish.
+// A null pointer is no span, as in Envoy when the stream is not traced, and what a module does
+// to a span that is finished does nothing.
+
+thread_local! {
+  /// What the last span callback that returns text returned, which a module reads until the next
+  /// one on the thread.
+  static SPAN_TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The span behind a module's pointer, if it is of one. It is not finished when dropped.
+fn span_of(span: *mut c_void) -> Option<std::mem::ManuallyDrop<crate::tracing::Span>> {
+  (!span.is_null()).then(|| crate::tracing::Span::borrowed(span as u64))
+}
+
+/// Keeps `text` for the module and points `result` at it, unless there is none.
+fn span_text(text: Option<String>, result: *mut EnvoyBuffer) -> bool {
+  // SAFETY: the module passes a valid output pointer or null.
+  let Some(out) = (unsafe { result.as_mut() }) else {
+    return false;
+  };
+  SPAN_TEXT.with(|kept| {
+    let mut kept = kept.borrow_mut();
+    *kept = text.unwrap_or_default();
+    *out = if kept.is_empty() {
+      NULL_BUFFER
+    } else {
+      envoy_buffer(kept.as_bytes())
+    };
+    !kept.is_empty()
+  })
+}
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_v2_callback_http_get_active_span(
-  _filter_envoy_ptr: *mut c_void,
+  filter_envoy_ptr: *mut c_void,
 ) -> *mut c_void {
-  std::ptr::null_mut()
+  let id = with_callbacks(filter_envoy_ptr, 0, |cb| {
+    cb.active_span().map_or(0, crate::tracing::Span::id)
+  });
+  id as *mut c_void
 }
 
+/// # Safety
+/// Called by a module with a span it was given and valid buffers and output pointers.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_tag(
-  _span: *mut c_void,
-  _key: ModuleBuffer,
-  _value: ModuleBuffer,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_tag(
+  span: *mut c_void,
+  key: ModuleBuffer,
+  value: ModuleBuffer,
 ) {
+  if let Some(span) = span_of(span) {
+    span.tag(&String::from_utf8_lossy(bytes(key)), bytes(value));
+  }
 }
 
+/// # Safety
+/// Called by a module with a span it was given and valid buffers and output pointers.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_tag_batch(
-  _span: *mut c_void,
-  _tags: *const abi::envoy_dynamic_module_type_module_key_value_pair,
-  _tags_size: usize,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_tag_batch(
+  span: *mut c_void,
+  tags: *const abi::envoy_dynamic_module_type_module_key_value_pair,
+  tags_size: usize,
 ) {
+  let Some(span) = span_of(span).filter(|_| !tags.is_null()) else {
+    return;
+  };
+  // SAFETY: the module passes `tags_size` valid pairs.
+  for tag in unsafe { std::slice::from_raw_parts(tags, tags_size) } {
+    let pair = |ptr: *const c_char, length: usize| {
+      bytes(ModuleBuffer {
+        ptr: ptr as _,
+        length,
+      })
+    };
+    span.tag(
+      &String::from_utf8_lossy(pair(tag.key_ptr as _, tag.key_length)),
+      pair(tag.value_ptr as _, tag.value_length),
+    );
+  }
 }
 
+/// # Safety
+/// Called by a module with a span it was given and valid buffers and output pointers.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_operation(
-  _span: *mut c_void,
-  _operation: ModuleBuffer,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_operation(
+  span: *mut c_void,
+  operation: ModuleBuffer,
 ) {
+  if let Some(span) = span_of(span) {
+    span.set_operation(bytes(operation));
+  }
 }
 
+/// # Safety
+/// Called by a module with a span it was given and valid buffers and output pointers.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_log(
-  _filter_envoy_ptr: *mut c_void,
-  _span: *mut c_void,
-  _event: ModuleBuffer,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_span_log(
+  filter_envoy_ptr: *mut c_void,
+  span: *mut c_void,
+  event: ModuleBuffer,
 ) {
+  // Envoy logs with the time of the filter's dispatcher, and not at all without the filter.
+  if let Some(span) = span_of(span).filter(|_| !filter_envoy_ptr.is_null()) {
+    span.log(0, &String::from_utf8_lossy(bytes(event)));
+  }
 }
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_sampled(
-  _span: *mut c_void,
-  _sampled: bool,
+  span: *mut c_void,
+  sampled: bool,
 ) {
+  if let Some(span) = span_of(span) {
+    span.set_sampled(sampled);
+  }
 }
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_disable_local_decision(
-  _span: *mut c_void,
+  span: *mut c_void,
 ) {
+  if let Some(span) = span_of(span) {
+    span.disable_local_decision();
+  }
 }
 
+/// # Safety
+/// Called by a module with a span it was given and valid buffers and output pointers.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_get_baggage(
-  _span: *mut c_void,
-  _key: ModuleBuffer,
-  _result: *mut EnvoyBuffer,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_span_get_baggage(
+  span: *mut c_void,
+  key: ModuleBuffer,
+  result: *mut EnvoyBuffer,
 ) -> bool {
-  false
+  let Some(span) = span_of(span) else {
+    return false;
+  };
+  span_text(span.baggage(&String::from_utf8_lossy(bytes(key))), result)
 }
 
+/// # Safety
+/// Called by a module with a span it was given and valid buffers and output pointers.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_baggage(
-  _span: *mut c_void,
-  _key: ModuleBuffer,
-  _value: ModuleBuffer,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_span_set_baggage(
+  span: *mut c_void,
+  key: ModuleBuffer,
+  value: ModuleBuffer,
 ) {
+  if let Some(span) = span_of(span) {
+    span.set_baggage(
+      &String::from_utf8_lossy(bytes(key)),
+      &String::from_utf8_lossy(bytes(value)),
+    );
+  }
 }
 
+/// # Safety
+/// Called by a module with a span it was given and valid buffers and output pointers.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_get_trace_id(
-  _span: *mut c_void,
-  _result: *mut EnvoyBuffer,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_span_get_trace_id(
+  span: *mut c_void,
+  result: *mut EnvoyBuffer,
 ) -> bool {
-  false
+  let Some(span) = span_of(span) else {
+    return false;
+  };
+  span_text(span.trace_id(), result)
 }
 
+/// # Safety
+/// Called by a module with a span it was given and valid buffers and output pointers.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_get_span_id(
-  _span: *mut c_void,
-  _result: *mut EnvoyBuffer,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_span_get_span_id(
+  span: *mut c_void,
+  result: *mut EnvoyBuffer,
 ) -> bool {
-  false
+  let Some(span) = span_of(span) else {
+    return false;
+  };
+  span_text(span.span_id(), result)
 }
 
+/// `exportedSpan`: whether the span is reported.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_is_sampled(
-  _span: *mut c_void,
-) -> bool {
-  false
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_is_sampled(span: *mut c_void) -> bool {
+  span_of(span).is_some_and(|span| span.is_exported())
 }
 
+/// A child span with the egress tracing configuration, which the module is to finish.
+///
+/// # Safety
+/// Called by a module with a span it was given and valid buffers and output pointers.
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_span_spawn_child(
-  _filter_envoy_ptr: *mut c_void,
-  _span: *mut c_void,
-  _operation_name: ModuleBuffer,
+pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_span_spawn_child(
+  filter_envoy_ptr: *mut c_void,
+  span: *mut c_void,
+  operation_name: ModuleBuffer,
 ) -> *mut c_void {
-  std::ptr::null_mut()
+  let Some(span) = span_of(span).filter(|_| !filter_envoy_ptr.is_null()) else {
+    return std::ptr::null_mut();
+  };
+  let kind = crate::tracing::SpanKind {
+    egress: true,
+    spawn_upstream_span: false,
+  };
+  let name = String::from_utf8_lossy(bytes(operation_name));
+  let child = span.spawn_child(kind, &name, 0);
+  child.map_or(0, crate::tracing::Span::into_id) as *mut c_void
 }
 
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_v2_callback_http_child_span_finish(_span: *mut c_void) {}
+pub extern "C" fn envoy_dynamic_module_v2_callback_http_child_span_finish(span: *mut c_void) {
+  if !span.is_null() {
+    crate::tracing::Span::of(span as u64).finish();
+  }
+}
 
 // A network filter cannot subscribe to secrets, so subscribing fails as for a secret that does not
 // exist, and no secret can be read.
@@ -2724,9 +2837,14 @@ mod tests {
     route_config: Option<crate::router::RouteConfig>,
     route_metadata: Option<Metadata>,
     cluster: Option<String>,
+    span: Option<crate::tracing::Span>,
   }
 
   impl FilterCallbacks for TestCallbacks {
+    fn active_span(&self) -> Option<&crate::tracing::Span> {
+      self.span.as_ref()
+    }
+
     fn headers(&self, kind: HeaderKind) -> Option<&HeaderMap> {
       (kind == HeaderKind::RequestHeaders).then_some(&self.request_headers)
     }
@@ -5169,6 +5287,146 @@ mod tests {
     );
   }
 
+  /// Does to `span` all a module can do to a span, and gives what it read of it: its baggage for
+  /// `k`, its trace ID, its span ID and whether it is sampled, and the child span it started.
+  fn use_span(
+    obj: *mut c_void,
+    span: *mut c_void,
+  ) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    *mut c_void,
+  ) {
+    let text = |found: bool, out: EnvoyBuffer| {
+      found.then(|| String::from_utf8(unsafe { to_vec(out) }).unwrap())
+    };
+    let mut out = NULL_BUFFER;
+    unsafe {
+      envoy_dynamic_module_v2_callback_http_span_set_tag(span, buf(b"k"), buf(b"v"));
+      let (k, v) = (b"batch", b"b");
+      let tags = [abi::envoy_dynamic_module_type_module_key_value_pair {
+        key_ptr: k.as_ptr() as _,
+        key_length: k.len(),
+        value_ptr: v.as_ptr() as _,
+        value_length: v.len(),
+      }];
+      envoy_dynamic_module_v2_callback_http_span_set_tag_batch(span, tags.as_ptr(), 1);
+      envoy_dynamic_module_v2_callback_http_span_set_tag_batch(span, std::ptr::null(), 0);
+      envoy_dynamic_module_v2_callback_http_span_set_operation(span, buf(b"op"));
+      envoy_dynamic_module_v2_callback_http_span_log(obj, span, buf(b"e"));
+      envoy_dynamic_module_v2_callback_http_span_set_sampled(span, true);
+      envoy_dynamic_module_v2_callback_http_span_disable_local_decision(span);
+      let none = envoy_dynamic_module_v2_callback_http_span_get_baggage(span, buf(b"k"), &mut out);
+      assert!(!none && out.ptr.is_null(), "there is no baggage yet");
+      envoy_dynamic_module_v2_callback_http_span_set_baggage(span, buf(b"k"), buf(b"v"));
+      let found = envoy_dynamic_module_v2_callback_http_span_get_baggage(span, buf(b"k"), &mut out);
+      let baggage = text(found, out);
+      let found = envoy_dynamic_module_v2_callback_http_span_get_trace_id(span, &mut out);
+      let trace_id = text(found, out);
+      let found = envoy_dynamic_module_v2_callback_http_span_get_span_id(span, &mut out);
+      let span_id = text(found, out);
+      assert!(!envoy_dynamic_module_v2_callback_http_span_get_span_id(
+        span,
+        std::ptr::null_mut()
+      ));
+      let sampled = envoy_dynamic_module_v2_callback_http_span_is_sampled(span);
+      let child = envoy_dynamic_module_v2_callback_http_span_spawn_child(obj, span, buf(b"c"));
+      (baggage, trace_id, span_id, sampled, child)
+    }
+  }
+
+  #[test]
+  fn a_stream_without_a_span_has_no_active_span_and_no_span_does_nothing() {
+    use crate::downstream::tests::{FakeConnection, FakeTracer};
+    let mut d = FakeConnection {
+      tracer: Some(FakeTracer::default()),
+      ..FakeConnection::default()
+    };
+    let mut f = Fixture::new();
+    crate::downstream::scoped(&mut d, || {
+      f.hook(|obj| {
+        let span = envoy_dynamic_module_v2_callback_http_get_active_span(obj);
+        assert!(span.is_null());
+        let (baggage, trace_id, span_id, sampled, child) = use_span(obj, span);
+        assert_eq!(
+          (baggage, trace_id, span_id, sampled),
+          (None, None, None, false)
+        );
+        assert!(child.is_null());
+        envoy_dynamic_module_v2_callback_http_child_span_finish(child);
+      });
+    });
+    assert_eq!(d.tracer.unwrap().calls, Vec::<String>::new());
+  }
+
+  #[test]
+  fn a_module_changes_the_stream_s_span_and_starts_child_spans_of_it() {
+    use crate::downstream::tests::{FakeConnection, FakeTracer};
+    let mut d = FakeConnection {
+      tracer: Some(FakeTracer::default()),
+      ..FakeConnection::default()
+    };
+    let mut f = Fixture::new();
+    crate::downstream::scoped(&mut d, || {
+      crate::filters::testing::start_span_of(&mut f.cb.span);
+      // Outside of its hooks the filter has no stream to ask.
+      assert!(envoy_dynamic_module_v2_callback_http_get_active_span(f.obj()).is_null());
+      f.hook(|obj| {
+        let span = envoy_dynamic_module_v2_callback_http_get_active_span(obj);
+        assert_eq!(span as u64, 1);
+        let (baggage, trace_id, span_id, sampled, child) = use_span(obj, span);
+        assert_eq!(baggage.as_deref(), Some("v"));
+        assert_eq!(trace_id.as_deref(), Some("trace-of-1"));
+        assert_eq!(span_id.as_deref(), Some("span-1"));
+        assert!(sampled);
+        // The child span is a span like the stream's, and the module's to finish.
+        assert_eq!(child as u64, 2);
+        let (_, trace_id, _, _, grandchild) = use_span(obj, child);
+        assert_eq!(trace_id.as_deref(), Some("trace-of-2"));
+        envoy_dynamic_module_v2_callback_http_child_span_finish(grandchild);
+        envoy_dynamic_module_v2_callback_http_child_span_finish(child);
+        // Without the filter there is no time to log at and no child to start.
+        let null = std::ptr::null_mut();
+        unsafe {
+          envoy_dynamic_module_v2_callback_http_span_log(null, span, buf(b"e"));
+          let orphan =
+            envoy_dynamic_module_v2_callback_http_span_spawn_child(null, span, buf(b"c"));
+          assert!(orphan.is_null());
+        }
+      });
+      f.cb.span = None;
+    });
+    let tracer = d.tracer.unwrap();
+    assert_eq!(tracer.open, Vec::<u64>::new(), "the spans are finished");
+    let of = |id: u64| {
+      tracer
+        .calls
+        .iter()
+        .map(|c| c.split(" at=").next().unwrap().to_string())
+        .filter(|c| c.split(' ').nth(1) == Some(id.to_string().as_str()))
+        .collect::<Vec<_>>()
+    };
+    let changes = |id: u64| {
+      [
+        format!("tag {id} k=v"),
+        format!("tag {id} batch=b"),
+        format!("operation {id} op"),
+        format!("log {id} e"),
+        format!("sampled {id} true"),
+        format!("disable-local-decision {id}"),
+        format!("baggage {id} k=v"),
+      ]
+    };
+    assert_eq!(of(1)[1 .. 8], changes(1));
+    assert_eq!(of(1)[8 ..], ["finish 1"]);
+    assert_eq!(of(2)[0], "child 2 of 1 \"c\" egress");
+    assert_eq!(of(2)[1 .. 8], changes(2));
+    assert_eq!(of(2)[8 ..], ["finish 2"]);
+    assert_eq!(of(3), ["child 3 of 2 \"c\" egress", "finish 3"]);
+  }
+
   #[test]
   fn spans_secrets_and_requests_from_the_configuration_act_as_unavailable() {
     let f = Fixture::new();
@@ -5178,30 +5436,6 @@ mod tests {
     let mut out = NULL_BUFFER;
     let mut id = u64::MAX;
     let null = std::ptr::null_mut();
-    let span = envoy_dynamic_module_v2_callback_http_get_active_span(obj);
-    assert!(span.is_null());
-    envoy_dynamic_module_v2_callback_http_span_set_tag(span, buf(b"k"), buf(b"v"));
-    envoy_dynamic_module_v2_callback_http_span_set_tag_batch(span, std::ptr::null(), 0);
-    envoy_dynamic_module_v2_callback_http_span_set_operation(span, buf(b"op"));
-    envoy_dynamic_module_v2_callback_http_span_log(obj, span, buf(b"e"));
-    envoy_dynamic_module_v2_callback_http_span_set_sampled(span, true);
-    envoy_dynamic_module_v2_callback_http_span_disable_local_decision(span);
-    envoy_dynamic_module_v2_callback_http_span_set_baggage(span, buf(b"k"), buf(b"v"));
-    assert!(!envoy_dynamic_module_v2_callback_http_span_get_baggage(
-      span,
-      buf(b"k"),
-      &mut out
-    ));
-    assert!(!envoy_dynamic_module_v2_callback_http_span_get_trace_id(
-      span, &mut out
-    ));
-    assert!(!envoy_dynamic_module_v2_callback_http_span_get_span_id(
-      span, &mut out
-    ));
-    assert!(!envoy_dynamic_module_v2_callback_http_span_is_sampled(span));
-    let child = envoy_dynamic_module_v2_callback_http_span_spawn_child(obj, span, buf(b"c"));
-    assert!(child.is_null());
-    envoy_dynamic_module_v2_callback_http_child_span_finish(child);
     assert_eq!(
       envoy_dynamic_module_v2_callback_http_filter_config_generic_secret_subscribe(
         config_ptr,

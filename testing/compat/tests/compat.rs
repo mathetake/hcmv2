@@ -8140,6 +8140,43 @@ fn span_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         )],
       ),
       ("spans_of_a_direct_response", vec![at("/direct", "")]),
+      (
+        "spans_a_module_tags_names_and_logs_to",
+        vec![
+          at("/", "x-span: tag,operation,log,ids,baggage,sampled\r\n"),
+          at("/decorated", "x-span: operation,tag\r\n"),
+          at("/direct", "x-span: tag,log\r\n"),
+        ],
+      ),
+      (
+        "spans_a_module_starts_children_of",
+        vec![
+          at("/", "x-span: child,ids\r\n"),
+          at("/status/503", "x-span: child,tag\r\n"),
+        ],
+      ),
+      (
+        "spans_a_module_has_not_sampled",
+        vec![
+          at("/", "x-span: unsample,sampled\r\n"),
+          at("/", "x-span: child,unsample,disable,sampled\r\n"),
+          at("/tagged", "x-tag: t\r\nx-span: tag,unsample\r\n"),
+        ],
+      ),
+      (
+        "spans_a_module_changes_that_are_not_sampled",
+        vec![
+          at(
+            "/unsampled",
+            "x-span: tag,operation,log,ids,child,sampled\r\n",
+          ),
+          at(
+            "/",
+            "x-b3-traceid: 00000000000000aa\r\nx-b3-spanid: 00000000000000bb\r\nx-b3-sampled: \
+             0\r\nx-span: tag,child,ids,sampled\r\n",
+          ),
+        ],
+      ),
       ("spans_not_sampled", vec![at("/unsampled", "")]),
       (
         "spans_whose_route_changes",

@@ -19,8 +19,8 @@
 //! With `x-upstream-info` it records the upstream hosts, the downstream peer and the route's
 //! cluster hosts. With `x-stats: n` it updates the metrics it defines, see
 //! [`Recorder::update_metrics`]. See [`Recorder::metadata`] for the metadata, rerouting and
-//! upstream host headers, [`Recorder::send_callout`] for `x-callout` and
-//! [`Recorder::start_stream`] for `x-stream`.
+//! upstream host headers, [`Recorder::send_callout`] for `x-callout`,
+//! [`Recorder::start_stream`] for `x-stream` and [`Recorder::use_span`] for `x-span`.
 //!
 //! The compatibility tests run it in both HCMs, so the same logic is exported under both symbol
 //! namespaces by [`export_recorder!`]: `hcm_v2_recorder_v1` uses Envoy's `envoy_dynamic_module_*`
@@ -219,6 +219,19 @@ pub struct Callbacks {
   pub config_get_load_shed_point: unsafe extern "C" fn(*mut c_void, Buffer) -> *mut c_void,
   pub load_shed_point_should_shed_load: unsafe extern "C" fn(*mut c_void) -> bool,
   pub get_active_span: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+  pub span_set_tag: unsafe extern "C" fn(*mut c_void, Buffer, Buffer),
+  pub span_set_tag_batch: unsafe extern "C" fn(*mut c_void, *const Header, usize),
+  pub span_set_operation: unsafe extern "C" fn(*mut c_void, Buffer),
+  pub span_log: unsafe extern "C" fn(*mut c_void, *mut c_void, Buffer),
+  pub span_set_sampled: unsafe extern "C" fn(*mut c_void, bool),
+  pub span_disable_local_decision: unsafe extern "C" fn(*mut c_void),
+  pub span_get_baggage: unsafe extern "C" fn(*mut c_void, Buffer, *mut Buffer) -> bool,
+  pub span_set_baggage: unsafe extern "C" fn(*mut c_void, Buffer, Buffer),
+  pub span_get_trace_id: unsafe extern "C" fn(*mut c_void, *mut Buffer) -> bool,
+  pub span_get_span_id: unsafe extern "C" fn(*mut c_void, *mut Buffer) -> bool,
+  pub span_is_sampled: unsafe extern "C" fn(*mut c_void) -> bool,
+  pub span_spawn_child: unsafe extern "C" fn(*mut c_void, *mut c_void, Buffer) -> *mut c_void,
+  pub child_span_finish: unsafe extern "C" fn(*mut c_void),
   pub set_socket_option_int: unsafe extern "C" fn(*mut c_void, i64, i64, u32, u32, i64) -> bool,
   pub get_socket_option_int:
     unsafe extern "C" fn(*mut c_void, i64, i64, u32, u32, *mut i64) -> bool,
@@ -715,12 +728,8 @@ impl Recorder {
     if request_header(cb, envoy, b"x-socket-option").is_some() {
       self.socket_option(cb, envoy);
     }
-    if request_header(cb, envoy, b"x-span").is_some() {
-      let span = (cb.get_active_span)(envoy);
-      self.events.push(format!(
-        "span={}",
-        if span.is_null() { "none" } else { "some" }
-      ));
+    if let Some(ops) = request_header(cb, envoy, b"x-span") {
+      self.use_span(cb, envoy, &ops);
     }
     if self.control(cb, envoy, b"request") {
       return STOP_ITERATION;
@@ -1159,6 +1168,77 @@ impl Recorder {
     self
       .events
       .push(format!("config_stats [{}]", results.join(", ")));
+  }
+
+  /// `x-span`: records whether the stream has a span, and does to it what the header's value
+  /// names, in this order: `tag` sets a tag and a batch of one, `operation` names its operation,
+  /// `log` logs an event, `ids` records whether it has a trace ID and a span ID and how long
+  /// they are, `baggage` sets a baggage value and records what reading it back gives, `child`
+  /// starts a child span, tags it and finishes it, `unsample` has it not sampled, `disable` has
+  /// it keep the decision it is given, and `sampled` records whether it is reported.
+  ///
+  /// # Safety
+  /// `envoy` is the Envoy pointer of the filter, valid for `cb`.
+  unsafe fn use_span(&mut self, cb: &Callbacks, envoy: *mut c_void, ops: &[u8]) {
+    let span = (cb.get_active_span)(envoy);
+    self.events.push(format!(
+      "span={}",
+      if span.is_null() { "none" } else { "some" }
+    ));
+    let ops: Vec<&[u8]> = ops.split(|b| *b == b',').collect();
+    let has = |op: &[u8]| ops.contains(&op);
+    if has(b"tag") {
+      (cb.span_set_tag)(span, Buffer::of(b"rec-tag"), Buffer::of(b"v"));
+      let (k, v) = (b"rec-batch", b"b");
+      let tags = [Header {
+        key_ptr: k.as_ptr(),
+        key_length: k.len(),
+        value_ptr: v.as_ptr(),
+        value_length: v.len(),
+      }];
+      (cb.span_set_tag_batch)(span, tags.as_ptr(), tags.len());
+    }
+    if has(b"operation") {
+      (cb.span_set_operation)(span, Buffer::of(b"rec-op"));
+    }
+    if has(b"log") {
+      (cb.span_log)(envoy, span, Buffer::of(b"rec-event"));
+    }
+    if has(b"ids") {
+      let mut out = Buffer::NULL;
+      let trace = (cb.span_get_trace_id)(span, &mut out).then(|| out.bytes().len());
+      let id = (cb.span_get_span_id)(span, &mut out).then(|| out.bytes().len());
+      self
+        .events
+        .push(format!("span trace_id={trace:?} span_id={id:?}"));
+    }
+    if has(b"baggage") {
+      (cb.span_set_baggage)(span, Buffer::of(b"rec-k"), Buffer::of(b"rec-v"));
+      let mut out = Buffer::NULL;
+      let found = (cb.span_get_baggage)(span, Buffer::of(b"rec-k"), &mut out);
+      let value = found.then(|| String::from_utf8_lossy(out.bytes()).into_owned());
+      self.events.push(format!("span baggage={value:?}"));
+    }
+    if has(b"child") {
+      let child = (cb.span_spawn_child)(envoy, span, Buffer::of(b"rec-child"));
+      self.events.push(format!(
+        "span child={}",
+        if child.is_null() { "none" } else { "some" }
+      ));
+      (cb.span_set_tag)(child, Buffer::of(b"rec-child-tag"), Buffer::of(b"c"));
+      (cb.child_span_finish)(child);
+    }
+    if has(b"unsample") {
+      (cb.span_set_sampled)(span, false);
+    }
+    if has(b"disable") {
+      (cb.span_disable_local_decision)(span);
+    }
+    if has(b"sampled") {
+      self
+        .events
+        .push(format!("span sampled={}", (cb.span_is_sampled)(span)));
+    }
   }
 
   /// Sets `SO_KEEPALIVE` on the upstream connection, and records what reading it back gives.
@@ -1978,6 +2058,32 @@ macro_rules! export_recorder {
         fn load_shed_point_should_shed_load(point: *mut c_void) -> bool;
         #[link_name = concat!($prefix, "callback_http_get_active_span")]
         fn get_active_span(envoy: *mut c_void) -> *mut c_void;
+        #[link_name = concat!($prefix, "callback_http_span_set_tag")]
+        fn span_set_tag(span: *mut c_void, key: Buffer, value: Buffer);
+        #[link_name = concat!($prefix, "callback_http_span_set_tag_batch")]
+        fn span_set_tag_batch(span: *mut c_void, tags: *const Header, size: usize);
+        #[link_name = concat!($prefix, "callback_http_span_set_operation")]
+        fn span_set_operation(span: *mut c_void, operation: Buffer);
+        #[link_name = concat!($prefix, "callback_http_span_log")]
+        fn span_log(envoy: *mut c_void, span: *mut c_void, event: Buffer);
+        #[link_name = concat!($prefix, "callback_http_span_set_sampled")]
+        fn span_set_sampled(span: *mut c_void, sampled: bool);
+        #[link_name = concat!($prefix, "callback_http_span_disable_local_decision")]
+        fn span_disable_local_decision(span: *mut c_void);
+        #[link_name = concat!($prefix, "callback_http_span_get_baggage")]
+        fn span_get_baggage(span: *mut c_void, key: Buffer, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_span_set_baggage")]
+        fn span_set_baggage(span: *mut c_void, key: Buffer, value: Buffer);
+        #[link_name = concat!($prefix, "callback_http_span_get_trace_id")]
+        fn span_get_trace_id(span: *mut c_void, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_span_get_span_id")]
+        fn span_get_span_id(span: *mut c_void, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_http_span_is_sampled")]
+        fn span_is_sampled(span: *mut c_void) -> bool;
+        #[link_name = concat!($prefix, "callback_http_span_spawn_child")]
+        fn span_spawn_child(envoy: *mut c_void, span: *mut c_void, name: Buffer) -> *mut c_void;
+        #[link_name = concat!($prefix, "callback_http_child_span_finish")]
+        fn child_span_finish(span: *mut c_void);
         #[link_name = concat!($prefix, "callback_http_set_socket_option_int")]
         fn set_socket_option_int(
           envoy: *mut c_void,
@@ -2157,6 +2263,19 @@ macro_rules! export_recorder {
         config_get_load_shed_point,
         load_shed_point_should_shed_load,
         get_active_span,
+        span_set_tag,
+        span_set_tag_batch,
+        span_set_operation,
+        span_log,
+        span_set_sampled,
+        span_disable_local_decision,
+        span_get_baggage,
+        span_set_baggage,
+        span_get_trace_id,
+        span_get_span_id,
+        span_is_sampled,
+        span_spawn_child,
+        child_span_finish,
         set_socket_option_int,
         get_socket_option_int,
       };
@@ -2431,6 +2550,10 @@ mod tests {
     (b"x-socket-option", b"1"),
     (b"x-span", b"1"),
   ];
+  const SPAN: [(&[u8], &[u8]); 1] = [(
+    b"x-span",
+    b"tag,operation,log,ids,baggage,child,unsample,disable,sampled",
+  )];
   const CONTROL_NOW: [(&[u8], &[u8]); 1] = [(
     b"x-control",
     b"request:go-away-now,request:drain,complete:go-away",
@@ -2472,6 +2595,7 @@ mod tests {
       22 => &STATS,
       23 => &STATS_BOGUS,
       24 => &CONFIG,
+      25 => &SPAN,
       _ => &DENY,
     }
   }
@@ -2722,6 +2846,19 @@ mod tests {
     config_get_load_shed_point,
     load_shed_point_should_shed_load,
     get_active_span,
+    span_set_tag,
+    span_set_tag_batch,
+    span_set_operation,
+    span_log,
+    span_set_sampled,
+    span_disable_local_decision,
+    span_get_baggage,
+    span_set_baggage,
+    span_get_trace_id,
+    span_get_span_id,
+    span_is_sampled,
+    span_spawn_child,
+    child_span_finish,
     set_socket_option_int,
     get_socket_option_int,
   };
@@ -3107,8 +3244,133 @@ mod tests {
     point == host(44)
   }
 
-  unsafe extern "C" fn get_active_span(_: *mut c_void) -> *mut c_void {
-    std::ptr::null_mut()
+  thread_local! {
+    /// What was done to spans, as the test's fake Envoy saw it.
+    static SPAN_CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+  }
+
+  fn span_call(call: String) {
+    SPAN_CALLS.with(|c| c.borrow_mut().push(call));
+  }
+
+  /// The stream of the host 25 has the span 7, and no other has one.
+  unsafe extern "C" fn get_active_span(envoy: *mut c_void) -> *mut c_void {
+    if envoy == host(25) {
+      host(7)
+    } else {
+      std::ptr::null_mut()
+    }
+  }
+
+  unsafe extern "C" fn span_set_tag(span: *mut c_void, key: Buffer, value: Buffer) {
+    span_call(format!(
+      "tag {} {}={}",
+      span as usize,
+      text(key),
+      text(value)
+    ));
+  }
+
+  unsafe extern "C" fn span_set_tag_batch(span: *mut c_void, tags: *const Header, size: usize) {
+    for t in std::slice::from_raw_parts(tags, size) {
+      let key = Buffer {
+        ptr: t.key_ptr,
+        length: t.key_length,
+      };
+      let value = Buffer {
+        ptr: t.value_ptr,
+        length: t.value_length,
+      };
+      span_call(format!(
+        "batch {} {}={}",
+        span as usize,
+        text(key),
+        text(value)
+      ));
+    }
+  }
+
+  unsafe extern "C" fn span_set_operation(span: *mut c_void, operation: Buffer) {
+    span_call(format!("operation {} {}", span as usize, text(operation)));
+  }
+
+  unsafe extern "C" fn span_log(envoy: *mut c_void, span: *mut c_void, event: Buffer) {
+    span_call(format!(
+      "log {} {} of {}",
+      span as usize,
+      text(event),
+      envoy as usize
+    ));
+  }
+
+  unsafe extern "C" fn span_set_sampled(span: *mut c_void, sampled: bool) {
+    span_call(format!("sampled {} {sampled}", span as usize));
+  }
+
+  unsafe extern "C" fn span_disable_local_decision(span: *mut c_void) {
+    span_call(format!("disable {}", span as usize));
+  }
+
+  /// The baggage has what the last `span_set_baggage` put in it.
+  unsafe extern "C" fn span_get_baggage(span: *mut c_void, key: Buffer, out: *mut Buffer) -> bool {
+    let wanted = format!("baggage {} {}=", span as usize, text(key));
+    let found = SPAN_CALLS.with(|c| {
+      c.borrow()
+        .iter()
+        .rev()
+        .find_map(|call| call.strip_prefix(&wanted).map(|v| v.to_string()))
+    });
+    match found {
+      Some(v) => {
+        let v: &'static str = Box::leak(v.into_boxed_str());
+        *out = Buffer::of(v.as_bytes());
+        true
+      },
+      None => false,
+    }
+  }
+
+  unsafe extern "C" fn span_set_baggage(span: *mut c_void, key: Buffer, value: Buffer) {
+    span_call(format!(
+      "baggage {} {}={}",
+      span as usize,
+      text(key),
+      text(value)
+    ));
+  }
+
+  unsafe extern "C" fn span_get_trace_id(span: *mut c_void, out: *mut Buffer) -> bool {
+    *out = Buffer::of(b"0af7651916cd43dd8448eb211c80319c");
+    !span.is_null()
+  }
+
+  unsafe extern "C" fn span_get_span_id(span: *mut c_void, out: *mut Buffer) -> bool {
+    *out = Buffer::of(b"b7ad6b7169203331");
+    !span.is_null()
+  }
+
+  /// A span is sampled until it is told otherwise.
+  unsafe extern "C" fn span_is_sampled(span: *mut c_void) -> bool {
+    let off = format!("sampled {} false", span as usize);
+    !SPAN_CALLS.with(|c| c.borrow().contains(&off))
+  }
+
+  unsafe extern "C" fn span_spawn_child(
+    envoy: *mut c_void,
+    span: *mut c_void,
+    name: Buffer,
+  ) -> *mut c_void {
+    span_call(format!(
+      "child of {} {} of {}",
+      span as usize,
+      text(name),
+      envoy as usize
+    ));
+    host(span as usize + 1)
+  }
+
+  unsafe extern "C" fn child_span_finish(span: *mut c_void) {
+    span_call(format!("finish {}", span as usize));
   }
 
   /// A socket option's level, name, state, direction and value.
@@ -4102,6 +4364,48 @@ mod tests {
       filter_destroy(f);
       config_destroy(&CB, c);
       assert_eq!(take_calls(), ["config_scheduler_delete"]);
+    }
+  }
+
+  #[test]
+  fn the_stream_s_span_is_changed_as_x_span_says() {
+    unsafe {
+      let c = config_new(&CB, host(0), b"m", b"");
+      let f = filter_new(c);
+      SPAN_CALLS.with(|c| c.borrow_mut().clear());
+      recorder(f).request_headers(&CB, host(25), true);
+      let events: Vec<&String> = recorder(f)
+        .events
+        .iter()
+        .filter(|e| e.starts_with("span"))
+        .collect();
+      assert_eq!(
+        events,
+        [
+          "span=some",
+          "span trace_id=Some(32) span_id=Some(16)",
+          "span baggage=Some(\"rec-v\")",
+          "span child=some",
+          "span sampled=false",
+        ]
+      );
+      assert_eq!(
+        SPAN_CALLS.with(|c| c.take()),
+        [
+          "tag 7 rec-tag=v",
+          "batch 7 rec-batch=b",
+          "operation 7 rec-op",
+          "log 7 rec-event of 25",
+          "baggage 7 rec-k=rec-v",
+          "child of 7 rec-child of 25",
+          "tag 8 rec-child-tag=c",
+          "finish 8",
+          "sampled 7 false",
+          "disable 7",
+        ]
+      );
+      filter_destroy(f);
+      config_destroy(&CB, c);
     }
   }
 
