@@ -114,6 +114,8 @@ stats! {
   Counter Http2InboundEmptyFramesFlood "http2.inbound_empty_frames_flood",
   Counter Http2InboundPriorityFramesFlood "http2.inbound_priority_frames_flood",
   Counter Http2InboundWindowUpdateFramesFlood "http2.inbound_window_update_frames_flood",
+  Counter Http2OutboundFlood "http2.outbound_flood",
+  Counter Http2OutboundControlFlood "http2.outbound_control_flood",
 }
 
 /// The network filter's IDs of the stats, by [`Stat`]. A stat Envoy did not define is not kept.

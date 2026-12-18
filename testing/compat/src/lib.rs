@@ -4585,6 +4585,7 @@ const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// `HEADERS` came, how many bytes of `DATA`, and whether it ended.
 fn h2_frames(mut bytes: &[u8]) -> String {
   let mut pings = 0;
+  let mut acks = 0;
   let mut rest = String::new();
   let mut streams: Vec<(u32, usize, usize, bool)> = Vec::new();
   while bytes.len() >= 9 {
@@ -4612,6 +4613,7 @@ fn h2_frames(mut bytes: &[u8]) -> String {
       },
       3 => rest.push_str(&format!(" RST_STREAM({stream}, {:?})", code(0))),
       6 if flags & 1 == 0 => pings += 1,
+      6 => acks += 1,
       7 => rest.push_str(&format!(" GOAWAY({:?})", code(4))),
       _ => {},
     }
@@ -4622,6 +4624,9 @@ fn h2_frames(mut bytes: &[u8]) -> String {
       " stream {stream}: {heads} HEADERS, {data} of DATA{}",
       if end { ", ended" } else { "" }
     ));
+  }
+  if acks > 0 {
+    rest.insert_str(0, &format!(", {acks} answered"));
   }
   format!("PINGs {pings}{rest}")
 }

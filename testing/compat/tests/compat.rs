@@ -4638,6 +4638,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(tracing_cases())
     .chain(keepalive_cases())
     .chain(flood_cases())
+    .chain(outbound_flood_cases())
     .chain(premature_reset_cases())
     .chain(flush_timeout_cases())
     .chain(many_routes_cases())
@@ -5691,6 +5692,140 @@ fn http2_frame_cases() -> Vec<Case> {
     (
       "h2_frame_of_a_wrong_size_with_a_request_going",
       late(with(&[&post_1, &short_ping])),
+    ),
+  ]
+}
+
+/// What a client does not read: Envoy's codec counts the frames it wrote that the connection has
+/// yet to write to its socket, and ends a connection that holds too many of them, or too many
+/// answers to the client's own frames.
+fn outbound_flood_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let step = |frames: Vec<u8>, ms: u64| {
+    Step::new(&frames)
+      .responses(0)
+      .wait(Duration::from_millis(ms))
+  };
+  // A connection that goes on is left before it is idle; one that Envoy closes, after the delay
+  // Envoy closes it with.
+  let (soon, late) = (300, 1500);
+  // The frames once the first ones of the connection were written, which count no more.
+  let then = |frames: Vec<u8>, ms: u64| vec![step(h2_hello(), 300), step(frames, ms)];
+  let with = |frames: &[&[u8]]| [h2_hello(), frames.concat()].concat();
+  let ping = |n: usize| h2_frame(6, 0, 0, &[7; 8]).repeat(n);
+  // Requests on the streams from `first`, each of which a route answers itself.
+  let direct = |first: u32, n: u32| {
+    (0 .. n)
+      .flat_map(|i| h2_get(first + 2 * i, "/direct"))
+      .collect::<Vec<u8>>()
+  };
+  let refused = |n: u32| {
+    (0 .. n)
+      .flat_map(|i| h2_request(3 + 2 * i, false))
+      .collect::<Vec<u8>>()
+  };
+  let post_1 = h2_request(1, true);
+  const DIRECT: &str = "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    \
+                        routes:\n    - match: {prefix: \"/direct\"}\n      direct_response: \
+                        {status: 200, body: {inline_string: \"direct\"}}\n    - match: {prefix: \
+                        \"/\"}\n      route: {cluster: backend}";
+  vec![
+    // A thousand answers by default, of which the acknowledgement of the client's `SETTINGS` is
+    // one.
+    (
+      Additions::default(),
+      vec![
+        (
+          "h2_answers_to_pings_at_the_limit",
+          vec![step(with(&[&ping(999)]), soon)],
+        ),
+        (
+          "h2_answers_to_pings_over_the_limit",
+          vec![step(with(&[&ping(1000)]), late)],
+        ),
+        (
+          "h2_answers_to_pings_over_the_limit_with_a_request_going",
+          vec![step(with(&[&post_1, &ping(1000)]), late)],
+        ),
+        // What the connection wrote meanwhile does not wait.
+        (
+          "h2_answers_to_pings_that_were_written",
+          vec![step(with(&[&ping(600)]), soon), step(ping(600), soon)],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        hcm: "http2_protocol_options: {max_outbound_control_frames: 10}",
+        ..Additions::default()
+      },
+      vec![
+        ("h2_answers_to_pings_at_the_limit_set", then(ping(10), soon)),
+        (
+          "h2_answers_to_pings_over_the_limit_set",
+          then(ping(11), late),
+        ),
+        (
+          "h2_answers_to_pings_over_the_limit_set_with_a_request_going",
+          then([post_1.clone(), ping(11)].concat(), late),
+        ),
+      ],
+    ),
+    // The resets of streams count as answers.
+    (
+      Additions {
+        hcm: "http2_protocol_options: {max_outbound_control_frames: 10, max_concurrent_streams: 1}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_resets_of_refused_streams_at_the_limit",
+          then([post_1.clone(), refused(10)].concat(), soon),
+        ),
+        (
+          "h2_resets_of_refused_streams_over_the_limit",
+          then([post_1.clone(), refused(11)].concat(), late),
+        ),
+      ],
+    ),
+    // Frames of every kind: a response a route gives is two.
+    (
+      Additions {
+        hcm: "http2_protocol_options: {max_outbound_frames: 6}",
+        routes: DIRECT,
+        ..Additions::default()
+      },
+      vec![
+        ("h2_frames_at_the_limit", then(direct(1, 3), soon)),
+        ("h2_frames_over_the_limit", then(direct(1, 4), late)),
+        (
+          "h2_frames_over_the_limit_with_a_request_going",
+          then([post_1.clone(), direct(3, 4)].concat(), late),
+        ),
+        ("h2_frames_that_answer_at_the_limit", then(ping(6), soon)),
+        ("h2_frames_that_answer_over_the_limit", then(ping(7), late)),
+      ],
+    ),
+    // A response from upstream is written as it comes, not as the client's frames are handled:
+    // Envoy's codec then closes the connection at once.
+    (
+      Additions {
+        hcm: "http2_protocol_options: {max_outbound_frames: 3}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_frames_of_a_response_over_the_limit",
+          then(h2_get(1, "/big"), late),
+        ),
+        (
+          "h2_frames_of_a_response_over_the_limit_with_a_request_going",
+          then([post_1, h2_get(3, "/big")].concat(), late),
+        ),
+        (
+          "h2_frames_of_a_response_under_the_limit",
+          then(h2_get(1, "/echo"), soon),
+        ),
+      ],
     ),
   ]
 }

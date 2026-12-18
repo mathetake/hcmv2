@@ -59,6 +59,11 @@ pub struct Http2Settings {
   pub max_priority_frames_per_stream: u32,
   /// `max_inbound_window_update_frames_per_data_frame_sent`.
   pub max_window_updates_per_data_frame: u32,
+  /// How many frames may wait for the connection to write them to its socket.
+  pub max_outbound_frames: u32,
+  /// How many of them may be answers to the client: `PING` and `SETTINGS` acknowledgements and
+  /// `RST_STREAM` frames.
+  pub max_outbound_control_frames: u32,
 }
 
 /// `connection_keepalive`: a `PING` goes every `interval_ms`, if set, plus up to `jitter_ms` at
@@ -83,6 +88,8 @@ impl Default for Http2Settings {
       max_empty_frames: 1,
       max_priority_frames_per_stream: 100,
       max_window_updates_per_data_frame: 10,
+      max_outbound_frames: 10000,
+      max_outbound_control_frames: 1000,
     }
   }
 }
@@ -127,6 +134,10 @@ pub enum Flood {
   EmptyFrames,
   PriorityFrames,
   WindowUpdateFrames,
+  /// Too many frames wait for the connection to write them.
+  OutboundFrames,
+  /// Too many answers to the client's frames do.
+  OutboundControlFrames,
 }
 
 impl Flood {
@@ -136,6 +147,8 @@ impl Flood {
       Flood::EmptyFrames => "codec_error:Too_many_consecutive_frames_with_an_empty_payload",
       Flood::PriorityFrames => "codec_error:Too_many_PRIORITY_frames",
       Flood::WindowUpdateFrames => "codec_error:Too_many_WINDOW_UPDATE_frames",
+      Flood::OutboundFrames => "codec_error:Too_many_frames_in_the_outbound_queue.",
+      Flood::OutboundControlFrames => "codec_error:Too_many_control_frames_in_the_outbound_queue.",
     }
   }
 }

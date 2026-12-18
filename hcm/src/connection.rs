@@ -2176,9 +2176,12 @@ impl Connection {
       if remote {
         let info = &mut stream.chain.state_mut().info;
         info.set_flag(ResponseFlag::DownstreamConnectionTermination);
-        match self.local_close_reason {
-          Some(reason) => info.set_details(&format!("downstream_local_disconnect({reason})")),
-          None => info.set_details("downstream_remote_disconnect"),
+        match (self.codec_details, self.local_close_reason) {
+          (Some(details), _) => info.set_details(details),
+          (None, Some(reason)) => {
+            info.set_details(&format!("downstream_local_disconnect({reason})"))
+          },
+          (None, None) => info.set_details("downstream_remote_disconnect"),
         }
       }
       self.complete(&mut stream);
@@ -19544,6 +19547,13 @@ mod tests {
     /// An HTTP/2 manager that logs each stream's response code, flags and details, with its
     /// clock, whose streams go to `backend` except those of `/direct`, which get a response.
     fn logging_manager() -> (ConnectionManager, Arc<Mutex<Vec<u8>>>, Arc<AtomicU64>) {
+      logging_manager_with(|_| {})
+    }
+
+    /// `logging_manager`, with HTTP/2 settings that `set` changed.
+    fn logging_manager_with(
+      set: impl FnOnce(&mut crate::codec::http2::Http2Settings),
+    ) -> (ConnectionManager, Arc<Mutex<Vec<u8>>>, Arc<AtomicU64>) {
       use envoy_types::pb::envoy::config::route::v3::{
         route,
         route_match,
@@ -19557,11 +19567,12 @@ mod tests {
         "%RESPONSE_CODE% %RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%\n",
       );
       let log = AccessLog::with_sink(&config, sink.clone()).unwrap();
-      let settings = Settings {
+      let mut settings = Settings {
         stats: Stats::indexed(),
         access_logs: vec![Arc::new(log)],
         ..http2_settings()
       };
+      set(&mut settings.http2);
       let mut routes = route_to("backend");
       routes.virtual_hosts[0].routes.insert(
         0,
@@ -19595,6 +19606,150 @@ mod tests {
         Action::Abort { reason } => Some(*reason),
         _ => None,
       })
+    }
+
+    fn pings(n: usize) -> Vec<u8> {
+      [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8].repeat(n)
+    }
+
+    /// A connection that tells how much it wrote to its socket: what a test sets.
+    fn counting_connection() -> (crate::downstream::tests::FakeConnection, Arc<AtomicU64>) {
+      let sent = Arc::new(AtomicU64::new(0));
+      let d = crate::downstream::tests::FakeConnection {
+        bytes_sent: Some(sent.clone()),
+        ..Default::default()
+      };
+      (d, sent)
+    }
+
+    fn closes_after_a_delay(actions: &[Action]) -> bool {
+      actions
+        .iter()
+        .any(|a| matches!(a, Action::Close { delayed: true }))
+    }
+
+    #[test]
+    fn a_connection_that_holds_too_many_answers_to_its_client_is_over() {
+      let (mut c, sink, _) = logging_manager_with(|h2| h2.max_outbound_control_frames = 4);
+      let mut client = TestClient::new();
+      let (mut d, _) = counting_connection();
+      crate::downstream::scoped(&mut d, || {
+        // The acknowledgement of the client's settings is an answer, and a request goes on.
+        let _kept = client.request(get("/kept"), false);
+        let a = exchange(&mut c, &mut client);
+        pending(&mut c, a);
+        // Three more make four, which the connection may hold.
+        let a = c.on_downstream_data(&pings(3), false);
+        assert!(!closes_after_a_delay(&a), "{:?}", text(&a));
+        // One more is too many: Envoy's codec fails what it was dispatching, and the connection
+        // closes once it has written what it holds, the answer included.
+        let a = c.on_downstream_data(&pings(1), false);
+        assert!(closes_after_a_delay(&a), "{:?}", text(&a));
+        assert_eq!(aborted(&a), None);
+        assert_eq!(written(&a).len(), 17, "the answer is written");
+        assert!(c.is_closed());
+        c.on_close_event(true);
+      });
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("http2.outbound_control_flood"), Some(&1));
+      assert_eq!(stats.get("http2.outbound_flood"), None);
+      // A flood is no protocol error to Envoy's connection manager.
+      assert_eq!(stats.get("downstream_cx_protocol_error"), None);
+      assert_eq!(
+        String::from_utf8(sink.lock().unwrap().clone()).unwrap(),
+        "0 DPE codec_error:Too_many_control_frames_in_the_outbound_queue.\n"
+      );
+    }
+
+    #[test]
+    fn what_the_connection_wrote_to_its_socket_does_not_wait() {
+      let (mut c, ..) = logging_manager_with(|h2| h2.max_outbound_control_frames = 4);
+      let mut client = TestClient::new();
+      let (mut d, sent) = counting_connection();
+      crate::downstream::scoped(&mut d, || {
+        let a = c.on_downstream_data(&client.output(), false);
+        let mut handed = written(&a).len() as u64;
+        for round in 0 .. 50 {
+          // All that was written before is on its way.
+          sent.store(handed, Ordering::Relaxed);
+          let a = c.on_downstream_data(&pings(4), false);
+          assert!(!closes_after_a_delay(&a), "round {round}: {:?}", text(&a));
+          handed += written(&a).len() as u64;
+        }
+        // A write waits until all of it is written: the last four answers and four more are too
+        // many.
+        sent.store(handed - 17, Ordering::Relaxed);
+        let a = c.on_downstream_data(&pings(4), false);
+        assert!(closes_after_a_delay(&a), "{:?}", text(&a));
+      });
+      assert_eq!(tally(&mut d).get("http2.outbound_control_flood"), Some(&1));
+    }
+
+    #[test]
+    fn nothing_waits_where_nothing_tells_what_the_connection_wrote() {
+      let (mut c, ..) = logging_manager_with(|h2| {
+        h2.max_outbound_control_frames = 1;
+        h2.max_outbound_frames = 1;
+      });
+      let mut client = TestClient::new();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      crate::downstream::scoped(&mut d, || {
+        let a = c.on_downstream_data(&client.output(), false);
+        assert!(!closes_after_a_delay(&a));
+        let a = c.on_downstream_data(&pings(100), false);
+        assert!(!closes_after_a_delay(&a));
+        assert_eq!(written(&a).len(), 1700);
+      });
+    }
+
+    #[test]
+    fn a_connection_that_holds_too_many_frames_of_a_response_is_reset() {
+      let (mut c, sink, _) = logging_manager_with(|h2| h2.max_outbound_frames = 4);
+      let mut client = TestClient::new();
+      let (mut d, sent) = counting_connection();
+      let mut first = None;
+      crate::downstream::scoped(&mut d, || {
+        let mut handed = 0;
+        let _kept = client.request(get("/kept"), false);
+        first = Some(client.request(get("/"), true));
+        let out = client.output();
+        let a = c.on_downstream_data(&out, false);
+        handed += written(&a).len() as u64;
+        let a = pending(&mut c, deliver(a, &mut client));
+        handed += written(&a).len() as u64;
+        // The second request's connection is the one that answers.
+        let (kept, answering) = (S1, S2);
+        for id in [kept, answering] {
+          let a = c.on_upstream_ready(id);
+          handed += written(&a).len() as u64;
+        }
+        sent.store(handed, Ordering::Relaxed);
+        // A response's headers and the four frames of data that the client's window takes are
+        // five frames at once. They do not come of the client's frames, so Envoy's codec resets
+        // the connection.
+        let mut response = b"HTTP/1.1 200 OK\r\ncontent-length: 80000\r\n\r\n".to_vec();
+        response.resize(response.len() + 80000, b'x');
+        let a = c.on_upstream_data(answering, &response, false);
+        assert_eq!(aborted(&a), Some("http2_connection_protocol_violation"));
+        assert!(!closes_after_a_delay(&a));
+        assert!(c.is_closed());
+        c.on_close_event(true);
+      });
+      let stats = tally(&mut d);
+      assert_eq!(stats.get("http2.outbound_flood"), Some(&1));
+      assert_eq!(stats.get("http2.outbound_control_flood"), None);
+      // The stream whose data was past the limit has the codec's details, and the other the
+      // close's.
+      let log = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+      let mut lines: Vec<&str> = log.lines().collect();
+      lines.sort_unstable();
+      assert_eq!(
+        lines,
+        [
+          "0 DC downstream_local_disconnect(http2_connection_protocol_violation)",
+          "200 DC http2.outbound_frames_flood",
+        ]
+      );
     }
 
     #[test]

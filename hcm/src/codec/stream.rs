@@ -71,7 +71,9 @@ impl StreamCodec {
 
   /// Queues `output`. A piece of the body joins the piece before it that waits, as its frames go
   /// one after the other for them: neither is copied. A piece that comes after a try's end joins
-  /// no piece from before it, unless it is empty.
+  /// no piece from before it, unless it is empty. The end of a body that comes on its own, after
+  /// data, stays on its own: Envoy's codec writes a frame for it, which counts for its limits on
+  /// frames.
   fn push_output(&mut self, output: StreamOutput) {
     let after_end = self
       .ended
@@ -84,7 +86,9 @@ impl StreamCodec {
           data: before,
           end_stream: ended @ false,
         }),
-      ) if !after_end || data.is_empty() => {
+      ) if (!after_end || data.is_empty())
+        && !(end_stream && data.is_empty() && !before.is_empty()) =>
+      {
         before.append(data);
         *ended = end_stream;
         return;
@@ -380,7 +384,7 @@ mod tests {
   }
 
   /// What comes after a try's end reaches the codec after the router let go of the try, so that
-  /// it joins nothing from before, but for the end alone.
+  /// it joins nothing from before, but for a piece with nothing in it.
   #[test]
   fn a_piece_after_a_tries_end_joins_no_piece_from_before_it_but_an_empty_one() {
     let data = |d: &[u8], end_stream| StreamOutput::Data {
@@ -390,9 +394,17 @@ mod tests {
     for (after, joined) in [
       (
         vec![data(b"b", false), data(b"", true)],
+        vec![data(b"a", false), data(b"b", false), data(b"", true)],
+      ),
+      (
+        vec![data(b"b", true)],
         vec![data(b"a", false), data(b"b", true)],
       ),
-      (vec![data(b"", true)], vec![data(b"a", true)]),
+      (
+        vec![data(b"", true)],
+        vec![data(b"a", false), data(b"", true)],
+      ),
+      (vec![data(b"", false)], vec![data(b"a", false)]),
     ] {
       let mut s = StreamCodec::default();
       s.push_output(data(b"a", false));
@@ -437,8 +449,11 @@ mod tests {
           end_stream: false
         },
         data(b"", true),
-        data(b"x", true),
+        // The end of a body that comes after its data stays on its own.
+        data(b"x", false),
         data(b"", true),
+        data(b"", true),
+        // The end that comes with data goes with what waits.
         data(b"yz", true),
         data(b"", true),
       ]

@@ -1608,6 +1608,10 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     self.0.should_drain_close(ramp_factor)
   }
 
+  fn bytes_sent(&mut self) -> Option<u64> {
+    Some(self.0.bytes_sent())
+  }
+
   fn overload_action_state(&mut self, name: &str) -> f64 {
     self.0.get_overload_action_state(name)
   }

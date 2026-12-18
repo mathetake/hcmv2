@@ -165,6 +165,18 @@ pub(super) struct Wire {
   data: Option<(usize, u32)>,
   /// How many `DATA` frames were asked for, each of which Envoy's codec writes as a frame.
   pub(super) data_frames: u64,
+  /// How many other frames were written, a block of headers being one whatever frames it takes,
+  /// as Envoy's codec counts what it writes.
+  frames: u64,
+  /// How many of them answer the peer's: `PING` and `SETTINGS` acknowledgements and `RST_STREAM`
+  /// frames.
+  control_frames: u64,
+  /// `data_frames` plus `frames`, and `control_frames`, when they were last taken.
+  taken: (u64, u64),
+  /// How many frames, `data_frames` plus `frames`, there are once too many of them wait to be
+  /// written, and the streams that wrote `DATA` frames past it.
+  flood_at: u64,
+  flooded: SmallVec<[u32; 2]>,
 }
 
 impl Default for Wire {
@@ -174,6 +186,11 @@ impl Default for Wire {
       pieces: Vec::new(),
       data: None,
       data_frames: 0,
+      frames: 0,
+      control_frames: 0,
+      taken: (0, 0),
+      flood_at: u64::MAX,
+      flooded: SmallVec::new(),
     }
   }
 }
@@ -186,6 +203,11 @@ impl Wire {
     if self.out.is_empty() && self.out.capacity() < WIRE_BUFFER {
       let _ = self.out.try_reclaim(WIRE_BUFFER);
     }
+    if kind != DATA && kind != CONTINUATION {
+      self.frames += 1;
+      let answers = kind == RST_STREAM || (flags & ACK != 0 && (kind == PING || kind == SETTINGS));
+      self.control_frames += u64::from(answers);
+    }
     let [_, a, b, c] = (len as u32).to_be_bytes();
     let [d, e, f, g] = stream.to_be_bytes();
     self
@@ -193,11 +215,22 @@ impl Wire {
       .extend_from_slice(&[a, b, c, kind, flags, d, e, f, g]);
   }
 
+  /// How many frames were written since this was last asked, as Envoy's codec counts them, and how
+  /// many of them answer the peer's frames.
+  pub(super) fn take_frames(&mut self) -> (u64, u64) {
+    let now = (self.frames + self.data_frames, self.control_frames);
+    let before = std::mem::replace(&mut self.taken, now);
+    (now.0 - before.0, now.1 - before.1)
+  }
+
   /// The head of a `DATA` frame of `len` bytes on `stream`, which instead adds them to the frame
   /// before it if that is the stream's, has not ended it, and only its data follows, as far as
   /// frames of `max` bytes let it: where frames start means nothing to the peer.
   pub(super) fn data(&mut self, len: usize, flags: u8, stream: u32, max: usize) {
     self.data_frames += 1;
+    if self.frames + self.data_frames > self.flood_at && self.flooded.last() != Some(&stream) {
+      self.flooded.push(stream);
+    }
     if let Some((at, s)) = self.data.filter(|&(at, _)| self.out.len() == at + 9) {
       let head = &mut self.out[at .. at + 9];
       let before = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
@@ -384,6 +417,7 @@ impl Http2Server {
       watermarks: SmallVec::new(),
     };
     server.recv_window = server.initial_connection_window;
+    server.wire.flood_at = u64::from(settings.max_outbound_frames);
     let mut params: SmallVec<[(u16, u32); 6]> = SmallVec::new();
     if settings.hpack_table_size != 4096 {
       params.push((0x1, settings.hpack_table_size));
@@ -1328,6 +1362,23 @@ impl Http2Server {
   /// became of their end. One held back gets a flush timer, as Envoy's codec's `onLocalEndStream`
   /// does with pending data, unless its request is still going: Envoy's codec then resets it at its
   /// next write, as the connection manager asked.
+  /// How many frames `take_pieces` gave since this was last asked, as Envoy's codec counts them
+  /// for its limits on what waits to be written, and how many of them answer the client's frames.
+  pub fn take_frames(&mut self) -> (u64, u64) {
+    self.wire.take_frames()
+  }
+
+  /// Too many frames wait to be written once `room` more are: the streams that write `DATA`
+  /// frames past them are kept for `take_flooded`, as Envoy's codec gives the stream of such a
+  /// frame its details.
+  pub fn set_frame_room(&mut self, room: u64) {
+    self.wire.flood_at = (self.wire.frames + self.wire.data_frames).saturating_add(room);
+  }
+
+  pub fn take_flooded(&mut self) -> SmallVec<[StreamId; 2]> {
+    self.wire.flooded.drain(..).map(StreamId::from).collect()
+  }
+
   pub fn take_pieces(&mut self) -> SmallVec<[Body; 1]> {
     for id in std::mem::take(&mut self.unwritten_ends) {
       let Some(s) = self
@@ -1597,9 +1648,6 @@ impl Http2Server {
         self.watermarks.push((StreamId::from(id), false));
       }
       let last = s.queue.is_empty() && matches!(s.end, Some(End::Data));
-      // Envoy's codec is given the end of most bodies apart from their data, and writes a frame
-      // for it, which counts for what a peer may send.
-      self.wire.data_frames += u64::from(last && n > 0);
       self.wire.data(
         n,
         if last { END_STREAM } else { 0 },
@@ -2939,11 +2987,10 @@ mod tests {
     r.request(1, GET, true);
     r.server
       .encode_headers(1, &map(&[(":status", "200")]), false);
-    // A body that ends with its data counts as its data and its end, which Envoy's codec is
-    // mostly given apart.
+    // A body that ends with its data is one frame, as it is to Envoy's codec.
     r.server.encode_data(1, b"a", true);
     r.out();
-    for _ in 0 .. 9 {
+    for _ in 0 .. 7 {
       r.send(&update(0));
     }
     assert_eq!(flood(&mut r), None);
@@ -4623,6 +4670,8 @@ mod tests {
         max_empty_frames: one(rnd, &[1, 1, 100]),
         max_priority_frames_per_stream: one(rnd, &[2, 100, 100]),
         max_window_updates_per_data_frame: one(rnd, &[1, 10, 10]),
+        max_outbound_frames: one(rnd, &[3, 10000, 10000]),
+        max_outbound_control_frames: one(rnd, &[2, 1000, 1000]),
       });
       let mut client = Client {
         next: 1,

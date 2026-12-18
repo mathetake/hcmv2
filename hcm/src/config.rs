@@ -937,6 +937,26 @@ fn http2_settings(
     }
     s.max_window_updates_per_data_frame = v.value;
   }
+  for (name, value, limit) in [
+    (
+      "max_outbound_frames",
+      &o.max_outbound_frames,
+      &mut s.max_outbound_frames,
+    ),
+    (
+      "max_outbound_control_frames",
+      &o.max_outbound_control_frames,
+      &mut s.max_outbound_control_frames,
+    ),
+  ] {
+    let Some(v) = value else { continue };
+    if v.value < 1 {
+      return Err(format!(
+        "http2_protocol_options.{name}: value must be greater than or equal to 1"
+      ));
+    }
+    *limit = v.value;
+  }
   Ok(s)
 }
 
@@ -1335,6 +1355,8 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     o.max_consecutive_inbound_frames_with_empty_payload = None;
     o.max_inbound_priority_frames_per_stream = None;
     o.max_inbound_window_update_frames_per_data_frame_sent = None;
+    o.max_outbound_frames = None;
+    o.max_outbound_control_frames = None;
     if *o == Default::default() {
       hcm.http2_protocol_options = None;
     }
@@ -2400,15 +2422,44 @@ mod tests {
       "http2_protocol_options.max_inbound_window_update_frames_per_data_frame_sent: value must be \
        greater than or equal to 1"
     );
-    // The limits on what waits to be written are not kept.
-    let mut hcm = base();
-    hcm.http2_protocol_options = Some(with(|o: &mut Http2ProtocolOptions| {
-      o.max_outbound_frames = n(5);
-    }));
+  }
+
+  #[test]
+  fn http2_limits_on_what_waits_to_be_written_are_envoys_unless_set() {
+    use envoy_types::pb::envoy::config::core::v3::Http2ProtocolOptions;
+    let n = |value: u32| Some(with(|v: &mut UInt32Value| v.value = value));
+    let limits = |o: Http2ProtocolOptions| {
+      let mut hcm = base();
+      hcm.http2_protocol_options = Some(o);
+      let c = parse(&hcm)?;
+      assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+      let s = c.http2;
+      Ok::<_, String>((s.max_outbound_frames, s.max_outbound_control_frames))
+    };
+    assert_eq!(limits(Default::default()).unwrap(), (10000, 1000));
     assert_eq!(
-      parse(&hcm).unwrap().unsupported,
-      vec!["http2_protocol_options"]
+      limits(with(|o: &mut Http2ProtocolOptions| {
+        o.max_outbound_frames = n(5);
+        o.max_outbound_control_frames = n(3);
+      }))
+      .unwrap(),
+      (5, 3)
     );
+    for (name, o) in [
+      (
+        "max_outbound_frames",
+        with(|o: &mut Http2ProtocolOptions| o.max_outbound_frames = n(0)),
+      ),
+      (
+        "max_outbound_control_frames",
+        with(|o: &mut Http2ProtocolOptions| o.max_outbound_control_frames = n(0)),
+      ),
+    ] {
+      assert_eq!(
+        limits(o).unwrap_err(),
+        format!("http2_protocol_options.{name}: value must be greater than or equal to 1")
+      );
+    }
   }
 
   #[test]

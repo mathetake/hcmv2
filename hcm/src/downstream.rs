@@ -88,6 +88,11 @@ pub trait DownstreamConnection {
   /// Has Envoy hand over the bytes it lent for the read from `source` being handled, as slices
   /// where they are, onto `slices`.
   fn take_read(&mut self, _source: crate::body::ReadSource, _slices: &mut Vec<EnvoySlice>) {}
+  /// How many bytes the connection wrote to its socket since this was first asked, which has
+  /// them counted from then on; `None` where nothing counts them.
+  fn bytes_sent(&mut self) -> Option<u64> {
+    None
+  }
 }
 
 /// The value of a socket option.
@@ -254,6 +259,8 @@ pub(crate) mod tests {
     /// The clusters whose HTTP protocol options use the downstream's protocol.
     pub downstream_protocol_clusters: Vec<String>,
     pub worker_index: u32,
+    /// What `bytes_sent` gives, which a test sets as it goes.
+    pub bytes_sent: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// The metrics updated, by the network filter's IDs.
     pub metrics: Vec<(usize, Update)>,
     pub upstream_socket_options: Vec<(i64, i64, State, SocketValue)>,
@@ -416,6 +423,11 @@ pub(crate) mod tests {
       self
         .upstream_socket_options
         .push((level, name, state, value.clone()));
+    }
+
+    fn bytes_sent(&mut self) -> Option<u64> {
+      let sent = self.bytes_sent.as_ref()?;
+      Some(sent.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     fn take_read(&mut self, source: crate::body::ReadSource, slices: &mut Vec<EnvoySlice>) {

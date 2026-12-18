@@ -178,7 +178,24 @@ pub struct Http2Connection {
   go_away_sent: bool,
   /// Why HCM v2 closed the connection at once, which its streams' details name.
   abort_reason: Option<&'static str>,
+  /// What the client sent is being handled, of which a stream that waits for its upstream
+  /// connection may hold the rest back: Envoy's codec is still dispatching it.
+  in_read: bool,
+  /// All the bytes written for the client, and how many of them were written when the connection
+  /// began to count those it writes to its socket.
+  written: u64,
+  sent_from: Option<u64>,
+  /// The writes that the connection may not have written to its socket yet, oldest first: where
+  /// each ends among all the bytes written, how many frames it is as Envoy's codec counts them,
+  /// and how many of those answer the client's frames.
+  unsent: std::collections::VecDeque<(u64, u64, u64)>,
+  /// The frames of `unsent`, and those of them that answer the client's.
+  unsent_frames: (u64, u64),
 }
+
+/// How many writes are kept for the frames that wait before the connection is asked what it wrote
+/// to its socket.
+const UNSENT_WRITES: usize = 32;
 
 impl Http2Connection {
   /// The connection `handed_over` turns into, which the stats already count.
@@ -227,6 +244,11 @@ impl Http2Connection {
       proactive_drain: false,
       go_away_sent: false,
       abort_reason: None,
+      in_read: false,
+      written: 0,
+      sent_from: None,
+      unsent: Default::default(),
+      unsent_frames: (0, 0),
     };
     c.codec
       .refuse_streams_at(c.shared.settings.overload.reset_on_begin_headers.clone());
@@ -288,6 +310,7 @@ impl Http2Connection {
         self.codec.dispatch(read, end_stream && i == last);
       }
       self.on_frames_received();
+      self.in_read = true;
       self.pump();
       self.dispatching = false;
     }
@@ -769,6 +792,12 @@ impl Http2Connection {
       self.close(true);
     }
     self.flush();
+    // Envoy's codec checks what waits to be written once it has written what dispatching the
+    // client's frames led to, and whenever it writes otherwise.
+    if self.awaiting == 0 {
+      let in_read = std::mem::take(&mut self.in_read);
+      self.check_unsent(in_read);
+    }
   }
 
   fn start_stream(&mut self, id: StreamId, headers: crate::headers::HeaderMap, end_stream: bool) {
@@ -1476,6 +1505,94 @@ impl Http2Connection {
     }
   }
 
+  /// Keeps the frames of a write of `len` bytes as waiting for the connection to write them to
+  /// its socket.
+  fn note_unsent(&mut self, len: u64) {
+    if self.sent_from.is_none() {
+      // The connection counts what it writes to its socket from the first time it is asked.
+      let counting = crate::downstream::with_connection(|c| c.bytes_sent()).flatten();
+      self.sent_from = counting.map(|_| self.written);
+    }
+    self.written += len;
+    let (frames, control) = self.codec.take_frames();
+    if frames == 0 {
+      if let Some(last) = self.unsent.back_mut() {
+        last.0 = self.written;
+      }
+      return;
+    }
+    self.unsent.push_back((self.written, frames, control));
+    self.unsent_frames.0 += frames;
+    self.unsent_frames.1 += control;
+  }
+
+  /// `ProtocolConstraints::checkOutboundFrameLimits`: a client that does not read what it asks
+  /// for has the connection hold it, so a connection that holds more than `max_outbound_frames`
+  /// frames for its socket, or more than `max_outbound_control_frames` answers to the client's
+  /// frames, is over. Envoy's codec counts each frame until the connection has written it; here
+  /// the frames of a write count until the connection has written all of it.
+  ///
+  /// What handling the client's frames led to is a codec error, after which the connection
+  /// closes once it has written what it holds. Anything else, such as a response's data from
+  /// upstream, has Envoy's codec close the connection at once, and its streams end as with any
+  /// close of the connection that Envoy made.
+  fn check_unsent(&mut self, in_read: bool) {
+    let h2 = &self.shared.settings.http2;
+    let max = (
+      u64::from(h2.max_outbound_frames),
+      u64::from(h2.max_outbound_control_frames),
+    );
+    let over = |frames: (u64, u64)| frames.0 > max.0 || frames.1 > max.1;
+    if self.closed || (!over(self.unsent_frames) && self.unsent.len() < UNSENT_WRITES) {
+      return;
+    }
+    // What the connection has written since does not wait, which is all of it where nothing
+    // counts what the connection writes.
+    let sent = crate::downstream::with_connection(|c| c.bytes_sent())
+      .flatten()
+      .zip(self.sent_from)
+      .map(|(sent, from)| from.saturating_add(sent));
+    while let Some(&(end, frames, control)) = self.unsent.front() {
+      if sent.is_some_and(|sent| end > sent) {
+        break;
+      }
+      self.unsent.pop_front();
+      self.unsent_frames.0 -= frames;
+      self.unsent_frames.1 -= control;
+    }
+    self
+      .codec
+      .set_frame_room(max.0.saturating_sub(self.unsent_frames.0));
+    let flooded = self.codec.take_flooded();
+    if !over(self.unsent_frames) {
+      return;
+    }
+    let (flood, stat) = if self.unsent_frames.0 > max.0 {
+      (Flood::OutboundFrames, Stat::Http2OutboundFlood)
+    } else {
+      (
+        Flood::OutboundControlFrames,
+        Stat::Http2OutboundControlFlood,
+      )
+    };
+    self.shared.settings.stats.inc(stat);
+    // The streams whose `DATA` frames were written past the limit have the codec's details.
+    for stream in flooded {
+      if let Some(s) = self
+        .index_of_stream(stream)
+        .and_then(|i| self.streams.get_mut(&i))
+      {
+        s.connection
+          .set_codec_details("http2.outbound_frames_flood");
+      }
+    }
+    if in_read {
+      self.codec_error(flood.details());
+    } else {
+      self.abort("http2_connection_protocol_violation");
+    }
+  }
+
   /// Closes the downstream connection, ending its streams.
   fn close(&mut self, delayed: bool) {
     if std::mem::replace(&mut self.closed, true) {
@@ -1529,10 +1646,12 @@ impl Http2Connection {
     for stream in stop {
       self.disarm(Timer::Flush(stream));
     }
+    let len = pieces.iter().map(|p| p.len() as u64).sum::<u64>();
+    self.note_unsent(len);
     // Envoy's codec writes what it has once it has dispatched all that was read, of which a
     // stream that waits for its upstream connection holds the rest back here: what is written
     // meanwhile counts once the rest is handled, and never if the connection is reset first.
-    self.tx_held += pieces.iter().map(|p| p.len() as u64).sum::<u64>();
+    self.tx_held += len;
     if self.tx_held > 0 && (self.awaiting == 0 || self.closed) {
       let written = std::mem::take(&mut self.tx_held);
       self
