@@ -3,6 +3,7 @@
 //! `shadow_matcher` only count and record what they would decide.
 
 use super::FactoryContext;
+use crate::cel;
 use crate::filter::{
   FilterCallbacks,
   HeaderKind,
@@ -12,7 +13,7 @@ use crate::filter::{
   LocalReply,
 };
 use crate::filter_state::FilterState;
-use crate::format::StreamInfo;
+use crate::format::{Context, StreamInfo};
 use crate::headers::HeaderMap;
 use crate::metrics::Counter;
 use crate::request_headers::CidrRange;
@@ -364,17 +365,33 @@ impl Request<'_> {
       Address::Remote => self.info.remote,
     }
   }
+
+  /// What a condition reads: the stream and the request's headers, as `Expr::matches` gives
+  /// them, without a response.
+  fn attributes(&self) -> Context<'_> {
+    Context {
+      request_headers: Some(self.headers),
+      response_headers: None,
+      response_trailers: None,
+      local_reply_body: &[],
+      info: &self.info,
+    }
+  }
 }
 
-/// `PolicyMatcher`: any of its permissions and any of its principals.
+/// `PolicyMatcher`: any of its permissions and any of its principals, and its condition if it
+/// has one.
 #[derive(Debug)]
 struct Policy {
   permissions: Vec<Matcher>,
   principals: Vec<Matcher>,
+  condition: Option<cel::Program>,
 }
 
 impl Policy {
-  fn new(p: &PolicyProto) -> Result<Self, String> {
+  /// `shared` is what the engine's policies all take of the language, where the engine has
+  /// one builder for them, rather than what each policy's `cel_config` says.
+  fn new(p: &PolicyProto, shared: Option<cel::Options>) -> Result<Self, String> {
     const M: &str = "Policy";
     if p.permissions.is_empty() {
       return Err(invalid(
@@ -390,9 +407,27 @@ impl Policy {
         "value must contain at least 1 item(s)",
       ));
     }
-    if p.condition.is_some() || p.checked_condition.is_some() {
-      return Err("RBAC policy conditions are not supported".to_string());
+    // Envoy does not read a checked condition, so the policy would match without it.
+    if p.checked_condition.is_some() {
+      return Err("RBAC policy checked_condition is not supported".to_string());
     }
+    let condition = p
+      .condition
+      .as_ref()
+      .map(|condition| {
+        let options = match shared {
+          Some(options) => options,
+          None => cel::Options::new(p.cel_config.as_ref())?,
+        };
+        // `CompiledExpression::Create` of a `google.api.expr.v1alpha1.Expr`: the same bytes
+        // read as a `cel.expr.Expr`.
+        let expression = Message::decode(&condition.encode_to_vec()[..])
+          .map_err(|_| "Failed to convert to cel::expr expression.".to_string())
+          .and_then(|e| cel::ast::Expr::from_proto(&e))
+          .and_then(|e| cel::Program::new(&e, options));
+        expression.map_err(|e| format!("failed to create an expression: {e}"))
+      })
+      .transpose()?;
     let wrap = |field: &'static str, i: usize| {
       move |e: String| {
         if e.contains("ValidationError.") {
@@ -415,11 +450,17 @@ impl Policy {
         .enumerate()
         .map(|(i, p)| Matcher::principal(p).map_err(wrap("Principals", i)))
         .collect::<Result<_, _>>()?,
+      condition,
     })
   }
 
   fn matches(&self, r: &Request) -> bool {
-    self.permissions.iter().any(|m| m.matches(r)) && self.principals.iter().any(|m| m.matches(r))
+    self.permissions.iter().any(|m| m.matches(r))
+      && self.principals.iter().any(|m| m.matches(r))
+      && self
+        .condition
+        .as_ref()
+        .is_none_or(|c| c.matches(&r.attributes()))
   }
 }
 
@@ -447,11 +488,18 @@ impl PolicyEngine {
         return Err("RBAC audit loggers are not supported".to_string());
       }
     }
+    // A condition without a `cel_config` gives the engine one builder with the defaults, which
+    // every policy's condition is then built with, whatever its own `cel_config` says.
+    let shared = rules
+      .policies
+      .values()
+      .any(|p| p.condition.is_some() && p.cel_config.is_none())
+      .then(cel::Options::default);
     let mut policies = rules
       .policies
       .iter()
       .map(|(name, p)| {
-        let p = Policy::new(p).map_err(|e| {
+        let p = Policy::new(p, shared).map_err(|e| {
           if e.contains("ValidationError.") {
             embedded(M, &format!("Policies[{name}]"), e)
           } else {
@@ -557,6 +605,7 @@ impl Tree {
       network: Some(&network),
       response: None,
       request_missing: false,
+      stream: Some(&r.info),
     });
     let Some((name, action)) = matched.and_then(|a| a.first()).map(|i| &self.actions[*i]) else {
       return (false, None);
@@ -930,9 +979,9 @@ mod tests {
   use crate::filter_state::{LifeSpan, Object};
   use crate::filters::testing::FakeCallbacks;
   use crate::request_headers::Certificates;
-  use crate::router::match_tree::tests::{exact as header_is, list, typed};
+  use crate::router::match_tree::tests::{cel_is, exact as header_is, list, typed};
   use crate::with;
-  use envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig;
+  use envoy_types::pb::envoy::config::core::v3::{CelExpressionConfig, TypedExtensionConfig};
   use envoy_types::pb::envoy::config::rbac::v3::principal::Authenticated;
   use envoy_types::pb::envoy::config::rbac::v3::{permission, principal, SourcedMetadata};
   use envoy_types::pb::envoy::config::route::v3::header_matcher::HeaderMatchSpecifier;
@@ -1227,6 +1276,179 @@ mod tests {
       a.action = action as i32;
     });
     acts(typed("a", MatchAction::type_url(), a.encode_to_vec()))
+  }
+
+  /// The `google.api.expr.v1alpha1.Expr` that a parser makes of `text`: the bytes of the
+  /// `cel.expr.Expr`.
+  fn condition(text: &str) -> envoy_types::pb::google::api::expr::v1alpha1::Expr {
+    let e = crate::cel::parser::parse(text).unwrap().to_proto();
+    Message::decode(&e.encode_to_vec()[..]).unwrap()
+  }
+
+  /// A policy of every request of which `text` is true.
+  fn with_condition(text: &str) -> PolicyProto {
+    let mut p = policy(vec![any_perm()], vec![any_princ()]);
+    p.condition = Some(condition(text));
+    p
+  }
+
+  #[test]
+  fn a_policy_s_condition_is_an_expression_over_the_stream() {
+    let mut both = with_header("x-both");
+    both.condition = Some(condition("request.method == 'POST'"));
+    let f = factory(|c| {
+      c.rules = Some(rules(
+        Action::Allow,
+        vec![
+          (
+            "a admin",
+            with_condition(
+              "request.headers['x-user'] == 'alice' && request.url_path.startsWith('/admin')",
+            ),
+          ),
+          ("b both", both),
+          (
+            "c metadata",
+            with_condition("metadata.filter_metadata['ns']['k'] == 'v'"),
+          ),
+          ("d state", with_condition("filter_state['k'] == b'v'")),
+          (
+            "e server name",
+            with_condition("connection.requested_server_name.endsWith('.internal')"),
+          ),
+          // What is no bool, an error, and what is not there are not true.
+          ("f no bool", with_condition("request.path")),
+          (
+            "g error",
+            with_condition("request.headers['x-g'] == request.headers['nope']"),
+          ),
+          (
+            "h response",
+            with_condition("has(request.headers.x_h) || response.code == 200"),
+          ),
+        ],
+      ))
+    });
+    let policy_of = |cb: FakeCallbacks| {
+      let (_, cb) = run(&*f, cb);
+      string(&cb, "enforced_effective_policy_id")
+    };
+    let of = |headers: &[(&str, &str)]| policy_of(FakeCallbacks::with_request(headers));
+    assert_eq!(
+      of(&[(":path", "/admin/x?y"), ("x-user", "alice")]).as_deref(),
+      Some("a admin")
+    );
+    assert_eq!(of(&[(":path", "/admin/x"), ("x-user", "bob")]), None);
+    assert_eq!(of(&[(":path", "/x"), ("x-user", "alice")]), None);
+    // The permissions, the principals and the condition must all hold.
+    assert_eq!(
+      of(&[(":method", "POST"), ("x-both", "1")]).as_deref(),
+      Some("b both")
+    );
+    assert_eq!(of(&[(":method", "GET"), ("x-both", "1")]), None);
+    assert_eq!(of(&[(":method", "POST")]), None);
+    let mut cb = stream(&[]);
+    cb.dynamic_metadata = metadata("ns", "k", "v");
+    assert_eq!(policy_of(cb).as_deref(), Some("c metadata"));
+    let mut cb = stream(&[]);
+    cb.filter_state
+      .set("k", Object::Bytes(b"v".to_vec()), LifeSpan::FilterChain);
+    assert_eq!(policy_of(cb).as_deref(), Some("d state"));
+    let mut cb = stream(&[]);
+    cb.requested_server_name = "a.internal".to_string();
+    assert_eq!(policy_of(cb).as_deref(), Some("e server name"));
+    assert_eq!(of(&[(":path", "/p"), ("x-g", "1")]), None);
+    // `response.code` is the code the stream's info has, which a filter before this one may
+    // have set; the response's headers are never there for a condition to read.
+    let mut cb = stream(&[]);
+    cb.response_code = Some(200);
+    assert_eq!(policy_of(cb).as_deref(), Some("h response"));
+    assert_eq!(of(&[]), None);
+  }
+
+  #[test]
+  fn an_engine_s_conditions_share_the_defaults_once_one_has_no_cel_config() {
+    let converting = |text: &str| {
+      let mut p = with_condition(text);
+      p.cel_config = Some(with(|c: &mut CelExpressionConfig| {
+        c.enable_string_conversion = true;
+        c.enable_string_concat = true;
+      }));
+      p
+    };
+    let text = "string(1) + 'a' == '1a'";
+    // Alone, or beside policies without a condition, a policy's condition is built as its
+    // `cel_config` says.
+    let f = factory(|c| {
+      c.rules = Some(rules(
+        Action::Allow,
+        vec![("a", converting(text)), ("b", with_header("x-b"))],
+      ))
+    });
+    let (status, _) = run(&*f, stream(&[]));
+    assert_eq!(status, HeadersStatus::Continue);
+    assert_eq!(
+      error(|c| c.rules = Some(rules(Action::Allow, vec![("a", with_condition(text))]))),
+      "failed to create an expression: No overload found in reference resolve step for string"
+    );
+    // Beside a condition without one, it is built with the defaults, as that one is.
+    assert_eq!(
+      error(|c| {
+        c.rules = Some(rules(
+          Action::Allow,
+          vec![("a", converting(text)), ("b", with_condition("true"))],
+        ))
+      }),
+      "failed to create an expression: No overload found in reference resolve step for string"
+    );
+    // The shadow rules are another engine.
+    let f = factory(|c| {
+      c.rules = Some(rules(Action::Allow, vec![("a", converting(text))]));
+      c.shadow_rules = Some(rules(Action::Allow, vec![("b", with_condition("true"))]));
+    });
+    let (status, cb) = run(&*f, stream(&[]));
+    assert_eq!(status, HeadersStatus::Continue);
+    assert_eq!(
+      string(&cb, "shadow_effective_policy_id").as_deref(),
+      Some("b")
+    );
+  }
+
+  #[test]
+  fn a_matcher_reads_the_stream_s_attributes_with_an_expression() {
+    let f = factory(|c| {
+      c.matcher = Some(list(
+        vec![
+          (
+            cel_is("request.headers['x-user'] == 'alice' && request.method == 'GET'"),
+            does("allow alice", Action::Allow),
+          ),
+          (
+            cel_is("request.headers['x-user'] == 'bob' && response.code == 200"),
+            does("allow bob", Action::Allow),
+          ),
+        ],
+        Some(does("others", Action::Allow)),
+      ));
+    });
+    let decided = |headers: &[(&str, &str)]| {
+      let (status, cb) = run(&*f, FakeCallbacks::with_request(headers));
+      (status, string(&cb, "enforced_effective_policy_id"))
+    };
+    assert_eq!(
+      decided(&[(":method", "GET"), ("x-user", "alice")]),
+      (HeadersStatus::Continue, Some("allow alice".to_string()))
+    );
+    assert_eq!(
+      decided(&[(":method", "GET"), ("x-user", "carol")]),
+      (HeadersStatus::Continue, Some("others".to_string()))
+    );
+    // An expression that needs the response cannot tell before there is one, and so the tree
+    // gives no action, which denies.
+    assert_eq!(
+      decided(&[(":method", "GET"), ("x-user", "bob")]),
+      (HeadersStatus::StopIteration, None)
+    );
   }
 
   #[test]
@@ -1919,13 +2141,29 @@ mod tests {
     conditioned.condition = Some(Default::default());
     assert_eq!(
       with_policy(conditioned),
-      "RBAC policy conditions are not supported"
+      "failed to create an expression: expression has no kind"
+    );
+    assert_eq!(
+      with_policy(with_condition("nope(1)")),
+      "failed to create an expression: No overload found in reference resolve step for nope"
+    );
+    assert_eq!(
+      with_policy(with_condition("[1].exists(x, x == 1)")),
+      "failed to create an expression: Comprehension support is disabled"
+    );
+    let mut functions = with_condition("true");
+    functions.cel_config = Some(with(|c: &mut CelExpressionConfig| {
+      c.enable_string_functions = true
+    }));
+    assert_eq!(
+      with_policy(functions),
+      "cel_config enable_string_functions is not supported yet"
     );
     let mut checked = policy(vec![any_perm()], vec![any_princ()]);
     checked.checked_condition = Some(Default::default());
     assert_eq!(
       with_policy(checked),
-      "RBAC policy conditions are not supported"
+      "RBAC policy checked_condition is not supported"
     );
     assert!(
       error(|c| c.rules = Some(with(|r: &mut RbacRules| r.action = 9)))

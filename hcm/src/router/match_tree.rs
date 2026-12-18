@@ -6,6 +6,7 @@
 //! actions are responses and whose inputs may be the response's headers and status.
 
 use super::matcher::{StringMatcher, ValueMatcher};
+use crate::cel;
 use crate::filter_state::FilterState;
 use crate::headers::HeaderMap;
 use crate::metadata::Step;
@@ -52,6 +53,7 @@ use envoy_types::pb::xds::r#type::matcher::v3::matcher::{
 };
 use envoy_types::pb::xds::r#type::matcher::v3::string_matcher::MatchPattern as XdsPattern;
 use envoy_types::pb::xds::r#type::matcher::v3::{Matcher, StringMatcher as XdsStringMatcher};
+use envoy_types::pb::xds::r#type::v3::CelExpression;
 use prost::{Message, Name};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -62,6 +64,19 @@ pub type AddRoute<'a> = dyn FnMut(&RouteProto) -> Result<usize, String> + 'a;
 
 /// Keeps what an action gives and returns its indexes.
 pub type AddAction<'a> = dyn FnMut(&TypedExtensionConfig) -> Result<Vec<usize>, String> + 'a;
+
+/// `xds.type.matcher.v3.CelMatcher`, which the generated types leave out.
+#[derive(Clone, PartialEq, Message)]
+pub struct CelMatcher {
+  #[prost(message, optional, tag = "1")]
+  pub expr_match: Option<CelExpression>,
+  #[prost(string, tag = "2")]
+  pub description: String,
+}
+
+pub const CEL_MATCHER: &str = "type.googleapis.com/xds.type.matcher.v3.CelMatcher";
+/// `xds.type.matcher.v3.HttpAttributesCelMatchInput`, which has no fields.
+pub const CEL_INPUT: &str = "type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput";
 
 /// What a tree's inputs may be.
 #[derive(Clone, Copy)]
@@ -95,6 +110,8 @@ pub struct Data<'a> {
   /// The stream has no request headers, and `headers` are none: an input that reads them cannot
   /// tell, which is not the same as a header that is not there.
   pub request_missing: bool,
+  /// What the stream knows, which the attributes of a CEL expression read.
+  pub stream: Option<&'a crate::format::StreamInfo<'a>>,
 }
 
 /// The connection and the dynamic metadata of a stream, as `HttpMatchingData` has them: the
@@ -139,6 +156,8 @@ enum Input {
   /// `HttpRequestTrailerMatchInput` and `HttpResponseTrailerMatchInput`, of trailers that are
   /// not there yet when the tree is asked.
   Trailer,
+  /// `HttpAttributesCelMatchInput`: the stream's attributes, which only a CEL matcher reads.
+  Cel,
 }
 
 /// `Utility::getResponseStatusOrNullopt`.
@@ -172,7 +191,7 @@ impl Input {
       Input::ServerName => Some(data.network?.server_name)
         .filter(|name| !name.is_empty())
         .map(|name| Cow::Borrowed(name.as_bytes())),
-      Input::DynamicMetadata(..) | Input::Trailer => None,
+      Input::DynamicMetadata(..) | Input::Trailer | Input::Cel => None,
       Input::ResponseHeader(name) => input_value(data.response?, name),
       Input::StatusCode => owned(status(data.response?)?.to_string()),
       Input::StatusCodeClass => {
@@ -251,6 +270,8 @@ enum Predicate {
   /// `envoy.matching.matchers.metadata_matcher`: the value a `DynamicMetadataInput` reads
   /// matches, or does not if the matcher inverts.
   Metadata(Input, ValueMatcher, bool),
+  /// `envoy.matching.matchers.cel_matcher`: the expression is true of the stream's attributes.
+  Cel(cel::Program),
   Or(Vec<Predicate>),
   And(Vec<Predicate>),
   Not(Box<Predicate>),
@@ -288,6 +309,12 @@ impl MatchTree {
           tree.input.as_ref().ok_or("matcher_tree has no input")?,
           inputs,
         )?;
+        if input == Input::Cel {
+          return Err(format!(
+            "{}, currently only string type is supported in map matcher",
+            unsupported_type(&input)
+          ));
+        }
         match &tree.tree_type {
           Some(TreeType::ExactMatchMap(map)) => {
             let mut children = HashMap::new();
@@ -521,6 +548,11 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
       h.header_name.to_ascii_lowercase().into_bytes(),
     ));
   }
+  // Envoy takes the input wherever it takes any HTTP input. HCM v2 takes it where it has the
+  // stream to read the attributes of.
+  if type_url == CEL_INPUT && matches!(inputs, Inputs::Rbac | Inputs::Response) {
+    return Ok(Input::Cel);
+  }
   if matches!(inputs, Inputs::Rbac) {
     return rbac_input(input, type_url);
   }
@@ -671,6 +703,24 @@ impl Predicate {
   /// `FieldMatcher::match`: whether the predicate matches, unless it cannot tell.
   fn decide(&self, data: Data) -> Result<bool, UnableToMatch> {
     match self {
+      Self::Cel(program) => {
+        let Some(info) = data.stream else {
+          return Ok(false);
+        };
+        let context = crate::format::Context {
+          request_headers: (!data.request_missing).then_some(data.headers),
+          response_headers: data.response,
+          response_trailers: None,
+          local_reply_body: &[],
+          info,
+        };
+        // `CelInputMatcher::match`: an expression that is not true and read a response that is
+        // not there yet cannot tell.
+        match program.decide(&context) {
+          (false, true) if data.response.is_none() => Err(UnableToMatch),
+          (matched, _) => Ok(matched),
+        }
+      },
       Self::Single(input, _) | Self::Ip(input, ..) | Self::Metadata(input, ..)
         if input.unavailable(data) =>
       {
@@ -727,6 +777,7 @@ impl Predicate {
       },
       // What another input reads is no metadata value.
       Self::Metadata(..) => false,
+      Self::Cel(_) => self.decide(data).unwrap_or(false),
       Self::Or(list) => list.iter().any(|p| p.matches(data)),
       Self::And(list) => list.iter().all(|p| p.matches(data)),
       Self::Not(p) => !p.matches(data),
@@ -741,17 +792,54 @@ fn single(s: &SinglePredicate, inputs: Inputs) -> Result<Predicate, String> {
   )?;
   match &s.matcher {
     Some(single_predicate::Matcher::ValueMatch(m)) => {
-      Ok(Predicate::Single(input, string_matcher(m)?))
+      let m = string_matcher(m)?;
+      if input == Input::Cel {
+        return Err(unsupported_type(&input));
+      }
+      Ok(Predicate::Single(input, m))
     },
     Some(single_predicate::Matcher::CustomMatch(c)) => custom_match(input, c),
     Some(_) | None => Err("single_predicate has no matcher".to_string()),
   }
 }
 
-/// The IP matcher and the metadata matcher, the input matchers HCM v2 has of Envoy's.
+/// `SingleFieldMatcher::create`'s error for a matcher that does not read what its input gives:
+/// the stream's attributes, or a string as every other input gives.
+fn unsupported_type(input: &Input) -> String {
+  let kind = if *input == Input::Cel {
+    "cel_data_input"
+  } else {
+    "string"
+  };
+  format!("Unsupported data input type: {kind}")
+}
+
+/// The IP matcher, the metadata matcher and the CEL matcher, the input matchers HCM v2 has of
+/// Envoy's.
 fn custom_match(input: Input, c: &TypedExtensionConfig) -> Result<Predicate, String> {
   let (type_url, value) = typed_value(c);
   let decode_error = |e: prost::DecodeError| format!("matcher '{}': {e}", c.name);
+  if type_url == CEL_MATCHER {
+    let m = CelMatcher::decode(value).map_err(decode_error)?;
+    let Some(expression) = &m.expr_match else {
+      return Err(
+        "Proto constraint validation failed (CelMatcherValidationError.ExprMatch: value is \
+         required)"
+          .to_string(),
+      );
+    };
+    let program = cel::Program::of_xds(expression, cel::Options::default())
+      .map_err(|e| format!("failed to create an expression: {e}"))?;
+    if input != Input::Cel {
+      return Err(unsupported_type(&input));
+    }
+    return Ok(Predicate::Cel(program));
+  }
+  if input == Input::Cel
+    && [Ip::type_url(), metadata_matcher::Metadata::type_url()].contains(&type_url.to_string())
+  {
+    return Err(unsupported_type(&input));
+  }
   if type_url == Ip::type_url() {
     let ip = Ip::decode(value).map_err(decode_error)?;
     if ip.cidr_ranges.is_empty() {
@@ -993,6 +1081,7 @@ pub(crate) mod tests {
         network: None,
         response: None,
         request_missing: false,
+        stream: None,
       })
       .map(|r| r.iter().map(|i| names[*i].clone()).collect())
   }
@@ -1025,6 +1114,7 @@ pub(crate) mod tests {
           network: None,
           response: None,
           request_missing: false,
+          stream: None,
         })
         .map(|r| names[r[0]].clone())
     };
@@ -1248,6 +1338,7 @@ pub(crate) mod tests {
         network: Some(network),
         response: None,
         request_missing: false,
+        stream: None,
       })
       .is_some()
   }
@@ -1326,6 +1417,7 @@ pub(crate) mod tests {
       network,
       response: None,
       request_missing: false,
+      stream: None,
     };
     assert!(tree.actions(data(Some(&n))).is_some());
     assert!(tree.actions(data(Some(&unknown))).is_none());
@@ -1513,15 +1605,10 @@ pub(crate) mod tests {
       "metadata matcher has no value"
     );
     // The inputs Envoy's RBAC filter has that HCM v2 has not.
-    let cel = typed(
-      "c",
-      "type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput".to_string(),
-      vec![],
-    );
+    let san = "type.googleapis.com/envoy.extensions.matching.common_inputs.ssl.v3.UriSanInput";
     assert_eq!(
-      err(cel, is("x")),
-      "RBAC match tree input type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput \
-       is not supported yet"
+      err(typed("san", san.to_string(), vec![]), is("x")),
+      format!("RBAC match tree input {san} is not supported yet")
     );
     // Dynamic metadata is an input of the RBAC filter's tree only.
     let m = list(
@@ -1712,6 +1799,7 @@ pub(crate) mod tests {
         network: None,
         response: response.as_ref(),
         request_missing: request.is_none(),
+        stream: None,
       })
       .map(|a| a.iter().map(|i| names[*i].clone()).collect())
   }
@@ -1805,6 +1893,221 @@ pub(crate) mod tests {
       build_as(&m, Inputs::Response).err().unwrap(),
       "HttpResponseHeaderMatchInput header_name 'a\nb' is invalid"
     );
+  }
+
+  pub(crate) fn cel_input() -> TypedExtensionConfig {
+    typed("attributes", CEL_INPUT.to_string(), vec![])
+  }
+
+  /// A CEL matcher of the tree that a parser makes of `text`.
+  pub(crate) fn cel(text: &str) -> single_predicate::Matcher {
+    let m = CelMatcher {
+      expr_match: Some(crate::cel::tests::parsed(text)),
+      description: String::new(),
+    };
+    single_predicate::Matcher::CustomMatch(typed("cel", CEL_MATCHER.to_string(), m.encode_to_vec()))
+  }
+
+  pub(crate) fn cel_is(text: &str) -> PredicateProto {
+    single(cel_input(), cel(text))
+  }
+
+  /// What a tree picks for a stream whose info has `code` as its response's status.
+  fn stream_picks(
+    m: &Matcher,
+    inputs: Inputs,
+    request: &[(&str, &str)],
+    response: Option<&[(&str, &str)]>,
+    code: Option<u32>,
+  ) -> Option<Vec<String>> {
+    let (tree, names) = build_as(m, inputs).unwrap();
+    let (request, response) = (headers(request), response.map(headers));
+    let info = crate::format::StreamInfo {
+      response_code: code,
+      ..Default::default()
+    };
+    tree
+      .actions(Data {
+        headers: &request,
+        filter_state: None,
+        network: None,
+        response: response.as_ref(),
+        request_missing: false,
+        stream: Some(&info),
+      })
+      .map(|a| a.iter().map(|i| names[*i].clone()).collect())
+  }
+
+  #[test]
+  fn cel_matchers() {
+    // The first two are what Envoy Gateway makes of ranges of statuses.
+    let m = list(
+      vec![
+        (
+          cel_is("response.code >= 500 && response.code <= 599"),
+          route("server"),
+        ),
+        (
+          cel_is("response.code >= 400 && response.code <= 499"),
+          route("client"),
+        ),
+        (
+          cel_is("request.headers['x-a'] == 'b' && response.headers['x-up'] == '1'"),
+          route("headers"),
+        ),
+        // Only an expression that is true matches: not a value that is no bool, nor an error.
+        (cel_is("request.path"), route("no bool")),
+        (cel_is("1 / 0 == 1"), route("error")),
+      ],
+      Some(route("default")),
+    );
+    let picks = |request: &[(&str, &str)], response: &[(&str, &str)], code: Option<u32>| {
+      stream_picks(&m, Inputs::Response, request, Some(response), code)
+    };
+    assert_eq!(picks(&[], &[], Some(503)), names(&["server"]));
+    assert_eq!(picks(&[], &[], Some(500)), names(&["server"]));
+    assert_eq!(picks(&[], &[], Some(499)), names(&["client"]));
+    assert_eq!(picks(&[], &[], Some(600)), names(&["default"]));
+    assert_eq!(
+      picks(&[("x-a", "b")], &[("x-up", "1")], Some(200)),
+      names(&["headers"])
+    );
+    assert_eq!(picks(&[("x-a", "b")], &[], Some(200)), names(&["default"]));
+    assert_eq!(
+      picks(&[(":path", "/")], &[], Some(200)),
+      names(&["default"])
+    );
+    // The status is the one the stream's info has, not the header's.
+    assert_eq!(picks(&[], &[(":status", "503")], None), names(&["default"]));
+    // Without the stream there are no attributes to read.
+    assert_eq!(
+      response_picks(&m, Some(&[]), Some(&[(":status", "503")])),
+      names(&["default"])
+    );
+
+    // An expression that is not true and read the response cannot tell before there is one,
+    // as in the RBAC filter's tree. One that is true, or did not read it, can.
+    let m = list(
+      vec![
+        (cel_is("request.path == '/a'"), route("path")),
+        (
+          cel_is("request.path == '/b' && response.code == 200"),
+          route("status"),
+        ),
+        (cel_is("request.path == '/c'"), route("after")),
+      ],
+      Some(route("default")),
+    );
+    let picks = |path: &str| stream_picks(&m, Inputs::Rbac, &[(":path", path)], None, None);
+    assert_eq!(picks("/a"), names(&["path"]));
+    assert_eq!(picks("/b"), None);
+    assert_eq!(picks("/c"), names(&["after"]));
+    assert_eq!(picks("/d"), names(&["default"]));
+    let m = list(
+      vec![(cel_is("!has(response.code)"), route("none"))],
+      Some(route("default")),
+    );
+    assert_eq!(
+      stream_picks(&m, Inputs::Rbac, &[], None, None),
+      names(&["none"])
+    );
+    assert_eq!(stream_picks(&m, Inputs::Rbac, &[], None, Some(200)), None);
+    // With predicates around it, it is as any predicate that cannot tell.
+    let m = list(
+      vec![(
+        combine(true, vec![cel_is("response.code == 200"), exact("a", "1")]),
+        route("either"),
+      )],
+      Some(route("default")),
+    );
+    let picks = |request: &[(&str, &str)]| stream_picks(&m, Inputs::Rbac, request, None, None);
+    assert_eq!(picks(&[("a", "1")]), names(&["either"]));
+    assert_eq!(picks(&[]), None);
+  }
+
+  #[test]
+  fn cel_matchers_and_inputs_are_checked() {
+    const INPUT: &str = "type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput";
+    let err = |inputs: Inputs, p: PredicateProto| {
+      build_as(&list(vec![(p, route("r"))], None), inputs)
+        .err()
+        .unwrap()
+    };
+    // The trees that may read the attributes: Envoy's route table may not, and HCM v2 has no
+    // stream for the others.
+    assert_eq!(
+      err(Inputs::RouteTable, cel_is("true")),
+      format!(
+        "requirement violation while creating route match tree: INVALID_ARGUMENT: Route table can \
+         only match on request headers, saw {INPUT}"
+      )
+    );
+    for inputs in [Inputs::Http, Inputs::Connection] {
+      assert_eq!(
+        err(inputs, cel_is("true")),
+        format!("match tree input {INPUT} is not supported yet")
+      );
+    }
+    let matcher = |m: CelMatcher| {
+      single_predicate::Matcher::CustomMatch(typed(
+        "cel",
+        CEL_MATCHER.to_string(),
+        m.encode_to_vec(),
+      ))
+    };
+    for inputs in [Inputs::Rbac, Inputs::Response] {
+      assert!(build_as(&list(vec![(cel_is("true"), route("r"))], None), inputs).is_ok());
+      // A matcher reads the kind of input it is for.
+      for other in [
+        is("x"),
+        in_ranges(&[("10.0.0.0", 8)]),
+        metadata_is("x", false),
+      ] {
+        assert_eq!(
+          err(inputs, single(cel_input(), other)),
+          "Unsupported data input type: cel_data_input"
+        );
+      }
+      assert_eq!(
+        err(inputs, single(header("a"), cel("true"))),
+        "Unsupported data input type: string"
+      );
+      // The expression is made before that is checked.
+      for input in [cel_input(), header("a")] {
+        assert_eq!(
+          err(inputs, single(input, cel("nope(1)"))),
+          "failed to create an expression: No overload found in reference resolve step for nope"
+        );
+      }
+      assert_eq!(
+        err(inputs, single(cel_input(), cel("[1].all(x, x > 0)"))),
+        "failed to create an expression: Comprehension support is disabled"
+      );
+      assert_eq!(
+        err(inputs, single(cel_input(), matcher(CelMatcher::default()))),
+        "Proto constraint validation failed (CelMatcherValidationError.ExprMatch: value is \
+         required)"
+      );
+      let empty = CelMatcher {
+        expr_match: Some(Default::default()),
+        description: "none".to_string(),
+      };
+      assert_eq!(
+        err(inputs, single(cel_input(), matcher(empty))),
+        "failed to create an expression: CEL expression not set."
+      );
+      // A map's keys are strings.
+      let mut map = tree("a", false, vec![("x", route("r"))], None);
+      let Some(MatcherType::MatcherTree(t)) = &mut map.matcher_type else {
+        unreachable!()
+      };
+      t.input = Some(cel_input());
+      assert_eq!(
+        build_as(&map, inputs).err().unwrap(),
+        "Unsupported data input type: cel_data_input, currently only string type is supported in \
+         map matcher"
+      );
+    }
   }
 
   /// A tree whose input reads what is not there to be read can say neither yes nor no, and

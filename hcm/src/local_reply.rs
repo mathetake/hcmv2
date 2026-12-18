@@ -579,7 +579,7 @@ mod tests {
       error(mapper(filter(FilterSpecifier::ExtensionFilter(
         ExtensionFilter::default()
       )))),
-      "extension_filter is not supported yet"
+      "Didn't find a registered implementation for '' with type URL: ''"
     );
     let mut no_value = MetadataMatcher::default();
     no_value.filter = "ns".into();

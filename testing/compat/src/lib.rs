@@ -1597,10 +1597,11 @@ impl Envoy {
   }
 
   /// The access log lines written since the last call for `hcm`, with their durations masked:
-  /// the text log's, the JSON log's, then the router's upstream log's.
+  /// the text log's, the JSON log's, the router's upstream log's, then those of the loggers that
+  /// a case added.
   pub fn take_access_logs(&self, hcm: Hcm) -> Vec<String> {
     let mut lines = Vec::new();
-    for ext in ["log", "json", "upstream.log"] {
+    for ext in ["log", "json", "upstream.log", "more.log"] {
       let path = self.access_log_path(hcm, ext);
       let text = std::fs::read_to_string(&path).unwrap_or_default();
       let _ = std::fs::write(&path, "");
@@ -1684,6 +1685,10 @@ pub struct Additions<'a> {
   pub routes: &'a str,
   /// More `http_filters` of both HCMs, just before the router, each a YAML block sequence item.
   pub filters: &'a str,
+  /// More `access_log` entries of both HCMs, each a YAML block sequence item. `ACCESS_LOG` in
+  /// them is the path of the listener's access logs without its extension; what they write to
+  /// `ACCESS_LOG.more.log` is read with the other logs.
+  pub access_logs: &'a str,
   /// Whether both HCMs have their route configuration and the router and nothing else, with every
   /// setting at its default, in place of what the cases need.
   pub plain: bool,
@@ -4210,6 +4215,7 @@ fn hcm_yaml(
     scoped,
     routes,
     filters,
+    access_logs,
     plain,
     ..
   } = additions;
@@ -4264,6 +4270,7 @@ http_filters:
     .replace("TRACE_PATH", &format!("{trace:?}"));
   // `STAT_PREFIX` in the fields is the listener's, which tells what each reports apart.
   let hcm = &hcm.replace("STAT_PREFIX", stat_prefix);
+  let access_logs = access_logs.replace("ACCESS_LOG", access_log);
   let access_log_format = ACCESS_LOG_FORMAT;
   let upstream_log_format = UPSTREAM_LOG_FORMAT;
   let yaml = format!(
@@ -4321,6 +4328,7 @@ access_log:
         grpc: "%GRPC_STATUS_NUMBER%"
         co: '%COALESCE({{"operators":[{{"command":"DYNAMIC_METADATA","param":"recorder:tag"}},"UPSTREAM_CLUSTER","RESPONSE_CODE"]}})%'
         up: "%UPSTREAM_PROTOCOL%"
+{access_logs}
 {route_config}
 http_filters:
 - name: recorder

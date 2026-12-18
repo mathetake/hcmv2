@@ -7,6 +7,7 @@ use crate::filters::testing::FakeCallbacks;
 use crate::metrics::Update;
 use crate::request_headers::Certificates;
 use crate::router::match_tree::tests::{
+  cel_is,
   exact,
   headers,
   is,
@@ -254,6 +255,50 @@ fn a_local_policy_answers_the_responses_its_tree_matches() {
   let mut cb = FakeCallbacks::default();
   assert_eq!(h.respond(&mut cb), HeadersStatus::Continue);
   assert!(cb.replies.is_empty());
+}
+
+#[test]
+fn a_tree_matches_ranges_of_statuses_with_expressions() {
+  // As Envoy Gateway writes a range of statuses.
+  let mut h = Harness::new(&config(vec![
+    (
+      cel_is("response.code >= 500 && response.code <= 599"),
+      local(|p| p.body = inline("server")),
+    ),
+    (
+      cel_is("response.code >= 400 && response.code <= 499"),
+      local(|p| p.body = inline("client")),
+    ),
+    (
+      cel_is("request.headers['x-custom'] == 'yes' && response.headers['x-up'] == 'teapot'"),
+      local(|p| p.body = inline("both")),
+    ),
+  ]));
+  let mut respond = |request: &[(&str, &str)], response: &[(&str, &str)], code: u32| {
+    let mut cb = stream(request, response);
+    cb.response_code = Some(code);
+    (h.respond(&mut cb), cb.replies)
+  };
+  assert_eq!(
+    respond(&[], &[(":status", "503")], 503),
+    (HeadersStatus::StopIteration, vec![reply(503, "server", "")])
+  );
+  assert_eq!(
+    respond(&[], &[(":status", "404")], 404),
+    (HeadersStatus::StopIteration, vec![reply(404, "client", "")])
+  );
+  assert_eq!(
+    respond(
+      &[("x-custom", "yes")],
+      &[(":status", "200"), ("x-up", "teapot")],
+      200
+    ),
+    (HeadersStatus::StopIteration, vec![reply(200, "both", "")])
+  );
+  assert_eq!(
+    respond(&[("x-custom", "yes")], &[(":status", "200")], 200),
+    (HeadersStatus::Continue, vec![])
+  );
 }
 
 #[test]

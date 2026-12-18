@@ -113,6 +113,8 @@ pub struct FakeCallbacks {
   pub no_route: bool,
   /// The response code details the stream's info shows.
   pub response_code_details: Option<String>,
+  /// The status the stream's info has of its response.
+  pub response_code: Option<u32>,
   /// The streams the filter recreated, by the response headers it gave for each.
   pub recreated: Vec<Option<HeaderMap>>,
   /// The mutations of the replies in `replies` that have some, by the index of the reply.
@@ -329,6 +331,8 @@ impl FilterCallbacks for FakeCallbacks {
       requested_server_name: &self.requested_server_name,
       certificates: self.certificates.as_ref(),
       dynamic_metadata: Some(&self.dynamic_metadata),
+      filter_state: Some(&self.filter_state),
+      response_code: self.response_code,
       health_check: self.health_check,
       response_flags: Some(&self.response_flags),
       upstream_host: self.upstream_host.as_ref(),

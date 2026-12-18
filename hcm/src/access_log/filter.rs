@@ -1,12 +1,21 @@
 //! Access log filters (`source/common/access_log/access_log_impl.cc`).
 
+use crate::cel::{Options, Program};
 use crate::format::Context;
 use crate::headers::HeaderMap;
 use crate::response_flags::ResponseFlag;
 use crate::router::matcher::{HeaderMatcher, MetadataMatcher};
 use envoy_types::pb::envoy::config::accesslog::v3::access_log_filter::FilterSpecifier;
 use envoy_types::pb::envoy::config::accesslog::v3::comparison_filter::Op;
-use envoy_types::pb::envoy::config::accesslog::v3::{AccessLogFilter, ComparisonFilter};
+use envoy_types::pb::envoy::config::accesslog::v3::extension_filter::ConfigType;
+use envoy_types::pb::envoy::config::accesslog::v3::{
+  AccessLogFilter,
+  ComparisonFilter,
+  ExtensionFilter,
+};
+use envoy_types::pb::envoy::extensions::access_loggers::filters::cel::v3::ExpressionFilter;
+use prost::Message;
+use std::sync::Arc;
 
 /// `AccessLog::FilterFactory`: the access log filters HCM v2 can evaluate.
 #[derive(Debug, Clone)]
@@ -40,6 +49,37 @@ pub enum Filter {
     matcher: Option<MetadataMatcher>,
     if_missing: bool,
   },
+  /// `envoy.access_loggers.extension_filters.cel`: a CEL expression that is true of the stream.
+  Cel(Arc<Program>),
+}
+
+const CEL_FILTER: &str =
+  "type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter";
+
+/// `CELAccessLogExtensionFilterFactory::createFilter`.
+fn cel_filter(f: &ExtensionFilter) -> Result<Filter, String> {
+  let any = match &f.config_type {
+    Some(ConfigType::TypedConfig(any)) => Some(any),
+    _ => None,
+  };
+  let type_url = any.map_or("", |a| a.type_url.as_str());
+  if type_url != CEL_FILTER {
+    return Err(format!(
+      "Didn't find a registered implementation for '{}' with type URL: '{}'",
+      f.name,
+      type_url
+        .strip_prefix("type.googleapis.com/")
+        .unwrap_or(type_url)
+    ));
+  }
+  let config = ExpressionFilter::decode(any.map_or(&[][..], |a| &a.value[..]))
+    .map_err(|e| format!("extension_filter '{}': {e}", f.name))?;
+  let options = Options::new(config.cel_config.as_ref())?;
+  let expression = crate::cel::parser::parse(&config.expression)
+    .map_err(|e| format!("Not able to parse filter expression: {e}"))?;
+  let program = Program::new(&expression, options)
+    .map_err(|e| format!("failed to create an expression: {e}"))?;
+  Ok(Filter::Cel(Arc::new(program)))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,9 +199,7 @@ impl Filter {
         matcher: f.matcher.as_ref().map(MetadataMatcher::new).transpose()?,
         if_missing: f.match_if_key_not_found.is_none_or(|v| v.value),
       },
-      Some(FilterSpecifier::ExtensionFilter(_)) => {
-        return Err("extension_filter is not supported yet".to_string())
-      },
+      Some(FilterSpecifier::ExtensionFilter(f)) => cel_filter(f)?,
       _ => return Err("access log filter has no filter_specifier".to_string()),
     })
   }
@@ -214,13 +252,14 @@ impl Filter {
           .filter(|(_, v)| v.kind.is_some());
         value.map_or(*if_missing, |(m, v)| m.value_matches(Some(v)))
       },
+      Self::Cel(program) => program.matches(ctx),
     }
   }
 }
 
 /// `UUIDRequestIDExtension::toInteger`: the request id's first 8 characters, as hex.
 /// `Grpc::Common::getGrpcStatus` of the trailers, the headers, then the response code.
-fn grpc_status(ctx: &Context) -> Option<i32> {
+pub(crate) fn grpc_status(ctx: &Context) -> Option<i32> {
   let from = |h: Option<&HeaderMap>| {
     let v = h?.get(b"grpc-status")?;
     let status = std::str::from_utf8(v)

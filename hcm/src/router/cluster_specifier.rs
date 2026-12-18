@@ -132,6 +132,7 @@ pub(crate) mod tests {
       network: None,
       response: None,
       request_missing: false,
+      stream: None,
     }
   }
 
@@ -212,6 +213,7 @@ pub(crate) mod tests {
         network: None,
         response: None,
         request_missing: false,
+        stream: None,
       })
     };
     assert_eq!(cluster(None), "");

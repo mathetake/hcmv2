@@ -5467,6 +5467,9 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(many_rules_cases())
     .chain(compressor_cases())
     .chain(custom_response_cases())
+    .chain(cel_cases())
+    .chain(cel_string_cases())
+    .chain(cel_matcher_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
@@ -12082,5 +12085,1337 @@ fn local_reply_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ("local_reply_body_json_bad_request", vec![bad_request()]),
       ],
     ),
+  ]
+}
+
+/// CEL expressions, each of them the filter of an access logger that writes the expression: what
+/// is logged for a stream is what was true of it. Each is there negated too, which tells an
+/// expression that is false from one that fails, of which neither is logged.
+fn cel_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const EXPRESSIONS: &[&str] = &[
+    // Literals and arithmetic.
+    "1 + 2 * 3 == 7",
+    "(1 + 2) * 3 == 9",
+    "7 / 2 == 3",
+    "-7 / 2 == -3",
+    "7 % 3 == 1",
+    "-7 % 3 == -1",
+    "7 % -3 == 1",
+    "7u / 2u == 3u",
+    "1.0 / 2.0 == 0.5",
+    "1.0 / 0.0 > 1e308",
+    "1 / 0 == 1",
+    "1 % 0 == 1",
+    "1u / 0u == 1u",
+    "1u % 0u == 1u",
+    "9223372036854775807 + 1 > 0",
+    "-9223372036854775808 - 1 < 0",
+    "-9223372036854775808 / -1 > 0",
+    "-9223372036854775808 % -1 == 0",
+    "9223372036854775807 * 2 > 0",
+    "-(-9223372036854775808) > 0",
+    "0u - 1u > 0u",
+    "18446744073709551615u + 1u > 0u",
+    "18446744073709551615u * 2u > 0u",
+    "--1 == 1",
+    "- -1 == 1",
+    "-1u == 1u",
+    "1 + 1u == 2",
+    "1 + 1.0 == 2.0",
+    "1u + 1.0 == 2.0",
+    "'a' + 'b' == 'ab'",
+    "b'a' + b'b' == b'ab'",
+    "[1] + [2] == [1, 2]",
+    "0x10 == 16",
+    "-0x10 == -16",
+    "0xFFu == 255u",
+    "1e3 == 1000.0",
+    "1.5e-3 == 0.0015",
+    ".5 == 0.5",
+    "1 - -1 == 2",
+    "2 - 1 == 1",
+    "2-1 == 1",
+    "1.5 + 1.5 == 3.0",
+    "1.0 - 0.5 == 0.5",
+    "2.0 * 0.5 == 1.0",
+    "5.0 % 2.0 == 1.0",
+    "-1.5 < -1.0",
+    "-(1.5) == -1.5",
+    // Strings and bytes.
+    "'a' == \"a\"",
+    "'''a'b''' == \"a'b\"",
+    "'\\x41\\u00e9\\U0001F600\\101' == 'Aé😀A'",
+    "r'a\\n' == 'a\\\\n'",
+    "size(r'a\\n') == 3",
+    "b'\\xff' == b'\\377'",
+    "size(b'\\xff') == 1",
+    "b'é' == b'\\xc3\\xa9'",
+    "size('héllo') == 5",
+    "'héllo'.size() == 5",
+    "size(b'héllo') == 6",
+    "'a\\tb'.size() == 3",
+    "'hello'.contains('ell')",
+    "contains('hello', 'x')",
+    "'hello'.startsWith('he')",
+    "startsWith('hello', 'he')",
+    "'hello'.endsWith('lo')",
+    "'hello'.startsWith(1)",
+    "b'hello'.startsWith(b'he')",
+    "b'hello'.contains(b'ell')",
+    "'hello'.matches('^h.*o$')",
+    "'hello'.matches('ell')",
+    "matches('hello', 'x')",
+    "'hello'.matches('^ell$')",
+    "'hello'.matches(request.method)",
+    "'GET'.matches(request.method)",
+    "'hello'.matches('(?i)HELLO')",
+    "'a.b'.matches('a\\\\.b')",
+    "b'hello'.matches('ell')",
+    "'a' < 'b'",
+    "'a' < 'B'",
+    "'abc' < 'abd'",
+    "'ab' < 'abc'",
+    "'' < 'a'",
+    "'é' > 'z'",
+    "b'a' < b'b'",
+    "'a' < b'b'",
+    "'a' <= 'a'",
+    "'b' >= 'a'",
+    // Equality across types.
+    "1 == 1u",
+    "1 == 1.0",
+    "1u == 1.0",
+    "1u == 1.5",
+    "1 != 1u",
+    "'a' == 1",
+    "'a' != 1",
+    "null == null",
+    "null == 0",
+    "null != 0",
+    "null == false",
+    "true == 1",
+    "'1' == 1",
+    "b'a' == 'a'",
+    "[1, 2] == [1.0, 2u]",
+    "[1, 2] == [1]",
+    "[1, 2] != [2, 1]",
+    "[1, [2, 3]] == [1, [2, 3]]",
+    "[] == []",
+    "[1] == 1",
+    "{'a': 1} == {'a': 1.0}",
+    "{'a': 1} == {'b': 1}",
+    "{'a': 1, 'b': 2} == {'b': 2, 'a': 1}",
+    "{} == {}",
+    "{1: 'a'} == {1u: 'a'}",
+    "{'a': [1]} == {'a': [1]}",
+    "b'a' == b'a'",
+    "0.0 / 0.0 == 0.0 / 0.0",
+    "0.0 / 0.0 != 0.0 / 0.0",
+    "[0.0 / 0.0] == [0.0 / 0.0]",
+    "9223372036854775807 == 9223372036854775807.0",
+    "9223372036854775807 == 9223372036854775808.0",
+    "18446744073709551615u == 18446744073709551615.0",
+    "-1 == 18446744073709551615u",
+    "type(1) == type(2)",
+    "type(1) == type(1u)",
+    "type('a') == type(type(1))",
+    "type(null) == type(null)",
+    "type(1.0) == type(1)",
+    "type([1]) == type([])",
+    "type({}) == type({'a': 1})",
+    "type(1) == int",
+    "type('a') == string",
+    "type(1u) == uint",
+    "type(1.0) == double",
+    "type(true) == bool",
+    "type(b'') == bytes",
+    "type([]) == list",
+    "type({}) == map",
+    "type(null) == null_type",
+    "type(type(1)) == type",
+    "type(int) == type",
+    "type(duration('1s')) == google.protobuf.Duration",
+    "type(timestamp(0)) == google.protobuf.Timestamp",
+    "type(duration('1s')) == duration",
+    "type(timestamp(0)) == timestamp",
+    "type(1) == dyn",
+    "int == int",
+    "int == uint",
+    "list == map",
+    "type(metadata) == envoy.config.core.v3.Metadata",
+    "type(metadata) == google.protobuf.Struct",
+    "type(metadata.filter_metadata.recorder) == google.protobuf.Struct",
+    "type(null) == google.protobuf.NullValue",
+    "type(request.headers) == map",
+    "type(request) == map",
+    "type(filter_state) == map",
+    "type(request.time) == google.protobuf.Timestamp",
+    "type(request.duration) == google.protobuf.Duration",
+    "int(1) == int",
+    "type(nope) == int",
+    "type(1 / 0) == int",
+    "type(request.headers) == type({})",
+    "type(request) == type({})",
+    // Order across types.
+    "1 < 2",
+    "2 <= 2",
+    "1 > 2",
+    "2 >= 3",
+    "1 < 2u",
+    "-1 < 0u",
+    "1u < 1.5",
+    "2 > 1.5",
+    "1.5 < 2",
+    "1.5 < 2u",
+    "9223372036854775807 < 9223372036854775808.0",
+    "18446744073709551615u < 18446744073709551616.0",
+    "1 < 0.0 / 0.0",
+    "1 > 0.0 / 0.0",
+    "0.0 / 0.0 < 1",
+    "false < true",
+    "true < true",
+    "'a' < 1",
+    "1 < 'a'",
+    "[1] < [2]",
+    "null < null",
+    "null < 1",
+    // Logic.
+    "true && true",
+    "true && false",
+    "false && 1 / 0 > 0",
+    "1 / 0 > 0 && false",
+    "1 / 0 > 0 && true",
+    "true && 1 / 0 > 0",
+    "true && 1",
+    "1 && true",
+    "1 && false",
+    "false && 1",
+    "true || 1 / 0 > 0",
+    "1 / 0 > 0 || true",
+    "1 / 0 > 0 || false",
+    "false || false",
+    "false || 1",
+    "1 || true",
+    "true || 1",
+    "true && true && nope && false",
+    "false || nope || true",
+    "nope",
+    "nope == nope",
+    "nope.a.b == 1",
+    "!nope",
+    "!true",
+    "!!true",
+    "!1",
+    "!!1",
+    "true ? true : false",
+    "false ? false : true",
+    "true ? true : 1 / 0 > 0",
+    "false ? 1 / 0 > 0 : true",
+    "1 ? true : true",
+    "1 / 0 > 0 ? true : true",
+    "(true ? 1 : 2) == 1",
+    "(false ? 1 : 'a') == 'a'",
+    "true ? false : true ? true : true",
+    "true || false && false",
+    "(true || false) && false",
+    "1 == 1 == true",
+    "1 < 2 == true",
+    // Containers.
+    "1 in [1, 2]",
+    "1.0 in [1, 2]",
+    "1u in [1, 2]",
+    "3 in [1, 2]",
+    "'a' in [1]",
+    "'a' in ['a', 1]",
+    "null in [null]",
+    "[1] in [[1]]",
+    "1 in []",
+    "'a' in {'a': 1}",
+    "'b' in {'a': 1}",
+    "1 in {1u: 1}",
+    "1u in {1: 1}",
+    "1.0 in {1: 1}",
+    "1.5 in {1: 1}",
+    "true in {true: 1}",
+    "'a' in {1: 1}",
+    "null in {1: 1}",
+    "[1] in {1: 1}",
+    "1 in 1",
+    "1 in 'a'",
+    "[1, 2][1] == 2",
+    "[1, 2][1u] == 2",
+    "[1, 2][1.0] == 2",
+    "[1, 2][1.5] == 2",
+    "[1, 2][2] == 2",
+    "[1, 2][-1] == 2",
+    "[1, 2]['a'] == 2",
+    "[[1, 2], [3]][0][1] == 2",
+    "{'a': 1}['a'] == 1",
+    "{'a': 1}['b'] == 1",
+    "{'a': 1}.a == 1",
+    "{'a': 1}.b == 1",
+    "has({'a': 1}.a)",
+    "has({'a': 1}.b)",
+    "has({'a': null}.a)",
+    "{1: 'a', 2u: 'b', true: 'c'}[2] == 'b'",
+    "{1: 'a', 2u: 'b', true: 'c'}[1u] == 'a'",
+    "{1: 'a', 2u: 'b', true: 'c'}[true] == 'c'",
+    "{1: 'a'}[1.0] == 'a'",
+    "{1: 'a'}[1.5] == 'a'",
+    "{1: 'a'}['a'] == 'a'",
+    "{1.5: 1} == {1.5: 1}",
+    "{1: 1, 1: 2}[1] == 1",
+    "{1: 1, 1u: 2}[1] == 1",
+    "{1: 1, 1u: 2}[1u] == 2",
+    "{1u: 2, 1: 1}[1] == 1",
+    "{1u: 2, 1: 1}[1.0] == 1",
+    "{1u: 2}[1] == 2",
+    "{1: 1, 1u: 2}.size() == 2",
+    "{true: 1, 1: 2}[true] == 1",
+    "{'a': 1, 'a': 2}['a'] == 1",
+    "1 in {1: 1, 1u: 2}",
+    "{1: 1} == {1u: 1}",
+    "{1: 1, 2: 2} == {2u: 2, 1u: 1}",
+    "response.trailers == {}",
+    "response.trailers == request",
+    "request == response",
+    "request == {'a': 1}",
+    "{} == request",
+    "request in [request]",
+    "request in [{}]",
+    "{'a': request}.a == {}",
+    "{'a': {'b': [1, 2]}}.a.b[1] == 2",
+    "{null: 1}[null] == 1",
+    "{[1]: 1} == {[1]: 1}",
+    "size([1, 2]) == 2",
+    "[1, 2].size() == 2",
+    "size({'a': 1}) == 1",
+    "{'a': 1, 'b': 2}.size() == 2",
+    "size(1) == 1",
+    "size([]) == 0",
+    "size({}) == 0",
+    "1.a == 1",
+    "'a'.a == 1",
+    "[1].a == 1",
+    "null.a == 1",
+    "has(null.a)",
+    "has(1.a)",
+    "'a'[0] == 'a'",
+    "[1, 1 / 0][0] == 1",
+    "{'a': 1 / 0}.size() == 1",
+    "[1, 2,] == [1, 2]",
+    "{'a': 1,} == {'a': 1}",
+    // Conversions.
+    "int(1) == 1",
+    "int(1u) == 1",
+    "int(18446744073709551615u) == 1",
+    "int(1.9) == 1",
+    "int(-1.9) == -1",
+    "int(1e30) == 1",
+    "int(9223372036854775807.0) == 1",
+    "int(-9223372036854775808.0) < 0",
+    "int(9.2e18) > 0",
+    "int(0.0 / 0.0) == 0",
+    "int('12') == 12",
+    "int(' 12') == 12",
+    "int('+12') == 12",
+    "int('-12') == -12",
+    "int('0x10') == 16",
+    "int('1.5') == 1",
+    "int('a') == 1",
+    "int('') == 0",
+    "int('9223372036854775808') > 0",
+    "int(true) == 1",
+    "int(null) == 0",
+    "uint(1) == 1u",
+    "uint(-1) == 1u",
+    "uint(1.9) == 1u",
+    "uint(-0.5) == 0u",
+    "uint(-1.0) == 0u",
+    "uint(1e30) == 0u",
+    "uint(18446744073709551615.0) > 0u",
+    "uint('12') == 12u",
+    "uint('-1') == 1u",
+    "uint('+1') == 1u",
+    "uint(true) == 1u",
+    "double(1) == 1.0",
+    "double(1u) == 1.0",
+    "double('1.5') == 1.5",
+    "double('1e3') == 1000.0",
+    "double(' 1.5 ') == 1.5",
+    "double('.5') == 0.5",
+    "double('5.') == 5.0",
+    "double('inf') > 1e308",
+    "double('-inf') < -1e308",
+    "double('Infinity') > 1e308",
+    "double('nan') != double('nan')",
+    "double('NaN') != double('NaN')",
+    "double('0x10') == 16.0",
+    "double('0X1.8p1') == 3.0",
+    "double('-0x10') == -16.0",
+    "double('0x') == 0.0",
+    "double('1e') == 1.0",
+    "double('1e+') == 1.0",
+    "double('+1') == 1.0",
+    "double('--1') == 1.0",
+    "double('1.5f') == 1.5",
+    "double('1,5') == 1.5",
+    "double('1e400') > 1e308",
+    "double('1e-400') == 0.0",
+    "double('INF') > 1e308",
+    "double('+inf') > 1e308",
+    "double('infinit') > 1e308",
+    "double('nan(1)') != 1.0",
+    "int('1e3') == 1000",
+    "int('1 ') == 1",
+    "int('\\t1\\n') == 1",
+    "int('- 1') == -1",
+    "uint(-0.0) == 0u",
+    "uint(18446744073709551616.0) > 0u",
+    "uint(' 1 ') == 1u",
+    "uint('1u') == 1u",
+    "uint('0x10') == 16u",
+    "double('1_0') == 10.0",
+    "double('a') == 1.0",
+    "double('') == 0.0",
+    "double(true) == 1.0",
+    "bool(true)",
+    "bool('true')",
+    "bool('TRUE')",
+    "bool('True')",
+    "bool('t')",
+    "bool('1')",
+    "bool('tRUE')",
+    "!bool('false')",
+    "!bool('f')",
+    "!bool('0')",
+    "!bool('F')",
+    "bool('yes')",
+    "bool(1)",
+    "bytes('a') == b'a'",
+    "bytes(b'a') == b'a'",
+    "bytes(1) == b'1'",
+    "dyn(1) == 1",
+    "dyn('a') == 'a'",
+    "dyn([1])[0] == 1",
+    "type(dyn(1)) == type(1)",
+    // Durations and timestamps.
+    "duration('1h30m') == duration('90m')",
+    "duration('-1.5s') == duration('-1500ms')",
+    "duration('1ms1us1ns') == duration('1001001ns')",
+    "duration('0') == duration('0s')",
+    "duration('+1s') == duration('1s')",
+    "duration('1.s') == duration('1s')",
+    "duration('.5s') == duration('500ms')",
+    "duration('1') == duration('1s')",
+    "duration('s') == duration('1s')",
+    "duration('1d') == duration('24h')",
+    "duration('') == duration('0')",
+    "duration(' 1s') == duration('1s')",
+    "duration('1h 1m') == duration('61m')",
+    "duration('inf') > duration('1h')",
+    "duration('315576000000s') > duration('1h')",
+    "duration('315576000001s') > duration('1h')",
+    "duration('1S') == duration('1s')",
+    "duration(duration('1s')) == duration('1s')",
+    "duration(1) == duration('1s')",
+    "duration('1h') + duration('1m') == duration('61m')",
+    "duration('1h') - duration('1m') == duration('59m')",
+    "duration('1h') < duration('2h')",
+    "duration('1h') * 2 == duration('2h')",
+    "-duration('1h') < duration('0')",
+    "duration('90m').getHours() == 1",
+    "duration('90m').getMinutes() == 90",
+    "duration('90m').getSeconds() == 5400",
+    "duration('1.5s').getMilliseconds() == 500",
+    "duration('-1.5s').getMilliseconds() == -500",
+    "duration('-90m').getHours() == -1",
+    "duration('1h').getDate() == 1",
+    "duration('1h').getHours('UTC') == 1",
+    "timestamp('1970-01-01T00:00:01Z') == timestamp(1)",
+    "timestamp('1970-01-01T01:00:00+01:00') == timestamp(0)",
+    "timestamp('1970-01-01T00:00:00.5Z') > timestamp(0)",
+    "timestamp('1970-01-01T00:00:00.123456789Z') > timestamp(0)",
+    "timestamp('1970-01-01t00:00:01z') == timestamp(1)",
+    "timestamp('1970-01-01 00:00:01Z') == timestamp(1)",
+    "timestamp('1970-01-01T00:00:01') == timestamp(1)",
+    "timestamp('1970-01-01') == timestamp(0)",
+    "timestamp('1970-1-1T00:00:01Z') == timestamp(1)",
+    "timestamp('1970-01-01T0:0:1Z') == timestamp(1)",
+    "timestamp('1970-01-01T00:00:01.Z') == timestamp(1)",
+    "timestamp('1970-01-01T00:00:01,5Z') == timestamp(1)",
+    "timestamp('1970-01-01T00:00:01+0100') < timestamp(1)",
+    "timestamp('1970-01-01T00:00:01+01') < timestamp(1)",
+    "timestamp('1970-01-01T00:00:01+1:00') < timestamp(1)",
+    "timestamp('1970-01-01T00:00:01+01:00:00') < timestamp(1)",
+    "timestamp('1970-01-01T00:00:01-00:00') == timestamp(1)",
+    "timestamp('1970-01-01T00:00:01+24:00') < timestamp(1)",
+    "timestamp('1970-01-01T00:00:01+00:60') < timestamp(1)",
+    "timestamp('1970-01-01T00:00:01UTC') == timestamp(1)",
+    "timestamp('70-01-01T00:00:01Z') < timestamp(0)",
+    "timestamp('+1970-01-01T00:00:01Z') == timestamp(1)",
+    "timestamp('-0001-01-01T00:00:00Z') < timestamp(0)",
+    "timestamp('1970-001-01T00:00:01Z') == timestamp(1)",
+    "timestamp('1970-01-01T00:00:01.1234567891Z') > timestamp(1)",
+    "timestamp(' 1970-01-01T00:00:01Z ') == timestamp(1)",
+    "timestamp('1970-02-29T00:00:00Z') > timestamp(0)",
+    "timestamp('1970-01-01T23:59:60Z') == timestamp(86400)",
+    "timestamp('1970-01-01T00:00:61Z') > timestamp(0)",
+    "timestamp('1970-01-01T00:60:00Z') > timestamp(0)",
+    "timestamp('nope') == timestamp(0)",
+    "timestamp('1970-13-01T00:00:00Z') == timestamp(0)",
+    "timestamp('1970-02-30T00:00:00Z') == timestamp(0)",
+    "timestamp('1970-01-01T24:00:00Z') == timestamp(86400)",
+    "timestamp('1970-01-01T00:00:60Z') == timestamp(60)",
+    "timestamp('9999-12-31T23:59:59Z') > timestamp(0)",
+    "timestamp('10000-01-01T00:00:00Z') > timestamp(0)",
+    "timestamp('0001-01-01T00:00:00Z') < timestamp(0)",
+    "timestamp('0000-01-01T00:00:00Z') < timestamp(0)",
+    "timestamp(timestamp(1)) == timestamp(1)",
+    "timestamp(1.5) == timestamp(1)",
+    "timestamp(-1) < timestamp(0)",
+    "timestamp(253402300800) > timestamp(0)",
+    "int(timestamp('1970-01-01T00:01:00Z')) == 60",
+    "int(timestamp('1969-12-31T23:59:59.5Z')) == -1",
+    "timestamp(0) + duration('1s') == timestamp(1)",
+    "duration('1s') + timestamp(0) == timestamp(1)",
+    "timestamp(10) - duration('1s') == timestamp(9)",
+    "timestamp(10) - timestamp(4) == duration('6s')",
+    "duration('1s') - timestamp(0) == timestamp(1)",
+    "timestamp(1) + timestamp(1) == timestamp(2)",
+    "timestamp(1) < timestamp(2)",
+    "timestamp(1) < duration('2s')",
+    "timestamp('2024-02-29T12:34:56.789Z').getFullYear() == 2024",
+    "timestamp('2024-02-29T12:34:56.789Z').getMonth() == 1",
+    "timestamp('2024-02-29T12:34:56.789Z').getDayOfYear() == 59",
+    "timestamp('2024-02-29T12:34:56.789Z').getDayOfMonth() == 28",
+    "timestamp('2024-02-29T12:34:56.789Z').getDate() == 29",
+    "timestamp('2024-02-29T12:34:56.789Z').getDayOfWeek() == 4",
+    "timestamp('2024-02-29T12:34:56.789Z').getHours() == 12",
+    "timestamp('2024-02-29T12:34:56.789Z').getMinutes() == 34",
+    "timestamp('2024-02-29T12:34:56.789Z').getSeconds() == 56",
+    "timestamp('2024-02-29T12:34:56.789Z').getMilliseconds() == 789",
+    "timestamp('2024-02-29T23:30:00Z').getDate('+01:00') == 1",
+    "timestamp('2024-02-29T23:30:00Z').getMonth('+01:00') == 2",
+    "timestamp('2024-02-29T23:30:00Z').getHours('-02:30') == 21",
+    "timestamp('2024-02-29T23:30:00Z').getHours('UTC') == 23",
+    "timestamp('2024-02-29T23:30:00Z').getHours('02:00') == 1",
+    "timestamp('2024-02-29T23:30:00Z').getHours('+2') == 1",
+    "timestamp('2024-02-29T23:30:00Z').getHours('1:30') == 1",
+    "timestamp('2024-02-29T23:30:00Z').getHours('+1:5') == 0",
+    "timestamp('2024-02-29T23:30:00Z').getHours('-0:30') == 23",
+    "timestamp('2024-02-29T23:30:00Z').getHours('1.5:00') == 1",
+    "timestamp('2024-02-29T23:30:00Z').getHours('01:00:00') == 0",
+    "timestamp('2024-02-29T23:30:00Z').getHours(':30') == 0",
+    "timestamp('2024-02-29T23:30:00Z').getHours('1:') == 0",
+    "timestamp('2024-02-29T23:30:00Z').getHours('utc') == 23",
+    "timestamp('2024-02-29T23:30:00Z').getHours('Z') == 23",
+    "timestamp('2024-02-29T23:30:00Z').getHours('GMT') == 23",
+    "timestamp('2024-02-29T23:30:00Z').getHours('UTC+1') == 23",
+    "timestamp('2024-02-29T23:30:00Z').getHours('99:00') == 2",
+    "timestamp('2024-02-29T23:30:00Z').getHours('nope') == 23",
+    "timestamp('2024-02-29T23:30:00Z').getHours('') == 23",
+    "timestamp('1969-12-31T23:59:59Z').getFullYear() == 1969",
+    "timestamp('1969-12-31T23:59:59Z').getDayOfWeek() == 3",
+    "timestamp('1969-12-31T23:59:59.5Z').getMilliseconds() == 500",
+    "timestamp('0001-01-01T00:00:00Z').getFullYear() == 1",
+    "timestamp('2023-12-31T00:00:00Z').getDayOfYear() == 364",
+    "timestamp('2024-12-31T00:00:00Z').getDayOfYear() == 365",
+    "timestamp('2024-03-03T00:00:00Z').getDayOfWeek() == 0",
+    "timestamp(0).getHours(1) == 0",
+    // The regex functions.
+    "re.extract('a-b', '(.*)-(.*)', '\\\\2-\\\\1') == 'b-a'",
+    "re.extract('a-b', 'x', 'y') == 'y'",
+    "re.extract('a-b', '(', 'y') == 'y'",
+    "re.extract('a-b', '(a)', '\\\\2') == 'y'",
+    "re.extract('xa-by', 'a-b', '[\\\\0]') == '[a-b]'",
+    "re.capture('a-b', '(.*)-.*') == 'a'",
+    "re.capture('a-b', 'x(.*)') == 'a'",
+    "re.capture('a-b', 'a-b') == 'a'",
+    "re.captureN('a-b', '(?P<x>.*)-(.*)')['x'] == 'a'",
+    "re.captureN('a-b', '(?P<x>.*)-(.*)')['2'] == 'b'",
+    "re.captureN('a-b', '(.*)-(.*)')['1'] == 'a'",
+    "size(re.captureN('a-b', '(?P<x>.*)-(.*)')) == 2",
+    "size(re.captureN('a-b', 'x')) == 0",
+    "size(re.captureN('a-b', 'a-b')) == 0",
+    // The request.
+    "request.method == 'GET'",
+    "request.method == 'POST'",
+    "request.scheme == 'http'",
+    "request.host == 'example.com'",
+    "request.path == '/z/s503/20'",
+    "request.url_path == '/z/s503/20'",
+    "request.path.startsWith('/q')",
+    "request.url_path == '/q/200'",
+    "request.query == ''",
+    "request.query == 'x=1&y=2'",
+    "request.useragent == 'curl'",
+    "has(request.useragent)",
+    "request.referer == 'https://from/'",
+    "has(request.referer)",
+    "has(request.id)",
+    "size(request.id) == 36",
+    "request.protocol == 'HTTP/1.1'",
+    "request.protocol == 'HTTP/2'",
+    "request.size == 0",
+    "request.size == 5",
+    "request.total_size > request.size",
+    "request.headers_bytes > 0",
+    "request.total_size == request.size + request.headers_bytes",
+    "request.time > timestamp('2024-01-01T00:00:00Z')",
+    "request.time.getFullYear() >= 2024",
+    "has(request.duration)",
+    "request.duration < duration('10s')",
+    "request.duration >= duration('0')",
+    "request.headers['user-agent'] == 'curl'",
+    "request.headers['User-Agent'] == 'curl'",
+    "request.headers['x-multi'] == 'a,b'",
+    "request.headers['x-multi'] == 'a'",
+    "request.headers['x-empty'] == ''",
+    "'x-empty' in request.headers",
+    "request.headers['nope'] == ''",
+    "request.headers[1] == ''",
+    "request.headers[':method'] == 'GET'",
+    "request.headers[':path'] == request.path",
+    "request.headers[':authority'] == request.host",
+    "request.headers['host'] == request.host",
+    "request.headers['Host'] == request.host",
+    "'host' in request.headers",
+    "response.headers['host'] == 'x'",
+    "'host' in response.headers",
+    "request.headers.host == 'example.com'",
+    "'x-multi' in request.headers",
+    "'X-Multi' in request.headers",
+    "'nope' in request.headers",
+    "'bad name' in request.headers",
+    "'' in request.headers",
+    "1 in request.headers",
+    "has(request.headers.referer)",
+    "has(request.headers.nope)",
+    "size(request.headers) > 5",
+    "size(request.headers) == size(request.headers)",
+    "request.headers == request.headers",
+    "request.headers == {}",
+    "request.headers != {}",
+    "size(request) == 0",
+    "'path' in request",
+    "'nope' in request",
+    "1 in request",
+    "request.nope == 1",
+    "has(request.nope)",
+    "has(request.path)",
+    "request['method'] == 'GET'",
+    "request[1] == 'GET'",
+    "request == request",
+    "request != request",
+    "request == {}",
+    "request.headers['content-type'] == 'application/grpc'",
+    "request.headers['x-utf'] == 'é'",
+    "size(request.headers['x-utf']) == 1",
+    // The response.
+    "response.code == 503",
+    "response.code == 200",
+    "response.code == 404",
+    "response.code >= 500 && response.code <= 599",
+    "response.code == 503u",
+    "response.code == 503.0",
+    "type(response.code) == type(1)",
+    "has(response.code)",
+    "response.code_details == 'via_upstream'",
+    "response.code_details == 'route_not_found'",
+    "has(response.code_details)",
+    "response.size == 20",
+    "response.size == 0",
+    "response.total_size > response.size",
+    "response.headers_bytes > 0",
+    "response.flags == 0",
+    "response.flags == 256",
+    "type(response.flags) == type(1)",
+    "response.grpc_status == 14",
+    "response.grpc_status == 0",
+    "response.grpc_status == 7",
+    "response.grpc_status == 12",
+    "has(response.grpc_status)",
+    "response.headers[':status'] == '503'",
+    "response.headers['content-length'] == '20'",
+    "has(response.headers.server)",
+    "response.headers['x-up'] == 'a,b'",
+    "size(response.headers) > 2",
+    "size(response.trailers) == 0",
+    "response.trailers['grpc-status'] == '7'",
+    "'grpc-status' in response.trailers",
+    "has(response.backend_latency)",
+    "response.backend_latency < duration('10s')",
+    "response.backend_latency >= duration('0')",
+    "has(response.nope)",
+    "size(response) == 0",
+    // The connection and its peers.
+    "connection.requested_server_name == ''",
+    "has(connection.requested_server_name)",
+    "connection.mtls",
+    "!connection.mtls",
+    "type(connection.id) == type(1u)",
+    "has(connection.id)",
+    "has(connection.tls_version)",
+    "has(connection.subject_peer_certificate)",
+    "has(connection.uri_san_peer_certificate)",
+    "has(connection.nope)",
+    "source.address.startsWith('127.0.0.1:')",
+    "type(source.port) == type(1)",
+    "source.port > 0",
+    "destination.address.startsWith('127.0.0.1:')",
+    "destination.port > 0",
+    "has(source.nope)",
+    "has(upstream.address)",
+    "upstream.address.startsWith('127.0.0.1:')",
+    "upstream.port > 0",
+    "type(upstream.port) == type(1)",
+    "has(upstream.local_address)",
+    "upstream.local_address.startsWith('127.0.0.1:')",
+    "upstream.transport_failure_reason == ''",
+    "has(upstream.transport_failure_reason)",
+    "upstream.request_attempt_count == 1u",
+    "upstream.request_attempt_count == 0u",
+    "type(upstream.request_attempt_count) == type(1u)",
+    "has(upstream.cx_pool_ready_duration)",
+    "upstream.cx_pool_ready_duration < duration('10s')",
+    "has(upstream.nope)",
+    // The configuration, metadata and filter state.
+    "xds.route_name == ''",
+    "has(xds.route_name)",
+    "xds.cluster_name == 'backend'",
+    "has(xds.cluster_name)",
+    "xds.virtual_host_name == 'all'",
+    "xds.virtual_host_name == 'noroute'",
+    "has(xds.virtual_host_name)",
+    "has(xds.nope)",
+    "has(metadata.filter_metadata)",
+    "size(metadata.filter_metadata) == 0",
+    "'recorder' in metadata.filter_metadata",
+    "has(metadata.filter_metadata.recorder)",
+    "metadata.filter_metadata['recorder']['tag'] == 'logged'",
+    "metadata.filter_metadata.recorder.tag == 'logged'",
+    "metadata.filter_metadata.recorder.n == 1.5",
+    "metadata.filter_metadata.recorder.n > 1",
+    "metadata.filter_metadata.recorder.b",
+    "metadata.filter_metadata.recorder.b == true",
+    "metadata.filter_metadata.recorder.l[0] == 'x'",
+    "metadata.filter_metadata.recorder.l[1] == 2.0",
+    "metadata.filter_metadata.recorder.l[1] == 2",
+    "metadata.filter_metadata.recorder.l[2] == 2",
+    "size(metadata.filter_metadata.recorder.l) == 2",
+    "size(metadata.filter_metadata.recorder) == 4",
+    "'x' in metadata.filter_metadata.recorder.l",
+    "'tag' in metadata.filter_metadata.recorder",
+    "metadata.filter_metadata.recorder == metadata.filter_metadata.recorder",
+    "metadata.filter_metadata.recorder.l == ['x', 2.0]",
+    "metadata.filter_metadata.recorder == {'tag': 'logged', 'n': 1.5, 'b': true, 'l': ['x', 2]}",
+    "type(metadata.filter_metadata.recorder) == type({})",
+    "type(metadata.filter_metadata.recorder.l) == type([])",
+    "type(metadata.filter_metadata.recorder.n) == type(1.0)",
+    "metadata.filter_metadata['nope']['a'] == 1",
+    "has(metadata.filter_metadata.recorder.nope)",
+    "metadata.nope == 1",
+    "has(metadata.nope)",
+    "metadata == metadata",
+    "type(metadata) == type(metadata)",
+    "type(metadata.filter_metadata) == type({})",
+    "has(filter_state.nope)",
+    "'nope' in filter_state",
+    "filter_state['nope'] == b''",
+    "'recorder.fs' in filter_state",
+    "'recorder.fs' in filter_state",
+    "filter_state['recorder.fs'] == b'v'",
+    "type(filter_state['recorder.fs']) == type(b'')",
+    "size(filter_state['recorder.fs']) == 1",
+    "filter_state['envoy.string'] == b'v'",
+    "type(filter_state['envoy.string']) == type(b'')",
+    "filter_state['envoy.bool'] == b'v'",
+    "'envoy.bool' in filter_state",
+    "'recorder.conn' in filter_state",
+    "filter_state['recorder.conn'] == b'v'",
+    "'recorder.obj' in filter_state",
+    "has(upstream_filter_state.nope)",
+    "size(filter_state) == 0",
+  ];
+  let loggers = cel_loggers(EXPRESSIONS, "");
+  let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  vec![(
+    Additions {
+      access_logs: loggers.leak(),
+      ..Additions::default()
+    },
+    vec![
+      (
+        "cel_of_a_response_of_the_upstream",
+        vec![with(
+          "/z/s503/20",
+          "user-agent: curl\r\nreferer: https://from/\r\nx-multi: a\r\nx-multi: \
+           b\r\nx-empty:\r\nx-utf: \u{e9}\r\nx-z: x-up: a|x-up: b\r\n",
+        )],
+      ),
+      (
+        "cel_of_a_request_with_a_query_and_a_body",
+        vec![Step::new(
+          b"POST /z/s200/5?x=1&y=2#f HTTP/1.1\r\nHost: example.com\r\ncontent-length: \
+            5\r\n\r\nhello",
+        )],
+      ),
+      (
+        "cel_of_a_request_without_a_route",
+        vec![req("/", "Host: noroute.example.com\r\n")],
+      ),
+      (
+        "cel_of_a_response_with_trailers",
+        vec![with(
+          "/z/trailers/20",
+          "content-type: application/grpc\r\nte: trailers\r\n",
+        )],
+      ),
+      (
+        "cel_of_an_http2_request",
+        vec![Step::h2(vec![
+          H2Request::get("/z/s200/20").header("x-multi", "a")
+        ])],
+      ),
+      (
+        "cel_with_metadata_and_filter_state",
+        vec![with(
+          "/z/s200/20",
+          "x-metadata: logged\r\nx-filter-state: v\r\n",
+        )],
+      ),
+    ],
+  )]
+}
+
+/// Access loggers that write `expressions` and their negations where each is true, as
+/// `access_log` entries. `config` is the filters' `cel_config`, if they have one.
+fn cel_loggers(expressions: &[&str], config: &str) -> String {
+  let mut loggers = String::new();
+  for expression in expressions {
+    for (mark, expression) in [
+      ("", expression.to_string()),
+      ("NOT ", format!("!({expression})")),
+    ] {
+      // The line is the expression, in which no `%` may start a command of the format.
+      let line = format!("{mark}{}\n", expression.replace('%', "%%"));
+      loggers += &format!(
+        "- name: cel\n  filter:\n    extension_filter:\n      name: cel\n      typed_config:\n        \
+         \"@type\": \
+         type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter\n        \
+         expression: {expression:?}\n{config}  typed_config:\n    \"@type\": \
+         type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog\n    path: \
+         ACCESS_LOG.more.log\n    log_format: {{text_format_source: {{inline_string: {line:?}}}}}\n"
+      );
+    }
+  }
+  loggers
+}
+
+/// What a `cel_config` turns on: conversions to strings and the concatenation of strings.
+fn cel_string_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const EXPRESSIONS: &[&str] = &[
+    "string(1) == '1'",
+    "string(-1) == '-1'",
+    "string(1u) == '1'",
+    "string(18446744073709551615u) == '18446744073709551615'",
+    "string(true) == 'true'",
+    "string(false) == 'false'",
+    "string('a') == 'a'",
+    "string(b'ab') == 'ab'",
+    "string(b'\\xff') == 'x'",
+    "string(1.5) == '1.5'",
+    "string(1.0) == '1'",
+    "string(1.0) == '1.0'",
+    "string(-0.0) == '-0'",
+    "string(1e21) == '1e+21'",
+    "string(1e20) == '100000000000000000000'",
+    "string(1e-7) == '1e-07'",
+    "string(0.1 + 0.2) == '0.30000000000000004'",
+    "string(1.0 / 3.0) == '0.3333333333333333'",
+    "string(1e308 * 10.0) == 'inf'",
+    "string(-1e308 * 10.0) == '-inf'",
+    "string(0.0 / 0.0) == 'nan'",
+    "string(0.0 / 0.0) == '-nan'",
+    "string(0.0 / 0.0) == '-nan(ind)'",
+    "string(-(0.0 / 0.0)) == 'nan'",
+    "string(double('nan')) == 'nan'",
+    "string(double('-nan')) == '-nan(ind)'",
+    "string(double('-nan')) == '-nan'",
+    "string(double('nan(1)')) == 'nan'",
+    "string(double('inf') - double('inf')) == '-nan(ind)'",
+    "string(100000.0) == '100000'",
+    "string(123456.7) == '123456.7'",
+    "string(1000000.0) == '1e+06'",
+    "string(1234567.8) == '1.2345678e+06'",
+    "string(0.0001) == '0.0001'",
+    "string(0.00001) == '1e-05'",
+    "string(0.00012345) == '0.00012345'",
+    "string(1e300) == '1e+300'",
+    "string(5e-324) == '5e-324'",
+    "string(1.7976931348623157e308) == '1.7976931348623157e+308'",
+    "string(9007199254740993.0) == '9.007199254740992e+15'",
+    "string(double(9223372036854775807)) == '9.223372036854776e+18'",
+    "string(123456789012345680.0) == '1.2345678901234568e+17'",
+    "string(null) == 'null'",
+    "string(duration('90s')) == '90s'",
+    "string(duration('1h1m1.5s')) == '3661.5s'",
+    "string(duration('-1.000000001s')) == '-1.000000001s'",
+    "string(duration('0')) == '0s'",
+    "string(timestamp(0)) == '1970-01-01T00:00:00Z'",
+    "string(timestamp('2024-02-29T23:30:00.5+01:00')) == '2024-02-29T22:30:00.5Z'",
+    "string(timestamp('2024-02-29T23:30:00.123456789Z')) == '2024-02-29T23:30:00.123456789Z'",
+    "string(request.time) == 'x'",
+    "string([1]) == '[1]'",
+    "string({}) == '{}'",
+    "string(request.path) == request.path",
+    "string(response.code) == '200'",
+    "string(request.headers) == 'x'",
+    "string(type(1)) == 'int'",
+    "string(nope) == 'x'",
+    "string(1 / 0) == 'x'",
+    "'a' + 'b' == 'ab'",
+    "'' + '' == ''",
+    "b'a' + b'b' == b'ab'",
+    "'a' + string(1) + 'b' == 'a1b'",
+    "request.method + ' ' + request.path == 'GET /z/s200/20'",
+    "'a' + 1 == 'a1'",
+    "'a' + b'b' == 'ab'",
+    "1 + 2 == 3",
+    "[1] + [2] == [1, 2]",
+    "size('a' + 'bc') == 3",
+    "('a' + 'b').startsWith('a')",
+    "duration('1s') + duration('1s') == duration('2s')",
+    "int(string(42)) == 42",
+    "double(string(1.5)) == 1.5",
+    "bytes(string(b'ab')) == b'ab'",
+  ];
+  let config = "      cel_config: {enable_string_conversion: true, enable_string_concat: true}\n";
+  let config = config.replace("      cel_config", "        cel_config");
+  vec![(
+    Additions {
+      access_logs: cel_loggers(EXPRESSIONS, &config).leak(),
+      ..Additions::default()
+    },
+    vec![(
+      "cel_strings_that_a_cel_config_turns_on",
+      vec![req("/z/s200/20", "Host: example.com\r\n")],
+    )],
+  )]
+}
+
+/// The tree of a CEL expression, as a control plane sends what its parser made of the text.
+mod cel_tree {
+  pub fn ident(name: &str) -> String {
+    format!("{{ident_expr: {{name: {name}}}}}")
+  }
+
+  /// `operand.field`.
+  pub fn select(operand: &str, field: &str) -> String {
+    format!("{{select_expr: {{operand: {operand}, field: {field}}}}}")
+  }
+
+  /// `function(args)`, or an operator such as `_==_` of them.
+  pub fn call(function: &str, args: &[String]) -> String {
+    format!(
+      "{{call_expr: {{function: \"{function}\", args: [{}]}}}}",
+      args.join(", ")
+    )
+  }
+
+  /// `target.function(args)`.
+  pub fn method(target: &str, function: &str, args: &[String]) -> String {
+    format!(
+      "{{call_expr: {{target: {target}, function: {function}, args: [{}]}}}}",
+      args.join(", ")
+    )
+  }
+
+  pub fn int(v: i64) -> String {
+    format!("{{const_expr: {{int64_value: {v}}}}}")
+  }
+
+  pub fn string(v: &str) -> String {
+    format!("{{const_expr: {{string_value: \"{v}\"}}}}")
+  }
+
+  /// `a[b]`.
+  pub fn index(a: &str, b: &str) -> String {
+    call("_[_]", &[a.to_string(), b.to_string()])
+  }
+
+  pub fn equal(a: &str, b: &str) -> String {
+    call("_==_", &[a.to_string(), b.to_string()])
+  }
+
+  pub fn and(a: &str, b: &str) -> String {
+    call("_&&_", &[a.to_string(), b.to_string()])
+  }
+
+  /// `request.headers[name] == value`.
+  pub fn request_header_is(name: &str, value: &str) -> String {
+    equal(
+      &index(&select(&ident("request"), "headers"), &string(name)),
+      &string(value),
+    )
+  }
+
+  /// `response.code >= from && response.code <= to`, as Envoy Gateway writes a range of
+  /// statuses.
+  pub fn status_in(from: i64, to: i64) -> String {
+    let code = select(&ident("response"), "code");
+    and(
+      &call("_>=_", &[code.clone(), int(from)]),
+      &call("_<=_", &[code, int(to)]),
+    )
+  }
+
+  /// A predicate of a match tree: the expression is true of the stream's attributes.
+  pub fn predicate(expression: &str) -> String {
+    format!(
+      "{{single_predicate: {{input: {{name: attributes, typed_config: {{\"@type\": \
+       type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput}}}}, custom_match: \
+       {{name: cel, typed_config: {{\"@type\": \
+       type.googleapis.com/xds.type.matcher.v3.CelMatcher, expr_match: {{cel_expr_parsed: {{expr: \
+       {expression}}}}}}}}}}}}}"
+    )
+  }
+}
+
+/// CEL where a tree's matcher and an RBAC policy's condition take it: over the response in the
+/// custom response filter's tree, and over the request in the RBAC filter's.
+fn cel_matcher_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  use cel_tree::{
+    and,
+    call,
+    equal,
+    ident,
+    index,
+    int,
+    method,
+    predicate,
+    request_header_is,
+    select,
+    status_in,
+    string,
+  };
+  use custom_response::{local, matcher};
+  let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  let z =
+    |path: &str, request: &str, headers: &str| with(path, &format!("{request}x-z: {headers}\r\n"));
+  let body = |text: &str| local(&format!("body: {{inline_string: \"{text}\\n\"}}"));
+  let response_header_is = |name: &str, value: &str| {
+    equal(
+      &index(&select(&ident("response"), "headers"), &string(name)),
+      &string(value),
+    )
+  };
+  let ranges = Additions {
+    filters: custom_response::filter(&matcher(&[
+      (predicate(&status_in(500, 599)), body("server error")),
+      (
+        predicate(&and(
+          &status_in(400, 499),
+          &request_header_is("x-custom", "yes"),
+        )),
+        body("client error"),
+      ),
+      (
+        predicate(&response_header_is("x-up", "teapot")),
+        body("teapot"),
+      ),
+      // What is no bool is not true.
+      (
+        predicate(&select(&ident("request"), "path")),
+        body("no bool"),
+      ),
+      (
+        predicate(&equal(
+          &select(&ident("response"), "code_details"),
+          &string("via_upstream"),
+        )),
+        body("from the upstream"),
+      ),
+    ]))
+    .leak(),
+    routes:
+      "route_config:\n  validate_clusters: false\n  virtual_hosts:\n  - name: strict\n    domains: \
+       [\"strict.example.com\"]\n    routes:\n    - match: {path: /only}\n      route: {cluster: \
+       backend}\n  - name: all\n    domains: [\"*\"]\n    routes:\n    - match: {prefix: \
+       /direct/503}\n      direct_response: {status: 503, body: {inline_string: direct body}}\n    \
+       - match: {prefix: /direct/teapot}\n      direct_response: {status: 418, body: \
+       {inline_string: direct teapot}}\n      response_headers_to_add: [{header: {key: x-up, \
+       value: teapot}}]\n    - match: {prefix: /nowhere}\n      route: {cluster: missing}\n    - \
+       match: {prefix: /dead}\n      route: {cluster: dead}\n    - match: {prefix: /}\n      \
+       route: {cluster: backend}\n",
+    ..Additions::default()
+  };
+  let range_cases: Vec<Case> = vec![
+    (
+      "cel_matcher_of_ranges_of_statuses",
+      vec![
+        with("/z/s503/20", ""),
+        with("/z/s500/20", ""),
+        with("/z/s599/20", ""),
+        with("/z/s404/20", "x-custom: yes\r\n"),
+        with("/z/s404/20", ""),
+        with("/z/s499/20", "x-custom: yes\r\nx-custom: yes\r\n"),
+        with("/z/s302/20", ""),
+        with("/z/s200/20", ""),
+      ],
+    ),
+    (
+      "cel_matcher_of_a_response_header",
+      vec![
+        z("/z/s201/20", "", "x-up: teapot"),
+        z("/z/s201/20", "", "x-up: kettle"),
+        z("/z/s201/20", "", "x-up: teapot|x-up: teapot"),
+      ],
+    ),
+    (
+      "cel_matcher_of_local_replies",
+      vec![
+        with("/nowhere", ""),
+        with("/dead", ""),
+        with("/direct/503", ""),
+        with("/direct/teapot", ""),
+        req("/other", "Host: strict.example.com\r\nx-custom: yes\r\n"),
+        req("/other", "Host: strict.example.com\r\n"),
+      ],
+    ),
+    (
+      "cel_matcher_over_http2",
+      vec![
+        Step::h2(vec![H2Request::get("/z/s503/20")]),
+        Step::h2(vec![H2Request::get("/z/s404/20").header("x-custom", "yes")]),
+        Step::h2(vec![H2Request::get("/z/s200/20")]),
+      ],
+    ),
+  ];
+  // An expression that reads the request's headers is not true without them, and the tree
+  // goes on to the next.
+  let request_first = Additions {
+    filters: custom_response::filter(&matcher(&[
+      (
+        predicate(&request_header_is("x-custom", "yes")),
+        body("by the request"),
+      ),
+      (predicate(&status_in(400, 400)), body("custom 400")),
+    ]))
+    .leak(),
+    ..Additions::default()
+  };
+  let request_first_cases: Vec<Case> = vec![
+    (
+      "cel_matcher_without_request_headers",
+      vec![Step::new(
+        b"GET / HTTP/1.1\r\nHost: example.com\r\nbad header\r\n\r\n",
+      )],
+    ),
+    (
+      "cel_matcher_of_a_status_after_a_request_header",
+      vec![
+        with("/z/s400/20", ""),
+        with("/z/s400/20", "x-custom: yes\r\n"),
+        with("/z/s200/20", "x-custom: yes\r\n"),
+      ],
+    ),
+  ];
+
+  // The RBAC filter: conditions of policies, and expressions in its tree.
+  const RBAC: &str = "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC";
+  let policy = |name: &str, condition: &str, rest: &str| {
+    format!(
+      "        \"{name}\": {{permissions: [{{any: true}}], principals: [{{any: true}}], \
+       condition: {condition}{rest}}}\n"
+    )
+  };
+  let starts_with = |value: &str, prefix: &str| method(value, "startsWith", &[string(prefix)]);
+  let conditions = [
+    policy(
+      "a-admin",
+      &and(
+        &request_header_is("x-user", "alice"),
+        &starts_with(&select(&ident("request"), "url_path"), "/z/s200"),
+      ),
+      "",
+    ),
+    policy(
+      "b-metadata",
+      &equal(
+        &index(
+          &index(
+            &select(&ident("metadata"), "filter_metadata"),
+            &string("recorder"),
+          ),
+          &string("tag"),
+        ),
+        &string("gold"),
+      ),
+      "",
+    ),
+    policy(
+      "c-state",
+      &call("@in", &[string("recorder.fs"), ident("filter_state")]),
+      "",
+    ),
+    policy(
+      "d-response",
+      &and(
+        &request_header_is("x-user", "dora"),
+        &equal(&select(&ident("response"), "code"), &int(200)),
+      ),
+      "",
+    ),
+    policy("e-no-bool", &select(&ident("request"), "path"), ""),
+    policy(
+      "f-source",
+      &and(
+        &request_header_is("x-user", "frank"),
+        &starts_with(&select(&ident("source"), "address"), "127.0.0.1:"),
+      ),
+      "",
+    ),
+    policy(
+      "g-method",
+      &and(
+        &equal(&select(&ident("request"), "method"), &string("POST")),
+        &equal(&select(&ident("request"), "size"), &int(5)),
+      ),
+      "",
+    ),
+  ]
+  .concat();
+  // An engine whose conditions all have a `cel_config` takes each as its own says.
+  let converted = policy(
+    "converted",
+    &equal(
+      &call(
+        "_+_",
+        &[
+          call("string", &[int(1)]),
+          index(&select(&ident("request"), "headers"), &string("x-n")),
+        ],
+      ),
+      &string("12"),
+    ),
+    ", cel_config: {enable_string_conversion: true, enable_string_concat: true}",
+  );
+  let conditioned = Additions {
+    filters: format!(
+      "- name: rbac_cel\n  typed_config:\n    \"@type\": {RBAC}\n    rules:\n      action: \
+       ALLOW\n      policies:\n{conditions}    shadow_rules:\n      action: ALLOW\n      \
+       policies:\n{converted}"
+    )
+    .leak(),
+    ..Additions::default()
+  };
+  let post = |headers: &str, body: &str| {
+    Step::new(
+      format!(
+        "POST /z/s200/5 HTTP/1.1\r\nHost: example.com\r\n{headers}content-length: {}\r\n\r\n{body}",
+        body.len()
+      )
+      .as_bytes(),
+    )
+  };
+  let condition_cases: Vec<Case> = vec![
+    (
+      "rbac_condition_of_request_headers_and_the_path",
+      vec![
+        with("/z/s200/20", "x-user: alice\r\n"),
+        with("/z/s200/20?q=1", "x-user: alice\r\n"),
+        with("/z/s201/20", "x-user: alice\r\n"),
+        with("/z/s200/20", "x-user: bob\r\n"),
+        with("/z/s200/20", ""),
+      ],
+    ),
+    (
+      "rbac_condition_of_metadata_and_filter_state",
+      vec![
+        with("/z/s200/20", "x-metadata: gold\r\n"),
+        with("/z/s200/20", "x-metadata: silver\r\n"),
+        with("/z/s200/20", "x-filter-state: v\r\n"),
+      ],
+    ),
+    (
+      "rbac_condition_that_is_not_true",
+      vec![
+        with("/z/s200/20", "x-user: dora\r\n"),
+        with("/z/s200/20", "x-user: frank\r\n"),
+        with("/z/s200/20", "x-user: erin\r\n"),
+      ],
+    ),
+    (
+      "rbac_condition_of_the_method_and_the_size",
+      vec![
+        post("", "hello"),
+        post("", "hell"),
+        post("x-n: 2\r\n", "hello"),
+      ],
+    ),
+    (
+      "rbac_condition_with_a_cel_config",
+      vec![
+        with("/z/s200/20", "x-user: alice\r\nx-n: 2\r\n"),
+        with("/z/s200/20", "x-user: alice\r\nx-n: 3\r\n"),
+      ],
+    ),
+    (
+      "rbac_condition_over_http2",
+      vec![
+        Step::h2(vec![H2Request::get("/z/s200/20").header("x-user", "alice")]),
+        Step::h2(vec![H2Request::get("/z/s200/20").header("x-user", "bob")]),
+      ],
+    ),
+  ];
+  let action = |name: &str, action: &str| {
+    format!(
+      "{{action: {{name: a, typed_config: {{\"@type\": \
+       type.googleapis.com/envoy.config.rbac.v3.Action, name: \"{name}\", action: {action}}}}}}}"
+    )
+  };
+  let tree = Additions {
+    filters: format!(
+      "- name: rbac_cel\n  typed_config:\n    \"@type\": {RBAC}\n    matcher:\n      \
+       matcher_list:\n        matchers:\n        - predicate: {}\n          on_match: {}\n        - \
+       predicate: {}\n          on_match: {}\n        - predicate: {}\n          on_match: {}\n      \
+       on_no_match: {}\n",
+      predicate(&and(
+        &request_header_is("x-user", "alice"),
+        &equal(&select(&ident("request"), "method"), &string("GET"))
+      )),
+      action("alice", "ALLOW"),
+      // An expression that reads the response cannot tell before there is one, which leaves
+      // the tree without an action.
+      predicate(&and(
+        &request_header_is("x-user", "bob"),
+        &equal(&select(&ident("response"), "code"), &int(200))
+      )),
+      action("bob", "ALLOW"),
+      predicate(&request_header_is("x-user", "carol")),
+      action("carol", "DENY"),
+      action("others", "ALLOW"),
+    )
+    .leak(),
+    ..Additions::default()
+  };
+  let tree_cases: Vec<Case> = vec![(
+    "rbac_matcher_of_expressions",
+    vec![
+      with("/z/s200/20", "x-user: alice\r\n"),
+      post("x-user: alice\r\n", "hello"),
+      with("/z/s200/20", "x-user: bob\r\n"),
+      with("/z/s200/20", "x-user: carol\r\n"),
+      with("/z/s200/20", "x-user: dave\r\n"),
+      with("/z/s200/20", ""),
+    ],
+  )];
+  vec![
+    (ranges, range_cases),
+    (request_first, request_first_cases),
+    (conditioned, condition_cases),
+    (tree, tree_cases),
   ]
 }

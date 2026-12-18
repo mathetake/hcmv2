@@ -973,6 +973,7 @@ impl RouteTable {
           network: None,
           response: None,
           request_missing: false,
+          stream: None,
         })?
         .iter()
         .copied()
@@ -2400,6 +2401,7 @@ fn plugin_cluster(
         network: None,
         response: None,
         request_missing: false,
+        stream: None,
       })
       .into(),
     ),

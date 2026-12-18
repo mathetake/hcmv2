@@ -92,6 +92,7 @@ impl Config {
       network: Some(&network),
       response: Some(response),
       request_missing: request.is_none(),
+      stream: Some(&info),
     })?;
     self.policies.get(*found.first()?).cloned()
   }

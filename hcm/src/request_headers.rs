@@ -515,6 +515,7 @@ pub fn mutate_request_headers<Id: AsRef<[u8]>>(
         }),
         response: None,
         request_missing: false,
+        stream: None,
       })
     })
     .unwrap_or((settings.forward_client_cert, settings.client_cert_details));

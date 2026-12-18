@@ -31,6 +31,8 @@ use envoy_types::pb::envoy::extensions::filters::network::http_connection_manage
 use envoy_types::pb::envoy::r#type::matcher::v3::regex_matcher::EngineType;
 use envoy_types::pb::envoy::r#type::matcher::v3::RegexMatcher;
 use envoy_types::pb::envoy::service::auth::v3::{DeniedHttpResponse, OkHttpResponse};
+use envoy_types::pb::xds::r#type::v3::cel_expression::ExprSpecifier;
+use envoy_types::pb::xds::r#type::v3::CelExpression;
 
 /// The router's `start_child_span`, which the HCM's `tracing.spawn_upstream_span` replaces.
 pub fn router(r: &Router) -> Result<(), String> {
@@ -38,6 +40,17 @@ pub fn router(r: &Router) -> Result<(), String> {
     "envoy.extensions.filters.http.router.v3.Router.start_child_span",
     r.start_child_span,
   )])
+}
+
+/// A CEL expression's `parsed_expr` and `checked_expr`, which `cel_expr_parsed` and
+/// `cel_expr_checked` replace. Envoy reads them only when it has neither of those.
+pub fn cel_expression(e: &CelExpression) -> Result<(), String> {
+  const EXPRESSION: &str = "xds.type.v3.CelExpression";
+  match &e.expr_specifier {
+    Some(ExprSpecifier::ParsedExpr(_)) => Err(unsupported(&format!("{EXPRESSION}.parsed_expr"))),
+    Some(ExprSpecifier::CheckedExpr(_)) => Err(unsupported(&format!("{EXPRESSION}.checked_expr"))),
+    Some(_) | None => Ok(()),
+  }
 }
 
 /// The error of a configuration that sets the deprecated `field`, named as in Envoy's API.
