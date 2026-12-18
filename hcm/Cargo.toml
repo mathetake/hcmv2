@@ -28,6 +28,7 @@ smallvec = { workspace = true }
 zlib-rs = { workspace = true }
 brotli = { workspace = true }
 zstd-safe = { workspace = true }
+mlua = { workspace = true }
 pprof = { workspace = true, optional = true }
 
 [features]

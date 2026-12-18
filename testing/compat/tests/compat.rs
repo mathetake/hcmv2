@@ -5573,6 +5573,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(geoip_cases())
     .chain(grpc_access_log_cases())
     .chain(open_telemetry_access_log_cases())
+    .chain(lua_cases())
     .chain(module_secret_cases())
     .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
@@ -14100,6 +14101,403 @@ fn grpc_access_log_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           req("/z/x/3", host),
         ],
       )],
+    ),
+  ]
+}
+
+/// The scripts of the Lua filter's cases, which do what the request's `x-case` names.
+const LUA_SCRIPT: &str = r#"
+function envoy_on_request(h)
+  local headers = h:headers()
+  local case = headers:get("x-case") or ""
+  headers:add("x-lua", "request")
+  if case == "respond" then
+    h:respond({[":status"] = "403", ["x-many"] = {"a", "b"}}, "nope")
+  elseif case == "respond_without_body" then
+    h:respond({[":status"] = "204"})
+  elseif case == "respond_bad_status" then
+    h:respond({[":status"] = "99"}, "x")
+  elseif case == "error" then
+    error("boom")
+  elseif case == "body" then
+    local b = h:body()
+    if b then
+      headers:add("x-body", b:getBytes(0, b:length()))
+      b:setBytes("replaced")
+    else
+      headers:add("x-body", "none")
+    end
+  elseif case == "body_wrapped" then
+    headers:add("x-body-length", tostring(h:body(true):length()))
+  elseif case == "chunks" then
+    local n, count = 0, 0
+    for c in h:bodyChunks() do
+      n = n + c:length()
+      count = count + 1
+    end
+    h:streamInfo():dynamicMetadata():set("lua", "bytes", n)
+    local ok = pcall(function() headers:add("x-late", "1") end)
+    h:streamInfo():dynamicMetadata():set("lua", "late", ok)
+  elseif case == "trailers" then
+    local t = h:trailers()
+    if t then
+      t:add("x-lua-trailer", t:get("x-t") or "none")
+    end
+  elseif case == "call" then
+    local hs, body = h:httpCall("backend", {[":method"] = "GET", [":path"] = "/token",
+      [":authority"] = "example.com", ["x-call"] = "1"}, nil, 5000)
+    headers:add("x-call-status", hs[":status"])
+    headers:add("x-call-token", hs["x-token"] or "none")
+    headers:add("x-call-body", body or "none")
+  elseif case == "call_with_options" then
+    local hs, body = h:httpCall("backend", {[":method"] = "POST", [":path"] = "/echo",
+      [":authority"] = "example.com"}, "payload", {timeout_ms = 5000, send_xff = false,
+      return_duplicate_headers = true})
+    headers:add("x-call-status", hs[":status"])
+    headers:add("x-call-body", body or "none")
+  elseif case == "call_asynchronously" then
+    h:httpCall("backend", {[":method"] = "GET", [":path"] = "/async",
+      [":authority"] = "example.com"}, nil, 0, true)
+  elseif case == "call_an_unknown_cluster" then
+    h:httpCall("nope", {[":method"] = "GET", [":path"] = "/", [":authority"] = "x"}, nil, 0)
+  elseif case == "call_then_respond" then
+    local hs = h:httpCall("backend", {[":method"] = "GET", [":path"] = "/token",
+      [":authority"] = "example.com"}, nil, 5000)
+    h:respond({[":status"] = "200", ["x-from"] = hs[":status"]}, "called")
+  elseif case == "info" then
+    local si = h:streamInfo()
+    headers:add("x-protocol", si:protocol())
+    headers:add("x-route", si:routeName())
+    headers:add("x-sni", si:requestedServerName())
+    headers:add("x-ssl", tostring(si:downstreamSslConnection()))
+    headers:add("x-connection-ssl", tostring(h:connection():ssl()))
+    headers:add("x-virtual-cluster", si:virtualClusterName())
+  elseif case == "metadata" then
+    headers:add("x-meta", tostring(h:metadata():get("foo")))
+    headers:add("x-route-meta", tostring(h:route():metadata():get("n")))
+    headers:add("x-vh-meta", tostring(h:virtualHost():metadata():get("vh")))
+    headers:add("x-context", tostring(h:filterContext():get("ctx")))
+    local dm = h:streamInfo():dynamicMetadata()
+    dm:set("lua", "s", "v")
+    dm:set("lua", "t", {a = 1, b = {true, false}, c = {}})
+    headers:add("x-dm", dm:get("lua")["s"])
+    headers:add("x-dm-list", tostring(#dm:get("lua")["t"]["b"]))
+    local names = {}
+    for name in pairs(dm) do
+      names[#names + 1] = name
+    end
+    headers:add("x-dm-names", table.concat(names, ","))
+  elseif case == "pairs" then
+    local seen = {}
+    for k, v in pairs(headers) do
+      if k ~= "x-request-id" then
+        seen[#seen + 1] = k .. "=" .. v
+      end
+    end
+    headers:add("x-pairs", table.concat(seen, ";"))
+    local ok = pcall(function()
+      for k in pairs(headers) do
+        headers:add("x-in-loop", k)
+      end
+    end)
+    headers:add("x-pairs-modify", tostring(ok))
+  elseif case == "values" then
+    headers:add("x-n", tostring(headers:getNumValues("x-multi")))
+    headers:add("x-0", tostring(headers:getAtIndex("x-multi", 0)))
+    headers:add("x-1", tostring(headers:getAtIndex("x-multi", 1)))
+    headers:add("x-2", tostring(headers:getAtIndex("x-multi", 2)))
+    headers:add("x-joined", tostring(headers:get("x-multi")))
+    headers:add("x-missing", tostring(headers:get("x-missing")))
+    headers:replace("x-multi", "one")
+    headers:remove("x-gone")
+    headers:add("X-Upper", 42)
+  elseif case == "base64" then
+    headers:add("x-b64", h:base64Escape("hello\0world"))
+    headers:add("x-unb64", tostring(h:base64Decode("aGVsbG8=")))
+    headers:add("x-unb64-unpadded", tostring(h:base64Decode("aGVsbG8")))
+    headers:add("x-unb64-bad", tostring(h:base64Decode("!!!")))
+  elseif case == "log" then
+    h:logInfo("info")
+    h:logErr("err")
+    h:logError("not a method")
+  elseif case == "reroute" then
+    headers:replace(":path", "/lua/off")
+  elseif case == "kept_handle" then
+    kept = h
+  elseif case == "used_kept_handle" then
+    kept:headers():add("x-kept", "1")
+  elseif case == "timestamps" then
+    local ms = h:timestamp()
+    local us = h:timestampString(EnvoyTimestampResolution.MICROSECOND)
+    headers:add("x-ts", tostring(ms > 1600000000000 and #us == 16))
+    pcall(function() h:timestamp(EnvoyTimestampResolution.MICROSECOND) end)
+  end
+end
+
+function envoy_on_response(h)
+  local headers = h:headers()
+  headers:add("x-lua-response", headers:get(":status"))
+  local request = h:requestHeaders()
+  local case = request and request:get("x-case") or ""
+  if case == "response_body" then
+    local b = h:body()
+    if b then
+      b:setBytes("rewritten")
+    end
+  elseif case == "response_chunks" then
+    for c in h:bodyChunks() do
+      c:setBytes(string.upper(c:getBytes(0, c:length())))
+    end
+  elseif case == "respond_to_a_response" then
+    h:respond({[":status"] = "200"}, "x")
+  elseif case == "response_error" then
+    error("response boom")
+  elseif case == "response_request_headers" then
+    request:add("x-from-response", "1")
+    headers:add("x-request-case", request:get("x-case"))
+  end
+end
+"#;
+
+/// The script of `source_codes` that routes pick by name.
+const LUA_OTHER: &str = r#"
+function envoy_on_request(h)
+  h:headers():add("x-other", tostring(h:filterContext():get("ctx")))
+end
+"#;
+
+/// A script of routes, which shares a state with the routes that have it.
+const LUA_SHARED: &str = r#"
+count = (count or 0) + 1
+function envoy_on_request(h)
+  count = count + 1
+  h:headers():add("x-count", tostring(count))
+  h:headers():add("x-context", tostring(h:filterContext():get("ctx")))
+end
+"#;
+
+fn lua_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const TYPE: &str = "type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua";
+  const ROUTE: &str = "type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute";
+  let quote = |s: &str| serde_json::to_string(s).unwrap();
+  let route = |prefix: &str, more: &str| {
+    format!("    - match: {{prefix: \"{prefix}\"}}\n      route: {{cluster: backend}}\n{more}")
+  };
+  let per_route = |config: &str| {
+    format!(
+      "      typed_per_filter_config: {{envoy.filters.http.lua: {{\"@type\": {ROUTE}, \
+       {config}}}}}\n"
+    )
+  };
+  let shared = format!(
+    "source_code: {{inline_string: {}}}, shared_vm_id: one",
+    quote(LUA_SHARED)
+  );
+  let routes = format!(
+    "route_config:\n  virtual_hosts:\n  - name: lua\n    domains: [\"*\"]\n    metadata: \
+     {{filter_metadata: {{envoy.filters.http.lua: {{vh: one}}}}}}\n    routes:\n{}{}{}{}{}{}{}{}{}",
+    route("/lua/off", &per_route("disabled: true")),
+    route("/lua/named", &per_route("name: other.lua")),
+    route("/lua/missing", &per_route("name: missing.lua")),
+    route(
+      "/lua/shared/a",
+      &per_route(&format!("{shared}, filter_context: {{ctx: a}}"))
+    ),
+    route("/lua/shared/b", &per_route(&shared)),
+    route("/lua/context", &per_route("filter_context: {ctx: route}")),
+    route(
+      "/lua/main",
+      "      name: main\n      metadata: {filter_metadata: {envoy.filters.http.lua: {foo: bar, n: \
+       3}, other: {foo: other}}}\n"
+    ),
+    "    - match: {prefix: \"/lua/direct\"}\n      direct_response: {status: 200}\n",
+    route("/", ""),
+  );
+  let filter = |more: &str| {
+    format!(
+      "- {{name: envoy.filters.http.lua, typed_config: {{\"@type\": {TYPE}, default_source_code: \
+       {{inline_string: {}}}, source_codes: {{other.lua: {{inline_string: {}}}}}, filter_context: \
+       {{ctx: filter}}{more}}}}}\n",
+      quote(LUA_SCRIPT),
+      quote(LUA_OTHER),
+    )
+  };
+  let additions = |more: &str| Additions {
+    filters: filter(more).leak(),
+    routes: routes.clone().leak(),
+    workers: 1,
+    ..Additions::default()
+  };
+  let host = "Host: example.com\r\n";
+  let case = |path: &str, case: &str| req(path, &format!("{host}x-case: {case}\r\n"));
+  let post = |path: &str, case: &str, body: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\n{host}x-case: {case}\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+      )
+      .as_bytes(),
+    )
+  };
+  let chunked = |path: &str, case: &str, trailers: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\n{host}x-case: {case}\r\ntransfer-encoding: \
+         chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n{trailers}\r\n"
+      )
+      .as_bytes(),
+    )
+  };
+  let h2 = |path: &str, case: &str, body: &str, trailers: &[(&str, &str)]| {
+    Step::h2(vec![H2Request {
+      body: body.as_bytes().to_vec(),
+      trailers: trailers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect(),
+      ..H2Request::get(path).header("x-case", case)
+    }])
+  };
+  vec![
+    (
+      additions(""),
+      vec![
+        ("lua_runs_both_hooks", vec![case("/lua/main", "")]),
+        (
+          "lua_responds",
+          vec![
+            case("/lua/main", "respond"),
+            case("/lua/main", "respond_without_body"),
+            case("/lua/main", "respond_bad_status"),
+          ],
+        ),
+        ("lua_counts_an_error", vec![case("/lua/main", "error")]),
+        (
+          "lua_reads_the_body",
+          vec![
+            post("/echo", "body", "hello"),
+            case("/echo", "body"),
+            chunked("/echo", "body", ""),
+            post("/echo", "body_wrapped", ""),
+            case("/echo", "body_wrapped"),
+          ],
+        ),
+        (
+          "lua_reads_body_chunks",
+          vec![
+            post("/echo", "chunks", "hello"),
+            chunked("/echo", "chunks", ""),
+          ],
+        ),
+        (
+          "lua_reads_trailers",
+          vec![
+            chunked("/echo", "trailers", "x-t: tv\r\n"),
+            chunked("/echo", "trailers", ""),
+            case("/echo", "trailers"),
+          ],
+        ),
+        (
+          "lua_calls_a_cluster",
+          vec![
+            case("/lua/main", "call"),
+            case("/lua/main", "call_with_options"),
+            case("/lua/main", "call_an_unknown_cluster"),
+            case("/lua/main", "call_then_respond"),
+          ],
+        ),
+        (
+          "lua_calls_a_cluster_asynchronously",
+          vec![case("/lua/direct", "call_asynchronously")],
+        ),
+        ("lua_reads_the_stream_info", vec![case("/lua/main", "info")]),
+        (
+          "lua_reads_and_writes_metadata",
+          vec![case("/lua/main", "metadata"), case("/", "metadata")],
+        ),
+        ("lua_iterates_headers", vec![case("/lua/main", "pairs")]),
+        (
+          "lua_reads_values_of_headers",
+          vec![req(
+            "/lua/main",
+            &format!("{host}x-case: values\r\nx-multi: 1\r\nx-multi: 2\r\nx-gone: g\r\n"),
+          )],
+        ),
+        ("lua_encodes_base64", vec![case("/lua/main", "base64")]),
+        ("lua_logs", vec![case("/lua/main", "log")]),
+        (
+          "lua_clears_the_route_cache",
+          vec![case("/lua/main", "reroute")],
+        ),
+        (
+          "lua_kills_a_kept_handle",
+          vec![
+            case("/lua/main", "kept_handle"),
+            case("/lua/main", "used_kept_handle"),
+          ],
+        ),
+        (
+          "lua_gives_timestamps",
+          vec![case("/lua/main", "timestamps")],
+        ),
+        (
+          "lua_rewrites_a_response_body",
+          vec![
+            case("/lua/main", "response_body"),
+            case("/chunked", "response_body"),
+            case("/chunked", "response_chunks"),
+          ],
+        ),
+        (
+          "lua_cannot_respond_to_a_response",
+          vec![case("/lua/main", "respond_to_a_response")],
+        ),
+        (
+          "lua_counts_a_response_error",
+          vec![case("/lua/main", "response_error")],
+        ),
+        (
+          "lua_writes_request_headers_from_the_response",
+          vec![case("/lua/main", "response_request_headers")],
+        ),
+        (
+          "lua_picks_the_script_of_a_route",
+          vec![
+            case("/lua/off", "respond"),
+            case("/lua/named", ""),
+            case("/lua/missing", "respond"),
+            case("/lua/context", "metadata"),
+          ],
+        ),
+        (
+          "lua_shares_a_state",
+          vec![
+            case("/lua/shared/a", ""),
+            case("/lua/shared/b", ""),
+            case("/lua/shared/a", ""),
+          ],
+        ),
+        (
+          "lua_over_http2",
+          vec![
+            h2("/echo", "body", "hello", &[]),
+            h2("/echo", "trailers", "abc", &[("x-t", "tv")]),
+            h2("/echo", "chunks", "hello", &[("x-t", "tv")]),
+            h2("/lua/main", "respond", "", &[]),
+            h2("/lua/main", "info", "", &[]),
+          ],
+        ),
+      ],
+    ),
+    (
+      additions(", stat_prefix: p, clear_route_cache: false"),
+      vec![
+        ("lua_has_a_stat_prefix", vec![case("/lua/main", "error")]),
+        (
+          "lua_can_keep_the_route_cache",
+          vec![case("/lua/main", "reroute")],
+        ),
+      ],
     ),
   ]
 }

@@ -24,6 +24,7 @@ pub mod header_to_metadata;
 pub mod health_check;
 pub mod jwt_authn;
 pub mod local_ratelimit;
+pub mod lua;
 pub mod oauth2;
 pub mod rate_limit;
 pub mod rbac;
@@ -130,6 +131,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (local_ratelimit::TYPE_URL, |_, c| {
     local_ratelimit::new_factory(c)
   }),
+  (lua::TYPE_URL, lua::new_factory),
   (oauth2::TYPE_URL, oauth2::new_factory),
   (rbac::TYPE_URL, rbac::new_factory),
 ];
@@ -175,6 +177,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
     local_ratelimit::ROUTE_TYPE_URL,
     local_ratelimit::new_route_config,
   ),
+  (lua::ROUTE_TYPE_URL, lua::new_route_config),
   (oauth2::ROUTE_TYPE_URL, oauth2::new_route_config),
   (rbac::ROUTE_TYPE_URL, rbac::new_route_config),
 ];
