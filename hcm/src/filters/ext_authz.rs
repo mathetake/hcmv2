@@ -726,6 +726,8 @@ struct Config {
   disallowed_headers: Option<KeyMatcher>,
   pack_as_bytes: bool,
   read_raw_header_value: bool,
+  /// Whether the span of an HTTP check is sampled as the request is, and not at all otherwise.
+  emit_client_span: bool,
   include_peer_certificate: bool,
   include_tls_session: bool,
   metadata_context_namespaces: Vec<String>,
@@ -922,6 +924,7 @@ impl Config {
       disallowed_headers,
       pack_as_bytes: http || c.with_request_body.is_some_and(|b| b.pack_as_bytes),
       read_raw_header_value: c.read_raw_header_value,
+      emit_client_span: c.emit_client_span.as_ref().is_none_or(|v| v.value),
       include_peer_certificate: c.include_peer_certificate,
       include_tls_session: c.include_tls_session,
       metadata_context_namespaces: c.metadata_context_namespaces.clone(),
@@ -990,6 +993,7 @@ struct PerRoute {
   disable_request_body_buffering: bool,
   client: Option<Service>,
   context_extensions: HashMap<String, String>,
+  emit_client_span: Option<bool>,
 }
 
 pub fn new_route_config(bytes: &[u8]) -> Result<RouteConfig, String> {
@@ -1045,6 +1049,7 @@ pub fn new_route_config(bytes: &[u8]) -> Result<RouteConfig, String> {
     disable_request_body_buffering: s.disable_request_body_buffering,
     client,
     context_extensions: s.context_extensions,
+    emit_client_span: s.emit_client_span.map(|v| v.value),
   }))
 }
 
@@ -1196,16 +1201,28 @@ impl Filter {
       .unwrap_or_else(|| self.config.client.clone());
     let started = match service {
       Service::Http(client) => {
-        let callout = self.request(cb, &client, body);
+        let mut callout = self.request(cb, &client, body);
+        // `setSampled`: the span is not sampled unless the client's spans are emitted, and
+        // follows the stream's own decision if they are.
+        let emit = per_route
+          .iter()
+          .rev()
+          .find_map(|r| r.emit_client_span)
+          .unwrap_or(self.config.emit_client_span);
+        callout.span = Some(crate::filter::CalloutSpan {
+          name: format!("async {} egress", client.cluster),
+          sampled: (!emit).then_some(false),
+          ext_authz: true,
+        });
         self.calling(cb);
         cb.http_callout(callout).map(|id| Call::Http(id, client))
       },
       Service::Grpc(client) => {
         let message = self.check_request(cb, body, context_extensions);
-        let callout = client.request(cb, CHECK_PATH, &message.encode_to_vec());
         self.calling(cb);
-        cb.start_http_stream(callout, true)
-          .map(|id| Call::Grpc(client.call(id)))
+        client
+          .send(cb, CHECK_PATH, &message.encode_to_vec())
+          .map(Call::Grpc)
       },
     };
     match started {
@@ -1415,6 +1432,7 @@ impl Filter {
       timeout_ms: client.timeout_ms,
       skip_xff: true,
       skip_internal: false,
+      span: None,
     }
   }
 
@@ -1708,12 +1726,24 @@ impl Filter {
     let Some(outcome) = outcome else {
       return;
     };
-    let response = outcome
-      .and_then(|m| auth::CheckResponse::decode(&m[..]).map_err(|_| grpc::INTERNAL))
-      .map_or_else(
-        |_| Response::error(),
-        |c| grpc_response(c, self.config.read_raw_header_value),
+    let check =
+      outcome.and_then(|m| auth::CheckResponse::decode(&m[..]).map_err(|_| grpc::INTERNAL));
+    let answered = check.is_ok();
+    let response = check.map_or_else(
+      |_| Response::error(),
+      |c| grpc_response(c, self.config.read_raw_header_value),
+    );
+    // `GrpcClientImpl::onSuccess` tags the call's span with what the service said.
+    if let (Some(Call::Grpc(call)), true) = (&self.call, answered) {
+      call.tag(
+        "ext_authz_status",
+        match response.status {
+          Status::Ok => "ext_authz_ok",
+          Status::Error => "ext_authz_error",
+          Status::Denied => "ext_authz_unauthorized",
+        },
       );
+    }
     self.on_complete(cb, response);
   }
 
@@ -1915,7 +1945,7 @@ impl HttpFilter for Filter {
   }
 
   fn on_http_stream_reset(&mut self, cb: &mut dyn FilterCallbacks, stream_id: u64) {
-    let outcome = self.grpc_call(stream_id).map(|_| Err(grpc::INTERNAL));
+    let outcome = self.grpc_call(stream_id).map(grpc::Call::reset);
     self.grpc_done(cb, outcome);
   }
 }

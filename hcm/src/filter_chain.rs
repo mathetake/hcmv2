@@ -1157,6 +1157,10 @@ impl FilterCallbacks for StreamCallbacks<'_> {
     Some(&mut self.state.info.dynamic_metadata)
   }
 
+  fn active_span(&self) -> Option<&crate::tracing::Span> {
+    self.state.tracing.as_ref()?.span.as_ref()
+  }
+
   fn http_callout(&mut self, callout: HttpCallout) -> Result<u64, HttpCalloutError> {
     self.state.http_callout(self.index, callout)
   }

@@ -1323,6 +1323,15 @@ fn remote_jwks_are_fetched_when_needed() {
   assert_eq!(callout.cluster, "jwks");
   assert_eq!(callout.timeout_ms, 1500);
   assert!(!callout.skip_xff && !callout.skip_internal && callout.body.is_empty());
+  assert_eq!(
+    callout.span,
+    Some(crate::filter::CalloutSpan {
+      name: "JWT Remote PubKey Fetch".to_string(),
+      sampled: None,
+      ext_authz: false,
+    }),
+    "the fetch has a span under the request's, sampled as the request is"
+  );
   let expected = [
     (":scheme", "https"),
     (":path", "/keys"),

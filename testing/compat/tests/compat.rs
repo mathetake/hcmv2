@@ -8218,6 +8218,126 @@ fn span_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ],
       ),
       (
+        "ext_authz_spans",
+        vec![
+          req(
+            "/ea/allow?q=1",
+            "Host: ext-authz.example.com\r\nx-authz-in: 1\r\n",
+          ),
+          req("/ea/deny", "Host: ext-authz.example.com\r\n"),
+          req("/ea/error", "Host: ext-authz.example.com\r\n"),
+          req("/ea/reset", "Host: ext-authz.example.com\r\n"),
+          req("/ea/redirect", "Host: ext-authz.example.com\r\n"),
+        ],
+      ),
+      (
+        "ext_authz_spans_of_checks_that_are_not_answered",
+        vec![
+          req("/ea/slow", "Host: ext-authz.example.com\r\n"),
+          req("/ea/nohost/allow", "Host: ext-authz.example.com\r\n"),
+        ],
+      ),
+      (
+        "ext_authz_spans_that_are_not_emitted",
+        vec![
+          req("/ea/nospan/allow", "Host: ext-authz.example.com\r\n"),
+          req("/ea/nospan/deny", "Host: ext-authz.example.com\r\n"),
+        ],
+      ),
+      (
+        "ext_authz_grpc_spans_of_checks_that_are_not_answered",
+        vec![
+          req("/eg/nohost/allow", "Host: ext-authz.example.com\r\n"),
+          req("/eg/http503", "Host: ext-authz.example.com\r\n"),
+          req("/eg/bad", "Host: ext-authz.example.com\r\n"),
+          req("/eg/other/allow", "Host: ext-authz.example.com\r\n"),
+          req("/eg/late-reset", "Host: ext-authz.example.com\r\n"),
+          // The check's span is emitted whatever the route says of it.
+          req("/eg/nospan/allow", "Host: ext-authz.example.com\r\n"),
+          // The service is busy with this one for a second: it comes last.
+          req("/eg/slow", "Host: ext-authz.example.com\r\n"),
+        ],
+      ),
+      (
+        "ext_authz_grpc_spans",
+        vec![
+          req(
+            "/eg/allow?q=1",
+            "Host: ext-authz.example.com\r\nx-authz-in: 1\r\n",
+          ),
+          req("/eg/deny", "Host: ext-authz.example.com\r\n"),
+          req("/eg/error", "Host: ext-authz.example.com\r\n"),
+          req("/eg/fail", "Host: ext-authz.example.com\r\n"),
+          req("/eg/reset", "Host: ext-authz.example.com\r\n"),
+        ],
+      ),
+      (
+        "global_ratelimit_spans",
+        vec![
+          req("/gr/ok", "Host: rls.example.com\r\n"),
+          req("/gr/over", "Host: rls.example.com\r\n"),
+          req("/gr/fail", "Host: rls.example.com\r\n"),
+          req("/gr/reset", "Host: rls.example.com\r\n"),
+          req("/gr/http503", "Host: rls.example.com\r\n"),
+          req("/gr/bad", "Host: rls.example.com\r\n"),
+          req("/gr/late-reset", "Host: rls.example.com\r\n"),
+        ],
+      ),
+      (
+        "ext_proc_spans",
+        vec![
+          req("/ep/ok", "Host: ep.example.com\r\nx-in: 1\r\n"),
+          req("/ep/immediate", "Host: ep.example.com\r\n"),
+          req("/ep/fail", "Host: ep.example.com\r\n"),
+          req("/ep/close", "Host: ep.example.com\r\n"),
+          req("/ep/mutate", "Host: ep.example.com\r\n"),
+        ],
+      ),
+      (
+        "ext_proc_spans_of_streams_that_fail",
+        vec![
+          req("/ep/reset", "Host: ep.example.com\r\n"),
+          req("/ep/http503", "Host: ep.example.com\r\n"),
+          req("/ep/bad", "Host: ep.example.com\r\n"),
+          req("/ep/invalid", "Host: ep.example.com\r\n"),
+          req("/ep/spurious", "Host: ep.example.com\r\n"),
+          req("/ep/nohost/ok", "Host: ep.example.com\r\n"),
+          req("/ep/open/fail", "Host: ep.example.com\r\n"),
+        ],
+      ),
+      (
+        "ext_proc_spans_of_streams_that_time_out",
+        vec![req("/ep/silent", "Host: ep.example.com\r\n")],
+      ),
+      (
+        "ext_proc_spans_that_are_not_emitted",
+        vec![
+          req("/ep/nospan/ok", "Host: ep.example.com\r\n"),
+          req("/ep/nospan/fail", "Host: ep.example.com\r\n"),
+        ],
+      ),
+      (
+        "jwt_authn_remote_spans",
+        vec![
+          req(
+            "/jwt-remote/ok",
+            &format!("Host: ep.example.com\r\nauthorization: Bearer {JWT_REMOTE}\r\n"),
+          ),
+          req(
+            "/jwt-remote/unavailable",
+            &format!("Host: ep.example.com\r\nauthorization: Bearer {JWT_REMOTE}\r\n"),
+          ),
+          req(
+            "/jwt-remote/no-cluster",
+            &format!("Host: ep.example.com\r\nauthorization: Bearer {JWT_REMOTE}\r\n"),
+          ),
+          req(
+            "/jwt-remote/invalid",
+            &format!("Host: ep.example.com\r\nauthorization: Bearer {JWT_REMOTE}\r\n"),
+          ),
+        ],
+      ),
+      (
         "mirror_spans",
         vec![
           req("/m/", "Host: mirrors.example.com\r\n"),

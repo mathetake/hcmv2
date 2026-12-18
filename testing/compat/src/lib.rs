@@ -2838,6 +2838,20 @@ const ROUTE_CONFIG: &str = r#"route_config:
             http_service:
               server_uri: {uri: "http://authz", cluster: backend, timeout: 0.5s}
               path_override: /authz/deny
+    - match: {prefix: "/ea/nohost"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ext_authz:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+          check_settings:
+            http_service:
+              server_uri: {uri: "http://authz", cluster: empty, timeout: 0.5s}
+    - match: {prefix: "/ea/nospan"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ext_authz:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+          check_settings: {emit_client_span: false}
     - match: {prefix: "/ea/fm"}
       route: {cluster: backend}
       typed_per_filter_config:
@@ -2869,6 +2883,19 @@ const ROUTE_CONFIG: &str = r#"route_config:
         ea_grpc:
           "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
           check_settings: {context_extensions: {route: r, both: route}}
+    - match: {prefix: "/eg/nohost"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ea_grpc:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+          check_settings:
+            grpc_service: {envoy_grpc: {cluster_name: empty}, timeout: 0.5s}
+    - match: {prefix: "/eg/nospan"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ea_grpc:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+          check_settings: {emit_client_span: false}
     - match: {prefix: "/eg/other"}
       route: {cluster: backend}
       typed_per_filter_config:
@@ -3009,6 +3036,19 @@ const ROUTE_CONFIG: &str = r#"route_config:
             processing_mode: {response_header_mode: SKIP}
             grpc_service: {envoy_grpc: {cluster_name: h2, authority: route.example}}
             grpc_initial_metadata: [{key: x-route-md, value: r}]
+    - match: {prefix: "/ep/nohost/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ep:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+          overrides:
+            grpc_service: {envoy_grpc: {cluster_name: empty}}
+    - match: {prefix: "/ep/nospan/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ep:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+          overrides: {emit_client_span: false}
     - match: {prefix: "/ep/badmd/"}
       route: {cluster: backend}
       typed_per_filter_config:

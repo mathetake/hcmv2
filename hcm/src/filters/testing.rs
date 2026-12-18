@@ -43,6 +43,48 @@ impl crate::timers::Timers for FakeTimers {
   }
 }
 
+/// Gives the stream of `cb` a span of the tracer of the connection being driven.
+pub fn start_span(cb: &mut FakeCallbacks) {
+  cb.span = crate::tracing::Span::start(
+    &mut HeaderMap::new(),
+    crate::tracing::SpanKind::default(),
+    crate::tracing::Reason::Sampling,
+    false,
+    0,
+  );
+}
+
+/// What `tracer` was asked to do for the spans under the stream's, the span 1, without the times.
+pub fn span_calls(tracer: &crate::downstream::tests::FakeTracer) -> Vec<String> {
+  tracer
+    .calls
+    .iter()
+    .map(|c| c.split(" at=").next().unwrap().to_string())
+    .filter(|c| !c.starts_with("start 1 ") && c != "finish 1")
+    .collect()
+}
+
+/// Runs `f` with `cb` as a stream that has the span 1 of a tracer whose spans put a header `x-b3`
+/// into requests. Gives [`span_calls`] of it, once the stream's span is finished too.
+pub fn traced(cb: &mut FakeCallbacks, f: impl FnOnce(&mut FakeCallbacks)) -> Vec<String> {
+  use crate::downstream::tests::{FakeConnection, FakeTracer};
+  let mut d = FakeConnection {
+    tracer: Some(FakeTracer {
+      inject_changes: vec![(b"x-b3".to_vec(), Some(b"ctx".to_vec()))],
+      ..FakeTracer::default()
+    }),
+    ..FakeConnection::default()
+  };
+  crate::downstream::scoped(&mut d, || {
+    start_span(cb);
+    f(cb);
+    cb.span = None;
+  });
+  let tracer = d.tracer.unwrap();
+  assert_eq!(tracer.open, Vec::<u64>::new(), "no span is left with Envoy");
+  span_calls(&tracer)
+}
+
 #[derive(Default)]
 pub struct FakeCallbacks {
   pub request_headers: Option<HeaderMap>,
@@ -94,6 +136,8 @@ pub struct FakeCallbacks {
   /// Whether `append_body` may start a buffered body.
   pub can_buffer: bool,
   pub callouts: Vec<HttpCallout>,
+  /// The stream's span.
+  pub span: Option<crate::tracing::Span>,
   /// What `http_callout` returns instead of the next ID.
   pub callout_error: Option<HttpCalloutError>,
   /// The responses charged to clusters, as (cluster, status).
@@ -320,6 +364,10 @@ impl FilterCallbacks for FakeCallbacks {
 
   fn clear_route_cache(&mut self) {
     self.cleared_route_cache += 1;
+  }
+
+  fn active_span(&self) -> Option<&crate::tracing::Span> {
+    self.span.as_ref()
   }
 
   fn http_callout(&mut self, callout: HttpCallout) -> Result<u64, HttpCalloutError> {

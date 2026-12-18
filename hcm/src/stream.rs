@@ -15,6 +15,7 @@ use crate::response_flags::{ResponseFlag, ResponseFlags};
 use crate::router::scoped::Scopes;
 use crate::router::{ConnectionMatch, RouteConfig, RouteTable, Selected, Snapshot, StreamMatch};
 use crate::scheduler::FilterEvents;
+use crate::tracing::AsyncSpan;
 use envoy_types::pb::envoy::data::accesslog::v3::AccessLogType;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
@@ -484,6 +485,8 @@ pub struct CalloutRequest {
   pub stream: Option<bool>,
   pub skip_xff: bool,
   pub skip_internal: bool,
+  /// A callout's span to start, if the stream has one.
+  pub span: Option<crate::filter::CalloutSpan>,
 }
 
 /// What a filter asked of one of its HTTP streams.
@@ -837,7 +840,21 @@ impl StreamState {
     if !crate::downstream::cluster_exists(&callout.cluster) {
       return Err(HttpCalloutError::ClusterNotFound);
     }
+    // An HTTP stream of the async client has no span of its own.
+    let span = callout.span.filter(|_| stream.is_none());
     if !has_hosts(&callout.cluster) {
+      // The async client's request is made, and its router answers it at once.
+      let active = self.tracing.as_ref().and_then(|t| t.span.as_ref());
+      if let Some((active, s)) = active.zip(span.as_ref()) {
+        if let Some(mut sp) = AsyncSpan::start(active, &s.name, s.sampled, &mut headers) {
+          sp.response_code = Some(503);
+          sp.flags.set(ResponseFlag::NoHealthyUpstream);
+          if s.ext_authz {
+            crate::filter::CalloutSpan::tag_ext_authz(&sp, 503);
+          }
+          sp.finish("HTTP/1.1", &callout.cluster);
+        }
+      }
       self
         .refused_callouts
         .push((callout.cluster, !callout.skip_internal));
@@ -858,6 +875,7 @@ impl StreamState {
       stream,
       skip_xff: callout.skip_xff,
       skip_internal: callout.skip_internal,
+      span,
     });
     Ok(callout_id)
   }
@@ -1345,6 +1363,7 @@ mod tests {
         .collect(),
       body: body.as_bytes().to_vec(),
       timeout_ms: 7,
+      span: None,
     }
   }
 

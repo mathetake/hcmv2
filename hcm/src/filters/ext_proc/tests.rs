@@ -5621,3 +5621,85 @@ fn a_rejected_partial_answer_still_lowers_the_watermark() {
   assert_eq!(cb.replies.len(), 1);
   assert_eq!(cb.watermarks, [RAISED, LOWERED]);
 }
+
+#[test]
+fn the_stream_to_the_service_has_a_span_that_ends_as_it_closes() {
+  use crate::downstream::tests::FakeTracer;
+  use crate::filters::testing::{span_calls, start_span};
+  let ends = |emit: Option<bool>,
+              route: Option<bool>,
+              end: &dyn Fn(&mut T, &mut Filter, &mut FakeCallbacks)| {
+    let mut t =
+      T::new(|c| c.emit_client_span = emit.map(|v| with(|b: &mut BoolValue| b.value = v)));
+    t.conn.tracer = Some(FakeTracer::default());
+    let mut f = t.filter();
+    let mut cb = get_request();
+    if let Some(route) = route {
+      let r = new_route_config(
+        &with(|c: &mut ExtProcPerRoute| {
+          c.r#override = Some(Override::Overrides(with(|o: &mut ExtProcOverrides| {
+            o.emit_client_span = Some(with(|b: &mut BoolValue| b.value = route))
+          })))
+        })
+        .encode_to_vec(),
+      )
+      .unwrap();
+      cb.route = Some(r.clone());
+      cb.routes = vec![r];
+    }
+    t.run(|| start_span(&mut cb));
+    t.request_headers(&mut f, &mut cb, true);
+    end(&mut t, &mut f, &mut cb);
+    t.run(|| {
+      drop(f);
+      cb.span = None;
+    });
+    let tracer = t.conn.tracer.take().unwrap();
+    assert_eq!(tracer.open, Vec::<u64>::new(), "no span is left with Envoy");
+    let calls = span_calls(&tracer);
+    assert_eq!(
+      calls[.. 4],
+      [
+        "child 2 of 1 \"async envoy.service.ext_proc.v3.ExternalProcessor.Process egress\" egress",
+        "tag 2 upstream_cluster=ext",
+        "tag 2 upstream_address=ext",
+        "tag 2 component=proxy",
+      ]
+    );
+    calls[4 ..].join(", ")
+  };
+  const INJECT: &str =
+    "inject 2 /envoy.service.ext_proc.v3.ExternalProcessor/Process upstream=None";
+  // The stream is closed here once the request's stream is complete.
+  assert_eq!(
+    ends(None, None, &|t, f, cb| t.run(|| f.on_stream_complete(cb))),
+    format!("{INJECT}, tag 2 status=canceled, finish 2")
+  );
+  // The service closes it, with a status.
+  let closes = |status: &'static str| {
+    move |t: &mut T, f: &mut Filter, cb: &mut FakeCallbacks| {
+      t.run(|| f.on_http_stream_trailers(cb, 1, &headers(&[("grpc-status", status)])))
+    }
+  };
+  assert_eq!(
+    ends(None, None, &closes("0")),
+    format!("{INJECT}, tag 2 grpc.status_code=0, finish 2")
+  );
+  assert_eq!(
+    ends(Some(true), None, &closes("13")),
+    format!("{INJECT}, tag 2 grpc.status_code=13, tag 2 error=true, finish 2")
+  );
+  // The span is not sampled unless client spans are emitted, which the route may say.
+  assert_eq!(
+    ends(Some(false), None, &closes("0")),
+    format!("sampled 2 false, {INJECT}, tag 2 grpc.status_code=0, finish 2")
+  );
+  assert_eq!(
+    ends(Some(false), Some(true), &closes("0")),
+    format!("{INJECT}, tag 2 grpc.status_code=0, finish 2")
+  );
+  assert_eq!(
+    ends(None, Some(false), &closes("0")),
+    format!("sampled 2 false, {INJECT}, tag 2 grpc.status_code=0, finish 2")
+  );
+}

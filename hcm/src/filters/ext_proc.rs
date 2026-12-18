@@ -75,7 +75,7 @@ const DEFAULT_MESSAGE_TIMEOUT_MS: u64 = 200;
 /// The connection manager's default header limits, which filters cannot read.
 const MAX_HEADERS_COUNT: usize = 100;
 const MAX_HEADERS_BYTES: usize = 60 * 1024;
-const UNAVAILABLE: u32 = 14;
+use grpc::UNAVAILABLE;
 const DEADLINE_EXCEEDED_REPLY: u32 = 504;
 
 const DEC: usize = 0;
@@ -312,6 +312,7 @@ struct Config {
   /// The client, or why `getOrCreateRawAsyncClientWithHashKey` fails to make it.
   client: Result<Arc<GrpcClient>, String>,
   failure_mode_allow: bool,
+  emit_client_span: bool,
   mode: Mode,
   message_timeout_ms: u64,
   max_message_timeout_ms: u64,
@@ -519,6 +520,7 @@ impl Config {
       service,
       client,
       failure_mode_allow: c.failure_mode_allow,
+      emit_client_span: c.emit_client_span.as_ref().is_none_or(|v| v.value),
       mode: c
         .processing_mode
         .as_ref()
@@ -574,6 +576,7 @@ pub(crate) struct PerRoute {
   metadata: MetadataSettingsPerRoute,
   failure_mode_allow: Option<bool>,
   max_streamed_body_chunk_size: Option<u32>,
+  emit_client_span: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -665,6 +668,7 @@ impl PerRoute {
       },
       failure_mode_allow: o.failure_mode_allow.map(|v| v.value),
       max_streamed_body_chunk_size: o.max_streamed_body_chunk_size.map(|v| v.value),
+      emit_client_span: o.emit_client_span.map(|v| v.value),
     })
   }
 
@@ -699,6 +703,7 @@ impl PerRoute {
       max_streamed_body_chunk_size: more
         .max_streamed_body_chunk_size
         .or(less.max_streamed_body_chunk_size),
+      emit_client_span: more.emit_client_span.or(less.emit_client_span),
     }
   }
 }
@@ -839,6 +844,7 @@ impl DirState {
 struct Side {
   id: u64,
   reader: Reader,
+  span: grpc::StreamSpan,
 }
 
 /// The per-stream settings, from the route's configurations over the filter's.
@@ -849,6 +855,9 @@ struct Effective {
   forwarding: Namespaces,
   receiving: Namespaces,
   max_streamed_body_chunk_size: Option<u32>,
+  /// Whether the span of the stream to the service is sampled as the request is, and not at all
+  /// otherwise.
+  emit_client_span: bool,
 }
 
 /// How `openStream` went.
@@ -943,6 +952,7 @@ impl Filter {
         forwarding: config.forwarding.clone(),
         receiving: config.receiving.clone(),
         max_streamed_body_chunk_size: config.max_streamed_body_chunk_size,
+        emit_client_span: config.emit_client_span,
       },
       config,
       merged: false,
@@ -1010,6 +1020,9 @@ impl Filter {
     if let Some(n) = merged.max_streamed_body_chunk_size {
       self.effective.max_streamed_body_chunk_size = Some(n);
     }
+    if let Some(emit) = merged.emit_client_span {
+      self.effective.emit_client_span = emit;
+    }
   }
 
   /// `failureModeAllow`.
@@ -1034,17 +1047,20 @@ impl Filter {
         return self.open_failed();
       },
     };
-    let callout = client.stream_request(cb, PROCESS_PATH);
+    let sampled = (!self.effective.emit_client_span).then_some(false);
+    let (callout, mut span) = client.start(cb, PROCESS_PATH, sampled);
     match cb.start_http_stream(callout, false) {
       Ok(id) => {
         self.side = Some(Side {
           id,
           reader: client.reader(),
+          span,
         });
         self.config.stats.streams_started.inc();
         Open::Ok
       },
       Err(e) => {
+        span.remote_close(UNAVAILABLE);
         let message = match e {
           HttpCalloutError::ClusterNotFound => "Cluster not available",
           // The async client's router answers at once for want of a host.
@@ -1191,7 +1207,8 @@ impl Filter {
 
   /// `closeStream`: the stream is reset, unless the service closed it.
   fn close_stream(&mut self, cb: &mut dyn FilterCallbacks) {
-    if let Some(side) = self.side.take() {
+    if let Some(mut side) = self.side.take() {
+      side.span.close();
       cb.reset_http_stream(side.id);
       self.config.stats.streams_closed.inc();
     }
@@ -1200,7 +1217,8 @@ impl Filter {
   /// `closeStreamMaybeGraceful`: the request ends, and the service's close is not waited for.
   fn close_stream_gracefully(&mut self, cb: &mut dyn FilterCallbacks) {
     self.processing_complete = true;
-    if let Some(side) = self.side.take() {
+    if let Some(mut side) = self.side.take() {
+      side.span.close();
       cb.http_stream_send_data(side.id, &[], true);
       self.config.stats.streams_closed.inc();
     }
@@ -2405,9 +2423,10 @@ impl Filter {
   /// `onRemoteClose`, with the message that `enhancedGrpcMessage` adds the stream's response
   /// code details to.
   fn on_closed(&mut self, cb: &mut dyn FilterCallbacks, closed: Closed) {
-    let Some(side) = self.side.take() else {
+    let Some(mut side) = self.side.take() else {
       return;
     };
+    side.span.remote_close(closed.status);
     if closed.reset {
       cb.reset_http_stream(side.id);
     }

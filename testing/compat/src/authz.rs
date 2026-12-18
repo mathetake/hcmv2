@@ -38,6 +38,8 @@ pub(crate) enum Answer {
   Status(u32),
   Http(u16),
   Reset,
+  /// The response's headers, then a reset.
+  LateReset,
 }
 
 fn with<T: Default>(f: impl FnOnce(&mut T)) -> T {
@@ -184,7 +186,9 @@ pub(crate) fn check(framed: &[u8]) -> (String, Answer) {
       .map_or("none".to_string(), |t| format!("sni={}", t.sni))
   ));
   let has = |s: &str| http.path.contains(s);
-  let answer = if has("reset") {
+  let answer = if has("late-reset") {
+    Answer::LateReset
+  } else if has("reset") {
     Answer::Reset
   } else if has("fail") {
     Answer::Status(14)

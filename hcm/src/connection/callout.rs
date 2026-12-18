@@ -22,7 +22,9 @@ use crate::downstream::HttpProtocol;
 use crate::filter::{FilterCallbacks, HttpCalloutResult, HttpFilter};
 use crate::filter_chain::local_reply_headers;
 use crate::headers::HeaderMap;
+use crate::response_flags::ResponseFlag;
 use crate::stream::{CalloutRequest, HttpStreamOp, LocalReplyRequest};
+use crate::tracing::AsyncSpan;
 
 /// `AsyncClientImpl::kBufferLimitForResponse`: a longer response body fails the callout.
 const RESPONSE_BUFFER_LIMIT: usize = 32 * 1024 * 1024;
@@ -55,9 +57,29 @@ pub(super) struct Callout {
   /// The connection could not be had, or closed.
   gone: bool,
   stats: AsyncStats,
+  span: Option<Box<CalloutSpanState>>,
+}
+
+/// `child_span_` of a callout, the async client's request.
+struct CalloutSpanState {
+  span: AsyncSpan,
+  ext_authz: bool,
+  /// The request ended with a whole response, the upstream's or its router's.
+  complete: bool,
 }
 
 impl Connection {
+  /// `sendNoHealthyUpstreamResponse` of the async client's router, for the callouts the stream's
+  /// filters made for clusters that have no host.
+  pub(super) fn charge_refused_callouts(
+    actions: &mut Vec<Action>,
+    state: &mut crate::stream::StreamState,
+  ) {
+    for (cluster, internal) in state.refused_callouts.drain(..) {
+      AsyncStats::new(cluster, false, internal).code(actions, None, 503, false);
+    }
+  }
+
   /// Sends the callouts and starts the HTTP streams the stream's filters asked for, then does what
   /// they asked of their streams, as `AsyncClient::send` and `AsyncClient::start` do.
   pub(super) fn start_callouts(&mut self) {
@@ -68,14 +90,11 @@ impl Connection {
       let state = s.chain.state_mut();
       let requests = std::mem::take(&mut state.callouts);
       let ops = std::mem::take(&mut state.http_stream_ops);
-      // `sendNoHealthyUpstreamResponse` of the async client's router.
-      for (cluster, internal) in std::mem::take(&mut state.refused_callouts) {
-        AsyncStats::new(cluster, false, internal).code(&mut self.actions, None, 503, false);
-      }
+      Self::charge_refused_callouts(&mut self.actions, state);
+      let stream = s.id;
       if requests.is_empty() && ops.is_empty() {
         return;
       }
-      let stream = s.id;
       for request in requests {
         self.start_callout(stream, request);
       }
@@ -90,6 +109,21 @@ impl Connection {
 
   fn start_callout(&mut self, stream: StreamId, request: CalloutRequest) {
     let mut headers = request.headers;
+    // The async client's request starts its span and puts the span's context into its headers.
+    let span = request.span.as_ref().and_then(|s| {
+      let state = self
+        .stream
+        .as_ref()
+        .filter(|s| s.id == stream)?
+        .chain
+        .state();
+      let active = state.tracing.as_ref()?.span.as_ref()?;
+      Some(Box::new(CalloutSpanState {
+        span: AsyncSpan::start(active, &s.name, s.sampled, &mut headers)?,
+        ext_authz: s.ext_authz,
+        complete: false,
+      }))
+    });
     // `AsyncStreamImpl::sendHeaders`, then the router, which the async client's configuration lets
     // add its headers.
     if !request.skip_internal {
@@ -151,6 +185,7 @@ impl Connection {
       body: Vec::new(),
       gone: false,
       stats: AsyncStats::new(request.cluster, is_grpc, !request.skip_internal),
+      span,
     });
     if end_stream {
       self.callout_request_done(id);
@@ -253,8 +288,28 @@ impl Connection {
       .map(|c| c.id)
       .collect();
     for id in ids {
+      // `AsyncRequestSharedImpl::cancel`.
+      let c = self.callouts.iter().find(|c| c.id == id);
+      if let Some(sp) = c.and_then(|c| c.span.as_ref()) {
+        sp.span.tag("canceled", "true");
+      }
       self.end_callout(id, false);
     }
+  }
+
+  /// The load balancer picked `host` for the callout's connection, if `id` is a callout's.
+  pub(super) fn on_callout_host(
+    &mut self,
+    id: UpstreamId,
+    host: &std::sync::Arc<crate::format::UpstreamHost>,
+  ) -> bool {
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return false;
+    };
+    if let Some(sp) = c.span.as_mut() {
+      sp.span.host = Some(host.clone());
+    }
+    true
   }
 
   pub(super) fn is_callout(&self, id: UpstreamId) -> bool {
@@ -316,6 +371,14 @@ impl Connection {
     };
     c.gone = true;
     c.stats.failure(&mut self.actions, id, failure);
+    if let Some(sp) = c.span.as_mut() {
+      sp.span.flags.set(match failure {
+        UpstreamFailure::ClusterNotFound => ResponseFlag::NoClusterFound,
+        UpstreamFailure::NoHealthyUpstream => ResponseFlag::NoHealthyUpstream,
+        UpstreamFailure::Overflow => ResponseFlag::UpstreamOverflow,
+        _ => ResponseFlag::UpstreamConnectionFailure,
+      });
+    }
     self.outlier_failure(id, failure);
     let mut reply = failure_reply(failure, transport_failure_reason, 503, false);
     if matches!(failure, UpstreamFailure::Overflow) {
@@ -353,6 +416,9 @@ impl Connection {
     if let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
       let host = c.pending.is_none().then_some(id);
       c.stats.timeout(&mut self.actions, host, c.started);
+      if let Some(sp) = c.span.as_mut() {
+        sp.span.flags.set(ResponseFlag::UpstreamRequestTimeout);
+      }
     }
     if self
       .callouts
@@ -412,6 +478,9 @@ impl Connection {
           headers,
           end_stream,
         } => {
+          if let Some(sp) = c.span.as_mut() {
+            sp.span.response_code = super::status_code(&headers);
+          }
           c.response = Some(headers);
           if end_stream {
             self.callout_done(id);
@@ -420,6 +489,10 @@ impl Connection {
         },
         ClientEvent::Data { data, end_stream } => {
           if c.body.len() + data.len() > RESPONSE_BUFFER_LIMIT {
+            // The async client resets its request.
+            if let Some(sp) = c.span.as_ref() {
+              sp.span.tag("error.reason", "Reset");
+            }
             self.finish_callout(id, false, HttpCalloutResult::ExceedResponseBufferLimit);
             return;
           }
@@ -500,6 +573,10 @@ impl Connection {
 
   /// The callout or HTTP stream was reset once its response started, with `details`.
   fn reset_started_callout(&mut self, id: UpstreamId, details: String) {
+    let c = self.callouts.iter().find(|c| c.id == id);
+    if let Some(sp) = c.and_then(|c| c.span.as_ref()) {
+      sp.span.tag("error.reason", "Reset");
+    }
     if !self.callouts.iter().any(|c| c.id == id && c.streaming) {
       self.finish_callout(id, false, HttpCalloutResult::Reset);
       return;
@@ -522,6 +599,9 @@ impl Connection {
     let reusable = c.client.reusable();
     let headers = c.response.take().unwrap_or_default();
     let body = std::mem::take(&mut c.body);
+    if let Some(sp) = c.span.as_mut() {
+      sp.complete = true;
+    }
     self.charge_callout_time(id);
     self.finish_callout(id, reusable, HttpCalloutResult::Success { headers, body });
   }
@@ -544,6 +624,12 @@ impl Connection {
     if let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
       c.stats
         .abort(&mut self.actions, Some(id), status, c.started);
+      if let Some(sp) = c.span.as_mut() {
+        let http2 = c.client.is_http2();
+        sp.span
+          .flags
+          .set(super::reset_flag(e, c.started, false, http2));
+      }
       self.outlier(id, OutlierResult::ConnectFailed, 0);
     }
     if self.callouts.iter().any(|c| c.id == id && c.started) {
@@ -558,9 +644,13 @@ impl Connection {
   /// Ends the callout with the router's local reply, as the async stream's `sendLocalReply`
   /// builds it with the default local reply configuration.
   fn callout_reply(&mut self, id: UpstreamId, reply: LocalReplyRequest) {
-    let Some(c) = self.callouts.iter().find(|c| c.id == id) else {
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
       return;
     };
+    if let Some(sp) = c.span.as_mut() {
+      sp.span.response_code = Some(reply.status);
+      sp.complete = true;
+    }
     let grpc = c.is_grpc.then_some(c.is_head);
     let (headers, mut body) = local_reply_headers(
       &reply,
@@ -675,6 +765,18 @@ impl Connection {
     let i = self.callouts.iter().position(|c| c.id == id)?;
     let mut c = self.callouts.swap_remove(i);
     self.disarm(Timer::Callout(id));
+    if let Some(sp) = c.span.take() {
+      if let Some(status) = sp
+        .span
+        .response_code
+        .filter(|_| sp.ext_authz && sp.complete)
+      {
+        crate::filter::CalloutSpan::tag_ext_authz(&sp.span, status);
+      }
+      // A gRPC request makes the async client's stream an HTTP/2 one.
+      let protocol = if c.is_grpc { "HTTP/2" } else { "HTTP/1.1" };
+      sp.span.finish(protocol, c.stats.cluster());
+    }
     if c.gone {
     } else if reusable && c.client.is_http2() {
       self.park(id, &mut c.client);

@@ -1721,3 +1721,34 @@ fn a_buffer_exactly_full_is_full() {
 }
 
 mod grpc;
+
+#[test]
+fn http_checks_have_a_span_that_is_not_sampled_unless_client_spans_are_emitted() {
+  use crate::filter::CalloutSpan;
+  let span = |f: &mut Filter, cb: &mut FakeCallbacks| {
+    f.on_request_headers(cb, true);
+    cb.callouts[0].span.clone().unwrap()
+  };
+  let named = |sampled| CalloutSpan {
+    name: "async authz egress".to_string(),
+    sampled,
+    ext_authz: true,
+  };
+  assert_eq!(span(&mut filter(|_| {}), &mut get()), named(None));
+  let quiet = |c: &mut ExtAuthz| c.emit_client_span = Some(no());
+  assert_eq!(span(&mut filter(quiet), &mut get()), named(Some(false)));
+  // The most specific route that says so decides.
+  let mut cb = get();
+  set_route(
+    &mut cb,
+    check_settings(|s| s.emit_client_span = Some(yes())),
+  );
+  assert_eq!(span(&mut filter(quiet), &mut cb), named(None));
+  let mut cb = get();
+  cb.routes = vec![
+    check_settings(|s| s.emit_client_span = Some(no())),
+    check_settings(|_| {}),
+  ];
+  cb.route = cb.routes.last().cloned();
+  assert_eq!(span(&mut filter(|_| {}), &mut cb), named(Some(false)));
+}

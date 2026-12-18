@@ -102,6 +102,36 @@ pub struct HttpCallout {
   pub skip_xff: bool,
   /// Leaves out the `x-envoy-internal` the async client adds, as `setSendInternal(false)` does.
   pub skip_internal: bool,
+  /// `setParentSpan` with the stream's span: the request has a span of its own under it, if the
+  /// stream has one. An HTTP stream has none, whatever this says.
+  pub span: Option<CalloutSpan>,
+}
+
+/// The span of a callout, `child_span_` of the async client's request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CalloutSpan {
+  /// `setChildSpanName`.
+  pub name: String,
+  /// `setSampled`: whether the span is sampled; the stream's own decision stands if not set.
+  pub sampled: Option<bool>,
+  /// The span is finished as the external authorization client finishes its own, with the
+  /// status of the check as the service's response gives it.
+  pub ext_authz: bool,
+}
+
+impl CalloutSpan {
+  /// `RawHttpClientImpl::onBeforeFinalizeUpstreamSpan` for a response of `status`.
+  pub(crate) fn tag_ext_authz(span: &crate::tracing::AsyncSpan, status: u32) {
+    span.tag("ext_authz_http_status", crate::codec::reason_phrase(status));
+    span.tag(
+      "ext_authz_status",
+      if status == 200 {
+        "ext_authz_ok"
+      } else {
+        "ext_authz_unauthorized"
+      },
+    );
+  }
 }
 
 /// Why a callout could not be sent.
@@ -258,6 +288,10 @@ pub trait FilterCallbacks {
   }
   /// What the stream's info says as of now, with its route as last picked.
   fn stream_info(&self) -> Option<StreamInfo<'_>> {
+    None
+  }
+  /// `activeSpan`: the stream's span, if a tracer gave it one.
+  fn active_span(&self) -> Option<&crate::tracing::Span> {
     None
   }
   /// Sends `callout`, whose result goes to this filter's `on_http_callout_done` with the ID

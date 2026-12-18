@@ -185,6 +185,11 @@ impl Remote {
       cluster: self.cluster.clone(),
       headers,
       timeout_ms: self.timeout_ms,
+      // The fetch has a span under the request's, sampled as the request is.
+      span: Some(crate::filter::CalloutSpan {
+        name: "JWT Remote PubKey Fetch".to_string(),
+        ..Default::default()
+      }),
       ..HttpCallout::default()
     }
   }

@@ -651,9 +651,8 @@ impl Filter {
     self.state = State::Calling;
     self.initiating_call = true;
     let message = request_message(&domain, &self.descriptors, hits_addend(cb));
-    let callout = self.config.client.request(cb, SHOULD_RATE_LIMIT, &message);
-    match cb.start_http_stream(callout, true) {
-      Ok(id) => self.call = Some(self.config.client.call(id)),
+    match self.config.client.send(cb, SHOULD_RATE_LIMIT, &message) {
+      Ok(call) => self.call = Some(call),
       Err(_) => self.complete(cb, Answer::error()),
     }
     self.initiating_call = false;
@@ -844,9 +843,14 @@ impl Filter {
     let Some(outcome) = outcome else {
       return;
     };
-    let answer = outcome
-      .and_then(|m| RateLimitResponse::decode(&m[..]).map_err(|_| grpc::INTERNAL))
-      .map_or_else(|_| Answer::error(), Answer::new);
+    let response =
+      outcome.and_then(|m| RateLimitResponse::decode(&m[..]).map_err(|_| grpc::INTERNAL));
+    // `GrpcClientImpl::onSuccess` tags the call's span with what the service said.
+    if let (Ok(r), Some(call)) = (&response, &self.call) {
+      let over = r.overall_code == Code::OverLimit as i32;
+      call.tag("ratelimit_status", if over { "over_limit" } else { "ok" });
+    }
+    let answer = response.map_or_else(|_| Answer::error(), Answer::new);
     self.complete(cb, answer);
   }
 }
@@ -925,7 +929,7 @@ impl HttpFilter for Filter {
   }
 
   fn on_http_stream_reset(&mut self, cb: &mut dyn FilterCallbacks, stream_id: u64) {
-    let outcome = self.grpc_call(stream_id).map(|_| Err(grpc::INTERNAL));
+    let outcome = self.grpc_call(stream_id).map(grpc::Call::reset);
     self.grpc_done(cb, outcome);
   }
 }

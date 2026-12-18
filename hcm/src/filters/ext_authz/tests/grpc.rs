@@ -1078,3 +1078,57 @@ fn grpc_responses_ignore_values_they_do_not_know() {
   );
   assert_eq!((r.status, r.status_code), (Status::Denied, 403));
 }
+
+#[test]
+fn the_check_s_span_says_what_the_service_answered() {
+  use crate::filters::testing::traced;
+  // The span is sampled as the request is, whether client spans are emitted or not.
+  let ends = |end: &dyn Fn(&mut Filter, &mut FakeCallbacks)| {
+    let mut f = grpc_filter(|c| c.emit_client_span = Some(no()));
+    let calls = traced(&mut get(), move |cb| {
+      f.on_request_headers(cb, true);
+      end(&mut f, cb);
+    });
+    assert_eq!(
+      calls[.. 5],
+      [
+        "child 2 of 1 \"async envoy.service.auth.v3.Authorization.Check egress\" egress",
+        "tag 2 upstream_cluster=g",
+        "tag 2 upstream_address=g",
+        "tag 2 component=proxy",
+        "inject 2 /envoy.service.auth.v3.Authorization/Check upstream=None",
+      ]
+    );
+    calls[5 ..].join(", ")
+  };
+  assert_eq!(
+    ends(&|f, cb| reply(f, cb, &ok(|_| {}))),
+    "tag 2 grpc.status_code=0, tag 2 ext_authz_status=ext_authz_ok, finish 2"
+  );
+  assert_eq!(
+    ends(&|f, cb| reply(f, cb, &with(|r: &mut CheckResponse| r.status = status(7)))),
+    "tag 2 grpc.status_code=0, tag 2 ext_authz_status=ext_authz_unauthorized, finish 2"
+  );
+  // An answer that is no check response is a failure, which says nothing of the check.
+  assert_eq!(
+    ends(&|f, cb| {
+      f.on_http_stream_headers(cb, 1, &status_ok(), false);
+      f.on_http_stream_data(cb, 1, &frame(&[0xff, 0xff]), false);
+      f.on_http_stream_trailers(cb, 1, &grpc_status("0"));
+    }),
+    "tag 2 grpc.status_code=0, finish 2"
+  );
+  assert_eq!(
+    ends(&|f, cb| f.on_http_stream_trailers(cb, 1, &grpc_status("14"))),
+    "tag 2 grpc.status_code=14, tag 2 error=true, finish 2"
+  );
+  assert_eq!(
+    ends(&|f, cb| {
+      f.on_http_stream_headers(cb, 1, &status_ok(), false);
+      f.on_http_stream_reset(cb, 1);
+    }),
+    "tag 2 grpc.status_code=13, tag 2 error=true, finish 2"
+  );
+  // The stream ends while the check is on its way.
+  assert_eq!(ends(&|_, _| {}), "tag 2 status=canceled, finish 2");
+}

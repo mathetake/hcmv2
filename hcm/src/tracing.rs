@@ -7,6 +7,7 @@ use crate::connection::UpstreamId;
 use crate::format::{Context, Format, StreamInfo};
 use crate::headers::HeaderMap;
 use crate::metadata::Metadata;
+use crate::response_flags::ResponseFlags;
 use envoy_types::pb::envoy::r#type::metadata::v3::metadata_key::path_segment::Segment;
 use envoy_types::pb::envoy::r#type::metadata::v3::metadata_kind::Kind as MetadataKindProto;
 use envoy_types::pb::envoy::r#type::tracing::v3::custom_tag::{Type as TagProto, ValueType};
@@ -434,9 +435,11 @@ impl Span {
   /// `Span::finishSpan`: the span is reported, if it is sampled.
   pub fn finish(self) {}
 
-  /// Lets go of the span without finishing it: it is never reported.
+  /// Lets go of a span that Envoy would destroy unfinished. Envoy keeps a span of this
+  /// connection until it is finished, so the span is finished, as one that is not sampled, which
+  /// a tracer does not report.
   pub fn abandon(self) {
-    std::mem::forget(self);
+    self.set_sampled(false);
   }
 }
 
@@ -541,16 +544,82 @@ pub fn finalize_upstream(span: Span, f: &Finish, info: &StreamInfo) {
   span.finish();
 }
 
-/// `finalizeUpstreamSpan` of a request of the async client, whose stream speaks `protocol` and
-/// has the egress tracing configuration, which gives a span nothing of its own.
-pub fn finalize_async(span: Span, protocol: &str, info: &StreamInfo) {
-  span.tag("http.protocol", protocol);
-  if let Some(host) = info.upstream_host {
-    span.tag("upstream_address", host.address());
-    span.tag("peer.address", host.address());
+/// `child_span_` of a request of the async client, a child of the stream's span, and what the
+/// info of the request's stream has for it when it is finished.
+#[derive(Debug)]
+pub struct AsyncSpan {
+  span: Span,
+  pub host: Option<Arc<crate::format::UpstreamHost>>,
+  pub response_code: Option<u32>,
+  pub flags: ResponseFlags,
+}
+
+impl AsyncSpan {
+  /// `AsyncRequestSharedImpl` and its `initialize`: the span under `active` named `name`,
+  /// sampled as `sampled` says if it does, whose context goes into the request's `headers`.
+  pub fn start(
+    active: &Span,
+    name: &str,
+    sampled: Option<bool>,
+    headers: &mut HeaderMap,
+  ) -> Option<Self> {
+    let span = active.spawn_child(
+      SpanKind {
+        egress: true,
+        spawn_upstream_span: false,
+      },
+      name,
+      0,
+    )?;
+    if let Some(sampled) = sampled {
+      span.set_sampled(sampled);
+    }
+    span.inject_context(headers, None);
+    Some(Self {
+      span,
+      host: None,
+      response_code: None,
+      flags: ResponseFlags::default(),
+    })
   }
-  common_tags(&span, None, info, true);
-  span.finish();
+
+  pub fn tag(&self, name: &str, value: impl AsRef<[u8]>) {
+    self.span.tag(name, value);
+  }
+
+  /// The router of the async client's stream ends the request for a failure of its upstream
+  /// request: with a reply of `status` if no response started, and with a reset otherwise.
+  pub fn answer_or_reset(&mut self, started: bool, status: u32) {
+    if started {
+      self.span.tag("error.reason", "Reset");
+    } else {
+      self.response_code = Some(status);
+    }
+  }
+
+  /// The request never was: its span is not reported.
+  pub fn abandon(self) {
+    self.span.abandon();
+  }
+
+  /// `finalizeUpstreamSpan` of the request to `cluster`, whose stream speaks `protocol` and has
+  /// the egress tracing configuration, which gives a span nothing of its own.
+  pub fn finish(self, protocol: &str, cluster: &str) {
+    let info = StreamInfo {
+      cluster: Some(cluster),
+      response_code: self.response_code,
+      response_flags: Some(&self.flags),
+      upstream_host: self.host.as_deref(),
+      ..StreamInfo::default()
+    };
+    self.span.tag("http.protocol", protocol);
+    if let Some(host) = info.upstream_host {
+      self.span.tag("upstream_address", host.address());
+      self.span.tag("peer.address", host.address());
+    }
+    common_tags(&self.span, None, &info, true);
+    self.span.finish();
+  }
 }
 
 /// `HttpTracerUtility::onUpstreamResponseHeaders` and `onUpstreamResponseTrailers`.

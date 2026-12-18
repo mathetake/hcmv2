@@ -1287,3 +1287,47 @@ fn hits_addends_read_as_unsigned_32_bit_numbers() {
     .set(HITS_ADDEND, Object::Typed(b"x".to_vec()), LifeSpan::Request);
   assert_eq!(hits_addend(&cb), 0);
 }
+
+#[test]
+fn the_call_s_span_says_whether_the_request_is_over_the_limit() {
+  use crate::filters::testing::traced;
+  let ends = |end: &dyn Fn(&mut dyn HttpFilter, &mut FakeCallbacks)| {
+    let mut f = filter(|c| c.rate_limits = vec![generic("v")]);
+    let calls = traced(&mut stream(), move |cb| {
+      f.on_request_headers(cb, true);
+      end(&mut *f, cb);
+    });
+    assert_eq!(
+      calls[.. 5],
+      [
+        "child 2 of 1 \"async envoy.service.ratelimit.v3.RateLimitService.ShouldRateLimit \
+         egress\" egress",
+        "tag 2 upstream_cluster=rls",
+        "tag 2 upstream_address=rls",
+        "tag 2 component=proxy",
+        "inject 2 /envoy.service.ratelimit.v3.RateLimitService/ShouldRateLimit upstream=None",
+      ]
+    );
+    calls[5 ..].join(", ")
+  };
+  assert_eq!(
+    ends(&|f, cb| answer(f, cb, 1, &response(Code::Ok, |_| {}))),
+    "tag 2 grpc.status_code=0, tag 2 ratelimit_status=ok, finish 2"
+  );
+  assert_eq!(
+    ends(&|f, cb| answer(f, cb, 1, &response(Code::OverLimit, |_| {}))),
+    "tag 2 grpc.status_code=0, tag 2 ratelimit_status=over_limit, finish 2"
+  );
+  assert_eq!(
+    ends(&|f, cb| f.on_http_stream_trailers(cb, 1, &map(&[("grpc-status", "14")]))),
+    "tag 2 grpc.status_code=14, tag 2 error=true, finish 2"
+  );
+  assert_eq!(
+    ends(&|f, cb| {
+      f.on_http_stream_headers(cb, 1, &map(&[(":status", "200")]), false);
+      f.on_http_stream_reset(cb, 1);
+    }),
+    "tag 2 grpc.status_code=13, tag 2 error=true, finish 2"
+  );
+  assert_eq!(ends(&|_, _| {}), "tag 2 status=canceled, finish 2");
+}

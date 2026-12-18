@@ -100,7 +100,9 @@ pub(crate) fn should_rate_limit(framed: &[u8]) -> (String, Answer) {
   }
   let description = lines.join("\n");
   let has = |s: &str| values.contains(s);
-  let answer = if has("reset") {
+  let answer = if has("late-reset") {
+    Answer::LateReset
+  } else if has("reset") {
     Answer::Reset
   } else if has("fail") {
     Answer::Status(14)

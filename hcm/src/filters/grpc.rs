@@ -1,15 +1,17 @@
 //! Filters' unary gRPC calls, as Envoy's `Grpc::AsyncClientImpl` sends them on an HTTP stream of
 //! the cluster's async client and reads their response.
 
-use crate::filter::{FilterCallbacks, HeaderKind, HttpCallout};
+use crate::filter::{FilterCallbacks, HeaderKind, HttpCallout, HttpCalloutError};
 use crate::filter_chain::http_to_grpc_status;
 use crate::headers::HeaderMap;
 use crate::router::mutation::HeaderMutations;
 use crate::router::{grpc_timeout_value, millis};
+use crate::tracing::{Span, SpanKind};
 use envoy_types::pb::envoy::config::core::v3::grpc_service::TargetSpecifier;
 use envoy_types::pb::envoy::config::core::v3::GrpcService;
 
 pub(crate) const UNKNOWN: u32 = 2;
+pub(crate) const UNAVAILABLE: u32 = 14;
 pub(crate) const RESOURCE_EXHAUSTED: u32 = 8;
 pub(crate) const INTERNAL: u32 = 13;
 /// `Status::WellKnownGrpcStatus::InvalidCode`.
@@ -83,6 +85,7 @@ impl GrpcClient {
 
   /// The request of a call of `path`, `/<service>/<method>`, with `message`: `prepareHeaders`, the
   /// `initial_metadata` evaluated against the stream's request headers, and `message` framed.
+  #[cfg(test)]
   pub(crate) fn request(
     &self,
     cb: &dyn FilterCallbacks,
@@ -95,7 +98,82 @@ impl GrpcClient {
   }
 
   /// The request head of a stream of `path`, whose messages follow as [`frame`]s.
+  #[cfg(test)]
   pub(crate) fn stream_request(&self, cb: &dyn FilterCallbacks, path: &str) -> HttpCallout {
+    self.traced_request(cb, path, None)
+  }
+
+  /// `current_span_` of a call or a stream of `path`, `/<service>/<method>`: a span under the
+  /// stream's, if it has one, that names the method and the service it goes to.
+  fn span(&self, cb: &dyn FilterCallbacks, path: &str) -> Option<Span> {
+    let method = path.trim_start_matches('/').replacen('/', ".", 1);
+    let span = cb.active_span()?.spawn_child(
+      SpanKind {
+        egress: true,
+        spawn_upstream_span: false,
+      },
+      &format!("async {method} egress"),
+      0,
+    )?;
+    span.tag("upstream_cluster", &self.cluster);
+    span.tag("upstream_address", &self.authority);
+    span.tag("component", "proxy");
+    Some(span)
+  }
+
+  /// `AsyncClientImpl::sendRaw`: starts a call of `path` with `message` on an HTTP stream of
+  /// its own, under a span of the stream's span. A call that cannot start closes as unavailable.
+  pub(crate) fn send(
+    &self,
+    cb: &mut dyn FilterCallbacks,
+    path: &str,
+    message: &[u8],
+  ) -> Result<Call, HttpCalloutError> {
+    let span = self.span(cb, path);
+    let mut callout = self.traced_request(cb, path, span.as_ref());
+    callout.body = frame(message);
+    let mut call = Call {
+      stream_id: 0,
+      reader: self.reader(),
+      message: None,
+      span,
+      closed: false,
+    };
+    match cb.start_http_stream(callout, true) {
+      Ok(id) => {
+        call.stream_id = id;
+        Ok(call)
+      },
+      Err(e) => {
+        let _ = call.finish(UNAVAILABLE);
+        Err(e)
+      },
+    }
+  }
+
+  /// `AsyncClientImpl::startRaw`: the request head of a stream of `path` and the stream's span,
+  /// sampled as `sampled` says if it does.
+  pub(crate) fn start(
+    &self,
+    cb: &dyn FilterCallbacks,
+    path: &str,
+    sampled: Option<bool>,
+  ) -> (HttpCallout, StreamSpan) {
+    let span = self.span(cb, path);
+    if let Some((span, sampled)) = span.as_ref().zip(sampled) {
+      span.set_sampled(sampled);
+    }
+    let callout = self.traced_request(cb, path, span.as_ref());
+    (callout, StreamSpan(span))
+  }
+
+  /// The request head of a call or a stream of `path`, with the context of its `span`.
+  fn traced_request(
+    &self,
+    cb: &dyn FilterCallbacks,
+    path: &str,
+    span: Option<&Span>,
+  ) -> HttpCallout {
     let mut headers = HeaderMap::new();
     headers.add(b":method", b"POST");
     headers.add(b":path", path.as_bytes());
@@ -117,6 +195,9 @@ impl GrpcClient {
         .initial_metadata
         .apply_to_local_reply(&mut headers, &request, &info);
     }
+    if let Some(span) = span {
+      span.inject_context(&mut headers, None);
+    }
     base64_escape_bin_headers(&mut headers);
     HttpCallout {
       cluster: self.cluster.clone(),
@@ -125,15 +206,19 @@ impl GrpcClient {
       timeout_ms: self.timeout_ms,
       skip_xff: self.skip_envoy_headers,
       skip_internal: self.skip_envoy_headers,
+      span: None,
     }
   }
 
-  /// A call of this client on the HTTP stream `stream_id`.
+  /// A call of this client on the HTTP stream `stream_id`, without a span.
+  #[cfg(test)]
   pub(crate) fn call(&self, stream_id: u64) -> Call {
     Call {
       stream_id,
       reader: self.reader(),
       message: None,
+      span: None,
+      closed: false,
     }
   }
 
@@ -285,12 +370,67 @@ fn base64_escape_bin_headers(headers: &mut HeaderMap) {
 /// How a call ended: its last message, or the gRPC status it failed with.
 pub(crate) type Outcome = Result<Vec<u8>, u32>;
 
+/// `std::to_string` of a gRPC status, of which `InvalidCode` is -1.
+fn status_text(status: u32) -> String {
+  if status == INVALID_CODE {
+    "-1".to_string()
+  } else {
+    status.to_string()
+  }
+}
+
+/// `current_span_` of a stream of the gRPC async client, which is finished once: as the service
+/// closes the stream, or as the stream is closed here. A stream that is only reset reports none.
+#[derive(Debug)]
+pub(crate) struct StreamSpan(Option<Span>);
+
+impl StreamSpan {
+  /// `notifyRemoteClose`.
+  pub(crate) fn remote_close(&mut self, status: u32) {
+    if let Some(span) = self.0.take() {
+      span.tag("grpc.status_code", status_text(status));
+      if status != 0 {
+        span.tag("error", "true");
+      }
+      span.finish();
+    }
+  }
+
+  /// `closeStream`.
+  pub(crate) fn close(&mut self) {
+    if let Some(span) = self.0.take() {
+      span.tag("status", "canceled");
+      span.finish();
+    }
+  }
+}
+
+impl Drop for StreamSpan {
+  fn drop(&mut self) {
+    if let Some(span) = self.0.take() {
+      span.abandon();
+    }
+  }
+}
+
 /// A call in flight, reading its response as `Grpc::AsyncRequestImpl` does.
 #[derive(Debug)]
 pub(crate) struct Call {
   pub(crate) stream_id: u64,
   reader: Reader,
   message: Option<Vec<u8>>,
+  /// `current_span_`, which is finished as the call is let go of.
+  span: Option<Span>,
+  closed: bool,
+}
+
+impl Drop for Call {
+  /// `AsyncRequestImpl::cancel`, for a call that did not end.
+  fn drop(&mut self) {
+    if let Some(span) = self.span.as_ref().filter(|_| !self.closed) {
+      span.tag("status", "canceled");
+    }
+  }
 }
 
 impl Call {
@@ -325,11 +465,32 @@ impl Call {
     self.finish(closed.status)
   }
 
+  /// `AsyncStreamImpl::onReset`: the call's HTTP stream was reset once its response had started.
+  pub(crate) fn reset(&mut self) -> Outcome {
+    self.finish(INTERNAL)
+  }
+
+  /// `AsyncRequestImpl::onRemoteClose`.
   fn finish(&mut self, status: u32) -> Outcome {
-    match (status, self.message.take()) {
+    let outcome = match (status, self.message.take()) {
       (0, Some(message)) => Ok(message),
       (0, None) => Err(INTERNAL),
       (s, _) => Err(s),
+    };
+    self.closed = true;
+    if let Some(span) = &self.span {
+      span.tag("grpc.status_code", status_text(status));
+      if outcome.is_err() {
+        span.tag("error", "true");
+      }
+    }
+    outcome
+  }
+
+  /// Tags the call's span, as the client of a service does with what its answer says.
+  pub(crate) fn tag(&self, name: &str, value: &str) {
+    if let Some(span) = &self.span {
+      span.tag(name, value);
     }
   }
 
@@ -390,6 +551,174 @@ mod tests {
         )
       })
       .collect()
+  }
+
+  fn traced(f: impl FnOnce(&mut FakeCallbacks)) -> Vec<String> {
+    crate::filters::testing::traced(&mut FakeCallbacks::with_request(&[(":path", "/")]), f)
+  }
+
+  const SPAN: [&str; 4] = [
+    "child 2 of 1 \"async pkg.Service.Method egress\" egress",
+    "tag 2 upstream_cluster=authz",
+    "tag 2 upstream_address=auth.example",
+    "tag 2 component=proxy",
+  ];
+
+  fn spanned(rest: &[&str]) -> Vec<String> {
+    SPAN.iter().chain(rest).map(|s| s.to_string()).collect()
+  }
+
+  fn authority(_: &mut GrpcService, target: &mut EnvoyGrpc) {
+    target.authority = "auth.example".to_string();
+  }
+
+  #[test]
+  fn a_call_has_a_span_under_the_stream_s_with_its_status() {
+    let client = GrpcClient::new(&service(authority), 200).unwrap();
+    let calls = traced(|cb| {
+      let mut call = client.send(cb, "/pkg.Service/Method", b"abc").unwrap();
+      assert_eq!(cb.streams, [(1, true)]);
+      let sent = strs(&cb.callouts[0]);
+      let at = |k: &str| sent.iter().position(|(name, _)| name == k).unwrap();
+      assert_eq!(sent[at("x-b3")].1, "ctx");
+      assert!(at("content-type") < at("x-b3"), "{sent:?}");
+      assert_eq!(cb.callouts[0].body, frame(0, b"abc"));
+      call.on_headers(cb, &map(&[(":status", "200")]), false);
+      call.on_data(cb, &frame(0, b"ok"), false);
+      let outcome = call.close(&map(&[("grpc-status", "0")]));
+      assert_eq!(outcome, Ok(b"ok".to_vec()));
+      call.tag("answer", "ok");
+    });
+    assert_eq!(
+      calls,
+      spanned(&[
+        "inject 2 /pkg.Service/Method upstream=None",
+        "tag 2 grpc.status_code=0",
+        "tag 2 answer=ok",
+        "finish 2",
+      ])
+    );
+  }
+
+  #[test]
+  fn a_call_that_fails_or_is_let_go_of_says_so_in_its_span() {
+    let client = GrpcClient::new(&service(authority), 200).unwrap();
+    // The service closes the call with a status.
+    let calls = traced(|cb| {
+      let mut call = client.send(cb, "/pkg.Service/Method", b"abc").unwrap();
+      let trailers_only = map(&[(":status", "200"), ("grpc-status", "7")]);
+      assert_eq!(call.on_headers(cb, &trailers_only, true), Some(Err(7)));
+    });
+    assert_eq!(
+      calls[5 ..],
+      ["tag 2 grpc.status_code=7", "tag 2 error=true", "finish 2"]
+    );
+    // It closes it without a message.
+    let calls = traced(|cb| {
+      let mut call = client.send(cb, "/pkg.Service/Method", b"abc").unwrap();
+      call.on_headers(cb, &map(&[(":status", "200")]), false);
+      assert_eq!(call.close(&map(&[("grpc-status", "0")])), Err(INTERNAL));
+    });
+    assert_eq!(
+      calls[5 ..],
+      ["tag 2 grpc.status_code=0", "tag 2 error=true", "finish 2"]
+    );
+    // The HTTP stream is reset.
+    let calls = traced(|cb| {
+      let mut call = client.send(cb, "/pkg.Service/Method", b"abc").unwrap();
+      call.on_headers(cb, &map(&[(":status", "200")]), false);
+      assert_eq!(call.reset(), Err(INTERNAL));
+    });
+    assert_eq!(
+      calls[5 ..],
+      ["tag 2 grpc.status_code=13", "tag 2 error=true", "finish 2"]
+    );
+    // The filter lets go of the call, as `cancel` does.
+    let calls = traced(|cb| {
+      client.send(cb, "/pkg.Service/Method", b"abc").unwrap();
+    });
+    assert_eq!(calls[5 ..], ["tag 2 status=canceled", "finish 2"]);
+    // The stream cannot start.
+    let calls = traced(|cb| {
+      cb.callout_error = Some(HttpCalloutError::CannotCreateRequest);
+      let started = client.send(cb, "/pkg.Service/Method", b"abc");
+      assert_eq!(started.err(), Some(HttpCalloutError::CannotCreateRequest));
+    });
+    assert_eq!(
+      calls[5 ..],
+      ["tag 2 grpc.status_code=14", "tag 2 error=true", "finish 2"]
+    );
+  }
+
+  #[test]
+  fn a_call_of_a_stream_without_a_span_has_none() {
+    use crate::downstream::tests::{FakeConnection, FakeTracer};
+    let client = GrpcClient::new(&service(authority), 200).unwrap();
+    let mut d = FakeConnection {
+      tracer: Some(FakeTracer::default()),
+      ..FakeConnection::default()
+    };
+    crate::downstream::scoped(&mut d, || {
+      let mut cb = FakeCallbacks::with_request(&[(":path", "/")]);
+      let mut call = client.send(&mut cb, "/pkg.Service/Method", b"abc").unwrap();
+      assert_eq!(
+        strs(&cb.callouts[0]),
+        strs(&client.request(&cb, "/pkg.Service/Method", b"abc"))
+      );
+      call.reset().unwrap_err();
+      let (_, mut span) = client.start(&cb, "/pkg.Service/Method", Some(false));
+      span.remote_close(0);
+    });
+    assert_eq!(d.tracer.unwrap().calls, Vec::<String>::new());
+  }
+
+  #[test]
+  fn a_stream_has_a_span_that_ends_as_the_stream_closes() {
+    let client = GrpcClient::new(&service(authority), 200).unwrap();
+    // The service closes the stream.
+    let calls = traced(|cb| {
+      let (callout, mut span) = client.start(cb, "/pkg.Service/Method", None);
+      assert!(strs(&callout).contains(&("x-b3".to_string(), "ctx".to_string())));
+      assert!(callout.body.is_empty());
+      span.remote_close(0);
+      span.close();
+    });
+    assert_eq!(
+      calls,
+      spanned(&[
+        "inject 2 /pkg.Service/Method upstream=None",
+        "tag 2 grpc.status_code=0",
+        "finish 2",
+      ])
+    );
+    let calls = traced(|cb| {
+      let (_, mut span) = client.start(cb, "/pkg.Service/Method", None);
+      span.remote_close(INVALID_CODE);
+    });
+    assert_eq!(
+      calls[5 ..],
+      ["tag 2 grpc.status_code=-1", "tag 2 error=true", "finish 2"]
+    );
+    // The stream is closed here, and its span is not sampled.
+    let calls = traced(|cb| {
+      let (_, mut span) = client.start(cb, "/pkg.Service/Method", Some(false));
+      span.close();
+      span.remote_close(0);
+    });
+    assert_eq!(
+      calls[4 ..],
+      [
+        "sampled 2 false",
+        "inject 2 /pkg.Service/Method upstream=None",
+        "tag 2 status=canceled",
+        "finish 2",
+      ]
+    );
+    // The stream is let go of unclosed: Envoy does not report its span.
+    let calls = traced(|cb| {
+      client.start(cb, "/pkg.Service/Method", None);
+    });
+    assert_eq!(calls[5 ..], ["sampled 2 false", "finish 2"]);
   }
 
   #[test]

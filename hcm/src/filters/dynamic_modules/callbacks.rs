@@ -1413,6 +1413,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_http_callo
     headers: module_headers(headers, headers_size),
     body: bytes(body).to_vec(),
     timeout_ms: timeout_milliseconds,
+    span: None,
   };
   let result = with_callbacks(
     filter_envoy_ptr,
@@ -1453,6 +1454,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_filter_start_http
     headers: module_headers(headers, headers_size),
     body: bytes(body).to_vec(),
     timeout_ms: timeout_milliseconds,
+    span: None,
   };
   let result = with_callbacks(
     filter_envoy_ptr,

@@ -1353,7 +1353,7 @@ impl Connection {
   /// The load balancer picked `host` for the upstream connection `id`.
   pub fn on_upstream_host(&mut self, id: UpstreamId, host: impl Into<Arc<UpstreamHost>>) {
     let host = host.into();
-    if self.on_shadow_host(id, &host) {
+    if self.on_shadow_host(id, &host) || self.on_callout_host(id, &host) {
       return;
     }
     if !matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
@@ -4799,6 +4799,9 @@ impl Connection {
 
   /// The upstream requests of an ending stream's tries are destroyed, and log their end.
   fn log_ended_tries(&mut self, stream: &mut ActiveStream) {
+    // A callout that the stream's last filter run made for a cluster without a host is charged
+    // even though the stream ends before its callouts would start.
+    Self::charge_refused_callouts(&mut self.actions, stream.chain.state_mut());
     let remote = self.downstream.remote;
     log_try_of(&self.shared, stream, AccessLogType::UpstreamEnd, remote);
     for h in &mut self.hedges {
@@ -6480,8 +6483,18 @@ mod tests {
           if headers.contains(b"x-callout-grpc") {
             callout_headers.push((b"content-type".to_vec(), b"application/grpc".to_vec()));
           }
+          let deny = headers.contains(b"x-callout-deny");
           let skip_xff = headers.contains(b"x-callout-skip-xff");
           let skip_internal = headers.contains(b"x-callout-skip-internal");
+          let span = headers
+            .get(b"x-callout-span")
+            .map(|name| crate::filter::CalloutSpan {
+              name: String::from_utf8_lossy(name).into_owned(),
+              sampled: headers
+                .get(b"x-callout-sampled")
+                .map(|sampled| sampled == b"true"),
+              ext_authz: headers.contains(b"x-callout-authz"),
+            });
           let sent = cb.http_callout(crate::filter::HttpCallout {
             skip_xff,
             skip_internal,
@@ -6489,9 +6502,21 @@ mod tests {
             headers: callout_headers,
             body: Vec::new(),
             timeout_ms,
+            span,
           });
           self.log(&format!("callout({sent:?})"));
           if sent.is_ok() {
+            return HeadersStatus::StopIteration;
+          }
+          if deny {
+            cb.send_local_reply(LocalReply {
+              remove_headers: Vec::new(),
+              status: 403,
+              headers: Vec::new(),
+              body: Vec::new(),
+              details: "test".to_string(),
+              grpc_status: None,
+            });
             return HeadersStatus::StopIteration;
           }
         },
@@ -6511,6 +6536,7 @@ mod tests {
             crate::filter::HttpCallout {
               skip_xff: false,
               skip_internal: false,
+              span: None,
               cluster: "auth".to_string(),
               headers: vec![
                 (
@@ -16305,6 +16331,14 @@ mod tests {
       };
       let a = crate::downstream::scoped(&mut d, || calling_out("").1);
       assert_eq!(charged(&a), ["auth:503"]);
+      // The filter answers the request for want of the callout, and the stream is over before
+      // its callouts would start.
+      let a = crate::downstream::scoped(&mut d, || calling_out("x-callout-deny: 1\r\n").1);
+      assert!(
+        text(&a)[0].starts_with("DOWN:HTTP/1.1 403 Forbidden"),
+        "{a:?}"
+      );
+      assert_eq!(charged(&a), ["auth:503"]);
     }
   }
 
@@ -21884,6 +21918,15 @@ content-length: 10
       rc: RouteConfiguration,
       config: impl FnOnce(&mut crate::tracing::TracingConfig),
     ) -> Connection {
+      spanned_with(Behavior::Pass, rc, config)
+    }
+
+    /// [`spanned`], with a filter of `behavior`.
+    fn spanned_with(
+      behavior: Behavior,
+      rc: RouteConfiguration,
+      config: impl FnOnce(&mut crate::tracing::TracingConfig),
+    ) -> Connection {
       let mut tracing = crate::tracing::TracingConfig {
         request_id_sampling: true,
         provider: Some(Vec::new()),
@@ -21894,7 +21937,7 @@ content-length: 10
         tracing: Some(tracing),
         ..test_settings()
       };
-      connection_with_settings(Behavior::Pass, rc, settings).0
+      connection_with_settings(behavior, rc, settings).0
     }
 
     fn with_tracer(tracer: FakeTracer) -> FakeConnection {
@@ -21940,6 +21983,176 @@ content-length: 10
         .into_iter()
         .filter(|c| of.iter().any(|of| c.contains(of.as_str())) || c.ends_with(&format!(" {id}")))
         .collect()
+    }
+
+    /// A request whose filter calls out to `auth` under a span named `check`, as `extra` says.
+    fn calling_out(extra: &str) -> Vec<u8> {
+      format!(
+        "GET /p HTTP/1.1\r\nhost: h\r\nx-request-id: \
+         12345678-1234-4234-1234-123456789012\r\nx-callout: /check\r\nx-callout-span: \
+         check\r\n{extra}\r\n"
+      )
+      .into_bytes()
+    }
+
+    #[test]
+    fn a_callout_has_a_span_under_the_stream_s() {
+      let mut c = spanned_with(Behavior::Callout, route_to("backend"), |_| {});
+      let mut d = with_tracer(FakeTracer {
+        inject_changes: vec![(b"x-b3".to_vec(), Some(b"ctx".to_vec()))],
+        ..FakeTracer::default()
+      });
+      crate::downstream::scoped(&mut d, || {
+        let request = calling_out("x-callout-authz: 1\r\nx-callout-sampled: false\r\n");
+        assert_eq!(
+          text(&c.on_downstream_data(&request, false)),
+          ["CONNECT1:auth"]
+        );
+        c.on_upstream_host(1, host());
+        let up = text(&c.on_upstream_ready(1)).concat();
+        assert!(
+          up.contains("\r\nx-b3: ctx\r\nx-envoy-internal: true\r\n"),
+          "the context goes in before the async client's own headers: {up}"
+        );
+        c.on_upstream_data(
+          1,
+          b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n",
+          false,
+        );
+      });
+      assert_eq!(
+        calls_of(&d, 2),
+        [
+          "child 2 of 1 \"check\" egress",
+          "sampled 2 false",
+          "inject 2 /check upstream=None",
+          "tag 2 ext_authz_http_status=Forbidden",
+          "tag 2 ext_authz_status=ext_authz_unauthorized",
+          "tag 2 http.protocol=HTTP/1.1",
+          "tag 2 upstream_address=10.0.0.1:80",
+          "tag 2 peer.address=10.0.0.1:80",
+          "tag 2 component=proxy",
+          "tag 2 upstream_cluster=auth",
+          "tag 2 upstream_cluster.name=auth",
+          "tag 2 http.status_code=403",
+          "tag 2 response_flags=-",
+          "finish 2",
+        ]
+      );
+    }
+
+    #[test]
+    fn a_callout_without_a_span_or_a_stream_without_one_has_none() {
+      // The filter asks for no span.
+      let mut c = spanned_with(Behavior::Callout, route_to("backend"), |_| {});
+      let mut d = with_tracer(FakeTracer::default());
+      crate::downstream::scoped(&mut d, || {
+        let request = String::from_utf8(calling_out("")).unwrap();
+        let request = request.replace("x-callout-span: check\r\n", "");
+        c.on_downstream_data(request.as_bytes(), false);
+        c.on_upstream_ready(1);
+      });
+      assert!(calls_of(&d, 2).is_empty(), "{:?}", calls(&d));
+
+      // The stream has no span: nothing traces it.
+      let (mut c, _) = connection(Behavior::Callout);
+      let mut d = with_tracer(FakeTracer::default());
+      crate::downstream::scoped(&mut d, || {
+        c.on_downstream_data(&calling_out(""), false);
+        let up = text(&c.on_upstream_ready(1)).concat();
+        assert!(up.starts_with("UP1:GET /check HTTP/1.1\r\n"), "{up}");
+      });
+      assert!(calls(&d).is_empty(), "{:?}", calls(&d));
+    }
+
+    #[test]
+    fn a_callout_that_fails_ends_its_span_as_the_async_client_s_router_answers() {
+      let ends = |extra: &str, fail: &dyn Fn(&mut Connection, Vec<Action>)| {
+        let mut c = spanned_with(Behavior::Callout, route_to("backend"), |_| {});
+        let mut d = with_tracer(FakeTracer::default());
+        crate::downstream::scoped(&mut d, || {
+          let actions = c.on_downstream_data(&calling_out(extra), false);
+          fail(&mut c, actions);
+        });
+        let calls = calls_of(&d, 2);
+        assert_eq!(
+          calls[.. 2],
+          [
+            "child 2 of 1 \"check\" egress",
+            "inject 2 /check upstream=None"
+          ],
+          "the stream's own decision stands"
+        );
+        calls
+          .into_iter()
+          .filter(|c| {
+            ["status", "flags", "error", "canceled", "finish"]
+              .iter()
+              .any(|t| c.contains(t))
+          })
+          .map(|c| c.split_once(" 2").unwrap().1.trim().to_string())
+          .collect::<Vec<_>>()
+          .join(", ")
+      };
+      const AUTHZ: &str = "x-callout-authz: 1\r\n";
+      assert_eq!(
+        ends(AUTHZ, &|c, _| {
+          c.on_upstream_host(1, host());
+          c.on_upstream_failure(1, UpstreamFailure::RemoteConnectionFailure, "refused");
+        }),
+        "ext_authz_http_status=Service Unavailable, ext_authz_status=ext_authz_unauthorized, \
+         http.status_code=503, response_flags=UF, error=true, ",
+        "the router's reply is the response the client of the service reads"
+      );
+      assert_eq!(
+        ends("", &|c, _| {
+          c.on_upstream_failure(1, UpstreamFailure::Overflow, "");
+        }),
+        "http.status_code=503, response_flags=UO, error=true, "
+      );
+      assert_eq!(
+        ends("", &|c, _| {
+          c.on_upstream_ready(1);
+          c.on_upstream_close(1);
+        }),
+        "http.status_code=503, response_flags=UC, error=true, "
+      );
+      assert_eq!(
+        ends(
+          "x-callout-authz: 1\r\nx-callout-timeout: 50\r\n",
+          &|c, actions| {
+            let token = actions
+              .iter()
+              .find_map(|a| match a {
+                Action::SetTimer { token, ms: 50 } => Some(*token),
+                _ => None,
+              })
+              .unwrap();
+            c.on_upstream_ready(1);
+            c.on_timer(token);
+          }
+        ),
+        "ext_authz_http_status=Gateway Timeout, ext_authz_status=ext_authz_unauthorized, \
+         http.status_code=504, response_flags=UT, error=true, "
+      );
+      // A close in the middle of the response's body resets the request, which has no response
+      // then.
+      assert_eq!(
+        ends(AUTHZ, &|c, _| {
+          c.on_upstream_ready(1);
+          c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n", false);
+          c.on_upstream_close(1);
+        }),
+        "error.reason=Reset, http.status_code=200, response_flags=UPE, "
+      );
+      // The stream ends with its connection, and cancels the request.
+      assert_eq!(
+        ends(AUTHZ, &|c, _| {
+          c.on_upstream_ready(1);
+          c.on_close();
+        }),
+        "canceled=true, http.status_code=0, response_flags=-, error=true, "
+      );
     }
 
     #[test]
@@ -22038,7 +22251,7 @@ content-length: 10
         ends(&|c| {
           c.on_upstream_failure(2, UpstreamFailure::ClusterNotFound, "");
         }),
-        "",
+        "2",
         "without the cluster there is no request, and its span is not reported"
       );
       // A reset before the response is answered with a 503, one after it resets the request.
