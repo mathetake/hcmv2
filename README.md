@@ -166,6 +166,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 
 | Filter | Name | Supports |
 |---|---|---|
+| API key auth | `envoy.filters.http.api_key_auth` | |
 | Basic auth | `envoy.filters.http.basic_auth` | |
 | Buffer | `envoy.filters.http.buffer` | |
 | CORS | `envoy.filters.http.cors` | |

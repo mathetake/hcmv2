@@ -2953,6 +2953,125 @@ fn basic_auth_cases() -> Vec<Case> {
   ]
 }
 
+/// The API key auth filter: keys in headers, query parameters and cookies, what a request that
+/// passes goes on with, and what a route has in place of the filter's.
+fn api_key_auth_cases() -> Vec<Case> {
+  let get = |path: &str, extra: &str| req(path, &format!("Host: ak.example.com\r\n{extra}"));
+  let with = |key: &str| get("/ak/x", &format!("x-api-key: {key}\r\n"));
+  vec![
+    (
+      "api_key_auth_header",
+      vec![
+        with("key-a"),
+        with("Bearer key-b"),
+        with("bearer key-a"),
+        with("key-c"),
+        with(""),
+        with("Bearer "),
+        get("/ak/x", ""),
+        get("/ak/x", "x-api-key: key-a\r\nx-api-key: other\r\n"),
+        get("/ak/x", "x-api-key: other\r\nx-api-key: key-a\r\n"),
+      ],
+    ),
+    (
+      "api_key_auth_query",
+      vec![
+        get("/ak/x?b=2&api_key=key-a&a=%41", ""),
+        get("/ak/x?b=1&api%5Fkey=key%2Db", ""),
+        get("/ak/x?api_key=key-a", ""),
+        get("/ak/x?api_key=x&api_key=key-a", ""),
+        get("/ak/x?api_key=", ""),
+        get("/ak/x?api_key", ""),
+        get("/ak/x?API_KEY=key-a", ""),
+        get("/ak/x?z=1&y&&x=%26%3D+&z=%7a&", "x-api-key: key-a\r\n"),
+      ],
+    ),
+    (
+      "api_key_auth_cookie",
+      vec![
+        get("/ak/x", "cookie: a=b; session=key-a; c=\"d\"\r\n"),
+        get("/ak/x", "cookie: session=key-b\r\n"),
+        get("/ak/x", "cookie: a=b\r\ncookie: session=\"key-a\"; e\r\n"),
+        get("/ak/x", "cookie: session=x; session=key-a\r\n"),
+        get("/ak/x", "cookie: session=\r\n"),
+        get("/ak/x", "cookie: Session=key-a\r\n"),
+        get("/ak/x", "x-api-key: key-a\r\ncookie:  a = b ;c;d=\"\r\n"),
+      ],
+    ),
+    (
+      "api_key_auth_sources_in_order",
+      vec![
+        get(
+          "/ak/x?api_key=other",
+          "x-api-key: key-a\r\ncookie: session=other\r\n",
+        ),
+        get(
+          "/ak/x?api_key=key-a",
+          "x-api-key: other\r\ncookie: session=key-a\r\n",
+        ),
+        get("/ak/x?api_key=", "x-api-key:\r\ncookie: session=key-b\r\n"),
+      ],
+    ),
+    (
+      "api_key_auth_client_header",
+      vec![
+        get(
+          "/ak/x",
+          "x-client: spoofed\r\nx-api-key: key-a\r\nx-client: again\r\n",
+        ),
+        get("/ak/x", "x-client: spoofed\r\nx-api-key: other\r\n"),
+        Step::new(b"HEAD /ak/x HTTP/1.1\r\nHost: ak.example.com\r\n\r\n"),
+        get(
+          "/ak/x",
+          "content-type: application/grpc\r\nte: trailers\r\n",
+        ),
+      ],
+    ),
+    (
+      "api_key_auth_route_clients",
+      vec![
+        get("/ak/clients", "x-api-key: key-b\r\n"),
+        get("/ak/clients", "x-api-key: key-a\r\n"),
+        get("/ak/clients", "x-api-key: other\r\n"),
+        get("/ak/clients", ""),
+        get(
+          "/ak/clients",
+          "x-api-key: key-a\r\ncontent-type: application/grpc\r\n",
+        ),
+      ],
+    ),
+    (
+      "api_key_auth_route_overrides",
+      vec![
+        get("/ak/route?k=key-c&a=1", "x-who: spoofed\r\n"),
+        get("/ak/route?k=key-a", ""),
+        get("/ak/route", "x-api-key: key-a\r\n"),
+        get("/ak/hide?b=2&a=1", "x-api-key: key-a\r\nx-client: kept\r\n"),
+        get("/ak/hide?api_key=key-b", "cookie: session=1; a=b\r\n"),
+      ],
+    ),
+    (
+      "api_key_auth_without_forwarding",
+      vec![
+        get("/ak/plain", "authorization: Bearer key-a\r\n"),
+        get("/ak/plain", "authorization: key-a\r\n"),
+        get("/ak/plain", "authorization: Basic key-a\r\n"),
+        get("/ak/plain", "x-api-key: key-a\r\n"),
+      ],
+    ),
+    (
+      "api_key_auth_nothing_configured",
+      vec![
+        get("/ak/empty", "x-api-key: key-a\r\n"),
+        get("/ak/empty/sources?k=key-c", ""),
+        get("/ak/empty/route?k=key-c", ""),
+        get("/ak/empty/route?k=key-a", ""),
+        get("/other", ""),
+      ],
+    ),
+  ]
+}
+
 fn csrf_cases() -> Vec<Case> {
   let send = |method: &str, path: &str, extra: &str| {
     Step::new(
@@ -4645,6 +4764,7 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
   cases.extend(health_check_cases());
   cases.extend(csrf_cases());
   cases.extend(basic_auth_cases());
+  cases.extend(api_key_auth_cases());
   cases.extend(jwt_authn_cases());
   cases.extend(grpc_web_cases());
   cases.extend(ext_proc_cases());

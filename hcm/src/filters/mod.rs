@@ -1,5 +1,6 @@
 //! The HTTP filters HCM v2 can run, by the type URL of their `typed_config`.
 
+pub mod api_key_auth;
 pub mod basic_auth;
 pub mod buffer;
 pub mod cors;
@@ -85,6 +86,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (dynamic_modules::TYPE_URL, |_, c| {
     dynamic_modules::new_factory(c)
   }),
+  (api_key_auth::TYPE_URL, api_key_auth::new_factory),
   (basic_auth::TYPE_URL, basic_auth::new_factory),
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
   (cors::TYPE_URL, cors::new_factory),
@@ -114,6 +116,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
     dynamic_modules::ROUTE_TYPE_URL,
     dynamic_modules::new_route_config,
   ),
+  (api_key_auth::ROUTE_TYPE_URL, api_key_auth::new_route_config),
   (basic_auth::ROUTE_TYPE_URL, basic_auth::new_route_config),
   (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
   (cors::ROUTE_TYPE_URL, cors::new_route_config),

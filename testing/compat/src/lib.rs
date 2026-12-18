@@ -2324,6 +2324,62 @@ const ROUTE_CONFIG: &str = r#"route_config:
           config: {}
     - match: {prefix: "/"}
       route: {cluster: backend}
+  - name: api_key_auth
+    domains: ["ak.example.com"]
+    routes:
+    - match: {prefix: "/ak/clients"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ak:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuthPerRoute
+          allowed_clients: [bob, carol]
+    - match: {prefix: "/ak/route"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ak:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuthPerRoute
+          credentials: [{key: key-c, client: carol}]
+          key_sources: [{query: k}]
+          forwarding: {header: X-Who}
+    - match: {prefix: "/ak/hide"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ak:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuthPerRoute
+          forwarding: {hide_credentials: true}
+    - match: {prefix: "/ak/plain"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ak_plain:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ak/empty/route"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ak_empty:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuthPerRoute
+          credentials: [{key: key-c, client: carol}]
+          key_sources: [{query: k}]
+    - match: {prefix: "/ak/empty/sources"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ak_empty:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuthPerRoute
+          key_sources: [{query: k}]
+    - match: {prefix: "/ak/empty"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ak_empty:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/ak/"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        ak:
+          "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+          config: {}
+    - match: {prefix: "/"}
+      route: {cluster: backend}
   - name: grpc_web
     domains: ["grpc-web.example.com"]
     typed_per_filter_config:
@@ -4202,6 +4258,28 @@ http_filters:
     authentication_header: X-Credential
     allow_missing: true
     realm: 'the "compat" \realm'
+- name: ak
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth
+    credentials:
+    - {{key: key-a, client: alice}}
+    - {{key: key-b, client: bob}}
+    key_sources:
+    - {{header: X-Api-Key}}
+    - {{query: api_key}}
+    - {{cookie: session}}
+    forwarding: {{header: X-Client, hide_credentials: true}}
+- name: ak_plain
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth
+    credentials: [{{key: key-a, client: alice}}]
+    key_sources: [{{header: authorization}}]
+- name: ak_empty
+  disabled: true
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.api_key_auth.v3.ApiKeyAuth
 - name: jwt
   disabled: true
   typed_config:
