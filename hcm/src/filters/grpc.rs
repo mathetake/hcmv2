@@ -146,6 +146,26 @@ impl GrpcClient {
     message: &[u8],
   ) -> Result<Call, HttpCalloutError> {
     let span = self.span(cb, path);
+    self.send_with(cb, path, message, span)
+  }
+
+  /// [`Self::send`] under `Tracing::NullSpan`: the call has no span.
+  pub(crate) fn send_untraced(
+    &self,
+    cb: &mut dyn FilterCallbacks,
+    path: &str,
+    message: &[u8],
+  ) -> Result<Call, HttpCalloutError> {
+    self.send_with(cb, path, message, None)
+  }
+
+  fn send_with(
+    &self,
+    cb: &mut dyn FilterCallbacks,
+    path: &str,
+    message: &[u8],
+    span: Option<Span>,
+  ) -> Result<Call, HttpCalloutError> {
     let mut callout = self.traced_request(cb, path, span.as_ref());
     callout.body = frame(message);
     let mut call = Call {
@@ -225,6 +245,11 @@ impl GrpcClient {
       span: None,
       retry: self.retry.clone(),
     }
+  }
+
+  /// How long a call waits for its answer; 0 waits without end.
+  pub(crate) fn timeout_ms(&self) -> u64 {
+    self.timeout_ms
   }
 
   /// A call of this client on the HTTP stream `stream_id`, without a span.

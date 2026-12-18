@@ -3353,6 +3353,24 @@ const ROUTE_CONFIG: &str = r#"route_config:
         rls:
           "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
           config: {}
+    - match: {prefix: "/gr/done"}
+      route: {cluster: backend}
+      typed_per_filter_config:
+        rls:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
+          rate_limits:
+          - actions:
+            - {request_headers: {header_name: ":path", descriptor_key: path}}
+            - {generic_key: {descriptor_value: request}}
+          - actions:
+            - {request_headers: {header_name: ":path", descriptor_key: path}}
+            - {generic_key: {descriptor_value: stream-done}}
+            apply_on_stream_done: true
+            hits_addend: {format: "%RESP(:status)%"}
+          - actions:
+            - {request_headers: {header_name: "x-cost-key", descriptor_key: cost}}
+            apply_on_stream_done: true
+            hits_addend: {format: "%REQ(x-cost)%"}
     - match: {prefix: "/gr/per-route/"}
       route: {cluster: backend}
       typed_per_filter_config:

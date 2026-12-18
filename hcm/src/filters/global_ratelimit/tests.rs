@@ -1331,3 +1331,84 @@ fn the_call_s_span_says_whether_the_request_is_over_the_limit() {
   );
   assert_eq!(ends(&|_, _| {}), "tag 2 status=canceled, finish 2");
 }
+
+/// A rate limit of `limit` that applies once the stream is done, whose cost is the response's
+/// `x-tokens`.
+fn on_stream_done(limit: Limit) -> Limit {
+  with(|r: &mut Limit| {
+    *r = limit;
+    r.apply_on_stream_done = true;
+    r.hits_addend = Some(with(|h: &mut HitsAddend| {
+      h.format = "%RESP(x-tokens)%".to_string()
+    }));
+  })
+}
+
+#[test]
+fn sends_the_descriptors_of_the_stream_done_on_a_call_that_outlives_it() {
+  let limits = || vec![generic("req"), on_stream_done(header("x-user", "user"))];
+  let mut f = filter(|c| c.rate_limits = limits());
+  let mut cb = stream();
+  assert_eq!(
+    f.on_request_headers(&mut cb, true),
+    HeadersStatus::StopIteration
+  );
+  assert_eq!(cb.callouts.len(), 1);
+  assert_eq!(
+    entries(&sent(&cb, 1)),
+    vec![vec![("generic_key".to_string(), "req".to_string())]]
+  );
+  answer(&mut *f, &mut cb, 1, &response(Code::Ok, |_| {}));
+  cb.response_headers = Some(map(&[(":status", "200"), ("x-tokens", "7")]));
+  f.on_response_headers(&mut cb, true);
+  f.on_stream_complete(&mut cb);
+  assert_eq!(cb.callouts.len(), 2);
+  let done = sent(&cb, 2);
+  assert_eq!(done.domain, "d");
+  assert_eq!(
+    entries(&done),
+    vec![vec![("user".to_string(), "u1".to_string())]]
+  );
+  assert_eq!(done.descriptors[0].hits_addend.as_ref().unwrap().value, 7);
+  // The call is left to end on its own, within the client's timeout.
+  let detached: Vec<_> = cb
+    .detached_streams
+    .iter()
+    .map(|(id, ms, _)| (*id, *ms))
+    .collect();
+  assert_eq!(detached, vec![(2, 20)]);
+
+  // Without a call still going: a call still going is cancelled.
+  let mut f = filter(|c| c.rate_limits = limits());
+  let mut cb = stream();
+  f.on_request_headers(&mut cb, true);
+  f.on_stream_complete(&mut cb);
+  assert_eq!(cb.callouts.len(), 1);
+  assert!(cb.detached_streams.is_empty());
+
+  // Only descriptors of the stream done: the request goes on at once.
+  let mut f = filter(|c| c.rate_limits = vec![on_stream_done(header("x-user", "user"))]);
+  let mut cb = stream();
+  assert_eq!(f.on_request_headers(&mut cb, true), HeadersStatus::Continue);
+  assert!(cb.callouts.is_empty());
+  cb.response_headers = Some(map(&[(":status", "200"), ("x-tokens", "3")]));
+  f.on_stream_complete(&mut cb);
+  assert_eq!(cb.callouts.len(), 1);
+  // A cost that is not a number drops the descriptor, and a call with none is not made.
+  let mut f = filter(|c| c.rate_limits = vec![on_stream_done(header("x-user", "user"))]);
+  let mut cb = stream();
+  f.on_request_headers(&mut cb, true);
+  cb.response_headers = Some(map(&[(":status", "200"), ("x-tokens", "many")]));
+  f.on_stream_complete(&mut cb);
+  assert!(cb.callouts.is_empty());
+
+  // Not for a request the filter does not limit.
+  let mut f = filter(|c| {
+    c.rate_limits = vec![on_stream_done(header("x-user", "user"))];
+    c.request_type = "internal".to_string();
+  });
+  let mut cb = stream();
+  f.on_request_headers(&mut cb, true);
+  f.on_stream_complete(&mut cb);
+  assert!(cb.callouts.is_empty());
+}

@@ -2675,6 +2675,15 @@ fn global_ratelimit_cases() -> Vec<Case> {
         get("/gr/per-route/ok", ""),
       ],
     ),
+    // The descriptors of the stream done go to the service once the response is out, over the
+    // limit too.
+    (
+      "global_ratelimit_on_stream_done",
+      vec![
+        get("/gr/done", "x-cost-key: k\r\nx-cost: 4\r\n").wait(Duration::from_millis(200)),
+        get("/gr/done/over", "").wait(Duration::from_millis(200)),
+      ],
+    ),
     (
       "global_ratelimit_over",
       vec![

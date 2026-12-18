@@ -390,6 +390,7 @@ impl HttpFilterFactory for Factory {
       cluster: None,
       descriptors: Vec::new(),
       response_headers: None,
+      populated: None,
     })
   }
 }
@@ -627,7 +628,14 @@ struct Filter {
   descriptors: Vec<Descriptor>,
   /// What the response gets: the service's headers, then this filter's.
   response_headers: Option<HeaderMap>,
+  /// The route's configurations, most specific first, and the domain, of the request's
+  /// descriptors: those of the stream's are the same, as Envoy keeps the route.
+  populated: Option<(Vec<RouteConfig>, String)>,
 }
+
+/// How long a call of descriptors that apply once the stream is done may outlive the stream, when
+/// its client waits without end.
+const STREAM_DONE_CALL_MS: u64 = 3_600_000;
 
 impl Filter {
   /// `initiateCall`.
@@ -641,7 +649,7 @@ impl Filter {
       RequestType::Internal if !internal => return,
       _ => {},
     }
-    let Some((domain, descriptors)) = self.populate(cb) else {
+    let Some((domain, descriptors)) = self.populate(cb, false) else {
       return;
     };
     self.descriptors = descriptors;
@@ -658,26 +666,38 @@ impl Filter {
     self.initiating_call = false;
   }
 
-  /// `populateRateLimitDescriptors` on the request, with the domain of the most specific route
-  /// configuration, else the filter's. None without a route that forwards to a cluster that exists.
-  fn populate(&mut self, cb: &mut dyn FilterCallbacks) -> Option<(String, Vec<Descriptor>)> {
-    let cluster = cb.cluster_name()?.to_string();
-    if !crate::downstream::cluster_exists(&cluster) {
-      return None;
+  /// `populateRateLimitDescriptors`, with the domain of the most specific route configuration,
+  /// else the filter's: on the request, which picks the route, or once the stream is done, with
+  /// the route the request had and the response's headers. None without a route that forwards to
+  /// a cluster that exists.
+  fn populate(
+    &mut self,
+    cb: &mut dyn FilterCallbacks,
+    on_stream_done: bool,
+  ) -> Option<(String, Vec<Descriptor>)> {
+    if !on_stream_done {
+      let cluster = cb.cluster_name()?.to_string();
+      if !crate::downstream::cluster_exists(&cluster) {
+        return None;
+      }
+      self.cluster = Some(cluster);
+      let mut routes = cb.route_configs();
+      routes.retain(|r| r.is::<PerRoute>());
+      routes.reverse();
+      let domain = match routes.first().and_then(|r| r.downcast_ref::<PerRoute>()) {
+        Some(r) if !r.domain.is_empty() => r.domain.clone(),
+        _ => self.config.domain.clone(),
+      };
+      self.populated = Some((routes, domain));
     }
-    self.cluster = Some(cluster.clone());
-    let mut routes = cb.route_configs();
-    routes.retain(|r| r.is::<PerRoute>());
-    routes.reverse();
+    let cluster = self.cluster.clone()?;
+    let (routes, domain) = self.populated.as_ref()?;
     let per_route: Vec<&PerRoute> = routes
       .iter()
       .filter_map(|r| r.downcast_ref::<PerRoute>())
       .collect();
     let config = &*self.config;
-    let domain = match per_route.first() {
-      Some(r) if !r.domain.is_empty() => r.domain.clone(),
-      _ => config.domain.clone(),
-    };
+    let domain = domain.clone();
     let option = per_route
       .iter()
       .map(|r| r.override_option)
@@ -687,7 +707,9 @@ impl Filter {
     let headers = cb.headers(HeaderKind::RequestHeaders)?;
     let request = Request {
       headers,
-      response_headers: None,
+      response_headers: cb
+        .headers(HeaderKind::ResponseHeaders)
+        .filter(|_| on_stream_done),
       info: cb.stream_info().unwrap_or_default(),
       cluster: Some(&cluster),
       route_metadata: cb.route_metadata(),
@@ -699,14 +721,35 @@ impl Filter {
     let levels = if all_levels { per_route.len() } else { 1 };
     for r in per_route.iter().take(levels) {
       if !r.rate_limits.is_empty() {
-        out.extend(r.rate_limits.populate(&request, false));
+        out.extend(r.rate_limits.populate(&request, on_stream_done));
         populated = true;
       }
     }
     if (!populated || all_levels) && !config.rate_limits.is_empty() {
-      out.extend(config.rate_limits.populate(&request, false));
+      out.extend(config.rate_limits.populate(&request, on_stream_done));
     }
     Some((domain, out))
+  }
+
+  /// `onDestroy`, unless a call is still going: the descriptors that apply once the stream is done
+  /// go to the service on a call of their own, which outlives the stream and whose answer nothing
+  /// waits for.
+  fn limit_on_stream_done(&mut self, cb: &mut dyn FilterCallbacks) {
+    let Some((domain, descriptors)) = self.populate(cb, true) else {
+      return;
+    };
+    if descriptors.is_empty() {
+      return;
+    }
+    let message = request_message(&domain, &descriptors, hits_addend(cb));
+    let client = &self.config.client;
+    if let Ok(call) = client.send_untraced(cb, SHOULD_RATE_LIMIT, &message) {
+      let ms = match client.timeout_ms() {
+        0 => STREAM_DONE_CALL_MS,
+        ms => ms,
+      };
+      cb.detach_http_stream(call.stream_id, ms, None);
+    }
   }
 
   /// `Filter::complete`.
@@ -931,6 +974,14 @@ impl HttpFilter for Filter {
   fn on_http_stream_reset(&mut self, cb: &mut dyn FilterCallbacks, stream_id: u64) {
     let outcome = self.grpc_call(stream_id).map(grpc::Call::reset);
     self.grpc_done(cb, outcome);
+  }
+
+  fn on_stream_complete(&mut self, cb: &mut dyn FilterCallbacks) {
+    if self.state == State::Calling {
+      self.state = State::Complete;
+      return;
+    }
+    self.limit_on_stream_done(cb);
   }
 }
 
