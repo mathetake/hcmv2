@@ -236,3 +236,9 @@ ENVOY_BIN=/path/to/envoy-static cargo test -p hcm_v2_compat
 `COMPAT_CASE=<name>` runs one case and `COMPAT_VERBOSE=1` prints what each side saw. Runs of
 `COMPAT_CHUNK` cases (4) each get an Envoy of their own, and `COMPAT_JOBS` of them (half the
 CPUs, at most 48) run at once.
+
+`hcm/fuzz` has cargo-fuzz targets for the codecs and the gRPC-JSON transcoder:
+
+```sh
+cd hcm && cargo +nightly fuzz run -O http2_server
+```

@@ -1237,3 +1237,122 @@ impl HttpFilter for Filter {
     self.stats.response_buffer_bytes.sub(response as u64);
   }
 }
+
+/// What the fuzz targets of `hcm/fuzz` drive: requests and responses of the compat suite's
+/// `hcmv2.test.Library`, transcoded by each of a few configurations.
+#[cfg(fuzzing)]
+pub mod fuzzing {
+  use super::*;
+  use std::sync::LazyLock;
+
+  const LIBRARY: &[u8] = include_bytes!("../../../testing/compat/transcoder/library.pb");
+
+  static CONFIGS: LazyLock<Vec<Config>> = LazyLock::new(|| {
+    let base = || {
+      let mut c = GrpcJsonTranscoder::default();
+      c.services = vec!["hcmv2.test.Library".to_string()];
+      c.descriptor_set = Some(DescriptorSet::ProtoDescriptorBin(LIBRARY.to_vec()));
+      c.convert_grpc_status = true;
+      c
+    };
+    let plain = base();
+    let mut options = base();
+    let mut print = api::grpc_json_transcoder::PrintOptions::default();
+    print.add_whitespace = true;
+    print.always_print_primitive_fields = true;
+    print.always_print_enums_as_ints = true;
+    print.preserve_proto_field_names = true;
+    print.stream_newline_delimited = true;
+    options.print_options = Some(print);
+    options.auto_mapping = true;
+    options.url_unescape_spec = 2;
+    options.query_param_unescape_plus = true;
+    options.match_unregistered_custom_verb = true;
+    options.case_insensitive_enum_parsing = true;
+    options.capture_unknown_query_parameters = true;
+    let mut sse = base();
+    let mut print = api::grpc_json_transcoder::PrintOptions::default();
+    print.stream_sse_style_delimited = true;
+    sse.print_options = Some(print);
+    sse.ignore_unknown_query_parameters = true;
+    [plain, options, sse]
+      .iter()
+      .map(|c| Config::new(c).expect("the fuzzing configurations are valid"))
+      .collect()
+  });
+
+  const METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "PURGE"];
+
+  /// The transcoder `data` asks for, and the rest of it: its first byte picks the configuration
+  /// and the method, and the path ends at the first NUL.
+  fn transcoder(data: &[u8]) -> Option<(&'static Config, Transcoder, &[u8], u8)> {
+    let (&pick, rest) = data.split_first()?;
+    let config = &CONFIGS[usize::from(pick) % CONFIGS.len()];
+    let method = METHODS[usize::from(pick / 3) % METHODS.len()];
+    let (path, rest) = match rest.iter().position(|&b| b == 0) {
+      Some(i) => (&rest[.. i], &rest[i + 1 ..]),
+      None => (rest, &[][..]),
+    };
+    let mut h = HeaderMap::default();
+    h.add(b":method", method.as_bytes());
+    h.add(b":path", path);
+    let t = config.create(&h).ok()?;
+    Some((config, t, rest, pick))
+  }
+
+  /// A request: its body is the rest, in chunks split at each 0xff.
+  pub fn request(data: &[u8]) {
+    let Some((_, mut t, body, _)) = transcoder(data) else {
+      return;
+    };
+    if t.info.request_type_is_http_body {
+      let _ = http_body_envelope(
+        &t.info.request_body_field_path,
+        body,
+        body.len(),
+        &t.unknown,
+      );
+      return;
+    }
+    let Some(r) = t.request.as_mut() else {
+      return;
+    };
+    for chunk in body.split(|&b| b == 0xff) {
+      r.add(chunk);
+      let _ = r.translate();
+      if r.status().is_some() {
+        return;
+      }
+    }
+    r.finish();
+    let _ = r.translate();
+  }
+
+  /// The response to a request: the gRPC frames of the rest, in chunks split at each 0xfe.
+  pub fn response(data: &[u8]) {
+    let Some((config, mut t, frames, pick)) = transcoder(data) else {
+      return;
+    };
+    let mut decoder = FrameDecoder::default();
+    for chunk in frames.split(|&b| b == 0xfe) {
+      if t.info.response_type_is_http_body {
+        let path: Vec<u32> = t
+          .info
+          .response_body_field_path
+          .iter()
+          .map(|f| f.number)
+          .collect();
+        for message in decoder.decode(chunk).0 {
+          let _ = response::http_body(&message, &path);
+        }
+        continue;
+      }
+      t.response.add(chunk);
+      let _ = t.response.translate(&config.pool);
+    }
+    if pick & 0x80 != 0 {
+      t.response.finish();
+      let _ = t.response.translate(&config.pool);
+    }
+  }
+}

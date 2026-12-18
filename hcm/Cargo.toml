@@ -35,6 +35,9 @@ pprof = { workspace = true, optional = true }
 # Samples the whole process while it runs under `HCM_PPROF`; see `profile.rs`.
 profile = ["dep:pprof"]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [dev-dependencies]
 hcm_v2_mmdb = { path = "../testing/mmdb" }
 h2 = { workspace = true }

@@ -1,0 +1,51 @@
+[package]
+name = "hcm_v2_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hcm_v2 = { path = ".." }
+
+# Built by cargo-fuzz on its own, with sanitizers the workspace's builds do not have.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "transcoder_request"
+path = "fuzz_targets/transcoder_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transcoder_response"
+path = "fuzz_targets/transcoder_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http1_server"
+path = "fuzz_targets/http1_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http2_server"
+path = "fuzz_targets/http2_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upstream"
+path = "fuzz_targets/upstream.rs"
+test = false
+doc = false
+bench = false

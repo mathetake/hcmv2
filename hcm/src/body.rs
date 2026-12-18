@@ -1167,6 +1167,11 @@ impl PartialEq<Vec<u8>> for Body {
   }
 }
 
+/// Fuzz targets run without Envoy, which defines this.
+#[cfg(fuzzing)]
+#[no_mangle]
+extern "C" fn envoy_dynamic_module_callback_network_slice_release(_: *mut std::ffi::c_void) {}
+
 #[cfg(test)]
 pub(crate) mod tests {
   use super::*;
