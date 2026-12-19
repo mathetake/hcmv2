@@ -1857,7 +1857,20 @@ fn sds_file(value: Option<&str>) -> String {
 /// The route configuration of both listeners. `x-route` on the upstream request names the route
 /// a request took.
 /// The descriptor set of `hcmv2.test.Library`, the gRPC-JSON transcoder's service.
-const TRANSCODER_DESCRIPTOR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/transcoder/library.pb");
+/// The transcoder's descriptor set: the file in the source tree, or a copy of it written out once
+/// where the source tree is not, as on a machine the bench was copied to.
+fn transcoder_descriptor() -> &'static str {
+  static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+  PATH.get_or_init(|| {
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/transcoder/library.pb");
+    if std::path::Path::new(source).exists() {
+      return source.to_string();
+    }
+    let path = std::env::temp_dir().join(format!("hcm_v2_compat_{}.pb", std::process::id()));
+    std::fs::write(&path, include_bytes!("../transcoder/library.pb")).unwrap();
+    path.to_string_lossy().into_owned()
+  })
+}
 
 const ROUTE_CONFIG: &str = r#"route_config:
   validate_clusters: false
@@ -4598,7 +4611,7 @@ http_filters:
   let mut route_config = if routes.is_empty() {
     ROUTE_CONFIG
       .replace("RECORDER_MODULE", recorder)
-      .replace("TRANSCODER_DESCRIPTOR", TRANSCODER_DESCRIPTOR)
+      .replace("TRANSCODER_DESCRIPTOR", transcoder_descriptor())
       .replace("OUTLIER_CLUSTER", &format!("outlier_{stat_prefix}"))
   } else {
     routes.to_string()
@@ -4632,7 +4645,7 @@ http_filters:
   let access_logs = access_logs.replace("ACCESS_LOG", access_log);
   let access_log_format = ACCESS_LOG_FORMAT;
   let upstream_log_format = UPSTREAM_LOG_FORMAT;
-  let transcoder_descriptor = TRANSCODER_DESCRIPTOR;
+  let transcoder_descriptor = transcoder_descriptor();
   let yaml = format!(
     r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
 stat_prefix: {stat_prefix}
