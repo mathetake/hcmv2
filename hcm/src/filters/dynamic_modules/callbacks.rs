@@ -38,10 +38,10 @@ use std::sync::{Arc, Weak};
 /// `envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest`.
 const CANNOT_CREATE_REQUEST: u32 = 4;
 
-type ModuleBuffer = abi::envoy_dynamic_module_type_module_buffer;
-type EnvoyBuffer = abi::envoy_dynamic_module_type_envoy_buffer;
+pub(super) type ModuleBuffer = abi::envoy_dynamic_module_type_module_buffer;
+pub(super) type EnvoyBuffer = abi::envoy_dynamic_module_type_envoy_buffer;
 
-const NULL_BUFFER: EnvoyBuffer = EnvoyBuffer {
+pub(super) const NULL_BUFFER: EnvoyBuffer = EnvoyBuffer {
   ptr: std::ptr::null(),
   length: 0,
 };
@@ -73,7 +73,7 @@ fn sending(filter_envoy_ptr: *mut c_void, f: impl FnOnce(&mut dyn FilterCallback
   }
 }
 
-fn header_kind(header_type: u32) -> Option<HeaderKind> {
+pub(super) fn header_kind(header_type: u32) -> Option<HeaderKind> {
   match header_type {
     0 => Some(HeaderKind::RequestHeaders),
     1 => Some(HeaderKind::RequestTrailers),
@@ -160,7 +160,7 @@ unsafe fn header_map(
 
 /// # Safety
 /// `b` must be null or point at `b.length` readable bytes.
-unsafe fn bytes<'a>(b: ModuleBuffer) -> &'a [u8] {
+pub(super) unsafe fn bytes<'a>(b: ModuleBuffer) -> &'a [u8] {
   if b.ptr.is_null() || b.length == 0 {
     &[]
   } else {
@@ -168,7 +168,7 @@ unsafe fn bytes<'a>(b: ModuleBuffer) -> &'a [u8] {
   }
 }
 
-fn envoy_buffer(v: &[u8]) -> EnvoyBuffer {
+pub(super) fn envoy_buffer(v: &[u8]) -> EnvoyBuffer {
   EnvoyBuffer {
     ptr: v.as_ptr() as *const c_char,
     length: v.len(),

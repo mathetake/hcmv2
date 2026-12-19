@@ -293,10 +293,32 @@ fn masked_request_id(id: &str) -> String {
 }
 
 unsafe fn attributes(cb: &Callbacks, envoy: *mut c_void) -> String {
+  let getters = Getters {
+    string: cb.get_attribute_string,
+    int: cb.get_attribute_int,
+    boolean: cb.get_attribute_bool,
+    header: cb.get_header,
+  };
+  attributes_of(&getters, envoy)
+}
+
+/// The attribute getters and the header getter of an HTTP filter or of a formatter.
+struct Getters {
+  string: unsafe extern "C" fn(*mut c_void, u32, *mut Buffer) -> bool,
+  int: unsafe extern "C" fn(*mut c_void, u32, *mut u64) -> bool,
+  boolean: unsafe extern "C" fn(*mut c_void, u32, *mut bool) -> bool,
+  header: unsafe extern "C" fn(*mut c_void, u32, Buffer, *mut Buffer, usize, *mut usize) -> bool,
+}
+
+/// [`attributes`], with the getters of `cb`.
+///
+/// # Safety
+/// `envoy` is valid for the getters.
+unsafe fn attributes_of(cb: &Getters, envoy: *mut c_void) -> String {
   let mut shown = Vec::new();
   for id in 0 ..= LAST_ATTRIBUTE {
     let mut s = Buffer::NULL;
-    if (cb.get_attribute_string)(envoy, id, &mut s) {
+    if (cb.string)(envoy, id, &mut s) {
       let mut v = String::from_utf8_lossy(s.bytes()).into_owned();
       if id == REQUEST_ID {
         v = masked_request_id(&v);
@@ -308,10 +330,10 @@ unsafe fn attributes(cb: &Callbacks, envoy: *mut c_void) -> String {
       shown.push(format!("{id}={v}"));
     }
     let mut n = 0;
-    if (cb.get_attribute_int)(envoy, id, &mut n) {
+    if (cb.int)(envoy, id, &mut n) {
       if id == RESPONSE_TOTAL_SIZE {
         let mut time = Buffer::NULL;
-        if (cb.get_header)(
+        if (cb.header)(
           envoy,
           RESPONSE_HEADERS,
           Buffer::of(b"x-envoy-upstream-service-time"),
@@ -330,7 +352,7 @@ unsafe fn attributes(cb: &Callbacks, envoy: *mut c_void) -> String {
       shown.push(format!("{id}#{v}"));
     }
     let mut b = false;
-    if (cb.get_attribute_bool)(envoy, id, &mut b) {
+    if (cb.boolean)(envoy, id, &mut b) {
       shown.push(format!("{id}?{b}"));
     }
   }
@@ -1849,6 +1871,205 @@ impl Recorder {
   }
 }
 
+/// The formatter callbacks a module imports.
+pub struct FormatterCallbacks {
+  pub get_headers_size: unsafe extern "C" fn(*mut c_void, u32) -> usize,
+  pub get_headers: unsafe extern "C" fn(*mut c_void, u32, *mut Header) -> bool,
+  pub get_header_value:
+    unsafe extern "C" fn(*mut c_void, u32, Buffer, *mut Buffer, usize, *mut usize) -> bool,
+  pub get_attribute_string: unsafe extern "C" fn(*mut c_void, u32, *mut Buffer) -> bool,
+  pub get_attribute_int: unsafe extern "C" fn(*mut c_void, u32, *mut u64) -> bool,
+  pub get_attribute_bool: unsafe extern "C" fn(*mut c_void, u32, *mut bool) -> bool,
+  pub get_dynamic_metadata: unsafe extern "C" fn(*mut c_void, Buffer, Buffer, *mut Buffer) -> bool,
+  pub get_local_reply_body: unsafe extern "C" fn(*mut c_void, *mut Buffer) -> bool,
+  pub get_access_log_type: unsafe extern "C" fn(*mut c_void) -> u32,
+}
+
+/// The recorder's formatter: its name and configuration.
+struct FormatterConfig {
+  name: String,
+  config: String,
+}
+
+/// A command of the recorder's formatter: `%RECORDER(what)%`, or `%HOSTNAME%`, which it takes
+/// from the built-in commands.
+struct FormatterCommand {
+  config: *const FormatterConfig,
+  command: String,
+  arg: String,
+  max_length: Option<usize>,
+}
+
+thread_local! {
+  /// What the last format on this thread gave, which lives until the next.
+  static FORMATTED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn formatter_config_new(name: &[u8], config: &[u8]) -> *const c_void {
+  Box::into_raw(Box::new(FormatterConfig {
+    name: String::from_utf8_lossy(name).into_owned(),
+    config: String::from_utf8_lossy(config).into_owned(),
+  })) as *const c_void
+}
+
+/// # Safety
+/// `config` is one [`formatter_config_new`] made.
+pub unsafe fn formatter_config_destroy(config: *const c_void) {
+  drop(Box::from_raw(config as *mut FormatterConfig));
+}
+
+/// # Safety
+/// `config` is one [`formatter_config_new`] made.
+pub unsafe fn formatter_parse(
+  config: *const c_void,
+  command: &[u8],
+  arg: &[u8],
+  max_length: Option<usize>,
+) -> *const c_void {
+  if command != b"RECORDER" && command != b"HOSTNAME" {
+    return std::ptr::null();
+  }
+  Box::into_raw(Box::new(FormatterCommand {
+    config: config as *const FormatterConfig,
+    command: String::from_utf8_lossy(command).into_owned(),
+    arg: String::from_utf8_lossy(arg).into_owned(),
+    max_length,
+  })) as *const c_void
+}
+
+/// # Safety
+/// `provider` is one [`formatter_parse`] made.
+pub unsafe fn formatter_provider_destroy(provider: *const c_void) {
+  drop(Box::from_raw(provider as *mut FormatterCommand));
+}
+
+/// The value of a command: `%HOSTNAME%` is `recorder-host`, and of `%RECORDER(what)%`, `what` is
+/// empty for the formatter's name and configuration, `attributes` for every attribute,
+/// `header:NAME` for each value of the request header and their count, `headers` for the size
+/// of each header map and the request's header names, `metadata:FILTER:PATH` for a string of
+/// dynamic metadata, `local` for the local reply's body, `type` for the access log type, `none`
+/// for no value, `empty` for an empty one, and `digits` for digits cut at the maximum length.
+///
+/// # Safety
+/// `provider` is one [`formatter_parse`] made, and `ctx` the context of the running format.
+pub unsafe fn formatter_format(
+  cb: &FormatterCallbacks,
+  provider: *const c_void,
+  ctx: *mut c_void,
+  result: *mut Buffer,
+) -> bool {
+  let command = &*(provider as *const FormatterCommand);
+  let config = &*command.config;
+  let text = |b: &Buffer| String::from_utf8_lossy(b.bytes()).into_owned();
+  let value: Option<String> = if command.command == "HOSTNAME" {
+    Some("recorder-host".to_string())
+  } else {
+    let (what, rest) = command.arg.split_once(':').unwrap_or((&command.arg, ""));
+    match what {
+      "" => Some(format!("{}={}", config.name, config.config)),
+      "attributes" => {
+        let getters = Getters {
+          string: cb.get_attribute_string,
+          int: cb.get_attribute_int,
+          boolean: cb.get_attribute_bool,
+          header: cb.get_header_value,
+        };
+        Some(attributes_of(&getters, ctx))
+      },
+      "header" => {
+        let mut values = Vec::new();
+        let mut count = 0;
+        let mut v = Buffer::NULL;
+        while (cb.get_header_value)(
+          ctx,
+          REQUEST_HEADERS,
+          Buffer::of(rest.as_bytes()),
+          &mut v,
+          values.len(),
+          &mut count,
+        ) {
+          values.push(text(&v));
+        }
+        Some(format!("{}({count})", values.join(",")))
+      },
+      "headers" => {
+        let sizes: Vec<String> = [
+          REQUEST_HEADERS,
+          REQUEST_TRAILERS,
+          RESPONSE_HEADERS,
+          RESPONSE_TRAILERS,
+        ]
+        .iter()
+        .map(|t| (cb.get_headers_size)(ctx, *t).to_string())
+        .collect();
+        let n = (cb.get_headers_size)(ctx, REQUEST_HEADERS);
+        let mut headers: Vec<Header> = (0 .. n)
+          .map(|_| Header {
+            key_ptr: std::ptr::null(),
+            key_length: 0,
+            value_ptr: std::ptr::null(),
+            value_length: 0,
+          })
+          .collect();
+        let names = if (cb.get_headers)(ctx, REQUEST_HEADERS, headers.as_mut_ptr()) {
+          headers
+            .iter()
+            .map(|h| {
+              String::from_utf8_lossy(
+                Buffer {
+                  ptr: h.key_ptr,
+                  length: h.key_length,
+                }
+                .bytes(),
+              )
+              .into_owned()
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+        } else {
+          "-".to_string()
+        };
+        Some(format!("{} {names}", sizes.join("/")))
+      },
+      "metadata" => {
+        let (filter, path) = rest.split_once(':').unwrap_or((rest, ""));
+        let mut v = Buffer::NULL;
+        (cb.get_dynamic_metadata)(
+          ctx,
+          Buffer::of(filter.as_bytes()),
+          Buffer::of(path.as_bytes()),
+          &mut v,
+        )
+        .then(|| text(&v))
+      },
+      "local" => {
+        let mut v = Buffer::NULL;
+        (cb.get_local_reply_body)(ctx, &mut v).then(|| text(&v))
+      },
+      "type" => Some((cb.get_access_log_type)(ctx).to_string()),
+      "none" => None,
+      "empty" => Some(String::new()),
+      "digits" => {
+        let mut d = "0123456789".to_string();
+        d.truncate(command.max_length.unwrap_or(d.len()));
+        Some(d)
+      },
+      _ => Some(format!("unknown:{}", command.arg)),
+    }
+  };
+  let Some(value) = value else {
+    return false;
+  };
+  FORMATTED.with(|f| {
+    let mut f = f.borrow_mut();
+    *f = value.into_bytes();
+    if !result.is_null() {
+      *result = Buffer::of(&f);
+    }
+  });
+  true
+}
+
 /// Exports the recorder's hooks and imports its callbacks with names starting with `$prefix`, for
 /// example `"envoy_dynamic_module_"` or `"envoy_dynamic_module_v2_"`.
 #[macro_export]
@@ -2371,6 +2592,87 @@ macro_rules! export_recorder {
       #[export_name = concat!($prefix, "on_program_init")]
       pub extern "C" fn program_init() -> *const c_char {
         $crate::ABI_VERSION.as_ptr() as *const c_char
+      }
+
+      extern "C" {
+        #[link_name = concat!($prefix, "callback_formatter_get_headers_size")]
+        fn formatter_get_headers_size(ctx: *mut c_void, header_type: u32) -> usize;
+        #[link_name = concat!($prefix, "callback_formatter_get_headers")]
+        fn formatter_get_headers(ctx: *mut c_void, header_type: u32, result: *mut Header) -> bool;
+        #[link_name = concat!($prefix, "callback_formatter_get_header_value")]
+        fn formatter_get_header_value(
+          ctx: *mut c_void,
+          header_type: u32,
+          key: Buffer,
+          result: *mut Buffer,
+          index: usize,
+          count: *mut usize,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_formatter_get_attribute_string")]
+        fn formatter_get_attribute_string(ctx: *mut c_void, id: u32, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_formatter_get_attribute_int")]
+        fn formatter_get_attribute_int(ctx: *mut c_void, id: u32, result: *mut u64) -> bool;
+        #[link_name = concat!($prefix, "callback_formatter_get_attribute_bool")]
+        fn formatter_get_attribute_bool(ctx: *mut c_void, id: u32, result: *mut bool) -> bool;
+        #[link_name = concat!($prefix, "callback_formatter_get_dynamic_metadata")]
+        fn formatter_get_dynamic_metadata(
+          ctx: *mut c_void,
+          filter: Buffer,
+          path: Buffer,
+          result: *mut Buffer,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_formatter_get_local_reply_body")]
+        fn formatter_get_local_reply_body(ctx: *mut c_void, result: *mut Buffer) -> bool;
+        #[link_name = concat!($prefix, "callback_formatter_get_access_log_type")]
+        fn formatter_get_access_log_type(ctx: *mut c_void) -> u32;
+      }
+
+      static FORMATTER: $crate::FormatterCallbacks = $crate::FormatterCallbacks {
+        get_headers_size: formatter_get_headers_size,
+        get_headers: formatter_get_headers,
+        get_header_value: formatter_get_header_value,
+        get_attribute_string: formatter_get_attribute_string,
+        get_attribute_int: formatter_get_attribute_int,
+        get_attribute_bool: formatter_get_attribute_bool,
+        get_dynamic_metadata: formatter_get_dynamic_metadata,
+        get_local_reply_body: formatter_get_local_reply_body,
+        get_access_log_type: formatter_get_access_log_type,
+      };
+
+      #[export_name = concat!($prefix, "on_formatter_config_new")]
+      pub unsafe extern "C" fn formatter_config_new(
+        _envoy: *mut c_void,
+        name: Buffer,
+        config: Buffer,
+      ) -> *const c_void {
+        $crate::formatter_config_new(name.bytes(), config.bytes())
+      }
+      #[export_name = concat!($prefix, "on_formatter_config_destroy")]
+      pub unsafe extern "C" fn formatter_config_destroy(config: *const c_void) {
+        $crate::formatter_config_destroy(config)
+      }
+      #[export_name = concat!($prefix, "on_formatter_parse")]
+      pub unsafe extern "C" fn formatter_parse(
+        config: *const c_void,
+        command: Buffer,
+        arg: Buffer,
+        has_max_length: bool,
+        max_length: usize,
+      ) -> *const c_void {
+        let max_length = has_max_length.then_some(max_length);
+        $crate::formatter_parse(config, command.bytes(), arg.bytes(), max_length)
+      }
+      #[export_name = concat!($prefix, "on_formatter_provider_destroy")]
+      pub unsafe extern "C" fn formatter_provider_destroy(provider: *const c_void) {
+        $crate::formatter_provider_destroy(provider)
+      }
+      #[export_name = concat!($prefix, "on_formatter_format")]
+      pub unsafe extern "C" fn formatter_format(
+        provider: *const c_void,
+        ctx: *mut c_void,
+        result: *mut Buffer,
+      ) -> bool {
+        $crate::formatter_format(&FORMATTER, provider, ctx, result)
       }
 
       #[export_name = concat!($prefix, "on_http_filter_config_new")]

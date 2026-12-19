@@ -503,6 +503,7 @@ impl Finish<'_> {
   fn ctx(&self) -> Context<'_> {
     Context {
       request_headers: self.request_headers,
+      request_trailers: None,
       response_headers: self.response_headers,
       response_trailers: self.response_trailers,
       local_reply_body: &[],

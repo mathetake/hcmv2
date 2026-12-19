@@ -561,6 +561,7 @@ fn attributes_of_a_stream() {
   };
   let ctx = Context {
     request_headers: Some(&request),
+    request_trailers: None,
     response_headers: Some(&response),
     response_trailers: Some(&trailers),
     local_reply_body: &[],

@@ -139,6 +139,7 @@ impl LocalReplyConfig {
     for m in &self.mappers {
       let ctx = Context {
         request_headers: Some(request),
+        request_trailers: None,
         response_headers: Some(response),
         response_trailers: Some(&trailers),
         local_reply_body: b"",
@@ -166,6 +167,7 @@ impl LocalReplyConfig {
     if let Some(f) = &format.formatter {
       let ctx = Context {
         request_headers: Some(request),
+        request_trailers: None,
         response_headers: Some(response),
         response_trailers: Some(&trailers),
         local_reply_body: body,

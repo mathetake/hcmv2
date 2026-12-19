@@ -582,6 +582,7 @@ impl Connection {
     };
     let ctx = Context {
       request_headers: Some(&l.headers),
+      request_trailers: None,
       response_headers: r.response_headers.as_ref(),
       response_trailers: r.response_trailers.as_ref(),
       local_reply_body: &[],

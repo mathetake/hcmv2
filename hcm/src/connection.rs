@@ -23456,6 +23456,7 @@ content-length: 10
         let info = state.route_info();
         let ctx = crate::format::Context {
           request_headers: None,
+          request_trailers: None,
           response_headers: None,
           response_trailers: None,
           local_reply_body: &[],
@@ -23470,6 +23471,7 @@ content-length: 10
       let info = state.route_info();
       let ctx = crate::format::Context {
         request_headers: None,
+        request_trailers: None,
         response_headers: None,
         response_trailers: None,
         local_reply_body: &[],

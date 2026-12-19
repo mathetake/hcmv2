@@ -5884,6 +5884,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     ip_tagging_cases(),
     custom_response_cases(),
     cel_cases(),
+    module_formatter_cases(),
     cel_string_cases(),
     cel_string_function_cases(),
     cel_format_cases(),
@@ -17674,6 +17675,80 @@ fn cel_format_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           "/z/s200/20",
           "x-metadata: logged\r\nx-filter-state: v\r\n",
         )],
+      ),
+    ],
+  )]
+}
+
+/// The recorder's formatter: `envoy.formatter.dynamic_modules`, in an access log's text and JSON
+/// formats and in the local reply's body format.
+fn module_formatter_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const FORMATTERS: &str = "\n      formatters:\n      - name: envoy.formatter.dynamic_modules\n        \
+                            typed_config:\n          \"@type\": \
+                            type.googleapis.com/envoy.extensions.formatter.dynamic_modules.v3.\
+                            DynamicModuleFormatter\n          dynamic_module_config: {name: \
+                            RECORDER_MODULE}\n          formatter_name: rec\n          \
+                            formatter_config: {\"@type\": \
+                            type.googleapis.com/google.protobuf.StringValue, value: cfg}";
+  let text = [
+    "%RECORDER%",
+    "%RECORDER(header:x-multi)%",
+    "%RECORDER(headers)%",
+    "%RECORDER(metadata:recorder:tag)%",
+    "%RECORDER(metadata:recorder:n)%",
+    "%RECORDER(metadata:nope:tag)%",
+    "%RECORDER(local)%",
+    "%RECORDER(type)%",
+    "%RECORDER(none)%",
+    "[%RECORDER(empty)%]",
+    "%RECORDER(digits):4%",
+    "%RECORDER(digits)%",
+    "%RECORDER(what)%",
+    "%HOSTNAME%",
+    "%PROTOCOL%",
+    "%RECORDER(attributes)%",
+  ]
+  .join(" | ");
+  let access_logs = format!(
+    "- name: text\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog\n    path: \
+     ACCESS_LOG.more.log\n    log_format:\n      text_format_source: {{inline_string: \
+     \"{text}\\n\"}}{FORMATTERS}\n- name: json\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog\n    path: \
+     ACCESS_LOG.more.log\n    log_format:\n      json_format: {{none: \"%RECORDER(none)%\", \
+     empty: \"%RECORDER(empty)%\", digits: \"%RECORDER(digits):3%\", host: \"%HOSTNAME%\", tag: \
+     \"%RECORDER(metadata:recorder:tag)%\"}}{FORMATTERS}\n"
+  );
+  let hcm = format!(
+    "local_reply_config:\n  body_format:\n    text_format_source: {{inline_string: \
+     \"%LOCAL_REPLY_BODY%|%RECORDER(local)%|%RECORDER(type)%|%RECORDER(header:x-multi)%\\n\"}}{}",
+    FORMATTERS.replace("\n      ", "\n    ")
+  );
+  let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  vec![(
+    Additions {
+      access_logs: access_logs.leak(),
+      hcm: hcm.leak(),
+      ..Additions::default()
+    },
+    vec![
+      (
+        "module_formatter_of_a_response_of_the_upstream",
+        vec![with(
+          "/z/s200/20",
+          "x-multi: a\r\nx-multi: b\r\nx-Multi: c\r\nx-metadata: logged\r\n",
+        )],
+      ),
+      (
+        "module_formatter_of_a_request_with_trailers",
+        vec![Step::new(
+          b"POST /z/s200/5 HTTP/1.1\r\nHost: example.com\r\ntransfer-encoding: \
+            chunked\r\n\r\n5\r\nhello\r\n0\r\nx-trailer: t\r\nx-other: o\r\n\r\n",
+        )],
+      ),
+      (
+        "module_formatter_of_a_local_reply",
+        vec![req("/", "Host: noroute.example.com\r\nx-multi: a\r\n")],
       ),
     ],
   )]

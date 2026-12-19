@@ -233,6 +233,8 @@ import (`hcm/src/filters/dynamic_modules`).
 
 - Every callback of Envoy's HTTP filter ABI is defined, except the deprecated `callback_log`,
   which `callback_log_v2` replaces.
+- Format commands of `envoy.formatter.dynamic_modules` use the formatter hooks and callbacks of
+  the same ABI.
   [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md#dynamic-module-http-filters) has what differs.
 - Modules are found the way Envoy finds them: `lib<name>.so` in
   `ENVOY_DYNAMIC_MODULES_SEARCH_PATH`, then the dynamic linker's search path.

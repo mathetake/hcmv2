@@ -14,7 +14,7 @@ use envoy_types::pb::google::protobuf::Value;
 use regex::Regex;
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub mod json;
 
@@ -250,6 +250,8 @@ impl Timing {
 #[derive(Debug, Clone, Copy)]
 pub struct Context<'a> {
   pub request_headers: Option<&'a HeaderMap>,
+  /// The request's trailers, which only the stream's own access logs have.
+  pub request_trailers: Option<&'a HeaderMap>,
   pub response_headers: Option<&'a HeaderMap>,
   pub response_trailers: Option<&'a HeaderMap>,
   pub local_reply_body: &'a [u8],
@@ -266,6 +268,7 @@ impl Default for Context<'_> {
     }
     Self {
       request_headers: None,
+      request_trailers: None,
       response_headers: None,
       response_trailers: None,
       local_reply_body: &[],
@@ -363,8 +366,25 @@ impl std::fmt::Debug for CelPiece {
   }
 }
 
+/// A command a module's formatter parsed, which is equal only to itself.
+#[derive(Debug, Clone)]
+struct ModuleCommand(Arc<crate::filters::dynamic_modules::formatter::Provider>);
+
+impl PartialEq for ModuleCommand {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.0, &other.0)
+  }
+}
+
+impl Eq for ModuleCommand {}
+
+const DYNAMIC_MODULE_FORMATTER: &str =
+  "type.googleapis.com/envoy.extensions.formatter.dynamic_modules.v3.DynamicModuleFormatter";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Piece {
+  /// `envoy.formatter.dynamic_modules`: what the module gives.
+  Module(ModuleCommand),
   Literal(Vec<u8>),
   Cel(CelPiece),
   Header {
@@ -714,12 +734,14 @@ pub enum Formatter {
 }
 
 /// What the `formatters` of a format add to its commands.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Commands {
   /// `envoy.formatter.req_without_query`: `%REQ_WITHOUT_QUERY(header)%`.
   req_without_query: bool,
   /// `envoy.formatter.cel` with a `cel_config`, which `%CEL()%` and `%TYPED_CEL()%` then follow.
   cel: Option<crate::cel::Options>,
+  /// `envoy.formatter.dynamic_modules`: modules that parse commands before the built-in ones do.
+  modules: Vec<Arc<crate::filters::dynamic_modules::formatter::FormatterConfig>>,
 }
 
 impl Commands {
@@ -744,6 +766,9 @@ impl Commands {
         if let (Some(config), None) = (&cel.cel_config, commands.cel) {
           commands.cel = Some(crate::cel::Options::new(Some(config))?);
         }
+      } else if type_url == DYNAMIC_MODULE_FORMATTER {
+        let config = crate::filters::dynamic_modules::formatter::new(value)?;
+        commands.modules.push(config);
       } else if type_url.is_empty() {
         return Err(format!("Formatter not found: {}", formatter.name));
       } else {
@@ -935,6 +960,12 @@ fn parse_command(
   commands: &Commands,
 ) -> Result<Piece, String> {
   use Syntax::*;
+  // The formatters' parsers come first, so that they may take a built-in command.
+  for module in &commands.modules {
+    if let Some(provider) = module.parse(command, arg, len) {
+      return Ok(Piece::Module(ModuleCommand(Arc::new(provider))));
+    }
+  }
   let header = |source, multi| -> Result<Piece, String> {
     verify(ParamsRequiredLength, command, arg, len)?;
     let (main, alternative) = header_pair(arg)?;
@@ -2126,6 +2157,7 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
       owned(reason.replace(' ', "_"))
     },
     Piece::AccessLogType => Some(Cow::Borrowed(info.log_type.as_str_name().as_bytes())),
+    Piece::Module(ModuleCommand(provider)) => provider.format(ctx).map(Cow::Owned),
     Piece::GrpcStatus(format) => {
       let status = grpc_status(ctx)?;
       let name = match format {
@@ -2812,6 +2844,7 @@ pub(crate) mod tests {
     let resp = headers(&[(":status", "503"), ("x-resp", "rv")]);
     let ctx = Context {
       request_headers: Some(&req),
+      request_trailers: None,
       response_headers: Some(&resp),
       response_trailers: None,
       local_reply_body: b"body",
@@ -3034,6 +3067,7 @@ pub(crate) mod tests {
     assert!(Format::parse("%VIRTUAL_CLUSTER_NAME(x)%", false).is_err());
     let ctx = Context {
       request_headers: None,
+      request_trailers: None,
       response_headers: None,
       response_trailers: None,
       local_reply_body: b"",
@@ -3413,6 +3447,7 @@ pub(crate) mod tests {
     let trail = trailers.map(headers);
     let ctx = Context {
       request_headers: (!request.is_empty()).then_some(&req),
+      request_trailers: None,
       response_headers: resp.as_ref(),
       response_trailers: trail.as_ref(),
       local_reply_body: b"",

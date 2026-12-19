@@ -1277,6 +1277,7 @@ impl StreamState {
     info.log_type = log_type;
     let ctx = Context {
       request_headers: self.request_headers.as_ref(),
+      request_trailers: self.request_trailers.as_ref(),
       response_headers: self.response_headers.as_ref(),
       response_trailers: self.response_trailers.as_ref(),
       local_reply_body: &[],
@@ -1366,6 +1367,7 @@ impl StreamState {
     info.log_type = log_type;
     let ctx = Context {
       request_headers: self.request_headers.as_ref(),
+      request_trailers: None,
       response_headers: record.response_headers.as_ref(),
       response_trailers: record.response_trailers.as_ref(),
       local_reply_body: &[],

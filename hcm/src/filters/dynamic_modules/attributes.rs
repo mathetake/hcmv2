@@ -3,8 +3,26 @@
 
 use crate::downstream::with_connection;
 use crate::filter::{FilterCallbacks, HeaderKind};
+use crate::format::StreamInfo;
 use crate::headers::HeaderMap;
 use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_attribute_id as Id;
+
+/// What a module reads attributes of: the stream of its filter, or the context of a format.
+pub trait Source {
+  /// The header map of `kind`, if there is one.
+  fn headers(&self, kind: HeaderKind) -> Option<&HeaderMap>;
+  fn stream_info(&self) -> Option<StreamInfo<'_>>;
+}
+
+impl<T: FilterCallbacks + ?Sized> Source for T {
+  fn headers(&self, kind: HeaderKind) -> Option<&HeaderMap> {
+    FilterCallbacks::headers(self, kind)
+  }
+
+  fn stream_info(&self) -> Option<StreamInfo<'_>> {
+    FilterCallbacks::stream_info(self)
+  }
+}
 
 /// The attribute `raw` names, if it names one.
 pub fn id(raw: u32) -> Option<Id> {
@@ -12,12 +30,12 @@ pub fn id(raw: u32) -> Option<Id> {
   (raw <= Id::UpstreamProtocol as u32).then(|| unsafe { std::mem::transmute::<u32, Id>(raw) })
 }
 
-fn request_header(cb: &dyn FilterCallbacks, name: &[u8]) -> Option<Vec<u8>> {
+fn request_header(cb: &(impl Source + ?Sized), name: &[u8]) -> Option<Vec<u8>> {
   Some(cb.headers(HeaderKind::RequestHeaders)?.get(name)?.to_vec())
 }
 
 /// The request's `:path`, or empty when it has none.
-fn path(cb: &dyn FilterCallbacks) -> Option<&[u8]> {
+fn path(cb: &(impl Source + ?Sized)) -> Option<&[u8]> {
   Some(
     cb.headers(HeaderKind::RequestHeaders)?
       .get(b":path")
@@ -33,7 +51,7 @@ fn byte_size(h: Option<&HeaderMap>) -> u64 {
 }
 
 /// `get_attribute_string`.
-pub fn string(cb: &dyn FilterCallbacks, id: Id) -> Option<Vec<u8>> {
+pub fn string(cb: &(impl Source + ?Sized), id: Id) -> Option<Vec<u8>> {
   let text = |s: &str| Some(s.as_bytes().to_vec());
   match id {
     Id::RequestPath => request_header(cb, b":path"),
@@ -125,7 +143,7 @@ fn grpc_status_of_http(status: u32) -> u64 {
 }
 
 /// `get_attribute_int`.
-pub fn int(cb: &dyn FilterCallbacks, id: Id) -> Option<u64> {
+pub fn int(cb: &(impl Source + ?Sized), id: Id) -> Option<u64> {
   if id == Id::XdsListenerDirection {
     return with_connection(|c| c.attribute_int(id)).flatten();
   }
@@ -157,7 +175,7 @@ pub fn int(cb: &dyn FilterCallbacks, id: Id) -> Option<u64> {
 }
 
 /// `get_attribute_bool`.
-pub fn boolean(cb: &dyn FilterCallbacks, id: Id) -> Option<bool> {
+pub fn boolean(cb: &(impl Source + ?Sized), id: Id) -> Option<bool> {
   match id {
     Id::ConnectionMtls => with_connection(|c| c.attribute_bool(id)).flatten(),
     Id::HealthCheck => cb.stream_info().map(|i| i.health_check),

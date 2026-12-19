@@ -8,6 +8,7 @@
 mod attributes;
 pub mod callbacks;
 mod config_source;
+pub mod formatter;
 pub mod loader;
 mod timing;
 

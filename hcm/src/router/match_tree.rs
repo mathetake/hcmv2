@@ -984,6 +984,7 @@ impl Predicate {
         };
         let context = crate::format::Context {
           request_headers: (!data.request_missing).then_some(data.headers),
+          request_trailers: None,
           response_headers: data.response,
           response_trailers: None,
           local_reply_body: &[],

@@ -1863,7 +1863,8 @@ pub struct Additions<'a> {
   pub filters: &'a str,
   /// More `access_log` entries of both HCMs, each a YAML block sequence item. `ACCESS_LOG` in
   /// them is the path of the listener's access logs without its extension; what they write to
-  /// `ACCESS_LOG.more.log` is read with the other logs.
+  /// `ACCESS_LOG.more.log` is read with the other logs. `RECORDER_MODULE` is the recorder module
+  /// of the HCM, as in `hcm`.
   pub access_logs: &'a str,
   /// Whether both HCMs have `routes` (in `scoped` if that is set), `hcm`, and `filters` before the
   /// router and nothing else, with every other setting at its default, in place of what the cases
@@ -4858,8 +4859,12 @@ http_filters:
     .replace("RECORDER_MODULE", recorder)
     .replace("TRACE_PATH", &format!("{trace:?}"));
   // `STAT_PREFIX` in the fields is the listener's, which tells what each reports apart.
-  let hcm = &hcm.replace("STAT_PREFIX", stat_prefix);
-  let access_logs = access_logs.replace("ACCESS_LOG", access_log);
+  let hcm = &hcm
+    .replace("STAT_PREFIX", stat_prefix)
+    .replace("RECORDER_MODULE", recorder);
+  let access_logs = access_logs
+    .replace("ACCESS_LOG", access_log)
+    .replace("RECORDER_MODULE", recorder);
   let access_log_format = ACCESS_LOG_FORMAT;
   let upstream_log_format = UPSTREAM_LOG_FORMAT;
   let transcoder_descriptor = transcoder_descriptor();

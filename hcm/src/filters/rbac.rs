@@ -367,6 +367,7 @@ impl Request<'_> {
   fn attributes(&self) -> Context<'_> {
     Context {
       request_headers: Some(self.headers),
+      request_trailers: None,
       response_headers: None,
       response_trailers: None,
       local_reply_body: &[],

@@ -1154,6 +1154,7 @@ impl Filter {
     let response = |kind| cb.headers(kind).filter(|_| d == ENC);
     let ctx = crate::format::Context {
       request_headers: cb.headers(HeaderKind::RequestHeaders),
+      request_trailers: None,
       response_headers: response(HeaderKind::ResponseHeaders),
       response_trailers: response(HeaderKind::ResponseTrailers),
       local_reply_body: &[],

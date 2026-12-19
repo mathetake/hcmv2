@@ -230,6 +230,7 @@ impl LocalPolicy {
     if let Some(format) = &self.body_format {
       body = format.format(&Context {
         request_headers: cb.headers(HeaderKind::RequestHeaders),
+        request_trailers: None,
         response_headers: response,
         response_trailers: None,
         local_reply_body: &body,
