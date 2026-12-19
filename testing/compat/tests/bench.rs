@@ -15,6 +15,10 @@
 //! such as a thousand routes, ten thousand virtual hosts or a hundred routes of twenty header
 //! matchers each: `... --test bench odd_configs -- --ignored --nocapture`.
 //!
+//! `idle_connections` gives Envoy's memory for each idle connection, after a GET on it:
+//! `... --test bench idle_connections -- --ignored --nocapture`, with `BENCH_CONNS` connections
+//! (2000).
+//!
 //! `many_workers` runs Envoy with a worker for each of its CPUs and many connections, on CPUs
 //! apart from the load's with `bench-cgroup.sh`:
 //! `./bench-cgroup.sh 8-15 16-47 env HCM_PROFILE=release ENVOY_BIN=<envoy> cargo test --release
@@ -1390,6 +1394,110 @@ fn v1_against_v2() {
   let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
   print_header();
   compare(&envoy, cases());
+}
+
+/// Envoy's memory for each idle keep-alive connection, after a GET on it, with HTTP/1.1 and HTTP/2
+/// clients: the bytes allocated while `BENCH_CONNS` connections are open, less those before they
+/// opened, over their number.
+#[test]
+#[ignore]
+fn idle_connections() {
+  let Some(envoy_bin) = std::env::var_os("ENVOY_BIN").map(PathBuf::from) else {
+    eprintln!("skipped: set ENVOY_BIN to an optimized Envoy binary");
+    return;
+  };
+  pin();
+  let backend = Backend::minimal();
+  let routes = standard_routes();
+  let additions = Additions {
+    routes: &routes,
+    plain: true,
+    ..Default::default()
+  };
+  let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
+  let conns = env_number("BENCH_CONNS", 2000);
+  println!(
+    "{:<30} {:>6} | {:>9} {:>9} {:>7}",
+    "idle connection", "conns", "v1 bytes", "v2 bytes", "v2/v1"
+  );
+  for http2 in [false, true] {
+    let mut bytes = [0.0; 2];
+    for (side, port) in [envoy.v1_port, envoy.v2_port].into_iter().enumerate() {
+      // What the first connections make once, such as the upstream connection, is made before.
+      hold_idle(port, 50, http2, || ());
+      let before = settled_allocation(&envoy);
+      let during = hold_idle(port, conns, http2, || settled_allocation(&envoy));
+      bytes[side] = (during as f64 - before as f64) / conns as f64;
+    }
+    println!(
+      "{:<30} {:>6} | {:>9.0} {:>9.0} {:>6.2}x",
+      if http2 { "h2_idle" } else { "h1_idle" },
+      conns,
+      bytes[0],
+      bytes[1],
+      bytes[1] / bytes[0]
+    );
+  }
+}
+
+/// The bytes allocated once Envoy has settled: the least of a few readings apart.
+fn settled_allocation(envoy: &Envoy) -> u64 {
+  (0 .. 3)
+    .map(|_| {
+      std::thread::sleep(Duration::from_millis(300));
+      envoy.allocated_bytes()
+    })
+    .min()
+    .unwrap()
+}
+
+/// Opens `n` connections to `port`, sends a GET on each and reads its response, then calls
+/// `measure` while they are open and idle, and closes them.
+fn hold_idle<T>(port: u16, n: usize, http2: bool, measure: impl FnOnce() -> T) -> T {
+  let request = h1_request(&shape("/", Vec::new(), 0), false);
+  if !http2 {
+    let conns: Vec<TcpStream> = (0 .. n)
+      .map(|_| {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.write_all(&request).unwrap();
+        assert!(read_response(&mut c, &mut Vec::new()));
+        c
+      })
+      .collect();
+    let measured = measure();
+    drop(conns);
+    return measured;
+  }
+  let rt = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_all()
+    .build()
+    .unwrap();
+  let held = rt.block_on(async {
+    let mut held = Vec::new();
+    for _ in 0 .. n {
+      let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+      let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
+      let task = tokio::spawn(async move {
+        let _ = conn.await;
+      });
+      let request = http::Request::get("http://example.com/").body(()).unwrap();
+      let (response, _) = send.send_request(request, true).unwrap();
+      let mut body = response.await.unwrap().into_body();
+      while let Some(data) = body.data().await {
+        let data = data.unwrap();
+        let _ = body.flow_control().release_capacity(data.len());
+      }
+      held.push((send, task));
+    }
+    held
+  });
+  let measured = measure();
+  drop(held);
+  drop(rt);
+  measured
 }
 
 /// Like `v1_against_v2`, under configurations that make a request cost more: long lists of routes

@@ -106,6 +106,14 @@ HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compa
 | 2.5 kB path to normalize | 1.53x | 1.48x |
 | 90 request headers | 2.04x | 1.88x |
 
+`idle_connections` gives Envoy's allocated memory for each of 2000 idle keep-alive connections,
+after a GET on each.
+
+| Idle connection | v1 | v2 |
+|---|---|---|
+| HTTP/1.1 | 15.9 KB | 13.1 KB |
+| HTTP/2 | 35.2 KB | 20.5 KB |
+
 `many_workers` runs Envoy in a cgroup of its own with a worker for each of its 8 CPUs, and the load in
 another cgroup on 32 other CPUs, with 32 connections per worker (Envoy's exact connection balance).
 v1 and v2 share the one Envoy, so they have the same workers and CPUs. This table is from one run

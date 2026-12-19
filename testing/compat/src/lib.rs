@@ -1677,6 +1677,21 @@ impl Envoy {
     assert!(out.starts_with("HTTP/1.1 200"), "POST {path}: {out}");
   }
 
+  /// The bytes allocated and not yet freed, `allocated` of the admin `/memory`. The module's
+  /// allocations are among them: it allocates with the `malloc` Envoy exports, tcmalloc's.
+  pub fn allocated_bytes(&self) -> u64 {
+    let mut c = TcpStream::connect(("127.0.0.1", self.admin_port)).unwrap();
+    c.write_all(b"GET /memory HTTP/1.1\r\nhost: admin\r\nconnection: close\r\n\r\n")
+      .unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    out
+      .split_once("\"allocated\"")
+      .and_then(|(_, rest)| rest.split('"').nth(1))
+      .and_then(|v| v.parse().ok())
+      .unwrap_or_else(|| panic!("no allocated bytes in {out}"))
+  }
+
   /// The counters and gauges whose names start with `prefix`.
   pub fn stats(&self, prefix: &str) -> std::collections::BTreeMap<String, i64> {
     let mut c = TcpStream::connect(("127.0.0.1", self.admin_port)).unwrap();
