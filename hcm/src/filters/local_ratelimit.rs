@@ -512,8 +512,8 @@ fn validate_descriptor(d: &LocalRateLimitDescriptor) -> Result<(), String> {
   }
   if let Some(i) = d.entries.iter().position(|e| e.key.is_empty()) {
     return Err(format!(
-      "{M}.Entries[{i}]: embedded message failed validation | caused by \
-       RateLimitDescriptor_EntryValidationError.Key: value length must be at least 1 characters"
+      "{M}.Entries[{i}]: embedded message failed validation | caused by EntryValidationError.Key: \
+       value length must be at least 1 characters"
     ));
   }
   let Some(b) = &d.token_bucket else {
@@ -1968,8 +1968,7 @@ mod tests {
       error(&|c| c.rate_limits = vec![limit(&["x"], |r| r.limit = Some(Default::default()))]),
       "Proto constraint validation failed (LocalRateLimitValidationError.RateLimits[0]: embedded \
        message failed validation | caused by RateLimitValidationError.Limit: embedded message \
-       failed validation | caused by RateLimit_OverrideValidationError.OverrideSpecifier: value \
-       is required)"
+       failed validation | caused by OverrideValidationError.OverrideSpecifier: value is required)"
     );
     let with_descriptors = |descriptors: Vec<LocalRateLimitDescriptor>| {
       error(&move |c| {

@@ -171,11 +171,7 @@ fn set<T>(
     return Err(embedded(
       m,
       field,
-      invalid(
-        &format!("{m}_Set"),
-        items_field,
-        "value must contain at least 1 item(s)",
-      ),
+      invalid("Set", items_field, "value must contain at least 1 item(s)"),
     ));
   }
   items.iter().map(new).collect()
@@ -2086,7 +2082,7 @@ mod tests {
     assert!(
       with_permission(Some(Rule::AndRules(Default::default()))).ends_with(
         "PermissionValidationError.AndRules: embedded message failed validation | caused by \
-         Permission_SetValidationError.Rules: value must contain at least 1 item(s)"
+         SetValidationError.Rules: value must contain at least 1 item(s)"
       )
     );
     assert!(with_permission(Some(Rule::DestinationIp(cidr("", 1))))
@@ -2125,7 +2121,7 @@ mod tests {
     assert!(with_principal(Some(Identifier::Any(false)))
       .ends_with("PrincipalValidationError.Any: value must equal true"));
     assert!(with_principal(Some(Identifier::OrIds(Default::default())))
-      .ends_with("Principal_SetValidationError.Ids: value must contain at least 1 item(s)"));
+      .ends_with("SetValidationError.Ids: value must contain at least 1 item(s)"));
     assert!(with_principal(Some(Identifier::RemoteIp(cidr("", 1))))
       .contains("PrincipalValidationError.RemoteIp"));
     assert_eq!(

@@ -1250,14 +1250,6 @@ fn a_configuration_that_envoy_rejects_is_rejected() {
     }))
   };
   assert_eq!(
-    flagged(flag("", true)),
-    response_failed(
-      "CommonConfig: embedded message failed validation | caused by \
-       CommonDirectionConfigValidationError.Enabled: embedded message failed validation | caused \
-       by RuntimeFeatureFlagValidationError.RuntimeKey: value length must be at least 1 characters"
-    )
-  );
-  assert_eq!(
     flagged(Some(crate::with(|f: &mut RuntimeFeatureFlag| f
       .runtime_key =
       "k".to_string()))),

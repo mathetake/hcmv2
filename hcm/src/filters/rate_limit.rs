@@ -460,13 +460,13 @@ fn metadata_key(message: &str, k: Option<&MetadataKey>) -> Result<(String, Vec<S
       Some(Segment::Key(key)) if !key.is_empty() => Ok(key.clone()),
       Some(_) => Err(key_error(
         &format!("Path[{i}]"),
-        "embedded message failed validation | caused by \
-         MetadataKey_PathSegmentValidationError.Key: value length must be at least 1 characters",
+        "embedded message failed validation | caused by PathSegmentValidationError.Key: value \
+         length must be at least 1 characters",
       )),
       None => Err(key_error(
         &format!("Path[{i}]"),
-        "embedded message failed validation | caused by \
-         MetadataKey_PathSegmentValidationError.Segment: value is required",
+        "embedded message failed validation | caused by PathSegmentValidationError.Segment: value \
+         is required",
       )),
     })
     .collect::<Result<_, _>>()?;
@@ -495,7 +495,7 @@ fn descriptor_value(value: &str) -> Result<Value, String> {
 fn action(
   a: &envoy_types::pb::envoy::config::route::v3::rate_limit::Action,
 ) -> Result<Action, String> {
-  const ACTION: &str = "RateLimit_Action";
+  const ACTION: &str = "Action";
   let Some(specifier) = &a.action_specifier else {
     return Err(invalid(ACTION, "ActionSpecifier", "value is required"));
   };
@@ -504,7 +504,7 @@ fn action(
     ActionSpecifier::SourceCluster(_) => Action::SourceCluster,
     ActionSpecifier::DestinationCluster(_) => Action::DestinationCluster,
     ActionSpecifier::RequestHeaders(h) => {
-      const M: &str = "RateLimit_Action_RequestHeaders";
+      const M: &str = "RequestHeaders";
       let check = || {
         min_len(M, "HeaderName", &h.header_name)?;
         if h
@@ -528,7 +528,7 @@ fn action(
       }
     },
     ActionSpecifier::QueryParameters(q) => {
-      const M: &str = "RateLimit_Action_QueryParameters";
+      const M: &str = "QueryParameters";
       min_len(M, "QueryParameterName", &q.query_parameter_name)
         .and_then(|_| min_len(M, "DescriptorKey", &q.descriptor_key))
         .map_err(|e| embedded(ACTION, "QueryParameters", e))?;
@@ -540,7 +540,7 @@ fn action(
     },
     ActionSpecifier::RemoteAddress(_) => Action::RemoteAddress,
     ActionSpecifier::MaskedRemoteAddress(m) => {
-      const M: &str = "RateLimit_Action_MaskedRemoteAddress";
+      const M: &str = "MaskedRemoteAddress";
       let v4 = m.v4_prefix_mask_len.map_or(32, |v| v.value);
       let v6 = m.v6_prefix_mask_len.map_or(128, |v| v.value);
       if v4 > 32 {
@@ -568,12 +568,8 @@ fn action(
       Action::MaskedRemoteAddress { v4, v6 }
     },
     ActionSpecifier::GenericKey(g) => {
-      min_len(
-        "RateLimit_Action_GenericKey",
-        "DescriptorValue",
-        &g.descriptor_value,
-      )
-      .map_err(|e| embedded(ACTION, "GenericKey", e))?;
+      min_len("GenericKey", "DescriptorValue", &g.descriptor_value)
+        .map_err(|e| embedded(ACTION, "GenericKey", e))?;
       Action::Value {
         key: or_default(&g.descriptor_key, "generic_key"),
         value: descriptor_value(&g.descriptor_value)?,
@@ -582,7 +578,7 @@ fn action(
       }
     },
     ActionSpecifier::HeaderValueMatch(h) => {
-      const M: &str = "RateLimit_Action_HeaderValueMatch";
+      const M: &str = "HeaderValueMatch";
       min_len(M, "DescriptorValue", &h.descriptor_value)
         .map_err(|e| embedded(ACTION, "HeaderValueMatch", e))?;
       if h.headers.is_empty() {
@@ -606,7 +602,7 @@ fn action(
       }
     },
     ActionSpecifier::Metadata(m) => {
-      const M: &str = "RateLimit_Action_MetaData";
+      const M: &str = "MetaData";
       min_len(M, "DescriptorKey", &m.descriptor_key)
         .map_err(|e| embedded(ACTION, "Metadata", e))?;
       let (namespace, path) =
@@ -655,7 +651,7 @@ fn action(
       }
     },
     ActionSpecifier::QueryParameterValueMatch(q) => {
-      const M: &str = "RateLimit_Action_QueryParameterValueMatch";
+      const M: &str = "QueryParameterValueMatch";
       min_len(M, "DescriptorValue", &q.descriptor_value)
         .map_err(|e| embedded(ACTION, "QueryParameterValueMatch", e))?;
       if q.query_parameters.is_empty() {
@@ -683,7 +679,7 @@ fn action(
       }
     },
     ActionSpecifier::RemoteAddressMatch(m) => {
-      const M: &str = "RateLimit_Action_RemoteAddressMatch";
+      const M: &str = "RemoteAddressMatch";
       min_len(M, "DescriptorValue", &m.descriptor_value)
         .map_err(|e| embedded(ACTION, "RemoteAddressMatch", e))?;
       let Some(matcher) = &m.address_matcher else {
@@ -735,7 +731,7 @@ fn validate(c: &RateLimit) -> Result<(), String> {
     ));
   }
   if let Some(o) = &c.limit {
-    const O: &str = "RateLimit_Override";
+    const O: &str = "Override";
     match &o.override_specifier {
       None => {
         return Err(embedded(
@@ -745,23 +741,15 @@ fn validate(c: &RateLimit) -> Result<(), String> {
         ))
       },
       Some(OverrideSpecifier::DynamicMetadata(d)) => {
-        metadata_key(
-          "RateLimit_Override_DynamicMetadata",
-          d.metadata_key.as_ref(),
-        )
-        .map_err(|e| embedded(M, "Limit", embedded(O, "DynamicMetadata", e)))?;
+        metadata_key("DynamicMetadata", d.metadata_key.as_ref())
+          .map_err(|e| embedded(M, "Limit", embedded(O, "DynamicMetadata", e)))?;
       },
       Some(_) => {},
     }
   }
   if let Some(h) = &c.hits_addend {
-    let addend_error = |field: &str, reason: &str| {
-      embedded(
-        M,
-        "HitsAddend",
-        invalid("RateLimit_HitsAddend", field, reason),
-      )
-    };
+    let addend_error =
+      |field: &str, reason: &str| embedded(M, "HitsAddend", invalid("HitsAddend", field, reason));
     if h.number.is_some_and(|n| n.value > 1_000_000_000) {
       return Err(addend_error(
         "Number",
@@ -1540,7 +1528,7 @@ mod tests {
     assert!(
       e.contains(
         "Actions[0]: embedded message failed validation | caused by \
-         RateLimit_ActionValidationError.ActionSpecifier: value is required"
+         ActionValidationError.ActionSpecifier: value is required"
       ),
       "{e}"
     );
@@ -1664,7 +1652,7 @@ mod tests {
     assert_eq!(
       limit(&|r| r.limit = Some(Default::default())),
       "RateLimitValidationError.Limit: embedded message failed validation | caused by \
-       RateLimit_OverrideValidationError.OverrideSpecifier: value is required"
+       OverrideValidationError.OverrideSpecifier: value is required"
     );
     assert_eq!(
       limit(&|r| r.limit = Some(static_limit())),
@@ -1672,8 +1660,8 @@ mod tests {
     );
     assert!(limit(&|r| r.limit = Some(dynamic_limit(None))).contains(
       "RateLimitValidationError.Limit: embedded message failed validation | caused by \
-       RateLimit_OverrideValidationError.DynamicMetadata: embedded message failed validation | \
-       caused by RateLimit_Override_DynamicMetadataValidationError.MetadataKey: value is required"
+       OverrideValidationError.DynamicMetadata: embedded message failed validation | caused by \
+       DynamicMetadataValidationError.MetadataKey: value is required"
     ));
     assert!(
       limit(&|r| r.limit = Some(dynamic_limit(metadata_key("", &["a"]))))

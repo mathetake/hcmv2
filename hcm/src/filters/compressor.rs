@@ -276,10 +276,6 @@ fn validate_flag(flag: &RuntimeFeatureFlag) -> Result<(), String> {
   if flag.default_value.is_none() {
     return Err(invalid(M, "DefaultValue", "value is required"));
   }
-  if flag.runtime_key.is_empty() {
-    let reason = "value length must be at least 1 characters";
-    return Err(invalid(M, "RuntimeKey", reason));
-  }
   Ok(())
 }
 

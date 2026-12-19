@@ -272,7 +272,7 @@ impl RateLimit {
             "FaultRateLimit",
             "FixedLimit",
             invalid(
-              "FaultRateLimit_FixedLimit",
+              "FixedLimit",
               "LimitKbps",
               "value must be greater than or equal to 1",
             ),
@@ -2077,8 +2077,8 @@ mod tests {
       err(|c| c.response_rate_limit = fixed_limit(0, 100), Vec::new()),
       "Proto constraint validation failed (HTTPFaultValidationError.ResponseRateLimit: embedded \
        message failed validation | caused by FaultRateLimitValidationError.FixedLimit: embedded \
-       message failed validation | caused by FaultRateLimit_FixedLimitValidationError.LimitKbps: \
-       value must be greater than or equal to 1)"
+       message failed validation | caused by FixedLimitValidationError.LimitKbps: value must be \
+       greater than or equal to 1)"
     );
     assert!(settings(&encode(
       |c| c.response_rate_limit = header_limit(100),

@@ -354,7 +354,7 @@ impl CalloutRetryPolicy {
         "RetryPolicyValidationError.RetryHostPredicate[{i}]: embedded message failed validation | \
          caused by {}",
         invalid(
-          "RetryPolicy_RetryHostPredicate",
+          "RetryHostPredicate",
           "Name",
           "value length must be at least 1 characters"
         )
@@ -1289,8 +1289,8 @@ mod tests {
       (
         with(|p: &mut CoreRetryPolicy| p.retry_host_predicate = vec![Default::default()]),
         "RetryPolicyValidationError.RetryHostPredicate[0]: embedded message failed validation | \
-         caused by RetryPolicy_RetryHostPredicateValidationError.Name: value length must be at \
-         least 1 characters",
+         caused by RetryHostPredicateValidationError.Name: value length must be at least 1 \
+         characters",
       ),
     ] {
       assert_eq!(CalloutRetryPolicy::new(&policy).unwrap_err(), error);

@@ -305,14 +305,6 @@ fn validates_proto_constraints() {
     error(|c| c.deny_at_disable = Some(RuntimeFeatureFlag::default()))
       .contains("RuntimeFeatureFlagValidationError.DefaultValue: value is required")
   );
-  assert!(error(|c| {
-    c.deny_at_disable = Some(with(|f: &mut RuntimeFeatureFlag| {
-      f.default_value = Some(yes())
-    }))
-  })
-  .contains(
-    "RuntimeFeatureFlagValidationError.RuntimeKey: value length must be at least 1 characters"
-  ));
   assert!(
     error(|c| with_service(c, |s| s.server_uri.as_mut().unwrap().timeout = None)).contains(
       "ExtAuthzValidationError.HttpService: embedded message failed validation | caused by \

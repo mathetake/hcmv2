@@ -813,12 +813,6 @@ fn validate(c: &ExtAuthz) -> Result<(), String> {
         "DefaultValue",
         "value is required",
       ))
-    } else if f.runtime_key.is_empty() {
-      Some(invalid(
-        "RuntimeFeatureFlag",
-        "RuntimeKey",
-        "value length must be at least 1 characters",
-      ))
     } else {
       None
     };
