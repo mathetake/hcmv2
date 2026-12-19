@@ -4488,8 +4488,18 @@ impl Connection {
   /// comes to it: such responses have not been written. A response that took longer was written
   /// before the codec read on, if the connection was writing what it was given.
   fn unwritten_responses(&mut self) -> usize {
-    if self.response_ends.is_empty() {
-      return 0;
+    let run = self.pump_runs;
+    // Too few for a flood, or enough of them made at once: what the connection wrote need not
+    // be asked.
+    if self.response_ends.len() < MAX_OUTBOUND_RESPONSES
+      || self
+        .response_ends
+        .iter()
+        .filter(|(_, at_once)| *at_once == Some(run))
+        .count()
+        >= MAX_OUTBOUND_RESPONSES
+    {
+      return self.response_ends.len();
     }
     let pending: u64 = self
       .actions
@@ -4504,7 +4514,6 @@ impl Connection {
       .flatten()
       .unwrap_or(handed);
     let written = if sent < handed { sent } else { u64::MAX };
-    let run = self.pump_runs;
     self
       .response_ends
       .retain(|(end, at_once)| *at_once == Some(run) || *end > written);
