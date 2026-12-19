@@ -168,6 +168,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 
 | Filter | Name | Supports |
 |---|---|---|
+| Adaptive concurrency | `envoy.filters.http.adaptive_concurrency` | |
 | Admission control | `envoy.filters.http.admission_control` | |
 | Alternate protocols cache | `envoy.filters.http.alternate_protocols_cache` | Stores nothing: no upstream is HTTP/3 |
 | API key auth | `envoy.filters.http.api_key_auth` | |

@@ -100,6 +100,16 @@ impl Gauge {
       crate::downstream::with_connection(|c| c.update_metric(id, update));
     }
   }
+  /// Sets the gauge on the downstream connection or, without one, while Envoy creates the network
+  /// filter's configuration. False if neither is at hand, as on the module's timer thread.
+  pub fn set_where_possible(&self, value: u64) -> bool {
+    let Some(id) = self.0 else {
+      return true;
+    };
+    let update = Update::Set(value);
+    crate::downstream::with_connection(|c| c.update_metric(id, update)).is_some()
+      || matches!(config_env::update_metric(id, update), Result::Success)
+  }
 }
 
 /// A histogram of a filter ported from Envoy, which Envoy names in the server's stats scope.

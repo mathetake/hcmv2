@@ -5800,68 +5800,72 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
       modules.join(lib).display()
     );
   }
-  let groups = [(Additions::default(), cases())]
-    .into_iter()
-    .chain(connection_setting_cases())
-    .chain(local_reply_cases())
-    .chain(ip_detection_cases())
-    .chain(runtime_setting_cases())
-    .chain(global_ratelimit_runtime_cases())
-    .chain(mtls_cases())
-    .chain(rds_cases())
-    .chain(scoped_cases())
-    .chain(extended_connect_cases())
-    .chain(proxy_protocol_cases())
-    .chain(drain_cases())
-    .chain(upstream_http2_reuse_cases())
-    .chain(overload_cases())
-    .chain(tracing_cases())
-    .chain(span_cases())
-    .chain(keepalive_cases())
-    .chain(flood_cases())
-    .chain(outbound_flood_cases())
-    .chain(premature_reset_cases())
-    .chain(http2_header_cases())
-    .chain(http2_block_cases())
-    .chain(periodic_log_cases())
-    .chain(unfinished_headers_timer_cases())
-    .chain(http2_encoder_cases())
-    .chain(http2_table_size_cases())
-    .chain(http2_reset_rate_cases())
-    .chain(http2_stream_limit_cases())
-    .chain(http2_header_field_cases())
-    .chain(flush_timeout_cases())
-    .chain(many_routes_cases())
-    .chain(many_policies_cases())
-    .chain(many_rules_cases())
-    .chain(compressor_cases())
-    .chain(decompressor_cases())
-    .chain(set_metadata_cases())
-    .chain(grpc_http1_bridge_cases())
-    .chain(admission_control_cases())
-    .chain(ip_tagging_cases())
-    .chain(custom_response_cases())
-    .chain(cel_cases())
-    .chain(cel_string_cases())
-    .chain(cel_format_cases())
-    .chain(formatter_cases())
-    .chain(ext_proc_attribute_cases())
-    .chain(ext_proc_observability_cases())
-    .chain(callout_retry_cases())
-    .chain(bandwidth_limit_cases())
-    .chain(fault_rate_limit_cases())
-    .chain(cel_matcher_cases())
-    .chain(match_upstream_cases())
-    .chain(retry_priority_cases())
-    .chain(alternate_protocols_cache_cases())
-    .chain(credential_injector_cases())
-    .chain(oauth2_cases())
-    .chain(geoip_cases())
-    .chain(grpc_access_log_cases())
-    .chain(open_telemetry_access_log_cases())
-    .chain(lua_cases())
-    .chain(module_secret_cases())
-    .collect::<Vec<_>>();
+  let groups = [
+    vec![(Additions::default(), cases())],
+    connection_setting_cases(),
+    local_reply_cases(),
+    ip_detection_cases(),
+    runtime_setting_cases(),
+    global_ratelimit_runtime_cases(),
+    mtls_cases(),
+    rds_cases(),
+    scoped_cases(),
+    extended_connect_cases(),
+    proxy_protocol_cases(),
+    drain_cases(),
+    upstream_http2_reuse_cases(),
+    overload_cases(),
+    tracing_cases(),
+    span_cases(),
+    keepalive_cases(),
+    flood_cases(),
+    outbound_flood_cases(),
+    premature_reset_cases(),
+    http2_header_cases(),
+    http2_block_cases(),
+    periodic_log_cases(),
+    unfinished_headers_timer_cases(),
+    http2_encoder_cases(),
+    http2_table_size_cases(),
+    http2_reset_rate_cases(),
+    http2_stream_limit_cases(),
+    http2_header_field_cases(),
+    flush_timeout_cases(),
+    many_routes_cases(),
+    many_policies_cases(),
+    many_rules_cases(),
+    compressor_cases(),
+    decompressor_cases(),
+    set_metadata_cases(),
+    grpc_http1_bridge_cases(),
+    adaptive_concurrency_cases(),
+    admission_control_cases(),
+    ip_tagging_cases(),
+    custom_response_cases(),
+    cel_cases(),
+    cel_string_cases(),
+    cel_format_cases(),
+    formatter_cases(),
+    ext_proc_attribute_cases(),
+    ext_proc_observability_cases(),
+    callout_retry_cases(),
+    bandwidth_limit_cases(),
+    fault_rate_limit_cases(),
+    cel_matcher_cases(),
+    match_upstream_cases(),
+    retry_priority_cases(),
+    alternate_protocols_cache_cases(),
+    credential_injector_cases(),
+    oauth2_cases(),
+    geoip_cases(),
+    grpc_access_log_cases(),
+    open_telemetry_access_log_cases(),
+    lua_cases(),
+    module_secret_cases(),
+  ]
+  .into_iter()
+  .flatten()
+  .collect::<Vec<_>>();
   // `COMPAT_CASE` runs the comma-separated cases, or with a trailing `*`, the cases a name
   // prefixes.
   let only = std::env::var("COMPAT_CASE").ok();
@@ -8895,6 +8899,69 @@ fn grpc_http1_bridge_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
 /// The admission control filter, made to reject every request once one has failed: with the
 /// threshold at 100% and so high an aggression, any failure takes the probability of rejection
 /// past what the random numbers reach.
+/// The adaptive concurrency filter: a request over the limit is answered locally, and the
+/// minimum RTT of a window is the middle of its circllhist bucket.
+fn adaptive_concurrency_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let filter = |rtt: &str, rest: &str| {
+    format!(
+      "- name: aconc\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.adaptive_concurrency.v3.\
+       AdaptiveConcurrency\n    gradient_controller_config:\n      concurrency_limit_params: \
+       {{concurrency_update_interval: 3600s, min_concurrency_limit: 1}}\n      \
+       min_rtt_calc_params: {rtt}\n    enabled: {{default_value: true, runtime_key: \
+       aconc.on}}\n{rest}"
+    )
+  };
+  let routes = "route_config:\n  virtual_hosts:\n  - name: aconc\n    domains: [\"*\"]\n    \
+                routes:\n    - match: {prefix: /}\n      route: {cluster: backend}\n";
+  let fixed = "{fixed_value: 0.01s}";
+  // A slow request and one after it at once, over the limit of 1.
+  let both = || Step::h2(vec![H2Request::get("/slow"), H2Request::get("/")]);
+  let get = |path: &str| req(path, "Host: example.com\r\n");
+  let additions = |filters: String, runtime: &'static str| Additions {
+    filters: filters.leak(),
+    routes,
+    runtime,
+    ..Additions::default()
+  };
+  vec![
+    (
+      additions(filter(fixed, ""), ""),
+      vec![(
+        "adaptive_concurrency_answers_over_the_limit",
+        vec![both(), get("/")],
+      )],
+    ),
+    (
+      additions(
+        filter(
+          fixed,
+          "    concurrency_limit_exceeded_status: {code: 429}\n",
+        ),
+        "",
+      ),
+      vec![("adaptive_concurrency_status", vec![both()])],
+    ),
+    (
+      additions(filter(fixed, ""), "{aconc.on: false}"),
+      vec![("adaptive_concurrency_turned_off_by_runtime", vec![both()])],
+    ),
+    (
+      additions(
+        filter(
+          "{interval: 3600s, request_count: 1, min_concurrency: 1}",
+          "",
+        ),
+        "",
+      ),
+      vec![(
+        "adaptive_concurrency_measures_the_minimum_rtt",
+        vec![get("/slow"), both()],
+      )],
+    ),
+  ]
+}
+
 fn admission_control_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let filter = |criteria: &str| {
     format!(
