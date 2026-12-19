@@ -3144,8 +3144,8 @@ impl Connection {
     } else {
       (&[], None)
     };
-    let mut filters = crate::filter_chain::Filters::new();
-    let mut names = smallvec::SmallVec::new();
+    let mut filters = crate::filter_chain::Filters::with_capacity(configured.len());
+    let mut names = smallvec::SmallVec::with_capacity(configured.len());
     for f in configured {
       if !state.filter_disabled(&f.name).unwrap_or(f.disabled) {
         names.push(f.name.clone());

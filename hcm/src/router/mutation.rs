@@ -80,6 +80,11 @@ impl HeaderMutations {
     Self::build(add, remove, true)
   }
 
+  /// A value to add reads more of the stream than its headers.
+  pub fn reads_stream(&self) -> bool {
+    self.add.iter().any(|h| h.value.reads_stream())
+  }
+
   fn build(add: &[HeaderValueOption], remove: &[String], check: bool) -> Result<Self, String> {
     let mut out = Self::default();
     for option in add {
@@ -146,6 +151,14 @@ enum Rule {
 pub struct HeaderMutationRules(Vec<Rule>);
 
 impl HeaderMutationRules {
+  /// A value to append reads more of the stream than its headers.
+  pub fn reads_stream(&self) -> bool {
+    self.0.iter().any(|r| match r {
+      Rule::Append(m) => m.reads_stream(),
+      Rule::Remove(_) | Rule::RemoveOnMatch(_) => false,
+    })
+  }
+
   pub fn new(rules: &[HeaderMutation]) -> Result<Self, String> {
     rules
       .iter()

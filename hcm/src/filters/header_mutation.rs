@@ -94,6 +94,16 @@ impl Mutations {
     }
   }
 
+  /// The values the level formats for `kind` read more of the stream than its headers.
+  fn reads_stream(&self, kind: HeaderKind) -> bool {
+    self.rules(kind).reads_stream()
+      || kind == HeaderKind::RequestHeaders
+        && self.query.iter().any(|q| match q {
+          QueryMutation::Append { value, .. } => value.reads_stream(),
+          QueryMutation::Remove(_) => false,
+        })
+  }
+
   fn is_empty(&self, kind: HeaderKind) -> bool {
     self.rules(kind).is_empty() && (kind != HeaderKind::RequestHeaders || self.query.is_empty())
   }
@@ -309,15 +319,20 @@ impl Filter {
       return;
     };
     {
+      // The stream's values, which take a while to gather, only if a format reads them.
+      let info = levels()
+        .any(|m| m.reads_stream(kind))
+        .then(|| cb.stream_info().unwrap_or_default());
       let other = |k: HeaderKind| cb.headers(k).filter(|_| k != kind);
+      let none = Context::default();
       let base = Context {
         request_headers: other(HeaderKind::RequestHeaders),
         response_headers: match kind {
           HeaderKind::ResponseTrailers => other(HeaderKind::ResponseHeaders),
           _ => None,
         },
-        info: &cb.stream_info().unwrap_or_default(),
-        ..Context::default()
+        info: info.as_ref().unwrap_or(none.info),
+        ..none
       };
       for m in levels() {
         m.mutate(&mut target, kind, &base);

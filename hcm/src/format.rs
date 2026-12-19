@@ -641,6 +641,22 @@ impl Format {
     self.pieces.iter().all(|p| matches!(p, Piece::Literal(_)))
   }
 
+  /// The format reads more of the stream than the context's headers and local reply body, so its
+  /// context needs the stream's [`StreamInfo`].
+  pub fn reads_stream(&self) -> bool {
+    !self.pieces.iter().all(|p| {
+      matches!(
+        p,
+        Piece::Literal(_)
+          | Piece::Constant(_)
+          | Piece::Header { .. }
+          | Piece::ReqWithoutQuery { .. }
+          | Piece::HeadersBytes(_)
+          | Piece::LocalReplyBody
+      )
+    })
+  }
+
   /// [`Format::format`], borrowing the text of a format without commands.
   pub fn format_cow(&self, ctx: &Context) -> Cow<'_, [u8]> {
     match self.pieces.as_slice() {
@@ -3224,6 +3240,29 @@ pub(crate) mod tests {
     assert_eq!(f.format(&ctx), b"ab0");
     assert!(Format::parse("plain", true).unwrap().is_literal());
     assert!(!Format::parse("%PROTOCOL%", true).unwrap().is_literal());
+  }
+
+  #[test]
+  fn a_format_of_headers_alone_reads_nothing_else_of_the_stream() {
+    let reads = |f: &str| Format::parse(f, true).unwrap().reads_stream();
+    for f in [
+      "plain",
+      "%REQ(:path)%",
+      "a %REQ(x?y):3% %RESP(z)% %TRAILER(t)%",
+      "%REQUEST_HEADERS_BYTES%",
+      "%LOCAL_REPLY_BODY%",
+    ] {
+      assert!(!reads(f), "{f}");
+    }
+    for f in [
+      "%RESPONSE_CODE%",
+      "%REQ(x)% %START_TIME%",
+      "%PROTOCOL%",
+      "%DOWNSTREAM_REMOTE_ADDRESS%",
+      "%FILTER_STATE(a)%",
+    ] {
+      assert!(reads(f), "{f}");
+    }
   }
 
   #[test]
