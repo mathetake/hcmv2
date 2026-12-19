@@ -135,7 +135,7 @@ pub struct TryLog {
   pub bytes_received: u64,
   pub response_headers: Option<HeaderMap>,
   pub response_trailers: Option<HeaderMap>,
-  pub details: Option<&'static str>,
+  pub details: Option<std::borrow::Cow<'static, str>>,
   /// The route's name, metadata and cluster when the upstream request was made.
   pub route_name: Option<Arc<str>>,
   pub route_metadata: Option<Arc<crate::metadata::Metadata>>,
@@ -192,7 +192,7 @@ impl Clone for TryLog {
       bytes_received: self.bytes_received,
       response_headers: self.response_headers.clone(),
       response_trailers: self.response_trailers.clone(),
-      details: self.details,
+      details: self.details.clone(),
       route_name: self.route_name.clone(),
       route_metadata: self.route_metadata.clone(),
       cluster: self.cluster.clone(),
@@ -1351,7 +1351,7 @@ impl StreamState {
     info.cluster = record.cluster.as_deref();
     info.attempt_count = None;
     info.response_code = record.response_code;
-    info.response_code_details = record.details;
+    info.response_code_details = record.details.as_deref();
     info.response_flags = Some(&record.flags);
     info.custom_flags = "";
     info.bytes_received = record.bytes_received;

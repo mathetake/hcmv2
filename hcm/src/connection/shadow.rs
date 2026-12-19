@@ -32,6 +32,9 @@ pub(super) struct Shadow {
   client: UpstreamCodec,
   /// The request bytes, until the connection is ready.
   pending: Option<Vec<u8>>,
+  /// Why the codec refuses the request's headers, which a filter made: once the connection is
+  /// ready, the mirror ends without them.
+  refused: Option<String>,
   /// The whole request went, and the timeout runs.
   request_done: bool,
   /// The route timeout, which the async client's router starts when the request is complete.
@@ -149,6 +152,7 @@ impl Connection {
         }),
       });
       let grpc = crate::router::is_grpc_request(&headers);
+      let refused = super::request_headers_refusal(&headers);
       let chain = self.stream.as_ref().and_then(|s| s.upgrade_chain);
       let logged = !super::upstream_logs(&self.shared, chain).is_empty();
       let log = logged.then(|| {
@@ -181,6 +185,7 @@ impl Connection {
         id,
         client,
         pending: Some(bytes),
+        refused,
         request_done: false,
         timeout_ms,
         started: false,
@@ -427,6 +432,35 @@ impl Connection {
         Some((_, session)) => s.client.resume(session),
         None => s.client.start(),
       };
+      if let Some(message) = s.refused.take() {
+        // `UpstreamCodecFilter::decodeHeaders`: the codec's error is the router's reply to the
+        // async client, which the upstream request logs as its response.
+        let details = super::refused_details(&message);
+        let reply = super::router_reply_with(503, message.into_bytes(), Vec::new(), &details);
+        let (headers, _) = crate::filter_chain::local_reply_headers(
+          &reply,
+          None,
+          &mut (),
+          |_, _| {},
+          |_, _| {},
+          |_, _, _, _| b"text/plain".to_vec(),
+        );
+        if let Some(l) = s.log.as_mut() {
+          l.ready = true;
+          l.timing.upstream_connect_complete = Some(now);
+          l.timing.connection_pool_callback_latency = l
+            .timing
+            .upstream_connect_start
+            .map(|asked| now.saturating_sub(asked));
+          l.record.response_code = Some(503);
+          l.record.flags.set(ResponseFlag::DownstreamProtocolError);
+          l.record.details = Some(details.into());
+          l.record.response_headers = Some(headers);
+        }
+        self.outlier(id, OutlierResult::ConnectSuccess, 0);
+        self.end_shadow(id, Some(false));
+        return;
+      }
       if let Some(l) = s.log.as_mut() {
         l.ready = true;
         l.timing.upstream_connect_complete = Some(now);
@@ -561,6 +595,7 @@ impl Connection {
       no_protocol: !l.ready,
       cluster: Some(s.stats.cluster()),
       response_code: r.response_code,
+      response_code_details: r.details.as_deref(),
       response_flags: Some(&r.flags),
       bytes_received: r.bytes_received,
       bytes_sent: if l.ready { r.bytes_sent } else { 0 },

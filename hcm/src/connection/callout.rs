@@ -45,6 +45,9 @@ pub(super) struct Callout {
   client: UpstreamCodec,
   /// The request head, until the connection is ready.
   pending: Option<Vec<u8>>,
+  /// Why the codec refuses the request's headers, which a filter made: once the connection is
+  /// ready, the router answers the callout `503` rather than send them.
+  refused: Option<String>,
   /// The request body, whether the request is over and its trailers, until the connection is
   /// ready: the router holds them and then sends them at once.
   held_body: Vec<u8>,
@@ -248,6 +251,7 @@ impl Connection {
       }),
     });
     let is_head = headers.get(b":method") == Some(b"HEAD");
+    let refused = super::request_headers_refusal(&headers);
     let retry = state.map(|state| {
       Box::new(CalloutRetry {
         state,
@@ -265,6 +269,7 @@ impl Connection {
       callout_id: request.callout_id,
       client,
       pending: Some(bytes),
+      refused,
       held_end: end_stream && !headers_only,
       held_body: request.body,
       held_trailers: None,
@@ -532,11 +537,19 @@ impl Connection {
     let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
       return;
     };
-    match resumed {
+    let started = match resumed {
       Some((_, session)) => c.client.resume(session),
       None => c.client.start(),
+    };
+    if let Some(message) = c.refused.take() {
+      // `UpstreamCodecFilter::decodeHeaders`: the codec's error is the router's reply, and the
+      // try's connection is let go as for any reply before the response.
+      let details = super::refused_details(&message);
+      let reply = super::router_reply_with(503, message.into_bytes(), Vec::new(), &details);
+      self.callout_reply(id, reply);
+      return;
     }
-    .write_to(&mut bytes);
+    started.write_to(&mut bytes);
     let body = std::mem::take(&mut c.held_body);
     let trailers = c.held_trailers.take();
     let data_ends = c.held_end && trailers.is_none();

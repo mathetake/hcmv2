@@ -1679,6 +1679,17 @@ impl Connection {
         if self.shared.settings.router.upstream_log_on_stream {
           self.log_try(AccessLogType::UpstreamPoolReady);
         }
+        let refusal = self
+          .stream
+          .as_deref()
+          .filter(|s| !s.tunnel)
+          .and_then(|s| s.chain.state().request_headers.as_ref())
+          .and_then(request_headers_refusal);
+        if let Some(message) = refusal {
+          self.refuse_request_headers(id, message);
+          self.connect_began(id);
+          return self.take_actions();
+        }
         let started = match self.resumed.take().filter(|(r, _)| *r == id) {
           Some((_, session)) => self.client.resume(session),
           None => self.client.start(),
@@ -1728,6 +1739,85 @@ impl Connection {
     }
     self.connect_began(id);
     self.take_actions()
+  }
+
+  /// `UpstreamCodecFilter::decodeHeaders` when the codec refuses the request's headers, which a
+  /// filter left without one it needs or gave a name or value that cannot be sent: the router
+  /// replies `503` rather than send them, and the try on the connection `id` ends.
+  fn refuse_request_headers(&mut self, id: UpstreamId, message: String) {
+    match self.resumed.take() {
+      Some((_, session)) => {
+        self.parked.push((id, session));
+        self.actions.push(Action::UpstreamPark(id));
+      },
+      None => self.actions.push(Action::UpstreamClose(id)),
+    }
+    self.upstream = Upstream::None;
+    self.disarm(Timer::UpstreamLog(id));
+    self.client = UpstreamCodec::default();
+    self.stop_router_timers();
+    let details = refused_details(&message);
+    self.flag_try(ResponseFlag::DownstreamProtocolError);
+    let remote = self.downstream.remote;
+    let Some(stream) = self.stream.as_deref_mut() else {
+      return;
+    };
+    stream.upstream_response_done = true;
+    stream.retry = None;
+    // The upstream filter chain makes the reply, which comes back up to the router as the
+    // response of the upstream request: the route's response headers are added as to one, and
+    // the downstream filters hear of no local reply.
+    let reply = router_reply_with(503, message.into_bytes(), Vec::new(), &details);
+    let (grpc, head) = stream.chain.reply_shape();
+    let (mut headers, body) = crate::filter_chain::local_reply_headers(
+      &reply,
+      grpc,
+      &mut (),
+      |_, _| {},
+      |_, _| {},
+      |_, _, _, _| b"text/plain".to_vec(),
+    );
+    let code = status_code(&headers);
+    let info = &mut stream.chain.state_mut().info;
+    info.response_code = code;
+    info.set_flag(ResponseFlag::DownstreamProtocolError);
+    info.set_details(&details);
+    if let Some((selected, _)) = &stream.forwarded {
+      let state = stream.chain.state();
+      let request = state.request_headers.as_ref().unwrap_or(&NO_HEADERS);
+      let mut info = state.info.view();
+      stream.routes.add_route_info(selected, &mut info);
+      info.response_code = code;
+      info.response_code_details = Some(&details);
+      stream
+        .routes
+        .finalize_response_headers(selected, &mut headers, request, &info);
+      if stream.routes.attempt_count_in_response(selected) {
+        headers.set_in_place_num(router::ATTEMPT_COUNT, stream.attempt);
+      }
+    }
+    let state = stream.chain.state_mut();
+    if let Some(r) = state.info.try_log_mut() {
+      r.response_code = code;
+      r.details = Some(details.into());
+      r.response_headers = Some(headers.clone());
+    }
+    state.response_headers = Some(headers);
+    log_try_of(&self.shared, stream, AccessLogType::UpstreamEnd, remote);
+    let headers_only = grpc.is_some() || head || body.is_empty();
+    let mut out = stream.chain.encode_headers(headers_only);
+    if !headers_only {
+      self.apply(out);
+      let Some(stream) = self.stream.as_deref_mut() else {
+        return;
+      };
+      out = stream.chain.encode_data(body, true);
+    }
+    self.apply(out);
+    self.maybe_finish();
+    if self.stream.is_none() {
+      self.pump();
+    }
   }
 
   /// The upstream connection `id` is pending.
@@ -5263,7 +5353,7 @@ impl Connection {
     headers.remove(b"content-type");
     if let Some(r) = stream.chain.state_mut().info.try_log_mut() {
       r.response_headers = Some(headers.clone());
-      r.details = Some("websocket_handshake_unsuccessful");
+      r.details = Some("websocket_handshake_unsuccessful".into());
     }
     true
   }
@@ -6392,6 +6482,76 @@ fn request_tls_names(
   (
     own_sni.or_else(|| auto_sni.filter(|_| !filter_state.has(UPSTREAM_SERVER_NAME))),
     own_san.or_else(|| auto_san.filter(|_| !filter_state.has(UPSTREAM_SUBJECT_ALT_NAMES))),
+  )
+}
+
+/// `checkRequiredRequestHeaders` and `checkValidRequestHeaders`, which Envoy's codecs run on a
+/// request before they encode it: what keeps the request from being sent, if anything.
+fn request_headers_refusal(h: &HeaderMap) -> Option<String> {
+  let missing = |name: &str| Some(format!("missing required header: {name}"));
+  if !h.contains(b":method") {
+    return missing(":method");
+  }
+  if upgrade::is_connect(h) {
+    let (path, protocol) = (h.contains(b":path"), h.contains(b":protocol"));
+    if !h.contains(b":authority") {
+      return missing(":authority");
+    }
+    if path && !protocol {
+      return missing(":protocol");
+    }
+    if !path && protocol {
+      return missing(":path");
+    }
+  } else if !h.contains(b":path") {
+    return missing(":path");
+  }
+  let token = |n: &[u8]| {
+    n.iter()
+      .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(c))
+  };
+  let name_is_valid = |n: &[u8]| match n {
+    [b':'] => false,
+    [b':', rest @ ..] => token(rest),
+    _ => token(n),
+  };
+  let value_is_valid = |v: &[u8]| v.iter().all(|&c| (c == b'\t' || c >= 0x20) && c != 0x7f);
+  let (name, bad_name) = h.iter().find_map(|(name, value)| {
+    if !name_is_valid(name) {
+      Some((name, true))
+    } else if !value_is_valid(value) {
+      Some((name, false))
+    } else {
+      None
+    }
+  })?;
+  // The name may have bytes that cannot be shown, so it is escaped as JSON.
+  let mut escaped = Vec::with_capacity(name.len());
+  for &c in name {
+    match c {
+      b'"' => escaped.extend_from_slice(b"\\\""),
+      b'\\' => escaped.extend_from_slice(b"\\\\"),
+      0x08 => escaped.extend_from_slice(b"\\b"),
+      0x0c => escaped.extend_from_slice(b"\\f"),
+      b'\n' => escaped.extend_from_slice(b"\\n"),
+      b'\r' => escaped.extend_from_slice(b"\\r"),
+      b'\t' => escaped.extend_from_slice(b"\\t"),
+      0 ..= 0x1f => escaped.extend_from_slice(format!("\\u{c:04x}").as_bytes()),
+      c => escaped.push(c),
+    }
+  }
+  Some(format!(
+    "invalid header {}{}",
+    if bad_name { "name: " } else { "value for: " },
+    String::from_utf8_lossy(&escaped)
+  ))
+}
+
+/// The details of the router's reply to a request whose headers the codec refuses.
+fn refused_details(message: &str) -> String {
+  format!(
+    "filter_removed_required_request_headers{{{}}}",
+    message.replace([' ', '\t', '\x0c', '\x0b', '\n', '\r'], "_")
   )
 }
 
@@ -8972,6 +9132,74 @@ mod tests {
     assert_eq!(t, vec!["CONNECT2:backend"]);
     let t = text(&c.on_upstream_ready(2));
     assert!(t[0].contains("\r\nhost: h:81\r\n"), "{t:?}");
+  }
+
+  #[test]
+  fn request_headers_the_codec_refuses() {
+    let refusal = |pairs: &[(&[u8], &[u8])]| {
+      let mut h = HeaderMap::new();
+      for (k, v) in pairs {
+        h.add(k, v);
+      }
+      super::request_headers_refusal(&h)
+    };
+    let get: &[(&[u8], &[u8])] = &[
+      (b":method", b"GET"),
+      (b":path", b"/"),
+      (b":authority", b"h"),
+    ];
+    assert_eq!(refusal(get), None);
+    assert_eq!(
+      refusal(&get[1 ..]).as_deref(),
+      Some("missing required header: :method")
+    );
+    assert_eq!(
+      refusal(&[(b":method", b"GET"), (b":authority", b"h")]).as_deref(),
+      Some("missing required header: :path")
+    );
+    let connect: &[(&[u8], &[u8])] = &[(b":method", b"CONNECT")];
+    assert_eq!(
+      refusal(connect).as_deref(),
+      Some("missing required header: :authority")
+    );
+    assert_eq!(
+      refusal(&[connect[0], (b":authority", b"h:443"), (b":path", b"/")]).as_deref(),
+      Some("missing required header: :protocol")
+    );
+    assert_eq!(
+      refusal(&[
+        connect[0],
+        (b":authority", b"h:443"),
+        (b":protocol", b"websocket")
+      ])
+      .as_deref(),
+      Some("missing required header: :path")
+    );
+    assert_eq!(refusal(&[connect[0], (b":authority", b"h:443")]), None);
+    let with = |k: &'static [u8], v: &'static [u8]| {
+      let mut pairs = get.to_vec();
+      pairs.push((k, v));
+      refusal(&pairs)
+    };
+    assert_eq!(
+      with(b"x", b"a\r\nb").as_deref(),
+      Some("invalid header value for: x")
+    );
+    assert_eq!(
+      with(b"x", b"a\x7f").as_deref(),
+      Some("invalid header value for: x")
+    );
+    assert_eq!(with(b"x", b"a\tb\x80\xff"), None);
+    assert_eq!(
+      with(b"x y", b"v").as_deref(),
+      Some("invalid header name: x y")
+    );
+    assert_eq!(
+      with(b"x\n\"\x01", b"v").as_deref(),
+      Some("invalid header name: x\\n\\\"\\u0001")
+    );
+    assert_eq!(with(b":", b"v").as_deref(), Some("invalid header name: :"));
+    assert_eq!(with(b"X-Mixed_Case", b"v"), None);
   }
 
   #[test]

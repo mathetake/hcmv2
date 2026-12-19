@@ -12645,6 +12645,45 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     (Additions::default(), response_flood_cases()),
     (
       Additions {
+        filters: format!(
+          "- {{name: envoy.filters.http.lua, typed_config: {{\"@type\": \
+           type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua, default_source_code: \
+           {{inline_string: {}}}}}}}\n",
+          serde_json::to_string(LUA_REQUIRED_HEADERS).unwrap()
+        )
+        .leak(),
+        routes:
+          "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    \
+           response_headers_to_add: [{header: {key: x-vh-resp, value: all}}]\n    routes:\n    - \
+           match: {prefix: \"/mirror\"}\n      route:\n        cluster: backend\n        \
+           request_mirror_policies: [{cluster: backend}]\n    - match: {prefix: \"/\"}\n      \
+           route: {cluster: backend}\n",
+        workers: 1,
+        ..Additions::default()
+      },
+      vec![(
+        "filters_remove_required_headers",
+        [
+          "x-remove: :path",
+          "x-remove: :method",
+          "x-remove: :authority",
+          "x-remove: :scheme",
+          "x-remove-response: :status",
+          "x-remove-response: content-length",
+          "x-add-bad: value",
+          "x-add-bad: name",
+          "x-add-bad: nul",
+          "x-add-bad: response",
+          "x-add-bad: callout",
+        ]
+        .iter()
+        .map(|h| req("/echo", &format!("Host: example.com\r\n{h}\r\n")).alone())
+        .chain([req("/mirror", "Host: example.com\r\nx-add-bad: value\r\n").alone()])
+        .collect(),
+      )],
+    ),
+    (
+      Additions {
         hcm: "use_remote_address: true",
         ..Additions::default()
       },
@@ -16314,6 +16353,32 @@ function envoy_on_request(h)
   count = count + 1
   h:headers():add("x-count", tostring(count))
   h:headers():add("x-context", tostring(h:filterContext():get("ctx")))
+end
+"#;
+
+/// A script that removes the request header that `x-remove` names, or the response header that
+/// `x-remove-response` names, or adds one that is not valid.
+const LUA_REQUIRED_HEADERS: &str = r#"
+function envoy_on_request(h)
+  local r = h:headers():get("x-remove")
+  if r then h:headers():remove(r) end
+  local s = h:headers():get("x-remove-response")
+  if s then h:streamInfo():dynamicMetadata():set("t", "remove", s) end
+  local a = h:headers():get("x-add-bad")
+  if a == "value" then h:headers():add("x-inj", "a\r\nx-evil: 1") end
+  if a == "name" then h:headers():add("x bad", "v") end
+  if a == "nul" then h:headers():add("x-nul", "a\0b") end
+  if a == "response" then h:streamInfo():dynamicMetadata():set("t", "add", "1") end
+  if a == "callout" then
+    local hs, body = h:httpCall("backend", {[":method"] = "GET", [":path"] = "/echo",
+      [":authority"] = "example.com", ["x-inj"] = "a\r\nx-evil: 1"}, "", 1000)
+    h:respond({[":status"] = "200", ["x-callout-status"] = hs[":status"]}, body)
+  end
+end
+function envoy_on_response(h)
+  local m = h:streamInfo():dynamicMetadata():get("t")
+  if m and m["remove"] then h:headers():remove(m["remove"]) end
+  if m and m["add"] then h:headers():add("x-inj", "a\r\nx-evil: 1") end
 end
 "#;
 

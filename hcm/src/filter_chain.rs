@@ -313,6 +313,15 @@ impl FilterChain {
     self.run(Direction::Decode, Frame::Trailers)
   }
 
+  /// What a local reply to the request is shaped by: whether it is a gRPC request, and if so
+  /// whether it is a `HEAD` one; and whether it is a `HEAD` request.
+  pub fn reply_shape(&self) -> (Option<bool>, bool) {
+    (
+      self.is_grpc_request.then_some(self.is_head_request),
+      self.is_head_request,
+    )
+  }
+
   pub fn encode_headers(&mut self, end_stream: bool) -> Outputs {
     self.encode.started = true;
     self.run(Direction::Encode, Frame::Headers(end_stream))
@@ -963,6 +972,31 @@ impl FilterChain {
   }
 
   fn emit(&mut self, dir: Direction, frame: Frame, out: &mut Outputs) {
+    // `checkRequiredResponseHeaders` on what the encoder filters leave: without a `:status` that is
+    // a number the response is replaced by a `502`, which the filters do not see.
+    if dir == Direction::Encode
+      && matches!(frame, Frame::Headers(_))
+      && !self
+        .state
+        .response_headers
+        .as_ref()
+        .and_then(|h| h.get(b":status"))
+        .is_some_and(|v| {
+          std::str::from_utf8(v).is_ok_and(|v| v.trim_ascii().parse::<u64>().is_ok())
+        })
+    {
+      self.state.local_reply = Some(LocalReplyRequest {
+        mutations: None,
+        status: 502,
+        headers: Vec::new(),
+        body: b"missing required header: :status".to_vec(),
+        details: "filter_removed_required_response_headers{missing_required_header:_:status}"
+          .to_string(),
+        grpc_status: None,
+        remove_headers: Vec::new(),
+      });
+      return;
+    }
     self.flush_watermarks(out);
     let d = self.dir_mut(dir);
     let output = match (dir, frame) {
@@ -1608,8 +1642,10 @@ mod tests {
 
   fn chain(scripts: Vec<Script>) -> (FilterChain, Log) {
     let log: Log = Rc::default();
+    // The codec gives a response its `:status`.
     let state = StreamState {
       request_headers: Some(HeaderMap::new()),
+      response_headers: Some(status_headers("200")),
       ..Default::default()
     };
     let names = ["a", "b", "c", "d"];
@@ -2601,7 +2637,7 @@ mod tests {
         3,
       );
       c.decode_headers(true);
-      c.state_mut().response_headers = Some(HeaderMap::new());
+      c.state_mut().response_headers = Some(status_headers("200"));
       let mut out = c.encode_headers(false);
       out.extend(c.encode_data(b"abc".to_vec(), false));
       out.extend(c.encode_data(b"d".to_vec(), false));
@@ -3012,6 +3048,38 @@ mod tests {
       take(&notes),
       ["req_headers: - - -", "req_body: q - -", "resp_body: - - rs",]
     );
+  }
+
+  #[test]
+  fn a_response_left_without_a_status_is_replaced_by_a_502() {
+    for status in [None, Some("abc")] {
+      let (mut c, _) = chain(vec![Script::default()]);
+      c.decode_headers(true);
+      let mut h = HeaderMap::new();
+      if let Some(s) = status {
+        h.add(b":status", s.as_bytes());
+      }
+      h.add(b"x-up", b"1");
+      c.state_mut().response_headers = Some(h);
+      assert_eq!(
+        c.encode_headers(true),
+        vec![
+          ChainOutput::ResponseHeaders { end_stream: false },
+          ChainOutput::ResponseData {
+            data: b"missing required header: :status".to_vec().into(),
+            end_stream: true,
+          },
+        ],
+        "{status:?}"
+      );
+      let h = c.state().response_headers.as_ref().unwrap();
+      assert_eq!(h.get(b":status"), Some(&b"502"[..]));
+      assert_eq!(h.get(b"x-up"), None);
+      assert_eq!(
+        c.state().info.response_code_details.as_deref(),
+        Some("filter_removed_required_response_headers{missing_required_header:_:status}")
+      );
+    }
   }
 
   #[test]
