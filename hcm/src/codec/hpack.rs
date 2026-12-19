@@ -227,6 +227,11 @@ impl Table {
     }
   }
 
+  /// The last index of the whole address space.
+  fn top(&self) -> usize {
+    STATIC.len() + self.entries.len()
+  }
+
   /// The name and value at `index` of the whole address space: the static table, then this one.
   fn get(&self, index: usize) -> Result<(&[u8], &[u8]), HpackError> {
     match index {
@@ -256,11 +261,15 @@ impl From<HpackError> for Unread {
   }
 }
 
-/// Reads an integer with an `n`-bit prefix (Section 5.1) at `*at`, moving past it.
-fn read_int(block: &[u8], at: &mut usize, n: u32) -> Result<usize, Unread> {
+/// Reads an integer with an `n`-bit prefix (Section 5.1) at `*at`, moving past it. One over `max`
+/// is an error, as soon as what has come of it is, as with nghttp2's `hd_inflate_read_len`.
+fn read_int(block: &[u8], at: &mut usize, n: u32, max: usize) -> Result<usize, Unread> {
   let mask = (1usize << n) - 1;
   let first = *block.get(*at).ok_or(Unread::Short)? as usize & mask;
   *at += 1;
+  if first > max {
+    return Err(Unread::Bad);
+  }
   if first < mask {
     return Ok(first);
   }
@@ -275,6 +284,9 @@ fn read_int(block: &[u8], at: &mut usize, n: u32) -> Result<usize, Unread> {
     }
     value += usize::from(b & 0x7f) << shift;
     shift += 7;
+    if value > max {
+      return Err(Unread::Bad);
+    }
     if b & 0x80 == 0 {
       return Ok(value);
     }
@@ -291,10 +303,7 @@ fn read_string<'a>(
   max: usize,
 ) -> Result<&'a [u8], Unread> {
   let huffman = block.get(*at).ok_or(Unread::Short)? & 0x80 != 0;
-  let len = read_int(block, at, 7)?;
-  if len > max {
-    return Err(Unread::Bad);
-  }
+  let len = read_int(block, at, 7, max)?;
   let raw = block.get(*at .. *at + len).ok_or(Unread::Short)?;
   *at += len;
   if !huffman {
@@ -432,12 +441,12 @@ impl Decoder {
       return Err(Unread::Bad);
     }
     if b & 0x80 != 0 {
-      let index = read_int(block, at, 7)?;
+      let index = read_int(block, at, 7, self.table.top())?;
       let (name, value) = self.table.get(index)?;
       f(name, value);
       *headers = true;
     } else if b & 0x40 != 0 {
-      let index = read_int(block, at, 6)?;
+      let index = read_int(block, at, 6, self.table.top())?;
       let entry = {
         let name = if index == 0 {
           read_string(block, at, &mut self.name, max)?
@@ -451,14 +460,14 @@ impl Decoder {
       self.table.insert(entry);
       *headers = true;
     } else if b & 0x20 != 0 {
-      let size = read_int(block, at, 5)?;
-      if *headers || size > self.limit {
+      let size = read_int(block, at, 5, self.limit)?;
+      if *headers {
         return Err(Unread::Bad);
       }
       self.table.resize(size);
       self.owed = false;
     } else {
-      let index = read_int(block, at, 4)?;
+      let index = read_int(block, at, 4, self.table.top())?;
       let name = if index == 0 {
         read_string(block, at, &mut self.name, max)?
       } else {
@@ -488,14 +497,14 @@ pub fn field_needs(bytes: &[u8]) -> usize {
     _ => (4, true),
   };
   let mut at = 0;
-  let Ok(index) = read_int(bytes, &mut at, prefix) else {
+  let Ok(index) = read_int(bytes, &mut at, prefix, usize::MAX) else {
     return more;
   };
   if !strings {
     return at.max(more);
   }
   for _ in 0 .. if index == 0 { 2 } else { 1 } {
-    let Ok(len) = read_int(bytes, &mut at, 7) else {
+    let Ok(len) = read_int(bytes, &mut at, 7, usize::MAX) else {
       return more.max(at + 1);
     };
     at = at.saturating_add(len);
@@ -1599,9 +1608,17 @@ mod tests {
     assert_eq!(read(&mut d, &[0x20], &mut false), Ok(1));
     assert_eq!(read(&mut d, &[0x20], &mut true), Err(HpackError));
     // An integer that never ends is short until it is too long.
-    assert_eq!(read(&mut d, &[0xff, 0x80, 0x80], &mut false), Ok(0));
+    assert_eq!(read(&mut d, &[0x0f, 0x80, 0x80], &mut false), Ok(0));
     assert_eq!(
-      read(&mut d, &[0xff, 0x80, 0x80, 0x80, 0x80, 0x80], &mut false),
+      read(&mut d, &[0x0f, 0x80, 0x80, 0x80, 0x80, 0x80], &mut false),
+      Err(HpackError)
+    );
+    // One past its most is an error before it ends, as with nghttp2: an index past the tables,
+    // a table size over the limit.
+    assert_eq!(read(&mut d, &[0xff, 0x80], &mut false), Err(HpackError));
+    assert_eq!(read(&mut d, &[0x3e], &mut false), Ok(1));
+    assert_eq!(
+      read(&mut d, &[0x3f, 0xff, 0xff], &mut false),
       Err(HpackError)
     );
   }
