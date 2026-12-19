@@ -13930,6 +13930,11 @@ fn http2_odd_frame_cases() -> Vec<Case> {
       cut.truncate(11);
       cut
     }),
+    after("h2_odd_frame_headers_size_update_in_six_bytes", {
+      let mut long = vec![0x3f, 0x9f, 0x80, 0x80, 0x80, 0x00];
+      long.extend(&block);
+      f(1, 0x5, 3, &long)
+    }),
     after(
       "h2_odd_frame_headers_size_update_after_a_header_cut_short",
       {

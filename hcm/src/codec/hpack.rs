@@ -273,22 +273,23 @@ fn read_int(block: &[u8], at: &mut usize, n: u32, max: usize) -> Result<usize, U
   if first < mask {
     return Ok(first);
   }
-  let mut value = mask;
+  let mut value = mask as u64;
   let mut shift = 0;
   loop {
     let b = *block.get(*at).ok_or(Unread::Short)?;
     *at += 1;
-    // Nothing this codec reads comes near 2^28; more is a peer trying to overflow.
-    if shift > 21 {
+    // As nghttp2's `decode_length` has it, the value must fit 32 bits, whatever bytes it takes.
+    let add = u64::from(b & 0x7f);
+    if shift >= 32 || u64::from(u32::MAX) >> shift < add {
       return Err(Unread::Bad);
     }
-    value += usize::from(b & 0x7f) << shift;
+    value += add << shift;
     shift += 7;
-    if value > max {
+    if value > u64::from(u32::MAX) || value > max as u64 {
       return Err(Unread::Bad);
     }
     if b & 0x80 == 0 {
-      return Ok(value);
+      return Ok(value as usize);
     }
   }
 }
@@ -1806,12 +1807,31 @@ mod tests {
     assert_eq!(read(&mut d, &[0x20], &mut true), Err(HpackError));
     // One that comes later fails at its first byte.
     assert_eq!(read(&mut d, &[0x3f], &mut true), Err(HpackError));
-    // An integer that never ends is short until it is too long.
+    // An integer that never ends is short until it is too long: five bytes after its prefix are
+    // as many as nghttp2 reads, as long as its value fits 32 bits. Bytes of nothing count.
     assert_eq!(read(&mut d, &[0x0f, 0x80, 0x80], &mut false), Ok(0));
     assert_eq!(
       read(&mut d, &[0x0f, 0x80, 0x80, 0x80, 0x80, 0x80], &mut false),
+      Ok(0)
+    );
+    assert_eq!(
+      read(
+        &mut d,
+        &[0x0f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        &mut false
+      ),
       Err(HpackError)
     );
+    assert_eq!(
+      read(&mut d, &[0x3f, 0x9f, 0x80, 0x80, 0x80, 0x00], &mut false),
+      Ok(6)
+    );
+    // A length of 2^32 or more fails at the byte that makes it so.
+    let mut free = Decoder::new(4096);
+    let long = [0x00, 0xff, 0x80, 0x80, 0x80, 0x80, 0x0f];
+    assert_eq!(read(&mut free, &long, &mut false), Ok(0));
+    let past = [0x00, 0xff, 0x80, 0x80, 0x80, 0x80, 0x10];
+    assert_eq!(read(&mut free, &past, &mut false), Err(HpackError));
     // One past its most is an error before it ends, as with nghttp2: an index past the tables,
     // a table size over the limit.
     assert_eq!(read(&mut d, &[0xff, 0x80], &mut false), Err(HpackError));
