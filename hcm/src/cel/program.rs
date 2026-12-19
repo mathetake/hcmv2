@@ -1,11 +1,12 @@
 //! An expression made ready to evaluate, and its evaluation, as Envoy's
 //! `source/extensions/filters/common/expr/evaluator.cc` sets cel-cpp up to do it: without
-//! comprehensions, string concatenation, list concatenation and conversions to strings.
+//! comprehensions and list concatenation, and with string concatenation, conversions to strings
+//! and the strings extension only where a `cel_config` turns them on.
 
 use super::ast::{Constant, Expr, MAX_DEPTH};
 use super::attributes::Root;
-use super::time;
 use super::value::{Attributes, Error as Failure, Map, Type, Value};
+use super::{strings, time};
 use envoy_types::pb::envoy::config::core::v3::CelExpressionConfig;
 use envoy_types::pb::xds::r#type::v3::CelExpression;
 use regex::Regex;
@@ -21,6 +22,8 @@ pub struct Options {
   pub string_conversion: bool,
   /// `+` of two strings, or of two bytes.
   pub string_concat: bool,
+  /// The functions of cel-cpp's strings extension, such as `split` and `format`.
+  pub string_functions: bool,
 }
 
 impl Options {
@@ -28,12 +31,10 @@ impl Options {
     let Some(config) = config else {
       return Ok(Self::default());
     };
-    if config.enable_string_functions {
-      return Err("cel_config enable_string_functions is not supported yet".to_string());
-    }
     Ok(Self {
       string_conversion: config.enable_string_conversion,
       string_concat: config.enable_string_concat,
+      string_functions: config.enable_string_functions,
     })
   }
 }
@@ -110,12 +111,47 @@ enum Function {
   ReExtract,
   ReCapture,
   ReCaptureN,
+  Split,
+  LowerAscii,
+  UpperAscii,
+  Replace,
+  CharAt,
+  IndexOf,
+  LastIndexOf,
+  Substring,
+  Trim,
+  Format,
+  Quote,
+  Join,
+  Reverse,
 }
 
 /// The function of the name, with or without a receiver, that takes `count` arguments, the
 /// receiver among them.
 fn function(name: &str, receiver: bool, count: usize, options: Options) -> Option<Function> {
   use Function::*;
+  if options.string_functions {
+    // The strings extension's, all but `strings.quote` called on what they work on.
+    let found = match (name, receiver, count) {
+      ("split", true, 2 | 3) => Some(Split),
+      ("lowerAscii", true, 1) => Some(LowerAscii),
+      ("upperAscii", true, 1) => Some(UpperAscii),
+      ("replace", true, 3 | 4) => Some(Replace),
+      ("charAt", true, 2) => Some(CharAt),
+      ("indexOf", true, 2 | 3) => Some(IndexOf),
+      ("lastIndexOf", true, 2 | 3) => Some(LastIndexOf),
+      ("substring", true, 2 | 3) => Some(Substring),
+      ("trim", true, 1) => Some(Trim),
+      ("format", true, 2) => Some(Format),
+      ("strings.quote", false, 1) => Some(Quote),
+      ("join", true, 1 | 2) => Some(Join),
+      ("reverse", true, 1) => Some(Reverse),
+      _ => None,
+    };
+    if found.is_some() {
+      return found;
+    }
+  }
   Some(match (name, receiver, count) {
     ("_+_", false, 2) if options.string_concat => AddOrConcat,
     ("string", false, 1) if options.string_conversion => ToString,
@@ -285,9 +321,11 @@ fn compile(e: &Expr, options: Options, depth: usize) -> Result<Node, String> {
         },
         ("_&&_" | "_||_" | "_?_:_", ..) => return Err(unknown()),
         _ => {
-          // Functions in the namespace `re` are written as calls on it.
+          // Functions in the namespaces `re` and `strings` are written as calls on them.
           let namespaced = match target.as_deref() {
-            Some(Expr::Ident(namespace)) if namespace == "re" => Some(format!("re.{name}")),
+            Some(Expr::Ident(namespace)) if namespace == "re" || namespace == "strings" => {
+              Some(format!("{namespace}.{name}"))
+            },
             _ => None,
           };
           let (name, target) = match &namespaced {
@@ -425,7 +463,7 @@ impl<'a> Evaluation<'a> {
       Node::Call(function, nodes) => {
         // Every function but the logical ones, which are not calls here, is strict: an
         // argument that is an error is the call's value.
-        let mut args: [Value<'a>; 3] = [Value::Null, Value::Null, Value::Null];
+        let mut args: [Value<'a>; 4] = [Value::Null, Value::Null, Value::Null, Value::Null];
         for (arg, node) in args.iter_mut().zip(nodes) {
           match self.value(node) {
             e @ Value::Error(_) if *function != Function::NotStrictlyFalse => return e,
@@ -607,6 +645,31 @@ impl<'a> Evaluation<'a> {
       (ReExtract, [String(s), String(pattern), String(rewrite)]) => re_extract(s, pattern, rewrite),
       (ReCapture, [String(s), String(pattern)]) => re_capture(s, pattern),
       (ReCaptureN, [String(s), String(pattern)]) => re_capture_n(s, pattern),
+      (Split, [String(s), String(delimiter)]) => strings::split(s, delimiter, -1),
+      (Split, [String(s), String(delimiter), Int(limit)]) => strings::split(s, delimiter, *limit),
+      (LowerAscii, [String(s)]) => String(Cow::Owned(s.to_ascii_lowercase())),
+      (UpperAscii, [String(s)]) => String(Cow::Owned(s.to_ascii_uppercase())),
+      (Replace, [String(s), String(needle), String(with)]) => strings::replace(s, needle, with, -1),
+      (Replace, [String(s), String(needle), String(with), Int(limit)]) => {
+        strings::replace(s, needle, with, *limit)
+      },
+      (CharAt, [String(s), Int(pos)]) => strings::char_at(s, *pos),
+      (IndexOf, [String(s), String(needle)]) => strings::index_of(s, needle, None),
+      (IndexOf, [String(s), String(needle), Int(from)]) => {
+        strings::index_of(s, needle, Some(*from))
+      },
+      (LastIndexOf, [String(s), String(needle)]) => strings::last_index_of(s, needle, None),
+      (LastIndexOf, [String(s), String(needle), Int(to)]) => {
+        strings::last_index_of(s, needle, Some(*to))
+      },
+      (Substring, [String(s), Int(start)]) => strings::substring(s, *start, None),
+      (Substring, [String(s), Int(start), Int(end)]) => strings::substring(s, *start, Some(*end)),
+      (Trim, [String(s)]) => strings::trim(s),
+      (Format, [String(f), List(args)]) => strings::format(f, args, self.attributes),
+      (Quote, [String(s)]) => strings::quote(s),
+      (Join, [List(list)]) => strings::join(list, ""),
+      (Join, [List(list), String(separator)]) => strings::join(list, separator),
+      (Reverse, [String(s)]) => String(Cow::Owned(s.chars().rev().collect())),
       _ => NO_OVERLOAD,
     }
   }

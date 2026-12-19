@@ -302,6 +302,22 @@ fn fraction(nanos: Nanos) -> String {
 
 /// `EncodeTimestampToJson`: the timestamp of RFC 3339 in UTC.
 pub fn format_timestamp(t: Nanos) -> String {
+  timestamp_text(t, fraction)
+}
+
+/// The timestamp as `%Y-%m-%d%ET%H:%M:%E*SZ` writes it, which is as `format_timestamp` does
+/// but with the fewest digits of the fraction.
+pub fn debug_timestamp(t: Nanos) -> String {
+  timestamp_text(t, |nanos| {
+    if nanos == 0 {
+      String::new()
+    } else {
+      format!(".{nanos:09}").trim_end_matches('0').to_string()
+    }
+  })
+}
+
+fn timestamp_text(t: Nanos, fraction: fn(Nanos) -> String) -> String {
   let days = t.div_euclid(DAY) as i64;
   let in_day = t.rem_euclid(DAY);
   let (year, month, day) = civil_from_days(days);

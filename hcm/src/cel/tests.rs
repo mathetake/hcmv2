@@ -807,13 +807,126 @@ fn a_configuration_turns_on_conversions_to_strings_and_their_concatenation() {
     is("'a' + 1", Some(&concat)).unwrap(),
     "error(NoSuchOverload)"
   );
+}
+
+/// The strings extension, which `enable_string_functions` turns on, as cel-cpp has it: positions
+/// count code points, and an out-of-range one is an error.
+#[test]
+fn a_configuration_turns_on_the_string_functions() {
+  let functions = with(|c: &mut CelExpressionConfig| c.enable_string_functions = true);
+  let is = |text: &str| {
+    let program = Program::new(
+      &parse(text).unwrap(),
+      Options::new(Some(&functions)).unwrap(),
+    )
+    .unwrap_or_else(|e| panic!("{text}: {e}"));
+    shown(&program.evaluate(&Context::default()))
+  };
+  for (text, value) in [
+    ("'a,b,,c'.split(',')", r#"["a", "b", "", "c"]"#),
+    ("'a,b,c'.split(',', 2)", r#"["a", "b,c"]"#),
+    ("'a,b,c'.split(',', 0)", "[]"),
+    ("'a,b,c'.split(',', -1)", r#"["a", "b", "c"]"#),
+    ("'a,'.split(',')", r#"["a", ""]"#),
+    ("''.split(',')", r#"[""]"#),
+    ("'a©b'.split('')", r#"["a", "©", "b"]"#),
+    ("'abc'.split('', 2)", r#"["a", "bc"]"#),
+    ("''.split('')", r#"[""]"#),
+    ("'TacoCat'.lowerAscii()", r#""tacocat""#),
+    ("'TacoCÆt'.upperAscii()", r#""TACOCÆT""#),
+    ("'aXbXc'.replace('X', '-')", r#""a-b-c""#),
+    ("'aXbXc'.replace('X', '-', 1)", r#""a-bXc""#),
+    ("'aXbXc'.replace('X', '-', 0)", r#""aXbXc""#),
+    ("'abc'.replace('', '-')", r#""-a-b-c-""#),
+    ("'abc'.replace('', '-', 2)", r#""-a-bc""#),
+    ("''.replace('', '-')", r#""-""#),
+    ("'tacocat'.charAt(3)", r#""o""#),
+    ("'ta©o'.charAt(2)", r#""©""#),
+    ("'tacocat'.charAt(7)", r#""""#),
+    ("'tacocat'.charAt(8)", "error(Invalid)"),
+    ("'tacocat'.charAt(-1)", "error(Invalid)"),
+    ("'tacocat'.indexOf('c')", "2"),
+    ("'tacocat'.indexOf('c', 3)", "4"),
+    ("'tacocat'.indexOf('c', -9)", "error(Invalid)"),
+    ("'tacocat'.indexOf('x')", "-1"),
+    ("'tacocat'.indexOf('')", "0"),
+    ("'tacocat'.indexOf('', 7)", "7"),
+    ("'tacocat'.indexOf('c', 8)", "error(Invalid)"),
+    ("'ta©o©'.indexOf('©', 3)", "4"),
+    ("'tacocat'.lastIndexOf('c')", "4"),
+    ("'tacocat'.lastIndexOf('c', 3)", "2"),
+    ("'tacocat'.lastIndexOf('')", "7"),
+    ("'tacocat'.lastIndexOf('c', -1)", "error(Invalid)"),
+    ("'tacocat'.lastIndexOf('c', 8)", "error(Invalid)"),
+    ("'tacocat'.lastIndexOf('cat', 6)", "4"),
+    ("'tacocat'.substring(4)", r#""cat""#),
+    ("'tacocat'.substring(7)", r#""""#),
+    ("'tacocat'.substring(8)", "error(Invalid)"),
+    ("'tacocat'.substring(-1)", "error(Invalid)"),
+    ("'tacocat'.substring(0, 4)", r#""taco""#),
+    ("'tacocat'.substring(4, 4)", r#""""#),
+    ("'ta©o©αT'.substring(2, 6)", r#""©o©α""#),
+    ("'tacocat'.substring(7, 7)", r#""""#),
+    // cel-cpp finds an end only before the string's end.
+    ("'tacocat'.substring(4, 7)", "error(Invalid)"),
+    ("'tacocat'.substring(3, 2)", "error(Invalid)"),
+    (r"' \t a b \u3000'.trim()", r#""a b""#),
+    ("'  '.trim()", r#""""#),
+    (r#"strings.quote('a"b\\c\nd')"#, r#""\"a\\\"b\\\\c\\nd\"""#),
+    ("['a', 'b'].join()", r#""ab""#),
+    ("['a', 'b'].join('-')", r#""a-b""#),
+    ("[].join('-')", r#""""#),
+    ("['a', 1].join('-')", "error(NoSuchOverload)"),
+    ("'ta©o'.reverse()", r#""o©at""#),
+    ("'%s, %d%%'.format(['a', 1])", r#""a, 1%""#),
+    (
+      "'%s'.format([[1, 'a', 2.5, true, null]])",
+      r#""[1, a, 2.5, true, null]""#,
+    ),
+    ("'%s'.format([{'b': 1, 'a': [2]}])", r#""{a: [2], b: 1}""#),
+    ("'%s %s'.format([1.0, 1234567.0])", r#""1 1.23457e+06""#),
+    (
+      "'%s %s %s'.format([0.0001, 0.00001, -0.0])",
+      r#""0.0001 1e-05 -0""#,
+    ),
+    ("'%s'.format([double('nan')])", r#""NaN""#),
+    (
+      "'%s %s'.format([duration('1.5s'), timestamp('2024-01-02T03:04:05.5Z')])",
+      r#""1.500s 2024-01-02T03:04:05.5Z""#,
+    ),
+    (
+      "'%s %s'.format([type(1), type(duration('1s'))])",
+      r#""int google.protobuf.Duration""#,
+    ),
+    ("'%d %d'.format([-3, 4u])", r#""-3 4""#),
+    ("'%d'.format([1.5])", r#""1.500000""#),
+    (
+      "'%f %.2f %.0f'.format([1.5, 2.675, 2.5])",
+      r#""1.500000 2.67 2""#,
+    ),
+    (
+      "'%e %.2e'.format([1234.5, 0.0])",
+      r#""1.234500e+03 0.00e+00""#,
+    ),
+    ("'%f %e'.format(['NaN', '-Infinity'])", r#""NaN -Infinity""#),
+    ("'%f'.format(['nan'])", "error(Invalid)"),
+    ("'%b %b %b'.format([5, -5, true])", r#""101 -101 1""#),
+    ("'%x %X %x'.format([255, -255, 'hi'])", r#""ff -FF 6869""#),
+    ("'%o'.format([8])", r#""10""#),
+    ("'%s'.format([])", "error(Invalid)"),
+    ("'%'.format([1])", "error(Invalid)"),
+    ("'%q'.format([1])", "error(Invalid)"),
+    ("'%.f'.format([1.0])", "error(Invalid)"),
+    ("'%.1001f'.format([1.0])", "error(Invalid)"),
+    ("'%.3'.format([1.0])", "error(Invalid)"),
+    ("'%d'.format(['a'])", "error(Invalid)"),
+  ] {
+    assert_eq!(is(text), value, "{text}");
+  }
+  // Without the option none of them is there.
   assert_eq!(
-    Options::new(Some(&with(|c: &mut CelExpressionConfig| {
-      c.enable_string_functions = true
-    })))
-    .err()
-    .unwrap(),
-    "cel_config enable_string_functions is not supported yet"
+    Program::parse("'a'.trim()").err().unwrap(),
+    "No overload found in reference resolve step for trim"
   );
 }
 

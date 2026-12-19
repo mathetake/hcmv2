@@ -2148,14 +2148,6 @@ mod tests {
       with_policy(with_condition("[1].exists(x, x == 1)")),
       "failed to create an expression: Comprehension support is disabled"
     );
-    let mut functions = with_condition("true");
-    functions.cel_config = Some(with(|c: &mut CelExpressionConfig| {
-      c.enable_string_functions = true
-    }));
-    assert_eq!(
-      with_policy(functions),
-      "cel_config enable_string_functions is not supported yet"
-    );
     let mut checked = policy(vec![any_perm()], vec![any_princ()]);
     checked.checked_condition = Some(Default::default());
     assert_eq!(
