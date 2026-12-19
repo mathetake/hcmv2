@@ -673,21 +673,24 @@ impl Http2Server {
     match head.kind {
       DATA => return self.data_head(head),
       HEADERS => {
+        // nghttp2 reads no further, and Envoy's codec does not count, a frame too short for its
+        // pad length, which breaks the protocol, or for its priority alone, which is of a wrong
+        // size.
+        let fixed = fixed_len(head.flags);
+        let padded = head.flags & PADDED != 0;
+        if padded && head.len == 0 {
+          return self.fail(PROTOCOL_ERROR);
+        }
+        if !padded && head.len < fixed {
+          return self.fail(FRAME_SIZE_ERROR);
+        }
         self.count_payload(head.stream, head.len == 0, head.flags & END_STREAM != 0);
         if self.closed {
           return;
         }
-        let fixed = fixed_len(head.flags);
+        // One too short for its pad length and its priority breaks the protocol, once counted.
         if head.len < fixed {
-          // Too short for its pad length, or for that and its priority, it breaks the protocol to
-          // nghttp2; too short for its priority alone, it is of a wrong size.
-          return self.fail(
-            if head.flags & PADDED != 0 {
-              PROTOCOL_ERROR
-            } else {
-              FRAME_SIZE_ERROR
-            },
-          );
+          return self.fail(PROTOCOL_ERROR);
         }
         if head.stream == 0 {
           return self.invalid(0);
@@ -700,12 +703,14 @@ impl Http2Server {
         }
       },
       CONTINUATION => {
+        // nghttp2 ends the session for one with no block open as it reads its head, before
+        // Envoy's codec counts it.
+        if self.block.is_none() {
+          return self.fail(PROTOCOL_ERROR);
+        }
         self.count_payload(head.stream, head.len == 0, false);
         if self.closed {
           return;
-        }
-        if self.block.is_none() {
-          return self.fail(PROTOCOL_ERROR);
         }
       },
       _ => {},
@@ -3875,6 +3880,26 @@ mod tests {
     assert_eq!(flood(&mut r), None);
     r.send(&frame(CONTINUATION, 0, 1, &[]));
     assert_eq!(flood(&mut r), Some((Flood::EmptyFrames, Some(1))));
+    // A `HEADERS` frame too short for its priority is of a wrong size before it is counted.
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.send(&frame(DATA, 0, 1, &[]));
+    r.send(&frame(HEADERS, PRIORITY_FLAG, 3, &[]));
+    assert_eq!(goaway(&r.out()), Some(FRAME_SIZE_ERROR));
+    assert!(!r
+      .events()
+      .iter()
+      .any(|e| matches!(e, Http2Event::Flood { .. })));
+    // A `CONTINUATION` frame with no block open breaks the protocol before it is counted.
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.send(&frame(DATA, 0, 1, &[]));
+    r.send(&frame(CONTINUATION, END_STREAM, 1, &[]));
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    assert!(!r
+      .events()
+      .iter()
+      .any(|e| matches!(e, Http2Event::Flood { .. })));
 
     // The limit is the configuration's.
     let mut r = Raw::with(&Http2Settings {
