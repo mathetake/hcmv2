@@ -335,6 +335,8 @@ pub struct Http2Server {
   peer_last_stream: u32,
   /// The client sent a `GOAWAY`.
   peer_went_away: bool,
+  /// The head of the client's first frame is read.
+  first_frame_read: bool,
   /// The `RST_STREAM` frames that are counted and not written yet.
   unwritten_resets: u64,
   encoder: Encoder,
@@ -442,6 +444,7 @@ impl Http2Server {
       no_priorities: None,
       peer_last_stream: 0x7fff_ffff,
       peer_went_away: false,
+      first_frame_read: false,
       unwritten_resets: 0,
       encoder: {
         let mut encoder = Encoder::default();
@@ -595,6 +598,13 @@ impl Http2Server {
 
   /// The head of a frame is read, with `available` bytes after it in hand.
   fn on_head(&mut self, head: Head, available: usize) {
+    // nghttp2's `NGHTTP2_IB_READ_FIRST_SETTINGS`: the preface goes on with the client's
+    // `SETTINGS`, or nghttp2 ends the session with "SETTINGS expected".
+    if !std::mem::replace(&mut self.first_frame_read, true)
+      && (head.kind != SETTINGS || head.flags & ACK != 0)
+    {
+      return self.fail(PROTOCOL_ERROR);
+    }
     if head.kind == PING && head.flags & ACK != 0 {
       self.received_ping_ack = true;
     } else {
@@ -3231,6 +3241,32 @@ mod tests {
     assert!(s.is_closed());
     assert_eq!(s.poll(), Some(Http2Event::Error { protocol: true }));
     assert!(s.take_output().is_empty());
+  }
+
+  /// nghttp2 ends the session with a `GOAWAY` when the client's first frame is no `SETTINGS`, or
+  /// one that is an ack, and as soon as its head is read.
+  #[test]
+  fn the_first_frame_must_be_settings() {
+    let mut enc = Raw::new();
+    for first in [
+      enc.headers(1, POST, true),
+      frame(PING, 0, 0, &[0; 8]),
+      frame(SETTINGS, ACK, 0, &[]),
+      frame(0x23, 0, 0, b"xx"),
+    ] {
+      let mut s = Http2Server::new(&Http2Settings::default());
+      s.take_output();
+      let bytes = [PREFACE, &first[.. 9]].concat();
+      s.dispatch(&bytes[.. bytes.len() - 1], false);
+      assert!(!s.is_closed());
+      s.dispatch(&bytes[bytes.len() - 1 ..], false);
+      assert!(s.is_closed(), "{first:?}");
+      assert_eq!(s.poll(), Some(Http2Event::Error { protocol: true }));
+      assert_eq!(
+        s.take_output(),
+        frame(GOAWAY, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 1])
+      );
+    }
   }
 
   #[test]

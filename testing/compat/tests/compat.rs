@@ -13712,7 +13712,24 @@ fn http2_odd_frame_cases() -> Vec<Case> {
   let mut oversized = vec![0, 0x40, 0x01, 0, 0];
   oversized.extend(3u32.to_be_bytes());
   oversized.extend(vec![b'a'; 16385]);
+  // The client's preface goes on with a frame other than its `SETTINGS`.
+  let preface = &h2_hello()[.. 24];
+  let settings = f(4, 0, 0, &[]);
+  let first_frame = |name: &'static str, frame: Vec<u8>| -> Case {
+    let bytes = [preface, &frame[..], &settings[..], &get(1)[..]].concat();
+    (name, vec![step(&bytes)])
+  };
+  let headers_first = [preface, &get(1)[..]].concat();
   vec![
+    first_frame("h2_first_frame_headers", get(1)),
+    first_frame("h2_first_frame_ping", f(6, 0, 0, &[0; 8])),
+    first_frame("h2_first_frame_settings_ack", f(4, 1, 0, &[])),
+    first_frame("h2_first_frame_unknown", f(0x23, 0, 0, b"xx")),
+    first_frame("h2_first_frame_window_update", f(8, 0, 0, &[0, 0, 0, 1])),
+    (
+      "h2_first_frame_headers_split",
+      vec![step(&headers_first[.. 28]), step(&headers_first[28 ..])],
+    ),
     after("h2_odd_frame_ping_on_a_stream", f(6, 0, 1, &[0; 8])),
     after("h2_odd_frame_ping_long", f(6, 0, 0, &[0; 9])),
     after("h2_odd_frame_settings_on_a_stream", f(4, 0, 1, &[])),
