@@ -191,6 +191,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | Header mutation | `envoy.filters.http.header_mutation` | |
 | Header to metadata | `envoy.filters.http.header_to_metadata` | |
 | Health check | `envoy.filters.http.health_check` | |
+| IP tagging | `envoy.filters.http.ip_tagging` | Tags inline or in a JSON file, read once |
 | JWT authentication | `envoy.filters.http.jwt_authn` | |
 | Local rate limit | `envoy.filters.http.local_ratelimit` | |
 | Lua | `envoy.filters.http.lua` | LuaJIT; not `stats` |

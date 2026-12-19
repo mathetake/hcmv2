@@ -5839,6 +5839,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(set_metadata_cases())
     .chain(grpc_http1_bridge_cases())
     .chain(admission_control_cases())
+    .chain(ip_tagging_cases())
     .chain(custom_response_cases())
     .chain(cel_cases())
     .chain(cel_string_cases())
@@ -8973,6 +8974,65 @@ fn admission_control_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         "admission_control_turned_off_by_runtime",
         vec![get("/z/s503/0"), get("/")],
       )],
+    ),
+  ]
+}
+
+/// The IP tagging filter: the tags of the client's address in `x-envoy-ip-tags` or a header of
+/// the configuration's, and what it does to that header when no tag matches.
+fn ip_tagging_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  // The client's address is a loopback or the machine's own, which `local` covers either way.
+  let filter = |tags: &str, rest: &str| {
+    format!(
+      "- name: ipt\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.ip_tagging.v3.IPTagging\n    ip_tags: \
+       {tags}\n{rest}"
+    )
+  };
+  const LOCAL: &str = "[{ip_tag_name: local, ip_list: [{address_prefix: 127.0.0.0, prefix_len: \
+                       8}, {address_prefix: 10.0.0.0, prefix_len: 8}, {address_prefix: \
+                       172.16.0.0, prefix_len: 12}, {address_prefix: 192.168.0.0, prefix_len: \
+                       16}, {address_prefix: \"::1\", prefix_len: 128}]}, {ip_tag_name: far, \
+                       ip_list: [{address_prefix: 203.0.113.0, prefix_len: 24}]}]";
+  const FAR: &str =
+    "[{ip_tag_name: far, ip_list: [{address_prefix: 203.0.113.0, prefix_len: 24}]}]";
+  let get = |headers: &str| req("/", &format!("Host: example.com\r\n{headers}"));
+  let group = |filters: String, name: &'static str, steps: Vec<Step>| {
+    (
+      Additions {
+        filters: filters.leak(),
+        ..Additions::default()
+      },
+      vec![(name, steps)],
+    )
+  };
+  vec![
+    group(
+      filter(LOCAL, ""),
+      "ip_tagging_tags_the_client",
+      vec![
+        get(""),
+        get("x-envoy-ip-tags: spoofed\r\n"),
+        get("x-envoy-internal: true\r\n"),
+      ],
+    ),
+    group(
+      filter(
+        LOCAL,
+        "    ip_tag_header: {header: X-Tag, action: APPEND_IF_EXISTS_OR_ADD}\n",
+      ),
+      "ip_tagging_appends_to_a_header",
+      vec![get("x-tag: a\r\nx-tag: b\r\n"), get("")],
+    ),
+    group(
+      filter(FAR, "    ip_tag_header: {header: x-tag}\n"),
+      "ip_tagging_sanitizes_a_header_without_tags",
+      vec![get("x-tag: a\r\nx-tag: b\r\n"), get("")],
+    ),
+    group(
+      filter(LOCAL, "    request_type: INTERNAL\n"),
+      "ip_tagging_only_internal_requests",
+      vec![get(""), get("x-envoy-internal: true\r\n")],
     ),
   ]
 }

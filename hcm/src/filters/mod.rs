@@ -26,6 +26,7 @@ pub mod grpc_web;
 pub mod header_mutation;
 pub mod header_to_metadata;
 pub mod health_check;
+pub mod ip_tagging;
 pub mod jwt_authn;
 pub mod local_ratelimit;
 pub mod lua;
@@ -113,6 +114,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
   (compressor::TYPE_URL, compressor::new_factory),
   (decompressor::TYPE_URL, decompressor::new_factory),
+  (ip_tagging::TYPE_URL, ip_tagging::new_factory),
   (set_metadata::TYPE_URL, set_metadata::new_factory),
   (
     credential_injector::TYPE_URL,
