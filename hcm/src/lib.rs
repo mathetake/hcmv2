@@ -1014,30 +1014,32 @@ impl FilterState {
       } => {
         let e = id.and_then(|id| self.envoy_id(id)).unwrap_or(0);
         let n = &*names;
-        envoy.cluster_charge_response_code(
+        envoy.cluster_charge_response(
           &cluster,
           e,
           "",
-          status,
           canary,
           n.internal,
           &n.virtual_host,
           &n.virtual_cluster,
           &n.route,
+          Some(status),
           n.exclude_code_stats,
+          None,
         );
         if let Some(alt) = &n.alt {
-          envoy.cluster_charge_response_code(
+          envoy.cluster_charge_response(
             &cluster,
             e,
             alt,
-            status,
             canary,
             n.internal,
             "",
             "",
             "",
+            Some(status),
             n.exclude_code_stats,
+            None,
           );
         }
       },
@@ -1068,19 +1070,33 @@ impl FilterState {
       } => {
         let e = id.and_then(|id| self.envoy_id(id)).unwrap_or(0);
         let n = &*names;
-        envoy.cluster_charge_response_time(
+        envoy.cluster_charge_response(
           &cluster,
           e,
           "",
-          ms,
           canary,
           n.internal,
           &n.virtual_host,
           &n.virtual_cluster,
           &n.route,
+          None,
+          false,
+          Some(ms),
         );
         if let Some(alt) = &n.alt {
-          envoy.cluster_charge_response_time(&cluster, e, alt, ms, canary, n.internal, "", "", "");
+          envoy.cluster_charge_response(
+            &cluster,
+            e,
+            alt,
+            canary,
+            n.internal,
+            "",
+            "",
+            "",
+            None,
+            false,
+            Some(ms),
+          );
         }
       },
       RouterStat::Cluster { cluster, stat } => {
@@ -1096,7 +1112,7 @@ impl FilterState {
       },
       RouterStat::Host { id, stat } => {
         if let Some(e) = self.envoy_id(id) {
-          envoy.upstream_increment_host_stat(e, host_stat(stat));
+          envoy.upstream_report_host(e, host_stat(stat), 0);
         }
       },
       RouterStat::Counter { cluster, name } => {
@@ -1421,13 +1437,13 @@ impl FilterState {
         },
         Action::Outlier { id, result, status } => {
           if let Some(e) = self.envoy_id(id) {
-            envoy.upstream_put_outlier_result(e, outlier_result(result), status);
+            envoy.upstream_report_host(e, outlier_result(result), status);
           }
           vec![]
         },
         Action::HostUnhealthy(id) => {
           if let Some(e) = self.envoy_id(id) {
-            envoy.upstream_set_host_unhealthy(e);
+            envoy.upstream_report_host(e, HostReport::HealthCheckFailed, 0);
           }
           vec![]
         },
@@ -1553,8 +1569,10 @@ fn route_stat(stat: RouteStat) -> abi::envoy_dynamic_module_type_network_filter_
   }
 }
 
-fn host_stat(stat: HostStat) -> abi::envoy_dynamic_module_type_network_filter_upstream_host_stat {
-  use abi::envoy_dynamic_module_type_network_filter_upstream_host_stat::*;
+use abi::envoy_dynamic_module_type_network_filter_upstream_host_report as HostReport;
+
+fn host_stat(stat: HostStat) -> HostReport {
+  use HostReport::*;
   match stat {
     HostStat::Success => RqSuccess,
     HostStat::Error => RqError,
@@ -1562,10 +1580,8 @@ fn host_stat(stat: HostStat) -> abi::envoy_dynamic_module_type_network_filter_up
   }
 }
 
-fn outlier_result(
-  result: OutlierResult,
-) -> abi::envoy_dynamic_module_type_network_filter_upstream_outlier_result {
-  use abi::envoy_dynamic_module_type_network_filter_upstream_outlier_result::*;
+fn outlier_result(result: OutlierResult) -> HostReport {
+  use HostReport::*;
   match result {
     OutlierResult::Timeout => LocalOriginTimeout,
     OutlierResult::ConnectFailed => LocalOriginConnectFailed,
