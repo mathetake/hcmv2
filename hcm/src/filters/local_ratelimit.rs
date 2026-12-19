@@ -590,7 +590,7 @@ impl Config {
       );
     }
     let rate_limits = Policies::new(&c.rate_limits).map_err(|(i, e)| {
-      if e.contains("ValidationError.") {
+      if crate::validation::is_cause(&e) {
         embedded(&format!("RateLimits[{i}]"), &e)
       } else {
         e
@@ -1968,7 +1968,7 @@ mod tests {
       error(&|c| c.rate_limits = vec![limit(&["x"], |r| r.limit = Some(Default::default()))]),
       "Proto constraint validation failed (LocalRateLimitValidationError.RateLimits[0]: embedded \
        message failed validation | caused by RateLimitValidationError.Limit: embedded message \
-       failed validation | caused by OverrideValidationError.OverrideSpecifier: value is required)"
+       failed validation | caused by field: \"override_specifier\", reason: is required)"
     );
     let with_descriptors = |descriptors: Vec<LocalRateLimitDescriptor>| {
       error(&move |c| {

@@ -88,7 +88,7 @@ const DEC: usize = 0;
 const ENC: usize = 1;
 
 fn pgv(e: String) -> String {
-  if e.contains("ValidationError.") {
+  if crate::validation::is_cause(&e) {
     format!("Proto constraint validation failed ({e})")
   } else {
     e
@@ -422,7 +422,7 @@ fn validate(c: &ExternalProcessor) -> Result<(), String> {
   const M: &str = "ExternalProcessor";
   if let Some(s) = &c.grpc_service {
     check_service(s).map_err(|e| {
-      if e.contains("ValidationError.") {
+      if crate::validation::is_cause(&e) {
         embedded(M, "GrpcService", e)
       } else {
         e
@@ -659,7 +659,7 @@ impl PerRoute {
         })
       },
       Some(Override::Overrides(o)) => o,
-      Some(_) => return Err(pgv(invalid(M, "Override", "value is required"))),
+      Some(_) => return Err(pgv("field: \"override\", reason: is required".to_string())),
     };
     let overrides = |e: String| pgv(embedded(M, "Overrides", e));
     const O: &str = "ExtProcOverrides";
@@ -668,7 +668,7 @@ impl PerRoute {
     }
     if let Some(s) = &o.grpc_service {
       check_service(s).map_err(|e| {
-        if e.contains("ValidationError.") {
+        if crate::validation::is_cause(&e) {
           overrides(embedded(O, "GrpcService", e))
         } else {
           e

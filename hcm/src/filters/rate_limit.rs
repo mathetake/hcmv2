@@ -499,7 +499,7 @@ fn action(
 ) -> Result<Action, String> {
   const ACTION: &str = "Action";
   let Some(specifier) = &a.action_specifier else {
-    return Err(invalid(ACTION, "ActionSpecifier", "value is required"));
+    return Err("field: \"action_specifier\", reason: is required".to_string());
   };
   crate::deprecated::rate_limit_action(specifier)?;
   Ok(match specifier {
@@ -739,7 +739,7 @@ fn validate(c: &RateLimit) -> Result<(), String> {
         return Err(embedded(
           M,
           "Limit",
-          invalid(O, "OverrideSpecifier", "value is required"),
+          "field: \"override_specifier\", reason: is required".to_string(),
         ))
       },
       Some(OverrideSpecifier::DynamicMetadata(d)) => {
@@ -774,7 +774,7 @@ fn actions(c: &RateLimit) -> Result<Vec<Action>, String> {
     .enumerate()
     .map(|(i, a)| {
       action(a).map_err(|e| {
-        if e.contains("ValidationError.") {
+        if crate::validation::is_cause(&e) {
           embedded("RateLimit", &format!("Actions[{i}]"), e)
         } else {
           e
@@ -1529,8 +1529,8 @@ mod tests {
     assert_eq!(i, 1);
     assert!(
       e.contains(
-        "Actions[0]: embedded message failed validation | caused by \
-         ActionValidationError.ActionSpecifier: value is required"
+        "Actions[0]: embedded message failed validation | caused by field: \"action_specifier\", \
+         reason: is required"
       ),
       "{e}"
     );
@@ -1653,8 +1653,8 @@ mod tests {
     );
     assert_eq!(
       limit(&|r| r.limit = Some(Default::default())),
-      "RateLimitValidationError.Limit: embedded message failed validation | caused by \
-       OverrideValidationError.OverrideSpecifier: value is required"
+      "RateLimitValidationError.Limit: embedded message failed validation | caused by field: \
+       \"override_specifier\", reason: is required"
     );
     assert_eq!(
       limit(&|r| r.limit = Some(static_limit())),

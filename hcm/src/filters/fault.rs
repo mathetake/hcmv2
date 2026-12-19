@@ -80,7 +80,7 @@ const RESPONSE_TOKENS: u64 = 2;
 
 /// A validation error as Envoy reports it.
 fn pgv(e: String) -> String {
-  if e.contains("ValidationError.") {
+  if crate::validation::is_cause(&e) {
     format!("Proto constraint validation failed ({e})")
   } else {
     e
@@ -149,7 +149,7 @@ struct Abort {
 impl Abort {
   fn new(a: &FaultAbort, response_headers_to_add: &[HeaderValueOption]) -> Result<Self, String> {
     let kind = match &a.error_type {
-      None => return Err(invalid("FaultAbort", "ErrorType", "value is required")),
+      None => return Err("field: \"error_type\", reason: is required".to_string()),
       Some(ErrorType::HttpStatus(s)) if !(200 .. 600).contains(s) => {
         return Err(invalid(
           "FaultAbort",
@@ -160,7 +160,7 @@ impl Abort {
       Some(ErrorType::HttpStatus(s)) => AbortKind::Http(*s),
       Some(ErrorType::GrpcStatus(s)) => AbortKind::Grpc(*s),
       Some(ErrorType::HeaderAbort(_)) => AbortKind::Header,
-      Some(_) => return Err(invalid("FaultAbort", "ErrorType", "value is required")),
+      Some(_) => return Err("field: \"error_type\", reason: is required".to_string()),
     };
     if response_headers_to_add.len() > 10 {
       return Err(invalid(
@@ -233,13 +233,7 @@ impl Delay {
         Some(t.seconds as u64 * 1000 + (t.nanos.max(0) as u64) / 1_000_000)
       },
       Some(FaultDelaySecifier::HeaderDelay(_)) => None,
-      _ => {
-        return Err(invalid(
-          "FaultDelay",
-          "FaultDelaySecifier",
-          "value is required",
-        ))
-      },
+      _ => return Err("field: \"fault_delay_secifier\", reason: is required".to_string()),
     };
     let header = fixed_ms.is_none().then_some(DELAY_REQUEST_PERCENTAGE);
     Ok(Self {
@@ -281,7 +275,7 @@ impl RateLimit {
         Some(f.limit_kbps)
       },
       Some(LimitType::HeaderLimit(_)) => None,
-      _ => return Err(invalid("FaultRateLimit", "LimitType", "value is required")),
+      _ => return Err("field: \"limit_type\", reason: is required".to_string()),
     };
     let header = fixed_kbps
       .is_none()
@@ -347,7 +341,7 @@ impl Settings {
       .map(|a| Abort::new(a, abort_headers))
       .transpose()
       .map_err(|e| {
-        if e.contains("ValidationError.") {
+        if crate::validation::is_cause(&e) {
           embedded("HTTPFault", "Abort", e)
         } else {
           e
@@ -1991,7 +1985,7 @@ mod tests {
     assert_eq!(
       err(|c| c.abort = Some(FaultAbort::default()), Vec::new()),
       "Proto constraint validation failed (HTTPFaultValidationError.Abort: embedded message \
-       failed validation | caused by FaultAbortValidationError.ErrorType: value is required)"
+       failed validation | caused by field: \"error_type\", reason: is required)"
     );
     assert_eq!(
       err(|c| c.abort = http_abort(199, 100), Vec::new()),
@@ -2041,8 +2035,7 @@ mod tests {
     assert_eq!(
       err(|c| c.delay = Some(FaultDelay::default()), Vec::new()),
       "Proto constraint validation failed (HTTPFaultValidationError.Delay: embedded message \
-       failed validation | caused by FaultDelayValidationError.FaultDelaySecifier: value is \
-       required)"
+       failed validation | caused by field: \"fault_delay_secifier\", reason: is required)"
     );
     assert_eq!(
       err(|c| c.delay = fixed_delay(0, 100), Vec::new()),
@@ -2070,8 +2063,7 @@ mod tests {
         Vec::new()
       ),
       "Proto constraint validation failed (HTTPFaultValidationError.ResponseRateLimit: embedded \
-       message failed validation | caused by FaultRateLimitValidationError.LimitType: value is \
-       required)"
+       message failed validation | caused by field: \"limit_type\", reason: is required)"
     );
     assert_eq!(
       err(|c| c.response_rate_limit = fixed_limit(0, 100), Vec::new()),

@@ -158,11 +158,7 @@ pub fn check_service(s: &GrpcService) -> Result<(), String> {
       ),
     )),
     Some(_) => Ok(()),
-    None => Err(invalid(
-      "GrpcService",
-      "TargetSpecifier",
-      "value is required",
-    )),
+    None => Err("field: \"target_specifier\", reason: is required".to_string()),
   }
 }
 
@@ -255,7 +251,7 @@ fn check_config(message: &str, common: Option<&CommonGrpcAccessLogConfig>) -> Re
     return Err(invalid(message, "CommonConfig", "value is required"));
   };
   check_common(common).map_err(|e| {
-    if e.contains("ValidationError.") {
+    if crate::validation::is_cause(&e) {
       embedded(message, "CommonConfig", e)
     } else {
       e

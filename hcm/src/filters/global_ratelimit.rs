@@ -48,7 +48,7 @@ const RATE_LIMITED: &str = "request_rate_limited";
 const RATE_LIMITER_ERROR: &str = "rate_limiter_error";
 
 fn pgv(e: String) -> String {
-  if e.contains("ValidationError.") {
+  if crate::validation::is_cause(&e) {
     format!("Proto constraint validation failed ({e})")
   } else {
     e
@@ -116,7 +116,7 @@ fn rate_limits(
   c: &[envoy_types::pb::envoy::config::route::v3::RateLimit],
 ) -> Result<Policies, String> {
   Policies::with_limits(c).map_err(|(i, e)| {
-    if e.contains("ValidationError.") {
+    if crate::validation::is_cause(&e) {
       pgv(embedded(message, &format!("RateLimits[{i}]"), e))
     } else {
       e
@@ -153,7 +153,7 @@ fn validate(c: &RateLimit) -> Result<GrpcClient, String> {
     )));
   };
   let client = GrpcClient::new(grpc_service, DEFAULT_TIMEOUT_MS).map_err(|e| {
-    if e.contains("ValidationError.") {
+    if crate::validation::is_cause(&e) {
       service_error(embedded("RateLimitServiceConfig", "GrpcService", e))
     } else {
       e

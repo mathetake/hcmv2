@@ -310,7 +310,7 @@ fn path_matcher(m: &str, field: &str, p: &Option<PathMatcher>) -> Result<StringM
     _ => Err(embedded(
       m,
       field,
-      invalid("PathMatcher", "Rule", "value is required"),
+      "field: \"rule\", reason: is required".to_string(),
     )),
   }
 }
@@ -350,11 +350,9 @@ impl Config {
             )))
           },
           _ => {
-            return Err(e(invalid(
-              "HttpUri",
-              "HttpUpstreamType",
-              "value is required",
-            )))
+            return Err(e(
+              "field: \"http_upstream_type\", reason: is required".to_string()
+            ))
           },
         };
         let timeout = match &u.timeout {
@@ -393,7 +391,7 @@ impl Config {
           return Err(embedded(
             M,
             "PostLogoutRedirectUri",
-            invalid("PostLogoutRedirectUri", "Config", "value is required"),
+            "field: \"config\", reason: is required".to_string(),
           ))
         },
         Some(post_logout_redirect_uri::Config::Disabled(false)) => {
@@ -437,7 +435,13 @@ impl Config {
     }
     let hmac_secret_config = match &credentials.token_formation {
       Some(TokenFormation::HmacSecret(s)) => s,
-      None => return Err(cred("TokenFormation", "value is required")),
+      None => {
+        return Err(embedded(
+          M,
+          "Credentials",
+          "field: \"token_formation\", reason: is required".to_string(),
+        ))
+      },
       Some(_) => return Err("this token_formation is not supported".to_string()),
     };
     let names = credentials.cookie_names.clone().unwrap_or_default();

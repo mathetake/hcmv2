@@ -887,7 +887,8 @@ fn redirect_policies_are_validated() {
   };
   assert_eq!(
     rejected(redirect(|_| {})),
-    invalid("RedirectActionSpecifier", "value is required")
+    "Proto constraint validation failed (field: \"redirect_action_specifier\", reason: is \
+     required)"
   );
   assert_eq!(
     rejected(redirect(|p| p.redirect_action_specifier = uri(""))),

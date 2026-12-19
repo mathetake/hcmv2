@@ -45,13 +45,7 @@ impl GrpcClient {
     let target = match &s.target_specifier {
       Some(TargetSpecifier::EnvoyGrpc(t)) => t,
       Some(_) => return Err("google_grpc is not supported".to_string()),
-      None => {
-        return Err(invalid(
-          "GrpcService",
-          "TargetSpecifier",
-          "value is required",
-        ))
-      },
+      None => return Err("field: \"target_specifier\", reason: is required".to_string()),
     };
     if target.cluster_name.is_empty() {
       return Err(format!(
@@ -70,7 +64,7 @@ impl GrpcClient {
       .map(crate::router::CalloutRetryPolicy::new)
       .transpose()
       .map_err(|e| {
-        if e.contains("ValidationError.") {
+        if crate::validation::is_cause(&e) {
           format!(
             "GrpcServiceValidationError.RetryPolicy: embedded message failed validation | caused \
              by {e}"
@@ -834,7 +828,7 @@ mod tests {
     let none = crate::with(|_: &mut GrpcService| {});
     assert_eq!(
       GrpcClient::new(&none, 200).unwrap_err(),
-      "GrpcServiceValidationError.TargetSpecifier: value is required"
+      "field: \"target_specifier\", reason: is required"
     );
     let google = crate::with(|s: &mut GrpcService| {
       s.target_specifier = Some(TargetSpecifier::GoogleGrpc(Default::default()));

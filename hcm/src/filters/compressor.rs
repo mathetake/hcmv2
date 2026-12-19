@@ -431,7 +431,11 @@ pub fn new_route_config(config: &[u8]) -> Result<RouteConfig, String> {
       return Err(failed(invalid(M, "Disabled", "value must equal true")))
     },
     Some(Override::Overrides(overrides)) => overrides,
-    _ => return Err(failed(invalid(M, "Override", "value is required"))),
+    _ => {
+      return Err(failed(
+        "field: \"override\", reason: is required".to_string(),
+      ))
+    },
   };
   let library = match &overrides.compressor_library {
     Some(library) => {

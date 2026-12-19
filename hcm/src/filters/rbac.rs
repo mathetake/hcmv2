@@ -102,7 +102,7 @@ enum Matcher {
 
 /// A validation error as Envoy reports it.
 fn pgv(e: String) -> String {
-  if e.contains("ValidationError.") {
+  if crate::validation::is_cause(&e) {
     format!("Proto constraint validation failed ({e})")
   } else {
     e
@@ -155,7 +155,7 @@ fn path(m: &str, p: &PathMatcher) -> Result<Matcher, String> {
     None => Err(embedded(
       m,
       "UrlPath",
-      invalid("PathMatcher", "Rule", "value is required"),
+      "field: \"rule\", reason: is required".to_string(),
     )),
     Some(_) => Err("this url_path rule is not supported".to_string()),
   }
@@ -182,7 +182,7 @@ impl Matcher {
     const M: &str = "Permission";
     crate::deprecated::rbac_permission(p)?;
     Ok(match &p.rule {
-      None => return Err(invalid(M, "Rule", "value is required")),
+      None => return Err("field: \"rule\", reason: is required".to_string()),
       Some(Rule::AndRules(s)) => {
         Self::And(set((M, "AndRules", "Rules"), &s.rules, Self::permission)?)
       },
@@ -238,7 +238,7 @@ impl Matcher {
     const M: &str = "Principal";
     crate::deprecated::rbac_principal(p)?;
     Ok(match &p.identifier {
-      None => return Err(invalid(M, "Identifier", "value is required")),
+      None => return Err("field: \"identifier\", reason: is required".to_string()),
       Some(Identifier::AndIds(s)) => Self::And(set((M, "AndIds", "Ids"), &s.ids, Self::principal)?),
       Some(Identifier::OrIds(s)) => Self::Or(set((M, "OrIds", "Ids"), &s.ids, Self::principal)?),
       Some(Identifier::NotId(p)) => Self::Not(Box::new(Self::principal(p)?)),
@@ -426,7 +426,7 @@ impl Policy {
       .transpose()?;
     let wrap = |field: &'static str, i: usize| {
       move |e: String| {
-        if e.contains("ValidationError.") {
+        if crate::validation::is_cause(&e) {
           embedded(M, &format!("{field}[{i}]"), e)
         } else {
           e
@@ -496,7 +496,7 @@ impl PolicyEngine {
       .iter()
       .map(|(name, p)| {
         let p = Policy::new(p, shared).map_err(|e| {
-          if e.contains("ValidationError.") {
+          if crate::validation::is_cause(&e) {
             embedded(M, &format!("Policies[{name}]"), e)
           } else {
             e
@@ -665,7 +665,7 @@ fn engine(
   rules
     .map(|r| {
       PolicyEngine::new(r).map(Engine::Policies).map_err(|e| {
-        if e.contains("ValidationError.") {
+        if crate::validation::is_cause(&e) {
           embedded("RBAC", &field_name(field), e)
         } else {
           e
@@ -797,7 +797,7 @@ pub fn new_route_config(config: &[u8]) -> Result<RouteConfig, String> {
   let c = RbacPerRoute::decode(config).map_err(|e| e.to_string())?;
   let rules = Rules::new(&c.rbac.unwrap_or_default(), true).map_err(|e| {
     pgv(
-      if e.contains("ValidationError.") {
+      if crate::validation::is_cause(&e) {
         embedded("RBACPerRoute", "Rbac", e)
       } else {
         e
@@ -2061,7 +2061,7 @@ mod tests {
       "RBACValidationError.Rules: embedded message failed validation | caused by \
        RBACValidationError.Policies[p]: embedded message failed validation | caused by \
        PolicyValidationError.Permissions[0]: embedded message failed validation | caused by \
-       PermissionValidationError.Rule: value is required"
+       field: \"rule\", reason: is required"
     );
     assert!(with_permission(Some(Rule::Any(false)))
       .ends_with("PermissionValidationError.Any: value must equal true"));
@@ -2098,7 +2098,7 @@ mod tests {
       "malformed IP address: x"
     );
     assert!(with_permission(Some(Rule::UrlPath(Default::default())))
-      .contains("PathMatcherValidationError.Rule"));
+      .contains("caused by field: \"rule\", reason: is required"));
     assert!(
       with_permission(Some(Rule::SourcedMetadata(Default::default())))
         .contains("SourcedMetadataValidationError.MetadataMatcher")
@@ -2117,9 +2117,7 @@ mod tests {
     );
     let template = crate::router::uri_template::tests::matcher_config("/a/{b");
     assert!(with_permission(Some(Rule::UriTemplate(template))).contains("/a/{b is invalid"));
-    assert!(
-      with_principal(None).ends_with("PrincipalValidationError.Identifier: value is required")
-    );
+    assert!(with_principal(None).ends_with("field: \"identifier\", reason: is required"));
     assert!(with_principal(Some(Identifier::Any(false)))
       .ends_with("PrincipalValidationError.Any: value must equal true"));
     assert!(with_principal(Some(Identifier::OrIds(Default::default())))

@@ -1337,7 +1337,7 @@ fn a_route_s_configuration_that_envoy_rejects_is_rejected() {
   let failed = |cause: &str| format!("Proto constraint validation failed ({cause})");
   assert_eq!(
     error(|_| {}),
-    failed("CompressorPerRouteValidationError.Override: value is required")
+    failed("field: \"override\", reason: is required")
   );
   assert_eq!(
     error(|c| c.r#override = Some(Override::Disabled(false))),

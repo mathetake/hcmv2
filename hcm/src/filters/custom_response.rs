@@ -286,7 +286,13 @@ impl RedirectPolicy {
       Some(RedirectActionSpecifier::RedirectAction(action)) => {
         (None, Some(RedirectUri::new(action)?))
       },
-      _ => return Err(invalid(M, "RedirectActionSpecifier", "value is required")),
+      _ => {
+        return Err(
+          "Proto constraint validation failed (field: \"redirect_action_specifier\", reason: is \
+           required)"
+            .to_string(),
+        )
+      },
     };
     let status = c.status_code.map(|s| s.value);
     if status.is_some_and(|s| !(200 ..= 999).contains(&s)) {

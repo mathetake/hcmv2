@@ -313,8 +313,7 @@ fn config_errors() {
   );
   assert_eq!(
     err(|c| c.descriptor_set = None),
-    "Proto constraint validation failed (GrpcJsonTranscoderValidationError.DescriptorSet: value \
-     is required)"
+    "Proto constraint validation failed (field: \"descriptor_set\", reason: is required)"
   );
   assert_eq!(err(|c| c.services.clear()), "");
 }

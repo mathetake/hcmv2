@@ -64,6 +64,7 @@ pub mod timers;
 pub mod tracing;
 pub mod typed_struct;
 pub mod upgrade;
+mod validation;
 
 use abi::envoy_dynamic_module_type_network_filter_cluster_resource as Resource;
 use body::Body;

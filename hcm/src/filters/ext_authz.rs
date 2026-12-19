@@ -74,7 +74,7 @@ const ERROR: &str = "ext_authz_error";
 const INVALID: &str = "ext_authz_invalid";
 
 fn pgv(e: String) -> String {
-  if e.contains("ValidationError.") {
+  if crate::validation::is_cause(&e) {
     format!("Proto constraint validation failed ({e})")
   } else {
     e
@@ -178,7 +178,7 @@ pub(super) fn key_matcher(
   extra: &[&str],
 ) -> Result<KeyMatcher, String> {
   KeyMatcher::new(list, extra).map_err(|e| {
-    if e.contains("ValidationError.") {
+    if crate::validation::is_cause(&e) {
       embedded(message, field, e)
     } else {
       e
@@ -221,7 +221,7 @@ fn server_uri(uri: &HttpUri) -> Result<(), String> {
       ));
     },
     Some(_) => {},
-    None => return Err(invalid("HttpUri", "HttpUpstreamType", "value is required")),
+    None => return Err("field: \"http_upstream_type\", reason: is required".to_string()),
   }
   match &uri.timeout {
     None => Err(invalid("HttpUri", "Timeout", "value is required")),
@@ -294,7 +294,7 @@ impl HttpClient {
       .map(crate::router::CalloutRetryPolicy::new)
       .transpose()
       .map_err(|e| {
-        if e.contains("ValidationError.") {
+        if crate::validation::is_cause(&e) {
           embedded("HttpService", "RetryPolicy", e)
         } else {
           e
@@ -832,7 +832,7 @@ impl Config {
     crate::deprecated::ext_authz(&c)?;
     validate(&c).map_err(pgv)?;
     let wrap = |field: &str, e: String| {
-      if e.contains("ValidationError.") {
+      if crate::validation::is_cause(&e) {
         pgv(embedded("ExtAuthz", field, e))
       } else {
         e
@@ -1005,13 +1005,7 @@ pub fn new_route_config(bytes: &[u8]) -> Result<RouteConfig, String> {
       }));
     },
     Some(proto::ext_authz_per_route::Override::CheckSettings(s)) => s,
-    _ => {
-      return Err(pgv(invalid(
-        "ExtAuthzPerRoute",
-        "Override",
-        "value is required",
-      )))
-    },
+    _ => return Err(pgv("field: \"override\", reason: is required".to_string())),
   };
   let settings = |e: String| pgv(embedded("ExtAuthzPerRoute", "CheckSettings", e));
   let with_request_body = s
@@ -1020,7 +1014,7 @@ pub fn new_route_config(bytes: &[u8]) -> Result<RouteConfig, String> {
     .map(|b| Body::new(b).map_err(|e| settings(embedded("CheckSettings", "WithRequestBody", e))))
     .transpose()?;
   let wrap = |field: &str, e: String| {
-    if e.contains("ValidationError.") {
+    if crate::validation::is_cause(&e) {
       settings(embedded("CheckSettings", field, e))
     } else {
       e

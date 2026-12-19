@@ -208,7 +208,7 @@ fn needs_a_service() {
   assert_eq!(
     error(|c| c.services = Some(Services::GrpcService(GrpcService::default()))),
     "Proto constraint validation failed (ExtAuthzValidationError.GrpcService: embedded message \
-     failed validation | caused by GrpcServiceValidationError.TargetSpecifier: value is required)"
+     failed validation | caused by field: \"target_specifier\", reason: is required)"
   );
   assert_eq!(
     error(|c| {
@@ -319,7 +319,7 @@ fn validates_proto_constraints() {
   assert!(error(|c| with_service(c, |s| {
     s.server_uri.as_mut().unwrap().http_upstream_type = None
   }))
-  .contains("HttpUriValidationError.HttpUpstreamType: value is required"));
+  .contains("field: \"http_upstream_type\", reason: is required"));
   assert!(error(|c| with_service(c, |s| {
     s.server_uri.as_mut().unwrap().http_upstream_type =
       Some(HttpUpstreamType::Cluster(String::new()))
@@ -382,8 +382,7 @@ fn route_configs_disable_or_change_the_check() {
   assert!(!enabled.downcast_ref::<PerRoute>().unwrap().disabled);
   assert_eq!(
     route_config(|_| {}).err().unwrap(),
-    "Proto constraint validation failed (ExtAuthzPerRouteValidationError.Override: value is \
-     required)"
+    "Proto constraint validation failed (field: \"override\", reason: is required)"
   );
   assert_eq!(
     route_config(|r| {
@@ -418,8 +417,7 @@ fn route_configs_disable_or_change_the_check() {
     .unwrap(),
     "Proto constraint validation failed (ExtAuthzPerRouteValidationError.CheckSettings: embedded \
      message failed validation | caused by CheckSettingsValidationError.GrpcService: embedded \
-     message failed validation | caused by GrpcServiceValidationError.TargetSpecifier: value is \
-     required)"
+     message failed validation | caused by field: \"target_specifier\", reason: is required)"
   );
   assert!(route_config(|r| {
     r.r#override = Some(Override::CheckSettings(with(|s: &mut CheckSettings| {

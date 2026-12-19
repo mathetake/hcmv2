@@ -71,7 +71,7 @@ fn configurations_are_checked() {
   );
   assert!(
     common_error(|c| c.grpc_service = Some(GrpcService::default()))
-      .ends_with("caused by GrpcServiceValidationError.TargetSpecifier: value is required")
+      .ends_with("caused by field: \"target_specifier\", reason: is required")
   );
   assert_eq!(
     common_error(|c| c.transport_api_version = 7),

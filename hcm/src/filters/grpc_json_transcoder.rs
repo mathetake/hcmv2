@@ -173,7 +173,10 @@ fn register(
 impl Config {
   fn new(c: &GrpcJsonTranscoder) -> Result<Config, String> {
     if c.descriptor_set.is_none() {
-      return Err(invalid("DescriptorSet", "value is required"));
+      return Err(
+        "Proto constraint validation failed (field: \"descriptor_set\", reason: is required)"
+          .to_string(),
+      );
     }
     if !(0 ..= 2).contains(&c.url_unescape_spec) {
       return Err(invalid(
