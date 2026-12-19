@@ -1299,6 +1299,64 @@ fn skip_field(r: &mut Reader<'_>, tag: u32, depth: usize) -> bool {
   }
 }
 
+/// The slices of Envoy's buffer of the response, which `ZeroCopyInputStreamImpl` reads a slice at a
+/// time, draining what it read of one only at the next `Next`.
+#[derive(Default)]
+struct Slices {
+  /// The bytes of each slice, and the room after them.
+  slices: std::collections::VecDeque<(usize, usize)>,
+  /// The bytes of the front slice read and not yet drained.
+  position: usize,
+}
+
+impl Slices {
+  /// `OwnedImpl::move` of a slice: a small one is copied into the last if it has room.
+  fn add(&mut self, n: usize) {
+    const COPY_THRESHOLD: usize = 512;
+    const PAGE: usize = 4096;
+    if n == 0 {
+      return;
+    }
+    match self.slices.back_mut() {
+      Some((len, room)) if n < COPY_THRESHOLD && *room >= n => {
+        *len += n;
+        *room -= n;
+      },
+      _ => self.slices.push_back((n, n.div_ceil(PAGE) * PAGE - n)),
+    }
+  }
+
+  /// Reads `n` bytes, as `ReadStream` or a `LimitingInputStream` does: `Next` until they are read,
+  /// then `BackUp` of what the last slice has past them.
+  fn read(&mut self, n: usize) {
+    if n == 0 {
+      return;
+    }
+    let mut drain = std::mem::take(&mut self.position);
+    while drain > 0 {
+      let Some(front) = self.slices.front_mut() else {
+        break;
+      };
+      if front.0 <= drain {
+        drain -= front.0;
+        self.slices.pop_front();
+      } else {
+        front.0 -= drain;
+        drain = 0;
+      }
+    }
+    let mut left = n;
+    while let Some(&(len, _)) = self.slices.front() {
+      if left <= len {
+        self.position = left;
+        return;
+      }
+      left -= len;
+      self.slices.pop_front();
+    }
+  }
+}
+
 /// grpc-httpjson-transcoding's `ResponseToJsonTranslator` over its `MessageReader`.
 pub struct ResponseTranslator {
   ty: usize,
@@ -1306,7 +1364,10 @@ pub struct ResponseTranslator {
   newline_delimited: bool,
   sse: bool,
   options: PrintOptions,
+  /// The response so far, not yet read.
   input: Vec<u8>,
+  /// Where the bytes are in Envoy's buffer, for what it counts as stored.
+  slices: Slices,
   input_finished: bool,
   message_size: Option<usize>,
   reader_finished: bool,
@@ -1331,6 +1392,7 @@ impl ResponseTranslator {
       sse,
       options,
       input: Vec::new(),
+      slices: Slices::default(),
       input_finished: false,
       message_size: None,
       reader_finished: false,
@@ -1340,13 +1402,14 @@ impl ResponseTranslator {
     }
   }
 
-  /// The gRPC bytes not yet translated.
+  /// `bytesStored`: the gRPC bytes not yet translated, and those read since the last `Next`.
   pub fn stored(&self) -> usize {
-    self.input.len()
+    self.input.len() + self.slices.position
   }
 
   pub fn add(&mut self, data: &[u8]) {
     self.input.extend_from_slice(data);
+    self.slices.add(data.len());
   }
 
   pub fn finish(&mut self) {
@@ -1372,6 +1435,7 @@ impl ResponseTranslator {
           return None;
         }
         let header: Vec<u8> = self.input.drain(.. 5).collect();
+        self.slices.read(5);
         if header[0] != 0 {
           self.status = Some((
             "INTERNAL",
@@ -1397,6 +1461,7 @@ impl ResponseTranslator {
       return None;
     }
     self.message_size = None;
+    self.slices.read(size);
     Some(self.input.drain(.. size).collect())
   }
 

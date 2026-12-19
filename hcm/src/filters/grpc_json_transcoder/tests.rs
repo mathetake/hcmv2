@@ -52,7 +52,7 @@ fn request(config: &Config, method: &str, path: &str, body: &[u8]) -> Result<Vec
   r.finish();
   let out = r.translate();
   match r.status() {
-    Some(e) => Err(e.to_string()),
+    Some(e) => Err(String::from_utf8_lossy(e).into_owned()),
     None => Ok(out),
   }
 }
@@ -126,6 +126,48 @@ fn well_known_types() {
     )
     .unwrap(),
     r#"{"ts":"1969-12-31T23:00:01.500Z","du":"-1.000000001s","fm":"a.bC,dE","st":{"k":[1,"x",null,true,{"n":{}}]},"v":2,"lv":[1],"any":{"@type":"type.googleapis.com/hcmv2.test.Book","id":"3","title":"t"},"w32":5,"ws":"s","wb":false,"wby":"AA==","wd":"NaN","wu64":"7","empty":{}}"#
+  );
+}
+
+/// What `ProtoStreamObjectWriter` says of each, and a well-known type inside an `Any`.
+#[test]
+fn well_known_type_errors_and_anys() {
+  let c = config();
+  assert_eq!(
+    round_trip(
+      &c,
+      r#"{"any":{"@type":"type.googleapis.com/google.protobuf.Duration","value":"2s"}}"#
+    )
+    .unwrap(),
+    r#"{"any":{"@type":"type.googleapis.com/google.protobuf.Duration","value":"2s"}}"#
+  );
+  assert_eq!(
+    round_trip(&c, r#"{"ts":"2024-02-30T00:00:00Z"}"#).unwrap_err(),
+    "ts: invalid value Field 'ts', Invalid time format: Out-of-range field for type \
+     type.googleapis.com/google.protobuf.Timestamp"
+  );
+  assert_eq!(
+    round_trip(&c, r#"{"ts":"2024-13-01T00:00:00Z"}"#).unwrap_err(),
+    "ts: invalid value Field 'ts', Invalid time format: Failed to parse input for type \
+     type.googleapis.com/google.protobuf.Timestamp"
+  );
+  assert_eq!(
+    round_trip(&c, r#"{"any":{"id":"3"}}"#).unwrap_err(),
+    "any: invalid value Missing @type for any field in hcmv2.test.Everything for type Any"
+  );
+  assert_eq!(
+    round_trip(&c, r#"{"m":{"a":1,"a":2}}"#).unwrap_err(),
+    "m[0]: Repeated map key: 'a' is already set."
+  );
+  // The input around the error is its bytes, as they are.
+  let mut t = c.create(&headers("POST", "/echo")).unwrap();
+  let r = t.request.as_mut().unwrap();
+  r.add(b"{\"s\":\"\xff\"}");
+  r.finish();
+  r.translate();
+  assert_eq!(
+    r.status(),
+    Some(&b"Encountered non UTF-8 code points.\n\xff\"}\n^"[..])
   );
 }
 
@@ -316,4 +358,42 @@ fn config_errors() {
     "Proto constraint validation failed (field: \"descriptor_set\", reason: is required)"
   );
   assert_eq!(err(|c| c.services.clear()), "");
+}
+
+/// What Envoy's buffer of the response holds: a slice drains what was read of it only at the next
+/// read, and small chunks share a slice.
+#[test]
+fn the_response_stored_counts_what_the_last_read_left_undrained() {
+  let c = config();
+  let ty = c.pool.message_named("hcmv2.test.Everything").unwrap();
+  let mut t = response::ResponseTranslator::new(ty, false, false, false, c.print);
+  let message = request::frame(&[0x28, 0x01]);
+  t.add(&message);
+  assert!(!t.translate(&c.pool).is_empty());
+  assert_eq!(
+    t.stored(),
+    2,
+    "the message's bytes stay until the next read"
+  );
+  t.add(&message);
+  assert!(
+    t.translate(&c.pool).is_empty(),
+    "a unary response has one message"
+  );
+  assert_eq!(t.stored(), 9);
+
+  let mut t = response::ResponseTranslator::new(ty, true, false, false, c.print);
+  t.add(&request::frame(&[]));
+  assert!(!t.translate(&c.pool).is_empty());
+  assert_eq!(
+    t.stored(),
+    5,
+    "an empty message reads nothing past its header"
+  );
+  // A string of 594 bytes: past 512, its chunk is a slice of its own.
+  let mut long = vec![0x4a, 0xd2, 0x04];
+  long.extend(std::iter::repeat_n(b'a', 594));
+  t.add(&request::frame(&long));
+  assert!(!t.translate(&c.pool).is_empty());
+  assert_eq!(t.stored(), 597);
 }

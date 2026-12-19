@@ -540,11 +540,12 @@ impl ProtoWriter {
       },
       Err(e) => {
         let field = c.field;
-        self.invalid_value(
-          field.as_ref(),
-          &format!("type.googleapis.com/{}", self.type_name(c.ty)),
-          &e,
-        );
+        let type_name = match self.type_name(c.ty) {
+          // `AnyWriter` reports what is wrong with an `Any` as a value of the type `Any`.
+          "google.protobuf.Any" => "Any".to_string(),
+          name => format!("type.googleapis.com/{name}"),
+        };
+        self.invalid_value(field.as_ref(), &type_name, &e);
       },
     }
   }
@@ -657,6 +658,12 @@ impl ProtoWriter {
       if self.special(ty) {
         w.output = match value {
           Some(v) => self.encode_special(ty, &v)?,
+          None => Vec::new(),
+        };
+      } else if let Some(Json::Scalar(p)) = &value {
+        // A timestamp, duration or field mask is its JSON string, and a wrapper its value.
+        w.output = match self.render_well_known(ty, self.type_name(ty), p) {
+          Some(r) => r?,
           None => Vec::new(),
         };
       } else {
@@ -934,8 +941,7 @@ fn timestamp(p: &Piece) -> Result<(i64, i32), String> {
     )
   };
   let (secs, nanos) = value.split_once('.').unwrap_or((value, ""));
-  let seconds =
-    parse_datetime(secs).ok_or_else(|| "Invalid time format: Failed to parse input".to_string())?;
+  let seconds = parse_datetime(secs).map_err(|e| format!("Invalid time format: {e}"))?;
   let nanos = parse_nanos(
     nanos,
     "Invalid time format, failed to parse nano seconds",
@@ -968,17 +974,33 @@ fn timezone_offset(s: &str) -> Option<i64> {
   Some(sign * (h * 3600 + m * 60))
 }
 
-/// Seconds since the epoch of `YYYY-MM-DDTHH:MM:SS`.
-fn parse_datetime(s: &str) -> Option<i64> {
-  let (date, time) = s.split_once('T')?;
-  let mut d = date.splitn(3, '-');
-  let year: i64 = d.next()?.parse().ok()?;
-  let month: i64 = d.next()?.parse().ok()?;
-  let day: i64 = d.next()?.parse().ok()?;
-  let mut t = time.splitn(3, ':');
-  let hour: i64 = t.next()?.parse().ok()?;
-  let minute: i64 = t.next()?.parse().ok()?;
-  let second: i64 = t.next()?.parse().ok()?;
+/// Seconds since the epoch of `YYYY-MM-DDTHH:MM:SS`, or what `absl::ParseTime` says is wrong: a
+/// field outside the range of its format fails to parse, and a day past the end of its month is
+/// out of range.
+fn parse_datetime(s: &str) -> Result<i64, &'static str> {
+  let fields = || -> Option<[i64; 6]> {
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.splitn(3, '-');
+    let mut t = time.splitn(3, ':');
+    let next = |it: &mut std::str::SplitN<'_, char>| it.next()?.parse::<i64>().ok();
+    Some([
+      next(&mut d)?,
+      next(&mut d)?,
+      next(&mut d)?,
+      next(&mut t)?,
+      next(&mut t)?,
+      next(&mut t)?,
+    ])
+  };
+  let [year, month, day, hour, minute, second] = fields().ok_or("Failed to parse input")?;
+  if !(1 ..= 12).contains(&month)
+    || !(1 ..= 31).contains(&day)
+    || !(0 ..= 23).contains(&hour)
+    || !(0 ..= 59).contains(&minute)
+    || !(0 ..= 60).contains(&second)
+  {
+    return Err("Failed to parse input");
+  }
   let leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
   let days_in = [
     31,
@@ -994,24 +1016,11 @@ fn parse_datetime(s: &str) -> Option<i64> {
     30,
     31,
   ];
-  if !(1 ..= 12).contains(&month)
-    || day < 1
-    || day > days_in[(month - 1) as usize]
-    || hour > 23
-    || minute > 59
-    || second > 60
-  {
-    return None;
+  if day > days_in[(month - 1) as usize] {
+    return Err("Out-of-range field");
   }
-  // Days from the civil date, as in Howard Hinnant's `days_from_civil`.
-  let y = if month <= 2 { year - 1 } else { year };
-  let era = y.div_euclid(400);
-  let yoe = y - era * 400;
-  let mp = (month + 9) % 12;
-  let doy = (153 * mp + 2) / 5 + day - 1;
-  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  let days = era * 146097 + doe - 719468;
-  Some(days * 86400 + hour * 3600 + minute * 60 + second)
+  let days = crate::cel::time::days_from_civil(year, month, day);
+  Ok(days * 86400 + hour * 3600 + minute * 60 + second)
 }
 
 /// `GetNanosFromStringPiece`.
@@ -1147,11 +1156,8 @@ impl ObjectWriter for ProtoWriter {
     if let Some(Frame::Map { field, keys, .. }) = self.frames.last_mut() {
       let field = field.clone();
       if !keys.insert(name.to_string()) {
-        self.invalid_value(
-          None,
-          "Map",
-          &format!("Repeated map key: '{name}' is already set."),
-        );
+        // `ProtoStreamObjectWriter::ValidMapKey`.
+        self.invalid_name(&format!("Repeated map key: '{name}' is already set."));
         self.invalid_depth += 1;
         return;
       }
@@ -1346,11 +1352,8 @@ impl ObjectWriter for ProtoWriter {
     if let Some(Frame::Map { field, keys, .. }) = self.frames.last_mut() {
       let field = field.clone();
       if !keys.insert(name.to_string()) {
-        self.invalid_value(
-          None,
-          "Map",
-          &format!("Repeated map key: '{name}' is already set."),
-        );
+        // `ProtoStreamObjectWriter::ValidMapKey`.
+        self.invalid_name(&format!("Repeated map key: '{name}' is already set."));
         return;
       }
       let Some(entry) = field.kind.message() else {
@@ -1938,7 +1941,7 @@ pub struct JsonRequestTranslator {
   pending: Vec<u8>,
   input_finished: bool,
   seen_input: bool,
-  status: Option<String>,
+  status: Option<Vec<u8>>,
 }
 
 impl JsonRequestTranslator {
@@ -1991,7 +1994,7 @@ impl JsonRequestTranslator {
   }
 
   /// `CheckParsingStatus`.
-  fn check(&mut self, parsed: Result<(), String>) -> bool {
+  fn check(&mut self, parsed: Result<(), Vec<u8>>) -> bool {
     if let Err(e) = parsed {
       self.status = Some(e);
       return false;
@@ -1999,7 +2002,8 @@ impl JsonRequestTranslator {
     self.status = match &self.translated {
       Translated::One(t) => t.status(),
       Translated::Stream(t) => t.status.clone(),
-    };
+    }
+    .map(String::into_bytes);
     self.status.is_none()
   }
 
@@ -2062,7 +2066,7 @@ impl JsonRequestTranslator {
     out
   }
 
-  pub fn status(&self) -> Option<&str> {
+  pub fn status(&self) -> Option<&[u8]> {
     self.status.as_deref()
   }
 }

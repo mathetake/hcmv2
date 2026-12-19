@@ -51,7 +51,8 @@ enum Token {
 enum Fail {
   /// More input is needed.
   Cancelled,
-  Error(String),
+  /// What is wrong, with the bytes of the input around it as they are.
+  Error(Vec<u8>),
 }
 
 type Result = std::result::Result<(), Fail>;
@@ -125,7 +126,7 @@ impl JsonStreamParser {
     &mut self,
     chunk: &[u8],
     w: &mut dyn ObjectWriter,
-  ) -> std::result::Result<(), String> {
+  ) -> std::result::Result<(), Vec<u8>> {
     let mut chunk = chunk.to_vec();
     if !self.leftover.is_empty() {
       let mut joined = std::mem::take(&mut self.leftover);
@@ -144,7 +145,7 @@ impl JsonStreamParser {
   }
 
   /// `FinishParse`: the end of the JSON.
-  pub fn finish(&mut self, w: &mut dyn ObjectWriter) -> std::result::Result<(), String> {
+  pub fn finish(&mut self, w: &mut dyn ObjectWriter) -> std::result::Result<(), Vec<u8>> {
     if self.stack.is_empty() && self.leftover.is_empty() {
       return Ok(());
     }
@@ -157,7 +158,7 @@ impl JsonStreamParser {
     match self.run(w) {
       Ok(()) => {},
       Err(Fail::Error(e)) => return Err(e),
-      Err(Fail::Cancelled) => return Err(String::new()),
+      Err(Fail::Cancelled) => return Err(Vec::new()),
     }
     self.skip_whitespace();
     if self.p < self.json.len() {
@@ -170,7 +171,7 @@ impl JsonStreamParser {
     &mut self,
     chunk: Vec<u8>,
     w: &mut dyn ObjectWriter,
-  ) -> std::result::Result<(), String> {
+  ) -> std::result::Result<(), Vec<u8>> {
     if chunk.is_empty() {
       return Ok(());
     }
@@ -180,7 +181,7 @@ impl JsonStreamParser {
     match self.run(w) {
       Ok(()) => {},
       Err(Fail::Error(e)) => return Err(e),
-      Err(Fail::Cancelled) => return Err(String::new()),
+      Err(Fail::Cancelled) => return Err(Vec::new()),
     }
     self.skip_whitespace();
     if self.p >= self.json.len() {
@@ -232,10 +233,13 @@ impl JsonStreamParser {
         w.start_object(&self.key);
         self.depth += 1;
         if self.depth > MAX_RECURSION_DEPTH {
-          return Err(Fail::Error(format!(
-            "Message too deep. Max recursion depth reached for key '{}'",
-            self.key
-          )));
+          return Err(Fail::Error(
+            format!(
+              "Message too deep. Max recursion depth reached for key '{}'",
+              self.key
+            )
+            .into_bytes(),
+          ));
         }
         self.key.clear();
         self.stack.push(ParseType::Entry);
@@ -247,7 +251,7 @@ impl JsonStreamParser {
         self.depth += 1;
         if self.depth > MAX_RECURSION_DEPTH {
           return Err(Fail::Error(
-            "Message too deep. Max recursion depth reached in array".to_string(),
+            b"Message too deep. Max recursion depth reached in array".to_vec(),
           ));
         }
         self.key.clear();
@@ -595,15 +599,19 @@ impl JsonStreamParser {
   }
 
   /// `ReportFailure`: the message with the JSON around where the parser stopped.
-  fn failure(&self, message: &str) -> String {
+  /// `ReportFailure`: the message, then the input around the parser as its bytes are, which a
+  /// limit can cut inside a character, and a caret under the parser.
+  fn failure(&self, message: &str) -> Vec<u8> {
     let begin = self.p.saturating_sub(CONTEXT);
     let end = (self.p + CONTEXT).min(self.json.len());
-    format!(
-      "{message}\n{}\n{}^",
-      String::from_utf8_lossy(&self.json[begin .. end]),
-      " ".repeat(self.p - begin)
-    )
+    let mut out = format!("{message}\n").into_bytes();
+    out.extend_from_slice(&self.json[begin .. end]);
+    out.push(b'\n');
+    out.extend(std::iter::repeat_n(b' ', self.p - begin));
+    out.push(b'^');
+    out
   }
+
 
   fn skip_whitespace(&mut self) {
     while self.p < self.json.len() && is_space(self.json[self.p]) {

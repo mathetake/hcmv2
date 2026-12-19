@@ -642,11 +642,11 @@ impl Filter {
     self.transcoder.as_ref().map(|t| t.info.clone())
   }
 
-  fn reject_request(&mut self, cb: &mut dyn FilterCallbacks, details: &str, message: &str) {
+  fn reject_request(&mut self, cb: &mut dyn FilterCallbacks, details: &str, message: Vec<u8>) {
     self.error = true;
     cb.send_local_reply(LocalReply {
       status: 400,
-      body: message.as_bytes().to_vec(),
+      body: message,
       details: format!("{details}{{INVALID_ARGUMENT}}"),
       ..Default::default()
     });
@@ -657,13 +657,13 @@ impl Filter {
     let status = match &self.transcoder {
       Some(Transcoder {
         request: Some(r), ..
-      }) => r.status().map(str::to_string),
-      Some(t) => t.initial_status.clone(),
+      }) => r.status().map(<[u8]>::to_vec),
+      Some(t) => t.initial_status.clone().map(String::into_bytes),
       None => None,
     };
     match status {
       Some(e) => {
-        self.reject_request(cb, details, &e);
+        self.reject_request(cb, details, e);
         true
       },
       None => false,
