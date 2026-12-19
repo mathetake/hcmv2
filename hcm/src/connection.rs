@@ -1546,6 +1546,13 @@ impl Connection {
       && self.client.is_http2()
   }
 
+  /// The request's own try that awaits the connection `id` goes over the HTTP version the
+  /// connection negotiates.
+  pub fn try_auto(&self, id: UpstreamId) -> bool {
+    matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id)
+      && self.client.is_auto()
+  }
+
   /// The try, mirror or callout that awaits the connection `id` goes over the HTTP version the
   /// connection negotiates.
   pub fn upstream_auto(&self, id: UpstreamId) -> bool {
@@ -18891,6 +18898,53 @@ mod tests {
     }
 
     #[test]
+    fn an_auto_config_try_shares_a_connection_that_negotiated_h2_and_waits_for_none() {
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        auto_clusters: vec!["backend".to_string()],
+        ..Default::default()
+      };
+      let mut client = TestClient::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        let _f1 = client.request(get("/1"), true).0;
+        let first = exchange(&mut c, &mut client);
+        assert_eq!(text(&first), [format!("CONNECT{S1}:backend")]);
+        assert!(
+          first
+            .iter()
+            .any(|a| matches!(a, Action::UpstreamConnect { options, .. }
+            if options.alpn == Some("h2,http/1.1"))),
+          "{first:?}"
+        );
+        c.on_upstream_pending(S1);
+        // The connection being made may negotiate HTTP/1.1: the second stream takes its own.
+        let _f2 = client.request(get("/2"), true).0;
+        assert_eq!(
+          text(&exchange(&mut c, &mut client)),
+          [format!("CONNECT{S2}:backend")]
+        );
+        c.on_upstream_pending(S2);
+        c.settle_upstream(S2, false);
+        let second = text(&c.on_upstream_ready(S2)).concat();
+        assert!(second.contains("GET /2 HTTP/1.1"), "{second:?}");
+        c.settle_upstream(S1, true);
+        let first = text(&c.on_upstream_ready(S1)).concat();
+        assert!(first.contains("\u{2}/1"), "{first:?}");
+        // The third shares the connection that negotiated HTTP/2, not the HTTP/1.1 one.
+        let _f3 = client.request(get("/3"), true).0;
+        let third = text(&exchange(&mut c, &mut client));
+        let prefix = format!("UP{S1}:");
+        assert!(
+          !third.is_empty() && third.iter().all(|t| t.starts_with(&prefix)),
+          "{third:?}"
+        );
+        assert!(third.concat().contains("\u{2}/3"), "{third:?}");
+      });
+    }
+
+    #[test]
     fn a_shared_http2_upstream_connection_that_the_pool_drains_takes_no_new_streams() {
       let mut c = manager();
       let mut d = crate::downstream::tests::FakeConnection {
@@ -26177,8 +26231,13 @@ content-length: 10
         };
         let (shared, _log, mono) = shared_with_chain(chain.clone(), routes(), settings);
         let mut c = ConnectionManager::new(shared);
+        // For one connection in three, the cluster takes the HTTP version its connections
+        // negotiate, at random.
+        let backend = vec!["backend".to_string()];
+        let auto = rnd().is_multiple_of(3);
         let mut d = crate::downstream::tests::FakeConnection {
-          http2_clusters: vec!["backend".to_string()],
+          http2_clusters: if auto { Vec::new() } else { backend.clone() },
+          auto_clusters: if auto { backend } else { Vec::new() },
           ..Default::default()
         };
         // The hosts the load balancer picks for the first streams that could share a
@@ -26283,6 +26342,9 @@ content-length: 10
                       (format!("upstream {id} pending"), c.on_upstream_pending(id))
                     },
                     _ => {
+                      if c.upstream_auto(id) {
+                        c.settle_upstream(id, rnd().is_multiple_of(2));
+                      }
                       let peer = if c.upstream_http2(id) {
                         let server = Http2Server::new(&Http2Settings::default());
                         Peer::Http2(Box::new(server), Vec::new())

@@ -1044,11 +1044,14 @@ impl Http2Connection {
   }
 
   /// Takes the connects of HTTP/2 tries that a shared connection can serve out of `actions`, and
-  /// remembers what the others ask for, to share the connection they get.
+  /// remembers what the others ask for, to share the connection they get. A try whose connection
+  /// negotiates its HTTP version shares one that negotiated HTTP/2, but waits for none being made,
+  /// which may negotiate HTTP/1.1.
   fn claim(&mut self, index: u64, actions: Vec<Action>, claimed: &mut Claimed) -> Vec<Action> {
     let stream = self.streams.get(&index);
     let shares = |id: &UpstreamId, options: &ConnectOptions| {
-      options.shareable() && stream.is_some_and(|s| s.connection.try_http2(*id))
+      options.shareable()
+        && stream.is_some_and(|s| s.connection.try_http2(*id) || s.connection.try_auto(*id))
     };
     if !actions
       .iter()
@@ -1066,12 +1069,11 @@ impl Http2Connection {
       else {
         return true;
       };
-      if !options.shareable()
-        || !self
-          .streams
-          .get(&index)
-          .is_some_and(|s| s.connection.try_http2(*id))
-      {
+      let Some(s) = self.streams.get(&index) else {
+        return true;
+      };
+      let auto = s.connection.try_auto(*id);
+      if !options.shareable() || !(auto || s.connection.try_http2(*id)) {
         return true;
       }
       // The connections that can take a stream, and the tries whose connections are still being
@@ -1091,7 +1093,7 @@ impl Http2Connection {
           self
             .asked
             .iter()
-            .filter(|(asker, (c, o))| *asker != id && c == cluster && *o == **options)
+            .filter(|(asker, (c, o))| !auto && *asker != id && c == cluster && *o == **options)
             .map(|(asker, _)| (*asker, 0, host_of(self.hosts.get(asker)), false)),
         )
         .collect();
@@ -1165,6 +1167,10 @@ impl Http2Connection {
     }
     if let Some(local) = local {
       s.connection.on_upstream_local_address(id, local);
+    }
+    // A try whose connection negotiates its HTTP version goes over HTTP/2 on a shared connection.
+    if s.connection.try_auto(id) {
+      s.connection.settle_upstream(id, true);
     }
     let actions = s.connection.on_upstream_ready_with(id, Some(session));
     self.settle_stream(index, actions);
