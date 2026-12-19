@@ -12,7 +12,7 @@ use super::{
   CONNECTION_HEADERS,
 };
 use crate::body::Body;
-use crate::codec::hpack::{Decoder, Encoder};
+use crate::codec::hpack::{check_partial, field_needs, Checked, Decoder, Encoder};
 use crate::codec::{StreamId, UnderscoreAction};
 use crate::headers::HeaderMap;
 use crate::queue::Queue;
@@ -1396,6 +1396,7 @@ impl Http2Server {
       continuations: 0,
       rest: Vec::new(),
       need: 0,
+      checked: Checked::default(),
       headers: false,
       told,
       to,
@@ -1424,6 +1425,9 @@ impl Http2Server {
       // A field that comes a few bytes a frame is read once all of it is in, not for each
       // frame again: its name may be long to decode.
       if !end && rest.len() < block.need {
+        if check_partial(&rest, &mut block.checked).is_err() {
+          return self.compression_error(&block);
+        }
         block.rest = rest;
         self.block = Some(block);
         return;
@@ -1462,18 +1466,7 @@ impl Http2Server {
     let read = match read {
       // A field the block's end cuts short is an error of the block as well.
       Ok(read) if !end || read == len => read,
-      _ => {
-        if let To::Request(_) = block.to {
-          if !block.told {
-            self.events.push_back(Http2Event::Details {
-              stream: StreamId::from(id),
-              new: true,
-              details: None,
-            });
-          }
-        }
-        return self.fail(COMPRESSION_ERROR);
-      },
+      _ => return self.compression_error(&block),
     };
     if end {
       return self.end_block(block);
@@ -1484,13 +1477,33 @@ impl Http2Server {
     } else {
       rest.extend_from_slice(&fragment[read ..]);
     }
-    block.need = if rest.is_empty() {
-      0
+    if read > 0 || !joined {
+      block.checked = Checked::default();
+    }
+    if rest.is_empty() {
+      block.need = 0;
     } else {
-      crate::codec::hpack::field_needs(&rest)
-    };
+      block.need = field_needs(&rest);
+      if check_partial(&rest, &mut block.checked).is_err() {
+        return self.compression_error(&block);
+      }
+    }
     block.rest = rest;
     self.block = Some(block);
+  }
+
+  /// The block cannot be read: the connection ends, as the stream it began was told of.
+  fn compression_error(&mut self, block: &Block) {
+    if let To::Request(_) = block.to {
+      if !block.told {
+        self.events.push_back(Http2Event::Details {
+          stream: StreamId::from(block.stream),
+          new: true,
+          details: None,
+        });
+      }
+    }
+    self.fail(COMPRESSION_ERROR);
   }
 
   /// Takes back the buffers a request's block was read with.
@@ -2750,6 +2763,8 @@ struct Block {
   rest: Vec<u8>,
   /// How many bytes of `rest` the field takes at least, before which it is not read again.
   need: usize,
+  /// How far the strings of the field in `rest` were checked as they came.
+  checked: Checked,
   /// The block had a header, after which it may not resize the table.
   headers: bool,
   /// The connection manager heard that the stream began.
@@ -5411,6 +5426,30 @@ mod tests {
     r.send(&input[.. 9 + 2]);
     assert_eq!(goaway(&r.out()), Some(COMPRESSION_ERROR));
     assert!(r.server.is_closed());
+
+    // So does the end-of-string code in a Huffman coded value, in a read or in a frame of its own.
+    let mut field = vec![0x01, 0xff, 0x30];
+    field.extend([0xff; 4]);
+    let payload = |r: &mut Raw| {
+      let mut payload = r.block(POST);
+      let at = payload.len();
+      payload.extend(&field);
+      payload.extend([b'a'; 171]);
+      (payload, at + field.len())
+    };
+    let mut r = Raw::new();
+    let (block, cut) = payload(&mut r);
+    let input = frame(HEADERS, END_HEADERS, 1, &block);
+    r.send(&input[.. 9 + cut - 1]);
+    assert_eq!(goaway(&r.out()), None);
+    r.send(&input[9 + cut - 1 .. 9 + cut]);
+    assert_eq!(goaway(&r.out()), Some(COMPRESSION_ERROR));
+    let mut r = Raw::new();
+    let (block, cut) = payload(&mut r);
+    r.send(&frame(HEADERS, 0, 1, &block[.. cut - 4]));
+    assert_eq!(goaway(&r.out()), None);
+    r.send(&frame(CONTINUATION, 0, 1, &block[cut - 4 .. cut]));
+    assert_eq!(goaway(&r.out()), Some(COMPRESSION_ERROR));
   }
 
   #[test]

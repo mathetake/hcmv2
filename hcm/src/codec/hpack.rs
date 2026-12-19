@@ -512,6 +512,65 @@ pub fn field_needs(bytes: &[u8]) -> usize {
   at.max(more)
 }
 
+/// How far [`check_partial`] read a field: the bytes from the field's start, and the node of the
+/// code tree its Huffman coded string had reached there.
+#[derive(Clone, Copy, Default)]
+pub struct Checked {
+  at: usize,
+  node: u16,
+}
+
+/// Reads the Huffman coded strings of the field that `bytes` begins with, which has not all
+/// come, from where `checked` says they were read to on: one with the end-of-string code, or
+/// whose end leaves other than padding, makes the field an error. nghttp2 decodes a string as
+/// its bytes come, so the error shows before the rest of the field does.
+pub fn check_partial(bytes: &[u8], checked: &mut Checked) -> Result<(), HpackError> {
+  let Some(&b) = bytes.first() else {
+    return Ok(());
+  };
+  let prefix = match b {
+    0x80 ..= 0xff | 0x20 ..= 0x3f => return Ok(()),
+    0x40 ..= 0x7f => 6,
+    _ => 4,
+  };
+  let mut at = 0;
+  let Ok(index) = read_int(bytes, &mut at, prefix, usize::MAX) else {
+    return Ok(());
+  };
+  for _ in 0 .. if index == 0 { 2 } else { 1 } {
+    let Some(&first) = bytes.get(at) else {
+      return Ok(());
+    };
+    let Ok(len) = read_int(bytes, &mut at, 7, usize::MAX) else {
+      return Ok(());
+    };
+    let end = at.saturating_add(len);
+    // A string read to its end before is not read again.
+    if first & 0x80 != 0 && checked.at <= end {
+      if checked.at < at {
+        *checked = Checked { at, node: 0 };
+      }
+      for &byte in &bytes[checked.at .. end.min(bytes.len())] {
+        for nibble in [byte >> 4, byte & 0xf] {
+          checked.node = NIBBLE[checked.node as usize][nibble as usize];
+          if checked.node == FAILED {
+            return Err(HpackError);
+          }
+        }
+      }
+      checked.at = checked.at.max(end.min(bytes.len()));
+      if end <= bytes.len() && !PADDING[checked.node as usize] {
+        return Err(HpackError);
+      }
+    }
+    if end > bytes.len() {
+      return Ok(());
+    }
+    at = end;
+  }
+  Ok(())
+}
+
 /// How the encoder writes a header that is not in a table.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Indexing {
@@ -1022,6 +1081,49 @@ const TREE: [[u16; 2]; 256] = {
     sym += 1;
   }
   tree
+};
+
+/// What [`NIBBLE`] leads to once the end-of-string code is read.
+const FAILED: u16 = 256;
+
+/// The node of [`TREE`] four bits lead to from each node, the root once they end a code, as
+/// nghttp2's decoding table has it; or [`FAILED`].
+const NIBBLE: [[u16; 16]; 256] = {
+  let mut table = [[0u16; 16]; 256];
+  let mut from = 0;
+  while from < 256 {
+    let mut nibble = 0;
+    while nibble < 16 {
+      let mut node = from;
+      let mut bit = 4;
+      while bit > 0 {
+        bit -= 1;
+        let next = TREE[node][(nibble >> bit) & 1];
+        if next == LEAF + 256 {
+          node = FAILED as usize;
+          break;
+        }
+        node = if next >= LEAF { 0 } else { next as usize };
+      }
+      table[from][nibble] = node as u16;
+      nibble += 1;
+    }
+    from += 1;
+  }
+  table
+};
+
+/// The nodes a string may end at: the root, or up to seven ones from it, which is padding.
+const PADDING: [bool; 256] = {
+  let mut table = [false; 256];
+  let mut node = 0;
+  let mut ones = 0;
+  while ones < 8 {
+    table[node] = true;
+    node = TREE[node][1] as usize;
+    ones += 1;
+  }
+  table
 };
 
 /// The bits looked at at once.
@@ -1579,6 +1681,100 @@ mod tests {
     assert_eq!(field_needs(&[]), 1);
     // Lengths that are no lengths ask for another byte, at which the block fails.
     assert_eq!(field_needs(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), 8);
+  }
+
+  /// The bytes of `coded` after which decoding it one bit at a time fails: once the end-of-string
+  /// code is in, or at its end if it ends with other than padding.
+  fn fails_after(coded: &[u8]) -> Option<usize> {
+    let mut node = 0usize;
+    for i in 0 .. coded.len() * 8 {
+      let next = TREE[node][usize::from((coded[i / 8] >> (7 - i % 8)) & 1)];
+      if next == LEAF + 256 {
+        return Some(i / 8 + 1);
+      }
+      node = if next >= LEAF { 0 } else { next as usize };
+    }
+    decode_bitwise(coded, &mut Vec::new())
+      .is_err()
+      .then_some(coded.len())
+  }
+
+  #[test]
+  fn an_unfinished_string_fails_once_the_bytes_that_make_it_bad_are_in() {
+    let mut seed = 11u64;
+    let mut rnd = move || {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      seed
+    };
+    let string = |rnd: &mut dyn FnMut() -> u64| -> Vec<u8> {
+      let n = (rnd() % 200) as usize;
+      let mut c = Vec::new();
+      if rnd().is_multiple_of(2) {
+        c = (0 .. n).map(|_| rnd() as u8).collect();
+      } else {
+        let s: Vec<u8> = (0 .. n).map(|_| b'a' + (rnd() % 26) as u8).collect();
+        huffman_encode(&s, &mut c);
+        if rnd().is_multiple_of(3) && !c.is_empty() {
+          let i = (rnd() as usize) % c.len();
+          c[i] |= 0xff >> (rnd() % 8);
+        }
+      }
+      c
+    };
+    for _ in 0 .. 20_000 {
+      // A literal with a new name, both Huffman coded, or a name from the static table.
+      let (name, value) = (string(&mut rnd), string(&mut rnd));
+      let mut field = Vec::new();
+      let mut want = None;
+      if rnd().is_multiple_of(2) {
+        field.push(0x00);
+        write_int(&mut field, name.len(), 7, 0x80);
+        let start = field.len();
+        field.extend(&name);
+        want = fails_after(&name).map(|n| start + n);
+      } else {
+        field.push(0x01);
+      }
+      write_int(&mut field, value.len(), 7, 0x80);
+      let start = field.len();
+      field.extend(&value);
+      want = want.or(fails_after(&value).map(|n| start + n));
+      // The field comes a few bytes at a time.
+      let mut checked = Checked::default();
+      let mut have = 0;
+      let mut got = None;
+      while have < field.len() {
+        have = (have + 1 + (rnd() % 9) as usize).min(field.len());
+        if check_partial(&field[.. have], &mut checked).is_err() {
+          got = Some(have);
+          break;
+        }
+      }
+      // It fails with the read that brings the byte that makes it bad.
+      match want {
+        Some(at) => assert!(
+          got.is_some_and(|got| got >= at && got < at + 9),
+          "{field:02x?}"
+        ),
+        None => assert_eq!(got, None, "{field:02x?}"),
+      }
+      // A field read whole fails as the decoder fails it.
+      let whole = Decoder::new(4096).decode(&field, |_, _| {}).is_err();
+      assert_eq!(whole, want.is_some(), "{field:02x?}");
+    }
+    // The end-of-string code, thirty ones, fails a value long before its end.
+    let mut field = vec![0x01, 0xff, 0x30];
+    field.extend([0xff; 4]);
+    let mut checked = Checked::default();
+    assert!(check_partial(&field[.. 6], &mut checked).is_ok());
+    assert!(check_partial(&field[.. 7], &mut checked).is_err());
+    // Fields with no string pass, and a plain string is not read.
+    let mut checked = Checked::default();
+    assert!(check_partial(&[0xbf], &mut checked).is_ok());
+    assert!(check_partial(&[0x3f, 0xe1], &mut checked).is_ok());
+    assert!(check_partial(&[0x01, 0x10, 0xff, 0xff, 0xff, 0xff], &mut checked).is_ok());
   }
 
   #[test]
