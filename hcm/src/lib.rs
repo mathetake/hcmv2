@@ -22,6 +22,7 @@ pub mod access_log;
 pub mod any;
 pub mod append;
 pub mod body;
+pub mod brotli;
 pub mod cel;
 pub mod clock;
 pub mod codec;

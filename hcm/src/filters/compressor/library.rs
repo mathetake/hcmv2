@@ -1,15 +1,14 @@
 //! The compressor libraries of the compressor filter (`envoy.compression.*.compressor`): gzip,
 //! which zlib-rs deflates, Brotli and Zstandard.
 
+use crate::brotli::{Encoder, Operation};
 use crate::router::per_filter::type_name;
-use brotli::enc::backward_references::BrotliEncoderMode;
-use brotli::enc::BrotliEncoderParams;
+use brotlic_sys::*;
 use envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig;
 use envoy_types::pb::envoy::extensions::compression::brotli::compressor::v3::Brotli as BrotliProto;
 use envoy_types::pb::envoy::extensions::compression::gzip::compressor::v3::Gzip as GzipProto;
 use envoy_types::pb::envoy::extensions::compression::zstd::compressor::v3::Zstd as ZstdProto;
 use prost::Message;
-use std::io::Write;
 use zlib_rs::{Deflate, DeflateConfig, DeflateFlush, Method, Status, Strategy};
 use zstd_safe::zstd_sys::ZSTD_EndDirective;
 use zstd_safe::{CCtx, CDict, CParameter, InBuffer, OutBuffer};
@@ -38,10 +37,11 @@ pub struct Library {
 enum Kind {
   Gzip(DeflateConfig),
   Brotli {
-    quality: i32,
-    window_bits: i32,
-    input_block_bits: i32,
-    mode: BrotliEncoderMode,
+    quality: u32,
+    window_bits: u32,
+    input_block_bits: u32,
+    /// Brotli's `BrotliEncoderMode`.
+    mode: u32,
     disable_literal_context_modeling: bool,
   },
   Zstd {
@@ -166,9 +166,9 @@ impl Library {
     };
     let quality = within((M, "Quality"), number(&c.quality), 3, (0, 11))?;
     let mode = match defined(M, "EncoderMode", c.encoder_mode, 3)? {
-      2 => BrotliEncoderMode::BROTLI_MODE_TEXT,
-      3 => BrotliEncoderMode::BROTLI_MODE_FONT,
-      _ => BrotliEncoderMode::BROTLI_MODE_GENERIC,
+      2 => BrotliEncoderMode_BROTLI_MODE_TEXT,
+      3 => BrotliEncoderMode_BROTLI_MODE_FONT,
+      _ => BrotliEncoderMode_BROTLI_MODE_GENERIC,
     };
     let window_bits = within((M, "WindowBits"), number(&c.window_bits), 18, (10, 24))?;
     let input_block_bits = within(
@@ -180,10 +180,10 @@ impl Library {
     let chunk = chunk_size(M, number(&c.chunk_size))?;
     Ok(Self {
       kind: Kind::Brotli {
-        quality: quality as i32,
-        window_bits: window_bits as i32,
-        input_block_bits: input_block_bits as i32,
-        mode,
+        quality,
+        window_bits,
+        input_block_bits,
+        mode: mode as u32,
         disable_literal_context_modeling: c.disable_literal_context_modeling,
       },
       chunk,
@@ -259,16 +259,27 @@ impl Library {
         mode,
         disable_literal_context_modeling,
       } => {
-        let params = BrotliEncoderParams {
-          quality: *quality,
-          lgwin: *window_bits,
-          lgblock: *input_block_bits,
-          mode: *mode,
-          disable_literal_context_modeling: i32::from(*disable_literal_context_modeling),
-          ..BrotliEncoderParams::default()
-        };
-        let writer = brotli::CompressorWriter::with_params(Vec::new(), self.chunk, &params);
-        Box::new(Brotli(Some(writer)))
+        let mut encoder = Encoder::new();
+        // The configuration keeps each value within Brotli's range.
+        for (parameter, value) in [
+          (BrotliEncoderParameter_BROTLI_PARAM_QUALITY, *quality),
+          (BrotliEncoderParameter_BROTLI_PARAM_LGWIN, *window_bits),
+          (
+            BrotliEncoderParameter_BROTLI_PARAM_LGBLOCK,
+            *input_block_bits,
+          ),
+          (
+            BrotliEncoderParameter_BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING,
+            u32::from(*disable_literal_context_modeling),
+          ),
+          (BrotliEncoderParameter_BROTLI_PARAM_MODE, *mode),
+        ] {
+          encoder.set(parameter, value);
+        }
+        Box::new(Brotli {
+          encoder: Some(encoder),
+          chunk: vec![0; self.chunk],
+        })
       },
       Kind::Zstd {
         level,
@@ -337,25 +348,47 @@ impl Compressor for Gzip {
   }
 }
 
-/// `BrotliCompressorImpl`. The writer is gone once the stream is finished.
-struct Brotli(Option<brotli::CompressorWriter<Vec<u8>>>);
+/// `BrotliCompressorImpl`. The encoder is gone once the stream is finished.
+struct Brotli {
+  encoder: Option<Encoder>,
+  /// `Common::BrotliContext`'s chunk, which goes to the output whenever it is full.
+  chunk: Vec<u8>,
+}
 
 impl Compressor for Brotli {
   fn compress(&mut self, data: &mut Vec<u8>, finish: bool) {
-    let Some(writer) = &mut self.0 else {
+    let Some(encoder) = &mut self.encoder else {
       data.clear();
       return;
     };
-    // Writing to a vector does not fail.
-    let _ = writer.write_all(data);
-    data.clear();
-    if finish {
-      if let Some(writer) = self.0.take() {
-        *data = writer.into_inner();
+    let mut output = Vec::new();
+    let mut next_out = 0;
+    // `process`; Envoy asserts that Brotli succeeds.
+    let mut process = |encoder: &mut Encoder, operation, input: &[u8], next_in: &mut usize| {
+      let ok = encoder.compress_stream(operation, input, next_in, &mut self.chunk, &mut next_out);
+      if next_out == self.chunk.len() {
+        output.extend_from_slice(&self.chunk);
+        next_out = 0;
       }
+      ok
+    };
+    let mut next_in = 0;
+    while next_in < data.len() {
+      if !process(encoder, Operation::Process, data, &mut next_in) {
+        break;
+      }
+    }
+    let operation = if finish {
+      Operation::Finish
     } else {
-      let _ = writer.flush();
-      std::mem::swap(data, writer.get_mut());
+      Operation::Flush
+    };
+    // The encoder may hold more than the chunk has room for.
+    while process(encoder, operation, &[], &mut 0) && encoder.has_more_output() {}
+    output.extend_from_slice(&self.chunk[.. next_out]);
+    *data = output;
+    if finish {
+      self.encoder = None;
     }
   }
 }

@@ -4,16 +4,9 @@
 
 use super::super::compressor::library::{invalid, within};
 use super::super::FactoryContext;
+use crate::brotli::{Decoder, DecoderResult};
 use crate::metrics::Counter;
 use crate::router::per_filter::type_name;
-use brotli_decompressor::{
-  BrotliDecoderHasMoreOutput,
-  BrotliDecoderParameter,
-  BrotliDecompressStream,
-  BrotliResult,
-  BrotliState,
-  StandardAlloc,
-};
 use envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig;
 use envoy_types::pb::envoy::extensions::compression::{brotli, gzip, zstd};
 use envoy_types::pb::google::protobuf::UInt32Value;
@@ -259,19 +252,10 @@ impl Library {
         disable_ring_buffer_reallocation,
         stats,
       } => {
-        let mut state = BrotliState::new(
-          StandardAlloc::default(),
-          StandardAlloc::default(),
-          StandardAlloc::default(),
-        );
-        // Brotli's own decoder takes no streams of large windows unless asked to.
-        state.set_parameter(BrotliDecoderParameter::BROTLI_DECODER_PARAM_LARGE_WINDOW, 0);
-        state.set_parameter(
-          BrotliDecoderParameter::BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION,
-          u32::from(*disable_ring_buffer_reallocation),
-        );
+        let mut decoder = Decoder::new();
+        decoder.disable_ring_buffer_reallocation(*disable_ring_buffer_reallocation);
         Box::new(Brotli {
-          state,
+          decoder,
           chunk: vec![0; self.chunk],
           stats: *stats,
         })
@@ -364,16 +348,14 @@ impl Decompressor for Gzip {
 
 /// `BrotliDecompressorImpl`.
 struct Brotli {
-  state: BrotliState<StandardAlloc, StandardAlloc, StandardAlloc>,
+  decoder: Decoder,
   chunk: Vec<u8>,
   stats: BrotliStats,
 }
 
 /// `Common::BrotliContext`: where a call is in its input and in the chunk of output.
 struct BrotliContext {
-  avail_in: usize,
   next_in: usize,
-  avail_out: usize,
   next_out: usize,
   max_output: usize,
 }
@@ -381,24 +363,17 @@ struct BrotliContext {
 impl Brotli {
   /// `BrotliDecompressorImpl::process`: whether to go on.
   fn process(&mut self, ctx: &mut BrotliContext, input: &[u8], output: &mut Vec<u8>) -> bool {
-    let mut total_out = 0;
-    let result = BrotliDecompressStream(
-      &mut ctx.avail_in,
-      &mut ctx.next_in,
-      input,
-      &mut ctx.avail_out,
-      &mut ctx.next_out,
-      &mut self.chunk,
-      &mut total_out,
-      &mut self.state,
-    );
+    let result =
+      self
+        .decoder
+        .decompress_stream(input, &mut ctx.next_in, &mut self.chunk, &mut ctx.next_out);
     match result {
-      BrotliResult::ResultSuccess if ctx.avail_in > 0 => {
+      DecoderResult::Success if ctx.next_in < input.len() => {
         self.stats.error.inc();
         self.stats.redundant_input.inc();
         false
       },
-      BrotliResult::ResultFailure => {
+      DecoderResult::Error => {
         self.stats.error.inc();
         false
       },
@@ -408,9 +383,8 @@ impl Brotli {
         false
       },
       _ => {
-        if ctx.avail_out == 0 {
+        if ctx.next_out == self.chunk.len() {
           output.extend_from_slice(&self.chunk);
-          ctx.avail_out = self.chunk.len();
           ctx.next_out = 0;
         }
         true
@@ -422,28 +396,24 @@ impl Brotli {
 impl Decompressor for Brotli {
   fn decompress(&mut self, input: &[u8]) -> Vec<u8> {
     let mut ctx = BrotliContext {
-      avail_in: input.len(),
       next_in: 0,
-      avail_out: self.chunk.len(),
       next_out: 0,
       // A 32-bit number in Envoy.
       max_output: (100 * input.len() as u64) as u32 as usize,
     };
     let mut output = Vec::new();
     let mut done = false;
-    while ctx.avail_in > 0 {
+    while ctx.next_in < input.len() {
       if !self.process(&mut ctx, input, &mut output) {
         done = true;
         break;
       }
     }
     while !done {
-      done =
-        !self.process(&mut ctx, input, &mut output) || !BrotliDecoderHasMoreOutput(&self.state);
+      done = !self.process(&mut ctx, input, &mut output) || !self.decoder.has_more_output();
     }
     // `finalizeOutput`.
-    let n = self.chunk.len() - ctx.avail_out;
-    output.extend_from_slice(&self.chunk[.. n]);
+    output.extend_from_slice(&self.chunk[.. ctx.next_out]);
     output
   }
 }

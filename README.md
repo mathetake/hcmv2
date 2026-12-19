@@ -101,7 +101,7 @@ HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compa
 | 20 header mutation filters | 1.22x | 1.33x |
 | Local rate limit of 100 descriptors | 1.22x | 1.36x |
 | 8 kB of JSON compressed with gzip | 1.04x | 1.07x |
-| 8 kB of JSON compressed with Brotli | 0.96x | 0.96x |
+| 8 kB of JSON compressed with Brotli | 1.13x | 1.13x |
 | 8 kB of JSON compressed with Zstandard | 1.38x | 1.37x |
 | 2.5 kB path to normalize | 1.53x | 1.48x |
 | 90 request headers | 2.04x | 1.88x |

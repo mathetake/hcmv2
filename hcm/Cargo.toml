@@ -26,8 +26,7 @@ http = { workspace = true }
 bytes = { workspace = true }
 smallvec = { workspace = true }
 zlib-rs = { workspace = true }
-brotli = { workspace = true }
-brotli-decompressor = { workspace = true }
+brotlic-sys = { workspace = true }
 zstd-safe = { workspace = true }
 mlua = { workspace = true }
 pprof = { workspace = true, optional = true }
@@ -41,6 +40,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [dev-dependencies]
 hcm_v2_mmdb = { path = "../testing/mmdb" }
+brotli = { workspace = true }
 h2 = { workspace = true }
 zstd-safe = { workspace = true, features = ["zdict_builder"] }
 pprof = { workspace = true }
