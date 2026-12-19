@@ -10695,6 +10695,35 @@ fn http2_block_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ),
       ],
     ),
+    // A client sends frames as large as a custom `SETTINGS_MAX_FRAME_SIZE` once it acknowledged
+    // it, and not before.
+    (
+      Additions {
+        hcm: "http2_protocol_options: {custom_settings_parameters: [{identifier: 153, value: 1}, \
+              {identifier: 5, value: 32768}]}",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "h2_custom_max_frame_size_before_its_ack",
+          vec![step(
+            &with(&[&post_1, &h2_frame(0, 1, 1, &[b'a'; 20_000])]),
+            300,
+          )],
+        ),
+        (
+          "h2_custom_max_frame_size_after_its_ack",
+          vec![step(
+            &with(&[
+              &h2_frame(4, 1, 0, &[]),
+              &post_1,
+              &h2_frame(0, 1, 1, &[b'a'; 20_000]),
+            ]),
+            300,
+          )],
+        ),
+      ],
+    ),
     // A stream over what the connection takes is refused at its first frame.
     (
       Additions {

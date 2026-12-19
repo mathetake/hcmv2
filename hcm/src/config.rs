@@ -987,6 +987,7 @@ fn http2_settings(
     s.initial_connection_window_size = v.value;
   }
   s.allow_connect = o.allow_connect;
+  s.custom_settings = custom_settings(o)?;
   if let Some(v) = &o.max_consecutive_inbound_frames_with_empty_payload {
     s.max_empty_frames = v.value;
   }
@@ -1023,6 +1024,87 @@ fn http2_settings(
     *limit = v.value;
   }
   Ok(s)
+}
+
+/// `custom_settings_parameters`, checked as `validateCustomSettingsParameters` checks them, with
+/// the first of each identifier kept.
+fn custom_settings(
+  o: &envoy_types::pb::envoy::config::core::v3::Http2ProtocolOptions,
+) -> Result<Vec<(u16, u32)>, String> {
+  let mut settings: Vec<(u16, u32)> = Vec::new();
+  let mut inconsistent: Vec<String> = Vec::new();
+  let mut named: Vec<&str> = Vec::new();
+  for (i, p) in o.custom_settings_parameters.iter().enumerate() {
+    let field =
+      |name: &str| format!("http2_protocol_options.custom_settings_parameters[{i}].{name}");
+    let Some(id) = &p.identifier else {
+      return Err(format!("{}: value is required", field("identifier")));
+    };
+    let id = u16::try_from(id.value).map_err(|_| {
+      format!(
+        "{}: value must be less than or equal to 65535",
+        field("identifier")
+      )
+    })?;
+    let Some(value) = &p.value else {
+      return Err(format!("{}: value is required", field("value")));
+    };
+    let value = value.value;
+    match settings.iter().find(|(i, _)| *i == id) {
+      Some((_, first)) if *first != value => inconsistent.push(format!("0x{id:02x}")),
+      Some(_) => {},
+      None => settings.push((id, value)),
+    }
+    match id {
+      0x2 if value == 1 => {
+        return Err(
+          "server push is not supported by Envoy and can not be enabled via a SETTINGS parameter."
+            .to_string(),
+        )
+      },
+      0x8 => {
+        return Err(
+          "the \"allow_connect\" SETTINGS parameter must only be configured through the named \
+           field"
+            .to_string(),
+        )
+      },
+      0x1 if o.hpack_table_size.is_some() => named.push("hpack_table_size"),
+      0x3 if o.max_concurrent_streams.is_some() => named.push("max_concurrent_streams"),
+      0x4 if o.initial_stream_window_size.is_some() => named.push("initial_stream_window_size"),
+      _ => {},
+    }
+  }
+  if !inconsistent.is_empty() {
+    return Err(format!(
+      "inconsistent HTTP/2 custom SETTINGS parameter(s) detected; identifiers = {{{}}}",
+      inconsistent.join(",")
+    ));
+  }
+  if !named.is_empty() {
+    return Err(format!(
+      "the {{{}}} HTTP/2 SETTINGS parameter(s) can not be configured through both named and \
+       custom parameters",
+      named.join(",")
+    ));
+  }
+  // nghttp2 sends no `SETTINGS` frame at all when one of its parameters has a value it does not
+  // take, which leaves the client waiting for the server's preface.
+  for &(id, value) in &settings {
+    let valid = match id {
+      0x2 | 0x9 => value <= 1,
+      0x4 => value <= 0x7fff_ffff,
+      0x5 => (16_384 ..= 16_777_215).contains(&value),
+      _ => true,
+    };
+    if !valid {
+      return Err(format!(
+        "http2_protocol_options.custom_settings_parameters: nghttp2 does not send SETTINGS \
+         parameter 0x{id:02x} with the value {value}"
+      ));
+    }
+  }
+  Ok(settings)
 }
 
 /// `Http1::parseHttp1Settings` for the downstream codec.
@@ -1427,6 +1509,11 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     o.stream_reset_burst = None;
     o.stream_reset_rate = None;
     o.max_header_field_size_kb = None;
+    o.custom_settings_parameters.clear();
+    // `max_metadata_size` is read only with `allow_metadata`, and `disallow_obs_text` only by
+    // oghttp2, which Envoy's codec is not by default.
+    o.max_metadata_size = None;
+    o.disallow_obs_text = None;
     if *o == Default::default() {
       hcm.http2_protocol_options = None;
     }
@@ -2687,6 +2774,87 @@ mod tests {
         .unwrap_err()
         .contains("must be inside range [64, 256]"));
     }
+  }
+
+  #[test]
+  fn http2_custom_settings_are_checked_as_envoy_checks_them() {
+    use envoy_types::pb::envoy::config::core::v3::http2_protocol_options::SettingsParameter;
+    use envoy_types::pb::envoy::config::core::v3::Http2ProtocolOptions;
+    let n = |value: u32| Some(with(|v: &mut UInt32Value| v.value = value));
+    let custom = |params: &[(u32, u32)], named: fn(&mut Http2ProtocolOptions)| {
+      let mut hcm = base();
+      hcm.http2_protocol_options = Some(with(|o: &mut Http2ProtocolOptions| {
+        o.custom_settings_parameters = params
+          .iter()
+          .map(|&(id, value)| {
+            with(|p: &mut SettingsParameter| {
+              p.identifier = n(id);
+              p.value = n(value);
+            })
+          })
+          .collect();
+        o.max_metadata_size = Some(Default::default());
+        o.disallow_obs_text = Some(Default::default());
+        named(o);
+      }));
+      parse(&hcm).map(|c| {
+        assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
+        c.http2.custom_settings
+      })
+    };
+    let none = |_: &mut Http2ProtocolOptions| {};
+    assert_eq!(
+      custom(&[(0x99, 1), (0x5, 32_768), (0x99, 1), (0x2, 0)], none),
+      Ok(vec![(0x99, 1), (0x5, 32_768), (0x2, 0)])
+    );
+    // A named parameter that is not set leaves its identifier to the custom ones.
+    assert_eq!(
+      custom(&[(0x1, 1), (0x3, 2)], none),
+      Ok(vec![(0x1, 1), (0x3, 2)])
+    );
+    assert_eq!(
+      custom(&[(0x10, 1), (0x5, 32_768), (0x10, 2), (0x5, 20_000)], none).unwrap_err(),
+      "inconsistent HTTP/2 custom SETTINGS parameter(s) detected; identifiers = {0x10,0x05}"
+    );
+    assert_eq!(
+      custom(&[(0x4, 1), (0x1, 1)], |o| {
+        o.hpack_table_size = Some(with(|v: &mut UInt32Value| v.value = 1));
+        o.initial_stream_window_size = Some(with(|v: &mut UInt32Value| v.value = 65_535));
+      })
+      .unwrap_err(),
+      "the {initial_stream_window_size,hpack_table_size} HTTP/2 SETTINGS parameter(s) can not be \
+       configured through both named and custom parameters"
+    );
+    // A pushed or a CONNECT setting fails at once, before the identifiers seen twice.
+    assert_eq!(
+      custom(&[(0x10, 1), (0x10, 2), (0x2, 1)], none).unwrap_err(),
+      "server push is not supported by Envoy and can not be enabled via a SETTINGS parameter."
+    );
+    assert_eq!(
+      custom(&[(0x8, 0)], none).unwrap_err(),
+      "the \"allow_connect\" SETTINGS parameter must only be configured through the named field"
+    );
+    assert_eq!(
+      custom(&[(0x1_0000, 0)], none).unwrap_err(),
+      "http2_protocol_options.custom_settings_parameters[0].identifier: value must be less than \
+       or equal to 65535"
+    );
+    for (id, value) in [(0x5, 16_383), (0x5, 1 << 24), (0x4, 1 << 31), (0x9, 2)] {
+      assert!(
+        custom(&[(id, value)], none)
+          .unwrap_err()
+          .contains("nghttp2 does not send SETTINGS parameter"),
+        "{id:#x} {value}"
+      );
+    }
+    let mut hcm = base();
+    hcm.http2_protocol_options = Some(with(|o: &mut Http2ProtocolOptions| {
+      o.custom_settings_parameters = vec![with(|p: &mut SettingsParameter| p.identifier = n(1))];
+    }));
+    assert_eq!(
+      parse(&hcm).unwrap_err(),
+      "http2_protocol_options.custom_settings_parameters[0].value: value is required"
+    );
   }
 
   #[test]

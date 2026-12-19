@@ -55,7 +55,8 @@ const ENHANCE_YOUR_CALM: u32 = 0xb;
 /// The most parameters nghttp2 takes in a `SETTINGS` frame: `NGHTTP2_DEFAULT_MAX_SETTINGS`.
 const MAX_SETTINGS: usize = 32;
 
-/// The largest frame the codec takes: the default `SETTINGS_MAX_FRAME_SIZE`, which it keeps.
+/// The largest frame the codec takes: the default `SETTINGS_MAX_FRAME_SIZE`, which it keeps unless
+/// `custom_settings_parameters` name another.
 pub(super) const MAX_FRAME: usize = 16_384;
 pub(super) const MAX_WINDOW: i64 = (1 << 31) - 1;
 /// The window every connection and stream starts with.
@@ -323,6 +324,11 @@ pub struct Http2Server {
   table_size: usize,
   /// The client acknowledged the `SETTINGS` it was sent.
   settings_acked: bool,
+  /// The largest frame the client may send: 16384 until it acknowledges a
+  /// `SETTINGS_MAX_FRAME_SIZE` of `custom_settings_parameters`.
+  max_frame: usize,
+  /// That `SETTINGS_MAX_FRAME_SIZE`.
+  sent_max_frame: usize,
   /// The client's `SETTINGS_NO_RFC7540_PRIORITIES`, once it sent a `SETTINGS`.
   no_priorities: Option<u32>,
   /// The last stream the client's last `GOAWAY` named.
@@ -427,6 +433,12 @@ impl Http2Server {
       decoder: Decoder::new(4096),
       table_size: settings.hpack_table_size as usize,
       settings_acked: false,
+      max_frame: MAX_FRAME,
+      sent_max_frame: settings
+        .custom_settings
+        .iter()
+        .find(|(id, _)| *id == 0x5)
+        .map_or(MAX_FRAME, |(_, v)| *v as usize),
       no_priorities: None,
       peer_last_stream: 0x7fff_ffff,
       peer_went_away: false,
@@ -482,13 +494,18 @@ impl Http2Server {
     server.recv_window = server.initial_connection_window;
     server.wire.flood_at = u64::from(settings.max_outbound_frames);
     server.decoder.set_max_string(settings.max_header_field);
-    let mut params: SmallVec<[(u16, u32); 6]> = SmallVec::new();
-    if settings.hpack_table_size != 4096 {
+    // `sendSettingsHelper`: the custom parameters go first, and the named ones after them have
+    // the last word on what they name.
+    let custom = |id| settings.custom_settings.iter().any(|(i, _)| *i == id);
+    let mut params: SmallVec<[(u16, u32); 6]> = settings.custom_settings.iter().copied().collect();
+    if settings.hpack_table_size != 4096 || custom(0x1) {
       params.push((0x1, settings.hpack_table_size));
     }
     params.push((0x3, settings.max_concurrent_streams));
     params.push((0x4, settings.initial_stream_window_size));
-    params.push((0x6, settings.max_header_list_size));
+    if !custom(0x6) {
+      params.push((0x6, settings.max_header_list_size));
+    }
     if settings.allow_connect {
       params.push((0x8, 1));
     }
@@ -583,7 +600,7 @@ impl Http2Server {
     } else {
       self.received_frames = true;
     }
-    if head.len > MAX_FRAME {
+    if head.len > self.max_frame {
       return self.fail(FRAME_SIZE_ERROR);
     }
     if let Some(block) = &self.block {
@@ -938,6 +955,7 @@ impl Http2Server {
         return self.invalid(0);
       }
       self.decoder.set_limit(self.table_size);
+      self.max_frame = self.sent_max_frame;
       return;
     }
     // `inbound_frame_set_settings_entry`: of a parameter the frame has more than once, the last
@@ -3291,6 +3309,61 @@ mod tests {
     r.request(1, POST, false);
     r.send(&frame(DATA, PADDED, 1, &[]));
     assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+  }
+
+  #[test]
+  fn custom_settings_go_before_the_named_ones() {
+    let params = |custom: Vec<(u16, u32)>| {
+      let mut s = Http2Server::new(&Http2Settings {
+        custom_settings: custom,
+        ..Default::default()
+      });
+      let out = frames(&s.take_output());
+      out[0]
+        .payload
+        .chunks(6)
+        .map(|p| {
+          (
+            u16::from_be_bytes([p[0], p[1]]),
+            u32::from_be_bytes([p[2], p[3], p[4], p[5]]),
+          )
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+      params(vec![(0x99, 7), (0x5, 32_768)]),
+      [
+        (0x99, 7),
+        (5, 32_768),
+        (3, 1024),
+        (4, 16 << 20),
+        (6, 60 << 10)
+      ]
+    );
+    // The named table size has the last word, and a custom list size stands alone.
+    assert_eq!(
+      params(vec![(0x1, 8192), (0x6, 100)]),
+      [(1, 8192), (6, 100), (1, 4096), (3, 1024), (4, 16 << 20)]
+    );
+  }
+
+  #[test]
+  fn a_custom_max_frame_size_counts_once_it_is_acknowledged() {
+    let settings = Http2Settings {
+      custom_settings: vec![(0x5, 32_768)],
+      ..Default::default()
+    };
+    let mut r = Raw::with(&settings);
+    r.request(1, POST, false);
+    r.send(&frame(DATA, 0, 1, &vec![0; MAX_FRAME + 1]));
+    assert_eq!(goaway(&r.out()), Some(FRAME_SIZE_ERROR));
+    let mut r = Raw::with(&settings);
+    r.send(&frame(SETTINGS, ACK, 0, &[]));
+    r.request(1, POST, false);
+    r.send(&frame(DATA, 0, 1, &vec![0; 32_768]));
+    assert_eq!(goaway(&r.out()), None);
+    r.send(&frame(DATA, 0, 1, &vec![0; 32_769]));
+    assert_eq!(goaway(&r.out()), Some(FRAME_SIZE_ERROR));
   }
 
   #[test]
@@ -6748,6 +6821,11 @@ mod tests {
         stream_reset_burst: if round % 7 == 0 { 2 } else { 1000 },
         stream_reset_rate: if round % 2 == 0 { 0 } else { 33 },
         max_header_field: one(rnd, &[40, 65536, 65536]),
+        custom_settings: if round % 11 == 0 {
+          vec![(0x99, 1), (0x5, 20_000)]
+        } else {
+          Vec::new()
+        },
       });
       let mut client = Client {
         next: 1,

@@ -86,6 +86,9 @@ pub struct Http2Settings {
   /// `max_header_field_size_kb`, in bytes: the most a header's name, or its value, may take in a
   /// block. nghttp2's own limit unless set.
   pub max_header_field: usize,
+  /// `custom_settings_parameters`, the first of each identifier, in their order: they go out
+  /// before the named parameters, as Envoy's codec sends them.
+  pub custom_settings: Vec<(u16, u32)>,
 }
 
 /// `connection_keepalive`: a `PING` goes every `interval_ms`, if set, plus up to `jitter_ms` at
@@ -119,6 +122,7 @@ impl Default for Http2Settings {
       stream_reset_burst: 1000,
       stream_reset_rate: 33,
       max_header_field: 65536,
+      custom_settings: Vec::new(),
     }
   }
 }
