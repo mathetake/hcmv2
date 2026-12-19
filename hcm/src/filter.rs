@@ -423,6 +423,15 @@ pub trait HttpFilter {
     LocalReplyStatus::Continue
   }
 
+  /// `onMatchCallback`: the action of the match tree of an `ExtensionWithMatcher` around this
+  /// filter, other than skipping it.
+  fn on_match_action(
+    &mut self,
+    _cb: &mut dyn FilterCallbacks,
+    _action: &crate::filters::composite::Action,
+  ) {
+  }
+
   /// Called on the stream's worker thread for each event committed to a scheduler of this
   /// filter, until the stream completes.
   fn on_scheduled(&mut self, _cb: &mut dyn FilterCallbacks, _event_id: u64) {}

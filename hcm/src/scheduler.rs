@@ -106,6 +106,8 @@ pub struct FilterScheduler {
   events: Weak<FilterEvents>,
   stream: StreamId,
   filter: usize,
+  /// What the event IDs become, for a filter that hands its events on to filters of its own.
+  map: Option<Arc<dyn Fn(u64) -> u64 + Send + Sync>>,
 }
 
 impl FilterScheduler {
@@ -117,12 +119,22 @@ impl FilterScheduler {
       events,
       stream,
       filter,
+      map: None,
+    }
+  }
+
+  /// The scheduler with each event ID made into `map` of it.
+  pub fn mapped(self, map: Arc<dyn Fn(u64) -> u64 + Send + Sync>) -> Self {
+    Self {
+      map: Some(map),
+      ..self
     }
   }
 
   /// Runs the filter's `on_scheduled` hook with `event_id` on the stream's worker thread.
   pub fn commit(&self, event_id: u64) {
     if let Some(events) = self.events.upgrade() {
+      let event_id = self.map.as_ref().map_or(event_id, |m| m(event_id));
       events.push((self.stream, self.filter, event_id));
     }
   }

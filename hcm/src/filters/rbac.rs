@@ -602,6 +602,8 @@ impl Tree {
       network: Some(&network),
       response: None,
       request_missing: false,
+      request_trailers: None,
+      response_trailers: None,
       stream: Some(&r.info),
     });
     let Some((name, action)) = matched.and_then(|a| a.first()).map(|i| &self.actions[*i]) else {

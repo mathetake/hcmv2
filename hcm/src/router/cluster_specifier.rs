@@ -132,6 +132,8 @@ pub(crate) mod tests {
       network: None,
       response: None,
       request_missing: false,
+      request_trailers: None,
+      response_trailers: None,
       stream: None,
     }
   }
@@ -213,6 +215,8 @@ pub(crate) mod tests {
         network: None,
         response: None,
         request_missing: false,
+        request_trailers: None,
+        response_trailers: None,
         stream: None,
       })
     };

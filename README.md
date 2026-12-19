@@ -175,6 +175,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | Bandwidth limit | `envoy.filters.http.bandwidth_limit` | |
 | Basic auth | `envoy.filters.http.basic_auth` | |
 | Buffer | `envoy.filters.http.buffer` | |
+| Composite | `envoy.filters.http.composite` | not `dynamic_config` |
 | Compressor | `envoy.filters.http.compressor` | gzip, Brotli and Zstandard |
 | CORS | `envoy.filters.http.cors` | |
 | Credential injector | `envoy.filters.http.credential_injector` | A generic secret, static or over SDS |
@@ -196,6 +197,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | JWT authentication | `envoy.filters.http.jwt_authn` | |
 | Local rate limit | `envoy.filters.http.local_ratelimit` | |
 | Lua | `envoy.filters.http.lua` | LuaJIT; not `stats` |
+| Matcher wrapper | `envoy.filters.http.match_delegate` | |
 | OAuth2 | `envoy.filters.http.oauth2` | AES-256-GCM cookies only; not `PRIVATE_KEY_JWT` |
 | Rate limit | `envoy.filters.http.ratelimit` | An Envoy gRPC rate limit service |
 | RBAC | `envoy.filters.http.rbac` | |

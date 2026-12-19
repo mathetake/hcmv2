@@ -5839,6 +5839,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     set_metadata_cases(),
     grpc_http1_bridge_cases(),
     adaptive_concurrency_cases(),
+    composite_cases(),
     admission_control_cases(),
     ip_tagging_cases(),
     custom_response_cases(),
@@ -8899,6 +8900,289 @@ fn grpc_http1_bridge_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
 /// The admission control filter, made to reject every request once one has failed: with the
 /// threshold at 100% and so high an aggression, any failure takes the probability of rejection
 /// past what the random numbers reach.
+/// The composite filter, as the action of an `ExtensionWithMatcher` around it or of its own
+/// tree, and an `ExtensionWithMatcher` that skips the filter it wraps.
+fn composite_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const EXECUTE: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.composite.v3.ExecuteFilterAction";
+  const HEADER: &str = "type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput";
+  const RESPONSE_HEADER: &str =
+    "type.googleapis.com/envoy.type.matcher.v3.HttpResponseHeaderMatchInput";
+  const SKIP: &str =
+    "type.googleapis.com/envoy.extensions.filters.common.matcher.action.v3.SkipFilter";
+  // A filter that adds a response header, and one that aborts with a 418.
+  let mutation = |name: &str| {
+    format!(
+      "{{name: {name}, typed_config: {{\"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation, \
+       mutations: {{response_mutations: [{{append: {{header: {{key: x-{name}, value: \
+       \"1\"}}}}}}]}}}}}}"
+    )
+  };
+  let abort = "{name: fault, typed_config: {\"@type\": \
+               type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault, abort: \
+               {http_status: 418, percentage: {numerator: 100}}}}";
+  let execute = |rest: &str| format!("{{\"@type\": {EXECUTE}, {rest}}}");
+  // A tree on a request header, whose keys are the header's values.
+  let tree = |input: &str, header: &str, actions: &[(&str, String)]| {
+    let map: Vec<String> = actions
+      .iter()
+      .map(|(key, action)| {
+        format!("\"{key}\": {{action: {{name: \"{key}\", typed_config: {action}}}}}")
+      })
+      .collect();
+    format!(
+      "{{matcher_tree: {{input: {{name: in, typed_config: {{\"@type\": {input}, header_name: \
+       {header}}}}}, exact_match_map: {{map: {{{}}}}}}}}}",
+      map.join(", ")
+    )
+  };
+  let delegated = tree(
+    HEADER,
+    "x-delegate",
+    &[
+      (
+        "mutate",
+        execute(&format!("typed_config: {}", mutation("mutated"))),
+      ),
+      ("abort", execute(&format!("typed_config: {abort}"))),
+      (
+        "chain",
+        execute(&format!(
+          "filter_chain: {{typed_config: [{}, {}]}}",
+          mutation("first"),
+          mutation("second")
+        )),
+      ),
+      (
+        "sampled-out",
+        execute(&format!(
+          "typed_config: {abort}, sample_percent: {{default_value: {{numerator: 0}}, runtime_key: \
+           comp.sample}}"
+        )),
+      ),
+      ("skip", format!("{{\"@type\": {SKIP}}}")),
+    ],
+  );
+  let wrapped = format!(
+    "- name: comp\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher\n    \
+     extension_config: {{name: composite, typed_config: {{\"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.composite.v3.Composite}}}}\n    \
+     xds_matcher: {delegated}\n"
+  );
+  let skipper = |tree: String| {
+    format!(
+      "- name: skipper\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher\n    \
+       extension_config: {}\n{tree}",
+      mutation("mutated")
+    )
+  };
+  let skip = || format!("{{\"@type\": {SKIP}}}");
+  let on_request = skipper(format!(
+    "    xds_matcher: {}\n",
+    tree(HEADER, "x-skip", &[("yes", skip())])
+  ));
+  let on_response = skipper(format!(
+    "    xds_matcher: {}\n",
+    tree(RESPONSE_HEADER, "x-skip", &[("yes", skip())])
+  ));
+  let without_tree = skipper(String::new());
+  const REQUEST_TRAILER: &str =
+    "type.googleapis.com/envoy.type.matcher.v3.HttpRequestTrailerMatchInput";
+  const RESPONSE_TRAILER: &str =
+    "type.googleapis.com/envoy.type.matcher.v3.HttpResponseTrailerMatchInput";
+  // A filter that adds a response header and a response trailer, skipped by a tree on a trailer
+  // of the request or of the response.
+  let trailer_skipper = |name: &str, input: &str, trailer: &str, value: &str| {
+    format!(
+      "- name: {name}\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher\n    \
+       extension_config: {{name: {name}, typed_config: {{\"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation, \
+       mutations: {{response_mutations: [{{append: {{header: {{key: x-{name}, value: \
+       \"1\"}}}}}}], response_trailers_mutations: [{{append: {{header: {{key: x-{name}-t, value: \
+       \"1\"}}}}}}]}}}}}}\n    xds_matcher: {}\n",
+      tree(input, trailer, &[(value, skip())])
+    )
+  };
+  let on_trailers = format!(
+    "{}{}",
+    trailer_skipper("by-request", REQUEST_TRAILER, "x-skip", "yes"),
+    trailer_skipper("by-response", RESPONSE_TRAILER, "x-t", "1"),
+  );
+  let on_request_trailers = format!(
+    "- name: comp\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.composite.v3.Composite\n    matcher: {}\n",
+    tree(
+      REQUEST_TRAILER,
+      "x-delegate",
+      &[(
+        "mutate",
+        execute(&format!("typed_config: {}", mutation("mutated")))
+      )]
+    )
+  );
+  let chunked = |path: &str, trailers: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\nHost: example.com\r\ntransfer-encoding: \
+         chunked\r\n\r\n3\r\nabc\r\n0\r\n{trailers}\r\n"
+      )
+      .as_bytes(),
+    )
+  };
+  let inline = format!(
+    "- name: comp\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.composite.v3.Composite\n    \
+     named_filter_chains: {{named: {{typed_config: [{}, {}]}}}}\n    matcher: {}\n",
+    mutation("one"),
+    mutation("two"),
+    tree(
+      HEADER,
+      "x-delegate",
+      &[
+        ("named", execute("filter_chain_name: named")),
+        ("missing", execute("filter_chain_name: missing")),
+        ("abort", execute(&format!("typed_config: {abort}"))),
+      ]
+    )
+  );
+  let routes = |per_route: &str| -> &'static str {
+    format!(
+      "route_config:\n  virtual_hosts:\n  - name: comp\n    domains: [\"*\"]\n    routes:\n    - \
+       match: {{prefix: /route}}\n      route: {{cluster: backend}}\n      \
+       typed_per_filter_config:\n        comp: {per_route}\n    - match: {{prefix: /}}\n      \
+       route: {{cluster: backend}}\n"
+    )
+    .leak()
+  };
+  // The route's tree has no matcher: its action is the one of no match.
+  let route_tree = format!(
+    "{{\"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.composite.v3.CompositePerRoute, matcher: \
+     {{on_no_match: {{action: {{name: route, typed_config: {}}}}}}}}}",
+    execute(&format!("typed_config: {}", mutation("route")))
+  );
+  let wrapper_route_tree = format!(
+    "{{\"@type\": \
+     type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcherPerRoute, \
+     xds_matcher: {{on_no_match: {{action: {{name: route, typed_config: {}}}}}}}}}",
+    execute(&format!("typed_config: {}", mutation("route")))
+  );
+  let get = |headers: &str| req("/", &format!("Host: example.com\r\n{headers}"));
+  let additions = |filters: String, routes: &'static str| Additions {
+    filters: filters.leak(),
+    routes,
+    ..Additions::default()
+  };
+  // Trailers both ways, and the HTTP/2 backend's under `/h2/`, whose `/trailers` has some.
+  let with_trailers = |filters: String| Additions {
+    hcm: "http_protocol_options: {enable_trailers: true}",
+    routes:
+      "route_config:\n  virtual_hosts:\n  - name: comp\n    domains: [\"*\"]\n    routes:\n    - \
+       match: {prefix: /h2/}\n      route: {cluster: h2, prefix_rewrite: /}\n    - match: {prefix: \
+       /}\n      route: {cluster: backend}\n",
+    ..additions(filters, "")
+  };
+  let plain = "route_config:\n  virtual_hosts:\n  - name: comp\n    domains: [\"*\"]\n    \
+               routes:\n    - match: {prefix: /}\n      route: {cluster: backend}\n";
+  vec![
+    (
+      additions(wrapped, routes(&wrapper_route_tree)),
+      vec![
+        (
+          "composite_runs_the_filter_of_the_action",
+          vec![
+            get("x-delegate: mutate\r\n"),
+            get("x-delegate: abort\r\n"),
+            get("x-delegate: none\r\n"),
+            get(""),
+          ],
+        ),
+        (
+          "composite_runs_a_filter_chain",
+          vec![get("x-delegate: chain\r\n")],
+        ),
+        (
+          "composite_sample_and_skip",
+          vec![
+            get("x-delegate: sampled-out\r\n"),
+            get("x-delegate: skip\r\n"),
+          ],
+        ),
+        (
+          "composite_route_tree_of_the_wrapper",
+          vec![req("/route", "Host: example.com\r\nx-delegate: abort\r\n")],
+        ),
+      ],
+    ),
+    (
+      additions(
+        format!(
+          "{on_request}{}",
+          on_response.replace("name: skipper", "name: skipper2")
+        ),
+        plain,
+      ),
+      vec![(
+        "extension_with_matcher_skips_the_filter",
+        vec![
+          get(""),
+          get("x-skip: yes\r\n"),
+          req("/z/s200/0", "Host: example.com\r\nx-z: x-skip: yes\r\n"),
+        ],
+      )],
+    ),
+    (
+      with_trailers(on_trailers),
+      vec![(
+        "extension_with_matcher_on_trailers",
+        vec![
+          chunked("/", "x-skip: yes\r\n"),
+          chunked("/", "x-skip: no\r\n"),
+          get(""),
+          req("/h2/trailers", "Host: example.com\r\n"),
+          req("/h2/other", "Host: example.com\r\n"),
+        ],
+      )],
+    ),
+    (
+      with_trailers(on_request_trailers),
+      vec![(
+        "composite_on_request_trailers",
+        vec![
+          chunked("/", "x-delegate: mutate\r\n"),
+          chunked("/", ""),
+          get("x-delegate: mutate\r\n"),
+        ],
+      )],
+    ),
+    (
+      additions(without_tree, plain),
+      vec![("extension_with_matcher_without_a_tree_skips", vec![get("")])],
+    ),
+    (
+      additions(inline, routes(&route_tree)),
+      vec![
+        (
+          "composite_tree_and_named_chains",
+          vec![
+            get("x-delegate: named\r\n"),
+            get("x-delegate: missing\r\n"),
+            get("x-delegate: abort\r\n"),
+          ],
+        ),
+        (
+          "composite_route_tree",
+          vec![req("/route", "Host: example.com\r\nx-delegate: abort\r\n")],
+        ),
+      ],
+    ),
+  ]
+}
+
 /// The adaptive concurrency filter: a request over the limit is answered locally, and the
 /// minimum RTT of a window is the middle of its circllhist bucket.
 fn adaptive_concurrency_cases() -> Vec<(Additions<'static>, Vec<Case>)> {

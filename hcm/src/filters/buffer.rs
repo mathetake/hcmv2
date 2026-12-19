@@ -28,17 +28,25 @@ struct Settings {
   max_request_bytes: u64,
 }
 
-fn max_request_bytes(b: &Buffer) -> Result<u64, String> {
+const MAX_REQUEST_BYTES_REQUIRED: &str =
+  "BufferValidationError.MaxRequestBytes: value is required and must not be nil.";
+
+/// A validation error as Envoy reports it.
+fn failed(cause: &str) -> String {
+  format!("Proto constraint validation failed ({cause})")
+}
+
+fn max_request_bytes(b: &Buffer) -> Result<u64, &'static str> {
   b.max_request_bytes
     .map(|v| u64::from(v.value))
-    .ok_or_else(|| "max_request_bytes: value is required".to_string())
+    .ok_or(MAX_REQUEST_BYTES_REQUIRED)
 }
 
 pub fn new_factory(config: &[u8]) -> Result<Box<dyn HttpFilterFactory>, String> {
   let b = Buffer::decode(config).map_err(|e| e.to_string())?;
   Ok(Box::new(Factory(Settings {
     disabled: false,
-    max_request_bytes: max_request_bytes(&b)?,
+    max_request_bytes: max_request_bytes(&b).map_err(failed)?,
   })))
 }
 
@@ -49,12 +57,21 @@ pub fn new_route_config(config: &[u8]) -> Result<RouteConfig, String> {
       disabled: true,
       max_request_bytes: 0,
     },
-    Some(Override::Disabled(false)) => return Err("disabled: value must equal true".to_string()),
+    Some(Override::Disabled(false)) => {
+      return Err(failed(
+        "BufferPerRouteValidationError.Disabled: value must equal true",
+      ))
+    },
     Some(Override::Buffer(b)) => Settings {
       disabled: false,
-      max_request_bytes: max_request_bytes(&b)?,
+      max_request_bytes: max_request_bytes(&b).map_err(|cause| {
+        failed(&format!(
+          "BufferPerRouteValidationError.Buffer: embedded message failed validation | caused by \
+           {cause}"
+        ))
+      })?,
     },
-    _ => return Err("override: value is required".to_string()),
+    _ => return Err(failed("field: \"override\", reason: is required")),
   };
   Ok(Arc::new(settings))
 }
@@ -162,20 +179,25 @@ mod tests {
   fn configurations_that_envoy_rejects_are_rejected() {
     assert_eq!(
       new_factory(&Buffer::default().encode_to_vec()).err(),
-      Some("max_request_bytes: value is required".to_string())
+      Some(failed(MAX_REQUEST_BYTES_REQUIRED))
     );
     assert!(new_factory(b"\xff").is_err());
     assert_eq!(
       per_route(None).err(),
-      Some("override: value is required".to_string())
+      Some(failed("field: \"override\", reason: is required"))
     );
     assert_eq!(
       per_route(Some(Override::Disabled(false))).err(),
-      Some("disabled: value must equal true".to_string())
+      Some(failed(
+        "BufferPerRouteValidationError.Disabled: value must equal true"
+      ))
     );
     assert_eq!(
       per_route(Some(Override::Buffer(Buffer::default()))).err(),
-      Some("max_request_bytes: value is required".to_string())
+      Some(failed(&format!(
+        "BufferPerRouteValidationError.Buffer: embedded message failed validation | caused by \
+         {MAX_REQUEST_BYTES_REQUIRED}"
+      )))
     );
     assert!(new_route_config(b"\xff").is_err());
   }

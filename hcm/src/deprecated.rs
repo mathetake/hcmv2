@@ -18,6 +18,7 @@ use envoy_types::pb::envoy::config::route::v3::{HeaderMatcher, Route, RouteActio
 use envoy_types::pb::envoy::extensions::access_loggers::file::v3::file_access_log::AccessLogFormat;
 use envoy_types::pb::envoy::extensions::access_loggers::file::v3::FileAccessLog;
 use envoy_types::pb::envoy::extensions::access_loggers::open_telemetry::v3 as otel;
+use envoy_types::pb::envoy::extensions::common::matching::v3::ExtensionWithMatcher;
 use envoy_types::pb::envoy::extensions::filters::http::compressor::v3::Compressor;
 use envoy_types::pb::envoy::extensions::filters::http::dynamic_modules::v3 as modules;
 use envoy_types::pb::envoy::extensions::filters::http::ext_authz::v3::ext_authz::Services;
@@ -365,6 +366,13 @@ pub fn set_metadata(c: &SetMetadata) -> Result<(), String> {
   ])
 }
 
+pub fn extension_with_matcher(c: &ExtensionWithMatcher) -> Result<(), String> {
+  reject(&[(
+    "envoy.extensions.common.matching.v3.ExtensionWithMatcher.matcher",
+    c.matcher.is_some(),
+  )])
+}
+
 /// Setters of deprecated fields of the answers of services, for the tests of the filters that
 /// call them.
 #[cfg(test)]
@@ -381,6 +389,10 @@ pub(crate) mod testing {
 
   pub fn ok_dynamic_metadata(ok: &mut OkHttpResponse, metadata: Struct) {
     ok.dynamic_metadata = Some(metadata);
+  }
+
+  pub fn extension_with_matcher_matcher(c: &mut ExtensionWithMatcher) {
+    c.matcher = Some(Default::default());
   }
 
   pub fn set_metadata_namespace(c: &mut SetMetadata, ns: &str) {

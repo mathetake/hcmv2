@@ -524,6 +524,8 @@ pub fn mutate_request_headers<Id: AsRef<[u8]>>(
         }),
         response: None,
         request_missing: false,
+        request_trailers: None,
+        response_trailers: None,
         stream: None,
       })
     })

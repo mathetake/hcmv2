@@ -113,6 +113,9 @@ pub struct Data<'a> {
   pub network: Option<&'a Network<'a>>,
   /// The response's headers, for a tree that may read them.
   pub response: Option<&'a HeaderMap>,
+  /// The request's and the response's trailers, for a tree that may read them.
+  pub request_trailers: Option<&'a HeaderMap>,
+  pub response_trailers: Option<&'a HeaderMap>,
   /// The stream has no request headers, and `headers` are none: an input that reads them cannot
   /// tell, which is not the same as a header that is not there.
   pub request_missing: bool,
@@ -167,9 +170,10 @@ enum Input {
   StatusCode,
   /// `HttpResponseStatusCodeClassMatchInput`: `1xx` to `5xx`.
   StatusCodeClass,
-  /// `HttpRequestTrailerMatchInput` and `HttpResponseTrailerMatchInput`, of trailers that are
-  /// not there yet when the tree is asked.
-  Trailer,
+  /// `HttpRequestTrailerMatchInput`, by the lowercased trailer name.
+  RequestTrailer(Vec<u8>),
+  /// `HttpResponseTrailerMatchInput`, by the lowercased trailer name.
+  ResponseTrailer(Vec<u8>),
   /// `HttpAttributesCelMatchInput`: the stream's attributes, which only a CEL matcher reads.
   Cel,
 }
@@ -239,7 +243,9 @@ impl Input {
       Input::Subject => Some(&data.network?.certificates?.peer_subject)
         .filter(|s| !s.is_empty())
         .map(|s| Cow::Borrowed(s.as_bytes())),
-      Input::DynamicMetadata(..) | Input::Trailer | Input::Cel => None,
+      Input::DynamicMetadata(..) | Input::Cel => None,
+      Input::RequestTrailer(name) => input_value(data.request_trailers?, name),
+      Input::ResponseTrailer(name) => input_value(data.response_trailers?, name),
       Input::ResponseHeader(name) => input_value(data.response?, name),
       Input::StatusCode => owned(status(data.response?)?.to_string()),
       Input::StatusCodeClass => {
@@ -264,7 +270,8 @@ impl Input {
       Input::ResponseHeader(_) | Input::StatusCode | Input::StatusCodeClass => {
         data.response.is_none()
       },
-      Input::Trailer => true,
+      Input::RequestTrailer(_) => data.request_trailers.is_none(),
+      Input::ResponseTrailer(_) => data.response_trailers.is_none(),
       // A connection that is not a TLS connection.
       Input::UriSan | Input::DnsSan | Input::Subject => {
         data.network.is_none_or(|n| n.certificates.is_none())
@@ -413,6 +420,12 @@ impl MatchTree {
     self.find(data).ok().flatten()
   }
 
+  /// `evaluateMatch`: the indexes of the action the request matches, if any, or `None` when an
+  /// input read what is not there yet, so that the match is not complete.
+  pub fn evaluate(&self, data: Data) -> Option<Option<&[usize]>> {
+    self.find(data).ok()
+  }
+
   /// `MatchTree::match`: the action that matches, none, or the tree's inability to tell for want
   /// of what one of its inputs reads, which ends the match without an action.
   fn find(&self, data: Data) -> Result<Option<&[usize]>, UnableToMatch> {
@@ -551,9 +564,14 @@ pub fn typed_value(a: &TypedExtensionConfig) -> (&str, &[u8]) {
 /// Envoy's error for an extension of a type it has no factory for.
 pub fn unknown_extension(a: &TypedExtensionConfig) -> String {
   let (type_url, _) = typed_value(a);
+  unknown_extension_of(&a.name, type_url)
+}
+
+/// Envoy's error for an extension named `name` of a type it has no factory for.
+pub fn unknown_extension_of(name: &str, type_url: &str) -> String {
   format!(
     "Didn't find a registered implementation for '{}' with type URL: '{}'",
-    a.name,
+    name,
     type_url
       .strip_prefix("type.googleapis.com/")
       .unwrap_or(type_url)
@@ -585,20 +603,10 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
   if type_url == HttpRequestHeaderMatchInput::type_url() {
     let h = HttpRequestHeaderMatchInput::decode(any.map_or(&[][..], |a| &a.value[..]))
       .map_err(|e| format!("input '{}': {e}", input.name))?;
-    if h.header_name.is_empty()
-      || h
-        .header_name
-        .bytes()
-        .any(|b| matches!(b, 0 | b'\r' | b'\n'))
-    {
-      return Err(format!(
-        "HttpRequestHeaderMatchInput header_name '{}' is invalid",
-        h.header_name
-      ));
-    }
-    return Ok(Input::Header(
-      h.header_name.to_ascii_lowercase().into_bytes(),
-    ));
+    return Ok(Input::Header(header_name(
+      "HttpRequestHeaderMatchInput",
+      &h.header_name,
+    )?));
   }
   // Envoy takes the input wherever it takes any HTTP input. HCM v2 takes it where it has the
   // stream to read the attributes of.
@@ -630,6 +638,17 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
   ))
 }
 
+/// The lowercased `header_name` of an input of `kind`, which must not have a NUL, a CR or an LF.
+fn header_name(kind: &str, name: &str) -> Result<Vec<u8>, String> {
+  if name.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+    return Err(format!(
+      "Proto constraint validation failed ({kind}ValidationError.HeaderName: value does not match \
+       regex pattern \"^[^\\x00\\n\\r]*$\")"
+    ));
+  }
+  Ok(name.to_ascii_lowercase().into_bytes())
+}
+
 /// An input of the response: a header, the status code or its class, or a trailer.
 fn response_input(input: &TypedExtensionConfig, type_url: &str) -> Result<Option<Input>, String> {
   let (_, value) = typed_value(input);
@@ -637,21 +656,22 @@ fn response_input(input: &TypedExtensionConfig, type_url: &str) -> Result<Option
     if type_url == HttpResponseHeaderMatchInput::type_url() {
       let h = HttpResponseHeaderMatchInput::decode(value)
         .map_err(|e| format!("input '{}': {e}", input.name))?;
-      let name = &h.header_name;
-      if name.is_empty() || name.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
-        return Err(format!(
-          "HttpResponseHeaderMatchInput header_name '{name}' is invalid"
-        ));
-      }
-      Input::ResponseHeader(name.to_ascii_lowercase().into_bytes())
+      Input::ResponseHeader(header_name("HttpResponseHeaderMatchInput", &h.header_name)?)
     } else if type_url == HttpResponseStatusCodeMatchInput::type_url() {
       Input::StatusCode
     } else if type_url == HttpResponseStatusCodeClassMatchInput::type_url() {
       Input::StatusCodeClass
-    } else if type_url == HttpRequestTrailerMatchInput::type_url()
-      || type_url == HttpResponseTrailerMatchInput::type_url()
-    {
-      Input::Trailer
+    } else if type_url == HttpRequestTrailerMatchInput::type_url() {
+      let h = HttpRequestTrailerMatchInput::decode(value)
+        .map_err(|e| format!("input '{}': {e}", input.name))?;
+      Input::RequestTrailer(header_name("HttpRequestTrailerMatchInput", &h.header_name)?)
+    } else if type_url == HttpResponseTrailerMatchInput::type_url() {
+      let h = HttpResponseTrailerMatchInput::decode(value)
+        .map_err(|e| format!("input '{}': {e}", input.name))?;
+      Input::ResponseTrailer(header_name(
+        "HttpResponseTrailerMatchInput",
+        &h.header_name,
+      )?)
     } else {
       return Ok(None);
     },
@@ -1136,6 +1156,8 @@ pub(crate) mod tests {
         network: None,
         response: None,
         request_missing: false,
+        request_trailers: None,
+        response_trailers: None,
         stream: None,
       })
       .map(|r| r.iter().map(|i| names[*i].clone()).collect())
@@ -1169,6 +1191,8 @@ pub(crate) mod tests {
           network: None,
           response: None,
           request_missing: false,
+          request_trailers: None,
+          response_trailers: None,
           stream: None,
         })
         .map(|r| names[r[0]].clone())
@@ -1393,6 +1417,8 @@ pub(crate) mod tests {
         network: Some(network),
         response: None,
         request_missing: false,
+        request_trailers: None,
+        response_trailers: None,
         stream: None,
       })
       .is_some()
@@ -1474,6 +1500,8 @@ pub(crate) mod tests {
       network,
       response: None,
       request_missing: false,
+      request_trailers: None,
+      response_trailers: None,
       stream: None,
     };
     assert!(tree.actions(data(Some(&n))).is_some());
@@ -1849,9 +1877,13 @@ pub(crate) mod tests {
       "single_predicate custom_match 'ip' is not supported yet"
     );
     assert_eq!(
-      err(list(vec![(exact("", "1"), route("r"))], None)),
-      "HttpRequestHeaderMatchInput header_name '' is invalid"
+      err(list(vec![(exact("a\rb", "1"), route("r"))], None)),
+      "Proto constraint validation failed (HttpRequestHeaderMatchInputValidationError.HeaderName: \
+       value does not match regex pattern \"^[^\\x00\\n\\r]*$\")"
     );
+    // An empty name is a header no request has.
+    let m = list(vec![(exact("", ""), route("r"))], Some(route("d")));
+    assert_eq!(picks(&m, &[("a", "")]), names(&["d"]));
     let unknown = with(|o: &mut OnMatchProto| {
       o.on_match = Some(on_match::OnMatch::Action(typed(
         "x",
@@ -1898,6 +1930,8 @@ pub(crate) mod tests {
         network: None,
         response: response.as_ref(),
         request_missing: request.is_none(),
+        request_trailers: None,
+        response_trailers: None,
         stream: None,
       })
       .map(|a| a.iter().map(|i| names[*i].clone()).collect())
@@ -1990,7 +2024,9 @@ pub(crate) mod tests {
     );
     assert_eq!(
       build_as(&m, Inputs::Response).err().unwrap(),
-      "HttpResponseHeaderMatchInput header_name 'a\nb' is invalid"
+      "Proto constraint validation failed \
+       (HttpResponseHeaderMatchInputValidationError.HeaderName: value does not match regex \
+       pattern \"^[^\\x00\\n\\r]*$\")"
     );
   }
 
@@ -2032,6 +2068,8 @@ pub(crate) mod tests {
         network: None,
         response: response.as_ref(),
         request_missing: false,
+        request_trailers: None,
+        response_trailers: None,
         stream: Some(&info),
       })
       .map(|a| a.iter().map(|i| names[*i].clone()).collect())
@@ -2290,22 +2328,53 @@ pub(crate) mod tests {
       names(&["not"])
     );
 
-    // Trailers are never there when the tree is asked.
-    for trailer in [
-      input(&HttpRequestTrailerMatchInput::default()),
-      input(&HttpResponseTrailerMatchInput::default()),
-    ] {
+    // A trailer cannot be told until the trailers are there.
+    let request_trailer = input(&with(|h: &mut HttpRequestTrailerMatchInput| {
+      h.header_name = "T".to_string()
+    }));
+    let response_trailer = input(&with(|h: &mut HttpResponseTrailerMatchInput| {
+      h.header_name = "t".to_string()
+    }));
+    for (trailer, of_response) in [(request_trailer, false), (response_trailer, true)] {
       let m = list(
         vec![(single(trailer.clone(), is("1")), route("trailer"))],
         Some(route("default")),
       );
       assert_eq!(response_picks(&m, Some(&[]), Some(bad_request)), None);
+      let picks = |trailers: &[(&str, &str)]| {
+        let (tree, names) = build_as(&m, Inputs::Response).unwrap();
+        let (trailers, none) = (headers(trailers), HeaderMap::new());
+        let found = tree.actions(Data {
+          headers: &none,
+          filter_state: None,
+          network: None,
+          response: None,
+          request_missing: false,
+          request_trailers: (!of_response).then_some(&trailers),
+          response_trailers: of_response.then_some(&trailers),
+          stream: None,
+        });
+        found.map(|a| a.iter().map(|i| names[*i].clone()).collect::<Vec<_>>())
+      };
+      assert_eq!(picks(&[("t", "1")]), names(&["trailer"]));
+      assert_eq!(picks(&[("t", "2")]), names(&["default"]));
+      assert_eq!(picks(&[]), names(&["default"]));
       let m = either(single(trailer, is("1")), status_is("400"));
       assert_eq!(
         response_picks(&m, Some(&[]), Some(bad_request)),
         names(&["either"])
       );
     }
+    let bad = input(&with(|h: &mut HttpResponseTrailerMatchInput| {
+      h.header_name = "a\0".to_string()
+    }));
+    let m = list(vec![(single(bad, is("1")), route("t"))], None);
+    assert_eq!(
+      build_as(&m, Inputs::Response).err().unwrap(),
+      "Proto constraint validation failed \
+       (HttpResponseTrailerMatchInputValidationError.HeaderName: value does not match regex \
+       pattern \"^[^\\x00\\n\\r]*$\")"
+    );
 
     // A map's input, and a tree that a match leads to.
     let m = tree(

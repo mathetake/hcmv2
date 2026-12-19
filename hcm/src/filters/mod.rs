@@ -7,6 +7,7 @@ pub mod api_key_auth;
 pub mod bandwidth_limit;
 pub mod basic_auth;
 pub mod buffer;
+pub mod composite;
 pub mod compressor;
 pub mod cors;
 pub mod credential_injector;
@@ -31,6 +32,7 @@ pub mod ip_tagging;
 pub mod jwt_authn;
 pub mod local_ratelimit;
 pub mod lua;
+pub mod match_delegate;
 pub mod oauth2;
 pub mod rate_limit;
 pub mod rbac;
@@ -117,6 +119,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (basic_auth::TYPE_URL, basic_auth::new_factory),
   (stateful_session::TYPE_URL, stateful_session::new_factory),
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
+  (composite::TYPE_URL, composite::new_factory),
   (compressor::TYPE_URL, compressor::new_factory),
   (decompressor::TYPE_URL, decompressor::new_factory),
   (ip_tagging::TYPE_URL, ip_tagging::new_factory),
@@ -154,6 +157,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
     local_ratelimit::new_factory(c)
   }),
   (lua::TYPE_URL, lua::new_factory),
+  (match_delegate::TYPE_URL, match_delegate::new_factory),
   (oauth2::TYPE_URL, oauth2::new_factory),
   (rbac::TYPE_URL, rbac::new_factory),
 ];
@@ -175,6 +179,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
     stateful_session::new_route_config,
   ),
   (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
+  (composite::ROUTE_TYPE_URL, composite::new_route_config),
   (compressor::ROUTE_TYPE_URL, compressor::new_route_config),
   (set_metadata::TYPE_URL, set_metadata::new_route_config),
   (cors::ROUTE_TYPE_URL, cors::new_route_config),
@@ -205,6 +210,10 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
     local_ratelimit::new_route_config,
   ),
   (lua::ROUTE_TYPE_URL, lua::new_route_config),
+  (
+    match_delegate::ROUTE_TYPE_URL,
+    match_delegate::new_route_config,
+  ),
   (oauth2::ROUTE_TYPE_URL, oauth2::new_route_config),
   (rbac::ROUTE_TYPE_URL, rbac::new_route_config),
 ];
@@ -228,6 +237,29 @@ pub fn new_factory(
     None => Err(format!(
       "HTTP filter '{}': no implementation for type URL '{}'",
       filter.name, filter.type_url
+    )),
+  }
+}
+
+/// Creates the factory of a filter that another filter runs, as the composite filter and an
+/// `ExtensionWithMatcher` do, with Envoy's errors.
+pub fn factory_of(
+  ctx: &FactoryContext,
+  config: &envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig,
+) -> Result<Box<dyn HttpFilterFactory>, String> {
+  let (type_url, value) = match config.typed_config.as_ref() {
+    Some(any) => (any.type_url.as_str(), &any.value[..]),
+    None => ("", &[][..]),
+  };
+  let name = type_name(type_url);
+  match FILTERS
+    .iter()
+    .find(|(t, _)| !name.is_empty() && type_name(t) == name)
+  {
+    Some((_, new)) => new(ctx, value),
+    None => Err(crate::router::match_tree::unknown_extension_of(
+      &config.name,
+      type_url,
     )),
   }
 }

@@ -981,6 +981,8 @@ impl RouteTable {
           network: None,
           response: None,
           request_missing: false,
+          request_trailers: None,
+          response_trailers: None,
           stream: None,
         })?
         .iter()
@@ -2472,6 +2474,8 @@ fn plugin_cluster(
         network: None,
         response: None,
         request_missing: false,
+        request_trailers: None,
+        response_trailers: None,
         stream: None,
       })
       .into(),

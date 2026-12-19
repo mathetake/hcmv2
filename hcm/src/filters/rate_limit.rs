@@ -343,6 +343,8 @@ impl Action {
           network: Some(&network),
           response: None,
           request_missing: false,
+          request_trailers: None,
+          response_trailers: None,
           stream: Some(info),
         })?;
         match v.is_empty() {

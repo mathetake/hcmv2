@@ -92,6 +92,8 @@ pub fn traced(cb: &mut FakeCallbacks, f: impl FnOnce(&mut FakeCallbacks)) -> Vec
 
 #[derive(Default)]
 pub struct FakeCallbacks {
+  /// Where the events of the schedulers the filter gets go, if anywhere.
+  pub events: Option<Arc<crate::scheduler::FilterEvents>>,
   pub request_headers: Option<HeaderMap>,
   pub request_trailers: Option<HeaderMap>,
   pub response_headers: Option<HeaderMap>,
@@ -473,6 +475,10 @@ impl FilterCallbacks for FakeCallbacks {
   }
 
   fn new_scheduler(&mut self) -> Option<FilterScheduler> {
-    Some(FilterScheduler::new(std::sync::Weak::new(), 0, 0))
+    let events = self
+      .events
+      .as_ref()
+      .map_or_else(std::sync::Weak::new, Arc::downgrade);
+    Some(FilterScheduler::new(events, 0, 0))
   }
 }
