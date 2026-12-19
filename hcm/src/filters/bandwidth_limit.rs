@@ -171,7 +171,7 @@ impl Config {
       .bytes()
       .any(|b| matches!(b, 0 | b'\n' | b'\r'))
     {
-      let reason = "value does not match regex pattern \"^[^\\000\\n\\r]*$\"";
+      let reason = "value does not match regex pattern \"^[^\\x00\\n\\r]*$\"";
       return Err(invalid(M, "ResponseTrailerPrefix", reason));
     }
     if per_route && limit_kbps.is_none() {

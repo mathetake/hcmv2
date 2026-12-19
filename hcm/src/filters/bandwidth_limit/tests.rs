@@ -148,7 +148,7 @@ fn configurations_are_validated() {
     error(|c| c.response_trailer_prefix = "a\nb".to_string()),
     invalid(
       "ResponseTrailerPrefix",
-      "value does not match regex pattern \"^[^\\000\\n\\r]*$\""
+      "value does not match regex pattern \"^[^\\x00\\n\\r]*$\""
     )
   );
   // A route's configuration needs a limit, where the filter's without one lets nothing on.
