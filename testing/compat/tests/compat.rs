@@ -214,7 +214,8 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
     client,
     upstream: {
       // An access log stream opens and sends its entries as they come, which races the requests
-      // to the backend: its lines are kept in their order, after the requests. The calls of the
+      // to the backend, as a rate limit quota stream does its reports: their lines are kept in
+      // their order, after the requests. The calls of the
       // OpenTelemetry access logger come as its flush timer fires, so that only the first of each
       // of their heads and resources is kept.
       let (mut requests, als): (Vec<String>, Vec<String>) = backend
@@ -224,6 +225,8 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
         .partition(|r| {
           !r.starts_with("als ")
             && !r.starts_with("otel ")
+            && !r.starts_with("rlqs ")
+            && !r.contains(" /envoy.service.rate_limit_quota.")
             && !r.contains(" /envoy.service.accesslog.")
             && !r.contains(" /opentelemetry.proto.collector.")
         });
@@ -5904,6 +5907,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     cel_cases(),
     module_formatter_cases(),
     module_matcher_cases(),
+    rate_limit_quota_cases(),
     cel_string_cases(),
     cel_string_function_cases(),
     cel_format_cases(),
@@ -17853,6 +17857,134 @@ fn cel_loggers(expressions: &[&str], config: &str) -> String {
 }
 
 /// What a `cel_config` turns on: conversions to strings and the concatenation of strings.
+/// `envoy.filters.http.rate_limit_quota`, whose buckets the backend's RLQS assigns by the words in
+/// their IDs.
+fn rate_limit_quota_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const SETTINGS: &str = "type.googleapis.com/envoy.extensions.filters.http.rate_limit_quota.v3.\
+                          RateLimitQuotaBucketSettings";
+  const HEADER: &str = "type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput";
+  // A bucket of requests whose `x-rlq` is `when`, by their `x-user`, with more settings.
+  let bucket = |when: &str, settings: &[&str]| {
+    let mut item = format!(
+        "        - predicate: {{single_predicate: {{input: {{name: h, typed_config: {{\"@type\": \
+         {HEADER}, header_name: x-rlq}}}}, value_match: {{exact: {when}}}}}}}\n          \
+         on_match:\n            action:\n              name: {when}\n              \
+         typed_config:\n                \"@type\": {SETTINGS}\n                bucket_id_builder: \
+         {{bucket_id_builder: {{kind: {{string_value: {when}}}, user: {{custom_value: {{name: u, \
+         typed_config: {{\"@type\": {HEADER}, header_name: x-user}}}}}}}}}}\n                \
+         reporting_interval: 1s\n"
+      );
+    for line in settings {
+      item.push_str(&format!("                {line}\n"));
+    }
+    item
+  };
+  let filters = format!(
+    "- name: rlq\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.rate_limit_quota.v3.\
+     RateLimitQuotaFilterConfig\n    rlqs_server: {{envoy_grpc: {{cluster_name: h2}}}}\n    \
+     domain: compat\n    bucket_matchers:\n      matcher_list:\n        matchers:\n{}{}{}",
+    bucket(
+      "limited",
+      &[
+        "expired_assignment_behavior: {expired_assignment_behavior_timeout: 1s, \
+         fallback_rate_limit: {blanket_rule: DENY_ALL}}"
+      ],
+    ),
+    bucket(
+      "deny-first",
+      &[
+        "no_assignment_behavior: {fallback_rate_limit: {blanket_rule: DENY_ALL}}",
+        "deny_response_settings: {http_status: {code: 403}, http_body: {value: ZGVuaWVkCg==}, \
+         response_headers_to_add: [{header: {key: X-Quota, value: 100%}}]}",
+      ],
+    ),
+    bucket(
+      "grpc",
+      &[
+        "no_assignment_behavior: {fallback_rate_limit: {blanket_rule: DENY_ALL}}",
+        "deny_response_settings: {grpc_status: {code: 8, message: out of quota}}",
+      ],
+    ),
+  );
+  const LOG: &str =
+    "- name: rlq\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog\n    path: \
+     ACCESS_LOG.more.log\n    log_format: {text_format_source: {inline_string: \"%RESPONSE_CODE% \
+     %RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS% \
+     %DYNAMIC_METADATA(envoy.extensions.http_filters.rate_limit_quota.bucket)%\\n\"}}\n";
+  let get = |rlq: &str, user: &str| {
+    let user = match user {
+      "" => String::new(),
+      u => format!("x-user: {u}\r\n"),
+    };
+    req(
+      "/z/s200/3",
+      &format!("Host: example.com\r\nx-rlq: {rlq}\r\n{user}"),
+    )
+  };
+  // The assignment of a new bucket comes once the backend saw its report.
+  let assigned = |step: Step| step.wait(Duration::from_millis(300));
+  vec![(
+    Additions {
+      filters: filters.leak(),
+      access_logs: LOG,
+      ..Additions::default()
+    },
+    vec![
+      (
+        "rate_limit_quota_assignments",
+        vec![
+          assigned(get("limited", "deny-a")),
+          get("limited", "deny-a"),
+          assigned(get("limited", "allow-a")),
+          get("limited", "allow-a"),
+          assigned(get("limited", "tb-a")),
+          get("limited", "tb-a"),
+          get("limited", "tb-a"),
+          get("limited", "tb-a"),
+          // A bucket whose ID has an input that reads nothing lets the request go.
+          get("limited", ""),
+          get("off", "deny-a"),
+        ],
+      ),
+      (
+        "rate_limit_quota_denies_buckets_without_an_assignment",
+        vec![
+          assigned(get("deny-first", "allow-b")),
+          get("deny-first", "allow-b"),
+          assigned(get("deny-first", "silent-b")),
+          get("deny-first", "silent-b"),
+          Step::new(
+            b"POST /z/s200/3 HTTP/1.1\r\nHost: example.com\r\nx-rlq: grpc\r\nx-user: silent-g\r\n\
+              content-type: application/grpc\r\nte: trailers\r\ncontent-length: 5\r\n\r\n\0\0\0\0\0",
+          ),
+        ],
+      ),
+      (
+        "rate_limit_quota_abandoned_buckets_start_over",
+        vec![
+          assigned(get("limited", "abandon-c")),
+          assigned(get("limited", "abandon-c")),
+          get("limited", "abandon-c"),
+        ],
+      ),
+      (
+        "rate_limit_quota_expired_assignments_fall_back",
+        // The waits outlast the connections' idle timeout: the steps after them go on new ones.
+        vec![
+          assigned(get("limited", "short-d")),
+          get("limited", "short-d").wait(Duration::from_millis(1300)),
+          get("limited", "short-d")
+            .alone()
+            .wait(Duration::from_millis(1300)),
+          get("limited", "short-d").alone(),
+        ],
+      ),
+    ],
+  )]
+}
+
 fn cel_string_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   const EXPRESSIONS: &[&str] = &[
     "string(1) == '1'",

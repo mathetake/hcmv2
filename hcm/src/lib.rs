@@ -117,6 +117,7 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
     })),
     secrets: Vec::new(),
     threads: None,
+    listeners: Vec::new(),
   };
   // SAFETY: Envoy creates network filter configurations on the main thread.
   if let Some(node) = unsafe { get_local_info_node_proto() } {
@@ -154,6 +155,7 @@ fn new_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilt
         }
       }
       c.secrets = std::mem::take(&mut env.secrets);
+      c.listeners = std::mem::take(&mut env.listeners);
       c.secret_handle = Some(Box::new(env.config.generic_secrets()));
       let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || scheduler.commit(RUNTIME_EVENT));
       runtime::on_stale(&wake);
@@ -254,6 +256,8 @@ struct HcmConfig {
   secret_handle: Option<Box<dyn EnvoyNetworkFilterConfigSecrets>>,
   /// The generic secrets that route configurations from RDS subscribed to.
   route_secrets: std::sync::Mutex<Vec<RouteSecret>>,
+  /// What takes the events of the configuration's streams and timers besides its gRPC loggers.
+  listeners: Vec<Arc<dyn config_env::ConfigListener>>,
 }
 
 /// A generic secret that a route configuration from RDS subscribed to, which the configurations
@@ -389,6 +393,7 @@ impl HcmConfig {
       secrets: Vec::new(),
       secret_handle: None,
       route_secrets: Default::default(),
+      listeners: Vec::new(),
     })
   }
 }
@@ -611,17 +616,26 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
   fn on_config_grpc_stream_message(&self, stream_id: u64, message: &[u8]) {
     let _ = self
       .grpc_loggers()
-      .any(|l| l.on_stream_message(stream_id, message));
+      .any(|l| l.on_stream_message(stream_id, message))
+      || self
+        .listeners
+        .iter()
+        .any(|l| l.on_stream_message(stream_id, message));
   }
 
   fn on_config_grpc_stream_close(&self, stream_id: u64, grpc_status: u64, _message: &[u8]) {
     let _ = self
       .grpc_loggers()
-      .any(|l| l.on_stream_close(stream_id, grpc_status));
+      .any(|l| l.on_stream_close(stream_id, grpc_status))
+      || self
+        .listeners
+        .iter()
+        .any(|l| l.on_stream_close(stream_id, grpc_status));
   }
 
   fn on_config_timer(&self, timer_id: u64) {
-    let _ = self.grpc_loggers().any(|l| l.on_timer(timer_id));
+    let _ = self.grpc_loggers().any(|l| l.on_timer(timer_id))
+      || self.listeners.iter().any(|l| l.on_timer(timer_id));
   }
 
   fn on_config_scheduled(&self, event_id: u64) {
@@ -2390,6 +2404,7 @@ struct NetworkConfig<'a, EC> {
   /// The generic secrets subscribed to so far, by the IDs of their subscriptions.
   secrets: Vec<(u64, Arc<secret::GenericSecret>)>,
   threads: Option<Arc<dyn access_log::grpc::Threads>>,
+  listeners: Vec<Arc<dyn config_env::ConfigListener>>,
 }
 
 /// The configuration's gRPC streams and timers of each thread, as the SDK reaches them.
@@ -2489,6 +2504,10 @@ impl<EC: EnvoyNetworkFilterConfig> config_env::ConfigEnv for NetworkConfig<'_, E
       .threads
       .get_or_insert_with(|| Arc::new(SdkThreads(self.config.threads())));
     Some(threads.clone())
+  }
+
+  fn listen(&mut self, listener: Arc<dyn config_env::ConfigListener>) {
+    self.listeners.push(listener);
   }
 
   fn generic_secret(&mut self, sds_secret_config: &[u8]) -> Option<Arc<secret::GenericSecret>> {

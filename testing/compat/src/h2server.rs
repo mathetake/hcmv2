@@ -12,12 +12,13 @@
 //! else gets 200 with `x-backend: 1` and body `ok`. [`authz::CHECK`] goes to [`authz::check`],
 //! [`rls::SHOULD_RATE_LIMIT`] to [`rls::should_rate_limit`], [`extproc::PROCESS`] streams to an
 //! [`extproc::Session`], which answers each message as it comes, and
-//! [`als::STREAM_ACCESS_LOGS`] streams to an [`als::Stream`], which logs each message.
+//! [`als::STREAM_ACCESS_LOGS`] streams to an [`als::Stream`], which logs each message, and
+//! [`rlqs::STREAM`] streams to an [`rlqs::Session`], which answers usage reports.
 
 use crate::authz::{self, Answer};
 use crate::extproc::{self, Action};
 use crate::h2client::{cx, MemIo};
-use crate::{als, rls};
+use crate::{als, rlqs, rls};
 use bytes::Bytes;
 use h2::server::{Connection, SendResponse};
 use h2::{Reason, RecvStream, SendStream};
@@ -28,6 +29,25 @@ use std::sync::Mutex;
 use std::task::Poll;
 use std::time::Duration;
 
+/// A gRPC stream that the backend answers message by message.
+enum Session {
+  ExtProc(extproc::Session),
+  Rlqs(rlqs::Session),
+}
+
+impl Session {
+  fn feed(&mut self, data: &[u8]) -> Vec<(String, Vec<Action>)> {
+    match self {
+      Self::ExtProc(s) => s.feed(data),
+      Self::Rlqs(s) => s.feed(data),
+    }
+  }
+
+  fn lingers(&self) -> bool {
+    matches!(self, Self::ExtProc(s) if s.lingers())
+  }
+}
+
 struct Request {
   recv: Option<RecvStream>,
   respond: Option<SendResponse<Bytes>>,
@@ -36,7 +56,7 @@ struct Request {
   retry: bool,
   body: Vec<u8>,
   stream: u32,
-  session: Option<extproc::Session>,
+  session: Option<Session>,
   als: Option<als::Stream>,
   send: Option<SendStream<Bytes>>,
   closed: bool,
@@ -205,10 +225,14 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
             continue;
           }
           let stream = u32::from(respond.stream_id());
-          let session = (path == extproc::PROCESS).then(|| {
+          let session = match path.as_str() {
+            extproc::PROCESS => Some(Session::ExtProc(extproc::Session::default())),
+            rlqs::STREAM => Some(Session::Rlqs(rlqs::Session::default())),
+            _ => None,
+          };
+          if session.is_some() {
             log.lock().unwrap().push(std::mem::take(&mut raw));
-            extproc::Session::default()
-          });
+          }
           let als =
             (path == als::STREAM_ACCESS_LOGS).then(|| als::Stream::new(std::mem::take(&mut raw)));
           requests.push(Request {

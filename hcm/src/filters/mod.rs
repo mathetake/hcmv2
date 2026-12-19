@@ -37,6 +37,7 @@ pub mod lua;
 pub mod match_delegate;
 pub mod oauth2;
 pub mod rate_limit;
+pub mod rate_limit_quota;
 pub mod rbac;
 pub mod set_metadata;
 pub mod stateful_session;
@@ -166,6 +167,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (lua::TYPE_URL, lua::new_factory),
   (match_delegate::TYPE_URL, match_delegate::new_factory),
   (oauth2::TYPE_URL, oauth2::new_factory),
+  (rate_limit_quota::TYPE_URL, rate_limit_quota::new_factory),
   (rbac::TYPE_URL, rbac::new_factory),
 ];
 
@@ -227,6 +229,10 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
     match_delegate::new_route_config,
   ),
   (oauth2::ROUTE_TYPE_URL, oauth2::new_route_config),
+  (
+    rate_limit_quota::ROUTE_TYPE_URL,
+    rate_limit_quota::new_route_config,
+  ),
   (rbac::ROUTE_TYPE_URL, rbac::new_route_config),
 ];
 

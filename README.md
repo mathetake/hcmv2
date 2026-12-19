@@ -220,6 +220,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | Matcher wrapper | `envoy.filters.http.match_delegate` | |
 | OAuth2 | `envoy.filters.http.oauth2` | AES-256-GCM cookies only; not `PRIVATE_KEY_JWT` |
 | Rate limit | `envoy.filters.http.ratelimit` | An Envoy gRPC rate limit service |
+| Rate limit quota | `envoy.filters.http.rate_limit_quota` | |
 | RBAC | `envoy.filters.http.rbac` | |
 | Set metadata | `envoy.filters.http.set_metadata` | |
 | Stateful session | `envoy.filters.http.stateful_session` | Cookie, header and envelope session states |

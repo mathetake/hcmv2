@@ -27,6 +27,17 @@ pub trait ConfigEnv {
   fn generic_secret(&mut self, sds_secret_config: &[u8]) -> Option<Arc<GenericSecret>>;
   /// The gRPC streams and timers of the configuration on each thread, the same each time.
   fn threads(&mut self) -> Option<Arc<dyn Threads>>;
+  /// Gives `listener` the events of the streams and timers of `threads`, while the configuration
+  /// lives.
+  fn listen(&mut self, _listener: Arc<dyn ConfigListener>) {}
+}
+
+/// What takes the events of the configuration's gRPC streams and timers. Each returns whether
+/// the stream or timer was its own.
+pub trait ConfigListener: Send + Sync {
+  fn on_stream_message(&self, stream_id: u64, message: &[u8]) -> bool;
+  fn on_stream_close(&self, stream_id: u64, grpc_status: u64) -> bool;
+  fn on_timer(&self, timer_id: u64) -> bool;
 }
 
 thread_local! {
@@ -84,6 +95,10 @@ pub fn events() -> Option<Arc<ConfigEvents>> {
 
 pub fn threads() -> Option<Arc<dyn Threads>> {
   with(|e| e.threads()).flatten()
+}
+
+pub fn listen(listener: Arc<dyn ConfigListener>) {
+  with(|e| e.listen(listener));
 }
 
 pub fn generic_secret(sds_secret_config: &[u8]) -> Option<Arc<GenericSecret>> {
@@ -163,6 +178,7 @@ pub(crate) mod tests {
     /// starts with `unknown` is of no secret.
     pub secrets: Vec<(String, Arc<GenericSecret>)>,
     pub threads: Option<Arc<crate::access_log::grpc::testing::FakeThreads>>,
+    pub listeners: Vec<Arc<dyn ConfigListener>>,
   }
 
   impl ConfigEnv for FakeConfigEnv {
@@ -205,6 +221,10 @@ pub(crate) mod tests {
     fn threads(&mut self) -> Option<Arc<dyn Threads>> {
       let threads = self.threads.get_or_insert_with(Default::default).clone();
       Some(threads)
+    }
+
+    fn listen(&mut self, listener: Arc<dyn ConfigListener>) {
+      self.listeners.push(listener);
     }
   }
 

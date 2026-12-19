@@ -20,6 +20,7 @@ mod extproc;
 mod h2client;
 mod h2min;
 mod h2server;
+mod rlqs;
 mod rls;
 mod transcoder;
 pub use h2client::{H2Client, H2Request};
