@@ -575,6 +575,7 @@ impl HcmConfig {
       waker: None,
       timers: Default::default(),
       handed: 0,
+      spans: Spans::default(),
       timer: None,
       closed: false,
       handshake_read: false,
@@ -791,6 +792,8 @@ struct FilterState {
   timers: local_timers::LocalTimers,
   /// How many bytes the filter handed the connection to write.
   handed: u64,
+  /// The spans the filter started.
+  spans: Spans,
   /// The Envoy timer that fires at the earliest of `timers`, made when first armed and dropped
   /// when the connection closes.
   timer: Option<Box<dyn EnvoyNetworkFilterTimer>>,
@@ -843,7 +846,7 @@ impl FilterState {
       return;
     }
     let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-    let actions = scoped(envoy, &self.upstreams, self.handed, || {
+    let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
       self.connection.on_drain(ms)
     });
     self.run(envoy, actions);
@@ -861,7 +864,7 @@ impl FilterState {
     let total: usize = spans.iter().map(|s| s.1).sum();
     let lending = body::Lending::start(body::ReadSource::Downstream, spans);
     let connection = &mut self.connection;
-    let actions = scoped(envoy, &self.upstreams, self.handed, || {
+    let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
       // SAFETY: Envoy's read buffer holds these bytes until `drain_read_buffer`, which comes after
       // the connection has read them all, or until the writes that move them out of it, which
       // nothing refers to then, or Envoy hands them over where they are.
@@ -920,7 +923,7 @@ impl FilterState {
     let spans: SmallVec<[_; N]> = data.iter().map(span).collect();
     let lending = body::Lending::start(body::ReadSource::Upstream(connection_id), &spans);
     let connection = &mut self.connection;
-    let actions = scoped(envoy, &self.upstreams, self.handed, || {
+    let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
       // SAFETY: Envoy holds the chunks until the hook returns, or until the writes that move them
       // out, which nothing refers to then, or hands them over where they are.
       let reads: SmallVec<[&[u8]; N]> = spans
@@ -1165,7 +1168,7 @@ impl FilterState {
     });
     if let Some(host) = host {
       // The try of the host starts, which its span starts with.
-      scoped(envoy, &self.upstreams, self.handed, || {
+      scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
         self.connection.on_upstream_host(id, host)
       });
     }
@@ -1256,7 +1259,7 @@ impl FilterState {
                 pooled => {
                   self.report_upstream_local_address(envoy, id, e);
                   let session = pooled.session();
-                  scoped(envoy, &self.upstreams, self.handed, || {
+                  scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
                     self.connection.on_upstream_ready_with(id, session)
                   })
                 },
@@ -1268,26 +1271,26 @@ impl FilterState {
                 .pending_connects
                 .push((id, retry_cluster, retry_options));
               self.report_upstream_host(envoy, id, e);
-              scoped(envoy, &self.upstreams, self.handed, || {
+              scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
                 self.connection.on_upstream_pending(id)
               })
             },
             UpstreamConnectResult::ClusterNotFound => {
-              scoped(envoy, &self.upstreams, self.handed, || {
+              scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
                 self
                   .connection
                   .on_upstream_failure(id, UpstreamFailure::ClusterNotFound, "")
               })
             },
             UpstreamConnectResult::NoHealthyUpstream => {
-              scoped(envoy, &self.upstreams, self.handed, || {
+              scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
                 self
                   .connection
                   .on_upstream_failure(id, UpstreamFailure::NoHealthyUpstream, "")
               })
             },
             UpstreamConnectResult::Failed(reason) => {
-              scoped(envoy, &self.upstreams, self.handed, || {
+              scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
                 self.connection.on_upstream_failure(id, failure(reason), "")
               })
             },
@@ -1636,7 +1639,7 @@ impl FilterState {
         == Some(2),
       ..Default::default()
     });
-    let actions = scoped(envoy, &self.upstreams, self.handed, || {
+    let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
       self.connection.start()
     });
     self.run(envoy, actions);
@@ -1667,7 +1670,7 @@ impl FilterState {
   ) {
     use abi::envoy_dynamic_module_type_network_connection_event::*;
     if matches!(event, RemoteClose | LocalClose) {
-      let actions = scoped(envoy, &self.upstreams, self.handed, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
         self.connection.on_close_event(event == LocalClose)
       });
       self.run(envoy, actions);
@@ -1702,7 +1705,7 @@ impl FilterState {
         pooled => pooled.session(),
       };
       self.report_upstream_local_address(envoy, id, connection_id);
-      let actions = scoped(envoy, &self.upstreams, self.handed, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
         self.connection.on_upstream_ready_with(id, session)
       });
       self.run(envoy, actions);
@@ -1720,7 +1723,7 @@ impl FilterState {
       self.forget(id);
       self.ended = Some((id, connection_id));
       let transport = String::from_utf8_lossy(transport_failure_reason).into_owned();
-      let actions = scoped(envoy, &self.upstreams, self.handed, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
         self
           .connection
           .on_upstream_failure(id, failure(reason), &transport)
@@ -1756,7 +1759,7 @@ impl FilterState {
   ) {
     if let Some(id) = self.local_id(connection_id) {
       let connection = &mut self.connection;
-      let actions = scoped(envoy, &self.upstreams, self.handed, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
         connection.on_upstream_reads(id, &[data], end_stream)
       });
       self.run(envoy, actions);
@@ -1765,7 +1768,7 @@ impl FilterState {
 
   /// The downstream write buffer went over its high watermark, or `above` false, below its low.
   fn on_watermark<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, above: bool) {
-    let actions = scoped(envoy, &self.upstreams, self.handed, || {
+    let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
       self.connection.on_downstream_watermark(above)
     });
     self.run(envoy, actions);
@@ -1787,7 +1790,7 @@ impl FilterState {
     above: bool,
   ) {
     if let Some(id) = self.local_id(connection_id) {
-      let actions = scoped(envoy, &self.upstreams, self.handed, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
         self.connection.on_upstream_watermark(id, above)
       });
       self.run(envoy, actions);
@@ -1798,7 +1801,7 @@ impl FilterState {
     if let Some(id) = self.local_id(connection_id) {
       self.forget(id);
       self.ended = Some((id, connection_id));
-      let actions = scoped(envoy, &self.upstreams, self.handed, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
         self.connection.on_upstream_close(id)
       });
       self.run(envoy, actions);
@@ -1808,7 +1811,7 @@ impl FilterState {
 
   fn on_scheduled<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, event_id: u64) {
     if event_id == FILTER_EVENTS {
-      let actions = scoped(envoy, &self.upstreams, self.handed, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
         self.connection.on_filter_events()
       });
       self.run(envoy, actions);
@@ -1817,7 +1820,7 @@ impl FilterState {
 
   fn on_timer_fired<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF) {
     for token in self.timers.due(Instant::now()) {
-      let actions = scoped(envoy, &self.upstreams, self.handed, || {
+      let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {
         self.connection.on_timer(token)
       });
       self.run(envoy, actions);
@@ -2026,8 +2029,13 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
 }
 
 /// The downstream connection, through the network filter, with how many bytes the filter handed
-/// it to write.
-struct Downstream<'a, ENF>(&'a mut ENF, &'a id_map::IdMap<UpstreamId, u64>, u64);
+/// it to write and the filter's spans.
+struct Downstream<'a, ENF>(
+  &'a mut ENF,
+  &'a id_map::IdMap<UpstreamId, u64>,
+  u64,
+  &'a mut Spans,
+);
 
 /// The headers of a request as the tracer's callbacks take them.
 fn trace_headers(h: &headers::HeaderMap) -> SmallVec<[(&[u8], &[u8]); 32]> {
@@ -2059,50 +2067,65 @@ impl<ENF: EnvoyNetworkFilter> tracing::Tracer for Downstream<'_, ENF> {
       trace_reason,
       start_ns,
     )?;
-    Some((span, self.0.trace_context_changes()))
+    Some((self.3.add(span), self.0.trace_context_changes()))
   }
 
   fn set_operation(&mut self, span: u64, operation: &str) {
-    self.0.span_set_operation(span, operation);
+    if let Some(span) = self.3.get(span) {
+      span.set_operation(operation);
+    }
   }
 
   fn set_tag(&mut self, span: u64, name: &str, value: &[u8], value_type: tracing::TagType) {
-    use abi::envoy_dynamic_module_type_network_filter_span_tag_type as TagType;
+    use abi::envoy_dynamic_module_type_span_tag_type as TagType;
     let value_type = match value_type {
       tracing::TagType::String => TagType::String,
       tracing::TagType::Int => TagType::Int,
       tracing::TagType::Double => TagType::Double,
       tracing::TagType::Bool => TagType::Bool,
     };
-    self.0.span_set_tag(span, name, value, value_type);
+    if let Some(span) = self.3.get(span) {
+      span.set_tag(name, value, value_type);
+    }
   }
 
   fn log(&mut self, span: u64, timestamp_ns: u64, event: &str) {
-    self.0.span_log(span, timestamp_ns, event);
+    if let Some(span) = self.3.get(span) {
+      self.0.span_log(span, timestamp_ns, event);
+    }
   }
 
   fn set_sampled(&mut self, span: u64, sampled: bool) {
-    self.0.span_set_sampled(span, sampled);
+    if let Some(span) = self.3.get(span) {
+      span.set_sampled(sampled);
+    }
   }
 
   fn use_local_decision(&mut self, span: u64) -> bool {
-    self.0.span_use_local_decision(span)
+    self
+      .3
+      .get(span)
+      .is_some_and(NetworkSpan::use_local_decision)
   }
 
   fn disable_local_decision(&mut self, span: u64) {
-    self.0.span_disable_local_decision(span);
+    if let Some(span) = self.3.get(span) {
+      span.disable_local_decision();
+    }
   }
 
   fn baggage(&mut self, span: u64, key: &str) -> Option<String> {
-    self.0.span_baggage(span, key)
+    self.3.get(span)?.baggage(key)
   }
 
   fn set_baggage(&mut self, span: u64, key: &str, value: &str) {
-    self.0.span_set_baggage(span, key, value);
+    if let Some(span) = self.3.get(span) {
+      span.set_baggage(key, value);
+    }
   }
 
   fn is_exported(&mut self, span: u64) -> bool {
-    self.0.span_is_exported(span)
+    self.3.get(span).is_some_and(NetworkSpan::is_sampled)
   }
 
   fn spawn_child(
@@ -2112,9 +2135,14 @@ impl<ENF: EnvoyNetworkFilter> tracing::Tracer for Downstream<'_, ENF> {
     name: &str,
     start_ns: u64,
   ) -> Option<u64> {
-    self
-      .0
-      .span_spawn_child(span, kind.egress, kind.spawn_upstream_span, name, start_ns)
+    let child = self.0.span_spawn_child(
+      self.3.get(span)?,
+      kind.egress,
+      kind.spawn_upstream_span,
+      name,
+      start_ns,
+    )?;
+    Some(self.3.add(child))
   }
 
   fn inject_context(
@@ -2126,6 +2154,9 @@ impl<ENF: EnvoyNetworkFilter> tracing::Tracer for Downstream<'_, ENF> {
     let connection_id = upstream
       .and_then(|id| self.1.get(&id).copied())
       .unwrap_or(0);
+    let Some(span) = self.3.get(span) else {
+      return Vec::new();
+    };
     if !self
       .0
       .span_inject_context(span, &trace_headers(headers), connection_id)
@@ -2136,15 +2167,16 @@ impl<ENF: EnvoyNetworkFilter> tracing::Tracer for Downstream<'_, ENF> {
   }
 
   fn trace_id(&mut self, span: u64) -> Option<String> {
-    self.0.span_trace_id(span)
+    self.3.get(span)?.trace_id()
   }
 
   fn span_id(&mut self, span: u64) -> Option<String> {
-    self.0.span_span_id(span)
+    self.3.get(span)?.span_id()
   }
 
   fn finish(&mut self, span: u64) {
-    self.0.span_finish(span);
+    // Dropping the span finishes it.
+    self.3.live.remove(&span);
   }
 }
 
@@ -2453,10 +2485,31 @@ fn scoped<ENF: EnvoyNetworkFilter, R>(
   envoy: &mut ENF,
   upstreams: &id_map::IdMap<UpstreamId, u64>,
   handed: u64,
+  spans: &mut Spans,
   f: impl FnOnce() -> R,
 ) -> R {
   let _clock = clock::Event::hold();
-  downstream::scoped(&mut Downstream(envoy, upstreams, handed), f)
+  downstream::scoped(&mut Downstream(envoy, upstreams, handed, spans), f)
+}
+
+/// The spans the filter started, by the IDs the connection knows them by. A span still here when
+/// the filter goes is finished then.
+#[derive(Default)]
+struct Spans {
+  last: u64,
+  live: id_map::IdMap<u64, NetworkSpan>,
+}
+
+impl Spans {
+  fn add(&mut self, span: NetworkSpan) -> u64 {
+    self.last += 1;
+    self.live.insert(self.last, span);
+    self.last
+  }
+
+  fn get(&self, id: u64) -> Option<&NetworkSpan> {
+    self.live.get(&id)
+  }
 }
 
 /// The SDK's form of `options`.
@@ -2538,6 +2591,12 @@ mod tests {
   };
   use envoy_types::pb::google::protobuf::Any;
   use prost::Message;
+
+  /// Spans only come from Envoy, so no test finishes one.
+  #[no_mangle]
+  extern "C" fn envoy_dynamic_module_callback_http_child_span_finish(_: *mut std::ffi::c_void) {
+    unreachable!();
+  }
 
   fn hcm(filters: Vec<HttpFilter>) -> Vec<u8> {
     let route = with(|r: &mut Route| {
