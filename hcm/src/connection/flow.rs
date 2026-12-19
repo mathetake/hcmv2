@@ -293,6 +293,8 @@ impl Connection {
   pub fn on_upstream_watermark(&mut self, id: UpstreamId, above: bool) -> Vec<Action> {
     if self.is_shadow(id) {
       self.on_shadow_watermark(id, above);
+    } else if self.is_callout(id) {
+      self.on_callout_watermark(id, above);
     } else {
       self.upstream_backup(id, above);
     }

@@ -75,6 +75,9 @@ pub(super) struct Callout {
   detached: bool,
   /// The counter the close of a stream that is the connection's adds one to.
   closed: Option<crate::metrics::Counter>,
+  /// How many times the try's upstream connection, or its HTTP/2 stream, went over its high
+  /// watermark and not yet back under its low one.
+  backed_up: u32,
 }
 
 /// The retries of the async client's router: `retry_state_`, and the request as far as it went,
@@ -280,6 +283,7 @@ impl Connection {
       span,
       detached: false,
       closed: None,
+      backed_up: 0,
     });
     if end_stream {
       self.callout_request_done(id);
@@ -437,11 +441,15 @@ impl Connection {
         Some(t) => c.client.encode_request_trailers(&t, &mut bytes),
         None => c.client.encode_request_data(data, end_stream, &mut bytes),
       }
+      let watermarks = c.client.take_send_watermarks();
       if !bytes.is_empty() && !c.gone {
         self.actions.push(Action::Upstream {
           id,
           bytes: bytes.into(),
         });
+      }
+      for above in watermarks {
+        self.on_callout_watermark(id, above);
       }
     }
     if end {
@@ -538,6 +546,7 @@ impl Connection {
     if let Some(t) = trailers {
       c.client.encode_request_trailers(&t, &mut bytes);
     }
+    let watermarks = c.client.take_send_watermarks();
     let per_try_ms = c.timeouts.per_try_ms;
     let complete = c.sent_ms.is_some();
     if !bytes.is_empty() {
@@ -545,6 +554,9 @@ impl Connection {
         id,
         bytes: bytes.into(),
       });
+    }
+    for above in watermarks {
+      self.on_callout_watermark(id, above);
     }
     if per_try_ms > 0 && complete {
       self.arm(Timer::CalloutPerTry(id), per_try_ms);
@@ -670,6 +682,8 @@ impl Connection {
     };
     let gone = std::mem::replace(&mut c.gone, true);
     let mut client = std::mem::take(&mut c.client);
+    let backed_up = std::mem::take(&mut c.backed_up);
+    let cluster = c.stats.cluster_name();
     c.id = next;
     c.pending = None;
     c.held_body = Vec::new();
@@ -684,6 +698,7 @@ impl Connection {
     let left = c
       .sent_ms
       .map(|sent| (sent + c.timeouts.global_ms).saturating_sub(now).max(1));
+    self.drain_callout_backups(cluster, backed_up);
     self.release_callout_connection(id, gone, reusable, &mut client);
     self.disarm(Timer::CalloutPerTry(id));
     if self.is_armed(Timer::Callout(id)) {
@@ -839,11 +854,47 @@ impl Connection {
     if let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
       c.client.dispatch(data, end_stream);
       let bytes = c.client.take_output();
+      let watermarks = c.client.take_send_watermarks();
       if !bytes.is_empty() {
         self.actions.push(Action::Upstream { id, bytes });
       }
+      for above in watermarks {
+        self.on_callout_watermark(id, above);
+      }
     }
     self.read_callout(id);
+  }
+
+  /// The upstream connection of the callout `id`, or its HTTP/2 stream, went over its high
+  /// watermark, or back under its low one: the async client's router charges the cluster's flow
+  /// control stats, `UpstreamRequest::onAboveWriteBufferHighWatermark`.
+  pub(super) fn on_callout_watermark(&mut self, id: UpstreamId, above: bool) {
+    let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) else {
+      return;
+    };
+    if above {
+      c.backed_up += 1;
+    } else if c.backed_up > 0 {
+      c.backed_up -= 1;
+    } else {
+      return;
+    }
+    let cluster = c.stats.cluster_name();
+    self.flow_stat(
+      cluster,
+      if above {
+        ClusterStat::FlowControlBackedUp
+      } else {
+        ClusterStat::FlowControlDrained
+      },
+    );
+  }
+
+  /// `UpstreamRequest::cleanUp` of the callout's try undoes its backups.
+  fn drain_callout_backups(&mut self, cluster: std::sync::Arc<str>, backed_up: u32) {
+    for _ in 0 .. backed_up {
+      self.flow_stat(cluster.clone(), ClusterStat::FlowControlDrained);
+    }
   }
 
   pub(super) fn on_callout_close(&mut self, id: UpstreamId) {
@@ -1261,6 +1312,7 @@ impl Connection {
       sp.span.finish(protocol, c.stats.cluster());
     }
     let gone = c.gone;
+    self.drain_callout_backups(c.stats.cluster_name(), c.backed_up);
     self.release_callout_connection(id, gone, reusable, &mut c.client);
     Some(c)
   }

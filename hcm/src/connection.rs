@@ -24094,6 +24094,43 @@ content-length: 10
     }
 
     #[test]
+    fn a_callout_whose_connection_backs_up_charges_the_flow_control_stats() {
+      let stats = |a: &[Action]| -> Vec<String> {
+        a.iter()
+          .filter_map(|a| match a {
+            Action::RouterStat(RouterStat::Cluster { cluster, stat })
+              if matches!(
+                stat,
+                ClusterStat::FlowControlBackedUp | ClusterStat::FlowControlDrained
+              ) =>
+            {
+              Some(format!("{cluster}:{stat:?}"))
+            },
+            Action::DownstreamReadDisable(d) => Some(format!("READ_DISABLE:{d}")),
+            _ => None,
+          })
+          .collect()
+      };
+      let mut d = FakeConnection::default();
+      let (mut c, _) = connection(Behavior::Callout);
+      crate::downstream::scoped(&mut d, || {
+        assert_eq!(
+          text(&c.on_downstream_data(CALLOUT, false)),
+          ["CONNECT1:auth"]
+        );
+        c.on_upstream_ready(1);
+        let backed_up = ["auth:FlowControlBackedUp"];
+        assert_eq!(stats(&c.on_upstream_watermark(1, true)), backed_up);
+        assert_eq!(stats(&c.on_upstream_watermark(1, true)), backed_up);
+        let drained = ["auth:FlowControlDrained"];
+        assert_eq!(stats(&c.on_upstream_watermark(1, false)), drained);
+        // The callout's end undoes the backup left, as `UpstreamRequest::cleanUp` does.
+        assert_eq!(stats(&c.on_upstream_data(1, OK, false)), drained);
+        assert!(stats(&c.on_upstream_watermark(1, false)).is_empty());
+      });
+    }
+
+    #[test]
     fn a_callout_resumes_the_session_of_a_pooled_connection() {
       let mut d = auth_http2();
       let (mut c, _, mut server) = calling_out_to_http2(&mut d);
