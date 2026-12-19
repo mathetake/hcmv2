@@ -125,6 +125,7 @@ stats! {
   Counter Http2HeaderListSizeTooLarge "http2.header_list_size_too_large",
   Counter Http2DroppedHeadersWithUnderscores "http2.dropped_headers_with_underscores",
   Counter Http2RequestsRejectedWithUnderscoresInHeaders "http2.requests_rejected_with_underscores_in_headers",
+  Counter Http2CookiesTotalBytesTooLarge "http2.cookies_total_bytes_too_large",
 }
 
 /// The network filter's IDs of the stats, by [`Stat`]. A stat Envoy did not define is not kept.

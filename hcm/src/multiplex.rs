@@ -1822,6 +1822,10 @@ impl Http2Connection {
         Stat::Http2RequestsRejectedWithUnderscoresInHeaders,
         counts.requests_rejected_with_underscores_in_headers,
       ),
+      (
+        Stat::Http2CookiesTotalBytesTooLarge,
+        counts.cookies_total_bytes_too_large,
+      ),
     ] {
       if n > 0 {
         stats.add(stat, n);

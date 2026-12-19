@@ -43,6 +43,9 @@ pub enum ResetCode {
   Protocol,
 }
 
+/// The runtime key of what the `cookie` headers of a request, joined, may come to, in KiB.
+pub const MAX_COOKIES_SIZE_IN_KB: &str = "envoy.reloadable_features.http2_max_cookies_size_in_kb";
+
 /// `http2_protocol_options`, as the downstream codec applies them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Http2Settings {
@@ -399,6 +402,7 @@ pub struct Http2Counts {
   pub header_list_size_too_large: u64,
   pub dropped_headers_with_underscores: u64,
   pub requests_rejected_with_underscores_in_headers: u64,
+  pub cookies_total_bytes_too_large: u64,
 }
 
 

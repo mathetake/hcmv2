@@ -6262,16 +6262,43 @@ fn default_feature_cases() -> Vec<Case> {
 
 /// Cases whose behavior Envoy's runtime changes, run with and without runtime values.
 fn runtime_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
-  vec![(
-    Additions {
-      runtime: "{compat.route: 100, compat.weights.dead: 0, compat.weights.backend: 1, \
-                envoy.reloadable_features.strict_chunk_parsing: true, \
-                http_connection_manager.normalize_path: 100, \
-                http_connection_manager.path_with_escaped_slashes_action: 2}",
-      ..Additions::default()
-    },
-    runtime_cases("runtime_set"),
-  )]
+  let with_cookies = |sizes: &[usize]| H2Request {
+    headers: sizes
+      .iter()
+      .enumerate()
+      .map(|(i, n)| ("cookie".to_string(), format!("c{i}={}", "v".repeat(*n))))
+      .collect(),
+    ..H2Request::get("/echo")
+  };
+  vec![
+    (
+      Additions {
+        runtime: "{envoy.reloadable_features.http2_max_cookies_size_in_kb: 1}",
+        ..Additions::default()
+      },
+      vec![(
+        "http2_cookies_up_to_their_limit",
+        vec![
+          // 1022 bytes joined, then 1024, then 1026 and one cookie of 1027.
+          Step::h2(vec![with_cookies(&[506, 507])]),
+          Step::h2(vec![with_cookies(&[507, 508])]),
+          Step::h2(vec![with_cookies(&[508, 509])]),
+          Step::h2(vec![with_cookies(&[1024])]),
+          Step::h2(vec![with_cookies(&[300, 300, 300])]),
+        ],
+      )],
+    ),
+    (
+      Additions {
+        runtime: "{compat.route: 100, compat.weights.dead: 0, compat.weights.backend: 1, \
+                  envoy.reloadable_features.strict_chunk_parsing: true, \
+                  http_connection_manager.normalize_path: 100, \
+                  http_connection_manager.path_with_escaped_slashes_action: 2}",
+        ..Additions::default()
+      },
+      runtime_cases("runtime_set"),
+    ),
+  ]
 }
 
 /// `original_ip_detection_extensions`. The client connects from 127.0.0.1, and only 10.0.0.0/8 is

@@ -304,6 +304,9 @@ pub struct Http2Server {
   max_header_list_size: usize,
   max_headers_count: usize,
   underscores: UnderscoreAction,
+  /// What the `cookie` headers of a request, joined, may come to, if anything:
+  /// `envoy.reloadable_features.http2_max_cookies_size_in_kb` as the connection began.
+  max_cookie_bytes: usize,
   /// A request that is not valid HTTP has its stream reset, and otherwise ends the connection.
   stream_error: bool,
   allow_connect: bool,
@@ -410,6 +413,10 @@ impl Http2Server {
       max_header_list_size: settings.max_header_list_size as usize,
       max_headers_count: settings.max_headers_count as usize,
       underscores: settings.underscores,
+      max_cookie_bytes: usize::try_from(
+        crate::runtime::integer(super::MAX_COOKIES_SIZE_IN_KB, 0).saturating_mul(1024),
+      )
+      .unwrap_or(usize::MAX),
       stream_error: settings.stream_error_on_invalid_http_message,
       allow_connect: settings.allow_connect,
       read: Read::Preface(0),
@@ -1136,6 +1143,7 @@ impl Http2Server {
             self.max_header_list_size,
             self.max_headers_count,
             self.underscores,
+            self.max_cookie_bytes,
           ),
           cookie_count: s.cookies as usize,
           host: s.host,
@@ -1227,6 +1235,7 @@ impl Http2Server {
               self.max_header_list_size,
               self.max_headers_count,
               self.underscores,
+              self.max_cookie_bytes,
             ),
             cookie_count: 0,
             content_length: None,
@@ -1545,6 +1554,10 @@ impl Http2Server {
       },
       Refusal::TooMany => {
         self.counts.header_overflow += 1;
+        (INTERNAL_ERROR, true)
+      },
+      Refusal::Cookies => {
+        self.counts.cookies_total_bytes_too_large += 1;
         (INTERNAL_ERROR, true)
       },
     };
@@ -2442,6 +2455,8 @@ enum Refusal {
   TooLarge,
   /// More headers than `max_headers_count`.
   TooMany,
+  /// More bytes of `cookie` values, joined, than `http2_max_cookies_size_in_kb`.
+  Cookies,
 }
 
 impl Refusal {
@@ -2453,6 +2468,7 @@ impl Refusal {
       Refusal::Underscore => UNDERSCORE,
       Refusal::TooLarge => "http2.header_list_size_too_large",
       Refusal::TooMany => "http2.too_many_headers",
+      Refusal::Cookies => "http2.cookies_total_bytes_too_large",
     }
   }
 }
@@ -2464,6 +2480,8 @@ struct Limits {
   max_bytes: usize,
   max_count: usize,
   underscores: UnderscoreAction,
+  /// What the cookies' values, joined, may come to; none is no limit.
+  max_cookie_bytes: usize,
   /// The bytes of the names and values taken, the cookies' apart.
   bytes: usize,
   /// How many headers were taken, the cookies apart; one that joined another is none.
@@ -2475,11 +2493,17 @@ struct Limits {
 }
 
 impl Limits {
-  fn new(max_bytes: usize, max_count: usize, underscores: UnderscoreAction) -> Self {
+  fn new(
+    max_bytes: usize,
+    max_count: usize,
+    underscores: UnderscoreAction,
+    max_cookie_bytes: usize,
+  ) -> Self {
     Self {
       max_bytes,
       max_count,
       underscores,
+      max_cookie_bytes,
       bytes: 0,
       count: 0,
       underscored: false,
@@ -2500,9 +2524,12 @@ impl Limits {
     Ok(false)
   }
 
-  /// `checkHeaderLimits`, with the cookies that were joined, which count each and for their
-  /// values alone.
+  /// The limit of the cookies' bytes, then `checkHeaderLimits`, with the cookies that were joined,
+  /// which count each and for their values alone.
   fn check(&self, cookies: usize, cookie_bytes: usize) -> Result<(), Refusal> {
+    if self.max_cookie_bytes > 0 && cookie_bytes > self.max_cookie_bytes {
+      return Err(Refusal::Cookies);
+    }
     if self.bytes + cookie_bytes > self.max_bytes {
       return Err(Refusal::TooLarge);
     }
@@ -4449,6 +4476,50 @@ mod tests {
     r.request(1, GET, false);
     r.send(&frame(PUSH_PROMISE, END_HEADERS, 1, &[0, 0, 0, 2]));
     assert!(ended_invalid(&mut r, Some(1)));
+  }
+
+  #[test]
+  fn cookies_over_their_runtime_limit_reset_their_stream() {
+    use crate::runtime::tests::{with_values, Value};
+    let limit = [(super::super::MAX_COOKIES_SIZE_IN_KB, Value::Int(1))];
+    // The cookies joined with `; `: 1022, 1024 and 1026 bytes.
+    for (sizes, ok) in [
+      (&[506, 507][..], true),
+      (&[507, 508], true),
+      (&[508, 509], false),
+    ] {
+      let mut r = with_values(&limit, || Raw::with(&Http2Settings::default()));
+      let cookies: Vec<String> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| format!("c{i}={}", "v".repeat(*n)))
+        .collect();
+      let mut h = GET.to_vec();
+      h.extend(cookies.iter().map(|c| ("cookie", c.as_str())));
+      r.request(1, &h, true);
+      assert_eq!(
+        rst(&r.out(), 1),
+        (!ok).then_some(INTERNAL_ERROR),
+        "{sizes:?}"
+      );
+      let events = r.events();
+      if ok {
+        assert!(matches!(events[..], [Http2Event::Headers { .. }]));
+        continue;
+      }
+      assert_eq!(
+        events,
+        refused(1, true, "http2.cookies_total_bytes_too_large", true)
+      );
+      assert_eq!(r.server.take_counts().cookies_total_bytes_too_large, 1);
+    }
+    // Without the key, there is no limit but that of the headers.
+    let mut r = Raw::with(&Http2Settings::default());
+    let big = format!("c={}", "v".repeat(5000));
+    let mut h = GET.to_vec();
+    h.push(("cookie", &big));
+    r.request(1, &h, true);
+    assert!(matches!(r.events()[..], [Http2Event::Headers { .. }]));
   }
 
   #[test]

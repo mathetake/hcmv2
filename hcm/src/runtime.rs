@@ -35,6 +35,7 @@ pub const INTEGERS: &[&str] = &[
   crate::tracing::CLIENT_ENABLED,
   crate::tracing::RANDOM_SAMPLING,
   crate::tracing::GLOBAL_ENABLED,
+  crate::codec::http2::MAX_COOKIES_SIZE_IN_KB,
 ];
 
 /// `Runtime::runtimeFeatureEnabled` for one of `FEATURES`, which the call site finds once.
