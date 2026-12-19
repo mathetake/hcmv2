@@ -1,9 +1,11 @@
 //! Internal redirects: `InternalRedirectPolicyImpl` (`source/common/router/config_impl.cc`) and the
 //! redirect predicates (`source/extensions/internal_redirect/`).
 
+use crate::filter_state::{FilterState, Object};
 use envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig;
 use envoy_types::pb::envoy::config::route::v3::RouteAction;
 use envoy_types::pb::envoy::extensions::internal_redirect::allow_listed_routes::v3 as allow_listed;
+use envoy_types::pb::envoy::extensions::internal_redirect::filter_state::v3::FilterStateConfig;
 use prost::Message;
 use std::collections::{HashMap, HashSet};
 
@@ -13,6 +15,8 @@ const PREVIOUS_ROUTES: &str =
   "type.googleapis.com/envoy.extensions.internal_redirect.previous_routes.v3.PreviousRoutesConfig";
 const SAFE_CROSS_SCHEME: &str = "type.googleapis.com/envoy.extensions.internal_redirect.\
                                  safe_cross_scheme.v3.SafeCrossSchemeConfig";
+const FILTER_STATE: &str =
+  "type.googleapis.com/envoy.extensions.internal_redirect.filter_state.v3.FilterStateConfig";
 
 #[derive(Debug)]
 pub struct InternalRedirectPolicy {
@@ -28,6 +32,12 @@ enum Predicate {
   AllowListedRoutes(HashSet<String>),
   PreviousRoutes,
   SafeCrossScheme,
+  /// `FilterStatePredicate`: the `envoy.bool` object of the key, else whether to redirect without
+  /// one.
+  FilterState {
+    key: String,
+    if_absent: bool,
+  },
 }
 
 /// What the redirects of one request have used up, which the HCM keeps in the request's filter
@@ -84,6 +94,7 @@ impl InternalRedirectPolicy {
   pub fn accepts(
     &self,
     state: &mut RedirectState,
+    filter_state: &FilterState,
     current_route: &str,
     target_route: &str,
     downstream_is_https: bool,
@@ -97,6 +108,11 @@ impl InternalRedirectPolicy {
         .or_default()
         .insert(target_route.to_string()),
       Predicate::SafeCrossScheme => downstream_is_https || !target_is_https,
+      Predicate::FilterState { key, if_absent } => match filter_state.get(key) {
+        None => *if_absent,
+        Some(Object::Bool(b)) => *b,
+        Some(_) => false,
+      },
     })
   }
 }
@@ -116,6 +132,22 @@ impl Predicate {
       },
       PREVIOUS_ROUTES => Ok(Self::PreviousRoutes),
       SAFE_CROSS_SCHEME => Ok(Self::SafeCrossScheme),
+      FILTER_STATE => {
+        let c = FilterStateConfig::decode(any.map_or(&[][..], |a| &a.value[..]))
+          .map_err(|e| format!("internal redirect predicate '{}': {e}", config.name))?;
+        if c.redirect_enabled_key.is_empty() {
+          return Err(
+            "Proto constraint validation failed \
+             (FilterStateConfigValidationError.RedirectEnabledKey: value length must be at least \
+             1 characters)"
+              .to_string(),
+          );
+        }
+        Ok(Self::FilterState {
+          key: c.redirect_enabled_key,
+          if_absent: c.redirect_if_absent,
+        })
+      },
       _ => Err(format!(
         "Didn't find a registered implementation for '{}' with type URL: '{}'",
         config.name,
@@ -130,6 +162,7 @@ impl Predicate {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::filter_state::LifeSpan;
   use crate::with;
   use envoy_types::pb::envoy::config::route::v3::InternalRedirectPolicy as Proto;
   use envoy_types::pb::google::protobuf::Any;
@@ -194,30 +227,70 @@ mod tests {
     .unwrap()
     .unwrap();
     let mut state = RedirectState::default();
+    let none = FilterState::default();
     assert!(
-      !p.accepts(&mut state, "r", "c", false, false),
+      !p.accepts(&mut state, &none, "r", "c", false, false),
       "not allowed"
     );
-    assert!(p.accepts(&mut state, "r", "a", false, false));
-    assert!(!p.accepts(&mut state, "r", "a", false, false), "visited");
+    assert!(p.accepts(&mut state, &none, "r", "a", false, false));
     assert!(
-      p.accepts(&mut state, "other", "a", false, false),
+      !p.accepts(&mut state, &none, "r", "a", false, false),
+      "visited"
+    );
+    assert!(
+      p.accepts(&mut state, &none, "other", "a", false, false),
       "per route"
     );
     assert!(
-      !p.accepts(&mut state, "r", "b", false, true),
+      !p.accepts(&mut state, &none, "r", "b", false, true),
       "http to https"
     );
     assert!(
-      !p.accepts(&mut state, "r", "b", true, false),
+      !p.accepts(&mut state, &none, "r", "b", true, false),
       "the previous predicate took b"
     );
     let p = policy(|p| p.predicates = vec![predicate(SAFE_CROSS_SCHEME, Vec::new())])
       .unwrap()
       .unwrap();
-    assert!(p.accepts(&mut state, "r", "x", true, false));
-    assert!(p.accepts(&mut state, "r", "x", true, true));
-    assert!(p.accepts(&mut state, "r", "x", false, false));
+    assert!(p.accepts(&mut state, &none, "r", "x", true, false));
+    assert!(p.accepts(&mut state, &none, "r", "x", true, true));
+    assert!(p.accepts(&mut state, &none, "r", "x", false, false));
+  }
+
+  #[test]
+  fn the_filter_state_predicate_reads_a_bool() {
+    let config = |key: &str, if_absent: bool| {
+      let c = with(|c: &mut FilterStateConfig| {
+        c.redirect_enabled_key = key.to_string();
+        c.redirect_if_absent = if_absent;
+      });
+      policy(|p| p.predicates = vec![predicate(FILTER_STATE, c.encode_to_vec())])
+    };
+    assert_eq!(
+      config("", false).unwrap_err(),
+      "Proto constraint validation failed (FilterStateConfigValidationError.RedirectEnabledKey: \
+       value length must be at least 1 characters)"
+    );
+    let with_go = |object: Option<Object>| {
+      let mut fs = FilterState::default();
+      if let Some(o) = object {
+        assert!(fs.set("go", o, LifeSpan::FilterChain));
+      }
+      fs
+    };
+    let accepts = |p: &InternalRedirectPolicy, fs: &FilterState| {
+      p.accepts(&mut RedirectState::default(), fs, "r", "t", false, false)
+    };
+    let absent = config("go", true).unwrap().unwrap();
+    let gated = config("go", false).unwrap().unwrap();
+    assert!(accepts(&absent, &with_go(None)));
+    assert!(!accepts(&gated, &with_go(None)));
+    assert!(accepts(&gated, &with_go(Some(Object::Bool(true)))));
+    assert!(!accepts(&absent, &with_go(Some(Object::Bool(false)))));
+    assert!(
+      !accepts(&absent, &with_go(Some(Object::Bytes(b"true".to_vec())))),
+      "not a bool"
+    );
   }
 
   #[test]

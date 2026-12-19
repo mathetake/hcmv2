@@ -5285,8 +5285,14 @@ impl Connection {
     }) else {
       return self.redirect_failed();
     };
+    let empty = crate::filter_state::FilterState::default();
+    let filter_state = self
+      .stream
+      .as_deref()
+      .map_or(&empty, |s| &s.chain.state().info.filter_state);
     if !policy.accepts(
       &mut self.redirects,
+      filter_state,
       routes.route_name(&selected),
       target_routes.route_name(&target),
       !scheme_is_http,

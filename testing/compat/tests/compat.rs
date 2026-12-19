@@ -1791,6 +1791,21 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       "internal_redirect_previous_routes",
       vec![req("/ir/previous/loop", redirects)],
     ),
+    // The recorder sets `envoy.bool` from `x-filter-state`, which the route's predicate reads.
+    (
+      "internal_redirect_gated_by_filter_state",
+      vec![
+        req("/ir/gated/found", redirects),
+        req(
+          "/ir/gated/found",
+          &format!("{redirects}x-filter-state: true\r\n"),
+        ),
+        req(
+          "/ir/gated/found",
+          &format!("{redirects}x-filter-state: false\r\n"),
+        ),
+      ],
+    ),
     (
       "internal_redirect_to_a_direct_response",
       vec![req("/ir/direct", redirects)],

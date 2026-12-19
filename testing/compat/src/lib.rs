@@ -3949,6 +3949,16 @@ const ROUTE_CONFIG: &str = r#"route_config:
           - name: previous
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.internal_redirect.previous_routes.v3.PreviousRoutesConfig
+    - match: {prefix: "/ir/gated/"}
+      name: gated
+      route:
+        cluster: backend
+        internal_redirect_policy:
+          predicates:
+          - name: gate
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.internal_redirect.filter_state.v3.FilterStateConfig
+              redirect_enabled_key: envoy.bool
     - match: {prefix: "/ir/cross/"}
       name: cross
       route: {cluster: backend, internal_redirect_policy: {allow_cross_scheme_redirect: true}}
