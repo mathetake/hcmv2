@@ -31,6 +31,7 @@ pub mod header_to_metadata;
 pub mod health_check;
 pub mod ip_tagging;
 pub mod jwt_authn;
+pub mod kill_request;
 pub mod local_ratelimit;
 pub mod lua;
 pub mod match_delegate;
@@ -158,6 +159,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   }),
   (health_check::TYPE_URL, health_check::new_factory),
   (jwt_authn::TYPE_URL, jwt_authn::new_factory),
+  (kill_request::TYPE_URL, |_, c| kill_request::new_factory(c)),
   (local_ratelimit::TYPE_URL, |_, c| {
     local_ratelimit::new_factory(c)
   }),
@@ -195,6 +197,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   (csrf::ROUTE_TYPE_URL, csrf::new_route_config),
   (custom_response::TYPE_URL, custom_response::new_route_config),
   (jwt_authn::ROUTE_TYPE_URL, jwt_authn::new_route_config),
+  (kill_request::TYPE_URL, kill_request::new_route_config),
   (ext_authz::ROUTE_TYPE_URL, ext_authz::new_route_config),
   (ext_proc::ROUTE_TYPE_URL, ext_proc::new_route_config),
   (fault::ROUTE_TYPE_URL, fault::new_route_config),

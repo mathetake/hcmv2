@@ -196,6 +196,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | Health check | `envoy.filters.http.health_check` | |
 | IP tagging | `envoy.filters.http.ip_tagging` | Tags inline or in a JSON file, read once |
 | JWT authentication | `envoy.filters.http.jwt_authn` | |
+| Kill request | `envoy.filters.http.kill_request` | |
 | Local rate limit | `envoy.filters.http.local_ratelimit` | |
 | Lua | `envoy.filters.http.lua` | LuaJIT; not `stats` |
 | Matcher wrapper | `envoy.filters.http.match_delegate` | |
