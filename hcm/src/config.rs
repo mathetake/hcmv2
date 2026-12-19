@@ -277,12 +277,34 @@ impl Config {
         v.name
       ));
     }
+    if hcm
+      .common_http_protocol_options
+      .as_ref()
+      .is_some_and(|o| o.max_response_headers_kb.is_some())
+    {
+      return Err(
+        "Error: max_response_headers_kb cannot be set on http_connection_manager.".to_string(),
+      );
+    }
     let mut scoped_routes = None;
     let (route_config, rds) = match &hcm.route_specifier {
       Some(RouteSpecifier::RouteConfig(rc)) => (rc.clone(), None),
       Some(RouteSpecifier::Rds(rds)) => {
+        // `validateRds`. A name of the xDS-TP scheme takes its config source from the
+        // bootstrap, which a module cannot read.
         let Some(source) = &rds.config_source else {
-          return Err("rds: config_source is required".to_string());
+          if rds.route_config_name.starts_with("xdstp:") {
+            return Err(
+              "rds: an xDS-TP based 'route_config_name' needs a 'config_source': the bootstrap's \
+               config sources are out of HCM v2's reach"
+                .to_string(),
+            );
+          }
+          return Err(
+            "An RDS config must have either a 'config_source' or an xDS-TP based \
+             'route_config_name'"
+              .to_string(),
+          );
         };
         let rds = Rds {
           config_source: source.encode_to_vec(),
@@ -483,7 +505,8 @@ fn path_settings(hcm: &HttpConnectionManager) -> Result<PathSettings, String> {
   );
   if strip_any && hcm.strip_matching_host_port {
     return Err(
-      "only one of strip_matching_host_port or strip_any_host_port can be set".to_string(),
+      "Error: Only one of `strip_matching_host_port` or `strip_any_host_port` can be set."
+        .to_string(),
     );
   }
   let random = || uuid::Uuid::new_v4().as_u64_pair().0;
@@ -2360,7 +2383,6 @@ mod tests {
 
     hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
       o.max_connection_duration = pb(2500);
-      o.max_response_headers_kb = u32_value(3);
     }));
     let c = parse(&hcm).unwrap();
     assert_eq!(c.timeouts.idle_ms, 3_600_000);
@@ -2378,7 +2400,7 @@ mod tests {
     hcm.drain_timeout = pb(0);
     hcm.drain_timeout_jitter = Some(with(|p: &mut Percent| p.value = 50.0));
     assert_eq!(parse(&hcm).unwrap().timeouts.drain_jitter_ms, 0);
-    assert_eq!(c.unsupported, ["common_http_protocol_options"]);
+    assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
   }
 
   #[test]
@@ -3153,7 +3175,6 @@ mod tests {
     let mut hcm = base();
     hcm.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
       o.max_headers_count = u32_value(7);
-      o.max_response_headers_kb = u32_value(1);
     }));
     hcm.internal_address_config = Some(with(|c: &mut InternalAddressConfig| c.unix_sockets = true));
     hcm.append_local_overload = true;
@@ -3162,7 +3183,7 @@ mod tests {
     hcm.http3_protocol_options = Some(Default::default());
     assert_eq!(
       parse(&hcm).unwrap().unsupported,
-      vec!["internal_address_config", "common_http_protocol_options"]
+      vec!["internal_address_config"]
     );
   }
 
@@ -3851,7 +3872,22 @@ mod tests {
     );
     assert_eq!(
       err(&|h| h.route_specifier = Some(RouteSpecifier::Rds(Default::default()))),
-      "rds: config_source is required"
+      "An RDS config must have either a 'config_source' or an xDS-TP based 'route_config_name'"
+    );
+    assert!(err(&|h| {
+      use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3::Rds;
+      h.route_specifier = Some(RouteSpecifier::Rds(with(|r: &mut Rds| {
+        r.route_config_name = "xdstp://a/envoy.config.route.v3.RouteConfiguration/r".to_string()
+      })))
+    })
+    .contains("needs a 'config_source'"));
+    assert_eq!(
+      err(&|h| {
+        h.common_http_protocol_options = Some(with(|o: &mut HttpProtocolOptions| {
+          o.max_response_headers_kb = u32_value(1)
+        }))
+      }),
+      "Error: max_response_headers_kb cannot be set on http_connection_manager."
     );
     assert!(
       err(&|h| h.http_filters = vec![filter("a", "type.googleapis.com/a.A")])
@@ -3934,7 +3970,7 @@ mod tests {
     hcm.strip_port_mode = Some(StripPortMode::StripAnyHostPort(true));
     assert_eq!(
       parse(&hcm).unwrap_err(),
-      "only one of strip_matching_host_port or strip_any_host_port can be set"
+      "Error: Only one of `strip_matching_host_port` or `strip_any_host_port` can be set."
     );
     hcm.strip_matching_host_port = false;
     assert_eq!(parse(&hcm).unwrap().path.strip_port, StripPort::Any);
