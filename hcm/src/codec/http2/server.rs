@@ -833,9 +833,12 @@ impl Http2Server {
       None => match self.how_gone(id) {
         // The peer ended the stream and sends on it still.
         Some(false) => return self.fail(STREAM_CLOSED),
-        Some(true) => Err(STREAM_CLOSED),
         // nghttp2 has nothing of the stream, and skips all of the frame, its padding as well,
-        // with no callback that Envoy's codec counts it in.
+        // with no callback that Envoy's codec counts it in. One the peer reset is told so first.
+        Some(true) => {
+          ignored = true;
+          Err(STREAM_CLOSED)
+        },
         None => {
           ignored = true;
           Ok(false)
@@ -3679,6 +3682,18 @@ mod tests {
       assert!(r.out().is_empty());
       assert!(!r.server.is_closed());
     }
+    // `DATA` for it is passed over before its padding is looked at, as nghttp2 has it.
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.send(&frame(RST_STREAM, 0, 1, &8u32.to_be_bytes()));
+    r.out();
+    r.send(&frame(DATA, PADDED, 1, &[]));
+    let out = r.out();
+    assert_eq!(rst(&out, 1), Some(STREAM_CLOSED));
+    assert_eq!(goaway(&out), None);
+    r.send(&frame(DATA, PADDED, 1, &[9, b'a']));
+    assert!(r.out().is_empty());
+    assert!(!r.server.is_closed());
   }
 
   #[test]
