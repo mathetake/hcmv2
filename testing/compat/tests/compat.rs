@@ -13943,6 +13943,10 @@ fn http2_odd_frame_cases() -> Vec<Case> {
         cut
       },
     ),
+    after(
+      "h2_odd_frame_headers_padding_past_the_frame_before_its_priority",
+      f(1, 0x2c, 5, &[2, 0, 0, 0, 0, 16, 0x82])[.. 10].to_vec(),
+    ),
     during(
       "h2_odd_frame_continuation_after_empty_data",
       [f(0, 0, 3, &[]), f(9, 0x1, 3, &[])].concat(),

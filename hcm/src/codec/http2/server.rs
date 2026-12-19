@@ -688,10 +688,6 @@ impl Http2Server {
         if self.closed {
           return;
         }
-        // One too short for its pad length and its priority breaks the protocol, once counted.
-        if head.len < fixed {
-          return self.fail(PROTOCOL_ERROR);
-        }
         if head.stream == 0 {
           return self.invalid(0);
         }
@@ -730,10 +726,11 @@ impl Http2Server {
       } else {
         0
       };
+      // A padded frame too short for what comes before its block fails at its pad length.
       Read::Block(BlockIn {
         head,
         fixed_left: fixed,
-        block_left: Some(head.len - fixed),
+        block_left: Some(head.len.saturating_sub(fixed)),
         pad_left: 0,
       })
     } else {
@@ -754,6 +751,14 @@ impl Http2Server {
       self.buf.extend_from_slice(&input[.. k]);
       input = &input[k ..];
       b.fixed_left -= k;
+      // nghttp2 looks at the pad length as soon as it is read: the padding and what else comes
+      // before the block must fit the frame.
+      let pad = self.buf.first().filter(|_| head.flags & PADDED != 0);
+      if pad.is_some_and(|&pad| usize::from(pad) + fixed_len(head.flags) > head.len) {
+        self.buf.clear();
+        self.fail(PROTOCOL_ERROR);
+        return &[];
+      }
       if b.fixed_left > 0 {
         self.read = Read::Block(b);
         return input;
@@ -4872,6 +4877,18 @@ mod tests {
       let mut r = Raw::new();
       r.send(&frame(HEADERS, END_HEADERS | flags, 1, &[0; 4]));
       assert_eq!(goaway(&r.out()), Some(code));
+    }
+    // A pad length is looked at as soon as it comes, and the rest of the frame need not: a frame
+    // too short for what comes before its block, or whose padding leaves no room for it, breaks
+    // the protocol at its pad length.
+    for payload in [&[0u8; 4][..], &[2, 0, 0, 0, 0, 16, 0x82][..]] {
+      let input = frame(HEADERS, END_HEADERS | PRIORITY_FLAG | PADDED, 1, payload);
+      let mut r = Raw::new();
+      r.send(&input[.. 9]);
+      r.send(&[]);
+      assert_eq!(goaway(&r.out()), None);
+      r.send(&input[9 .. 10]);
+      assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
     }
   }
 
