@@ -18,6 +18,7 @@ pub mod fault;
 pub mod geoip;
 pub mod global_ratelimit;
 mod grpc;
+pub mod grpc_http1_bridge;
 pub mod grpc_json_transcoder;
 pub mod grpc_stats;
 pub mod grpc_web;
@@ -128,6 +129,9 @@ const FILTERS: &[(&str, NewFactory)] = &[
     grpc_json_transcoder::TYPE_URL,
     grpc_json_transcoder::new_factory,
   ),
+  (grpc_http1_bridge::TYPE_URL, |_, c| {
+    grpc_http1_bridge::new_factory(c)
+  }),
   (grpc_web::TYPE_URL, |_, c| grpc_web::new_factory(c)),
   (header_mutation::TYPE_URL, |_, c| {
     header_mutation::new_factory(c)

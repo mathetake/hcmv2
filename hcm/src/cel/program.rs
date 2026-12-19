@@ -660,7 +660,7 @@ fn arithmetic<'a>(function: Function, a: &Value<'a>, b: &Value<'a>) -> Value<'a>
 }
 
 /// `absl::SimpleAtoi` for a `uint64_t`.
-fn simple_atou(text: &str) -> Option<u64> {
+pub(crate) fn simple_atou(text: &str) -> Option<u64> {
   let text = text.trim_matches(|c: char| c.is_ascii_whitespace());
   let digits = text.strip_prefix('+').unwrap_or(text);
   if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {

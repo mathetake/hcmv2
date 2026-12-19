@@ -182,6 +182,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | External authorization | `envoy.filters.http.ext_authz` | An HTTP or Envoy gRPC service |
 | External processing | `envoy.filters.http.ext_proc` | An Envoy gRPC processor, every body mode |
 | Fault injection | `envoy.filters.http.fault` | |
+| gRPC HTTP/1.1 bridge | `envoy.filters.http.grpc_http1_bridge` | |
 | gRPC stats | `envoy.filters.http.grpc_stats` | |
 | gRPC-JSON transcoder | `envoy.filters.http.grpc_json_transcoder` | |
 | gRPC-Web | `envoy.filters.http.grpc_web` | |

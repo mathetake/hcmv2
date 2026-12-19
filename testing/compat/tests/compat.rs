@@ -5837,6 +5837,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(compressor_cases())
     .chain(decompressor_cases())
     .chain(set_metadata_cases())
+    .chain(grpc_http1_bridge_cases())
     .chain(custom_response_cases())
     .chain(cel_cases())
     .chain(cel_string_cases())
@@ -8780,6 +8781,113 @@ fn set_metadata_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     ),
   ];
   vec![(additions, cases)]
+}
+
+/// The gRPC HTTP/1.1 bridge: the gRPC status of a response over HTTP/1.1 in its headers, the
+/// request's query dropped, and protobuf requests framed and their responses unframed.
+fn grpc_http1_bridge_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let filter = |upgrade: bool, ignore_query: bool| {
+    format!(
+      "- name: bridge\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.grpc_http1_bridge.v3.Config\n    \
+       upgrade_protobuf_to_grpc: {upgrade}\n    ignore_query_parameters: {ignore_query}\n"
+    )
+  };
+  let routes = "route_config:\n  virtual_hosts:\n  - name: bridge\n    domains: [\"*\"]\n    \
+                routes:\n    - match: {prefix: /h2/}\n      route: {cluster: h2, prefix_rewrite: \
+                /}\n    - match: {prefix: /}\n      route: {cluster: backend}\n";
+  let frame = |data: &[u8]| {
+    let mut f = vec![0];
+    f.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    f.extend_from_slice(data);
+    f
+  };
+  let post = |path: &str, content_type: &str, body: &[u8]| {
+    let mut s = format!(
+      "POST {path} HTTP/1.1\r\nHost: example.com\r\ncontent-type: \
+       {content_type}\r\ncontent-length: {}\r\n\r\n",
+      body.len()
+    )
+    .into_bytes();
+    s.extend_from_slice(body);
+    Step::new(&s)
+  };
+  let chunked = |path: &str, content_type: &str, chunks: &[&[u8]]| {
+    let mut s = format!(
+      "POST {path} HTTP/1.1\r\nHost: example.com\r\ncontent-type: \
+       {content_type}\r\ntransfer-encoding: chunked\r\n\r\n"
+    )
+    .into_bytes();
+    for chunk in chunks {
+      s.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+      s.extend_from_slice(chunk);
+      s.extend_from_slice(b"\r\n");
+    }
+    s.extend_from_slice(b"0\r\n\r\n");
+    Step::new(&s)
+  };
+  let h2 = |path: &str, content_type: &str, body: Vec<u8>| {
+    Step::h2(vec![H2Request {
+      method: "POST".to_string(),
+      body,
+      ..H2Request::get(path).header("content-type", content_type)
+    }])
+  };
+  const GRPC: &str = "application/grpc";
+  const PROTOBUF: &str = "application/x-protobuf";
+  let hello = frame(b"hello");
+  let grpc_cases = |name: &'static str| {
+    (
+      name,
+      vec![
+        post("/h2/grpc", GRPC, &hello),
+        post("/h2/grpc-fail", GRPC, &hello),
+        post("/h2/grpc-trailers-only", GRPC, b""),
+        post("/h2/grpc?x=1", "application/grpc+proto", &hello),
+        post("/h2/grpc", "application/grpc-web", &hello),
+        post("/echo", GRPC, &hello),
+        h2("/h2/grpc?x=1", GRPC, hello.clone()),
+      ],
+    )
+  };
+  let protobuf_cases = |name: &'static str| {
+    (
+      name,
+      vec![
+        post("/h2/grpc", PROTOBUF, b"hello"),
+        chunked("/h2/grpc", PROTOBUF, &[b"hel", b"lo"]),
+        post("/h2/grpc-fail?x=1", PROTOBUF, b""),
+        post("/h2/grpc", "application/x-protobuf; v=1", b"hello"),
+        h2("/h2/grpc", PROTOBUF, b"hello".to_vec()),
+      ],
+    )
+  };
+  let plain = Additions {
+    filters: filter(false, false).leak(),
+    routes,
+    ..Additions::default()
+  };
+  let upgrade = Additions {
+    filters: filter(true, true).leak(),
+    routes,
+    ..Additions::default()
+  };
+  vec![
+    (
+      plain,
+      vec![
+        grpc_cases("grpc_http1_bridge_grpc"),
+        protobuf_cases("grpc_http1_bridge_protobuf_not_upgraded"),
+      ],
+    ),
+    (
+      upgrade,
+      vec![
+        grpc_cases("grpc_http1_bridge_grpc_without_query"),
+        protobuf_cases("grpc_http1_bridge_protobuf_upgraded"),
+      ],
+    ),
+  ]
 }
 
 /// An HTTP/2 frame.
