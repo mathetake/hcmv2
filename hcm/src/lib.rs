@@ -1587,6 +1587,9 @@ fn certificates<ENF: EnvoyNetworkFilter>(envoy: &ENF) -> request_headers::Certif
       abi::envoy_dynamic_module_type_attribute_id::ConnectionSubjectLocalCertificate,
     )),
     local_uri_sans: texts(envoy.get_ssl_local_uri_sans()),
+    local_dns_san: text(envoy.get_attribute_string(
+      abi::envoy_dynamic_module_type_attribute_id::ConnectionDnsSanLocalCertificate,
+    )),
     peer_digest: text(envoy.get_attribute_string(
       abi::envoy_dynamic_module_type_attribute_id::ConnectionSha256PeerCertificateDigest,
     )),
@@ -1637,6 +1640,8 @@ impl FilterState {
     let address = |id| socket_address(envoy.get_attribute_string(id)?.as_slice());
     let direct =
       |a: Option<(EnvoyBuffer, u32)>| a.and_then(|(ip, port)| ip_port(ip.as_slice(), port));
+    let direction =
+      envoy.get_attribute_int(abi::envoy_dynamic_module_type_attribute_id::XdsListenerDirection);
     let (direct_local, local_address_restored) = envoy.get_direct_local_address();
     self.connection.set_downstream(DownstreamConnection {
       remote: address(SourceAddress),
@@ -1646,9 +1651,12 @@ impl FilterState {
       local_address_restored,
       ssl: envoy.is_ssl(),
       id: envoy.get_connection_id(),
-      outbound: envoy
-        .get_attribute_int(abi::envoy_dynamic_module_type_attribute_id::XdsListenerDirection)
-        == Some(2),
+      outbound: direction == Some(2),
+      listener_direction: direction,
+      filter_chain_name: envoy
+        .get_attribute_string(abi::envoy_dynamic_module_type_attribute_id::XdsFilterChainName)
+        .map(|s| String::from_utf8_lossy(s.as_slice()).into())
+        .unwrap_or_default(),
       ..Default::default()
     });
     let actions = scoped(envoy, &self.upstreams, self.handed, &mut self.spans, || {

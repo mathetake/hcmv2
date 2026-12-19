@@ -47,10 +47,7 @@ impl Root {
       // Whether the peer's certificate was validated is not known here.
       Self::Connection => matches!(
         key,
-        "peer_certificate_valid"
-          | "dns_san_local_certificate"
-          | "termination_details"
-          | "transport_failure_reason"
+        "peer_certificate_valid" | "termination_details" | "transport_failure_reason"
       ),
       Self::Upstream => matches!(
         key,
@@ -73,9 +70,7 @@ impl Root {
           | "cluster_metadata"
           | "upstream_host_metadata"
           | "upstream_host_locality_metadata"
-          | "filter_chain_name"
           | "listener_metadata"
-          | "listener_direction"
       ),
       _ => false,
     }
@@ -217,6 +212,7 @@ impl<'a> Attributes<'a> for Context<'a> {
           "uri_san_local_certificate" => first(&tls?.local_uri_sans),
           "uri_san_peer_certificate" => first(&tls?.peer_uri_sans),
           "dns_san_peer_certificate" => first(&tls?.peer_dns_sans),
+          "dns_san_local_certificate" => non_empty(&tls?.local_dns_san),
           "sha256_peer_certificate_digest" => non_empty(&tls?.peer_digest),
           "peer_certificate" => non_empty(&tls?.peer_certificate),
           _ => None,
@@ -269,6 +265,8 @@ impl<'a> Attributes<'a> for Context<'a> {
         "virtual_host_name" => info.virtual_host_name.map(Value::str),
         "route_metadata" => info.route_metadata.map(Value::Metadata),
         "virtual_host_metadata" => info.virtual_host_metadata.map(Value::Metadata),
+        "filter_chain_name" => Some(Value::str(info.filter_chain_name)),
+        "listener_direction" => info.listener_direction.map(Value::Int),
         _ => None,
       },
       Root::UpstreamFilterState => None,

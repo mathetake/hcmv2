@@ -61,6 +61,10 @@ pub struct StreamInfo<'a> {
   pub requested_server_name: &'a str,
   /// What the handshake of a TLS connection settled.
   pub certificates: Option<&'a Certificates>,
+  /// The name of the filter chain the connection matched, empty if it has none.
+  pub filter_chain_name: &'a str,
+  /// The listener's `traffic_direction`.
+  pub listener_direction: Option<i64>,
   /// The name of the picked route's virtual host, if a route is picked.
   pub virtual_host_name: Option<&'a str>,
   /// The picked route's name, if a route is picked.
@@ -400,6 +404,7 @@ enum Piece {
   UpstreamHost(HostPart),
   ConnectionId,
   RequestedServerName,
+  FilterChainName,
   Tls(TlsField),
   Hostname(Option<String>),
   UniqueId,
@@ -906,9 +911,6 @@ const UNSUPPORTED: &[&str] = &[
   "UPSTREAM_LOCAL_URI_SAN",
   "UPSTREAM_LOCAL_DNS_SAN",
   "UPSTREAM_LOCAL_IP_SAN",
-  "DOWNSTREAM_PEER_IP_SAN",
-  "DOWNSTREAM_PEER_EMAIL_SAN",
-  "DOWNSTREAM_PEER_OTHERNAME_SAN",
   "DOWNSTREAM_LOCAL_DNS_SAN",
   "DOWNSTREAM_LOCAL_IP_SAN",
   "DOWNSTREAM_LOCAL_EMAIL_SAN",
@@ -916,17 +918,12 @@ const UNSUPPORTED: &[&str] = &[
   "DOWNSTREAM_TLS_SESSION_ID",
   "DOWNSTREAM_TLS_CIPHER",
   "DOWNSTREAM_TLS_GROUP",
-  "DOWNSTREAM_PEER_SERIAL",
-  "DOWNSTREAM_PEER_CHAIN_SERIALS",
   "DOWNSTREAM_PEER_ISSUER_SERIAL",
   "ENVOY_VERSION",
-  "FILTER_CHAIN_NAME",
   "LISTENER_NAME",
   "CLUSTER_METADATA",
   "UPSTREAM_METADATA",
   "UPSTREAM_FILTER_STATE",
-  "DOWNSTREAM_PEER_CERT_V_START",
-  "DOWNSTREAM_PEER_CERT_V_END",
   "UPSTREAM_PEER_CERT_V_START",
   "UPSTREAM_PEER_CERT_V_END",
 ];
@@ -1176,6 +1173,7 @@ fn parse_command(
       }
       Ok(Piece::RequestedServerName)
     },
+    "FILTER_CHAIN_NAME" => only(Piece::FilterChainName),
     "HOSTNAME" => only(Piece::Hostname(hostname())),
     "UNIQUE_ID" => only(Piece::UniqueId),
     "STREAM_ID" => only(Piece::StreamId),
@@ -2061,6 +2059,10 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
         TlsField::PeerOthernameSan => c.peer_certificate_details()?.othername_sans.join(","),
       };
       (!value.is_empty()).then(|| Cow::Owned(value.into_bytes()))
+    },
+    Piece::FilterChainName => {
+      let name = info.filter_chain_name;
+      (!name.is_empty()).then_some(Cow::Borrowed(name.as_bytes()))
     },
     Piece::RequestedServerName => {
       let sni = info.requested_server_name;
@@ -3074,6 +3076,21 @@ pub(crate) mod tests {
     );
     assert_eq!(fmt("%UNIQUE_ID%").len(), 36);
     assert!(!fmt("%HOSTNAME%").is_empty());
+    // A connection of no named filter chain has none.
+    assert_eq!(fmt("%FILTER_CHAIN_NAME%"), "-");
+    let chained = Context {
+      info: &StreamInfo {
+        filter_chain_name: "chain",
+        ..info()
+      },
+      ..ctx
+    };
+    assert_eq!(
+      Format::parse("%FILTER_CHAIN_NAME%", false)
+        .unwrap()
+        .format(&chained),
+      b"chain"
+    );
   }
 
   #[test]

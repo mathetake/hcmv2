@@ -1066,12 +1066,48 @@ fn nesting_is_bounded() {
   }
 }
 
+/// The connection's filter chain, listener direction and local DNS SAN, which Envoy reads from
+/// the connection.
+#[test]
+fn attributes_of_the_connection_s_listener_and_certificate() {
+  let certificates = crate::request_headers::Certificates {
+    local_dns_san: "proxy.example.com".to_string(),
+    ..Default::default()
+  };
+  let value = |info: &StreamInfo, text: &str| {
+    let ctx = Context {
+      info,
+      ..Context::default()
+    };
+    shown(&Program::parse(text).unwrap().evaluate(&ctx))
+  };
+  let info = StreamInfo {
+    filter_chain_name: "chain",
+    listener_direction: Some(1),
+    certificates: Some(&certificates),
+    ..StreamInfo::default()
+  };
+  assert_eq!(value(&info, "xds.filter_chain_name"), "\"chain\"");
+  assert_eq!(value(&info, "xds.listener_direction"), "1");
+  assert_eq!(
+    value(&info, "connection.dns_san_local_certificate"),
+    "\"proxy.example.com\""
+  );
+  // A connection of no filter chain has an empty name, and one of no TLS no DNS SAN.
+  let plain = StreamInfo::default();
+  assert_eq!(value(&plain, "xds.filter_chain_name"), "\"\"");
+  assert_eq!(value(&plain, "has(xds.listener_direction)"), "false");
+  assert_eq!(
+    value(&plain, "has(connection.dns_san_local_certificate)"),
+    "false"
+  );
+}
+
 #[test]
 fn an_attribute_that_is_not_there_to_read_is_refused() {
   let ready = |text: &str| Program::parse(text).map(|_| ()).err();
   for attribute in [
     "connection.peer_certificate_valid",
-    "connection.dns_san_local_certificate",
     "connection.termination_details",
     "connection.transport_failure_reason",
     "upstream.tls_version",
@@ -1083,8 +1119,6 @@ fn an_attribute_that_is_not_there_to_read_is_refused() {
     "xds.listener_metadata",
     "xds.cluster_metadata",
     "xds.upstream_host_metadata",
-    "xds.filter_chain_name",
-    "xds.listener_direction",
     "metadata.typed_filter_metadata",
   ] {
     let refused = Some(format!("the attribute {attribute} is not supported yet"));

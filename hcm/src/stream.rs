@@ -40,6 +40,10 @@ pub struct Info {
   pub connection_id: u64,
   pub requested_server_name: Arc<str>,
   pub certificates: Option<Arc<Certificates>>,
+  /// The name of the filter chain the connection matched, empty if it has none.
+  pub filter_chain_name: Arc<str>,
+  /// The listener's `traffic_direction`.
+  pub listener_direction: Option<i64>,
   /// Set once the router sends the request upstream.
   pub attempt_count: Option<u32>,
   /// The request is HTTP/1.0.
@@ -304,6 +308,8 @@ impl Info {
       connection_id: self.connection_id,
       requested_server_name: &self.requested_server_name,
       certificates: self.certificates.as_deref(),
+      filter_chain_name: &self.filter_chain_name,
+      listener_direction: self.listener_direction,
       attempt_count: self.attempt_count,
       response_code: self.response_code,
       response_code_details: self.response_code_details.as_deref(),

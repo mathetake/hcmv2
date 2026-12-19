@@ -34,6 +34,10 @@ pub struct DownstreamConnection {
   pub certificates: Option<Arc<Certificates>>,
   /// The listener's `traffic_direction` is `OUTBOUND`.
   pub outbound: bool,
+  /// The listener's `traffic_direction`: 0 unspecified, 1 inbound, 2 outbound.
+  pub listener_direction: Option<i64>,
+  /// The name of the filter chain the connection matched, empty if it has none.
+  pub filter_chain_name: Arc<str>,
 }
 
 /// A TLS connection's version and certificates.
@@ -42,6 +46,8 @@ pub struct Certificates {
   pub tls_version: String,
   pub local_subject: String,
   pub local_uri_sans: Vec<String>,
+  /// The local certificate's first DNS SAN, empty if it has none.
+  pub local_dns_san: String,
   /// The hex SHA-256 digest of the peer certificate.
   pub peer_digest: String,
   pub peer_subject: String,

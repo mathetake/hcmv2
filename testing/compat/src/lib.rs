@@ -4034,6 +4034,7 @@ const ROUTE_CONFIG: &str = r#"route_config:
       - header: {key: x-peer-valid-from, value: "%DOWNSTREAM_PEER_CERT_V_START%"}
       - header: {key: x-peer-valid-until, value: "%DOWNSTREAM_PEER_CERT_V_END(%s)%"}
       - header: {key: x-peer-valid-until-date, value: "%DOWNSTREAM_PEER_CERT_V_END(%Y/%m/%d %H:%M)%"}
+      - header: {key: x-filter-chain, value: "%FILTER_CHAIN_NAME%"}
     - match: {prefix: "/proxied"}
       route: {cluster: proxied}
     - match: {prefix: "/", tls_context: {presented: true}}
@@ -5672,14 +5673,16 @@ static_resources:
   - name: v1
     address: {{socket_address: {{address: 127.0.0.1, port_value: {v1_listen}}}}}
     {listener_filters}filter_chains:
-    - {server_tls}filters:
+    - name: compat-chain
+      {server_tls}filters:
       - name: envoy.filters.network.http_connection_manager
         typed_config:
 {v1_hcm}
   - name: v2
     address: {{socket_address: {{address: 127.0.0.1, port_value: {v2_listen}}}}}
     {listener_filters}filter_chains:
-    - {server_tls}filters:
+    - name: compat-chain
+      {server_tls}filters:
       - name: hcm_v2
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter

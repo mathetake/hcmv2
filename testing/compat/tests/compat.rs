@@ -14600,6 +14600,9 @@ fn cel_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     "xds.virtual_host_name == 'noroute'",
     "has(xds.virtual_host_name)",
     "has(xds.nope)",
+    "xds.filter_chain_name == 'compat-chain'",
+    "xds.listener_direction == 0",
+    "has(connection.dns_san_local_certificate)",
     "has(metadata.filter_metadata)",
     "size(metadata.filter_metadata) == 0",
     "'recorder' in metadata.filter_metadata",
@@ -14651,53 +14654,85 @@ fn cel_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   ];
   let loggers = cel_loggers(EXPRESSIONS, "");
   let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
-  vec![(
-    Additions {
-      access_logs: loggers.leak(),
-      ..Additions::default()
-    },
-    vec![
-      (
-        "cel_of_a_response_of_the_upstream",
-        vec![with(
-          "/z/s503/20",
-          "user-agent: curl\r\nreferer: https://from/\r\nx-multi: a\r\nx-multi: \
-           b\r\nx-empty:\r\nx-utf: \u{e9}\r\nx-z: x-up: a|x-up: b\r\n",
-        )],
-      ),
-      (
-        "cel_of_a_request_with_a_query_and_a_body",
-        vec![Step::new(
-          b"POST /z/s200/5?x=1&y=2#f HTTP/1.1\r\nHost: example.com\r\ncontent-length: \
+  vec![
+    (
+      Additions {
+        access_logs: loggers.leak(),
+        ..Additions::default()
+      },
+      vec![
+        (
+          "cel_of_a_response_of_the_upstream",
+          vec![with(
+            "/z/s503/20",
+            "user-agent: curl\r\nreferer: https://from/\r\nx-multi: a\r\nx-multi: \
+             b\r\nx-empty:\r\nx-utf: \u{e9}\r\nx-z: x-up: a|x-up: b\r\n",
+          )],
+        ),
+        (
+          "cel_of_a_request_with_a_query_and_a_body",
+          vec![Step::new(
+            b"POST /z/s200/5?x=1&y=2#f HTTP/1.1\r\nHost: example.com\r\ncontent-length: \
             5\r\n\r\nhello",
-        )],
-      ),
-      (
-        "cel_of_a_request_without_a_route",
-        vec![req("/", "Host: noroute.example.com\r\n")],
-      ),
-      (
-        "cel_of_a_response_with_trailers",
-        vec![with(
-          "/z/trailers/20",
-          "content-type: application/grpc\r\nte: trailers\r\n",
-        )],
-      ),
-      (
-        "cel_of_an_http2_request",
-        vec![Step::h2(vec![
-          H2Request::get("/z/s200/20").header("x-multi", "a")
-        ])],
-      ),
-      (
-        "cel_with_metadata_and_filter_state",
-        vec![with(
-          "/z/s200/20",
-          "x-metadata: logged\r\nx-filter-state: v\r\n",
-        )],
-      ),
-    ],
-  )]
+          )],
+        ),
+        (
+          "cel_of_a_request_without_a_route",
+          vec![req("/", "Host: noroute.example.com\r\n")],
+        ),
+        (
+          "cel_of_a_response_with_trailers",
+          vec![with(
+            "/z/trailers/20",
+            "content-type: application/grpc\r\nte: trailers\r\n",
+          )],
+        ),
+        (
+          "cel_of_an_http2_request",
+          vec![Step::h2(vec![
+            H2Request::get("/z/s200/20").header("x-multi", "a")
+          ])],
+        ),
+        (
+          "cel_with_metadata_and_filter_state",
+          vec![with(
+            "/z/s200/20",
+            "x-metadata: logged\r\nx-filter-state: v\r\n",
+          )],
+        ),
+      ],
+    ),
+    (
+      Additions {
+        listener: "traffic_direction: OUTBOUND",
+        access_logs: cel_loggers(&["xds.listener_direction == 2"], "").leak(),
+        ..Additions::default()
+      },
+      vec![(
+        "cel_listener_direction_of_an_outbound_listener",
+        vec![with("/z/s200/20", "")],
+      )],
+    ),
+    (
+      Additions {
+        mtls: true,
+        access_logs: cel_loggers(
+          &[
+            "connection.dns_san_local_certificate == 'proxy.example.com'",
+            "connection.uri_san_local_certificate == 'spiffe://example.com/proxy'",
+            "xds.filter_chain_name == 'compat-chain'",
+          ],
+          "",
+        )
+        .leak(),
+        ..Additions::default()
+      },
+      vec![(
+        "cel_of_a_tls_connection_s_local_certificate",
+        vec![with("/z/s200/20", "")],
+      )],
+    ),
+  ]
 }
 
 /// The retries of the requests that filters send to their services, as the services' retry

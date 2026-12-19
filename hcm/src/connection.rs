@@ -3123,6 +3123,8 @@ impl Connection {
         connection_id: self.downstream.id,
         requested_server_name: self.downstream.requested_server_name.clone(),
         certificates: self.downstream.certificates.clone(),
+        filter_chain_name: self.downstream.filter_chain_name.clone(),
+        listener_direction: self.downstream.listener_direction,
         timing,
         http10: self.codec.http10(),
         http2: self.is_multiplexed(),
@@ -3540,6 +3542,8 @@ impl Connection {
         connection_id: self.downstream.id,
         requested_server_name: &self.downstream.requested_server_name,
         certificates: self.downstream.certificates.as_deref(),
+        filter_chain_name: &self.downstream.filter_chain_name,
+        listener_direction: self.downstream.listener_direction,
         ..StreamInfo::default()
       };
       early.apply(h, &info);
