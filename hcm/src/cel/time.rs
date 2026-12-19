@@ -115,7 +115,7 @@ fn absl_parse_duration(text: &str) -> Option<Nanos> {
 }
 
 /// The days from the epoch to a date of the proleptic Gregorian calendar.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
   let y = if month <= 2 { year - 1 } else { year };
   let era = y.div_euclid(400);
   let yoe = y.rem_euclid(400);

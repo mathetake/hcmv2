@@ -30,6 +30,7 @@ pub mod config_env;
 pub mod connection;
 pub mod data_source;
 pub mod deprecated;
+pub mod der;
 pub mod downstream;
 pub mod filter;
 pub mod filter_chain;
@@ -65,6 +66,7 @@ pub mod tracing;
 pub mod typed_struct;
 pub mod upgrade;
 mod validation;
+pub mod x509;
 
 use abi::envoy_dynamic_module_type_network_filter_cluster_resource as Resource;
 use body::Body;
@@ -1594,6 +1596,7 @@ fn certificates<ENF: EnvoyNetworkFilter>(envoy: &ENF) -> request_headers::Certif
     peer_dns_sans: texts(envoy.get_ssl_dns_sans()),
     peer_certificate: peer_chain.first().cloned().unwrap_or_default(),
     peer_chain,
+    parsed_chain: std::sync::OnceLock::new(),
   }
 }
 

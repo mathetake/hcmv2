@@ -52,6 +52,27 @@ pub struct Certificates {
   pub peer_certificate: String,
   /// PEM encoded, the peer certificate first.
   pub peer_chain: Vec<String>,
+  /// The certificates of `peer_chain`, read when first asked for.
+  pub parsed_chain: std::sync::OnceLock<Vec<crate::x509::Certificate>>,
+}
+
+impl Certificates {
+  /// The details of the peer certificate and the rest of its chain, in its order. A certificate
+  /// that cannot be read has none.
+  pub fn peer_details(&self) -> &[crate::x509::Certificate] {
+    self.parsed_chain.get_or_init(|| {
+      self
+        .peer_chain
+        .iter()
+        .map(|pem| crate::x509::Certificate::from_pem(pem).unwrap_or_default())
+        .collect()
+    })
+  }
+
+  /// The details of the peer certificate, if there is one.
+  pub fn peer_certificate_details(&self) -> Option<&crate::x509::Certificate> {
+    self.peer_details().first()
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1539,6 +1560,7 @@ mod tests {
       peer_dns_sans: vec!["a.example".into()],
       peer_certificate: "-----BEGIN C-----\nX+/=\n".into(),
       peer_chain: vec!["leaf\n".into(), "ca\n".into()],
+      ..Certificates::default()
     }
   }
 

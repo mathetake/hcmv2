@@ -12068,12 +12068,37 @@ fn extended_connect_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
 }
 
 /// Requests over mutual TLS, which `x-forwarded-client-cert` can describe.
+/// A Lua filter that copies what the connection's TLS gives of the peer certificate into request
+/// headers.
+const LUA_SSL: &str = r#"
+function envoy_on_request(h)
+  local ssl = h:streamInfo():downstreamSslConnection()
+  if ssl == nil then
+    return
+  end
+  local headers = h:headers()
+  headers:add("x-lua-serial", ssl:serialNumberPeerCertificate())
+  headers:add("x-lua-valid-from", tostring(ssl:validFromPeerCertificate()))
+  headers:add("x-lua-expiration", tostring(ssl:expirationPeerCertificate()))
+  headers:add("x-lua-oids", table.concat(ssl:oidsPeerCertificate(), ","))
+  local subject = ssl:parsedSubjectPeerCertificate()
+  headers:add("x-lua-cn", subject:commonName())
+  headers:add("x-lua-o", table.concat(subject:organizationName(), ","))
+end
+"#;
+
 fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let mtls = |hcm| Additions {
     mtls: true,
     hcm,
     ..Additions::default()
   };
+  let lua = format!(
+    "- {{name: envoy.filters.http.lua, typed_config: {{\"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua, default_source_code: \
+     {{inline_string: {}}}}}}}\n",
+    serde_json::to_string(LUA_SSL).unwrap()
+  );
   let with_xfcc = |xfcc: &str| {
     req(
       "/",
@@ -12087,6 +12112,16 @@ fn mtls_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     )
   };
   vec![
+    (
+      Additions {
+        filters: lua.leak(),
+        ..mtls("")
+      },
+      vec![(
+        "mtls_lua_peer_certificate",
+        vec![req("/", "Host: example.com\r\n")],
+      )],
+    ),
     (
       mtls(
         "forward_client_cert_details: SANITIZE_SET\nset_current_client_cert_details: {subject: \

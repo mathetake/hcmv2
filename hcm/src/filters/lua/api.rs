@@ -1627,6 +1627,66 @@ impl UserData for Ssl {
     add(methods, "urlEncodedPemEncodedPeerCertificate", |_, c| {
       Ok(url_encode(&c.peer_certificate))
     });
+    add(methods, "serialNumberPeerCertificate", |_, c| {
+      Ok(
+        c.peer_certificate_details()
+          .map(|d| d.serial.clone())
+          .unwrap_or_default(),
+      )
+    });
+    // Seconds since the epoch, 0 without a peer certificate.
+    add(methods, "validFromPeerCertificate", |_, c| {
+      Ok(
+        c.peer_certificate_details()
+          .and_then(|d| d.not_before)
+          .unwrap_or(0),
+      )
+    });
+    add(methods, "expirationPeerCertificate", |_, c| {
+      Ok(
+        c.peer_certificate_details()
+          .and_then(|d| d.not_after)
+          .unwrap_or(0),
+      )
+    });
+    add(methods, "oidsPeerCertificate", |lua, c| {
+      list(
+        lua,
+        c.peer_certificate_details()
+          .map_or(&[][..], |d| &d.extension_oids),
+      )
+    });
+    methods.add_method("parsedSubjectPeerCertificate", |lua, this, ()| {
+      this.0.check()?;
+      match this.1.peer_certificate_details() {
+        Some(d) => Ok(Value::UserData(lua.create_userdata(ParsedName(
+          this.0.clone(),
+          d.common_name.clone(),
+          d.organization_names.clone(),
+        ))?)),
+        None => Ok(Value::Nil),
+      }
+    });
+  }
+}
+
+/// `ParsedX509NameWrapper`: a subject's common name and organization names.
+struct ParsedName(Owner, String, Vec<String>);
+
+impl UserData for ParsedName {
+  fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+    methods.add_method("commonName", |_, this, ()| {
+      this.0.check()?;
+      Ok(this.1.clone())
+    });
+    methods.add_method("organizationName", |lua, this, ()| {
+      this.0.check()?;
+      let t = lua.create_table()?;
+      for (i, v) in this.2.iter().enumerate() {
+        t.raw_set(i + 1, v.as_str())?;
+      }
+      Ok(t)
+    });
   }
 }
 

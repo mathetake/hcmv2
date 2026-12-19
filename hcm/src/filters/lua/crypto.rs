@@ -28,37 +28,7 @@ const P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
 
-const SEQUENCE: u8 = 0x30;
-const INTEGER: u8 = 0x02;
-const BIT_STRING: u8 = 0x03;
-const NULL: u8 = 0x05;
-const OID: u8 = 0x06;
-
-/// `CBS_get_asn1`: the contents of the element of `tag` at the start of `input`, and what follows
-/// it. Lengths are in DER's shortest form.
-fn element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
-  let (&t, rest) = input.split_first()?;
-  if t != tag {
-    return None;
-  }
-  let (&first, rest) = rest.split_first()?;
-  let (len, rest) = if first < 0x80 {
-    (usize::from(first), rest)
-  } else {
-    let n = usize::from(first & 0x7f);
-    if n == 0 || n > 4 || rest.len() < n || rest[0] == 0 {
-      return None;
-    }
-    let len = rest[.. n]
-      .iter()
-      .fold(0usize, |len, b| (len << 8) | usize::from(*b));
-    if len < 0x80 {
-      return None;
-    }
-    (len, &rest[n ..])
-  };
-  (rest.len() >= len).then(|| rest.split_at(len))
-}
+use crate::der::{element, BIT_STRING, INTEGER, NULL, OID, SEQUENCE};
 
 /// `EVP_parse_public_key`: the first `SubjectPublicKeyInfo` of `der`, whatever follows it.
 pub(super) fn import_public_key_der(der: &[u8]) -> Option<PublicKey> {

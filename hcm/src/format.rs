@@ -409,6 +409,11 @@ enum Piece {
     local: bool,
     emit: bool,
   },
+  /// `DOWNSTREAM_PEER_CERT_V_START` or, with `end`, `DOWNSTREAM_PEER_CERT_V_END`.
+  PeerCertTime {
+    format: TimeFormat,
+    end: bool,
+  },
   Constant(Vec<u8>),
   BytesReceived,
   BytesSent,
@@ -483,6 +488,14 @@ enum TlsField {
   PeerFingerprint256,
   PeerCert,
   PeerCertChain,
+  PeerFingerprint1,
+  PeerSerial,
+  PeerChainFingerprints256,
+  PeerChainFingerprints1,
+  PeerChainSerials,
+  PeerIpSan,
+  PeerEmailSan,
+  PeerOthernameSan,
 }
 
 /// How `%FILTER_STATE%` gives an object.
@@ -1137,6 +1150,23 @@ fn parse_command(
     "DOWNSTREAM_PEER_FINGERPRINT_256" => only(Piece::Tls(TlsField::PeerFingerprint256)),
     "DOWNSTREAM_PEER_CERT" => only(Piece::Tls(TlsField::PeerCert)),
     "DOWNSTREAM_PEER_CERT_CHAIN" => only(Piece::Tls(TlsField::PeerCertChain)),
+    "DOWNSTREAM_PEER_FINGERPRINT_1" => only(Piece::Tls(TlsField::PeerFingerprint1)),
+    "DOWNSTREAM_PEER_SERIAL" => only(Piece::Tls(TlsField::PeerSerial)),
+    "DOWNSTREAM_PEER_CHAIN_FINGERPRINTS_256" => {
+      only(Piece::Tls(TlsField::PeerChainFingerprints256))
+    },
+    "DOWNSTREAM_PEER_CHAIN_FINGERPRINTS_1" => only(Piece::Tls(TlsField::PeerChainFingerprints1)),
+    "DOWNSTREAM_PEER_CHAIN_SERIALS" => only(Piece::Tls(TlsField::PeerChainSerials)),
+    "DOWNSTREAM_PEER_IP_SAN" => only(Piece::Tls(TlsField::PeerIpSan)),
+    "DOWNSTREAM_PEER_EMAIL_SAN" => only(Piece::Tls(TlsField::PeerEmailSan)),
+    "DOWNSTREAM_PEER_OTHERNAME_SAN" => only(Piece::Tls(TlsField::PeerOthernameSan)),
+    "DOWNSTREAM_PEER_CERT_V_START" | "DOWNSTREAM_PEER_CERT_V_END" => {
+      verify(ParamsOptional, command, arg, len)?;
+      Ok(Piece::PeerCertTime {
+        format: TimeFormat::new(arg, false),
+        end: command.ends_with("END"),
+      })
+    },
     "REQUESTED_SERVER_NAME" => {
       verify(ParamsOptional, command, arg, len)?;
       if !arg.is_empty() {
@@ -2021,6 +2051,14 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
         TlsField::PeerFingerprint256 => c.peer_digest.clone(),
         TlsField::PeerCert => url_encode(&c.peer_certificate),
         TlsField::PeerCertChain => c.peer_chain.iter().map(url_encode).collect(),
+        TlsField::PeerFingerprint1 => c.peer_certificate_details()?.sha1.clone(),
+        TlsField::PeerSerial => c.peer_certificate_details()?.serial.clone(),
+        TlsField::PeerChainFingerprints256 => join(c.peer_details(), |d| &d.sha256),
+        TlsField::PeerChainFingerprints1 => join(c.peer_details(), |d| &d.sha1),
+        TlsField::PeerChainSerials => join(c.peer_details(), |d| &d.serial),
+        TlsField::PeerIpSan => c.peer_certificate_details()?.ip_sans.join(","),
+        TlsField::PeerEmailSan => c.peer_certificate_details()?.email_sans.join(","),
+        TlsField::PeerOthernameSan => c.peer_certificate_details()?.othername_sans.join(","),
       };
       (!value.is_empty()).then(|| Cow::Owned(value.into_bytes()))
     },
@@ -2050,6 +2088,11 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
     } => {
       let ms = if *emit { info.now_ms } else { info.start_ms };
       owned(format.format(ms, *local))
+    },
+    Piece::PeerCertTime { format, end } => {
+      let d = info.certificates?.peer_certificate_details()?;
+      let seconds = if *end { d.not_after } else { d.not_before }?;
+      owned(format.format(u64::try_from(seconds).ok()? * 1000, false))
     },
     Piece::BytesReceived => return sink.number(info.bytes_received),
     Piece::BytesSent => return sink.number(info.bytes_sent),
@@ -2297,6 +2340,18 @@ enum TimeSpec {
   Seconds,
   /// Digits of the subseconds; a width of 0 keeps the significant ones.
   Subseconds(Subsecond, u8),
+}
+
+/// A value of each certificate of a chain, joined with commas.
+fn join(
+  chain: &[crate::x509::Certificate],
+  value: impl Fn(&crate::x509::Certificate) -> &String,
+) -> String {
+  chain
+    .iter()
+    .map(|c| value(c).as_str())
+    .collect::<Vec<_>>()
+    .join(",")
 }
 
 /// Envoy's `DateFormatter`: `strftime` with Envoy's `%s` and subsecond specifiers.
@@ -3086,6 +3141,7 @@ pub(crate) mod tests {
       peer_dns_sans: vec!["a.example.com".to_string()],
       peer_certificate: "-----BEGIN CERT-----\nAB+/=\n".to_string(),
       peer_chain: vec!["c 1\n".to_string(), "c2".to_string()],
+      ..Certificates::default()
     };
     let format = |info: StreamInfo| {
       let ctx = Context {

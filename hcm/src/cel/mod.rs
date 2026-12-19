@@ -8,7 +8,7 @@ pub mod attributes;
 pub mod export;
 pub mod parser;
 pub mod program;
-mod time;
+pub(crate) mod time;
 pub mod value;
 
 pub use program::{Options, Program};

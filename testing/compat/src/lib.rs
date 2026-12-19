@@ -4018,6 +4018,17 @@ const ROUTE_CONFIG: &str = r#"route_config:
       - header: {key: x-peer-fingerprint, value: "%DOWNSTREAM_PEER_FINGERPRINT_256%"}
       - header: {key: x-peer-cert, value: "%DOWNSTREAM_PEER_CERT%"}
       - header: {key: x-peer-cert-chain, value: "%DOWNSTREAM_PEER_CERT_CHAIN%"}
+      - header: {key: x-peer-fingerprint-1, value: "%DOWNSTREAM_PEER_FINGERPRINT_1%"}
+      - header: {key: x-peer-serial, value: "%DOWNSTREAM_PEER_SERIAL%"}
+      - header: {key: x-peer-chain-256, value: "%DOWNSTREAM_PEER_CHAIN_FINGERPRINTS_256%"}
+      - header: {key: x-peer-chain-1, value: "%DOWNSTREAM_PEER_CHAIN_FINGERPRINTS_1%"}
+      - header: {key: x-peer-chain-serials, value: "%DOWNSTREAM_PEER_CHAIN_SERIALS%"}
+      - header: {key: x-peer-ip-san, value: "%DOWNSTREAM_PEER_IP_SAN%"}
+      - header: {key: x-peer-email-san, value: "%DOWNSTREAM_PEER_EMAIL_SAN%"}
+      - header: {key: x-peer-othername-san, value: "%DOWNSTREAM_PEER_OTHERNAME_SAN%"}
+      - header: {key: x-peer-valid-from, value: "%DOWNSTREAM_PEER_CERT_V_START%"}
+      - header: {key: x-peer-valid-until, value: "%DOWNSTREAM_PEER_CERT_V_END(%s)%"}
+      - header: {key: x-peer-valid-until-date, value: "%DOWNSTREAM_PEER_CERT_V_END(%Y/%m/%d %H:%M)%"}
     - match: {prefix: "/proxied"}
       route: {cluster: proxied}
     - match: {prefix: "/", tls_context: {presented: true}}
