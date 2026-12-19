@@ -12,19 +12,16 @@ fn set<T: Default + PartialEq>(v: &T) -> bool {
 /// The retry policy fields HCM v2 does not act on.
 fn retry_fields(
   p: Result<Option<std::borrow::Cow<RetryPolicy>>, String>,
-) -> [(&'static str, bool); 2] {
+) -> [(&'static str, bool); 1] {
   let p = p.ok().flatten().map(|p| p.into_owned()).unwrap_or_default();
   let omit_host_metadata = p.retry_host_predicate.iter().any(|h| {
     matches!(&h.config_type, Some(ConfigType::TypedConfig(c)) if crate::any::extension_type(c)
         == "envoy.extensions.retry.host.omit_host_metadata.v3.OmitHostMetadataConfig")
   });
-  [
-    (
-      "retry_host_predicate (omit_host_metadata)",
-      omit_host_metadata,
-    ),
-    ("retry_options_predicates", set(&p.retry_options_predicates)),
-  ]
+  [(
+    "retry_host_predicate (omit_host_metadata)",
+    omit_host_metadata,
+  )]
 }
 
 /// The mirror policy fields HCM v2 does not act on, as it has no stats of mirror policies.
@@ -150,9 +147,9 @@ mod tests {
     let rc = with(|rc: &mut RouteConfiguration| {
       rc.virtual_hosts = vec![
         with(|vh: &mut VirtualHost| {
-          vh.retry_policy = Some(with(|p: &mut RetryPolicy| {
-            p.retry_options_predicates = vec![Default::default()];
-          }));
+          vh.request_mirror_policies = vec![with(|p: &mut RequestMirrorPolicy| {
+            p.stat_prefix = "v".to_string();
+          })];
           vh.include_is_timeout_retry_header = true;
           vh.routes = vec![forward(&per_try_only), forward(&with_retries)];
         }),
@@ -170,7 +167,7 @@ mod tests {
       vec![
         "route_config.route_specifiers",
         "route_config.request_mirror_policies.stat_prefix",
-        "virtual_host.retry_policy.retry_options_predicates",
+        "virtual_host.request_mirror_policies.stat_prefix",
         "route.route.retry_policy.retry_host_predicate (omit_host_metadata)",
       ]
     );

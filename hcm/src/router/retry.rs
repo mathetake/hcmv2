@@ -230,6 +230,18 @@ impl RetryPolicy {
         },
       }
     }
+    // Envoy has no retry options predicate extension.
+    if let Some(predicate) = p.retry_options_predicates.first() {
+      return Err(format!(
+        "Didn't find a registered implementation for '{}' with type URL: '{}'",
+        predicate.name,
+        predicate
+          .typed_config
+          .as_ref()
+          .map(crate::any::extension_type)
+          .unwrap_or_default()
+      ));
+    }
     let (mut reset_headers, mut reset_max_interval_ms) = (Vec::new(), RESET_MAX_INTERVAL_MS);
     if let Some(r) = &p.rate_limited_retry_back_off {
       reset_headers = r

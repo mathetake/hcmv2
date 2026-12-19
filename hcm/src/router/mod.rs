@@ -2531,6 +2531,21 @@ impl Forward {
       ra.retry_policy_typed_config.as_ref(),
       "RouteAction",
     )?;
+    // Envoy's one early data policy is the default one, which HCM v2 has no need of: its upstream
+    // connections never send early data.
+    if let Some(policy) = &ra.early_data_policy {
+      let type_name = policy
+        .typed_config
+        .as_ref()
+        .map(crate::any::extension_type)
+        .unwrap_or_default();
+      if type_name != "envoy.extensions.early_data.v3.DefaultEarlyDataPolicy" {
+        return Err(format!(
+          "Didn't find a registered implementation for '{}' with type URL: '{type_name}'",
+          policy.name
+        ));
+      }
+    }
     let route_metadata = lb_metadata(&ra.metadata_match);
     let clusters = match &ra.cluster_specifier {
       Some(ClusterSpecifier::Cluster(c)) => Clusters::Name(c.as_str().into()),

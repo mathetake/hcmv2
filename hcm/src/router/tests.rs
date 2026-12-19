@@ -2233,6 +2233,30 @@ fn route_rewrite_errors() {
   };
   assert!(err(|a| a.path_rewrite_policy = Some(Default::default()))
     .ends_with("Didn't find a registered implementation for '' with type URL: ''"));
+  assert!(err(|a| {
+    a.early_data_policy = Some(with(
+      |c: &mut envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig| {
+        c.name = "e".to_string();
+      },
+    ))
+  })
+  .ends_with("Didn't find a registered implementation for 'e' with type URL: ''"));
+  // Envoy has no retry options predicate.
+  assert!(err(|a| {
+    a.retry_policy = Some(with(|p: &mut RetryPolicy| {
+      p.retry_options_predicates = vec![with(
+        |c: &mut envoy_types::pb::envoy::config::core::v3::TypedExtensionConfig| {
+          c.name = "x".to_string();
+          c.typed_config = Some(with(|a: &mut envoy_types::pb::google::protobuf::Any| {
+            a.type_url = "type.googleapis.com/google.protobuf.Struct".to_string()
+          }));
+        },
+      )]
+    }))
+  })
+  .ends_with(
+    "Didn't find a registered implementation for 'x' with type URL: 'google.protobuf.Struct'"
+  ));
   let only_one = "Specify only one of prefix_rewrite, regex_rewrite or path_rewrite_policy";
   assert!(err(|a| {
     a.path_rewrite = "/x".to_string();
