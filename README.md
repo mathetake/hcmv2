@@ -177,8 +177,8 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | CORS | `envoy.filters.http.cors` | |
 | Credential injector | `envoy.filters.http.credential_injector` | A generic secret, static or over SDS |
 | CSRF | `envoy.filters.http.csrf` | |
-| Decompressor | `envoy.filters.http.decompressor` | gzip, Brotli and Zstandard |
 | Custom response | `envoy.filters.http.custom_response` | The local response and redirect policies |
+| Decompressor | `envoy.filters.http.decompressor` | gzip, Brotli and Zstandard |
 | External authorization | `envoy.filters.http.ext_authz` | An HTTP or Envoy gRPC service |
 | External processing | `envoy.filters.http.ext_proc` | An Envoy gRPC processor, every body mode |
 | Fault injection | `envoy.filters.http.fault` | |
@@ -195,6 +195,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | OAuth2 | `envoy.filters.http.oauth2` | AES-256-GCM cookies only; not `PRIVATE_KEY_JWT` |
 | Rate limit | `envoy.filters.http.ratelimit` | An Envoy gRPC rate limit service |
 | RBAC | `envoy.filters.http.rbac` | |
+| Set metadata | `envoy.filters.http.set_metadata` | |
 | Stateful session | `envoy.filters.http.stateful_session` | Cookie, header and envelope session states |
 
 ### Dynamic modules

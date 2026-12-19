@@ -3,7 +3,7 @@
 //! reaches through [`crate::downstream::DownstreamConnection`].
 
 use crate::downstream::with_connection;
-use envoy_types::pb::google::protobuf::Value;
+use envoy_types::pb::google::protobuf::{Any, Value};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
@@ -61,10 +61,30 @@ pub enum Object {
     plain: Vec<u8>,
     json: Vec<u8>,
     value: Value,
+    /// The message itself, packed.
+    proto: Any,
   },
 }
 
 impl Object {
+  /// `FilterState::Object::serializeAsProto`, or `serializeAsString` packed as a
+  /// `google.protobuf.StringValue` for an object without a message, as Envoy's `set_metadata`
+  /// filter takes an object for typed metadata. `key` tells the number of
+  /// `envoy.ratelimit.hits_addend` from other typed objects.
+  pub fn packed(&self, key: &str) -> Option<Any> {
+    let string = |b: &[u8]| crate::pack(&String::from_utf8_lossy(b).into_owned());
+    Some(match self {
+      Self::Bytes(b) | Self::HashableBytes(b) => string(b),
+      Self::Bool(b) => crate::pack(b),
+      Self::Typed(b) if key == crate::filters::global_ratelimit::HITS_ADDEND => {
+        crate::pack(&crate::filters::global_ratelimit::parse_hits_addend(b)?)
+      },
+      Self::Typed(b) => string(b),
+      Self::Message { proto, .. } => proto.clone(),
+      Self::Module(_) | Self::Internal(_) => return None,
+    })
+  }
+
   /// `FilterState::Object::serializeAsString`.
   pub fn serialized(&self) -> Option<&[u8]> {
     match self {
@@ -186,6 +206,24 @@ impl FilterState {
       Object::Internal(o) => o.downcast_ref(),
       _ => None,
     }
+  }
+
+  /// The object under `key`, the stream's or the connection's, as [`Object::packed`] gives it:
+  /// none in it if it cannot be serialized. A typed object of the connection is taken to be what
+  /// the factory of its key makes, as the stream's are.
+  pub fn packed(&self, key: &str) -> Option<Option<Any>> {
+    if let Some(o) = self.get(key) {
+      return Some(o.packed(key));
+    }
+    let object = with_connection(|c| match c.filter_state_bytes(key) {
+      Some(b) => Some(Object::Bytes(b)),
+      None => c.filter_state_serialized(key).map(|b| match key {
+        "envoy.bool" if b == b"true" || b == b"false" => Object::Bool(b == b"true"),
+        _ => Object::Typed(b),
+      }),
+    })
+    .flatten()?;
+    Some(object.packed(key))
   }
 
   /// `getDataReadOnly<StringAccessor>`: the bytes of a string object under `key`, the stream's or

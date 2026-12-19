@@ -2251,6 +2251,14 @@ pub(crate) fn with<T: Default>(f: impl FnOnce(&mut T)) -> T {
   t
 }
 
+/// `m` packed in a `google.protobuf.Any`, as `Any::PackFrom` does.
+pub(crate) fn pack<M: prost::Name>(m: &M) -> envoy_types::pb::google::protobuf::Any {
+  with(|a: &mut envoy_types::pb::google::protobuf::Any| {
+    a.type_url = format!("type.googleapis.com/{}", M::full_name());
+    a.value = m.encode_to_vec();
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

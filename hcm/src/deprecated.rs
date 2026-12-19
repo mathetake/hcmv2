@@ -28,6 +28,7 @@ use envoy_types::pb::envoy::extensions::filters::http::ratelimit::v3::{
   RateLimitPerRoute,
 };
 use envoy_types::pb::envoy::extensions::filters::http::router::v3::Router;
+use envoy_types::pb::envoy::extensions::filters::http::set_metadata::v3::Config as SetMetadata;
 use envoy_types::pb::envoy::extensions::filters::network::http_connection_manager::v3 as hcm;
 use envoy_types::pb::envoy::extensions::geoip_providers::common::v3::CommonGeoipProviderConfig;
 use envoy_types::pb::envoy::r#type::matcher::v3::regex_matcher::EngineType;
@@ -352,6 +353,18 @@ pub fn dynamic_module_per_route(c: &modules::DynamicModuleFilterPerRoute) -> Res
   )])
 }
 
+/// The set metadata filter's `metadata_namespace` and `value`, which `metadata` replaces.
+pub fn set_metadata(c: &SetMetadata) -> Result<(), String> {
+  const M: &str = "envoy.extensions.filters.http.set_metadata.v3.Config";
+  reject(&[
+    (
+      &format!("{M}.metadata_namespace"),
+      !c.metadata_namespace.is_empty(),
+    ),
+    (&format!("{M}.value"), c.value.is_some()),
+  ])
+}
+
 /// Setters of deprecated fields of the answers of services, for the tests of the filters that
 /// call them.
 #[cfg(test)]
@@ -368,6 +381,14 @@ pub(crate) mod testing {
 
   pub fn ok_dynamic_metadata(ok: &mut OkHttpResponse, metadata: Struct) {
     ok.dynamic_metadata = Some(metadata);
+  }
+
+  pub fn set_metadata_namespace(c: &mut SetMetadata, ns: &str) {
+    c.metadata_namespace = ns.to_string();
+  }
+
+  pub fn set_metadata_value(c: &mut SetMetadata, value: Struct) {
+    c.value = Some(value);
   }
 }
 

@@ -30,6 +30,7 @@ pub mod lua;
 pub mod oauth2;
 pub mod rate_limit;
 pub mod rbac;
+pub mod set_metadata;
 pub mod stateful_session;
 pub mod stream_rate_limiter;
 #[cfg(test)]
@@ -109,6 +110,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
   (compressor::TYPE_URL, compressor::new_factory),
   (decompressor::TYPE_URL, decompressor::new_factory),
+  (set_metadata::TYPE_URL, set_metadata::new_factory),
   (
     credential_injector::TYPE_URL,
     credential_injector::new_factory,
@@ -161,6 +163,7 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   ),
   (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
   (compressor::ROUTE_TYPE_URL, compressor::new_route_config),
+  (set_metadata::TYPE_URL, set_metadata::new_route_config),
   (cors::ROUTE_TYPE_URL, cors::new_route_config),
   (csrf::ROUTE_TYPE_URL, csrf::new_route_config),
   (custom_response::TYPE_URL, custom_response::new_route_config),

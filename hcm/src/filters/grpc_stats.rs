@@ -318,6 +318,10 @@ impl Filter {
           plain: format!("{requests},{responses}").into_bytes(),
           json,
           value: metadata::value(Kind::StructValue(message)),
+          proto: crate::pack(&crate::with(|o: &mut proto::FilterObject| {
+            o.request_message_count = requests;
+            o.response_message_count = responses;
+          })),
         },
         LifeSpan::FilterChain,
       );

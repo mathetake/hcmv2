@@ -97,7 +97,7 @@ fn metadata(m: &Option<Metadata>) -> String {
   let mut typed: Vec<String> = m
     .typed_filter_metadata
     .iter()
-    .map(|(k, v)| format!("{k}={}", v.type_url))
+    .map(|(k, v)| format!("{k}={}:{:?}", v.type_url, String::from_utf8_lossy(&v.value)))
     .collect();
   typed.sort();
   format!("[{}] typed [{}]", fields.join(", "), typed.join(", "))

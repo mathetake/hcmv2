@@ -144,7 +144,9 @@ impl Stream {
   /// A typed format has the same with the fields as the message names them.
   fn state(&self) -> Option<(String, String)> {
     match self.cb.filter_state.get(FILTER_STATE)? {
-      Object::Message { plain, json, value } => {
+      Object::Message {
+        plain, json, value, ..
+      } => {
         let json = String::from_utf8(json.clone()).unwrap();
         let mut typed = Vec::new();
         crate::format::json::value_json(value, &mut typed);

@@ -5836,6 +5836,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(many_rules_cases())
     .chain(compressor_cases())
     .chain(decompressor_cases())
+    .chain(set_metadata_cases())
     .chain(custom_response_cases())
     .chain(cel_cases())
     .chain(cel_string_cases())
@@ -8683,6 +8684,102 @@ fn decompressor_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     ),
   ];
   vec![(gzip, gzip_cases), (others, others_cases)]
+}
+
+/// The set metadata filter: what it sets, merges and leaves alone of the dynamic metadata, from
+/// its configuration, the route's and the filter state, as an authorization filter after it
+/// sees it.
+fn set_metadata_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const CONFIG: &str = "type.googleapis.com/envoy.extensions.filters.http.set_metadata.v3.Config";
+  const STRING: &str = "type.googleapis.com/google.protobuf.StringValue";
+  let filters = format!(
+    "- name: sm
+  typed_config:
+    \"@type\": {CONFIG}
+    metadata:
+    - metadata_namespace: sm
+      value: {{a: 1, l: [x], s: {{k: v}}}}
+    - metadata_namespace: recorder
+      allow_overwrite: true
+      value: {{tag: 7, l: [3], b: false, extra: {{nested: 1}}}}
+    - metadata_namespace: kept
+      typed_value: {{\"@type\": {STRING}, value: first}}
+    - metadata_namespace: fs_string
+      filter_state: {{key: envoy.string}}
+    - metadata_namespace: fs_bool
+      filter_state: {{key: envoy.bool}}
+    - metadata_namespace: fs_bytes
+      filter_state: {{key: recorder.fs}}
+    - metadata_namespace: fs_conn
+      filter_state: {{key: recorder.conn}}
+    - metadata_namespace: fs_object
+      filter_state: {{key: recorder.obj}}
+    - metadata_namespace: fs_bool
+      filter_state: {{key: envoy.string}}
+- name: sm_authz
+  typed_config:
+    \"@type\": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+    transport_api_version: V3
+    metadata_context_namespaces: [sm, recorder]
+    typed_metadata_context_namespaces: [kept, fs_string, fs_bool, fs_bytes, fs_conn, fs_object, \
+     route_typed]
+    grpc_service: {{envoy_grpc: {{cluster_name: h2}}, timeout: 0.5s}}
+"
+  );
+  let routes = format!(
+    "route_config:
+  virtual_hosts:
+  - name: sm
+    domains: [\"*\"]
+    routes:
+    - match: {{prefix: /route}}
+      route: {{cluster: backend}}
+      typed_per_filter_config:
+        sm:
+          \"@type\": {CONFIG}
+          metadata:
+          - metadata_namespace: sm
+            allow_overwrite: true
+            value: {{a: two, l: [y], s: {{k2: v2}}}}
+          - metadata_namespace: kept
+            typed_value: {{\"@type\": {STRING}, value: second}}
+          - metadata_namespace: route_typed
+            allow_overwrite: true
+            typed_value: {{\"@type\": type.googleapis.com/google.protobuf.UInt32Value, value: 9}}
+          - metadata_namespace: fs_conn
+            allow_overwrite: true
+            filter_state: {{key: envoy.bool}}
+    - match: {{prefix: /}}
+      route: {{cluster: backend}}
+"
+  );
+  let additions = Additions {
+    filters: filters.leak(),
+    routes: routes.leak(),
+    ..Additions::default()
+  };
+  let get = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  let cases: Vec<Case> = vec![
+    (
+      "set_metadata_sets_namespaces",
+      vec![get("/", ""), get("/", "x-metadata: t\r\n")],
+    ),
+    (
+      "set_metadata_from_the_filter_state",
+      vec![
+        get("/", "x-filter-state: true\r\n"),
+        get("/", "x-filter-state: text\r\n"),
+      ],
+    ),
+    (
+      "set_metadata_of_the_route",
+      vec![
+        get("/route", ""),
+        get("/route", "x-metadata: t\r\nx-filter-state: false\r\n"),
+      ],
+    ),
+  ];
+  vec![(additions, cases)]
 }
 
 /// An HTTP/2 frame.
