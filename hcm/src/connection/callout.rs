@@ -577,19 +577,21 @@ impl Connection {
   }
 
   /// `shouldRetry`'s circuit breaker: gives back what the last retry held and, for another, takes
-  /// the cluster's retries resource.
+  /// the cluster's retries resource. The breaker is asked before `upstream.use_retry`.
   fn gate_callout_retry(c: &mut Callout, status: RetryStatus) -> RetryStatus {
     let Some(r) = c.retry.as_mut() else {
       return status;
     };
     r.lease = None;
-    if !matches!(status, RetryStatus::Yes { .. }) {
+    if !matches!(status, RetryStatus::Yes { .. } | RetryStatus::NoRuntime) {
       return status;
     }
     use crate::downstream::RetryBreaker;
     match crate::downstream::acquire_cluster_retry(c.stats.cluster(), false) {
       RetryBreaker::Closed(lease) => {
-        r.lease = lease;
+        if matches!(status, RetryStatus::Yes { .. }) {
+          r.lease = lease;
+        }
         status
       },
       RetryBreaker::Open => RetryStatus::Overflow,

@@ -574,6 +574,10 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       ],
     ),
     (
+      "retry_budget_refuses_retries",
+      vec![req("/r/budget/fail-first", retries)],
+    ),
+    (
       "no_retry_after_1xx",
       vec![req("/r/policy/1xx-first", retries)],
     ),
@@ -6304,6 +6308,19 @@ fn runtime_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ..Additions::default()
       },
       runtime_cases("runtime_set"),
+    ),
+    (
+      Additions {
+        runtime: "{upstream.use_retry: 0}",
+        ..Additions::default()
+      },
+      vec![(
+        "retry_breaker_before_use_retry",
+        vec![
+          req("/r/budget/fail-first", "Host: retries.example.com\r\n"),
+          req("/r/policy/fail-first", "Host: retries.example.com\r\n"),
+        ],
+      )],
     ),
   ]
 }

@@ -2095,6 +2095,10 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route:
         cluster: backend
         retry_policy: {retry_on: 5xx, num_retries: 2}
+    - match: {prefix: "/r/budget/"}
+      route:
+        cluster: budgeted
+        retry_policy: {retry_on: 5xx, num_retries: 2}
     - match: {prefix: "/r/typed/"}
       route:
         cluster: backend
@@ -6262,6 +6266,16 @@ static_resources:
       thresholds: [{{max_requests: 2}}]
     load_assignment:
       cluster_name: limited
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: budgeted
+    type: STATIC
+    circuit_breakers:
+      thresholds: [{{retry_budget: {{budget_percent: {{value: 0}}, min_retry_concurrency: 0}}}}]
+    load_assignment:
+      cluster_name: budgeted
       endpoints:
       - lb_endpoints:
         - endpoint:

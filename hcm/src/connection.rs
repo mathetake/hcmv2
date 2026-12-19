@@ -16745,6 +16745,30 @@ mod tests {
           "backend:time@1"
         ]
       );
+
+      // The circuit breaker is asked before `upstream.use_retry`: an open one overflows a retry
+      // that the runtime turns down, and a closed one is not held for it.
+      use crate::runtime::tests::{with_values, Value};
+      for open in [true, false] {
+        let (mut c, _) = connection_with_routes(Behavior::Pass, retry_routes("5xx", |_| {}));
+        let mut d = crate::downstream::tests::FakeConnection::default();
+        if open {
+          d.open_retry_breakers.push("backend".to_string());
+        }
+        let held = d.retries_held.clone();
+        let charged_all = with_values(&[("upstream.use_retry", Value::Int(0))], || {
+          crate::downstream::scoped(&mut d, || {
+            send(&mut c, GET, 1);
+            charged(&c.on_upstream_data(1, UNAVAILABLE, false))
+          })
+        });
+        assert_eq!(held.load(Ordering::SeqCst), 0);
+        assert_eq!(
+          charged_all.contains(&"backend:RetryOverflow".to_string()),
+          open,
+          "{charged_all:?}"
+        );
+      }
     }
 
     #[test]

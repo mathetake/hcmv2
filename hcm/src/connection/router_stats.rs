@@ -303,13 +303,14 @@ impl Connection {
 
   /// `RetryStateImpl::shouldRetry`'s circuit breaker: gives back what the previous retry held and,
   /// for a retry, takes the cluster's retries resource, which the request holds until it ends or is
-  /// retried again.
+  /// retried again. The breaker is asked before `upstream.use_retry`, so a retry that the runtime
+  /// turns down still overflows an open one.
   pub(super) fn gate_retry(&mut self, status: RetryStatus) -> RetryStatus {
     let Some(stream) = self.stream.as_mut() else {
       return status;
     };
     stream.retry_lease = None;
-    if !matches!(status, RetryStatus::Yes { .. }) {
+    if !matches!(status, RetryStatus::Yes { .. } | RetryStatus::NoRuntime) {
       return status;
     }
     let Some((selected, cluster)) = stream.forwarded.as_ref() else {
@@ -319,7 +320,9 @@ impl Connection {
     use crate::downstream::RetryBreaker;
     match crate::downstream::acquire_cluster_retry(cluster, high_priority) {
       RetryBreaker::Closed(lease) => {
-        stream.retry_lease = lease;
+        if matches!(status, RetryStatus::Yes { .. }) {
+          stream.retry_lease = lease;
+        }
         status
       },
       RetryBreaker::Open => RetryStatus::Overflow,
