@@ -12645,6 +12645,28 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     (Additions::default(), response_flood_cases()),
     (
       Additions {
+        router: "reject_connect_request_early_data: true",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "connect_early_data_rejected",
+          vec![Step::new(
+            b"CONNECT echo.connect-any.example.com:443 HTTP/1.1\r\nX-Route: 1\r\n\r\nearly",
+          )],
+        ),
+        (
+          "connect_data_after_the_response_kept",
+          vec![
+            Step::new(b"CONNECT echo.connect-any.example.com:443 HTTP/1.1\r\nX-Route: 1\r\n\r\n")
+              .wait(Duration::from_millis(100)),
+            raw("late"),
+          ],
+        ),
+      ],
+    ),
+    (
+      Additions {
         filters: format!(
           "- {{name: envoy.filters.http.lua, typed_config: {{\"@type\": \
            type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua, default_source_code: \

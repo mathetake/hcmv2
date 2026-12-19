@@ -4047,6 +4047,28 @@ impl Connection {
           mut data,
           end_stream,
         } => {
+          // `isEarlyConnectData`: a `CONNECT` request's data before its response started.
+          if self
+            .shared
+            .settings
+            .router
+            .reject_connect_request_early_data
+            && !data.is_empty()
+            && !stream.chain.response_started()
+            && stream
+              .chain
+              .state()
+              .request_headers
+              .as_ref()
+              .is_some_and(upgrade::is_connect)
+          {
+            stream.upstream_response_done = true;
+            let reply = router_reply_with(400, Vec::new(), Vec::new(), "early_connect_data");
+            stream.chain.state_mut().request_local_reply(reply);
+            let out = stream.chain.poll();
+            self.apply(out);
+            continue;
+          }
           stream.request_sent |= end_stream;
           if !self.shadows.is_empty() {
             shadow_write = Some((data.share(), end_stream, None));

@@ -444,6 +444,9 @@ pub struct RouterSettings {
   pub upstream_log_on_stream: bool,
   /// `upstream_log_flush_interval`, or 0.
   pub upstream_log_flush_interval_ms: u64,
+  /// `reject_connect_request_early_data`: a `CONNECT` request's data before the response is
+  /// answered `400`.
+  pub reject_connect_request_early_data: bool,
 }
 
 /// The headers `strict_check_headers` can name.

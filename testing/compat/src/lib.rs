@@ -1870,6 +1870,8 @@ pub struct Additions<'a> {
   pub routes: &'a str,
   /// More `http_filters` of both HCMs, just before the router, each a YAML block sequence item.
   pub filters: &'a str,
+  /// More fields of both routers, `envoy.extensions.filters.http.router.v3.Router`, as YAML.
+  pub router: &'a str,
   /// More `access_log` entries of both HCMs, each a YAML block sequence item. `ACCESS_LOG` in
   /// them is the path of the listener's access logs without its extension; what they write to
   /// `ACCESS_LOG.more.log` is read with the other logs. `RECORDER_MODULE` is the recorder module
@@ -5093,11 +5095,13 @@ fn hcm_yaml(
     scoped,
     routes,
     filters,
+    router,
     access_logs,
     plain,
     sds,
     ..
   } = additions;
+  let router: String = router.lines().map(|l| format!("\n    {l}")).collect();
   let sds_path = format!("{access_log}.sds.yaml");
   match sds {
     Sds::None => {},
@@ -5126,7 +5130,7 @@ http_filters:
 {filters}
 - name: envoy.filters.http.router
   typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"#
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router{router}"#
     );
     let pad = " ".repeat(indent);
     return yaml
@@ -5913,7 +5917,7 @@ http_filters:
 {filters}
 - name: envoy.filters.http.router
   typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router{router}
     strict_check_headers: [x-envoy-retry-on, x-envoy-max-retries]
     upstream_log:
     - name: upstream

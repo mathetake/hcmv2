@@ -385,6 +385,10 @@ impl Config {
         strict_check_headers: strict_check_headers(&router)?,
         upstream_log_on_stream: upstream_log_options.flush_upstream_log_on_upstream_stream,
         upstream_log_flush_interval_ms,
+        reject_connect_request_early_data: router
+          .reject_connect_request_early_data
+          .as_ref()
+          .is_some_and(|v| v.value),
       },
       headers,
       tracing: tracing(&hcm)?,
@@ -1649,6 +1653,7 @@ mod tests {
         "x-envoy-retry-on".to_string(),
       ];
       r.upstream_http_filters = vec![router()];
+      r.reject_connect_request_early_data = Some(with(|v: &mut BoolValue| v.value = true));
       r.upstream_log_options = Some(with(|o: &mut UpstreamAccessLogOptions| {
         o.flush_upstream_log_on_upstream_stream = true;
         o.upstream_log_flush_interval = Some(with(|d: &mut ProtoDuration| d.nanos = 1_000_000));
@@ -1665,6 +1670,7 @@ mod tests {
         strict_check_headers: vec![StrictHeader::MaxRetries, StrictHeader::RetryOn],
         upstream_log_on_stream: true,
         upstream_log_flush_interval_ms: 1,
+        reject_connect_request_early_data: true,
       }
     );
     h.http_filters = vec![router_with(with(|r: &mut Router| {
