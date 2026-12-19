@@ -25,7 +25,7 @@ macro_rules! stats {
       /// `http2.rx_reset`, are named there as they are, and the others under the stat prefix.
       pub fn full_name(self, stat_prefix: &str) -> String {
         let name = self.name();
-        if name.starts_with("http2.") {
+        if name.starts_with("http1.") || name.starts_with("http2.") {
           name.to_string()
         } else {
           format!("http.{stat_prefix}.{name}")
@@ -104,6 +104,9 @@ stats! {
   Gauge DownstreamCxHttp1SoftDrain "downstream_cx_http1_soft_drain",
   Histogram DownstreamCxLengthMs "downstream_cx_length_ms",
   Histogram DownstreamRqTime "downstream_rq_time",
+  Counter Http1DroppedHeadersWithUnderscores "http1.dropped_headers_with_underscores",
+  Counter Http1RequestsRejectedWithUnderscoresInHeaders "http1.requests_rejected_with_underscores_in_headers",
+  Counter Http1ObsoleteLineFolding "http1.obsolete_line_folding",
   Counter Http2RxReset "http2.rx_reset",
   Counter Http2TxReset "http2.tx_reset",
   Counter Http2Trailers "http2.trailers",

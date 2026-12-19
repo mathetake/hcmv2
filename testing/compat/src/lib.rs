@@ -63,6 +63,8 @@ const CERTS: &[(&str, &str)] = &[
 /// - `/close`: 200 with `connection: close`, then closes.
 /// - `/extra`: 200 followed by bytes that are not a response.
 /// - `/repeated`: 200 with repeated headers, some of which Envoy keeps inline.
+/// - `/folded`: 200 with a header that goes on in the next lines (`obs-fold`), and
+///   `/folded-trailers` a chunked 200 with such a trailer.
 /// - `/decorated/respond-op`: 200 with an `x-envoy-decorator-operation` of its own.
 /// - `/z/<how>/<n>`: a response with a body of `n` bytes of text and the headers the request's
 ///   `x-z` names, separated by `|`. `<how>` is a list separated by `-`: `chunked` sends the body in
@@ -1089,6 +1091,12 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       "/repeated" => b"HTTP/1.1 200 OK\r\ncache-control: a\r\nset-cookie: s=1\r\nvary: x\r\n\
         Cache-Control: b\r\nset-cookie: t=2\r\nvary: y\r\netag: e1\r\netag: e2\r\nx-r: 1\r\n\
         x-r: 2\r\ncontent-length: 2\r\n\r\nok"
+        .to_vec(),
+      "/folded" => b"HTTP/1.1 200 OK\r\nx-folded: a\r\n  b \r\n\tc\r\nx-after: 1\r\n\
+        content-length: 2\r\n\r\nok"
+        .to_vec(),
+      "/folded-trailers" => b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+        2\r\nok\r\n0\r\nx-trailer: a\r\n b\r\nx-last: 1\r\n\r\n"
         .to_vec(),
       "/decorated/respond-op" => b"HTTP/1.1 200 OK\r\nx-envoy-decorator-operation: upstream-op\r\n\
         content-length: 2\r\n\r\nok"

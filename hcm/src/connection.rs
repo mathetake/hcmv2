@@ -1377,6 +1377,27 @@ impl Connection {
     self.take_actions()
   }
 
+  /// The downstream HTTP/1 codec's `http1.*` stats.
+  fn charge_http1_codec(&mut self) {
+    let counts = self.codec.take_http1_counts();
+    let stats = &self.shared.settings.stats;
+    for (stat, n) in [
+      (
+        Stat::Http1DroppedHeadersWithUnderscores,
+        counts.dropped_headers_with_underscores,
+      ),
+      (
+        Stat::Http1RequestsRejectedWithUnderscoresInHeaders,
+        counts.requests_rejected_with_underscores_in_headers,
+      ),
+      (Stat::Http1ObsoleteLineFolding, counts.obsolete_line_folding),
+    ] {
+      if n > 0 {
+        stats.add(stat, n);
+      }
+    }
+  }
+
   /// The load balancer picked `host` for the upstream connection `id`.
   pub fn on_upstream_host(&mut self, id: UpstreamId, host: impl Into<Arc<UpstreamHost>>) {
     self.on_upstream_host_of(id, host, id);
@@ -2524,6 +2545,7 @@ impl Connection {
     }
     self.settle_held_request();
     self.end_flows();
+    self.charge_http1_codec();
     std::mem::take(&mut self.actions)
   }
 

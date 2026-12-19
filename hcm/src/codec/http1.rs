@@ -52,6 +52,9 @@ pub struct Http1Settings {
   pub stream_error_on_invalid_http_message: bool,
   /// `ignore_http_11_upgrade`: the upgrade protocols that are dropped from requests.
   pub ignore_upgrades: Vec<StringMatcher>,
+  /// `reject_obsolete_line_folding`: a request whose header lines go on in the next (`obs-fold`)
+  /// is answered `400` rather than having them joined.
+  pub reject_obsolete_line_folding: bool,
 }
 
 impl Default for Http1Settings {
@@ -67,6 +70,7 @@ impl Default for Http1Settings {
       preserve_header_key_case: None,
       stream_error_on_invalid_http_message: false,
       ignore_upgrades: Vec::new(),
+      reject_obsolete_line_folding: false,
     }
   }
 }
@@ -359,6 +363,15 @@ fn head_end(before: &[u8], data: &[u8]) -> Option<usize> {
 /// The headers of a request head parsed without allocating, when the limit allows.
 const STACK_HEADERS: usize = 128;
 
+/// The downstream codec's `http1.*` counts since they were last taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Http1Counts {
+  pub dropped_headers_with_underscores: u64,
+  pub requests_rejected_with_underscores_in_headers: u64,
+  /// Requests whose head or trailers had lines that go on in the next (`obs-fold`).
+  pub obsolete_line_folding: u64,
+}
+
 pub struct Http1Server {
   buf: Vec<u8>,
   /// What the connection lends from its read and the codec has not consumed yet, when `buf` is
@@ -381,6 +394,26 @@ pub struct Http1Server {
   response_framing: Framing,
   settings: Http1Settings,
   underscores: UnderscoreAction,
+  counts: Http1Counts,
+  /// How many bytes of line breaks were taken out of the head being read, to join its folded
+  /// lines, if it has any.
+  unfolded: Option<usize>,
+  /// The request being read had folded lines, which were counted.
+  folded: bool,
+}
+
+/// Joins the header lines of the head in `buf` that go on in the lines after them (`obs-fold`),
+/// as Envoy's codec does: the line breaks before those lines are taken out, and their whitespace
+/// stays. Returns how many bytes were taken out.
+fn unfold(buf: &mut Vec<u8>) -> usize {
+  let Some(start_line) = buf.iter().position(|c| *c == b'\n') else {
+    return 0;
+  };
+  let folds = body::folds(buf, start_line + 1);
+  for f in folds.iter().rev() {
+    buf.drain(f.clone());
+  }
+  folds.iter().map(|f| f.len()).sum()
 }
 
 impl Default for Http1Server {
@@ -421,7 +454,15 @@ impl Http1Server {
       response_framing: Framing::None,
       settings: Http1Settings::default(),
       underscores: UnderscoreAction::Allow,
+      counts: Http1Counts::default(),
+      unfolded: None,
+      folded: false,
     }
+  }
+
+  /// The `http1.*` counts since they were last taken.
+  pub fn take_counts(&mut self) -> Http1Counts {
+    std::mem::take(&mut self.counts)
   }
 
   pub fn set_underscore_action(&mut self, action: UnderscoreAction) {
@@ -600,7 +641,7 @@ impl Http1Server {
         }
         // The rest of the head comes with a later read.
         self.settle();
-        if self.buf.len() > self.max_header_bytes {
+        if self.buf.len() + self.unfolded.unwrap_or(0) > self.max_header_bytes {
           return Err(CodecError::HeadersTooLarge("http1.headers_too_large"));
         }
         return Ok(false);
@@ -618,10 +659,23 @@ impl Http1Server {
         }
         return Err(e);
       },
-      Err(_) => return Err(CodecError::BadRequest("http1.codec_error")),
+      Err(_) => {
+        // Header lines that go on in the next are joined, as Envoy's codec joins them.
+        self.settle();
+        let n = unfold(&mut self.buf);
+        if n == 0 {
+          return Err(CodecError::BadRequest("http1.codec_error"));
+        }
+        *self.unfolded.get_or_insert(0) += n;
+        return self.parse_head();
+      },
     };
-    if consumed > self.max_header_bytes {
+    if consumed + self.unfolded.unwrap_or(0) > self.max_header_bytes {
       return Err(CodecError::HeadersTooLarge("http1.headers_too_large"));
+    }
+    self.folded = self.unfolded.is_some();
+    if self.folded {
+      self.counts.obsolete_line_folding += 1;
     }
     let method = req.method.unwrap_or_default().as_bytes();
     let path = req.path.unwrap_or_default().as_bytes();
@@ -630,6 +684,9 @@ impl Http1Server {
       || !request_line::url_is_valid(path, is_connect)
     {
       return Err(CodecError::BadRequest("http1.codec_error"));
+    }
+    if self.folded && self.settings.reject_obsolete_line_folding {
+      return Err(CodecError::BadRequest(body::OBSOLETE_LINE_FOLDING));
     }
 
     let mut wire = HeaderMap::with_capacity(req.headers.len(), consumed);
@@ -640,8 +697,10 @@ impl Http1Server {
     for h in req.headers.iter() {
       if self.underscores != UnderscoreAction::Allow && h.name.contains('_') {
         if self.underscores == UnderscoreAction::Reject {
+          self.counts.requests_rejected_with_underscores_in_headers += 1;
           return Err(CodecError::BadRequest("http1.unexpected_underscore"));
         }
+        self.counts.dropped_headers_with_underscores += 1;
         continue;
       }
       if wire.len() == self.max_headers {
@@ -729,8 +788,10 @@ impl Http1Server {
     let decoder = if upgrade {
       Some(BodyDecoder::raw())
     } else {
-      BodyDecoder::new(framing, self.settings.enable_trailers)
-        .map(|d| d.bounded(self.max_header_bytes, self.max_headers))
+      BodyDecoder::new(framing, self.settings.enable_trailers).map(|d| {
+        d.bounded(self.max_header_bytes, self.max_headers)
+          .rejecting_folds(self.settings.reject_obsolete_line_folding)
+      })
     };
     self.pending.push_back(ServerEvent::Headers {
       stream: id,
@@ -789,7 +850,11 @@ impl Http1Server {
           if self.buf.is_empty() && self.lent.is_empty() {
             return None;
           }
-          match self.parse_head() {
+          let parsed = self.parse_head();
+          if !matches!(parsed, Ok(false)) {
+            self.unfolded = None;
+          }
+          match parsed {
             Ok(true) => continue,
             Ok(false) => return None,
             Err(e) => return self.fail(e),
@@ -869,6 +934,9 @@ impl Http1Server {
     } else {
       decoder.decode(&mut self.buf, eof).map(|e| (e, None))
     };
+    if decoder.take_folded() && !std::mem::replace(&mut self.folded, true) {
+      self.counts.obsolete_line_folding += 1;
+    }
     let (events, n) = decoded?;
     if decoder.is_done() {
       self.state = ServerState::WaitResponse(id);
@@ -1463,7 +1531,15 @@ impl Http1Client {
             },
             // A head of more bytes than a response's may take.
             Ok(_) => return self.fail(CodecError::BadRequest("upstream.codec_error")),
-            Err(_) => return self.fail(CodecError::BadRequest("upstream.codec_error")),
+            Err(_) => {
+              // Header lines that go on in the next are joined, as Envoy's codec joins them.
+              let lent = std::mem::take(&mut self.lent);
+              self.buf.extend_from_slice(lent);
+              if unfold(&mut self.buf) == 0 {
+                return self.fail(CodecError::BadRequest("upstream.codec_error"));
+              }
+              return true;
+            },
           };
           let status = u32::from(resp.code.unwrap_or(0));
           let http11 = resp.version == Some(1);
@@ -4620,6 +4696,7 @@ mod tests {
       preserve_header_key_case: one(rnd, &[None, None, Some(false), Some(true)]),
       stream_error_on_invalid_http_message: rnd().is_multiple_of(2),
       ignore_upgrades: Vec::new(),
+      reject_obsolete_line_folding: rnd().is_multiple_of(4),
     }
   }
 
@@ -4890,5 +4967,185 @@ mod tests {
       responses > 10_000 && bodies > 3000 && ends > 5000 && errors > 3000 && reused > 2000,
       "{responses} {bodies} {ends} {errors} {reused}"
     );
+  }
+
+  fn header_of(events: &[ServerEvent], key: &[u8]) -> Option<Vec<u8>> {
+    events.iter().find_map(|e| match e {
+      ServerEvent::Headers { headers, .. } => headers.get(key).map(<[u8]>::to_vec),
+      _ => None,
+    })
+  }
+
+  #[test]
+  fn folded_header_lines_are_joined() {
+    let (mut s, events) = with(
+      &Http1Settings::default(),
+      b"GET / HTTP/1.1\r\nHost: h\r\nX-Fold: a\r\n  b \r\n\tc\r\nX-Lf: d\n e\n\
+        X-Blank: f\r\n   \r\nX-After: 1\r\n\r\n",
+    );
+    assert_eq!(header_of(&events, b"x-fold").unwrap(), b"a  b \tc");
+    assert_eq!(header_of(&events, b"x-lf").unwrap(), b"d e");
+    assert_eq!(header_of(&events, b"x-blank").unwrap(), b"f");
+    assert_eq!(header_of(&events, b"x-after").unwrap(), b"1");
+    // One count for the request, however many of its lines are folded.
+    assert_eq!(s.take_counts().obsolete_line_folding, 1);
+    assert_eq!(s.take_counts(), Http1Counts::default());
+  }
+
+  #[test]
+  fn a_folded_line_in_a_later_read_is_joined() {
+    let mut s = Http1Server::default();
+    s.dispatch(b"GET / HTTP/1.1\r\nHost: h\r\nX-Fold: a\r\n", false);
+    assert!(drain(&mut s).is_empty());
+    s.settle();
+    s.dispatch(b" b\r\nX-Fold-2: c\r\n", false);
+    assert!(drain(&mut s).is_empty());
+    s.settle();
+    s.dispatch(b"\td\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n", false);
+    let events = drain(&mut s);
+    assert_eq!(header_of(&events, b"x-fold").unwrap(), b"a b");
+    assert_eq!(header_of(&events, b"x-fold-2").unwrap(), b"c\td");
+    assert_eq!(s.take_counts().obsolete_line_folding, 1);
+  }
+
+  #[test]
+  fn folded_lines_count_toward_the_head_limit() {
+    // 37 bytes as they came, 35 once joined.
+    let mut s = Http1Server::new(DEFAULT_MAX_HEADERS, 37);
+    s.dispatch(b"GET / HTTP/1.1\r\nHost: h\r\nX: a\r\n b\r\n\r\n", false);
+    assert!(matches!(&drain(&mut s)[..], [ServerEvent::Headers { .. }]));
+    let mut s = Http1Server::new(DEFAULT_MAX_HEADERS, 36);
+    s.dispatch(b"GET / HTTP/1.1\r\nHost: h\r\nX: a\r\n b\r\n\r\n", false);
+    assert!(matches!(
+      &drain(&mut s)[..],
+      [ServerEvent::Error(CodecError::HeadersTooLarge(
+        "http1.headers_too_large"
+      ))]
+    ));
+  }
+
+  #[test]
+  fn a_line_that_starts_with_whitespace_goes_on_no_header_after_the_request_line() {
+    let (_, events) = with(
+      &Http1Settings::default(),
+      b"GET / HTTP/1.1\r\n X: a\r\nHost: h\r\n\r\n",
+    );
+    assert!(matches!(
+      &events[..],
+      [ServerEvent::Error(CodecError::BadRequest(
+        "http1.codec_error"
+      ))]
+    ));
+  }
+
+  #[test]
+  fn reject_obsolete_line_folding_rejects_folded_heads_and_trailers() {
+    let reject = Http1Settings {
+      reject_obsolete_line_folding: true,
+      enable_trailers: true,
+      ..Default::default()
+    };
+    let (mut s, events) = with(&reject, b"GET / HTTP/1.1\r\nHost: h\r\nX: a\r\n b\r\n\r\n");
+    assert!(matches!(
+      &events[..],
+      [ServerEvent::Error(CodecError::BadRequest(
+        "http1.obsolete_line_folding"
+      ))]
+    ));
+    assert_eq!(s.take_counts().obsolete_line_folding, 1);
+    // A bad method fails the request first.
+    let (_, events) = with(&reject, b"G@T / HTTP/1.1\r\nHost: h\r\nX: a\r\n b\r\n\r\n");
+    assert!(matches!(
+      &events[..],
+      [ServerEvent::Error(CodecError::BadRequest(
+        "http1.codec_error"
+      ))]
+    ));
+    let (mut s, events) = with(
+      &reject,
+      b"POST / HTTP/1.1\r\nHost: h\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\
+        x-t: a\r\n b\r\n\r\n",
+    );
+    assert!(
+      matches!(
+        events.last(),
+        Some(ServerEvent::Error(CodecError::BadRequest(
+          "http1.obsolete_line_folding"
+        )))
+      ),
+      "{events:?}"
+    );
+    assert_eq!(s.take_counts().obsolete_line_folding, 1);
+  }
+
+  #[test]
+  fn folded_trailers_are_joined_and_counted_once_with_the_head() {
+    let keep = Http1Settings {
+      enable_trailers: true,
+      ..Default::default()
+    };
+    let (mut s, events) = with(
+      &keep,
+      b"POST / HTTP/1.1\r\nHost: h\r\nX: a\r\n b\r\ntransfer-encoding: chunked\r\n\r\n\
+        2\r\nhi\r\n0\r\nx-t: c\r\n d\r\nx-u: e\r\n\r\n",
+    );
+    let trailers = events
+      .iter()
+      .find_map(|e| match e {
+        ServerEvent::Trailers { trailers, .. } => Some(keys(trailers)),
+        _ => None,
+      })
+      .unwrap();
+    assert_eq!(trailers, ["x-t=c d", "x-u=e"]);
+    assert_eq!(s.take_counts().obsolete_line_folding, 1);
+  }
+
+  #[test]
+  fn underscores_are_counted() {
+    let mut s = Http1Server::default();
+    s.set_underscore_action(UnderscoreAction::Drop);
+    s.dispatch(
+      b"GET / HTTP/1.1\r\nHost: h\r\nX_A: 1\r\nX_B: 2\r\n\r\n",
+      false,
+    );
+    drain(&mut s);
+    assert_eq!(s.take_counts().dropped_headers_with_underscores, 2);
+    let mut s = Http1Server::default();
+    s.set_underscore_action(UnderscoreAction::Reject);
+    s.dispatch(b"GET / HTTP/1.1\r\nHost: h\r\nX_A: 1\r\n\r\n", false);
+    drain(&mut s);
+    assert_eq!(
+      s.take_counts()
+        .requests_rejected_with_underscores_in_headers,
+      1
+    );
+  }
+
+  #[test]
+  fn folded_response_lines_are_joined() {
+    let mut c = Http1Client::default();
+    request(
+      &mut c,
+      &[(":method", "GET"), (":path", "/"), (":authority", "h")],
+      true,
+    );
+    c.dispatch(b"HTTP/1.1 200 OK\r\nx-f: a\r\n", false);
+    assert!(drain_client(&mut c).is_empty());
+    c.dispatch(b"  b\r\nx-g: c\n\td\r\ncontent-length: 2\r\n\r\nok", false);
+    let events = drain_client(&mut c);
+    let Some(ClientEvent::Headers { headers, .. }) = events.first() else {
+      panic!("{events:?}");
+    };
+    assert_eq!(headers.get(b"x-f").unwrap(), b"a  b");
+    assert_eq!(headers.get(b"x-g").unwrap(), b"c\td");
+    let body: Vec<u8> = events
+      .iter()
+      .filter_map(|e| match e {
+        ClientEvent::Data { data, .. } => Some(data.to_vec()),
+        _ => None,
+      })
+      .flatten()
+      .collect();
+    assert_eq!(body, b"ok");
   }
 }

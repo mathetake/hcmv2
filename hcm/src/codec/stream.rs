@@ -113,6 +113,14 @@ impl DownstreamCodec {
     }
   }
 
+  /// The HTTP/1 codec's `http1.*` counts since they were last taken.
+  pub fn take_http1_counts(&mut self) -> crate::codec::http1::Http1Counts {
+    match self {
+      DownstreamCodec::Http1(c) => c.take_counts(),
+      DownstreamCodec::Stream(_) => Default::default(),
+    }
+  }
+
   /// The read the codec was dispatched is going away: what the codec keeps of it is copied.
   pub fn settle(&mut self) {
     if let DownstreamCodec::Http1(c) = self {

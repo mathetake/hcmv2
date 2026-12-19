@@ -5,6 +5,7 @@ use crate::body::Body;
 use crate::headers::HeaderMap;
 use smallvec::SmallVec;
 use std::io::Write;
+use std::ops::Range;
 
 /// How many trailers are read without a list of their own.
 const STACK_TRAILERS: usize = 100;
@@ -55,6 +56,8 @@ enum State {
 
 /// The details Envoy's HTTP/1 codec gives most malformed messages.
 const CODEC_ERROR: &str = "http1.codec_error";
+/// The details of a message rejected for a line that goes on the one before it.
+pub const OBSOLETE_LINE_FOLDING: &str = "http1.obsolete_line_folding";
 
 #[derive(Debug)]
 pub struct BodyDecoder {
@@ -73,6 +76,10 @@ pub struct BodyDecoder {
   max_trailer_bytes: usize,
   /// The most trailers there may be when they are kept: as many as a head may have headers.
   max_trailers: usize,
+  /// `reject_obsolete_line_folding`: trailers whose lines go on in the next fail the message.
+  reject_folds: bool,
+  /// The trailers had lines that go on in the next (`obs-fold`), which were joined.
+  folded: bool,
 }
 
 impl BodyDecoder {
@@ -95,6 +102,8 @@ impl BodyDecoder {
       end_with_data: false,
       max_trailer_bytes: usize::MAX,
       max_trailers: usize::MAX,
+      reject_folds: false,
+      folded: false,
     })
   }
 
@@ -104,6 +113,18 @@ impl BodyDecoder {
     self.max_trailer_bytes = bytes;
     self.max_trailers = count;
     self
+  }
+
+  /// Trailers whose lines go on in the next (`obs-fold`) fail the message with
+  /// `http1.obsolete_line_folding`, rather than being joined.
+  pub fn rejecting_folds(mut self, reject: bool) -> Self {
+    self.reject_folds = reject;
+    self
+  }
+
+  /// Whether the trailers had lines that go on in the next. Asking forgets it.
+  pub fn take_folded(&mut self) -> bool {
+    std::mem::take(&mut self.folded)
   }
 
   /// A TCP upstream's bytes, which end with the connection, as `TcpUpstream::onUpstreamData` hands
@@ -128,6 +149,8 @@ impl BodyDecoder {
       end_with_data: false,
       max_trailer_bytes: usize::MAX,
       max_trailers: usize::MAX,
+      reject_folds: false,
+      folded: false,
     }
   }
 
@@ -328,27 +351,43 @@ impl BodyDecoder {
             },
           },
           ChunkState::Trailers => {
+            // Lines that go on in the next are joined, as Envoy's codec joins them.
+            let folds = folds(rest, 0);
+            let joined;
+            let block = if folds.is_empty() {
+              rest
+            } else {
+              self.folded = true;
+              joined = unfolded(rest, &folds);
+              &joined[..]
+            };
+            let removed: usize = folds.iter().map(|f| f.len()).sum();
             let mut stack = [httparse::EMPTY_HEADER; STACK_TRAILERS];
             let mut heap;
-            let mut parsed = httparse::parse_headers(rest, &mut stack);
+            let mut parsed = httparse::parse_headers(block, &mut stack);
             if parsed == Err(httparse::Error::TooManyHeaders) {
-              let lines = rest.iter().filter(|&&b| b == b'\n').count();
+              let lines = block.iter().filter(|&&b| b == b'\n').count();
               heap = vec![httparse::EMPTY_HEADER; lines];
-              parsed = httparse::parse_headers(rest, &mut heap);
+              parsed = httparse::parse_headers(block, &mut heap);
             }
             // As Envoy's parser, which reads the trailers to their end before it reads each: they
             // are too many bytes before they are too many, and those that are not kept are not
             // counted.
             let too_large = CodecError::HeadersTooLarge("http1.headers_too_large");
             let error = match parsed {
-              Ok(httparse::Status::Complete((n, _))) if n > self.max_trailer_bytes => too_large,
+              Ok(httparse::Status::Complete((n, _))) if n + removed > self.max_trailer_bytes => {
+                too_large
+              },
+              Ok(httparse::Status::Complete(_)) if removed > 0 && self.reject_folds => {
+                CodecError::BadRequest(OBSOLETE_LINE_FOLDING)
+              },
               Ok(httparse::Status::Complete((_, parsed)))
                 if self.keep_trailers && parsed.len() > self.max_trailers =>
               {
                 CodecError::HeadersTooLarge("http1.too_many_headers")
               },
               Ok(httparse::Status::Complete((n, parsed))) => {
-                consumed += n;
+                consumed += n + removed;
                 if self.keep_trailers && !parsed.is_empty() {
                   let mut map = HeaderMap::new();
                   for h in parsed {
@@ -451,6 +490,47 @@ impl BodyDecoder {
 pub type BodyEvents = SmallVec<[BodyEvent; 2]>;
 
 /// The body bytes one decode found, and how much of its input they and their framing took.
+/// The line breaks in a head or trailers before the lines that go on a header's value
+/// (`obs-fold`: a line that starts with a space or a tab), from the line that starts at `from` to
+/// the empty line that ends them, or as far as they have come.
+pub fn folds(block: &[u8], from: usize) -> SmallVec<[Range<usize>; 2]> {
+  let mut folds = SmallVec::new();
+  let mut line = from;
+  // Whether a header's line comes before, which a line that starts with whitespace goes on.
+  let mut header = false;
+  while let Some(&first) = block.get(line) {
+    if header && (first == b' ' || first == b'\t') {
+      let lf = line - 1;
+      let start = if lf > 0 && block[lf - 1] == b'\r' {
+        lf - 1
+      } else {
+        lf
+      };
+      folds.push(start .. line);
+    } else if first == b'\n' || (first == b'\r' && block.get(line + 1) == Some(&b'\n')) {
+      break;
+    }
+    header = true;
+    match block[line ..].iter().position(|c| *c == b'\n') {
+      Some(n) => line += n + 1,
+      None => break,
+    }
+  }
+  folds
+}
+
+/// `block` without the line breaks of `folds`.
+fn unfolded(block: &[u8], folds: &[Range<usize>]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(block.len());
+  let mut at = 0;
+  for f in folds {
+    out.extend_from_slice(&block[at .. f.start]);
+    at = f.end;
+  }
+  out.extend_from_slice(&block[at ..]);
+  out
+}
+
 struct Scan {
   ranges: SmallVec<[(usize, usize); 2]>,
   consumed: usize,

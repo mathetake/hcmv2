@@ -421,7 +421,12 @@ impl Config {
       access_log: hcm.access_log.clone(),
       upstream_log: router.upstream_log.clone(),
       upgrade_upstream_logs,
-      http1: http1_settings(&hcm)?,
+      http1: Http1Settings {
+        // Newer than the generated types: `http_protocol_options` (8) is read for it as it was
+        // sent.
+        reject_obsolete_line_folding: wrapped_bool(&bytes, &[8, 12]).unwrap_or(false),
+        ..http1_settings(&hcm)?
+      },
       http2: http2_settings(&hcm)?,
       codec_type,
       proxy_100_continue: hcm.proxy_100_continue,
@@ -1063,6 +1068,7 @@ fn http1_settings(hcm: &HttpConnectionManager) -> Result<Http1Settings, String> 
       _ => None,
     },
     ignore_upgrades,
+    reject_obsolete_line_folding: false,
   })
 }
 
@@ -1468,6 +1474,56 @@ fn unsupported_fields(mut hcm: HttpConnectionManager) -> Vec<&'static str> {
     .collect()
 }
 
+/// The value of the `google.protobuf.BoolValue` that the field numbers of `path` lead to in a
+/// serialized message, if it is set, as protobuf decodes it: the occurrences of a message merge,
+/// and the last value is the one that counts.
+fn wrapped_bool(message: &[u8], path: &[u32]) -> Option<bool> {
+  let Some((&number, rest)) = path.split_first() else {
+    let value = raw_fields(message, 1).filter_map(|(wire_type, v)| match wire_type {
+      prost::encoding::WireType::Varint => prost::encoding::decode_varint(&mut &v[..]).ok(),
+      _ => None,
+    });
+    return value.last().map(|v| v != 0);
+  };
+  let mut found = None;
+  for (wire_type, field) in raw_fields(message, number) {
+    if wire_type == prost::encoding::WireType::LengthDelimited {
+      found = wrapped_bool(field, rest).or(found);
+    }
+  }
+  found
+}
+
+/// The fields of `number` in a serialized message, in order, with their wire types: the payload of
+/// a length-delimited one, and the bytes of the others.
+fn raw_fields(
+  mut buf: &[u8],
+  number: u32,
+) -> impl Iterator<Item = (prost::encoding::WireType, &[u8])> {
+  std::iter::from_fn(move || {
+    while !buf.is_empty() {
+      let key = prost::encoding::decode_varint(&mut buf).ok()?;
+      let wire_type = prost::encoding::WireType::try_from(key & 7).ok()?;
+      let n = (key >> 3) as u32;
+      let start = buf;
+      if wire_type == prost::encoding::WireType::LengthDelimited {
+        let len = usize::try_from(prost::encoding::decode_varint(&mut buf).ok()?).ok()?;
+        let payload = buf.get(.. len)?;
+        buf = &buf[len ..];
+        if n == number {
+          return Some((wire_type, payload));
+        }
+        continue;
+      }
+      prost::encoding::skip_field(wire_type, n, &mut buf, Default::default()).ok()?;
+      if n == number {
+        return Some((wire_type, &start[.. start.len() - buf.len()]));
+      }
+    }
+    None
+  })
+}
+
 /// The field numbers in a serialized message, in order.
 fn field_numbers(mut buf: &[u8]) -> Vec<u32> {
   let mut numbers = Vec::new();
@@ -1651,6 +1707,30 @@ mod tests {
 
   fn parse(hcm: &HttpConnectionManager) -> Result<Config, String> {
     Config::parse(&hcm.encode_to_vec(), &LocalNode::default())
+  }
+
+  #[test]
+  fn reject_obsolete_line_folding_is_read_from_the_bytes() {
+    let hcm = base();
+    let bytes = |extra: &[u8]| {
+      let mut b = hcm.encode_to_vec();
+      b.extend_from_slice(extra);
+      Config::parse(&b, &LocalNode::default()).unwrap().http1
+    };
+    // `http_protocol_options` (8) with `reject_obsolete_line_folding` (12) set, as protobuf
+    // writes it.
+    let on = [0x42, 0x04, 0x62, 0x02, 0x08, 0x01];
+    let off = [0x42, 0x04, 0x62, 0x02, 0x08, 0x00];
+    let unset = [0x42, 0x02, 0x62, 0x00];
+    assert!(!bytes(&[]).reject_obsolete_line_folding);
+    assert!(bytes(&on).reject_obsolete_line_folding);
+    assert!(!bytes(&off).reject_obsolete_line_folding);
+    assert!(bytes(&[&on[..], &unset[..]].concat()).reject_obsolete_line_folding);
+    assert!(!bytes(&[&on[..], &off[..]].concat()).reject_obsolete_line_folding);
+    // Other options of the message are still read.
+    let trailers = [0x42, 0x06, 0x28, 0x01, 0x62, 0x02, 0x08, 0x01];
+    let s = bytes(&trailers);
+    assert!(s.reject_obsolete_line_folding && s.enable_trailers);
   }
 
   #[test]
@@ -1944,6 +2024,7 @@ mod tests {
         preserve_header_key_case: None,
         stream_error_on_invalid_http_message: false,
         ignore_upgrades: Vec::new(),
+        reject_obsolete_line_folding: false,
       }
     );
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);

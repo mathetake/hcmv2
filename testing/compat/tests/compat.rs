@@ -85,6 +85,7 @@ fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i
       || name.contains(".ratelimit.")
   });
   stats.extend(envoy.stats("vhost."));
+  stats.extend(envoy.stats("http1."));
   // Which library Envoy's codec uses means nothing to HCM v2's.
   stats.extend(
     envoy
@@ -12446,6 +12447,69 @@ forward_client_cert_matcher:
 
 /// Cases that need connection-wide settings of their own, each group run with its
 /// `common_http_protocol_options` entries added.
+/// Header lines that go on in the next (`obs-fold`), in requests and responses, which both HCMs
+/// join unless `reject_obsolete_line_folding` asks them to answer `400`.
+fn folded_cases() -> Vec<Case> {
+  // A piece of a request, which the next read goes on.
+  let piece = |send: &[u8]| Step {
+    responses: 0,
+    wait: Duration::from_millis(100),
+    ..Step::new(send)
+  };
+  vec![
+    (
+      "folded_request_headers",
+      vec![
+        Step::new(
+          b"GET /echo HTTP/1.1\r\nHost: example.com\r\nX-Fold: a\r\n  b \r\n\tc\r\n\
+            X-After: 1\r\n\r\n",
+        ),
+        Step::new(b"GET /echo HTTP/1.1\r\nHost: example.com\r\nX-Fold: a\n b\n\r\n"),
+        Step::new(b"GET /echo HTTP/1.1\r\nHost: example.com\r\nX-Fold: a\r\n   \r\n\r\n"),
+      ],
+    ),
+    (
+      "folded_request_header_in_pieces",
+      vec![
+        piece(b"GET /echo HTTP/1.1\r\nHost: example.com\r\nX-Fold: a\r\n"),
+        piece(b" b\r\nX-Fold-2: c\r\n"),
+        Step::new(b"\td\r\n\r\n"),
+      ],
+    ),
+    (
+      "folded_host",
+      vec![Step::new(
+        b"GET /echo HTTP/1.1\r\nHost: example.com\r\n .other\r\n\r\n",
+      )],
+    ),
+    (
+      "folded_line_first",
+      vec![Step::new(
+        b"GET /echo HTTP/1.1\r\n X-Fold: a\r\nHost: example.com\r\n\r\n",
+      )],
+    ),
+    (
+      "folded_request_trailers",
+      vec![Step::new(
+        b"POST /echo HTTP/1.1\r\nHost: example.com\r\ntransfer-encoding: chunked\r\n\r\n\
+          2\r\nhi\r\n0\r\nx-t: a\r\n b\r\n\r\n",
+      )],
+    ),
+    ("folded_response_headers", vec![get("/folded")]),
+    ("folded_response_trailers", vec![get("/folded-trailers")]),
+    (
+      "folded_requests_pipelined",
+      vec![Step {
+        responses: 2,
+        ..Step::new(
+          b"GET /echo HTTP/1.1\r\nHost: example.com\r\nX-Fold: a\r\n b\r\n\r\n\
+            GET /echo HTTP/1.1\r\nHost: example.com\r\nX-Fold: c\r\n d\r\n\r\n",
+        )
+      }],
+    ),
+  ]
+}
+
 fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let common = |common| Additions {
     common,
@@ -12508,6 +12572,34 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       vec![(
         "headers_with_underscores_rejected",
         vec![req("/", "Host: example.com\r\nx_under: 1\r\n")],
+      )],
+    ),
+    (Additions::default(), folded_cases()),
+    (
+      Additions {
+        hcm: "http_protocol_options:\n  reject_obsolete_line_folding: true\n  enable_trailers: \
+              true",
+        ..Additions::default()
+      },
+      folded_cases()
+        .into_iter()
+        .map(|(name, steps)| {
+          let name: &'static str = format!("{name}_rejected").leak();
+          (name, steps)
+        })
+        .collect(),
+    ),
+    (
+      Additions {
+        hcm: "http_protocol_options:\n  enable_trailers: true",
+        ..Additions::default()
+      },
+      vec![(
+        "folded_request_trailers_kept",
+        vec![Step::new(
+          b"POST /echo HTTP/1.1\r\nHost: example.com\r\ntransfer-encoding: chunked\r\n\r\n\
+            2\r\nhi\r\n0\r\nx-t: a\r\n b\r\n\r\n",
+        )],
       )],
     ),
     (
