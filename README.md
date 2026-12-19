@@ -190,7 +190,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | Health check | `envoy.filters.http.health_check` | |
 | JWT authentication | `envoy.filters.http.jwt_authn` | |
 | Local rate limit | `envoy.filters.http.local_ratelimit` | |
-| Lua | `envoy.filters.http.lua` | LuaJIT; not `importPublicKey`, `verifySignature` or `stats` |
+| Lua | `envoy.filters.http.lua` | LuaJIT; not `stats` |
 | OAuth2 | `envoy.filters.http.oauth2` | AES-256-GCM cookies only; not `PRIVATE_KEY_JWT` |
 | Rate limit | `envoy.filters.http.ratelimit` | An Envoy gRPC rate limit service |
 | RBAC | `envoy.filters.http.rbac` | |
