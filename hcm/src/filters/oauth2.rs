@@ -58,6 +58,11 @@ const MAX_TOKEN_COOKIE_CHUNKS: usize = 16;
 const CHUNK_SUFFIX_SIZE: usize = 3;
 /// What an encrypted token starts with.
 const GCM_PREFIX: &str = "gcm.";
+/// The entries of a multi-entry `token_secret` of a `PRIVATE_KEY_JWT` client.
+const PRIVATE_KEY_ENTRY: &str = "private_key";
+const KEY_ID_ENTRY: &str = "key_id";
+const ASSERTION_TYPE: &str =
+  "client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer";
 /// The characters a form value of the token request has percent-encoded besides the controls.
 const FORM_RESERVED: &[u8] = b":/=&?+";
 
@@ -184,6 +189,14 @@ enum AuthType {
   UrlEncodedBody,
   BasicAuth,
   TlsClientAuth,
+  PrivateKeyJwt,
+}
+
+/// How a `PRIVATE_KEY_JWT` client signs its assertions.
+struct JwtAssertion {
+  algorithm: assertion::Algorithm,
+  lifetime: u64,
+  audience: String,
 }
 
 /// `QueryParamsMulti`: the parameters by name, each with its values in order.
@@ -247,6 +260,7 @@ pub struct Config {
   signout_path: StringMatcher,
   /// `None` for `TLS_CLIENT_AUTH`.
   client_secret: Option<Arc<GenericSecret>>,
+  jwt: JwtAssertion,
   hmac_secret: Arc<GenericSecret>,
   stats: Stats,
   encoded_resources: String,
@@ -512,9 +526,7 @@ impl Config {
       Ok(AuthTypeProto::UrlEncodedBody) => AuthType::UrlEncodedBody,
       Ok(AuthTypeProto::BasicAuth) => AuthType::BasicAuth,
       Ok(AuthTypeProto::TlsClientAuth) => AuthType::TlsClientAuth,
-      Ok(AuthTypeProto::PrivateKeyJwt) => {
-        return Err("OAuth2 filter: PRIVATE_KEY_JWT is not supported".to_string())
-      },
+      Ok(AuthTypeProto::PrivateKeyJwt) => AuthType::PrivateKeyJwt,
       _ => {
         return Err(invalid(
           M,
@@ -522,6 +534,53 @@ impl Config {
           "value must be one of the defined enum values",
         ))
       },
+    };
+    let jwt = {
+      use proto::private_key_jwt_config::SigningAlgorithm as A;
+      let p = c.private_key_jwt_config.clone().unwrap_or_default();
+      let e = |field: &str, reason: &str| {
+        embedded(
+          M,
+          "PrivateKeyJwtConfig",
+          invalid("PrivateKeyJwtConfig", field, reason),
+        )
+      };
+      let algorithm = match A::try_from(p.signing_algorithm) {
+        Ok(A::Rs256) => assertion::Algorithm::Rs256,
+        Ok(A::Rs384) => assertion::Algorithm::Rs384,
+        Ok(A::Rs512) => assertion::Algorithm::Rs512,
+        Ok(A::Es256) => assertion::Algorithm::Es256,
+        Ok(A::Es384) => assertion::Algorithm::Es384,
+        Ok(A::Es512) if auth_type == AuthType::PrivateKeyJwt => {
+          return Err("OAuth2 filter: signing_algorithm ES512 is not supported".to_string())
+        },
+        Ok(_) => assertion::Algorithm::Rs256,
+        Err(_) => {
+          return Err(e(
+            "SigningAlgorithm",
+            "value must be one of the defined enum values",
+          ))
+        },
+      };
+      let lifetime = match &p.assertion_lifetime {
+        None => 60,
+        Some(d) if d.seconds >= 1 => d.seconds as u64,
+        Some(_) => {
+          return Err(e(
+            "AssertionLifetime",
+            "value must be greater than or equal to 1s",
+          ))
+        },
+      };
+      JwtAssertion {
+        algorithm,
+        lifetime,
+        audience: if p.assertion_audience.is_empty() {
+          token_uri.clone()
+        } else {
+          p.assertion_audience
+        },
+      }
     };
     let configs = c.cookie_configs.clone().unwrap_or_default();
     for (field, cookie) in [
@@ -694,7 +753,7 @@ impl Config {
     };
     // The secrets last, as nothing else can fail.
     let client_secret = match (&credentials.token_secret, auth_type) {
-      (Some(s), AuthType::UrlEncodedBody | AuthType::BasicAuth) => Some(
+      (Some(s), AuthType::UrlEncodedBody | AuthType::BasicAuth | AuthType::PrivateKeyJwt) => Some(
         crate::secret::subscribe(s)
           .ok_or_else(|| "invalid token secret configuration".to_string())?,
       ),
@@ -720,6 +779,7 @@ impl Config {
       redirect_path,
       signout_path,
       client_secret,
+      jwt,
       hmac_secret,
       stats: Stats::new(&c.stat_prefix, define),
       encoded_resources: c
@@ -757,6 +817,7 @@ impl Config {
     !hmac_secret.is_empty()
       && match &self.client_secret {
         None => self.auth_type == AuthType::TlsClientAuth,
+        Some(_) if self.auth_type == AuthType::PrivateKeyJwt => !private_key(self).is_empty(),
         Some(s) => !s.get().secret.is_empty(),
       }
   }
@@ -1498,7 +1559,14 @@ impl Filter {
     }
     if !redirect_from_server {
       if c.use_refresh_token && !validator.refresh.is_empty() {
-        let body = self.refresh_body(c, &validator.refresh);
+        let assertion = match self.client_assertion(c, &*cb) {
+          Ok(a) => a,
+          Err(e) => {
+            self.unauthorized(cb, c, format!("Failed to obtain client credential: {e}"));
+            return HeadersStatus::StopIteration;
+          },
+        };
+        let body = self.refresh_body(c, &validator.refresh, &assertion);
         return self.request_tokens(cb, c, Flow::RefreshToken, body);
       }
       if self.should_allow_failed(c, h) {
@@ -1558,7 +1626,14 @@ impl Filter {
         return HeadersStatus::StopIteration;
       },
     };
-    let body = self.access_token_body(c, &result.code, &redirect_uri, &code_verifier);
+    let assertion = match self.client_assertion(c, &*cb) {
+      Ok(a) => a,
+      Err(e) => {
+        self.unauthorized(cb, c, format!("Failed to obtain client credential: {e}"));
+        return HeadersStatus::StopIteration;
+      },
+    };
+    let body = self.access_token_body(c, &result.code, &redirect_uri, &code_verifier, &assertion);
     self.request_tokens(cb, c, Flow::AccessToken, body)
   }
 
@@ -1795,6 +1870,33 @@ impl Filter {
     cb.send_response(ResponseFrame::Headers(response, true, SIGN_OUT));
   }
 
+  /// `getClientCredential`: the signed assertion of a `PRIVATE_KEY_JWT` client, and nothing for
+  /// the others, whose secret goes in the request as it is.
+  fn client_assertion(&self, c: &Config, cb: &dyn FilterCallbacks) -> Result<String, String> {
+    if c.auth_type != AuthType::PrivateKeyJwt {
+      return Ok(String::new());
+    }
+    let mut id = [0u8; 16];
+    id[.. 8].copy_from_slice(&(c.random)().to_le_bytes());
+    id[8 ..].copy_from_slice(&(c.random)().to_le_bytes());
+    let jti = uuid::Builder::from_random_bytes(id).into_uuid().to_string();
+    let key_id = c
+      .client_secret
+      .as_ref()
+      .and_then(|s| s.get().secrets.get(KEY_ID_ENTRY).cloned())
+      .unwrap_or_default();
+    assertion::create(
+      &c.client_id,
+      &c.jwt.audience,
+      &private_key(c),
+      c.jwt.algorithm,
+      c.jwt.lifetime,
+      now_ms(cb) / 1000,
+      &jti,
+      &key_id,
+    )
+  }
+
   /// The form of a token request for the authorization code.
   fn access_token_body(
     &self,
@@ -1802,6 +1904,7 @@ impl Filter {
     code: &str,
     redirect_uri: &str,
     code_verifier: &[u8],
+    assertion: &str,
   ) -> String {
     let redirect_uri = percent_encode(redirect_uri.as_bytes(), FORM_RESERVED);
     let verifier = lossy(code_verifier);
@@ -1821,11 +1924,17 @@ impl Filter {
          code_verifier={verifier}",
         percent_encode(c.client_id.as_bytes(), FORM_RESERVED),
       ),
+      AuthType::PrivateKeyJwt => format!(
+        "grant_type=authorization_code&code={code}&client_id={}&{ASSERTION_TYPE}&\
+         client_assertion={}&redirect_uri={redirect_uri}&code_verifier={verifier}",
+        percent_encode(c.client_id.as_bytes(), FORM_RESERVED),
+        percent_encode(assertion.as_bytes(), FORM_RESERVED),
+      ),
     }
   }
 
   /// The form of a token request with the refresh token.
-  fn refresh_body(&self, c: &Config, refresh_token: &[u8]) -> String {
+  fn refresh_body(&self, c: &Config, refresh_token: &[u8], assertion: &str) -> String {
     let refresh_token = percent_encode(refresh_token, FORM_RESERVED);
     match c.auth_type {
       AuthType::UrlEncodedBody => format!(
@@ -1837,6 +1946,12 @@ impl Filter {
       AuthType::TlsClientAuth => format!(
         "grant_type=refresh_token&refresh_token={refresh_token}&client_id={}",
         percent_encode(c.client_id.as_bytes(), FORM_RESERVED),
+      ),
+      AuthType::PrivateKeyJwt => format!(
+        "grant_type=refresh_token&refresh_token={refresh_token}&client_id={}&{ASSERTION_TYPE}&\
+         client_assertion={}",
+        percent_encode(c.client_id.as_bytes(), FORM_RESERVED),
+        percent_encode(assertion.as_bytes(), FORM_RESERVED),
       ),
     }
   }
@@ -2220,6 +2335,24 @@ impl Filter {
   }
 }
 
+/// `SDSSecretReader::privateKey`: a single-value secret, else the `private_key` entry of a
+/// multi-entry one.
+fn private_key(c: &Config) -> Vec<u8> {
+  let Some(s) = &c.client_secret else {
+    return Vec::new();
+  };
+  let value = s.get();
+  if value.secret.is_empty() {
+    value
+      .secrets
+      .get(PRIVATE_KEY_ENTRY)
+      .cloned()
+      .unwrap_or_default()
+  } else {
+    value.secret.clone()
+  }
+}
+
 /// The secret of the client, empty when it is not known.
 fn client_secret(c: &Config) -> Vec<u8> {
   c.client_secret
@@ -2580,5 +2713,6 @@ pub fn new_route_config(config: &[u8]) -> Result<RouteConfig, String> {
   Ok(Arc::new(Config::new(c, Counter::define)?))
 }
 
+mod assertion;
 #[cfg(test)]
 mod tests;

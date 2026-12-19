@@ -1,5 +1,6 @@
 #!/bin/sh
-# Makes the compat suite's test CA, and the proxy's and the client's certificates it signs.
+# Makes the compat suite's test CA, and the proxy's and the client's certificates it signs, and
+# the keys OAuth2 clients sign their assertions with.
 set -eu
 cd "$(dirname "$0")"
 key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$1"; }
@@ -24,3 +25,5 @@ sign client "/O=hcmv2 compat/CN=client" \
 IP:10.1.2.3, IP:2001:db8::1, email:client@example.com, \
 otherName:1.3.6.1.4.1.311.20.2.3;UTF8:client@example.com, otherName:1.2.3.4;INTEGER:42" clientAuth
 rm ca.csr server.csr client.csr x.cnf
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out oauth2_rsa.pem
+openssl ecparam -name prime256v1 -genkey -noout -out oauth2_ec.pem

@@ -7106,6 +7106,126 @@ fn mask_aws_signature(line: &str) -> String {
   out
 }
 
+/// The test keys the OAuth2 cases of `PRIVATE_KEY_JWT` clients sign their assertions with: a
+/// 2048-bit RSA key in PKCS #8, and a P-256 key as an `EC PRIVATE KEY`.
+pub const OAUTH2_RSA_KEY: &str = include_str!("../certs/oauth2_rsa.pem");
+pub const OAUTH2_EC_KEY: &str = include_str!("../certs/oauth2_ec.pem");
+/// The DER of a PEM block.
+fn pem_der(pem: &str) -> Vec<u8> {
+  let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+  decode_std(&b64)
+}
+
+/// The public keys of the test keys: the RSA key's `RSAPublicKey`, and the EC key's point, which
+/// ends its `ECPrivateKey`.
+fn oauth2_public_keys() -> &'static (Vec<u8>, Vec<u8>) {
+  use ring::signature::KeyPair;
+  static KEYS: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+  KEYS.get_or_init(|| {
+    let rsa = ring::signature::RsaKeyPair::from_pkcs8(&pem_der(OAUTH2_RSA_KEY)).unwrap();
+    let ec = pem_der(OAUTH2_EC_KEY);
+    (
+      rsa.public_key().as_ref().to_vec(),
+      ec[ec.len() - 65 ..].to_vec(),
+    )
+  })
+}
+
+/// What an OAuth2 client assertion in `line` has of the second it is made in, and of the random
+/// numbers it has: its header and claims, with its times relative to the claim of when it was
+/// issued, and that issued now; whether its ID is a version 4 UUID; and which test key signed it.
+fn mask_client_assertion(line: &str) -> String {
+  use base64::Engine;
+  use ring::signature::{self, UnparsedPublicKey};
+  const MARKER: &str = "client_assertion=";
+  let Some(at) = line.find(MARKER) else {
+    return line.to_string();
+  };
+  let start = at + MARKER.len();
+  let end = line[start ..].find('&').map_or(line.len(), |i| start + i);
+  let jwt = &line[start .. end];
+  let decode = |s: &str| {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+      .decode(s)
+      .ok()
+  };
+  let masked = (|| {
+    let (signed, sig) = jwt.rsplit_once('.')?;
+    let (header, payload) = signed.split_once('.')?;
+    let header = String::from_utf8(decode(header)?).ok()?;
+    let mut payload = String::from_utf8(decode(payload)?).ok()?;
+    let sig = decode(sig)?;
+    let number = |payload: &str, name: &str| -> Option<(usize, usize, i64)> {
+      let key = format!("\"{name}\":");
+      let start = payload.find(&key)? + key.len();
+      let len = payload[start ..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+      Some((
+        start,
+        start + len,
+        payload[start .. start + len].parse().ok()?,
+      ))
+    };
+    let iat = number(&payload, "iat")?.2;
+    let now = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .ok()?
+      .as_secs() as i64;
+    for (name, text) in [
+      ("exp", None),
+      ("nbf", None),
+      (
+        "iat",
+        Some(
+          if (now - iat).abs() <= 60 {
+            "now"
+          } else {
+            "not now"
+          },
+        ),
+      ),
+    ] {
+      let (from, to, value) = number(&payload, name)?;
+      let text = text.map_or_else(|| format!("iat+{}", value - iat), str::to_string);
+      payload.replace_range(from .. to, &text);
+    }
+    let key = "\"jti\":\"";
+    let from = payload.find(key)? + key.len();
+    let to = from + payload[from ..].find('"')?;
+    let jti = &payload[from .. to];
+    let v4 = jti.len() == 36 && jti.as_bytes()[14] == b'4';
+    payload.replace_range(from .. to, if v4 { "uuid4" } else { "not a uuid4" });
+    let (rsa, ec) = oauth2_public_keys();
+    let verified = |alg: &'static dyn signature::VerificationAlgorithm, key: &[u8]| {
+      UnparsedPublicKey::new(alg, key)
+        .verify(signed.as_bytes(), &sig)
+        .is_ok()
+    };
+    let by = if verified(&signature::RSA_PKCS1_2048_8192_SHA256, rsa)
+      || verified(&signature::RSA_PKCS1_2048_8192_SHA384, rsa)
+      || verified(&signature::RSA_PKCS1_2048_8192_SHA512, rsa)
+    {
+      "the RSA key"
+    } else if verified(&signature::ECDSA_P256_SHA256_FIXED, ec) {
+      "the EC key"
+    } else {
+      "no test key"
+    };
+    Some(format!("{header}.{payload}.<signed by {by}>"))
+  })()
+  .unwrap_or_else(|| "<not a JWT>".to_string());
+  format!("{}{masked}{}", &line[.. start], &line[end ..])
+}
+
+fn decode_std(b64: &str) -> Vec<u8> {
+  use base64::Engine;
+  base64::engine::general_purpose::STANDARD
+    .decode(b64)
+    .unwrap_or_default()
+}
+
 pub fn normalize_request(raw: &[u8]) -> String {
   let text = String::from_utf8_lossy(raw);
   let mut lines: Vec<&str> = text.split("\r\n").collect();
@@ -7143,7 +7263,7 @@ pub fn normalize_request(raw: &[u8]) -> String {
   lines
     .into_iter()
     .map(|line| {
-      let line = &mask_aws_signature(line);
+      let line = &mask_client_assertion(&mask_aws_signature(line));
       let lower = line.to_ascii_lowercase();
       if lower.starts_with("x-request-id:") {
         let value = line["x-request-id:".len() ..].trim();

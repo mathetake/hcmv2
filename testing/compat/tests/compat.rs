@@ -16529,6 +16529,30 @@ fn oauth2_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
               envoy.reloadable_features.oauth2_legacy_cbc_decrypt_compat: false}",
     ..Additions::default()
   };
+  // `PRIVATE_KEY_JWT` clients that refresh their tokens, whose token secret is `secret` of
+  // `jwt_secrets`: the RSA key, the EC key with its ID, or no key.
+  let jwt_config = |secret: &str, fields: &str| {
+    format!(
+      "{{token_endpoint: {{cluster: backend, uri: \"http://backend/oauth/token\", timeout: 3s}}, \
+       authorization_endpoint: \"https://auth.example.com/oauth/authorize\", redirect_uri: \
+       \"%REQ(:scheme)%://%REQ(:authority)%/callback\", redirect_path_matcher: {{path: {{exact: \
+       /callback}}}}, signout_path: {{path: {{exact: /signout}}}}, credentials: {{client_id: \
+       the-client, token_secret: {{name: {secret}}}, hmac_secret: {{name: oauth_hmac}}}}, \
+       auth_type: PRIVATE_KEY_JWT, use_refresh_token: true, forward_bearer_token: true, \
+       stat_prefix: o, {fields}}}"
+    )
+  };
+  let jwt_secrets: &'static str = format!(
+    "{SECRETS}\n  - name: jwt_rsa\n    generic_secret: {{secret: {{inline_string: \
+     {OAUTH2_RSA_KEY:?}}}}}\n  - name: jwt_ec\n    generic_secret: {{secrets: {{private_key: \
+     {{inline_string: {OAUTH2_EC_KEY:?}}}, key_id: {{inline_string: k1}}}}}}\n  - name: \
+     jwt_bad\n    generic_secret: {{secret: {{inline_string: \"not a key\"}}}}"
+  )
+  .leak();
+  let jwt_additions = |config: String| Additions {
+    secrets: jwt_secrets,
+    ..additions(filter(config))
+  };
   // Envoy's filter puts the cookies it changes in an order that differs from run to run.
   let host = &format!("Host: example.com\r\n{OAUTH2_COOKIE_ORDER}: 1\r\n");
   let at = |path: &str, headers: &str| req(path, &format!("{host}{headers}"));
@@ -16754,6 +16778,60 @@ fn oauth2_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
           get("/original"),
           with_cookies("/signout", "__Secure-Bearer_chunks=3; __Secure-Bearer_0=a"),
         ],
+      )],
+    ),
+    (
+      jwt_additions(jwt_config("jwt_rsa", "")),
+      vec![(
+        "oauth2_private_key_jwt_with_an_rsa_key",
+        vec![
+          callback(&code, &flow_cookies()),
+          with_cookies("/x", &oauth2::session(1000, "the-refresh")),
+        ],
+      )],
+    ),
+    (
+      jwt_additions(jwt_config(
+        "jwt_rsa",
+        "private_key_jwt_config: {signing_algorithm: RS512}, ",
+      )),
+      vec![(
+        "oauth2_private_key_jwt_with_rs512",
+        vec![callback(&code, &flow_cookies())],
+      )],
+    ),
+    (
+      jwt_additions(jwt_config(
+        "jwt_ec",
+        "private_key_jwt_config: {signing_algorithm: ES256, assertion_lifetime: 30.5s, \
+         assertion_audience: \"https://issuer.example.com\"}, ",
+      )),
+      vec![(
+        "oauth2_private_key_jwt_with_an_ec_key_and_its_id",
+        vec![
+          callback(&code, &flow_cookies()),
+          with_cookies("/x", &oauth2::session(1000, "the-refresh")),
+        ],
+      )],
+    ),
+    (
+      jwt_additions(jwt_config("jwt_bad", "")),
+      vec![(
+        "oauth2_private_key_jwt_with_a_secret_that_is_no_key",
+        vec![
+          callback(&code, &flow_cookies()),
+          with_cookies("/x", &oauth2::session(1000, "the-refresh")),
+        ],
+      )],
+    ),
+    (
+      jwt_additions(jwt_config(
+        "jwt_ec",
+        "private_key_jwt_config: {signing_algorithm: RS384}, ",
+      )),
+      vec![(
+        "oauth2_private_key_jwt_with_a_key_of_another_type",
+        vec![callback(&code, &flow_cookies())],
       )],
     ),
     (

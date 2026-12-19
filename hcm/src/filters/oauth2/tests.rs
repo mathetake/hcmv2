@@ -1027,7 +1027,7 @@ fn the_route_configuration_replaces_the_filters() {
 
 #[test]
 fn configurations_that_are_not_valid() {
-  let error = |f: fn(&mut OAuth2Config)| {
+  let error = |f: &dyn Fn(&mut OAuth2Config)| {
     let mut env = FakeConfigEnv::default();
     scoped(&mut env, || {
       Config::new(&config(f), |name| CTX.counter(name)).err()
@@ -1035,33 +1035,227 @@ fn configurations_that_are_not_valid() {
     .unwrap()
   };
   assert_eq!(
-    error(|c| c.credentials.as_mut().unwrap().token_secret = None),
+    error(&|c| c.credentials.as_mut().unwrap().token_secret = None),
     "token_secret is required when auth_type is not TLS_CLIENT_AUTH"
   );
   assert_eq!(
-    error(|c| {
+    error(&|c| {
       c.end_session_endpoint = "https://a/logout".to_string();
       c.auth_scopes = vec!["user".to_string()];
     }),
     "OAuth2 filter: end session endpoint is only supported for OpenID Connect."
   );
   assert_eq!(
-    error(|c| c.preserve_authorization_header = true),
+    error(&|c| c.preserve_authorization_header = true),
     "invalid OAuth2 configuration: at most one of forward_bearer_token, \
      preserve_authorization_header, or forward_id_token (when forwarding the ID token on the \
      Authorization header) may be set, as they all use the Authorization header"
   );
   assert_eq!(
-    error(|c| c.authorization_endpoint = "not a url".to_string()),
+    error(&|c| c.authorization_endpoint = "not a url".to_string()),
     "OAuth2 filter: invalid authorization endpoint URL 'not a url' in config."
   );
   assert_eq!(
-    error(|c| c.credentials.as_mut().unwrap().token_secret = sds("unknown")),
+    error(&|c| c.credentials.as_mut().unwrap().token_secret = sds("unknown")),
     "invalid token secret configuration"
   );
+  let jwt = |f: fn(&mut proto::PrivateKeyJwtConfig)| {
+    error(&|c| {
+      c.auth_type = AuthTypeProto::PrivateKeyJwt as i32;
+      c.private_key_jwt_config = Some(with(f));
+    })
+  };
   assert_eq!(
-    error(|c| c.auth_type = AuthTypeProto::PrivateKeyJwt as i32),
-    "OAuth2 filter: PRIVATE_KEY_JWT is not supported"
+    jwt(|j| j.signing_algorithm = 9),
+    "Proto constraint validation failed (OAuth2ConfigValidationError.PrivateKeyJwtConfig: \
+     embedded message failed validation | caused by \
+     PrivateKeyJwtConfigValidationError.SigningAlgorithm: value must be one of the defined enum \
+     values)"
+  );
+  assert_eq!(
+    jwt(|j| j.assertion_lifetime = Some(with(|d: &mut Duration| d.nanos = 999_999_999))),
+    "Proto constraint validation failed (OAuth2ConfigValidationError.PrivateKeyJwtConfig: \
+     embedded message failed validation | caused by \
+     PrivateKeyJwtConfigValidationError.AssertionLifetime: value must be greater than or equal to \
+     1s)"
+  );
+  assert_eq!(
+    jwt(|j| j.signing_algorithm = proto::private_key_jwt_config::SigningAlgorithm::Es512 as i32),
+    "OAuth2 filter: signing_algorithm ES512 is not supported"
+  );
+}
+
+/// A multi-entry generic secret of `entries`.
+fn generic_secrets(entries: &[(&str, &[u8])]) -> Vec<u8> {
+  with(|s: &mut tls::GenericSecret| {
+    for (name, value) in entries {
+      s.secrets.insert(
+        name.to_string(),
+        with(|d: &mut DataSource| d.specifier = Some(Specifier::InlineBytes(value.to_vec()))),
+      );
+    }
+  })
+  .encode_to_vec()
+}
+
+/// The filter of a `PRIVATE_KEY_JWT` client with `f`, whose token secret is `client_secret`.
+fn private_key_jwt(client_secret: &[u8], f: impl FnOnce(&mut OAuth2Config)) -> Harness {
+  let h = Harness::without_secrets(config(|c| {
+    c.auth_type = AuthTypeProto::PrivateKeyJwt as i32;
+    f(c);
+  }));
+  for (name, secret) in &h.env.secrets {
+    let value = if name == "hmac" {
+      generic_secret(HMAC_SECRET)
+    } else {
+      client_secret.to_vec()
+    };
+    assert!(secret.update(&value));
+  }
+  h
+}
+
+/// A P-256 key in PEM, and its public point.
+fn ec_key() -> (Vec<u8>, Vec<u8>) {
+  use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING as ALG};
+  let rng = ring::rand::SystemRandom::new();
+  let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ALG, &rng).unwrap();
+  let pair = EcdsaKeyPair::from_pkcs8(&ALG, pkcs8.as_ref(), &rng).unwrap();
+  let pem = format!(
+    "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+    base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref())
+  );
+  (pem.into_bytes(), pair.public_key().as_ref().to_vec())
+}
+
+/// The header and claims of the assertion in a token request's form, whose signature `public`
+/// verifies.
+fn assertion_of(form: &str, public: &[u8]) -> (String, String) {
+  use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
+  let jwt = form
+    .split('&')
+    .find_map(|p| p.strip_prefix("client_assertion="))
+    .unwrap();
+  let (signed, sig) = jwt.rsplit_once('.').unwrap();
+  let decode = |s: &str| {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+      .decode(s)
+      .unwrap()
+  };
+  UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, public)
+    .verify(signed.as_bytes(), &decode(sig))
+    .unwrap();
+  let (header, payload) = signed.split_once('.').unwrap();
+  (
+    String::from_utf8(decode(header)).unwrap(),
+    String::from_utf8(decode(payload)).unwrap(),
+  )
+}
+
+#[test]
+fn private_key_jwt_clients_send_a_signed_assertion() {
+  let (pem, public) = ec_key();
+  let secret = generic_secrets(&[("private_key", &pem), ("key_id", b"k1")]);
+  let mut h = private_key_jwt(&secret, |c| {
+    c.private_key_jwt_config = Some(with(|j: &mut proto::PrivateKeyJwtConfig| {
+      j.signing_algorithm = proto::private_key_jwt_config::SigningAlgorithm::Es256 as i32;
+      j.assertion_lifetime = Some(with(|d: &mut Duration| {
+        d.seconds = 30;
+        d.nanos = 500_000_000;
+      }));
+    }))
+  });
+  let verifier = encrypt(
+    CODE_VERIFIER.as_bytes(),
+    HMAC_SECRET.as_bytes(),
+    fixed_random,
+  );
+  let request = callback(&verifier);
+  let (outcome, ..) = h.run(&borrowed(&request));
+  let Outcome::Callout(HeadersStatus::StopAllIterationAndBuffer, form) = outcome else {
+    panic!("{outcome:?}");
+  };
+  let (before, after) = form.split_once("&client_assertion=").unwrap();
+  assert_eq!(
+    before,
+    "grant_type=authorization_code&code=123&client_id=1&client_assertion_type=urn%3Aietf%3Aparams%\
+     3Aoauth%3Aclient-assertion-type%3Ajwt-bearer"
+  );
+  assert!(after.ends_with(&format!(
+    "&redirect_uri=https%3A%2F%2Ftraffic.example.com%2F_oauth&code_verifier={CODE_VERIFIER}"
+  )));
+  let (header, claims) = assertion_of(&form, &public);
+  assert_eq!(header, r#"{"alg":"ES256","typ":"JWT","kid":"k1"}"#);
+  // The token endpoint is the audience; the ID is a version 4 UUID of the random numbers.
+  assert_eq!(
+    claims,
+    r#"{"iss":"1","sub":"1","aud":"auth.example.com/_oauth","exp":1030,"iat":1000,"nbf":1000,"jti":"15cd5b07-0000-4000-95cd-5b0700000000"}"#
+  );
+}
+
+#[test]
+fn private_key_jwt_refreshes_with_an_assertion_or_fails() {
+  let (pem, public) = ec_key();
+  let refreshing = |c: &mut OAuth2Config| {
+    c.use_refresh_token = Some(with(|b: &mut BoolValue| b.value = true));
+    c.private_key_jwt_config = Some(with(|j: &mut proto::PrivateKeyJwtConfig| {
+      j.signing_algorithm = proto::private_key_jwt_config::SigningAlgorithm::Es256 as i32;
+      j.assertion_audience = "https://issuer".to_string();
+    }));
+  };
+  let cookie = session(NOW_S - 1, "old", "", "the-refresh");
+  let request = [
+    (":path", "/p"),
+    (":authority", "traffic.example.com"),
+    (":scheme", "https"),
+    ("cookie", cookie.as_str()),
+  ];
+  // A single-value secret is the key.
+  let mut h = private_key_jwt(&generic_secrets(&[]), refreshing);
+  for (name, secret) in &h.env.secrets {
+    if name != "hmac" {
+      assert!(secret.update(
+        &with(|s: &mut tls::GenericSecret| {
+          s.secret = Some(with(|d: &mut DataSource| {
+            d.specifier = Some(Specifier::InlineBytes(pem.clone()))
+          }))
+        })
+        .encode_to_vec()
+      ));
+    }
+  }
+  let (outcome, ..) = h.run(&request);
+  let Outcome::Callout(HeadersStatus::StopAllIterationAndWatermark, form) = outcome else {
+    panic!("{outcome:?}");
+  };
+  assert!(form.starts_with(
+    "grant_type=refresh_token&refresh_token=the-refresh&client_id=1&client_assertion_type="
+  ));
+  let (header, claims) = assertion_of(&form, &public);
+  assert_eq!(header, r#"{"alg":"ES256","typ":"JWT"}"#);
+  assert!(claims.contains(r#""aud":"https://issuer","exp":1060,"#));
+  // A key of another type fails the request.
+  let mut h = private_key_jwt(
+    &generic_secrets(&[("private_key", b"not a key")]),
+    refreshing,
+  );
+  let (outcome, counted, ..) = h.run(&request);
+  assert_eq!(
+    outcome,
+    Outcome::Reply(
+      401,
+      "Failed to obtain client credential: Failed to parse private key PEM for JWT signing"
+        .to_string(),
+      Vec::new()
+    )
+  );
+  assert_eq!(counted, ["oauth_failure"]);
+  // Without the key, the secrets are not there yet.
+  let mut h = private_key_jwt(&generic_secrets(&[("key_id", b"k")]), refreshing);
+  let (outcome, ..) = h.run(&request);
+  assert_eq!(
+    outcome,
+    Outcome::Reply(503, "OAuth2 secrets are not ready".to_string(), Vec::new())
   );
 }
 
