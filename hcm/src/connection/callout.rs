@@ -1318,7 +1318,8 @@ impl Connection {
   }
 
   /// Lets go of a try's connection: unless `gone`, it is released if `reusable` and closed
-  /// otherwise.
+  /// otherwise. An HTTP/2 one resets a stream that is not over and goes back to the pool, as the
+  /// async client's stream does.
   fn release_callout_connection(
     &mut self,
     id: UpstreamId,
@@ -1327,7 +1328,7 @@ impl Connection {
     client: &mut UpstreamCodec,
   ) {
     if gone {
-    } else if reusable && client.is_http2() {
+    } else if client.is_http2() {
       self.park(id, client);
     } else {
       self.actions.push(

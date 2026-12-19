@@ -1584,19 +1584,22 @@ impl Http2Client {
   /// The stream ended well, and the connection can take another.
   pub fn reusable(&mut self) -> bool {
     let (done, failed) = self.ended();
-    if !done || failed {
-      return false;
-    }
+    done && !failed && self.can_take_another()
+  }
+
+  /// The session is alive and can open another stream.
+  fn can_take_another(&self) -> bool {
     self.core.as_ref().is_some_and(|core| {
       let core = core.borrow();
       core.alive() && core.opened < MAX_STREAMS_PER_CONNECTION
     })
   }
 
-  /// Gives the session for the connection's next stream once its stream ended well, with what the
-  /// codec still has to write in `out`.
+  /// Gives the session for the connection's next stream, with what the codec still has to write in
+  /// `out`. A stream that is not over is reset, as Envoy's codec resets the stream of a try that
+  /// ends early and keeps its connection in the pool.
   pub fn park(&mut self, out: &mut Body) -> Option<Http2Session> {
-    if !self.reusable() {
+    if !self.can_take_another() {
       return None;
     }
     let core = self.core.take()?;
@@ -2257,16 +2260,29 @@ mod tests {
     assert!(session.can_open());
   }
 
+  /// Envoy's codec resets the stream of a try that ends early, and the connection stays in the
+  /// pool.
   #[test]
-  fn a_stream_failed_or_not_over_is_not_parked() {
+  fn a_stream_not_over_is_reset_as_its_session_is_parked() {
     let (mut c, _) = started("GET", true, &[]);
-    assert!(c.park(&mut Body::default()).is_none());
+    let mut out = Body::default();
+    assert!(c.park(&mut out).is_some());
+    let mut bytes = Vec::new();
+    out.write_to(&mut bytes);
+    assert_eq!(rst(&bytes), Some((1, CANCEL)));
+
+    // A stream the upstream reset needs no reset of its own.
+    let (mut c, _) = started("GET", true, &[]);
     c.dispatch(&u32_frame(RST_STREAM, 1, 2), false);
     assert_eq!(
       events(&mut c),
       [ClientEvent::Error(CodecError::RemoteReset)]
     );
-    assert!(c.park(&mut Body::default()).is_none());
+    let mut out = Body::default();
+    assert!(c.park(&mut out).is_some());
+    let mut bytes = Vec::new();
+    out.write_to(&mut bytes);
+    assert_eq!(rst(&bytes), None);
   }
 
   #[test]

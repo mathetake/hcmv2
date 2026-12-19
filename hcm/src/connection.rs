@@ -1956,7 +1956,7 @@ impl Connection {
       };
       if self.stream.is_none() {
         // A response with no request in flight; the upstream connection is out of sync.
-        self.finish_upstream(false);
+        self.close_upstream();
         break;
       }
       let now = self.shared.env.monotonic_nanos();
@@ -2273,7 +2273,7 @@ impl Connection {
         self.log_try(AccessLogType::UpstreamEnd);
       }
       if handshake_failed {
-        self.finish_upstream(false);
+        self.close_upstream();
       }
       if self.stream.is_none() {
         self.pump();
@@ -2820,6 +2820,16 @@ impl Connection {
   /// Lets go of the upstream connection after a stream: returns it to the pool if it can carry
   /// another request, closes it otherwise.
   fn finish_upstream(&mut self, reusable: bool) {
+    self.let_go_upstream(reusable, false);
+  }
+
+  /// Closes the upstream connection after a stream, even one whose HTTP/2 session could carry
+  /// another.
+  fn close_upstream(&mut self) {
+    self.let_go_upstream(false, true);
+  }
+
+  fn let_go_upstream(&mut self, reusable: bool, close: bool) {
     if let Some(id) = self.upstream.id() {
       self.disarm(Timer::UpstreamDuration(id));
       self.disarm(Timer::UpstreamLog(id));
@@ -2828,7 +2838,8 @@ impl Connection {
     match std::mem::replace(&mut self.upstream, Upstream::None) {
       Upstream::None => {},
       Upstream::Connecting { id, .. } => self.actions.push(Action::UpstreamClose(id)),
-      Upstream::Ready { id } if reusable && self.client.is_http2() => {
+      // An HTTP/2 try that ends early resets its stream, and the connection goes on.
+      Upstream::Ready { id } if !close && self.client.is_http2() => {
         let mut client = std::mem::take(&mut self.client);
         self.park(id, &mut client);
       },
@@ -24256,7 +24267,7 @@ content-length: 10
     }
 
     #[test]
-    fn a_callout_the_http2_upstream_resets_is_not_pooled() {
+    fn a_callout_the_http2_upstream_resets_keeps_its_connection() {
       let mut d = auth_http2();
       let (mut c, log, mut server) = calling_out_to_http2(&mut d);
       events(&mut server);
@@ -24264,9 +24275,9 @@ content-length: 10
       let t = text(&crate::downstream::scoped(&mut d, || {
         c.on_upstream_data(1, &server.take_output(), false)
       }));
-      assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
-      assert!(!t.iter().any(|t| t.starts_with("PARK")), "{t:?}");
-      assert!(c.take_parked(1).is_none());
+      assert!(t.contains(&"PARK1".to_string()), "{t:?}");
+      assert!(!t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+      assert!(c.take_parked(1).is_some());
       assert!(
         log.lock().unwrap().iter().any(|l| l
           == "callout_done(1, 503 upstream connect error or disconnect/reset before headers. \
@@ -24353,7 +24364,7 @@ content-length: 10
     }
 
     #[test]
-    fn a_reset_stream_closes_its_connection() {
+    fn a_reset_stream_keeps_its_connection() {
       let (mut c, _) = connection(Behavior::Pass);
       let mut d = http2_backend();
       let mut server = forward(&mut c, &mut d, GET);
@@ -24363,8 +24374,40 @@ content-length: 10
         c.on_upstream_data(1, &server.take_output(), false)
       });
       let t = text(&a);
-      assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
-      assert!(!t.iter().any(|t| t.starts_with("PARK")), "{t:?}");
+      assert!(t.contains(&"PARK1".to_string()), "{t:?}");
+      assert!(!t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+    }
+
+    /// A try that ends before its response resets its stream, and its connection goes back to the
+    /// pool, as Envoy's router resets the upstream stream of a local reply.
+    #[test]
+    fn a_local_reply_resets_the_stream_and_keeps_its_connection() {
+      let (mut c, _) = connection(Behavior::Control);
+      let mut d = http2_backend();
+      let mut server = forward(
+        &mut c,
+        &mut d,
+        b"GET / HTTP/1.1\r\nhost: h\r\nx-reply-on-response: 400\r\n\r\n",
+      );
+      assert_eq!(events(&mut server).len(), 1);
+      server.encode_headers(1, &headers(&[(":status", "200")]), false);
+      let a = crate::downstream::scoped(&mut d, || {
+        c.on_upstream_data(1, &server.take_output(), false)
+      });
+      let t = text(&a);
+      assert!(
+        t.iter()
+          .any(|t| t.starts_with("DOWN:HTTP/1.1 400 Bad Request\r\n")),
+        "{t:?}"
+      );
+      assert!(t.contains(&"PARK1".to_string()), "{t:?}");
+      server.dispatch(&upstream_bytes(&a, 1), false);
+      assert!(
+        events(&mut server)
+          .iter()
+          .any(|e| matches!(e, Http2Event::Reset { stream: 1, .. })),
+        "the stream is reset"
+      );
     }
 
     #[test]
@@ -24496,7 +24539,7 @@ content-length: 10
       bytes.extend_from_slice(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 7]);
       let a = crate::downstream::scoped(&mut d, || c.on_upstream_data(1, &bytes, false));
       let t = text(&a);
-      assert!(t.contains(&"UPCLOSE1".to_string()), "{t:?}");
+      assert!(t.contains(&"PARK1".to_string()), "{t:?}");
       assert!(!t.concat().contains("DOWN:"), "{t:?}");
     }
   }
