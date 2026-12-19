@@ -24556,11 +24556,12 @@ content-length: 10
         [
           Http2Event::Headers {
             stream: 1,
+            // In the order of the request's map, as Envoy's codec sends them.
             headers: headers(&[
-              (":method", "POST"),
-              (":scheme", "http"),
               (":authority", "h"),
               (":path", "/a?b=1"),
+              (":method", "POST"),
+              (":scheme", "http"),
               ("content-length", "2"),
               ("x-a", "1"),
               ("x-forwarded-proto", "http"),
@@ -25014,9 +25015,9 @@ content-length: 10
           stream: 1,
           headers: headers(&[
             (":method", "GET"),
-            (":scheme", "http"),
             (":authority", "auth"),
             (":path", "/check"),
+            (":scheme", "http"),
             ("x-envoy-internal", "true"),
           ]),
           end_stream: true,

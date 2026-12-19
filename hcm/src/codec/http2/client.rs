@@ -483,8 +483,8 @@ fn kept_event_queues() -> usize {
 }
 
 impl Core {
-  /// A connection, which begins with the preface and the client's `SETTINGS`, as `h2`'s client
-  /// with these settings does.
+  /// A connection, which begins with the preface and the client's `SETTINGS`, as Envoy's codec
+  /// begins one with these settings.
   fn new(settings: &Http2Settings) -> Self {
     let mut core = Self {
       read: Read::Head,
@@ -529,11 +529,13 @@ impl Core {
       watermarked: 0,
     };
     core.wire.out.extend_from_slice(PREFACE);
+    // `sendSettingsHelper`: push off, then the named parameters, in its order.
     let params = [
       (0x2u16, 0),
-      (0x4, settings.initial_stream_window_size),
       (0x1, settings.hpack_table_size),
-      (0x6, settings.max_header_list_size),
+      (0x8, 0),
+      (0x3, settings.max_concurrent_streams),
+      (0x4, settings.initial_stream_window_size),
     ];
     core.wire.head(params.len() * 6, SETTINGS, 0, 0);
     for (id, value) in params {
@@ -853,13 +855,30 @@ impl Core {
     headers: &HeaderMap,
     end_stream: bool,
   ) {
+    let value = |name: &[u8]| -> Option<&[u8]> {
+      match name {
+        b":method" => Some(&pseudo.method),
+        b":scheme" => Some(&pseudo.scheme),
+        b":authority" => pseudo.authority.as_deref(),
+        b":path" => Some(&pseudo.path),
+        _ => None,
+      }
+    };
+    // In the order the request has them, as Envoy's codec sends its header map, and then any it
+    // does not have.
     let mut fields: smallvec::SmallVec<[(&[u8], &[u8]); 4]> = smallvec::SmallVec::new();
-    fields.push((b":method", &pseudo.method));
-    fields.push((b":scheme", &pseudo.scheme));
-    if let Some(a) = &pseudo.authority {
-      fields.push((b":authority", a));
+    let names = headers
+      .iter()
+      .map(|(k, _)| k)
+      .filter(|k| k.first() == Some(&b':'))
+      .chain([&b":method"[..], b":scheme", b":authority", b":path"]);
+    for name in names {
+      if let Some(v) = value(name) {
+        if !fields.iter().any(|(k, _)| *k == name) {
+          fields.push((name, v));
+        }
+      }
     }
-    fields.push((b":path", &pseudo.path));
     let flags = if end_stream { END_STREAM } else { 0 };
     self.write_header_block(id, flags, &fields, headers);
   }
@@ -2145,9 +2164,10 @@ mod tests {
       params,
       [
         (0x2, 0),
-        (0x4, s.initial_stream_window_size),
         (0x1, s.hpack_table_size),
-        (0x6, s.max_header_list_size),
+        (0x8, 0),
+        (0x3, s.max_concurrent_streams),
+        (0x4, s.initial_stream_window_size),
       ]
     );
     // The connection's window, then the request, then the ack of the peer's settings.
