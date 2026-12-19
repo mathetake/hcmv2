@@ -3182,7 +3182,12 @@ impl Connection {
   fn pump(&mut self) {
     self.pump_runs += 1;
     let pumping = std::mem::replace(&mut self.pumping, true);
+    // A request read before the stream it waited for ended is dispatched as Envoy's HTTP/1 codec
+    // resumes: the connection reads again, and `onData` dispatches what it buffered.
+    let dispatching = self.dispatching;
+    self.dispatching |= self.stream.is_none();
     self.pump_events();
+    self.dispatching = dispatching;
     self.pumping = pumping;
   }
 
@@ -12065,6 +12070,25 @@ mod tests {
     let a = text(&c.on_upstream_data(1, OK, false));
     assert!(a[0].contains("connection: close"), "{a:?}");
     assert_eq!(a[1 ..], ["RELEASE1", "CLOSE"]);
+  }
+
+  /// The 400 of a request read with the one before it is sent as Envoy's `onData` dispatches the
+  /// request again, so the connection waits for the client as after any read, though the request
+  /// was read whole.
+  #[test]
+  fn the_400_of_a_pipelined_request_closes_with_a_delay() {
+    let mut c = limited(0);
+    let a = text(&c.on_downstream_data(&[GET, b"GET / HTTP/1.1\r\n\r\n"].concat(), false));
+    assert_eq!(a, ["CONNECT1:backend"]);
+    c.on_upstream_ready(1);
+    let a = text(&c.on_upstream_data(1, OK, false));
+    assert!(a[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{a:?}");
+    assert_eq!(a[1], "RELEASE1");
+    assert!(
+      a[2].starts_with("DOWN:HTTP/1.1 400 Bad Request\r\n"),
+      "{a:?}"
+    );
+    assert_eq!(a[3 ..], ["CLOSE_DELAYED"]);
   }
 
   #[test]
