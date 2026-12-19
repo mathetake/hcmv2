@@ -1,5 +1,6 @@
 //! The HTTP filters HCM v2 can run, by the type URL of their `typed_config`.
 
+pub mod admission_control;
 pub mod alternate_protocols_cache;
 pub mod api_key_auth;
 pub mod bandwidth_limit;
@@ -101,6 +102,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (dynamic_modules::TYPE_URL, |_, c| {
     dynamic_modules::new_factory(c)
   }),
+  (admission_control::TYPE_URL, admission_control::new_factory),
   (alternate_protocols_cache::TYPE_URL, |_, c| {
     alternate_protocols_cache::new_factory(c)
   }),

@@ -106,6 +106,13 @@ pub fn declare_integer(key: &str) {
   }
 }
 
+/// Reads `key` as a number, on the main thread, for worker threads. Empty keys are ignored.
+pub fn declare_number(key: &str) {
+  if !key.is_empty() {
+    source::declare_number(key)
+  }
+}
+
 /// Reads the declared keys again, on the main thread.
 pub fn refresh() {
   source::refresh()
@@ -125,6 +132,11 @@ pub fn boolean(key: &str, default: bool) -> bool {
 /// `Snapshot::getInteger`.
 pub fn integer(key: &str, default: u64) -> u64 {
   source::integer(key, default)
+}
+
+/// `Snapshot::getDouble`.
+pub fn number(key: &str, default: f64) -> f64 {
+  source::number(key, default)
 }
 
 /// The integer value of `key`, if it has one.
@@ -188,12 +200,21 @@ pub fn percent_enabled(key: &str, default: u64, random: impl FnOnce() -> u64) ->
 
 const REFRESH_MS: u64 = 1000;
 
-/// Reads a boolean and an integer from runtime, with defaults.
-type Reader = (fn(&str, bool) -> bool, fn(&str, u64) -> u64);
+/// Reads a boolean, an integer and a number from runtime, with defaults.
+type Reader = (
+  fn(&str, bool) -> bool,
+  fn(&str, u64) -> u64,
+  fn(&str, f64) -> f64,
+);
 
 fn present_boolean(read: &Reader, key: &str) -> Option<bool> {
   let value = (read.0)(key, true);
   (value == (read.0)(key, false)).then_some(value)
+}
+
+fn present_number(read: &Reader, key: &str) -> Option<u64> {
+  let value = (read.2)(key, 0.0);
+  (value.to_bits() == (read.2)(key, 1.0).to_bits()).then_some(value.to_bits())
 }
 
 fn present_integer(read: &Reader, key: &str) -> Option<u64> {
@@ -332,6 +353,8 @@ impl Drop for Table {
 struct Snapshot {
   booleans: Table,
   integers: Table,
+  /// The bits of `f64`s.
+  numbers: Table,
   refreshed_ms: AtomicU64,
   requested_ms: AtomicU64,
   wakes: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
@@ -350,12 +373,20 @@ impl Snapshot {
     self.refreshed_ms.store(now_ms, Ordering::Relaxed);
   }
 
+  fn declare_number(&self, read: &Reader, key: &str, now_ms: u64) {
+    self.numbers.set(key, present_number(read, key));
+    self.refreshed_ms.store(now_ms, Ordering::Relaxed);
+  }
+
   fn refresh(&self, read: &Reader, now_ms: u64) {
     for cell in self.booleans.cells() {
       cell.store(present_boolean(read, &cell.key).map(u64::from));
     }
     for cell in self.integers.cells() {
       cell.store(present_integer(read, &cell.key));
+    }
+    for cell in self.numbers.cells() {
+      cell.store(present_number(read, &cell.key));
     }
     self.refreshed_ms.store(now_ms, Ordering::Relaxed);
   }
@@ -403,6 +434,16 @@ impl Snapshot {
     }
   }
 
+  fn number(&self, read: &Reader, key: &str, default: f64, now_ms: u64) -> f64 {
+    match self.numbers.get(key) {
+      Some(cell) => {
+        self.wake_if_stale(now_ms);
+        cell.load().map_or(default, f64::from_bits)
+      },
+      None => (read.2)(key, default),
+    }
+  }
+
   fn on_stale(&self, wake: &Arc<dyn Fn() + Send + Sync>) {
     let mut wakes = self.wakes.lock().unwrap();
     wakes.retain(|w| w.strong_count() > 0);
@@ -436,7 +477,7 @@ mod source {
   use std::sync::{Arc, LazyLock};
 
   static SNAPSHOT: LazyLock<Snapshot> = LazyLock::new(Snapshot::default);
-  const ENVOY: Reader = (envoy_boolean, envoy_integer);
+  const ENVOY: Reader = (envoy_boolean, envoy_integer, envoy_number);
 
   fn now_ms() -> u64 {
     crate::clock::monotonic().as_millis() as u64
@@ -466,8 +507,26 @@ mod source {
     }
   }
 
+  fn envoy_number(key: &str, default: f64) -> f64 {
+    match crate::envoy_callback!(
+      "get_runtime_number",
+      unsafe extern "C" fn(Buffer, f64) -> f64
+    ) {
+      Some(f) => unsafe { f(buffer(key), default) },
+      None => default,
+    }
+  }
+
   pub fn boolean(key: &str, default: bool) -> bool {
     SNAPSHOT.boolean(&ENVOY, key, default, now_ms())
+  }
+
+  pub fn number(key: &str, default: f64) -> f64 {
+    SNAPSHOT.number(&ENVOY, key, default, now_ms())
+  }
+
+  pub fn declare_number(key: &str) {
+    SNAPSHOT.declare_number(&ENVOY, key, now_ms())
   }
 
   pub fn boolean_at(site: &super::Site, key: &str, default: bool) -> bool {
@@ -498,7 +557,7 @@ mod source {
 
 #[cfg(test)]
 mod source {
-  pub use super::tests::{boolean, integer};
+  pub use super::tests::{boolean, integer, number};
 
   pub fn boolean_at(_: &super::Site, key: &str, default: bool) -> bool {
     boolean(key, default)
@@ -506,6 +565,7 @@ mod source {
 
   pub fn declare_boolean(_: &str) {}
   pub fn declare_integer(_: &str) {}
+  pub fn declare_number(_: &str) {}
   pub fn refresh() {}
   pub fn on_stale(_: &std::sync::Arc<dyn Fn() + Send + Sync>) {}
 }
@@ -520,6 +580,7 @@ pub(crate) mod tests {
   pub(crate) enum Value {
     Bool(bool),
     Int(u64),
+    Number(f64),
   }
 
   thread_local! {
@@ -558,6 +619,15 @@ pub(crate) mod tests {
     }
   }
 
+  /// `Snapshot::getDouble`, which reads integers too.
+  pub fn number(key: &str, default: f64) -> f64 {
+    match VALUES.with(|v| v.borrow().get(key).copied()) {
+      Some(Value::Int(i)) => i as f64,
+      Some(Value::Number(n)) => n,
+      _ => default,
+    }
+  }
+
   #[test]
   fn values_override_defaults_of_their_type() {
     assert!(super::boolean("b", true));
@@ -592,7 +662,7 @@ pub(crate) mod tests {
     );
   }
 
-  const TEST_READER: Reader = (boolean, integer);
+  const TEST_READER: Reader = (boolean, integer, number);
 
   #[test]
   fn declared_keys_keep_what_the_main_thread_read() {
@@ -752,7 +822,7 @@ pub(crate) mod tests {
   #[test]
   fn many_keys_share_buckets_and_keep_their_values() {
     let snapshot = Snapshot::default();
-    let read: Reader = (|_, d| d, |k, _| k.len() as u64);
+    let read: Reader = (|_, d| d, |k, _| k.len() as u64, |_, d| d);
     for i in 0 .. 500 {
       snapshot.declare_integer(&read, &format!("k{i}"), 0);
     }
@@ -770,10 +840,28 @@ pub(crate) mod tests {
   #[test]
   fn declaring_a_key_again_updates_it_without_adding_a_cell() {
     let snapshot = Snapshot::default();
-    snapshot.declare_boolean(&(|_, _| true, |_, d| d), "a", 0);
-    snapshot.declare_boolean(&(|_, _| false, |_, d| d), "a", 0);
-    assert!(!snapshot.boolean(&(|_, d| d, |_, d| d), "a", true, 0));
+    snapshot.declare_boolean(&(|_, _| true, |_, d| d, |_, d| d), "a", 0);
+    snapshot.declare_boolean(&(|_, _| false, |_, d| d, |_, d| d), "a", 0);
+    assert!(!snapshot.boolean(&(|_, d| d, |_, d| d, |_, d| d), "a", true, 0));
     assert_eq!(snapshot.booleans.cells().count(), 1);
+  }
+
+  #[test]
+  fn declared_numbers_keep_their_value_or_its_absence() {
+    let snapshot = Snapshot::default();
+    let read: Reader = (|_, d| d, |_, d| d, |k, d| if k == "n" { 2.5 } else { d });
+    snapshot.declare_number(&read, "n", 0);
+    snapshot.declare_number(&read, "missing", 0);
+    let defaults: Reader = (|_, d| d, |_, d| d, |_, _| 9.0);
+    assert_eq!(snapshot.number(&defaults, "n", 1.0, 0), 2.5);
+    assert_eq!(snapshot.number(&defaults, "missing", 1.0, 0), 1.0);
+    // An undeclared key is read as it is asked for.
+    assert_eq!(snapshot.number(&defaults, "other", 1.0, 0), 9.0);
+    with_values(&[("i", Value::Int(3)), ("f", Value::Number(0.5))], || {
+      assert_eq!(super::number("i", 1.0), 3.0);
+      assert_eq!(super::number("f", 1.0), 0.5);
+      assert_eq!(super::number("g", 1.0), 1.0);
+    });
   }
 
   #[test]
@@ -783,7 +871,7 @@ pub(crate) mod tests {
       .map(|t| {
         let snapshot = snapshot.clone();
         std::thread::spawn(move || {
-          let read: Reader = (|_, d| d, |_, _| 6);
+          let read: Reader = (|_, d| d, |_, _| 6, |_, d| d);
           for i in 0 .. 200 {
             let key = format!("shared{}", i % 50);
             snapshot.declare_integer(&read, &key, 0);

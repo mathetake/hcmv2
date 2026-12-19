@@ -5838,6 +5838,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(decompressor_cases())
     .chain(set_metadata_cases())
     .chain(grpc_http1_bridge_cases())
+    .chain(admission_control_cases())
     .chain(custom_response_cases())
     .chain(cel_cases())
     .chain(cel_string_cases())
@@ -8886,6 +8887,92 @@ fn grpc_http1_bridge_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         grpc_cases("grpc_http1_bridge_grpc_without_query"),
         protobuf_cases("grpc_http1_bridge_protobuf_upgraded"),
       ],
+    ),
+  ]
+}
+
+/// The admission control filter, made to reject every request once one has failed: with the
+/// threshold at 100% and so high an aggression, any failure takes the probability of rejection
+/// past what the random numbers reach.
+fn admission_control_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  let filter = |criteria: &str| {
+    format!(
+      "- name: ac\n  typed_config:\n    \"@type\": \
+       type.googleapis.com/envoy.extensions.filters.http.admission_control.v3.AdmissionControl\n    \
+       success_criteria: {criteria}\n    sr_threshold: {{default_value: {{value: 100}}, \
+       runtime_key: ac.sr}}\n    aggression: {{default_value: 1000000, runtime_key: \
+       ac.aggression}}\n    max_rejection_probability: {{default_value: {{value: 100}}, \
+       runtime_key: ac.max}}\n    enabled: {{default_value: true, runtime_key: ac.on}}\n"
+    )
+  };
+  let routes = "route_config:\n  virtual_hosts:\n  - name: ac\n    domains: [\"*\"]\n    \
+                routes:\n    - match: {prefix: /h2/}\n      route: {cluster: h2, prefix_rewrite: \
+                /}\n    - match: {prefix: /}\n      route: {cluster: backend}\n";
+  let get = |path: &str| req(path, "Host: example.com\r\n");
+  let grpc = |path: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\nHost: example.com\r\ncontent-type: \
+         application/grpc\r\ncontent-length: 0\r\n\r\n"
+      )
+      .as_bytes(),
+    )
+  };
+  let http = Additions {
+    filters: filter("{}").leak(),
+    routes,
+    ..Additions::default()
+  };
+  let grpc_codes = Additions {
+    filters: filter(
+      "{grpc_criteria: {grpc_success_status: [0, 13]}, http_criteria: {http_success_status: \
+       [{start: 200, end: 300}, {start: 503, end: 504}]}}",
+    )
+    .leak(),
+    routes,
+    ..Additions::default()
+  };
+  let off = Additions {
+    filters: filter("{}").leak(),
+    routes,
+    runtime: "{ac.on: false}",
+    ..Additions::default()
+  };
+  vec![
+    (
+      http,
+      vec![(
+        "admission_control_rejects_after_a_failure",
+        vec![
+          get("/"),
+          get("/z/s404/0"),
+          get("/"),
+          get("/z/s503/0"),
+          get("/"),
+          get("/z/s200/0"),
+        ],
+      )],
+    ),
+    (
+      grpc_codes,
+      vec![(
+        "admission_control_success_criteria",
+        vec![
+          grpc("/h2/grpc"),
+          grpc("/h2/grpc-fail"),
+          get("/z/s503/0"),
+          grpc("/h2/grpc-trailers-only"),
+          get("/"),
+          get("/z/s503/0"),
+        ],
+      )],
+    ),
+    (
+      off,
+      vec![(
+        "admission_control_turned_off_by_runtime",
+        vec![get("/z/s503/0"), get("/")],
+      )],
     ),
   ]
 }
