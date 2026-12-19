@@ -9,7 +9,10 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
   let mut codec = Http2Server::new(&Http2Settings::default());
   let mut response = HeaderMap::default();
   response.add(b":status", b"200");
-  codec.dispatch(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0", false);
+  codec.dispatch(
+    b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0",
+    false,
+  );
   let mut rest = data;
   loop {
     let (read, next) = match rest.windows(2).position(|w| w == [0xff, 0xfe]) {
