@@ -13869,6 +13869,10 @@ fn http2_odd_frame_cases() -> Vec<Case> {
     ),
     after("h2_odd_frame_data_idle", f(0, 0, 5, b"a")),
     after("h2_odd_frame_data_even", f(0, 0, 2, b"a")),
+    after(
+      "h2_odd_frame_data_even_below",
+      [get(3), f(0, 0, 2, b"a")].concat(),
+    ),
     during(
       "h2_odd_frame_data_padded_too_far",
       [f(0, 0x8, 3, &[5, b'a']), get(5)].concat(),
@@ -13881,6 +13885,55 @@ fn http2_odd_frame_cases() -> Vec<Case> {
         step(&f(0, 1, 3, b"abcdef")[.. 12]),
         step(b"def"),
       ],
+    ),
+    // The request ends once the padding of the frame that ends it is in.
+    during(
+      "h2_odd_frame_data_ending_with_padding_still_to_come",
+      f(0, 0x9, 3, &[3, b'a', b'b', 0, 0, 0])[.. 13].to_vec(),
+    ),
+    (
+      "h2_odd_frame_data_ending_with_padding_that_comes_later",
+      vec![
+        step(&open),
+        step(&f(0, 0x9, 3, &[3, b'a', b'b', 0, 0, 0])[.. 13]),
+        step(&[0, 0]),
+      ],
+    ),
+    during(
+      "h2_odd_frame_data_empty_ending_with_padding_still_to_come",
+      f(0, 0x9, 3, &[3, 0, 0, 0])[.. 11].to_vec(),
+    ),
+    // `DATA` for a stream passed over, which nghttp2 skips whole.
+    after(
+      "h2_odd_frame_data_padded_empty_passed_over",
+      [get(5), f(0, 0x8, 3, &[])].concat(),
+    ),
+    after(
+      "h2_odd_frame_data_padded_too_far_passed_over",
+      [get(5), f(0, 0x8, 3, &[9, b'a'])].concat(),
+    ),
+    during(
+      "h2_odd_frame_empty_data_around_data_passed_over",
+      [get(7), f(0, 0, 3, &[]), f(0, 0, 5, b"abc"), f(0, 0, 3, &[])].concat(),
+    ),
+    // What the frames read with a frame that ends the connection had for the client.
+    after(
+      "h2_odd_frame_ping_then_data_on_the_connection",
+      [f(6, 0, 0, &[0; 8]), f(0, 0, 0, b"a")].concat(),
+    ),
+    after("h2_odd_frame_headers_bad_index_before_the_frame_ends", {
+      let mut cut = f(1, 0x5, 3, &[0x82; 100]);
+      cut[10] = 0x80 | 70;
+      cut.truncate(11);
+      cut
+    }),
+    after(
+      "h2_odd_frame_large_frame_in_a_block",
+      [
+        &f(1, 0x1, 3, &block)[..],
+        &f(0, 0, 3, &[b'a'; 16_385])[.. 20],
+      ]
+      .concat(),
     ),
     after(
       "h2_odd_frame_headers_padded_too_far",
@@ -13898,6 +13951,11 @@ fn http2_odd_frame_cases() -> Vec<Case> {
         step(&f(7, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 2])),
         step(&get(3)),
       ],
+    ),
+    // A `PING` read with the `GOAWAY` of a client with no stream left gets no acknowledgement.
+    after(
+      "h2_odd_frame_goaway_and_a_ping_at_once",
+      [f(7, 0, 0, &[0; 8]), f(6, 0, 0, &[1; 8])].concat(),
     ),
     after(
       "h2_odd_frame_goaway_odd_last",
