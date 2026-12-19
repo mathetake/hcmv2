@@ -30,6 +30,7 @@ pub enum UnderscoreAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecError {
   BadRequest(&'static str),
+  Forbidden(&'static str),
   HeadersTooLarge(&'static str),
   NotImplemented(&'static str),
   UpgradeRequired(&'static str),
@@ -46,6 +47,7 @@ impl CodecError {
     match self {
       CodecError::BadRequest(_) | CodecError::PrematureClose => 400,
       CodecError::RemoteReset | CodecError::RemoteRefusedStreamReset => 503,
+      CodecError::Forbidden(_) => 403,
       CodecError::HeadersTooLarge(_) => 431,
       CodecError::NotImplemented(_) => 501,
       CodecError::UpgradeRequired(_) => 426,
@@ -55,6 +57,7 @@ impl CodecError {
   pub fn details(&self) -> &'static str {
     match self {
       CodecError::BadRequest(d)
+      | CodecError::Forbidden(d)
       | CodecError::HeadersTooLarge(d)
       | CodecError::NotImplemented(d)
       | CodecError::UpgradeRequired(d) => d,

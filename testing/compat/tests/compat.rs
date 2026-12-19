@@ -12645,6 +12645,73 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     (Additions::default(), response_flood_cases()),
     (
       Additions {
+        hcm: "use_remote_address: true",
+        ..Additions::default()
+      },
+      vec![(
+        "absolute_urls_at_the_edge",
+        vec![
+          Step::new(b"GET https://example.com/echo HTTP/1.1\r\nHost: example.com\r\n\r\n").alone(),
+          Step::new(b"GET HTTPS://example.com/echo HTTP/1.1\r\nHost: example.com\r\n\r\n").alone(),
+          Step::new(b"GET http://example.com/echo HTTP/1.1\r\nHost: example.com\r\n\r\n").alone(),
+          Step::new(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").alone(),
+        ],
+      )],
+    ),
+    (
+      Additions {
+        hcm: "use_remote_address: true\nxff_num_trusted_hops: 1",
+        ..Additions::default()
+      },
+      vec![(
+        "absolute_urls_behind_a_proxy",
+        vec![Step::new(
+          b"GET https://example.com/echo HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )],
+      )],
+    ),
+    (
+      Additions::default(),
+      vec![(
+        "header_values_with_control_characters",
+        [
+          &b"\x00"[..],
+          b"\x01",
+          b"\x1f",
+          b"\x7f",
+          b"\x80\xff",
+          b"a\x0bb",
+        ]
+        .iter()
+        .map(|bad| {
+          let mut r = b"GET /echo HTTP/1.1\r\nHost: example.com\r\nX-Bad: a".to_vec();
+          r.extend_from_slice(bad);
+          r.extend_from_slice(b"z\r\n\r\n");
+          Step::new(&r).alone()
+        })
+        .chain(
+          [
+            // A `\r` on its own is a known difference.
+            &b"GET /echo HTTP/1.1\r\nHost: example.com\r\nX\x01Bad: v\r\n\r\n"[..],
+            b"GET /echo HTTP/1.1\r\nHost: example.com\r\nX\x7fBad: v\r\n\r\n",
+            b"GET /echo HTTP/1.1\r\nHost: example.com\r\nX(Bad: v\r\n\r\n",
+            b"GET /echo HTTP/1.1\r\nHost: exa\x01mple.com\r\n\r\n",
+            b"GET /e\x01cho HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"GET /e\x7fcho HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"G\x01T /echo HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"GET /echo HTTP/1.1\r\nX(Bad: v\r\nHost: example.com\r\nX-Bad: a\x01\r\n\r\n",
+            b"POST /echo HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n\
+              1\r\na\r\n0\r\nX-T: a\x01z\r\n\r\n",
+            b"POST /echo HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n\
+              1\r\na\r\n0\r\nX\x01T: v\r\n\r\n",
+          ]
+          .map(|r| Step::new(r).alone()),
+        )
+        .collect(),
+      )],
+    ),
+    (
+      Additions {
         hcm: "http_protocol_options:\n  reject_obsolete_line_folding: true\n  enable_trailers: \
               true",
         ..Additions::default()

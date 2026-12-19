@@ -58,6 +58,25 @@ enum State {
 const CODEC_ERROR: &str = "http1.codec_error";
 /// The details of a message rejected for a line that goes on the one before it.
 pub const OBSOLETE_LINE_FOLDING: &str = "http1.obsolete_line_folding";
+/// The details of a message whose head or trailers have a control character in them.
+pub const INVALID_CHARACTERS: &str = "http1.invalid_characters";
+
+/// The details of a head or trailers the parser could not read. Envoy's codec checks every byte
+/// of them, to the empty line that ends them, before anything else: a control character but a tab
+/// and the line breaks, or a DEL, fails them with `http1.invalid_characters`.
+pub fn malformed(block: &[u8]) -> &'static str {
+  let end = block
+    .iter()
+    .enumerate()
+    .position(|(i, c)| *c == b'\n' && matches!(block[i + 1 ..], [b'\n', ..] | [b'\r', b'\n', ..]))
+    .map_or(block.len(), |i| i + 1);
+  let invalid = |c: &u8| (*c < 0x20 && !matches!(c, b'\t' | b'\n' | b'\r')) || *c == 0x7f;
+  if block[.. end].iter().any(invalid) {
+    INVALID_CHARACTERS
+  } else {
+    CODEC_ERROR
+  }
+}
 
 #[derive(Debug)]
 pub struct BodyDecoder {
@@ -400,7 +419,7 @@ impl BodyDecoder {
               },
               Ok(httparse::Status::Partial) if rest.len() > self.max_trailer_bytes => too_large,
               Ok(httparse::Status::Partial) => break,
-              Err(_) => CodecError::BadRequest(CODEC_ERROR),
+              Err(_) => CodecError::BadRequest(malformed(block)),
             };
             if ranges.is_empty() {
               return Err(error);

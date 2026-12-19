@@ -1039,6 +1039,9 @@ impl Connection {
   }
 
   pub fn set_downstream(&mut self, downstream: DownstreamConnection) {
+    if let DownstreamCodec::Http1(codec) = &mut self.codec {
+      codec.set_tls(downstream.ssl);
+    }
     self.downstream = downstream;
   }
 

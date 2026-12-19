@@ -55,6 +55,9 @@ pub struct Http1Settings {
   /// `reject_obsolete_line_folding`: a request whose header lines go on in the next (`obs-fold`)
   /// is answered `400` rather than having them joined.
   pub reject_obsolete_line_folding: bool,
+  /// An absolute-form `https` URL on a connection without TLS is answered `403`. The HCM checks
+  /// this at the edge: with `use_remote_address` and no trusted hops.
+  pub validate_scheme: bool,
 }
 
 impl Default for Http1Settings {
@@ -71,6 +74,7 @@ impl Default for Http1Settings {
       stream_error_on_invalid_http_message: false,
       ignore_upgrades: Vec::new(),
       reject_obsolete_line_folding: false,
+      validate_scheme: false,
     }
   }
 }
@@ -82,6 +86,7 @@ fn handle_path(
   method: &[u8],
   url: &[u8],
   allow_absolute_url: bool,
+  reject_https: bool,
 ) -> Result<(), CodecError> {
   if method == b"CONNECT" {
     if !request_line::connect_target_is_valid(url) {
@@ -103,6 +108,11 @@ fn handle_path(
   let scheme = absolute.scheme.to_ascii_lowercase();
   if scheme != b"http" && scheme != b"https" {
     return Err(CodecError::BadRequest("http1.invalid_scheme"));
+  }
+  if reject_https && scheme == b"https" {
+    return Err(CodecError::Forbidden(
+      "http1.https_url_on_plaintext_connection",
+    ));
   }
   if headers.contains(b":authority") {
     headers.set_in_place(b":authority", absolute.host_and_port);
@@ -400,6 +410,8 @@ pub struct Http1Server {
   unfolded: Option<usize>,
   /// The request being read had folded lines, which were counted.
   folded: bool,
+  /// The connection has TLS.
+  tls: bool,
 }
 
 /// Joins the header lines of the head in `buf` that go on in the lines after them (`obs-fold`),
@@ -457,7 +469,13 @@ impl Http1Server {
       counts: Http1Counts::default(),
       unfolded: None,
       folded: false,
+      tls: false,
     }
+  }
+
+  /// Whether the connection has TLS.
+  pub fn set_tls(&mut self, tls: bool) {
+    self.tls = tls;
   }
 
   /// The `http1.*` counts since they were last taken.
@@ -664,7 +682,7 @@ impl Http1Server {
         self.settle();
         let n = unfold(&mut self.buf);
         if n == 0 {
-          return Err(CodecError::BadRequest("http1.codec_error"));
+          return Err(CodecError::BadRequest(body::malformed(&self.buf)));
         }
         *self.unfolded.get_or_insert(0) += n;
         return self.parse_head();
@@ -749,7 +767,13 @@ impl Http1Server {
     if !upgrade && headers.contains(b"connection") && !sanitize_connection_header(&mut headers) {
       return Err(CodecError::BadRequest("http1.connection_header_rejected"));
     }
-    handle_path(&mut headers, method, path, self.settings.allow_absolute_url)?;
+    handle_path(
+      &mut headers,
+      method,
+      path,
+      self.settings.allow_absolute_url,
+      self.settings.validate_scheme && !self.tls,
+    )?;
     headers.add(b":method", method);
     if req.version != Some(1) && !(http10 && self.settings.accept_http_10) {
       return Err(CodecError::UpgradeRequired("low_version"));
@@ -2108,6 +2132,82 @@ mod tests {
     });
     assert!(websocket.contains("\r\nSec-Websocket-Key: "), "{websocket}");
     assert!(websocket.contains("\r\nUpgrade: websocket\r\nConnection: upgrade\r\n"));
+  }
+
+  #[test]
+  fn control_characters_in_a_head_or_trailers_are_invalid_characters() {
+    let invalid = Err(CodecError::BadRequest("http1.invalid_characters"));
+    for request in [
+      &b"GET / HTTP/1.1\r\nhost: h\r\nx: a\x01b\r\n\r\n"[..],
+      b"GET / HTTP/1.1\r\nhost: h\r\nx: a\x7fb\r\n\r\n",
+      b"GET / HTTP/1.1\r\nhost: h\r\nx\x0by: v\r\n\r\n",
+      b"GET /a\x00b HTTP/1.1\r\nhost: h\r\n\r\n",
+      b"G\x01T / HTTP/1.1\r\nhost: h\r\n\r\n",
+      // Before any other error the parser finds.
+      b"GET / HTTP/1.1\r\nx(y: v\r\nhost: h\r\nx: \x01\r\n\r\n",
+    ] {
+      assert_eq!(decode(request), invalid, "{request:?}");
+    }
+    // Not after the head, and not tabs or bytes past ASCII.
+    let codec_error = Err(CodecError::BadRequest("http1.codec_error"));
+    assert_eq!(decode(b"GET / HTTP/1.1\r\nx(y: v\r\n\r\n\x01"), codec_error);
+    assert!(decode(b"GET / HTTP/1.1\r\nhost: h\r\nx: a\tb\x80\xff\r\n\r\n").is_ok());
+    for trailers in [&b"x: a\x01b\r\n\r\n"[..], b"x\x01y: v\r\n\r\n"] {
+      let mut request =
+        b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n0\r\n".to_vec();
+      request.extend_from_slice(trailers);
+      let mut s = Http1Server::default();
+      s.dispatch(&request, false);
+      let errors: Vec<_> = drain(&mut s)
+        .into_iter()
+        .filter_map(|e| match e {
+          ServerEvent::Error(e) => Some(e),
+          _ => None,
+        })
+        .collect();
+      assert_eq!(
+        errors,
+        [CodecError::BadRequest("http1.invalid_characters")],
+        "{trailers:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn https_urls_on_a_plaintext_connection_are_forbidden_when_the_scheme_is_validated() {
+    let validate = Http1Settings {
+      validate_scheme: true,
+      ..Default::default()
+    };
+    let forbidden = Some(CodecError::Forbidden(
+      "http1.https_url_on_plaintext_connection",
+    ));
+    let first_error = |events: Vec<ServerEvent>| {
+      events.into_iter().find_map(|e| match e {
+        ServerEvent::Error(e) => Some(e),
+        _ => None,
+      })
+    };
+    for url in ["https://h/", "HTTPS://h/"] {
+      let request = format!("GET {url} HTTP/1.1\r\nhost: h\r\n\r\n");
+      let (_, events) = with(&validate, request.as_bytes());
+      assert_eq!(first_error(events), forbidden, "{url}");
+      // Not checked unless asked, and not on a connection with TLS.
+      let (_, events) = with(&Http1Settings::default(), request.as_bytes());
+      assert_eq!(first_error(events), None, "{url}");
+      let mut s = Http1Server::default();
+      s.set_settings(validate.clone());
+      s.set_tls(true);
+      s.dispatch(request.as_bytes(), false);
+      assert_eq!(first_error(drain(&mut s)), None, "{url}");
+    }
+    for request in [
+      &b"GET http://h/ HTTP/1.1\r\nhost: h\r\n\r\n"[..],
+      b"CONNECT h:443 HTTP/1.1\r\nhost: h:443\r\n\r\n",
+    ] {
+      let (_, events) = with(&validate, request);
+      assert_eq!(first_error(events), None);
+    }
   }
 
   #[test]
@@ -4697,6 +4797,7 @@ mod tests {
       stream_error_on_invalid_http_message: rnd().is_multiple_of(2),
       ignore_upgrades: Vec::new(),
       reject_obsolete_line_folding: rnd().is_multiple_of(4),
+      validate_scheme: rnd().is_multiple_of(4),
     }
   }
 

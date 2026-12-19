@@ -1027,9 +1027,13 @@ fn http1_settings(hcm: &HttpConnectionManager) -> Result<Http1Settings, String> 
     .stream_error_on_invalid_http_message
     .as_ref()
     .is_some_and(|v| v.value);
+  // The HCM checks the scheme of absolute URLs at the edge.
+  let validate_scheme =
+    hcm.use_remote_address.as_ref().is_some_and(|v| v.value) && hcm.xff_num_trusted_hops == 0;
   let Some(o) = &hcm.http_protocol_options else {
     return Ok(Http1Settings {
       stream_error_on_invalid_http_message: stream_error,
+      validate_scheme,
       ..Http1Settings::default()
     });
   };
@@ -1069,6 +1073,7 @@ fn http1_settings(hcm: &HttpConnectionManager) -> Result<Http1Settings, String> 
     },
     ignore_upgrades,
     reject_obsolete_line_folding: false,
+    validate_scheme,
   })
 }
 
@@ -1710,6 +1715,24 @@ mod tests {
   }
 
   #[test]
+  fn the_scheme_is_validated_at_the_edge() {
+    let validated = |remote: bool, hops: u32, options: bool| {
+      let mut hcm = base();
+      hcm.use_remote_address = Some(with(|v: &mut BoolValue| v.value = remote));
+      hcm.xff_num_trusted_hops = hops;
+      if options {
+        hcm.http_protocol_options = Some(Default::default());
+      }
+      parse(&hcm).unwrap().http1.validate_scheme
+    };
+    for options in [false, true] {
+      assert!(validated(true, 0, options));
+      assert!(!validated(true, 1, options));
+      assert!(!validated(false, 0, options));
+    }
+  }
+
+  #[test]
   fn reject_obsolete_line_folding_is_read_from_the_bytes() {
     let hcm = base();
     let bytes = |extra: &[u8]| {
@@ -2025,6 +2048,7 @@ mod tests {
         stream_error_on_invalid_http_message: false,
         ignore_upgrades: Vec::new(),
         reject_obsolete_line_folding: false,
+        validate_scheme: false,
       }
     );
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
