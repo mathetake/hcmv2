@@ -127,7 +127,8 @@ type SpanReports = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 impl Backend {
   /// A backend that only answers, for load tests: `GET /<n>` returns `n` bytes, and a body sent
-  /// with the request is read and dropped. It records nothing.
+  /// with the request is read and dropped. `GET /hold` is never answered: its connection is held
+  /// until the proxy closes it. It records nothing.
   pub fn minimal() -> Self {
     Self::minimal_with(2)
   }
@@ -534,6 +535,10 @@ fn serve_minimal(mut conn: TcpStream) {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
     let _ = req.parse(&buf[.. end]);
+    if req.path == Some("/hold") {
+      while fill(&mut conn, &mut buf).is_some() {}
+      return;
+    }
     // `/text/<size>` asks for a body of text, as a compressor would be given.
     let text = req.path.and_then(|p| p.strip_prefix("/text/"));
     let size: usize = text
@@ -5773,6 +5778,16 @@ static_resources:
       thresholds: [{{priority: HIGH, max_pending_requests: 0}}]
     load_assignment:
       cluster_name: guarded
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address: {{socket_address: {{address: 127.0.0.1, port_value: {backend}}}}}
+  - name: limited
+    type: STATIC
+    circuit_breakers:
+      thresholds: [{{max_requests: 2}}]
+    load_assignment:
+      cluster_name: limited
       endpoints:
       - lb_endpoints:
         - endpoint:

@@ -15,9 +15,10 @@
 //! such as a thousand routes, ten thousand virtual hosts or a hundred routes of twenty header
 //! matchers each: `... --test bench odd_configs -- --ignored --nocapture`.
 //!
-//! `idle_connections` gives Envoy's memory for each idle connection, after a GET on it:
-//! `... --test bench idle_connections -- --ignored --nocapture`, with `BENCH_CONNS` connections
-//! (2000).
+//! `idle_connections` gives Envoy's memory for each idle connection, after a GET on it, and
+//! `inflight_requests` for each request that awaits its response: `... --test bench
+//! idle_connections -- --ignored --nocapture`, with `BENCH_CONNS` connections (2000) or requests
+//! (1000, within the cluster's default `max_requests`).
 //!
 //! `many_workers` runs Envoy with a worker for each of its CPUs and many connections, on CPUs
 //! apart from the load's with `bench-cgroup.sh`:
@@ -1438,6 +1439,120 @@ fn idle_connections() {
       bytes[1] / bytes[0]
     );
   }
+}
+
+/// Envoy's memory for each request that awaits its response, with HTTP/1.1 clients, a request
+/// each, and HTTP/2 clients, of 100 streams each: the bytes allocated while `BENCH_CONNS` requests
+/// await theirs, less those before, over their number. Each has an upstream connection of its own,
+/// as the backend holds the response.
+#[test]
+#[ignore]
+fn inflight_requests() {
+  let Some(envoy_bin) = std::env::var_os("ENVOY_BIN").map(PathBuf::from) else {
+    eprintln!("skipped: set ENVOY_BIN to an optimized Envoy binary");
+    return;
+  };
+  pin();
+  let backend = Backend::minimal();
+  let routes = standard_routes();
+  let additions = Additions {
+    routes: &routes,
+    plain: true,
+    ..Default::default()
+  };
+  let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
+  let requests = env_number("BENCH_CONNS", 1000);
+  println!(
+    "{:<30} {:>6} | {:>9} {:>9} {:>7}",
+    "inflight request", "reqs", "v1 bytes", "v2 bytes", "v2/v1"
+  );
+  for http2 in [false, true] {
+    let mut bytes = [0.0; 2];
+    for (side, port) in [envoy.v1_port, envoy.v2_port].into_iter().enumerate() {
+      hold_idle(port, 50, http2, || ());
+      let before = settled_allocation(&envoy);
+      let during = hold_inflight(port, requests, http2, || {
+        await_upstreams(&envoy, |active| active >= requests as i64);
+        settled_allocation(&envoy)
+      });
+      await_upstreams(&envoy, |active| active < 100);
+      bytes[side] = (during as f64 - before as f64) / requests as f64;
+    }
+    println!(
+      "{:<30} {:>6} | {:>9.0} {:>9.0} {:>6.2}x",
+      if http2 { "h2_inflight" } else { "h1_inflight" },
+      requests,
+      bytes[0],
+      bytes[1],
+      bytes[1] / bytes[0]
+    );
+  }
+}
+
+/// Waits until the backend cluster's active connections are as `enough` asks.
+fn await_upstreams(envoy: &Envoy, enough: impl Fn(i64) -> bool) {
+  let deadline = Instant::now() + Duration::from_secs(60);
+  loop {
+    let active: i64 = envoy
+      .stats("cluster.backend.upstream_cx_active")
+      .values()
+      .sum();
+    if enough(active) {
+      return;
+    }
+    assert!(Instant::now() < deadline, "{active} upstream connections");
+    std::thread::sleep(Duration::from_millis(50));
+  }
+}
+
+/// Sends `n` GETs of `/hold` to `port`, then calls `measure` while they await their responses,
+/// and closes their connections.
+fn hold_inflight<T>(port: u16, n: usize, http2: bool, measure: impl FnOnce() -> T) -> T {
+  let request = h1_request(&shape("/hold", Vec::new(), 0), false);
+  if !http2 {
+    let conns: Vec<TcpStream> = (0 .. n)
+      .map(|_| {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.write_all(&request).unwrap();
+        c
+      })
+      .collect();
+    let measured = measure();
+    drop(conns);
+    return measured;
+  }
+  const STREAMS: usize = 100;
+  let rt = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_all()
+    .build()
+    .unwrap();
+  let held = rt.block_on(async {
+    let mut held = Vec::new();
+    for _ in 0 .. n.div_ceil(STREAMS) {
+      let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+      let (send, conn) = h2::client::handshake(tcp).await.unwrap();
+      let task = tokio::spawn(async move {
+        let _ = conn.await;
+      });
+      let mut send = send.ready().await.unwrap();
+      let mut responses = Vec::new();
+      for _ in 0 .. STREAMS.min(n - held.len() * STREAMS) {
+        let request = http::Request::get("http://example.com/hold")
+          .body(())
+          .unwrap();
+        responses.push(send.send_request(request, true).unwrap().0);
+      }
+      held.push((send, task, responses));
+    }
+    held
+  });
+  let measured = measure();
+  drop(held);
+  drop(rt);
+  measured
 }
 
 /// The bytes allocated once Envoy has settled: the least of a few readings apart.

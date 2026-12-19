@@ -114,6 +114,14 @@ after a GET on each.
 | HTTP/1.1 | 15.9 KB | 13.1 KB |
 | HTTP/2 | 35.2 KB | 20.5 KB |
 
+`inflight_requests` gives it for each of 1000 requests awaiting their responses, with HTTP/1.1
+clients of one request each and HTTP/2 clients of 100 streams each.
+
+| Request awaiting its response | v1 | v2 |
+|---|---|---|
+| HTTP/1.1 | 39.9 KB | 26.3 KB |
+| HTTP/2 | 27.1 KB | 15.8 KB |
+
 `many_workers` runs Envoy in a cgroup of its own with a worker for each of its 8 CPUs, and the load in
 another cgroup on 32 other CPUs, with 32 connections per worker (Envoy's exact connection balance).
 v1 and v2 share the one Envoy, so they have the same workers and CPUs. This table is from one run

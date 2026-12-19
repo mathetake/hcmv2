@@ -10956,6 +10956,24 @@ fn flood_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         ),
       ],
     ),
+    // Three requests at once to a cluster of two at most: each holds a unit of the cluster's
+    // requests while it awaits its response, and the third overflows.
+    (
+      Additions {
+        routes: "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    \
+                 routes:\n    - match: {prefix: \"/\"}\n      route: {cluster: limited}",
+        plain: true,
+        ..Additions::default()
+      },
+      vec![(
+        "max_requests_limits_the_requests_at_once",
+        vec![Step::h2(vec![
+          H2Request::get("/slow/1"),
+          H2Request::get("/slow/2"),
+          H2Request::get("/slow/3"),
+        ])],
+      )],
+    ),
     // The second of two frames with no payload, one after the other. Envoy passes the first to
     // the filters as an empty body and HCM v2 does not, so these have no filter to tell.
     (
