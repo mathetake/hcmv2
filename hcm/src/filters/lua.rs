@@ -28,7 +28,7 @@ use api::{Side, Stream, Wait};
 use envoy_proxy_dynamic_modules_rust_sdk::envoy_log_error;
 use envoy_types::pb::envoy::config::core::v3::DataSource;
 use envoy_types::pb::google::protobuf::Struct;
-use mlua::{AnyUserData, Function, Lua, MultiValue, Thread};
+use mlua::{AnyUserData, Function, Lua, MultiValue, RegistryKey, Thread};
 use prost::Message;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -135,8 +135,10 @@ impl Script {
 /// The state of a thread for a script, and its hooks.
 pub(crate) struct State {
   lua: Lua,
-  on_request: Option<Function>,
-  on_response: Option<Function>,
+  /// `envoy_on_request` and `envoy_on_response`, kept as Envoy keeps them: in the registry, from
+  /// which each stream takes a handle of its own.
+  on_request: Option<RegistryKey>,
+  on_response: Option<RegistryKey>,
 }
 
 thread_local! {
@@ -188,11 +190,14 @@ impl State {
   fn new(script: &Script) -> Result<State, String> {
     let lua = State::load(script)?;
     let hook = |name: &str| match lua.globals().get::<mlua::Value>(name) {
-      Ok(mlua::Value::Function(f)) => Some(f),
-      _ => None,
+      Ok(mlua::Value::Function(f)) => lua
+        .create_registry_value(f)
+        .map(Some)
+        .map_err(|e| e.to_string()),
+      _ => Ok(None),
     };
-    let on_request = hook("envoy_on_request");
-    let on_response = hook("envoy_on_response");
+    let on_request = hook("envoy_on_request")?;
+    let on_response = hook("envoy_on_response")?;
     if on_request.is_some() || on_response.is_some() {
       api::register(&lua).map_err(|e| e.to_string())?;
     }
@@ -431,13 +436,17 @@ impl Filter {
       },
     };
     let hook = match dir {
-      Direction::Decode => state.on_request.clone(),
-      Direction::Encode => state.on_response.clone(),
+      Direction::Decode => state.on_request.as_ref(),
+      Direction::Encode => state.on_response.as_ref(),
     };
     let Some(hook) = hook else {
       return HeadersStatus::Continue;
     };
-    let thread = match state.lua.create_thread(hook) {
+    let thread = match state
+      .lua
+      .registry_value::<Function>(hook)
+      .and_then(|hook| state.lua.create_thread(hook))
+    {
       Ok(t) => t,
       Err(e) => {
         self.script_error(&e);
