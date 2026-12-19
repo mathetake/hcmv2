@@ -13716,6 +13716,27 @@ fn http1_option_cases() -> Vec<Case> {
           2\r\nhi\r\n0\r\nx-trailer: 1\r\n\r\n",
       )],
     ),
+    // A chunk with more data than its size says, then a request after it.
+    (
+      "chunk_longer_than_its_size",
+      vec![
+        Step::new(
+          b"POST /echo HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n\
+            5\r\nhello!!\r\n0\r\n\r\n",
+        ),
+        get("/after"),
+      ],
+    ),
+    (
+      "chunk_longer_than_its_size_to_a_backend_that_answers_first",
+      vec![
+        Step::new(
+          b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n\
+            5\r\nhello!!\r\n0\r\n\r\n",
+        ),
+        get("/after"),
+      ],
+    ),
     ("proper_case", vec![get("/repeated"), get("/chunked")]),
     (
       "proper_case_not_of_trailers",
