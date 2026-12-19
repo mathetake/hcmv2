@@ -7,6 +7,7 @@
 //! resumed once that comes.
 
 mod api;
+mod crypto;
 #[cfg(test)]
 mod tests;
 

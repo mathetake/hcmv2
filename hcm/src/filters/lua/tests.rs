@@ -538,3 +538,66 @@ fn an_owner_is_dead_once_its_side_stops() {
   assert!(!owner.alive());
   assert!(Owner::of(&side).alive());
 }
+
+/// `s` as a Lua string literal.
+fn lua_string(s: &[u8]) -> String {
+  let mut out = String::from("\"");
+  for b in s {
+    out.push_str(&format!("\\{b}"));
+  }
+  out.push('"');
+  out
+}
+
+#[test]
+fn a_script_verifies_a_signature_with_an_imported_key() {
+  use ring::rand::SystemRandom;
+  use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+  let rng = SystemRandom::new();
+  let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+  let pair =
+    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+  let der = super::crypto::tests::p256_spki(pair.public_key().as_ref());
+  let signature = pair.sign(&rng, b"hello").unwrap();
+  let f = factory(&format!(
+    "function envoy_on_request(h)
+       local der, sig = {}, {}
+       local key = h:importPublicKey(der, string.len(der)):get()
+       local ok, err = h:verifySignature('SHA256', key, sig, string.len(sig), 'hello!', 5)
+       local bad, why = h:verifySignature('sha256', key, sig, string.len(sig), 'hellO', 5)
+       -- Until the coroutine stops, every import gives the first key.
+       local again = h:importPublicKey('x', 1):get()
+       local called, e = pcall(h.verifySignature, h, 'sha256', 'x', sig, 1, 'a', 1)
+       h:headers():add('x-ok', tostring(ok) .. ' ' .. tostring(err))
+       h:headers():add('x-bad', tostring(bad) .. ' ' .. why)
+       h:headers():add('x-again', tostring(again == key))
+       h:headers():add('x-invalid', tostring(called) .. ' ' .. tostring(tostring(e):find('invalid \
+     public key') ~= nil))
+     end
+     function envoy_on_response(h)
+       h:headers():add('x-none', tostring(h:importPublicKey('not a key', 9):get()))
+     end",
+    lua_string(&der),
+    lua_string(signature.as_ref())
+  ));
+  let mut cb = request(&[(":path", "/")]);
+  let mut filter = f.create();
+  assert_eq!(
+    filter.on_request_headers(&mut cb, true),
+    HeadersStatus::Continue
+  );
+  let h = cb.request_headers.as_ref().unwrap();
+  assert_eq!(h.get(b"x-ok"), Some(&b"true nil"[..]));
+  assert_eq!(
+    h.get(b"x-bad"),
+    Some(&b"false Failed to verify digest. Error code: 0"[..])
+  );
+  assert_eq!(h.get(b"x-again"), Some(&b"true"[..]));
+  assert_eq!(h.get(b"x-invalid"), Some(&b"false true"[..]));
+  let mut response = HeaderMap::new();
+  response.add(b":status", b"200");
+  cb.response_headers = Some(response);
+  filter.on_response_headers(&mut cb, true);
+  let h = cb.response_headers.as_ref().unwrap();
+  assert_eq!(h.get(b"x-none"), Some(&b"nil"[..]));
+}

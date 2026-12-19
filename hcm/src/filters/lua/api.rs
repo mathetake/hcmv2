@@ -181,6 +181,11 @@ pub(super) struct Side {
   wrap_body: Cell<bool>,
   /// The header maps and the dynamic metadata that are iterated, by their bits.
   iterating: Cell<u8>,
+  /// `public_key_wrapper_`: the key `importPublicKey` gave since the coroutine last stopped, and
+  /// the count of its stops then.
+  public_key: RefCell<Option<(u64, Vec<u8>)>>,
+  /// `public_key_storage_`: the keys `importPublicKey` read, by their bytes.
+  public_keys: RefCell<HashMap<Vec<u8>, super::crypto::PublicKey>>,
 }
 
 const ITER_HEADERS: u8 = 1;
@@ -204,6 +209,8 @@ impl Side {
       epoch: Cell::new(0),
       wrap_body: Cell::new(false),
       iterating: Cell::new(0),
+      public_key: RefCell::new(None),
+      public_keys: RefCell::new(HashMap::new()),
     }
   }
 
@@ -878,11 +885,11 @@ pub(super) fn register(lua: &Lua) -> mlua::Result<()> {
     side.with(|cb| cb.clear_route_cache())?;
     nothing()
   })?;
-  for name in ["importPublicKey", "verifySignature", "stats"] {
-    method(lua, &raw, name, move |_, _, _| {
-      Err(error(format!("{name}() is not supported by HCM v2")))
-    })?;
-  }
+  method(lua, &raw, "importPublicKey", import_public_key)?;
+  method(lua, &raw, "verifySignature", verify_signature)?;
+  method(lua, &raw, "stats", |_, _, _| {
+    Err(error("stats() is not supported by HCM v2"))
+  })?;
   let shims: mlua::Function = lua.load(SHIMS).set_name("=hcm_v2").into_function()?;
   let methods: Table = shims.call((raw, Value::LightUserData(WAIT)))?;
   lua.set_named_registry_value(HANDLE, methods)?;
@@ -1634,6 +1641,79 @@ fn url_encode(pem: &str) -> String {
     }
   }
   out
+}
+
+/// The first `n` bytes of `s`, as many as it has.
+fn prefix(s: &[u8], n: i64) -> &[u8] {
+  &s[.. usize::try_from(n).unwrap_or(0).min(s.len())]
+}
+
+/// `importPublicKey(keyder, keyderLength)`: until the coroutine stops, the key of the first call,
+/// whatever later calls give.
+fn import_public_key(lua: &Lua, side: &Rc<Side>, args: MultiValue) -> mlua::Result<MultiValue> {
+  let der = string_arg(&args, 0, "importPublicKey")?;
+  let n = integer_arg(&args, 1, "importPublicKey")?;
+  let epoch = side.epoch.get();
+  let mut given = side.public_key.borrow_mut();
+  let key = match &*given {
+    Some((e, key)) if *e == epoch => key.clone(),
+    _ => {
+      // The wrapper has all of the string, and the key is under its first `n` bytes.
+      let key = match super::crypto::import_public_key_der(prefix(&der, n)) {
+        Some(parsed) => {
+          let mut keys = side.public_keys.borrow_mut();
+          keys.insert(prefix(&der, n).to_vec(), parsed);
+          der
+        },
+        None => Vec::new(),
+      };
+      *given = Some((epoch, key.clone()));
+      key
+    },
+  };
+  one(lua, PublicKey(Owner::of(side), key))
+}
+
+/// `verifySignature(hashFunction, pubkey, signature, signatureLength, data, dataLength)`: true and
+/// nil, or false and why not.
+fn verify_signature(lua: &Lua, side: &Rc<Side>, args: MultiValue) -> mlua::Result<MultiValue> {
+  const F: &str = "verifySignature";
+  let hash = string_arg(&args, 0, F)?;
+  let key = string_arg(&args, 1, F)?;
+  let keys = side.public_keys.borrow();
+  let Some(key) = keys.get(&key) else {
+    return Err(error("invalid public key"));
+  };
+  let signature = string_arg(&args, 2, F)?;
+  let signature_len = integer_arg(&args, 3, F)?;
+  let text = string_arg(&args, 4, F)?;
+  let text_len = integer_arg(&args, 5, F)?;
+  let outcome = super::crypto::verify_signature(
+    &String::from_utf8_lossy(&hash),
+    key,
+    prefix(&signature, signature_len),
+    prefix(&text, text_len),
+  );
+  let (ok, message) = match outcome {
+    Ok(()) => (true, Value::Nil),
+    Err(e) => (false, Value::String(lua.create_string(e)?)),
+  };
+  Ok(MultiValue::from_vec(vec![Value::Boolean(ok), message]))
+}
+
+/// `PublicKeyWrapper`, of the key's bytes, or of none for a key that did not parse.
+struct PublicKey(Owner, Vec<u8>);
+
+impl UserData for PublicKey {
+  fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+    methods.add_method("get", |lua, this, _: MultiValue| {
+      this.0.check()?;
+      match this.1.is_empty() {
+        true => Ok(Value::Nil),
+        false => Ok(Value::String(lua.create_string(&this.1)?)),
+      }
+    });
+  }
 }
 
 /// `route()`.
