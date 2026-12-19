@@ -175,6 +175,50 @@ pub(super) fn envoy_buffer(v: &[u8]) -> EnvoyBuffer {
   }
 }
 
+/// Writes every header of `map` to `result_headers`, if it is not null.
+///
+/// # Safety
+/// `result_headers` is null or has room for every header of `map`.
+pub(super) unsafe fn write_headers(
+  map: &HeaderMap,
+  result_headers: *mut abi::envoy_dynamic_module_type_envoy_http_header,
+) {
+  if result_headers.is_null() {
+    return;
+  }
+  for (i, (k, v)) in map.iter().enumerate() {
+    *result_headers.add(i) = abi::envoy_dynamic_module_type_envoy_http_header {
+      key_ptr: k.as_ptr() as *const c_char,
+      key_length: k.len(),
+      value_ptr: v.as_ptr() as *const c_char,
+      value_length: v.len(),
+    };
+  }
+}
+
+/// `getHeaderValueImpl` of Envoy's formatter and matcher callbacks: the `index`th value of `key`,
+/// in any case, in `result`, and how many there are in `total_count_out`.
+///
+/// # Safety
+/// `key` is a valid buffer, and `result` and `total_count_out` are null or writable.
+pub(super) unsafe fn header_value(
+  map: Option<&HeaderMap>,
+  key: ModuleBuffer,
+  result: *mut EnvoyBuffer,
+  index: usize,
+  total_count_out: *mut usize,
+) -> bool {
+  let key = bytes(key).to_ascii_lowercase();
+  let (value, count) = map.map_or((None, 0), |m| m.nth_and_count(&key, index));
+  if !total_count_out.is_null() {
+    *total_count_out = count;
+  }
+  if !result.is_null() {
+    *result = value.map_or(NULL_BUFFER, envoy_buffer);
+  }
+  value.is_some()
+}
+
 /// # Safety
 /// Called by a module with a valid `filter_envoy_ptr` and output pointers.
 #[no_mangle]
@@ -256,16 +300,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_http_get_headers(
     let Some(map) = header_kind(header_type).and_then(|k| s.headers(k)) else {
       return false;
     };
-    if !result_headers.is_null() {
-      for (i, (k, v)) in map.iter().enumerate() {
-        *result_headers.add(i) = abi::envoy_dynamic_module_type_envoy_http_header {
-          key_ptr: k.as_ptr() as *const c_char,
-          key_length: k.len(),
-          value_ptr: v.as_ptr() as *const c_char,
-          value_length: v.len(),
-        };
-      }
-    }
+    write_headers(map, result_headers);
     true
   })
 }

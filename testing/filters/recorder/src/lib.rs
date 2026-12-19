@@ -2070,6 +2070,117 @@ pub unsafe fn formatter_format(
   true
 }
 
+/// The matcher callbacks a module imports.
+pub struct MatcherCallbacks {
+  pub get_headers_size: unsafe extern "C" fn(*mut c_void, u32) -> usize,
+  pub get_headers: unsafe extern "C" fn(*mut c_void, u32, *mut Header) -> bool,
+  pub get_header_value:
+    unsafe extern "C" fn(*mut c_void, u32, Buffer, *mut Buffer, usize, *mut usize) -> bool,
+  pub set_error: unsafe extern "C" fn(*mut c_void),
+}
+
+/// The recorder's matcher, whose configuration is what it checks. It fails to be configured
+/// with `fail`.
+pub fn matcher_config_new(config: &[u8]) -> *const c_void {
+  if config == b"fail" {
+    return std::ptr::null();
+  }
+  Box::into_raw(Box::new(String::from_utf8_lossy(config).into_owned())) as *const c_void
+}
+
+/// # Safety
+/// `config` is one [`matcher_config_new`] made.
+pub unsafe fn matcher_config_destroy(config: *const c_void) {
+  drop(Box::from_raw(config as *mut String));
+}
+
+/// The header map a matcher's configuration names.
+fn header_type_named(name: &str) -> u32 {
+  match name {
+    "request" => REQUEST_HEADERS,
+    "request_trailers" => REQUEST_TRAILERS,
+    "response" => RESPONSE_HEADERS,
+    "response_trailers" => RESPONSE_TRAILERS,
+    _ => 99,
+  }
+}
+
+/// Whether the input matches the matcher's configuration:
+///
+/// - `MAP:NAME=VALUE`: a value of the header `NAME`, which may have capitals, is `VALUE`.
+/// - `keys:MAP:NAME`: the map has a header `NAME`, among all of its headers.
+/// - `size:MAP:N`: the map has `N` headers.
+/// - `error-if:NAME`: if the request has the header `NAME`, the matcher sets an error and matches;
+///   otherwise it does not match.
+///
+/// # Safety
+/// `config` is one [`matcher_config_new`] made, and `input` the input of the running match.
+pub unsafe fn matcher_match(
+  cb: &MatcherCallbacks,
+  config: *const c_void,
+  input: *mut c_void,
+) -> bool {
+  let config = &*(config as *const String);
+  let value_of = |map: u32, name: &str, index: usize, count: &mut usize| {
+    let mut v = Buffer::NULL;
+    (cb.get_header_value)(
+      input,
+      map,
+      Buffer::of(name.as_bytes()),
+      &mut v,
+      index,
+      count,
+    )
+    .then(|| v.bytes().to_vec())
+  };
+  if let Some(name) = config.strip_prefix("error-if:") {
+    let mut count = 0;
+    if value_of(REQUEST_HEADERS, name, 0, &mut count).is_some() {
+      (cb.set_error)(input);
+      return true;
+    }
+    return false;
+  }
+  if let Some(rest) = config.strip_prefix("keys:") {
+    let (map, name) = rest.split_once(':').unwrap_or((rest, ""));
+    let map = header_type_named(map);
+    let n = (cb.get_headers_size)(input, map);
+    let mut headers: Vec<Header> = (0 .. n)
+      .map(|_| Header {
+        key_ptr: std::ptr::null(),
+        key_length: 0,
+        value_ptr: std::ptr::null(),
+        value_length: 0,
+      })
+      .collect();
+    return (cb.get_headers)(input, map, headers.as_mut_ptr())
+      && headers.iter().any(|h| {
+        Buffer {
+          ptr: h.key_ptr,
+          length: h.key_length,
+        }
+        .bytes()
+          == name.as_bytes()
+      });
+  }
+  if let Some(rest) = config.strip_prefix("size:") {
+    let (map, n) = rest.split_once(':').unwrap_or((rest, ""));
+    return (cb.get_headers_size)(input, header_type_named(map)).to_string() == n;
+  }
+  let (map, rest) = config.split_once(':').unwrap_or(("", config));
+  let (name, wanted) = rest.split_once('=').unwrap_or((rest, ""));
+  let map = header_type_named(map);
+  let mut count = 0;
+  let mut index = 0;
+  while let Some(v) = value_of(map, name, index, &mut count) {
+    if v == wanted.as_bytes() {
+      return index < count;
+    }
+    index += 1;
+  }
+  false
+}
+
 /// Exports the recorder's hooks and imports its callbacks with names starting with `$prefix`, for
 /// example `"envoy_dynamic_module_"` or `"envoy_dynamic_module_v2_"`.
 #[macro_export]
@@ -2638,6 +2749,48 @@ macro_rules! export_recorder {
         get_local_reply_body: formatter_get_local_reply_body,
         get_access_log_type: formatter_get_access_log_type,
       };
+
+      extern "C" {
+        #[link_name = concat!($prefix, "callback_matcher_get_headers_size")]
+        fn matcher_get_headers_size(input: *mut c_void, header_type: u32) -> usize;
+        #[link_name = concat!($prefix, "callback_matcher_get_headers")]
+        fn matcher_get_headers(input: *mut c_void, header_type: u32, result: *mut Header) -> bool;
+        #[link_name = concat!($prefix, "callback_matcher_get_header_value")]
+        fn matcher_get_header_value(
+          input: *mut c_void,
+          header_type: u32,
+          key: Buffer,
+          result: *mut Buffer,
+          index: usize,
+          count: *mut usize,
+        ) -> bool;
+        #[link_name = concat!($prefix, "callback_matcher_set_error")]
+        fn matcher_set_error(input: *mut c_void);
+      }
+
+      static MATCHER: $crate::MatcherCallbacks = $crate::MatcherCallbacks {
+        get_headers_size: matcher_get_headers_size,
+        get_headers: matcher_get_headers,
+        get_header_value: matcher_get_header_value,
+        set_error: matcher_set_error,
+      };
+
+      #[export_name = concat!($prefix, "on_matcher_config_new")]
+      pub unsafe extern "C" fn matcher_config_new(
+        _envoy: *mut c_void,
+        _name: Buffer,
+        config: Buffer,
+      ) -> *const c_void {
+        $crate::matcher_config_new(config.bytes())
+      }
+      #[export_name = concat!($prefix, "on_matcher_config_destroy")]
+      pub unsafe extern "C" fn matcher_config_destroy(config: *const c_void) {
+        $crate::matcher_config_destroy(config)
+      }
+      #[export_name = concat!($prefix, "on_matcher_match")]
+      pub unsafe extern "C" fn matcher_match(config: *const c_void, input: *mut c_void) -> bool {
+        $crate::matcher_match(&MATCHER, config, input)
+      }
 
       #[export_name = concat!($prefix, "on_formatter_config_new")]
       pub unsafe extern "C" fn formatter_config_new(

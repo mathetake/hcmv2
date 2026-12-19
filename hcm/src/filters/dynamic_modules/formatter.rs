@@ -3,7 +3,15 @@
 //! callbacks, as Envoy's `DynamicModuleCommandParser` does.
 
 use super::attributes;
-use super::callbacks::{bytes, envoy_buffer, header_kind, EnvoyBuffer, ModuleBuffer, NULL_BUFFER};
+use super::callbacks::{
+  bytes,
+  envoy_buffer,
+  header_kind,
+  header_value,
+  write_headers,
+  EnvoyBuffer,
+  ModuleBuffer,
+};
 use super::loader::LoadedModule;
 use crate::filter::HeaderKind;
 use crate::format::Context;
@@ -12,7 +20,6 @@ use envoy_proxy_dynamic_modules_rust_sdk::abi;
 use envoy_types::pb::envoy::extensions::formatter::dynamic_modules::v3::DynamicModuleFormatter;
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::os::raw::c_char;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Arc;
 
@@ -275,16 +282,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_formatter_get_headers(
   let Some(map) = headers(context(ctx), header_type) else {
     return false;
   };
-  if !result_headers.is_null() {
-    for (i, (k, v)) in map.iter().enumerate() {
-      *result_headers.add(i) = abi::envoy_dynamic_module_type_envoy_http_header {
-        key_ptr: k.as_ptr() as *const c_char,
-        key_length: k.len(),
-        value_ptr: v.as_ptr() as *const c_char,
-        value_length: v.len(),
-      };
-    }
-  }
+  write_headers(map, result_headers);
   true
 }
 
@@ -302,18 +300,8 @@ pub unsafe extern "C" fn envoy_dynamic_module_v2_callback_formatter_get_header_v
   index: usize,
   total_count_out: *mut usize,
 ) -> bool {
-  let key = bytes(key).to_ascii_lowercase();
-  let (value, count) = match headers(context(ctx), header_type) {
-    Some(map) => map.nth_and_count(&key, index),
-    None => (None, 0),
-  };
-  if !total_count_out.is_null() {
-    *total_count_out = count;
-  }
-  if !result.is_null() {
-    *result = value.map_or(NULL_BUFFER, envoy_buffer);
-  }
-  value.is_some()
+  let map = headers(context(ctx), header_type);
+  header_value(map, key, result, index, total_count_out)
 }
 
 /// # Safety

@@ -4188,6 +4188,296 @@ const ROUTE_CONFIG: &str = r#"route_config:
                 match: {prefix: "/"}
                 name: none
                 direct_response: {status: 200, body: {inline_string: none}}
+  - name: modules
+    domains:
+    - modules.example.com
+    matcher:
+      matcher_list:
+        matchers:
+        - predicate:
+            single_predicate:
+              input:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
+              custom_match:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
+                  dynamic_module_config:
+                    name: RECORDER_MODULE
+                  matcher_name: rec
+                  matcher_config:
+                    '@type': type.googleapis.com/google.protobuf.StringValue
+                    value: error-if:x-err
+                  on_error: MATCH
+          on_match:
+            action:
+              name: errored
+              typed_config:
+                '@type': type.googleapis.com/envoy.config.route.v3.Route
+                match:
+                  prefix: /
+                name: errored
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: errored
+        - predicate:
+            single_predicate:
+              input:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
+              custom_match:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
+                  dynamic_module_config:
+                    name: RECORDER_MODULE
+                  matcher_name: rec
+                  matcher_config:
+                    '@type': type.googleapis.com/google.protobuf.StringValue
+                    value: error-if:x-err2
+          on_match:
+            action:
+              name: never
+              typed_config:
+                '@type': type.googleapis.com/envoy.config.route.v3.Route
+                match:
+                  prefix: /
+                name: never
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: never
+        - predicate:
+            single_predicate:
+              input:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
+              custom_match:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
+                  dynamic_module_config:
+                    name: RECORDER_MODULE
+                  matcher_name: rec
+                  matcher_config:
+                    '@type': type.googleapis.com/google.protobuf.StringValue
+                    value: request:x-a=1
+          on_match:
+            action:
+              name: a1
+              typed_config:
+                '@type': type.googleapis.com/envoy.config.route.v3.Route
+                match:
+                  prefix: /
+                name: a1
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: a1
+        - predicate:
+            single_predicate:
+              input:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
+              custom_match:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
+                  dynamic_module_config:
+                    name: RECORDER_MODULE
+                  matcher_name: rec
+                  matcher_config:
+                    '@type': type.googleapis.com/google.protobuf.StringValue
+                    value: request:X-B=two
+          on_match:
+            action:
+              name: b2
+              typed_config:
+                '@type': type.googleapis.com/envoy.config.route.v3.Route
+                match:
+                  prefix: /
+                name: b2
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: b2
+        - predicate:
+            single_predicate:
+              input:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
+              custom_match:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
+                  dynamic_module_config:
+                    name: RECORDER_MODULE
+                  matcher_name: rec
+                  matcher_config:
+                    '@type': type.googleapis.com/google.protobuf.StringValue
+                    value: keys:request:x-c
+          on_match:
+            action:
+              name: has-c
+              typed_config:
+                '@type': type.googleapis.com/envoy.config.route.v3.Route
+                match:
+                  prefix: /
+                name: has-c
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: has-c
+        - predicate:
+            single_predicate:
+              input:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
+              custom_match:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
+                  dynamic_module_config:
+                    name: RECORDER_MODULE
+                  matcher_name: rec
+                  matcher_config:
+                    '@type': type.googleapis.com/google.protobuf.StringValue
+                    value: response:x-a=1
+          on_match:
+            action:
+              name: response-a
+              typed_config:
+                '@type': type.googleapis.com/envoy.config.route.v3.Route
+                match:
+                  prefix: /
+                name: response-a
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: response-a
+        - predicate:
+            single_predicate:
+              input:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
+              custom_match:
+                name: module
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
+                  dynamic_module_config:
+                    name: RECORDER_MODULE
+                  matcher_name: rec
+                  matcher_config:
+                    '@type': type.googleapis.com/google.protobuf.StringValue
+                    value: keys:response:x-a
+          on_match:
+            action:
+              name: response-keys
+              typed_config:
+                '@type': type.googleapis.com/envoy.config.route.v3.Route
+                match:
+                  prefix: /
+                name: response-keys
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: response-keys
+        - predicate:
+            and_matcher:
+              predicate:
+              - single_predicate:
+                  input:
+                    name: module
+                    typed_config:
+                      '@type': type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
+                  custom_match:
+                    name: module
+                    typed_config:
+                      '@type': type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
+                      dynamic_module_config:
+                        name: RECORDER_MODULE
+                      matcher_name: rec
+                      matcher_config:
+                        '@type': type.googleapis.com/google.protobuf.StringValue
+                        value: request:x-d=1
+              - single_predicate:
+                  input:
+                    name: module
+                    typed_config:
+                      '@type': type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
+                  custom_match:
+                    name: module
+                    typed_config:
+                      '@type': type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
+                      dynamic_module_config:
+                        name: RECORDER_MODULE
+                      matcher_name: rec
+                      matcher_config:
+                        '@type': type.googleapis.com/google.protobuf.StringValue
+                        value: size:response:0
+              - single_predicate:
+                  input:
+                    name: module
+                    typed_config:
+                      '@type': type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
+                  custom_match:
+                    name: module
+                    typed_config:
+                      '@type': type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
+                      dynamic_module_config:
+                        name: RECORDER_MODULE
+                      matcher_name: rec
+                      matcher_config:
+                        '@type': type.googleapis.com/google.protobuf.StringValue
+                        value: size:response_trailers:0
+              - single_predicate:
+                  input:
+                    name: module
+                    typed_config:
+                      '@type': type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
+                  custom_match:
+                    name: module
+                    typed_config:
+                      '@type': type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
+                      dynamic_module_config:
+                        name: RECORDER_MODULE
+                      matcher_name: rec
+                      matcher_config:
+                        '@type': type.googleapis.com/google.protobuf.StringValue
+                        value: size:request_trailers:0
+          on_match:
+            action:
+              name: no-response
+              typed_config:
+                '@type': type.googleapis.com/envoy.config.route.v3.Route
+                match:
+                  prefix: /
+                name: no-response
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: no-response
+      on_no_match:
+        action:
+          name: none
+          typed_config:
+            '@type': type.googleapis.com/envoy.config.route.v3.Route
+            match:
+              prefix: /
+            name: none
+            direct_response:
+              status: 200
+              body:
+                inline_string: none
   - name: matcher
     domains: ["matcher.example.com"]
     matcher:

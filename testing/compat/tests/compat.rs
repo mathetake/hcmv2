@@ -1586,6 +1586,24 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       .collect(),
     ),
     (
+      "matcher_of_a_dynamic_module",
+      [
+        "x-err: 1\r\n",
+        "x-err2: 1\r\nx-a: 1\r\n",
+        "x-err2: 1\r\n",
+        "x-a: 0\r\nx-a: 1\r\n",
+        "x-a: 0\r\n",
+        "x-b: two\r\n",
+        "X-B: one\r\nx-b: two\r\n",
+        "x-c: anything\r\n",
+        "x-d: 1\r\n",
+        "",
+      ]
+      .iter()
+      .map(|h| req("/", &format!("Host: modules.example.com\r\n{h}")))
+      .collect(),
+    ),
+    (
       "matcher_exact_map_route_list",
       vec![req(
         "/api/x",
@@ -5885,6 +5903,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     custom_response_cases(),
     cel_cases(),
     module_formatter_cases(),
+    module_matcher_cases(),
     cel_string_cases(),
     cel_string_function_cases(),
     cel_format_cases(),
@@ -17677,6 +17696,61 @@ fn cel_format_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         )],
       ),
     ],
+  )]
+}
+
+/// The recorder's matcher in the custom response filter's tree, which reads the response's
+/// headers.
+fn module_matcher_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  use custom_response::{all, filter, local, matcher};
+  let module = |config: &str, on_error: &str| {
+    format!(
+      "{{single_predicate: {{input: {{name: m, typed_config: {{\"@type\": \
+       type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.\
+       HttpDynamicModuleMatchInput}}}}, custom_match: {{name: m, typed_config: {{\"@type\": \
+       type.googleapis.com/envoy.extensions.matching.input_matchers.dynamic_modules.v3.\
+       DynamicModuleMatcher, dynamic_module_config: {{name: RECORDER_MODULE}}, matcher_config: \
+       {{\"@type\": type.googleapis.com/google.protobuf.StringValue, value: \"{config}\"}}, \
+       on_error: {on_error}}}}}}}}}"
+    )
+  };
+  let tree = matcher(&[
+    (
+      module("response:x-up=teapot", "NO_MATCH"),
+      local("body: {inline_string: \"module teapot\\n\"}"),
+    ),
+    (
+      all(&[
+        module("request:x-m=1", "NO_MATCH"),
+        module("size:response_trailers:0", "NO_MATCH"),
+        module("keys:response:x-up", "NO_MATCH"),
+      ]),
+      local("body: {inline_string: \"module request\\n\"}"),
+    ),
+    (
+      module("error-if:x-e", "MATCH"),
+      local("body: {inline_string: \"module error\\n\"}"),
+    ),
+  ]);
+  let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
+  let z =
+    |path: &str, request: &str, headers: &str| with(path, &format!("{request}x-z: {headers}\r\n"));
+  vec![(
+    Additions {
+      filters: filter(&tree).leak(),
+      ..Additions::default()
+    },
+    vec![(
+      "module_matcher_of_custom_responses",
+      vec![
+        z("/z/s200/20", "", "x-up: teapot"),
+        z("/z/s200/20", "x-m: 1\r\n", "x-up: other"),
+        with("/z/s200/20", "x-m: 1\r\n"),
+        with("/z/s200/20", "x-e: 1\r\n"),
+        with("/z/s200/20", ""),
+        with("/nowhere", "x-e: 1\r\n"),
+      ],
+    )],
   )]
 }
 

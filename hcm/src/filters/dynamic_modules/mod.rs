@@ -10,6 +10,7 @@ pub mod callbacks;
 mod config_source;
 pub mod formatter;
 pub mod loader;
+pub mod matcher;
 mod timing;
 
 use crate::config_env::{self, ConfigEvents, ConfigScheduled};

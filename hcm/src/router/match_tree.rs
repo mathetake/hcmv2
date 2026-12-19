@@ -8,6 +8,7 @@
 use super::matcher::{StringMatcher, ValueMatcher};
 use crate::cel;
 use crate::filter_state::FilterState;
+use crate::filters::dynamic_modules::matcher as module_matcher;
 use crate::headers::HeaderMap;
 use crate::metadata::Step;
 use crate::metrics::Counter;
@@ -34,7 +35,9 @@ use envoy_types::pb::envoy::extensions::matching::common_inputs::ssl::v3::{
   SubjectInput,
   UriSanInput,
 };
+use envoy_types::pb::envoy::extensions::matching::http::dynamic_modules::v3 as module_inputs;
 use envoy_types::pb::envoy::extensions::matching::input_matchers::consistent_hashing::v3 as hashing;
+use envoy_types::pb::envoy::extensions::matching::input_matchers::dynamic_modules::v3 as modules;
 use envoy_types::pb::envoy::extensions::matching::input_matchers::ip::v3::Ip;
 use envoy_types::pb::envoy::extensions::matching::input_matchers::metadata::v3 as metadata_matcher;
 use envoy_types::pb::envoy::extensions::matching::input_matchers::runtime_fraction::v3 as fraction;
@@ -69,10 +72,13 @@ use envoy_types::pb::xds::r#type::matcher::v3::{Matcher, StringMatcher as XdsStr
 use envoy_types::pb::xds::r#type::v3::CelExpression;
 use fraction::RuntimeFraction;
 use hashing::ConsistentHashing;
+use module_inputs::HttpDynamicModuleMatchInput;
+use modules::DynamicModuleMatcher;
 use prost::{Message, Name};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 /// Adds a route of an action to the virtual host and returns its index.
 pub type AddRoute<'a> = dyn FnMut(&RouteProto) -> Result<usize, String> + 'a;
@@ -119,7 +125,8 @@ pub enum Inputs {
   /// A route table's, which `RouteActionValidationVisitor` limits to request headers, filter
   /// state and dynamic modules.
   RouteTable,
-  /// Any HTTP input, of which HCM v2 takes request headers, query parameters and filter state.
+  /// Any HTTP input, of which HCM v2 takes request headers, query parameters, filter state and
+  /// `HttpDynamicModuleMatchInput`.
   Http,
   /// Any HTTP input, where HCM v2 also takes the connection's addresses, server name and
   /// certificates, and whether the client is local.
@@ -206,6 +213,9 @@ enum Input {
   ResponseTrailer(Vec<u8>),
   /// `HttpAttributesCelMatchInput`: the stream's attributes, which only a CEL matcher reads.
   Cel,
+  /// `HttpDynamicModuleMatchInput`: the request's headers and the response's headers and
+  /// trailers, which only a dynamic module matcher reads.
+  DynamicModule,
   /// `HttpRequestQueryParamMatchInput`: the first value of the query parameter, decoded.
   QueryParam(Vec<u8>),
   /// `SourceTypeInput`: `local` for a peer on a loopback address or the local address's IP.
@@ -283,7 +293,7 @@ impl Input {
       Input::Subject => Some(&data.network?.certificates?.peer_subject)
         .filter(|s| !s.is_empty())
         .map(|s| Cow::Borrowed(s.as_bytes())),
-      Input::DynamicMetadata(..) | Input::Cel => None,
+      Input::DynamicMetadata(..) | Input::Cel | Input::DynamicModule => None,
       Input::QueryParam(name) => {
         let path = data.headers.get(b":path")?;
         crate::filters::header_mutation::QueryParams::parse_and_decode(path)
@@ -405,6 +415,9 @@ enum Predicate {
   /// `envoy.matching.matchers.consistent_hashing` and `runtime_fraction`: the xxHash64 of the
   /// input's value, with the seed, decides.
   Hashed(Input, u64, Hashed),
+  /// `envoy.matching.matchers.dynamic_modules`: the module decides on what a
+  /// `HttpDynamicModuleMatchInput` gives it.
+  Module(Arc<module_matcher::MatcherConfig>),
   Or(Vec<Predicate>),
   And(Vec<Predicate>),
   Not(Box<Predicate>),
@@ -454,7 +467,7 @@ impl MatchTree {
           Some(TreeType::CustomMatch(c)) => typed_value(c).0 == IP_MATCHER,
           _ => false,
         };
-        if input == Input::Cel {
+        if matches!(input, Input::Cel | Input::DynamicModule) {
           return Err(format!(
             "{}, currently only string type is supported in {}",
             unsupported_type(&input),
@@ -742,11 +755,9 @@ pub fn unknown_extension_of(name: &str, type_url: &str) -> String {
 
 const FILTER_STATE_INPUT: &str =
   "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.FilterStateInput";
-const DYNAMIC_MODULE_INPUTS: [&str; 2] = [
-  "type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.\
-   HttpDynamicModuleMatchInput",
-  "type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.DynamicModuleDataInput",
-];
+/// `envoy.matching.inputs.dynamic_module_string_data_input`, which is alpha.
+const DYNAMIC_MODULE_STRING_INPUT: &str =
+  "type.googleapis.com/envoy.extensions.matching.http.dynamic_modules.v3.DynamicModuleDataInput";
 
 /// An `HttpRequestHeaderMatchInput` or a `FilterStateInput`, the inputs HCM v2 takes of those
 /// `RouteActionValidationVisitor` allows, or of any HTTP input. The `field` of a
@@ -806,6 +817,9 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
   if matches!(inputs, Inputs::Rbac) {
     return rbac_input(input, type_url);
   }
+  if type_url == HttpDynamicModuleMatchInput::type_url() {
+    return Ok(Input::DynamicModule);
+  }
   if matches!(inputs, Inputs::Response) {
     if let Some(found) = response_input(input, type_url)? {
       return Ok(found);
@@ -817,7 +831,7 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
   if matches!(inputs, Inputs::Http | Inputs::Connection | Inputs::Response) {
     return Err(format!("match tree input {type_url} is not supported yet"));
   }
-  if DYNAMIC_MODULE_INPUTS.contains(&type_url) {
+  if type_url == DYNAMIC_MODULE_STRING_INPUT {
     return Err(format!(
       "route match tree input {type_url} is not supported yet"
     ));
@@ -1066,6 +1080,11 @@ impl Predicate {
       // What another input reads is no metadata value.
       Self::Metadata(..) => false,
       Self::Cel(_) => self.decide(data).unwrap_or(false),
+      Self::Module(m) => m.matches(
+        (!data.request_missing).then_some(data.headers),
+        data.response,
+        data.response_trailers,
+      ),
       Self::Or(list) => list.iter().any(|p| p.matches(data)),
       Self::And(list) => list.iter().all(|p| p.matches(data)),
       Self::Not(p) => !p.matches(data),
@@ -1081,7 +1100,7 @@ fn single(s: &SinglePredicate, inputs: Inputs) -> Result<Predicate, String> {
   match &s.matcher {
     Some(single_predicate::Matcher::ValueMatch(m)) => {
       let m = string_matcher(m)?;
-      if input == Input::Cel {
+      if matches!(input, Input::Cel | Input::DynamicModule) {
         return Err(unsupported_type(&input));
       }
       Ok(Predicate::Single(input, m))
@@ -1094,16 +1113,16 @@ fn single(s: &SinglePredicate, inputs: Inputs) -> Result<Predicate, String> {
 /// `SingleFieldMatcher::create`'s error for a matcher that does not read what its input gives:
 /// the stream's attributes, or a string as every other input gives.
 fn unsupported_type(input: &Input) -> String {
-  let kind = if *input == Input::Cel {
-    "cel_data_input"
-  } else {
-    "string"
+  let kind = match input {
+    Input::Cel => "cel_data_input",
+    Input::DynamicModule => "dynamic_module_data_input",
+    _ => "string",
   };
   format!("Unsupported data input type: {kind}")
 }
 
-/// The input matchers of Envoy's: the IP, metadata, CEL, consistent hashing and runtime fraction
-/// matchers.
+/// The input matchers of Envoy's: the IP, metadata, CEL, consistent hashing, runtime fraction
+/// and dynamic module matchers.
 fn custom_match(input: Input, c: &TypedExtensionConfig) -> Result<Predicate, String> {
   let (type_url, value) = typed_value(c);
   let decode_error = |e: prost::DecodeError| format!("matcher '{}': {e}", c.name);
@@ -1123,7 +1142,13 @@ fn custom_match(input: Input, c: &TypedExtensionConfig) -> Result<Predicate, Str
     }
     return Ok(Predicate::Cel(program));
   }
-  if input == Input::Cel
+  if type_url == DynamicModuleMatcher::type_url() {
+    if input != Input::DynamicModule {
+      return Err(unsupported_type(&input));
+    }
+    return Ok(Predicate::Module(module_matcher::new(value)?));
+  }
+  if matches!(input, Input::Cel | Input::DynamicModule)
     && [
       Ip::type_url(),
       metadata_matcher::Metadata::type_url(),
@@ -2337,7 +2362,7 @@ pub(crate) mod tests {
     assert!(err(list(vec![(state, route("r"))], None)).starts_with("input 'f': "));
     let mut module = exact("a", "1");
     if let Some(MatchType::SinglePredicate(s)) = &mut module.match_type {
-      s.input = Some(typed("m", DYNAMIC_MODULE_INPUTS[1].to_string(), vec![]));
+      s.input = Some(typed("m", DYNAMIC_MODULE_STRING_INPUT.to_string(), vec![]));
     }
     assert!(err(list(vec![(module, route("r"))], None)).ends_with("is not supported yet"));
     let mut custom = exact("a", "1");
@@ -2867,6 +2892,62 @@ pub(crate) mod tests {
         build_as(&map, inputs).err().unwrap(),
         "Unsupported data input type: cel_data_input, currently only string type is supported in \
          map matcher"
+      );
+    }
+  }
+
+  #[test]
+  fn dynamic_module_matchers_and_inputs_are_checked() {
+    let err = |inputs: Inputs, p: PredicateProto| {
+      build_as(&list(vec![(p, route("r"))], None), inputs)
+        .err()
+        .unwrap()
+    };
+    let input = || typed("m", HttpDynamicModuleMatchInput::type_url(), vec![]);
+    let module = || {
+      single_predicate::Matcher::CustomMatch(typed("mm", DynamicModuleMatcher::type_url(), vec![]))
+    };
+    // The RBAC filter may not read it, as Envoy's reads no input that may come after the
+    // request's headers.
+    assert_eq!(
+      err(Inputs::Rbac, single(input(), is("x"))),
+      format!(
+        "requirement violation while creating RBAC match tree: INVALID_ARGUMENT: RBAC HTTP filter \
+         cannot match on '{}'",
+        HttpDynamicModuleMatchInput::type_url()
+      )
+    );
+    for inputs in [
+      Inputs::RouteTable,
+      Inputs::Http,
+      Inputs::Connection,
+      Inputs::Response,
+    ] {
+      // A matcher reads the kind of input it is for.
+      for other in [is("x"), in_ranges(&[("10.0.0.0", 8)])] {
+        assert_eq!(
+          err(inputs, single(input(), other)),
+          "Unsupported data input type: dynamic_module_data_input"
+        );
+      }
+      assert_eq!(
+        err(inputs, single(header("a"), module())),
+        "Unsupported data input type: string"
+      );
+      // As Envoy's factory, which does not validate the proto.
+      assert_eq!(
+        err(inputs, single(input(), module())),
+        "Either 'name' or 'module' must be specified in dynamic_module_config"
+      );
+      let mut map = tree("a", false, vec![("x", route("r"))], None);
+      let Some(MatcherType::MatcherTree(t)) = &mut map.matcher_type else {
+        unreachable!()
+      };
+      t.input = Some(input());
+      assert_eq!(
+        build_as(&map, inputs).err().unwrap(),
+        "Unsupported data input type: dynamic_module_data_input, currently only string type is \
+         supported in map matcher"
       );
     }
   }
