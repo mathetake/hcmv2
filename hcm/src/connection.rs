@@ -6507,6 +6507,36 @@ fn request_tls_names(
   )
 }
 
+/// `CharTables::kGenericHeaderName`: the bytes of a token.
+static TOKEN: [bool; 256] = {
+  let mut table = [false; 256];
+  let mut c = 0;
+  while c < 256 {
+    let b = c as u8;
+    table[c] = b.is_ascii_alphanumeric()
+      || matches!(
+        b,
+        b'!'
+          | b'#'
+          | b'$'
+          | b'%'
+          | b'&'
+          | b'\''
+          | b'*'
+          | b'+'
+          | b'-'
+          | b'.'
+          | b'^'
+          | b'_'
+          | b'`'
+          | b'|'
+          | b'~'
+      );
+    c += 1;
+  }
+  table
+};
+
 /// `checkRequiredRequestHeaders` and `checkValidRequestHeaders`, which Envoy's codecs run on a
 /// request before they encode it: what keeps the request from being sent, if anything.
 fn request_headers_refusal(h: &HeaderMap) -> Option<String> {
@@ -6528,16 +6558,19 @@ fn request_headers_refusal(h: &HeaderMap) -> Option<String> {
   } else if !h.contains(b":path") {
     return missing(":path");
   }
-  let token = |n: &[u8]| {
-    n.iter()
-      .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(c))
-  };
+  // Each runs on every header of every request, so neither leaves its loop early, which lets the
+  // compiler vectorize it.
+  let token = |n: &[u8]| n.iter().fold(true, |ok, &c| ok & TOKEN[c as usize]);
   let name_is_valid = |n: &[u8]| match n {
     [b':'] => false,
     [b':', rest @ ..] => token(rest),
     _ => token(n),
   };
-  let value_is_valid = |v: &[u8]| v.iter().all(|&c| (c == b'\t' || c >= 0x20) && c != 0x7f);
+  // A tab or a byte from a space on, but DEL: `c ^ 0x16` puts the tab next to the space.
+  let value_is_valid = |v: &[u8]| {
+    v.iter()
+      .fold(true, |ok, &c| ok & ((c ^ 0x16) >= 0x1f) & (c != 0x7f))
+  };
   let (name, bad_name) = h.iter().find_map(|(name, value)| {
     if !name_is_valid(name) {
       Some((name, true))
