@@ -104,6 +104,7 @@ stats! {
   Gauge DownstreamCxHttp1Active "downstream_cx_http1_active",
   Gauge DownstreamCxHttp2Active "downstream_cx_http2_active",
   Gauge DownstreamCxHttp2Idle "downstream_cx_http2_idle",
+  Gauge Http2StreamsActive "http2.streams_active",
   Gauge DownstreamRqActive "downstream_rq_active",
   Gauge DownstreamCxUpgradesActive "downstream_cx_upgrades_active",
   Gauge DownstreamCxHttp1SoftDrain "downstream_cx_http1_soft_drain",
@@ -175,7 +176,11 @@ impl Stats {
 
   /// Subtracts one from the gauge.
   pub fn dec(&self, stat: Stat) {
-    self.update(stat, Update::Decrease(1));
+    self.sub(stat, 1);
+  }
+
+  pub fn sub(&self, stat: Stat, value: u64) {
+    self.update(stat, Update::Decrease(value));
   }
 
   pub fn record(&self, stat: Stat, value: u64) {

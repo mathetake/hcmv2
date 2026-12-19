@@ -172,6 +172,8 @@ pub struct Http2Connection {
   destroyed: bool,
   /// The connection has no stream, which `downstream_cx_http2_idle` counts.
   idle: bool,
+  /// The codec's streams that `http2.streams_active` counts.
+  counted_streams: usize,
   /// The codec is reading the client's frames, as Envoy's `dispatching_`.
   dispatching: bool,
   /// The connection's write buffer is over its high watermark.
@@ -243,6 +245,7 @@ impl Http2Connection {
       closed: false,
       destroyed: false,
       idle: false,
+      counted_streams: 0,
       dispatching: false,
       downstream_above: false,
       proactive_drain: false,
@@ -686,6 +689,7 @@ impl Http2Connection {
       return;
     }
     self.set_idle(false);
+    self.charge_codec();
     let stats = &self.shared.settings.stats;
     stats.inc(Stat::DownstreamCxDestroy);
     stats.dec(Stat::DownstreamCxActive);
@@ -1810,6 +1814,23 @@ impl Http2Connection {
   fn charge_codec(&mut self) {
     let counts = self.codec.take_counts();
     let stats = &self.shared.settings.stats;
+    let open = if self.destroyed {
+      0
+    } else {
+      self.codec.open_streams()
+    };
+    match open.cmp(&self.counted_streams) {
+      std::cmp::Ordering::Greater => stats.add(
+        Stat::Http2StreamsActive,
+        (open - self.counted_streams) as u64,
+      ),
+      std::cmp::Ordering::Less => stats.sub(
+        Stat::Http2StreamsActive,
+        (self.counted_streams - open) as u64,
+      ),
+      std::cmp::Ordering::Equal => {},
+    }
+    self.counted_streams = open;
     for (stat, n) in [
       (Stat::Http2RxReset, counts.rx_reset),
       (Stat::Http2TxReset, counts.tx_reset),

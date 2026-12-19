@@ -1911,6 +1911,11 @@ impl Http2Server {
     std::mem::take(&mut self.counts)
   }
 
+  /// The streams the codec keeps, which `http2.streams_active` counts.
+  pub fn open_streams(&self) -> usize {
+    self.streams.len()
+  }
+
   pub fn is_closed(&self) -> bool {
     self.closed
   }

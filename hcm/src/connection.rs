@@ -21248,7 +21248,7 @@ mod tests {
     }
 
     #[test]
-    fn an_http2_connection_without_streams_is_counted_idle() {
+    fn an_http2_connection_counts_its_streams_and_whether_it_is_idle() {
       let (mut c, _) = manager_with(
         vec![Behavior::Pass],
         route_to("backend"),
@@ -21259,39 +21259,55 @@ mod tests {
       );
       let mut client = TestClient::new();
       let mut d = crate::downstream::tests::FakeConnection::default();
-      let idle = |d: &mut crate::downstream::tests::FakeConnection| {
+      // The idle connections and the active streams.
+      let gauges = |d: &mut crate::downstream::tests::FakeConnection| {
         use crate::metrics::Update;
-        d.metrics
-          .iter()
-          .filter(|(id, _)| *id == Stat::DownstreamCxHttp2Idle as usize)
-          .map(|(_, u)| match u {
-            Update::Increment(v) | Update::Increase(v) => *v as i64,
-            Update::Decrease(v) => -(*v as i64),
-            _ => unreachable!(),
-          })
-          .sum::<i64>()
+        let sum = |stat: Stat| {
+          d.metrics
+            .iter()
+            .filter(|(id, _)| *id == stat as usize)
+            .map(|(_, u)| match u {
+              Update::Increment(v) | Update::Increase(v) => *v as i64,
+              Update::Decrease(v) => -(*v as i64),
+              _ => unreachable!(),
+            })
+            .sum::<i64>()
+        };
+        (
+          sum(Stat::DownstreamCxHttp2Idle),
+          sum(Stat::Http2StreamsActive),
+        )
       };
       crate::downstream::scoped(&mut d, || {
         c.start();
         exchange(&mut c, &mut client);
       });
-      assert_eq!(idle(&mut d), 1, "a connection starts idle");
+      assert_eq!(gauges(&mut d), (1, 0), "a connection starts idle");
       crate::downstream::scoped(&mut d, || {
         let _kept = client.request(get("/"), true);
         exchange(&mut c, &mut client);
       });
-      assert_eq!(idle(&mut d), 0, "a stream makes it busy");
+      assert_eq!(gauges(&mut d), (0, 1), "a stream makes it busy");
       crate::downstream::scoped(&mut d, || {
         c.on_upstream_ready(S1);
         let a = c.on_upstream_data(S1, OK, false);
         deliver(a, &mut client);
       });
-      assert_eq!(idle(&mut d), 1, "its last stream's end makes it idle");
+      assert_eq!(
+        gauges(&mut d),
+        (1, 0),
+        "its last stream's end makes it idle"
+      );
+      crate::downstream::scoped(&mut d, || {
+        let _kept = client.request(get("/"), false);
+        exchange(&mut c, &mut client);
+      });
+      assert_eq!(gauges(&mut d), (0, 1), "a request still coming");
       crate::downstream::scoped(&mut d, || {
         c.on_close_event(false);
         c.on_close();
       });
-      assert_eq!(idle(&mut d), 0, "the end of the connection");
+      assert_eq!(gauges(&mut d), (0, 0), "the end of the connection");
     }
 
     #[test]
