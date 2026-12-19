@@ -5840,6 +5840,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     grpc_http1_bridge_cases(),
     adaptive_concurrency_cases(),
     composite_cases(),
+    aws_request_signing_cases(),
     admission_control_cases(),
     ip_tagging_cases(),
     custom_response_cases(),
@@ -8900,6 +8901,139 @@ fn grpc_http1_bridge_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
 /// The admission control filter, made to reject every request once one has failed: with the
 /// threshold at 100% and so high an aggression, any failure takes the probability of rejection
 /// past what the random numbers reach.
+/// The AWS request signing filter, with inline credentials and a credentials file of the
+/// configuration's own. What the upstream sees has the signature and the date it is made at
+/// masked; the unit tests check signatures against Envoy's and AWS's.
+fn aws_request_signing_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const T: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.aws_request_signing.v3.AwsRequestSigning";
+  const TR: &str = "type.googleapis.com/envoy.extensions.filters.http.aws_request_signing.v3.\
+                    AwsRequestSigningPerRoute";
+  let filter = |rest: &str| {
+    format!("- name: aws\n  typed_config: {{\"@type\": {T}, region: us-east-1, {rest}}}\n").leak()
+  };
+  let inline =
+    "credential_provider: {inline_credential: {access_key_id: AKID, secret_access_key: secret}}";
+  let token = "credential_provider: {inline_credential: {access_key_id: AKID, secret_access_key: \
+               secret, session_token: tok}}";
+  let file = "credential_provider: {custom_credential_provider_chain: true, \
+              credentials_file_provider: {profile: p2, credentials_data_source: {inline_string: \
+              \"[default]\\naws_access_key_id=D\\naws_secret_access_key=d\\n[p2]\\n \
+              aws_access_key_id = P2 \\naws_secret_access_key=p2\\n\"}}}";
+  let routes = |per_route: &str| -> &'static str {
+    format!(
+      "route_config:\n  virtual_hosts:\n  - name: aws\n    domains: [\"*\"]\n    routes:\n    - \
+       match: {{prefix: /route}}\n      route: {{cluster: backend}}\n      \
+       typed_per_filter_config:\n        aws: {per_route}\n    - match: {{prefix: /}}\n      \
+       route: {{cluster: backend}}\n"
+    )
+    .leak()
+  };
+  let plain = routes(&format!(
+    "{{\"@type\": {TR}, stat_prefix: route., aws_request_signing: {{service_name: lambda, region: \
+     eu-west-1, use_unsigned_payload: true, {inline}}}}}"
+  ));
+  let host = "Host: example.com\r\n";
+  let post = |path: &str, headers: &str, body: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\n{host}{headers}content-length: {}\r\n\r\n{body}",
+        body.len()
+      )
+      .as_bytes(),
+    )
+  };
+  let chunked = |path: &str| {
+    Step::new(
+      format!(
+        "POST {path} HTTP/1.1\r\n{host}transfer-encoding: \
+         chunked\r\n\r\n3\r\nabc\r\n4\r\n1234\r\n0\r\n\r\n"
+      )
+      .as_bytes(),
+    )
+  };
+  let additions = |filters: &'static str, routes: &'static str| Additions {
+    filters,
+    routes,
+    ..Additions::default()
+  };
+  vec![
+    (
+      additions(
+        filter(&format!(
+          "service_name: service, host_rewrite: signed.example.com, match_excluded_headers: \
+           [{{exact: x-skip}}], {inline}"
+        )),
+        plain,
+      ),
+      vec![
+        (
+          "aws_request_signing_headers",
+          vec![
+            req("/", host),
+            req(
+              "/a/./b/../c%20d?z=1&a=2&a=1&e=%7E+x",
+              "Host: example.com:443\r\nx-skip: 1\r\nx-other:  a   b \r\nauthorization: \
+               mine\r\nx-amz-meta: m\r\ncontent-type: text/plain\r\n",
+            ),
+          ],
+        ),
+        (
+          "aws_request_signing_bodies",
+          vec![
+            post("/", "", "test1234"),
+            post("/", "", ""),
+            chunked("/chunked"),
+          ],
+        ),
+        (
+          "aws_request_signing_route",
+          vec![req("/route", host), post("/route/p", "", "body")],
+        ),
+      ],
+    ),
+    (
+      additions(
+        filter(&format!(
+          "service_name: s3, use_unsigned_payload: true, match_included_headers: [{{prefix: \
+           x-in}}], {token}"
+        )),
+        plain,
+      ),
+      vec![(
+        "aws_request_signing_s3_unsigned",
+        vec![
+          req(
+            "/bucket/a b@c/d%20e",
+            "Host: example.com\r\nx-in: 1\r\nx-out: 1\r\n",
+          ),
+          post("/bucket/key", "x-in-too: 2\r\n", "payload"),
+        ],
+      )],
+    ),
+    (
+      additions(
+        filter(&format!(
+          "service_name: vpc-lattice-svcs, query_string: {{expiration_time: 60s}}, {token}"
+        )),
+        plain,
+      ),
+      vec![(
+        "aws_request_signing_query_string",
+        vec![
+          req("/example/path", host),
+          req("/p?b=2&a=1&&b=1&c", host),
+          post("/", "", "data"),
+        ],
+      )],
+    ),
+    (
+      additions(filter(&format!("service_name: service, {file}")), plain),
+      vec![("aws_request_signing_credentials_file", vec![req("/", host)])],
+    ),
+  ]
+}
+
 /// The composite filter, as the action of an `ExtensionWithMatcher` around it or of its own
 /// tree, and an `ExtensionWithMatcher` that skips the filter it wraps.
 fn composite_cases() -> Vec<(Additions<'static>, Vec<Case>)> {

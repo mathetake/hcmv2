@@ -4,6 +4,7 @@ pub mod adaptive_concurrency;
 pub mod admission_control;
 pub mod alternate_protocols_cache;
 pub mod api_key_auth;
+pub mod aws_request_signing;
 pub mod bandwidth_limit;
 pub mod basic_auth;
 pub mod buffer;
@@ -118,6 +119,10 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (bandwidth_limit::TYPE_URL, bandwidth_limit::new_factory),
   (basic_auth::TYPE_URL, basic_auth::new_factory),
   (stateful_session::TYPE_URL, stateful_session::new_factory),
+  (
+    aws_request_signing::TYPE_URL,
+    aws_request_signing::new_factory,
+  ),
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
   (composite::TYPE_URL, composite::new_factory),
   (compressor::TYPE_URL, compressor::new_factory),
@@ -177,6 +182,10 @@ const ROUTE_CONFIGS: &[(&str, NewRouteConfig)] = &[
   (
     stateful_session::ROUTE_TYPE_URL,
     stateful_session::new_route_config,
+  ),
+  (
+    aws_request_signing::ROUTE_TYPE_URL,
+    aws_request_signing::new_route_config,
   ),
   (buffer::ROUTE_TYPE_URL, buffer::new_route_config),
   (composite::ROUTE_TYPE_URL, composite::new_route_config),

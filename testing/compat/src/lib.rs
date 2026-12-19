@@ -1741,10 +1741,10 @@ impl Envoy {
       let mut masked: Vec<String> = text
         .lines()
         .map(|l| {
-          mask_durations(
+          mask_aws_signature(&mask_durations(
             &l.replace("outlier_v1", "outlier_v*")
               .replace("outlier_v2", "outlier_v*"),
-          )
+          ))
         })
         .collect();
       // Tries that run at once, like mirrors, log in the order they end.
@@ -6516,6 +6516,56 @@ pub fn masked_request_id(id: &str) -> String {
   }
 }
 
+/// What an AWS signature has of the second it is made in: the `x-amz-date`, the date of the
+/// credential scope, and the signature, which are `*` in `line`, as headers or query parameters.
+fn mask_aws_signature(line: &str) -> String {
+  let lower = line.to_ascii_lowercase();
+  if lower.starts_with("x-amz-date:") {
+    return format!("{}: *", &line[.. "x-amz-date".len()]);
+  }
+  if !line.contains("AWS4-HMAC-SHA256") {
+    return line.to_string();
+  }
+  let mut out = line.to_string();
+  // Replaces what follows each `marker` while `keep` takes it.
+  let mask = |out: &mut String, marker: &str, keep: &dyn Fn(char) -> bool| {
+    let mut from = 0;
+    while let Some(at) = out[from ..].find(marker) {
+      let start = from + at + marker.len();
+      let len = out[start ..].chars().take_while(|c| keep(*c)).count();
+      out.replace_range(start .. start + len, "*");
+      from = start + 1;
+    }
+  };
+  let hex = |c: char| c.is_ascii_hexdigit();
+  let date = |c: char| c.is_ascii_alphanumeric();
+  mask(&mut out, "Signature=", &hex);
+  mask(&mut out, "X-Amz-Date=", &date);
+  // The scope's date follows the access key: `<key>/<date>/` or `<key>%2F<date>%2F`, in a
+  // `Credential=` or an `X-Amz-Credential=`.
+  {
+    let marker = "Credential=";
+    let mut from = 0;
+    while let Some(at) = out[from ..].find(marker) {
+      let start = from + at + marker.len();
+      let rest = &out[start ..];
+      let slash = rest.find('/').map(|i| (i, 1));
+      let encoded = rest.find("%2F").map(|i| (i, 3));
+      let Some((i, n)) = [slash, encoded].into_iter().flatten().min() else {
+        break;
+      };
+      let date_start = start + i + n;
+      let len = out[date_start ..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+      out.replace_range(date_start .. date_start + len, "*");
+      from = date_start + 1;
+    }
+  }
+  out
+}
+
 pub fn normalize_request(raw: &[u8]) -> String {
   let text = String::from_utf8_lossy(raw);
   let mut lines: Vec<&str> = text.split("\r\n").collect();
@@ -6553,6 +6603,7 @@ pub fn normalize_request(raw: &[u8]) -> String {
   lines
     .into_iter()
     .map(|line| {
+      let line = &mask_aws_signature(line);
       let lower = line.to_ascii_lowercase();
       if lower.starts_with("x-request-id:") {
         let value = line["x-request-id:".len() ..].trim();

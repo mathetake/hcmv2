@@ -172,6 +172,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | Admission control | `envoy.filters.http.admission_control` | |
 | Alternate protocols cache | `envoy.filters.http.alternate_protocols_cache` | Stores nothing: no upstream is HTTP/3 |
 | API key auth | `envoy.filters.http.api_key_auth` | |
+| AWS request signing | `envoy.filters.http.aws_request_signing` | SigV4; credentials inline, from the environment or a credentials file |
 | Bandwidth limit | `envoy.filters.http.bandwidth_limit` | |
 | Basic auth | `envoy.filters.http.basic_auth` | |
 | Buffer | `envoy.filters.http.buffer` | |
