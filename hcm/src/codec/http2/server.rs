@@ -99,6 +99,9 @@ enum Read {
   /// The payload of a `HEADERS` or `CONTINUATION` frame, whose block is read as it comes, as
   /// nghttp2 reads it.
   Block(BlockIn),
+  /// A `PUSH_PROMISE` frame, which nghttp2 reads up to its promised stream id, its pad length
+  /// first if it is padded, the start of which may wait in `buf`.
+  Promise(Head),
 }
 
 #[derive(Clone, Copy)]
@@ -568,6 +571,7 @@ impl Http2Server {
         Read::Preface(n) => self.read_preface(n, input),
         Read::Head => self.read_head(input),
         Read::Payload(head) => self.read_payload(head, input),
+        Read::Promise(head) => self.read_promise(head, input),
         Read::Data(_) => self.read_data(input),
         Read::Block(b) => self.read_block(b, input),
       };
@@ -653,7 +657,9 @@ impl Http2Server {
       PRIORITY => head.len == 5,
       RST_STREAM | WINDOW_UPDATE => head.len == 4,
       SETTINGS => head.len.is_multiple_of(6) && !(ack && head.len > 0),
-      PUSH_PROMISE => head.len >= 4,
+      // One that is padded is too short for its pad length and promised stream id once its pad
+      // length is in.
+      PUSH_PROMISE => head.flags & PADDED != 0 || head.len >= 4,
       PING => head.len == 8,
       GOAWAY => head.len >= 8,
       _ => true,
@@ -703,6 +709,13 @@ impl Http2Server {
         }
       },
       _ => {},
+    }
+    if head.kind == PUSH_PROMISE {
+      if head.len == 0 {
+        return self.fail(PROTOCOL_ERROR);
+      }
+      self.read = Read::Promise(head);
+      return;
     }
     self.read = if head.len == 0 {
       Read::Head
@@ -777,6 +790,28 @@ impl Http2Server {
       Read::Block(b)
     };
     input
+  }
+
+  /// Reads on in a `PUSH_PROMISE` frame, which a server is never sent: nghttp2 hands it to
+  /// Envoy's codec as an invalid one once its promised stream id is read, unless its pad length
+  /// leaves no room for that.
+  fn read_promise<'a>(&mut self, head: Head, input: &'a [u8]) -> &'a [u8] {
+    let fixed = if head.flags & PADDED != 0 { 5 } else { 4 };
+    let k = (fixed - self.buf.len()).min(input.len());
+    self.buf.extend_from_slice(&input[.. k]);
+    let pad = (fixed == 5).then(|| self.buf.first().copied()).flatten();
+    if pad.is_some_and(|pad| usize::from(pad) + 5 > head.len) {
+      self.buf.clear();
+      self.fail(PROTOCOL_ERROR);
+      return &[];
+    }
+    if self.buf.len() < fixed {
+      self.read = Read::Promise(head);
+      return &input[k ..];
+    }
+    self.buf.clear();
+    self.invalid(head.stream);
+    &[]
   }
 
   fn read_payload<'a>(&mut self, head: Head, input: &'a [u8]) -> &'a [u8] {
@@ -4834,6 +4869,24 @@ mod tests {
     r.request(1, GET, false);
     r.send(&frame(PUSH_PROMISE, END_HEADERS, 1, &[0, 0, 0, 2]));
     assert!(ended_invalid(&mut r, Some(1)));
+    // A promise is read up to its promised stream id, its pad length first.
+    let mut promise = frame(PUSH_PROMISE, PADDED, 1, &[2, 0, 0, 0, 2, 0x82, 0, 0]);
+    let mut r = Raw::new();
+    r.send(&promise[.. 9 + 4]);
+    assert!(!r.server.is_closed());
+    r.send(&promise[9 + 4 .. 9 + 5]);
+    assert!(ended_invalid(&mut r, None));
+    // One whose pad length leaves no room for the promised stream id breaks the protocol, at
+    // once; one too short for even its pad length, at its head.
+    promise[9] = 4;
+    let mut r = Raw::new();
+    r.send(&promise[.. 9 + 1]);
+    assert_eq!(goaway(&r.out()), Some(PROTOCOL_ERROR));
+    for len in [0, 3] {
+      let mut r = Raw::new();
+      r.send(&frame(PUSH_PROMISE, PADDED, 1, &vec![0; len])[.. 9]);
+      assert_eq!(goaway(&r.out()), (len == 0).then_some(PROTOCOL_ERROR));
+    }
   }
 
   #[test]

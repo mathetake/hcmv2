@@ -13930,6 +13930,14 @@ fn http2_odd_frame_cases() -> Vec<Case> {
       cut.truncate(11);
       cut
     }),
+    after(
+      "h2_odd_frame_push_promise_cut_short",
+      f(5, 0x4, 1, &[0, 0, 0, 2, 0x82, 0x86, 0x84])[.. 9 + 4].to_vec(),
+    ),
+    after(
+      "h2_odd_frame_push_promise_padded_past_its_stream_id",
+      f(5, 0xc, 1, &[4, 0, 0, 0, 2, 0x82, 0, 0])[.. 9 + 1].to_vec(),
+    ),
     after("h2_odd_frame_headers_huffman_end_before_the_value_ends", {
       // A Huffman coded value of 175 bytes whose first four are the end-of-string code.
       let mut value = block.clone();
