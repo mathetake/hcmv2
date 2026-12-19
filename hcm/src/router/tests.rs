@@ -1772,6 +1772,9 @@ fn grpc_timeout_values() {
     ("", None),
     ("123456789S", None),
     ("-1S", None),
+    // A value that ends in a character of more than one byte.
+    ("\u{434}", None),
+    ("1\u{434}", None),
   ] {
     h.set(b"grpc-timeout", value.as_bytes());
     assert_eq!(grpc_timeout_ms(&h), expected, "{value}");

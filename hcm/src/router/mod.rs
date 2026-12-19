@@ -1923,16 +1923,15 @@ pub(crate) fn is_grpc_request(h: &HeaderMap) -> bool {
 
 /// `Grpc::Common::getGrpcTimeout`, in milliseconds rounded up.
 fn grpc_timeout_ms(h: &HeaderMap) -> Option<u64> {
-  let v = std::str::from_utf8(h.get(b"grpc-timeout")?).ok()?;
-  let (digits, unit) = v.split_at(v.len().checked_sub(1)?);
-  let n = parse_ms(digits.as_bytes()).filter(|n| *n <= MAX_GRPC_TIMEOUT_VALUE)?;
+  let (unit, digits) = h.get(b"grpc-timeout")?.split_last()?;
+  let n = parse_ms(digits).filter(|n| *n <= MAX_GRPC_TIMEOUT_VALUE)?;
   Some(match unit {
-    "H" => n * 3_600_000,
-    "M" => n * 60_000,
-    "S" => n * 1000,
-    "m" => n,
-    "u" => n.div_ceil(1000),
-    "n" => n.div_ceil(1_000_000),
+    b'H' => n * 3_600_000,
+    b'M' => n * 60_000,
+    b'S' => n * 1000,
+    b'm' => n,
+    b'u' => n.div_ceil(1000),
+    b'n' => n.div_ceil(1_000_000),
     _ => return None,
   })
 }
