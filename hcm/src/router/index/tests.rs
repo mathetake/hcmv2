@@ -784,8 +784,8 @@ fn few_virtual_clusters_or_those_without_texts_have_no_index() {
   assert!(!of(100, |_| header_regex(":path", ".*/x")));
 }
 
-/// Many small tables, just over the size an index starts at, each against a few hundred requests:
-/// `INDEX_SEEDS` of them (300).
+/// Many small tables of routes and of virtual clusters, just over the size an index starts at,
+/// each against a few hundred requests: `INDEX_SEEDS` of them (300).
 #[test]
 fn small_tables_of_many_seeds_match_as_one_by_one() {
   let seeds: u64 = std::env::var("INDEX_SEEDS")
@@ -801,6 +801,8 @@ fn small_tables_of_many_seeds_match_as_one_by_one() {
       rc.ignore_path_parameters_in_path_matching = ignore
     });
     let (indexed, one_by_one) = tables(&rc);
+    let protos: Vec<_> = (0 .. n).map(|_| any_virtual_cluster(&mut r)).collect();
+    let (all, index) = virtual_clusters(&protos);
     for k in 0 .. 300 {
       let h = any_request(&mut r);
       let random = r.next();
@@ -808,6 +810,11 @@ fn small_tables_of_many_seeds_match_as_one_by_one() {
         indexed.route(&h, random),
         one_by_one.route(&h, random),
         "request {k} of seed {seed} ({n} routes): {h:?}"
+      );
+      assert_eq!(
+        picked(&all, &index, &h).0,
+        all.iter().position(|c| c.iter().all(|m| m.matches(&h))),
+        "request {k} of seed {seed} ({n} virtual clusters): {h:?}"
       );
     }
   }
