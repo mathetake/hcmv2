@@ -1845,8 +1845,9 @@ pub struct Additions<'a> {
   /// them is the path of the listener's access logs without its extension; what they write to
   /// `ACCESS_LOG.more.log` is read with the other logs.
   pub access_logs: &'a str,
-  /// Whether both HCMs have their route configuration and the router and nothing else, with every
-  /// setting at its default, in place of what the cases need.
+  /// Whether both HCMs have `routes` (in `scoped` if that is set), `hcm`, and `filters` before the
+  /// router and nothing else, with every other setting at its default, in place of what the cases
+  /// need.
   pub plain: bool,
   /// Whether there are the clusters `tls` and `tls_h2`, whose hosts take TLS: listeners that
   /// terminate it and pass the bytes on to the HTTP/1.1 and the HTTP/2 backend.
@@ -4621,12 +4622,20 @@ fn hcm_yaml(
     .replace("RECORDER_MODULE", recorder)
     .replace("TRACE_FILE", trace);
   if plain {
+    let routes = if scoped.is_empty() {
+      routes.to_string()
+    } else {
+      let body = routes.strip_prefix("route_config:\n").unwrap();
+      let lines: Vec<String> = body.lines().map(|l| format!("      {l}")).collect();
+      scoped.replace("ROUTES", &lines.join("\n"))
+    };
     let yaml = format!(
       r#""@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
 stat_prefix: {stat_prefix}
 {hcm}
 {routes}
 http_filters:
+{filters}
 - name: envoy.filters.http.router
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"#

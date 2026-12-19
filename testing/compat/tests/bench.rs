@@ -264,6 +264,19 @@ struct Setting {
 /// The route to the backend that most settings end with.
 const TO_BACKEND: &str = "route: {cluster: backend}";
 
+/// The routes of the standard cases: gRPC to the HTTP/2 backend, anything else to the HTTP/1.1
+/// one.
+fn standard_routes() -> String {
+  route_config(
+    "",
+    &format!(
+      "  - name: grpc\n    domains: [\"h2up.example.com\"]\n    routes:\n    - {{match: {{prefix: \
+       \"/\"}}, route: {{cluster: h2}}}}\n  - name: bench\n    domains: [\"*\"]\n    routes:\n    \
+       - {{match: {{prefix: \"/\"}}, {TO_BACKEND}}}\n"
+    ),
+  )
+}
+
 /// A `route_config` of these fields and virtual hosts, each YAML 2 spaces in.
 fn route_config(fields: &str, vhosts: &str) -> String {
   format!("route_config:\n{fields}  virtual_hosts:\n{vhosts}")
@@ -918,17 +931,20 @@ fn settings() -> Vec<Setting> {
   ));
   // A path of about 3 kB that the connection manager normalizes: dot segments and slashes to
   // merge in each of its 150 parts.
-  out.push(setting(
-    "long_path_to_normalize",
-    plain(),
-    shape(
-      &(0 .. 150)
-        .map(|i| format!("/s{i}/./x/..//t{i}"))
-        .collect::<String>(),
-      vec![],
-      0,
-    ),
-  ));
+  out.push(Setting {
+    hcm: "normalize_path: true\nmerge_slashes: true".to_string(),
+    ..setting(
+      "long_path_to_normalize",
+      plain(),
+      shape(
+        &(0 .. 150)
+          .map(|i| format!("/s{i}/./x/..//t{i}"))
+          .collect::<String>(),
+        vec![],
+        0,
+      ),
+    )
+  });
   // Responses of text that a compressor filter compresses, with each of its libraries.
   for (name, library, encoding) in [
     ("compressor_gzip_8k", "gzip.compressor.v3.Gzip", "gzip"),
@@ -1365,7 +1381,13 @@ fn v1_against_v2() {
   };
   pin();
   let backend = Backend::minimal();
-  let envoy = Envoy::start(&envoy_bin, &module_dir(), &backend);
+  let routes = standard_routes();
+  let additions = Additions {
+    routes: &routes,
+    plain: true,
+    ..Default::default()
+  };
+  let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
   print_header();
   compare(&envoy, cases());
 }
@@ -1404,6 +1426,7 @@ fn odd_configs() {
       filters: &s.filters,
       hcm: &s.hcm,
       scoped: &s.scoped,
+      plain: true,
       ..Default::default()
     };
     let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
@@ -1451,7 +1474,10 @@ fn many_workers() {
   );
   let backend = Backend::minimal_with(2 * workers);
   let envoy_cgroup = cgroup.join("envoy");
+  let routes = standard_routes();
   let additions = Additions {
+    routes: &routes,
+    plain: true,
     workers,
     cgroup: Some(&envoy_cgroup),
     // Each worker's own listen socket would take whichever connections the kernel's hash of

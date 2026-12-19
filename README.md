@@ -32,11 +32,11 @@ where it behaves differently from Envoy's HTTP connection manager.
 ## Performance
 
 `testing/compat/tests/bench.rs` puts the same load on Envoy's HTTP connection manager (v1) and HCM v2:
-two listeners of one Envoy with a single worker thread, proxying to the same local backend over
-HTTP/1.1 (HTTP/2 for gRPC). Each case keeps a fixed number of client connections busy; after a
-warm-up, the sides take turns running for 3 seconds, and each keeps its best of 2 rounds. The tables
-give v2's requests per second over v1's, from one run on an AMD EPYC 9R14. Ratios vary by up to
-about 15% between runs, and more for a new connection per request.
+two listeners of one Envoy with a single worker thread, each with only the router filter, proxying
+to the same local backend over HTTP/1.1 (HTTP/2 for gRPC). Each case keeps a fixed number of client
+connections busy; after a warm-up, the sides take turns running for 3 seconds, and each keeps its
+best of 2 rounds. The tables give v2's requests per second over v1's, from one run on the
+performance cores of an Intel i9-14900HX. Ratios vary by up to about 10% between runs.
 
 ```
 cargo build --release --workspace
@@ -45,69 +45,71 @@ HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compa
 
 | Request | HTTP/1.1, 16 connections | HTTP/2, 4 connections x 8 streams |
 |---|---|---|
-| GET, 2-byte response | 1.53x | 1.50x |
-| 30 extra headers | 1.49x | 1.53x |
-| 8 KB cookie | 1.59x | 1.49x |
-| 4 KiB response | 1.48x | 1.50x |
-| 64 KiB response | 1.33x | 1.30x |
-| 1 MiB response | 1.10x | 1.09x |
-| 1 KiB request body | 1.46x | 1.41x |
-| 64 KiB request body | 1.28x | 1.35x |
-| 1 MiB request body | 1.08x | 1.12x |
+| GET, 2-byte response | 1.26x | 1.38x |
+| 30 extra headers | 1.57x | 1.63x |
+| 8 KB cookie | 1.91x | 1.64x |
+| 4 KiB response | 1.26x | 1.37x |
+| 64 KiB response | 1.17x | 1.23x |
+| 1 MiB response | 0.99x | 1.07x |
+| 1 KiB request body | 1.27x | 1.41x |
+| 64 KiB request body | 1.20x | 1.26x |
+| 1 MiB request body | 1.02x | 1.17x |
 
 | Other loads | v2 / v1 |
 |---|---|
-| HTTP/1.1, 1 connection | 1.49x |
-| HTTP/1.1, 64 connections | 1.57x |
-| HTTP/1.1, a new connection per request | 1.31x |
-| HTTP/2, 1 connection, 1 stream | 1.45x |
-| HTTP/2, 1 connection, 100 streams | 1.42x |
-| gRPC unary | 1.73x |
-| gRPC client streaming, 10 messages | 1.70x |
-| gRPC server streaming, 10 messages | 1.71x |
-| gRPC bidirectional streaming, 10 messages each way | 1.72x |
+| HTTP/1.1, 1 connection | 1.19x |
+| HTTP/1.1, 64 connections | 1.29x |
+| HTTP/1.1, a new connection per request | 1.17x |
+| HTTP/2, 1 connection, 1 stream | 1.32x |
+| HTTP/2, 1 connection, 100 streams | 1.35x |
+| gRPC unary | 1.70x |
+| gRPC client streaming, 10 messages | 1.78x |
+| gRPC server streaming, 10 messages | 2.18x |
+| gRPC bidirectional streaming, 10 messages each way | 1.97x |
 
-`odd_configs` sends the GET through larger configurations, from one run on an Intel i9-14900HX.
+`odd_configs` sends the GET through larger configurations.
 
 | Configuration | HTTP/1.1, 16 connections | HTTP/2, 4 connections x 8 streams |
 |---|---|---|
-| 1000 prefix routes | 1.95x | 2.15x |
-| 1000 exact path routes | 2.07x | 2.12x |
-| 200 regex routes | 1.87x | 2.03x |
-| 200 URI template routes | 1.96x | 2.13x |
-| 100 routes of 20 header matchers | 3.89x | 4.12x |
-| 100 routes of 10 query parameter matchers | 3.54x | 3.87x |
-| 100 routes of a cookie matcher | 1.54x | 1.59x |
-| 10000 virtual hosts | 1.55x | 1.64x |
-| 2000 wildcard domains | 1.52x | 1.61x |
-| 1000 route scopes | 1.43x | 1.54x |
-| Matcher tree of 10000 paths | 1.56x | 1.65x |
-| Matcher list of 200 header predicates | 1.74x | 1.82x |
-| 20 headers added at each of 3 levels | 1.73x | 1.68x |
-| 100 headers to remove | 1.56x | 1.53x |
-| 100 weighted clusters | 1.50x | 1.69x |
-| 200 virtual clusters | 1.77x | 1.86x |
-| 20 hash policies | 1.60x | 1.61x |
-| Retry policy with long lists | 1.53x | 1.50x |
-| Route with every per-route feature | 1.52x | 1.43x |
-| Mirrored request | 1.64x | 1.60x |
-| Direct response | 1.58x | 1.79x |
-| 100 local reply mappers | 1.52x | 1.65x |
-| 50 early header mutations | 1.69x | 1.66x |
-| 100 trusted `x-forwarded-for` ranges | 2.01x | 2.13x |
-| 500 RBAC policies | 3.98x | 4.46x |
-| 200 JWT rules | 1.65x | 1.76x |
-| 200 CORS origins | 1.59x | 1.72x |
-| 20 header mutation filters | 1.41x | 1.46x |
-| Local rate limit of 100 descriptors | 1.53x | 1.57x |
-| 8 kB of JSON compressed with gzip | 1.30x | 1.22x |
-| 8 kB of JSON compressed with Brotli | 1.18x | 1.10x |
-| 2.5 kB path to normalize | 1.57x | 1.52x |
-| 90 request headers | 1.79x | 1.73x |
+| 1000 prefix routes | 1.78x | 2.03x |
+| 1000 exact path routes | 1.80x | 2.10x |
+| 200 regex routes | 1.63x | 1.87x |
+| 200 URI template routes | 1.80x | 2.11x |
+| 100 routes of 20 header matchers | 4.42x | 5.32x |
+| 100 routes of 10 query parameter matchers | 4.05x | 4.70x |
+| 100 routes of a cookie matcher | 1.34x | 1.45x |
+| 10000 virtual hosts | 1.25x | 1.40x |
+| 2000 wildcard domains | 1.26x | 1.36x |
+| 1000 route scopes | 1.22x | 1.32x |
+| Matcher tree of 10000 paths | 1.30x | 1.47x |
+| Matcher list of 200 header predicates | 1.50x | 1.69x |
+| 20 headers added at each of 3 levels | 1.60x | 1.58x |
+| 100 headers to remove | 1.46x | 1.42x |
+| 100 weighted clusters | 1.24x | 1.36x |
+| 200 virtual clusters | 1.63x | 1.75x |
+| 20 hash policies | 1.48x | 1.53x |
+| Retry policy with long lists | 1.22x | 1.31x |
+| Route with every per-route feature | 1.21x | 1.28x |
+| Mirrored request | 1.45x | 1.46x |
+| Direct response | 1.33x | 1.61x |
+| 100 local reply mappers | 1.32x | 1.57x |
+| 50 early header mutations | 1.60x | 1.60x |
+| 100 trusted `x-forwarded-for` ranges | 2.03x | 2.27x |
+| 500 RBAC policies | 4.66x | 5.46x |
+| 200 JWT rules | 1.38x | 1.55x |
+| 200 CORS origins | 1.27x | 1.35x |
+| 20 header mutation filters | 1.22x | 1.33x |
+| Local rate limit of 100 descriptors | 1.22x | 1.36x |
+| 8 kB of JSON compressed with gzip | 1.04x | 1.07x |
+| 8 kB of JSON compressed with Brotli | 0.96x | 0.96x |
+| 8 kB of JSON compressed with Zstandard | 1.38x | 1.37x |
+| 2.5 kB path to normalize | 1.53x | 1.48x |
+| 90 request headers | 2.04x | 1.88x |
 
 `many_workers` runs Envoy in a cgroup of its own with a worker for each of its 8 CPUs, and the load in
 another cgroup on 32 other CPUs, with 32 connections per worker (Envoy's exact connection balance).
-v1 and v2 share the one Envoy, so they have the same workers and CPUs.
+v1 and v2 share the one Envoy, so they have the same workers and CPUs. This table is from one run
+on an AMD EPYC 9R14 with the compat suite's filter chain.
 
 ```
 ./testing/compat/bench-cgroup.sh 8-15 16-47 env HCM_PROFILE=release ENVOY_BIN=path/to/envoy cargo test --release -p hcm_v2_compat --test bench many_workers -- --ignored --nocapture
