@@ -13720,6 +13720,9 @@ fn http2_odd_frame_cases() -> Vec<Case> {
     (name, vec![step(&bytes)])
   };
   let headers_first = [preface, &get(1)[..]].concat();
+  let burst = |name: &'static str, frames: Vec<u8>| -> Case {
+    (name, vec![step(&[&h2_hello()[..], &frames[..]].concat())])
+  };
   vec![
     first_frame("h2_first_frame_headers", get(1)),
     first_frame("h2_first_frame_ping", f(6, 0, 0, &[0; 8])),
@@ -13729,6 +13732,24 @@ fn http2_odd_frame_cases() -> Vec<Case> {
     (
       "h2_first_frame_headers_split",
       vec![step(&headers_first[.. 28]), step(&headers_first[28 ..])],
+    ),
+    // A frame for a stream whose request ended, read with the request, while it waits for its
+    // response.
+    burst(
+      "h2_data_after_the_request_ended",
+      [&get(1)[..], &f(0, 0, 1, b"late")[..]].concat(),
+    ),
+    burst(
+      "h2_data_ending_after_the_request_ended",
+      [&get(1)[..], &f(0, 1, 1, b"late")[..]].concat(),
+    ),
+    burst(
+      "h2_headers_after_the_request_ended",
+      [
+        &get(1)[..],
+        &f(1, 5, 1, &[0, 3, b'x', b'-', b't', 1, b'1'])[..],
+      ]
+      .concat(),
     ),
     after("h2_odd_frame_ping_on_a_stream", f(6, 0, 1, &[0; 8])),
     after("h2_odd_frame_ping_long", f(6, 0, 0, &[0; 9])),

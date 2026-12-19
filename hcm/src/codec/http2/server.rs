@@ -748,7 +748,9 @@ impl Http2Server {
         s.recv_open &= head.flags & END_STREAM == 0;
         Ok(false)
       },
-      Some(_) => Err(STREAM_CLOSED),
+      // The peer ended its request, and its stream waits for the response: nghttp2 ends the
+      // session for "DATA: stream in half-closed(remote)".
+      Some(_) => return self.fail(STREAM_CLOSED),
       None => match self.how_gone(id) {
         // The peer ended the stream and sends on it still.
         Some(false) => return self.fail(STREAM_CLOSED),
@@ -1179,7 +1181,9 @@ impl Http2Server {
           content_length: s.content_left.map(|left| left + s.received),
         })
       },
-      Some(_) => To::Table(After::StreamError(STREAM_CLOSED)),
+      // The peer ended its request, and its stream waits for the response: nghttp2 hands the
+      // frame to Envoy's codec as an invalid one, for "HEADERS: stream closed".
+      Some(_) => return self.invalid(id),
       None if id <= self.highest_seen => match self.how_gone(id) {
         // The peer ended the stream and sends on it still.
         Some(false) => return self.fail(STREAM_CLOSED),
@@ -1396,7 +1400,6 @@ impl Http2Server {
       To::Table(after) => {
         match after {
           After::Nothing => {},
-          After::StreamError(code) => self.stream_error(id, code),
           After::Reset(code) => self.write_rst(id, code),
         }
         // The request of a stream whose response ended is over with its block.
@@ -2649,8 +2652,6 @@ enum To {
 #[derive(Clone, Copy)]
 enum After {
   Nothing,
-  /// A stream error with this code.
-  StreamError(u32),
   /// A reset with this code, of a stream that is gone.
   Reset(u32),
 }
@@ -3800,20 +3801,28 @@ mod tests {
     assert_eq!(flood(&mut r), Some((Flood::WindowUpdateFrames, None)));
   }
 
+  /// nghttp2 ends the session for `DATA` on a stream whose request ended and that waits for its
+  /// response, and hands a `HEADERS` on it to Envoy's codec as an invalid frame.
   #[test]
-  fn data_on_a_half_closed_stream_resets_it() {
+  fn data_or_headers_on_a_half_closed_stream_end_the_connection() {
     let mut r = Raw::new();
     r.request(1, GET, true);
     r.events();
     r.send(&frame(DATA, 0, 1, b"a"));
-    assert_eq!(rst(&r.out(), 1), Some(STREAM_CLOSED));
-    assert_eq!(
-      r.events(),
-      [Http2Event::Reset {
-        stream: 1,
-        remote: false
-      }]
-    );
+    let out = r.out();
+    assert_eq!(goaway(&out), Some(STREAM_CLOSED));
+    assert_eq!(rst(&out, 1), None);
+    assert_eq!(r.events(), [Http2Event::Error { protocol: true }]);
+    assert!(r.server.is_closed());
+
+    let mut r = Raw::new();
+    r.request(1, GET, true);
+    r.events();
+    let trailers = r.headers(1, &[("x-t", "1")], true);
+    r.send(&trailers);
+    assert!(r.out().is_empty());
+    assert_eq!(r.events(), [Http2Event::Invalid { stream: Some(1) }]);
+    assert!(r.server.is_closed());
   }
 
   #[test]
