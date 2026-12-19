@@ -1109,8 +1109,6 @@ fn an_attribute_that_is_not_there_to_read_is_refused() {
   let ready = |text: &str| Program::parse(text).map(|_| ()).err();
   for attribute in [
     "connection.peer_certificate_valid",
-    "connection.termination_details",
-    "connection.transport_failure_reason",
     "upstream.tls_version",
     "upstream.subject_peer_certificate",
     "upstream.locality",
@@ -1145,6 +1143,8 @@ fn an_attribute_that_is_not_there_to_read_is_refused() {
     "has(request.node)",
     "has(connection.locality)",
     "has(upstream.termination_details)",
+    "has(connection.termination_details)",
+    "has(connection.transport_failure_reason)",
     "metadata.filter_metadata",
     "{'node': 1}.node == 1",
     "connection[request.path] == 1",

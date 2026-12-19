@@ -44,11 +44,10 @@ impl Root {
   /// that names one is refused, rather than left never to be true where Envoy's may be.
   pub fn lacks(self, key: &str) -> bool {
     match self {
-      // Whether the peer's certificate was validated is not known here.
-      Self::Connection => matches!(
-        key,
-        "peer_certificate_valid" | "termination_details" | "transport_failure_reason"
-      ),
+      // Whether the peer's certificate was validated is not known here. The termination details
+      // and transport failure reason are of the connection's own stream info, never of a
+      // stream's: they are not there, as for any key Envoy does not have.
+      Self::Connection => key == "peer_certificate_valid",
       Self::Upstream => matches!(
         key,
         "tls_version"
