@@ -13873,6 +13873,15 @@ fn http2_odd_frame_cases() -> Vec<Case> {
       "h2_odd_frame_data_padded_too_far",
       [f(0, 0x8, 3, &[5, b'a']), get(5)].concat(),
     ),
+    // The data of a frame read in two pieces is decoded at once.
+    (
+      "h2_odd_frame_data_in_two_reads",
+      vec![
+        step(&open),
+        step(&f(0, 1, 3, b"abcdef")[.. 12]),
+        step(b"def"),
+      ],
+    ),
     after(
       "h2_odd_frame_headers_padded_too_far",
       [f(1, 0xd, 3, &padded), get(5)].concat(),

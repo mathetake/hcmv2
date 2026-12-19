@@ -675,6 +675,9 @@ pub struct Connection {
   joining: bool,
   /// The frame the codec passed on data of last has more of it to read.
   frame_open: bool,
+  /// What came of that frame's data so far, decoded with the rest of it, as Envoy's codec decodes
+  /// the data of a frame at once.
+  frame_data: Body,
   /// The same for the last write to the downstream.
   downstream_tail_body: bool,
   /// Boxed, as it is large and changes hands as the stream's events are handled.
@@ -901,6 +904,7 @@ impl Connection {
       chunk_len: 0,
       joining: false,
       frame_open: false,
+      frame_data: Body::default(),
       downstream_tail_body: false,
       stream: None,
       actions: Vec::new(),
@@ -3210,8 +3214,17 @@ impl Connection {
           end_stream,
         } => self.start_stream(stream, headers, end_stream),
         ServerEvent::Data {
-          data, end_stream, ..
+          data, more: true, ..
+        } => self.frame_data.append(data),
+        ServerEvent::Data {
+          mut data,
+          end_stream,
+          ..
         } => {
+          if !self.frame_data.is_empty() {
+            let rest = std::mem::replace(&mut data, std::mem::take(&mut self.frame_data));
+            data.append(rest);
+          }
           self.touch_stream();
           let now = self.shared.env.monotonic_nanos();
           if let Some(s) = self.stream.as_deref_mut() {
