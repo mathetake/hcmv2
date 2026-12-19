@@ -1197,7 +1197,7 @@ impl Http2Connection {
     if s.connection.try_auto(id) {
       s.connection.settle_upstream(id, true);
     }
-    let actions = s.connection.on_upstream_ready_with(id, Some(session));
+    let actions = s.connection.on_upstream_joined(id, session);
     self.settle_stream(index, actions);
   }
 

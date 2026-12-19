@@ -77,6 +77,9 @@ pub enum ClusterStat {
   FlowControlResumedReading,
   FlowControlBackedUp,
   FlowControlDrained,
+  /// `upstream_rq_total`, which the TCP connection pool charges once for each connection it hands
+  /// out, and the module for each stream that joins a shared HTTP/2 connection.
+  RqTotal,
 }
 
 /// The counters of `VirtualClusterStats` and `RouteStats`.

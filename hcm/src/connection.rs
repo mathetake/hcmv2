@@ -726,6 +726,8 @@ pub struct Connection {
   parked: smallvec::SmallVec<[(UpstreamId, Http2Session); 1]>,
   /// The session the connection that is getting ready resumes.
   resumed: Option<(UpstreamId, Http2Session)>,
+  /// The try that is getting ready joins a shared HTTP/2 connection, which no pool handed out.
+  joined: bool,
   /// The connection had no stream when draining started.
   idle_since_drain_start: bool,
   /// `proactive_drain_`: the connection drained on its own late in a drain sequence.
@@ -922,6 +924,7 @@ impl Connection {
       awaiting_connect: None,
       parked: smallvec::SmallVec::new(),
       resumed: None,
+      joined: false,
       idle_since_drain_start: false,
       proactive_drain: false,
       connection_draining: false,
@@ -1577,6 +1580,15 @@ impl Connection {
     actions
   }
 
+  /// Like [`Connection::on_upstream_ready_with`], for a try that joins the shared HTTP/2 connection
+  /// whose session is `session`.
+  pub fn on_upstream_joined(&mut self, id: UpstreamId, session: Http2Session) -> Vec<Action> {
+    self.joined = true;
+    let actions = self.on_upstream_ready_with(id, Some(session));
+    self.joined = false;
+    actions
+  }
+
   /// The session of the HTTP/2 connection `id`, which the try on it runs on.
   pub fn upstream_session(&self, id: UpstreamId) -> Option<Http2Session> {
     match self.upstream {
@@ -1651,6 +1663,9 @@ impl Connection {
     } else if matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id) {
       if self.gate_request(id) {
         return self.take_actions();
+      }
+      if self.joined {
+        self.charge_cluster(ClusterStat::RqTotal);
       }
       self.begin_try(id);
       self.flow_begin(id);
@@ -19654,6 +19669,44 @@ mod tests {
         Some(("10.0.0.2:80".to_string(), true)),
         "the connection goes to the host picked"
       );
+    }
+
+    #[test]
+    fn a_stream_that_joins_a_shared_http2_upstream_connection_counts_as_an_upstream_request() {
+      let rq_total = |actions: &[Action]| {
+        actions
+          .iter()
+          .filter(|a| {
+            matches!(
+              a,
+              Action::RouterStat(RouterStat::Cluster { cluster, stat: ClusterStat::RqTotal })
+                if &**cluster == "backend"
+            )
+          })
+          .count()
+      };
+      let mut c = manager();
+      let mut d = crate::downstream::tests::FakeConnection {
+        http2_clusters: vec!["backend".to_string()],
+        ..Default::default()
+      };
+      let mut client = TestClient::new();
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+        let _f1 = client.request(get("/1"), true).0;
+        exchange(&mut c, &mut client);
+        // The pool counted the stream it handed the connection to.
+        assert_eq!(rq_total(&c.on_upstream_ready(S1)), 0);
+        let _f2 = client.request(get("/2"), true).0;
+        let second = exchange(&mut c, &mut client);
+        assert!(
+          !text(&second).iter().any(|t| t.starts_with("CONNECT")),
+          "{:?}",
+          text(&second)
+        );
+        assert_eq!(rq_total(&second), 1);
+      });
     }
 
     #[test]

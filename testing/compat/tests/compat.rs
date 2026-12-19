@@ -55,10 +55,9 @@ fn hcm_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i64>
 
 /// The router's counters of clusters and virtual hosts, and its flow control counters of clusters,
 /// which both HCMs charge. The connection pools' counters of clusters are left out, as HCM v2 uses
-/// TCP pools instead of HTTP ones.
+/// TCP pools instead of HTTP ones, except `upstream_rq_total`, which HCM v2 keeps.
 fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i64> {
   const POOL: &[&str] = &[
-    "upstream_rq_total",
     "upstream_rq_active",
     "upstream_rq_cancelled",
     "upstream_rq_rx_reset",
@@ -93,15 +92,42 @@ fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i
       .into_iter()
       .filter(|(name, _)| !name.contains("nghttp2_") && !name.contains("oghttp2_")),
   );
-  // Each HCM has its own cluster for outlier detection.
+  // Each HCM has its own cluster for outlier detection, and its TLS client its own cluster.
   let (own, other) = match hcm {
-    Hcm::V1 => ("outlier_v1", "outlier_v2"),
-    Hcm::V2 => ("outlier_v2", "outlier_v1"),
+    Hcm::V1 => (
+      ["outlier_v1", "cluster.v1_mtls."],
+      ["outlier_v2", "cluster.v2_mtls."],
+    ),
+    Hcm::V2 => (
+      ["outlier_v2", "cluster.v2_mtls."],
+      ["outlier_v1", "cluster.v1_mtls."],
+    ),
   };
   stats
     .into_iter()
-    .filter(|(name, _)| !name.contains(other))
-    .map(|(name, value)| (name.replace(own, "outlier_v*"), value))
+    .filter(|(name, _)| !other.iter().any(|o| name.contains(o)))
+    .map(|(name, value)| {
+      let name = name
+        .replace(own[0], "outlier_v*")
+        .replace(own[1], "cluster.v*_mtls.");
+      (name, value)
+    })
+    .collect()
+}
+
+/// The TCP connection pool counts a try in `upstream_rq_total` when it hands the try a connection,
+/// which is before the cluster's `max_requests` circuit breaker can refuse it, so the count is
+/// left out of a case the breaker refused a try in.
+fn pool_overflow(changes: Vec<String>) -> Vec<String> {
+  if !changes
+    .iter()
+    .any(|c| c.contains(".upstream_rq_active_overflow "))
+  {
+    return changes;
+  }
+  changes
+    .into_iter()
+    .filter(|c| !c.contains(".upstream_rq_total "))
     .collect()
 }
 
@@ -247,7 +273,7 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
     trace: envoy.take_traces(hcm),
     access_log: envoy.take_access_logs(hcm),
     stats: changes(&stats, &envoy.stats(RECORDER_STATS)),
-    router_stats: changes(&router_before, &router_stats(envoy, hcm)),
+    router_stats: pool_overflow(changes(&router_before, &router_stats(envoy, hcm))),
     filter_stats: filter_changes(&filter_before, &filter_stats(envoy)),
     hcm_stats: kept
       .iter()

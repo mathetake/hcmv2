@@ -1532,6 +1532,7 @@ fn cluster_stat(stat: ClusterStat) -> &'static str {
     ClusterStat::FlowControlResumedReading => "upstream_flow_control_resumed_reading_total",
     ClusterStat::FlowControlBackedUp => "upstream_flow_control_backed_up_total",
     ClusterStat::FlowControlDrained => "upstream_flow_control_drained_total",
+    ClusterStat::RqTotal => "upstream_rq_total",
   }
 }
 
