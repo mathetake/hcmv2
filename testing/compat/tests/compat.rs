@@ -5835,6 +5835,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     .chain(many_policies_cases())
     .chain(many_rules_cases())
     .chain(compressor_cases())
+    .chain(decompressor_cases())
     .chain(custom_response_cases())
     .chain(cel_cases())
     .chain(cel_string_cases())
@@ -8383,6 +8384,305 @@ fn compressor_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     (zstd, zstd_cases),
     (zstd_dictionary, dictionary_cases),
   ]
+}
+
+/// A decompressor filter named `name`, whose library, always named `dz`, is of `kind` with the
+/// fields `library`, and whose own fields are `rest`. Envoy names its trailers after the library
+/// of the first filter that runs, for every filter of the process.
+fn decompressor_filter(name: &str, kind: &str, library: &str, rest: &str) -> String {
+  format!(
+    "- name: {name}\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.filters.http.decompressor.v3.Decompressor\n    \
+     decompressor_library:\n      name: dz\n      typed_config: {{\"@type\": \
+     type.googleapis.com/envoy.extensions.compression.{kind}{library}}}\n{rest}"
+  )
+}
+
+/// The decompressor filter: which requests and responses it decompresses, what it does to their
+/// headers, the trailers it adds, and where it stops for broken or too large bodies.
+fn decompressor_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const GZIP: &str = "gzip.decompressor.v3.Gzip";
+  const BROTLI: &str = "brotli.decompressor.v3.Brotli";
+  const ZSTD: &str = "zstd.decompressor.v3.Zstd";
+  // A response of the backend with `headers`, to a request with `request` headers.
+  let z = |path: &str, request: &str, headers: &str| {
+    req(
+      path,
+      &format!("Host: example.com\r\n{request}x-z: {headers}\r\n"),
+    )
+  };
+  let head = |path: &str, headers: &str| {
+    let mut step = Step::new(
+      format!("HEAD {path} HTTP/1.1\r\nHost: example.com\r\nx-z: {headers}\r\n\r\n").as_bytes(),
+    );
+    step.head = true;
+    step
+  };
+  // A request with `headers` and the body `body`, of `length` if any.
+  let post = |headers: &str, body: &[u8]| {
+    let head = format!(
+      "POST / HTTP/1.1\r\nHost: example.com\r\n{headers}content-length: {}\r\n\r\n",
+      body.len()
+    );
+    Step::new(&[head.as_bytes(), body].concat())
+  };
+  // A request with `headers` whose body comes in the chunks of `chunks`, with `trailers`.
+  let chunked = |headers: &str, chunks: &[&[u8]], trailers: &str| {
+    let mut raw = format!(
+      "POST / HTTP/1.1\r\nHost: example.com\r\n{headers}transfer-encoding: chunked\r\n\r\n"
+    )
+    .into_bytes();
+    for chunk in chunks {
+      raw.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+      raw.extend_from_slice(chunk);
+      raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(format!("0\r\n{trailers}\r\n").as_bytes());
+    Step::new(&raw)
+  };
+  let text = |n: usize| {
+    b"the quick brown fox jumps over the lazy dog. "
+      .iter()
+      .copied()
+      .cycle()
+      .take(n)
+      .collect::<Vec<u8>>()
+  };
+  let gzipped = |n: usize| coding::encoded("gzip", &text(n));
+  let h2z = |path: &str, headers: &str| H2Request::get(path).header("x-z", headers);
+  let h2_post = |headers: &[(&str, &str)], body: Vec<u8>, trailers: &[(&str, &str)]| {
+    let mut request = H2Request {
+      method: "POST".to_string(),
+      body,
+      trailers: trailers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect(),
+      ..H2Request::get("/")
+    };
+    for (k, v) in headers {
+      request = request.header(k, v);
+    }
+    request
+  };
+
+  let gzip = Additions {
+    filters: decompressor_filter("dz", GZIP, "", "").leak(),
+    routes: compressor_routes(&[]).leak(),
+    hcm: "http_protocol_options: {enable_trailers: true}",
+    ..Additions::default()
+  };
+  let gzip_cases: Vec<Case> = vec![
+    (
+      "decompressor_gzip_responses",
+      vec![
+        z("/z/gz/1000", "", "content-encoding: gzip"),
+        z("/z/gz/0", "", "content-encoding: gzip"),
+        z("/z/gz-chunked/3000", "", "content-encoding: gzip"),
+        z("/z/gz-chunked-gap/3000", "", "content-encoding: gzip"),
+        z("/z/gz-trailers/2000", "", "content-encoding: gzip"),
+        head("/z/gz/1000", "content-encoding: gzip"),
+      ],
+    ),
+    (
+      "decompressor_content_encodings",
+      vec![
+        z("/z/gz/1000", "", "content-encoding: GZip , br"),
+        z("/z/gz/1000", "", "content-encoding: gzip,"),
+        z("/z/gz/1000", "", "content-encoding: br, gzip"),
+        z(
+          "/z/gz/1000",
+          "",
+          "content-encoding: gzip|content-encoding: br",
+        ),
+        z("/z/gz/1000", "", "content-encoding: gzipped"),
+        z("/z/gz/1000", "", ""),
+        z("/z/plain/1000", "", "content-encoding: gzip"),
+      ],
+    ),
+    (
+      "decompressor_no_transform",
+      vec![
+        z(
+          "/z/gz/1000",
+          "",
+          "content-encoding: gzip|cache-control: max-age=1, No-Transform",
+        ),
+        z(
+          "/z/gz/1000",
+          "",
+          "content-encoding: gzip|cache-control: no-transformed",
+        ),
+      ],
+    ),
+    (
+      "decompressor_gzip_too_large",
+      vec![
+        z("/z/gz/100000", "", "content-encoding: gzip"),
+        z("/z/gz-chunked-gap/400000", "", "content-encoding: gzip"),
+      ],
+    ),
+    (
+      "decompressor_gzip_broken",
+      vec![
+        z("/z/gz-bad/5000", "", "content-encoding: gzip"),
+        z("/z/gz-more/1000", "", "content-encoding: gzip"),
+        z("/z/br/1000", "", "content-encoding: gzip"),
+      ],
+    ),
+    (
+      "decompressor_offers_its_encoding",
+      vec![
+        z("/z/plain/10", "", ""),
+        z("/z/plain/10", "accept-encoding: br\r\n", ""),
+        z(
+          "/z/plain/10",
+          "accept-encoding: br;q=0.5, gzip;q=0.3, deflate\r\n",
+          "",
+        ),
+        z("/z/plain/10", "accept-encoding: GZIP, , gzip ;q=1\r\n", ""),
+        z(
+          "/z/plain/10",
+          "accept-encoding: deflate\r\naccept-encoding: br\r\n",
+          "",
+        ),
+      ],
+    ),
+    (
+      "decompressor_gzip_requests",
+      vec![
+        post("content-encoding: gzip\r\n", &gzipped(3000)),
+        post("content-encoding: gzip, br\r\n", &gzipped(300)),
+        post("content-encoding: gzip\r\n", b""),
+        post("content-encoding: br\r\n", &gzipped(300)),
+        post(
+          "content-encoding: gzip\r\ncache-control: no-transform\r\n",
+          &gzipped(300),
+        ),
+        chunked(
+          "content-encoding: gzip\r\n",
+          &[&gzipped(2000)[.. 20], &gzipped(2000)[20 ..]],
+          "",
+        ),
+        chunked(
+          "content-encoding: gzip\r\n",
+          &[&gzipped(2000)],
+          "x-trailer: t\r\n",
+        ),
+        post(
+          "content-encoding: gzip\r\n",
+          &coding::encoded("br", &text(300)),
+        ),
+      ],
+    ),
+    (
+      "decompressor_http2",
+      vec![
+        Step::h2(vec![h2z("/z/gz/2000", "content-encoding: gzip")]),
+        Step::h2(vec![h2z("/z/gz-trailers/2000", "content-encoding: gzip")]),
+        Step::h2(vec![h2z("/z/gz-bad/5000", "content-encoding: gzip")]),
+        Step::h2(vec![h2_post(
+          &[("content-encoding", "gzip")],
+          gzipped(3000),
+          &[],
+        )]),
+        Step::h2(vec![h2_post(
+          &[("content-encoding", "gzip")],
+          gzipped(3000),
+          &[("x-trailer", "t")],
+        )]),
+      ],
+    ),
+  ];
+
+  // Brotli that keeps no-transform messages too, and offers nothing, then Zstandard with a
+  // dictionary that leaves requests alone unless the runtime says otherwise.
+  let dictionary = {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(coding::dictionary())
+  };
+  let others = Additions {
+    filters: format!(
+      "{}{}",
+      decompressor_filter(
+        "br",
+        BROTLI,
+        ", chunk_size: 4096",
+        "    request_direction_config: {advertise_accept_encoding: false}\n    \
+         response_direction_config: {common_config: {ignore_no_transform_header: true}}\n"
+      ),
+      decompressor_filter(
+        "zst",
+        ZSTD,
+        &format!(", dictionaries: [{{inline_bytes: {dictionary}}}], max_inflate_ratio: 20"),
+        "    request_direction_config: {common_config: {enabled: {runtime_key: dz.zstd.request, \
+         default_value: false}}}\n"
+      ),
+    )
+    .leak(),
+    routes: compressor_routes(&[]).leak(),
+    runtime: "{dz.zstd.request: true}",
+    ..Additions::default()
+  };
+  let others_cases: Vec<Case> = vec![
+    (
+      "decompressor_brotli_and_zstd_responses",
+      vec![
+        z("/z/br/1000", "", "content-encoding: br"),
+        z("/z/br-chunked-gap/3000", "", "content-encoding: br"),
+        z("/z/zst/1000", "", "content-encoding: zstd"),
+        z("/z/zstdict/1000", "", "content-encoding: zstd"),
+        z("/z/zst-chunked-gap/3000", "", "content-encoding: zstd"),
+        z("/z/zst/1000", "", "content-encoding: zstd, br"),
+        z(
+          "/z/br/1000",
+          "",
+          "content-encoding: br|cache-control: no-transform",
+        ),
+        z(
+          "/z/gz/1000",
+          "accept-encoding: gzip\r\n",
+          "content-encoding: gzip",
+        ),
+      ],
+    ),
+    (
+      "decompressor_brotli_and_zstd_too_large",
+      vec![
+        z("/z/br/20000", "", "content-encoding: br"),
+        z("/z/zst/20000", "", "content-encoding: zstd"),
+        z("/z/zst-chunked-gap/100000", "", "content-encoding: zstd"),
+      ],
+    ),
+    (
+      "decompressor_brotli_and_zstd_broken",
+      vec![
+        z("/z/br-bad/5000", "", "content-encoding: br"),
+        z("/z/br-more/1000", "", "content-encoding: br"),
+        z("/z/zst-bad/5000", "", "content-encoding: zstd"),
+        z("/z/zst-more/1000", "", "content-encoding: zstd"),
+        z("/z/gz/1000", "", "content-encoding: zstd"),
+      ],
+    ),
+    (
+      "decompressor_brotli_and_zstd_requests",
+      vec![
+        post(
+          "content-encoding: br\r\n",
+          &coding::encoded("br", &text(2000)),
+        ),
+        post(
+          "content-encoding: zstd\r\n",
+          &coding::encoded("zstd-dict", &text(2000)),
+        ),
+        post(
+          "content-encoding: zstd\r\naccept-encoding: br\r\n",
+          &coding::encoded("zstd", &text(500)),
+        ),
+      ],
+    ),
+  ];
+  vec![(gzip, gzip_cases), (others, others_cases)]
 }
 
 /// An HTTP/2 frame.

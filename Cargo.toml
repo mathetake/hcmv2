@@ -34,6 +34,7 @@ bytes = "1.11"
 smallvec = "1"
 zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 brotli = { version = "9", default-features = false, features = ["std"] }
+brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
 zstd-safe = { version = "8.4", default-features = false, features = ["std"] }
 tokio = { version = "1.50", default-features = false }
 pprof = "0.15"

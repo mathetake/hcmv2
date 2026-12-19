@@ -87,6 +87,39 @@ fn unzstd(body: &[u8], dictionary: &[u8]) -> (Vec<u8>, Option<&'static str>) {
   (out, problem)
 }
 
+/// `plain` compressed whole with the content encoding `encoding`: `gzip`, `br` or `zstd`, or
+/// `zstd-dict` for Zstandard with [`dictionary`].
+pub fn encoded(encoding: &str, plain: &[u8]) -> Vec<u8> {
+  match encoding {
+    "gzip" => {
+      let mut out = vec![0; plain.len() + 1024];
+      let config = zlib_rs::DeflateConfig {
+        window_bits: 15 + 16,
+        ..Default::default()
+      };
+      let (coded, code) = zlib_rs::compress_slice(&mut out, plain, config);
+      assert_eq!(code, zlib_rs::ReturnCode::Ok);
+      coded.to_vec()
+    },
+    "br" => {
+      let mut out = Vec::new();
+      let params = brotli::enc::BrotliEncoderParams::default();
+      brotli::BrotliCompress(&mut &plain[..], &mut out, &params).unwrap();
+      out
+    },
+    "zstd" | "zstd-dict" => {
+      let mut cctx = zstd_safe::CCtx::create();
+      if encoding == "zstd-dict" {
+        cctx.load_dictionary(dictionary()).unwrap();
+      }
+      let mut out = Vec::with_capacity(plain.len() + 1024);
+      cctx.compress2(&mut out, plain).unwrap();
+      out
+    },
+    _ => panic!("no encoding {encoding}"),
+  }
+}
+
 /// A Zstandard dictionary for the tests, which Zstandard makes of the same samples each time.
 pub fn dictionary() -> &'static [u8] {
   static DICTIONARY: OnceLock<Vec<u8>> = OnceLock::new();

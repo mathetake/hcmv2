@@ -834,6 +834,29 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         .cycle()
         .take(n.parse().unwrap_or(0))
         .collect();
+      // A body compressed with `gz`, `br`, `zst` or `zstdict`, broken in the middle with `bad`
+      // and with more after its end with `more`.
+      let encoding = how.iter().find_map(|f| match *f {
+        "gz" => Some("gzip"),
+        "br" => Some("br"),
+        "zst" => Some("zstd"),
+        "zstdict" => Some("zstd-dict"),
+        _ => None,
+      });
+      let text = match encoding {
+        Some(encoding) => {
+          let mut coded = coding::encoded(encoding, &text);
+          if has("bad") {
+            let at = coded.len() / 2;
+            coded[at] ^= 0x55;
+          }
+          if has("more") {
+            coded.extend_from_slice(b"more");
+          }
+          coded
+        },
+        None => text,
+      };
       let mut response = format!("HTTP/1.1 {} Z\r\n", status.unwrap_or(200));
       for header in header_value(&raw, "x-z").unwrap_or_default().split('|') {
         if !header.is_empty() {

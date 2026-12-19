@@ -64,12 +64,12 @@ impl std::fmt::Debug for Dictionary {
   }
 }
 
-fn invalid(message: &str, field: &str, reason: &str) -> String {
+pub(in crate::filters) fn invalid(message: &str, field: &str, reason: &str) -> String {
   format!("Proto constraint validation failed ({message}ValidationError.{field}: {reason})")
 }
 
 /// The value of a wrapped number that must be within `min ..= max`, or `default` without one.
-fn within(
+pub(in crate::filters) fn within(
   (message, field): (&str, &str),
   value: Option<u32>,
   default: u32,

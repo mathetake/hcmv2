@@ -10,6 +10,7 @@ pub mod cors;
 pub mod credential_injector;
 pub mod csrf;
 pub mod custom_response;
+pub mod decompressor;
 pub mod dynamic_modules;
 pub mod ext_authz;
 pub mod ext_proc;
@@ -107,6 +108,7 @@ const FILTERS: &[(&str, NewFactory)] = &[
   (stateful_session::TYPE_URL, stateful_session::new_factory),
   (buffer::TYPE_URL, |_, c| buffer::new_factory(c)),
   (compressor::TYPE_URL, compressor::new_factory),
+  (decompressor::TYPE_URL, decompressor::new_factory),
   (
     credential_injector::TYPE_URL,
     credential_injector::new_factory,

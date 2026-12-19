@@ -3,7 +3,7 @@
 //! configured, as the body comes. The compressor filters of a stream settle among them on the one
 //! whose encoding the request's `accept-encoding` asks for most.
 
-mod library;
+pub(super) mod library;
 
 use super::FactoryContext;
 use crate::filter::{
@@ -70,11 +70,11 @@ const DEFAULT_CONTENT_TYPES: [&str; 20] = [
 
 const STATUS_HEADER: &[u8] = b"x-envoy-compression-status";
 
-fn invalid(message: &str, field: &str, reason: &str) -> String {
+pub(super) fn invalid(message: &str, field: &str, reason: &str) -> String {
   format!("{message}ValidationError.{field}: {reason}")
 }
 
-fn embedded(message: &str, field: &str, cause: String) -> String {
+pub(super) fn embedded(message: &str, field: &str, cause: String) -> String {
   invalid(
     message,
     field,
@@ -83,12 +83,12 @@ fn embedded(message: &str, field: &str, cause: String) -> String {
 }
 
 /// A validation error as Envoy reports it.
-fn failed(cause: String) -> String {
+pub(super) fn failed(cause: String) -> String {
   format!("Proto constraint validation failed ({cause})")
 }
 
 /// `StringUtil::trim`.
-fn trim(mut v: &[u8]) -> &[u8] {
+pub(super) fn trim(mut v: &[u8]) -> &[u8] {
   const WHITESPACE: &[u8] = b" \t\x0c\x0b\n\r";
   while let [first, rest @ ..] = v {
     if !WHITESPACE.contains(first) {
@@ -106,12 +106,12 @@ fn trim(mut v: &[u8]) -> &[u8] {
 }
 
 /// `StringUtil::cropRight`: what comes before the first `delimiter`.
-fn crop_right(v: &[u8], delimiter: u8) -> &[u8] {
+pub(super) fn crop_right(v: &[u8], delimiter: u8) -> &[u8] {
   v.split(|b| *b == delimiter).next().unwrap_or_default()
 }
 
 /// `StringUtil::cropLeft`, if it crops: what comes after the first `delimiter`.
-fn crop_left(v: &[u8], delimiter: u8) -> Option<&[u8]> {
+pub(super) fn crop_left(v: &[u8], delimiter: u8) -> Option<&[u8]> {
   let at = v.iter().position(|b| *b == delimiter)?;
   Some(&v[at + 1 ..])
 }
@@ -271,7 +271,7 @@ pub struct Config {
 }
 
 /// The constraints of a `RuntimeFeatureFlag`.
-fn validate_flag(flag: &RuntimeFeatureFlag) -> Result<(), String> {
+pub(super) fn validate_flag(flag: &RuntimeFeatureFlag) -> Result<(), String> {
   const M: &str = "RuntimeFeatureFlag";
   if flag.default_value.is_none() {
     return Err(invalid(M, "DefaultValue", "value is required"));
@@ -291,7 +291,7 @@ fn validate_common(message: &str, common: Option<&CommonDirectionConfig>) -> Res
 }
 
 /// The constraints of a `TypedExtensionConfig`.
-fn validate_library(library: &TypedExtensionConfig) -> Result<(), String> {
+pub(super) fn validate_library(library: &TypedExtensionConfig) -> Result<(), String> {
   const M: &str = "TypedExtensionConfig";
   if library.name.is_empty() {
     let reason = "value length must be at least 1 characters";

@@ -383,6 +383,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "brotli",
+ "brotli-decompressor",
  "bytes",
  "envoy-proxy-dynamic-modules-rust-sdk",
  "envoy-types",
