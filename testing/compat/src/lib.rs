@@ -4041,6 +4041,152 @@ const ROUTE_CONFIG: &str = r#"route_config:
       direct_response: {status: 200, body: {inline_string: presented}}
     - match: {prefix: "/", tls_context: {presented: false}}
       direct_response: {status: 200, body: {inline_string: not presented}}
+  - name: ranges
+    domains: ["ranges.example.com"]
+    matcher:
+      matcher_tree:
+        input:
+          name: x-client
+          typed_config:
+            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+            header_name: x-client
+        custom_match:
+          name: ranges
+          typed_config:
+            "@type": type.googleapis.com/xds.type.matcher.v3.IPMatcher
+            range_matchers:
+            - ranges: [{address_prefix: 10.0.0.0, prefix_len: 8}]
+              on_match:
+                action:
+                  name: wide
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.config.route.v3.Route
+                    match: {prefix: "/"}
+                    name: wide
+                    direct_response: {status: 200, body: {inline_string: wide}}
+            - ranges: [{address_prefix: 10.1.0.0, prefix_len: 16}, {address_prefix: "2001:db8::", prefix_len: 32}]
+              on_match:
+                matcher:
+                  matcher_list:
+                    matchers:
+                    - predicate:
+                        single_predicate:
+                          input:
+                            name: x-a
+                            typed_config:
+                              "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                              header_name: x-a
+                          value_match: {exact: "1"}
+                      on_match:
+                        action:
+                          name: narrow
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.config.route.v3.Route
+                            match: {prefix: "/"}
+                            name: narrow
+                            direct_response: {status: 200, body: {inline_string: narrow}}
+            - ranges: [{address_prefix: 192.168.0.0, prefix_len: 16}]
+              exclusive: true
+              on_match:
+                action:
+                  name: private
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.config.route.v3.Route
+                    match: {prefix: "/"}
+                    name: private
+                    direct_response: {status: 200, body: {inline_string: private}}
+            - ranges: [{address_prefix: 192.168.1.0, prefix_len: 24}]
+              on_match:
+                matcher:
+                  matcher_list:
+                    matchers:
+                    - predicate:
+                        single_predicate:
+                          input:
+                            name: x-a
+                            typed_config:
+                              "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                              header_name: x-a
+                          value_match: {exact: "1"}
+                      on_match:
+                        action:
+                          name: lan
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.config.route.v3.Route
+                            match: {prefix: "/"}
+                            name: lan
+                            direct_response: {status: 200, body: {inline_string: lan}}
+      on_no_match:
+        matcher:
+          matcher_list:
+            matchers:
+            - predicate:
+                single_predicate:
+                  input:
+                    name: x-user
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                      header_name: x-user
+                  custom_match:
+                    name: m
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.matching.input_matchers.consistent_hashing.v3.ConsistentHashing
+                      threshold: 60
+                      modulo: 100
+                      seed: 7
+              on_match:
+                action:
+                  name: hashed
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.config.route.v3.Route
+                    match: {prefix: "/"}
+                    name: hashed
+                    direct_response: {status: 200, body: {inline_string: hashed}}
+            - predicate:
+                single_predicate:
+                  input:
+                    name: x-sample
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                      header_name: x-sample
+                  custom_match:
+                    name: m
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.matching.input_matchers.runtime_fraction.v3.RuntimeFraction
+                      runtime_fraction: {runtime_key: compat.unset.fraction, default_value: {numerator: 40}}
+                      seed: 3
+              on_match:
+                action:
+                  name: sampled
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.config.route.v3.Route
+                    match: {prefix: "/"}
+                    name: sampled
+                    direct_response: {status: 200, body: {inline_string: sampled}}
+            - predicate:
+                single_predicate:
+                  input:
+                    name: unset
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.environment_variable.v3.Config
+                      name: HCM_V2_COMPAT_UNSET
+                  value_match: {exact: ""}
+              on_match:
+                action:
+                  name: unset
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.config.route.v3.Route
+                    match: {prefix: "/"}
+                    name: unset
+                    direct_response: {status: 200, body: {inline_string: unset}}
+          on_no_match:
+            action:
+              name: none
+              typed_config:
+                "@type": type.googleapis.com/envoy.config.route.v3.Route
+                match: {prefix: "/"}
+                name: none
+                direct_response: {status: 200, body: {inline_string: none}}
   - name: matcher
     domains: ["matcher.example.com"]
     matcher:

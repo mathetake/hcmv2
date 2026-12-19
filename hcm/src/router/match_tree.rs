@@ -12,8 +12,10 @@ use crate::headers::HeaderMap;
 use crate::metadata::Step;
 use crate::metrics::Counter;
 use crate::request_headers::{Certificates, CidrRange};
+use env::Config as EnvironmentVariable;
 use envoy_types::pb::envoy::config::core::v3::Metadata;
 use envoy_types::pb::envoy::config::route::v3::{Route as RouteProto, RouteList};
+use envoy_types::pb::envoy::extensions::matching::common_inputs::environment_variable::v3 as env;
 use envoy_types::pb::envoy::extensions::matching::common_inputs::network::v3::{
   dynamic_metadata_input,
   DestinationIpInput,
@@ -32,8 +34,10 @@ use envoy_types::pb::envoy::extensions::matching::common_inputs::ssl::v3::{
   SubjectInput,
   UriSanInput,
 };
+use envoy_types::pb::envoy::extensions::matching::input_matchers::consistent_hashing::v3 as hashing;
 use envoy_types::pb::envoy::extensions::matching::input_matchers::ip::v3::Ip;
 use envoy_types::pb::envoy::extensions::matching::input_matchers::metadata::v3 as metadata_matcher;
+use envoy_types::pb::envoy::extensions::matching::input_matchers::runtime_fraction::v3 as fraction;
 use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
 use envoy_types::pb::envoy::r#type::matcher::v3::{
   HttpRequestHeaderMatchInput,
@@ -63,6 +67,8 @@ use envoy_types::pb::xds::r#type::matcher::v3::matcher::{
 use envoy_types::pb::xds::r#type::matcher::v3::string_matcher::MatchPattern as XdsPattern;
 use envoy_types::pb::xds::r#type::matcher::v3::{Matcher, StringMatcher as XdsStringMatcher};
 use envoy_types::pb::xds::r#type::v3::CelExpression;
+use fraction::RuntimeFraction;
+use hashing::ConsistentHashing;
 use prost::{Message, Name};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -84,6 +90,26 @@ pub struct CelMatcher {
 }
 
 pub const CEL_MATCHER: &str = "type.googleapis.com/xds.type.matcher.v3.CelMatcher";
+
+/// `xds.type.matcher.v3.IPMatcher`, which the generated types leave out.
+#[derive(Clone, PartialEq, Message)]
+struct IpMatcher {
+  #[prost(message, repeated, tag = "1")]
+  range_matchers: Vec<IpRangeMatcher>,
+}
+
+/// `xds.type.matcher.v3.IPMatcher.IPRangeMatcher`.
+#[derive(Clone, PartialEq, Message)]
+struct IpRangeMatcher {
+  #[prost(message, repeated, tag = "1")]
+  ranges: Vec<envoy_types::pb::xds::core::v3::CidrRange>,
+  #[prost(message, optional, tag = "2")]
+  on_match: Option<OnMatchProto>,
+  #[prost(bool, tag = "3")]
+  exclusive: bool,
+}
+
+const IP_MATCHER: &str = "type.googleapis.com/xds.type.matcher.v3.IPMatcher";
 /// `xds.type.matcher.v3.HttpAttributesCelMatchInput`, which has no fields.
 pub const CEL_INPUT: &str = "type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput";
 
@@ -187,6 +213,9 @@ enum Input {
   /// `HttpResponseLocalReplyMatchInput`: whether the response is not the upstream's, by its
   /// response code details.
   LocalReply,
+  /// `envoy.matching.common_inputs.environment_variable`: the variable's value when the input was
+  /// created, if it was set.
+  Environment(Option<Vec<u8>>),
 }
 
 /// An HTTP input on its own, as a rate limit action takes one: what it reads of a request, which
@@ -277,6 +306,7 @@ impl Input {
           },
         ))
       },
+      Input::Environment(value) => value.as_deref().map(Cow::Borrowed),
       Input::RequestTrailer(name) => input_value(data.request_trailers?, name),
       Input::ResponseTrailer(name) => input_value(data.response_trailers?, name),
       Input::ResponseHeader(name) => input_value(data.response?, name),
@@ -319,8 +349,8 @@ impl Input {
 
   /// The address an IP matcher reads: the connection's as it is, and any other string parsed
   /// as `parseInternetAddressNoThrow` parses it. A string that is no address is counted in
-  /// `failed`, unless it is empty.
-  fn ip(&self, data: Data, failed: &Counter) -> Option<IpAddr> {
+  /// `failed`, if there is one, unless it is empty.
+  fn ip(&self, data: Data, failed: Option<&Counter>) -> Option<IpAddr> {
     if let Input::Ip(a) = self {
       return Some(data.network?.address(*a)?.ip());
     }
@@ -328,7 +358,7 @@ impl Input {
     let ip = std::str::from_utf8(&value)
       .ok()
       .and_then(|s| s.parse().ok());
-    if ip.is_none() {
+    if let (None, Some(failed)) = (ip, failed) {
       failed.inc();
     }
     ip
@@ -347,6 +377,10 @@ enum Kind {
   Exact(Input, HashMap<Vec<u8>, OnMatch>),
   /// Prefixes, longest first.
   Prefix(Input, Vec<(Vec<u8>, OnMatch)>),
+  /// `envoy.matching.custom_matchers.ip_range_matcher`: the ranges, each with the index of its
+  /// range matcher, by the longest prefix length and then in their order; and the range
+  /// matchers, whether each is exclusive and what it does.
+  IpRange(Input, Vec<(CidrRange, usize)>, Vec<(bool, OnMatch)>),
 }
 
 struct OnMatch {
@@ -368,9 +402,20 @@ enum Predicate {
   Metadata(Input, ValueMatcher, bool),
   /// `envoy.matching.matchers.cel_matcher`: the expression is true of the stream's attributes.
   Cel(cel::Program),
+  /// `envoy.matching.matchers.consistent_hashing` and `runtime_fraction`: the xxHash64 of the
+  /// input's value, with the seed, decides.
+  Hashed(Input, u64, Hashed),
   Or(Vec<Predicate>),
   And(Vec<Predicate>),
   Not(Box<Predicate>),
+}
+
+/// What decides on the hash of a `Predicate::Hashed`.
+enum Hashed {
+  /// The hash modulo `modulo` is at least `threshold`.
+  Modulo { threshold: u32, modulo: u32 },
+  /// `featureEnabled` of the runtime key and its default, with the hash for the random value.
+  Runtime { key: String, default: (u64, u64) },
 }
 
 impl MatchTree {
@@ -405,10 +450,19 @@ impl MatchTree {
           tree.input.as_ref().ok_or("matcher_tree has no input")?,
           inputs,
         )?;
+        let ip_range = match &tree.tree_type {
+          Some(TreeType::CustomMatch(c)) => typed_value(c).0 == IP_MATCHER,
+          _ => false,
+        };
         if input == Input::Cel {
           return Err(format!(
-            "{}, currently only string type is supported in map matcher",
-            unsupported_type(&input)
+            "{}, currently only string type is supported in {}",
+            unsupported_type(&input),
+            if ip_range {
+              "IP range matcher"
+            } else {
+              "map matcher"
+            }
           ));
         }
         match &tree.tree_type {
@@ -433,6 +487,7 @@ impl MatchTree {
             children.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
             Kind::Prefix(input, children)
           },
+          Some(TreeType::CustomMatch(c)) if ip_range => ip_range_tree(input, c, inputs, add)?,
           Some(TreeType::CustomMatch(c)) => {
             return Err(format!(
               "matcher_tree custom_match '{}' is not supported yet",
@@ -494,7 +549,9 @@ impl MatchTree {
         }
         on_no_match()
       },
-      Kind::Exact(input, _) | Kind::Prefix(input, _) if input.unavailable(data) => {
+      Kind::Exact(input, _) | Kind::Prefix(input, _) | Kind::IpRange(input, ..)
+        if input.unavailable(data) =>
+      {
         Err(UnableToMatch)
       },
       Kind::Exact(input, children) => {
@@ -517,6 +574,24 @@ impl MatchTree {
         }
         on_no_match()
       },
+      // Past the range that matches first, an exclusive range matcher is not asked.
+      Kind::IpRange(input, ranges, matchers) => {
+        let Some(ip) = input.ip(data, None) else {
+          return on_no_match();
+        };
+        let mut first = true;
+        for (_, i) in ranges.iter().filter(|(range, _)| range.contains(ip)) {
+          let (exclusive, on_match) = &matchers[*i];
+          if !first && *exclusive {
+            continue;
+          }
+          if let Some(found) = resolve(Some(on_match), data)? {
+            return Ok(Some(found));
+          }
+          first = false;
+        }
+        on_no_match()
+      },
     }
   }
 }
@@ -534,6 +609,56 @@ fn resolve<'a>(
     Some(Then::Actions(actions)) => Ok(Some(actions)),
     None => Ok(None),
   }
+}
+
+/// `IpRangeMatcherFactoryBase::createCustomMatcherFactoryCb`.
+fn ip_range_tree(
+  input: Input,
+  c: &TypedExtensionConfig,
+  inputs: Inputs,
+  add: &mut AddAction,
+) -> Result<Kind, String> {
+  let m = IpMatcher::decode(typed_value(c).1).map_err(|e| format!("matcher '{}': {e}", c.name))?;
+  const FAILED: &str = "Proto constraint validation failed (IPMatcherValidationError.RangeMatchers";
+  for (i, r) in m.range_matchers.iter().enumerate() {
+    let cause = if r.ranges.is_empty() {
+      "IPMatcher_IPRangeMatcherValidationError.Ranges: value must contain at least 1 item(s)"
+        .to_string()
+    } else if let Some((j, range)) = r.ranges.iter().enumerate().find(|(_, range)| {
+      range.address_prefix.is_empty() || range.prefix_len.as_ref().is_some_and(|l| l.value > 128)
+    }) {
+      let reason = if range.address_prefix.is_empty() {
+        "AddressPrefix: value length must be at least 1 characters"
+      } else {
+        "PrefixLen: value must be less than or equal to 128"
+      };
+      format!(
+        "IPMatcher_IPRangeMatcherValidationError.Ranges[{j}]: embedded message failed validation \
+         | caused by CidrRangeValidationError.{reason}"
+      )
+    } else {
+      continue;
+    };
+    return Err(format!(
+      "{FAILED}[{i}]: embedded message failed validation | caused by {cause})"
+    ));
+  }
+  let mut matchers = Vec::with_capacity(m.range_matchers.len());
+  for r in &m.range_matchers {
+    let on_match = r.on_match.as_ref().ok_or("on_match has no on_match")?;
+    matchers.push((r.exclusive, OnMatch::new(on_match, inputs, add)?));
+  }
+  let mut ranges = Vec::new();
+  for (i, r) in m.range_matchers.iter().enumerate() {
+    for range in &r.ranges {
+      let length = range.prefix_len.as_ref().map_or(0, |l| l.value);
+      ranges.push((length, i, CidrRange::new(&range.address_prefix, length)?));
+    }
+  }
+  // The longest prefix first, and then in their order.
+  ranges.sort_by_key(|&(length, i, _)| (std::cmp::Reverse(length), i));
+  let ranges = ranges.into_iter().map(|(_, i, range)| (range, i)).collect();
+  Ok(Kind::IpRange(input, ranges, matchers))
 }
 
 fn sorted(map: &MatchMap) -> Result<Vec<(&String, &OnMatchProto)>, String> {
@@ -629,6 +754,24 @@ const DYNAMIC_MODULE_INPUTS: [&str; 2] = [
 fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, String> {
   let any = input.typed_config.as_ref();
   let type_url = any.map_or("", |a| a.type_url.as_str());
+  // A common input, which every tree takes: its validation is only of the inputs of a protocol.
+  if type_url == EnvironmentVariable::type_url() {
+    let e = EnvironmentVariable::decode(any.map_or(&[][..], |a| &a.value[..]))
+      .map_err(|e| format!("input '{}': {e}", input.name))?;
+    if e.name.is_empty() {
+      return Err(
+        "Proto constraint validation failed (ConfigValidationError.Name: value length must be at \
+         least 1 characters)"
+          .to_string(),
+      );
+    }
+    // `getenv`, which finds no name with an `=` or a NUL.
+    let value = (!e.name.contains(['=', '\0']))
+      .then(|| std::env::var_os(&e.name))
+      .flatten()
+      .map(|v| v.into_encoded_bytes());
+    return Ok(Input::Environment(value));
+  }
   if type_url == FILTER_STATE_INPUT {
     let f = FilterStateInput::decode(any.map_or(&[][..], |a| &a.value[..]))
       .map_err(|e| format!("input '{}': {e}", input.name))?;
@@ -853,7 +996,10 @@ impl Predicate {
           (matched, _) => Ok(matched),
         }
       },
-      Self::Single(input, _) | Self::Ip(input, ..) | Self::Metadata(input, ..)
+      Self::Single(input, _)
+      | Self::Ip(input, ..)
+      | Self::Metadata(input, ..)
+      | Self::Hashed(input, ..)
         if input.unavailable(data) =>
       {
         Err(UnableToMatch)
@@ -891,8 +1037,17 @@ impl Predicate {
     match self {
       Self::Single(input, m) => input.value(data).is_some_and(|v| m.matches(&v)),
       Self::Ip(input, ranges, failed) => input
-        .ip(data, failed)
+        .ip(data, Some(failed))
         .is_some_and(|ip| ranges.iter().any(|r| r.contains(ip))),
+      Self::Hashed(input, seed, hashed) => input.value(data).is_some_and(|value| {
+        let hash = super::hash::xxh64(&value, *seed);
+        match hashed {
+          Hashed::Modulo { threshold, modulo } => {
+            hash % u64::from(*modulo) >= u64::from(*threshold)
+          },
+          Hashed::Runtime { key, default } => crate::runtime::fraction_enabled(key, *default, hash),
+        }
+      }),
       Self::Metadata(Input::DynamicMetadata(filter, path), m, invert) => {
         let Some(network) = data.network else {
           return false;
@@ -946,8 +1101,8 @@ fn unsupported_type(input: &Input) -> String {
   format!("Unsupported data input type: {kind}")
 }
 
-/// The IP matcher, the metadata matcher and the CEL matcher, the input matchers HCM v2 has of
-/// Envoy's.
+/// The input matchers of Envoy's: the IP, metadata, CEL, consistent hashing and runtime fraction
+/// matchers.
 fn custom_match(input: Input, c: &TypedExtensionConfig) -> Result<Predicate, String> {
   let (type_url, value) = typed_value(c);
   let decode_error = |e: prost::DecodeError| format!("matcher '{}': {e}", c.name);
@@ -968,9 +1123,56 @@ fn custom_match(input: Input, c: &TypedExtensionConfig) -> Result<Predicate, Str
     return Ok(Predicate::Cel(program));
   }
   if input == Input::Cel
-    && [Ip::type_url(), metadata_matcher::Metadata::type_url()].contains(&type_url.to_string())
+    && [
+      Ip::type_url(),
+      metadata_matcher::Metadata::type_url(),
+      ConsistentHashing::type_url(),
+      RuntimeFraction::type_url(),
+    ]
+    .contains(&type_url.to_string())
   {
     return Err(unsupported_type(&input));
+  }
+  if type_url == ConsistentHashing::type_url() {
+    let h = ConsistentHashing::decode(value).map_err(decode_error)?;
+    if h.modulo == 0 {
+      return Err(
+        "Proto constraint validation failed (ConsistentHashingValidationError.Modulo: value must \
+         be greater than 0)"
+          .to_string(),
+      );
+    }
+    if h.threshold > h.modulo {
+      return Err(format!(
+        "threshold cannot be greater than modulo: {} > {}",
+        h.threshold, h.modulo
+      ));
+    }
+    let hashed = Hashed::Modulo {
+      threshold: h.threshold,
+      modulo: h.modulo,
+    };
+    return Ok(Predicate::Hashed(input, h.seed, hashed));
+  }
+  if type_url == RuntimeFraction::type_url() {
+    let r = RuntimeFraction::decode(value).map_err(decode_error)?;
+    const FAILED: &str =
+      "Proto constraint validation failed (RuntimeFractionValidationError.RuntimeFraction:";
+    let Some(fraction) = &r.runtime_fraction else {
+      return Err(format!("{FAILED} value is required)"));
+    };
+    let Some(default) = &fraction.default_value else {
+      return Err(format!(
+        "{FAILED} embedded message failed validation | caused by \
+         RuntimeFractionalPercentValidationError.DefaultValue: value is required)"
+      ));
+    };
+    crate::runtime::declare_integer(&fraction.runtime_key);
+    let hashed = Hashed::Runtime {
+      key: fraction.runtime_key.clone(),
+      default: super::fractional_percent(default),
+    };
+    return Ok(Predicate::Hashed(input, r.seed, hashed));
   }
   if type_url == Ip::type_url() {
     let ip = Ip::decode(value).map_err(decode_error)?;
@@ -1576,6 +1778,222 @@ pub(crate) mod tests {
         DynamicMetadataInput::type_url()
       )
     );
+  }
+
+  /// A range matcher's ranges, whether it is exclusive, and what it does.
+  type RangeEntry<'a> = (&'a [(&'a str, u32)], bool, OnMatchProto);
+
+  /// A tree of `envoy.matching.custom_matchers.ip_range_matcher` on the `x-ip` header.
+  fn ip_range(entries: Vec<RangeEntry>, on_no_match: Option<OnMatchProto>) -> Matcher {
+    let m = IpMatcher {
+      range_matchers: entries
+        .into_iter()
+        .map(|(ranges, exclusive, on_match)| IpRangeMatcher {
+          ranges: ranges
+            .iter()
+            .map(|(prefix, len)| {
+              with(|r: &mut envoy_types::pb::xds::core::v3::CidrRange| {
+                r.address_prefix = prefix.to_string();
+                r.prefix_len = Some(with(|l: &mut UInt32Value| l.value = *len));
+              })
+            })
+            .collect(),
+          on_match: Some(on_match),
+          exclusive,
+        })
+        .collect(),
+    };
+    with(|t: &mut Matcher| {
+      t.matcher_type = Some(MatcherType::MatcherTree(with(|t: &mut MatcherTree| {
+        t.input = Some(header("x-ip"));
+        t.tree_type = Some(TreeType::CustomMatch(typed(
+          "ip",
+          IP_MATCHER.to_string(),
+          m.encode_to_vec(),
+        )));
+      })));
+      t.on_no_match = on_no_match.map(Box::new);
+    })
+  }
+
+  #[test]
+  fn ip_range_trees() {
+    let m = ip_range(
+      vec![
+        (&[("10.0.0.0", 8)], false, route("wide")),
+        (
+          &[("10.1.0.0", 16), ("2001:db8::", 32)],
+          false,
+          route("narrow"),
+        ),
+      ],
+      Some(route("none")),
+    );
+    // The longest prefix that has the address, whatever the order.
+    assert_eq!(picks(&m, &[("x-ip", "10.1.2.3")]), names(&["narrow"]));
+    assert_eq!(picks(&m, &[("x-ip", "10.2.2.3")]), names(&["wide"]));
+    assert_eq!(picks(&m, &[("x-ip", "2001:db8::1")]), names(&["narrow"]));
+    for none in ["192.0.2.1", "::ffff:10.1.2.3", "10.1.2.3:80", "nothing", ""] {
+      assert_eq!(picks(&m, &[("x-ip", none)]), names(&["none"]), "{none}");
+    }
+    assert_eq!(picks(&m, &[]), names(&["none"]));
+
+    // A range whose matcher does not match leaves the address to the shorter ranges, of which
+    // an exclusive one is not asked then.
+    let inner = || nested(list(vec![(exact("x-a", "1"), route("narrow"))], None));
+    let fallback = |exclusive| {
+      ip_range(
+        vec![
+          (&[("10.0.0.0", 8)], exclusive, route("wide")),
+          (&[("10.1.0.0", 16)], false, inner()),
+        ],
+        None,
+      )
+    };
+    let a = [("x-ip", "10.1.2.3"), ("x-a", "1")];
+    assert_eq!(picks(&fallback(false), &a), names(&["narrow"]));
+    assert_eq!(picks(&fallback(false), &a[.. 1]), names(&["wide"]));
+    assert_eq!(picks(&fallback(true), &a[.. 1]), None);
+    assert_eq!(
+      picks(&fallback(true), &[("x-ip", "10.2.2.3")]),
+      names(&["wide"])
+    );
+    // Of ranges of one length, the one declared first.
+    let same = ip_range(
+      vec![
+        (&[("10.0.0.0", 8)], false, route("a")),
+        (&[("10.9.9.9", 8)], false, route("b")),
+      ],
+      None,
+    );
+    assert_eq!(picks(&same, &[("x-ip", "10.0.0.1")]), names(&["a"]));
+
+    let error = |m: Matcher| build(&m).err().unwrap();
+    assert_eq!(
+      error(ip_range(vec![(&[], false, route("a"))], None)),
+      "Proto constraint validation failed (IPMatcherValidationError.RangeMatchers[0]: embedded \
+       message failed validation | caused by IPMatcher_IPRangeMatcherValidationError.Ranges: \
+       value must contain at least 1 item(s))"
+    );
+    assert_eq!(
+      error(ip_range(vec![(&[("nope", 8)], false, route("a"))], None)),
+      "malformed IP address: nope"
+    );
+    assert!(error(ip_range(
+      vec![(&[("10.0.0.0", 129)], false, route("a"))],
+      None
+    ))
+    .contains("CidrRangeValidationError.PrefixLen: value must be less than or equal to 128"));
+  }
+
+  #[test]
+  fn hashing_matchers() {
+    let hash = super::super::hash::xxh64(b"user-1", 7) % 100;
+    let consistent = |threshold: u32, modulo: u32| {
+      let m = with(|h: &mut ConsistentHashing| {
+        h.threshold = threshold;
+        h.modulo = modulo;
+        h.seed = 7;
+      });
+      list(
+        vec![(
+          single(
+            header("x-user"),
+            single_predicate::Matcher::CustomMatch(input(&m)),
+          ),
+          route("in"),
+        )],
+        None,
+      )
+    };
+    let user = [("x-user", "user-1")];
+    assert_eq!(picks(&consistent(hash as u32, 100), &user), names(&["in"]));
+    assert_eq!(picks(&consistent(hash as u32 + 1, 100), &user), None);
+    assert_eq!(picks(&consistent(0, 100), &[]), None);
+    let error = |m: Matcher| build(&m).err().unwrap();
+    assert_eq!(
+      error(consistent(101, 100)),
+      "threshold cannot be greater than modulo: 101 > 100"
+    );
+    assert!(error(consistent(0, 0)).contains("Modulo: value must be greater than 0"));
+
+    // A runtime key that is not set leaves it to the default percentage.
+    let fraction = |numerator: u32, default: bool| {
+      let m = with(|r: &mut RuntimeFraction| {
+        r.seed = 7;
+        r.runtime_fraction = Some(with(
+          |f: &mut envoy_types::pb::envoy::config::core::v3::RuntimeFractionalPercent| {
+            f.runtime_key = "hcm.test.unset".to_string();
+            f.default_value = default.then(|| {
+              with(
+                |p: &mut envoy_types::pb::envoy::r#type::v3::FractionalPercent| {
+                  p.numerator = numerator
+                },
+              )
+            });
+          },
+        ));
+      });
+      list(
+        vec![(
+          single(
+            header("x-user"),
+            single_predicate::Matcher::CustomMatch(input(&m)),
+          ),
+          route("in"),
+        )],
+        None,
+      )
+    };
+    assert_eq!(
+      picks(&fraction(hash as u32 + 1, true), &user),
+      names(&["in"])
+    );
+    assert_eq!(picks(&fraction(hash as u32, true), &user), None);
+    assert!(error(fraction(0, false)).contains("DefaultValue: value is required"));
+  }
+
+  #[test]
+  fn environment_variable_input() {
+    let variable = |name: &str| {
+      input(&with(|c: &mut EnvironmentVariable| {
+        c.name = name.to_string()
+      }))
+    };
+    let path = std::env::var("PATH").unwrap();
+    let m = list(
+      vec![
+        (single(variable("PATH"), is(&path)), route("set")),
+        (
+          single(
+            variable("HCM_V2_NO_SUCH_VARIABLE"),
+            single_predicate::Matcher::ValueMatch(with(|m: &mut XdsStringMatcher| {
+              m.match_pattern = Some(XdsPattern::Prefix(String::new()))
+            })),
+          ),
+          route("unset"),
+        ),
+      ],
+      Some(route("none")),
+    );
+    assert_eq!(picks(&m, &[]), names(&["set"]));
+    // RBAC takes it, as a common input.
+    assert!(build_as(&m, Inputs::Rbac).is_ok());
+    let unset = list(
+      vec![(
+        single(variable("HCM_V2_NO_SUCH_VARIABLE"), is("")),
+        route("unset"),
+      )],
+      Some(route("none")),
+    );
+    assert_eq!(picks(&unset, &[]), names(&["none"]));
+    assert!(build(&list(
+      vec![(single(variable(""), is("")), route("r"))],
+      None
+    ))
+    .err()
+    .unwrap()
+    .contains("ConfigValidationError.Name"));
   }
 
   #[test]

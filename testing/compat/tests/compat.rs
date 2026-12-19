@@ -1565,6 +1565,27 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
       )],
     ),
     (
+      "matcher_ip_ranges_hashes_and_environment",
+      [
+        "x-client: 10.1.2.3\r\nx-a: 1\r\n",
+        "x-client: 10.1.2.3\r\n",
+        "x-client: 10.2.2.3\r\n",
+        "x-client: 2001:db8::1\r\nx-a: 1\r\n",
+        "x-client: 192.168.1.9\r\nx-a: 1\r\n",
+        "x-client: 192.168.1.9\r\n",
+        "x-client: 192.168.2.9\r\n",
+        "x-client: ::ffff:10.1.2.3\r\n",
+        "x-client: nothing\r\n",
+        "",
+      ]
+      .iter()
+      .map(|h| h.to_string())
+      .chain((0 .. 12).map(|i| format!("x-user: user-{i}\r\n")))
+      .chain((0 .. 12).map(|i| format!("x-sample: user-{i}\r\n")))
+      .map(|h| req("/", &format!("Host: ranges.example.com\r\n{h}")))
+      .collect(),
+    ),
+    (
       "matcher_exact_map_route_list",
       vec![req(
         "/api/x",
