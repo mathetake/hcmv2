@@ -107,6 +107,7 @@ stats! {
   Counter Http1DroppedHeadersWithUnderscores "http1.dropped_headers_with_underscores",
   Counter Http1RequestsRejectedWithUnderscoresInHeaders "http1.requests_rejected_with_underscores_in_headers",
   Counter Http1ObsoleteLineFolding "http1.obsolete_line_folding",
+  Counter Http1ResponseFlood "http1.response_flood",
   Counter Http2RxReset "http2.rx_reset",
   Counter Http2TxReset "http2.tx_reset",
   Counter Http2Trailers "http2.trailers",

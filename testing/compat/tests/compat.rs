@@ -12447,6 +12447,46 @@ forward_client_cert_matcher:
 
 /// Cases that need connection-wide settings of their own, each group run with its
 /// `common_http_protocol_options` entries added.
+/// Requests pipelined in one read whose responses are made at once: Envoy's HTTP/1 codec lets two
+/// wait to be written, and closes the connection as a third request begins.
+fn response_flood_cases() -> Vec<Case> {
+  let pipelined = |paths: &[&str], responses: usize| Step {
+    responses,
+    ..Step::new(
+      &paths
+        .iter()
+        .flat_map(|p| format!("GET {p} HTTP/1.1\r\nHost: example.com\r\n\r\n").into_bytes())
+        .collect::<Vec<_>>(),
+    )
+  };
+  vec![
+    (
+      "two_direct_responses_pipelined",
+      vec![pipelined(&["/direct", "/direct"], 2)],
+    ),
+    (
+      "three_direct_responses_pipelined",
+      vec![pipelined(&["/direct", "/direct", "/direct"], 2)],
+    ),
+    (
+      "direct_responses_pipelined_after_an_upstream_one",
+      vec![pipelined(&["/echo", "/direct", "/direct", "/direct"], 3)],
+    ),
+    (
+      "upstream_responses_pipelined",
+      vec![pipelined(&["/echo", "/echo", "/echo", "/echo"], 4)],
+    ),
+    (
+      "direct_responses_in_reads_of_their_own",
+      vec![
+        pipelined(&["/direct"], 1),
+        pipelined(&["/direct"], 1),
+        pipelined(&["/direct"], 1),
+      ],
+    ),
+  ]
+}
+
 /// Header lines that go on in the next (`obs-fold`), in requests and responses, which both HCMs
 /// join unless `reject_obsolete_line_folding` asks them to answer `400`.
 fn folded_cases() -> Vec<Case> {
@@ -12575,6 +12615,7 @@ fn connection_setting_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       )],
     ),
     (Additions::default(), folded_cases()),
+    (Additions::default(), response_flood_cases()),
     (
       Additions {
         hcm: "http_protocol_options:\n  reject_obsolete_line_folding: true\n  enable_trailers: \

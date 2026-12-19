@@ -67,6 +67,11 @@ pub const DRAIN_CLOSE_RAMP_FACTOR: f64 = 0.5;
 /// The HCM's `ProactiveDrainWindowStart`: the part of the drain time after which a connection
 /// drains on its own.
 pub const PROACTIVE_DRAIN_WINDOW_START: f64 = 2.0 / 3.0;
+/// How many responses Envoy's HTTP/1 codec lets wait to be written as a request begins
+/// (`kMaxOutboundResponses`).
+const MAX_OUTBOUND_RESPONSES: usize = 2;
+/// The details of a stream that began with too many responses waiting to be written.
+const RESPONSE_FLOOD_DETAILS: &str = "codec_error:Too_many_responses_queued.";
 /// The details `handleCodecOverloadError` gives at `http2_server_go_away_and_close_on_dispatch`.
 pub const GO_AWAY_AND_CLOSE_DETAILS: &str =
   "overload_error:Load_shed_point_http2_server_go_away_and_close_on_dispatch_triggered";
@@ -759,6 +764,17 @@ pub struct Connection {
   local_close_reason: Option<&'static str>,
   /// What the HTTP/2 codec made of the end of the stream's response.
   codec_end: Option<StreamEnd>,
+  /// How many bytes the connection has written downstream.
+  downstream_written: u64,
+  /// Where each HTTP/1 response ended in what was written downstream, while the connection may
+  /// not have written it yet, with the run of [`Connection::pump`] it ended in if its request
+  /// began in that run too.
+  response_ends: std::collections::VecDeque<(u64, Option<u64>)>,
+  /// The runs of [`Connection::pump`], and whether one is going on.
+  pump_runs: u64,
+  pumping: bool,
+  /// The run of [`Connection::pump`] the stream's request began in.
+  stream_run: u64,
   /// The stream is over but for its codec stream, as Envoy's zombie streams are, until the codec
   /// writes its end or resets it.
   awaiting_codec: bool,
@@ -925,6 +941,11 @@ impl Connection {
       destroyed: false,
       local_close_reason: None,
       codec_end: None,
+      downstream_written: 0,
+      response_ends: std::collections::VecDeque::new(),
+      pump_runs: 0,
+      pumping: false,
+      stream_run: 0,
       awaiting_codec: false,
       codec_details: None,
       refused_details: None,
@@ -2565,6 +2586,7 @@ impl Connection {
       .settings
       .stats
       .add(Stat::DownstreamCxTxBytesTotal, bytes.len() as u64);
+    self.downstream_written += bytes.len() as u64;
     let shared = !matches!(bytes, Body::Owned(_));
     let after_shared = std::mem::replace(&mut self.downstream_tail_body, shared);
     match self.actions.last_mut() {
@@ -3019,8 +3041,18 @@ impl Connection {
   }
 
   fn pump(&mut self) {
+    self.pump_runs += 1;
+    let pumping = std::mem::replace(&mut self.pumping, true);
+    self.pump_events();
+    self.pumping = pumping;
+  }
+
+  fn pump_events(&mut self) {
     while !self.closed && self.awaiting_connect.is_none() {
       self.maybe_begin_stream();
+      if self.closed {
+        break;
+      }
       let Some(event) = self.codec.poll() else {
         break;
       };
@@ -4444,6 +4476,66 @@ impl Connection {
       return;
     }
     self.begin_stream(false);
+    self.stream_run = self.pump_runs;
+    if !self.is_multiplexed() && self.unwritten_responses() >= MAX_OUTBOUND_RESPONSES {
+      self.response_flood();
+    }
+  }
+
+  /// How many responses the connection has not written all of to its socket as a request begins.
+  /// Envoy's codec reads a request after the one before it in the same dispatch when that one's
+  /// response was made at once, and the connection writes the response only when its event loop
+  /// comes to it: such responses have not been written. A response that took longer was written
+  /// before the codec read on, if the connection was writing what it was given.
+  fn unwritten_responses(&mut self) -> usize {
+    if self.response_ends.is_empty() {
+      return 0;
+    }
+    let pending: u64 = self
+      .actions
+      .iter()
+      .map(|a| match a {
+        Action::Downstream(b) => b.len() as u64,
+        _ => 0,
+      })
+      .sum();
+    let handed = self.downstream_written - pending;
+    let sent = crate::downstream::with_connection(|c| c.sent())
+      .flatten()
+      .unwrap_or(handed);
+    let written = if sent < handed { sent } else { u64::MAX };
+    let run = self.pump_runs;
+    self
+      .response_ends
+      .retain(|(end, at_once)| *at_once == Some(run) || *end > written);
+    self.response_ends.len()
+  }
+
+  /// `doFloodProtectionChecks` as a request begins with as many responses waiting to be written
+  /// as Envoy's HTTP/1 codec lets wait: the stream the request began is reset, and the connection
+  /// closes without a reply.
+  fn response_flood(&mut self) {
+    self.shared.settings.stats.inc(Stat::Http1ResponseFlood);
+    // The codec fails the request before it has its headers, so it has no filters.
+    let mut stream = self.new_stream_with(
+      0,
+      None,
+      false,
+      false,
+      None,
+      self.shared.routes.snapshot().into(),
+      false,
+    );
+    let info = &mut stream.chain.state_mut().info;
+    info.set_flag(ResponseFlag::DownstreamProtocolError);
+    info.set_details(RESPONSE_FLOOD_DETAILS);
+    self.stream = Some(stream);
+    // `doConnectionClose` with the stream still in the connection, which it ends.
+    self.on_downstream_connection_end();
+    let stats = &self.shared.settings.stats;
+    stats.inc(Stat::DownstreamCxDestroyLocalActiveRq);
+    stats.inc(Stat::DownstreamCxDestroyActiveRq);
+    self.close_with(true);
   }
 
   /// The timers and counts of a new stream. A recreated stream has its request already, and keeps
@@ -5699,6 +5791,12 @@ impl Connection {
     self.cancel_streaming_shadows();
     self.stop_router_timers();
     self.end_stream_timers();
+    if !self.is_multiplexed() {
+      let at_once = (self.pumping && self.stream_run == self.pump_runs).then_some(self.pump_runs);
+      self
+        .response_ends
+        .push_back((self.downstream_written, at_once));
+    }
     self.codec.on_stream_complete(id);
     self.finish_upstream(reusable);
     self.close_hedges();
@@ -7707,6 +7805,88 @@ mod tests {
   ) -> std::collections::BTreeMap<&'static str, i64> {
     crate::downstream::scoped(d, || f(c));
     tally(d)
+  }
+
+  /// A connection whose route answers each request at once with a direct response.
+  fn answering_at_once() -> Connection {
+    let mut rc = route_to("backend");
+    rc.virtual_hosts[0].routes[0].action = Some(
+      envoy_types::pb::envoy::config::route::v3::route::Action::DirectResponse(crate::with(
+        |d: &mut envoy_types::pb::envoy::config::route::v3::DirectResponseAction| d.status = 200,
+      )),
+    );
+    connection_with_settings(Behavior::Pass, rc, stats_settings()).0
+  }
+
+  #[test]
+  fn a_third_request_after_two_responses_made_at_once_floods_the_connection() {
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nhost: h\r\n\r\n";
+    let responses = |t: &[String]| {
+      t.iter()
+        .map(|t| t.matches("HTTP/1.1 200 OK").count())
+        .sum::<usize>()
+    };
+    let mut c = answering_at_once();
+    let mut t = Vec::new();
+    let stats = stats_of(&mut c, |c| {
+      c.start();
+      t = text(&c.on_downstream_data(&GET.repeat(3), false));
+      c.on_close_event(false);
+      c.on_close();
+    });
+    assert_eq!(responses(&t), 2, "{t:?}");
+    assert_eq!(t.last().map(String::as_str), Some("CLOSE_DELAYED"));
+    for (name, n) in [
+      ("http1.response_flood", 1),
+      ("downstream_rq_total", 3),
+      ("downstream_rq_completed", 2),
+      ("downstream_rq_rx_reset", 1),
+      ("downstream_cx_destroy_local_active_rq", 1),
+    ] {
+      assert_eq!(stats.get(name), Some(&n), "{name} {stats:?}");
+    }
+
+    // Two in a read are no flood, and neither is one in a read of its own, once the connection
+    // has written the others.
+    let mut c = answering_at_once();
+    let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut d = crate::downstream::tests::FakeConnection {
+      sent: Some(sent.clone()),
+      ..Default::default()
+    };
+    let mut written = 0;
+    let stats = stats_with(&mut d, &mut c, |c| {
+      c.start();
+      for read in [GET.repeat(2), GET.to_vec(), GET.to_vec()] {
+        for a in c.on_downstream_data(&read, false) {
+          if let Action::Downstream(b) = a {
+            written += b.len() as u64;
+          }
+        }
+        sent.store(written, std::sync::atomic::Ordering::Relaxed);
+      }
+    });
+    assert_eq!(stats.get("http1.response_flood"), None, "{stats:?}");
+    assert_eq!(stats.get("downstream_rq_completed"), Some(&4), "{stats:?}");
+
+    // Responses the connection still holds count, whenever they were made.
+    let mut c = answering_at_once();
+    let mut d = crate::downstream::tests::FakeConnection {
+      sent: Some(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))),
+      ..Default::default()
+    };
+    let stats = stats_with(&mut d, &mut c, |c| {
+      c.start();
+      c.on_downstream_data(GET, false);
+      c.on_downstream_data(GET, false);
+      assert_eq!(
+        text(&c.on_downstream_data(GET, false))
+          .last()
+          .map(String::as_str),
+        Some("CLOSE_DELAYED")
+      );
+    });
+    assert_eq!(stats.get("http1.response_flood"), Some(&1), "{stats:?}");
   }
 
   /// The stats changes `d` holds, by name.
