@@ -20,6 +20,10 @@
 //! idle_connections -- --ignored --nocapture`, with `BENCH_CONNS` connections (2000) or requests
 //! (1000, within the cluster's default `max_requests`).
 //!
+//! `allocation_after_load` gives Envoy's allocated bytes after each of `BENCH_ROUNDS` (4) rounds
+//! of load of each case of `v1_against_v2` and `odd_configs`, for each side: growth that goes on
+//! round after round is memory that requests or connections leave behind.
+//!
 //! `many_workers` runs Envoy with a worker for each of its CPUs and many connections, on CPUs
 //! apart from the load's with `bench-cgroup.sh`:
 //! `./bench-cgroup.sh 8-15 16-47 env HCM_PROFILE=release ENVOY_BIN=<envoy> cargo test --release
@@ -1810,5 +1814,83 @@ fn compare(envoy: &Envoy, cases: Vec<Case>) {
       a.p99_us,
       b.p99_us
     );
+  }
+}
+
+/// Envoy's allocated bytes once it settles after each of `BENCH_ROUNDS` rounds of load on a case,
+/// for both sides, with the clients' connections closed: what a request or a connection leaves
+/// behind shows as growth from round to round. The cases are those of `v1_against_v2` and
+/// `odd_configs`.
+#[test]
+#[ignore]
+fn allocation_after_load() {
+  let Some(envoy_bin) = std::env::var_os("ENVOY_BIN").map(PathBuf::from) else {
+    eprintln!("skipped: set ENVOY_BIN to an optimized Envoy binary");
+    return;
+  };
+  pin();
+  let backend = Backend::minimal();
+  let secs = env_number("BENCH_SECS", 3) as u64;
+  let rounds = env_number("BENCH_ROUNDS", 4);
+  let measure = |envoy: &Envoy, cases: Vec<Case>| {
+    for case in cases.into_iter().filter(|c| kept(&c.name)) {
+      for (side, port) in [("v1", envoy.v1_port), ("v2", envoy.v2_port)] {
+        let mut readings = Vec::new();
+        for _ in 0 .. rounds {
+          run(envoy, port, &case, secs);
+          readings.push(settled_allocation(envoy));
+        }
+        let kib: Vec<String> = readings
+          .windows(2)
+          .map(|w| format!("{:+}", (w[1] as i64 - w[0] as i64) / 1024))
+          .collect();
+        println!(
+          "{:<30} {side} | {:>8} KiB, then {} KiB",
+          case.name,
+          readings[0] / 1024,
+          kib.join(" ")
+        );
+      }
+    }
+  };
+  let routes = standard_routes();
+  let additions = Additions {
+    routes: &routes,
+    plain: true,
+    ..Default::default()
+  };
+  let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
+  measure(&envoy, cases());
+  drop(envoy);
+  for s in settings() {
+    let cases = vec![
+      Case {
+        name: format!("h1_{}", s.name),
+        conns: 16,
+        proto: Proto::H1 { close: false },
+        shape: s.shape.clone(),
+        threads: 4,
+      },
+      Case {
+        name: format!("h2_{}", s.name),
+        conns: 4,
+        proto: Proto::H2 { streams: 8 },
+        shape: s.shape.clone(),
+        threads: 4,
+      },
+    ];
+    if !cases.iter().any(|c| kept(&c.name)) {
+      continue;
+    }
+    let additions = Additions {
+      routes: &s.routes,
+      filters: &s.filters,
+      hcm: &s.hcm,
+      scoped: &s.scoped,
+      plain: true,
+      ..Default::default()
+    };
+    let envoy = Envoy::start_with(&envoy_bin, &module_dir(), &backend, additions);
+    measure(&envoy, cases);
   }
 }
