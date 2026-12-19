@@ -320,6 +320,9 @@ impl Writer {
 
   /// `AccessLogManagerImpl::createAccessLog`: the loggers of a path share its file.
   fn file(path: &PathBuf) -> Result<Arc<Self>, String> {
+    // A fuzz target's configurations come from its input, whose logs go nowhere.
+    let null = PathBuf::from("/dev/null");
+    let path = if cfg!(fuzzing) { &null } else { path };
     static FILES: OnceLock<Mutex<HashMap<PathBuf, Weak<Writer>>>> = OnceLock::new();
     let mut files = FILES.get_or_init(Mutex::default).lock().unwrap();
     files.retain(|_, w| w.strong_count() > 0);

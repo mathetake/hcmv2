@@ -147,6 +147,10 @@ fn profile_file_elements(
   profile: &str,
   keys: &[&str],
 ) -> Option<BTreeMap<String, String>> {
+  // As `data_source::read_file`.
+  if cfg!(fuzzing) {
+    return None;
+  }
   let data = std::fs::read(path).ok()?;
   Some(profile_elements(
     &String::from_utf8_lossy(&data),
@@ -247,6 +251,8 @@ impl FileProvider {
       };
       let data = match &self.data {
         Some(d) => Some(d.clone()),
+        // As `data_source::read_file`.
+        None if cfg!(fuzzing) => None,
         None => std::fs::read(credential_file_path())
           .ok()
           .map(|d| String::from_utf8_lossy(&d).into_owned()),

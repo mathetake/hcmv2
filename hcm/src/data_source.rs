@@ -22,6 +22,10 @@ pub fn read(source: &DataSource, allow_empty: bool, max_size: u64) -> Result<Vec
 }
 
 pub(crate) fn read_file(path: &str, allow_empty: bool, max_size: u64) -> Result<Vec<u8>, String> {
+  // A fuzz target's configurations come from its input, which names no file to read.
+  if cfg!(fuzzing) {
+    return Err(format!("unable to read file: {path}"));
+  }
   if max_size > 0 {
     let meta = std::fs::metadata(path).map_err(|_| format!("file {path} does not exist"))?;
     if meta.len() > max_size {

@@ -838,6 +838,25 @@ pub fn filters(data: &[u8]) {
   run(&FILTERS, data);
 }
 
+/// Loads the `HttpConnectionManager` that `data` serializes, as Envoy hands one to the module,
+/// and when it loads, runs a connection of a GET and a chunked POST through it.
+pub fn config(data: &[u8]) {
+  const REQUESTS: &[u8] = include_bytes!("../fuzz/corpus/connection/seed_get");
+  const MORE: &[u8] = include_bytes!("../fuzz/corpus/connection/seed_post_chunked");
+  let mut env = ConfigEnv;
+  let node = crate::config::LocalNode::default();
+  let Ok(config) = crate::config_env::scoped(&mut env, || crate::HcmConfig::new(data, &node))
+  else {
+    return;
+  };
+  let crate::HcmConfig { shared, .. } = config;
+  let Some(mut shared) = Arc::into_inner(shared) else {
+    return;
+  };
+  shared.env = Arc::new(Clock);
+  run(&Arc::new(shared), &[REQUESTS, MORE].concat());
+}
+
 /// Runs a connection of `shared`, and gives what went to the downstream and to the upstreams.
 fn run(shared: &Arc<crate::connection::Shared>, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
   let shared = shared.clone();

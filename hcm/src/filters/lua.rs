@@ -181,11 +181,29 @@ impl State {
     };
     prepend("path", &script.path).map_err(|e| e.to_string())?;
     prepend("cpath", &script.cpath).map_err(|e| e.to_string())?;
+    // A fuzz target's scripts come from its input: they get no files, processes, C functions or
+    // native code, and a script that runs on and on fails.
+    #[cfg(fuzzing)]
+    {
+      lua
+        .load("os, io, package, require, dofile, loadfile, load, loadstring, debug, ffi, jit = nil")
+        .exec()
+        .map_err(|e| e.to_string())?;
+      lua
+        .set_global_hook(
+          mlua::HookTriggers::new().every_nth_instruction(1 << 20),
+          |_, _| Err(mlua::Error::runtime("the script runs too long")),
+        )
+        .map_err(|e| e.to_string())?;
+    }
     // `luaL_dostring`: the code up to a NUL, named by itself.
     let code = script.code.split(|b| *b == 0).next().unwrap_or_default();
-    lua
+    let chunk = lua
       .load(code)
-      .set_name(String::from_utf8_lossy(code).into_owned())
+      .set_name(String::from_utf8_lossy(code).into_owned());
+    #[cfg(fuzzing)]
+    let chunk = chunk.set_mode(mlua::chunk::ChunkMode::Text);
+    chunk
       .exec()
       .map_err(|e| format!("script load error: {}", message(&e)))?;
     Ok(lua)

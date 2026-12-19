@@ -86,6 +86,10 @@ pub enum Value<'a> {
 impl Database {
   /// `MMDB_open` of the file at `path`.
   pub fn open(path: &str) -> Result<Self, OpenError> {
+    // As `data_source::read_file`.
+    if cfg!(fuzzing) {
+      return Err(OpenError::FileOpen);
+    }
     let bytes = std::fs::read(path).map_err(|e| match e.kind() {
       std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => OpenError::FileOpen,
       _ if std::fs::metadata(path).is_err() => OpenError::FileOpen,

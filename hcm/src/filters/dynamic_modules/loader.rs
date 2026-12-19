@@ -39,6 +39,12 @@ impl LoadedModule {
     do_not_close: bool,
     load_globally: bool,
   ) -> Result<Self, String> {
+    // A fuzz target's configurations come from its input, which loads no code.
+    if cfg!(fuzzing) {
+      return Err(format!(
+        "failed to load HTTP filter module '{name}': not while fuzzing"
+      ));
+    }
     let file = format!("lib{name}.so");
     // Unlike Envoy, resolve every symbol now, so that a module that needs a callback HCM v2 does
     // not define fails here rather than when it calls it.
