@@ -311,6 +311,38 @@ fn write_request_head(
   out.extend_from_slice(b"\r\n");
 }
 
+/// A response's status line as Envoy's codec reads it with Balsa (`ParseHTTPFirstLine`,
+/// `BalsaParser::OnResponseFirstLineInput`): words are split at any byte up to a space, the version
+/// is `HTTP/`, a digit, a dot and a digit, and the status is an optional `+` and digits that fit 64
+/// bits, of which the low 16 are kept. A control character but a tab or a carriage return fails
+/// the line. Returns whether the response is HTTP/1.1, and its status.
+fn status_line(line: &[u8]) -> Option<(bool, u16)> {
+  let end = line
+    .iter()
+    .rposition(|c| !matches!(c, b'\r' | b'\n'))
+    .map_or(0, |i| i + 1);
+  let line = &line[.. end];
+  if line
+    .iter()
+    .any(|c| (*c < 0x20 && !matches!(c, b'\t' | b'\r')) || *c == 0x7f)
+  {
+    return None;
+  }
+  let mut words = line.split(|c| *c <= b' ').filter(|w| !w.is_empty());
+  let version = words.next()?;
+  let status = words.next()?;
+  let digits = status.strip_prefix(b"+").unwrap_or(status);
+  if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+    return None;
+  }
+  let code = digits.iter().try_fold(0u64, |n, d| {
+    n.checked_mul(10)?.checked_add(u64::from(d - b'0'))
+  })?;
+  let valid = matches!(version, [b'H', b'T', b'T', b'P', b'/', major, b'.', minor]
+    if major.is_ascii_digit() && minor.is_ascii_digit());
+  valid.then_some((version == b"HTTP/1.1", code as u16))
+}
+
 /// `HTTP/1.1 200 OK\r\n`, or with `HTTP/1.0`.
 fn write_status_line(http10: bool, status: u32, out: &mut Vec<u8>) {
   out.extend_from_slice(if http10 { b"HTTP/1.0 " } else { b"HTTP/1.1 " });
@@ -1117,7 +1149,12 @@ impl ServerCodec for Http1Server {
     } else if status == 101 && !is_head {
       Framing::UntilClose
     } else if status < 200 || status == 204 || status == 304 {
-      Framing::None
+      // Envoy's codec frames no body of these, and writes what it is given of one as it is.
+      if is_head {
+        Framing::None
+      } else {
+        Framing::UntilClose
+      }
     } else if end_stream && !is_head {
       write_header(out, b"content-length", b"0");
       Framing::None
@@ -1539,14 +1576,31 @@ impl Http1Client {
             heap = vec![httparse::EMPTY_HEADER; self.max_headers];
             &mut heap
           };
-          let mut resp = httparse::Response::new(raw);
           let input: &[u8] = if self.buf.is_empty() {
             self.lent
           } else {
             &self.buf
           };
-          let consumed = match resp.parse(input) {
-            Ok(httparse::Status::Complete(n)) if n <= MAX_RESPONSE_HEADER_BYTES => n,
+          // `BalsaParser::execute`: a response begins with `H`.
+          if input[0] != b'H' {
+            return self.fail(CodecError::BadRequest("upstream.codec_error"));
+          }
+          // The status line is read as Balsa reads it, once the head is all in; the headers as
+          // `httparse` reads them.
+          let line_end = input.iter().position(|c| *c == b'\n');
+          let parsed = match line_end {
+            Some(i) => httparse::parse_headers(&input[i + 1 ..], raw).map(|s| match s {
+              httparse::Status::Complete((n, headers)) => {
+                httparse::Status::Complete((i + 1 + n, headers))
+              },
+              httparse::Status::Partial => httparse::Status::Partial,
+            }),
+            None => Ok(httparse::Status::Partial),
+          };
+          let (consumed, parsed_headers) = match parsed {
+            Ok(httparse::Status::Complete((n, headers))) if n <= MAX_RESPONSE_HEADER_BYTES => {
+              (n, headers)
+            },
             Ok(httparse::Status::Partial) if input.len() <= MAX_RESPONSE_HEADER_BYTES => {
               if self.eof {
                 // Envoy's codec reports a close in a response head as a protocol error.
@@ -1566,11 +1620,13 @@ impl Http1Client {
               return true;
             },
           };
-          let status = u32::from(resp.code.unwrap_or(0));
-          let http11 = resp.version == Some(1);
+          let Some((http11, status)) = line_end.and_then(|i| status_line(&input[.. i])) else {
+            return self.fail(CodecError::BadRequest("upstream.codec_error"));
+          };
+          let status = u32::from(status);
           let mut headers = HeaderMap::new();
           headers.add_num(b":status", status);
-          for h in resp.headers.iter() {
+          for h in parsed_headers.iter() {
             headers.add_response_header(h.name.as_bytes(), h.value);
           }
           self.consume(consumed);
@@ -1587,6 +1643,8 @@ impl Http1Client {
               headers.remove(b"sec-websocket-accept");
             }
           }
+          // A length of nothing that Envoy's codec takes out still ends the response for Balsa.
+          let mut no_length = false;
           if status < 200 || status == 204 {
             if headers.contains(b"transfer-encoding") {
               return self.fail(CodecError::BadRequest(
@@ -1598,6 +1656,7 @@ impl Http1Client {
                 return self.fail(CodecError::BadRequest("http1.content_length_not_allowed"));
               }
               headers.remove(b"content-length");
+              no_length = true;
             }
           }
           if (100 .. 200).contains(&status) && status != 101 {
@@ -1638,7 +1697,7 @@ impl Http1Client {
           }
           let framing = match request_or_response_framing(&headers, false) {
             // No body follows, but Envoy's codec reads the headers that frame one all the same,
-            Ok(_) if is_head || status == 204 || status == 304 => Framing::None,
+            Ok(_) if is_head || status == 204 || status == 304 || no_length => Framing::None,
             // but for the one length of a 304, which it does not read as a number.
             Err(_) if status == 304 && one_length(&headers) => Framing::None,
             Ok(Some(f)) => f,
@@ -1651,6 +1710,19 @@ impl Http1Client {
             } else {
               headers.has_token(b"connection", b"keep-alive")
             };
+          if no_length && !is_head && status != 204 {
+            // `cannotHaveBody` holds of none under 200: Envoy's codec passes the headers on as of
+            // a response with a body, which the length of nothing ends at once.
+            self.pending.push_back(ClientEvent::Headers {
+              headers,
+              end_stream: false,
+            });
+            self.pending.push_back(ClientEvent::Data {
+              data: Body::default(),
+              end_stream: true,
+            });
+            return true;
+          }
           let decoder = BodyDecoder::new(framing, self.enable_trailers)
             .map(|d| d.bounded(MAX_RESPONSE_HEADER_BYTES, self.max_headers));
           self.pending.push_back(ClientEvent::Headers {
@@ -1823,6 +1895,29 @@ mod tests {
     let mut out = Vec::new();
     s.encode_headers(1, &h, end_stream, &mut out);
     String::from_utf8(out).unwrap()
+  }
+
+  /// Envoy's codec frames no body of a response under 200, a 204 or a 304, and writes what it is
+  /// given of one as it is; of a response to `HEAD`, nothing.
+  #[test]
+  fn bodies_of_responses_without_framing_go_out_as_they_are() {
+    for (method, status, body) in [
+      ("GET", "99", "hi"),
+      ("GET", "1", "hi"),
+      ("GET", "204", "hi"),
+      ("GET", "304", "hi"),
+      ("HEAD", "99", ""),
+    ] {
+      let (mut s, _) = with(
+        &Http1Settings::default(),
+        format!("{method} / HTTP/1.1\r\nhost: h\r\n\r\n").as_bytes(),
+      );
+      let head = encode(&mut s, &[(":status", status)], false);
+      assert!(!head.contains("transfer-encoding"), "{head}");
+      let mut out = Vec::new();
+      s.encode_data(1, b"hi", true, &mut out);
+      assert_eq!(out, body.as_bytes(), "{method} {status}");
+    }
   }
 
   #[test]
@@ -3788,6 +3883,98 @@ mod tests {
         end_stream: true
       }]
     );
+  }
+
+  /// A status line is read as Envoy's codec reads it with Balsa: any version of a digit, a dot and
+  /// a digit, a status of an optional `+` and digits whose low 16 bits are kept, words apart by
+  /// any whitespace; and a response that does not begin with `H` fails, the one after an
+  /// interim response too.
+  #[test]
+  fn status_lines_are_read_as_balsa_reads_them() {
+    for (line, read) in [
+      (&b"HTTP/1.1 200 OK"[..], Some((true, 200))),
+      (b"HTTP/1.0 200 OK", Some((false, 200))),
+      (b"HTTP/1.2 200 OK", Some((false, 200))),
+      (b"HTTP/9.9 200", Some((false, 200))),
+      (b"HTTP/1.1 0200 OK", Some((true, 200))),
+      (b"HTTP/1.1 +200 OK", Some((true, 200))),
+      (b"HTTP/1.1 2009 OK", Some((true, 2009))),
+      (b"HTTP/1.1 65736 OK", Some((true, 200))),
+      (b"HTTP/1.1 1", Some((true, 1))),
+      (b"HTTP/1.1\t \t200 O\rK \x94", Some((true, 200))),
+      (b"HTTP/1.1 200 \r\n", Some((true, 200))),
+      (b"HTTP/1.10 200 OK", None),
+      (b"HTTP/1 200 OK", None),
+      (b"HTTP/x.y 200 OK", None),
+      (b"HTTPS/1.1 200 OK", None),
+      (b"HTTP/1.1 -200 OK", None),
+      (b"HTTP/1.1 + OK", None),
+      (b"HTTP/1.1 20x OK", None),
+      (b"HTTP/1.1 OK", None),
+      (b"HTTP/1.1", None),
+      (b"HTTP/1.1 18446744073709551616 OK", None),
+      (b"HTTP/1.1 200 O\x00K", None),
+      (b"HTTP/1.1 200\x0bOK", None),
+    ] {
+      assert_eq!(
+        status_line(line),
+        read,
+        "{:?}",
+        String::from_utf8_lossy(line)
+      );
+    }
+    for (response, read) in [
+      (&b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"[..], true),
+      (b"\r\nHTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false),
+      (
+        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+        true,
+      ),
+      (
+        b"HTTP/1.1 100 Continue\r\n\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+        false,
+      ),
+    ] {
+      let mut c = Http1Client::default();
+      request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+      c.dispatch(response, false);
+      let events = drain_client(&mut c);
+      assert_eq!(
+        matches!(
+          events.last(),
+          Some(ClientEvent::Headers {
+            end_stream: true,
+            ..
+          })
+        ),
+        read,
+        "{:?} {events:?}",
+        String::from_utf8_lossy(response)
+      );
+    }
+  }
+
+  /// A response of a status under 100 whose length of nothing Envoy's codec takes out ends there,
+  /// with an empty body after its headers.
+  #[test]
+  fn a_status_under_100_with_no_length_ends_after_its_head() {
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    c.dispatch(b"HTTP/1.1 99 x\r\ncontent-length: 0\r\n\r\n", false);
+    let events = drain_client(&mut c);
+    match &events[..] {
+      [ClientEvent::Headers {
+        headers,
+        end_stream: false,
+      }, ClientEvent::Data {
+        end_stream: true, ..
+      }] => {
+        assert_eq!(headers.get(b":status"), Some(&b"99"[..]));
+        assert!(!headers.contains(b"content-length"));
+      },
+      _ => panic!("{events:?}"),
+    }
+    assert!(c.reusable());
   }
 
   /// A response without a body is refused for the headers that would frame one, as Envoy's codec

@@ -26566,13 +26566,13 @@ content-length: 10
                 }
                 tunnel = parts[0] == "connect";
               } else {
-                // A status below 100 goes on as the upstream sent it, in fewer digits, as Envoy
-                // sends it on.
+                // Any status of 16 bits goes on in as many digits as it takes, as Envoy sends it
+                // on.
                 status = first
                   .strip_prefix("http/1.1 ")
                   .and_then(|r| r.split(' ').next())
-                  .filter(|code| code.len() <= 3)
-                  .and_then(|code| code.parse().ok())
+                  .and_then(|code| code.parse::<u16>().ok())
+                  .map(u32::from)
                   .ok_or_else(|| format!("not a status line: {first:?}"))?;
               }
               let (mut length, mut chunked) = (None, false);
@@ -26622,7 +26622,7 @@ content-length: 10
                 self.done = true;
                 return Ok(());
               }
-              if status < 200 {
+              if (100 .. 200).contains(&status) {
                 continue;
               }
               let Some(method) = self.methods.pop_front() else {
@@ -26635,6 +26635,9 @@ content-length: 10
               self.messages += 1;
               self.rest = if method == "HEAD" || status == 204 || status == 304 {
                 Rest::Head
+              } else if status < 100 {
+                // Envoy frames no body of a status under 200, and writes one as it comes.
+                Rest::UntilClose
               } else if chunked {
                 Rest::ChunkSize
               } else {

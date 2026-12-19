@@ -972,6 +972,20 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
         &status["/status/".len() ..]
       )
       .into_bytes(),
+      // The bytes the path names in hex, as the whole response; `/raw-close/` closes after them.
+      raw if raw.starts_with("/raw/") || raw.starts_with("/raw-close/") => {
+        let (kind, hex) = raw[1 ..].split_once('/').unwrap();
+        let bytes = hex
+          .as_bytes()
+          .chunks_exact(2)
+          .filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+          .collect::<Vec<u8>>();
+        if kind == "raw-close" {
+          let _ = conn.write_all(&bytes);
+          return;
+        }
+        bytes
+      },
       status if status.starts_with("/status-bare/") => {
         let status = &status["/status-bare/".len() ..];
         let _ = conn.write_all(format!("HTTP/1.1 {status} Odd\r\n\r\n").as_bytes());
@@ -6662,12 +6676,27 @@ pub fn run_client_with(port: u16, steps: &[Step], backend: Option<u16>) -> Clien
   } else if buf.is_empty() {
     end
   } else {
-    format!(
-      "{end} after extra bytes {:?}",
-      String::from_utf8_lossy(&buf)
-    )
+    format!("{end} after extra bytes {:?}", mask_raw_head(&buf))
   };
   ClientView { responses, end }
+}
+
+/// Raw response bytes with the values of the headers that vary from run to run masked, as they
+/// are in a response that is read.
+fn mask_raw_head(raw: &[u8]) -> String {
+  String::from_utf8_lossy(raw)
+    .split("\r\n")
+    .map(|line| match line.split_once(':') {
+      Some((name, _))
+        if name.eq_ignore_ascii_case("date")
+          || name.eq_ignore_ascii_case("x-envoy-upstream-service-time") =>
+      {
+        format!("{name}: *")
+      },
+      _ => line.to_string(),
+    })
+    .collect::<Vec<_>>()
+    .join("\r\n")
 }
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -6837,12 +6866,7 @@ fn read_response(
           );
         }
       },
-      Err(e) => {
-        return Err(format!(
-          "<bad response {e}: {:?}>",
-          String::from_utf8_lossy(buf)
-        ))
-      },
+      Err(e) => return Err(format!("<bad response {e}: {:?}>", mask_raw_head(buf))),
     }
   }
 }

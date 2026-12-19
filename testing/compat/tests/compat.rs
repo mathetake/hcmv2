@@ -5850,6 +5850,58 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
       vec![get("/status-lf/001"), get("/")],
     ),
     ("upstream_status_600", vec![get("/status/600"), get("/")]),
+    (
+      "upstream_status_line_after_an_empty_line",
+      vec![get("/raw/0d0a485454502f312e3120323030204f4b0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_line_after_an_interim_and_an_empty_line",
+      vec![get("/raw/485454502f312e312031303020436f6e74696e75650d0a0d0a0d0a485454502f312e3120323030204f4b0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_line_version_1_2",
+      vec![get("/raw/485454502f312e3220323030204f4b0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_line_version_3_0",
+      vec![get("/raw/485454502f332e3020323030204f4b0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_line_version_1_10",
+      vec![get("/raw/485454502f312e313020323030204f4b0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_line_with_tabs",
+      vec![get("/raw/485454502f312e310920323030094f0d4b0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_line_with_a_vertical_tab",
+      vec![get("/raw/485454502f312e31203230300b4f4b0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_with_a_plus_and_a_zero",
+      vec![get("/raw/485454502f312e31202b30323030204f4b0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_of_four_digits",
+      vec![get("/raw/485454502f312e312032303039204f4b0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_past_16_bits",
+      vec![get("/raw/485454502f312e31203635373336204f4b0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_past_64_bits",
+      vec![get("/raw/485454502f312e31203138343436373434303733373039353531383136204f4b0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_under_100_with_a_body",
+      vec![get("/raw-close/485454502f312e31203939204f64640d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_status_under_100_with_no_length",
+      vec![get("/raw/485454502f312e31203939204f64640d0a636f6e74656e742d6c656e6774683a20300d0a0d0a"), get("/")],
+    ),
     ("upstream_status_999", vec![get("/status/999"), get("/")]),
     ("upstream_status_0", vec![get("/status/0"), get("/")]),
     ("upstream_status_2xx", vec![get("/status/2xx"), get("/")]),
