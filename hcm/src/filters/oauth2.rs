@@ -365,7 +365,7 @@ impl Config {
             return Err(e(invalid(
               "HttpUri",
               "Timeout",
-              "value must be inside range [0s, 4294967296s)",
+              "value must be inside range [0s, 1193046h28m16s)",
             )))
           },
           None => return Err(e(invalid("HttpUri", "Timeout", "value is required"))),

@@ -328,11 +328,15 @@ fn validates_proto_constraints() {
   assert!(error(|c| with_service(c, |s| {
     s.server_uri.as_mut().unwrap().timeout = Some(with(|d: &mut ProtoDuration| d.seconds = -1))
   }))
-  .contains("HttpUriValidationError.Timeout: value must be greater than or equal to 0s"));
+  .contains("HttpUriValidationError.Timeout: value must be inside range [0s, 1193046h28m16s)"));
   assert!(error(|c| with_service(c, |s| {
     s.server_uri.as_mut().unwrap().timeout = Some(with(|d: &mut ProtoDuration| d.nanos = -1))
   }))
-  .contains("HttpUriValidationError.Timeout: value must be greater than or equal to 0s"));
+  .contains("HttpUriValidationError.Timeout: value must be inside range [0s, 1193046h28m16s)"));
+  assert!(error(|c| with_service(c, |s| {
+    s.server_uri.as_mut().unwrap().timeout = Some(with(|d: &mut ProtoDuration| d.seconds = 1 << 32))
+  }))
+  .contains("HttpUriValidationError.Timeout: value must be inside range [0s, 1193046h28m16s)"));
   assert!(config(|c| with_service(c, |s| {
     s.server_uri.as_mut().unwrap().timeout = Some(with(|d: &mut ProtoDuration| {
       d.seconds = 1;

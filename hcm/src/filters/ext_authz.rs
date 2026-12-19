@@ -225,11 +225,14 @@ fn server_uri(uri: &HttpUri) -> Result<(), String> {
   }
   match &uri.timeout {
     None => Err(invalid("HttpUri", "Timeout", "value is required")),
-    Some(t) if t.seconds < 0 || (t.seconds == 0 && t.nanos < 0) => Err(invalid(
-      "HttpUri",
-      "Timeout",
-      "value must be greater than or equal to 0s",
-    )),
+    // Durations compare by their seconds, then their nanoseconds.
+    Some(t) if (t.seconds, t.nanos) < (0, 0) || (t.seconds, t.nanos) >= (1 << 32, 0) => {
+      Err(invalid(
+        "HttpUri",
+        "Timeout",
+        "value must be inside range [0s, 1193046h28m16s)",
+      ))
+    },
     Some(_) => Ok(()),
   }
 }
