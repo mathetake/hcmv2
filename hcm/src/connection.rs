@@ -3974,7 +3974,8 @@ impl Connection {
           true
         },
         ChainOutput::ResponseHeaders { end_stream } => {
-          // `ActiveStream::onLocalReply`: a 400 means a messaging error, so HTTP/1 drains.
+          // `ActiveStream::onLocalReply`: a 400 means a messaging error, so the HTTP/1 connection
+          // closes once the stream completes.
           if stream.chain.local_reply_status() == Some(400)
             && !multiplexed
             && !self
@@ -3983,7 +3984,7 @@ impl Connection {
               .http1
               .stream_error_on_invalid_http_message
           {
-            self.closing = true;
+            stream.chain.state_mut().info.should_drain = true;
           }
           let mut h = stream
             .chain
@@ -6563,8 +6564,9 @@ mod tests {
     /// `zone` key of the request's `envoy.lb` metadata.
     Steer,
     /// With `x-recreate: request` or `x-recreate: response` removes the header and recreates the
-    /// stream in that hook, logging the response headers as `x-recreated` ones; with `x-drain`
-    /// drains the connection upon completion, with `x-reset` resets the stream, and
+    /// stream in that hook, logging the response headers as `x-recreated` ones; with
+    /// `x-reply-on-response: <status>` it replies with that status to the response headers; with
+    /// `x-drain` drains the connection upon completion, with `x-reset` resets the stream, and
     /// with `x-go-away: graceful` or `x-go-away: now` sends a go away; with `x-go-away: complete`
     /// a graceful one and one at once when the stream completes.
     Control,
@@ -7042,6 +7044,20 @@ mod tests {
           let Some(request) = cb.headers_mut(HeaderKind::RequestHeaders) else {
             return HeadersStatus::Continue;
           };
+          if let Some(status) = request
+            .get(b"x-reply-on-response")
+            .and_then(|s| std::str::from_utf8(s).ok()?.parse().ok())
+          {
+            cb.send_local_reply(LocalReply {
+              remove_headers: Vec::new(),
+              status,
+              headers: Vec::new(),
+              body: Vec::new(),
+              details: "test".to_string(),
+              grpc_status: None,
+            });
+            return HeadersStatus::StopIteration;
+          }
           if request.get(b"x-recreate") == Some(&b"response"[..]) {
             request.remove(b"x-recreate");
             let mut logged = HeaderMap::new();
@@ -7957,6 +7973,26 @@ mod tests {
       ]
     );
     assert!(!c.is_closed());
+  }
+
+  /// `onLocalReply`: a 400 drains the connection upon completion, which closes without a delay as
+  /// the request was read; it is the same 400 whether a filter sends it as the request or as the
+  /// response arrives.
+  #[test]
+  fn a_400_on_the_response_closes_the_connection_at_once() {
+    let (mut c, _) = connection(Behavior::Control);
+    send(
+      &mut c,
+      b"GET / HTTP/1.1\r\nhost: h\r\nx-reply-on-response: 400\r\n\r\n",
+      1,
+    );
+    let t = text(&c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n", false));
+    assert_eq!(
+      t[0],
+      "DOWN:HTTP/1.1 400 Bad Request\r\ndate: DATE\r\nserver: envoy\r\nconnection: \
+       close\r\ncontent-length: 0\r\n\r\n"
+    );
+    assert_eq!(t[1 ..], ["UPCLOSE1", "CLOSE"]);
   }
 
   #[test]
