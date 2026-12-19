@@ -2190,6 +2190,11 @@ impl Connection {
         (ClientEvent::Error(_), Some(id)) => self.outlier(id, OutlierResult::ConnectFailed, 0),
         _ => {},
       }
+      if let ClientEvent::Error(e) = &event {
+        if let Some(reset) = self.client.stream_reset(Some(*e)) {
+          self.charge_cluster(reset_stat(reset));
+        }
+      }
       match &event {
         ClientEvent::Headers {
           headers,
@@ -2996,6 +3001,11 @@ impl Connection {
       self.disarm(Timer::UpstreamLog(id));
     }
     self.log_try(AccessLogType::UpstreamEnd);
+    if matches!(self.upstream, Upstream::Ready { .. }) {
+      if let Some(reset) = self.client.stream_reset(None) {
+        self.charge_cluster(reset_stat(reset));
+      }
+    }
     match std::mem::replace(&mut self.upstream, Upstream::None) {
       Upstream::None => {},
       Upstream::Connecting { id, .. } => self.actions.push(Action::UpstreamClose(id)),
@@ -6445,6 +6455,15 @@ fn tunnel_head(
     (Some(version), Some((remote, local))) => crate::proxy_protocol::header(version, remote, local),
     _ => Vec::new(),
   })
+}
+
+/// `MultiplexedActiveClientBase::onStreamReset`: the count of Envoy's HTTP/2 pool for a stream
+/// that was reset.
+fn reset_stat(reset: crate::codec::upstream::StreamReset) -> ClusterStat {
+  match reset {
+    crate::codec::upstream::StreamReset::Received => ClusterStat::RxReset,
+    crate::codec::upstream::StreamReset::Sent => ClusterStat::TxReset,
+  }
 }
 
 /// The codec for a try to `cluster`: HTTP/2 if the cluster's HTTP protocol options ask for it

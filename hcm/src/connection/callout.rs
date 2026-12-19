@@ -713,8 +713,8 @@ impl Connection {
     let left = c
       .sent_ms
       .map(|sent| (sent + c.timeouts.global_ms).saturating_sub(now).max(1));
-    self.drain_callout_backups(cluster, backed_up);
-    self.release_callout_connection(id, gone, reusable, &mut client);
+    self.drain_callout_backups(cluster.clone(), backed_up);
+    self.release_callout_connection(id, cluster, gone, reusable, &mut client);
     self.disarm(Timer::CalloutPerTry(id));
     if self.is_armed(Timer::Callout(id)) {
       self.disarm(Timer::Callout(id));
@@ -1160,6 +1160,12 @@ impl Connection {
       CodecError::RemoteRefusedStreamReset => ResetReason::RemoteRefusedStreamReset,
       _ => ResetReason::ProtocolError,
     };
+    if let Some(c) = self.callouts.iter().find(|c| c.id == id) {
+      if let Some(reset) = c.client.stream_reset(Some(e)) {
+        let cluster = c.stats.cluster_name();
+        self.flow_stat(cluster, super::reset_stat(reset));
+      }
+    }
     if self.is_callout(id) {
       self.outlier(id, OutlierResult::ConnectFailed, 0);
       if self.retry_callout_on_reset(id, why, Some(id)) {
@@ -1327,8 +1333,9 @@ impl Connection {
       sp.span.finish(protocol, c.stats.cluster());
     }
     let gone = c.gone;
-    self.drain_callout_backups(c.stats.cluster_name(), c.backed_up);
-    self.release_callout_connection(id, gone, reusable, &mut c.client);
+    let cluster = c.stats.cluster_name();
+    self.drain_callout_backups(cluster.clone(), c.backed_up);
+    self.release_callout_connection(id, cluster, gone, reusable, &mut c.client);
     Some(c)
   }
 
@@ -1338,12 +1345,16 @@ impl Connection {
   fn release_callout_connection(
     &mut self,
     id: UpstreamId,
+    cluster: std::sync::Arc<str>,
     gone: bool,
     reusable: bool,
     client: &mut UpstreamCodec,
   ) {
     if gone {
     } else if client.is_http2() {
+      if let Some(reset) = client.stream_reset(None) {
+        self.flow_stat(cluster, super::reset_stat(reset));
+      }
       self.park(id, client);
     } else {
       self.actions.push(

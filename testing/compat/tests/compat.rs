@@ -57,12 +57,7 @@ fn hcm_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i64>
 /// which both HCMs charge. The connection pools' counters of clusters are left out, as HCM v2 uses
 /// TCP pools instead of HTTP ones, except `upstream_rq_total`, which HCM v2 keeps.
 fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i64> {
-  const POOL: &[&str] = &[
-    "upstream_rq_active",
-    "upstream_rq_cancelled",
-    "upstream_rq_rx_reset",
-    "upstream_rq_tx_reset",
-  ];
+  const POOL: &[&str] = &["upstream_rq_active", "upstream_rq_cancelled"];
   let mut stats = envoy.stats("cluster.");
   stats.retain(|name, _| {
     let leaf = name.rsplit('.').next().unwrap_or(name);
@@ -6160,6 +6155,20 @@ fn run_unit(
     if kind.starts_with("compressor") {
       for v in [&mut v1, &mut v2] {
         mask_compressed_sizes(v);
+      }
+    }
+    // Streams that Envoy resets and HCM v2 does not, or the other way around, so the HTTP/2
+    // pool's upstream_rq_tx_reset differs: a response that the transcoder fails on, which HCM v2
+    // read to its end before the transcoder saw it; an upgrade, which goes over HTTP/1.1 in HCM
+    // v2; a processor's stream after an immediate response to a body, which HCM v2 lets end; and
+    // one that outlives its request, which HCM v2 ends with the downstream connection.
+    if kind.starts_with("transcoder_")
+      || kind.starts_with("ext_proc_observability_")
+      || ["h2up_websocket_goes_over_http1", "ext_proc_duplex"].contains(&kind)
+    {
+      for v in [&mut v1, &mut v2] {
+        v.router_stats
+          .retain(|s| !s.contains(".upstream_rq_tx_reset "));
       }
     }
     // How many pieces the bytes of a body come in depends on when they arrive, which differs

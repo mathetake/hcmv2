@@ -80,6 +80,10 @@ pub enum ClusterStat {
   /// `upstream_rq_total`, which the TCP connection pool charges once for each connection it hands
   /// out, and the module for each stream that joins a shared HTTP/2 connection.
   RqTotal,
+  /// `upstream_rq_rx_reset` and `upstream_rq_tx_reset`, which Envoy's HTTP/2 pool charges for a
+  /// stream reset by the peer or by Envoy.
+  RxReset,
+  TxReset,
 }
 
 /// The counters of `VirtualClusterStats` and `RouteStats`.

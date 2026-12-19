@@ -226,6 +226,8 @@ struct Stream {
   closed: bool,
   /// The last data event is of a frame whose rest is still to come.
   frame_open: bool,
+  /// The codec reset the stream for an error of the peer's.
+  reset_sent: bool,
 }
 
 /// An HTTP/2 upstream connection, which the streams sharing it hold.
@@ -419,6 +421,7 @@ impl Core {
         failed: false,
         closed: false,
         frame_open: false,
+        reset_sent: false,
       },
     );
     if self.active >= self.peer_max_streams || !self.waiting.is_empty() {
@@ -506,12 +509,20 @@ impl Core {
     self.close_stream(id);
   }
 
+  /// Letting go of the stream `id` now resets it, as it is not over.
+  fn resets_on_release(&self, id: u32) -> bool {
+    self
+      .streams
+      .get(&id)
+      .is_some_and(|s| !s.closed && s.open && !self.closed)
+  }
+
   /// The client of `id` is gone: the stream is forgotten, and reset if it is not over.
   fn release(&mut self, id: u32) {
-    let Some(s) = self.streams.get(&id) else {
+    if !self.streams.contains_key(&id) {
       return;
-    };
-    if !s.closed && s.open && !self.closed {
+    }
+    if self.resets_on_release(id) {
       self.write_rst(id, CANCEL);
     }
     self.close_stream(id);
@@ -796,6 +807,9 @@ impl Core {
   /// A stream error: the codec resets the stream with `code`, and it fails as `h2` fails it.
   fn stream_error(&mut self, id: u32, code: u32) {
     self.write_rst(id, code);
+    if let Some(s) = self.streams.get_mut(&id) {
+      s.reset_sent = true;
+    }
     self.fail_stream(id, CodecError::BadRequest("http2.protocol_error"));
   }
 
@@ -1698,6 +1712,24 @@ impl Http2Client {
     std::mem::take(&mut s.watermarks)
   }
 
+  /// Letting go of the codec now resets its stream, which is not over.
+  pub fn resets_on_release(&self) -> bool {
+    self.core.as_ref().is_some_and(|core| {
+      core
+        .try_borrow()
+        .is_ok_and(|c| c.resets_on_release(self.id))
+    })
+  }
+
+  /// The codec reset its stream for an error of the peer's.
+  pub fn reset_sent(&self) -> bool {
+    self.core.as_ref().is_some_and(|core| {
+      core
+        .try_borrow()
+        .is_ok_and(|c| c.streams.get(&self.id).is_some_and(|s| s.reset_sent))
+    })
+  }
+
   pub fn is_idle(&self) -> bool {
     self.events.is_empty()
       && self.core.as_ref().is_none_or(|core| {
@@ -2283,6 +2315,65 @@ mod tests {
     let mut bytes = Vec::new();
     out.write_to(&mut bytes);
     assert_eq!(rst(&bytes), None);
+  }
+
+  /// What Envoy's HTTP/2 pool counts of a stream's reset: one that the codec sends, to a stream
+  /// not over or for an error of the peer's, and one that the peer sends.
+  #[test]
+  fn the_codec_tells_who_reset_its_stream() {
+    use crate::codec::upstream::{StreamReset, UpstreamCodec};
+    let codec = |c: Http2Client| UpstreamCodec::Http2(crate::spare::Kept::new(c));
+    let (c, _) = started("GET", true, &[]);
+    assert_eq!(codec(c).stream_reset(None), Some(StreamReset::Sent));
+
+    let (mut c, _) = started("GET", true, &[]);
+    c.dispatch(
+      &Peer::new().headers(1, END_STREAM, &[(":status", "200")]),
+      false,
+    );
+    events(&mut c);
+    assert_eq!(codec(c).stream_reset(None), None);
+
+    let (mut c, _) = started("GET", true, &[]);
+    c.dispatch(&u32_frame(RST_STREAM, 1, 2), false);
+    assert_eq!(
+      events(&mut c),
+      [ClientEvent::Error(CodecError::RemoteReset)]
+    );
+    let c = codec(c);
+    assert_eq!(
+      c.stream_reset(Some(CodecError::RemoteReset)),
+      Some(StreamReset::Received)
+    );
+    assert_eq!(c.stream_reset(None), None);
+
+    // Envoy's pool counts no refused stream.
+    let (mut c, _) = started("GET", true, &[]);
+    c.dispatch(&u32_frame(RST_STREAM, 1, REFUSED_STREAM), false);
+    let error = CodecError::RemoteRefusedStreamReset;
+    assert_eq!(events(&mut c), [ClientEvent::Error(error)]);
+    assert_eq!(codec(c).stream_reset(Some(error)), None);
+
+    // A malformed response, which the codec resets the stream for.
+    let (mut c, _) = started("GET", true, &[]);
+    c.dispatch(
+      &Peer::new().headers(1, END_STREAM, &[(":status", "abc")]),
+      false,
+    );
+    assert_eq!(events(&mut c), [BAD]);
+    let ClientEvent::Error(error) = BAD else {
+      unreachable!()
+    };
+    assert_eq!(codec(c).stream_reset(Some(error)), Some(StreamReset::Sent));
+
+    // An error of the connection resets no stream: it goes away.
+    let (mut c, _) = started("GET", true, &[]);
+    c.dispatch(&u32_frame(RST_STREAM, 0, 2), false);
+    assert_eq!(events(&mut c), [BAD]);
+    assert_eq!(codec(c).stream_reset(Some(error)), None);
+
+    // Nor does an HTTP/1 codec.
+    assert_eq!(UpstreamCodec::default().stream_reset(Some(error)), None);
   }
 
   #[test]

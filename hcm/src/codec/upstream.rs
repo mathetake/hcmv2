@@ -3,6 +3,7 @@
 
 use super::http1::{ClientEvent, Http1Client};
 use super::http2::{Held, Http2Client, Http2Session, Http2Settings};
+use super::CodecError;
 use crate::body::Body;
 use crate::headers::HeaderMap;
 use crate::spare::{Kept, Spare, Spares};
@@ -19,6 +20,13 @@ impl Spare for Http2Client {
   fn spares() -> &'static std::thread::LocalKey<Spares<Self>> {
     &CLIENT_BOXES
   }
+}
+
+/// Who reset an HTTP/2 upstream stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamReset {
+  Received,
+  Sent,
 }
 
 // Boxing the HTTP/1 codec would cost each try an allocation.
@@ -236,6 +244,20 @@ impl UpstreamCodec {
     match self {
       UpstreamCodec::Http1(c) => c.upgraded(),
       UpstreamCodec::Http2(_) | UpstreamCodec::Auto(_) => false,
+    }
+  }
+
+  /// How the HTTP/2 stream that ended with `error` was reset, or how letting go of the codec now
+  /// resets it if `error` is `None`. A refused stream is not counted, as Envoy's pool counts none.
+  pub fn stream_reset(&self, error: Option<CodecError>) -> Option<StreamReset> {
+    let UpstreamCodec::Http2(c) = self else {
+      return None;
+    };
+    match error {
+      Some(CodecError::RemoteReset) => Some(StreamReset::Received),
+      Some(_) if c.reset_sent() => Some(StreamReset::Sent),
+      None if c.resets_on_release() => Some(StreamReset::Sent),
+      _ => None,
     }
   }
 
