@@ -6485,6 +6485,31 @@ fn proxy_protocol_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
         vec![req("/proxied", "Host: tls.example.com\r\n")],
       )],
     ),
+    (
+      Additions {
+        hcm: "path_with_escaped_slashes_action: UNESCAPE_AND_REDIRECT",
+        ..Additions::default()
+      },
+      vec![
+        (
+          "escaped_slashes_redirect",
+          vec![
+            get("/a%2Fb?q"),
+            Step::new(
+              b"POST /a%2fb HTTP/1.1\r\nHost: example.com\r\ncontent-type: \
+                application/grpc\r\ncontent-length: 0\r\n\r\n",
+            ),
+          ],
+        ),
+        (
+          "escaped_slashes_redirect_h2",
+          vec![Step::h2(vec![
+            H2Request::get("/c%2fd"),
+            H2Request::get("/e"),
+          ])],
+        ),
+      ],
+    ),
   ]
 }
 

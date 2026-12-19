@@ -2613,6 +2613,15 @@ impl Connection {
       return;
     };
     let state = s.chain.state_mut();
+    for (charged, stat) in state
+      .too_large
+      .iter_mut()
+      .zip([Stat::DownstreamRqTooLarge, Stat::RsTooLarge])
+    {
+      if std::mem::take(charged) {
+        self.shared.settings.stats.inc(stat);
+      }
+    }
     for (names, web, stat) in state.charged_grpc.drain(..) {
       self
         .actions
@@ -3469,11 +3478,18 @@ impl Connection {
       PathAction::Continue => None,
       PathAction::Redirect if !router::is_grpc_request(&headers) => {
         let location = headers.get(b":path").unwrap_or_default().to_vec();
-        Some((307, vec![(b"location".to_vec(), location)]))
+        Some((
+          307,
+          vec![(b"location".to_vec(), location)],
+          Stat::DownstreamRqRedirectedWithNormalizedPath,
+        ))
       },
-      PathAction::Reject | PathAction::Redirect => Some((400, Vec::new())),
+      PathAction::Reject | PathAction::Redirect => {
+        Some((400, Vec::new(), Stat::DownstreamRqFailedPathNormalization))
+      },
     };
-    if let Some((status, reply_headers)) = rejection {
+    if let Some((status, reply_headers, stat)) = rejection {
+      self.shared.settings.stats.inc(stat);
       self.stream =
         Some(self.new_stream(id, Some(headers), true, end_stream, None, routes.clone()));
       self.reply_without_decoding(
@@ -9028,7 +9044,7 @@ mod tests {
   fn path_connection(path: PathSettings) -> Connection {
     let settings = Settings {
       path,
-      ..test_settings()
+      ..stats_settings()
     };
     connection_with_settings(Behavior::Pass, route_to("backend"), settings).0
   }
@@ -9051,7 +9067,16 @@ mod tests {
       ..Default::default()
     };
     let mut c = path_connection(redirect.clone());
-    let t = text(&c.on_downstream_data(b"GET /a%2Fb?q HTTP/1.1\r\nhost: h\r\n\r\n", false));
+    let mut a = Vec::new();
+    let stats = stats_of(&mut c, |c| {
+      a = c.on_downstream_data(b"GET /a%2Fb?q HTTP/1.1\r\nhost: h\r\n\r\n", false)
+    });
+    assert_eq!(
+      stats.get("downstream_rq_redirected_with_normalized_path"),
+      Some(&1),
+      "{stats:?}"
+    );
+    let t = text(&a);
     assert_eq!(
       t,
       vec![
@@ -9063,10 +9088,19 @@ mod tests {
     assert_eq!(send(&mut c, GET, 1).len(), 1);
 
     let mut c = path_connection(redirect);
-    let t = text(&c.on_downstream_data(
-      b"POST /a%2fb HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\n\r\n",
-      false,
-    ));
+    let mut a = Vec::new();
+    let stats = stats_of(&mut c, |c| {
+      a = c.on_downstream_data(
+        b"POST /a%2fb HTTP/1.1\r\nhost: h\r\ncontent-type: application/grpc\r\n\r\n",
+        false,
+      )
+    });
+    assert_eq!(
+      stats.get("downstream_rq_failed_path_normalization"),
+      Some(&1),
+      "a gRPC request that would be redirected fails: {stats:?}"
+    );
+    let t = text(&a);
     assert_eq!(
       t,
       [
@@ -9120,10 +9154,17 @@ mod tests {
         route_to("backend"),
         Settings {
           path: settings,
-          ..test_settings()
+          ..stats_settings()
         },
       );
-      let t = text(&c.on_downstream_data(request, false));
+      let mut a = Vec::new();
+      let stats = stats_of(&mut c, |c| a = c.on_downstream_data(request, false));
+      assert_eq!(
+        stats.get("downstream_rq_failed_path_normalization"),
+        Some(&1),
+        "{stats:?}"
+      );
+      let t = text(&a);
       assert!(
         t[0].starts_with("DOWN:HTTP/1.1 400 Bad Request\r\n"),
         "{t:?}"
@@ -11287,7 +11328,8 @@ mod tests {
 
   #[test]
   fn a_buffered_request_body_over_the_buffer_limit_is_a_413() {
-    let (mut c, log) = connection(Behavior::Buffer);
+    let (mut c, log) =
+      connection_with_settings(Behavior::Buffer, route_to("backend"), stats_settings());
     c.set_buffer_limit(3);
     c.on_downstream_data(
       b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\n",
@@ -11297,7 +11339,10 @@ mod tests {
       text(&c.on_downstream_data(b"abc", false)),
       Vec::<String>::new()
     );
-    let a = c.on_downstream_data(b"d", false);
+    let mut a = Vec::new();
+    let stats = stats_of(&mut c, |c| a = c.on_downstream_data(b"d", false));
+    assert_eq!(stats.get("downstream_rq_too_large"), Some(&1), "{stats:?}");
+    assert_eq!(stats.get("rs_too_large"), None, "{stats:?}");
     assert_eq!(
       text(&a),
       vec![
@@ -11351,15 +11396,21 @@ mod tests {
 
   #[test]
   fn a_buffered_response_body_over_the_buffer_limit_is_a_500() {
-    let (mut c, log) = connection(Behavior::Buffer);
+    let (mut c, log) =
+      connection_with_settings(Behavior::Buffer, route_to("backend"), stats_settings());
     c.set_buffer_limit(3);
     c.on_downstream_data(GET, false);
     c.on_upstream_ready(1);
-    let a = c.on_upstream_data(
-      1,
-      b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nabcd",
-      false,
-    );
+    let mut a = Vec::new();
+    let stats = stats_of(&mut c, |c| {
+      a = c.on_upstream_data(
+        1,
+        b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nabcd",
+        false,
+      )
+    });
+    assert_eq!(stats.get("rs_too_large"), Some(&1), "{stats:?}");
+    assert_eq!(stats.get("downstream_rq_too_large"), None, "{stats:?}");
     let t = text(&a);
     assert!(
       t[0].starts_with(
@@ -21193,6 +21244,53 @@ mod tests {
         .map(|(id, _)| Stat::ALL[*id].name())
         .collect();
       assert!(names.contains(&"downstream_cx_protocol_error"), "{names:?}");
+    }
+
+    #[test]
+    fn an_http2_connection_without_streams_is_counted_idle() {
+      let (mut c, _) = manager_with(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        Settings {
+          stats: Stats::indexed(),
+          ..http2_settings()
+        },
+      );
+      let mut client = TestClient::new();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let idle = |d: &mut crate::downstream::tests::FakeConnection| {
+        use crate::metrics::Update;
+        d.metrics
+          .iter()
+          .filter(|(id, _)| *id == Stat::DownstreamCxHttp2Idle as usize)
+          .map(|(_, u)| match u {
+            Update::Increment(v) | Update::Increase(v) => *v as i64,
+            Update::Decrease(v) => -(*v as i64),
+            _ => unreachable!(),
+          })
+          .sum::<i64>()
+      };
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        exchange(&mut c, &mut client);
+      });
+      assert_eq!(idle(&mut d), 1, "a connection starts idle");
+      crate::downstream::scoped(&mut d, || {
+        let _kept = client.request(get("/"), true);
+        exchange(&mut c, &mut client);
+      });
+      assert_eq!(idle(&mut d), 0, "a stream makes it busy");
+      crate::downstream::scoped(&mut d, || {
+        c.on_upstream_ready(S1);
+        let a = c.on_upstream_data(S1, OK, false);
+        deliver(a, &mut client);
+      });
+      assert_eq!(idle(&mut d), 1, "its last stream's end makes it idle");
+      crate::downstream::scoped(&mut d, || {
+        c.on_close_event(false);
+        c.on_close();
+      });
+      assert_eq!(idle(&mut d), 0, "the end of the connection");
     }
 
     #[test]

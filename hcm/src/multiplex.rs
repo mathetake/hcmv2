@@ -170,6 +170,8 @@ pub struct Http2Connection {
   closing: bool,
   closed: bool,
   destroyed: bool,
+  /// The connection has no stream, which `downstream_cx_http2_idle` counts.
+  idle: bool,
   /// The codec is reading the client's frames, as Envoy's `dispatching_`.
   dispatching: bool,
   /// The connection's write buffer is over its high watermark.
@@ -240,6 +242,7 @@ impl Http2Connection {
       closing: false,
       closed: false,
       destroyed: false,
+      idle: false,
       dispatching: false,
       downstream_above: false,
       proactive_drain: false,
@@ -250,6 +253,7 @@ impl Http2Connection {
       unsent: Default::default(),
       unsent_frames: (0, 0),
     };
+    c.set_idle(true);
     c.codec
       .refuse_streams_at(c.shared.settings.overload.reset_on_begin_headers.clone());
     if let Some(token) = handed_over.duration {
@@ -681,6 +685,7 @@ impl Http2Connection {
     if std::mem::replace(&mut self.destroyed, true) {
       return;
     }
+    self.set_idle(false);
     let stats = &self.shared.settings.stats;
     stats.inc(Stat::DownstreamCxDestroy);
     stats.dec(Stat::DownstreamCxActive);
@@ -925,6 +930,7 @@ impl Http2Connection {
     }
     self.by_id.insert(id, index);
     self.streams.insert(index, stream);
+    self.set_idle(false);
     self.disarm(Timer::Idle);
     self.requests += 1;
     let max = self.shared.settings.max_requests_per_connection;
@@ -999,6 +1005,20 @@ impl Http2Connection {
       let actions = s.connection.take_action_buffer();
       keep_spare_stream((crate::spare::emptied(s), actions));
     }
+    self.set_idle(self.streams.is_empty() && !self.destroyed);
+  }
+
+  /// Counts the connection in `downstream_cx_http2_idle` while it has no stream, as the HCM does
+  /// from its codec's start until its end.
+  fn set_idle(&mut self, idle: bool) {
+    if std::mem::replace(&mut self.idle, idle) != idle {
+      let stats = &self.shared.settings.stats;
+      if idle {
+        stats.inc(Stat::DownstreamCxHttp2Idle);
+      } else {
+        stats.dec(Stat::DownstreamCxHttp2Idle);
+      }
+    }
   }
 
   /// The streams, which the connection forgets, the newest first.
@@ -1009,6 +1029,7 @@ impl Http2Connection {
     self.active = 0;
     let mut streams: Vec<_> = self.streams.drain().collect();
     streams.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+    self.set_idle(!self.destroyed);
     streams
   }
 

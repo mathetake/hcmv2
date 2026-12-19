@@ -513,6 +513,7 @@ impl FilterChain {
       Direction::Decode => (413, "Payload Too Large", "request_payload_too_large"),
       Direction::Encode => (500, "Internal Server Error", "response_payload_too_large"),
     };
+    self.state.too_large[dir as usize] = true;
     // The filter manager sends the reply, so every encoder filter sees it.
     self.state.request_local_reply(LocalReplyRequest {
       mutations: None,

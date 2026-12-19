@@ -605,6 +605,9 @@ pub struct StreamState {
   pub charged_responses: Vec<(String, u32)>,
   /// The counters filters charged to clusters, as (cluster, name), which the connection charges.
   pub charged_counters: Vec<(Arc<str>, Arc<str>)>,
+  /// A buffer of the request's and of the response's body went over the limit where it was not
+  /// streaming, which the connection charges to `downstream_rq_too_large` and `rs_too_large`.
+  pub too_large: [bool; 2],
   /// The gRPC stats filters charged to clusters, and whether each is of gRPC-Web, which the
   /// connection charges.
   pub charged_grpc: Vec<(
