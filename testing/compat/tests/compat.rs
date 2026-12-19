@@ -227,6 +227,10 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
             && !r.contains(" /envoy.service.accesslog.")
             && !r.contains(" /opentelemetry.proto.collector.")
         });
+      // Requests sent at once on streams of a connection race each other to the backend.
+      if steps.iter().any(|s| s.h2.len() > 1) {
+        requests.sort();
+      }
       for line in als {
         let head = line.starts_with("otel resource") || line.contains(" /opentelemetry.");
         if !head || !requests.contains(&line) {
