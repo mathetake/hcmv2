@@ -1023,7 +1023,18 @@ impl FilterState {
         status,
         exclude,
       } => {
-        envoy.cluster_charge_retried_response_code(&cluster, status, exclude);
+        // `chargeBasicResponseStat` under `retry.`.
+        envoy.cluster_increment_counter(&cluster, "retry.upstream_rq_completed", 1);
+        if !exclude {
+          if let class @ 1 ..= 5 = status / 100 {
+            envoy.cluster_increment_counter(&cluster, &format!("retry.upstream_rq_{class}xx"), 1);
+          }
+          let code = match status {
+            100 ..= 599 => format!("retry.upstream_rq_{status}"),
+            _ => "retry.upstream_rq_unknown".to_string(),
+          };
+          envoy.cluster_increment_counter(&cluster, &code, 1);
+        }
       },
       RouterStat::Time {
         cluster,
@@ -1050,7 +1061,7 @@ impl FilterState {
         }
       },
       RouterStat::Cluster { cluster, stat } => {
-        envoy.cluster_increment_stat(&cluster, cluster_stat(stat));
+        envoy.cluster_increment_counter(&cluster, cluster_stat(stat), 1);
       },
       RouterStat::Route { names, stat } => {
         envoy.increment_route_stat(
@@ -1309,18 +1320,16 @@ impl FilterState {
         Action::UpstreamRelease(id) => {
           if let Some(e) = self.forget(id) {
             // The mark keeps an HTTP/2 try from taking the connection for a fresh one.
-            envoy.upstream_set_state(e, UpstreamState::Static(&HTTP1_SESSION));
-            envoy.upstream_release(e);
+            if !envoy.upstream_release(e, Some(UpstreamState::Static(&HTTP1_SESSION))) {
+              envoy.upstream_close(e);
+            }
           }
           vec![]
         },
         Action::UpstreamPark(id) => {
           let session = self.connection.take_parked(id);
           if let Some(e) = self.forget(id) {
-            let parked = session.is_some_and(|s| envoy.upstream_set_state(e, parked_state(s)));
-            if parked {
-              envoy.upstream_release(e);
-            } else {
+            if !session.is_some_and(|s| envoy.upstream_release(e, Some(parked_state(s)))) {
               envoy.upstream_close(e);
             }
           }
@@ -1475,26 +1484,26 @@ fn shared_host(id: u64, address: &[u8], hostname: &[u8], tls: bool) -> Arc<Upstr
   })
 }
 
-fn cluster_stat(stat: ClusterStat) -> abi::envoy_dynamic_module_type_network_filter_cluster_stat {
-  use abi::envoy_dynamic_module_type_network_filter_cluster_stat::*;
+/// The name of a counter of a cluster's traffic stats.
+fn cluster_stat(stat: ClusterStat) -> &'static str {
   match stat {
-    ClusterStat::Timeout => UpstreamRqTimeout,
-    ClusterStat::PerTryTimeout => UpstreamRqPerTryTimeout,
-    ClusterStat::PerTryIdleTimeout => UpstreamRqPerTryIdleTimeout,
-    ClusterStat::Retry => UpstreamRqRetry,
-    ClusterStat::RetrySuccess => UpstreamRqRetrySuccess,
-    ClusterStat::RetryLimitExceeded => UpstreamRqRetryLimitExceeded,
-    ClusterStat::RetryOverflow => UpstreamRqRetryOverflow,
-    ClusterStat::RetryBackoffExponential => UpstreamRqRetryBackoffExponential,
-    ClusterStat::RetryBackoffRatelimited => UpstreamRqRetryBackoffRatelimited,
-    ClusterStat::MaxDurationReached => UpstreamRqMaxDurationReached,
-    ClusterStat::InternalRedirectSucceeded => UpstreamInternalRedirectSucceededTotal,
-    ClusterStat::InternalRedirectFailed => UpstreamInternalRedirectFailedTotal,
-    ClusterStat::RetryOrShadowAbandoned => RetryOrShadowAbandoned,
-    ClusterStat::FlowControlPausedReading => UpstreamFlowControlPausedReadingTotal,
-    ClusterStat::FlowControlResumedReading => UpstreamFlowControlResumedReadingTotal,
-    ClusterStat::FlowControlBackedUp => UpstreamFlowControlBackedUpTotal,
-    ClusterStat::FlowControlDrained => UpstreamFlowControlDrainedTotal,
+    ClusterStat::Timeout => "upstream_rq_timeout",
+    ClusterStat::PerTryTimeout => "upstream_rq_per_try_timeout",
+    ClusterStat::PerTryIdleTimeout => "upstream_rq_per_try_idle_timeout",
+    ClusterStat::Retry => "upstream_rq_retry",
+    ClusterStat::RetrySuccess => "upstream_rq_retry_success",
+    ClusterStat::RetryLimitExceeded => "upstream_rq_retry_limit_exceeded",
+    ClusterStat::RetryOverflow => "upstream_rq_retry_overflow",
+    ClusterStat::RetryBackoffExponential => "upstream_rq_retry_backoff_exponential",
+    ClusterStat::RetryBackoffRatelimited => "upstream_rq_retry_backoff_ratelimited",
+    ClusterStat::MaxDurationReached => "upstream_rq_max_duration_reached",
+    ClusterStat::InternalRedirectSucceeded => "upstream_internal_redirect_succeeded_total",
+    ClusterStat::InternalRedirectFailed => "upstream_internal_redirect_failed_total",
+    ClusterStat::RetryOrShadowAbandoned => "retry_or_shadow_abandoned",
+    ClusterStat::FlowControlPausedReading => "upstream_flow_control_paused_reading_total",
+    ClusterStat::FlowControlResumedReading => "upstream_flow_control_resumed_reading_total",
+    ClusterStat::FlowControlBackedUp => "upstream_flow_control_backed_up_total",
+    ClusterStat::FlowControlDrained => "upstream_flow_control_drained_total",
   }
 }
 
