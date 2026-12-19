@@ -5855,6 +5855,7 @@ fn hcm_v2_behaves_like_the_http_connection_manager() {
     fault_rate_limit_cases(),
     cel_matcher_cases(),
     match_upstream_cases(),
+    auto_config_cases(),
     retry_priority_cases(),
     alternate_protocols_cache_cases(),
     credential_injector_cases(),
@@ -14883,6 +14884,96 @@ fn bandwidth_limit_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ],
     ),
   ]
+}
+
+/// Clusters with `auto_config`, whose connections take the HTTP version their TLS handshake
+/// negotiates: HTTP/2 from a front that offers `h2`, and HTTP/1.1 from one that offers only
+/// `http/1.1` or no ALPN at all. The `h2` backend speaks only HTTP/2, so a request that reaches it
+/// went over HTTP/2.
+fn auto_config_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
+  const CLUSTERS: &[&str] = &["tls_auto_h2", "tls_auto_http11", "tls_auto_none"];
+  let mut routes = "route_config:\n  virtual_hosts:\n  - name: all\n    domains: [\"*\"]\n    \
+                    routes:\n"
+    .to_string();
+  // A request goes to one cluster and is mirrored to another.
+  routes +=
+    "    - match: {prefix: \"/\", headers: [{name: x-mirror, present_match: true}]}\n      \
+     route:\n        cluster: tls_auto_http11\n        request_mirror_policies: [{cluster: \
+     tls_auto_h2}]\n";
+  for cluster in CLUSTERS {
+    routes += &format!(
+      "    - match: {{prefix: \"/\", headers: [{{name: x-to, string_match: {{exact: \
+       {cluster}}}}}]}}\n      route: {{cluster: {cluster}}}\n"
+    );
+  }
+  routes += "    - match: {prefix: \"/\"}\n      route: {cluster: backend}\n";
+  let routes: &'static str = routes.leak();
+  const LOG: &str =
+    "- name: protocol\n  typed_config:\n    \"@type\": \
+     type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog\n    path: \
+     ACCESS_LOG.more.log\n    log_format: {text_format_source: {inline_string: \"%PROTOCOL% \
+     %UPSTREAM_PROTOCOL% %RESPONSE_CODE% %RESPONSE_FLAGS% %UPSTREAM_CLUSTER%\\n\"}}\n";
+  let to = |cluster: &str| {
+    req(
+      "/z/x/3",
+      &format!("Host: example.com\r\nx-to: {cluster}\r\n"),
+    )
+  };
+  let post = |cluster: &str| {
+    Step::new(
+      format!(
+        "POST /z/x/3 HTTP/1.1\r\nHost: example.com\r\nx-to: {cluster}\r\ncontent-length: \
+         5\r\n\r\nhello"
+      )
+      .as_bytes(),
+    )
+  };
+  let h2_to = |cluster: &str| Step::h2(vec![H2Request::get("/z/x/3").header("x-to", cluster)]);
+  vec![(
+    Additions {
+      routes,
+      access_logs: LOG,
+      tls_upstreams: true,
+      ..Additions::default()
+    },
+    vec![
+      ("auto_config_negotiates_http2", vec![to("tls_auto_h2")]),
+      ("auto_config_negotiates_http11", vec![to("tls_auto_http11")]),
+      (
+        "auto_config_without_alpn_is_http11",
+        vec![to("tls_auto_none")],
+      ),
+      (
+        "auto_config_with_a_body",
+        vec![
+          post("tls_auto_h2"),
+          post("tls_auto_http11"),
+          post("tls_auto_none"),
+        ],
+      ),
+      (
+        "auto_config_reuses_its_connections",
+        vec![
+          to("tls_auto_h2"),
+          to("tls_auto_h2"),
+          to("tls_auto_http11"),
+          to("tls_auto_http11"),
+        ],
+      ),
+      (
+        "auto_config_from_http2",
+        vec![
+          h2_to("tls_auto_h2"),
+          h2_to("tls_auto_http11"),
+          h2_to("tls_auto_none"),
+        ],
+      ),
+      (
+        "auto_config_mirrors",
+        vec![req("/z/x/3", "Host: example.com\r\nx-mirror: 1\r\n")],
+      ),
+    ],
+  )]
 }
 
 /// The fault filter's `response_rate_limit`. Its bucket is the stream's own, of a second's worth

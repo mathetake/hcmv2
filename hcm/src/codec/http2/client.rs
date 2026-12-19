@@ -1410,7 +1410,7 @@ impl Core {
 }
 
 /// What the client holds until its connection is ready.
-enum Held {
+pub enum Held {
   Headers(HeaderMap, bool),
   Data(Body, bool),
   Trailers(HeaderMap),
@@ -1485,6 +1485,11 @@ impl Http2Client {
   /// The client holds a request for a connection it does not have yet.
   pub fn awaits_connection(&self) -> bool {
     !self.started && !self.held.is_empty()
+  }
+
+  /// What the client holds for a connection it does not have yet, which it gives up.
+  pub fn take_held(&mut self) -> smallvec::SmallVec<[Held; 2]> {
+    std::mem::take(&mut self.held)
   }
 
   /// Replaces the held request headers, as a host rewrite does once the host is known.

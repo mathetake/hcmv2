@@ -1546,6 +1546,33 @@ impl Connection {
       && self.client.is_http2()
   }
 
+  /// The try, mirror or callout that awaits the connection `id` goes over the HTTP version the
+  /// connection negotiates.
+  pub fn upstream_auto(&self, id: UpstreamId) -> bool {
+    matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id)
+      && self.client.is_auto()
+      || self.shadow_auto(id)
+      || self.callout_auto(id)
+  }
+
+  /// The connection `id` negotiated HTTP/2, or HTTP/1.1 if `http2` is false: the try, mirror or
+  /// callout that awaits it goes over that, as Envoy's mixed connection pool picks the codec.
+  pub fn settle_upstream(&mut self, id: UpstreamId, http2: bool) {
+    if let Upstream::Connecting {
+      id: current,
+      buffered,
+      ..
+    } = &mut self.upstream
+    {
+      if *current == id {
+        self.client.settle(http2, buffered);
+        return;
+      }
+    }
+    self.settle_shadow(id, http2);
+    self.settle_callout(id, http2);
+  }
+
   /// The try that awaits the connection `id` goes over HTTP/2.
   pub fn upstream_http2(&self, id: UpstreamId) -> bool {
     matches!(self.upstream, Upstream::Connecting { id: current, .. } if current == id)
@@ -2670,11 +2697,7 @@ impl Connection {
             request_metadata_match,
             override_host,
             half_close: stream.tunnel,
-            alpn: match (stream.tunnel, self.client.is_http2()) {
-              (true, _) => None,
-              (false, true) => Some("h2"),
-              (false, false) => Some("http/1.1"),
-            },
+            alpn: (!stream.tunnel).then(|| self.client.alpn()),
             server_name,
             verify_san,
             retry_priority,
@@ -6120,7 +6143,8 @@ fn tunnel_head(
 }
 
 /// The codec for a try to `cluster`: HTTP/2 if the cluster's HTTP protocol options ask for it
-/// alone. Upgrades and tunnels go over HTTP/1.1.
+/// alone, and the version the connection negotiates if they ask for HTTP/2 and HTTP/1.1, as
+/// `auto_config` without HTTP/3 does. Upgrades and tunnels go over HTTP/1.1.
 fn upstream_codec(
   cluster: &str,
   downstream: HttpProtocol,
@@ -6132,6 +6156,7 @@ fn upstream_codec(
   }
   match crate::downstream::cluster_upstream_http_protocols(cluster, downstream).as_deref() {
     Some([HttpProtocol::Http2]) => UpstreamCodec::http2(&Http2Settings::default()),
+    Some([HttpProtocol::Http2, HttpProtocol::Http11]) => UpstreamCodec::auto(),
     _ => UpstreamCodec::default(),
   }
 }
@@ -23584,6 +23609,73 @@ content-length: 10
     }
 
     #[test]
+    fn a_request_to_an_auto_config_cluster_goes_over_the_version_its_connection_negotiated() {
+      const REQUEST: &[u8] =
+        b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\nx-a: 1\r\n\r\nhi";
+      // What a request to a cluster of one version writes once the connection is ready.
+      let written = |d: &mut FakeConnection, negotiated: Option<bool>| {
+        let (mut c, _) = connection(Behavior::Pass);
+        let a = crate::downstream::scoped(d, || c.on_downstream_data(REQUEST, false));
+        assert_eq!(text(&a), ["CONNECT1:backend"]);
+        let alpn = a.iter().find_map(|a| match a {
+          Action::UpstreamConnect { options, .. } => options.alpn,
+          _ => None,
+        });
+        assert_eq!(c.upstream_auto(1), negotiated.is_some());
+        if let Some(http2) = negotiated {
+          c.settle_upstream(1, http2);
+          assert!(!c.upstream_auto(1));
+        }
+        let a = crate::downstream::scoped(d, || c.on_upstream_ready(1));
+        let http2 = c.stream.as_ref().unwrap().chain.state().info.upstream_http2;
+        (alpn, http2, upstream_bytes(&a, 1))
+      };
+      let auto = || FakeConnection {
+        auto_clusters: vec!["backend".to_string()],
+        ..FakeConnection::default()
+      };
+      let (alpn, http2, h2) = written(&mut http2_backend(), None);
+      assert_eq!((alpn, http2), (Some("h2"), true));
+      assert_eq!(
+        written(&mut auto(), Some(true)),
+        (Some("h2,http/1.1"), true, h2)
+      );
+      let (alpn, http2, h1) = written(&mut FakeConnection::default(), None);
+      assert_eq!((alpn, http2), (Some("http/1.1"), false));
+      assert!(
+        h1.ends_with(b"\r\n\r\nhi"),
+        "{:?}",
+        String::from_utf8_lossy(&h1)
+      );
+      assert_eq!(
+        written(&mut auto(), Some(false)),
+        (Some("h2,http/1.1"), false, h1)
+      );
+    }
+
+    #[test]
+    fn an_auto_config_try_whose_connection_negotiated_http11_gets_its_response() {
+      let (mut c, _) = connection(Behavior::Pass);
+      let mut d = FakeConnection {
+        auto_clusters: vec!["backend".to_string()],
+        ..FakeConnection::default()
+      };
+      crate::downstream::scoped(&mut d, || {
+        let a = c.on_downstream_data(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n", false);
+        assert_eq!(text(&a), ["CONNECT1:backend"]);
+        c.settle_upstream(1, false);
+        let a = c.on_upstream_ready(1);
+        assert!(upstream_bytes(&a, 1).starts_with(b"GET / HTTP/1.1\r\n"));
+        let a = c.on_upstream_data(1, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false);
+        let t = text(&a);
+        assert!(t[0].starts_with("DOWN:HTTP/1.1 200 OK\r\n"), "{t:?}");
+        assert!(t[0].ends_with("\r\n\r\nok"), "{t:?}");
+        // The HTTP/1.1 connection goes back to the pool as one would for an HTTP/1.1 cluster.
+        assert_eq!(t[1 ..], ["RELEASE1"]);
+      });
+    }
+
+    #[test]
     fn every_buffer_a_request_to_an_http2_cluster_takes_comes_back() {
       let before = crate::spare::buffers_out();
       let (mut c, _) = connection(Behavior::Pass);
@@ -23946,6 +24038,59 @@ content-length: 10
       assert_eq!(done, ["callout_done(1, 200 ok)"]);
       assert!(c.take_parked(1).is_some());
       assert!(!c.upstream_http2(1));
+    }
+
+    #[test]
+    fn a_callout_or_mirror_to_an_auto_config_cluster_goes_over_the_version_negotiated() {
+      use envoy_types::pb::envoy::config::route::v3::route_action::RequestMirrorPolicy;
+      // What a callout to `auth`, or a mirror to `mirror`, writes once its connection is ready,
+      // with its ALPN offer.
+      let written =
+        |clusters: (Vec<String>, Vec<String>), negotiated: Option<bool>, mirror: bool| {
+          let mut d = FakeConnection {
+            http2_clusters: clusters.0,
+            auto_clusters: clusters.1,
+            ..FakeConnection::default()
+          };
+          let (mut c, request, id) = if mirror {
+            let rc = routes_with(|a| {
+              a.request_mirror_policies = vec![crate::with(|p: &mut RequestMirrorPolicy| {
+                p.cluster = "mirror".to_string()
+              })];
+            });
+            (connection_with_routes(Behavior::Pass, rc).0, GRPC, 2)
+          } else {
+            (connection(Behavior::Callout).0, CALLOUT, 1)
+          };
+          let a = crate::downstream::scoped(&mut d, || c.on_downstream_data(request, false));
+          let alpn = a.iter().find_map(|a| match a {
+            Action::UpstreamConnect { id: i, options, .. } if *i == id => options.alpn,
+            _ => None,
+          });
+          assert_eq!(c.upstream_auto(id), negotiated.is_some());
+          if let Some(http2) = negotiated {
+            c.settle_upstream(id, http2);
+          }
+          let a = crate::downstream::scoped(&mut d, || c.on_upstream_ready(id));
+          (alpn, upstream_bytes(&a, id))
+        };
+      for (mirror, name) in [(false, "auth"), (true, "mirror")] {
+        let one = || vec![name.to_string()];
+        let (alpn, h2) = written((one(), vec![]), None, mirror);
+        assert_eq!(alpn, Some("h2"));
+        assert!(h2.starts_with(b"PRI * HTTP/2.0"), "{h2:?}");
+        assert_eq!(
+          written((vec![], one()), Some(true), mirror),
+          (Some("h2,http/1.1"), h2)
+        );
+        let (alpn, h1) = written((vec![], vec![]), None, mirror);
+        assert_eq!(alpn, Some("http/1.1"));
+        assert!(!h1.is_empty());
+        assert_eq!(
+          written((vec![], one()), Some(false), mirror),
+          (Some("h2,http/1.1"), h1)
+        );
+      }
     }
 
     #[test]

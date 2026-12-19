@@ -13,7 +13,7 @@ use crate::body::Body;
 use crate::headers::HeaderMap;
 #[cfg(test)]
 use bytes::Bytes;
-pub use client::{Http2Client, Http2Session};
+pub use client::{Held, Http2Client, Http2Session};
 #[cfg(test)]
 use h2::{Reason, RecvStream, SendStream};
 pub use server::Http2Server;

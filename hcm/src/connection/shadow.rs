@@ -3,7 +3,16 @@
 //! is read and dropped.
 
 use super::router_stats::AsyncStats;
-use super::{Action, ClusterStat, Connection, OutlierResult, Timer, UpstreamFailure, UpstreamId};
+use super::{
+  Action,
+  ClusterStat,
+  ConnectOptions,
+  Connection,
+  OutlierResult,
+  Timer,
+  UpstreamFailure,
+  UpstreamId,
+};
 use crate::body::Body;
 use crate::codec::http1::ClientEvent;
 use crate::codec::upstream::UpstreamCodec;
@@ -134,7 +143,10 @@ impl Connection {
       self.actions.push(Action::UpstreamConnect {
         id,
         cluster: cluster.as_str().into(),
-        options: Default::default(),
+        options: super::boxed_connect_options(ConnectOptions {
+          alpn: Some(client.alpn()),
+          ..ConnectOptions::default()
+        }),
       });
       let grpc = crate::router::is_grpc_request(&headers);
       let chain = self.stream.as_ref().and_then(|s| s.upgrade_chain);
@@ -336,6 +348,22 @@ impl Connection {
     );
     if streaming {
       self.downstream_read_disable(above);
+    }
+  }
+
+  /// The shadow `id` takes the HTTP version its connection negotiates.
+  pub(super) fn shadow_auto(&self, id: UpstreamId) -> bool {
+    self
+      .shadows
+      .iter()
+      .any(|s| s.id == id && s.client.is_auto())
+  }
+
+  /// The shadow `id` goes over the HTTP version its connection negotiated.
+  pub(super) fn settle_shadow(&mut self, id: UpstreamId, http2: bool) {
+    if let Some(s) = self.shadows.iter_mut().find(|s| s.id == id) {
+      s.client
+        .settle(http2, s.pending.get_or_insert_with(Vec::new));
     }
   }
 

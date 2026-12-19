@@ -432,6 +432,19 @@ impl Http2Connection {
       .is_some_and(|s| s.connection.upstream_http2(id))
   }
 
+  pub fn upstream_auto(&self, id: UpstreamId) -> bool {
+    self
+      .streams
+      .get(&index_of(id))
+      .is_some_and(|s| s.connection.upstream_auto(id))
+  }
+
+  pub fn settle_upstream(&mut self, id: UpstreamId, http2: bool) {
+    if let Some(s) = self.streams.get_mut(&index_of(id)) {
+      s.connection.settle_upstream(id, http2);
+    }
+  }
+
   pub fn take_parked(&mut self, id: UpstreamId) -> Option<Http2Session> {
     let i = self.parked.iter().position(|(p, _)| *p == id)?;
     Some(self.parked.swap_remove(i).1)
@@ -2087,6 +2100,19 @@ impl ConnectionManager {
       Protocol::Http1(c) => c.upstream_http2(id),
       Protocol::Http2(c) => c.upstream_http2(id),
     }
+  }
+
+  /// What awaits the connection `id` takes the HTTP version the connection negotiates.
+  pub fn upstream_auto(&self, id: UpstreamId) -> bool {
+    match &self.protocol {
+      Protocol::Http1(c) => c.upstream_auto(id),
+      Protocol::Http2(c) => c.upstream_auto(id),
+    }
+  }
+
+  /// The connection `id` negotiated HTTP/2, or HTTP/1.1 if `http2` is false.
+  pub fn settle_upstream(&mut self, id: UpstreamId, http2: bool) {
+    each!(self, c => c.settle_upstream(id, http2))
   }
 
   /// The session that [`Action::UpstreamPark`] returns to the pool with the connection `id`.

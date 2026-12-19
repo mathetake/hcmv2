@@ -1137,6 +1137,14 @@ impl FilterState {
   /// What the pooled connection `e` kept for the try that awaits it: the session of an HTTP/2
   /// connection resumes, and a connection of the other protocol will not do.
   fn pooled<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, id: UpstreamId, e: u64) -> Pooled {
+    // A connection whose HTTP version the TLS handshake picks goes over HTTP/2 if it negotiated
+    // `h2`, and HTTP/1.1 otherwise, as Envoy's mixed connection pool decides.
+    if self.connection.upstream_auto(id) {
+      let http2 = envoy
+        .negotiated_protocol(e)
+        .is_some_and(|p| p.as_slice() == b"h2");
+      self.connection.settle_upstream(id, http2);
+    }
     Pooled::of(
       envoy.upstream_take_state(e),
       self.connection.upstream_http2(id),

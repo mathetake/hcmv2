@@ -313,6 +313,8 @@ pub(crate) mod tests {
     pub host_counts: HashMap<String, Vec<(usize, usize, usize)>>,
     /// The clusters whose HTTP protocol options ask for HTTP/2.
     pub http2_clusters: Vec<String>,
+    /// The clusters whose HTTP protocol options leave the version to ALPN, as `auto_config` does.
+    pub auto_clusters: Vec<String>,
     /// The clusters whose HTTP protocol options use the downstream's protocol.
     pub downstream_protocol_clusters: Vec<String>,
     pub worker_index: u32,
@@ -640,6 +642,12 @@ pub(crate) mod tests {
       }
       if self.downstream_protocol_clusters.iter().any(|c| c == name) {
         return Some(smallvec::smallvec![downstream]);
+      }
+      if self.auto_clusters.iter().any(|c| c == name) {
+        return Some(smallvec::smallvec![
+          HttpProtocol::Http2,
+          HttpProtocol::Http11
+        ]);
       }
       Some(smallvec::smallvec![
         if self.http2_clusters.iter().any(|c| c == name) {

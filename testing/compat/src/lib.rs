@@ -1427,6 +1427,13 @@ impl Drop for Envoy {
       let log = self.log();
       let tail = log.len().saturating_sub(20000);
       eprintln!("envoy log:\n{}", &log[log.floor_char_boundary(tail) ..]);
+      // A crash's backtrace.
+      let stderr = std::fs::read_to_string(self.dir.join("stderr.log")).unwrap_or_default();
+      let tail = stderr.len().saturating_sub(20000);
+      eprintln!(
+        "envoy stderr:\n{}",
+        &stderr[stderr.floor_char_boundary(tail) ..]
+      );
     }
     let _ = std::fs::remove_dir_all(&self.dir);
   }
@@ -1592,7 +1599,7 @@ impl Envoy {
       .arg(&log_path)
       .env("ENVOY_DYNAMIC_MODULES_SEARCH_PATH", module_dir)
       .stdout(Stdio::null())
-      .stderr(Stdio::null())
+      .stderr(std::fs::File::create(dir.join("stderr.log")).unwrap())
       .spawn()
       .unwrap_or_else(|e| panic!("cannot run {}: {e}", envoy_bin.display()));
     if let Some(cgroup) = additions.cgroup {
@@ -5431,6 +5438,13 @@ const HTTP2_CLUSTER: &str = r#"    typed_extension_protocol_options:
         explicit_http_config: {http2_protocol_options: {}}
 "#;
 
+/// What makes a cluster's upstream connections take the HTTP version ALPN negotiates.
+const AUTO_CLUSTER: &str = r#"    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        auto_config: {}
+"#;
+
 fn config_yaml(
   dir: &Path,
   v1: u16,
@@ -5453,7 +5467,18 @@ fn config_yaml(
   let (mut tls_fronts, mut tls_clusters) = (String::new(), String::new());
   if additions.tls_upstreams {
     let (server, server_key) = (cert("server.pem"), cert("server.key"));
-    for (name, to, http2) in [("tls", "backend", ""), ("tls_h2", "h2", HTTP2_CLUSTER)] {
+    // The front's ALPN protocols pick the version of an `auto_config` cluster.
+    for (name, to, http2, alpn) in [
+      ("tls", "backend", "", ""),
+      ("tls_h2", "h2", HTTP2_CLUSTER, ""),
+      ("tls_auto_h2", "h2", AUTO_CLUSTER, "[h2, http/1.1]"),
+      ("tls_auto_http11", "backend", AUTO_CLUSTER, "[http/1.1]"),
+      ("tls_auto_none", "backend", AUTO_CLUSTER, ""),
+    ] {
+      let alpn = match alpn {
+        "" => String::new(),
+        list => format!("\n            alpn_protocols: {list}"),
+      };
       let port = free_port();
       tls_fronts.push_str(&format!(
         r#"  - name: {name}_front
@@ -5463,7 +5488,7 @@ fn config_yaml(
         name: envoy.transport_sockets.tls
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
-          common_tls_context:
+          common_tls_context:{alpn}
             tls_certificates:
             - certificate_chain: {{filename: {server}}}
               private_key: {{filename: {server_key}}}

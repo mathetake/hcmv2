@@ -1,7 +1,8 @@
-//! The upstream codec of a try: HTTP/1.1, or HTTP/2 when the cluster asks for it.
+//! The upstream codec of a try: HTTP/1.1, or HTTP/2 when the cluster asks for it, or the one the
+//! connection negotiates with ALPN when the cluster leaves it to that.
 
 use super::http1::{ClientEvent, Http1Client};
-use super::http2::{Http2Client, Http2Session, Http2Settings};
+use super::http2::{Held, Http2Client, Http2Session, Http2Settings};
 use crate::body::Body;
 use crate::headers::HeaderMap;
 use crate::spare::{Kept, Spare, Spares};
@@ -25,6 +26,9 @@ impl Spare for Http2Client {
 pub enum UpstreamCodec {
   Http1(Http1Client),
   Http2(Kept<Http2Client>),
+  /// The version is the one the connection negotiates, which [`UpstreamCodec::settle`] takes.
+  /// Until then the request is held, as an HTTP/2 client that has not started holds it.
+  Auto(Kept<Http2Client>),
 }
 
 impl Default for UpstreamCodec {
@@ -38,8 +42,47 @@ impl UpstreamCodec {
     UpstreamCodec::Http2(Kept::new(Http2Client::new(settings)))
   }
 
+  /// A codec for a connection that negotiates HTTP/2 or HTTP/1.1 with ALPN.
+  pub fn auto() -> Self {
+    UpstreamCodec::Auto(Kept::new(Http2Client::new(&Http2Settings::default())))
+  }
+
   pub fn is_http2(&self) -> bool {
     matches!(self, UpstreamCodec::Http2(_))
+  }
+
+  /// The HTTP version is the one the connection will negotiate.
+  pub fn is_auto(&self) -> bool {
+    matches!(self, UpstreamCodec::Auto(_))
+  }
+
+  /// The ALPN protocols the connection offers, as an HTTP connection pool offers its protocols'.
+  pub fn alpn(&self) -> &'static str {
+    match self {
+      UpstreamCodec::Http1(_) => "http/1.1",
+      UpstreamCodec::Http2(_) => "h2",
+      UpstreamCodec::Auto(_) => "h2,http/1.1",
+    }
+  }
+
+  /// Takes the HTTP version the connection negotiated: HTTP/2 sends what the codec held once it
+  /// starts, and HTTP/1.1 writes it into `out` now.
+  pub fn settle(&mut self, http2: bool, out: &mut Vec<u8>) {
+    match std::mem::take(self) {
+      UpstreamCodec::Auto(c) if http2 => *self = UpstreamCodec::Http2(c),
+      UpstreamCodec::Auto(mut c) => {
+        let mut client = Http1Client::default();
+        for held in c.take_held() {
+          match held {
+            Held::Headers(h, end_stream) => client.encode_request_headers(&h, end_stream, out),
+            Held::Data(data, end_stream) => client.encode_request_data(&data, end_stream, out),
+            Held::Trailers(t) => client.encode_request_trailers(&t, out),
+          }
+        }
+        *self = UpstreamCodec::Http1(client);
+      },
+      codec => *self = codec,
+    }
   }
 
   #[cfg(test)]
@@ -63,7 +106,9 @@ impl UpstreamCodec {
   ) {
     match self {
       UpstreamCodec::Http1(c) => c.encode_request_headers(headers, end_stream, out),
-      UpstreamCodec::Http2(c) => c.encode_request_headers(headers, end_stream, out),
+      UpstreamCodec::Http2(c) | UpstreamCodec::Auto(c) => {
+        c.encode_request_headers(headers, end_stream, out)
+      },
     }
   }
 
@@ -77,7 +122,9 @@ impl UpstreamCodec {
   pub fn encode_request_data(&mut self, data: &[u8], end_stream: bool, out: &mut Vec<u8>) {
     match self {
       UpstreamCodec::Http1(c) => c.encode_request_data(data, end_stream, out),
-      UpstreamCodec::Http2(c) => c.encode_request_data(data, end_stream, out),
+      UpstreamCodec::Http2(c) | UpstreamCodec::Auto(c) => {
+        c.encode_request_data(data, end_stream, out)
+      },
     }
   }
 
@@ -101,7 +148,7 @@ impl UpstreamCodec {
       UpstreamCodec::Http1(c) => c
         .frame_request_data(data.len(), end_stream, out, tail)
         .then_some(data),
-      UpstreamCodec::Http2(c) => {
+      UpstreamCodec::Http2(c) | UpstreamCodec::Auto(c) => {
         let written = c.encode_request_body(data, end_stream);
         (!written.is_empty()).then_some(written)
       },
@@ -125,7 +172,7 @@ impl UpstreamCodec {
   pub fn encode_request_data_owned(&mut self, data: Vec<u8>, end_stream: bool, out: &mut Vec<u8>) {
     match self {
       UpstreamCodec::Http1(c) => c.encode_request_data_owned(data, end_stream, out),
-      UpstreamCodec::Http2(c) => c
+      UpstreamCodec::Http2(c) | UpstreamCodec::Auto(c) => c
         .encode_request_body(Body::Owned(data), end_stream)
         .write_to(out),
     }
@@ -134,7 +181,7 @@ impl UpstreamCodec {
   pub fn encode_request_trailers(&mut self, trailers: &HeaderMap, out: &mut Vec<u8>) {
     match self {
       UpstreamCodec::Http1(c) => c.encode_request_trailers(trailers, out),
-      UpstreamCodec::Http2(c) => c.encode_request_trailers(trailers, out),
+      UpstreamCodec::Http2(c) | UpstreamCodec::Auto(c) => c.encode_request_trailers(trailers, out),
     }
   }
 
@@ -149,7 +196,7 @@ impl UpstreamCodec {
           buffered.splice(.. end + 4, head);
         }
       },
-      UpstreamCodec::Http2(c) => c.rewrite_head(headers),
+      UpstreamCodec::Http2(c) | UpstreamCodec::Auto(c) => c.rewrite_head(headers),
     }
   }
 
@@ -157,14 +204,14 @@ impl UpstreamCodec {
   pub fn awaits_connection(&self) -> bool {
     match self {
       UpstreamCodec::Http1(_) => false,
-      UpstreamCodec::Http2(c) => c.awaits_connection(),
+      UpstreamCodec::Http2(c) | UpstreamCodec::Auto(c) => c.awaits_connection(),
     }
   }
 
   /// The connection is ready: returns what the codec held, to write.
   pub fn start(&mut self) -> Body {
     match self {
-      UpstreamCodec::Http1(_) => Body::default(),
+      UpstreamCodec::Http1(_) | UpstreamCodec::Auto(_) => Body::default(),
       UpstreamCodec::Http2(c) => c.start(),
     }
   }
@@ -173,13 +220,14 @@ impl UpstreamCodec {
     match self {
       UpstreamCodec::Http1(c) => c.dispatch(data, end_stream),
       UpstreamCodec::Http2(c) => c.dispatch(data, end_stream),
+      UpstreamCodec::Auto(_) => {},
     }
   }
 
   /// What the codec wrote on its own while decoding, such as HTTP/2 window updates.
   pub fn take_output(&mut self) -> Body {
     match self {
-      UpstreamCodec::Http1(_) => Body::default(),
+      UpstreamCodec::Http1(_) | UpstreamCodec::Auto(_) => Body::default(),
       UpstreamCodec::Http2(c) => c.take_output(),
     }
   }
@@ -187,7 +235,7 @@ impl UpstreamCodec {
   pub fn upgraded(&self) -> bool {
     match self {
       UpstreamCodec::Http1(c) => c.upgraded(),
-      UpstreamCodec::Http2(_) => false,
+      UpstreamCodec::Http2(_) | UpstreamCodec::Auto(_) => false,
     }
   }
 
@@ -195,6 +243,7 @@ impl UpstreamCodec {
     match self {
       UpstreamCodec::Http1(c) => c.is_idle(),
       UpstreamCodec::Http2(c) => c.is_idle(),
+      UpstreamCodec::Auto(_) => true,
     }
   }
 
@@ -204,13 +253,14 @@ impl UpstreamCodec {
     match self {
       UpstreamCodec::Http1(c) => c.reusable(),
       UpstreamCodec::Http2(c) => c.reusable(),
+      UpstreamCodec::Auto(_) => false,
     }
   }
 
   /// The session of the HTTP/2 connection the codec runs on, for other streams to share.
   pub fn session(&self) -> Option<Http2Session> {
     match self {
-      UpstreamCodec::Http1(_) => None,
+      UpstreamCodec::Http1(_) | UpstreamCodec::Auto(_) => None,
       UpstreamCodec::Http2(c) => c.session(),
     }
   }
@@ -219,7 +269,7 @@ impl UpstreamCodec {
   /// write in `out`.
   pub fn park(&mut self, out: &mut Body) -> Option<Http2Session> {
     match self {
-      UpstreamCodec::Http1(_) => None,
+      UpstreamCodec::Http1(_) | UpstreamCodec::Auto(_) => None,
       UpstreamCodec::Http2(c) => c.park(out),
     }
   }
@@ -228,7 +278,7 @@ impl UpstreamCodec {
   /// to write.
   pub fn resume(&mut self, session: Http2Session) -> Body {
     match self {
-      UpstreamCodec::Http1(_) => Body::default(),
+      UpstreamCodec::Http1(_) | UpstreamCodec::Auto(_) => Body::default(),
       UpstreamCodec::Http2(c) => c.resume(session),
     }
   }
@@ -237,6 +287,7 @@ impl UpstreamCodec {
     match self {
       UpstreamCodec::Http1(c) => c.poll(),
       UpstreamCodec::Http2(c) => c.poll(),
+      UpstreamCodec::Auto(_) => None,
     }
   }
 
@@ -244,7 +295,7 @@ impl UpstreamCodec {
   /// for the high watermark, `false` for the low one.
   pub fn take_send_watermarks(&mut self) -> smallvec::SmallVec<[bool; 2]> {
     match self {
-      UpstreamCodec::Http1(_) => smallvec::SmallVec::new(),
+      UpstreamCodec::Http1(_) | UpstreamCodec::Auto(_) => smallvec::SmallVec::new(),
       UpstreamCodec::Http2(c) => c.take_send_watermarks(),
     }
   }

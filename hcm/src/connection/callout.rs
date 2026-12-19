@@ -10,6 +10,7 @@ use super::{
   upstream_reset_reply,
   Action,
   ClusterStat,
+  ConnectOptions,
   Connection,
   OutlierResult,
   Timer,
@@ -238,7 +239,10 @@ impl Connection {
     self.actions.push(Action::UpstreamConnect {
       id,
       cluster: request.cluster.as_str().into(),
-      options: Default::default(),
+      options: super::boxed_connect_options(ConnectOptions {
+        alpn: Some(client.alpn()),
+        ..ConnectOptions::default()
+      }),
     });
     let is_head = headers.get(b":method") == Some(b"HEAD");
     let retry = state.map(|state| {
@@ -483,6 +487,22 @@ impl Connection {
     self.callouts.iter().any(|c| c.id == id)
   }
 
+  /// The callout `id` takes the HTTP version its connection negotiates.
+  pub(super) fn callout_auto(&self, id: UpstreamId) -> bool {
+    self
+      .callouts
+      .iter()
+      .any(|c| c.id == id && c.client.is_auto())
+  }
+
+  /// The callout `id` goes over the HTTP version its connection negotiated.
+  pub(super) fn settle_callout(&mut self, id: UpstreamId, http2: bool) {
+    if let Some(c) = self.callouts.iter_mut().find(|c| c.id == id) {
+      c.client
+        .settle(http2, c.pending.get_or_insert_with(Vec::new));
+    }
+  }
+
   /// The callout `id` goes over HTTP/2.
   pub(super) fn callout_http2(&self, id: UpstreamId) -> bool {
     self
@@ -714,6 +734,7 @@ impl Connection {
       None,
       &mut bytes,
     );
+    let alpn = client.alpn();
     c.client = client;
     c.pending = Some(bytes);
     c.held_body.clone_from(&r.body);
@@ -723,7 +744,10 @@ impl Connection {
     self.actions.push(Action::UpstreamConnect {
       id,
       cluster: c.stats.cluster_name(),
-      options: Default::default(),
+      options: super::boxed_connect_options(ConnectOptions {
+        alpn: Some(alpn),
+        ..ConnectOptions::default()
+      }),
     });
   }
 
