@@ -392,6 +392,13 @@ struct Core {
   max_headers_count: usize,
   /// How many times the head of a `CONTINUATION` frame of the block was read on for.
   continuations: u32,
+  /// The client's `SETTINGS` the peer has yet to acknowledge.
+  settings_unacked: u32,
+  /// The peer's `SETTINGS_ENABLE_CONNECT_PROTOCOL`, which it may not take back.
+  connect_protocol: bool,
+  /// The peer's `SETTINGS_NO_RFC7540_PRIORITIES`, which it may not change once its first
+  /// `SETTINGS` set it, or left it 0.
+  no_rfc7540_priorities: Option<u32>,
   /// `ProtocolConstraints`' counts of what the peer sent, and of the streams that count for it:
   /// those begun and not closed.
   empty_frames: u32,
@@ -499,6 +506,9 @@ impl Core {
       max_header_list_size: settings.max_header_list_size as usize,
       max_headers_count: settings.max_headers_count as usize,
       continuations: 0,
+      settings_unacked: 1,
+      connect_protocol: false,
+      no_rfc7540_priorities: None,
       empty_frames: 0,
       priority_frames: 0,
       window_update_frames: 0,
@@ -1356,8 +1366,13 @@ impl Core {
     }
     if head.flags & ACK != 0 {
       if !payload.is_empty() {
-        self.fail(FRAME_SIZE_ERROR);
+        return self.fail(FRAME_SIZE_ERROR);
       }
+      // nghttp2 takes an ack only of settings it sent.
+      if self.settings_unacked == 0 {
+        return self.fail(PROTOCOL_ERROR);
+      }
+      self.settings_unacked -= 1;
       return;
     }
     if !payload.len().is_multiple_of(6) {
@@ -1370,8 +1385,21 @@ impl Core {
       let value = u32::from_be_bytes([p[2], p[3], p[4], p[5]]);
       match id {
         0x1 => self.encoder.set_limit(value as usize),
-        0x2 if value > 1 => return self.fail(PROTOCOL_ERROR),
+        // A server may not push to a client of nghttp2's.
+        0x2 if value != 0 => return self.fail(PROTOCOL_ERROR),
         0x3 => self.peer_max_streams = value as usize,
+        0x8 => {
+          if value > 1 || (self.connect_protocol && value == 0) {
+            return self.fail(PROTOCOL_ERROR);
+          }
+          self.connect_protocol = value == 1;
+        },
+        0x9 => {
+          if value > 1 || self.no_rfc7540_priorities.is_some_and(|v| v != value) {
+            return self.fail(PROTOCOL_ERROR);
+          }
+          self.no_rfc7540_priorities = Some(value);
+        },
         0x4 => {
           if i64::from(value) > MAX_WINDOW {
             return self.fail(FLOW_CONTROL_ERROR);
@@ -1395,6 +1423,7 @@ impl Core {
         _ => {},
       }
     }
+    self.no_rfc7540_priorities.get_or_insert(0);
     self.wire.head(0, SETTINGS, ACK, 0);
     self.open_waiting();
     if opened {
@@ -3065,6 +3094,56 @@ mod tests {
       c.dispatch(last, false);
       assert_eq!(events(&mut c), [BAD], "{name}");
       assert!(!c.reusable(), "{name}");
+    }
+  }
+
+  /// nghttp2 ends the connection for settings a server may not send to its client: push turned
+  /// on, extended `CONNECT` above 1 or taken back, RFC 7540's priorities above 1 or changed after
+  /// the first `SETTINGS`, and an ack of settings the client did not send.
+  #[test]
+  fn settings_a_server_may_not_send_end_the_connection() {
+    let ack = frame(SETTINGS, ACK, 0, &[]);
+    let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+      ("push off", settings(&[(0x2, 0)]), true),
+      ("push on", settings(&[(0x2, 1)]), false),
+      ("extended CONNECT of 2", settings(&[(0x8, 2)]), false),
+      (
+        "extended CONNECT taken back",
+        [settings(&[(0x8, 1)]), settings(&[(0x8, 0)])].concat(),
+        false,
+      ),
+      (
+        "extended CONNECT given",
+        [settings(&[(0x8, 0)]), settings(&[(0x8, 1)])].concat(),
+        true,
+      ),
+      ("priorities of 2", settings(&[(0x9, 2)]), false),
+      (
+        "priorities turned off after the first",
+        settings(&[(0x9, 1)]),
+        false,
+      ),
+      (
+        "priorities left on after the first",
+        settings(&[(0x9, 0)]),
+        true,
+      ),
+      ("an ack", ack.clone(), true),
+      ("two acks", [ack.clone(), ack].concat(), false),
+    ];
+    for (name, frames, taken) in cases {
+      let (mut c, _) = started("GET", true, &[]);
+      c.dispatch(&frames, false);
+      c.dispatch(
+        &Peer::new().headers(1, END_STREAM, &[(":status", "200")]),
+        false,
+      );
+      let events = events(&mut c);
+      assert_eq!(
+        matches!(events[..], [ClientEvent::Headers { .. }]),
+        taken,
+        "{name}: {events:?}"
+      );
     }
   }
 
