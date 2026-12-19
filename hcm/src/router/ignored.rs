@@ -10,8 +10,10 @@ fn set<T: Default + PartialEq>(v: &T) -> bool {
 }
 
 /// The retry policy fields HCM v2 does not act on.
-fn retry_fields(p: &Option<RetryPolicy>) -> [(&'static str, bool); 2] {
-  let p = p.clone().unwrap_or_default();
+fn retry_fields(
+  p: Result<Option<std::borrow::Cow<RetryPolicy>>, String>,
+) -> [(&'static str, bool); 2] {
+  let p = p.ok().flatten().map(|p| p.into_owned()).unwrap_or_default();
   let omit_host_metadata = p.retry_host_predicate.iter().any(|h| {
     matches!(&h.config_type, Some(ConfigType::TypedConfig(c)) if crate::any::extension_type(c)
         == "envoy.extensions.retry.host.omit_host_metadata.v3.OmitHostMetadataConfig")
@@ -52,15 +54,16 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
   for vh in &rc.virtual_hosts {
     note(
       "virtual_host",
-      &[
-        (
-          "retry_policy_typed_config",
-          set(&vh.retry_policy_typed_config),
-        ),
-        ("route_specifiers", set(&vh.route_specifiers)),
-      ],
+      &[("route_specifiers", set(&vh.route_specifiers))],
     );
-    note("virtual_host.retry_policy", &retry_fields(&vh.retry_policy));
+    note(
+      "virtual_host.retry_policy",
+      &retry_fields(super::retry_policy_proto(
+        vh.retry_policy.as_ref(),
+        vh.retry_policy_typed_config.as_ref(),
+        "",
+      )),
+    );
     note(
       "virtual_host.request_mirror_policies",
       &mirror_fields(&vh.request_mirror_policies),
@@ -73,10 +76,6 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
           &[
             ("early_data_policy", set(&a.early_data_policy)),
             (
-              "retry_policy_typed_config",
-              set(&a.retry_policy_typed_config),
-            ),
-            (
               "upgrade_configs.connect_config (CONNECT-UDP)",
               a.upgrade_configs.iter().any(|u| {
                 u.connect_config.is_some() && u.upgrade_type.eq_ignore_ascii_case("CONNECT-UDP")
@@ -84,7 +83,14 @@ pub fn ignored_fields(rc: &RouteConfiguration) -> Vec<String> {
             ),
           ],
         );
-        note("route.route.retry_policy", &retry_fields(&a.retry_policy));
+        note(
+          "route.route.retry_policy",
+          &retry_fields(super::retry_policy_proto(
+            a.retry_policy.as_ref(),
+            a.retry_policy_typed_config.as_ref(),
+            "",
+          )),
+        );
         note(
           "route.route.request_mirror_policies",
           &mirror_fields(&a.request_mirror_policies),

@@ -2095,6 +2095,13 @@ const ROUTE_CONFIG: &str = r#"route_config:
       route:
         cluster: backend
         retry_policy: {retry_on: 5xx, num_retries: 2}
+    - match: {prefix: "/r/typed/"}
+      route:
+        cluster: backend
+        retry_policy_typed_config:
+          "@type": type.googleapis.com/envoy.config.route.v3.RetryPolicy
+          retry_on: 5xx
+          num_retries: 2
     - match: {prefix: "/r/limited/"}
       route:
         cluster: backend

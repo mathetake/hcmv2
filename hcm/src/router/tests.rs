@@ -258,7 +258,24 @@ fn domain_errors() {
     vhost("b", &["X.com"], vec![]),
   ])
   .contains("Duplicate entry of domain x.com"));
-  assert!(err(vec![vhost("a", &["*", "*"], vec![])]).contains("single wildcard"));
+  assert!(err(vec![vhost("a", &["*", "*"], vec![])])
+    .contains("Only a single wildcard domain is permitted in route "));
+  let typed = |type_name: &str, value: Vec<u8>| {
+    let mut any = envoy_types::pb::google::protobuf::Any::default();
+    any.type_url = format!("type.googleapis.com/{type_name}");
+    any.value = value;
+    Some(any)
+  };
+  let mut v = vhost("a", &["a"], vec![]);
+  v.retry_policy_typed_config = typed("envoy.config.route.v3.Retry", Vec::new());
+  assert!(err(vec![v.clone()]).contains(
+    "Didn't find a registered RetryPolicyFactory implementation for type: \
+     'envoy.config.route.v3.Retry'"
+  ));
+  v.retry_policy_typed_config = typed("envoy.config.route.v3.RetryPolicy", Vec::new());
+  v.retry_policy = Some(Default::default());
+  assert!(err(vec![v])
+    .contains("Cannot set both retry_policy and retry_policy_typed_config in VirtualHost."));
   assert!(err(vec![vhost("a", &["*.a", "*.a"], vec![])]).contains("Duplicate"));
   assert!(err(vec![vhost("a", &["a.*", "a.*"], vec![])]).contains("Duplicate"));
   let mut rc = config(vec![]);
@@ -1711,6 +1728,30 @@ fn timeouts() {
     table(vec![v])
   };
   assert_eq!(expected(&vh_retry, &[], &default).as_deref(), Some("250"));
+  // `retry_policy_typed_config` of Envoy's default retry policy extension is a `retry_policy`.
+  let typed_retry = {
+    use prost::Message;
+    let mut v = vhost(
+      "vh",
+      &["*"],
+      vec![route(
+        prefix("/"),
+        forward(|a| {
+          a.timeout = ms(0);
+          let mut any = envoy_types::pb::google::protobuf::Any::default();
+          any.type_url = "type.googleapis.com/envoy.config.route.v3.RetryPolicy".to_string();
+          any.value = with(|p: &mut RetryPolicy| p.per_try_timeout = ms(300)).encode_to_vec();
+          a.retry_policy_typed_config = Some(any);
+        }),
+      )],
+    );
+    v.retry_policy = Some(with(|p: &mut RetryPolicy| p.per_try_timeout = ms(250)));
+    table(vec![v])
+  };
+  assert_eq!(
+    expected(&typed_retry, &[], &default).as_deref(),
+    Some("300")
+  );
   assert_eq!(
     expected(&one_route(route(prefix("/"), to("c"))), &[], &default).as_deref(),
     Some("15000")

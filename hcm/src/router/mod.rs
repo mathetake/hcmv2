@@ -834,14 +834,14 @@ impl RouteTable {
   fn add_domain(&mut self, domain: &str, index: usize, name: &str) -> Result<(), String> {
     let duplicate = || {
       Err(format!(
-        "only unique values for domains are permitted. Duplicate entry of domain {domain} in \
+        "Only unique values for domains are permitted. Duplicate entry of domain {domain} in \
          route {name}"
       ))
     };
     if domain == "*" {
       if self.default.is_some() {
         return Err(format!(
-          "only a single wildcard domain is permitted in route {name}"
+          "Only a single wildcard domain is permitted in route {name}"
         ));
       }
       self.default = Some(index);
@@ -2066,6 +2066,34 @@ fn rewrite_path(
   Some(format!("{new_path}{}", &path[end ..]))
 }
 
+/// The retry policy of a virtual host or route: `retry_policy`, or `retry_policy_typed_config`,
+/// which Envoy's one retry policy extension, `envoy.router.retry_policy.default`, takes as a
+/// `RetryPolicy` too.
+pub(crate) fn retry_policy_proto<'a>(
+  plain: Option<&'a envoy_types::pb::envoy::config::route::v3::RetryPolicy>,
+  typed: Option<&envoy_types::pb::google::protobuf::Any>,
+  owner: &str,
+) -> Result<Option<Cow<'a, envoy_types::pb::envoy::config::route::v3::RetryPolicy>>, String> {
+  use prost::Message;
+  let Some(typed) = typed else {
+    return Ok(plain.map(Cow::Borrowed));
+  };
+  if plain.is_some() {
+    return Err(format!(
+      "Cannot set both retry_policy and retry_policy_typed_config in {owner}."
+    ));
+  }
+  let type_name = crate::any::extension_type(typed);
+  if type_name != "envoy.config.route.v3.RetryPolicy" {
+    return Err(format!(
+      "Didn't find a registered RetryPolicyFactory implementation for type: '{type_name}'"
+    ));
+  }
+  envoy_types::pb::envoy::config::route::v3::RetryPolicy::decode(&typed.value[..])
+    .map(|p| Some(Cow::Owned(p)))
+    .map_err(|e| format!("Unable to unpack as {type_name}: {e}"))
+}
+
 impl VirtualHost {
   fn new(
     vh: &VirtualHostProto,
@@ -2075,6 +2103,12 @@ impl VirtualHost {
     ignore_path_parameters: bool,
   ) -> Result<Self, String> {
     crate::deprecated::virtual_host(vh)?;
+    // Envoy builds a virtual host's retry policy before its routes.
+    let retry_policy = retry_policy_proto(
+      vh.retry_policy.as_ref(),
+      vh.retry_policy_typed_config.as_ref(),
+      "VirtualHost",
+    )?;
     if vh.matcher.is_some() && !vh.routes.is_empty() {
       return Err("cannot set both matcher and routes on virtual host".to_string());
     }
@@ -2125,15 +2159,13 @@ impl VirtualHost {
       routes,
       matcher,
       require_tls: TlsRequirementType::try_from(vh.require_tls).unwrap_or(TlsRequirementType::None),
-      per_try_timeout_ms: vh
-        .retry_policy
+      per_try_timeout_ms: retry_policy
         .as_ref()
         .map(|p| p.per_try_timeout.as_ref().map_or(0, millis)),
-      per_try_idle_timeout_ms: vh
-        .retry_policy
+      per_try_idle_timeout_ms: retry_policy
         .as_ref()
         .map(|p| p.per_try_idle_timeout.as_ref().map_or(0, millis)),
-      retry_policy: vh.retry_policy.as_ref().map(RetryPolicy::new).transpose()?,
+      retry_policy: retry_policy.as_deref().map(RetryPolicy::new).transpose()?,
       hedge_on_per_try_timeout: vh.hedge_policy.as_ref().map(|p| p.hedge_on_per_try_timeout),
       attempt_count_in_request: vh.include_request_attempt_count,
       attempt_count_in_response: vh.include_attempt_count_in_response,
@@ -2494,6 +2526,11 @@ impl Forward {
     plugins: &Plugins,
   ) -> Result<Self, String> {
     crate::deprecated::route_action(ra)?;
+    let retry_policy = retry_policy_proto(
+      ra.retry_policy.as_ref(),
+      ra.retry_policy_typed_config.as_ref(),
+      "RouteAction",
+    )?;
     let route_metadata = lb_metadata(&ra.metadata_match);
     let clusters = match &ra.cluster_specifier {
       Some(ClusterSpecifier::Cluster(c)) => Clusters::Name(c.as_str().into()),
@@ -2664,15 +2701,13 @@ impl Forward {
       host_rewrite,
       append_x_forwarded_host: ra.append_x_forwarded_host,
       timeout_ms: ra.timeout.as_ref().map_or(DEFAULT_TIMEOUT_MS, millis),
-      per_try_timeout_ms: ra
-        .retry_policy
+      per_try_timeout_ms: retry_policy
         .as_ref()
         .map(|p| p.per_try_timeout.as_ref().map_or(0, millis)),
-      per_try_idle_timeout_ms: ra
-        .retry_policy
+      per_try_idle_timeout_ms: retry_policy
         .as_ref()
         .map(|p| p.per_try_idle_timeout.as_ref().map_or(0, millis)),
-      retry_policy: ra.retry_policy.as_ref().map(RetryPolicy::new).transpose()?,
+      retry_policy: retry_policy.as_deref().map(RetryPolicy::new).transpose()?,
       hedge_on_per_try_timeout: ra.hedge_policy.as_ref().map(|p| p.hedge_on_per_try_timeout),
       idle_timeout_ms: ra.idle_timeout.as_ref().map(millis),
       flush_timeout_ms: ra.flush_timeout.as_ref().map(millis),

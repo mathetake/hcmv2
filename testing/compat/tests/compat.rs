@@ -567,6 +567,13 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     ),
     ("retry_5xx", vec![req("/r/policy/fail-first", retries)]),
     (
+      "retry_policy_typed_config",
+      vec![
+        req("/r/typed/fail-first", retries),
+        req("/r/typed/always-503", retries),
+      ],
+    ),
+    (
       "no_retry_after_1xx",
       vec![req("/r/policy/1xx-first", retries)],
     ),

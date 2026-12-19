@@ -1951,7 +1951,11 @@ mod tests {
       })
     };
     let mut ignored = route_config(&["b"]);
-    ignored.virtual_hosts[0].retry_policy_typed_config = Some(Default::default());
+    ignored.virtual_hosts[0].retry_policy = Some(with(
+      |p: &mut envoy_types::pb::envoy::config::route::v3::RetryPolicy| {
+        p.retry_options_predicates = vec![Default::default()]
+      },
+    ));
     let scoped = |f: &dyn Fn(&mut ScopedRoutes)| {
       let mut hcm = base();
       hcm.route_specifier = Some(RouteSpecifier::ScopedRoutes(with(
@@ -2019,7 +2023,7 @@ mod tests {
     assert_eq!(c.rds, None);
     assert_eq!(
       c.ignored_route_fields,
-      ["virtual_host.retry_policy_typed_config"]
+      ["virtual_host.retry_policy.retry_options_predicates"]
     );
     assert!(c.unsupported.is_empty(), "{:?}", c.unsupported);
     assert_eq!(parse(&base()).unwrap().scoped_routes, None);
