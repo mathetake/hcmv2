@@ -669,8 +669,9 @@ impl Http1Server {
       },
       Err(httparse::Error::Version) => {
         let e = unsupported_version(input, self.settings.allow_custom_methods);
-        if self.settings.accept_http_10 && matches!(e, CodecError::UpgradeRequired(_)) {
-          // Envoy's codec serves any version but HTTP/1.1 as HTTP/1.0.
+        if matches!(e, CodecError::UpgradeRequired(_)) {
+          // Envoy's codec reads any version but HTTP/1.1 as HTTP/1.0: it serves it as such or,
+          // once the head is read and its headers checked, asks for an upgrade.
           self.settle();
           self.rewrite_version_as_http10();
           return self.parse_head();
@@ -1889,6 +1890,15 @@ mod tests {
       assert!(s.http10(), "{version} is served as HTTP/1.0");
       let (_, events) = with(&Http1Settings::default(), request.as_bytes());
       assert_eq!(head_keys(&events), Err(426), "{version}");
+    }
+    // Envoy's codec asks for the upgrade once the head is read and its headers are checked.
+    for version in ["HTTP/1.0", "HTTP/2.1"] {
+      let partial = format!("GET / {version}\r\nhost: h\r\n");
+      let (s, events) = with(&Http1Settings::default(), partial.as_bytes());
+      assert!(events.is_empty() && !s.is_closed(), "{version}: {events:?}");
+      let malformed = format!("GET / {version}\r\nno colon\r\n\r\n");
+      let (_, events) = with(&Http1Settings::default(), malformed.as_bytes());
+      assert_eq!(head_keys(&events), Err(400), "{version}");
     }
     assert_eq!(
       head_keys(&with(&accept, b"GET / HTTP/1.x\r\nhost: h\r\n\r\n").1),
