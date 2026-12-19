@@ -53,9 +53,12 @@ const CANCEL: u32 = 0x8;
 /// A connection stops taking streams well before it runs out of stream IDs.
 const MAX_STREAMS_PER_CONNECTION: u32 = 1 << 29;
 
-/// A response header block this far beyond the largest header list fails the connection, as `h2`
-/// fails it.
-const ABUSE_MULTIPLIER: usize = 4;
+/// How many times nghttp2 reads on for the head of a `CONTINUATION` frame of one block, as
+/// Envoy's codec sets its client's `max_continuations`.
+const MAX_CONTINUATIONS: u32 = 1024;
+
+/// An RST_STREAM error code.
+const INTERNAL_ERROR: u32 = 0x2;
 
 /// What the codec reads next.
 enum Read {
@@ -110,6 +113,149 @@ struct Pseudo {
 /// it does not know.
 fn header_name(name: &[u8]) -> bool {
   name.len() < 1 << 16 && valid_name(name)
+}
+
+/// Why a response's header block, or its trailers', ends for its stream before its last header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+  /// nghttp2 refused a header, and resets the stream with `PROTOCOL_ERROR`.
+  Malformed,
+  /// A header went past Envoy's limits of a response's headers.
+  Overflow,
+}
+
+/// nghttp2's `content_length` of a stream, as a block sets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Length {
+  None,
+  Some(u64),
+  /// Trailers come after the response set one, or after it took none: whether it did.
+  Taken(bool),
+}
+
+/// Reads a response's header block, or its trailers', as nghttp2 checks each header and then as
+/// Envoy's codec saves it: the cookies joined, and the headers Envoy keeps inline joined after
+/// `,`, within the limits of a response's headers. The first header that fails ends the block for
+/// the stream.
+struct ResponseSink {
+  headers: HeaderMap,
+  trailers: bool,
+  length: Length,
+  status: Option<u16>,
+  /// A regular header came, after which no pseudo-header may.
+  regular: bool,
+  cookies: Vec<u8>,
+  cookie_count: usize,
+  /// What Envoy's `byteSize` of the headers is.
+  bytes: usize,
+  max_bytes: usize,
+  max_count: usize,
+  stop: Option<Stop>,
+}
+
+impl ResponseSink {
+  fn field(&mut self, name: &[u8], value: &[u8]) {
+    if self.stop.is_none() {
+      self.stop = self.take(name, value).err();
+    }
+  }
+
+  fn take(&mut self, name: &[u8], value: &[u8]) -> Result<(), Stop> {
+    // `nghttp2_http_on_header`, then `http_response_on_header`.
+    if let Some(pseudo) = name.strip_prefix(b":") {
+      if self.trailers
+        || self.regular
+        || pseudo != b"status"
+        || self.status.is_some()
+        || !valid_value(value)
+        || value.len() != 3
+      {
+        return Err(Stop::Malformed);
+      }
+      let code = parse_uint(value).ok_or(Stop::Malformed)?;
+      if code == 101 {
+        return Err(Stop::Malformed);
+      }
+      self.status = Some(code as u16);
+    } else {
+      if !valid_name(name) || !valid_value(value) {
+        return Err(Stop::Malformed);
+      }
+      self.regular = true;
+      if CONNECTION_HEADERS.contains(&name)
+        || (name == b"te" && !value.eq_ignore_ascii_case(b"trailers"))
+      {
+        return Err(Stop::Malformed);
+      }
+      if name == b"content-length" && !self.content_length(value)? {
+        // nghttp2 takes out the length of nothing of a `204`.
+        return Ok(());
+      }
+    }
+    // Envoy's `saveHeader`, then `checkHeaderLimits`.
+    if name == b"cookie" {
+      if !self.cookies.is_empty() {
+        self.cookies.extend_from_slice(b"; ");
+      }
+      self.cookies.extend_from_slice(value);
+      self.cookie_count += 1;
+    } else {
+      self.bytes += if self.trailers {
+        self.headers.add_response_trailer_sized(name, value)
+      } else {
+        self.headers.add_response_header_sized(name, value)
+      };
+    }
+    if self.bytes + self.cookies.len() > self.max_bytes
+      || self.headers.len() + self.cookie_count > self.max_count
+    {
+      return Err(Stop::Overflow);
+    }
+    Ok(())
+  }
+
+  /// nghttp2's `content-length` of a response, or of its trailers with the status of the response:
+  /// whether the header stays.
+  fn content_length(&mut self, value: &[u8]) -> Result<bool, Stop> {
+    let taken = match self.length {
+      Length::None => false,
+      Length::Some(_) => true,
+      Length::Taken(taken) => taken,
+    };
+    if !self.trailers {
+      match self.status {
+        Some(204) => {
+          if taken || value != b"0" {
+            return Err(Stop::Malformed);
+          }
+          self.length = Length::Some(0);
+          return Ok(false);
+        },
+        Some(100 ..= 199) => return Err(Stop::Malformed),
+        _ => {},
+      }
+    }
+    if taken {
+      return Err(Stop::Malformed);
+    }
+    self.length = Length::Some(parse_uint(value).ok_or(Stop::Malformed)?);
+    Ok(true)
+  }
+}
+
+/// nghttp2's `parse_uint`: digits, leading zeros and all, of a value that fits an `int64_t`.
+fn parse_uint(v: &[u8]) -> Option<u64> {
+  if v.is_empty() {
+    return None;
+  }
+  v.iter()
+    .try_fold(0i64, |n, &d| {
+      if !d.is_ascii_digit() {
+        return None;
+      }
+      n.checked_mul(10)?.checked_add(i64::from(d - b'0'))
+    })
+    .map(|n| n as u64)
 }
 
 /// Whether the URI parser takes `path` as it is: a path and query that starts with `/`, of bytes
@@ -219,6 +365,8 @@ struct Stream {
   unacked: usize,
   /// What is left of the response's `content-length`; a `HEAD` request's response has none.
   content_left: Option<u64>,
+  /// The bytes of data the response had.
+  received: u64,
   head: bool,
   events: VecDeque<ClientEvent>,
   failed: bool,
@@ -240,6 +388,19 @@ struct Core {
   decoder: Decoder,
   encoder: Encoder,
   max_header_list_size: usize,
+  /// `max_headers_count`: how many headers a response may have, and how many trailers.
+  max_headers_count: usize,
+  /// How many times the head of a `CONTINUATION` frame of the block was read on for.
+  continuations: u32,
+  /// `ProtocolConstraints`' counts of what the peer sent, and of the streams that count for it:
+  /// those begun and not closed.
+  empty_frames: u32,
+  priority_frames: u64,
+  window_update_frames: u64,
+  constrained_streams: u64,
+  max_empty_frames: u32,
+  max_priority_frames_per_stream: u64,
+  max_window_updates_per_data_frame: u64,
   /// The peer's first `SETTINGS` came, which must come first.
   settled: bool,
   /// Nothing more is read or written.
@@ -329,9 +490,22 @@ impl Core {
       read: Read::Head,
       buf: Vec::new(),
       continuation: None,
-      decoder: Decoder::new(settings.hpack_table_size as usize),
+      decoder: {
+        let mut d = Decoder::new(settings.hpack_table_size as usize);
+        d.set_max_string(settings.max_header_field);
+        d
+      },
       encoder: Encoder::default(),
       max_header_list_size: settings.max_header_list_size as usize,
+      max_headers_count: settings.max_headers_count as usize,
+      continuations: 0,
+      empty_frames: 0,
+      priority_frames: 0,
+      window_update_frames: 0,
+      constrained_streams: 0,
+      max_empty_frames: settings.max_empty_frames,
+      max_priority_frames_per_stream: u64::from(settings.max_priority_frames_per_stream),
+      max_window_updates_per_data_frame: u64::from(settings.max_window_updates_per_data_frame),
       settled: false,
       closed: false,
       gone: false,
@@ -416,6 +590,7 @@ impl Core {
         recv_window: self.initial_stream_window,
         unacked: 0,
         content_left: head.then_some(0),
+        received: 0,
         head,
         events: event_queue(),
         failed: false,
@@ -424,6 +599,7 @@ impl Core {
         reset_sent: false,
       },
     );
+    self.constrained_streams += 1;
     if self.active >= self.peer_max_streams || !self.waiting.is_empty() {
       if let Some(s) = self.streams.get_mut(&id) {
         s.waiting = Some((pseudo, headers.clone(), end_stream));
@@ -482,6 +658,13 @@ impl Core {
       self.active -= 1;
     }
     s.unacked = 0;
+    // `ProtocolConstraints::decrementActiveStreamCount`: a stream that closes takes what it
+    // allowed off the counts.
+    self.constrained_streams = self.constrained_streams.saturating_sub(1);
+    self.priority_frames = self
+      .priority_frames
+      .saturating_sub(self.max_priority_frames_per_stream);
+    self.window_update_frames = self.window_update_frames.saturating_sub(2);
     self.open_waiting();
   }
 
@@ -829,6 +1012,17 @@ impl Core {
   }
 
   fn read_head<'a>(&mut self, input: &'a [u8]) -> &'a [u8] {
+    if self.continuation.is_some() {
+      // nghttp2 counts each time it reads on for the head of a `CONTINUATION` frame, a head
+      // that comes in pieces more than once, and gives up reading the connection past its limit.
+      self.continuations += 1;
+      if self.continuations > MAX_CONTINUATIONS {
+        self.close_all(CodecError::BadRequest("http2.protocol_error"));
+        return &[];
+      }
+    } else {
+      self.continuations = 0;
+    }
     let (head, rest) = if self.buf.is_empty() && input.len() >= 9 {
       (Head::parse(input), &input[9 ..])
     } else {
@@ -859,6 +1053,36 @@ impl Core {
     }
     if head.kind == DATA {
       return self.data_head(head);
+    }
+    match head.kind {
+      HEADERS => {
+        // nghttp2 reads no further, and Envoy's codec does not count, a frame too short for its
+        // pad length or its priority.
+        let fixed = usize::from(head.flags & PADDED != 0)
+          + if head.flags & PRIORITY_FLAG != 0 {
+            5
+          } else {
+            0
+          };
+        if head.flags & PADDED != 0 && head.len == 0 {
+          return self.fail(PROTOCOL_ERROR);
+        }
+        if head.flags & PADDED == 0 && head.len < fixed {
+          return self.fail(FRAME_SIZE_ERROR);
+        }
+        self.track_inbound(head.kind, head.len == 0, head.flags & END_STREAM != 0);
+      },
+      CONTINUATION => {
+        // nghttp2 ends the session for one with no block open as it reads its head.
+        if self.continuation.is_none() {
+          return self.fail(PROTOCOL_ERROR);
+        }
+        self.track_inbound(head.kind, head.len == 0, false);
+      },
+      _ => self.track_inbound(head.kind, head.len == 0, false),
+    }
+    if self.closed {
+      return;
     }
     if head.len == 0 {
       self.read = Read::Head;
@@ -953,12 +1177,14 @@ impl Core {
     if d.left == 0 {
       self.read = Read::Head;
     }
-    if !deliver {
+    self.track_inbound(DATA, n == 0, end_stream);
+    if !deliver || self.closed {
       return;
     }
     let Some(s) = self.streams.get_mut(&id) else {
       return;
     };
+    s.received += n as u64;
     if let Some(left) = s.content_left {
       let n = n as u64;
       if n > left || (end_stream && n < left) {
@@ -1283,9 +1509,6 @@ impl Core {
       return self.fail(PROTOCOL_ERROR);
     };
     block.extend_from_slice(payload);
-    if block.len() > ABUSE_MULTIPLIER * self.max_header_list_size + MAX_FRAME {
-      return self.fail(PROTOCOL_ERROR);
-    }
     if head.flags & END_HEADERS != 0 {
       self.header_block(stream, flags, &block);
     } else {
@@ -1298,95 +1521,117 @@ impl Core {
       return self.fail(PROTOCOL_ERROR);
     }
     let end_stream = flags & END_STREAM != 0;
-    let mut status: Option<SmallVec<[u8; 4]>> = None;
-    let mut headers = HeaderMap::new();
-    let mut malformed = false;
-    let mut regular = false;
-    let mut size = 0usize;
-    let limit = self.max_header_list_size;
-    let mut name_buf = Vec::new();
-    let decoded = self.decoder.decode(block, |name, value| {
-      size += name.len() + value.len() + 32;
-      if let Some(pseudo) = name.strip_prefix(b":") {
-        if regular || pseudo != b"status" || status.is_some() {
-          malformed = true;
-        } else {
-          status = Some(SmallVec::from_slice(value));
-          headers.add(b":status", value);
-        }
-        return;
-      }
-      let name = if name.iter().any(u8::is_ascii_uppercase) {
-        name_buf.clear();
-        name_buf.extend(name.iter().map(u8::to_ascii_lowercase));
-        &name_buf[..]
+    let stream = self
+      .streams
+      .get(&id)
+      .filter(|s| !s.closed || s.recv != Recv::Done);
+    let trailers = stream.is_some_and(|s| s.recv == Recv::Body);
+    let mut sink = ResponseSink {
+      headers: HeaderMap::new(),
+      trailers,
+      length: if trailers {
+        Length::Taken(stream.is_some_and(|s| s.content_left.is_some()))
       } else {
-        name
-      };
-      if CONNECTION_HEADERS.contains(&name)
-        || name == b"transfer-encoding"
-        || (name == b"te" && value != b"trailers")
-        || !header_name(name)
-        || !valid_value(value)
-      {
-        malformed = true;
-        return;
-      }
-      regular = true;
-      if size < limit {
-        headers.add(name, value);
-      }
-    });
-    if decoded.is_err() {
+        Length::None
+      },
+      status: None,
+      regular: false,
+      cookies: Vec::new(),
+      cookie_count: 0,
+      bytes: 0,
+      max_bytes: self.max_header_list_size,
+      max_count: self.max_headers_count,
+      stop: None,
+    };
+    if self
+      .decoder
+      .decode(block, |name, value| sink.field(name, value))
+      .is_err()
+    {
       return self.fail(COMPRESSION_ERROR);
     }
-    if size > ABUSE_MULTIPLIER * limit {
-      return self.fail(PROTOCOL_ERROR);
-    }
-    let recv = match self.streams.get(&id) {
-      Some(s) if !s.closed || s.recv != Recv::Done => s.recv,
+    let recv = match stream {
+      Some(s) => s.recv,
       // A stream that is over: what the peer sent before it learned is dropped.
-      _ => return,
+      None => return,
     };
-    if malformed || size >= limit {
+    if recv == Recv::Done {
+      return self.stream_error(id, STREAM_CLOSED);
+    }
+    match sink.stop {
+      Some(Stop::Malformed) => return self.stream_error(id, PROTOCOL_ERROR),
+      Some(Stop::Overflow) => return self.overflow(id),
+      None => {},
+    }
+    let mut headers = sink.headers;
+    if !sink.cookies.is_empty() {
+      headers.add(b"cookie", &sink.cookies);
+    }
+    if !trailers {
+      let Some(status) = sink.status else {
+        return self.stream_error(id, PROTOCOL_ERROR);
+      };
+      let length = match sink.length {
+        Length::Some(n) => Some(n),
+        _ => None,
+      };
+      return self.response(id, status, length, headers, end_stream);
+    }
+    // `nghttp2_http_on_trailer_headers`, then `nghttp2_http_on_remote_end_stream`.
+    let Some(s) = self.streams.get_mut(&id) else {
+      return;
+    };
+    let length_kept = match sink.length {
+      Length::Some(n) => n == s.received,
+      _ => s.content_left.is_none_or(|left| left == 0),
+    };
+    if !end_stream || !length_kept {
       return self.stream_error(id, PROTOCOL_ERROR);
     }
-    match recv {
-      Recv::Headers => self.response(id, status, headers, end_stream),
-      Recv::Body => {
-        if status.is_some() || !end_stream {
-          return self.stream_error(id, PROTOCOL_ERROR);
+    s.recv = Recv::Done;
+    s.events.push_back(ClientEvent::Trailers(headers));
+    self.maybe_closed(id);
+  }
+
+  /// `ProtocolConstraints::trackInboundFrame`, then `checkInboundFrameLimits`: past one of them,
+  /// Envoy's codec reads no more, and its client ends the connection with no word to the peer.
+  fn track_inbound(&mut self, kind: u8, empty: bool, end_stream: bool) {
+    match kind {
+      HEADERS | CONTINUATION | DATA => {
+        if empty && !end_stream {
+          self.empty_frames += 1;
+        } else {
+          self.empty_frames = 0;
         }
-        if let Some(s) = self.streams.get_mut(&id) {
-          if s.content_left.is_some_and(|left| left > 0) {
-            return self.stream_error(id, PROTOCOL_ERROR);
-          }
-          s.recv = Recv::Done;
-          s.events.push_back(ClientEvent::Trailers(headers));
-        }
-        self.maybe_closed(id);
       },
-      Recv::Done => self.stream_error(id, STREAM_CLOSED),
+      PRIORITY => self.priority_frames += 1,
+      WINDOW_UPDATE => self.window_update_frames += 1,
+      _ => return,
+    }
+    let streams = self.constrained_streams;
+    if self.empty_frames > self.max_empty_frames
+      || self.priority_frames > self.max_priority_frames_per_stream * (1 + streams)
+      || self.window_update_frames
+        > 5 + 2 * (streams + self.max_window_updates_per_data_frame * self.wire.data_frames)
+    {
+      self.close_all(CodecError::BadRequest("http2.protocol_error"));
     }
   }
 
-  fn response(
-    &mut self,
-    id: u32,
-    status: Option<SmallVec<[u8; 4]>>,
-    headers: HeaderMap,
-    end: bool,
-  ) {
-    let code = status
-      .as_deref()
-      .filter(|s| s.len() == 3 && s.iter().all(u8::is_ascii_digit))
-      .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u16>().ok())
-      .filter(|c| (100 ..= 999).contains(c));
-    let Some(code) = code else {
-      return self.stream_error(id, PROTOCOL_ERROR);
-    };
+  /// Envoy's codec refuses a header past the limits of the response's: nghttp2 resets the stream
+  /// with `INTERNAL_ERROR`, which the codec takes for a reset of the peer's.
+  fn overflow(&mut self, id: u32) {
+    self.write_rst(id, INTERNAL_ERROR);
+    if let Some(s) = self.streams.get_mut(&id) {
+      s.reset_sent = true;
+    }
+    self.fail_stream(id, CodecError::RemoteReset);
+  }
+
+  /// `nghttp2_http_on_response_headers`, then the end of the stream if the block ends it.
+  fn response(&mut self, id: u32, code: u16, length: Option<u64>, headers: HeaderMap, end: bool) {
     if (100 .. 200).contains(&code) {
-      if end || code == 101 {
+      if end {
         return self.stream_error(id, PROTOCOL_ERROR);
       }
       if let Some(s) = self.streams.get_mut(&id) {
@@ -1397,20 +1642,13 @@ impl Core {
     let Some(s) = self.streams.get_mut(&id) else {
       return;
     };
-    if !s.head {
-      if let Some(cl) = headers.get(b"content-length") {
-        let Some(n) = std::str::from_utf8(cl)
-          .ok()
-          .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-          .and_then(|v| v.parse::<u64>().ok())
-        else {
-          return self.stream_error(id, PROTOCOL_ERROR);
-        };
-        if end && n > 0 && code != 204 && code != 304 {
-          return self.stream_error(id, PROTOCOL_ERROR);
-        }
-        s.content_left = Some(n);
-      }
+    s.content_left = if s.head || code == 204 || code == 304 {
+      Some(0)
+    } else {
+      length
+    };
+    if end && s.content_left.is_some_and(|left| left > 0) {
+      return self.stream_error(id, PROTOCOL_ERROR);
     }
     s.recv = if end { Recv::Done } else { Recv::Body };
     s.events.push_back(ClientEvent::Headers {
@@ -1924,10 +2162,10 @@ mod tests {
     let mut peer = Peer::new();
     let mut response = peer.headers(1, 0, &[(":status", "200"), ("x-r", "1")]);
     response.extend(frame(DATA, 0, 1, b"hello"));
-    // Frames of no data are frames too.
+    // Frames of no data are frames too, one at a time.
     response.extend(frame(DATA, 0, 1, b""));
-    response.extend(frame(DATA, PADDED, 1, &[2, 0, 0]));
     response.extend(frame(DATA, PADDED, 1, &[2, b'!', 0, 0]));
+    response.extend(frame(DATA, PADDED, 1, &[2, 0, 0]));
     response.extend(peer.headers(1, END_STREAM, &[("grpc-status", "0")]));
     let empty = || ClientEvent::Data {
       data: Body::default(),
@@ -1954,11 +2192,11 @@ mod tests {
             end_stream: false
           },
           empty(),
-          empty(),
           ClientEvent::Data {
             data: b"!".to_vec().into(),
             end_stream: false
           },
+          empty(),
           ClientEvent::Trailers(trailers),
         ]
       );
@@ -2427,7 +2665,41 @@ mod tests {
     let cases: Vec<Case> = vec![
       ("no status", vec![("x", "1")], 0),
       ("a bad status", vec![(":status", "2x0")], 0),
-      ("a status out of range", vec![(":status", "099")], 0),
+      ("a status of two digits", vec![(":status", "99")], 0),
+      ("a status of four digits", vec![(":status", "0200")], 0),
+      (
+        "an upper-case name",
+        vec![(":status", "200"), ("X-A", "1")],
+        0,
+      ),
+      ("an empty name", vec![(":status", "200"), ("", "1")], 0),
+      (
+        "two content-lengths",
+        vec![
+          (":status", "200"),
+          ("content-length", "0"),
+          ("content-length", "0"),
+        ],
+        0,
+      ),
+      (
+        "a content-length of an interim response",
+        vec![(":status", "100"), ("content-length", "0")],
+        0,
+      ),
+      (
+        "a content-length of a 204 other than 0",
+        vec![(":status", "204"), ("content-length", "00")],
+        0,
+      ),
+      (
+        "a bad header before more than the limit",
+        std::iter::once((":status", "200"))
+          .chain(std::iter::once(("Bad", "1")))
+          .chain(std::iter::repeat_n(("x", ""), 100))
+          .collect(),
+        0,
+      ),
       (
         "a request pseudo-header",
         vec![(":status", "200"), (":path", "/")],
@@ -2494,6 +2766,9 @@ mod tests {
     for (fields, flags) in [
       (vec![("x", "1")], 0),
       (vec![(":status", "200")], END_STREAM),
+      (vec![("X", "1")], END_STREAM),
+      // The response took no length, and the trailers give one the body is not.
+      (vec![("content-length", "5")], END_STREAM),
     ] {
       let (mut c, _) = started("GET", true, &[]);
       let mut peer = Peer::new();
@@ -2512,11 +2787,11 @@ mod tests {
       &peer.headers(
         1,
         END_STREAM,
-        &[(":status", "204"), ("content-length", "3")],
+        &[(":status", "304"), ("content-length", "3")],
       ),
       false,
     );
-    let mut final_headers = status("204");
+    let mut final_headers = status("304");
     final_headers.add(b"content-length", b"3");
     assert_eq!(
       events(&mut c),
@@ -2528,6 +2803,249 @@ mod tests {
         },
       ]
     );
+  }
+
+  /// A header block in a `HEADERS` frame and as many `CONTINUATION` frames as it takes.
+  fn split_block(stream: u32, flags: u8, block: &[u8]) -> Vec<u8> {
+    let chunks: Vec<&[u8]> = block.chunks(MAX_FRAME).collect();
+    let mut out = Vec::new();
+    for (i, chunk) in chunks.iter().enumerate() {
+      let end = if i + 1 == chunks.len() {
+        END_HEADERS
+      } else {
+        0
+      };
+      out.extend(
+        if i == 0 {
+          frame(HEADERS, flags | end, stream, chunk)
+        } else {
+          frame(CONTINUATION, end, stream, chunk)
+        },
+      );
+    }
+    out
+  }
+
+  /// Envoy's codec refuses a response of more than `max_headers_count` headers, the status and
+  /// each cookie counted, or whose names and values come to more than `max_header_list_size`
+  /// bytes: nghttp2 resets the stream with `INTERNAL_ERROR`, which the codec takes for a reset of
+  /// the peer's. Trailers are counted apart.
+  #[test]
+  fn headers_past_envoys_limits_reset_the_stream() {
+    let named = |prefix: &str, n: usize, value: &str| -> Vec<(String, String)> {
+      (0 .. n)
+        .map(|i| (format!("{prefix}{i:03}"), value.to_string()))
+        .collect()
+    };
+    let with = |extra: &[(&str, &str)]| -> Vec<(String, String)> {
+      extra
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+    };
+    let status = || with(&[(":status", "200")]);
+    type Fields = Vec<(String, String)>;
+    let cases: Vec<(&str, Fields, bool)> = vec![
+      ("a hundred", [status(), named("x", 99, "")].concat(), true),
+      (
+        "a hundred and one",
+        [status(), named("x", 100, "")].concat(),
+        false,
+      ),
+      (
+        "two cookies past a hundred",
+        [
+          status(),
+          named("x", 98, ""),
+          with(&[("cookie", "a"), ("cookie", "b")]),
+        ]
+        .concat(),
+        false,
+      ),
+      (
+        "an inline header twice, joined",
+        [
+          status(),
+          named("x", 98, ""),
+          with(&[("content-type", "a"), ("content-type", "b")]),
+        ]
+        .concat(),
+        true,
+      ),
+      (
+        "bytes under the limit that HPACK's overhead would put over",
+        [status(), named("x", 50, &"a".repeat(1197))].concat(),
+        true,
+      ),
+      (
+        "bytes at the limit",
+        [status(), with(&[("x", &"a".repeat(60 * 1024 - 11))])].concat(),
+        true,
+      ),
+      (
+        "bytes past the limit",
+        [status(), with(&[("x", &"a".repeat(60 * 1024 - 10))])].concat(),
+        false,
+      ),
+    ];
+    for (name, fields, taken) in cases {
+      let (mut c, _) = started("GET", true, &[]);
+      let fields: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+      let block = Peer::new().block(&fields);
+      c.dispatch(&split_block(1, END_STREAM, &block), false);
+      let events = events(&mut c);
+      if taken {
+        assert!(
+          matches!(events[..], [ClientEvent::Headers { .. }]),
+          "{name}: {events:?}"
+        );
+      } else {
+        assert_eq!(
+          events,
+          [ClientEvent::Error(CodecError::RemoteReset)],
+          "{name}"
+        );
+        assert_eq!(
+          rst(&c.take_output().into_vec()),
+          Some((1, INTERNAL_ERROR)),
+          "{name}"
+        );
+        assert!(c.reset_sent(), "{name}");
+      }
+    }
+    for (n, taken) in [(100, true), (101, false)] {
+      let (mut c, _) = started("GET", true, &[]);
+      let mut peer = Peer::new();
+      c.dispatch(
+        &peer.headers(
+          1,
+          0,
+          &[status(), named("x", 99, "")]
+            .concat()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect::<Vec<_>>(),
+        ),
+        false,
+      );
+      let trailers = named("t", n, "");
+      let trailers: Vec<(&str, &str)> = trailers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+      c.dispatch(&peer.headers(1, END_STREAM, &trailers), false);
+      let events = events(&mut c);
+      assert_eq!(
+        matches!(events[1 ..], [ClientEvent::Trailers(_)]),
+        taken,
+        "{n} trailers: {events:?}"
+      );
+    }
+  }
+
+  /// Headers are kept as Envoy's codec keeps them: the cookies joined last, the inline headers
+  /// joined after `,`, and the length of nothing of a `204` taken out. A status nghttp2 reads as
+  /// three digits is a final one under 100 too, and trailers may give the length the body was.
+  #[test]
+  fn headers_are_kept_as_envoys_codec_keeps_them() {
+    let (mut c, _) = started("GET", true, &[]);
+    c.dispatch(
+      &Peer::new().headers(
+        1,
+        END_STREAM,
+        &[
+          (":status", "200"),
+          ("cookie", "a"),
+          ("cache-control", "x"),
+          ("x", "1"),
+          ("cookie", "b"),
+          ("cache-control", "y"),
+        ],
+      ),
+      false,
+    );
+    let mut want = status("200");
+    want.add(b"cache-control", b"x,y");
+    want.add(b"x", b"1");
+    want.add(b"cookie", b"a; b");
+    assert_eq!(
+      events(&mut c),
+      [ClientEvent::Headers {
+        headers: want,
+        end_stream: true
+      }]
+    );
+    for (code, cl) in [("204", Some("0")), ("000", None), ("099", None)] {
+      let (mut c, _) = started("GET", true, &[]);
+      let mut fields = vec![(":status", code)];
+      fields.extend(cl.map(|v| ("content-length", v)));
+      c.dispatch(&Peer::new().headers(1, END_STREAM, &fields), false);
+      assert_eq!(
+        events(&mut c),
+        [ClientEvent::Headers {
+          headers: status(code),
+          end_stream: true
+        }],
+        "{code}"
+      );
+    }
+    let (mut c, _) = started("GET", true, &[]);
+    let mut peer = Peer::new();
+    c.dispatch(&peer.headers(1, 0, &[(":status", "200")]), false);
+    c.dispatch(&frame(DATA, 0, 1, b"hi"), false);
+    c.dispatch(
+      &peer.headers(1, END_STREAM, &[("content-length", "2")]),
+      false,
+    );
+    assert!(matches!(
+      events(&mut c)[..],
+      [_, ClientEvent::Data { .. }, ClientEvent::Trailers(_)]
+    ));
+  }
+
+  /// What Envoy's `ProtocolConstraints` take of the peer: two frames of headers or data in a
+  /// row with nothing in them and no end, more `PRIORITY` frames than a hundred a stream and a
+  /// hundred more, or more `WINDOW_UPDATE` frames than it allows, end the connection.
+  #[test]
+  fn floods_of_frames_end_the_connection() {
+    let mut peer = Peer::new();
+    let headers = peer.headers(1, 0, &[(":status", "200")]);
+    let cases: Vec<(&str, Vec<Vec<u8>>)> = vec![
+      (
+        "empty data",
+        vec![frame(DATA, 0, 1, b""), frame(DATA, 0, 1, b"")],
+      ),
+      (
+        "empty padded data",
+        vec![frame(DATA, 0, 1, b""), frame(DATA, PADDED, 1, &[1, 0])],
+      ),
+      (
+        "priority",
+        vec![frame(PRIORITY, 0, 3, &[0, 0, 0, 0, 16]); 201],
+      ),
+      (
+        "window updates",
+        vec![frame(WINDOW_UPDATE, 0, 0, &1u32.to_be_bytes()); 8],
+      ),
+    ];
+    for (name, frames) in cases {
+      let (mut c, _) = started("GET", true, &[]);
+      c.dispatch(&headers, false);
+      let (last, taken) = frames.split_last().unwrap();
+      c.dispatch(&taken.concat(), false);
+      assert!(
+        !events(&mut c)
+          .iter()
+          .any(|e| matches!(e, ClientEvent::Error(_))),
+        "{name}: before the last"
+      );
+      c.dispatch(last, false);
+      assert_eq!(events(&mut c), [BAD], "{name}");
+      assert!(!c.reusable(), "{name}");
+    }
   }
 
   #[test]

@@ -448,6 +448,59 @@ pub(crate) fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
           let headers = [("content-type", "application/grpc"), ("grpc-status", "5")];
           let _ = respond.send_response(response(200, &headers), true);
         },
+        "/repeated" => {
+          let headers = [
+            ("cookie", "a"),
+            ("cache-control", "x"),
+            ("x", "1"),
+            ("cookie", "b"),
+            ("cache-control", "y"),
+            ("content-length", "2"),
+          ];
+          if let Ok(mut send) = respond.send_response(response(200, &headers), false) {
+            let _ = send.send_data(Bytes::from_static(b"ok"), true);
+            sending.push(send);
+          }
+        },
+        "/204-with-a-length" => {
+          let _ = respond.send_response(response(204, &[("content-length", "0")]), true);
+        },
+        // `/headers/<n>`: `n` headers, its length among them; `/header-bytes/<n>`: a header of
+        // `n` bytes and its length; `/trailers/<n>`: `n` trailers.
+        p if p.starts_with("/headers/")
+          || p.starts_with("/header-bytes/")
+          || p.starts_with("/trailers/") =>
+        {
+          let (kind, n) = p[1 ..].split_once('/').unwrap();
+          let n: usize = n.parse().unwrap_or(0);
+          let names: Vec<String> = (0 .. n).map(|i| format!("x{i:03}")).collect();
+          let long = "a".repeat(n);
+          let mut headers: Vec<(&str, &str)> = match kind {
+            "headers" => names[.. n.saturating_sub(1)]
+              .iter()
+              .map(|k| (k.as_str(), ""))
+              .collect(),
+            "header-bytes" => vec![("x", long.as_str())],
+            _ => Vec::new(),
+          };
+          if kind != "trailers" {
+            headers.push(("content-length", "2"));
+          }
+          if let Ok(mut send) = respond.send_response(response(200, &headers), false) {
+            let _ = send.send_data(Bytes::from_static(b"ok"), kind != "trailers");
+            if kind == "trailers" {
+              let mut t = http::HeaderMap::new();
+              for k in &names {
+                t.append(
+                  http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                  http::HeaderValue::from_static(""),
+                );
+              }
+              let _ = send.send_trailers(t);
+            }
+            sending.push(send);
+          }
+        },
         "/reset-after-headers" | "/close" => {
           let _ = respond.send_response(response(200, &[("content-length", "10")]), false);
           if path == "/close" {

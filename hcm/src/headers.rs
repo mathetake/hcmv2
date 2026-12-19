@@ -490,7 +490,21 @@ impl HeaderMap {
   /// [`HeaderMap::add_request_header`], telling what Envoy's `HeaderMapImpl::byteSize` grows by
   /// for it: the name and the value, or what the value adds to the one it joins.
   pub fn add_request_header_sized(&mut self, key: &[u8], value: &[u8]) -> usize {
-    if !INLINE_REQUEST.has(key) {
+    self.add_sized(INLINE_REQUEST.has(key), key, value)
+  }
+
+  /// [`HeaderMap::add_response_header`], telling what Envoy's `byteSize` grows by for it.
+  pub fn add_response_header_sized(&mut self, key: &[u8], value: &[u8]) -> usize {
+    self.add_sized(INLINE_RESPONSE.has(key), key, value)
+  }
+
+  /// [`HeaderMap::add_response_trailer`], telling what Envoy's `byteSize` grows by for it.
+  pub fn add_response_trailer_sized(&mut self, key: &[u8], value: &[u8]) -> usize {
+    self.add_sized(is_inline(&["grpc-message", "grpc-status"], key), key, value)
+  }
+
+  fn add_sized(&mut self, inline: bool, key: &[u8], value: &[u8]) -> usize {
+    if !inline {
       self.add(key, value);
       return key.len() + value.len();
     }

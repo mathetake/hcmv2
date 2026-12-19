@@ -5390,6 +5390,23 @@ fn upstream_http2_cases() -> Vec<Case> {
       )],
     ),
     ("h2up_no_content", vec![h1("/204")]),
+    (
+      "h2up_no_content_with_a_length",
+      vec![h1("/204-with-a-length")],
+    ),
+    ("h2up_repeated_headers", vec![h1("/repeated")]),
+    ("h2up_a_hundred_headers", vec![h1("/headers/99")]),
+    ("h2up_too_many_headers", vec![h1("/headers/100")]),
+    (
+      "h2up_header_bytes_at_the_limit",
+      vec![h1("/header-bytes/61414")],
+    ),
+    (
+      "h2up_header_bytes_past_the_limit",
+      vec![h1("/header-bytes/61415")],
+    ),
+    ("h2up_a_hundred_trailers", vec![h1("/trailers/100")]),
+    ("h2up_too_many_trailers", vec![h1("/trailers/101")]),
     ("h2up_early_hints", vec![h1("/103")]),
     ("h2up_big", vec![h1("/big")]),
     ("h2up_reset", vec![h1("/reset")]),
