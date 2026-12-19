@@ -13931,6 +13931,14 @@ fn http2_odd_frame_cases() -> Vec<Case> {
       cut
     }),
     after(
+      "h2_odd_frame_headers_size_update_after_a_header_cut_short",
+      {
+        let mut cut = f(1, 0x5, 5, &[0x82, 0x3f, 0x01]);
+        cut.truncate(9 + 2);
+        cut
+      },
+    ),
+    after(
       "h2_odd_frame_push_promise_cut_short",
       f(5, 0x4, 1, &[0, 0, 0, 2, 0x82, 0x86, 0x84])[.. 9 + 4].to_vec(),
     ),

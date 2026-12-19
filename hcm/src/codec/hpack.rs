@@ -460,10 +460,11 @@ impl Decoder {
       self.table.insert(entry);
       *headers = true;
     } else if b & 0x20 != 0 {
-      let size = read_int(block, at, 5, self.limit)?;
+      // nghttp2 fails one after a header at its first byte.
       if *headers {
         return Err(Unread::Bad);
       }
+      let size = read_int(block, at, 5, self.limit)?;
       self.table.resize(size);
       self.owed = false;
     } else {
@@ -1803,6 +1804,8 @@ mod tests {
     // A table size update is the block's first, in whatever piece.
     assert_eq!(read(&mut d, &[0x20], &mut false), Ok(1));
     assert_eq!(read(&mut d, &[0x20], &mut true), Err(HpackError));
+    // One that comes later fails at its first byte.
+    assert_eq!(read(&mut d, &[0x3f], &mut true), Err(HpackError));
     // An integer that never ends is short until it is too long.
     assert_eq!(read(&mut d, &[0x0f, 0x80, 0x80], &mut false), Ok(0));
     assert_eq!(
