@@ -351,6 +351,30 @@ fn thousands_of_policies_of_every_kind_match_as_one_by_one() {
   }
 }
 
+/// Many small sets of policies, just over the number an index starts at, each against a few
+/// hundred requests: `INDEX_SEEDS` of them (300).
+#[test]
+fn small_sets_of_many_seeds_match_as_one_by_one() {
+  let seeds: u64 = std::env::var("INDEX_SEEDS")
+    .ok()
+    .and_then(|s| s.parse().ok())
+    .unwrap_or(300);
+  for seed in 1 ..= seeds {
+    let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let n = MIN_POLICIES + random.below(57);
+    let engine = engine((0 .. n).map(|_| any_policy(&mut random)));
+    for k in 0 .. 300 {
+      let cb = any_stream(&mut random);
+      let expected = one_by_one(&engine, &cb);
+      assert_eq!(
+        found(&engine, &cb).0,
+        expected,
+        "request {k} of seed {seed} ({n} policies)"
+      );
+    }
+  }
+}
+
 #[test]
 fn a_request_is_tried_against_few_of_ten_thousand_policies() {
   // Every policy needs the method, and each a user of its own: the user tells them apart.
