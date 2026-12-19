@@ -651,6 +651,8 @@ pub struct Connection {
   objects: crate::filter_state::ConnectionObjects,
   /// How many streams the connection made.
   streams_made: std::cell::Cell<u64>,
+  /// The device the user agent stats count the connection under.
+  user_agent: Arc<crate::user_agent::UserAgent>,
   /// What each stream's info reads time and randomness through.
   numbers: [crate::stream::Numbers; 3],
   codec: DownstreamCodec,
@@ -887,6 +889,7 @@ impl Connection {
       shared,
       objects: Default::default(),
       streams_made: std::cell::Cell::new(0),
+      user_agent: Default::default(),
       codec,
       connection_request: None,
       reset_code: Default::default(),
@@ -1035,6 +1038,11 @@ impl Connection {
   /// watermark as the stream opens.
   pub fn set_downstream_above(&mut self, above: bool) {
     self.downstream_above = above;
+  }
+
+  /// The device of the multiplexed connection this one is a stream of.
+  pub fn set_user_agent(&mut self, user_agent: Arc<crate::user_agent::UserAgent>) {
+    self.user_agent = user_agent;
   }
 
   pub fn set_buffer_limit(&mut self, limit: u32) {
@@ -2469,6 +2477,7 @@ impl Connection {
       if self.stream.is_some() || self.stream_begun {
         stats.inc(Stat::DownstreamCxDestroyRemoteActiveRq);
         stats.inc(Stat::DownstreamCxDestroyActiveRq);
+        self.user_agent.on_destroy_with_active_streams(stats);
       }
     }
     self.on_close()
@@ -2548,6 +2557,9 @@ impl Connection {
     if let Some(began) = self.began {
       let nanos = self.shared.env.monotonic_nanos().saturating_sub(began);
       stats.record(Stat::DownstreamCxLengthMs, nanos / 1_000_000);
+      self
+        .user_agent
+        .on_connection_length(stats, nanos / 1_000_000);
     }
   }
 
@@ -3485,6 +3497,9 @@ impl Connection {
       }
       headers.remove(b"expect");
     }
+    self
+      .user_agent
+      .on_request(&headers, &self.shared.settings.stats);
     if let Some((status, details)) = early_rejection(&headers) {
       if details == "absolute_path_rejected" {
         self
@@ -8348,6 +8363,66 @@ mod tests {
     assert_eq!(stats.get("downstream_rq_total"), Some(&1));
     assert_eq!(stats.get("downstream_rq_completed"), None);
     assert_eq!(stats.get("downstream_rq_active"), None);
+  }
+
+  /// The user agent stats of a connection whose requests have `user_agents`, each answered, and
+  /// then one more whose response is still to come as the client closes the connection.
+  fn user_agent_stats(user_agents: &[&str]) -> std::collections::BTreeMap<&'static str, i64> {
+    let (mut c, _) =
+      connection_with_settings(Behavior::Pass, route_to("backend"), stats_settings());
+    let mut stats = stats_of(&mut c, |c| {
+      c.start();
+      for (i, ua) in user_agents.iter().enumerate() {
+        let request = format!("GET / HTTP/1.1\r\nhost: h\r\nuser-agent: {ua}\r\n\r\n");
+        if i + 1 == user_agents.len() {
+          c.on_downstream_data(request.as_bytes(), false);
+        } else {
+          send(c, request.as_bytes(), i as u64 + 1);
+          c.on_upstream_data(i as u64 + 1, OK, false);
+        }
+      }
+      c.on_close_event(false);
+    });
+    stats.retain(|name, _| name.starts_with("user_agent."));
+    stats
+  }
+
+  #[test]
+  fn user_agent_stats_count_the_connections_of_ios_and_android_devices() {
+    let of = |device: &str, counts: [i64; 4]| -> std::collections::BTreeMap<&'static str, i64> {
+      [
+        ("downstream_cx_destroy_remote_active_rq", counts[0]),
+        ("downstream_cx_length_ms", counts[1]),
+        ("downstream_cx_total", counts[2]),
+        ("downstream_rq_total", counts[3]),
+      ]
+      .into_iter()
+      .filter(|(_, n)| *n > 0)
+      .map(|(name, n)| {
+        let name: &'static str = Stat::ALL
+          .iter()
+          .map(|s| s.name())
+          .find(|s| *s == format!("user_agent.{device}.{name}"))
+          .unwrap();
+        (name, n)
+      })
+      .collect()
+    };
+    assert_eq!(
+      user_agent_stats(&["App/1 (iOS 17.2)", "x", "y"]),
+      of("ios", [1, 1, 1, 3])
+    );
+    assert_eq!(
+      user_agent_stats(&["okhttp android", "App/1 (iOS 17.2)"]),
+      of("android", [1, 1, 1, 2])
+    );
+    // The first request names the device, and the names are matched as they are spelled.
+    assert_eq!(user_agent_stats(&["curl", "App (iOS)"]), of("ios", [0; 4]));
+    assert_eq!(
+      user_agent_stats(&["Mozilla/5.0 (Linux; Android 14)", "IOS"]),
+      of("ios", [0; 4])
+    );
+    assert_eq!(user_agent_stats(&[""]), of("ios", [0; 4]));
   }
 
   #[test]
@@ -18134,6 +18209,31 @@ mod tests {
     }
 
     #[test]
+    fn a_request_shed_under_overload_names_no_device() {
+      let (mut c, _) = with_overload(Overload::default());
+      let stats = stats_with(&mut overloaded(STOP_ACCEPTING_REQUESTS, 1.0), &mut c, |c| {
+        c.start();
+        c.on_downstream_data(
+          b"GET / HTTP/1.1\r\nhost: h\r\nuser-agent: iOS\r\n\r\n",
+          false,
+        );
+      });
+      assert_eq!(stats.get("downstream_rq_overload_close"), Some(&1));
+      assert_eq!(c.user_agent.device(), None);
+      // Without the overload, the same request names the device.
+      let (mut c, _) = with_overload(Overload::default());
+      let stats = stats_with(&mut overloaded(STOP_ACCEPTING_REQUESTS, 0.0), &mut c, |c| {
+        c.start();
+        c.on_downstream_data(
+          b"GET / HTTP/1.1\r\nhost: h\r\nuser-agent: iOS\r\n\r\n",
+          false,
+        );
+      });
+      assert_eq!(stats.get("downstream_rq_overload_close"), None);
+      assert_eq!(c.user_agent.device(), Some(crate::user_agent::Device::Ios));
+    }
+
+    #[test]
     fn a_request_gets_a_503_without_filters_while_envoy_stops_accepting_requests() {
       let (mut c, log) = with_overload(Overload::default());
       let (t, stats) = request(&mut c, &mut overloaded(STOP_ACCEPTING_REQUESTS, 1.0));
@@ -21341,6 +21441,52 @@ mod tests {
         .map(|(id, _)| Stat::ALL[*id].name())
         .collect();
       assert!(names.contains(&"downstream_cx_protocol_error"), "{names:?}");
+    }
+
+    #[test]
+    fn the_first_stream_names_the_device_of_an_http2_connection() {
+      let (mut c, _) = manager_with(
+        vec![Behavior::Pass],
+        route_to("backend"),
+        Settings {
+          stats: Stats::indexed(),
+          ..http2_settings()
+        },
+      );
+      let mut client = TestClient::new();
+      let mut d = crate::downstream::tests::FakeConnection::default();
+      let with_agent = |agent: &str| {
+        http::Request::builder()
+          .uri("http://h/")
+          .header("user-agent", agent)
+          .body(())
+          .unwrap()
+      };
+      crate::downstream::scoped(&mut d, || {
+        c.start();
+        let _kept = client.request(with_agent("App (iOS 17)"), true);
+        exchange(&mut c, &mut client);
+        c.on_upstream_ready(S1);
+        let a = c.on_upstream_data(S1, OK, false);
+        deliver(a, &mut client);
+        let _kept = client.request(with_agent("android"), true);
+        exchange(&mut c, &mut client);
+        c.on_close_event(false);
+        c.on_close();
+      });
+      let mut stats = tally(&mut d);
+      stats.retain(|name, _| name.starts_with("user_agent."));
+      assert_eq!(
+        stats,
+        [
+          ("user_agent.ios.downstream_cx_destroy_remote_active_rq", 1),
+          ("user_agent.ios.downstream_cx_length_ms", 1),
+          ("user_agent.ios.downstream_cx_total", 1),
+          ("user_agent.ios.downstream_rq_total", 2),
+        ]
+        .into_iter()
+        .collect()
+      );
     }
 
     #[test]

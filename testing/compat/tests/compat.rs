@@ -1929,6 +1929,24 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
         "Host: example.com\r\nx-cluster: nope\r\n",
       )],
     ),
+    // The first request of each connection names its device for the user agent stats, which the
+    // listener's connections share, so they are steps of one case.
+    (
+      "user_agents",
+      vec![
+        req("/", "Host: example.com\r\nUser-Agent: App/1 (iOS 17.2)\r\n").alone(),
+        req("/", "Host: example.com\r\nUser-Agent: android\r\n"),
+        req("/", host),
+        req("/", "Host: example.com\r\nUser-Agent: okhttp/4 android\r\n").alone(),
+        req("/", host),
+        req("/", "Host: example.com\r\nUser-Agent: Linux; Android 14\r\n").alone(),
+        req("/", "Host: example.com\r\nUser-Agent: IOS\r\n"),
+        req("/", host).alone(),
+        req("/", "Host: example.com\r\nUser-Agent: iOS\r\n"),
+        Step::h2(vec![H2Request::get("/").header("user-agent", "App (iOS)")]).alone(),
+        Step::h2(vec![H2Request::get("/").header("user-agent", "android")]),
+      ],
+    ),
   ]
 }
 

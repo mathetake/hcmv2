@@ -68,6 +68,7 @@ pub mod timers;
 pub mod tracing;
 pub mod typed_struct;
 pub mod upgrade;
+pub mod user_agent;
 mod validation;
 pub mod x509;
 

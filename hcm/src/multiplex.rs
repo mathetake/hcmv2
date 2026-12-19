@@ -163,6 +163,8 @@ pub struct Http2Connection {
   /// The filter events of every stream, which wake the worker as the connection handed over set.
   events: Arc<crate::scheduler::FilterEvents>,
   began: Option<u64>,
+  /// The device the user agent stats count the connection under, which its streams name.
+  user_agent: Arc<crate::user_agent::UserAgent>,
   timers: Vec<(Timer, u64)>,
   next_token: u64,
   requests: u32,
@@ -237,6 +239,7 @@ impl Http2Connection {
       buffer_limit: handed_over.buffer_limit,
       events: handed_over.events,
       began: handed_over.began,
+      user_agent: Default::default(),
       timers: Vec::new(),
       next_token: handed_over.next_token,
       requests: 0,
@@ -655,6 +658,7 @@ impl Http2Connection {
       if self.active_streams() > 0 {
         stats.inc(Stat::DownstreamCxDestroyRemoteActiveRq);
         stats.inc(Stat::DownstreamCxDestroyActiveRq);
+        self.user_agent.on_destroy_with_active_streams(stats);
       }
     }
     self.on_close()
@@ -700,6 +704,9 @@ impl Http2Connection {
     if let Some(began) = self.began {
       let nanos = self.shared.env.monotonic_nanos().saturating_sub(began);
       stats.record(Stat::DownstreamCxLengthMs, nanos / 1_000_000);
+      self
+        .user_agent
+        .on_connection_length(stats, nanos / 1_000_000);
     }
   }
 
@@ -925,6 +932,7 @@ impl Http2Connection {
     // the connection's.
     connection.set_buffer_limit(self.shared.settings.http2.initial_stream_window_size);
     connection.set_downstream_above(self.downstream_above);
+    connection.set_user_agent(self.user_agent.clone());
     if self.draining {
       connection.set_connection_draining();
     }
