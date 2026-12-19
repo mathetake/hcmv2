@@ -9335,6 +9335,8 @@ fn adaptive_concurrency_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let fixed = "{fixed_value: 0.01s}";
   // A slow request and one after it at once, over the limit of 1.
   let both = || Step::h2(vec![H2Request::get("/slow"), H2Request::get("/")]);
+  // The same, for a filter that lets both through: the backend gets them in either order.
+  let both_alike = || Step::h2(vec![H2Request::get("/slow"), H2Request::get("/slow")]);
   let get = |path: &str| req(path, "Host: example.com\r\n");
   let additions = |filters: String, runtime: &'static str| Additions {
     filters: filters.leak(),
@@ -9362,7 +9364,10 @@ fn adaptive_concurrency_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     ),
     (
       additions(filter(fixed, ""), "{aconc.on: false}"),
-      vec![("adaptive_concurrency_turned_off_by_runtime", vec![both()])],
+      vec![(
+        "adaptive_concurrency_turned_off_by_runtime",
+        vec![both_alike()],
+      )],
     ),
     (
       additions(

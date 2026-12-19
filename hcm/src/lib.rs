@@ -560,7 +560,9 @@ impl HcmConfig {
   fn filter(&self) -> HcmFilter {
     let mut connection = multiplex::ConnectionManager::new(self.shared.clone());
     connection.recycle_actions(action_buffer());
-    HcmFilter {
+    let reentered = Reentries::default();
+    let state = FilterState {
+      reentered: reentered.clone(),
       connection,
       spare_actions: action_buffer(),
       delayed_close_timeout: self.delayed_close_timeout,
@@ -581,6 +583,10 @@ impl HcmConfig {
       started: false,
       drain_pending: false,
       upstream_local: LastAddress::default(),
+    };
+    HcmFilter {
+      state: std::cell::RefCell::new(state),
+      reentered,
     }
   }
 }
@@ -727,7 +733,40 @@ fn keep_action_buffer(mut actions: Vec<Action>) {
   let _ = ACTION_BUFFERS.try_with(|s| s.keep(actions));
 }
 
+/// The network filter: the connection's state, which every hook of the filter changes, and the
+/// hooks Envoy runs while another hook has it.
+///
+/// Envoy can run a hook of the filter from inside a call the filter makes to it: closing the
+/// connection raises its close event, a write runs the write filters and can cross the
+/// watermarks, and an upstream call can do the same for that connection. Such a hook finds the
+/// state in use. It is put in `reentered`, and the hook that has the state runs it when the call
+/// returns, as the call would have, or, for a read, once that hook is done with the read before.
 struct HcmFilter {
+  state: std::cell::RefCell<FilterState>,
+  reentered: Reentries,
+}
+
+/// The hooks that ran while the filter's state was in use, shared by the filter and its state.
+type Reentries = std::rc::Rc<std::cell::RefCell<VecDeque<Reentered>>>;
+
+/// A hook that ran while the filter's state was in use, with what it was given, owned.
+enum Reentered {
+  Read(bool),
+  Event(abi::envoy_dynamic_module_type_network_connection_event),
+  Watermark(bool),
+  Drain,
+  Scheduled(u64),
+  Timer,
+  UpstreamReady(u64),
+  UpstreamFailure(u64, FailureReason, Vec<u8>),
+  UpstreamData(u64, Vec<u8>, bool),
+  UpstreamWatermark(u64, bool),
+  UpstreamClose(u64),
+}
+
+struct FilterState {
+  /// [`HcmFilter::reentered`].
+  reentered: Reentries,
   connection: multiplex::ConnectionManager,
   /// A buffer of actions that were carried out, for the connection's next ones.
   spare_actions: Vec<Action>,
@@ -772,7 +811,7 @@ struct HcmFilter {
   upstream_local: LastAddress,
 }
 
-impl Drop for HcmFilter {
+impl Drop for FilterState {
   fn drop(&mut self) {
     keep_action_buffer(std::mem::take(&mut self.spare_actions));
     keep_action_buffer(self.connection.take_action_buffer());
@@ -792,7 +831,7 @@ impl Drop for HcmFilter {
   }
 }
 
-impl HcmFilter {
+impl FilterState {
   /// `onDrain`: the connection drains on its own late in the drain sequence, if nothing drained
   /// it before.
   fn drain<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF) {
@@ -853,7 +892,7 @@ impl HcmFilter {
     self.read_downstream::<_, MANY_READ_CHUNKS>(envoy, &spans, end_stream);
   }
 
-  /// [`HcmFilter::read_many_downstream`] of an upstream read.
+  /// [`FilterState::read_many_downstream`] of an upstream read.
   #[cold]
   #[inline(never)]
   fn read_many_upstream<ENF: EnvoyNetworkFilter>(
@@ -924,7 +963,7 @@ impl<S: EnvoyNetworkFilterScheduler> Wake for SchedulerWaker<S> {
 type DataStatus = abi::envoy_dynamic_module_type_on_network_filter_data_status;
 type FailureReason = abi::envoy_dynamic_module_type_network_filter_upstream_failure_reason;
 
-impl HcmFilter {
+impl FilterState {
   fn local_id(&self, envoy_id: u64) -> Option<UpstreamId> {
     self.by_envoy.get(&envoy_id).copied()
   }
@@ -1159,6 +1198,27 @@ impl HcmFilter {
       .recycle_actions(std::mem::take(&mut self.spare_actions));
     let mut queue = VecDeque::from(actions);
     while let Some(action) = queue.pop_front() {
+      self.run_action(envoy, action, &mut queue);
+      // What Envoy ran inside the call runs now, before the actions after it.
+      if !self.reentered.borrow().is_empty() {
+        self.run_reentered(envoy, false);
+      }
+    }
+    self.spare_actions = Vec::from(queue);
+    if self.waker.is_none() && self.connection.wants_waker() {
+      let waker = self.waker(envoy);
+      self.connection.set_waker(waker);
+    }
+  }
+
+  /// Carries out `action`, with the actions it leads to put at the front of `queue`.
+  fn run_action<ENF: EnvoyNetworkFilter>(
+    &mut self,
+    envoy: &mut ENF,
+    action: Action,
+    queue: &mut VecDeque<Action>,
+  ) {
+    {
       let follow_up = match action {
         Action::UpstreamConnect {
           id,
@@ -1355,13 +1415,8 @@ impl HcmFilter {
           vec![]
         },
       };
-      let spent = crate::follow_up(&mut queue, follow_up);
+      let spent = crate::follow_up(queue, follow_up);
       self.connection.recycle_actions(spent);
-    }
-    self.spare_actions = Vec::from(queue);
-    if self.waker.is_none() && self.connection.wants_waker() {
-      let waker = self.waker(envoy);
-      self.connection.set_waker(waker);
     }
   }
 }
@@ -1547,8 +1602,8 @@ fn ip_port(ip: &[u8], port: u32) -> Option<std::net::SocketAddr> {
   Some(std::net::SocketAddr::new(ip, u16::try_from(port).ok()?))
 }
 
-impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
-  fn on_new_connection(&mut self, envoy: &mut ENF) -> DataStatus {
+impl FilterState {
+  fn on_new_connection<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF) {
     envoy.set_delayed_close_timeout(self.delayed_close_timeout);
     if self.add_proxy_protocol_connection_state {
       envoy.add_proxy_protocol_connection_state();
@@ -1580,10 +1635,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     if self.drain_pending {
       self.drain(envoy);
     }
-    DataStatus::StopIteration
   }
 
-  fn on_read(&mut self, envoy: &mut ENF, _: usize, end_stream: bool) -> DataStatus {
+  fn on_read<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, end_stream: bool) {
     if !std::mem::replace(&mut self.handshake_read, true) {
       self.read_handshake(envoy);
     }
@@ -1595,14 +1649,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
       },
       None => self.read_many_downstream(envoy, end_stream),
     }
-    DataStatus::StopIteration
   }
 
-  fn on_write(&mut self, _: &mut ENF, _: usize, _: bool) -> DataStatus {
-    DataStatus::Continue
-  }
-
-  fn on_event(
+  fn on_event<ENF: EnvoyNetworkFilter>(
     &mut self,
     envoy: &mut ENF,
     event: abi::envoy_dynamic_module_type_network_connection_event,
@@ -1618,7 +1667,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     }
   }
 
-  fn on_upstream_ready(&mut self, envoy: &mut ENF, connection_id: u64) {
+  fn on_upstream_ready<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, connection_id: u64) {
     if let Some(id) = self.local_id(connection_id) {
       let connect = self
         .pending_connects
@@ -1651,17 +1700,17 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     }
   }
 
-  fn on_upstream_failure(
+  fn on_upstream_failure<ENF: EnvoyNetworkFilter>(
     &mut self,
     envoy: &mut ENF,
     connection_id: u64,
     reason: FailureReason,
-    transport_failure_reason: EnvoyBuffer,
+    transport_failure_reason: &[u8],
   ) {
     if let Some(id) = self.local_id(connection_id) {
       self.forget(id);
       self.ended = Some((id, connection_id));
-      let transport = String::from_utf8_lossy(transport_failure_reason.as_slice()).into_owned();
+      let transport = String::from_utf8_lossy(transport_failure_reason).into_owned();
       let actions = scoped(envoy, &self.upstreams, self.handed, || {
         self
           .connection
@@ -1672,7 +1721,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     }
   }
 
-  fn on_upstream_data(
+  fn on_upstream_data<ENF: EnvoyNetworkFilter>(
     &mut self,
     envoy: &mut ENF,
     connection_id: u64,
@@ -1688,21 +1737,32 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     }
   }
 
-  fn on_above_write_buffer_high_watermark(&mut self, envoy: &mut ENF) {
+  /// [`FilterState::on_upstream_data`] of bytes that are not Envoy's to lend.
+  fn on_upstream_bytes<ENF: EnvoyNetworkFilter>(
+    &mut self,
+    envoy: &mut ENF,
+    connection_id: u64,
+    data: &[u8],
+    end_stream: bool,
+  ) {
+    if let Some(id) = self.local_id(connection_id) {
+      let connection = &mut self.connection;
+      let actions = scoped(envoy, &self.upstreams, self.handed, || {
+        connection.on_upstream_reads(id, &[data], end_stream)
+      });
+      self.run(envoy, actions);
+    }
+  }
+
+  /// The downstream write buffer went over its high watermark, or `above` false, below its low.
+  fn on_watermark<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, above: bool) {
     let actions = scoped(envoy, &self.upstreams, self.handed, || {
-      self.connection.on_downstream_watermark(true)
+      self.connection.on_downstream_watermark(above)
     });
     self.run(envoy, actions);
   }
 
-  fn on_below_write_buffer_low_watermark(&mut self, envoy: &mut ENF) {
-    let actions = scoped(envoy, &self.upstreams, self.handed, || {
-      self.connection.on_downstream_watermark(false)
-    });
-    self.run(envoy, actions);
-  }
-
-  fn on_drain(&mut self, envoy: &mut ENF) {
+  fn on_drain<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF) {
     if self.started {
       self.drain(envoy);
     } else {
@@ -1710,30 +1770,22 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     }
   }
 
-  fn on_upstream_above_write_buffer_high_watermark(&mut self, envoy: &mut ENF, connection_id: u64) {
-    if let Some(id) = self.local_id(connection_id) {
-      let actions = scoped(envoy, &self.upstreams, self.handed, || {
-        self.connection.on_upstream_watermark(id, true)
-      });
-      self.run(envoy, actions);
-    }
-  }
-
-  fn on_upstream_below_write_buffer_low_watermark(&mut self, envoy: &mut ENF, connection_id: u64) {
-    if let Some(id) = self.local_id(connection_id) {
-      let actions = scoped(envoy, &self.upstreams, self.handed, || {
-        self.connection.on_upstream_watermark(id, false)
-      });
-      self.run(envoy, actions);
-    }
-  }
-
-  fn on_upstream_close(
+  /// [`FilterState::on_watermark`] of an upstream connection's write buffer.
+  fn on_upstream_watermark<ENF: EnvoyNetworkFilter>(
     &mut self,
     envoy: &mut ENF,
     connection_id: u64,
-    _event: abi::envoy_dynamic_module_type_network_connection_event,
+    above: bool,
   ) {
+    if let Some(id) = self.local_id(connection_id) {
+      let actions = scoped(envoy, &self.upstreams, self.handed, || {
+        self.connection.on_upstream_watermark(id, above)
+      });
+      self.run(envoy, actions);
+    }
+  }
+
+  fn on_upstream_close<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, connection_id: u64) {
     if let Some(id) = self.local_id(connection_id) {
       self.forget(id);
       self.ended = Some((id, connection_id));
@@ -1745,7 +1797,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     }
   }
 
-  fn on_scheduled(&mut self, envoy: &mut ENF, event_id: u64) {
+  fn on_scheduled<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, event_id: u64) {
     if event_id == FILTER_EVENTS {
       let actions = scoped(envoy, &self.upstreams, self.handed, || {
         self.connection.on_filter_events()
@@ -1754,7 +1806,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     }
   }
 
-  fn on_timer_fired(&mut self, envoy: &mut ENF, _timer: &dyn EnvoyNetworkFilterTimer) {
+  fn on_timer_fired<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF) {
     for token in self.timers.due(Instant::now()) {
       let actions = scoped(envoy, &self.upstreams, self.handed, || {
         self.connection.on_timer(token)
@@ -1764,6 +1816,203 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     if let Some(at) = self.timers.earliest() {
       self.arm_timer(envoy, at);
     }
+  }
+
+  /// Runs the hooks that ran while the state was in use, and those that running them leads to.
+  /// Without `reads`, a read waits, since the hook that has the state may still be reading what
+  /// Envoy would hand it again.
+  fn run_reentered<ENF: EnvoyNetworkFilter>(&mut self, envoy: &mut ENF, reads: bool) {
+    loop {
+      let next = {
+        let mut queue = self.reentered.borrow_mut();
+        match reads {
+          true => queue.pop_front(),
+          false => queue
+            .iter()
+            .position(|h| !matches!(h, Reentered::Read(_)))
+            .and_then(|i| queue.remove(i)),
+        }
+      };
+      let Some(hook) = next else {
+        return;
+      };
+      match hook {
+        Reentered::Read(end_stream) => self.on_read(envoy, end_stream),
+        Reentered::Event(event) => self.on_event(envoy, event),
+        Reentered::Watermark(above) => self.on_watermark(envoy, above),
+        Reentered::Drain => self.on_drain(envoy),
+        Reentered::Scheduled(event_id) => self.on_scheduled(envoy, event_id),
+        Reentered::Timer => self.on_timer_fired(envoy),
+        Reentered::UpstreamReady(id) => self.on_upstream_ready(envoy, id),
+        Reentered::UpstreamFailure(id, reason, transport) => {
+          self.on_upstream_failure(envoy, id, reason, &transport)
+        },
+        Reentered::UpstreamData(id, data, end_stream) => {
+          self.on_upstream_bytes(envoy, id, &data, end_stream)
+        },
+        Reentered::UpstreamWatermark(id, above) => self.on_upstream_watermark(envoy, id, above),
+        Reentered::UpstreamClose(id) => self.on_upstream_close(envoy, id),
+      }
+    }
+  }
+}
+
+impl HcmFilter {
+  /// Runs `hook` with the state, and then the hooks that ran while it had it; or, if another hook
+  /// has the state, leaves `reentered` for that one.
+  fn enter<ENF: EnvoyNetworkFilter>(
+    &self,
+    envoy: &mut ENF,
+    hook: impl FnOnce(&mut FilterState, &mut ENF),
+    reentered: impl FnOnce() -> Reentered,
+  ) {
+    match self.state.try_borrow_mut() {
+      Ok(mut state) => {
+        hook(&mut state, envoy);
+        state.run_reentered(envoy, true);
+      },
+      Err(_) => self.reentered.borrow_mut().push_back(reentered()),
+    }
+  }
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
+  fn on_new_connection(&self, envoy: &mut ENF) -> DataStatus {
+    // Envoy runs this first, so nothing has the state.
+    self.state.borrow_mut().on_new_connection(envoy);
+    self.state.borrow_mut().run_reentered(envoy, true);
+    DataStatus::StopIteration
+  }
+
+  fn on_read(&self, envoy: &mut ENF, _: usize, end_stream: bool) -> DataStatus {
+    self.enter(
+      envoy,
+      |s, envoy| s.on_read(envoy, end_stream),
+      || Reentered::Read(end_stream),
+    );
+    DataStatus::StopIteration
+  }
+
+  fn on_write(&self, _: &mut ENF, _: usize, _: bool) -> DataStatus {
+    DataStatus::Continue
+  }
+
+  fn on_event(
+    &self,
+    envoy: &mut ENF,
+    event: abi::envoy_dynamic_module_type_network_connection_event,
+  ) {
+    self.enter(
+      envoy,
+      |s, envoy| s.on_event(envoy, event),
+      || Reentered::Event(event),
+    );
+  }
+
+  fn on_upstream_ready(&self, envoy: &mut ENF, connection_id: u64) {
+    self.enter(
+      envoy,
+      |s, envoy| s.on_upstream_ready(envoy, connection_id),
+      || Reentered::UpstreamReady(connection_id),
+    );
+  }
+
+  fn on_upstream_failure(
+    &self,
+    envoy: &mut ENF,
+    connection_id: u64,
+    reason: FailureReason,
+    transport_failure_reason: EnvoyBuffer,
+  ) {
+    let transport = transport_failure_reason.as_slice();
+    self.enter(
+      envoy,
+      |s, envoy| s.on_upstream_failure(envoy, connection_id, reason, transport),
+      || Reentered::UpstreamFailure(connection_id, reason, transport.to_vec()),
+    );
+  }
+
+  fn on_upstream_data(
+    &self,
+    envoy: &mut ENF,
+    connection_id: u64,
+    data: &[EnvoyBuffer],
+    end_stream: bool,
+  ) {
+    // Envoy drains the data when the hook returns, so one that waits keeps a copy.
+    self.enter(
+      envoy,
+      |s, envoy| s.on_upstream_data(envoy, connection_id, data, end_stream),
+      || {
+        let bytes = data.iter().flat_map(|b| b.as_slice()).copied().collect();
+        Reentered::UpstreamData(connection_id, bytes, end_stream)
+      },
+    );
+  }
+
+  fn on_above_write_buffer_high_watermark(&self, envoy: &mut ENF) {
+    self.enter(
+      envoy,
+      |s, envoy| s.on_watermark(envoy, true),
+      || Reentered::Watermark(true),
+    );
+  }
+
+  fn on_below_write_buffer_low_watermark(&self, envoy: &mut ENF) {
+    self.enter(
+      envoy,
+      |s, envoy| s.on_watermark(envoy, false),
+      || Reentered::Watermark(false),
+    );
+  }
+
+  fn on_drain(&self, envoy: &mut ENF) {
+    self.enter(envoy, |s, envoy| s.on_drain(envoy), || Reentered::Drain);
+  }
+
+  fn on_upstream_above_write_buffer_high_watermark(&self, envoy: &mut ENF, connection_id: u64) {
+    self.enter(
+      envoy,
+      |s, envoy| s.on_upstream_watermark(envoy, connection_id, true),
+      || Reentered::UpstreamWatermark(connection_id, true),
+    );
+  }
+
+  fn on_upstream_below_write_buffer_low_watermark(&self, envoy: &mut ENF, connection_id: u64) {
+    self.enter(
+      envoy,
+      |s, envoy| s.on_upstream_watermark(envoy, connection_id, false),
+      || Reentered::UpstreamWatermark(connection_id, false),
+    );
+  }
+
+  fn on_upstream_close(
+    &self,
+    envoy: &mut ENF,
+    connection_id: u64,
+    _event: abi::envoy_dynamic_module_type_network_connection_event,
+  ) {
+    self.enter(
+      envoy,
+      |s, envoy| s.on_upstream_close(envoy, connection_id),
+      || Reentered::UpstreamClose(connection_id),
+    );
+  }
+
+  fn on_scheduled(&self, envoy: &mut ENF, event_id: u64) {
+    self.enter(
+      envoy,
+      |s, envoy| s.on_scheduled(envoy, event_id),
+      || Reentered::Scheduled(event_id),
+    );
+  }
+
+  fn on_timer_fired(&self, envoy: &mut ENF, _timer: &dyn EnvoyNetworkFilterTimer) {
+    self.enter(
+      envoy,
+      |s, envoy| s.on_timer_fired(envoy),
+      || Reentered::Timer,
+    );
   }
 }
 
@@ -2389,7 +2638,7 @@ mod tests {
     let kept_maps = || UPSTREAM_MAPS.with(spare::Shelf::kept);
     let kept_buffers = || ACTION_BUFFERS.with(spare::Shelf::kept);
     let c = HcmConfig::new(&hcm(vec![]), &Default::default()).unwrap();
-    let mut f = c.filter();
+    let mut f = c.filter().state.into_inner();
     f.add_upstream(1, 10);
     f.upstreams.reserve(32);
     f.by_envoy.reserve(32);
@@ -2397,7 +2646,7 @@ mod tests {
     f.connection.recycle_actions(Vec::with_capacity(4));
     drop(f);
     assert_eq!((kept_maps(), kept_buffers()), (1, 2));
-    let mut g = c.filter();
+    let mut g = c.filter().state.into_inner();
     assert_eq!(kept_buffers(), 0, "a connection takes two buffers");
     assert!(g.spare_actions.capacity() >= 4);
     assert_eq!(g.connection.take_action_buffer().capacity(), 4);
