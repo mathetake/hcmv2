@@ -19,7 +19,7 @@ use std::ptr::NonNull;
 /// dropped.
 #[derive(Debug)]
 pub enum RetryLease {
-  Envoy(#[allow(dead_code)] envoy_proxy_dynamic_modules_rust_sdk::network::ClusterRetry),
+  Envoy(#[allow(dead_code)] envoy_proxy_dynamic_modules_rust_sdk::network::ClusterResource),
   #[cfg(test)]
   Test(#[allow(dead_code)] Box<dyn std::any::Any + Send>),
 }
@@ -271,7 +271,7 @@ pub(crate) mod tests {
 
   /// Leases from Envoy only exist in Envoy.
   #[no_mangle]
-  extern "C" fn envoy_dynamic_module_callback_network_filter_cluster_retry_release(
+  extern "C" fn envoy_dynamic_module_callback_network_filter_cluster_resource_release(
     _: *mut std::ffi::c_void,
   ) {
     unreachable!();

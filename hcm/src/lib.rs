@@ -65,6 +65,7 @@ pub mod tracing;
 pub mod typed_struct;
 pub mod upgrade;
 
+use abi::envoy_dynamic_module_type_network_filter_cluster_resource as Resource;
 use body::Body;
 use config::Config;
 use connection::{
@@ -225,10 +226,7 @@ fn take_read<ENF: EnvoyNetworkFilter>(
   source: body::ReadSource,
   slices: &mut Vec<network::EnvoySlice>,
 ) {
-  match source {
-    body::ReadSource::Downstream => envoy.take_read_buffer(slices),
-    body::ReadSource::Upstream(e) => envoy.take_upstream_data(e, slices),
-  }
+  envoy.take_read_slices(source.envoy_id(), slices);
 }
 
 /// Whether bytes go to Envoy without a copy: a body piece shared with what a codec read always
@@ -835,7 +833,7 @@ impl HcmFilter {
       connection.on_downstream_reads(&reads, end_stream)
     });
     self.run(envoy, actions);
-    lending.finish(|_, slices| envoy.take_read_buffer(slices));
+    lending.finish(|_, slices| envoy.take_read_slices(0, slices));
     // Whatever was moved out or handed over is no longer in the buffer.
     envoy.drain_read_buffer(total);
   }
@@ -893,7 +891,7 @@ impl HcmFilter {
       connection.on_upstream_reads(id, &reads, end_stream)
     });
     self.run(envoy, actions);
-    lending.finish(|_, slices| envoy.take_upstream_data(connection_id, slices));
+    lending.finish(|_, slices| envoy.take_read_slices(connection_id, slices));
   }
 
   fn read_handshake<ENF: EnvoyNetworkFilter>(&mut self, envoy: &ENF) {
@@ -1105,14 +1103,14 @@ impl HcmFilter {
     id: UpstreamId,
     connection_id: u64,
   ) {
-    // Whether the host takes TLS is asked only where the scheme is to match it.
-    let tls = self.match_upstream_scheme && envoy.upstream_is_tls(connection_id);
+    // Whether the host takes TLS is kept only where the scheme is to match it.
+    let tls = self.match_upstream_scheme;
     let host = envoy.upstream_host(connection_id).map(|host| {
       shared_host(
         host.id,
         host.address.as_slice(),
         host.hostname.as_slice(),
-        tls,
+        tls && host.tls,
       )
     });
     if let Some(host) = host {
@@ -1227,14 +1225,13 @@ impl HcmFilter {
         Action::Upstream { id, bytes } => {
           if let Some(&e) = self.upstreams.get(&id) {
             match body::moved(bytes, |source, slices| take_read(envoy, source, slices)) {
-              Ok(moved) => moved.give(|b, release, ctx| unsafe {
-                envoy.upstream_write_moved(e, b, release, ctx, false)
-              }),
+              Ok(moved) => moved
+                .give(|b, release, ctx| unsafe { envoy.write_pieces(e, b, release, ctx, false) }),
               Err(bytes) if owned_write(&bytes) => give_owned(bytes, |b, release, ctx| unsafe {
-                envoy.upstream_write_owned(e, b, release, ctx, false)
+                envoy.write_pieces(e, b, release, ctx, false)
               }),
               Err(bytes) => {
-                envoy.upstream_write(e, &bytes, false);
+                envoy.write_to(e, &bytes, false);
                 if let Body::Owned(buffer) = bytes {
                   spare::keep_buffer(buffer);
                 }
@@ -1245,7 +1242,7 @@ impl HcmFilter {
         },
         Action::UpstreamHalfClose(id) => {
           if let Some(&e) = self.upstreams.get(&id) {
-            envoy.upstream_write(e, &[], true);
+            envoy.write_to(e, &[], true);
           }
           vec![]
         },
@@ -1278,11 +1275,11 @@ impl HcmFilter {
         Action::Downstream(bytes) => {
           self.handed += bytes.len() as u64;
           match body::moved(bytes, |source, slices| take_read(envoy, source, slices)) {
-            Ok(moved) => moved.give(|b, release, ctx| unsafe {
-              envoy.inject_write_data_moved(b, release, ctx, false)
-            }),
+            Ok(moved) => {
+              moved.give(|b, release, ctx| unsafe { envoy.write_pieces(0, b, release, ctx, false) })
+            },
             Err(bytes) if owned_write(&bytes) => give_owned(bytes, |b, release, ctx| unsafe {
-              envoy.inject_write_data_owned(b, release, ctx, false)
+              envoy.write_pieces(0, b, release, ctx, false)
             }),
             Err(bytes) => {
               envoy.inject_write_data(&bytes, false);
@@ -1502,6 +1499,8 @@ fn certificates<ENF: EnvoyNetworkFilter>(envoy: &ENF) -> request_headers::Certif
       .map(|b| String::from_utf8_lossy(b.as_slice()).into_owned())
       .collect()
   };
+  // The full chain starts with the peer's certificate.
+  let peer_chain: Vec<String> = texts(envoy.get_ssl_peer_certificate_chain());
   request_headers::Certificates {
     tls_version: text(
       envoy.get_attribute_string(abi::envoy_dynamic_module_type_attribute_id::ConnectionTlsVersion),
@@ -1517,8 +1516,8 @@ fn certificates<ENF: EnvoyNetworkFilter>(envoy: &ENF) -> request_headers::Certif
     peer_issuer: text(envoy.get_ssl_issuer()),
     peer_uri_sans: texts(envoy.get_ssl_uri_sans()),
     peer_dns_sans: texts(envoy.get_ssl_dns_sans()),
-    peer_certificate: text(envoy.get_ssl_peer_certificate()),
-    peer_chain: texts(envoy.get_ssl_peer_certificate_chain()),
+    peer_certificate: peer_chain.first().cloned().unwrap_or_default(),
+    peer_chain,
   }
 }
 
@@ -1559,12 +1558,13 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for HcmFilter {
     let address = |id| socket_address(envoy.get_attribute_string(id)?.as_slice());
     let direct =
       |a: Option<(EnvoyBuffer, u32)>| a.and_then(|(ip, port)| ip_port(ip.as_slice(), port));
+    let (direct_local, local_address_restored) = envoy.get_direct_local_address();
     self.connection.set_downstream(DownstreamConnection {
       remote: address(SourceAddress),
       direct_remote: direct(envoy.get_direct_remote_address()),
       local: address(DestinationAddress),
-      direct_local: direct(envoy.get_direct_local_address()),
-      local_address_restored: envoy.is_local_address_restored(),
+      direct_local: direct(direct_local),
+      local_address_restored,
       ssl: envoy.is_ssl(),
       id: envoy.get_connection_id(),
       outbound: envoy
@@ -1933,7 +1933,11 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     &self,
     name: &str,
   ) -> Option<downstream::UpstreamHttpOptions> {
-    self.0.get_cluster_upstream_http_protocol_options(name)
+    // The options are the same whatever version the request is of.
+    self
+      .0
+      .get_cluster_http_options(name, downstream::HttpProtocol::Http11)
+      .map(|(_, options)| options)
   }
 
   fn acquire_cluster_retry(
@@ -1941,7 +1945,9 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     name: &str,
     high_priority: bool,
   ) -> Option<downstream::RetryLease> {
-    let retry = self.0.cluster_retry_acquire(name, high_priority)?;
+    let retry = self
+      .0
+      .cluster_resource_acquire(name, Resource::Retries, high_priority)?;
     Some(downstream::RetryLease::Envoy(retry))
   }
 
@@ -1988,7 +1994,9 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
     name: &str,
     high_priority: bool,
   ) -> Option<downstream::RetryLease> {
-    let request = self.0.cluster_request_acquire(name, high_priority)?;
+    let request = self
+      .0
+      .cluster_resource_acquire(name, Resource::Requests, high_priority)?;
     Some(downstream::RetryLease::Envoy(request))
   }
 
@@ -2004,8 +2012,8 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
   ) -> Option<downstream::HttpProtocols> {
     self
       .0
-      .get_cluster_upstream_http_protocols(name, downstream)
-      .map(|p| SmallVec::from_slice(&p))
+      .get_cluster_http_options(name, downstream)
+      .map(|(p, _)| SmallVec::from_slice(&p))
   }
 
   fn worker_index(&self) -> u32 {
@@ -2043,10 +2051,7 @@ impl<ENF: EnvoyNetworkFilter> downstream::DownstreamConnection for Downstream<'_
   }
 
   fn take_read(&mut self, source: body::ReadSource, slices: &mut Vec<network::EnvoySlice>) {
-    match source {
-      body::ReadSource::Downstream => self.0.take_read_buffer(slices),
-      body::ReadSource::Upstream(e) => self.0.take_upstream_data(e, slices),
-    }
+    self.0.take_read_slices(source.envoy_id(), slices);
   }
 
   fn update_metric(

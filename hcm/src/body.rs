@@ -18,6 +18,16 @@ pub enum ReadSource {
   Upstream(u64),
 }
 
+impl ReadSource {
+  /// The connection's id as Envoy's calls take it: 0 for the downstream connection.
+  pub fn envoy_id(self) -> u64 {
+    match self {
+      ReadSource::Downstream => 0,
+      ReadSource::Upstream(e) => e,
+    }
+  }
+}
+
 /// A chunk of a read that pieces are lent from.
 struct Slot {
   /// Where the chunk's bytes start, past what Envoy moved out of it, and where they end.
@@ -617,7 +627,8 @@ pub const ENVOY_COPIES_BELOW: usize = 512;
 
 impl Moved {
   /// Gives the write to Envoy: `give` is called with its pieces, a release function for those
-  /// Envoy does not move, if there are any, and its argument, and says whether Envoy took them.
+  /// Envoy does not move, which Envoy moves pieces only with, and its argument, and says whether
+  /// Envoy took them.
   pub fn give(
     self,
     give: impl FnOnce(
@@ -627,8 +638,10 @@ impl Moved {
     ) -> bool,
   ) {
     unsafe extern "C" fn release(ctx: *mut std::ffi::c_void) {
-      // SAFETY: `ctx` is the box `give` leaked, released once.
-      drop(unsafe { Box::from_raw(ctx as *mut SmallVec<[Bytes; 8]>) });
+      if !ctx.is_null() {
+        // SAFETY: `ctx` is the box `give` leaked, released once.
+        drop(unsafe { Box::from_raw(ctx as *mut SmallVec<[Bytes; 8]>) });
+      }
     }
     let Moved {
       pieces,
@@ -640,9 +653,8 @@ impl Moved {
     let owned = copied
       .take_if(|o| o.iter().any(|p| p.len() >= ENVOY_COPIES_BELOW))
       .map(|o| Box::into_raw(Box::new(o)));
-    let release_fn = owned.map(|_| release as unsafe extern "C" fn(*mut std::ffi::c_void));
     let ctx = owned.map_or(std::ptr::null_mut(), |o| o.cast());
-    let taken = give(&pieces, release_fn, ctx);
+    let taken = give(&pieces, Some(release), ctx);
     drop(copied);
     if !taken {
       if let Some(owned) = owned {
@@ -1619,7 +1631,8 @@ pub(crate) mod tests {
     crate::downstream::with_connection(|c| c.take_read(source, slices));
   }
 
-  /// The pieces `moved` gives Envoy, each as its address and bytes, and whether it had a release.
+  /// The pieces `moved` gives Envoy, each as its address and bytes, and whether it gave memory of
+  /// its own for Envoy to release.
   fn give(moved: Moved, took: bool) -> (Vec<(usize, Vec<u8>)>, bool) {
     let mut given = Vec::new();
     let mut released = false;
@@ -1629,14 +1642,12 @@ pub(crate) mod tests {
         let bytes = unsafe { std::slice::from_raw_parts(p.ptr as *const u8, p.length) };
         given.push((p.ptr as usize, bytes.to_vec()));
       }
-      if let Some(release) = release {
-        released = true;
-        if took {
-          // SAFETY: Envoy releases what it took, once.
-          unsafe { release(ctx) };
-        }
-      } else {
-        assert!(ctx.is_null());
+      // Envoy moves pieces only with a release.
+      let release = release.expect("a moved write has a release");
+      released = !ctx.is_null();
+      if took {
+        // SAFETY: Envoy releases what it took, once.
+        unsafe { release(ctx) };
       }
       took
     });
