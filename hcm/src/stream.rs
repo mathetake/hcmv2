@@ -50,6 +50,9 @@ pub struct Info {
   pub http10: bool,
   /// The request is HTTP/2.
   pub http2: bool,
+  /// The stream got past the HCM's checks of its request headers, where Envoy's stream info
+  /// takes them.
+  pub request_headers_set: bool,
   /// The route's cluster does not exist, so the stream has none.
   pub cluster_not_found: bool,
   /// The virtual cluster the router picked, unless it is the catch-all.
@@ -307,6 +310,7 @@ impl Info {
       direct_local: self.direct_local,
       connection_id: self.connection_id,
       requested_server_name: &self.requested_server_name,
+      request_headers_set: self.request_headers_set,
       certificates: self.certificates.as_deref(),
       filter_chain_name: &self.filter_chain_name,
       listener_direction: self.listener_direction,

@@ -17978,6 +17978,13 @@ fn formatter_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       "E [%CEL(response.code)%] [%TYPED_CEL(request.path):3%]",
       &cel(""),
     ),
+    text(
+      "S [%REQUESTED_SERVER_NAME%] [%REQUESTED_SERVER_NAME(SNI_FIRST)%] \
+       [%REQUESTED_SERVER_NAME(HOST_FIRST)%] [%REQUESTED_SERVER_NAME(HOST_FIRST:HOST)%] \
+       [%REQUESTED_SERVER_NAME(SNI_FIRST:ORIG)%] \
+       [%REQUESTED_SERVER_NAME(HOST_FIRST:ORIG_OR_HOST)%]",
+      "",
+    ),
   ]
   .concat();
   let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
@@ -17997,7 +18004,10 @@ fn formatter_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
       ),
       (
         "formatters_of_a_route_without_metadata",
-        vec![with("/plain?x", "")],
+        vec![
+          with("/plain?x", ""),
+          with("/plain", "x-envoy-original-host: orig.example.com\r\n"),
+        ],
       ),
       (
         "formatters_of_a_direct_response",

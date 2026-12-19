@@ -3534,6 +3534,7 @@ impl Connection {
     };
     let mut stream = self.new_stream(id, Some(headers), true, end_stream, remote, routes.clone());
     stream.original_connect_port = stripped_port;
+    stream.chain.state_mut().info.request_headers_set = true;
     self.refresh_route_timeouts(stream.chain.state_mut());
     if !internal {
       self.decide_trace(stream.chain.state_mut());

@@ -59,6 +59,8 @@ pub struct StreamInfo<'a> {
   pub direct_local: Option<SocketAddr>,
   pub connection_id: u64,
   pub requested_server_name: &'a str,
+  /// The stream info has the request headers, which `%REQUESTED_SERVER_NAME%` reads the host of.
+  pub request_headers_set: bool,
   /// What the handshake of a TLS connection settled.
   pub certificates: Option<&'a Certificates>,
   /// The name of the filter chain the connection matched, empty if it has none.
@@ -284,6 +286,23 @@ enum Source {
   Trailers,
 }
 
+/// Where `%REQUESTED_SERVER_NAME%` takes the name from: the SNI, or the request's host if there is
+/// none, or the other way around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SniSource {
+  SniOnly,
+  SniFirst,
+  HostFirst,
+}
+
+/// Which of the request's hosts `%REQUESTED_SERVER_NAME%` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostOption {
+  OriginalOrHost,
+  Host,
+  Original,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathOption {
   OriginalOrPath,
@@ -423,7 +442,7 @@ enum Piece {
   Address(Address, AddressPart),
   UpstreamHost(HostPart),
   ConnectionId,
-  RequestedServerName,
+  RequestedServerName(SniSource, HostOption),
   FilterChainName,
   Tls(TlsField),
   Hostname(Option<String>),
@@ -1197,12 +1216,30 @@ fn parse_command(
     },
     "REQUESTED_SERVER_NAME" => {
       verify(ParamsOptional, command, arg, len)?;
-      if !arg.is_empty() {
-        return Err(format!(
-          "command %{command}({arg})% is not supported yet: only %{command}% is"
-        ));
-      }
-      Ok(Piece::RequestedServerName)
+      let (source, option) = arg.split_once(':').unwrap_or((arg, ""));
+      let source = match source {
+        "" | "SNI_ONLY" => SniSource::SniOnly,
+        "SNI_FIRST" => SniSource::SniFirst,
+        "HOST_FIRST" => SniSource::HostFirst,
+        _ => {
+          return Err(format!(
+            "Invalid REQUESTED_SERVER_NAME option: '{source}', only \
+             'SNI_ONLY'/'SNI_FIRST'/'HOST_FIRST' are allowed"
+          ))
+        },
+      };
+      let option = match option {
+        "" | "ORIG_OR_HOST" => HostOption::OriginalOrHost,
+        "HOST" => HostOption::Host,
+        "ORIG" => HostOption::Original,
+        _ => {
+          return Err(format!(
+            "Invalid REQUESTED_SERVER_NAME option: '{option}', only 'ORIG_OR_HOST'/'HOST'/'ORIG' \
+             are allowed"
+          ))
+        },
+      };
+      Ok(Piece::RequestedServerName(source, option))
     },
     "FILTER_CHAIN_NAME" => only(Piece::FilterChainName),
     "HOSTNAME" => only(Piece::Hostname(hostname())),
@@ -2095,18 +2132,39 @@ fn put<'a>(p: &'a Piece, ctx: &Context<'a>, sink: &mut impl Sink<'a>) -> Option<
       let name = info.filter_chain_name;
       (!name.is_empty()).then_some(Cow::Borrowed(name.as_bytes()))
     },
-    Piece::RequestedServerName => {
-      let sni = info.requested_server_name;
-      if sni.is_empty() {
-        return None;
+    Piece::RequestedServerName(source, option) => {
+      let sni = || {
+        let sni = info.requested_server_name;
+        if sni.is_empty() {
+          return None;
+        }
+        let valid = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
+        if sni.bytes().all(valid) {
+          return Some(Cow::Borrowed(sni.as_bytes()));
+        }
+        let mut v = b"invalid:".to_vec();
+        v.extend(sni.bytes().map(|c| if valid(c) { c } else { b'_' }));
+        Some(Cow::Owned(v))
+      };
+      // The host as the request has it, unchecked; an empty one is a value too.
+      let host = || {
+        if !info.request_headers_set {
+          return None;
+        }
+        let h = ctx.request_headers?;
+        let original = || h.get(b"x-envoy-original-host");
+        let host = match option {
+          HostOption::Host => h.get(b":authority"),
+          HostOption::Original => original(),
+          HostOption::OriginalOrHost => original().or_else(|| h.get(b":authority")),
+        };
+        host.map(Cow::Borrowed)
+      };
+      match source {
+        SniSource::SniOnly => sni(),
+        SniSource::SniFirst => sni().or_else(host),
+        SniSource::HostFirst => host().or_else(sni),
       }
-      let valid = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
-      if sni.bytes().all(valid) {
-        return sink.bytes(Cow::Borrowed(sni.as_bytes()));
-      }
-      let mut v = b"invalid:".to_vec();
-      v.extend(sni.bytes().map(|c| if valid(c) { c } else { b'_' }));
-      Some(Cow::Owned(v))
     },
     Piece::Hostname(h) => h.as_ref().map(|h| Cow::Borrowed(h.as_bytes())),
     Piece::UniqueId => owned(uuid::Uuid::new_v4().to_string()),
@@ -3108,6 +3166,47 @@ pub(crate) mod tests {
       fmt("%UPSTREAM_REQUEST_ATTEMPT_COUNT% %CONNECTION_ID% %REQUESTED_SERVER_NAME% %STREAM_ID%"),
       "2 7 sni.example.com rid"
     );
+    let mut request = HeaderMap::new();
+    request.add(b":authority", b"host.example.com");
+    let names = "%REQUESTED_SERVER_NAME(SNI_FIRST)% %REQUESTED_SERVER_NAME(HOST_FIRST)% \
+                 %REQUESTED_SERVER_NAME(HOST_FIRST:ORIG)% %REQUESTED_SERVER_NAME(SNI_ONLY:HOST)%";
+    let names = Format::parse(names, false).unwrap();
+    let checked = StreamInfo {
+      request_headers_set: true,
+      ..info()
+    };
+    let with_host = Context {
+      request_headers: Some(&request),
+      info: &checked,
+      ..ctx
+    };
+    assert_eq!(
+      String::from_utf8(names.format(&with_host)).unwrap(),
+      "sni.example.com host.example.com sni.example.com sni.example.com"
+    );
+    // A request the HCM rejected before its stream info took the headers has no host there.
+    let rejected = Context {
+      request_headers: Some(&request),
+      ..ctx
+    };
+    assert_eq!(
+      String::from_utf8(names.format(&rejected)).unwrap(),
+      "sni.example.com sni.example.com sni.example.com sni.example.com"
+    );
+    request.add(b"x-envoy-original-host", b"orig.example.com");
+    let without_sni = Context {
+      request_headers: Some(&request),
+      info: &StreamInfo {
+        requested_server_name: "",
+        request_headers_set: true,
+        ..info()
+      },
+      ..ctx
+    };
+    assert_eq!(
+      String::from_utf8(names.format(&without_sni)).unwrap(),
+      "orig.example.com orig.example.com orig.example.com -"
+    );
     assert_eq!(fmt("%UNIQUE_ID%").len(), 36);
     assert!(!fmt("%HOSTNAME%").is_empty());
     // A connection of no named filter chain has none.
@@ -3432,7 +3531,15 @@ pub(crate) mod tests {
       err("%REQ(:)%"),
       "Invalid header configuration. Format string contains invalid characters."
     );
-    assert!(err("%REQUESTED_SERVER_NAME(x)%").contains("not supported yet"));
+    assert_eq!(
+      err("%REQUESTED_SERVER_NAME(x)%"),
+      "Invalid REQUESTED_SERVER_NAME option: 'x', only 'SNI_ONLY'/'SNI_FIRST'/'HOST_FIRST' are \
+       allowed"
+    );
+    assert_eq!(
+      err("%REQUESTED_SERVER_NAME(SNI_FIRST:x)%"),
+      "Invalid REQUESTED_SERVER_NAME option: 'x', only 'ORIG_OR_HOST'/'HOST'/'ORIG' are allowed"
+    );
   }
 
   fn with_headers(
