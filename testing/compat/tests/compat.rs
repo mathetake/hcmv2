@@ -6904,6 +6904,26 @@ mod custom_response {
     )
   }
 
+  /// The first value of the request's query parameter `name`.
+  pub fn query(name: &str) -> String {
+    input(
+      "HttpRequestQueryParamMatchInput",
+      &format!(", query_param: {name}"),
+    )
+  }
+
+  /// Whether the response is a local reply: `true` or `false`.
+  pub fn local_reply() -> String {
+    input("HttpResponseLocalReplyMatchInput", "")
+  }
+
+  /// `local` for a client on a loopback address or the local address's IP.
+  pub fn source_type() -> String {
+    "{name: i, typed_config: {\"@type\": \
+     type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceTypeInput}}"
+      .to_string()
+  }
+
   /// A predicate: what `input` reads is `value`.
   pub fn is(input: &str, value: &str) -> String {
     format!("{{single_predicate: {{input: {input}, value_match: {{exact: \"{value}\"}}}}}}")
@@ -6966,11 +6986,14 @@ fn custom_response_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     class,
     is,
     local,
+    local_reply,
     matcher,
     per_route,
+    query,
     redirect,
     request_header,
     response_header,
+    source_type,
     status,
   };
   let with = |path: &str, headers: &str| req(path, &format!("Host: example.com\r\n{headers}"));
@@ -6978,6 +7001,31 @@ fn custom_response_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
   let z =
     |path: &str, request: &str, headers: &str| with(path, &format!("{request}x-z: {headers}\r\n"));
   let filter_matcher = matcher(&[
+    (
+      all(&[
+        is(&request_header("x-local"), "yes"),
+        is(&local_reply(), "true"),
+      ]),
+      local("body: {inline_string: \"a local reply\\n\"}, status_code: 200"),
+    ),
+    (
+      all(&[
+        is(&request_header("x-local"), "yes"),
+        is(&local_reply(), "false"),
+      ]),
+      local("body: {inline_string: \"the upstream's\\n\"}"),
+    ),
+    (
+      is(&query("q"), "a b"),
+      local("body: {inline_string: \"queried\\n\"}"),
+    ),
+    (
+      all(&[
+        is(&request_header("x-source"), "yes"),
+        is(&source_type(), "local"),
+      ]),
+      local("body: {inline_string: \"from here\\n\"}"),
+    ),
     (
       is(&status(), "503"),
       local("body: {inline_string: \"custom 503\\n\"}"),
@@ -7043,6 +7091,24 @@ fn custom_response_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     levels("503", "route 503"),
   );
   let local_cases: Vec<Case> = vec![
+    (
+      "custom_response_of_a_local_reply_or_a_query",
+      vec![
+        with("/direct/503", "x-local: yes\r\n"),
+        with("/nowhere", "x-local: yes\r\n"),
+        with("/z/s200/20", "x-local: yes\r\n"),
+        with("/z/s503/20", "x-local: yes\r\n"),
+        with("/z/s200/20?q=a%20b", ""),
+        with("/z/s200/20?q=a+b", ""),
+        with("/z/s200/20?x=1&q=a%20b&q=c", ""),
+        with("/z/s200/20?q=c&q=a%20b", ""),
+        with("/z/s200/20", "x-source: yes\r\n"),
+        with(
+          "/z/s200/20",
+          "x-source: yes\r\nx-forwarded-for: 192.0.2.9\r\n",
+        ),
+      ],
+    ),
     (
       "custom_response_of_a_status",
       vec![

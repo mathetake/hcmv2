@@ -32,10 +32,8 @@ use envoy_types::pb::envoy::config::route::v3::redirect_action::{
   SchemeRewriteSpecifier,
 };
 use envoy_types::pb::envoy::config::route::v3::RedirectAction;
-use envoy_types::pb::envoy::r#type::matcher::v3::{
-  HttpRequestQueryParamMatchInput,
-  RegexMatchAndSubstitute,
-};
+use envoy_types::pb::envoy::extensions::matching::common_inputs::network::v3::NetworkNamespaceInput;
+use envoy_types::pb::envoy::r#type::matcher::v3::RegexMatchAndSubstitute;
 use envoy_types::pb::google::protobuf::UInt32Value;
 use envoy_types::pb::xds::r#type::matcher::v3::matcher::matcher_list::Predicate;
 use envoy_types::pb::xds::r#type::matcher::v3::matcher::{on_match, OnMatch};
@@ -565,18 +563,19 @@ fn local_policies_are_validated() {
   assert!(!rejected(local(|p| p.response_headers_to_add = vec![header("", "b")])).is_empty());
 
   // The tree reads what a tree on a response may read, and has no `keep_matching`.
-  let query = single(
-    crate::router::match_tree::tests::input(&HttpRequestQueryParamMatchInput::default()),
+  let namespace = single(
+    crate::router::match_tree::tests::input(&NetworkNamespaceInput::default()),
     is("1"),
   );
-  let c = config(vec![(query, local(|_| {}))]);
+  let c = config(vec![(namespace, local(|_| {}))]);
   let mut env = FakeConfigEnv::default();
   let error = scoped(&mut env, || {
     new_factory(&CTX, &c.encode_to_vec()).err().unwrap()
   });
   assert_eq!(
     error,
-    "match tree input type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput \
+    "match tree input \
+     type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.NetworkNamespaceInput \
      is not supported yet"
   );
   let mut skipped = local(|_| {});

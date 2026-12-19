@@ -21,9 +21,11 @@ use envoy_types::pb::envoy::extensions::matching::common_inputs::network::v3::{
   DirectSourceIpInput,
   DynamicMetadataInput,
   FilterStateInput,
+  NetworkNamespaceInput,
   ServerNameInput,
   SourceIpInput,
   SourcePortInput,
+  SourceTypeInput,
 };
 use envoy_types::pb::envoy::extensions::matching::common_inputs::ssl::v3::{
   DnsSanInput,
@@ -35,8 +37,10 @@ use envoy_types::pb::envoy::extensions::matching::input_matchers::metadata::v3 a
 use envoy_types::pb::envoy::r#type::matcher::v3::string_matcher::MatchPattern;
 use envoy_types::pb::envoy::r#type::matcher::v3::{
   HttpRequestHeaderMatchInput,
+  HttpRequestQueryParamMatchInput,
   HttpRequestTrailerMatchInput,
   HttpResponseHeaderMatchInput,
+  HttpResponseLocalReplyMatchInput,
   HttpResponseStatusCodeClassMatchInput,
   HttpResponseStatusCodeMatchInput,
   HttpResponseTrailerMatchInput,
@@ -89,18 +93,18 @@ pub enum Inputs {
   /// A route table's, which `RouteActionValidationVisitor` limits to request headers, filter
   /// state and dynamic modules.
   RouteTable,
-  /// Any HTTP input, of which HCM v2 takes request headers and filter state.
+  /// Any HTTP input, of which HCM v2 takes request headers, query parameters and filter state.
   Http,
   /// Any HTTP input, where HCM v2 also takes the connection's addresses, server name and
-  /// certificates.
+  /// certificates, and whether the client is local.
   Connection,
   /// The RBAC filter's, which its `ActionValidationVisitor` limits to the inputs a request has
   /// with its headers: of those HCM v2 takes request headers, filter state, the connection's
   /// addresses, server name and certificates, and dynamic metadata.
   Rbac,
   /// Any HTTP input, for a tree that is asked once the response's headers are there: HCM v2
-  /// takes what it takes of a connection's, the response's headers and status, and trailers,
-  /// which are never there by then.
+  /// takes what it takes of a connection's, the response's headers and status, whether it is a
+  /// local reply, and trailers, which are never there by then.
   Response,
 }
 
@@ -176,6 +180,13 @@ enum Input {
   ResponseTrailer(Vec<u8>),
   /// `HttpAttributesCelMatchInput`: the stream's attributes, which only a CEL matcher reads.
   Cel,
+  /// `HttpRequestQueryParamMatchInput`: the first value of the query parameter, decoded.
+  QueryParam(Vec<u8>),
+  /// `SourceTypeInput`: `local` for a peer on a loopback address or the local address's IP.
+  SourceType,
+  /// `HttpResponseLocalReplyMatchInput`: whether the response is not the upstream's, by its
+  /// response code details.
+  LocalReply,
 }
 
 /// An HTTP input on its own, as a rate limit action takes one: what it reads of a request, which
@@ -244,6 +255,28 @@ impl Input {
         .filter(|s| !s.is_empty())
         .map(|s| Cow::Borrowed(s.as_bytes())),
       Input::DynamicMetadata(..) | Input::Cel => None,
+      Input::QueryParam(name) => {
+        let path = data.headers.get(b":path")?;
+        crate::filters::header_mutation::QueryParams::parse_and_decode(path)
+          .first(name)
+          .map(|v| Cow::Owned(v.to_vec()))
+      },
+      Input::SourceType => {
+        let n = data.network?;
+        let remote = n.remote?.ip();
+        (remote.is_loopback() || n.local.is_some_and(|l| l.ip() == remote))
+          .then_some(Cow::Borrowed(&b"local"[..]))
+      },
+      Input::LocalReply => {
+        let details = data.stream?.response_code_details?;
+        Some(Cow::Borrowed(
+          if details == "via_upstream" {
+            &b"false"[..]
+          } else {
+            &b"true"[..]
+          },
+        ))
+      },
       Input::RequestTrailer(name) => input_value(data.request_trailers?, name),
       Input::ResponseTrailer(name) => input_value(data.response_trailers?, name),
       Input::ResponseHeader(name) => input_value(data.response?, name),
@@ -267,6 +300,10 @@ impl Input {
   fn unavailable(&self, data: Data) -> bool {
     match self {
       Input::Header(_) => data.request_missing,
+      Input::QueryParam(_) => data.request_missing || data.headers.get(b":path").is_none(),
+      Input::LocalReply => data
+        .stream
+        .is_none_or(|s| s.response_code_details.is_none()),
       Input::ResponseHeader(_) | Input::StatusCode | Input::StatusCodeClass => {
         data.response.is_none()
       },
@@ -613,6 +650,16 @@ fn data_input(input: &TypedExtensionConfig, inputs: Inputs) -> Result<Input, Str
   if type_url == CEL_INPUT && matches!(inputs, Inputs::Rbac | Inputs::Response) {
     return Ok(Input::Cel);
   }
+  if type_url == HttpRequestQueryParamMatchInput::type_url()
+    && matches!(inputs, Inputs::Http | Inputs::Connection | Inputs::Response)
+  {
+    let q = HttpRequestQueryParamMatchInput::decode(any.map_or(&[][..], |a| &a.value[..]))
+      .map_err(|e| format!("input '{}': {e}", input.name))?;
+    if q.query_param.is_empty() {
+      return Err("HttpRequestQueryParamMatchInput has no query_param".to_string());
+    }
+    return Ok(Input::QueryParam(q.query_param.into_bytes()));
+  }
   if matches!(inputs, Inputs::Rbac) {
     return rbac_input(input, type_url);
   }
@@ -661,6 +708,8 @@ fn response_input(input: &TypedExtensionConfig, type_url: &str) -> Result<Option
       Input::StatusCode
     } else if type_url == HttpResponseStatusCodeClassMatchInput::type_url() {
       Input::StatusCodeClass
+    } else if type_url == HttpResponseLocalReplyMatchInput::type_url() {
+      Input::LocalReply
     } else if type_url == HttpRequestTrailerMatchInput::type_url() {
       let h = HttpRequestTrailerMatchInput::decode(value)
         .map_err(|e| format!("input '{}': {e}", input.name))?;
@@ -696,6 +745,7 @@ fn network_input(type_url: &str) -> Option<Input> {
     (UriSanInput::type_url(), Input::UriSan),
     (DnsSanInput::type_url(), Input::DnsSan),
     (SubjectInput::type_url(), Input::Subject),
+    (SourceTypeInput::type_url(), Input::SourceType),
   ];
   network
     .into_iter()
@@ -704,14 +754,21 @@ fn network_input(type_url: &str) -> Option<Input> {
 }
 
 /// A network input or a `DynamicMetadataInput`, the inputs HCM v2 takes of those the RBAC
-/// filter's `ActionValidationVisitor` allows besides request headers and filter state.
+/// filter's `ActionValidationVisitor` allows besides request headers and filter state. It allows
+/// no input outside its list, as no input factory says by when its data is there.
 fn rbac_input(input: &TypedExtensionConfig, type_url: &str) -> Result<Input, String> {
-  if let Some(found) = network_input(type_url) {
+  if let Some(found) = network_input(type_url).filter(|i| *i != Input::SourceType) {
     return Ok(found);
+  }
+  if type_url == NetworkNamespaceInput::type_url() {
+    return Err(format!(
+      "RBAC match tree input {type_url} is not supported yet"
+    ));
   }
   if type_url != DynamicMetadataInput::type_url() {
     return Err(format!(
-      "RBAC match tree input {type_url} is not supported yet"
+      "requirement violation while creating RBAC match tree: INVALID_ARGUMENT: RBAC HTTP filter \
+       cannot match on '{type_url}'"
     ));
   }
   let (_, value) = typed_value(input);
@@ -1955,6 +2012,154 @@ pub(crate) mod tests {
     input(&with(|h: &mut HttpResponseHeaderMatchInput| {
       h.header_name = name.to_string()
     }))
+  }
+
+  /// `HttpRequestQueryParamMatchInput` reads the first value of a parameter, decoded, wherever
+  /// Envoy takes an HTTP input but in a route table.
+  #[test]
+  fn query_param_input() {
+    let q = |name: &str| {
+      input(&with(|i: &mut HttpRequestQueryParamMatchInput| {
+        i.query_param = name.to_string()
+      }))
+    };
+    let m = list(
+      vec![
+        (single(q("q"), is("a b")), route("q")),
+        (single(q("e"), is("")), route("empty")),
+      ],
+      Some(route("default")),
+    );
+    for inputs in [Inputs::Http, Inputs::Connection, Inputs::Response] {
+      let picks = |path: &str| picks_as(&m, inputs, &[(":path", path)]);
+      assert_eq!(picks("/a?q=a%20b&q=c"), names(&["q"]));
+      assert_eq!(picks("/a?q=c&q=a%20b"), names(&["default"]));
+      assert_eq!(picks("/a?e"), names(&["empty"]));
+      assert_eq!(picks("/a"), names(&["default"]));
+    }
+    // A request with no path cannot tell, so the tree cannot match.
+    assert_eq!(picks_as(&m, Inputs::Http, &[]), None);
+    assert!(build_as(&m, Inputs::RouteTable)
+      .err()
+      .is_some_and(|e| e.contains("Route table can only match on request headers")));
+    // The RBAC filter takes no input that is not on its list.
+    assert!(build_as(&m, Inputs::Rbac)
+      .err()
+      .is_some_and(|e| e.ends_with(
+        "RBAC HTTP filter cannot match on \
+         'type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput'"
+      )));
+    let empty = list(vec![(single(q(""), is("")), route("r"))], None);
+    assert!(build_as(&empty, Inputs::Http).is_err());
+  }
+
+  /// `SourceTypeInput`: `local` for a peer on a loopback address or on the local IP, and nothing
+  /// for any other.
+  #[test]
+  fn source_type_input() {
+    let none = Metadata::default();
+    let m = list(
+      vec![(
+        single(input(&SourceTypeInput::default()), is("local")),
+        route("local"),
+      )],
+      Some(route("other")),
+    );
+    let (tree, names_of) = build_as(&m, Inputs::Connection).unwrap();
+    let h = HeaderMap::new();
+    let pick = |remote: &str| {
+      let mut n = network("", &none);
+      n.remote = Some(remote.parse().unwrap());
+      tree
+        .actions(Data {
+          headers: &h,
+          filter_state: None,
+          network: Some(&n),
+          response: None,
+          request_missing: false,
+          request_trailers: None,
+          response_trailers: None,
+          stream: None,
+        })
+        .map(|a| a.iter().map(|i| names_of[*i].clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(pick("127.0.0.1:1"), names(&["local"]));
+    assert_eq!(pick("127.9.9.9:1"), names(&["local"]));
+    assert_eq!(pick("[::1]:1"), names(&["local"]));
+    assert_eq!(
+      pick("10.0.0.1:9"),
+      names(&["local"]),
+      "the local address's IP"
+    );
+    assert_eq!(pick("192.0.2.7:5000"), names(&["other"]));
+    assert_eq!(pick("[::ffff:127.0.0.1]:1"), names(&["other"]));
+    // The RBAC filter does not take it.
+    assert!(build_as(&m, Inputs::Rbac)
+      .err()
+      .is_some_and(|e| e.ends_with(
+        "RBAC HTTP filter cannot match on \
+         'type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.SourceTypeInput'"
+      )));
+  }
+
+  /// `HttpResponseLocalReplyMatchInput`: `false` for the upstream's response, `true` for any
+  /// other, by the response code details, which a response that has none yet cannot tell.
+  #[test]
+  fn local_reply_input() {
+    let m = list(
+      vec![
+        (
+          single(
+            input(&HttpResponseLocalReplyMatchInput::default()),
+            is("true"),
+          ),
+          route("local"),
+        ),
+        (
+          single(
+            input(&HttpResponseLocalReplyMatchInput::default()),
+            is("false"),
+          ),
+          route("upstream"),
+        ),
+      ],
+      Some(route("default")),
+    );
+    let (tree, names_of) = build_as(&m, Inputs::Response).unwrap();
+    let h = HeaderMap::new();
+    let response = headers(&[(":status", "503")]);
+    let pick = |details: Option<&str>| {
+      let info = crate::format::StreamInfo {
+        response_code_details: details,
+        ..Default::default()
+      };
+      tree
+        .actions(Data {
+          headers: &h,
+          filter_state: None,
+          network: None,
+          response: Some(&response),
+          request_missing: false,
+          request_trailers: None,
+          response_trailers: None,
+          stream: Some(&info),
+        })
+        .map(|a| a.iter().map(|i| names_of[*i].clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(pick(Some("via_upstream")), names(&["upstream"]));
+    assert_eq!(
+      pick(Some("upstream_reset_before_response_started")),
+      names(&["local"])
+    );
+    assert_eq!(pick(None), None);
+    for inputs in [
+      Inputs::RouteTable,
+      Inputs::Http,
+      Inputs::Connection,
+      Inputs::Rbac,
+    ] {
+      assert!(build_as(&m, inputs).is_err());
+    }
   }
 
   #[test]
