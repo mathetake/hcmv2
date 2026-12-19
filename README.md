@@ -218,7 +218,7 @@ These filters of Envoy are ported (`hcm/src/filters`):
 | Local rate limit | `envoy.filters.http.local_ratelimit` | |
 | Lua | `envoy.filters.http.lua` | LuaJIT; not `stats` |
 | Matcher wrapper | `envoy.filters.http.match_delegate` | |
-| OAuth2 | `envoy.filters.http.oauth2` | AES-256-GCM cookies only; not `PRIVATE_KEY_JWT` |
+| OAuth2 | `envoy.filters.http.oauth2` | AES-256-GCM cookies only; not `ES512` |
 | Rate limit | `envoy.filters.http.ratelimit` | An Envoy gRPC rate limit service |
 | Rate limit quota | `envoy.filters.http.rate_limit_quota` | |
 | RBAC | `envoy.filters.http.rbac` | |
