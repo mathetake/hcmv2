@@ -773,7 +773,7 @@ fn validate(c: &ExtAuthz) -> Result<(), String> {
       return Err(invalid(
         M,
         &format!("ClearRouteCacheHeaders[{i}]"),
-        "value does not match regex pattern \"^[^\\u0000\\u000A\\u000D]*$\"",
+        "value does not match regex pattern \"^[^\\x00\\n\\r]*$\"",
       ));
     }
   }

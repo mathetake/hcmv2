@@ -86,7 +86,7 @@ pub fn new_factory(
     return Err(invalid(
       "Generic",
       "Header",
-      "value does not match regex pattern \"^:?[0-9a-zA-Z!#$%&\\'*+-.^_|~\\x60]+$\"",
+      "value does not match regex pattern \"^:?[0-9a-zA-Z!#$%&'*+-.^_|~`]+$\"",
     ));
   }
   let Some(secret) = crate::secret::subscribe(secret_config) else {

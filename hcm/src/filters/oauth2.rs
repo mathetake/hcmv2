@@ -463,7 +463,7 @@ impl Config {
     if !credentials.cookie_domain.chars().all(cookie_char_is_valid) {
       return Err(cred(
         "CookieDomain",
-        "value does not match regex pattern \"^$|^[^\\x00-\\x1f\\x7f \\\",;<>\\\\]+$\"",
+        "value does not match regex pattern \"^$|^[^\\\\x00-\\\\x1f\\\\x7f \\\",;<>\\\\\\\\]+$\"",
       ));
     }
     if c.redirect_uri.is_empty() {
@@ -494,7 +494,7 @@ impl Config {
           invalid(
             "OAuth2TokenForwarding",
             "Header",
-            "value does not match regex pattern \"^[^\\u0000\\u000A\\u000D]*$\"",
+            "value does not match regex pattern \"^[^\\x00\\n\\r]*$\"",
           ),
         ))
       },
@@ -561,8 +561,8 @@ impl Config {
         && !(cookie.path.starts_with('/') && cookie.path.chars().all(cookie_char_is_valid))
       {
         return Err(e("CookieConfigValidationError.Path: value does not match \
-                      regex pattern \"^$|^/[^\\x00-\\x1f\\x7f \
-                      \\\",;<>\\\\]*$\""
+                      regex pattern \"^$|^/[^\\\\x00-\\\\x1f\\\\x7f \
+                      \\\",;<>\\\\\\\\]*$\""
           .to_string()));
       }
     }
