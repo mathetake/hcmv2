@@ -2017,7 +2017,10 @@ fn request_check_cases() -> Vec<(&'static str, Vec<Step>)> {
          2\r\naccept: x\r\naccept: y\r\nauthorization: p\r\nauthorization: \
          q\r\nx-envoy-max-retries: 1\r\nx-envoy-max-retries: 2\r\nreferer: r1\r\nreferer: \
          r2\r\ncookie: c=1\r\ncookie: d=2\r\nuser-agent: u1\r\nuser-agent: \
-         u2\r\nx-forwarded-proto: http\r\nx-forwarded-proto: https\r\n",
+         u2\r\nx-forwarded-proto: http\r\nx-forwarded-proto: https\r\nif-match: m1\r\nif-match: \
+         m2\r\nif-none-match: n1\r\nif-none-match: n2\r\nif-modified-since: \
+         d1\r\nif-modified-since: d2\r\nif-unmodified-since: d3\r\nif-unmodified-since: \
+         d4\r\nif-range: r1\r\nif-range: r2\r\npragma: p1\r\npragma: p2\r\n",
       )],
     ),
     (

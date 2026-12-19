@@ -1090,7 +1090,8 @@ fn serve(mut conn: TcpStream, log: &Mutex<Vec<Vec<u8>>>) {
       },
       "/repeated" => b"HTTP/1.1 200 OK\r\ncache-control: a\r\nset-cookie: s=1\r\nvary: x\r\n\
         Cache-Control: b\r\nset-cookie: t=2\r\nvary: y\r\netag: e1\r\netag: e2\r\nx-r: 1\r\n\
-        x-r: 2\r\ncontent-length: 2\r\n\r\nok"
+        x-r: 2\r\nage: 1\r\nage: 2\r\nexpires: x1\r\nexpires: x2\r\nlast-modified: l1\r\n\
+        last-modified: l2\r\ncontent-length: 2\r\n\r\nok"
         .to_vec(),
       "/folded" => b"HTTP/1.1 200 OK\r\nx-folded: a\r\n  b \r\n\tc\r\nx-after: 1\r\n\
         content-length: 2\r\n\r\nok"
