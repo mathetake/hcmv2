@@ -137,6 +137,11 @@ fn filter_changes(
   all
 }
 
+/// Each step on a connection of its own, for requests whose responses can close their connections.
+fn each_alone(steps: Vec<Step>) -> Vec<Step> {
+  steps.into_iter().map(Step::alone).collect()
+}
+
 fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observation {
   backend.take_requests();
   backend.take_traces(hcm);
@@ -154,10 +159,14 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
       Some((last, before)) if last.secret.is_some() => (before, last.secret.as_deref()),
       _ => (steps, None),
     };
-    if !steps.is_empty() {
+    for steps in steps.chunk_by(|_, next| !next.alone) {
       let view = run_client_with(envoy.port(hcm), steps, Some(backend.port));
       client.responses.extend(view.responses);
-      client.end = view.end;
+      client.end = if steps[0].alone && !client.end.is_empty() {
+        format!("{}, {}", client.end, view.end)
+      } else {
+        view.end
+      };
     }
     if let Some(value) = secret {
       envoy.set_secret(hcm, value);
@@ -981,12 +990,14 @@ fn routing_cases() -> Vec<(&'static str, Vec<Step>)> {
     ),
     (
       "recreate_without_the_body_nothing_kept",
+      // The request goes again with its `content-length` and no body, which the upstream waits
+      // for: the next request goes on a connection of its own.
       vec![
         Step::new(
           b"POST / HTTP/1.1\r\nHost: example.com\r\nx-control: response:recreate\r\ncontent-length: \
           2\r\n\r\nab",
         ),
-        req("/", host),
+        req("/", host).alone(),
       ],
     ),
     (
@@ -3421,14 +3432,14 @@ fn csrf_cases() -> Vec<Case> {
   vec![
     (
       "csrf_methods",
-      vec![
+      each_alone(vec![
         send("GET", "/csrf/on", "origin: http://evil.example.com\r\n"),
         send("OPTIONS", "/csrf/on", "origin: http://evil.example.com\r\n"),
         send("post", "/csrf/on", "origin: http://evil.example.com\r\n"),
         send("PUT", "/csrf/on", "origin: http://evil.example.com\r\n"),
         send("DELETE", "/csrf/on", "origin: http://evil.example.com\r\n"),
         send("PATCH", "/csrf/on", "origin: http://evil.example.com\r\n"),
-      ],
+      ]),
     ),
     (
       "csrf_origins",
@@ -3722,7 +3733,7 @@ fn transcoder_cases() -> Vec<Case> {
     ),
     (
       "transcoder_everything",
-      vec![
+      each_alone(vec![
         req(t, "POST", "/echo", json, everything),
         req(t, "POST", "/echo", json, "{s:'single', 'i32':+1, rs:['a',], ri32:[01],}"),
         req(t, "POST", "/echo", json, r#"{"i64":1e3,"u64":"18446744073709551616"}"#),
@@ -3732,11 +3743,14 @@ fn transcoder_cases() -> Vec<Case> {
         req(t, "POST", "/echo", json, r#"{"any":{"id":1}}"#),
         req(t, "POST", "/echo", json, r#"{"any":{"@type":"type.googleapis.com/google.protobuf.Duration","value":"2s"}}"#),
         req(t, "POST", "/echo", json, r#"{"m":{"a":1,"a":2}}"#),
-      ],
+      ]),
     ),
     (
       "transcoder_bad_json",
-      vec![
+      // The first request leaves an HTTP/2 connection whose handshake is over in the pool, which
+      // the TCP pool keeps for the next (see KNOWN_DIFFERENCES.md).
+      each_alone(vec![
+        req(t, "POST", "/echo", json, r#"{"i32":1}"#),
         req(t, "POST", "/echo", json, r#"{"i32":"x"}"#),
         req(t, "POST", "/echo", json, r#"{"nested":{"rn":[{"u32":-1}]}}"#),
         req(t, "POST", "/echo", json, r#"{"os":"a","oi":1}"#),
@@ -3747,11 +3761,11 @@ fn transcoder_cases() -> Vec<Case> {
         req(t, "POST", "/echo", json, r#"{"a":1} x"#),
         req(t, "POST", "/echo", json, &deep),
         Step::new(b"POST /echo HTTP/1.1\r\nHost: transcoder.example.com\r\ncontent-length: 9\r\n\r\n{\"s\":\"\xff\"}"),
-      ],
+      ]),
     ),
     (
       "transcoder_required",
-      vec![
+      each_alone(vec![
         req(t, "POST", "/legacy", json, r#"{"id":1,"inner":{"v":"a"},"items":[{"v":"b"}]}"#),
         req(t, "POST", "/legacy", json, r#"{"inner":{"v":"a"}}"#),
         req(t, "POST", "/legacy", json, r#"{"id":1,"inner":{}}"#),
@@ -3761,7 +3775,7 @@ fn transcoder_cases() -> Vec<Case> {
         req(t, "POST", "/legacy", json, r#"{"id":"x","inner":{"v":"a"}}"#),
         req(t, "POST", "/legacy?id=2", json, r#"{"inner":{"v":"a"}}"#),
         req(t, "POST", "/legacy?inner.v=q", json, r#"{"id":3}"#),
-      ],
+      ]),
     ),
     (
       "transcoder_passthrough",
@@ -3775,7 +3789,7 @@ fn transcoder_cases() -> Vec<Case> {
     ),
     (
       "transcoder_chunked",
-      vec![
+      each_alone(vec![
         Step::new(chunked(t, "/echo", &["{\"s\":\"a", "bc\",\"i3", "2\":1", "2,\"by\":\"\u{e9}", "\"}"]).as_bytes()),
         Step::new(chunked(t, "/echo", &["{\"s\":\"\\u00", "e9\"}"]).as_bytes()),
         Step::new(chunked(t, "/shelves:batch", &["[{\"id\":1},", "{\"id\":2}", ",{\"id\":3}]"]).as_bytes()),
@@ -3783,7 +3797,7 @@ fn transcoder_cases() -> Vec<Case> {
         Step::new(chunked(t, "/shelves:batch", &[r#"{"id":1}"#]).as_bytes()),
         Step::new(chunked(t, "/shelves:batch", &["[{\"id\":\"x\"}]"]).as_bytes()),
         Step::new(chunked(t, "/chat", &["[{\"id\":1}", ",{\"theme\":\"t\"}]"]).as_bytes()),
-      ],
+      ]),
     ),
     (
       "transcoder_responses",
@@ -3831,7 +3845,7 @@ fn transcoder_cases() -> Vec<Case> {
     ),
     (
       "transcoder_options",
-      vec![
+      each_alone(vec![
         req(opts, "GET", "/shelves/12?api_key=k", "", ""),
         req(opts, "GET", "/shelves/12?genre=fiction", "", ""),
         req(opts, "GET", "/shelves/12?genre=Fiction-x", "", ""),
@@ -3847,7 +3861,7 @@ fn transcoder_cases() -> Vec<Case> {
         req(opts, "GET", "/shelves/1", &answer("trailers-only-5"), ""),
         req(opts, "POST", "/shelves", json, &format!(r#"{{"theme":"{}"}}"#, "x".repeat(80))),
         req(opts, "GET", "/shelves/1", &answer("repeat-12"), ""),
-      ],
+      ]),
     ),
     (
       "transcoder_sse",
@@ -7195,12 +7209,12 @@ fn custom_response_cases() -> Vec<(Additions<'static>, Vec<Case>)> {
     ),
     (
       "custom_response_of_a_status_after_a_request_header",
-      vec![
+      each_alone(vec![
         with("/z/s400/20", ""),
         with("/z/s400/20", "x-custom: yes\r\n"),
         with("/z/s200/20", "x-custom: yes\r\n"),
         with("/z/s200/20", ""),
-      ],
+      ]),
     ),
   ];
 

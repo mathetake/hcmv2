@@ -5977,6 +5977,8 @@ pub struct Step {
   /// Instead of anything the client does: the value that the generic secret `dynamic` of the
   /// listener gets, before the steps after this one run on a connection of their own.
   pub secret: Option<String>,
+  /// The step and the ones after it run on a new connection.
+  pub alone: bool,
 }
 
 impl Step {
@@ -5993,7 +5995,15 @@ impl Step {
       h2_window: None,
       coding: false,
       secret: None,
+      alone: false,
     }
+  }
+
+  /// The step and the ones after it run on a new connection, as a step after a response that
+  /// closes the connection must.
+  pub fn alone(mut self) -> Self {
+    self.alone = true;
+    self
   }
 
   /// The generic secret `dynamic` of the listener becomes `value`, and the steps after this one
