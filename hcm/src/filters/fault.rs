@@ -21,7 +21,7 @@ use crate::metrics::{Counter, Gauge};
 use crate::router::matcher::HeaderMatcher;
 use crate::router::mutation::HeaderMutations;
 use crate::router::{fractional_percent, simple_atoi_u64, RouteConfig};
-use crate::timers::{TimerService, Timers};
+use crate::timers::Timers;
 use crate::{runtime, with};
 use envoy_types::pb::envoy::config::core::v3::HeaderValueOption;
 use envoy_types::pb::envoy::extensions::filters::common::fault::v3::fault_delay::FaultDelaySecifier;
@@ -466,7 +466,7 @@ pub fn new_factory(
     settings,
     stats: Stats::new(ctx),
     active: active_faults(&format!("http.{}.fault.active_faults", ctx.stat_prefix)),
-    timers: TimerService::global().clone(),
+    timers: crate::timers::global(),
     clock: Arc::new(crate::clock::monotonic),
     random: Arc::new(|| uuid::Uuid::new_v4().as_u64_pair().0),
   }))))

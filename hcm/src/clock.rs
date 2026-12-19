@@ -2,8 +2,10 @@
 //! done for an event happens at about the same time.
 
 use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+/// Fuzz builds read no clock: see [`FUZZ_MILLIS`].
+#[cfg_attr(fuzzing, allow(dead_code))]
 #[derive(Clone, Copy)]
 struct Read {
   /// An [`Event`] is held, so a clock read is kept until it drops.
@@ -52,8 +54,36 @@ impl Drop for Event {
   }
 }
 
+/// In fuzz builds, the milliseconds a fuzz target's input has moved the clocks on, which both
+/// clocks read: a run does what its input says, whenever it runs.
+#[cfg(any(test, fuzzing))]
+pub static FUZZ_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The Unix time in milliseconds at which a fuzz run's clocks start.
+#[cfg(any(test, fuzzing))]
+pub const FUZZ_EPOCH_MILLIS: u64 = 1_700_000_000_000;
+
+#[cfg(any(test, fuzzing))]
+pub fn fuzz_millis() -> u64 {
+  FUZZ_MILLIS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The time since the clock was first read.
+#[cfg(fuzzing)]
 pub fn monotonic() -> Duration {
+  Duration::from_millis(fuzz_millis())
+}
+
+/// Milliseconds since the Unix epoch.
+#[cfg(fuzzing)]
+pub fn wall_millis() -> u64 {
+  FUZZ_EPOCH_MILLIS + fuzz_millis()
+}
+
+/// The time since the clock was first read.
+#[cfg(not(fuzzing))]
+pub fn monotonic() -> Duration {
+  use std::time::Instant;
   static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
   let start = *START.get_or_init(Instant::now);
   READ.with(|r| {
@@ -73,6 +103,7 @@ pub fn monotonic() -> Duration {
 }
 
 /// Milliseconds since the Unix epoch.
+#[cfg(not(fuzzing))]
 pub fn wall_millis() -> u64 {
   READ.with(|r| {
     let read = r.get();

@@ -31,7 +31,7 @@ use crate::headers::HeaderMap;
 use crate::metadata;
 use crate::metrics::Counter;
 use crate::router::{millis, simple_atoi_u64, RouteConfig};
-use crate::timers::{TimerService, Timers};
+use crate::timers::Timers;
 use config::ext_proc_per_route::Override;
 use config::external_processor::RouteCacheAction;
 use config::metadata_options::MetadataNamespaces;
@@ -590,7 +590,7 @@ impl Config {
         DEFAULT_REMOTE_CLOSE_TIMEOUT_MS,
       ),
       stats: Stats::new(ctx, &c.stat_prefix),
-      timers: TimerService::global().clone(),
+      timers: crate::timers::global(),
     })
   }
 

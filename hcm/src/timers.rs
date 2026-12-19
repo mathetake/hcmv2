@@ -19,6 +19,79 @@ pub trait Timers: Send + Sync {
   fn cancel(&self, handle: u64);
 }
 
+/// The timers of the HTTP filters: the module's [`TimerService`], or in fuzz builds the
+/// [`FuzzTimers`] that the fuzz target's input fires.
+pub fn global() -> Arc<dyn Timers> {
+  #[cfg(fuzzing)]
+  return FuzzTimers::global().clone();
+  #[cfg(not(fuzzing))]
+  TimerService::global().clone()
+}
+
+/// A timer of [`FuzzTimers`]: its deadline, its waker and its event ID.
+#[cfg(any(test, fuzzing))]
+type FuzzTimer = (u64, Arc<dyn Wake>, u64);
+
+/// Timers that wait for a fuzz target's input to fire them, rather than for a thread, at the
+/// deadlines of [`crate::clock::fuzz_millis`].
+#[cfg(any(test, fuzzing))]
+#[derive(Default)]
+pub struct FuzzTimers {
+  /// By handle.
+  timers: Mutex<std::collections::BTreeMap<u64, FuzzTimer>>,
+  next_handle: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(test, fuzzing))]
+impl FuzzTimers {
+  pub fn global() -> &'static Arc<FuzzTimers> {
+    static TIMERS: OnceLock<Arc<FuzzTimers>> = OnceLock::new();
+    TIMERS.get_or_init(Arc::default)
+  }
+
+  /// Fires the timer that `pick` picks among those that wait, the clock moved on to its deadline
+  /// if that is later; false if none waits.
+  pub fn fire(&self, pick: usize) -> bool {
+    let fired = {
+      let mut timers = self.timers.lock().unwrap();
+      let handle = timers.keys().nth(pick % timers.len().max(1)).copied();
+      handle.and_then(|h| timers.remove(&h))
+    };
+    let Some((at, waker, event_id)) = fired else {
+      return false;
+    };
+    crate::clock::FUZZ_MILLIS.fetch_max(at, std::sync::atomic::Ordering::Relaxed);
+    waker.wake(event_id);
+    true
+  }
+
+  /// Drops the timers that wait, as a new run starts.
+  pub fn clear(&self) {
+    let timers = std::mem::take(&mut *self.timers.lock().unwrap());
+    drop(timers);
+  }
+}
+
+#[cfg(any(test, fuzzing))]
+impl Timers for FuzzTimers {
+  fn schedule(&self, after: Duration, waker: Arc<dyn Wake>, event_id: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let handle = self.next_handle.fetch_add(1, Relaxed) + 1;
+    let at = crate::clock::fuzz_millis().saturating_add(after.as_millis() as u64);
+    self
+      .timers
+      .lock()
+      .unwrap()
+      .insert(handle, (at, waker, event_id));
+    handle
+  }
+
+  fn cancel(&self, handle: u64) {
+    let removed = self.timers.lock().unwrap().remove(&handle);
+    drop(removed);
+  }
+}
+
 impl Timers for TimerService {
   fn schedule(&self, after: Duration, waker: Arc<dyn Wake>, event_id: u64) -> u64 {
     TimerService::schedule(self, after, waker, event_id)
@@ -201,6 +274,24 @@ mod tests {
   fn waker() -> (Arc<dyn Wake>, mpsc::Receiver<u64>) {
     let (tx, rx) = mpsc::channel();
     (Arc::new(Sender(Mutex::new(tx))), rx)
+  }
+
+  #[test]
+  fn fuzz_timers_fire_as_picked_at_their_deadlines() {
+    let timers = FuzzTimers::default();
+    let (w, rx) = waker();
+    let start = crate::clock::fuzz_millis();
+    timers.schedule(Duration::from_millis(500), w.clone(), 1);
+    let canceled = timers.schedule(Duration::from_millis(100), w.clone(), 2);
+    timers.schedule(Duration::from_millis(300), w, 3);
+    timers.cancel(canceled);
+    assert!(timers.fire(1));
+    assert_eq!(rx.try_recv().unwrap(), 3);
+    assert!(crate::clock::fuzz_millis() >= start + 300);
+    assert!(timers.fire(7));
+    assert_eq!(rx.try_recv().unwrap(), 1);
+    assert!(!timers.fire(0));
+    assert!(rx.try_recv().is_err());
   }
 
   #[test]

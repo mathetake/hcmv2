@@ -2,6 +2,7 @@
 //! routes and filters, and a downstream, its upstreams and its timers doing what the input says,
 //! as Envoy would have the network filter do.
 
+use crate::clock::FUZZ_MILLIS as MILLIS;
 use crate::connection::{Action, Environment, Text, UpstreamFailure, UpstreamId};
 use crate::downstream::{
   DownstreamConnection,
@@ -19,7 +20,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::abi::{
   envoy_dynamic_module_type_socket_option_state as State,
 };
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 /// The connection manager's configuration, as JSON of the `HttpConnectionManager`.
@@ -419,7 +420,7 @@ const FILTERS_CONFIG: &str = r#"{
     }},
     {"name": "lua", "disabled": true, "typed_config": {
       "@type": "type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua",
-      "source_codes": {"main": {"inline_string": "function envoy_on_request(h) local hs = h:headers(); hs:add('x-lua', 'in'); local p = hs:get(':path') or ''; if p:find('/lua/body', 1, true) == 1 then local b = h:body(); if b then hs:replace('x-len', tostring(b:length())); b:setBytes('replaced') end end; if p:find('/lua/call', 1, true) == 1 then local rh, rb = h:httpCall('backend', {[':method'] = 'GET', [':path'] = '/side', [':authority'] = 'h'}, 'q', 500); hs:add('x-call', rh and rh[':status'] or 'none') end; if p:find('/lua/respond', 1, true) == 1 then h:respond({[':status'] = '403', ['x-lua'] = 'respond'}, 'denied') end; h:streamInfo():dynamicMetadata():set('lua', 'path', p) end function envoy_on_response(h) local hs = h:headers(); hs:add('x-lua-out', hs:get(':status') or ''); local b = h:body(); if b then h:headers():add('x-out-len', tostring(b:length())) end end"}}
+      "source_codes": {"main": {"inline_string": "function envoy_on_request(h) local hs = h:headers(); hs:add('x-lua', 'in'); local p = hs:get(':path') or ''; if p:find('/lua/body', 1, true) == 1 then local b = h:body(); if b then h:headers():replace('x-len', tostring(b:length())); b:setBytes('replaced') end end; if p:find('/lua/call', 1, true) == 1 then local rh, rb = h:httpCall('backend', {[':method'] = 'GET', [':path'] = '/side', [':authority'] = 'h'}, 'q', 500); h:headers():add('x-call', rh and rh[':status'] or 'none') end; if p:find('/lua/respond', 1, true) == 1 then h:respond({[':status'] = '403', ['x-lua'] = 'respond'}, 'denied') end; h:streamInfo():dynamicMetadata():set('lua', 'path', p) end function envoy_on_response(h) local hs = h:headers(); hs:add('x-lua-out', hs:get(':status') or ''); local b = h:body(); if b then h:headers():add('x-out-len', tostring(b:length())) end end"}}
     }},
     {"name": "ratelimit", "disabled": true, "typed_config": {
       "@type": "type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimit",
@@ -515,9 +516,6 @@ fn load(config: &str) -> Arc<crate::connection::Shared> {
   Arc::new(shared)
 }
 
-/// The monotonic clock in milliseconds, which only the input moves. It goes on from one run to
-/// the next, as the configuration's state does.
-static MILLIS: AtomicU64 = AtomicU64::new(0);
 /// The clusters' circuit breakers are open.
 static BREAKERS_OPEN: AtomicBool = AtomicBool::new(false);
 /// Envoy drains the connections.
@@ -627,12 +625,13 @@ impl crate::config_env::ConfigEnv for ConfigEnv {
   }
 }
 
-/// The clocks of [`MILLIS`], and fixed identifiers.
+/// The clocks of [`crate::clock::FUZZ_MILLIS`], as the module's own clocks read it, and fixed
+/// identifiers.
 struct Clock;
 
 impl Environment for Clock {
   fn now_millis(&self) -> u64 {
-    1_700_000_000_000 + self.monotonic_millis()
+    crate::clock::FUZZ_EPOCH_MILLIS + self.monotonic_millis()
   }
 
   fn monotonic_millis(&self) -> u64 {
@@ -842,6 +841,11 @@ pub fn filters(data: &[u8]) {
 /// Runs a connection of `shared`, and gives what went to the downstream and to the upstreams.
 fn run(shared: &Arc<crate::connection::Shared>, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
   let shared = shared.clone();
+  // The clock goes on from one run to the next, as the configuration's state does, and an hour on
+  // at the start of each: the rate limits and windows of the configuration start each run as they
+  // start the first. The filters' timers of the last run go.
+  MILLIS.fetch_add(3_600_000, Ordering::Relaxed);
+  crate::timers::FuzzTimers::global().clear();
   BREAKERS_OPEN.store(false, Ordering::Relaxed);
   DRAINING.store(false, Ordering::Relaxed);
   let advance = |ms: u64| MILLIS.fetch_add(ms, Ordering::Relaxed);
@@ -911,6 +915,10 @@ fn run(shared: &Arc<crate::connection::Shared>, data: &[u8]) -> (Vec<u8>, Vec<u8
           Some(id) => c.on_upstream_pending(id),
           None => Vec::new(),
         },
+        11 if flag => {
+          crate::timers::FuzzTimers::global().fire(usize::from(input.byte()));
+          Vec::new()
+        },
         11 => match input.pick(&world.timers) {
           Some((token, ms)) => {
             world.timers.retain(|(t, _)| *t != token);
@@ -949,8 +957,8 @@ fn run(shared: &Arc<crate::connection::Shared>, data: &[u8]) -> (Vec<u8>, Vec<u8
 }
 
 /// Fuzz targets run without Envoy, which defines these: nothing is logged, and no lease of a
-/// circuit breaker is Envoy's.
-#[cfg(fuzzing)]
+/// circuit breaker is Envoy's. Tests define their own.
+#[cfg(all(fuzzing, not(test)))]
 mod envoy {
   use envoy_proxy_dynamic_modules_rust_sdk::abi::{
     envoy_dynamic_module_type_log_level as Level,

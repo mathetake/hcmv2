@@ -25,7 +25,7 @@ use crate::filter::{
 use crate::metrics::{Counter, Gauge, Histogram};
 use crate::router::RouteConfig;
 use crate::runtime;
-use crate::timers::{TimerService, Timers};
+use crate::timers::Timers;
 use envoy_types::pb::envoy::extensions::filters::http::bandwidth_limit::v3::BandwidthLimit;
 use prost::Message;
 use std::sync::Arc;
@@ -219,14 +219,14 @@ pub fn new_factory(
   _: &FactoryContext,
   config: &[u8],
 ) -> Result<Box<dyn HttpFilterFactory>, String> {
-  let timers = TimerService::global().clone();
+  let timers = crate::timers::global();
   let config = Config::new(config, false, clock(), timers)?;
   Ok(Box::new(Factory(Arc::new(config))))
 }
 
 /// A route's configuration has a bucket and stats of its own.
 pub fn new_route_config(config: &[u8]) -> Result<RouteConfig, String> {
-  let timers = TimerService::global().clone();
+  let timers = crate::timers::global();
   Ok(Arc::new(Config::new(config, true, clock(), timers)?))
 }
 

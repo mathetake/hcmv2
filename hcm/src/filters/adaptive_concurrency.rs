@@ -15,7 +15,7 @@ use crate::filter::{
 };
 use crate::metrics::{Counter, Gauge};
 use crate::runtime;
-use crate::timers::{TimerService, Timers, Wake};
+use crate::timers::{Timers, Wake};
 use envoy_types::pb::envoy::extensions::filters::http::adaptive_concurrency::v3 as proto;
 use envoy_types::pb::envoy::r#type::v3::{Percent, StatusCode};
 use envoy_types::pb::google::protobuf::Duration as ProtoDuration;
@@ -707,7 +707,7 @@ struct Deps {
 impl Default for Deps {
   fn default() -> Self {
     Self {
-      timers: TimerService::global().clone(),
+      timers: crate::timers::global(),
       clock: Arc::new(crate::clock::monotonic),
       random: Arc::new(|| uuid::Uuid::new_v4().as_u64_pair().0),
     }
