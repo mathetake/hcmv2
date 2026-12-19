@@ -37,6 +37,8 @@ pub mod filter_chain;
 pub mod filter_state;
 pub mod filters;
 pub mod format;
+#[cfg(any(test, fuzzing))]
+pub mod fuzzing;
 pub mod headers;
 pub mod id_map;
 pub mod local_reply;

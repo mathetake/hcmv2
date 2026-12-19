@@ -49,3 +49,10 @@ path = "fuzz_targets/upstream.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "connection"
+path = "fuzz_targets/connection.rs"
+test = false
+doc = false
+bench = false

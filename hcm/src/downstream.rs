@@ -20,7 +20,7 @@ use std::ptr::NonNull;
 #[derive(Debug)]
 pub enum RetryLease {
   Envoy(#[allow(dead_code)] envoy_proxy_dynamic_modules_rust_sdk::network::ClusterResource),
-  #[cfg(test)]
+  #[cfg(any(test, fuzzing))]
   Test(#[allow(dead_code)] Box<dyn std::any::Any + Send>),
 }
 
