@@ -163,6 +163,10 @@ impl State {
   fn load(script: &Script) -> Result<Lua, String> {
     // SAFETY: the `debug` and `ffi` libraries are open to the script, as Envoy opens them.
     let lua = unsafe { Lua::unsafe_new() };
+    // LuaJIT keeps the buffers of the traces it records through pointers below their start, so
+    // LeakSanitizer takes them for leaks: a fuzz target runs the scripts in the interpreter.
+    #[cfg(fuzzing)]
+    lua.load("jit.off()").exec().map_err(|e| e.to_string())?;
     let prepend = |field: &str, patterns: &str| -> mlua::Result<()> {
       if patterns.is_empty() {
         return Ok(());
