@@ -299,17 +299,32 @@ fn balsa_lengths<'a>(values: impl Iterator<Item = &'a [u8]>) -> Result<Option<Le
   Ok(first)
 }
 
-/// The `content-length` values of the header lines of `block` from `from` on, to its blank line.
-fn raw_lengths(block: &[u8], from: usize) -> impl Iterator<Item = &[u8]> {
+/// The values of the header lines named `name` of `block` from `from` on, to its blank line.
+fn raw_values<'a>(
+  block: &'a [u8],
+  from: usize,
+  name: &'static [u8],
+) -> impl Iterator<Item = &'a [u8]> {
   block[from ..]
     .split(|c| *c == b'\n')
     .take_while(|line| !line.is_empty() && *line != b"\r")
-    .filter_map(|line| {
+    .filter_map(move |line| {
       let colon = line.iter().position(|c| *c == b':')?;
       line[.. colon]
-        .eq_ignore_ascii_case(b"content-length")
+        .eq_ignore_ascii_case(name)
         .then(|| &line[colon + 1 ..])
     })
+}
+
+/// `BalsaFrame::ProcessTransferEncodingLine`: whether Balsa reads a response as chunked, from the
+/// value of its last `transfer-encoding` line as it came, of which the bytes up to a space at
+/// either end are no part.
+fn balsa_chunked<'a>(values: impl Iterator<Item = &'a [u8]>) -> bool {
+  values.last().is_some_and(|v| {
+    let start = v.iter().position(|c| *c > b' ').unwrap_or(v.len());
+    let end = v.iter().rposition(|c| *c > b' ').map_or(start, |i| i + 1);
+    v[start .. end].eq_ignore_ascii_case(b"chunked")
+  })
 }
 
 fn parse_content_length(v: &[u8]) -> Option<u64> {
@@ -1325,6 +1340,8 @@ pub struct Http1Client {
   upgraded: bool,
   /// What Balsa read of the lengths of the head being read, before its lone `\r`s were taken out.
   lengths: Option<Result<Option<Length>, ()>>,
+  /// Whether Balsa read the head being read as chunked, before its lone `\r`s were taken out.
+  balsa_chunked: Option<bool>,
 }
 
 impl Default for Http1Client {
@@ -1344,6 +1361,7 @@ impl Default for Http1Client {
       keep_alive: false,
       upgraded: false,
       lengths: None,
+      balsa_chunked: None,
     }
   }
 }
@@ -1683,7 +1701,16 @@ impl Http1Client {
                 .map_or(0, |i| i + 1);
               return match body::lone_crs(&self.buf, from) {
                 Some(crs) if !crs.is_empty() => {
-                  self.lengths = Some(balsa_lengths(raw_lengths(&self.buf, from)));
+                  self.lengths = Some(balsa_lengths(raw_values(
+                    &self.buf,
+                    from,
+                    b"content-length",
+                  )));
+                  self.balsa_chunked = Some(balsa_chunked(raw_values(
+                    &self.buf,
+                    from,
+                    b"transfer-encoding",
+                  )));
                   self.buf = body::without(&self.buf, &crs);
                   true
                 },
@@ -1700,6 +1727,7 @@ impl Http1Client {
             return self.fail(CodecError::BadRequest("upstream.codec_error"));
           };
           let status = u32::from(status);
+          let balsa_chunked = self.balsa_chunked.take();
           let lengths = self.lengths.take().unwrap_or_else(|| {
             balsa_lengths(
               parsed_headers
@@ -1789,6 +1817,9 @@ impl Http1Client {
             {
               Err(CodecError::BadRequest("http1.codec_error"))
             },
+            // A coding that came to `chunked` only once its `\r`s were out is one Balsa does not
+            // know, and does not refuse: the response is read to its close.
+            Ok(Some(Framing::Chunked)) if balsa_chunked == Some(false) => Ok(None),
             framing => framing,
           };
           let framing = match framing {
@@ -4121,6 +4152,55 @@ mod tests {
           _ => panic!("{name:?} {at_once}: {events:?}"),
         }
       }
+    }
+  }
+
+  /// Balsa reads a coding with a lone `\r` inside as one it does not know, and so a response with
+  /// no length, which is read to its close; one with the `\r` at an end as `chunked`.
+  #[test]
+  fn a_coding_with_a_lone_cr_inside_is_not_chunked() {
+    for (coding, chunked) in [
+      (&b"chunke\rd"[..], false),
+      (b"c\rhunked", false),
+      (b"\rchunked", true),
+      (b"chunked\r \r", true),
+    ] {
+      let mut c = Http1Client::default();
+      request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+      let head = [
+        &b"HTTP/1.1 200 OK\r\ntransfer-encoding: "[..],
+        coding,
+        b"\r\n\r\n1\r\na\r\n0\r\n\r\n",
+      ]
+      .concat();
+      c.dispatch(&head, !chunked);
+      let events = drain_client(&mut c);
+      let body: Vec<u8> = events
+        .iter()
+        .filter_map(|e| match e {
+          ClientEvent::Data { data, .. } => Some(data.to_vec()),
+          _ => None,
+        })
+        .flatten()
+        .collect();
+      let name = String::from_utf8_lossy(coding);
+      let want: &[u8] = if chunked {
+        b"a"
+      } else {
+        b"1\r\na\r\n0\r\n\r\n"
+      };
+      assert_eq!(body, want, "{name:?}: {events:?}");
+      assert!(
+        matches!(
+          events.last(),
+          Some(ClientEvent::Data {
+            end_stream: true,
+            ..
+          })
+        ),
+        "{name:?}: {events:?}"
+      );
+      assert_eq!(c.reusable(), chunked, "{name:?}");
     }
   }
 
