@@ -5923,6 +5923,26 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
       "upstream_switch_of_protocols_to_no_upgrade",
       vec![get("/raw/485454502f312e312031303120430d0a0d0a78797a"), get("/")],
     ),
+    (
+      "upstream_lone_cr_in_a_value",
+      vec![get("/raw/485454502f312e3120323030204f4b0d0a783a20610d620d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_lone_cr_in_a_length",
+      vec![get("/raw/485454502f312e3120323030204f4b0d0a636f6e74656e742d6c656e6774683a20320d330d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_not_modified_with_lengths_alike",
+      vec![get("/raw/485454502f312e3120333034204f4b0d0a636f6e74656e742d6c656e6774683a2031780d0a636f6e74656e742d6c656e6774683a2031790d0a0d0a"), get("/")],
+    ),
+    (
+      "upstream_empty_length_then_one",
+      vec![get("/raw/485454502f312e3120323030204f4b0d0a636f6e74656e742d6c656e6774683a0d0a636f6e74656e742d6c656e6774683a20320d0a0d0a6f6b"), get("/")],
+    ),
+    (
+      "upstream_lone_cr_in_a_trailer",
+      vec![get("/raw/485454502f312e3120323030204f4b0d0a7472616e736665722d656e636f64696e673a206368756e6b65640d0a0d0a320d0a6f6b0d0a300d0a783a20610d620d0a0d0a"), get("/")],
+    ),
     ("upstream_status_999", vec![get("/status/999"), get("/")]),
     ("upstream_status_0", vec![get("/status/0"), get("/")]),
     ("upstream_status_2xx", vec![get("/status/2xx"), get("/")]),

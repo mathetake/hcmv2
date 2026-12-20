@@ -99,6 +99,8 @@ pub struct BodyDecoder {
   reject_folds: bool,
   /// The trailers had lines that go on in the next (`obs-fold`), which were joined.
   folded: bool,
+  /// The lone `\r`s of the trailers' values are taken out, as of a response's.
+  lone_crs: bool,
 }
 
 impl BodyDecoder {
@@ -123,6 +125,7 @@ impl BodyDecoder {
       max_trailers: usize::MAX,
       reject_folds: false,
       folded: false,
+      lone_crs: false,
     })
   }
 
@@ -138,6 +141,13 @@ impl BodyDecoder {
   /// `http1.obsolete_line_folding`, rather than being joined.
   pub fn rejecting_folds(mut self, reject: bool) -> Self {
     self.reject_folds = reject;
+    self
+  }
+
+  /// The lone `\r`s of the trailers' values are taken out once all of them are in, as Envoy's
+  /// codec takes them out of a response's, rather than failing the message.
+  pub fn taking_lone_crs(mut self) -> Self {
+    self.lone_crs = true;
     self
   }
 
@@ -170,6 +180,7 @@ impl BodyDecoder {
       max_trailers: usize::MAX,
       reject_folds: false,
       folded: false,
+      lone_crs: false,
     }
   }
 
@@ -377,13 +388,32 @@ impl BodyDecoder {
               rest
             } else {
               self.folded = true;
-              joined = unfolded(rest, &folds);
+              joined = without(rest, &folds);
               &joined[..]
             };
-            let removed: usize = folds.iter().map(|f| f.len()).sum();
+            let mut removed: usize = folds.iter().map(|f| f.len()).sum();
+            let crs = if self.lone_crs {
+              lone_crs(block, 0)
+            } else {
+              Some(SmallVec::new())
+            };
+            let stripped;
+            let block = match &crs {
+              Some(crs) if !crs.is_empty() => {
+                removed += crs.len();
+                stripped = without(block, crs);
+                &stripped[..]
+              },
+              _ => block,
+            };
             let mut stack = [httparse::EMPTY_HEADER; STACK_TRAILERS];
             let mut heap;
-            let mut parsed = httparse::parse_headers(block, &mut stack);
+            let mut parsed = if crs.is_none() {
+              // Balsa reads none of the trailers before the line that ends them.
+              Ok(httparse::Status::Partial)
+            } else {
+              httparse::parse_headers(block, &mut stack)
+            };
             if parsed == Err(httparse::Error::TooManyHeaders) {
               let lines = block.iter().filter(|&&b| b == b'\n').count();
               heap = vec![httparse::EMPTY_HEADER; lines];
@@ -538,13 +568,40 @@ pub fn folds(block: &[u8], from: usize) -> SmallVec<[Range<usize>; 2]> {
   folds
 }
 
-/// `block` without the line breaks of `folds`.
-fn unfolded(block: &[u8], folds: &[Range<usize>]) -> Vec<u8> {
+/// The lone `\r`s of the values of the header lines of `block` from `from` on: each `\r` after the
+/// first `:` of its line that a byte other than `\n` follows. `None` until the blank line that
+/// ends the lines is in, as what follows a `\r` that ends what is in is not known yet. Balsa
+/// refuses none in a response, and Envoy's codec takes every `\r` and `\n` out of a value.
+pub fn lone_crs(block: &[u8], from: usize) -> Option<SmallVec<[Range<usize>; 2]>> {
+  let mut crs = SmallVec::new();
+  let mut line = from;
+  while let Some(n) = block.get(line ..)?.iter().position(|c| *c == b'\n') {
+    let text = &block[line .. line + n];
+    if text.is_empty() || text == b"\r" {
+      return Some(crs);
+    }
+    if let Some(colon) = text.iter().position(|c| *c == b':') {
+      // The last byte is the line's own `\r`, if it is one.
+      let value = colon + 1 .. (text.len() - 1).max(colon + 1);
+      for (i, c) in text[value.clone()].iter().enumerate() {
+        if *c == b'\r' {
+          let at = line + value.start + i;
+          crs.push(at .. at + 1);
+        }
+      }
+    }
+    line += n + 1;
+  }
+  None
+}
+
+/// `block` without the bytes of `ranges`, which are in order and apart.
+pub fn without(block: &[u8], ranges: &[Range<usize>]) -> Vec<u8> {
   let mut out = Vec::with_capacity(block.len());
   let mut at = 0;
-  for f in folds {
-    out.extend_from_slice(&block[at .. f.start]);
-    at = f.end;
+  for r in ranges {
+    out.extend_from_slice(&block[at .. r.start]);
+    at = r.end;
   }
   out.extend_from_slice(&block[at ..]);
   out
@@ -1015,6 +1072,33 @@ mod tests {
 
   /// Trailers take the bytes a head may take at most, and those that are kept are as many as a
   /// head may have headers at most. Those that are not kept are not counted.
+  /// A response's trailers have the lone `\r`s of their values taken out once they are all in;
+  /// a request's are refused for them.
+  #[test]
+  fn lone_crs_are_taken_out_of_a_responses_trailers() {
+    let input = b"2\r\nok\r\n0\r\nx: a\rb\r\ny: c\r\n\r\n";
+    for at_once in [true, false] {
+      let d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+      assert_eq!(
+        read(d.taking_lone_crs(), input, at_once),
+        (b"ok".to_vec(), true, None)
+      );
+      let d = BodyDecoder::new(Framing::Chunked, false).unwrap();
+      assert!(read(d, input, at_once).2.is_some());
+    }
+    let mut d = BodyDecoder::new(Framing::Chunked, true)
+      .unwrap()
+      .taking_lone_crs();
+    let mut buf = input.to_vec();
+    let events = d.decode(&mut buf, false).unwrap();
+    let Some(BodyEvent::Trailers(t)) = events.last() else {
+      panic!("{events:?}");
+    };
+    assert_eq!(t.get(b"x"), Some(&b"ab"[..]));
+    assert_eq!(t.get(b"y"), Some(&b"c"[..]));
+    assert!(buf.is_empty());
+  }
+
   #[test]
   fn trailers_are_bounded() {
     let too_large = Some(CodecError::HeadersTooLarge("http1.headers_too_large"));

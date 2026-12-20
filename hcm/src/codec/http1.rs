@@ -249,11 +249,67 @@ fn sanitize_connection_header(headers: &mut HeaderMap) -> bool {
   true
 }
 
-/// Whether there is one `content-length` header, and no `transfer-encoding`.
-fn one_length(headers: &HeaderMap) -> bool {
-  // Headers of one name may have come joined with commas.
-  let lengths = headers.get_all_inline(b"content-length");
-  !headers.contains(b"transfer-encoding") && lengths.len() == 1 && !lengths[0].contains(&b',')
+/// What Balsa reads of a `content-length` value, once the bytes up to a space around it are
+/// trimmed: all digits, or the digits before something else or before they run past `u64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Length {
+  Valid(u64),
+  Invalid(u64),
+  Overflow(u64),
+}
+
+impl Length {
+  fn of(v: &[u8]) -> Self {
+    let start = v.iter().position(|c| *c > b' ').unwrap_or(v.len());
+    let end = v.iter().rposition(|c| *c > b' ').map_or(start, |i| i + 1);
+    let mut n: u64 = 0;
+    for c in &v[start .. end] {
+      if !c.is_ascii_digit() {
+        return Self::Invalid(n);
+      }
+      match n
+        .checked_mul(10)
+        .and_then(|m| m.checked_add(u64::from(c - b'0')))
+      {
+        Some(m) => n = m,
+        None => return Self::Overflow(n),
+      }
+    }
+    if start == end {
+      Self::Invalid(0)
+    } else {
+      Self::Valid(n)
+    }
+  }
+}
+
+/// Balsa's reading of the `content-length` values of a response, in their order, or `Err` for
+/// `MULTIPLE_CONTENT_LENGTH_KEYS`: a value after the first passes only when it reads as the first
+/// does, and that is no valid length.
+fn balsa_lengths<'a>(values: impl Iterator<Item = &'a [u8]>) -> Result<Option<Length>, ()> {
+  let mut first = None;
+  for v in values {
+    let length = Length::of(v);
+    match first {
+      None => first = Some(length),
+      Some(f) if f == length && !matches!(f, Length::Valid(_)) => {},
+      Some(_) => return Err(()),
+    }
+  }
+  Ok(first)
+}
+
+/// The `content-length` values of the header lines of `block` from `from` on, to its blank line.
+fn raw_lengths(block: &[u8], from: usize) -> impl Iterator<Item = &[u8]> {
+  block[from ..]
+    .split(|c| *c == b'\n')
+    .take_while(|line| !line.is_empty() && *line != b"\r")
+    .filter_map(|line| {
+      let colon = line.iter().position(|c| *c == b':')?;
+      line[.. colon]
+        .eq_ignore_ascii_case(b"content-length")
+        .then(|| &line[colon + 1 ..])
+    })
 }
 
 fn parse_content_length(v: &[u8]) -> Option<u64> {
@@ -1267,6 +1323,8 @@ pub struct Http1Client {
   keep_alive: bool,
   /// The upstream switched protocols; the rest of the connection is raw bytes.
   upgraded: bool,
+  /// What Balsa read of the lengths of the head being read, before its lone `\r`s were taken out.
+  lengths: Option<Result<Option<Length>, ()>>,
 }
 
 impl Default for Http1Client {
@@ -1285,6 +1343,7 @@ impl Default for Http1Client {
       enable_trailers: false,
       keep_alive: false,
       upgraded: false,
+      lengths: None,
     }
   }
 }
@@ -1611,19 +1670,47 @@ impl Http1Client {
             // A head of more bytes than a response's may take.
             Ok(_) => return self.fail(CodecError::BadRequest("upstream.codec_error")),
             Err(_) => {
-              // Header lines that go on in the next are joined, as Envoy's codec joins them.
+              // Header lines that go on in the next are joined, as Envoy's codec joins them, and
+              // the lone `\r`s of values are taken out once the head is all in, as Balsa refuses
+              // none in a response and Envoy's codec takes every `\r` out of a value.
               let lent = std::mem::take(&mut self.lent);
               self.buf.extend_from_slice(lent);
-              if unfold(&mut self.buf) == 0 {
-                return self.fail(CodecError::BadRequest("upstream.codec_error"));
-              }
-              return true;
+              let folds = unfold(&mut self.buf);
+              let from = self
+                .buf
+                .iter()
+                .position(|c| *c == b'\n')
+                .map_or(0, |i| i + 1);
+              return match body::lone_crs(&self.buf, from) {
+                Some(crs) if !crs.is_empty() => {
+                  self.lengths = Some(balsa_lengths(raw_lengths(&self.buf, from)));
+                  self.buf = body::without(&self.buf, &crs);
+                  true
+                },
+                Some(_) | None if folds > 0 => true,
+                Some(_) => self.fail(CodecError::BadRequest("upstream.codec_error")),
+                None if self.eof || self.buf.len() > MAX_RESPONSE_HEADER_BYTES => {
+                  self.fail(CodecError::BadRequest("upstream.codec_error"))
+                },
+                None => false,
+              };
             },
           };
           let Some((http11, status)) = line_end.and_then(|i| status_line(&input[.. i])) else {
             return self.fail(CodecError::BadRequest("upstream.codec_error"));
           };
           let status = u32::from(status);
+          let lengths = self.lengths.take().unwrap_or_else(|| {
+            balsa_lengths(
+              parsed_headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case("content-length"))
+                .map(|h| h.value),
+            )
+          });
+          let Ok(lengths) = lengths else {
+            return self.fail(CodecError::BadRequest("upstream.codec_error"));
+          };
           let mut headers = HeaderMap::new();
           headers.add_num(b":status", status);
           for h in parsed_headers.iter() {
@@ -1696,10 +1783,19 @@ impl Http1Client {
             return true;
           }
           let framing = match request_or_response_framing(&headers, false) {
+            // A length Balsa reads as no number, whatever it came to once its `\r`s were out.
+            Ok(Some(Framing::Length(_)))
+              if matches!(lengths, Some(Length::Invalid(_) | Length::Overflow(_))) =>
+            {
+              Err(CodecError::BadRequest("http1.codec_error"))
+            },
+            framing => framing,
+          };
+          let framing = match framing {
             // No body follows, but Envoy's codec reads the headers that frame one all the same,
             Ok(_) if is_head || status == 204 || status == 304 || no_length => Framing::None,
-            // but for the one length of a 304, which it does not read as a number.
-            Err(_) if status == 304 && one_length(&headers) => Framing::None,
+            // but for the lengths of a 304, which Balsa does not read as numbers once they pass.
+            Err(_) if status == 304 && !headers.contains(b"transfer-encoding") => Framing::None,
             Ok(Some(f)) => f,
             Ok(None) => Framing::UntilClose,
             Err(e) => return self.fail(e),
@@ -1724,8 +1820,10 @@ impl Http1Client {
             });
             return true;
           }
-          let decoder = BodyDecoder::new(framing, self.enable_trailers)
-            .map(|d| d.bounded(MAX_RESPONSE_HEADER_BYTES, self.max_headers));
+          let decoder = BodyDecoder::new(framing, self.enable_trailers).map(|d| {
+            d.bounded(MAX_RESPONSE_HEADER_BYTES, self.max_headers)
+              .taking_lone_crs()
+          });
           self.pending.push_back(ClientEvent::Headers {
             headers,
             end_stream: decoder.is_none(),
@@ -3952,6 +4050,77 @@ mod tests {
         "{:?} {events:?}",
         String::from_utf8_lossy(response)
       );
+    }
+  }
+
+  /// Balsa refuses no lone `\r` in a response's header values, and Envoy's codec takes each out,
+  /// but for one inside a length, which Balsa reads as no number. Lengths that repeat pass only
+  /// when Balsa reads them as the same number it is not, and then only in a 304. A head reads the
+  /// same at once and a byte at a time.
+  #[test]
+  fn a_responses_lone_crs_and_lengths_read_as_balsa_reads_them() {
+    let x = |v: &str| Some(("x", v.to_string()));
+    let length = |v: &str| Some(("content-length", v.to_string()));
+    type Want = Option<(&'static str, String)>;
+    let cases: Vec<(&[u8], Want)> = vec![
+      (b"200 OK\r\nx: a\rb\r\ncontent-length: 0\r\n", x("ab")),
+      (b"200 OK\r\nx:\rab\r\ncontent-length: 0\r\n", x("ab")),
+      (b"200 OK\r\nx: ab \r \r\r\ncontent-length: 0\r\n", x("ab")),
+      (
+        b"200 OK\r\nx: a\r\n b\rc\r\ncontent-length: 0\r\n",
+        x("a bc"),
+      ),
+      (b"200 OK\nx: a\rb\ncontent-length: 0\n", x("ab")),
+      (b"200 OK\r\nx\ry: ab\r\ncontent-length: 0\r\n", None),
+      (b"200 OK\r\ncontent-length:\r0 \r\r\n", length("0")),
+      (b"200 OK\r\ncontent-length: 0\r0\r\n", None),
+      (b"304 OK\r\ncontent-length: 2\r3\r\n", length("23")),
+      (
+        b"304 OK\r\ncontent-length: 1x\r\ncontent-length: 1y\r\n",
+        length("1x,1y"),
+      ),
+      (b"304 OK\r\ncontent-length: 1,1\r\n", length("1,1")),
+      (
+        b"304 OK\r\ncontent-length: 1x\r\ncontent-length: 2y\r\n",
+        None,
+      ),
+      (
+        b"304 OK\r\ncontent-length: 1\r\ncontent-length: 1x\r\n",
+        None,
+      ),
+      (
+        b"304 OK\r\ncontent-length: 1\r\ncontent-length: 1\r\n",
+        None,
+      ),
+      (b"200 OK\r\ncontent-length:\r\ncontent-length: 0\r\n", None),
+      (
+        b"200 OK\r\ncontent-length: 1x\r\ncontent-length: 1x\r\n",
+        None,
+      ),
+    ];
+    for (head, want) in cases {
+      for at_once in [true, false] {
+        let mut c = Http1Client::default();
+        request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+        let response = [b"HTTP/1.1 ", head, b"\r\n"].concat();
+        let mut events = Vec::new();
+        for piece in response.chunks(if at_once { response.len() } else { 1 }) {
+          c.dispatch(piece, false);
+          events.extend(drain_client(&mut c));
+        }
+        let name = String::from_utf8_lossy(head);
+        match (&events[..], &want) {
+          ([ClientEvent::Headers { headers, .. }, ..], Some((key, value))) => {
+            assert_eq!(
+              headers.get(key.as_bytes()),
+              Some(value.as_bytes()),
+              "{name:?}"
+            );
+          },
+          ([ClientEvent::Error(_)], None) => {},
+          _ => panic!("{name:?} {at_once}: {events:?}"),
+        }
+      }
     }
   }
 
