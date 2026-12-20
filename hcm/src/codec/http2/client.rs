@@ -22,7 +22,6 @@ use super::server::{
   HEADERS,
   MAX_FRAME,
   MAX_WINDOW,
-  NO_ERROR,
   PADDED,
   PING,
   PRIORITY,
@@ -1455,13 +1454,9 @@ impl Core {
       return self.fail(FRAME_SIZE_ERROR);
     }
     let last = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff;
-    let code = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
     self.gone = true;
-    let error = if code == NO_ERROR {
-      CodecError::PrematureClose
-    } else {
-      CodecError::BadRequest("http2.protocol_error")
-    };
+    // `session_close_stream_on_goaway`: nghttp2 closes the streams the peer did not get to with
+    // `REFUSED_STREAM`, whatever the code of the `GOAWAY`.
     let above: SmallVec<[u32; 8]> = self
       .streams
       .keys()
@@ -1469,7 +1464,7 @@ impl Core {
       .filter(|&id| id > last)
       .collect();
     for id in above {
-      self.fail_stream(id, error);
+      self.fail_stream(id, CodecError::RemoteRefusedStreamReset);
     }
   }
 
@@ -2055,6 +2050,7 @@ impl Drop for Http2Client {
 
 #[cfg(test)]
 mod tests {
+  use super::super::server::NO_ERROR;
   use super::*;
   use crate::codec::random::one;
 
@@ -2764,12 +2760,11 @@ mod tests {
     assert!(kinds(&out).is_empty(), "nothing goes on a reset stream");
   }
 
+  /// nghttp2 closes the streams a `GOAWAY` leaves out with `REFUSED_STREAM`, whatever its code.
   #[test]
   fn going_away_fails_the_streams_the_peer_did_not_take() {
-    for (code, error) in [
-      (NO_ERROR, ClientEvent::Error(CodecError::PrematureClose)),
-      (PROTOCOL_ERROR, BAD),
-    ] {
+    for code in [NO_ERROR, PROTOCOL_ERROR, 0xbee7] {
+      let error = ClientEvent::Error(CodecError::RemoteRefusedStreamReset);
       let (mut first, _) = started("GET", true, &[]);
       let session = first.session().unwrap();
       let mut second = Http2Client::new(&Http2Settings::default());
