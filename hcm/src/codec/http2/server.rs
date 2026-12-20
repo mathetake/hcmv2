@@ -50,10 +50,10 @@ pub(super) const FRAME_SIZE_ERROR: u32 = 0x6;
 pub(super) const REFUSED_STREAM: u32 = 0x7;
 pub(super) const COMPRESSION_ERROR: u32 = 0x9;
 const CONNECT_ERROR: u32 = 0xa;
-const ENHANCE_YOUR_CALM: u32 = 0xb;
+pub(super) const ENHANCE_YOUR_CALM: u32 = 0xb;
 
 /// The most parameters nghttp2 takes in a `SETTINGS` frame: `NGHTTP2_DEFAULT_MAX_SETTINGS`.
-const MAX_SETTINGS: usize = 32;
+pub(super) const MAX_SETTINGS: usize = 32;
 
 /// The largest frame the codec takes: the default `SETTINGS_MAX_FRAME_SIZE`, which it keeps unless
 /// `custom_settings_parameters` name another.
@@ -286,6 +286,18 @@ impl Wire {
   fn clear(&mut self) {
     self.out.clear();
     self.pieces.clear();
+    self.data = None;
+  }
+
+  /// Where the frames written so far end, to drop those after it with [`Self::truncate`].
+  pub(super) fn mark(&self) -> (usize, usize) {
+    (self.out.len(), self.pieces.len())
+  }
+
+  /// Drops the frames written since `mark`, which nothing has taken since.
+  pub(super) fn truncate(&mut self, mark: (usize, usize)) {
+    self.out.truncate(mark.0);
+    self.pieces.truncate(mark.1);
     self.data = None;
   }
 
@@ -2822,7 +2834,7 @@ const PROTOCOL: usize = 4;
 const MAX_CONTINUATIONS: u32 = 512;
 
 /// How many bytes a `HEADERS` frame has before its block: a pad length and a priority.
-fn fixed_len(flags: u8) -> usize {
+pub(super) fn fixed_len(flags: u8) -> usize {
   usize::from(flags & PADDED != 0) + if flags & PRIORITY_FLAG != 0 { 5 } else { 0 }
 }
 

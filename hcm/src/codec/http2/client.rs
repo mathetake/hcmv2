@@ -4,6 +4,7 @@
 //! given, with the frames written around them.
 
 use super::server::{
+  fixed_len,
   split_front,
   valid_name,
   valid_value,
@@ -16,16 +17,17 @@ use super::server::{
   DEFAULT_WINDOW,
   END_HEADERS,
   END_STREAM,
+  ENHANCE_YOUR_CALM,
   FLOW_CONTROL_ERROR,
   FRAME_SIZE_ERROR,
   GOAWAY,
   HEADERS,
   MAX_FRAME,
+  MAX_SETTINGS,
   MAX_WINDOW,
   PADDED,
   PING,
   PRIORITY,
-  PRIORITY_FLAG,
   PROTOCOL_ERROR,
   PUSH_PROMISE,
   REFUSED_STREAM,
@@ -36,7 +38,7 @@ use super::server::{
 };
 use super::{Http2Settings, CONNECTION_HEADERS};
 use crate::body::Body;
-use crate::codec::hpack::{Decoder, Encoder};
+use crate::codec::hpack::{check_partial, field_needs, Checked, Decoder, Encoder};
 use crate::codec::http1::ClientEvent;
 use crate::codec::CodecError;
 use crate::headers::HeaderMap;
@@ -65,8 +67,40 @@ enum Read {
   Head,
   /// The payload of a frame other than `DATA`, the start of which may wait in `buf`.
   Payload(Head),
+  /// The payload of a `HEADERS` or `CONTINUATION` frame.
+  Block(BlockIn),
+  /// A `PUSH_PROMISE` frame, until its promised stream id is in.
+  Promise(Head),
   /// The payload of a `DATA` frame, which goes on to its stream as it comes.
   Data(DataIn),
+}
+
+#[derive(Clone, Copy)]
+struct BlockIn {
+  head: Head,
+  /// The bytes of the pad length and the priority still to come, which wait in `buf` until all of
+  /// them are in.
+  fixed_left: usize,
+  /// The bytes of the block still to come, or `None` once it is read.
+  block_left: Option<usize>,
+  /// The bytes of padding still to come.
+  pad_left: usize,
+}
+
+/// A header block, from the head of its `HEADERS` frame to the end of the frame that ends it.
+struct Block {
+  stream: u32,
+  end_stream: bool,
+  /// The start of a field whose end is in a frame to come.
+  rest: Vec<u8>,
+  /// How many bytes of `rest` the field takes at least, before which it is not read again.
+  need: usize,
+  /// How far the strings of the field in `rest` were checked as they came.
+  checked: Checked,
+  /// The block had a header, after which it may not resize the table.
+  headers: bool,
+  /// What the block's headers go to, or `None` once it is read for the table alone.
+  sink: Option<ResponseSink>,
 }
 
 struct DataIn {
@@ -384,8 +418,14 @@ struct Core {
   read: Read,
   /// The start of a frame header or payload that came in pieces.
   buf: Vec<u8>,
-  /// The header block of a stream that waits for its `CONTINUATION` frames, with its flags.
-  continuation: Option<(u32, u8, Vec<u8>)>,
+  /// The header block being read, from its `HEADERS` frame to the end of its last frame.
+  block: Option<Block>,
+  /// Where the frames written before the read being dispatched end.
+  read_mark: Option<(usize, usize)>,
+  /// The streams the codec reset in the read being dispatched.
+  reset_in_read: SmallVec<[u32; 2]>,
+  /// The last stream the peer's `GOAWAY` named.
+  remote_last_stream: u32,
   decoder: Decoder,
   encoder: Encoder,
   max_header_list_size: usize,
@@ -497,7 +537,10 @@ impl Core {
     let mut core = Self {
       read: Read::Head,
       buf: Vec::new(),
-      continuation: None,
+      block: None,
+      read_mark: None,
+      reset_in_read: SmallVec::new(),
+      remote_last_stream: 0x7fff_ffff,
       decoder: {
         let mut d = Decoder::new(settings.hpack_table_size as usize);
         d.set_max_string(settings.max_header_field);
@@ -1004,6 +1047,7 @@ impl Core {
     if self.closed {
       return;
     }
+    self.drop_read();
     self.wire.head(8, GOAWAY, 0, 0);
     self.wire.out.extend_from_slice(&0u32.to_be_bytes());
     self.wire.out.extend_from_slice(&code.to_be_bytes());
@@ -1021,32 +1065,62 @@ impl Core {
     self.blocked.clear();
   }
 
+  /// The connection ends in the read being dispatched: nghttp2 writes nothing else of the read,
+  /// and Envoy's codec, which hears of a reset of its own as it writes it, has the streams it
+  /// reset in the read fail with the connection.
+  fn drop_read(&mut self) {
+    if let Some(mark) = self.read_mark {
+      self.wire.truncate(mark);
+    }
+    for id in std::mem::take(&mut self.reset_in_read) {
+      if let Some(s) = self.streams.get_mut(&id) {
+        s.reset_sent = false;
+        if let Some(ClientEvent::Error(error)) = s.events.back_mut() {
+          *error = CodecError::BadRequest("http2.protocol_error");
+        }
+      }
+    }
+  }
+
   /// A stream error: the codec resets the stream with `code`, and it fails as `h2` fails it.
   fn stream_error(&mut self, id: u32, code: u32) {
+    self.reset_for(id, code, CodecError::BadRequest("http2.protocol_error"));
+  }
+
+  /// The codec resets the stream with `code` for what the peer sent, and it fails with `error`.
+  fn reset_for(&mut self, id: u32, code: u32, error: CodecError) {
     self.write_rst(id, code);
     if let Some(s) = self.streams.get_mut(&id) {
       s.reset_sent = true;
+      if s.recv != Recv::Done {
+        self.reset_in_read.push(id);
+      }
     }
-    self.fail_stream(id, CodecError::BadRequest("http2.protocol_error"));
+    self.fail_stream(id, error);
   }
 
   /// Feeds upstream bytes; `end_stream` says the connection closed.
   fn dispatch(&mut self, data: &[u8], end_stream: bool) {
+    self.read_mark = Some(self.wire.mark());
+    self.reset_in_read.clear();
     let mut input = data;
     while !input.is_empty() && !self.closed {
       input = match self.read {
         Read::Head => self.read_head(input),
         Read::Payload(head) => self.read_payload(head, input),
+        Read::Block(b) => self.read_block(b, input),
+        Read::Promise(head) => self.read_promise(head, input),
         Read::Data(_) => self.read_data(input),
       };
     }
+    self.read_mark = None;
     if end_stream && !self.closed {
       self.close_all(CodecError::PrematureClose);
     }
   }
 
   fn read_head<'a>(&mut self, input: &'a [u8]) -> &'a [u8] {
-    if self.continuation.is_some() {
+    if self.block.is_some() {
       // nghttp2 counts each time it reads on for the head of a `CONTINUATION` frame, a head
       // that comes in pieces more than once, and gives up reading the connection past its limit.
       self.continuations += 1;
@@ -1074,44 +1148,85 @@ impl Core {
   }
 
   fn on_head(&mut self, head: Head) {
-    if head.len > MAX_FRAME {
-      return self.fail(FRAME_SIZE_ERROR);
-    }
+    // `NGHTTP2_IB_READ_FIRST_SETTINGS`: the connection begins with the server's `SETTINGS`.
     if !self.settled && (head.kind != SETTINGS || head.flags & ACK != 0) {
       return self.fail(PROTOCOL_ERROR);
     }
-    if let Some((stream, ..)) = &self.continuation {
-      if head.kind != CONTINUATION || head.stream != *stream {
+    // `NGHTTP2_IB_EXPECT_CONTINUATION`: while a block is open, what comes is its `CONTINUATION`,
+    // or the connection ends. One longer than a frame may be ends it too, as RFC 9113 §4.2 has
+    // it, where nghttp2 reads it.
+    if let Some(block) = &self.block {
+      if head.kind != CONTINUATION || head.stream != block.stream {
         return self.fail(PROTOCOL_ERROR);
       }
+      if head.len > MAX_FRAME {
+        return self.fail(FRAME_SIZE_ERROR);
+      }
+      // nghttp2 tells Envoy's codec, which counts it, only of one whose block is read for its
+      // stream.
+      if block.sink.is_some() {
+        self.track_inbound(head.kind, head.len == 0, false);
+        if self.closed {
+          return;
+        }
+      }
+      return self.block_frame(head);
     }
-    if head.kind == DATA {
-      return self.data_head(head);
+    if head.len > MAX_FRAME {
+      return self.fail(FRAME_SIZE_ERROR);
+    }
+    // nghttp2 checks the size of a frame as it reads its head.
+    let ack = head.flags & ACK != 0;
+    let sized = match head.kind {
+      PRIORITY => head.len == 5,
+      RST_STREAM | WINDOW_UPDATE => head.len == 4,
+      SETTINGS => head.len.is_multiple_of(6) && !(ack && head.len > 0),
+      // One that is padded is too short for its pad length and promised stream id once its pad
+      // length is in.
+      PUSH_PROMISE => head.flags & PADDED != 0 || head.len >= 4,
+      PING => head.len == 8,
+      GOAWAY => head.len >= 8,
+      _ => true,
+    };
+    if !sized {
+      return self.fail(FRAME_SIZE_ERROR);
+    }
+    if head.kind == SETTINGS && head.len / 6 > MAX_SETTINGS {
+      return self.fail(ENHANCE_YOUR_CALM);
     }
     match head.kind {
+      DATA => return self.data_head(head),
       HEADERS => {
         // nghttp2 reads no further, and Envoy's codec does not count, a frame too short for its
         // pad length or its priority.
-        let fixed = usize::from(head.flags & PADDED != 0)
-          + if head.flags & PRIORITY_FLAG != 0 {
-            5
-          } else {
-            0
-          };
-        if head.flags & PADDED != 0 && head.len == 0 {
+        let fixed = fixed_len(head.flags);
+        let padded = head.flags & PADDED != 0;
+        if padded && head.len == 0 {
           return self.fail(PROTOCOL_ERROR);
         }
-        if head.flags & PADDED == 0 && head.len < fixed {
+        if !padded && head.len < fixed {
           return self.fail(FRAME_SIZE_ERROR);
         }
         self.track_inbound(head.kind, head.len == 0, head.flags & END_STREAM != 0);
+        if self.closed {
+          return;
+        }
+        if fixed == 0 {
+          self.begin_block(head);
+          if self.closed {
+            return;
+          }
+        }
+        return self.block_frame(head);
       },
-      CONTINUATION => {
-        // nghttp2 ends the session for one with no block open as it reads its head.
-        if self.continuation.is_none() {
+      // nghttp2 ends the connection for one with no block open as it reads its head.
+      CONTINUATION => return self.fail(PROTOCOL_ERROR),
+      PUSH_PROMISE => {
+        if head.len == 0 {
           return self.fail(PROTOCOL_ERROR);
         }
-        self.track_inbound(head.kind, head.len == 0, false);
+        self.read = Read::Promise(head);
+        return;
       },
       _ => self.track_inbound(head.kind, head.len == 0, false),
     }
@@ -1124,6 +1239,106 @@ impl Core {
     } else {
       self.read = Read::Payload(head);
     }
+  }
+
+  /// A `HEADERS` or `CONTINUATION` frame begins, whose payload is read as it comes.
+  fn block_frame(&mut self, head: Head) {
+    let fixed = if head.kind == HEADERS {
+      fixed_len(head.flags)
+    } else {
+      0
+    };
+    let b = BlockIn {
+      head,
+      fixed_left: fixed,
+      block_left: Some(head.len.saturating_sub(fixed)),
+      pad_left: 0,
+    };
+    if head.len == 0 {
+      self.read_block(b, &[]);
+    } else {
+      self.read = Read::Block(b);
+    }
+  }
+
+  /// Reads on in the payload of a `HEADERS` or `CONTINUATION` frame: what comes before the block,
+  /// then the block, a piece at a time, then the padding.
+  fn read_block<'a>(&mut self, mut b: BlockIn, mut input: &'a [u8]) -> &'a [u8] {
+    let head = b.head;
+    if b.fixed_left > 0 {
+      let k = b.fixed_left.min(input.len());
+      self.buf.extend_from_slice(&input[.. k]);
+      input = &input[k ..];
+      b.fixed_left -= k;
+      // nghttp2 looks at the pad length as soon as it is read: the padding and what else comes
+      // before the block must fit the frame.
+      let pad = self.buf.first().filter(|_| head.flags & PADDED != 0);
+      if pad.is_some_and(|&pad| usize::from(pad) + fixed_len(head.flags) > head.len) {
+        self.buf.clear();
+        self.fail(PROTOCOL_ERROR);
+        return &[];
+      }
+      if b.fixed_left > 0 {
+        self.read = Read::Block(b);
+        return input;
+      }
+      let pad = if head.flags & PADDED != 0 {
+        usize::from(self.buf[0])
+      } else {
+        0
+      };
+      let rest = head.len - self.buf.len();
+      self.buf.clear();
+      self.begin_block(head);
+      if self.closed {
+        return &[];
+      }
+      b.block_left = Some(rest - pad);
+      b.pad_left = pad;
+    }
+    if let Some(left) = b.block_left {
+      let k = left.min(input.len());
+      let end = k == left;
+      self.block_fragment(&input[.. k], end && head.flags & END_HEADERS != 0);
+      if self.closed {
+        return &[];
+      }
+      input = &input[k ..];
+      b.block_left = (!end).then_some(left - k);
+    }
+    if b.block_left.is_none() {
+      let k = b.pad_left.min(input.len());
+      input = &input[k ..];
+      b.pad_left -= k;
+    }
+    if b.block_left.is_some() || b.pad_left > 0 {
+      self.read = Read::Block(b);
+      return input;
+    }
+    self.read = Read::Head;
+    // nghttp2 is done with a block once the frame that ends it is, padding and all.
+    if head.flags & END_HEADERS != 0 {
+      if let Some(block) = self.block.take() {
+        self.end_block(block);
+      }
+    }
+    input
+  }
+
+  /// Reads on in a `PUSH_PROMISE` frame: nghttp2 refuses one once its promised stream id is in,
+  /// as Envoy's client takes no pushes, or once its pad length leaves no room for that id.
+  fn read_promise<'a>(&mut self, head: Head, input: &'a [u8]) -> &'a [u8] {
+    let fixed = if head.flags & PADDED != 0 { 5 } else { 4 };
+    let k = (fixed - self.buf.len()).min(input.len());
+    self.buf.extend_from_slice(&input[.. k]);
+    let pad = (fixed == 5).then(|| self.buf.first().copied()).flatten();
+    if pad.is_some_and(|pad| usize::from(pad) + 5 > head.len) || self.buf.len() == fixed {
+      self.buf.clear();
+      self.fail(PROTOCOL_ERROR);
+      return &[];
+    }
+    self.read = Read::Promise(head);
+    &input[k ..]
   }
 
   fn read_payload<'a>(&mut self, head: Head, input: &'a [u8]) -> &'a [u8] {
@@ -1335,24 +1550,16 @@ impl Core {
 
   fn frame(&mut self, head: Head, payload: &[u8]) {
     match head.kind {
-      HEADERS => self.headers_frame(head, payload),
-      CONTINUATION => self.continuation_frame(head, payload),
       PRIORITY => {
         if head.stream == 0 {
           self.fail(PROTOCOL_ERROR);
-        } else if payload.len() != 5 {
-          self.fail(FRAME_SIZE_ERROR);
         }
       },
       RST_STREAM => self.rst_frame(head, payload),
       SETTINGS => self.settings_frame(head, payload),
-      PUSH_PROMISE => self.fail(PROTOCOL_ERROR),
       PING => {
         if head.stream != 0 {
           return self.fail(PROTOCOL_ERROR);
-        }
-        if payload.len() != 8 {
-          return self.fail(FRAME_SIZE_ERROR);
         }
         if head.flags & ACK == 0 {
           self.wire.head(8, PING, ACK, 0);
@@ -1454,6 +1661,12 @@ impl Core {
       return self.fail(FRAME_SIZE_ERROR);
     }
     let last = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff;
+    // `nghttp2_session_on_goaway_received`: the last stream is one of this side's, and no later
+    // than one a `GOAWAY` before named.
+    if (last > 0 && last.is_multiple_of(2)) || last > self.remote_last_stream {
+      return self.fail(PROTOCOL_ERROR);
+    }
+    self.remote_last_stream = last;
     self.gone = true;
     // `session_close_stream_on_goaway`: nghttp2 closes the streams the peer did not get to with
     // `REFUSED_STREAM`, whatever the code of the `GOAWAY`.
@@ -1523,100 +1736,145 @@ impl Core {
     );
   }
 
-  fn headers_frame(&mut self, head: Head, payload: &[u8]) {
-    if head.stream == 0 {
+  /// `session_process_headers_frame`: once what a `HEADERS` frame has before its block is in,
+  /// nghttp2 looks at its stream, and reads the block for it or for the table alone.
+  fn begin_block(&mut self, head: Head) {
+    let id = head.stream;
+    // A stream that is idle, of this side or of the server, which may not push.
+    if id == 0 || id.is_multiple_of(2) || id > self.highest_opened() {
       return self.fail(PROTOCOL_ERROR);
     }
-    let mut p = payload;
-    let mut pad = 0;
-    if head.flags & PADDED != 0 {
-      let Some((&n, rest)) = p.split_first() else {
-        return self.fail(PROTOCOL_ERROR);
-      };
-      pad = usize::from(n);
-      p = rest;
-    }
-    if head.flags & PRIORITY_FLAG != 0 {
-      if p.len() < 5 {
-        return self.fail(PROTOCOL_ERROR);
-      }
-      p = &p[5 ..];
-    }
-    if pad > p.len() {
-      return self.fail(PROTOCOL_ERROR);
-    }
-    let fragment = &p[.. p.len() - pad];
-    if head.flags & END_HEADERS != 0 {
-      self.header_block(head.stream, head.flags, fragment);
-    } else {
-      self.continuation = Some((head.stream, head.flags, fragment.to_vec()));
-    }
-  }
-
-  fn continuation_frame(&mut self, head: Head, payload: &[u8]) {
-    let Some((stream, flags, mut block)) = self.continuation.take() else {
-      return self.fail(PROTOCOL_ERROR);
-    };
-    block.extend_from_slice(payload);
-    if head.flags & END_HEADERS != 0 {
-      self.header_block(stream, flags, &block);
-    } else {
-      self.continuation = Some((stream, flags, block));
-    }
-  }
-
-  fn header_block(&mut self, id: u32, flags: u8, block: &[u8]) {
-    if id.is_multiple_of(2) || id > self.highest_opened() {
-      return self.fail(PROTOCOL_ERROR);
-    }
-    let end_stream = flags & END_STREAM != 0;
     let stream = self
       .streams
       .get(&id)
       .filter(|s| !s.closed || s.recv != Recv::Done);
-    let trailers = stream.is_some_and(|s| s.recv == Recv::Body);
-    let mut sink = ResponseSink {
-      headers: HeaderMap::new(),
-      trailers,
-      length: if trailers {
-        Length::Taken(stream.is_some_and(|s| s.content_left.is_some()))
-      } else {
-        Length::None
+    let sink = match stream {
+      // A stream that is over: what the peer sent before it learned is read for the table alone.
+      None => None,
+      Some(s) if s.recv == Recv::Done => {
+        self.stream_error(id, STREAM_CLOSED);
+        None
       },
-      status: None,
-      regular: false,
-      cookies: Vec::new(),
-      cookie_count: 0,
-      bytes: 0,
-      max_bytes: self.max_header_list_size,
-      max_count: self.max_headers_count,
-      stop: None,
+      Some(s) => {
+        let trailers = s.recv == Recv::Body;
+        Some(ResponseSink {
+          headers: HeaderMap::new(),
+          trailers,
+          length: if trailers {
+            Length::Taken(s.content_left.is_some())
+          } else {
+            Length::None
+          },
+          status: None,
+          regular: false,
+          cookies: Vec::new(),
+          cookie_count: 0,
+          bytes: 0,
+          max_bytes: self.max_header_list_size,
+          max_count: self.max_headers_count,
+          stop: None,
+        })
+      },
     };
-    if self
-      .decoder
-      .decode(block, |name, value| sink.field(name, value))
-      .is_err()
-    {
-      return self.fail(COMPRESSION_ERROR);
-    }
-    let recv = match stream {
-      Some(s) => s.recv,
-      // A stream that is over: what the peer sent before it learned is dropped.
-      None => return,
+    self.block = Some(Block {
+      stream: id,
+      end_stream: head.flags & END_STREAM != 0,
+      rest: Vec::new(),
+      need: 0,
+      checked: Checked::default(),
+      headers: false,
+      sink,
+    });
+  }
+
+  /// Reads `fragment` of the open block, which it ends if `end`. The fields that are whole are
+  /// read, and the first header the stream refuses resets it at once, as with nghttp2, which reads
+  /// each as it comes; the rest of the block is read for the table alone.
+  fn block_fragment(&mut self, fragment: &[u8], end: bool) {
+    let Some(mut block) = self.block.take() else {
+      return;
     };
-    if recv == Recv::Done {
-      return self.stream_error(id, STREAM_CLOSED);
+    let id = block.stream;
+    // The stream failed, or its client let it go, since the block began.
+    if !self.streams.get(&id).is_some_and(|s| s.recv != Recv::Done) {
+      block.sink = None;
     }
-    match sink.stop {
-      Some(Stop::Malformed) => return self.stream_error(id, PROTOCOL_ERROR),
-      Some(Stop::Overflow) => return self.overflow(id),
-      None => {},
+    let mut rest = std::mem::take(&mut block.rest);
+    let joined = !rest.is_empty();
+    if joined {
+      rest.extend_from_slice(fragment);
+      // A field that comes a few bytes a frame is read once all of it is in, not for each
+      // frame again: its name may be long to decode.
+      if !end && rest.len() < block.need {
+        if check_partial(&rest, &mut block.checked).is_err() {
+          return self.fail(COMPRESSION_ERROR);
+        }
+        block.rest = rest;
+        self.block = Some(block);
+        return;
+      }
     }
+    let bytes = if joined { &rest[..] } else { fragment };
+    let read = match &mut block.sink {
+      Some(sink) => self
+        .decoder
+        .decode_part(bytes, &mut block.headers, |n, v| sink.field(n, v)),
+      None => self
+        .decoder
+        .decode_part(bytes, &mut block.headers, |_, _| {}),
+    };
+    let len = bytes.len();
+    if let Some(stop) = block.sink.as_ref().and_then(|sink| sink.stop) {
+      block.sink = None;
+      match stop {
+        Stop::Malformed => self.stream_error(id, PROTOCOL_ERROR),
+        Stop::Overflow => self.overflow(id),
+      }
+      if self.closed {
+        return;
+      }
+    }
+    let read = match read {
+      // A field the block's end cuts short is an error of the block as well.
+      Ok(read) if !end || read == len => read,
+      _ => return self.fail(COMPRESSION_ERROR),
+    };
+    if !end {
+      // The start of a field goes before what the next frame brings.
+      if joined {
+        rest.drain(.. read);
+      } else {
+        rest.extend_from_slice(&fragment[read ..]);
+      }
+      if read > 0 || !joined {
+        block.checked = Checked::default();
+      }
+      if rest.is_empty() {
+        block.need = 0;
+      } else {
+        block.need = field_needs(&rest);
+        if check_partial(&rest, &mut block.checked).is_err() {
+          return self.fail(COMPRESSION_ERROR);
+        }
+      }
+      block.rest = rest;
+    }
+    self.block = Some(block);
+  }
+
+  /// The block is over: what it was read for comes of it, as nghttp2 checks a response's headers
+  /// or its trailers once all of them are in.
+  fn end_block(&mut self, block: Block) {
+    let id = block.stream;
+    let Some(sink) = block.sink else {
+      return;
+    };
+    let end_stream = block.end_stream;
     let mut headers = sink.headers;
     if !sink.cookies.is_empty() {
       headers.add(b"cookie", &sink.cookies);
     }
-    if !trailers {
+    if !sink.trailers {
       let Some(status) = sink.status else {
         return self.stream_error(id, PROTOCOL_ERROR);
       };
@@ -1663,6 +1921,7 @@ impl Core {
       || self.window_update_frames
         > 5 + 2 * (streams + self.max_window_updates_per_data_frame * self.wire.data_frames)
     {
+      self.drop_read();
       self.close_all(CodecError::BadRequest("http2.protocol_error"));
     }
   }
@@ -1670,11 +1929,7 @@ impl Core {
   /// Envoy's codec refuses a header past the limits of the response's: nghttp2 resets the stream
   /// with `INTERNAL_ERROR`, which the codec takes for a reset of the peer's.
   fn overflow(&mut self, id: u32) {
-    self.write_rst(id, INTERNAL_ERROR);
-    if let Some(s) = self.streams.get_mut(&id) {
-      s.reset_sent = true;
-    }
-    self.fail_stream(id, CodecError::RemoteReset);
+    self.reset_for(id, INTERNAL_ERROR, CodecError::RemoteReset);
   }
 
   /// `nghttp2_http_on_response_headers`, then the end of the stream if the block ends it.
@@ -2050,7 +2305,7 @@ impl Drop for Http2Client {
 
 #[cfg(test)]
 mod tests {
-  use super::super::server::NO_ERROR;
+  use super::super::server::{NO_ERROR, PRIORITY_FLAG};
   use super::*;
   use crate::codec::random::one;
 
@@ -2780,6 +3035,252 @@ mod tests {
       assert_eq!(events(&mut first).len(), 1);
       assert!(!first.reusable(), "the connection takes no more streams");
     }
+  }
+
+  /// What the client sent since it started: the streams it reset with their codes, and the code
+  /// it went away with, if it did.
+  fn ends(c: &mut Http2Client) -> (Vec<(u32, u32)>, Option<u32>) {
+    let mut resets = Vec::new();
+    let mut away = None;
+    for (kind, _, stream, payload) in frames(&c.take_output().into_vec()) {
+      let code = |at: usize| u32::from_be_bytes(payload[at .. at + 4].try_into().unwrap());
+      match kind {
+        RST_STREAM => resets.push((stream, code(0))),
+        GOAWAY => away = Some(code(4)),
+        _ => {},
+      }
+    }
+    (resets, away)
+  }
+
+  /// nghttp2 looks at a frame as its parts come: its size with its head, the stream of a
+  /// `HEADERS` frame once what comes before its block is in, and each header of the block as it
+  /// comes. What it finds then ends the connection or resets the stream, whether or not the rest
+  /// of the frame ever comes.
+  #[test]
+  fn a_frame_is_refused_for_what_of_it_came() {
+    let head = |len: usize, kind: u8, flags: u8, stream: u32| {
+      let mut w = Wire::default();
+      w.head(len, kind, flags, stream);
+      w.out.to_vec()
+    };
+    let mut peer = Peer::new();
+    let upper = peer.block(&[(":status", "200"), ("X-A", "1")]);
+    let mut peer = Peer::new();
+    // Huffman coded in more than 64 KiB.
+    let long = peer.block(&[(":status", "200"), ("x-a", &"a".repeat(120_000))]);
+    let padded_priority = PADDED | PRIORITY_FLAG;
+    // What came, the streams reset, and the code of the end of the connection; `None` for one
+    // that waits for the rest.
+    type Cut = (&'static str, Vec<u8>, Vec<(u32, u32)>, Option<u32>);
+    let cases: Vec<Cut> = vec![
+      (
+        "settings of 7 bytes",
+        head(7, SETTINGS, 0, 0),
+        vec![],
+        Some(FRAME_SIZE_ERROR),
+      ),
+      (
+        "settings of 33 entries",
+        head(6 * 33, SETTINGS, 0, 0),
+        vec![],
+        Some(ENHANCE_YOUR_CALM),
+      ),
+      (
+        "settings of 32 entries",
+        head(6 * 32, SETTINGS, 0, 0),
+        vec![],
+        None,
+      ),
+      (
+        "a ping of 9 bytes",
+        head(9, PING, 0, 0),
+        vec![],
+        Some(FRAME_SIZE_ERROR),
+      ),
+      (
+        "a goaway of 4 bytes",
+        head(4, GOAWAY, 0, 0),
+        vec![],
+        Some(FRAME_SIZE_ERROR),
+      ),
+      (
+        "a reset of 5 bytes",
+        head(5, RST_STREAM, 0, 1),
+        vec![],
+        Some(FRAME_SIZE_ERROR),
+      ),
+      (
+        "headers on stream 0",
+        head(100, HEADERS, 0, 0),
+        vec![],
+        Some(PROTOCOL_ERROR),
+      ),
+      (
+        "headers on stream 2",
+        head(100, HEADERS, 0, 2),
+        vec![],
+        Some(PROTOCOL_ERROR),
+      ),
+      (
+        "headers on stream 3",
+        head(100, HEADERS, 0, 3),
+        vec![],
+        Some(PROTOCOL_ERROR),
+      ),
+      (
+        "headers on stream 1",
+        head(100, HEADERS, 0, 1),
+        vec![],
+        None,
+      ),
+      (
+        "headers on stream 2 before its priority",
+        [head(100, HEADERS, padded_priority, 2), vec![0; 5]].concat(),
+        vec![],
+        None,
+      ),
+      (
+        "headers on stream 2 after its priority",
+        [head(100, HEADERS, padded_priority, 2), vec![0; 6]].concat(),
+        vec![],
+        Some(PROTOCOL_ERROR),
+      ),
+      (
+        "padding past the frame",
+        [head(10, HEADERS, PADDED, 1), vec![10]].concat(),
+        vec![],
+        Some(PROTOCOL_ERROR),
+      ),
+      (
+        "a promise before its stream",
+        [head(100, PUSH_PROMISE, END_HEADERS, 1), vec![0; 3]].concat(),
+        vec![],
+        None,
+      ),
+      (
+        "a promise with its stream",
+        [head(100, PUSH_PROMISE, END_HEADERS, 1), vec![0, 0, 0, 2]].concat(),
+        vec![],
+        Some(PROTOCOL_ERROR),
+      ),
+      (
+        "a header in upper case",
+        [head(100, HEADERS, END_HEADERS, 1), upper].concat(),
+        vec![(1, PROTOCOL_ERROR)],
+        None,
+      ),
+      (
+        "a value past what a string may take",
+        [head(16_384, HEADERS, 0, 1), long[.. 16_000].to_vec()].concat(),
+        vec![],
+        Some(COMPRESSION_ERROR),
+      ),
+      (
+        "a continuation longer than a frame may be",
+        [
+          frame(HEADERS, 0, 1, &[0x88]),
+          head(16_385, CONTINUATION, 0, 1),
+        ]
+        .concat(),
+        vec![],
+        Some(FRAME_SIZE_ERROR),
+      ),
+      (
+        "an index past the table",
+        [head(100, HEADERS, END_HEADERS, 1), vec![0xff, 0x7f]].concat(),
+        vec![],
+        Some(COMPRESSION_ERROR),
+      ),
+    ];
+    for (name, bytes, resets, away) in cases {
+      for whole in [true, false] {
+        let (mut c, _) = started("GET", true, &[]);
+        let _ = c.take_output();
+        if whole {
+          c.dispatch(&bytes, false);
+        } else {
+          for b in &bytes {
+            c.dispatch(std::slice::from_ref(b), false);
+          }
+        }
+        let failed = !events(&mut c).is_empty();
+        assert_eq!(ends(&mut c), (resets.clone(), away), "{name}");
+        assert_eq!(failed, away.is_some() || !resets.is_empty(), "{name}");
+      }
+    }
+  }
+
+  /// nghttp2 writes nothing else of a read in which it ends the connection: a stream the codec
+  /// reset in that read fails with the connection, as Envoy's codec hears of a reset of its own as
+  /// it writes it. One reset in a read before is the peer's to Envoy's codec.
+  #[test]
+  fn a_reset_goes_with_the_read_that_ends_the_connection() {
+    let names: Vec<String> = (0 .. 100).map(|i| format!("x-{i}")).collect();
+    let mut fields = vec![(":status", "200")];
+    fields.extend(names.iter().map(|n| (n.as_str(), "")));
+    let headers = Peer::new().headers(1, END_STREAM, &fields);
+    let long_ping = frame(PING, 0, 0, &[0; 9]);
+    let (mut c, _) = started("GET", true, &[]);
+    let _ = c.take_output();
+    c.dispatch(&[&headers[..], &long_ping].concat(), false);
+    assert_eq!(events(&mut c), [BAD]);
+    assert_eq!(ends(&mut c), (vec![], Some(FRAME_SIZE_ERROR)));
+    assert!(!c.reset_sent());
+
+    let (mut c, _) = started("GET", true, &[]);
+    let _ = c.take_output();
+    c.dispatch(&headers, false);
+    c.dispatch(&long_ping, false);
+    assert_eq!(
+      events(&mut c),
+      [ClientEvent::Error(CodecError::RemoteReset)]
+    );
+    assert_eq!(
+      ends(&mut c),
+      (vec![(1, INTERNAL_ERROR)], Some(FRAME_SIZE_ERROR))
+    );
+  }
+
+  /// `nghttp2_session_on_goaway_received`: a `GOAWAY` names one of the client's streams, and no
+  /// later one than a `GOAWAY` before it.
+  #[test]
+  fn a_goaway_names_a_stream_of_the_client_no_later_than_before() {
+    for (frames, away) in [
+      (goaway(2, NO_ERROR), Some(PROTOCOL_ERROR)),
+      (goaway(3, NO_ERROR), None),
+      (
+        [goaway(1, NO_ERROR), goaway(3, NO_ERROR)].concat(),
+        Some(PROTOCOL_ERROR),
+      ),
+      ([goaway(3, NO_ERROR), goaway(1, NO_ERROR)].concat(), None),
+      (goaway(0x8000_0001, NO_ERROR), None),
+    ] {
+      let (mut c, _) = started("GET", true, &[]);
+      let _ = c.take_output();
+      c.dispatch(&frames, false);
+      assert_eq!(ends(&mut c).1, away, "{frames:?}");
+    }
+  }
+
+  /// nghttp2 is done with a header block once the frame that ends it is, padding and all.
+  #[test]
+  fn a_block_is_over_with_the_frame_that_ends_it() {
+    let mut peer = Peer::new();
+    let block = peer.block(&[(":status", "200")]);
+    let payload = [&[3][..], &block, &[0; 3]].concat();
+    let bytes = frame(HEADERS, PADDED | END_HEADERS | END_STREAM, 1, &payload);
+    let (mut c, _) = started("GET", true, &[]);
+    c.dispatch(&bytes[.. bytes.len() - 1], false);
+    assert_eq!(events(&mut c), []);
+    c.dispatch(&bytes[bytes.len() - 1 ..], false);
+    assert!(matches!(
+      events(&mut c)[..],
+      [ClientEvent::Headers {
+        end_stream: true,
+        ..
+      }]
+    ));
   }
 
   /// A case: what it is, the header fields, and the frame's flags.

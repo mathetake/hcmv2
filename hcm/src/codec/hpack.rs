@@ -389,6 +389,7 @@ impl Decoder {
 
   /// Reads the header block `block`, giving each header to `f` in order. The table follows the
   /// block even if `f` does not care for its headers.
+  #[cfg(test)]
   pub fn decode(
     &mut self,
     block: &[u8],
