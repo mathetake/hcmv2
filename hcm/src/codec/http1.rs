@@ -399,16 +399,38 @@ fn status_line(line: &[u8]) -> Option<(bool, u16)> {
 /// A response's status line as Balsa reads it as soon as it is in (`ParseHTTPFirstLine`,
 /// `BalsaParser::OnResponseFirstLineInput`): words are split at any byte up to a space, the version
 /// is `HTTP/`, a digit, a dot and a digit, and the status is an optional `+` and digits that fit 64
-/// bits, of which the low 16 are kept.
+/// bits, of which the low 16 are kept. Balsa reads the status with what parts it from the next
+/// word, of which `absl::SimpleAtoi` takes only ASCII whitespace.
 fn status_words(line: &[u8]) -> Option<(bool, u16)> {
   let end = line
     .iter()
     .rposition(|c| !matches!(c, b'\r' | b'\n'))
     .map_or(0, |i| i + 1);
   let line = &line[.. end];
-  let mut words = line.split(|c| *c <= b' ').filter(|w| !w.is_empty());
-  let version = words.next()?;
-  let status = words.next()?;
+  // The word from `from` on, and where the next begins.
+  let word = |from: usize| {
+    let start = line[from ..]
+      .iter()
+      .position(|c| *c > b' ')
+      .map_or(line.len(), |i| from + i);
+    let end = line[start ..]
+      .iter()
+      .position(|c| *c <= b' ')
+      .map_or(line.len(), |i| start + i);
+    (start, end)
+  };
+  let (version_start, version_end) = word(0);
+  let (status_start, status_end) = word(version_end);
+  let (next, _) = word(status_end);
+  let version = &line[version_start .. version_end];
+  let status = &line[status_start .. status_end];
+  if status.is_empty()
+    || !line[status_end .. next]
+      .iter()
+      .all(|c| matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
+  {
+    return None;
+  }
   let digits = status.strip_prefix(b"+").unwrap_or(status);
   if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
     return None;
@@ -4034,6 +4056,10 @@ mod tests {
       (b"HTTP/1.x 200 OK\r\n", true),
       (b"HTTP/1.1 OK\r\n", true),
       (b"HTTP/1.1 18446744073709551616 OK\r\n", true),
+      (b"HTTP/1.1 200\x00 OK\r\n", true),
+      (b"HTTP/1.1 20\x14 OK\r\n", true),
+      (b"HTTP/1.1 200 O\x00K\r\n", false),
+      (b"HTTP/1.1 20\x0b OK\r\n", false),
       (b"HTTP/1.1 200 O\x01K\r\n", false),
       (b"HTTP/1.1 200 OK\r\n", false),
     ] {
@@ -4083,6 +4109,10 @@ mod tests {
       (b"HTTP/1.1 18446744073709551616 OK", None),
       (b"HTTP/1.1 200 O\x00K", None),
       (b"HTTP/1.1 200\x0bOK", None),
+      (b"HTTP/1.1 200\x00 OK", None),
+      (b"HTTP/1.1 200 \x01OK", None),
+      (b"HTTP/1.1 200\x00", None),
+      (b"HTTP/1.1 200\x0c\x0b OK", None),
     ] {
       assert_eq!(
         status_line(line),
