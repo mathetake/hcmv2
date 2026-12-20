@@ -382,23 +382,30 @@ fn write_request_head(
   out.extend_from_slice(b"\r\n");
 }
 
-/// A response's status line as Envoy's codec reads it with Balsa (`ParseHTTPFirstLine`,
+/// A response's status line as Envoy's codec reads it with Balsa once the head is all in: a control
+/// character but a tab or a carriage return fails the line (`CheckHeaderLinesForInvalidChars`),
+/// and the rest is as `status_words` reads it. Returns whether the response is HTTP/1.1, and its
+/// status.
+fn status_line(line: &[u8]) -> Option<(bool, u16)> {
+  if line
+    .iter()
+    .any(|c| (*c < 0x20 && !matches!(c, b'\t' | b'\r' | b'\n')) || *c == 0x7f)
+  {
+    return None;
+  }
+  status_words(line)
+}
+
+/// A response's status line as Balsa reads it as soon as it is in (`ParseHTTPFirstLine`,
 /// `BalsaParser::OnResponseFirstLineInput`): words are split at any byte up to a space, the version
 /// is `HTTP/`, a digit, a dot and a digit, and the status is an optional `+` and digits that fit 64
-/// bits, of which the low 16 are kept. A control character but a tab or a carriage return fails
-/// the line. Returns whether the response is HTTP/1.1, and its status.
-fn status_line(line: &[u8]) -> Option<(bool, u16)> {
+/// bits, of which the low 16 are kept.
+fn status_words(line: &[u8]) -> Option<(bool, u16)> {
   let end = line
     .iter()
     .rposition(|c| !matches!(c, b'\r' | b'\n'))
     .map_or(0, |i| i + 1);
   let line = &line[.. end];
-  if line
-    .iter()
-    .any(|c| (*c < 0x20 && !matches!(c, b'\t' | b'\r')) || *c == 0x7f)
-  {
-    return None;
-  }
   let mut words = line.split(|c| *c <= b' ').filter(|w| !w.is_empty());
   let version = words.next()?;
   let status = words.next()?;
@@ -1662,9 +1669,12 @@ impl Http1Client {
           if input[0] != b'H' {
             return self.fail(CodecError::BadRequest("upstream.codec_error"));
           }
-          // The status line is read as Balsa reads it, once the head is all in; the headers as
-          // `httparse` reads them.
+          // The status line is read as Balsa reads it, as soon as it is in and once the head is
+          // all in; the headers as `httparse` reads them.
           let line_end = input.iter().position(|c| *c == b'\n');
+          if line_end.is_some_and(|i| status_words(&input[.. i]).is_none()) {
+            return self.fail(CodecError::BadRequest("upstream.codec_error"));
+          }
           let parsed = match line_end {
             Some(i) => httparse::parse_headers(&input[i + 1 ..], raw).map(|s| match s {
               httparse::Status::Complete((n, headers)) => {
@@ -4013,6 +4023,34 @@ mod tests {
         end_stream: true
       }]
     );
+  }
+
+  /// Balsa reads the status line as soon as it is in, and one that is none fails then; the control
+  /// characters of one fail it only once the head is all in, as those of any header line.
+  #[test]
+  fn a_status_line_that_is_none_fails_as_soon_as_it_is_in() {
+    for (line, at_once) in [
+      (&b"H\n"[..], true),
+      (b"HTTP/1.x 200 OK\r\n", true),
+      (b"HTTP/1.1 OK\r\n", true),
+      (b"HTTP/1.1 18446744073709551616 OK\r\n", true),
+      (b"HTTP/1.1 200 O\x01K\r\n", false),
+      (b"HTTP/1.1 200 OK\r\n", false),
+    ] {
+      let mut c = Http1Client::default();
+      request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+      c.dispatch(line, false);
+      let events = drain_client(&mut c);
+      let name = String::from_utf8_lossy(line);
+      assert_eq!(
+        matches!(events[..], [ClientEvent::Error(_)]),
+        at_once,
+        "{name:?}: {events:?}"
+      );
+      if !at_once {
+        assert_eq!(events, [], "{name:?}");
+      }
+    }
   }
 
   /// A status line is read as Envoy's codec reads it with Balsa: any version of a digit, a dot and
