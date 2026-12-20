@@ -1710,9 +1710,10 @@ impl Http1Client {
             } else {
               headers.has_token(b"connection", b"keep-alive")
             };
-          if no_length && !is_head && status != 204 {
+          if (no_length || status == 101) && !is_head && status != 204 {
             // `cannotHaveBody` holds of none under 200: Envoy's codec passes the headers on as of
-            // a response with a body, which the length of nothing ends at once.
+            // a response with a body, which the length of nothing, or the end of an informational
+            // response in Balsa, ends at once.
             self.pending.push_back(ClientEvent::Headers {
               headers,
               end_stream: false,
@@ -3952,6 +3953,34 @@ mod tests {
         String::from_utf8_lossy(response)
       );
     }
+  }
+
+  /// A `101` to a request that is no upgrade ends with its head, whatever follows it, as any
+  /// informational response does in Balsa.
+  #[test]
+  fn a_switch_of_protocols_to_no_upgrade_ends_with_its_head() {
+    let mut c = Http1Client::default();
+    request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+    c.dispatch(b"HTTP/1.1 101 x\r\nupgrade: websocket\r\n\r\nxyz", false);
+    let events = drain_client(&mut c);
+    // What follows is no response, as Envoy's codec finds it extraneous.
+    assert!(
+      matches!(
+        &events[..],
+        [
+          ClientEvent::Headers {
+            end_stream: false,
+            ..
+          },
+          ClientEvent::Data {
+            end_stream: true,
+            ..
+          },
+          ClientEvent::Error(_)
+        ]
+      ),
+      "{events:?}"
+    );
   }
 
   /// A response of a status under 100 whose length of nothing Envoy's codec takes out ends there,

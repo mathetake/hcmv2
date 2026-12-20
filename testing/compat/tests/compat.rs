@@ -5919,6 +5919,10 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
       "upstream_status_under_100_with_no_length",
       vec![get("/raw/485454502f312e31203939204f64640d0a636f6e74656e742d6c656e6774683a20300d0a0d0a"), get("/")],
     ),
+    (
+      "upstream_switch_of_protocols_to_no_upgrade",
+      vec![get("/raw/485454502f312e312031303120430d0a0d0a78797a"), get("/")],
+    ),
     ("upstream_status_999", vec![get("/status/999"), get("/")]),
     ("upstream_status_0", vec![get("/status/0"), get("/")]),
     ("upstream_status_2xx", vec![get("/status/2xx"), get("/")]),
