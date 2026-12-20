@@ -1869,6 +1869,10 @@ impl Core {
     let Some(sink) = block.sink else {
       return;
     };
+    // The stream failed, or its client let it go, while the padding came.
+    if !self.streams.get(&id).is_some_and(|s| s.recv != Recv::Done) {
+      return;
+    }
     let end_stream = block.end_stream;
     let mut headers = sink.headers;
     if !sink.cookies.is_empty() {
@@ -3281,6 +3285,29 @@ mod tests {
         ..
       }]
     ));
+
+    // A stream let go while the padding came reads its block for the table alone: one with no
+    // status resets it no more.
+    let mut peer = Peer::new();
+    let block = peer.block(&[("x-a", "1")]);
+    let payload = [&[3][..], &block, &[0; 3]].concat();
+    let bytes = frame(HEADERS, PADDED | END_HEADERS, 1, &payload);
+    let (mut first, _) = started("GET", true, &[]);
+    let session = first.session().unwrap();
+    let mut second = Http2Client::new(&Http2Settings::default());
+    second.encode_request_headers(&request("GET"), true, &mut Vec::new());
+    second.resume(session.clone());
+    let _ = session.flush();
+    first.dispatch(&bytes[.. bytes.len() - 1], false);
+    drop(first);
+    second.dispatch(&bytes[bytes.len() - 1 ..], false);
+    let resets: Vec<_> = frames(&session.flush().into_vec())
+      .into_iter()
+      .filter(|f| f.0 == RST_STREAM)
+      .map(|f| (f.2, f.3))
+      .collect();
+    assert_eq!(resets, [(1, CANCEL.to_be_bytes().to_vec())]);
+    assert_eq!(events(&mut second), []);
   }
 
   /// A case: what it is, the header fields, and the frame's flags.
