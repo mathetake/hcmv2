@@ -381,6 +381,39 @@ impl BodyDecoder {
             },
           },
           ChunkState::Trailers => {
+            // `READING_LAST_CHUNK_TERM`: after the line of the last chunk, Balsa takes the `\r`s
+            // and `\n`s that could still end the body, as `\n\r\n` or `\n\n` with the line's
+            // `\n`, and the trailers begin at the first other byte. A request's trailers keep
+            // theirs, as their lone `\r`s fail it.
+            let rest = if self.lone_crs {
+              let mut term = u32::from(b'\n');
+              let mut ended = None;
+              let crlf = rest
+                .iter()
+                .position(|&b| !matches!(b, b'\r' | b'\n'))
+                .unwrap_or(rest.len());
+              for (i, &b) in rest[.. crlf].iter().enumerate() {
+                term = (term << 8 | u32::from(b)) & 0xff_ffff;
+                if term == 0x0a_0d_0a || term & 0xffff == 0x0a_0a {
+                  ended = Some(i + 1);
+                  break;
+                }
+              }
+              match ended {
+                Some(n) => {
+                  consumed += n;
+                  self.state = State::Done;
+                  continue;
+                },
+                None if crlf == rest.len() => break,
+                None => {
+                  consumed += crlf;
+                  &rest[crlf ..]
+                },
+              }
+            } else {
+              rest
+            };
             // Lines that go on in the next are joined, as Envoy's codec joins them.
             let folds = folds(rest, 0);
             let joined;

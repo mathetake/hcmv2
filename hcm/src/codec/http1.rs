@@ -4223,6 +4223,51 @@ mod tests {
     }
   }
 
+  /// After a response's last chunk, Balsa takes the `\r`s and `\n`s that could still end the body
+  /// before it reads any trailer: a `\r` that begins the first trailer line is no part of it, and
+  /// `\r\r\n\r\n` ends the body with no trailers. A `\r` inside a trailer's name still fails it.
+  #[test]
+  fn a_responses_trailers_begin_past_the_crs_balsa_takes() {
+    for (trailers, kept) in [
+      (&b"\rx: 1\r\n\r\n"[..], Some(Some("1"))),
+      (b"\r\rx: 1\r\n\r\n", Some(Some("1"))),
+      (b"\r\r\n\r\n", Some(None)),
+      (b"\n", Some(None)),
+      (b"x: 1\r\n\r\n", Some(Some("1"))),
+      (b"x\ry: 1\r\n\r\n", None),
+      (b" x: 1\r\n\r\n", None),
+    ] {
+      for (enable, at_once) in [(false, true), (true, true), (true, false)] {
+        let mut c = Http1Client {
+          enable_trailers: enable,
+          ..Default::default()
+        };
+        request(&mut c, &[(":path", "/"), (":method", "GET")], true);
+        let response = [
+          &b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n0\r\n"[..],
+          trailers,
+        ]
+        .concat();
+        let mut events = Vec::new();
+        for piece in response.chunks(if at_once { response.len() } else { 1 }) {
+          c.dispatch(piece, false);
+          events.extend(drain_client(&mut c));
+        }
+        let name = String::from_utf8_lossy(trailers);
+        let got = match events.last() {
+          Some(ClientEvent::Trailers(t)) => Some(t.get(b"x").map(|v| v.to_vec())),
+          Some(ClientEvent::Data {
+            end_stream: true, ..
+          }) => Some(None),
+          Some(ClientEvent::Error(_)) => None,
+          _ => panic!("{name:?} {enable} {at_once}: {events:?}"),
+        };
+        let want = kept.map(|v| v.filter(|_| enable).map(|v| v.as_bytes().to_vec()));
+        assert_eq!(got, want, "{name:?} {enable} {at_once}: {events:?}");
+      }
+    }
+  }
+
   /// Balsa reads a coding with a lone `\r` inside as one it does not know, and so a response with
   /// no length, which is read to its close; one with the `\r` at an end as `chunked`.
   #[test]
