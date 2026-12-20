@@ -1202,8 +1202,8 @@ impl Core {
     }
   }
 
-  /// The length of a `DATA` frame's data is known: it must fit the response's `content-length`,
-  /// and a frame of no data is all there already.
+  /// The length of a `DATA` frame's data is known: a frame of no data and no padding is all
+  /// there already.
   fn data_started(&mut self) {
     let Read::Data(d) = &mut self.read else {
       return;
@@ -1216,34 +1216,59 @@ impl Core {
     if !deliver || self.closed {
       return;
     }
-    let Some(s) = self.streams.get_mut(&id) else {
-      return;
-    };
-    s.received += n as u64;
-    if let Some(left) = s.content_left {
-      let n = n as u64;
-      if n > left || (end_stream && n < left) {
-        if let Read::Data(d) = &mut self.read {
-          d.deliver = false;
-        }
-        self.stream_error(id, PROTOCOL_ERROR);
-        self.release_dropped_frame();
-        return;
-      }
-      s.content_left = Some(left - n);
+    // A frame of no data is decoded like any other, as Envoy's codec does, once its padding is in
+    // too.
+    if n == 0 && !matches!(&self.read, Read::Data(_)) {
+      self.take_data(id, &[], end_stream, false);
     }
-    // A frame of no data is decoded like any other, as Envoy's codec does, once its padding is
-    // in too.
-    let padding = matches!(&self.read, Read::Data(d) if d.left > 0);
-    if n == 0 && !padding {
-      s.events.push_back(ClientEvent::Data {
-        data: Body::default(),
-        end_stream,
-      });
+  }
+
+  /// Passes on `data` of the frame being read for `id`, as the response's `content-length` allows:
+  /// nghttp2 resets the stream once more bytes came than it says (`nghttp2_http_on_data_chunk`),
+  /// or fewer when the stream ends (`nghttp2_http_on_remote_end_stream`). What came of a frame
+  /// waits for the rest of it while `more` says there is some.
+  fn take_data(&mut self, id: u32, data: &[u8], end_stream: bool, more: bool) {
+    let n = data.len();
+    if let Some(s) = self.streams.get_mut(&id) {
+      s.received += n as u64;
+      if let Some(left) = s.content_left {
+        if n as u64 > left || (end_stream && (n as u64) < left) {
+          if let Read::Data(d) = &mut self.read {
+            d.deliver = false;
+          }
+          self.stream_error(id, PROTOCOL_ERROR);
+          self.release_window(None, n);
+          self.release_dropped_frame();
+          return;
+        }
+        s.content_left = Some(left - n as u64);
+      }
+      let open = s.frame_open;
+      match s.events.back_mut() {
+        // The rest of a frame read in pieces goes with what came of it before.
+        Some(ClientEvent::Data {
+          data: before,
+          end_stream: e,
+        }) if open => {
+          before.append(Body::lent(data));
+          *e = end_stream;
+        },
+        // What a frame has, or its end when it had nothing before.
+        _ if n > 0 || !more => s.events.push_back(ClientEvent::Data {
+          data: Body::lent(data),
+          end_stream,
+        }),
+        _ => {},
+      }
+      s.frame_open = more && (open || n > 0);
       if end_stream {
         s.recv = Recv::Done;
-        self.maybe_closed(id);
       }
+    }
+    // `h2` releases what the stream reads as it reads it.
+    self.release_window(Some(id), n);
+    if end_stream {
+      self.maybe_closed(id);
     }
   }
 
@@ -1303,36 +1328,8 @@ impl Core {
     if !more {
       self.read = Read::Head;
     }
-    if !deliver {
-      return input;
-    }
-    if let Some(s) = self.streams.get_mut(&id) {
-      let open = s.frame_open;
-      match s.events.back_mut() {
-        // The rest of a frame read in pieces goes with what came of it before.
-        Some(ClientEvent::Data {
-          data: before,
-          end_stream: e,
-        }) if open => {
-          before.append(Body::lent(data));
-          *e = end_stream;
-        },
-        // What a frame has, or its end when it had nothing before.
-        _ if n > 0 || !more => s.events.push_back(ClientEvent::Data {
-          data: Body::lent(data),
-          end_stream,
-        }),
-        _ => {},
-      }
-      s.frame_open = more && (open || n > 0);
-      if end_stream {
-        s.recv = Recv::Done;
-      }
-    }
-    // `h2` releases what the stream reads as it reads it.
-    self.release_window(Some(id), n);
-    if end_stream {
-      self.maybe_closed(id);
+    if deliver && (n > 0 || !more) {
+      self.take_data(id, data, end_stream, more);
     }
     input
   }
@@ -2299,6 +2296,18 @@ mod tests {
     c.dispatch(&last[last.len() - 1 ..], false);
     assert_eq!(events(&mut c), [data(b"c", true)]);
     assert!(c.reusable());
+
+    // A length is checked against the bytes that come, not the length of their frame.
+    let (mut c, _) = started("GET", true, &[]);
+    let head = Peer::new().headers(1, 0, &[(":status", "200"), ("content-length", "4")]);
+    c.dispatch(&head, false);
+    assert!(matches!(events(&mut c)[..], [ClientEvent::Headers { .. }]));
+    c.dispatch(&hello[.. hello.len() - 1], false);
+    assert_eq!(rst(&c.take_output().into_vec()), None);
+    assert_eq!(events(&mut c), []);
+    c.dispatch(&hello[hello.len() - 1 ..], false);
+    assert_eq!(rst(&c.take_output().into_vec()), Some((1, PROTOCOL_ERROR)));
+    assert_eq!(events(&mut c), [BAD]);
 
     let (mut c, _) = started("GET", true, &[]);
     c.dispatch(&Peer::new().headers(1, 0, &[(":status", "200")]), false);

@@ -931,8 +931,8 @@ impl Http2Server {
     }
   }
 
-  /// The length of a `DATA` frame's data is known: it must fit the request's `content-length`,
-  /// and a frame of no data is all there already.
+  /// The length of a `DATA` frame's data is known: a frame of no data and no padding is all
+  /// there already.
   fn data_started(&mut self) {
     let Read::Data(d) = &mut self.read else {
       return;
@@ -945,28 +945,35 @@ impl Http2Server {
     if !deliver || self.closed {
       return;
     }
+    // A frame of no data is decoded like any other, as Envoy's codec does, once its padding is in
+    // too.
+    if n == 0 && !matches!(&self.read, Read::Data(_)) {
+      self.take_data(id, Body::default(), end_stream, false);
+    }
+  }
+
+  /// Passes on `data` of the frame being read for `id`, as the request's `content-length` allows:
+  /// nghttp2 resets the stream once more bytes came than it says (`nghttp2_http_on_data_chunk`),
+  /// or fewer when the stream ends (`nghttp2_http_on_remote_end_stream`).
+  fn take_data(&mut self, id: u32, data: Body, end_stream: bool, more: bool) {
     let Some(s) = self.streams.get_mut(&id) else {
       return;
     };
+    let n = data.len() as u64;
+    s.received += n;
     if let Some(left) = s.content_left {
-      let n = n as u64;
       if n > left || (end_stream && n < left) {
         if let Read::Data(d) = &mut self.read {
           d.deliver = false;
         }
         self.stream_error(id, PROTOCOL_ERROR);
+        self.release(None, data.len());
         self.release_dropped_frame();
         return;
       }
       s.content_left = Some(left - n);
     }
-    s.received += n as u64;
-    // A frame of no data is decoded like any other, as Envoy's codec does: one that ends the
-    // stream once its padding is in.
-    let padding = matches!(&self.read, Read::Data(d) if d.left > 0);
-    if n == 0 && !(end_stream && padding) {
-      self.deliver_data(id, Body::default(), end_stream, false);
-    }
+    self.deliver_data(id, data, end_stream, more);
   }
 
   /// The data of the frame being read was charged to the connection's window for a stream that
@@ -1010,35 +1017,25 @@ impl Http2Server {
       return input;
     };
     let n = d.data_left.min(input.len());
-    if n > 0 {
-      d.data_left -= n;
-      d.left -= n;
-      // Envoy's codec decodes a frame's data once it is all in, and the end of the stream once
-      // the padding after it is in too.
-      let end_stream = d.end_stream && d.left == 0;
-      let more = d.data_left > 0 || (d.end_stream && d.left > 0);
-      let (id, deliver) = (d.stream, d.deliver);
-      if deliver {
-        self.deliver_data(id, Body::lent(&input[.. n]), end_stream, more);
-      }
-      input = &input[n ..];
-    }
-    let Read::Data(d) = &mut self.read else {
-      return input;
-    };
-    if d.data_left == 0 && d.left > 0 {
+    let data = &input[.. n];
+    input = &input[n ..];
+    d.data_left -= n;
+    d.left -= n;
+    if d.data_left == 0 {
       let skip = d.left.min(input.len());
       d.left -= skip;
       input = &input[skip ..];
-      if d.left == 0 && d.end_stream && d.deliver {
-        let id = d.stream;
-        self.deliver_data(id, Body::default(), true, false);
-      }
     }
-    if let Read::Data(d) = &self.read {
-      if d.left == 0 {
-        self.read = Read::Head;
-      }
+    // Envoy's codec decodes the data of a frame once all of the frame is in, padding and all, as
+    // nghttp2 tells it the padding then.
+    let more = d.left > 0;
+    let end_stream = d.end_stream && !more;
+    let (id, deliver) = (d.stream, d.deliver);
+    if !more {
+      self.read = Read::Head;
+    }
+    if deliver && (n > 0 || !more) {
+      self.take_data(id, Body::lent(data), end_stream, more);
     }
     input
   }
@@ -4139,6 +4136,31 @@ mod tests {
     assert_eq!(window_updates(&r.out(), 0), 48_000);
   }
 
+  /// Envoy's codec decodes the data of a frame once all of the frame is in, padding and all, as
+  /// nghttp2 tells it the padding then: what comes of it before is passed on as having more.
+  #[test]
+  fn the_data_of_a_frame_is_over_once_its_padding_is_in() {
+    let data = |d: &[u8], more| Http2Event::Data {
+      stream: 1,
+      data: d.to_vec().into(),
+      end_stream: false,
+      more,
+    };
+    let mut r = Raw::new();
+    r.request(1, POST, false);
+    r.events();
+    let padded = frame(DATA, PADDED, 1, &[2, b'a', b'b', 0, 0]);
+    r.send(&padded[.. padded.len() - 1]);
+    assert_eq!(r.events(), [data(b"ab", true)]);
+    r.send(&padded[padded.len() - 1 ..]);
+    assert_eq!(r.events(), [data(b"", false)]);
+    let empty = frame(DATA, PADDED, 1, &[1, 0]);
+    r.send(&empty[.. empty.len() - 1]);
+    assert_eq!(r.events(), []);
+    r.send(&empty[empty.len() - 1 ..]);
+    assert_eq!(r.events(), [data(b"", false)]);
+  }
+
   #[test]
   fn a_data_frame_of_no_data_is_body_too() {
     let empty = |end_stream: bool| Http2Event::Data {
@@ -4183,6 +4205,27 @@ mod tests {
         stream: 1,
         remote: false
       })
+    );
+    // More than it says, but only once the bytes past it come: a frame's length is not looked
+    // at, and what came of the frame waits for the rest of it.
+    let mut r = Raw::new();
+    r.request(1, &cl("2"), false);
+    r.events();
+    let three = frame(DATA, 0, 1, b"abc");
+    r.send(&three[.. three.len() - 1]);
+    assert_eq!(rst(&r.out(), 1), None);
+    assert!(matches!(
+      r.events()[..],
+      [Http2Event::Data { more: true, .. }]
+    ));
+    r.send(&three[three.len() - 1 ..]);
+    assert_eq!(rst(&r.out(), 1), Some(PROTOCOL_ERROR));
+    assert_eq!(
+      r.events(),
+      [Http2Event::Reset {
+        stream: 1,
+        remote: false
+      }]
     );
     // Less than it says.
     let mut r = Raw::new();
