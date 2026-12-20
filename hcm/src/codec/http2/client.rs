@@ -1587,16 +1587,30 @@ impl Core {
       self.settings_unacked -= 1;
       return;
     }
-    if !payload.len().is_multiple_of(6) {
-      return self.fail(FRAME_SIZE_ERROR);
-    }
     self.settled = true;
-    let mut opened = false;
+    // `inbound_frame_set_settings_entry`: nghttp2 keeps one entry of each setting it knows, with
+    // the last value the frame gives it, where its first was.
+    // The least header table size of the frame goes first, as the peer's encoder may have used it.
+    let mut entries: SmallVec<[(u16, u32); 8]> = SmallVec::new();
+    let mut least_table = u32::MAX;
     for p in payload.as_chunks::<6>().0 {
       let id = u16::from_be_bytes([p[0], p[1]]);
       let value = u32::from_be_bytes([p[2], p[3], p[4], p[5]]);
+      if id == 0x1 {
+        least_table = least_table.min(value);
+      }
+      match entries.iter_mut().find(|e| e.0 == id) {
+        Some(entry) => entry.1 = value,
+        None => entries.push((id, value)),
+      }
+    }
+    let mut opened = false;
+    for (id, value) in entries {
       match id {
-        0x1 => self.encoder.set_limit(value as usize),
+        0x1 => {
+          self.encoder.set_limit(least_table as usize);
+          self.encoder.set_limit(value as usize);
+        },
         // A server may not push to a client of nghttp2's.
         0x2 if value != 0 => return self.fail(PROTOCOL_ERROR),
         0x3 => self.peer_max_streams = value as usize,
@@ -3732,6 +3746,19 @@ mod tests {
         settings(&[(0x9, 0)]),
         true,
       ),
+      // nghttp2 takes the last value of a setting a frame repeats.
+      ("push on, then off", settings(&[(0x2, 1), (0x2, 0)]), true),
+      ("push off, then on", settings(&[(0x2, 0), (0x2, 1)]), false),
+      (
+        "priorities turned off, then left on",
+        settings(&[(0x9, 1), (0x9, 0)]),
+        true,
+      ),
+      (
+        "a window too large, then one that fits",
+        settings(&[(0x4, u32::MAX), (0x4, 100)]),
+        true,
+      ),
       ("an ack", ack.clone(), true),
       ("two acks", [ack.clone(), ack].concat(), false),
     ];
@@ -3749,6 +3776,14 @@ mod tests {
         "{name}: {events:?}"
       );
     }
+
+    // The first settings may give a setting twice, of which the last counts.
+    let (mut c, _) = started("GET", true, &[(0x9, 0), (0x9, 1)]);
+    c.dispatch(
+      &Peer::new().headers(1, END_STREAM, &[(":status", "200")]),
+      false,
+    );
+    assert!(matches!(events(&mut c)[..], [ClientEvent::Headers { .. }]));
   }
 
   #[test]
