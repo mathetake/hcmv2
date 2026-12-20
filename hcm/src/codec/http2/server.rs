@@ -794,12 +794,25 @@ impl Http2Server {
       input = &input[k ..];
       b.pad_left -= k;
     }
-    self.read = if b.block_left.is_none() && b.pad_left == 0 {
-      Read::Head
-    } else {
-      Read::Block(b)
-    };
+    if b.block_left.is_some() || b.pad_left > 0 {
+      self.read = Read::Block(b);
+      return input;
+    }
+    self.read = Read::Head;
+    self.block_frame_over(head);
     input
+  }
+
+  /// A `HEADERS` or `CONTINUATION` frame is all in, padding and all: nghttp2 is done with the
+  /// block it ends then, and not before.
+  fn block_frame_over(&mut self, head: Head) {
+    if head.flags & END_HEADERS == 0 {
+      return;
+    }
+    if let Some(mut block) = self.block.take() {
+      self.forget_if_over(&mut block);
+      self.end_block(block);
+    }
   }
 
   /// Reads on in a `PUSH_PROMISE` frame, which a server is never sent: nghttp2 hands it to
@@ -1290,10 +1303,16 @@ impl Http2Server {
     };
     let fragment = &payload[fixed_len(head.flags) .. payload.len() - pad];
     self.block_fragment(fragment, head.flags & END_HEADERS != 0);
+    if !self.closed {
+      self.block_frame_over(head);
+    }
   }
 
   fn continuation_frame(&mut self, head: Head, payload: &[u8]) {
     self.block_fragment(payload, head.flags & END_HEADERS != 0);
+    if !self.closed {
+      self.block_frame_over(head);
+    }
   }
 
   /// `on_begin_headers`: the head of a `HEADERS` frame is read, and `fixed`, the pad length and
@@ -1456,13 +1475,7 @@ impl Http2Server {
       return self.fail(PROTOCOL_ERROR);
     };
     let id = block.stream;
-    // The block of a stream that is over is read on for the table alone: one a timeout
-    // answered meanwhile, or one that was reset.
-    if !matches!(block.to, To::Table(_)) && !self.streams.get(&id).is_some_and(|s| s.end.is_none())
-    {
-      self.keep_scratch(&mut block.to);
-      block.to = To::Table(After::Nothing);
-    }
+    self.forget_if_over(&mut block);
     let mut rest = std::mem::take(&mut block.rest);
     let joined = !rest.is_empty();
     if joined {
@@ -1514,7 +1527,8 @@ impl Http2Server {
       _ => return self.compression_error(&block),
     };
     if end {
-      return self.end_block(block);
+      self.block = Some(block);
+      return;
     }
     // The start of a field goes before what the next frame brings.
     if joined {
@@ -1535,6 +1549,20 @@ impl Http2Server {
     }
     block.rest = rest;
     self.block = Some(block);
+  }
+
+  /// The block of a stream that is over is read on for the table alone: one a timeout answered
+  /// meanwhile, or one that was reset.
+  fn forget_if_over(&mut self, block: &mut Block) {
+    if !matches!(block.to, To::Table(_))
+      && !self
+        .streams
+        .get(&block.stream)
+        .is_some_and(|s| s.end.is_none())
+    {
+      self.keep_scratch(&mut block.to);
+      block.to = To::Table(After::Nothing);
+    }
   }
 
   /// The block cannot be read: the connection ends, as the stream it began was told of.
@@ -5538,6 +5566,20 @@ mod tests {
       r.send(&input);
       assert_eq!(goaway(&r.out()), Some(code), "{kind} {stream}");
     }
+  }
+
+  /// nghttp2 is done with a block once the frame that ends it is, padding and all: a request
+  /// whose padding has not all come is not one yet.
+  #[test]
+  fn a_block_is_over_with_the_frame_that_ends_it() {
+    let mut r = Raw::new();
+    let block = r.block(GET);
+    let payload = [&[3][..], &block, &[0; 3]].concat();
+    let input = frame(HEADERS, PADDED | END_HEADERS | END_STREAM, 1, &payload);
+    r.send(&input[.. input.len() - 1]);
+    assert!(matches!(r.events()[..], [Http2Event::Begin { .. }]));
+    r.send(&input[input.len() - 1 ..]);
+    assert!(matches!(r.events()[..], [Http2Event::Headers { .. }]));
   }
 
   /// nghttp2 reads a block as its bytes come, not once its frame is all in.
