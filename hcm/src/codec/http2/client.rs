@@ -372,7 +372,9 @@ struct Stream {
   failed: bool,
   /// It no longer counts against the peer's limit.
   closed: bool,
-  /// The last data event is of a frame whose rest is still to come.
+  /// The last data event is of a frame that is not over, and waits for the rest of it: Envoy's
+  /// codec decodes the data of a frame once all of the frame is in, padding and all, as nghttp2
+  /// tells it the padding then.
   frame_open: bool,
   /// The codec reset the stream for an error of the peer's.
   reset_sent: bool,
@@ -697,6 +699,10 @@ impl Core {
       return;
     };
     if s.recv != Recv::Done {
+      // The data of a frame that never ended is never decoded.
+      if std::mem::take(&mut s.frame_open) {
+        s.events.pop_back();
+      }
       s.recv = Recv::Done;
       s.failed = true;
       s.events.push_back(ClientEvent::Error(error));
@@ -1226,8 +1232,10 @@ impl Core {
       }
       s.content_left = Some(left - n);
     }
-    // A frame of no data is decoded like any other, as Envoy's codec does.
-    if n == 0 {
+    // A frame of no data is decoded like any other, as Envoy's codec does, once its padding is
+    // in too.
+    let padding = matches!(&self.read, Read::Data(d) if d.left > 0);
+    if n == 0 && !padding {
       s.events.push_back(ClientEvent::Data {
         data: Body::default(),
         end_stream,
@@ -1279,51 +1287,52 @@ impl Core {
       return input;
     };
     let n = d.data_left.min(input.len());
-    if n > 0 {
-      d.data_left -= n;
-      d.left -= n;
-      let end_stream = d.end_stream && d.data_left == 0;
-      let (id, deliver, more) = (d.stream, d.deliver, d.data_left > 0);
-      if deliver {
-        if let Some(s) = self.streams.get_mut(&id) {
-          let data = Body::lent(&input[.. n]);
-          match s.events.back_mut() {
-            // The rest of a frame read in pieces goes with what came of it before, as Envoy's
-            // codec decodes the data of a frame at once.
-            Some(ClientEvent::Data {
-              data: before,
-              end_stream: false,
-            }) if s.recv == Recv::Body && s.frame_open => {
-              before.append(data);
-            },
-            _ => s.events.push_back(ClientEvent::Data { data, end_stream }),
-          }
-          if let Some(ClientEvent::Data { end_stream: e, .. }) = s.events.back_mut() {
-            *e = end_stream;
-          }
-          s.frame_open = more;
-          if end_stream {
-            s.recv = Recv::Done;
-          }
-        }
-        // `h2` releases what the stream reads as it reads it.
-        self.release_window(Some(id), n);
-        if end_stream {
-          self.maybe_closed(id);
-        }
-      }
-      input = &input[n ..];
-    }
-    let Read::Data(d) = &mut self.read else {
-      return input;
-    };
+    let data = &input[.. n];
+    input = &input[n ..];
+    d.data_left -= n;
+    d.left -= n;
     if d.data_left == 0 {
       let skip = d.left.min(input.len());
       d.left -= skip;
       input = &input[skip ..];
     }
-    if d.left == 0 {
+    // Envoy's codec decodes the data of a frame once all of the frame is in.
+    let more = d.left > 0;
+    let end_stream = d.end_stream && !more;
+    let (id, deliver) = (d.stream, d.deliver);
+    if !more {
       self.read = Read::Head;
+    }
+    if !deliver {
+      return input;
+    }
+    if let Some(s) = self.streams.get_mut(&id) {
+      let open = s.frame_open;
+      match s.events.back_mut() {
+        // The rest of a frame read in pieces goes with what came of it before.
+        Some(ClientEvent::Data {
+          data: before,
+          end_stream: e,
+        }) if open => {
+          before.append(Body::lent(data));
+          *e = end_stream;
+        },
+        // What a frame has, or its end when it had nothing before.
+        _ if n > 0 || !more => s.events.push_back(ClientEvent::Data {
+          data: Body::lent(data),
+          end_stream,
+        }),
+        _ => {},
+      }
+      s.frame_open = more && (open || n > 0);
+      if end_stream {
+        s.recv = Recv::Done;
+      }
+    }
+    // `h2` releases what the stream reads as it reads it.
+    self.release_window(Some(id), n);
+    if end_stream {
+      self.maybe_closed(id);
     }
     input
   }
@@ -1977,7 +1986,11 @@ impl Http2Client {
     }
     let core = self.core.as_ref()?;
     let mut core = core.borrow_mut();
-    core.streams.get_mut(&self.id)?.events.pop_front()
+    let s = core.streams.get_mut(&self.id)?;
+    if s.frame_open && s.events.len() == 1 {
+      return None;
+    }
+    s.events.pop_front()
   }
 
   /// What the stream's body waiting for the windows went over or back under since this was last
@@ -2023,7 +2036,7 @@ impl Http2Client {
           .borrow()
           .streams
           .get(&self.id)
-          .is_none_or(|s| s.events.is_empty())
+          .is_none_or(|s| s.events.len() <= usize::from(s.frame_open))
       })
   }
 
@@ -2251,6 +2264,65 @@ mod tests {
       );
       assert!(c.reusable(), "read in pieces of {step}");
     }
+  }
+
+  /// Envoy's codec decodes the data of a frame once all of the frame is in, padding and all, as
+  /// nghttp2 tells it the padding then: what came of a frame that never ends is never decoded.
+  #[test]
+  fn the_data_of_a_frame_comes_up_once_the_frame_is_in() {
+    let data = |d: &[u8], end_stream| ClientEvent::Data {
+      data: d.to_vec().into(),
+      end_stream,
+    };
+    let (mut c, _) = started("GET", true, &[]);
+    c.dispatch(&Peer::new().headers(1, 0, &[(":status", "200")]), false);
+    assert!(matches!(events(&mut c)[..], [ClientEvent::Headers { .. }]));
+    let hello = frame(DATA, 0, 1, b"hello");
+    c.dispatch(&hello[.. hello.len() - 1], false);
+    assert_eq!(events(&mut c), []);
+    c.dispatch(&hello[hello.len() - 1 ..], false);
+    assert_eq!(events(&mut c), [data(b"hello", false)]);
+    // The padding is waited for too.
+    let padded = frame(DATA, PADDED, 1, &[3, b'a', b'b', 0, 0, 0]);
+    c.dispatch(&padded[.. padded.len() - 1], false);
+    assert_eq!(events(&mut c), []);
+    c.dispatch(&padded[padded.len() - 1 ..], false);
+    assert_eq!(events(&mut c), [data(b"ab", false)]);
+    let empty = frame(DATA, PADDED, 1, &[1, 0]);
+    c.dispatch(&empty[.. empty.len() - 1], false);
+    assert_eq!(events(&mut c), []);
+    c.dispatch(&empty[empty.len() - 1 ..], false);
+    assert_eq!(events(&mut c), [data(b"", false)]);
+    let last = frame(DATA, PADDED | END_STREAM, 1, &[2, b'c', 0, 0]);
+    c.dispatch(&last[.. last.len() - 1], false);
+    assert_eq!(events(&mut c), []);
+    c.dispatch(&last[last.len() - 1 ..], false);
+    assert_eq!(events(&mut c), [data(b"c", true)]);
+    assert!(c.reusable());
+
+    let (mut c, _) = started("GET", true, &[]);
+    c.dispatch(&Peer::new().headers(1, 0, &[(":status", "200")]), false);
+    c.dispatch(&hello[.. hello.len() - 1], false);
+    c.dispatch(&[], true);
+    assert!(
+      matches!(
+        events(&mut c)[..],
+        [ClientEvent::Headers { .. }, ClientEvent::Error(_)]
+      ),
+      "the data of a cut frame comes up"
+    );
+    let (mut c, _) = started("GET", true, &[]);
+    c.dispatch(&Peer::new().headers(1, 0, &[(":status", "200")]), false);
+    c.dispatch(
+      &frame(DATA, PADDED | END_STREAM, 1, &[2, 0, 0])[.. 11],
+      false,
+    );
+    assert!(matches!(events(&mut c)[..], [ClientEvent::Headers { .. }]));
+    c.dispatch(&[], true);
+    assert!(
+      matches!(events(&mut c)[..], [ClientEvent::Error(_)]),
+      "the end of a stream whose frame was cut comes up"
+    );
   }
 
   #[test]
