@@ -629,7 +629,7 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for HcmConfig {
         .any(|l| l.on_stream_close(stream_id, grpc_status));
   }
 
-  fn on_config_timer(&self, timer_id: u64) {
+  fn on_config_thread_timer_fired(&self, timer_id: u64) {
     let _ = self.grpc_loggers().any(|l| l.on_timer(timer_id))
       || self.listeners.iter().any(|l| l.on_timer(timer_id));
   }
