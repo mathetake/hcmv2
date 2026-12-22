@@ -1,5 +1,5 @@
-//! The HCM's stats, `http.<stat_prefix>.*`: metrics of the network filter that Envoy names in the
-//! server's stats scope, as it names the HCM's.
+//! The HCM's stats, `http.<stat_prefix>.*`: metrics of the network filter, named as Envoy names the
+//! HCM's, in the module's namespace.
 
 use crate::metrics::{Kind, Update};
 use crate::{config_env, downstream};
@@ -21,8 +21,8 @@ macro_rules! stats {
         }
       }
 
-      /// The name in the server's stats scope: the downstream codec's stats, such as
-      /// `http2.rx_reset`, are named there as they are, and the others under the stat prefix.
+      /// The name in the module's namespace: the downstream codec's stats, such as
+      /// `http2.rx_reset`, are named as they are, and the others under the stat prefix.
       pub fn full_name(self, stat_prefix: &str) -> String {
         let name = self.name();
         if name.starts_with("http1.") || name.starts_with("http2.") {
@@ -152,7 +152,7 @@ impl Stats {
     Self(
       Stat::ALL
         .iter()
-        .map(|s| config_env::define_root_metric(s.kind(), &s.full_name(stat_prefix)).ok())
+        .map(|s| config_env::define_metric(s.kind(), &s.full_name(stat_prefix)).ok())
         .collect(),
     )
   }

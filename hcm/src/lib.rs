@@ -481,14 +481,6 @@ impl config_env::ConfigEnv for RouteEnv<'_> {
     Err(abi::envoy_dynamic_module_type_metrics_result::Frozen)
   }
 
-  fn define_root_metric(
-    &mut self,
-    _kind: metrics::Kind,
-    _name: &str,
-  ) -> Result<usize, abi::envoy_dynamic_module_type_metrics_result> {
-    Err(abi::envoy_dynamic_module_type_metrics_result::Frozen)
-  }
-
   fn update_metric(
     &mut self,
     _id: usize,
@@ -2481,18 +2473,6 @@ impl<EC: EnvoyNetworkFilterConfig> config_env::ConfigEnv for NetworkConfig<'_, E
       metrics::Kind::Counter => self.config.define_counter(name)?.0,
       metrics::Kind::Gauge => self.config.define_gauge(name)?.0,
       metrics::Kind::Histogram => self.config.define_histogram(name)?.0,
-    })
-  }
-
-  fn define_root_metric(
-    &mut self,
-    kind: metrics::Kind,
-    name: &str,
-  ) -> Result<usize, abi::envoy_dynamic_module_type_metrics_result> {
-    Ok(match kind {
-      metrics::Kind::Counter => self.config.define_root_counter(name)?.0,
-      metrics::Kind::Gauge => self.config.define_root_gauge(name)?.0,
-      metrics::Kind::Histogram => self.config.define_root_histogram(name)?.0,
     })
   }
 

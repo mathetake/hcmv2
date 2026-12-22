@@ -41,9 +41,8 @@ pub struct Stats {
 impl Stats {
   /// Defines the counters under `prefix`, which ends with a dot.
   pub fn define(prefix: &str) -> Self {
-    let define = |name: &str| {
-      crate::config_env::define_root_metric(Kind::Counter, &format!("{prefix}{name}")).ok()
-    };
+    let define =
+      |name: &str| crate::config_env::define_metric(Kind::Counter, &format!("{prefix}{name}")).ok();
     Self {
       logs_written: define("logs_written"),
       logs_dropped: define("logs_dropped"),

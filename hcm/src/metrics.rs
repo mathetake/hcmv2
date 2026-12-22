@@ -31,7 +31,7 @@ impl Update {
   }
 }
 
-/// A counter of a filter ported from Envoy, which Envoy names in the server's stats scope.
+/// A counter of a filter ported from Envoy, named as Envoy names it, in the module's namespace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counter(Option<usize>);
 
@@ -39,7 +39,7 @@ impl Counter {
   /// Defines the counter while Envoy creates the network filter's configuration; a counter Envoy
   /// did not define counts nothing.
   pub fn define(name: &str) -> Self {
-    Self(config_env::define_root_metric(Kind::Counter, name).ok())
+    Self(config_env::define_metric(Kind::Counter, name).ok())
   }
 
   /// Adds one, on the downstream connection.
@@ -55,7 +55,7 @@ impl Counter {
   }
 }
 
-/// A gauge of a filter ported from Envoy, which Envoy names in the server's stats scope.
+/// A gauge of a filter ported from Envoy, named as Envoy names it, in the module's namespace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Gauge(Option<usize>);
 
@@ -63,7 +63,7 @@ impl Gauge {
   /// Defines the gauge while Envoy creates the network filter's configuration; a gauge Envoy did
   /// not define changes nothing.
   pub fn define(name: &str) -> Self {
-    Self(config_env::define_root_metric(Kind::Gauge, name).ok())
+    Self(config_env::define_metric(Kind::Gauge, name).ok())
   }
 
   /// Adds one, on the downstream connection.
@@ -112,7 +112,7 @@ impl Gauge {
   }
 }
 
-/// A histogram of a filter ported from Envoy, which Envoy names in the server's stats scope.
+/// A histogram of a filter ported from Envoy, named as Envoy names it, in the module's namespace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Histogram(Option<usize>);
 
@@ -120,7 +120,7 @@ impl Histogram {
   /// Defines the histogram while Envoy creates the network filter's configuration; a histogram
   /// Envoy did not define records nothing.
   pub fn define(name: &str) -> Self {
-    Self(config_env::define_root_metric(Kind::Histogram, name).ok())
+    Self(config_env::define_metric(Kind::Histogram, name).ok())
   }
 
   /// Records `value`, on the downstream connection.

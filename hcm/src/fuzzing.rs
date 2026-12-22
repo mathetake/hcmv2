@@ -586,10 +586,6 @@ impl crate::config_env::ConfigEnv for ConfigEnv {
     Ok(0)
   }
 
-  fn define_root_metric(&mut self, _: Kind, _: &str) -> Result<usize, MetricsResult> {
-    Ok(0)
-  }
-
   fn update_metric(&mut self, _: usize, _: Update) -> MetricsResult {
     MetricsResult::Success
   }

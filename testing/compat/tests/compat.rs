@@ -27,13 +27,28 @@ struct Observation {
 /// The stat prefix of the filters whose stats are named by their own.
 const FILTER_STATS: &str = "compat_";
 
+/// The namespace of modules' metrics, which HCM v2's own stats are in.
+const NAMESPACE: &str = "dynamicmodulescustom.";
+
+/// The stats an HCM names with `prefix`: HCM v2's, in the namespace, by their names after it.
+fn own_stats(envoy: &Envoy, hcm: Hcm, prefix: &str) -> std::collections::BTreeMap<String, i64> {
+  match hcm {
+    Hcm::V1 => envoy.stats(prefix),
+    Hcm::V2 => envoy
+      .stats(&format!("{NAMESPACE}{prefix}"))
+      .into_iter()
+      .filter_map(|(name, value)| Some((name.strip_prefix(NAMESPACE)?.to_string(), value)))
+      .collect(),
+  }
+}
+
 /// The stats of filters that are not under a connection manager's prefix: those named by a
 /// filter's own prefix, and those of a route's stateful sessions.
-fn filter_stats(envoy: &Envoy) -> std::collections::BTreeMap<String, i64> {
-  let mut stats = envoy.stats(FILTER_STATS);
-  stats.extend(envoy.stats("stateful_session."));
+fn filter_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i64> {
+  let mut stats = own_stats(envoy, hcm, FILTER_STATS);
+  stats.extend(own_stats(envoy, hcm, "stateful_session."));
   // The gRPC access loggers' stats, which the listeners share.
-  stats.extend(envoy.stats("access_logs."));
+  stats.extend(own_stats(envoy, hcm, "access_logs."));
   stats
 }
 
@@ -46,8 +61,7 @@ fn hcm_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i64>
     Hcm::V1 => "http.v1.",
     Hcm::V2 => "http.v2.",
   };
-  envoy
-    .stats(prefix)
+  own_stats(envoy, hcm, prefix)
     .into_iter()
     .filter_map(|(name, value)| Some((name.strip_prefix(prefix)?.to_string(), value)))
     .collect()
@@ -79,11 +93,10 @@ fn router_stats(envoy: &Envoy, hcm: Hcm) -> std::collections::BTreeMap<String, i
       || name.contains(".ratelimit.")
   });
   stats.extend(envoy.stats("vhost."));
-  stats.extend(envoy.stats("http1."));
+  stats.extend(own_stats(envoy, hcm, "http1."));
   // Which library Envoy's codec uses means nothing to HCM v2's.
   stats.extend(
-    envoy
-      .stats("http2.")
+    own_stats(envoy, hcm, "http2.")
       .into_iter()
       .filter(|(name, _)| !name.contains("nghttp2_") && !name.contains("oghttp2_")),
   );
@@ -173,7 +186,7 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
   let kept: Vec<String> = hcm_stats(envoy, Hcm::V2).into_keys().collect();
   let hcm_before = hcm_stats(envoy, hcm);
   let router_before = router_stats(envoy, hcm);
-  let filter_before = filter_stats(envoy);
+  let filter_before = filter_stats(envoy, hcm);
   // A step that changes the listener's secret ends the connection of the steps before it.
   let mut client = ClientView::default();
   for steps in steps.split_inclusive(|s| s.secret.is_some()) {
@@ -269,7 +282,7 @@ fn observe(envoy: &Envoy, backend: &Backend, hcm: Hcm, steps: &[Step]) -> Observ
     access_log: envoy.take_access_logs(hcm),
     stats: changes(&stats, &envoy.stats(RECORDER_STATS)),
     router_stats: pool_overflow(changes(&router_before, &router_stats(envoy, hcm))),
-    filter_stats: filter_changes(&filter_before, &filter_stats(envoy)),
+    filter_stats: filter_changes(&filter_before, &filter_stats(envoy, hcm)),
     hcm_stats: kept
       .iter()
       .filter_map(|name| {

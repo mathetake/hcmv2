@@ -191,7 +191,7 @@ fn db_file(db_type: DbType, path: &str) -> Result<Arc<mmdb::Database>, String> {
   // A database is read once, so it is never reloaded.
   Counter::define(&format!("{prefix}db_reload_error"));
   Counter::define(&format!("{prefix}db_reload_success"));
-  if let Ok(id) = config_env::define_root_metric(Kind::Gauge, &format!("{prefix}db_build_epoch")) {
+  if let Ok(id) = config_env::define_metric(Kind::Gauge, &format!("{prefix}db_build_epoch")) {
     config_env::update_metric(id, Update::Set(db.build_epoch));
   }
   Ok(db)

@@ -15,9 +15,8 @@ type MetricsResult = envoy_dynamic_module_type_metrics_result;
 
 /// What Envoy allows only while it creates the network filter's configuration.
 pub trait ConfigEnv {
+  /// Defines a metric named `name` in the `metrics_namespace` of the module's configuration.
   fn define_metric(&mut self, kind: Kind, name: &str) -> Result<usize, MetricsResult>;
-  /// Defines a metric named `name` in the server's stats scope, outside the module's namespace.
-  fn define_root_metric(&mut self, kind: Kind, name: &str) -> Result<usize, MetricsResult>;
   /// Updates the network filter's metric `id`.
   fn update_metric(&mut self, id: usize, update: Update) -> MetricsResult;
   fn load_shed_point(&mut self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>>;
@@ -75,10 +74,6 @@ fn with<R>(f: impl FnOnce(&mut dyn ConfigEnv) -> R) -> Option<R> {
 
 pub fn define_metric(kind: Kind, name: &str) -> Result<usize, MetricsResult> {
   with(|e| e.define_metric(kind, name)).unwrap_or(Err(MetricsResult::Frozen))
-}
-
-pub fn define_root_metric(kind: Kind, name: &str) -> Result<usize, MetricsResult> {
-  with(|e| e.define_root_metric(kind, name)).unwrap_or(Err(MetricsResult::Frozen))
 }
 
 pub fn update_metric(id: usize, update: Update) -> MetricsResult {
@@ -186,10 +181,6 @@ pub(crate) mod tests {
       let n = self.defined.iter().filter(|(k, _)| *k == kind).count();
       self.defined.push((kind, name.to_string()));
       Ok(10 + n)
-    }
-
-    fn define_root_metric(&mut self, kind: Kind, name: &str) -> Result<usize, MetricsResult> {
-      self.define_metric(kind, name)
     }
 
     fn update_metric(&mut self, id: usize, update: Update) -> MetricsResult {
